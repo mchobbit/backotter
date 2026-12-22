@@ -1849,10 +1849,60 @@ a stick plugged in.)*  Where this spec left it open:
   bko-stick-backup's).  No terminal or no `YES`: exit 3
   `not_confirmed`, nothing formatted.
 - Left out: setup's adoption of a stick's `root-<uuid>` (open question
-  18); the QEMU stick cases of "Testing" (a stick image attached to a
-  guest as USB): the tests here are a test machine's sysfs, udev and
-  mount table over real FAT16 images, read back by bko-holt's
-  `stick` document and `copy_layout` as bko-rescue reads them.
+  18).  The unit tests are a test machine's sysfs, udev and mount table
+  over real FAT16 images, read back by bko-holt's `stick` document and
+  `copy_layout` as bko-rescue reads them; the QEMU proof below adds the
+  stick cases of "Testing".
+- QEMU proof (2026-12-22, cinqcent; debian12, throwaway overlays; static
+  bko-backup 972f43ef and a bko-holt built from this branch in the
+  bundle, rustic-bko .10; the sticks qcow2 overlays over the test IMG
+  `dev.20261217.2dd7d12`, on QEMU's xHCI as removable `usb-storage`
+  disks; run bb10g PASS, 124 checks).  Setup records no stick and writes
+  nothing to it; a dry run names the stick it would write; run 1 writes
+  it whole (stick.json's `stick_id` set, sticks.json's entry), run 2
+  again (system.prev.json run 1's, both `.sha256` matching, no `.new`);
+  `bko-backup stick` says up to date, `status` not behind.  The guest
+  off, the stick's image read on the host (mtools): its system.json byte
+  for byte snapshot 2's `/.bko-holt/system.json`, its `layout` equal to
+  `snapshot-layout`'s; the stick boots (this branch's
+  `stick/boot-test.py uefi`, all 61 checks, config-partition and
+  config-rw among them); booted again with the target disk, its own
+  `bko-holt stick --json` reads the machine (state ok, sequence 2) and
+  its bko-rescue offers it at "Which machine is this?"; then snapshot 2
+  restored by `bko-holt load` from its own layout and judged against the
+  source recorded offline (0 differences but the boot stage's, boots,
+  dumps agree).  Under `--snapshot`, sticks B, C and D: no stick (a run
+  passes, one line; a dry run says so; `stick` exits 4 before the
+  repository); two sticks (none written, listed; `stick` exits 2;
+  `--stick SERIAL` writes that one only); SIGKILL (strace's injection)
+  in each of the eleven syscalls of the write steps, from `system.json.new`'s
+  open to the folder's fsync: nothing left mounted, locked or running,
+  `stick repair` exit 0 with the copy's state, `bko-backup stick` then
+  writes the newest checked backup, and each cut-off state read by a
+  booted stick's bko-holt takes the old copy up to the first rename, no
+  copy from it until the new `.sha256` is written (missing, then
+  `checksum_missing`), the new one after; another machine's folder kept
+  byte for byte; this machine's folder holding another machine's
+  system.json (`stick_other_machine`: the run writes nothing, `stick`
+  exits 3); a later copy without its `.sha256` (`stick_newer` in a run,
+  replaced by `stick`, said); room for the body only (`without_layout`,
+  `layout_left_out` `stick_full`, `stick_room_short`); room for nothing,
+  the old copy's `.sha256` emptied (`removed_old`, sticks.json as it
+  was, `status` behind); repair of a lost cluster (`fsck.vfat -a`), of a
+  wrong label (no terminal or `no`: exit 3, nothing formatted; `YES`:
+  made again, `stick_id` kept, the next run writes it), of a zeroed boot
+  sector (`YES`: `stick_id` null, the next run gives a new one).  After
+  every call: nothing mounted, no lock held, no bko or strace process.
+  Found, not changed here (each needs the user): the stick's system.json
+  names a local repository by `/run/bko-backup/target/...`, the path in
+  bko-backup's own namespace, so bko-rescue on the stick takes the
+  password and then finds "no backups at that address" (with the target
+  mounted read-only at that path by hand it lists the backups); a
+  readable later copy with a matching `.sha256` is taken into the run's
+  `sequence` at step 8 (999 on the stick: the run writes 1000), so
+  `stick_newer` comes only from a copy step 8 skips; and between the
+  first rename and the new `.sha256` the stick has no copy bko-holt
+  reads, system.prev.json being written but never read.
 
 ## Restore path
 

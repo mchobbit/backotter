@@ -1186,6 +1186,147 @@ fn md_fake(members: &[(&str, u64)], ndev: u32, assemble: Out) -> Fake {
     f
 }
 
+/// The GPT in an array, damaged: judged as a disk's is.
+#[test]
+fn an_array_whose_gpt_the_kernel_refuses_is_named() {
+    use crate::parttable::build::{GptSpec, write_gpt};
+    let mut img = vec![0u8; 4 << 20];
+    let part = (
+        "0fc63daf-8483-4772-8e79-3d69d8477de4",
+        "cafe0000-0000-4000-8000-000000000001",
+        2048,
+        2057,
+        0,
+        "",
+    );
+    let spec = GptSpec {
+        disk_guid: "cafe0000-0000-4000-8000-0000000000d0",
+        parts: vec![part],
+    };
+    write_gpt(&mut img, 512, &spec);
+    let mut bad = img.clone();
+    bad[512..1024].fill(0);
+    let mut lost = bad.clone();
+    lost[(4 << 20) - 512..].fill(0);
+    let fake = |bytes: &[u8], line: &str| {
+        let root = || n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("R1"));
+        let m = || n("/dev/vdb", "disk", "linux_raid_member").uuid(MD_U);
+        let array = n("/dev/md127", "raid1", "").set("maj:min", "9:127");
+        let (alone, with) = (tree(&[root(), m()]), tree(&[root(), m().kid(array)]));
+        let paths = ["/dev/vda", "/dev/vdb"];
+        let tab = format!("UUID=R1 / ext4 defaults 0 1\n{line}");
+        let export =
+            format!("MD_LEVEL=raid1\nMD_DEVICES=1\nMD_NAME=host:0\nMD_UUID={MD_U}\nMD_EVENTS=4\n");
+        let mut f = clean_ext(Fake::new(), &["/dev/vda1"])
+            .exact(&lsblk_key(&[]), Out::text(&alone))
+            .exact(&lsblk_key(&paths), Out::text(&alone))
+            .words(&["mdadm", "--assemble"], Out::text(""))
+            .on(
+                &["mdadm", "--assemble"],
+                vec![Effect::Answer(lsblk_key(&paths), Out::text(&with))],
+            )
+            .on(
+                &["mdadm", "--stop"],
+                vec![Effect::Answer(lsblk_key(&paths), Out::text(&alone))],
+            )
+            .text(&["mdadm", "--examine", "--export", "/dev/vdb"], &export)
+            .real("/dev/md/0", "/dev/md127")
+            .file("/sys/block/md127/md/array_state", "readonly\n")
+            .file("/sys/block/md127/md/sync_action", "idle\n")
+            .file("/sys/block/md127/size", "8192\n")
+            .file("/sys/block/vdb/size", "8192\n")
+            .content(
+                "/dev/vda1",
+                &[("etc/fstab", &tab), ("etc/os-release", "ID=debian\n")],
+            );
+        f.dev_bytes.insert("/dev/md127".into(), bytes.to_vec());
+        f
+    };
+    let o = opts(&["vda", "vdb"], &[]);
+    let allow = Opts {
+        allow_uncovered: true,
+        ..opts(&["vda", "vdb"], &[])
+    };
+    let what = "/dev/md127: the primary copy of its GPT is damaged";
+    let (c, v) = open(&fake(&bad, ""), &o);
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "partitions_unread"), "{text}");
+    for w in [
+        what,
+        "assemble the array by hand",
+        "leave the array's disks out",
+        "--allow-uncovered",
+    ] {
+        assert!(text.contains(w), "{w}: {text}");
+    }
+    for (bytes, o, what) in [
+        (&bad, &allow, what),
+        (&lost, &o, "no copy of its GPT can be read"),
+    ] {
+        let f = fake(bytes, "");
+        let (c, v) = open(&f, o);
+        ok_or_show(c, &v, &f);
+        let notes = v.get_arr("notes").unwrap();
+        let said = |n: &&Value| n.as_str().is_some_and(|n| n.contains(what));
+        assert_eq!(notes.iter().filter(said).count(), 1, "{notes:?}");
+        let listed = |u: &&Value| u.get_str("name") == Some("/dev/md127");
+        assert_eq!(
+            v.get_arr("unmounted")
+                .unwrap()
+                .iter()
+                .filter(listed)
+                .count(),
+            1
+        );
+        let (_, v) = open(&fake(bytes, "UUID=D1 /srv ext4 defaults 0 2\n"), o);
+        let (code, text) = refusal(&v);
+        assert_eq!(code, "fstab_device_missing", "{text}");
+        assert!(
+            text.contains("; it may be on /dev/md127: ")
+                && text.contains(what.trim_start_matches("/dev/md127: ")),
+            "{text}"
+        );
+    }
+    // One with nothing in it.
+    let f = fake(&vec![0u8; 4 << 20], "");
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    assert!(!v.compact().contains("GPT"), "{}", v.pretty());
+}
+
+/// An offline SCSI disk is still in lsblk's list, and takes no command.
+#[test]
+fn a_disk_that_doesnt_answer_may_be_left_out() {
+    let t = tree(&[
+        n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("R1")),
+        n("/dev/vdb", "disk", ""),
+    ]);
+    for allow_uncovered in [false, true] {
+        let f = Fake::new()
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&["/dev/vda", "/dev/vdb"]), Out::text(&t))
+            .exact(
+                "blockdev --setro /dev/vdb",
+                Out::fail(
+                    1,
+                    "blockdev: cannot open /dev/vdb: No such device or address",
+                ),
+            );
+        let o = Opts {
+            allow_uncovered,
+            ..opts(&["vda", "vdb"], &[])
+        };
+        let (_, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!(code, "guard_failed", "{text}");
+        assert!(
+            text.contains("/dev/vdb: ")
+                && text.contains("leave it out: give --disk for the others only"),
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn a_degraded_array_is_assembled_read_only_with_run_never_force() {
     let f = md_fake(&[("/dev/vda1", 40)], 2, Out::text(""));

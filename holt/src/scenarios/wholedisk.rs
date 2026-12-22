@@ -162,7 +162,30 @@ fn a_filesystem_over_an_old_gpt() {
         w.len() == 1 && w[0].contains("swap is on the disk itself (in use as swap)"),
         "{w:?}"
     );
-    assert_eq!(planned(&v).problems, [""; 0]);
+    // Restored, it is none: the plan says so.
+    let notes = |v: &Value| {
+        let b = planned(v);
+        assert_eq!(b.problems, [""; 0]);
+        let mut n = b.notes;
+        n.retain(|n| n.starts_with("sdb: it was swap on the disk itself"));
+        n
+    };
+    let n = notes(&v);
+    assert!(
+        n.len() == 1 && n[0].contains("names it (/dev/sdb)"),
+        "{n:?}"
+    );
+    let u = "UUID=cace72b7-e5ef-4464-a755-839d6924a81a";
+    let v = dump(&img, None, &format!("{u} none swap sw 0 0\n"), "", true);
+    let n = notes(&v);
+    assert!(
+        n.len() == 1
+            && n[0].contains(u)
+            && n[0].contains("`mkswap -U cace72b7-e5ef-4464-a755-839d6924a81a "),
+        "{n:?}"
+    );
+    let v = dump(&img, None, "", "", false);
+    assert_eq!(notes(&v), [""; 0]);
     // An empty table, or a healthy one.
     let mut none = over(&[]);
     assert_eq!(said(&dump(&gpt(), Some(2048), "", "", false)), [""; 0]);

@@ -58,8 +58,9 @@ pub fn table_id(t: &Table) -> String {
 impl TargetDisk {
     /// Whether an earlier stage of this layout wrote what's here: the
     /// source's partition table identifier, or only the source's own
-    /// filesystem and container UUIDs.
-    pub fn is_ours(&self, src: &Disk, layout_uuids: &[String]) -> bool {
+    /// filesystem and container UUIDs (on a member of one of its md arrays
+    /// what is in the array too: `LayoutUuids`).
+    pub fn is_ours(&self, src: &Disk, layout: &LayoutUuids) -> bool {
         // An MBR's signature of 0 is no identity: a FAT boot sector has one.
         let table = match (
             &self.table,
@@ -71,7 +72,9 @@ impl TargetDisk {
             (Some(t), Some(id)) => table_id(t).eq_ignore_ascii_case(id),
             _ => false,
         };
-        table || (!self.uuids.is_empty() && self.uuids.iter().all(|u| layout_uuids.contains(u)))
+        table
+            || (!self.uuids.is_empty()
+                && (self.uuids.iter()).all(|u| layout.contains(u) || layout.in_array(u, self)))
     }
 
     pub fn path(&self) -> String {
@@ -756,7 +759,9 @@ fn map_disks(layout: &Layout, opts: &Options, system: &System, sys: &Sys) -> Map
             t,
             sys,
         );
-        check_target(d, t, opts, &ours, own, recorded, &mut m, sys);
+        let wrote = load_wrote(layout, d, t, sys)
+            && (has_kernel_identity(sys, t) || still_as_recorded(layout, d, t, sys));
+        check_target(d, t, opts, &ours, own, recorded, wrote, &mut m, sys);
         m.pairs.push((d.name.clone(), t.b.name.clone()));
         m.target_bytes.push((d.name.clone(), t.b.size_bytes));
     }
@@ -2110,11 +2115,11 @@ fn zeroed_as_partition_left_it(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &
 /// record names (by kernel name and size alone), still is the disk that
 /// record speaks of: it carries D's table (`partition_done`), or, for a
 /// source disk with no table, `as_load_left_tableless`.
-fn still_as_recorded(d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
+fn still_as_recorded(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
     if d.table.is_some() {
         partition_done(d, t)
     } else {
-        as_load_left_tableless(d, t, sys)
+        as_load_left_tableless(layout, d, t, sys)
     }
 }
 
@@ -2122,7 +2127,8 @@ fn still_as_recorded(d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
 /// disk with no table: no table and no partitions, and every signature on
 /// it D's content as the dump has it (its type, and its UUID where the dump
 /// gives one; a ZFS member's pool by its name, since a pool made anew gets
-/// a new GUID), or none at all.  The partition stage wipes such a target
+/// a new GUID), or what the md array D is a member of has (`LayoutUuids`),
+/// or none at all.  The partition stage wipes such a target
 /// and zeroes its first 4 MiB and last 1 MiB, and format (or assemble)
 /// makes D's content there under the source's UUID, so a disk the record
 /// names holds that or nothing; another disk of that size that came up
@@ -2130,17 +2136,23 @@ fn still_as_recorded(d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
 /// a table) isn't it (review-today P-8, LA5's residual for source disks
 /// with no table).  A disk that can't be read counts only when the scan
 /// found no signature on it.
-fn as_load_left_tableless(d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
+fn as_load_left_tableless(layout: &Layout, d: &Disk, t: &TargetDisk, sys: &Sys) -> bool {
     use crate::json::Value;
     if t.table.is_some() || !t.parts.is_empty() {
         return false;
     }
     let want = |k: &str| d.content.get(k).and_then(Value::as_str);
+    let uuids = layout_uuids(layout);
+    let in_array = |x: &crate::probe::Content| {
+        want("type") == Some("linux_raid_member")
+            && (x.uuid.as_ref()).is_some_and(|u| uuids.in_array(&u.to_ascii_lowercase(), t))
+    };
     let Some(f) = sys.open_dev(&t.path()) else {
         return t.signatures.is_empty();
     };
     crate::probe::probe_all(&f).iter().all(|x| {
-        Some(x.kind.as_str()) == want("type")
+        in_array(x)
+            || Some(x.kind.as_str()) == want("type")
             && match want("uuid") {
                 None => true,
                 Some(_) if x.kind == "zfs_member" => {
@@ -2223,7 +2235,7 @@ pub fn erase_gate(
         let known = has_kernel_identity(sys, t);
         if t.blank()
             || is_erased(opts, t, sys)
-            || (load_wrote(layout, d, t, sys) && (known || still_as_recorded(d, t, sys)))
+            || (load_wrote(layout, d, t, sys) && (known || still_as_recorded(layout, d, t, sys)))
             || (super::status::partition_unfinished_on(layout, src, t, sys)
                 && (known || as_partition_left_it(layout, d, t, sys)))
         {
@@ -2547,11 +2559,11 @@ fn names(layout: &Layout) -> String {
 }
 
 /// Every identifier the layout gives a filesystem, container or member.
-pub fn layout_uuids(layout: &Layout) -> Vec<String> {
-    let mut out = Vec::new();
+pub fn layout_uuids(layout: &Layout) -> LayoutUuids {
+    let mut disks = Vec::new();
     let mut add = |c: &crate::json::Value| {
         if let Some(u) = c.get("uuid").and_then(crate::json::Value::as_str) {
-            out.push(u.to_ascii_lowercase());
+            disks.push(u.to_ascii_lowercase());
         }
     };
     for d in &layout.disks {
@@ -2560,7 +2572,47 @@ pub fn layout_uuids(layout: &Layout) -> Vec<String> {
             add(&p.content);
         }
     }
-    out
+    let uuid = |c: &crate::json::Value| {
+        c.get("uuid")
+            .and_then(crate::json::Value::as_str)
+            .map(str::to_ascii_lowercase)
+    };
+    let mut arrays = Vec::new();
+    for a in layout.arr(&["storage", "md_arrays"]) {
+        let name = a.get("name").and_then(crate::json::Value::as_str);
+        let Some(inside) = a.get("content").and_then(uuid) else {
+            continue;
+        };
+        for m in layout.slaves(name.unwrap_or_default()) {
+            if let Some(member) = layout.content(&m).and_then(uuid) {
+                arrays.push((member, inside.clone()));
+            }
+        }
+    }
+    LayoutUuids { disks, arrays }
+}
+
+/// `layout_uuids`'.
+pub struct LayoutUuids {
+    /// Those on its disks and their partitions.
+    disks: Vec<String>,
+    /// An md array's, as its members have it, and what is in the array: a
+    /// member whose superblock is at its end (metadata 1.0 and 0.90) begins
+    /// with the array's data, so the filesystem in the array shows on it.
+    arrays: Vec<(String, String)>,
+}
+
+impl LayoutUuids {
+    pub fn contains(&self, u: &str) -> bool {
+        self.disks.iter().any(|x| x == u)
+    }
+
+    /// Whether U is in an array of the layout's that T is a member of.
+    fn in_array(&self, u: &str, t: &TargetDisk) -> bool {
+        self.arrays
+            .iter()
+            .any(|(member, inside)| inside == u && t.uuids.contains(member))
+    }
 }
 
 /// Whether T counts as an earlier stage's of this layout by load's own
@@ -2665,14 +2717,17 @@ pub(crate) fn partition_heads(record: &str, tgt: &str, ss: u64, sys: &Sys) -> Op
 /// there.  Neither need be in `in_use` (load's own mounts aren't, and a
 /// pool takes no holders), and wipefs can't have the disk while it's there.
 /// RECORDED: T is this layout's by this session's record (`recorded_ours`).
+/// WROTE: this session's partition stage wrote T for SRC: --erase, which
+/// would wipe the restore, is never the way on from what is there now.
 #[allow(clippy::too_many_arguments)]
 fn check_target(
     src: &Disk,
     t: &TargetDisk,
     opts: &Options,
-    ours: &[String],
+    ours: &LayoutUuids,
     own: bool,
     recorded: bool,
+    wrote: bool,
     m: &mut Mapping,
     sys: &Sys,
 ) {
@@ -2758,6 +2813,20 @@ fn check_target(
             );
             return;
         }
+        if !erase && wrote {
+            m.problems.push(
+                about(
+                    ProblemCode::InUse,
+                    format!(
+                        "{who}: this session's restore wrote the target, and it is held now by something that isn't told for the restore's own ({}; on it: {}); nothing is done to it: if what holds it is the restore's, take that down by hand (umount, then `mdadm --stop`, `vgchange -an`, `cryptsetup close` or `zpool export`), else let go of it with the tool that made it, and run this again",
+                        t.in_use.join("; "),
+                        t.signatures.join("; ")
+                    ),
+                )
+                .with("uses", t.in_use.clone()),
+            );
+            return;
+        }
         if !erase {
             m.problems.push(
                 about(ProblemCode::Held, format!("{who}: the target is held ({}); give --erase {} to let go of what holds it and wipe it", t.in_use.join("; "), t.path())).with("uses", t.in_use.clone()),
@@ -2774,6 +2843,15 @@ fn check_target(
         } else {
             t.signatures.join("; ")
         };
+        if wrote {
+            m.problems.push(about(
+                ProblemCode::Other,
+                format!(
+                    "{who}: this session's restore wrote the target, and what is on it now isn't told for the restore's own ({what}): nothing is done to it; if something else wrote there since, the restore on it is damaged, and is to be made again from the start"
+                ),
+            ));
+            return;
+        }
         m.problems.push(
             about(
                 ProblemCode::NotBlank,
@@ -4438,7 +4516,7 @@ mod tests {
         assert!(!tg.is_ours(d, &ours), "a signature of 0 is no identity");
         let codes = |recorded: bool| {
             let mut m = Mapping::default();
-            check_target(d, tg, &o, &ours, false, recorded, &mut m, &s);
+            check_target(d, tg, &o, &ours, false, recorded, false, &mut m, &s);
             m.problems.iter().map(|p| p.code).collect::<Vec<_>>()
         };
         assert!(codes(false).contains(&C::NotBlank));

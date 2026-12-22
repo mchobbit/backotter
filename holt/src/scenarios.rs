@@ -43,6 +43,7 @@ mod kdelinux;
 mod linuxlite;
 mod luks_keys;
 mod mageia;
+mod mdwhole;
 mod mountviews;
 mod neon;
 mod obarun;

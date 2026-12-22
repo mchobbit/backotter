@@ -43,10 +43,21 @@ enum Pair {
     Unknown,
 }
 
+/// The guard's refusals: a disk that is offline or fails takes no command.
+const LEAVE_IT_OUT: &str =
+    "; if that disk doesn't answer (dmesg says), leave it out: give --disk for the others only";
+
+/// Whether D is an md array.
+fn is_array(d: &Dev) -> bool {
+    d.kname.starts_with("md") && !matches!(d.ty.as_str(), "disk" | "part")
+}
+
 /// The disk NAME, whose partitions the kernel doesn't show: WHAT is wrong, the
 /// WAY out, and how `unmounted` lists it.
 struct Hidden {
     name: String,
+    /// An md array, assembled by this open.
+    array: bool,
     fstype: &'static str,
     what: String,
     way: String,
@@ -735,7 +746,7 @@ impl<'a> Opener<'a> {
                 return refuse_dev(
                     "guard_failed",
                     &dev,
-                    format!("blockdev --setro {dev}: {}", o.why()),
+                    format!("blockdev --setro {dev}: {}{LEAVE_IT_OUT}", o.why()),
                 );
             }
             let ro = self.cmd(&["blockdev", "--getro", &dev]);
@@ -743,7 +754,7 @@ impl<'a> Opener<'a> {
                 return refuse_dev(
                     "guard_failed",
                     &dev,
-                    format!("{dev} isn't read-only after blockdev --setro"),
+                    format!("{dev} isn't read-only after blockdev --setro{LEAVE_IT_OUT}"),
                 );
             }
             self.opened.push(
@@ -792,7 +803,8 @@ impl<'a> Opener<'a> {
                 .is_some_and(|src| crate::parttable::under_gpt(&*src, &d.fstype))
     }
 
-    /// The whole disk D, of ALL, when its partitions aren't shown: refused,
+    /// The whole disk D, of ALL, or the md array D, when its partitions
+    /// aren't shown: refused,
     /// or, where the kernel doesn't take its table, noted with
     /// --allow-uncovered and listed (`coverage`).  One whose GPT has lost its
     /// start, or both copies, is noted: it was wiped, more often than not.
@@ -813,10 +825,21 @@ impl<'a> Opener<'a> {
                     .map(|x| x.name.as_str()),
             );
         }
-        let (what, way) = why.says(n, &paths);
+        let (what, mut way) = why.says(n, &paths);
         let name = &d.name;
+        let array = is_array(d);
+        // (This open stops the array again: what the kernel is told of it
+        // by hand doesn't last.)
+        if array && !matches!(why, Unshown::Unreadable) {
+            way = "if anything on it is still wanted, assemble the array by hand, repair its table and stop it again".into();
+        }
+        let out = if array {
+            "the array's disks"
+        } else {
+            "the disk"
+        };
         let lost = "so nothing on it would be opened or named";
-        if again(&why) {
+        if again(&why) && !array {
             return refuse_dev(
                 "partitions_unread",
                 name,
@@ -835,7 +858,7 @@ impl<'a> Opener<'a> {
                 "partitions_unread",
                 name,
                 format!(
-                    "{name}: {what}, {lost}: {way}, and try again; or leave the disk out (--allow-uncovered lists it instead)"
+                    "{name}: {what}, {lost}: {way}, and try again; or leave {out} out (--allow-uncovered lists it instead)"
                 ),
             );
         }
@@ -844,6 +867,7 @@ impl<'a> Opener<'a> {
         ));
         self.unshown.push(Hidden {
             name: name.clone(),
+            array,
             fstype: if unread { "unknown" } else { "gpt" },
             what,
             way,
@@ -984,7 +1008,20 @@ impl<'a> Opener<'a> {
         self.zfs_layer()?;
         self.refresh()?;
         self.btrfs_layer()?;
+        self.array_tables()?;
         self.d3()
+    }
+
+    /// `check_table` for the md arrays.
+    fn array_tables(&mut self) -> R<()> {
+        self.unshown.retain(|h| !h.array);
+        let mut seen = BTreeSet::new();
+        for d in self.devs.clone() {
+            if is_array(&d) && seen.insert(d.kname.clone()) {
+                self.check_table(&d, &[])?;
+            }
+        }
+        Ok(())
     }
 
     /// Everything but the guards undone, for the second pass.

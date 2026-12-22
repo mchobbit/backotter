@@ -511,6 +511,47 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
 }
 
 impl Builder<'_> {
+    /// A note for each whole disk being restored that was swap and has a
+    /// GPT with no partition: the dump has that table alone (`under_gpt`),
+    /// so the disk comes back as no swap.
+    fn swap_under_gpt(&mut self) {
+        let v = &self.layout.v;
+        let mut notes = Vec::new();
+        for d in arr(v, &["storage", "disks"]) {
+            let Some(n) = s(d, "name").filter(|n| self.names.dev(n).is_some()) else {
+                continue;
+            };
+            if !under_gpt(d, false) {
+                continue;
+            }
+            let lines: Vec<&Value> = arr(v, &["storage", "fstab"])
+                .iter()
+                .filter(|e| s(e, "type") == Some("swap"))
+                .collect();
+            let its = lines.iter().find(|e| s(e, "resolves_to") == Some(n));
+            let on = (arr(v, &["storage", "swaps"]).iter()).any(|e| s(e, "device") == Some(n));
+            if its.is_none() && !on {
+                continue;
+            }
+            // (udev names no UUID for a disk with a table and a swap: a line
+            // by one is tied to nothing.)
+            let line = its.or_else(|| {
+                let mut l = lines.iter().filter(|e| s(e, "resolves_to").is_none());
+                l.next().filter(|_| l.next().is_none())
+            });
+            let spec = line.and_then(|e| s(e, "spec"));
+            let names = spec.map_or(String::new(), |x| {
+                format!("; the restored fstab still names it ({x})")
+            });
+            let uuid = spec.and_then(|x| x.strip_prefix("UUID="));
+            let uuid = uuid.map_or(String::new(), |u| format!("-U {} ", u.trim_matches('"')));
+            notes.push(format!(
+                "{n}: it was swap on the disk itself, over a GPT with no partition, so the dump has that table and not the swap: it comes back as no swap{names}: make it again before booting the restored system (`mkswap {uuid}DISK`, which takes the table's place), or take its line out if it has one"
+            ));
+        }
+        self.notes.extend(notes);
+    }
+
     /// The plan's problem for each of `named` on a disk being restored (or a
     /// disk with nothing at all on it, which gets no target), or
     /// with --accept-empty the note of what comes back instead, and its
@@ -611,6 +652,7 @@ impl Builder<'_> {
                     .with("by", n.by.as_str()),
             );
         }
+        self.swap_under_gpt();
         for u in unused(&self.layout.v) {
             if self.names.dev(&u.dev).is_some() {
                 self.notes.push(format!(

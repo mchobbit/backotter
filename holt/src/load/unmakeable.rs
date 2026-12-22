@@ -54,6 +54,29 @@ pub(crate) fn why(v: &Value, d: &Value) -> Option<String> {
     })
 }
 
+/// The way out for the disk D whose table is an MBR with no partition and
+/// that is a member of an md array with metadata 1.2, which leaves the first
+/// 4 KiB alone: the table goes, the array stays (tested with it running:
+/// the dump and the restore after are whole).  Not for a disk with a boot
+/// loader there, which that signature starts.
+fn clear_mbr(d: &Value) -> Option<String> {
+    let c = d.get("content")?;
+    let loader = d.at(&["boot_code", "kind"]).and_then(Value::as_str);
+    let member = s(c, "type") == Some("linux_raid_member")
+        && ["metadata", "version"]
+            .iter()
+            .any(|k| s(c, k) == Some("1.2"));
+    let n = s(d, "name")?;
+    (member
+        && arr(d, &["partitions"]).is_empty()
+        && loader.is_none_or(|k| matches!(k, "none" | "unknown")))
+    .then(|| {
+        format!(
+            "clear that table on the source, which the array doesn't use, on each member that has one (`wipefs /dev/{n}` lists what is on the disk; `wipefs -b -f -o 0x1fe /dev/{n}`, the offset it lists for dos and only that line, clears it with the array running and keeps a copy of it in root's home)"
+        )
+    })
+}
+
 /// Where V's disk N, or a partition of it, was mounted or is by fstab.
 fn mounted(l: &Layout, n: &str) -> Vec<String> {
     let one = [n.to_string()];
@@ -309,6 +332,11 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
         .iter()
         .filter_map(|d| {
             let (n, why) = (s(d, "name")?, why(v, d)?);
+            if let Some(clear) = clear_mbr(d) {
+                return Some(format!(
+                    "{n}: {why}: bko-holt load can't make such a table again, and refuses this layout; {clear}, then dump and back up again"
+                ));
+            }
             Some(format!(
                 "{n}: {why}: bko-holt load can't make such a table again, and refuses this layout unless it is run by hand and told to leave that disk out (--leave-out-disk {n}); if it holds anything wanted, move that to a filesystem on a partition, or on a disk with no table; then, or if it doesn't, dump again (--exclude-disk {n} leaves it out)"
             ))
@@ -364,6 +392,10 @@ impl Builder<'_> {
                 || super::unbacked::own_tree(&self.layout.v).is_some();
             let way = match leave_out(self.layout, n) {
                 // (`leave_out_disks` has its own rule there.)
+                Some(Err(need)) if !own && clear_mbr(d).is_some() => format!(
+                    "{need}, so it can't be left out: {}, then dump and back up again",
+                    clear_mbr(d).unwrap_or_default()
+                ),
                 Some(Err(need)) if !own => format!(
                     "{need}, so it can't be left out: make that anew on a partition, or on a disk with no table, then dump and back up again"
                 ),

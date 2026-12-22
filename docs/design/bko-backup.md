@@ -1921,7 +1921,8 @@ this spec left it open:
   at a terminal setup asks at once whether to type the login's password
   again or to make a new repository there, before the repository's password
   and everything after it; with `--answers` it notes that it may be the
-  login, and the making of the repository fails.
+  login, and the making of the repository fails with an error that says to
+  check the user's name and password.
 - No core file: bko-backup sets its core size limit to 0 for itself and
   what it starts (rustic-bko and bko-holt have the passwords in memory, a
   login in their environment; hooks have the limit too), and the service
@@ -1955,6 +1956,32 @@ this spec left it open:
   half (setup, run, check, status with a login) is
   `backup/tests/setup_whole.rs`, against a small rest-server: the stick a
   run and `bko-backup stick` write is searched there for the password.
+- BB12's proof end to end (2026-12-22, Chopin, `bb12e2`, dfe1ebd8, 33
+  checks, PASS): debian13 backed up by bko-backup itself to a rest-server
+  on the host that wants a login, with a rescue stick (the 2026-12-17
+  image) plugged in; the rescuer then boots that same stick as the last run
+  left it, with this branch's bko-rescue and bko-holt put on it over SSH.
+  Setup: a wrong login password exits 1, no repository, no `rest-url`,
+  the last line saying to check the login (it was rustic-bko's "Backoff
+  failed" alone until this proof: dfe1ebd8); a login file of mode 644
+  exits 2; the right one makes the repository, `rest-url` 0600.  Then a
+  run by hand, one with the server's password changed (exit 1
+  `no_repository`, "a login it refused" among the causes), `check --full`,
+  a run by the timer's service, `status` and `status --json`.  At
+  bko-rescue a wrong password is refused (401), the right one typed, and
+  the last backup restored: fsmeta 0 differences, the disk boots, the
+  dumps agree.
+  The login's password: in none of 300 command lines sampled in the guest
+  and 46 on the image; in no process's environment in the guest but
+  rustic-bko's; in one file of the guest's 29339, `rest-url`; not in the
+  journal, the stick's partition (raw, before and after the restore), its
+  system.json (the last run's own, byte for byte), `status`, the runs'
+  documents, the server's logs or repository, nor this run's logs.  The
+  image is from before `--repo-file`, and the runs say so
+  (`rest_login_unsupported`).  Full screen the same: `bb12f1` (46c9b0e5,
+  its bko-holt and bko-rescue the same bytes).  Without a login, as
+  before: `bb12l2` (debian12, a local drive, BB7's proof again: 40 checks,
+  PASS) and `bb12p1` (bko-rescue from a repository by its path, PASS).
 - Root on the machine can read the password: an unattended backup needs
   it, and root can read the files anyway.  The repository holds a copy of
   the password file, encrypted by itself; a restore gives it back, so the

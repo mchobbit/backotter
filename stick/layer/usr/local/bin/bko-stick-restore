@@ -1943,7 +1943,7 @@ if "$STACKSPY" needs-keys "$LAYOUT"; then
     [[ ($rc -eq 0 || $rc -eq 4) && -s $WORK/plan-keys.json ]] ||
         die "bko-holt load can't plan the restore (exit $rc): $(grep . "$WORK/plan-keys.err" | tail -n 2 | tr '\n' ' '); nothing was changed"
     ask_keys "$WORK/plan-keys.json"
-    "$STACKSPY" tokens "$WORK/plan-keys.json" "$LAYOUT" >"$WORK/tokens.txt" 2>>"$LOG" ||
+    "$STACKSPY" tokens "$WORK/plan-keys.json" "$LAYOUT" "${HDRS:-/run/backotter/none}" >"$WORK/tokens.txt" 2>>"$LOG" ||
         say "WARNING: can't read which enrolments (TPM2, FIDO2, ...) the restore loses; check each encrypted volume's after it"
     while IFS= read -r line; do TOKENS+=("$line"); done <"$WORK/tokens.txt"
     for x in ${TOKENS[@]+"${TOKENS[@]}"}; do
@@ -2094,7 +2094,7 @@ STEP="waiting for confirmation"
     done
     for d in ${LUKSDEF[@]+"${LUKSDEF[@]}"}; do
         echo
-        echo "Encrypted with cryptsetup's defaults (--accept-luks-defaults): $d.  The backup couldn't read how that volume was made, so its cipher, key size, passphrase cost, tokens and options (such as allow-discards) are not kept.  Its files are restored."
+        echo "Encrypted with cryptsetup's defaults (--accept-luks-defaults): $d.  The backup couldn't read how that volume was made, so its cipher, key size, passphrase cost, tokens and options (such as allow-discards) are not kept.  Its old passphrases and recovery key don't open it, and a TPM2, FIDO2 or clevis enrolment it had has to be made again.  Its files are restored."
     done
     echo
     echo "What goes onto them (bko-holt load's plan):"

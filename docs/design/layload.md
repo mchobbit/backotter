@@ -1064,7 +1064,11 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   file, the copy whose checksum is right, never worked out from sizes,
   since what is cleared before a kept header goes on (`kept_wipe`) depends
   on it.  Where neither copy can be read, that is `luks_unread` too, and
-  the flag makes the container anew, the kept header not written back.
+  the flag makes the container anew, the kept header not written back;
+  not on Ubuntu Core or GNOME OS, whose TPM and recovery keys open only the
+  source's volume key: there the problem stays.  Where GRUB reads /boot from
+  a container made so, its passphrase's keyslot is PBKDF2 (GRUB before 2.14
+  opens no argon2id one).
   Each stage needs the same.
 - `--leave-out-disk SRC`: a backup that is the system's own tree only:
   SteamOS (steamos.md), and since 2026-12-15 (audit r2bugreport-1, -2;

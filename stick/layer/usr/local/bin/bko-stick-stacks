@@ -34,11 +34,12 @@ for bash's `read`.
       NAMES and DEVICES space-separated, HOLDS comma-separated ("-" for
       none), HEADER the kept LUKS2 header's file in HDRDIR for a kept one
       ("-" otherwise).
-  bko-stick-stacks tokens PLAN LAYOUT
+  bko-stick-stacks tokens PLAN LAYOUT [HDRDIR]
       The enrolments to make again after the restore: the plan's `tokens`
       (containers made anew), and each kept LUKS2 header's TPM2, FIDO2,
       PKCS#11 or clevis token (sealed to the old machine, or to a key it may
-      not have):  CONTAINER KIND KEPT
+      not have):  CONTAINER KIND KEPT.  A kept header whose metadata the
+      dump couldn't read has its tokens read from its file in HDRDIR.
   bko-stick-stacks esp-unmounted PLAN TARGET
       Each directory load's text plan installs a boot loader on as the ESP
       with no vfat mounted there under TARGET (esp_unmounted): none is fine.
@@ -84,7 +85,9 @@ for bash's `read`.
 """
 
 import copy
+import hashlib
 import json
+import os
 import random
 import re
 import shlex
@@ -1039,7 +1042,38 @@ def keys(plan_path, layout_path, hdrdir):
     return 0
 
 
-def tokens(plan_path, layout_path):
+def header_tokens(path):
+    """The tokens in the LUKS2 header backup PATH: those of its newest whole
+    copy, the one a restore uses (holt/src/luksheader.rs, read_kept); none
+    when no copy can be read."""
+    try:
+        with open(path, "rb") as f:
+            b = f.read(8 << 20)
+    except OSError:
+        return []
+
+    def copy_at(at):
+        size = int.from_bytes(b[at + 8:at + 16], "big")
+        c = b[at:at + size]
+        if (c[:6] != (b"SKUL\xba\xbe" if at else b"LUKS\xba\xbe") or not 4096 < size <= 4 << 20 or
+                hashlib.sha256(c[:448] + bytes(64) + c[512:]).digest() != c[448:480]):
+            return None
+        try:
+            toks = list(json.loads(c[4096:].split(b"\0", 1)[0])["tokens"].values())
+        except (ValueError, KeyError, AttributeError, TypeError):
+            toks = None
+        return size, int.from_bytes(c[16:24], "big"), toks
+
+    first = copy_at(0)
+    # The second is where a whole first one ends, else at any header size.
+    others = [copy_at(at) for at in ([first[0]] if first else [1 << n for n in range(14, 23)])]
+    whole = [c for c in [first] + [c for c in others if c][:1] if c and c[2] is not None]
+    if not whole:
+        return []
+    return [t for t in max(whole, key=lambda c: c[1])[2] if isinstance(t, dict)]
+
+
+def tokens(plan_path, layout_path, hdrdir=None):
     p = load(plan_path)
     d = load(layout_path)
     seen = set()
@@ -1061,7 +1095,10 @@ def tokens(plan_path, layout_path):
         dev = h.get("device")
         k, part = devs.get(dev, (None, None))
         c = ((part or k) or {}).get("content") or {}
-        for t in c.get("tokens") or []:
+        toks = c.get("tokens") or []
+        if c.get("json_error") and hdrdir and h.get("file"):
+            toks = header_tokens(os.path.join(hdrdir, h["file"]))
+        for t in toks:
             kind = str(t.get("type") or "")
             if kind in HW_TOKENS or kind.startswith("clevis"):
                 name = crypt_names.get(dev) or h.get("label") or dev
@@ -1118,7 +1155,7 @@ def main(argv):
             return heal(*args)
         if cmd == "keys" and len(args) == 3:
             return keys(*args)
-        if cmd == "tokens" and len(args) == 2:
+        if cmd == "tokens" and len(args) in (2, 3):
             return tokens(*args)
         if cmd == "esp-unmounted" and len(args) == 2:
             return esp_unmounted(*args)

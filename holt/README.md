@@ -548,7 +548,12 @@ and of the container opened on it, so what was in it fits; where the dump
 doesn't show them, the flag is refused too.  A header the dump kept is
 written back as ever, without the flag: load reads its metadata from the
 kept file, and only where that can't be read either does the flag make the
-container anew, without the kept header (`src/load/luksunread.rs`).
+container anew, without the kept header (`src/load/luksunread.rs`); never
+on Ubuntu Core or GNOME OS, whose TPM and recovery keys open only the
+source's volume key.  Where GRUB reads /boot from the container, its
+passphrase's keyslot is PBKDF2.  A kept header with a LUKS2 requirement no
+cryptsetup restores (`opal`, `offline-reencrypt`) is a problem too
+(`kept_header_requirement`).
 
 A filesystem the source had mounted where no fstab line mounts anything (a
 mount by hand, a `.mount` unit), on a device load formats, is mounted at

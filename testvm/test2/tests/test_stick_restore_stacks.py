@@ -9,6 +9,7 @@ too) and python3; the degraded build's lines (an associative array, ${x^})
 want bash 4.4 or newer, as the rescue image has, and skip without it."""
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -984,6 +985,39 @@ class KeysTokens(unittest.TestCase):
         r = stacks("tokens", self.t / "p.json", self.t / "l.json")
         self.assertEqual(r.stdout.splitlines(), ["cryptsrv\tsystemd-fido2\tno", "cryptroot\tsystemd-tpm2\tyes"],
                          "a kept header's recovery key still works: not listed")
+
+    def test_tokens_of_a_kept_header_the_dump_couldnt_read(self):
+        # Its metadata isn't in the layout: its tokens come from its file,
+        # from the copy a restore uses.
+        def copy(at, seq, *kinds):
+            h = bytearray(16384)
+            h[:6] = b"SKUL\xba\xbe" if at else b"LUKS\xba\xbe"
+            h[8:16], h[16:24] = (16384).to_bytes(8, "big"), seq.to_bytes(8, "big")
+            j = json.dumps({"tokens": {str(i): {"type": k} for i, k in enumerate(kinds)}}).encode()
+            h[4096:4096 + len(j)] = j
+            h[448:480] = hashlib.sha256(h).digest()
+            return bytes(h)
+
+        def damaged(c):
+            return c[:5000] + b"x" + c[5001:]
+
+        layout = {"storage": {
+            "luks_headers": [{"device": "vda3", "file": "h.img", "label": None}],
+            "disks": [{"name": "vda", "partitions": [{"name": "vda3", "content": {
+                "type": "crypto_LUKS", "json_error": "bad"}}]}],
+            "dm_devices": [{"name": "dm-0", "slaves": ["vda3"], "dm": {"target": "crypt", "dm_name": "cryptroot"}}]}}
+        (self.t / "p.json").write_text("{}")
+        (self.t / "l.json").write_text(json.dumps(layout))
+        tpm, fido = "systemd-tpm2", "systemd-fido2"
+        for one, two, want in (
+                (damaged(copy(0, 9, fido)), copy(1, 3, tpm, "systemd-recovery"), [tpm]),
+                (copy(0, 3, fido), copy(1, 4, tpm), [tpm]),
+                (copy(0, 4, tpm), copy(1, 3, fido), [tpm]),
+                (damaged(copy(0, 3, tpm)), damaged(copy(1, 3, tpm)), [])):
+            (self.t / "h.img").write_bytes(one + two)
+            r = stacks("tokens", self.t / "p.json", self.t / "l.json", self.t)
+            self.assertEqual((r.returncode, r.stdout.splitlines()),
+                             (0, ["cryptroot\t%s\tyes" % k for k in want]), r.stderr)
 
     def test_luks1_other_keyslots(self):
         # LUKS1 is made anew with one passphrase: its other keyslots are listed.

@@ -487,7 +487,9 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     known, so they don't come back; its UUID, label and
                     subsystem do, and its data offset and sector size,
                     worked out from the opened container (refused where the
-                    dump doesn't show them).  Not needed where the dump kept
+                    dump doesn't show them, and on Ubuntu Core and GNOME OS,
+                    whose TPM and recovery keys open only the source's
+                    volume key).  Not needed where the dump kept
                     the header, unless its file can't be read either: then
                     the header isn't written back.  Give every stage the
                     same

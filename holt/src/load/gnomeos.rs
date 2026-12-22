@@ -328,7 +328,9 @@ impl Builder<'_> {
         }
         let encrypted = g.at(&["root", "encrypted"]) == Some(&Value::Bool(true));
         let sb = self.layout.v.at(&["firmware", "secure_boot"]) == Some(&Value::Bool(true));
-        if encrypted {
+        // (A kept header nothing can read isn't written back: `luks_unread`.)
+        let unread = super::luksunread::kept_unread(&self.layout.v);
+        if encrypted && !unread {
             let tokens = strs(g.at(&["root", "luks_tokens"]));
             self.notes.push(format!(
                 "GNOME OS: the root's LUKS2 header comes back byte for byte{}: load opens it with the recovery key as text (--key-file {}=FILE: the dashed groups exactly, no newline, as `printf %s KEY > FILE` writes them). The header file the dump kept must be kept with the dump: load reads it beside the layout, or in --luks-header-dir",
@@ -342,7 +344,7 @@ impl Builder<'_> {
             if self.opts.fitting() {
                 self.notes.push(format!("GNOME OS, {}: only the root changes size; the /usr slots and their verity partitions are exact. The GPT changes with it: PCR 5 wasn't in pcrlock's policy on GN1's guest (OVMF's log: PCR 3 alone), so there the restored root unlocked as before; on a real machine that's unconfirmed, and the recovery key may be asked for once", self.opts.fit_flags()));
             }
-        } else {
+        } else if !encrypted {
             self.notes.push("GNOME OS (unencrypted): the root is restored file for file and the /usr slots byte for byte; it boots on any UEFI machine whose Secure Boot is off or has GNOME's keys".into());
         }
         if sb {

@@ -30,6 +30,27 @@ pub(crate) fn unread(c: &Value) -> Option<String> {
 /// read either (why).
 pub(crate) const KEPT_UNREAD: &str = "kept_header_unread";
 
+/// The system of layout V whose LUKS2 containers open with keys sealed to
+/// their volume key (a TPM's, the recovery key): made anew they would open
+/// with none of them, so --accept-luks-defaults doesn't make them.
+pub(crate) fn sealed_system(v: &Value) -> Option<&'static str> {
+    if super::snapcore::of(v).is_some() {
+        Some("Ubuntu Core")
+    } else if super::gnomeos::of(v).is_some() {
+        Some("GNOME OS")
+    } else {
+        None
+    }
+}
+
+/// Whether layout V has a kept header nothing can read (`KEPT_UNREAD`), so
+/// it isn't written back.
+pub(crate) fn kept_unread(v: &Value) -> bool {
+    let mut any = false;
+    each_device(v, &mut |d| any |= d.at(&["content", KEPT_UNREAD]).is_some());
+    any
+}
+
 /// The room for keyslots, past both metadata copies, a container made anew
 /// needs: a passphrase's, a key file's and a temporary key's (258048 bytes
 /// each for a 64-byte volume key).
@@ -99,7 +120,8 @@ pub(crate) fn geometry(v: &Value, dev: &str) -> Result<(u64, u64), String> {
 /// header's content read from its file (`--luks-header-dir`, or beside the
 /// layout), another's `segments` from `geometry`.  A kept header whose file
 /// is there and can't be read either gets `KEPT_UNREAD`, and with
-/// --accept-luks-defaults is made anew: `storage.luks_headers` drops it.
+/// --accept-luks-defaults is made anew: `storage.luks_headers` drops it (but
+/// on a `sealed_system`, which stays refused).
 /// None when there is nothing to add, so any other dump's layout is as it
 /// was, byte for byte.
 pub(crate) fn completed(v: &Value, opts: &Options) -> Option<Value> {
@@ -133,7 +155,7 @@ pub(crate) fn completed(v: &Value, opts: &Options) -> Option<Value> {
                 Err(e) => {
                     c.put(KEPT_UNREAD, e);
                     let given = &opts.accept_luks_defaults;
-                    if given.contains(&dev) || given.contains(&name) {
+                    if sealed_system(v).is_none() && (given.contains(&dev) || given.contains(&name)) {
                         dropped.push(dev.clone());
                     }
                 }

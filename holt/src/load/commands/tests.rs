@@ -16375,8 +16375,12 @@ fn luks2_with_unread_metadata_is_refused_unless_the_defaults_are_accepted() {
     assert_eq!(n.len(), 1, "{:?}", a.notes);
     assert_eq!(
         n[0].text,
-        "--accept-luks-defaults: vda2 (/dev/vdb2): the dump couldn't read its LUKS2 header's metadata (unexpected character at 0), so it is made with cryptsetup's defaults: the source's cipher, key size, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards) aren't kept; its data offset (16777216 bytes) and sector size (512) are worked out from the opened container's"
+        "--accept-luks-defaults: vda2 (/dev/vdb2): the dump couldn't read its LUKS2 header's metadata (unexpected character at 0), so it is made with cryptsetup's defaults: the source's cipher, key size, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards) aren't kept; its data offset (16777216 bytes) and sector size (512) are worked out from the opened container's; it has a new volume key and opens only with the keys this restore gives it: its old passphrases and recovery key don't open it, and a TPM2, FIDO2, PKCS#11 or clevis enrolment it had is gone (enrol it again on the restored system, with systemd-cryptenroll or clevis)"
     );
+    // crypttab asks for the token: said too.
+    let tpm = data_luks(LUKS2_UNREAD, None, &["luks", "tpm2-device=auto"]);
+    let (_, n) = luks_unread_of(&built_from(&tpm, &["--accept-luks-defaults", "vda2"]));
+    assert!(n[0].text.ends_with("; crypttab's tpm2-device=auto finds no token on it until then"), "{}", n[0].text);
     assert_eq!(every_step(&a), every_step(&b));
     assert_eq!(a.notes.len(), b.notes.len() + 1);
     assert_eq!(
@@ -16521,7 +16525,9 @@ fn data_luks_kept(header: &str, dir: &std::path::Path, bytes: &[u8], missing: bo
     v.compact()
 }
 
-const KEPT_JSON: &str = r#"{"keyslots":{"0":{"type":"luks2","key_size":64,"area":{"type":"raw","offset":"32768","size":"258048","encryption":"aes-xts-plain64","key_size":64},"kdf":{"type":"argon2id","time":4,"memory":1048576,"cpus":4,"salt":""}}},"tokens":{},"segments":{"0":{"type":"crypt","offset":"8388608","size":"dynamic","iv_tweak":"0","encryption":"aes-xts-plain64","sector_size":512}},"digests":{},"config":{"json_size":"12288","keyslots_size":"8355840"}}"#;
+fn kept_json() -> String {
+    crate::luksheader::sample::json(8 << 20, 8355840)
+}
 
 /// The adversarial review's S2-1: a kept header whose metadata the dump
 /// couldn't read is written back as any other, what its volume key would
@@ -16535,7 +16541,7 @@ fn a_kept_header_of_unread_metadata_is_read_from_its_file() {
     let extra = ["--luks-header-dir", &dir, "--key-file", "data=/k/pw"];
     let read = r#", "header_size": 16384, "keyslots_size": "8355840", "segments": [{"id": "0", "type": "crypt", "offset": "8388608", "size": "dynamic", "encryption": "aes-xts-plain64", "sector_size": 512, "integrity": null}], "keyslots": [], "tokens": [], "config_flags": []"#;
     for first_whole in [true, false] {
-        let file = crate::luksheader::sample::backup(DATA_UUID, KEPT_JSON, first_whole);
+        let file = crate::luksheader::sample::backup(DATA_UUID, &kept_json(), first_whole);
         let want = built_completed(&data_luks_kept(read, t.path(), &file, false), &extra);
         assert!(want.problems.is_empty(), "{:?}", want.problems);
         let j = data_luks_kept(LUKS2_UNREAD, t.path(), &file, false);
@@ -16560,7 +16566,7 @@ fn a_kept_header_of_unread_metadata_is_read_from_its_file() {
 fn a_kept_header_of_unread_metadata_needs_its_file() {
     let t = crate::testutil::TempDir::new("kept-unread-gone");
     let dir = t.path().to_str().unwrap().to_string();
-    let file = crate::luksheader::sample::backup(DATA_UUID, KEPT_JSON, true);
+    let file = crate::luksheader::sample::backup(DATA_UUID, &kept_json(), true);
     let j = data_luks_kept(LUKS2_UNREAD, t.path(), &file, true);
     for flag in [&[][..], &["--accept-luks-defaults", "vda2"]] {
         let mut extra = vec!["--luks-header-dir", &dir, "--key-file", "data=/k/pw"];
@@ -16578,13 +16584,13 @@ fn a_kept_header_of_unread_metadata_needs_its_file() {
 fn a_kept_header_nothing_can_read_is_made_anew_only_on_the_flag() {
     let t = crate::testutil::TempDir::new("kept-unread-both");
     let dir = t.path().to_str().unwrap().to_string();
-    let mut whole = crate::luksheader::sample::backup(DATA_UUID, KEPT_JSON, false);
+    let mut whole = crate::luksheader::sample::backup(DATA_UUID, &kept_json(), false);
     whole[16384 + 4096] ^= 1;
-    let no_segment = crate::luksheader::sample::backup(DATA_UUID, r#"{"segments":{}}"#, true);
-    let other = crate::luksheader::sample::backup("0b0b0b0b-0000-4000-8000-000000000009", KEPT_JSON, true);
+    let odd = crate::luksheader::sample::backup(DATA_UUID, &crate::luksheader::sample::json(8 << 20 | 1, 1), true);
+    let other = crate::luksheader::sample::backup("0b0b0b0b-0000-4000-8000-000000000009", &kept_json(), true);
     for (file, why) in [
-        (&whole, "neither copy of the header in its file is whole"),
-        (&no_segment, "doesn't say where its data starts"),
+        (&whole, "neither copy of the header in its file can be read"),
+        (&odd, "doesn't say where its data starts"),
         (&other, "has another UUID"),
     ] {
         let j = data_luks_kept(LUKS2_UNREAD, t.path(), file, false);
@@ -16593,6 +16599,8 @@ fn a_kept_header_nothing_can_read_is_made_anew_only_on_the_flag() {
         let (p, _) = luks_unread_of(&b);
         assert!(p.len() == 1 && b.problems.len() == 1, "{:?}", b.problems);
         assert!(p[0].text.contains(why) && p[0].text.contains("isn't written back"), "{}", p[0].text);
+        // It was kept: keeping it is no advice.
+        assert!(p[0].text.contains("put a good backup of that header back on the source") && !p[0].text.contains("--keep-luks-header"), "{}", p[0].text);
         let c = every_command(&b);
         assert!(!c.contains("luksHeaderRestore") && !c.contains("luksFormat"), "{c}");
         let a = built_completed(&j, &[dir[0], dir[1], "--accept-luks-defaults", "vda2"]);
@@ -16725,12 +16733,7 @@ fn corpus_containers_of_unread_metadata_plan_as_they_were() {
             let h = v.at_mut(&["storage", "luks_headers", &at]).unwrap();
             let (_, c) = was.iter().find(|(d, _)| h.get_str("device") == Some(d)).unwrap();
             let seg = c.at(&["segments", "0"]).unwrap();
-            let json = format!(
-                r#"{{"keyslots":{{}},"tokens":{{}},"segments":{{"0":{{"type":"crypt","offset":"{}","size":"dynamic","encryption":"aes-xts-plain64","sector_size":{}}}}},"digests":{{}},"config":{{"json_size":"12288","keyslots_size":"{}"}}}}"#,
-                num(seg, "offset").unwrap(),
-                num(seg, "sector_size").unwrap(),
-                num(c, "keyslots_size").unwrap()
-            );
+            let json = crate::luksheader::sample::json(num(seg, "offset").unwrap(), num(c, "keyslots_size").unwrap());
             let b = crate::luksheader::sample::backup(c.get_str("uuid").unwrap(), &json, false);
             std::fs::write(t.path().join(h.get_str("file").unwrap()), &b).unwrap();
             h.put("sha256", crate::bytes::sha256_hex(&b));
@@ -16808,6 +16811,115 @@ fn an_unread_container_is_fitted_as_a_read_one() {
         n += usize::from(b.v.is_some());
     }
     assert!(n >= 5, "{n}");
+}
+
+/// GRUB reads /boot through an unread container made anew: its passphrase's
+/// keyslot is PBKDF2, the only kind GRUB before 2.14 opens, typed, given or
+/// beside a key file's; without that, cryptsetup's default.
+#[test]
+fn an_unread_container_grub_opens_gets_pbkdf2() {
+    let v = luks2_dumps().into_iter().find(|(g, _)| g == "elementary8-luks").unwrap().1;
+    let (bad, was) = unread_metadata(&v);
+    let mut inside = bad.clone();
+    inside.at_mut(&["storage", "mounts"]).unwrap().as_array_mut().unwrap().retain(|m| m.get_str("target") != Some("/boot"));
+    let mut keyed = inside.clone();
+    keyed.at_mut(&["storage", "crypttab", "0"]).unwrap().put("key_file", "/etc/keys/root.key");
+    let flag = ["--accept-luks-defaults", was[0].0.as_str()];
+    let given = [flag[0], flag[1], "--key-file", "cryptdata=/k/pw"];
+    for (what, v, args, pbkdf2) in [
+        ("/boot outside", &bad, &flag[..], 0),
+        ("typed", &inside, &flag[..], 1),
+        ("given", &inside, &given[..], 1),
+        ("a key file", &keyed, &flag[..], 2),
+    ] {
+        let b = built_completed(&v.compact(), args);
+        let slots: Vec<String> = every_command(&b)
+            .lines()
+            .filter(|l| l.contains("--pbkdf=pbkdf2") && (l.contains("luksFormat") || l.contains("luksAddKey")))
+            .map(str::to_string)
+            .collect();
+        assert_eq!(slots.len(), pbkdf2, "{what}: {}", every_command(&b));
+        let (p, n) = luks_unread_of(&b);
+        assert!(p.is_empty(), "{what}: {p:?}");
+        assert_eq!(n[0].text.contains("GRUB before 2.14 opens no other"), pbkdf2 > 0, "{what}: {}", n[0].text);
+    }
+    // Its metadata read, the source's own PBKDF, as ever.
+    let mut read = v.clone();
+    read.at_mut(&["storage", "mounts"]).unwrap().as_array_mut().unwrap().retain(|m| m.get_str("target") != Some("/boot"));
+    assert_eq!(luks_format_of(&built_from(&read.compact(), &[])), luks_format_of(&built_from(&v.compact(), &[])));
+}
+
+/// Ubuntu Core and GNOME OS, their kept headers' both copies unreadable: the
+/// flag can't help (`accept` false: a new volume key would leave the TPM's
+/// and the recovery key useless), nothing says no header was kept, or that
+/// it comes back.
+#[test]
+fn a_sealed_systems_unreadable_kept_header_is_refused_with_the_flag_too() {
+    let t = crate::testutil::TempDir::new("sealed-unread");
+    let dir = t.path().to_str().unwrap();
+    for (guest, os) in [("uc24-fde", "Ubuntu Core"), ("gnomeos51-tpm", "GNOME OS")] {
+        let mut v = luks2_dumps().into_iter().find(|(g, _)| g == guest).unwrap().1;
+        let (_, was) = unread_metadata(&v);
+        for h in v.at_mut(&["storage", "luks_headers"]).unwrap().as_array_mut().unwrap() {
+            let (_, c) = was.iter().find(|(d, _)| h.get_str("device") == Some(d)).unwrap();
+            let mut b = crate::luksheader::sample::backup(c.get_str("uuid").unwrap(), &kept_json(), false);
+            b[16384 + 4096] ^= 1;
+            std::fs::write(t.path().join(h.get_str("file").unwrap()), &b).unwrap();
+            h.put("sha256", crate::bytes::sha256_hex(&b));
+        }
+        let (bad, _) = unread_metadata(&v);
+        for flag in [false, true] {
+            let mut args = vec!["--luks-header-dir", dir];
+            if flag {
+                for (d, _) in &was {
+                    args.extend(["--accept-luks-defaults", d.as_str()]);
+                }
+            }
+            let b = built_completed(&bad.compact(), &args);
+            let (p, n) = luks_unread_of(&b);
+            assert!(p.len() == was.len() && n.is_empty(), "{guest}: {:?}", b.problems);
+            for p in &p {
+                assert!(p.fields.iter().any(|(k, v)| k == "accept" && v.as_bool() == Some(false)), "{guest}");
+                assert!(p.text.contains(&format!("nor the recovery key of {os} open")), "{guest}: {}", p.text);
+            }
+            assert!(!b.problems.iter().any(|x| x.contains("kept no LUKS2 header")), "{guest}: {:?}", b.problems);
+            assert!(!b.notes.iter().any(|x| x.contains("byte for byte") && x.contains("LUKS2 header")), "{guest}: {:?}", b.notes);
+            let c = every_command(&b);
+            assert!(!c.contains("luksFormat") && !c.contains("luksHeaderRestore"), "{guest}: {c}");
+        }
+    }
+}
+
+/// A kept header with a requirement: one no cryptsetup restores is refused
+/// before the wipe, another only said; the dump's metadata read or not.
+#[test]
+fn a_kept_headers_requirements_are_judged_at_plan_time() {
+    let t = crate::testutil::TempDir::new("kept-req");
+    let dir = t.path().to_str().unwrap();
+    for (req, refused, noted) in [
+        ("", false, false),
+        (r#"{"mandatory":[]}"#, false, false),
+        (r#"{"optional":["x"]}"#, false, false),
+        (r#"{"mandatory":["opal"]}"#, true, false),
+        (r#"{"mandatory":["offline-reencrypt"]}"#, true, false),
+        (r#"{"mandatory":["inline-hw-tags"]}"#, false, true),
+        (r#"{"mandatory":["online-reencrypt-v2"]}"#, false, false),
+        (r#"{"mandatory":["future"]}"#, false, true),
+        (r#"{"mandatory":["future","opal"]}"#, true, false),
+    ] {
+        let json = if req.is_empty() { kept_json() } else { kept_json().replacen(r#""config":{"#, &format!(r#""config":{{"requirements":{req},"#), 1) };
+        let file = crate::luksheader::sample::backup(DATA_UUID, &json, false);
+        let read = format!(
+            r#", "header_size": 16384, "keyslots_size": "8355840", "segments": [{{"id": "0", "type": "crypt", "offset": "8388608", "size": "dynamic", "integrity": null}}], "config_requirements": {}"#,
+            if req.is_empty() { "null" } else { req }
+        );
+        for header in [LUKS2_UNREAD, &read] {
+            let b = built_completed(&data_luks_kept(header, t.path(), &file, false), &["--luks-header-dir", dir, "--key-file", "data=/k/pw"]);
+            let p = b.coded_problems().0.into_iter().filter(|p| p.code == ProblemCode::KeptHeaderRequirement).count();
+            let n = b.coded_notes().iter().filter(|n| n.code == NoteCode::KeptHeaderRequirement).count();
+            assert_eq!((p, n, b.problems.len()), (usize::from(refused), usize::from(noted), usize::from(refused)), "{req}: {:?}", b.problems);
+        }
+    }
 }
 
 /// Audit mut-6: `UPDATE_INITRAMFS_RESUME` has no trap.  Stopped while

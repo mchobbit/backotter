@@ -7,6 +7,8 @@
 //! - `known`: `known.tsv`, and the panic hook stacked over libFuzzer's that
 //!   lets a known panic unwind (counted in `JOB/known-hits.tsv`) and aborts
 //!   on any other;
+//! - `sites`: the bugs this fuzz job has recorded already, survived the
+//!   same way when it starts its fuzzer again;
 //! - `finding`: an oracle's finding (a differential, an invariant, a
 //!   planted secret that survived), raised as a panic under libFuzzer;
 //! - `sig`: a crash's or a finding's signature (§5.2) from its log;
@@ -33,6 +35,7 @@ pub mod registry;
 pub mod rescue;
 pub mod seeds;
 pub mod sig;
+pub mod sites;
 pub mod util;
 
 pub use finding::{Finding, Verdict};
@@ -73,13 +76,14 @@ pub fn run(name: &str, data: &[u8]) -> Verdict {
 
 /// `run` for a `fuzz_target!`: a finding becomes a panic (which
 /// libFuzzer's hook turns into a crash with the finding's text, the
-/// signature's input).
+/// signature's input), but one this job has recorded already (`sites`),
+/// after which the input passes.
 ///
 /// # Panics
 ///
 /// On a finding, and as `run`.
 pub fn fuzz(name: &str, data: &[u8]) {
     if let Err(f) = run(name, data) {
-        panic!("{f}");
+        let _ = known::catch::<()>(|| panic!("{f}"));
     }
 }

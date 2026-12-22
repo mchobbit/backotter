@@ -7,7 +7,9 @@
 //! `known.tsv` panic row (its file, its line, its message's start) is
 //! silent and unwinds, `catch` catches it and counts it (`known-hits.tsv`
 //! in `$OG2_JOB_DIR`, the first input of each kept under `known/`); any
-//! other panic goes to the hook below, which aborts under libFuzzer.
+//! other panic goes to the hook below, which aborts under libFuzzer,
+//! unless this job has recorded it already (`sites`): that one is counted
+//! there, and ends the input where the abort would have.
 //!
 //! known.tsv's columns (tab-separated; `#` lines are comments):
 //!
@@ -23,7 +25,7 @@
 //!
 //! The hook matches panic rows only; SIG rows are og2's dedup's (og2lib).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -168,11 +170,15 @@ pub fn matching(rows: &[Row], file: &str, line: u32, message: &str) -> Option<us
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Caught {
     Known(usize),
+    /// Recorded by this job already (`sites`).
+    Site,
     Other,
 }
 
 thread_local! {
     static LAST: RefCell<Option<Caught>> = const { RefCell::new(None) };
+    /// The `catch` calls on this thread's stack.
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
     static INPUT: RefCell<(String, Vec<u8>)> = const { RefCell::new((String::new(), Vec::new())) };
 }
 
@@ -203,11 +209,15 @@ pub fn install() {
     ONCE.call_once(|| {
         let below = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            let (file, line) = info.location().map_or((String::new(), 0), |l| (l.file().to_string(), l.line()));
+            let (file, line, col) =
+                info.location().map_or((String::new(), 0, 0), |l| (l.file().to_string(), l.line(), l.column()));
             let msg = message_of(info.payload());
             match matching(rows(), &file, line, &msg) {
                 Some(i) => {
                     let _ = LAST.try_with(|l| *l.borrow_mut() = Some(Caught::Known(i)));
+                }
+                None if crate::sites::recorded(&file, line, col, &msg, DEPTH.try_with(Cell::get).unwrap_or(0) > 0) => {
+                    let _ = LAST.try_with(|l| *l.borrow_mut() = Some(Caught::Site));
                 }
                 None => {
                     let _ = LAST.try_with(|l| *l.borrow_mut() = Some(Caught::Other));
@@ -218,20 +228,34 @@ pub fn install() {
     });
 }
 
-/// A known panic, caught: its row's index in `rows()`.
+/// A known panic, caught: its row's index in `rows()` (`SITE`: one of `sites`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KnownHit(pub usize);
 
+/// The `KnownHit` of a panic this job recorded.
+pub const SITE: usize = usize::MAX;
+
 /// F, with a known panic caught and counted (Err); any other panic goes on
-/// unwinding (under libFuzzer it never gets here: the hook aborts).
+/// unwinding (under libFuzzer it never gets here: the hook aborts).  One
+/// this job has recorded unwinds to the outermost `catch`: what an oracle
+/// would say after it (one side of a differential panicked) is that bug
+/// again, not another.
 pub fn catch<T>(f: impl FnOnce() -> T) -> Result<T, KnownHit> {
     let _ = LAST.try_with(|l| l.borrow_mut().take());
-    match catch_unwind(AssertUnwindSafe(f)) {
+    let depth = DEPTH.with(|d| d.replace(d.get() + 1));
+    let r = catch_unwind(AssertUnwindSafe(f));
+    DEPTH.with(|d| d.set(depth));
+    match r {
         Ok(v) => Ok(v),
         Err(p) => match LAST.with(|l| l.borrow_mut().take()) {
             Some(Caught::Known(i)) => {
                 record(i);
                 Err(KnownHit(i))
+            }
+            Some(Caught::Site) if depth == 0 => Err(KnownHit(SITE)),
+            Some(Caught::Site) => {
+                LAST.with(|l| *l.borrow_mut() = Some(Caught::Site));
+                resume_unwind(p)
             }
             _ => resume_unwind(p),
         },

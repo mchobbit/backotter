@@ -212,7 +212,7 @@ builds keep debug assertions. json and layout run with `-max_len=1048576`
 (libFuzzer otherwise guesses from the seeds); their seeds over 1 MiB are
 dropped (libFuzzer would cut them). og2-targets is edition 2024.
 
-**Known panics.** libFuzzer ends a job at the first crash (§2.28), and D9's
+**Known panics.** libFuzzer ends at its first crash (§2.28), and D9's
 five KNOWN overflows are one bit flip away in common superblocks. Each
 target's init stacks a hook over libfuzzer-sys's: a panic matching a
 `known.tsv` row (file:line, message) unwinds, is caught by `catch_unwind`
@@ -221,10 +221,45 @@ aborts. If the hooks cannot stack, or cargo-fuzz builds with
 `panic=abort` (nothing to catch; OG2-1 checks it): `OG2_FORK=N`
 (og2-fuzz's `-fork=N -ignore_crashes=1`), crashes deduplicated by SIG.
 D9 still asserts KNOWN, a changed message or frame is a new SIG, and §10's
-KNOWN row proves a hit does not end a job (a new finding does); without
-`OG2_FORK` a job that a known panic did end is HARNESS: the hook is broken. `probe` runs each input three
+KNOWN row proves a hit does not end a job; without
+`OG2_FORK` a job that a known panic did end is HARNESS, also when it had
+findings before (they are kept): the hook is broken. `probe` runs each input three
 times (MemSource, FileSource, FileSource claiming 2 TiB), so a KNOWN site
 an input reaches counts 3 hits.
+
+**After a finding** (user, 2026-12-22). A new finding does not end the job:
+fuzz.py records it and starts the fuzzer again on the corpus it has grown,
+for what is left of the wall (less the end margin; no restart under 30 s),
+and keeps one finding per distinct bug: its first input, and a count.
+
+- A panic, and an oracle's finding: the hook writes the site it aborts at
+  (`site.tsv`), fuzz.py lists it (`sites.tsv`), and from the next run on the
+  hook survives and counts it, as it does a KNOWN one. The same bug is the
+  same file, line and column, message (numbers out) and top 3 own frames,
+  never the place alone: another message, or another caller of a shared
+  helper, still ends a run and is recorded. Only once one place and stack
+  has given 3 messages (they quote the input) is it survived whatever it
+  says. A survived panic ends its input there.
+- What no hook survives (a stack overflow, an OOM, ASan, a timeout, a panic
+  on another thread) is one finding per SIG. A repeat only counts: its
+  input is dropped and not run again alone. A corpus or seed file that
+  crashes while the corpus is read, and the unit a repeat was mutated from,
+  leave the job's copies (the host's corpus keeps them).
+- A target that crashes at once on every start ends early: 5 runs in a row
+  with nothing new that fuzzed for less time than they took to start (5 s at
+  least; a run that got a crashing file out counts a quarter; a timeout's
+  own seconds are no fuzzing) end the job, `ended_by` `repeat` with the SIG. At most 200
+  restarts (`restarts`). No waiting between runs: it would only spend the
+  slot.
+- A stop, a TERM or the wall ends it in a run or between two. Findings and
+  numbers are written after each run.
+- `artifacts/fuzz.json`: `fuzz_s` (really fuzzed, after the corpus is read),
+  `start_s`, `rerun_s`, `unused_s`, `restarts`, `runs`, and `ended_by`:
+  `wall`, `stop`, `proved` (§10), `repeat`, `restarts`, `known`, `unknown`.
+  `og2 fuzz-table` shows the hours fuzzed, the restarts and the jobs that
+  ended early; dispatch gives the unused share back (§8.5 "Charge").
+- Under `-fork` libFuzzer itself goes on past its crashes: one run, no
+  restart, as before.
 
 **Private parsers: an overlay, never a commit.** `testvm/og2/overlay/holt/
 fuzz_api.rs` wraps the `pub(crate)` parsers (§2.10), `overlay/rescue/`
@@ -1045,6 +1080,9 @@ and says it is a plant build (a wrapper: no copy, no build, the job's
 only with `--host`, not `--local` on the controller. It runs the harness with the plant's
 budget, passes when a finding matches `expect`, records it in
 `~/backotter-work/og2/proofs.jsonl` (never the t2 ledger), deletes the copy.
+A fuzz plant's job ends as soon as it has what `expect` asks for; another
+finding does not end it (user, 2026-12-22, §4.1): it goes on looking, and
+the proof names the others too (`others`).
 
 Plants stay out of the loop's books: a plant job's SIG never reaches
 `findings.jsonl`, `known.tsv`, Classify, a fixer, a fork item or a ledger
@@ -1061,7 +1099,7 @@ not the round's. Each plant is dry-run in its build step before OG2-13.
 | S1 holt `parttable` | `read_gpt` accepts a GPT entry size of 127 and slices `entries[i*sz..i*sz+128]` (off by one) | panic, out of range |
 | S1 holt `json` | the depth check removed (json.rs:541; `MAX_DEPTH` is :483); `-max_len` 1 MiB | stack overflow (crash) |
 | S1 holt `probe` (differential) | FileSource `read_at` returns a short read at end of file without zero fill | Mem vs File result differs |
-| S1 KNOWN survival | the probe plant above, run with seeds that hit two KNOWN sites | the hook catches both and `known-hits.tsv` counts them, the FileSource plant is still found, and that finding ended the job, never a known panic (`known_survived`; §4.1: a job ends at its first new finding, so it can't also run its whole wall) |
+| S1 KNOWN survival | the probe plant above, run with seeds that hit two KNOWN sites | the hook catches both and `known-hits.tsv` counts them, the FileSource plant is still found, and that finding ended the job, never a known panic (`known_survived`; a proof ends at the finding it is for; user, 2026-12-22) |
 | S1 holt `layout`, S2 P3 | `shell_quote` leaves a `'` unescaped when the name ends with it | quoting invariant; `sh` prints a different string |
 | S1 holt `text` | `mounts::unescape` (mounts.rs:7-28, reached by `parse_mountinfo`, :44) reads the byte after a `\\` octal escape without a length check | panic |
 | S1 holt overlay | `blockdev::parse_udev` (`pub(crate)`) reads the first byte of an `S:` value without checking it is there | panic (proves the overlay reaches `pub(crate)`) |

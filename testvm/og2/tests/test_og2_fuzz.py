@@ -7,7 +7,10 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
+import threading
+import time
 from unittest import mock
 
 import fakefuzz
@@ -46,7 +49,7 @@ class FuzzBase(og2test.Og2Case):
         os.makedirs(fz)
         shutil.copy2(os.path.join(og2test.OG2_DIR, "fuzz", "og2-fuzz"), os.path.join(fz, "og2-fuzz"))
         self.write("testvm/og2/fuzz/Cargo.lock", "# a fake lock\nversion = 4\n", t)
-        for n in ("json", "parttable", "probe", "lzma", "layout"):
+        for n in ("json", "parttable", "probe", "lzma", "layout", "script"):
             self.write(f"testvm/og2/fuzz/holt/fuzz_targets/{n}.rs", "// fake\n", t)
         self.write("testvm/og2/fuzz/rescue/fuzz_targets/time.rs", "// fake\n", t)
         self.write("testvm/og2/known.tsv", KNOWN, t)
@@ -160,8 +163,9 @@ class HandlerFlow(FuzzBase):
         self.assertEqual(len(reruns), 3)
 
     def test_known_survival_plant_against_what_ended_the_job(self):
-        """s1-known-survival's own expect: found when its finding ended the job after the hook's hits; not when
-        a known panic did, nor another finding, nor when the job ran out its wall and found nothing."""
+        """s1-known-survival's own expect: found when its finding ended the job after the hook's hits, also after
+        another finding, which is named too; not when a known panic did, nor when the job ran out its wall
+        without it."""
         pdir = os.path.join(self.tmp, "plants")
         os.makedirs(pdir)
         shutil.copy2(os.path.join(og2test.OG2_DIR, "plants", "s1-known-survival.json"), pdir)
@@ -169,16 +173,21 @@ class HandlerFlow(FuzzBase):
                    " fn f() {\n+    // OG2-PLANT\n     let y = 1;\n", pdir)
         self.write("holt/Cargo.toml", '[package]\nname = "bko-holt"\nversion = "0.2.6"\n', self.tree)
         self.write("rescue/Cargo.toml", '[package]\nname = "bko-rescue"\nversion = "0.1.0"\n', self.tree)
-        for end, found, ended, why in (("mem-file", True, "finding", None), ("known", False, "known", "a known panic ended the job"),
-                                       ("gpt", False, "finding", "another finding ended the job"),
-                                       ("", False, "wall", "0 of 0 finding")):
+        gpt = SIG.of({"kind": "crash", "report": fakefuzz.PROBE_PANIC})[2]
+        for end, found, ended, why, runs in (("mem-file", True, "proved", None, 1),
+                                             ("known", False, "known", "a known panic ended the job", 1),
+                                             ("gpt", False, "wall", "0 of 1 finding", 2),
+                                             ("gpt-mem-file", True, "proved", None, 2),
+                                             ("", False, "wall", "0 of 0 finding", 1)):
             with mock.patch.dict(os.environ, {"FAKE_PROBE": end}):
                 out = PL.prove_here("s1-known-survival", f"prove-{end or 'none'}", pdir, src=self.tree, poll=0.05)
             self.assertEqual(out["found"], found, out)
             keep = os.path.join(self.host_root, "runs", f"prove-{end or 'none'}", "prove-s1-known-survival")
             rec = read_json(os.path.join(keep, "artifacts", "fuzz.json"))
             self.assertEqual(rec["ended_by"]["why"], ended)
-            self.assertEqual(rec["known_caught"], {"rows": 2, "hits": 10})
+            self.assertEqual(rec["known_caught"], {"rows": 2, "hits": 10 * runs})
+            self.assertEqual(out["others"], [gpt] if "gpt" in end else [])
+            self.assertEqual(out["findings"], len(out["others"]) + found)
             if why:
                 self.assertIn(why, out["reason"])
             self.assertTrue(out["cleaned"])
@@ -198,11 +207,13 @@ class HandlerFlow(FuzzBase):
     def test_known_survival_needs_the_hooks_own_hits(self):
         keep = self.keep()
         p = os.path.join(keep, "artifacts", "fuzz.json")
-        good = {"known_caught": {"rows": 2, "hits": 9}, "ended_by": {"why": "finding", "sig": "a" * 16}}
+        good = {"known_caught": {"rows": 2, "hits": 9}, "ended_by": {"why": "proved", "sig": "a" * 16}}
         write_json(p, good)
         self.assertEqual(PL.survived_why(keep, 2, {"a" * 16}), [])
         for bad in (dict(good, known_caught={"rows": 1, "hits": 9}), dict(good, ended_by={"why": "stop"}),
-                    dict(good, ended_by={"why": "unknown"}), {"known_caught": {"rows": 2}}):
+                    dict(good, ended_by={"why": "unknown"}), {"known_caught": {"rows": 2}},
+                    dict(good, ended_by={"why": "known", "place": "x"}), dict(good, ended_by={"why": "repeat"}),
+                    dict(good, ended_by={"why": "proved", "sig": "b" * 16})):
             write_json(p, bad)
             self.assertEqual(len(PL.survived_why(keep, 2, {"a" * 16})), 1, bad)
         os.remove(p)
@@ -377,18 +388,19 @@ class JobDirect(FuzzBase):
         hc = FZ.corpus_dir("holt.json")
         os.makedirs(hc)
         j = self.mk("holt.json")
-        real = j.fuzz
+        real = j.run_once
 
-        def fuzz(*a):
+        def run_once(*a):
             out = real(*a)
             j.stop = True                      # the SIGINT came while the fuzzer ran
             return out
-        j.fuzz = fuzz
+        j.run_once = run_once
         raws = j.run()
         self.assertEqual(len(raws), 1)
         self.assertEqual(raws[0]["rerun"], "not run")
         self.assertEqual(SIG.of(raws[0])[1]["class"], "panic")       # the run's own log as the report
         self.assertTrue(j.rec["stopped"])
+        self.assertEqual((j.rec["ended_by"], j.rec["restarts"]), ({"why": "stop"}, 0))
         self.assertEqual(os.listdir(hc), [])
 
     def test_no_time_left_is_harness(self):
@@ -405,6 +417,183 @@ class JobDirect(FuzzBase):
         self.assertEqual(FZ.fork_n(self.tree, {"fork": 0}, slots=4), 0)
         with self.assertRaises(FZ.Harness):
             FZ.fork_n(self.tree, {"fork": "x"})
+
+
+class Restarts(FuzzBase):
+    """§4.1 "After a finding" (user, 2026-12-22): the job goes on to its wall, one finding per distinct bug."""
+
+    A, B = fakefuzz.panic("parse_a", line=10), fakefuzz.panic("parse_b", line=20)
+
+    def go(self, bugs, name="j1", verdict="FAIL", target="holt.script", **params):
+        with mock.patch.dict(os.environ, {"FAKE_BUGS": json.dumps(bugs)}):
+            res = H.run_job(self.job(target, name=name, **params), poll=0.05)
+        self.assertEqual(res["verdict"], verdict, res)
+        return self.fuzz_json(name), read_jsonl(os.path.join(self.keep(name), "findings.jsonl"))
+
+    def direct(self, bugs, run_s=0, fuzz_s=0, wall=3600, prove=None):
+        """fuzz.Job in-process, each run lasting RUN_S on its clock, FUZZ_S of it after INITED: the job, run."""
+        j = json.loads(json.dumps(read_json(self.job("holt.script", wall=wall))))
+        if prove:
+            j.update(plant="s1-x", prove=prove)
+        ram = os.path.join(self.tmp, "ramdir")
+        for d in (os.path.join(self.keep(), "artifacts"), ram):
+            os.makedirs(d, exist_ok=True)
+        job = FZ.Job(j, self.keep(), ram, self.tree, binp=self.replay)
+        clock, real, t = job.clock, job.run_once, [0.0]
+        job.clock = lambda: clock() + t[0]
+
+        def run_once(*a):
+            r = real(*a)
+            t[0] += run_s
+            return dict(r, s=run_s, fuzz_s=fuzz_s) if run_s else r
+        job.run_once = run_once
+        with mock.patch.dict(os.environ, {"FAKE_BUGS": json.dumps(bugs)}):
+            job.run()
+        return job
+
+    def test_two_bugs_in_one_job(self):
+        hc = FZ.corpus_dir("holt.script")
+        os.makedirs(hc)
+        self.write("a-unit", "a", hc)
+        rec, raws = self.go([fakefuzz.bug("a", self.A), fakefuzz.bug("b", self.B)])
+        self.assertEqual([SIG.of(r)[1]["frames"][0] for r in raws],
+                         ["holt/src/json.rs::parse_a", "holt/src/json.rs::parse_b"])
+        self.assertEqual([r.get("count") for r in raws], [9, 5])      # the crash, then the hook's 4 hits a run
+        self.assertEqual([r["place"] for r in raws], ["holt/src/a.rs:1:1", "holt/src/b.rs:1:1"])
+        self.assertTrue(all(os.path.isfile(os.path.join(self.keep(), r["input"])) for r in raws))
+        self.assertEqual((rec["ended_by"], rec["restarts"], len(rec["sigs"])), ({"why": "wall"}, 2, 2))
+        self.assertEqual([r["got"].split()[0] for r in rec["runs"]], ["new", "new", "no"])
+        for k in ("fuzz_s", "start_s", "rerun_s", "unused_s"):
+            self.assertGreaterEqual(rec[k], 0)
+        runs = [c["argv"] for c in self.calls() if any(x.startswith("-max_total_time=") for x in c["argv"])]
+        self.assertEqual(len({a[a.index("script") + 1] for a in runs}), 1)          # one live corpus, kept
+
+    def test_the_same_bug_the_hook_cannot_survive(self):
+        """Every run ends at it: recorded once, its inputs not kept, the job ended early with the reason."""
+        rec, raws = self.go([fakefuzz.bug("a", self.A, abort=True)])
+        self.assertEqual(len(raws), 1)
+        self.assertEqual(rec["ended_by"]["why"], "repeat")
+        self.assertEqual(rec["ended_by"]["sig"], SIG.of(raws[0])[2])
+        self.assertEqual(raws[0]["count"], rec["restarts"] + 1)
+        self.assertLessEqual(rec["restarts"], FZ.BARREN_CAP + 1)
+        self.assertGreater(rec["unused_s"], 300)
+        self.assertEqual(len(os.listdir(os.path.join(self.keep(), "artifacts", "fuzz"))), 1)
+        reruns = [c for c in self.calls() if c["argv"][2] == "run" and "-max_total_time" not in " ".join(c["argv"])]
+        self.assertEqual(len(reruns), 1)
+
+    def test_a_repeat_between_long_runs_does_not_end_the_job(self):
+        """A crash no hook survives, met only after minutes of fuzzing each time: the job runs to its wall."""
+        j = self.direct([fakefuzz.bug("a", self.A, abort=True)], run_s=300, fuzz_s=290)
+        self.assertEqual(j.rec["ended_by"], {"why": "wall"})
+        self.assertEqual((j.rec["restarts"], j.raws[0]["count"]), (11, 12))
+        self.assertAlmostEqual(j.rec["fuzz_s"], 12 * 290, delta=1)
+        self.assertAlmostEqual(j.rec["start_s"], 12 * 10, delta=1)
+
+    def test_timeouts_time_is_no_fuzzing(self):
+        j = self.direct([fakefuzz.bug("t", fakefuzz.TIMEOUT, abort=True, kind="timeout")], run_s=35, fuzz_s=31)
+        self.assertEqual(j.rec["ended_by"]["why"], "repeat")
+        self.assertEqual(len(j.raws), 1)
+
+    def test_a_corpus_file_that_crashes_on_every_start(self):
+        """It leaves the job's copy (the host's corpus keeps it) and the job goes on; with nothing to remove,
+        or no end of such files, the job ends early."""
+        hc = FZ.corpus_dir("holt.script")
+        os.makedirs(hc)
+        self.write("bad", "REPORT:" + self.A, hc)
+        rec, raws = self.go([fakefuzz.bug("b", self.B)])
+        self.assertEqual(len(raws), 2)
+        self.assertEqual((rec["ended_by"], rec["dropped"], rec["restarts"]), ({"why": "wall"}, 1, 2))
+        self.assertIn("bad", os.listdir(hc))
+        for i in range(60):
+            self.write(f"bad{i:02}", "REPORT:" + self.A + f"{i}\n", hc)
+        rec, raws = self.go([], name="j2")
+        self.assertEqual((rec["ended_by"]["why"], len(raws)), ("repeat", 1))
+        self.assertLess(rec["restarts"], 30)
+
+    def test_messages_that_quote_the_input_are_one_place(self):
+        """Three messages of one place, then the place itself is survived; a bug elsewhere still comes."""
+        bugs = [fakefuzz.bug(f"m{i}", fakefuzz.panic("parse_a", line=10, msg=f"bad name {c}"), site="S")
+                for i, c in enumerate("vwxyz")]
+        rec, raws = self.go(bugs + [fakefuzz.bug("b", self.B)])
+        self.assertEqual(len(raws), FZ.FRESH_CAP + 1)
+        self.assertIn("parse_b", raws[-1]["report"])
+        self.assertEqual(rec["ended_by"], {"why": "wall"})
+
+    def test_restarts_are_capped(self):
+        with mock.patch.object(FZ, "RESTART_CAP", 4):
+            j = self.direct([{"endless": True}])
+        self.assertEqual((j.rec["ended_by"], j.rec["restarts"], len(j.raws)), ({"why": "restarts"}, 4, 5))
+
+    def test_no_restart_in_the_last_seconds(self):
+        j = self.direct([{"endless": True}], run_s=590, fuzz_s=580, wall=1220)
+        self.assertEqual((j.rec["ended_by"], j.rec["restarts"], len(j.raws)), ({"why": "wall"}, 1, 2))
+        self.assertLess(j.rec["unused_s"], FZ.RESTART_MIN_S)
+
+    def test_a_stop_file_between_restarts(self):
+        stop = os.path.join(self.keep(), "stop")
+        rec, raws = self.go([fakefuzz.bug("a", self.A), {"touch": stop}, {"endless": True}],
+                            verdict="STOPPED")
+        self.assertEqual(rec["ended_by"], {"why": "stop"})
+        self.assertTrue(rec["stopped"])
+        self.assertTrue(raws)                                  # what it had is kept
+        self.assertLess(rec["restarts"], 30)
+
+    def test_a_term_to_the_handler_alone_ends_a_later_run(self):
+        """In the second run: the handler passes it on to the fuzzer."""
+        def term():
+            keep = self.keep()
+            for _ in range(600):
+                if len(read_jsonl(os.path.join(keep, "findings.jsonl"))) and self.runs() == 2:
+                    time.sleep(0.5)
+                    os.kill(read_json(os.path.join(keep, "state.json"))["child"], signal.SIGTERM)
+                    return
+                time.sleep(0.05)
+        th = threading.Thread(target=term)
+        th.start()
+        t = time.time()
+        rec, raws = self.go([fakefuzz.bug("a", self.A), {"sleep": 60}])
+        th.join()
+        self.assertLess(time.time() - t, 45)
+        self.assertEqual((rec["ended_by"], rec["restarts"], len(raws)), ({"why": "stop"}, 1, 1))
+
+    def runs(self):
+        return sum(1 for c in self.calls() if any(x.startswith("-max_total_time=") for x in c["argv"]))
+
+    def test_a_known_panic_after_a_finding_is_still_harness(self):
+        """The finding is kept, and collected; the job is HARNESS, its corpus not merged."""
+        hc = FZ.corpus_dir("holt.script")
+        os.makedirs(hc)
+        rec, raws = self.go([fakefuzz.bug("a", self.A), fakefuzz.bug("k", fakefuzz.KNOWN_PANIC)], verdict="HARNESS")
+        self.assertEqual((len(raws), rec["ended_by"]["why"], rec["findings"]), (1, "known", 1))
+        self.assertIn("1 raw finding kept", read_json(os.path.join(self.keep(), "result.json"))["reason"])
+        self.assertNotIn("corpus", rec)
+
+    def test_an_exit_that_says_nothing_after_a_finding_is_harness(self):
+        rec, raws = self.go([fakefuzz.bug("a", self.A), {"exit": 101}], verdict="HARNESS")
+        self.assertRegex(rec["harness"], r"(?s)exit 101 with no artifact: .*something else")
+        self.assertEqual((len(raws), rec["restarts"]), (1, 1))
+
+    def test_a_proof_ends_at_its_finding_only(self):
+        want = {"kind": "crash", "frames": ["holt/src/json.rs::parse_b"]}
+        bugs = [fakefuzz.bug("a", self.A), fakefuzz.bug("b", self.B), {"endless": True}]
+        j = self.direct(bugs, prove=want)
+        self.assertEqual((j.rec["ended_by"]["why"], len(j.raws)), ("proved", 2))
+        self.assertEqual(j.rec["ended_by"]["sig"], SIG.of(j.raws[1])[2])
+
+    def test_several_findings_of_one_job_downstream(self):
+        """collect's index and dedup's SIGs have each of them; absorb the job once, with its restarts."""
+        self.go([fakefuzz.bug("a", self.A), fakefuzz.bug("b", self.B)])
+        dst = os.path.join(self.root, "runs", RUN, "hosts", "cage", "j1")
+        shutil.copytree(self.keep(), dst)
+        rc, out, err = og2test.run_cli(["collect", RUN, "--no-pull"])
+        self.assertEqual(rc, 0, err)
+        rc, out, err = og2test.run_cli(["dedup", RUN])
+        self.assertEqual(rc, 0, err)
+        new = read_json(os.path.join(self.root, "runs", RUN, "new-sigs.json"))
+        self.assertEqual(sum(len(v) for v in new.values()), 2, new)
+        row, = FZ.table()
+        self.assertEqual((row["jobs"], row["restarts"], row["early"], row["new_sigs"]), (1, 2, 0, 2))
+        self.assertIn("fuzz-h", FZ.format_table([row]))
 
 
 class Parsing(og2test.Og2Case):
@@ -440,6 +629,16 @@ class Parsing(og2test.Og2Case):
         for n in ("crash-1", "slow-unit-2", "timeout-3", "oom-4", "leak-5", "README", "crashy"):
             self.write(n, "x", d)
         self.assertEqual(sorted(k for k, _ in FZ.artifacts(d)), ["crash", "leak", "oom", "timeout"])
+
+    def test_symbolizer_for_asans_stacks(self):
+        b = os.path.join(self.tmp, "b")
+        with mock.patch.dict(os.environ, {"PATH": b}):
+            os.environ.pop("ASAN_SYMBOLIZER_PATH", None)
+            self.assertIsNone(FZ.symbolizer())
+            for n in ("addr2line", "llvm-symbolizer-9", "llvm-symbolizer-22", "llvm-symbolizer"):
+                self.write(n, "", b)
+                os.chmod(os.path.join(b, n), 0o755)
+                self.assertEqual(FZ.symbolizer(), os.path.join(b, n))
 
     def test_split_target(self):
         self.assertEqual(FZ.split_target("holt.json"), ("holt", "json"))

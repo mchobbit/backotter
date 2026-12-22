@@ -18,7 +18,8 @@ Job JSON fields beyond make_job's (OG2-3): `round_bin` (the round's bin dir its 
 against, guard.py; default the .../round<R>/bin they lie in), `wt` (the tree to build and run
 from; og2-wt when absent, a patch plant's copy plant-NAME), and on a plant job only (`plant`
 NAME, made by `og2 prove`, never by dispatch) `plant_kind` (patch or wrap), `plant_real` ({tool:
-the round binary its wrapper runs}) and `plant_sha256` (the wrapper's).
+the round binary its wrapper runs}), `plant_sha256` (the wrapper's) and, for a fuzz job, `prove`
+(the plant's `expect`: the job ends once it has that finding, §4.1).
 """
 
 import os

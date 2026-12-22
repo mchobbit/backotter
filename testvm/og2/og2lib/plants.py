@@ -18,10 +18,12 @@ expect: every finding key must match one raw finding of the plant job: "kind" an
 other keys against the finding's SIG fields (else the raw finding's own keys): a string is a
 substring, a list's items are all in it, anything else equal; KEY_prefix: KEY starts with it.
 "min_count" (default 1) such findings.  Job keys: "known_hits" N: KEEP/known-hits.tsv has at
-least N rows; "whole_wall" true: the job ran to its wall (a minute's slack), which a fuzz job with a
-finding never does but under -fork; "known_survived" N: known panics did not end the fuzz job
-(§4.1): its hook caught at least N known sites, and what ended it was a finding that matches
-expect, or its wall (survived_why()).
+least N rows; "whole_wall" true: the job ran to its wall (a minute's slack); "known_survived" N:
+known panics did not end the fuzz job (§4.1): its hook caught at least N known sites, and what
+ended it was the finding the proof is for, or its wall (survived_why()).
+A fuzz plant's job gets expect as its `prove`: it ends as soon as it has what expect asks for (not
+with whole_wall, nor under -fork), and any other finding does not end it: those are named too
+(prove.json and proofs.jsonl `others`), and are no reason to miss.
 
 prove_here() runs on the host (og2-host prove; `og2 prove --local` in-process): a patch plant's
 copy host_root()/plant-NAME (a copy of og2-wt keeping its overlay, overlaid when it is not yet;
@@ -336,8 +338,8 @@ def known_hits(keep):
 
 def survived_why(keep, need, sigs):
     """Why KEEP's fuzz job does not show that known panics are survived ([]: it does): the hook itself caught
-    NEED known sites (a crash fuzz.py matched to a known row afterwards is none), and the fuzzer ended at its
-    wall or at a finding of SIGS, never at a known panic."""
+    NEED known sites (a crash fuzz.py matched to a known row afterwards is none), and the job ended at its
+    wall or at the finding it is for, one of SIGS, never at a known panic."""
     rec = read_json(os.path.join(keep, "artifacts", "fuzz.json")) or {}
     why = []
     n = (rec.get("known_caught") or {}).get("rows") or 0
@@ -346,12 +348,18 @@ def survived_why(keep, need, sigs):
     end = rec.get("ended_by") or {}
     if end.get("why") == "known":
         why.append(f"a known panic ended the job: {end.get('place')}")
-    elif end.get("why") == "finding":
+    elif end.get("why") == "proved":
         if end.get("sig") not in sigs:
-            why.append(f"another finding ended the job: {end.get('sig')}")
+            why.append(f"the job ended at a finding expect does not name: {end.get('sig')}")
     elif end.get("why") != "wall":
-        why.append(f"what ended the job is not a finding nor its wall: {end.get('why') or 'no record of it'}")
+        why.append(f"what ended the job is not its finding nor its wall: {end.get('why') or 'no record of it'}")
     return why
+
+
+def others(raws, hits):
+    """The SIGs of RAWS that no HITS (match()) has: what a plant job found besides its plant."""
+    got = {s for _, s in hits}
+    return sorted({s for _, s in match({}, raws)} - got)
 
 
 def prove_here(name, run, pdir=None, src=None, tools=None, round_bin=None, overlay=None, poll=None):
@@ -377,6 +385,8 @@ def prove_here(name, run, pdir=None, src=None, tools=None, round_bin=None, overl
         job["job"], job["wear_tag"], job["plant_kind"] = jid, jobs.wear_tag(run, jid), spec["kind"]
         if round_bin:
             job["round_bin"] = round_bin
+        if job["cls"] == "fuzz":
+            job["prove"] = spec["expect"]
         if spec["kind"] == "patch":
             src = src or wt_dir()
             if os.path.realpath(src) != os.path.realpath(copy_path(name)):   # (make_copy refuses that)
@@ -415,7 +425,7 @@ def prove_here(name, run, pdir=None, src=None, tools=None, round_bin=None, overl
                        + (f"; {res['verdict']}: {res['reason']}" if res.get("reason") else ""))
         out.update(verdict=res["verdict"], reason="; ".join(why) or res.get("reason"),
                    wall_s=res.get("wall_s"), findings=len(raws), matched=len(hits), sig=hits[0][1] if hits else None,
-                   sigs=sorted({s for _, s in hits}), found=found and not why)
+                   sigs=sorted({s for _, s in hits}), found=found and not why, others=others(raws, hits))
     except Og2Error as e:
         out.update(verdict="HARNESS", reason=str(e), found=False)
     finally:
@@ -504,7 +514,7 @@ def record(store, host, job_dir, out, canary_run=False, commit=None, root=None):
         e["plant"] = name
     F.add(events, store)
     proof = {k: out.get(k) for k in ("plant", "run", "job", "kind", "harness", "target", "source", "found",
-                                      "verdict", "reason", "sig", "sigs", "matched", "findings", "wall_s",
+                                      "verdict", "reason", "sig", "sigs", "others", "matched", "findings", "wall_s",
                                       "budget_slot_min", "cleaned", "versions")}
     proof.update(t=utc_now(), host=host, canary=bool(canary_run), commit=commit, store=store)
     append_jsonl(proofs_path(root), [proof])

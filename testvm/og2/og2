@@ -601,6 +601,7 @@ def cmd_prove(a):
         say(f"og2 prove {n}: {'found' if proof['found'] else 'MISSED'} ({proof.get('verdict')}"
             + (f", SIG {proof['sig']}" if proof.get("sig") else "")
             + (f", {proof['reason']}" if proof.get("reason") and not proof["found"] else "")
+            + (f", also found: {', '.join(proof['others'])}" if proof.get("others") else "")
             + ("" if proof.get("cleaned", True) else ", COPY LEFT") + f") on {host}; store {store}")
     return 1 if missed else 0
 

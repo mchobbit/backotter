@@ -251,7 +251,8 @@ items from):
    the items' READMEs (their `tool` lines). Then, scripted: `out/slot-hours.tsv` (each og2 run's
    slot-hours per budget item, from its `runs/RUN/dispatch.json`),
    `out/fuzz-table.json` (`og2 fuzz-table --json`: S1's targets, their
-   slot-hours, coverage end points, new SIGs per window, known-site hits),
+   slot-hours and the hours of them really fuzzed, restarts, jobs that
+   ended early, coverage end points, new SIGs per window, known-site hits),
    `out/freeze-vm-queue.txt` (the VM SIGs the freeze had to replay), and
    `og2-fault-guest vm-queue --freeze off`. Then REPORT.md: OtterGrind1's
    report, plus per source slot-hours, targets, coverage end points (S1
@@ -505,7 +506,9 @@ chopin. **Done 2026-12-21** (the user's OK): the pid was not running;
    s1-json-depth s1-filesource-short-read s1-known-survival s1-shell-quote
    s1-mountinfo s1-holt-overlay-udev s1-secrets s1-rescue-esc
    s1-rescue-overlay --host cinqcent`. Done when each is found, with its
-   `proofs.jsonl` row.
+   `proofs.jsonl` row. A proof ends at its plant's finding; "also found: SIG"
+   names what else it met on the way (a real bug, or the plant's knock-on:
+   look at it).
 3. OG2-3 on the farm: a patch plant (step 2) and a wrapper plant under
    `sudo -n` (`s2-p8-xattr-empty`, section 5 step 1); no plant copy left.
 4. The canary: `testvm/og2/og2 prove --canary --host cinqcent`. It has no
@@ -518,6 +521,11 @@ chopin. **Done 2026-12-21** (the user's OK): the pid was not running;
 6. A short hand grind: `testvm/og2/og2 grind 1 --wall 60m --run
    og2-smoke-c1 --hosts cinqcent,copland,clementi --sources S1,RM`, then
    `og2 fuzz-table`. Check that the corpus reached chopin (the master).
+   A fuzz job goes on after a finding until its wall (spec §4.1 "After a
+   finding"). One that ended early says why in `artifacts/fuzz.json`
+   (`ended_by`): `repeat` is one bug, its SIG named, that stops the target at
+   every start and that the hook can't survive; fix it first, the target
+   finds little until then.
 7. OG2-2 live: `og2 dispatch` in both lane states (narrow with the net
    live, wide idle): og2-wt pushed, lanes kept, stop files, TERM. Smoke 0
    shows it (criteria 4 and 5).

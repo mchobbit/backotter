@@ -19,7 +19,8 @@ polls every POLL_S (30 s) for the stop files and its wall: on a stop, or past wa
 ends only the pids in KEEP/pids: fuzzers (proc) SIGINT, then SIGKILL after GRACE_S (30 s);
 root children `sudo -n kill`; guests QMP quit.  The verdict: PASS (exit 0, no finding), FAIL
 (raw findings in KEEP/findings.jsonl), HARNESS (another exit, a class not built yet, the
-overrun), STOPPED (a stop file).  Handlers come with their steps (jobs.BUILT): replay and
+overrun; a fuzz job's exit 3 also when it had findings before: they are collected all the same),
+STOPPED (a stop file).  Handlers come with their steps (jobs.BUILT): replay and
 minimize (OG2-11a, og2lib/rm.py: KEEP/replay.jsonl, KEEP/minimized.jsonl) and og2's
 test class `noop` (sleep; params: seconds, exit, finding, ignore_int; cmd: an argv run once with
 {tree}, {keep}, {ram} and {tool:NAME} filled in, and crash_on_fail: its failing output is a crash
@@ -312,8 +313,11 @@ def run_job(path, poll=None, now=time.time):
             break
     if verdict is None:
         n = len(read_jsonl(os.path.join(keep, "findings.jsonl")))
-        if n:
-            verdict, reason = "FAIL", f"{n} raw finding{'s' if n != 1 else ''}"
+        found = f"{n} raw finding{'s' if n != 1 else ''}"
+        if rc == 3 and job["cls"] == "fuzz":           # fuzz.Harness: what it found before never hides it
+            verdict, reason = "HARNESS", "handler exit 3" + (f"; {found} kept" if n else "")
+        elif n:
+            verdict, reason = "FAIL", found
         elif rc == 0:
             verdict = "PASS"
         else:

@@ -573,29 +573,30 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
   (`OnStartupSec=240`), ran only after a manual SIGKILL of the daemon, and
   found nothing left to do. So the guard is a watchdog outside systemd, in
   the initrd: `stick/initrd/scripts/init-premount/backotter-splash-watchdog`,
-  which make-img.sh puts in the appended cpio with its line after
+  which make-img.sh puts in the appended cpio with its line before
   plymouth's in `scripts/init-premount/ORDER` (the init runs only what that
   file lists; the build checks the stock one has plymouth's line once), on
-  `SCREEN` builds. It runs under the initrd's busybox sh right after
+  `SCREEN` builds. It runs under the initrd's busybox sh right before
   plymouthd starts, does nothing without `splash` on the kernel line (the
-  serial, safe graphics and plain entries) or without a plymouthd, and
-  otherwise leaves a background copy of itself that polls once a second and,
+  serial, safe graphics and plain entries), and
+  otherwise leaves a background copy of itself that waits for a plymouthd
+  (30 s; with none by then it logs that and ends), polls once a second and,
   if plymouthd is still running 240 s after the boot last got on ("The
   watchdog's 240 s", below), sends it SIGKILL (a SIGTERM stays pending on a
   stopped process) and logs why. It exits, within a second or two, once
   plymouthd is gone, and logs that too, so a healthy boot keeps nothing. It
-  kills nothing but a pid that
-  `/run/plymouth/pid` names or named (following that file, should
-  plymouth-start.service have started a new daemon, and keeping the last
-  daemon it named while it names none), and that only while its `/proc/PID/comm` is
-  `plymouthd` and it is no zombie. How it outlives the switch to the real
-  root, where busybox's run-init deletes the initrd's files and `/proc`,
+  kills nothing but a process whose `/proc/PID/comm` is `plymouthd` and that
+  is no zombie: the one `/run/plymouth/pid` names (following that file, should
+  plymouth-start.service have started a new daemon), and, while it names none,
+  every one there is ("A freeze at plymouthd's start", below). How it outlives
+  the switch to the real root, where busybox's run-init deletes the initrd's files and `/proc`,
   `/run` and `/dev` move: once started it runs shell builtins only (`read`,
   `case`, `kill`, `echo`, arithmetic; it sleeps by `read -t 1` on a FIFO
   opened and unlinked before the switch), and checks first that they are
   builtins, and that `read -t` waits, or does nothing; its working directory
   is `/proc`, which stays valid when the mount moves, and it reads `uptime`,
-  `PID/comm`, `PID/stat`, `1/root/run/plymouth/pid` (PID 1's root: the
+  `PID/comm`, `PID/stat` (the pids by the shell's own glob),
+  `1/root/run/plymouth/pid` (PID 1's root: the
   initrd's `/run` before the switch, the real root's after) and, before the
   switch only, `1/root/run/backotter-toram-progress` by paths relative to
   it; it writes only to the kernel log (`/dev/kmsg`, opened
@@ -665,7 +666,8 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
 
   | It freezes | The kill, at the latest |
   |---|---|
-  | in the initrd, no copy or before it | 240 s of uptime: the initrd waits for it, at the latest in init-bottom/plymouth's `update-root-fs` (no time limit), just before the switch (casper's `--ping` before a copy). Only a freeze after that call counts from the switch: about 255 s on a usual boot, under 480 s of uptime on any |
+  | while it starts, in init-premount/plymouth (its own set-up, or `show-splash`) | 240 s of uptime: the initrd waits for it |
+  | in the initrd after that, no copy or before it | 240 s of uptime: the initrd waits for it, at the latest in init-bottom/plymouth's `update-root-fs` (no time limit), just before the switch (casper's `--ping` before a copy). Only a freeze after that call counts from the switch: about 255 s on a usual boot, under 480 s of uptime on any |
   | during the RAM copy, which runs on for over 240 s more | 240 s after the freeze (the loop's last line); the copy goes on without its bar |
   | during the RAM copy, which ends sooner | 240 s after the copy's end (the line after cp counts, and casper then waits): under 480 s after the freeze |
   | after the copy, before the switch | 240 s after the copy's end (`update-root-fs` waits, as above), or 240 s after the switch for a freeze after that call: under 480 s after the freeze |
@@ -677,10 +679,18 @@ nothing on Ubuntu (PL1b, OQ11). `systemd.show_status=true` is OQ18.
   systemd needs that long) is cut off all the same, and the boot goes on in
   text.
 
-  Not covered, before this change or after: a plymouthd that freezes in the
-  first moment, during init-premount/plymouth's own `show-splash`. The init
-  waits there, and the watchdog's line in ORDER comes after it, so it never
-  starts.
+  A freeze at plymouthd's start: init-premount/plymouth runs `plymouthd`, then
+  `plymouth --show-splash`, and the init waits for both. Until 2026-12-22 the
+  watchdog's line in ORDER came after plymouth's, so a daemon that froze there
+  left it unstarted, for ever (found by reading; shown with the slim's busybox
+  and a stand-in daemon in a chroot, not on a boot). Now it comes first and looks for the daemon. plymouthd forks, and the parent waits
+  until the child has set itself up, listens on its socket and, last, has
+  written the pid file. So a freeze in between leaves two processes with the
+  comm `plymouthd` and no pid file: the watchdog finds both by their comm and
+  kills both (killing the parent alone would let the script go on to a
+  `show-splash` that waits for the child). After a kill the client ends
+  (`unexpectedly disconnected`, or no daemon to connect to), and the init goes
+  on.
 - **A unit failed** during a quiet boot: the messages were under the splash.
   RT13's launcher shows one more line on its first-notes screen when
   `systemctl --failed` is not empty, "Boot problems: N failed units (tty2:

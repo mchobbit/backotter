@@ -483,13 +483,13 @@ class WatchdogText(unittest.TestCase):
         loop = loop[loop.index("    while :; do\n"):]
         log = re.search(r"^log\(\) \{ (.*) \}$", self.text, re.M).group(1)
         for name, body in (("loop", loop), ("is_plymouthd", self.body("is_plymouthd")),
-                           ("now", self.body("now")), ("copy_grew", self.body("copy_grew")), ("log", log)):
+                           ("find_plymouthds", self.body("find_plymouthds")), ("now", self.body("now")), ("copy_grew", self.body("copy_grew")), ("log", log)):
             with self.subTest(name=name):
                 code = "\n".join(ln for ln in body.splitlines() if not ln.strip().startswith("#"))
-                if name in ("is_plymouthd", "now", "copy_grew"):
+                if name in ("is_plymouthd", "find_plymouthds", "now", "copy_grew"):
                     code = code.split("\n", 1)[1].rsplit("\n", 2)[0]     # the body, not the braces
                 self.assertLessEqual(set(shell_words(code)),
-                                     {"read", "kill", "log", "is_plymouthd", "now", "copy_grew", "exec",
+                                     {"read", "kill", "log", "is_plymouthd", "find_plymouthds", "now", "copy_grew", "exec", "for",
                                       "exit", "return", "continue", "echo", ":"}, code)
                 # exec with a redirection alone, once: a program would replace the watcher.
                 self.assertEqual(re.findall(r"\bexec\b.*", code),
@@ -501,14 +501,14 @@ class WatchdogText(unittest.TestCase):
 
     def test_its_paths_and_its_deadline(self):
         t = self.text
-        for line in ("DEADLINE=240", "CMDLINE=/proc/cmdline", "PROC=/proc", "PIDFILE=1/root/run/plymouth/pid",
+        for line in ("DEADLINE=240", "START=30", "CMDLINE=/proc/cmdline", "PROC=/proc", "PIDFILE=1/root/run/plymouth/pid",
                      "PROGRESS=1/root/run/backotter-toram-progress",
-                     "FIFO=/backotter-splash-watchdog.fifo", "KMSG=/dev/kmsg", 'PREREQ="plymouth"'):
+                     "FIFO=/backotter-splash-watchdog.fifo", "KMSG=/dev/kmsg", 'PREREQ=""'):
             self.assertIn(f"\n{line}\n", t)
         # The kernel log, at level 4 (not on a quiet console); the FIFO and the log opened
         # before the loop; stdin, stdout and stderr /dev/null; SIGKILL by pid alone.
         self.assertIn('log() { echo "<4>backotter-splash-watchdog: $*" >&4; }', t)
-        self.assertIn('(watch_plymouthd "$p") </dev/null >/dev/null 2>&1 &\n', t)
+        self.assertIn('(watch_plymouthd) </dev/null >/dev/null 2>&1 &\n', t)
         self.assertEqual(t.count("kill -9 "), 1)
         self.assertIn('kill -9 "$pid"', t)
         self.assertTrue(os.access(WATCHDOG, os.X_OK))
@@ -663,17 +663,58 @@ class Watchdog(unittest.TestCase):
         self.assertEqual((self.watchers(), self.log()), ([], ""))
         self.assertIsNone(p.poll())
 
-    def test_no_running_plymouthd_does_nothing(self):
-        self.start()                                    # no pid file
-        self.assertEqual((self.watchers(), self.log()), ([], ""))
+    def test_a_plymouthd_that_never_starts_ends_it(self):
         other = self.daemon(comm="sleep")               # a pid that is no plymouthd
         self.start()
-        time.sleep(1.5)
-        self.assertEqual((self.watchers(), self.log()), ([], ""))
-        self.assertIsNone(other.poll())
+        time.sleep(2.5)
+        self.assertEqual((len(self.watchers()), self.log()), (1, ""))
         self.write(self.proc / "run-plymouth-pid", "12ab\n")
+        self.later(20)
+        self.assertEqual((len(self.watchers()), self.log()), (1, ""))
+        self.later(10)
+        self.assertEqual(self.watchers(), [])
+        self.assertRegex(self.log(), r"\A<4>backotter-splash-watchdog: no plymouthd seen in 30 s, by 4\d s of uptime: done\n\Z")
+        self.assertIsNone(other.poll())
+
+    def test_a_healthy_start_has_one_watching_line_and_no_quit(self):
+        # plymouthd's own fork: the parent, then both, then the child and its pid file.
         self.start()
-        self.assertEqual((self.watchers(), self.log()), ([], ""))
+        time.sleep(1.5)
+        parent = self.daemon(pidfile=False)
+        self.assertTrue(self.wait_for(lambda: f"watching plymouthd (pid {parent.pid})" in self.log(), 5), self.log())
+        child = self.daemon(pidfile=False)
+        time.sleep(1.2)
+        parent.terminate()
+        parent.wait()
+        time.sleep(1.2)                                 # the child alone, no pid file yet
+        self.write(self.proc / "run-plymouth-pid", f"{child.pid}\n")
+        time.sleep(1.2)
+        self.assertEqual(len(self.watchers()), 1)
+        self.assertEqual((self.log().count("\n"), self.log().count("watching plymouthd")), (1, 1), self.log())
+        child.terminate()
+        child.wait()
+        self.assertTrue(self.wait_for(lambda: not self.watchers(), 3))
+        self.assertEqual(self.log().count("\n"), 2)
+        self.assertIn(f"plymouthd (pid {child.pid}) has quit by", self.log())
+
+    def test_a_freeze_before_the_pid_file_kills_parent_and_child(self):
+        # The child froze before it wrote the pid file; the parent waits for it, and so does
+        # the init.  Another program is left alone.
+        self.start()
+        parent, child, other = self.daemon(pidfile=False), self.daemon(pidfile=False), self.daemon("plymouth", False)
+        self.stopped(child)
+        self.assertTrue(self.wait_for(lambda: "watching" in self.log(), 5), self.log())
+        self.later(200)
+        self.assertEqual((parent.poll(), child.poll()), (None, None), self.log())
+        self.later(40, dead=child)
+        self.assertTrue(self.wait_for(lambda: parent.poll() is not None, 5), self.log())
+        self.assertIsNone(other.poll())
+        self.assertRegex(self.log(), rf"plymouthd \(pid {child.pid}\) is still running at 2\d\d s of uptime, "
+                                     r"2\d\d s after the kernel's start, .*: killing it \(SIGKILL\)\n")
+        self.assertNotIn("can't kill", self.log())
+        time.sleep(1.5)
+        self.assertEqual(len(self.watchers()), 1)       # on for the real root's plymouthd
+        self.assertNotIn("has quit", self.log())
 
     def test_a_daemon_that_quits_ends_it_within_a_second_or_two(self):
         p = self.daemon()
@@ -964,7 +1005,8 @@ class WatchdogChecks(unittest.TestCase):
     Q = "[   18.9] backotter-splash-watchdog: plymouthd (pid 199) has quit by 18 s of uptime: done\n"
     K = ("[  240.3] backotter-splash-watchdog: plymouthd (pid 199) is still running at 240 s of uptime, 240 s after "
          "the kernel's start, and the boot waits for it: killing it (SIGKILL)\n")
-    N = "[    2.8] backotter-splash-watchdog: can't make /x.fifo: not watching plymouthd (pid 199)\n"
+    N = "[    2.8] backotter-splash-watchdog: can't make /x.fifo: not watching plymouthd\n"
+    E = "[   33.9] backotter-splash-watchdog: no plymouthd seen in 30 s, by 33 s of uptime: done\n"
     OTHER = "[    0.0] Linux version 7.3\n[    2.9] systemd[1]: watching plymouthd (pid 199)\n"
 
     def run_check(self, file, name, dmesg, left=False):
@@ -996,6 +1038,7 @@ class WatchdogChecks(unittest.TestCase):
                 ("no line at all", self.OTHER, False, False),
                 ("an empty kernel log", "", False, False),
                 ("it gave up at its start", self.OTHER + self.N, False, False),
+                ("plymouthd never started", self.OTHER + self.S + self.E, False, False),
                 ("it died before the switch", self.OTHER + self.W, False, False),
                 ("it died after the switch", self.OTHER + self.W + self.S, False, False),
                 ("it never saw the switch", self.OTHER + self.W + self.Q, False, False),
@@ -1018,7 +1061,8 @@ class WatchdogChecks(unittest.TestCase):
         # The lines above are the script's: its log calls begin with these words.
         t = WATCHDOG.read_text()
         for words in ("watching plymouthd (pid $pid): SIGKILL", "the switch to the real root, seen at $secs s",
-                      "plymouthd (pid $pid) has quit by $secs s", ": not watching plymouthd (pid $pid)"):
+                      "plymouthd (pid $pid) has quit by $secs s", ": not watching plymouthd\"",
+                      "no plymouthd seen in $START s, by $secs s"):
             self.assertIn(words, t)
         self.assertRegex(t, r'log "plymouthd \(pid \$pid\) is still running .*: killing it \(SIGKILL\)"')
 

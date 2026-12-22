@@ -2533,7 +2533,7 @@ class MakeImgMenu(unittest.TestCase):
 
     def test_amd64_splash_watchdog_in_the_initrd(self):
         # docs/design/plymouth.md, "Failure visibility": stick/initrd's watchdog, mode 755, the
-        # same bytes, and init-premount's ORDER: the stock lines, then the watchdog's.
+        # same bytes, and init-premount's ORDER: the watchdog's lines, then the stock ones.
         tmp, out, r = self.make("amd64", "--test")
         self.assertEqual(r.returncode, 0, r.stderr)
         extra = self.appended(tmp, out)
@@ -2549,12 +2549,11 @@ class MakeImgMenu(unittest.TestCase):
         with open(os.path.join(REPO, "stick", "initrd", WATCHDOG)) as f:
             self.assertEqual(body[WATCHDOG], f.read())
         self.assertEqual(body["scripts/init-premount/ORDER"],
-                         SLIM_INITRD["scripts/init-premount/ORDER"]
-                         + f'/{WATCHDOG} "$@"\n[ -e /conf/param.conf ] && . /conf/param.conf\n')
+                         f'/{WATCHDOG} "$@"\n[ -e /conf/param.conf ] && . /conf/param.conf\n'
+                         + SLIM_INITRD["scripts/init-premount/ORDER"])
 
     def test_amd64_splash_watchdog_needs_plymouths_order_line(self):
-        for order in ("", '/scripts/init-premount/plymouth "$@"',      # none; no newline at its end
-                      '/scripts/init-premount/plymouth "$@"\n' * 2):
+        for order in ("", '/scripts/init-premount/plymouth "$@"\n' * 2):
             with self.subTest(order=order):
                 tmp, out, r = self.make("amd64", initrd_over={"scripts/init-premount/ORDER": order})
                 self.assertNotEqual(r.returncode, 0)

@@ -1056,24 +1056,26 @@ if [[ -n $SCREEN ]]; then
 fi
 # The splash watchdog (docs/design/plymouth.md, "Failure visibility"): a stuck
 # plymouthd blocks PID 1 itself, so no systemd unit can end it.  The guard is
-# stick/initrd's init-premount script, started right after plymouth's and left
+# stick/initrd's init-premount script, started right before plymouth's and left
 # in the background, outside systemd, through the switch to the real root;
 # it kills a plymouthd still running 240 s after the kernel's start, the RAM
 # copy's last growth (copy_live_to's /run/backotter-toram-progress, above) or
 # the switch to the real root, whichever is last.  The init runs only
 # what scripts/init-premount/ORDER lists (mkinitramfs writes it), so the
-# stock ORDER gets the watchdog's line after plymouth's.  With SCREEN only, as
+# stock ORDER gets the watchdog's line first, before plymouth's: the init waits
+# in plymouth's script for a plymouthd that freezes there.  With SCREEN only, as
 # the theme: no other entry boots a splash.
 watchdog=scripts/init-premount/backotter-splash-watchdog
 if [[ -n $SCREEN ]]; then
     premount_order=$(one '*/scripts/init-premount/ORDER')
-    [[ $(grep -cxF '/scripts/init-premount/plymouth "$@"' "$premount_order") -eq 1 &&
-        -z $(tail -c 1 "$premount_order") ]] ||
-        die "the slim's scripts/init-premount/ORDER doesn't run plymouth once, as mkinitramfs writes it: the splash watchdog's line goes after it (docs/design/plymouth.md, \"Failure visibility\")"
+    [[ $(grep -cxF '/scripts/init-premount/plymouth "$@"' "$premount_order") -eq 1 ]] ||
+        die "the slim's scripts/init-premount/ORDER doesn't run plymouth once, as mkinitramfs writes it: the splash watchdog's line goes before it (docs/design/plymouth.md, \"Failure visibility\")"
     mkdir -p "$stage/scripts/init-premount"
     cp -p "$premount_order" "$stage/scripts/init-premount/ORDER"
-    printf '%s\n' "/$watchdog \"\$@\"" '[ -e /conf/param.conf ] && . /conf/param.conf' \
-        >>"$stage/scripts/init-premount/ORDER"
+    {
+        printf '%s\n' "/$watchdog \"\$@\"" '[ -e /conf/param.conf ] && . /conf/param.conf'
+        cat "$premount_order"
+    } >"$stage/scripts/init-premount/ORDER"
     install -m 755 "$(dirname "$0")/initrd/$watchdog" "$stage/$watchdog" ||
         die "stick/initrd has no $watchdog"
     # After the switch the initrd's programs are gone (run-init deletes them),

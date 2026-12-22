@@ -28,7 +28,8 @@ patch plant's copy), through TREE/testvm/og2/fuzz/og2-fuzz:
      KEEP/artifacts/fuzz/ and run once more alone (`og2-fuzz rerun`, RERUN_TOTAL_S in all) for its
      own report; one that does not crash again keeps the run's log tail as its report.  A report
      matching a known.tsv panic row (fork mode: the hook cannot catch it) counts in
-     known-hits.tsv instead; the rest are raw crash findings (sig.py parses them: an OG2-FINDING
+     known-hits.tsv instead (without fork the hook should have caught it: the job is HARNESS, its
+     corpus not merged); the rest are raw crash findings (sig.py parses them: an OG2-FINDING
      line is an oracle finding), one per SIG, with the input, a replay line and a count.
   6. KEEP/known-hits.tsv and KEEP/known/ (the hook's, or fork mode's), KEEP/artifacts/fuzz-weak/
      (weak.tsv, low-priority refusals: recorded, not findings).
@@ -671,6 +672,9 @@ class Job:
             self.rec["known_hits"] = known_hit_rows(self.keep)
             if raws:
                 append_jsonl(os.path.join(self.keep, "findings.jsonl"), raws)
+            if self.rec["ended_by"]["why"] == "known":
+                raise Harness(f"a known panic ended the job: {self.rec['ended_by']['place']}: the known-panic hook did "
+                              "not catch it (§4.1; its input is in known/)")
             if rc and not raws and not hits and not self.stop and not st["done"]:
                 raise Harness(f"og2-fuzz run {self.name}: exit {rc} with no artifact: "
                               f"{problem(log) or LC.tail(log, 6)}")

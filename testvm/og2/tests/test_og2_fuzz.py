@@ -182,6 +182,18 @@ class HandlerFlow(FuzzBase):
                 self.assertIn(why, out["reason"])
             self.assertTrue(out["cleaned"])
 
+    def test_a_known_panic_that_ends_a_hook_job_is_harness(self):
+        """The hook missed it: every such job would end at once and pass.  Under -fork it is a hit, not an end."""
+        with mock.patch.dict(os.environ, {"FAKE_PROBE": "known"}):
+            res = H.run_job(self.job("holt.probe"), poll=0.05)
+        self.assertEqual((res["verdict"], res["exit"], res["findings"]), ("HARNESS", 3, 0), res)
+        rec = self.fuzz_json()
+        self.assertEqual(rec["ended_by"], {"why": "known", "place": "holt/src/probe/ext.rs:3"})
+        self.assertIn("a known panic ended the job: holt/src/probe/ext.rs:3", rec["harness"])
+        self.assertTrue([n for n in os.listdir(os.path.join(self.keep(), "known")) if n.startswith("crash-")])
+        with open(os.path.join(self.keep(), "handler.log")) as f:
+            self.assertIn("HARNESS: a known panic ended the job", f.read())
+
     def test_known_survival_needs_the_hooks_own_hits(self):
         keep = self.keep()
         p = os.path.join(keep, "artifacts", "fuzz.json")

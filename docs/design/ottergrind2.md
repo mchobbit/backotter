@@ -221,7 +221,8 @@ aborts. If the hooks cannot stack, or cargo-fuzz builds with
 `panic=abort` (nothing to catch; OG2-1 checks it): `OG2_FORK=N`
 (og2-fuzz's `-fork=N -ignore_crashes=1`), crashes deduplicated by SIG.
 D9 still asserts KNOWN, a changed message or frame is a new SIG, and §10's
-KNOWN row proves a hit does not end a job (a new finding does). `probe` runs each input three
+KNOWN row proves a hit does not end a job (a new finding does); without
+`OG2_FORK` a job that a known panic did end is HARNESS: the hook is broken. `probe` runs each input three
 times (MemSource, FileSource, FileSource claiming 2 TiB), so a KNOWN site
 an input reaches counts 3 hits.
 

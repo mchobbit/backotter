@@ -609,7 +609,7 @@ fn read_error(node: &str, at: usize, open: bool) -> String {
 /// nothing written to NODE.
 fn by_header_copy(node: &str) -> String {
     format!(
-        "copy its first 16 MiB to a file on another disk, with zeros for what can't be read (`ddrescue -d -b 4096 -s 16777216 {node} FILE MAP`, then `truncate -s 16777216 FILE`), and open it with `cryptsetup open --header FILE {node} NAME`. Then mount it read-only and copy its data to another disk (more on this: BackOtter's docs/design/layload.md, \"A LUKS2 header with a read error\")"
+        "copy its first 16 MiB (more if the container was made with other header sizes) to a file on another disk, with zeros for what can't be read (`ddrescue -d -b 4096 -s 16777216 {node} FILE MAP`, then `truncate -s 16777216 FILE`), and open it with `cryptsetup open --header FILE {node} NAME`. Then mount it without its journal's replay, which would write to {node} (`mount -o ro,noload` for ext4, `-o ro,norecovery` for XFS), and copy its data to another disk (more on this: BackOtter's docs/design/layload.md, \"A LUKS2 header with a read error\")"
     )
 }
 
@@ -773,13 +773,22 @@ pub(crate) fn warn_bad_copies(sys: &Sys, sections: &[&[Value]], in_use: &[&str],
             return;
         }
         let Some((which, what)) = copy else {
-            if let (Some(Seen { copies: Copies::Unknown, .. }), false, None) = (&s, mapped.is_empty(), kept) {
-                let why = bad.map_or_else(
+            let why = || {
+                bad.map_or_else(
                     || "the disk may be failing, or something wrote there".to_string(),
                     |at| format!("the disk has a read error there, at byte {at}, and is failing"),
-                );
+                )
+            };
+            if let (Some(Seen { copies: Copies::Unknown, .. }), false, None) = (&s, mapped.is_empty(), kept) {
                 sys.warn(format!(
-                    "{n}: neither copy of its LUKS2 header is whole: {why}. Its mapping is open: keep it open and don't reboot, as it won't open again without a backup of its header. Copy its data to another disk first, then what can still be read of the header (the start of {node}), before anything is tried on it"
+                    "{n}: neither copy of its LUKS2 header is whole: {}. Its mapping is open: keep it open and don't reboot, as it won't open again without a backup of its header. Copy its data to another disk first, then what can still be read of the header (the start of {node}), before anything is tried on it",
+                    why()
+                ));
+            } else if let (Some(Seen { copies: Copies::Unknown, .. }), true, None) = (&s, on.is_empty(), d.at(&["content", "json_error"])) {
+                // (Metadata that can't be read has its own, which says it.)
+                sys.warn(format!(
+                    "{n}: neither copy of its LUKS2 header is whole: {}. It isn't open, and may not open again without a backup of its header: copy what can still be read of it (the start of {node}) to another disk before anything is tried on it",
+                    why()
                 ));
             }
             return;
@@ -1377,6 +1386,9 @@ mod tests {
         let w = warned(&v(false, luks, "PLAIN"), Some(one(1)));
         assert!(w.len() == 1 && w[0].contains("`cryptsetup open --header FILE /dev/vda3 NAME`") && !w[0].contains("reboot"), "{w:?}");
         assert!(w[0].contains("`ddrescue -d -b 4096 -s 16777216 /dev/vda3 FILE MAP`, then `truncate"), "{w:?}");
+        for want in ["16 MiB (more if the container was made with other header sizes)", "`mount -o ro,noload` for ext4", "`-o ro,norecovery` for XFS"] {
+            assert!(w[0].contains(want), "{want}: {}", w[0]);
+        }
         // Under dm-integrity no repair makes the dump restorable.
         let gone = Seen { bad: Vec::new(), copies: Copies::Bad("first", "damaged"), ..super::read(&*bad_at(container(3, 3), &[0])) };
         let w = warned(&v(true, "null", "LUKS2"), Some(look(Some(gone))));
@@ -1432,14 +1444,23 @@ mod tests {
         .unwrap();
         let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
         warn_bad_copies(&sys, &[v.as_array().unwrap()], &["vda8"], &[]);
-        let w = sys.warnings();
-        assert_eq!(w.len(), 3, "{w:?}");
+        let mut w = sys.warnings();
+        assert_eq!(w.len(), 4, "{w:?}");
         assert!(w[0].starts_with("vda2: the first copy of its LUKS2 header is damaged") && w[0].contains("dump and back up again after"), "{}", w[0]);
         assert!(w[1].starts_with("vda3: the second copy of its LUKS2 header is damaged") && !w[1].contains("dump and back up"), "{}", w[1]);
         for w in &w[..2] {
             assert!(w.find("First be sure").unwrap() < w.find("cryptsetup luksDump /dev/vda").unwrap(), "{w}");
             assert!(w.contains("its open mapping proves it") && !w.contains("passphrase"), "{w}");
         }
+        // Closed, and neither copy whole: no word of a repair either.  Once
+        // only, where its metadata can't be read (report.rs says it).
+        let w5 = w.pop().unwrap();
+        assert!(w5.starts_with("vda5: neither copy of its LUKS2 header is whole: the disk may be failing") && w5.contains("It isn't open, and may not open again"), "{w5}");
+        assert!(!w5.contains("luksDump") && !w5.contains("repair"), "{w5}");
+        let v5 = crate::json::parse(r#"[{"name":"vda5","content":{"type":"crypto_LUKS","version":"2","json_error":"x"}}]"#).unwrap();
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        warn_bad_copies(&sys, &[v5.as_array().unwrap()], &[], &[]);
+        assert!(sys.warnings().is_empty());
         // Perhaps not a container at all: never a repair.
         assert!(w[2].starts_with("vda4: nothing is recognised on it, but an old LUKS2 header copy"), "{}", w[2]);
         assert!(w[2].contains("may be a leftover") && w[2].contains("Don't run cryptsetup") && w[2].contains("overwrite the start"), "{}", w[2]);

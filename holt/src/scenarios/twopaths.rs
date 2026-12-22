@@ -411,6 +411,59 @@ fn a_mounted_copy_of_the_systems_disk_stays() {
     }
 }
 
+/// An md array on both paths, on another part by each: one disk, and the
+/// array's members are named by the path that is kept.
+#[test]
+fn an_md_array_on_both_paths_is_on_the_one_that_is_kept() {
+    let md = |held: [&str; 2]| {
+        let t = two_paths();
+        std::fs::remove_file(t.p("/sys/block/sda/sda3/holders/dm-0")).unwrap();
+        std::fs::remove_file(t.p("/sys/block/dm-0/slaves/sda3")).unwrap();
+        t.file("/proc/self/mountinfo", ROOT)
+            .disk("md0", "9:0", &[0u8; 4096], 512)
+            .file("/sys/block/md0/md/level", "raid1\n")
+            .file("/sys/block/md0/md/raid_disks", "2\n")
+            .file("/sys/block/md0/md/metadata_version", "1.2\n");
+        for (i, p) in held.iter().enumerate() {
+            t.file(&format!("/sys/block/{}/{p}/holders/md0", &p[..3]), "")
+                .file(&format!("/sys/block/md0/slaves/{p}"), "")
+                .file(&format!("/sys/block/md0/md/dev-{p}/slot"), format!("{i}\n"))
+                .file(&format!("/sys/block/md0/md/dev-{p}/state"), "in_sync\n");
+        }
+        t
+    };
+    let v = dump(&md(["sda2", "sdb3"]));
+    assert_eq!(disks(&v), ["sda"]);
+    let members = |v: &Value| -> Vec<(String, String)> {
+        arr(v, &["storage", "md_arrays", "0", "md", "members"])
+            .iter()
+            .map(|m| (s(m, &["device"]).to_string(), s(m, &["slot"]).to_string()))
+            .collect()
+    };
+    let pair = |a: &str, b: &str| vec![(a.into(), "0".into()), (b.into(), "1".into())];
+    assert_eq!(members(&v), pair("sda2", "sda3"));
+    let of = |v: &Value| arr(v, &["storage", "md_arrays", "0", "slaves"]).len();
+    assert_eq!(of(&v), 2);
+    // With /boot/efi on the other path, both are in use: two disks, and the
+    // layout has all the array is on.
+    let t = md(["sdb2", "sdb3"]);
+    t.file(
+        "/proc/self/mountinfo",
+        format!("{ROOT}28 27 8:1 / /boot/efi rw - vfat /dev/sda1 rw\n"),
+    );
+    let v = dump(&t);
+    assert_eq!(disks(&v), ["sda", "sdb"]);
+    assert_eq!(members(&v), pair("sdb2", "sdb3"));
+    let b = planned(&v, &[("sda", "sdx"), ("sdb", "sdy")]);
+    assert!(
+        !b.problems
+            .iter()
+            .any(|p| p.contains("nothing in this layout makes")),
+        "{:?}",
+        b.problems
+    );
+}
+
 /// --only-disk with either path or both keeps the disk; --exclude-disk of
 /// the path that isn't used leaves it in, of the one that is, out.
 #[test]
@@ -465,7 +518,8 @@ fn a_disk_by_two_paths_is_named_by_either() {
     assert_eq!(got, Ok((v(&["sdb"]), Vec::new())));
 }
 
-/// The path the system uses is kept, whatever uses it.
+/// The path the system uses is kept, whatever uses it, and the names of the
+/// other are links to it.
 #[test]
 fn the_path_in_use_is_the_one_kept() {
     let swap = "Filename\tType\tSize\tUsed\tPriority\n/dev/sdb2\tpartition\t4\t0\t-2\n";
@@ -496,6 +550,8 @@ fn the_path_in_use_is_the_one_kept() {
     let t = none();
     let v = dump(&t);
     assert_eq!(disks(&v), ["sda"]);
+    let links = arr(&v, &["storage", "disks", "0", "partitions", "1", "links"]);
+    assert_eq!(links[0].as_str(), Some("/dev/disk/by-path/x-part2"));
     t.file("/proc/swaps", swap);
     assert_eq!(kept(&t, f()), "sdb");
     let t = none();

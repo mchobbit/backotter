@@ -322,6 +322,11 @@ impl Ctx<'_> {
             .iter()
             .find(|d| d.b.name == name || d.b.others.iter().any(|o| o.0 == name))
     }
+    /// NAME, as sysfs or a tool gives it, or the name of the device it is
+    /// another path to (`crate::onedisk`).
+    fn kept(&self, name: String) -> String {
+        self.dev(&name).map_or(name, |d| d.b.name.clone())
+    }
     fn by_devno(&self, devno: &str) -> Option<&Dev> {
         self.devs.iter().find(|d| d.b.devno == devno)
     }
@@ -1075,16 +1080,16 @@ fn luks_uuid_from_dm(tail: &str) -> Option<String> {
     ))
 }
 
-fn md_json(sys: &Sys, d: &Dev) -> Value {
+fn md_json(sys: &Sys, ctx: &Ctx<'_>, d: &Dev) -> Value {
     let base = format!("/sys/block/{}/md", d.b.name);
     let r = |f: &str| sys.read_trim(&format!("{base}/{f}"));
     // A member source open assembled the array from a snapshot of (E1):
-    // the member itself.
+    // the member itself.  A member by a disk's other path: by the one kept.
     let mut members: Vec<(String, String)> = sys
         .list(&base)
         .into_iter()
         .filter_map(|e| e.strip_prefix("dev-").map(str::to_string))
-        .map(|m| (blockdev::md_snapshot_origin(sys, &m).unwrap_or_else(|| m.clone()), m))
+        .map(|m| (ctx.kept(blockdev::md_snapshot_origin(sys, &m).unwrap_or_else(|| m.clone())), m))
         .collect();
     members.sort_by(|a, b| crate::sys::natural_cmp(&a.0, &b.0));
     let members: Vec<Value> = members
@@ -2870,7 +2875,7 @@ pub fn build_with(
             .collect()
     };
     let mut disks = section(&[Kind::Disk, Kind::Nbd, Kind::Ram], &|_| None);
-    let mut md = section(&[Kind::Md], &|d| Some(("md", md_json(sys, d))));
+    let mut md = section(&[Kind::Md], &|d| Some(("md", md_json(sys, &ctx, d))));
     let mut dm = section(&[Kind::Dm], &|d| Some(("dm", dm_json(d))));
     {
         let others = dm.clone();

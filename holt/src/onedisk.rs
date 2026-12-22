@@ -510,6 +510,11 @@ pub fn look(sys: &Sys, mut all: Vec<BlockDev>) -> (Vec<BlockDev>, Vec<Unproven>)
                 }
                 if let Some((o, _)) = pairs.iter().find(|(_, u)| *u == d.name) {
                     d.others.push((o.name.clone(), o.devno.clone()));
+                    // Its /dev/disk/by-path names, by which GRUB's install
+                    // device or a pool's vdev may be known.
+                    d.udev.links.extend(o.udev.links.iter().cloned());
+                    d.udev.links.sort();
+                    d.udev.links.dedup();
                     moved |= !o.holders.is_empty();
                     d.holders.extend(o.holders.iter().cloned());
                 }

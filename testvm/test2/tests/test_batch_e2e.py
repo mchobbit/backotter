@@ -48,7 +48,7 @@ class Base(unittest.TestCase):
             json.dump({h: [64, 64] for h in ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox")}, f)
         self.env = dict(os.environ, T2_MAC_ROOT=self.root, T2_HOST_ROOT=os.path.join(self.tmp, "host"),
                         T2_BATCH_T2=f"{sys.executable} -B {STUB}", T2_STUB_CONF=self.conf, T2_BATCH_TICK="0.3",
-                        T2_BATCH_POLL="0.1", T2_BATCH_STOP_WAIT="2", T2_BATCH_MIN_FREE_GB="0",
+                        T2_BATCH_POLL="0.1", T2_BATCH_STOP_WAIT="8", T2_BATCH_MIN_FREE_GB="0",
                         BKO_HOSTS_JSON=tbl, T2_SSH="/usr/bin/false", PYTHONDONTWRITEBYTECODE="1",
                         T2_BATCH_FACTS=self.facts)
         self.env.pop("T2_BATCH_HOST_PREFLIGHT", None)
@@ -59,7 +59,7 @@ class Base(unittest.TestCase):
             if p.poll() is None:
                 p.send_signal(signal.SIGTERM)
                 try:
-                    p.wait(10)
+                    p.wait(30)
                 except subprocess.TimeoutExpired:
                     pass
         # (stub children still running end by themselves within seconds)
@@ -98,7 +98,7 @@ class Base(unittest.TestCase):
         with open(os.path.join(self.bdir(), "state.json")) as f:
             return json.load(f)["entries"]
 
-    def wait_for(self, cond, timeout=30, what="condition"):
+    def wait_for(self, cond, timeout=60, what="condition"):
         t0 = time.time()
         while time.time() - t0 < timeout:
             try:
@@ -108,6 +108,12 @@ class Base(unittest.TestCase):
                 pass
             time.sleep(0.1)
         self.fail(f"timed out waiting for {what}")
+
+    def till(self, path, first=":"):
+        """A `cmd` command: FIRST, then it runs till PATH is there, at most two minutes (exit 1 then).
+        PATH is made by the test or by another entry, once what the test is about has happened: a
+        loaded machine may need more than any fixed time for that."""
+        return f"sh -c '{first}; n=0; until [ -e {path} ]; do n=$((n+1)); [ $n -le 1200 ] || exit 1; sleep 0.1; done'"
 
     def calls(self):
         try:
@@ -127,7 +133,7 @@ class E2E(Base):
         self.set_conf({"HoltTest2": {"sleep": 0.5}})
         f = self.file("manual do the thing by hand\ncmd ok -- true\ncmd bad -- false\ncmd cat -- cat\n"
                       "t2 HoltTest2 est=1m\n")
-        r = self.t2(f, "--dirty-ok", timeout=60)
+        r = self.t2(f, "--dirty-ok", timeout=180)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         st = self.state()
         self.assertEqual({k: v["status"] for k, v in st.items()},
@@ -187,13 +193,15 @@ class E2E(Base):
         self.assertIn("bad.batch:1: unknown kind", r.stderr)
 
     def test_concurrency_matches_plan(self):
-        f = self.file("cmd a hosts=copland est=3m -- sleep 1.5\ncmd b hosts=cage est=2m -- sleep 1.5\n"
+        a, b = os.path.join(self.tmp, "a"), os.path.join(self.tmp, "b")      # (a and b: each till the other runs)
+        f = self.file(f"cmd a hosts=copland est=3m -- {self.till(b, f'touch {a}')}\n"
+                      f"cmd b hosts=cage est=2m -- {self.till(a, f'touch {b}')}\n"
                       "cmd c hosts=copland est=1m -- sleep 0.5\nserial cmd s est=1m -- sleep 0.3\n")
         plan = self.t2(f, "plan", "--json")
         self.assertEqual(plan.returncode, 0, plan.stderr)
         rows = json.loads(plan.stdout)["schedule"]["rows"]
         planned = [r["id"] for r in rows]
-        r = self.t2(f, "--dirty-ok", timeout=60)
+        r = self.t2(f, "--dirty-ok", timeout=180)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         st = self.state()
         iv = {k: (v["started"], v["ended"]) for k, v in st.items()}
@@ -211,18 +219,20 @@ class E2E(Base):
     def test_lock_race_and_session_lock(self):
         marker = os.path.join(self.tmp, "busy-once")
         self.set_conf({"HoltTest2": {"sleep": 0.3, "busy_once": marker}, "SticTest2": {"sleep": 0.3}})
-        f = self.file("cmd first -- sleep 1\nt2 HoltTest2 after=001-cmd-first\nt2 SticTest2 rel6 after=001-cmd-first\n")
+        locked = os.path.join(self.tmp, "locked")
+        f = self.file(f"cmd first -- {self.till(locked)}\nt2 HoltTest2 after=001-cmd-first\nt2 SticTest2 rel6 after=001-cmd-first\n")
         p = self.start(f, "--dirty-ok")
         bl = lambda: os.path.join(self.bdir(), "batch.log")   # noqa: E731
         self.wait_for(lambda: "001-cmd-first: start on" in rd(bl()), what="the first start")
         session = runmod.FamilyLock("stic", self.root).acquire("t2s-20261115T0000-cafe")
+        open(locked, "w").close()
         try:
             self.wait_for(lambda: "waits: lock stic: session t2s-20261115T0000-cafe" in rd(bl()),
                           what="the session wait")
             time.sleep(1.0)
         finally:
             session.release()
-        out, errs = p.communicate(timeout=60)
+        out, errs = p.communicate(timeout=180)
         self.assertEqual(p.returncode, 0, out + errs)
         st = self.state()
         self.assertEqual(st["002-t2-holttest2"]["status"], "PASS")
@@ -237,10 +247,10 @@ class E2E(Base):
         mark = os.path.join(self.tmp, "quick.mark")
         # HoltTest2 runs till it was adopted: with a set time, a slow resume finds it ended, which is no adoption.
         adopted = os.path.join(self.tmp, "adopted")
-        self.set_conf({"HoltTest2": {"until": adopted, "ignore_int": True}, "SticTest2": {"sleep": 30},
+        self.set_conf({"HoltTest2": {"until": adopted, "ignore_int": True}, "SticTest2": {"sleep": 120},
                        "resume": {"sleep": 0.3}})
         f = self.file(f"cmd quick -- sh -c 'echo x >> {mark}'\nt2 HoltTest2\nt2 SticTest2 rel6\n"
-                      "cmd long -- sleep 30\ncmd later after=004-cmd-long -- true\n")
+                      "cmd long -- sleep 120\ncmd later after=004-cmd-long -- true\n")
         p = self.start(f, "--dirty-ok")
         self.wait_for(lambda: self.state()["001-cmd-quick"]["status"] == "PASS"
                       and self.state()["002-t2-holttest2"].get("run")
@@ -269,7 +279,7 @@ class E2E(Base):
         self.assertIn(f"another batch driver runs: batch {bid}, pid {p.pid}", r2.stderr)
         # TERM: no more starts, one signal to each child, exit 130
         p.send_signal(signal.SIGTERM)
-        out, errs = p.communicate(timeout=30)
+        out, errs = p.communicate(timeout=60)
         self.assertEqual(p.returncode, 130, out + errs)
         self.assertFalse(os.path.exists(os.path.join(self.root, "batches", ".running")))
         st = self.state()
@@ -280,9 +290,9 @@ class E2E(Base):
         self.assertIn(f"INT {st['003-t2-stictest2-rel6']['run']}", self.calls())
         # resume: adopt the live child, `t2 resume RUN` the interrupted one, never re-run what ended
         p = self.start("resume", bid)
-        self.wait_for(lambda: "002-t2-holttest2: adopted its child" in self.blog(), timeout=60, what="the adoption")
+        self.wait_for(lambda: "002-t2-holttest2: adopted its child" in self.blog(), what="the adoption")
         open(adopted, "w").close()
-        out, errs = p.communicate(timeout=90)
+        out, errs = p.communicate(timeout=180)
         self.assertEqual(p.returncode, 1, out + errs)                        # (004 is INCOMPLETE)
         st = self.state()
         self.assertEqual({k: v["status"] for k, v in st.items()},
@@ -296,22 +306,38 @@ class E2E(Base):
         with open(mark) as fh:
             self.assertEqual(fh.read(), "x\n")
 
+    def test_a_t2_interrupted_at_its_start_runs_again(self):
+        """A SIGINT while the entry's Python starts ends it with exit 1, a FAIL's; with no run and no
+        report it is no FAIL: the resume starts it again."""
+        first = os.path.join(self.tmp, "first")
+        self.set_conf({"HoltTest2": {"int_once": first, "sleep": 0.3}})
+        p = self.start(self.file("t2 HoltTest2 est=1m\n"), "--dirty-ok")
+        self.wait_for(lambda: os.path.exists(first) and self.state()["001-t2-holttest2"]["status"] == "starting",
+                      what="its start")
+        p.send_signal(signal.SIGTERM)
+        out, errs = p.communicate(timeout=60)
+        self.assertEqual(p.returncode, 130, out + errs)
+        self.assertEqual(self.state()["001-t2-holttest2"]["status"], "pending", self.blog())
+        r = self.t2("resume", os.path.basename(self.bdir()), timeout=180)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.state()["001-t2-holttest2"]["status"], "PASS")
+
     def test_edited_file_and_reparse(self):
         mark = os.path.join(self.tmp, "a.mark")
-        text = f"cmd a -- sh -c 'echo 1 >> {mark}'\ncmd long -- sleep 30\n"
+        text = f"cmd a -- sh -c 'echo 1 >> {mark}'\ncmd long -- sleep 120\n"
         f = self.file(text)
         p = self.start(f, "--dirty-ok")
         self.wait_for(lambda: self.state()["001-cmd-a"]["status"] == "PASS"
                       and self.state()["002-cmd-long"]["status"] == "running", what="a done, long running")
         p.send_signal(signal.SIGINT)
-        p.communicate(timeout=30)
+        p.communicate(timeout=60)
         self.assertEqual(p.returncode, 130)
-        self.file(f"cmd a -- sh -c 'echo 2 >> {mark}'\ncmd long -- sleep 30\ncmd new -- true\n")
+        self.file(f"cmd a -- sh -c 'echo 2 >> {mark}'\ncmd long -- sleep 120\ncmd new -- true\n")
         r = self.t2(f, "--dirty-ok")
         self.assertEqual(r.returncode, 2)
         self.assertIn("changed since batch", r.stderr)
         self.assertIn(":1 was", r.stderr)
-        r = self.t2(f, "--dirty-ok", "--reparse", timeout=60)
+        r = self.t2(f, "--dirty-ok", "--reparse", timeout=180)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("continuing", r.stdout)
         st = self.state()
@@ -332,8 +358,9 @@ class E2E(Base):
         """Free hosts get work: SticTest2 on the small hosts (one of its seven sets) beside a long
         claim on the big ones, as the plan said."""
         self.real_ceilings()
-        self.set_conf({"SticTest2": {"sleep": 0.3}})
-        f = self.file("cmd hog hosts=chopin,cinqcent est=30m -- sleep 2\nt2 SticTest2 rel6 est=1m\n")
+        beside = os.path.join(self.tmp, "beside")
+        self.set_conf({"SticTest2": {"sleep": 0.3, "touch": beside}})
+        f = self.file(f"cmd hog hosts=chopin,cinqcent est=30m -- {self.till(beside)}\nt2 SticTest2 rel6 est=1m\n")
         plan = self.t2(f, "plan", "--json")
         self.assertEqual(plan.returncode, 0, plan.stderr)
         doc = json.loads(plan.stdout)
@@ -344,7 +371,7 @@ class E2E(Base):
         text = self.t2(f, "plan")
         self.assertIn("finish  +", text.stdout)
         self.assertRegex(text.stdout, r"002-t2-stictest2-rel6 +copland cage czerny c… ")   # the hosts column is cut at 22
-        r = self.t2(f, "--dirty-ok", timeout=60)
+        r = self.t2(f, "--dirty-ok", timeout=180)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         start = [c for c in self.calls() if c.startswith("START SticTest2")]
         self.assertEqual(len(start), 1)
@@ -362,7 +389,8 @@ class E2E(Base):
         """Shares that don't fit copland keep SticTest2 off it in the plan; at run time pick-host's
         probe (a stub) shows an empty line, room and low load, and it joins live."""
         self.real_ceilings()
-        self.set_conf({"HoltTest2": {"sleep": 2}, "SticTest2": {"sleep": 0.3}})
+        joined = os.path.join(self.tmp, "joined")
+        self.set_conf({"HoltTest2": {"until": joined}, "SticTest2": {"sleep": 0.3, "touch": joined}})
         # (--holt-bin: a HoltTest2 that builds needs a big build host, which copland isn't)
         f = self.file("t2 HoltTest2 --holt-bin=/x hosts=copland est=10m\nt2 SticTest2 rel6 hosts=copland est=5m\n")
         rows = {r["id"]: r for r in json.loads(self.t2(f, "plan", "--json").stdout)["schedule"]["rows"]}
@@ -373,45 +401,54 @@ class E2E(Base):
             json.dump({"copland": {"ok": True, "waiting": 0, "line_room": [6, 9], "free": [6, 9], "load": 0.5,
                                    "nproc": 8}}, fh)
         self.env["T2_BATCH_LIVE"] = live
-        r = self.t2(f, "--dirty-ok", timeout=60)
+        r = self.t2(f, "--dirty-ok", timeout=180)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         st = self.state()
         self.assertLess(st["002-t2-stictest2-rel6"]["started"], st["001-t2-holttest2-holt-bin-x"]["ended"])
         self.assertIn("live join on copland", self.blog())
 
     def test_mac_away_counts_no_lock_wait(self):
-        """The lid rehearsal without a lid: the driver stopped (SIGSTOP) for 3 s while a session holds
+        """The lid rehearsal without a lid: the driver stopped (SIGSTOP) for 4 s while a session holds
         the lock its entry waits for; on SIGCONT it says the Mac was away and counts none of it."""
         self.set_conf({"SticTest2": {"sleep": 0.3}})
-        self.env["T2_BATCH_AWAY_S"] = "1"
-        f = self.file("cmd first -- sleep 0.3\nt2 SticTest2 rel6 after=001-cmd-first\n")
+        self.env["T2_BATCH_AWAY_S"] = "2.5"
+        locked = os.path.join(self.tmp, "locked")
+        f = self.file(f"cmd first -- {self.till(locked)}\nt2 SticTest2 rel6 after=001-cmd-first\n")
         p = self.start(f, "--dirty-ok")
         bl = lambda: os.path.join(self.bdir(), "batch.log")   # noqa: E731
         self.wait_for(lambda: "001-cmd-first: start on" in rd(bl()), what="the first start")
         session = runmod.FamilyLock("stic", self.root).acquire("t2s-20261115T0000-cafe")
+        t0 = time.time()
+        open(locked, "w").close()
         try:
             self.wait_for(lambda: "waits: lock stic: session" in rd(bl()), what="the session wait")
             os.kill(p.pid, signal.SIGSTOP)
-            time.sleep(3)
+            ts, n = time.time(), rd(bl()).count("the Mac was away")     # (a turn 2.5 s late, on a loaded machine, says it too)
+            time.sleep(4)
+            away = time.time() - ts
             os.kill(p.pid, signal.SIGCONT)
-            self.wait_for(lambda: "the Mac was away" in rd(bl()), what="the away line")
-            time.sleep(0.5)
+            self.wait_for(lambda: rd(bl()).count("the Mac was away") > n, what="the away line")
+            time.sleep(1)
         finally:
             session.release()
-        out, errs = p.communicate(timeout=60)
+        out, errs = p.communicate(timeout=180)
         self.assertEqual(p.returncode, 0, out + errs)
         st = self.state()
         self.assertEqual(st["002-t2-stictest2-rel6"]["status"], "PASS")
         self.assertGreater(st["002-t2-stictest2-rel6"]["lock_wait_s"], 0.2)
-        self.assertLess(st["002-t2-stictest2-rel6"]["lock_wait_s"], 2.5)
+        # (all it waited, less the time away: its lock was taken at T0)
+        self.assertLess(st["002-t2-stictest2-rel6"]["lock_wait_s"], st["002-t2-stictest2-rel6"]["started"] - t0 - away + 0.1)
 
     def test_keeper_resumes_a_dead_driver(self):
         mark = os.path.join(self.tmp, "slow.mark")
-        f = self.file(f"cmd slow rerun=yes -- sh -c 'echo x >> {mark}; sleep 1.5'\ncmd b after=001-cmd-slow -- true\n")
+        # (its first run lasts till the TERM, which comes once it has written its line)
+        f = self.file(f"cmd slow rerun=yes -- sh -c 'echo x >> {mark}; [ $(wc -l <{mark}) -gt 1 ] || exec sleep 120'\n"
+                      "cmd b after=001-cmd-slow -- true\n")
         p = self.start(f, "--dirty-ok")
-        self.wait_for(lambda: self.state()["001-cmd-slow"]["status"] == "running", what="slow running")
+        self.wait_for(lambda: rd(mark) and self.state()["001-cmd-slow"]["status"] == "running",
+                      what="slow running")
         p.send_signal(signal.SIGTERM)
-        p.communicate(timeout=30)
+        p.communicate(timeout=60)
         self.assertEqual(p.returncode, 130)
         bid = os.path.basename(self.bdir())
         env = dict(self.env, T2_BATCH_KEEPER_SLEEP="0.2")
@@ -429,8 +466,40 @@ class E2E(Base):
         self.assertEqual(k2.returncode, 2)
 
 
-if __name__ == "__main__":
-    unittest.main()
+class Child(unittest.TestCase):
+    """batchchild.py: a signal that comes before its command runs is not lost."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="t2child-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.child = os.path.join(T2_DIR, "t2lib", "batchchild.py")
+
+    def ended(self, r, rc):
+        self.assertEqual(r.returncode, rc, r.stdout + r.stderr)
+        self.assertEqual(rd(os.path.join(self.tmp, "exit")).split()[0], str(rc))
+
+    def test_before_the_command_it_is_not_started(self):
+        for sig, rc in ((signal.SIGINT, 130), (signal.SIGTERM, 143), (signal.SIGHUP, 129)):
+            with self.subTest(sig=sig):
+                def pending(sig=sig):      # as spawn() starts it: blocked; and one is there already
+                    signal.pthread_sigmask(signal.SIG_BLOCK, (signal.SIGINT, signal.SIGTERM, signal.SIGHUP))
+                    os.kill(os.getpid(), sig)
+                r = subprocess.run([sys.executable, "-B", self.child, self.tmp, "--", "touch", os.path.join(self.tmp, "ran")],
+                                   preexec_fn=pending, capture_output=True, text=True, timeout=60)
+                self.ended(r, rc)
+                self.assertFalse(os.path.exists(os.path.join(self.tmp, "ran")))
+                os.unlink(os.path.join(self.tmp, "exit"))
+
+    def test_while_the_command_starts_it_is_passed_on(self):
+        code = ("import os, signal, subprocess, sys\nsys.path.insert(0, sys.argv[1])\nimport batchchild\n"
+                "popen = subprocess.Popen\n"
+                "def slow(*a, **k):\n    p = popen(*a, **k)\n    os.kill(os.getpid(), signal.SIGTERM)\n    return p\n"
+                "subprocess.Popen = slow\nsys.exit(batchchild.main([sys.argv[2], '--', 'sleep', '50']))\n")
+        t0 = time.time()
+        r = subprocess.run([sys.executable, "-B", "-c", code, os.path.dirname(self.child), self.tmp],
+                           capture_output=True, text=True, timeout=120)
+        self.ended(r, 143)
+        self.assertLess(time.time() - t0, 45)
 
 
 FIX = os.path.join(HERE, "fixtures", "batch")
@@ -519,7 +588,8 @@ class Kinds(Base):
         self.assertEqual(rows2[("002", "holt:b")]["since"], "known")
 
     def test_term_leaves_the_host_work_alone_and_resume_picks_it_up(self):
-        self.env.update(FAKE_JOB_S="0.8")
+        go = os.path.join(self.tmp, "go")                    # the jobs last till the resume has joined them
+        self.env.update(FAKE_JOB_UNTIL=go)
         f = self.file("ht1 h1z a b c d e f hosts=cage est=1m\n")
         p = self.start(f, "--dirty-ok")
         self.wait_for(lambda: any(" FARM " in ln for ln in rd(os.path.join(self.root, "stub-calls.log")).splitlines()),
@@ -528,7 +598,7 @@ class Kinds(Base):
         e = os.path.join(d, "entries", "001-ht1-h1z-a-b-c-d-e-f")
         self.wait_for(lambda: os.path.exists(os.path.join(e, "inner")), what="the watcher's pid")
         os.killpg(p.pid, signal.SIGTERM)
-        p.wait(20)
+        p.wait(60)
         self.assertEqual(p.returncode, 130)
         child = json.loads(rd(os.path.join(e, "child")))
         inner = int(rd(os.path.join(e, "inner")).strip())
@@ -538,11 +608,19 @@ class Kinds(Base):
         os.kill(inner, signal.SIGKILL)
         os.kill(child["pid"], signal.SIGKILL)
         time.sleep(0.3)
-        r = self.t2("resume", os.path.basename(d), timeout=120)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        farm = [ln for ln in rd(os.path.join(self.root, "stub-calls.log")).splitlines() if " FARM " in ln]
+        p = self.start("resume", os.path.basename(d))
+        farms = lambda: [ln for ln in rd(os.path.join(self.root, "stub-calls.log")).splitlines() if " FARM " in ln]   # noqa: E731
+        self.wait_for(lambda: len(farms()) > 1, what="the farm joined")
+        open(go, "w").close()
+        out, errs = p.communicate(timeout=180)
+        self.assertEqual(p.returncode, 0, out + errs)
+        farm = farms()
         self.assertEqual(len(farm), 2, farm)
         self.assertIn("join=yes hosts=cage q=cage", farm[1])
         self.assertEqual(self.state()["001-ht1-h1z-a-b-c-d-e-f"]["status"], "PASS")
         done = rd(os.path.join(e, "ht1-done.tsv")).splitlines()[1:]
         self.assertEqual(sorted({ln.split("\t")[2] for ln in done}), list("abcdef"))
+
+
+if __name__ == "__main__":
+    unittest.main()

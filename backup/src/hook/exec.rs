@@ -1057,10 +1057,15 @@ mod tests {
             .parse()
             .unwrap();
         assert_eq!(sys::kill(pid, 0), 0);
-        // Another start time: another group, left alone.
+        // A group recorded as started after its member: not that member's,
+        // left alone.  (Past the member's own start, not the leader's: sh
+        // forks the member in a later clock tick about one time in ten, and
+        // a member started at the leader's start + 1 is that group's.)
+        let (_, mstart, _) = stat_of(Path::new("/proc"), &pid.to_string()).unwrap();
+        assert!(mstart >= g.start, "{mstart} {g:?}");
         let (k, left) = end_group(Group {
             pgid: g.pgid,
-            start: g.start + 1,
+            start: mstart + 1,
         });
         assert!(k.is_empty() && left.is_empty(), "{k:?} {left:?}");
         assert_eq!(members(Path::new("/proc"), g), [pid]);
@@ -1075,6 +1080,46 @@ mod tests {
         assert!(gone);
         // Group 1, never.
         assert!(members(Path::new("/proc"), Group { pgid: 1, start: 0 }).is_empty());
+    }
+
+    #[test]
+    fn a_group_s_members_go_by_its_number_and_start() {
+        let t = bko_holt::testutil::TempDir::new("bkob-hook-proc");
+        let p = t.path();
+        let stat = |pid: i32, comm: &str, state: &str, pgrp: i32, start: u64| {
+            let d = p.join(pid.to_string());
+            std::fs::create_dir_all(&d).unwrap();
+            // pid (comm) state ppid pgrp session tty tpgid flags, 4 fault
+            // counts, 4 times, priority nice threads itrealvalue starttime.
+            std::fs::write(
+                d.join("stat"),
+                format!(
+                    "{pid} ({comm}) {state} 1 {pgrp} {pgrp} 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 {start} 0\n"
+                ),
+            )
+            .unwrap();
+        };
+        let g = Group {
+            pgid: 500,
+            start: 1000,
+        };
+        // Its leader gone: started in its tick, later, a zombie, before it,
+        // another group's.
+        stat(501, "sleep", "S", 500, 1000);
+        stat(502, "a) b", "R", 500, 1001);
+        stat(503, "dump", "Z", 500, 1002);
+        stat(504, "old", "S", 500, 999);
+        stat(505, "other", "S", 600, 1001);
+        std::fs::create_dir(p.join("self")).unwrap();
+        assert_eq!(members(p, g), [501, 502]);
+        assert_eq!(members(p, Group { start: 1001, ..g }), [502]);
+        // Its leader there: itself too.
+        stat(500, "sh", "S", 500, 1000);
+        assert_eq!(members(p, g), [500, 501, 502]);
+        // Its number another process's now: none.
+        stat(500, "new", "S", 500, 2000);
+        assert!(members(p, g).is_empty());
+        assert!(members(p, Group { pgid: 1, start: 0 }).is_empty());
     }
 
     #[test]

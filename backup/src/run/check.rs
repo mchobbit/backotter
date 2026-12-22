@@ -13,7 +13,9 @@
 //!   meanwhile); then a check without `--read-data` of each snapshot, and
 //!   those whose blobs or trees are now missing tagged `bko-unchecked` and
 //!   `bko-damaged`; the damage mark removed only when every other check
-//!   passed.  The next backup uploads the missing blobs again.  Never
+//!   passed.  The next backup uploads the missing blobs again, and its
+//!   step 14, once it is checked, forgets this tool's damaged snapshots
+//!   of its group (open question 19, changed 2026-12-22).  Never
 //!   `repair snapshots`.
 //!
 //! Taking a pack out: on a local repository the pack's file is moved out
@@ -229,7 +231,7 @@ fn repair(
     let tagged_damaged = tag_lost(r, rep)?;
     owed::clear_damage(dir).map_err(|e| failed("state", e))?;
     rep.say(&format!(
-        "repaired: {} pack(s) taken out of the index, {tagged_damaged} snapshot(s) tagged bko-damaged; the next backup uploads the missing blobs again",
+        "repaired: {} pack(s) taken out of the index, {tagged_damaged} snapshot(s) tagged bko-damaged; the next backup uploads the missing blobs again, and once it is checked forgets this machine's damaged ones (their lost data can't be restored)",
         damaged.len()
     ));
     Ok(())

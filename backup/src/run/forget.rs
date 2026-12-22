@@ -1,5 +1,5 @@
 //! Run step 14, forget and prune (docs/design/bko-backup.md, open
-//! questions 5 and 14; build step BB11).
+//! questions 5, 14 and 19; build step BB11).
 //!
 //! - The keep policy (`keep.daily`, `weekly`, `monthly` of config.json, 7,
 //!   5 and 12 by default) is computed here, as rustic's `forget
@@ -17,6 +17,17 @@
 //!   `bko-damaged` nor `bko-read-owed`, older than the group's newest
 //!   checked one, is forgotten once 7 days old, the newest 3 such kept.  A
 //!   read-back failure's is never forgotten.
+//! - Open question 19 (changed by the user 2026-12-22): a `bko-damaged`
+//!   snapshot of the group (this tool's, not `bko-read-owed`) is forgotten
+//!   once a checked snapshot made after it exists: the run's own, checked
+//!   in this run.  It is made after every snapshot `check --repair` tagged
+//!   (the tag was there before the run began), whatever the clocks
+//!   stamped; no snapshot's time decides it.  Its lost data can't be
+//!   restored, and kept it makes rustic-bko's prune refuse the repository
+//!   ("Blob ID ... is missing in index files") for as long as it is kept.
+//!   Each one forgotten gets a line in run.log (its ID and time).  One
+//!   this tool doesn't forget (another tool's, another group's) is kept,
+//!   and said before a prune, which it may still make refuse.
 //! - `prune` every `keep.prune_days` days (state's `pruned`), never while
 //!   a read is owed (a snapshot tagged `bko-read-owed`, or state's
 //!   `read-all` or `read-packs`), nor with no checked snapshot in the
@@ -50,10 +61,14 @@ pub struct Selection {
     /// Each snapshot kept, newest first, and why (rustic's words for the
     /// policy's slots: `daily`, `weekly`, `monthly`; then `newest`,
     /// `complete`, `this run`, `bko-read-owed`, `unchecked`,
-    /// `inconsistent`).
+    /// `inconsistent`, `bko-damaged`: one no checked snapshot made after
+    /// it stands for, with no run's own checked, as in a dry run).
     pub kept: Vec<(String, Vec<&'static str>)>,
     /// Of `forget`, open question 14's unchecked `inconsistent:WHAT` ones.
     pub inconsistent: Vec<String>,
+    /// Of `forget`, the `bko-damaged` ones (open question 19): the run's
+    /// own snapshot, checked, made after each.
+    pub damaged: Vec<String>,
 }
 
 /// A snapshot's day, week and month in its own offset, as rustic's
@@ -168,6 +183,14 @@ fn is_partial(s: &Snapshot) -> bool {
 /// the newest checked one (`newest`), the newest checked one without
 /// `partial:N` (`complete`: the last full copy of files later runs
 /// couldn't read), one tagged `bko-read-owed`.
+///
+/// A `bko-damaged` one (open question 19) is forgotten when the run's own
+/// snapshot is among the group's checked ones: made in this run, after
+/// every snapshot listed before it, so a checked snapshot made after the
+/// damaged one whatever either's time says.  Without it (OWN None, or not
+/// checked) a damaged one is kept (`bko-damaged`): another checked one's
+/// later time is no proof it was made after (a clock set wrong at either
+/// run).
 pub fn select(
     snaps: &[Snapshot],
     host: &str,
@@ -231,6 +254,9 @@ pub fn select(
             sel.kept.push((s.id.clone(), why));
         }
     }
+    // Open question 19's: a checked snapshot made after every damaged one,
+    // the run's own.
+    let own_checked = checked.iter().any(|s| is_own(s));
     // Open question 14's: the group's inconsistent snapshots older than its
     // newest checked one.
     let newest = checked.first().map(|s| s.utc);
@@ -238,8 +264,23 @@ pub fn select(
     unchecked.sort_by(|a, b| newest_first(a, b));
     let mut inconsistent = 0;
     for s in unchecked {
+        if s.has_tag(DAMAGED_TAG) {
+            if own_checked && !is_own(s) && !s.has_tag(READ_OWED) {
+                forget.push(s);
+                sel.damaged.push(s.id.clone());
+            } else {
+                let mut why = vec![DAMAGED_TAG];
+                if is_own(s) {
+                    why.push("this run");
+                }
+                if s.has_tag(READ_OWED) {
+                    why.push(READ_OWED);
+                }
+                sel.kept.push((s.id.clone(), why));
+            }
+            continue;
+        }
         let eligible = s.tags.iter().any(|t| t.starts_with("inconsistent:"))
-            && !s.has_tag(DAMAGED_TAG)
             && !s.has_tag(READ_OWED)
             && !is_own(s)
             && newest.is_some_and(|n| s.utc < n);
@@ -257,7 +298,15 @@ pub fn select(
     }
     forget.sort_by(|a, b| newest_first(b, a));
     sel.forget = forget.iter().map(|s| s.id.clone()).collect();
-    sel.kept.sort_by(|a, b| {
+    sel.damaged
+        .sort_by_key(|id| sel.forget.iter().position(|f| f == id));
+    newest_kept_first(&mut sel.kept, &group);
+    sel
+}
+
+/// KEPT sorted newest first by the time of each in GROUP.
+fn newest_kept_first(kept: &mut [(String, Vec<&'static str>)], group: &[&Snapshot]) {
+    kept.sort_by(|a, b| {
         let t = |id: &str| {
             group
                 .iter()
@@ -266,7 +315,6 @@ pub fn select(
         };
         t(&b.0).cmp(&t(&a.0))
     });
-    sel
 }
 
 /// The last prune's time (seconds) the state records for `REPOSITORY_ID`;
@@ -344,6 +392,8 @@ pub struct Done {
     pub forgotten: Vec<String>,
     /// Of `forgotten`, open question 14's unchecked inconsistent ones.
     pub forgotten_inconsistent: usize,
+    /// Of `forgotten`, open question 19's `bko-damaged` ones.
+    pub forgotten_damaged: usize,
     pub pruned: bool,
     /// What failed, said: a forget or prune that failed, a state file that
     /// couldn't be used.  The backup stays checked and the repository as
@@ -379,9 +429,48 @@ fn rfc(t: i64) -> String {
 fn forgotten_why(sel: &Selection, id: &str) -> &'static str {
     if sel.inconsistent.iter().any(|i| i == id) {
         "inconsistent, over 7 days old, not among the newest 3"
+    } else if sel.damaged.iter().any(|i| i == id) {
+        DAMAGED_WHY
     } else {
         "checked, out of the keep policy"
     }
+}
+
+/// Why a `bko-damaged` snapshot goes (open question 19).
+const DAMAGED_WHY: &str = "bko-damaged, and this run's snapshot is a checked one made after it: its lost data can't be restored, and kept it makes every prune refuse";
+
+/// The `bko-damaged` snapshots of SNAPS this tool keeps whatever the
+/// policy (open question 19 forgets only its own of the run's group, and
+/// never one tagged `bko-read-owed`), each with why, oldest first.  A prune
+/// refuses while one of them names a blob the index lacks.
+pub fn damaged_kept<'a>(snaps: &'a [Snapshot], host: &str) -> Vec<(&'a Snapshot, &'static str)> {
+    let mut out: Vec<(&Snapshot, &'static str)> = snaps
+        .iter()
+        .filter(|s| s.has_tag(DAMAGED_TAG))
+        .map(|s| {
+            let why = if !s.has_tag(OWN_TAG) {
+                "another tool's (no bko-backup tag): never forgotten by this tool"
+            } else if s.hostname != host || !s.label.is_empty() {
+                "of another group (another host name, or a label): never forgotten by this tool's runs here"
+            } else if s.has_tag(READ_OWED) {
+                "tagged bko-read-owed: kept until its read is done"
+            } else {
+                "not forgotten this run"
+            };
+            (s, why)
+        })
+        .collect();
+    out.sort_by(|a, b| newest_first(b.0, a.0));
+    out
+}
+
+/// DAMAGED's IDs and times, said in one line.
+fn listed(damaged: &[(&Snapshot, &'static str)]) -> String {
+    damaged
+        .iter()
+        .map(|(s, why)| format!("{} ({}, {why})", s.id, s.time))
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 /// Run step 14 in R's repository (state DIR, `REPOSITORY_ID`), for the
@@ -437,7 +526,9 @@ pub fn step(
     let unchecked = sel
         .kept
         .iter()
-        .filter(|(_, w)| w.contains(&"unchecked") || w.contains(&"inconsistent"))
+        .filter(|(_, w)| {
+            w.contains(&"unchecked") || w.contains(&"inconsistent") || w.contains(&DAMAGED_TAG)
+        })
         .count();
     if sel.forget.is_empty() {
         say(&format!(
@@ -474,6 +565,15 @@ pub fn step(
                 .iter()
                 .filter(|i| sel.inconsistent.contains(i))
                 .count();
+            // Open question 19: each damaged one's record, in run.log.
+            for id in chunk.iter().filter(|i| sel.damaged.contains(i)) {
+                done.forgotten_damaged += 1;
+                let s = snaps.iter().find(|s| &s.id == id);
+                say(&format!(
+                    "forgot bko-damaged snapshot {id} ({}): a checked one made after it is this run's; this line is its record",
+                    s.map_or("?", |s| s.time.as_str())
+                ));
+            }
         }
         say(&format!(
             "forgot {} snapshot(s); {} kept, {unchecked} of them unchecked",
@@ -543,6 +643,18 @@ pub fn step(
         ));
         return Ok(done);
     }
+    // Open question 19: the damaged snapshots still kept, said; a prune
+    // refuses while one names a blob the index lacks (it is tried all the
+    // same: their blobs may have come back, and it refuses before it
+    // writes anything).
+    let kept_damaged = damaged_kept(&snaps, host);
+    if !kept_damaged.is_empty() {
+        say(&format!(
+            "prune: {} bko-damaged snapshot(s) kept: {}; rustic-bko's prune refuses while one of them names a blob the index lacks",
+            kept_damaged.len(),
+            listed(&kept_damaged)
+        ));
+    }
     say("prune: the packs it writes are read in full after it");
     let mut said: Vec<String> = Vec::new();
     // The prune's own failure, said (None: it passed, or never ran).
@@ -604,7 +716,22 @@ pub fn step(
         }
         // Items 4-6 passed after the prune's own failure.
         Err(e) if e.code == "prune_failed" || e.code == "prune_stopped" => {
+            let lost_blobs = e.text.contains("is missing in index");
             note(&mut done, say, e.text);
+            if e.code == "prune_failed" && lost_blobs && !kept_damaged.is_empty() {
+                note(
+                    &mut done,
+                    say,
+                    format!(
+                        "no prune can pass while these bko-damaged snapshot(s) are kept and their lost blobs missing: {}; forgetting them is the user's call",
+                        kept_damaged
+                            .iter()
+                            .map(|(s, _)| s.id.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                );
+            }
         }
         Err(e) => {
             if let Some(p) = prune_err {
@@ -644,7 +771,15 @@ pub fn preview(
         "step 14 (computed by the snapshots now; a real run's own, once checked, takes the newest slots, so one more of today's may go): keep policy daily {}, weekly {}, monthly {}",
         keep.daily, keep.weekly, keep.monthly
     ));
-    if sel.forget.is_empty() {
+    // Open question 19's, which the run's own snapshot, once checked,
+    // makes go: kept by `select` with no run's own.
+    let damaged: Vec<&String> = sel
+        .kept
+        .iter()
+        .filter(|(_, w)| w.as_slice() == [DAMAGED_TAG])
+        .map(|(i, _)| i)
+        .collect();
+    if sel.forget.is_empty() && damaged.is_empty() {
         say("would forget nothing");
     }
     for id in &sel.forget {
@@ -653,6 +788,32 @@ pub fn preview(
             "would forget snapshot {id} ({}, {})",
             s.map_or("?", |s| s.time.as_str()),
             forgotten_why(&sel, id)
+        ));
+    }
+    let mut damaged: Vec<&Snapshot> = damaged
+        .iter()
+        .filter_map(|id| snaps.iter().find(|s| &s.id == *id))
+        .collect();
+    damaged.sort_by(|a, b| newest_first(b, a));
+    for s in damaged {
+        say(&format!(
+            "would forget snapshot {} ({}, bko-damaged, once this run's own snapshot is checked: a checked one made after it; its lost data can't be restored, and kept it makes every prune refuse)",
+            s.id, s.time
+        ));
+    }
+    let kept_damaged: Vec<(&Snapshot, &'static str)> = damaged_kept(&snaps, host)
+        .into_iter()
+        .filter(|(s, _)| {
+            !sel.kept
+                .iter()
+                .any(|(i, w)| *i == s.id && w.as_slice() == [DAMAGED_TAG])
+        })
+        .collect();
+    if !kept_damaged.is_empty() {
+        say(&format!(
+            "{} bko-damaged snapshot(s) kept: {}; rustic-bko's prune refuses while one of them names a blob the index lacks",
+            kept_damaged.len(),
+            listed(&kept_damaged)
         ));
     }
     let other = snaps
@@ -897,9 +1058,9 @@ mod tests {
         assert_eq!(sel.forget.len(), snaps.len() - 1);
     }
 
-    /// Never forgotten: unchecked, bko-damaged, bko-read-owed, the newest
-    /// checked; open question 14's inconsistent ones after 7 days, the
-    /// newest 3 kept.
+    /// Never forgotten: unchecked, bko-read-owed, the newest checked; a
+    /// bko-damaged one with no run's own checked (a dry run's); open
+    /// question 14's inconsistent ones after 7 days, the newest 3 kept.
     #[test]
     fn what_is_never_forgotten() {
         let now = at("2026-12-22T12:00:00Z");
@@ -980,8 +1141,9 @@ mod tests {
         assert_eq!(why(4), ["daily", "weekly"]);
         assert_eq!(why(14), ["daily", "weekly", "monthly"]);
         assert_eq!(why(1), ["unchecked"]);
-        assert_eq!(why(2), ["unchecked"]);
-        assert_eq!(why(10), ["unchecked"]);
+        assert_eq!(why(2), ["bko-damaged"]);
+        assert_eq!(why(10), ["bko-damaged"]);
+        assert!(sel.damaged.is_empty());
         assert_eq!(why(13), ["unchecked"]);
         assert_eq!(why(9), ["inconsistent"]);
         assert_eq!(why(12), ["daily", "weekly", "monthly", "newest"]);
@@ -1047,6 +1209,113 @@ mod tests {
         let sel = select(&snaps, "h", Some(&id(9999)), &POLICY, now);
         assert!(!sel.forget.contains(&id(9999)));
         assert_eq!(sel.forget.len(), before.forget.len() - 1);
+    }
+
+    /// Open question 19: a bko-damaged snapshot of this tool's, of the
+    /// group, goes once the run's own snapshot is checked (made after it,
+    /// whatever the clocks stamped); another checked one's later time
+    /// doesn't make it go; another tool's, another group's, one tagged
+    /// bko-read-owed and the run's own stay.
+    #[test]
+    fn damaged_ones_go_once_a_checked_one_is_made_after_them() {
+        let now = at("2026-12-22T12:00:00Z");
+        let mut snaps = Vec::new();
+        for d in 1..=20 {
+            snaps.push(snap(d, &format!("2026-12-{d:02}T02:00:00Z"), "h", &[]));
+        }
+        let dmg = |n, t: &str, extra: &[&str]| {
+            let mut tags = vec!["bko-unchecked", "bko-damaged"];
+            tags.extend_from_slice(extra);
+            snap(n, t, "h", &tags)
+        };
+        // 40, older than most checked ones; 41, stamped in the future by a
+        // clock running fast at its run (after the run's own below);
+        // 42, also inconsistent:boot (damage decides); 43 tagged
+        // bko-read-owed.
+        snaps.push(dmg(40, "2026-12-05T03:00:00Z", &[]));
+        snaps.push(dmg(41, "2027-03-01T00:00:00Z", &[]));
+        snaps.push(dmg(42, "2026-12-03T03:00:00Z", &["inconsistent:boot"]));
+        snaps.push(dmg(43, "2026-12-04T03:00:00Z", &["bko-read-owed"]));
+        // Another tool's and another group's, damaged too.
+        snaps.push(foreign(
+            50,
+            "2026-12-06T03:00:00Z",
+            "h",
+            &["bko-unchecked", "bko-damaged"],
+        ));
+        snaps.push(snap(
+            51,
+            "2026-12-06T04:00:00Z",
+            "old-name",
+            &["bko-unchecked", "bko-damaged"],
+        ));
+        // The run's own, checked, stamped before the 20th's (a clock set
+        // back): made after every snapshot above all the same.
+        snaps.push(snap(60, "2026-12-19T23:00:00Z", "h", &[]));
+        let without: Vec<Snapshot> = snaps
+            .iter()
+            .filter(|s| !s.has_tag(DAMAGED_TAG))
+            .cloned()
+            .collect();
+        let policy = select(&without, "h", Some(&id(60)), &POLICY, now);
+
+        // No run's own (a dry run): every damaged one kept, though checked
+        // ones stamped after 40 and 42 are there.
+        let sel = select(&snaps, "h", None, &POLICY, now);
+        assert!(sel.damaged.is_empty(), "{sel:#?}");
+        for n in [40, 41, 42] {
+            assert!(!sel.forget.contains(&id(n)));
+            let why = &sel.kept.iter().find(|(i, _)| *i == id(n)).unwrap().1;
+            assert_eq!(why, &["bko-damaged"], "{n}");
+        }
+
+        // The run's own checked: 42, 40 and 41 go, oldest first; the
+        // policy's picks as without them.
+        let sel = select(&snaps, "h", Some(&id(60)), &POLICY, now);
+        assert_eq!(sel.damaged, [id(42), id(40), id(41)], "{sel:#?}");
+        let mut want = policy.forget.clone();
+        want.extend([id(42), id(40), id(41)]);
+        want.sort_by_key(|i| snaps.iter().find(|s| &s.id == i).unwrap().utc);
+        assert_eq!(sel.forget, want);
+        assert!(sel.inconsistent.is_empty(), "42 is damaged first");
+        let why = |n: usize| {
+            sel.kept
+                .iter()
+                .find(|(i, _)| *i == id(n))
+                .map(|k| k.1.clone())
+        };
+        assert_eq!(why(43).unwrap(), ["bko-damaged", "bko-read-owed"]);
+        assert!(why(60).unwrap().contains(&"this run"));
+        assert!(why(20).unwrap().contains(&"newest"));
+        for n in [50, 51] {
+            assert!(why(n).is_none() && !sel.forget.contains(&id(n)), "{n}");
+        }
+        assert_eq!(forgotten_why(&sel, &id(41)), DAMAGED_WHY);
+
+        // The run's own not checked (it never reaches step 14 so), or
+        // the run's own given as a damaged one: none goes.
+        let mut unchecked_own = snaps.clone();
+        unchecked_own
+            .last_mut()
+            .unwrap()
+            .tags
+            .push(UNCHECKED.into());
+        let sel = select(&unchecked_own, "h", Some(&id(60)), &POLICY, now);
+        assert!(sel.damaged.is_empty(), "{sel:#?}");
+        let sel = select(&snaps, "h", Some(&id(41)), &POLICY, now);
+        assert!(sel.damaged.is_empty() && !sel.forget.contains(&id(41)));
+        let why = &sel.kept.iter().find(|(i, _)| *i == id(41)).unwrap().1;
+        assert_eq!(why, &["bko-damaged", "this run"]);
+
+        // What is kept beside the policy, and why.
+        let kept = damaged_kept(&snaps, "h");
+        let kept: Vec<(String, &str)> = kept.iter().map(|(s, w)| (s.id.clone(), *w)).collect();
+        assert_eq!(kept.len(), 6, "{kept:#?}");
+        let w = |n: usize| kept.iter().find(|(i, _)| *i == id(n)).unwrap().1;
+        assert!(w(50).contains("another tool's"));
+        assert!(w(51).contains("another group"));
+        assert!(w(43).contains("bko-read-owed"));
+        assert_eq!(kept[0].0, id(42), "oldest first");
     }
 
     /// Another tool's snapshots in the same group (bko-stick-backup's: the

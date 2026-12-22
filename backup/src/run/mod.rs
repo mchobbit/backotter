@@ -42,7 +42,8 @@
 //! skips all three.
 //!
 //! Forget and prune (14, BB11, forget.rs): after a pass, the keep policy
-//! over the group's checked snapshots, forgotten by ID; a prune when one
+//! over the group's checked snapshots, forgotten by ID, and its
+//! `bko-damaged` ones once the run's own is checked; a prune when one
 //! is due and no read is owed, inside step 14's items 1-6 (owed.rs), each
 //! of their points asked of the `Host` (`Host::step14`).
 //!
@@ -1135,7 +1136,8 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     }
     let stepped = stepped?;
     let inconsistent = stepped.forgotten_inconsistent;
-    let checked_gone = stepped.forgotten.len() - inconsistent;
+    let damaged = stepped.forgotten_damaged;
+    let checked_gone = stepped.forgotten.len() - inconsistent - damaged;
     if checked_gone > 0 {
         rep.note(format!(
             "forgot {checked_gone} checked snapshot(s) the keep policy left out"
@@ -1144,6 +1146,11 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     if inconsistent > 0 {
         rep.note(format!(
             "forgot {inconsistent} inconsistent unchecked snapshot(s) over 7 days old (open question 14)"
+        ));
+    }
+    if damaged > 0 {
+        rep.note(format!(
+            "forgot {damaged} bko-damaged snapshot(s), this run's checked snapshot made after them (open question 19; each named in run.log)"
         ));
     }
     if stepped.pruned {

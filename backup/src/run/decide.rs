@@ -15,7 +15,9 @@ use bko_holt::json::Value;
 pub const READ_OWED: &str = "bko-read-owed";
 
 /// The tag `check --repair` puts on a snapshot whose blobs a damaged pack
-/// took with it (open question 19), beside `bko-unchecked`.
+/// took with it (open question 19), beside `bko-unchecked`.  Run step 14
+/// forgets such a snapshot of this tool's, of the run's group, once the
+/// run's own is checked (a checked one made after it).
 pub const DAMAGED_TAG: &str = "bko-damaged";
 
 /// The tag on every snapshot this tool saves (Run step 9): step 14's keep

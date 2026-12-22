@@ -94,8 +94,9 @@ Haiku; Redox and Sculpt OS from Linux):
   holt-json.md, "bko-holt-source"; docs/design/stick-stacks.md, S2).  Every
   disk is set read-only (`blockdev --setro`) before any tool reads it;
   nothing is forced, resynced or replayed, and a journal or log that needs
-  replaying, a LUKS volume only a TPM2, FIDO2 or clevis token opens, or an
-  array that needs `--force` stops it.  Root and Linux only.
+  replaying, a LUKS volume only a TPM2, FIDO2 or clevis token opens, an
+  array that needs `--force`, or an fstab, crypttab or mdadm.conf that can't
+  be read stops it.  Root and Linux only.
 - `bko-holt zfs-mount [-r] DATASET DIR` (illumos only; `src/load/zfsmount.rs`)
   mounts a ZFS dataset at DIR whatever its mountpoint says, which illumos'
   own `mount -F zfs` does for legacy ones only, and changes no property:

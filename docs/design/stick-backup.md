@@ -556,7 +556,8 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   needs replaying (D3: ext3/4, XFS, btrfs), a volume only a TPM2, FIDO2,
   PKCS#11 or clevis key opens (D5), an array that won't start without
   `--force`, a filesystem nothing mounts, two installed systems or none,
-  three wrong passphrases.
+  an fstab, crypttab or mdadm.conf that can't be read, three wrong
+  passphrases.
 - **LUKS2 headers (D4).** `dump --keep-luks-header all --luks-header-dir
   $WORK/luks-headers`; each header is added to the main snapshot at
   `/.bko-holt/luks-headers/FILE` (`--add-file`, as system.json is) and read

@@ -75,6 +75,8 @@ struct Fake {
     busy_exports: RefCell<BTreeMap<String, u32>>,
     /// Loop devices `losetup --find` gave out (/dev/loop9 the first).
     loops: RefCell<u32>,
+    /// Files that are there and can't be read: why.
+    bad: BTreeMap<String, String>,
 }
 
 fn key(argv: &[&str]) -> String {
@@ -420,11 +422,18 @@ impl Host for Fake {
                 },
             ));
         }
+        if self.unreadable(path).is_some() {
+            return None;
+        }
         if let Some(t) = self.files.borrow().get(path) {
             return Some(t.clone());
         }
         let (files, rel) = self.in_mount(path)?;
         files.get(&rel).cloned()
+    }
+
+    fn unreadable(&self, path: &str) -> Option<String> {
+        self.bad.get(path).cloned()
     }
 
     fn read_dev(&self, path: &str, len: usize) -> Option<Vec<u8>> {
@@ -2046,6 +2055,164 @@ fn btrfs_subvolumes_mount_by_fstab_and_unmounted_ones_are_named() {
             .take(3)
             .any(|c| c == "btrfs device scan --forget")
     );
+}
+
+/// A real file with a Latin-1 comment is read whole, not taken as absent:
+/// its /home line was lost, and /home with it.
+#[test]
+fn a_text_file_with_a_byte_that_isnt_utf8_is_read() {
+    let dir = crate::testutil::TempDir::new("source-read");
+    let at = |n: &str| dir.path().join(n).to_str().unwrap().to_string();
+    let h = super::host::RealHost {
+        log_path: at("log"),
+    };
+    std::fs::write(
+        at("fstab"),
+        b"UUID=A / btrfs subvol=root 0 0\n# donn\xe9es\nUUID=A /home btrfs subvol=home 0 0\n",
+    )
+    .unwrap();
+    let text = h.read(&at("fstab")).expect("read");
+    let files: Vec<String> = crate::mounts::parse_fstab(&text)
+        .into_iter()
+        .map(|e| e.file)
+        .collect();
+    assert_eq!(files, ["/", "/home"]);
+    assert_eq!(h.unreadable(&at("fstab")), None);
+    // Not there: absent, no error.
+    std::os::unix::fs::symlink("nowhere", at("dangling")).unwrap();
+    for p in ["none", "dangling", "fstab/x"] {
+        assert_eq!(h.read(&at(p)), None, "{p}");
+        assert_eq!(h.unreadable(&at(p)), None, "{p}");
+    }
+    // There, and not to be read: a directory, a file over the limit.
+    std::fs::create_dir(at("dir")).unwrap();
+    std::fs::File::create(at("big"))
+        .unwrap()
+        .set_len((16 << 20) + 1)
+        .unwrap();
+    for p in ["dir", "big"] {
+        assert_eq!(h.read(&at(p)), None, "{p}");
+        assert!(h.unreadable(&at(p)).is_some(), "{p}");
+    }
+    // A layer's whiteout: deleted in the installed system.
+    let made = std::process::Command::new("mknod")
+        .args([&at("gone"), "c", "0", "0"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if made {
+        assert_eq!(h.read(&at("gone")), None);
+        assert_eq!(h.unreadable(&at("gone")), None);
+    } else {
+        eprintln!("SKIP: mknod of a whiteout needs CAP_MKNOD");
+    }
+}
+
+/// An fstab, crypttab or mdadm.conf that is there but can't be read stops
+/// the open: as an empty fstab, /home would only be listed.
+#[test]
+fn a_config_that_cant_be_read_stops_the_run() {
+    const WHY: &str = "Input/output error (os error 5)";
+    let bad = |rel: &str| {
+        let mut f = btrfs_fake(0);
+        f.bad.insert(format!("{ALT}/{rel}"), WHY.into());
+        f
+    };
+    for (rel, what) in [
+        ("etc/fstab", "what it mounts"),
+        ("etc/crypttab", "the names of its encrypted volumes"),
+        ("etc/mdadm/mdadm.conf", "the names of its RAID arrays"),
+        ("etc/mdadm.conf", "the names of its RAID arrays"),
+    ] {
+        let f = bad(rel);
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        assert_eq!(c, 1, "{rel}");
+        assert_eq!(
+            refusal(&v),
+            (
+                "config_unreadable".to_string(),
+                format!("/{rel} of the installed system can't be read ({WHY}), so {what} can't be told (--allow-uncovered goes on without it)")
+            )
+        );
+        all_closed(&f, &["/dev/vda"]);
+    }
+    // With --allow-uncovered: on without it, said once.
+    let mut allow = opts(&["vda"], &[]);
+    allow.allow_uncovered = true;
+    let f = bad("etc/fstab");
+    let (c, v) = open(&f, &allow);
+    ok_or_show(c, &v, &f);
+    let said = v
+        .get_arr("notes")
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|n| n.starts_with("WARNING: /etc/fstab of the installed system can't be read"))
+        .count();
+    assert_eq!(said, 1, "{}", v.pretty());
+    assert!(!f.mounted().contains(&format!("{ALT}/home")));
+    // /etc/mdadm.conf isn't read where Debian's is there: no reason to stop.
+    let f = bad("etc/mdadm.conf").content("/dev/vda2", &[("root/etc/mdadm/mdadm.conf", "")]);
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+}
+
+/// `ABRoot`'s own fstab is on /var, mounted after the root: checked then.
+#[test]
+fn abroots_fstab_that_cant_be_read_stops_the_run() {
+    let part = |i: u32, label: &str| {
+        n(&format!("/dev/vda{i}"), "part", "ext4")
+            .set("label", label)
+            .uuid(label)
+    };
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(part(2, "vos-boot"))
+        .kid(part(3, "vos-a"))
+        .kid(part(4, "vos-b"))
+        .kid(part(5, "vos-var"))]);
+    let fstab = "LABEL=vos-boot /boot ext4 defaults 0 2\nLABEL=vos-var /var ext4 defaults 0 2\n";
+    let root = [
+        ("etc/fstab", fstab),
+        ("etc/os-release", "ID=vanilla\n"),
+        ("boot/.k", ""),
+        ("var/.k", ""),
+    ];
+    let own = "var/lib/abroot/etc/vos-b/fstab";
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .content("/dev/vda2", &[("grub/grub.cfg", "set default=0\nmenuentry 'Vanilla OS' {\n  configfile \"/abroot/vos-b/grub.cfg\"\n}\n")])
+        .content("/dev/vda3", &root)
+        .content("/dev/vda4", &root)
+        .content("/dev/vda5", &[(&own[4..], fstab)]);
+    let (argv, out) = lsblk_s("/dev/vda2", "/dev/vda");
+    let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+    f = f.text(&a, &out);
+    let mut f = clean_ext(f, &["/dev/vda2", "/dev/vda3", "/dev/vda4", "/dev/vda5"]);
+    f.bad
+        .insert(format!("{ALT}/{own}"), "Input/output error".into());
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "config_unreadable"), "{text}");
+    assert!(text.starts_with(&format!("/{own} of the")), "{text}");
+    all_closed(&f, &["/dev/vda"]);
+}
+
+/// A mount point whose name isn't UTF-8 (U+FFFD in what `read` gives) is
+/// refused as that, not as one that isn't there.
+#[test]
+fn a_mount_point_that_isnt_utf8_is_named_as_one() {
+    let f = btrfs_fake(0).content(
+        "/dev/vda2",
+        &[(
+            "root/etc/fstab",
+            "UUID=FS1 / btrfs subvol=root 0 0\nUUID=FS1 /donn\u{fffd}es btrfs subvol=home 0 0\n",
+        )],
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "target_unsafe"), "{text}");
+    assert!(text.contains("name isn't UTF-8"), "{text}");
+    all_closed(&f, &["/dev/vda"]);
 }
 
 #[test]

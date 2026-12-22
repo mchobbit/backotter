@@ -149,6 +149,13 @@ class Words(LibBase):
         self.assertIn("won't start without forcing it", self.say("needs_force", "/dev/md127", "x"))
         self.assertIn("refused (zfs_failed): boom", self.say("zfs_failed", "rpool", "boom"))
 
+    def test_an_unreadable_config_names_no_option_the_stick_hasnt(self):
+        self.assertEqual(self.say("config_unreadable", "-", "/etc/fstab of the installed system can't be read (Input/output "
+                                  "error (os error 5)), so what it mounts can't be told (--allow-uncovered goes on without it)"),
+                         "/etc/fstab of the installed system can't be read (Input/output error (os error 5)), so what it "
+                         "mounts can't be told; repair that file on the installed system, or check its disk, then run "
+                         "bko-stick-backup again")
+
     def test_no_dev(self):
         self.assertEqual(self.say("uncovered", "-", "the installed system doesn't mount /dev/vdb1, so it wouldn't be "
                                                    "backed up (--allow-uncovered lists it instead)"),

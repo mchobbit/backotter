@@ -1436,9 +1436,11 @@ fn mounted_at(p: &Path) -> bool {
     let Ok(c) = std::fs::canonicalize(p) else {
         return false;
     };
-    let Ok(t) = std::fs::read_to_string("/proc/self/mountinfo") else {
+    // Another mount's name may hold a byte that isn't UTF-8.
+    let Ok(t) = std::fs::read("/proc/self/mountinfo") else {
         return false;
     };
+    let t = String::from_utf8_lossy(&t);
     let c = c.to_string_lossy();
     crate::mounts::parse_mountinfo(&t)
         .iter()
@@ -1446,7 +1448,7 @@ fn mounted_at(p: &Path) -> bool {
 }
 
 /// An overlayfs whiteout: a character device numbered 0:0.
-fn is_whiteout(m: &std::fs::Metadata) -> bool {
+pub(crate) fn is_whiteout(m: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::{FileTypeExt, MetadataExt};
     m.file_type().is_char_device() && m.rdev() == 0
 }

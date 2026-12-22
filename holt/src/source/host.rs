@@ -63,8 +63,15 @@ impl Out {
 pub trait Host {
     /// ARGV run with standard input from /dev/null, in the C locale.
     fn run(&self, argv: &[&str]) -> Out;
-    /// A text file (sysfs, /proc, a file of the opened tree), whole.
+    /// A text file (sysfs, /proc, a file of the opened tree), whole.  A byte
+    /// that isn't UTF-8 (a Latin-1 comment) becomes U+FFFD, as in the dump
+    /// (`Sys::read`).
     fn read(&self, path: &str) -> Option<String>;
+    /// Why PATH, a file that is there, can't be read; None when it can, or
+    /// isn't there (an overlay's whiteout says so too).
+    fn unreadable(&self, _path: &str) -> Option<String> {
+        None
+    }
     /// The first LEN bytes of a device (fewer at its end).
     fn read_dev(&self, path: &str, len: usize) -> Option<Vec<u8>>;
     /// Whether PATH is there, a symbolic link counting as itself (never
@@ -117,6 +124,9 @@ const TIME_LIMIT: Duration = Duration::from_secs(600);
 
 /// Standard output and error kept of a command, each.
 const MAX_OUT: u64 = 64 << 20;
+
+/// The longest text file read.
+const MAX_TEXT: u64 = 16 << 20;
 
 pub struct RealHost {
     pub log_path: String,
@@ -210,7 +220,17 @@ impl Host for RealHost {
     }
 
     fn read(&self, path: &str) -> Option<String> {
-        crate::bytes::read_to_string_bounded(Path::new(path), 16 << 20).ok()
+        crate::bytes::read_bounded(Path::new(path), MAX_TEXT)
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+    }
+
+    fn unreadable(&self, path: &str) -> Option<String> {
+        use std::io::ErrorKind::{NotADirectory, NotFound};
+        let e = crate::bytes::read_bounded(Path::new(path), MAX_TEXT).err()?;
+        let absent = matches!(e.kind(), NotFound | NotADirectory)
+            || std::fs::symlink_metadata(path).is_ok_and(|m| crate::sys::is_whiteout(&m));
+        (!absent).then(|| e.to_string())
     }
 
     fn read_dev(&self, path: &str, len: usize) -> Option<Vec<u8>> {

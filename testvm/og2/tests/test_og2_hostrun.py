@@ -120,6 +120,9 @@ class HostRun(og2test.Og2Case):
             pr = H.probe("og2-t-c1")
         st = {j["job"]: j["status"] for j in pr["jobs"]}
         self.assertEqual(st, {"done1": "done", "wait1": "waiting", "left1": "left", "dead1": "dead"})
+        ran = {j["job"]: j["wall_s"] for j in pr["jobs"]}
+        self.assertIsInstance(ran.pop("done1"), int)          # what it ran: dispatch gives the rest of its share back
+        self.assertEqual(set(ran.values()), {None})
         self.assertTrue(pr["beacon"])
         self.assertFalse(pr["stop"])
 

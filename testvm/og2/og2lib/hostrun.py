@@ -344,7 +344,7 @@ def job_status(keep):
 
 
 def probe(run):
-    """{host, run, stop, beacon, jobs: [{job, status, cls, reserve, slots, vm, verdict}]}."""
+    """{host, run, stop, beacon, jobs: [{job, status, cls, reserve, slots, vm, verdict, wall_s (what it ran)}]}."""
     base = os.path.join(host_root(), "runs", run)
     out = []
     try:
@@ -358,7 +358,8 @@ def probe(run):
             continue
         res = read_json(os.path.join(keep, "result.json")) or {}
         out.append({"job": n, "status": job_status(keep), "cls": j.get("cls"), "reserve": j.get("reserve"),
-                    "slots": j.get("slots"), "vm": j.get("vm"), "item": j.get("item"), "verdict": res.get("verdict")})
+                    "slots": j.get("slots"), "vm": j.get("vm"), "item": j.get("item"), "verdict": res.get("verdict"),
+                    "wall_s": res.get("wall_s")})
     return {"host": short_host(), "run": run, "stop": os.path.exists(run_stop_path(run)),
             "beacon": os.path.exists(os.path.join(T2_HOST_ROOT, "batch-running.json")), "jobs": out}
 

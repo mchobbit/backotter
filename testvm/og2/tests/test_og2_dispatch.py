@@ -3,12 +3,13 @@
 
 import json
 import os
+import shutil
 import time
 import unittest
 from unittest import mock
 
 import og2test
-from og2lib import Og2Error, budgets as B, dispatch as DP, jobs as J, lanes as L, parse_utc, read_json
+from og2lib import Og2Error, budgets as B, dispatch as DP, jobs as J, lanes as L, parse_utc, read_json, rm as RM
 from og2lib import remote as R
 
 START = parse_utc("2026-12-15T14:00:00Z")
@@ -243,6 +244,7 @@ class Live(og2test.Og2Case):
         """A start that ends 124 or 255: the host is asked for the job's log.  There: started.  No answer:
         taken as started and asked again.  Not there: its stop file put down first, its share back."""
         for rc in (124, 255):
+            shutil.rmtree(os.path.join(self.root, "runs"), ignore_errors=True)      # not the last round's run
             d = self.make({"S1": 1.0}, hosts=("copland",), start_rc=rc)
             answers = [(255, "", "down"), (124, "", ""), (0, "og2-landed\n", "")]
             asked = []
@@ -285,6 +287,107 @@ class Live(og2test.Og2Case):
         d.sleep = lambda s: sleep(s) if not d.stop_flag else self.clock.sleep(s)
         d.run_loop()
         self.assertRegex(asked[0], r"else mkdir -p \S+ && : >/bkoscratch/og2/runs/og2-t-c1/\S+/stop && echo")
+
+    def ran(self, d, secs, verdict="PASS"):
+        """A probe where every job ends SECS after its start (its own wall at most)."""
+        def probe(run):
+            out = []
+            for j in d.started.values():
+                t0 = j["end_by"] - j["wall_s"]
+                w = min(j["wall_s"], secs(j) if callable(secs) else secs)
+                fin = self.clock() >= t0 + w
+                out.append({"job": j["job"], "status": "done" if fin else "running", "cls": j["cls"],
+                            "reserve": j["reserve"], "slots": j["slots"], "vm": j["vm"],
+                            "verdict": verdict if fin else None, "wall_s": w if fin else None})
+            return {"jobs": out, "beacon": False}
+        return probe
+
+    def test_a_job_done_early_gives_its_unused_share_back_once(self):
+        """§8.5: a finished job is charged what it ran; what it gives back is ground in the same window, in
+        jobs of MIN_WALL_S at least, none past the window's end."""
+        d = self.make({"S1": 1.0}, hosts=("copland",), window_s=7200)
+        first = {}
+
+        def secs(j):
+            first.setdefault("job", j["job"])
+            return 900 if j["job"] == first["job"] else 3600
+        self.rem.probes["copland"] = self.ran(d, secs)
+        self.assertEqual(d.run_loop(), 0)
+        js = sorted(d.started.values(), key=lambda j: j["job"][-3:])
+        self.assertEqual([j["wall_s"] for j in js], [3600, 2700])          # the second: the three quarters given back
+        self.assertAlmostEqual(d.refunded[js[0]["job"]], 0.75, places=3)
+        self.assertAlmostEqual(d.p.used["S1"], 1.0, places=3)              # 0.25 + 0.75, however often it was probed
+        self.assertTrue(all(j["end_by"] <= START + 7200 for j in js))
+        st = read_json(os.path.join(self.root, "runs", "og2-t-c1", "dispatch.json"))
+        self.assertEqual(sorted(st["refunded"].values()), [0.0, 0.75])
+
+    def test_what_a_done_job_gives_back(self):
+        j = {"slots": 2, "wall_s": 3600}
+        for pj, want in (({"status": "running"}, None), ({"status": "dead"}, None), ({"status": "done"}, None),
+                         ({"status": "left"}, 2.0), ({"status": "done", "wall_s": 1800, "verdict": "FAIL"}, 1.0),
+                         ({"status": "done", "wall_s": 3700, "verdict": "PASS"}, 0.0),
+                         ({"status": "done", "wall_s": 3, "verdict": "PASS"}, 2 * 3300 / 3600),
+                         ({"status": "done", "wall_s": 20, "verdict": "HARNESS"}, 0.0)):
+            self.assertEqual(DP.unused(j, pj), want, pj)
+
+    def test_jobs_that_end_at_once_cannot_spin(self):
+        for verdict, most in (("PASS", 12), ("HARNESS", 1)):
+            shutil.rmtree(os.path.join(self.root, "runs"), ignore_errors=True)
+            d = self.make({"S1": 1.0}, hosts=("copland",), window_s=4 * 3600)
+            d.poll = 60
+            self.rem.probes["copland"] = self.ran(d, 5, verdict)
+            self.assertEqual(d.run_loop(), 0)
+            self.assertLessEqual(len(d.started), most)
+            self.assertGreaterEqual(min(j["wall_s"] for j in d.started.values()), J.MIN_WALL_S)
+
+    def test_the_replay_jobs_leftover_lets_minimize_run(self):
+        """RM's share is one job's wall in a short window: replay takes it all, ends in minutes, and the staged
+        SIGs get their minimize job from what it gives back."""
+        for staged in (["a" * 16], []):
+            shutil.rmtree(os.path.join(self.root, "runs"), ignore_errors=True)
+            d = self.make({"RM": 1.0}, hosts=("copland",))
+            p = d.p = DP.Planner(L.Table(), ["copland"], {"RM": 1.0}, "og2-t-c1", 1, START + 86400, START + 5400,
+                                 classes=["replay", "minimize"], work=RM.WorkHook(staged))
+            d.poll = 60
+            self.rem.probes["copland"] = self.ran(d, 400)
+            self.assertEqual(d.run_loop(), 0)
+            self.assertEqual([j["cls"] for j in d.started.values()], ["replay", "minimize"] if staged else ["replay"])
+            self.assertLess(p.used["RM"], 0.25)
+
+    def test_a_killed_dispatcher_goes_on_from_its_state(self):
+        d = self.make({"S1": 2.0}, hosts=("copland",), window_s=7200)
+        probe = self.ran(d, 900)
+        self.rem.probes["copland"] = probe
+
+        def die(s):
+            self.clock.sleep(s)
+            if self.clock() >= START + 1800:
+                raise KeyboardInterrupt
+        d.sleep = die
+        with self.assertRaises(KeyboardInterrupt):
+            d.run_loop()
+        st = read_json(d.state_path)
+        self.assertEqual(sorted(st["refunded"].values()), [0.75, 0.75])
+        t, before, back = self.clock(), set(st["jobs"]), dict(st["refunded"])
+        d2 = self.make({"S1": 2.0}, hosts=("copland",), window_s=7200)      # the same words again
+        self.clock.t = t
+        self.rem.probes["copland"] = self.ran(d2, 900)
+        self.assertEqual(d2.run_loop(), 0)
+        self.assertTrue(before < set(d2.started))
+        self.assertLess(len(back), len(before))
+        for k, sh in back.items():
+            self.assertEqual(d2.refunded[k], sh)
+        real = sum(max(J.MIN_WALL_S, min(900, j["wall_s"])) for j in d2.started.values()) / 3600
+        self.assertAlmostEqual(d2.p.used["S1"], real, places=2)            # nothing charged or given back twice
+        self.assertAlmostEqual(d2.p.used["S1"] + d2.p.left["S1"], 2.0, places=2)
+        self.assertEqual(d2.p.window_end, START + 7200)
+        # past its window a run starts afresh, but no job's name comes again
+        d3 = self.make({"S1": 1.0}, hosts=("copland",))
+        self.clock.t = START + 90000
+        d3.p.window_end, d3.p.cutoff = START + 95000, START + 200000
+        self.assertFalse(d3.resume())
+        self.assertEqual((d3.p.left["S1"], d3.started), (1.0, {}))
+        self.assertGreaterEqual(d3.p.n, len(d2.started))
 
     def test_vm_jobs_go_through_pick_host(self):
         d = self.make({"RMvm": 2.0})

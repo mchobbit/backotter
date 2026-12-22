@@ -953,6 +953,17 @@ last 3 cycles gives half its share, never going below 25 % of its base,
 to the item with the most new SIGs in the last cycle (a tie: the earlier
 row); `[bb]` items only give; RM and RMvm never receive; RMvm never gives.
 
+**Charge** (2026-12-22). A job is charged its wall when it starts, and what
+it ran once it is done (`og2 dispatch`, from the host's probe): the rest goes
+back to its item, once, and is ground in the same window under the same rules
+(no job under 5 min, none past the window's end or the cutoff). At least
+5 min stays charged, so jobs that end in seconds can't fill a window with
+starts; a HARNESS job keeps its whole charge, or a broken harness would be
+started again all window; a job that left the line gives back all of it. So
+`used`, and the report's slot-hours, are real use. A dispatcher killed
+within its window and started again on the same run goes on from the run's
+`dispatch.json`.
+
 **Reservations.** fuzz `0.5 2.5`; property and host fault `3 2`; mutants
 `3 3` (2 slots); an S3 guest `2 4.5` and a fault guest `5 3` (2 slots
 each); a rescuer case its source's room (as tier 1; alpine324 2 / 4,

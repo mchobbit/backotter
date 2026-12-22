@@ -6,7 +6,7 @@ in rotation.  A pass offers each item with share left its next unit that fits a 
 (lanes.place; for VM units pick-host ranks the fitting hosts); replay and minimize go first
 (the window opens with them), then console VM jobs, then other VM jobs, then host jobs, so
 VM jobs get the idle lanes' VM room and fuzz fills the rest.  Passes repeat until one places
-nothing.
+nothing.  A placed job is charged its wall; once it is done, what it really used (§8.5, unused()).
 
 simulate() (`--dry`) plays a whole window on paper, the net live or idle throughout (or
 switching), and says per host what starts where and per item what share it used: no host is
@@ -17,6 +17,8 @@ runs/RUN/stop) touches the stop files on every host and waits up to 10 min for t
 Before each start the wrapper guard (guard.dispatch_refusals, §10): no plant job, no `*.wrap` or
 non-round tool path; og2-host checks the tools' sha256 and the job dir again on the host.
 A start whose ssh times out or drops is never simply re-queued: _landed() asks the host first.
+A dispatcher started again on a run whose window is still open (it was killed) goes on from the
+run's dispatch.json: its shares, its jobs, what was refunded (resume()).
 """
 
 import base64
@@ -112,9 +114,9 @@ class Planner:
             if not got:
                 return placed
 
-    def refund(self, job):
-        """A job that left the line before it ran (exit 75): its share back."""
-        sh = job["slots"] * job["wall_s"] / B.HOUR
+    def refund(self, job, hours=None):
+        """JOB's share back: all of it (it left the line before it ran, exit 75), or HOURS slot-hours."""
+        sh = job["slots"] * job["wall_s"] / B.HOUR if hours is None else hours
         self.left[job["item"]] = self.left.get(job["item"], 0.0) + sh
         self.used[job["item"]] = max(0.0, self.used.get(job["item"], 0.0) - sh)
 
@@ -206,7 +208,7 @@ class Dispatcher:
         self.alive = alive
         self.started = {}          # job id -> job JSON
         self.unsure = {}           # job id -> job JSON: its start's ssh failed and the host has not said since
-        self.refunded = set()
+        self.refunded = {}         # job id -> slot-hours given back, once a job (0: it used its wall)
         self.stop_flag = False
         self.state_path = os.path.join(self.root, "runs", run, "dispatch.json")
 
@@ -236,9 +238,11 @@ class Dispatcher:
         for h in self.hosts:
             for pj in (probes.get(h) or {}).get("jobs") or ():
                 j = self.started.get(pj["job"])
-                if pj["status"] == "left" and j and pj["job"] not in self.refunded:
-                    self.p.refund(j)
-                    self.refunded.add(pj["job"])
+                if j and pj["job"] not in self.refunded:
+                    sh = unused(j, pj)
+                    if sh is not None:
+                        self.p.refund(j, sh)
+                        self.refunded[pj["job"]] = round(sh, 4)
 
     def _landed(self, j):
         """After a start whose ssh timed out or dropped: is J on its host?  True or None (no answer yet: it
@@ -275,10 +279,30 @@ class Dispatcher:
 
     def _save(self):
         write_json(self.state_path, {"run": self.run, "hosts": self.hosts, "t": utc_now(),
-                                     "left": self.p.left, "used": self.p.used,
+                                     "left": self.p.left, "used": self.p.used, "refunded": self.refunded,
+                                     "window_end": self.p.window_end, "n": self.p.n,
                                      "jobs": {k: {x: v.get(x) for x in ("host", "item", "cls", "target", "wall_s",
-                                                                        "reserve", "slots", "created")}
+                                                                        "reserve", "slots", "vm", "end_by", "created")}
                                               for k, v in self.started.items()}})
+
+    def resume(self):
+        """The run's dispatch.json taken over: a dispatcher that was killed starts again within its window with
+        the shares left, the jobs started (never charged or refunded twice) and the window's own end.  Past that
+        window only the job numbers go on: a job's name, and so its dir, is never used twice.  True: resumed."""
+        st = read_json(self.state_path) or {}
+        self.p.n = max(self.p.n, int(st.get("n") or 0), *(int(k.rsplit("-", 1)[-1]) for k in st.get("jobs") or ()
+                                                          if k.rsplit("-", 1)[-1].isdigit()), 0)
+        if not st.get("window_end") or st["window_end"] <= self.clock():
+            return False
+        for k in self.p.left:
+            if k in st["left"]:
+                self.p.left[k], self.p.used[k] = float(st["left"][k]), float(st["used"].get(k) or 0.0)
+        self.p.window_end = min(self.p.window_end, st["window_end"])
+        self.started = {k: dict(v, job=k, run=self.run) for k, v in (st.get("jobs") or {}).items()}
+        self.refunded = dict(st.get("refunded") or {})
+        self.say(f"og2: {self.run} goes on from its dispatch.json: {len(self.started)} job(s) started, "
+                 f"{sum(self.p.left.values()):.2f} slot-hours left")
+        return True
 
     def stop_hosts(self):
         for h in self.hosts:
@@ -287,6 +311,7 @@ class Dispatcher:
     def run_loop(self):
         old = signal.signal(signal.SIGTERM, self._term)
         try:
+            self.resume()
             while True:
                 if self._stop_requested():
                     self.say("og2: stop: touching the stop files on every host")
@@ -298,6 +323,7 @@ class Dispatcher:
                                    for pr in probes.values() for pj in pr.get("jobs") or ()):
                             break
                         self.sleep(min(self.poll, 30))
+                    self._requeue(probes)
                     self._save()
                     return 5
                 now = self.clock()
@@ -340,6 +366,20 @@ class Dispatcher:
                 self.sleep(self.poll)
         finally:
             signal.signal(signal.SIGTERM, old)
+
+
+def unused(job, pj):
+    """The slot-hours of JOB's charge to give back now that its host's probe says PJ; None: nothing to settle
+    (yet).  One that left the line: all.  One that is done: what it did not run of its wall, but at least
+    jobs.MIN_WALL_S stays charged, so jobs that end in seconds can't fill a window with starts; HARNESS: none
+    of it, or a broken harness would be started again at once, for the whole window."""
+    if pj["status"] == "left":
+        return job["slots"] * job["wall_s"] / B.HOUR
+    if pj["status"] != "done" or not isinstance(pj.get("wall_s"), (int, float)):
+        return None
+    if pj.get("verdict") == "HARNESS":
+        return 0.0
+    return job["slots"] * max(0.0, job["wall_s"] - max(pj["wall_s"], jobs.MIN_WALL_S)) / B.HOUR
 
 
 def _within(u, lane):

@@ -171,6 +171,13 @@ items from):
      for it; `og2 grind ... --no-rebalance` keeps the budgets as given (by
      hand, or to compare). A run not named `PREFIX-cN` (the freeze's
      `og2-LABEL-freeze`) has no history and keeps its budget.
+     A job that ends before its wall gives the rest of its share back (spec
+     §8.5 "Charge"): the window fills up again, and `used` in
+     `runs/RUN/dispatch.json` is real use. A minimize job starts only when a
+     SIG was waiting at the dispatch's start (open or regressed, from S1,
+     with an input and no `min.json`: `og2 dispatch` says "N SIG(s) staged
+     for minimize jobs"): this window's finds are minimized in the next one
+     (spec §5.3). With none waiting there is no minimize job.
    - **Wait**: OtterGrind1's waiters on `cN.pids` (t2 runs and the grind).
    - **Collect** (scripted): collect and dedup if the grind did not get
      that far, `out/cN-findings.tsv`, then `og2 bundle C --run RUN

@@ -58,10 +58,10 @@ As built, beside the spec:
   paths at or below `/.bko-holt` (raw volumes' images).  That one is of
   `/`, and goes to load by its ID.  Such parts without `/`, and any
   snapshot labelled `bko-raw`, are what a stopped backup left: not a
-  backup, so not listed (its part of `/` alone is, as unchecked).  Tests:
-  bko-rescue's app/tests/found.rs
+  backup, so not listed (its part of `/` alone is, as unchecked), nor by
+  bko-stick-restore.  Tests: bko-rescue's app/tests/found.rs
   (a Gigastone-shaped folder, its files compared before and after),
-  app/scan.rs, and test_stick_backup_store.py.
+  app/scan.rs, test_stick_backup_store.py and test_stick_restore_stacks.py.
 
 ## Decision
 

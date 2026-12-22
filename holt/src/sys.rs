@@ -361,6 +361,13 @@ pub fn safe_lvm_name(name: &str) -> bool {
         && safe_name(name, b"+_.-")
 }
 
+/// Whether ID is one LVM reads (lvm2's `id_read_format`) for a volume group,
+/// physical volume or logical volume: 32 ASCII letters, digits, `!` and `#`
+/// (LVM makes none with the last two, but takes them), hyphens not counted.
+pub fn safe_lvm_id(id: &str) -> bool {
+    id.bytes().filter(|&b| b != b'-').count() == 32 && safe_name(id, b"-!#")
+}
+
 /// Whether NAME can be a device-mapper or md name bko-holt puts in a path
 /// (`/dev/mapper/NAME`, `/dev/md/NAME`) and in argv: 1 to 127 bytes (the
 /// kernel's `DM_NAME_LEN` with its NUL), not `.` or `..`, no `/` or control
@@ -2672,6 +2679,31 @@ mod tests {
             too_long.as_str(),
         ] {
             assert!(!safe_lvm_name(bad), "{bad:?}");
+        }
+    }
+
+    /// LVM's IDs: 32 of its characters, `!` and `#` too, hyphens or not.
+    #[test]
+    fn lvm_ids() {
+        for ok in [
+            "qXlR0c-3m2T-Yh1f-0aZ9-kLmN-OpQr-StUvWx",
+            "qXlR0c3m2TYh1f0aZ9kLmNOpQrStUvWx",
+            "Ab0!9z-####-0000-0000-0000-0000-000000",
+        ] {
+            assert!(safe_lvm_id(ok), "{ok}");
+        }
+        for bad in [
+            "",
+            "-",
+            "not-an-id",
+            "qXlR0c-3m2T-Yh1f-0aZ9-kLmN-OpQr-StUvW",
+            "qXlR0c-3m2T-Yh1f-0aZ9-kLmN-OpQr-StUvWxy",
+            "qXlR0c-3m2T-Yh1f-0aZ9-kLmN-OpQr-StUv/x",
+            "qXlR0c-3m2T-Yh1f-0aZ9-kLmN-OpQr-StUv x",
+            "qXlR0c-3m2T-Yh1f-0aZ9-kLmN-OpQr-StUv'x",
+            "qXlR0c-3m2T-Yh1f-0aZ9-kLmN-OpQr-StUv\u{e9}",
+        ] {
+            assert!(!safe_lvm_id(bad), "{bad:?}");
         }
     }
 

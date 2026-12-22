@@ -3226,6 +3226,8 @@ fn tags_of(v: &Value) -> Option<Value> {
 /// vgcfgrestore puts them back.  Err when the group's, a PV's or an LV's name
 /// isn't one LVM would make (`sys::safe_lvm_name`): the group's names a
 /// file under `RUN_DIR/lvm`, and all of them are LVM's argv (ext-audit 001).
+/// Err too when an ID in it isn't one LVM reads (`sys::safe_lvm_id`):
+/// pvcreate and vgcfgrestore would refuse it, after the wipe.
 /// At the dump's seqno; load writes `vg_metadata_at` (`restore_seqno`).
 pub fn vg_metadata(vg: &Value) -> Result<String, String> {
     vg_metadata_at(vg, num(vg, "seqno").unwrap_or(1))
@@ -3288,6 +3290,12 @@ pub(crate) fn vg_metadata_at(vg: &Value, seqno: u64) -> Result<String, String> {
             ))
         }
     };
+    let lvm_id = |what: &str, v: &Value| match s(v, "id") {
+        Some(id) if !crate::sys::safe_lvm_id(&id) => Err(format!(
+            "{what} ID {id:?} isn't one LVM takes (32 of A-Z a-z 0-9 ! #, hyphens not counted): pvcreate or vgcfgrestore would refuse it, after the disk is wiped; check the source and dump it again"
+        )),
+        _ => Ok(v.get("id").cloned().unwrap_or(Value::Null)),
+    };
     let name = lvm_name(
         "the name",
         s(vg, "name").ok_or("a volume group without a name")?,
@@ -3305,7 +3313,7 @@ pub(crate) fn vg_metadata_at(vg: &Value, seqno: u64) -> Result<String, String> {
         pvs.put(
             &pn,
             Obj::new()
-                .set("id", pv.get("id").cloned().unwrap_or(Value::Null))
+                .set("id", lvm_id(&format!("PV {pn}'s"), pv)?)
                 .set(
                     "device",
                     pv.get("device_hint").cloned().unwrap_or(Value::Null),
@@ -3369,7 +3377,7 @@ pub(crate) fn vg_metadata_at(vg: &Value, seqno: u64) -> Result<String, String> {
             .filter(|x| x.as_str() != Some("ACTIVATION_SKIP"))
             .collect();
         let mut o = Obj::new()
-            .set("id", lv.get("id").cloned().unwrap_or(Value::Null))
+            .set("id", lvm_id(&format!("LV {ln}'s"), lv)?)
             .set("status", Value::Arr(status))
             .set("flags", Value::Arr(flags))
             .set_some("tags", tags_of(lv))
@@ -3388,7 +3396,7 @@ pub(crate) fn vg_metadata_at(vg: &Value, seqno: u64) -> Result<String, String> {
         lvs.put(&ln, o.build());
     }
     let body = Obj::new()
-        .set("id", vg.get("id").cloned().unwrap_or(Value::Null))
+        .set("id", lvm_id("its", vg)?)
         .set("seqno", seqno)
         .set("format", s(vg, "format").unwrap_or("lvm2".into()))
         .set(
@@ -4616,7 +4624,25 @@ impl Builder<'_> {
             }
         }
         if let Some(u) = s(&c, "uuid") {
-            a.push(format!("--uuid={u}"));
+            // Raw text from the source's header: cryptsetup checks a UUID
+            // when it writes one, not when it opens the container.
+            if crate::stick::is_uuid(&u) {
+                a.push(format!("--uuid={u}"));
+            } else {
+                let n = self.luks_called(&under);
+                let source = if version == "1" {
+                    "give the container a valid one (cryptsetup luksUUID --uuid), name that in crypttab and the boot configuration and remake the initramfs, then dump and back up again".to_string()
+                } else {
+                    format!("dump with --keep-luks-header {n} (its own header is then written back as it is) and back up again")
+                };
+                self.coded(
+                    Problem::new(
+                        ProblemCode::LayoutInconsistent,
+                        format!("{n}: the dump gives its LUKS container the UUID {u:?}, which isn't one (8-4-4-4-12 hex digits): cryptsetup luksFormat would refuse it on {dev}, after the disk is wiped: on the source, {source}; without the source, load a copy of the layout with a valid UUID in its place: the restored crypttab and boot files still name the old one then, and need mending by hand"),
+                    )
+                    .with("dev", n.as_str()),
+                );
+            }
         }
         // The key: --key-file, else a temporary random one when the source
         // unlocked it with a key file of its own (replaced in boot), else a

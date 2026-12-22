@@ -554,7 +554,9 @@ builder in it fails the grind build, done.exit 1, and the grind's old set
 is in prev-STAMP); `fanout` needs ssh from host to host, as img-xcopy.sh
 always did; rescue-bin stays empty unless `--rescue-build` names a build,
 and since 2026-12-14 (every image carries bko-rescue) img-one.sh then
-builds nothing: a grind world needs `--rescue-build`.
+builds nothing: a grind world needs `--rescue-build`, and since 2026-12-22
+builds of `--commit` itself, a Linux one with its tests passed among them
+(img-refresh-rescue.sh reads each `bko-rescue.built`).
 
 **The deferred farm proof** (the user's; in a window with no farm-wide run,
 the claim free or its holder's OK, and no real image build, round or

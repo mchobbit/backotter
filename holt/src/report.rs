@@ -2038,8 +2038,61 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) {
         };
         if let Some((why, n)) = why {
             let (what, way) = why.says(n, &[&path]);
-            sys.warn(format!("{name}: {what}: this dump has none of its partitions, nothing on them is backed up, and a restore would make {name} without them; {way}, and dump again"));
+            // (`unmakeable`'s, a disk's MBR with none of them: it says so.)
+            let made = if d.b.kind == Kind::Disk && matches!(d.table, Some(Table::Mbr(_))) {
+                String::new()
+            } else {
+                format!(", and a restore would make {name} without them")
+            };
+            sys.warn(format!("{name}: {what}: this dump has none of its partitions, nothing on them is backed up{made}; {way}, and dump again"));
         }
+    }
+}
+
+/// A warning for each disk that holds something as a whole under a GPT with
+/// no partition, an older one's remains most likely: OUT, the report, has
+/// that table alone (`examine`).  What is mounted from such a disk is
+/// `unrecognised::named`'s to say.  (Not of an md member: its array is in
+/// the report and is made again.)
+fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value) {
+    let named = crate::load::unrecognised::named(out);
+    for d in ctx.devs.iter().filter(|d| d.b.kind == Kind::Disk) {
+        let name = &d.b.name;
+        if !matches!(d.table, Some(Table::Gpt { .. }))
+            || ctx.devs.iter().any(|p| p.b.parent.as_ref() == Some(name))
+            || named.iter().any(|n| n.dev == *name)
+        {
+            continue;
+        }
+        let Some(src) = sys.open_dev(&d.b.dev_path()) else {
+            continue;
+        };
+        let on: Vec<String> = probe::probe_all(&src)
+            .into_iter()
+            .map(|c| c.kind)
+            .filter(|k| k != "linux_raid_member" && !parttable::under_gpt(&src, k))
+            .collect();
+        if on.is_empty() {
+            continue;
+        }
+        let at = ctx.mounts_of(sys, d);
+        let at: Vec<&str> = at.iter().map(|m| m.target.as_str()).collect();
+        let swap = out.at(&["storage", "swaps"]).and_then(Value::as_array);
+        let swap = swap.is_some_and(|a| a.iter().any(|e| e.get_str("device") == Some(name)));
+        let used = if !at.is_empty() {
+            format!("mounted at {}", at.join(", "))
+        } else if swap {
+            "in use as swap".to_string()
+        } else if !d.b.holders.is_empty() {
+            format!("in use by {}", d.b.holders.join(", "))
+        } else {
+            "not mounted".to_string()
+        };
+        sys.warn(format!(
+            "{name}: {} is on the disk itself ({used}), over a GPT with no partition here, an older one's remains most likely: this dump has only that table, so a restore can't bring back what is on the disk as it is; if that is wanted, clear what is left of the table (`wipefs {}` lists it), and dump again",
+            on.join(" and "),
+            d.b.dev_path()
+        ));
     }
 }
 
@@ -3706,6 +3759,7 @@ pub fn build_with(
         .set("time", time);
     drop(activated); // deactivated before the warnings are taken
     let mut out = out.build();
+    warn_over_gpt(sys, &ctx, &out);
     for w in crate::load::unrecognised::dump_warnings(&out) {
         sys.warn(w);
     }

@@ -90,8 +90,17 @@ fn a_disk_whose_partitions_the_kernel_doesnt_show_is_said() {
             "blockdev --rereadpt /dev/sdb",
         ),
     ] {
-        let w = with(&img, |_| ());
+        let mut w = with(&img, |_| ());
+        // (What load can't make: scenarios/wholedisk.rs.)
+        let refused = w.iter().position(|w| w.contains("refuses this layout"));
+        if let Some(i) = refused {
+            w.remove(i);
+        }
         assert_eq!(w.len(), 1, "{what}: {w:?}");
+        assert_eq!(
+            refused.is_none(),
+            w[0].contains("and a restore would make sdb without them")
+        );
         for x in [what, way, "this dump has none of its partitions"] {
             assert!(w[0].contains(x), "{x}: {}", w[0]);
         }
@@ -101,7 +110,7 @@ fn a_disk_whose_partitions_the_kernel_doesnt_show_is_said() {
     grown.resize(2 * SIZE, 0);
     let w = with(&grown, |_| ());
     assert!(
-        w.len() == 1 && w[0].contains("no copy of its GPT can be read"),
+        w.len() == 2 && w[0].contains("no copy of its GPT can be read"),
         "{w:?}"
     );
 }
@@ -184,7 +193,11 @@ fn a_healthy_disk_or_one_in_use_as_a_whole_is_not() {
     let mut ext4 = zeroed(0, 1 << 16);
     let fs = crate::probe::ext::sample::image(0x4, 0x2 | 0x40, 0x1, "data");
     ext4[..fs.len().min(1 << 16)].copy_from_slice(&fs[..fs.len().min(1 << 16)]);
-    assert_eq!(with(&ext4, |_| ()), [""; 0]);
+    let w = with(&ext4, |_| ());
+    assert!(
+        w.len() == 1 && w[0].starts_with("sdb: ext4 is on the disk itself (not mounted)"),
+        "{w:?}"
+    );
     for img in [&good, &bad] {
         for udev in ["E:ID_FS_TYPE=linux_raid_member\n", "S:zvol/tank/v\n"] {
             let w = with(img, |t| {

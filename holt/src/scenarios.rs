@@ -72,6 +72,7 @@ mod ultramarine;
 mod unbacked;
 mod unshown;
 mod vanilla;
+mod wholedisk;
 mod zfs_root;
 mod zfsbootmenu;
 mod zimaos;

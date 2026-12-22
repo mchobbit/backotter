@@ -49,6 +49,9 @@ pub(crate) struct Named {
     /// A disk with no partition table: with nothing on it, load maps no
     /// target to it.
     pub whole: bool,
+    /// A disk with a GPT, mounted as a whole (`under_gpt`): the dump has
+    /// the table alone, and load makes that.
+    pub gpt: bool,
     /// A GELI provider that wasn't attached at dump time: what is on it
     /// isn't known.
     pub detached: bool,
@@ -67,6 +70,15 @@ impl Named {
             By::Fstab => format!("fstab mounts {at} from it"),
             By::Mounted => format!("{at} was mounted from it"),
             By::Backup => format!("the backup reads {at} from it"),
+        }
+    }
+
+    /// What the dump lacks.
+    fn lacks(&self) -> &'static str {
+        if self.gpt {
+            "it has a GPT, an older one's remains most likely, so the dump has that table and nothing of what is on the disk itself"
+        } else {
+            "nothing bko-holt recognises is on it"
         }
     }
 }
@@ -141,8 +153,8 @@ fn needs_fs(t: &str) -> bool {
 /// sector 0 the dump always reads as `boot_code` (`kind: none` when it is
 /// all zero), and reads as an MBR `partition_table` when it ends in 55AA
 /// (a loader put on a filesystem on the whole disk): only its partitions
-/// make it a container (`probe-3`).  (The dump doesn't look for a
-/// filesystem on a whole GPT disk, so one stays out.)
+/// make it a container (`probe-3`).  (A whole disk with a
+/// GPT: `under_gpt`.)
 fn blank(d: &Value, whole: bool) -> bool {
     let set = |k: &str| d.get(k).is_some_and(|x| !x.is_null());
     let mbr = d
@@ -178,6 +190,30 @@ fn blank(d: &Value, whole: bool) -> bool {
         && d.at(&["dm", "crypt_type"]).and_then(Value::as_str) != Some("PLAIN")
 }
 
+/// Whether the whole disk D has a GPT and nothing recognised on itself,
+/// which is what a dump has of a filesystem made over an older GPT whose
+/// backup copy is still there (`report::examine` looks for none on a GPT
+/// disk).  With partitions in the table (shown by the kernel still: a btrfs
+/// leaves the primary copy alone) on Linux only, where a mount's device is
+/// the one it names.
+fn under_gpt(d: &Value, linux: bool) -> bool {
+    let none = |k: &str| (arr(d, &[k])).is_empty();
+    d.get("content").is_some_and(Value::is_null)
+        && s(d, "kind").is_none_or(|k| k == "disk")
+        && !crate::rawpart::unmapped_kind(d)
+        && d.at(&["partition_table", "type"]).and_then(Value::as_str) == Some("gpt")
+        && (linux || none("partitions") && none("label_partitions"))
+}
+
+/// Whether load mounts fstab's line E all the same when it is `noauto`
+/// (`Builder::noauto_unmounted_kind`).
+fn mounted_anyway(e: &Value) -> bool {
+    let at = s(e, "file").unwrap_or_default();
+    has_option(e, &["x-systemd.automount"])
+        || matches!(at, "/boot" | "/efi")
+        || at.starts_with("/boot/")
+}
+
 /// The source device a mount, fstab or backup source entry E names as SRC:
 /// the GELI provider for a /dev/X.eli one (`other::geli::fstab_src`).
 fn provider<'a>(v: &'a Value, e: &Value, src: &'a str) -> &'a str {
@@ -202,6 +238,9 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
     if own_tree(v) {
         return out;
     }
+    let linux = crate::other::Family::of_layout(v).is_none();
+    // (GNOME OS's fstab lines aren't mounted for the restore.)
+    let gnome = super::gnomeos::of(v).is_some();
     let mut add = |e: &Value, src: Option<&str>, by: By, at: Option<&str>, ty: Option<&str>| {
         let (Some(src), Some(at), Some(ty)) = (src, at, ty) else {
             return;
@@ -213,14 +252,21 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
         let whole = arr(v, &["storage", "disks"])
             .iter()
             .any(|x| s(x, "name") == Some(dev));
-        let Some(d) = device_in(v, dev).filter(|d| blank(d, whole)) else {
+        let gpt = whole && !gnome && device_in(v, dev).is_some_and(|d| under_gpt(d, linux));
+        let Some(d) = device_in(v, dev).filter(|d| gpt || blank(d, whole)) else {
             return;
         };
         // A noauto line on a whole disk with nothing on it (a card reader,
         // a removable drive): not mounted at boot and no target made.  A
         // nofail one likewise: boot goes on without it.  Mounted or backed
         // up all the same, it is named for that.
-        if whole && by == By::Fstab && has_option(e, &["noauto", "nofail"]) {
+        // (One with a table gets a target, and its nofail line a mount.)
+        let skipped = if gpt {
+            has_option(e, &["noauto"]) && !mounted_anyway(e)
+        } else {
+            has_option(e, &["noauto", "nofail"])
+        };
+        if whole && by == By::Fstab && skipped {
             return;
         }
         if let Some(n) = out.iter_mut().find(|n| n.dev == dev) {
@@ -236,6 +282,7 @@ pub(crate) fn named(v: &Value) -> Vec<Named> {
             mounts: vec![at.to_string()],
             fstype: ty.to_string(),
             whole,
+            gpt,
             detached: d.get("attached").and_then(Value::as_bool) == Some(false),
         });
     };
@@ -417,12 +464,22 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
                     n.how()
                 );
             }
+            let fix = if n.gpt {
+                format!(
+                    "clear what is left of the table (`wipefs /dev/{}` lists it) or move those files to a filesystem on a partition",
+                    n.dev
+                )
+            } else {
+                "move those files to a filesystem it can make".to_string()
+            };
             format!(
-                "{}: nothing bko-holt recognises is on it, though {}: bko-holt load can't make that filesystem again, and refuses this layout{flag}; move those files to a filesystem it can make, then dump and back up again{root}",
+                "{}: {}, though {}: bko-holt load can't make that filesystem again, and refuses this layout{flag}; {fix}, then dump and back up again{root}",
                 n.name,
+                n.lacks(),
                 n.how()
             )
         })
+        .chain(super::unmakeable::dump_warnings(v))
         .collect()
 }
 
@@ -506,8 +563,9 @@ impl Builder<'_> {
                 )
             } else {
                 format!(
-                    "{}: nothing bko-holt recognises is on it (its content in the dump is null), but {}: load would make no filesystem there, and {would}{fix}",
+                    "{}: {} (its content in the dump is null), but {}: load would make no filesystem there, and {would}{fix}",
                     n.name,
+                    n.lacks(),
                     n.how()
                 )
             };

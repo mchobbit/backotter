@@ -1069,6 +1069,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     }
     b.steamos_unrecognised();
     b.other_disk_problems();
+    b.unmakeable_problems();
     let partition = b.partition();
     let assemble = b.assemble();
     b.luks_defaults_unknown();

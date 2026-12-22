@@ -29,6 +29,8 @@ net-tools (`arp`) or iproute2 (`ip neigh`).
 
 - Debian/Ubuntu:
   `sudo apt-get install -y git python3 openssh-client rsync tar coreutils util-linux jq xz-utils shellcheck avahi-daemon libnss-mdns`
+  and, for OtterGrind2's workflow tests (test_ottergrind2.py, skipped
+  without it), `sudo apt-get install -y --no-install-recommends nodejs`
 - Fedora: `sudo dnf install -y git python3 openssh-clients rsync tar coreutils util-linux jq xz ShellCheck avahi nss-mdns`
 - Arch: `sudo pacman -S --needed git python openssh rsync tar coreutils util-linux jq xz shellcheck avahi nss-mdns`
 - macOS: the system git, ssh, rsync (openrsync works), tar, bash 3.2 and

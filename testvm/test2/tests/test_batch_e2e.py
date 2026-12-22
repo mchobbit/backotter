@@ -235,7 +235,9 @@ class E2E(Base):
 
     def test_term_resume_adopt_and_two_drivers(self):
         mark = os.path.join(self.tmp, "quick.mark")
-        self.set_conf({"HoltTest2": {"sleep": 5, "ignore_int": True}, "SticTest2": {"sleep": 30},
+        # HoltTest2 runs till it was adopted: with a set time, a slow resume finds it ended, which is no adoption.
+        adopted = os.path.join(self.tmp, "adopted")
+        self.set_conf({"HoltTest2": {"until": adopted, "ignore_int": True}, "SticTest2": {"sleep": 30},
                        "resume": {"sleep": 0.3}})
         f = self.file(f"cmd quick -- sh -c 'echo x >> {mark}'\nt2 HoltTest2\nt2 SticTest2 rel6\n"
                       "cmd long -- sleep 30\ncmd later after=004-cmd-long -- true\n")
@@ -277,8 +279,11 @@ class E2E(Base):
         self.assertEqual(st["005-cmd-later"]["status"], "pending")
         self.assertIn(f"INT {st['003-t2-stictest2-rel6']['run']}", self.calls())
         # resume: adopt the live child, `t2 resume RUN` the interrupted one, never re-run what ended
-        r = self.t2("resume", bid, timeout=90)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)               # (004 is INCOMPLETE)
+        p = self.start("resume", bid)
+        self.wait_for(lambda: "002-t2-holttest2: adopted its child" in self.blog(), timeout=60, what="the adoption")
+        open(adopted, "w").close()
+        out, errs = p.communicate(timeout=90)
+        self.assertEqual(p.returncode, 1, out + errs)                        # (004 is INCOMPLETE)
         st = self.state()
         self.assertEqual({k: v["status"] for k, v in st.items()},
                          {"001-cmd-quick": "PASS", "002-t2-holttest2": "PASS", "003-t2-stictest2-rel6": "PASS",
@@ -290,7 +295,6 @@ class E2E(Base):
         self.assertNotIn(f"RESUME {st['002-t2-holttest2']['run']}", calls)
         with open(mark) as fh:
             self.assertEqual(fh.read(), "x\n")
-        self.assertIn("adopted its child", self.blog())
 
     def test_edited_file_and_reparse(self):
         mark = os.path.join(self.tmp, "a.mark")

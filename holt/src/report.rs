@@ -3567,6 +3567,9 @@ pub fn build_with(
     for w in crate::load::unrecognised::dump_warnings(&out) {
         sys.warn(w);
     }
+    for w in crate::load::bootarea::dump_warnings(&out) {
+        sys.warn(w);
+    }
     out.put("warnings", sys.warnings());
     out
 }

@@ -354,6 +354,26 @@ fn easyos_live_wkg_not_mounted_mounts_nothing() {
     assert!(!t.p("/run/bko-holt").exists(), "a live EasyOS dump made /run/bko-holt");
 }
 
+/// A read that stops in Limine's stage 2 (the disk's image cut short, so its
+/// FAT is gone too, and refused for that): no boot areas, why, and a warning.
+#[test]
+fn easyos_boot_areas_read_short_are_said() {
+    let t = live_tree(false, Some("0"));
+    let img = std::fs::read(t.p("/dev/vda")).unwrap();
+    t.file("/dev/vda", &img[..30 * 512]);
+    let (v, _) = live_run(&t);
+    assert_eq!(codes(&v, "refusal_codes"), [code::FAT]);
+    let e = eo(&v);
+    assert_eq!(e.get("boot_areas"), Some(&Value::Null));
+    assert_eq!(s(e, &["boot_areas_error"]), "reading stopped at byte 14848 of 1048064");
+    let w: Vec<&str> = arr(&v, &["warnings"])
+        .iter()
+        .filter_map(Value::as_str)
+        .filter(|w| w.starts_with("EasyOS: the dump has no copy of vda's boot areas"))
+        .collect();
+    assert_eq!(w.len(), 1, "{:?}", v.get("warnings"));
+}
+
 /// The disk attached to the rescue system as vdb (`dump --disk
 /// /dev/vdb`): limine.conf names the working partition, which is mounted
 /// read-only to look and again to read it; the release out of the

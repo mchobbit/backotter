@@ -85,7 +85,16 @@ pub const NOT_IN_BACKUP: &str = "disk_not_in_backup";
 /// `zfs_stale_pool` (audit 2026-12-14 list A, entry 6; A14): an exported
 /// pool with the imported pool's name but another GUID, not in the backup,
 /// on a target this run's partition stage wipes; a yes lets it be erased.
-pub const ACCEPT_EMPTY_CODES: &[&str] = &["only_copy", "fs_unrecognised", "zfs_stale_pool"];
+/// And `BOOT_AREA_MISSING`.
+pub const ACCEPT_EMPTY_CODES: &[&str] = &["only_copy", "fs_unrecognised", "zfs_stale_pool", BOOT_AREA_MISSING];
+
+/// A boot area the backup has no copy of, as the dump couldn't read it or
+/// it was too big to keep (holt-json.md, "Plan problems"; the user's
+/// decision, 2026-12-22): an EFI system partition nothing mounted, a boot
+/// partition, or the boot code at a disk's start (its `dev` is then the
+/// whole old disk).  The restore may go on without it, on an explicit yes:
+/// Review's problem asks, the focus on No.
+pub const BOOT_AREA_MISSING: &str = "boot_area_missing";
 
 /// A LUKS2 volume bko-holt would make anew whose header metadata the
 /// backup couldn't read (holt-json.md, "Plan problems"; the user's
@@ -344,6 +353,17 @@ pub struct Problem {
     /// ... and the device of the target disk that holds it now (kernel
     /// name).
     pub container_at: Option<String>,
+    /// `BOOT_AREA_MISSING`'s: `esp`, `boot_code`, `gap` or `boot_areas`.
+    pub what: Option<String>,
+    /// Its: `unread` or `too_big`.
+    pub why: Option<String>,
+    /// Its: whether the system starts without it (`yes`, `unsure`, `no`).
+    pub boots: Option<String>,
+    /// Its: the restore puts the system's own boot loader there.
+    pub loader: bool,
+    /// Its: what to do about it once the restore is done, in bko-holt's
+    /// words.
+    pub again: Option<String>,
 }
 
 /// A plan problem from bko-holt's JSON (holt-json.md, "Plan problems").
@@ -367,6 +387,11 @@ fn problem(p: &Value) -> Problem {
         live_guid: st(p, "live_guid"),
         container: st(p, "container"),
         container_at: st(p, "container_at"),
+        what: st(p, "what"),
+        why: st(p, "why"),
+        boots: st(p, "boots"),
+        loader: p.get_bool("loader") == Some(true),
+        again: st(p, "again"),
     }
 }
 

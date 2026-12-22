@@ -736,21 +736,20 @@ pub fn report_only(
                         start: f.start,
                         len: f.size,
                     };
-                    let kind = boot_partition_kind(&part);
                     // Its bytes, for load to write back (gpart bootcode
                     // would read the restored /boot instead, moving atimes).
-                    extra.put(
-                        "boot_code",
-                        Obj::new()
-                            .set("kind", kind)
-                            .set("image_b64", super::image_b64(&part)),
-                    );
+                    let code = super::boot_partition_obj(
+                        boot_partition_kind(&part),
+                        super::image_b64(&part),
+                    )
+                    .build();
                     boot_blocks.push(
                         Obj::new()
                             .set("partition", f.name.as_str())
-                            .set("kind", kind)
+                            .set("kind", code.get("kind").cloned())
                             .build(),
                     );
+                    extra.put("boot_code", code);
                 }
             }
             if f.contents.first().is_some_and(|c| c.kind == "ufs") {
@@ -901,11 +900,11 @@ pub fn report_only(
         firmware.to_uppercase()
     )];
     for b in &boot_blocks {
-        evidence.push(format!(
-            "{} holds {}",
-            b.get("partition").and_then(Value::as_str).unwrap_or("?"),
-            b.get("kind").and_then(Value::as_str).unwrap_or("?")
-        ));
+        let part = b.get("partition").and_then(Value::as_str).unwrap_or("?");
+        evidence.push(match b.get("kind").and_then(Value::as_str) {
+            Some("unread") => format!("{part} couldn't be read"),
+            k => format!("{part} holds {}", k.unwrap_or("?")),
+        });
     }
     let efi = if firmware == "uefi" {
         sys.run("efibootmgr", &["-v"])

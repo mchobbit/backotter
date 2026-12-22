@@ -110,6 +110,7 @@ codes! {
         LuksUnread => "luks_unread",
         OpalKeySize => "opal_key_size",
         FsUnrecognised => "fs_unrecognised",
+        BootAreaMissing => "boot_area_missing",
         OnlyCopy => "only_copy",
         ZfsStalePool => "zfs_stale_pool",
         DiskNotInBackup => "disk_not_in_backup",

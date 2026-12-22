@@ -1048,7 +1048,10 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
 - `--accept-empty VG/LV`: an LV whose content the dump couldn't read
   (inactive then, and not activated for the dump) comes back empty rather
   than being a problem; `plan` says as what (see `assemble`).  One LV each
-  time; a name that isn't such an LV is a problem.
+  time; a name that isn't such an LV is a problem.  Also a boot area the
+  dump has no copy of (2026-12-22, `boot_area_missing`; load/bootarea.rs):
+  a partition, or the whole source disk for boot code in none; the restore
+  goes on without it, and `plan` says what is left to do.
 - `--accept-luks-defaults DEV` (the user's decision, 2026-12-22): a LUKS2
   container whose header metadata the dump couldn't read (`json_error` in
   its content) is made with cryptsetup's defaults rather than being a

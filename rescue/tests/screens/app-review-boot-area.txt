@@ -1,0 +1,78 @@
+ BackOtter rescue                                                         Review
+                                                                                
+                                                                                
+  ┌────────────────────────── Restore without it? ───────────────────────────┐  
+  │                                                                          │  
+  │ vdb2 is an EFI system partition: its files start a system by UEFI.  It   │  
+  │ was mounted nowhere, so they aren't in the backup, and it couldn't be    │  
+  │ read when the backup was made.                                           │  
+  │                                                                          │  
+  │ If you go on, vdb2 comes back EMPTY.  The restored system MAY NOT START  │  
+  │ until its boot loader is put back.  Everything else is restored as       │  
+  │ before.                                                                  │  
+  │                                                                          │  
+  │ After the restore, before the first start by UEFI, put its boot loader   │  
+  │ (EFI/BOOT/BOOTX64.EFI) there.                                            │  
+  │                                                                          │  
+  │ Restore without it?                                                      │  
+  │                                                                          │  
+  │                        < Yes, go on >    <  No  >                        │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+                                                                                
+                                                                                
+ Tab: next | Left/Right: button | Enter: No | Esc: no                           
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddddddddddddddddddddddddddddDDDDDDDDdddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                         Review
+                                                                                
+                                                                                
+  +-------------------------- Restore without it? ---------------------------+  
+  |                                                                          |  
+  | vdb2 is an EFI system partition: its files start a system by UEFI.  It   |  
+  | was mounted nowhere, so they aren't in the backup, and it couldn't be    |  
+  | read when the backup was made.                                           |  
+  |                                                                          |  
+  | If you go on, vdb2 comes back EMPTY.  The restored system MAY NOT START  |  
+  | until its boot loader is put back.  Everything else is restored as       |  
+  | before.                                                                  |  
+  |                                                                          |  
+  | After the restore, before the first start by UEFI, put its boot loader   |  
+  | (EFI/BOOT/BOOTX64.EFI) there.                                            |  
+  |                                                                          |  
+  | Restore without it?                                                      |  
+  |                                                                          |  
+  |                        < Yes, go on >    <  No  >                        |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+                                                                                
+                                                                                
+ Tab: next | Left/Right: button | Enter: No | Esc: no                           

@@ -338,6 +338,9 @@ pub struct App {
     /// Those of them that hold an old ZFS pool (`zfs_stale_pool`): Review
     /// says each is erased, not that it comes back empty.
     pub(crate) accept_empty_pools: Vec<String>,
+    /// Those of them that are a boot area (`boot_area_missing`), each with
+    /// what is left to do about it: Review and Done say so.
+    pub(crate) accept_empty_boot: Vec<(String, Option<String>)>,
     /// The LUKS2 volumes (`luks_unread`) the user agreed may be made with
     /// cryptsetup's defaults.
     pub(crate) accept_luks_defaults: Vec<String>,
@@ -473,6 +476,7 @@ impl App {
             reformat: Vec::new(),
             accept_empty: Vec::new(),
             accept_empty_pools: Vec::new(),
+            accept_empty_boot: Vec::new(),
             accept_luks_defaults: Vec::new(),
             leave_out: Vec::new(),
             leave_out_asked: Vec::new(),
@@ -879,6 +883,7 @@ impl App {
         self.reformat.clear();
         self.accept_empty.clear();
         self.accept_empty_pools.clear();
+        self.accept_empty_boot.clear();
         self.accept_luks_defaults.clear();
         self.leave_out.clear();
         self.leave_out_asked.clear();

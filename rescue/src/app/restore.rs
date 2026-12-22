@@ -1195,6 +1195,15 @@ impl App {
             head.push_str(s::DONE_PASSPHRASE);
             head.push_str("\n\n");
         }
+        let boot = self.boot_areas_again();
+        if !boot.is_empty() {
+            head.push_str(s::BOOT_AREAS_AGAIN);
+            for b in &boot {
+                head.push('\n');
+                head.push_str(b);
+            }
+            head.push_str("\n\n");
+        }
         let after = self.after_first();
         if !after.is_empty() {
             head.push_str(s::AFTER_FIRST);
@@ -1226,6 +1235,15 @@ impl App {
                 a => return Go::of(a),
             }
         }
+    }
+
+    /// The boot areas restored without (`accept_empty_boot`): what
+    /// bko-holt says is left to do.
+    pub(crate) fn boot_areas_again(&self) -> Vec<String> {
+        self.accept_empty_boot
+            .iter()
+            .filter_map(|(d, a)| Some(s::boot_area_again(Clean::line(d, cap::LINE).as_str(), Clean::line(a.as_deref()?, cap::PROBLEM).as_str())))
+            .collect()
     }
 
     /// "After the first start": the tokens to enrol again, the

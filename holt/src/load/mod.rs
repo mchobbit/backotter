@@ -17,6 +17,7 @@ pub mod archcap;
 pub mod archprofile;
 pub mod atimesback;
 pub mod biosboot;
+pub(crate) mod bootarea;
 pub mod codes;
 pub mod easyos;
 pub mod commands;
@@ -251,7 +252,9 @@ pub struct Options {
     /// (load/unrecognised.rs), or a filesystem mounted nowhere at the dump
     /// whose only copy a target holds may be made anew, empty
     /// (load/unbacked.rs `only_copy_problems`), or a stale same-named ZFS
-    /// pool's device a target holds may be erased (`stale_pool_problems`).
+    /// pool's device a target holds may be erased (`stale_pool_problems`),
+    /// or a boot area the dump holds no copy of may come back without it
+    /// (load/bootarea.rs).
     pub accept_empty: Vec<String>,
     /// --accept-luks-defaults DEV: a LUKS2 container whose header metadata
     /// the dump couldn't read (`json_error`) may be made anew with
@@ -477,7 +480,11 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     a problem.  Or a device of an exported ZFS pool with an
                     imported pool's name but another GUID (not in the
                     backup) whose label a target this run wipes holds now:
-                    erased with the rest, rather than being a problem
+                    erased with the rest, rather than being a problem.  Or a
+                    boot area the dump holds no copy of, as it couldn't be
+                    read or was too big (an unmounted EFI partition, a boot
+                    partition; a whole disk for the code after its MBR):
+                    comes back without it, and plan says what is left to do
   --accept-luks-defaults DEV
                     a LUKS2 container (sda3, or an LV as VG/LV) whose
                     header metadata the dump couldn't read is made with

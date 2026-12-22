@@ -2105,6 +2105,50 @@ mod tests {
         }
     }
 
+    /// A freebsd-boot partition whose read falls short (its last sectors are
+    /// past the end of the image) is "unread", with why and no bytes, not
+    /// the "empty" its zeros so far would make it.
+    #[test]
+    fn a_boot_partition_read_short_is_unread_not_empty() {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        for (sectors, kind) in [(8192usize, "empty"), (8154, "unread")] {
+            let (t, r) = freebsd_ufs_on_geli();
+            let mut img = std::fs::read(t.p("/dev/vtbd0")).unwrap();
+            write_gpt(
+                &mut img,
+                512,
+                &GptSpec {
+                    disk_guid: "bc000000-0000-4000-8000-000000000001",
+                    parts: vec![
+                        (ESP_T, "bc000000-0000-4000-8000-000000000002", 40, 99, 0, "efiboot0"),
+                        (SWAP_T, "bc000000-0000-4000-8000-000000000003", 100, 2047, 0, "swap0"),
+                        (UFS_T, "bc000000-0000-4000-8000-000000000004", 2048, 8150, 0, "root0"),
+                        (freebsd::FREEBSD_BOOT, "bc000000-0000-4000-8000-000000000005", 8151, 8158, 0, "boot0"),
+                    ],
+                },
+            );
+            t.file("/dev/vtbd0", &img[..sectors * 512]);
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let v = freebsd::report(&sys, super::super::Family::FreeBsd, None, "x");
+            let code = v
+                .at(&["storage", "disks", "0", "partitions", "3", "boot_code"])
+                .unwrap();
+            assert_eq!(code.str_at(&["kind"]), Some(kind));
+            assert_eq!(
+                code.str_at(&["error"]),
+                (kind == "unread").then_some("reading stopped at byte 1536 of 4096")
+            );
+            let warned = v
+                .get("warnings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|w| w.starts_with("vtbd0p4: the dump has no copy of this partition's boot code"));
+            assert_eq!(warned, kind == "unread", "{:?}", v.get("warnings"));
+        }
+    }
+
     /// Load of a FreeBSD dump whose ESP was kept as its bytes: the
     /// partition stage writes them with the table (write-table reads the
     /// layout's `esp_image`, its why says so, the ESP zeroed whole first),

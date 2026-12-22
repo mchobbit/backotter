@@ -1072,6 +1072,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let partition = b.partition();
     let assemble = b.assemble();
     b.luks_defaults_unknown();
+    b.boot_area_problems();
     b.unrecognised_problems();
     let mut format = b.format();
     // EasyOS: no running-flag times from an earlier load (load/easyos.rs,

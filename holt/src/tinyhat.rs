@@ -555,31 +555,31 @@ fn esp_json(sys: &Sys, disk_path: &str, p: &Value) -> (Value, Env) {
 /// (GRUB's core.img, which exists as no file), for load to write back:
 /// the 440 bytes, and sectors 1 to the last non-zero one, each base64 with
 /// its SHA-256.  Bytes 440-511 (the id and the table) are never in it.
-fn boot_areas(sys: &Sys, disk: &Value) -> Value {
-    boot_areas_of(sys, disk, "Tiny Hat")
-}
-
-/// `boot_areas` for the image WHO names in its warning: Tiny Hat's (GRUB),
-/// and EasyOS's (Limine's BIOS stage 1 and 2: `crate::easyos`).
-pub(crate) fn boot_areas_of(sys: &Sys, disk: &Value, who: &str) -> Value {
+/// EasyOS's too (Limine's BIOS stage 1 and 2: `crate::easyos`).  Err: they
+/// couldn't be read whole, and why (`boot_areas_error`, which
+/// load/bootarea.rs warns of and refuses).
+pub(crate) fn boot_areas_of(sys: &Sys, disk: &Value) -> Result<Value, String> {
     use crate::bytes::{ByteSource, OffsetSource};
     let path = node(disk);
-    let Some(src) = sys.open_dev(&path) else {
-        sys.warn(format!("{who}: {path} couldn't be read, so the dump has neither the MBR's boot code nor the boot loader's stage in the gap after it (BIOS boot of the restored disk needs them; UEFI doesn't)"));
-        return Value::Null;
-    };
+    let src = sys
+        .open_dev(&path)
+        .ok_or_else(|| format!("{path} couldn't be opened"))?;
     let first = parts(disk)
         .filter_map(|p| p.get("start_lba").and_then(Value::as_u64))
         .min();
-    let mbr = src.read_at(0, 512);
+    let mbr = src
+        .read_exact_at(0, 512)
+        .ok_or("the MBR's sector couldn't be read")?;
     let code = crate::bytes::sub(&mbr, 0, 440).to_vec();
     let bc = crate::bootcode::identify(&mbr);
-    let gap = first.filter(|&f| f > 1).map(|f| {
-        let img = crate::other::image_b64(&OffsetSource {
+    let image = first.filter(|&f| f > 1).map(|f| {
+        crate::other::image_b64(&OffsetSource {
             inner: &src,
             start: 512,
             len: (f - 1) * 512,
-        });
+        })
+    });
+    let gap = image.transpose()?.map(|img| {
         let bytes = crate::bytes::unbase64(&img).unwrap_or_default();
         Obj::new()
             .set("first_sector", 1u64)
@@ -591,7 +591,7 @@ pub(crate) fn boot_areas_of(sys: &Sys, disk: &Value, who: &str) -> Value {
             .build()
     });
     let nonzero = !crate::bytes::is_zero(&code);
-    Obj::new()
+    Ok(Obj::new()
         .set("disk", name(disk))
         .set("first_partition_lba", first)
         .set("mbr_code_kind", bc.kind)
@@ -602,7 +602,7 @@ pub(crate) fn boot_areas_of(sys: &Sys, disk: &Value, who: &str) -> Value {
         )
         .set("mbr_code_b64", nonzero.then(|| crate::bytes::base64(&code)))
         .set("gap", gap)
-        .build()
+        .build())
 }
 
 /// One of the tree's roots in boot.tinyhat.partitions.
@@ -996,6 +996,7 @@ fn build(sys: &Sys, f: Option<Found>, mut said: Said, m: &Seen) -> Dump {
     if let Some(p) = &f.data {
         partitions.push(part_json("data", &f.disk, p, DATA_AT));
     }
+    let areas = boot_areas_of(sys, &f.disk);
     let o = Obj::new()
         .set("live", m.live)
         .set("disk", disk_name.as_str())
@@ -1014,7 +1015,8 @@ fn build(sys: &Sys, f: Option<Found>, mut said: Said, m: &Seen) -> Dump {
         .set("data", collected.data)
         .set("lower", m.lower.clone())
         .set("packages", collected.packages)
-        .set("boot_areas", boot_areas(sys, &f.disk));
+        .set("boot_areas", areas.as_ref().ok().cloned())
+        .set_some("boot_areas_error", areas.err());
     finish(o, &said, sources, devices, collected.os, collected.arch)
 }
 

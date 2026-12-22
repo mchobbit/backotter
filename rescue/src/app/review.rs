@@ -830,9 +830,12 @@ impl App {
             let was = p.reformat.iter().find(|r| r.mount == *m).map(|r| fs_name(&r.kind)).unwrap_or_default();
             v.push(s::made_as(Clean::line(m, 64).as_str(), &fs_name(t), &was));
         }
-        // An old pool's device is erased; the rest come back empty.
-        let (pools, empty): (Vec<&String>, Vec<&String>) = self.accept_empty.iter().partition(|d| self.accept_empty_pools.contains(d));
+        // An old pool's device is erased, a boot area not restored; the
+        // rest come back empty.
+        let (boot, rest): (Vec<&String>, Vec<&String>) = self.accept_empty.iter().partition(|d| self.accept_empty_boot.iter().any(|b| b.0 == **d));
+        let (pools, empty): (Vec<&String>, Vec<&String>) = rest.into_iter().partition(|d| self.accept_empty_pools.contains(d));
         v.extend(pools.iter().map(|d| s::pool_is_erased(Clean::line(d, cap::LINE).as_str())));
+        v.extend(boot.iter().map(|d| s::boot_area_change(Clean::line(d, cap::LINE).as_str())));
         match empty.as_slice() {
             a if a.len() > 2 => v.push(s::come_back_empty(a.len(), a.iter().all(|x| x.contains('/')))),
             a => v.extend(a.iter().map(|lv| s::comes_back_empty(Clean::line(lv, cap::LINE).as_str()))),
@@ -881,6 +884,7 @@ impl App {
             "only_copy" if fs.is_some() => vec![(s::BTN_ERASE_ONLY_COPY.to_string(), Go::Swap(Step::Review))],
             "fs_unrecognised" if fs.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
             "zfs_stale_pool" if fs.is_some() => vec![(s::BTN_ERASE_ONLY_COPY.to_string(), Go::Swap(Step::Review))],
+            plan::BOOT_AREA_MISSING if fs.is_some() => vec![(s::BTN_WITHOUT_BOOT_AREA.to_string(), Go::Swap(Step::Review))],
             plan::LUKS_UNREAD if luks.is_some() => vec![(s::BTN_LUKS_DEFAULTS.to_string(), Go::Swap(Step::Review))],
             plan::NOT_IN_BACKUP if out.is_some() => vec![(s::BTN_TO_LEAVE_OUT.to_string(), Go::Swap(Step::Review))],
             // holt-json.md, "Plan problems": a disk's, or a plan that
@@ -907,6 +911,10 @@ impl App {
                 s::ONLY_COPY_TODO
             } else if fs.is_some() && x.code == "zfs_stale_pool" {
                 s::ZFS_STALE_POOL_TODO
+            } else if fs.is_some() && x.code == plan::BOOT_AREA_MISSING && x.why.as_deref() == Some("too_big") {
+                s::BOOT_AREA_TOO_BIG_TODO
+            } else if fs.is_some() && x.code == plan::BOOT_AREA_MISSING {
+                s::BOOT_AREA_TODO
             } else if fs.is_some() {
                 s::FS_UNRECOGNISED_TODO
             } else {
@@ -940,14 +948,21 @@ impl App {
                     }
                     return g;
                 }
+                if x.code == plan::BOOT_AREA_MISSING {
+                    let g = self.accept_empty(ui, dev.clone(), title, &text, yes);
+                    if self.accept_empty.contains(&dev) {
+                        self.accept_empty_boot.push((dev, x.again.clone()));
+                    }
+                    return g;
+                }
                 self.accept_empty(ui, dev, title, &text, yes)
             }
             (g, _, _, _) => g,
         }
     }
 
-    /// The question for `only_copy`'s, `fs_unrecognised`'s or
-    /// `zfs_stale_pool`'s DEV (`plan::ACCEPT_EMPTY_CODES`): its title, its
+    /// The question for `only_copy`'s, `fs_unrecognised`'s,
+    /// `zfs_stale_pool`'s or `boot_area_missing`'s DEV (`plan::ACCEPT_EMPTY_CODES`): its title, its
     /// text (the device, what is on it and where, as the refusal names
     /// them, and what a yes loses), and its yes.
     fn accept_empty_words(&self, x: &plan::Problem, dev: &str) -> (&'static str, String, &'static str) {
@@ -971,6 +986,10 @@ impl App {
             let within = x.container.as_deref().map(|c| s::stale_pool_container(c, word(&x.container_at).as_deref()));
             let text = s::zfs_stale_pool(&dev, word(&x.pool).as_deref(), word(&x.guid).as_deref(), word(&x.live_guid).as_deref(), disk().as_deref(), within.as_deref());
             (s::ZFS_STALE_POOL_TITLE, text, s::BTN_ERASE_IT)
+        } else if x.code == plan::BOOT_AREA_MISSING {
+            let again = x.again.as_deref().map(|a| Clean::line(a, cap::PROBLEM).as_str().to_string());
+            let text = s::boot_area(&dev, x.what.as_deref().unwrap_or(""), x.why.as_deref() == Some("too_big"), x.boots.as_deref().unwrap_or(""), x.loader, again.as_deref());
+            (s::BOOT_AREA_TITLE, text, s::BTN_YES_GO_ON)
         } else {
             (s::FS_UNRECOGNISED_TITLE, s::fs_unrecognised(&dev, ty.as_deref(), mount.as_deref(), x.by.as_deref() == Some("fstab")), s::BTN_LEAVE_EMPTY)
         }
@@ -1016,6 +1035,7 @@ impl App {
                 // of it goes, and Review asks again about what is left.
                 self.accept_empty.clear();
                 self.accept_empty_pools.clear();
+                self.accept_empty_boot.clear();
                 self.accept_luks_defaults.clear();
                 // What will be written changed: the serials go.
                 self.serials.clear();

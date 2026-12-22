@@ -39,7 +39,7 @@ CLASSES = {
     "san":        (3.0, 3.0, 1, False, False, "OG2-10"),
     "mutants":    (3.0, 3.0, 2, False, False, "OG2-10"),
     "minimize":   (0.5, 2.5, 1, False, False, "OG2-11"),
-    "replay":     (3.0, 2.0, 1, False, False, "OG2-11"),
+    "replay":     (3.0, 2.5, 1, False, False, "OG2-11"),
     "build":      (2.0, 3.0, 1, False, False, "OG2-4"),
     # og2's own test class: sleeps, optionally writes a finding; never planned by dispatch.
     "noop":       (0.1, 0.1, 1, False, False, "OG2-2"),

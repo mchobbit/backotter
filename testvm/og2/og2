@@ -28,7 +28,9 @@
              [--commit C] [--tree T] [--json]
         SIGs' fixtures and tests on the head (§5.4, og2lib/rm.py); a fixed SIG failing is regressed.
         --open --file FILE is the sweep (§5.6): each open SIG on FILE (and bundle B's) that passes
-        is marked fixed (with the commit; B done).  Exit 1: a regressed SIG or a replay not run
+        is marked fixed (with the commit; B done).  One that only a fuzz build shows (ASan, a leak,
+        an OOM, a timeout) is left to the next window's replay job where no nightly is.  Exit 1: a
+        regressed SIG or a replay not run
   og2 fork-item SIG [--prove RUN] [...]   a fork item dir (og2lib/forkitem.py); --prove: a plant's,
                                     in that prove store (OG2_ROOT/prove/RUN), never fork-items/
   og2 fork-item --t2-row FAMILY:RUN:CELL --tool restic|rustic --tool-version V --summary S
@@ -415,7 +417,8 @@ def cmd_regress(a):
         bad += r.get("checked", False) and not r.get("fails")
         if not a.json:
             say(f"og2 regress {s}: {RG.test_name(r)}; fixture {r['fixture']}"
-                + ("" if not r.get("checked") else "; fails on the head" if r.get("fails")
+                + (f"; not checked: {r['why']}" if r.get("why") else "" if not r.get("checked")
+                   else "; fails on the head" if r.get("fails")
                    else "; DOES NOT FAIL on the head" + (" (could not run)" if r.get("error") else "")))
     if a.json:
         print(json.dumps(res if len(res) != 1 else res[0], indent=1, sort_keys=True))
@@ -436,7 +439,8 @@ def cmd_replay(a):
             print(json.dumps(out, indent=1, sort_keys=True))
         else:
             say(f"og2 sweep {a.file}: closed {' '.join(out['closed']) or '-'}; still open "
-                f"{' '.join(out['still_open']) or '-'} (commit {out['commit']})")
+                f"{' '.join(out['still_open']) or '-'}; the next window's replay decides "
+                f"{' '.join(out['pending']) or '-'} (commit {out['commit']})")
         return 0
     if a.bundle:
         raise Og2Error("--bundle goes with the sweep: --open --file FILE --bundle B")
@@ -452,7 +456,8 @@ def cmd_replay(a):
             say(f"{s}  {r['result']:5}  fixture {r.get('fixture') or '-'}  test {r.get('test') or '-'}"
                 + (f"  ({r['why']})" if r.get("why") else ""))
         say(f"og2 replay: {len(res)} SIG(s), {sum(r['result'] == 'pass' for r in res.values())} pass, "
-            f"{sum(r['result'] == 'fail' for r in res.values())} fail, regressed {' '.join(regressed) or '-'}")
+            f"{sum(r['result'] == 'fail' for r in res.values())} fail, "
+            f"{sum(r['result'] == 'skip' for r in res.values())} not run here, regressed {' '.join(regressed) or '-'}")
     return 1 if regressed or errs else 0
 
 

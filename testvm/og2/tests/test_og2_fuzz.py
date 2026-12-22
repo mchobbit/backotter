@@ -305,6 +305,10 @@ class StableToolchain(og2test.Og2Case):
                 self.assertGreater(len(seen), n)
             self.assertEqual({tc for _, tc in seen}, {LC.STABLE}, seen)
             self.assertEqual({a[0] for a, _ in seen}, {"cargo"})
+            cb = os.path.join(self.tmp, "cb")              # rustup's cargo, not /usr/bin's, which ignores the pin
+            self.write("cargo", "", cb)
+            with mock.patch.dict(os.environ, {"OG2_CARGO_BIN": cb, "PATH": "/usr/bin"}):
+                self.assertEqual(LC.stable_env()["PATH"], cb + os.pathsep + "/usr/bin")
             shutil.rmtree(rh)
             self.assertEqual(LC.stable_env(), {})                          # a controller: its own stable
             with mock.patch.dict(os.environ, {"OG2_JOB": "/x/job.json"}), self.assertRaises(Og2Error):

@@ -1470,7 +1470,7 @@ def replay_one(rec, tree, runner=None, root=None, planner=None):
     r = replay_doc(doc, tree, runner, planner)
     if r["result"] == "fail" and doc.get("kind") == "crash":
         p_ = SIG.parse(r.get("tail") or "") if r.get("tail") else None
-        if p_ and SIG.make(*p_) != rec["sig"]:
+        if p_ and not (p_[0] == "crash" and SIG.same_crash(p_[1], rec.get("fields") or {})):
             r["result"] = "pass"
     return r
 

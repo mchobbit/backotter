@@ -6,12 +6,18 @@ SIGs whose replay passes.  No cargo here: a fake runner stands in for og2-replay
 
 import json
 import os
+import shutil
 import unittest
+from unittest import mock
 
 import og2test
 from og2lib import Og2Error, bundle as BU, dispatch as DP, findings as F, jobs as J, lanes as L, regress as RG
-from og2lib import rm as RM, sig as S
+from og2lib import fuzz as FZ, layouts as LAY, rm as RM, sig as S
 
+ASAN = "asan-heap-buffer-overflow"
+ASAN_LOG = ("==9==ERROR: AddressSanitizer: heap-buffer-overflow on address 0x602 at pc 0x55 bp 0x7f sp 0x7f\n"
+            "    #0 0x55 in unescape /w/holt/src/mounts.rs:200:9\n    #1 0x56 in parse_swaps /w/holt/src/mounts.rs:9:1\n")
+FUZZ_ONLY = (ASAN, "asan-heap-use-after-free", "leak", "oom", "timeout")
 
 class FakeRunner:
     """og2-replay run and cargo test, answered from RESULTS: {fixture basename or test name: "pass" |
@@ -226,6 +232,26 @@ class Regress(Store):
         self.assertLess(text.index(f"fn og2_{s1}"), text.index(f"fn og2_{s2}"))
         self.assertIn("crate::blockdev::parse_udev(&t)", text)
 
+    def test_only_the_fuzz_build_shows_it(self):
+        tree = self.tree()
+        s = self.add(crash("unescape", "x", cls=ASAN))
+        r = FakeRunner({f"{s}.bin": "pass"})
+        with mock.patch.object(FZ, "lacks", return_value="no nightly here"):
+            res = RG.regress(s, tree, runner=r)
+            b = BU.make(1, tree=tree, runner=r)["bundles"][0]
+        self.assertEqual((res["test"], res["checked"], res["needs"]), (None, False, "fuzz"))      # no toothless test
+        self.assertFalse(os.path.exists(os.path.join(tree, "holt/tests/og2_regress.rs")))
+        self.assertIn("(og2-fuzz rerun)", RG.test_name(res))
+        with open(b["handoff"]) as f:
+            text = f.read()
+        self.assertIn("only a fuzz build", text)
+        self.assertNotIn("did not fail on the head", text)
+        self.assertEqual(BU.check_handoff(b["handoff"]), [])
+        with mock.patch.object(FZ, "lacks", return_value=None), \
+                mock.patch.object(FZ, "run_input", return_value=("fail", ASAN_LOG)):
+            res = RG.regress(s, tree, runner=r)
+        self.assertEqual((res["checked"], res["fails"]), (True, True))
+
     def test_rescue_kinds(self):
         tree = self.tree()
         s = self.add({"oracle": "sanitise", "path": "text.Clean.text", "class": "control", "module": "text"},
@@ -308,6 +334,46 @@ class Replay(Store):
         self.assertEqual(F.state()[s]["status"], "regressed")
         self.assertEqual(F.state()[e]["status"], "open")
 
+    def test_a_stable_pass_closes_nothing_only_a_fuzz_build_shows(self):
+        tree = self.tree()
+        sigs = [self.add(crash("unescape", f"c{i}", cls=c)) for i, c in enumerate(FUZZ_ONLY)]
+        p = self.add(crash("unescape", "p"))
+        with open(os.path.join(F.sig_dir(p), "min.json"), "w") as f:
+            json.dump({"stable": "pass"}, f)                 # a panic, but stable never showed it
+        fx = self.add(crash("unescape", "x", cls=ASAN), status="fixed")
+        r = FakeRunner({"crash-1": "pass"})
+        with mock.patch.object(FZ, "lacks", return_value="no nightly here"):
+            res = RM.replay(RM.select(all_=True), tree, runner=r)
+            self.assertEqual({x["result"] for x in res.values()}, {"skip"}, res)
+            self.assertFalse([c for c in r.calls if c[1] == "run"])       # an OOM's input least of all
+            self.assertEqual(RM.fold(res, mark_fixed=res), ([], []))
+            from og2lib import collect as C
+            os.makedirs(C.run_dir("og2-t-c2"))
+            with open(os.path.join(C.run_dir("og2-t-c2"), "findings.tsv"), "w") as f:
+                f.write(f"sig\tverdict\n{fx}\tfixed-seen\n")
+            self.assertEqual(RM.fixed_seen("og2-t-c2", tree, runner=r), {fx: fx})
+        st = F.state()
+        self.assertEqual({st[s]["status"] for s in sigs + [p]}, {"open"})
+        self.assertEqual(st[fx]["status"], "regressed")       # seen again, not shown gone: in sight
+        with mock.patch.object(FZ, "lacks", return_value=None), \
+                mock.patch.object(FZ, "run_input", return_value=("fail", ASAN_LOG)):
+            res = RM.replay(RM.select(all_=True), tree, runner=r)     # a nightly here: its build says
+        self.assertEqual({x["result"] for x in res.values()}, {"fail"})
+
+    def test_another_toolchains_words_close_no_layout_crash(self):
+        """The standard library words one panic differently from one Rust to the next."""
+        def log(msg, fn):
+            return (f"thread 'main' panicked at holt/src/mounts.rs:1:1:\n{msg}\nstack backtrace:\n"
+                    f"   1: bko_holt::mounts::{fn}\n             at ./src/mounts.rs:1:1\n")
+        rec = {"sig": S.make(*S.parse(log("end byte index 8 is out of bounds for string of length 0", "unescape"))),
+               "kind": "crash", "targets": ["layout.tier0"],
+               "fields": S.parse(log("end byte index 8 is out of bounds for string of length 0", "unescape"))[1]}
+        p = self.write("x.case", {"case": {}, "kind": "crash"})
+        for msg, fn, want in (("byte index 8 is out of bounds of ``", "unescape", "fail"), ("boom", "other", "pass")):
+            with mock.patch.object(LAY, "case_file", return_value=p), \
+                    mock.patch.object(LAY, "replay_doc", return_value={"result": "fail", "tail": log(msg, fn)}):
+                self.assertEqual(LAY.replay_one(rec, "/t")["result"], want)
+
     def test_fixed_seen(self):
         s = self.add(crash("unescape", "x"), status="fixed")
         t = self.add(crash("unescape", "z"), status="fixed")
@@ -387,6 +453,8 @@ class HostJobs(Store):
 
             def cmd(self, argv, cwd=None, env=None, timeout=None):
                 self.calls.append(argv)
+                if argv[1] == "build":
+                    return 0, ""
                 if argv[1] == "tmin":
                     s = os.path.basename(os.path.dirname(argv[3]))
                     v = next(v for x, v, _ in sigs if x == s)
@@ -398,13 +466,16 @@ class HostJobs(Store):
                 s = os.path.basename(os.path.dirname(argv[3]))
                 v, out = next((v, o) for x, v, o in sigs if x == s)
                 k = self.n[s] = self.n.get(s, 0) + 1
-                if v == "flaky" and k == 2:
+                if argv[1] == "run":
+                    return 101, "thread 'main' panicked at holt/src/mounts.rs:1:1:\nanother library's words\n"
+                if v == "flaky" and k % 2:
                     return 0, "PASS"
                 return 101, out
         keep = os.path.join(self.tmp, "keep")
         rows = RM.host_minimize(tree, keep, os.path.join(self.tmp, "ram"), [s for s, _, _ in sigs], 3600, runner=R(),
                                 binp="/x/r", fuzz="/x/og2-fuzz")
         self.assertEqual([r["verdict"] for r in rows], ["minimized", "flaky", "unminimized"])
+        self.assertEqual([r["stable"] for r in rows], ["fail"] * 3)       # stable's own words decide nothing
         self.assertEqual(rows[0]["bytes"], 1)
         for r in rows:
             self.assertTrue(os.path.isfile(os.path.join(keep, r["min"])))
@@ -413,13 +484,104 @@ class HostJobs(Store):
         for s, v, _ in sigs:
             self.add(crash("unescape", f"c{[x for x, _, _ in sigs].index(s)}", msg="boom"))
         hd = os.path.join(C.run_dir("og2-t-c1"), "hosts", "cage", "minimize-1")
-        import shutil
         shutil.copytree(keep, hd)
         ab = RM.absorb("og2-t-c1")
         self.assertEqual((ab["minimized"], ab["flaky"], ab["unminimized"]), (1, [sigs[1][0]], [sigs[2][0]]))
         self.assertTrue(os.path.isfile(os.path.join(F.sig_dir(sigs[0][0]), "min", f"{sigs[0][0]}.bin")))
         self.assertEqual(RG.input_of(sigs[0][0]), os.path.join(F.sig_dir(sigs[0][0]), "min", f"{sigs[0][0]}.bin"))
         self.assertEqual(F.state()[sigs[1][0]]["status"], "flaky")
+
+    def minimize(self, cls, rerun, kind="crash", stable="pass"):
+        """host_minimize's row of one SIG, RERUN(input size, n) the fuzz build's output; the store after absorb."""
+        f = {"class": cls, "message": S.parse(ASAN_LOG)[1]["message"] if cls == ASAN else "",
+             "frames": ["holt/src/mounts.rs::unescape", "holt/src/mounts.rs::parse_swaps"]}
+        s = self.add(f, kind=kind, data=b"x" * 100)
+        os.remove(os.path.join(F.sig_dir(s), "min.json"))
+        tree = os.path.join(self.tmp, "wt")
+        self.assertEqual(RM.stage(tree), [s])
+        calls = []
+
+        class R:
+            def cmd(self, argv, cwd=None, env=None, timeout=None):
+                calls.append(argv[1])
+                if argv[1] == "tmin":
+                    with open(argv[3] + ".min", "wb") as fh:
+                        fh.write(b"x")
+                if argv[1] == "rerun":
+                    out = rerun(os.path.getsize(argv[3]), calls.count("rerun"))
+                    return (1 if out else 0), out
+                return (0, "PASS") if argv[1] != "run" or stable == "pass" else (101, "x")
+        keep = os.path.join(self.tmp, "og2", "runs", "og2-t-c1", "hosts", "cage", "minimize-1")
+        rows = RM.host_minimize(tree, keep, os.path.join(self.tmp, "ram"), [s], 3600, runner=R(), binp="/x/r",
+                                fuzz="/x/og2-fuzz")
+        RM.absorb("og2-t-c1")
+        return s, rows[0], calls
+
+    def test_a_finding_only_the_fuzz_build_shows_is_minimized_in_it(self):
+        s, row, calls = self.minimize(ASAN, lambda size, n: ASAN_LOG)
+        self.assertEqual((row["verdict"], row["replays"], row["stable"]), ("minimized", 3, None))
+        self.assertEqual(calls, ["build", "tmin"] + ["rerun"] * 3)        # and never on stable
+        self.assertEqual(F.state()[s]["status"], "open")
+
+    def test_a_timeouts_stack_may_differ(self):
+        n = iter(range(9))
+        s, row, _ = self.minimize("timeout", lambda size, k: "==4== ERROR: libFuzzer: timeout after 31 seconds\n"
+                                  f"    #5 0x1 in f{next(n)} /w/holt/src/mounts.rs:1:1\n")
+        self.assertEqual((row["verdict"], row["replays"]), ("minimized", 3))
+
+    def test_a_crash_stable_passes_is_noted(self):
+        log = ("==9==ERROR: AddressSanitizer: stack-overflow on address 0x7 (pc 0x5 bp 0x7 sp 0x7 T0)\n"
+               "    #0 0x5 in unescape /w/holt/src/mounts.rs:1:1\n")
+        s = S.make(*S.parse(log))
+        self.assertFalse(FZ.detected("crash", "asan-stack-overflow"))
+        with mock.patch.object(S, "make", lambda *a: s):
+            _, row, _ = self.minimize("asan-stack-overflow", lambda size, n: log)
+        self.assertEqual((row["verdict"], row["stable"]), ("minimized", "pass"))
+        self.assertTrue(RG.fuzz_only(F.state()[s]))
+
+    def test_the_raw_input_failing_3_of_3_is_not_flaky(self):
+        s, row, _ = self.minimize(ASAN, lambda size, n: ASAN_LOG if size > 1 or n == 1 else "")
+        self.assertEqual((row["verdict"], row["replays"], row["bytes"]), ("unminimized", 3, 100))
+
+    def test_a_fuzz_build_that_does_not_run_says_nothing(self):
+        with self.assertRaises(Og2Error) as cm:
+            self.minimize(ASAN, lambda size, n: "error: could not compile `bko-holt`")
+        self.assertIn("the fuzz build failed", str(cm.exception))
+        s, = F.state()
+        self.assertEqual(RM.queue(), [s])                 # no verdict: queued again
+
+    def test_host_replay_runs_the_fuzz_builds_own(self):
+        """A sweep leaves an ASan SIG to the replay job, and its pass there closes it; a fixed one that fails
+        there is regressed.  A stable pass does neither."""
+        tree = self.tree()
+        f = dict(crash("unescape", "a", cls=ASAN))
+        s, t = self.add(f), self.add(crash("unescape", "b", cls="oom"), status="fixed")
+        o = self.add(crash("unescape", "c", cls="leak"))                  # open, no sweep: not its business
+        with mock.patch.object(FZ, "lacks", return_value="no nightly here"):
+            res = RM.sweep("holt/src/mounts.rs", tree, runner=FakeRunner({"crash-1": "pass"}), commit="c0ffee",
+                           binp="/x/r")
+        self.assertEqual((res["closed"], res["pending"]), ([], sorted([s, o])))
+        self.assertEqual(F.state()[s]["status"], "open")
+        os.remove(os.path.join(F.sig_dir(o), "vm-pending.json"))
+        wt = os.path.join(self.tmp, "og2-wt")
+        RM.stage(wt)
+        self.assertEqual(sorted(os.listdir(os.path.join(wt, "og2-work", "replay"))), sorted([s, t]))
+        shutil.copytree(os.path.join(wt, "og2-work"), os.path.join(tree, "og2-work"))
+        self.write(f"tree/holt/tests/fixtures/og2/text/{t}.bin", "x")
+
+        class R(FakeRunner):
+            def cmd(self, argv, cwd=None, env=None, timeout=None):
+                if argv[1] == "rerun" and t in argv[3]:
+                    return 1, "==3== ERROR: libFuzzer: out-of-memory (malloc(3000000000))\n"
+                return super().cmd(argv, cwd, env, timeout)
+        keep = os.path.join(self.tmp, "og2", "runs", "og2-t-c2", "hosts", "cage", "replay-1")
+        rows = RM.host_replay(tree, keep, runner=R({f"{t}.bin": "pass"}), binp="/x/r", base=self.tmp)
+        self.assertEqual({(r["sig"], r["kind"]): r["result"] for r in rows},
+                         {(t, "fuzz"): "fail", (s, "fuzz"): "pass"})
+        RM.absorb("og2-t-c2")
+        st = F.state()
+        self.assertEqual((st[s]["status"], st[s]["commit"], st[t]["status"], st[o]["status"]),
+                         ("fixed", "c0ffee", "regressed", "open"))
 
     def test_host_replay(self):
         tree = self.tree()

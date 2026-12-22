@@ -215,7 +215,8 @@ def replay_one(rec, tree, runner=None, root=None):
 
 
 def mark_pending(sigs, commit=None, bundle=None, root=None):
-    """The sweep's VM SIGs: fixed once their VM replay passes (absorb_vm)."""
+    """The sweep's VM SIGs, and those only a fuzz build shows (regress.fuzz_only): fixed once their host
+    replay passes (absorb_vm)."""
     for s in sigs:
         write_json(os.path.join(findings.sig_dir(s, root), "vm-pending.json"),
                    {"sig": s, "commit": commit, "bundle": bundle, "t": utc_now()})
@@ -231,7 +232,7 @@ def absorb_vm(results, root=None):
         if not pend or s not in recs or recs[s]["status"] not in OPEN:
             continue
         if rs and all(r == "pass" for r in rs):
-            events.append(findings.status_event(s, "fixed", "its VM replay passes", pend.get("commit"),
+            events.append(findings.status_event(s, "fixed", "its host replay passes", pend.get("commit"),
                                                 fixed_by=f"bundle {pend['bundle']}" if pend.get("bundle") else "sweep",
                                                 bundle=pend.get("bundle")))
             closed.append(s)
@@ -247,7 +248,7 @@ def absorb_run(run, root=None):
     for dp, _, fns in os.walk(os.path.join(C.run_dir(run, root), "hosts")):
         if "replay.jsonl" in fns:
             for r in read_jsonl(os.path.join(dp, "replay.jsonl")):
-                if str(r.get("kind") or "").startswith("vm-") and r.get("sig"):
+                if str(r.get("kind") or "").startswith(("vm-", "fuzz")) and r.get("sig"):     # fuzz: rm.host_replay
                     results.setdefault(r["sig"], []).append(r.get("result"))
     return absorb_vm(results, root)
 

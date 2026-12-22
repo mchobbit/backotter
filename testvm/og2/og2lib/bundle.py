@@ -245,7 +245,7 @@ def _render(b, recs, tree, root, level):
         if rg.get("test"):
             lines.append(f"test: {RG.test_name(rg)}  tree:{rg['test']['file']}")
         elif rg:
-            lines.append(f"test: the fixture alone (og2-replay {rg['target']})")
+            lines.append(f"test: the {RG.test_name(rg)}")
         else:
             lines.append(f"test: none written ({reg.get('error') or 'og2 regress not run'})")
         if rg.get("fixture") and os.path.isfile(os.path.join(tree, rg["fixture"])):
@@ -253,6 +253,10 @@ def _render(b, recs, tree, root, level):
         if rg.get("checked") and not rg.get("fails"):
             lines.append("NOTE: the test did not fail on the head when written"
                          + (" (it could not run)" if rg.get("error") else ""))
+        if rg.get("needs") == "fuzz":
+            lines.append("NOTE: only a fuzz build (nightly, ASan) shows it; a stable run passing proves nothing. In an "
+                         f"overlaid copy on a grind host: testvm/og2/fuzz/og2-fuzz rerun {rg['target']} FIXTURE. After "
+                         "the sweep the next window's replay job closes it")
         lines.append(f"replay: og2 replay --sig {s}")
         logp = os.path.join(findings.sig_dir(s, root), "regress.log")
         if nf and os.path.isfile(logp):

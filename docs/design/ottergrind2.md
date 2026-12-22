@@ -667,6 +667,27 @@ Every minimized case is replayed 3 times; under 3/3 it is `flaky` and still
 gets a fix (or a fork item). Over its cap or not reached in the next
 window: `unminimized`, and the fixer starts from the raw case.
 
+**In the build that found it** (2026-12-22). A fuzz finding is minimized and
+replayed in its fuzz build (`og2-fuzz rerun`), and only there is its SIG
+compared. The stable build shows no ASan error, leak, OOM or timeout, calls a
+stack overflow by another class, and its older standard library words some
+panics differently (Rust 1.94.1: `byte index 8 is out of bounds of`, 1.96 and
+the nightly: `end byte index 8 is out of bounds for string of length`), so
+there the SIG was another or none and real bugs were `flaky`. Timeouts and
+OOMs are compared by class: their stack is wherever the limit struck.
+`min.json`'s `stable` notes what stable makes of the case. A raw input that
+fails 3/3 is never `flaky`, whatever tmin made of it. A fuzz build that does
+not run gives no verdict: HARNESS, and the SIG is queued again.
+
+A SIG that stable doesn't show (ASan's but a stack overflow, a leak, an OOM, a
+timeout, or `stable` `pass`) is never closed by a stable pass: `og2 replay`
+and the sweep run it in the fuzz build where the nightly is; elsewhere (the
+controller) the sweep leaves it open, and the next window's replay job, on a
+grind host, runs it in the fuzz build and closes it. That job runs the fixed
+ones there too, in the freeze as well: one that fails is `regressed`. Two
+builds' crashes (S5's cases, a newer Rust) are one bug by class and own
+frames, never by message.
+
 ### 5.4 Into a failing regression test, and who runs it
 
 `og2 regress SIG` writes the test, checks it fails on the head, hands it to
@@ -677,7 +698,7 @@ the fixer. `og2 replay` (a job class opening each window) runs the rest.
 | holt pub parser | `holt/tests/og2_regress.rs`, one `#[test]` per SIG reading `holt/tests/fixtures/og2/TARGET/SIG.bin` | gate:holt when due; the fixer's `holt-warm test` | gate:holt only |
 | holt `pub(crate)` parser | the module's `#[cfg(test)] mod tests`, in the fix commit | gate:holt; `holt-warm test` | every holt cell (with its fix) |
 | holt `load` (layout target) | `holt/tests/og2_regress.rs` through `tests/common/mod.rs:92 plan()` | gate:holt | gate:holt only |
-| any fuzz target | the minimized input as a fixture | `og2 replay`: og2-targets' `replay` bin over every fixture, on stable; the `og2:replay` gate layer after the first run (OG2-16) | nothing; that layer after OG2-16 |
+| any fuzz target | the minimized input as a fixture (alone, with no cargo test, for a crash only a fuzz build shows, §5.3: the test could not fail) | `og2 replay`: og2-targets' `replay` bin over every fixture, on stable, and the fuzz build for what only it shows; the `og2:replay` gate layer after the first run (OG2-16) | nothing; that layer after OG2-16 |
 | rescue | `rescue/tests/og2_regress.rs` | `og2 replay`: `cargo test --locked --offline --test og2_regress` in rescue on one build host; the `rescue` gate layer after the first run (OG2-16) | nothing; that layer after OG2-16 |
 | rescue private parser (overlay) | the module's `#[cfg(test)] mod tests`, in the fix commit | `og2 replay`: `cargo test --locked --offline --lib MODULE` in rescue; the `rescue` layer after OG2-16 | as the row above |
 | S4a, tree, layout case | `testvm/og2/cases/SIG.case`; an S4a dump finding also, where it can, as an in-process `og2_regress.rs` test (a FileSource fixture with an injected read error), so gate:holt runs it | `og2 replay`: in-process and host kinds all; VM kinds (fault guest, rescuer, tier 1) in each window's VM sub-budget, 4 of the 14 replay and minimize slot-hours (2 guest-hours, ≈12 cases), SIGs open or fixed this run, newest fixes first; the rest in the freeze (§8.4) | nothing (gate:holt for the in-process test) |
@@ -1015,7 +1036,8 @@ started again all window; a job that left the line gives back all of it. So
 within its window and started again on the same run goes on from the run's
 `dispatch.json`.
 
-**Reservations.** fuzz `0.5 2.5`; property and host fault `3 2`; mutants
+**Reservations.** fuzz `0.5 2.5`; replay `3 2.5` (it runs the fuzz build
+too, §5.3); property and host fault `3 2`; mutants
 `3 3` (2 slots); an S3 guest `2 4.5` and a fault guest `5 3` (2 slots
 each); a rescuer case its source's room (as tier 1; alpine324 2 / 4,
 ram-sizes.tsv:25).

@@ -68,8 +68,8 @@ CLASS_NEEDS = {
     "rescuer": ("ports", "bko-ram"),
     "guest": ("gomod", "ports", "bko-ram"),
     "layout": (),
-    "replay": (),
-    "minimize": (),
+    "replay": ("nightly", "cargo-fuzz", "fuzz-vendor"),        # og2-fuzz rerun, tmin
+    "minimize": ("nightly", "cargo-fuzz", "fuzz-vendor"),
     "build": (),
 }
 

@@ -214,9 +214,10 @@ case $cmd in
         tmp=$(mktemp -d)
         cp "$input" "$tmp/input"
         offline
-        # shellcheck disable=SC2046
+        # no -max_len: libFuzzer's tmin sets it from the input and aborts when it is set
         OG2_REPO=$copy timeout "$secs" cargo "+$nightly" fuzz tmin --fuzz-dir "$here/$k" --debug-assertions "$t" "$tmp/input" -- \
-            $(maxlen "$t") -exact_artifact_path="$tmp/min" -max_total_time="$secs"
+            -timeout="${OG2_TIMEOUT:-30}" -rss_limit_mb="${OG2_RSS_MB:-2048}" \
+            -exact_artifact_path="$tmp/min" -max_total_time="$secs"
         st=$?
         if [ -s "$tmp/min" ]; then
             cp "$tmp/min" "$input.min"

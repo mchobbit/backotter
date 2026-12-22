@@ -33,13 +33,22 @@ def key_of(tree):
     return sha256_hex(os.path.realpath(tree))[:10]
 
 
+def cargo_bin():
+    """Where rustup's cargo is."""
+    return os.path.expanduser(os.environ.get("OG2_CARGO_BIN") or "~/.cargo/bin")
+
+
 def stable_env():
     """The environment that pins a cargo call to STABLE (§7.2): a build host's default is another version.  A
     controller without it builds on its own stable (§15); a host job (og2-host sets OG2_JOB) without it is refused.
-    Looked for here, not left to rustup, which would fetch a missing toolchain."""
+    Looked for here, not left to rustup, which would fetch a missing toolchain.  PATH puts rustup's cargo first: a
+    job's PATH (ssh's) finds Debian's in /usr/bin, which knows no RUSTUP_TOOLCHAIN (seen 2026-12-22: 1.96.0)."""
     home = os.environ.get("RUSTUP_HOME") or "~/.rustup"
     if glob.glob(os.path.join(glob.escape(expand(home)), "toolchains", STABLE + "-*")):
-        return {"RUSTUP_TOOLCHAIN": STABLE}
+        env = {"RUSTUP_TOOLCHAIN": STABLE}
+        if os.path.isfile(os.path.join(cargo_bin(), "cargo")):
+            env["PATH"] = cargo_bin() + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin")
+        return env
     if os.environ.get("OG2_JOB"):
         raise Og2Error(f"no Rust {STABLE} toolchain on this host (§7.2; og2 host-check's `stable`)")
     return {}

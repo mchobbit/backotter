@@ -103,6 +103,7 @@ CORPUS_CAP = 200 << 20                # §5.1: cmin'd, cap 200 MiB a target
 MAX_LEN = {"json": 1 << 20, "layout": 1 << 20}     # §4.1; og2-fuzz maxlen(), registry.rs
 ARTIFACT_KINDS = ("crash", "timeout", "oom", "leak")
 RERUN_CAP = 20                        # artifacts rerun a job
+RUN_INPUT_S = 1800                    # run_input: it may have to build first
 RERUN_TOTAL_S = 240                   # their time in all
 END_MARGIN_S = 30                     # the fuzzer stops this long before the wall
 MIN_FUZZ_S = 60
@@ -198,8 +199,7 @@ def master_host():
     return os.environ.get("OG2_CORPUS_MASTER") or MASTER_HOST
 
 
-def cargo_bin():
-    return os.path.expanduser(os.environ.get("OG2_CARGO_BIN") or "~/.cargo/bin")
+cargo_bin = LC.cargo_bin
 
 
 def symbolizer():
@@ -213,7 +213,7 @@ def symbolizer():
 
 
 def fuzz_env(tree, toolchain=NIGHTLY, plant=False, vendor=None):
-    """og2-fuzz's environment: the nightly, the warm target dir, offline with the vendored crates."""
+    """og2-fuzz's environment: the nightly, the warm target dir, offline with the vendored crates, ASan's symbolizer."""
     env = {"OG2_NIGHTLY": toolchain, "CARGO_TARGET_DIR": warm_dir(toolchain, plant), "CARGO_NET_OFFLINE": "true",
            "RUST_BACKTRACE": "1", "OG2_HOST_ROOT": host_root()}
     v = vendor or vendor_dir(tree)
@@ -222,7 +222,39 @@ def fuzz_env(tree, toolchain=NIGHTLY, plant=False, vendor=None):
     cb = cargo_bin()
     if os.path.isdir(cb):
         env["PATH"] = cb + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin")
+    sym = symbolizer()
+    if sym:
+        env["ASAN_SYMBOLIZER_PATH"] = sym
     return env
+
+
+# --- one input in the fuzz build (rm.py: replay and minimize) ----------------------------------------
+
+def detected(kind, cls):
+    """True for a crash only a fuzz build shows (KIND and CLS a finding's): ASan's memory errors, LSan's leaks,
+    libFuzzer's OOM and timeout.  A stack overflow (asan-stack-overflow) ends any build."""
+    c = cls or ""
+    return kind == "crash" and (c in ("oom", "timeout", "leak") or (c.startswith("asan-") and c != "asan-stack-overflow"))
+
+
+def lacks(tree):
+    """Why the fuzz build can't run here, or None: the nightly, cargo-fuzz and TREE's vendored crates (§7.3)."""
+    home = os.path.expanduser(os.environ.get("RUSTUP_HOME") or "~/.rustup")
+    if not glob.glob(os.path.join(glob.escape(home), "toolchains", NIGHTLY + "-*")):
+        return f"no {NIGHTLY} here"
+    if not os.path.isfile(os.path.join(cargo_bin(), "cargo-fuzz")):
+        return "no cargo-fuzz here"
+    v = vendor_dir(tree)
+    return None if v and os.path.isdir(v) else f"no vendored crates {v} here"
+
+
+def run_input(tree, target, path, runner, fuzz=None):
+    """One input through TARGET's fuzz build, where the finding was made (TREE: an overlaid copy): local.run_input's
+    ("pass" | "fail" | "error", output)."""
+    rc, out = runner.cmd([fuzz or script(tree), "rerun", target, path], env=fuzz_env(tree), timeout=RUN_INPUT_S)
+    if SIG.parse(out):
+        return "fail", out
+    return "pass" if rc == 0 else "error", out
 
 
 def fork_n(tree, params, slots=1):
@@ -527,9 +559,6 @@ class Job:
 
     def env(self, **extra):
         e = fuzz_env(self.tree, self.toolchain, self.plant)
-        sym = symbolizer()
-        if sym:
-            e["ASAN_SYMBOLIZER_PATH"] = sym
         if self.p.get("timeout_s"):
             e["OG2_TIMEOUT"] = str(int(self.p["timeout_s"]))
         if self.p.get("rss_mb"):

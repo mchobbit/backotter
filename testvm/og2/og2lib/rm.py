@@ -7,6 +7,10 @@ names a fixture (run through og2-replay) and maybe a test (cargo test --exact); 
 its input (findings/SIG/min/, else input/) through og2-replay.  Each in TREE (the checkout by
 default), built by og2lib/local.py (an overlaid copy, target dirs outside the tree).  A SIG
 passes when every check passes; "error" when a check could not run (a build failure).
+A SIG that only a fuzz build shows (regress.fuzz_only: ASan's, a leak, an OOM, a timeout, or one
+the stable build passed on the head) is run in that build (`og2-fuzz rerun`) where the nightly
+is, else "skip": a stable pass never closes it.  The sweep then leaves it to the next window's
+replay job, whose pass marks it fixed.
   --sig SIG...       those SIGs
   --open             the open ones (open, regressed, flaky, unminimized)
   --all              every replayable SIG but the quiet ones (known, fork-reported): the freeze
@@ -20,14 +24,19 @@ the bundle is then done (bundle.py).  Only SIGs whose replay passes are marked.
 Host jobs (og2-host, from og2-wt, which holds the overlay and the committed regress files):
   replay     every fixture under holt/ and rescue/tests/fixtures/og2/ (one og2-replay process
              each), holt's and rescue's og2_regress tests (--test og2_regress, and --lib
-             og2_regress: the modules'); KEEP/replay.jsonl, one row a check ({sig, kind, name,
+             og2_regress: the modules'), and in the fuzz build the inputs staged in
+             og2-wt/og2-work/replay/SIG/ (kind fuzz: the fuzz_only SIGs a sweep left to it, and the
+             fixed ones); KEEP/replay.jsonl, one row a check ({sig, kind, name,
              result}).  The job PASSes when everything ran; results are not findings: `og2
              collect` folds them (a fixed SIG failing is regressed).
   minimize   params {"sigs": [...]}: each SIG's input from og2-wt/og2-work/minimize/SIG/ (staged by
              dispatch), `fuzz/og2-fuzz tmin TARGET INPUT CAP` (cargo fuzz tmin on nightly, 20 min
              cap, §5.3), then the smaller input replayed 3 times: 3/3 with the same SIG
              minimized, fewer flaky; a tmin that fails or loses the SIG: the raw input replayed,
-             3/3 unminimized (the fixer starts from the raw case), fewer flaky.
+             3/3 unminimized (the fixer starts from the raw case), fewer flaky.  Replayed in the
+             fuzz build, where the finding was made: the stable one has no ASan, no OOM or time
+             limit, and an older standard library with other panic messages, so another SIG or none.
+             What stable makes of it is only noted (`stable`: pass or fail; null: not run).
              KEEP/minimized.jsonl and KEEP/artifacts/min/SIG.bin.
 """
 
@@ -49,6 +58,7 @@ OPEN = ("open", "regressed", "flaky", "unminimized")
 TMIN_CAP_S = 1200            # §5.3: cargo fuzz tmin, 20 min
 REPLAYS = 3                  # §5.3: every minimized case is replayed 3 times
 WORK_DIR = "og2-work"        # in og2-wt: what the controller staged for its host jobs
+ROOM_S = 300                 # kept of the job's time after a tmin, for its replays (a timeout's: 30 s each)
 MIN_ATTEMPTS = 2             # a SIG queued this many windows with no result: unminimized
 
 
@@ -109,8 +119,11 @@ def replay(recs, tree, root=None, runner=None, binp=None):
     runner = runner or LC.Runner()
     out = {}
     plans = {r["sig"]: recipe(r, root) for r in recs}
-    if binp is None and any(plans.values()):
+    fuzz = {r["sig"] for r in recs if plans[r["sig"]] and RG.fuzz_only(r, root)}
+    if binp is None and any(p for s, p in plans.items() if s not in fuzz):
         binp, _ = LC.replay_bin(tree, runner)
+    from . import fuzz as FZ
+    ftree = LC.copy_of(tree, runner) if fuzz and not FZ.lacks(tree) else tree     # one copy, so one build
     for s, p in plans.items():
         if not p:                                  # OG2-6: S3 [bb] fork SIGs (before props: bb.*)
             from . import guestrt
@@ -153,7 +166,13 @@ def replay(recs, tree, root=None, runner=None, binp=None):
         if not (path and os.path.isfile(path)):
             out[s] = {"result": "error", "why": f"no fixture {p.get('fixture')} in {tree} and no input"}
             continue
-        r1, o1 = LC.run_input(binp, p["target"], path, runner)
+        if s in fuzz:
+            r1, o1 = RG.in_fuzz_build(ftree, p["target"], path, runner)
+            if r1 == "skip":
+                out[s] = {"result": "skip", "needs": "fuzz", "why": o1}
+                continue
+        else:
+            r1, o1 = LC.run_input(binp, p["target"], path, runner)
         r2, o2 = (None, "")
         if p.get("test"):
             r2, o2 = LC.cargo_test(tree, p["crate"], p["test"]["where"], p["test"]["name"], runner)
@@ -209,9 +228,9 @@ def sweep(file, tree=None, root=None, runner=None, commit=None, bundle=None, bin
     if bundle:
         BU.mark_done(bundle, commit, closed, root)
     from . import faultcase                        # OG2-7: VM SIGs close when their VM replay passes
-    faultcase.mark_pending([s for s, r in results.items() if r.get("vm") and r["result"] == "skip"], commit,
-                           bundle, root)
-    return {"file": file, "commit": commit, "bundle": bundle, "closed": closed,
+    pending = sorted(s for s, r in results.items() if (r.get("vm") or r.get("needs")) and r["result"] == "skip")
+    faultcase.mark_pending(pending, commit, bundle, root)
+    return {"file": file, "commit": commit, "bundle": bundle, "closed": closed, "pending": pending,
             "still_open": sorted(s for s in results if s not in closed and results[s]["result"] != "skip"),
             "results": {s: r["result"] for s, r in results.items()}}
 
@@ -236,6 +255,8 @@ def fixed_seen(run, tree=None, root=None, runner=None, binp=None):
     for s, r in res.items():
         if r["result"] in ("pass", "fail"):
             out[s] = D.resolve_fixed(s, r["result"] == "fail", root)
+        elif r.get("needs"):                       # seen again, and nothing here can say it is gone: open
+            out[s] = D.resolve_fixed(s, True, root)
     return out
 
 
@@ -291,12 +312,33 @@ def stage(wt, root=None):
         d = os.path.join(base, s)
         os.makedirs(d, exist_ok=True)
         shutil.copyfile(inp, os.path.join(d, "input.bin"))
-        write_json(os.path.join(d, "meta.json"), {"sig": s, "crate": crate, "target": target,
-                                                  "kind": rec.get("kind")})
+        write_json(os.path.join(d, "meta.json"), {"sig": s, "crate": crate, "target": target, "kind": rec.get("kind"),
+                                                  "class": (rec.get("fields") or {}).get("class")})
         staged.append(s)
+    stage_fuzz(wt, recs, root)
     from . import faultcase                        # OG2-7: RMvm's VM cases (the freeze's: all of them)
     faultcase.stage_vm(wt, root)
     return staged
+
+
+def stage_fuzz(wt, recs, root=None):
+    """The inputs the window's replay job runs in the fuzz build, into og2-wt/og2-work/replay/SIG/: the fuzz_only
+    SIGs that wait for it (a sweep's) or are fixed; [SIGs]."""
+    base = os.path.join(wt, WORK_DIR, "replay")
+    shutil.rmtree(base, ignore_errors=True)
+    out = []
+    for s, rec in sorted(recs.items()):
+        if rec["status"] != "fixed" and not (rec["status"] in OPEN and os.path.exists(
+                os.path.join(findings.sig_dir(s, root), "vm-pending.json"))):
+            continue
+        p = None if rec.get("plant") else recipe(rec, root)
+        inp = RG.input_of(s, root) if p and RG.fuzz_only(rec, root) else None
+        if inp:
+            os.makedirs(os.path.join(base, s), exist_ok=True)
+            shutil.copyfile(inp, os.path.join(base, s, "input.bin"))
+            write_json(os.path.join(base, s, "meta.json"), {"sig": s, "crate": p["crate"], "target": p["target"]})
+            out.append(s)
+    return out
 
 
 class WorkHook:
@@ -414,6 +456,8 @@ def host_replay(tree, keep, runner=None, base=None, binp=None):
     runner = runner or LC.Runner()
     base = base or os.path.join(host_root(), "warm", "replay-stable")
     rows = []
+    work = os.path.join(tree, WORK_DIR, "replay")
+    fuzz = sorted(os.listdir(work)) if os.path.isdir(work) else []
     fixtures = []
     for crate in ("holt", "rescue"):
         fd = os.path.join(tree, crate, "tests", "fixtures", "og2")
@@ -421,7 +465,7 @@ def host_replay(tree, keep, runner=None, base=None, binp=None):
             for t in sorted(os.listdir(fd)):
                 td = os.path.join(fd, t)
                 for f in sorted(os.listdir(td)) if os.path.isdir(td) else ():
-                    if f.endswith(".bin"):
+                    if f.endswith(".bin") and f[:-4] not in fuzz:       # (those below: stable would say nothing)
                         fixtures.append((crate, t, os.path.join(td, f)))
     if fixtures and binp is None:
         binp = os.environ.get("OG2_REPLAY_BIN") or LC.replay_bin(tree, runner, base)[0]
@@ -444,7 +488,18 @@ def host_replay(tree, keep, runner=None, base=None, binp=None):
     from . import layouts                          # OG2-9: S5's tier-0 cases (testvm/og2/cases)
     rows += layouts.host_replay_rows(tree, runner, base)
     append_jsonl(os.path.join(keep, "replay.jsonl"), rows)
+    from . import fuzz as FZ
+    for s in fuzz:
+        meta = read_json(os.path.join(work, s, "meta.json")) or {}
+        r, o = FZ.run_input(tree, meta.get("target"), os.path.join(work, s, "input.bin"), runner, _fuzz(tree))
+        rows.append({"sig": s, "kind": "fuzz", "crate": meta.get("crate"), "name": f"{meta.get('target')}/{s}",
+                     "result": r, **({"tail": LC.tail(o, 20)} if r == "error" else {})})
+        append_jsonl(os.path.join(keep, "replay.jsonl"), rows[-1:])       # each at once: one may take minutes
     return rows
+
+
+def _fuzz(tree):
+    return os.environ.get("OG2_FUZZ") or os.path.join(tree, "testvm", "og2", "fuzz", "og2-fuzz")
 
 
 def _has_lib_tests(src):
@@ -460,18 +515,24 @@ def _has_lib_tests(src):
     return False
 
 
-def _sig_of_output(out):
+def _shows(out, sig, cls):
+    """True when OUT is SIG's crash, in the build that found it.  A timeout's or an OOM's stack is wherever the limit
+    struck, another one each time: there the class is enough."""
     p = SIG.parse(out)
-    return SIG.make(*p) if p else None
+    if not p:
+        return False
+    return SIG.make(*p) == sig.split(".")[0] or (cls in ("timeout", "oom") and p[1].get("class") == cls)
 
 
 def host_minimize(tree, keep, ram, sigs, wall_s, runner=None, base=None, binp=None, fuzz=None, clock=time.time):
-    """The minimize job's body: [rows] (also KEEP/minimized.jsonl, KEEP/artifacts/min/SIG.bin)."""
+    """The minimize job's body: [rows] (also KEEP/minimized.jsonl, KEEP/artifacts/min/SIG.bin).  Raises Og2Error
+    after them when the fuzz build did not run: those SIGs have no row and are queued again."""
+    from . import fuzz as FZ                            # the fuzz jobs' nightly, warm dir, vendored crates
     runner = runner or LC.Runner()
     base = base or os.path.join(host_root(), "warm", "replay-stable")
-    fuzz = fuzz or os.environ.get("OG2_FUZZ") or os.path.join(tree, "testvm", "og2", "fuzz", "og2-fuzz")
+    fuzz = fuzz or _fuzz(tree)
     end = clock() + wall_s - 120
-    rows = []
+    rows, errs = [], []
     for s in sigs:
         left = end - clock()
         if left < 120:
@@ -482,40 +543,56 @@ def host_minimize(tree, keep, ram, sigs, wall_s, runner=None, base=None, binp=No
         if not (meta.get("target") and os.path.isfile(src)):
             rows.append({"sig": s, "verdict": "unminimized", "replays": 0, "why": "not staged", "min": None})
             continue
-        if binp is None:
-            binp = os.environ.get("OG2_REPLAY_BIN") or LC.replay_bin(tree, runner, base)[0]
         work = os.path.join(ram, "min", s)
         os.makedirs(work, exist_ok=True)
         inp = os.path.join(work, "input")
         shutil.copyfile(src, inp)
-        cap = int(min(TMIN_CAP_S, left - 60))
-        from . import fuzz as FZ                        # the fuzz jobs' nightly, warm dir, vendored crates
+        rc, out = runner.cmd([fuzz, "build", meta["target"]], env=FZ.fuzz_env(tree), timeout=FZ.RUN_INPUT_S)
+        if rc:                                          # (first, so tmin's cap is all tmin's)
+            errs.append(f"{s}: og2-fuzz build {meta['target']}: {FZ.problem(out) or f'exit {rc}'}: {LC.tail(out, 6)}")
+            continue
+        cap = int(min(TMIN_CAP_S, max(end - clock() - ROOM_S, 60)))
         rc, out = runner.cmd([fuzz, "tmin", meta["target"], inp, str(cap)], env=FZ.fuzz_env(tree), timeout=cap + 120)
         cand = inp + ".min"
 
         def replays(path):
             k = 0
             for _ in range(REPLAYS):
-                r, o = LC.run_input(binp, meta["target"], path, runner)
-                k += r == "fail" and _sig_of_output(o) == s
+                r, o = FZ.run_input(tree, meta["target"], path, runner, fuzz)
+                if r == "error":
+                    raise Og2Error(f"{s}: {FZ.problem(o) or 'the fuzz build did not run'}: {LC.tail(o, 6)}")
+                k += r == "fail" and _shows(o, s, meta.get("class"))
             return k
-        k = replays(cand) if rc == 0 and os.path.isfile(cand) else 0
+        try:
+            k = replays(cand) if os.path.isfile(cand) else 0       # (a tmin its cap ended has one too)
+            kr = REPLAYS if k == REPLAYS else replays(inp)
+        except Og2Error as e:
+            errs.append(str(e))
+            continue
         row = {"sig": s, "target": meta["target"], "raw_bytes": os.path.getsize(src), "tmin_exit": rc}
         if k == REPLAYS:
             row.update(verdict="minimized", replays=k, bytes=os.path.getsize(cand))
             keepf = cand
         else:
-            kr = replays(inp)
-            row.update(verdict="unminimized" if kr == REPLAYS and k == 0 else "flaky",
+            row.update(verdict="unminimized" if kr == REPLAYS else "flaky",
                        replays=max(k, kr), bytes=os.path.getsize(src),
                        why=f"tmin exit {rc}" if rc else f"the smaller input failed {k}/{REPLAYS} with the SIG")
-            keepf = cand if k else inp
+            keepf = cand if k > kr else inp
         dst = os.path.join(keep, "artifacts", "min", f"{s}.bin")
         os.makedirs(os.path.dirname(dst), exist_ok=True)
         shutil.copyfile(keepf, dst)
         row["min"] = f"artifacts/min/{s}.bin"
+        row["stable"] = None
+        if not FZ.detected(meta.get("kind"), meta.get("class")):     # (an OOM's input: never where nothing limits it)
+            try:
+                binp = binp or os.environ.get("OG2_REPLAY_BIN") or LC.replay_bin(tree, runner, base)[0]
+                row["stable"] = LC.run_input(binp, meta["target"], keepf, runner)[0]
+            except Og2Error as e:
+                errs.append(str(e))
         rows.append(row)
     append_jsonl(os.path.join(keep, "minimized.jsonl"), rows)
+    if errs:
+        raise Og2Error("; ".join(errs))
     return rows
 
 

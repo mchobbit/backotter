@@ -383,6 +383,13 @@ def of(raw):
     return raw, fields, s
 
 
+def same_crash(a, b):
+    """True when two crashes' fields show one bug whatever build each ran in: their class and own frames.  Not
+    their message: the standard library words a panic differently from one Rust to the next, so two builds' SIGs
+    of one bug may differ.  Only a crash replayed in the build that found it is compared by SIG."""
+    return a.get("class") == b.get("class") and list(a.get("frames") or ())[:3] == list(b.get("frames") or ())[:3]
+
+
 def raw_sig(raw):
     return of(raw)[2]
 

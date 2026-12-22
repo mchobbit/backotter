@@ -394,12 +394,19 @@ impl FakeRunner {
     }
 }
 
+/// A command as `FakeRunner`'s answers name it: a descriptor of ours
+/// (`crate::lukscopy`'s private copy) is /proc/PID/fd/N.
+fn fake_key(prog: &str, args: &[&str]) -> String {
+    let ours = format!("/proc/{}/fd/", std::process::id());
+    std::iter::once(prog)
+        .chain(args.iter().map(|a| if a.starts_with(&ours) { "/proc/PID/fd/N" } else { *a }))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl Runner for FakeRunner {
     fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
-        let key = std::iter::once(prog)
-            .chain(args.iter().copied())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let key = fake_key(prog, args);
         self.calls.borrow_mut().push(key.clone());
         if !self.installed(prog) {
             return None;
@@ -408,10 +415,7 @@ impl Runner for FakeRunner {
     }
 
     fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
-        let key = std::iter::once(prog)
-            .chain(args.iter().copied())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let key = fake_key(prog, args);
         match self.run(prog, args) {
             Some(o) => Some((o, 0)),
             None => self.exits.get(&key).map(|&c| (String::new(), c)),

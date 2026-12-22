@@ -3302,6 +3302,7 @@ pub fn build_with(
         }
     }
     warn_unmounted(sys, &[&disks, &md, &dm], &sources, &fstab_resolved);
+    crate::lukscopy::warn_bad_copies(sys, &[&disks, &md, &dm]);
     warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers);
     let crypttab: Value = match sys.read("/etc/crypttab") {
         Some(t) => Value::Arr(
@@ -3316,8 +3317,8 @@ pub fn build_with(
         None => Value::Null,
     };
     // Key files that open a LUKS container crypttab gives no key
-    // (Calamares's /crypto_keyfile.bin beside a `none`), each tried
-    // read-only and recorded with its key slot (crate::lukskeys).
+    // (Calamares's /crypto_keyfile.bin beside a `none`), each tried on a
+    // copy of the header and recorded with its key slot (crate::lukskeys).
     {
         let hook = crate::keyboard::encrypt_hook_key(sys)
             .filter(|k| k.get("present").and_then(Value::as_bool) == Some(true))

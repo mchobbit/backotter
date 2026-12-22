@@ -1589,8 +1589,11 @@ The dump must have `json_error` for the damaged container, else the run is
 HARNESS: any cryptsetup command that reads the header as root repairs a
 damaged first copy from the second (run lu1a, 2026-12-22: ht1.sh's own
 `cryptsetup status`, between the prep and the dump), so the damage may be gone
-before the dump reads it.  The dump's luksHeaderBackup repairs it too, once
-the dump has read it; logs/source-luks-unread.txt says so.  After the dump the header is put back as it was, since the backup
+before the dump reads it.  The dump itself must not write to the source: its
+own cryptsetup calls run on a private copy of the header (holt/src/lukscopy.rs),
+so logs/source-luks-unread.txt says "copy 1 still damaged" after it (up to run
+lu2a, 2026-12-22, "was repaired": the dump's luksHeaderBackup had done it).
+After the dump the header is put back as it was, since the backup
 opens the container offline, and the source is dumped again:
 dumps/src-read.json is what judge.py holds the restored system to, the data
 offset, sector size, UUID and label included.  B's new container gets the

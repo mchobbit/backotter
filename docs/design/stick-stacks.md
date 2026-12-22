@@ -482,7 +482,8 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   read-only `_tmeta`: LVM's health columns are blank offline.
 - LUKS2 with integrity (dm-integrity) is refused (`luks_unhandled`), and
   so is one whose online re-encryption was interrupted: opening it repairs
-  it first, which writes.
+  it first, which writes.  Every LUKS volume there is looked at before a
+  key is asked for.
 - Only ext2/3/4, XFS, btrfs and vfat are mounted from fstab; any other
   type (bcachefs, f2fs, ...) is `fs_unhandled`, or listed with
   `--allow-uncovered`.

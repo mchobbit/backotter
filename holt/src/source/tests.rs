@@ -2701,6 +2701,41 @@ fn an_interrupted_luks2_reencryption_is_refused_before_any_key_is_asked_for() {
 }
 
 #[test]
+fn every_luks_volume_is_looked_at_before_a_key_is_asked_for() {
+    // A healthy one first, the interrupted one second, and no key.
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda2", "part", "ext4").uuid("B1"))
+        .kid(
+            n("/dev/vda3", "part", "crypto_LUKS")
+                .uuid(L1)
+                .set("fsver", "2"),
+        )
+        .kid(
+            n("/dev/vda4", "part", "crypto_LUKS")
+                .uuid("L-4")
+                .set("fsver", "2"),
+        )]);
+    for keys in [&[][..], &[("any", "/run/k")]] {
+        let f = luks_lvm()
+            .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+            .text(
+                &["cryptsetup", "luksDump", "--dump-json-metadata", "/dev/vda4"],
+                r#"{"keyslots":{"0":{"type":"luks2"}},"tokens":{},"segments":{"0":{"type":"crypt"},"1":{"type":"crypt","flags":["in-reencryption"]}},"config":{"requirements":{"mandatory":["online-reencrypt-v2"]}}}"#,
+            );
+        let (c, v) = open(&f, &opts(&["vda"], keys));
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "luks_unhandled"), "{text}");
+        // The installed system may know the disk by another name.
+        assert!(
+            text.contains("--resume-only /dev/disk/by-uuid/L-4)"),
+            "{text}"
+        );
+        assert!(!f.called("cryptsetup open"));
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+#[test]
 fn a_btrfs_default_subvolume_not_read_stops_the_run_where_it_decides_the_root() {
     let top = format!("{WORK}/top-FS1");
     let fstab = "UUID=FS1 / btrfs defaults 0 0\nUUID=BOOT /boot ext4 defaults 0 2\n";

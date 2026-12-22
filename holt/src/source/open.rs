@@ -945,7 +945,8 @@ impl<'a> Opener<'a> {
     // LUKS -----------------------------------------------------------------
 
     /// D5: a volume with no keyslot a passphrase or key file opens.
-    fn d5(&mut self, dev: &str, fsver: &str) -> R<()> {
+    /// INSTALLED: a name DEV has on the installed system too.
+    fn d5(&mut self, dev: &str, fsver: &str, installed: &str) -> R<()> {
         let json = if fsver == "1" {
             None
         } else {
@@ -972,7 +973,7 @@ impl<'a> Opener<'a> {
                     "luks_unhandled",
                     dev,
                     format!(
-                        "a re-encryption of {dev} was interrupted while it ran, and opening it would write to the disk to repair it, so no passphrase opens it read-only: not opened; start the installed system, finish the re-encryption there (cryptsetup reencrypt --resume-only {dev}), and try again"
+                        "a re-encryption of {dev} was interrupted while it ran, and opening it would write to the disk to repair it, so no passphrase opens it read-only: not opened; start the installed system, finish the re-encryption there (cryptsetup reencrypt --resume-only {installed}), and try again"
                     ),
                 );
             }
@@ -1114,6 +1115,9 @@ impl<'a> Opener<'a> {
             .filter(|d| !self.done.contains(&d.name))
             .cloned()
             .collect();
+        // All of them looked at before a key is asked for: what no key
+        // helps with is said first.
+        let mut found = Vec::new();
         for d in cands {
             let uuid = if d.uuid.is_empty() {
                 self.must("luks_unreadable", &["cryptsetup", "luksUUID", &d.name])?
@@ -1122,7 +1126,10 @@ impl<'a> Opener<'a> {
             } else {
                 d.uuid.clone()
             };
-            self.d5(&d.name, &d.fsver)?;
+            self.d5(&d.name, &d.fsver, &format!("/dev/disk/by-uuid/{uuid}"))?;
+            found.push((d, uuid));
+        }
+        for (d, uuid) in found {
             let name = self
                 .names_luks
                 .get(&norm_uuid(&uuid))
@@ -1982,7 +1989,7 @@ impl<'a> Opener<'a> {
             if !self.h.lexists(&dev) {
                 return refuse_dev("keystore_missing", &ds, format!("{ds} has no device {dev}"));
             }
-            self.d5(&dev, "")?;
+            self.d5(&dev, "", &dev)?;
             let name = format!("keystore-{pool}");
             let key = self.luks_open(&dev, &name, &[ds.clone(), name.clone()])?;
             let dir = format!("/run/keystore/{pool}");

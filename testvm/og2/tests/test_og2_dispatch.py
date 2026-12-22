@@ -4,12 +4,13 @@
 import json
 import os
 import shutil
+import subprocess
 import time
 import unittest
 from unittest import mock
 
 import og2test
-from og2lib import Og2Error, budgets as B, dispatch as DP, jobs as J, lanes as L, parse_utc, read_json, rm as RM
+from og2lib import Og2Error, budgets as B, dispatch as DP, jobs as J, lanes as L, parse_utc, read_json, rm as RM, write_json
 from og2lib import remote as R
 
 START = parse_utc("2026-12-15T14:00:00Z")
@@ -468,13 +469,149 @@ class Lock(og2test.Og2Case):
         b.acquire("r2", 1)
         b.release()
 
-    def test_after_net(self):
+
+class AfterNet(og2test.Og2Case):
+    """--after-net tells a net that started from no net at all and from one that ended without a host job
+    (smoke 0: both t2 runs refused in t2's preflight, and the grind said they had their first host jobs)."""
+
+    def lock(self, fam, pid, run):
+        self.write(f".lock-{fam}.json", {"pid": pid, "run": run}, base=os.path.join(self.mac, "runs"))
+
+    def cells(self, run):
+        self.write(f"runs/{run}/cells-cage.json", "{}", base=self.mac)
+
+    def after(self, c, alive, wait=1200, sleep=None, seen=None):
+        return DP.after_net(self.mac, wait, clock=c, sleep=sleep or c.sleep, alive=alive, seen=seen)
+
+    def test_none_is_live_goes_on_at_once(self):
         c = Clock(START)
-        self.write(".lock-gate.json", {"pid": 1, "run": "t2g"}, base=os.path.join(self.mac, "runs"))
-        self.assertFalse(DP.after_net(self.mac, 1200, clock=c, sleep=c.sleep, alive=lambda p: True))
+        rec = self.after(c, lambda p: True)
+        self.assertEqual((rec["state"], rec["runs"], c()), ("none", [], START))
+        line = DP.net_line(rec)
+        self.assertIn("no t2 run is live", line)
+        self.assertNotIn("first host job", line)
+
+    def test_started(self):
+        c = Clock(START)
+        self.lock("gate", 1, "t2g")
+
+        def sleep(s):
+            c.sleep(s)
+            if c() >= START + 90:
+                self.cells("t2g")
+        rec = self.after(c, lambda p: True, sleep=sleep)
+        self.assertEqual((rec["state"], rec["waited_s"], c()), ("started", 90, START + 90))
+        self.assertEqual(rec["runs"], [{"family": "gate", "run": "t2g", "pid": 1, "state": "started"}])
+        self.assertIn("first host job: gate t2g", DP.net_line(rec))
+
+    def test_waited_out(self):
+        c = Clock(START)
+        self.lock("gate", 1, "t2g")
+        rec = self.after(c, lambda p: True)
         self.assertGreaterEqual(c(), START + 1200)
-        self.write("runs/t2g/cells-cage.json", "{}", base=self.mac)
-        self.assertTrue(DP.after_net(self.mac, 1200, clock=c, sleep=c.sleep, alive=lambda p: True))
+        self.assertEqual(rec["state"], "waited-out")
+        self.assertIn("waited it out", DP.net_line(rec))
+        self.assertIn("no host job yet: gate t2g", DP.net_line(rec))
+
+    def test_ended_without_a_host_job(self):
+        """Refused in t2's preflight: the lock named no run yet, and the process went."""
+        c = Clock(START)
+        self.lock("gate", 1, "pending")
+        self.lock("holt", 2, "pending")
+        rec = self.after(c, lambda p: c() < START + 60)
+        self.assertEqual((rec["state"], c()), ("ended", START + 60))
+        self.assertEqual({(r["family"], r["run"], r["state"]) for r in rec["runs"]},
+                         {("gate", None, "ended"), ("holt", None, "ended")})
+        line = DP.net_line(rec)
+        self.assertIn("ended without a host job: gate (pid 1), holt (pid 2)", line)
+        self.assertNotIn("first host job", line)
+
+    def test_part_of_the_net(self):
+        c = Clock(START)
+        self.lock("gate", 1, "t2g")
+        self.lock("holt", 2, "pending")
+        self.cells("t2g")
+        rec = self.after(c, lambda p: p == 1 or c() < START + 60)
+        self.assertEqual(rec["state"], "part")
+        self.assertIn("first host job: gate t2g", DP.net_line(rec))
+        self.assertIn("ended without a host job: holt (pid 2)", DP.net_line(rec))
+
+    def test_a_run_seen_before_the_push_and_gone_after_it(self):
+        """The grind looks as it starts: og2-wt's push takes minutes, a refusal seconds."""
+        c = Clock(START)
+        self.lock("gate", 1, "pending")
+        seen = L.net_runs(self.mac, alive=lambda p: True)
+        rec = self.after(c, lambda p: False, seen=seen)
+        self.assertEqual((rec["state"], c()), ("ended", START))
+
+    def test_dispatch_json_holds_it_and_status_says_it(self):
+        ended = {"state": "ended", "t": "2026-12-22T15:49:00Z", "waited_s": 0,
+                 "runs": [{"family": "gate", "run": None, "pid": 1, "state": "ended"}]}
+        started = dict(ended, state="started", runs=[{"family": "gate", "run": "t2g", "pid": 3, "state": "started"}])
+        none = dict(ended, state="none", runs=[])
+        path = os.path.join(self.root, "runs", "og2-t-c1", "dispatch.json")
+
+        def disp(net):
+            p = DP.Planner(L.Table(), ["cage"], {"S1": 1.0}, "og2-t-c1", 1, START + 86400, START + 7200, classes=["fuzz"])
+            return DP.Dispatcher(p, og2test.FakeRemote(), ["cage"], "og2-t-c1", self.mac, clock=Clock(START),
+                                 say=lambda *a: None, net=net)
+        disp(None)._save()
+        self.assertNotIn("net", read_json(path))                 # no --after-net: as before
+        os.remove(path)
+        disp(ended)._save()
+        self.assertEqual(read_json(path)["net"], ended)
+        rc, out, _ = og2test.run_cli(["status", "og2-t-c1"])
+        self.assertEqual(rc, 0)
+        self.assertIn("ended without a host job: gate (pid 1)", out)
+        # a dispatcher started again in the window: a net that started stays said, one that had not may have since
+        for was, now, want in ((ended, None, ended), (ended, started, started), (started, none, started),
+                               (ended, none, ended)):
+            write_json(path, dict(read_json(path), net=was, window_end=START + 7200))
+            d = disp(now)
+            self.assertTrue(d.resume())
+            d._save()
+            self.assertEqual(read_json(path)["net"], want)
+
+    def dispatch(self, argv, push=lambda *a: {}):
+        """`og2 dispatch` in-process up to its Dispatcher: (stdout, the net it was given)."""
+        got = {}
+
+        class Disp:
+            def __init__(self, *a, net=None, **kw):
+                got["net"] = net
+
+            def run_loop(self):
+                return 0
+        with mock.patch("og2lib.wt.refuse_leaks"), mock.patch("og2lib.wt.push", side_effect=push), \
+                mock.patch("og2lib.wt.make", return_value={"commit": "c", "overlay": None}), \
+                mock.patch("og2lib.rm.stage", return_value=[]), mock.patch("og2lib.dispatch.Dispatcher", Disp), \
+                mock.patch("og2lib.remote.Remote", og2test.FakeRemote):
+            rc, out, err = og2test.run_cli(["dispatch", "1", "--wall", "1h", "--hosts", "cage", "--sources", "S1"] + argv)
+        self.assertEqual(rc, 0, err)
+        return out, got["net"]
+
+    def test_the_cli_names_a_net_refused_while_it_pushed(self):
+        p = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        self.lock("gate", p.pid, "pending")
+
+        def push(*a):
+            p.kill()
+            p.wait()
+            return {}
+        out, net = self.dispatch(["--after-net", "20m"], push)
+        self.assertEqual(net["state"], "ended")
+        self.assertIn(f"ended without a host job: gate (pid {p.pid})", out)
+        self.assertNotIn("first host job", out)
+
+    def test_the_cli_with_no_net(self):
+        out, net = self.dispatch(["--after-net", "20m"])                  # the freeze, S1 by hand
+        self.assertEqual(net["state"], "none")
+        self.assertIn("no t2 run is live", out)
+        out, net = self.dispatch([])
+        self.assertIsNone(net)
+        self.assertNotIn("--after-net", out)
 
 
 if __name__ == "__main__":

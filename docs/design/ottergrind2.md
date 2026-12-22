@@ -904,8 +904,12 @@ live (t2's small class budgets their whole 9 GiB disk and 12.1 GiB pool,
 hosts.json notes). The net starts first: `og2 dispatch --after-net 20m`
 waits until each t2 run has its first host job (or 20 min): a run has one
 when its run dir holds a `cells-HOST.json` (t2 writes them as the hosts'
-jobs start), the nearest signal the tree gives; the smoke checks it against
-the hosts' cmp-run.sh lines. Walls are at
+jobs start; a composite's are its children's), the nearest signal the tree
+gives; the smoke checks it against the hosts' cmp-run.sh lines. What it saw
+goes in the log and in dispatch.json's `net`: `started`, `part`, `ended`
+(every run went without a host job, e.g. refused in t2's preflight), `none`
+(no t2 run live) or `waited-out`, with the runs; so a report can't claim a
+net that never ran (smoke 0, 2026-12-22). Walls are at
 most 60 min; when the net goes live mid-window, dispatch refills only the
 narrow lane, so a t2 reservation waits at most `BACKFILL_MAX` (30 min) plus
 one wall (§2.24), and waiting grind jobs leave by their
@@ -975,11 +979,13 @@ wrapper's).
 ### 8.1 Reused
 
 Unchanged: `farm-claim` (purpose `OtterGrind2 LABEL until HARD_STOP`),
-`t2-detached.py`, `t2-wait.sh` (og2 dispatch goes in with family `og2`),
+`t2-wait.sh` (og2 dispatch goes in with family `og2`),
 `run-after.sh`, `merge-controller-state`, `wfwatch.sh`, the usage guard,
 review and refix, Close, Freeze and Report, the notes dir, stop, pause and
 resume (docs/ottergrind1.md:282-296). Adapted: TERM for family `og2`
-matches `~/backotter-work/og2/.lock-dispatch.json`; the RULES (§8.2).
+matches `~/backotter-work/og2/.lock-dispatch.json`; the RULES (§8.2);
+`t2-detached.py --run PIDFILE FAMILY LOG CMD`, which writes the run's own
+pid to the pidfile (OtterGrind1's `... & echo $!` form still works).
 
 ### 8.2 New or changed
 

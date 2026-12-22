@@ -5,7 +5,9 @@
         fill the grind lanes for a window (og2lib/dispatch.py).  --dry plans the whole window on
         paper, the net live (narrow lanes) and idle (wide), and asks no host; --json for its JSON.
         Live: the lock (OG2_ROOT/.lock-dispatch.json), the leak guard, og2-wt made and pushed
-        (--no-sync: as it is; --worktree: the working tree, not HEAD), --after-net, then the loop
+        (--no-sync: as it is; --worktree: the working tree, not HEAD), --after-net (until the live
+        t2 runs have their first host job; the log and dispatch.json's "net" say whether they had,
+        ended without one, or none was live), then the loop
         until the window ends and its jobs are done; TERM stops it (stop files on every host)
         Budgets (§8.5): --budgets (else the plan's), --sources, then rebalanced from the launch's
         earlier cycles (runs PREFIX-cM, M < CYCLE: new SIGs per item; og2lib/rebal.py), the budgets
@@ -204,6 +206,8 @@ def cmd_dispatch(a):
     lock.acquire(run, a.cycle)
     try:
         RB.record(run, rebal)                 # the next cycle starts from these budgets
+        # the net's runs as the grind starts: one that is refused while og2-wt is pushed is still named
+        net, seen = None, L.net_runs(mac_root()) if a.after_net else ()
         rem = R.Remote()
         staged = []
         if not a.no_sync:
@@ -216,8 +220,8 @@ def cmd_dispatch(a):
                 if rc:
                     raise Og2Error(f"{h}: og2-wt push failed: {err}")
         if a.after_net:
-            ok = DP.after_net(mac_root(), parse_duration(a.after_net))
-            say("og2: the net's runs have their first host jobs" if ok else "og2: --after-net: waited it out")
+            net = DP.after_net(mac_root(), parse_duration(a.after_net), seen=seen)
+            say(DP.net_line(net))
         now = time.time()
         window_s = parse_duration(a.wall)
         cut = parse_utc(a.cutoff) if a.cutoff else now + window_s + B.CUTOFF_MARGIN_S
@@ -232,7 +236,8 @@ def cmd_dispatch(a):
                        work=FZ.chain(FZ.WorkHook(shares),
                                      S6.chain(RM.WorkHook(staged),
                                               S6.WorkHook(WT_DIR() if os.path.isdir(WT_DIR()) else WT.REPO))))
-        return DP.Dispatcher(p, rem, hosts, run, mac_root(), before_start=FZ.before_start(rem, say=say)).run_loop()
+        return DP.Dispatcher(p, rem, hosts, run, mac_root(), before_start=FZ.before_start(rem, say=say),
+                             net=net).run_loop()
     finally:
         lock.release()
 
@@ -257,6 +262,8 @@ def cmd_status(a):
     for j, d in jobs.items():
         by.setdefault(d.get("host"), []).append(j)
     say(f"run {run}: {len(jobs)} job(s) started" + (f", as of {st.get('t')}" if st else ""))
+    if st.get("net"):
+        say(DP.net_line(st["net"]))
     for h, js in sorted(by.items()):
         say(f"  {h}: {len(js)}")
     if a.probe:

@@ -178,18 +178,37 @@ def net_state(hosts, mac_root, probes=None, alive=pid_alive):
     return out
 
 
-def net_started(mac_root, alive=pid_alive):
-    """True when every live t2 run of this controller has handed out its first host job: its run dir
-    holds a cells-HOST.json (run.py writes them as the hosts' jobs start, R1 step 6).  The signal is
-    the nearest the tree gives; OG2-14's smoke checks it against the hosts' cmp-run.sh lines."""
+def _host_job(mac_root, run):
+    """True when t2 run RUN has handed out its first host job: its run dir holds a cells-HOST.json
+    (run.py writes them as the hosts' jobs start, R1 step 6), or, for a composite (t2b-S, t2w-S),
+    one of its children's does (t2g-S, t2h-S, ...).  The signal is the nearest the tree gives;
+    OG2-14's smoke checks it against the hosts' cmp-run.sh lines."""
+    if not run:
+        return False
+    d = "t2?" + glob.escape(run[3:]) if run.startswith(("t2b-", "t2w-")) else glob.escape(run)
+    return bool(glob.glob(os.path.join(glob.escape(mac_root), "runs", d, "cells-*.json")))
+
+
+def net_runs(mac_root, seen=(), alive=pid_alive):
+    """The t2 runs of this controller, one per process: the live ones and those of SEEN (an earlier
+    call's answer): [{family, run, pid, state}].  state: "started" (it has, or had, a host job),
+    "waiting" (live, none yet) or "ended" (gone without one: refused in t2's preflight, nothing due,
+    stopped).  run is None until t2 has named it (its lock says "pending").  A run that ended before
+    any call saw it is in no answer: an empty list says only that none is live."""
+    out = {r["pid"]: dict(r, live=False) for r in seen}
     for lk in live_family_locks(mac_root, alive):
-        run = lk.get("run")
-        if not run:
+        if not lk.get("run"):
             continue
-        rd = os.path.join(mac_root, "runs", run)
-        if not glob.glob(os.path.join(rd, "cells-*.json")):
-            return False
-    return True
+        run = None if lk["run"] == "pending" else lk["run"]
+        r = out.setdefault(lk["pid"], {"family": lk["family"], "run": None, "pid": lk["pid"]})
+        r["live"] = True
+        r["run"] = run or r["run"]
+        if len(lk["family"]) < len(r["family"]):          # holt, not its .lock-holt-bin-ID
+            r["family"] = lk["family"]
+    for r in out.values():
+        live = r.pop("live")
+        r["state"] = "started" if _host_job(mac_root, r["run"]) else "waiting" if live else "ended"
+    return [out[p] for p in sorted(out)]
 
 
 # --- placement ----------------------------------------------------------------------------

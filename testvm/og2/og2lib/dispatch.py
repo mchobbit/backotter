@@ -19,6 +19,7 @@ non-round tool path; og2-host checks the tools' sha256 and the job dir again on 
 A start whose ssh times out or drops is never simply re-queued: _landed() asks the host first.
 A dispatcher started again on a run whose window is still open (it was killed) goes on from the
 run's dispatch.json: its shares, its jobs, what was refunded (resume()).
+dispatch.json's "net" is what --after-net saw (after_net()): a net that never ran is not taken for one.
 """
 
 import base64
@@ -36,6 +37,7 @@ STOP_WAIT_S = 600
 HOST_ROOT_REMOTE = "/bkoscratch/og2"
 HOST_OG2 = "og2-wt/testvm/og2/og2-host"
 FIRST = ("RM", "RMvm")
+NET_RAN = ("started", "part")          # after_net's states in which a t2 run had a host job
 
 
 class Planner:
@@ -200,9 +202,10 @@ def start_line(job):
 
 class Dispatcher:
     def __init__(self, planner, remote, hosts, run, mac_root, root=None, poll=POLL_S, clock=time.time,
-                 sleep=time.sleep, say=print, alive=None, before_start=None):
+                 sleep=time.sleep, say=print, alive=None, before_start=None, net=None):
         self.p, self.remote, self.hosts, self.run = planner, remote, list(hosts), run
         self.before_start = before_start   # (job) before its start line: fuzz.before_start's corpus refresh
+        self.net = net             # after_net's answer (dispatch.json "net"); None: no --after-net
         self.mac_root, self.root = mac_root, root or og2_root()
         self.poll, self.clock, self.sleep, self.say = poll, clock, sleep, say
         self.alive = alive
@@ -281,6 +284,7 @@ class Dispatcher:
         write_json(self.state_path, {"run": self.run, "hosts": self.hosts, "t": utc_now(),
                                      "left": self.p.left, "used": self.p.used, "refunded": self.refunded,
                                      "window_end": self.p.window_end, "n": self.p.n,
+                                     **({"net": self.net} if self.net else {}),
                                      "jobs": {k: {x: v.get(x) for x in ("host", "item", "cls", "target", "wall_s",
                                                                         "reserve", "slots", "vm", "end_by", "created")}
                                               for k, v in self.started.items()}})
@@ -300,6 +304,9 @@ class Dispatcher:
         self.p.window_end = min(self.p.window_end, st["window_end"])
         self.started = {k: dict(v, job=k, run=self.run) for k, v in (st.get("jobs") or {}).items()}
         self.refunded = dict(st.get("refunded") or {})
+        was = st.get("net")          # the window's net: one that started stays said, though it has ended since
+        if was and not (self.net and was["state"] not in NET_RAN and self.net["state"] in NET_RAN):
+            self.net = was
         self.say(f"og2: {self.run} goes on from its dispatch.json: {len(self.started)} job(s) started, "
                  f"{sum(self.p.left.values()):.2f} slot-hours left")
         return True
@@ -386,13 +393,36 @@ def _within(u, lane):
     return u[0] <= lane[0] and u[1] <= lane[1] + L.EPS and u[2] <= lane[2] + L.EPS
 
 
-def after_net(mac_root, wait_s, clock=time.time, sleep=time.sleep, poll=30, alive=None):
-    """--after-net: until every live t2 run has its first host job, or WAIT_S; True when they had."""
-    end = clock() + wait_s
+def after_net(mac_root, wait_s, clock=time.time, sleep=time.sleep, poll=30, alive=None, seen=()):
+    """--after-net: wait until no live t2 run is without its first host job, or WAIT_S.  What the net was
+    then, for dispatch.json's "net": {state, t, waited_s, runs} (runs: lanes.net_runs, from SEEN on):
+      started     every run seen has had its first host job
+      part        some have; the others ended without one
+      ended       runs were seen, all ended without a host job (refused, nothing due): no net ran
+      none        no t2 run was live: no net (none was wanted, or it ended before og2 looked)
+      waited-out  WAIT_S passed with a run still waiting for its first host job"""
+    t0 = clock()
     kw = {"alive": alive} if alive else {}
     while True:
-        if L.net_started(mac_root, **kw):
-            return True
-        if clock() >= end:
-            return False
-        sleep(min(poll, max(0.0, end - clock())))
+        seen = L.net_runs(mac_root, seen or (), **kw)
+        states = {r["state"] for r in seen}
+        left = t0 + wait_s - clock()
+        if "waiting" not in states or left <= 0:
+            break
+        sleep(min(poll, left))
+    state = ("waited-out" if "waiting" in states else "none" if not states else
+             states.pop() if len(states) == 1 else "part")
+    return {"state": state, "t": utc_now(), "waited_s": int(clock() - t0), "runs": seen}
+
+
+def net_line(net):
+    """What the log and `og2 status` say of after_net's answer NET."""
+    if not net["runs"]:
+        return "og2: --after-net: no t2 run is live: the grind goes on with no net beside it"
+    by = {}
+    for r in net["runs"]:
+        by.setdefault(r["state"], []).append(f"{r['family']} {r['run']}" if r["run"] else f"{r['family']} (pid {r['pid']})")
+    said = [f"{what}: {', '.join(by[st])}" for st, what in (
+        ("started", "first host job"), ("waiting", "no host job yet"),
+        ("ended", "ended without a host job")) if st in by]
+    return "og2: --after-net: the net's runs: " + ("waited it out; " if net["state"] == "waited-out" else "") + "; ".join(said)

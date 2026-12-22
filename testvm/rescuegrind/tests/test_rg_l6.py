@@ -183,6 +183,7 @@ class Judge(test_rg.Base):
         os.makedirs(work)
         return rg.judge_boot(log, 0, plat, restic, self.stock(), work), log
 
+    @unittest.skipUnless(test_rg.LINUX, "rm --one-file-system: GNU rm only (rg's builds run on the Linux hosts)")
     def test_all_pass_and_the_repos_come_through(self):
         for plat, restic in (("linux", True), ("haiku", False)):
             res, log = self.judge(plat, restic)
@@ -213,6 +214,7 @@ class Judge(test_rg.Base):
         self.assertEqual(res["stock-restic"][0], "HARNESS")
         self.assertIn("not stock restic", res["stock-restic"][1])
 
+    @unittest.skipUnless(test_rg.LINUX, "rm --one-file-system: GNU rm only (rg's builds run on the Linux hosts)")
     def test_a_cut_dump_is_a_harness_problem(self):
         log = typed_log(self.t, "linux")
         cut = log[:log.index(b"BKO-L6X ") + 40] + b"\n"
@@ -424,6 +426,7 @@ class Run(SetBase):
         with open(os.path.join(plan["out"], "result.json")) as f:
             return rc, json.load(f), "\n".join(said)
 
+    @unittest.skipUnless(test_rg.LINUX, "rm --one-file-system: GNU rm only (rg's builds run on the Linux hosts)")
     def test_pass_then_a_planted_swap_fails_manifest_bins(self):
         w = self.init()
         self.make_set(os.path.join(w.images, "haiku"), bins=self.recorded())

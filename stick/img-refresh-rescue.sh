@@ -21,6 +21,13 @@
 # written: there, against RESCUE_BUILD/SHA256SUMS when that has its line, and
 # its header test passed (build-holt.sh's PLATFORM/bko-rescue.abi.txt beside
 # it says "abi: ok" and no "abi: FAIL"; build-holt.sh exits 3 otherwise).
+# And the build's own record, PLATFORM/bko-rescue.built, must name COMMIT and
+# the binary's sha256: COMMIT is compared with what was built, never taken on
+# trust.  bko-rescue's own tests must have passed at COMMIT too, in the
+# linux or linux-arm64 build there (its record's "tests=ok N") and failed in
+# neither, whichever PLATFORMs are asked for.  So the builds come from
+#   git archive COMMIT rescue holt/src/json.rs holt/src/bip39-english.txt testvm/rescue
+# and one built elsewhere is copied with its .abi.txt and .built.
 # COMMIT goes before the new binary lands and comes back after it: a refresh
 # cut short leaves no COMMIT, and the image round's check (img_round.py's
 # rescue_check: holt-bin/P/COMMIT must be rescue-bin/P/COMMIT or an ancestor
@@ -47,6 +54,8 @@ W=${BKO_WORK:-/home/m/backotter-work}
 I=${BKO_IMG_DIR:-$W/images}
 SRC=${RESCUE_BUILD:-/bkoscratch/rescue-build/bin}
 DST=${RESCUE_BIN:-$W/rescue-bin}
+record() { sed -n "s/^$2=//p" "$1" 2>/dev/null | head -n 1; }   # FILE KEY: a .built's value
+tree="(build-holt.sh HOLT_CRATE=rescue) from: git archive $COMMIT rescue holt/src/json.rs holt/src/bip39-english.txt testvm/rescue"
 same_dir() { local a b; a=$(stat -Lc %d:%i -- "$1" 2>/dev/null) && b=$(stat -Lc %d:%i -- "$2" 2>/dev/null) && [[ $a == "$b" ]]; }
 # is_dir A B: A and B are the same directory, by device and inode when A is there, else by path.
 is_dir() { if [[ -d $1 ]]; then same_dir "$1" "$2"; else [[ $(realpath -m -- "$1") == "$(realpath -m -- "$2")" ]]; fi; }
@@ -63,6 +72,7 @@ if [[ $real == yes && -d $I ]]; then   # (C10: a round's lock, shared and held t
     exec {rl}>>"$I/.round.lock" || die "can't open $I/.round.lock"
     flock -n -s "$rl" || die "image round $(head -n 1 "$I/.round.lock" 2>/dev/null | cut -c1-120) holds this host ($I/.round.lock): wait for it to end, or stop it"
 fi
+declare -A sum=()   # each binary's, as checked
 for p; do
     [[ " $ALL " == *" $p "* ]] || die "PLATFORM: one of $ALL, not '$p'"
     f=$SRC/$p/bko-rescue
@@ -77,11 +87,27 @@ for p; do
     if grep -q '^abi: FAIL' "$a" || ! grep -q '^abi: ok' "$a"; then
         die "$f's header test didn't pass ($a): $(grep -m 1 '^abi: FAIL' "$a" || echo 'no "abi: ok" line')"
     fi
+    b=$f.built
+    [[ -f $b ]] || die "no $b: nothing says which commit $f was built from: build $p again $tree"
+    [[ $(record "$b" commit) != unknown ]] || die "$f was built from an unknown commit ($b): a checkout's tree, or one of a commit too old to have rescue/COMMIT (then take a later COMMIT, a descendant of holt-bin's): build $p again $tree"
+    [[ $(record "$b" commit) == "$COMMIT" ]] || die "$f was built from commit $(record "$b" commit), not $COMMIT ($b): build $p again $tree"
+    sum[$p]=$(sha256sum "$f" | cut -d' ' -f1)
+    [[ $(record "$b" sha256) == "${sum[$p]}" ]] || die "$f isn't the binary its build recorded ($b): build $p again $tree"
     if [[ $real == yes && -d $I ]]; then   # (held to the end of this script: no build starts under the copy)
         exec {lk}>>"$I/.lock-$p" || die "can't open $I/.lock-$p"
         flock -n "$lk" || die "a build of $p is under way ($I/.lock-$p is held)"
     fi
 done
+tested=
+for q in linux linux-arm64; do
+    b=$SRC/$q/bko-rescue.built
+    [[ $(record "$b" commit) == "$COMMIT" ]] || continue
+    case $(record "$b" tests) in
+        "ok "*) tested=$q ;;
+        FAIL) die "bko-rescue's own tests failed at $COMMIT, in the $q build ($b; build-holt.sh's test.log names them)" ;;
+    esac
+done
+[[ -n $tested ]] || die "bko-rescue's own tests have not passed at $COMMIT: no linux or linux-arm64 build in $SRC says so (tests=ok in its bko-rescue.built; now: linux \"$(record "$SRC/linux/bko-rescue.built" tests)\", linux-arm64 \"$(record "$SRC/linux-arm64/bko-rescue.built" tests)\"): build one $tree"
 # The set's SHA256SUMS: held from here to the end (a second refresh waits), gone until rewritten.
 mkdir -p "$DST" && exec {sl}<"$DST" || die "can't open $DST"
 flock -w 300 "$sl" || die "another refresh holds $DST"
@@ -90,6 +116,7 @@ ex=0
 for p; do
     d=$DST/$p
     if mkdir -p "$d" && cp "$SRC/$p/bko-rescue" "$d/.bko-rescue.tmp.$$" && chmod 755 "$d/.bko-rescue.tmp.$$" &&
+       [[ $(sha256sum "$d/.bko-rescue.tmp.$$" | cut -d' ' -f1) == "${sum[$p]}" ]] &&   # (no build landed since the checks)
        echo "$COMMIT" >"$d/.COMMIT.tmp.$$" && rm -f "$d/COMMIT" &&
        mv -f "$d/.bko-rescue.tmp.$$" "$d/bko-rescue" && mv -f "$d/.COMMIT.tmp.$$" "$d/COMMIT"; then
         echo "$p: bko-rescue $(sha256sum "$d/bko-rescue" | cut -c1-12), commit ${COMMIT:0:7}"

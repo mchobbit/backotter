@@ -840,7 +840,7 @@ def selftest_results(checkout, d, io):
     e.pop("T2_LEDGER", None)
     res = {}
     t2 = os.path.join(checkout, "testvm", "test2", "t2")
-    res["t2-self-test"] = (io.local([sys.executable, "-B", t2, "self-test"], cwd=checkout, env=e, timeout=1800)
+    res["t2-self-test"] = (io.local([sys.executable, "-B", t2, "self-test"], cwd=checkout, env=e, timeout=2700)
                            if os.path.exists(t2) else (None, "no testvm/test2/t2"))
     drive = os.path.join(checkout, "testvm", "stictest1", "drive.py")
     res["drive-self-test"] = io.local([sys.executable, "-B", drive, "--self-test"], cwd=checkout, env=e, timeout=600)

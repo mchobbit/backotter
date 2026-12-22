@@ -778,7 +778,13 @@ RT3 found") and into `profile.rs`'s table, before RT4:
   repo-shaped tree: `rescue/` and `holt/src/json.rs`, tarred from the root
   with those two paths.  The binary is `bko-rescue`, and the header test
   runs after the build in the same guest boot.  `--keep` lets one guest build
-  both crates, as it already does for repeated builds.
+  both crates, as it already does for repeated builds.  Since 2026-12-22 each
+  build also writes `bko-rescue.built`: the commit, read from `rescue/COMMIT`
+  (which `git archive` fills in; `unknown` from a checkout), the binary's
+  SHA-256, and what bko-rescue's own tests said.  A Linux build runs those
+  tests (`cargo test`, about two minutes) when the tree also has what they
+  read, `holt/src/bip39-english.txt` and `testvm/rescue`; the guests' builds
+  say `none`.  Exit 3 when they fail.
 - **Linux amd64:** on a farm host, rustup's 1.94.1 (`HOLT_RUST_TOOLCHAIN`),
   `+crt-static`, as bko-holt.  Also once per change with
   `CARGO=/usr/bin/cargo` (Debian 13's 1.85), to hold the floor (*Check*
@@ -858,7 +864,11 @@ boot tests on every image (BIOS and UEFI).
   checked by its header test's `bko-rescue.abi.txt`, with `COMMIT` and
   `SHA256SUMS` written as `img-refresh-holt.sh` writes holt-bin's.
   `RESCUE_BIN` naming another directory is a staging set: no image lock
-  is taken for it.  Eight platforms, linux-arm64 included.
+  is taken for it.  Eight platforms, linux-arm64 included.  Since 2026-12-22
+  it refuses a build whose `bko-rescue.built` is missing or names another
+  commit or binary, and any refresh at a commit where no Linux build
+  (`linux` or `linux-arm64` in `RESCUE_BUILD`) passed bko-rescue's own tests,
+  or one failed them.
 - Every image build takes bko-rescue when the set has the platform, and
   warns when it hasn't (`make-img-bsd.sh`, `build-backotter-layer.sh` with
   the ELF-machine check and `bko-rescue --version` in the chroot, each
@@ -986,14 +996,15 @@ the console is still the old menu, and RT13's launchers stay unbuilt.
   until its rescue-bin has `linux-arm64/bko-rescue`, and none has ever been
   built.  On Bigfoot (the only arm64 build host):
   `HOLT_CRATE=rescue testvm/holttest1d/build-holt.sh linux-arm64` with
-  `~/backotter-work/rescue-src` at the commit of the holt-bin the layer
-  takes, then `stick/img-refresh-rescue.sh COMMIT linux-arm64` with
+  `~/backotter-work/rescue-src` made by step 4's `git archive` below, of the
+  commit of the holt-bin the layer takes (or, if that has no
+  `rescue/COMMIT`, a later one), then `stick/img-refresh-rescue.sh COMMIT linux-arm64` with
   `RESCUE_BIN` naming the rescue-bin beside that `BKO_HOLT_BIN` (the layer
   reads `$(dirname BKO_HOLT_BIN)/rescue-bin`).  That set is Bigfoot's own
   and touches no amd64 builder.  Carrying linux-arm64 in the farm's set
   instead (as holt-bin's `linux-arm64/` would be, the user's promotion) is
-  more: copy the binary and its `bko-rescue.abi.txt` into an amd64 build
-  host's `/bkoscratch/rescue-build/bin/linux-arm64/`, run
+  more: copy the binary, its `bko-rescue.abi.txt` and its
+  `bko-rescue.built` into an amd64 build host's `/bkoscratch/rescue-build/bin/linux-arm64/`, run
   `img-refresh-rescue.sh COMMIT linux-arm64` there (it rewrites that
   rescue-bin's `SHA256SUMS`), then `promote-bins.sh --from THAT --sets
   rescue-bin all`, or the next round refuses the builders' differing sets
@@ -1035,13 +1046,12 @@ first, so the shipped bko-rescue has every bko-holt it needs
     ssh "$H" "backotter-work/stick/img-refresh-holt.sh $C $CODE"
 
     # 4. bko-rescue at C for the seven, then rescue-bin; any failure stops before the refresh
-    git archive "$C" rescue holt/src/json.rs |
+    git archive "$C" rescue holt/src/json.rs holt/src/bip39-english.txt testvm/rescue |
         ssh "$H" 'd=backotter-work/rescue-src && rm -rf "$d" && mkdir -p "$d" && tar -x -C "$d"'
     ssh "$H" bash -s -- "$C" <<'EOS'
     set -euo pipefail
-    C=$1 B=/bkoscratch/rescue-build/bin
+    C=$1
     for p in linux freebsd netbsd openbsd dragonfly illumos haiku; do
-        rm -f "$B/$p/bko-rescue" "$B/$p/bko-rescue.abi.txt"    # no older build can pass for C's
         HOLT_CRATE=rescue ~/backotter-work/testvm/holttest1d/build-holt.sh --reserved "rescue-${C:0:8}" "$p" </dev/null
     done
     ~/backotter-work/stick/img-refresh-rescue.sh "$C" linux freebsd netbsd openbsd dragonfly illumos haiku </dev/null
@@ -1057,11 +1067,12 @@ img-refresh-rescue.sh line, which never ran, and the ssh exited 0.
 build-holt.sh now reads no stdin at all; the redirections stay for any
 other command put there.
 
-The old builds in `/bkoscratch/rescue-build/bin` (2026-11-24, each with an
-"abi: ok" file) are why step 4 clears each platform's before its build:
-img-refresh-rescue.sh checks only that the file is there and passed its
-header test, so a build that failed or hung would otherwise ship the old
-binary under C.  linux-arm64 isn't needed for the round, which builds the
+No older build can pass for C's: build-holt.sh removes a platform's last
+binary, its records and any older target/ before it builds, and img-refresh-rescue.sh takes
+only builds that say they are of C (until 2026-12-22 step 4 cleared each
+platform's itself, and nothing compared the commit).  The archive carries
+`testvm/rescue` and the word list for bko-rescue's own tests, which the
+linux build runs: a failure there stops step 4.  linux-arm64 isn't needed for the round, which builds the
 seven.  `img_round.py plan` then sees the same holt-bin and rescue-bin on
 every builder and plans a full build of every platform.
 

@@ -11,7 +11,8 @@ by itself after farm rebuilds.
    host (Chopin: its cooler is the weakest, and the farm keeps it free of xz), or --host's.
 2. What is published.  Each platform of the set (all seven, or --only's) needs a current image
    on the chosen host that passed C4's rows: a committed ImgTest2 PASS of its test image's
-   SHA-256 in the Mac's ledger whose +img panel passed or wasn't needed, no FAIL since, its
+   SHA-256 in the Mac's ledger whose +img panel (its restore test) passed (not needed is
+   enough for a parent, not for a release: t2 ImgTest2 P release runs it), no FAIL since, its
    provenance naming both images (img_round.py current_images and proven).  And its os_epoch
    within the cadence (D3: 14 days), so that a published image is never older in OS updates
    than the cadence allows; and its provenance must record a bko-rescue with its commit (every
@@ -68,16 +69,24 @@ class Refused(Exception):
     pass
 
 
-def publishable(gathered, plat, rows, today):
+def publishable(gathered, plat, rows, today, table=None):
     """{host: (entry or None, why)}: each reached host's current image of PLAT, if publishable."""
-    out = {}
-    for h, im, why in R.current_images(gathered, plat):
+    out, now = {}, list(R.current_images(gathered, plat))
+    for h, im, why in now:
         if why:
             out[h] = (None, why)
             continue
-        ok, pwhy = R.proven(rows, plat, im.get("test_sha256"))
+        ok, pwhy = R.proven(rows, plat, im.get("test_sha256"), release=True)
         if not ok:
-            out[h] = (None, f"not proven (C4): {pwhy}")
+            # --hosts: t2 may else test another image of PLAT, that of a host outside these.  illumos's
+            # panel has oi2610 (17 GiB of RAM disk), which a small host can't run.
+            sha = im.get("test_sha256")
+            on = ",".join([h] + sorted(x for x, i, w in now if x != h and not w and sha and i.get("test_sha256") == sha))
+            big = {r["name"] for r in (table or {}).get("hosts", ()) if r.get("class") == "big"}
+            more = ("" if plat != "illumos" or not big or big & set(on.split(",")) else
+                    f", with one of {', '.join(sorted(big))} added that holds this image too (img-xcopy.sh): "
+                    "oi2610 needs a big host")
+            out[h] = (None, f"not proven (C4): {pwhy}: testvm/test2/t2 ImgTest2 {plat} release --hosts {on} tests it{more}")
             continue
         pv = im["provenance"]
         pb = pv.get("bins") or {}
@@ -107,7 +116,7 @@ def publishable(gathered, plat, rows, today):
 
 def choose(gathered, plats, rows, today, host=None, table=None):
     """(host, {P: entry}, per-platform notes) or raise Refused, naming the platforms."""
-    by = {p: publishable(gathered, p, rows, today) for p in plats}
+    by = {p: publishable(gathered, p, rows, today, table) for p in plats}
     hosts = [h for h in gathered if (gathered[h].get("facts") is not None)]
     if host is not None:
         hosts = [h for h in hosts if h == host]

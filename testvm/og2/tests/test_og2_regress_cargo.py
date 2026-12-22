@@ -13,7 +13,7 @@ and its output becomes a plant finding in a prove store (never findings.jsonl, Â
   make one bundle; one fix (the unescape plant reverted) and the sweep closes the other
   unescape SIGs and leaves parse_crypttab's open; the second fix and sweep close it.
 Copies and cargo's target dirs live in OG2_LOCAL/proof-11a (default ~/backotter-work/og2-local),
-never in the repo.
+never in the repo; a pass removes them (7.7 GB), a failure leaves them to look at.
 """
 
 import os
@@ -23,7 +23,7 @@ import sys
 import unittest
 
 import og2test
-from og2lib import OG2_DIR, bundle as BU, findings as F, local as LC, plants as PL, regress as RG, rm as RM
+from og2lib import OG2_DIR, bundle as BU, file_sha256, findings as F, local as LC, plants as PL, regress as RG, rm as RM
 from og2lib import sig as S
 
 REPO = og2test.REPO
@@ -74,7 +74,18 @@ class Proof11a(og2test.Og2Case):
         self.sh("sh", APPLY, "--from", REPO, cc)
         return pc, cc
 
+    def repo_regress(self):
+        """{path: sha256} of what `og2 regress` writes in a tree, in the checkout (real findings' tests)."""
+        out = {}
+        for c in ("holt", "rescue"):
+            t = os.path.join(REPO, c, "tests")
+            ps = [os.path.join(t, "og2_regress.rs")]
+            ps += [os.path.join(d, n) for d, _, ns in os.walk(os.path.join(t, "fixtures", "og2")) for n in ns]
+            out.update((p, file_sha256(p)) for p in ps if os.path.exists(p))
+        return out
+
     def test_proof(self):
+        before = self.repo_regress()
         pc, cc = self.copies()
         runner = LC.Runner()
         store = PL.open_store("prove-og2-11a", PLANTS + ("og2-11a-crypttab",))
@@ -163,8 +174,11 @@ class Proof11a(og2test.Og2Case):
         # nothing reached the loop's books, nothing the checkout
         self.assertFalse(os.path.exists(F.store_path()))
         self.sh("sh", APPLY, "--guard", REPO)
-        for p in ("holt/tests/og2_regress.rs", "rescue/tests/og2_regress.rs", "holt/tests/fixtures/og2"):
-            self.assertFalse(os.path.exists(os.path.join(REPO, p)), p)
+        self.assertEqual(self.repo_regress(), before)
+        for d in (pc, cc):                              # passed: the copies and their cargo dirs go
+            for k in ("target", "test"):
+                shutil.rmtree(os.path.join(LC.local_dir(), f"{k}-{LC.key_of(d)}"), ignore_errors=True)
+        shutil.rmtree(os.path.join(LC.local_dir(), "proof-11a"), ignore_errors=True)
 
 
 if __name__ == "__main__":

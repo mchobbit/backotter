@@ -861,8 +861,10 @@ impl App {
     /// code has (holt-json.md, "Plan problems").
     pub(crate) fn review_problem(&mut self, ui: &mut dyn Ui, x: &plan::Problem) -> Go {
         let first_key = Step::Passphrase(0);
-        // One LV at a time, its own words, and its own yes or no.
-        let lv = x.lv.clone().filter(|_| x.code == "lv_unread");
+        // One LV at a time, its own words, and its own yes or no: one whose
+        // content the dump couldn't read, or a raw one with no image in the
+        // backup (a raw partition's problem names no `lv`).
+        let lv = x.lv.clone().filter(|_| matches!(x.code.as_str(), "lv_unread" | "raw_image_missing"));
         // The old disks that hold none of the backup: left out on a yes.
         let out = Some(x.disks.clone()).filter(|d| x.code == plan::NOT_IN_BACKUP && !d.is_empty());
         // A filesystem whose files aren't in the backup (its only copy, or
@@ -880,7 +882,7 @@ impl App {
             return self.bystander_problem(ui, x);
         }
         let fixes = match x.code.as_str() {
-            "lv_unread" if lv.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
+            "lv_unread" | "raw_image_missing" if lv.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
             "only_copy" if fs.is_some() => vec![(s::BTN_ERASE_ONLY_COPY.to_string(), Go::Swap(Step::Review))],
             "fs_unrecognised" if fs.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
             "zfs_stale_pool" if fs.is_some() => vec![(s::BTN_ERASE_ONLY_COPY.to_string(), Go::Swap(Step::Review))],
@@ -901,7 +903,9 @@ impl App {
             title: s::REVIEW_PROBLEM_TITLE.to_string(),
             what: s::review_problem_what(Clean::line(&x.text, cap::PROBLEM).as_str()),
             why: if plan::ERASE_CODES.contains(&x.code.as_str()) { s::ERASE_PROBLEM_WHY.to_string() } else { s::REVIEW_PROBLEM_WHY.to_string() },
-            todo: if lv.is_some() {
+            todo: if lv.is_some() && x.code == "raw_image_missing" {
+                s::RAW_MISSING_TODO
+            } else if lv.is_some() {
                 s::LV_UNREAD_TODO
             } else if out.is_some() {
                 s::LEAVE_OUT_TODO
@@ -933,7 +937,13 @@ impl App {
         }
         match (go, lv, out, fs) {
             (Go::Swap(Step::Review), Some(lv), _, _) => {
-                let text = s::accept_empty(Clean::line(&lv, cap::LINE).as_str());
+                let name = Clean::line(&lv, cap::LINE);
+                let text = if x.code == "raw_image_missing" {
+                    let mount = x.mount.as_deref().map(|m| Clean::line(m, 64).as_str().to_string()).filter(|m| !m.is_empty());
+                    s::raw_missing(name.as_str(), mount.as_deref())
+                } else {
+                    s::accept_empty(name.as_str())
+                };
                 self.accept_empty(ui, lv, s::ACCEPT_EMPTY_TITLE, &text, s::BTN_LEAVE_EMPTY)
             }
             // Review plans again either way.

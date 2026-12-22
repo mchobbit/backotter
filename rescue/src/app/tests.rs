@@ -3090,6 +3090,50 @@ fn an_unread_lv_may_come_back_empty_when_the_user_says_so() {
     assert!(t.app.accept_empty.is_empty());
 }
 
+/// A raw volume whose image the backup hasn't (`raw_image_missing` with an
+/// `lv`, 2026-12-22): asked about as an unread LV is, in its own words; a
+/// yes passes `--accept-empty` on every load after it.  Without an `lv` (a
+/// raw partition, a wrong size, a failed listing) there is no way on.
+#[test]
+fn a_raw_volume_the_backup_lacks_comes_back_empty_on_a_yes() {
+    let lv = "nobara/reserve";
+    let problem = |lv: Option<&str>, mount: Option<&str>| plan::Problem {
+        code: "raw_image_missing".into(),
+        text: "raw volume nobara/reserve: its raw image isn't in snapshot 4444".into(),
+        lv: lv.map(str::to_string),
+        mount: mount.map(str::to_string),
+        ..plan::Problem::default()
+    };
+    for (mount, reply) in [(None, Reply::No), (None, Reply::Yes), (Some("/data"), Reply::Yes), (Some(""), Reply::Yes)] {
+        let mut t = disks_t("app-lovelace", false);
+        let yes = matches!(reply, Reply::Yes);
+        let mut ui = Shots::new(script(&[&[B(20), reply]]));
+        assert!(t.app.review_problem(&mut ui, &problem(Some(lv), mount)) == Go::Stay, "planned again either way");
+        ui.done();
+        let help = ui.flat("Problem: the plan has a problem", 0);
+        assert!(help.contains("< It may come back empty >") && help.contains("restore another backup, one that has it"), "{help}");
+        let q = ui.flat("Come back empty?", 0);
+        assert!(q.contains("nobara/reserve isn't in this backup, which has no image of it.") && q.contains("If its only copy is on a disk this restore erases, it is lost."), "{q}");
+        assert!(q.contains("at its size, EMPTY.") && q.contains("Let nobara/reserve come back empty?") && q.contains("Enter: No | Esc: no"), "{q}");
+        assert_eq!(q.contains("The restored fstab still names it, for /data: make its filesystem"), mount == Some("/data"), "{q}");
+        assert_eq!(q.contains("fstab"), mount == Some("/data"), "{q}");
+        assert_eq!(t.app.accept_empty, if yes { vec![lv.to_string()] } else { Vec::new() });
+        t.app.layout = Some("/x/layout.json".into());
+        for stage in [holt_args::Stage::Plan, holt_args::Stage::Status, holt_args::Stage::Only("boot".into())] {
+            assert_eq!(t.app.full_load(stage, false).unwrap().accept_empty, t.app.accept_empty);
+        }
+        if mount == Some("/data") {
+            ui.golden("Come back empty?", 0, "review-raw-missing");
+        }
+    }
+    let mut t = disks_t("app-lovelace", false);
+    let mut ui = Shots::new(script(&[&[Reply::Back]]));
+    t.app.review_problem(&mut ui, &problem(None, None));
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(!help.contains("come back empty") && help.contains(s::REVIEW_PROBLEM_TODO), "{help}");
+}
+
 /// A filesystem whose only copy the restore would erase (`only_copy`,
 /// audit 2026-12-14 A27) and one bko-holt recognises nothing on
 /// (`fs_unrecognised`, A18): each problem's fix asks about that device

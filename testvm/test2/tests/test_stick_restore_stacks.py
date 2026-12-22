@@ -1061,7 +1061,7 @@ class Ask(unittest.TestCase):
         text = SCRIPT.read_text()
         self.funcs = "".join(function(text, n) for n in (
             "key_test", "new_keyfile", "key_note", "key_bytes", "key_old", "key_given", "key_new", "ask_keys",
-            "token_words", "snap_text"))
+            "token_words", "snap_text", "snapshot_list"))
         for h in ("h1", "h2"):
             (t / f"{h}.img").write_text("header")
             (t / f"{h}.img.pass").write_text(OLD)
@@ -1202,6 +1202,17 @@ hsize() {{ echo "$1 B"; }}
         r = self.run_bash('snap_text - "restore-refused"; snap_text - "partial:1,restore-asks"')
         self.assertEqual(r.stdout.splitlines(), [" (PARTIAL: a restore will refuse it as it is)",
                                                  " (PARTIAL: 1 path(s) not backed up whole, PARTIAL: a restore will need a decision)"])
+
+    def test_what_a_stopped_backup_left_is_not_listed(self):
+        snaps = [["/"], ["/", "/.bko-holt/raw/pve/x.img", "/run/bko-be", "/run/bko-esp"], ["/mnt/bko-src"], [], ["/run/bko-espx"],
+                 ["/home", "/run/bko-esp"], ["/run/bko-esp"], ["/run/bko-be"], ["/run/bko-be", "/run/bko-esp"], ["/.bko-holt/raw/pve/x.img"]]
+        (self.t / "snaps.json").write_text(json.dumps([{"group_key": {}, "snapshots": [
+            {"id": str(n), "time": f"2026-12-0{9 - n}T01:00:00Z" if n < 9 else "2026-12-10T01:00:00Z", "tree": "t", "paths": p}
+            for n, p in enumerate(snaps)]}]))
+        r = self.run_bash(f"snapshot_list {self.t}/snaps.json")
+        self.assertEqual(r.stderr, "")
+        got = [(x.split("\t")[0], x.split("\t")[5]) for x in r.stdout.splitlines()]
+        self.assertEqual(got, [("0", "/"), ("1", "/"), ("2", "/mnt/bko-src"), ("3", "-"), ("4", "/run/bko-espx"), ("5", "/home")])
 
     def test_token_words_luks1(self):
         r = self.run_bash('token_words cryptold luks1-keyslots:2 no')

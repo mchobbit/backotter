@@ -921,10 +921,13 @@ left_words() {
 
 # The snapshots, newest first: "id<TAB>when (UTC)<TAB>stamp<TAB>bytes<TAB>
 # tags<TAB>path", stamp as a run's (YYYYmmdd-HHMMSS, UTC), tags by commas;
-# "-" for none (read splits on tabs, so no field may be empty).
+# "-" for none (read splits on tabs, so no field may be empty).  Not listed:
+# what a stopped backup left of a merge, only copies of boot partitions or of
+# ZFS boot environments, or raw images (backup-store.md): not a backup.
 snapshot_list() {
     python3 -c 'import calendar, json, re, sys, time
 TS = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.\d+)?(Z|[+-]\d\d:?\d\d)?$")
+PART = re.compile(r"/(run/bko-esp|run/bko-be|\.bko-holt)(/|$)")
 def utc(s):
     m = TS.match(s or "")
     if not m:
@@ -952,6 +955,8 @@ for s in sorted(out, key=lambda s: utc(s["time"]), reverse=True):
     if s.get("label") == "bko-raw":
         continue
     t = utc(s["time"])
+    if s.get("paths") and all(PART.match(p) for p in s["paths"]):
+        continue
     print("\t".join([s["id"], time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(t)),
                      time.strftime("%Y%m%d-%H%M%S", time.gmtime(t)),
                      str((s.get("summary") or {}).get("total_bytes_processed") or "-"),

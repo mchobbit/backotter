@@ -1943,8 +1943,8 @@ impl App {
         if none_row == 1 {
             r.blocked = vec![(0, o(s::NONE_ROW_WHY))];
         }
-        // A snapshot of no one path (none, or several): load can't tell
-        // where its system is in its tree (bko-stick-restore refuses it too).
+        // A snapshot of no one path (none, or several that bko-stick-backup
+        // didn't merge): load can't tell where its system is in its tree.
         r.blocked.extend(list.iter().enumerate().filter(|(_, x)| x.path.is_none()).map(|(i, _)| (i + none_row, o(s::SNAPSHOT_NO_PATH))));
         let mut after = match &zone {
             Zone::Rule { name: Some(z), rule, .. } => {

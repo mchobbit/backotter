@@ -321,7 +321,8 @@ pub struct Snap {
     pub tags: Vec<String>,
     /// The bytes the backup read (`summary.total_bytes_processed`).
     pub bytes: Option<u64>,
-    /// Its one path, when it has one (an old stick's: `/mnt/bko-src`).
+    /// The path its system is at, when that can be told (`tree_path`; an
+    /// old stick's: `/mnt/bko-src`).
     pub path: Option<String>,
     /// The snapshot it replaced, when a tag change rewrote it.
     pub original: Option<String>,
@@ -342,6 +343,41 @@ impl Snap {
     }
 }
 
+/// What bko-stick-backup backs up beside `/` and merges into the machine's
+/// snapshot (docs/design/backup-store.md): the ESPs nothing mounts, the
+/// inactive ZFS boot environments, the images of raw volumes and partitions.
+const MERGED_IN: &[&str] = &["/run/bko-esp", "/run/bko-be", "/.bko-holt"];
+
+/// The label of a raw volume's image, a snapshot of its own until the merge.
+const RAW_LABEL: &str = "bko-raw";
+
+/// Whether PATH is, or is below, one of `MERGED_IN`.
+fn merged_in(path: &str) -> bool {
+    MERGED_IN.iter().any(|d| path.strip_prefix(d).is_some_and(|r| r.is_empty() || r.starts_with('/')))
+}
+
+/// A snapshot's `paths`; None when one isn't a string, or there is no list.
+fn paths(v: &Value) -> Option<Vec<&str>> {
+    v.get_arr("paths")?.iter().map(Value::as_str).collect()
+}
+
+/// The path the system is at in snapshot V: its one path, or `/` when all
+/// the others are what bko-stick-backup merges in.  None for any other mix.
+fn tree_path(v: &Value) -> Option<String> {
+    let all = paths(v)?;
+    match all.as_slice() {
+        [p] => Some(*p).filter(|p| p.starts_with('/') && !p.chars().any(char::is_control)),
+        _ => Some("/").filter(|_| all.contains(&"/") && all.iter().all(|p| *p == "/" || merged_in(p))),
+    }
+    .map(str::to_string)
+}
+
+/// Whether V is what a stopped backup left of a merge, not a backup: a raw
+/// volume's image, or the merged-in parts without the system.
+fn left_over(v: &Value) -> bool {
+    v.get_str("label") == Some(RAW_LABEL) || paths(v).is_some_and(|p| !p.is_empty() && p.iter().all(|p| merged_in(p)))
+}
+
 fn snap(v: &Value) -> Option<Snap> {
     let id = v.get_str("id")?.to_string();
     if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -360,10 +396,7 @@ fn snap(v: &Value) -> Option<Snap> {
         hostname: v.get_str("hostname").unwrap_or("").to_string(),
         tags,
         bytes: v.at(&["summary", "total_bytes_processed"]).and_then(Value::as_u64),
-        path: match v.get_arr("paths").map(Vec::as_slice) {
-            Some([p]) => p.as_str().filter(|p| p.starts_with('/') && !p.chars().any(char::is_control)).map(str::to_string),
-            _ => None,
-        },
+        path: tree_path(v),
         original: v.get_str("original").map(str::to_string),
     })
 }
@@ -371,7 +404,7 @@ fn snap(v: &Value) -> Option<Snap> {
 /// `snapshots --json`: a list of snapshots, or of groups, each with its
 /// `snapshots` (rustic groups by host, label and paths unless told
 /// not).  Newest first.  Entries that don't parse are left out and
-/// counted.
+/// counted; what a stopped backup left (`left_over`) is left out.
 pub fn snapshots(stdout: &[u8]) -> Result<(Vec<Snap>, usize), String> {
     let text = std::str::from_utf8(stdout).map_err(|_| "not UTF-8".to_string())?;
     let v = json::parse(text).map_err(|e| format!("not JSON: {e:?}"))?;
@@ -383,7 +416,7 @@ pub fn snapshots(stdout: &[u8]) -> Result<(Vec<Snap>, usize), String> {
             Some(g) => g.iter().collect(),
             None => vec![item],
         };
-        for s in list {
+        for s in list.into_iter().filter(|s| !left_over(s)) {
             match snap(s) {
                 Some(x) => out.push(x),
                 None => bad += 1,
@@ -515,5 +548,51 @@ mod tests {
         let flat = br#"[{"time":"2026-11-22T01:00:00Z","hostname":"x","id":"ab"}]"#;
         assert_eq!(snapshots(flat).unwrap().0.len(), 1);
         assert!(snapshots(b"{}").is_err());
+    }
+
+    /// A snapshot of PATHS (JSON) with LABEL, as `snapshots --json` lists it.
+    fn listed(paths: &str, label: &str) -> (Vec<Snap>, usize) {
+        snapshots(format!(r#"[{{"time":"2026-12-22T01:00:00Z","label":"{label}","paths":{paths},"hostname":"x","tags":["bko-unchecked"],"id":"ab"}}]"#).as_bytes()).unwrap()
+    }
+
+    #[test]
+    fn where_a_snapshots_system_is() {
+        for (paths, want) in [
+            (r#"["/"]"#, Some("/")),
+            (r#"["/mnt/bko-src"]"#, Some("/mnt/bko-src")),
+            // What bko-stick-backup merges in.
+            (r#"["/","/run/bko-esp"]"#, Some("/")),
+            (r#"["/","/run/bko-be"]"#, Some("/")),
+            (r#"["/","/.bko-holt/raw","/.bko-holt/raw/pve/vm-101-disk-0.img","/.bko-holt/rawpart/x.img","/run/bko-be","/run/bko-esp"]"#, Some("/")),
+            (r#"["/run/bko-esp","/"]"#, Some("/")),
+            // Any other mix.
+            (r#"["/","/home"]"#, None),
+            (r#"["/","/home","/run/bko-esp"]"#, None),
+            (r#"["/","/run/bko-espx"]"#, None),
+            (r#"["/","/run"]"#, None),
+            (r#"["/mnt/bko-src","/run/bko-esp"]"#, None),
+            (r#"["/","/run/bko-esp",7]"#, None),
+            ("[]", None),
+            ("null", None),
+            (r#"["home"]"#, None),
+        ] {
+            let (s, bad) = listed(paths, "");
+            assert_eq!((s.len(), bad), (1, 0), "{paths}");
+            assert_eq!(s[0].path.as_deref(), want, "{paths}");
+        }
+    }
+
+    #[test]
+    fn what_a_stopped_backup_left_is_no_backup() {
+        for (paths, label) in [
+            (r#"["/.bko-holt/raw/pve/vm-101-disk-0.img"]"#, "bko-raw"),
+            // By its label alone too.
+            (r#"["/"]"#, "bko-raw"),
+            (r#"["/run/bko-esp"]"#, ""),
+            (r#"["/run/bko-be"]"#, ""),
+        ] {
+            assert_eq!(listed(paths, label), (Vec::new(), 0), "{paths} {label}");
+        }
+        assert_eq!(listed(r#"["/"]"#, "bko-rawx").0.len(), 1);
     }
 }

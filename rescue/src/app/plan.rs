@@ -316,7 +316,8 @@ pub struct Problem {
     pub code: String,
     pub text: String,
     pub disk: Option<String>,
-    /// `lv_unread`'s: the LV, as `VG/LV`, that `--accept-empty` takes.
+    /// `lv_unread`'s, and `raw_image_missing`'s for a raw volume: the LV, as
+    /// `VG/LV`, that `--accept-empty` takes.
     pub lv: Option<String>,
     /// The target disk it names (kernel name): a bystander's, for
     /// `BYSTANDER_CODES`.
@@ -917,6 +918,17 @@ mod tests {
         assert_eq!(gb(41_700_000_000), "41.7 GB");
         assert_eq!(gb(12_884_901_888), "12.9 GB");
         assert_eq!(gb(691_236_864), "691 MB");
+    }
+
+    /// `raw_image_missing`, as bko-holt writes it for a raw volume and for a
+    /// raw partition (holt-json.md, "Plan problems").
+    #[test]
+    fn a_missing_raw_image_names_its_volume() {
+        let of = |more: &str| problem(&json::parse(&format!(r#"{{"code": "raw_image_missing", "text": "x", "path": "/.bko-holt/raw/pve/x.img", "why": "missing"{more}}}"#)).unwrap());
+        for (more, lv, mount) in [("", None, None), (r#", "lv": "pve/x", "mount": null"#, Some("pve/x"), None), (r#", "lv": "pve/x", "mount": "/data""#, Some("pve/x"), Some("/data"))] {
+            let x = of(more);
+            assert_eq!((x.lv.as_deref(), x.mount.as_deref()), (lv, mount), "{more}");
+        }
     }
 
     #[test]

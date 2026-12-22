@@ -21,6 +21,7 @@ import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 JUDGE = os.path.join(HERE, "judge.py")
+BASH44 = subprocess.run(["bash", "-c", "((BASH_VERSINFO[0] * 100 + BASH_VERSINFO[1] >= 404))"]).returncode == 0
 GIB = 1 << 30
 MIB = 1 << 20
 
@@ -3080,6 +3081,7 @@ eval "$(sed -n '/^kdelinux_oneshot() {/,/^}$/p; /^kdelinux_source() {/,/^}$/p; /
                     return f.read().splitlines()
             return rd("report.txt"), rd("calls"), {n: rd(os.path.join("logs", n)) for n in os.listdir(os.path.join(r, "logs"))}
 
+    @unittest.skipUnless(BASH44, "ht1.sh's mapfile, and an empty array under set -u, need bash 4.4 (the Mac has 3.2)")
     def test_source_boots_each_version(self):
         states = {KDE_V2: self.state(KDE_V2), KDE_V1: self.state(KDE_V1)}
         rep, calls, logs = self.fake("kdelinux_source", states)
@@ -3102,6 +3104,7 @@ eval "$(sed -n '/^kdelinux_oneshot() {/,/^}$/p; /^kdelinux_source() {/,/^}$/p; /
         self.assertRegex(rep[0], rf"^FAIL kdelinux: the source's boots: DIFF the source's boot of {KDE_V1} says IMAGE_VERSION {KDE_V2}")
         self.assertNotIn("source-kdelinux-versions.txt", logs)
 
+    @unittest.skipUnless(BASH44, "ht1.sh's mapfile, and an empty array under set -u, need bash 4.4 (the Mac has 3.2)")
     def test_restored_boots_each_version(self):
         src = {f"source-kdelinux-{KDE_V2}.txt": self.state(KDE_V2), f"source-kdelinux-{KDE_V1}.txt": self.state(KDE_V1),
                "source-kdelinux-versions.txt": f"{KDE_V2}\n{KDE_V1}\n", f"source-kdelinux-{KDE_V1}-bootstate.txt": "running\n"}
@@ -3470,6 +3473,7 @@ eval "$(sed -n '/^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_sb_words() {/
                     return f.read().splitlines()
             return rd("report.txt"), rd("calls"), {n: rd(os.path.join("logs", n)) for n in os.listdir(os.path.join(r, "logs"))}
 
+    @unittest.skipUnless(BASH44, "ht1.sh's mapfile, and an empty array under set -u, need bash 4.4 (the Mac has 3.2)")
     def test_source_boots_each_version(self):
         states = {GN_V2: self.state(GN_V2), GN_V1: self.state(GN_V1)}
         rep, calls, logs = self.fake("gnomeos_source", states)
@@ -3494,6 +3498,7 @@ eval "$(sed -n '/^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_sb_words() {/
         self.assertNotIn("source-gnomeos-versions.txt", logs)
         self.assertNotIn("ssh mkdir -p /.bko-holt/rawpart", calls)
 
+    @unittest.skipUnless(BASH44, "ht1.sh's mapfile, and an empty array under set -u, need bash 4.4 (the Mac has 3.2)")
     def test_restored_boots_each_version(self):
         src = {f"source-gnomeos-{GN_V2}.txt": self.state(GN_V2), f"source-gnomeos-{GN_V1}.txt": self.state(GN_V1),
                "source-gnomeos-versions.txt": f"{GN_V2}\n{GN_V1}\n", f"source-gnomeos-{GN_V1}-bootstate.txt": "running\n"}
@@ -7457,6 +7462,7 @@ class SteamOsDumps(unittest.TestCase):
         self.assertIn("DIFF steamos: slot B: 1 of 1 paired /etc entries gone or replaced", out)
         self.assertNotIn("copied-up cups", out)
 
+    @unittest.skipUnless(BASH44, "an empty array under set -u needs bash 4.4 (the Mac has 3.2)")
     def test_ht1_gives_both_records(self):
         with open(os.path.join(HERE, "ht1.sh")) as f:
             s = f.read()

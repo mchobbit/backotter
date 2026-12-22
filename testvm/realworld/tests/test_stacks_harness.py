@@ -346,6 +346,7 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
             f.write(sbq.EMERGENCY)
         self.assertEqual(sbq.wait_console(vm, log, sbq.EMERGENCY, 0), sbq.EMERGENCY)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "GNU sed -i: the script runs in Linux guests")
     def test_add_nofail_script(self):
         # Its sed and awk, on an fstab; the rest of the script parses.
         self.assertEqual(subprocess.run(["sh", "-n", "-c", sbq.ADD_NOFAIL]).returncode, 0)

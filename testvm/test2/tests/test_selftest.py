@@ -1,6 +1,7 @@
 """t2 self-test's unit tests, one process per file (2026-11-18): the summary line, the pool,
 each file's own TMPDIR, UNIT_SERIAL's tests alone after the pool, no reruns."""
 
+import glob
 import importlib.machinery
 import importlib.util
 import os
@@ -148,12 +149,29 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(t2.unit_summary([t for _, _, t, _ in res]), "FAILED (failures=2, errors=2, skipped=3)")
 
     def test_the_real_dirs(self):
-        """t2 self-test runs test2's unit tests, backshot2's (BS2's own README runs them so too) and
-        og2's (OtterGrind2 Phase 2, ottergrind2.md §6 decision 4)."""
+        """t2 self-test runs test2's unit tests, backshot2's (BS2's own README runs them so too),
+        og2's (OtterGrind2 Phase 2, ottergrind2.md §6 decision 4), and those of every other
+        testvm dir that has some (not rescue-gui/'s: no part of testvm/, nor of an image)."""
         top = os.path.dirname(os.path.dirname(T2))
-        self.assertEqual(t2.UNIT_DIRS, (TESTS, os.path.join(top, "testvm", "backshot2", "tests"),
-                                        os.path.join(top, "testvm", "og2", "tests")))
-        self.assertTrue(all(os.path.isdir(d) for d in t2.UNIT_DIRS))
+        self.assertEqual(t2.UNIT_DIRS[0], TESTS)
+        have = sorted({os.path.dirname(p) for p in glob.glob(os.path.join(top, "testvm", "*", "tests", "test_*.py"))})
+        self.assertEqual(sorted(t2.UNIT_DIRS), have)
+        self.assertEqual(t2.UNIT_FILES, (os.path.join(top, "testvm", "holttest1d", "judge-test.py"),))
+        self.assertTrue(os.path.isfile(t2.UNIT_FILES[0]))
+
+    def test_a_file_no_import_can_name(self):
+        """FILES (UNIT_FILES: judge-test.py) run in the same pool, by path, all their tests."""
+        e = tempfile.mkdtemp(prefix="t2-selftest-test-file-")
+        self.addCleanup(shutil.rmtree, e, True)
+        good, bad = os.path.join(e, "x-test.py"), os.path.join(e, "y-test.py")
+        for p, body in ((good, PASSING % "x-test"), (bad, FAILING)):
+            with open(p, "w") as f:
+                f.write(body)
+        res = t2.unit_tests(sys.executable, dict(os.environ), tests=self.d, jobs=3, files=(good, bad))
+        self.assertEqual([(n, rc) for n, rc, _, _ in res],
+                         [("test_a.py", 0), ("test_b.py", 1), ("test_c.py", 0), (good, 0), (bad, 1)])
+        self.assertRegex(res[3][2], r"Ran [1-9]")
+        self.assertIn("ValueError: boom", res[4][2])
 
     def test_jobs_from_the_environment(self):
         old = os.environ.get("T2_SELFTEST_JOBS")

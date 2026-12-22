@@ -1270,6 +1270,14 @@ only when it is a UUID), a string field over 4 KiB
   and UTC.  The 16 KiB limit holds for either.
   `password_hint` is system.json's top-level `password_hint`
   (rescue-screens' open question 2; the key is `stick.rs`'s `HINT_KEY`).
+- `repository.drive` (bko-backup.md, "Targets and repository layout";
+  2026-12-22): when system.json's `backup.repository.drive` is an object
+  (a local backup drive, which bko-backup names by its file system, its
+  `url` null), the row's `repository` carries it as `{uuid, label,
+  serial, fstype, path}`, each a string or null (a member longer than
+  `FIELD_MAX` makes the row `unreadable`), for bko-rescue to find the
+  drive by; otherwise the row has no `drive`.  A settings.json override
+  of the URL replaces the whole `repository`, the drive with it.
 - `stick.name` and each row's `repository.url` take the stick's
   `backotter/settings.json` into account (open question 4, built
   2026-12-09; stick-config.md's "settings.json, and editing by hand"),

@@ -344,6 +344,25 @@ impl Host for System {
         Ok(Some(PathBuf::from(TARGET_DIR)))
     }
 
+    fn drive_facts(&mut self, uuid: &str) -> crate::system::DriveFacts {
+        let mut f = crate::drive::facts(Path::new("/"), uuid);
+        // No udev record of its type: the mount's own.
+        if f.fstype.is_none() {
+            if let (Some(at), Ok(info)) = (
+                self.target.as_ref().and_then(|p| p.to_str()),
+                std::fs::read_to_string("/proc/thread-self/mountinfo"),
+            ) {
+                f.fstype = bko_holt::mounts::parse_mountinfo(&info)
+                    .into_iter()
+                    .rev()
+                    .find(|m| m.target == at && m.root == "/")
+                    .map(|m| m.fstype)
+                    .filter(|t| !t.is_empty());
+            }
+        }
+        f
+    }
+
     fn pin(&mut self, m: &Machine) -> Result<PathBuf, String> {
         let at = self.paths.pin.clone();
         m.pin(&at)

@@ -48,6 +48,12 @@ pub const STORE_JSON: &str = "store.json";
 pub const README: &str = "README.txt";
 pub const MACHINES: &str = "machines";
 pub const REPO: &str = "repo";
+
+/// The repository of machine ID from the drive's top, as system.json's
+/// `repository.drive.path` names it: `backotter/machines/ID/repo`.
+pub fn repo_from_top(id: &InstallId) -> String {
+    format!("{STORE}/{MACHINES}/{}/{REPO}", id.as_str())
+}
 pub const BACKUPS_TXT: &str = "backups.txt";
 pub const LOGS: &str = "logs";
 /// The run's own logs on the machine (Run sequence).

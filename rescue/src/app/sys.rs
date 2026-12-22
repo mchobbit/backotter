@@ -192,6 +192,12 @@ pub trait Sys {
     fn fat_id(&self, _dev: &Path) -> Option<super::pending::FatId> {
         None
     }
+    /// PATH with every link resolved (a `/dev/disk/by-uuid/UUID` to the
+    /// device it names: drive.rs); None when it isn't there or can't be
+    /// told.
+    fn real_path(&self, _path: &Path) -> Option<PathBuf> {
+        None
+    }
     /// The known_hosts file ssh reads for us: `~/.ssh/known_hosts` in our
     /// user's home as the passwd file names it (ssh's own, never $HOME);
     /// None when it can't be told (hostkey.rs).
@@ -881,6 +887,10 @@ impl Sys for RealSys {
 
     fn fat_id(&self, dev: &Path) -> Option<super::pending::FatId> {
         super::pending::read_fat_id(dev)
+    }
+
+    fn real_path(&self, path: &Path) -> Option<PathBuf> {
+        std::fs::canonicalize(path).ok()
     }
 
     fn room(&self, dir: &Path) -> Option<(u64, u64)> {

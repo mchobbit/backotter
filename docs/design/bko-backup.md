@@ -1679,7 +1679,9 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   bko-store's `system_id`), `folder`, `hostname`, `dmi`.
 - `os` from os-release and the running kernel.
 - `backup`: `engine` `rustic`, `repository` (`kind` `local` or `rest`,
-  `url` without any password), `repository_id` (`cat config`'s id),
+  `url` without any password; a local drive by its file system instead,
+  `url` null and `drive`: "Targets and repository layout"),
+  `repository_id` (`cat config`'s id),
   `credential` `{"kind": "prompt"}`, and new: `capture`, a list of
   `{"path", "fstype", "how"}` from the table above (open question 9).
 - `requirements.zfs_features`: every feature enabled or active on the
@@ -1757,7 +1759,14 @@ this spec left it open:
   uses it as is when it is.  backup-store.md's layout at its top:
   `backotter/{README.txt, store.json, machines/<install-id>/{repo/,
   backups.txt, README.txt, logs/<stamp>/}}`, so bko-rescue's scan finds
-  it.  Refused: a file system on a recorded disk (it would be in its own
+  it.  system.json names it by its file system, never by a path it is
+  mounted at (that is the run's own namespace's, or a desktop's of one
+  boot): `repository` `{"kind": "local", "url": null, "drive": {"uuid",
+  "label", "serial", "fstype", "path"}}`, the UUID config.json records,
+  the label, the disk's serial and the type as hints, and `path` the
+  repository from the file system's top (`backotter/machines/<install-id>/repo`).
+  bko-rescue finds the drive by them, mounts it read-only (no journal or
+  log replayed) and opens the repository there.  Refused: a file system on a recorded disk (it would be in its own
   backup).  A drive on an internal disk not recorded is allowed (setup
   step 3 leaves its file systems out); setup warns when its fstab line
   lacks `nofail` (the restored system would wait for it).
@@ -1852,6 +1861,68 @@ Where this spec left it open:
   test user's machine folder refused, and a write through the pinned
   path landing in the machine's folder after `backotter/` was moved
   aside and replaced by a link.
+
+*Built (the drive by its file system, 2026-12-22, the user's fix for
+BB10's proof's finding 1: backup/src/system.rs `Drive`,
+`Repository::Drive`; backup/src/drive.rs; run/mod.rs's step 1 and 9;
+setup's step 4; bko-holt's stick.rs passes it on; rescue/src/app/drive.rs,
+stick.rs, scan.rs, `Step::Drive` in app/mod.rs).*  Where this spec left
+it open:
+- The hints: the label is udev's `ID_FS_LABEL_ENC` with its escapes
+  undone (the label as lsblk's `LABEL` shows it), else `ID_FS_LABEL`; the
+  serial the whole disk's `ID_SERIAL_SHORT` (lsblk's `SERIAL`), else the
+  partition's, else sysfs's `device/serial`; the type udev's `ID_FS_TYPE`,
+  else the mount's.  Each is null when it can't be told (a file system on
+  device mapper or md names no disk's serial).  A run says once, before
+  the backup, how system.json names the drive; setup says it after the
+  drive is mounted, and names the repository by its path on the drive.
+- bko-holt passes `repository.drive` on in the stick document's row
+  (holt-json.md), each member a string or null, one over `FIELD_MAX`
+  making the row `unreadable`; a settings.json `repository_url` override
+  replaces the whole `repository`, the drive with it.  bko-rescue could
+  not do without it: it reads the stick only through bko-holt (D11), and
+  `stick --json` passed `kind` and `url` alone.
+- bko-rescue: a machine whose row has a drive can be chosen without a URL
+  (one whose drive isn't usable, a UUID of other than letters, digits and
+  `-`, or a path that isn't plain names from the top, is taken as having
+  none).  Chosen, it goes to a step of its own before the password:
+  `bko-store scan` (once a session, as Type a location runs it: every file
+  system read-only, no replay, under `/run/bko-store/<tty>`), then the
+  store whose device `/dev/disk/by-uuid/UUID` names (both sides' links
+  resolved), else, with no such link, the one store whose label and disk
+  serial are the drive's (each hint it has, and the type when both name
+  one).  The store must list the machine's repository at `path`.  Found:
+  on to the password, which says the disk, the repository's ID checked
+  against the stick's as for any other; Back from it is Machine, and
+  `bko-store release --keep` keeps that mount for the restore (a release
+that keeps another, a target chosen since, forgets where the drive was,
+so it is looked for again).  Not
+  found: "The backup drive" says it isn't plugged in or can't be read
+  (plug it in, Look again: the scan's mounts released and looked for
+  anew), or that it is plugged in but the backups aren't on it, or that
+  several drives fit the hints, or that the stick has no bko-store; with
+  Type a location, the shell and Back.  A UUID that names a device here
+  is taken as the drive: the hints are never tried past it.
+- Older system.json files, with bko-backup's own
+  `/run/bko-backup/target/...` path, still load: no drive, read as an
+  absolute path as before, the password then finding "no backups at that
+  address", whose help offers Type a location.  A stick whose image's
+  bko-holt is from before this passes no drive on, so its bko-rescue
+  shows the machine as one whose backups' address isn't usable; Type a
+  location finds the drive there.  The stick write doesn't warn of such
+  an image (the marker's `holt_features` name no such feature).
+- Restore output: unchanged (only how the repository is found).
+- Tests: system.rs (the document, its refusals, bko-store's form kept for
+  the proof tool), drive.rs (sysfs and udev trees), tests/bko_store.rs
+  (the two intended differences from bko-store), tests/run_whole.rs (the
+  snapshot's system.json and bko-holt's row for bko-rescue);
+  holt/src/stick.rs (`a_local_repositorys_drive_is_passed_on`);
+  rescue/src/app/drive.rs (by UUID, a mapper name, by the hints, several,
+  none), stick.rs (the row read, refusals, the old path),
+  app/tests/found.rs (found by UUID and opened read-only, asked for then
+  found by its label after Look again, here without the backups, Back,
+  no bko-store, the old private path as before; goldens
+  `app-drive-missing`, `app-password-drive`).
 
 ## Stick update
 
@@ -2050,7 +2121,9 @@ a stick plugged in.)*  Where this spec left it open:
   names a local repository by `/run/bko-backup/target/...`, the path in
   bko-backup's own namespace, so bko-rescue on the stick takes the
   password and then finds "no backups at that address" (with the target
-  mounted read-only at that path by hand it lists the backups); a
+  mounted read-only at that path by hand it lists the backups; fixed
+  2026-12-22 as the user approved: the drive by its file system,
+  "Targets and repository layout"); a
   readable later copy with a matching `.sha256` is taken into the run's
   `sequence` at step 8 (999 on the stick: the run writes 1000), so
   `stick_newer` comes only from a copy step 8 skips; and between the
@@ -2061,7 +2134,8 @@ a stick plugged in.)*  Where this spec left it open:
 
 Nothing new to restore: bko-rescue restores these snapshots as it restores
 bko-stick-backup's (snapshot of `/`, own system.json, headers,
-`snapshot_root`, `bko-unchecked`), from the stick's system.json, a local
+`snapshot_root`, `bko-unchecked`), from the stick's system.json (a local
+drive found by its file system, "Targets and repository layout"), a local
 store its scan finds, or a typed REST address (with a login, once BB12
 lands).  README.txt on a local store has the commands by hand, as
 bko-stick-backup writes them.  A restored machine has `/var/lib/backotter`

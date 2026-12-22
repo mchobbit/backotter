@@ -139,6 +139,11 @@ const SMALL_MAX: u64 = 64 << 10;
 /// URL, the hint): one longer makes the machine `unreadable`.
 pub const FIELD_MAX: usize = 4096;
 
+/// The members of system.json's `backup.repository.drive` a row passes on
+/// (bko-backup's local drive: docs/design/bko-backup.md, "Targets and
+/// repository layout"), each a string or null.
+pub const REPO_DRIVE_KEYS: [&str; 5] = ["uuid", "label", "serial", "fstype", "path"];
+
 /// The biggest `keyboard` or `time` section passed on, as compact JSON:
 /// a bigger one of system.json's own makes the machine `unreadable`, a
 /// bigger one in its layout is passed as null.
@@ -1842,6 +1847,38 @@ fn judge(
 
 /// The machine's fields after `path`: STATE (made `schema_unknown` for a
 /// schema this stick or bko-holt can't read), and what system.json V says.
+/// A row's `repository`: system.json's `kind` and `url`, and a local
+/// repository's `drive`, by its file system (bko-backup writes it in place
+/// of a path, which only its own run's mount namespace had), passed on for
+/// bko-rescue to find the drive by, each member a string or null.  READ is
+/// `fields`' reader (a member over `FIELD_MAX` makes the row unreadable).
+fn repository(sys: Option<&Value>, read: &mut dyn FnMut(&str, &[&str]) -> Value) -> Value {
+    let row = Obj::new()
+        .set(
+            "kind",
+            read("repository.kind", &["backup", "repository", "kind"]),
+        )
+        .set(
+            "url",
+            read("repository.url", &["backup", "repository", "url"]),
+        );
+    let drive = sys.and_then(|doc| doc.at(&["backup", "repository", "drive"]));
+    if drive.and_then(Value::as_object).is_none() {
+        return row.build();
+    }
+    let mut members = Obj::new();
+    for key in REPO_DRIVE_KEYS {
+        members = members.set(
+            key,
+            read(
+                &format!("repository.drive.{key}"),
+                &["backup", "repository", "drive", key],
+            ),
+        );
+    }
+    row.set("drive", members).build()
+}
+
 fn fields(o: Obj, state: &str, why: Option<String>, v: Option<&Value>, m: &Marker) -> Value {
     let schema = v.and_then(|v| v.get_u64("schema"));
     let known =
@@ -1873,15 +1910,9 @@ fn fields(o: Obj, state: &str, why: Option<String>, v: Option<&Value>, m: &Marke
         .build();
     let written = s("written", &["written"]);
     let dmi = s("dmi_uuid", &["machine", "dmi", "system_uuid"]);
-    let repo = v.and_then(|v| v.at(&["backup", "repository"])).map(|_| {
-        Obj::new()
-            .set(
-                "kind",
-                s("repository.kind", &["backup", "repository", "kind"]),
-            )
-            .set("url", s("repository.url", &["backup", "repository", "url"]))
-            .build()
-    });
+    let repo = v
+        .and_then(|v| v.at(&["backup", "repository"]))
+        .map(|_| repository(v, &mut s));
     let repo_id = s("repository_id", &["backup", "repository_id"]);
     let hint = s(HINT_KEY, &[HINT_KEY]);
     let mut big: Option<&str> = None;
@@ -3443,6 +3474,59 @@ mod tests {
             &Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true),
             None,
         )
+    }
+
+    /// A local drive by its file system (bko-backup's `repository.drive`):
+    /// passed on member by member, each a string or null; a row without
+    /// one has none; a member too long makes the row unreadable.
+    #[test]
+    fn a_local_repositorys_drive_is_passed_on() {
+        let one = |repo: &str| {
+            let body = system(LOVELACE, "lovelace", "", "").replace(
+                "{\"kind\": \"sftp\", \"url\": \"sftp://nas.local/backotter/lovelace\"}",
+                repo,
+            );
+            assert!(body.contains(repo), "{body}");
+            let t = linux_tree(
+                &config(vec![machine_dir(LOVELACE, &body, Some(&sum(&body)))]),
+                None,
+            );
+            let (v, code) = doc(&t);
+            assert_eq!(code, 0, "{}", v.pretty());
+            v.arr_at(&["machines"])[0].clone()
+        };
+        let m = one(
+            "{\"kind\": \"local\", \"url\": null, \"drive\": {\"uuid\": \"1b2c3d4e-0000-4000-8000-000000000001\", \"label\": \"BKO\", \"serial\": null, \"fstype\": \"ext4\", \"path\": \"backotter/machines/x/repo\", \"other\": 1}}",
+        );
+        assert_eq!(m.get_str("state"), Some("ok"), "{}", m.compact());
+        assert_eq!(
+            m.get("repository").unwrap().compact(),
+            r#"{"kind":"local","url":null,"drive":{"uuid":"1b2c3d4e-0000-4000-8000-000000000001","label":"BKO","serial":null,"fstype":"ext4","path":"backotter/machines/x/repo"}}"#
+        );
+        // Not a string: null.  Not an object, or none: no drive.
+        let m = one("{\"kind\": \"local\", \"url\": null, \"drive\": {\"uuid\": 7}}");
+        assert!(
+            m.at(&["repository", "drive", "uuid"])
+                .is_some_and(Value::is_null)
+        );
+        let m = one("{\"kind\": \"local\", \"url\": \"/r\", \"drive\": \"sdb1\"}");
+        assert_eq!(
+            m.get("repository").unwrap().compact(),
+            r#"{"kind":"local","url":"/r"}"#
+        );
+        let m = one("{\"kind\": \"local\", \"url\": \"/r\"}");
+        assert!(m.at(&["repository", "drive"]).is_none());
+        let long = "x".repeat(FIELD_MAX + 1);
+        let m = one(&format!(
+            "{{\"kind\": \"local\", \"url\": null, \"drive\": {{\"uuid\": \"u\", \"label\": \"{long}\", \"path\": \"p\"}}}}"
+        ));
+        assert_eq!(m.get_str("state"), Some("unreadable"));
+        assert!(
+            m.get_str("why")
+                .is_some_and(|w| w.contains("repository.drive.label")),
+            "{}",
+            m.compact()
+        );
     }
 
     #[test]

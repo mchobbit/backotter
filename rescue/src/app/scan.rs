@@ -111,6 +111,12 @@ pub struct Store {
     pub top: String,
     /// Its disk as people tell disks apart: "WD Elements 25A3, 4.00 TB".
     pub disk: String,
+    /// The file system's label and type, and its disk's serial, as lsblk
+    /// gives them: what a machine's drive (drive.rs) is looked for by when
+    /// its UUID can't be.
+    pub label: Option<String>,
+    pub fstype: Option<String>,
+    pub serial: Option<String>,
     pub machines: Vec<Found>,
 }
 
@@ -237,7 +243,9 @@ pub fn read(v: &Value) -> Result<Vec<Store>, String> {
             });
         }
         if !machines.is_empty() {
-            out.push(Store { device, top, disk, machines });
+            let hint = |x: Option<&Value>| x.and_then(Value::as_str).map(str::trim).filter(|x| !x.is_empty()).map(str::to_string);
+            let (label, fstype, serial) = (hint(st.get("label")), hint(st.get("fstype")), hint(st.at(&["disk", "serial"])));
+            out.push(Store { device, top, disk, label, fstype, serial, machines });
         }
     }
     Ok(out)

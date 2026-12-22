@@ -23,6 +23,7 @@
 pub mod api;
 pub mod cli;
 pub mod config;
+pub mod drive;
 pub mod exit;
 pub mod hook;
 pub mod installid;

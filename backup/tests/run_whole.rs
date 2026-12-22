@@ -152,6 +152,15 @@ impl Host for Test {
         Ok(self.plugged.then(|| self.drive.clone()))
     }
 
+    fn drive_facts(&mut self, uuid: &str) -> bko_backup::system::DriveFacts {
+        assert_eq!(uuid, UUID);
+        bko_backup::system::DriveFacts {
+            label: Some("BKO BACKUP".into()),
+            serial: Some("WX12".into()),
+            fstype: Some("ext4".into()),
+        }
+    }
+
     fn pin(&mut self, _m: &Machine) -> Result<PathBuf, String> {
         Ok(self.repo.clone())
     }
@@ -293,6 +302,19 @@ fn stick_written(t: &mut Test, r: &Rustic, rep: &Report, seq: u64) {
         .unwrap_or_else(|| panic!("{}", doc.compact()))
         .clone();
     assert_eq!(row.get_str("state"), Some("ok"), "{}", row.compact());
+    // The drive passed on to bko-rescue, which finds it by them.
+    assert_eq!(
+        row.at(&["repository", "drive", "uuid"])
+            .and_then(Value::as_str),
+        Some(UUID),
+        "{}",
+        row.compact()
+    );
+    assert_eq!(
+        row.str_at(&["repository", "drive", "path"]),
+        Some(format!("backotter/machines/{ID_A}/repo").as_str())
+    );
+    assert!(row.at(&["repository", "url"]).is_some_and(Value::is_null));
     // `bko-backup stick`: the newest checked snapshot's, already there.
     let mut rep2 = Report::default();
     bko_backup::stick::cmd::stick(t, &find::Ask::default(), &mut rep2)
@@ -606,6 +628,23 @@ fn whole_runs() {
         bko_backup::rustic::Dumped::NotInTree => panic!("no system.json"),
     };
     assert!(sj.contains("live-unchanged"), "{sj}");
+    // The drive by its file system, the repository's path from its top:
+    // nothing of where this run reached it (BB10's proof, finding 1).
+    let doc = bko_holt::json::parse(&sj).unwrap();
+    assert_eq!(
+        doc.at(&["backup", "repository"]).unwrap().compact(),
+        format!(
+            r#"{{"kind":"local","url":null,"drive":{{"uuid":"{UUID}","label":"BKO BACKUP","serial":"WX12","fstype":"ext4","path":"backotter/machines/{ID_A}/repo"}}}}"#
+        )
+    );
+    assert!(
+        !sj.contains(&t.repo.display().to_string()) && !sj.contains(&t.drive.display().to_string()),
+        "{sj}"
+    );
+    assert!(
+        runlog.contains(&format!("system.json names the backup drive by its file system UUID {UUID} (label BKO BACKUP, ext4, on the disk with serial WX12)")),
+        "{runlog}"
+    );
 
     // Snapshots (Run steps 6 and 10).  The system busy right before them,
     // then right after: deferred, nothing saved.

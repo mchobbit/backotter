@@ -961,6 +961,13 @@ fn steps(
                     ));
                 }
             }
+            // How each backup's system.json names the drive (never by
+            // where it is mounted: BB10's proof, finding 1).
+            let drive = crate::system::Drive::new(uuid, h.drive_facts(uuid), "");
+            rep.say(&format!(
+                "the backup drive is {}: each backup's system.json names it by these, and the rescue stick finds it by them, read-only, wherever it is plugged in",
+                drive.words()
+            ));
             if facts
                 .fstab
                 .iter()
@@ -1003,8 +1010,9 @@ fn steps(
                 .map_err(|e| failed("store", e))?;
             let r = if let Some(m) = existing {
                 rep.say(&format!(
-                    "the repository goes in {}",
-                    m.path().join(crate::store::REPO).display()
+                    "the repository goes in {} on the backup drive (mounted at {} for now)",
+                    crate::store::repo_from_top(&install_id),
+                    at.display()
                 ));
                 let pinned = h.pin(&m).map_err(|e| failed("store", e))?;
                 Some(Repo::local(pinned).map_err(|e| failed("store", e))?)
@@ -1181,8 +1189,11 @@ fn steps(
                 let s = store.as_ref().ok_or_else(|| failed("store", "no store"))?;
                 let m = s.machine(&install_id).map_err(|e| failed("store", e))?;
                 rep.say(&format!(
-                    "the repository goes in {}",
-                    m.path().join(crate::store::REPO).display()
+                    "the repository goes in {} on the backup drive{}",
+                    crate::store::repo_from_top(&install_id),
+                    top.as_ref()
+                        .map(|t| format!(" (mounted at {} for now)", t.display()))
+                        .unwrap_or_default()
                 ));
                 let pinned = h.pin(&m).map_err(|e| failed("store", e))?;
                 Repo::local(pinned).map_err(|e| failed("store", e))?

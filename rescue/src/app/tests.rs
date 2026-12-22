@@ -111,6 +111,8 @@ struct Seen {
     key_has_passphrase: bool,
     /// The key files `ssh-keygen -y` was given: path, mode, bytes.
     keys_checked: Vec<(PathBuf, u32, Vec<u8>)>,
+    /// Links `real_path` resolves (udev's `/dev/disk/by-uuid/UUID`).
+    links: Vec<(PathBuf, PathBuf)>,
 }
 
 /// ssh-keyscan's answer for nas.local, as OpenSSH 10 writes it.
@@ -695,6 +697,9 @@ impl Sys for Fake {
     }
     fn fat_id(&self, dev: &Path) -> Option<pending::FatId> {
         self.seen.borrow().parts.iter().find(|(p, _)| p == dev).map(|(_, id)| id.clone())
+    }
+    fn real_path(&self, path: &Path) -> Option<PathBuf> {
+        self.seen.borrow().links.iter().find(|(l, _)| l == path).map(|(_, t)| t.clone())
     }
 }
 

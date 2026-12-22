@@ -28,6 +28,7 @@
 //! - Everything from outside is cleaned before it is shown (`Clean`).
 
 pub mod disks;
+pub mod drive;
 pub mod holt_args;
 pub mod hostkey;
 pub mod keyboard;
@@ -154,6 +155,9 @@ pub enum Step {
     Machine,
     Location,
     Network,
+    /// A machine's backup drive looked for on this computer's disks
+    /// (drive.rs), before the password; asked for when it isn't there.
+    Drive,
     Repository,
     /// An sftp server's login: the key file (keys only).
     Login,
@@ -264,6 +268,9 @@ pub struct App {
     /// (`release_stores`): chosen again in the list looked for anew.
     pub(crate) rescan_pick: Option<String>,
     pub(crate) location: Option<Place>,
+    /// The chosen machine's backup drive, found (drive.rs): its
+    /// repository is the target.
+    pub(crate) drive_at: Option<drive::At>,
     /// The hostname picked on "Which machine?".
     pub(crate) host: Option<String>,
     pub keyboard: Keyboard,
@@ -438,6 +445,7 @@ impl App {
             opened: Vec::new(),
             rescan_pick: None,
             location: None,
+            drive_at: None,
             host: None,
             keyboard: Keyboard::new(can),
             password: None,
@@ -517,6 +525,7 @@ impl App {
                     Step::Machine => self.machine_screen(ui),
                     Step::Location => self.location_screen(ui),
                     Step::Network => self.network(ui),
+                    Step::Drive => self.drive_screen(ui),
                     Step::Repository => self.repository(ui),
                     Step::Login => self.login(ui),
                     Step::Recovery => self.recovery(ui),
@@ -857,6 +866,7 @@ impl App {
         self.snaps.clear();
         self.snap = None;
         self.recovery_note = None;
+        self.drive_at = None;
         self.forget_disks();
     }
 
@@ -905,8 +915,24 @@ impl App {
             return Some(Target { name: Clean::line(&st.disk, cap::LINE), place: repo::place(&st.top)?, repository_id: None });
         }
         let m = self.chosen()?;
+        // A drive by its file system: the repository found on it (none
+        // until it is: Step::Drive).
+        if m.drive.is_some() {
+            let at = self.drive_at.as_ref()?;
+            return Some(Target { name: m.name(), place: at.place.clone(), repository_id: m.repository_id.clone() });
+        }
         let place = repo::place(m.repo_url.as_deref()?)?;
         Some(Target { name: m.name(), place, repository_id: m.repository_id.clone() })
+    }
+
+    /// Where the chosen machine's drive was found, while its repository
+    /// is the target.
+    pub(crate) fn drive_target(&self) -> Option<&drive::At> {
+        if self.location.is_some() || self.store.is_some() {
+            return None;
+        }
+        self.chosen().filter(|m| m.drive.is_some())?;
+        self.drive_at.as_ref()
     }
 
     /// The store's machine chosen, if one is.
@@ -961,6 +987,10 @@ impl App {
     /// To Repository, or to Network first when the server can't be
     /// reached (the images try wired DHCP before any screen).
     fn on_to_repository(&mut self) -> Go {
+        // A machine's drive: looked for first.
+        if self.location.is_none() && self.store.is_none() && self.drive_at.is_none() && self.chosen().is_some_and(|m| m.drive.is_some()) {
+            return Go::To(Step::Drive);
+        }
         let Some(t) = self.target() else { return Go::Stay };
         if let Some(h) = &t.place.host {
             if !self.sys.reachable(h, t.place.port, NET_MS) {
@@ -1014,6 +1044,11 @@ impl App {
         // What it couldn't unmount stays as it was: a target's partition
         // then says it is in use, as it would for any other mount.
         let _ = wait(self.sys.start(scan::release_cmd(&prog, keep.as_deref())), &mut *self.sys);
+        // A machine's drive found, its mount not the one kept: looked for
+        // again when it is next the target.
+        if self.drive_at.as_ref().is_some_and(|a| keep.as_deref() != Some(a.place.url.as_str())) {
+            self.drive_at = None;
+        }
         self.found = None;
         self.rescan_pick = picked;
     }
@@ -1119,6 +1154,61 @@ impl App {
             Answer::Ok(Chosen::Typed(t)) => self.typed_address(&t),
             Answer::Button(B_KEYBOARD) => self.keyboard_screen(ui),
             Answer::Back if by_itself => Go::Stay,
+            a => Go::of(a),
+        }
+    }
+
+    // ---- The backup drive (drive.rs) ----
+
+    /// The chosen machine's backup drive, by its file system: looked for
+    /// among the backups found on this computer's disks (the scan, once a
+    /// session), then on to the password.  Not there: said, with Look
+    /// again (the scan's mounts released and looked for anew, so a drive
+    /// plugged in since is found), Type a location, the shell and Back.
+    fn drive_screen(&mut self, ui: &mut dyn Ui) -> Go {
+        let Some(m) = self.chosen().cloned() else { return Go::Back };
+        let Some(d) = m.drive.clone() else { return Go::Swap(Step::Repository) };
+        if self.drive_at.is_some() {
+            return Go::Swap(Step::Repository);
+        }
+        let can_look = self.sys.which(scan::PROGRAM).is_some();
+        if let Some(g) = self.scan(ui) {
+            return g;
+        }
+        let stores = self.found.clone().unwrap_or_default();
+        let look = {
+            let sys = &self.sys;
+            drive::find(&d, &stores, &|p| sys.real_path(p))
+        };
+        let (name, words) = (m.name(), d.words());
+        let text = match look {
+            drive::Look::Found(at) => {
+                self.drive_at = Some(at);
+                // Not on the history: Back from the password is Machine.
+                return Go::Swap(Step::Repository);
+            }
+            _ if !can_look => s::drive_cant_look(name.as_str(), &words),
+            drive::Look::Missing => s::drive_missing(name.as_str(), &words),
+            drive::Look::NotOnIt { disk } => s::drive_no_backups(name.as_str(), &words, Clean::line(&disk, cap::LINE).as_str()),
+            drive::Look::Several(n) => s::drive_several(name.as_str(), &words, n),
+        };
+        let mut msg = Message::new(Chrome::ours(s::SCR_REPOSITORY, s::DRIVE_TITLE), Clean::text(&text, cap::PROBLEM));
+        msg.buttons = Vec::new();
+        if can_look {
+            msg.buttons.push(Button::other(s::BTN_LOOK_AGAIN, None, B_TRY));
+        }
+        msg.buttons.extend([Button::other(s::BTN_TYPE_LOCATION, None, B_LOCATION), Button::shell(), Button::back()]);
+        match ui.message(&msg) {
+            Answer::Button(B_TRY) | Answer::Ok(()) if can_look => {
+                // The scan's mounts released (nothing kept: no target
+                // yet), the disks looked at again.
+                self.release_stores();
+                Go::Stay
+            }
+            Answer::Button(B_LOCATION) | Answer::Ok(()) => {
+                self.location_why = None;
+                Go::Swap(Step::Location)
+            }
             a => Go::of(a),
         }
     }
@@ -1316,11 +1406,14 @@ impl App {
             return self.open(ui, &t);
         }
         let url = Clean::line(&t.place.url, cap::LINE);
-        let mut text = match &t.place.host {
+        let on_drive = self.drive_target().map(|a| Clean::line(&a.disk, cap::LINE));
+        let mut text = match (&t.place.host, on_drive) {
             // A store found on a disk, its machine not known yet.
-            None if self.store.is_some() && self.location.is_none() => s::store_kept(t.name.as_str(), url.as_str()),
-            Some(h) => s::kept_at(t.name.as_str(), Clean::line(h, cap::HOSTNAME).as_str(), url.as_str()),
-            None => s::kept_in(t.name.as_str(), url.as_str()),
+            (None, _) if self.store.is_some() && self.location.is_none() => s::store_kept(t.name.as_str(), url.as_str()),
+            (Some(h), _) => s::kept_at(t.name.as_str(), Clean::line(h, cap::HOSTNAME).as_str(), url.as_str()),
+            // The machine's backup drive, found (drive.rs).
+            (None, Some(disk)) => s::kept_on_drive(t.name.as_str(), disk.as_str(), url.as_str()),
+            (None, None) => s::kept_in(t.name.as_str(), url.as_str()),
         };
         text.push_str("\n\n");
         let kb = self.keyboard_line();
@@ -2374,7 +2467,7 @@ impl App {
 /// A machine's state, in words.
 fn state_words(m: &stick::Machine) -> &'static str {
     match m.state.as_str() {
-        "ok" if m.repo_url.is_none() => s::STATE_NO_REPO,
+        "ok" if m.repo_url.is_none() && m.drive.is_none() => s::STATE_NO_REPO,
         "ok" if m.hostname.is_some() => s::STATE_BAD_REPO,
         "ok" => s::STATE_OTHER,
         "checksum_bad" => s::STATE_CHECKSUM_BAD,

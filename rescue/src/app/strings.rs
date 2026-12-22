@@ -94,6 +94,39 @@ pub fn which_store_text(n: usize) -> String {
     format!("The password opens the backups of {n} machines on this disk.  Pick the one you are restoring.")
 }
 
+// ---- A machine's backup drive (drive.rs) ----
+pub const DRIVE_TITLE: &str = "The backup drive";
+pub const BTN_LOOK_AGAIN: &str = "Look again";
+pub fn drive_labelled(label: &str) -> String {
+    format!("the drive labelled {label}")
+}
+pub fn drive_by_uuid(uuid: &str) -> String {
+    format!("the drive with file system UUID {uuid}")
+}
+pub fn drive_serial(serial: &str) -> String {
+    format!("serial {serial}")
+}
+/// The drive isn't on any disk this computer has, or can't be read.
+pub fn drive_missing(name: &str, drive: &str) -> String {
+    format!("{name}'s backups are on {drive}, which isn't plugged in, or which this computer can't read.\n\nPlug it in, then choose Look again.  bko-rescue only reads it: nothing on it is changed.")
+}
+/// The drive is here, but not the repository its settings name.
+pub fn drive_no_backups(name: &str, drive: &str, disk: &str) -> String {
+    format!("{drive} is plugged in ({disk}), but {name}'s backups aren't on it where the stick's settings say: they may have been moved, or this is another drive with the same name.\n\nPlug in the drive that holds them and choose Look again, or type their folder's location.")
+}
+/// The drive's UUID can't be looked up, and its label and serial fit more
+/// than one drive holding the machine's backups.
+pub fn drive_several(name: &str, drive: &str, n: usize) -> String {
+    format!("{n} drives plugged in look like {drive}, and each holds backups of {name}.\n\nUnplug all but the one to restore from, then choose Look again.")
+}
+pub fn drive_cant_look(name: &str, drive: &str) -> String {
+    format!("{name}'s backups are on {drive}, but this stick can't look for drives: it has no bko-store.\n\nType the location of the backups' folder on the drive instead.")
+}
+/// The password screen for a machine whose drive was found.
+pub fn kept_on_drive(name: &str, disk: &str, url: &str) -> String {
+    format!("{name}'s backups are on {disk}, read without being changed, in this folder:\n  {url}")
+}
+
 // ---- An old stick's folder (scan.rs) ----
 /// Disks says where the layout came from: when it was saved, if its
 /// name says (layouts/STAMP.json), else its folder's layout.json.
@@ -1875,7 +1908,7 @@ pub const NO_RAM_FOR_SECRETS: &str = "no file system in memory for the passwords
 pub const ALL: &[&str] = &[
     SCR_MACHINE, SCR_NETWORK, SCR_REPOSITORY, SCR_KEYBOARD, SCR_SNAPSHOT, SCR_REPORT, SCR_DISKS, SCR_START, START_TITLE, CHECK_HOLT_TITLE, CHECKING_HOLT, MACHINE_TITLE,
     MACHINE_NONE_HERE, MACHINE_AFTER, MACHINE_PICK_FIRST, NO_NAME, BTN_TYPE_LOCATION, BTN_KEYBOARD, STATE_CHECKSUM_BAD,
-    SCAN_TITLE, SCANNING, FOUND_TEXT, FOUND_TYPE, FOUND_PICK_FIRST, LAYOUT_OLD_NONE, LAYOUT_OLD_UNREADABLE, LAYOUT_OLD_HEADERS,
+    SCAN_TITLE, SCANNING, FOUND_TEXT, FOUND_TYPE, FOUND_PICK_FIRST, DRIVE_TITLE, BTN_LOOK_AGAIN, LAYOUT_OLD_NONE, LAYOUT_OLD_UNREADABLE, LAYOUT_OLD_HEADERS,
     STATE_CHECKSUM_MISSING, STATE_SCHEMA_UNKNOWN, STATE_UNREADABLE, STATE_OTHER, STATE_NO_REPO, STATE_BAD_REPO, LOCATION_TITLE, LOCATION_ASK,
     LOCATION_EXAMPLES, LOCATION_MISSING, LOCATION_DAMAGED, LOCATION_UNREADABLE, LOCATION_EMPTY, LOCATION_NO_HOLT,
     LOCATION_EMPTY_FIELD, LOCATION_BAD, KEYBOARD_BEFORE_TYPING, TWO_STICKS_TITLE, TWO_STICKS, BTN_RETRY, HOLT_TITLE,
@@ -1918,6 +1951,14 @@ mod tests {
             holt_no_sftp_what("lovelace", "sftp://nas.local/backotter/lovelace"),
             found_of(&["lovelace".to_string(), "babbage".to_string()]),
             store_kept("WD Elements 25A3, 4.00 TB", "/run/bko-store/sdb4"),
+            drive_labelled("BKO BACKUP"),
+            drive_by_uuid("ABCD-1234"),
+            drive_serial("WX12"),
+            drive_missing("lovelace", "the drive labelled BKO (ext4)"),
+            drive_no_backups("lovelace", "the drive labelled BKO (ext4)", "WD Elements 25A3, 4.00 TB"),
+            drive_several("lovelace", "the drive labelled BKO (ext4)", 2),
+            drive_cant_look("lovelace", "the drive labelled BKO (ext4)"),
+            kept_on_drive("lovelace", "WD Elements 25A3, 4.00 TB", "/run/bko-store/sdb4/backotter/machines/x/repo"),
             opening_store("lovelace", "WD Elements 25A3, 4.00 TB"),
             which_store_text(2),
             layout_from_old(Some("22 Nov 2026 01:00 UTC")),

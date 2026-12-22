@@ -194,6 +194,15 @@ pub trait Host {
         dry: bool,
         say: &mut dyn FnMut(&str),
     ) -> Result<Option<PathBuf>, Stop>;
+    /// What the machine says of the drive `mount_target` mounted (its file
+    /// system UUID): its label, its disk's serial and its type, for
+    /// system.json's `repository.drive` (the hints bko-rescue looks for
+    /// the drive by when the UUID can't be looked up).  A host that tells
+    /// none: each null.
+    fn drive_facts(&mut self, uuid: &str) -> system::DriveFacts {
+        let _ = uuid;
+        system::DriveFacts::default()
+    }
     /// The repository's path for rustic-bko through the machine's folder M
     /// (`Machine::pin`).
     ///
@@ -538,10 +547,10 @@ pub(crate) struct Opened {
     pub fs_uuid: Option<String>,
     /// The repository as bko-holt is given it.
     pub repo_arg: String,
-    /// The repository as system.json names it: a local one by its path
-    /// on the drive (as bko-store and the README name it), not the pinned
-    /// path rustic-bko is given.
-    pub system_url: String,
+    /// The repository as system.json names it: a local one by its
+    /// drive's file system and its path from the drive's top (never a
+    /// path of this run's namespace, nor where a desktop mounted it).
+    pub system_repo: system::Repository,
 }
 
 /// Run step 1's target and repository: mounted (a local drive) or reached
@@ -560,7 +569,7 @@ pub(crate) fn open_repository(
     say: &mut dyn FnMut(&str),
 ) -> Result<Opened, Stop> {
     let paths = h.paths().clone();
-    let (repo, rest, fs_uuid, system_url) = match &st.config.target {
+    let (repo, rest, fs_uuid, system_repo) = match &st.config.target {
         Target::Local { uuid } => {
             let Some(top) = h.mount_target(uuid, dry, say)? else {
                 return Err(Stop::new(
@@ -600,8 +609,7 @@ pub(crate) fn open_repository(
                 if m.repo().is_err() || !m.path().join(store::REPO).is_dir() {
                     return Err(none());
                 }
-                let p = h.pin(&m).map_err(|e| failed("store", e))?;
-                (p, on_drive)
+                h.pin(&m).map_err(|e| failed("store", e))?
             } else {
                 let now = bko_holt::report::rfc3339(u64::try_from(h.now()).unwrap_or(0));
                 let s = Store::open(&top, &now).map_err(|e| failed("store", e))?;
@@ -616,23 +624,28 @@ pub(crate) fn open_repository(
                     ));
                 }
                 let p = h.pin(&m).map_err(|e| failed("store", e))?;
-                let on_drive = m.path().join(store::REPO);
                 *machine = Some(m);
-                (p, on_drive)
+                p
             };
-            let (path, on_drive) = path;
+            // system.json names the drive, never the path it is mounted
+            // at here (this run's namespace, or a desktop's mount).
+            let drive = system::Drive::new(
+                uuid,
+                h.drive_facts(uuid),
+                &store::repo_from_top(&st.install_id),
+            );
             (
                 Repo::local(path).map_err(|e| failed("store", e))?,
                 false,
                 Some(uuid.clone()),
-                on_drive.display().to_string(),
+                system::Repository::Drive(drive),
             )
         }
         Target::Rest { url } => (
             Repo::rest(url).map_err(|e| failed("target", e))?,
             true,
             None,
-            url.clone(),
+            system::Repository::Rest { url: url.clone() },
         ),
     };
     let shown = repo.shown();
@@ -741,7 +754,7 @@ pub(crate) fn open_repository(
         newest_doc_of,
         fs_uuid,
         repo_arg,
-        system_url,
+        system_repo,
     })
 }
 
@@ -1847,12 +1860,14 @@ fn backup_step(
                 .map(|v| system::stick_since(v, &o.repository_id)),
         ),
     );
-    let repository = match &st.config.target {
-        Target::Local { .. } => system::Repository::Local {
-            url: o.system_url.clone(),
-        },
-        Target::Rest { url } => system::Repository::Rest { url: url.clone() },
-    };
+    let repository = o.system_repo.clone();
+    if let system::Repository::Drive(d) = &repository {
+        rep.say(&format!(
+            "system.json names the backup drive by its {}, the repository at {} on it: the rescue stick finds the drive by them",
+            d.words(),
+            d.path
+        ));
+    }
     let doc = system::build(&system::Inputs {
         layout,
         install_id: &st.install_id,

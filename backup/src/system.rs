@@ -18,6 +18,12 @@
 //!   dump's imported pools, where bko-store always writes `[]`;
 //! - `backup.repository.kind`: `rest` for a REST target, where bko-store
 //!   always writes `local`;
+//! - `backup.repository` of a local drive: `url` null and `drive` (the
+//!   file system's UUID, label, disk serial, type, and the repository's
+//!   path from its top), where bko-store writes the path it was given:
+//!   the path a run reaches the drive by is its own namespace's, which
+//!   bko-rescue can't open (BB10's proof, finding 1; bko-backup.md,
+//!   "Targets and repository layout");
 //! - `keyboard.at_setup`: setup's answer, where bko-store always writes
 //!   null (it keeps one the dump had; so does this, given none);
 //! - `os`'s `id`, `version_id` and `pretty_name` are the dump's own (the
@@ -97,11 +103,98 @@ pub struct Capture {
 /// The repository as system.json names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Repository {
-    /// A local drive: the repository's path.
+    /// A local drive, by its file system (`repository.drive`; `url`
+    /// null): what a run writes, since a path the run mounted it at is
+    /// its own namespace's, and one a desktop mounted it at is that
+    /// boot's (BB10's proof, finding 1).
+    Drive(Drive),
+    /// A repository by its path alone (`url`): bko-store's form, and the
+    /// proof tool's; a run never writes it.
     Local { url: String },
     /// A rest-server: `rest:http[s]://[USER@]HOST[:PORT]/PATH`, never with a
     /// password.
     Rest { url: String },
+}
+
+/// The backup drive a local repository is on, as bko-rescue finds it
+/// (`repository.drive`): its file system's UUID, the label and the disk's
+/// serial as hints when the UUID can't be looked up, its type, and the
+/// repository's path from the file system's top (as a plain mount of it
+/// shows it: `backotter/machines/<install-id>/repo`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Drive {
+    pub uuid: String,
+    pub label: Option<String>,
+    pub serial: Option<String>,
+    pub fstype: Option<String>,
+    pub path: String,
+}
+
+/// What the machine says of the drive with the file system UUID it holds
+/// (`Host::drive_facts`): each when it can be told.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DriveFacts {
+    pub label: Option<String>,
+    pub serial: Option<String>,
+    pub fstype: Option<String>,
+}
+
+impl Drive {
+    /// The drive of file system UUID with FACTS, its repository at PATH
+    /// from its top.
+    pub fn new(uuid: &str, facts: DriveFacts, path: &str) -> Drive {
+        let keep = |s: Option<String>| s.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        Drive {
+            uuid: uuid.to_string(),
+            label: keep(facts.label),
+            serial: keep(facts.serial),
+            fstype: keep(facts.fstype),
+            path: path.to_string(),
+        }
+    }
+
+    /// How setup and the run name it: `file system UUID U (label L, type T,
+    /// on the disk with serial S)`, each hint when known.
+    pub fn words(&self) -> String {
+        let mut hints = Vec::new();
+        if let Some(l) = &self.label {
+            hints.push(format!("label {l}"));
+        }
+        if let Some(t) = &self.fstype {
+            hints.push(t.clone());
+        }
+        if let Some(s) = &self.serial {
+            hints.push(format!("on the disk with serial {s}"));
+        }
+        if hints.is_empty() {
+            format!("file system UUID {}", self.uuid)
+        } else {
+            format!("file system UUID {} ({})", self.uuid, hints.join(", "))
+        }
+    }
+
+    /// Why it can't go in system.json: no UUID, or a path that isn't one
+    /// from the drive's top (absolute, empty, with `.` or `..`, or a
+    /// control character).
+    fn refusal(&self) -> Option<String> {
+        let bad = |s: &str| s.is_empty() || s.chars().any(char::is_control);
+        if bad(&self.uuid) || self.uuid.contains('/') {
+            return Some(format!("the drive's file system UUID {:?}", self.uuid));
+        }
+        if bad(&self.path)
+            || self.path.starts_with('/')
+            || self
+                .path
+                .split('/')
+                .any(|c| c.is_empty() || c == "." || c == "..")
+        {
+            return Some(format!(
+                "the repository's path on the drive {:?} isn't one from its top",
+                self.path
+            ));
+        }
+        None
+    }
 }
 
 /// What one system.json is made of, besides the dump's own facts.
@@ -167,13 +260,27 @@ pub fn build(i: &Inputs<'_>) -> Result<Value, String> {
             lay.bool_at(&["firmware", "secure_boot"])
                 .map_or(Value::Null, Value::Bool),
         );
-    let (kind, url) = match &i.repository {
-        Repository::Local { url } => ("local", url),
+    let repository = match &i.repository {
+        Repository::Drive(d) => {
+            if let Some(why) = d.refusal() {
+                return Err(why);
+            }
+            Obj::new().set("kind", "local").set("url", Value::Null).set(
+                "drive",
+                Obj::new()
+                    .set("uuid", d.uuid.as_str())
+                    .set("label", d.label.as_deref())
+                    .set("serial", d.serial.as_deref())
+                    .set("fstype", d.fstype.as_deref())
+                    .set("path", d.path.as_str()),
+            )
+        }
+        Repository::Local { url } => Obj::new().set("kind", "local").set("url", url.as_str()),
         Repository::Rest { url } => {
             if crate::state::without_password(url) != *url {
                 return Err("the REST URL holds a password: system.json never does".into());
             }
-            ("rest", url)
+            Obj::new().set("kind", "rest").set("url", url.as_str())
         }
     };
     let capture: Vec<Value> = i
@@ -189,10 +296,7 @@ pub fn build(i: &Inputs<'_>) -> Result<Value, String> {
         .collect();
     let backup = Obj::new()
         .set("engine", "rustic")
-        .set(
-            "repository",
-            Obj::new().set("kind", kind).set("url", url.as_str()),
-        )
+        .set("repository", repository)
         .set(
             "repository_id",
             Some(i.repository_id.as_str()).filter(|s| !s.is_empty()),
@@ -554,9 +658,7 @@ mod tests {
             sequence: 3,
             written: 1_796_000_000,
             written_by: "bko-backup 0.1.0".into(),
-            repository: Repository::Local {
-                url: "/run/bko-backup/target/backotter/machines/x/repo".into(),
-            },
+            repository: Repository::Drive(drive()),
             repository_id: REPO.into(),
             snapshot_root: None,
             capture: vec![Capture {
@@ -568,6 +670,18 @@ mod tests {
             layouts_since: None,
             password_hint: None,
         }
+    }
+
+    fn drive() -> Drive {
+        Drive::new(
+            "1b2c3d4e-0000-4000-8000-000000000001",
+            DriveFacts {
+                label: Some("BKO BACKUP".into()),
+                serial: Some(" WX12 ".into()),
+                fstype: Some("ext4".into()),
+            },
+            &format!("backotter/machines/{UUID}/repo"),
+        )
     }
 
     fn keys(v: &Value) -> Vec<&str> {
@@ -675,6 +789,74 @@ mod tests {
         i.repository = Repository::Local { url: "/r".into() };
         i.layouts_since = Some("yesterday".into());
         assert!(build(&i).is_err());
+    }
+
+    #[test]
+    fn a_local_drive_by_its_file_system() {
+        // BB10's proof, finding 1: the drive by its UUID (label, serial
+        // and type the hints), the repository's path from its top; no
+        // path of the run's namespace anywhere.
+        let lay = dump();
+        let id = InstallId::parse(UUID).unwrap();
+        let mut i = inputs(&lay, &id);
+        let doc = build(&i).unwrap();
+        let repo = doc.at(&["backup", "repository"]).unwrap();
+        assert_eq!(keys(repo), ["kind", "url", "drive"]);
+        assert_eq!(repo.get_str("kind"), Some("local"));
+        assert!(repo.get("url").unwrap().is_null());
+        assert_eq!(
+            repo.get("drive").unwrap().compact(),
+            format!(
+                r#"{{"uuid":"1b2c3d4e-0000-4000-8000-000000000001","label":"BKO BACKUP","serial":"WX12","fstype":"ext4","path":"backotter/machines/{UUID}/repo"}}"#
+            )
+        );
+        assert!(!render(&doc).unwrap().contains("/run/bko-backup"));
+        assert_eq!(
+            drive().words(),
+            "file system UUID 1b2c3d4e-0000-4000-8000-000000000001 (label BKO BACKUP, ext4, on the disk with serial WX12)"
+        );
+        // Hints it can't tell are null, the keys kept.
+        i.repository = Repository::Drive(Drive::new(
+            "ABCD-1234",
+            DriveFacts {
+                label: Some("  ".into()),
+                ..DriveFacts::default()
+            },
+            "backotter/machines/x/repo",
+        ));
+        let doc = build(&i).unwrap();
+        assert_eq!(
+            doc.at(&["backup", "repository", "drive"])
+                .unwrap()
+                .compact(),
+            r#"{"uuid":"ABCD-1234","label":null,"serial":null,"fstype":null,"path":"backotter/machines/x/repo"}"#
+        );
+        if let Repository::Drive(d) = &i.repository {
+            assert_eq!(d.words(), "file system UUID ABCD-1234");
+        }
+        // No UUID, or a path that isn't one from the drive's top: refused.
+        for (uuid, path) in [
+            ("", "backotter/machines/x/repo"),
+            ("a/b", "backotter/machines/x/repo"),
+            ("u", "/run/bko-backup/target/backotter/machines/x/repo"),
+            ("u", ""),
+            ("u", "backotter/../x/repo"),
+            ("u", "backotter//repo"),
+            ("u", "./repo"),
+            ("u", "repo\n"),
+        ] {
+            i.repository = Repository::Drive(Drive::new(uuid, DriveFacts::default(), path));
+            assert!(build(&i).is_err(), "{uuid:?} {path:?}");
+        }
+        // bko-store's form, by its path, is still written as given.
+        i.repository = Repository::Local {
+            url: "/mnt/x/repo".into(),
+        };
+        let doc = build(&i).unwrap();
+        assert_eq!(
+            doc.at(&["backup", "repository"]).unwrap().compact(),
+            r#"{"kind":"local","url":"/mnt/x/repo"}"#
+        );
     }
 
     #[test]

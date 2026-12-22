@@ -12,7 +12,7 @@
 
 use bko_backup::config::Keyboard;
 use bko_backup::installid::InstallId;
-use bko_backup::system::{self, Capture, How, Inputs, Repository};
+use bko_backup::system::{self, Capture, Drive, DriveFacts, How, Inputs, Repository};
 use bko_holt::json::{Value, parse};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -129,6 +129,29 @@ fn os_release(lay: &Value) -> String {
 }
 
 #[allow(clippy::struct_excessive_bools, reason = "one flag a difference")]
+/// A local drive as a run names it.
+fn drive() -> Repository {
+    Repository::Drive(Drive::new(
+        "1b2c3d4e-0000-4000-8000-000000000001",
+        DriveFacts {
+            label: Some("BKO".into()),
+            serial: None,
+            fstype: Some("ext4".into()),
+        },
+        "backotter/machines/m/repo",
+    ))
+}
+
+/// How the case's system.json names its repository.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Repo {
+    /// A path, as bko-store is given it.
+    Local,
+    Rest,
+    /// A local drive as a run names it (`repository.drive`, `url` null).
+    Drive,
+}
+
 struct Case<'a> {
     name: &'a str,
     dump: String,
@@ -136,7 +159,7 @@ struct Case<'a> {
     /// bko-store's --os-release text; None: made from the dump's `os`.
     os_release: Option<String>,
     at_setup: Option<Keyboard>,
-    rest: bool,
+    repo: Repo,
     since: bool,
     hint: bool,
     root: bool,
@@ -165,7 +188,7 @@ fn compare(c: &Case<'_>) -> Vec<String> {
     let root = d.join("root");
     std::fs::create_dir(&root).unwrap();
     let out = d.join("system.json");
-    let url = if c.rest {
+    let url = if c.repo == Repo::Rest {
         "rest:https://bko@nas.example:8000/machine"
     } else {
         "/run/bko-backup/target/backotter/machines/m/repo"
@@ -220,10 +243,10 @@ fn compare(c: &Case<'_>) -> Vec<String> {
         sequence: 42,
         written: CLOCK,
         written_by: WRITTEN_BY.into(),
-        repository: if c.rest {
-            Repository::Rest { url: url.into() }
-        } else {
-            Repository::Local { url: url.into() }
+        repository: match c.repo {
+            Repo::Rest => Repository::Rest { url: url.into() },
+            Repo::Drive => drive(),
+            Repo::Local => Repository::Local { url: url.into() },
         },
         repository_id: REPO_ID.into(),
         snapshot_root: c
@@ -283,7 +306,7 @@ fn system_json_against_bko_store() {
         install_id,
         os_release: None,
         at_setup: None,
-        rest: false,
+        repo: Repo::Local,
         since: false,
         hint: false,
         root: ROOT,
@@ -313,7 +336,7 @@ fn system_json_against_bko_store() {
     // derived UUID); a REST repository.
     check(
         &Case {
-            rest: true,
+            repo: Repo::Rest,
             ..base("ubuntu-zfs", "ubuntu26-zfs", "root-1234567890123456789")
         },
         &[
@@ -343,6 +366,23 @@ fn system_json_against_bko_store() {
     );
     // The same without at_setup: bko-store's null.
     check(&base("gnomeos-plain", "gnomeos51-tpm", "my-laptop.2"), &[]);
+    // A local drive as a run names it: by its file system, `url` null
+    // where bko-store writes the path it is given (BB10's proof,
+    // finding 1).
+    check(
+        &Case {
+            repo: Repo::Drive,
+            ..base(
+                "debian13-drive",
+                "debian13-hostile",
+                "0b7e2a1c-4d5e-4f60-8a71-92b3c4d5e6f7",
+            )
+        },
+        &[
+            "changed backup.repository.url",
+            "added backup.repository.drive",
+        ],
+    );
 }
 
 /// The two differences that come from reading the same input otherwise:
@@ -371,7 +411,7 @@ fn system_json_reading_differences() {
                 "ID=debian\nVERSION_ID=\"13\"\nPRETTY_NAME=\"Debian \\\"Q\\\" 13\"\n".into(),
             ),
             at_setup: None,
-            rest: false,
+            repo: Repo::Local,
             since: false,
             hint: false,
             root: false,

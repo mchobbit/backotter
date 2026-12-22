@@ -7,6 +7,7 @@ use crate::json::{Obj, Value};
 use crate::mounts::Mount;
 use crate::sys::Sys;
 use std::collections::BTreeMap;
+use std::path::Path;
 
 /// A btrfs's allocation profiles ({"data": [...], "metadata": [...],
 /// "system": [...]}) from /sys/fs/btrfs/UUID/allocation, which is there
@@ -202,13 +203,13 @@ pub(super) fn btrfs_json(
         // Asked at a mount that is what's there: where another covers it
         // (`crate::mounts::hidden`), that one's filesystem would answer.
         // Any directory of this one will do, a file bound somewhere won't.
-        // A covered place isn't even looked at: a dead network mount there
-        // would hang.
+        // A covered place isn't even looked at, and any other within the
+        // time limit: a dead network mount there, or above it, would hang.
         let seen = |m: &&&Mount| !crate::mounts::hidden(ctx.mounts, m);
         let at = mounts
             .iter()
             .chain(&all)
-            .find(|m| seen(m) && sys.is_dir(&m.target))
+            .find(|m| seen(m) && sys.look_within(&m.target, None, Path::is_dir) == Some(true))
             .or_else(|| mounts.first().filter(seen));
         if let Some(m) = at {
             if let Ok(out) = sys.run_slow(
@@ -446,8 +447,12 @@ fn btrfs_properties(sys: &Sys, path: &str, ro: Option<bool>, slow: bool) -> (Obj
                 o.put(k, v);
             }
         } else if t == "i" {
-            unread = !std::fs::symlink_metadata(sys.p(path))
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            // (No answer within the time limit isn't "not there".)
+            let gone = sys.look_within(path, None, |p| {
+                p.symlink_metadata()
+                    .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            });
+            unread = gone != Some(true);
         }
     }
     (o, unread)

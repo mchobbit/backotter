@@ -2436,6 +2436,9 @@ fn a_volume_group_lvm_passes_over_is_uncovered() {
         assert_eq!(c, 1, "{id} {lock}: opened");
         let (code, text) = refusal(&v);
         assert_eq!(code, "uncovered", "{text}");
+        // With a dev, the stick says it in words of its own (bko-stick-lib,
+        // source_refusal).
+        assert!(v.get_arr("refused").unwrap()[0].get_str("dev").is_none());
         assert!(
             text.contains("/dev/vda2 is a PV of volume group \"data\"") && text.contains(whose),
             "{text}"
@@ -2588,6 +2591,10 @@ fn btrfs_subvolumes_that_cant_be_listed_go_through_allow_uncovered() {
         assert_eq!(c, 1, "opened");
         let (got, text) = refusal(&v);
         assert_eq!(got, code, "{text}");
+        // "DEV isn't mounted" is what the stick makes of an uncovered dev.
+        if code == "uncovered" {
+            assert!(v.get_arr("refused").unwrap()[0].get_str("dev").is_none());
+        }
         assert!(
             text.contains("/dev/vda2's btrfs subvolumes can't be listed (exit 1: ERROR: can't perform the search)")
                 && text.contains(LOG),

@@ -1257,12 +1257,11 @@ impl<'a> Opener<'a> {
                 missing.push((pv, what));
             }
         }
-        let Some((dev, _)) = missing.first() else {
+        if missing.is_empty() {
             return Ok(());
-        };
-        refuse_dev(
+        }
+        refuse(
             "uncovered",
-            dev,
             format!(
                 "{}: LVM passes over it here and it isn't opened, so what is in it wouldn't be backed up (--allow-uncovered lists it instead)",
                 missing
@@ -2346,9 +2345,8 @@ impl<'a> Opener<'a> {
                     );
                 }
                 if !self.o.allow_uncovered {
-                    return refuse_dev(
+                    return refuse(
                         "uncovered",
-                        &dev,
                         format!(
                             "{text}, so those that wouldn't be backed up can't be named, nor an installed system found in one (--allow-uncovered goes on without); see {}",
                             super::LOG

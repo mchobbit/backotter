@@ -2840,6 +2840,14 @@ Scratch builds of f4255a43 (promoted nowhere; Chopin and Bigfoot,
 | linux | chopin | `de860bbab293ccdca6f262bed8e9afaa77e301055f8f08089dd6f8127329fb55` |
 | linux-arm64 | bigfoot | `893ada791cc72a299c13569e1670be35db221ca5f8dc938ed91c968055a1dc9d` |
 
+Built again on Bigfoot from 6a151fdb with their `.build` notes, arm64's
+bko-holt and bko-backup are static too, and in a scratch world
+img-refresh-holt.sh took that bko-holt for its own commit and refused it for
+another.  No arm64 bundle has been assembled: Bigfoot's rustic-bko is from
+before .10, and img-refresh-backup.sh refused it.  bko-bin-install.sh was run
+in a scratch world too: from roundrel18 it gives Chopin's bko-bin to the byte
+but for BUILD-INFO.
+
 `testvm/test2/tests/test_backup_bin.py` has this part's tests.  More than half
 of them need Linux (flock, GNU tar and coreutils) and are skipped on a Mac, so
 a green self-test there says nothing of the refresh, tarball and install

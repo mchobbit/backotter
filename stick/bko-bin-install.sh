@@ -67,7 +67,7 @@ N=$W/.bko-bin.new.$$
 trap 'rm -rf "$N"' EXIT
 v=$(head -n 1 "$SRC/linux/rustic-commit" 2>/dev/null | cut -c1-12)
 mkdir "$N" && rsync -rlpt --exclude '/build-*' --exclude /BUILD-INFO "$SRC/" "$N/" &&
-    echo "bko-bin set from round $1, assembled $(date +%F) on $(uname -n | cut -d. -f1) by stick/bko-bin-install.sh (rustic-bko ${v:-of no commit}); the set before is ${PREV##*/} there" >"$N/BUILD-INFO" &&
+    echo "bko-bin set from round $1, assembled $(date +%F) on $(uname -n | cut -d. -f1) by stick/bko-bin-install.sh (rustic-bko ${v:-of no commit})$([[ ! -d $DST ]] || echo "; the set before is ${PREV##*/} there")" >"$N/BUILD-INFO" &&
     checked "$N" || { echo "bko-bin-install: the round's copy in $N isn't whole: bko-bin left as it was" >&2; exit 1; }
 if [[ -d $DST ]]; then
     cp -a --reflink=auto -T -- "$DST" "$PREV.part.$$" && mv -T -- "$PREV.part.$$" "$PREV" ||

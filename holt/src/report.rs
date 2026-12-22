@@ -2326,7 +2326,7 @@ fn warn_unbuildable(sys: &Sys, sections: &[&[Value]], kept: &[Value]) {
                     .is_some_and(|a| !a.is_empty());
                 sys.warn(if open {
                     format!(
-                        "{n}: its LUKS2 header's metadata can't be read ({e}), so what the container was made with (its cipher, sector size, keyslots, tokens and the like) isn't in the dump: bko-holt load refuses this layout unless given --accept-luks-defaults {n}, which makes it with cryptsetup's defaults; check that header (cryptsetup luksDump), then dump and back up again; the files mounted from it are backed up as usual"
+                        "{n}: its LUKS2 header's metadata can't be read ({e}), so what the container was made with (its cipher, key size, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards)) isn't in the dump: bko-holt load refuses this layout; check that header (cryptsetup luksDump), then dump (with --keep-luks-header {n} its own header is written back) and back up again; load's --accept-luks-defaults {n} can make it with cryptsetup's defaults only where its data offset and sector size can be worked out from the opened container's; the files mounted from it are backed up as usual"
                     )
                 } else {
                     format!(
@@ -5092,7 +5092,11 @@ mod tests {
         assert!(
             w[0].starts_with(
                 "sda1: its LUKS2 header's metadata can't be read (unexpected character at 0)"
-            ) && w[0].contains("refuses this layout unless given --accept-luks-defaults sda1,")
+            ) && w[0].contains("(its cipher, key size, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards))")
+                && w[0].contains("refuses this layout;")
+                // Where the sizes can't be told, load takes no flag.
+                && w[0].contains("--accept-luks-defaults sda1 can make it with cryptsetup's defaults only where")
+                && w[0].contains("--keep-luks-header sda1")
                 && w[0].contains("backed up as usual"),
             "{w:?}"
         );

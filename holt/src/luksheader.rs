@@ -252,7 +252,7 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
         // luksHeaderRestore refuses one whose first copy lost its magic,
         // and a key test of the file (the stick's) would repair it there,
         // so its SHA-256 would no longer be the dump's.
-        let ran = crate::lukscopy::Header::new(sys, &n, node).run(
+        let ran = crate::lukscopy::Header::new(sys, node).run(
             |from| {
                 // cryptsetup won't write over a file.
                 let _ = std::fs::remove_file(sys.p(&path));
@@ -263,6 +263,14 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
             },
             Option::is_none,
         );
+        let ran = match ran {
+            Ok(r) => r,
+            Err(why) => {
+                let _ = std::fs::remove_file(sys.p(&path));
+                sys.warn(format!("{n}: its LUKS2 header isn't kept, so load can't restore this layout: {why}"));
+                continue;
+            }
+        };
         // What cryptsetup wrote, read a MiB at a time and never held whole
         // (ext-audit 015): its size, LUKS's magic at its start, its SHA-256.
         let dst = sys.p(&path);

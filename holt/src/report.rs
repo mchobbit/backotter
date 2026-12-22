@@ -3302,7 +3302,6 @@ pub fn build_with(
         }
     }
     warn_unmounted(sys, &[&disks, &md, &dm], &sources, &fstab_resolved);
-    crate::lukscopy::warn_bad_copies(sys, &[&disks, &md, &dm]);
     warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers);
     let crypttab: Value = match sys.read("/etc/crypttab") {
         Some(t) => Value::Arr(
@@ -3359,6 +3358,25 @@ pub fn build_with(
         )
     });
     let swaps = swaps_json(sys, &ctx);
+    {
+        // What each uses, but for crypttab's (dmcrypt's) LUKS containers.
+        let on = |v: &[Value], key: &str, all: bool| -> Vec<String> {
+            v.iter()
+                .filter(|e| all || crate::lukscopy::opens_otherwise(e))
+                .filter_map(|e| e.get_str(key).map(str::to_string))
+                .collect()
+        };
+        let list = |v: Option<&Value>| v.and_then(Value::as_array).cloned().unwrap_or_default();
+        let mounted = mounts_json.iter().filter_map(|m| m.get_str("device").map(str::to_string));
+        let in_use: Vec<String> = mounted
+            .chain(on(&swaps, "device", true))
+            .chain(fstab_resolved.iter().filter_map(|(_, d)| d.clone()))
+            .chain(on(&list(Some(&crypttab)), "resolves_to", false))
+            .chain(dmcrypt.iter().flat_map(|d| on(&list(d.get("entries")), "resolves_to", false)))
+            .collect();
+        let in_use: Vec<&str> = in_use.iter().map(String::as_str).collect();
+        crate::lukscopy::warn_bad_copies(sys, &[&disks, &md, &dm], &in_use);
+    }
     let mdadm_conf = sys
         .read("/etc/mdadm/mdadm.conf")
         .or_else(|| sys.read("/etc/mdadm.conf"))
@@ -5058,6 +5076,41 @@ mod tests {
 
     /// A LUKS2 header whose JSON area can't be read: the dump has none of
     /// what it says, so it warns (only `json_error` said it).
+    #[test]
+    fn a_leftover_luks2_copy_on_a_used_device_is_not_warned_of() {
+        // A partition that was LUKS2, its first copy written over since.
+        let warned = |file: &str, text: &str| {
+            let mut img = vec![0u8; 8 * 512];
+            img.extend_from_slice(&crate::luksheader::sample::backup(
+                "a3a3a3a3-0000-4000-8000-000000000003",
+                &crate::luksheader::sample::json(1 << 20, 256 << 10),
+                true,
+            ));
+            img[8 * 512..8 * 512 + 4096].fill(0x5a);
+            let sectors = img.len() as u64 / 512 - 8;
+            let t = crate::testutil::Tree::new("luks2-leftover");
+            t.disk("sda", "8:0", &img, 512)
+                .partition("sda", "sda1", "8:1", 1, 8, sectors, &img);
+            t.file(file, text);
+            let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            build_only(&s, None, "2026-12-22T00:00:00Z", &[])
+                .get("warnings")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|w| w.contains("old LUKS2 header copy"))
+                .count()
+        };
+        assert_eq!(warned("/etc/issue", ""), 1);
+        assert_eq!(warned("/etc/crypttab", "swap /dev/sda1 /dev/urandom swap\n"), 0);
+        assert_eq!(warned("/etc/crypttab", "data /dev/sda1 none luks\n"), 1);
+        assert_eq!(warned("/etc/conf.d/dmcrypt", "swap=swap\nsource='/dev/sda1'\n"), 0);
+        assert_eq!(warned("/etc/fstab", "/dev/sda1 /x ext4 noauto 0 0\n"), 0);
+        assert_eq!(warned("/proc/swaps", "Filename Type Size Used Priority\n/dev/sda1 partition 1024 0 -2\n"), 0);
+        assert_eq!(warned("/sys/block/sda/sda1/holders/dm-0", ""), 0);
+    }
+
     #[test]
     fn unreadable_luks2_metadata_is_warned_of() {
         let warned = |bad: bool, open: bool| {

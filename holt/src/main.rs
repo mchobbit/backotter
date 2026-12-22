@@ -304,6 +304,9 @@ fn dump(args: &[String]) -> ExitCode {
         eprintln!("{line}");
         return ExitCode::from(2);
     }
+    // cryptsetup's children hold keys, and a LUKS header's copy is in memory
+    // (lukscopy.rs).
+    bko_holt::sys::no_core_dumps();
     let mut compact = false;
     let mut sysroot: Option<String> = None;
     let mut disks: Vec<String> = Vec::new();

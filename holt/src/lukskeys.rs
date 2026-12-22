@@ -199,7 +199,7 @@ pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Val
             .get("path")
             .and_then(Value::as_str)
             .map_or_else(|| format!("/dev/{name}"), str::to_string);
-        let header = crate::lukscopy::Header::new(sys, &name, &node);
+        let header = crate::lukscopy::Header::new(sys, &node);
         let mut found = Vec::new();
         for k in &candidates {
             let key = format!("--key-file={k}");
@@ -218,7 +218,14 @@ pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Val
                 let args: Vec<&str> = args.iter().copied().chain([on]).collect();
                 sys.run_code("cryptsetup", &args)
             };
-            let out = match header.run(test, |r| matches!(r, Some((_, c)) if !matches!(c, 0 | 2))) {
+            let tested = match header.run(test, |r| matches!(r, Some((_, c)) if !matches!(c, 0 | 2))) {
+                Ok(r) => r,
+                Err(why) => {
+                    sys.warn(format!("{node}: the key file {k} wasn't tested, so whether it is a key of the container isn't known, and a restore gives it no key slot: {why}"));
+                    continue;
+                }
+            };
+            let out = match tested {
                 Some((out, 0)) => out,
                 Some((_, 2)) => continue,
                 r => {

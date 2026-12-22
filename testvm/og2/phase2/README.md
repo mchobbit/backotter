@@ -5,9 +5,10 @@ janitor-rules.tsv) waited for Phase 2 (after OtterGrind1 released the farm claim
 OK). OG2-2 wrote them here; **Phase 2 applied steps 1-5 below on Bigfoot's `og2/20261221`
 (user's OK, 2026-12-21; commits listed under "Applied")**. They must be on `main` (merged by the
 Mac) before any sync of main reaches hosts holding og2 dirs, else the janitor finds those
-/bkoscratch dirs unclassified. This dir keeps the rows and diffs as applied: og2's tests check
-the live files against them (test_og2_janitor, test_og2_plants' test_phase2_preflight_og2,
-test_og2_ledger's test_t2_takes_og2_after_phase2). Each is a digest input or a synced file:
+/bkoscratch dirs unclassified. This dir keeps the rows and diffs as applied, and the janitor row
+added since (step 3's row 3): og2's tests check the live files against them (test_og2_janitor,
+test_og2_plants' test_phase2_preflight_og2, test_og2_ledger's test_t2_takes_og2_after_phase2).
+Each is a digest input or a synced file:
 
 - `testvm/test2/t2lib/__init__.py` is keyed by gate:selftest (`testvm/test2/t2lib/*.py`,
   layers.json "selftest" harness): the FAMILIES edit re-keys gate:selftest once (§6, decision 4).
@@ -60,26 +61,29 @@ and in `testvm/test2/gate/layers.json`, gate `selftest`'s `harness`, after
 
 ## 3. Janitor rows (testvm/janitor-rules.tsv)
 
-Insert these eight lines (tab-separated, exactly as in `janitor-rules.og2.tsv` beside this file,
-which og2lib/janitor.py ROWS generates and test_og2_janitor checks) right after the line
+Insert these eight lines (Phase 2 inserted seven; row 3 came later, below. Tab-separated, exactly
+as in `janitor-rules.og2.tsv` beside this file, which must equal og2lib/janitor.py ROWS, as
+test_og2_janitor checks) right after the line
 `{HOME}/backotter-work/tmp	infra	-	keep	-` (the top infra block), above every general rule
 (`{HOME}/backotter-work/*-wt` at :91 would otherwise take og2-wt as a 21-day leftover):
 
     /bkoscratch/og2/corpus	infra	-	keep	-	*	og2's merged fuzz corpora
     /bkoscratch/og2/runs/*/*	record	days=7,fails	archive-then-delete	results	*	an og2 job's kept dir
-    /bkoscratch/og2/host-check	record	days=14	archive-then-delete	results	*	host-check fault-guest's results and logs, one unit
+    /bkoscratch/og2/host-check/*	record	days=14	archive-then-delete	results	*	one host-check fault-guest run's result and log
     /bkoscratch/og2/plant-*	cache	hours=12	delete	-	*	og2 prove's throwaway copies
     /bkoscratch/og2/warm/*	cache	days=14	delete	-	*	og2's warm cargo dirs, S4a's plain copies
     /bkoscratch/og2/vendor/*	cache	days=30	delete	-	*	og2's vendored crates, one dir per lockfile
     /bkoscratch/og2/cache/*	cache	days=30	delete	-	*	og2-plant's GOMODCACHE and builds
     {HOME}/backotter-work/og2-wt	infra	-	keep	-	*	OG2_WT, the cycle's frozen copy
 
-Row 3 (`/bkoscratch/og2/host-check`) was added after Phase 2 (Phase 2's 0a4aea80 applied the
-other seven): `host-check fault-guest` (2a74dda4) leaves `fault-guest-STAMP.{json,exit,log}` flat in
-that dir on the host it ran on, and no row reached it. The janitor's units are dirs, so the dir is
-one unit, aged by its newest file: it stays while any result is under 14 days old (the controller's
-fault-guest.json names its log and preflight trusts that record for 7 days), then all of it is
-archived to Bigfoot's results set and deleted; the next check makes the dir again (mkdir -p).
+Row 3 (`/bkoscratch/og2/host-check/*`) was added after Phase 2 (Phase 2's 0a4aea80 applied the
+other seven): each `host-check fault-guest` run leaves its `result.json`, `exit` and `log` in a
+`fault-guest-STAMP/` dir of its own there, on the host it ran on (one janitor unit each, aged on
+its own), which the row keeps 14 days: the controller's fault-guest.json names the log, host-check
+trusts that record for 7 days (hostcheck.py MAX_AGE_S) and preflight the HOST.json that follows
+for 7 more; then it is archived to Bigfoot's results set and deleted. A run before that layout
+(2a74dda4 on) left `fault-guest-STAMP.{json,exit,log}` flat in `/bkoscratch/og2/host-check`:
+files, which no row reaches (the janitor's units are dirs); remove them by hand, with the user's OK.
 
 Note: row 4 is kind `cache`, not §5.1's `leftover`: the janitor's own loader refuses
 `leftover ... delete` ("delete is for rebuildable caches (kind cache) only", janitor

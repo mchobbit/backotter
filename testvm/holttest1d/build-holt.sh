@@ -405,6 +405,8 @@ VM_LIB=$(dirname "$HERE")/vm-lib.sh; [[ -f $VM_LIB ]] || VM_LIB=$WORK/testvm/vm-
 VM_LIB_DIR=$(dirname "$VM_LIB")
 # shellcheck source=../vm-lib.sh
 . "$VM_LIB"
+# shellcheck source=illumos-cc.sh
+. "$HERE/illumos-cc.sh"
 key=$WORK/vms/$VM/id_ed25519
 [[ -f $WORK/vms-bko-build/$VM-rust.qcow2 ]] && key=$WORK/vms-bko-build/$VM.id_ed25519
 # Boot the build guest (its -rust image when there is one), on a throwaway
@@ -461,13 +463,17 @@ env="PATH=$GUEST_PATH; export PATH"
 # for it (-lgcc_eh: there is no libgcc_eh.so), as holt-cross.sh's link does (E2 step 0
 # compares the two); -static-libgcc would do nothing, rustc links with -nodefaultlibs.
 # bko-rescue (HOLT_CRATE=rescue) is linked so too.  gcc, as OmniOS's rustc links (omnios60
-# has no cc).
-if [[ $PLATFORM == illumos ]]; then
-    printf '%s\n' '#!/bin/sh' \
-        'for a do shift; if [ "$a" = -lgcc_s ]; then set -- "$@" -lgcc_eh; else set -- "$@" "$a"; fi; done' \
-        'exec gcc "$@"' | vm_ssh 'cat >/tmp/bko-cc && chmod 755 /tmp/bko-cc'
-    env+="; CARGO_TARGET_X86_64_UNKNOWN_ILLUMOS_LINKER=/tmp/bko-cc; export CARGO_TARGET_X86_64_UNKNOWN_ILLUMOS_LINKER"
-fi
+# has no cc).  The wrapper is illumos-cc.sh's vm_illumos_cc, holt-e2.sh's native tests' too.
+vm_illumos_cc "$PLATFORM"
+# illumos: a binary (FILE, a .part) whose DT_NEEDED still names libgcc_s is removed, exit 1, as
+# holt-cross.sh refuses its own (holt_e2.py unneeded): nothing else checks bko-rescue's.
+no_libgcc_s() {  # FILE
+    [[ $PLATFORM == illumos ]] || return 0
+    python3 -I "$HERE/holt_e2.py" unneeded "$1" libgcc_s >>"$LOGS/build.log" 2>&1 && return 0
+    rm -f "$1"
+    echo "build-holt: the illumos $BIN must need no libgcc_s (/tmp/bko-cc's -lgcc_eh): $(tail -n 1 "$LOGS/build.log")" >&2
+    exit 1
+}
 if ! vm_ssh "$env; command -v cargo && command -v cc" >/dev/null 2>&1; then
     echo "Installing Rust"
     # One more try after a failed install: a package fetch fails now and then
@@ -507,6 +513,7 @@ if [[ $CRATE == rescue ]]; then
     fi
     vm_ssh "/tmp/rescue/rescue/target/release/bko-rescue --version"
     vm_ssh 'cat /tmp/rescue/rescue/target/release/bko-rescue' >"$OUT/$BIN.part"
+    no_libgcc_s "$OUT/$BIN.part"
     chmod 755 "$OUT/$BIN.part"
     mv "$OUT/$BIN.part" "$OUT/$BIN"
     # The header test, in this boot, with the guest's own cc and headers.
@@ -528,6 +535,7 @@ if ! T=3600 vm_ssh "$env; cd /tmp/holt && cargo build --release --offline 2>&1" 
 fi
 vm_ssh "/tmp/holt/target/release/bko-holt --version"
 vm_ssh 'cat /tmp/holt/target/release/bko-holt' >"$OUT/bko-holt.part"
+no_libgcc_s "$OUT/bko-holt.part"
 chmod 755 "$OUT/bko-holt.part"
 mv "$OUT/bko-holt.part" "$OUT/bko-holt"
 info "$PLATFORM" "$(sha256sum "$OUT/bko-holt" | cut -d' ' -f1)" "$rv"

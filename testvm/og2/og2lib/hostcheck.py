@@ -398,8 +398,8 @@ def check_hosts(hosts, remote, now=None):
 
 def start_line(stamp, holt=None, tree=REMOTE_TREE, guest=None):
     """(the detached command, its log, its result file, its exit file) on the host."""
-    d = HOST_DIR_REMOTE
-    out, ex, log = f"{d}/fault-guest-{stamp}.json", f"{d}/fault-guest-{stamp}.exit", f"{d}/fault-guest-{stamp}.log"
+    d = f"{HOST_DIR_REMOTE}/fault-guest-{stamp}"   # (one dir a run, the janitor's unit: remote.start makes it)
+    out, ex, log = f"{d}/result.json", f"{d}/exit", f"{d}/log"
     extra = (f" --holt {shlex.quote(holt)}" if holt else "") + (f" --guest {shlex.quote(guest)}" if guest else "")
     cmd = (f"cd \"$HOME/backotter-work\" && WEAR_TAG={WEAR_TAG} ./cmp-run.sh --reserve {RESERVE[0]} {RESERVE[1]} "
            f"python3 \"{tree}/testvm/og2/host-check\" fault-guest-here --out {out} --tree \"{tree}\"{extra}; "

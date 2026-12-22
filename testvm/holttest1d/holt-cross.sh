@@ -496,10 +496,10 @@ cp "$b" "$OUT/bko-holt.part"
 if [[ $PLATFORM == openbsd ]] && ! python3 -I "$HERE/holt_e2.py" xonly "$OUT/bko-holt.part" >>"$LOGS/build.log"; then
     rm -f "$OUT/bko-holt.part"; tail -n 1 "$LOGS/build.log" >&2; exit 1
 fi
-# illumos: no gcc runtime needed (the ld wrapper's libgcc_eh.a, above).
-if [[ $PLATFORM == illumos ]] && ! python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import holt_e2
-sys.exit("libgcc_s" in " ".join(holt_e2.shape(sys.argv[2]).get("needed") or ()))' "$HERE" "$OUT/bko-holt.part"; then
-    rm -f "$OUT/bko-holt.part"; die "the illumos bko-holt still needs libgcc_s (DT_NEEDED): libgcc wasn't linked statically"
+# illumos: no gcc runtime needed (the ld wrapper's libgcc_eh.a, above): refused while its
+# DT_NEEDED names libgcc_s, or when that can't be read (holt_e2.py unneeded says which).
+if [[ $PLATFORM == illumos ]] && ! python3 -I "$HERE/holt_e2.py" unneeded "$OUT/bko-holt.part" libgcc_s >>"$LOGS/build.log" 2>&1; then
+    rm -f "$OUT/bko-holt.part"; die "the illumos bko-holt must need no libgcc_s (the ld wrapper's libgcc_eh.a): $(tail -n 1 "$LOGS/build.log")"
 fi
 chmod 755 "$OUT/bko-holt.part"
 mv "$OUT/bko-holt.part" "$OUT/bko-holt"

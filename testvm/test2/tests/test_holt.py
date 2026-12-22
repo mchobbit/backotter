@@ -2195,6 +2195,131 @@ vm_boot() {
         self.assertEqual((rc, len(calls), err), (0, 1, ""))
 
 
+# --- build-holt.sh: illumos's VM build needs no libgcc_s ------------------------------------------
+
+class BuildHoltNoLibgccS(unittest.TestCase):
+    """2026-12-21, holt:oi2610 "libgcc_s.so.1: open failed": on illumos, no_libgcc_s refuses a
+    VM-built bko-holt or bko-rescue whose DT_NEEDED still names libgcc_s, or can't be read (the
+    .part goes, exit 1: nothing lands); another platform's isn't looked at."""
+
+    BUILD_HOLT = os.path.join(WT, "testvm", "holttest1d", "build-holt.sh")
+
+    def fn(self, path, name):
+        """NAME's definition in PATH, by a sed range (its first line to the next "}" line)."""
+        p = subprocess.run(["sed", "-n", f"/^{name}() {{/,/^}}$/p", path], capture_output=True, text=True, timeout=10)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertTrue(p.stdout.startswith(f"{name}() {{"), f"{os.path.basename(path)} defines {name}")
+        return p.stdout
+
+    def guard(self, plat, needed=None, data=None):
+        """no_libgcc_s on a .part (a fixture ELF needing NEEDED, else DATA) under PLATFORM PLAT:
+        (rc, stdout, stderr, whether the .part is still there)."""
+        from test_holt_cross import elf
+        d = tempfile.mkdtemp(prefix="t2-bh-gcc-")
+        self.addCleanup(shutil.rmtree, d, True)
+        part, logs = os.path.join(d, "bko-holt.part"), os.path.join(d, "logs")
+        os.makedirs(logs)
+        if needed is not None:
+            elf(part, interp="/usr/lib/amd64/ld.so.1", needed=needed)
+        else:
+            with open(part, "wb") as f:
+                f.write(data)
+        script = "set -euo pipefail\n" + self.fn(self.BUILD_HOLT, "no_libgcc_s") + 'no_libgcc_s "$1"\necho landed\n'
+        env = dict(os.environ, PLATFORM=plat, HERE=os.path.join(WT, "testvm", "holttest1d"), LOGS=logs, BIN="bko-holt")
+        p = subprocess.run(["bash", "-c", script, "bash", part], capture_output=True, text=True, env=env, timeout=60)
+        return p.returncode, p.stdout, p.stderr, os.path.exists(part)
+
+    STATIC = ("librt.so.1", "libpthread.so.1", "libumem.so.1", "libc.so.1")   # (copland's, by hand)
+
+    def test_illumos(self):
+        self.assertEqual(self.guard("illumos", needed=self.STATIC), (0, "landed\n", "", True))
+        rc, out, err, kept = self.guard("illumos", needed=("libgcc_s.so.1",) + self.STATIC)
+        self.assertEqual((rc, out, kept), (1, "", False), err)
+        self.assertIn("build-holt: the illumos bko-holt must need no libgcc_s", err)
+        self.assertIn("DT_NEEDED names libgcc_s.so.1", err)
+        for data in (b"junk", b""):
+            rc, out, err, kept = self.guard("illumos", data=data)
+            self.assertEqual((rc, out, kept), (1, "", False), err)
+            self.assertIn("can't read its DT_NEEDED", err)
+
+    def test_other_platforms_are_not_looked_at(self):
+        for kw in (dict(needed=self.STATIC), dict(needed=("libgcc_s.so.1",) + self.STATIC), dict(data=b"junk")):
+            self.assertEqual(self.guard("freebsd", **kw), (0, "landed\n", "", True), kw)
+
+    def test_both_builds_are_checked_before_they_land(self):
+        with open(self.BUILD_HOLT, encoding="utf-8") as f:
+            text = f.read()
+        for part in ("$OUT/$BIN.part", "$OUT/bko-holt.part"):   # (bko-rescue's, bko-holt's)
+            p = re.escape(f'"{part}"')   # its copy out of the guest, the check, then its chmod and mv
+            self.assertRegex(text, rf" >{p}\n *no_libgcc_s {p}\n *chmod 755 {p}\n *mv {p} ", part)
+
+    # illumos-cc.sh's vm_illumos_cc: the guest's /tmp/bko-cc, for the VM build and E2 step 2's native tests
+    ILLUMOS_CC = os.path.join(WT, "testvm", "holttest1d", "illumos-cc.sh")
+    HOLT_E2 = os.path.join(WT, "testvm", "holttest1d", "holt-e2.sh")
+    WRAPPER = ('#!/bin/sh\n'
+               'for a do shift; if [ "$a" = -lgcc_s ]; then set -- "$@" -lgcc_eh; else set -- "$@" "$a"; fi; done\n'
+               'exec gcc "$@"\n')
+    LINKER = "; CARGO_TARGET_X86_64_UNKNOWN_ILLUMOS_LINKER=/tmp/bko-cc; export CARGO_TARGET_X86_64_UNKNOWN_ILLUMOS_LINKER"
+
+    def cc(self, plat, ssh_rc=0, e=True):
+        """vm_illumos_cc PLAT, illumos-cc.sh sourced, under set -euo pipefail (E; else -uo, holt-e2.sh's,
+        and its rc said), with a vm_ssh that keeps its command and what it was given (what the guest's
+        file would hold), then exits SSH_RC: (rc, stdout: the env after it, the command, the text; None
+        when vm_ssh never ran)."""
+        d = tempfile.mkdtemp(prefix="t2-bh-cc-")
+        self.addCleanup(shutil.rmtree, d, True)
+        stub = 'vm_ssh() { printf %s "$1" >"$D/cmd"; cat >"$D/text"; return "$SSH_RC"; }\n'
+        script = (f"set -{'e' if e else ''}uo pipefail\n" + stub + '. "$2"\n' +
+                  'env="PATH=/g; export PATH"\nvm_illumos_cc "$1"' + ("" if e else ' || echo "rc $?"') +
+                  '\nprintf "%s\\n" "$env"\n')
+        p = subprocess.run(["bash", "-c", script, "bash", plat, self.ILLUMOS_CC], capture_output=True, text=True,
+                           env=dict(os.environ, D=d, SSH_RC=str(ssh_rc)), timeout=30)
+        got = tuple(rd(os.path.join(d, n)) if os.path.exists(os.path.join(d, n)) else None for n in ("cmd", "text"))
+        return (p.returncode, p.stdout) + got
+
+    def test_illumos_cc_writes_the_wrapper(self):
+        self.assertEqual(self.cc("illumos"), (0, "PATH=/g; export PATH" + self.LINKER + "\n",
+                                              "cat >/tmp/bko-cc && chmod 755 /tmp/bko-cc", self.WRAPPER))
+        # The wrapper: each bare -lgcc_s, and nothing else, becomes -lgcc_eh (a gcc that prints its args).
+        d = tempfile.mkdtemp(prefix="t2-bh-cc-")
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "bin"))
+        wr(os.path.join(d, "bin", "gcc"), '#!/bin/sh\nfor a do printf "[%s]\\n" "$a"; done\n')
+        os.chmod(os.path.join(d, "bin", "gcc"), 0o755)
+        wr(os.path.join(d, "bko-cc"), self.WRAPPER)
+        args = ["-o", "out dir/x", "-lgcc_s", "", "-lgcc_s_x", "-Wl,-lgcc_s", "-lc", "-lgcc_s"]
+        p = subprocess.run(["sh", os.path.join(d, "bko-cc")] + args, capture_output=True, text=True, timeout=30,
+                           env=dict(os.environ, PATH=os.path.join(d, "bin") + os.pathsep + os.environ["PATH"]))
+        self.assertEqual((p.returncode, p.stdout.splitlines()),
+                         (0, [f"[{a}]" for a in ["-o", "out dir/x", "-lgcc_eh", "", "-lgcc_s_x", "-Wl,-lgcc_s", "-lc",
+                                                 "-lgcc_eh"]]), p.stderr)
+
+    def test_illumos_cc_elsewhere_nothing(self):
+        self.assertEqual(self.cc("freebsd"), (0, "PATH=/g; export PATH\n", None, None))
+
+    def test_illumos_cc_failed_write_fails_the_build(self):
+        rc, out, cmd, text = self.cc("illumos", ssh_rc=255)
+        self.assertEqual((rc, out, text), (255, "", self.WRAPPER))   # (set -e: nothing after it ran)
+        rc, out, cmd, text = self.cc("illumos", ssh_rc=255, e=False)   # (holt-e2.sh's || fail_rest)
+        self.assertEqual((rc, out), (0, "rc 255\nPATH=/g; export PATH\n"))
+
+    def test_both_vm_builds_link_through_it(self):
+        # (build-holt.sh's set -e stops on a failed write; holt-e2.sh, set -uo, says so with fail_rest)
+        for path, line, build in ((self.BUILD_HOLT, r'^vm_illumos_cc "\$PLATFORM"$', "cargo build --release --offline"),
+                                  (self.HOLT_E2, r'^vm_illumos_cc "\$PLATFORM" \|\| fail_rest ".+"$',
+                                   "cargo test --no-run --offline")):
+            with open(path, encoding="utf-8") as f:
+                text = f.read()
+            self.assertNotIn("/tmp/bko-cc &&", text, path)   # (the wrapper in one place)
+            src = re.search(r'^\. "\$HERE/illumos-cc\.sh"$', text, re.M)   # (beside the script, as its siblings)
+            call = re.search(line, text, re.M)
+            self.assertIsNotNone(src, path)
+            self.assertIsNotNone(call, path)
+            self.assertLess(src.start(), call.start(), path)
+            self.assertLess(call.start(), text.find(build), path)
+            self.assertLess(text.find('env="PATH=$GUEST_PATH; export PATH"'), call.start(), path)
+
+
 @unittest.skipUnless(modern_bash(), "needs bash 4 or newer with timeout and realpath (the test hosts')")
 class BuildHoltStdin(unittest.TestCase):
     """2026-12-15, the first bko-rescue round: `ssh HOST bash -s <<EOS` ran build-holt.sh for

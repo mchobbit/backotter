@@ -1198,10 +1198,31 @@ runtime alone and no `/usr/lib/amd64/libgcc_s.so.1` (OmniOS links it to gcc
 open failed`, t2h-20261221T1524-1430; the omnios58-built one before had gcc
 14's runpath). The cross link's wrapper turns `-lgcc_s` into gcc's
 `libgcc_eh.a` and holt-cross.sh refuses a build that still names libgcc_s; the
-VM build (build-holt.sh, bko-rescue too) links through a guest wrapper that
+VM build (build-holt.sh, bko-rescue too) and E2 step 2's native tests
+(holt-e2.sh) link through a guest wrapper (illumos-cc.sh's vm_illumos_cc) that
 turns `-lgcc_s` into `-lgcc_eh` (rustc links with `-nodefaultlibs`, so
 `-static-libgcc` alone does nothing). The runpath stays, unused. The kind
-is unchanged, so a CODE's existing illumos build is not rebuilt by itself.
+is unchanged, so a CODE's existing illumos build is not rebuilt by itself:
+holt.py never builds over `CODE/illumos/bko-holt` and copies it from any host
+that holds it, and a check build of the pinned kind in `CODE/cross/illumos/`
+is promoted on the host that holds it, so holt:oi2610's FAIL at the unchanged
+key (code and kind) is due on that build every run until holt/ changes. A
+stale build is one that `python3 -I testvm/holttest1d/holt_e2.py unneeded FILE
+libgcc_s` refuses (exit 1). Once, for a CODE whose illumos build was linked
+before d9ffa22c (on og2/20261221 CODE has changed since, 91fbd721, so there is
+nothing to do there): on every host that holds them
+(`T2_HOST_ROOT/holt-bin/CODE`), at once (one left behind is copied or promoted
+back; one that is down then must have them moved before it is next in --hosts,
+or holt.py:1029 stops the run, or, alone there, its stale build is tested),
+move `illumos/bko-holt` with `build-illumos.json`, and `cross/illumos/bko-holt`
+with `cross/build-illumos.json`, to `retired/SHA12/`, and drop their lines from
+`SHA256SUMS` and `BUILD-INFO`, as holt.py's retire() does. Never while a
+HoltTest2 run is in flight or before one is resumed: a resume trusts its
+holt.json's rc-0 build (holt.py:950-952, :977-979), builds nothing and stops
+on the missing binary (:1029, :1034), or, past its builds, its cells do
+(ht1-lib.sh:860). The other illumos cells' PASS rows keep their keys while the
+bytes under them change, and nothing makes them due: after the move,
+`t2 HoltTest2I` rebuilds it and runs all four illumos cells fresh.
 By hand on copland (b2ee33d's holt): both builds need librt, libpthread,
 libumem and libc alone; the cross build runs on oi2610, omnios58 and
 omnios60, the VM build on oi2610 and omnios60, a caught panic unwinds, and E2

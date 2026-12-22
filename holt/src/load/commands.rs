@@ -4574,6 +4574,19 @@ impl Builder<'_> {
                 );
                 return;
             }
+            // One luksFormat takes, its key all the cipher's: made, but
+            // without the integrity.
+            if inline_integrity(&c) {
+                let n = self.luks_called(&under);
+                let by = s(&seg, "integrity").map_or(String::new(), |i| format!("{i}, "));
+                self.coded_note(
+                    Note::new(
+                        NoteCode::LuksIntegrityDropped,
+                        format!("{n}: the source's LUKS2 container has inline integrity ({by}the requirement inline-hw-tags: a tag for each sector in the drive's own metadata) and comes back without it: load doesn't set integrity up (it makes the container without luksFormat's --integrity). It is still encrypted, but data changed on the disk, by a fault or by someone, is no longer noticed when it is read"),
+                    )
+                    .with("dev", n.as_str()),
+                );
+            }
             if ks.is_null()
                 && c.get("keyslots")
                     .and_then(Value::as_array)
@@ -14845,19 +14858,26 @@ fn cipher_key_max(cipher: &str) -> Option<u64> {
     }
 }
 
-/// A container with inline integrity (C, KS as `luks2_key_bits`'s; the
-/// requirement `inline-hw-tags`, cryptsetup 2.8's: the tags in the drive's
-/// own metadata, with no dm-integrity device, which load refuses, under it)
-/// that luksFormat without --integrity, all load runs, refuses: why, None
-/// when it takes it, and for any other container.  Tried on 2.7.5, 2.8.4
+/// Whether the LUKS2 content C has inline integrity: the requirement
+/// `inline-hw-tags`, cryptsetup 2.8's: the tags in the drive's own metadata,
+/// with no dm-integrity device, which load refuses, under it.
+fn inline_integrity(c: &Value) -> bool {
+    c.at(&["config_requirements", "mandatory"])
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|r| r.as_str() == Some("inline-hw-tags")))
+}
+
+/// A container with inline integrity (C, KS as `luks2_key_bits`'s) that
+/// luksFormat without --integrity, all load runs, refuses: why, None when it
+/// takes it (`luks_integrity_dropped` says so then), and for any other
+/// container.  Tried on 2.7.5, 2.8.4
 /// and 2.8.9: a key with the integrity's in it past the cipher's (XTS's 512
 /// bits and hmac-sha256's 256), and a cipher with a random IV (aes-gcm-random,
 /// aegis128-random, aes-xts-random), whatever its key.
 fn inline_integrity_refused(c: &Value, ks: &Value) -> Option<String> {
-    c.at(&["config_requirements", "mandatory"])?
-        .as_array()?
-        .iter()
-        .find(|r| r.as_str() == Some("inline-hw-tags"))?;
+    if !inline_integrity(c) {
+        return None;
+    }
     let seg = c.at(&["segments", "0"])?;
     let cipher = seg.get_str("encryption").unwrap_or("aes-xts-plain64");
     if cipher.ends_with("-random") {

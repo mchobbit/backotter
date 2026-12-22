@@ -2048,6 +2048,8 @@ never grows another disk), `pool_renamed` (`pool`, `as`),
 wiped), `release` (what holds a target is stopped first), `source_empty`
 (`disk`), `luks_pbkdf`, `luks_defaults` (`dev`: `--accept-luks-defaults`'s
 container, and what of the source's isn't kept),
+`luks_integrity_dropped` (`dev`: a LUKS2 container with inline integrity,
+the requirement `inline-hw-tags`, made anew without it),
 `kept_header_requirement` (`dev`, `requirements`: a kept LUKS2 header's
 that not every cryptsetup restores), `reformat` (`mount`,
 `from`, `to`), `token`

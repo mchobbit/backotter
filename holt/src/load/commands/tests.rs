@@ -17112,6 +17112,40 @@ fn an_inline_integrity_container_luksformat_refuses_is_refused_at_plan_time() {
     let (a, b) = (build(&layout("aes-xts-plain64", 512, inline)), build(&layout("aes-xts-plain64", 512, "")));
     assert!(a.problems.is_empty(), "{:?}", a.problems);
     assert_eq!(every_command(&a), every_command(&b));
+    // Made without its integrity: said, once, and nothing else differs.
+    let notes = |b: &Built| b.coded_notes().0;
+    let (with, without) = (notes(&a), notes(&b));
+    let said: Vec<_> = with.iter().filter(|n| n.code.as_str() == "luks_integrity_dropped").collect();
+    assert_eq!(said.len(), 1, "{:?}", a.notes);
+    assert!(said[0].fields.iter().any(|(k, v)| *k == "dev" && v.as_str() == Some("vda2")));
+    for want in ["vda2", "inline-hw-tags", "comes back without it", "--integrity"] {
+        assert!(said[0].text.contains(want), "{want}: {}", said[0].text);
+    }
+    let rest: Vec<&str> = a.notes.iter().map(String::as_str).filter(|n| *n != said[0].text).collect();
+    assert_eq!(rest, b.notes.iter().map(String::as_str).collect::<Vec<_>>());
+    assert!(!without.iter().any(|n| n.code.as_str() == "luks_integrity_dropped"));
+}
+
+/// A LUKS2 container with dm-integrity under it (`luksFormat --integrity`):
+/// its mapping sits on NAME_dif, the integrity device, not on the partition.
+/// load makes no such device, so the layout is refused, whichever way the
+/// dump tells that device's kind: never made without its integrity.
+#[test]
+fn a_dm_integrity_container_is_refused() {
+    let header = r#", "header_size": 16384, "keyslots_size": "8355840", "segments": [{"id": "0", "type": "crypt", "offset": "8388608", "size": "dynamic", "encryption": "aes-xts-plain64", "sector_size": 512, "integrity": "hmac(sha256)"}], "keyslots": [{"id": "0", "type": "luks2", "key_bits": 768, "cipher": "aes-xts-plain64", "kdf": "pbkdf2", "kdf_hash": "sha256", "kdf_iterations": 1000}], "tokens": [], "config_flags": []"#;
+    let j = data_luks(header, None, &["luks"]);
+    for dm in [r#""target": "crypt", "crypt_type": "SUBDEV""#, r#""target": "integrity""#] {
+        let j = swapped(&j, r#""slaves": ["vda2"]"#, r#""slaves": ["dm-1"]"#);
+        let j = swapped(
+            &j,
+            r#""dm_devices": ["#,
+            &format!(r#""dm_devices": [{{"name": "dm-1", "kind": "dm", "size_bytes": 1982857216, "logical_sector_size": 512, "slaves": ["vda2"], "holders": ["dm-0"], "content": null, "dm": {{"dm_name": "data_dif", "mapper_path": "/dev/mapper/data_dif", {dm}}}}}, "#),
+        );
+        let b = built_from(&j, &["--key-file", "data=/k/pw"]);
+        eprintln!("{dm}: {:#?}", b.problems);
+        assert!(b.problems.iter().any(|p| p.contains("dm-0") && p.contains("dm-1")), "{dm}: {:?}", b.problems);
+        assert!(!b.coded_notes().0.iter().any(|n| n.code.as_str() == "luks_integrity_dropped"), "{:?}", b.notes);
+    }
 }
 
 fn luks_formats(commands: &str) -> usize {

@@ -134,6 +134,7 @@ codes! {
         SourceEmpty => "source_empty",
         LuksPbkdf => "luks_pbkdf",
         LuksDefaults => "luks_defaults",
+        LuksIntegrityDropped => "luks_integrity_dropped",
         KeptHeaderRequirement => "kept_header_requirement",
         Reformat => "reformat",
         Token => "token",

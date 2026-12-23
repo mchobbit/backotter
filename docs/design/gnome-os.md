@@ -1835,7 +1835,10 @@ What the VMs could not answer:
   The x13 had no `/etc/backshot1/luks-unlock` (bs1-common's `unlock_mode`
   said "not set up to unlock from the drive"), so the record's
   `NAME:UUID:tpm2` never reached the journal check. Fixed 2026-12-23:
-  with no record, a volume this boot's `systemd-cryptsetup@NAME` journal
+  with no record, on a sysupdate image (`is_sysupdate`; elsewhere every
+  volume is still typed, as before: dump keeps a LUKS2 header by default
+  only for GNOME OS's root and Ubuntu Core's, so a TPM2 token elsewhere
+  isn't restored), a volume this boot's `systemd-cryptsetup@NAME` journal
   shows opened by its TPM2 token is `own`, and the mode `own` when every
   volume was; bs1-verify then checks those volumes (named on the baseline's
   `own:` line) at the restored boot as it does a record's

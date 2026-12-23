@@ -1999,8 +1999,12 @@ Linux later).  Built 2026-12-09 (GN10):
   `systemd-cryptsetup@NAME` journal says "TPM2 token unlocks volume"
   (`unlock_how T`), else the run is attended (`UNLOCK=attended`).  With
   no record (bs1-adopt's `luks-unlock` missing, as on x13 2026-12-18), the
-  same journal line still makes the volume own, and the mode own when every
-  volume has it.
+  same journal line still makes the volume own on a sysupdate image
+  (`is_sysupdate`), and the mode own when every volume has it.  On any other
+  system a volume with no record is typed, as before, whatever its journal
+  says: dump keeps a LUKS2 header by default only for GNOME OS's root and
+  Ubuntu Core's, so elsewhere the restore's new header has no token and the
+  restored system's first boot asks (`backshot1 cycle` refuses it).
 - **Phase 1** refuses while an update waits for its reboot, a slot is half
   written, a newer UKI waits for its first good boot, a one-shot entry is
   set, or systemd-sysupdate or fwupd is at work (`bs1-sysupdate preflight`,

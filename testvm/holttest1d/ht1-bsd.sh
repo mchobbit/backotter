@@ -1966,9 +1966,6 @@ print(hosts[0])' "$R/logs/rescue-snaps.json" 2>>"$log")
 # contract of its own (ctrun).
 rescue_rebuild() {
     local isdecoy=$1 try=$2 con=/usr/local/lib/backotter/console rc pairs=() smap=() i why wrc
-    # (Until bko-rescue reaches Done: a return before it, a harness FAIL's, skips verify too,
-    # which would boot an empty disk.)
-    RESCUE_FAILED=1
     [[ -z $geli$sr ]] || { bad "HT_VARIANT=rescue: not built for GELI or softraid sources yet"; vm_down "$rkey"; return; }
     # (phase_rebuild's decoy test, which nothing but this runs: its strings(1) found no
     # label on NetBSD's image, rt14k, where tr's words do, rt14m.)
@@ -2251,7 +2248,9 @@ phase_rebuild() {
         qemu-img create -q -f qcow2 -b "$IMG_PIN/rescuer.img" -F raw "$R/img.qcow2" 16G
         ssh-keygen -q -t ed25519 -N '' -C ht1-img -f "$R/img-key" || { bad "rescuer setup (the rescue image: no key for the run)"; return; }
         # t2-only: rescue
-        [[ -z $RESCUE ]] || rescue_config || return
+        # (Until bko-rescue reaches Done: a return before it, a harness FAIL's, skips verify too,
+        # which would boot an empty disk.)
+        if [[ -n $RESCUE ]]; then RESCUE_FAILED=1; rescue_config || return; fi
         # t2-only-end
         IMG_BOOT=1 resc_up "$rkey" "$R/img.qcow2" "$R/logs/rescuer-serial.log" "${ifw[@]}" --memory 3072 "${s_decoy[@]}" "${all_dst[@]}" --disk "$R/decoy.qcow2" --disk "$try"
     else

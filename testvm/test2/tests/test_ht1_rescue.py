@@ -174,6 +174,23 @@ class Rows(Case):
                 self.assertIn(f"sha256 {sha(HOLT / 'rescue-drive.py')} {HOLT / 'rescue-drive.py'}\n", text)
 
 
+class Verdict(Case):
+    def test_a_harness_fault_before_bko_rescue_starts_stays_one(self):
+        """verify, on the empty disks, would make the row a FAIL at the sha256 of a bko-rescue that
+        never ran, and ImgTest2 refuses that platform's image for one."""
+        for path, _, _ in self.DRIVERS:
+            line = lambda rx: re.search(rf"^{rx}\n", path.read_text(), re.M | re.S).group(0)
+            r = bash("set -uo pipefail\nfails=0 hfails=0 HARNESS_WHY= IMG_HARNESS= VARIANT=img RESCUE=1 RESCUE_FAILED=\n"
+                     + 'say() { echo "$*"; }; bad() { say "FAIL $*"; fails=$((fails + 1)); }\n' + line(r"harness\(\) \{[^\n]*")
+                     + 'rescue_config() { harness "config partition: x"; return 1; }; ht_phase_start() { :; }; ht_phase_end() { :; }\n'
+                     + "phase_rebuild() {\n" + block(path, "rescue_config || return") + "say went on\n}\n"
+                     + "phase_verify() {\n" + block(path, "verify not run") + 'bad "restored boots: no SSH"\n}\n'
+                     + "PHASES=(rebuild verify)\n" + line(r'for p in "\$\{PHASES\[@\]\}"; do(?: [^\n]*; done|\n.*?^done)')
+                     + line(r"\[\[ -n \$IMG_HARNESS \]\] \|\| [^\n]*") + 'say "RESULT: $fails; harness: $IMG_HARNESS"\n')
+            self.assertEqual((path.name, r.returncode, r.stderr), (path.name, 0, ""))
+            self.assertEqual(r.stdout.splitlines()[-1], "RESULT: 1; harness: config partition: x", (path.name, r.stdout))
+
+
 class OnTheImage(Case):
     """rescue_rebuild up to its note, with a directory for the image: the two binaries go onto it
     whole, and logs/rescue-image.txt says which it had and which the run drove."""

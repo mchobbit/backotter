@@ -1741,19 +1741,27 @@ The JSON records how each container was made but never a key.
   none, a token's slots being made for machine keys, the KDF is cryptsetup's
   default, benchmarked on this machine.  When GRUB reads /boot through a
   LUKS2 container (`GRUB_ENABLE_CRYPTODISK=y`, /boot's file system on it),
-  GRUB asks for the passphrase, and GRUB 2.12 opens no argon2 keyslot: the
-  new passphrase's keyslot takes the cost of the PBKDF2 keyslot no token
-  names with the most iterations (its hash and iterations), though an
-  argon2id keyslot comes first.  A keyslot the dump found a key file
-  opening isn't the passphrase's.  Nor is a lone PBKDF2 keyslot beside an
-  argon2 one when a key file opens the container in a keyslot nothing
-  records (crypttab's, which the dump doesn't try): it may be the key
-  file's, whose cost can be far below what a typed passphrase needs, and
-  the passphrase's own the argon2 one (GRUB 2.14 opens those).  With no
-  such keyslot it is PBKDF2 still, its iterations benchmarked on this
-  machine, and a note says so (GRUB may take longer to open it than the
-  source's).  The keys follow how the original system
-  unlocked itself (below).
+  GRUB asks for the passphrase, and GRUB before 2.14 opens no argon2
+  keyslot: the new passphrase's keyslot takes the cost of the PBKDF2
+  keyslot no token names with the most iterations (its hash and
+  iterations), though an argon2id keyslot comes first.  A keyslot the dump
+  found a key file opening, or that crypttab's `key-slot=` names for its
+  key file, isn't the passphrase's.  GRUB 2.14 and later open argon2
+  keyslots too.  With such a GRUB, or one whose version the dump doesn't
+  give, the passphrase's keyslot may be an argon2 one and every PBKDF2 one
+  beside it a key file's, whose cost can be far below what a typed
+  passphrase needs (the dump doesn't try crypttab's key file, nor one only
+  the initramfs knows of): with both kinds no cost is copied, unless
+  crypttab's `key-slot=` names a PBKDF2 one for a typed passphrase.  With
+  no PBKDF2 keyslot to copy, it is PBKDF2 still, its iterations benchmarked
+  on this machine, and a note says so and why (GRUB may take longer to open
+  it than the source's; on a machine slower than the source it may get
+  fewer iterations).  Known limits: an older GRUB with argon2 patched in is
+  taken for the release when its package has GRUB's usual name, or it isn't
+  in the system at all (Libreboot's), so a key file's PBKDF2 cost can then
+  be copied, unsaid; and of several PBKDF2 keyslots the strongest may be a
+  key file's, which costs GRUB more time than the source's did.  The keys
+  follow how the original system unlocked itself (below).
 - Tokens (systemd-tpm2, systemd-fido2, clevis) can't be restored: they're
   bound to hardware or to keys the backup doesn't hold.  `plan` lists them,
   and `status` reminds the administrator to enroll them again after the

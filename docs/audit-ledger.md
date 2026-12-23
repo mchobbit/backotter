@@ -11,7 +11,7 @@ Totals: 51 ignored audit tests. By status: held 4, needs-BSD 15, needs-owner 0, 
 | immutable-2 | `scenarios::vanilla_future_root_mounted_elsewhere` | data-loss | B3 | open | approval; Vanilla guest |
 | niche-1 | `scenarios::tinyhat::audit_niche1_fourth_partition_is_not_made_again_empty` | data-loss | B3 | open | approval; Tiny Hat guest |
 | cmds2-2 | `load::commands::tests::an_own_key_signed_loader_is_not_replaced_by_an_unsigned_one` | unbootable | B12 | open | approval; OVMF VM with custom keys |
-| crypto-3 (rest) | `load::commands::tests::a_typed_passphrase_doesnt_take_a_cheap_first_keyslots_cost` | fidelity | B9 | held | the GRUB half is fixed; the owner kept the first untokened keyslot's cost for containers GRUB doesn't read (rank 10, 2026-12-21) |
+| crypto-3 (rest) | `load::commands::tests::a_typed_passphrase_doesnt_take_a_cheap_first_keyslots_cost` | fidelity | B9 | held | the GRUB half is fixed (its known limits: docs/design/layload.md, "Encryption"); the owner kept the first untokened keyslot's cost for containers GRUB doesn't read (rank 10, 2026-12-21) |
 | cmds-4 | `realtools::load_recreates_a_hybrid_mbr` | unbootable | B5 | fixed on main | a170f8a5, review fixes 4c60ce2a; passes, no longer ignored; fsmeta/judge comparison 2026-12-19 (Notes); the B5 BIOS-PC run must still prove it (Notes) |
 | fit-1 | `realtools::partition_stage_keeps_a_hybrid_mbr` | unbootable | B5 | fixed on main | a170f8a5, review fixes 4c60ce2a (`--fit-largest`); passes, no longer ignored; the B5 BIOS-PC run must still prove it (Notes) |
 | niche-2 | `scenarios::puppy::audit_niche2_bios_booted_puppy_is_refused_or_keeps_its_boot_code` | unbootable | B5 | held | waits with B5 for a BIOS PC; no Puppy guest |

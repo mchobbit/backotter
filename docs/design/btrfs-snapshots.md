@@ -194,7 +194,10 @@ and VM images, which snapper's default configs leave out of `/`.
 3. Mounts the top level (`subvolid=5`) with `noatime`, so that reading the
    existing trees doesn't dirty their inodes.
 4. For each shared snapshot, in source ID order, one step (a `sh -c`, shown
-   in full in the plan):
+   in full in the plan; one longer than an argument may be, 128 KiB on
+   Linux, is written to `RUN_DIR/restore.sh` by a step before it and run
+   from there: some 60 nested subvolumes with the long names Docker gives
+   its own are enough, or 1500 placeholders in step 5; `Cmd::sh`, QA 23):
    - If the main restore left its directory (so the backup has it):
      `rmdir`, then `btrfs subvolume snapshot TOP/BASE TOP/PATH`, then
      `rustic-bko … restore --numeric-id --exact --clone-from

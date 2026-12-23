@@ -230,7 +230,9 @@ OUT=$3
     die "the base has no $SPINNER_THEME: build the slim with plymouth (slim-base-layer.sh; docs/design/plymouth.md, PL3)"
 [[ -d $here/layer ]] || die "missing $here/layer"
 [[ -f $here/$BCACHEFS_KEY ]] || die "missing $here/$BCACHEFS_KEY"
-command -v mksquashfs >/dev/null || die "missing mksquashfs"
+for c in mksquashfs findmnt mountpoint; do
+    command -v "$c" >/dev/null || die "missing $c"
+done
 # The four binaries, for a full build and a refresh alike: each there, and an
 # ELF of BKO_ARCH's machine (that each is static shows when it runs in the
 # image's root, check_bins_run).  Checked before anything is made, so a
@@ -255,10 +257,31 @@ check_bin_files
 kernels=("$SLIM"/rootfs/lib/modules/*/)
 [[ ${#kernels[@]} -eq 1 && -d ${kernels[0]} ]] || die "the base must have exactly one kernel in /lib/modules"
 KVER=$(basename "${kernels[0]}")
-if [[ -e $OUT ]]; then
+# mounts_under DIR: the mount points at or under DIR, one a line (findmnt's
+# TARGETs, their \xHH escapes undone).  Status 1 when findmnt fails.
+mounts_under() {
+    local all t
+    all=$(findmnt -rn -o TARGET) || return 1
+    while IFS= read -r t; do
+        t=$(printf '%b' "$t")
+        if [[ $t == "$1" || $t == "$1"/* ]]; then printf '%s\n' "$t"; fi
+    done <<<"$all"
+}
+# remove_old_out: an OUT_DIR an earlier run of this script made goes, and
+# nothing else.  A run that died can leave its chroots' binds in it, the
+# build host's own /dev among them (cleanup says so): with one mounted it is
+# refused, and the rm never leaves OUT_DIR's file system either way, so it
+# can't unlink the host's device nodes.
+remove_old_out() {
+    local left
+    [[ -e $OUT ]] || return 0
     [[ -e $OUT/.build-backotter-layer ]] || die "$OUT exists and was not made by this script"
-    rm -rf "$OUT"
-fi
+    left=$(mounts_under "$(realpath "$OUT")") || die "can't list the mounts (findmnt failed)"
+    [[ -z $left ]] ||
+        die "$OUT still has mounts from an earlier run; unmount them first, innermost first:"$'\n'"$left"
+    rm -rf --one-file-system "$OUT"
+}
+remove_old_out
 mkdir -p "$OUT"
 touch "$OUT/.build-backotter-layer"
 OUT=$(realpath "$OUT")
@@ -271,10 +294,34 @@ upper=$work/upper
 root=$work/merged
 
 mounts=()
+# cleanup (on any exit before the end): unmount what is still mounted,
+# innermost first, each with a few tries (a chroot's /dev stays busy for a
+# moment after its last process, as unmount_from says), then lazily as the
+# last resort; then say what is still mounted in OUT_DIR, if anything, so
+# that it is no surprise when the next run refuses it.  Status 1 then.
 cleanup() {
-    local i
-    for ((i = ${#mounts[@]} - 1; i >= 0; i--)); do umount "${mounts[i]}" || true; done
+    local k m n idx=("${!mounts[@]}") left
+    for ((k = ${#idx[@]} - 1; k >= 0; k--)); do
+        m=${mounts[idx[k]]}
+        n=0
+        while mountpoint -q -- "$m" && ((n++ < 5)); do
+            umount -- "$m" 2>/dev/null || sleep 1
+        done
+        if mountpoint -q -- "$m"; then
+            echo "build-backotter-layer: $m is still busy: unmounting it lazily" >&2
+            umount -l -- "$m" || true
+        fi
+    done
     mounts=()
+    if ! left=$(mounts_under "$OUT"); then
+        echo "build-backotter-layer: can't list the mounts left in $OUT (findmnt failed): check by hand" >&2
+        return 1
+    fi
+    if [[ -n $left ]]; then
+        echo "build-backotter-layer: still mounted in $OUT (unmount them by hand before the next run with it):" >&2
+        sed 's/^/  /' <<<"$left" >&2
+        return 1
+    fi
 }
 trap cleanup EXIT
 mount_on() { mount "$@"; mounts+=("${!#}"); }

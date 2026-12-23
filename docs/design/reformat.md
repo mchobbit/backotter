@@ -77,8 +77,9 @@ Out, refused by `plan` with a reason:
 - a mount point of the filesystem's (the mount's, or a folded subvolume's)
   whose fstab line the rewrite (below) wouldn't find: its type is neither the
   filesystem's own nor `auto`, alone or in a list (`ext4,auto`), or is one of
-  the latter by a label that isn't UTF-8.  A mount's line that has the new
-  type already, with nothing to fold into it, is left as it is.
+  the latter while one of the filesystem's lines is by a label that isn't
+  UTF-8.  A mount's line that has the new type already, with nothing to fold
+  into it, is left as it is.
 
 ## What happens to btrfs subvolumes
 
@@ -190,7 +191,7 @@ count as that: they are kept byte for byte through the edit (audit r2names-3).
 
 | File | Edit |
 |---|---|
-| `/etc/fstab` | The reformatted filesystem's entries: one for each mount point that's still a mount (`/` here), with the new type, options and pass (`auto` stays `auto`, and in a list of types, `ext4,auto`, the new one takes the old one's place); the folded subvolume mounts (`/home`, `/var/cache`, `/var/log`) removed.  Comments and every other line kept byte for byte |
+| `/etc/fstab` | The reformatted filesystem's entries: one for each mount point that's still a mount (`/` here), with the new type, options and pass (`auto` stays `auto`, and in a list of types, `ext4,auto`, the new one takes the old one's place); the folded subvolume mounts (`/home`, `/var/cache`, `/var/log`) removed.  Where one of them says `auto` or has a list, each must name the filesystem as the dump's fstab does: another disk's `btrfs` line for `/home` stays.  Comments and every other line kept byte for byte |
 | `/etc/kernel/cmdline` (kernel-install) | `rootflags=` cut to its generic options (gone when none are left), `rootfstype=` set to the new type if present |
 | BLS entries: `ESP/loader/entries/*.conf`, `/boot/loader/entries/*.conf` | The same on each `options` line.  Fedora's `$kernelopts` lines are left alone; their value is in `grubenv` |
 | BLS entries on the reformatted btrfs (`/boot/loader/entries/*.conf` with /boot inside a subvolume: Fedora's kernel-install writes `linux /root/boot/vmlinuz-...`) | Each path on a `linux`, `initrd` or `devicetree` line taken out of its subvolume, as for GRUB's ESP stubs (audit rewrite-4); `--check` fails one left inside |

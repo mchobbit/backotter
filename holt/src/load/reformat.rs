@@ -968,9 +968,11 @@ fn fold_mounts(
         fstab_type: String::new(),
         specs: Vec::new(),
     };
-    // Each entry's mount point, its type, and whether its spec is as fstab
-    // has it (not where bytes in it aren't UTF-8).
-    let mut types: Vec<(String, String, bool)> = Vec::new();
+    // Each entry's mount point and type, and whether every spec is as fstab
+    // has it (not where bytes in it aren't UTF-8): the boot stage goes by
+    // them all, where it finds one by `auto`.
+    let mut types: Vec<(String, String)> = Vec::new();
+    let mut told = true;
     let mut bad = false;
     for e in arr(v, &["storage", "fstab"]).iter().filter(|e| {
         s(e, "resolves_to").as_deref() == Some(n.src.as_str())
@@ -986,8 +988,8 @@ fn fold_mounts(
         types.push((
             file.clone(),
             s(e, "type").unwrap_or_else(|| n.from.clone()),
-            !spec.contains('\u{fffd}'),
         ));
+        told &= !spec.contains('\u{fffd}');
         f.specs.push(spec);
         if file == mount {
             continue;
@@ -1004,16 +1006,12 @@ fn fold_mounts(
     // it by.  MOUNT's may have the new one already, where there is nothing
     // to fold.
     let found = |file: &str| {
-        let of = || types.iter().filter(|(at, ..)| at == file);
-        of().find(|(_, ty, _)| *ty == n.from)
-            .or_else(|| of().find(|(_, ty, told)| *told && finds(ty, &n.from)))
-            .or_else(|| of().find(|(_, ty, _)| f.folded.is_empty() && ty == to))
-            .map(|(_, ty, _)| ty)
-            .ok_or_else(|| {
-                of().map(|(_, ty, _)| ty.as_str())
-                    .next()
-                    .unwrap_or_default()
-            })
+        let of = || types.iter().filter(|(at, _)| at == file);
+        of().find(|(_, ty)| *ty == n.from)
+            .or_else(|| of().find(|(_, ty)| told && finds(ty, &n.from)))
+            .or_else(|| of().find(|(_, ty)| f.folded.is_empty() && ty == to))
+            .map(|(_, ty)| ty)
+            .ok_or_else(|| of().map(|(_, ty)| ty.as_str()).next().unwrap_or_default())
     };
     for file in std::iter::once(mount).chain(f.folded.iter().map(String::as_str)) {
         if let Err(ty) = found(file) {

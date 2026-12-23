@@ -104,15 +104,15 @@ pub fn cmdline(line: &str, c: &Change) -> String {
 }
 
 /// The type fstab's line of the fields F gets, where it is one of change C's
-/// filesystem: of the old type, or, with AUTO, by `auto` or a list, of a
-/// type mount finds it by (the new one, once rewritten) and named as in the
-/// dump (or by its UUID, once rewritten).
+/// filesystem: of the old type, or, with AUTO, named as in the dump (or by
+/// its UUID, once rewritten) and of a type mount finds it by: the old one,
+/// `auto` or a list (the new one's, once rewritten).
 fn new_fstab_type(f: &[&str], c: &Change, auto: bool) -> Option<String> {
     let spec = mounts::unescape(f[0]);
     let named = c.specs.contains(&spec) || spec == format!("UUID={}", c.uuid);
     let finds = reformat::finds(f[2], &c.from) || reformat::finds(f[2], &c.to);
-    (f[2] == c.from || auto && f[2] != c.to && named && finds)
-        .then(|| reformat::fstab_type(f[2], &c.from, &c.to))
+    let ours = f[2] == c.from || auto && f[2] != c.to && finds;
+    (ours && (named || !auto)).then(|| reformat::fstab_type(f[2], &c.from, &c.to))
 }
 
 /// fstab with the reformatted filesystem's entries rewritten: its kept
@@ -121,7 +121,8 @@ fn new_fstab_type(f: &[&str], c: &Change, auto: bool) -> Option<String> {
 pub fn fstab(text: &str, c: &Change) -> Result<String, String> {
     // By `auto` and lists only where the old type's name doesn't find them
     // all: beside a line of that type, another for the same place stays.
-    fstab_by(text, c, false).or_else(|_| fstab_by(text, c, true))
+    // Each is told by its spec then, one of the old type too.
+    fstab_by(text, c, false).or_else(|e| fstab_by(text, c, true).map_err(|_| e))
 }
 
 /// `fstab`, its entries as `new_fstab_type` finds them.
@@ -2316,6 +2317,38 @@ tmpfs                                     /tmp           tmpfs   defaults,noatim
                 "{a} {b} {c}"
             );
         }
+    }
+
+    /// Where a line is found by `auto` or a list, each must name the
+    /// filesystem as the dump has it, one of the old type too (QA 54):
+    /// another disk's btrfs for /home, not mounted at boot, stays.  A label
+    /// that isn't UTF-8 can't be told then, so the plan refuses the `auto`
+    /// line beside it.
+    #[test]
+    fn an_auto_fstab_line_leaves_another_filesystems_alone() {
+        let other = "UUID=v /home btrfs noauto,user 0 0\n";
+        let mine = |a: &str, spec: &str, b: &str| {
+            format!("UUID=u / {a} subvol=/@,noatime 0 0\n{spec} /home {b} subvol=/@home 0 0\n")
+        };
+        for (a, b, want) in [
+            ("auto", "auto", "auto"),
+            ("auto", "btrfs", "auto"),
+            ("btrfs,auto", "btrfs", "xfs,auto"),
+        ] {
+            let want = format!("UUID=u\t/\t{want}\tnoatime\t0\t0\n{other}");
+            let text = mine(a, "UUID=u", b) + other;
+            assert_eq!(reformatted("btrfs", "/", &text), Ok(want), "{a} {b}");
+        }
+        let label = "LABEL=D\u{fffd}";
+        assert_eq!(
+            reformatted("btrfs", "/", &mine("btrfs", label, "btrfs")).as_deref(),
+            Ok("UUID=u\t/\txfs\tnoatime\t0\t0\n")
+        );
+        let no = "plan: --reformat /=xfs: fstab mounts / as auto, but vda2 holds btrfs; make that btrfs on the source and back up again";
+        assert_eq!(
+            reformatted("btrfs", "/", &mine("auto", label, "btrfs")),
+            Err(no.to_string())
+        );
     }
 
     // Mount points and a spec with fstab(5)'s octal escapes: a space, a tab,

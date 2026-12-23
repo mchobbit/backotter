@@ -458,7 +458,8 @@ root).*  Where this section left it open:
   no systemd and no cron
   daemon that reads `/etc/cron.d` running (exit 3: busybox's crond reads
   only its crontabs).
-- Disks: recorded by serial; one with none by its kernel name, said
+- Disks: recorded by serial, as `--only-disk` reads it (the device's
+  own, else udev's); one with none by its kernel name, said
   (names can change between boots).  Removable and USB disks are said,
   never offered.  A ZFS pool is left out by its name (`left_out`'s
   dataset form); a file system without a UUID can't be left out (record

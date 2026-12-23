@@ -1557,6 +1557,17 @@ pub fn choose_disks(
     Ok((kept, exclude))
 }
 
+/// The whole disks here, by kernel name, each with every serial
+/// --only-disk takes it by, the dump's first (`disksel::linux_serials`):
+/// what bko-backup's setup records a disk by.
+pub fn whole_disks(sys: &Sys) -> Vec<(String, Vec<String>)> {
+    blockdev::scan(sys)
+        .iter()
+        .filter(|b| is_whole_disk(b))
+        .map(|b| (b.name.clone(), crate::disksel::linux_serials(sys, b)))
+        .collect()
+}
+
 /// Why the running system needs each of DISKS (whole disks, kernel names),
 /// as (disk, why), once each: a file system it mounts at a `system_mount`
 /// is on it, through partitions, md arrays and device-mapper, or (ZFS) a
@@ -5095,6 +5106,14 @@ mod tests {
         let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
         let v = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
         let choose = |only: &[&str], exclude: &[&str]| choose_disks(&s, &v(only), &v(exclude)).map(|c| c.0);
+        assert_eq!(
+            whole_disks(&s),
+            [
+                ("nvme0n1".to_string(), v(&[])),
+                ("sda".to_string(), v(&[])),
+                ("sdb".to_string(), v(&["STICK1"])),
+            ]
+        );
         // The backup drive by kernel name, /dev path and by-id link.
         for sda in ["sda", "/dev/sda", "/dev/disk/by-id/usb-Backup_Drive-0:0"] {
             assert_eq!(choose(&["nvme0n1", "sdb"], &[]), choose(&[], &[sda]), "{sda}");

@@ -27,7 +27,21 @@ pub struct Disk {
     pub sd: bool,
     pub model: Option<String>,
     pub serial: Option<String>,
+    /// The others bko-holt reads for it, which `--only-disk` takes too
+    /// (udev's; `disksel::linux_serials`).
+    pub other_serials: Vec<String>,
     pub size_bytes: u64,
+}
+
+impl Disk {
+    /// Every serial `--only-disk` takes it by, the one shown first.
+    pub fn serials(&self) -> Vec<String> {
+        self.serial
+            .iter()
+            .chain(&self.other_serials)
+            .cloned()
+            .collect()
+    }
 }
 
 /// What the machine shows, gathered once (`facts::gather`).

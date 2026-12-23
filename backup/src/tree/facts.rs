@@ -2,13 +2,14 @@
 //! tool's namespace, fstab, each block device's whole disks (sysfs: a
 //! partition's parent, a stacked device's `slaves`, to devices with a
 //! `device` of their own; loop and other virtual devices rest on none),
-//! the disks' removable, USB and SD marks, model, serial and size, the
+//! the disks' removable, USB and SD marks, model, serials and size, the
 //! file system UUIDs udev links, and each imported pool's vdevs
 //! (`zpool list -vHP`, only when a ZFS file system is mounted).
 //! Read-only.
 
 use super::others::{Disk, Facts};
 use crate::tool;
+use bko_holt::sys::Sys;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::Duration;
@@ -97,19 +98,32 @@ fn walk(k: &str, depth: u32, out: &mut BTreeSet<String>) {
     }
 }
 
-fn disk(name: &str) -> Disk {
-    let b = Path::new("/sys/block").join(name);
+fn disk(sys: &Sys, name: &str, serials: Vec<String>) -> Disk {
+    let b = sys.p(&format!("/sys/block/{name}"));
     let dev = b.join("device");
+    let mut serials = serials.into_iter();
     Disk {
         removable: read_trim(&b.join("removable")).as_deref() == Some("1"),
         usb: std::fs::canonicalize(&b).is_ok_and(|p| p.to_string_lossy().contains("/usb")),
         sd: name.starts_with("mmcblk") && read_trim(&dev.join("type")).as_deref() == Some("SD"),
         model: read_trim(&dev.join("model")),
-        serial: read_trim(&dev.join("serial")),
+        serial: serials.next(),
+        other_serials: serials.collect(),
         size_bytes: read_trim(&b.join("size"))
             .and_then(|s| s.parse::<u64>().ok())
             .map_or(0, |s| s.saturating_mul(512)),
     }
+}
+
+/// The disks USED, with the serials bko-holt's `--only-disk` takes each by.
+fn disks(sys: &Sys, used: BTreeSet<String>) -> BTreeMap<String, Disk> {
+    let mut serials: BTreeMap<_, _> = bko_holt::report::whole_disks(sys).into_iter().collect();
+    used.into_iter()
+        .map(|d| {
+            let x = disk(sys, &d, serials.remove(&d).unwrap_or_default());
+            (d, x)
+        })
+        .collect()
 }
 
 /// `zpool list -vHP`'s vdev paths by pool.
@@ -225,19 +239,22 @@ pub fn gather() -> Result<Facts, String> {
         .collect();
     for k in devs {
         let ds = disks_under(&k);
-        for d in &ds {
-            if !f.disks.contains_key(d) {
-                f.disks.insert(d.clone(), disk(d));
-            }
-        }
         f.disks_of.insert(k, ds);
     }
+    let used = f.disks_of.values().flatten().cloned().collect();
+    f.disks = disks(&Sys::host(), used);
     Ok(f)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bko_holt::sys::FakeRunner;
+    use bko_holt::testutil::Tree;
+
+    fn v(a: &[&str]) -> Vec<String> {
+        a.iter().map(ToString::to_string).collect()
+    }
 
     #[test]
     fn zpool_list() {
@@ -279,6 +296,58 @@ mod tests {
         assert_eq!(udev_unescape("a\\x2"), "a\\x2");
         assert_eq!(udev_unescape("a\\x2é"), "a\\x2é");
         assert_eq!(udev_unescape("plain"), "plain");
+    }
+
+    /// Each serial bko-holt reads: a virtio disk's own, udev's for a SATA
+    /// or SCSI disk whose driver gives none (Linux before 7.1), and udev's
+    /// after the driver's when it gives one.
+    #[test]
+    fn serials_as_only_disk_takes_them() {
+        let t = Tree::new("bkob-serials");
+        let udev = |n: &str| format!("/run/udev/data/b{n}");
+        for (d, devno) in [
+            ("vda", "254:0"),
+            ("sda", "8:0"),
+            ("sdb", "8:16"),
+            ("sdc", "8:32"),
+        ] {
+            t.disk(d, devno, &[0u8; 4096], 512)
+                .dir(&format!("/sys/block/{d}/device"));
+        }
+        t.file("/sys/block/vda/serial", "BKO-SYS\n")
+            .file(&udev("254:0"), "E:ID_SERIAL=BKO-SYS\n")
+            .file(
+                &udev("8:0"),
+                "E:ID_SERIAL=WDC_WD10_WD-1234\nE:ID_SERIAL_SHORT=WD-1234\n",
+            )
+            .file("/sys/block/sdb/device/serial", " Z1Z0ABCD \n")
+            .file(
+                &udev("8:16"),
+                "E:ID_SERIAL=35000c500a1b2c3d4\nE:ID_SERIAL_SHORT=5000c500a1b2c3d4\n",
+            );
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let used = ["vda", "sda", "sdb", "sdc"].map(str::to_string).into();
+        let d = disks(&sys, used);
+        let of = |n: &str| (d[n].serial.clone().unwrap_or_default(), d[n].serials());
+        assert_eq!(of("vda"), ("BKO-SYS".into(), v(&["BKO-SYS"])));
+        assert_eq!(
+            of("sda"),
+            ("WD-1234".into(), v(&["WD-1234", "WDC_WD10_WD-1234"]))
+        );
+        assert_eq!(
+            of("sdb"),
+            (
+                "Z1Z0ABCD".into(),
+                v(&["Z1Z0ABCD", "5000c500a1b2c3d4", "35000c500a1b2c3d4"])
+            )
+        );
+        assert_eq!(of("sdc"), (String::new(), v(&[])));
+        for (name, x) in &d {
+            for s in x.serials() {
+                let taken = bko_holt::report::choose_disks(&sys, &[s.clone()], &[]);
+                assert_eq!(taken.unwrap().0, [name.clone()], "{s}");
+            }
+        }
     }
 
     /// On this machine: every disk under its root device is a whole disk.

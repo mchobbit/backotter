@@ -47,7 +47,8 @@ pub struct Disk {
     pub name: String,
     /// `vdb (Samsung SSD 990, 1 TiB, serial S7...)`.
     pub shown: String,
-    pub serial: Option<String>,
+    /// Every serial `--only-disk` takes it by.
+    pub serials: Vec<String>,
     pub role: Role,
     pub fss: Vec<Fs>,
 }
@@ -144,7 +145,7 @@ pub fn survey(facts: &Facts, needed: &[(String, String)], target: Option<&str>) 
             };
             Disk {
                 shown: shown(facts, &name),
-                serial: x.and_then(|x| x.serial.clone()),
+                serials: x.map(|x| x.serials()).unwrap_or_default(),
                 fss: by_disk.get(&name).cloned().unwrap_or_default(),
                 role,
                 name,
@@ -207,8 +208,8 @@ pub fn shown(facts: &Facts, d: &str) -> String {
 /// can change when disks are added or moved; bko-holt's `--only-disk`
 /// takes both).
 pub fn record_id(d: &Disk) -> (String, Option<String>) {
-    match d.serial.as_deref().filter(|s| serial_ok(s)) {
-        Some(s) => (s.to_string(), None),
+    match d.serials.iter().find(|s| serial_ok(s)) {
+        Some(s) => (s.clone(), None),
         None => (
             d.name.clone(),
             Some(format!(
@@ -235,15 +236,19 @@ pub enum Choice {
     LeaveOut,
 }
 
-/// Whether answer entry E names disk D: its serial, kernel name, `/dev/`
-/// path or a by-id link the facts can't check (taken as its serial's).
+/// Whether answer entry E names disk D: a serial of its, kernel name,
+/// `/dev/` path or a by-id link the facts can't check (taken as its
+/// serial's: `ata-MODEL_SERIAL`, `virtio-SERIAL`).
 pub fn names_disk(e: &str, d: &Disk) -> bool {
     e == d.name
         || e.strip_prefix("/dev/") == Some(d.name.as_str())
-        || d.serial.as_deref().is_some_and(|s| {
+        || d.serials.iter().any(|s| {
             e == s
-                || e.strip_prefix("/dev/disk/by-id/")
-                    .is_some_and(|l| l.ends_with(&format!("_{s}")) || l == s)
+                || e.strip_prefix("/dev/disk/by-id/").is_some_and(|l| {
+                    l.ends_with(&format!("_{s}"))
+                        || l == s
+                        || l.split_once('-').is_some_and(|(_, id)| id == s)
+                })
         })
 }
 
@@ -456,14 +461,41 @@ pub(crate) mod tests {
         assert!(why.unwrap().contains("no serial"));
     }
 
+    /// Every serial bko-holt reads names the disk; the first that
+    /// `--only-disk` can be given is recorded.
+    #[test]
+    fn every_serial() {
+        let mut f = facts();
+        let vda = f.disks.get_mut("vda").unwrap();
+        vda.serial = Some("S A".into());
+        vda.other_serials = vec!["S_A".into(), "M_S_A".into()];
+        let d = survey(&f, &needed(), Some("u-sdc1"));
+        assert_eq!(record_id(&d[0]), ("S_A".into(), None));
+        for yes in ["S A", "S_A", "M_S_A", "/dev/disk/by-id/ata-M_S_A"] {
+            assert!(names_disk(yes, &d[0]), "{yes}");
+        }
+        assert!(!names_disk("S_A", &d[1]));
+    }
+
     #[test]
     fn answer_names() {
         let d = survey(&facts(), &needed(), Some("u-sdc1"));
         let vdb = &d[1];
-        for yes in ["vdb", "/dev/vdb", "SB", "/dev/disk/by-id/ata-M_SB"] {
+        for yes in [
+            "vdb",
+            "/dev/vdb",
+            "SB",
+            "/dev/disk/by-id/ata-M_SB",
+            "/dev/disk/by-id/virtio-SB",
+        ] {
             assert!(names_disk(yes, vdb), "{yes}");
         }
-        for no in ["vdb1", "SA", "/dev/disk/by-id/ata-M_SBX"] {
+        for no in [
+            "vdb1",
+            "SA",
+            "/dev/disk/by-id/ata-M_SBX",
+            "/dev/disk/by-id/virtio-XSB",
+        ] {
             assert!(!names_disk(no, vdb), "{no}");
         }
         assert!(names_fs("/srv", &vdb.fss[0]));

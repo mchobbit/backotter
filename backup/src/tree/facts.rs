@@ -2,8 +2,8 @@
 //! tool's namespace, fstab, each block device's whole disks (sysfs: a
 //! partition's parent, a stacked device's `slaves`, to devices with a
 //! `device` of their own; loop and other virtual devices rest on none),
-//! the disks' removable, USB and SD marks, model, serials and size, the
-//! file system UUIDs udev links, and each imported pool's vdevs
+//! every whole disk's marks (removable, USB, SD), model, serials and size,
+//! the file system UUIDs udev links, and each imported pool's vdevs
 //! (`zpool list -vHP`, only when a ZFS file system is mounted).
 //! Read-only.
 
@@ -115,9 +115,17 @@ fn disk(sys: &Sys, name: &str, serials: Vec<String>) -> Disk {
     }
 }
 
-/// The disks USED, with the serials bko-holt's `--only-disk` takes each by.
-fn disks(sys: &Sys, used: BTreeSet<String>) -> BTreeMap<String, Disk> {
+/// The disks USED, and every other whole disk with a `device` (one that no
+/// link or mount leads to may still be one the system needs: a PV of its
+/// volume group), with the serials bko-holt's `--only-disk` takes each by.
+fn disks(sys: &Sys, mut used: BTreeSet<String>) -> BTreeMap<String, Disk> {
     let mut serials: BTreeMap<_, _> = bko_holt::report::whole_disks(sys).into_iter().collect();
+    used.extend(
+        serials
+            .keys()
+            .filter(|d| sys.exists(&format!("/sys/block/{d}/device")))
+            .cloned(),
+    );
     used.into_iter()
         .map(|d| {
             let x = disk(sys, &d, serials.remove(&d).unwrap_or_default());
@@ -249,6 +257,7 @@ pub fn gather() -> Result<Facts, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::setup::disks::{record_id, survey};
     use bko_holt::sys::FakeRunner;
     use bko_holt::testutil::Tree;
 
@@ -348,6 +357,71 @@ mod tests {
                 assert_eq!(taken.unwrap().0, [name.clone()], "{s}");
             }
         }
+    }
+
+    /// A whole disk that is a PV of volume group vg0: its label, and the
+    /// group's metadata in one area at 4096.
+    fn pv() -> Vec<u8> {
+        let vg = b"vg0 {\nid = \"Yb3kFa-0Pz1-AbCd-EfGh-IjKl-MnOp-QrStUv\"\nseqno = 2\n}\n";
+        let mut b = vec![0u8; 1 << 20];
+        let mut put = |at: usize, d: &[u8]| b[at..at + d.len()].copy_from_slice(d);
+        put(512, b"LABELONE");
+        put(512 + 20, &32u32.to_le_bytes());
+        put(512 + 24, b"LVM2 001Hc7n2maaaabbbbccccddddeeeeffffff");
+        put(512 + 88, &4096u64.to_le_bytes());
+        put(512 + 96, &(1u64 << 19).to_le_bytes());
+        put(4096 + 4, b" LVM2 x[5A%r0N*>");
+        put(4096 + 32, &(1u64 << 19).to_le_bytes());
+        put(4096 + 40, &512u64.to_le_bytes());
+        put(4096 + 48, &(vg.len() as u64).to_le_bytes());
+        put(4096 + 512, vg);
+        b
+    }
+
+    /// A whole disk just added to the system's volume group (`vgextend vg0
+    /// /dev/sdb`): no udev link names it and no mount leads to it, but the
+    /// system needs it, and bko-holt refuses a dump without it.  So setup
+    /// records it; a plain empty disk (sdc) it doesn't.
+    #[test]
+    fn a_disk_nothing_leads_to() {
+        let t = Tree::new("bkob-vgextend");
+        for (d, devno, image) in [
+            ("sda", "8:0", pv()),
+            ("sdb", "8:16", pv()),
+            ("sdc", "8:32", vec![0u8; 4096]),
+        ] {
+            t.disk(d, devno, &image, 512).file(
+                &format!("/sys/block/{d}/device/serial"),
+                format!("SN-{d}\n"),
+            );
+        }
+        t.disk("dm-0", "253:0", &[0u8; 4096], 512)
+            .file(
+                "/sys/block/dm-0/dm/uuid",
+                "LVM-Yb3kFa0Pz1AbCdEfGhIjKlMnOpQrStUvr00t00aaaabbbbccccddddeeeeffffff\n",
+            )
+            .file("/sys/block/dm-0/slaves/sda", "")
+            .file(
+                "/proc/self/mountinfo",
+                "26 1 253:0 / / rw - ext4 /dev/mapper/vg0-root rw\n",
+            );
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        // The mount leads to sda alone.
+        let f = Facts {
+            disks: disks(&sys, ["sda".to_string()].into()),
+            ..Facts::default()
+        };
+        let all: Vec<String> = f.disks.keys().cloned().collect();
+        let needed = bko_holt::report::needed_by_system(&sys, &all, true);
+        let ids: Vec<String> = survey(&f, &needed, None)
+            .iter()
+            .map(|d| record_id(d).0)
+            .collect();
+        assert_eq!(ids, ["SN-sda", "SN-sdb"]);
+        let taken = bko_holt::report::choose_disks(&sys, &ids, &[]);
+        assert_eq!(taken.unwrap().0, ["sda", "sdb"]);
+        let short = bko_holt::report::choose_disks(&sys, &ids[..1], &[]);
+        assert!(short.unwrap_err().contains("--only-disk leaves out sdb"));
     }
 
     /// On this machine: every disk under its root device is a whole disk.

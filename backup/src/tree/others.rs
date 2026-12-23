@@ -55,6 +55,7 @@ pub struct Facts {
     pub resolve: BTreeMap<String, String>,
     /// Each block device's whole disks, through partitions and stacks.
     pub disks_of: BTreeMap<String, Vec<String>>,
+    /// Every whole disk, in use or not.
     pub disks: BTreeMap<String, Disk>,
     /// A block device's file system UUID.
     pub uuid_of: BTreeMap<String, String>,

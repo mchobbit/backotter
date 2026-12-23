@@ -359,7 +359,8 @@ refuses: see setup step 11).
 3. **What is backed up.**  Every file system the system mounts or names
    in fstab (and every ZFS dataset of its pools), listed by disk with
    model, size and serial.  The internal disks the system needs (dump's
-   `needed_by_system`) are recorded and can't be left out.  For every
+   `needed_by_system`, asked about every whole disk: one just added to
+   the volume group too) are recorded and can't be left out.  For every
    other internal disk (not removable, or named in fstab without
    `nofail`) the user either records it or leaves out each of its file
    systems by name; a left-out one is recorded by UUID in `config.json`

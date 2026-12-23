@@ -789,7 +789,10 @@ impl Rustic {
             })
         };
         answers()?;
-        if c.findings.unread_trees > 0 {
+        // A tree the index lacks stops it too: with no pack damaged,
+        // `check --repair` tags its snapshot and reads again.
+        let gone = every && c.findings.missing_trees > 0 && !c.findings.damaged().is_empty();
+        if c.findings.unread_trees > 0 || gone {
             c.findings.add_packs(self.read_by_name(ids, every)?);
         }
         let doubtful: Vec<String> = c
@@ -1356,6 +1359,28 @@ mod tests {
             );
         }
         assert_eq!(*read.borrow(), [TREE, TREE]);
+        // A tree the index lacks stops it as well: with a damaged pack beside
+        // it, a whole read reads all by name (`check --repair` reads once
+        // only then).
+        let gone = "[ERROR] error checking trees : Tree ID `0a5a616e` not found in index\n";
+        let missing = format!(
+            "[ERROR] pack {} mark: no mark is referenced by the index with size 9 but not present!\n",
+            &DATA[..8]
+        );
+        for (said, by_name) in [(format!("{missing}{gone}"), true), (gone.into(), false)] {
+            let t = bko_holt::testutil::TempDir::new("bkob-byname");
+            let mut r = as_rustic(&t, &said, &unread);
+            r.on_drive(Box::new(Fake {
+                pack: PackRead::Lost("bad sector".into()),
+                answers: 9.into(),
+                read: Rc::default(),
+            }));
+            let c = r.check(&[SNAP.into()], ReadData::All).unwrap();
+            assert_eq!(c.findings.missing_trees, 1);
+            assert_eq!(t.path().join("named").exists(), by_name);
+            let ids: &[&str] = if by_name { &[DATA, TREE] } else { &[] };
+            assert_eq!(c.findings.damaged(), ids);
+        }
         // Without `--read-data` no pack is read.
         let calls = || std::fs::read_to_string(t.path().join("calls")).unwrap();
         let before = calls().lines().count();

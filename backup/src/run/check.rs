@@ -184,6 +184,18 @@ fn repair(
             decide::whole_packs(&packs, &known).map_err(|e| failed("repair", e))?
         }
     };
+    // A pack beside them that couldn't be read, and isn't known to be
+    // damaged: left in, it would go with the mark.
+    let unread: Vec<&str> = c.findings.unreadable().map(|p| p.line.as_str()).collect();
+    if !unread.is_empty() {
+        return Err(failed(
+            "check_failed",
+            format!(
+                "nothing is repaired and the repository stays marked damaged, since not every pack could be read: {}",
+                unread.join("; ")
+            ),
+        ));
+    }
     // 2. It stands for any read owed.
     let tagged: Vec<String> = snaps
         .iter()

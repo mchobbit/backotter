@@ -7,8 +7,9 @@
 //! as root: a pack rustic-bko can't read is one with no right to read it.
 //!
 //! A bad sector under an old data pack: damage, and `check --repair` takes
-//! the pack out; a pack that reads the second time: no finding; a drive
-//! that doesn't answer: exit 1, nothing marked, nothing moved.
+//! the pack out; one more that can't be read for another reason: no repair;
+//! a pack that reads the second time: no finding; a drive that doesn't
+//! answer: exit 1, nothing marked, nothing moved.
 
 #![allow(
     clippy::too_many_lines,
@@ -453,6 +454,34 @@ fn a_bad_sector_is_damage() {
         said.iter().any(|l| l.contains("read again whole")),
         "{said:?}"
     );
+    check(&mut t, true, false).unwrap();
+}
+
+/// QA 13: a repair with a pack left that couldn't be read isn't one: the
+/// mark stays, nothing is moved; what the drive lost goes with the corrupt
+/// one.
+#[test]
+fn a_repair_leaves_no_pack_unread() {
+    let tmp = TempDir::new("bkob-qa13");
+    let Some(mut t) = machine(&tmp) else { return };
+    let corrupt = backed_up(&mut t, "a", 11);
+    let unread = backed_up(&mut t, "b", 13);
+    backed_up(&mut t, "c", 15);
+    damage(&pack_at(&t.repo, &corrupt));
+    mode(&pack_at(&t.repo, &unread), 0o000);
+    // Not the drive's word on the second.
+    for _ in 0..2 {
+        let text = fails(&mut t, false, true, Exit::Failed, "check_failed");
+        assert!(text.contains(&unread) && text.contains("denied"), "{text}");
+        assert!(mark(&t).unwrap().contains(&corrupt));
+        assert!(!taken_out(&t, &corrupt) && !taken_out(&t, &unread));
+    }
+    // A bad sector under it.
+    t.faults.borrow_mut().bad = vec![unread.clone()];
+    check(&mut t, false, true).unwrap();
+    assert_eq!(mark(&t), None);
+    assert!(taken_out(&t, &corrupt) && taken_out(&t, &unread));
+    passes(&mut t);
     check(&mut t, true, false).unwrap();
 }
 

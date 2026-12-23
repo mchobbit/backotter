@@ -815,6 +815,9 @@ this spec left it open, and what later steps fill in:
   machine's `damaged-packs/ID` (kept), then `repair index`, inside
   step 14's items 1-6.  A whole read whose only errors are blobs the
   index lacks (a repair stopped after its move) continues to item 5.
+  With damaged packs and others that couldn't be read (Run step 13:
+  neither whole nor damaged), nothing is taken out: the mark is written
+  and stays, exit 1 with the unread packs' names.
 - The damage mark is a state file `damaged` (its repository ID, packs,
   when, by what); one for another repository is ignored.  `check`
   marks too, never untags.

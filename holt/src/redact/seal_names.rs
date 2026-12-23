@@ -1,6 +1,7 @@
 use super::redactor::Redactor;
 use super::scrub::contains_word;
 use super::seal::Sealer;
+use super::shapes::UNABLE;
 use super::tables::{GENERIC_LABELS, release_label, sysupdate_slot_label};
 use super::{Edge, Kind, Sub};
 use crate::report::udev_encode;
@@ -308,6 +309,15 @@ impl Sealer {
                     format!("/home/{pseudo}"),
                     Edge::Right,
                 );
+                // The same in a btrfs subvolume's path and in udisks' mount
+                // points.
+                for pre in ["@home/", "/media/"] {
+                    self.sub(
+                        format!("{pre}{orig}"),
+                        format!("{pre}{pseudo}"),
+                        Edge::Right,
+                    );
+                }
                 if !wordy {
                     self.name_bin_after("/home/", orig, &pseudo, Some(Edge::Right));
                 }
@@ -364,8 +374,24 @@ impl Sealer {
     /// A value too short to replace wherever it appears (an sftp folder,
     /// `/zelda`), replaced in FORMS only: [before, the value as written
     /// there, after], each with the value's pseudonym (a secret's, the
-    /// one it has as a path when it has one) between the same two.
+    /// one it has as a path when it has one) between the same two.  A
+    /// server's bare name (`//nas`, `nas:/`) and a login name (`amy@`) alike,
+    /// unless it is replaced as a word already.
     pub(super) fn keyed(&mut self, kind: Kind, orig: &str, forms: &[[String; 3]]) {
+        let tag = match kind {
+            Kind::Hostname => "host",
+            Kind::User => "user",
+            _ => "secret",
+        };
+        if tag != "secret" {
+            if kind == Kind::Hostname && self.generic_host(orig) {
+                self.kept(kind, orig, "an installer's or the system's default");
+                return;
+            }
+            if self.word_sub(orig) || self.c.os_words.contains(&orig.to_ascii_lowercase()) {
+                return;
+            }
+        }
         let pseudo = match self
             .r
             .entries
@@ -374,37 +400,73 @@ impl Sealer {
         {
             Some(e) => e.pseudonym.clone(),
             None => {
-                let p = self.next("secret", |n| vec![format!("REDACTED{n}")])[0].clone();
+                let p = self.next(tag, |n| {
+                    vec![if tag == "secret" {
+                        format!("REDACTED{n}")
+                    } else {
+                        format!("{tag}{n}")
+                    }]
+                })[0]
+                    .clone();
                 self.entry(kind, orig, &p);
                 p
             }
         };
+        if tag != "secret" {
+            // A name's way back is its pseudonym alone: that of " by user1"
+            // would take " by user10" with it.
+            self.whole(kind, orig, &pseudo);
+        }
         for [before, value, after] in forms {
-            self.sub(
-                format!("{before}{value}{after}"),
-                format!("{before}{pseudo}{after}"),
-                Edge::Right,
-            );
+            // `amy@nas`: each side's form leaves the '@' to the other.
+            let (after, edge) = match (before.as_str(), after.as_str()) {
+                (_, a) if tag == "secret" => (a, Edge::Right),
+                ("", "@") | ("@", "") => ("", Edge::Login),
+                ("", ":/") => (":/", Edge::Login),
+                ("", ",") => ("", Edge::List),
+                // A folder there may be named after the user too.
+                ("/media/", "") => ("", Edge::Right),
+                (_, "") => ("", Edge::Name),
+                (_, a) => (a, Edge::Left),
+            };
+            let from = format!("{before}{value}{after}");
+            let to = format!("{before}{pseudo}{after}");
+            if tag == "secret" {
+                self.sub(from, to, edge);
+            } else {
+                self.text_form(from, to, edge);
+            }
+        }
+    }
+
+    /// An IP address with the words mount.cifs prints right after it.
+    pub(super) fn unspaced(&mut self, ip: &str) {
+        if ip.contains('@') {
+            return;
+        }
+        let entry = self.r.entries.iter().find(|e| e.original == ip);
+        if let Some(p) = entry.map(|e| e.pseudonym.clone()) {
+            let (from, to) = (format!("{ip}{UNABLE}"), format!("{p}{UNABLE}"));
+            self.sub(from, to, Edge::Left);
         }
     }
 
     /// A string to strip: `stripped1`, `stripped2`... anywhere it appears.
     pub(super) fn strip(&mut self, orig: &str) {
-        if self
-            .r
-            .entries
-            .iter()
-            .any(|e| e.kind == Kind::Id && e.original == orig)
-        {
-            return;
-        }
         let p = self.next("stripped", |n| vec![format!("stripped{n}")])[0].clone();
         self.entry(Kind::Id, orig, &p);
         self.r.stripped.push(p.clone());
         self.name_bin(orig, &p);
+        // A key file's folder holds it: the file's name alone is replaced
+        // then (`path`), not the whole path, which keeps the folder.
+        self.r
+            .subs
+            .retain(|s| !(s.edge == Edge::Any && s.to.contains("/keyfile") && s.to.contains(orig)));
         // In values and text wherever it is, but never in an object key:
-        // bko-holt's keys are its own words, not the user's.
-        if !self.r.subs.iter().any(|s| s.from == orig) {
+        // bko-holt's keys are its own words, not the user's.  Inside words
+        // as well where it is a name that is replaced as a word.
+        let any = |s: &Sub| s.from == orig && s.edge == Edge::Any;
+        if !self.r.subs.iter().any(any) {
             self.r.subs.push(Sub {
                 from: orig.to_string(),
                 to: p,

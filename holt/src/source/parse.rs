@@ -380,28 +380,32 @@ pub struct ScanPool {
     pub said: String,
 }
 
+/// The pools in TEXT, `zpool import`'s listing.  Only the first `id:` and
+/// `state:` after a `pool:` line are that pool's: zpool prints them there,
+/// and free text (a pool's comment) further down.  A name may end in a
+/// blank, which is kept.
 pub fn import_scan(text: &str) -> Vec<ScanPool> {
     let mut out: Vec<ScanPool> = Vec::new();
     for l in text.lines() {
-        let t = l.trim();
-        let Some((k, v)) = t.split_once(':') else {
+        let Some((k, v)) = l.trim_start().split_once(':') else {
             continue;
         };
+        let name = v.strip_prefix(' ').unwrap_or(v);
         let v = v.trim();
         match k {
             "pool" => out.push(ScanPool {
-                name: v.to_string(),
+                name: name.to_string(),
                 id: String::new(),
                 state: String::new(),
                 said: String::new(),
             }),
             "id" => {
-                if let Some(p) = out.last_mut() {
+                if let Some(p) = out.last_mut().filter(|p| p.id.is_empty()) {
                     p.id = v.to_string();
                 }
             }
             "state" => {
-                if let Some(p) = out.last_mut() {
+                if let Some(p) = out.last_mut().filter(|p| p.state.is_empty()) {
                     p.state = v.to_string();
                 }
             }
@@ -474,6 +478,26 @@ pub fn zfs_get(text: &str) -> Vec<(String, BTreeMap<String, String>)> {
         }
     }
     out
+}
+
+/// An absolute PATH as the kernel lists it when no link is in it: without
+/// a slash at its end or a second one (`/home/`, `//home`).
+pub fn plain_path(path: &str) -> String {
+    if !path.starts_with('/') {
+        return path.to_string();
+    }
+    let parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+    format!("/{}", parts.join("/"))
+}
+
+/// TEXT's fstab lines, their mount points as `plain_path` has them: they are
+/// put in order, and compared with others.
+pub fn fstab(text: &str) -> Vec<crate::mounts::FstabEntry> {
+    let mut lines = crate::mounts::parse_fstab(text);
+    for e in &mut lines {
+        e.file = plain_path(&e.file);
+    }
+    lines
 }
 
 /// `zfs list -H -o C1,C2...`'s rows (tab-separated).

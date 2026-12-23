@@ -13,8 +13,8 @@
 //!   2. `redact::redact`, the dump on its own; twice, and both must be the
 //!      same bytes;
 //!   3. e-mail addresses in string values (kernel build signatures such as
-//!      NetBSD's) become `builder-at-redacted`, which redact.rs has no kind
-//!      for; a systemd-sysupdate match pattern
+//!      NetBSD's, which redact.rs keeps) become `builder-at-redacted`; a
+//!      systemd-sysupdate match pattern
 //!      (`boot.sysupdate.transfers[].source.match_pattern[]`, and target's)
 //!      whose every '@' is a specifier (`gnomeos_@v.efi`) is no address and
 //!      stays; a disk's serial in an EFI load option's bytes (the
@@ -113,10 +113,11 @@ fn replace_word(s: &str, host: &str, to: &str, n: &mut usize) -> String {
     out + &s[last..]
 }
 
-/// redact.rs leaves `os` as it is, but the kernel's version strings can
-/// hold the guest's own hostname, which it replaced everywhere else (a build
-/// signature, user@HOST:/usr/obj; a hostname that is Debian's release tag):
-/// the pseudonym there too, or the dump shows which name it stands for.
+/// The kernel's version strings in `os` can hold the guest's own hostname,
+/// which redact.rs replaced everywhere else (a build signature,
+/// user@HOST:/usr/obj; a hostname that is Debian's release tag): the
+/// pseudonym there too, or the dump shows which name it stands for.  A
+/// backstop since redact.rs replaces it there itself.
 fn scrub_kernel_hosts(v: &Value, r: &bko_holt::redact::Redactor, n: &mut usize) -> Value {
     let hosts: Vec<_> = r
         .entries
@@ -830,8 +831,16 @@ fn a_hostname_in_the_kernels_version_strings() {
     )
     .unwrap();
     let (red, r) = bko_holt::redact::redact(&d);
+    // redact.rs replaces it there itself; the backstop, on what an older one
+    // left, does the same.
     let mut n = 0;
-    let v = scrub_kernel_hosts(&red, &r, &mut n);
+    assert_eq!(scrub_kernel_hosts(&red, &r, &mut n).pretty(), red.pretty());
+    assert_eq!(n, 0);
+    let v = scrub_kernel_hosts(&d, &r, &mut n);
+    assert_eq!(
+        v.get("os").map(Value::pretty),
+        red.get("os").map(Value::pretty)
+    );
     let s = |k: &str| {
         v.at(&["os", k])
             .and_then(Value::as_str)

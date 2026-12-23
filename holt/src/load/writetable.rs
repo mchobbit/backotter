@@ -314,7 +314,7 @@ pub fn plan(disk: &Value, size: u64) -> Result<Vec<(u64, Vec<u8>)>, String> {
                     .iter()
                     .filter_map(|p| {
                         u(p, "end_lba").or_else(|| {
-                            Some(u(p, "start_lba")? + u(p, "sectors")?.checked_sub(1)?)
+                            Some(u(p, "start_lba")?.saturating_add(u(p, "sectors")?.checked_sub(1)?))
                         })
                     })
                     .max()

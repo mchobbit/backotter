@@ -542,6 +542,11 @@ deepin_root() {
 
 # ROOTS: the partitions holding an installed system's root; DEEPIN_ROOTS:
 # those holding a deepin 25's, which mount_installed can't mount whole.
+# Looked at through a read-only loop device: refuse_dirty has seen none of
+# them yet, and ro,noload alone doesn't keep ext4 from its orphan cleanup
+# (docs/design/ro-boot.md); each partition set read-only at block level
+# first as well (ro_guard, audit F10), and made writable again after
+# (ro_release).
 find_roots() {
     ROOTS=() DEEPIN_ROOTS=()
     local d p fs
@@ -549,7 +554,7 @@ find_roots() {
         while read -r p fs; do
             case $fs in ext2 | ext3 | ext4 | xfs) ;; *) continue ;; esac
             ro_guard "$p"
-            mount -t "$fs" -o "$(ro_opts "$fs")" "$p" "$SRC" 2>>"$LOG" || continue
+            mount -t "$fs" -o "$(ro_opts "$fs"),loop" "$p" "$SRC" 2>>"$LOG" || continue
             if [[ -f $SRC/etc/fstab && (-e $SRC/etc/os-release || -e $SRC/usr/lib/os-release) ]]; then
                 ROOTS+=("$p")
             fi
@@ -558,6 +563,9 @@ find_roots() {
         done < <(parts_of "$d")
     done
     ro_release
+    # The loop devices held the same UUIDs: udev's links to the partitions
+    # again before an fstab's UUID= is looked up (mount_installed).
+    ! command -v udevadm >/dev/null || udevadm settle -t 10 >/dev/null 2>&1
 }
 
 is_internal_dev() {
@@ -957,8 +965,8 @@ holt_has_only_disk() {
 # refused, "--only-disk leaves out D, which the system being dumped needs
 # (why): name it too"), a deepin it can't back up as it is (writable, or
 # a deploy, merge or cleanup unfinished), or inactive ZFS boot environments
-# source open mounted at places the dump doesn't list (F6), else "bko-holt
-# dump failed".
+# source open mounted at places the dump doesn't list (F6), or an OUTPUT
+# that couldn't be written, else "bko-holt dump failed".
 # shellcheck disable=SC2034  # DUMP_WHY is the callers'
 # DUMP_EXTRA (an array, if set): more of dump's options, e.g. --keyboard-desktop.
 chroot_dump() {     # chroot_dump OUTPUT
@@ -991,6 +999,8 @@ chroot_dump() {     # chroot_dump OUTPUT
             why=$(sed -n 's/^bko-holt dump: //p' "$err" |
                 grep -E -e '^(this )?deepin\b' -e '^source open mounted ZFS boot environments ' | head -n 1)
             [[ -z $why ]] || DUMP_WHY="bko-holt can't back this system up as it is: $why"
+            why=$(sed -n 's/^bko-holt: standard output: //p' "$err" | head -n 1)
+            [[ -z $why ]] || DUMP_WHY="the dump couldn't be written to $1: $why"
         fi
     fi
     rm -f "$err"
@@ -1346,6 +1356,7 @@ source_refusal() {
         needs_force) echo "a RAID array on the internal disks won't start without forcing it, which $THIS never does: too few of its disks are here, or they disagree ($text)" ;;
         uncovered) echo "$dev isn't mounted by the installed system, so it wouldn't be backed up; $THIS backs up only what the installed system mounts ($text)" ;;
         fs_unhandled) echo "$dev holds a filesystem $THIS can't read without writing to it yet ($text)" ;;
+        config_unreadable) echo "${text%% (--allow-uncovered*}; repair that file on the installed system, or check its disk, then run $THIS again" ;;
         no_root) echo "no installed system on the internal disks ($text)" ;;
         two_roots) echo "more than one installed system ($text); $THIS handles one" ;;
         no_key) echo "$dev can't be opened: $text" ;;
@@ -1409,6 +1420,8 @@ open_source() {
         [[ $rc -ne 0 ]] || break
         [[ $rc -eq 1 && -s $SRC_DOC ]] || die "bko-holt source open failed (exit $rc): $(tail -n 1 "$err")"
         IFS=$'\t' read -r code dev text < <(source_doc "$SRC_DOC" refused)
+        # A document cut short (no room for it): bko-holt's last line says so.
+        [[ -n $code ]] || die "bko-holt source open failed (exit $rc): $(tail -n 1 "$err")"
         [[ $dev != - ]] || dev=
         [[ $text != - ]] || text=
         # Another open's state file: not ours to close.
@@ -1488,7 +1501,7 @@ def walk(v):
 walk(json.load(open(sys.argv[1])))' "$1"
 }
 
-# meta_compare REPO PASSWORD_FILE SNAPSHOT:PATH TREE OUTDIR: the restored
+# meta_compare REPO PASSWORD_FILE SNAPSHOT:PATH TREE OUTDIR [RAW]: the restored
 # TREE against the snapshot, by metadata only (stick-restore-boot.md, D8):
 # each entry's name, type (a link's target, a device's number), a file's
 # size, mode, owner and group (as numbers) and mtime.  Not the content:
@@ -1504,7 +1517,9 @@ walk(json.load(open(sys.argv[1])))' "$1"
 # Expected, and listed as such: what the snapshot has that a restore never
 # makes (sockets); owners and modes on FAT, which keeps none, and its mtimes
 # to its 2 s; a FAT root's times, which it doesn't keep; the backup tool's
-# own /.bko-holt (its system.json), which load leaves out; what is mounted
+# own /.bko-holt (its system.json), which load leaves out (all of it, but of a
+# layout with raw volumes, as RAW, bko-store raw-of's line, says: its own files
+# and the images alone; the folder and its raw/ may come back); what is mounted
 # over TREE that is neither a block device's nor a ZFS dataset's (a bind of
 # the rescue system's /dev, /proc, ...), and an inactive ZFS boot
 # environment load mounted under /run/bko-be (canmount=noauto there; never
@@ -1520,18 +1535,28 @@ walk(json.load(open(sys.argv[1])))' "$1"
 # compare-expected.txt, a line each, and prints the totals.  Returns 0 when
 # nothing is unexpected, 1 when something is, 2 when it couldn't compare.
 meta_compare() {
-    local repo=$1 pw=$2 snap=$3 tree=${4%/} out=$5
+    local repo=$1 pw=$2 snap=$3 tree=${4%/} out=$5 raw=${6:-}
     # None when TREE isn't a mount point; then nothing is mounted over it.
     findmnt -R -nro TARGET,FSTYPE,SOURCE "$tree" >"$out/compare-mounts.txt" 2>>"$LOG" || : >"$out/compare-mounts.txt"
     python3 -c '
 import calendar, io, json, re, subprocess, sys
 
 rustic, repo, pw, snap, tree, out = sys.argv[1:7]
+raw = sys.argv[7].split()
 FAT = {"vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk"}
 CAP = 20000
 # The directory bko-holt load mounts the inactive ZFS boot environments in for
 # the restore (zfs_be.rs BE_DIR, ILLUMOS_BE_DIR), relative to TREE.
 BE_DIRS = ("run/bko-be", "var/run/bko-be")
+# What load leaves out of the backup tool files (load/commands.rs, bko_globs;
+# load/rawvol.rs, raw_globs): these paths with all below them, and what is
+# below RAW_DIRS.
+TOOL, RAW_DIRS = [".bko-holt"], []
+if "raw_volumes=yes" in raw:
+    TOOL = [".bko-holt/luks-headers", ".bko-holt/system.json", ".bko-holt/source-open.json"]
+    RAW_DIRS = [".bko-holt/raw"]
+    if "raw_partitions=yes" in raw:
+        TOOL.append(".bko-holt/rawpart")
 
 def unescape(s):
     return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), s)
@@ -1675,7 +1700,7 @@ def compare(r, s, l):
     if r in virtual:
         note(expected, r, "mounted over (%s), not the restored system" % virtual[r])
         return
-    if r == ".bko-holt" or r.startswith(".bko-holt/"):
+    if under(r, TOOL) or below(r, RAW_DIRS):
         # The backup tool files (its system.json, docs/design/backup-store.md):
         # in the snapshot, never restored.
         if l is None:
@@ -1684,7 +1709,11 @@ def compare(r, s, l):
             note(unexpected, r, "restored, but it is a backup tool file, which a restore leaves out")
         return
     if l is None:
-        if s["kind"][0] == "socket":
+        # Load makes the two folders for its raw volumes, but for those of a
+        # disk left out of the restore; neither is the installed system.
+        if RAW_DIRS and r in (".bko-holt", ".bko-holt/raw"):
+            note(expected, r, "a backup tool folder")
+        elif s["kind"][0] == "socket":
             note(expected, r, "a socket: a restore never makes one")
         else:
             note(unexpected, r, "in the backup, not restored (%s)" % s["kind"][0])
@@ -1753,5 +1782,5 @@ for line in unexpected[:20]:
 if len(unexpected) > 20:
     print("  ... and %d more (compare-unexpected.txt)" % (len(unexpected) - 20))
 sys.exit(1 if unexpected else 0)
-' "$BIN/rustic-bko" "$repo" "$pw" "$snap" "$tree" "$out"
+' "$BIN/rustic-bko" "$repo" "$pw" "$snap" "$tree" "$out" "$raw"
 }

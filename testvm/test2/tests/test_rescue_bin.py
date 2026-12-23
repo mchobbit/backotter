@@ -10,12 +10,14 @@ No host, no VM, nothing built.  Run from the worktree: python3 -m unittest disco
 
 import fcntl
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 
@@ -738,7 +740,13 @@ class Refresh(unittest.TestCase):
         for p in ("netbsd", "linux"):
             wr(os.path.join(self.src, p, "bko-rescue"), f"rescue {p}\n", 0o755)
             wr(os.path.join(self.src, p, "bko-rescue.abi.txt"), "abi: ok: 40 facts and 12 symbols agree (X 1)\n")
+            self.built(p, tests="ok 486" if p == "linux" else "none")
         os.makedirs(os.path.join(self.w, "images"))
+
+    def built(self, p, commit=R40, sum=None, tests="none"):
+        """P's bko-rescue.built, as build-holt.sh writes it."""
+        wr(os.path.join(self.src, p, "bko-rescue.built"),
+           f"commit={commit}\nsha256={sum or sha(f'rescue {p}' + chr(10))}\ntests={tests}\n")
 
     def run_it(self, *plats, **env):
         e = dict(os.environ, BKO_WORK=self.w, RESCUE_BUILD=self.src)
@@ -800,6 +808,65 @@ class Refresh(unittest.TestCase):
         self.assertIn("bko-rescue.abi.txt", r.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.w, "rescue-bin")))
 
+    def refused(self, *say, plats=()):
+        """The refresh refuses, saying each of SAY, and has written nothing."""
+        r = self.run_it(*plats)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        for x in say:
+            self.assertIn(x, r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.w, "rescue-bin")))
+
+    def test_a_build_of_another_commit_refuses(self):
+        """COMMIT is typed by hand: the build's own record decides."""
+        way = f"build netbsd again (build-holt.sh HOLT_CRATE=rescue) from: git archive {R40} rescue holt/src/json.rs"
+        self.built("netbsd", commit=H40)
+        self.refused(f"was built from commit {H40}, not {R40}", way)
+        self.built("netbsd", commit="unknown")                    # (a checkout's or its rsync copy's)
+        self.refused("was built from an unknown commit", "too old to have rescue/COMMIT", "take a later COMMIT", way)
+        self.built("netbsd", commit=R40[:12])
+        self.refused("was built from commit bbbbbbbbbbbb, not", way)
+        os.remove(os.path.join(self.src, "netbsd", "bko-rescue.built"))
+        self.refused("nothing says which commit", way)
+
+    def test_a_binary_its_build_did_not_record_refuses(self):
+        wr(os.path.join(self.src, "netbsd", "bko-rescue"), "an older one\n", 0o755)
+        self.refused("isn't the binary its build recorded")
+        wr(os.path.join(self.src, "netbsd", "bko-rescue.built"), f"commit={R40}\n")
+        self.refused("isn't the binary its build recorded")
+
+    def test_bko_rescues_own_tests_must_have_passed_at_the_commit(self):
+        for tests in ("none", ""):
+            with self.subTest(tests=tests):
+                self.built("linux", tests=tests)
+                self.refused(f"bko-rescue's own tests have not passed at {R40}", f'now: linux "{tests}"')
+                self.refused("own tests have not passed", plats=("linux", "netbsd"))
+        # Passed, but at another commit; and no Linux build at all.
+        self.built("linux", commit=H40, tests="ok 486")
+        self.refused("own tests have not passed")
+        shutil.rmtree(os.path.join(self.src, "linux"))
+        self.refused("own tests have not passed")
+        # Bigfoot's own build says it as well.
+        wr(os.path.join(self.src, "linux-arm64", "bko-rescue.built"), f"commit={R40}\nsha256=x\ntests=ok 486\n")
+        self.assertEqual(self.run_it().returncode, 0)
+
+        # But a failure at COMMIT in either Linux build is one, whatever the other says.
+        self.built("linux", tests="FAIL")
+        shutil.rmtree(os.path.join(self.w, "rescue-bin"))
+        self.refused(f"own tests failed at {R40}, in the linux build")
+        self.refused("own tests failed", plats=("netbsd",))
+        self.built("linux", commit=H40, tests="FAIL")             # (another commit's is no matter)
+        self.assertEqual(self.run_it("netbsd").returncode, 0)
+
+    @unittest.skipUnless(shutil.which("flock"), "no flock")
+    def test_a_build_that_lands_after_the_checks_is_not_taken(self):
+        flock = shutil.which("flock")
+        wr(os.path.join(self.w, "bin", "flock"),   # (a wait for the set's lock, and a build lands in it)
+           f'#!/bin/sh\n[ "$1" != -w ] || echo other >{self.src}/netbsd/bko-rescue\nexec {flock} "$@"\n', 0o755)
+        r = self.run_it("netbsd", PATH=os.path.join(self.w, "bin") + os.pathsep + os.environ["PATH"])
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("netbsd: not refreshed", r.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.w, "rescue-bin", "netbsd", "bko-rescue")))
+
     def test_the_sources_sums_are_checked(self):
         wr(os.path.join(self.src, "SHA256SUMS"), f"{'0' * 64}  netbsd/bko-rescue\n")
         r = self.run_it()
@@ -819,6 +886,138 @@ class Refresh(unittest.TestCase):
         self.assertIn("PLATFORM: one of", self.run_it("plan9").stderr)
         r = subprocess.run([BASH, os.path.join(STICK, "img-refresh-rescue.sh"), "abc"], capture_output=True, text=True)
         self.assertIn("COMMIT: 40 hex", r.stderr)
+
+
+class RescueCommit(unittest.TestCase):
+    """rescue/COMMIT: git archive writes the commit into it, so no one types it."""
+
+    def test_git_archive_fills_it_in(self):
+        if subprocess.run(["git", "-C", WT, "rev-parse", "HEAD:rescue/COMMIT"], capture_output=True).returncode:
+            self.skipTest("no git checkout with rescue/COMMIT committed")
+        head = subprocess.run(["git", "-C", WT, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        tar = subprocess.run(["git", "-C", WT, "archive", head, "rescue/COMMIT", "holt/src/json.rs"],
+                             capture_output=True, check=True).stdout
+        with tarfile.open(fileobj=io.BytesIO(tar)) as t:
+            self.assertEqual(t.extractfile("rescue/COMMIT").read().decode(), head + "\n")
+
+    def test_a_checkout_names_none(self):
+        # (A tree unpacked from git archive has its commit there.)
+        self.assertRegex(rd(os.path.join(WT, "rescue", "COMMIT")), r"\A(\$Format:%H\$|[0-9a-f]{40})\n\Z")
+        self.assertIn("\nrescue/COMMIT export-subst\n", rd(os.path.join(WT, ".gitattributes")))
+
+
+@unittest.skipUnless(LINUX and os.uname().machine in ("x86_64", "aarch64"), "builds on a Linux host")
+class RescueBuild(unittest.TestCase):
+    """build-holt.sh HOLT_CRATE=rescue on Linux, with a fake cargo: the record beside the binary."""
+
+    BUILD_HOLT = os.path.join(WT, "testvm", "holttest1d", "build-holt.sh")
+    PLAT = "linux" if os.uname().machine == "x86_64" else "linux-arm64"
+
+    def setUp(self):
+        self.t = os.path.realpath(tempfile.mkdtemp(prefix="t2-rt9-build-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.src, self.out, self.logs = (os.path.join(self.t, x) for x in ("src", "out", "logs"))
+        wr(os.path.join(self.src, "rescue", "Cargo.toml"), "[package]\n")
+        wr(os.path.join(self.src, "rescue", "COMMIT"), R40 + "\n")
+        wr(os.path.join(self.src, "rescue", "abi", "check.sh"), 'echo "abi: ${ABI:-ok}"\n[ -z "$ABI" ]\n')
+        wr(os.path.join(self.src, "holt", "src", "json.rs"), "\n")
+        wr(os.path.join(self.src, "holt", "src", "bip39-english.txt"), "abandon\n")
+        wr(os.path.join(self.src, "testvm", "rescue", "fake-bko-holt"), "\n")
+        # cargo build: a bko-rescue that knows its --version; cargo test: $TEST_RC and two result lines.
+        wr(os.path.join(self.t, "bin", "cargo"), """#!/bin/sh
+case $1 in
+build) [ -z "$BUILD_RC" ] || exit $BUILD_RC
+    while [ $# -gt 0 ]; do [ "$1" = --target ] && t=$2; shift; done
+    [ ! -f "$CARGO_TARGET_DIR/$t/release/bko-rescue" ] || exit 0   # (as cargo, by the sources' times)
+    mkdir -p "$CARGO_TARGET_DIR/$t/release"
+    printf '#!/bin/sh\\necho bko-rescue 0.1.0\\n# %s\\n' "$(cat COMMIT)" >"$CARGO_TARGET_DIR/$t/release/bko-rescue"
+    chmod 755 "$CARGO_TARGET_DIR/$t/release/bko-rescue" ;;
+test) [ -f ../testvm/rescue/fake-bko-holt ] && [ -f ../holt/src/bip39-english.txt ] && [ "$TMPDIR" = /tmp ] || exit 9
+    [ -z "$LANDS" ] || echo other >"$LANDS"
+    [ -n "$NO_TESTS" ] || printf 'test result: ok. %s passed; 0 failed; 0 ignored\\n' 480 6
+    [ -z "$TEST_RC" ] || { echo 'test app::x ... FAILED'; exit $TEST_RC; } ;;
+esac
+""", 0o755)
+
+    def build(self, **env):
+        e = {k: v for k, v in os.environ.items() if k not in ("T2_HOST_ROOT", "HOLT_INFO", "HOLT_ABI_CC")}
+        tmp = os.path.join(self.t, "tmp")
+        os.makedirs(tmp, exist_ok=True)
+        # (HOSTNAME's job slice, on Bigfoot, would clear the fake's settings: they go in the fake itself.)
+        fake = os.path.join(self.t, "bin", "cargo")
+        text = rd(fake)
+        wr(fake, text.replace("#!/bin/sh\n", "#!/bin/sh\n" + "".join(f"{k}={v}\n" for k, v in env.items()), 1), 0o755)
+        e.update(HOLT_CRATE="rescue", HOLT_SRC=self.src, HOLT_OUT=self.out, HOLT_LOGS=self.logs, TMPDIR=tmp, CARGO=fake,
+                 ABI=env.get("ABI", ""))
+        try:
+            return subprocess.run([BASH, self.BUILD_HOLT, self.PLAT], env=e, capture_output=True, text=True, timeout=120)
+        finally:
+            wr(fake, text, 0o755)
+
+    def record(self):
+        return dict(x.split("=", 1) for x in rd(os.path.join(self.out, "bko-rescue.built")).splitlines())
+
+    def test_the_record(self):
+        # The second build is of another commit in the same TMPDIR: never the first one's binary.
+        for commit in (R40, H40):
+            wr(os.path.join(self.src, "rescue", "COMMIT"), commit + "\n")
+            r = self.build()
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            binary = rd(os.path.join(self.out, "bko-rescue"))
+            self.assertIn(f"# {commit}\n", binary)
+            self.assertEqual(self.record(), {"commit": commit, "sha256": sha(binary), "tests": "ok 486"})
+
+    def test_the_sum_is_this_builds_own(self):
+        # Another build into the same HOLT_OUT lands during the tests: this record is not its.
+        self.assertEqual(self.build(LANDS=os.path.join(self.out, "bko-rescue")).returncode, 0)
+        self.assertEqual(rd(os.path.join(self.out, "bko-rescue")), "other\n")
+        self.assertNotEqual(self.record()["sha256"], sha("other\n"))
+
+    def test_a_checkout_records_no_commit(self):
+        wr(os.path.join(self.src, "rescue", "COMMIT"), "$Format:%H$\n")
+        self.assertEqual(self.build().returncode, 0)
+        self.assertEqual(self.record()["commit"], "unknown")
+        os.remove(os.path.join(self.src, "rescue", "COMMIT"))
+        self.assertEqual(self.build().returncode, 0)
+        self.assertEqual(self.record()["commit"], "unknown")
+
+    def test_a_tree_without_what_the_tests_read_builds_untested(self):
+        shutil.rmtree(os.path.join(self.src, "testvm"))
+        self.assertEqual(self.build(TEST_RC=1).returncode, 0)
+        self.assertEqual(self.record()["tests"], "none")
+
+    def test_failed_tests_are_recorded_and_exit_3(self):
+        r = self.build(TEST_RC=101)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("test app::x ... FAILED", r.stderr)
+        self.assertIn("bko-rescue's own tests failed", r.stderr)
+        self.assertEqual(self.record()["tests"], "FAIL")
+        # A run of no tests is no pass.
+        r = self.build(NO_TESTS=1)
+        self.assertEqual((r.returncode, self.record()["tests"]), (3, "FAIL"), r.stdout + r.stderr)
+
+    def test_a_failed_build_leaves_nothing_of_the_last_one(self):
+        self.assertEqual(self.build().returncode, 0)
+        self.assertEqual(sorted(os.listdir(self.out)), ["bko-rescue", "bko-rescue.abi.txt", "bko-rescue.built"])
+        # (A call refused before it builds, no TMPDIR here, leaves the last build as it was.)
+        r = subprocess.run([BASH, self.BUILD_HOLT, self.PLAT], capture_output=True, text=True, timeout=60,
+                           env={"PATH": os.environ["PATH"], "HOME": self.t, "HOLT_CRATE": "rescue", "HOLT_SRC": self.src,
+                                "HOLT_OUT": self.out, "HOLT_LOGS": self.logs})
+        self.assertEqual((r.returncode, len(os.listdir(self.out))), (2, 3), r.stdout + r.stderr)
+        self.assertEqual(self.build(BUILD_RC=1).returncode, 1)
+        self.assertEqual(os.listdir(self.out), [])
+
+    def test_a_kept_guests_target_is_not_reused_for_a_commit(self):
+        """--keep (no guest here: the lines alone): a recorded commit's build gets no older target/."""
+        text = rd(self.BUILD_HOLT)
+        i = text.index("clean='rm -rf /tmp/rescue && mkdir /tmp/rescue'")
+        lines = text[i:text.index("drop_last\n", i)]
+        for commit, kept in ((R40, False), ("$Format:%H$", True)):
+            wr(os.path.join(self.src, "rescue", "COMMIT"), commit + "\n")
+            for keep in ("yes", "no"):
+                r = subprocess.run([BASH, "-euc", lines + 'echo "$clean"'], env={"PATH": os.environ["PATH"], "SRC": self.src, "keep": keep},
+                                   capture_output=True, text=True)
+                self.assertEqual("rm -rf /tmp/rescue && mkdir" in r.stdout, not (kept and keep == "yes"), r.stdout + r.stderr)
 
 
 @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("readelf"), "needs GNU readelf")

@@ -11,29 +11,31 @@ use std::collections::BTreeMap;
 /// Imported pools' properties and datasets, from the zfs tools.  A zpool
 /// that can't be run is no ZFS (null) only while no ZFS file system is
 /// mounted (`ZFS_MOUNTED`, from the mount table); with one mounted, or with
-/// pools and a zfs that can't list their datasets, the section says why in
-/// its "error" (and the dump warns), and load refuses the dump
-/// (`commands::build)`: no pools or no datasets would be a wrong answer.
+/// pools and a zpool or zfs that can't list their datasets or give their
+/// settings, the section says why in its "error" (and the dump warns), and
+/// load refuses the dump (`commands::build)`: no pools, no datasets or the
+/// default settings would be a wrong answer.
 pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
-    let tool_error = |prog: &str, what: &str, lacks: &str| -> String {
+    let tool_error = |prog: &str, cmd: &str, what: &str, lacks: &str| -> String {
         let why = if sys.installed(prog) {
-            format!("`{prog} list` failed")
+            format!("`{prog} {cmd}` failed")
         } else {
             format!("{prog} isn't installed")
         };
         let e = format!(
             "{what}, but {why}, so the dump records {lacks}; bko-holt load refuses this dump: make {prog} work and dump again"
         );
-        sys.warn(e.clone());
+        sys.warn_refused(e.clone(), None);
         e
     };
-    let Some(list) = sys.run("zpool", &["list", "-H", "-o", "name"]) else {
+    let Some(list) = sys.ask("zpool", &["list", "-H", "-o", "name"]) else {
         return if zfs_mounted {
             Obj::new()
                 .set(
                     "error",
                     tool_error(
                         "zpool",
+                        "list",
                         "ZFS file systems are mounted",
                         "no pools or datasets",
                     ),
@@ -43,6 +45,9 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
             Value::Null
         };
     };
+    // The first of what follows that gives no answer: load would make the
+    // pools and datasets again with the defaults, unsaid.
+    let mut error: Option<String> = None;
     let mut pools: Vec<Value> = Vec::new();
     for name in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
         let mut props = Obj::new();
@@ -53,7 +58,7 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
         // from `properties` (what `zpool create` takes), and allocated and
         // free vary as the machine runs (judge.py's IGNORED).
         let mut space: [Option<u64>; 3] = [None; 3];
-        if let Some(out) = sys.run(
+        if let Some(out) = sys.ask(
             "zpool",
             &[
                 "get",
@@ -103,6 +108,10 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
                     }
                 }
             }
+        } else {
+            let lacks = format!("none of pool {name}'s settings");
+            let e = tool_error("zpool", "get", "ZFS pools are imported", &lacks);
+            error.get_or_insert(e);
         }
         pools.push(
             Obj::new()
@@ -165,12 +174,15 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
         }
     };
     let cols = cols.as_str();
-    let listed = sys.run(
+    let listed = sys.ask(
         "zfs",
         &["list", "-H", "-p", "-t", "filesystem,volume", "-o", cols],
     );
-    let error = (listed.is_none() && !pools.is_empty())
-        .then(|| tool_error("zfs", "ZFS pools are imported", "none of their datasets"));
+    if listed.is_none() && !pools.is_empty() {
+        let lacks = "none of their datasets";
+        let e = tool_error("zfs", "list", "ZFS pools are imported", lacks);
+        error.get_or_insert(e);
+    }
     let datasets: Vec<Value> = listed
         .map(|out| {
             let names: Vec<&str> = cols.split(',').collect();
@@ -195,7 +207,7 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
     // included: the fixed columns above are for people to read, these are
     // what `zfs create -o` needs to make the dataset again.
     let mut props: BTreeMap<String, Obj> = BTreeMap::new();
-    if let Some(out) = sys.run(
+    if let Some(out) = sys.ask(
         "zfs",
         &[
             "get",
@@ -216,6 +228,10 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
                 .or_default()
                 .put(&prop, Obj::new().set("value", value).set("source", source));
         }
+    } else if !datasets.is_empty() {
+        let lacks = "none of their datasets' settings (compression and the like)";
+        let e = tool_error("zfs", "get", "ZFS pools are imported", lacks);
+        error.get_or_insert(e);
     }
     let mut datasets: Vec<Value> = datasets
         .into_iter()
@@ -364,12 +380,12 @@ pub fn parse_zfs_get(out: &str) -> Vec<(String, String, String, String)> {
 fn zpool_vdevs(sys: &Sys, name: &str) -> Value {
     let Some(out) = sys.run("zpool", &["status", "-j", "--json-int", "-P", name]) else {
         // OpenZFS before 2.3 (Ubuntu 24.04's 2.2) has no -j: read the text.
-        if let Some(t) = sys.run("zpool", &["status", "-P", name]) {
+        if let Some(t) = sys.ask("zpool", &["status", "-P", name]) {
             if let Some(v) = parse_zpool_status_text(&t, name) {
                 return v;
             }
         }
-        sys.warn(format!("zpool status {name} failed: the pool's vdev tree (log, cache, spare vdevs) isn't recorded"));
+        sys.warn_refused(format!("zpool status {name} failed: the pool's vdev tree (log, cache, spare vdevs) isn't recorded, and bko-holt load refuses this dump without it"), None);
         return Value::Null;
     };
     match crate::json::parse(&out) {
@@ -386,10 +402,13 @@ fn zpool_vdevs(sys: &Sys, name: &str) -> Value {
                 .build()
         }
         Err(e) => {
-            sys.warn(format!(
-                "zpool status -j {name}: unreadable JSON ({} at {})",
-                e.message, e.offset
-            ));
+            sys.warn_refused(
+                format!(
+                    "zpool status -j {name}: unreadable JSON ({} at {}): the pool's vdev tree isn't recorded, and bko-holt load refuses this dump without it",
+                    e.message, e.offset
+                ),
+                None,
+            );
             Value::Null
         }
     }
@@ -726,6 +745,37 @@ mod tests {
         })
     }
 
+    /// Tools that fail where load then refuses the dump (its tools error, or
+    /// a pool without its vdev tree): marked for the backup too.
+    #[test]
+    fn failed_tools_are_marked_as_refused_by_load() {
+        let refused = |r: FakeRunner, mounted: bool| -> Vec<String> {
+            let t = crate::testutil::Tree::new("zfs-refused");
+            let s = Sys::new(t.root(), Box::new(r), true);
+            zfs_tools_json(&s, mounted);
+            let marked: Vec<String> = s
+                .restore_refused()
+                .unwrap_or_default()
+                .iter()
+                .map(|x| x.get_str("text").unwrap().to_string())
+                .collect();
+            assert!(marked.iter().all(|m| s.warnings().contains(m)));
+            marked
+        };
+        let none = refused(FakeRunner::default(), true);
+        assert!(
+            none.len() == 1 && none[0].contains("no pools or datasets"),
+            "{none:?}"
+        );
+        // No ZFS here at all: nothing to say.
+        assert!(refused(FakeRunner::default(), false).is_empty());
+        let status = refused(runner(None, false), true);
+        assert!(
+            status.len() == 1 && status[0].starts_with("zpool status rpool failed"),
+            "{status:?}"
+        );
+    }
+
     fn mountpoints(v: &Value) -> Vec<(String, String, Option<String>)> {
         v.get("datasets")
             .and_then(Value::as_array)
@@ -778,6 +828,30 @@ mod tests {
         let other = tools(runner(Some("/mnt/x"), true), src());
         assert_eq!(mountpoints(&other)[3].1, "/mnt/x/var");
         assert_eq!(pool(&other, "allocated"), Some(0));
+    }
+
+    /// Settings zpool or zfs doesn't tell are the section's error, which
+    /// load refuses, not a pool or dataset with none (audit 2026-12-22).
+    #[test]
+    fn settings_without_an_answer_are_an_error() {
+        assert_eq!(tools(runner(None, false), None).get("error"), None);
+        for (cmd, says) in [
+            (
+                "zpool get -H -p -o property,value,source all rpool",
+                "`zpool get` failed",
+            ),
+            (
+                "zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all",
+                "`zfs get` failed",
+            ),
+        ] {
+            let mut r = runner(None, false);
+            r.answers.remove(cmd).unwrap();
+            let v = tools(r, None);
+            let e = v.get_str("error").unwrap_or_default();
+            assert!(e.contains(says), "{e}");
+            assert_eq!(mountpoints(&v).len(), 5);
+        }
     }
 
     /// F6 (the user, 2026-12-16): the datasets of an inactive boot

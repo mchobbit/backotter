@@ -889,6 +889,12 @@ fn zimaos_offline_refusals() {
     let z = crate::zimaos::offline(&sys, &mut disks).unwrap();
     assert!(z.refusals.is_empty());
     assert_eq!(z.json.at(&["data", "log"]), Some(&Value::Bool(false)));
+    // ... and the dump says so at its end, as a mark load refuses.
+    assert_eq!(
+        *arr(&z.json, &["warning_codes"]),
+        vec![Value::from(code::DATA_NO_LOG)]
+    );
+    assert!(sys.restore_refused().is_some());
     // A disk with no ZimaOS partition is none of this module's.
     let t = Tree::new("scn-zimaos-none");
     let mut img = vec![0u8; 4096 * 512];
@@ -1274,6 +1280,26 @@ fn run_lines(b: &crate::load::commands::Built, st: crate::load::Stage) -> String
         .filter(|l| !l.starts_with('#'))
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+/// A second disk: load refuses it and can't leave it out, so the dump marks
+/// it as refused with no option.
+#[test]
+fn zimaos_second_disk_is_marked_as_refused() {
+    let t = live_tree(false);
+    super::audit_r2bugreport::add_data_disk(&t, "/mnt/data");
+    let (v, r) = live_run(&t);
+    assert_eq!(r, None);
+    let marks = arr(&v, &["restore_refused"]);
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert_eq!(marks[0].get("accept"), Some(&Value::Null));
+    assert!(
+        s(&marks[0], &["text"]).starts_with("ZimaOS: nothing of the backup's tree is on sdk (")
+            && s(&marks[0], &["text"]).ends_with("dump again with --only-disk vda"),
+        "{marks:?}"
+    );
+    let l = crate::load::layout::Layout::from_json(v).unwrap();
+    assert!(!l.leave_out_disks(&["sdk".into()]).problems.is_empty());
 }
 
 fn live_dump() -> Value {
@@ -2250,4 +2276,10 @@ fn zimaos_fit_changes_p8_only() {
         crate::load::fit::largest(&v, "vda").map(|x| x.0),
         Some("vda1".to_string())
     );
+}
+
+/// `ZimaOS` with a directory rpm left when it was used as a tool.
+#[test]
+fn zimaos_with_a_stray_rpm_database() {
+    super::stray_rpm_database(&live_tree(false), |t| live_run(t).0);
 }

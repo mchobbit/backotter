@@ -1494,9 +1494,10 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
     // Where the last partition may end: a GPT keeps the source's table
     // length, so its backup header and entries take the same room at the
     // new end; an MBR's last sector is the disk's.
-    let entry_sectors = (u(table, "entry_count").unwrap_or(128)
-        * u(table, "entry_size").unwrap_or(128))
-    .div_ceil(sector);
+    let entry_sectors = u(table, "entry_count")
+        .unwrap_or(128)
+        .saturating_mul(u(table, "entry_size").unwrap_or(128))
+        .div_ceil(sector);
     let tail = if gpt { 2 + entry_sectors } else { 1 };
     if total <= tail {
         return no(why(
@@ -1549,6 +1550,13 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
                 "--fit-largest: a partition without a number, a start or a size".into(),
             ));
         };
+        // No dump has one; `P::end` and the largest's shares count on it.
+        if sectors == 0 {
+            return no(why(
+                "other",
+                format!("--fit-largest: the layout gives partition {number} a size of 0"),
+            ));
+        }
         parts.push(P {
             i,
             number: number as u32,
@@ -1783,6 +1791,21 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
     }
     let delta = shrink as i64 - grow as i64;
     let new_sectors = (big.sectors as i64 - delta) as u64;
+    // One that would move to before the disk's start starts inside the
+    // largest: no table has that.
+    if let Some(m) = moved.iter().find(|m| m.start.checked_add_signed(-delta).is_none()) {
+        return no(why(
+            "other",
+            format!(
+                "--fit-largest: {} starts at sector {}, inside {} (sectors {} to {}): the dump's partitions overlap",
+                m.name,
+                m.start,
+                big.name,
+                big.start,
+                big.end()
+            ),
+        ));
+    }
 
     // A hybrid MBR's entries (beside a GPT's 0xEE one) follow the partition
     // each names: the largest's its new length, a moved one's its new
@@ -2289,7 +2312,7 @@ impl One<'_> {
                         blocks = e.blocks;
                         if let (Some(old), Some(free)) = (u(c, "inodes"), u(c, "free_inodes")) {
                             let used = old.saturating_sub(free);
-                            if e.inodes != old && used + used * SPARE_PCT / 100 > e.inodes {
+                            if e.inodes != old && used.saturating_add(used.saturating_mul(SPARE_PCT) / 100) > e.inodes {
                                 return Err(why(
                                     "inodes",
                                     format!(
@@ -2426,7 +2449,8 @@ impl One<'_> {
             );
             return Err(Why::coded(ProblemCode::DataUnknown, text).with("dev", dev));
         };
-        let need = shrink + SPARE_BYTES.max(used * SPARE_PCT / 100);
+        // (A mount's numbers aren't held to a device's: layout.rs.)
+        let need = shrink.saturating_add(SPARE_BYTES.max(used.saturating_mul(SPARE_PCT) / 100));
         self.fits.push(DataFit {
             dev: dev.to_string(),
             kind: kind.to_string(),
@@ -4543,6 +4567,47 @@ mod tests {
             .build();
         let e = refused(&v, (total - 464_835_584 / 512) * 512, 9).is("inodes");
         assert!(e.contains("inodes in use"), "{e}");
+    }
+
+    /// Numbers no dump holds, in a damaged or edited layout: a problem, not
+    /// a division by zero.
+    #[test]
+    fn sizes_of_0_are_refused() {
+        let blocks = 20 * G / 8;
+        let total = 2048 + 20 * G + 34;
+        let smaller = (total - 2 * G) * 512;
+        for (ty, size) in [("ext4", smaller), ("f2fs", smaller), ("xfs", smaller), ("ext4", (total + 2 * G) * 512)] {
+            let c = if ty == "xfs" {
+                xfs(blocks, blocks / 4)
+            } else {
+                ext4(blocks, Some(blocks / 2)).replace("ext4", ty)
+            };
+            let c = c.replace(r#""block_size": 4096"#, r#""block_size": 0"#);
+            let v = D::gpt(total)
+                .part(1, 2048, 20 * G, &c, "")
+                .mount("vda1", blocks * 4096, 6 * GIB)
+                .build();
+            let e = refused(&v, size, 50).is("other");
+            assert!(e.contains("doesn't give the block size of the") && e.contains("on vda1"), "{ty}: {e}");
+        }
+        // The largest, another one, and one that only its bytes give.
+        for (n, sectors) in [(1, 0), (2, 0), (2, 1)] {
+            let mut d = D::gpt(total)
+                .part(1, 2048, 1, &ext4_on(8, 0), "")
+                .part(2, 4096, 1, &ext4_on(8, 0), "");
+            if n == 2 {
+                d.parts[0] = d.parts[0].replace(r#""sectors": 1,"#, &format!(r#""sectors": {},"#, 10 * G));
+            } else {
+                d.parts[0] = d.parts[0].replace(r#""sectors": 1,"#, r#""sectors": 0,"#);
+            }
+            d.parts[1] = if sectors == 0 {
+                d.parts[1].replace(r#""sectors": 1,"#, r#""sectors": 0,"#)
+            } else {
+                d.parts[1].replace(r#""sectors": 1,"#, "").replace(r#""size_bytes": 512,"#, r#""size_bytes": 511,"#)
+            };
+            let e = refused(&d.build(), smaller, 50).is("other");
+            assert!(e.contains(&format!("gives partition {n} a size of 0")), "{e}");
+        }
     }
 
     #[test]
@@ -7491,13 +7556,15 @@ mod tests {
     }
 
     /// A largest partition of no sectors, past a smaller target's end: a
-    /// refusal, not a division by zero (og2 7a06a2b590d77187's sweep).
+    /// refusal, not a division by zero (og2 7a06a2b590d77187's sweep); since
+    /// top-20 fix 19 one before any fitting, for any partition of size 0.
     #[test]
     fn a_largest_partition_of_no_sectors_is_refused() {
         let total = 8 * G;
         let v = D::gpt(total).part(1, total - 2048, 0, "null", "").build();
         let small = (total - G) * 512;
-        assert!(refused(&v, small, 50).is("other").contains("vda1 is only"));
+        let e = refused(&v, small, 50).is("other");
+        assert!(e.contains("the layout gives partition 1 a size of 0"), "{e}");
         assert_eq!(verdict(&v, "vda", "sdb", small).verdict, "cant_resize");
     }
 

@@ -35,8 +35,9 @@
   t2 guest-fingerprints [GUEST...] [--reproject | --sync]
                                          probe guests with no fingerprint at their generation
                                          (--sync: copy Chopin's to the vm-store caches, no boot)
-  t2 self-test                           tests/test_*.py, testvm/backshot2/tests/test_*.py and
-                                         testvm/og2/tests/test_*.py (a process each, 6 at once),
+  t2 self-test                           tests/test_*.py, those of testvm/{backshot2,og2,realworld,
+                                         store,rescuegrind,ottergrind}/tests and judge-test.py
+                                         (a process each, 6 at once),
                                          drive.py --self-test, the specs' checker,
                                          the fixtures' leak scan and the class table's check
   t2 ledger seed-current --family gate|stic|holt|guest|img [--perturb GROUP] [--cells C,...] [--age CELL=HOURS,...]
@@ -692,15 +693,22 @@ UNIT_COUNTS = ("failures", "errors", "skipped", "expected failures", "unexpected
 # alone fails the self-test.
 UNIT_SERIAL = ("test_plan.Performance",)
 # The dirs whose test_*.py the self-test runs, in one pool: test2's own, BackShot2's
-# (testvm/backshot2/README.md's unittest discover; gate:selftest keys testvm/backshot2/**) and
-# OtterGrind2's (ottergrind2.md §6 decision 4; gate:selftest keys testvm/og2/tests/*.py, og2lib).
+# (testvm/backshot2/README.md's unittest discover; gate:selftest keys testvm/backshot2/**),
+# OtterGrind2's (ottergrind2.md §6 decision 4; gate:selftest keys testvm/og2/tests/*.py, og2lib)
+# and, since 2026-12-22, those that ran by hand only: the stick stacks' harness and judge, vm-store,
+# RescueGrind1 and the OtterGrind tools (gate:selftest keys them and what they test).
 UNIT_DIRS = (os.path.join(HERE, "tests"), os.path.join(CHECKOUT, "testvm", "backshot2", "tests"),
-             os.path.join(CHECKOUT, "testvm", "og2", "tests"))
+             os.path.join(CHECKOUT, "testvm", "og2", "tests"),
+             os.path.join(CHECKOUT, "testvm", "realworld", "tests"), os.path.join(CHECKOUT, "testvm", "store", "tests"),
+             os.path.join(CHECKOUT, "testvm", "rescuegrind", "tests"),
+             os.path.join(CHECKOUT, "testvm", "ottergrind", "tests"))
+# A test file no dir's test_*.py takes in, in the same pool: judge.py's own.
+UNIT_FILES = (os.path.join(CHECKOUT, "testvm", "holttest1d", "judge-test.py"),)
 # One test file, by unittest's loader: "pool" leaves out the ids given (and what is under
 # them), "alone" runs only those, and fails when one names no test.  It prints what
 # python -m unittest prints.
 UNIT_RUNNER = r"""
-import signal, sys, unittest
+import importlib.util, os, signal, sys, unittest
 # A t2 started as `nohup t2 ... &` hands its children SIGHUP, SIGINT and SIGQUIT ignored, which
 # survives exec: the tests' scripts would never see the signals their tests send (OG4
 # 2026-12-04).  Defaults here, so in each test's children (a handled SIGINT is SIG_DFL after exec).
@@ -716,7 +724,13 @@ def flat(s):
             yield t
 def hit(i, s):
     return i == s or i.startswith(s + ".")
-every = list(flat(unittest.defaultTestLoader.discover(tests, pattern=name)))
+if name[:-3].isidentifier():
+    every = list(flat(unittest.defaultTestLoader.discover(tests, pattern=name)))
+else:     # (discover passes over a name no import can say: judge-test.py)
+    spec = importlib.util.spec_from_file_location(name[:-3].replace("-", "_"), os.path.join(tests, name))
+    m = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    every = list(flat(unittest.defaultTestLoader.loadTestsFromModule(m)))
 if mode == "alone":
     gone = [s for s in sel if not any(hit(t.id(), s) for t in every)]
     if gone:
@@ -760,12 +774,13 @@ def selftest_jobs(jobs=None):
     return max(1, min(jobs, os.cpu_count() or 1))
 
 
-def unit_tests(py, env, tests=None, jobs=None, serial=None):
+def unit_tests(py, env, tests=None, jobs=None, serial=None, files=None):
     """Each test_*.py of TESTS (a dir, or several: UNIT_DIRS for the real ones) in a process of
     its own, JOBS at once (never more than the Mac's CPUs), one pool over every dir's files, the
     biggest first (the slow ones, test_plan's ~120 s, don't start last), each with a TMPDIR of
     its own (removed after), less SERIAL's tests (UNIT_SERIAL for the real dirs, none for
-    another TESTS; they name the first dir's files); then each file's SERIAL tests alone, one
+    another TESTS; they name the first dir's files), and with them FILES, more test files by
+    path (UNIT_FILES for the real dirs, none for another TESTS); then each file's SERIAL tests alone, one
     file after another, in a process and TMPDIR of their own.  [(name, rc, output, wall_s)]:
     the files in order (the first dir's named "test_x.py", another's by its path, under the
     checkout relative to it), then the alone runs, named "test_x.py (alone: test_x.C)".
@@ -777,6 +792,8 @@ def unit_tests(py, env, tests=None, jobs=None, serial=None):
     from concurrent.futures import ThreadPoolExecutor
     if serial is None:
         serial = UNIT_SERIAL if tests is None else ()
+    if files is None:
+        files = UNIT_FILES if tests is None else ()
     dirs = (tests,) if isinstance(tests, str) else tuple(tests or UNIT_DIRS)
     jobs = selftest_jobs(jobs)
     alone = {}
@@ -806,6 +823,7 @@ def unit_tests(py, env, tests=None, jobs=None, serial=None):
             sel = alone.get(n, []) if d == dirs[0] else []
             if n[:-3] not in sel:     # a whole file listed: alone only
                 pool.append((d, n, sel))
+    pool += [(*os.path.split(f), []) for f in files]
     big = sorted(pool, key=lambda x: (-os.path.getsize(os.path.join(x[0], x[1])), x[1], x[0]))
     with ThreadPoolExecutor(jobs) as ex:
         done = {r[0]: r for r in ex.map(lambda x: one(x[0], x[1], "pool", label_of(x[0], x[1]), x[2]), big)}
@@ -840,11 +858,13 @@ def cmd_self_test(argv):
     py = sys.executable
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", **nohost_env())
     env.pop(HARNESS_STOP_ENV, None)     # (the tests read classes.json's own policy; theirs set it themselves)
+    env.pop("T2_SELFTEST_JOBS", None)   # (this pool's; test_l2.py compares the T2_ variables a child gets)
     t0 = time.time()
     res = unit_tests(py, env)
     good = bool(res) and all(rc == 0 for _, rc, _, _ in res)
     ok = ok and good
-    say(f"{'ok  ' if good else 'FAIL'} unit tests (tests/test_*.py, testvm/backshot2/tests/test_*.py, testvm/og2/tests/test_*.py) ({time.time() - t0:.1f} s): "
+    say(f"{'ok  ' if good else 'FAIL'} unit tests (tests/test_*.py, testvm/{{backshot2,og2,realworld,store,rescuegrind,ottergrind}}/tests/test_*.py, "
+        f"judge-test.py) ({time.time() - t0:.1f} s): "
         + (unit_summary([t for _, _, t, _ in res]) if res else "no tests/test_*.py"))
     for name, rc, text, _ in res:
         if rc != 0:

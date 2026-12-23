@@ -273,6 +273,21 @@ impl Cmd {
         }
     }
 
+    /// TEXT run by sh, which reads ARGS as `"$1"`, `"$2"`, `"$@"`.  The way
+    /// to write a step that needs a shell: TEXT is fixed, so no value (a
+    /// name, a path, an ID) can become part of it, and nothing in it needs
+    /// quoting.  The scripts from before it put their values into the text,
+    /// where each must be `shell_quote`d as a word and `dq_escape`d inside
+    /// "..."; `no_new_hand_quoted_scripts` (commands/tests.rs) counts them.
+    pub fn script<S: AsRef<str>>(text: &'static str, args: &[S]) -> Self {
+        let mut argv: Vec<String> = ["sh", "-c", text, "sh"].map(str::to_string).to_vec();
+        argv.extend(args.iter().map(|a| a.as_ref().to_string()));
+        Self {
+            argv,
+            ..Self::default()
+        }
+    }
+
     pub fn note(text: impl Into<String>) -> Self {
         Self {
             why: Some(text.into()),
@@ -800,7 +815,9 @@ fn valid_env_key(k: &str) -> bool {
         && b.all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
-fn dq_escape(s: &str) -> String {
+/// S for a place inside "..." in a script (a message's `echo "..."`), where
+/// `shell_quote`'s quotes would be text and `$` still counts.
+pub(crate) fn dq_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
         if matches!(c, '\\' | '"' | '$' | '`') {
@@ -809,6 +826,17 @@ fn dq_escape(s: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// What prints a message in a script, with VALUES in it (`dq_escape`d):
+/// echo, or printf where one has a backslash, which dash's echo reads into
+/// (`\c` ends the message there).
+pub(crate) fn echo_for(values: &[&str]) -> &'static str {
+    if values.iter().any(|v| v.contains('\\')) {
+        "printf '%s\\n'"
+    } else {
+        "echo"
+    }
 }
 
 /// One question a person answers for a key (holt-json.md, the plan's
@@ -1275,6 +1303,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
     b.be_problems();
+    b.zfs_name_problems();
     // What the dump couldn't find out because a tool it runs was missing or
     // failed (report::zfs_tools_json, other::firmware_unknown): it would
     // have been a wrong answer, so it is said and refused instead.
@@ -1292,9 +1321,10 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     }
     b.btrfs_plans();
     b.btrfs_twin_problems();
-    b.qubes_note();
+    b.btrfs_unread();
     b.qubes_problems();
     b.unread_problems();
+    b.qubes_note();
     b.thin_problems();
     b.raw_stack_problems();
     b.rawpart_problems();
@@ -1342,6 +1372,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let partition = b.partition();
     let assemble = b.assemble();
     b.luks_defaults_unknown();
+    b.boot_area_problems();
     b.unrecognised_problems();
     let mut format = b.format();
     // EasyOS: no running-flag times from an earlier load (load/easyos.rs,
@@ -1556,6 +1587,39 @@ impl Builder<'_> {
             "{}: steps of this plan need it, and it has no device here (a disk that isn't mapped, or that the dump lacks), so they would fail with the disks wiped: map every disk of the layout, or dump and back up again with all of them attached",
             at.join(", ")
         ));
+    }
+
+    /// Beside the refusal of source device SRC, which nothing makes: why,
+    /// where it's an LV whose volume group the dump lacks and LVM metadata
+    /// couldn't be read.  Every such PV is named, once a plan: the group can
+    /// have been on several.
+    fn unread_vg_problem(&mut self, src: &str) {
+        let vgs = self.layout.arr(&["storage", "lvm", "volume_groups"]);
+        let Some(vg) = self
+            .layout
+            .device(src)
+            .filter(|d| d.str_at(&["dm", "target"]) == Some("lvm"))
+            .and_then(|d| d.str_at(&["dm", "vg"]))
+            .filter(|vg| !vgs.iter().any(|g| g.str_at(&["name"]) == Some(*vg)))
+        else {
+            return;
+        };
+        let pvs: Vec<String> =
+            crate::probe::lvm::unread_pvs(super::layout::all_devices(&self.layout.v), vgs)
+                .into_iter()
+                .map(|(d, why)| {
+                    let n = d.str_at(&["name"]).unwrap_or_default();
+                    format!("{} ({why})", super::unrecognised::called(d, n))
+                })
+                .collect();
+        if pvs.is_empty() {
+            return;
+        }
+        let p = format!(
+            "volume group {vg} isn't in this layout: the dump couldn't read the LVM metadata on {}; if the source still runs, dump it and back up again with this version of bko-holt; if not, make the group by hand (its description may be in the backup's /etc/lvm/backup) and restore the files into it",
+            pvs.join(", ")
+        );
+        self.problem_once(p);
     }
 
     /// The source disks source device SRC sits on: the disk itself, the
@@ -1818,6 +1882,12 @@ pub fn sfdisk_script(d: &Disk, target: &str, new_end: Option<u64>) -> Result<Str
     let mut parts: Vec<&Part> = d.parts.iter().collect();
     parts.sort_by_key(|p| p.number);
     for p in parts {
+        if p.sectors == 0 {
+            return Err(format!(
+                "the layout gives partition {} a size of 0, which none has: the layout file is damaged or was changed",
+                p.number
+            ));
+        }
         let mut f = vec![
             format!("start={}", p.start_lba),
             format!("size={}", p.sectors),
@@ -3035,13 +3105,14 @@ fn legacy_pool_version(p: &Value) -> Option<u64> {
     (n != 5000).then_some(n)
 }
 /// A pool GUID as the dump has it (a string, or a number in older dumps),
-/// as decimal text; None when it is missing, empty or `-`.
+/// as decimal text; None when it is missing, or no number (`-`): it goes
+/// into zpool's argv.
 fn guid_text(g: Option<&Value>) -> Option<String> {
     let g = g?;
     g.as_str()
         .map(str::to_string)
         .or_else(|| g.as_u64().map(|n| n.to_string()))
-        .filter(|t| !t.is_empty() && t != "-")
+        .filter(|t| crate::sys::is_pool_id(t))
 }
 
 /// An imported pool's own GUID (`zpool get`'s guid), where the dump has it.
@@ -3525,6 +3596,8 @@ fn tags_of(v: &Value) -> Option<Value> {
 /// vgcfgrestore puts them back.  Err when the group's, a PV's or an LV's name
 /// isn't one LVM would make (`sys::safe_lvm_name`): the group's names a
 /// file under `RUN_DIR/lvm`, and all of them are LVM's argv (ext-audit 001).
+/// Err too when an ID in it isn't one LVM reads (`sys::safe_lvm_id`):
+/// pvcreate and vgcfgrestore would refuse it, after the wipe.
 /// At the dump's seqno; load writes `vg_metadata_at` (`restore_seqno`).
 pub fn vg_metadata(vg: &Value) -> Result<String, String> {
     vg_metadata_at(vg, num(vg, "seqno").unwrap_or(1))
@@ -3587,6 +3660,12 @@ pub(crate) fn vg_metadata_at(vg: &Value, seqno: u64) -> Result<String, String> {
             ))
         }
     };
+    let lvm_id = |what: &str, v: &Value| match s(v, "id") {
+        Some(id) if !crate::sys::safe_lvm_id(&id) => Err(format!(
+            "{what} ID {id:?} isn't one LVM takes (32 of A-Z a-z 0-9 ! #, hyphens not counted): pvcreate or vgcfgrestore would refuse it, after the disk is wiped; check the source and dump it again"
+        )),
+        _ => Ok(v.get("id").cloned().unwrap_or(Value::Null)),
+    };
     let name = lvm_name(
         "the name",
         s(vg, "name").ok_or("a volume group without a name")?,
@@ -3604,7 +3683,7 @@ pub(crate) fn vg_metadata_at(vg: &Value, seqno: u64) -> Result<String, String> {
         pvs.put(
             &pn,
             Obj::new()
-                .set("id", pv.get("id").cloned().unwrap_or(Value::Null))
+                .set("id", lvm_id(&format!("PV {pn}'s"), pv)?)
                 .set(
                     "device",
                     pv.get("device_hint").cloned().unwrap_or(Value::Null),
@@ -3668,7 +3747,7 @@ pub(crate) fn vg_metadata_at(vg: &Value, seqno: u64) -> Result<String, String> {
             .filter(|x| x.as_str() != Some("ACTIVATION_SKIP"))
             .collect();
         let mut o = Obj::new()
-            .set("id", lv.get("id").cloned().unwrap_or(Value::Null))
+            .set("id", lvm_id(&format!("LV {ln}'s"), lv)?)
             .set("status", Value::Arr(status))
             .set("flags", Value::Arr(flags))
             .set_some("tags", tags_of(lv))
@@ -3687,7 +3766,7 @@ pub(crate) fn vg_metadata_at(vg: &Value, seqno: u64) -> Result<String, String> {
         lvs.put(&ln, o.build());
     }
     let body = Obj::new()
-        .set("id", vg.get("id").cloned().unwrap_or(Value::Null))
+        .set("id", lvm_id("its", vg)?)
         .set("seqno", seqno)
         .set("format", s(vg, "format").unwrap_or("lvm2".into()))
         .set(
@@ -4232,6 +4311,7 @@ impl Builder<'_> {
                 "{what} sits on {}, which nothing in this layout makes (an unmapped disk?)",
                 missing.join(", ")
             ));
+            missing.iter().for_each(|m| self.unread_vg_problem(m));
         }
         // Before any command of the stage: all the containers it clears.
         if !self.kept.is_empty() {
@@ -4330,34 +4410,6 @@ impl Builder<'_> {
                     && !(skip_swap && s(e, "type").as_deref() == Some("swap"))
             })
         };
-        let under = |dev: &str| {
-            l.arr(&["storage", "dm_devices"]).iter().any(|d| {
-                d.get("slaves")
-                    .and_then(Value::as_array)
-                    .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(dev)))
-                    && s(d, "name").is_none_or(|n| l.random_key_crypt(&n).is_none())
-            }) || l.arr(&["storage", "md_arrays"]).iter().any(|a| {
-                a.at(&["md", "members"])
-                    .and_then(Value::as_array)
-                    .is_some_and(|m| m.iter().any(|x| s(x, "device").as_deref() == Some(dev)))
-            }) || l
-                .arr(&["storage", "lvm", "volume_groups"])
-                .iter()
-                .filter_map(|g| g.get("physical_volumes").and_then(Value::as_array))
-                .flatten()
-                .any(|p| s(p, "device").as_deref() == Some(dev))
-        };
-        // An fstab line the restored system's boot waits for (not swap; no
-        // nofail, noauto or automount).
-        let waited = |dev: &str| {
-            l.arr(&["storage", "fstab"]).iter().any(|e| {
-                s(e, "resolves_to").as_deref() == Some(dev)
-                    && s(e, "type").as_deref() != Some("swap")
-                    && !s(e, "options").unwrap_or_default().split(',').any(|o| {
-                        matches!(o, "nofail" | "noauto" | "x-systemd.automount")
-                    })
-            })
-        };
         let mut used = Vec::new();
         let mut soft = Vec::new();
         let mut rest = Vec::new();
@@ -4374,16 +4426,7 @@ impl Builder<'_> {
             } else {
                 format!("{p} ({ty}, {})", at.join(", "))
             };
-            if waited(p)
-                || l.arr(&["storage", "crypttab"]).iter().any(|e| {
-                    // Swap or /tmp crypttab makes afresh at each boot.
-                    s(e, "resolves_to").as_deref() == Some(p.as_str())
-                        && !e.get("options").and_then(Value::as_array).is_some_and(|o| {
-                            o.iter().any(|x| matches!(x.as_str(), Some("swap" | "tmp")))
-                        })
-                })
-                || under(p)
-            {
+            if l.md_partition_use(p).is_some() {
                 used.push(what);
             } else if named("fstab", "resolves_to", p, true)
                 || named("mounts", "device", p, false)
@@ -4423,7 +4466,15 @@ impl Builder<'_> {
         let md = v.get("md").cloned().unwrap_or(Value::Null);
         let node = outs.first().map(|o| o.1.clone()).unwrap_or_default();
         let level = s(&md, "level").unwrap_or_default();
-        let n = num(&md, "raid_disks").unwrap_or(0) as usize;
+        let n = num(&md, "raid_disks").unwrap_or(0);
+        if n > u64::from(crate::probe::md::MAX_DISKS) {
+            self.problems.push(format!(
+                "md array {name}: the layout gives it {n} devices (raid_disks), more than the {} an md array can have: the layout file is damaged or was changed",
+                crate::probe::md::MAX_DISKS
+            ));
+            return;
+        }
+        let n = n as usize;
         let mut slots: Vec<String> = vec!["missing".into(); n];
         // Members outside the array's slots (sysfs slot `none` or
         // `journal`): hot spares, counted with --spare-devices, and the
@@ -4979,7 +5030,25 @@ impl Builder<'_> {
             }
         }
         if let Some(u) = s(&c, "uuid") {
-            a.push(format!("--uuid={u}"));
+            // Raw text from the source's header: cryptsetup checks a UUID
+            // when it writes one, not when it opens the container.
+            if crate::stick::is_uuid(&u) {
+                a.push(format!("--uuid={u}"));
+            } else {
+                let n = self.luks_called(&under);
+                let source = if version == "1" {
+                    "give the container a valid one (cryptsetup luksUUID --uuid), name that in crypttab and the boot configuration and remake the initramfs, then dump and back up again".to_string()
+                } else {
+                    format!("dump with --keep-luks-header {n} (its own header is then written back as it is) and back up again")
+                };
+                self.coded(
+                    Problem::new(
+                        ProblemCode::LayoutInconsistent,
+                        format!("{n}: the dump gives its LUKS container the UUID {u:?}, which isn't one (8-4-4-4-12 hex digits): cryptsetup luksFormat would refuse it on {dev}, after the disk is wiped: on the source, {source}; without the source, load a copy of the layout with a valid UUID in its place: the restored crypttab and boot files still name the old one then, and need mending by hand"),
+                    )
+                    .with("dev", n.as_str()),
+                );
+            }
         }
         // The key: --key-file, else a temporary random one when the source
         // unlocked it with a key file of its own (replaced in boot), else a
@@ -5878,6 +5947,8 @@ impl Builder<'_> {
             };
             out.extend(auto_off(&p.name));
             out.extend(super::rawvol::pool_use_note(&name, p, &mut self.problems));
+            self.pool_unshared(vg, p);
+            self.pool_snapshots_note(vg, p);
             for l in &p.thins {
                 // A thin snapshot waits for its origin's content: the restore
                 // stage makes it (load/rawvol.rs).
@@ -7749,6 +7820,7 @@ impl Builder<'_> {
                     self.problems.push(format!(
                         "{src} holds {ty}, but nothing in this layout makes {src}"
                     ));
+                    self.unread_vg_problem(&src);
                 }
                 continue;
             };
@@ -7801,6 +7873,16 @@ impl Builder<'_> {
             let unnamed = super::readback::unnamed(&c);
             if !imaged && super::readback::reads_back(&ty) && !unnamed.is_empty() {
                 self.problems.push(format!("{src}: its {ty} has features bko-holt can't name ({}), so load can't promise to make them again", unnamed.join(", ")));
+            }
+            // The types whose maker is given it, and would refuse only once
+            // the disk is wiped.
+            let size = match ty.as_str() {
+                "ext2" | "ext3" | "ext4" | "xfs" | "nilfs2" | "befs" | "ufs" => "block_size",
+                "btrfs" => "sector_size",
+                _ => "",
+            };
+            if num(&c, size) == Some(0) {
+                self.problems.push(format!("{src}: the layout gives its {ty} a block size of 0, which none has: the layout file is damaged or was changed"));
             }
             match ty.as_str() {
                 "ext2" | "ext3" | "ext4" => {
@@ -8282,7 +8364,7 @@ impl Builder<'_> {
             let named = self.btrfs_named_subvolumes(fs);
             if !named.is_empty() {
                 self.notes.push(format!(
-                    "btrfs {uuid}: the layout doesn't list its subvolumes (its dump couldn't run btrfs); made are those its mounts name, {}: any other comes back as a plain directory, without its properties",
+                    "btrfs {uuid}: the layout doesn't list its subvolumes (its dump couldn't read them); made are those its mounts name, {}: any other comes back as a plain directory, without its properties",
                     named.join(", ")
                 ));
                 subs = named
@@ -8385,7 +8467,7 @@ impl Builder<'_> {
                     placeholders.push(ph);
                     next += 1;
                 }
-                next = next.max(id + 1);
+                next = next.max(id.saturating_add(1));
             }
             // Where PATH is now: below a subvolume still at its temporary
             // name, there.
@@ -9349,7 +9431,7 @@ pub(crate) fn fat_time_option(
         return Some(o);
     }
     // vfat refuses a time_offset beyond a day.
-    sys_tz_minuteswest.filter(|&m| m.abs() <= 24 * 60).map(|m| {
+    sys_tz_minuteswest.filter(|m| (-24 * 60..=24 * 60).contains(m)).map(|m| {
         if m == 0 {
             "tz=UTC".to_string()
         } else {
@@ -9739,6 +9821,17 @@ impl Builder<'_> {
             }
             // A raw partition (crate::rawpart) has no filesystem until the
             // restore stage writes its image, and is written unmounted.
+            let raw_lv = self
+                .raw_dms()
+                .iter()
+                .find(|d| s(d, "name").as_deref() == Some(&src))
+                .and_then(super::rawvol::raw_lv);
+            if let Some(lv) = raw_lv.filter(|f| self.accepted.contains(f)) {
+                self.notes.push(format!(
+                    "fstab's {file} is on {src} ({lv}), which comes back empty (--accept-empty): not mounted for the restore; the restored fstab still names it, so make its filesystem, or take that line out, before starting the restored system"
+                ));
+                continue;
+            }
             if self.is_raw_volume(&src) && !self.is_raw_partition(&src) {
                 // A dump from before the b1 btrfs-thin rerun's fix took a
                 // mounted btrfs as mounted nowhere (its mount's device
@@ -10458,8 +10551,10 @@ impl Builder<'_> {
                     "sh",
                     "-c",
                     &format!(
-                        "{arch} restore --help > {RUN_DIR}/restore.help 2>&1; {} || {{ echo \"{arch} has no restore {}, which this layout's btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer\" >&2; exit 1; }}",
+                        "{arch} restore --help > {RUN_DIR}/restore.help 2>&1; {} || {{ {} \"{} has no restore {}, which this layout's btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer\" >&2; exit 1; }}",
                         checks.join(" && "),
+                        echo_for(&[&self.opts.archiver]),
+                        dq_escape(&self.opts.archiver),
                         need.join(" and ")
                     ),
                 ])
@@ -12752,6 +12847,74 @@ impl Builder<'_> {
         }
     }
 
+    /// What the dump couldn't read of each btrfs, for a tool that failed:
+    /// a note for what the restore goes on without (the user, 2026-12-22),
+    /// and for a default subvolume taken from the source's mounts; a problem
+    /// for one that isn't known where fstab mounts it.
+    fn btrfs_unread(&mut self) {
+        use super::layout::{ASSUMED, default_unread, mounts_of_the_default};
+        use crate::report::{COMPRESSION_UNREAD, some_of};
+        for fs in self.layout.arr(&["storage", "btrfs"]).to_vec() {
+            let uuid = s(&fs, "uuid").unwrap_or_default();
+            let top = fs.get("top_level");
+            let named = |f: &dyn Fn(&Value) -> bool, top_too: bool| -> Vec<String> {
+                fs.get("subvolumes")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|v| f(v) && self.not_made_kind(&fs, v).is_none()) // not made
+                    .filter_map(|v| {
+                        s(v, "path").map(|p| p.trim_start_matches("<FS_TREE>/").to_string())
+                    })
+                    .chain(
+                        top.filter(|t| top_too && f(t))
+                            .map(|_| "the top level".to_string()),
+                    )
+                    .collect()
+            };
+            // SteamOS's rootfs has a problem of its own.
+            let ro = named(
+                &|v| v.get("readonly") == Some(&Value::Null),
+                !super::steamos::is_rootfs(&self.layout.v, &fs),
+            );
+            let compression = named(
+                &|v| v.get(COMPRESSION_UNREAD) == Some(&Value::Bool(true)),
+                true,
+            );
+            let slots = named(&|v| v.get(ASSUMED).is_some(), false);
+            if !ro.is_empty() {
+                self.notes.push(format!("btrfs {uuid}: WARNING: the dump couldn't read whether {} was read-only: restored writable (`btrfs property set -ts PATH ro true` makes one read-only)", some_of(&ro)));
+            }
+            if !slots.is_empty() {
+                self.notes.push(format!("btrfs {uuid}: WARNING: the dump couldn't read whether {} was read-only: restored read-only, as transactional-update keeps every slot", some_of(&slots)));
+            }
+            if !compression.is_empty() {
+                self.notes.push(format!("btrfs {uuid}: WARNING: the dump couldn't read the compression property of {}: restored without one (`btrfs property set PATH compression TYPE` sets it)", some_of(&compression)));
+            }
+            if fs.at(&["qgroups", "error"]).is_some() {
+                self.notes.push(format!("btrfs {uuid}: WARNING: the dump couldn't read its quota groups and limits: quotas are on, without them (`btrfs qgroup limit` sets one)"));
+            }
+            let default = fs.get("default_subvolume");
+            if default.is_some_and(|d| d.get(ASSUMED).is_some()) {
+                let path = default.and_then(|d| s(d, "path")).unwrap_or_default();
+                let what = if path.is_empty() {
+                    "the top level".to_string()
+                } else {
+                    path
+                };
+                self.notes.push(format!("btrfs {uuid}: WARNING: the dump couldn't read its default subvolume: taken is {what}, which the source had mounted"));
+            } else if default_unread(&fs) {
+                match mounts_of_the_default(&self.layout.v, &fs).first() {
+                    Some(at) => self.problem_once(format!("btrfs {uuid}: the dump couldn't read its default subvolume, which fstab mounts at {at}, and the subvolume mounted there isn't in the dump's list: dump again")),
+                    None => self.notes.push(format!("btrfs {uuid}: WARNING: the dump couldn't read its default subvolume: it's left the top level")),
+                }
+            }
+        }
+        if self.layout.v.at(&["boot", "initramfs", ASSUMED]).is_some() {
+            self.notes.push("WARNING: the backup's package list is empty: the initramfs is made again with dracut, this system's own tool; if the source had no dracut, the boot stage fails".into());
+        }
+    }
+
     /// The plan problem for a btrfs whose top level's files can't fit the
     /// filesystem as the restore writes them: uncompressed (the dump's
     /// `top_level.uncompressed_bytes`) where nothing compresses them, else
@@ -13266,7 +13429,14 @@ impl Builder<'_> {
         (!known).then(|| {
             format!(
                 "no initramfs generator bko-holt load knows ({}), and the source has no update-initramfs: the initramfs can't be made again, so the restored images would stay as the source's",
-                generator.map_or("the dump found none".to_string(), |g| format!("the dump says {g}"))
+                match (generator, self.layout.v.at(&["boot", "packages"])) {
+                    (Some(g), _) => format!("the dump says {g}"),
+                    (None, Some(Value::Obj(p))) if p.is_empty() => "the dump's package list is empty".to_string(),
+                    _ => match self.layout.str_at(&["boot", "packages_error"]) {
+                        Some(why) => format!("the dump couldn't read the package list: {why}"),
+                        None => "the dump found none".to_string(),
+                    },
+                }
             )
         })
     }
@@ -14364,9 +14534,10 @@ impl Builder<'_> {
             shell_quote(&format!("{dir}/{}", n.grub)),
         );
         let script = format!(
-            "h=$(chroot {} grub-install --help 2>&1); case \"$h\" in *--force-extra-removable*) {install} --force-extra-removable ;; *--no-extra-removable*) {install} ;; *) {install} && {copy} ;; esac && {{ cmp -s {fb} {sh} || cmp -s {fb} {g} || {{ echo \"--removable: {} is not a copy of EFI/{id}/{} or {} after grub-install\" >&2; exit 1; }}; }}",
+            "h=$(chroot {} grub-install --help 2>&1); case \"$h\" in *--force-extra-removable*) {install} --force-extra-removable ;; *--no-extra-removable*) {install} ;; *) {install} && {copy} ;; esac && {{ cmp -s {fb} {sh} || cmp -s {fb} {g} || {{ echo \"--removable: {} is not a copy of EFI/{}/{} or {} after grub-install\" >&2; exit 1; }}; }}",
             shell_quote(t),
             n.fallback,
+            dq_escape(id),
             n.shim,
             n.grub
         );

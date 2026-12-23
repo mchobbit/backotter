@@ -193,6 +193,100 @@ fn part(v: &Value, sector: u64) -> Option<Part> {
     })
 }
 
+/// The most a size or a place on a device may be in a layout, in bytes: 64
+/// PiB, past any device's, and little enough that a sum of a few of them, or
+/// a hundred of one, fits in 64 bits.  Past any disk or array made, and
+/// four times the largest LV that LVM makes with its default 4 MiB extents
+/// (2^32 extents, 16 PiB), thin ones too.  Virtual devices may be bigger (a
+/// thin LV in a group with extents over 16 MiB, a sparse zvol: ZFS allows 8
+/// EiB, GPT 2^64 sectors): their layouts are refused, as load's percentages
+/// (a size times 100) and sums would need 128 bits past this.
+const MOST_BYTES: u128 = 1 << 56;
+
+/// A size or a place X (a part of the dump's `storage`, inside what is
+/// named NAME) gives in bytes, sectors, blocks or extents that no device
+/// has, as said to the user: none of load's products and sums of them wraps
+/// where this is None.  UNITS: the sector and the extent size of what X is
+/// in.
+fn impossible_size(x: &Value, name: &str, units: (u64, u64)) -> Option<String> {
+    let kv = match x {
+        Value::Arr(a) => return a.iter().find_map(|x| impossible_size(x, name, units)),
+        Value::Obj(kv) => kv,
+        _ => return None,
+    };
+    let n = |k: &str| x.get_u64_lenient(k);
+    let name = x.get("name").and_then(Value::as_str).unwrap_or(name);
+    let (sector, extent) = (
+        n("logical_sector_size").unwrap_or(units.0),
+        n("extent_size_bytes").unwrap_or(units.1),
+    );
+    let block = n("block_size").unwrap_or(1);
+    let past = |n: u64, each: u64| u128::from(n) * u128::from(each.max(1)) > MOST_BYTES;
+    let too_big = |k: &str, v: &Value| {
+        // An LVM segment's stripes: each PV's name and the extent it
+        // starts at.
+        if k == "stripes" {
+            return v
+                .as_array()
+                .is_some_and(|a| a.iter().any(|s| s.as_u64().is_some_and(|n| past(n, extent))));
+        }
+        let each = match k {
+            "start_lba" | "end_lba" | "sectors" => sector,
+            "start_extent" | "extent_count" | "pe_count" => extent,
+            "blocks" | "ag_blocks" | "log_blocks" | "blocks_per_group" | "first_data_block"
+            | "reserved_blocks" | "reserved_gdt_blocks" | "stripe_unit" | "stripe_width"
+            | "log_stripe_unit" => block,
+            "inodes_per_group" => n("inode_size").unwrap_or(1),
+            "stripe_size" | "chunk_size" => 512,
+            "size" | "offset" | "bytes" | "block_size" | "inode_size" | "logical_sector_size"
+            | "provsize" => 1,
+            _ if k.ends_with("_bytes") => 1,
+            _ => return false,
+        };
+        n(k).is_some_and(|n| past(n, each))
+    };
+    if let Some((k, v)) = kv.iter().find(|(k, v)| too_big(k, v)) {
+        return Some(format!(
+            "{name}: the layout gives {k} {}, more than any device has: the dump misread it, or the layout file is damaged or was changed",
+            v.compact()
+        ));
+    }
+    kv.iter()
+        .find_map(|(_, x)| impossible_size(x, name, (sector, extent)))
+}
+
+/// The most a btrfs subvolume's ID may be in a layout: a btrfs counts them
+/// up from 256, one a subvolume made, so none comes near; and the IDs load
+/// counts on from one (placeholders, shared snapshots) don't wrap.
+const MOST_SUBVOLUME_ID: u64 = 1 << 56;
+
+/// A btrfs subvolume ID of V's no btrfs has made, as said to the user.
+fn impossible_subvolume_id(v: &Value) -> Option<String> {
+    let fss = v.at(&["storage", "btrfs"]).and_then(Value::as_array)?;
+    fss.iter().find_map(|fs| {
+        let subs = fs.get("subvolumes").and_then(Value::as_array)?;
+        subs.iter().find_map(|s| {
+            let id = s.get_u64_lenient("id").filter(|&id| id > MOST_SUBVOLUME_ID)?;
+            Some(format!(
+                "btrfs {}: the layout gives subvolume {} the ID {id}, more than any btrfs has made: the dump misread it, or the layout file is damaged or was changed",
+                fs.get_str("uuid").unwrap_or_default(),
+                s.get_str("path").unwrap_or_default()
+            ))
+        })
+    })
+}
+
+/// What in the layout V no device or btrfs has (`impossible_size`,
+/// `impossible_subvolume_id`), as said to the user: load refuses V for it,
+/// and dump says so at its end.
+pub(crate) fn impossible_numbers(v: &Value) -> Option<String> {
+    // (Not the mounts': a network filesystem may say it has any size.)
+    ["disks", "md_arrays", "dm_devices", "softraid_volumes", "lvm"]
+        .iter()
+        .find_map(|sect| impossible_size(v.at(&["storage", sect])?, sect, (512, 1)))
+        .or_else(|| impossible_subvolume_id(v))
+}
+
 /// The storage sections whose entries are block devices with partitions,
 /// in the order load walks them.
 const DEVICE_SECTIONS: [&str; 3] = ["disks", "md_arrays", "dm_devices"];
@@ -522,6 +616,240 @@ fn pv_on_md_member(v: &mut Value) {
     }
 }
 
+/// What a partition of an md array is needed for (`Layout::md_partition_use`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MdUse {
+    /// Only an fstab line the boot waits for: nofail there would do.
+    Fstab,
+    /// crypttab, or a stack on it: LUKS, LVM, another array.
+    Stack,
+}
+
+/// The systems with rpm whose own initramfs generator is dracut.  Not
+/// `PCLinuxOS`, which has mkinitrd, nor the systems transactional-update
+/// updates, where load remakes no initramfs.
+const RPM_DRACUT: &[&str] = &[
+    "fedora",
+    "ultramarine",
+    "nobara",
+    "opensuse-tumbleweed",
+    "opensuse-leap",
+    "rocky",
+    "almalinux",
+    "centos",
+    "mageia",
+    "qubes",
+];
+
+/// Set (true) on a value of the layout that load assumed, for its note.
+pub(crate) const ASSUMED: &str = "assumed";
+
+/// An older dump whose `rpm -qa` failed has an empty package list and so no
+/// initramfs generator: dracut, on the systems whose own it is (the user,
+/// 2026-12-22).  A newer dump has no list then, and has looked for dracut's
+/// program itself.
+fn dracut_for_an_empty_list(v: &mut Value) {
+    let empty = matches!(v.at(&["boot", "packages"]), Some(Value::Obj(o)) if o.is_empty());
+    let rpm = v
+        .at(&["os", "id"])
+        .and_then(Value::as_str)
+        .is_some_and(|id| RPM_DRACUT.contains(&id));
+    if !empty || !rpm {
+        return;
+    }
+    if let Some(i) = v.at_mut(&["boot", "initramfs"]) {
+        if i.get("generator") == Some(&Value::Null) && i.get("update_initramfs").is_none() {
+            i.put("generator", "dracut");
+            i.put(ASSUMED, true);
+        }
+    }
+}
+
+/// The mount points of fstab's lines for the btrfs FS that name no
+/// subvolume, / first: its default subvolume is what they mount.
+pub(crate) fn mounts_of_the_default(v: &Value, fs: &Value) -> Vec<String> {
+    let devs = fs.get("devices").and_then(Value::as_array);
+    let on = |d: &str| devs.is_some_and(|a| a.iter().any(|x| x.as_str() == Some(d)));
+    let mut out: Vec<String> = v
+        .at(&["storage", "fstab"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|e| s(e, "type").as_deref() == Some("btrfs"))
+        .filter(|e| s(e, "resolves_to").is_some_and(|d| on(&d)))
+        .filter(|e| {
+            !s(e, "options").is_some_and(|o| {
+                o.split(',')
+                    .any(|x| x.starts_with("subvol=") || x.starts_with("subvolid="))
+            })
+        })
+        .filter_map(|e| s(e, "file"))
+        .collect();
+    out.sort_by_key(|t| t != "/");
+    out
+}
+
+/// Whether the dump couldn't read the btrfs FS's default subvolume (null,
+/// though it was mounted), and it can be another than the top level: only
+/// `set-default` sets the `default_subvol` feature, and nothing clears it.
+pub(crate) fn default_unread(fs: &Value) -> bool {
+    fs.get("mounted") == Some(&Value::Bool(true))
+        && fs.get("default_subvolume") == Some(&Value::Null)
+        && fs
+            .get("features")
+            .and_then(Value::as_array)
+            .is_none_or(|f| f.iter().any(|x| x.as_str() == Some("default_subvol")))
+}
+
+/// `dump`'s warnings for the report V of each btrfs whose default subvolume
+/// it couldn't read and load can't tell either, for which load refuses it
+/// (`Builder::btrfs_unread`).
+pub(crate) fn default_unread_warnings(v: &Value) -> Vec<String> {
+    let Ok(l) = Layout::from_json(v.clone()) else {
+        return Vec::new();
+    };
+    l.arr(&["storage", "btrfs"])
+        .iter()
+        .filter(|fs| default_unread(fs))
+        .filter_map(|fs| {
+            let at = mounts_of_the_default(&l.v, fs).into_iter().next()?;
+            Some(format!(
+                "btrfs {}: its default subvolume, which fstab mounts at {at}, couldn't be read, and the subvolume mounted there isn't in the list: bko-holt load refuses this layout; dump and back up again",
+                s(fs, "uuid").unwrap_or_default()
+            ))
+        })
+        .collect()
+}
+
+/// A default subvolume the dump couldn't read: the one mounted on the
+/// source where fstab names none, else the one mounted at / (the user,
+/// 2026-12-22).  Left null when that isn't in the dump's list.
+fn unread_default_subvolumes(v: &mut Value) {
+    let strip = |p: &str| {
+        p.trim_start_matches("<FS_TREE>/")
+            .trim_matches('/')
+            .to_string()
+    };
+    let known: Vec<Option<Value>> = v
+        .at(&["storage", "btrfs"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|fs| {
+            if !default_unread(fs) {
+                return None;
+            }
+            let arr = |k: &str| fs.get(k).and_then(Value::as_array).into_iter().flatten();
+            let path = mounts_of_the_default(v, fs)
+                .into_iter()
+                .chain(["/".to_string()])
+                .find_map(|t| {
+                    arr("mounted_subvolumes")
+                        .find(|m| s(m, "target").as_deref() == Some(t.as_str()))
+                        .and_then(|m| s(m, "subvol"))
+                })
+                .map(|p| strip(&p))?;
+            let id = if path.is_empty() {
+                5
+            } else {
+                arr("subvolumes")
+                    .find(|x| s(x, "path").is_some_and(|p| strip(&p) == path))?
+                    .get("id")?
+                    .as_u64()?
+            };
+            Some(
+                crate::json::Obj::new()
+                    .set("id", id)
+                    .set("path", path)
+                    .set(ASSUMED, true)
+                    .build(),
+            )
+        })
+        .collect();
+    for (fs, d) in v
+        .at_mut(&["storage", "btrfs"])
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .zip(known)
+    {
+        if let Some(d) = d {
+            fs.put("default_subvolume", d);
+        }
+    }
+}
+
+/// What a transactional-update system's boot.transactional says of slots the
+/// dump couldn't read: its booted and default slot are read-only, as
+/// transactional-update keeps every slot, and the default is the booted one
+/// where load took that (`unread_default_subvolumes`).
+fn unread_slots(v: &mut Value) {
+    let at = |k: &str| v.at(&["boot", "transactional", k]).cloned();
+    let (Some(uuid), Some(booted), default) = (at("filesystem"), at("booted"), at("default"))
+    else {
+        return;
+    };
+    let slots: Vec<String> = [Some(&booted), default.as_ref()]
+        .into_iter()
+        .flatten()
+        .filter_map(|x| s(x, "path"))
+        .collect();
+    let mut taken = false;
+    for fs in v
+        .at_mut(&["storage", "btrfs"])
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter(|fs| fs.get("uuid") == Some(&uuid))
+    {
+        taken |= fs.at(&["default_subvolume", ASSUMED]).is_some()
+            && fs.at(&["default_subvolume", "id"]) == booted.get("id");
+        for x in fs
+            .get_mut("subvolumes")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let slot = s(x, "path")
+                .is_some_and(|p| slots.iter().any(|q| q == p.trim_start_matches("<FS_TREE>/")));
+            if slot && x.get("readonly") == Some(&Value::Null) {
+                x.put("readonly", true);
+                x.put(ASSUMED, true);
+            }
+        }
+    }
+    if taken {
+        if let Some(t) = v.at_mut(&["boot", "transactional"]) {
+            t.put("default", booted);
+        }
+    }
+}
+
+/// An older dump whose `btrfs subvolume list -r` failed says every
+/// subvolume is writable, beside its own `ro` property that says it isn't.
+/// One that is read-only says the list answered: it's right then.
+fn read_only_by_property(v: &mut Value) {
+    for subs in v
+        .at_mut(&["storage", "btrfs"])
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+        .filter_map(|fs| fs.get_mut("subvolumes").and_then(Value::as_array_mut))
+    {
+        if subs
+            .iter()
+            .any(|x| x.get("readonly") == Some(&Value::Bool(true)))
+        {
+            continue;
+        }
+        for x in subs {
+            if x.at(&["properties", "ro"]).and_then(Value::as_str) == Some("true") {
+                x.put("readonly", true);
+            }
+        }
+    }
+}
+
 impl Layout {
     /// Checks the document is a dump `load` can read, and reads its disks.
     pub fn from_json(v: Value) -> Result<Self, String> {
@@ -585,6 +913,9 @@ impl Layout {
         if v.get("privileged").and_then(Value::as_bool) == Some(false) {
             return Err("the dump wasn't made as root, so it has udev's view of the disks only; dump again as root".into());
         }
+        if let Some(e) = impossible_numbers(&v) {
+            return Err(e);
+        }
         let mut disks = Vec::new();
         for d in v
             .at(&["storage", "disks"])
@@ -635,6 +966,10 @@ impl Layout {
         pv_on_md_member(&mut v);
         btrfs_load_makes(&mut v);
         mbr_efi_entry_devices(&mut v, &disks);
+        dracut_for_an_empty_list(&mut v);
+        read_only_by_property(&mut v);
+        unread_default_subvolumes(&mut v);
+        unread_slots(&mut v);
         Ok(Self { v, disks })
     }
 
@@ -809,6 +1144,52 @@ impl Layout {
             opt.to_string(),
             by,
         ))
+    }
+
+    /// What the restored system needs the partition DEV of an md array for,
+    /// which load doesn't make: it refuses the layout then (`md_partitions`),
+    /// and the dump says so (load/unrecognised.rs `md_warnings`).
+    pub(crate) fn md_partition_use(&self, dev: &str) -> Option<MdUse> {
+        let on = |v: &Value, k: &str| s(v, k).as_deref() == Some(dev);
+        let crypttab = self.arr(&["storage", "crypttab"]).iter().any(|e| {
+            // Swap or /tmp crypttab makes afresh at each boot.
+            on(e, "resolves_to")
+                && !e
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .is_some_and(|o| o.iter().any(|x| matches!(x.as_str(), Some("swap" | "tmp"))))
+        });
+        let under = self.arr(&["storage", "dm_devices"]).iter().any(|d| {
+            d.get("slaves")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(dev)))
+                && s(d, "name").is_none_or(|n| self.random_key_crypt(&n).is_none())
+        }) || self.arr(&["storage", "md_arrays"]).iter().any(|a| {
+            a.at(&["md", "members"])
+                .and_then(Value::as_array)
+                .is_some_and(|m| m.iter().any(|x| on(x, "device")))
+        }) || self
+            .arr(&["storage", "lvm", "volume_groups"])
+            .iter()
+            .filter_map(|g| g.get("physical_volumes").and_then(Value::as_array))
+            .flatten()
+            .any(|p| on(p, "device"));
+        if crypttab || under {
+            return Some(MdUse::Stack);
+        }
+        // An fstab line the restored system's boot waits for (not swap; no
+        // nofail, noauto or automount).
+        self.arr(&["storage", "fstab"])
+            .iter()
+            .any(|e| {
+                on(e, "resolves_to")
+                    && s(e, "type").as_deref() != Some("swap")
+                    && !s(e, "options")
+                        .unwrap_or_default()
+                        .split(',')
+                        .any(|o| matches!(o, "nofail" | "noauto" | "x-systemd.automount"))
+            })
+            .then_some(MdUse::Fstab)
     }
 
     /// The dump's record of the key file mkinitcpio's encrypt hook opens
@@ -1447,6 +1828,70 @@ mod tests {
             e,
             "schema Some(9) isn't one this bko-holt knows (it reads schema 1)"
         );
+    }
+
+    /// A size or a place no device has is refused before anything is
+    /// computed from it; one at the limit isn't, nor a mount's.
+    #[test]
+    fn sizes_no_device_has_are_refused() {
+        let with = |storage: &str| {
+            let v = crate::json::parse(&sample::bios_mbr()).unwrap();
+            let mut v = Layout::from_json(v).unwrap().v;
+            let Value::Obj(kv) = crate::json::parse(storage).unwrap() else {
+                panic!("{storage}");
+            };
+            for (k, x) in kv {
+                v.at_mut(&["storage"]).unwrap().put(&k, x);
+            }
+            Layout::from_json(v).err()
+        };
+        let most = 1u64 << 56;
+        let part = |ss: u64, sectors: u64| {
+            format!(
+                r#"{{"disks": [{{"name": "vda", "logical_sector_size": {ss}, "partitions": [{{"name": "vda1", "number": 1, "type": "0x83", "start_lba": 1, "sectors": {sectors}}}]}}]}}"#
+            )
+        };
+        let vg = |n: u64| {
+            format!(
+                r#"{{"lvm": {{"volume_groups": [{{"name": "vg0", "extent_size_bytes": 4194304, "logical_volumes": [{{"name": "root", "segments": [{{"extent_count": {n}}}]}}]}}]}}}}"#
+            )
+        };
+        let stripe = |n: u64| {
+            format!(
+                r#"{{"lvm": {{"volume_groups": [{{"name": "vg0", "extent_size_bytes": 4194304, "logical_volumes": [{{"name": "root", "segments": [{{"extent_count": 1, "type": "striped", "stripes": ["pv0", {n}]}}]}}]}}]}}}}"#
+            )
+        };
+        let subvol = |id: u64| {
+            format!(
+                r#"{{"btrfs": [{{"uuid": "u", "subvolumes": [{{"id": {id}, "path": "<FS_TREE>/@"}}]}}]}}"#
+            )
+        };
+        let fs = |blocks: u64| {
+            format!(
+                r#"{{"dm_devices": [{{"name": "dm-0", "content": {{"type": "xfs", "block_size": 4096, "log_blocks": "{blocks}"}}}}]}}"#
+            )
+        };
+        for (fine, not, says) in [
+            (part(512, most / 512), part(512, most / 512 + 1), "vda1: the layout gives sectors 140737488355329, "),
+            (part(4096, most / 4096), part(4096, most / 512), "vda1: the layout gives sectors "),
+            (vg(most >> 22), vg((most >> 22) + 1), "root: the layout gives extent_count "),
+            (fs(most / 4096), fs(u64::MAX), "dm-0: the layout gives log_blocks "),
+            (stripe(most >> 22), stripe((most >> 22) + 1), "root: the layout gives stripes ["),
+            (subvol(most), subvol(most + 1), "btrfs u: the layout gives subvolume <FS_TREE>/@ the ID 72057594037927937, "),
+        ] {
+            assert_eq!(with(&fine), None);
+            let e = with(&not).unwrap();
+            assert!(e.starts_with(says) && e.contains("more than any "), "{e}");
+        }
+        let cloud = format!(r#"{{"mounts": [{{"target": "/mnt", "size_bytes": {}}}]}}"#, u64::MAX);
+        assert_eq!(with(&cloud), None);
+        // What dump says at its end.
+        let dumped = |storage: &str| {
+            impossible_numbers(&crate::json::parse(&format!(r#"{{"storage": {storage}}}"#)).unwrap())
+        };
+        assert!(dumped(&vg((most >> 22) + 1)).is_some_and(|w| w.starts_with("root: the layout gives extent_count ")));
+        assert_eq!(dumped(&vg(most >> 22)), None);
+        assert_eq!(dumped(&cloud), None);
     }
 
     #[test]

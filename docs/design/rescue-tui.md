@@ -406,7 +406,7 @@ table is *Check* until RT1's header test passes in that family's guest.**
 | `struct winsize` | four `unsigned short` | same | same | same |
 | `poll`, `nfds_t` | `unsigned long` | `unsigned int` | `unsigned long` | `unsigned long` |
 | `struct pollfd`, `POLLIN` | int, two shorts; 1 | same | same | same *Check* |
-| `signal`, `SIGHUP`, `SIGINT`, `SIGTERM` | 1, 2, 15 | 1, 2, 15 | 1, 2, 15 | 1, 2, 15 *Check* |
+| `signal`, `SIGHUP`, `SIGINT`, `SIGQUIT`, `SIGTERM` | 1, 2, 3, 15 | 1, 2, 3, 15 | 1, 2, 3, 15 | 1, 2, 3, 15 *Check* |
 | `raise`, `SIG_DFL` | function, 0 | function, 0 | function, 0 | function, 0 *Check* |
 | `ttyname` | function | function | function | function |
 | later (RT12): `setsid`, `kill` | functions | functions | functions | functions |
@@ -633,7 +633,10 @@ screen: the type system says so.
     snapshot ("What the LUKS headers' fetch changed").
   - Removed when the program that reads it exits.  Load outlives the UI, so
     a restarted bko-rescue removes key files only once load's process is
-    gone, not at its own start.
+    gone, not at its own start; nor while the bko-rescue that wrote them
+    is there (`s-PID-N`, its session's directory), which may still have
+    stages to run.  When it can't tell whether load runs, it keeps them
+    and says so.
   - Wiped sooner, at the restore's `keys_done` (holt-json.md's open
     question 25; approved 2026-12-10 by the user, built 2026-12-10): every
     committing run hands bko-holt the session's `password`,
@@ -643,8 +646,8 @@ screen: the type system says so.
     anything runs from the restored system whatever bko-rescue is doing
     then (the log view, Cancel?, or gone after Shell, Plain or Quit: review
     of 2026-12-10).  On reading `keys_done` bko-rescue wipes whatever of
-    them is left (and an attached earlier session's:
-    `sys::wipe_secrets`) and forgets them; that look comes only when the
+    them is left (and an attached earlier session's, once its bko-rescue
+    is gone: `sys::wipe_secrets`) and forgets them; that look comes only when the
     progress screen ticks, so it is the second line, not the guarantee.  Try again and Install without an entry then pass none of
     them, nor `--repo` or `--snapshot`, and run only boot and close (and
     mount first, when status's Go on gives mount, boot, close: the tree
@@ -775,7 +778,13 @@ RT3 found") and into `profile.rs`'s table, before RT4:
   repo-shaped tree: `rescue/` and `holt/src/json.rs`, tarred from the root
   with those two paths.  The binary is `bko-rescue`, and the header test
   runs after the build in the same guest boot.  `--keep` lets one guest build
-  both crates, as it already does for repeated builds.
+  both crates, as it already does for repeated builds.  Since 2026-12-22 each
+  build also writes `bko-rescue.built`: the commit, read from `rescue/COMMIT`
+  (which `git archive` fills in; `unknown` from a checkout), the binary's
+  SHA-256, and what bko-rescue's own tests said.  A Linux build runs those
+  tests (`cargo test`, about two minutes) when the tree also has what they
+  read, `holt/src/bip39-english.txt` and `testvm/rescue`; the guests' builds
+  say `none`.  Exit 3 when they fail.
 - **Linux amd64:** on a farm host, rustup's 1.94.1 (`HOLT_RUST_TOOLCHAIN`),
   `+crt-static`, as bko-holt.  Also once per change with
   `CARGO=/usr/bin/cargo` (Debian 13's 1.85), to hold the floor (*Check*
@@ -855,7 +864,11 @@ boot tests on every image (BIOS and UEFI).
   checked by its header test's `bko-rescue.abi.txt`, with `COMMIT` and
   `SHA256SUMS` written as `img-refresh-holt.sh` writes holt-bin's.
   `RESCUE_BIN` naming another directory is a staging set: no image lock
-  is taken for it.  Eight platforms, linux-arm64 included.
+  is taken for it.  Eight platforms, linux-arm64 included.  Since 2026-12-22
+  it refuses a build whose `bko-rescue.built` is missing or names another
+  commit or binary, and any refresh at a commit where no Linux build
+  (`linux` or `linux-arm64` in `RESCUE_BUILD`) passed bko-rescue's own tests,
+  or one failed them.
 - Every image build takes bko-rescue when the set has the platform, and
   warns when it hasn't (`make-img-bsd.sh`, `build-backotter-layer.sh` with
   the ELF-machine check and `bko-rescue --version` in the chroot, each
@@ -983,14 +996,15 @@ the console is still the old menu, and RT13's launchers stay unbuilt.
   until its rescue-bin has `linux-arm64/bko-rescue`, and none has ever been
   built.  On Bigfoot (the only arm64 build host):
   `HOLT_CRATE=rescue testvm/holttest1d/build-holt.sh linux-arm64` with
-  `~/backotter-work/rescue-src` at the commit of the holt-bin the layer
-  takes, then `stick/img-refresh-rescue.sh COMMIT linux-arm64` with
+  `~/backotter-work/rescue-src` made by step 4's `git archive` below, of the
+  commit of the holt-bin the layer takes (or, if that has no
+  `rescue/COMMIT`, a later one), then `stick/img-refresh-rescue.sh COMMIT linux-arm64` with
   `RESCUE_BIN` naming the rescue-bin beside that `BKO_HOLT_BIN` (the layer
   reads `$(dirname BKO_HOLT_BIN)/rescue-bin`).  That set is Bigfoot's own
   and touches no amd64 builder.  Carrying linux-arm64 in the farm's set
   instead (as holt-bin's `linux-arm64/` would be, the user's promotion) is
-  more: copy the binary and its `bko-rescue.abi.txt` into an amd64 build
-  host's `/bkoscratch/rescue-build/bin/linux-arm64/`, run
+  more: copy the binary, its `bko-rescue.abi.txt` and its
+  `bko-rescue.built` into an amd64 build host's `/bkoscratch/rescue-build/bin/linux-arm64/`, run
   `img-refresh-rescue.sh COMMIT linux-arm64` there (it rewrites that
   rescue-bin's `SHA256SUMS`), then `promote-bins.sh --from THAT --sets
   rescue-bin all`, or the next round refuses the builders' differing sets
@@ -1032,13 +1046,12 @@ first, so the shipped bko-rescue has every bko-holt it needs
     ssh "$H" "backotter-work/stick/img-refresh-holt.sh $C $CODE"
 
     # 4. bko-rescue at C for the seven, then rescue-bin; any failure stops before the refresh
-    git archive "$C" rescue holt/src/json.rs |
+    git archive "$C" rescue holt/src/json.rs holt/src/bip39-english.txt testvm/rescue |
         ssh "$H" 'd=backotter-work/rescue-src && rm -rf "$d" && mkdir -p "$d" && tar -x -C "$d"'
     ssh "$H" bash -s -- "$C" <<'EOS'
     set -euo pipefail
-    C=$1 B=/bkoscratch/rescue-build/bin
+    C=$1
     for p in linux freebsd netbsd openbsd dragonfly illumos haiku; do
-        rm -f "$B/$p/bko-rescue" "$B/$p/bko-rescue.abi.txt"    # no older build can pass for C's
         HOLT_CRATE=rescue ~/backotter-work/testvm/holttest1d/build-holt.sh --reserved "rescue-${C:0:8}" "$p" </dev/null
     done
     ~/backotter-work/stick/img-refresh-rescue.sh "$C" linux freebsd netbsd openbsd dragonfly illumos haiku </dev/null
@@ -1054,11 +1067,12 @@ img-refresh-rescue.sh line, which never ran, and the ssh exited 0.
 build-holt.sh now reads no stdin at all; the redirections stay for any
 other command put there.
 
-The old builds in `/bkoscratch/rescue-build/bin` (2026-11-24, each with an
-"abi: ok" file) are why step 4 clears each platform's before its build:
-img-refresh-rescue.sh checks only that the file is there and passed its
-header test, so a build that failed or hung would otherwise ship the old
-binary under C.  linux-arm64 isn't needed for the round, which builds the
+No older build can pass for C's: build-holt.sh removes a platform's last
+binary, its records and any older target/ before it builds, and img-refresh-rescue.sh takes
+only builds that say they are of C (until 2026-12-22 step 4 cleared each
+platform's itself, and nothing compared the commit).  The archive carries
+`testvm/rescue` and the word list for bko-rescue's own tests, which the
+linux build runs: a failure there stops step 4.  linux-arm64 isn't needed for the round, which builds the
 seven.  `img_round.py plan` then sees the same holt-bin and rescue-bin on
 every builder and plans a full build of every platform.
 
@@ -1258,7 +1272,8 @@ pty test and the header test.
 - **Signals after the full screen:** dropping `Term` gives SIGHUP and
   SIGTERM their default action again (`signal(sig, SIG_DFL)`), and
   raises one that came and wasn't taken, so they still end the program
-  after the full-screen part.
+  after the full-screen part.  The app keeps them caught
+  (`tty::keep_signals_caught`): its session's files are wiped first.
 - **Budgets, the sample screen (title, box with shadow, wrapped text, a
   framed list, a gauge, buttons, key line), all 12 profiles:** full
   frames 2.1-3.4 KB (UTF-8 colour 3,368 bytes, 3.5 s at 9600 baud); a
@@ -1707,15 +1722,19 @@ holt_schema.py over the scenarios.  No holt change.
   a message can start its focus on any button (a fix is never the
   default).  A button row too wide for the box narrows its gaps (a help
   screen's six buttons drew over the border).
-- **The runner** (`app::run`) catches SIGINT, SIGHUP and SIGTERM for the
-  whole session, so the session's files are wiped before a signal ends
-  it, in both modes: plain mode's password read (`tty::Quiet`) gave
+- **The runner** (`app::run`) catches SIGINT, SIGQUIT, SIGHUP and SIGTERM
+  for the whole session, so the session's files are wiped before a signal
+  ends it, in both modes: plain mode's password read (`tty::Quiet`) gave
   SIGHUP and SIGTERM back to their default when it ended, and a
   SIGTERM after the password left the password file (fixed:
-  `tty::keep_signals_caught`).  Full screen exits 128 + the signal; plain
-  mode raises it again once the files are gone.  The shell (`s`) gets
-  the terminal back; a SIGINT that came while it ran is dropped (a
-  Ctrl-C typed in it was the shell's).
+  `tty::keep_signals_caught`).  The full screen's `Term` did the same
+  when it dropped, so a hang-up during a job left the files (fixed the
+  same way, 2026-12-22).  Full screen exits 128 + the signal; plain
+  mode raises it again once the files are gone, as does a hang-up the
+  full screen saw only as its end of input.  The shell (`s`) gets
+  the terminal back, and isn't started when a signal is waiting; a SIGINT
+  or SIGQUIT that came while it ran is dropped (a Ctrl-C or Ctrl-\ typed
+  in it was the shell's).
 - **Every program** runs with a small environment (PATH, `LC_ALL=C`,
   `BKO_HOLT_NO_COMMIT=1` in a dry run, and only the pty tests' fakes'
   `FAKE_BKO_*`), stdin from /dev/null or a pipe, a process group of its
@@ -1821,8 +1840,9 @@ holt_schema.py over the scenarios.  No holt change.
   2026-12-10: the first build's two screens, a row per machine, are
   gone).  A row's password is tried on each machine's repository on that
   disk; Which machine? lists those it opens, skipped when it opens one.
-  No helper, nothing found, or an answer it can't read: the field alone,
-  as before.  An old stick's folder is read read-only as
+  No helper, or nothing found: the field alone, as before; a scan that
+  failed or couldn't look everywhere is said there, with < Look again >
+  (2026-12-22).  An old stick's folder is read read-only as
   bko-stick-restore reads it (backup-store.md's open question 2, approved
   2026-12-09 by the user, built 2026-12-10).  Linux only.  Its mounts
   (read-only, under /run/bko-store) are released by `bko-store release
@@ -2079,10 +2099,19 @@ whole-disk md5 the same before and after, no partition record or lock.
     `ps -o lstart` and illumos `psinfo` aren't read here).  A dry run's
     child (no lock) by its own pid.
   - While a detached load runs the session's files are kept for it, and
-    `run.json` beside the sessions names them and its pid; a bko-rescue
-    started again follows it ("A restore is still running", Follow it),
-    with no Try again (its arguments were the other session's), and wipes
-    them once it ends, or at once when its pid is gone.
+    `run.json` beside the sessions names them and its pid, from its start
+    (our child's, or the unit's `ExecMainPID`; else once its `start` says it);
+    a bko-rescue started again follows it ("A restore is still running",
+    Follow it), with no Try again (its arguments were the other
+    session's), and wipes them once it ends, or at once when its pid is
+    gone; but never while the bko-rescue that started it is there.  With
+    no pid and no `end` it wipes nothing: "A restore may still be running"
+    (Look again, Go on, Shell).  `left` is how many runs of the restore
+    come after the one it names: a followed run ends as Done only when it
+    is 0 (rescue-screens.md, "One part has ended"), and its files are
+    left alone when `run.json` names another run by then.  Another session's
+    `run.json` is put back when the restore that replaced it ends: its
+    load may be the one running, and bko-holt refused ours (`lock_held`).
 - **Found, fixed:** Start again's Review planned `--only partition`,
   which under `--json` is that stage's run (events), not a plan document:
   against the real bko-holt Review would fail.  It plans `--through plan`

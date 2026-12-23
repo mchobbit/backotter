@@ -38,6 +38,7 @@ impl MbrPart {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mbr {
     pub disk_signature: u32,
+    /// Empty where LBA 0 couldn't be read (`read_table`, of a GPT disk).
     pub boot_code: Vec<u8>,
     pub parts: Vec<MbrPart>,
     pub problems: Vec<String>,
@@ -413,11 +414,19 @@ pub fn read_table(src: &dyn ByteSource, ss: u64) -> Option<Table> {
     // MBR at all, as blkid does not, so the report shows it.
     if protective || mbr.is_none() {
         if let Some(gpt) = read_gpt(src, ss) {
-            let pmbr = mbr.unwrap_or(Mbr {
-                disk_signature: 0,
-                boot_code: vec![0; 440],
-                parts: vec![],
-                problems: vec!["no protective MBR".into()],
+            let pmbr = mbr.unwrap_or_else(|| {
+                let unread = src.read_at(0, 512).len() < 512;
+                let (boot_code, why) = if unread {
+                    (vec![], "LBA 0 can't be read")
+                } else {
+                    (vec![0; 440], "no protective MBR")
+                };
+                Mbr {
+                    disk_signature: 0,
+                    boot_code,
+                    parts: vec![],
+                    problems: vec![why.into()],
+                }
             });
             return Some(Table::Gpt { pmbr, gpt });
         }

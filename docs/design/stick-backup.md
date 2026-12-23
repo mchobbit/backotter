@@ -58,8 +58,8 @@ both, so the two can't drift).  It runs BACKOTTER's `backotter/bin/`
 bko-holt and rustic-bko when present, else the image's.
 
 ```
-bko-stick-backup [--password-file FILE] [--exclude PATH]... [--try-anyway]
-                 [--wipe-old-backups] [--poweroff] [--dry-run]
+bko-stick-backup [--password-file FILE] [--exclude PATH]... [--leave-out VG/LV]...
+                 [--try-anyway] [--wipe-old-backups] [--poweroff] [--dry-run]
 ```
 
 - `--password-file` is for test benches driving it over SSH; the file must
@@ -71,6 +71,8 @@ bko-stick-backup [--password-file FILE] [--exclude PATH]... [--try-anyway]
 - `--poweroff` shuts the machine down after the "Done" line.
 - `--exclude PATH` leaves PATH's contents out of the backup (see "Leaving a
   folder out").
+- `--leave-out VG/LV` leaves a raw volume out: a restore gives it back empty,
+  and the run ends PARTIAL (see "Raw volumes").
 - `--try-anyway` goes ahead without a terminal when the room estimate says
   it won't fit (a terminal gets the menu instead).
 - `--wipe-old-backups` is the only way to format partition 4 over a
@@ -292,9 +294,8 @@ run's document no longer comes back), and `!/.bko-holt/**` beside
 `!/.bko-holt` when the layout has no raw volumes, so nothing under it
 comes back either (built 2026-12-14; holt-json.md, "bko-holt-luks-headers").
 Built 2026-12-09 (bko-stick-backup, bko-store `raw-of`; tests:
-test_stick_backup_store.py `BkoHoltDir`, `test_raw_of_*`).  A stick
-backup takes no raw volume's image itself, so a layout with raw volumes
-(Qubes, an LV holding a partition table) doesn't restore from it yet.
+test_stick_backup_store.py `BkoHoltDir`, `test_raw_of_*`).  The images
+themselves go in beside it ("Raw volumes" below).
 
 **The root directory's own metadata** (B1; approved 2026-12-09 by the
 user: keep it in system.json at backup time and put it back at restore).
@@ -556,7 +557,8 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   needs replaying (D3: ext3/4, XFS, btrfs), a volume only a TPM2, FIDO2,
   PKCS#11 or clevis key opens (D5), an array that won't start without
   `--force`, a filesystem nothing mounts, two installed systems or none,
-  three wrong passphrases.
+  an fstab, crypttab or mdadm.conf that can't be read, three wrong
+  passphrases.
 - **LUKS2 headers (D4).** `dump --keep-luks-header all --luks-header-dir
   $WORK/luks-headers`; each header is added to the main snapshot at
   `/.bko-holt/luks-headers/FILE` (`--add-file`, as system.json is) and read
@@ -574,6 +576,24 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   off, writes restorable.json with `partial`, and ends `RESULT: PARTIAL`,
   exit 3, the backup kept and checked.  The console shows its failure
   screen for exit 3.
+- **What the dump warns of (2026-12-22, the user: option A with all its
+  defaults).** `bko-holt dump` prints each warning on standard error after
+  the layout ("bko-holt dump: warning: ..."), still with exit 0.  Those that
+  say load refuses the dump (`Sys::warn_refused`) are also in the layout's
+  `restore_refused`, `{"text", "accept"}`: `accept` is the load option that
+  answers the refusal, or null; the key is there only with such warnings.
+  `bko-store warnings LAYOUT` sorts them: `refused`, `ask` (the restore
+  needs a decision: it asks about `--leave-out-disk`, and stops, naming the
+  option, without `--accept-empty` or `--accept-luks-defaults`),
+  `warning`, `kept` (advice to keep the LUKS2 header files, which the backup
+  does: log only).  The confirm screen shows the first ten, `--dry-run`'s
+  too; the log has all.  With a `refused` or an `ask` the backup still runs,
+  since its files are worth having, and ends `RESULT: PARTIAL`, exit 3, its
+  snapshot checked and tagged `restore-refused` or `restore-asks`, which
+  RESULT, README.txt and restorable.json (`restore`: `refused` or `asks`)
+  say too, and the restore's list.  `partial:N` still counts unreadable
+  paths only.  What load refuses without any warning in the dump isn't found
+  here: a trial plan at backup time is for later (the user, 02.6).
 - **Closing.** `bko-holt source close --json` at the finishing step and in
   the EXIT trap (whatever stopped the run, after a refused open too); a
   close that fails says so and asks for a reboot of the stick.
@@ -585,6 +605,64 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
 - **ESP copies (E2, 2026-12-10).** ESPs the installed system doesn't mount
   (a RAID's copies on the other disks) are mounted read-only on the stick
   and backed up as `/run/bko-esp/<PARTUUID>`, merged into the snapshot.
+
+## Raw volumes (2026-12-22)
+
+The dump marks what it recognised nothing on: an LVM volume
+(`raw_volume`: a virtual machine's disk, Nobara's reserve) or a GPT
+partition (`raw_partition`: GNOME OS's and ZimaOS's slots).  Only an image
+brings one back, and load refuses a backup without it.  Until this the stick
+left them out and still ended "Done: the backup is checked" (audit
+2026-12-22, issue 01).  Built, with unit tests
+(test_stick_raw_volumes.py); no stick has run it yet (Q43, Q44).
+
+- **Stored whole.**  After the tree, each device is read once, straight into
+  the repository (`bko-store raw-read DEV | rustic-bko backup - --force
+  --stdin-filename /.bko-holt/raw/VG/LV.img`; a partition's is
+  `/.bko-holt/rawpart/PARTUUID.img`), a snapshot of its own labelled
+  `bko-raw`; one more has the volumes' `.sha256` files.  All are then merged
+  with the tree's into the run's one snapshot.  `--force`: without it a
+  stopped run's empty image would be the next one's parent, and be taken for
+  unchanged.  The reader's exit status counts before the archiver's, which
+  takes a dead reader's end for the image's.
+- **Checked** before `bko-unchecked` goes: `raw-check` looks for each image,
+  its size and its checksum file, as load's plan will.  A raw partition's
+  SHA-256 must be the dump's.
+- **A volume that can't be stored** (LVM doesn't start it, or nothing could
+  read it) stops the run before the first write, unless the person leaves it
+  out by its name: `y` on a terminal, `--leave-out VG/LV` without one.  A read
+  error halfway fails the run and names that option; what is stored already is
+  used again.  A raw partition can't be left out.
+- **Left out** means PARTIAL, exit 3: the volume is named at the end, in
+  RESULT, README.txt and backups.txt, and the snapshot is tagged
+  `excluded:VG/LV`.  bko-stick-restore finds each volume the backup hasn't in
+  load's plan (`raw_image_missing`, `lv_unread`), says it comes back EMPTY and
+  asks y before ERASE, apart from the y for a `--accept-empty` given to it, so
+  that a script's answer isn't taken for one it never gave; so an older "checked" backup without them can be
+  restored too.
+- **In use:** a raw volume with something of the installed system open on it (a
+  holder in /sys, a btrfs, bcachefs or ZFS pool) always stops the run: its
+  image, written back, would damage that.
+- **A file system the layout lists that isn't open on the stick** doesn't stop
+  the run: the confirm screen and the last line name it ("NOT backed up: not
+  open here"), exit 0.
+- **Room:** the images count in the estimate, a thin volume by what is in it
+  (`mapped_bytes`).  `raw-stored.tsv` in the machine's folder says what earlier
+  runs stored, so a later run counts only what is new.  The menu of "Leaving a
+  folder out" offers volumes too.
+- **Leftovers:** a run that stops before the merge removes its own `bko-raw`
+  snapshots (`forget`, never `prune`), and the next run any it couldn't.
+- **The restored system** gets two empty folders the source didn't have,
+  `/.bko-holt` and `/.bko-holt/raw`; the compare after a restore expects them,
+  and their absence too (the volumes were on a disk left out).
+- **Snapshots of a volume that comes back empty** share nothing with it any
+  more and are written whole; load refuses the plan when the thin pool can't
+  hold that (qubes.md).
+
+An LV of another type (RAID, say) needs no question here: `source open` stops
+the run at one, active or not, before anything is dumped.  Swap with a new random
+key at each start is stored whole like the rest (the confirm screen says
+`--leave-out` loses nothing).
 
 ## deepin 25 (2026-12-14)
 
@@ -654,6 +732,8 @@ as a USB disk; the machine is a plain-partition guest (ext4 root, XFS
 | Q37 | D2: `rocky10-lvm`'s disks as raw copies, the one holding a file's data under QEMU's `blkdebug` (EIO on one sector of the file, found by a preparing boot: filefrag, the LV's mapping, the partition's start) | exit 3, `RESULT: PARTIAL` listing the file, unreadable.txt on partition 4; the backup checked, tagged `partial:N`, in restorable.json; the file not in the snapshot; the copies hash the same on the host |
 | Q38 | Refusals: a dirty XFS log (`rocky10-lvm` mounted read-write by a preparing boot, QEMU killed after an fsync); a btrfs log tree (`fedora44`, the same); every keyslot bound to a TPM2 token (`ubuntu26-luks`, a stand-in token imported with the token plugins off); three wrong passphrases; an md RAID5 that won't start without `--force` (`rocky10-raid5`, disks 0 and 1 left out); an ext4 nothing mounts (an extra disk beside `ubuntu26-luks`) | each refused, exit 1, in v1's words, "Nothing was written"; disks and stick unchanged (sha256 in the stick, overlays empty); nothing left open; no passphrase in any log |
 | Q39 | The passphrase on the serial console: menu item 5 over `ubuntu26-luks` (this checkout's scripts put in first) | the passphrase asked before the password, no keyboard note on ttyS0, PASS; a `--dry-run` on tty3 shows the keyboard note right before the passphrase prompt; stopped there (TERM), nothing is left open |
+| Q43 | Raw volumes, written 2026-12-22, not run: `ubuntu26-luks` with a second disk, a VG on it holding a 200 MiB LV of random bytes and one with a GPT | PASS; both images in the one snapshot, the disks unchanged |
+| Q44 | The same disk with a thin volume and its snapshot, which LVM doesn't start; written 2026-12-22, not run | refused, naming the snapshot and `--leave-out`, nothing written; with `--leave-out` exit 3, `RESULT: PARTIAL`, tagged `excluded:rawvg/snap` |
 | Q10 | A stick too small for the guest with its /home (6 GiB seeded in a /home/<user>), `--exclude /home` | without it refused, naming /home; with it PASS, tag and final message; the restored guest boots with /home/<user> empty, owner and mode kept |
 
 `testvm/realworld/stick-backup-qemu.py` runs them; Q35-Q39 only when named

@@ -234,7 +234,7 @@ API = header("bko-holt-api", documents=Obj(values=List(INT)), dump_schemas=Opt(L
              platform=Obj({"os": STR, "arch": STR}), run_dir=STR, no_commit=BOOL)
 
 DISK = {"node": STR, "path": STR, "by_id": S_, "size_bytes": INT, "model": S_, "serial": S_, "wwid": S_,
-        "sector": INT, "transport": S_, "removable": B_}
+        "sector": INT, "transport": S_, "removable": B_, "unread": Opt(STR)}
 CONTENT = Obj({"dev": STR, "type": S_, "label": S_, "size_bytes": I_, "used_bytes": I_})
 # fill, grow's mount_stays and unused_bytes: Opt, as recordings from before
 # the RT10n review fixes don't carry them; grow.lv (holt-json.md's open
@@ -450,6 +450,8 @@ EVENTS = {
                        # open question 5: the dry run's restore, its figures.
                        "would_restore": Opt(Obj({"files": I_, "dirs": I_, "bytes": I_, "size": S_, "ran": INT, "not_run": INT}))}),
     "stopping": Obj({"signal": STR}),
+    # RT14 (Haiku): NEXT, a stage after partition, waits for a restart.
+    "restart_needed": Obj({"stage": Const("partition"), "next": Enum(*STAGES[1:]), "why": STR}),
     # open question 25: the boot stage's key steps are done and bko-holt's
     # keys wiped; right after that wipe's cmd_done, its n.
     "keys_done": Obj({"stage": Const("boot"), "n": INT}),
@@ -600,7 +602,7 @@ def check_stream(lines, where):
     commit = None       # start's
     done_n = None       # the n of the last cmd_done, while nothing came after it
     keys_done = False
-    restart = False     # a restart_needed came, so end, exit 6, must follow it
+    restart = False     # a restart_needed came: only end, exit 6, may follow it
     for i, (n, e) in enumerate(evs):
         at = "%s:%d" % (where, n)
         if not isinstance(e, dict) or not isinstance(e.get("event"), str):
@@ -612,6 +614,7 @@ def check_stream(lines, where):
             continue
         if restart and name != "end":
             errs.append("%s: %s after restart_needed, not end" % (at, name))
+            continue
         if i == 0 and name != "start":
             errs.append("%s: %s first, not start" % (at, name))
         t = EVENTS.get(name)
@@ -680,8 +683,10 @@ def check_stream(lines, where):
                 errs.append("%s: restart_needed after problems, when nothing runs" % at)
             if commit is False:
                 errs.append("%s: restart_needed in a run that doesn't commit" % at)
-            if nx == "partition" or (stages is not None and nx not in stages) or nx in seen:
-                errs.append("%s: restart_needed names next %s, not a stage after partition the run has yet to run" % (at, json.dumps(nx)))
+            # A stage after partition, the first this run doesn't skip: each
+            # of start's before it ran or was skipped.
+            if nx == "partition" or nx in seen or (stages is not None and (nx not in stages or set(stages[:stages.index(nx)]) - seen)):
+                errs.append("%s: restart_needed names next %s, not the stage after partition this run comes to next" % (at, json.dumps(nx)))
             restart = True
             continue
         if name == "end":

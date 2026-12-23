@@ -66,6 +66,7 @@ codes! {
         SectorSize => "sector_size",
         ReadOnly => "read_only",
         InUse => "in_use",
+        UseUnknown => "use_unknown",
         Held => "held",
         NotBlank => "not_blank",
         HeldUnreleasable => "held_unreleasable",
@@ -100,6 +101,7 @@ codes! {
         ArchiverMissing => "archiver_missing",
         ArchiverNotBko => "archiver_not_bko",
         ToolMissing => "tool_missing",
+        ToolFailed => "tool_failed",
         LvmTooOld => "lvm_too_old",
         ThinUnsupported => "thin_unsupported",
         ZfsFeatureUnknown => "zfs_feature_unknown",
@@ -111,6 +113,7 @@ codes! {
         OpalKeySize => "opal_key_size",
         LuksInlineIntegrity => "luks_inline_integrity",
         FsUnrecognised => "fs_unrecognised",
+        BootAreaMissing => "boot_area_missing",
         OnlyCopy => "only_copy",
         ZfsStalePool => "zfs_stale_pool",
         DiskNotInBackup => "disk_not_in_backup",
@@ -127,6 +130,7 @@ codes! {
     /// Plan notes: holt-json.md's "Notes".
     NoteCode {
         TargetBigger => "target_bigger",
+        TargetUnread => "target_unread",
         FitChange => "fit_change",
         FitGrowElsewhere => "fit_grow_elsewhere",
         PoolRenamed => "pool_renamed",
@@ -160,6 +164,7 @@ pub enum RefusalCode {
     BootDisk,
     RunningRoot,
     InUse,
+    UseUnknown,
     BackupDrive,
     ReadOnly,
     SectorSize,
@@ -167,10 +172,11 @@ pub enum RefusalCode {
 }
 
 impl RefusalCode {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::BootDisk,
         Self::RunningRoot,
         Self::InUse,
+        Self::UseUnknown,
         Self::BackupDrive,
         Self::ReadOnly,
         Self::SectorSize,
@@ -182,6 +188,7 @@ impl RefusalCode {
             Self::BootDisk => "boot_disk",
             Self::RunningRoot => "running_root",
             Self::InUse => "in_use",
+            Self::UseUnknown => "use_unknown",
             Self::BackupDrive => "backup_drive",
             Self::ReadOnly => "read_only",
             Self::SectorSize => "sector_size",

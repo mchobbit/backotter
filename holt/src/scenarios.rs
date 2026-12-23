@@ -206,6 +206,17 @@ fn bios_btrfs() -> Tree {
     t
 }
 
+/// An image system on which rpm, used as a tool, left a directory of its
+/// own: DUMP of T is as without it, with no word of rpm or of a refusal.
+fn stray_rpm_database(t: &Tree, dump: impl Fn(&Tree) -> Value) {
+    let without = dump(t);
+    t.dir("/var/lib/rpm");
+    let with = dump(t);
+    assert_eq!(with.at(&["boot", "packages_error"]), None);
+    assert_eq!(with.get("warnings"), without.get("warnings"));
+    assert_eq!(with.get("boot"), without.get("boot"));
+}
+
 /// What the btrfs tools answer in the `bios_btrfs` scenario.
 fn bios_btrfs_runner() -> FakeRunner {
     FakeRunner::default()
@@ -1734,6 +1745,19 @@ fn warning_texts(v: &Value) -> Vec<String> {
     arr(v, &["warnings"])
         .iter()
         .filter_map(|w| w.as_str().map(str::to_string))
+        .collect()
+}
+
+/// The dump's warnings that say load refuses it, each with the option that
+/// answers it (`restore_refused`).
+fn refusals(v: &Value) -> Vec<(String, Option<String>)> {
+    let text = |m: &Value, k: &str| m.get(k).and_then(Value::as_str).map(str::to_string);
+    // (No key: the dump has none.)
+    v.get("restore_refused")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .map(|m| (text(m, "text").unwrap(), text(m, "accept")))
         .collect()
 }
 

@@ -183,7 +183,12 @@ Checks, in this order, and reports all failures at once:
    `--fit-largest PCT` or `--fit SRC=PCT|fill` a smaller target is allowed
    too, and the layout is fitted to it (see "Fitting a disk of another size").
 3. No target disk is in use, and each is named with `--erase` unless it's
-   blank (see "Safety").
+   blank (see "Safety").  Off Linux the system's tools say what is in use
+   (`mount`, `swapctl`, `zpool`, ...): one that gives no answer, asked
+   twice, isn't "nothing".  The disks it leaves in doubt are refused, with
+   `--erase` too (`TargetDisk::use_unknown`): all of them without the mounts
+   or swap; only those that may hold a vdev (ZFS, GELI, LUKS or unreadable
+   content) without the pools, on Linux too while ZFS is loaded.
 4. The stick's tools can recreate every feature the source had: ext4, XFS
    and btrfs feature names, LUKS ciphers and KDFs, md metadata versions,
    ZFS pool features (the check `stick-config.md`'s "Is this stick good
@@ -421,7 +426,10 @@ live on.
   (an empty one would only be deleted by Timeshift as incomplete); the
   plan says so in a note.  A source whose default is the top level but
   whose superblock has the `default_subvol` flag gets `set-default` of the
-  top level, so the flag comes back too.  The top level's own `ro`
+  top level, so the flag comes back too.  A default the dump couldn't read
+  (null, with that flag) is the subvolume the source had mounted where
+  fstab names none, else at /, with a note; a plan problem when it isn't
+  in the dump's list (the user, 2026-12-22).  The top level's own `ro`
   (subvolume 5, which `btrfs subvolume list` never shows: dump's
   `top_level.readonly`, true on SteamOS's two rootfs; docs/design/steamos.md,
   S3) is set last, in the boot stage's tail after the atimes are put back,
@@ -512,6 +520,9 @@ efivarfs bound in):
    - Debian's family (and Chimera): `update-initramfs -u -k all`.  A dump
      with no generator load knows gets it only where the source has it
      (`boot.initramfs.update_initramfs`), otherwise the plan has a problem.
+     An older dump whose package list is empty (rpm had failed) gets
+     dracut, with a note, on the systems with rpm whose own tool it is
+     (`RPM_DRACUT`; the user, 2026-12-22), not on PCLinuxOS.
      With RESUME unset or `auto` and a swap device, the resume device a
      restored image's resume hook had picked (its `zz-resume-auto`) goes
      in conf.d while it runs (`UPDATE_INITRAMFS_RESUME`).  With a swap in
@@ -1046,9 +1057,15 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   encryption root's (by dataset) key or passphrase from a file, instead of a
   prompt.
 - `--accept-empty VG/LV`: an LV whose content the dump couldn't read
-  (inactive then, and not activated for the dump) comes back empty rather
+  (inactive then, and not activated for the dump), or a raw volume whose image
+  the backup hasn't (2026-12-22), comes back empty rather
   than being a problem; `plan` says as what (see `assemble`).  One LV each
-  time; a name that isn't such an LV is a problem.
+  time; a name that isn't such an LV is a problem.  Also a boot area the
+  dump has no copy of (2026-12-22, `boot_area_missing`; load/bootarea.rs):
+  a partition, or the whole source disk for boot code in none; the restore
+  goes on without it, and `plan` says what is left to do.  A disk that
+  `dump --disk` was given by a link has the rest of that path in its name
+  and its partitions' (`disk/by-id/ata-X1`), and is named so here.
 - `--accept-luks-defaults DEV` (the user's decision, 2026-12-22): a LUKS2
   container whose header metadata the dump couldn't read (`json_error` in
   its content) is made with cryptsetup's defaults rather than being a
@@ -1078,10 +1095,11 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   The source disk SRC, which holds none of the tree and so is not in the
   backup (an SD card, a data disk), gets no target and isn't made; a target
   that is that disk is refused.  Without it such a disk is a plan problem,
-  which names the flag.  Each stage needs the same.  Any other system's
-  (2026-12-22, load/unmakeable.rs): a disk whose partition table load can't
-  make and that the system doesn't need; what the backup has of it goes into
-  the filesystem above.
+  which names the flag.  SRC is the layout's name for it (`sdb`, or
+  `disk/by-id/ata-X` where `dump --disk` was given a link).  Each stage
+  needs the same.  Any other system's (2026-12-22, load/unmakeable.rs): a
+  disk whose partition table load can't make and that the system doesn't
+  need; what the backup has of it goes into the filesystem above.
 - `--only-disk DISK` and `--exclude-disk DISK` (2026-12-05) name disks
   attached here, unlike `--leave-out-disk`, which names one in the layout:
   `--only-disk` the disks load may use, `--exclude-disk` one to leave alone
@@ -1125,9 +1143,10 @@ The tool erases disks.  So:
 
 1. Dry run by default.  Nothing is written without `--commit`.
 2. A disk that isn't blank is only wiped when named with `--erase` (blank
-   means no partition table, no signature in its first and last MiB, and no
-   holders).  Naming it on the command line is the confirmation; load
-   doesn't ask again.
+   means no partition table, no signature in its first and last MiB, no
+   holders, and no read error there: a disk that can't be read may be the
+   failing one with the only copy of the files).  Naming it on the command
+   line is the confirmation; load doesn't ask again.
 3. These are refused even with `--erase`:
    - the disk the stick booted from (found the way `stick-config.md`'s
      "Finding the config at boot" finds it);
@@ -1727,7 +1746,10 @@ Chopin 2026-11-27, with img-speed I12's trial builds of bko-holt.  A
 rescue system whose `zpool upgrade -v` gives no feature table the plan
 can read still refuses nothing, but the plan now says so in a note
 (`zfs_features_unchecked`, newer than 0.2.6), since the feature check
-wasn't made.
+wasn't made.  One where it fails (ZFS's kernel module missing, say) is
+refused since 2026-12-22 (`tool_failed`), before the wipe: `zpool create`
+would fail too, with the disks already erased.  So is an lvm that fails, for
+a layout with volume groups.
 
 ## Encryption
 

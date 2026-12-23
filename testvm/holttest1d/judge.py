@@ -214,6 +214,7 @@ IGNORED = [
     (r"(^|\.)state$", "a mounted filesystem's clean flag"),
     (r"(^|\.)(last_mounted_on)$", "ext4 records where it was last mounted; the restore mounted it under /mnt/bko-target"),
     (r"^warnings$", "compared separately"),
+    (r"^restore_refused(\.|$)", "the warnings that say load refuses the dump, again"),
     (r"(^|\.)(sync_action|degraded)$", "md's background state"),
     (r"^storage\.loop_devices\.", "loop devices are attached at run time (snaps), in no fixed order"),
     (r"^storage\.mounts\.\d+\.(devno|size_bytes)$", "a mount's device number and size are the running system's (ZFS's change at each boot)"),

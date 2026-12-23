@@ -2137,6 +2137,169 @@ fn md_and_luks_names_are_device_names() {
     assert!(refused(&built_from(&j, &[]), "LUKS device dm-0"));
 }
 
+/// A pool or dataset has a name ZFS gives, a dataset's mount point and a
+/// ZFS backup source stay under the target, and a zvol's node under
+/// /dev/zvol: anything else is a problem, so nothing is wiped.  Blanks,
+/// quotes and other letters in a mount point are the source's and stay.
+#[test]
+fn zfs_names_and_mount_points_stay_in_their_place() {
+    let corpus = |name: &str| {
+        std::fs::read_to_string(format!(
+            "{}/tests/corpus/{name}/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap()
+    };
+    let ours = |b: &Built| -> Vec<String> {
+        b.problems
+            .iter()
+            .filter(|p| {
+                p.contains("not a name ZFS")
+                    || p.contains("isn't a safe")
+                    || p.contains("not a device under /dev/zvol")
+            })
+            .cloned()
+            .collect()
+    };
+    let ubuntu = corpus("ubuntu26-zfs");
+    assert!(ours(&built_from(&ubuntu, &[])).is_empty());
+    // Pools and datasets.
+    for bad in ["-x", "1pool", "a@b", "a\\nb", "..", "\u{e9}"] {
+        let j = ubuntu.replace(r#""name": "rpool""#, &format!(r#""name": "{bad}""#));
+        let p = ours(&built_from(&j, &[]));
+        assert!(
+            p.iter().any(|p| p.starts_with("ZFS pool "))
+                && p.iter().any(|p| p.starts_with("ZFS dataset ")),
+            "{bad}: {p:?}"
+        );
+    }
+    let var = r#""name": "rpool/ROOT/ubuntu_atq8qv/var""#;
+    let ds = |to: &str| ubuntu.replacen(var, &format!(r#""name": "{to}""#), 1);
+    assert_eq!(ubuntu.matches(var).count(), 1);
+    for (to, n) in [
+        ("rpool/my data", 0),
+        ("rpool/-x", 0),
+        ("rpool/../x", 1),
+        ("rpool//x", 1),
+        ("rpool/a'b", 1),
+    ] {
+        let p = ours(&built_from(&ds(to), &[]));
+        assert_eq!(p.len(), n, "{to}: {p:?}");
+    }
+    let bootfs = r#""bootfs": "-""#;
+    assert!(ubuntu.contains(bootfs), "the corpus changed");
+    for (to, n) in [("rpool/ROOT/a b", 0), ("", 0), ("rpool/../x", 1)] {
+        let j = ubuntu.replacen(bootfs, &format!(r#""bootfs": "{to}""#), 1);
+        let p = ours(&built_from(&j, &[]));
+        assert_eq!(p.len(), n, "{to}: {p:?}");
+    }
+    // Mount points: the column, and the property the new dataset gets.
+    let word = |mp: &str| {
+        let mp = Value::Str(mp.into()).compact();
+        format!(r#""mountpoint": {{"value": {mp}, "source": "local"}}"#)
+    };
+    let set = |col: &str, props: &str| {
+        let mut v = crate::json::parse(&ubuntu).unwrap();
+        let Some(Value::Arr(a)) = v.at_mut(&["storage", "zfs", "tools", "datasets"]) else {
+            unreachable!()
+        };
+        let d = a
+            .iter_mut()
+            .find(|d| d.get_str("name") == Some("rpool/ROOT/ubuntu_atq8qv/var"))
+            .unwrap();
+        *d.at_mut(&["mountpoint"]).unwrap() = Value::Str(col.into());
+        *d.at_mut(&["properties"]).unwrap() = crate::json::parse(&format!("{{{props}}}")).unwrap();
+        ours(&built_from(&v.pretty(), &[]))
+    };
+    for good in [
+        "none",
+        "legacy",
+        "-",
+        "/srv/my data",
+        "/srv/it's",
+        "/srv/M\u{fc}sik",
+        "/srv/a..b/...",
+    ] {
+        assert_eq!(set(good, &word(good)), Vec::<String>::new(), "{good}");
+    }
+    let bad = "/srv/../../x";
+    for (col, props) in [
+        (bad, word("/srv")),
+        ("/srv", word(bad)),
+        (bad, word(bad)),
+        // Whichever way the property comes into `zfs create`'s words.
+        ("/srv", format!("{}, {}", word("/srv"), word(bad))),
+        ("/srv", format!(r#""mountpoint={bad}": {{"value": ""}}"#)),
+    ] {
+        let p = set(col, &props);
+        assert!(
+            p.len() == 1 && p[0].contains("ubuntu_atq8qv/var: its mount point"),
+            "{p:?}"
+        );
+    }
+    // A zvol's link, which would be the node mkfs and cryptsetup write to;
+    // udev has `+` for a blank there.
+    let zvol = corpus("bs1-ubuntu2610-zfsenc");
+    let link = r#""/dev/zvol/rpool/keystore""#;
+    assert!(zvol.contains(link));
+    assert!(ours(&built_from(&zvol, &[])).is_empty());
+    let p = ours(&built_from(
+        &zvol.replace(link, r#""/dev/zvol/rpool/../../sda""#),
+        &[],
+    ));
+    assert!(
+        p.len() == 1 && p[0].contains("not a device under /dev/zvol"),
+        "{p:?}"
+    );
+    let p = ours(&built_from(
+        &zvol.replace(link, r#""/dev/zvol/rpool/my+keystore""#),
+        &[],
+    ));
+    assert!(p.is_empty(), "{p:?}");
+    // Backup sources: a boot environment's (its dataset's name too) and a
+    // legacy dataset's.
+    let truenas = corpus("truenas25");
+    assert!(ours(&built_from(&truenas, &[])).is_empty());
+    let dev = r#""device": "boot-pool/ROOT/25.10.6/usr""#;
+    assert_eq!(truenas.matches(dev).count(), 1);
+    let p = ours(&built_from(&truenas.replace(dev, r#""device": "-x""#), &[]));
+    assert!(
+        p.len() == 1 && p[0].starts_with("ZFS dataset \"-x\": "),
+        "{p:?}"
+    );
+    for (from, to) in [
+        (
+            r#""path": "/run/bko-be/25.10.6/usr""#,
+            r#""path": "/run/bko-be/../../x""#,
+        ),
+        (r#""path": "/boot/grub""#, r#""path": "/../boot/grub""#),
+    ] {
+        assert_eq!(truenas.matches(from).count(), 1, "{from}");
+        let p = ours(&built_from(&truenas.replace(from, to), &[]));
+        assert!(
+            p.len() == 1 && p[0].starts_with("the backup source "),
+            "{from}: {p:?}"
+        );
+    }
+}
+
+/// A pool's ID in the layout goes into zpool's argv: one that isn't a
+/// number is none, so the pool gets a new one, said in a note.
+#[test]
+fn a_pool_id_that_is_no_number_is_none() {
+    let v = |t: &str| crate::json::parse(t).unwrap();
+    assert_eq!(
+        guid_text(Some(&v(r#""18446744073709551615""#))).as_deref(),
+        Some("18446744073709551615")
+    );
+    assert_eq!(guid_text(Some(&v("777"))).as_deref(), Some("777"));
+    for none in [
+        r#""""#, r#""-""#, r#""-x""#, r#""77a""#, r#"" 7""#, "null", "-7",
+    ] {
+        assert_eq!(guid_text(Some(&v(none))), None, "{none}");
+    }
+}
+
 /// An LV's node under /dev/mapper is its dm name only when that is one
 /// word LVM's split gives back as its own VG: never `../sda` or another
 /// VG's LV for mkfs and mount (ext-audit 002).
@@ -5318,7 +5481,7 @@ fn btrfs_unlisted_subvolumes_from_its_mounts() {
     );
     assert_eq!(f.matches("btrfs subvolume create").count(), 2, "{f}");
     let n = b.notes.join("\n");
-    assert!(n.contains("doesn't list its subvolumes (its dump couldn't run btrfs); made are those its mounts name, home, nix"), "{n}");
+    assert!(n.contains("doesn't list its subvolumes (its dump couldn't read them); made are those its mounts name, home, nix"), "{n}");
     // A layout that lists none (an empty list) makes none.
     let b = built_from(&nixos_top_level("[]"), &[]);
     assert!(!text(b.stage(Stage::Format)).contains("subvolume create"));
@@ -10460,21 +10623,21 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
 #[test]
 fn vg_text() {
     let vg = crate::json::parse(
-        r#"{"name": "vg0", "id": "AAAA", "seqno": 3, "format": "lvm2", "status": ["READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304,
+        r#"{"name": "vg0", "id": "AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA", "seqno": 3, "format": "lvm2", "status": ["READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304,
                 "max_lv": 0, "max_pv": 0, "metadata_copies": 0,
-                "physical_volumes": [{"name": "pv0", "id": "PPPP", "device_hint": "/dev/md0", "dev_size_bytes": 1073741824, "pe_start_bytes": 1048576, "pe_count": 255, "status": ["ALLOCATABLE"]}],
-                "logical_volumes": [{"name": "root", "id": "LLLL", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "creation_host": "h", "creation_time": 1700000000,
+                "physical_volumes": [{"name": "pv0", "id": "PPPPPP-PPPP-PPPP-PPPP-PPPP-PPPP-PPPPPP", "device_hint": "/dev/md0", "dev_size_bytes": 1073741824, "pe_start_bytes": 1048576, "pe_count": 255, "status": ["ALLOCATABLE"]}],
+                "logical_volumes": [{"name": "root", "id": "LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "creation_host": "h", "creation_time": 1700000000,
                   "segments": [{"start_extent": 0, "extent_count": 100, "type": "striped", "stripe_count": 1, "stripes": ["pv0", 0]}]}]}"#,
     )
     .unwrap();
     let t = vg_metadata(&vg).unwrap();
     assert!(
-        t.starts_with("vg0 {\n\tid = \"AAAA\"\n\tseqno = 3\n"),
+        t.starts_with("vg0 {\n\tid = \"AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA\"\n\tseqno = 3\n"),
         "{t}"
     );
     assert!(t.contains("\textent_size = 8192\n"), "{t}");
     assert!(
-        t.contains("\t\tpv0 {\n\t\t\tid = \"PPPP\"\n\t\t\tdevice = \"/dev/md0\"\n"),
+        t.contains("\t\tpv0 {\n\t\t\tid = \"PPPPPP-PPPP-PPPP-PPPP-PPPP-PPPP-PPPPPP\"\n\t\t\tdevice = \"/dev/md0\"\n"),
         "{t}"
     );
     assert!(
@@ -10512,7 +10675,7 @@ fn vg_text() {
         }
     );
     let rt = vg_metadata(&ro_skip).unwrap();
-    assert!(rt.contains("\t\troot {\n\t\t\tid = \"LLLL\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n"), "{rt}");
+    assert!(rt.contains("\t\troot {\n\t\t\tid = \"LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n"), "{rt}");
     assert!(!rt.contains("ACTIVATION_SKIP"), "{rt}");
     // ... and close sets both again, before the group's vgchange -an
     // (closers run last first).
@@ -10566,7 +10729,7 @@ fn vg_text() {
         tt.contains("\tflags = []\n\ttags = [\"site.lab\"]\n\textent_size = 8192\n"),
         "{tt}"
     );
-    assert!(tt.contains("\t\troot {\n\t\t\tid = \"LLLL\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n\t\t\ttags = [\"nobara.rollback.reserve\", \"b\"]\n"), "{tt}");
+    assert!(tt.contains("\t\troot {\n\t\t\tid = \"LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL\"\n\t\t\tstatus = [\"READ\", \"WRITE\", \"VISIBLE\"]\n\t\t\tflags = []\n\t\t\ttags = [\"nobara.rollback.reserve\", \"b\"]\n"), "{tt}");
     assert_eq!(
         tt.replace("\ttags = [\"site.lab\"]\n", "")
             .replace("\t\t\ttags = [\"nobara.rollback.reserve\", \"b\"]\n", ""),
@@ -10598,17 +10761,17 @@ fn vg_restored_at_the_source_seqno() {
     };
     let written = |vg: &Value| written_fitted(vg, &[]);
     let vg = crate::json::parse(
-        r#"{"name": "vg0", "id": "AAAA", "seqno": 3, "format": "lvm2", "status": ["READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304,
+        r#"{"name": "vg0", "id": "AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA", "seqno": 3, "format": "lvm2", "status": ["READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304,
                 "max_lv": 0, "max_pv": 0, "metadata_copies": 0,
-                "physical_volumes": [{"name": "pv0", "id": "PPPP", "device_hint": "/dev/md0", "dev_size_bytes": 1073741824, "pe_start_bytes": 1048576, "pe_count": 255, "status": ["ALLOCATABLE"]}],
-                "logical_volumes": [{"name": "root", "id": "LLLL", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "creation_host": "h", "creation_time": 1700000000,
+                "physical_volumes": [{"name": "pv0", "id": "PPPPPP-PPPP-PPPP-PPPP-PPPP-PPPP-PPPPPP", "device_hint": "/dev/md0", "dev_size_bytes": 1073741824, "pe_start_bytes": 1048576, "pe_count": 255, "status": ["ALLOCATABLE"]}],
+                "logical_volumes": [{"name": "root", "id": "LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "creation_host": "h", "creation_time": 1700000000,
                   "segments": [{"start_extent": 0, "extent_count": 100, "type": "striped", "stripe_count": 1, "stripes": ["pv0", 0]}]}]}"#,
     )
     .unwrap();
     // vgcfgrestore alone: 2 + 1.
     let t = written(&vg);
     assert!(
-        t.starts_with("vg0 {\n\tid = \"AAAA\"\n\tseqno = 2\n"),
+        t.starts_with("vg0 {\n\tid = \"AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA\"\n\tseqno = 2\n"),
         "{t}"
     );
     assert_eq!(t, vg_metadata_at(&vg, 2).unwrap());
@@ -10990,6 +11153,38 @@ fn thin_pool_left_to_lvcreate() {
     assert_eq!(lvm_size(19 << 30), "19456m");
     assert_eq!(lvm_size(64 << 10), "64k");
     assert_eq!(lvm_size(1536), "3s");
+}
+
+/// An ID LVM wouldn't read back is refused at plan time, by what it is of
+/// (pvcreate and vgcfgrestore run after the wipe): the group's, a PV's, an
+/// LV's.  LVM's own `!` and `#` pass.
+#[test]
+fn an_id_lvm_refuses_is_refused_at_plan_time() {
+    let vg = crate::json::parse(
+        r#"{"name": "vg0", "id": "AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA", "seqno": 3, "format": "lvm2", "status": ["READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304,
+                "max_lv": 0, "max_pv": 0, "metadata_copies": 0,
+                "physical_volumes": [{"name": "pv0", "id": "PPPPPP-PPPP-PPPP-PPPP-PPPP-PPPP-PPPPPP", "device": "vda2", "dev_size_bytes": 1073741824, "pe_start_bytes": 1048576, "pe_count": 255, "status": ["ALLOCATABLE"]}],
+                "logical_volumes": [{"name": "root", "id": "LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL", "status": ["READ", "WRITE", "VISIBLE"], "flags": [],
+                  "segments": [{"start_extent": 0, "extent_count": 100, "type": "striped", "stripe_count": 1, "stripes": ["pv0", 0]}]}]}"#,
+    )
+    .unwrap()
+    .compact();
+    let with = |id: &str, to: &str| {
+        let changed = vg.replacen(id, to, 1);
+        assert_ne!(changed, vg, "{id}");
+        vg_metadata(&crate::json::parse(&changed).unwrap())
+    };
+    for (id, what) in [
+        ("AAAAAA-AAAA-AAAA-AAAA-AAAA-AAAA-AAAAAA", "its"),
+        ("PPPPPP-PPPP-PPPP-PPPP-PPPP-PPPP-PPPPPP", "PV pv0's"),
+        ("LLLLLL-LLLL-LLLL-LLLL-LLLL-LLLL-LLLLLL", "LV root's"),
+    ] {
+        assert!(with(id, "Ab0!9z-####-0000-0000-0000-0000-000000").is_ok(), "{what}");
+        for bad in ["", "not-an-id"] {
+            let e = with(id, bad).unwrap_err();
+            assert!(e.starts_with(&format!("{what} ID {bad:?} isn't one LVM takes")), "{e}");
+        }
+    }
 }
 
 /// Refused, each by name: external origins, a snapshot of an LV not
@@ -11749,6 +11944,326 @@ fn shell_heredoc_and_hostile_targets_are_quoted() {
     assert!(!safe_target_subpath("/../../etc"));
     assert!(!safe_target_subpath("relative/path"));
     assert!(safe_target_subpath("/boot/efi"));
+}
+
+/// `Cmd::script`'s values reach its text as "$1", "$2" and "$@" as they are,
+/// run from its argv and from the line the plan shows.
+#[test]
+fn a_fixed_script_reads_its_values_as_arguments() {
+    let c = Cmd::script("printf '%s|' \"$2\" \"$@\"", &[ODD, "", "-n", "a\\nb\nc"]);
+    assert_eq!(c.argv[..2], ["sh", "-c"]);
+    let want = format!("|{ODD}||-n|a\\nb\nc|");
+    let shown = c.shell();
+    for argv in [
+        c.argv.iter().map(String::as_str).collect::<Vec<_>>(),
+        vec!["sh", "-c", &shown],
+    ] {
+        let o = std::process::Command::new(argv[0])
+            .args(&argv[1..])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&o.stdout), want, "{argv:?}");
+    }
+}
+
+/// A name with a blank and what counts to sh inside '...' or "...", but a
+/// backslash (which can't be in a directory's name on the ESP, as the dump
+/// has it).  `shell_quote` and `dq_escape` both change it, so a script that
+/// holds it as it is put it in unquoted.
+const ODD: &str = "o'd \"$x`y";
+
+/// S as it stands inside a JSON string.
+fn in_json(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// The corpus's dump GUEST with OLD, wherever it stands in the text, made
+/// NEW, JSON too (`ODD` in it, `in_json`).
+fn renamed(guest: &str, old: &[&str], new: &str) -> String {
+    let mut j = std::fs::read_to_string(format!(
+        "{}/tests/corpus/{guest}/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    for o in old {
+        assert!(j.contains(o), "{guest}: {o}");
+        j = j.replace(o, new);
+    }
+    j
+}
+
+/// The plan of dump J with ARGS, each of its disks on a target of its own.
+fn built_on_all(j: &str, args: &[&str]) -> Built {
+    let l = Layout::from_json(crate::json::parse(j).unwrap()).unwrap();
+    let mut a = vec!["l.json".to_string()];
+    a.extend(args.iter().map(ToString::to_string));
+    let crate::load::Parsed::Run(o) = crate::load::parse_args(&a).unwrap() else {
+        unreachable!()
+    };
+    let m = Mapping {
+        pairs: l
+            .disks
+            .iter()
+            .zip('q'..)
+            .map(|(d, c)| (d.name.clone(), format!("sd{c}")))
+            .collect(),
+        ..Mapping::default()
+    };
+    build(&l, &o, &m)
+}
+
+/// B's scripts of every stage: the shell, and the text after its -c, in a
+/// chroot or not.
+fn scripts(b: &Built) -> Vec<(Stage, String, String)> {
+    Stage::ALL
+        .into_iter()
+        .flat_map(|st| b.stage(st).iter().map(move |c| (st, c)))
+        .filter_map(|(st, c)| {
+            let at = c.argv.windows(2).position(|w| {
+                matches!(w[0].as_str(), "sh" | "bash" | "/bin/sh") && w[1] == "-c"
+            })?;
+            Some((st, c.argv[at].clone(), c.argv.get(at + 2)?.clone()))
+        })
+        .collect()
+}
+
+/// The one of B's scripts that holds PART.
+fn script_with(b: &Built, part: &str) -> String {
+    let mut found = scripts(b).into_iter().filter(|(_, _, s)| s.contains(part));
+    let one = found.next().unwrap_or_else(|| panic!("no script with {part}")).2;
+    assert!(found.next().is_none(), "{part}: two scripts");
+    one
+}
+
+/// A name of the source's that sh would read something into (a mount
+/// point's, crypttab's, an md array's, a directory's on the ESP) stands in
+/// every script quoted, and each script that has it is one its shell can
+/// read.
+#[test]
+fn odd_names_are_quoted_in_every_script() {
+    let odd = in_json(ODD);
+    for (guest, old, new, args) in [
+        ("elementary8-luks", &["EFI/ubuntu", "EFI\\\\ubuntu"][..], format!("EFI/{odd}"), &["--removable"][..]),
+        ("elementary8-luks", &["cryptdata"], odd.clone(), &[]),
+        ("debian13-stack", &["md1_crypt"], odd.clone(), &[]),
+        ("debian13-stack", &["\"devname\": \"0\""], format!("\"devname\": \"{odd}\""), &[]),
+        ("debian13-stack", &["/srv"], format!("/{odd}"), &[]),
+        ("anduinos2", &["/home"], format!("/{odd}"), &[]),
+    ] {
+        let b = built_on_all(&renamed(guest, old, &new), args);
+        let mut held = 0;
+        for (st, sh, s) in scripts(&b) {
+            assert!(!s.contains(ODD), "{guest} {old:?}, {}: unquoted: {s}", st.name());
+            // As `shell_quote` writes it, or `dq_escape`.
+            if !s.contains("o'\\''d \"$x`y") && !s.contains("o'd \\\"\\$x\\`y") {
+                continue;
+            }
+            held += 1;
+            let ok = std::process::Command::new(&sh)
+                .args(["-n", "-c", &s])
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "{guest} {old:?}, {}: syntax: {s}", st.name());
+        }
+        assert!(held > 0, "{guest} {old:?}: in no script");
+    }
+}
+
+/// The messages in scripts that name a directory on the ESP, the archiver,
+/// or a disk say the name as it is, whatever is in it, and the check they
+/// belong to still fails with its own status.
+#[test]
+fn odd_names_are_shown_as_they_are() {
+    let dir = crate::testutil::TempDir::new("oddnames");
+    let tmp = dir.path().join("tmp");
+    let run = |s: &str, bin: &str| {
+        let o = run_script(s, bin, dir.path(), &tmp, None);
+        (o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned())
+    };
+
+    // --removable: a grub-install that writes nothing.
+    let j = renamed("elementary8-luks", &["EFI/ubuntu", "EFI\\\\ubuntu"], &format!("EFI/{}", in_json(ODD)));
+    let s = script_with(&built_on_all(&j, &["--removable"]), "--removable: ");
+    let bin = fakes(dir.path(), &[("chroot", "case $* in *--help) echo --no-extra-removable ;; esac".into())]);
+    assert_eq!(
+        run(&s.replace("/mnt/bko-target", &format!("{}/t", dir.path().display())), &bin),
+        (Some(1), format!("--removable: EFI/BOOT/BOOTX64.EFI is not a copy of EFI/{ODD}/shimx64.efi or grubx64.efi after grub-install\n"))
+    );
+
+    // The archiver's options: one that has none of them.  (dash's echo
+    // would end the message at \c.)
+    let odd = format!("{ODD}\\cz");
+    let bin = fakes(dir.path(), &[(&odd, "echo Usage".into())]);
+    let arch = format!("{bin}/{odd}");
+    let b = built_on_all(
+        &renamed("anduinos2", &[], ""),
+        &["--repo", "/srv/r", "--archiver", &arch],
+    );
+    // (exec.rs tells the step by these words.)
+    let s = script_with(&b, " restore --help > ");
+    std::fs::create_dir_all(dir.path().join("run")).unwrap();
+    assert_eq!(
+        run(&s.replace(RUN_DIR, &format!("{}/run", dir.path().display())), &bin),
+        (Some(1), format!("{arch} has no restore --exact, which this layout's btrfs needs: use rustic-bko 0.11.4+backotter.11 or newer\n"))
+    );
+
+    // open's look at the LV's size: another size there.
+    let b = built_on_all(
+        &sample::fittable_lvm(false).replace("vda", &in_json(&odd)),
+        &["--fit", &format!("{odd}=fill")],
+    );
+    let s = script_with(&b, "the table there is this layout's");
+    let bin = fakes(dir.path(), &[("lvs", "echo '  5'".into())]);
+    let (code, said) = run(&s, &bin);
+    assert_eq!(code, Some(1), "{said}");
+    assert!(
+        said.starts_with(&format!("{odd} -> /dev/sdq: the table there is this layout's, and vg0/root is 5 bytes there, this plan makes it "))
+            && said.contains(&format!(": --fit {odd}=fill-lv made it; run the stages with the fit that wrote it, or --erase /dev/sdq to start again\n")),
+        "{said}"
+    );
+}
+
+/// How many `sh -c` scripts each source file puts together from values, from
+/// before `Cmd::script`: each value in one is quoted there by hand, or isn't.
+/// A number may fall, never rise (one of commands.rs's is `Cmd::script`
+/// itself, exec.rs's only tells such a step).  commands.rs's two and
+/// geli.rs's one more since: the restored key file's and GELI setkey's
+/// scripts behind a link (keylink.rs), made beside this list, not after it.
+const HAND_QUOTED_SCRIPTS: &[(&str, usize)] = &[
+    ("load/abroot.rs", 1),
+    ("load/biosboot.rs", 1),
+    ("load/commands.rs", 52),
+    ("load/deepin.rs", 1),
+    ("load/easyos.rs", 5),
+    ("load/espdir.rs", 3),
+    ("load/exec.rs", 1),
+    ("load/kdelinux.rs", 1),
+    ("load/keptwipe.rs", 1),
+    ("load/kernelfs.rs", 1),
+    ("load/mkinitfs.rs", 1),
+    ("load/open.rs", 8),
+    ("load/ostree.rs", 1),
+    ("load/peppermint.rs", 1),
+    ("load/puppy.rs", 1),
+    ("load/qubes.rs", 3),
+    ("load/rawvol.rs", 5),
+    ("load/rewrite.rs", 2),
+    ("load/snapcore.rs", 2),
+    ("load/steamos.rs", 1),
+    ("load/tinyhat.rs", 2),
+    ("load/transactional.rs", 4),
+    ("load/truenas.rs", 2),
+    ("load/zfs_be.rs", 4),
+    ("load/zfsbootmenu.rs", 1),
+    ("load/zimaos.rs", 1),
+    ("other/geli.rs", 5),
+    ("other/load.rs", 17),
+    ("other/softraid.rs", 4),
+];
+
+/// A new step that needs a shell has a fixed text, a literal or a constant,
+/// and its values as "$1", "$2": `Cmd::script`.
+#[test]
+fn no_new_hand_quoted_scripts() {
+    fn files(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for e in std::fs::read_dir(dir).unwrap().flatten() {
+            let (p, name) = (e.path(), e.file_name());
+            let name = name.to_str().unwrap();
+            if p.is_dir() {
+                if !["scenarios", "tests"].contains(&name) {
+                    files(&p, out);
+                }
+            } else if name.ends_with(".rs")
+                && !name.ends_with("tests.rs")
+                && !["testutil.rs", "scenarios.rs"].contains(&name)
+            {
+                out.push(p);
+            }
+        }
+    }
+    // The scripts in TEXT, a source file's: an argument -c (or -ec) soon
+    // after a shell's name, however the two are put together, and after it
+    // no literal and no constant.
+    fn hand_quoted(text: &str) -> usize {
+        // (A test module may be `pub(crate)`, for others' tests: geli.rs's.)
+        let code: String = text
+            .split("\nmod tests {")
+            .next()
+            .unwrap_or_default()
+            .split("\npub(crate) mod tests {")
+            .next()
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .flat_map(|l| l.chars().filter(char::is_ascii_graphic))
+            .collect();
+        code.match_indices("\"-")
+            .filter(|(at, _)| {
+                let Some((option, mut after)) = code[at + 2..].split_once('"') else {
+                    return false;
+                };
+                let before = &code[at.saturating_sub(60)..*at];
+                if !option.ends_with('c')
+                    || !option.bytes().all(|b| b.is_ascii_lowercase())
+                    || !["\"sh\"", "/sh\"", "\"bash\"", "/bash\"", "\"dash\""]
+                        .iter()
+                        .any(|sh| before.contains(sh))
+                {
+                    return false;
+                }
+                while let Some(a) = [
+                    ".into()", ".to_string()", ".to_owned()", ",", "&", ")", "]", ".arg(", ".args(",
+                ]
+                .iter()
+                .find_map(|x| after.strip_prefix(x))
+                {
+                    after = a;
+                }
+                let path = after
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+                    .next()
+                    .unwrap_or_default();
+                let name = path.rsplit(':').next().unwrap_or_default();
+                let constant = name.starts_with(|c: char| c.is_ascii_uppercase())
+                    && !name.bytes().any(|b| b.is_ascii_lowercase());
+                let literal = ["\"", "r\"", "r#"].iter().any(|q| after.starts_with(q));
+                !constant && !literal
+            })
+            .count()
+    }
+    for (n, code) in [
+        (1, "Cmd::new(&[\"sh\", \"-c\", &format!(\"rm {f}\")])"),
+        (1, "vec![\"chroot\".into(), t, \"bash\".into(),\n    \"-ec\".into(), script]"),
+        (1, "a.push(\"sh\".to_string()); a.push(\"-c\".to_string()); a.push(text);"),
+        (1, "Command::new(\"/bin/sh\").env(\"A\", a).arg(\"-c\").arg(&script)"),
+        (0, "Cmd::new(&[\"chroot\", t, \"sh\", \"-c\", super::ONE_IMAGE, \"sh\", k])"),
+        (0, "Cmd::new(&[\"sh\", \"-c\", \"exec \\\"$@\\\"\", \"sh\", k])"),
+        (0, "Cmd::new(&[\"stat\", \"-c\", &format])"),
+        (0, "// Cmd::new(&[\"sh\", \"-c\", &script])"),
+    ] {
+        assert_eq!(hand_quoted(code), n, "{code}");
+    }
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut all = Vec::new();
+    files(&src, &mut all);
+    let mut bad = Vec::new();
+    for p in all {
+        let n = hand_quoted(&std::fs::read_to_string(&p).unwrap());
+        let name = p.strip_prefix(&src).unwrap().to_str().unwrap();
+        let was = HAND_QUOTED_SCRIPTS
+            .iter()
+            .find(|(f, _)| *f == name)
+            .map_or(0, |(_, n)| *n);
+        if n > was {
+            bad.push(format!("src/{name}: {n}, {was} before"));
+        }
+    }
+    assert!(
+        bad.is_empty(),
+        "`sh -c` scripts put together from values: give a new one a fixed text and its values as \"$1\", \"$2\" (Cmd::script, load/commands.rs)\n{}",
+        bad.join("\n")
+    );
 }
 
 /// c1-holt-d13stack-esp (OtterGrind1 20261208): a source with two ESPs,
@@ -16400,6 +16915,52 @@ fn partition_content<'a>(v: &'a mut Value, name: &str) -> &'a mut Value {
         .unwrap_or_else(|| panic!("the corpus changed, no {name}"))
 }
 
+/// Numbers no dump holds, in a damaged or edited layout: a problem that
+/// names the place, before anything is written.
+#[test]
+fn numbers_no_source_has_are_problems() {
+    let raid = |n: Value| {
+        let mut v = corpus_dump("rocky10-raid5");
+        let md = v.at_mut(&["storage", "md_arrays", "1", "md"]).unwrap();
+        md.put("raid_disks", n);
+        built_pairs(
+            &v.compact(),
+            &[("vda", "/dev/sdq"), ("vdb", "/dev/sdr"), ("vdc", "/dev/sds")],
+        )
+    };
+    let said = |b: &Built, what: &str| b.problems.iter().filter(|p| p.contains(what)).count();
+    assert_eq!(said(&raid(Value::from(1920u64)), "raid_disks"), 0);
+    for n in [1921, u64::from(u32::MAX), 1 << 62] {
+        let b = raid(Value::from(n));
+        assert_eq!(said(&b, &format!("the layout gives it {n} devices (raid_disks), more than the 1920")), 1, "{:?}", b.problems);
+        // Numbers may come as strings.
+        assert_eq!(said(&raid(Value::from(n.to_string())), "raid_disks"), 1);
+    }
+
+    for ty in ["ext2", "ext3", "ext4", "xfs", "nilfs2", "btrfs"] {
+        let field = if ty == "btrfs" { "sector_size" } else { "block_size" };
+        let with = |bs: u64, sectors: u64| {
+            let v = crate::json::parse(&format!(
+                r#"{{"format": "bko-holt", "schema": 1, "privileged": true, "host": {{"hostname": "t"}},
+                     "os": {{"id": "debian", "version_id": "13"}}, "storage": {{"disks": [{{"name": "vda", "kind": "disk",
+                       "size_bytes": 1073741824, "logical_sector_size": 512, "partition_table": {{"type": "dos", "disk_signature": "0x00c0ffee"}},
+                       "partitions": [{{"name": "vda1", "number": 1, "start_lba": 2048, "sectors": {sectors}, "type": "0x83",
+                         "content": {{"type": "{ty}", "uuid": "11111111-2222-4333-8444-555555555555", "{field}": {bs}, "features": []}}}}],
+                       "content": null}}]}}}}"#
+            ))
+            .unwrap();
+            built_pairs(&v.compact(), &[("vda", "/dev/sdq")])
+        };
+        let zero = format!("vda1: the layout gives its {ty} a block size of 0");
+        let b = with(0, 2_095_104);
+        assert_eq!(said(&b, &zero), 1, "{:?}", b.problems);
+        assert_eq!(said(&with(4096, 2_095_104), " of 0"), 0);
+        // On a disk of the source's own size, which no fit looks at.
+        let b = with(4096, 0);
+        assert_eq!(said(&b, "vda: the layout gives partition 1 a size of 0"), 1, "{:?}", b.problems);
+    }
+}
+
 /// Whether a problem or a note of B holds `said`.
 fn told(b: &Built, said: impl Fn(&str) -> bool) -> bool {
     b.problems.iter().chain(&b.notes).any(|m| said(m))
@@ -18548,6 +19109,51 @@ fn an_opal_kept_headers_refusal_says_what_to_do() {
             }
         }
     }
+}
+
+/// A LUKS header's UUID is raw text, which cryptsetup checks only when it
+/// writes one: where load makes the container, one it would refuse after
+/// the wipe is refused in the plan.  A container load doesn't make (closed
+/// when the dump was made) or whose kept header is written back passes, and
+/// so does a UUID in capitals.
+#[test]
+fn a_luks_uuid_cryptsetup_refuses_is_refused_at_plan_time() {
+    let extra = ["--key-file", "data=/k/pw"];
+    let open = data_luks("", None, &["luks"]);
+    for bad in ["not-a-uuid", ""] {
+        let b = built_from(&open.replace(DATA_UUID, bad), &extra);
+        let p = b.coded_problems().0;
+        assert_eq!(p.len(), 1, "{bad:?}: {:?}", b.problems);
+        assert_eq!(p[0].code.as_str(), "layout_inconsistent", "{}", p[0].text);
+        let dev = p[0].fields.iter().find(|(k, _)| k == "dev").map(|(_, v)| v.clone());
+        assert_eq!(dev.as_ref().and_then(|v| v.as_str()), Some("vda2"));
+        for want in ["vda2: ", &format!("the UUID {bad:?}"), "after the disk is wiped", "--keep-luks-header vda2"] {
+            assert!(p[0].text.contains(want), "{want}: {}", p[0].text);
+        }
+        assert!(!every_command(&b).contains("--uuid="), "{bad:?}");
+    }
+    let capitals = built_from(&open.replace(DATA_UUID, &DATA_UUID.to_uppercase()), &extra);
+    assert!(capitals.problems.is_empty(), "{:?}", capitals.problems);
+
+    let closed = swapped(&sample::bios_mbr(), BIOS_SWAP_FSTAB, "");
+    let closed = swapped(&closed, BIOS_SWAP, &data_content("")).replace(DATA_UUID, "not-a-uuid");
+    let b = built_from(&closed, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(b.notes.iter().any(|n| n.contains("was closed")), "{:?}", b.notes);
+
+    let t = crate::testutil::TempDir::new("kept-odd-uuid");
+    let dir = t.path().to_str().unwrap().to_string();
+    let file = crate::luksheader::sample::backup("not-a-uuid", &kept_json(), true);
+    let read = r#", "header_size": 16384, "keyslots_size": "8355840", "segments": [{"id": "0", "type": "crypt", "offset": "8388608", "size": "dynamic", "encryption": "aes-xts-plain64", "sector_size": 512, "integrity": null}], "keyslots": [], "tokens": [], "config_flags": []"#;
+    let kept = data_luks_kept(read, t.path(), &file, false).replace(DATA_UUID, "not-a-uuid");
+    std::fs::rename(
+        t.path().join(format!("luks2-header-{DATA_UUID}.img")),
+        t.path().join("luks2-header-not-a-uuid.img"),
+    )
+    .unwrap();
+    let b = built_completed(&kept, &["--luks-header-dir", &dir, "--key-file", "data=/k/pw"]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(every_command(&b).contains("luksHeaderRestore"));
 }
 
 /// `data_luks`'s container with one segment of type KIND and cipher CIPHER,

@@ -32,11 +32,12 @@
 //! made (nothing could be restored into one) and set again at the end of
 //! the boot stage.
 
-use super::commands::{Builder, Cmd};
+use super::commands::{Builder, Cmd, safe_target_subpath};
 use super::{RUN_DIR, shell_quote};
 use crate::json::Value;
 use crate::other::Family;
 use crate::report::human;
+use crate::sys::{safe_dataset_name, safe_pool_name};
 use crate::zfs_be::{self, BootEnv};
 
 fn s(v: &Value, k: &str) -> Option<String> {
@@ -257,6 +258,96 @@ impl Builder<'_> {
             self.problems.push(format!(
                 "ZFS: the pool's bootfs is {bootfs}, but the dump was made on boot environment {booted}: the backup has no source for {bootfs}, and the restore would put {booted}'s files under {bootfs}'s name; boot {bootfs} (or make {booted} the bootfs) and dump again"
             ));
+        }
+    }
+
+    /// The layout's ZFS names and paths, checked as LVM's, md's and LUKS'
+    /// names are, before anything is wiped: a pool or dataset must have a
+    /// name ZFS itself gives (never an option of zpool or zfs), and a
+    /// dataset's mount point, a backup source's path or a volume's node no
+    /// `..` part, which would lead out of the target, or from /dev/zvol to a
+    /// disk of this system.  Mount points `none` and `legacy` are no paths.
+    pub(crate) fn zfs_name_problems(&mut self) {
+        let layout = self.layout;
+        let unsafe_path = |p: &str| p.starts_with('/') && !safe_target_subpath(p);
+        let bad_dataset = |n: &str| {
+            format!(
+                "ZFS dataset {n:?}: not a name ZFS gives a dataset (its pool's, then parts of A-Z a-z 0-9, blanks and - _ . : %, none empty, . or ..)"
+            )
+        };
+        let mut out: Vec<String> = Vec::new();
+        for p in layout.arr(&["storage", "zfs", "tools", "imported_pools"]) {
+            let n = s(p, "name").unwrap_or_default();
+            if !safe_pool_name(&n) {
+                out.push(format!(
+                    "ZFS pool {n:?}: not a name ZFS gives a pool (a letter first, then only A-Z a-z 0-9, blanks and - _ . :)"
+                ));
+            }
+            let bootfs = p.at(&["properties", "bootfs"]).and_then(Value::as_str);
+            if let Some(b) = bootfs
+                .filter(|b| !matches!(*b, "" | "-"))
+                .map(|b| self.bootfs_made(&n, b))
+                .filter(|b| !safe_dataset_name(b))
+            {
+                out.push(bad_dataset(&b));
+            }
+        }
+        for d in layout.arr(&["storage", "zfs", "tools", "datasets"]) {
+            let n = s(d, "name").unwrap_or_default();
+            if !safe_dataset_name(&n) {
+                out.push(bad_dataset(&n));
+            }
+            // What zfs shows, and each `-o mountpoint=` word that the new
+            // dataset gets (`ds_props`).
+            let words = d
+                .get("properties")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .map(|(k, v)| format!("{k}={}", v.get_str("value").unwrap_or_default()));
+            let set = words.filter_map(|w| w.strip_prefix("mountpoint=").map(str::to_string));
+            if let Some(mp) = s(d, "mountpoint")
+                .into_iter()
+                .chain(set)
+                .find(|mp| unsafe_path(mp))
+            {
+                out.push(format!(
+                    "ZFS dataset {n}: its mount point {mp:?} isn't a safe path under the target (it has a .. part): give it one without on the source (`zfs set mountpoint=`), then dump and back up again"
+                ));
+            }
+        }
+        for b in layout.arr(&["storage", "backup_sources"]) {
+            let mounted = b.at(&["mount", "fstype"]).and_then(Value::as_str);
+            if b.get_str("fstype") != Some("zfs") && mounted != Some("zfs") {
+                continue;
+            }
+            if let Some(p) = b.get_str("path").filter(|p| unsafe_path(p)) {
+                out.push(format!(
+                    "the backup source {p:?} (ZFS) isn't a safe mount path under the target"
+                ));
+            }
+        }
+        for m in self
+            .be_mounts
+            .iter()
+            .filter(|m| !safe_dataset_name(&m.dataset))
+        {
+            out.push(bad_dataset(&m.dataset));
+        }
+        for l in layout
+            .arr(&["storage", "disks"])
+            .iter()
+            .filter_map(|d| d.get_arr("links"))
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|l| l.starts_with("/dev/zvol/") && unsafe_path(l))
+        {
+            out.push(format!(
+                "ZFS volume {l:?}: not a device under /dev/zvol (it has a .. part)"
+            ));
+        }
+        for p in out {
+            self.problem_once(p);
         }
     }
 

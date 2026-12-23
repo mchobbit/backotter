@@ -164,16 +164,18 @@ pub struct Quiet {
 }
 
 /// A caller that catches SIGHUP and SIGTERM itself for longer than a
-/// password read (the app in plain mode, which wipes its session's files
-/// before a signal ends it) sets this: then dropping a `Quiet` leaves
-/// them caught and the signal pending, for the caller to act on.
+/// password read (the app, which wipes its session's files before a
+/// signal ends it) sets this: then dropping a `Quiet`, or the full
+/// screen's `Term`, leaves them caught and the signal pending, for the
+/// caller to act on.
 static KEEP_CAUGHT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn keep_signals_caught(on: bool) {
     KEEP_CAUGHT.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
-fn give_back_signals() {
+/// SIGHUP and SIGTERM back to their default, unless the caller keeps them.
+pub(super) fn give_back_signals() {
     if !KEEP_CAUGHT.load(std::sync::atomic::Ordering::SeqCst) {
         ffi::default_hup_term();
     }

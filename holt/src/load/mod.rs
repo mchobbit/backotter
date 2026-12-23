@@ -17,6 +17,7 @@ pub mod archcap;
 pub mod archprofile;
 pub mod atimesback;
 pub mod biosboot;
+pub(crate) mod bootarea;
 pub mod codes;
 pub mod easyos;
 pub mod commands;
@@ -116,6 +117,8 @@ pub const EXIT_STOPPED: u8 = 5;
 /// `restart_needed` event says so; after the restart the same run goes on
 /// from its next stage (RT14).
 pub const EXIT_RESTART: u8 = 6;
+/// bko-holt panicked: Rust's own status for it.
+pub const EXIT_PANIC: u8 = 101;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {
@@ -248,20 +251,23 @@ pub struct Options {
     /// (layout.rs `only_pools`).  Empty: every pool.
     pub pools: Vec<String>,
     /// --accept-empty VG/LV|DEV: an LV whose content the dump couldn't read
-    /// (inactive then) may come back empty (load/rawvol.rs), or a mounted
+    /// (inactive then), or a raw volume whose image the backup hasn't, may
+    /// come back empty (load/rawvol.rs), or a mounted
     /// device with nothing recognised on it may be left empty and unmounted
     /// (load/unrecognised.rs), or a filesystem mounted nowhere at the dump
-    /// whose only copy a target holds may be made anew, empty
+    /// whose only copy a target holds, or may hold, may be made anew, empty
     /// (load/unbacked.rs `only_copy_problems`), or a stale same-named ZFS
-    /// pool's device a target holds may be erased (`stale_pool_problems`).
+    /// pool's device a target holds may be erased (`stale_pool_problems`),
+    /// or a boot area the dump holds no copy of may come back without it
+    /// (load/bootarea.rs).
     pub accept_empty: Vec<String>,
     /// --accept-luks-defaults DEV: a LUKS2 container whose header metadata
     /// the dump couldn't read (`json_error`) may be made anew with
     /// cryptsetup's defaults (commands.rs `luks`; `luks_unread`).
     pub accept_luks_defaults: Vec<String>,
-    /// --leave-out-disk SRC: source disks (kernel names) that get no target
-    /// and aren't made, whose files aren't in the backup (`SteamOS`;
-    /// layout.rs `leave_out_disks`).
+    /// --leave-out-disk SRC: source disks (as the layout names them) that get
+    /// no target and aren't made, whose files aren't in the backup
+    /// (`SteamOS`; layout.rs `leave_out_disks`).
     pub leave_out: Vec<String>,
     /// --only-disk DISK: the disks attached here load may use; every other
     /// disk here is a bystander.  As given until `run` resolves every form
@@ -463,11 +469,12 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     lines).  Linux layouts only; plan says what changes
   --accept-empty VG/LV
                     an LV that wasn't active when the dump was made, so that
-                    nothing read its content, comes back empty rather than
+                    nothing read its content, or a raw volume whose image
+                    isn't in the backup (--repo), comes back empty rather than
                     being a problem: a thin LV with nothing in it, a linear
                     or striped one with its old signatures cleared, a thin
                     snapshot as an empty thin LV of its own; plan says which.
-                    An LV whose content was read can't be named, but for:
+                    An LV whose content the backup has can't be named, but for:
   --accept-empty DEV
                     a partition, volume or disk (sda3, sd0d, vg/data) that
                     the system mounts and that bko-holt recognised nothing on
@@ -479,7 +486,12 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     a problem.  Or a device of an exported ZFS pool with an
                     imported pool's name but another GUID (not in the
                     backup) whose label a target this run wipes holds now:
-                    erased with the rest, rather than being a problem
+                    erased with the rest, rather than being a problem.  Or a
+                    boot area the dump holds no copy of, as it couldn't be
+                    read or was too big (an unmounted EFI partition, a boot
+                    partition; a whole disk for the code in or after its
+                    MBR): comes back without it, and plan says what is left
+                    to do
   --accept-luks-defaults DEV
                     a LUKS2 container (sda3, or an LV as VG/LV) whose
                     header metadata the dump couldn't read is made with
@@ -603,8 +615,9 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     must have, else it is a plan problem
   -h, --help        show this help
 
-Exit status: 0 done, 1 a stage failed, 2 bad arguments, 3 the layout isn't
-one bko-holt can load, 4 plan found problems.
+Exit status: 0 done, 1 a stage failed (or the text of a plan, a status or a
+run without --commit was cut short), 2 bad arguments, 3 the layout isn't one
+bko-holt can load, 4 plan found problems.
 ";
 
 /// The flags `parse_args` takes a value after: the table `--json`'s first pass
@@ -653,6 +666,18 @@ fn pair(flag: &str, v: &str) -> Result<(String, String), String> {
         Some((a, b)) if !a.is_empty() && !b.is_empty() => Ok((a.to_string(), b.to_string())),
         _ => Err(format!("{flag} wants NAME=VALUE, not {v:?}")),
     }
+}
+
+/// Whether V names a device or a disk as a layout has it (--accept-empty,
+/// --accept-luks-defaults, --leave-out-disk), or an LV as VG/LV: what `dump
+/// --disk` was given, less /dev/ (sda3, disk/by-id/ata-X1, an image's whole
+/// path), in the letters udev leaves in a link; never a /dev path, `.`,
+/// `..` or a part that starts with `-`.
+fn layout_name(v: &str) -> bool {
+    !v.starts_with("/dev/")
+        && v.strip_prefix('/').unwrap_or(v).split('/').all(|p| {
+            !matches!(p, "." | "..") && !p.starts_with('-') && crate::sys::safe_name(p, b"#+-.:=@_")
+        })
 }
 
 pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
@@ -822,18 +847,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             "--accept-empty" | "--accept-luks-defaults" => {
                 let v = value(&mut it, a)?;
-                let ok = match v.split_once('/') {
-                    Some((vg, lv)) => {
-                        crate::sys::safe_lvm_name(vg) && crate::sys::safe_lvm_name(lv)
-                    }
-                    None => {
-                        !v.is_empty()
-                            && !v.starts_with('-')
-                            && v.bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                    }
-                };
-                if !ok {
+                if !layout_name(&v) {
                     return Err(format!(
                         "{a} {v}: give an LV as VG/LV, or a device by its name in the layout (sda3), as the plan names it"
                     ));
@@ -849,7 +863,9 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             "--leave-out-disk" => {
                 let v = value(&mut it, a)?;
-                if v.is_empty() || v.contains('/') {
+                // As the layout has it, which `leave_out_disks` looks it up
+                // in: disk/by-id/ata-X of a `dump --disk` given a link.
+                if !layout_name(&v) {
                     return Err(format!(
                         "--leave-out-disk {v:?}: give a source disk's name in the layout, such as mmcblk0"
                     ));
@@ -955,7 +971,15 @@ pub fn cap_from_env(o: &mut Options) -> Result<(), String> {
 }
 
 pub fn main(args: &[String]) -> u8 {
-    let (code, err) = main_inner(args);
+    let (mut code, mut err) = or_panicked(|| main_inner(args));
+    if let Some(e) = crate::print::lost() {
+        err += &format!("bko-holt: standard output: {e}\n");
+        // A script goes on to erase the disks by a plan's 0, and looks for
+        // what must stop it in the plan's text: cut short, it isn't 0.
+        if code == EXIT_OK && !acts_on_disks(args) {
+            code = EXIT_FAILED;
+        }
+    }
     eprint!("{err}");
     if records_itself(args) {
         // Under --json a password in --repo's URL is refused and never
@@ -964,6 +988,61 @@ pub fn main(args: &[String]) -> u8 {
         crate::bugreport::record_load_run(args, code, &err);
     }
     code
+}
+
+/// Whether a load run of ARGS acts on the disks (open too: it assembles and
+/// unlocks what is on them): its status then says what became of them,
+/// whatever became of its text.  Any other run's text (a plan's, a
+/// status's, a stage's without --commit) is its result.
+fn acts_on_disks(args: &[String]) -> bool {
+    matches!(parse_args(args), Ok(Parsed::Run(o))
+        if o.commit && o.stages().iter().any(|s| s.writes() || *s == Stage::Open))
+}
+
+/// What RUN returns; if it panics, `EXIT_PANIC` and a line with the panic's
+/// own words, so that such a run is recorded for report-bug too.  The panic
+/// has been told on standard error by then, the command it ran killed
+/// (exec.rs, `Running`; under --json the panic hook) and its locks let go.
+fn or_panicked(run: impl FnOnce() -> (u8, String)) -> (u8, String) {
+    caught(run).unwrap_or_else(|why| {
+        // The command run_cmd held signals back for is over: one from here
+        // on ends bko-holt at once again.
+        let _ = crate::sys::term_end();
+        (
+            EXIT_PANIC,
+            format!("bko-holt load: internal error, the run ended here: {why}\n"),
+        )
+    })
+}
+
+/// What F returns, or its panic's own words, a password= among them left
+/// out.
+pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    // Nothing F could have left half changed is used after it.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
+        let why = p
+            .downcast_ref::<&str>()
+            .map(ToString::to_string)
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic".to_string());
+        crate::redact::scrub_passwords(&why).into_owned()
+    })
+}
+
+/// `run` for report-bug: the run it plans again may be one that panicked,
+/// whose report is wanted all the more.
+pub(crate) fn run_or_panicked(
+    opts: &Options,
+    layout_text: &str,
+    sys: &Sys,
+) -> (u8, String, String) {
+    let mut out = String::new();
+    let (code, err) = or_panicked(|| {
+        let (code, o, err) = run(opts, layout_text, sys);
+        out = o;
+        (code, err)
+    });
+    (code, out, err)
 }
 
 /// Whether a load run of ARGS records itself in RUN_DIR/last-load.json for
@@ -1277,6 +1356,51 @@ mod tests {
             Parsed::Run(o) => o,
             Parsed::Help => panic!("help"),
         }
+    }
+
+    /// The runs whose status stands though their text was cut short.
+    #[test]
+    fn runs_that_act_on_the_disks() {
+        let acts = |a: &[&str]| {
+            let a: Vec<String> = ["l.json"].iter().chain(a).map(ToString::to_string).collect();
+            assert!(matches!(parse_args(&a), Ok(Parsed::Run(_))), "{a:?}");
+            acts_on_disks(&a)
+        };
+        for a in [
+            &["--through", "mount", "--commit"][..],
+            &["--only", "partition", "--commit"],
+            &["--only", "close", "--commit"],
+            &["--only", "open", "--commit"],
+        ] {
+            assert!(acts(a), "{a:?}");
+        }
+        for a in [
+            &[][..],
+            &["--commit"],
+            &["--only", "partition"],
+            &["--only", "open"],
+            &["--through", "mount"],
+            &["--through", "plan", "--commit"],
+            &["--only", "status", "--commit"],
+        ] {
+            assert!(!acts(a), "{a:?}");
+        }
+        assert!(!acts_on_disks(&["--help".to_string()]) && !acts_on_disks(&[]));
+    }
+
+    /// A panic in a run: exit 101 and the panic's words, a password= among
+    /// them left out; any other run's result as it is.
+    #[test]
+    fn a_panic_is_a_runs_result() {
+        let ok = or_panicked(|| (4, "bko-holt load: x\n".to_string()));
+        assert_eq!(ok, (4, "bko-holt load: x\n".to_string()));
+        let (code, err) = or_panicked(|| panic!("no slot {}", 7));
+        assert_eq!(code, 101);
+        assert_eq!(err, "bko-holt load: internal error, the run ended here: no slot 7\n");
+        let (_, err) = or_panicked(|| panic!("in password=s3cret"));
+        assert!(err.contains("password=") && !err.contains("s3cret"), "{err}");
+        let (code, err) = or_panicked(|| std::panic::panic_any(1u8));
+        assert_eq!((code, err.ends_with("here: a panic\n")), (101, true), "{err}");
     }
 
     /// slackware15's dump (holt/tests/corpus) with a password= in its
@@ -1705,6 +1829,17 @@ mod tests {
     }
 
     #[test]
+    fn leave_out_disk_arguments() {
+        for name in ["mmcblk0", "disk/by-id/ata-X_1", "/srv/data.img"] {
+            assert_eq!(opts(&["l", "--leave-out-disk", name]).leave_out, [name]);
+        }
+        for bad in ["", "/dev/sda", "/dev/disk/by-id/ata-X_1", "a//b", "../sda", "disk/-x", "a b", "/"] {
+            let e = parse_args(&args(&["l", "--leave-out-disk", bad])).unwrap_err();
+            assert!(e.contains("give a source disk's name in the layout"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
     fn accept_empty_arguments() {
         let o = opts(&[
             "l",
@@ -1725,7 +1860,17 @@ mod tests {
             "vtbd0p4.eli",
         ]);
         assert_eq!(o.accept_empty, vec!["sd0d", "vtbd0p4.eli"]);
-        for bad in ["", "-x", "a b", "/dev/vg/x", "vg/", "/x", "vg/a/b", "vg/a b"] {
+        // Of a disk that dump --disk was given by a link, or an image.
+        for name in [
+            "disk/by-id/ata-X_1-part1",
+            "disk/by-path/pci-0000:00:04.0-ata-1.0p2",
+            "/srv/redox.img2",
+        ] {
+            assert_eq!(opts(&["l", "--accept-empty", name]).accept_empty, [name]);
+        }
+        for bad in [
+            "", "-x", "a b", "/dev/vg/x", "vg/", "/", "vg//b", "vg/../b", "vg/-b", "vg/a b",
+        ] {
             let e = parse_args(&args(&["l", "--accept-empty", bad])).unwrap_err();
             assert!(e.contains("give an LV as VG/LV"), "{bad}: {e}");
         }
@@ -1745,7 +1890,7 @@ mod tests {
         assert_eq!(o.accept_luks_defaults, vec!["sda3", "vg/data"]);
         assert!(o.accept_empty.is_empty());
         assert!(opts(&["l", "--accept-empty", "sda3"]).accept_luks_defaults.is_empty());
-        for bad in ["", "-x", "a b", "/dev/sda3", "vg/", "vg/a/b"] {
+        for bad in ["", "-x", "a b", "/dev/sda3", "vg/", "vg//b"] {
             let e = parse_args(&args(&["l", "--accept-luks-defaults", bad])).unwrap_err();
             assert!(e.starts_with("--accept-luks-defaults") && e.contains("give an LV as VG/LV"), "{bad}: {e}");
         }

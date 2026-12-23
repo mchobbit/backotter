@@ -456,11 +456,14 @@ fn raw_images_are_looked_for_first() {
         &REPO,
         with(r#"[{"path": "system.json", "type": "file", "size": 9}]"#),
     );
+    // (One a volume: each has its own answer.)
     assert!(
-        p.len() == 1
-            && p[0]
-                .text
-                .starts_with("snapshot latest holds none of the 25 raw images"),
+        p.len() == 25
+            && p.iter().zip(&have).all(|(x, (f, _))| {
+                x.str_field("path") == Some(f)
+                    && x.text
+                        .contains("in snapshot latest, which holds none of the 25 raw images")
+            }),
         "{p:?}"
     );
     let (p, _, l, _) = look(&v, &REPO, FakeRunner::default());
@@ -523,6 +526,50 @@ fn raw_images_are_looked_for_first() {
     );
     assert!(p.is_empty() && l.is_some(), "{p:?}");
 
+    // A backup without the directory has none of the images; any other
+    // failure says nothing of them.
+    struct Fails(&'static str);
+    impl Runner for Fails {
+        fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+            None
+        }
+        fn run_archiver(
+            &self,
+            p: &str,
+            _: &[&str],
+            _: &[(String, String)],
+            _: bool,
+        ) -> Result<String, String> {
+            Err(format!("{p} exited 1: {}", self.0))
+        }
+    }
+    for (said, n, why) in [
+        ("Node `.bko-holt` not found in tree.", 25, "missing"),
+        ("Node `mnt` not found in tree.", 1, "unlisted"),
+        ("No suitable id found for `latest`.", 1, "unlisted"),
+    ] {
+        let sys = Sys::new(
+            Tree::new("scn-rawlist-none").root(),
+            Box::new(Fails(said)),
+            true,
+        );
+        let mut p = Vec::new();
+        let l = rawlist::check(
+            &sys,
+            &Layout::from_json(v.clone()).unwrap(),
+            &opts(&REPO),
+            Some("/usr/bin/rustic-bko"),
+            Some(&rawlist::Listed::new()),
+            &mut p,
+            &mut Notes::new(),
+        );
+        assert_eq!(l.is_some(), why == "missing", "{said}");
+        assert!(
+            p.len() == n && p.iter().all(|x| x.str_field("why") == Some(why)),
+            "{said}: {p:?}"
+        );
+    }
+
     // A snapshot's subdirectory, and restic's listing.
     let mut a = REPO.to_vec();
     a.extend(["--snapshot", "1a2b:/mnt/src/"]);
@@ -551,7 +598,421 @@ fn raw_images_are_looked_for_first() {
         &a,
         FakeRunner::default().with(restic, out.lines().next().unwrap()),
     );
-    assert!(p.len() == 1 && p[0].text.contains("holds none of"), "{p:?}");
+    assert!(
+        p.len() == 25 && p[0].text.contains("holds none of"),
+        "{p:?}"
+    );
+}
+
+/// --accept-empty VG/LV for a raw volume whose image the backup hasn't: its
+/// LV is made, and nothing written to it (a thin snapshot as a thin LV of
+/// its own, a linear LV with its ends cleared).  Not for one whose image is
+/// there, whole or not, nor where nobody could look; a stage after restore
+/// doesn't look, and has the plan reviewed.
+#[test]
+fn a_raw_volume_the_backup_hasnt_comes_back_empty_by_name() {
+    let (t, r) = host();
+    // The linear LV holds nothing bko-holt recognises.
+    t.file("/dev/dm-1", vec![0x5au8; 64 * 1024]);
+    let v = loadable(&run(&t, true, r));
+    let l = Layout::from_json(v.clone()).unwrap();
+    let have = images(&v);
+    let (linear, snap) = (
+        "qubes_dom0/swap",
+        "qubes_dom0/vm-work-private-1794670270-back",
+    );
+    let img = |lv: &str| format!("/.bko-holt/raw/{lv}.img");
+    let stored: Vec<(String, u64)> = have
+        .iter()
+        .filter(|(f, _)| *f != img(linear) && *f != img(snap))
+        .cloned()
+        .collect();
+    assert_eq!(stored.len(), have.len() - 2, "{have:?}");
+    let plan = |out: Option<&str>, extra: &[&str]| {
+        let (_t, sys) = rescue_with("scn-raw-accepted", true, None, out);
+        let mut a = VDB.to_vec();
+        a.extend(extra);
+        crate::load::plan::check(&l, &opts(&a), &sys)
+    };
+    let with = |extra: &[&'static str]| [&REPO[..], extra].concat();
+    let raw = |p: &crate::load::plan::Planned| -> Vec<Problem> {
+        p.problems
+            .iter()
+            .filter(|x| x.code == ProblemCode::RawImageMissing)
+            .cloned()
+            .collect()
+    };
+    let said = |p: &crate::load::plan::Planned| -> Vec<String> {
+        p.problems
+            .iter()
+            .filter(|x| x.text.starts_with("--accept-empty "))
+            .map(|x| x.text.clone())
+            .collect()
+    };
+    let both = ["--accept-empty", linear, "--accept-empty", snap];
+
+    // Not named: a problem each, which says what answers it.
+    let ls_stored = rustic_ls(&stored);
+    let p = plan(Some(&ls_stored), &with(&[]));
+    let mut lvs: Vec<String> = raw(&p)
+        .iter()
+        .map(|x| x.str_field("lv").unwrap().to_string())
+        .collect();
+    lvs.sort();
+    assert_eq!(lvs, [linear, snap]);
+    for x in raw(&p) {
+        let lv = x.str_field("lv").unwrap();
+        assert!(
+            x.str_field("why") == Some("missing")
+                && x.text.contains(&format!(
+                    "or give --accept-empty {lv} if it may come back empty"
+                )),
+            "{x:?}"
+        );
+    }
+
+    // Named: made, and nothing written to them; the others as before.
+    let p = plan(Some(&ls_stored), &with(&both));
+    assert!(
+        raw(&p).is_empty() && said(&p).is_empty(),
+        "{:?}",
+        p.problems
+    );
+    let sh = |p: &crate::load::plan::Planned, st: Stage| -> String {
+        p.built.stage(st).iter().map(Cmd::shell).collect()
+    };
+    let (asm, rs) = (sh(&p, Stage::Assemble), sh(&p, Stage::Restore));
+    let (_, name) = snap.split_once('/').unwrap();
+    assert!(
+        asm.contains("wipefs --all /dev/mapper/qubes_dom0-swap\n")
+            && asm.contains("of=/dev/mapper/qubes_dom0-swap bs=")
+            && asm.contains(&format!("-n {name} --thinpool")),
+        "{asm}"
+    );
+    assert!(
+        !rs.contains(&img(linear))
+            && !rs.contains(&img(snap))
+            && !rs.contains(&format!("-n {name}")),
+        "{rs}"
+    );
+    assert_eq!(rs.matches(" raw-write --size ").count(), stored.len());
+    for n in [
+        format!("--accept-empty: LV {linear} "),
+        format!("--accept-empty: thin snapshot {snap} of "),
+    ] {
+        assert!(
+            p.notes.iter().any(|x| x.text.starts_with(&n)),
+            "{n}: {:?}",
+            p.notes
+        );
+    }
+
+    // A later stage alone, which doesn't look, and `status`: the same plan.
+    let hash = |st: [&'static str; 2]| {
+        let mut a = with(&both);
+        a.extend(["--json", st[0], st[1]]);
+        let p = plan(Some(&ls_stored), &a);
+        assert!(said(&p).is_empty(), "{st:?}: {:?}", p.problems);
+        p.json.unwrap().plan_sha256
+    };
+    let reviewed = hash(["--through", "plan"]);
+    for st in ["partition", "assemble", "restore", "boot", "close"] {
+        assert_eq!(hash(["--only", st]), reviewed, "{st}");
+    }
+    let b = qubes_plan_with(&v, &both);
+    assert!(b.thin_snapshots.iter().all(|l| l.lv != name));
+
+    // Its image is there: it comes back with it, whatever is asked; of
+    // another size, still a problem without an answer.
+    let ls_all = rustic_ls(&have);
+    let p = plan(Some(&ls_all), &with(&["--accept-empty", linear]));
+    assert!(raw(&p).is_empty(), "{:?}", p.problems);
+    assert_eq!(
+        said(&p),
+        [format!(
+            "--accept-empty {linear}: its raw image {} is in the backup, so it comes back with its content: leave --accept-empty {linear} out",
+            img(linear)
+        )]
+    );
+    let mut short = have.clone();
+    short.iter_mut().find(|(f, _)| *f == img(linear)).unwrap().1 -= 512;
+    let p = plan(Some(&rustic_ls(&short)), &with(&["--accept-empty", linear]));
+    let r = raw(&p);
+    assert!(
+        r.len() == 1
+            && r[0].str_field("why") == Some("size")
+            && r[0].field("lv").is_none()
+            && said(&p).len() == 1,
+        "{:?}",
+        p.problems
+    );
+
+    // None there and one of them named: a problem for each other one.
+    let none = r#"[{"path": "system.json", "type": "file", "size": 9}]"#;
+    let p = plan(Some(none), &with(&["--accept-empty", linear]));
+    assert!(
+        raw(&p).len() == have.len() - 1
+            && raw(&p).iter().all(|x| x.str_field("lv") != Some(linear)),
+        "{:?}",
+        p.problems
+    );
+    let all: Vec<String> = have
+        .iter()
+        .map(|(f, _)| f["/.bko-holt/raw/".len()..f.len() - ".img".len()].to_string())
+        .collect();
+    let mut a: Vec<&str> = REPO.to_vec();
+    for lv in &all {
+        a.extend(["--accept-empty", lv.as_str()]);
+    }
+    let p = plan(Some(none), &a);
+    assert!(
+        raw(&p).is_empty() && said(&p).is_empty(),
+        "{:?}",
+        p.problems
+    );
+
+    // Nobody could look: the listing failed, no password for a plan, no
+    // --repo.
+    let look = |p: &crate::load::plan::Planned| {
+        said(p).len() == 1 && said(p)[0].contains("this run couldn't look whether it does")
+    };
+    let p = plan(None, &with(&["--accept-empty", linear]));
+    assert!(
+        look(&p) && raw(&p).len() == 1 && raw(&p)[0].str_field("why") == Some("unlisted"),
+        "{:?}",
+        p.problems
+    );
+    let p = plan(None, &["--repo", "/r", "--accept-empty", linear]);
+    assert!(look(&p) && raw(&p).is_empty(), "{:?}", p.problems);
+    let p = plan(None, &["--accept-empty", linear]);
+    assert!(look(&p), "{:?}", p.problems);
+    // Of one stage alone (a resume, its passwords gone): only one that
+    // wipes, makes or fills the volume has to look (restore can't be asked
+    // for without --repo).
+    for (stage, must) in [
+        ("partition", true),
+        ("assemble", true),
+        ("format", false),
+        ("mount", false),
+        ("boot", false),
+        ("close", false),
+    ] {
+        let p = plan(None, &["--accept-empty", linear, "--only", stage]);
+        assert_eq!(look(&p), must, "{stage}: {:?}", p.problems);
+        assert_eq!(said(&p).is_empty(), !must, "{stage}: {:?}", p.problems);
+    }
+}
+
+/// What shared data through a thin LV that comes back empty is written whole,
+/// and may be more than its pool holds, though the source fitted: a problem
+/// before anything is erased.  Not where it can't be that much, and only a
+/// note where the dump doesn't say.
+#[test]
+fn what_shared_an_empty_thin_lv_must_fit_the_pool() {
+    let v = {
+        let (t, r) = host();
+        run(&t, true, r)
+    };
+    let lvs = ["storage", "lvm", "volume_groups", "0", "logical_volumes"];
+    // A chain: BACK, its snapshot NEXT, and NEXT's, TOP.
+    let (back, next, top) = (
+        "vm-work-private-1794670226-back",
+        "vm-work-private-1794670270-back",
+        "vm-work-private",
+    );
+    // OTHERS and those three with so many GiB in each, in a pool of 34.5 GiB
+    // with 34 in use; ORIGIN: TOP's, when not NEXT.
+    let plan = |others: u64, three: Option<u64>, origin: &str, empty: &[&str]| {
+        let mut v = v.clone();
+        let names: Vec<String> = arr(&v, &lvs)
+            .iter()
+            .map(|l| s(l, &["name"]).to_string())
+            .collect();
+        for (i, n) in names.iter().enumerate() {
+            let i = i.to_string();
+            let l = v.at_mut(&[&lvs[..], &[i.as_str()]].concat()).unwrap();
+            if n == "vm-pool" {
+                l.put("data_used_bytes", 34u64 << 30);
+            } else if [back, next, top].contains(&n.as_str()) {
+                l.put(
+                    "mapped_bytes",
+                    three.map_or(Value::Null, |g| Value::UInt(g << 30)),
+                );
+            } else {
+                l.put("mapped_bytes", others << 30);
+            }
+            if n == top {
+                let seg = l.at_mut(&["segments", "0"]).unwrap();
+                seg.put("origin", origin);
+            }
+        }
+        let names: Vec<String> = empty.iter().map(|l| format!("qubes_dom0/{l}")).collect();
+        let a: Vec<&str> = names
+            .iter()
+            .flat_map(|n| ["--accept-empty", n.as_str()])
+            .collect();
+        let b = qubes_plan_with(&v, &a);
+        let ours = |x: Vec<String>| -> Vec<String> {
+            x.into_iter()
+                .filter(|x| x.contains("share nothing any more"))
+                .collect()
+        };
+        (ours(b.problems), ours(b.notes))
+    };
+    let none = (vec![], vec![]);
+    let two = Some(2);
+    assert_eq!(plan(2, two, next, &[]), none);
+    // One of the three stays, or two that still share.
+    assert_eq!(plan(2, two, next, &[back, next]), none);
+    assert_eq!(plan(2, two, next, &[back]), none);
+    assert_eq!(plan(2, two, next, &[top]), none);
+    // The middle of the chain; the origin of two.
+    for (origin, empty, whole) in [(next, next, [back, top]), (back, back, [next, top])] {
+        let (p, n) = plan(2, two, origin, &[empty]);
+        assert!(p.len() == 1 && n.is_empty(), "{p:?} {n:?}");
+        assert!(
+            p[0].starts_with("thin pool qubes_dom0/vm-pool: ")
+                && whole
+                    .iter()
+                    .all(|l| p[0].contains(&format!("qubes_dom0/{l}")))
+                && !p[0].contains(&format!("qubes_dom0/{empty},"))
+                && p[0].contains("may have to hold 36 GiB, more than the 34.5 GiB"),
+            "{p:?}"
+        );
+    }
+    // All that stay hold less than the source had in use.
+    assert_eq!(plan(1, two, next, &[next]), none);
+    let (p, n) = plan(2, None, next, &[next]);
+    assert!(p.is_empty() && n.len() == 1, "{p:?} {n:?}");
+}
+
+/// V with USED GiB of `vm-pool`'s 34.5 in use, FIGURES (GiB) mapped by its
+/// thin LVs (the others 0; None: the dump doesn't say), and the ORIGINS of
+/// some (LV, origin; Null: removed, as LVM leaves its snapshots).
+fn pool_figures(
+    v: &Value,
+    used: u64,
+    figures: &[(&str, Option<u64>)],
+    origins: &[(&str, Value)],
+) -> Value {
+    let mut v = v.clone();
+    let vg = v.at_mut(&["storage", "lvm", "volume_groups", "0"]).unwrap();
+    let lvs = vg.get_mut("logical_volumes").and_then(Value::as_array_mut);
+    for l in lvs.unwrap() {
+        let n = s(l, &["name"]).to_string();
+        let f = figures.iter().find(|(f, _)| *f == n);
+        let m = f.map_or(Some(0), |f| f.1);
+        if n == "vm-pool" {
+            l.put("data_used_bytes", used << 30);
+        } else {
+            l.put(
+                "mapped_bytes",
+                m.map_or(Value::Null, |g| Value::UInt(g << 30)),
+            );
+        }
+        if let Some((_, o)) = origins.iter().find(|(l, _)| *l == n) {
+            let seg = l.at_mut(&["segments", "0"]).unwrap();
+            seg.put("origin", o.clone());
+        }
+    }
+    v
+}
+
+/// What an LV that comes back empty held of its pool stays counted: another
+/// may share it through an origin that was removed, and data written since can
+/// hide that from the figures.
+#[test]
+fn an_empty_thin_lvs_data_stays_counted() {
+    let v = {
+        let (t, r) = host();
+        run(&t, true, r)
+    };
+    // A and B were clones of a volume of 10 GiB that is gone.  A has two
+    // snapshots, and grew by 10 since; B has one, and was rewritten since.
+    let (a, a1, a2) = (
+        "vm-debian-13-xfce-root-1794670100-back",
+        "vm-debian-13-xfce-root-1794670200-back",
+        "vm-debian-13-xfce-root",
+    );
+    let (b, b1) = (
+        "vm-fedora-44-xfce-root-1794670030-back",
+        "vm-fedora-44-xfce-root-1794670062-back",
+    );
+    // 30 GiB in use, as if A and B shared nothing; but A1, A2, B and B1 are
+    // written one by one: 40.
+    let held = [(a, 20), (a1, 10), (a2, 10), (b, 10), (b1, 10)].map(|(l, g)| (l, Some(g)));
+    let v = pool_figures(&v, 30, &held, &[(a2, a.into())]);
+    let p = qubes_plan_with(&v, &["--accept-empty", &format!("qubes_dom0/{a}")]).problems;
+    assert!(
+        p.iter().any(|p| p.contains("share nothing any more")
+            && p.contains("may have to hold 40 GiB, more than the 34.5 GiB")),
+        "{p:?}"
+    );
+}
+
+/// A snapshot gets for itself what it shared only with other snapshots, and
+/// zeros over what its origin was given since: the plan says so where that
+/// can be more than the pool, though the source's use fitted, and refuses
+/// nothing.
+#[test]
+fn snapshots_may_need_more_than_the_source_used() {
+    let v = {
+        let (t, r) = host();
+        run(&t, true, r)
+    };
+    // A volume (20 GiB), and two snapshots of it.
+    let (a, b, c) = (
+        "vm-debian-13-xfce-root-1794670100-back",
+        "vm-debian-13-xfce-root-1794670200-back",
+        "vm-debian-13-xfce-root",
+    );
+    let plan = |v: &Value, used: u64, held: [Option<u64>; 3], empty: &[&str]| {
+        let held = [(a, held[0]), (b, held[1]), (c, held[2])];
+        let v = pool_figures(v, used, &held, &[(c, a.into())]);
+        let names: Vec<String> = empty.iter().map(|l| format!("qubes_dom0/{l}")).collect();
+        let args: Vec<&str> = names
+            .iter()
+            .flat_map(|n| ["--accept-empty", n.as_str()])
+            .collect();
+        let p = qubes_plan_with(&v, &args);
+        assert!(
+            !p.problems.iter().any(|p| p.contains("thin pool")),
+            "{:?}",
+            p.problems
+        );
+        let mut n = p.notes;
+        n.retain(|n| n.contains("shared only with other snapshots"));
+        n
+    };
+    let notes = |used, held, empty: &[&str]| plan(&v, used, held, empty);
+    // The volume rewritten since: the old 12 GiB are written twice.
+    let n = notes(24, [12, 12, 12].map(Some), &[]);
+    assert!(
+        n.len() == 1
+            && n[0].starts_with("thin pool qubes_dom0/vm-pool: ")
+            && n[0].contains("had 24 GiB of its data in use")
+            && n[0].contains("up to 52 GiB, and the pool is made with 34.5 GiB"),
+        "{n:?}"
+    );
+    // The volume grown since, its snapshots all but empty: zeros.
+    assert_eq!(notes(19, [18, 1, 1].map(Some), &[]).len(), 1);
+    // All three the same, or nearly: they share what the pool holds once.
+    assert!(notes(12, [12, 12, 12].map(Some), &[]).is_empty());
+    assert!(notes(14, [12, 12, 12].map(Some), &[]).is_empty());
+    // It can't be more than the pool; a figure the dump lacks; an origin
+    // that comes back empty gives its snapshots nothing.
+    assert!(notes(10, [8, 5, 5].map(Some), &[]).is_empty());
+    assert!(notes(24, [Some(12), Some(12), None], &[]).is_empty());
+    assert!(notes(24, [12, 12, 12].map(Some), &[a]).is_empty());
+    // All three the same, but the volume's files are what the backup has: it
+    // is made anew, and shares nothing with its snapshots' images.
+    let mut files = v.clone();
+    let dm = files.at_mut(&["storage", "dm_devices"]).unwrap();
+    let mut dm = dm.as_array_mut().unwrap().iter_mut();
+    let d = dm.find(|d| d.at(&["dm", "lv"]).and_then(Value::as_str) == Some(a));
+    d.unwrap().put("raw_volume", Value::Null);
+    let n = plan(&files, 12, [12, 12, 12].map(Some), &[]);
+    assert!(n.len() == 1 && n[0].contains("up to 52 GiB"), "{n:?}");
 }
 
 /// When nothing is listed: no --repo, no raw image, a stage after restore;
@@ -1020,6 +1481,12 @@ fn made_by(t: &Tree, c: &Cmd, left_out: &str) {
 /// A rescue system with a blank /dev/vdb for `qubes_tree`'s V, a backup
 /// with every image, and what lvs lists (None: it fails).
 fn rescue(v: &Value, name: &str, root: bool, lvs: Option<&str>) -> (Tree, Sys) {
+    rescue_with(name, root, lvs, Some(&rustic_ls(&images(v))))
+}
+
+/// `rescue`, with what the archiver lists of the backup's /.bko-holt (None:
+/// it fails).
+fn rescue_with(name: &str, root: bool, lvs: Option<&str>, listed: Option<&str>) -> (Tree, Sys) {
     let t = Tree::new(name);
     t.disk("vdb", "253:16", &vec![0u8; 1 << 20], 512)
         .file("/sys/block/vdb/size", "131072\n")
@@ -1067,12 +1534,13 @@ fn rescue(v: &Value, name: &str, root: bool, lvs: Option<&str>) -> (Tree, Sys) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(t.p("/pw"), std::fs::Permissions::from_mode(0o600)).unwrap();
     }
-    let mut r = FakeRunner::default()
-        .with(
-            "/usr/bin/rustic-bko --version",
-            "rustic 0.12.0+backotter.14\n",
-        )
-        .with(&ls(), &rustic_ls(&images(v)));
+    let mut r = FakeRunner::default().with(
+        "/usr/bin/rustic-bko --version",
+        "rustic 0.12.0+backotter.14\n",
+    );
+    if let Some(l) = listed {
+        r = r.with(&ls(), l);
+    }
     if let Some(l) = lvs {
         r = r.with(
             &format!(

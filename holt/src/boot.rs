@@ -802,7 +802,7 @@ pub(crate) fn proxmox_boot_json(
             mounted_at: None,
         };
         let Some(dev) = device else {
-            sys.warn(format!("{PROXMOX_BOOT_UUIDS} lists ESP {uuid}, but no file system here has that volume ID (proxmox-boot-tool status says the same)"));
+            sys.warn_refused(format!("{PROXMOX_BOOT_UUIDS} lists ESP {uuid}, but no disk in this dump has a file system with that volume ID: bko-holt load refuses this layout; if that ESP's disk is gone, `proxmox-boot-tool clean` takes it off the list, and if --only-disk or --exclude-disk left it out, dump with it; then back up again"), None);
             esps.push(e);
             continue;
         };
@@ -841,6 +841,12 @@ pub(crate) fn proxmox_boot_json(
             e.systemd_boot = sd;
         }
         esps.push(e);
+    }
+    // (Not root: said once for the whole dump.)
+    for e in esps.iter().filter(|e| sys.privileged && e.mode.is_none()) {
+        if let Some(dev) = &e.device {
+            sys.warn_refused(format!("ESP {} ({dev}): what proxmox-boot-tool boots from it (systemd-boot or GRUB) isn't known, as it couldn't be read or has neither: bko-holt load refuses this layout; see what `proxmox-boot-tool status` says of it (`proxmox-boot-tool init` sets one up), then dump and back up again", e.uuid), None);
+        }
     }
     let manual: Option<Vec<String>> =
         sys.read("/etc/kernel/proxmox-boot-manual-kernels")
@@ -1820,10 +1826,13 @@ fn with_solus_kernels(
 /// `TREE_ESP_DIR`, at theirs), which join it the same way after them; `zfs_tools` is storage.zfs.tools, whose boot
 /// environments boot.zfsbootmenu lists when a mounted ESP holds a
 /// `ZFSBootMenu` image (`crate::zfsbootmenu`).
+/// `PACKAGES_ERROR`: why the package list couldn't be read (`Unread`), and
+/// PACKAGES is then only what the initramfs generator is found by.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn boot_json(
     sys: &Sys,
     packages: &[Package],
+    packages_error: Option<&str>,
     esps: &[(String, String)],
     efi_boot: Value,
     mbr_codes: Vec<(String, String)>,
@@ -1977,6 +1986,15 @@ pub(crate) fn boot_json(
         }
     }
     let is_ostree = ostree.is_some();
+    let initramfs = initramfs_json_esps(sys, packages, is_ostree, esps);
+    if let Some(why) = packages_error {
+        sys.warn(format!("{why}: the package list isn't recorded"));
+        if initramfs.get("generator").is_none_or(Value::is_null)
+            && initramfs.get("update_initramfs").is_none()
+        {
+            sys.warn_refused("no initramfs generator's program was found, and the package list couldn't be read: bko-holt load refuses this dump; repair the package database and dump again", None);
+        }
+    }
     // Gentoo's: on Gentoo only, so no other system's dump changes; its
     // bls and generic_uki (boot/gentoo_bls.rs, GF5 and GF8) only where
     // there is one.
@@ -2016,11 +2034,13 @@ pub(crate) fn boot_json(
             sys.read("/proc/cmdline").map(|c| cmdline_json(&c)),
         )
         .set("kernel_cmdline_file", sys.read_trim("/etc/kernel/cmdline"))
-        .set(
-            "initramfs",
-            initramfs_json_esps(sys, packages, is_ostree, esps),
-        )
-        .set("packages", pk);
+        .set("initramfs", initramfs);
+    // Not an empty list, nor null, which load's --reformat takes for one:
+    // no list, and why.
+    match packages_error {
+        Some(why) => o.put("packages_error", why),
+        None => o.put("packages", pk),
+    }
     o.put_some("ostree", ostree);
     o.put_some("refind", refind_json(sys));
     o.put_some("store", crate::store::guix_json(sys));
@@ -3388,7 +3408,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             .file("/boot/initramfs-lts", vec![0u8; 7])
             .file("/lib/apk/db/installed", apk);
         let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
-        assert_eq!(installed_packages(&s).len(), 2);
+        assert_eq!(installed_packages(&s).unwrap().len(), 2);
         let k = kernels_json(&s, None);
         let list = k.get("installed").unwrap().as_array().unwrap();
         assert_eq!(list.len(), 1);
@@ -3492,6 +3512,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
         let b = boot_json(
             &s,
             &p,
+            None,
             &[],
             Value::Null,
             vec![],
@@ -3506,6 +3527,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
         let b = boot_json(
             &s,
             &p,
+            None,
             &[],
             Value::Null,
             vec![],
@@ -3547,7 +3569,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
             )
             .file("/proc/sys/kernel/osrelease", format!("{v}\n"));
         let s = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
-        let p = installed_packages(&s);
+        let p = installed_packages(&s).unwrap();
         let names: Vec<&str> = p.iter().map(|p| p.name.as_str()).collect();
         assert_eq!(
             names,
@@ -3556,6 +3578,7 @@ search --fs-uuid --set=boot --hint hd0,gpt2 1111-2222
         let b = boot_json(
             &s,
             &p,
+            None,
             &[],
             Value::Null,
             vec![("vda".into(), "grub2".into())],

@@ -325,7 +325,7 @@ fn a_left_out_disk_with_the_same_wwn_is_named() {
         let only: Vec<String> = only.iter().map(ToString::to_string).collect();
         let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
         let luks = crate::luksheader::Options::default();
-        let v = crate::report::build_with(&sys, None, "2026-12-22T00:00:00Z", &only, &[], &luks);
+        let v = crate::report::build_with(&sys, None, "2026-12-22T00:00:00Z", &only, &[], &luks).unwrap();
         let mut w = warning_texts(&v);
         w.retain(|w| w.contains("WWN"));
         w
@@ -357,7 +357,7 @@ fn a_hidden_nvme_path_is_no_other_disk() {
     for only in [&[][..], &["nvme0n1".to_string()]] {
         let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
         let luks = crate::luksheader::Options::default();
-        let v = crate::report::build_with(&sys, None, "2026-12-22T00:00:00Z", only, &[], &luks);
+        let v = crate::report::build_with(&sys, None, "2026-12-22T00:00:00Z", only, &[], &luks).unwrap();
         let mut w = warning_texts(&v);
         w.retain(|w| w.contains("nvme0"));
         assert_eq!(w, [""; 0], "{only:?}");

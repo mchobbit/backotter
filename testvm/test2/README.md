@@ -499,8 +499,9 @@ Tests set all of them; `t2 ledger seed-current` refuses the default MAC_ROOT.
 
 ## Tests
 
-    testvm/test2/t2 self-test        every tests/test_*.py and testvm/backshot2/tests/test_*.py (t2
-                                     UNIT_DIRS, one pool), drive.py --self-test, check-manifests.py
+    testvm/test2/t2 self-test        every tests/test_*.py, those of testvm/{backshot2,og2,realworld,
+                                     store,rescuegrind,ottergrind}/tests and judge-test.py (t2
+                                     UNIT_DIRS and UNIT_FILES, one pool), drive.py --self-test, check-manifests.py
                                      over stic's manifests (and --strict-watch) and the holt, gate,
                                      guest and img specs, leakscan over the corpus, the fixtures and
                                      guest/*.json and img/*.json, and the class table's check
@@ -520,6 +521,9 @@ other files and 1.56 s alone (~6 s).  Since 2026-11-19 its timings are the best 
 (2.03 s alone on a Mac busy with other work), and the 12-commit one's scaling is a count of
 its git runs, with a 3 s wall limit for gross slowdowns.  Nothing runs twice: a file that
 fails, in the pool or alone, fails the self-test (a FAIL that passes again is a FLAKY-FAIL).
+Since 2026-12-22 the pool also has realworld's, store's, rescuegrind's and ottergrind's tests and
+judge-test.py; a guest added to the specs then needs `testvm/rescuegrind/l2.py list --write`
+in the same commit, or test_l2.py fails.  rescue-gui/'s tests are not in it.
 Its line is the one unittest would print for them all ("OK (skipped=N)", "FAILED (failures=F, ...)"); a failing
 file's last 30 lines follow.
 The steps after the unit tests (drive.py --self-test, the check-manifests.py runs, the leak

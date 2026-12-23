@@ -507,6 +507,7 @@ fn proxmox_mirror_guest() {
         "{bt}"
     );
     assert!(b.notes.iter().any(|n| n == "Proxmox: proxmox-boot-tool rebuilt 2 ESPs (systemd-boot); their old content isn't in the archive"), "{:?}", b.notes);
+    assert_eq!(super::refusals(&v), []);
 }
 
 /// What load refuses on Proxmox: GRUB's modes (and shim), an ESP in the list
@@ -562,8 +563,34 @@ fn proxmox_refusals() {
             .unwrap()
             .is_null()
     );
-    assert!(arr(&v, &["warnings"]).iter().any(|w| w.as_str() == Some("/etc/kernel/proxmox-boot-uuids lists ESP DEAD-BEEF, but no file system here has that volume ID (proxmox-boot-tool status says the same)")));
+    // The dump marks it as refused, no option answering it, and says the way out.
+    let stale = "/etc/kernel/proxmox-boot-uuids lists ESP DEAD-BEEF, but no disk in this dump has a file system with that volume ID: bko-holt load refuses this layout; if that ESP's disk is gone, `proxmox-boot-tool clean` takes it off the list, and if --only-disk or --exclude-disk left it out, dump with it; then back up again";
+    assert_eq!(super::refusals(&v), vec![(stale.to_string(), None)]);
     assert_eq!(b.problems, vec!["Proxmox: /etc/kernel/proxmox-boot-uuids lists ESP DEAD-BEEF, which no partition on the source has; proxmox-boot-tool couldn't rebuild it".to_string()]);
+    // An ESP with neither systemd-boot nor GRUB on it, or one that couldn't
+    // be read: its mode isn't known, and the dump says that load refuses it.
+    for mounts in [true, false] {
+        let (t, mut runner) = proxmox(false);
+        if mounts {
+            std::fs::remove_dir_all(t.p(&format!("{esp}/EFI/systemd"))).unwrap();
+        } else {
+            runner
+                .answers
+                .retain(|k, _| !k.starts_with("mount -t vfat"));
+        }
+        let (v, b) = proxmox_plan(&t, runner, false, &[]);
+        assert_eq!(b.problems, vec!["Proxmox: the dump doesn't say ESP 1234-ABCD (vda2)'s proxmox-boot-tool mode (its files couldn't be read)".to_string()]);
+        let r = super::refusals(&v);
+        assert!(
+            r.len() == 1
+                && r[0]
+                    .0
+                    .starts_with("ESP 1234-ABCD (vda2): what proxmox-boot-tool boots from it")
+                && r[0].0.contains("load refuses this layout")
+                && r[0].1.is_none(),
+            "{mounts}: {r:?}"
+        );
+    }
     // Proxmox VE 8.
     let (t, runner) = proxmox(false);
     let st = std::fs::read_to_string(t.p("/var/lib/dpkg/status")).unwrap();

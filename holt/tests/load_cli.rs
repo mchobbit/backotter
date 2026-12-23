@@ -101,6 +101,70 @@ fn plan_and_status() {
     assert!(out(&o).contains("next: partition"), "{}", out(&o));
 }
 
+/// The text of a run that writes no disk is its result: cut short, it isn't
+/// 0 (bko-stick-restore erases the disks after a plan's 0).
+#[test]
+fn text_that_was_cut_short_doesnt_end_with_0() {
+    let (t, layout) = setup();
+    let root = t.root().to_str().unwrap();
+    let exe = std::env::var("BKO_HOLT_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_bko-holt").to_string());
+    // Links resolved, as the plan's own commands name it.
+    let exe = std::fs::canonicalize(exe).unwrap();
+    let exe = exe.to_str().unwrap();
+    let check_as = |su: &[&str], stage: &str, exit: i32, json: &[&str]| {
+        let run = |sink: std::process::Stdio| {
+            let argv = [su, &[exe, "load", &layout, "--sysroot", root, "--map", "vda=vdb", "--only", stage], json].concat();
+            Command::new(argv[0])
+                .args(&argv[1..])
+                .env_remove("BKO_ARCHIVER_THREADS")
+                .stdout(sink)
+                .output()
+                .unwrap()
+        };
+        let o = run(std::process::Stdio::piped());
+        assert_eq!(o.status.code(), Some(exit), "{stage}: {}{}", out(&o), err(&o));
+        let cut = Some(if exit == 0 { 1 } else { exit });
+        let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+        drop(theirs);
+        let o = run(std::os::fd::OwnedFd::from(ours).into());
+        assert_eq!(o.status.code(), cut, "{stage}: {}", err(&o));
+        assert!(err(&o).contains("bko-holt: standard output: Broken pipe"), "{}", err(&o));
+        if cfg!(target_os = "linux") {
+            let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+            let o = run(full.into());
+            assert_eq!(o.status.code(), cut, "{stage}: {}", err(&o));
+            assert_eq!(err(&o).matches("bko-holt: standard output: No space left on device").count(), 1, "{}", err(&o));
+        }
+    };
+    // As text, and as the --json document.
+    let check = |su: &[&str], stage: &str, exit: i32| {
+        check_as(su, stage, exit, &[]);
+        check_as(su, stage, exit, &["--json"]);
+    };
+    check(&[], "status", 0);
+    // No tools here yet: problems, root or not.
+    check(&[], "plan", 4);
+    // A plan without problems: with its tools, as root in a user namespace,
+    // which some systems have off.
+    for tool in ["wipefs", "dd", "sh", "udevadm", "sfdisk", "mke2fs", "mkdir", "mount", "bash", "chroot", "umount"] {
+        t.file(&format!("/usr/bin/{tool}"), "");
+    }
+    t.file(exe, "");
+    let su = ["unshare", "-U", "-r"];
+    let able = Command::new(su[0])
+        .args(&su[1..])
+        .arg("true")
+        .stderr(std::process::Stdio::null())
+        .status();
+    if !able.is_ok_and(|s| s.success()) {
+        eprintln!("no user namespaces here: no plan without problems tried");
+        return;
+    }
+    check(&su, "plan", 0);
+    check(&su, "partition", 0);
+}
+
 #[test]
 fn writing_stages_check_first() {
     // With plan's problems (no tools in the fake tree), nothing runs.

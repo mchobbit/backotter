@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Rehearse bko-stick-backup and bko-stick-restore in QEMU: cases Q1-Q42 of docs/design/stick-backup.md.
+"""Rehearse bko-stick-backup and bko-stick-restore in QEMU: cases Q1-Q44 of docs/design/stick-backup.md.
 
 Usage: stick-backup-qemu.py TEST_IMG GUEST_DIR LUKS_GUEST_DIR WORK_DIR [--port N] [--cases Q1,Q2,...]
                             [--other-img IMG2] [--old-img OLD_IMG] [--holt BKO_HOLT] [--keep-failed [--keep-max GIB]]
@@ -184,6 +184,11 @@ opens them read-only on the stick again:
   Q42 LUKS_GUEST_DIR with a stand-in systemd-tpm2 token on a keyslot of its own beside
       the passphrase's (TPM_BESIDE): the backup passes; the restore names the TPM2
       enrolment to make again (confirm screen, result screen)
+  Q43 raw volumes (stick-backup.md, "Raw volumes"): LUKS_GUEST_DIR with a second disk
+      whose volume group holds an LV of random bytes and one with a GPT (RAW_LVS): the
+      backup passes, both images in the snapshot
+  Q44 the same disk with a thin volume and its snapshot, which LVM doesn't start
+      (RAW_SNAP): refused, nothing written; with --leave-out it ends PARTIAL
 
 In Q21-Q26 the entry is picked by docs/design/stick-backup-boot.md's hook:
 'set bko_entry="PATH"' and "export bko_entry" at the top of the stick copy's EFI
@@ -224,7 +229,7 @@ GiB, in Q10 (2026-12-06), so run it under `cmp-run.sh --reserve 17 8`
 (docs/design/stick-backup.md, "RAM disk").  A run of only the cases that use
 neither (each base is made only for the cases that use it) needs less:
 Q21,Q22 peaked at 10.0 GiB and Q23,Q24 at 2.9 GiB (2026-12-06).  The stacks
-cases (Q5, Q35-Q42) hold one guest's files at a time, and in Q40 and Q41 one
+cases (Q5, Q35-Q44) hold one guest's files at a time, and in Q40 and Q41 one
 backup and one restore of it at most: a restore's disks go when it ends, a
 backup's after its last restore (N5).  Each guest's peak is logged when it
 ends ("WORK_DIR's peak since the mark").  Measured with the bases and nothing
@@ -515,11 +520,12 @@ Q40_PEAK_GIB = {
     "solus49": 16.3, "arch-gptauto": 4.8,
 }
 # The other cases' peaks, the same way (the docstring's figures): Q5 and Q35 6.0, Q36-Q39 4.4,
-# Q41 13.8 (chopin 20261214og1h, its largest part ubuntu26-zfsmirror), Q42 10.0; Q21,Q22 10.0
+# Q41 13.8 (chopin 20261214og1h, its largest part ubuntu26-zfsmirror), Q42 10.0; Q43, Q44: a
+# guess, Q35's and their second disk (not run yet); Q21,Q22 10.0
 # and Q23,Q24 2.9 (2026-12-06).  Any other case: a full run's 15.3 (in Q10, 2026-12-06), the
 # figure the full run's `--reserve 17 8` came from.
 CASE_PEAK_GIB = {"Q5": 6.0, "Q35": 6.0, "Q36": 4.4, "Q37": 4.4, "Q38": 4.4, "Q39": 4.4, "Q41": 13.8,
-                 "Q42": 10.0, "Q21": 10.0, "Q22": 10.0, "Q23": 2.9, "Q24": 2.9}
+                 "Q42": 10.0, "Q43": 7.0, "Q44": 7.0, "Q21": 10.0, "Q22": 10.0, "Q23": 2.9, "Q24": 2.9}
 OTHER_PEAK_GIB = 15.3
 # Cases of several parts (guests, or Q41's drops) that free each part as it ends: with
 # --keep-failed an earlier part's kept files sit under a later part's peak.
@@ -1045,7 +1051,7 @@ def main() -> int:
     ap.add_argument("--old-img", help="an image from before the two-stick fix (no live-media=), for Q17")
     ap.add_argument("--holt", help="a bko-holt for the stick, in place of the image's")
     ap.add_argument("--vms", default=os.path.join(os.path.expanduser("~"), "backotter-work", "vms"),
-                    help="the guests' directories, for Q35-Q38 and Q40-Q42 (default ~/backotter-work/vms)")
+                    help="the guests' directories, for Q35-Q38 and Q40-Q44 (default ~/backotter-work/vms)")
     ap.add_argument("--stack-guests", help="Q35's guests, comma-separated (default: every one in STACKS)")
     ap.add_argument("--roundtrip-guests", help="Q40's guests, comma-separated (default: every one in ROUNDTRIP)")
     ap.add_argument("--save-repos", help="after each PASS or PARTIAL of Q5 and Q35-Q37, copy the machine folder "
@@ -1213,7 +1219,7 @@ def main() -> int:
         q5(a, res)
         jan.done(("Q5",), "q5-*.qcow2")
     for c, fn in (("Q35", q35), ("Q36", q36), ("Q37", q37), ("Q38", q38), ("Q39", q39), ("Q40", q40), ("Q41", q41),
-                  ("Q42", q42)):
+                  ("Q42", q42), ("Q43", q43), ("Q44", q44)):
         if case(c):
             fn(a, res)
             jan.done((c,), f"{c.lower()}-*.qcow2", f"{c.lower()}-*.raw", f"{c.lower()}-*.fd")
@@ -2871,7 +2877,7 @@ STACKS = (("ubuntu26-luks", ()), ("alpine324-luks", ()), ("rocky10-lvm", ()), ("
           ("debian13-stack", ()), ("ubuntu26-zfs", ()), ("ubuntu26-zfsmirror", ()), ("void-zbm-enc", ("zfs_be",)),
           ("vanilla3", ("abroot_init",)), ("solus49", ("esp_cbm",)), ("proxmox9", ("esp_copy",)),
           (GPTAUTO_GUEST, ("esp_gpt_auto",)))
-STACK_CASES = ("Q35", "Q36", "Q37", "Q38", "Q39", "Q40", "Q41", "Q42")
+STACK_CASES = ("Q35", "Q36", "Q37", "Q38", "Q39", "Q40", "Q41", "Q42", "Q43", "Q44")
 _SPIKE = None
 
 
@@ -3145,7 +3151,11 @@ def facts_checks(res: Results, case: str, who: str, f: dict, expect: str, want_e
               and all(t in (f.get("result") or "") for t in deg),
               f"{who}: one degraded:NAME tag per degraded array or pool ({deg or 'none'}), in restorable.json and RESULT")
     part = [t for t in tags if t.startswith("partial:")]
-    if expect == "PARTIAL":
+    # A volume left out (excluded:VG/LV) is PARTIAL too, with no path unread.
+    volume = [t for t in tags if t.startswith("excluded:") and not t.startswith("excluded:/")]
+    if expect == "PARTIAL" and volume and not part:
+        res.check(case, all(t.split(":", 1)[1] in (f.get("result") or "") for t in volume), f"{who}: RESULT names {volume}")
+    elif expect == "PARTIAL":
         n = int(part[0].split(":", 1)[1]) if len(part) == 1 and part[0].split(":", 1)[1].isdigit() else -1
         res.check(case, n >= 1 and rest.get("partial") == n and bool(f.get("unreadable")),
                   f"{who}: tagged {part}, restorable.json's partial {rest.get('partial')}, unreadable.txt in the log dir")
@@ -3182,14 +3192,16 @@ def nvram_check(res: Results, case: str, who: str, f: dict) -> None:
 
 
 def prep_boot(a: argparse.Namespace, res: Results, case: str, who: str, base: dict[int, str], script: str,
-              ok: str, cut: bool, keys_from: str | None = None, landed=None) -> bool:
+              ok: str, cut: bool, keys_from: str | None = None, landed=None,
+              extra: list[list[str]] | None = None) -> bool:
     """A boot of a fresh stick with BASE (overlays of the guest's disks, written to here) and
     SCRIPT run as root; then QEMU stopped at once (CUT: a power cut, VM.cut, what the guest
     wrote kept) or powered off.  True when SCRIPT printed a line starting OK and, if given,
     LANDED(BASE, its output) finds on the host that the disks hold what it made.
-    KEYS_FROM: a guest directory whose passphrase files go into /run/sbk-keys first."""
+    KEYS_FROM: a guest directory whose passphrase files go into /run/sbk-keys first.
+    EXTRA: more QEMU devices, written to too."""
     stick = overlay(f"{a.work}/{case.lower()}-{who}-prep-stick.qcow2", f"{a.work}/stick-base.qcow2")
-    vm = VM(a, f"{case}-{who}-prep", [usb("stick", stick)] + [bkos(i, p) for i, p in base.items()])
+    vm = VM(a, f"{case}-{who}-prep", [usb("stick", stick)] + [bkos(i, p) for i, p in base.items()] + (extra or []))
     done, out = False, ""
     try:
         if res.check(case, vm.wait_ssh(), f"{who}: the preparing boot answers over SSH"):
@@ -3268,7 +3280,7 @@ def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdi
               drop: tuple[int, ...] = (), keys: str = "file", feed: str = "printf 'YES\\n'", expect: str = "PASS",
               refusal: str | None = None, prep=None, extra: list[list[str]] | None = None, label: str | None = None,
               want_extra: tuple[str, ...] = (), secrets: list[tuple[str, bytes]] | None = None,
-              during=None, stick_base: str | None = None, absent: str = "") -> tuple[dict, str]:
+              during=None, stick_base: str | None = None, absent: str = "", more: str = "") -> tuple[dict, str]:
     """One bko-stick-backup run (a first run, on a fresh stick) over GUEST's disks (DROP: left
     out of the VM), its expected end EXPECT (PASS, PARTIAL or REFUSED, then REFUSAL's regex in
     what it printed).  KEYS: "file" (each passphrase file as --key-file NAME=/run/sbk-keys/NAME),
@@ -3279,6 +3291,7 @@ def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdi
     backup, after the disks are hashed (Q40's baseline).  STICK_BASE: the stick's base
     (default stick-base.qcow2); the stick's overlay is TAG-stick.qcow2 (stack_tag), kept
     until the case's files go.  ABSENT: a path FACTS looks for in the snapshot (its "absent").
+    MORE: more of bko-stick-backup's options.
     Returns partition 4's FACTS (empty after a refusal) and the output."""
     w = a.work
     gdir = gdir or os.path.join(a.vms, guest)
@@ -3310,7 +3323,7 @@ def stack_run(a: argparse.Namespace, res: Results, case: str, guest: str, *, gdi
         if during is not None:
             during(vm, names)
         args = "--password-file /run/sbk-pw" + ("".join(f" --key-file {k}=/run/sbk-keys/{k}" for k in names)
-                                                if keys == "file" else "")
+                                                if keys == "file" else "") + more
         rc, out = feed_tool(vm, case, who, args, feed)
         expect_checks(res, case, who, rc, out, expect, refusal, guest_secrets(gdir) + (secrets or []))
         after = vm.root(HASHES, 3600).stdout
@@ -4445,6 +4458,63 @@ def q42(a: argparse.Namespace, res: Results) -> None:
     out = rt_restore(sub, res, case, g, want=("After the restore: ", "Enrol again: ", "systemd-tpm2",
                                               "--tpm2-device=auto"))
     res.check(case, names_tpm2_reenrol(out), f"{g}: the result screen names the TPM2 enrolment to make again")
+
+
+# Q43, Q44: a volume group on the second disk, BKOS1D9, that nothing of the guest's knows.
+RAW_VG = r"""d=/dev/$(lsblk -dnro NAME,SERIAL | awk '$2 == "BKOS1D9" {print $1}')
+[ -b "$d" ] || { echo "no BKOS1D9"; exit 1; }
+l() { "$@" --devicesfile "" >/dev/null; }
+l pvcreate "$d" && l vgcreate rawvg "$d" || exit 1
+"""
+RAW_LVS = RAW_VG + r"""l lvcreate -y -L 200M -n rand rawvg && l lvcreate -y -L 64M -n table rawvg || exit 1
+dd if=/dev/urandom of=/dev/rawvg/rand bs=1M count=200 conv=fsync status=none || exit 1
+sgdisk -n 1:2048:0 /dev/rawvg/table >/dev/null && sync && l vgchange -an rawvg && echo "raw rand table"
+"""
+RAW_SNAP = RAW_VG + r"""l lvcreate -y -L 200M -T rawvg/pool && l lvcreate -y -V 100M -T rawvg/pool -n thin || exit 1
+dd if=/dev/urandom of=/dev/rawvg/thin bs=1M count=20 conv=fsync status=none || exit 1
+l lvcreate -y -s rawvg/thin -n snap && sync && l vgchange -an rawvg && echo "raw thin snap"
+"""
+
+
+def raw_disk(a: argparse.Namespace, case: str) -> str:
+    p = f"{a.work}/{case.lower()}-raw.raw"
+    with open(p, "wb") as f:
+        f.truncate(512 << 20)
+    return p
+
+
+def q43(a: argparse.Namespace, res: Results) -> None:
+    """Q43: raw volumes: LUKS_GUEST_DIR with a second disk whose volume group holds an LV of
+    random bytes and one with a GPT: PASS, the disks unchanged, both images stored whole and
+    found in the one snapshot."""
+    case = "Q43"
+    gdir = os.path.abspath(a.luks_dir)
+    g = os.path.basename(gdir.rstrip("/"))
+    extra = [bkos(9, raw_disk(a, case), "raw")]
+    facts, out = stack_run(a, res, case, g, gdir=gdir, extra=extra, absent="/.bko-holt/raw/rawvg/rand.img",
+                           prep=lambda b: prep_boot(a, res, case, g, b, RAW_LVS, "raw", cut=False, extra=extra))
+    if facts:
+        res.check(case, facts.get("absent") is False, f"{g}: rawvg/rand's image is in the snapshot")
+        res.check(case, facts.get("snapshots") == 1, f"{g}: one snapshot, the images' merged into it ({facts.get('snapshots')})")
+        res.check(case, "the 2 raw image(s) are in the snapshot, each of its volume's size" in out, f"{g}: both images checked")
+
+
+def q44(a: argparse.Namespace, res: Results) -> None:
+    """Q44: the second disk with a thin volume and its snapshot, which LVM doesn't start by
+    itself: refused before the first write, naming it and --leave-out; with that, PARTIAL."""
+    case = "Q44"
+    gdir = os.path.abspath(a.luks_dir)
+    g = os.path.basename(gdir.rstrip("/"))
+    extra = [bkos(9, raw_disk(a, case), "raw")]
+    stack_run(a, res, case, g, gdir=gdir, extra=extra, expect="REFUSED",
+              refusal=r"rawvg/snap can't be stored.*bko-stick-backup --leave-out rawvg/snap",
+              prep=lambda b: prep_boot(a, res, case, g, b, RAW_SNAP, "raw", cut=False, extra=extra))
+    facts, out = stack_run(a, res, case, g, gdir=gdir, label=f"{g}-leftout", extra=extra, expect="PARTIAL",
+                           more=" --leave-out rawvg/snap")
+    if facts:
+        res.check(case, "excluded:rawvg/snap" in (facts.get("tags") or []), f"{g}: tagged excluded:rawvg/snap")
+        res.check(case, re.search(r"rawvg/snap .*is NOT in the backup: a restore gives it back EMPTY", out) is not None,
+                  f"{g}: the last line names it")
 
 
 def names_tpm2_reenrol(out):

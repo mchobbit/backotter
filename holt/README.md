@@ -94,8 +94,9 @@ Haiku; Redox and Sculpt OS from Linux):
   holt-json.md, "bko-holt-source"; docs/design/stick-stacks.md, S2).  Every
   disk is set read-only (`blockdev --setro`) before any tool reads it;
   nothing is forced, resynced or replayed, and a journal or log that needs
-  replaying, a LUKS volume only a TPM2, FIDO2 or clevis token opens, or an
-  array that needs `--force` stops it.  Root and Linux only.
+  replaying, a LUKS volume only a TPM2, FIDO2 or clevis token opens, an
+  array that needs `--force`, or an fstab, crypttab or mdadm.conf that can't
+  be read stops it.  Root and Linux only.
 - `bko-holt zfs-mount [-r] DATASET DIR` (illumos only; `src/load/zfsmount.rs`)
   mounts a ZFS dataset at DIR whatever its mountpoint says, which illumos'
   own `mount -F zfs` does for legacy ones only, and changes no property:
@@ -324,13 +325,19 @@ too; on the other systems, build it there
 Run both as root: partition tables, superblocks and LVM/ZFS labels are read
 from the devices themselves.  As another user `dump` falls back to udev's
 database and says so under `warnings`; `load` won't plan from such a dump.
+`dump` prints its warnings on standard error too, after the layout, with exit
+0; those that say `load` refuses the dump are also under `restore_refused`.
 
 On a system other than Linux, `dump` reads the disks through the system's
 own names for them (kern.disks, hw.disknames, diskinfo, /dev/disk) and its
 own tools for what only they know (dumpfs -m's newfs command, disklabel's and
 disklabel64's text, GEOM labels, HAMMER2's PFSs, wedge names), and keeps the
 boot areas that no file holds byte for byte (the MBR's code, FreeBSD's
-freebsd-boot, a BIOS boot partition, an ESP nothing mounts).  `load` writes
+freebsd-boot, a BIOS boot partition, an ESP nothing mounts).  One it can't
+read whole (a bad sector), or an ESP too big to keep, is left out with a
+warning, and `load` refuses unless `--accept-empty` names it (an ESP too big
+only on FreeBSD, Haiku, Redox and Sculpt OS, whose restore puts no loader on
+it; elsewhere `plan` has a note).  `load` writes
 the partition table itself (`bko-holt write-table`: GUIDs, names and
 attributes exactly, and those boot areas), then gives each system's tools
 what they printed (disklabel -R, disklabel64 -R -B, newfs, newfs_hammer2,
@@ -383,6 +390,13 @@ hand, then `--only boot`.
   `load` refuses two of them: dump again with `--exclude-disk` naming a
   clone's disk, or give one a new fsid on the source (`btrfstune -u`) and
   dump again.  Clones over LUKS, LVM or md still show as one entry.
+  What a `btrfs` query couldn't read is said in `warnings` and marked:
+  `readonly` null, `compression_unread` true on the subvolume or
+  `top_level`, `default_subvolume` null on a mounted filesystem,
+  `qgroups.error`.  `load` goes on without it and says so in a note.
+  A filesystem whose every mount is covered by another one is not asked:
+  the same marks, `subvolumes` null, and a warning; `load` then makes the
+  subvolumes its mounts and fstab name.
 - `storage.xfs_external_logs`: which device holds each XFS external log.
 - `storage.mounts`, `swaps`, `fstab`, `crypttab`, `mdadm_conf`, each entry
   resolved to the device it names.  Each mount has `size_bytes`,
@@ -465,7 +479,9 @@ hand, then `--only boot`.
   its bytes as a sparse image at `path`, which the backup makes; a raw
   volume's SHA-256 may go beside it (`path` and `.sha256`, as `sha256sum`
   prints it), which `load` then checks it by.  With `--repo`, `load`'s plan
-  first looks for every image in the snapshot.
+  first looks for every image in the snapshot; `--accept-empty VG/LV` lets a
+  raw volume without one come back empty.  The rescue stick's backup makes
+  these images itself.
   Any other without a `from` (ABRoot's other root, the datasets of a ZFS
   boot environment that isn't booted) is mounted at `path` for the backup as
   its `mount` says, read-only: by its `command` where it has one.
@@ -482,7 +498,14 @@ hand, then `--only boot`.
   (Proxmox's stopped guests, whose autoactivation is off): `dump` activated
   it read-only to read it (a thin one plainly, its device then set read-only
   by `blockdev`, as a thin pool's table can't be) and let it go, so the
-  backup must activate it too.  LVs that may be in use on another machine (a lock type, a cluster's
+  backup must activate it too.  Stopped by Ctrl-C, SIGTERM or SIGHUP, `dump`
+  lets such LVs go before it ends; what a killed one left active, the next
+  one lets go (its record: `/run/bko-holt/dump-lvs.*`), or names in a
+  warning where it can't, unless a guest uses it by now.  An LV that was
+  active, with a filesystem that nothing mounts (a running container's) or a
+  LUKS container, array member or ZFS pool that nothing has open here (a
+  running virtual machine's), is
+  named in a warning: no backup of files has it.  LVs that may be in use on another machine (a lock type, a cluster's
   group, one `/etc/pve/storage.cfg` gives as shared) or that aren't plain
   thin, linear or striped ones stay as they are, with a warning; `load`
   refuses a layout with an LV nothing read unless `--accept-empty VG/LV`
@@ -499,6 +522,9 @@ hand, then `--only boot`.
   spaces, as systemd-boot joins them, and when it has more than one
   `initrd` line `initrds` lists them all in order (`initrd` is the last
   one's, as before, often the initramfs after a microcode image).
+  Where rpm gives no package list there is no `packages`, but
+  `packages_error` (why), and the initramfs generator is found by its own
+  program.
 - `boot.initramfs.encrypt_key`, with mkinitcpio only: the key file its
   `encrypt` hook opens the `cryptdevice=` container with by itself, when
   FILES lists it (/crypto_keyfile.bin, or `cryptkey=rootfs:PATH`'s PATH):
@@ -567,6 +593,12 @@ source's volume key.  Where GRUB reads /boot from the container, its
 passphrase's keyslot is PBKDF2.  A kept header with a LUKS2 requirement no
 cryptsetup restores (`opal`, `offline-reencrypt`) is a problem too
 (`kept_header_requirement`).
+
+A volume group whose LVM metadata the dump couldn't read on any of its PVs
+(a PV's content has `metadata_error`) isn't in `storage.lvm`: `dump` warns of
+it, and where a filesystem in it was mounted, `plan` refuses the layout and
+names the PV and the reason.  Dumps made before number-like names (`100`,
+`2024`) were read lack the groups that have one: dump and back up again.
 
 A filesystem the source had mounted where no fstab line mounts anything (a
 mount by hand, a `.mount` unit), on a device load formats, is mounted at
@@ -662,16 +694,20 @@ they fail.
 
 It's redacted unless `--no-redact` (`src/redact.rs`).  Every hostname,
 machine-id, UUID and GUID (ZFS's too), serial number and WWID, label, user
-name (from /home and Ubuntu's USERDATA datasets), key-file path, MAC address,
-MBR disk signature, hostid, repository and password-file path gets a
-pseudonym, the same one in every form it takes: upper and lower case, with
-and without dashes, md's colon form, device-mapper's doubled dashes, GPT's
-mixed-endian bytes inside EFI load options and boot code.  Sizes, offsets,
-feature flags, partition and filesystem types, kernel device names, models,
-pool, VG and LV names and the topology stay, and so do names that identify
-no one (installers' default hostnames, labels such as EFI or swap0); the
-command prints both lists.  Compressed parts of boot code (GRUB's core.img)
-are left as they are.
+name (from /home, /run/media and Ubuntu's USERDATA datasets), key-file path,
+MAC address, e-mail and IP address, MBR disk signature, hostid, repository and
+password-file path, and the server and login name in a network mount, a URL,
+`USER@HOST:/PATH`, a network root or a restic or ssh message
+(`src/redact/shapes.rs`) gets a pseudonym, the same one in every form it
+takes: upper and lower case, with and without dashes, md's colon form,
+device-mapper's doubled dashes, GPT's mixed-endian bytes inside EFI load
+options and boot code.  Sizes, offsets, feature flags, partition and
+filesystem types, kernel device names, models, pool, VG and LV names and the
+topology stay, and so do names that identify no one (installers' default
+hostnames, labels such as EFI or swap0); the command prints both lists.  It
+then searches the finished text, whatever it learned, and names on the
+terminal, not in the file, what still looks like an e-mail or IP address.
+Compressed parts of boot code (GRUB's core.img) are left as they are.
 
 The plan in the report is the redacted layout's own, checked against the
 original's: mapped back through the pseudonyms it must be the same, byte for

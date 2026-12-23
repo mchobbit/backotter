@@ -211,12 +211,18 @@ pub(super) fn thin_lvm_runner() -> FakeRunner {
 /// the dump's sizes and chunk size, with a spare as the source had, and
 /// root-a and root-b in device-id order, by their names; the format stage
 /// formats init and both thin LVs at their /dev/mapper names, with the
-/// dump's UUIDs and labels, and nothing on the pool's own devices.
+/// dump's UUIDs and labels, and nothing on the pool's own devices.  (There
+/// is no `ABRoot` here, so nothing backs init up, and the dump says that.)
 #[test]
 fn thin_lvm() {
     use crate::load::{Parsed, Stage, commands, layout::Layout, target::Mapping};
     let v = run(&thin_lvm_tree(), true, thin_lvm_runner());
-    assert!(arr(&v, &["warnings"]).is_empty(), "{:?}", v.get("warnings"));
+    let w = arr(&v, &["warnings"]);
+    let init = "LVM: active, but mounted nowhere here: vos-root/init (64 KiB, ext4): ";
+    assert!(
+        w.len() == 1 && w[0].as_str().is_some_and(|w| w.starts_with(init)),
+        "{w:?}"
+    );
     let vg = v.at(&["storage", "lvm", "volume_groups", "0"]).unwrap();
     assert_eq!(s(vg, &["name"]), "vos-root");
     assert_eq!(s(vg, &["physical_volumes", "0", "device"]), "vda3");

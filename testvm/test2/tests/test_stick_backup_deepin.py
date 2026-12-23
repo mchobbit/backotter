@@ -198,6 +198,9 @@ esac
         calls, out = self.fork()
         self.assertEqual([c.split()[1] for c in calls], ["mount_installed", "refuse_unmounted"], out)
         self.assertIn("WHAT=[] ROOT=/dev/vda1", out)
+        # Looked in through a read-only loop device: refuse_dirty comes later (audit 2026-12-22).
+        looks = (self.t / "mounts").read_text().splitlines()
+        self.assertEqual([x.split()[4] for x in looks], ["ro,noload,loop"] * 2)
 
     def test_no_system_and_two_stop_as_before(self):
         self.disks(lambda p: put(p, {"f": ""}))
@@ -436,6 +439,10 @@ class Dump(Base):
         self.assertEqual(self.why("a note\nbko-holt dump: deepin: deployment X: its cleanup is pending: restart\nhint\n"),
                          "bko-holt can't back this system up as it is: deepin: deployment X: its cleanup is pending: restart")
         self.assertIn("this deepin isn't the immutable one", self.why("bko-holt dump: this deepin isn't the immutable one\n"))
+
+    def test_a_dump_that_couldnt_be_written_says_why(self):
+        self.assertEqual(self.why("a note\nbko-holt: standard output: No space left on device (os error 28)\n"),
+                         f"the dump couldn't be written to {self.t}/out: No space left on device (os error 28)")
 
     def test_boot_environments_not_where_the_dump_lists_them_say_why(self):
         self.assertEqual(

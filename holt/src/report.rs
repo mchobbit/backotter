@@ -19,7 +19,7 @@ mod sources;
 mod zfs;
 
 use btrfs::btrfs_json;
-pub(crate) use btrfs::{Record, btrfs_allocation, top_level_json};
+pub(crate) use btrfs::{COMPRESSION_UNREAD, Record, btrfs_allocation, some_of, top_level_json};
 pub use btrfs::{btrfs_reachable_path, parse_btrfs_qgroups, parse_btrfs_subvol_line};
 pub use sources::{
     BackupSource, MountHint, backup_sources, not_backed_up, unmatched_fstab, zfs_mounted_twice,
@@ -264,6 +264,11 @@ fn examine(sys: &Sys, b: BlockDev) -> Dev {
     // table is an isohybrid's MBR on top of an ISO).
     if !whole || d.table.is_none() || matches!(d.table, Some(Table::Mbr(_))) {
         d.contents = probe::probe_all(&src);
+    }
+    // Nothing found where a read failed: udev's word, as for a device that
+    // can't be opened.
+    if sys.warn_unread(&d.b.dev_path(), &src) {
+        d.read_ok = d.table.is_some() || !d.contents.is_empty();
     }
     d
 }
@@ -1639,7 +1644,11 @@ pub fn needed_by_system(sys: &Sys, disks: &[String], swap: bool) -> Vec<(String,
         }
     }
     if !zfs.is_empty() {
-        let pools = crate::load::target::imported_pools(sys);
+        let pools = crate::load::target::imported_pools(None, sys).unwrap_or_else(|why| {
+            // No answer isn't "not there": the pool may be on any of them.
+            add(disks.to_vec(), &format!("{} is on ZFS pool {}, and {why}", zfs[0].1, zfs[0].0));
+            Vec::new()
+        });
         for (pool, at) in &zfs {
             for dev in pools
                 .iter()
@@ -2301,6 +2310,14 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
     again
 }
 
+/// The warning of an ESP that fstab's line E mounts and nothing mounted.
+fn no_esp(e: &mounts::FstabEntry) -> String {
+    format!(
+        "fstab mounts a vfat {} ({}), but nothing is mounted there: this dump has no ESP and a backup would have none of its files; mount {} and dump again",
+        e.file, e.spec, e.file
+    )
+}
+
 /// Each filesystem the dump saw that nothing had mounted and no backup
 /// source has (a second system's root, a data partition or array, a
 /// `noauto` /boot left unmounted: audit r2stacks-3,
@@ -2314,19 +2331,23 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
 /// the second the md arrays.
 /// Not a device something sits on (an md member, a PV,
 /// a LUKS container: what is inside it is the one to say), a raw partition
-/// (backed up as its image), an LV (load's own note: rawvol.rs
-/// `unmounted_lv_note`), nor one device of a btrfs mounted by another.  An
-/// fstab vfat /efi or /boot/efi was said already, above; an ESP that
+/// (backed up as its image), nor one device of a btrfs mounted by another,
+/// or of a bcachefs that MOUNTS has.
+/// An fstab vfat /efi or /boot/efi was said already, above; an ESP that
 /// nothing mounts is the rule on Proxmox, `TrueNAS` and a mirror's other
-/// ESPs, and load's boot stage puts the boot loader back into it.
-fn warn_unmounted(
+/// ESPs, and load's boot stage puts the boot loader back into it.  The LVs
+/// among them are given, for a warning of their own
+/// (`crate::qubes::warn_unmounted_lvs`).
+fn warn_unmounted<'a>(
     sys: &Sys,
-    sections: &[&[Value]],
+    sections: &[&'a [Value]],
     sources: &[BackupSource],
     fstab: &[(&mounts::FstabEntry, Option<String>)],
-) {
+    mounts: &[Mount],
+) -> Vec<&'a Value> {
     use crate::load::unbacked::FILLED;
     let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
+    let mut lvs: Vec<&Value> = Vec::new();
     let mut all: Vec<&Value> = Vec::new();
     // The partitions of an md array (the second section): load makes none.
     let mut in_md: Vec<&Value> = Vec::new();
@@ -2371,6 +2392,12 @@ fn warn_unmounted(
         .filter(|x| mounted(x) || source_devs.contains(&name(x).as_str()))
         .filter_map(|x| st(x, &["content", "uuid"]))
         .collect();
+    // (A bcachefs's mount names them all, and is no one device's.)
+    let bcachefs: Vec<String> = mounts
+        .iter()
+        .filter(|m| m.fstype == "bcachefs")
+        .flat_map(|m| multi_device(sys, m, None))
+        .collect();
     for x in all.iter().copied() {
         let Some(ty) = st(x, &["content", "type"]).filter(|t| FILLED.contains(&t.as_str())) else {
             continue;
@@ -2385,8 +2412,8 @@ fn warn_unmounted(
             || source_devs.contains(&n.as_str())
             || x.get("raw_partition").is_some()
             || crate::load::unbacked::is_esp(x)
-            || st(x, &["dm", "target"]).as_deref() == Some("lvm")
             || (ty == "btrfs" && st(x, &["content", "uuid"]).is_some_and(|u| covered.contains(&u)))
+            || bcachefs.contains(&n)
         {
             continue;
         }
@@ -2400,6 +2427,10 @@ fn warn_unmounted(
             .as_ref()
             .is_some_and(|(_, o)| o.contains(&"x-systemd.automount"))
         {
+            continue;
+        }
+        if st(x, &["dm", "target"]).as_deref() == Some("lvm") {
+            lvs.push(x);
             continue;
         }
         if line.as_ref().is_some_and(|(f, _)| {
@@ -2433,6 +2464,7 @@ fn warn_unmounted(
             "{n} holds {ty}{label} that nothing had mounted{how}: no backup of files has what is on it, and {anew}; if it holds data, mount it and dump and back up again, or back it up another way"
         ));
     }
+    lvs
 }
 
 /// Each stack the dump records that bko-holt load can't make, and so
@@ -2443,10 +2475,16 @@ fn warn_unmounted(
 /// files are backed up as usual; it is the restore of the layout that
 /// can't be done.  A firmware RAID container is said through its volumes.
 /// Also a LUKS2 container whose metadata can't be read (load's
-/// `luks_unread`), unless its header is one of KEPT (`storage.luks_headers`),
-/// which load writes back whole.  One that isn't open load doesn't make at
-/// all, and nothing in it is backed up.
-fn warn_unbuildable(sys: &Sys, sections: &[&[Value]], kept: &[Value]) {
+/// `luks_unread`), unless its header is one of KEPT (`storage.luks_headers`)
+/// that can be read from its file, which load writes back whole.  One that
+/// isn't open load doesn't make at all, and nothing in it is backed up.
+/// FSTAB: its lines with the device each resolves to.
+fn warn_unbuildable(
+    sys: &Sys,
+    sections: &[&[Value]],
+    kept: &[Value],
+    fstab: &[(&mounts::FstabEntry, Option<String>)],
+) {
     let st = |v: &Value, path: &[&str]| v.at(path).and_then(Value::as_str).map(str::to_string);
     let mut all: Vec<&Value> = Vec::new();
     for sec in sections {
@@ -2464,6 +2502,30 @@ fn warn_unbuildable(sys: &Sys, sections: &[&[Value]], kept: &[Value]) {
         .iter()
         .filter_map(|x| st(x, &["md", "metadata_version"]))
         .collect();
+    // What is on a whole disk under an MBR table that nothing uses is a
+    // leftover, which load doesn't make (`leftover_under_table`).  A bcache
+    // device in use isn't one, whatever load takes it for.
+    let unused = |x: &Value| {
+        ["holders", "mounted_at"].iter().all(|k| {
+            x.get(k)
+                .and_then(Value::as_array)
+                .is_none_or(|a| a.is_empty())
+        }) && !fstab
+            .iter()
+            .any(|(_, to)| to.is_some() && to.as_deref() == x.get_str("name"))
+    };
+    let leftover = |x: &Value| {
+        x.get("partitions")
+            .and_then(Value::as_array)
+            .is_some_and(|p| !p.is_empty())
+            && matches!(
+                st(x, &["partition_table", "type"]).as_deref(),
+                Some("dos" | "mbr")
+            )
+            && unused(x)
+    };
+    // A raw volume's bytes come back as they are, whatever they hold.
+    let raw = |x: &Value| x.get("raw_volume").is_some_and(|r| !r.is_null());
     for x in all.iter().copied() {
         let n = st(x, &["name"]).unwrap_or_default();
         if let Some(meta) =
@@ -2477,64 +2539,143 @@ fn warn_unbuildable(sys: &Sys, sections: &[&[Value]], kept: &[Value]) {
             {
                 continue;
             }
-            sys.warn(format!(
-                "{n} is firmware RAID (md metadata {meta}: Intel Matrix Storage/IMSM or DDF, which the machine's firmware sets up), not a native md array: bko-holt load can't make it, and refuses to restore this layout; the files on it are backed up as usual"
-            ));
+            sys.warn_refused(
+                format!(
+                    "{n} is firmware RAID (md metadata {meta}: Intel Matrix Storage/IMSM or DDF, which the machine's firmware sets up), not a native md array: bko-holt load can't make it, and refuses to restore this layout; the files on it are backed up as usual"
+                ),
+                None,
+            );
         }
         match st(x, &["content", "type"]).as_deref() {
-            Some("bcache") => sys.warn(format!(
-                "{n} is a bcache {} device (the block-layer cache, not bcachefs): bko-holt load can't make bcache, and refuses to restore this layout; the files on it are backed up as usual",
-                st(x, &["content", "role"]).unwrap_or_else(|| "member".into())
-            )),
+            Some("bcache" | "xfs") if leftover(x) || raw(x) => {}
+            Some("bcache") => sys.warn_refused(
+                format!(
+                    "{n} is a bcache {} device (the block-layer cache, not bcachefs): bko-holt load can't make bcache, and refuses to restore this layout; the files on it are backed up as usual",
+                    st(x, &["content", "role"]).unwrap_or_else(|| "member".into())
+                ),
+                None,
+            ),
             Some("xfs") => {
                 let rt = x
                     .at(&["content", "realtime_blocks"])
                     .and_then(Value::as_u64)
                     .unwrap_or(0);
                 if rt > 0 {
-                    sys.warn(format!(
-                        "{n} holds an XFS with a realtime section ({rt} blocks, on a realtime device of its own): bko-holt load can't make an XFS realtime section, and refuses to restore this filesystem; its files are backed up as usual"
-                    ));
+                    sys.warn_refused(
+                        format!(
+                            "{n} holds an XFS with a realtime section ({rt} blocks, on a realtime device of its own): bko-holt load can't make an XFS realtime section, and refuses to restore this filesystem; its files are backed up as usual"
+                        ),
+                        None,
+                    );
                 }
             }
             Some("crypto_LUKS") => {
                 let Some(e) = st(x, &["content", "json_error"]) else {
                     continue;
                 };
-                if kept
+                // (Read as load reads it: `luksunread::completed`.)
+                let copy = kept
                     .iter()
-                    .any(|h| h.str_at(&["device"]) == Some(n.as_str()))
-                {
+                    .find(|h| h.str_at(&["device"]) == Some(n.as_str()));
+                if copy.is_some_and(|h| {
+                    h.get_str("written_to").is_none_or(|p| {
+                        let p = sys.p(p).to_string_lossy().into_owned();
+                        let uuid = st(x, &["content", "uuid"]);
+                        crate::luksheader::read_kept(&p, uuid.as_deref()).is_ok()
+                    })
+                }) {
                     continue;
                 }
                 let node = st(x, &["path"]).unwrap_or_else(|| format!("/dev/{n}"));
                 let hands_off = crate::lukscopy::hands_off(sys, &node);
-                let n = crate::load::unrecognised::called(x, &n);
+                let dev = n;
+                let n = crate::load::unrecognised::called(x, &dev);
                 let open = x
                     .get("holders")
                     .and_then(Value::as_array)
                     .is_some_and(|a| !a.is_empty());
-                // (What is to be done, as warn_bad_copies says it.)
-                sys.warn(if open {
-                    let then = hands_off.map_or_else(
+                if open {
+                    // Load takes the option only where it can tell these.
+                    let mut storage = Obj::new();
+                    for (k, sec) in ["disks", "md_arrays", "dm_devices"].iter().zip(sections) {
+                        storage.put(k, sec.to_vec());
+                    }
+                    let v = Obj::new().set("storage", storage).build();
+                    let accept = crate::load::luksunread::geometry(&v, &dev)
+                        .is_ok()
+                        .then_some("--accept-luks-defaults");
+                    // (What is to be done, as warn_bad_copies says it.)
+                    let keep = |why: &String| {
+                        format!("{why}: keep the container open and don't reboot, and copy its data to another disk before any cryptsetup command on it")
+                    };
+                    if copy.is_some() {
+                        let then = hands_off.as_ref().map_or_else(
+                            || "put a good backup of that header back (cryptsetup luksHeaderRestore) or make the container anew, then dump and back up again".to_string(),
+                            |(why, _)| keep(why),
+                        );
+                        sys.warn_refused(format!(
+                            "{n}: its LUKS2 header's metadata can't be read ({e}), nor can that of the header file the dump kept, so a restore can't write it back: bko-holt load refuses this layout; {then}; load's --accept-luks-defaults {n} can make it with cryptsetup's defaults only where its data offset and sector size can be worked out from the opened container's; the files mounted from it are backed up as usual"
+                        ), accept);
+                        continue;
+                    }
+                    let then = hands_off.as_ref().map_or_else(
                         || format!("check that header (cryptsetup luksDump), then dump (with --keep-luks-header {n} its own header is written back) and back up again"),
-                        |(why, _)| format!("{why}: keep the container open and don't reboot, and copy its data to another disk before any cryptsetup command on it"),
+                        |(why, _)| keep(why),
                     );
-                    format!(
+                    sys.warn_refused(format!(
                         "{n}: its LUKS2 header's metadata can't be read ({e}), so what the container was made with (its cipher, key size, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards)) isn't in the dump: bko-holt load refuses this layout; {then}; load's --accept-luks-defaults {n} can make it with cryptsetup's defaults only where its data offset and sector size can be worked out from the opened container's; the files mounted from it are backed up as usual"
-                    )
+                    ), accept);
                 } else {
                     let then = match hands_off {
                         None => "check that header (cryptsetup luksDump)".to_string(),
                         Some((why, false)) => why,
                         Some((why, true)) => format!("{why}, so it doesn't open without a backup of its header: copy what can still be read of it (the start of {node}) before anything is tried on it"),
                     };
-                    format!(
+                    sys.warn(format!(
                         "{n}: its LUKS2 header's metadata can't be read ({e}), and the container isn't open: nothing in it is backed up; {then}"
-                    )
-                });
+                    ));
+                }
             }
             _ => {}
+        }
+    }
+}
+
+/// Each PV whose LVM metadata can't be read, where no other PV gave its
+/// volume group (LVM, `storage.lvm`): the group is missing from the dump, so
+/// load can't make it, and refuses the layout once something in it was
+/// mounted.  One that nothing here has open (a guest's, in an LV) loses what
+/// is on it, as a closed LUKS container does.
+fn warn_unread_vgs(sys: &Sys, sections: &[&[Value]], lvm: &Value) {
+    let devs = sections.iter().copied().flatten().flat_map(|x| {
+        std::iter::once(x).chain(
+            x.get("partitions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten(),
+        )
+    });
+    let vgs = lvm
+        .get("volume_groups")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    for (d, why) in probe::lvm::unread_pvs(devs, vgs) {
+        let n = crate::load::unrecognised::called(d, d.str_at(&["name"]).unwrap_or_default());
+        let open = d
+            .get("holders")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        if open {
+            sys.warn_refused(
+                format!(
+                    "{n}: its LVM metadata can't be read ({why}), so the volume group on it isn't in the dump: bko-holt load can't make that group, and refuses this layout if a filesystem in it was in use; check it (vgs, pvck), then dump and back up again; the files mounted from it are backed up as usual"
+                ),
+                None,
+            );
+        } else {
+            sys.warn(format!(
+                "{n}: its LVM metadata can't be read ({why}), and nothing on it is open here: nothing on it is backed up, and a restore doesn't bring it back; check it (vgs, pvck)"
+            ));
         }
     }
 }
@@ -2980,12 +3121,18 @@ pub fn build_only(sys: &Sys, os: Option<&OsRelease>, generated: &str, only: &[St
         &[],
         &crate::luksheader::Options::default(),
     )
+    .unwrap_or(Value::Null)
 }
 
 /// `build_only`, keeping the LUKS2 headers LUKS asks for (dump's
 /// --keep-luks-header and --luks-header-dir: `crate::luksheader`), and
 /// leaving out the ZFS volumes in `exclude` (--exclude-disk's, as
 /// `choose_disks` gives them) that `only` would keep with their pool.
+///
+/// # Errors
+///
+/// A stop signal ended it while inactive LVs were active for it: they are
+/// let go, and this says so (`crate::qubes::Activated`).
 pub fn build_with(
     sys: &Sys,
     os: Option<&OsRelease>,
@@ -2993,9 +3140,9 @@ pub fn build_with(
     only: &[String],
     exclude: &[String],
     luks: &crate::luksheader::Options,
-) -> Value {
+) -> Result<Value, String> {
     if !sys.privileged {
-        sys.warn("not running as root: partition tables, superblocks and LVM/ZFS labels were not read; device contents come from udev's database");
+        sys.warn_refused("not running as root: partition tables, superblocks and LVM/ZFS labels were not read; device contents come from udev's database", None);
     }
     // Puppy (crate::puppy): its os-release is made from DISTRO_SPECS
     // whatever the caller read (the merged root's is bdrv's ID=debian).
@@ -3007,9 +3154,11 @@ pub fn build_with(
     // read-only while the dump reads them (crate::qubes).
     let dom0 = os.and_then(|o| o.get("ID")) == Some(crate::qubes::OS_ID);
     let qubes = crate::qubes::read(sys, os.and_then(|o| o.get("ID")));
-    let activated = crate::qubes::activate_inactive(sys, only, qubes.as_ref(), dom0);
+    let mut activated = crate::qubes::activate_inactive(sys, only, qubes.as_ref(), dom0);
+    activated.go_on()?;
     let devs = devices(sys, only, exclude);
     let mountinfo = without_tree_esps(sys, trigger_automounts(sys, &devs));
+    activated.go_on()?;
     let ctx = Ctx {
         devs: &devs,
         mounts: &mountinfo,
@@ -3022,6 +3171,7 @@ pub fn build_with(
      -> Vec<Value> {
         devs.iter()
             .filter(|d| kinds.contains(&d.b.kind))
+            .take_while(|_| sys.stopped().is_none())
             .map(|d| {
                 let src = if d.read_ok {
                     sys.open_dev(&d.b.dev_path())
@@ -3043,12 +3193,13 @@ pub fn build_with(
         let others = dm.clone();
         verity_roles(&mut dm, &[&disks, &md, &others]);
     }
+    activated.go_on()?;
     // Thin usage, Qubes's volumes and the raw volumes (crate::qubes).
     let mut lvm = lvm_json(&ctx);
     crate::qubes::thin_usage(sys, &mut lvm, &dm);
     let in_use = crate::qubes::stacked_in_use(sys, &dm, &md);
     let mut raw_sources =
-        crate::qubes::raw_volumes(&mut dm, &lvm, qubes.as_ref(), &activated.lvs, &in_use);
+        crate::qubes::raw_volumes(&mut dm, &lvm, qubes.as_ref(), &activated.names(), &in_use);
     let inactive = crate::qubes::inactive_lvs(&lvm, &dm, qubes.as_ref(), dom0);
     crate::qubes::warn_inactive(sys, &inactive, &activated);
     // ZimaOS (crate::zimaos): its refusals, all made before its raw
@@ -3069,6 +3220,7 @@ pub fn build_with(
         Some(("backing_file", Value::from(d.b.loop_backing_file.clone())))
     });
     let other = section(&[Kind::Zram, Kind::Rom, Kind::Floppy], &|_| None);
+    activated.go_on()?;
 
     let mount_dev = |m: &Mount| {
         ctx.by_devno(&m.devno)
@@ -3099,10 +3251,20 @@ pub fn build_with(
         .filter(|m| !of_raw(m))
         .collect();
     for m in layout_mounts.iter().filter(|m| m.fstype == "erofs") {
-        sys.warn(format!(
+        let text = format!(
             "{} is an erofs ({}) that isn't a view of an image file the backup has, nor dm-verity: bko-holt load can't make an erofs; back up its files another way",
             m.target, m.source
-        ));
+        );
+        // Load refuses one on a device of the layout; an image's is no part
+        // of it.
+        if ctx
+            .by_devno(&m.devno)
+            .is_some_and(|d| !d.b.name.starts_with("loop"))
+        {
+            sys.warn_refused(text, None);
+        } else {
+            sys.warn(text);
+        }
     }
     if mountinfo.iter().any(mounts::is_pmxcfs) {
         sys.warn("/etc/pve is Proxmox VE's pmxcfs (FUSE), not a file system to back up: its data is /var/lib/pve-cluster/config.db, a file on /, and comes back with /");
@@ -3156,10 +3318,7 @@ pub fn build_with(
             && (matches!(e.file.as_str(), "/efi" | "/boot/efi") || (gentoo && e.file == "/boot"))
             && !mountinfo.iter().any(|m| m.target == e.file)
         {
-            sys.warn(format!(
-                "fstab mounts a vfat {} ({}), but nothing is mounted there: this dump has no ESP and a backup would have none of its files; mount {} and dump again",
-                e.file, e.spec, e.file
-            ));
+            sys.warn(no_esp(e));
         }
     }
     // deepin (crate::deepin) is laid out by ostree but isn't booted or
@@ -3180,10 +3339,14 @@ pub fn build_with(
     // ZFS boot environments the running system doesn't mount
     // (crate::zfs_be: ZFSBootMenu's, TrueNAS's): each joins backup_sources
     // with the read-only mount a backup makes for it.  On Linux only.
+    activated.go_on()?;
     let zfs = zfs_json(sys, &ctx);
     let zfs_tools = zfs.get("tools").cloned().unwrap_or(Value::Null);
     let (bes, be_sources, be_warnings) =
         crate::zfs_be::dump_sources(crate::other::Family::current(), &zfs_tools);
+    for w in crate::zfs_be::bootfs_refusals(&bes) {
+        sys.warn_refused(w, None);
+    }
     for w in be_warnings {
         sys.warn(w);
     }
@@ -3418,6 +3581,9 @@ pub fn build_with(
         )
     };
     if let Some(k) = sysupdate.as_ref().and_then(|d| d.kdelinux.as_ref()) {
+        for w in &k.load_refuses {
+            sys.warn_refused(w.clone(), None);
+        }
         for w in &k.warnings {
             sys.warn(w.clone());
         }
@@ -3462,6 +3628,7 @@ pub fn build_with(
         .into_iter()
         .chain(gnomeos.iter().flat_map(|g| g.luks.clone()))
         .collect();
+    activated.go_on()?;
     let luks_headers = crate::luksheader::capture(sys, &[&disks, &md, &dm], &want_luks, luks);
     if deepin.is_some() {
         let kept: Vec<String> = luks_headers
@@ -3516,11 +3683,29 @@ pub fn build_with(
                 Some(f) if !f.iter().any(|e| e.file == "/") => "/etc/fstab has no `/`",
                 Some(_) => "no running mount matched fstab's `/`",
             };
-            sys.warn(format!("ostree: {why}, so backup_sources has no `/`, storage.physical_root is null and boot.ostree read {}", crate::ostree::SYSROOT));
+            let text = format!(
+                "ostree: {why}, so backup_sources has no `/`, storage.physical_root is null and boot.ostree read {}",
+                crate::ostree::SYSROOT
+            );
+            // load/ostree.rs refuses one whose fstab has no `/`.
+            if fstab_entries.iter().flatten().any(|e| e.file == "/") {
+                sys.warn(text);
+            } else {
+                sys.warn_refused(format!("{text}: bko-holt load refuses this layout"), None);
+            }
         }
     }
-    warn_unmounted(sys, &[&disks, &md, &dm], &sources, &fstab_resolved);
-    warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers);
+    let mut lvs = warn_unmounted(
+        sys,
+        &[&disks, &md, &dm],
+        &sources,
+        &fstab_resolved,
+        &mountinfo,
+    );
+    lvs.extend(crate::qubes::unopened(&dm, &md, &lvm, &zfs, &activated.taken()));
+    crate::qubes::warn_unmounted_lvs(sys, &lvm, &dm, &lvs, only, qubes.as_ref(), dom0);
+    warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers, &fstab_resolved);
+    warn_unread_vgs(sys, &[&disks, &md, &dm], &lvm);
     let crypttab: Value = match sys.read("/etc/crypttab") {
         Some(t) => Value::Arr(
             mounts::parse_crypttab(&t)
@@ -3613,8 +3798,26 @@ pub fn build_with(
         .or_else(|| sys.read("/etc/mdadm.conf"))
         .map(|t| mounts::parse_mdadm_conf(&t));
 
-    let (package_db, packages) = crate::boot::package_database(sys);
-    crate::boot::warn_empty_package_list(sys, package_db, &packages);
+    activated.go_on()?;
+    // Where the list couldn't be read, what stands in for it, and why.
+    // These image systems have no package database `package_database`
+    // knows, and load remakes no initramfs there: a directory rpm left when
+    // it was used as a tool is none, and no word of it.
+    let image = snapcore.is_some()
+        || puppy.is_some()
+        || zimaos.is_some()
+        || easyos.is_some()
+        || sysupdate
+            .as_ref()
+            .is_some_and(|d| d.kdelinux.is_some() || d.gnomeos.is_some());
+    let (package_db, packages, packages_error) = match crate::boot::package_database(sys) {
+        (db, Ok(p)) => {
+            crate::boot::warn_empty_package_list(sys, db, &p);
+            (db, p, None)
+        }
+        (_, Err(_)) if image => (None, Vec::new(), None),
+        (db, Err(u)) => (db, u.found, Some(u.why)),
+    };
     let partuuid_to_dev = |u: &str| ctx.resolve(sys, &format!("PARTUUID={u}"));
     let efi_boot = crate::efi::boot_json(sys, &partuuid_to_dev);
     let esps = order_esps(mounted_esps(&ctx), &fstab_resolved);
@@ -3646,6 +3849,7 @@ pub fn build_with(
         .chain(steamos.iter().flat_map(|s| s.btrfs_profiles.iter()))
         .cloned()
         .collect();
+    activated.go_on()?;
     let btrfs = btrfs_json(
         sys,
         &ctx,
@@ -3654,6 +3858,15 @@ pub fn build_with(
             .as_ref()
             .map_or(&[], |s| s.btrfs_top_levels.as_slice()),
     );
+    if let Some(st) = &steamos {
+        let unread = |fs: &Value| {
+            fs.at(&["top_level", "readonly"]) == Some(&Value::Null)
+                && crate::load::steamos::is_rootfs_of(&st.json, fs)
+        };
+        if btrfs.as_array().into_iter().flatten().any(unread) {
+            sys.warn_refused("SteamOS: whether its rootfs is read-only couldn't be read: bko-holt load refuses this dump; dump again", None);
+        }
+    }
     // transactional-update (crate::transactional): from fstab's / and the
     // btrfs it's on.
     let transactional = crate::transactional::read(sys, &fstab, &btrfs);
@@ -3757,9 +3970,11 @@ pub fn build_with(
         .unwrap_or(Value::Null);
         unmounted.push((e.dev.clone(), Some(e.path.clone()), inv));
     }
+    activated.go_on()?;
     let boot = crate::boot::boot_json(
         sys,
         &packages,
+        packages_error.as_deref(),
         &esps,
         efi_boot,
         mbr_codes,
@@ -3830,14 +4045,98 @@ pub fn build_with(
         .set("boot", boot)
         .set("keyboard", keyboard)
         .set("time", time);
-    drop(activated); // deactivated before the warnings are taken
+    activated.let_go()?; // before the warnings are taken
     let mut out = out.build();
     warn_over_gpt(sys, &ctx, &out);
-    for w in crate::load::unrecognised::dump_warnings(&out) {
+    // Gentoo's grub-install would go to the wrong place without the ESP: load
+    // refuses it (commands.rs `boot_stage`, GF1; not its grub2 arm), so that
+    // warning is a refusal's.  An ESP copy under TREE_ESP_DIR is none.
+    let esps = || {
+        out.at(&["boot", "esps"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|e| Some((e, e.get("mounted_at").and_then(Value::as_str)?)))
+    };
+    let no_grub_esp = out.str_at(&["boot", "loader", "name"]) == Some("grub")
+        && out.str_at(&["boot", "grub", "dir"]) != Some("/boot/grub2")
+        && !esps().any(|(_, m)| !crate::load::espdir::is_tree_esp_path(m));
+    // So too installkernel's bls and uki layouts, when no kernel of theirs
+    // was found on any ESP, whatever fstab says (load/gentoo_bls.rs).
+    let uki = |f: &Value| {
+        f.get("path").and_then(Value::as_str).is_some_and(|p| {
+            p.to_ascii_lowercase()
+                .strip_prefix("efi/linux/")
+                .is_some_and(|n| n.ends_with(".efi") && !n.contains('/'))
+        })
+    };
+    let no_kernels = out
+        .str_at(&["boot", "initramfs", "installkernel", "layout"])
+        .filter(|l| match *l {
+            "bls" => out
+                .at(&["boot", "gentoo", "bls"])
+                .is_none_or(Value::is_null),
+            "uki" => !esps()
+                .filter_map(|(e, _)| e.at(&["contents", "files"]).and_then(Value::as_array))
+                .flatten()
+                .any(uki),
+            _ => false,
+        });
+    if uefi
+        && os.and_then(|o| o.get("ID")) == Some("gentoo")
+        && (no_grub_esp || no_kernels.is_some())
+    {
+        // (An automount whose mount failed is no mount.)
+        let mounted = |e: &mounts::FstabEntry| {
+            mountinfo
+                .iter()
+                .any(|m| m.target == e.file && m.fstype != "autofs")
+        };
+        let mut lines = fstab_entries.iter().flatten().filter(|e| {
+            e.vfstype == "vfat" && matches!(e.file.as_str(), "/efi" | "/boot/efi" | "/boot")
+        });
+        if let Some(e) = lines.clone().find(|e| !mounted(e)) {
+            sys.warn_refused(no_esp(e), None);
+        } else if let Some(l) = no_kernels {
+            sys.warn_refused(
+                format!(
+                    "Gentoo: installkernel's layout={l} keeps the kernels on the ESP, but this dump found none there: bko-holt load refuses this layout; mount the ESP if it isn't mounted, then dump and back up again"
+                ),
+                None,
+            );
+        } else if let Some(e) = lines.next() {
+            sys.warn_refused(
+                format!(
+                    "fstab's vfat {} ({}) is mounted, but its partition isn't of the ESP type, so this dump has no ESP: bko-holt load refuses this layout; give that partition the EFI System type, then dump and back up again",
+                    e.file, e.spec
+                ),
+                None,
+            );
+        }
+    }
+    for w in crate::load::unrecognised::dump_notes(&out) {
         sys.warn(w);
     }
+    crate::load::bootarea::warn(sys, &out);
+    for w in crate::load::layout::default_unread_warnings(&out) {
+        sys.warn_refused(w, None);
+    }
+    for w in crate::load::unrecognised::dump_warnings(&out)
+        .into_iter()
+        .chain(crate::load::unbacked::dump_warning(&out))
+    {
+        sys.warn_refused(w.0, w.1);
+    }
+    // A size load refuses the layout for (a virtual device past 64 PiB, a
+    // misread): the layout is written all the same.
+    if let Some(w) = crate::load::layout::impossible_numbers(&out) {
+        sys.warn_refused(format!("{w}; bko-holt load refuses this layout"), None);
+    }
     out.put("warnings", sys.warnings());
-    out
+    if let Some(r) = sys.restore_refused() {
+        out.put("restore_refused", r);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -5466,10 +5765,105 @@ mod tests {
         let kept = crate::json::parse(r#"{"device":"sda1","file":"f"}"#).unwrap();
         let t = crate::testutil::Tree::new("luks2-kept");
         let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
-        warn_unbuildable(&s, &[std::slice::from_ref(&dev)], &[kept]);
+        warn_unbuildable(&s, &[std::slice::from_ref(&dev)], &[kept], &[]);
         assert_eq!(s.warnings(), Vec::<String>::new());
-        warn_unbuildable(&s, &[&[dev]], &[]);
+        warn_unbuildable(&s, &[&[dev]], &[], &[]);
         assert_eq!(s.warnings().len(), 1);
+    }
+
+    /// What `warn_unbuildable` marks as refused by load, with the option
+    /// that answers it only where load takes it.
+    #[test]
+    fn unbuildable_marks() {
+        let fstab = mounts::parse_fstab("/dev/sdz /rt xfs noauto 0 0\n");
+        let named = [(&fstab[0], Some("sdz".to_string()))];
+        const UUID: &str = "11111111-2222-3333-4444-555555555555";
+        // The files of kept headers: one that can be read, one that can't.
+        let t = crate::testutil::Tree::new("unbuildable-marks");
+        let good = crate::luksheader::sample::backup(
+            UUID,
+            &crate::luksheader::sample::json(16 << 20, 16 << 20),
+            false,
+        );
+        t.file("/run/k/good", &good)
+            .file("/run/k/bad", &good[..4096]);
+        let marks_kept = |disk: &str, dm: &str, file: Option<&str>| {
+            let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            let kept: Vec<Value> = file
+                .map(|f| {
+                    let h =
+                        format!(r#"{{"device":"sda1","file":"{f}","written_to":"/run/k/{f}"}}"#);
+                    crate::json::parse(&h).unwrap()
+                })
+                .into_iter()
+                .collect();
+            let [disk, dm] = [disk, dm].map(|x| crate::json::parse(x).unwrap());
+            let sec = |v: &Value| v.as_array().unwrap().to_vec();
+            warn_unbuildable(&s, &[&sec(&disk), &[], &sec(&dm)], &kept, &named);
+            s.restore_refused()
+                .unwrap_or_default()
+                .iter()
+                .map(|r| r.get_str("accept").map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        let marks = |disk: &str, dm: &str| marks_kept(disk, dm, None);
+        // An unread LUKS2 header: the opened container's size tells where
+        // its data begins, or it doesn't.
+        let luks = r#"[{"name":"sda","partitions":[{"name":"sda1","size_bytes":1073741824,"holders":["dm-0"],
+            "content":{"type":"crypto_LUKS","version":"2","uuid":"11111111-2222-3333-4444-555555555555","json_error":"x"}}]}]"#;
+        let dm = |size: u64| {
+            format!(
+                r#"[{{"name":"dm-0","size_bytes":{size},"logical_sector_size":512,"slaves":["sda1"],
+                "dm":{{"target":"crypt","crypt_type":"LUKS2","luks_uuid":"{UUID}"}}}}]"#
+            )
+        };
+        assert_eq!(
+            marks(luks, &dm((1 << 30) - (16 << 20))),
+            [Some("--accept-luks-defaults".to_string())]
+        );
+        assert_eq!(marks(luks, &dm(1 << 30)), [None]);
+        // Its header kept: refused all the same when the file can't be read.
+        let open = dm((1 << 30) - (16 << 20));
+        assert_eq!(marks_kept(luks, &open, Some("good")), []);
+        assert_eq!(
+            marks_kept(luks, &open, Some("bad")),
+            [Some("--accept-luks-defaults".to_string())]
+        );
+        // bcache and an XFS with a realtime section, but not as a leftover
+        // under an MBR table, which load doesn't make.
+        for content in [
+            r#"{"type":"bcache"}"#,
+            r#"{"type":"xfs","realtime_blocks":5}"#,
+        ] {
+            let disk = |table: &str, holders: &str| {
+                format!(
+                    r#"[{{"name":"sda","holders":{holders},"partition_table":{{"type":"{table}"}},
+                    "content":{content},"partitions":[{{"name":"sda1"}}]}}]"#
+                )
+            };
+            assert_eq!(marks(&disk("dos", "[]"), "[]"), [], "{content}");
+            assert_eq!(
+                marks(&disk("dos", r#"["bcache0"]"#), "[]"),
+                [None],
+                "{content}"
+            );
+            let part = format!(
+                r#"[{{"name":"sda","partitions":[{{"name":"sda1","content":{content}}}]}}]"#
+            );
+            assert_eq!(marks(&part, "[]"), [None], "{content}");
+            // fstab names the whole disk, so load doesn't take it for a
+            // leftover.
+            let by_fstab = disk("dos", "[]").replacen("\"sda\"", "\"sdz\"", 1);
+            assert_eq!(marks(&by_fstab, "[]"), [None], "{content}");
+            // An LV, and one that is a raw volume.
+            let lv = |raw: &str| format!(r#"[{{"name":"dm-3","content":{content}{raw}}}]"#);
+            assert_eq!(marks("[]", &lv("")), [None], "{content}");
+            assert_eq!(
+                marks("[]", &lv(r#","raw_volume":{"why":"x"}"#)),
+                [],
+                "{content}"
+            );
+        }
     }
 
     /// fstab's UUID= and LABEL= of a filesystem no probe knows (`ReiserFS`
@@ -5774,6 +6168,31 @@ mod tests {
         assert!(e.starts_with("--only-disk leaves out sdb, which the system being dumped needs"), "{e}");
     }
 
+    /// The LVs of a mounted bcachefs, which only its mount names, aren't
+    /// among those that nothing has mounted; another's is.
+    #[test]
+    fn a_mounted_bcachefs_covers_its_lvs() {
+        let t = crate::testutil::Tree::new("bcachefs-lvs");
+        let dm: Vec<Value> = (0..3)
+            .map(|n| {
+                t.file(&format!("/dev/dm-{n}"), "")
+                    .symlink(&format!("/dev/mapper/vg-{n}"), &format!("../dm-{n}"));
+                let d = format!(r#"{{"name": "dm-{n}", "content": {{"type": "bcachefs"}}, "dm": {{"target": "lvm"}}}}"#);
+                crate::json::parse(&d).unwrap()
+            })
+            .collect();
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let unmounted = |mountinfo: &str| -> Vec<&str> {
+            let mounts = mounts::parse_mountinfo(mountinfo);
+            let lvs = warn_unmounted(&s, &[&[], &[], &dm], &[], &[], &mounts);
+            lvs.iter().filter_map(|d| d.get_str("name")).collect()
+        };
+        assert_eq!(unmounted(""), ["dm-0", "dm-1", "dm-2"]);
+        let both = "27 26 0:31 / /srv rw - bcachefs /dev/mapper/vg-0:/dev/mapper/vg-1 rw\n";
+        assert_eq!(unmounted(both), ["dm-2"]);
+        assert!(s.warnings().is_empty(), "{:?}", s.warnings());
+    }
+
     /// Ubuntu's ZFS + encryption install, dumped --only-disk nvme0n1 (the
     /// Thinkpad, 26.10): its rpool's vdev is nvme0n1p1 here, and the zvol
     /// rpool/keystore (zd0, LUKS holding the pool's key) is a whole disk of
@@ -5843,7 +6262,7 @@ mod tests {
         let excluded = |only: &[&str], exclude: &[&str]| -> Vec<String> {
             let v = |a: &[&str]| a.iter().map(ToString::to_string).collect::<Vec<_>>();
             let (keep, exclude) = choose_disks(&s, &v(only), &v(exclude)).unwrap();
-            let r = build_with(&s, None, "2026-12-05T00:00:00Z", &keep, &exclude, &crate::luksheader::Options::default());
+            let r = build_with(&s, None, "2026-12-05T00:00:00Z", &keep, &exclude, &crate::luksheader::Options::default()).unwrap();
             r.at(&["storage", "disks"])
                 .and_then(Value::as_array)
                 .into_iter()
@@ -5960,6 +6379,38 @@ mod tests {
                 "/run/nfs-keys"
             ]
         );
+    }
+
+    /// A partition whose start can't be read: the dump warns, and has
+    /// udev's word for what is on it, as for a device it can't open.  One
+    /// with a bad sector elsewhere keeps what was read.
+    #[test]
+    fn a_read_error_is_warned_of_and_udev_asked() {
+        let look = |bad: Option<u64>| {
+            let t = crate::testutil::Tree::new("examine");
+            let xfs = probe::xfs::sample::image("old");
+            t.disk("vdb", "253:16", &xfs, 512)
+                .file("/run/udev/data/b253:16", "E:ID_FS_TYPE=ext4\n");
+            let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            if let Some(at) = bad {
+                crate::bytes::fail_read(&s.p("/dev/vdb"), at);
+            }
+            let d = examine(&s, blockdev::scan(&s).remove(0));
+            let c = content_json(&d);
+            assert_eq!(c.get_str("type"), d.fs_type().as_deref());
+            let of = |k: &str| c.get_str(k).map(str::to_string);
+            (of("type").unwrap(), of("source"), s.warnings())
+        };
+        assert_eq!(look(None), ("xfs".into(), None, vec![]));
+        let (kind, source, warnings) = look(Some(40_000));
+        assert_eq!((kind.as_str(), source), ("xfs", None));
+        assert!(
+            warnings.len() == 1 && warnings[0].starts_with("/dev/vdb: can't be read at byte "),
+            "{warnings:?}"
+        );
+        let (kind, source, warnings) = look(Some(0));
+        assert_eq!((kind.as_str(), source.as_deref()), ("ext4", Some("udev")));
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
     }
 
     #[test]

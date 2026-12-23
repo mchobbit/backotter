@@ -807,6 +807,7 @@ and stays as it is.
 
 - `candidates` lists this machine's whole disks that aren't targets, each
   with why it's refused, if it is (`boot_disk`, `running_root`, `in_use`,
+  `use_unknown`,
   `read_only`, `too_small`, `sector_size`).  The mapping screen is built from
   `disks` and `candidates`, and needs nothing else.  `too_small` is the one a
   flag can answer: `--fit-largest PCT` fits the layout to a disk a little

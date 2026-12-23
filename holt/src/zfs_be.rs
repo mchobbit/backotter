@@ -570,6 +570,20 @@ pub(crate) fn bootfs_not_booted(bes: &[BootEnv]) -> Vec<(String, String)> {
     out
 }
 
+/// `backup_sources`' warnings that say load refuses the dump: one for each
+/// of `bootfs_not_booted`.
+pub(crate) fn bootfs_refusals(bes: &[BootEnv]) -> Vec<String> {
+    bootfs_not_booted(bes)
+        .into_iter()
+        .map(|(bootfs, booted)| {
+            let pool = bootfs.split('/').next().unwrap_or("");
+            format!(
+                "ZFS pool {pool}: its bootfs is {bootfs}, but the booted boot environment is {booted}: a backup has no source for {bootfs}, and bko-holt load refuses this dump; boot {bootfs} (or `zpool set bootfs={booted} {pool}`) and dump again"
+            )
+        })
+        .collect()
+}
+
 /// The dump's side, on the system FAM (None: Linux): every BE, the backup
 /// sources of the inactive ones and the warnings.  Nothing elsewhere:
 /// FreeBSD's bectl BEs come back empty, and illumos' have a function of
@@ -703,13 +717,7 @@ pub(crate) fn shadowed(be: &BootEnv) -> Vec<(String, String)> {
 /// bootfs that isn't the booted BE.  No two places nest (`build`).
 pub(crate) fn backup_sources(bes: &[BootEnv]) -> (Vec<BackupSource>, Vec<String>) {
     let mut out = Vec::new();
-    let mut warnings = Vec::new();
-    for (bootfs, booted) in bootfs_not_booted(bes) {
-        let pool = bootfs.split('/').next().unwrap_or("");
-        warnings.push(format!(
-            "ZFS pool {pool}: its bootfs is {bootfs}, but the booted boot environment is {booted}: a backup has no source for {bootfs}, and bko-holt load refuses this dump; boot {bootfs} (or `zpool set bootfs={booted} {pool}`) and dump again"
-        ));
-    }
+    let mut warnings = bootfs_refusals(bes);
     for be in bes.iter().filter(|b| b.inactive()) {
         if be.locked {
             warnings.push(format!(

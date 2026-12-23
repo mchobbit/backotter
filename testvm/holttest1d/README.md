@@ -1605,9 +1605,9 @@ Settings for the fsmeta/judge comparisons of one bko-holt against another
 (BASE and FIX, each by `HT_HOLT_BIN=DIR`, DIR/linux/ and DIR/freebsd/
 inside; the user approved the comparisons 2026-12-23).  No Test2 cell
 sets them: their lines are `# t2-only:` blocks (`redump`, `no-t2-row`,
-`key-file-from`, `bootunread`, `guest-key`, `probe`) in ht1.sh, ht1-bsd.sh
-and ht1-lib.sh, which key no cell (`testvm/test2/tests/test_ht1_cmp.py`
-tests them).
+`key-file-from`, `new-passphrase`, `bootunread`, `guest-key`, `probe`) in
+ht1.sh, ht1-bsd.sh and ht1-lib.sh, which key no cell
+(`testvm/test2/tests/test_ht1_cmp.py` tests them).
 
 - `HT_NO_T2_ROW=1` (ht1.sh, ht1-bsd.sh): the run writes no Test2 ledger
   row.  Every comparison run sets it: rows_holt's DEBUG_ENV knows neither
@@ -1630,6 +1630,30 @@ tests them).
   given from STAGE on.  `boot` is crypttab-key-link's mixed case: the
   containers are made with load's temporary key, which the boot stage's
   key step removes.  With no `--key-file` to leave out, the run is HARNESS.
+- `HT_NEW_PASSPHRASE=1` (ht1.sh; with `HT_KEY_FILE_FROM` at format, mount,
+  restore, boot or close, and `HT_NO_T2_ROW=1`): assemble's prompt for a
+  new passphrase, emulated on a container that has none (KL-M's option (b),
+  on chimera-uefi).  Load asks for one beside its temporary key where GRUB
+  reads /boot through the container or the encrypt hook opens it with a key
+  file of its own, and ht1's ssh can't answer it.  Between the restore and
+  boot stages, each container of a `--key-file NAME=FILE` that
+  `HT_KEY_FILE_FROM` kept from assemble (so made with the temporary key
+  `/run/bko-holt/keys/NAME`, a `/` in NAME as `_`) gets FILE, the share's
+  passphrase, in a keyslot of its own: `cryptsetup luksAddKey
+  --key-file=/run/bko-holt/keys/NAME` with the `--pbkdf` options (and
+  LUKS2's `--hash=`) of the container's last luksFormat in load.log, as the
+  prompt's luksAddKey has them; then FILE must open it, and its luksDump
+  is kept (logs/rebuild-newpass.txt).  The note says whether FILE has the
+  bytes of the key file crypttab gives NAME in the restored tree.  If it
+  has, the boot stage's key step finds that the key file opens the
+  container already, and a bko-holt that then removes the temporary key
+  leaves one keyslot (FILE's, maybe at index 1), one that doesn't leaves
+  two.  It tests that removal, not the prompt.  A NAME with no such
+  luksFormat (a ZFS encryption root) is left as it is, with a note.  It is
+  HARNESS when the luksFormat names a keyslot (`--key-slot=`: which one
+  the prompt would take isn't known), when assemble asked for a passphrase
+  itself, when the add or the check fails, or when no container had the
+  temporary key.
 - `HT_GUEST_KEY=FILE` (ht1.sh; with `HT_NO_T2_ROW=1`): the guest's key when
   vms/GUEST has none, for a source a prep encrypted (R11's
   prep/zfs-r11-vault.pass on debian13-zfs).  It is the run's gpass: vm-mount

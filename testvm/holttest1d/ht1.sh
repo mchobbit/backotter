@@ -394,6 +394,126 @@ kff_split() {  # FLAG...
     say "note: HT_KEY_FILE_FROM=$KFF: ${KFF_KEYS[*]} left out of the dry run and the stages before $KFF, given from $KFF on"
 }
 # t2-only-end
+# t2-only: new-passphrase
+# HT_NEW_PASSPHRASE=1 (README "Comparison runs"; KL-M's option (b) in the comparisons of
+# 2026-12-23): assemble's prompt for a new passphrase, emulated on a container that has
+# none.  Load asks for one beside its temporary key where GRUB reads /boot through the
+# container or the encrypt hook opens it with a key file of its own (load/commands.rs's
+# `ask`), and ht1's ssh types nothing.  Here, between the restore and boot stages, each
+# container of a --key-file NAME=FILE that HT_KEY_FILE_FROM kept from assemble, which so
+# made it with load's temporary key /run/bko-holt/keys/NAME, gets FILE (the share's
+# passphrase) in a keyslot of its own: cryptsetup luksAddKey --key-file=THAT KEY, with
+# that luksFormat's own --pbkdf options (and LUKS2's --hash=), as the prompt's luksAddKey
+# has them.  It tests the boot stage's key step beside a key the user keeps (the
+# temporary key's removal), not the prompt.  It goes with HT_KEY_FILE_FROM at a stage
+# after assemble and with HT_NO_T2_ROW=1: such a run is not its cell's.  (No Test2 cell
+# sets it.)
+NEWPASS=""
+if [[ -n ${HT_NEW_PASSPHRASE:-} ]]; then
+    [[ $HT_NEW_PASSPHRASE == 1 ]] || { echo "HT_NEW_PASSPHRASE: 1 or unset, not $HT_NEW_PASSPHRASE" >&2; exit 2; }
+    case $KFF in format|mount|restore|boot|close) ;;
+        *) echo "HT_NEW_PASSPHRASE goes with HT_KEY_FILE_FROM=format, mount, restore, boot or close (assemble without --key-file, so with load's temporary key), not ${KFF:-none}" >&2; exit 2 ;;
+    esac
+    [[ ${HT_NO_T2_ROW:-} == 1 ]] || { echo "HT_NEW_PASSPHRASE goes with HT_NO_T2_ROW=1" >&2; exit 2; }
+    case ${HT_THROUGH:-} in ""|boot|close) ;;
+        *) echo "HT_NEW_PASSPHRASE: its step comes before the boot stage, which HT_THROUGH=$HT_THROUGH leaves out" >&2; exit 2 ;;
+    esac
+    NEWPASS=1
+fi
+# The step, before the boot stage, in the rescuer (rkey): for each NAME=FILE of KFF_KEYS,
+# the last luksFormat in load.log (logs/rebuild-newpass-load.log) whose key is
+# /run/bko-holt/keys/NAME (a '/' in NAME as '_': load's temp_key_name); then that
+# luksAddKey, a check that FILE opens the container, and its luksDump
+# (logs/rebuild-newpass.txt).  The note names the luksAddKey, and whether FILE has the
+# bytes of the key file crypttab gives NAME in the restored tree.  A NAME with no such
+# luksFormat (a ZFS encryption root's) is left as it is, and said.  Exit 1 (a harness
+# FAIL said) when the luksFormat names a keyslot (--key-slot=: which one the prompt
+# would take isn't known here), when assemble asked for a passphrase itself (a
+# luksAddKey of its own with the temporary key), when the add or the check fails, or
+# when no container had the temporary key.
+newpass_add() {
+    local f=$R/logs/rebuild-newpass.txt log=$R/logs/rebuild-newpass-load.log i name file out rc n=0 same L=()
+    : > "$f"
+    TMO=120 sshk "$rkey" 'cat /run/bko-holt/log/load.log' > "$log" 2>> "$f" ||
+        { harness "HT_NEW_PASSPHRASE: the rescuer's load.log couldn't be read before the boot stage (logs/rebuild-newpass.txt)"; return 1; }
+    for ((i = 1; i < ${#KFF_KEYS[@]}; i += 2)); do
+        name=${KFF_KEYS[i]%%=*} file=${KFF_KEYS[i]#*=}
+        out=$(python3 -I - "$log" "/run/bko-holt/keys/${name//\//_}" "$file" "$S/layout.json" "$name" 2>&1 <<'PY'
+import json, shlex, sys
+log, tmp, new, layout, name = sys.argv[1:]
+# The last luksFormat whose key is TMP, and a luksAddKey with TMP after it (assemble's prompt).
+fmt = asked = None
+with open(log, encoding="utf-8", errors="replace") as f:
+    for line in f:
+        if tmp not in line:
+            continue
+        try:
+            w = shlex.split(line)
+        except ValueError:
+            continue
+        keys = [x[len("--key-file="):] for x in w if x.startswith("--key-file=")]
+        keys += [w[j + 1] for j in range(len(w) - 1) if w[j] == "--key-file"]
+        if tmp not in keys:
+            continue
+        if "luksFormat" in w:
+            fmt, asked = w, None
+        elif fmt is not None and "luksAddKey" in w and asked is None:
+            asked = w
+if fmt is None:
+    print(f"load.log has no luksFormat with the temporary key {tmp}")
+    sys.exit(3)
+if asked is not None:
+    sys.exit(f"assemble asked for a new passphrase itself ({shlex.join(asked)}): there is no prompt to stand for")
+args = fmt[fmt.index("luksFormat") + 1:]
+slot = [x for x in args if x.startswith("--key-slot")]
+if slot:
+    sys.exit(f"its luksFormat names a keyslot ({slot[0]}): which one assemble's prompt would take isn't known here")
+dev = args[-1] if args else ""
+if not dev.startswith("/dev/"):
+    sys.exit(f"its luksFormat's last word {dev!r} isn't a device")
+# The prompt's own options (load/commands.rs's `ask`): luksFormat's --pbkdf*, and LUKS2's --hash=.
+luks1 = "--type=luks1" in args
+opts = [x for x in args if x.startswith("--pbkdf") or (not luks1 and x.startswith("--hash="))]
+key = ""
+try:
+    with open(layout, encoding="utf-8") as f:
+        tab = json.load(f)["storage"].get("crypttab") or []
+    key = next((e.get("key_file") or "" for e in tab if isinstance(e, dict) and e.get("name") == name), "")
+except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    pass
+key = key if isinstance(key, str) and key.startswith("/") else ""
+print(dev)
+print(shlex.join(["cryptsetup", "luksAddKey", f"--key-file={tmp}", *opts, dev, new]))
+print(shlex.join(["cryptsetup", "open", "--test-passphrase", f"--key-file={new}", dev])
+      + "; r=$?; " + shlex.join(["cryptsetup", "luksDump", dev]) + "; exit $r")
+print(shlex.join(["cmp", "-s", new, "/mnt/bko-target" + key]) if key else "")
+print(key)
+PY
+        ); rc=$?
+        if ((rc == 3)); then say "note: HT_NEW_PASSPHRASE: $name: $out, so it isn't a container assemble made with it: left as it is"; continue; fi
+        ((rc == 0)) || { harness "HT_NEW_PASSPHRASE: $name: ${out//$'\n'/ }"; return 1; }
+        mapfile -t L <<<"$out"
+        printf '+ %s\n' "${L[1]}" >> "$f"
+        TMO=600 sshk "$rkey" "${L[1]}" >> "$f" 2>&1 ||
+            { harness "HT_NEW_PASSPHRASE: $name: its luksAddKey failed (logs/rebuild-newpass.txt: $(grep -v '^$' "$f" | tail -n 1))"; return 1; }
+        printf '+ %s\n' "${L[2]}" >> "$f"
+        TMO=600 sshk "$rkey" "${L[2]}" >> "$f" 2>&1 ||
+            { harness "HT_NEW_PASSPHRASE: $name: $file doesn't open ${L[0]} after its luksAddKey (logs/rebuild-newpass.txt)"; return 1; }
+        same=""
+        if [[ -n ${L[3]:-} ]]; then
+            TMO=120 sshk "$rkey" "${L[3]}" >> "$f" 2>&1
+            case $? in
+                0) same="; the restored key file ${L[4]} has its bytes" ;;
+                1) same="; the restored key file ${L[4]} has other bytes" ;;
+                *) same="; whether the restored key file ${L[4]} has its bytes couldn't be read" ;;
+            esac
+        fi
+        say "note: HT_NEW_PASSPHRASE: $name: $file added to ${L[0]} with the temporary key, as assemble's prompt for a new passphrase would have, and opens it: ${L[1]}$same"
+        n=$((n + 1))
+    done
+    ((n > 0)) || { harness "HT_NEW_PASSPHRASE: assemble made no container with load's temporary key, so there is no prompt to stand for, and the run tests nothing"; return 1; }
+}
+# t2-only-end
 # t2-only: probe
 # HT_PROBE=FILE (README "Comparison runs"; R11's probe/zfs-r11-probe.sh): a read-only
 # script of the test's, copied to /run/ht-probe and run as root by sh (TMO 300) in the
@@ -785,6 +905,9 @@ dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_
 # t2-only-end
 # t2-only: key-file-from
 [[ -z $KFF ]] || ht_note "set for a test: HT_KEY_FILE_FROM=$KFF"
+# t2-only-end
+# t2-only: new-passphrase
+[[ -z $NEWPASS ]] || ht_note "set for a test: HT_NEW_PASSPHRASE=1"
 # t2-only-end
 # t2-only: guest-key
 [[ -z ${HT_GUEST_KEY:-} ]] || ht_note "set for a test: HT_GUEST_KEY=$gpass"
@@ -4664,6 +4787,10 @@ PY
         [[ $s == oneshot ]] && how=(--through close)
 # t2-only: key-file-from
         [[ -z $KFF || $s != "$KFF" ]] || map+=("${KFF_KEYS[@]}")
+# t2-only-end
+# t2-only: new-passphrase
+        # (Between the restore and boot stages: what assemble's prompt would have made.)
+        [[ -z $NEWPASS || $s != boot ]] || newpass_add || { kept_or_down; return; }
 # t2-only-end
         TMO=3600 load_step 0 "$tag" "${map[@]}" "${extra[@]}" "${how[@]}" --commit || {
             sshk "$rkey" 'cat /run/bko-holt/log/load.log' > "$R/logs/rebuild-load.log"

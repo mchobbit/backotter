@@ -1943,14 +1943,13 @@ pub fn tree_bes_refusal(src: &crate::sys::SourceChroot, v: &Value) -> Option<Str
 fn devices(sys: &Sys, only: &[String], exclude: &[String], out_pools: &[String]) -> Vec<Dev> {
     let mut scanned = blockdev::scan(sys);
     let all = scanned.clone();
-    // What sits on left-out disks alone (an md array, an opened LUKS
-    // container) is theirs: load would find nothing to make it on, and
-    // refuse the layout.
+    // What sits on left-out disks alone (an md array and its partitions,
+    // an opened LUKS container) is theirs: load would find nothing to make
+    // it on, and refuse the layout.
     let on_out = |b: &BlockDev, out: &[String]| {
-        !b.slaves.is_empty()
-            && crate::load::release::bases(&all, &b.name)
-                .iter()
-                .all(|d| out.contains(d))
+        crate::load::release::bases(&all, &b.name)
+            .iter()
+            .all(|d| out.contains(d))
     };
     let mut left_out: Vec<String> = Vec::new();
     // A ZFS volume (zdN) is a whole disk too; --only-disk keeps those of the
@@ -5497,10 +5496,12 @@ mod tests {
         }
         t.disk("zd16", "230:16", &[0u8; 8192], 512)
             .file("/run/udev/data/b230:16", "S:zvol/tank/vol\n");
+        t.partition("md0", "md0p1", "259:0", 1, 2, 4, &[0u8; 8192]);
         t.file(
             "/proc/self/mountinfo",
             "26 1 8:1 / / rw - ext4 /dev/sda1 rw\n\
              27 26 253:0 / /data rw - ext4 /dev/mapper/data rw\n\
+             29 26 259:0 / /srv rw - ext4 /dev/md0p1 rw\n\
              28 26 0:40 / /tank rw - zfs tank rw\n",
         );
         let run = || {
@@ -5529,7 +5530,7 @@ mod tests {
         assert_eq!(names(&[], &dm, "name"), ["dm-0", "dm-1", "dm-2"]);
         assert_eq!(names(&[], &md, "name"), ["md0", "md1"]);
         assert_eq!(names(&[], &pools, "name"), ["rpool", "tank"]);
-        assert_eq!(names(&[], &sources, "path"), ["/", "/data", "/tank"]);
+        assert_eq!(names(&[], &sources, "path"), ["/", "/data", "/srv", "/tank"]);
         assert_eq!(names(&["sda"], &dm, "name"), [""; 0]);
         assert_eq!(names(&["sda"], &md, "name"), ["md1"]);
         assert_eq!(names(&["sda"], &pools, "name"), ["rpool"]);
@@ -5537,6 +5538,7 @@ mod tests {
         // A disk kept keeps what is on it.
         assert_eq!(names(&["sda", "sdb"], &dm, "name"), ["dm-0"]);
         assert_eq!(names(&["sda", "sdc"], &dm, "name"), ["dm-1"]);
+        assert_eq!(names(&["sda", "sdc"], &sources, "path"), ["/", "/srv"]);
         assert_eq!(names(&["sda", "sde"], &pools, "name"), ["rpool", "tank"]);
     }
 

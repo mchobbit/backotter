@@ -778,14 +778,15 @@ fn an_owed_read_comes_first() {
             .unwrap();
         private(&t.paths.state.join("read-all"), b"");
     };
-    // A pack that fails that read: the mark, nothing dropped.
+    // A pack that fails that read: the mark, nothing dropped.  Its middle is
+    // a file's, never system.json's, which a prune reads before.
     owe(&t);
     let data = files(&t.repo.join("data"));
     let (pack, _) = data.iter().max_by_key(|(_, n)| **n).unwrap();
     let pack = t.repo.join("data").join(pack);
     let good = std::fs::read(&pack).unwrap();
     let mut bad = good.clone();
-    bad[1000] ^= 0x55;
+    bad[good.len() / 2] ^= 0x55;
     std::fs::set_permissions(&pack, std::fs::Permissions::from_mode(0o600)).unwrap();
     std::fs::write(&pack, &bad).unwrap();
     holds_off(&mut t, Exit::Damaged);

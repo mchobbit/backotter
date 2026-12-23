@@ -29,13 +29,15 @@
 #   source   dump the live guest (a throwaway overlay; the guest's own
 #            image is never written), with its boot state as the baseline
 #   backup   rustic-bko backup of the overlay mounted read-only, as
-#            compare.py does; fsmeta.py records it
+#            compare.py does; fsmeta.py records it, beside the backup
+#            where the reservation has the memory for both
 #   rebuild  a rescuer VM (a throwaway debian13 overlay) gets a blank disk
 #            and the share (9p, read-only); bko-holt load's safety checks
 #            must refuse, then each stage runs with --commit, `status`
 #            checked after each
-#   verify   fsmeta.py compares the restored disk with the source; then the
-#            restored disk boots alone (writes thrown away) and is dumped;
+#   verify   fsmeta.py compares the restored disk with the source, and the
+#            restored disk boots alone (writes thrown away) and is dumped, at
+#            once where the reservation has the memory for both, else in turn;
 #            judge.py compares the dumps.  An ostree source (kinoite44) has
 #            its rollback deployment booted too, on the source before its
 #            dump and on the restored disk after its dump, each boot held
@@ -129,6 +131,7 @@
 # targets' (bkotgtI), so each is known to be another disk than the
 # source's.  `--only open --json --commit` must exit 0, and rebuild goes on
 # with the stages after open (logs rebuild-STAGE-3);
+# HT_OVERLAP=0 has backup's and verify's two parts run in turn;
 # HT_KEEP=1 leaves the rescuer running after rebuild, its disks and load's
 # state as they are, for a look inside.  A rebuild first stops a rescuer
 # kept up by the last try; on /bkoscratch a run from source refuses while
@@ -4325,6 +4328,14 @@ phase_source() {
     [[ $VARIANT != bs2 ]] || bs2_after_source
 }
 
+# phase_backup's record of the source beside rustic-bko, in at most KIB of memory
+# (address space, which python3's use is all but 0.1 GiB of).
+src_record_beside() {  # KIB
+    (ulimit -v "$1"; exec python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)") > "$R/logs/fsmeta-src.log" 2>&1 && return 0
+    mv -f "$R/logs/fsmeta-src.log" "$R/logs/fsmeta-src-beside.log"
+    return 1
+}
+
 phase_backup() {
     [[ $VARIANT != bs2 ]] || { phase_backup_bs2; return; }
     say "== backup"
@@ -4353,6 +4364,17 @@ phase_backup() {
 # t2-only: rolog
     [[ -z $ROLOG ]] || rolog_backup_mounts || return
 # t2-only-end
+    # The source's record, beside the backup: both only read the source, mounted
+    # read-only.  Not with raw volumes staged (below).  rustic-bko has 1.8 GiB of
+    # the reservation (118 of 120 guests' backup phases peaked at 1.76 or less;
+    # garuda's 2.98 and openkylin's 3.57 come with a larger M), the record the
+    # rest (0.93 GiB for deepin25's 682515 paths).  One that needs more fails
+    # there (src_record_beside) and is made after the backup, as it is where the
+    # two can't run together.
+    local rgib=1887436 beside=0 recorded=0
+    if [[ ! -e $RAWVOLSTAGE ]] && ht_overlap "the source's record, beside its backup" $((rgib + 524288)); then
+        beside=1; ht_beside src_record_beside $(($(ht_reserved_mem) - rgib))
+    fi
     local rustic=("$RUSTIC" -r "$S/repo" --password-file "$S/repo-password" --no-progress --no-cache)
     if "${rustic[@]}" init > "$R/logs/backup.log" 2>&1 && "${rustic[@]}" backup --set-atime yes "$SRC_MP" >> "$R/logs/backup.log" 2>&1; then
         ok "rustic-bko backup ($(du -sh "$S/repo" | cut -f1))"
@@ -4361,7 +4383,10 @@ phase_backup() {
     fi
     # (The raw volumes' images are in the backup; the record is of the tree without them, as the restore makes it.)
     rawvol_unstage
-    python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
+    if ((beside)); then
+        if ht_join; then recorded=1; else say "note: the source's record beside its backup failed (logs/fsmeta-src-beside.log): made again after it"; fi
+    fi
+    ((recorded)) || python3 "$T/compare/fsmeta.py" record "$SRC_MP" "$(ht_meta_new src)" > "$R/logs/fsmeta-src.log" 2>&1 || bad "fsmeta record of the source"
     steamos_origins "$SRC_MP" source "$R/dumps/src.json"
     esp_record "$SRC_MP" src >> "$R/logs/esp-record.log" 2>&1 || bad "record the source's ESPs that nothing mounts (logs/esp-record.log)"
     truenas_record "$SRC_MP" src
@@ -5033,21 +5058,34 @@ restored_journal() {
     rm -rf "$d"
 }
 
-phase_verify() {
-    say "== verify"
-    # t2-only: rescue
-    [[ -z $RESCUE_FAILED ]] || { say "note: verify not run: bko-rescue's restore didn't end in Done (its FAIL above)"; return; }
-    # t2-only-end
-    tinyhat_env || return
-    easyos_env || return
-    gnomeos_env || return
-    pools_keep   # (HT_POOLS's kept disks: boot_each_disk)
-    [[ $VARIANT != bs2 ]] || bs2_verify_begin
-    # A rescuer HT_KEEP left up has the targets open.
-    [[ -z $(ht_qemus "$R") ]] || vm_down "$rkey"
-    mkdir -p "$DST_MP"
-    local key=(); [[ -n $gpass ]] && key=(--key "$gpass")
-    local -x VM_MOUNT_BTRFS_ROOT; VM_MOUNT_BTRFS_ROOT=$(tu_mount_root)   # (as in backup)
+# What the restored disk's record beside its boot needs of memory, in KiB: the
+# guest's, as its source phase measured it (phases.tsv: the same boot and dump),
+# with a tenth on top, and the judging's, 8.5 times the source's record as JSON
+# (fsmeta.py compare and judge.py hold both records: 5.2 to 8.6 times it over 47
+# kept records of 25 MB to 670 MB, chopin and clementi 2026-12-23; python3's own
+# 64 MiB count for more in a smaller one).  Nothing where either is unknown.
+verify_need() {
+    local vm f js; f=$(ht_meta src)
+    vm=$(awk -F'\t' '$1 == "source" { a = $5 } END { print a }' "$R/logs/phases.tsv" 2>/dev/null)
+    [[ $vm =~ ^[1-9][0-9]*$ && -s $f ]] || return 0
+    if [[ $f == *.zst ]]; then js=$(zstd -dcq -- "$f" | wc -c); else js=$(stat -c %s "$f"); fi
+    [[ $js =~ ^[1-9][0-9]*$ ]] || return 0
+    echo $((vm * 11 / 10 + 65536 + js / 1024 * 17 / 2))
+}
+dst_stat() { stat -L -c '%n: %s bytes, written %y' "${dst[@]}" 2>&1; }
+# The record made beside the boot (phase_verify's dst0, from before both) is of
+# the disk as load left it: its files weren't written since.
+dst_unwritten() {
+    [[ -n $dst0 ]] || return 0
+    local now; now=$(dst_stat)
+    [[ $now == "$dst0" ]] || harness "the restored disk was written to while it was recorded beside its boot: $(comm -13 <(sort <<<"$dst0") <(sort <<<"$now") | tr '\n' ';'), before: $(comm -23 <(sort <<<"$dst0") <(sort <<<"$now") | tr '\n' ';')"
+    dst0=""
+}
+
+# phase_verify's: the restored disk mounted read-only, recorded and judged
+# against the source's record, with the checks of its files (its key,
+# VM_MOUNT_BTRFS_ROOT).
+verify_tree() {
     # (As in backup: vm-mount and vm-umount ignore TERM, INT and HUP.)
     if (trap '' TERM INT HUP; exec "$T/vm-mount" --ro "${extra_dst[@]}" "${key[@]}" "${dst[0]}" "$DST_MP") > "$R/logs/verify-mount.log" 2>&1; then
         HT_MOUNTED=$DST_MP
@@ -5097,6 +5135,37 @@ phase_verify() {
     else
         bad "mount the restored disk"
     fi
+}
+
+phase_verify() {
+    say "== verify"
+    # t2-only: rescue
+    [[ -z $RESCUE_FAILED ]] || { say "note: verify not run: bko-rescue's restore didn't end in Done (its FAIL above)"; return; }
+    # t2-only-end
+    tinyhat_env || return
+    easyos_env || return
+    gnomeos_env || return
+    pools_keep   # (HT_POOLS's kept disks: boot_each_disk)
+    [[ $VARIANT != bs2 ]] || bs2_verify_begin
+    # A rescuer HT_KEEP left up has the targets open.
+    [[ -z $(ht_qemus "$R") ]] || vm_down "$rkey"
+    mkdir -p "$DST_MP"
+    local key=(); [[ -n $gpass ]] && key=(--key "$gpass")
+    local -x VM_MOUNT_BTRFS_ROOT; VM_MOUNT_BTRFS_ROOT=$(tu_mount_root)   # (as in backup)
+    # The files as load left them, recorded and judged, and the restored disk's
+    # own boot: both at once where ht_overlap has the room, else in turn, the
+    # files first.  Neither writes to the disk: vm-mount --ro and its qemu-nbd
+    # and QEMU under -snapshot all open it read-only, the boot's writes going to
+    # its overlay in R/tmp; dst_unwritten holds the run to that.  Always in turn:
+    # BackShot2's cases (ht1-bs2.sh has steps between the two) and EasyOS's,
+    # whose boot is timed (easyos_boot).
+    local dst0=""
+    if [[ $VARIANT != bs2 ]] && ((!easyos)) && ht_overlap "the restored disk's record, beside its boot" "$(verify_need)"; then
+        dst0=$(dst_stat); HT_MOUNTED=$DST_MP
+        ht_beside verify_tree
+    else
+        verify_tree
+    fi
     slack_mbr_check
     # A --guest-tpm guest's restored disk boots on a new machine's TPM (gvars).
     [[ -z $GTPM ]] || { rm -rf "$R/restored.tpm"; mkdir -m 700 "$R/restored.tpm"; }
@@ -5118,7 +5187,7 @@ phase_verify() {
     CONSOLE_KEY=$ckey vm_up "${dst[0]}" "$R/logs/restored-serial.log" --snapshot "${fw[@]}" "${dvfw[@]}" "${BS2_VFW[@]}" "${extra_dst[@]}"
     if ! vm_wait "$gkey"; then
         local pn="its QEMU had ended"; [[ -z $(ht_qemus "$R") ]] || pn=$(port_note "$PORT")
-        snap_hold "$R"; vm_down "$gkey"; restored_journal
+        snap_hold "$R"; vm_down "$gkey"; ht_join; dst_unwritten; restored_journal
         bad "the restored disk boots by itself (no SSH: $pn; logs/restored-serial.log; $RJ_NOTE)"; return
     fi
     ok "the restored disk boots by itself, SSH with the guest's key"
@@ -5201,6 +5270,8 @@ sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).g
     fi
     sshk "$gkey" "/root/bko-holt dump${rflags[*]:+ ${rflags[*]}}; rm -f /root/bko-holt" > "$R/dumps/dst.json" 2> "$R/logs/restored-dump.err" || bad "dump of the restored system"
     fi
+    # (What follows reads what verify_tree wrote, or mounts the disk.)
+    ht_join; dst_unwritten
     # An ostree source's baseline (its source phase): the rollback boots too,
     # after the dump, which is of the default boot as the source's was.
     [[ ! -f $R/logs/source-ostree-rollback.txt ]] || ostree_verify

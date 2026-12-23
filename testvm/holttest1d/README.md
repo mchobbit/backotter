@@ -950,6 +950,28 @@ That works on a failure's state, which comes back into RAM from
 /bkoscratch for it, but not on a pass's records, which keep no disks or
 repository: run those from `source`.
 
+Two phases do two things at once where the run's reservation holds the
+memory both need (since 2026-12-23): `backup` has fsmeta.py record the source
+while rustic-bko backs it up, and `verify` boots the restored disk while the
+same disk is recorded and judged.  The checks, their lines and the verdict are
+those of a run in turn; both parts end before anything uses what they made, and
+before the verdict.  Neither part can change what the other reads: the disks
+are open read-only on both sides (vm-mount `--ro`, QEMU's `-snapshot`), and a
+restored disk that was written to all the same is the harness's FAIL.  The
+report's `overlap:` lines say what ran at once, or in turn and why:
+
+- `verify` needs what the guest's source phase took (`logs/phases.tsv`) and a
+  tenth, and 8.5 times the source's record as JSON for the judging: a guest
+  with a big tree or a big VM (`garuda`, `deepin25`, `qubes43`, `gnomeos51`)
+  runs in turn unless M covers that;
+- `backup` gives rustic-bko 1.8 GiB and the record the rest of M; a record
+  that needs more fails there and is made again after the backup (a `note:`
+  line);
+- either needs a CPU free (the load, and one, within the host's CPUs);
+- always in turn: raw volumes staged for the backup, BackShot2's cases,
+  EasyOS's timed boot, and everything under `HT_OVERLAP=0` or without a
+  reservation.
+
 `HT_SOURCE_PREP=FILE` runs a script of the test's as root in the source,
 in its throwaway overlay, before the dump, and reboots the source when its
 last line is `REBOOT`.  `prep/tumbleweed-snapper.sh` gives tumbleweed four

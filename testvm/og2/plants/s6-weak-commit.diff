@@ -10,7 +10,7 @@
      }
      if crate::bytes::sha256_hex(b) != e.sha256 {
          return Some("its SHA-256 isn't the one the dump recorded".into());
-@@ -960,6 +961,13 @@
+@@ -961,6 +962,13 @@
                  .unwrap()
                  .contains("SHA-256")
          );

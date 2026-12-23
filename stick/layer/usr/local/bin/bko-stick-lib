@@ -610,56 +610,127 @@ refuse_dirty() {
 }
 
 # Mounts the installed system read-only at $SRC, by its own fstab, each device
-# read-only at block level first (ro_guard).
+# read-only at block level first (ro_guard).  A line whose device isn't here
+# (a plain dm-crypt or VeraCrypt volume not opened, a disk not plugged in)
+# stops it, unless the line is noauto or nofail (the installed system boots
+# without it; refuse_unmounted still stops at its partition, if internal), or
+# its source is a file or folder of the installed system (loop, bind),
+# backed up as one.
 mount_installed() {
-    local root=$1 fs source target type real
+    local root=$1 fs source target type opts real
     fs=$(lsblk -no FSTYPE "$root")
     refuse_dirty "$root" "$fs"
     ro_guard "$root"
     run mount -t "$fs" -o "$(ro_opts "$fs")" "$root" "$SRC" || die "can't mount $root"
-    while read -r source target type; do
+    while read -r source target type opts; do
         case $type in
             swap | tmpfs | proc | sysfs | devpts | none | auto | squashfs | nfs* | cifs | efivarfs | debugfs) say "fstab: not mounting $target ($type)"; continue ;;
         esac
         [[ $target != / && $target != none ]] || continue
         [[ $source == /* ]] || die "fstab: can't find the device for $target ($source)"
         real=$(readlink -f "$source")
-        [[ -b $real ]] || { say "fstab: not mounting $target ($source isn't a device)"; continue; }
+        if [[ ! -b $real ]]; then
+            case ",$opts," in
+                *,loop,* | *,bind,* | *,rbind,*)
+                    say "fstab: not mounting $target ($source isn't a device: a file or folder of the installed system, backed up as one)"
+                    continue ;;
+                *,noauto,* | *,nofail,*)
+                    say "fstab: not mounting $target ($source isn't here; the installed system doesn't need it to boot: $opts)"
+                    continue ;;
+            esac
+            die "fstab: $target's device $source isn't here (a volume not opened, as plain dm-crypt or VeraCrypt, or a disk not plugged in), so $target wouldn't be backed up"
+        fi
         is_internal_dev "$real" || die "fstab: $target is on $real, which isn't an internal disk"
         fs=$(lsblk -no FSTYPE "$real")
         refuse_dirty "$real" "$fs"
         [[ -d $SRC$target ]] || die "fstab: $target has no mount point in the installed system"
         ro_guard "$real"
         run mount -t "$fs" -o "$(ro_opts "$fs")" "$real" "$SRC$target" || die "can't mount $real at $target"
-    done < <(findmnt -F "$SRC/etc/fstab" -enro SOURCE,TARGET,FSTYPE | sort -k2,2)
+    done < <(findmnt -F "$SRC/etc/fstab" -enro SOURCE,TARGET,FSTYPE,OPTIONS | sort -k2,2)
 }
 
+# dev_path DEV: DEV's real path (readlink -f), else DEV as it is.
+dev_path() { readlink -f "$1" 2>/dev/null || printf '%s\n' "$1"; }
+
+# src_devs: the devices of the mounts in the tree at $SRC (findmnt -R), by
+# their real paths, a line each.  Only these are mounted by the installed
+# system: a mount elsewhere (bko-store scan's under /run/bko-store, a mount
+# by hand, another console's) puts nothing in the backup.
+src_devs() {
+    local s
+    while read -r s; do
+        s=${s%%\[*}
+        [[ $s != /* ]] || dev_path "$s"
+    done < <(findmnt -R -nro SOURCE "$SRC" 2>/dev/null)
+}
+
+# random_key_dev DEV: whether the installed system's crypttab (at $SRC) maps
+# DEV with a random key (/dev/urandom, /dev/random): swap or a /tmp made
+# afresh at each boot, whose old bytes no one can read, so nothing to back up.
+random_key_dev() {
+    local name src key rest want
+    [[ -f $SRC/etc/crypttab ]] || return 1
+    want=$(dev_path "$1")
+    while read -r name src key rest; do
+        [[ -n $name && $name != \#* ]] || continue
+        case $key in /dev/urandom | /dev/random) ;; *) continue ;; esac
+        case $src in
+            PARTUUID=*) src=/dev/disk/by-partuuid/${src#PARTUUID=} ;;
+            PARTLABEL=*) src=/dev/disk/by-partlabel/${src#PARTLABEL=} ;;
+            /*) ;;
+            *) continue ;;
+        esac
+        [[ $(dev_path "$src") != "$want" ]] || return 0
+    done <"$SRC/etc/crypttab"
+    return 1
+}
+
+# Partition types that hold no filesystem and nothing a restore needs back:
+# GPT's BIOS boot and PReP boot (the boot loader's, written again by the
+# restore's boot loader step), MBR's PReP boot and extended containers.
+NO_FS_TYPES=" 21686148-6449-6e6f-744e-656564454649 9e1a2d38-c612-4316-aa26-8b49521e5a8b 0x41 0x5 0x05 0xf 0x0f 0x85 "
+
 # refuse_unmounted WHY: stops at a filesystem on the internal disks that the
-# installed system (mounted at $SRC) doesn't mount: it wouldn't be in the
-# backup.  WHY ends the message.
+# installed system (the tree at $SRC) doesn't mount, a mount of it elsewhere
+# included, and at a partition with no filesystem signature (a volume not
+# opened, raw data, never formatted) but those of NO_FS_TYPES and random-key
+# ones: it wouldn't be in the backup.  WHY ends the message.
 refuse_unmounted() {
-    local d p fs
+    local d p fs pt at devs
+    devs=$(src_devs)
     for d in "${INTERNAL[@]}"; do
         while read -r p fs; do
-            case $fs in swap | "") continue ;; esac
-            findmnt -rn -S "$p" >/dev/null || die "$p ($fs) isn't mounted by the installed system, so it wouldn't be backed up; $1"
+            case $fs in
+                swap) continue ;;
+                "")
+                    pt=$(lsblk -dno PARTTYPE "$p" 2>/dev/null | tr 'A-F' 'a-f')
+                    [[ -z $pt || $NO_FS_TYPES != *" $pt "* ]] || continue
+                    ! random_key_dev "$p" || { say "$p: a random key's (the installed system's crypttab): nothing to back up"; continue; }
+                    die "$p holds no filesystem $THIS can see (a volume not opened, as plain dm-crypt or VeraCrypt; raw data; or never formatted), so it wouldn't be backed up; $1"
+                    ;;
+            esac
+            ! grep -qxF -- "$(dev_path "$p")" <<<"$devs" || continue
+            at=$(findmnt -rn -o TARGET -S "$p" 2>/dev/null | head -n 1)
+            [[ -z $at ]] || die "$p ($fs) is mounted at $at, not by the installed system at $SRC, so it wouldn't be backed up (unmount it there first); $1"
+            die "$p ($fs) isn't mounted by the installed system, so it wouldn't be backed up; $1"
         done < <(parts_of "$d")
     done
 }
 
 # unmounted_esps: true when a partition of the internal disks of the ESP
 # type (GPT's C12A7328-F81F-11D2-BA4B-00A0C93EC93B, MBR's 0xef) holds vfat
-# and nothing mounts it (the installed system at $SRC mounts it nowhere):
-# UNMOUNTED_ESPS names them (E6).
+# and the installed system at $SRC mounts it nowhere (a mount elsewhere
+# counts as none, src_devs): UNMOUNTED_ESPS names them (E6).
 # shellcheck disable=SC2034  # UNMOUNTED_ESPS is the callers'
 unmounted_esps() {
-    local d p fs pt
+    local d p fs pt devs
     UNMOUNTED_ESPS=
+    devs=$(src_devs)
     for d in "${INTERNAL[@]}"; do
         while read -r p fs pt; do
             [[ $fs == vfat ]] || continue
             case $(tr 'A-F' 'a-f' <<<"$pt") in c12a7328-f81f-11d2-ba4b-00a0c93ec93b | 0xef) ;; *) continue ;; esac
-            findmnt -rn -S "$p" >/dev/null || UNMOUNTED_ESPS+="${UNMOUNTED_ESPS:+ }$p"
+            grep -qxF -- "$(dev_path "$p")" <<<"$devs" || UNMOUNTED_ESPS+="${UNMOUNTED_ESPS:+ }$p"
         done < <(lsblk -lnpo NAME,TYPE,FSTYPE,PARTTYPE "/dev/$d" | awk '$2 == "part" { print $1, $3, $4 }')
     done
     [[ -n $UNMOUNTED_ESPS ]]

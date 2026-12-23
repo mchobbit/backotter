@@ -179,9 +179,14 @@ class Stacked(LibBase):
         r = self.run_bash('INTERNAL=(nvme0n1 nvme1n1); stacked_disks && echo "STACKED [$STACK_WHAT]"')
         self.assertIn("STACKED [md RAID, LUKS, ZFS, LVM]", r.stdout)
 
-    def esps(self, rows, mounted):
+    def esps(self, rows, mounted, elsewhere=()):
+        # MOUNTED: in the tree at $SRC (findmnt -R); ELSEWHERE: mounted, but
+        # not there (bko-store scan's, a mount by hand), which counts as none.
         exe(self.t / "bin" / "lsblk", '#!/bin/bash\ncat <<"EOF"\n' + "".join(r + "\n" for r in rows) + "EOF\n")
-        exe(self.t / "bin" / "findmnt", '#!/bin/bash\n[[ " %s " == *" $3 "* ]]\n' % " ".join(mounted))
+        exe(self.t / "bin" / "findmnt", '#!/bin/bash\ncase "$*" in\n'
+            f'"-R -nro SOURCE {self.t}/src") printf "%s\\n" {" ".join(mounted)} ;;\n'
+            f'"-rn -S "*) [[ " {" ".join((*mounted, *elsewhere))} " == *" $3 "* ]] ;;\n'
+            '*) exit 1 ;;\nesac\n')
         r = self.run_bash('INTERNAL=(vda); unmounted_esps && echo "ESPS [$UNMOUNTED_ESPS]" || echo "NONE [$UNMOUNTED_ESPS]"')
         return r.stdout.split("REASON=")[0].strip()
 
@@ -196,6 +201,8 @@ class Stacked(LibBase):
                 "/dev/vda5 part  c12a7328-f81f-11d2-ba4b-00a0c93ec93b"]
         self.assertEqual(self.esps(rows, ["/dev/vda3"]), "ESPS [/dev/vda1 /dev/vda4]")
         self.assertEqual(self.esps(rows, ["/dev/vda1", "/dev/vda3", "/dev/vda4"]), "NONE []")
+        # Audit F2: an ESP mounted outside $SRC is one the installed system doesn't mount.
+        self.assertEqual(self.esps(rows, ["/dev/vda3", "/dev/vda4"], ["/dev/vda1"]), "ESPS [/dev/vda1]")
 
     def test_whole_disk_btrfs(self):
         self.lsblk({"vda": ["btrfs"]})

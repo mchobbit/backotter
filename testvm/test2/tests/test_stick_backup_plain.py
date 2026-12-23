@@ -118,7 +118,7 @@ class Fakes(stacks.LibBase):
     def setUp(self):
         super().setUp()
         t = self.t
-        for n in ("fstype", "parent", "fstab", "mounts", "calls", "blockdev.calls"):
+        for n in ("fstype", "parent", "fstab", "mounts", "calls", "blockdev.calls", "parts"):
             (t / n).write_text("")
         (t / "src").mkdir()
         (t / "dumpe2fs.out").write_text(CLEAN_EXT4)
@@ -131,13 +131,16 @@ case "$1" in
      PKNAME) awk -v d="$3" '$1 == d {{ print $2 }}' {t}/parent ;;
      *) exit 1 ;;
      esac ;;
+-dno) [[ $2 == PARTTYPE ]] && awk -v d="$3" '$1 == d {{ print $3 }}' {t}/parts ;;
+-lnpo) [[ "$2 $3" == "NAME,TYPE,FSTYPE /dev/vda" ]] && {{ echo "/dev/vda disk"; awk '{{ print $1, "part", ($2 == "-" ? "" : $2) }}' {t}/parts; }} ;;
 *) exit 1 ;;
 esac
 """)
         exe(t / "bin" / "findmnt", f"""#!/bin/bash
 case "$1 $2" in
 "-rn -S") grep -q "^$3 " {t}/mounts ;;
-"-F {t}/src/etc/fstab") cut -d' ' -f1-3 {t}/fstab ;;
+"-rn -o") [[ "$3 $4" == "TARGET -S" ]] && awk -v d="$5" '$1 == d {{ print $2 }}' {t}/mounts ;;
+"-F {t}/src/etc/fstab") [[ $4 == *OPTIONS ]] && cat {t}/fstab || cut -d' ' -f1-3 {t}/fstab ;;
 "-R -nro") awk -v d="$4" '$2 == d || index($2, d "/") == 1 {{ print $1 }}' {t}/mounts ;;
 *) exit 1 ;;
 esac
@@ -234,6 +237,90 @@ class ReadOnly(Fakes):
         (self.t / "run" / "ro-parts").write_text("/dev/vda5\n")
         r = self.run_bash("release_src")
         self.assertEqual(self.ro(), [], r.stdout + r.stderr)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class MissingDevice(Fakes):
+    """F3: an fstab line whose device isn't here stops mount_installed, but
+    for noauto or nofail, and a loop file or a bind of a folder."""
+
+    def mount(self, *fstab):
+        self.put("fstype", "/dev/vda2 ext4")
+        (self.t / "src" / "etc").mkdir(exist_ok=True)
+        (self.t / "src" / "etc" / "fstab").write_text("# the fake findmnt reads T/fstab\n")
+        (self.t / "src" / "home").mkdir(exist_ok=True)
+        self.put("fstab", *fstab)
+        return self.run_bash('INTERNAL=(vda)\nmount_installed /dev/vda2\necho WENT ON').stdout
+
+    def test_a_device_not_here_stops_it(self):
+        out = self.mount("/dev/mapper/home /home ext4 defaults")
+        self.assertIn("REASON=fstab: /home's device /dev/mapper/home isn't here", out)
+        self.assertNotIn("WENT ON", out)
+        out = self.mount("/dev/disk/by-uuid/0000-gone /home ext4 rw,relatime")
+        self.assertIn("REASON=fstab: /home's device /dev/disk/by-uuid/0000-gone isn't here", out)
+
+    def test_noauto_nofail_loop_and_bind_go_on(self):
+        for opts in ("defaults,nofail", "noauto,user", "loop,ro", "bind"):
+            with self.subTest(opts):
+                self.put("mounts")
+                out = self.mount(f"/dev/mapper/home /home ext4 {opts}")
+                self.assertIn("WENT ON", out)
+                self.assertIn("fstab: not mounting /home", out)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class Unmounted(Fakes):
+    """F2 and F3: refuse_unmounted counts only mounts in the tree at $SRC, and
+    stops at a partition with no filesystem signature but a boot loader's,
+    an extended container or a random key's."""
+
+    def refuse(self, parts, mounts, crypttab=None):
+        self.put("parts", *parts)
+        self.put("mounts", *mounts)
+        if crypttab is not None:
+            (self.t / "src" / "etc").mkdir(exist_ok=True)
+            (self.t / "src" / "etc" / "crypttab").write_text(crypttab)
+        return self.run_bash('INTERNAL=(vda)\nrefuse_unmounted "WHY"\necho WENT ON').stdout
+
+    def src(self, dev, at=""):
+        return f"{dev} {self.t}/src{at}"
+
+    def test_all_mounted_in_src_goes_on(self):
+        out = self.refuse(["/dev/vda1 vfat c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "/dev/vda2 ext4 x", "/dev/vda3 swap x"],
+                          [self.src("/dev/vda2"), self.src("/dev/vda1", "/boot/efi")])
+        self.assertIn("WENT ON", out)
+
+    def test_a_mount_outside_src_counts_as_none(self):
+        out = self.refuse(["/dev/vda2 ext4 x", "/dev/vda5 ext4 x"],
+                          [self.src("/dev/vda2"), "/dev/vda5 /run/bko-store/tty1/m0"])
+        self.assertIn("REASON=/dev/vda5 (ext4) is mounted at /run/bko-store/tty1/m0, not by the installed system", out)
+        self.assertIn("; WHY", out)
+        self.assertNotIn("WENT ON", out)
+        out = self.refuse(["/dev/vda2 ext4 x", "/dev/vda5 xfs x"], [self.src("/dev/vda2")])
+        self.assertIn("REASON=/dev/vda5 (xfs) isn't mounted by the installed system, so it wouldn't be backed up; WHY", out)
+
+    def test_a_partition_without_a_signature_stops_it(self):
+        out = self.refuse(["/dev/vda1 ext4 0x83", "/dev/vda3 - 0x83"], [self.src("/dev/vda1")])
+        self.assertIn("REASON=/dev/vda3 holds no filesystem", out)
+        self.assertNotIn("WENT ON", out)
+        out = self.refuse(["/dev/vda1 ext4 x", "/dev/vda3 - 0FC63DAF-8483-4772-8E79-3D69D8477DE4"], [self.src("/dev/vda1")])
+        self.assertIn("REASON=/dev/vda3 holds no filesystem", out)
+
+    def test_boot_loader_and_extended_partitions_go_on(self):
+        for pt in ("21686148-6449-6E6F-744E-656564454649", "0x5", "0xf", "0x85", "0x41"):
+            with self.subTest(pt):
+                out = self.refuse(["/dev/vda1 - " + pt, "/dev/vda2 ext4 x"], [self.src("/dev/vda2")])
+                self.assertIn("WENT ON", out)
+
+    def test_a_random_keys_partition_goes_on(self):
+        tab = "# <name> <device> <key> <options>\ncryptswap /dev/vda3 /dev/urandom swap,cipher=aes-xts-plain64\n"
+        out = self.refuse(["/dev/vda2 ext4 x", "/dev/vda3 - 0x82"], [self.src("/dev/vda2")], tab)
+        self.assertIn("WENT ON", out)
+        self.assertIn("/dev/vda3: a random key's", out)
+        # A passphrase's (plain dm-crypt /home) is still refused.
+        tab = "home /dev/vda3 none plain,cipher=aes-xts-plain64\n"
+        out = self.refuse(["/dev/vda2 ext4 x", "/dev/vda3 - 0x83"], [self.src("/dev/vda2")], tab)
+        self.assertIn("REASON=/dev/vda3 holds no filesystem", out)
 
 
 if __name__ == "__main__":

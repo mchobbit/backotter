@@ -614,36 +614,84 @@ refuse_dirty() {
     esac
 }
 
+# fstab_lines FSTAB: FSTAB's lines as findmnt -F reads them, sorted by mount
+# point (one before those under it): "TARGET SOURCE SPEC FSTYPE OPTIONS" a
+# line, the fields apart by \x1f (never in findmnt -P's output: read keeps an
+# empty field, as it doesn't between tabs), each as -P writes it (", \, $, `
+# and what isn't printable as \xNN; printf %b undoes it).  SPEC is the
+# device as the line names it (UUID=..., LABEL=..., PARTUUID=..., a path),
+# SOURCE that device here, a tag evaluated (-e): EMPTY when no device here
+# has it.  (findmnt -r writes that as an empty column, which read passes
+# over: the mount point was taken for the device, the type for the mount
+# point.)  Fails on a line -P doesn't write so.
+fstab_lines() {
+    local re='^SOURCE="([^"]*)" TARGET="([^"]*)" FSTYPE="([^"]*)" OPTIONS="([^"]*)"$'
+    local sp=$'\x1f' ev raw s t f o
+    (
+        exec 3< <(findmnt -F "$1" -enPo SOURCE,TARGET,FSTYPE,OPTIONS 2>>"$LOG") 4< <(findmnt -F "$1" -nPo SOURCE 2>>"$LOG")
+        while IFS= read -r ev <&3; do
+            [[ $ev =~ $re ]] || exit 1
+            s=${BASH_REMATCH[1]} t=${BASH_REMATCH[2]} f=${BASH_REMATCH[3]} o=${BASH_REMATCH[4]}
+            IFS= read -r raw <&4 && [[ $raw =~ ^SOURCE=\"([^\"]*)\"$ ]] || exit 1
+            printf '%s\n' "$t$sp$s$sp${BASH_REMATCH[1]}$sp$f$sp$o"
+        done
+        ! IFS= read -r raw <&4
+    ) | sort -t "$sp" -k1,1
+}
+
 # Mounts the installed system read-only at $SRC, by its own fstab, each device
 # read-only at block level first (ro_guard).  A line whose device isn't here
-# (a plain dm-crypt or VeraCrypt volume not opened, a disk not plugged in)
-# stops it, unless the line is noauto or nofail (the installed system boots
-# without it; refuse_unmounted still stops at its partition, if internal), or
-# its source is a file or folder of the installed system (loop, bind),
-# backed up as one.
+# (a plain dm-crypt or VeraCrypt volume not opened, a disk not plugged in, a
+# UUID=, LABEL= or PART* tag no device here has) stops it, unless the line
+# is noauto or nofail (the installed system boots without it;
+# refuse_unmounted still stops at its partition, if internal), its source is
+# a file or folder of the installed system (loop, bind), backed up as one,
+# or a mapping the installed system keys afresh from a random key at each
+# boot (random_key_map: a /tmp made anew; refuse_unmounted looks at its
+# partition).
 mount_installed() {
-    local root=$1 fs source target type opts real
+    local root=$1 fs source target spec type opts real what lines
     fs=$(lsblk -no FSTYPE "$root")
     refuse_dirty "$root" "$fs"
     ro_guard "$root"
     run mount -t "$fs" -o "$(ro_opts "$fs")" "$root" "$SRC" || die "can't mount $root"
-    while read -r source target type opts; do
+    lines=$(fstab_lines "$SRC/etc/fstab") || die "fstab: findmnt -F $SRC/etc/fstab -P gave a line $THIS can't read"
+    while IFS=$'\x1f' read -r target source spec type opts; do
+        [[ -n $target ]] || continue    # (no lines: <<< gives one, empty)
+        printf -v target '%b' "$target"
+        printf -v source '%b' "$source"
+        printf -v spec '%b' "$spec"
+        printf -v type '%b' "$type"
+        printf -v opts '%b' "$opts"
         case $type in
             swap | tmpfs | proc | sysfs | devpts | none | auto | squashfs | nfs* | cifs | efivarfs | debugfs) say "fstab: not mounting $target ($type)"; continue ;;
         esac
         [[ $target != / && $target != none ]] || continue
-        [[ $source == /* ]] || die "fstab: can't find the device for $target ($source)"
-        real=$(readlink -f "$source")
-        if [[ ! -b $real ]]; then
+        what=${source:-$spec}
+        if [[ -n $source ]]; then
+            [[ $source == /* ]] || die "fstab: can't find the device for $target ($source)"
+            real=$(readlink -f "$source")
+        else
+            real=
+        fi
+        if [[ -z $real || ! -b $real ]]; then
             case ",$opts," in
                 *,loop,* | *,bind,* | *,rbind,*)
-                    say "fstab: not mounting $target ($source isn't a device: a file or folder of the installed system, backed up as one)"
-                    continue ;;
+                    if [[ -n $source ]]; then
+                        say "fstab: not mounting $target ($source isn't a device: a file or folder of the installed system, backed up as one)"
+                        continue
+                    fi ;;
+            esac
+            if [[ -n $source ]] && random_key_map "$source"; then
+                say "fstab: not mounting $target ($source: a mapping made anew from a random key at each boot ($RANDOM_KEY_WHY): nothing to back up)"
+                continue
+            fi
+            case ",$opts," in
                 *,noauto,* | *,nofail,*)
-                    say "fstab: not mounting $target ($source isn't here; the installed system doesn't need it to boot: $opts)"
+                    say "fstab: not mounting $target ($what isn't here; the installed system doesn't need it to boot: $opts)"
                     continue ;;
             esac
-            die "fstab: $target's device $source isn't here (a volume not opened, as plain dm-crypt or VeraCrypt, or a disk not plugged in), so $target wouldn't be backed up"
+            die "fstab: $target's device $what isn't here (a volume not opened, as plain dm-crypt or VeraCrypt, or a disk not plugged in), so $target wouldn't be backed up"
         fi
         is_internal_dev "$real" || die "fstab: $target is on $real, which isn't an internal disk"
         fs=$(lsblk -no FSTYPE "$real")
@@ -651,7 +699,7 @@ mount_installed() {
         [[ -d $SRC$target ]] || die "fstab: $target has no mount point in the installed system"
         ro_guard "$real"
         run mount -t "$fs" -o "$(ro_opts "$fs")" "$real" "$SRC$target" || die "can't mount $real at $target"
-    done < <(findmnt -F "$SRC/etc/fstab" -enro SOURCE,TARGET,FSTYPE,OPTIONS | sort -k2,2)
+    done <<<"$lines"
 }
 
 # dev_path DEV: DEV's real path (readlink -f), else DEV as it is.
@@ -671,9 +719,9 @@ src_devs() {
 
 # random_key_srcs: the devices the installed system (at $SRC) keys afresh at
 # each boot from /dev/urandom or /dev/random (swap, or a /tmp made anew),
-# whose old bytes no one can read, so nothing to back up: "SPEC<TAB>WHERE" a
-# line, SPEC as the system names it (PARTUUID=..., PARTLABEL=..., a path),
-# WHERE what says so.  From its /etc/crypttab (a random key file); OpenRC's
+# whose old bytes no one can read, so nothing to back up: "SPEC<TAB>WHERE<TAB>
+# NAME" a line, SPEC as the system names it (PARTUUID=..., PARTLABEL=..., a
+# path), WHERE what says so, NAME the mapping it opens (/dev/mapper/NAME).  From its /etc/crypttab (a random key file); OpenRC's
 # /etc/conf.d/dmcrypt (Gentoo, Alpine, Artix: a swap= without options, keyed
 # -d /dev/urandom by default, or any target whose key or -d is one); and
 # NixOS's swapDevices.*.randomEncryption, a mkswap-*.service of
@@ -733,7 +781,7 @@ t = read("/etc/crypttab")
 for line in (t or "").splitlines():
     f = line.split()
     if len(f) >= 3 and not f[0].startswith("#") and f[2] in RANDOM:
-        out.append((f[1], "the installed system'"'"'s crypttab"))
+        out.append((f[1], "the installed system'"'"'s crypttab", f[0]))
 t = read("/etc/conf.d/dmcrypt")
 if t is not None:
     stanzas, cur = [], None
@@ -744,7 +792,7 @@ if t is not None:
         k, v = m.group(1), words(m.group(2))
         v = v[0] if v else ""
         if k in ("swap", "target"):
-            cur = {"kind": k}
+            cur = {"kind": k, "name": v}
             stanzas.append(cur)
         elif cur is not None:
             cur[k] = v
@@ -754,7 +802,7 @@ if t is not None:
         if not key and st["kind"] == "swap" and not opts.strip():
             key = "/dev/urandom"   # (dmcrypt: a swap= with no options is -c aes -h sha1 -d /dev/urandom)
         if src and key in RANDOM:
-            out.append((src, "its /etc/conf.d/dmcrypt"))
+            out.append((src, "its /etc/conf.d/dmcrypt", st["name"]))
 d = real("/etc/systemd/system")
 for unit in sorted(glob.glob(os.path.join(d, "mkswap-*.service")) if d else []):
     name = os.path.basename(unit)
@@ -773,9 +821,9 @@ for unit in sorted(glob.glob(os.path.join(d, "mkswap-*.service")) if d else []):
             plain = ws[1] == "plainOpen" or (ws[1] == "open" and ("--type=plain" in ws or
                                              any(a == "--type" and b == "plain" for a, b in zip(ws, ws[1:]))))
             if plain and key_of(ws) in RANDOM and ws[-2].startswith("/"):
-                out.append((ws[-2], "its NixOS swap unit " + name))
-for spec, where in out:
-    print(spec + "\t" + where)' "$SRC"
+                out.append((ws[-2], "its NixOS swap unit " + name, ws[-1]))
+for spec, where, name in out:
+    print(spec + "\t" + where + "\t" + name)' "$SRC"
 }
 
 # stable_dev SPEC: SPEC's path on the stick, when SPEC names the same
@@ -806,11 +854,32 @@ stable_dev() {
 # random key at each boot (random_key_srcs), named in a way that is sure to
 # be DEV here (stable_dev).  RANDOM_KEY_WHY: what says so.
 random_key_dev() {
-    local want spec where path
+    local want spec where name path
     want=$(dev_path "$1")
-    while IFS=$'\t' read -r spec where; do
+    while IFS=$'\t' read -r spec where name; do
         path=$(stable_dev "$spec") || continue
         [[ $(dev_path "$path") == "$want" ]] || continue
+        RANDOM_KEY_WHY=$where
+        return 0
+    done < <(random_key_srcs)
+    return 1
+}
+
+# random_key_map DEV: whether DEV, an fstab line's /dev/mapper/NAME (or
+# udev's /dev/disk/by-id/dm-name-NAME), is a mapping the installed system
+# opens afresh from a random key at each boot (random_key_srcs' NAME): a
+# /tmp made anew, never opened on the stick, nothing to back up.  Its
+# partition is refuse_unmounted's (random_key_dev).  RANDOM_KEY_WHY: what
+# says so.
+random_key_map() {
+    local m spec where name
+    case $1 in
+        /dev/mapper/?*) m=${1#/dev/mapper/} ;;
+        /dev/disk/by-id/dm-name-?*) m=${1#/dev/disk/by-id/dm-name-} ;;
+        *) return 1 ;;
+    esac
+    while IFS=$'\t' read -r spec where name; do
+        [[ $name == "$m" ]] || continue
         RANDOM_KEY_WHY=$where
         return 0
     done < <(random_key_srcs)

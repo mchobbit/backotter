@@ -369,7 +369,15 @@ class JobDirect(FuzzBase):
         self.assertFalse(os.path.exists(os.path.join(self.keep(), "corpus-new")))
         self.assertEqual(j.rec["new_inputs"], 2)
         run = next(c for c in self.calls() if c["argv"][2] == "build")
-        self.assertEqual(run["env"]["CARGO_TARGET_DIR"], FZ.warm_dir(FZ.NIGHTLY, plant=True))
+        # a plant's builds are read once: in the job's RAM dir, not 2 GB a canary on the host's SSD (smoke 0)
+        self.assertEqual({c["env"]["CARGO_TARGET_DIR"] for c in self.calls() if "CARGO_TARGET_DIR" in c["env"]},
+                         {os.path.join(j.ram, "warm", "fuzz")})
+        with mock.patch.object(LC, "replay_bin", return_value=(self.replay, self.tree)) as rb:
+            j.binp = None
+            with mock.patch.dict(os.environ):
+                os.environ.pop("OG2_REPLAY_BIN", None)
+                j.seeds(os.path.join(self.tmp, "seeds-ram"))
+        self.assertEqual(rb.call_args[0][2], os.path.join(j.ram, "warm", "replay-stable"))
 
     def test_master_cmins_merged_inputs_first(self):
         with mock.patch.dict(os.environ, {"OG2_CORPUS_MASTER": short_host()}):
@@ -778,6 +786,29 @@ class Consistency(og2test.Og2Case):
         self.assertEqual(r.returncode, 3)
         self.assertIn("not an overlaid copy", r.stderr)
 
+    def test_the_build_job(self):
+        """A run's first job on a host: what every fuzz job there would else build, with the memory that takes."""
+        self.assertIn("build", J.BUILT)
+        argv, why = H.handler_argv({"cls": "build", "target": "build.host"})
+        self.assertIsNone(why)
+        self.assertIn("build_main", argv[2])
+        seen = []
+
+        class R:
+            rc = 0
+
+            def cmd(self, argv, cwd=None, env=None, timeout=None):
+                seen.append((argv[1:], env))
+                return self.rc, "error: could not compile `bko-holt`" if self.rc else ""
+        with mock.patch.object(LC, "replay_bin", return_value=("/x", "/t")) as rb:
+            FZ.host_build("/t", R())
+        self.assertEqual([a for a, _ in seen], [["build", "json"], ["build", "time"]])
+        self.assertEqual({e["CARGO_TARGET_DIR"] for _, e in seen}, {FZ.warm_dir()})
+        self.assertTrue(rb.call_args[0][2].endswith("/warm/replay-stable"))
+        R.rc = 101
+        with self.assertRaisesRegex(Og2Error, "the fuzz build failed"):
+            FZ.host_build("/t", R())
+
     def test_minimize_tmin_gets_the_fuzz_env(self):
         tree = os.path.join(self.tmp, "wt")
         d = os.path.join(tree, RM.WORK_DIR, "minimize", "abcdef0123456789")
@@ -792,6 +823,10 @@ class Consistency(og2test.Og2Case):
         keep = os.path.join(self.tmp, "keep")
         RM.host_minimize(tree, keep, os.path.join(self.tmp, "ram"), ["abcdef0123456789"], 3600, runner=R(),
                          binp="/x/og2-replay", fuzz="/x/og2-fuzz")
+        self.assertFalse([s for s in seen if "tmin" in s[0]])     # the input does not crash here: no tmin
+        with mock.patch.object(FZ, "run_input", return_value=("fail", "")), mock.patch.object(RM, "_shows", return_value=True):
+            RM.host_minimize(tree, keep, os.path.join(self.tmp, "ram"), ["abcdef0123456789"], 3600, runner=R(),
+                             binp="/x/og2-replay", fuzz="/x/og2-fuzz")
         argv, env = next(s for s in seen if "tmin" in s[0])
         self.assertEqual(env["OG2_NIGHTLY"], FZ.NIGHTLY)
         self.assertEqual(env["CARGO_TARGET_DIR"], FZ.warm_dir())

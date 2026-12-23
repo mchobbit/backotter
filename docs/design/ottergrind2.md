@@ -666,7 +666,12 @@ fails, `regressed` (S1); passes, a new SIG (`SIG.2`).
 
 ### 5.3 Minimization
 
-A host job class in the window after the finding (Collect only indexes).
+A host job class. Collect only indexes; a fuzz finding is minimized in a
+window of its own right after the grind's dedup and before `og2 bundle`
+(`og2 minimize`, runs `RUNm1`, `RUNm2`: one SIG a job, on the grind's og2-wt
+and warm builds; it ends with its last job), so a fixer never starts from an
+unminimized input for want of time, in a one-cycle smoke either (smoke 0,
+2026-12-22: none of its 5 finds had a minimized input, a mark or a replay).
 
 | Finding | Minimizer | Cap |
 |---|---|---|
@@ -677,8 +682,10 @@ A host job class in the window after the finding (Collect only indexes).
 | Layout cases | `bs2 shrink`'s logic as a library, `BS2_NO_LEDGER=1` | as its tier |
 
 Every minimized case is replayed 3 times; under 3/3 it is `flaky` and still
-gets a fix (or a fork item). Over its cap or not reached in the next
-window: `unminimized`, and the fixer starts from the raw case.
+gets a fix (or a fork item). The raw case is replayed 3 times first: 0/3 is
+`flaky` without a tmin, or `fixed` when the replay ran a later commit than
+the finding's run. Over its cap or not reached in the windows given to it:
+`unminimized`, and the fixer starts from the raw case.
 
 **In the build that found it** (2026-12-22). A fuzz finding is minimized and
 replayed in its fuzz build (`og2-fuzz rerun`), and only there is its SIG
@@ -783,6 +790,12 @@ rest by the FILE of their CK:
   overflow becomes a second bundle for the same file, which starts after
   the first one commits.
 - Two live bundles never name the same file.
+- Not offered again: a SIG marked `user-item` (its fix changes restore
+  output, §9: `og2 user-item`; still open, in every report), and one whose
+  regress test already passes on the head (marked fixed; where only the fuzz
+  build shows it, held back for the next replay job, twice at most). A
+  launch's first `og2 bundle` (`--fresh`) lets go the bundles an earlier
+  launch left live. A fixture git already holds is never rewritten.
 - For every SIG it runs `og2 regress` first (§5.4), so the fixer starts
   with failing tests already written.
 - It writes `findings/bundles/cN-B/HANDOFF.md`, at most 6 KB. For each
@@ -874,7 +887,10 @@ item. With no fork change, `bin` moves only with holt or a new round.
 ### 7.1 Grind lanes
 
 `cmp-run.sh` holds a reservation for its whole job and never pre-empts
-(§2.24); `nice` only touches CPU. So the grind gets **lanes**: `og2
+(§2.24); `nice` only touches CPU. A host's first job in a window builds
+og2-wt (class `build`, 0.5 / 5: one rustc of holt under ASan peaks at 4.9
+GiB); the others start after it, so no build runs in zram under a fuzz job's
+2.5 (smoke 0: 2.4 GB of it a job). So the grind gets **lanes**: `og2
 dispatch` counts its own live jobs per host and never starts one past the
 host's lane. A lane is narrow while the net is live (any `.lock-*.json`
 family lock of this controller held, or a batch beacon on the host) and
@@ -911,8 +927,11 @@ goes in the log and in dispatch.json's `net`: `started`, `part`, `ended`
 (no t2 run live) or `waited-out`, with the runs; so a report can't claim a
 net that never ran (smoke 0, 2026-12-22). Walls are at
 most 60 min; when the net goes live mid-window, dispatch refills only the
-narrow lane, so a t2 reservation waits at most `BACKFILL_MAX` (30 min) plus
-one wall (§2.24), and waiting grind jobs leave by their
+narrow lane and tells the running jobs over it to end (but one within 5 min
+of its end; its unused share is given back, and it ends within about a minute
+and a half), so a t2 reservation waits minutes for them, not `BACKFILL_MAX`
+(30 min) plus one wall (§2.24): in smoke 0 a t2 job on copland waited 29 min
+46 s for four 60-min jobs. Waiting grind jobs leave by their
 `CMP_RESERVE_STOP=JOB/stop` (exit 75, re-queued). If the smoke sees a t2
 cell wait on the big hosts' narrow lane (at most 10 of 52 GiB, criterion
 4), it drops to 0, and VM replay moves to idle lanes and the freeze's gap
@@ -993,7 +1012,7 @@ pid to the pidfile (OtterGrind1's `... & echo $!` form still works).
 |---|---|
 | `testvm/ottergrind/ottergrind2.js` | a copy of ottergrind1.js's skeleton with the phases below and OG2's args; shared helpers stay duplicated (no edit to ottergrind1.js while OG1 may run). `FORK_FIXES = false` hard-wired, with no arg; the `ON_MAIN` grants of `vm-store publish` and new guests dropped. It keeps OtterGrind1's `M_FIX`: fixers, re-fixers and adversarial reviewers run as Opus at High effort (`model_fix` `opus`, `effort_fix` `high`), never max, xhigh or ultra; so do all its other agents (Start, Classify, lines review, stop, Close, waiters, scripted commands; `model_light` and `model_wait` `opus`, `effort_light` `high`; user, 2026-12-22). Its RULES say, on either branch: "No fork commits on either controller. A t2 row or og2 finding whose cause is in restic-bko or rustic-bko is Classify kind `user-fork` → `og2 fork-item`. No new guests, no vm-store publish." (§15 tests it) |
 | `testvm/ottergrind/preflight` | `--og2` (Phase 2) runs OG2-3's `testvm/og2/preflight-og2` (also `og2 preflight`): og2's controller dirs, `host-check` results not older than 7 days, no `OG2-PLANT` or `OG2-OVERLAY` in holt/ or rescue/ (nor og2-wt), the plants' and overlay's markers, no stray `*.wrap`. The preflight edit is held as `testvm/og2/phase2/preflight-og2.diff`, applied with Phase 2; OG2-12 only calls it |
-| `testvm/og2/og2` | `dispatch`, `status`, `stop`, `collect`, `dedup`, `bundle`, `regress`, `replay`, `fork-item`, `fork-prompt`, `check-weak`, `prove`, `grind`, `merge-findings`, `self-test`; host job classes `fuzz`, `prop`, `guest`, `fault`, `faultguest`, `rescuer`, `layout`, `san`, `mutants`, `minimize`, `replay`, `build` |
+| `testvm/og2/og2` | `dispatch`, `status`, `stop`, `stop-test`, `minimize`, `findings`, `user-item`, `bundle-done`, `collect`, `dedup`, `bundle`, `regress`, `replay`, `fork-item`, `fork-prompt`, `check-weak`, `prove`, `grind`, `merge-findings`, `self-test`; host job classes `fuzz`, `prop`, `guest`, `fault`, `faultguest`, `rescuer`, `layout`, `san`, `mutants`, `minimize`, `replay`, `build` |
 | CLS, FIX schemas | CLS adds kinds `weak-test`, `output-change`, `known`, `regressed`, `unminimized`, `user-fork` (any restic-bko or rustic-bko finding, og2's or a t2 row's), and `sig`, `source`, `bundle`, `merged_from`; FIX adds `regress_test` (the failing test written first), `bundle`, `sigs` and `swept` (instances fixed by step 2 of §5.6) |
 
 ### 8.3 Phases
@@ -1003,13 +1022,13 @@ pid to the pidfile (OtterGrind1's `... & echo $!` form still works).
 | 1 Guard | `farm-claim take`; refused: stop, nothing started |
 | 2 Prove | first cycle of a launch: `og2 prove --canary`, two plants (§10) rotated per launch; a miss stops the run before any grind |
 | 3 Cycles, `c` from `start`: Start (Opus High; user, 2026-12-22) | OtterGrind1's Start (claim, locks, beacons, on Bigfoot the merge of `origin/main` into `og2/<YYYYMMDD>`, `loop-wt`, sync and reproject, the due t2 words detached), then `og2 dispatch c --wall W --hosts GRIND_HOSTS --after-net 20m`, detached, pid in `cN.pids` with family `og2`. The window opens with `replay` and `minimize` jobs; console jobs first among the VM jobs (§11) |
-| Wait, Collect | scripted waiters on `cN.pids`; `og2 collect && og2 dedup` writes `out/cN-findings.tsv`; `og2 bundle c` writes the cycle's bundles and their HANDOFF.md, with the regress tests already written (§5.6) |
+| Wait, Collect | scripted waiters on `cN.pids`; `og2 collect && og2 dedup` writes `out/cN-findings.tsv`; in a smoke `og2 stop-test` (§17, criterion 5: a short dispatch TERMed in mid-run, its jobs' end timed, every host looked over); the minimize window (`og2 minimize c`, §5.3); `og2 bundle c` writes the cycle's bundles and their HANDOFF.md, with the regress tests already written (§5.6) |
 | Classify (Opus High; user, 2026-12-22) | t2's non-PASS rows as OtterGrind1, but a FAIL in a fork:\* or fork-root:\* gate layer (§2.30), or a stic or other cell, whose cause is in restic-bko or rustic-bko (not the harness) is `user-fork`, never a fixer's; og2 findings by bundle (§5.6): it may merge bundles or move a SIG out as flake, harness, upstream, infra, output-change, known or user-fork; it never splits a bundle |
 | Triage (background) | an Opus High fixer per bundle (`model_fix`, `effort_fix`; §5.6), at most `max_bundles` a cycle; it starts from HANDOFF.md with the regress tests written: root cause, smallest fix, the same pattern swept in the same file, local checks only (`holt-warm test CLAIM-og2-B`, a tag per fixer, CLAUDE.md:134; `og2 replay` of its SIGs); commit; then the sweep replay (scripted, §5.6) before the next bundle on that file; no farm rerun. weak-test: the test only, then `og2 check-weak`. output-change: a user item (§9). user-fork: `og2 fork-item SIG` (scripted, no agent), no code change, no fork touched (§12) |
 | Review | Opus High, read-only, when a commit touches non-test holt/src or restore output (CLAUDE.md:92-93); small bundles batched, at most 4 or 240 diff lines per reviewer, others one each (§5.6); S1/S2 go to one refixer, a second S1/S2 is a user item. A new `mutants-skip.tsv` line: a lines-review (Opus High; user, 2026-12-22) |
 | 4 Close | as OtterGrind1, plus the corpus merge and the fork items |
 | 5 Freeze | BkoTest2All as OtterGrind1 (no round to build), `og2 replay --all` beside it (§8.4) |
-| 6 Report | OtterGrind1's, plus per source slot-hours, targets, coverage end points, SIGs found, fixed and open, known-site counts, user items, weak tests, proofs, and "For the forks' team" listing every fork item and pointing to `out/fork-items/PROMPT.md` (`og2 fork-prompt`, §5.5). `smoke: true` skips the freeze |
+| 6 Report | OtterGrind1's, plus per source slot-hours, targets, coverage end points, SIGs found, fixed and open, known-site counts, user items, weak tests, proofs, and "For the forks' team" listing every fork item and pointing to `out/fork-items/PROMPT.md` (`og2 fork-prompt`, §5.5); after it the claim's release, whose result a scripted step adds to REPORT.md. An agent that dies on an API error is started once more after a pause (5 min) and told to look first at what the dead one left; the report lists them. `smoke: true` skips the freeze |
 
 ### 8.4 Cycle length, cutoff, freeze math
 

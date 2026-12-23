@@ -1336,10 +1336,11 @@ class SplashHarness(unittest.TestCase):
         base = names(BT.check_script("linux", "usb"))
         self.assertIn("serial-plain", base)
         for screen, ram, fw, want in (
-                ("splash", None, "uefi", ["splash-boot", "splash-quit", "console-font"]),
-                ("splash", None, "uefi-secureboot", ["splash-boot", "splash-quit", "console-font"]),
-                ("splash", None, "bios", ["splash-boot", "splash-quit", "console-font", "bios-simpledrm"]),
-                ("splash", "toram", "uefi", ["splash-boot", "splash-quit", "console-font", "toram-progress"]),
+                ("splash", None, "uefi", ["splash-boot", "splash-quit", "splash-watchdog", "console-font"]),
+                ("splash", None, "uefi-secureboot", ["splash-boot", "splash-quit", "splash-watchdog", "console-font"]),
+                ("splash", None, "bios", ["splash-boot", "splash-quit", "splash-watchdog", "console-font", "bios-simpledrm"]),
+                ("splash", "toram", "uefi", ["splash-boot", "splash-quit", "splash-watchdog", "console-font", "toram-progress",
+                                             "shutdown-hold"]),
                 ("safe", None, "bios", ["safe-plain", "safe-vgacon"]),
                 ("safe", None, "uefi", ["safe-plain"])):
             with self.subTest(screen=screen, ram=ram, fw=fw):
@@ -1352,6 +1353,13 @@ class SplashHarness(unittest.TestCase):
                 self.assertFalse([l for l in text.splitlines() if l.startswith("#") and "[splash" in l])
         self.assertNotIn("serial-plain", names(BT.check_script("linux", "usb", screen="splash", firmware="uefi")))
         self.assertIn("serial-plain", names(BT.check_script("linux", "usb", screen="safe", firmware="bios")))
+        # The splash watchdog: its own check on every splash boot, the opposite one on every other.
+        for kw, want in (({}, "no-splash-watchdog"), ({"ram": "toram"}, "no-splash-watchdog"),
+                         ({"screen": "safe", "firmware": "uefi"}, "no-splash-watchdog"),
+                         ({"screen": "splash", "firmware": "bios"}, "splash-watchdog"),
+                         ({"screen": "splash", "firmware": "uefi", "ram": "toram"}, "splash-watchdog")):
+            self.assertEqual([n for n in names(BT.check_script("linux", "usb", **kw)) if "watchdog" in n],
+                             [want], kw)
         # The run from RAM twin's checks leave out what reads the stick's /cdrom, the theme in the
         # initrd's archive among them.
         self.assertNotIn("initrd-plymouth", names(BT.check_script("linux", "usb", ram="toram", screen="splash",
@@ -2525,7 +2533,7 @@ class MakeImgMenu(unittest.TestCase):
 
     def test_amd64_splash_watchdog_in_the_initrd(self):
         # docs/design/plymouth.md, "Failure visibility": stick/initrd's watchdog, mode 755, the
-        # same bytes, and init-premount's ORDER: the stock lines, then the watchdog's.
+        # same bytes, and init-premount's ORDER: the watchdog's lines, then the stock ones.
         tmp, out, r = self.make("amd64", "--test")
         self.assertEqual(r.returncode, 0, r.stderr)
         extra = self.appended(tmp, out)
@@ -2541,12 +2549,11 @@ class MakeImgMenu(unittest.TestCase):
         with open(os.path.join(REPO, "stick", "initrd", WATCHDOG)) as f:
             self.assertEqual(body[WATCHDOG], f.read())
         self.assertEqual(body["scripts/init-premount/ORDER"],
-                         SLIM_INITRD["scripts/init-premount/ORDER"]
-                         + f'/{WATCHDOG} "$@"\n[ -e /conf/param.conf ] && . /conf/param.conf\n')
+                         f'/{WATCHDOG} "$@"\n[ -e /conf/param.conf ] && . /conf/param.conf\n'
+                         + SLIM_INITRD["scripts/init-premount/ORDER"])
 
     def test_amd64_splash_watchdog_needs_plymouths_order_line(self):
-        for order in ("", '/scripts/init-premount/plymouth "$@"',      # none; no newline at its end
-                      '/scripts/init-premount/plymouth "$@"\n' * 2):
+        for order in ("", '/scripts/init-premount/plymouth "$@"\n' * 2):
             with self.subTest(order=order):
                 tmp, out, r = self.make("amd64", initrd_over={"scripts/init-premount/ORDER": order})
                 self.assertNotEqual(r.returncode, 0)

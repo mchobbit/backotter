@@ -62,6 +62,11 @@ SMALL = ("job.json", "result.json", "findings.jsonl", "known-hits.tsv", "prove.j
 SPEC_KEYS = ("kind", "harness", "target", "budget_slot_min", "expect")
 
 
+# A fuzz plant's --reserve: 1.3 GB of build dirs and its corpus in RAM, and the 5 GiB one cold fuzz build of holt
+# peaks at (measured on clementi 2026-12-22; under 2.5 it went to zram, 2.4 GB of it).
+BUILD_ROOM = {"D": 3.0, "M": 5.0}
+
+
 def plants_dir():
     return os.path.join(OG2_DIR, "plants")
 
@@ -75,6 +80,11 @@ def unit_of(spec):
     """The plant job's unit: HARNESS a job class, or a budget item whose catalog has TARGET."""
     t = str(spec["target"]).replace("/", ".")
     extra = {"tags": spec.get("tags") or ()}
+    if spec.get("kind") == "patch":
+        cls = spec["harness"] if spec["harness"] in jobs.CLASSES else \
+            next((u["cls"] for u in jobs.CATALOG.get(spec["harness"]) or () if u["target"] == t), None)
+        if cls == "fuzz":                      # it builds the patched holt, fuzz and stable, in its RAM dir
+            spec = dict(spec, params=dict(BUILD_ROOM, **(spec.get("params") or {})))
     if spec["harness"] in jobs.CLASSES:
         return jobs.unit(spec["harness"], t, spec.get("guest"), **extra, **(spec.get("params") or {}))
     for u in jobs.CATALOG.get(spec["harness"]) or ():

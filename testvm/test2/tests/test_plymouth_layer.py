@@ -11,11 +11,13 @@ plymouth-theme-spinner 24.004.60+git20250831.4a3c171d-0ubuntu10.1 (dpkg-deb -c, 
 keymap-render, bgrt-fallback, a watermark.png that links to Ubuntu's logo, no
 emblem-warning.png), with install(1) made to drop -o and -g.  The splash watchdog runs
 under busybox sh (the initrd's shell) or, without busybox, bash, against a fake /proc
-(uptime, PID/comm and PID/stat, kept by a thread) and fake plymouthds (sleep(1)
+(uptime, PID/comm and PID/stat, kept by a thread, with PID 1's comm and the RAM copy's
+progress file as the test sets them) and fake plymouthds (sleep(1)
 processes), so on macOS too.  Runs with bash 3.2 too."""
 
 import os
 import re
+import shlex
 import shutil
 import signal
 import subprocess
@@ -397,7 +399,8 @@ class Units(unittest.TestCase):
             self.assertIn(u, ka["Unit"]["Before"].split())
         deadline = int(re.search(r"^DEADLINE=(\d+)$", WATCHDOG.read_text(), re.M).group(1))
         self.assertEqual(deadline, 240)
-        # key-access starts some 10-20 s into the boot; its 180 s and a margin.
+        # Counted from the switch to the real root; key-access starts some 5-10 s after it: its
+        # 180 s and a margin.
         self.assertLessEqual(int(ka["Service"]["TimeoutStartSec"]) + 30, deadline)
 
     # The base's own start timeouts (slim-20261220: plymouth-quit.service's TimeoutSec=20;
@@ -446,6 +449,7 @@ def shell_words(body):
         if not line or line.startswith("#"):
             continue
         line = re.sub(r"\$\(\(.*?\)\)", "0", line)       # arithmetic
+        line = re.sub(r'"[^"]*"', '""', line)            # a string's words are no commands
         m = re.match(r"case .* in\b(.*)$", line)
         if m:
             line = m.group(1).strip()
@@ -479,14 +483,17 @@ class WatchdogText(unittest.TestCase):
         loop = loop[loop.index("    while :; do\n"):]
         log = re.search(r"^log\(\) \{ (.*) \}$", self.text, re.M).group(1)
         for name, body in (("loop", loop), ("is_plymouthd", self.body("is_plymouthd")),
-                           ("now", self.body("now")), ("log", log)):
+                           ("find_plymouthds", self.body("find_plymouthds")), ("now", self.body("now")), ("copy_grew", self.body("copy_grew")), ("log", log)):
             with self.subTest(name=name):
                 code = "\n".join(ln for ln in body.splitlines() if not ln.strip().startswith("#"))
-                if name in ("is_plymouthd", "now"):
+                if name in ("is_plymouthd", "find_plymouthds", "now", "copy_grew"):
                     code = code.split("\n", 1)[1].rsplit("\n", 2)[0]     # the body, not the braces
                 self.assertLessEqual(set(shell_words(code)),
-                                     {"read", "kill", "log", "is_plymouthd", "now", "exit", "return",
-                                      "echo", ":"}, code)
+                                     {"read", "kill", "log", "is_plymouthd", "find_plymouthds", "now", "copy_grew", "exec", "for",
+                                      "exit", "return", "continue", "echo", ":"}, code)
+                # exec with a redirection alone, once: a program would replace the watcher.
+                self.assertEqual(re.findall(r"\bexec\b.*", code),
+                                 ['exec 5<"$PROGRESS"'] if name == "copy_grew" else [])
                 self.assertFalse(re.search(r"\$\((?!\()", code), code)     # $((...)) is no subshell
                 self.assertNotIn("`", code)
                 self.assertNotIn("/dev/", code)
@@ -494,18 +501,21 @@ class WatchdogText(unittest.TestCase):
 
     def test_its_paths_and_its_deadline(self):
         t = self.text
-        for line in ("DEADLINE=240", "CMDLINE=/proc/cmdline", "PROC=/proc", "PIDFILE=1/root/run/plymouth/pid",
-                     "FIFO=/backotter-splash-watchdog.fifo", "KMSG=/dev/kmsg", 'PREREQ="plymouth"'):
+        for line in ("DEADLINE=240", "START=30", "CMDLINE=/proc/cmdline", "PROC=/proc", "PIDFILE=1/root/run/plymouth/pid",
+                     "PROGRESS=1/root/run/backotter-toram-progress",
+                     "FIFO=/backotter-splash-watchdog.fifo", "KMSG=/dev/kmsg", 'PREREQ=""'):
             self.assertIn(f"\n{line}\n", t)
         # The kernel log, at level 4 (not on a quiet console); the FIFO and the log opened
         # before the loop; stdin, stdout and stderr /dev/null; SIGKILL by pid alone.
         self.assertIn('log() { echo "<4>backotter-splash-watchdog: $*" >&4; }', t)
-        self.assertIn('(watch_plymouthd "$p") </dev/null >/dev/null 2>&1 &\n', t)
+        self.assertIn('(watch_plymouthd) </dev/null >/dev/null 2>&1 &\n', t)
         self.assertEqual(t.count("kill -9 "), 1)
         self.assertIn('kill -9 "$pid"', t)
         self.assertTrue(os.access(WATCHDOG, os.X_OK))
         self.assertIn("read -t 1 _ <&3", t)
         self.assertIn('exec 3<>"$FIFO"', t)
+        # The file make-img.sh's copy_live_to writes, in the initrd's /run.
+        self.assertIn(">>/run/backotter-toram-progress\n", (STICK / "make-img.sh").read_text())
 
 
 WATCH_SH = shutil.which("busybox") or BASH
@@ -514,7 +524,7 @@ WATCH_SH = shutil.which("busybox") or BASH
 @unittest.skipUnless(WATCH_SH and shutil.which("mkfifo") and shutil.which("ps"), "needs busybox or bash, mkfifo, ps")
 class Watchdog(unittest.TestCase):
     """The watchdog run as init-premount runs it, on a fake /proc: "uptime" from a base the
-    test sets and the clock, and PID/comm and PID/stat for the test's fake plymouthds (sleep(1)
+    test sets and the clock, 1/comm "init" until switch(), and PID/comm and PID/stat for the test's fake plymouthds (sleep(1)
     processes, the test's children, plymouthd by the fake comm), gone once a daemon has died;
     the pid file in it."""
 
@@ -531,12 +541,15 @@ class Watchdog(unittest.TestCase):
         for old, new in (("CMDLINE=/proc/cmdline", f"CMDLINE={self.cmdline}"),
                          ("PROC=/proc", f"PROC={self.proc}"),
                          ("PIDFILE=1/root/run/plymouth/pid", "PIDFILE=run-plymouth-pid"),
+                         ("PROGRESS=1/root/run/backotter-toram-progress", "PROGRESS=run-toram-progress"),
                          ("FIFO=/backotter-splash-watchdog.fifo", f"FIFO={self.t}/fifo"),
                          ("KMSG=/dev/kmsg", f"KMSG={self.kmsg}")):
             self.assertIn(f"\n{old}\n", text)
             text = text.replace(f"\n{old}\n", f"\n{new}\n")
         self.script.write_text(text)
         self.kmsg.write_text("")                     # the device is there
+        (self.proc / "1").mkdir()
+        (self.proc / "1" / "comm").write_text("init\n")
         self.daemons = {}       # pid: (Popen, comm, state)
         self.base = 10.0
         self.t0 = time.monotonic()
@@ -597,6 +610,28 @@ class Watchdog(unittest.TestCase):
         with self.lock:
             self.daemons[p.pid] = (p, self.daemons[p.pid][1], "T")
 
+    def switch(self):
+        self.write(self.proc / "1" / "comm", "systemd\n")
+
+    def copied(self, kib, total=850944):
+        # A line of copy_live_to's, appended as its echo does.
+        with open(self.proc / "run-toram-progress", "a") as f:
+            f.write(f"{self.base:.2f} {kib} {total} {kib * 100 // total}\n")
+
+    def later(self, secs, dead=None):
+        # SECS more of uptime at once, then two polls of the watcher's (or DEAD's end).
+        self.uptime(self.base + time.monotonic() - self.t0 + secs)
+        if dead:
+            self.assertTrue(self.wait_for(lambda: dead.poll() is not None, 5), self.log())
+            self.assertEqual(dead.returncode, -signal.SIGKILL)
+        else:
+            time.sleep(1.5)
+
+    def watching(self):
+        self.start()
+        self.assertTrue(self.wait_for(lambda: "watching" in self.log(), 5), self.log())
+        time.sleep(1.2)
+
     def watchers(self):
         out = subprocess.run(["ps", "-A", "-o", "pid=,command="], capture_output=True, text=True).stdout
         return [int(ln.split()[0]) for ln in out.splitlines() if str(self.script) in ln]
@@ -628,32 +663,75 @@ class Watchdog(unittest.TestCase):
         self.assertEqual((self.watchers(), self.log()), ([], ""))
         self.assertIsNone(p.poll())
 
-    def test_no_running_plymouthd_does_nothing(self):
-        self.start()                                    # no pid file
-        self.assertEqual((self.watchers(), self.log()), ([], ""))
+    def test_a_plymouthd_that_never_starts_ends_it(self):
         other = self.daemon(comm="sleep")               # a pid that is no plymouthd
         self.start()
-        time.sleep(1.5)
-        self.assertEqual((self.watchers(), self.log()), ([], ""))
-        self.assertIsNone(other.poll())
+        time.sleep(2.5)
+        self.assertEqual((len(self.watchers()), self.log()), (1, ""))
         self.write(self.proc / "run-plymouth-pid", "12ab\n")
+        self.later(20)
+        self.assertEqual((len(self.watchers()), self.log()), (1, ""))
+        self.later(10)
+        self.assertEqual(self.watchers(), [])
+        self.assertRegex(self.log(), r"\A<4>backotter-splash-watchdog: no plymouthd seen in 30 s, by 4\d s of uptime: done\n\Z")
+        self.assertIsNone(other.poll())
+
+    def test_a_healthy_start_has_one_watching_line_and_no_quit(self):
+        # plymouthd's own fork: the parent, then both, then the child and its pid file.
         self.start()
-        self.assertEqual((self.watchers(), self.log()), ([], ""))
+        time.sleep(1.5)
+        parent = self.daemon(pidfile=False)
+        self.assertTrue(self.wait_for(lambda: f"watching plymouthd (pid {parent.pid})" in self.log(), 5), self.log())
+        child = self.daemon(pidfile=False)
+        time.sleep(1.2)
+        parent.terminate()
+        parent.wait()
+        time.sleep(1.2)                                 # the child alone, no pid file yet
+        self.write(self.proc / "run-plymouth-pid", f"{child.pid}\n")
+        time.sleep(1.2)
+        self.assertEqual(len(self.watchers()), 1)
+        self.assertEqual((self.log().count("\n"), self.log().count("watching plymouthd")), (1, 1), self.log())
+        child.terminate()
+        child.wait()
+        self.assertTrue(self.wait_for(lambda: not self.watchers(), 3))
+        self.assertEqual(self.log().count("\n"), 2)
+        self.assertIn(f"plymouthd (pid {child.pid}) has quit by", self.log())
+
+    def test_a_freeze_before_the_pid_file_kills_parent_and_child(self):
+        # The child froze before it wrote the pid file; the parent waits for it, and so does
+        # the init.  Another program is left alone.
+        self.start()
+        parent, child, other = self.daemon(pidfile=False), self.daemon(pidfile=False), self.daemon("plymouth", False)
+        self.stopped(child)
+        self.assertTrue(self.wait_for(lambda: "watching" in self.log(), 5), self.log())
+        self.later(200)
+        self.assertEqual((parent.poll(), child.poll()), (None, None), self.log())
+        self.later(40, dead=child)
+        self.assertTrue(self.wait_for(lambda: parent.poll() is not None, 5), self.log())
+        self.assertIsNone(other.poll())
+        self.assertRegex(self.log(), rf"plymouthd \(pid {child.pid}\) is still running at 2\d\d s of uptime, "
+                                     r"2\d\d s after the kernel's start, .*: killing it \(SIGKILL\)\n")
+        self.assertNotIn("can't kill", self.log())
+        time.sleep(1.5)
+        self.assertEqual(len(self.watchers()), 1)       # on for the real root's plymouthd
+        self.assertNotIn("has quit", self.log())
 
     def test_a_daemon_that_quits_ends_it_within_a_second_or_two(self):
         p = self.daemon()
         self.start()
         self.assertTrue(self.wait_for(lambda: "watching plymouthd" in self.log(), 5), self.log())
         self.assertIn(f"<4>backotter-splash-watchdog: watching plymouthd (pid {p.pid}): SIGKILL if it is "
-                      "still running at 240 s of uptime\n", self.log())
+                      "still running 240 s after the kernel's start, the RAM copy's last progress or the "
+                      "switch to the real root, whichever comes last\n", self.log())
         self.assertEqual(len(self.watchers()), 1)
         time.sleep(1)
         p.terminate()
         p.wait()
         self.assertTrue(self.wait_for(lambda: not self.watchers(), 3))
         self.assertNotIn("killing", self.log())
+        self.assertRegex(self.log(), rf"plymouthd \(pid {p.pid}\) has quit by \d+ s of uptime: done\n\Z")
 
-    def test_a_stopped_daemon_is_killed_at_240_s(self):
+    def test_a_daemon_stopped_in_the_initrd_is_killed_at_240_s(self):
         self.uptime(235.5)
         p = self.daemon()
         self.stopped(p)
@@ -664,8 +742,113 @@ class Watchdog(unittest.TestCase):
         self.assertTrue(self.wait_for(lambda: p.poll() is not None, 6))
         self.assertEqual(p.returncode, -signal.SIGKILL)
         self.assertRegex(self.log(), rf"plymouthd \(pid {p.pid}\) is still running at 24[01] s of uptime, "
-                                     r"and the consoles wait for it: killing it \(SIGKILL\)\n")
+                                     r"24[01] s after the kernel's start, and the boot waits for it: "
+                                     r"killing it \(SIGKILL\)\n")
+
+    def test_a_slow_copy_past_240_s_keeps_its_splash(self):
+        # About 1 MB/s, 750 s of copy, then the switch and a splash that quits: no kill.
+        self.uptime(20.0)
+        p = self.daemon()
+        self.watching()
+        for i in range(1, 6):
+            self.copied(i * 170188)
+            self.later(150)
+            self.assertIsNone(p.poll(), self.log())
+        self.assertGreater(self.base, 700)
+        self.switch()
+        self.later(1)
+        self.later(200)
+        self.assertIsNone(p.poll(), self.log())
+        self.assertRegex(self.log(), r"the switch to the real root, seen at 7\d\d s of uptime")
+        p.terminate()
+        p.wait()
         self.assertTrue(self.wait_for(lambda: not self.watchers(), 3))
+        self.assertNotIn("killing", self.log())
+        self.assertIn("has quit by", self.log())
+
+    def test_a_stalled_copy_is_killed(self):
+        # The stick is dead: the loop goes on writing lines, all with the same KIB.
+        self.uptime(20.0)
+        p = self.daemon()
+        self.watching()
+        self.copied(0)
+        self.copied(300000)
+        self.later(1)
+        for _ in range(2):
+            self.later(110)
+            self.copied(300000)
+            self.assertIsNone(p.poll(), self.log())
+        self.later(30, dead=p)
+        self.assertRegex(self.log(), r"24\d|25\d s after the RAM copy's last progress, and the boot waits")
+
+    def test_a_daemon_frozen_in_the_copy_is_killed_240_s_after_its_last_line(self):
+        # The loop waits for plymouthd's answer, so its lines stop; cp ends, and the line after it
+        # (100%) is the last: 240 s from there, since the boot waits for plymouthd's answer again.
+        self.uptime(100.0)
+        p = self.daemon()
+        self.watching()
+        self.copied(300000)
+        time.sleep(1.2)
+        self.stopped(p)
+        self.later(200)
+        self.copied(850940)
+        self.later(1)
+        self.later(200)
+        self.assertIsNone(p.poll(), self.log())
+        self.later(50, dead=p)
+        self.assertIn("s after the RAM copy's last progress", self.log())
+
+    def test_after_the_switch_the_limit_counts_from_it(self):
+        # A late switch: at 235 s.  The RAM copy's file counts no more.
+        self.uptime(230.0)
+        p = self.daemon()
+        self.watching()
+        self.switch()
+        self.later(3)
+        self.stopped(p)
+        self.later(200)
+        self.assertIsNone(p.poll(), self.log())
+        self.copied(400000)
+        self.later(40, dead=p)
+        self.assertRegex(self.log(), r"24\d s after the switch to the real root, and the boot waits for it")
+        self.assertTrue(self.wait_for(lambda: not self.watchers(), 3))
+
+    def killed_in_the_initrd(self):
+        self.uptime(230.0)
+        p = self.daemon()
+        self.stopped(p)
+        self.watching()
+        self.later(10, dead=p)
+        time.sleep(1.5)
+        self.assertEqual(len(self.watchers()), 1)       # on for the real root's plymouthd
+        self.switch()
+        time.sleep(1.5)
+
+    def test_after_a_kill_in_the_initrd_the_next_daemon_is_watched_too(self):
+        self.killed_in_the_initrd()
+        second = self.daemon()
+        self.stopped(second)
+        self.later(200)
+        self.assertIsNone(second.poll(), self.log())
+        self.later(50, dead=second)
+        self.assertEqual(self.log().count("killing it (SIGKILL)"), 2)
+        self.assertTrue(self.wait_for(lambda: not self.watchers(), 3))
+
+    def test_after_a_kill_in_the_initrd_it_ends_with_the_next_daemon(self):
+        self.killed_in_the_initrd()
+        second = self.daemon()
+        time.sleep(1.5)
+        second.terminate()
+        second.wait()
+        self.assertTrue(self.wait_for(lambda: not self.watchers(), 3))
+        self.assertEqual(self.log().count("killing it (SIGKILL)"), 1)
+        self.assertIn(f"plymouthd (pid {second.pid}) has quit", self.log())
+
+    def test_after_a_kill_in_the_initrd_with_no_next_daemon_it_ends_240_s_after_the_switch(self):
+        self.killed_in_the_initrd()
+        self.assertEqual(len(self.watchers()), 1)
+        self.later(245)
+        self.assertEqual(self.watchers(), [])
 
     def test_a_missing_pid_file_ends_nothing_and_a_new_daemon_is_followed(self):
         # While the init moves /run the pid file is gone; a daemon that plymouth-start.service
@@ -696,6 +879,192 @@ class Watchdog(unittest.TestCase):
         self.assertTrue(self.wait_for(lambda: not self.watchers(), 6))
         self.assertIsNone(p.poll())
         self.assertNotIn("killing", self.log())
+
+
+@unittest.skipUnless(WATCH_SH, "needs busybox or bash")
+class CopyOnAFrozenDaemon(unittest.TestCase):
+    """make-img.sh's RAM copy (copy_live_to's ours_cp) with a plymouthd that froze: plymouth's
+    client waits for its answer with no time limit."""
+
+    def test_the_lines_stop_the_copy_ends_and_the_boot_waits_for_the_kill(self):
+        # A daemon that freezes at the first percent holds the progress loop, so its lines stop
+        # (what the splash watchdog counts from), but not cp; the calls after cp hold the boot
+        # until the daemon is killed, and then the boot goes on.
+        m = re.search(r"ours_cp <<'EOF' \|\| true\n(.*?)^EOF\n", (STICK / "make-img.sh").read_text(), re.M | re.S)
+        t = Path(tempfile.mkdtemp(prefix="t2-frozen-copy-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        progress, killed, out = t / "progress", t / "killed", t / "out"
+        block = m.group(1).replace("/run/backotter-toram-progress", str(progress))
+        (t / "from" / "casper").mkdir(parents=True)
+        (t / "from" / ".disk").mkdir()
+        (t / "to").mkdir()
+        (t / "from" / "casper" / "base.squashfs").write_bytes(os.urandom(600 * 1024))
+        script = ('cut() { echo 12.00; }\n'                  # /proc/uptime
+                  'cp() { sleep 2.5; command cp "$@"; }\n'
+                  'plymouth() { case $1 in --ping|change-mode) [ ! -e "$KILLED" ] ;; '
+                  '*) while [ ! -e "$KILLED" ]; do sleep 0.1; done; return 1 ;; esac; }\n'
+                  'copytodev=ram copyfrom=$T/from copyto=$T/to LIVE_MEDIA_PATH=casper\n'
+                  + block + 'echo "the boot goes on"\n')
+        with open(out, "w") as f:
+            p = subprocess.Popen([WATCH_SH] + (["sh"] if WATCH_SH.endswith("busybox") else []) + ["-c", script],
+                                 stdout=f, stderr=subprocess.STDOUT, env=dict(os.environ, T=str(t), KILLED=str(killed)))
+        try:
+            rows = []
+            end = time.monotonic() + 20
+            while len(rows) < 2 and time.monotonic() < end:
+                time.sleep(0.1)
+                rows = [ln.split() for ln in progress.read_text().splitlines()] if progress.exists() else []
+            time.sleep(1.5)
+            rows = [ln.split() for ln in progress.read_text().splitlines()]
+            self.assertEqual([w[3] for w in rows], ["0", "100"], out.read_text())   # the loop's one, and cp's end
+            self.assertGreater(int(rows[1][1]), int(rows[0][1]))
+            self.assertEqual((t / "to" / "casper" / "base.squashfs").stat().st_size, 600 * 1024)
+            self.assertIsNone(p.poll())
+            self.assertEqual(out.read_text(), "")
+            killed.write_text("")
+            self.assertEqual(p.wait(10), 0)
+            self.assertEqual(out.read_text(), "the boot goes on\n")
+        finally:
+            killed.write_text("")
+            if p.poll() is None:
+                p.kill()
+                p.wait()
+
+
+class ShutdownHold(unittest.TestCase):
+    """screen-checks.sh's shutdown-hold: the unit it starts, and that unit's stop, run here."""
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(prefix="t2-hold-")
+        self.addCleanup(t.cleanup)
+        self.t = Path(t.name)
+        text = (STICK / "linux" / "screen-checks.sh").read_text()
+        line = [ln for ln in text.splitlines() if ln.startswith("[splash-toram] check shutdown-hold ")]
+        self.assertEqual(len(line), 1)
+        self.cmd = shlex.split(line[0].removeprefix("[splash-toram] "))[2]
+        # systemd-run keeps its arguments; systemctl shows them, and says the splash is up from its
+        # UP-th is-active on; sleep only notes its argument (but takes a moment)
+        self.tool("systemd-run", 'printf "%s\\n" "$@" >"$T/args"')
+        self.tool("systemctl", 'case "$*" in *ActiveState*) echo "${STATE:-active}" ;; '
+                  '*ExecStop*) grep "^ExecStop=" "$T/args" ;; '
+                  '"-q is-active plymouth-poweroff.service") echo x >>"$T/asked"; '
+                  'test "$(grep -c x "$T/asked")" -ge "$UP" ;; *) exit 9 ;; esac')
+        self.tool("timeout", 'shift; exec "$@"')
+        self.tool("sleep", 'echo "$1" >>"$T/slept"; exec /bin/sleep 0.05')
+
+    def tool(self, name, body):
+        f = self.t / "bin" / name
+        f.parent.mkdir(exist_ok=True)
+        f.write_text(f"#!/bin/sh\n{body}\n")
+        f.chmod(0o755)
+
+    def run_it(self, argv, **env):
+        return subprocess.run(argv, capture_output=True, text=True, timeout=60,
+                              env=dict(os.environ, T=str(self.t), PATH=f"{self.t}/bin:{os.environ['PATH']}", **env))
+
+    def stop_argv(self):
+        r = self.run_it([SH, "-c", self.cmd])
+        self.assertEqual((r.returncode, r.stderr), (0, ""), r.stdout)
+        args = (self.t / "args").read_text().splitlines()
+        self.assertIn("RemainAfterExit=yes", args)      # or the unit is gone before the power-off
+        self.assertEqual(args[-1], "/bin/true")
+        stop = [a.removeprefix("ExecStop=") for a in args if a.startswith("ExecStop=")]
+        self.assertEqual(len(stop), 1)
+        self.assertNotRegex(stop[0], r"[$%]")           # systemd would expand them
+        argv = shlex.split(stop[0])                     # as systemd splits it
+        self.assertEqual((argv[:2], len(argv)), (["/bin/bash", "-c"], 3))
+        return argv
+
+    def test_the_stop_waits_for_the_shutdown_splash_and_two_seconds(self):
+        r = self.run_it(self.stop_argv(), UP="4")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual((self.t / "slept").read_text().split(), ["0.2"] * 3 + ["2"])
+
+    def test_a_splash_that_never_comes_holds_it_for_a_time_only(self):
+        argv = self.stop_argv()
+        self.assertEqual(argv[2].count("SECONDS >= 15"), 1)
+        argv[2] = argv[2].replace("SECONDS >= 15", "SECONDS >= 1")
+        r = self.run_it(argv, UP="999999")
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertEqual((self.t / "slept").read_text().split()[-1], "2")
+
+    def test_no_unit_or_no_stop_fails(self):
+        self.assertNotEqual(self.run_it([SH, "-c", self.cmd], STATE="inactive").returncode, 0)
+        self.tool("systemd-run", ': >"$T/args"')
+        r = self.run_it([SH, "-c", self.cmd])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("its stop: nothing", r.stdout)
+
+
+class WatchdogChecks(unittest.TestCase):
+    """The image's checks of the watchdog (stick/linux/screen-checks.sh's splash-watchdog,
+    checks.sh's no-splash-watchdog), run as boot-test.py's check() does (sh -c), with a dmesg
+    and a /proc of the test's."""
+    W = "[    2.8] backotter-splash-watchdog: watching plymouthd (pid 199): SIGKILL if it is still running ...\n"
+    S = "[   12.1] backotter-splash-watchdog: the switch to the real root, seen at 12 s of uptime: 240 s from here\n"
+    Q = "[   18.9] backotter-splash-watchdog: plymouthd (pid 199) has quit by 18 s of uptime: done\n"
+    K = ("[  240.3] backotter-splash-watchdog: plymouthd (pid 199) is still running at 240 s of uptime, 240 s after "
+         "the kernel's start, and the boot waits for it: killing it (SIGKILL)\n")
+    N = "[    2.8] backotter-splash-watchdog: can't make /x.fifo: not watching plymouthd\n"
+    E = "[   33.9] backotter-splash-watchdog: no plymouthd seen in 30 s, by 33 s of uptime: done\n"
+    OTHER = "[    0.0] Linux version 7.3\n[    2.9] systemd[1]: watching plymouthd (pid 199)\n"
+
+    def run_check(self, file, name, dmesg, left=False):
+        text = (STICK / "linux" / file).read_text()
+        line = [ln for ln in text.splitlines() if re.match(rf"(\[splash\] )?check {name} ", ln)]
+        self.assertEqual(len(line), 1)
+        cmd = shlex.split(line[0].removeprefix("[splash] "))[2]
+        with tempfile.TemporaryDirectory(prefix="t2-wd-check-") as t:
+            t = Path(t)
+            (t / "dmesg.txt").write_text(dmesg)
+            tool = t / "bin" / "dmesg"
+            tool.parent.mkdir()
+            tool.write_text(f'#!/bin/sh\ncat "{t}/dmesg.txt"\n')
+            tool.chmod(0o755)
+            for pid, argv in ((1, "/sbin/init\0splash\0"), (77, f"sh\0-c\0{cmd}\0")) + (
+                    ((198, "/bin/sh\0/scripts/init-premount/backotter-splash-watchdog\0"),) if left else ()):
+                (t / "proc" / str(pid)).mkdir(parents=True)
+                (t / "proc" / str(pid) / "cmdline").write_text(argv)
+            self.assertEqual(cmd.count("/proc/["), 1)
+            r = subprocess.run([SH, "-c", cmd.replace("/proc/[", f"{t}/proc/[")], capture_output=True, text=True,
+                               env=dict(os.environ, PATH=f"{t}/bin:{os.environ['PATH']}"))
+        self.assertEqual(r.stderr, "")
+        return r.returncode == 0, r.stdout
+
+    def test_a_splash_boot_needs_the_watchdogs_lines(self):
+        ok = self.OTHER + self.W + self.S + self.Q
+        for what, dmesg, left, want in (
+                ("a healthy boot", ok, False, True),
+                ("no line at all", self.OTHER, False, False),
+                ("an empty kernel log", "", False, False),
+                ("it gave up at its start", self.OTHER + self.N, False, False),
+                ("plymouthd never started", self.OTHER + self.S + self.E, False, False),
+                ("it died before the switch", self.OTHER + self.W, False, False),
+                ("it died after the switch", self.OTHER + self.W + self.S, False, False),
+                ("it never saw the switch", self.OTHER + self.W + self.Q, False, False),
+                ("it killed", self.OTHER + self.W + self.K + self.S + self.Q, False, False),
+                ("it is still there", ok, True, False),
+                ("two of them", self.OTHER + self.W * 2 + self.S * 2 + self.Q * 2, False, False)):
+            with self.subTest(what=what):
+                got, out = self.run_check("screen-checks.sh", "splash-watchdog", dmesg, left)
+                self.assertEqual(got, want, out)
+                self.assertIn("kernel log: watching ", out)
+
+    def test_a_boot_with_no_splash_has_none(self):
+        for what, dmesg, left, want in (("none", self.OTHER, False, True), ("a line", self.OTHER + self.W, False, False),
+                                        ("a process", self.OTHER, True, False)):
+            with self.subTest(what=what):
+                got, out = self.run_check("checks.sh", "no-splash-watchdog", dmesg, left)
+                self.assertEqual(got, want, out)
+
+    def test_the_check_reads_the_scripts_own_words(self):
+        # The lines above are the script's: its log calls begin with these words.
+        t = WATCHDOG.read_text()
+        for words in ("watching plymouthd (pid $pid): SIGKILL", "the switch to the real root, seen at $secs s",
+                      "plymouthd (pid $pid) has quit by $secs s", ": not watching plymouthd\"",
+                      "no plymouthd seen in $START s, by $secs s"):
+            self.assertIn(words, t)
+        self.assertRegex(t, r'log "plymouthd \(pid \$pid\) is still running .*: killing it \(SIGKILL\)"')
 
 
 if __name__ == "__main__":

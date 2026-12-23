@@ -2,6 +2,10 @@
 tree, og2-targets' `og2-replay` built in it on stable (STABLE, §7.2: stable_env()), holt's and
 rescue's tests, offline.
 
+One process at a time has a tree's copy: copy_of() takes OG2_LOCAL/copy-KEY.lock and keeps it until
+the process ends, since a fresh copy replaces the one another may be building or testing in (two
+fixers replaying the checkout at once, smoke 0); the second waits, and says so on stderr.
+
 The base dir is OG2_LOCAL (default ~/backotter-work/og2-local, as plants/check-local.sh).  A tree
 that holds the overlay already (og2-wt, a plant copy) is used as it is; any other tree (the
 checkout) is copied first, by overlay/apply.sh --from TREE, to OG2_LOCAL/copy-KEY (KEY: the
@@ -13,10 +17,12 @@ Runner: the one place commands run (tests give a fake).  cmd(argv, cwd, env, tim
 output: stdout and stderr together).
 """
 
+import fcntl
 import glob
 import os
 import shutil
 import subprocess
+import sys
 
 from . import OG2_DIR, Og2Error, expand, sha256_hex
 
@@ -83,19 +89,41 @@ def overlaid(tree):
     return False
 
 
+_HELD = {}                                # copy dir -> its lock's fd, until this process ends
+
+
+def hold(dest):
+    """DEST (a copy-KEY dir) is this process's until it ends (its children do not inherit the lock)."""
+    if dest in _HELD:
+        return
+    fd = os.open(dest + ".lock", os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        print(f"og2: {dest}: another og2 is using this copy: waiting until it ends", file=sys.stderr, flush=True)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    _HELD[dest] = fd
+
+
 def copy_of(tree, runner, base=None):
     """An overlaid copy of TREE: TREE itself when overlaid, else a fresh OG2_LOCAL/copy-KEY."""
     if overlaid(tree):
         return tree
     base = base or local_dir()
     dest = os.path.join(base, f"copy-{key_of(tree)}")
-    shutil.rmtree(dest, ignore_errors=True)
     os.makedirs(base, exist_ok=True)
+    hold(dest)
+    shutil.rmtree(dest, ignore_errors=True)
     rc, out = runner.cmd(["sh", os.path.join(OG2_DIR, "overlay", "apply.sh"), "--from", tree, dest],
                          timeout=BUILD_TIMEOUT_S)
     if rc:
         raise Og2Error(f"overlay/apply.sh --from {tree} {dest}: exit {rc}: {out.strip()[-300:]}")
     return dest
+
+
+# og2-replay's build: checks and panics as a debug build has them, line numbers for its backtraces, no
+# incremental state and no variables' debuginfo (written to a host's SSD for each copy, read by nothing).
+LEAN = {"CARGO_INCREMENTAL": "0", "CARGO_PROFILE_DEV_DEBUG": "line-tables-only"}
 
 
 def replay_bin(tree, runner, base=None):
@@ -105,7 +133,7 @@ def replay_bin(tree, runner, base=None):
     td = os.path.join(base, f"target-{key_of(copy)}")
     rc, out = runner.cmd(["cargo", "build", "--offline", "--quiet", "--features", "overlay", "--manifest-path",
                           os.path.join(copy, "testvm", "og2", "targets", "Cargo.toml"), "--bin", "og2-replay"],
-                         env={"CARGO_TARGET_DIR": td, **stable_env()}, timeout=BUILD_TIMEOUT_S)
+                         env={"CARGO_TARGET_DIR": td, **LEAN, **stable_env()}, timeout=BUILD_TIMEOUT_S)
     if rc:
         raise Og2Error(f"og2-replay did not build in {copy}: {out.strip()[-600:]}")
     return os.path.join(td, "debug", "og2-replay"), copy

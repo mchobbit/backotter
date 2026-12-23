@@ -72,7 +72,8 @@
 #     splash (SCREEN below; docs/design/plymouth.md, "Kernel line per entry"),
 #     whose theme the initrd's appended archive carries, taken from the layer,
 #     with the splash watchdog (stick/initrd), which kills a plymouthd still
-#     running at 240 s of uptime
+#     running 240 s after the boot last got on (the kernel's start, the RAM
+#     copy's last growth, the switch to the real root)
 #   - adds /.disk/backotter.json, the image marker, and a third partition:
 #     256 MiB of FAT16 labelled BACKOTTER, the stick's writable config
 #     partition (see docs/design/stick-config.md), holding copies of the
@@ -908,9 +909,13 @@ EOF
         # on top, so the bar would stall at 95%), at most 99 until the copy is
         # done, and a line "UPTIME KIB TOTAL_KIB PERCENT" for each in
         # /run/backotter-toram-progress (moved into the system's /run), for the
-        # tests; then 100, an empty message and the boot-up mode again.  100 only
-        # when cp says the copy is whole: a failed copy (a full tmpfs) ends on
-        # its real percent, though casper goes on as stock casper does.  The
+        # tests and the splash watchdog, which gives the splash 240 s from the
+        # KIB's last growth.  plymouth's calls have no time limit of their own: a
+        # plymouthd that froze holds the loop at its next one, so the lines stop,
+        # and the calls after cp, until the watchdog kills it.  Then 100, an empty
+        # message and the boot-up mode again.  100 only when cp says the copy is
+        # whole: a failed copy (a full tmpfs) ends on its real percent, though
+        # casper goes on as stock casper does.  The
         # empty message clears the bar's "N% complete": two-step draws it as
         # the message line and keeps it through a mode change (it has no
         # hide-message), so it would stay over the spinner (PL10 F2).  The last
@@ -1051,22 +1056,26 @@ if [[ -n $SCREEN ]]; then
 fi
 # The splash watchdog (docs/design/plymouth.md, "Failure visibility"): a stuck
 # plymouthd blocks PID 1 itself, so no systemd unit can end it.  The guard is
-# stick/initrd's init-premount script, started right after plymouth's and left
+# stick/initrd's init-premount script, started right before plymouth's and left
 # in the background, outside systemd, through the switch to the real root;
-# it kills a plymouthd still running at 240 s of uptime.  The init runs only
+# it kills a plymouthd still running 240 s after the kernel's start, the RAM
+# copy's last growth (copy_live_to's /run/backotter-toram-progress, above) or
+# the switch to the real root, whichever is last.  The init runs only
 # what scripts/init-premount/ORDER lists (mkinitramfs writes it), so the
-# stock ORDER gets the watchdog's line after plymouth's.  With SCREEN only, as
+# stock ORDER gets the watchdog's line first, before plymouth's: the init waits
+# in plymouth's script for a plymouthd that freezes there.  With SCREEN only, as
 # the theme: no other entry boots a splash.
 watchdog=scripts/init-premount/backotter-splash-watchdog
 if [[ -n $SCREEN ]]; then
     premount_order=$(one '*/scripts/init-premount/ORDER')
-    [[ $(grep -cxF '/scripts/init-premount/plymouth "$@"' "$premount_order") -eq 1 &&
-        -z $(tail -c 1 "$premount_order") ]] ||
-        die "the slim's scripts/init-premount/ORDER doesn't run plymouth once, as mkinitramfs writes it: the splash watchdog's line goes after it (docs/design/plymouth.md, \"Failure visibility\")"
+    [[ $(grep -cxF '/scripts/init-premount/plymouth "$@"' "$premount_order") -eq 1 ]] ||
+        die "the slim's scripts/init-premount/ORDER doesn't run plymouth once, as mkinitramfs writes it: the splash watchdog's line goes before it (docs/design/plymouth.md, \"Failure visibility\")"
     mkdir -p "$stage/scripts/init-premount"
     cp -p "$premount_order" "$stage/scripts/init-premount/ORDER"
-    printf '%s\n' "/$watchdog \"\$@\"" '[ -e /conf/param.conf ] && . /conf/param.conf' \
-        >>"$stage/scripts/init-premount/ORDER"
+    {
+        printf '%s\n' "/$watchdog \"\$@\"" '[ -e /conf/param.conf ] && . /conf/param.conf'
+        cat "$premount_order"
+    } >"$stage/scripts/init-premount/ORDER"
     install -m 755 "$(dirname "$0")/initrd/$watchdog" "$stage/$watchdog" ||
         die "stick/initrd has no $watchdog"
     # After the switch the initrd's programs are gone (run-init deletes them),

@@ -54,7 +54,7 @@ and in UTC.
 | Lanes | `lanes` (an object, og2's lanes JSON) | Default og2's table (spec §7.1). |
 | Cycle | `cycle_hours` (12; smoke 5), `grind_hours` (cycle_hours - 2) | The grind window `W` of a cycle is min(grind_hours, cutoff - now - 30 min); under 30 min no grind. |
 | Bundles | `max_bundles` (12) | The runaway guard (spec §5.6). |
-| Canary | `canary_plants` (2; 0 skips the prove, only when the user says so) | `og2 prove --canary` before the first cycle of a launch. `prove_host` (default: `testvm/pick-host` over the grind hosts). |
+| Canary | `canary_plants` (2; 0 skips the prove, only when the user says so) | `og2 prove --canary` before the first cycle of a launch. `prove_host` (default: the grind hosts: `og2 prove` takes `pick-host`'s best). |
 | Bin round | `round` (default: the promoted round), `tools` (`restic=ABS,rustic=ABS`), `tool_versions` | The `[bb]` sources need `tools`, the round's binaries by absolute path. Never rebuilt or promoted. |
 | Cycle 1 | `c1_fresh` (default true; false for smoke) | Decision 9: set false when an OtterGrind1 freeze PASSed on the same head within 3 days; cycle 1 then runs only what is due. |
 | Smoke | `smoke` (false), `smoke_t2` (text) | §17: one cycle, no freeze; `smoke_t2` names the net words beside it (e.g. `GateTest2 stale` and three HoltTest2 cells). |
@@ -68,7 +68,8 @@ Other args, as OtterGrind1's: `repo`, `work`, `mac_root`, `og2_root`
 (all opus), `effort_light` and `effort_fix` (both high; the script refuses
 max, xhigh and ultra), `nightly` (`nightly-2026-10-31`), `wait_rounds`,
 `freeze_wait_rounds`, `usage_pause_pct`, `usage_wait_checks`, `claim_hours`,
-`max_agent_failures`, `launch` (the launch time, only to print the plan's
+`max_agent_failures`, `retry_pause_s` (300: before a dead agent's second
+start), `minimize_wall_min` (40), `stop_test` (true in a smoke), `launch` (the launch time, only to print the plan's
 figures). There is no `fork_fixes` arg: the script refuses one.
 
 Every agent runs as Opus at High effort (user, 2026-12-22): `model_fix` and
@@ -136,8 +137,10 @@ items from):
    and `testvm/og2/preflight-og2 --hosts GRIND_HOSTS` (a FAIL: nothing
    started); `farm-claim take` (purpose `OtterGrind2 LABEL until HARD_STOP`;
    refused: nothing started).
-2. **Prove** (first cycle of a launch): `og2 prove --canary --host H --run
-   og2-LABEL-prove-STAMP`, two plants rotated per launch (spec §10),
+2. **Prove** (first cycle of a launch): `og2 prove --canary --host
+   GRIND_HOSTS --run og2-LABEL-prove-STAMP` (og2 takes pick-host's best for
+   the plants' room, D 3 M 5; a fuzz plant's builds live in its RAM dir, not
+   on the SSD), two plants rotated per launch (spec §10),
    scripted and waited for. STAMP is the UTC time: the rotation counts the
    canary runs in `proofs.jsonl`, so each launch needs a run of its own. A
    miss stops the run before any grind; the claim is released.
@@ -194,13 +197,45 @@ items from):
      `runs/RUN/dispatch.json` is real use. A minimize job starts only when a
      SIG was waiting at the dispatch's start (open or regressed, from S1,
      with an input and no `min.json`: `og2 dispatch` says "N SIG(s) staged
-     for minimize jobs"): this window's finds are minimized in the next one
-     (spec §5.3). With none waiting there is no minimize job.
+     for minimize jobs"); this window's finds are minimized right after it
+     (Collect).
+
+     Each host's first job of a window is a build job (class `build`, D 0.5
+     M 5: one rustc of holt in the fuzz build takes 4.9 GiB, whatever cargo's
+     `-j`); its other lanes start when that has ended, seconds when the
+     builds are warm. So no build goes to zram under a fuzz job's M 2.5.
+
+     When the net goes live, every host is brought down to its narrow lane at
+     once (the small ones to nothing): waiting jobs leave and running ones
+     over the lane are told to end, but for those within 5 min of their end.
+     Their time is given back.
    - **Wait**: OtterGrind1's waiters on `cN.pids` (t2 runs and the grind).
-   - **Collect** (scripted): collect and dedup if the grind did not get
-     that far, `out/cN-findings.tsv`, then `og2 bundle C --run RUN
-     --max-bundles N [--last-cycle] --json > out/cN-bundles.json` (the
-     regress tests are written by it, spec §5.6).
+   - **Collect** (scripted), in this order:
+     1. collect and dedup if the grind did not get that far,
+        `out/cN-findings.tsv`;
+     2. in a smoke (or with `stop_test`), `og2 stop-test C --run RUN`: a
+        short S1 dispatch of its own (run `RUNstop`) on every grind host,
+        TERMed in mid-run; it measures when each host's last job ended
+        (limit 3 min), then looks on all six grind hosts for loop and dm devices,
+        mounts, og2 processes, `/mnt/bko-ram/og2-*` and what `janitor host
+        plan` does not classify. `runs/RUNstop/stop-test.json`,
+        `out/cN-stop-test.log`. About 10 min;
+     3. the minimize window, `og2 minimize C --run RUN --wall 40m
+        [--last-cycle]`: each open finding without a result gets a job of
+        its own (runs `RUNm1`, and `RUNm2` for what the first left): the raw
+        input replayed 3 times, `cargo fuzz tmin` (20 min at most), the
+        small one replayed 3 times. It ends with its last job, and starts
+        nothing when nothing waits. 0/3 is `flaky`, or `fixed` when a later
+        commit than the finding's was replayed. `--last-cycle` marks what is
+        left `unminimized`;
+     4. `og2 bundle C --run RUN --max-bundles N [--last-cycle] [--fresh]
+        --json > out/cN-bundles.json` (the regress tests are written by it,
+        spec §5.6). `--fresh`, in a launch's first cycle, lets go the bundles
+        an earlier launch left live. A SIG whose test passes on the head is
+        marked fixed, not offered;
+     5. `og2 findings --run RUN > out/cN-verdicts.txt`: each finding's
+        status, minimized input or mark, replays and regress test; `NO` and
+        exit 1 when one lacks a verdict.
    - **Classify** (Opus High): t2's non-PASS rows as OtterGrind1, plus kinds
      `output-change`, `known`, `user-fork` (a fork:\* or fork-root:\* gate
      FAIL, or any cell, caused in restic-bko or rustic-bko: one entry a
@@ -214,7 +249,9 @@ items from):
        fork-item SIG --round R --summary S --evidence F`, scripted, no
        agent, no code change. `--round` is one of the item's must-have
        fields: without it the item is incomplete (the t2-row form exits 1).
-     - `output-change`: a user item. `upstream`, `known`, `unminimized`:
+     - `output-change`: a user item, marked in the store too (`og2 user-item
+       SIG... --why TEXT [--patch FILE]`): it stays open, is reported, and
+       is never bundled again until `og2 user-item SIG --reopen`. `upstream`, `known`, `unminimized`:
        recorded.
      - other t2 rows: OtterGrind1's fixers and review.
      - bundles: at most `max_bundles` start (regressed first, then asan,
@@ -226,7 +263,9 @@ items from):
        its files, across cycles too). After each bundle commits, the sweep
        replay (`og2 replay --open --file FILE --bundle B --commit C
        --json`) marks closed SIGs; a later bundle whose SIGs are all closed
-       starts no fixer. A weak-test bundle (a surviving mutant) gets the
+       starts no fixer. A bundle whose fixer committed nothing or died is
+       closed (`og2 bundle-done`), so that its SIGs are offered again. A
+       weak-test bundle (a surviving mutant) gets the
        test only, then `og2 check-weak COMMIT`.
    - **Review** (Opus High, read-only, only when a commit touches non-test
      holt/src or restore output): the cycle's small bundles (one parser
@@ -234,6 +273,13 @@ items from):
      lines, no `load`, no `unsafe`, no restore output) in batches of at
      most 4 or 240 diff lines; every other bundle a reviewer of its own.
      S1/S2: one refix and a second review; S1/S2 again is a user item.
+   - **An agent that dies** (an API error; smoke 0 lost two fixers): the
+     script waits `retry_pause_s` (300 s) in a scripted sleep and starts it
+     once more, told to look first at what the dead one left uncommitted,
+     committed or running. Waiters and usage checks are not started again
+     (their loops go on). A scripted command is started once a launch, so a
+     second agent only waits for it. `died` in the result, NOTES.md and the
+     report list every such agent. An agent you skip counts as one too.
 4. **Close**: OtterGrind1's, plus that no grind is live and every fork item
    has its dir.
 5. **Freeze** (not in a smoke): BkoTest2All as OtterGrind1 (no bin round:
@@ -279,7 +325,9 @@ items from):
    only), SIGs found, fixed and open, bundles and those that waited, weak
    tests, the proofs, user items, and "For the forks' team" pointing to
    PROMPT.md. The S1-only run adds §17.1's data table; a smoke checks §17's
-   exit criteria one by one. Then `farm-claim release`.
+   exit criteria one by one. Then `farm-claim release`, whose exit code and
+   the `farm-claim show` after it are added to REPORT.md and NOTES.md under
+   "The farm claim after the run" (`out/claim.log` has the refreshes).
 
 ## Standing permissions and Never (spec §12)
 
@@ -322,7 +370,7 @@ The same steps without the Workflow tool, for a short run or a stuck
 workflow:
 1. `testvm/ottergrind/farm-claim take --owner LABEL --hours 8 --purpose
    'OtterGrind2 RUN until HARD_STOP'`; refresh it at least every few hours.
-2. `testvm/og2/og2 prove --canary --host H` (a miss: stop).
+2. `testvm/og2/og2 prove --canary --host H,H` (a miss: stop).
 3. The due t2 words, detached from loop-wt ([ottergrind1.md](ottergrind1.md)
    "The script", Start).
 4. `OG2_WORD=og2-grind testvm/og2/og2 grind C --wall 10h --hosts H,H
@@ -331,7 +379,9 @@ workflow:
    flags first with `og2 dispatch C --dry` (same flags, plus `--net live`
    or `--net idle`): it plans the window and asks no host.
 5. `testvm/ottergrind/t2-wait.sh cN.pids 520 GUARD`, repeated.
-6. `og2 bundle C --run RUN --json`; classify by hand; one High subagent per
+6. `og2 minimize C --run RUN --hosts H,H` (a smoke: `og2 stop-test C --run
+   RUN --hosts H,H` before it), then `og2 bundle C --run RUN --json` (add
+   `--fresh` in the first cycle), `og2 findings --run RUN`; classify by hand; one High subagent per
    bundle with the OG2 RULES (the script's `RULES` text) and its HANDOFF.md;
    `og2 fork-item` for every user-fork row; review as above.
 7. Close, Freeze, Report as the script (the freeze: `og2 replay --all`,
@@ -357,7 +407,18 @@ Smoke 0 runs S1 alone (after milestone 0), smoke 1 milestone 1's sources
 smoke 1 and 2 need `tools` for the `[bb]` items. A smoke's `cutoff` is given
 explicitly (report_by - 13 h makes no sense for a 5 h run). Its report
 checks §17's five exit criteria; a failed criterion is fixed and the smoke
-rerun.
+rerun. What each rests on:
+
+| # | Evidence |
+|---|---|
+| 1 | `out/prove.log`, the runs' `results.jsonl`, `out/cN-verdicts.txt` (`og2 findings`, the stop test's finds included) |
+| 2 | a bundle's regress test before and after its fix commit, `og2 replay` |
+| 3 | `og2 fork-prompt`, the pinned object's size and mtime |
+| 4 | `testvm/compare/wear-report.py` by `og2:` tag on each host; "swap rule" is t2's own (testvm/test2/README.md, `HostHolds`: more than 1 GiB swapped out in 10 min, zram counted, holds the host): a `swap rule:` note in a t2 report; cmp-run.sh's wait lines |
+| 5 | `runs/RUNstop/stop-test.json`, `out/claim.log`, REPORT.md's last section |
+
+The fixers' cargo builds are tagged `holt-warm:TAG`, not `og2:`; the report
+gives them as a figure of their own.
 
 The S1-only run (OG2-15a, §17.1) is the first real run: after smoke 0
 passed, on its own dated branch, two cycles:
@@ -392,7 +453,9 @@ canary.
 
 `~/backotter-work/og2-LABEL/`: NOTES.md (per cycle, bundles that waited,
 PAUSED/STOPPED), `out/` (`cN.pids`, `cN-*.log`, `cN-og2.log`,
-`cN-findings.tsv`, `cN-bundles.json`, `cN-explain-*.txt`, `budgets.json`,
+`cN-findings.tsv`, `cN-bundles.json`, `cN-verdicts.txt`, `cN-stop-test.log`,
+`cN-minimize.log`, `cN-bundle.log`, `user-item-BUNDLE.patch`, `launch.stamp`,
+`claim.log`, `cN-explain-*.txt`, `budgets.json`,
 `prove.log`, `freeze.pids`, `freeze-og2-replay.log`, `freeze-og2-vm.log`,
 `freeze-vm-budgets.json`, `freeze-vm-queue.txt`, `slot-hours.tsv`, `net.tsv`,
 `fuzz-table.json`, `fork-items/PROMPT.md`), REPORT.md. og2's store is
@@ -424,7 +487,8 @@ that only log, canned agents): a fork:rustic FAIL goes to `og2 fork-item`
 its own, an overflow bundle closed by the sweep, `max_bundles`, batch
 limits, refix and user item, a prove miss, smoke, the S1-only budget,
 budget items as sources, the freeze's VM replay shell (run against stubs),
-the report's slot-hours, and the cycles' and the freeze's grind flags
+the report's slot-hours, a dead agent's second start, the user items' marks,
+the minimize window and the stop test, the release in the report, and the cycles' and the freeze's grind flags
 against the real `og2 dispatch --dry`. No host is asked.
 
 ## Farm proofs that wait for Bigfoot

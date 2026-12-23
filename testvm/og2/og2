@@ -18,10 +18,27 @@
   og2 collect RUN [--hosts H,H]     the run's small results from the hosts, indexed
   og2 dedup RUN [--out PATH]        SIGs for the collected findings, the store's events, the TSV
   og2 bundle CYCLE [--run RUN] [--max-bundles 12] [--last-cycle] [--no-wait-min] [--tree T]
-                   [--no-regress] [--no-check] [--json]
+                   [--no-regress] [--no-check] [--fresh] [--json]
         the fixer bundles (§5.6, og2lib/bundle.py): open SIGs grouped by their cause key's file, at
         most 8 a bundle, no cause split, one live bundle a file, og2 regress run for each SIG,
-        findings/bundles/cN-B/HANDOFF.md (<= 6 KB); past --max-bundles the rest are deferred
+        findings/bundles/cN-B/HANDOFF.md (<= 6 KB); past --max-bundles the rest are deferred.  Not
+        bundled: user items, SIGs whose regress test passes on the head.  --fresh (a launch's first
+        cycle): bundles an earlier loop left live are closed first
+  og2 bundle-done BUNDLE --why TEXT   a bundle whose fixer committed nothing (a sweep closes the others)
+  og2 user-item SIG... (--why TEXT [--patch FILE] | --reopen)
+        open SIGs only the user can move (the fix changes what a restore writes, §9): never bundled
+        again, still replayed, fixed by the sweep once a commit fixes them; --reopen: a fixer's again
+  og2 minimize CYCLE --run RUN [--hosts H,H] [--wall 40m] [--passes 2] [--last-cycle]
+        after RUN's collect and dedup, before og2 bundle: the open findings with no minimize result, one a
+        job, in windows of their own (runs RUNm1, RUNm2; §5.3, og2lib/rm.py), collected and folded in.  Each
+        window ends with its last job.  Nothing to minimize: starts nothing.  --last-cycle: what is
+        left after the last pass is marked unminimized (no later window would take it).  Exit 5: stopped
+  og2 stop-test CYCLE --run RUN [--hosts H,H]   §17's criterion 5 (og2lib/stoptest.py): a short S1 dispatch of
+        its own (run RUNstop, og2-wt as it is), a TERM to it in mid-run, the seconds until every host's jobs
+        ended (limit 180), and what is left on all six grind hosts (og2-wt is pushed to those not in
+        --hosts).  Writes runs/RUNstop/stop-test.json; its findings are collected and deduped.  Exit 1: not met, or not shown for a host
+  og2 findings [--run RUN] [--json]   each open finding (RUN: that run's, by its findings.tsv): status, minimized
+        input or mark, replays, regress test (§17's criterion 1).  Exit 1: one has no verdict
   og2 regress SIG... [--tree T] [--no-check] [--json]
         a finding's regression test (§5.4, og2lib/regress.py): the fixture CRATE/tests/fixtures/og2/
         TARGET/SIG.bin and, where regress-calls.tsv has a call, a test in CRATE/tests/og2_regress.rs
@@ -45,9 +62,9 @@
   og2 grind CYCLE --wall W --hosts H,H   by hand (§8.8): dispatch, collect, dedup, ledger rows
   og2 merge-findings DIR            union another controller's store into ours (the user's OK)
   og2 ledger-flush RUN              write a run's held ledger rows once t2 knows family og2
-  og2 prove NAME... | --canary | --list   (--host H | --local) [--tools restic=ABS,rustic=ABS]
+  og2 prove NAME... | --canary | --list   (--host H[,H] | --local) [--tools restic=ABS,rustic=ABS]
         [--round-bin ABS] [--run RUN] [--no-sync] [--plants DIR --from TREE (--local only)]
-        planted bugs (§10, og2lib/plants.py): each plant's job on a throwaway copy (patch) or with
+        planted bugs (§10, og2lib/plants.py; --host H,H: pick-host's best for the plants' room): each plant's job on a throwaway copy (patch) or with
         its wrapper (wrap) on host H (or here), found or not, in the prove store OG2_ROOT/prove/RUN
         and OG2_ROOT/proofs.jsonl; the copy deleted.  --canary: two plants rotated per launch.
         Exit 0 every plant found, 1 one missed
@@ -213,6 +230,8 @@ def cmd_dispatch(a):
         if not a.no_sync:
             rec = WT.make(WT_DIR(), worktree=a.worktree)
             say(f"og2: og2-wt at {rec['commit'] or 'the working tree'}; overlay {rec['overlay'] or 'none yet'}")
+            from og2lib import write_json
+            write_json(os.path.join(C.run_dir(run), "wt.json"), rec)      # what this run's findings ran on
             staged = RM.stage(WT_DIR())
             if staged:
                 say(f"og2: {len(staged)} SIG(s) staged for minimize jobs")
@@ -237,9 +256,117 @@ def cmd_dispatch(a):
                                      S6.chain(RM.WorkHook(staged),
                                               S6.WorkHook(WT_DIR() if os.path.isdir(WT_DIR()) else WT.REPO))))
         return DP.Dispatcher(p, rem, hosts, run, mac_root(), before_start=FZ.before_start(rem, say=say),
-                             net=net).run_loop()
+                             net=net, build=bool({"fuzz", "minimize"} & set(classes))).run_loop()
     finally:
         lock.release()
+
+
+def cmd_minimize(a):
+    hosts = hosts_arg(a.hosts)
+    table = L.Table.load(a.lanes) if a.lanes else L.Table()
+    window_s = parse_duration(a.wall)
+    rc = 0
+    for n in range(1, a.passes + 1):
+        todo = RM.queue()
+        if not todo:
+            if n == 1:
+                say("og2 minimize: nothing to minimize")
+            break
+        rc = minimize_window(f"{a.run}m{n}", a.cycle, hosts, table, window_s)
+        if rc:
+            break
+    left = RM.queue()
+    if left and a.last_cycle:
+        recs = F.state()
+        F.add([F.status_event(s, "unminimized", f"no minimize result in {a.run}'s windows") for s in left
+               if recs[s]["status"] != "user-item"])
+        say(f"og2 minimize: no result, marked unminimized: {' '.join(left)}")
+    elif left:
+        say(f"og2 minimize: no result yet, for the next window: {' '.join(left)}")
+    return rc
+
+
+def minimize_window(run, cycle, hosts, table, window_s):
+    """One window of minimize jobs alone on og2-wt as it is (the grind's commit and warm builds); the dispatcher's
+    exit.  Its results are in the store after it."""
+    from og2lib import write_json
+    WT.refuse_leaks()
+    lock = DP.DispatchLock()
+    lock.acquire(run, cycle)
+    try:
+        rem = R.Remote()
+        if not os.path.isdir(WT_DIR()):
+            WT.make(WT_DIR())
+        write_json(os.path.join(C.run_dir(run), "wt.json"), read_json(os.path.join(WT_DIR(), ".og2-wt.json")) or {})
+        staged = RM.stage(WT_DIR())
+        for h, (rc, err) in WT.push(rem, hosts, WT_DIR()).items():
+            if rc:
+                raise Og2Error(f"{h}: og2-wt push failed: {err}")
+        say(f"og2: {run}: {len(staged)} SIG(s) to minimize")
+        now = time.time()
+        hook = RM.WorkHook(staged, per_job=1)
+        p = DP.Planner(table, hosts, {"RM": (len(staged) + 1) * window_s / B.HOUR}, run, cycle,
+                       now + window_s + B.CUTOFF_MARGIN_S, now + window_s, classes=["minimize"], work=hook)
+        rc = DP.Dispatcher(p, rem, hosts, run, mac_root(), poll=min(DP.POLL_S, 30), say=say,
+                           drain=lambda: not hook.todo, build=True).run_loop()
+    finally:
+        lock.release()
+    cmd_collect(argparse.Namespace(run=run, hosts=",".join(hosts), no_pull=False))
+    return rc
+
+
+def cmd_stop_test(a):
+    from og2lib import stoptest as ST, write_json
+    hosts, run = hosts_arg(a.hosts), f"{a.run}stop"
+    look = hosts + [h for h in L.GRIND_HOSTS if h not in hosts]
+    d = C.run_dir(run)
+    if os.path.exists(os.path.join(d, "stop-test.json")):
+        raise Og2Error(f"{run} was run already: its hosts' stop files would end a second one at once")
+    os.makedirs(d, exist_ok=True)
+    write_json(os.path.join(d, "stop-budgets.json"), {"S1": 2000})       # enough for a job on every lane
+    argv = [sys.executable, os.path.join(HERE, "og2"), "dispatch", str(a.cycle), "--run", run,
+            "--hosts", ",".join(hosts), "--wall", "40m", "--sources", "S1", "--classes", "fuzz",
+            "--budgets", os.path.join(d, "stop-budgets.json"), "--no-sync", "--no-rebalance"]
+
+    def launch():
+        with open(os.path.join(d, "stop-test.log"), "ab") as log:
+            return subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=log, stderr=log)
+    for h, (rc, err) in WT.push(R.Remote(), look[len(hosts):], WT_DIR()).items():       # only looked over, by its og2-host
+        if rc:
+            say(f"og2 stop-test: {h}: og2-wt push failed: {err}")
+    res = ST.run(R.Remote(timeout=60), hosts, run, launch, say=say, slow=R.Remote(timeout=700), look=look)
+    write_json(os.path.join(d, "stop-test.json"), res)
+    cmd_collect(argparse.Namespace(run=run, hosts=",".join(hosts), no_pull=False))
+    cmd_dedup(argparse.Namespace(run=run, out=None))
+    for line in ST.lines(res):
+        say(line)
+    return 0 if res["ok"] else 1
+
+
+def cmd_findings(a):
+    sigs = None
+    if a.run:
+        sigs = []
+        try:
+            with open(os.path.join(C.run_dir(a.run), "findings.tsv"), encoding="utf-8") as f:
+                head = f.readline().rstrip("\n").split("\t")
+                sigs = [dict(zip(head, ln.rstrip("\n").split("\t")))["sig"] for ln in f]
+        except OSError:
+            raise Og2Error(f"no findings.tsv of {a.run} (og2 dedup {a.run} first)")
+    rows = RM.verdicts(sigs, store_root(a))
+    bad = sum(r["ok"] is False for r in rows)
+    if a.json:
+        print(json.dumps(rows, indent=1, sort_keys=True))
+        return 1 if bad else 0
+    for r in rows:
+        size = f" {r['raw_bytes']} -> {r['bytes']} B" if r["bytes"] is not None else ""
+        say(f"{r['sig']}  {'ok' if r['ok'] else '-' if r['ok'] is None else 'NO':2}  {r['status']:11} "
+            f"{r['kind']}/{r['class'] or '-'} {r['target'] or '-'}  {r['minimized'] or 'not minimized'}{size}  "
+            f"replays {r['replays'] or 0}/{RM.REPLAYS}  regress test "
+            + ("fails on the head" if r["fails"] else "passes on the head" if r["fails"] is False else "not run")
+            + (f"  ({r['why']})" if r["why"] else ""))
+    say(f"og2 findings: {len(rows)}, {bad} without a verdict")
+    return 1 if bad else 0
 
 
 def WT_DIR():
@@ -288,7 +415,7 @@ def is_dispatch(pid):
             argv = [x.decode(errors="replace") for x in f.read().split(b"\0")]
     except OSError:
         return False
-    return any(os.path.basename(x) == "og2" and argv[i + 1] in ("dispatch", "grind")
+    return any(os.path.basename(x) == "og2" and argv[i + 1] in ("dispatch", "grind", "minimize")
                for i, x in enumerate(argv[:-1]))
 
 
@@ -335,7 +462,7 @@ def cmd_collect(a):
     ab = RM.absorb(a.run)
     if any(ab.values()):
         say(f"og2: minimize: {ab['minimized']} minimized, flaky {' '.join(ab['flaky']) or '-'}, unminimized "
-            f"{' '.join(ab['unminimized']) or '-'}; replay: regressed {' '.join(ab['regressed']) or '-'}")
+            f"{' '.join(ab['unminimized']) or '-'}, fixed since {' '.join(ab['gone']) or '-'}; replay: regressed {' '.join(ab['regressed']) or '-'}")
     return 0
 
 
@@ -399,7 +526,8 @@ def cmd_fork_item(a):
 
 def cmd_bundle(a):
     out = BU.make(a.cycle, root=store_root(a), run=a.run, max_bundles=a.max_bundles, last_cycle=a.last_cycle,
-                  wait_min=not a.no_wait_min, tree=a.tree, do_regress=not a.no_regress, do_check=not a.no_check)
+                  wait_min=not a.no_wait_min, tree=a.tree, do_regress=not a.no_regress, do_check=not a.no_check,
+                  fresh=a.fresh)
     if a.json:
         print(json.dumps(out, indent=1, sort_keys=True))
         return 0
@@ -410,7 +538,31 @@ def cmd_bundle(a):
     lo = out["left_out"]
     say(f"og2 bundle {a.cycle}: {len(out['bundles']) - len(out['waiting'])} started, {len(out['waiting'])} deferred; "
         f"left out: {len(lo['waiting_min'])} waiting for a minimizer, {len(lo['in_bundle'])} in live bundles, "
-        f"{len(lo['no_ck'])} with no cause key (fork items)")
+        f"{len(lo['no_ck'])} with no cause key (fork items), {len(lo['user_items'])} user items, "
+        f"{len(lo['fixed_on_head'])} fixed on the head already ({' '.join(lo['fixed_on_head']) or '-'}), "
+        f"{len(lo['replay_pending'])} for the next window's replay to decide ({' '.join(lo['replay_pending']) or '-'})")
+    return 0
+
+
+def cmd_bundle_done(a):
+    BU.mark_done(a.bundle, root=store_root(a), note=a.why)
+    say(f"og2: {a.bundle} done: {a.why}")
+    return 0
+
+
+def cmd_user_item(a):
+    root = store_root(a)
+    if a.reopen == bool(a.why):
+        raise Og2Error("og2 user-item: --why TEXT, or --reopen")
+    recs = F.state(root)
+    for s in a.sigs:
+        if a.reopen:
+            if recs.get(s, {}).get("status") != "user-item":
+                raise Og2Error(f"{s} is no user item")
+            F.set_status(s, "open", "reopened by hand", root=root)
+        else:
+            F.user_item(s, a.why, a.patch, root)
+        say(f"og2: {s}: {'open again' if a.reopen else 'a user item: ' + a.why}")
     return 0
 
 
@@ -564,7 +716,7 @@ def cmd_prove(a):
                 f"{why or st}")
         return 0
     if bool(a.host) == bool(a.local):
-        raise Og2Error("og2 prove: say where: --host H (a grind host) or --local (here)")
+        raise Og2Error("og2 prove: say where: --host H (a grind host; H,H: the best of them) or --local (here)")
     if (a.plants or a.src) and not a.local:
         raise Og2Error("--plants and --from are --local's (a host proves its og2-wt's plants)")
     names = PL.canary(pdir) if a.canary else list(a.names or ())
@@ -577,6 +729,13 @@ def cmd_prove(a):
         if why:
             raise Og2Error(f"--tools: {why}")
     WT.refuse_leaks()
+    if a.host and "," in a.host:
+        rs = [J.reserve_of(PL.unit_of(s)) for s in specs]
+        room, hs = (max(d for d, _ in rs), max(m for _, m in rs)), hosts_arg(a.host)
+        a.host = next(iter(R.Remote().pick_host(hs, room)), None)
+        if not a.host:
+            raise Og2Error(f"og2 prove: none of {','.join(hs)} has room for --reserve {room[0]:g} {room[1]:g} now")
+        say(f"og2 prove: on {a.host}")
     run = a.run or PL.new_run()
     store = PL.open_store(run, names)
     commit = None
@@ -742,6 +901,25 @@ def parser():
     disp_args(p, dry=False)
     p.add_argument("--tool-versions", help="restic-bko=ver:...,rustic-bko=ver:... for the rows' bin group")
     p.set_defaults(fn=cmd_grind)
+    p = sp.add_parser("minimize")
+    p.add_argument("cycle", type=int)
+    p.add_argument("--run", required=True, help="the cycle's grind run")
+    p.add_argument("--hosts")
+    p.add_argument("--wall", default="40m", help="a window's (default 40m); it ends with its last job")
+    p.add_argument("--passes", type=int, default=RM.MIN_ATTEMPTS)
+    p.add_argument("--lanes")
+    p.add_argument("--last-cycle", action="store_true", help="mark what is left unminimized")
+    p.set_defaults(fn=cmd_minimize)
+    p = sp.add_parser("stop-test")
+    p.add_argument("cycle", type=int)
+    p.add_argument("--run", required=True, help="the cycle's grind run")
+    p.add_argument("--hosts")
+    p.set_defaults(fn=cmd_stop_test)
+    p = sp.add_parser("findings")
+    p.add_argument("--run")
+    p.add_argument("--prove", metavar="RUN")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_findings)
     p = sp.add_parser("status")
     p.add_argument("run", nargs="?")
     p.add_argument("--probe", action="store_true")
@@ -786,7 +964,20 @@ def parser():
     p.add_argument("--no-check", action="store_true", help="write the regress tests, do not run them")
     p.add_argument("--prove", metavar="RUN")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--fresh", action="store_true", help="close the bundles an earlier loop left live first")
     p.set_defaults(fn=cmd_bundle)
+    p = sp.add_parser("bundle-done")
+    p.add_argument("bundle", metavar="BUNDLE")
+    p.add_argument("--why", required=True)
+    p.add_argument("--prove", metavar="RUN")
+    p.set_defaults(fn=cmd_bundle_done)
+    p = sp.add_parser("user-item")
+    p.add_argument("sigs", nargs="+", metavar="SIG")
+    p.add_argument("--why")
+    p.add_argument("--patch", help="the fix, kept as findings/SIG/user-item.patch")
+    p.add_argument("--reopen", action="store_true")
+    p.add_argument("--prove", metavar="RUN")
+    p.set_defaults(fn=cmd_user_item)
     p = sp.add_parser("regress")
     p.add_argument("sigs", nargs="+", metavar="SIG")
     p.add_argument("--tree", help="where the test goes (default the checkout; a plant's: a plant copy)")

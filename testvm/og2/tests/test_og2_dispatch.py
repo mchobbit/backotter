@@ -4,7 +4,9 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
+import threading
 import time
 import unittest
 from unittest import mock
@@ -218,6 +220,132 @@ class Live(og2test.Og2Case):
         self.assertEqual(len(stops), 2)          # both waiting jobs told to leave the line
         self.assertAlmostEqual(d.p.left["S1"], 2.0, places=3)    # their share back
         self.assertTrue(os.path.exists(lock))
+
+    def test_net_goes_live_the_wide_lanes_running_jobs_end(self):
+        """Smoke 0: a small host's four 60-min jobs kept a t2 cell waiting for 29 min 46 s."""
+        d = self.make({"S1": 12.0}, hosts=("copland", "cinqcent"))
+        d.poll = 60
+        for h in self.hosts:
+            self.rem.probes[h] = lambda run, h=h: {"jobs": [
+                {"job": j["job"], "status": "running", "cls": "fuzz", "reserve": j["reserve"], "slots": 1, "vm": False}
+                for j in d.started.values() if j["host"] == h]}
+        self.write(".lock-holt.json", {"pid": 1, "run": "t2-x"}, base=os.path.join(self.mac, "runs"))
+        t = {"n": 0}
+
+        def sleep(s):
+            self.clock.sleep(s)
+            t["n"] += 1
+            if t["n"] == 1:
+                small = [j for j in d.started.values() if j["host"] == "copland"]
+                self.assertEqual(len(small), 4)
+                small[0]["end_by"] = self.clock() + 200          # as good as done: left to it
+                t["left"] = small[0]["job"]
+            d.alive = lambda p: t["n"] >= 1
+            d.stop_flag = t["n"] >= 4
+        d.sleep = sleep
+        with mock.patch.object(DP, "STOP_WAIT_S", 30):
+            d.run_loop()
+        told = [c for c in self.rem.calls if c[0] == "run" and " stop og2-t-c1 fuzz-" in c[2]]
+        self.assertEqual(sorted(c[1] for c in told), ["cinqcent"] * 6 + ["copland"] * 3)      # each once
+        cinq = [j for j in d.started.values() if j["host"] == "cinqcent"]                      # it keeps its 2 slots
+        self.assertEqual(sum(not any(c[2].endswith(j["job"]) for c in told) for j in cinq), 2)
+        self.assertFalse([c for c in told if t["left"] in c[2]])
+
+    def test_a_term_is_seen_within_a_second_or_two(self):
+        """§17: a TERM's 3 minutes are the hosts' jobs', not a poll's 60 s sleep."""
+        d = self.make({"S1": 1.0})
+        real = DP.Dispatcher(d.p, self.rem, self.hosts, "og2-t-c1", self.mac)
+        old = signal.signal(signal.SIGTERM, real._term)
+        self.addCleanup(signal.signal, signal.SIGTERM, old)
+        threading.Timer(0.3, os.kill, (os.getpid(), signal.SIGTERM)).start()
+        t = time.monotonic()
+        real.sleep(20)
+        self.assertLess(time.monotonic() - t, 5)
+        self.assertTrue(real._stop_requested())
+        real.stopping = True                       # once it stops, its waits between probes are waits again
+        t = time.monotonic()
+        real.sleep(0.4)
+        self.assertGreaterEqual(time.monotonic() - t, 0.4)
+
+    def test_a_stop_waits_for_a_host_that_gives_no_answer(self):
+        d = self.make({"S1": 1.0}, hosts=("cage",))
+        answers = iter([{"error": "ssh: timed out"}, {"error": "ssh: timed out"}])
+        self.rem.probes["cage"] = lambda run: next(answers, {"jobs": []})
+        d.stop_flag = True
+        self.assertEqual(d.run_loop(), 5)
+        self.assertEqual(len([c for c in self.rem.calls if c[0] == "probe"]), 3)
+
+    def test_a_host_builds_before_it_grinds(self):
+        """The builds a head change makes due take 5 GiB: one job a host reserves them, and the fuzz jobs start after
+        it (smoke 0: they built under 3 GiB, 2.4 GB of it in zram, the others waiting for cargo's lock)."""
+        d = self.make({"S1": 8.0})
+        d.build = True
+        done = set()
+
+        def probe(host):
+            def f(run):
+                out = []
+                for j in d.started.values():
+                    if j["host"] == host:
+                        st = "done" if j["job"] in done or j["end_by"] <= self.clock() else "running"
+                        out.append({"job": j["job"], "status": st, "cls": j["cls"], "reserve": j["reserve"],
+                                    "slots": 1, "vm": False, "wall_s": 60, "verdict": "PASS"})
+                return {"jobs": out}
+            return f
+        for h in self.hosts:
+            self.rem.probes[h] = probe(h)
+        seen = []
+
+        def sleep(s):
+            self.clock.sleep(s)
+            seen.append((s, [(j["host"], j["cls"]) for j in d.started.values()]))
+            if len(seen) == 2:
+                done.update(k for k, j in d.started.items() if j["cls"] == "build" and j["host"] == "cage")
+        d.sleep = sleep
+        self.assertEqual(d.run_loop(), 0)
+        both = [("copland", "build"), ("cage", "build")]
+        self.assertEqual(sorted(seen[0][1]), sorted(both))
+        self.assertLessEqual(seen[0][0], 15)                     # looked at often: every slot waits for it
+        self.assertEqual({x for x in seen[2][1] if x not in both}, {("cage", "fuzz")})     # copland still builds
+        starts = [c[2] for c in self.rem.calls if c[0] == "start"]
+        self.assertEqual(sum("--reserve 0.5 5 " in x and ":build-build.host-" in x for x in starts), 2)
+        self.assertNotIn("BUILD", d.p.left)                      # no budget item's time
+        self.assertGreater(sum(x[1] == "fuzz" for x in seen[-1][1]), 4)
+
+    def test_a_stopped_build_is_built_again(self):
+        d = self.make({"S1": 1.0}, hosts=("cage",))
+        now, idle = self.clock(), {"cage": False}
+        first = d._builds(now, idle, {}, {})
+        self.assertEqual([j["cls"] for j in first], ["build"])
+        d.started[first[0]["job"]] = first[0]
+        probe = lambda st, v=None: {"cage": {"jobs": [{"job": first[0]["job"], "status": st, "verdict": v}]}}   # noqa: E731
+        self.assertEqual((d._builds(now, idle, {}, probe("running")), d.p.hosts), ([], []))
+        self.assertEqual((d._builds(now, idle, {}, probe("done", "HARNESS")), d.p.hosts), ([], ["cage"]))
+        self.assertEqual(len(d._builds(now, idle, {}, probe("done", "STOPPED"))), 1)
+        self.assertEqual(d.p.hosts, [])
+
+    def test_no_build_on_a_host_without_a_lane(self):
+        d = self.make({"S1": 1.0}, hosts=("copland", "cinqcent"), alive=lambda p: True)
+        d.build = True
+        self.write(".lock-holt.json", {"pid": 1, "run": "t2-x"}, base=os.path.join(self.mac, "runs"))
+        for h in self.hosts:
+            self.rem.probes[h] = self.running_probe(d)
+        d.sleep = lambda s: (self.clock.sleep(s), setattr(d, "stop_flag", True))
+        with mock.patch.object(DP, "STOP_WAIT_S", 30):
+            d.run_loop()
+        self.assertEqual([j["host"] for j in d.started.values()], ["cinqcent"])     # its narrow lane holds it
+
+    def test_a_drained_run_ends_with_its_last_job(self):
+        d = self.make({"S1": 1.0}, window_s=7200)
+        todo = [1]
+        d.p.work = lambda item, u, w: {} if todo and todo.pop() else None
+        d.drain = lambda: not todo
+        for h in self.hosts:
+            self.rem.probes[h] = self.running_probe(d)
+        self.assertEqual(d.run_loop(), 0)
+        self.assertEqual(len(d.started), 1)
+        j, = d.started.values()
+        self.assertTrue(j["end_by"] <= self.clock() < START + 7200, (j["end_by"], self.clock()))     # not before it
 
     def test_stop_file_touches_every_host(self):
         d = self.make({"S1": 1.0})

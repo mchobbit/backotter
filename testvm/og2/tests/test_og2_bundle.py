@@ -6,12 +6,15 @@ SIGs whose replay passes.  No cargo here: a fake runner stands in for og2-replay
 
 import json
 import os
+import select
 import shutil
+import subprocess
+import sys
 import unittest
 from unittest import mock
 
 import og2test
-from og2lib import Og2Error, bundle as BU, dispatch as DP, findings as F, jobs as J, lanes as L, regress as RG
+from og2lib import Og2Error, bundle as BU, dedup as D, dispatch as DP, findings as F, jobs as J, lanes as L, regress as RG
 from og2lib import fuzz as FZ, layouts as LAY, rm as RM, sig as S
 
 ASAN = "asan-heap-buffer-overflow"
@@ -216,6 +219,26 @@ class Regress(Store):
         self.assertTrue(os.path.isfile(os.path.join(tree, f"holt/tests/fixtures/og2/text/{s}.bin")))
         self.assertEqual(RG.record(s)["results"], {"fixture": "fail", "test": "fail"})
 
+    def test_a_fixture_git_has_is_left_as_it_is(self):
+        """Smoke 0: `og2 bundle` wrote a later, smaller input over a committed fixture, and its test failed."""
+        tree = self.tree()
+        s = self.add(crash("unescape", "parse_fstab"), data=b"\x01short")
+        rel = f"holt/tests/fixtures/og2/text/{s}.bin"
+        self.write(os.path.join("tree", rel), "the committed one")
+        git = ["git", "-C", tree, "-c", "user.name=t", "-c", "user.email=t@t"]
+        for a in (["init", "-q"], ["add", rel], ["commit", "-qm", "x"]):
+            subprocess.run(git + a, check=True, capture_output=True)
+        r = RG.regress(s, tree, runner=FakeRunner(), binp="/x/r")
+        with open(os.path.join(tree, rel)) as f:
+            self.assertEqual(f.read(), "the committed one")
+        self.assertTrue(r["fixture_kept"])
+        o = self.add(crash("unescape", "parse_swaps"), data=b"\x03new")      # git has none: written, and again
+        for _ in range(2):
+            RG.regress(o, tree, runner=FakeRunner(), binp="/x/r")
+            with open(os.path.join(tree, f"holt/tests/fixtures/og2/text/{o}.bin"), "rb") as f:
+                self.assertEqual(f.read(), b"\x03new")
+        self.assertNotIn("fixture_kept", RG.record(o))
+
     def test_pub_crate_goes_into_the_module(self):
         tree = self.tree()
         arm = RG.text_arms().index("blockdev::parse_udev*")
@@ -398,6 +421,146 @@ class Replay(Store):
         self.assertEqual((o["closed"], o["commit"]), ([s], "abc"))
 
 
+class OneCopyAtATime(Store):
+    """Two fixers replaying one tree share OG2_LOCAL/copy-KEY: the second waits for the first (smoke 0: it
+    removed the copy the first was building in)."""
+
+    def test_the_second_process_waits(self):
+        tree, base = self.tree(), os.path.join(self.tmp, "local")
+        code = ("import sys, time; sys.path.insert(0, sys.argv[1])\n"
+                "from og2lib import local as LC\n"
+                "class R:\n"
+                "    def cmd(self, argv, **k):\n"
+                "        import os; os.makedirs(argv[-1]); return 0, ''\n"
+                "LC.copy_of(sys.argv[2], R(), sys.argv[3]); LC.copy_of(sys.argv[2], R(), sys.argv[3])\n"
+                "print('has it', flush=True); sys.stdin.readline()\n")
+        argv = [sys.executable, "-c", code, og2test.OG2_DIR, tree, base]
+        kw = {"stdin": subprocess.PIPE, "stdout": subprocess.PIPE, "stderr": subprocess.PIPE, "text": True}
+
+        def line(f, secs=30):
+            self.assertTrue(select.select([f], [], [], secs)[0], "nothing said")
+            return f.readline()
+        a, b = subprocess.Popen(argv, **kw), None
+        self.addCleanup(lambda: [(p.kill(), p.communicate()) for p in (a, b) if p and p.returncode is None])
+        self.assertEqual(line(a.stdout), "has it\n")
+        b = subprocess.Popen(argv, **kw)
+        self.assertIn("waiting", line(b.stderr))
+        self.assertEqual(len(os.listdir(base)), 2)                # the copy and its lock: a's is still there
+        self.assertIsNone(b.poll())
+        a.communicate("\n", timeout=30)
+        self.assertEqual(line(b.stdout), "has it\n")
+        b.communicate("\n", timeout=30)
+        self.assertEqual(b.returncode, 0)
+
+    def test_the_stable_builds_are_lean(self):
+        """og2-replay's debug build wrote 1.1 GB a copy, most of it incremental state and full debuginfo."""
+        seen = {}
+
+        class R(FakeRunner):
+            def cmd(self, argv, cwd=None, env=None, timeout=None):
+                if argv[:2] == ["cargo", "build"]:
+                    seen.update(env)
+                return super().cmd(argv, cwd, env, timeout)
+        with mock.patch("og2lib.local.copy_of", lambda t, *a: t):
+            RM.LC.replay_bin(self.tree(), R(), self.tmp)
+        self.assertEqual((seen["CARGO_INCREMENTAL"], seen["CARGO_PROFILE_DEV_DEBUG"]), ("0", "line-tables-only"))
+
+
+class NotOfferedAgain(Store):
+    """What a fixer can do nothing about stays out of the bundles (smoke 0, before a rerun)."""
+
+    def files(self, out):
+        return [(b["file"], b["sigs"]) for b in out["bundles"]]
+
+    def test_a_user_item_is_never_bundled_and_closes_when_fixed(self):
+        tree = self.tree()
+        s = self.add(crash("unescape", "x"))
+        o = self.add(crash("f", "g", file="holt/src/json.rs"), target="holt.json", data=b"[")
+        patch = self.write("fix.patch", "diff\n")
+        rc, out, err = og2test.run_cli(["user-item", s, "--why", "changes release output", "--patch", patch])
+        self.assertEqual(rc, 0, err)
+        self.assertEqual(F.state()[s]["status"], "user-item")
+        self.assertTrue(os.path.isfile(os.path.join(F.sig_dir(s), "user-item.patch")))
+        for c in (1, 2):
+            out = BU.make(c, tree=tree, last_cycle=True, runner=FakeRunner(), binp="/x/r")
+            self.assertEqual(out["left_out"]["user_items"], [s])
+            self.assertNotIn(s, [x for b in out["bundles"] for x in b["sigs"]])
+            for b in out["bundles"]:
+                BU.mark_done(b["id"])
+        rows = D.run([{"host": "cage", "job": {"job": "j", "source": "S1", "target": "holt.text"},
+                       "raw": {"kind": "crash", "fields": crash("unescape", "x")}}])[0]
+        self.assertEqual((rows[0]["sig"], rows[0]["verdict"]), (s, "seen"))       # and seeing it again changes nothing
+        self.assertEqual(F.state()[s]["status"], "user-item")
+        res = RM.sweep("holt/src/mounts.rs", tree, runner=FakeRunner({f"{s}.bin": "pass", "crash-1": "pass"}),
+                       commit="c0ffee", binp="/x/r")
+        self.assertEqual(res["closed"], [s])                      # the user approved it, somebody fixed it
+        self.assertEqual(F.state()[o]["status"], "open")
+        rc, _, err = og2test.run_cli(["user-item", s, "--why", "x"])
+        self.assertEqual(rc, 2)
+        self.assertIn("fixed", err)
+
+    def test_reopen(self):
+        s = self.add(crash("unescape", "x"), status="user-item")
+        self.assertEqual(og2test.run_cli(["user-item", s, "--reopen"])[0], 0)
+        self.assertEqual(F.state()[s]["status"], "open")
+
+    def test_fixed_by_an_earlier_commit(self):
+        """Its regress test passes on the head: stable showed it when it was minimized, so it is fixed; where
+        that was never asked the next window's replay job, in the fuzz build, decides."""
+        tree = self.tree()
+        a = self.add(crash("unescape", "x"))
+        with open(os.path.join(F.sig_dir(a), "min.json"), "w") as f:
+            json.dump({"stable": "fail", "verdict": "minimized"}, f)
+        b = self.add(crash("f", "g", file="holt/src/json.rs"), target="holt.json", data=b"[")
+        c = self.add(crash("h", "i", file="holt/src/json.rs"), target="holt.json", data=b"]")
+        r = FakeRunner({f"{a}.bin": "pass", f"og2_{a}": "pass", f"{b}.bin": "pass", f"og2_{b}": "pass"})
+        out = BU.make(1, tree=tree, last_cycle=True, runner=r, binp="/x/r", run=None)
+        self.assertEqual(self.files(out), [("holt/src/json.rs", [c])])
+        self.assertEqual((out["left_out"]["fixed_on_head"], out["left_out"]["replay_pending"]), ([a], [b]))
+        self.assertEqual((F.state()[a]["status"], F.state()[b]["status"]), ("fixed", "open"))
+        self.assertEqual([x["sigs"] for x in BU.index().values()], [[c]])
+        with open(out["bundles"][0]["handoff"]) as f:
+            self.assertNotIn(b, f.read())
+        wt = os.path.join(self.tmp, "og2-wt")
+        RM.stage(wt)
+        self.assertEqual(os.listdir(os.path.join(wt, "og2-work", "replay")), [b])
+        BU.mark_done(out["bundles"][0]["id"])
+        out = BU.make(2, tree=tree, last_cycle=True, runner=r, binp="/x/r")        # not until that job has said
+        self.assertEqual(self.files(out), [("holt/src/json.rs", [c])])
+        BU.mark_done(out["bundles"][0]["id"])
+        from og2lib import collect as C
+        for run, res in (("og2-t-c2", "fail"),):
+            self.write("replay.jsonl", json.dumps({"sig": b, "kind": "fuzz", "result": res}) + "\n",
+                       base=os.path.join(C.run_dir(run), "hosts", "cage", "replay-1"))
+            RM.absorb(run)
+        out = BU.make(3, tree=tree, last_cycle=True, runner=r, binp="/x/r")        # it fails there: a fixer's
+        self.assertEqual(sorted(x for y in out["bundles"] for x in y["sigs"]), sorted([b, c]))
+
+    def test_pending_and_passing_there_is_fixed(self):
+        s = self.add(crash("unescape", "x"))
+        BU.make(1, tree=self.tree(), last_cycle=True, runner=FakeRunner({f"{s}.bin": "pass", f"og2_{s}": "pass"}),
+                binp="/x/r")
+        from og2lib import collect as C
+        self.write("replay.jsonl", json.dumps({"sig": s, "kind": "fuzz", "result": "pass"}) + "\n",
+                   base=os.path.join(C.run_dir("og2-t-c2"), "hosts", "cage", "replay-1"))
+        RM.absorb("og2-t-c2")
+        self.assertEqual(F.state()[s]["status"], "fixed")
+
+    def test_an_earlier_loops_live_bundles_are_let_go(self):
+        """A fixer that died or found nothing to do leaves its bundle live: its file would wait for ever."""
+        tree = self.tree()
+        s = self.add(crash("unescape", "x"))
+        b1 = BU.make(1, tree=tree, last_cycle=True, runner=FakeRunner(), binp="/x/r")["bundles"][0]["id"]
+        out = BU.make(1, tree=tree, last_cycle=True, runner=FakeRunner(), binp="/x/r")
+        self.assertEqual((out["bundles"], out["left_out"]["in_bundle"]), ([], [s]))
+        out = BU.make(1, tree=tree, last_cycle=True, runner=FakeRunner(), binp="/x/r", fresh=True)
+        self.assertEqual((out["bundles"][0]["sigs"], out["bundles"][0]["after"]), ([s], None))
+        self.assertEqual(BU.index()[b1]["status"], "done")
+        self.assertIn("an earlier loop", BU.index()[b1]["note"])
+        self.assertEqual(og2test.run_cli(["bundle-done", out["bundles"][0]["id"], "--why", "no fix"])[0], 0)
+        self.assertEqual(BU.index()[out["bundles"][0]["id"]]["status"], "done")
+
+
 class HostJobs(Store):
     def test_dispatch_plans_replay_and_minimize_dry_and_live(self):
         self.assertIn("replay", J.BUILT)
@@ -520,7 +683,8 @@ class HostJobs(Store):
     def test_a_finding_only_the_fuzz_build_shows_is_minimized_in_it(self):
         s, row, calls = self.minimize(ASAN, lambda size, n: ASAN_LOG)
         self.assertEqual((row["verdict"], row["replays"], row["stable"]), ("minimized", 3, None))
-        self.assertEqual(calls, ["build", "tmin"] + ["rerun"] * 3)        # and never on stable
+        self.assertEqual(calls, ["build"] + ["rerun"] * 3 + ["tmin"] + ["rerun"] * 3)      # and never on stable
+        self.assertEqual(row["raw_replays"], 3)
         self.assertEqual(F.state()[s]["status"], "open")
 
     def test_a_timeouts_stack_may_differ(self):
@@ -542,6 +706,130 @@ class HostJobs(Store):
     def test_the_raw_input_failing_3_of_3_is_not_flaky(self):
         s, row, _ = self.minimize(ASAN, lambda size, n: ASAN_LOG if size > 1 or n == 1 else "")
         self.assertEqual((row["verdict"], row["replays"], row["bytes"]), ("unminimized", 3, 100))
+
+    def test_one_that_no_longer_shows_is_not_minimized(self):
+        """0/3: flaky where its commit is the one that found it (or nobody knows), fixed since on a later one."""
+        s, row, calls = self.minimize(ASAN, lambda size, n: "")
+        self.assertEqual((row["verdict"], row["replays"], row["bytes"]), ("flaky", 0, 100))
+        self.assertNotIn("tmin", calls)
+        self.assertEqual(F.state()[s]["status"], "flaky")
+        from og2lib import collect as C
+        for found, at, want in (("c1", "c1", "flaky"), ("c0", "c1", "fixed")):
+            F.set_status(s, "open")
+            self.write("wt.json", {"commit": found}, base=C.run_dir("og2-t-c1"))
+            self.write("minimized.jsonl", json.dumps(dict(row, min=None, commit=at)) + "\n",
+                       base=os.path.join(C.run_dir("og2-t-c1m1"), "hosts", "cage", "minimize-1"))
+            ab = RM.absorb("og2-t-c1m1")
+            self.assertEqual(F.state()[s]["status"], want)
+            self.assertEqual(ab["gone"], [s] if want == "fixed" else [])
+
+    def test_each_row_is_kept_as_it_comes(self):
+        """A job that is stopped (the net went live, a TERM) keeps what it has."""
+        tree, keep = os.path.join(self.tmp, "wt"), os.path.join(self.tmp, "keep")
+        sigs = ["a" * 16, "b" * 16]
+        for s in sigs:
+            self.write(f"wt/og2-work/minimize/{s}/meta.json", {"sig": s, "target": "text"})
+            self.write(f"wt/og2-work/minimize/{s}/input.bin", "x")
+
+        class R(FakeRunner):
+            def cmd(self, argv, cwd=None, env=None, timeout=None):
+                if argv[1] == "build" and self.calls:
+                    raise KeyboardInterrupt
+                self.calls.append(argv)
+                return 0, ""
+        with self.assertRaises(KeyboardInterrupt):
+            RM.host_minimize(tree, keep, os.path.join(self.tmp, "ram"), sigs, 3600, runner=R(), binp="/x/r", fuzz="/x/f")
+        with open(os.path.join(keep, "minimized.jsonl")) as f:
+            self.assertEqual([json.loads(x)["sig"] for x in f], sigs[:1])
+
+    def window(self, sigs, answer, argv=()):
+        """`og2 minimize 1 --run og2-t-c1` in-process: the host's jobs end as soon as they start, ANSWER(sig, run)
+        their row's fields (None: no row).  (exit, stdout, the jobs)."""
+        jobs = []
+        case = self
+
+        class Rem(og2test.FakeRemote):
+            def start(self, host, cmd, log):
+                import base64
+                import re
+                j = json.loads(base64.b64decode(re.search(r"printf %s (\S+) \| base64 -d", cmd).group(1)))
+                jobs.append(j)
+                return 0, "started", ""
+
+            def probe(self, host, run):
+                return {"jobs": [{"job": j["job"], "status": "done", "verdict": "PASS", "wall_s": 60} for j in jobs
+                                 if j["run"] == run and j["host"] == host]}
+
+            def pull(self, host, src, dst, filters=(), max_size=None):
+                run = os.path.basename(src.rstrip("/"))
+                for j in jobs:
+                    if j["run"] == run and j["host"] == host:
+                        rows = [dict(answer(s, run), sig=s) for s in j["params"].get("sigs") or () if answer(s, run)]
+                        case.write("minimized.jsonl", "".join(json.dumps(r) + "\n" for r in rows),
+                                   base=os.path.join(dst, j["job"]))
+                return 0, "", ""
+        os.makedirs(os.path.join(self.tmp, "og2-wt", "holt"), exist_ok=True)
+        with mock.patch("og2lib.wt.refuse_leaks"), mock.patch("og2lib.remote.Remote", Rem), \
+                mock.patch("og2lib.wt.push", return_value={}), mock.patch("og2lib.dispatch.POLL_S", 0.01):
+            rc, out, err = og2test.run_cli(["minimize", "1", "--run", "og2-t-c1", "--hosts", "cage,copland", *argv])
+        self.assertNotIn("Traceback", err)
+        return rc, out + err, [j for j in jobs if j["cls"] != "build"]
+
+    def test_the_minimize_window(self):
+        """Criterion 1: every new finding is minimized and replayed 3 times before a fixer starts, or marked."""
+        ids = [self.add(crash("unescape", f"c{i}"), data=b"x%d" % i) for i in range(4)]
+        for s in ids:
+            os.remove(os.path.join(F.sig_dir(s), "min.json"))
+        from og2lib import collect as C
+        self.write("findings.tsv", "sig\tverdict\n" + "".join(f"{s}\tnew\n" for s in ids), base=C.run_dir("og2-t-c1"))
+        rc, out, _ = og2test.run_cli(["findings", "--run", "og2-t-c1"])
+        self.assertEqual(rc, 1, out)                              # as smoke 0 left them
+        a, b, c, d = ids
+
+        def answer(s, run):
+            return {a: {"verdict": "minimized", "replays": 3, "raw_bytes": 9, "bytes": 2},
+                    b: {"verdict": "flaky", "replays": 1, "raw_bytes": 9, "bytes": 9},
+                    c: {"verdict": "unminimized", "replays": 3, "raw_bytes": 9, "bytes": 9} if run.endswith("m2") else None,
+                    }.get(s)
+        rc, out, jobs = self.window(ids, answer, ["--last-cycle"])
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([len(j["params"]["sigs"]) for j in jobs], [1] * 6)        # one a job; c and d twice
+        self.assertEqual({j["run"] for j in jobs}, {"og2-t-c1m1", "og2-t-c1m2"})
+        self.assertEqual({j["cls"] for j in jobs}, {"minimize"})
+        st = F.state()
+        self.assertEqual([st[s]["status"] for s in ids], ["open", "flaky", "unminimized", "unminimized"])
+        rc, out, _ = og2test.run_cli(["findings", "--run", "og2-t-c1", "--json"])
+        rows = {r["sig"]: r for r in json.loads(out)}
+        self.assertEqual([rows[s]["ok"] for s in ids], [True, True, True, False])      # d was never replayed: said
+        self.assertEqual(rc, 1)
+        self.assertEqual((rows[a]["minimized"], rows[a]["replays"], rows[a]["bytes"]), ("minimized", 3, 2))
+        rc, out, _ = og2test.run_cli(["findings", "--run", "og2-t-c1"])
+        self.assertRegex(out, rf"{a}\s.*minimized 9 -> 2.*3/3")
+        self.assertRegex(out, rf"{d}\s.*NO")
+
+    def test_a_user_item_is_minimized_and_stays_the_users(self):
+        a, b = (self.add(crash("unescape", x), data=x.encode()) for x in ("x", "y"))
+        for s in (a, b):
+            os.remove(os.path.join(F.sig_dir(s), "min.json"))
+            F.user_item(s, "changes the plan", None, None)
+        rc, out, jobs = self.window([a, b], lambda s, run: {"verdict": "unminimized", "replays": 3, "raw_bytes": 9,
+                                                            "bytes": 9} if s == a else None, ["--last-cycle"])
+        self.assertEqual((rc, len(jobs)), (0, 3), out)
+        self.assertEqual([F.state()[s]["status"] for s in (a, b)], ["user-item"] * 2)
+        self.assertEqual([r["ok"] for r in RM.verdicts([a, b])], [True, False])
+
+    def test_nothing_to_minimize_starts_nothing(self):
+        self.add(crash("unescape", "x"))
+        rc, out, jobs = self.window([], lambda *a: None)
+        self.assertEqual((rc, jobs), (0, []))
+        self.assertIn("nothing to minimize", out)
+
+    def test_one_not_reached_waits_for_the_next_window(self):
+        s = self.add(crash("unescape", "x"))
+        os.remove(os.path.join(F.sig_dir(s), "min.json"))
+        rc, out, jobs = self.window([s], lambda *a: None, ["--passes", "1"])       # not the last cycle
+        self.assertEqual((rc, len(jobs), F.state()[s]["status"]), (0, 1, "open"))
+        self.assertIn(s, out)
 
     def test_a_fuzz_build_that_does_not_run_says_nothing(self):
         with self.assertRaises(Og2Error) as cm:

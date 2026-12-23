@@ -198,9 +198,10 @@ next frame the splash; the pair tried again, while the splash comes back, until 
 messages show) and splash-shutdown (the power-off typed before the verdicts: QEMU gone within 90 s,
 and a frame of the shutdown splash meanwhile); for "safe": safe-no-splash.  The guest's
 linux/screen-checks.sh, its lines for the boot (screen_tags: splash-boot, splash-quit,
-console-font; toram-progress with --toram; bios-simpledrm under BIOS; safe-plain, and under BIOS
-safe-vgacon), and none of checks.sh's serial-plain for "splash"; a frame "console" is taken
-before them, console-font's screen size (@SCREEN_PX@).  --test-args WORDS: more kernel
+splash-watchdog, console-font; with --toram toram-progress, and shutdown-hold, which keeps the
+shutdown splash up for splash-shutdown's screendumps; bios-simpledrm under BIOS;
+safe-plain, and under BIOS safe-vgacon), and none of checks.sh's serial-plain and
+no-splash-watchdog for "splash"; a frame "console" is taken before them, console-font's screen size (@SCREEN_PX@).  --test-args WORDS: more kernel
 words after the transport's, for the by-hand modes (boot-modes.sh), as long as they fit that
 comment line.  --emergency (with --screen splash; plymouth.md's uefi-splash-emergency, by hand)
 adds the word emergency there, and checks the boot by its screendumps alone, since
@@ -455,8 +456,8 @@ NEVER = re.compile(rb"(?!)")
 # The tags of linux/screen-checks.sh's lines: each typed (without its tag) only on such a boot
 # (screen_tags): [splash], [splash-toram] (with --toram), [splash-bios], [safe], [safe-bios].
 SCREEN_TAG = re.compile(r"\[(splash|splash-toram|splash-bios|safe|safe-bios)\] ")
-# checks.sh's checks a screen boot leaves out: serial-plain is for the boots with no splash.
-SCREEN_DROPS = {"splash": {"serial-plain"}, "safe": set()}
+# checks.sh's checks a screen boot leaves out: these two are for the boots with no splash.
+SCREEN_DROPS = {"splash": {"serial-plain", "no-splash-watchdog"}, "safe": set()}
 # make-img.sh's default line: a fixed-width field, the value padded with spaces after its
 # closing quote (GRUB ignores them); an older image's numbered default.
 DEFAULT_FIELD = re.compile(rb'^set default="([^"$]*)"( *)$', re.M)
@@ -1085,7 +1086,8 @@ def serial_stream_check(log: bytes) -> tuple[str, bool, str]:
 def splash_shutdown(con: "Console", proc: subprocess.Popen, screens: "Screens", platform: str) -> tuple[str, bool, str]:
     """splash-shutdown (docs/design/plymouth.md, "Shutdown and reboot"): the power-off typed, a
     screendump every SHUTDOWN_STEP s; QEMU must be gone within SHUTDOWN_WAIT_S s, and a frame taken
-    meanwhile be the splash (plymouth's shutdown splash)."""
+    meanwhile be the splash (plymouth's shutdown splash).  After a run from RAM's checks, which
+    drop the page cache, screen-checks.sh's shutdown-hold keeps it up for some 2 s."""
     screens.resume(SHUTDOWN_STEP)
     off = screens.now()
     con.send(POWEROFF.get(platform, "shutdown -p now") + "\n")

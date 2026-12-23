@@ -546,7 +546,13 @@ sleep() { command sleep "$@" 9>&-; }
 # such mounts, the file system itself is read-only, and the kernel refuses a
 # second, read-write mount of it (EBUSY, "would change RO state"): so one of
 # them is remounted read-write first, which disturbs no reader, as umount could.
-DRIVE="[ \"\$(. /etc/os-release 2>/dev/null; echo \"\$ID\")\" != zimaos ] || { echo \"backshot1: this is ZimaOS, which must not mount the drive (its keys): to-stick --no-drive first, then this again\" >&2; exit 1; }; m=\$(findmnt -nro TARGET -S LABEL=$BACKUP_LABEL); d=\$(echo \"\$m\" | grep -Ev \"^/run/(systemd/cryptsetup/|cryptsetup-)keydev-\" | head -n 1); if [ -z \"\$d\" ]; then d=/mnt/bs1-backup; mkdir -p \$d 2>/dev/null || { d=/run/bs1-backup; mkdir -p \$d || exit 1; }; for k in \$m; do mount -o remount,rw \"\$k\" && break; done; modprobe -q $BACKUP_FSTYPE 2>/dev/null; mount -t $BACKUP_FSTYPE LABEL=$BACKUP_LABEL \$d || exit 1; fi"
+# A drive that isn't there yet is waited for, a minute at most: wait-host
+# returns at the first SSH answer, and x13's USB drive came up 12.9 s into a
+# boot whose sshd was quicker, so hold's mount found no LABEL= (2026-12-21).
+# The mount itself is retried, after udevadm settle where there is one: no
+# /dev/disk/by-label or blkid -L to rely on (BusyBox's blkid has no -L).  Only
+# the last try's complaint is shown.
+DRIVE="[ \"\$(. /etc/os-release 2>/dev/null; echo \"\$ID\")\" != zimaos ] || { echo \"backshot1: this is ZimaOS, which must not mount the drive (its keys): to-stick --no-drive first, then this again\" >&2; exit 1; }; m=\$(findmnt -nro TARGET -S LABEL=$BACKUP_LABEL); d=\$(echo \"\$m\" | grep -Ev \"^/run/(systemd/cryptsetup/|cryptsetup-)keydev-\" | head -n 1); if [ -z \"\$d\" ]; then d=/mnt/bs1-backup; mkdir -p \$d 2>/dev/null || { d=/run/bs1-backup; mkdir -p \$d || exit 1; }; for k in \$m; do mount -o remount,rw \"\$k\" && break; done; modprobe -q $BACKUP_FSTYPE 2>/dev/null; n=0; until mount -t $BACKUP_FSTYPE LABEL=$BACKUP_LABEL \$d 2>/dev/null; do n=\$((n + 1)); if [ \$n -gt 30 ]; then mount -t $BACKUP_FSTYPE LABEL=$BACKUP_LABEL \$d && break; echo \"backshot1: no LABEL=$BACKUP_LABEL ($BACKUP_FSTYPE) to mount after a minute: is the drive plugged in, and its partition so labelled?\" >&2; exit 1; fi; ! command -v udevadm >/dev/null || udevadm settle -t 5 2>/dev/null; sleep 2; done; fi"
 # FreeBSD: the lane drive, /dev/ufs/BACKUP_LABEL, where it is mounted already
 # (GhostBSD's desktop may have), else checked (it is mounted by hand, so rc's
 # fsck never sees it, and an unclean UFS won't mount read-write) and mounted

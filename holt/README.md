@@ -772,7 +772,8 @@ cargo test
   every `*.json`).
 - `tests/root_stack.rs` (ignored by default): builds md RAID1 + LUKS2 + LVM
   + ext4/XFS and a ZFS mirror on loop devices and checks the dump against
-  mdadm, cryptsetup, lvs and zpool.  It changes the running system, so run
+  mdadm, cryptsetup, lvs and zpool; and that `dump --disk` of a disk in use
+  has what was last written to its ESP.  It changes the running system, so run
   it as root in a throwaway guest, a `vm-run --snapshot --memory 3072` of
   testvm's debian13-zfs, with the test binary and `bko-holt` copied in and
   mdadm, cryptsetup, lvm2, xfsprogs and dosfstools installed (last passed

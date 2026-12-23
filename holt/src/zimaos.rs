@@ -1844,7 +1844,7 @@ fn under(sys: &Sys, names: &[String]) -> Vec<String> {
 
 /// The kernel name of the disk node PATH (`/dev/disk/by-id/...` too, as
 /// the system has it: the link followed).
-fn kernel_name(sys: &Sys, path: &str) -> String {
+pub(crate) fn kernel_name(sys: &Sys, path: &str) -> String {
     std::fs::canonicalize(sys.p(path))
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))

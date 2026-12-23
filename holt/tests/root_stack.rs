@@ -44,10 +44,12 @@ fn sh_quiet(script: &str) {
         .output();
 }
 
+fn exe() -> String {
+    std::env::var("BKO_HOLT_BIN").unwrap_or_else(|_| env!("CARGO_BIN_EXE_bko-holt").to_string())
+}
+
 fn dump() -> Value {
-    let exe = std::env::var("BKO_HOLT_BIN")
-        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_bko-holt").to_string());
-    let out = Command::new(exe).arg("dump").output().unwrap();
+    let out = Command::new(exe()).arg("dump").output().unwrap();
     assert!(
         out.status.success(),
         "{}",
@@ -253,6 +255,74 @@ fn md_luks_lvm_stack() {
     );
     let warnings = v.get("warnings").and_then(Value::as_array).unwrap();
     assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+/// `dump --disk` of a Sculpt disk while its GENODE partition is mounted, so
+/// that the kernel keeps the whole disk's page cache: what is written to the
+/// ESP never gets there.  Each dump has the ESP as it is, synced or not;
+/// with no blockdev it has what was synced, and says so.  And a disk of
+/// 16 KiB blocks, which takes no direct read of 4 KiB, is read all the same.
+/// Mounts only in a namespace of its own.
+#[test]
+#[ignore = "root only: loop devices, one with partitions"]
+fn offline_dump_past_the_disks_cache() {
+    if !as_root() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("bko-holt-sculpt-{}", std::process::id()));
+    let d = dir.display();
+    let _cleanup = Cleanup(format!(
+        "for l in $(losetup -j {d}/a -O NAME -n); do losetup -d $l; done; rm -rf {d}"
+    ));
+    let l = sh(&format!(
+        "mkdir -p {d}/genode {d}/esp; truncate -s 64M {d}/a; l=$(losetup --find --show --partscan {d}/a); \
+         sfdisk -q $l >/dev/null <<EOF\nlabel: gpt\nsize=16M, type=uefi, name=GRUB2\ntype=linux, name=\"GENODE*\"\nEOF\n\
+         udevadm settle; mkfs.fat ${{l}}p1 >/dev/null; mkfs.ext2 -q ${{l}}p2; udevadm settle; echo $l"
+    ));
+    let dump = format!("{} dump --disk {l}", exe());
+    sh(&format!(
+        "unshare -m sh -ec 'mount {l}p2 {d}/genode; mount {l}p1 {d}/esp; cd {d}/esp; mkdir -p boot/grub EFI/BOOT; \
+         echo first >boot/grub/grub.cfg; sync -f .; {dump} >{d}/1; \
+         echo second >boot/grub/grub.cfg; echo MZ >EFI/BOOT/BOOTX64.EFI; {dump} >{d}/2; \
+         mount --bind /dev/null $(command -v blockdev); \
+         echo third >boot/grub/grub.cfg; sync -f .; {dump} >{d}/3'"
+    ));
+    let mut dumps = vec![
+        ("1", "first", "[]", &l),
+        ("2", "second", "[\"uefi\"]", &l),
+        ("3", "third", "[\"uefi\"]", &l),
+    ];
+    let big = sh(&format!(
+        "losetup --find --show --sector-size 16384 {d}/a || true"
+    ));
+    if big.is_empty() {
+        eprintln!("SKIP: no loop device of 16 KiB blocks here");
+    } else {
+        sh(&format!("{} dump --disk {big} >{d}/4", exe()));
+        dumps.push(("4", "third", "[\"uefi\"]", &big));
+    }
+    for (n, cfg, boots, disk) in dumps {
+        let v = json::parse(&std::fs::read_to_string(dir.join(n)).unwrap()).unwrap();
+        let esp = device(&v, &format!("{}p1", disk.trim_start_matches("/dev/")));
+        let image: Vec<u8> = esp
+            .get_arr("esp_image")
+            .unwrap()
+            .iter()
+            .flat_map(|c| bko_holt::bytes::unbase64(st(c, &["b64"])).unwrap())
+            .collect();
+        let has = |t: &str| image.windows(t.len()).any(|w| w == t.as_bytes());
+        for text in ["first", "second", "third"] {
+            assert_eq!(has(&format!("{text}\n")), text == cfg, "dump {n}: {text}");
+        }
+        let found = v.at(&["firmware", "boots"]).unwrap().compact();
+        assert_eq!(found, boots, "dump {n}");
+        let said = v.get("warnings").unwrap().compact();
+        if n == "3" {
+            assert!(said.starts_with("[\"blockdev isn't installed, "), "{said}");
+        } else {
+            assert_eq!(said, "[]", "dump {n}");
+        }
+    }
 }
 
 #[test]

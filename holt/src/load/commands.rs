@@ -1041,6 +1041,12 @@ impl Names<'_> {
                 return Some(n);
             }
             if let Some(p) = d.parts.iter().find(|p| p.name == src) {
+                if p.skipped {
+                    // Refused only for a step that needs it: an ESP the dump
+                    // kept the bytes of has none.
+                    self.nowhere.borrow_mut().insert(src.to_string());
+                    return Some(format!("<{src}>"));
+                }
                 return Some(part_node(self.layout, d, t, p.number));
             }
         }
@@ -1482,6 +1488,14 @@ impl Builder<'_> {
             })
         });
         if at.is_empty() || !self.problems.is_empty() {
+            return;
+        }
+        let mut parts = self.layout.disks.iter().flat_map(|d| &d.parts);
+        if let Some(p) = parts.find(|p| p.skipped && at.contains(&p.name)) {
+            self.problems.push(format!(
+                "{}: Haiku makes no partition of it on its target, whose table this run leaves as it is, so its filesystem can't be made there: give --erase for that disk to have load write the table",
+                p.name
+            ));
             return;
         }
         let what = |d: &String| {

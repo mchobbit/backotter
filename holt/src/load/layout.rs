@@ -58,6 +58,9 @@ pub struct Part {
     pub bootable: bool,
     pub extended: bool,
     pub logical: bool,
+    /// Haiku makes no partition of it on its target (other/haiku.rs
+    /// `skip_in_place`).
+    pub skipped: bool,
     pub content: Value,
 }
 
@@ -189,6 +192,7 @@ fn part(v: &Value, sector: u64) -> Option<Part> {
         bootable: b(v, "bootable"),
         extended: b(v, "extended"),
         logical: b(v, "logical"),
+        skipped: false,
         content: v.get("content").cloned().unwrap_or(Value::Null),
     })
 }

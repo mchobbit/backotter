@@ -3010,8 +3010,10 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     }
     release_holders(&out, &o2, &system, sys, &mut mapping);
     mapping.records = records(&out, &system, &mapping, sys, &fit);
-    mapping.windows_found = windows_found(&out, &o2, &system, sys, &mapping);
     mapping.partition_runs = partition_runs(&out, &o2, &system, sys, &mapping);
+    // Haiku: the entries it skips in a table this run leaves as it is.
+    crate::other::haiku::skip_in_place(&mut out, &system, &mapping);
+    mapping.windows_found = windows_found(&out, &o2, &system, sys, &mapping);
     Prepared {
         system,
         mapping,
@@ -5551,6 +5553,7 @@ mod tests {
                 bootable: false,
                 extended: false,
                 logical: false,
+                skipped: false,
                 content: crate::json::Value::Null,
             };
         let d = Disk {

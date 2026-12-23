@@ -31,7 +31,7 @@
 //! A refusal for something setup can leave out has the name a left-out
 //! entry gives it (`way_out`); what the system needs (`needed`) has none.
 
-use super::sources::{label_pools, layout_pools, pool_of};
+use super::sources::{LabelPool, label_pools, layout_pools, pool_of};
 use super::{Entry, Hint, Origin, Refusals, Setup, path_ok};
 use crate::config::LeftOutId;
 use bko_holt::json::Value;
@@ -44,7 +44,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const DATASET_OPTIONS: &str = "ro,zfsutil,nodev,nosuid,noexec";
 
 /// One device of the layout, as coverage needs it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Dev {
     pub name: String,
     pub path: Option<String>,
@@ -76,6 +76,15 @@ pub struct Dev {
     pub disk: bool,
     /// An LVM physical volume with nothing on it to open (`empty_pvs`).
     pub empty_pv: bool,
+    /// The ZFS volume it is, or is a partition of.
+    pub volume: Option<String>,
+    /// What it is open on, by kernel name, and is gone without: what it is a
+    /// holder of, a partition of one (`md0p1`) too; a ZFS volume, its pool's
+    /// devices.  Empty for a disk and its partitions.
+    pub on: Vec<String>,
+    /// The other devices of the imported ZFS pool or the open LVM group it
+    /// is in.
+    pub with: Vec<String>,
 }
 
 /// Every device the layout describes: the disks, md arrays and
@@ -89,7 +98,11 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
         .filter(|d| matches!(d.str_at(&["dm", "lv_layer"]), Some("tdata" | "tmeta")))
         .filter_map(|d| d.get_str("name"))
         .collect();
-    let one = |d: &Value| -> Option<Dev> {
+    let pools = label_pools(layout);
+    let units = units(layout, &pools);
+    let all = each(layout);
+    let one = |(d, whole): &(&Value, &Value)| -> Option<Dev> {
+        let volume = zfs_volume(whole);
         let s = |k: &[&str]| d.str_at(k).map(str::to_string);
         let l = |k: &str| -> Vec<String> {
             d.arr_at(&[k])
@@ -128,19 +141,91 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
             disk: d.get_str("kind") == Some("disk")
                 && !l("links").iter().any(|l| l.starts_with("/dev/zvol/")),
             empty_pv: empty_pvs.contains(d.get_str("name")?),
+            on: match &volume {
+                Some(v) => pools
+                    .iter()
+                    .filter(|p| p.imported.as_deref() == Some(pool_of(v)))
+                    .flat_map(|p| p.on.clone())
+                    .collect(),
+                None => under(whole.get_str("name")?, &all),
+            },
+            with: units
+                .iter()
+                .filter(|u| u.contains(&d.get_str("name").unwrap_or_default()))
+                .flatten()
+                .filter(|o| Some(**o) != d.get_str("name"))
+                .map(|o| (*o).to_string())
+                .collect(),
+            volume,
         })
     };
+    all.iter().filter_map(one).collect()
+}
+
+/// Every device the layout describes, each with the one it is a partition
+/// of (else itself).
+fn each(layout: &Value) -> Vec<(&Value, &Value)> {
+    let list = |k: &str| layout.arr_at(&["storage", k]);
     let mut out = Vec::new();
-    for k in ["disks", "md_arrays", "dm_devices"] {
-        for d in layout.arr_at(&["storage", k]) {
-            out.extend(one(d));
-            out.extend(d.arr_at(&["partitions"]).iter().filter_map(one));
-        }
+    for d in ["disks", "md_arrays", "dm_devices"]
+        .into_iter()
+        .flat_map(list)
+    {
+        out.push((d, d));
+        out.extend(d.arr_at(&["partitions"]).iter().map(|p| (p, d)));
     }
-    for k in ["loop_devices", "other_devices"] {
-        out.extend(layout.arr_at(&["storage", k]).iter().filter_map(one));
+    for d in ["loop_devices", "other_devices"].into_iter().flat_map(list) {
+        out.push((d, d));
     }
     out
+}
+
+/// The devices of ALL that NAME is a holder of.
+fn under(name: &str, all: &[(&Value, &Value)]) -> Vec<String> {
+    all.iter()
+        .filter(|(d, _)| {
+            d.arr_at(&["holders"])
+                .iter()
+                .any(|h| h.as_str() == Some(name))
+        })
+        .filter_map(|(d, _)| d.get_str("name").map(str::to_string))
+        .collect()
+}
+
+/// The ZFS volume D is, by its link (`/dev/zvol/POOL/...`, a `+` for a
+/// space).
+fn zfs_volume(d: &Value) -> Option<String> {
+    d.arr_at(&["links"])
+        .iter()
+        .filter_map(Value::as_str)
+        .find_map(|l| l.strip_prefix("/dev/zvol/"))
+        .map(|v| v.replace('+', " "))
+}
+
+/// The devices of each of POOLS that is imported and of each open LVM group.
+fn units<'a>(layout: &'a Value, pools: &'a [LabelPool]) -> Vec<Vec<&'a str>> {
+    let of_pools = pools
+        .iter()
+        .filter(|p| p.imported.is_some())
+        .map(|p| p.on.iter().map(String::as_str).collect());
+    let of_groups = layout
+        .arr_at(&["storage", "lvm", "volume_groups"])
+        .iter()
+        .filter(|vg| open_group(vg))
+        .map(|vg| {
+            vg.arr_at(&["physical_volumes"])
+                .iter()
+                .filter_map(|p| p.get_str("device"))
+                .collect()
+        });
+    of_pools.chain(of_groups).collect()
+}
+
+/// Whether an LV of volume group VG is active.
+fn open_group(vg: &Value) -> bool {
+    vg.arr_at(&["logical_volumes"])
+        .iter()
+        .any(|l| l.get_str("active_device").is_some())
 }
 
 /// The physical volumes, by kernel name, of the open LVM groups that no LV
@@ -152,7 +237,7 @@ fn empty_pvs(layout: &Value) -> BTreeSet<&str> {
     let mut out = BTreeSet::new();
     for vg in layout.arr_at(&["storage", "lvm", "volume_groups"]) {
         let lvs = vg.arr_at(&["logical_volumes"]);
-        if !lvs.iter().any(|l| l.get_str("active_device").is_some()) {
+        if !open_group(vg) {
             continue;
         }
         // A segment names the PVs it is on in a list (`stripes`; a pvmove's
@@ -298,7 +383,9 @@ fn started_from(layout: &Value, u: &str) -> bool {
 }
 
 /// What setup left out of DEVS, by kernel name: the devices it named, and
-/// what is open on them (a LUKS container left out closed, opened since).
+/// what is open on them (a LUKS container left out closed, opened since);
+/// not one that something else needs (a container the system's own LVM
+/// group has since been given), which no restore could do without.
 pub fn left_out(devs: &[Dev], setup: &Setup<'_>) -> BTreeSet<String> {
     let mut out: BTreeSet<String> = devs
         .iter()
@@ -308,20 +395,93 @@ pub fn left_out(devs: &[Dev], setup: &Setup<'_>) -> BTreeSet<String> {
     loop {
         let more: Vec<String> = devs
             .iter()
-            .filter(|d| !out.contains(&d.name))
-            .filter(|d| {
-                let mut on = devs
-                    .iter()
-                    .filter(|o| o.holders.contains(&d.name))
-                    .peekable();
-                on.peek().is_some() && on.all(|o| out.contains(&o.name))
-            })
+            .filter(|d| !out.contains(&d.name) && gone_without(d, &out))
             .map(|d| d.name.clone())
             .collect();
         if more.is_empty() {
-            return out;
+            break;
         }
         out.extend(more);
+    }
+    loop {
+        let stays = |o: &&Dev| !out.contains(&o.name);
+        let needs = |o: &Dev, d: &Dev| {
+            o.on.contains(&d.name) || o.with.contains(&d.name) || same_fs_other_device(o, d)
+        };
+        let needed: Vec<String> = devs
+            .iter()
+            .filter(|d| out.contains(&d.name) && devs.iter().filter(stays).any(|o| needs(o, d)))
+            .map(|d| d.name.clone())
+            .collect();
+        if needed.is_empty() {
+            return out;
+        }
+        out.retain(|n| !needed.contains(n));
+    }
+}
+
+/// Whether D is only there while something of LEFT_OUT is open: all it is on
+/// is of that.
+fn gone_without(d: &Dev, left_out: &BTreeSet<String>) -> bool {
+    !d.on.is_empty() && d.on.iter().all(|o| left_out.contains(o))
+}
+
+/// What setup left out of a layout.
+pub struct Out<'a> {
+    devs: &'a [Dev],
+    setup: &'a Setup<'a>,
+    /// Its devices, by kernel name (`left_out`).
+    pub devices: BTreeSet<String>,
+    /// The imported ZFS pools of it, by name: those setup named, and those
+    /// on nothing but its devices (in a LUKS container opened since).
+    pub pools: BTreeSet<String>,
+}
+
+impl<'a> Out<'a> {
+    /// What SETUP left out of LAYOUT, whose devices are DEVS.
+    pub fn of(layout: &Value, devs: &'a [Dev], setup: &'a Setup<'a>) -> Self {
+        let devices = left_out(devs, setup);
+        let on_them = |p: &LabelPool| !p.on.is_empty() && p.on.iter().all(|d| devices.contains(d));
+        let pools = label_pools(layout)
+            .iter()
+            .filter(|p| {
+                on_them(p)
+                    || p.imported
+                        .as_ref()
+                        .is_some_and(|n| setup.left_out_dataset(n))
+            })
+            .filter_map(|p| p.imported.clone())
+            .collect();
+        Out {
+            devs,
+            setup,
+            devices,
+            pools,
+        }
+    }
+
+    /// Whether dataset DS is of it.
+    pub fn dataset(&self, ds: &str) -> bool {
+        self.setup.left_out_dataset(ds) || self.pools.contains(pool_of(ds))
+    }
+
+    /// Whether what is mounted from SOURCE is of it: a dataset where FSTYPE
+    /// is zfs, else what DEVICE holds (a kernel name, or a hint's path).
+    pub fn mount(&self, fstype: Option<&str>, source: Option<&str>, device: Option<&str>) -> bool {
+        if fstype == Some("zfs") {
+            return source.is_some_and(|s| self.dataset(s));
+        }
+        device
+            .and_then(|n| self.devs.iter().find(|d| names(d, n)))
+            .is_some_and(|d| self.devices.contains(&d.name))
+    }
+
+    /// Whether D, of it, is only there while something else of it is open or
+    /// imported.
+    pub fn gone(&self, d: &Dev) -> bool {
+        let of_pool = |v: &String| self.pools.contains(pool_of(v));
+        self.devices.contains(&d.name)
+            && (gone_without(d, &self.devices) || d.volume.as_ref().is_some_and(of_pool))
     }
 }
 
@@ -1017,6 +1177,7 @@ mod tests {
             unknown: None,
             disk: false,
             empty_pv: false,
+            ..Dev::default()
         }
     }
 

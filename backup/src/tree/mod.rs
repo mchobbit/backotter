@@ -28,6 +28,7 @@ pub mod coverage;
 pub mod others;
 pub mod restorable;
 pub mod sources;
+pub mod stored;
 
 #[cfg(target_os = "linux")]
 pub mod build;
@@ -136,9 +137,12 @@ impl<'a> Setup<'a> {
     }
 
     /// Whether setup left out what device D holds, by its UUID or its
-    /// partition's PARTUUID.
+    /// partition's PARTUUID, or the ZFS volume it is.
     pub fn left_out_device(&self, d: &coverage::Dev) -> bool {
         d.uuid.as_deref().is_some_and(|u| self.left_out_uuid(u))
+            || d.volume
+                .as_deref()
+                .is_some_and(|v| self.left_out_dataset(v))
             || d.partuuid.as_deref().is_some_and(|u| {
                 self.left_out
                     .iter()
@@ -339,20 +343,17 @@ fn judge(layout: &Value, setup: &Setup<'_>) -> Result<(Plan, Refusals), Stop> {
         );
     }
     let devs = coverage::devices(layout);
-    let dropped = drop_left_out(&mut entries, &devs, setup, &mut said);
+    let out = coverage::Out::of(layout, &devs, setup);
+    let dropped = drop_left_out(&mut entries, &out, &mut said);
     coverage::target(&devs, setup, &mut r);
     coverage::filesystems(&devs, &entries, setup, &mut said, &mut r);
     coverage::unrecognised(&devs, &entries, setup, &mut said, &mut r);
     coverage::subvolumes(layout, setup, &mut said, &mut r);
     coverage::pools(layout, &devs, setup, &mut said, &mut r);
-    coverage::zfs(
-        &coverage::datasets(layout),
-        &mut entries,
-        setup,
-        &dropped,
-        &mut said,
-        &mut r,
-    );
+    // (A pool in a left-out container has no line of its own.)
+    let mut datasets = coverage::datasets(layout);
+    datasets.retain(|d| !out.dataset(&d.name) || setup.left_out_dataset(&d.name));
+    coverage::zfs(&datasets, &mut entries, setup, &dropped, &mut said, &mut r);
     said.extend(restorable::warnings(layout));
     let refused = unrestorable(layout, setup).list;
     said.extend(refused.into_iter().map(|(_, t)| t));
@@ -366,33 +367,19 @@ fn judge(layout: &Value, setup: &Setup<'_>) -> Result<(Plan, Refusals), Stop> {
 /// out, which `coverage::zfs` doesn't say again.
 fn drop_left_out(
     entries: &mut Vec<Entry>,
-    devs: &[coverage::Dev],
-    setup: &Setup<'_>,
+    out: &coverage::Out<'_>,
     said: &mut Vec<String>,
 ) -> std::collections::BTreeSet<String> {
     let mut dropped = std::collections::BTreeSet::new();
-    let left_out = coverage::left_out(devs, setup);
     entries.retain(|e| {
         if e.path == "/" {
             return true;
         }
-        let out = if e.fstype == "zfs" {
-            setup.left_out_dataset(&e.source)
-        } else {
-            let dev = e.device.as_deref().or(match &e.origin {
-                Origin::Hint(h) | Origin::Unmounted(h) => Some(h.device.as_str()),
-                Origin::Live { .. } | Origin::View(_) | Origin::Nested(_) => None,
-            });
-            dev.and_then(|n| {
-                devs.iter().find(|d| {
-                    d.name == n
-                        || n.strip_prefix("/dev/") == Some(d.name.as_str())
-                        || d.path.as_deref() == Some(n)
-                        || d.links.iter().any(|l| l == n)
-                })
-            })
-            .is_some_and(|d| left_out.contains(&d.name))
-        };
+        let dev = e.device.as_deref().or(match &e.origin {
+            Origin::Hint(h) | Origin::Unmounted(h) => Some(h.device.as_str()),
+            Origin::Live { .. } | Origin::View(_) | Origin::Nested(_) => None,
+        });
+        let out = out.mount(Some(&e.fstype), Some(&e.source), dev);
         if out {
             said.push(format!(
                 "{} ({} {}): left out by setup: not in the backup, and a restore doesn't bring it back",

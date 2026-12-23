@@ -459,8 +459,9 @@ root).*  Where this section left it open:
   device that stays has the same one (a copy; an md member its array no
   longer uses, whose UUID is the array's); a dataset's or pool's name.  An
   answers file's `disks.leave_out` takes the same names.  What is open on
-  a left-out container is left out with it, so a LUKS volume left out
-  closed doesn't stop a run made while it is open.  Not offered, the refusal
+  a left-out container is left out with it (LVM volumes, a pool), so a LUKS
+  volume left out closed doesn't stop a run made while it is open; not once
+  something that stays reaches over it too.  Not offered, the refusal
   saying why: what fstab or the mount table has at one of the system's own
   mount points (dump's `system_mount`: a `noauto` /boot), the partition
   the machine started from (`LoaderDevicePartUUID`, the current boot
@@ -1937,7 +1938,11 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   `{"path", "fstype", "how"}` from the table above (open question 9).
 - `requirements.zfs_features`: every feature enabled or active on the
   layout's pools; `kernel_modules` `[]`, as bko-store writes it.
-- `layout`: the dump, with `snapshot_root`; `keyboard` and `time` copied
+- `layout`: the dump, with `snapshot_root`, and with what setup left out as
+  if nothing had it mounted or open (`tree/stored.rs`), whatever a file
+  manager did during the run: it is in no backup source, so load asks before
+  it wipes it (`only_copy`, `lv_unread`, `zfs_not_imported`), an older
+  stick's too; `keyboard` and `time` copied
   from it to the top level (each left out when over `SECTION_MAX`),
   `keyboard.at_setup` from setup.
 - `layouts_since`: the earliest of the state file's (for this

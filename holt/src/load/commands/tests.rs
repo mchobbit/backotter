@@ -10080,6 +10080,97 @@ fn f2fs_on_a_device_of_over_16_tib() {
     }
 }
 
+/// The same in LUKS on a whole disk that is bigger here, or on an md array
+/// of some (QA 53): each is made as big as its disks make it, not as the
+/// layout has it, and mkfs.f2fs refused it with them wiped.  One that comes
+/// to 16 TiB or less is made as ever.
+#[test]
+fn f2fs_in_luks_or_md_on_bigger_whole_disks() {
+    const TIB: u64 = 1 << 40;
+    const HEADER: u64 = 2 << 20;
+    let read = |name: &str| {
+        let j = std::fs::read_to_string(format!(
+            "{}/tests/corpus/{name}/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ));
+        crate::json::parse(&j.unwrap()).unwrap()
+    };
+    let part = |v: &Value, n: &str| {
+        let c = v.at(&["storage", "disks", "0", "partitions", n, "content"]);
+        c.unwrap().clone()
+    };
+    let f2fs = part(&read("aerynos"), "2");
+    // Partition N of NAME's disks on the whole of each, and on them the
+    // device LIST/I, with the f2fs: as big as DATA of them, less a header
+    // each.  ON: each disk's slot in the array, and the size of its target.
+    let words =
+        |name: &str, n: &str, dev: [&str; 2], (level, data): (&str, u64), on: &[(&str, u64)]| {
+            let mut v = read(name);
+            let under = part(&v, n);
+            let mut bytes = 0;
+            let mut map = Mapping::default();
+            let mut names = vec![];
+            for (disk, (_, b)) in on.iter().enumerate() {
+                let d = at_mut(&mut v, &["storage", "disks", &disk.to_string()]);
+                d.put("partition_table", Value::Null);
+                d.put("partitions", Vec::<Value>::new());
+                d.put("content", under.clone());
+                bytes = num(d, "size_bytes").unwrap();
+                let name = s(d, "name").unwrap();
+                map.pairs.push((name.clone(), format!("sd{disk}")));
+                map.target_bytes.push((name.clone(), *b));
+                names.push(name);
+            }
+            let d = at_mut(&mut v, &["storage", dev[0], dev[1]]);
+            d.put("size_bytes", (bytes - HEADER) * data);
+            d.put("content", f2fs.clone());
+            d.put("slaves", names.clone());
+            if dev[0] == "md_arrays" {
+                let disks = on.iter().filter(|(slot, _)| *slot != "journal").count();
+                let md = at_mut(d, &["md"]);
+                md.put("level", level);
+                md.put("raid_disks", disks as u64);
+                for (k, (name, (slot, _))) in names.iter().zip(on).enumerate() {
+                    let m = at_mut(md, &["members", &k.to_string()]);
+                    m.put("device", name.as_str());
+                    m.put("slot", *slot);
+                }
+            }
+            let plan = build(&Layout::from_json(v).unwrap(), &unread_opts(&[]), &map);
+            let mut cmds = plan.stage(Stage::Format).iter().map(|c| c.argv.join(" "));
+            cmds.find(|c| c.starts_with("mkfs.f2fs ")).unwrap()
+        };
+    let luks = |b: u64| words("pearos2611", "1", ["dm_devices", "0"], ("", 1), &[("", b)]);
+    let md = |name: &str, n: &str, i: &str, level: (&str, u64), on: [&[(&str, u64)]; 2]| {
+        on.map(|on| words(name, n, ["md_arrays", i], level, on))
+    };
+    let (t8, t9, t16, t17) = (8 * TIB, 9 * TIB, 16 * TIB, 17 * TIB);
+    // Each one that comes to 16 TiB or less, then one that comes to more.
+    #[rustfmt::skip]
+    let cases = [
+        ("LUKS", [luks(t16 + HEADER), luks(t16 + HEADER + 512)]),
+        ("LUKS, 20 TiB", [luks(t16), luks(20 * TIB)]),
+        ("a mirror", md("debian13-stack", "2", "1", ("raid1", 1),
+            [&[("0", 20 * TIB), ("1", t16)], &[("0", 20 * TIB), ("1", t17)]])),
+        ("a stripe", md("debian13-stack", "2", "1", ("raid0", 2),
+            [&[("0", t8), ("1", t8)], &[("0", t8), ("1", t9)]])),
+        ("RAID 5", md("rocky10-raid5", "1", "1", ("raid5", 2),
+            [&[("0", t9), ("1", t9), ("2", t8)], &[("0", t9), ("1", t9), ("2", t9)]])),
+        ("RAID 5 and its journal", md("rocky10-raid5", "1", "1", ("raid5", 1),
+            [&[("0", t16), ("1", t16), ("journal", TIB)], &[("0", t17), ("1", t17), ("journal", TIB)]])),
+        ("RAID 10", md("ubuntu26-raid", "1", "0", ("raid10", 2),
+            [&[("0", t8), ("1", t8), ("2", t8), ("3", t8)], &[("0", t9), ("1", t9), ("2", t9), ("3", t9)]])),
+    ];
+    for (what, [as_ever, more]) in cases {
+        let (mkfs, dev) = as_ever.rsplit_once(' ').unwrap();
+        assert!(
+            dev.starts_with("/dev/") && !mkfs.contains(" -w "),
+            "{what}: {as_ever}"
+        );
+        assert_eq!(more, format!("{mkfs} -w 512 {dev} 34359738368"), "{what}");
+    }
+}
+
 /// The dump's GPT GUIDs, MBR type bytes and partition names go into the
 /// sfdisk script as they are: one that could add a line to it (or isn't
 /// what sfdisk reads there) is an error, not a script (ext-audit 005).

@@ -7580,17 +7580,69 @@ impl Builder<'_> {
         .any(|(list, key)| names(list, key))
     }
 
-    /// Whether SRC goes on a device mkfs.f2fs refuses to fill (`F2FS_MOST`):
-    /// its target where SRC is a whole disk, else as big as the layout says,
-    /// which `--fit` may have grown.
+    /// Whether SRC goes on a device mkfs.f2fs refuses to fill (`F2FS_MOST`).
     fn past_f2fs_most(&self, src: &str) -> bool {
-        let target = &self.names.mapping.target_bytes;
-        target
+        self.bytes_here(src, 0).is_some_and(|b| b > F2FS_MOST)
+    }
+
+    /// How big SRC is here: a whole disk as its target; a LUKS mapping or an
+    /// md array, which fill what they are on (mdadm gets no --size), as much
+    /// bigger than the layout says as that makes them; and any other as the
+    /// layout says, which `--fit` may have grown.
+    fn bytes_here(&self, src: &str, depth: usize) -> Option<u64> {
+        let targets = &self.names.mapping.target_bytes;
+        if let Some(&(_, b)) = targets.iter().find(|(d, _)| d == src) {
+            return Some(b);
+        }
+        let d = self.layout.device(src)?;
+        let size = num(d, "size_bytes")?;
+        let members = d.at(&["md", "members"]).and_then(Value::as_array);
+        let crypt = d.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt");
+        if depth > 8 || members.is_none() && !crypt {
+            return Some(size);
+        }
+        // An array goes by neither its write journal nor a member that was
+        // faulty, which `md` leaves out.
+        let aside = |m: &Value| {
+            let slot = s(m, "slot").unwrap_or_default();
+            let state = s(m, "state").unwrap_or_default();
+            let mut words = state.split(',').chain([slot.as_str()]);
+            slot.parse::<usize>().is_err()
+                && words.any(|w| matches!(w.trim(), "journal" | "faulty"))
+        };
+        let on: Vec<String> = match members {
+            Some(m) => m
+                .iter()
+                .filter(|m| !aside(m))
+                .filter_map(|m| s(m, "device"))
+                .collect(),
+            None => self.layout.slaves(src),
+        };
+        // What each has in the layout, and has here.
+        let (was, now): (Vec<u64>, Vec<u64>) = on
             .iter()
-            .find(|(d, _)| d == src)
-            .map(|&(_, b)| b)
-            .or_else(|| self.layout.device(src).and_then(|d| num(d, "size_bytes")))
-            .is_some_and(|b| b > F2FS_MOST)
+            .filter_map(|x| {
+                let was = num(self.layout.device(x)?, "size_bytes")?;
+                Some((was, self.bytes_here(x, depth + 1)?))
+            })
+            .unzip();
+        let sum = |v: &[u64]| v.iter().copied().fold(0, u64::saturating_add);
+        let least = |v: &[u64]| v.iter().copied().min().unwrap_or(0);
+        let more = least(&now).saturating_sub(least(&was));
+        let n = |k: &str| d.get("md").and_then(|m| num(m, k));
+        let disks = n("raid_disks").unwrap_or(1);
+        let more = match d.at(&["md", "level"]).and_then(Value::as_str) {
+            Some("linear" | "raid0") => sum(&now).saturating_sub(sum(&was)),
+            Some("raid4" | "raid5") => more.saturating_mul(disks.saturating_sub(1)),
+            Some("raid6") => more.saturating_mul(disks.saturating_sub(2)),
+            Some("raid10") => {
+                // Its copies: near ones by far ones.
+                let l = n("layout").unwrap_or(0x102);
+                more.saturating_mul(disks) / ((l & 0xff) * (l >> 8 & 0xff)).max(1)
+            }
+            _ => more,
+        };
+        Some(size.saturating_add(more))
     }
 
     fn format(&mut self) -> Vec<Cmd> {

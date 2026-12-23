@@ -1517,6 +1517,9 @@ Never the stick's defaults: every feature on or off as the source had it.
 - **F2FS**: `mkfs.f2fs -O` with the source's features mkfs.f2fs can set.
   It can't be asked to leave one off (`-O` has no `^`), so a later
   f2fs-tools default would slip through: the read-back is its only guard.
+  On a device of over 16 TiB it is given that size, the most it makes
+  (`-w 512 DEV 34359738368`): a whole disk, or LUKS or an md array on whole
+  disks, may be that big here though the source's wasn't.
 - **NILFS2**: every feature `F` or `^F`; block size, blocks per segment,
   reserved percentage.
 - **JFS**: nothing to choose (mkfs.jfs makes 4 KiB blocks only).  The

@@ -1605,8 +1605,9 @@ Settings for the fsmeta/judge comparisons of one bko-holt against another
 (BASE and FIX, each by `HT_HOLT_BIN=DIR`, DIR/linux/ and DIR/freebsd/
 inside; the user approved the comparisons 2026-12-23).  No Test2 cell
 sets them: their lines are `# t2-only:` blocks (`redump`, `no-t2-row`,
-`key-file-from`, `bootunread`) in ht1.sh, ht1-bsd.sh and ht1-lib.sh, which
-key no cell (`testvm/test2/tests/test_ht1_cmp.py` tests them).
+`key-file-from`, `bootunread`, `guest-key`, `probe`) in ht1.sh, ht1-bsd.sh
+and ht1-lib.sh, which key no cell (`testvm/test2/tests/test_ht1_cmp.py`
+tests them).
 
 - `HT_NO_T2_ROW=1` (ht1.sh, ht1-bsd.sh): the run writes no Test2 ledger
   row.  Every comparison run sets it: rows_holt's DEBUG_ENV knows neither
@@ -1629,6 +1630,23 @@ key no cell (`testvm/test2/tests/test_ht1_cmp.py` tests them).
   given from STAGE on.  `boot` is crypttab-key-link's mixed case: the
   containers are made with load's temporary key, which the boot stage's
   key step removes.  With no `--key-file` to leave out, the run is HARNESS.
+- `HT_GUEST_KEY=FILE` (ht1.sh; with `HT_NO_T2_ROW=1`): the guest's key when
+  vms/GUEST has none, for a source a prep encrypted (R11's
+  prep/zfs-r11-vault.pass on debian13-zfs).  It is the run's gpass: vm-mount
+  `--key`, the share's passphrase, load's `--key-file NAME=/mnt/share/passphrase`
+  for each LUKS volume and each ZFS encryption root with a passphrase, and
+  the boot stage's key-file check.  Never drop a key file into the shared
+  vms/GUEST instead: other sessions' runs read it.  A guest with a key of
+  its own refuses it (exit 2).
+- `HT_PROBE=FILE` (ht1.sh; with `HT_NO_T2_ROW=1`): a read-only script of the
+  test's, copied to the guest's /run/ht-probe and run as root by `sh` (300 s
+  at most), in the source right after its dump (logs/probe-src.txt, stderr
+  probe-src.err, exit status probe-src.rc) and in the restored system once
+  its boot state is read, before its dump (probe-dst.*).  Its exit status
+  is a note, never a verdict: it is an oracle that doesn't go through
+  bko-holt's dump, which judge.py can't be (two dumps that lose a value
+  the same way agree).  R11's is probe/zfs-r11-probe.sh, judged by
+  `cmp-rig.py r11`.
 - `HT_VARIANT=bootunread` (ht1-bsd.sh, a FreeBSD source started by BIOS;
   in `RUN/GUEST-bootunread`) is a plain run, not `+img`: the run's own
   bko-holt does the load.  The load's layout.json is

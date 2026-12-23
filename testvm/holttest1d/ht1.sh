@@ -394,6 +394,33 @@ kff_split() {  # FLAG...
     say "note: HT_KEY_FILE_FROM=$KFF: ${KFF_KEYS[*]} left out of the dry run and the stages before $KFF, given from $KFF on"
 }
 # t2-only-end
+# t2-only: probe
+# HT_PROBE=FILE (README "Comparison runs"; R11's probe/zfs-r11-probe.sh): a read-only
+# script of the test's, copied to /run/ht-probe and run as root by sh (TMO 300) in the
+# source right after its dump (logs/probe-src.txt, stderr probe-src.err) and in the
+# restored system once its boot has settled, before its dump (logs/probe-dst.txt).  Its
+# exit status goes to logs/probe-src.rc and probe-dst.rc and is never a verdict: an
+# oracle that doesn't go through bko-holt's dump, judged by hand or by cmp-rig.py.  It
+# goes with HT_NO_T2_ROW=1: such a run is not its cell's.  (No Test2 cell sets it.)
+PROBE=""
+if [[ -n ${HT_PROBE:-} ]]; then
+    [[ -f $HT_PROBE && -r $HT_PROBE ]] || { echo "HT_PROBE: no file $HT_PROBE" >&2; exit 2; }
+    [[ ${HT_NO_T2_ROW:-} == 1 ]] || { echo "HT_PROBE goes with HT_NO_T2_ROW=1" >&2; exit 2; }
+    PROBE=$(realpath "$HT_PROBE")
+fi
+# ht_probe src|dst KEY: PROBE run in the guest up on PORT, its records in logs/probe-WHO.*.
+ht_probe() {
+    [[ -n $PROBE ]] || return 0
+    local f=$R/logs/probe-$1 rc
+    if scpk "$2" "$PROBE" root@127.0.0.1:/run/ht-probe 2> "$f.err"; then
+        TMO=300 sshk "$2" 'sh /run/ht-probe; r=$?; rm -f /run/ht-probe; exit $r' > "$f.txt" 2>> "$f.err"; rc=$?
+    else
+        rc=scp; : > "$f.txt"
+    fi
+    echo "$rc" > "$f.rc"
+    say "note: HT_PROBE ${PROBE##*/} in the $([[ $1 == src ]] && echo source || echo "restored system"): exit $rc, $(wc -l < "$f.txt" | tr -d ' ') lines (logs/probe-$1.txt)"
+}
+# t2-only-end
 # DELTA: how far the targets are from the source's disks.  FIT: load is given
 # --fit-largest FIT_PCT, so it fits the layout to them.  FITONLY: the run is a
 # refusal, and stops after plan.
@@ -714,6 +741,20 @@ PY
 # vm-mount and load too, and is typed at the restored disk's prompts: its
 # TPM2 token doesn't unseal on a new machine's TPM (gvars).
 gpass=""; for f in console-passphrase zfs-passphrase luks-passphrase luks-keyfile recovery-key; do [[ -f $W/vms/$G/$f ]] && gpass=$W/vms/$G/$f && break; done
+# t2-only: guest-key
+# HT_GUEST_KEY=FILE (README "Comparison runs"; R11's prep/zfs-r11-vault.pass): the
+# guest's key when vms/GUEST has none, for a source a prep encrypted: it is gpass, so
+# vm-mount --key, the share's passphrase and load's --key-file for each LUKS volume and
+# each ZFS encryption root with a passphrase.  Never a file dropped into the shared
+# vms/GUEST, which other runs read.  A guest with a key of its own refuses it.  It goes
+# with HT_NO_T2_ROW=1: such a run is not its cell's.  (No Test2 cell sets it.)
+if [[ -n ${HT_GUEST_KEY:-} ]]; then
+    [[ -f $HT_GUEST_KEY && -s $HT_GUEST_KEY ]] || { echo "HT_GUEST_KEY: no file $HT_GUEST_KEY, or it is empty" >&2; exit 2; }
+    [[ ${HT_NO_T2_ROW:-} == 1 ]] || { echo "HT_GUEST_KEY goes with HT_NO_T2_ROW=1" >&2; exit 2; }
+    [[ -z $gpass ]] || { echo "HT_GUEST_KEY: $G has a key of its own ($gpass)" >&2; exit 2; }
+    gpass=$(realpath "$HT_GUEST_KEY")
+fi
+# t2-only-end
 ckey=$gpass; [[ $gpass != */luks-keyfile ]] || ckey=""
 # Where the run works and what a pass keeps (ht1-lib.sh; README "Where a run works, and what it keeps").
 HT_BULK=(share 'src-*.qcow2' 'dst-*.qcow2' decoy.qcow2 rescuer.qcow2 rescuer-vmlinuz rescuer-initrd rustic-bko tmp img-key img-key.pub source-vars.fd restored-vars.fd 'restored-disk*-vars.fd')
@@ -744,6 +785,12 @@ dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_
 # t2-only-end
 # t2-only: key-file-from
 [[ -z $KFF ]] || ht_note "set for a test: HT_KEY_FILE_FROM=$KFF"
+# t2-only-end
+# t2-only: guest-key
+[[ -z ${HT_GUEST_KEY:-} ]] || ht_note "set for a test: HT_GUEST_KEY=$gpass"
+# t2-only-end
+# t2-only: probe
+[[ -z $PROBE ]] || ht_note "set for a test: HT_PROBE=$PROBE"
 # t2-only-end
 # A transactional-update guest's own history of slots (docs/design/aeon.md, M5).
 case $G in microos*|aeon*) [[ -n ${HT_SOURCE_PREP+set} ]] || HT_SOURCE_PREP=$HERE/prep/microos-tu.sh ;; esac
@@ -4044,6 +4091,9 @@ phase_source() {
     else
         bad "dump on the live source: $(tail -1 "$R/logs/source-dump.err")"
     fi
+# t2-only: probe
+    ht_probe src "$gkey"
+# t2-only-end
 # t2-only: rolog
     # (The dump's exit status is 0 when the report line above says PASS.)
     [[ -z $ROLOG ]] || rolog_dump_checks "$(grep -q '^PASS dump on the live source' "$R/report.txt" && echo 0 || echo failed)"
@@ -4883,6 +4933,9 @@ phase_verify() {
     else
         ok "boot state no worse than the source's (running; the source's $(tr '\n' ' ' < "$R/logs/source-bootstate.txt" | sed 's/ $//'))"
     fi
+# t2-only: probe
+    ht_probe dst "$gkey"
+# t2-only-end
     tinyhat_record restored "$gkey"; tinyhat_compare restored "$( ((uefi)) && echo uefi || echo bios)"
     easyos_record restored "$gkey"; easyos_compare restored
     lvmid_check "$gkey"

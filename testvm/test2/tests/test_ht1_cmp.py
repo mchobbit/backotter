@@ -1,8 +1,9 @@
 """The fsmeta/judge comparisons' knobs in HoltTest1's drivers (2026-12-23;
 testvm/holttest1d/README.md, "Comparison runs"): HT_SOURCE_REDUMP (ht1-lib.sh's
 ht_redump_parse and ht_redump, called by ht1.sh and ht1-bsd.sh), HT_NO_T2_ROW,
-ht1.sh's HT_KEY_FILE_FROM and ht1-bsd.sh's HT_VARIANT=bootunread.  The drivers'
-blocks and functions run in bash with a fake ssh: no VM, no root, no host."""
+ht1.sh's HT_KEY_FILE_FROM, HT_GUEST_KEY and HT_PROBE (R11, ~/backotter-work/r10-r11-cmp)
+and ht1-bsd.sh's HT_VARIANT=bootunread.  The drivers' blocks and functions run in bash
+with a fake ssh: no VM, no root, no host."""
 
 import json
 import os
@@ -49,7 +50,8 @@ class Cells(unittest.TestCase):
 
     WORDS = ((HT1, b"REDUMP"), (HT1, b"HT_NO_T2_ROW"), (HT1, b"KFF"), (HT1, b"HT_KEY_FILE_FROM"),
              (BSD, b"BOOTUNREAD"), (BSD, b"bootunread_"), (BSD, b"REDUMP"), (BSD, b"HT_NO_T2_ROW"),
-             (BSD, b"HT_KEY_FILE_FROM"), (BSD, b"bu_kf"), (LIB, b"ht_redump"), (LIB, b"REDUMP_"))
+             (BSD, b"HT_KEY_FILE_FROM"), (BSD, b"bu_kf"), (LIB, b"ht_redump"), (LIB, b"REDUMP_"),
+             (HT1, b"HT_GUEST_KEY"), (HT1, b"HT_PROBE"), (HT1, b"ht_probe"), (HT1, b"[[ -n $PROBE ]]"))
 
     def test_no_cell_keys_them(self):
         for p, word in self.WORDS:
@@ -421,6 +423,114 @@ class BootUnread(unittest.TestCase):
         self.assertTrue(put < dev < accept < edges < refuse < kf < dry < after < again, "the refusal is inside the first and last MiB check")
         self.assertLess(again, body.index("vm_down \"$rkey\"\n    rm -f \"$try\""))
         self.assertLess(again, body.index("[[ ${HT_KEEP:-} == 1 ]] && { kept_or_down; return; }\n    [[ -z $geli$sr ]]"))
+
+
+class GuestKey(unittest.TestCase):
+    """HT_GUEST_KEY: gpass for a guest with no key of its own, only beside HT_NO_T2_ROW=1."""
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(prefix="ht1-cmp-")
+        self.addCleanup(t.cleanup)
+        self.t = Path(t.name)
+        (self.t / "key").write_text("bko-r11-vault-pass")
+        (self.t / "empty").write_text("")
+
+    def gkey(self, gpass="", **env):
+        script = f"set -uo pipefail; G=debian13-zfs gpass={gpass}\n" + blocks(HT1, "guest-key")[0] + 'echo "[$gpass]"\n'
+        return bash(script, env)
+
+    def test_settings(self):
+        self.assertEqual(self.gkey().stdout, "[]\n")
+        r = self.gkey(HT_GUEST_KEY=str(self.t / "key"), HT_NO_T2_ROW="1")
+        self.assertEqual((r.stdout, r.returncode), (f"[{os.path.realpath(self.t / 'key')}]\n", 0), r)
+        for gpass, env, said in (("", {"HT_GUEST_KEY": str(self.t / "key")}, "HT_NO_T2_ROW=1"),
+                                 ("", {"HT_GUEST_KEY": str(self.t / "none"), "HT_NO_T2_ROW": "1"}, "no file"),
+                                 ("", {"HT_GUEST_KEY": str(self.t / "empty"), "HT_NO_T2_ROW": "1"}, "empty"),
+                                 ("/w/vms/g/zfs-passphrase", {"HT_GUEST_KEY": str(self.t / "key"), "HT_NO_T2_ROW": "1"}, "a key of its own")):
+            r = self.gkey(gpass, **env)
+            self.assertEqual(r.returncode, 2, (env, r))
+            self.assertIn(said, r.stderr)
+            self.assertIn("HT_GUEST_KEY", r.stderr)
+
+    def test_where_it_is(self):
+        # Right after the guest's own key is looked for, and before ckey, the console's, is taken from it.
+        text = HT1.read_text()
+        at = text.index("# t2-only: guest-key\n# HT_GUEST_KEY=FILE")
+        self.assertLess(text.index('gpass=""; for f in console-passphrase'), at)
+        self.assertLess(at, text.index('ckey=$gpass; [[ $gpass != */luks-keyfile ]] || ckey=""'))
+        self.assertEqual(len(blocks(HT1, "guest-key")), 2)
+        self.assertIn('ht_note "set for a test: HT_GUEST_KEY=$gpass"', blocks(HT1, "guest-key")[1])
+
+
+class Probe(unittest.TestCase):
+    """HT_PROBE: a read-only script run in the source after its dump and in the restored system."""
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(prefix="ht1-cmp-")
+        self.addCleanup(t.cleanup)
+        self.t = Path(t.name)
+        self.r = self.t / "r"
+        (self.r / "logs").mkdir(parents=True)
+        (self.t / "probe.sh").write_text("echo PROP\necho 'END PROBE'\n")
+
+    def settings(self, **env):
+        return bash("set -uo pipefail\n" + blocks(HT1, "probe")[0] + 'echo "[$PROBE]"\n', env)
+
+    def test_settings(self):
+        self.assertEqual(self.settings().stdout, "[]\n")
+        r = self.settings(HT_PROBE=str(self.t / "probe.sh"), HT_NO_T2_ROW="1")
+        self.assertEqual((r.stdout, r.returncode), (f"[{os.path.realpath(self.t / 'probe.sh')}]\n", 0), r)
+        for env, said in (({"HT_PROBE": str(self.t / "probe.sh")}, "HT_NO_T2_ROW=1"),
+                          ({"HT_PROBE": str(self.t / "none"), "HT_NO_T2_ROW": "1"}, "no file")):
+            r = self.settings(**env)
+            self.assertEqual(r.returncode, 2, (env, r))
+            self.assertIn(said, r.stderr)
+
+    def probe(self, who, scp_rc=0, ssh=""):
+        script = (STUBS + f"R={self.r}\n" + blocks(HT1, "probe")[0]
+                  + f'scpk() {{ echo "scp $*" >> "$R/calls"; return {scp_rc}; }}\n'
+                  + f'sshk() {{ echo "ssh $1 TMO=$TMO $2" >> "$R/calls"; {ssh or "cat " + str(self.t / "probe.sh") + " | sh"}\n}}\n'
+                  + f"ht_probe {who} gk; echo rc=$?\n")
+        return bash(script, {"HT_PROBE": str(self.t / "probe.sh"), "HT_NO_T2_ROW": "1"})
+
+    def test_probe(self):
+        out = self.probe("src")
+        self.assertIn("rc=0", out.stdout)
+        self.assertIn("note: HT_PROBE probe.sh in the source: exit 0, 2 lines (logs/probe-src.txt)", out.stdout)
+        self.assertNotRegex(out.stdout, "PASS|FAIL|HARNESS")
+        self.assertEqual((self.r / "logs/probe-src.txt").read_text(), "PROP\nEND PROBE\n")
+        self.assertEqual((self.r / "logs/probe-src.rc").read_text(), "0\n")
+        calls = (self.r / "calls").read_text().splitlines()
+        self.assertEqual(calls[0], f"scp gk {os.path.realpath(self.t / 'probe.sh')} root@127.0.0.1:/run/ht-probe")
+        self.assertEqual(calls[1], "ssh gk TMO=300 sh /run/ht-probe; r=$?; rm -f /run/ht-probe; exit $r")
+
+    def test_its_exit_is_no_verdict(self):
+        out = self.probe("dst", ssh="echo half; return 3")
+        self.assertIn("rc=0", out.stdout)
+        self.assertIn("note: HT_PROBE probe.sh in the restored system: exit 3, 1 lines (logs/probe-dst.txt)", out.stdout)
+        self.assertNotRegex(out.stdout, "PASS|FAIL|HARNESS")
+        self.assertEqual((self.r / "logs/probe-dst.rc").read_text(), "3\n")
+        (self.r / "calls").unlink()
+        out = self.probe("dst", scp_rc=1)
+        self.assertIn("exit scp, 0 lines", out.stdout)
+        self.assertNotIn("ssh", (self.r / "calls").read_text())
+
+    def test_none_without_it(self):
+        r = bash(STUBS + f"R={self.r}\n" + blocks(HT1, "probe")[0] + "sshk() { echo called; }\nscpk() { echo called; }\nht_probe src gk; echo rc=$?\n")
+        self.assertEqual(r.stdout, "rc=0\n")
+
+    def test_where_the_drivers_call_it(self):
+        text = HT1.read_text()
+        src = re.search(r"^phase_source\(\) {.*?^}\n", text, re.M | re.S).group(0)
+        at = src.index('ht_probe src "$gkey"')
+        self.assertLess(src.index('sshk "$gkey" /root/bko-holt dump "${dflags[@]}" > "$R/dumps/src.json"'), at)
+        self.assertLess(at, src.index('ht_redump "$gkey" /root gput "${dflags[@]}"'))
+        self.assertLess(at, src.index("vm_down \"$gkey\"\n# t2-only: rolog\n    [[ -z $ROLOG ]] || rolog_host_check"))
+        ver = re.search(r"^phase_verify\(\) {.*?^}\n", text, re.M | re.S).group(0)
+        at = ver.index('ht_probe dst "$gkey"')
+        self.assertLess(ver.index('bootstate "$gkey" > "$R/logs/restored-bootstate.txt"'), at)
+        self.assertLess(at, ver.index('> "$R/dumps/dst.json" 2> "$R/logs/restored-dump.err"'))
+        self.assertEqual(len(blocks(HT1, "probe")), 4)
 
 
 if __name__ == "__main__":

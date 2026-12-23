@@ -2822,7 +2822,8 @@ not the content.  Now:
   mkfs.fat 4.2's own entry does).  A FAT32's backup boot sector is its first
   sector's copy, into which mkfs.fat 4.2 puts its own signature and entry
   too: mkfs.fat is told the source's (`-b`, `-b 0` where it has none) and
-  load writes the same bytes there.  mkfs.fat 4.2 is told the size in KiB
+  load writes the same bytes there, the first sector's (the dump has nothing
+  of a source's copy that differs).  mkfs.fat 4.2 is told the size in KiB
   and adds the disk's own odd 512-byte sector, so load gives the size that
   comes out as the source's count on the disk here (`fat_disk_kib`); where
   none can (a count unaligned or of 1-sector tracks whose oddness differs

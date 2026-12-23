@@ -6948,8 +6948,9 @@ pub fn mkfs_fat_on(dev: &str, c: &Value, disk: Option<u64>) -> Result<Vec<String
 /// none; else a reserved sector past 1, where it puts the `FSInfo` sector).
 /// It is a copy of the first sector, bytes 440 to 509 too, which on a whole
 /// disk mkfs.fat fills with its own disk signature and entry, as in the
-/// first, and load writes the source's into both (`format`).  None for a
-/// FAT in a partition, which keeps mkfs.fat's own as before.
+/// first, and load writes the source's first sector's into both (`format`):
+/// the dump doesn't have the copy's.  None for a FAT in a partition, which
+/// keeps mkfs.fat's own as before.
 fn fat_backup_boot(c: &Value) -> Option<u64> {
     c.get("mbr")?;
     let reserved = num(c, "reserved_sectors")?;
@@ -7671,7 +7672,7 @@ impl Builder<'_> {
                         });
                         if let (Some(s), Some(at)) = (backup, at) {
                             out.push(write_bytes(&dev, at, &b).why(format!(
-                                "{src}: the same in the FAT's backup boot sector (sector {s}), as the source's"
+                                "{src}: the same in the FAT's backup boot sector (sector {s}), the first one's copy"
                             )));
                         }
                     }

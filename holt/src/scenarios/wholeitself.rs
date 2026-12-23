@@ -1246,6 +1246,58 @@ fn a_fat_on_the_disk_itself() {
     assert_eq!(text(&msg.dump()), text(&msg.before()));
 }
 
+/// FAT32's backup boot sector is told to mkfs.fat where the source has it,
+/// or that it has none, and gets the first sector's bytes 440 to 509, at its
+/// place in sectors of the FAT's own size.  One that mkfs.fat 4.2 refuses
+/// (`-b`: the `FSInfo` sector, or past the reserved ones) is left to it.
+#[test]
+fn a_fat32s_backup_boot_sector() {
+    for (sector, bps, told, at) in [
+        (6, 512, true, Some(BACKUP)),
+        (31, 512, true, Some(31 * 512)),
+        (6, 4096, true, Some(6 * 4096)),
+        (0, 512, true, None),
+        (1, 512, false, None),
+        (32, 512, false, None),
+        (0xffff, 512, false, None),
+    ] {
+        let what = format!("sector {sector} of {bps}");
+        let mut img = fat_disk(true);
+        img[50..52].copy_from_slice(&u16::to_le_bytes(sector));
+        if bps == 4096 {
+            img[11..13].copy_from_slice(&4096u16.to_le_bytes());
+            img[32..36].copy_from_slice(&2048u32.to_le_bytes());
+            img[36..40].copy_from_slice(&2u32.to_le_bytes());
+        }
+        let b = planned(&fat_with(&img).dump());
+        assert_eq!(b.problems, [""; 0], "{what}");
+        let f = on(&b, Stage::Format, "/dev/sdr");
+        let made = f.iter().find(|c| c.contains("mkfs.fat -I ")).unwrap();
+        assert!(made.contains(&format!(" -S {bps} ")), "{what}: {made}");
+        let as_told = made.contains(&format!(" -b {sector} "));
+        assert!(
+            as_told == told && (told || !made.contains(" -b ")),
+            "{what}: {made}"
+        );
+        let mut disk = vec![0u8; SIZE];
+        assert_eq!(written(&b, &mut disk), 1 + usize::from(at.is_some()));
+        let mut want = vec![0u8; SIZE];
+        for at in [Some(0), at].into_iter().flatten() {
+            want[at + 440..at + 510].copy_from_slice(&img[440..510]);
+        }
+        assert!(disk == want, "{what}");
+        // The source's copy, which the dump doesn't read, may differ (here it
+        // is all zero): the step doesn't call it the source's.
+        let why = b.stage(Stage::Format).iter().filter_map(|c| c.why.clone());
+        let why: Vec<_> = why.filter(|w| w.contains("backup boot sector")).collect();
+        let copy = format!("backup boot sector (sector {sector}), the first one's copy");
+        assert!(
+            why.len() == usize::from(at.is_some()) && why.iter().all(|w| w.ends_with(&copy)),
+            "{what}: {why:?}"
+        );
+    }
+}
+
 /// A FAT made over a GPT whose backup copy still lists a partition: that is
 /// said where nothing uses the disk, as of any other content, be it by the
 /// disk or by its partition from sector 0.

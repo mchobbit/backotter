@@ -26,6 +26,13 @@ keeps there instead: extended attributes, ACLs, file flags and ZFS projects
 (bsd_attrs), and a FreeBSD baseline has a churn list of its own
 (FREEBSD_EXPECTED).
 
+The lists of a boot's own paths excuse one that came, went or was written
+again.  An entry that is otherwise the same (its type, size, mtime and
+content; a directory: its type) and has another mode, owner, label, ACL or
+other attribute is reported wherever it is: a restore that got those wrong
+looks just so.  Only what is known to change them alone is expected
+(META_EXPECTED, and the comment above it).
+
 A directory met a second time (openSUSE's root subvolume, mounted at / and
 seen again at .snapshots/N/snapshot under /.snapshots) is listed once, as an
 alias, and not walked again.  snapper's own snapshots come and go with its
@@ -170,7 +177,9 @@ import ostree_paths  # noqa: E402
 OSTREE_DEFAULT = "/ostree-default"
 
 # Paths a boot, the restore, or the time the backup took may change.  Anything
-# else that differs is reported as unexpected.
+# else that differs is reported as unexpected; and so is one of these, or of
+# any list of paths below, whose mode, owner or attributes alone differ
+# (meta_moved, META_EXPECTED).
 EXPECTED = [
     "boot/initrd.img-*", "boot/initramfs-*", "boot/initrd-*", "boot/grub/*", "boot/grub2/*", "boot/loader/*",
     # Limine's config, remade by limine-mkinitcpio-hook when the restore runs mkinitcpio.
@@ -319,8 +328,9 @@ REMADE = ["etc/machine-id", "usr/share/applications/mimeinfo.cache", "etc/kernel
 # Kept, not remade, though EXPECTED has boot/efi/*: bko-holt load leaves
 # rEFInd as the ESP brought it back and installs nothing (PikaOS,
 # docs/design/pikaos.md, Decision 4), so every file must come back with its
-# content, none missing or added.  Content, size and file type only: the
-# rest is vfat's (2 s mtimes, modes from the mount options).
+# content, none missing or added.  Content, size and file type only, where
+# the mtime moved: the rest is vfat's (2 s mtimes, modes from the mount
+# options).
 KEPT = ["boot/efi/EFI/refind/*", "efi/EFI/refind/*"]
 
 # AnduinOS 2.0.5's shim, MokManager and GRUB, signed on the machine with its
@@ -940,8 +950,8 @@ def held_ok(label, p, old, new, present, timed=(), strict=()):
 def pclos_run_ok(label, rel, old):
     """Whether a difference under PCLinuxOS's on-disk var/run is a boot's:
     files, sockets and new entries are; a directory the baseline has must
-    still be there with its mode, owner and attributes, but for the sessions'
-    own in var/run/user."""
+    still be there, but for the sessions' own in var/run/user.  (Another mode,
+    owner or attribute alone is no list's: meta_moved.)"""
     if not rel.startswith("var/run/"):
         return False
     return label == "added" or not stat.S_ISDIR(int(old[rel][0], 8)) or rel.startswith("var/run/user/")
@@ -3450,6 +3460,91 @@ def compress_property(a, b):
         return False
 
 
+# What changes the mode, owner or attributes alone (meta_moved) of an entry
+# that is otherwise as it was.  A restore that got them wrong looks just so,
+# so no list of paths above excuses it (compare): only a rule about the
+# metadata itself does, each naming the one change it takes.  Those are
+# relabeled_boot's, tmp_relabeled's, compress_property's,
+# steamos_origin_rewritten's, deepin_ok's origins, fwupd_conf_ok's, a boot
+# that relabels everything (RELABEL_MARK), and these: where, who does it, and
+# whether the rows A and B, before and after, with what moved between them
+# are that.  They are all that the 111 pairs of manifests kept showed besides
+# (BackShot1's runs and rehearsals and the stick's Q40, 2026-11-16 to
+# 2026-12-18, replayed on 2026-12-23), each read in its writer's source but
+# plasmalogin's.  Anything new is reported, to be judged before it is listed.
+RELABEL_MARK = ".autorelabel"
+SELINUX = "security.selinux"
+ACL_DEFAULT, ACL_GROUP = "system.posix_acl_default", 0x08
+GREETER_UIDS = range(60578, 60706)      # systemd's, for dynamic greeter users (UIDS-GIDS)
+NOBODY = "65534"
+
+
+def meta_moved(label, a, b):
+    """What LABEL's difference ("changed" or "xattrs") between an entry's rows,
+    A before and B after, is when nothing but its metadata moved: {"mode",
+    "uid", "gid" or an attribute's name: (before, after)}, None for an
+    attribute it hasn't.  {} for another type, and, but for a directory,
+    another size, mtime or content."""
+    ta, tb = stat.S_IFMT(int(a[0], 8)), stat.S_IFMT(int(b[0], 8))
+    if ta != tb or (ta != stat.S_IFDIR and a[3:6] != b[3:6]):
+        return {}
+    if label == "changed":
+        return {k: (x, y) for k, x, y in zip(("mode", "uid", "gid"), a, b) if x != y}
+    x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
+    return {k: (x.get(k), y.get(k)) for k in sorted({*x, *y}) if x.get(k) != y.get(k)}
+
+
+def selinux_user_alone(moved):
+    """Whether MOVED is a label's SELinux user alone, to system_u, as the
+    policy's file contexts have it."""
+    was, now = (base64.b64decode(v or "") for v in moved.get(SELINUX, ("", "")))
+    return set(moved) == {SELINUX} and now.startswith(b"system_u:") and was.partition(b":")[2] == now.partition(b":")[2] != b""
+
+
+def acls_gained(moved, names, perm):
+    """Whether MOVED is a directory's gaining the ACLs NAMES, which it hadn't,
+    each rwx for its owner, PERM for its group, the groups it names and the
+    mask, and r-x for the rest: what tmpfiles.d's "a+" lines make for groups."""
+    want = {(ACL_USER_OBJ, 7), (ACL_GROUP_OBJ, perm), (ACL_GROUP, perm), (ACL_MASK, perm), (ACL_OTHER, 5)}
+    return set(moved) == set(names) and all(was is None and {(t, p) for t, p, _ in acl_entries(base64.b64decode(now or "")) or []} == want
+                                            for was, now in moved.values())
+
+
+META_EXPECTED = [
+    # setup_seat_persist_dirs (gdm-launch-environment.c), at each start of a
+    # greeter: config and state with all in them; what the greeter wrote
+    # since the last one has gdm's group (six runs: only the group moved).
+    (r"var/lib/gdm3?/seat[0-9]+/(?:config|state)(?:/.*)?", "gdm gave its greeter's files to the greeter's user and nobody's group",
+     lambda a, b, moved: set(moved) <= {"uid", "gid"} and b[2] == NOBODY and {int(a[1]), int(b[1])} <= set(GREETER_UIDS)),
+    # ensure_file_permissions, at its start: a user's file it wrote itself is
+    # 0644 till the next (ten runs).
+    (r"var/lib/AccountsService/users/[^/]+", "accounts-daemon made its users' files 0600",
+     lambda a, b, moved: set(moved) == {"mode"} and b[0] == "0o100600"),
+    # cupsdCheckPermissions (scheduler/conf.c), at its start (Solus: the
+    # package has both 0750).
+    (r"var/cache/cups", "cupsd made its cache directory 0770", lambda a, b, moved: set(moved) == {"mode"} and b[0] == "0o40770"),
+    (r"var/cache/cups/rss", "cupsd made its RSS directory 0775", lambda a, b, moved: set(moved) == {"mode"} and b[0] == "0o40775"),
+    # Bazzite: the greeter's home, written as unconfined_u, had system_u
+    # after the boot, its 160 files and directories and nothing else of
+    # 424,000 paths (bazzite-44-20261117-175231).  By what isn't known:
+    # Kinoite's fedora-kinoite-plasmalogin-workaround.service, by its name.
+    (r"var/lib/plasmalogin(?:/.*)?", "the greeter's home was relabelled, the SELinux user alone", lambda a, b, moved: selinux_user_alone(moved)),
+    # systemd-tmpfiles, at a boot (tmpfiles.d's systemd.conf, and tpm2-tss's
+    # tpm2-tss-fapi.conf), where none ran since the directory was made: an
+    # image never booted (ubuntu26-raid, Q40).
+    (r"var/log/journal(?:/[0-9a-f]{32})?", "systemd-tmpfiles gave the journal's directory its groups' ACLs",
+     lambda a, b, moved: acls_gained(moved, (ACL_ACCESS, ACL_DEFAULT), 5)),
+    (r"var/lib/tpm2-tss/system/keystore", "systemd-tmpfiles gave tpm2-tss's keystore its group's default ACL",
+     lambda a, b, moved: acls_gained(moved, (ACL_DEFAULT,), 7)),
+]
+
+
+def meta_expected(rel, a, b, moved):
+    """Who made MOVED (meta_moved's) of REL's rows A and B, by META_EXPECTED,
+    or None.  REL: as the running system has it (logical)."""
+    return next((who for where, who, ok in META_EXPECTED if re.fullmatch(where, rel) and ok(a, b, moved)), None)
+
+
 def snapshot_of(rel):
     """The snapper or Disk Snapshots Manager snapshot REL is in or is, as
     (where its .snapshots is, number or the manager's KIND/ID), or None."""
@@ -3690,6 +3785,10 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
     if tmp_first:
         print(f"first boot: the baseline has no {' or '.join(UPDATE_STAMPS)}, so systemd-tmpfiles' label on /tmp is expected "
               "(root_t to tmp_t alone)")
+    relabelled = RELABEL_MARK in old and RELABEL_MARK not in new
+    if relabelled:
+        print(f"SELinux: the baseline has {RELABEL_MARK} and the restored system hasn't, so a boot relabelled every file since: "
+              "another label alone is expected")
     mkinitfs = mkinitfs_added(old, new, read_mkinitfs(new_path))
     if mkinitfs:
         print(f"Alpine: load added {mkinitfs!r} to {MKINITFS_CONF}'s features for the disk restored onto: expected, with a new mtime; "
@@ -3810,9 +3909,26 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
     bad += [f"KaOS: the baseline lacks {p} (was its ESP mounted at /boot?)" for p in kaos_lacks]
     if kde:
         bad += [f"KDE Linux: the baseline lacks {p} (was its ESP at @system/boot in the tree?)" for p in kdelinux_lacks(old, kde)]
+    by = {}                         # META_EXPECTED's: who, how many
     for label, paths in (("missing", missing), ("added", added), ("changed", changed), ("xattrs", relabeled)):
-        unexpected = [p for p in paths if kept(p, held) and not held_ok(label, p, old, new, present, kaos, KDELINUX_STRICT if kde else ())]
-        unexpected += [p for p in paths if not kept(p, held) and not expected(p, store, mapping[label], label == "added", amapping[label], steamos, pup, dmapping[label])
+        # Those that moved in their metadata alone, and the ones of them a
+        # boot is known to change so: no list of paths excuses the others.
+        alone = {p: moved for p in paths if label in ("changed", "xattrs") and (moved := meta_moved(label, old[p], new[p]))}
+        known = {p: who for p, moved in alone.items() if not kept(p, held)
+                 and (who := meta_expected(logical(p, mapping[label], amapping[label], steamos, pup, dmapping[label]), old[p], new[p], moved))}
+        for who in known.values():
+            by[who] = by.get(who, 0) + 1
+
+        def own(p):
+            """Whether a rule about P's metadata itself excuses its difference."""
+            return (p in known or fwupd_conf_ok(label, p, old, new)
+                    or (relabelled and [*alone.get(p, ())] == [SELINUX] and alone[p][SELINUX][1])
+                    or (label == "xattrs" and (relabeled_boot(p, old[p], new[p]) or p in compressed
+                                               or (tmp_first and tmp_relabeled(p, old[p], new[p]))
+                                               or (steamos and steamos_origin_rewritten(p, old[p], new[p]))
+                                               or (dmapping[label] and deepin_ok(label, p, old, new, dmapping[label])))))
+        unexpected = [p for p in paths if kept(p, held) and (p in alone or not held_ok(label, p, old, new, present, kaos, KDELINUX_STRICT if kde else ()))]
+        unexpected += [p for p in paths if not kept(p, held) and not own(p) and (p in alone or not expected(p, store, mapping[label], label == "added", amapping[label], steamos, pup, dmapping[label])
                        and not (dmapping[label] and deepin_ok(label, p, old, new, dmapping[label]))
                        and not any(fnmatch.fnmatch(p, pat) for pat in pup_expected)
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in pup_added))
@@ -3830,16 +3946,15 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in abroot_expected))
                        and not gcov_ok(label, p, old, new)
                        and not lvm_ok(p, label, old, new, lvm_free)
-                       and not fwupd_conf_ok(label, p, old, new)
                        and not (alc and alc_ok(label, p, old, new))
                        and not (label == "added" and p in media)
                        and not (label in ("added", "changed") and SNAPPER_FILELIST.fullmatch(p))
-                       and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED))
-                       and not (label == "xattrs" and (relabeled_boot(p, old[p], new[p]) or p in compressed
-                                                         or (tmp_first and tmp_relabeled(p, old[p], new[p]))
-                                                         or (steamos and steamos_origin_rewritten(p, old[p], new[p]))))]
+                       and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED)))]
         print(f"{label}: {len(paths)}, of which unexpected: {len(unexpected)}")
-        bad += [f"{label}: {shown(p)}" + (f" ({xattr_diff(old[p], new[p])})" if label == "xattrs" else "") for p in unexpected]
+        bad += [f"{label}: {shown(p)}" + (f" ({xattr_diff(old[p], new[p])})" if label == "xattrs" else
+                                          f" ({', '.join(f'{k} {x} -> {y}' for k, (x, y) in alone[p].items())})" if p in alone else "") for p in unexpected]
+    for who, n in sorted(by.items()):
+        print(f"metadata alone: {who} ({n}): expected")
     counted = sum(1 for p in set(old) & set(new) if linked(old[p]) and linked(new[p]))
     if counted:
         print(f"ostree: link counts and inode flags compared for {counted} regular files under "

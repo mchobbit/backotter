@@ -1,0 +1,259 @@
+"""bs1-manifest and the metadata of what a boot may change: another mode,
+owner, SELinux label, ACL or other attribute of an entry that is otherwise as
+it was is reported wherever it is, also where a boot's own files come and go
+(EXPECTED and the systems' lists), but for the few changes known to be a
+boot's (META_EXPECTED, with rows of the runs that showed them).  Made-up
+manifests: no root, no VM."""
+
+import base64
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import shutil
+import struct
+import tempfile
+import unittest
+from pathlib import Path
+
+if os.geteuid() == 0:
+    raise unittest.SkipTest("BackShot1's tests don't run as root")     # as the others' (test_bs1_manifest.py)
+
+BS1 = Path(__file__).resolve().parent.parent.parent / "realworld" / "backshot1"
+
+
+def load(name, path):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    m = importlib.util.module_from_spec(spec)
+    loader.exec_module(m)
+    return m
+
+
+M = load("bs1_manifest_under_test_meta", BS1 / "bs1-manifest")
+
+LABEL, ACL, DEFAULT = "security.selinux", "system.posix_acl_access", "system.posix_acl_default"
+FILE, DIR, LINK = "0o100644", "0o40755", "0o120777"
+THEN, LATER = "1790000000000000000", "1790000100000000000"
+
+
+def label(typ, user="system_u"):
+    return f"{user}:object_r:{typ}:s0\x00".encode()
+
+
+def acl(*ents):
+    """An ACL attribute of (tag, permissions[, whose id])."""
+    return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *(e if len(e) == 3 else (*e, 0xFFFFFFFF))) for e in ents)
+
+
+def group_acl(perm, *gids):
+    """What tmpfiles.d's "a+" for the groups GIDS makes of a directory's."""
+    return acl((1, 7), (4, perm), *((8, perm, g) for g in gids), (16, perm), (32, 5))
+
+
+def row(mode=FILE, uid=0, gid=0, size=4, mtime=THEN, extra=None, **attrs):
+    """A manifest's fields after the path: a regular file's, unless MODE says
+    otherwise.  ATTRS: its attributes."""
+    reg = mode.startswith("0o100")
+    x = ",".join(f"{k}={base64.b64encode(v).decode()}" for k, v in sorted(attrs.items())) or "-"
+    return [mode, str(uid), str(gid), str(size), mtime, extra or ("aa" if reg else "-"), x] + (["-", "0x80000"] if reg else [])
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+
+    def compare(self, old, new, head="", **kw):
+        """compare() of two trees' ROWS by path, each with a /etc beside."""
+        for name, rows in (("a.tsv", old), ("b.tsv", new)):
+            rows = {"etc": row(DIR), "etc/hostname": row(), **rows}
+            (self.t / name).write_text(head + "".join("\t".join([p, *r]) + "\n" for p, r in sorted(rows.items())))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = M.compare(str(self.t / "a.tsv"), str(self.t / "b.tsv"), **kw)
+        return rc, out.getvalue()
+
+    def reported(self, rel, a, b, line, **kw):
+        rc, out = self.compare({rel: a}, {rel: b}, **kw)
+        self.assertEqual(rc, 1, f"{rel}: {out}")
+        self.assertIn(f"\n{line}", out)
+
+    def passes(self, rel, a, b, said="", **kw):
+        rc, out = self.compare({rel: a}, {rel: b}, **kw)
+        self.assertEqual(rc, 0, f"{rel}: {out}")
+        self.assertIn(said, out)
+
+
+# Files and directories in what the lists take for a boot's: what a restore
+# that lost an owner, a mode or an attribute would leave wrong there.
+FILES = ["var/lib/NetworkManager/secret_key", "var/lib/postgresql/17/main/base/1/2", "var/spool/cron/crontabs/m", "var/log/wtmp", "var/cache/man/index.db",
+         "home/m/.config/autostart/x.desktop", "home/m/.local/share/keyrings/login.keyring", "root/.config/x", "tmp/x",
+         "etc/NetworkManager/system-connections/wifi.nmconnection", "etc/cups/cupsd.conf", "etc/ssh/ssh_host_rsa_key", "boot/grub/grub.cfg", "swap/x"]
+DIRS = ["var/lib/private", "var/spool/cron", "var/cache/private", "home/m/.config/dconf", "home/m/.local/share/keyrings", "etc/NetworkManager/system-connections/x"]
+
+
+class Reported(Case):
+    def test_a_files_metadata(self):
+        a = dict(mode="0o100600", uid=1000, gid=1000, **{LABEL: label("var_t"), ACL: acl((1, 6), (4, 0), (32, 0)), "user.x": b"1"})
+        for rel in FILES:
+            for change, line in ((dict(mode="0o100644"), "changed: {} (mode 0o100600 -> 0o100644)"), (dict(uid=0), "changed: {} (uid 1000 -> 0)"),
+                                 (dict(gid=65534), "changed: {} (gid 1000 -> 65534)"), (dict(uid=0, gid=0), "changed: {} (uid 1000 -> 0, gid 1000 -> 0)"),
+                                 ({LABEL: label("unlabeled_t")}, "xattrs: {} (security.selinux: "), ({ACL: acl((1, 6), (4, 4), (32, 4))}, "xattrs: {} (" + ACL),
+                                 ({"user.x": b"2"}, "xattrs: {} (user.x: b'1' -> b'2')")):
+                if rel.startswith("boot/") and LABEL in change:
+                    continue                                # load's setfiles (relabeled_boot)
+                with self.subTest(rel=rel, change=change):
+                    self.reported(rel, row(**a), row(**{**a, **change}), line.format(rel))
+            for lost in (LABEL, ACL, "user.x"):
+                if rel.startswith("boot/") and lost == LABEL:
+                    continue
+                with self.subTest(rel=rel, lost=lost):
+                    self.reported(rel, row(**a), row(**{k: v for k, v in a.items() if k != lost}), f"xattrs: {rel} ({lost}: ")
+
+    def test_a_directorys_metadata(self):
+        # With a new mtime too: what is in it came and went.
+        a = dict(mode="0o40700", uid=26, gid=26, size="-", **{LABEL: label("var_lib_t"), DEFAULT: group_acl(5, 4)})
+        for rel in DIRS:
+            for change, line in ((dict(mode=DIR), "changed: {} (mode 0o40700 -> 0o40755)"), (dict(uid=0, gid=0), "changed: {} (uid 26 -> 0, gid 26 -> 0)"),
+                                 ({LABEL: label("var_t")}, "xattrs: {} (security.selinux: ")):
+                for mtime in (THEN, LATER):
+                    with self.subTest(rel=rel, change=change, mtime=mtime):
+                        self.reported(rel, row(**a), row(**{**a, **change, "mtime": mtime}), line.format(rel))
+            with self.subTest(rel=rel, lost=DEFAULT):
+                self.reported(rel, row(**a), row(**{k: v for k, v in a.items() if k != DEFAULT}), f"xattrs: {rel} ({DEFAULT}: ")
+
+    def test_a_links_owner(self):
+        a = dict(mode=LINK, uid=1000, gid=1000, extra="../x")
+        self.reported("home/m/.config/x", row(**a), row(**{**a, "uid": 0}), "changed: home/m/.config/x (uid 1000 -> 0)")
+
+    def test_a_boots_own_is_still_expected(self):
+        """Written again (other bytes, or a new time), gone or new: as before,
+        whatever its mode, owner and attributes are then."""
+        a = dict(mode="0o100600", uid=1000, gid=1000, **{LABEL: label("var_t")})
+        b = {**a, "mode": FILE, "uid": 0, LABEL: label("var_log_t")}
+        for rel in FILES:
+            with self.subTest(rel=rel):
+                self.passes(rel, row(**a), row(**{**b, "extra": "bb"}), "changed: 1, of which unexpected: 0")
+                self.passes(rel, row(**a), row(**{**b, "mtime": LATER}), "xattrs: 1, of which unexpected: 0")
+                rc, out = self.compare({rel: row(**a)}, {rel + "2": row(**b)})
+                self.assertEqual(rc, 0, out)
+        self.passes("home/m/.config/x", row(LINK, extra="../x"), row(LINK, uid=1000, extra="../y", mtime=LATER))
+
+    def test_a_held_boot_file(self):
+        # rEFInd's (KEPT): its bytes, and its metadata where nothing else moved.
+        rel = "boot/efi/EFI/refind/refind_x64.efi"
+        self.reported(rel, row("0o100755"), row("0o100700"), f"changed: {rel} (mode 0o100755 -> 0o100700)")
+        self.passes(rel, row("0o100755"), row("0o100755", mtime=LATER))
+
+    def test_a_systems_own_lists(self):
+        """FreeBSD's var/run and PCLinuxOS's, on their disks."""
+        for source, rel in (("boot/kernel/kernel", "var/run/x"), ("etc/pclinuxos-release", "var/run/x"), ("etc/pclinuxos-release", "var/run/user/0")):
+            a = row(DIR, size="-") if rel.endswith("0") else row()
+            b = ["0o40700" if rel.endswith("0") else "0o100600", *a[1:]]
+            with self.subTest(source=source, rel=rel):
+                rc, out = self.compare({source: row(), rel: a}, {source: row(), rel: b})
+                self.assertEqual(rc, 1, out)
+                self.assertIn(f"\nchanged: {rel} (mode ", out)
+
+
+class Known(Case):
+    """META_EXPECTED: each change as a run showed it, and none beside it."""
+
+    GDM = "gdm gave its greeter's files to the greeter's user and nobody's group (1): expected"
+
+    def test_gdms_greeter(self):
+        # fedora-45-20261120-053419, vanilla-3.0-20261201-162746 (gdm3).
+        a = dict(mode="0o100600", uid=60578, gid=42)
+        for rel in ("var/lib/gdm/seat0/config/pulse/cookie", "var/lib/gdm3/seat0/state/wireplumber/stream-properties"):
+            self.passes(rel, row(**a), row(**{**a, "gid": 65534}), self.GDM)
+            self.passes(rel, row(**a), row(**{**a, "uid": 60579, "gid": 65534}), self.GDM)
+            for change in (dict(gid=0), dict(mode=FILE, gid=65534), dict(uid=0, gid=65534), dict(uid=60578, gid=60578)):
+                with self.subTest(rel=rel, change=change):
+                    self.reported(rel, row(**a), row(**{**a, **change}), f"changed: {rel} (")
+        self.passes("var/lib/gdm/seat0/config/ibus", row("0o40700", 60578, 42, "-"), row("0o40700", 60578, 65534, "-", LATER), self.GDM)
+        self.reported("var/lib/gdm/seat0/config/ibus", row(uid=120, gid=120), row(uid=120, gid=65534), "changed: ")
+        for rel in ("var/lib/gdm/.config/x", "var/lib/gdm/seat0/other/x", "var/lib/x/gdm/seat0/config/x"):
+            self.reported(rel, row(**a), row(**{**a, "gid": 65534}), f"changed: {rel} (gid 42 -> 65534)")
+
+    def test_accounts_daemon(self):
+        rel = "var/lib/AccountsService/users/m"
+        self.passes(rel, row(), row("0o100600"), "accounts-daemon made its users' files 0600 (1): expected")
+        self.reported(rel, row("0o100600"), row(), f"changed: {rel} (mode 0o100600 -> 0o100644)")
+        self.reported(rel, row(), row("0o100600", 1000), f"changed: {rel} (mode 0o100644 -> 0o100600, uid 0 -> 1000)")
+        self.reported("var/lib/AccountsService/icons/m", row(), row("0o100600"), "changed: ")
+
+    def test_cupsd(self):
+        d = lambda mode: row(mode, 0, 9, "-")
+        self.passes("var/cache/cups", d("0o40750"), d("0o40770"), "cupsd made its cache directory 0770 (1): expected")
+        self.passes("var/cache/cups/rss", d("0o40750"), d("0o40775"), "cupsd made its RSS directory 0775 (1): expected")
+        self.reported("var/cache/cups", d("0o40770"), d("0o40750"), "changed: var/cache/cups (mode 0o40770 -> 0o40750)")
+        self.reported("var/cache/cups/rss", d("0o40750"), d("0o40777"), "changed: ")
+        self.reported("var/spool/cups", d("0o40710"), d("0o40770"), "changed: ")
+
+    def test_plasmalogins_home(self):
+        # bazzite-44-20261117-175231: the user of the label alone.
+        rel, was = "var/lib/plasmalogin/.cache/kwin", {LABEL: label("xdm_var_lib_t", "unconfined_u")}
+        self.passes(rel, row("0o40700", 967, 967, **was), row("0o40700", 967, 967, **{LABEL: label("xdm_var_lib_t")}),
+                    "the greeter's home was relabelled, the SELinux user alone (1): expected")
+        for now in ({LABEL: label("var_lib_t")}, {}, {LABEL: label("xdm_var_lib_t", "staff_u")}, {LABEL: b"system_u"}, {LABEL: label("xdm_var_lib_t"), "user.x": b"1"}):
+            with self.subTest(now=now):
+                self.reported(rel, row(**was), row(**now), f"xattrs: {rel} (")
+        self.reported("var/lib/sddm/x", row(**was), row(**{LABEL: label("xdm_var_lib_t")}), "xattrs: ")
+
+    def test_tmpfiles_acls(self):
+        # q40-ubuntu26-raid (stick-stacks 20261210b): never booted before.
+        journal = {ACL: group_acl(5, 4), DEFAULT: group_acl(5, 4)}
+        store = {DEFAULT: group_acl(7, 985)}
+        d = lambda **x: row("0o42755", 0, 999, "-", **x)
+        for rel in ("var/log/journal", "var/log/journal/32984b89bf5845c38eff22b4f43d5b3c"):
+            self.passes(rel, d(), d(**journal), "systemd-tmpfiles gave the journal's directory its groups' ACLs (1): expected")
+            self.passes(rel, d(), d(**{k: group_acl(5, 4, 10) for k in journal}))
+        self.passes("var/lib/tpm2-tss/system/keystore", d(), d(**store), "systemd-tmpfiles gave tpm2-tss's keystore its group's default ACL (1): expected")
+        for rel, a, b in (("var/log/journal", journal, {}), ("var/log/journal", {}, {ACL: journal[ACL]}), ("var/log/journal", {}, {**journal, ACL: group_acl(7, 4)}),
+                          ("var/log/journal", {}, {**journal, ACL: acl((1, 7), (2, 5, 1000), (4, 5), (16, 5), (32, 5))}), ("var/log/journal", {}, {**journal, ACL: b"x"}),
+                          ("var/log/journal", {**journal, ACL: group_acl(5, 10)}, journal), ("var/log/journal/x", {}, journal), ("var/log/audit", {}, journal),
+                          ("var/lib/tpm2-tss/system/keystore", {}, {DEFAULT: group_acl(5, 985)}), ("var/lib/tpm2-tss/system", {}, store)):
+            with self.subTest(rel=rel, a=a, b=b):
+                self.reported(rel, d(**a), d(**b), f"xattrs: {rel} (")
+
+    def test_as_the_running_system_has_it(self):
+        # deepin's var is persistent/var: accounts-daemon's file is there.
+        head = f"{M.DEEPIN_DEFAULT}\t{json.dumps({'ext': 'x', 'etc': [], 'usr': [], 'opt': []})}\n"
+        rel = "persistent/var/lib/AccountsService/users/m"
+        self.passes(rel, row(), row("0o100600"), "accounts-daemon", head=head)
+        self.reported("persistent/var/lib/x", row(), row("0o100600"), "changed: persistent/var/lib/x (mode ", head=head)
+
+    def test_a_relabelling_boot(self):
+        """The baseline's /.autorelabel, gone since: the labels are that
+        boot's, anywhere, and nothing else is."""
+        mark = {M.RELABEL_MARK: row()}
+        a = {p: row(**{LABEL: label("unlabeled_t")}) for p in ("usr/bin/x", "var/lib/x")}
+        b = {p: row(**{LABEL: label("bin_t")}) for p in a}
+        rc, out = self.compare({**a, **mark}, b)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("SELinux: the baseline has .autorelabel", out)
+        for old, new, lines in ((a, b, ["xattrs: usr/bin/x (", "xattrs: var/lib/x ("]), ({**a, **mark}, {**b, **mark}, ["xattrs: usr/bin/x ("]),
+                                ({**a, **mark}, {p: row() for p in a}, ["xattrs: usr/bin/x (", "xattrs: var/lib/x ("]),
+                                ({**a, **mark}, {**b, "var/lib/x": row("0o100600", **{LABEL: label("bin_t")})}, ["changed: var/lib/x (mode "]),
+                                ({**a, **mark}, {**b, "var/lib/x": row(**{LABEL: label("bin_t"), "user.x": b"1"})}, ["xattrs: var/lib/x ("])):
+            with self.subTest(old=old, new=new):
+                rc, out = self.compare(old, new)
+                self.assertEqual(rc, 1, out)
+                for line in lines:
+                    self.assertIn(f"\n{line}", out)
+
+    def test_the_other_metadata_rules(self):
+        """load's setfiles under /boot, btrfs's compression property and
+        fwupd's 0640 go on being expected."""
+        self.passes("boot/vmlinuz-6.12", row(**{LABEL: label("usr_t")}), row(**{LABEL: label("boot_t")}))
+        a, b = row(), row(**{M.BTRFS_COMPRESSION: b"zstd"})
+        a[8] = b[8] = "0x4"
+        self.passes("usr/bin/x", a, b, "btrfs: 1 regular files")
+        self.passes(M.FWUPD_CONF, row(), row("0o100640"), "fwupd: its start made")
+
+
+if __name__ == "__main__":
+    unittest.main()

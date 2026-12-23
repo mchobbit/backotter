@@ -881,8 +881,8 @@ class PclinuxosChurn(unittest.TestCase):
                 d.unlink()
             put(self.root, "var/run/ConsoleKit/database", "")
             d.chmod(0o755)
-        rc, out = self.compare(lambda: (shutil.rmtree(user), (self.root / "var/run/new/d").mkdir(parents=True),
-                                        (d / "database").unlink(), (self.root / "var/run/sshd.pid").chmod(0o600)))
+        rc, out = self.compare(lambda: (shutil.rmtree(user), (self.root / "var/run/new/d").mkdir(parents=True), (d / "database").unlink(),
+                                        self.touch("var/run/sshd.pid", "4711\n"), (self.root / "var/run/sshd.pid").chmod(0o600)))
         self.assertEqual(rc, 0, out)
 
     def test_the_config_link_must_lead_where_it_did(self):
@@ -1754,7 +1754,7 @@ class SystemdFirstBoot(unittest.TestCase):
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     self.assertEqual(M.compare(str(self.t / "a.tsv"), str(root)), 1)
-                self.assertIn("\nchanged: tmp\n", buf.getvalue())
+                self.assertIn("\nchanged: tmp (", buf.getvalue())
 
     def test_tmp_other_labels(self):
         for label in (b"system_u:object_r:unlabeled_t:s0\x00", b"unconfined_u:object_r:tmp_t:s0\x00", b"system_u:object_r:tmp_t:s0:c1\x00"):

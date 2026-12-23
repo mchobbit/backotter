@@ -2044,6 +2044,14 @@ five were closed on 2026-11-05 (bko-holt 0.2.0):
    properties and encryption roots.  Today it asks for a fixed list of
    columns, which loses everything else.  It also needs the full vdev tree of
    each imported pool, including log, cache and spare vdevs.
+   When `zpool` or `zfs` fails, or runs out of its 10 minutes for a walk
+   through the datasets, the dump says so in `storage.zfs.tools.error`, and
+   load refuses the layout.  Since 2026-12-23 `dump` says it on standard
+   error too (`bko-holt dump: warning: ...`; the layout is still written,
+   with exit 0), and bko-stick-backup before it asks and at its end: the
+   backup is made and checked, tagged `restore-refused`, and the run ends
+   PARTIAL, exit 3, not PASS.  With no ZFS, or a zfs that answers, nothing
+   is said and nothing changes.
 2. **btrfs**: subvolume flags (read-only), properties (compression), and
    qgroups.
 3. **XFS**: the external log's device, when there is one.

@@ -567,6 +567,11 @@ Built on the Mac 2026-12-09; run in QEMU on two farm hosts 2026-12-10 to
   is, with a warning before the backup and after the result, the snapshot
   tagged `degraded:NAME`, which RESULT, README.txt and restorable.json's
   `degraded` repeat.
+- **A zfs that fails or hangs (2026-12-23).** When the layout has
+  `storage.zfs.tools.error`, bko-holt load refuses it.  The confirm screen
+  says so, the backup is made and checked, its snapshot tagged
+  `restore-refused`, and the run ends `RESULT: PARTIAL`, exit 3, with the
+  reason in RESULT and README.txt.
 - **PARTIAL (D2).** When rustic-bko leaves files out (exit 3 under
   RUSTIC_STRICT_EXIT; only on stacked disks: a plain run still stops), the
   run lists them (`unreadable.txt` in its log dir, the first 20 on the

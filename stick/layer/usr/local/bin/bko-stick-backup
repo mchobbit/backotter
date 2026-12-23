@@ -84,6 +84,11 @@
 # On a low-RAM boot ("Back up this PC" on a PC with under 3.0 GiB of RAM, or
 # bko.lowmem: docs/design/boot-menu.md) the whole run is pinned to 2 CPUs and
 # the archiver capped at 2 threads (bko-stick-lib's lowmem_cap); the backup is the same.
+#
+# When the installed system's zpool or zfs fails or hangs as the layout is
+# read, a restore refuses that layout.  The run says so before it asks and at
+# its end; the backup is made and checked all the same, tagged
+# restore-refused, and the run ends PARTIAL (exit 3).
 
 set -uo pipefail
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -105,6 +110,9 @@ KEYS=() STACKED=no HDR_DIR= HDR_FILES=() DEGRADED=() PARTIAL=0 LEFT_OUT=0   # st
 # (backed up as /run/bko-esp, E2); SNAPOPTS: the snapshot's --host and --tag
 # options besides bko-unchecked, which its merge gives again.
 ESP_COPIES='' SNAPOPTS=()
+# ZFS_LOST: a zpool or zfs that failed or hung in the dump, in its words, for
+# which bko-holt load refuses this backup's layout; the run ends PARTIAL.
+ZFS_LOST=
 # BE_COPIES: where source open mounted the inactive ZFS boot environments,
 # on the stick (backed up as /run/bko-be, F6).  BE_UNREADABLE: what of them
 # rustic-bko couldn't read.
@@ -530,6 +538,9 @@ finish() {
     trap - EXIT INT TERM HUP
     [[ $rc -eq 0 ]] || RESULT=FAIL
     [[ -n $REASON || $RESULT != FAIL ]] || REASON="stopped during: $STEP (exit $rc)"
+    # Made and checked, but a restore refuses it (ZFS_LOST): PARTIAL to who
+    # reads the result, with words of its own below.
+    [[ $RESULT != PASS || -z ${ZFS_LOST:-} ]] || RESULT=REFUSED
     if [[ $S0_PENDING == yes ]]; then
         if restore_sector0; then
             say "sector 0 put back as it was"
@@ -572,9 +583,10 @@ finish() {
                 say "backups.txt couldn't be written"
         fi
         {
-            echo "$RESULT"
+            echo "${RESULT/REFUSED/PARTIAL}"
             [[ -z $REASON ]] || echo "$REASON"
             echo "step: $STEP"
+            [[ -z ${ZFS_LOST:-} ]] || printf 'restore-refused\nit will refuse: %s\n' "$ZFS_LOST"
             echo "repository: ${MDIR:-none}/repo"
             [[ -z $SNAP_ID ]] || echo "snapshot: $SNAP_ID$([[ $SNAP_CHECKED == yes ]] || echo ", tagged bko-unchecked")"
             [[ ${#EXCL[@]} -eq 0 ]] || echo "not backed up: $(excl_text)"
@@ -586,6 +598,10 @@ finish() {
     case $RESULT in
         PASS)
             say "RESULT: PASS"
+            [[ ${#EXCL[@]} -eq 0 ]] || say "NOT BACKED UP: the contents of $(excl_text)"
+            ;;
+        REFUSED)
+            say "RESULT: PARTIAL: a restore will refuse this backup as it is."
             [[ ${#EXCL[@]} -eq 0 ]] || say "NOT BACKED UP: the contents of $(excl_text)"
             ;;
         PARTIAL)
@@ -611,7 +627,11 @@ finish() {
             fi
             ;;
     esac
-    if [[ $RESULT == PASS || $RESULT == PARTIAL ]]; then
+    if [[ -n ${ZFS_LOST:-} && ( $RESULT == REFUSED || $RESULT == PARTIAL ) ]]; then
+        say "WARNING: a restore will REFUSE this backup as it is: $ZFS_LOST"
+        say "Its files are in the backup: snapshot $SNAP_ID, tagged restore-refused.  Do what the line above says and back up again while this machine still works."
+    fi
+    if [[ $RESULT == PASS || $RESULT == PARTIAL || $RESULT == REFUSED ]]; then
         for tg in "${DEGRADED[@]}"; do
             say "WARNING: backed up from a DEGRADED array or pool ($tg): its missing or failed disk needs replacing."
         done
@@ -634,6 +654,7 @@ finish() {
     [[ -n $STICK ]] && blockdev --flushbufs "/dev/$STICK" 2>/dev/null
     [[ $PW_OURS == yes && -n $PW ]] && rm -f "$PW"
     rm -f -- "$WORK/readback/password"
+    [[ $RESULT != PARTIAL || -z ${ZFS_LOST:-} ]] || echo "A restore will refuse this backup as it is (why is above and in the log)."
     case $RESULT in
         PASS)
             if [[ ${#EXCL[@]} -gt 0 ]]; then
@@ -643,6 +664,11 @@ finish() {
             fi
             [[ $POWEROFF == yes ]] && systemctl poweroff
             exit 0
+            ;;
+        REFUSED)
+            # As PARTIAL: no --poweroff, the lines above are to be read.
+            echo "Done, but a restore will refuse this backup as it is (why is above and in the log).  What it holds is checked."
+            exit 3
             ;;
         PARTIAL)
             # No --poweroff: the list above is to be read.
@@ -939,6 +965,18 @@ for h in s.get("luks_headers") or []:
     say "LUKS2 headers kept: ${#HDR_FILES[@]} (${HDR_FILES[*]:-none: LUKS1 volumes are made anew at a restore, with their UUIDs})"
 fi
 
+# Pools whose datasets the dump couldn't read (storage.zfs.tools.error): load
+# refuses its layout.  What the machine holds is backed up and checked all the
+# same, but the run says so, before it asks too, and doesn't end as a PASS.  A
+# layout with marks of its own of what a restore refuses (restore_refused) is
+# told by those.
+ZFS_LOST=$(python3 -c 'import json, sys
+d = json.load(open(sys.argv[1]))
+e = None
+if not d.get("restore_refused"):
+    e = (((d.get("storage") or {}).get("zfs") or {}).get("tools") or {}).get("error")
+print(" ".join(e.split()) if isinstance(e, str) else "")' "$WORK/layout.json" 2>>"$LOG") || die "can't read the layout's ZFS section"
+
 # The one layout (backup-store.md): backotter/machines/<install-id>.  An old
 # stick's folder, backups/machines/<install-id>, moves there in this run
 # (after the confirm screen); until then its repository is read where it is.
@@ -1131,6 +1169,7 @@ STEP="waiting for confirmation"
     [[ $OLD_LEFT == no ]] || echo "backups/machines/$mid, the old copy a stopped move left beside backotter/machines/$mid, will be REMOVED."
     [[ $OLD_KEPT == no ]] || echo "backups/machines/$mid is left as it is: $OLD_WHY."
     [[ -n $STICK_ID ]] || echo "BACKOTTER's stick.json gets this stick's ID."
+    [[ -z $ZFS_LOST ]] || printf '\nWARNING: a restore will REFUSE this backup as it is: %s\n\n' "$ZFS_LOST"
     [[ ${#EXTERNALS[@]} -eq 0 ]] || echo "Left alone: ${EXTERNALS[*]}."
     if [[ ${#EXCL[@]} -gt 0 ]]; then
         echo
@@ -1463,6 +1502,7 @@ if [[ $STACKED == yes ]]; then
     opts+=(--add-file "/.bko-holt/source-open.json=$SRC_DOC")
 fi
 UNREADABLE=no ESP_UNREADABLE=no
+[[ -z $ZFS_LOST ]] || { opts+=(--tag restore-refused); SNAPOPTS+=(--tag restore-refused); }
 # A parent is the newest snapshot of this host (and label), whatever its
 # paths: a snapshot with ESP copies has /run/bko-esp among them (below).
 bk=("${RUSTIC[@]}" $(rlog backup) backup --set-atime yes --group-by "host,label" --as-path / --tag bko-unchecked "${opts[@]}"
@@ -1637,6 +1677,7 @@ fi
     echo "Folder:      $mid"
     echo "Last backup: $STAMP (UTC), checked by reading all of it back"
     echo "Checked snapshot: $SNAP_ID"
+    [[ -z $ZFS_LOST ]] || echo "That backup is PARTIAL: a restore will refuse it as it is: $ZFS_LOST"
     echo
     echo "Disks backed up:"
     for d in "${INTERNAL[@]}"; do lsblk -dno NAME,SIZE,MODEL,SERIAL "/dev/$d"; done

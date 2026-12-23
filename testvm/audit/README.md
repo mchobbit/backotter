@@ -183,12 +183,13 @@ over 95 °C.
 - `RUST_BACKTRACE` is unset: with it, rustic_core's insta snapshots of
   errors (`tests/errors.rs`, `test_check` cases 3 and 4) fail on stock too.
 - Tests run as user m, without root: the fork's tests that mount file
-  systems or set restricting flags skip (15 restic tests, listed as added
-  and skipped).  GateTest2 runs those as root on their own
+  systems or set restricting flags skip, or pass with their subtests
+  skipped (32 restic tests at 1e849b32c, listed as added and skipped or
+  passed).  GateTest2 runs those as root on their own
   (`gate:fork-root:restic`, `testvm/test2/gate/fork-root.sh`): only the ones
-  `testvm/test2/gate/restic-root-tests.txt` lists, each reviewed (14 at
-  restic 5253b20), compiled as m with these caches and run as root with
-  their temporary files in a reserved RAM directory.
+  `testvm/test2/gate/restic-root-tests.txt` lists, each reviewed, compiled
+  as m with these caches and run as root with their temporary files in a
+  reserved RAM directory.
 
 ## Fork-only failures, 2026-11-04
 

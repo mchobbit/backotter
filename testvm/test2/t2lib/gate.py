@@ -114,8 +114,9 @@ from .gate_judge import (  # noqa: F401 - the judge's names, as gate.X too
     CARGO_FAILED, CARGO_ERROR, parse_cargo, parse_steps, parse_kv, parse_diff_json, REDACT_LINE,
     parse_redact, holt_outcome, REPORT_HEADS, REPORT_TEST, REPORT_BUILD, parse_fork_report,
     baseline_entry, fork_outcome, GO_RESULT, GO_EVENT, parse_go_v, parse_root_list,
-    fork_root_outcome, BINLINE, parse_bincheck, bin_outcome, agreement, loop_outcome,
+    BINLINE, parse_bincheck, bin_outcome, agreement, loop_outcome,
     selftest_outcome, tail, version_unchecked)
+from .gate_judge_fork import fork_root_outcome
 from .gate_judge_rescue import STEPS as RESCUE_STEPS, rescue_outcome
 
 HERE = os.path.dirname(os.path.abspath(__file__))

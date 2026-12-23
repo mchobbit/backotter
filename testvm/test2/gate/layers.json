@@ -267,6 +267,7 @@
     "testvm/test2/gate/restic-root-tests.txt"
    ],
    "judge": [
+    "testvm/test2/t2lib/gate_judge_fork.py",
     "testvm/test2/t2lib/gate_judge.py"
    ],
    "gitrepos": [

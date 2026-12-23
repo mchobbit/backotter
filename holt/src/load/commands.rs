@@ -13,6 +13,7 @@ use super::lukskeys::{Untabbed, UntabbedKey};
 use super::target::Mapping;
 use super::{Options, RUN_DIR, Stage, shell_quote};
 use crate::json::Value;
+use crate::keylink;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -463,6 +464,157 @@ fn needs_key_file(open_as: &str, k: &str) -> Problem {
         .with("key_file", k)
 }
 
+/// The plan problem for a LUKS container whose crypttab key file K the dump
+/// found behind a link the restore can't make a keyslot of (WHY:
+/// `keylink::Link::refusal`) and no --key-file covers.
+fn needs_key_file_link(open_as: &str, k: &str, why: &str) -> Problem {
+    let text = format!(
+        "{open_as}: crypttab's key file {why}: the restore can't add a keyslot of it: give --key-file {open_as}=FILE"
+    );
+    Problem::new(ProblemCode::KeyFileUnrestorable, text)
+        .with("name", open_as)
+        .with("key_file", k)
+}
+
+/// Why crypttab's entry E's key file K, a path the restore brings back,
+/// still can't get a keyslot: the dump found a link on its path to
+/// something that isn't a regular file it restores (crate::keylink).
+/// None for any other entry, and for a dump made before the record
+/// existed (2026-12-20): the boot stage's step checks it then.
+pub(crate) fn key_file_link_refusal(e: &Value, k: &str) -> Option<String> {
+    if !restorable_key_file(k) {
+        return None;
+    }
+    keylink::Link::recorded(e).and_then(|l| l.refusal(k))
+}
+
+/// The boot stage's removal of OPEN_AS's temporary key TMP from UNDER,
+/// which can run again (a boot stage tried again before its key steps all
+/// ran): while TMP still opens UNDER, its keyslot is removed.  With TMP
+/// gone (a reboot cleared `RUN_DIR` before the stage ran again) nothing is
+/// removed, as before, and the exit status is still 0, but a `warning:`
+/// on stderr (the step `warns`, so the terminal has it) says a keyslot of
+/// a key nobody has may be left, and how to find and remove it by hand
+/// without removing the restored key file K's keyslot (under the target
+/// T, read with SLICE, crypttab's keyfile-offset/size as cryptsetup
+/// options), a token's, or the last keyslot a key the user has opens.
+fn temp_key_removal(tmp: &str, open_as: &str, under: &str, t: &str, k: &str, slice: &str) -> String {
+    let (x, u) = (shell_quote(tmp), shell_quote(under));
+    let gone = shell_quote(&temp_key_gone_text(tmp, open_as, under, t, k, slice));
+    format!(
+        "if [ -e {x} ]; then {{ {}; }}; else echo {gone} >&2; fi",
+        luks_key_test(&x, &u, &format!("cryptsetup luksRemoveKey {u} {x}"), ":"),
+    )
+}
+
+/// The boot stage's --key-file key step (`keylink::Kept::Given`): removal
+/// of the temporary key TMP (`RUN_DIR/keys/NAME`) that a format stage run
+/// without --key-file made OPEN_AS with (luks), once the step has shown
+/// that KEEP (what KEEP_TEST, a `cryptsetup open --test-passphrase`
+/// command, tests: the restored key file it has just put in place, or
+/// --key-file's key) opens UNDER.  Without it the restored container kept
+/// one keyslot more than the source's, of a random key nobody has.
+///
+/// Only while TMP is there and still opens UNDER: a format stage with
+/// --key-file made none (HoltTest1, BackShot1), and with TMP gone (a
+/// reboot cleared `RUN_DIR`, and every mark of the format stage with it)
+/// nothing knowable says one was made, so a missing TMP is silent, unlike
+/// `temp_key_removal`'s, and no cryptsetup command runs then (the step's
+/// plan text says to check luksDump after a reboot).  Only when GIVEN
+/// (--key-file, shell-quoted) does not hold TMP's bytes, as `cmp -s` says
+/// by its exit 1: with TMP's bytes (the temporary key given back as
+/// --key-file) that keyslot is --key-file's key's too, and KEEP_TEST
+/// (--key-file's key, when it is KEEP) would pass through that very
+/// keyslot.  Any other cmp status (no cmp, a file it can't read) proves
+/// nothing: the keyslot stays, and a `warning:` says so.
+/// KEEP_TEST runs right before luksRemoveKey, so the removal never
+/// rests on a step before it having worked (a luksAddKey that failed):
+/// with KEEP not opening UNDER then, TMP's keyslot stays and, with
+/// FAIL_UNPROVEN, the step fails, saying no keyslot was removed; without
+/// it (a key file the step refused, where only --key-file's key is
+/// tested), a `warning:` says so and the step goes on.  A random key
+/// shares no keyslot with another key, and luksRemoveKey removes only the
+/// keyslot TMP opens; after it, KEEP must still open UNDER, and with
+/// GIVEN_TOO so must GIVEN if it did before, else the step fails, saying
+/// so.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn given_temp_key_removal(
+    tmp: &str,
+    given: &str,
+    under: &str,
+    open_as: &str,
+    keep: &str,
+    keep_test: &str,
+    given_too: bool,
+    fail_unproven: bool,
+) -> String {
+    let (x, u) = (shell_quote(tmp), shell_quote(under));
+    let lost = |what: &str| {
+        shell_quote(&format!(
+            "{open_as}: the temporary key {tmp}'s keyslot on {under} was removed (a format stage without --key-file made {under} with it), but then {what} no longer opened {under}. Before rebooting, see which keys open it: cryptsetup luksDump {under} lists the keyslots, and cryptsetup open --test-passphrase --key-slot=N --key-file=FILE {under} shows whether FILE opens keyslot N"
+        ))
+    };
+    let unproven = if fail_unproven {
+        format!(
+            "echo {} >&2; exit 1",
+            shell_quote(&format!(
+                "{open_as}: {keep} does not open {under}, so no keyslot was removed: the temporary key {tmp}'s keyslot on {under} (a format stage without --key-file made {under} with it) stays. See which keys open it: cryptsetup luksDump {under} lists the keyslots, and cryptsetup open --test-passphrase --key-slot=N --key-file=FILE {under} shows whether FILE opens keyslot N"
+            ))
+        )
+    } else {
+        format!(
+            "echo {} >&2",
+            shell_quote(&format!(
+                "warning: {open_as}: {keep} does not open {under}, so the temporary key {tmp}'s keyslot on {under} (a format stage without --key-file made {under} with it) stays, and holds a random key nobody has. Once a key you have opens {under}, remove it: cryptsetup luksRemoveKey {under} {tmp} while this run has the key, else (a reboot since) find its keyslot with cryptsetup luksDump {under} and remove it with cryptsetup luksKillSlot {under} N"
+            ))
+        )
+    };
+    let (before, after) = if given_too {
+        (
+            format!("if cryptsetup open --test-passphrase --key-file={given} {u} 2>/dev/null; then g=1; else g=; fi; "),
+            format!(
+                "; [ -z \"$g\" ] || cryptsetup open --test-passphrase --key-file={given} {u} 2>/dev/null || {{ echo {} >&2; exit 1; }}",
+                lost("--key-file's key")
+            ),
+        )
+    } else {
+        (String::new(), String::new())
+    };
+    let remove = format!(
+        "{before}if {keep_test} 2>/dev/null; then cryptsetup luksRemoveKey {u} {x} || exit; {keep_test} 2>/dev/null || {{ echo {} >&2; exit 1; }}{after}; else {unproven}; fi",
+        lost(keep)
+    );
+    // cmp's 1 alone says the two differ: 0 is the temporary key given back,
+    // and any other status (no cmp, a file it can't read) proves nothing,
+    // so the keyslot stays, with a `warning:` (KEEP_TEST would pass
+    // through that very keyslot, and luksRemoveKey remove it).
+    let (no_cmp, no_cmp_end) = (
+        shell_quote(&format!("warning: {open_as}: cmp could not compare --key-file's key with the temporary key {tmp} (exit ")),
+        shell_quote(&format!(
+            "), so the temporary key's keyslot on {under} (a format stage without --key-file made {under} with it) stays: it may be --key-file's key's keyslot too. If --key-file's key is not a copy of {tmp}, remove it: cryptsetup luksRemoveKey {under} {tmp} while this run has the key, else (a reboot since) find its keyslot with cryptsetup luksDump {under} and remove it with cryptsetup luksKillSlot {under} N. Never remove the last keyslot a key you have opens."
+        )),
+    );
+    format!(
+        "if [ -e {x} ]; then cmp -s {given} {x}; cs=$?; if [ \"$cs\" -eq 1 ]; then {}; elif [ \"$cs\" -ne 0 ]; then echo {no_cmp}\"$cs\"{no_cmp_end} >&2; fi; fi",
+        luks_key_test(&x, &u, &remove, ":")
+    )
+}
+
+/// `temp_key_removal`'s warning when the temporary key TMP is gone: one
+/// line, so the terminal shows it whole.  It names the restored key file
+/// K (T/K from the rescue system, with crypttab's slice SLICE) and says
+/// to keep its keyslot: the restored boot unlocks UNDER with it (GRUB's
+/// cryptodisk and the encrypt hook too), and a test with the passphrase
+/// alone would take it for the leftover one.  Keyslots a LUKS2 token
+/// names (systemd-cryptenroll's TPM2 or FIDO2, clevis), enrolled after
+/// the restore, no such test opens: kept too.
+pub(crate) fn temp_key_gone_text(tmp: &str, open_as: &str, under: &str, t: &str, k: &str, slice: &str) -> String {
+    let at = shell_quote(&format!("{}{k}", t.trim_end_matches('/')));
+    format!(
+        "warning: {open_as}: the temporary key {tmp} is gone (most likely a reboot cleared {RUN_DIR} before the boot stage ran again), so its keyslot on {under}, if one is left, was not removed, and holds a random key nobody has. To find it: cryptsetup luksDump {under} lists the keyslots; cryptsetup open --test-passphrase --key-slot=N {under} shows whether your passphrase opens keyslot N, and cryptsetup open --test-passphrase --key-slot=N --key-file={at}{slice} {under} whether the restored key file {k} does ({at} from the rescue system while the restored system is mounted at {t}; {k} in the restored system itself). Keep the keyslot of the restored key file: the restored system unlocks {under} with it. Keep, too, every keyslot the Tokens section of luksDump names (systemd-tpm2, systemd-fido2, clevis), which neither test opens. Remove a keyslot that none of these opens with cryptsetup luksKillSlot {under} N, giving a key that opens another keyslot (the passphrase it asks for, or --key-file=FILE). Never remove the last keyslot a key you have opens."
+    )
+}
+
 /// A boot key step's test of KEY (a shell-quoted key file, its slice
 /// options after it) on the LUKS device U, then by cryptsetup's exit
 /// status: 0 (a keyslot takes KEY) runs OPENS, 2 (none does: "No key
@@ -514,8 +666,9 @@ pub(crate) fn crypttab_key_slot(e: &Value, version: &str) -> Result<Option<u64>,
 }
 
 /// The keyslots other than PINNED, lowest first: where the keys go that
-/// aren't the one crypttab's `key-slot=` names.
-fn other_keyslots(pinned: u64) -> impl Iterator<Item = u64> {
+/// aren't the one crypttab's `key-slot=` names (luksFormat's key takes
+/// the first: crate::keylink's text names it).
+pub(crate) fn other_keyslots(pinned: u64) -> impl Iterator<Item = u64> {
     (0..).filter(move |&s| s != pinned)
 }
 
@@ -4725,6 +4878,16 @@ impl Builder<'_> {
             .crypttab_entry(&open_as, s(&c, "uuid").as_deref())
             .and_then(|e| s(e, "key_file"))
             .filter(|k| !matches!(k.as_str(), "none" | "-" | ""));
+        // A key file behind a link the restored boot can't read (into
+        // /dev, /proc, /sys or /run, dangling, a loop, not a regular file;
+        // crate::keylink): no keyslot of it can be made, as one on another
+        // device.
+        let tab_link = tab_key.as_deref().and_then(|k| {
+            self.layout
+                .crypttab_entry(&open_as, s(&c, "uuid").as_deref())
+                .and_then(|e| key_file_link_refusal(e, k))
+        });
+        let tab_restorable = |k: &str| restorable_key_file(k) && tab_link.is_none();
         // The question this container is (holt-json.md, the plan's keys):
         // what unlocks it, given a --key-file or not.
         // A passphrase the source asked for once at boot for a group
@@ -4745,7 +4908,7 @@ impl Builder<'_> {
         // for in assemble) gets a keyslot of its own.
         let cryptodisk = tab_key.as_deref().is_some_and(|k| {
             !keyctl
-                && restorable_key_file(k)
+                && tab_restorable(k)
                 && temp_key_name(&open_as).is_some()
                 && self.grub_reads_boot_through(&name)
         });
@@ -4793,7 +4956,7 @@ impl Builder<'_> {
         let unlock = match &tab_key {
             None => "passphrase",
             Some(_) if keyctl => "passphrase",
-            Some(k) if !restorable_key_file(k) || temp_key_name(&open_as).is_none() => {
+            Some(k) if !tab_restorable(k) || temp_key_name(&open_as).is_none() => {
                 "key_file_elsewhere"
             }
             Some(_) if cryptodisk => "passphrase",
@@ -4851,8 +5014,17 @@ impl Builder<'_> {
                 .with("kind", "luks"),
             );
         }
+        if let (Some(why), true) = (&tab_link, given) {
+            self.notes.push(format!(
+                "{open_as}: crypttab's key file {why}: the restore can't add a keyslot of it, so none is added; {open_as} opens with --key-file's key"
+            ));
+        }
         let key = match (self.opts.key_file(&open_as), &tab_key) {
             (Some(f), _) => Some(f.to_string()),
+            (None, Some(k)) if restorable_key_file(k) && tab_link.is_some() => {
+                self.problem_once_coded(needs_key_file_link(&open_as, k, tab_link.as_deref().unwrap_or_default()));
+                None
+            }
             // A key the restore doesn't bring back (on another device, or
             // not a path in the restored tree): the temporary key would be
             // the container's only one, lost when the rescue system stops.
@@ -4948,7 +5120,7 @@ impl Builder<'_> {
                 untabbed.as_ref().map(|u| u.path.as_str()).unwrap_or_default()
             )),
             Some(Ok(Some(n))) => {
-                let file_added = tab_key.as_deref().is_some_and(restorable_key_file)
+                let file_added = tab_key.as_deref().is_some_and(tab_restorable)
                     && (given || temp_key_name(&open_as).is_some());
                 let mut others = other_keyslots(n).filter(|&i| Some(i) != recorded_slot);
                 if file_added {
@@ -11754,27 +11926,33 @@ impl Builder<'_> {
                     _ => continue,
                 },
             };
+            let under = self
+                .layout
+                .slaves(&name)
+                .first()
+                .and_then(|u| self.names.dev(u))
+                .unwrap_or_default();
             // The recorded slot and cost (none for crypttab's key file, or
             // a hook's the dump didn't record: as before).
             let slot_opts = untabbed.as_ref().map(UntabbedKey::add_options).unwrap_or_default();
+            // The key file is read as the restored system reads it: every
+            // link on its path followed inside T, as a chroot at T would
+            // (crate::keylink: `bko-holt key-path`), never in the rescue
+            // system, whose own file cryptsetup would otherwise make a
+            // keyslot of.  `$k` is the file that names.  One it can't read
+            // fails the step before any keyslot changes (keylink::or_fail),
+            // as a missing key file always did; with --key-file, one
+            // refused with a link on its path gets no keyslot instead, once
+            // --key-file's key opens the container, keyslot N with
+            // crypttab's key-slot=N (`Kept::Given`).
             // A recorded key file is the one the dump tried: a regular
-            // file in the restored tree, reached through no link (else
-            // cryptsetup would read another file, maybe the rescue
-            // system's).  Anything else gets no key slot, and a warning;
-            // the step goes on (the temporary key is still removed, the
-            // new passphrase's slot stays): crypttab doesn't name the
-            // file, and nothing at boot needs it.
-            let plain = |body: String| match untabbed.as_ref().filter(|u| u.recorded) {
-                Some(_) => {
-                    let (r, tq) = (shell_quote(&format!("{t}{k}")), shell_quote(t));
-                    format!(
-                        "if [ -f {r} ] && [ ! -L {r} ] && [ \"$(readlink -f {r})\" = \"$(readlink -f {tq})\"{} ]; then {body}; else echo {} >&2; fi",
-                        shell_quote(&k),
-                        shell_quote(&format!("warning: {open_as}: the restored {k} isn't a regular file in the restored tree (a link, or missing): no key slot of it is added")),
-                    )
-                }
-                None => body,
-            };
+            // file in the restored tree, reached through no link
+            // (`--expect` itself).  Anything else gets no key slot, and a
+            // warning the terminal sees; the step goes on (the temporary
+            // key is still removed, the new passphrase's slot stays):
+            // crypttab doesn't name the file, and nothing at boot needs it.
+            let recorded = untabbed.as_ref().is_some_and(|u| u.recorded);
+            let skipped = format!("{open_as}: the restored {k} is not a regular file in the restored tree reached through no link (above): no key slot of it is added");
             let e = tab.unwrap_or(Value::Null);
             // A kept header (luks_keep_header) has the source's keyslots,
             // its key file's among them: nothing to add.
@@ -11786,12 +11964,6 @@ impl Builder<'_> {
             {
                 continue;
             }
-            let under = self
-                .layout
-                .slaves(&name)
-                .first()
-                .and_then(|u| self.names.dev(u))
-                .unwrap_or_default();
             // Made with --key-file's key: that keyslot stays (it's how the
             // restore was opened, and BackShot1's typed passphrase), and the
             // restored key file gets one beside it, as the source had (Manjaro's
@@ -11878,14 +12050,87 @@ impl Builder<'_> {
                     ));
                     continue;
                 }
-                let (r, g, u) = (
-                    shell_quote(&format!("{t}{k}")),
-                    shell_quote(given),
-                    shell_quote(&under),
-                );
+                // crypttab's key file behind a link the dump found the
+                // restored boot can't read: no keyslot of it, as the plan's
+                // note says (luks); --key-file's opens it.
+                if untabbed.is_none() && key_file_link_refusal(&e, &k).is_some() {
+                    continue;
+                }
+                let (r, g, u) = (keylink::VAR, shell_quote(given), shell_quote(&under));
+                // A luksAddKey that fails ends the step there, with its
+                // status: nothing after it (the temporary key's removal)
+                // runs on a keyslot that isn't there.
+                let add = key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice}{slot_opts} {u} {r} || exit"));
+                // A format stage without --key-file made the container
+                // with a temporary key (luks): once the key file's keyslot
+                // is in place (it opens UNDER, in keyslot N with crypttab's
+                // key-slot=N), that key's keyslot is removed, as the
+                // boot stage without --key-file does, so the restored
+                // container has the source's keyslots, not one more of a
+                // random key nobody has (given_temp_key_removal: only
+                // while the key is there; none at all after a format
+                // stage with --key-file).  A recorded key file's keyslot
+                // is the dump's, not crypttab's N: any keyslot it opens.
+                let tmp = temp_key_name(&open_as).map(|n| format!("{RUN_DIR}/keys/{n}"));
+                let keep_slot = pin
+                    .filter(|_| untabbed.is_none())
+                    .map(|n| format!(" --key-slot={n}"))
+                    .unwrap_or_default();
+                let keep_test = format!("cryptsetup open --test-passphrase{keep_slot} --key-file={r}{test_slice} {u}");
+                let body = match &tmp {
+                    Some(x) => format!(
+                        "{add}; {}",
+                        given_temp_key_removal(x, &g, &under, &open_as, &format!("the restored key file {k}"), &keep_test, true, true)
+                    ),
+                    None => add,
+                };
+                // A recorded key file refused (no keyslot of it): the
+                // temporary key goes once --key-file's key opens UNDER
+                // (any keyslot: a recorded key's isn't crypttab's N), as
+                // with crypttab's key file refused for a link (or_fail);
+                // --key-file's key not opening it, a `warning:` that the
+                // temporary key's keyslot stays.  Only while the run has
+                // the temporary key: no cryptsetup command else.
+                let refused = tmp
+                    .as_ref()
+                    .map(|x| {
+                        given_temp_key_removal(
+                            x,
+                            &g,
+                            &under,
+                            &open_as,
+                            "--key-file's key",
+                            &format!("cryptsetup open --test-passphrase --key-file={g} {u}"),
+                            false,
+                            false,
+                        )
+                    })
+                    .unwrap_or_default();
+                // A recorded key file it can't read: no keyslot, a
+                // warning (another keyslot opens it: --key-file's, or with
+                // the temporary key the new passphrase the format stage
+                // asked for beside it, luks's `ask`).  Crypttab's or the
+                // hook's: the step fails, as a missing key file always
+                // did, before any keyslot changes; one behind a link
+                // instead warns and adds none, once --key-file's key opens
+                // it (keylink::Kept::Given), as the plan's note does for a
+                // link the dump found.  With crypttab's key-slot=N it must
+                // open keyslot N, the only one the restored boot tries: the
+                // format stage, which saw no link, left N free for the key
+                // file and put --key-file's key elsewhere, so the step
+                // fails instead, nothing changed.
+                // The temporary key goes once a key the user keeps is
+                // shown to open UNDER: after the key file's keyslot, or,
+                // the key file refused with a link, once --key-file's key
+                // opens it (or_fail), or, a recorded key file refused,
+                // once --key-file's key opens it (`refused`).
+                let step = if recorded {
+                    Cmd::new(&["sh", "-c", &keylink::or_warn_else(t, &k, &open_as, true, &skipped, &body, &refused)]).warns()
+                } else {
+                    Cmd::new(&["sh", "-c", &keylink::or_fail(t, &k, &open_as, &under, keylink::Kept::Given(&g, pin, tmp.as_deref()), &body)]).warns()
+                };
                 out.push(
-                    Cmd::new(&["sh", "-c", &plain(key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice}{slot_opts} {u} {r}")))])
-                        .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside --key-file's, unless it opens {under} already"))
+                    step.why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside --key-file's, unless it opens {under} already; a temporary key a format stage without --key-file left is then removed while this run has it (after a reboot since the format stage, check cryptsetup luksDump {under} for a keyslot of it left)"))
                         .key_step(),
                 );
                 continue;
@@ -11895,6 +12140,10 @@ impl Builder<'_> {
             // lookup differs, never skipped with the temporary key the only one.
             if !restorable_key_file(&k) {
                 self.problem_once_coded(needs_key_file(&open_as, &k));
+                continue;
+            }
+            if let Some(why) = untabbed.is_none().then(|| key_file_link_refusal(&e, &k)).flatten() {
+                self.problem_once_coded(needs_key_file_link(&open_as, &k, &why));
                 continue;
             }
             let Some(safe_open) = temp_key_name(&open_as) else {
@@ -11914,42 +12163,51 @@ impl Builder<'_> {
                 } else {
                     "the passphrase GRUB asks for"
                 };
-                let (r, x, u) = (
-                    shell_quote(&format!("{t}{k}")),
-                    shell_quote(&tmp),
-                    shell_quote(&under),
-                );
+                let (r, x, u) = (keylink::VAR, shell_quote(&tmp), shell_quote(&under));
                 // Run again (a boot stage tried again before its key
                 // steps all ran) it adds no second keyslot of the same key
                 // and removes the temporary one only while it still opens.
-                out.push(
-                    Cmd::new(&["sh", "-c", &format!(
-                        "{}; [ ! -e {x} ] || {{ {}; }}",
-                        plain(key_test(&format!("{r}{test_slice}"), &u, ":", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice}{slot_opts} {u} {r}; else cryptsetup luksAddKey{new_slice}{slot_opts} {u} {r}; fi || exit"))),
-                        luks_key_test(&x, &u, &format!("cryptsetup luksRemoveKey {u} {x}"), ":"),
-                    )])
-                        .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside {beside} (unless it opens {under} already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)"))
-                        .key_step(),
-                );
+                let add = key_test(&format!("{r}{test_slice}"), &u, ":", &format!("if [ -e {x} ]; then cryptsetup luksAddKey --key-file={x}{new_slice}{slot_opts} {u} {r}; else cryptsetup luksAddKey{new_slice}{slot_opts} {u} {r}; fi || exit"));
+                // With the temporary key gone, a `warning:` that a
+                // keyslot of it may be left (temp_key_removal): the step
+                // `warns` for it.
+                let remove = temp_key_removal(&tmp, &open_as, &under, t, &k, &test_slice);
+                // A recorded key file it can't read: no keyslot, a
+                // warning, the temporary key removed still.  Crypttab's
+                // (GRUB's cryptodisk) or the hook's: the step fails before
+                // the temporary key is removed.
+                let script = if recorded {
+                    format!("{}; {remove}", keylink::or_warn(t, &k, &open_as, true, &skipped, &add))
+                } else {
+                    keylink::or_fail(t, &k, &open_as, &under, keylink::Kept::TempOr(beside, pin), &format!("{add}; {remove}"))
+                };
+                let step = Cmd::new(&["sh", "-c", &script])
+                    .why(format!("{open_as}: the restored key file {k}{of_hook}, a keyslot beside {beside} (unless it opens {under} already), added with the temporary key, which is then removed (or, with it gone, with that passphrase, asked for)"))
+                    .key_step();
+                out.push(step.warns());
                 continue;
             }
             // Each step can run again (a boot stage tried again before its
             // key steps all ran): no second keyslot of the same key, and
             // the temporary key removed only while it still opens.
-            let (r, x, u) = (
-                shell_quote(&format!("{t}{k}")),
-                shell_quote(&tmp),
-                shell_quote(&under),
-            );
+            // The first fails, before any keyslot is added, on a key file
+            // the restored system couldn't read (crate::keylink): the
+            // second then never runs, and the temporary key stays.
+            let (r, x, u) = (keylink::VAR, shell_quote(&tmp), shell_quote(&under));
             out.push(
-                Cmd::new(&["sh", "-c", &key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}"))])
+                Cmd::new(&["sh", "-c", &keylink::or_fail(t, &k, &open_as, &under, keylink::Kept::Temp(pin), &key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={x}{new_slice} {u} {r}")))])
                     .why(format!("{open_as}: the restored key file {k}, unless it opens {under} already"))
                     .key_step(),
             );
+            // With the temporary key gone (the step before added no
+            // keyslot of it then: the restored key file opened UNDER
+            // already), a `warning:` that a keyslot of it may be left
+            // (temp_key_removal).
             out.push(
-                Cmd::new(&["sh", "-c", &format!("[ ! -e {x} ] || {{ {}; }}", luks_key_test(&x, &u, &format!("cryptsetup luksRemoveKey {u} {x}"), ":"))])
+                Cmd::new(&["sh", "-c", &temp_key_removal(&tmp, &open_as, &under, t, &k, &test_slice)])
                     .why(format!("{open_as}: the temporary key, removed while it still opens {under}"))
-                    .key_step(),
+                    .key_step()
+                    .warns(),
             );
         }
         out

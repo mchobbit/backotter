@@ -897,6 +897,116 @@ fn plan_text_of(cmds: &[crate::load::commands::Cmd]) -> String {
     cmds.iter().map(crate::load::commands::Cmd::shell).collect()
 }
 
+/// SCRIPT as it reads inside a plan's `sh -c '...'` (its quotes doubled up
+/// as `shell_quote` writes them), without the outer two.
+fn in_sh(script: &str) -> String {
+    let q = crate::load::shell_quote(&format!("{script}@"));
+    q[1..q.len() - 2].to_string()
+}
+
+/// A boot key step's start, inside its `sh -c '...'`, for crypttab's key
+/// file K of NAME on UNDER (crate::keylink::or_fail), made with a
+/// temporary key the step after it removes: K resolved in the restored
+/// tree into `$k`, else the step fails.
+fn key_or_fail(k: &str, name: &str, under: &str) -> String {
+    key_or_fail_kept(k, name, under, crate::keylink::Kept::Temp(None))
+}
+
+/// `key_or_fail`, KEPT saying what still opens UNDER on a refusal.
+fn key_or_fail_kept(k: &str, name: &str, under: &str, kept: crate::keylink::Kept<'_>) -> String {
+    in_sh(&crate::keylink::or_fail("/mnt/bko-target", k, name, under, kept, ""))
+}
+
+/// The end of a boot key step with --key-file GIVEN (`Kept::Given`) after
+/// the restored key file K's keyslot, inside its `sh -c '...'`: `; ` and
+/// the removal of the temporary key TMP a format stage without --key-file
+/// left (crate::load::commands::given_temp_key_removal), K tested (with
+/// SLOT, crypttab's ` --key-slot=N`, and SLICE, its keyfile options) for
+/// NAME on UNDER.
+fn given_temp_removal(tmp: &str, given: &str, name: &str, under: &str, k: &str, slot: &str, slice: &str) -> String {
+    let keep_test = format!("cryptsetup open --test-passphrase{slot} --key-file=\"$k\"{slice} {under}");
+    let k = format!("the restored key file {k}");
+    in_sh(&format!(
+        "; {}",
+        crate::load::commands::given_temp_key_removal(tmp, given, under, name, &k, &keep_test, true, true)
+    ))
+}
+
+/// The removal of the temporary key TMP after a recorded key file was
+/// refused, in a boot key step with --key-file GIVEN (`or_warn_else`'s
+/// REFUSED, not yet inside `sh -c '...'`): once GIVEN opens UNDER (any
+/// keyslot), else a warning, for NAME.
+fn given_refused_removal(tmp: &str, given: &str, name: &str, under: &str) -> String {
+    let keep_test = format!("cryptsetup open --test-passphrase --key-file={given} {under}");
+    crate::load::commands::given_temp_key_removal(tmp, given, under, name, "--key-file's key", &keep_test, false, false)
+}
+
+/// Whether every keyslot the plan text BT removes (`luksRemoveKey DEV
+/// KEY`) is a temporary key's (`RUN_DIR/keys/NAME`), and BT removes one:
+/// with --key-file, its keyslot stays, and a temporary key a format stage
+/// without --key-file left goes (given_temp_removal).  Each removal is
+/// gated in its own line (one step's script): right after a key test
+/// (`if cryptsetup open --test-passphrase ... 2>/dev/null; then`, the
+/// key kept shown to open the device just before), and every luksAddKey
+/// before it in that script ends the script on failure (`|| exit`), so
+/// no removal runs after a luksAddKey that failed.
+fn removes_only_temp(bt: &str) -> bool {
+    let keys = format!("{}/keys/", crate::load::RUN_DIR);
+    // Where a command starts (not a word in a text a step prints: "remove
+    // it: cryptsetup luksRemoveKey ...", "(cryptsetup luksAddKey ...)").
+    let runs = |before: &str| {
+        before.strip_suffix("cryptsetup ").is_some_and(|b| {
+            [") ", "then ", "else ", "; ", "{ "].iter().any(|e| b.ends_with(e))
+        })
+    };
+    let mut n = 0;
+    bt.match_indices("luksRemoveKey ").filter(|(i, _)| runs(&bt[..*i])).all(|(i, w)| {
+        n += 1;
+        let line = &bt[bt[..i].rfind('\n').map_or(0, |l| l + 1)..i];
+        let gated = line.ends_with(" 2>/dev/null; then cryptsetup ")
+            && line
+                .rfind("if cryptsetup open --test-passphrase")
+                .is_some_and(|g| !line[g..].contains(";;") && !line[g..].contains("; fi"));
+        let adds_guarded = line
+            .match_indices("luksAddKey ")
+            .filter(|(a, _)| runs(&line[..*a]))
+            .all(|(a, _)| {
+                line[a..]
+                    .split(";;")
+                    .next()
+                    .is_some_and(|seg| seg.trim_end().ends_with("|| exit"))
+            });
+        gated
+            && adds_guarded
+            && bt[i + w.len()..]
+                .split_whitespace()
+                .nth(1)
+                .is_some_and(|k| k.starts_with(&keys))
+    }) && n > 0
+}
+
+/// The `echo`ed warning of a boot key step whose temporary key TMP is gone
+/// (crate::load::commands::temp_key_gone_text), for NAME on UNDER whose
+/// restored key file is K (crypttab's slice SLICE), inside its `sh -c '...'`.
+fn temp_key_gone(tmp: &str, name: &str, under: &str, k: &str, slice: &str) -> String {
+    in_sh(&crate::load::shell_quote(&crate::load::commands::temp_key_gone_text(tmp, name, under, "/mnt/bko-target", k, slice)))
+}
+
+/// A boot key step's start and end around its body, inside its `sh -c
+/// '...'`, for NAME's recorded key file K whose keyslot can be left out
+/// (crate::keylink::or_warn) with WARNING.
+fn key_or_warn(k: &str, name: &str, warning: &str) -> (String, String) {
+    key_or_warn_else(k, name, warning, "")
+}
+
+/// `key_or_warn` with REFUSED run after the warning
+/// (crate::keylink::or_warn_else).
+fn key_or_warn_else(k: &str, name: &str, warning: &str, refused: &str) -> (String, String) {
+    let s = in_sh(&crate::keylink::or_warn_else("/mnt/bko-target", k, name, true, warning, "@BODY@", refused));
+    let (a, b) = s.split_once("@BODY@").unwrap();
+    (a.to_string(), b.to_string())
+}
+
 /// Every scenario's dump, by name, for tests that must hold over all of
 /// them (load's fit.rs).  Each tree is built, dumped and dropped before the
 /// next: held all at once they were ~3.5 GiB of tmpfs.

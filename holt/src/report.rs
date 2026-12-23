@@ -3527,7 +3527,15 @@ pub fn build_with(
                 .iter()
                 .map(|e| {
                     let (to, why) = ctx.resolve_noted(sys, &e.device, None);
-                    with_ambiguous(e.to_json(to.as_deref()), why.as_ref())
+                    let j = e.to_json(to.as_deref());
+                    // A key file with a link on its path: where it leads,
+                    // read as a chroot at the root would (crate::keylink),
+                    // for load to refuse one the restored boot can't read.
+                    let j = match crate::keylink::of(sys, &e.key) {
+                        Some(l) => l.into_entry(j),
+                        None => j,
+                    };
+                    with_ambiguous(j, why.as_ref())
                 })
                 .collect(),
         ),

@@ -233,6 +233,9 @@ fn main() -> ExitCode {
         // btrfs that isn't mounted (a dump's mount hint names it; README.md).
         // It writes no disk.
         Some("ro-mount") => ExitCode::from(bko_holt::rolog::main(&args[1..])),
+        // Nor here: load's boot stage's key steps (keylink.rs): a key file
+        // of the restored tree as the restored system reads it.  Reads only.
+        Some("key-path") => ExitCode::from(bko_holt::keylink::main(&args[1..])),
         Some("-h" | "--help") => {
             print!("{USAGE}");
             ExitCode::SUCCESS

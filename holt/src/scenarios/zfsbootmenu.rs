@@ -593,7 +593,12 @@ fn zfsbootmenu_encrypted() {
     let bt = text(Stage::Boot);
     // The same key, or one newline more or less at the end (libzfs drops
     // one from a passphrase: the ZFSBootMenu guide's `echo ... >` key file).
-    let check = bt.find("sh -c 'cmp -s /root/zroot-passphrase /mnt/bko-target/etc/zfs/zroot.key || echo | cat /mnt/bko-target/etc/zfs/zroot.key - | cmp -s /root/zroot-passphrase - || echo | cat /root/zroot-passphrase - | cmp -s - /mnt/bko-target/etc/zfs/zroot.key || { echo '\\''ZFS encryption root zroot: the restored /etc/zfs/zroot.key is not the key --key-file zroot=/root/zroot-passphrase gave").expect(&bt);
+    // The key file resolved inside the target first (`bko-holt key-path`,
+    // docs/design/geli-zfs-key-link.md), then compared as it resolves.
+    let check = bt
+        .find("sh -c 'k=$(\"${BKO_HOLT:-bko-holt}\" key-path /mnt/bko-target /etc/zfs/zroot.key) || { s=$?; case $s in 3|4) echo '\\''ZFS encryption root zroot: bko-holt key-path refused the restored key file /etc/zfs/zroot.key (above)")
+        .expect(&bt);
+    assert!(bt.contains("exit $s; }; cmp -s /root/zroot-passphrase \"$k\" || echo | cat \"$k\" - | cmp -s /root/zroot-passphrase - || echo | cat /root/zroot-passphrase - | cmp -s - \"$k\" || { echo '\\''ZFS encryption root zroot: the restored /etc/zfs/zroot.key is not the key --key-file zroot=/root/zroot-passphrase gave"), "{bt}");
     let loc = bt
         .find("zfs set keylocation=file:///etc/zfs/zroot.key zroot\n")
         .expect(&bt);
@@ -647,7 +652,7 @@ fn zfsbootmenu_encrypted() {
     });
     let bt: String = b.stage(Stage::Boot).iter().map(Cmd::shell).collect();
     assert!(
-        bt.contains("sh -c 'cmp -s /root/zroot-key /mnt/bko-target/etc/zfs/zroot.key || { echo "),
+        bt.contains("exit $s; }; cmp -s /root/zroot-key \"$k\" || { echo "),
         "{bt}"
     );
     assert_eq!(bt.matches("cmp -s").count(), 1, "{bt}");

@@ -1904,8 +1904,8 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   should it come first: the dump has no other slot's count; Calamares
   puts the passphrase in slot 0).  The boot step first checks the
   restored file is a regular file in the restored tree reached through no
-  link (`readlink -f`); if not, it adds no slot of it, prints a
-  `warning:`, and goes on (the temporary key is still removed, the new
+  link (`bko-holt key-path --expect`, below); if not, it adds no slot of
+  it, prints a `warning:` the terminal sees, and goes on (the temporary key is still removed, the new
   passphrase's slot stays: crypttab doesn't name the file, so nothing at
   boot needs it).  A recorded path the restore doesn't bring back or not
   written plainly, a slot the LUKS version hasn't or a token holds, a
@@ -1913,6 +1913,55 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   temporary key or whose passphrase is a key group's: a note each, no
   slot of it added.  A second recorded file on another slot: a note, no
   slot (one key file per container).
+- Every key file the boot stage gives a keyslot (crypttab's, the encrypt
+  hook's, a recorded one) is read as the restored system reads it: each
+  symbolic link on its path followed inside the restored tree, as a chroot
+  there would follow it, never in the rescue system (whose own file an
+  absolute link would otherwise name, and whose tree a relative link's
+  `..` could climb into above it).  The key steps run before /dev, /proc,
+  /sys and /run are bound into the tree, so each starts with `bko-holt
+  key-path T KEY` (crate::keylink; called as `"${BKO_HOLT:-bko-holt}"`,
+  exec giving a key step `BKO_HOLT`, so the plan names no machine's path),
+  and cryptsetup gets the file it prints.  A plain file (every guest so
+  far) is itself: the same keyslot, at the same cost, as before; only the
+  plan's text gained the call.  It refuses a loop, a missing or dangling
+  path, a directory, FIFO or device, and a path that leads under /dev,
+  /proc, /sys or /run or through them (the dump's rule, below): exit 3
+  with no link on the path, 4 with one.  Then, where the temporary key
+  would be removed next (crypttab's key file, GRUB's cryptodisk, the
+  hook's file the dump didn't record), the step fails before any keyslot
+  is added, so the temporary key stays, still opens the container, and
+  the boot stage can run again once the file is put back as the source
+  had it; for a link, its text says to start again from the format stage
+  with `--key-file NAME=FILE` (and the same at the boot stage) otherwise,
+  since a `--key-file` given to the boot stage alone can't add a keyslot
+  to a container the temporary key made.  With crypttab's `key-slot=N` it
+  says instead to put a key in keyslot N by hand (`luksAddKey
+  --key-slot=N`, with the temporary key) and run the boot stage again with
+  `--key-file NAME=FILE`: a format stage that sees no link leaves keyslot
+  N free for the key file again.  With `--key-file` a key file
+  with no link on its path fails the step the same way, as a missing key
+  file always failed it; one refused with a link gets no keyslot and a
+  `warning:` once `--key-file`'s key is shown to open the container (with
+  crypttab's `key-slot=N`, to open keyslot N, the only one the restored
+  boot tries), as the plan's note for a link the dump found, else fails,
+  nothing changed.  After a format stage without `--key-file` (the
+  container made with the temporary key), that `--key-file` step also
+  removes the temporary key's keyslot, once the key file's keyslot is in
+  place (or, for a link or a refused recorded key file, `--key-file`'s
+  key opens the container), while the run still has the key; that key
+  is tested again right before the removal (a failed luksAddKey ends the
+  step first) and must still open it after, else the step fails
+  (2026-12-21, crypttab-key-link.md).
+  A recorded key file crypttab doesn't name warns and adds none, with
+  `--key-file` or without (another keyslot opens it: `--key-file`'s, or
+  the new passphrase asked for beside the temporary key).  The dump records where a crypttab key file behind a
+  link leads (`key_file_resolved`, `key_file_regular`, holt-json.md "A
+  crypttab key file behind a link"): one leading under /dev, /proc, /sys
+  or /run (or through them), dangling, a loop or not a regular file is
+  refused at plan time as one on another device is
+  (`key_file_unrestorable`; with `--key-file` a note, and no boot step of
+  it).  docs/design/crypttab-key-link.md.
 - Volumes OpenRC's dmcrypt opens (`/etc/conf.d/dmcrypt`, the dump's
   `storage.dmcrypt`) and ugrd's containers (`config.toml`'s
   `[cryptsetup.NAME]`, `boot.initramfs.ugrd`) are crypttab's when

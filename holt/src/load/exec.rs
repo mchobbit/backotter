@@ -52,6 +52,18 @@ fn log_line(log: &mut Option<std::fs::File>, text: &str) {
     }
 }
 
+/// A key step's `BKO_HOLT`: this bko-holt, which its script runs as
+/// `"${BKO_HOLT:-bko-holt}" key-path` (`crate::keylink::call`), so the plan's
+/// text names no machine's path and the step finds the bko-holt that runs
+/// it, on PATH or not (`HoltTest1`'s /mnt/share/bko-holt).
+fn key_step_env(c: &Cmd, cmd: &mut Command) {
+    if c.key_step {
+        if let Ok(exe) = std::env::current_exe() {
+            cmd.env("BKO_HOLT", exe);
+        }
+    }
+}
+
 /// Runs one step for real.  A command's output goes to the log (and, for
 /// the restore's archiver, the terminal sees nothing until it's done).  It
 /// gives back, for a command that `warns`, its stderr's `warning:` lines,
@@ -83,6 +95,7 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
         .envs(c.env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    key_step_env(c, &mut cmd);
     // The archiver's thread cap, when the step has one (archcap.rs).
     super::archcap::pin(&mut cmd, &c.env);
     // No stdin given: the terminal's, so cryptsetup can ask for a passphrase.
@@ -642,6 +655,7 @@ fn run_cmd_json_out(
         .envs(c.env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    key_step_env(c, &mut cmd);
     // The archiver's thread cap, when the step has one (archcap.rs).
     super::archcap::pin(&mut cmd, &c.env);
     // No prompt can be answered: nothing reads a terminal's input.
@@ -3395,6 +3409,35 @@ mod tests {
         assert_eq!(std::fs::metadata(&file).unwrap().ino(), ino);
     }
 
+    /// A key step runs with `BKO_HOLT` set to this bko-holt (the test
+    /// binary here), so its `"${BKO_HOLT:-bko-holt}" key-path` finds it on
+    /// PATH or not, in text mode (`run_cmd`) and under --json
+    /// (`run_cmd_json`); a step that isn't a key step gets the
+    /// environment as it is.
+    #[test]
+    fn a_key_step_is_given_bko_holt() {
+        let t = crate::testutil::Tree::new("load-exec-bko-holt-env");
+        let out = t.p("/env");
+        let script = format!("printf %s \"${{BKO_HOLT-unset}}\" > {}", out.display());
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let never = || false;
+        let read = || std::fs::read_to_string(&out).unwrap();
+        let key = Cmd::new(&["sh", "-c", &script]).key_step();
+        let mut plain = Cmd::new(&["sh", "-c", &script]);
+        plain.env.push(("BKO_HOLT".into(), "untouched".into()));
+        assert_eq!(run_cmd(&key, &mut None, &Sys::host()), Ok(Vec::new()));
+        assert_eq!(read(), exe);
+        assert_eq!(run_cmd(&plain, &mut None, &Sys::host()), Ok(Vec::new()));
+        assert_eq!(read(), "untouched");
+        let at = At {
+            stage: Stage::Boot,
+            n: 1,
+            part: None,
+        };
+        assert!(run_cmd_json(&key, &mut None, &Sys::host(), &mut Events::none(&never), &at).is_ok());
+        assert_eq!(read(), exe);
+    }
+
     /// A command that `warns` gives back its stderr's warning lines when it
     /// succeeds; one that doesn't gives back nothing; a failure ends with
     /// its stderr's last lines.
@@ -5664,6 +5707,194 @@ mod tests {
         let e = wipe_secret_files(&s, &["/s/dir".to_string()]).unwrap_err();
         assert!(e.contains("not a regular file"), "{e}");
         assert!(t.p("/s/dir/x").exists());
+    }
+
+    /// GELI's setkey step (a FreeBSD provider keyed by a key file alone,
+    /// made with a temporary key: docs/design/geli-zfs-key-link.md), its
+    /// `bko-holt key-path` refusing the restored key file: exec stops at
+    /// that step, so the temporary key's removal after it never runs, nor
+    /// the wipe of `RUN_DIR/keys`, and no keys_done marker is written; the
+    /// temporary key still opens the provider and the boot stage can run
+    /// again.  The script's own texts are geli.rs's and key_path_steps.rs's.
+    #[test]
+    fn a_geli_key_file_key_path_refuses_keeps_the_temporary_key() {
+        use crate::other::geli::tests::{put, ufs_on_geli};
+        let t = rescue("load-exec-geli-keylink", &[0u8; 512]);
+        for p in ["geli", "gpart", "newfs", "diskinfo", "rm"] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.file(
+            "/proc/self/mountinfo",
+            "36 35 253:19 / /mnt/bko-target rw,relatime - ufs /dev/vdb3.eli rw\n",
+        );
+        t.file("/mnt/bko-target/etc/fstab", "/dev/vtbd0p3.eli\t/\tufs\trw\t1\t1\n")
+            .file("/mnt/bko-target/etc/os-release", "ID=freebsd\n");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let lay = Layout::from_json(ufs_on_geli(|r| {
+            put(r, "keyed_by", Value::from("keyfile"));
+            put(r, "keyfiles", Value::from(vec!["/boot/keys/root.key"]));
+            put(r, "iterations", Value::from(-1i64));
+        }))
+        .unwrap();
+        let never = || false;
+        let commit = ["--map", "vtbd0=vdb", "--only", "boot", "--commit", "--json"];
+        let p = plan::check(&lay, &opts_of(&commit), &s);
+        assert!(p.problems.is_empty(), "{:?}", p.problems);
+        let planned: Vec<Cmd> = p
+            .built
+            .stage(Stage::Boot)
+            .iter()
+            .filter(|c| !c.is_note())
+            .cloned()
+            .collect();
+        // The plan: setkey's step, the temporary key's removal, then the wipe.
+        let tmp = format!("{RUN_DIR}/keys/vtbd0p3.key");
+        let keys: Vec<usize> = (0..planned.len()).filter(|&i| planned[i].key_step).collect();
+        let wipe = planned.iter().position(|c| c.wipes_keys).expect("the wipe");
+        assert_eq!(keys.len(), 2, "{planned:?}");
+        assert!(planned[keys[0]].argv.join(" ").contains("key-path /mnt/bko-target /boot/keys/root.key")
+            && planned[keys[0]].argv.join(" ").contains("geli setkey -n 0"), "{planned:?}");
+        assert_eq!(planned[keys[1]].argv, ["rm", "-f", &tmp], "{planned:?}");
+        assert!(keys[1] < wipe, "{planned:?}");
+        // exec: key-path refuses (the step fails); nothing after it runs.
+        t.file(&tmp, "a temporary key");
+        let _ = std::fs::remove_file(t.p(&status::keys_done_marker()));
+        let ran = RefCell::new(Vec::<Cmd>::new());
+        let (code, evs, err) = events_with(
+            &lay,
+            &commit,
+            &s,
+            &[Stage::Boot],
+            &|c, _, _, _, _| {
+                ran.borrow_mut().push(c.clone());
+                if c.key_step && c.argv.join(" ").contains("key-path") {
+                    return Err(StepFail::of_text(
+                        "bko-holt key-path: /boot/keys/root.key: leads to /dev/da1".into(),
+                    ));
+                }
+                Ok(Vec::new())
+            },
+            &never,
+        );
+        assert_eq!(code, EXIT_FAILED, "{err}{evs:?}");
+        assert_order(&evs);
+        let ran: Vec<Cmd> = ran.borrow().iter().filter(|c| !c.is_note()).cloned().collect();
+        assert_eq!(ran.len(), 1, "{ran:?}{err}");
+        assert!(ran[0].argv.join(" ").contains("geli setkey"), "{ran:?}");
+        let failed = of_kind(&evs, "failed");
+        assert_eq!(failed.len(), 1, "{evs:?}");
+        assert_eq!(failed[0].get_str("stage"), Some("boot"));
+        assert!(t.p(&tmp).exists(), "the temporary key stays");
+        assert!(t.p(&format!("{RUN_DIR}/keys")).is_dir(), "no wipe");
+        assert!(of_kind(&evs, "keys_done").is_empty(), "{evs:?}");
+        assert!(!t.p(&status::keys_done_marker()).exists());
+        // Resolved: both key steps run, then the wipe (bko-holt's own).
+        let ran = RefCell::new(Vec::<Cmd>::new());
+        let (code, evs, err) = events_with(
+            &lay,
+            &commit,
+            &s,
+            &[Stage::Boot],
+            &|c, _, _, _, _| {
+                ran.borrow_mut().push(c.clone());
+                Ok(Vec::new())
+            },
+            &never,
+        );
+        assert_eq!(code, EXIT_OK, "{err}{evs:?}");
+        assert_eq!(ran.borrow().iter().filter(|c| c.key_step).count(), 2);
+        assert!(!t.p(&format!("{RUN_DIR}/keys")).exists());
+        assert_eq!(of_kind(&evs, "keys_done").len(), 1);
+    }
+
+    /// crypttab's key file the restored system couldn't read (a link out of
+    /// the restored tree, dangling: `crate::keylink`): the key step resolving
+    /// it fails before any keyslot is added, saying how to go on; the
+    /// temporary key's removal after it never runs, nor the wipe of
+    /// `RUN_DIR/keys`, so the temporary key still opens the container and the
+    /// boot stage can run again.  The step's script, run by sh with a fake
+    /// bko-holt (`BKO_HOLT`, as exec gives a key step) and cryptsetup, calls
+    /// no cryptsetup then; resolved, it gives cryptsetup the resolved file.
+    #[test]
+    fn a_key_file_the_restored_system_cant_read_keeps_the_temporary_key() {
+        let (t, s, _) = restored("load-exec-keylink", "/usr/sbin/rustic-bko");
+        for p in ["rustic-bko", "cryptsetup", "grub-install", "update-grub", "update-initramfs"] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.bko_holt();
+        let lay = layout_of(&crate::load::layout::sample::luks_keyfile());
+        let never = || false;
+        let commit = ["--map", "vda=vdb", "--only", "boot", "--commit", "--json"];
+        let planned = plan::check(&lay, &opts_of(&commit), &s).built.stage(Stage::Boot).to_vec();
+        let keys: Vec<&Cmd> = planned.iter().filter(|c| c.key_step).collect();
+        assert_eq!(keys.len(), 2, "{planned:?}");
+        let script = keys[0].argv.last().unwrap().clone();
+        assert!(script.starts_with("k=$(\"${BKO_HOLT:-bko-holt}\" key-path /mnt/bko-target /etc/keys/root.key) || {"), "{script}");
+        // exec: the first key step fails; nothing after it runs.
+        let key = format!("{RUN_DIR}/keys/cryptroot");
+        t.file(&key, "a temporary key");
+        let _ = std::fs::remove_file(t.p(&status::keys_done_marker()));
+        let ran = RefCell::new(Vec::<Cmd>::new());
+        let (code, evs, err) = events_with(
+            &lay,
+            &commit,
+            &s,
+            &[Stage::Boot],
+            &|c, _, _, _, _| {
+                ran.borrow_mut().push(c.clone());
+                if c.key_step && c.argv.join(" ").contains("key-path") {
+                    return Err(StepFail::of_text("bko-holt key-path: /etc/keys/root.key: not in the restored tree".into()));
+                }
+                Ok(Vec::new())
+            },
+            &never,
+        );
+        assert_eq!(code, EXIT_FAILED, "{err}{evs:?}");
+        let ran: Vec<Cmd> = ran.borrow().iter().filter(|c| !c.is_note()).cloned().collect();
+        assert_eq!(ran.len(), 1, "{ran:?}");
+        assert!(!ran.iter().any(|c| c.argv.join(" ").contains("luksRemoveKey")), "{ran:?}");
+        assert!(t.p(&key).exists(), "the temporary key stays");
+        assert!(!t.p(&status::keys_done_marker()).exists());
+        // The script itself, under sh: a fake bko-holt refusing, then one
+        // resolving, a fake cryptsetup recording what it is given.
+        let d = crate::testutil::TempDir::new("load-exec-keylink-sh");
+        let log = d.path().join("log");
+        let bin = d.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            let f = bin.join(name);
+            std::fs::write(&f, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            f
+        };
+        fake("cryptsetup", &format!("echo \"cryptsetup $*\" >> {}; case \"$*\" in *--test-passphrase*) exit 2 ;; esac; exit 0", log.display()));
+        let sh = |holt: &std::path::Path| {
+            let _ = std::fs::remove_file(&log);
+            let o = Command::new("sh")
+                .args(["-c", &script])
+                .env("BKO_HOLT", holt)
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            (o.status.code(), String::from_utf8_lossy(&o.stderr).into_owned(), std::fs::read_to_string(&log).unwrap_or_default())
+        };
+        let refuse = fake("holt-refuses", "echo 'bko-holt key-path: /etc/keys/root.key: leads to /run/keys/k' >&2; exit 4");
+        let (code, err, calls) = sh(&refuse);
+        assert_eq!(code, Some(4), "{err}");
+        assert!(err.contains("leads to /run/keys/k") && err.contains("start again from the format stage with --key-file cryptroot=FILE"), "{err}");
+        assert_eq!(calls, "", "no cryptsetup at all");
+        // No link on its path (missing): fails the same, saying to put the
+        // file back, never labelled a warning.
+        let missing = fake("holt-missing", "echo 'bko-holt key-path: /etc/keys/root.key: not in the restored tree' >&2; exit 3");
+        let (code, err, calls) = sh(&missing);
+        assert_eq!(code, Some(3), "{err}");
+        assert!(err.contains("not in the restored tree") && err.contains("The temporary key is kept") && err.contains("put /etc/keys/root.key back in the restored tree") && !err.contains("warning"), "{err}");
+        assert_eq!(calls, "", "no cryptsetup at all");
+        let resolve = fake("holt-resolves", "echo /mnt/bko-target/root/k");
+        let (code, err, calls) = sh(&resolve);
+        assert_eq!(code, Some(0), "{err}");
+        assert!(calls.contains("--key-file=/mnt/bko-target/root/k ") && calls.contains("luksAddKey --key-file=/run/bko-holt/keys/cryptroot ") && calls.trim_end().ends_with(" /mnt/bko-target/root/k"), "{calls}");
     }
 
     /// Without --commit, under --json: every stage the run asks for, boot

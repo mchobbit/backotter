@@ -1349,7 +1349,7 @@ source_refusal() {
         no_root) echo "no installed system on the internal disks ($text)" ;;
         two_roots) echo "more than one installed system ($text); $THIS handles one" ;;
         no_key) echo "$dev can't be opened: $text" ;;
-        md_unhandled | lvm_unhandled | luks_unhandled | zfs_unhandled | vg_partial | btrfs_missing_device | thin_pool_unhealthy | log_unknown)
+        md_unhandled | lvm_unhandled | luks_unhandled | zfs_unhandled | vg_partial | btrfs_missing_device | btrfs_unhandled | thin_pool_unhealthy | log_unknown)
             echo "$THIS doesn't handle what is on $dev yet: $text" ;;
         *) echo "bko-holt source open refused ($code): $text" ;;
     esac

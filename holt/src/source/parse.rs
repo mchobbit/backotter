@@ -341,6 +341,23 @@ pub fn btrfs_devid(out: &str) -> Option<u64> {
     })
 }
 
+/// The devices of a btrfs in `btrfs inspect-internal dump-tree -t chunk`'s
+/// output: each one's ID and the UUID of the btrfs it is of, for a seed
+/// device another than the rest's.
+pub fn btrfs_chunk_devs(out: &str) -> Vec<(u64, String)> {
+    let mut devs = Vec::new();
+    let mut id = None;
+    for l in out.lines() {
+        let mut w = l.split_whitespace();
+        match (w.next(), w.next()) {
+            (Some("devid"), Some(n)) => id = n.parse().ok(),
+            (Some("fsid"), Some(u)) => devs.extend(id.take().map(|i| (i, u.to_string()))),
+            _ => {}
+        }
+    }
+    devs
+}
+
 /// Whether LVM's report row R (its `vg_attr`) is of an exported VG.
 pub fn vg_exported(r: &BTreeMap<String, String>) -> bool {
     r.get("vg_attr").and_then(|a| a.chars().nth(2)) == Some('x')

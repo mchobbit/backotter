@@ -456,7 +456,8 @@ Where it departs from the plan:
   `refused`, exit 1), not a `bko-holt-error`; bad arguments and
   `not_root` (new) are `bko-holt-error`, exit 2.
 - Refused for now: a partial VG (`vg_partial`), a multi-device btrfs with
-  a device missing, IMSM and DDF md containers (`md_unhandled`).  A stale
+  a device missing, one built on a seed device (`btrfs_unhandled`: the
+  layout can't record it), IMSM and DDF md containers (`md_unhandled`).  A stale
   md member (fewer events) is left out and named in `degraded`.
 - D3 is checked up front for every ext3/4, XFS and btrfs on the stack,
   mounted or not; D5 for LUKS2 from `luksDump --dump-json-metadata`, for

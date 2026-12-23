@@ -2912,6 +2912,24 @@ impl<'a> Opener<'a> {
 
     // btrfs and D3 -----------------------------------------------------------
 
+    /// The seed device the btrfs on M (its device ID) is built on, if any,
+    /// as its chunk tree has it: its name when it is one of MEMBERS (device,
+    /// UUID), else its UUID.  Only MEMBERS are looked at (`--noscan`).
+    fn btrfs_seed(&self, m: &str, id: Option<u64>, members: &[(String, String)]) -> Option<String> {
+        let mut argv = vec!["btrfs", "inspect-internal", "dump-tree", "--noscan"];
+        argv.extend(["-t", "chunk", m]);
+        argv.extend(members.iter().map(|x| x.0.as_str()).filter(|x| *x != m));
+        let devs = parse::btrfs_chunk_devs(&self.cmd(&argv).stdout);
+        let own = &devs.iter().find(|d| Some(d.0) == id)?.1;
+        let seed = &devs.iter().find(|d| d.1 != *own)?.1;
+        Some(
+            members
+                .iter()
+                .find(|x| x.1 == *seed)
+                .map_or_else(|| format!("btrfs {seed}"), |x| x.0.clone()),
+        )
+    }
+
     fn btrfs_layer(&mut self) -> R<()> {
         let members: Vec<(String, String)> = self
             .devs
@@ -2962,7 +2980,7 @@ impl<'a> Opener<'a> {
         for (m, _) in &members {
             self.must("command_failed", &["btrfs", "device", "scan", m])?;
         }
-        for (m, uuid, _, sb) in supers {
+        for (m, uuid, id, sb) in supers {
             if sb.log_root != 0 {
                 return refuse_dev(
                     "log_replay",
@@ -2975,6 +2993,16 @@ impl<'a> Opener<'a> {
             }
             let here = members.iter().filter(|x| x.1 == *uuid).count();
             if sb.num_devices > here as u64 {
+                // A seed device counts, under a UUID of its own.
+                if let Some(seed) = self.btrfs_seed(m, id, &members) {
+                    return refuse_dev(
+                        "btrfs_unhandled",
+                        m,
+                        format!(
+                            "btrfs {uuid} is built on a seed device ({seed}), which a restore can't make again: not opened; in the installed system, take the seed out of it (btrfs device remove SEED MOUNTPOINT), and try again"
+                        ),
+                    );
+                }
                 return refuse_dev(
                     "btrfs_missing_device",
                     m,

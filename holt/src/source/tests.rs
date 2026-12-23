@@ -2897,6 +2897,81 @@ fn btrfs_subvolumes_mount_by_fstab_and_unmounted_ones_are_named() {
 }
 
 #[test]
+fn a_btrfs_built_on_a_seed_device_is_refused_for_that() {
+    // `btrfstune -S 1 /dev/vda2`, then `btrfs device add /dev/vda3` on its
+    // mount: a btrfs of its own, FS1, which counts the seed as a device.
+    let superblock = |fsid: &str, devs: u32, id: u32| {
+        format!(
+            "magic\t\t_BHRfS_M [match]\nfsid\t\t{fsid}\nlog_root\t0\nnum_devices\t{devs}\ndev_item.devid\t\t{id}\n"
+        )
+    };
+    // FS1's chunk tree: its devices' IDs and the filesystem each is of.
+    let chunk_tree = |devs: &[(u32, &str)]| {
+        let mut t = "btrfs-progs v6.17\nchunk tree\nleaf 22036480 items 3 free space 15626 generation 8 owner CHUNK_TREE\nfs uuid FS1\nchunk uuid C1\n".to_string();
+        for (id, fsid) in devs {
+            let _ = write!(
+                t,
+                "\titem 0 key (DEV_ITEMS DEV_ITEM {id}) itemoff 16185 itemsize 98\n\t\tdevid {id} total_bytes 1073741824 bytes_used 134217728\n\t\tio_align 4096 io_width 4096 sector_size 4096 type 0\n\t\tuuid D{id}\n\t\tfsid {fsid}\n"
+            );
+        }
+        t + "\titem 2 key (FIRST_CHUNK_TREE CHUNK_ITEM 22020096) itemoff 15975 itemsize 112\n\t\tnum_stripes 1 sub_stripes 0\n\t\t\tstripe 0 devid 2 offset 1048576\n\t\t\tdev_uuid D2\n"
+    };
+    let refused = |seed_here: bool, chunks: Option<String>| {
+        let mut disk = n("/dev/vda", "disk", "");
+        let mut argv = vec!["btrfs", "inspect-internal", "dump-tree", "--noscan"];
+        argv.extend(["-t", "chunk", "/dev/vda3"]);
+        if seed_here {
+            disk = disk.kid(n("/dev/vda2", "part", "btrfs").uuid("SEED"));
+            argv.push("/dev/vda2");
+        }
+        let t = tree(&[disk.kid(n("/dev/vda3", "part", "btrfs").uuid("FS1"))]);
+        let dump = ["btrfs", "inspect-internal", "dump-super"];
+        let mut f = Fake::new()
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+            .text(
+                &[&dump[..], &["/dev/vda2"]].concat(),
+                &superblock("SEED", 1, 1),
+            )
+            .text(
+                &[&dump[..], &["/dev/vda3"]].concat(),
+                &superblock("FS1", 2, 2),
+            );
+        if let Some(c) = chunks {
+            f = f.text(&argv, &c);
+        }
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        assert_eq!(c, 1, "{}", v.pretty());
+        assert!(!f.called("mount "));
+        all_closed(&f, &["/dev/vda"]);
+        let r = &v.get_arr("refused").unwrap()[0];
+        assert_eq!(r.get_str("dev"), Some("/dev/vda3"));
+        refusal(&v)
+    };
+    let seeded = || Some(chunk_tree(&[(1, "SEED"), (2, "FS1")]));
+    for (here, named) in [(true, "/dev/vda2"), (false, "btrfs SEED")] {
+        let (code, text) = refused(here, seeded());
+        assert_eq!(code, "btrfs_unhandled", "{text}");
+        assert!(
+            text.contains(&format!("built on a seed device ({named})"))
+                && text.contains("btrfs device remove"),
+            "{text}"
+        );
+    }
+    // A device of its own that isn't here (each is of the UUID it was made
+    // with, M1, when btrfstune changed it since), and a tree not read.
+    for chunks in [
+        Some(chunk_tree(&[(1, "FS1"), (2, "FS1")])),
+        Some(chunk_tree(&[(1, "M1"), (2, "M1")])),
+        None,
+    ] {
+        let (code, text) = refused(false, chunks);
+        assert_eq!(code, "btrfs_missing_device", "{text}");
+        assert!(text.contains("has 2 devices and 1 are here"), "{text}");
+    }
+}
+
+#[test]
 fn logs_that_need_replaying_stop_the_run_d3() {
     let f = btrfs_fake(30_408_704);
     let (c, v) = open(&f, &opts(&["vda"], &[]));

@@ -562,6 +562,29 @@ stays out of default runs until HostTest2 passes on it
   HostTest2 there is run-all.sh's arm64 profile: ZFS on files and tmpfs
   only, since Bigfoot gets no loop device or package.
 
+## Upgrading the hosts
+
+Kernel, ZFS and bcachefs packages are upgraded only in a planned window that
+ends with a reboot: the farm claim held, nothing running on any host, and one
+host at a time, the next one only when `uname -r` is the newest installed
+kernel and `zfs version` prints the same version twice (the tools', then the
+loaded module's).
+
+Why: an `apt upgrade` by hand on 2026-12-20, with no reboot after it, left all
+six with ZFS 2.4.5's tools on the loaded 2.4.4 module, and kernel 7.3.4
+installed under a running 7.2.12. From then on the tests' ZFS mounts there ran
+on a pair of versions that no release has.
+
+Proposed, not decided (2026-12-23): hold these packages between windows, and
+lift the hold as a window's first step:
+
+    sudo apt-mark hold linux-image-amd64 linux-headers-amd64 zfs-dkms zfsutils-linux zfs-zed bcachefs-tools bcachefs-kernel-dkms
+
+No host has unattended-upgrades, and apt's daily timers install nothing there:
+what brings that state back is the next plain `apt upgrade`, which takes new
+versions of whatever came from backports (testvm/BACKPORTS.md). The hold's
+price: no kernel fix, a security one included, before the next window.
+
 ## Adding a host
 
 Czerny was added this way on 2026-11-19: its reserved row (3100-3199, ports

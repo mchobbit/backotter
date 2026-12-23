@@ -319,7 +319,8 @@ pub fn import_scan(text: &str) -> Vec<ScanPool> {
         let v = v.trim();
         match k {
             "pool" => out.push(ScanPool {
-                name: v.to_string(),
+                // As it is: ZFS allows a space at its end.
+                name: l.split_once(": ").map_or(v, |(_, n)| n).to_string(),
                 id: String::new(),
                 state: String::new(),
                 said: String::new(),
@@ -1026,6 +1027,8 @@ mod tests {
         assert_eq!((p[0].name.as_str(), p[0].id.as_str()), ("rpool", "123"));
         assert_eq!(p[0].state, "DEGRADED");
         assert!(p[0].said.starts_with("One or more"));
+        let p = import_scan("   pool: my pool \n     id: 7\n  state: ONLINE\n");
+        assert_eq!((p[0].name.as_str(), p[0].id.as_str()), ("my pool ", "7"));
         let st = "  pool: rpool\n state: DEGRADED\nconfig:\n\n\tNAME          STATE     READ WRITE CKSUM\n\trpool         DEGRADED     0     0     0\n\t  mirror-0    DEGRADED     0     0     0\n\t    /dev/vda3 ONLINE       0     0     0\n\t    1234567   UNAVAIL      0     0     0  was /dev/vdb3\n\nerrors: No known data errors\n";
         assert_eq!(
             status_not_online(st, "rpool"),

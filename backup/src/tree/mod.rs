@@ -1059,6 +1059,9 @@ pub(crate) mod tests {
             r#""type": "bcachefs", "usage": "filesystem", "uuid": "c-3", "nr_devices": 2"#,
             r#""type": "jfs", "usage": "filesystem", "uuid": "f-1", "external_log": true"#,
             r#""type": "ext4", "usage": "filesystem", "uuid": "e-1", "features": ["bigalloc"]"#,
+            // Of a device that was bigger once.
+            r#""type": "ext4", "usage": "filesystem", "uuid": "e-2", "size_bytes": 1099511627776"#,
+            r#""type": "swap", "usage": "other", "uuid": "s-1", "version": "1", "size_bytes": 1099511627776"#,
         ] {
             let mut disk = corpus("debian13-4kn");
             let p = part(31, DATA, &format!("{{{held}}}"), "");

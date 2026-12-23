@@ -16,7 +16,7 @@ use bko_holt::json::Value;
 use bko_holt::load::codes::{Problem, ProblemCode};
 use bko_holt::load::layout::Layout;
 use bko_holt::load::target::Mapping;
-use bko_holt::load::{Options, commands};
+use bko_holt::load::{Options, commands, sizes};
 use std::collections::BTreeSet;
 
 /// Load's problems that aren't the layout's: the restore asks for a key,
@@ -114,7 +114,11 @@ fn blamed<'a>(text: &str, devs: &'a [Dev], left_out: &BTreeSet<String>) -> Vec<(
     let begins = |d: &Dev, a: &str| {
         text.strip_prefix(a)
             .and_then(|t| t.strip_prefix(d.name.as_str()))
-            .is_some_and(|t| t.starts_with(": "))
+            .is_some_and(|t| {
+                // ("dm-1 (vg-swap): ")
+                let mapped = t.strip_prefix(" (").and_then(|t| t.split_once(')'));
+                mapped.map_or(t, |(_, t)| t).starts_with(": ")
+            })
     };
     let raid = devs
         .iter()
@@ -155,7 +159,8 @@ fn problems(layout: &Value) -> Vec<Problem> {
     };
     // A panic there must not cost a run its backup.
     match std::panic::catch_unwind(|| commands::build(&l, &o, &m).coded_problems().0) {
-        Ok(p) => p,
+        // (Load looks for these as it maps the disks.)
+        Ok(p) => p.into_iter().chain(sizes::problems(layout)).collect(),
         Err(_) => vec!["bko-holt load panicked on this layout".to_string().into()],
     }
 }

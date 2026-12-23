@@ -1400,6 +1400,11 @@ following, and these steps follow it:
   for the lib test link with ENOMEM. The native build also runs with
   CARGO_INCREMENTAL=0 (illumos's target/ then 831 MB). Rerun by hand on
   cinqcent (2026-12-19): step 2 PASS, 1967 tests, 158 failing natively too.
+  Since 2026-12-23 a failure that the native build shares, 152-158 tests a
+  system by then, is no longer accepted unseen: each is named, for its systems
+  and with its reason, in `testvm/holttest1d/holt-e2-accepted.md`, whose head
+  says how it is kept up to date. Any other failure, on either side, fails the
+  step by name; a listed test that no longer fails is a note.
 
 *As built (I11):* openbsd and dragonfly go through the same holt-cross.sh,
 holt-e2.sh and holt_e2.py. Their check builds start beside the VM builds

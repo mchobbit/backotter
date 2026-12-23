@@ -19,7 +19,9 @@ Verdicts:
            same values (canon_*) makes it: a bko-holt finding
   INVALID  the source's tools refuse the generator's own command, or make
            something else: the generator broke rule 2 (fix it, never a FAIL)
-  HARNESS  the dry runs couldn't run (a tool missing, a chroot problem)
+  HARNESS  the dry runs couldn't run (a tool missing, a chroot problem), or
+           couldn't be judged (a table sfdisk doesn't read back as JSON, a
+           sfdisk script for a disk the plan doesn't map)
 
 Everything works in WORK (the RAM disk), deleted by the caller on a pass.
 """
@@ -117,7 +119,8 @@ def stage_lines(plan, stage):
 
 
 def sfdisk_scripts(plan):
-    """[(target device, script text)] of the partition stage's sfdisk here-documents."""
+    """[(target device, script text)] of the partition stage's sfdisk here-documents; one whose
+    device can't be told from its command as (the command, "")."""
     out, lines, i = [], stage_lines(plan, "partition"), 0
     while i < len(lines):
         m = re.match(r"sfdisk .* (/dev/\S+) <<'EOF'$", lines[i])
@@ -128,6 +131,8 @@ def sfdisk_scripts(plan):
                 body.append(lines[i])
                 i += 1
             out.append((m.group(1), "\n".join(body) + "\n"))
+        elif lines[i].startswith("sfdisk ") and "<<" in lines[i]:
+            out.append((lines[i], ""))
         i += 1
     return out
 
@@ -226,10 +231,11 @@ class Tools:
         except OSError:
             pass
 
-    def run(self, argv, stdin=None, timeout=120):
+    def run(self, argv, stdin=None, timeout=120, apart=False):
+        """(exit, stdout and stderr together); with APART (exit, stdout, stderr)."""
         r = subprocess.run(["chroot", self.root, "/usr/bin/env", "PATH=" + ":".join(PATH), "LC_ALL=C"] + argv,
                            input=stdin, capture_output=True, text=True, timeout=timeout)
-        return r.returncode, r.stdout + r.stderr
+        return (r.returncode, r.stdout, r.stderr) if apart else (r.returncode, r.stdout + r.stderr)
 
     def scratch_file(self, name, size):
         p = f"{self.scratch}/{name}"
@@ -243,13 +249,13 @@ class Tools:
         return (any(os.path.exists(f"{self.root}{d}/{prog}") for d in PATH[:4])
                 or any(in_root(self.root, f"{d}/{prog}") for d in PATH[4:]))
 
-    def run_host_or_mine(self, argv, stdin=None):
-        """ARGV in the source's tools when it has them, else the host's (on the scratch file's host path)."""
+    def run_host_or_mine(self, argv, stdin=None, apart=False):
+        """run() in the source's tools when it has them, else the host's (on the scratch file's host path)."""
         if self.has(argv[0]):
-            return self.run(argv, stdin)
+            return self.run(argv, stdin, apart=apart)
         argv = [a.replace(self.inside, self.scratch) for a in argv]
         r = subprocess.run(argv, input=stdin, capture_output=True, text=True)
-        return r.returncode, r.stdout + r.stderr
+        return (r.returncode, r.stdout, r.stderr) if apart else (r.returncode, r.stdout + r.stderr)
 
     def drop(self, path):
         try:
@@ -301,6 +307,16 @@ def read_xfs(out):
     return got
 
 
+def read_table(js):
+    """{partition number: (start, sectors)} of the table in JS, sfdisk --json's stdout (alone: a
+    warning on its stderr is no part of the JSON), or None when it isn't that."""
+    try:
+        return {int(re.search(r"(\d+)$", p["node"]).group(1)): (p["start"], p["size"])
+                for p in json.loads(js)["partitiontable"].get("partitions", [])}
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def compare(want, got, fields, skip=()):
     return [f"{k}: layout {want.get(k)}, made {got.get(k)}" for k in fields if k in want and k not in skip and want.get(k) != got.get(k)]
 
@@ -342,10 +358,13 @@ def with_lazy(argv):
     return a
 
 
-def dry_runs(tools, name, plan, drifted, targets, fitted, shifts=None, fit_blocks=None, reformats=None):
+def dry_runs(tools, name, plan, drifted, targets, fitted, shifts=None, fit_blocks=None, reformats=None, maps=None):
     """[(verdict, why)] from the dry runs; empty: they agree.  FITTED: the
     device names --fit-largest resizes (their sizes are the fit's);
     FIT_BLOCKS, the block counts judge.py's fit gives their filesystems.
+    MAPS: {disk: target name}, the plan's own mapping (default:
+    rescue_names, which judge_one has held it to): each sfdisk script is
+    judged against the disk whose target it writes, never by its place.
     REFORMATS: {UUID: TYPE} of the filesystems the case's --reformat makes
     anew (reformat_uuids): the layout records the old type, so there is no
     geometry to hold the new one to; the source's own tools must still make
@@ -362,31 +381,37 @@ def dry_runs(tools, name, plan, drifted, targets, fitted, shifts=None, fit_block
     for dev, c in dumpx.filesystems(drifted):
         if c.get("uuid"):
             by_uuid[c["uuid"]] = (dev, c)
-    # The table.
+    # The tables.
+    disk_of = {f"/dev/{t}": dumpx.disk(drifted, d) for d, t in (maps or rescue_names(drifted)).items()}
     for tgt, script in sfdisk_scripts(plan):
-        disk_name = next((dk["name"] for dk in dumpx.disks(drifted)), None)
-        size = targets.get(disk_name) or dumpx.disk(drifted)["size_bytes"]
+        dk = disk_of.get(tgt)
+        if dk is None:
+            out.append(("HARNESS", f"load's sfdisk script for {tgt} can't be judged: no disk of the layout is mapped there"))
+            continue
+        size = targets.get(dk["name"]) or dk["size_bytes"]
         inside, real = tools.scratch_file(f"{name}.disk", size)
         body = re.sub(rf"^{re.escape(tgt)}(\d+) :", lambda m: f"{inside}{m.group(1)} :", script, flags=re.M)
         if not tools.has("sfdisk"):
             body = body.replace(inside, real)
         rc, txt = tools.run_host_or_mine(["sfdisk", "--wipe", "always", inside], stdin=body)
         if rc:
-            out.append(("FAIL", f"the source's sfdisk refuses load's table: {txt.strip().splitlines()[-1] if txt.strip() else rc}"))
+            out.append(("FAIL", f"{dk['name']}: the source's sfdisk refuses load's table: {txt.strip().splitlines()[-1] if txt.strip() else rc}"))
         else:
-            rc, js = tools.run_host_or_mine(["sfdisk", "--json", inside])
-            try:
-                made = {int(re.search(r"(\d+)$", p["node"]).group(1)): (p["start"], p["size"]) for p in json.loads(js)["partitiontable"].get("partitions", [])}
-            except (ValueError, KeyError, AttributeError):
-                made = None
-            if made is not None:
-                dk = dumpx.disk(drifted)
-                want = {p["number"]: (p["start_lba"] + (shifts or {}).get(p["name"], 0), p["sectors"]) for p in dk["partitions"] if not p.get("extended")}
+            rc, js, err = tools.run_host_or_mine(["sfdisk", "--json", inside], apart=True)
+            made = None if rc else read_table(js)
+            if made is None:
+                out.append(("HARNESS", f"{dk['name']}: sfdisk --json (exit {rc}) doesn't read load's table back: {(err.strip() or js.strip())[-200:]}"))
+            else:
+                parts = dk.get("partitions") or []
+                want = {p["number"]: (p["start_lba"] + (shifts or {}).get(p["name"], 0), p["sectors"]) for p in parts if not p.get("extended")}
                 for n, se in want.items():
                     if n in made and made[n] != se and p_name(dk, n) not in fitted:
-                        out.append(("FAIL", f"partition {n}: layout start {se[0]} size {se[1]}, load's sfdisk made {made[n]}"))
+                        out.append(("FAIL", f"{dk['name']} partition {n}: layout start {se[0]} size {se[1]}, load's sfdisk made {made[n]}"))
                 if set(want) - set(made):
-                    out.append(("FAIL", f"load's table has no partition {sorted(set(want) - set(made))}"))
+                    out.append(("FAIL", f"{dk['name']}: load's table has no partition {sorted(set(want) - set(made))}"))
+                more = sorted(set(made) - {p["number"] for p in parts})
+                if more:
+                    out.append(("FAIL", f"{dk['name']}: load's table has a partition {more} that the layout hasn't"))
         tools.drop(real)
     # The filesystems.
     cmds = format_cmds(plan)
@@ -593,10 +618,10 @@ def judge_one(name, case, drifted, targets, res, tools, caps):
         return "PASS", ["planned; no dry runs (no source tools here)"]
     try:
         found = dry_runs(tools, name, res["out"], drifted, targets, fitted_devices(drifted, targets, case),
-                         fit_shifts(drifted, targets, case), fit_blocks(drifted, targets, case), reformat_uuids(case, drifted))
+                         fit_shifts(drifted, targets, case), fit_blocks(drifted, targets, case), reformat_uuids(case, drifted), got)
     except (OSError, subprocess.SubprocessError) as e:
         return "HARNESS", [f"dry runs: {e}"]
-    for v in ("INVALID", "FAIL"):
+    for v in ("INVALID", "FAIL", "HARNESS"):
         if any(x[0] == v for x in found):
             return v, [x[1] for x in found if x[0] == v]
     return "PASS", [f"planned, {'; '.join(res.get('checked') or [])}; dry runs agree"]

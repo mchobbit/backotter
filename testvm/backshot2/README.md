@@ -923,7 +923,11 @@ otherwise finish early (`bs2 BackShot2 mint22 mx25 neon24 ...`) takes them.
    /bkoscratch") on sparse files in RAM, read back, and compared with the layout.
    A mismatch is classified by running the generator's own command for the
    same values: if that matches, load's command is wrong (FAIL); if not, the
-   model is (INVALID).
+   model is (INVALID).  Each sfdisk script is held to the table of the disk
+   the plan maps to its target, on a file of that target's size (until
+   2026-12-23 to the first disk's, whatever its own: wrong on every source
+   with several disks); one for no mapped disk, or a table sfdisk doesn't
+   read back as JSON, is HARNESS.
 3. **Tier 1** (tier 0 passes only): HoltTest1's four phases through ht1.sh,
    with the edits applied to the source's dump (the preparation's: "What a
    case reuses"), content planted read-write in an overlay of the source

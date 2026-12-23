@@ -851,6 +851,16 @@ impl Built {
             .map_or(&[], |(_, c)| c.as_slice())
     }
 
+    /// Whether stage S makes something anew on source disk SRC (`Cmd::on`)
+    /// that holds nothing then: not an md array, which holds what it held.
+    pub(crate) fn empties(&self, s: Stage, src: &str) -> bool {
+        self.stage(s).iter().any(|c| {
+            let makes = !c.is_note() && c.check.is_none();
+            let array = s == Stage::Assemble && c.argv.first().is_some_and(|p| p == "mdadm");
+            makes && !array && (c.on.is_empty() || c.on.iter().any(|d| d == src))
+        })
+    }
+
     /// The problems in their order, each with its code (`other` where its
     /// site has none yet).
     pub fn coded_problems(&self) -> Problems {

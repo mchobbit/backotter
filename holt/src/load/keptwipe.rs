@@ -628,6 +628,33 @@ mod tests {
         assert!(ran.iter().any(|w| w.contains("luksFormat")), "{ran:?}");
     }
 
+    /// Nor is a restore that finished lost there to a run without --erase:
+    /// closed, every stage from assemble on would make it anew.
+    #[test]
+    fn a_finished_restore_without_a_kept_header() {
+        let r = Rescue::new("keptwipe-none-finished", false);
+        r.ok(&with(&["--erase", "/dev/vdb", "--through", "close", "--commit"]));
+        for (a, stage) in [
+            (&["--through", "close", "--commit"][..], "assemble"),
+            (&["--through", "mount", "--commit"], "assemble"),
+            (&[], "assemble"),
+            (&["--only", "assemble", "--commit"], "assemble"),
+            (&["--only", "format", "--commit"], "format"),
+        ] {
+            let want = format!("a restore finished on it in this session, and {stage} would make anew what it is in");
+            r.refused(&with(a), &want);
+        }
+        // What the message says.
+        for s in ["open", "mount", "close"] {
+            r.ok(&with(&["--only", s, "--commit"]));
+        }
+        assert!(r.root().ends_with(b"restored"));
+        // Named, it's made anew, and nothing of it is left to keep.
+        r.ok(&with(&["--erase", "/dev/vdb", "--only", "assemble", "--commit"]));
+        assert!(r.root().is_empty());
+        r.ok(&with(&["--only", "format", "--commit"]));
+    }
+
     /// The guard's script, run on files: nothing there, empty, a header
     /// with and without the mark, and one open behind an empty one.
     #[cfg(target_os = "linux")]

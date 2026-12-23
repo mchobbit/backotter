@@ -1707,29 +1707,39 @@ fn run_core(
         // The plan lets a run copy another snapshot where format is to run
         // before it (`status::snapshot_problems`), and format reads done
         // after all where an md array made again gives back what it held:
-        // asked again before anything is copied.  (In text mode: under
+        // asked again before anything is copied.  So too before format,
+        // which the plan can't tell would run where a restore finished in
+        // such an array (`status::finished_problems`).  (In text mode: under
         // --json the plan refuses such a run, `remake_after_restore`.)
+        let now = plan::WouldRun {
+            remaking: Vec::from_iter((s == Stage::Format).then_some(s)),
+            restore: s == Stage::Restore,
+            ..Default::default()
+        };
+        let (m, sy) = (&p.mapping, &p.system);
+        let (again, not) = if s == Stage::Format {
+            let again = status::finished_problems(m, sy, &now, &p.built, opts, sys);
+            (again, "formatted")
+        } else {
+            (status::snapshot_problems(m, sy, &now, opts, sys), "copied")
+        };
+        for x in &again {
+            log_line(&mut log, &format!("FAILED: {x}"));
+            err += &format!("bko-holt load: {x}\n");
+        }
+        if !again.is_empty() {
+            err += &format!(
+                "bko-holt load: nothing was {not}; run --only close before --only partition\n"
+            );
+            ev.end(EXIT_PLAN_PROBLEMS, false, t0);
+            return (EXIT_PLAN_PROBLEMS, out, err);
+        }
         let mut copy_mark = String::new();
         if s == Stage::Restore {
-            let copies = plan::WouldRun {
-                restore: true,
-                ..Default::default()
-            };
-            let again = status::snapshot_problems(&p.mapping, &p.system, &copies, opts, sys);
-            for x in &again {
-                log_line(&mut log, &format!("FAILED: {x}"));
-                err += &format!("bko-holt load: {x}\n");
-            }
-            if !again.is_empty() {
-                err +=
-                    "bko-holt load: nothing was copied; run --only close before --only partition\n";
-                ev.end(EXIT_PLAN_PROBLEMS, false, t0);
-                return (EXIT_PLAN_PROBLEMS, out, err);
-            }
             let (snap, unnamed) = status::copying(&p.mapping, &p.system, opts, sys);
             copy_mark = status::copy_mark_text(layout, &p.mapping, snap.as_deref());
             // Said here where the plan's notes didn't.
-            let note = status::snapshot_note(&p.mapping, &p.system, &copies, opts, sys);
+            let note = status::snapshot_note(&p.mapping, &p.system, &now, opts, sys);
             for x in note.map(|n| n.text).into_iter().chain(unnamed) {
                 let x = scrubbed(x);
                 if !note_texts.contains(&x) {
@@ -1745,12 +1755,21 @@ fn run_core(
         if matches!(s, Stage::Restore | Stage::Partition) {
             clear_boot_kept_copies(sys);
         }
-        // Assemble or format makes what the copy is in anew (a text
-        // `--only format` over a finished restore, as nothing else here
-        // runs them then): this session's copy is no longer complete, so
+        // Assemble or format makes what the copy is in anew (a text run with
+        // --erase over a finished restore, or an array again, as nothing else
+        // here runs them then): this session's copy is no longer complete, so
         // status's Go on doesn't skip it (audit review P-1).
         if matches!(s, Stage::Assemble | Stage::Format) {
             let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
+        }
+        // Nor is a restore that finished on a disk it makes anew.
+        for (src, tgt) in &p.mapping.pairs {
+            let anew = s == Stage::Partition
+                || matches!(s, Stage::Assemble | Stage::Format) && p.built.empties(s, src);
+            if let Some(t) = p.system.disk(tgt).filter(|_| anew) {
+                let mark = status::disk_mark(status::FINISHED, t, sys).0;
+                let _ = std::fs::remove_file(sys.p(&mark));
+            }
         }
         // Haiku (RT14): what's on the targets from here is format's, not
         // as the partition stage left them (`status::format_began_marker`,
@@ -2158,7 +2177,8 @@ fn run_core(
         if s == Stage::Partition {
             // (And, for a kept header's container, that the disks are empty.)
             // First, that no format stage has run on them since.
-            let wrote = write_records(sys, &status::unformatted_marks(&p.mapping, &p.system, sys))
+            let unformatted = status::disk_marks(status::UNFORMATTED, &p.mapping, &p.system, sys);
+            let wrote = write_records(sys, &unformatted)
                 .and_then(|()| write_records(sys, &p.mapping.records))
                 .and_then(|()| {
                     if p.built.kept.is_empty() {
@@ -2219,11 +2239,14 @@ fn run_core(
         }
         // Every file system is new: none is older than the partitions (a
         // mark that won't go fails the read-back below), and no copy an
-        // earlier run began is in them.
-        if s == Stage::Format {
-            for (m, _) in status::unformatted_marks(&p.mapping, &p.system, sys) {
+        // earlier run began is in them.  Nor is one older that a restore
+        // went into, made by hand if format made none.
+        if matches!(s, Stage::Format | Stage::Restore) {
+            for (m, _) in status::disk_marks(status::UNFORMATTED, &p.mapping, &p.system, sys) {
                 let _ = std::fs::remove_file(sys.p(&m));
             }
+        }
+        if s == Stage::Format {
             let _ = std::fs::remove_file(sys.p(&status::restore_started_marker()));
         }
         // Read the disks back: the stage must show as done.  The restore's
@@ -2352,9 +2375,13 @@ fn run_core(
         }
         // The copy is complete: after the stage's last command (the shared
         // snapshots' flags, thin_restore, the atimes' capture all come
-        // after the archiver) and its read-back (J10).
+        // after the archiver) and its read-back (J10).  First, that a
+        // restore has finished on the disks.
         if s == Stage::Restore {
-            if let Err(e) = write_mark(sys, &status::restore_done_marker(), &copy_mark) {
+            let finished = status::disk_marks(status::FINISHED, &p.mapping, &p.system, sys);
+            let wrote = write_records(sys, &finished)
+                .and_then(|()| write_mark(sys, &status::restore_done_marker(), &copy_mark));
+            if let Err(e) = wrote {
                 if opts.json {
                     log_line(&mut log, &format!("FAILED: {e}"));
                     ev.fail(
@@ -5157,6 +5184,9 @@ mod tests {
             std::fs::read_to_string(t.p(&status::restore_done_marker())).ok(),
             Some(mark.clone())
         );
+        // (No run formats a finished restore, and these disks show no file
+        // systems.)
+        std::fs::remove_dir_all(t.p(&format!("{RUN_DIR}/finished"))).unwrap();
         assert_eq!(row().0, State::Done);
         assert_eq!(restore_head(), "# ---- restore: done already");
         // Another layout's start mark and no complete one: the tree decides.

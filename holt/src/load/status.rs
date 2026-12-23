@@ -181,40 +181,56 @@ pub(crate) fn partition_unfinished_on(
         })
 }
 
-/// Written at the end of a partition stage for each target TGT, with its
-/// size and kernel identity (`unfinished_disk_line`), and gone once a format
-/// stage has ended: until then the file systems found there are older than
+/// `disk_marks` written at the end of a partition stage, and gone once a
+/// format stage has ended, or a restore stage (file systems made by hand):
+/// until then the file systems found there are older than
 /// the partitions.  On Linux the partition stage zeroes each partition's
 /// first 4 MiB, but an md array whose data starts past that gives them back,
-/// UUID and all, when assemble makes it again; elsewhere it zeroes none.  By
-/// the disk alone, as each backup has a layout of its own.  A reboot clears
-/// them (not on Haiku), and an older bko-holt writes none: the file systems
-/// alone decide then, as nothing says whether they hold a restore.
-fn unformatted_marker(tgt: &str) -> String {
-    format!("{RUN_DIR}/unformatted/{tgt}")
+/// UUID and all, when assemble makes it again; elsewhere it zeroes none.  A
+/// reboot clears them (not on Haiku), and an older bko-holt writes none: the
+/// file systems alone decide then, as nothing says whether they hold a
+/// restore.
+pub(crate) const UNFORMATTED: &str = "unformatted";
+
+/// `disk_marks` written at the end of a restore stage, and gone once a stage
+/// that makes the disks anew begins: until then a restore that finished is
+/// on them (`finished_problems`).
+pub(crate) const FINISHED: &str = "finished";
+
+/// The mark WHAT on target T's disk: its file, and what it says, the disk's
+/// size and kernel identity (`unfinished_disk_line`).  By the disk alone, as
+/// each backup has a layout of its own.
+pub(crate) fn disk_mark(what: &str, t: &target::TargetDisk, sys: &Sys) -> (String, String) {
+    let says = unfinished_disk_line(t, sys) + "\n";
+    (format!("{RUN_DIR}/{what}/{}", t.b.name), says)
 }
 
-/// `unformatted_marker` of each of MAPPING's targets, and what it says.
-pub(crate) fn unformatted_marks(
+/// Whether T's disk has the mark WHAT.
+fn disk_marked(what: &str, t: &target::TargetDisk, sys: &Sys) -> bool {
+    let (mark, says) = disk_mark(what, t, sys);
+    sys.read(&mark) == Some(says)
+}
+
+/// `disk_mark` of each of MAPPING's targets.
+pub(crate) fn disk_marks(
+    what: &str,
     mapping: &target::Mapping,
     system: &target::System,
     sys: &Sys,
 ) -> Vec<(String, String)> {
     let targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
-    targets
-        .map(|t| {
-            let says = unfinished_disk_line(t, sys) + "\n";
-            (unformatted_marker(&t.b.name), says)
-        })
-        .collect()
+    targets.map(|t| disk_mark(what, t, sys)).collect()
 }
 
-/// Whether this session's partition stage ran on one of MAPPING's targets
-/// and no format stage has ended since.
-fn unformatted(mapping: &target::Mapping, system: &target::System, sys: &Sys) -> bool {
-    unformatted_marks(mapping, system, sys)
-        .iter()
-        .any(|(mark, text)| sys.read(mark).as_ref() == Some(text))
+/// Whether one of MAPPING's targets has the mark WHAT.
+pub(crate) fn any_marked(
+    what: &str,
+    mapping: &target::Mapping,
+    system: &target::System,
+    sys: &Sys,
+) -> bool {
+    let mut targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
+    targets.any(|t| disk_marked(what, t, sys))
 }
 
 /// Haiku's restart mark (RT14): Haiku publishes a new table's partitions
@@ -957,7 +973,7 @@ pub(crate) fn read_as<'a>(
         tally(total - bad.len(), total)
     };
     let unfinished = st == State::Done && unfinished_here(Stage::Format, layout, &mapping, sys);
-    let older = st == State::Done && unformatted(&mapping, &system, sys);
+    let older = st == State::Done && any_marked(UNFORMATTED, &mapping, &system, sys);
     out.push((
         Stage::Format,
         if unfinished {
@@ -1560,6 +1576,49 @@ pub(crate) fn remake_problems(
     out
 }
 
+/// No run makes anew what a restore that finished in this session is in
+/// (`FINISHED`), without a partition stage of its own or --erase naming the
+/// disk: a `remake_after_restore` on each target where WOULD does.  Where
+/// assemble makes md arrays alone, which hold again what they held, format may
+/// read done after it: it's asked again as format's turn comes.  (Under
+/// --json, `remake_problems` refuses more.)
+pub(crate) fn finished_problems(
+    mapping: &target::Mapping,
+    system: &target::System,
+    would: &super::plan::WouldRun,
+    built: &commands::Built,
+    opts: &Options,
+    sys: &Sys,
+) -> Vec<Problem> {
+    let mut srcs = mapping.pairs.iter().map(|(src, _)| src);
+    let arrays = would.remaking.contains(&Stage::Assemble)
+        && !srcs.any(|src| built.empties(Stage::Assemble, src));
+    let mut out = Vec::new();
+    if would.partition || arrays {
+        return out;
+    }
+    for (src, tgt) in &mapping.pairs {
+        let stage = would.remaking.iter().find(|&&s| built.empties(s, src));
+        let (Some(t), Some(stage)) = (system.disk(tgt), stage) else {
+            continue;
+        };
+        if target::is_erased(opts, t, sys) || !disk_marked(FINISHED, t, sys) {
+            continue;
+        }
+        let (path, stage) = (t.path(), stage.name());
+        let text = format!(
+            "{src} -> {path}: a restore finished on it in this session, and {stage} would make anew what it is in; to go on with it, run --only open, then --only mount; to start again, run --only partition with --erase {path}, which wipes it first"
+        );
+        out.push(
+            Problem::new(ProblemCode::RemakeAfterRestore, text)
+                .with("disk", src)
+                .with("target", tgt)
+                .with("stage", stage),
+        );
+    }
+    out
+}
+
 /// Whether a run that does WOULD copies over what the disks hold: it has no
 /// partition or format stage of its own making them anew first.
 fn copies_over(would: &super::plan::WouldRun) -> bool {
@@ -1859,7 +1918,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     // Start again makes them (behind containers the row can't tell until
     // they're open; mount then fails on what's missing).  In the session
     // its partition stage ran in, the mark tells, whatever is there.
-    if opening && unformatted(&r.mapping, &r.system, sys) {
+    if opening && any_marked(UNFORMATTED, &r.mapping, &r.system, sys) {
         why.push("no format stage has ended since this session's partition stage, and Go on opens what's there without making anything; start again".into());
     } else if opening
         && matches!(assembled_row, Some(State::Nothing))

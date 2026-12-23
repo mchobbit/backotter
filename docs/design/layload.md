@@ -158,7 +158,8 @@ and an md array whose data starts past that gives an earlier restore's back,
 UUIDs and all, when `assemble` makes it again.  So `partition` ends by
 writing `RUN_DIR/unformatted/DISK` for each target (its size, serial and
 WWID; no layout, as each backup has its own), which only the end of a
-`format` stage removes, and `format`'s row is "not done" while it's there,
+`format` stage removes (or of a `restore` stage, which then went into file
+systems made by hand), and `format`'s row is "not done" while it's there,
 whichever runs the two stages are in (QA 3).
 The boot stage likewise removes `boot.done` as it begins (audit
 rewrite-6), and writes `boot.started` with the copy marks' text.  Once
@@ -173,8 +174,9 @@ in text mode `open` when what assemble made is there, closed (audit review
 P-2).  With the copy complete (`restore.done`), Go on's stages from there
 are mount, boot, close, not the copy again (audit review P-1).  An assemble
 or format stage removes `restore.done` as it begins: it makes anew what
-the copy is in (a text `--only format` over a finished restore; under
-`--json` that is refused, `remake_after_restore`); `format` removes
+the copy is in (over a finished restore only in text mode, with `--erase`,
+or where `assemble` makes md arrays alone, which hold it still; else such a
+run is refused, `remake_after_restore`); `format` removes
 `restore.started` as it ends.  Both marks name the
 snapshot too, by the ID that `latest` was as the copy began: a later run
 with another `--snapshot` neither skips the copy as done nor copies over

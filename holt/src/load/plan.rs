@@ -1096,21 +1096,24 @@ fn check_listed(
         kept_wipe = Some(super::keptwipe::problems(layout, opts, &system, sys, &mapping, &built, &would));
         JsonFacts { plan_sha256, recorded, partition_runs: would.partition, writes: would.writes }
     });
-    // Nothing copied over another snapshot's copy, in text mode either.
-    if !opts.json && super::status::copied_snapshot(&mapping, sys).is_some() {
+    // Nothing copied over another snapshot's copy, in text mode either, nor
+    // made anew over a restore that finished, without --erase.
+    let finished = super::status::any_marked(super::status::FINISHED, &mapping, &system, sys);
+    let mut remade = Vec::new();
+    if !opts.json && (finished || super::status::copied_snapshot(&mapping, sys).is_some()) {
         let would = would_run(layout, opts, sys, &system, &mapping, &built, || super::status::rows(given, opts, sys).0);
         problems.extend(super::status::snapshot_problems(&mapping, &system, &would, opts, sys));
         notes.extend(super::status::snapshot_note(&mapping, &system, &would, opts, sys));
+        remade = super::status::finished_problems(&mapping, &system, &would, &built, opts, sys);
     }
     // Nothing cleared under a kept LUKS2 header but what this session has
-    // just emptied (load/keptwipe.rs): in text mode too, which makes no other
-    // check of a remake.
+    // just emptied (load/keptwipe.rs): in text mode too.
     if !opts.json && !built.kept.is_empty() {
         let would = would_run(layout, opts, sys, &system, &mapping, &built, || super::status::rows(given, opts, sys).0);
         kept_wipe = Some(super::keptwipe::problems(layout, opts, &system, sys, &mapping, &built, &would));
     }
-    for p in kept_wipe.into_iter().flatten() {
-        // (Under --json a target refused for the same already isn't twice.)
+    for p in kept_wipe.into_iter().flatten().chain(remade) {
+        // (A target refused for the same already isn't twice.)
         let said = problems.iter().any(|q| {
             matches!(q.code, ProblemCode::EraseRequired | ProblemCode::RemakeAfterRestore)
                 && q.str_field("target") == p.str_field("target")

@@ -523,12 +523,84 @@ fn another_backup_is_not_copied_over_what_an_array_gives_back() {
     }
 }
 
+/// A restore that finished isn't formatted without --erase or a partition
+/// stage of the run's own, whatever its file systems look like by then: made
+/// by hand between the stages, or given another UUID since.
+#[test]
+fn a_finished_restore_is_not_formatted() {
+    let only = |s: &'static str| ["--only", s, "--commit"];
+    let mount = ["--through", "mount", "--commit"];
+    let r = Rescue::plain("again-own-mkfs");
+    r.ok(A, &PARTITION);
+    for c in [
+        ["mke2fs", "/dev/vdb1"],
+        ["mkswap", "/dev/vdb2"],
+        ["mkfs.btrfs", "/dev/vdb3"],
+    ] {
+        r.step(&super::commands::Cmd::new(&c)).unwrap();
+    }
+    for s in ["mount", "restore", "boot", "close"] {
+        r.ok(A, &only(s));
+    }
+    assert_eq!(made(&r.ok(A, &mount)), 0);
+    assert_eq!(r.files(), "A");
+
+    let refused = |r: &Rescue, a: &[&str]| -> Vec<String> {
+        let (code, text, ran) = r.go(A, a);
+        assert_eq!(
+            (code, r.files().as_str()),
+            (EXIT_PLAN_PROBLEMS, "A"),
+            "{a:?}: {text}"
+        );
+        assert!(text.contains("vda -> /dev/vdb: a restore finished on it in this session, and format would make anew what it is in"), "{a:?}: {text}");
+        assert_eq!(made(&ran), 0, "{a:?}: {ran:?}");
+        ran
+    };
+    let another_uuid = |r: &Rescue| {
+        let img = r.root.take();
+        *r.root.borrow_mut() = with_uuid(img, 0x10020, MD);
+    };
+    let r = Rescue::plain("again-finished");
+    r.ok(A, &CLOSE);
+    another_uuid(&r);
+    r.show();
+    for a in [&mount[..], &CLOSE[2..], &only("format")] {
+        assert_eq!(refused(&r, a), Vec::<String>::new());
+    }
+    let p = super::plan::check(&r.lay, &opts(A, &[]), &r.s).problems;
+    let said: Vec<_> = p
+        .iter()
+        .map(|x| (x.code.as_str(), x.str_field("stage")))
+        .collect();
+    assert_eq!(said, [("remake_after_restore", Some("format"))]);
+    // Named, or partitioned anew, it's formatted as ever, and again.
+    r.ok(A, &[&ERASE[..], &only("format")].concat());
+    assert_eq!(r.files(), "");
+    assert_eq!(made(&r.ok(A, &only("format"))), 1);
+    r.ok(A, &CLOSE);
+    another_uuid(&r);
+    r.show();
+    r.ok(A, &only("partition"));
+    assert_eq!(made(&r.ok(A, &CLOSE[2..])), 1);
+    assert_eq!(r.files(), "A");
+
+    // Closed, an array doesn't show it before it's made again.
+    let r = Rescue::array("again-finished-far", FAR);
+    r.ok(A, &CLOSE);
+    another_uuid(&r);
+    let ran = refused(&r, &mount);
+    assert!(ran.iter().any(|w| w.starts_with("mdadm --create ")));
+    r.ok(A, &only("close"));
+    assert_eq!(made(&r.ok(A, &CLOSE)), 1);
+    assert_eq!(r.files(), "A");
+}
+
 /// File systems made anew hold nothing of A's copy, so B's is no other one's
-/// there (text mode's `--only format` over a finished restore).  After a
-/// format that stopped part way it still is.
+/// there (text mode's `--only format` over a finished restore, its disk named
+/// with --erase).  After a format that stopped part way it still is.
 #[test]
 fn a_format_that_ended_leaves_no_copy() {
-    let only = |s: &'static str| ["--only", s, "--commit"];
+    let only = |s: &'static str| ["--erase", "/dev/vdb", "--only", s, "--commit"];
     let r = Rescue::plain("again-formatted");
     r.ok(A, &CLOSE);
     *r.fails.borrow_mut() = Some("mkfs.btrfs ");

@@ -1068,6 +1068,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   Proxmox ESP's volume ID on one).  DISK is a kernel name, a /dev path, a
   /dev/disk/by-* link or the disk's serial; a partition, no such disk, a
   serial of none or of two, or one disk in both lists is refused (exit 2).
+  A path the kernel hides under an NVMe disk (nvme0c0n1 under nvme0n1) is
+  no disk here, with or without the flags: never a target, not by --map
+  either.
   `plan` and `status` list the bystanders.  `dump` takes both flags too.
   Each stage needs the same.  bko-rescue passes `--only-disk` for each
   disk confirmed on Review, from Review's plan on (holt-json.md's open

@@ -2154,10 +2154,11 @@ fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value, said: &[String]) {
         let Some(src) = sys.open_dev(&d.b.dev_path()) else {
             continue;
         };
-        let on: Vec<String> = crate::wholedisk::signatures(&src)
-            .into_iter()
-            .map(|c| c.kind)
-            .filter(|k| k != "linux_raid_member")
+        let found = crate::wholedisk::signatures(&src);
+        let on: Vec<&str> = found
+            .iter()
+            .map(|c| c.kind.as_str())
+            .filter(|k| *k != "linux_raid_member")
             .collect();
         if on.is_empty() {
             continue;
@@ -2172,6 +2173,8 @@ fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value, said: &[String]) {
             "in use as swap".to_string()
         } else if !d.b.holders.is_empty() {
             format!("in use by {}", d.b.holders.join(", "))
+        } else if let Some(pool) = crate::wholedisk::in_pool(sys, d, &found) {
+            format!("in use by the ZFS pool {pool}")
         } else {
             "not mounted".to_string()
         };

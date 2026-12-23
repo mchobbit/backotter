@@ -14,7 +14,7 @@ use crate::load::unmakeable::NEWER;
 use crate::load::{Options, Parsed, Stage, parse_args};
 use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
 use crate::parttable::{Table, read_table};
-use crate::probe::{bcachefs, btrfs, f2fs, fat, luks, lvm, md, misc, ufs, xfs};
+use crate::probe::{bcachefs, btrfs, f2fs, fat, luks, lvm, md, misc, ufs, xfs, zfs};
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 use crate::wholedisk::as_before;
@@ -956,6 +956,117 @@ fn an_array_that_isnt_started() {
     array(&t, "md127", "external:imsm", None, &["sdb"]);
     let w = warning_texts(&run(&t, true, FakeRunner::default()));
     assert!(of(&w, "md127").is_empty(), "{w:?}");
+}
+
+/// IMG with the labels of a vdev of the ZFS pool tank, which leaves a disk's
+/// first 8 KiB as they are.
+fn vdev(mut img: Vec<u8>) -> Vec<u8> {
+    let cfg = r#"{"version": 5000, "name": "tank", "state": 0, "txg": 4, "pool_guid": 777, "hostname": "deb13", "top_guid": 1, "guid": 1,
+        "vdev_children": 1, "vdev_tree": {"type": "disk", "id": 0, "guid": 1, "path": "/dev/sdb", "whole_disk": 0, "ashift": 12}}"#;
+    let labels = zfs::pack::vdev(SIZE, &crate::json::parse(cfg).unwrap());
+    for at in zfs::label_offsets(SIZE as u64) {
+        let nvlist = usize::try_from(at).unwrap() + (16 << 10);
+        let to = nvlist + 8192;
+        img[nvlist..to].copy_from_slice(&labels[nvlist..to]);
+    }
+    img
+}
+
+/// A ZFS pool on the disk itself: a mount names its dataset, and no device.
+/// What the dump has of the disk is as it was, and it isn't said to be in use
+/// by nothing, nor to have its table repaired over the pool.
+#[test]
+fn a_pool_in_use() {
+    // The pool tank, imported, on DEV.
+    let tank = |dev: &str| {
+        FakeRunner::default()
+            .with("zpool list -H -o name,altroot", "tank\t-\n")
+            .with(
+                "zpool status -P",
+                &format!("  pool: tank\n state: ONLINE\nconfig:\n\n\tNAME        STATE     READ WRITE CKSUM\n\ttank        ONLINE       0     0     0\n\t  {dev}  ONLINE       0     0     0\n\nerrors: No known data errors\n"),
+            )
+    };
+    let dump = |img: &[u8], runner: FakeRunner| {
+        let t = machine(
+            "wholeitself-pool",
+            "",
+            "23 22 0:55 / /srv rw - zfs tank/srv rw\n",
+        );
+        t.disk("sdb", "8:16", img, 512)
+            .symlink("/dev/disk/by-id/ata-DATA", "../../sdb");
+        run(&t, true, runner)
+    };
+    let grub = |mut img: Vec<u8>| {
+        let code = crate::bootcode::samples::grub2_boot_img(1);
+        img[..440].copy_from_slice(&code[..440]);
+        img
+    };
+    let uuid = "4f3a0b1c-0000-4000-8000-0000000000aa";
+    let mut luks = over(&[], 1);
+    luks[..512].copy_from_slice(&super::luks1_header(uuid)[..512]);
+    let by_none = "in use by nothing here";
+    let older = |first: &str| {
+        format!(
+            "sdb: {first} and zfs_member is on the disk itself, in use by the ZFS pool tank, and this dump takes the disk for {first}"
+        )
+    };
+    let over_gpt =
+        "sdb: zfs_member is on the disk itself (in use by the ZFS pool tank), over a GPT";
+    for (what, img, content, said) in [
+        ("a GPT of one", vdev(damaged(gpt(1))), "zfs_member", None),
+        ("wiped, of two", vdev(over(&[], 2)), "zfs_member", None),
+        // The table stays, for the boot loader's code there.
+        (
+            "GRUB",
+            vdev(damaged(grub(gpt(1)))),
+            "",
+            Some(over_gpt.into()),
+        ),
+        (
+            "GRUB, md 0.90",
+            vdev(old_md090(damaged(grub(gpt(1))))),
+            "",
+            Some(over_gpt.into()),
+        ),
+        // Another signature, looked for before the pool's.
+        (
+            "LUKS",
+            vdev(luks),
+            "crypto_LUKS",
+            Some(older("crypto_LUKS")),
+        ),
+        (
+            "md 0.90, no table",
+            vdev(old_md090(vec![0u8; SIZE])),
+            "linux_raid_member",
+            Some(older("linux_raid_member")),
+        ),
+    ] {
+        let mut dumps = Vec::new();
+        for dev in ["/dev/sdb", "/dev/disk/by-id/ata-DATA"] {
+            let v = dump(&img, tank(dev));
+            let kind = sdb(&v).at(&["content", "type"]).and_then(Value::as_str);
+            assert_eq!(kind.unwrap_or_default(), content, "{what}");
+            let w = warning_texts(&v);
+            let w = of(&w, "sdb");
+            assert_eq!(w.len(), usize::from(said.is_some()), "{what}: {w:?}");
+            for (w, said) in w.iter().zip(&said) {
+                assert!(w.starts_with(said.as_str()), "{what}: {w}");
+                assert!(!w.contains("repair the table"), "{what}: {w}");
+            }
+            dumps.push(silent(&v));
+        }
+        // As the dump is of the disk when the pool isn't on it, by what the
+        // tools say: one replaced since, or tank not imported.
+        for runner in [tank("/dev/sdc"), FakeRunner::default()] {
+            let v = dump(&img, runner);
+            assert_eq!(sdb(&v), sdb(&dump(&img, tank("/dev/sdb"))), "{what}");
+            let w = warning_texts(&v);
+            let w = of(&w, "sdb");
+            assert!(w.len() == 1 && w[0].contains(by_none), "{what}: {w:?}");
+        }
+        assert_eq!(dumps[0], dumps[1], "{what}");
+    }
 }
 
 /// A swap area made for 64 KiB pages on a disk partitioned since: the GPT

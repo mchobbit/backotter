@@ -2799,6 +2799,11 @@ not the content.  Now:
   and puts its entries where the header was.  (The kernel takes a big-endian
   machine's, and `content` has its version and size as that reads them, on any
   device.)
+  A ZFS pool that has the disk is no use here, as its mounts name no device:
+  what is taken goes by the signatures.  The warnings do ask (`zpool status`):
+  its disk isn't said to be in use by nothing, and where the dump has something
+  else of it (an older LUKS header; the older table, kept for its boot code),
+  dump says that the pool uses the disk.
   A bko-holt from before restores such a dump as any disk without a table.
   The table stays, and the dump is byte for byte as before (`tool.features`,
   below, and the warning of a disk in no use aside), where:

@@ -328,7 +328,7 @@ fn beside(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Vec<String>
         Some(Table::Gpt { gpt, .. }) if !gpt.parts.is_empty() => signatures(src),
         _ => return Vec::new(),
     };
-    if !used(sys, devs, d, &found).is_empty() {
+    if !used(sys, devs, d, &found).is_empty() || in_pool(sys, d, &found).is_some() {
         return Vec::new();
     }
     found.into_iter().map(|c| c.kind).collect()
@@ -400,6 +400,18 @@ fn rest_zero(src: &dyn ByteSource) -> bool {
     size >= 512 && zero(512, head) && zero(tail, size)
 }
 
+/// The imported ZFS pool that has the disk D itself as a device, where FOUND,
+/// D's signatures, has a pool's label: its mounts name no device.  (For what
+/// is said of D alone: `uses` doesn't know it, so what the dump takes of D
+/// goes by the signatures.)
+pub(crate) fn in_pool(sys: &Sys, d: &Dev, found: &[Content]) -> Option<String> {
+    found.iter().find(|c| c.kind == "zfs_member")?;
+    crate::load::target::imported_pools(sys)
+        .into_iter()
+        .find(|p| p.devices.contains(&d.b.name))
+        .map(|p| p.name)
+}
+
 /// How many partitions the GPT on the disk D, which SRC reads, lists, or what
 /// is left of one.
 fn listed(d: &Dev, src: &dyn ByteSource) -> usize {
@@ -466,15 +478,22 @@ fn warn_unstarted(sys: &Sys, devs: &[Dev]) {
 /// in no use: the partitions that what is left of an older GPT there lists
 /// (LISTED of them), which may be what is wanted; and an md member's array,
 /// whatever that GPT lists, and with no table at all: a restore makes nothing
-/// of a member alone.
+/// of a member alone.  Of a disk that a pool has, only where the dump takes
+/// something older for what is on it.
 fn warn_idle(sys: &Sys, devs: &[Dev], d: &Dev, listed: usize, found: &[Content]) {
     let Some(first) = found.first() else { return };
     let kinds: Vec<&str> = found.iter().map(|c| c.kind.as_str()).collect();
-    let on = format!(
-        "{}: {} is on the disk itself, in use by nothing here",
-        d.b.name,
-        kinds.join(" and ")
-    );
+    let (name, kinds) = (&d.b.name, kinds.join(" and "));
+    if let Some(pool) = in_pool(sys, d, found) {
+        let first = &first.kind;
+        if first != "zfs_member" {
+            sys.warn(format!(
+                "{name}: {kinds} is on the disk itself, in use by the ZFS pool {pool}, and this dump takes the disk for {first}, an older one's remains most likely, so a restore may not bring the pool back on it; clear that signature on the source (`wipefs /dev/{name}` lists what is on the disk; `wipefs -b -f -o OFFSET /dev/{name}` for only the {first} lines, never another's, clears one and keeps a copy of it in root's home) and dump again"
+            ));
+        }
+        return;
+    }
+    let on = format!("{name}: {kinds} is on the disk itself, in use by nothing here");
     let running = of_running(sys, devs, d, found);
     if listed == 0 {
         match running {
@@ -555,9 +574,10 @@ pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
             Some(_) => {}
             // Its table stays, and the dump has that alone (or an MBR's disk's
             // member too, which makes no array either).
+            // (A pool's: `warn_over_gpt`'s to say.)
             None if kids.is_empty() && beside.is_empty() => {
                 let found = signatures(&src);
-                if idle_member(&found) {
+                if idle_member(&found) && in_pool(sys, d, &found).is_none() {
                     warn_idle(sys, devs, d, 0, &found);
                 }
             }

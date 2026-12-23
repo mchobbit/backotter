@@ -189,6 +189,17 @@ opens them read-only on the stick again:
       backup passes, both images in the snapshot
   Q44 the same disk with a thin volume and its snapshot, which LVM doesn't start
       (RAW_SNAP): refused, nothing written; with --leave-out it ends PARTIAL
+  Q43r Q43's backup restored as Q40's are (rt_restore, on a 64 GiB stick, rt-stick0),
+      onto blank disks of the guest's and a blank second disk of the same size and serial:
+      each rawvg LV (RAW_HASH: sha256, size) as the preparing boot hashed it on the
+      source, and judge.py of bko-holt's dump of the restored disks (made in boot B,
+      before their first boot) against its dump of the source (in the preparing boot,
+      HOLT_DUMP: the same chrooted dump, each disk an --only-disk) exits 0
+  Q44r the backup Q44 made with --leave-out restored the same way, the missing volume
+      answered y: rawvg/snap comes back all zeros, its size kept, and every other LV
+      (thin) hashes as the source's
+  Q43r and Q44r need Q43 and Q44 in --cases (their backups are those cases' own), and
+  then make Q43's and Q44's sticks on rt-stick0 too.
 
 In Q21-Q26 the entry is picked by docs/design/stick-backup-boot.md's hook:
 'set bko_entry="PATH"' and "export bko_entry" at the top of the stick copy's EFI
@@ -521,11 +532,14 @@ Q40_PEAK_GIB = {
 }
 # The other cases' peaks, the same way (the docstring's figures): Q5 and Q35 6.0, Q36-Q39 4.4,
 # Q41 13.8 (chopin 20261214og1h, its largest part ubuntu26-zfsmirror), Q42 10.0; Q43, Q44: a
-# guess, Q35's and their second disk (not run yet); Q21,Q22 10.0
+# guess, Q35's and their second disk (not run yet); Q43r, Q44r: a guess too, the part that
+# holds Q43's (Q44's) backup and its restore at once, Q42's 10.0 (the same guest's backup
+# and restore) and the two 512 MiB second disks; Q21,Q22 10.0
 # and Q23,Q24 2.9 (2026-12-06).  Any other case: a full run's 15.3 (in Q10, 2026-12-06), the
 # figure the full run's `--reserve 17 8` came from.
 CASE_PEAK_GIB = {"Q5": 6.0, "Q35": 6.0, "Q36": 4.4, "Q37": 4.4, "Q38": 4.4, "Q39": 4.4, "Q41": 13.8,
-                 "Q42": 10.0, "Q43": 7.0, "Q44": 7.0, "Q21": 10.0, "Q22": 10.0, "Q23": 2.9, "Q24": 2.9}
+                 "Q42": 10.0, "Q43": 7.0, "Q44": 7.0, "Q43r": 10.5, "Q44r": 10.5,
+                 "Q21": 10.0, "Q22": 10.0, "Q23": 2.9, "Q24": 2.9}
 OTHER_PEAK_GIB = 15.3
 # Cases of several parts (guests, or Q41's drops) that free each part as it ends: with
 # --keep-failed an earlier part's kept files sit under a later part's peak.
@@ -1099,6 +1113,9 @@ def main() -> int:
                 ap.error(f"{c} needs {opt}")
         if "Q22" in cases and "Q21" not in cases:
             ap.error("Q22 needs Q21 (its stick is Q21's)")
+        for c in ("Q43", "Q44"):
+            if f"{c}r" in cases and c not in cases:
+                ap.error(f"{c}r needs {c} (the backup it restores is {c}'s)")
     else:
         cases = [c for c in ALL if not (c == "Q17" and not a.old_img or c == "Q18" and not a.other_img)]
         for c, opt in (("Q17", "--old-img"), ("Q18", "--other-img")):
@@ -1219,10 +1236,16 @@ def main() -> int:
         q5(a, res)
         jan.done(("Q5",), "q5-*.qcow2")
     for c, fn in (("Q35", q35), ("Q36", q36), ("Q37", q37), ("Q38", q38), ("Q39", q39), ("Q40", q40), ("Q41", q41),
-                  ("Q42", q42), ("Q43", q43), ("Q44", q44)):
+                  ("Q42", q42)):
         if case(c):
             fn(a, res)
             jan.done((c,), f"{c.lower()}-*.qcow2", f"{c.lower()}-*.raw", f"{c.lower()}-*.fd")
+    # Q43r and Q44r restore Q43's and Q44's backups, in the same part: their files are those
+    # cases' (q43-*, q44-*), and go when both have ended.
+    for c, fn in (("Q43", q43), ("Q44", q44)):
+        if case(c):
+            fn(a, res, f"{c}r" in cases and case(f"{c}r"))
+            jan.done((c, f"{c}r"), f"{c.lower()}-*.qcow2", f"{c.lower()}-*.raw", f"{c.lower()}-*.fd")
     jan.bases_done("rt-stick0.qcow2")
 
     # ---- The backup at boot (docs/design/stick-backup-boot.md) --------------------
@@ -3193,13 +3216,15 @@ def nvram_check(res: Results, case: str, who: str, f: dict) -> None:
 
 def prep_boot(a: argparse.Namespace, res: Results, case: str, who: str, base: dict[int, str], script: str,
               ok: str, cut: bool, keys_from: str | None = None, landed=None,
-              extra: list[list[str]] | None = None) -> bool:
+              extra: list[list[str]] | None = None, after=None) -> bool:
     """A boot of a fresh stick with BASE (overlays of the guest's disks, written to here) and
     SCRIPT run as root; then QEMU stopped at once (CUT: a power cut, VM.cut, what the guest
     wrote kept) or powered off.  True when SCRIPT printed a line starting OK and, if given,
     LANDED(BASE, its output) finds on the host that the disks hold what it made.
     KEYS_FROM: a guest directory whose passphrase files go into /run/sbk-keys first.
-    EXTRA: more QEMU devices, written to too."""
+    EXTRA: more QEMU devices, written to too.  AFTER(vm), once SCRIPT has printed OK, before
+    the boot ends: a record of what it made (Q43r's and Q44r's source side); its False
+    makes the preparation fail."""
     stick = overlay(f"{a.work}/{case.lower()}-{who}-prep-stick.qcow2", f"{a.work}/stick-base.qcow2")
     vm = VM(a, f"{case}-{who}-prep", [usb("stick", stick)] + [bkos(i, p) for i, p in base.items()] + (extra or []))
     done, out = False, ""
@@ -3213,6 +3238,8 @@ def prep_boot(a: argparse.Namespace, res: Results, case: str, who: str, base: di
             save_out(a, case, f"{who}: the preparing boot", r.stdout + r.stderr)
             done = re.search(rf"^{re.escape(ok)}\b", r.stdout, re.M) is not None
             res.check(case, done, f"{who}: prepared ({ok!r} in its output)")
+            if done and after is not None:
+                done = after(vm) is not False
     finally:
         if cut:
             vm.cut()
@@ -4034,7 +4061,9 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
                onto: tuple[int, ...] | None = None, pre: str = "", want: tuple[str, ...] = (),
                booted=None, before_tsv: str | None = None, before_root: str | None = None,
                both_orders: bool = False, units: bool = False, esps: dict | None = None,
-               stand_in: bool = True, stops: bool = False, nvram: bool = False) -> str:
+               stand_in: bool = True, stops: bool = False, nvram: bool = False, label: str | None = None,
+               stick_case: str | None = None, extra_blank: dict[int, int] | None = None,
+               after=None) -> str:
     """Boots B, C and D over the stick stack_run left for (CASE, G, DROP): the restore onto
     blank disks ONTO (indexes of the guest's disks, each of its disk's size and serial;
     default all), a --dry-run first (the blank disks hash the same after it); PRE: the
@@ -4056,15 +4085,24 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     edit, that line gets nofail (ADD_NOFAIL), and the system must boot and answer over SSH.  NVRAM:
     after the restore, B's NVRAM (the OVMF variables C boots on) has a boot entry for the ESP
     with the UUID fstab names for /boot/efi (ESPS' spec), first in BootOrder (A1's stand-in
-    ESP; the user, 2026-12-16), read in the stick (NVRAM_ENTRY).  Returns the restore's output."""
+    ESP; the user, 2026-12-16), read in the stick (NVRAM_ENTRY).  LABEL: stack_run's (the
+    backup's files are WORK_DIR/<case>-<label>-*), and STICK_CASE the case whose stack_run
+    made the backup, when it isn't CASE (Q43r restores Q43's): the restore's files are named
+    after it too, so that its case's patterns free them.  EXTRA_BLANK: {I: BYTES}, more blank
+    disks (qcow2, serial BKOS1D<I>, BYTES long) for disks of the backup that aren't the
+    guest's (stack_run's EXTRA: Q43's second disk), restored onto with the others and attached
+    in boots C and D too.  AFTER(vm, rwho): run in boot B once the restore has passed and its
+    own checks are done, before the restored disks first boot (Q43r's LV hashes and dump).
+    Returns the restore's output."""
     w = a.work
     gdir = os.path.join(a.vms, g)
-    who = stack_who(g, drop)
-    tag = f"{w}/{case.lower()}-{who}"
+    who = stack_who(g, drop, label)
+    tag = f"{w}/{(stick_case or case).lower()}-{who}"
     disks = spike().guest_disks(gdir, g)
     onto = tuple(range(len(disks))) if onto is None else onto
-    rtag = f"{tag}-onto{''.join(map(str, onto))}"
-    rwho = f"{who} onto {','.join(map(str, onto))}"
+    sizes = {i: virtual_size(disks[i]) for i in onto} | dict(sorted((extra_blank or {}).items()))
+    rtag = f"{tag}-onto{''.join(map(str, sizes))}"
+    rwho = f"{who} onto {','.join(map(str, sizes))}"
     uefi = guest_uefi(gdir)
     # B and C: the card at vm-run's slot (vmrun_nic_addr), in both, so that they keep one PCI
     # layout (the boot entries load makes in B name the disks' PCI paths).
@@ -4072,9 +4110,9 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
     secrets = guest_secrets(gdir)
     typed = typed_secret(gdir)
     blanks = {}
-    for i in onto:
+    for i, n in sizes.items():
         blanks[i] = f"{rtag}-r{i}.qcow2"
-        qimg("create", "-q", "-f", "qcow2", blanks[i], str(virtual_size(disks[i])))
+        qimg("create", "-q", "-f", "qcow2", blanks[i], str(n))
     vars_fd = f"{rtag}-vars.fd"
     shutil.copy(f"{OVMF}/{VARS}", vars_fd)
     ppf = restore_key_args(gdir)
@@ -4133,6 +4171,8 @@ def rt_restore(a: argparse.Namespace, res: Results, case: str, g: str, *, drop: 
             res.check(case, not bad, f"{rwho}: NVRAM has a boot entry for the ESP with fstab's UUID {u}, its loader, "
                       "first in BootOrder" + (f" (FOUND: {'; '.join(bad)})" if bad else ""))
             res.check(case, "No UEFI boot entry is made" not in out, f"{rwho}: no \"No UEFI boot entry is made\" note")
+        if rc == 0 and after is not None:
+            after(vm, rwho)
     finally:
         vm.stop()
     if rc != 0:
@@ -4476,45 +4516,240 @@ l lvcreate -y -s rawvg/thin -n snap && sync && l vgchange -an rawvg && echo "raw
 """
 
 
+RAW_BYTES = 512 << 20     # the second disk's size
+
+
 def raw_disk(a: argparse.Namespace, case: str) -> str:
     p = f"{a.work}/{case.lower()}-raw.raw"
     with open(p, "wb") as f:
-        f.truncate(512 << 20)
+        f.truncate(RAW_BYTES)
     return p
 
 
-def q43(a: argparse.Namespace, res: Results) -> None:
+# Q43r, Q44r: each LV of rawvg but its thin pool, started (-K: a thin snapshot has
+# activation skip) and stopped again: "lvhash NAME SHA256 BYTES zeros|data", then "rawhash
+# done".  Run on the source in the preparing boot, and on the restored disks in boot B.
+RAW_HASH = r"""l() { "$@" --devicesfile ""; }
+l vgchange -ay -K rawvg >/dev/null || { echo "rawhash: rawvg doesn't start"; exit 1; }
+udevadm settle
+l lvs --noheadings -o lv_name,segtype rawvg | while read -r n t; do
+    [ "$t" = thin-pool ] && continue
+    p=/dev/rawvg/$n
+    [ -e "$p" ] || { echo "rawhash: no $p"; exit 1; }
+    s=$(blockdev --getsize64 "$p") && h=$(sha256sum <"$p" | cut -d' ' -f1) && [ ${#h} -eq 64 ] || exit 1
+    if cmp -s -n "$s" /dev/zero "$p"; then z=zeros; else z=data; fi
+    echo "lvhash $n $h $s $z"
+done || exit 1
+l vgchange -an rawvg >/dev/null && echo "rawhash done"
+"""
+
+# Q43r: bko-holt's own view of the BKOS disks, made the same way on the source (the
+# preparing boot) and on the restored disks (boot B): source open over each of them, the
+# guest's key files from /run/sbk-keys, its dump chrooted there as bko-stick-lib's
+# chroot_dump runs it (each disk an --only-disk; no --keep-luks-header, which only the
+# backup needs), source close.  The dump in /run/bko-cmp/dump.json; "open=N", "dumped=N",
+# "closed=N" lines.  bko-holt runs from a tmpfs of its own (/run is noexec).
+HOLT_DUMP = r"""set -u
+alt=/mnt/bko-cmp stage=/run/bko-cmp
+mkdir -p -m 700 $alt $stage
+findmnt -rn $stage >/dev/null || mount -t tmpfs -o mode=700,size=128M tmpfs $stage || exit 1
+rm -f $stage/dump.json
+install -m 755 "$(command -v bko-holt)" $stage/bko-holt || exit 1
+open= only=
+for n in $(lsblk -dnro NAME,SERIAL | awk '$2 ~ /^BKOS1D/ {print $1}'); do open="$open --disk /dev/$n"; only="$only --only-disk $n"; done
+for k in /run/sbk-keys/*; do [ -f "$k" ] && open="$open --key-file ${k##*/}=$k"; done
+bko-holt source open $open --altroot $alt --json >$stage/open.json 2>$stage/open.err
+rc=$?
+echo "open=$rc"
+[ $rc -eq 0 ] || { tail -n 5 $stage/open.err; head -c 4000 $stage/open.json; echo; }
+if [ $rc -eq 0 ]; then
+    b=
+    for d in dev proc sys run; do mount --rbind --make-rslave /$d $alt/$d && b="$d $b"; done
+    env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin chroot $alt $stage/bko-holt dump $only >$stage/dump.json 2>$stage/dump.err
+    echo "dumped=$?"
+    tail -n 5 $stage/dump.err
+    for d in $b; do umount --recursive $alt/$d; done
+fi
+bko-holt source close --json >$stage/close.json 2>&1
+echo "closed=$?"
+"""
+JUDGE = os.path.join(REPO, "testvm", "holttest1d", "judge.py")
+
+
+def lv_hashes_of(text: str) -> dict[str, tuple[str, int, str]] | None:
+    """RAW_HASH's lines: {NAME: (SHA256, BYTES, "zeros" or "data")}; None without its
+    "rawhash done" line."""
+    if not re.search(r"^rawhash done$", text, re.M):
+        return None
+    return {m.group(1): (m.group(2), int(m.group(3)), m.group(4))
+            for m in re.finditer(r"^lvhash (\S+) ([0-9a-f]{64}) (\d+) (zeros|data)$", text, re.M)}
+
+
+def lv_hashes(vm: VM, res: Results, case: str, who: str) -> dict[str, tuple[str, int, str]] | None:
+    """RAW_HASH in VM, its output saved; the LVs (lv_hashes_of), None when it didn't end."""
+    r = vm.root(RAW_HASH, 1800)
+    save_out(vm.a, case, f"{who}: rawvg's LVs (sha256)", r.stdout + r.stderr)
+    got = lv_hashes_of(r.stdout)
+    res.check(case, bool(got), f"{who}: rawvg started, each LV hashed (sha256), stopped again"
+              + (f": {', '.join(sorted(got))}" if got else ""))
+    return got or None
+
+
+def raw_lv_problems(src: dict[str, tuple[str, int, str]], got: dict[str, tuple[str, int, str]],
+                    empty: tuple[str, ...] = ()) -> list[str]:
+    """The restored rawvg's LVs (lv_hashes) against the source's: each there, the same size
+    and SHA-256, but EMPTY's, which must be all zeros (and the same size)."""
+    bad = []
+    for n in sorted(set(src) | set(got)):
+        if n not in got:
+            bad.append(f"{n} isn't restored")
+            continue
+        if n not in src:
+            bad.append(f"{n} is new (not in the source)")
+            continue
+        (ssha, ssize, _), (gsha, gsize, gzero) = src[n], got[n]
+        if gsize != ssize:
+            bad.append(f"{n} is {gsize} bytes, the source's {ssize}")
+        if n in empty:
+            if gzero != "zeros":
+                bad.append(f"{n} isn't all zeros")
+        elif gsha != ssha:
+            bad.append(f"{n} sha256 {gsha[:16]}, the source's {ssha[:16]}")
+    return bad
+
+
+def holt_dump(vm: VM, res: Results, case: str, who: str, dest: str) -> bool:
+    """HOLT_DUMP in VM, the dump fetched to DEST on the host."""
+    r = vm.root(HOLT_DUMP, 1800)
+    save_out(vm.a, case, f"{who}: bko-holt's dump of the BKOS disks", r.stdout + r.stderr)
+    ok = all(re.search(rf"^{k}=0$", r.stdout, re.M) for k in ("open", "dumped", "closed"))
+    ok = res.check(case, ok, f"{who}: the disks opened read-only, bko-holt's dump made, closed again")
+    return ok and res.check(case, fetch(vm, "/run/bko-cmp/dump.json", dest), f"{who}: {os.path.basename(dest)} fetched")
+
+
+def rt_stick0(a: argparse.Namespace) -> str:
+    """rt-stick0.qcow2, the 64 GiB stick the stacked restores' backups are made on, made once."""
+    p = f"{a.work}/rt-stick0.qcow2"
+    if not os.path.exists(p):
+        qimg("convert", "-O", "qcow2", f"{a.work}/stick.raw", p)
+        qimg("resize", "-q", p, "64G")
+    return p
+
+
+def raw_restore(a: argparse.Namespace, res: Results, case: str, g: str, gdir: str, src: dict | None,
+                *, label: str | None = None, empty: tuple[str, ...] = (), pre: str = "",
+                want: tuple[str, ...] = (), src_dump: str | None = None) -> None:
+    """Q43r, Q44r: the backup stack_run made for CASE[:-1] (LABEL) restored by rt_restore onto
+    blank disks of the guest's and a blank second disk (RAW_BYTES, BKOS1D9); in boot B, the
+    restored rawvg's LVs against SRC, the source's (raw_lv_problems, EMPTY all zeros); with
+    SRC_DUMP (the source's HOLT_DUMP), the restored disks' dump too, and judge.py of the two."""
+    if not res.check(case, src is not None, f"{g}: the source's rawvg LVs were hashed in the preparing boot"):
+        return
+    w = a.work
+    rtag = f"{case.lower()}-{stack_who(g, (), label)}"
+
+    def after(vm: VM, rwho: str) -> None:
+        got = lv_hashes(vm, res, case, f"{rwho} restored")
+        if got is not None:
+            bad = raw_lv_problems(src, got, empty)
+            res.check(case, not bad, f"{rwho}: every rawvg LV ({', '.join(sorted(src))}) hashes as the source's"
+                      + (f", {', '.join(empty)} all zeros" if empty else "") + (f" (FOUND: {'; '.join(bad)})" if bad else ""))
+        if src_dump is None:
+            return
+        dst = f"{w}/{rtag}-dst-dump.json"
+        if holt_dump(vm, res, case, f"{rwho} restored", dst) and res.check(
+                case, os.path.exists(src_dump), f"{g}: the source's dump is there ({os.path.basename(src_dump)})"):
+            r = subprocess.run([sys.executable, JUDGE, src_dump, dst], capture_output=True, text=True)
+            save_out(a, case, f"{rwho}: judge.py SRC DST", r.stdout + r.stderr)
+            n = re.search(r"^(\d+) differences", r.stdout, re.M)
+            res.check(case, r.returncode == 0, f"{rwho}: judge.py finds nothing outside IGNORED, the restored disks' dump "
+                      f"against the source's (exit {r.returncode}{', ' + n.group(1) + ' differences' if n else ''})")
+
+    # rt_restore takes the guest from --vms: LUKS_GUEST_DIR's parent here.
+    sub = argparse.Namespace(**vars(a))
+    sub.vms = os.path.dirname(gdir.rstrip("/"))
+    rt_restore(sub, res, case, g, label=label, stick_case=case[:-1], extra_blank={9: RAW_BYTES}, pre=pre,
+               want=want, after=after)
+
+
+def q43(a: argparse.Namespace, res: Results, restore: bool = False) -> None:
     """Q43: raw volumes: LUKS_GUEST_DIR with a second disk whose volume group holds an LV of
     random bytes and one with a GPT: PASS, the disks unchanged, both images stored whole and
-    found in the one snapshot."""
+    found in the one snapshot.  RESTORE (Q43r): the preparing boot hashes the LVs and dumps
+    the disks (HOLT_DUMP, the guest's key files given), the backup goes on rt-stick0, and
+    raw_restore restores it: each LV as the source's, judge.py 0."""
     case = "Q43"
     gdir = os.path.abspath(a.luks_dir)
     g = os.path.basename(gdir.rstrip("/"))
     extra = [bkos(9, raw_disk(a, case), "raw")]
+    src: dict = {}
+    src_dump = f"{a.work}/q43r-{g}-src-dump.json"
+
+    def record(vm: VM) -> bool:
+        got = lv_hashes(vm, res, "Q43r", f"{g} (the source)")
+        if got is not None:
+            src.update(got)
+        res.check("Q43r", set(src) == {"rand", "table"} and src["rand"][2] == "data",
+                  f"{g} (the source): rawvg holds rand (random bytes) and table ({sorted(src)})")
+        holt_dump(vm, res, "Q43r", f"{g} (the source)", src_dump)
+        return True
+
     facts, out = stack_run(a, res, case, g, gdir=gdir, extra=extra, absent="/.bko-holt/raw/rawvg/rand.img",
-                           prep=lambda b: prep_boot(a, res, case, g, b, RAW_LVS, "raw", cut=False, extra=extra))
+                           stick_base=rt_stick0(a) if restore else None,
+                           prep=lambda b: prep_boot(a, res, case, g, b, RAW_LVS, "raw", cut=False, extra=extra,
+                                                    keys_from=gdir if restore else None,
+                                                    after=record if restore else None))
     if facts:
         res.check(case, facts.get("absent") is False, f"{g}: rawvg/rand's image is in the snapshot")
         res.check(case, facts.get("snapshots") == 1, f"{g}: one snapshot, the images' merged into it ({facts.get('snapshots')})")
         res.check(case, "the 2 raw image(s) are in the snapshot, each of its volume's size" in out, f"{g}: both images checked")
+    if not restore:
+        return
+    if not res.check("Q43r", bool(facts.get("id")), f"{g}: Q43's backup passed, so there is one to restore"):
+        return
+    raw_restore(a, res, "Q43r", g, gdir, src or None, src_dump=src_dump)
 
 
-def q44(a: argparse.Namespace, res: Results) -> None:
+def q44(a: argparse.Namespace, res: Results, restore: bool = False) -> None:
     """Q44: the second disk with a thin volume and its snapshot, which LVM doesn't start by
-    itself: refused before the first write, naming it and --leave-out; with that, PARTIAL."""
+    itself: refused before the first write, naming it and --leave-out; with that, PARTIAL.
+    RESTORE (Q44r): the preparing boot hashes the LVs, both backups go on rt-stick0, and
+    raw_restore restores the PARTIAL one, the missing volume answered y: rawvg/snap all
+    zeros, thin as the source's."""
     case = "Q44"
     gdir = os.path.abspath(a.luks_dir)
     g = os.path.basename(gdir.rstrip("/"))
     extra = [bkos(9, raw_disk(a, case), "raw")]
-    stack_run(a, res, case, g, gdir=gdir, extra=extra, expect="REFUSED",
+    src: dict = {}
+    base = rt_stick0(a) if restore else None
+
+    def record(vm: VM) -> bool:
+        got = lv_hashes(vm, res, "Q44r", f"{g} (the source)")
+        if got is not None:
+            src.update(got)
+        res.check("Q44r", set(src) == {"thin", "snap"} and src["snap"][2] == "data",
+                  f"{g} (the source): rawvg holds thin and its snapshot snap, with data ({sorted(src)})")
+        return True
+
+    stack_run(a, res, case, g, gdir=gdir, extra=extra, expect="REFUSED", stick_base=base,
               refusal=r"rawvg/snap can't be stored.*bko-stick-backup --leave-out rawvg/snap",
-              prep=lambda b: prep_boot(a, res, case, g, b, RAW_SNAP, "raw", cut=False, extra=extra))
+              prep=lambda b: prep_boot(a, res, case, g, b, RAW_SNAP, "raw", cut=False, extra=extra,
+                                       after=record if restore else None))
     facts, out = stack_run(a, res, case, g, gdir=gdir, label=f"{g}-leftout", extra=extra, expect="PARTIAL",
-                           more=" --leave-out rawvg/snap")
+                           more=" --leave-out rawvg/snap", stick_base=base)
     if facts:
         res.check(case, "excluded:rawvg/snap" in (facts.get("tags") or []), f"{g}: tagged excluded:rawvg/snap")
         res.check(case, re.search(r"rawvg/snap .*is NOT in the backup: a restore gives it back EMPTY", out) is not None,
                   f"{g}: the last line names it")
+    if not restore:
+        return
+    if not res.check("Q44r", bool(facts.get("id")), f"{g}: Q44's --leave-out backup ended PARTIAL, so there is one to restore"):
+        return
+    # bko-stick-restore asks about the volume the backup hasn't (volumes_missing), after its
+    # confirm screen and before ERASE: y.
+    raw_restore(a, res, "Q44r", g, gdir, src or None, label=f"{g}-leftout", empty=("snap",), pre="y\n",
+                want=("This backup left out the volume rawvg/snap: it comes back EMPTY.",
+                      "--accept-empty: rawvg/snap come back empty"))
 
 
 def names_tpm2_reenrol(out):

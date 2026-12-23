@@ -67,6 +67,9 @@
 #      record of the restored root (read-only, noatime), the LV table, and
 #      the first side's dump chrooted there; then judge.py, fsmeta.py
 #      compare and judge.py fs on this host.  The targets are deleted after.
+# In each boot /mnt is made a private mount of its own before the share goes
+# on it (r_up), so that nothing mounted below it reaches the rescuer's
+# services' mount namespaces (B6-X.1: "Can't mount, would change RO state").
 # QEMU writes its PID to WORK/qemu.pid, and only that PID is ever signalled,
 # when its command line names WORK.  Every ssh is under timeout.  The verdict
 # is cmp-rig.py loop's (its header: what each side must show), appended to
@@ -220,7 +223,12 @@ r_up() {  # NAME DISK...: a fresh overlay of the rescuer, the DISKs vdb, vdc, ..
         -pidfile "$WORK/qemu.pid" </dev/null >"$log.vm-run" 2>&1
     for _ in $(seq 72); do TMO=8 sshk true 2>/dev/null && break; sleep 5; done
     TMO=8 sshk true 2>/dev/null || { harness "$name: the rescuer's SSH didn't answer (logs/$name-serial.log)"; r_down; return 1; }
-    sshk 'mkdir -p /mnt/share && mount -t 9p -o trans=virtio,version=9p2000.L,ro bkoshare /mnt/share' ||
+    # /mnt a private mount of its own first (as cmp-b6x.sh's rig, after B6-X.1's "vdb2: Can't
+    # mount, would change RO state"): what is mounted below it (the source, its chroot's binds)
+    # never propagates into the rescuer's services' namespaces, where a copy with the binds
+    # below it outlives its umount and keeps the filesystem mounted read-write, so the source
+    # boot's read-only mount of vdb2 for the dumps, after the build's in the same boot, fails.
+    sshk 'mount --bind /mnt /mnt && mount --make-private /mnt && mkdir -p /mnt/share && mount -t 9p -o trans=virtio,version=9p2000.L,ro bkoshare /mnt/share' ||
         { harness "$name: the share didn't mount"; r_down; return 1; }
     say "boot $name: up ($(basename "$ov"); ${*##*/})"
 }

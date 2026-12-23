@@ -1612,6 +1612,8 @@ class Planner:
                     pc.host = lacking[0]
                     self.changed(v, lacking[0])
                     return
+            if self.unmapped_for(v, top):       # (its class may have had a newer PASS, run with those files)
+                top = self.class_pass(v) or top
             self.at_pass(v, top)
             return
         # R4 at the last PASS's own key too: a FAIL after it there isn't hidden by a change since
@@ -1634,6 +1636,12 @@ class Planner:
             else:
                 pc.reasons.append("no PASS yet")
             return
+        R = self.class_pass(v)
+        if R is not None:
+            self.at_pass(v, R)
+            return
+        v.P = self.class_base(v)
+        pc.last_pass = {"id": v.P.get("id"), "t": v.P.get("t"), "key": v.P.get("key"), "host": v.P.get("host")}
         self.changed(v)
 
     def panel_owed(self, v, at_k, ks):
@@ -1732,6 +1740,8 @@ class Planner:
             pc.reasons.append("identity unknown, treated as changed: " + ", ".join(unk[:4]))
             return
         pc.status = "current"
+        if R.get("cell") != v.cell:     # (class_pass)
+            pc.reasons.append(f"{R.get('host')}'s PASS stands: {R.get('id')} ({(R.get('t') or '')[:10]})")
 
     def changed(self, v, host=None):
         pc, P = v.pc, v.P
@@ -2634,6 +2644,89 @@ class Planner:
                 self.plan.classes.append({"class": lab, "rep": rep.cell, "members": [v.cell for v in others],
                                           "change": sorted(f"{g}:{n}" for g, n, _ in cs)[:20]})
 
+    # --- a gate layer one host of a class runs (gate.class_hosts) ---
+
+    def class_rows(self, v):
+        """The rows of per-host gate cell V's layer on every host of its class, when one of them
+        runs it for the others; else ()."""
+        if v.family != "gate":
+            return ()
+        from . import gate as gatemod
+        return [r for h in gatemod.class_hosts(self.gate_entry(v.name) or {}, v.chost)
+                for r in self.rows_by_cell.get(f"gate:{v.name}@{h}", ())]
+
+    def class_pass(self, v):
+        """The PASS that stands for V at its key, its own host's or another's of its class
+        (gate.class_pass), or None.  classify asks only for a host that has passed the layer
+        before: its first run of it is its own."""
+        rows = self.class_rows(v)
+        if not rows:
+            return None
+        from . import gate as gatemod
+        return gatemod.class_pass(v.cell, gatemod.class_key(v.cell, v.inp[v.chost]), rows, lambda r: self.valid(r)[1])
+
+    def class_base(self, v):
+        """The PASS that V, due, is told apart from: its last one, or a newer one of its class at
+        another key (its own may be weeks old while the others' runs stood for it)."""
+        rows = self.class_rows(v)
+        if not rows:
+            return v.P
+        from . import gate as gatemod
+        now = gatemod.class_key(v.cell, v.inp[v.chost])
+        return max((r for r in rows if pass_like(r) and self.valid(r)[1]
+                    and gatemod.class_key(v.cell, r.get("inputs")) != now),
+                   key=lambda r: (row_t(r), r.get("id", "")), default=v.P)
+
+    def one_per_class_pass(self, views):
+        """A gate layer due at one key on several hosts of a class that runs it once
+        (gate.class_hosts): one of them runs it (gate.class_place), and the others are
+        class-pending: its PASS stands for them once it is in the ledger (class_pass; no class
+        row is written).  A host runs it itself after a failure of its own and for a fresh word,
+        and the others wait for that run then; and before its first PASS, but nobody waits for
+        that one: it can fail for the new host's own sake.  A note says whose PASS stands for
+        which hosts."""
+        from . import gate as gatemod, report
+        due, stands = {}, {}
+        for v in views:
+            if not v.res or not gatemod.class_hosts(self.gate_entry(v.name) or {}, v.chost):
+                continue
+            by = v.pc.last_pass or {}
+            if v.pc.status == "due":
+                due.setdefault((v.name, gatemod.class_key(v.cell, v.inp[v.chost])), []).append(v)
+            elif v.pc.status == "current" and by.get("host") != v.chost:
+                stands.setdefault((v.name, by.get("host"), by.get("id")), []).append(v.chost)
+        if stands:
+            self.notes.append(f"{report.STANDS}: " + "; ".join(f"gate:{n} {h}'s ({i}) for {', '.join(hs)}"
+                                                               for (n, h, i), hs in stands.items()))
+
+        def itself(v):
+            return v.cell in self.fresh or v.pc.rule in ("failed", "new", "pass-uncommitted")
+        need = {v.cell: gatemod.reserve_for(self.gate_entry(v.name), self.rows_by_cell.get(v.cell, ()), v.cell)
+                for vs in due.values() for v in vs}
+        busy = {v.chost for vs in due.values() for v in vs if itself(v)}
+        # the largest reservation first: it has the first pick of the room
+        for (name, key), vs in sorted(due.items(), key=lambda x: (-max(need[v.cell] for v in x[1])[0], x[0])):
+            others = [v for v in vs if not itself(v)]
+            own = [v for v in vs if itself(v) and v.P is not None]
+            if own:
+                rep = min(own, key=lambda v: (v.pc.rule != "failed", v.cell))
+            elif others:
+                newest = {v.chost: next((r for r in v.allrows if r.get("kind") == "run"
+                                         and gatemod.class_key(v.cell, r.get("inputs")) == key), None) for v in others}
+                h = gatemod.class_place([v.chost for v in others], {v.chost: need[v.cell] for v in others}, self.ctx.facts,
+                                        {v.chost: self.last_run_t(v) for v in others},
+                                        {h for h, r in newest.items() if r and r.get("verdict") not in DECISIVE_VERDICTS},
+                                        busy)
+                rep = next(v for v in others if v.chost == h)
+                busy.add(h)
+                others.remove(rep)
+            for v in others:
+                v.pc.status, v.pc.rep = "class-pending", rep.cell
+                v.pc.klass = f"one {hosts_table.host_class(v.chost)} host runs it"
+                v.pc.reasons = [f"covered if {rep.cell} passes"] + v.pc.reasons[:2]
+            if others:
+                rep.pc.reasons.append("for " + ", ".join(v.chost for v in others) + " too")
+
     # --- the word ---
 
     def fresh_selection(self, cells):
@@ -2713,6 +2806,7 @@ class Planner:
             self.guest_notes(views)
         if self.fam == "gate":
             self.gate_commit_pass(views)
+            self.one_per_class_pass(views)
         if self.fam == "img":
             self.img_refuse_pass(views)     # a refused image is no reason to run a soft-stale one beside it
         self.stale_pass(views)

@@ -539,11 +539,11 @@ class World:
              "bin:static": {"part": "fast", "pin": "chopin", "bins": ["linux"], "harness": ["testvm/test2/gate/bincheck.sh"]},
              "bin:version": {"part": "fast", "pin": "chopin", "bins": ["linux", "freebsd"],
                              "harness": ["testvm/test2/gate/bincheck.sh"]},
-             "loop:linux": {"part": "slow", "per_host": True, "bins": ["linux"],
+             "loop:linux": {"part": "slow", "per_host": True, "one_per_class": ["small"], "bins": ["linux"],
                             "harness": ["testvm/test2/gate/loop.sh", "testvm/compare/rt-common.sh"],
                             "judge": ["testvm/compare/verdict.py", "testvm/compare/expected-coverage.json"],
                             "host": ["kernel"]},
-             "loop:sparse": {"part": "slow", "per_host": True, "bins": ["linux"],
+             "loop:sparse": {"part": "slow", "per_host": True, "one_per_class": ["small"], "bins": ["linux"],
                              "harness": ["testvm/test2/gate/loop.sh", "testvm/compare/rt-common.sh"],
                              "judge": ["testvm/compare/verdict.py"], "host": ["kernel"]},
              "selftest": {"part": "fast", "pin": "mac", "harness": ["testvm/test2/classes.json"]}}

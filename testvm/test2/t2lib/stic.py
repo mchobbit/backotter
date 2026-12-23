@@ -95,6 +95,7 @@ import time
 
 from . import harness_stop, mac_root, utc_now
 from . import facts as factsmod
+from . import report
 
 DRIVE = os.path.join("testvm", "stictest1", "drive.py")
 POLL = 30
@@ -866,6 +867,9 @@ class SticRun:
             gp = self._gp
             if gp is None:
                 gp = self._gp = gate.gate_plan(gctx) if hasattr(gate, "gate_plan") else None
+                self.state["gate_notes"] = report.class_lines(gp) if getattr(gp, "cells", None) else []
+                for n in self.state["gate_notes"]:
+                    self.log("gate: " + n)
         except Exception as e:   # noqa: BLE001 - a gate that can't be planned refuses the run
             return False, f"the {part} archiver gate can't be planned: {type(e).__name__}: {cut(e, 200)}"
         if gp is None:
@@ -1478,7 +1482,7 @@ class SticRun:
         # (a gate layer that didn't pass stopped the run, but a host-lost slow one stops nothing: it fails here)
         bad += [f"{c.get('cell')} {c.get('verdict')} (host lost)" for c in st.get("gate_cells") or []
                 if c.get("host_lost") and c.get("verdict") not in ("PASS", None)]
-        notes = list(notes)
+        notes = list(notes) + ["gate: " + n for n in st.get("gate_notes") or []]
         by_cell = {}
         for x, (rid, _) in zip(derived, ids):
             by_cell.setdefault(x["cell"], []).append((x, rid))

@@ -2148,7 +2148,7 @@ def lifecycle(word, ctx, mac_root=None, host_root=None, out=print, pull=None, sh
             rows = derived_rows(plan, run, word, ctx, notes=notes)
             write_derived(rows, mac_root)
             out(report.nothing_due_line(plan).rstrip() + (f"; {len(rows)} carried row(s) written" if rows else ""))
-            for n in notes[:10]:
+            for n in notes[:10] + [n for n in plan.notes if n.startswith(report.STANDS)]:
                 out("note: " + n)
             for pc in plan.by_status("to-class"):
                 out(f"to-class: {pc.cell}: " + "; ".join(pc.reasons))

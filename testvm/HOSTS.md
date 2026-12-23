@@ -468,7 +468,9 @@ each of these is decided per cell, from the host's facts, not from its name:
   (`--reserve 13 5`) and
   ubuntu26-zfsmirror (23 GiB). The gate's per-host loop cells are the
   exception: they run on a small host too, with that class's smaller
-  `host_reserve` (`loop:linux` 8.5 4, `loop:sparse` 6 4);
+  `host_reserve` (`loop:linux` 8.5 4, `loop:sparse` 6 4), and at one key one
+  small host runs each for them all (testvm/test2/README.md, "How a plan
+  decides");
 - the holt pins in `classes.json`: openbsd8 on Chopin, and dragonfly6 and redox
   on Cinqcent. The redox tools are also on Cage and Copland, but not on Chopin.
 - UEFI holt sources, which run only where `rescuer-uefi.qcow2` exists (Chopin,
@@ -729,7 +731,8 @@ other sessions' runs.
    `testvm/compare/cmp-run.sh --ceiling` prints the expected `DISK MEM`.
 9. **Trial runs.** Run GateTest2 (the HostTest2 layers) and one representative
    per family with `--hosts` naming the new host. For a small host, these are
-   the cells that fit it.
+   the cells that fit it. It runs the gate's two loops itself this once: the
+   other small hosts' PASSes stand for it only after a PASS of its own.
 10. **Join the defaults.** Set `"default": true` in hosts.json, then update
     what counts the default hosts: `tests/test_hosts.py`,
     `tests/test_gate_hosts.py`, `tests/test_host_table.py`,

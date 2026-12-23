@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 # The farm these tests model: the host table as it was on 2026-11-28 (testvm/test2/tests/
 # farm/hosts.json), not the live testvm/hosts.json, whose hosts come and go (copland out
@@ -1176,6 +1177,13 @@ class Runner(unittest.TestCase):
         finally:
             gate.run_cell, gate.SUBMIT_WAIT_S = saved
 
+    def test_a_layer_another_run_passed_keeps_nobody_waiting_for_its_job(self):
+        heard, (env, ctx) = [], env_with(FakeIO())
+        with mock.patch.object(gate, "locked", lambda env, c, fn: {"cell": c, "outcome": "adopted", "verdict": "PASS",
+                                                                       "rows": ["r1"], "host": "cage"}):
+            gate.run_layers(ctx, ["loop:sparse"], "slow", env=env, on_submitted=lambda h, n: heard.append((h, n)))
+        self.assertEqual(sorted(heard), [("chopin", "loop:sparse"), ("cinqcent", "loop:sparse")])
+
     def test_run_the_word(self):
         seen = []
 
@@ -1679,6 +1687,17 @@ class HostScript(unittest.TestCase):
         self.assertEqual(ledger.validate(rows[0]), [])
         again = hostrun.ssh("local", script=gate.HOST_SCRIPT, data=data, timeout=120)   # origin: no second row
         self.assertEqual(json.loads(again.text)["ids"][0], [rid, False])
+
+        def rows_of(c, since="", **env):        # (gate.rows_since: one cell's rows, no other's)
+            q = {"test2": data["test2"], "rows_of": {"cell": c, "since": since}, "env": dict(env_vars, **env)}
+            return [r["id"] for r in json.loads(hostrun.ssh("local", script=gate.HOST_SCRIPT, data=q, timeout=120).text)["rows_of"]]
+        with open(led, "a") as f:
+            other = {k: v for k, v in rows[0].items() if k != "c"}
+            other.update(cell="gate:bin:abi", id=rid[:-8] + "00000000", origin="other", reasons=[cell])
+            f.write(ledger.encode(ledger.complete(other)).decode() + "{torn " + cell + "\n")
+        self.assertEqual(rows_of(cell), [rid])
+        self.assertEqual((rows_of(cell, rows[0]["t"]), rows_of(cell, "2099")), ([rid], []))
+        self.assertEqual(rows_of(cell, T2_LEDGER=os.path.join(_tmp, "none.jsonl")), [])
 
 
 FAKE_PROXY = r"""#!/bin/bash

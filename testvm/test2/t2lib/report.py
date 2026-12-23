@@ -20,8 +20,9 @@ NOUN = {"stic": "checks", "holt": "cells", "gate": "layers", "guest": "guests", 
 FAMILY_ALL = {"stic": "SticTest2All", "holt": "HoltTest2All", "gate": "GateTest2All", "guest": "GuestTest2All",
               "img": "ImgTest2All"}
 GB = 1e9
+STANDS = "another host's PASS stands"    # (the plan's note: a gate layer one host of a class ran for the others)
 PLAN_NOTES = ("verdict changed", "the fork heads' round", "testvm/test2/", "no round", "inputs differ", "disk differs",
-              "fingerprint rules", "not in any spec", "not in a bare", "no section ")
+              "fingerprint rules", "not in any spec", "not in a bare", "no section ", STANDS)
 
 
 def fmt_min(s):
@@ -110,6 +111,20 @@ def each_line(plan):
     return plan.family == "img" or getattr(plan.word, "update", False)
 
 
+def pending_lines(plan):
+    """A line for each representative whose PASS will cover other cells: they don't run."""
+    by_rep = {}
+    for c in plan.by_status("class-pending"):
+        by_rep.setdefault((c.klass, c.rep), []).append(c.cell)
+    return [f"class-pending: {', '.join(cs)} ({k}, covered if {rep} passes)"
+            for (k, rep), cs in sorted(by_rep.items(), key=lambda x: str(x[0]))]
+
+
+def class_lines(plan):
+    """What another host's PASS stands for in gate plan PLAN, and what one it runs will."""
+    return pending_lines(plan) + [n for n in plan.notes if n.startswith(STANDS)]
+
+
 def render_plan(plan):
     t = plan.totals
     if not t.get("due"):
@@ -145,12 +160,7 @@ def render_plan(plan):
         run = f"  [running {c.running}]" if c.running else ""
         out.append(f"  {c.cell:<{w1}}  {c.host:<8} {c.rule or '-':<{w3}}  {cut(why, 110)}  "
                    f"{c.est.get('gm', 0):.1f} gm  {c.est.get('src', '')}{run}")
-    pend = plan.by_status("class-pending")
-    by_rep = {}
-    for c in pend:
-        by_rep.setdefault((c.klass, c.rep), []).append(c.cell)
-    for (k, rep), cs in sorted(by_rep.items(), key=lambda x: str(x[0])):
-        out.append(f"class-pending: {', '.join(cs)} ({k}, covered if {rep} passes)")
+    out += pending_lines(plan)
     car = plan.by_status("carried")
     for (rule, why), cs in grouped(car, lambda c: (c.rule, cut("; ".join(c.reasons), 90))):
         out.append(f"carried: {names(cs)} ({rule}: {why})")
@@ -430,9 +440,10 @@ def render_report(rr, plan, ledger=(), policy=None, now=None):
         out.append(str(block).rstrip("\n"))
     stops = rr.get("stops") or []
     out.append("stops: " + ("; ".join(stops) if stops else "none"))
-    rows = [r for c in cells for r in (c.get("rows") or [])] + list(rr.get("derived") or [])
+    mine = [c for c in cells if c.get("outcome") != "adopted"]   # (an adopted cell's row is another run's)
+    rows = [r for c in mine for r in (c.get("rows") or [])] + list(rr.get("derived") or [])
     by = {}
-    for c in cells:
+    for c in mine:
         for _ in c.get("rows") or []:
             by[c.get("host") or "?"] = by.get(c.get("host") or "?", 0) + 1
     if rr.get("derived"):
@@ -441,7 +452,7 @@ def render_report(rr, plan, ledger=(), policy=None, now=None):
                                                if by else ""))
     for n in (plan.notes if plan else ()):
         if n.startswith(("due after", "no longer due", "dropped after", "verdict changed", "debian13+oneshot",
-                         "disk differs", "fingerprint rules", "not in any spec", "not in a bare")):
+                         "disk differs", "fingerprint rules", "not in any spec", "not in a bare", STANDS)):
             out.append("note: " + n)
     for n in rr.get("notes") or ():
         out.append("note: " + str(n))

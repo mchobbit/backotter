@@ -28,7 +28,10 @@ facts to the end of its fan-out, docs/design/img-speed.md C10), and the name and
 holder wrote; placement keeps the img cells and +img lines waiting while one does (§10).
 preflight.ram.ceiling is [DISK, MEM] GiB, the most one cmp-run.sh --reserve can ever get
 here (WORK/cmp-run.sh's ceiling(), run as it is), or null: placement leaves a cell off a
-host whose ceiling its reservation exceeds (facts.ceiling reads it).  caps is what else
+host whose ceiling its reservation exceeds (facts.ceiling reads it).  preflight.ram.room
+([DISK, MEM]) and .waiting are cmp-run.sh --free's: the room a new --reserve gets now, behind
+the jobs in line, and how many those are; the gate runs a layer that one host of a class runs
+for the others where there is most (facts.room reads them).  caps is what else
 placement checks (plan.Planner.fit_capabilities): zfs, OpenZFS's zpool is installed
 (vm-mount mounts a ZFS source with it); holt_rescuer, HoltTest's rescuer/rescuer.qcow2 is
 there; holt_debs, its bin/ has the debs ht1.sh copies into the rescuer; bcachefs and
@@ -274,6 +277,25 @@ def ceiling(work, mounted):
         return None
 
 
+def room(work, mounted):
+    """{"room": [DISK, MEM], "waiting": N}: what the host's cmp-run.sh --free says (it writes
+    nothing): the room a new --reserve would get now, its line "after", and the jobs in line.
+    {} when it says neither: not known."""
+    script = os.path.join(work, "cmp-run.sh")
+    if not mounted or not os.path.isfile(script):
+        return {}
+    try:
+        p = subprocess.run(["bash", script, "--free"], capture_output=True, timeout=5, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    t = p.stdout.decode("utf-8", "replace")
+    after = re.search(r"^after (\d+\.?\d*) (\d+\.?\d*)$", t, re.M)
+    waiting = re.search(r"^waiting (\d+)$", t, re.M)
+    if p.returncode != 0 or not after or not waiting:
+        return {}
+    return {"room": [float(after.group(1)), float(after.group(2))], "waiting": int(waiting.group(1))}
+
+
 def preflight(user, work=None):
     p = {}
     tctl, nvme = None, {}
@@ -295,6 +317,7 @@ def preflight(user, work=None):
     p["ram"] = {"mounted": mounted, "size": size, "free": free,
                 "reserve_rows": rows(R("/mnt/bko-ram/.reserve")), "wait_rows": rows(R("/mnt/bko-ram/.reserve.wait")),
                 "ceiling": ceiling(work, mounted) if work else None}
+    p["ram"].update(room(work, mounted) if work else {})
     mi = meminfo()
     p["mem_available_kib"] = mi.get("MemAvailable")
     p["swap_used_kib"] = (mi["SwapTotal"] - mi["SwapFree"]) if "SwapTotal" in mi and "SwapFree" in mi else None

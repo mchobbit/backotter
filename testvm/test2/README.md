@@ -212,6 +212,24 @@ own golden plan (`holt/tests/corpus/GUEST/plan+reformat-TYPE.txt`), else its gue
 a plan-visible change.  ht1.sh's lines for it are `# t2-only: reformat-*` blocks, which only
 those cells key (`keys.only_text`): a change to them re-keys no other cell.
 
+**GateTest2.** Any changed input selects a layer.  The two loop layers are a cell per host,
+but the small hosts all run the same share with the same inputs, so at one key one of them
+runs it for the others (`one_per_class` in layers.json, `gate.class_hosts`; since 2026-12-23).
+The newest valid committed PASS at the key on any of them stands for the rest
+(`gate.class_pass`): their cells are current, with `cage's PASS stands: ID` in the reasons and
+a line in the notes, and no row is written for a host that didn't run.  No failure is hidden:
+a PASS counts only when its run began after every FAIL and FLAKY-FAIL at the key, on whichever
+of the hosts, was written, and a host whose own newest result at the key is a failure runs it
+again itself (`failed`) while the others wait.  Of several due at one key the plan picks one
+(`gate.class_place`): one with room for it now (cmp-run.sh `--free`, in the facts) before one
+where it would wait; the others are class-pending (`covered if gate:loop:linux@cage passes`).
+As a run starts such a layer it reads the class's ledgers again and takes a PASS that another
+run got since the plan (`gate.class_passed`, outcome adopted), and two runs on one controller
+wait for each other's layer at one key.  A host whose inputs differ, or that never passed the
+layer (nobody waits for that one's run), runs it itself, and so does every host for a fresh
+word (`GateTest2All`, SweepTest2, a layer named).  Chopin and Cinqcent run their own shares, as
+before.
+
 **The carry rule** (`t2lib/carry.py`), for each changed binary: version-only (the
 forks' diff changes only `*.md` and version lines), affected-v1
 (`testvm/compare/affected.sh` names platforms without the binary's OS, and its

@@ -30,7 +30,7 @@ REPO = os.path.dirname(os.path.dirname(T2))
 FIX = os.path.join(TESTS, "fixtures", "p4")
 sys.path.insert(0, T2)
 
-from t2lib import keys, rows_stic, stic  # noqa: E402
+from t2lib import keys, plan as planmod, rows_stic, stic  # noqa: E402
 
 
 def load_module(name, path):
@@ -1247,6 +1247,27 @@ class TestSticRunGate(unittest.TestCase):
         res = stic.SticRun(self.ctx, Plan([PC("stic:debian12", "due", "changed:bin")]), env).go()
         self.assertEqual(sorted(gate.ran), [("fast", ["gate:bin:abi"]), ("slow", ["gate:loop:linux@chopin"])])
         self.assertEqual((res["exit"], len(env.argvs)), (0, 1))
+
+    def test_it_says_whose_pass_stands_for_a_loop(self):
+        """A gate layer one host of a class runs: the log and the report name the host whose PASS
+        stands for the others, or whose run will."""
+        class G(FakeGate):
+            def gate_plan(self, ctx):
+                p = planmod.Plan(None, "gate")
+                p.cells = [planmod.PlanCell(c, "gate") for c in ("gate:loop:linux@cage", "gate:loop:linux@copland")]
+                p.cells[0].status = "due"
+                p.cells[1].status, p.cells[1].klass, p.cells[1].rep = "class-pending", "one small host runs it", "gate:loop:linux@cage"
+                p.notes = ["another host's PASS stands: gate:loop:sparse cage's (cage-1) for copland", "disk differs"]
+                return p
+
+        gate = G()
+        env = FakeEnv({MARK: [(1, row("debian12", "PASS", n=1))]}, gate=gate)
+        res = stic.SticRun(self.ctx, Plan([PC("stic:debian12", "due", "changed:bin")]), env).go()
+        want = ["gate: class-pending: gate:loop:linux@copland (one small host runs it, covered if gate:loop:linux@cage passes)",
+                "gate: another host's PASS stands: gate:loop:sparse cage's (cage-1) for copland"]
+        self.assertEqual([n for n in res["notes"] if n.startswith("gate: ")], want)
+        self.assertEqual([m for m in env.logs if m in want], want)
+        self.assertEqual(gate.ran, [("slow", ["gate:loop:linux@cage"])])
 
     def test_slow_gate_is_in_the_line_before_drive_py(self):
         """The slow gate's layers' jobs go into cmp-run.sh's line before drive.py starts any check

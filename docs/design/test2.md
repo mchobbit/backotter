@@ -74,6 +74,7 @@ A cell is **due** when a scope rule selects it and it has no PASS at its current
 - fs_roundtrip.py, sparse-rt.sh and nonroot-rt.sh in /mnt/bko-ram, four directions, against expected-coverage.json: today's 12 filesystems plus nilfs2, ext3, btrfs zstd and nocow, bcachefs at 512-byte blocks and ZFS xattr=on, 18 runs. Chopin's 6.12 bcachefs has no casefold, so #9's casefold half stays with nixos2605.
 - Added cases: 16 and 64 KiB xattrs (torture.sh:46 stops at 3,000 bytes), a hard link changed between backups, near-full compressed btrfs and bcachefs, and every fixture case that needs no LSM from the 28 checks the Linux binaries run (27 Linux guests and sculpt2610). The 13 non-Linux templates and the SELinux cases need their guests.
 - The OS-gated fork tests, in the build guests.
+- The small hosts' shares are one test: since 2026-12-23 one of them runs each loop for all of them at one key (testvm/test2/README.md, "How a plan decides"); Chopin and Cinqcent run their own.
 
 **Pass.** Each due layer passes or gives a LIMIT the baseline allows; a plan diff is accepted once its guests pass HoltTest2. **Cost.** Fast part 2–10 min (fork suites 97 s warm, 8.8 min cold). Slow part ~30–35 min per host at 4–6 runs at once (8 took 26 min [cheap (a)]), plus ~30 gm of build guests; est. ≤2 GB of build cache.
 

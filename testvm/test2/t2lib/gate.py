@@ -62,7 +62,10 @@ run of the commit, on that host; elsewhere it is SKIP).
                        baseline.json's classed exceptions
     gate:loop:linux@HOST, gate:loop:sparse@HOST
                        loop.sh: run-all.sh's linux or sparse steps from the copy, under
-                       cmp-run.sh --reserve D M (D from the last rows' RAM peaks)
+                       cmp-run.sh --reserve D M (D from the last rows' RAM peaks).  The small
+                       hosts run the same share, so one of them runs it at one key
+                       ("one_per_class", class_pass): its PASS stands for the others, in the
+                       plan and as a run starts the layer
     gate:selftest      on the Mac: t2 self-test and drive.py --self-test, from the run's Mac tree
                        (a composite's: attempt 1 beside its other children, early_selftest)
 
@@ -82,7 +85,9 @@ running the layer again (adopt_after_wait), when that row is a valid PASS of the
 (layer and host), written on that host since the wait began, by the same commit and tree
 (dirty files alike, and known on both sides), for the same set, its key this run's planned
 key; anything else (a FAIL, another commit or key, no planned key, a tree not known, the
-host not answering) runs it as before.
+host not answering) runs it as before.  A layer one host of a class runs needs no opt-in: runs
+of it at one key wait for each other on every host of the class (.lock-gate-LAYER-CLASS-KEY),
+and take each other's PASS (class_passed).
 """
 
 import fcntl
@@ -96,7 +101,7 @@ import sys
 import threading
 import time
 
-from . import DEFAULT_HOSTS, gate_hosts, host_class, utc_now
+from . import DEFAULT_HOSTS, gate_hosts, host_class, parse_utc, utc_now
 from . import hosts as hosts_table
 from .hostjob import (  # noqa: F401 - host_job and its helpers, as gate.X too
     CMP_RUN, FETCH_SCRIPT, POLL_S, UNKNOWN_MAX, HostIO, JobFailure, _q, guards_of, host_job, host_lost, host_seen,
@@ -289,6 +294,59 @@ def shared_hosts(table=None):
     return out
 
 
+# --- one host of a class at one key ("one_per_class" in layers.json) -----------------------
+
+def class_hosts(entry, host):
+    """The hosts whose runs of per-host layer ENTRY count for one another, HOST's among them: the
+    host table's of HOST's class and architecture, when the entry's one_per_class names the
+    class.  () for any other host: it runs its own share itself."""
+    cls = host_class(host) if host else None
+    if cls is None or cls not in (entry.get("one_per_class") or ()):
+        return ()
+    return hosts_table.names(cls=cls, arch=hosts_table.host_arch(host))
+
+
+def class_key(cell, inputs):
+    """CELL's key less its @HOST: the same for two hosts when their inputs are the same."""
+    from . import keys
+    return keys.key("gate:" + split_cell(cell)[0], inputs or {})
+
+
+def class_pass(cell, key, rows, counts):
+    """The PASS that stands for per-host CELL at KEY (its class_key), or None.  ROWS: the ledger's rows of
+    its layer on every host of its class (class_hosts).  It is the newest valid PASS at KEY for which
+    COUNTS(row), whose run began after every FAIL and FLAKY-FAIL at KEY, on whichever host, had been
+    written: no failure is hidden by a PASS older than it.  None too while CELL's own newest result
+    at KEY is a failure: its host answers that itself."""
+    at = sorted((r for r in rows if r.get("kind") == "run" and r.get("valid") is True
+                 and r.get("verdict") in ("PASS", "FAIL", "FLAKY-FAIL") and class_key(cell, r.get("inputs")) == key),
+                key=lambda r: (r.get("t") or "", r.get("id") or ""))
+    own = [r for r in at if r.get("cell") == cell]
+    if own and own[-1]["verdict"] != "PASS":
+        return None
+    bad = [r.get("t") or "" for r in at if r["verdict"] != "PASS"]
+    ok = [r for r in at if r["verdict"] == "PASS" and (not bad or (r.get("start") or "") > bad[-1]) and counts(r)]
+    return ok[-1] if ok else None
+
+
+def class_place(hosts, need, facts, last, held=(), busy=()):
+    """The host of HOSTS, one class's with the same layer due at one key, that runs it for them:
+    NEED and LAST are {host: (DISK, MEM) of its --reserve, the time of its own last run or ""}.
+    One in HELD (its last try at the key didn't finish) comes last; then one with room for it now
+    (facts.room; BUSY hosts have a slow layer of this plan already) comes first, then the one
+    with the fewest jobs waiting and the most room, then the one that ran it longest ago, so
+    that idle hosts take turns, then hosts.tie_order's."""
+    from . import facts as factsmod
+    ties = {h: i for i, h in enumerate(hosts_table.tie_order(hosts))}
+
+    def order(h):
+        room, waiting = factsmod.room(facts.get(h)) or ((0.0, 0.0), 0)
+        d, m = need[h]
+        fits = h not in busy and d <= room[0] + 1e-9 and d + m <= room[1] + 1e-9
+        return (h in held, not fits, waiting + (h in busy), 0.0 if fits else -room[1], last.get(h) or "", ties[h])
+    return min(hosts, key=order)
+
+
 # --- the run's environment ---------------------------------------------------------------
 
 class RunEnv:
@@ -432,8 +490,11 @@ if d.get("measure"):
 if d.get("rows_of"):
     from t2lib import ledger
     q = d["rows_of"]
-    out["rows_of"] = [r for r in ledger.read(ctx.ledger_path).rows
-                      if r.get("cell") == q["cell"] and str(r.get("t") or "") >= q["since"]]
+    out["rows_of"] = []
+    if os.path.exists(ctx.ledger_path):
+        with open(ctx.ledger_path, "rb") as f:   # (100 MB and more: only the cell's lines are parsed)
+            rs = [ledger.parse_line(x) for x in f if q["cell"].encode() in x]
+        out["rows_of"] = [r for r in rs if r and r.get("cell") == q["cell"] and str(r.get("t") or "") >= q["since"]]
 if d.get("append"):
     out["ids"] = []
     for r in d["append"]:
@@ -1389,7 +1450,8 @@ def run_layers(ctx, names, part=None, plan=None, env=None, io=None, log=None, on
     stops the rest (a slow layer whose host went away under it, host-lost, didn't pass but stops
     nothing: SticTest2 goes on beside it).  Once a run-wide stop rule (RunGuards) has fired, no further layer
     starts: its entry is outcome not-started, with no row.  ON_SUBMITTED(HOST, NAME): called as
-    each layer's host job is in cmp-run.sh's line (or couldn't start), hostjob.host_job's."""
+    each layer's host job is in cmp-run.sh's line (or couldn't start), hostjob.host_job's, or as
+    another run's PASS is taken for it."""
     if env is None:
         if plan is None:
             plan = gate_plan(ctx)
@@ -1420,6 +1482,8 @@ def run_layers(ctx, names, part=None, plan=None, env=None, io=None, log=None, on
         def one(c):
             try:
                 r = guarded(lambda: locked(env, c, lambda: run_cell(env, c)), c)
+                if r.get("outcome") == "adopted":   # (no job of its own to wait for)
+                    submitted(env.host_for(c), split_cell(c)[0])
             finally:
                 put[c].set()   # (it ended, or didn't start: the next one goes)
             with lock:
@@ -1484,6 +1548,23 @@ def adopt_enabled():
 
 
 def locked(env, cell, fn):
+    """FN()'s entry for CELL, run under its LayerLock, or the entry of another run's PASS taken for it:
+    its class's (class_passed), and, opted in, the one it waited for (adopt_after_wait)."""
+    key = shared_key(env, cell)
+    if key is None:
+        return locked_cell(env, cell, fn)
+
+    def take_or_run():
+        return class_passed(env, cell, key) or fn()
+    if getattr(env.plan_cell(cell), "rule", None) == "failed":   # (its own host's rerun: it waits for no other's)
+        return locked_cell(env, cell, take_or_run)
+    name, host = split_cell(cell)
+    # one run of it at a time at this key, on whichever host of the class
+    with LayerLock(env, f"gate:{name}@{host_class(host)}-{key[:12]}"):
+        return locked_cell(env, cell, take_or_run)
+
+
+def locked_cell(env, cell, fn):
     if not adopt_enabled():
         with LayerLock(env, cell):
             return fn()
@@ -1493,6 +1574,49 @@ def locked(env, cell, fn):
             if e is not None:
                 return e
         return fn()
+
+
+def shared_key(env, cell):
+    """CELL's class_key as planned, when a PASS its class has had since the plan was made may stand for
+    it: a layer one host of a class runs (class_hosts), due since its inputs changed or for a rerun.
+    None: it runs whatever passed meanwhile (a fresh word's cell, a host that never passed the layer,
+    a file changed that no spec names, no plan)."""
+    name, host = split_cell(cell)
+    pc = env.plan_cell(cell)
+    rule = getattr(pc, "rule", None) or ""
+    inp = (getattr(pc, "inp", None) or {}).get(host)
+    if not inp or not class_hosts(entry_or_empty(env.layers, name), host):
+        return None
+    if rule != "failed" and (not rule.startswith("changed:") or rule == "changed:unmapped"):
+        return None
+    return class_key(cell, inp)
+
+
+def class_passed(env, cell, key):
+    """CELL's entry from a PASS at KEY that another run got since this run's plan was made, on any host of its
+    class (class_pass over the ledgers of those with a copy of this run, read now), outcome adopted; a
+    failed cell's only from its own host, whose rerun it is.  None: it runs, as when a ledger can't be read."""
+    name, host = split_cell(cell)
+    known = {r.get("id") for r in env.rows}
+    cells = {f"gate:{name}@{h}": h for h in class_hosts(entry_or_empty(env.layers, name), host)}
+    rows = [r for r in env.rows if r.get("cell") in cells]
+    for c, h in cells.items():
+        if not env.copy.get(h):
+            continue   # (not one of this run's hosts: what the plan knew of it)
+        newest = parse_utc(max((str(r.get("t") or "") for r in env.rows if r.get("host") == h), default=""))
+        got, _ = rows_since(env, h, c, utc_now(newest - 600) if newest else "")
+        if got is None:
+            env.log(f"{cell}: {h}'s ledger can't be read: it runs here")
+            return None
+        rows += [r for r in got if r.get("id") not in known]
+    pc = env.plan_cell(cell)
+    own = getattr(pc, "rule", None) == "failed"
+    r = class_pass(cell, key, rows, lambda r: r.get("committed") is True and r.get("id") not in known
+                   and (r.get("cell") == cell or not own))
+    if r is None:
+        return None
+    env.log(f"{cell}: {r.get('host')} passed it at this key since the plan ({r.get('id')}, run {r.get('run')}): not run again")
+    return adopted(env, cell, r, f"{r.get('host')}'s PASS stands: {r.get('id')}, run {r.get('run')}'s, since the plan")
 
 
 def adoptable(rows, cell, host, tree, planned, set_name, since, run=None):
@@ -1551,17 +1675,24 @@ def adopt_after_wait(env, cell, since):
     if r is None:
         env.log(f"{cell} on {host}: nothing to adopt from the run it waited for: it runs here")
         return None
+    env.log(f"{cell} on {host}: adopted {r.get('id')}, run {r.get('run')}'s PASS")
+    return adopted(env, cell, r, f"adopted {r.get('id')}: run {r.get('run')} passed it on {host} while this run waited, "
+                                 f"same commit and key")
+
+
+def adopted(env, cell, r, why):
+    """CELL's entry, outcome adopted, from another run's PASS row R (WHY it stands for it): no row is
+    written, and its host is the one that ran it."""
     name, _ = split_cell(cell)
-    rule = getattr(pc, "rule", None) or "fresh:names"
-    reasons = [cut(f"adopted {r.get('id')}: run {r.get('run')} passed it on {host} while this run waited, "
-                   f"same commit and key")] + list(getattr(pc, "reasons", None) or [])
+    pc = env.plan_cell(cell)
+    reasons = [cut(why)] + list(getattr(pc, "reasons", None) or [])
     note = r.get("note")
     if note and note.startswith(("plan diff not yet accepted", "unproven golden plans")):
         reasons = [note] + reasons
-    env.log(f"{cell} on {host}: adopted {r.get('id')}, run {r.get('run')}'s PASS")
-    return {"cell": cell, "outcome": "adopted", "rule": rule, "reasons": reasons[:20], "rows": [r.get("id")],
+    return {"cell": cell, "outcome": "adopted", "rule": getattr(pc, "rule", None) or "fresh:names",
+            "reasons": reasons[:20], "rows": [r.get("id")],
             "verdict": "PASS", "class": "pass", "unwritten": 0, "valid": True, "gm": 0.0, "wall_s": 0, "gb": None,
-            "host": host, "needs": r.get("needs") or {}, "fails": [], "note": note, "adopted_from": r.get("run"),
+            "host": r.get("host"), "needs": r.get("needs") or {}, "fails": [], "note": note, "adopted_from": r.get("run"),
             "part": "slow" if entry_or_empty(env.layers, name).get("part") == "slow" else "fast",
             "plan_diff": (r.get("extra") or {}).get("plan_diff") if name == "holt" else None}
 

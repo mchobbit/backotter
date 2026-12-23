@@ -997,16 +997,17 @@ def loop_prefix(run, kind, attempt=1):
     return f"bkog{mid}{kind[0]}" + ("" if attempt == 1 else str(attempt))
 
 
+NO_OLD_BUILD = "no older"   # a loop's note: SPEC3 2's old half is SKIP (loop.sh's old_build)
+
+
 def run_loop(env, kind, host, attempt):
     name = f"loop:{kind}"
     cell = f"gate:{name}@{host}"
     e = layer_entry(env.layers, name)
     out = env.out_dir(name, attempt)
     pfx = loop_prefix(env.run, kind, attempt)
-    old = "none" if env.set_name == "bko-bin" else "~/backotter-work/bko-bin"
     ev = {k: os.environ[k] for k in ("T2_LOOP_LINUX_FS", "T2_LOOP_SPARSE_FS", "IMG_GB", "BIG") if os.environ.get(k)}
-    cmd = (f"bash {_q(env.copy_path(host) + '/testvm/test2/gate/loop.sh')} {kind} --bin {_q(env.set_dir)} --out {_q(out)} --prefix {pfx} "
-           f"--old {'none' if old == 'none' else _q(old)}")
+    cmd = f"bash {_q(env.copy_path(host) + '/testvm/test2/gate/loop.sh')} {kind} --bin {_q(env.set_dir)} --out {_q(out)} --prefix {pfx}"
     d, mem = reserve_for(e, env.rows, cell)
     if kind == "sparse" and os.environ.get("IMG_GB") and d == float(base_reserve(e, cell)[0]):
         d = float(os.environ["IMG_GB"]) + 4   # contract 2.1: IMG_GB + 4 until a peak is logged
@@ -1025,8 +1026,13 @@ def run_loop(env, kind, host, attempt):
                 summary = None
         info = parse_kv(f.get("info.txt"))
         o = loop_outcome(summary, rc, info, f.get("run-all.out") or f.get("job.log", ""))
-        o.meta["loop"] = {"set": env.set_name, "old_bin": old, "linux_fs": info.get("linux_fs"),
+        # each tool's build under test, and the old one its snapshots were compared with (SHA256 PATH)
+        new, old = ({t: info.get(f"{w}_{t}") for t in ("restic", "rustic")} for w in ("new", "old"))
+        o.meta["loop"] = {"set": env.set_name, "new": new, "old": old, "linux_fs": info.get("linux_fs"),
                           "sparse_fs": info.get("sparse_fs")}
+        none = [f"{t}-bko" for t, b in old.items() if (b or "").startswith("none")]
+        if none:
+            o.note = f"{NO_OLD_BUILD} {', '.join(none)} on {host}: snapshot identity SKIP"
     cutdown = {k: v for k, v in ev.items() if k in ("T2_LOOP_LINUX_FS", "T2_LOOP_SPARSE_FS")}
     if cutdown:   # not the cell's whole check: its row can't make the cell current
         o.invalid = "a cut-down run (" + ", ".join(f"{k}={v}" for k, v in sorted(cutdown.items())) + \
@@ -1318,7 +1324,7 @@ def run_one(env, cell, attempt_fn):
             env.log(f"{cell}: no rerun: attempt {a}'s job may still run")
             break
     name, _ = split_cell(cell)
-    if o.note and o.note.startswith(("plan diff not yet accepted", "unproven golden plans")):
+    if o.note and o.note.startswith(("plan diff not yet accepted", "unproven golden plans", NO_OLD_BUILD)):
         reasons = [o.note] + reasons   # R23: the report names the unaccepted plan diff
     cls = {"PASS": "pass", "FLAKY-FAIL": "fail", "FAIL": "fail", "HARNESS": "harness"}.get(o.verdict, "lost")
     if lost:   # the ledger doesn't hold what this entry says: the cell stays due, and the run says so

@@ -445,6 +445,25 @@ class Identity(Main):
         self.assertEqual((res["identity"]["files"], res["identity"]["failures"]), (5, []))
         self.assertEqual((self.w.starts["restic-bko", "cat masterkey"], self.w.starts["restic-bko", "cat blob"]), (3, 0))
 
+    def test_with_no_old_build_rustic_is_compared_all_the_same(self):
+        res = self.main(env={"BKO_OLD_RESTIC": "none"})
+        self.assertEqual({k: res["identity"][k] for k in ("old_restic", "files", "failures", "bko-rustic exit")},
+                         {"old_restic": None, "files": 5, "failures": [], "bko-rustic exit": 0})
+        self.assertEqual((self.w.starts["rustic-bko", "backup"], self.w.starts["restic-old", "backup"]), (2, 0))
+        self.assertIn("5 files, 5 blobs: rustic-bko gives (no old restic-bko) restic-bko's\n", self.out.getvalue())
+        self.assertEqual(self.failing(), {})        # (run-all.sh has the SKIP row for the old build)
+
+        def fault(name, verb, repo, fs):
+            if (name, verb, repo.name) == ("rustic-bko", "backup", "identity"):
+                fs[f"{T}/plain"]["sha256"] = "cd" * 32
+
+        with tempfile.TemporaryDirectory(prefix="fsrt-") as t:
+            self.tmp = os.path.realpath(t)
+            res = self.main(env={"BKO_OLD_RESTIC": "none"}, fault=fault)
+            self.assertRegex(res["identity"]["failures"][0], rf"^bko-rustic: \S+/{T}/plain: 1 blobs, not restic-bko's 1$")
+            self.assertEqual(list(self.failing()), ["tools"])
+            os.chdir("/")
+
     def test_a_file_the_old_build_stored_otherwise(self):
         def fault(name, verb, repo, fs):
             if (name, verb) == ("restic-old", "backup"):

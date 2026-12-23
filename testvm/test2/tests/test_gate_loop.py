@@ -33,7 +33,7 @@ def loop_env(kind, host):
     block = text[text.index("env=(RT_RAM=1 "):]
     block = block[:block.index("\nfi\n") + 4]
     script = (f'hostname() {{ echo {host}; }}; reserve_gib() {{ echo 2.7; }}; kind={kind} here={os.path.dirname(LOOP)} '
-              f'pfx=bkot old=none rc_commit=a ru_commit=b core_commit=c\nset -u\n{block}\nprintf "%s\\n" "${{env[@]}}"')
+              f'pfx=bkot out=o no_old=() rc_commit=a ru_commit=b core_commit=c\nset -u\n{block}\nprintf "%s\\n" "${{env[@]}}"')
     r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=60,
                        env=dict(os.environ, BKO_HOSTS_JSON=HOSTS_JSON))
     if r.returncode or r.stderr:

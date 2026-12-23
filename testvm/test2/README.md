@@ -253,6 +253,15 @@ planned key, from this run's commit and dirty files, on this run's bko-bin set w
 tests one, whose run began after every failure at the key was written; a fresh word's cells
 always run.  `T2_GATE_ADOPT=0` in the shell that starts t2 turns it off.
 
+The loops also check that an upgrade keeps deduplicating (SPEC3 2's snapshot identity): each
+tool's new build and an old one must cut every file into the same blobs.  loop.sh takes the old
+one from the host, per tool (`old_build`): the newest from before the one under test that isn't
+the same binary, of the sets bko-bin has been (`bko-bin`, Chopin's `bko-bin.prev-*`), else of the
+host's rounds.  The row's `meta.loop` has the sha256 of both (`new`, `old`, the old one's path
+too).  A host with none has a SKIP need for it (`sparse-xfs/old-restic`), which isn't counted as
+a PASS and fails nothing; the row's note and the report's line say so (`no older restic-bko on
+cage: snapshot identity SKIP`).  The new rustic against the new restic is compared every time.
+
 **The carry rule** (`t2lib/carry.py`), for each changed binary: version-only (the
 forks' diff changes only `*.md` and version lines), affected-v1
 (`testvm/compare/affected.sh` names platforms without the binary's OS, and its

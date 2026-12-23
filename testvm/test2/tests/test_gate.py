@@ -1646,7 +1646,7 @@ class RunnerFailures(unittest.TestCase):
         self.assertEqual(row["extra"]["reserve_gib"][0], row["extra"]["peaks"]["reserved_gib"])
         start = [c for c in io.calls if c[0] == "start"][0][2]
         self.assertIn("T2_LOOP_LINUX_FS=xfs", start)
-        self.assertIn("--prefix bkog05004f2al ", start)
+        self.assertRegex(start, r"--prefix bkog05004f2al\b")
         self.assertEqual(gate.loop_prefix("t2g-20261108T0500-4f2a", "sparse", 2), "bkog05004f2as2")
 
     def test_an_unwritten_row_is_lost(self):

@@ -552,7 +552,7 @@
    "host_inputs": [
     "/bkoscratch/tools/arch-root/usr/bin/bcachefs"
    ],
-   "notes": "run-all.sh's own scripts and what they source, its guest platforms' too (the static checker reads run-all.sh whole; --platforms linux runs only the linux steps)"
+   "notes": "run-all.sh's own scripts and what they source, its guest platforms' too (the static checker reads run-all.sh whole; --platforms linux runs only the linux steps); the old builds that the snapshot identity compares with are the host's own (loop.sh's old_build) and not in this key: the row's meta.loop names them, and an old-TOOL need is SKIP where there was none"
   },
   "loop:sparse": {
    "part": "slow",
@@ -623,7 +623,7 @@
     "pkg:zfsutils-linux",
     "pkg:util-linux"
    ],
-   "notes": "run-all.sh's own scripts and what they source, its guest platforms' too (the static checker reads run-all.sh whole; --platforms linux runs only the sparse steps); when the set isn't bko-bin, sparse-rt.sh's --identity step compares against bko-bin's linux restic-bko and rustic-bko (OLD_BIN), which this key doesn't hold: a promotion that changes bko-bin makes it due only through GateTest2All or the sweep"
+   "notes": "run-all.sh's own scripts and what they source, its guest platforms' too (the static checker reads run-all.sh whole; --platforms linux runs only the sparse steps); the old builds that the snapshot identity compares with are the host's own (loop.sh's old_build) and not in this key: the row's meta.loop names them, and an old-TOOL need is SKIP where there was none"
   },
   "selftest": {
    "part": "fast",

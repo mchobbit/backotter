@@ -101,7 +101,9 @@ table; an agent reads only the rows that failed, and their logs:
 The `EXPECT_*` line is the last line `stick/build-round.sh` prints (the
 Mac's HEADs); without it run-all.sh refuses, as it does for binaries that
 aren't those commits or don't agree with each other, and without `OLD_BIN`
-(`OLD_BIN=none`: no SPEC3 2 identity, a note).  The platforms, their steps
+(`OLD_BIN=none`: SPEC3 2's identity isn't checked against old builds, a
+note, and SKIP rows on linux and sparse; the new rustic is still compared
+with the new restic there).  The platforms, their steps
 and ports (`PORT_BASE` + 10-19): Chopin zfsguests, dragonfly; Cinqcent
 freebsd, netbsd, openbsd_illumos (where their rustic-bko is built), at most
 three guests there (`MAX_GUESTS`), in slots its builds take too, counting

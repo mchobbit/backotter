@@ -2342,30 +2342,44 @@ impl One<'_> {
                         least
                     };
                     let rem = blocks % ag;
-                    let mut ag = ag;
-                    if blocks > ag && rem != 0 && rem < least {
-                        // That leaves one group, which mkfs.xfs refuses
-                        // ("at least 2 superblocks") unless it runs under
-                        // fstests' variables (`mkfs_xfs`: a filesystem under
-                        // 300 MiB or an internal log under 64 MiB).  Where
-                        // it doesn't, the whole size is kept as two groups
-                        // of about half each (a whole number of stripe
-                        // units), the last still holding the log; where it
-                        // does, the one group is made as before.
-                        let bytes = |k: &str| u(c, k).map(|n| n * bs);
-                        let internal = c.get("log_internal").and_then(Value::as_bool) != Some(false);
-                        let env = (blocks - rem) * bs < crate::load::commands::XFS_FS_MIN
+                    // One group, which mkfs.xfs refuses ("at least 2
+                    // superblocks") unless it runs under fstests' variables
+                    // (`mkfs_xfs`: a filesystem under 300 MiB or an internal
+                    // log under 64 MiB): whether they apply to an XFS of
+                    // BLOCKS.
+                    let bytes = |k: &str| u(c, k).map(|n| n * bs);
+                    let internal = c.get("log_internal").and_then(Value::as_bool) != Some(false);
+                    let env = |blocks: u64| {
+                        blocks * bs < crate::load::commands::XFS_FS_MIN
                             || (internal
                                 && bytes("log_blocks")
-                                    .is_some_and(|l| l < crate::load::commands::XFS_LOG_MIN));
+                                    .is_some_and(|l| l < crate::load::commands::XFS_LOG_MIN))
+                    };
+                    let source_groups = u(c, "ag_count")
+                        .or_else(|| u(c, "blocks").map(|b| b.div_ceil(ag)))
+                        .unwrap_or(0);
+                    let mut ag = ag;
+                    if (blocks > ag && rem != 0 && rem < least)
+                        || (blocks == ag && source_groups > 1)
+                    {
+                        // That leaves one group (a stub left out, or the
+                        // size one group exactly).  Where fstests'
+                        // variables don't apply, the whole size is kept as
+                        // two groups of about half each (a whole number of
+                        // stripe units), the last still holding the log;
+                        // where they do, the one group is made as before.
+                        let env = env(blocks - rem);
                         let su = u(c, "stripe_unit").filter(|&s| s > 0).unwrap_or(1);
                         let half = blocks.div_ceil(2).div_ceil(su) * su;
                         let min = (XFS_AG_MIN_BYTES / bs).max(1);
+                        // The last of two groups holds the log (group
+                        // agcount/2).
+                        let last = min + u(c, "log_blocks").unwrap_or(0);
                         if blocks - rem == ag
                             && !env
                             && half >= min
                             && half < blocks
-                            && blocks - half >= least
+                            && blocks - half >= last
                         {
                             self.notes.push(format!(
                                 "{dev}: the XFS's allocation groups are made {} each (the source's are {}), so that its {} is two groups: one alone mkfs.xfs refuses",
@@ -2378,6 +2392,23 @@ impl One<'_> {
                         } else {
                             blocks -= rem;
                         }
+                    }
+                    // Still one group where the source had more (two halves
+                    // can't hold the log), and fstests' variables don't
+                    // apply: mkfs.xfs would refuse it at commit, after the
+                    // partition stage, so the plan does.
+                    if blocks.div_ceil(ag) == 1 && source_groups > 1 && !env(blocks) {
+                        let log = bytes("log_blocks")
+                            .filter(|_| internal)
+                            .map(|l| format!(" with an internal log of {}", human(l)))
+                            .unwrap_or_default();
+                        return Err(why(
+                            "xfs_ag",
+                            format!(
+                                "--fit-largest: the XFS on {dev} would be one allocation group of {}{log}, which mkfs.xfs refuses (\"at least 2 superblocks\"), and as two groups the last couldn't hold the log",
+                                human(blocks * bs)
+                            ),
+                        ));
                     }
                     self.put(c, at, "ag_count", blocks.div_ceil(ag));
                 }
@@ -5124,6 +5155,62 @@ mod tests {
         let (out, f) = fitted(&src(0), (total - (root - 4 * G - 400 * M)) * 512, 90);
         assert_eq!((c(&out, "ag_blocks"), c(&out, "ag_count")), (ag, 2));
         assert!(!f.disks[0].notes.iter().any(|n| n.contains("allocation groups are made")));
+    }
+
+    /// mut-5, the narrower shapes: an XFS fitted to exactly one of the
+    /// source's groups is two halves where the last can hold the log, and
+    /// where no two groups can hold it (a large log), one group with no
+    /// fstests' variables is refused at plan time, not left to mkfs.xfs
+    /// after the partition stage.
+    #[test]
+    fn a_one_group_xfs_halves_cant_hold_is_refused() {
+        let ag = 2 * GIB / 4096;
+        let root = 8 * G;
+        let total = 2048 + root + 34;
+        let src = |log: u64| {
+            D::gpt(total)
+                .part(
+                    1,
+                    2048,
+                    root,
+                    &xfs(4 * ag, ag)
+                        .replace(r#""log_blocks": 2560"#, &format!(r#""log_blocks": {log}"#)),
+                    "",
+                )
+                .mount("vda1", 8 * GIB, 64 * MIB)
+                .build()
+        };
+        let c = |out: &Value, k: &str| {
+            at(
+                out,
+                &["storage", "disks", "0", "partitions", "0", "content", k],
+            )
+        };
+        let big_log = 1536 * MIB / 4096;
+        let log_64m = 64 * MIB / 4096;
+        // One group and 20 MiB with a 1.5 GiB log: the stub goes, and two
+        // halves of 1 GiB and 10 MiB can't hold the log.
+        let r = refused(&src(big_log), (total - (root - 2 * G - 20 * M)) * 512, 90);
+        assert!(
+            r.is("xfs_ag").contains("would be one allocation group of 2 GiB with an internal log of"),
+        );
+        // Exactly one group, the same log: refused too.
+        let r = refused(&src(big_log), (total - (root - 2 * G)) * 512, 90);
+        assert!(r.is("xfs_ag").contains("would be one allocation group of 2 GiB"));
+        // Exactly one group with a 64 MiB log: two halves.
+        let (out, f) = fitted(&src(log_64m), (total - (root - 2 * G)) * 512, 90);
+        assert_eq!(
+            (c(&out, "blocks"), c(&out, "ag_blocks"), c(&out, "ag_count")),
+            (ag, ag / 2, 2)
+        );
+        assert!(
+            f.disks[0].notes.iter().any(|n| n.contains("allocation groups are made")),
+            "{:?}",
+            f.disks[0].notes
+        );
+        // Control: a 10 MiB log is fstests' case, made as one group.
+        let (out, _) = fitted(&src(2560), (total - (root - 2 * G)) * 512, 90);
+        assert_eq!((c(&out, "ag_blocks"), c(&out, "ag_count")), (ag, 1));
     }
 
     #[test]

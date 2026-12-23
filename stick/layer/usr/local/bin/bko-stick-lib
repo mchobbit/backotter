@@ -1102,6 +1102,17 @@ in_src() {
     printf '%s\n' "$@" | resolve_in_src | while IFS= read -r f; do [[ -f $SRC$f ]] && { echo "$SRC$f"; break; }; done
 }
 
+# os_pretty FILE: PRETTY_NAME of os-release FILE (in_src's, the installed
+# system's), printable characters only, "unknown" when there's none.  Read
+# with sed, as bko-stick-restore's pretty_name does: the file is the source
+# disk's, and never runs as shell here.
+os_pretty() {
+    local n=
+    [[ -n ${1:-} && -f $1 ]] &&
+        n=$(sed -n 's/^PRETTY_NAME=//p' "$1" | head -n 1 | sed "s/^[\"']//; s/[\"']\$//" | tr -dc '[:print:]')
+    echo "${n:-unknown}"
+}
+
 # esp_copies_dir: ESP_COPIES, the one directory on the stick that holds the
 # ESP copies source open mounted ($SRC_DOC's esp_copies: each at DIR/KEY,
 # backed up as /run/bko-esp/KEY), or empty when there are none; dies when

@@ -160,7 +160,8 @@ run findmnt -R "$SRC"
 # without being in the backup.
 refuse_unmounted "this test won't erase it"
 
-os=$( . "$SRC/etc/os-release" 2>/dev/null || . "$SRC/usr/lib/os-release"; echo "${PRETTY_NAME:-unknown}")
+# Read, never sourced, a symlink followed inside the installed system (in_src).
+os=$(os_pretty "$(SRC_VIEW='' in_src /etc/os-release /usr/lib/os-release)")
 host=$(tr -dc 'A-Za-z0-9.-' <"$SRC/etc/hostname" 2>/dev/null)
 
 # ---- The one question --------------------------------------------------------

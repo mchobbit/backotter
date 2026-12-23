@@ -25,6 +25,7 @@ import shtools  # noqa: E402
 shtools.gnu_first("du")
 
 BASH, SCRIPT, exe, function = stacks.BASH, stacks.SCRIPT, stacks.exe, stacks.function
+RW1A = stacks.BIN / "bko-realworld-1a"
 BASH4 = bool(BASH) and subprocess.run([BASH, "-c", "((BASH_VERSINFO[0] >= 4))"]).returncode == 0
 
 EXT = "09d731ac2630ab9a03bc35dc245413e639c5b4db38e75457255ed8e732e5f53d.0"
@@ -329,6 +330,39 @@ class Names(Base):
         plain(self.src, install_id=False)
         os.unlink(self.src / "etc/hostname")
         self.assertEqual(self.names()[0], "no hostname, Ubuntu 26.04, folder root-1234-abcd")
+
+
+    def test_os_release_followed_inside_the_source_never_sourced(self):
+        # F21: NixOS's absolute chain, resolved in $SRC (the stick's own root
+        # has no /etc/static), and a file that would run as shell, read.
+        plain(self.src)
+        os.unlink(self.src / "etc/os-release")
+        put(self.src, {"etc/os-release": ("/etc/static/os-release",), "etc/static": ("/nix/store/abc-etc/etc",),
+                       "nix/store/abc-etc/etc/os-release": ("/nix/store/def-os-release",),
+                       "nix/store/def-os-release": 'ID=nixos\nPRETTY_NAME="NixOS 26.05 (Yarara)"\n'})
+        self.assertEqual(self.names(False)[0], f"lovelace, NixOS 26.05 (Yarara), folder {RAW_ID}")
+        pwned = self.t / "pwned"
+        os.unlink(self.src / "etc/os-release")
+        (self.src / "etc/os-release").write_text(f'touch {pwned}\nPRETTY_NAME="Evil $(touch {pwned})\x1b[2J"\n')
+        got, out = self.names(False)
+        self.assertFalse(pwned.exists(), out)
+        self.assertEqual(got, f"lovelace, Evil $(touch {pwned})[2J, folder {RAW_ID}")
+        os.unlink(self.src / "etc/os-release")
+        os.unlink(self.src / "usr/lib/os-release")
+        self.assertEqual(self.names(False)[0], f"lovelace, unknown, folder {RAW_ID}")
+
+    def test_realworld_1a_reads_it_the_same_way(self):
+        line = re.search(r"^os=.*$", RW1A.read_text(), re.M)
+        self.assertTrue(line, "bko-realworld-1a's os= line moved")
+        self.assertNotRegex(line.group(0), r"\. \"")
+        plain(self.src)
+        os.unlink(self.src / "etc/os-release")
+        put(self.src, {"etc/os-release": ("/usr/lib/os-release",)})
+        pwned = self.t / "pwned"
+        (self.src / "usr/lib/os-release").write_text(f'PRETTY_NAME="Ubuntu 26.04"\n$(touch {pwned})\n')
+        r = self.run_bash(line.group(0) + '\necho "OS=$os"\n')     # bko-stick-lib's in_src and os_pretty
+        self.assertIn("OS=Ubuntu 26.04\n", r.stdout, r.stderr)
+        self.assertFalse(pwned.exists())
 
 
 @unittest.skipUnless(BASH4, "needs bash 4")

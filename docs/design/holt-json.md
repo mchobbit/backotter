@@ -460,7 +460,9 @@ keeps today's behaviour.
   passes its own through to every load.
 - `--leave-out-disk SRC` (2026-12-03, layload.md "Command line") likewise:
   its own notes and problems are coded `other`; the problem it answers is
-  `disk_not_in_backup` (its `disks`, audit 2026-12-14 A6).  bko-rescue
+  `disk_not_in_backup` (its `disks`, audit 2026-12-14 A6).  SRC is the
+  disk's `name` in the layout, whatever it is (`disk/by-id/ata-X` where
+  `dump --disk` was given a link), never a /dev path.  bko-rescue
   passes it for each disk the user agreed to leave out (Disks' question,
   or Review's problem), on every plan and run after the yes, and drops
   that disk's `--map`.

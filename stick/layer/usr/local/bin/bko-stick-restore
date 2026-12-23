@@ -557,12 +557,12 @@ d = json.load(open(sys.argv[1]))
 for p in d.get("problems") or []:
     if not isinstance(p, dict) or p.get("code") != "disk_not_in_backup":
         continue
-    ds = [x for x in p.get("disks") or [] if isinstance(x, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", x)]
+    ds = [x for x in p.get("disks") or [] if isinstance(x, str) and re.fullmatch(sys.argv[2], x)]
     os = p.get("os") if isinstance(p.get("os"), str) else ""
     os = "".join(c for c in os if c.isprintable() and c != "\t")[:40]
     if ds:
         print(os + "\t" + " ".join(ds))
-    break' "$doc" 2>>"$LOG") || return 0
+    break' "$doc" "$LAYOUT_NAME" 2>>"$LOG") || return 0
     [[ -n $line ]] || return 0
     IFS=$'\t' read -r os names <<<"$line"
     for n in $names; do

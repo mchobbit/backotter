@@ -1302,6 +1302,7 @@ class LeaveOut(unittest.TestCase):
         exe(t / "bin" / "bko-holt", FAKE_HOLT)
         os.environ["FAKE_T"] = str(t)
         self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("src_words", "leave_out_offer"))
+        self.layout_name = re.search("(?m)^LAYOUT_NAME=.*$", SCRIPT.read_text())[0]
 
     def plan(self, *problems):
         (self.t / "plan.json").write_text(json.dumps({"format": "bko-holt-plan", "schema": 1, "problems": list(problems)}))
@@ -1313,6 +1314,7 @@ export LC_ALL=C
 . {LIB}
 BIN={t}/bin WORK={t}/work LOG={t}/work/run.log LAYOUT={t}/layout.json TGT=/mnt/bko-target
 LEAVE_OUT=()
+{self.layout_name}
 DISKS=($'vda\\t64424509440\\tBKOS1D0\\tQEMU HARDDISK' $'sdk\\t4294967296\\t-\\t-')
 say() {{ printf '%s\\n' "$*" >>"$LOG"; }}
 die() {{ echo "DIED: $*"; exit 1; }}
@@ -1354,9 +1356,14 @@ echo "LEFT=${{LEAVE_OUT[*]}}"
         self.assertEqual(self.calls(), ["load --help"], "no plan run")
 
     def test_only_disk_names_are_taken(self):
-        self.plan(dict(self.PROBLEM, disks=["sdk", "x; rm -rf /", "-o", "mmcblk0"]))
+        self.plan(dict(self.PROBLEM, disks=["sdk", "x; rm -rf /", "-o", "a//b", "sdl\n", "mmcblk0"]))
         r = self.run_bash("y\n")
         self.assertIn("LEFT=sdk mmcblk0\n", r.stdout, r.stdout + r.stderr)
+
+    def test_a_disk_named_by_a_link(self):
+        self.plan(dict(self.PROBLEM, disks=["disk/by-id/ata-DATA_1", "disk/by-path/pci-0000:00:04.0-ata-1.0"]))
+        r = self.run_bash("y\n")
+        self.assertIn("LEFT=disk/by-id/ata-DATA_1 disk/by-path/pci-0000:00:04.0-ata-1.0\n", r.stdout, r.stdout + r.stderr)
 
 
 class AcceptEmpty(unittest.TestCase):

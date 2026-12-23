@@ -70,6 +70,8 @@ pub struct Facts {
     pub pools: BTreeMap<String, Vec<String>>,
     /// Each imported pool's GUID.
     pub pool_guids: BTreeMap<String, String>,
+    /// The pools of the ZFS volumes a block device is on.
+    pub volume_pools: BTreeMap<String, BTreeSet<String>>,
     /// The devices of each mounted btrfs or bcachefs on several, under the
     /// name of each of them (a mount names one).
     pub members: BTreeMap<String, Vec<String>>,
@@ -228,13 +230,22 @@ impl Judge<'_> {
             });
             return;
         }
+        let left_pool = |p: &str| {
+            let guid = self.facts.pool_guids.get(p);
+            self.setup.left_out_dataset(p) || guid.is_some_and(|g| self.setup.left_out_pool(g))
+        };
         let left = if fstype == "zfs" {
-            let guid = self.facts.pool_guids.get(pool_of(source));
-            self.setup.left_out_dataset(source) || guid.is_some_and(|g| self.setup.left_out_pool(g))
+            self.setup.left_out_dataset(source) || left_pool(pool_of(source))
         } else {
+            // On volumes of a left-out pool: left out with it.
+            let of_left_pool = |d: &String| {
+                let pools = self.facts.volume_pools.get(d);
+                pools.is_some_and(|p| p.iter().all(|p| left_pool(p)))
+            };
             devs.iter()
                 .filter_map(|d| self.facts.uuid_of.get(d))
                 .any(|u| self.setup.left_out_uuid(u))
+                || devs.iter().all(of_left_pool)
         };
         let on: Vec<String> = inner.iter().map(|d| self.facts.disk_shown(d)).collect();
         if part {

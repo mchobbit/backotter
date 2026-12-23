@@ -4,9 +4,9 @@
 2026-12-13 ("Rehearsal"); every `holt/src` change reviewed; BackShot1 PASS on
 the A100 and HoltTest PASS three times, both approved by the user 2026-12-14
 ("Real run", "HoltTest"). Holt suite on the branch with `main` at its head
-merged in (9d3c6dd3, 7e2cc035 of `main`): 1808 passed, 0 failed. At the merge, the main machine
-drops `waiting` from the `bs-sparky` row of bs1-all's rows.json and moves the
-row up beside `bs-peppermint`.
+merged in (9d3c6dd3, 7e2cc035 of `main`): 1808 passed, 0 failed. Merged into
+`main` (3229ffbd); the `bs-sparky` row of bs1-all's rows.json no longer waits
+and runs after `bs-peppermint` in the g3 lane (2026-12-23).
 
 2026-12-11. `testvm/realworld/sparky-bootstrap.sh` installs SparkyLinux 8.4
 "Seven Sisters", the Xfce edition, on the A100 from the rescue stick. It lays

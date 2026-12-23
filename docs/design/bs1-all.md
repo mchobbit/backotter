@@ -165,7 +165,7 @@ from one testbed (README, "The server on Bigfoot") will be slower with three.
 - **Bootstrap row, B,** where rows.json lists it: as the library row's B,
   with `--load-wipes`. It is "cheap" when it costs machine time only: every
   bootstrap row whose restored boot needs nobody has B; the family A rows
-  (pearOS, Peppermint and, once merged, SparkyLinux), typed at every boot,
+  (pearOS, Peppermint and SparkyLinux), typed at every boot,
   don't.
 - **After each A, R and B:** `entries` (the firmware's boot entries,
   counted) and `xcheck RUN ID...` (the row's `extra_checks`, below).
@@ -277,14 +277,14 @@ testbed has sets it aside with `waiting`:
 - 15 are covered by a library row (no reinstall): debian14, deepin, gentoo
   (two runs), guix, kaos, kdelinux, linuxlite, mageia, neon, obarun, pika,
   slackware, steamos, tuxedo, void-zbm.
-- 11 are bootstrap rows: alma, anduinos, centos, easyos, kubuntu, nobara, pclinuxos,
-  pearos, peppermint, puppy, ultramarine. Six of them have a passing library
+- 13 are bootstrap rows: alma, anduinos, centos, easyos, kubuntu, lubuntu, nobara,
+  pclinuxos, pearos, peppermint, puppy, sparky, ultramarine. Six of them have a passing library
   run (Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux, Peppermint), but on
   mybig512 alone: they are newer than the 2026-12-06 copy. If that later
   part of mybig512 is copied too, each can become a library row (Open
   points).
-- 9 wait: mocaccino, openmandriva,
-  parrot, q4os, sparky and xubuntu have their support on an OS branch not
+- 8 wait: mocaccino, openmandriva,
+  parrot, q4os and xubuntu have their support on an OS branch not
   merged into main; zimaos's is merged (2026-12-16), but BackShot1 backs
   ZimaOS up offline only (`cycle-offline`), which bs1-all doesn't drive, and
   its row isn't filled in yet; rhel needs bko-holt support, a rehearsal and

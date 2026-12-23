@@ -2774,18 +2774,22 @@ not the content.  Now:
   kernel shows no partition of it, and the primary GPT is damaged or gone, or
   lists no partition while the disk is in use as a whole (mounted, one of a
   mounted btrfs's or bcachefs's devices, swap, held by an md array, LVM or
-  dm-crypt, or named by an fstab `x-systemd.automount` line whose mount point
-  waits with autofs alone, which the dump mounts later).  Then
+  dm-crypt; or, with none of these, named by an fstab `x-systemd.automount`
+  line, itself or by another device of a btrfs or bcachefs on it, whose mount
+  point waits with autofs alone, which the dump mounts later).  Then
   `partition_table` is null, `partitions` empty and `content` what is on the
   disk (and an LVM group's `physical_volumes[].device` names the disk).  The
   same for an md array that holds something itself.  In use, the content must
-  be of the type in use.  In no use, while the older GPT lists partitions, it
-  must be newer than that GPT: part of its signature at least is where the
-  GPT's first copy was (two sectors and 16 KiB: sectors 0 to 33, or 0 to 5 of
-  4 KiB), which writing the GPT would have destroyed (the user's decision,
-  2026-12-23).  dump warns then which of the two it took.  A swap area whose
-  header the kernel would refuse is none: of one for 64 KiB pages a GPT leaves
-  the magic, and puts its entries where the header was.
+  be of the type in use (an automount's of type `auto`: that of what its line
+  names, or of the one thing on the disk).  In no use, while the older GPT
+  lists partitions, it must be newer than that GPT: part of its signature at
+  least is where the GPT's first copy was (two sectors and 16 KiB: sectors 0
+  to 33, or 0 to 5 of 4 KiB), which writing the GPT would have destroyed (the
+  user's decision, 2026-12-23).  dump warns then which of the two it took.
+  An md member with something newer on it is the member still, as its array's
+  filesystem may show at its start.  A swap area whose header the kernel
+  would refuse is none: of one for 64 KiB pages a GPT leaves the magic, and
+  puts its entries where the header was.
   A bko-holt from before restores such a dump as any disk without a table.
   The table stays, and the dump is byte for byte as before (`tool.features`,
   below, and the warning of a disk in no use aside), where:

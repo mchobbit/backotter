@@ -14,7 +14,7 @@ use crate::load::unmakeable::NEWER;
 use crate::load::{Options, Parsed, Stage, parse_args};
 use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
 use crate::parttable::{Table, read_table};
-use crate::probe::{btrfs, f2fs, fat, luks, lvm, md, misc, ufs, xfs};
+use crate::probe::{bcachefs, btrfs, f2fs, fat, luks, lvm, md, misc, ufs, xfs};
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 use crate::wholedisk::as_before;
@@ -218,6 +218,8 @@ fn has_neither(v: &Value, before: &Value, name: &str, parts: usize, kinds: &str)
 
 const FSTAB: &str = "/dev/sdb /srv ext4 defaults 0 2\n";
 const MOUNT: &str = "23 22 8:16 / /srv rw - ext4 /dev/sdb rw\n";
+/// An automount that waits.
+const AUTOFS: &str = "30 22 0:44 / /data rw,relatime shared:9 - autofs systemd-1 rw,fd=51,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=7166\n";
 
 /// Case A: over an older GPT, whose backup copy is there still.
 #[test]
@@ -377,31 +379,262 @@ fn held_or_headed_over_an_old_gpt() {
 /// in use is what the disk holds, and nothing is said of the older GPT.
 #[test]
 fn an_automount_is_a_use() {
-    let mut img = over(&f2fs::sample::image("data", 0), 2);
-    let b = btrfs::sample::image("b", 0);
-    img[65536..b.len()].copy_from_slice(&b[65536..]);
-    let uuid = f2fs::probe(&MemSource(img.clone())).unwrap().uuid.unwrap();
-    let autofs = "30 22 0:44 / /data rw,relatime shared:9 - autofs systemd-1 rw,fd=51,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=7166\n";
-    for spec in [format!("UUID={uuid}"), "/dev/sdb".to_string()] {
-        let fstab = format!("{spec} /data f2fs x-systemd.automount 0 0\n");
+    let two = old_btrfs(over(&f2fs::sample::image("data", 0), 2));
+    let one = over(&ext4(0x33, "data")[..34 * 512], 2);
+    let f2fs = f2fs::probe(&MemSource(two.clone())).unwrap().uuid.unwrap();
+    let ext4 = "33333333-3333-3333-3333-333333333333";
+    let tag = |uuid: &str| format!("UUID={uuid}");
+    let link = |uuid: &str| format!("/dev/disk/by-uuid/{uuid}");
+    let line =
+        |spec: &str, fstype: &str| format!("{spec} /data {fstype} x-systemd.automount 0 0\n");
+    let udev = format!(
+        "S:disk/by-id/ata-DATA\nS:disk/by-uuid/{f2fs}\nS:disk/by-uuid/{ext4}\nS:disk/by-label/data\n"
+    );
+    // `auto` is of the type of what the line names, or of the only thing there.
+    for (img, spec, fstype, kind) in [
+        (&two, tag(&f2fs), "f2fs", "f2fs"),
+        (&two, tag(&f2fs), "auto", "f2fs"),
+        (&two, link(&f2fs), "auto", "f2fs"),
+        (&two, "/dev/sdb".into(), "f2fs", "f2fs"),
+        (&two, "/dev/disk/by-id/ata-DATA".into(), "f2fs", "f2fs"),
+        (&one, tag(ext4), "auto", "ext4"),
+        (&one, link(ext4), "auto", "ext4"),
+        (&one, "LABEL=data".into(), "auto", "ext4"),
+        (&one, "/dev/disk/by-label/data".into(), "auto", "ext4"),
+        (&one, "/dev/sdb".into(), "auto", "ext4"),
+        (&one, "/dev/disk/by-id/ata-DATA".into(), "auto", "ext4"),
+    ] {
+        let what = format!("{spec} {fstype}");
         let v = M {
-            fstab: &fstab,
-            mounts: autofs,
-            ..m(&img)
+            fstab: &line(&spec, fstype),
+            mounts: AUTOFS,
+            udev: &udev,
+            ..m(img)
         }
         .dump();
         let d = sdb(&v);
-        assert_eq!(d.get("partition_table"), Some(&Value::Null), "{spec}");
+        assert_eq!(d.get("partition_table"), Some(&Value::Null), "{what}");
         assert_eq!(
             d.at(&["content", "type"]),
-            Some(&Value::from("f2fs")),
-            "{spec}"
+            Some(&Value::from(kind)),
+            "{what}"
         );
         let w = warning_texts(&v);
+        assert!(!w.iter().any(|w| w.contains("GPT")), "{what} {w:?}");
+        // The dump then mounts it by that line.
+        let on = format!("/data is an automount of {spec} (sdb)");
+        assert!(w.iter().any(|w| w.starts_with(&on)), "{what} {w:?}");
+        assert_eq!(planned(&v).problems, [""; 0], "{what}");
+    }
+    // Which of two `auto` is, mount can't tell either, nor is a type bko-holt
+    // doesn't know that of what is there: the table stays, and load refuses
+    // the disk.
+    for (img, fstype) in [(&two, "auto"), (&one, "udf")] {
+        let mach = M {
+            fstab: &line("/dev/sdb", fstype),
+            mounts: AUTOFS,
+            ..m(img)
+        };
+        let v = mach.dump();
+        assert_eq!(text(&v), text(&mach.before()), "{fstype}");
+        let mut w = warning_texts(&v);
+        w.retain(|w| w.starts_with("sdb"));
         assert!(
-            !w.iter().any(|w| w.contains("older GPT lists")),
-            "{spec} {w:?}"
+            w.len() == 1 && w[0].contains(&format!("though fstab mounts /data ({fstype}) from it")),
+            "{w:?}"
         );
+        let p = planned(&v).coded_problems().0;
+        assert!(
+            p.iter().any(|p| p.code == ProblemCode::FsUnrecognised),
+            "{fstype}: {p:?}"
+        );
+    }
+    // One that doesn't wait is no use: systemd has none there, or something
+    // else is mounted over it.
+    let over_it = format!("{AUTOFS}31 30 8:1 /data /data rw - ext4 /dev/sda1 rw\n");
+    for mounts in ["", &over_it] {
+        let v = M {
+            fstab: &line("/dev/sdb", "ext4"),
+            mounts,
+            ..m(&one)
+        }
+        .dump();
+        let w = warning_texts(&v);
+        let of = w
+            .iter()
+            .filter(|w| w.contains("older GPT lists 2 partitions"));
+        assert_eq!(of.count(), 1, "{mounts}: {w:?}");
+    }
+}
+
+/// Of two disks with one UUID, an automount of it is a use of the one that
+/// udev's link of it is, or, with no link, of the one known to have it; not of
+/// the other, whose btrfs is a copy older than the GPT it was partitioned with.
+#[test]
+fn an_automount_of_a_uuid_two_disks_have() {
+    let uuid = "b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf";
+    let copy = old_btrfs(damaged(gpt(3)));
+    let live = old_btrfs(vec![0u8; SIZE]);
+    let fstab = format!("UUID={uuid} /data btrfs x-systemd.automount 0 0\n");
+    let dump = |link: &str| {
+        let t = machine("wholeitself-copy", &fstab, AUTOFS);
+        t.disk("sdb", "8:16", &copy, 512)
+            .disk("sdc", "8:32", &live, 512);
+        if !link.is_empty() {
+            t.symlink(
+                &format!("/dev/disk/by-uuid/{uuid}"),
+                &format!("../../{link}"),
+            );
+        }
+        run(&t, true, FakeRunner::default())
+    };
+    for link in ["", "sdc"] {
+        let v = dump(link);
+        has_neither(&v, &as_before::dumps(|| dump(link)), "sdb", 3, "btrfs");
+        assert_eq!(planned(&v).problems, [""; 0], "{link}");
+    }
+    let v = dump("sdb");
+    quiet(&v);
+    let d = sdb(&v);
+    assert_eq!(d.get("partition_table"), Some(&Value::Null));
+    assert_eq!(d.at(&["content", "type"]), Some(&Value::from("btrfs")));
+}
+
+/// An automount of a btrfs or bcachefs on more than one disk is a use of each
+/// one, whichever of them its line names or udev's link of its UUID is.
+#[test]
+fn an_automount_of_a_filesystem_on_two_disks() {
+    // The device ID of two, over a GPT that lists a partition.
+    let btrfs = |id: u8| {
+        let mut img = old_btrfs(damaged(gpt(1)));
+        let sb = &mut img[0x10000..];
+        (sb[0x88], sb[0xc9], sb[0x10b]) = (2, id, id);
+        img
+    };
+    let bcachefs = |id: u8| {
+        let mut img = over(&bcachefs::sample::image("c", 0), 1);
+        (img[4096 + 123], img[4096 + 122]) = (2, id - 1);
+        img
+    };
+    let uuid = [
+        "b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf",
+        "80818283-8485-8687-8889-8a8b8c8d8e8f",
+    ];
+    let dump = |images: [&[u8]; 2], spec: &str, fstype: &str, link: &str| {
+        let fstab = format!("{spec} /data {fstype} x-systemd.automount 0 0\n");
+        let t = machine("wholeitself-two", &fstab, AUTOFS);
+        t.disk("sdb", "8:16", images[0], 512)
+            .disk("sdc", "8:32", images[1], 512);
+        for u in uuid {
+            t.symlink(&format!("/dev/disk/by-uuid/{u}"), &format!("../../{link}"));
+        }
+        run(&t, true, FakeRunner::default())
+    };
+    for (kind, uuid, images) in [
+        ("btrfs", uuid[0], [btrfs(1), btrfs(2)]),
+        ("bcachefs", uuid[1], [bcachefs(1), bcachefs(2)]),
+    ] {
+        let tag = format!("UUID={uuid}");
+        for (spec, fstype, link) in [
+            (tag.as_str(), kind, "sdb"),
+            (tag.as_str(), kind, "sdc"),
+            (tag.as_str(), "auto", "sdc"),
+            ("/dev/sdb", kind, "sdc"),
+            ("/dev/sdc", "auto", "sdc"),
+        ] {
+            let what = format!("{spec} {fstype}, {link}");
+            let v = dump([&images[0], &images[1]], spec, fstype, link);
+            for n in ["sdb", "sdc"] {
+                let d = disk(&v, n);
+                assert_eq!(d.get("partition_table"), Some(&Value::Null), "{n}: {what}");
+                assert_eq!(d.at(&["content", "type"]), Some(&Value::from(kind)));
+            }
+            let w = warning_texts(&v);
+            assert!(!w.iter().any(|w| w.contains("GPT")), "{what}: {w:?}");
+        }
+    }
+    // Not of a copy of the one named (one device ID), nor of another btrfs,
+    // nor of what is left of one that both had, where the one named has
+    // another type since.
+    let mut another = btrfs(2);
+    another[0x10000 + 0x20] ^= 1;
+    let since = old_btrfs(over(&ext4(0x33, "data")[..34 * 512], 1));
+    for (img, named, kind) in [
+        (btrfs(2), btrfs(2), "btrfs"),
+        (btrfs(1), another, "btrfs"),
+        (btrfs(1), since, "ext4"),
+    ] {
+        let v = dump([&img, &named], "/dev/sdc", kind, "sdc");
+        let d = disk(&v, "sdc");
+        assert_eq!(d.get("partition_table"), Some(&Value::Null), "{kind}");
+        assert_eq!(d.at(&["content", "type"]), Some(&Value::from(kind)));
+        let d = disk(&v, "sdb");
+        assert!(d.at(&["partition_table", "type"]).is_some(), "{kind}");
+    }
+}
+
+/// Each half of an md 0.90 mirror shows the array's ext4 at its start.  Over
+/// GPTs older than both it is the member it is, whether the array runs or
+/// not, whatever automount waits for that ext4, or for the disk that had the
+/// name of one before: made as one each, they would be two of one UUID.
+#[test]
+fn an_arrays_filesystem_on_its_members() {
+    let fs = ext4(0x33, "data");
+    let half = old_md090(over(&fs[..34 * 512], 1));
+    let uuid = "33333333-3333-3333-3333-333333333333";
+    let auto = format!("UUID={uuid} /data ext4 x-systemd.automount 0 0\n");
+    let old = "/dev/sdb /data ext4 x-systemd.automount 0 0\n";
+    for (runs, fstab, mounts) in [
+        (false, "", ""),
+        (false, auto.as_str(), AUTOFS),
+        (true, auto.as_str(), AUTOFS),
+        (true, old, AUTOFS),
+    ] {
+        let what = format!("runs: {runs}, {fstab:?}");
+        let t = machine("wholeitself-mirror", fstab, mounts);
+        for (n, devno, slot) in [("sdb", "8:16", 0), ("sdc", "8:32", 1)] {
+            t.disk(n, devno, &half, 512);
+            if runs {
+                t.file(&format!("/sys/block/{n}/holders/md0"), "")
+                    .file(&format!("/sys/block/md0/slaves/{n}"), "")
+                    .file(
+                        &format!("/sys/block/md0/md/dev-{n}/slot"),
+                        format!("{slot}\n"),
+                    );
+            }
+        }
+        if runs {
+            t.disk("md0", "9:0", &fs, 512)
+                .file("/sys/block/md0/size", "16256\n")
+                .file("/sys/block/md0/md/level", "raid1\n")
+                .file("/sys/block/md0/md/raid_disks", "2\n")
+                .file("/sys/block/md0/md/metadata_version", "0.90\n")
+                .file("/sys/block/md0/md/array_state", "clean\n");
+        }
+        let v = run(&t, true, FakeRunner::default());
+        let w = warning_texts(&v);
+        for n in ["sdb", "sdc"] {
+            let d = disk(&v, n);
+            assert_eq!(d.get("partition_table"), Some(&Value::Null), "{what}");
+            assert_eq!(
+                d.at(&["content", "type"]),
+                Some(&Value::from("linux_raid_member")),
+                "{what}"
+            );
+            // Not running, it isn't in the dump, and nor is what is on it.
+            let mut w = w.iter().filter(|w| w.starts_with(&format!("{n}: ")));
+            let said =
+                "has linux_raid_member and not the table, nor the array, which isn't running";
+            assert_eq!(w.next().is_some_and(|w| w.contains(said)), !runs, "{what}");
+            assert_eq!(w.next(), None, "{what}");
+        }
+        let b = planned(&v);
+        assert_eq!(b.problems, [""; 0], "{what}");
+        // Made once, on the array.
+        let made = b.stage(Stage::Format).iter().map(|c| c.shell());
+        let made: Vec<_> = made.filter(|c| c.contains(uuid)).collect();
+        assert_eq!(made.len(), usize::from(runs), "{what}: {made:?}");
+        assert!(made.iter().all(|c| c.contains("/dev/md")), "{made:?}");
     }
 }
 
@@ -983,7 +1216,6 @@ fn a_fat_on_the_disk_itself() {
 #[test]
 fn a_fat_over_an_old_gpt() {
     let auto = |x: &str| format!("{x} /data vfat x-systemd.automount 0 0\n");
-    let autofs = "30 22 0:44 / /data rw,relatime shared:9 - autofs systemd-1 rw,fd=51,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=7166\n";
     let on_disk = "23 22 8:16 / /srv rw - vfat /dev/sdb rw\n";
     let on_part = "23 22 8:17 / /srv rw - vfat /dev/sdb1 rw\n";
     for (entry, parts, fstab, mounts, said) in [
@@ -994,12 +1226,14 @@ fn a_fat_over_an_old_gpt() {
         (true, 1, String::new(), on_disk, 0),
         (true, 1, String::new(), on_part, 0),
         (false, 1, String::new(), on_disk, 0),
-        (true, 1, auto("/dev/sdb"), autofs, 0),
-        (true, 1, auto("/dev/sdb1"), autofs, 0),
-        (true, 1, auto("UUID=5A3C-F017"), autofs, 0),
-        (false, 1, auto("LABEL=DATA"), autofs, 0),
+        (true, 1, auto("/dev/sdb"), AUTOFS, 0),
+        (true, 1, auto("/dev/sdb1"), AUTOFS, 0),
+        (true, 1, auto("UUID=5A3C-F017"), AUTOFS, 0),
+        (false, 1, auto("LABEL=DATA"), AUTOFS, 0),
+        (true, 1, auto("PARTUUID=5a3cf017-01"), AUTOFS, 0),
         // (Another's.)
-        (true, 1, auto("LABEL=OTHER"), autofs, 1),
+        (true, 1, auto("LABEL=OTHER"), AUTOFS, 1),
+        (true, 1, auto("PARTUUID=5a3cf017-02"), AUTOFS, 1),
     ] {
         let what = format!("{entry} {parts} {fstab} {mounts}");
         let img = over(&fat_disk(entry)[..34 * 512], parts);

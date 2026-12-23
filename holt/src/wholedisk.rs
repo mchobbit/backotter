@@ -27,7 +27,7 @@ use crate::blockdev::Kind;
 use crate::bootcode::BootKind;
 use crate::bytes::{ByteSource, is_zero, sub};
 use crate::json::{Obj, Value};
-use crate::mounts;
+use crate::mounts::{self, FstabEntry};
 use crate::parttable::{self, Table, Unshown};
 use crate::probe::{self, Content, misc};
 use crate::report::{self, Dev};
@@ -35,6 +35,10 @@ use crate::sys::Sys;
 
 /// In a dump's `tool.features`: the bko-holt that made it has this module.
 pub(crate) const FEATURE: &str = "whole_disk_content";
+
+/// The filesystems on more than one device, each with a superblock, of which
+/// a mount names one.
+const MULTI: [&str; 2] = ["btrfs", "bcachefs"];
 
 /// Whether the dump V is an older bko-holt's, so that one made now may have
 /// what is on a disk where V has a table alone.  Not one of another system
@@ -62,9 +66,9 @@ fn uses(sys: &Sys, devs: &[Dev], d: &Dev) -> Vec<Option<&'static str>> {
     if mounts::parse_swaps(&swaps).iter().any(|s| s.file == path) {
         out.push(Some("swap"));
     }
-    // Of a btrfs or bcachefs on more than one device, a mount names one, and
-    // not always by its /dev path.
-    for fs in ["btrfs", "bcachefs"] {
+    // Of one on more than one device, a mount names one, and not always by its
+    // /dev path.
+    for fs in MULTI {
         if !report::fs_members(sys, fs, std::slice::from_ref(&d.b.name)).is_empty() {
             out.push(mounted_as(fs));
         }
@@ -97,61 +101,107 @@ fn mounted_as(fstype: &str) -> Option<&'static str> {
     }
 }
 
-/// The uses of the disk D, whose signatures are FOUND, that fstab's
-/// automounts still waiting at their mount point have (autofs alone is
-/// mounted there), as `uses` gives them: the dump mounts each one after
-/// `settle` (report.rs, `trigger_automounts`), and backs it up as in use.
-/// One whose line names D by a path, or one of FOUND by its UUID or label.
-fn waiting(sys: &Sys, d: &Dev, found: &[Content]) -> Vec<Option<&'static str>> {
+/// What uses the disk D of DEVS, whose signatures are FOUND, as a whole: what
+/// the kernel has on it, or else the automounts that wait for it.  (Of a disk
+/// that is held, FOUND may have what is inside: the filesystem of an md array,
+/// at a member's start.)
+fn used(sys: &Sys, devs: &[Dev], d: &Dev, found: &[Content]) -> Vec<Option<&'static str>> {
+    let now = uses(sys, devs, d);
+    if now.is_empty() {
+        waiting(sys, devs, d, found)
+    } else {
+        now
+    }
+}
+
+/// The uses of the disk D of DEVS, whose signatures are FOUND, that fstab's
+/// automounts still waiting at their mount point have, as `uses` gives them:
+/// the dump mounts each one after `settle` (report.rs, `trigger_automounts`),
+/// and backs it up as in use.  D's are those whose line names it, as that
+/// resolves it, or another device of a filesystem on D too (`shared`); or,
+/// where that finds no device, one of FOUND, which DEVS lacks of a disk with
+/// a GPT.
+fn waiting(sys: &Sys, devs: &[Dev], d: &Dev, found: &[Content]) -> Vec<Option<&'static str>> {
     let fstab = sys.read("/etc/fstab").unwrap_or_default();
     let mountinfo = sys.read("/proc/self/mountinfo").unwrap_or_default();
     let mi = mounts::parse_mountinfo(&mountinfo);
-    let autofs = |at: &str| {
-        mi.iter().any(|m| m.target == at && m.fstype == "autofs")
-            && !mi.iter().any(|m| m.target == at && m.fstype != "autofs")
-    };
     let mut out = Vec::new();
     for e in mounts::parse_fstab(&fstab) {
-        let at = if e.file.len() > 1 {
-            e.file.trim_end_matches('/')
-        } else {
-            e.file.as_str()
-        };
-        if !e.options.split(',').any(|o| o == "x-systemd.automount") || !autofs(at) {
+        if e.waiting_at(&mi).is_none() {
             continue;
         }
-        let tagged = by_tag(found, &e.spec);
-        if tagged.is_some() || by_path(sys, d, &e.spec) {
-            out.push(mounted_as(&e.vfstype).or_else(|| tagged.and_then(|c| mounted_as(&c.kind))));
+        match report::resolve_early(sys, devs, &mi, &e.spec) {
+            Some(n) if n != d.b.name => out.extend(shared(sys, devs, &n, found, &e).map(Some)),
+            None if by_tag(found, &e.spec).is_none() => {}
+            _ => out.push(mounts_of(found, &e)),
         }
     }
     out
 }
 
-/// Whether the fstab spec SPEC is a path of the disk D.
-fn by_path(sys: &Sys, d: &Dev, spec: &str) -> bool {
-    if !spec.starts_with("/dev/") {
-        return false;
-    }
-    let canon = std::fs::canonicalize(sys.p(spec)).ok();
-    let to = canon.as_ref().and_then(|p| p.file_name());
-    spec == d.b.dev_path()
-        || to.is_some_and(|n| *n == *d.b.name)
-        || d.b.udev.links.iter().any(|l| l == spec)
+/// The type of what the automount line E mounts of the device it names, whose
+/// signatures are FOUND, as `mounted_as` gives it.  Of type `auto`, that of
+/// the one it names by a tag, or of the only one there: mount can't tell,
+/// either, which of several it is.
+fn mounts_of(found: &[Content], e: &FstabEntry) -> Option<&'static str> {
+    let only = match found {
+        [c] if e.vfstype == "auto" => Some(c),
+        _ => None,
+    };
+    let named = by_tag(found, &e.spec).or(only);
+    mounted_as(&e.vfstype).or(named.and_then(|c| mounted_as(&c.kind)))
 }
 
-/// The one of FOUND that the fstab spec SPEC names by its UUID or label.
+/// The type of the btrfs or bcachefs that the automount line E mounts of the
+/// device N of DEVS, where one of FOUND, a disk's signatures, is another
+/// device of it: of its UUID, and no copy of N's own part.
+fn shared(
+    sys: &Sys,
+    devs: &[Dev],
+    n: &str,
+    found: &[Content],
+    e: &FstabEntry,
+) -> Option<&'static str> {
+    if !found.iter().any(|c| MULTI.contains(&c.kind.as_str())) {
+        return None;
+    }
+    let dev = devs.iter().find(|x| x.b.name == n)?;
+    let there = signatures(&sys.open_dev(&dev.b.dev_path())?);
+    let kind = mounts_of(&there, e)?;
+    let on = there.iter().find(|t| t.kind == kind)?;
+    // (Other types have no member ID: equal, as a copy's are.)
+    let other = |c: &Content| {
+        c.kind == kind && c.uuid == on.uuid && report::member_id(c) != report::member_id(on)
+    };
+    found.iter().any(other).then_some(kind)
+}
+
+/// The one of FOUND that the fstab spec SPEC names by its UUID or label, or by
+/// udev's link of that.  Of an md member no other than itself: udev looks no
+/// further, and the array's filesystem is there too.
 fn by_tag<'a>(found: &'a [Content], spec: &str) -> Option<&'a Content> {
-    let (key, val) = spec.split_once('=')?;
-    let has = |v: &str| {
-        found.iter().find(|c| match key {
+    let own = if member(found) { 1 } else { found.len() };
+    let has = |key: &str, v: &str| {
+        found.iter().take(own).find(|c| match key {
             "UUID" => c.uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(v)),
             "LABEL" => c.label.as_deref() == Some(v),
             _ => false,
         })
     };
+    if let Some((key, name)) = report::link_tag(spec) {
+        return has(key, &name);
+    }
+    let (key, val) = spec.split_once('=')?;
     let (blkid, systemd) = report::tag_value(val);
-    blkid.and_then(has).or_else(|| has(systemd))
+    blkid
+        .and_then(|v| has(key, v))
+        .or_else(|| has(key, systemd))
+}
+
+/// Whether FOUND, a disk's signatures, has an md member's, which is the first
+/// one looked for (`probe_all`).
+fn member(found: &[Content]) -> bool {
+    found.first().is_some_and(|c| c.kind == "linux_raid_member")
 }
 
 /// The signatures on SRC, a disk or array as a whole, less what a GPT left
@@ -218,12 +268,11 @@ fn newer_than_gpt(src: &dyn ByteSource, ss: u64, found: &[Content]) -> Option<us
 
 /// What the disk D of DEVS, whose first bytes and end SRC reads, holds
 /// itself, if the table it has counts for nothing; and whether nothing uses
-/// it (`uses`, `waiting`).
+/// it (`used`).
 fn content(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Option<(Vec<Content>, bool)> {
     let table = d.table.as_ref()?;
     let mut found = signatures(src);
-    let mut used = uses(sys, devs, d);
-    used.extend(waiting(sys, d, &found));
+    let used = used(sys, devs, d, &found);
     let dead = match table {
         Table::Gpt { gpt, .. } if gpt.primary_ok => {
             if !gpt.parts.is_empty() || used.is_empty() {
@@ -259,10 +308,13 @@ fn content(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Option<(Ve
         found.insert(0, c);
     } else if matches!(table, Table::Gpt { gpt, .. } if !gpt.parts.is_empty()) {
         // In no use, over partitions that the GPT's copy at the disk's end
-        // lists: only what is newer than the GPT can be all there is.
+        // lists: only what is newer than the GPT can be all there is.  On an
+        // md member that may be the array's filesystem: it stays a member.
         let first = newer_than_gpt(src, d.ss(), &found)?;
-        let c = found.remove(first);
-        found.insert(0, c);
+        if !member(&found) {
+            let c = found.remove(first);
+            found.insert(0, c);
+        }
     }
     (!found.is_empty()).then_some((found, used.is_empty()))
 }
@@ -276,7 +328,7 @@ fn beside(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Vec<String>
         Some(Table::Gpt { gpt, .. }) if !gpt.parts.is_empty() => signatures(src),
         _ => return Vec::new(),
     };
-    if !uses(sys, devs, d).is_empty() || !waiting(sys, d, &found).is_empty() {
+    if !used(sys, devs, d, &found).is_empty() {
         return Vec::new();
     }
     found.into_iter().map(|c| c.kind).collect()
@@ -356,8 +408,13 @@ fn warn_listed(sys: &Sys, d: &Dev, src: &dyn ByteSource, kinds: &[&str]) {
     if listed == 0 {
         return;
     }
+    let array = if kinds.first() == Some(&"linux_raid_member") {
+        ", nor the array, which isn't running (if that is what is wanted, start it and dump again)"
+    } else {
+        ""
+    };
     sys.warn(format!(
-        "{}: {} is on the disk itself, in use by nothing here, and what is left of an older GPT lists {listed} partition{}, which the kernel doesn't show: this dump has {} and not the table; if the partitions are what is wanted, repair the table (the backup copy is at the disk's end) and dump again",
+        "{}: {} is on the disk itself, in use by nothing here, and what is left of an older GPT lists {listed} partition{}, which the kernel doesn't show: this dump has {} and not the table{array}; if the partitions are what is wanted, repair the table (the backup copy is at the disk's end) and dump again",
         d.b.name,
         kinds.join(" and "),
         if listed == 1 { "" } else { "s" },
@@ -408,9 +465,7 @@ pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
             warn_listed(sys, d, &src, &kinds);
         }
         // A FAT is in use by its partition from sector 0 too.
-        let idle = |x: &Dev| {
-            uses(sys, devs, x).is_empty() && waiting(sys, x, &probe::probe_all(&src)).is_empty()
-        };
+        let idle = |x: &Dev| used(sys, devs, x, &signatures(&src)).is_empty();
         if fat && idle(d) && kids.iter().all(|k| idle(k)) {
             warn_listed(sys, d, &src, &["vfat"]);
         }

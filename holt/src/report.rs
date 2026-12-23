@@ -83,23 +83,28 @@ impl Dev {
         }
         self.b.udev.get("ID_FS_USAGE").map(str::to_string)
     }
-    /// Which member of a multi-device filesystem D is: btrfs's device
-    /// UUID, bcachefs's device index, a ZFS vdev's GUID, an md member's
-    /// UUID (0.90: its number); udev's `ID_FS_UUID_SUB` unread.
+    /// Which member of a multi-device filesystem D is (`member_id`); udev's
+    /// `ID_FS_UUID_SUB` unread.
     fn member_id(&self) -> Option<String> {
         if !self.read_ok {
             return self.b.udev.get("ID_FS_UUID_SUB").map(str::to_string);
         }
-        let c = self.contents.first()?;
-        let get = |k: &str| c.details.0.iter().find(|(x, _)| x == k).map(|(_, v)| v);
-        let v = match c.kind.as_str() {
-            "btrfs" => get("device").and_then(|d| d.get("uuid")),
-            "bcachefs" => get("dev_idx"),
-            "zfs_member" => get("vdev_guid"),
-            _ => get("device_uuid").or_else(|| get("device_number")),
-        }?;
-        (!matches!(v, Value::Null)).then(|| v.compact())
+        member_id(self.contents.first()?)
     }
+}
+
+/// Which member of a multi-device filesystem C is: btrfs's device UUID,
+/// bcachefs's device index, a ZFS vdev's GUID, an md member's UUID (0.90:
+/// its number).
+pub(crate) fn member_id(c: &Content) -> Option<String> {
+    let get = |k: &str| c.details.0.iter().find(|(x, _)| x == k).map(|(_, v)| v);
+    let v = match c.kind.as_str() {
+        "btrfs" => get("device").and_then(|d| d.get("uuid")),
+        "bcachefs" => get("dev_idx"),
+        "zfs_member" => get("vdev_guid"),
+        _ => get("device_uuid").or_else(|| get("device_number")),
+    }?;
+    (!matches!(v, Value::Null)).then(|| v.compact())
 }
 
 /// udev's \xNN escapes (`ID_FS_LABEL_ENC`, `ID_PART_ENTRY_NAME`).
@@ -461,20 +466,8 @@ impl Ctx<'_> {
         spec: &str,
         at: Option<&str>,
     ) -> (Option<String>, Option<Ambiguous>) {
-        let path = spec.trim_matches('"');
-        if path.starts_with("/dev/") {
-            let by_link = [
-                ("by-label/", "LABEL"),
-                ("by-partlabel/", "PARTLABEL"),
-                ("by-uuid/", "UUID"),
-                ("by-partuuid/", "PARTUUID"),
-            ]
-            .iter()
-            .find_map(|(dir, key)| {
-                let name = path.strip_prefix("/dev/disk/")?.strip_prefix(dir)?;
-                (!name.is_empty() && !name.contains('/')).then(|| (*key, udev_decode(name)))
-            });
-            if let Some((key, name)) = by_link {
+        if spec.trim_matches('"').starts_with("/dev/") {
+            if let Some((key, name)) = link_tag(spec) {
                 if let Some((d, Some(why))) = self.tag(sys, key, &name, at) {
                     return (Some(d.b.name.clone()), Some(why));
                 }
@@ -795,6 +788,43 @@ impl Ctx<'_> {
             })
             .collect()
     }
+}
+
+/// Where udev has its links of a tag, in /dev/disk, and the tag's key.
+const TAG_LINKS: [(&str, &str); 4] = [
+    ("by-label", "LABEL"),
+    ("by-partlabel", "PARTLABEL"),
+    ("by-uuid", "UUID"),
+    ("by-partuuid", "PARTUUID"),
+];
+
+/// The tag (its key and value) that the fstab spec SPEC, a path, is udev's
+/// link of: /dev/disk/by-label/X.
+pub(crate) fn link_tag(spec: &str) -> Option<(&'static str, String)> {
+    let link = spec.trim_matches('"').strip_prefix("/dev/disk/")?;
+    let (dir, name) = link.split_once('/')?;
+    let (_, key) = TAG_LINKS.iter().find(|(d, _)| *d == dir)?;
+    (!name.is_empty() && !name.contains('/')).then(|| (*key, udev_decode(name)))
+}
+
+/// The kernel name of the device that the fstab spec SPEC names, for
+/// `wholedisk::settle`, in whose time a disk with a GPT has no `contents`
+/// yet: the one udev's link of a tag is on this root's /dev, which systemd
+/// mounts, else `Ctx::resolve`'s of DEVS.
+pub(crate) fn resolve_early(
+    sys: &Sys,
+    devs: &[Dev],
+    mounts: &[Mount],
+    spec: &str,
+) -> Option<String> {
+    let linked = || {
+        let (key, val) = spec.split_once('=')?;
+        let (dir, _) = TAG_LINKS.iter().find(|(_, k)| *k == key)?;
+        let link = format!("/dev/disk/{dir}/{}", udev_encode(tag_value(val).1));
+        let node = std::fs::canonicalize(sys.p(&link)).ok()?;
+        Some(node.file_name()?.to_string_lossy().into_owned())
+    };
+    linked().or_else(|| Ctx { devs, mounts }.resolve(sys, spec))
 }
 
 /// The value of an fstab/crypttab tag (what follows `LABEL=`, `UUID=`,
@@ -2248,10 +2278,6 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
             .map(|t| mounts::parse_mountinfo(&t))
             .unwrap_or_default()
     };
-    let only_autofs = |mi: &[Mount], at: &str| {
-        mi.iter().any(|m| m.target == at && m.fstype == "autofs")
-            && !mi.iter().any(|m| m.target == at && m.fstype != "autofs")
-    };
     let first = read();
     let probe = Ctx {
         devs,
@@ -2266,7 +2292,7 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
         crate::sysupdate::checks::AUTOMOUNT_POINTS
             .into_iter()
             .chain(crate::steamos::AUTOMOUNTS)
-            .filter(|at| only_autofs(&first, at))
+            .filter(|at| mounts::only_autofs(&first, at))
             .map(str::to_string)
             .collect()
     } else {
@@ -2279,16 +2305,8 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
         .unwrap_or_default();
     let local: Vec<(String, String, String)> = fstab
         .iter()
-        .filter(|e| e.options.split(',').any(|o| o == "x-systemd.automount"))
         .filter_map(|e| {
-            let at = if e.file.len() > 1 {
-                e.file.trim_end_matches('/')
-            } else {
-                e.file.as_str()
-            };
-            if !at.starts_with('/') || !only_autofs(&first, at) {
-                return None;
-            }
+            let at = e.waiting_at(&first)?;
             let name = probe.resolve(sys, &e.spec)?;
             let d = devs.iter().find(|d| d.b.name == name)?;
             unmounted(d).then(|| (at.to_string(), e.spec.clone(), name))
@@ -2306,7 +2324,10 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
         let _ = sys.list(at);
     }
     let again = read();
-    for at in waiting.iter().filter(|at| only_autofs(&again, at)) {
+    for at in waiting
+        .iter()
+        .filter(|at| mounts::only_autofs(&again, at))
+    {
         match local.iter().find(|(x, ..)| x == at) {
             Some((_, spec, dev)) => sys.warn(format!(
                 "{at} is an automount of {spec} ({dev}) that listing it didn't mount: this dump has none of its files, and a restore would make it anew, empty; mount it (ls {at}/) and dump again"

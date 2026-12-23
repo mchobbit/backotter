@@ -324,7 +324,7 @@ class Scenarios(WorldCase):
             + self.base[:7]
             + "".join(f"\nnot runnable: gate:loop:linux@{h}, gate:loop:sparse@{h} ({h} is not in --hosts)"
                       for h in off[:3])
-            + "\nsweep: SweepTest2 never ran, due now")
+            + f"\n{p.header['fresh']}\nsweep: SweepTest2 never ran, due now")
         self.w.edit("testvm/test2/gate/loop.sh", "# changed\n")
         p = self.w.plan("GateTest2 plan", self.r_gate)
         self.assertEqual({c.cell for c in p.due()},

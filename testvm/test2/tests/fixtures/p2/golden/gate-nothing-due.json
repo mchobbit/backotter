@@ -579,6 +579,7 @@
    "chopin": "2026-11-08T05:00:00Z",
    "cinqcent": "2026-11-08T05:00:00Z"
   },
+  "fresh": "fresh: 8 of 21 layers have no PASS by a run of their own in 14 days (8 never had one); the oldest is gate:bin:abi's, 1 days ago",
   "ledger_rows": 13,
   "pulled": {
    "chopin": null,
@@ -628,6 +629,7 @@
   "plan": true,
   "prefixes": [],
   "release": false,
+  "rest": false,
   "round": null,
   "stale": false,
   "sweep": false,

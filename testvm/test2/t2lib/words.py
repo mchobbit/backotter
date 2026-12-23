@@ -8,7 +8,7 @@
     GuestTest2 [GUEST...] [stale] [plan]             GuestTest2All [plan]
     GuestTest2 update [GUEST...] [plan]              the real update round
     ImgTest2 [PLAT...] [release] [stale] [plan]      ImgTest2All [release] [plan]
-    BkoTest2 [ROUND] [stale] [plan]                  SweepTest2 [ROUND] [plan]
+    BkoTest2 [ROUND] [stale] [plan]                  SweepTest2 [ROUND | rest] [plan]
 
 parse() only reads the tokens and checks the names against `known`; which cells
 a word selects is plan.py's business (the contract keeps family scope there).
@@ -53,6 +53,7 @@ class Word:
     update    GuestTest2 update: the real update round
     release   ImgTest2 release: the panel is required
     sweep     SweepTest2, and the children it makes (rule fresh:Sweep, the sweep's budget)
+    rest      SweepTest2 rest: only the cells the last sweep has no result for (run.open_sweep)
     """
 
     def __init__(self, family, text):
@@ -61,7 +62,7 @@ class Word:
         self.round = None
         self.names, self.letters, self.prefixes, self.variants = [], [], [], []
         self.stale = self.plan = False
-        self.update = self.release = self.sweep = False
+        self.update = self.release = self.sweep = self.rest = False
         self.notes = []
 
     @property
@@ -86,7 +87,7 @@ class Word:
         return dict(family=self.family, word=self.word, text=self.text, form=self.form, all=self.all,
                     round=self.round, names=list(self.names), letters=list(self.letters),
                     prefixes=list(self.prefixes), variants=list(self.variants), stale=self.stale,
-                    plan=self.plan, update=self.update, release=self.release, sweep=self.sweep,
+                    plan=self.plan, update=self.update, release=self.release, sweep=self.sweep, rest=self.rest,
                     notes=list(self.notes))
 
     def __repr__(self):
@@ -294,6 +295,8 @@ def _composite(w, args, known):
             if w.family == "sweep":
                 raise Refused("SweepTest2 runs everything fresh: 'stale' adds nothing to it")
             w.stale = True
+        elif tok.lower() == "rest" and w.family == "sweep":
+            w.rest = True
         elif tok.lower() == "all":
             raise Refused(f"{me} has no All form: SweepTest2 runs every All form" if w.family == "bko"
                           else "SweepTest2 is every All form already")
@@ -301,6 +304,8 @@ def _composite(w, args, known):
             raise Refused(f"{me} takes no names ({tok}): {go}" + ("" if w.family == "sweep" else ", SweepTest2 for all of them"))
         else:
             _round(w, tok, f"{me} argument")
+    if w.rest and w.round:
+        raise Refused(f"SweepTest2 rest goes on with the last sweep, at that sweep's round: no ROUND ({w.round})")
 
 
 def _gate(w, args, known):

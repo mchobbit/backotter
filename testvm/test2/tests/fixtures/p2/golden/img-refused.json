@@ -429,6 +429,7 @@
    "chopin": "2026-11-08T05:00:00Z",
    "cinqcent": "2026-11-08T05:00:00Z"
   },
+  "fresh": "fresh: 7 of 7 images have no PASS by a run of their own in 14 days (7 never had one)",
   "ledger_rows": 0,
   "pulled": {
    "chopin": null,
@@ -472,6 +473,7 @@
   "plan": true,
   "prefixes": [],
   "release": false,
+  "rest": false,
   "round": null,
   "stale": false,
   "sweep": false,

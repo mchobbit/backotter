@@ -4522,6 +4522,7 @@
    "chopin": "2026-11-08T05:00:00Z",
    "cinqcent": "2026-11-08T05:00:00Z"
   },
+  "fresh": "fresh: 0 of 141 cells have no PASS by a run of their own in 14 days; the oldest is holt:aerynos's, 1 days ago",
   "ledger_rows": 155,
   "pulled": {
    "chopin": null,
@@ -4569,6 +4570,7 @@
   "plan": true,
   "prefixes": [],
   "release": false,
+  "rest": false,
   "round": null,
   "stale": false,
   "sweep": false,

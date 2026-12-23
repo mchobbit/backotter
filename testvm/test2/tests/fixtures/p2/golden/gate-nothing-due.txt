@@ -2,4 +2,5 @@ GateTest2: nothing due (13 current, 8 not-runnable); round rel4, base BASE
 not runnable: gate:loop:linux@copland, gate:loop:sparse@copland (copland is not in --hosts)
 not runnable: gate:loop:linux@cage, gate:loop:sparse@cage (cage is not in --hosts)
 not runnable: gate:loop:linux@czerny, gate:loop:sparse@czerny (czerny is not in --hosts)
+fresh: 8 of 21 layers have no PASS by a run of their own in 14 days (8 never had one); the oldest is gate:bin:abi's, 1 days ago
 sweep: SweepTest2 never ran, due now

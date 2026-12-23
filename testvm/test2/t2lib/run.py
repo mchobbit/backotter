@@ -37,7 +37,7 @@ import time
 from . import HARD, harness_stop, harness_stop_line
 from . import copies, hostrun, host_root as default_host_root, keys, ledger, mac_root as default_mac_root, notify
 from . import hosts as hosts_table
-from . import utc_now
+from . import parse_utc, utc_now
 from . import plan as planmod
 from . import report
 
@@ -2173,6 +2173,8 @@ def lifecycle(word, ctx, mac_root=None, host_root=None, out=print, pull=None, sh
             for pc in nr:
                 if getattr(pc, "refused", False):
                     out(f"refused: {pc.cell}: " + "; ".join(pc.reasons))
+            if plan.header.get("fresh"):
+                out(plan.header["fresh"])
             if shared is None:
                 out(report.sweep_line(ctx.classes.get("policy"), last_sweep(mac_root), ctx.now))
             return plan_exit(plan, EXIT_OK)
@@ -2386,13 +2388,14 @@ def _is_default_root(mac_root=None):
 
 def last_sweep(mac_root=None):
     """The newest complete SweepTest2's sweep.json, with "first_t" (the first complete one's t),
-    or None.  An incomplete sweep doesn't count."""
+    or None.  An incomplete sweep doesn't count: one later than that is under "tried", its
+    sweep.json (alone, with no "t", when none ever was complete)."""
     d = runs_dir(mac_root)
     try:
         names = sorted(n for n in os.listdir(d) if n.startswith("t2w-"))
     except OSError:
         return None
-    done = []
+    done, tried = [], None
     real = _is_default_root(mac_root)
     for n in names:
         doc = read_json(os.path.join(d, n, "sweep.json"))
@@ -2403,10 +2406,33 @@ def last_sweep(mac_root=None):
             if isinstance(hs, list) and set(planmod.DEFAULT_HOSTS) - set(hs):   # a --hosts subset is no sweep
                 continue
             done.append(doc)
+            tried = None
+        elif isinstance(doc, dict) and doc.get("complete") is False and doc.get("t") and not (real and doc.get("universe")):
+            tried = doc
     if not done:
-        return None
+        return {"tried": tried} if tried else None
     done.sort(key=lambda x: str(x.get("t")))
-    return dict(done[-1], first_t=done[0].get("t"))
+    return dict(done[-1], first_t=done[0].get("t"), **({"tried": tried} if tried else {}))
+
+
+def open_sweep(mac_root=None, policy=None, now=None):
+    """The sweep SweepTest2 rest goes on with: {"run", "t" (when its first part ended), "parts" (the
+    stamps that have its results), "round"}.  Refused unless the newest sweep ended incomplete
+    and its first part did at most policy.sweep.days ago: by then its results are as old as
+    another sweep's would be due, and a new one starts."""
+    last = last_sweep(mac_root) or {}
+    doc = last.get("tried")
+    if not doc:
+        raise Refused("SweepTest2 rest: " + (f"the last sweep ({last.get('run')}) is complete" if last.get("t") else
+                                             "no SweepTest2 has run") + ": there is no rest of one to run")
+    days = float(((policy or {}).get("sweep") or {}).get("days", 7))
+    t = parse_utc(doc["t"])
+    if t is None or (now or time.time()) - t > days * 86400:
+        raise Refused(f"SweepTest2 rest: the last sweep ({doc.get('run')}) is from {str(doc['t'])[:10]}, and one stays open for "
+                      f"{days:g} days (policy.sweep.days): its results are stale. Run SweepTest2")
+    conductor = read_json(os.path.join(run_dir(doc["run"], mac_root), "bko.json"), {}) or {}
+    return {"run": doc["run"], "t": doc["t"], "parts": list(doc.get("parts") or []) + [doc["stamp"]],
+            "round": (conductor.get("word") or {}).get("round")}
 
 
 def adopt_inputs(saved, fresh):

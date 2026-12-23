@@ -147,7 +147,7 @@ class Golden(unittest.TestCase):
         # has no facts for (world.HOSTS is two of the six since 2026-11-19), as a default
         # host left out of --hosts always gets, three at most (render_plan's cap).
         off = [h for h in t2lib.DEFAULT_HOSTS if h not in world.HOSTS]
-        self.assertEqual(p.render().count("\n"), 2 + min(len(off), 3))
+        self.assertEqual(p.render().count("\n"), 3 + min(len(off), 3))     # (its own line, fresh and sweep)
 
 
 class Report(unittest.TestCase):

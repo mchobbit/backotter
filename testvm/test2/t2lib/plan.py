@@ -736,6 +736,7 @@ class Planner:
                     cells += [f"gate:{n}@{h}" for h in gate_hosts(self.ctx.hosts)]
                 else:
                     cells.append(f"gate:{n}")
+        self.whole = cells      # (before a cut)
         if u:
             want = set(u)
             unknown = sorted(want - set(cells))
@@ -3159,6 +3160,11 @@ class Planner:
             "unreachable": [h for h in ctx.hosts if h not in ctx.facts],
             "sweep": report.sweep_line(self.policy, ctx.options.get("last_sweep"), ctx.now),
         }
+        cells = [c.cell for c in self.plan.cells]
+        others = sorted(set(self.whole) - set(cells))
+        if others:      # (the family's cells this word left out: the run's report counts them too)
+            self.plan.header["others"] = others
+        self.plan.header["fresh"] = report.fresh_line(self.fam, cells + others, ctx.ledger, self.policy, ctx.now)
         if self.fam == "img" and self.plan.due():
             est = self.estimator()
             cells = [f"holt:{g}+img" for c in self.plan.due() for g in self.img_panel().get(c.cell[4:], {}).get("guests", ())]

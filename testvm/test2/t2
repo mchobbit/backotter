@@ -9,7 +9,7 @@
         GuestTest2 [GUEST...] [stale] [plan]              GuestTest2All [plan]
         GuestTest2 update [GUEST...] [plan]               the real update round
         ImgTest2 [PLAT...] [release] [stale] [plan]       ImgTest2All [release] [plan]
-        BkoTest2 [ROUND] [stale] [plan]                   SweepTest2 [ROUND] [plan]
+        BkoTest2 [ROUND] [stale] [plan]                   SweepTest2 [ROUND | rest] [plan]
         (--universe is test-only: it cuts the word's cells down to those named)
         --harness-stop N (or T2_HARNESS_STOP=N): N harness-class results stop the run, in place
         of classes.json's policy.stop.harness_results, for every family and composite child; it

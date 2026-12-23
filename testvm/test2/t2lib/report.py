@@ -5,7 +5,10 @@ render_report(rr, plan, ledger, policy, now)
                            the report: a line per cell, stops, the rows written, a note for each
                            row whose RAM peak is over its reservation, budget warnings, the sweep
                            line, and last the wear line per host and disk (no serials)
-sweep_line(policy, last, now)   how long since the last complete SweepTest2, on every report
+sweep_line(policy, last, now)   how long since the last complete SweepTest2, and what a later one
+                                that didn't finish lacks, on every report
+fresh_line(fam, cells, rows, policy, now)   how many of a family's cells last passed by a run of
+                                their own over 14 days ago, on every plan and report
 verdict_flips(rows, run_ids)    what changed at an unchanged key, against other runs
 flip_notes(), recurring(rows, run_ids)      every family's report: the verdicts that changed at an
                                 unchanged key, and the failures that came back on a guest within 30 days
@@ -145,8 +148,7 @@ def render_plan(plan):
         for n in plan.notes:
             if n.startswith(PLAN_NOTES) or "unreachable" in n:
                 lines.append("note: " + n)
-        if plan.header.get("sweep"):
-            lines.append(plan.header["sweep"])
+        lines += [plan.header[k] for k in ("fresh", "sweep") if plan.header.get(k)]
         return "\n".join(lines) + "\n"
     out = [plan_header(plan)]
     noun = NOUN.get(plan.family, "cells")
@@ -195,8 +197,7 @@ def render_plan(plan):
         out.append("unmapped: name them in a spec or in policy.unmapped_ignore: " + ", ".join(plan.unmapped[:20]))
     for n in plan.notes:
         out.append("note: " + n)
-    if plan.header.get("sweep"):
-        out.append(plan.header["sweep"])
+    out += [plan.header[k] for k in ("fresh", "sweep") if plan.header.get(k)]
     if plan.word.plan:
         out.append("plan only: nothing started, nothing written")
     return "\n".join(out) + "\n"
@@ -214,15 +215,51 @@ def sweep_line(policy, last, now):
     then_days.  A hand-run family All doesn't count."""
     sw = (policy or {}).get("sweep") or {}
     t = _when((last or {}).get("t"))
+    tried = (last or {}).get("tried")
+    since = ""
+    if tried:
+        at, days = _when(tried.get("t")) or 0, sw.get("days", 7)
+        since = f"; last tried {str(tried.get('ended') or tried.get('t'))[:10]}, incomplete: {sweep_lacks(tried)}"
+        if now - at <= days * 86400:
+            since += f" (`t2 SweepTest2 rest` runs what it lacks, until {time.strftime('%Y-%m-%d', time.gmtime(at + days * 86400))})"
     if not t:
-        return "sweep: SweepTest2 never ran, due now"
+        return f"sweep: SweepTest2 never {'finished' if tried else 'ran'}, due now" + since
     first = _when(last.get("first_t")) or t
     days = sw.get("days", 7)
     if now > first + float(sw.get("shadow_days", 14)) * 86400:
         days = sw.get("then_days", days)
     ago = int((now - t) // 86400)
     return (f"sweep: SweepTest2 last ran {time.strftime('%Y-%m-%d', time.gmtime(t))} ({ago} days ago), "
-            f"due in {max(days - ago, 0)} days")
+            f"due in {max(days - ago, 0)} days") + since
+
+
+def sweep_lacks(doc):
+    """What the sweep of an incomplete sweep.json lacks: its cells without a result first."""
+    miss = sorted((str(m) for m in doc.get("missing") or ()), key=lambda m: "with no decisive row" not in m)
+    return cut("; ".join(miss) or "?", 240)
+
+
+def fresh_line(fam, cells, rows, policy, now):
+    """How many of CELLS (a family's, all of them) have no PASS by a run of their own in the last
+    policy.sweep.then_days, and the oldest of the others: a sweep would run them all.  Whatever the
+    rule of that run; a class or carried PASS ran nothing here."""
+    days = ((policy or {}).get("sweep") or {}).get("then_days", 14)
+    newest = dict.fromkeys(cells, "")
+    for r in rows or ():
+        if r.get("cell") in newest and r.get("kind") == "run" and r.get("verdict") == "PASS" \
+                and r.get("valid") is True and r.get("committed") is True and (r.get("t") or "") > newest[r["cell"]]:
+            newest[r["cell"]] = r["t"]
+    ran = {c: max(int((now - (parse_utc(t) or now)) // 86400), 0) for c, t in newest.items() if t}   # (a run's NOW is its start)
+    stale = sum(1 for d in ran.values() if d >= days)
+    never = len(newest) - len(ran)
+    noun = NOUN.get(fam, "cells")
+    line = f"fresh: {stale + never} of {len(newest)} {noun} have no PASS by a run of their own in {days} days"
+    if never:
+        line += f" ({never} never had one)"
+    if ran:
+        old = max(sorted(ran), key=ran.get)
+        line += f"; the oldest is {old}'s, {ran[old]} days ago"
+    return line
 
 
 def wear_lines(wear):
@@ -485,6 +522,8 @@ def render_report(rr, plan, ledger=(), policy=None, now=None):
     update = bool(plan and getattr(plan.word, "update", False))     # an update round's
     out += budget_lines(rr, policy, sweep, ledger, now, update=update)
     if fam:
+        if h.get("fresh"):      # (the plan's line, with the run's rows)
+            out.append(fresh_line(fam, [c.cell for c in plan.cells] + list(h.get("others") or ()), ledger, policy, now))
         out.append(sweep_line(policy, rr.get("last_sweep"), now))
     out += wear_lines(rr.get("wear"))
     return "\n".join(out) + "\n"

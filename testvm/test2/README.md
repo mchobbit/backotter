@@ -31,6 +31,7 @@ Check `t2 batch status` before starting heavy work: a running batch holds whole 
 | `ImgTest2All [release]` | every current image, its panel included | runs them all anyway |
 | `BkoTest2 [ROUND] [stale]` | every family's due cells in one queue; names and All are refused | one line per family (GuestTest2's 7-day `--try`s aside) |
 | `SweepTest2 [ROUND]` | every All form but ImgTest2's, fresh; names, `stale` and All are refused | runs them all anyway |
+| `SweepTest2 rest` | what an unfinished last sweep lacks ("A sweep that didn't finish"); a ROUND is refused | a finished one, or one begun over 7 days ago: refused |
 
 A guest registered before its first run is in a family's All only where its
 cells don't need a run's output: `aeon` (docs/design/aeon.md, A3) is a SticTest2
@@ -570,9 +571,28 @@ report's budget line still give the true total, the line adding how much of it w
 
 The report has a line per cell (ran or skipped, verdict, rule, why, gm, GB, host,
 row), the stops, the rows written, budget warnings (2 GB per host for this run's jobs
-by their wear tags; 50 GB per host for the day's Test2 rows plus this run's), the sweep
-line, and last the wear line per host and disk (diskstats window, our jobs by wear tag, today by SMART;
+by their wear tags; 50 GB per host for the day's Test2 rows plus this run's), the fresh and
+sweep lines, and last the wear line per host and disk (diskstats window, our jobs by wear tag, today by SMART;
 never a serial).
+
+### A sweep that didn't finish
+
+Every plan and report ends with two lines on what the keys can't say.  `fresh:` counts the
+family's cells with no PASS by a run of their own in the last 14 days (`policy.sweep.then_days`),
+whatever that run's rule: a valid, committed `run` row, not a carried or class one, for those ran
+nothing.  It names the cell whose last such PASS is the oldest.  `sweep:` says when SweepTest2
+last finished, and of a later one that didn't when that was and which cells it left without a
+result.
+
+`t2 SweepTest2 rest` finishes that sweep: it runs, fresh and at the sweep's round, the cells of
+the All forms that no part of it gave a decisive row (PASS, FAIL or FLAKY-FAIL), a guest added
+since included, and nothing else (but its children's gate steps, which run what is due, as a bare
+word's do).  A part's results stand though files changed since, as they do within a sweep: what a
+change made due is the bare words' business.  A family All run by hand is no part of a sweep.
+A sweep stays open for 7 days (`policy.sweep.days`) from the end of its first part; after that its
+results are stale, `rest` is refused and a new one starts.  A `rest` that stops can be finished in
+the same way within those days.  Once finished the sweep counts as run when its first part ended,
+not later.
 
 ### Notification
 

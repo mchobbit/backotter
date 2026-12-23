@@ -2876,6 +2876,7 @@
    "chopin": "2026-11-08T05:00:00Z",
    "cinqcent": "2026-11-08T05:00:00Z"
   },
+  "fresh": "fresh: 0 of 88 checks have no PASS by a run of their own in 14 days; the oldest is stic:freebsd15's, 2 days ago",
   "ledger_rows": 88,
   "pulled": {
    "chopin": null,
@@ -2925,6 +2926,7 @@
   "plan": true,
   "prefixes": [],
   "release": false,
+  "rest": false,
   "round": "rel4",
   "stale": false,
   "sweep": false,

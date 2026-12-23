@@ -8,5 +8,6 @@ due: 6 of 141 cells, est. 6.0 gm, ~N wall, 0.0 GB (chopin 0.0, cinqcent 0.0)
   holt:ubuntu26-raid+degraded   any      holt:variants   plan-visible change; its degraded source dump isn't in the corpus  1.0 gm  history:1
 carried: holt:aerynos, holt:alpine324, holt:alpine325, holt:alpinebsd, holt:anduinos2, holt:artix-dinit, holt:artix-s6, holt:biglinux and 127 more (carry:plan-diff: plan-visible change; its golden plans are unchanged)
 current: 0
+fresh: 0 of 141 cells have no PASS by a run of their own in 14 days; the oldest is holt:aerynos's, 1 days ago
 sweep: SweepTest2 never ran, due now
 plan only: nothing started, nothing written

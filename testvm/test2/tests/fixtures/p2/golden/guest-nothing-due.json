@@ -3580,6 +3580,7 @@
    "chopin": "2026-11-08T05:00:00Z",
    "cinqcent": "2026-11-08T05:00:00Z"
   },
+  "fresh": "fresh: 0 of 119 guests have no PASS by a run of their own in 14 days; the oldest is guest:aeon's, 1 days ago",
   "ledger_rows": 119,
   "pulled": {
    "chopin": null,
@@ -3625,6 +3626,7 @@
   "plan": true,
   "prefixes": [],
   "release": false,
+  "rest": false,
   "round": null,
   "stale": false,
   "sweep": false,

@@ -997,6 +997,52 @@ fn what_setup_left_out_is_asked_about_once_when_it_was_mounted() {
     }
 }
 
+/// Where load doesn't make what it is on (an array's partition, a ZFS
+/// volume's), the plan has no question for fstab's line: this one is asked.
+#[test]
+fn what_setup_left_out_and_nothing_makes_is_asked_about_in_fstab_too() {
+    let member = crate::probe::md::sample::v1(1 << 20, 4096, "deb13:0", 1, 0, 0);
+    let label = crate::json::parse(
+        r#"{"version": 5000, "name": "tank", "state": 0, "txg": 9, "pool_guid": 900, "top_guid": 2, "guid": 2,
+            "vdev_children": 1, "vdev_tree": {"type": "disk", "id": 0, "guid": 2, "path": "/dev/sdk1", "ashift": 12}}"#,
+    )
+    .unwrap();
+    let vdev = crate::probe::zfs::pack::vdev(64 * MIB, &label);
+    let of = |whole: &str, more: &str| {
+        format!(
+            r#"{{"name": "{whole}", "path": "/dev/{whole}", "size_bytes": 4194304, "slaves": [], "holders": [], "mounted_at": [], {more},
+                "partition_table": {{"type": "dos"}}, "content": null, "partitions": [{{"name": "{whole}p1", "path": "/dev/{whole}p1", "number": 1, "type": "0xaf",
+                "start_lba": 2048, "sectors": 4096, "holders": [], "mounted_at": [], "content": null, "left_out": true}}]}}"#
+        )
+    };
+    let raid1 = r#""links": [], "md": {"level": "raid1", "raid_disks": 1, "metadata_version": "1.2", "members": [{"device": "sdk1", "slot": "0", "state": "in_sync"}]}"#;
+    for (whole, at, more, img, says) in [
+        ("md0", "md_arrays", raid1, &member, "md array"),
+        ("zd0", "disks", r#""kind": "disk", "links": ["/dev/zvol/tank/vm"]"#, &vdev, "ZFS pool"),
+    ] {
+        for options in ["", "nofail", "noauto", "defaults"] {
+            let src = machine("left-out-unmade", "", "");
+            let img = signed(0x5eed_0002, img);
+            src.disk("sdk", "8:160", &img, 512)
+                .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+            let mut v = run(&src, true, FakeRunner::default());
+            let dev = format!("{whole}p1");
+            over_sdk1(&mut v, &["storage", at], &of(whole, more));
+            if !options.is_empty() {
+                let line = format!(
+                    r#"{{"spec": "/dev/{dev}", "file": "/mnt/mac", "type": "hfsplus", "options": "{options}", "resolves_to": "{dev}"}}"#
+                );
+                over_sdk1(&mut v, &["storage", "fstab"], &line);
+            }
+            let here = rescue_of(&src, "rescue-left-out-unmade", &img);
+            let p = only_copy(&v, &here, &[]);
+            let says = format!("{dev}: the {says} it was on is on /dev/vdc1 right now");
+            assert!(p.len() == 1 && p[0].text.starts_with(&says), "{options}: {p:?}");
+            assert!(only_copy(&v, &here, &["--accept-empty", &dev]).is_empty(), "{dev} {options}");
+        }
+    }
+}
+
 /// A restore is over, and status says so, with one of them that load makes
 /// nothing on: a closed LUKS container, a member of an array that wasn't
 /// running, a physical volume of no group.  Status waits for one without the

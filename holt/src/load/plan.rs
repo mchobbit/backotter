@@ -953,7 +953,7 @@ fn check_listed(
     ));
     // What bko-backup's setup left out, on a target this run wipes.
     problems.extend(super::left_out::problems(
-        layout, opts, sys, &system, &mapping,
+        layout, opts, sys, &system, &mapping, &built,
     ));
     // A same-named stale ZFS pool's label on a target this run wipes
     // (load/unbacked.rs, audit list A entry 6).

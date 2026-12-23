@@ -15,11 +15,11 @@
 //! alone say that they come back empty.
 
 use super::codes::{Problem, ProblemCode};
-use super::commands::{Builder, ZERO_HEAD, guid_text, imported_guid, part_node};
+use super::commands::{Builder, Built, ZERO_HEAD, guid_text, imported_guid, part_node};
 use super::layout::{Disk, Layout};
 use super::target::{self, Mapping, System, TargetDisk};
 use super::unbacked::{array_of_partition, is_leaf};
-use super::unrecognised::{By, called, named};
+use super::unrecognised::called;
 use super::{Options, Stage, shell_quote};
 use crate::blockdev::BlockDev;
 use crate::bytes::{ByteSource, FileSource, OffsetSource, is_zero};
@@ -497,13 +497,15 @@ fn list(xs: impl IntoIterator<Item = String>) -> String {
 }
 
 /// A plan problem for each thing left out that a target this run wipes or
-/// formats holds now, unless `--accept-empty` names it (one of its devices).
+/// formats holds now, unless `--accept-empty` names it (one of its devices),
+/// or BUILT, the plan, asks about it already.
 pub(crate) fn problems(
     layout: &Layout,
     opts: &Options,
     sys: &Sys,
     system: &System,
     mapping: &Mapping,
+    built: &Built,
 ) -> Vec<Problem> {
     let things = things(layout);
     if things.is_empty()
@@ -512,13 +514,14 @@ pub(crate) fn problems(
     {
         return Vec::new();
     }
-    // One that fstab mounts is asked about on any disk (`fs_unrecognised`).
-    let waited: Vec<String> = named(&layout.v)
-        .into_iter()
-        .filter(|n| n.by == By::Fstab)
-        .map(|n| n.name)
+    // (One that fstab mounts, on any disk.)
+    let asked: Vec<String> = built
+        .coded_problems()
+        .iter()
+        .filter(|p| p.code == ProblemCode::FsUnrecognised)
+        .filter_map(|p| p.str_field("dev").map(str::to_string))
         .collect();
-    let named = |o: &On<'_>| opts.accept_empty.contains(&o.name) || waited.contains(&o.name);
+    let named = |o: &On<'_>| opts.accept_empty.contains(&o.name) || asked.contains(&o.name);
     let now = now(layout, sys, system, mapping);
     things
         .iter()

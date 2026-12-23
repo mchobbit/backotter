@@ -2585,6 +2585,9 @@ mut-1, for a run that would wipe (below):
   two.  bko-stick-restore and bs1-restore take the second: refused for this
   alone, they plan `--only partition` (no `--commit`), and after their own
   confirmation to erase the disk run it, then `--through restore`.
+  bs1-restore `--load-wipes`, whose `--json` plan has the restore-begun
+  `remake_after_restore` over a restore of this boot, takes the same way
+  when that is its plan's only problem.
 - The plan shows both ahead (`will_erase`, `writes`, and the problems), so
   Review's ERASED list is bko-holt's.
 - Text mode got the erase gate (not `remake_after_restore`'s

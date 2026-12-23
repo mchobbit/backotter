@@ -596,6 +596,9 @@ fn planned_onto(v: &Value, bytes: u64) -> Built {
     crate::load::commands::build(&l, &o, &mapping)
 }
 
+/// FAT32's backup boot sector in `fat::sample::fat32`, as mkfs.fat has it.
+const BACKUP: usize = 6 * 512;
+
 /// Case C, and B's FAT, whose boot sector is what reads as a table.
 #[test]
 fn a_fat_on_the_disk_itself() {
@@ -640,15 +643,19 @@ fn a_fat_on_the_disk_itself() {
             f[0].contains("mkfs.fat -I ")
                 && f[0].contains("-i 5A3CF017")
                 && f[0].contains("-n DATA")
+                && f[0].contains(" -b 6 ")
                 && f[0].trim_end().ends_with("/dev/sdr 8192"),
             "{f:?}"
         );
         assert_eq!(on(&b, Stage::Mount, "/dev/sdr").len(), 1, "{at}");
-        // mkfs.fat's own entry, another's.
+        // mkfs.fat's own entry, another's, in the first sector and in its
+        // copy, FAT32's backup boot sector (the source's sector 6).
         let mut made = fat_disk(true);
         made[440..460].fill(0x5a);
-        assert_eq!(written(&b, &mut made), 1);
+        made[BACKUP + 440..BACKUP + 460].fill(0x5a);
+        assert_eq!(written(&b, &mut made), 2);
         assert_eq!(made[440..512], img[440..512], "{at}");
+        assert_eq!(made[BACKUP + 440..BACKUP + 510], img[440..510], "{at}");
 
         // A stage run by itself after it: the disk is known, table or none.
         let l = Layout::from_json(v).unwrap();
@@ -695,8 +702,10 @@ fn a_fat_on_the_disk_itself() {
     let mut made = fat_disk(true);
     made.resize(2 * SIZE, 0);
     made[440..460].fill(0x5a);
-    assert_eq!(written(&b, &mut made), 1);
+    made[BACKUP + 440..BACKUP + 460].fill(0x5a);
+    assert_eq!(written(&b, &mut made), 2);
     assert_eq!(made[440..512], img[440..512]);
+    assert_eq!(made[BACKUP + 440..BACKUP + 510], img[440..510]);
     assert_eq!(made[458..462], 16384u32.to_le_bytes());
     let l = Layout::from_json(v).unwrap();
     // Of an odd count, its FAT no whole clusters (`-a`): on another odd disk

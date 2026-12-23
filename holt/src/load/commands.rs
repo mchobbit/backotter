@@ -6931,6 +6931,9 @@ pub fn mkfs_fat_on(dev: &str, c: &Value, disk: Option<u64>) -> Result<Vec<String
     if let Some(m) = num(c, "media") {
         a.extend(["-M".into(), format!("0x{m:02x}")]);
     }
+    if let Some(b) = fat_backup_boot(c) {
+        a.extend(["-b".into(), b.to_string()]);
+    }
     a.push(dev.to_string());
     // A partition has the source's size.  A disk may be bigger: the FAT, of
     // the source's clusters, may not fill it.
@@ -6938,6 +6941,20 @@ pub fn mkfs_fat_on(dev: &str, c: &Value, disk: Option<u64>) -> Result<Vec<String
         a.push(kib.to_string());
     }
     Ok(a)
+}
+
+/// The backup boot sector mkfs.fat is told (`-b`) for the FAT C on a whole
+/// disk: the source's, where C is a FAT32 and mkfs.fat 4.2 takes it (0:
+/// none; else a reserved sector past 1, where it puts the `FSInfo` sector).
+/// It is a copy of the first sector, bytes 440 to 509 too, which on a whole
+/// disk mkfs.fat fills with its own disk signature and entry, as in the
+/// first, and load writes the source's into both (`format`).  None for a
+/// FAT in a partition, which keeps mkfs.fat's own as before.
+fn fat_backup_boot(c: &Value) -> Option<u64> {
+    c.get("mbr")?;
+    let reserved = num(c, "reserved_sectors")?;
+    let b = num(c, "backup_boot_sector").filter(|_| num(c, "fat_bits") == Some(32))?;
+    (b == 0 || (2..reserved).contains(&b)).then_some(b)
 }
 
 /// The size in KiB mkfs.fat is told for the FAT C on a whole disk of DISK
@@ -7640,13 +7657,23 @@ impl Builder<'_> {
                         }
                     }
                     // On a whole disk mkfs.fat 4.2 puts a partition entry in
-                    // the FAT's first sector by its own rule, older ones none.
+                    // the FAT's first sector by its own rule, older ones none;
+                    // and into FAT32's backup boot sector, its copy.
                     if let Some(b) = whole
                         .and_then(|d| crate::wholedisk::fat_mbr(&c, d.size_bytes, d.sector_size))
                     {
                         out.push(write_bytes(&dev, 440, &b).why(format!(
                             "{src}: the partition entries in the FAT's first sector, as the source's"
                         )));
+                        let backup = fat_backup_boot(&c).filter(|&s| s > 0);
+                        let at = backup.zip(num(&c, "bytes_per_sector")).and_then(|(s, bps)| {
+                            usize::try_from(s.checked_mul(bps)?.checked_add(440)?).ok()
+                        });
+                        if let (Some(s), Some(at)) = (backup, at) {
+                            out.push(write_bytes(&dev, at, &b).why(format!(
+                                "{src}: the same in the FAT's backup boot sector (sector {s}), as the source's"
+                            )));
+                        }
                     }
                     out.push(Cmd::read_back(&dev, &c));
                 }

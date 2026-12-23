@@ -39,8 +39,11 @@
 #      run: an older file gains what it lacks and keeps what it had.
 #      (Cage's /etc/sysctl.d/90-bko-lockup.conf from 2026-11-13 already
 #      sets all four: nothing is added there.)
+#   5. /usr/local/sbin/bko-temps and bko-temps.service: the CPU's
+#      temperature, a line a minute in this host's journal, so on Bigfoot
+#      too; testvm/compare/wear-report.py --heat joins it with the jobs.
 #
-# --uninstall: undoes 2-4 (target removed, log level and those sysctls put
+# --uninstall: undoes 2-5 (target removed, log level and those sysctls put
 # back, units and files deleted, journal-upload disabled).  --purge also
 # removes journal-upload's cursor and the package, if this script
 # installed the package.
@@ -60,6 +63,8 @@ NC_DEFAULT=/etc/default/bko-netconsole
 NC_SERVICE=/etc/systemd/system/bko-netconsole.service
 NC_TIMER=/etc/systemd/system/bko-netconsole.timer
 PANIC_CONF=/etc/sysctl.d/91-bko-farm-panic.conf
+TEMPS_BIN=/usr/local/sbin/bko-temps
+TEMPS_SERVICE=/etc/systemd/system/bko-temps.service
 
 uninstall=0 purge=0 panic=1 collector_set=0 loglevel=5
 while (($#)); do
@@ -117,6 +122,8 @@ if ((uninstall)); then
         "$NC_BIN" --remove || say "bko-netconsole --remove failed; check /sys/kernel/config/netconsole"
     fi
     rm -f "$NC_BIN" "$NC_DEFAULT" "$NC_SERVICE" "$NC_TIMER"
+    systemctl disable --now bko-temps.service 2>/dev/null || true
+    rm -f "$TEMPS_BIN" "$TEMPS_SERVICE"
 
     if systemctl cat systemd-journal-upload.service >/dev/null 2>&1; then
         systemctl disable --now systemd-journal-upload.service 2>/dev/null || true
@@ -154,8 +161,10 @@ if ((uninstall)); then
 fi
 
 # ---------------------------------------------------------------- install
-[[ -f $here/bko-netconsole ]] || die "run from a copy of testvm/farm-monitor (no $here/bko-netconsole)"
-bash -n "$here/bko-netconsole" || die "$here/bko-netconsole has a syntax error"
+for f in bko-netconsole bko-temps; do
+    [[ -f $here/$f ]] || die "run from a copy of testvm/farm-monitor (no $here/$f)"
+    bash -n "$here/$f" || die "$here/$f has a syntax error"
+done
 mkdir -p "$STATE"
 
 # 1. package
@@ -316,6 +325,27 @@ if ((panic)); then
         say "panic sysctls: $PANIC_CONF kept as it is"
     fi
 fi
+
+# 5. the CPU's temperature, a line a minute.  Resident, not a timer, whose
+# every run would log systemd's own lines beside the one and read once.
+install -m 0755 "$here/bko-temps" "$TEMPS_BIN"
+cat >"$TEMPS_SERVICE" <<EOF
+[Unit]
+Description=bko-farm: the CPU temperature, a line a minute
+Documentation=file://$TEMPS_BIN
+
+[Service]
+ExecStart=$TEMPS_BIN
+DynamicUser=yes
+Restart=on-failure
+RestartSec=60
+
+[Install]
+WantedBy=multi-user.target
+EOF
+systemctl daemon-reload
+systemctl enable bko-temps.service
+systemctl restart bko-temps.service || say "WARNING: bko-temps failed: journalctl -u bko-temps"
 
 echo
 say "done.  Now:"

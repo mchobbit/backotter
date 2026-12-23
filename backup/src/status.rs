@@ -689,14 +689,11 @@ mod tests {
             h.contains("LVM vg/srv (/srv) is read live since run 20261221-101500"),
             "{h}"
         );
-        assert_eq!(
-            doc(&s).at(&["lvm_live", "0", "lv"]).and_then(Value::as_str),
-            Some("vg/srv")
-        );
         assert!(h.contains("\nrun `bko-backup setup` again: x\n"), "{h}");
         let d = doc(&s);
+        assert_eq!(d.str_at(&["lvm_live", "0", "lv"]), Some("vg/srv"));
         assert_eq!(
-            d.at(&["setup_again", "0"]).and_then(Value::as_str),
+            d.str_at(&["setup_again", "0"]),
             Some("run `bko-backup setup` again: x")
         );
         assert_eq!(d.get_str("format"), Some("bko-backup-status"));

@@ -1779,15 +1779,10 @@ mod tests {
         assert!(check_hint(Some("cor"), "correct horse").is_ok());
     }
 
-    /// QA 22: each thing no backup would have is asked about, and those
-    /// left out go into the config by a name that lasts; one that stays is
-    /// refused.
-    #[test]
-    fn leave_out_asked_about() {
-        use crate::config::LeftOutId;
+    /// Debian's layout with an ext4 on each of three more partitions, vda21
+    /// to vda23, that nothing mounts; the last two have the same UUID.
+    fn three_more() -> Value {
         use crate::tree::tests::{add, corpus, part};
-        use answers::Answers;
-        use ask::FromFile;
         const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
         let mut l = corpus("debian13-4kn");
         let fs = r#"{"type": "ext4", "usage": "filesystem", "uuid": "e-1"}"#;
@@ -1801,7 +1796,30 @@ mod tests {
                 part(23, LINUX, fs, "")
             ),
         );
-        let partuuid = |n: u32| format!("bc000000-0000-4000-8000-0000000000{n}");
+        l
+    }
+
+    fn partuuid(n: u32) -> String {
+        format!("bc000000-0000-4000-8000-0000000000{n}")
+    }
+
+    /// What leaves out the ext4 with a UUID that another has too.
+    fn held(partuuid: String) -> config::LeftOutId {
+        config::LeftOutId::Held {
+            partuuid,
+            holds: "ext4 e-1".into(),
+        }
+    }
+
+    /// QA 22: each thing no backup would have is asked about, and those
+    /// left out go into the config by a name that lasts; one that stays is
+    /// refused.
+    #[test]
+    fn leave_out_asked_about() {
+        use crate::config::LeftOutId;
+        use answers::Answers;
+        use ask::FromFile;
+        let l = three_more();
         let ask = |leave: &[&str]| {
             let names: Vec<String> = leave.iter().map(|x| format!("{x:?}")).collect();
             let a = Answers::parse(&format!(
@@ -1823,10 +1841,6 @@ mod tests {
             );
             assert_eq!(stays, r.is_err());
             lo.into_iter().map(|l| l.id).collect::<Vec<_>>()
-        };
-        let held = |partuuid| LeftOutId::Held {
-            partuuid,
-            holds: "ext4 e-1".into(),
         };
         assert_eq!(ask(&[]), []);
         assert_eq!(
@@ -1856,51 +1870,41 @@ mod tests {
         assert!(stays.unwrap());
         let ids: Vec<LeftOutId> = lo.into_iter().map(|l| l.id).collect();
         assert_eq!(ids, [LeftOutId::Uuid("n-1".into()), held(partuuid(22))]);
-        // What it left out on a partition that has something else on it now
-        // is asked about as new: Enter leaves nothing out.
-        let nothing_there = [LeftOut {
-            id: LeftOutId::Partuuid(partuuid(22)),
-            path: None,
-        }];
+    }
+
+    /// QA 22 and 46: what config.json left out on a partition that has
+    /// something else on it now is asked about as new, Enter leaving nothing
+    /// out; and it is still left out by whatever name it goes now.
+    #[test]
+    fn a_partition_left_out_before_and_formatted_since() {
+        use crate::config::LeftOutId;
+        let l = three_more();
+        let entry = |id| [LeftOut { id, path: None }];
+        let nothing_on = |n| entry(LeftOutId::Partuuid(partuuid(n)));
+        let earlier = nothing_on(22);
         let earlier = Setup {
-            left_out: &nothing_there,
+            left_out: &earlier,
             target_uuid: None,
         };
-        let mut lo = vec![LeftOut {
-            id: LeftOutId::Uuid("n-1".into()),
-            path: None,
-        }];
+        let mut lo = entry(LeftOutId::Uuid("n-1".into())).to_vec();
         let (stays, shown) = ask::tests::at_terminal("\n", |t| {
             leave_out_uncovered(&l, None, &earlier, &mut lo, t)
         });
         assert!(stays.unwrap() && lo.len() == 1, "{shown}");
         assert!(shown.contains("Leave it out all the same?"), "{shown}");
-        // Left out again, by what is on it: still left out.  So is what is
-        // left out by its UUID now, and one whose entry has gone isn't.
-        let now = |id: LeftOutId| {
-            let now = [LeftOut { id, path: None }];
-            let view = Setup {
-                left_out: &now,
+        for (n, now, still) in [
+            (22, held(partuuid(22)), true),
+            (22, held(partuuid(23)), false),
+            (21, LeftOutId::Uuid("N-1".into()), true),
+            (21, LeftOutId::Uuid("e-1".into()), false),
+        ] {
+            let left_out = entry(now);
+            let now = Setup {
+                left_out: &left_out,
                 target_uuid: None,
             };
-            still_left_out(&nothing_there[0], &l, &view)
-        };
-        assert!(now(held(partuuid(22))));
-        assert!(!now(held(partuuid(23))));
-        let by_partition = LeftOut {
-            id: LeftOutId::Partuuid(partuuid(21)),
-            path: None,
-        };
-        for (id, still) in [("N-1", true), ("e-1", false)] {
-            let now = [LeftOut {
-                id: LeftOutId::Uuid(id.into()),
-                path: None,
-            }];
-            let view = Setup {
-                left_out: &now,
-                target_uuid: None,
-            };
-            assert_eq!(still_left_out(&by_partition, &l, &view), still, "{id}");
+            let was = &nothing_on(n)[0];
+            assert_eq!(still_left_out(was, &l, &now), still, "{n} {left_out:?}");
         }
     }
 
@@ -1963,7 +1967,7 @@ mod tests {
             (pool("77"), "r\n\nr\n", 0),
             (pool("78"), "r\n\nl\nr\n", 1),
         ] {
-            let (_, left, n) = choose_of(&survey, &[before.clone()], typed);
+            let (_, left, n) = choose_of(&survey, std::slice::from_ref(&before), typed);
             assert_eq!((left, n), (vec![pool("77")], again), "{before:?}");
         }
         let now = [LeftOut {

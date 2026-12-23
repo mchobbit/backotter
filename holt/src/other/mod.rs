@@ -886,6 +886,10 @@ pub fn frame(
         sys.warn_refused(w.0, w.1);
     }
     crate::load::bootarea::warn(sys, &out);
+    // A number load refuses the layout for (report.rs build_with).
+    if let Some(w) = crate::load::layout::impossible_numbers(&out) {
+        sys.warn_refused(format!("{w}; bko-holt load refuses this layout"), None);
+    }
     out.put("warnings", sys.warnings());
     if let Some(r) = sys.restore_refused() {
         out.put("restore_refused", r);

@@ -280,13 +280,18 @@ fn is_tinyhat(table: Option<&Table>, found: &[super::Found]) -> bool {
 
 /// OUT, a report read offline, with the warnings about its boot areas
 /// (load/bootarea.rs) and the used disks its backup leaves out
-/// (load/unbacked.rs), and every other, in `warnings` and
-/// `restore_refused`.
+/// (load/unbacked.rs), the numbers load refuses its layout for
+/// (load/layout.rs `impossible_numbers`), and every other, in `warnings`
+/// and `restore_refused`.
 fn with_warnings(sys: &Sys, out: Obj) -> Value {
     let mut out = out.build();
     crate::load::bootarea::warn(sys, &out);
     if let Some(w) = crate::load::unbacked::dump_warning(&out) {
         sys.warn_refused(w.0, w.1);
+    }
+    // A number load refuses the layout for (report.rs build_with).
+    if let Some(w) = crate::load::layout::impossible_numbers(&out) {
+        sys.warn_refused(format!("{w}; bko-holt load refuses this layout"), None);
     }
     out.put("warnings", sys.warnings());
     if let Some(r) = sys.restore_refused() {
@@ -774,5 +779,30 @@ mod tests {
         assert_eq!(firmware(&v).1, ["bios"]);
         let w = v.get("warnings").unwrap().compact();
         assert!(w.contains("vdb2: the ESP can't be read"), "{w}");
+    }
+
+    /// A layout load refuses for a number no device has gets the same mark
+    /// at the dump's end as the Linux dump gives it (report.rs build_with).
+    #[test]
+    fn impossible_number_marked() {
+        let t = Tree::new("other-offline-impossible");
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let storage = |sectors: u64| {
+            crate::json::parse(&format!(
+                r#"{{"disks": [{{"name": "vda", "logical_sector_size": 512, "partitions": [{{"name": "vda1", "number": 1, "type": "0x83", "start_lba": 1, "sectors": {sectors}}}]}}]}}"#
+            ))
+            .unwrap()
+        };
+        let most = 1u64 << 56;
+        let v = with_warnings(&sys, Obj::new().set("storage", storage(most / 512)));
+        assert!(v.get("restore_refused").is_none(), "{}", v.compact());
+        let v = with_warnings(&sys, Obj::new().set("storage", storage(most / 512 + 1)));
+        let w = v.get("warnings").unwrap().compact();
+        assert!(
+            w.contains("vda1: the layout gives sectors ")
+                && w.contains("bko-holt load refuses this layout"),
+            "{w}"
+        );
+        assert!(v.get("restore_refused").is_some());
     }
 }

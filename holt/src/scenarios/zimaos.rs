@@ -889,6 +889,12 @@ fn zimaos_offline_refusals() {
     let z = crate::zimaos::offline(&sys, &mut disks).unwrap();
     assert!(z.refusals.is_empty());
     assert_eq!(z.json.at(&["data", "log"]), Some(&Value::Bool(false)));
+    // ... and the dump says so at its end, as a mark load refuses.
+    assert_eq!(
+        *arr(&z.json, &["warning_codes"]),
+        vec![Value::from(code::DATA_NO_LOG)]
+    );
+    assert!(sys.restore_refused().is_some());
     // A disk with no ZimaOS partition is none of this module's.
     let t = Tree::new("scn-zimaos-none");
     let mut img = vec![0u8; 4096 * 512];

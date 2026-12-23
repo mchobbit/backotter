@@ -571,7 +571,8 @@ noted; 7 is moot after step 0):
   restore failed it: Linux caches `/dev/sda` and `/dev/sda1` apart, the
   partition stage's zeros were still in the disk's cache, and raw-write had
   written p1 through its own node. `zimaos-check` now opens the disk with
-  `O_DIRECT` (`FileSource::open_direct`); raw-write has synced by then. A
+  `O_DIRECT` (`FileSource::open_direct`); raw-write has synced by then. (The
+  dump reads p1 so too, through p1's own node: `Sys::open_part`.) A
   disk that can't be opened so fails the check (exit 3). An image file is
   read as before. The tests of the stale cache need root and a loop device,
   so they are ignored by default: `zimaos_check_past_the_disks_cache`, and

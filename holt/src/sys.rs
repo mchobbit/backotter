@@ -1054,6 +1054,27 @@ impl Sys {
         }
     }
 
+    /// Partition PART, which starts at byte START of the disk DISK, to read
+    /// what it holds now; and the byte it starts at in what was opened.  Its
+    /// own node is read, past the page cache (`FileSource::open_direct`),
+    /// after a flush of what a file system mounted from it has yet to write:
+    /// the kernel keeps another cache for DISK, for as long as any partition
+    /// of it is in use, and what is written to PART never gets there.  With
+    /// no such node (an image file's partition) DISK is read.
+    pub fn open_part(&self, part: &str, disk: &str, start: u64) -> Option<(FileSource, u64)> {
+        if !self.privileged {
+            return None;
+        }
+        let p = self.p(part);
+        match FileSource::open_direct(&p).or_else(|_| FileSource::open(&p)) {
+            Ok(f) => {
+                self.run("blockdev", &["--flushbufs", part]);
+                Some((f, 0))
+            }
+            Err(_) => Some((self.open_dev(disk)?, start)),
+        }
+    }
+
     pub fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
         self.runner.run(prog, args)
     }
@@ -2511,6 +2532,28 @@ mod tests {
         assert!(priv_.open_dev("/dev/sdb").is_none());
         assert_eq!(priv_.warnings().len(), 1);
         assert!(priv_.warnings()[0].starts_with("/dev/sdb: "));
+    }
+
+    /// Its own node, flushed first; without one, its place on the disk.
+    #[test]
+    fn open_part_reads_the_partitions_own_node() {
+        let t = Tree::new("sys-part");
+        t.file("/dev/sda", [1u8; 4096])
+            .file("/dev/sda1", [2u8; 1024]);
+        let r = FakeRunner::default();
+        let calls = r.calls.clone();
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let read = |part: &str| {
+            let (f, at) = s.open_part(part, "/dev/sda", 2048)?;
+            Some((at, f.read_at(at, 1)))
+        };
+        assert_eq!(read("/dev/sda1"), Some((0, vec![2])));
+        assert_eq!(*calls.borrow(), ["blockdev --flushbufs /dev/sda1"]);
+        assert_eq!(read("/dev/sda2"), Some((2048, vec![1])));
+        assert_eq!(calls.borrow().len(), 1);
+        assert!(s.warnings().is_empty());
+        let unpriv = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
+        assert!(unpriv.open_part("/dev/sda1", "/dev/sda", 2048).is_none());
     }
 
     #[test]

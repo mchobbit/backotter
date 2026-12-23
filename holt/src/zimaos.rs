@@ -662,7 +662,7 @@ fn boot_read(sys: &Sys, disk: &Value, p: &Value) -> Boot {
         env: None,
         entries: Vec::new(),
     };
-    let Some(src) = sys.open_dev(&node(disk)) else {
+    let Some((src, start)) = sys.open_part(&node(p), &node(disk), start) else {
         return unread(format!("{} can't be opened (not root?)", node(disk)));
     };
     let part = OffsetSource {

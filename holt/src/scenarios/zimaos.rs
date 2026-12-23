@@ -429,6 +429,25 @@ fn zimaos_live() {
     assert!(e.contains("supports ZimaOS 1.8 (1.8.x) only"), "{e}");
 }
 
+/// grubenv changed since another dump in this boot (slot A tried once
+/// more): p1 is read through its own node, as it is now and as its raw
+/// image is, not through the whole disk's, whose cache (vda here) the
+/// mounted partitions have kept: load's check holds the two to each other.
+#[test]
+fn zimaos_live_reads_p1_as_it_is_now() {
+    let t = live_tree(false);
+    let now = boot_vfat(&good_env().replace("A_TRY=0", "A_TRY=1"));
+    t.file("/dev/vda1", &now);
+    let (v, refused) = live_run(&t);
+    assert_eq!(refused, None, "{}", zz(&v).pretty());
+    assert_eq!(s(zz(&v), &["boot", "grubenv", "vars", "A_TRY"]), "1");
+    let p1 = &arr(&v, &["storage", "disks", "0", "partitions"])[0];
+    assert_eq!(
+        s(p1, &["raw_partition", "sha256"]),
+        crate::bytes::sha256_hex(&now)
+    );
+}
+
 /// Each live refusal, coded, saying why; the rest of the dump as it was,
 /// but no raw partition marked (nor read for its SHA-256): zimaos::live's
 /// refusals come before the marks, as offline's do.

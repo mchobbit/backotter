@@ -1123,7 +1123,9 @@ Every event has `event`.  The rest:
 `bko-holt stick --json`: the config partition of the disk this system
 booted from, read the way `stick-config.md`'s "Finding the config at
 boot" says (the boot disk only, never a scan for the label), mounted
-nowhere: read through the whole disk's device at the partition's offset by
+nowhere: read through the whole disk's device at the partition's offset (on
+Linux through the partition's own, past the page cache: the whole disk's
+keeps an old copy when the partition is written to between two reads) by
 a FAT reader of bko-holt's own (`src/fatfs.rs`: the dump's `probe/fat.rs`
 reads boot sectors only, the *Check* settled at RT10k).
 

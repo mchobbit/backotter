@@ -300,6 +300,7 @@ impl ByteSource for FileSource {
 /// A window onto part of another source: a partition of a disk read
 /// through the whole disk's device (BSDs name no device for an MBR slice's
 /// disklabel partitions on another system's disk, and need none here).
+/// Linux may have an old copy of it there: `Sys::open_part`.
 pub struct OffsetSource<'a> {
     pub inner: &'a dyn ByteSource,
     pub start: u64,

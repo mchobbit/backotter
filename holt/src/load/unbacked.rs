@@ -736,13 +736,14 @@ impl Builder<'_> {
             .filter(|e| s(e, "resolves_to").is_some_and(|r| devs.contains(&r)))
             .filter_map(|e| Some((s(e, "file")?, s(e, "options").unwrap_or_default())))
             .collect();
-        let (why, what) = match own_tree(&self.layout.v) {
+        let (why, what, how) = match own_tree(&self.layout.v) {
             Some((os, tree)) if mounted => (
                 format!(
                     "it was mounted at {} when the dump was made, but the backup of {os} is its own tree, {tree}",
                     at.join(", ")
                 ),
                 "not_in_tree",
+                "back it up another way",
             ),
             _ => {
                 let line = match fstab.first() {
@@ -762,6 +763,7 @@ impl Builder<'_> {
                 (
                     format!("it was mounted nowhere when the dump was made{line}"),
                     "unmounted_fs",
+                    "mount it and back up again (or back it up another way)",
                 )
             }
         };
@@ -769,7 +771,7 @@ impl Builder<'_> {
             self.unbacked.push(src.to_string());
         }
         let text = format!(
-            "{shown}: WARNING: its {ty}{label}{too} is made anew, EMPTY: {why}, so no backup of files has what was on it, and whatever the target holds there is erased; if it holds data, mount it and back up again (or back it up another way) before restoring onto that disk"
+            "{shown}: WARNING: its {ty}{label}{too} is made anew, EMPTY: {why}, so no backup of files has what was on it, and whatever the target holds there is erased; if it holds data, {how} before restoring onto that disk"
         );
         let mut n = Note::new(NoteCode::NotRestored, text)
             .with("device", src)

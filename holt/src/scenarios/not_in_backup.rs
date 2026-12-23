@@ -205,6 +205,9 @@ fn a_mounted_lv_outside_an_own_tree_is_said_to_come_back_empty() {
             "nas/share: WARNING: its ext4 \"share\" is made anew, EMPTY: it was mounted at /media/share when the dump was made, but the backup of {os} is its own tree, "
         );
         assert!(n[0].text.starts_with(&says), "{os}: {}", n[0].text);
+        // It was mounted, so mounting it wouldn't have it in the next one.
+        let way = "; if it holds data, back it up another way before restoring onto that disk";
+        assert!(n[0].text.ends_with(way), "{os}: {}", n[0].text);
         let named = |b: &Built, what: &str| -> Vec<String> {
             b.notes
                 .iter()
@@ -233,6 +236,25 @@ fn a_mounted_lv_outside_an_own_tree_is_said_to_come_back_empty() {
         );
         assert_eq!(commands(&b), commands(&i), "{os}");
         assert!(b.unbacked.is_empty() && i.unbacked.is_empty(), "{os}");
+    }
+}
+
+/// Of one that was mounted nowhere the words are as they were.
+#[test]
+fn an_unmounted_filesystem_is_to_be_mounted() {
+    let kde = kdelinux::kdelinux_tree(true);
+    let deb = machine("not-in-backup-unmounted", "", "");
+    for (t, r, disk) in [
+        (kde, kdelinux::kdelinux_runner(), "nvme0n1"),
+        (deb, FakeRunner::default(), "sda"),
+    ] {
+        data_disk(&t, "sdk", (8, 160), &mbr_disk(&ext4(0x33, "old")));
+        let b = planned_on(&run(&t, true, r), disk);
+        let n = not_restored(&b);
+        assert_eq!(n.len(), 1, "{disk}: {:?}", b.notes);
+        assert_eq!(n[0].str_field("what"), Some("unmounted_fs"), "{disk}");
+        let way = "; if it holds data, mount it and back up again (or back it up another way) before restoring onto that disk";
+        assert!(n[0].text.ends_with(way), "{disk}: {}", n[0].text);
     }
 }
 

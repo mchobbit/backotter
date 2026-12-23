@@ -127,7 +127,7 @@ impl State {
     /// Whether a run can leave out what config.json says
     /// (`config::exclude_ok`): asked by a run, and a dry run, before
     /// anything is made.  `load` takes the file all the same, for `check`,
-    /// `status` and setup again.
+    /// `prune`, `status` and setup again.
     ///
     /// # Errors
     ///

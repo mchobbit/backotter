@@ -753,7 +753,14 @@ fn holds_off_as_a_run_does() {
     let other = old(&t, 0, 30_000, HOST, &["bko-backup"], true);
     assert!(holds_off(&mut t, Exit::Refused).contains("two machines"));
     rustic(&t).forget(&[other]).unwrap();
-    // None of them: the two old ones go.
+    // None of them: the two old ones go, with an exclude in config.json that
+    // only a run stops at.
+    configure(
+        &t,
+        &format!(r#"{KEEP_1}, "excludes": ["/srv/Smith, John"]"#),
+    );
+    let (d, _) = run(&mut t);
+    assert_eq!(d.expect_err("the exclude taken").code, "bad_state");
     let said = prunes(&mut t);
     assert_eq!(snapshots(&t).len(), 1, "{said}");
 }

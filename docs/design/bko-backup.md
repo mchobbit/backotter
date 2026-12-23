@@ -428,10 +428,10 @@ refuses: see setup step 11).
    snapshot tagged `excluded:PATH`, so a path with a comma (rustic-bko
    splits tags there) or a control character in it is refused when given.
    A config.json with one, from before that, stops a run, and a dry run,
-   before the hooks (exit 2).  Setup says a restore brings them back
-   empty.  Setup again offers config.json's earlier ones, kept with Enter
-   (an answers file's list is the whole of it), and names each that is no
-   longer kept, as it does the hooks.
+   before the hooks (exit 2); `check`, `prune` and `status` take it.  Setup
+   says a restore brings them back empty.  Setup again offers config.json's
+   earlier ones, kept with Enter (an answers file's list is the whole of
+   it), and names each that is no longer kept, as it does the hooks.
 10. Database hooks, optional (see "Hooks").
 11. Writes `/var/lib/backotter/`, the install ID if there is none (open
     question 18: a new UUID, or the `root-<uuid>` a stick backup already

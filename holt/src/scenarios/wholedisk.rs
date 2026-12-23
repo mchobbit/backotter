@@ -741,6 +741,34 @@ fn a_disk_another_system_needs_is_not_left_out() {
             ],
             "the system's /usr/local is on it",
         ),
+        // By a partition of a slice's bsdlabel, or of its VTOC, which the
+        // dump doesn't have.
+        (
+            "freebsd15",
+            vec![
+                (&["storage", "mounts", "1"], "device", "null"),
+                (&["storage", "mounts", "1"], "source", r#""/dev/extras1a""#),
+                (&["storage", "mounts", "1"], "target", r#""/usr""#),
+            ],
+            "the system's /usr is on it",
+        ),
+        (
+            "freebsd15",
+            vec![
+                (&["storage", "fstab", "1"], "resolves_to", "null"),
+                (&["storage", "fstab", "1"], "spec", r#""/dev/extras1d.eli""#),
+                (&["storage", "fstab", "1"], "file", r#""/var""#),
+            ],
+            "the system's /var is on it",
+        ),
+        (
+            "omnios60",
+            vec![
+                (&["storage", "mounts", "1"], "device", r#""extras6""#),
+                (&["storage", "mounts", "1"], "target", r#""/usr""#),
+            ],
+            "the system's /usr is on it",
+        ),
         (
             "netbsd11",
             vec![(
@@ -774,6 +802,36 @@ fn a_disk_another_system_needs_is_not_left_out() {
         let not = format!("{why}, so it can't be left out: move what");
         assert!(p.iter().any(|p| p.contains(&not)), "{name}: {p:?}");
     }
+}
+
+/// What the system doesn't need there is said, on a bsdlabel's partition too
+/// (found with QA 28).
+#[test]
+fn a_disk_left_out_says_what_its_bsdlabel_had() {
+    let mut v = with_extra("freebsd15");
+    for (list, dev, name) in [
+        ("mounts", "device", "source"),
+        ("fstab", "resolves_to", "spec"),
+    ] {
+        let l = v.at_mut(&["storage", list]).and_then(Value::as_array_mut);
+        let e = l.unwrap().last_mut().unwrap();
+        e.put(dev, Value::Null);
+        e.put(name, "/dev/extras1d");
+    }
+    let swap = r#"{"file": "/dev/extras1b", "size_bytes": 1048576, "device": null}"#;
+    let l = v
+        .at_mut(&["storage", "swaps"])
+        .and_then(Value::as_array_mut);
+    l.unwrap().push(parse(swap).unwrap());
+    let l = Layout::from_json(v).unwrap();
+    let left = l.leave_out_disks(&["extra".to_string()]);
+    assert_eq!(left.problems, [""; 0]);
+    let said = |x: &str| left.notes.len() == 1 && left.notes[0].contains(x);
+    assert!(
+        said("it was mounted at /data") && said("it was swap"),
+        "{:?}",
+        left.notes
+    );
 }
 
 /// The other systems' writer: it refuses a partition from sector 0, and

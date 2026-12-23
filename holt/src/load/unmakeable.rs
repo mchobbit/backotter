@@ -151,17 +151,30 @@ fn misfit(v: &Value, d: &Value, size: u64) -> Option<(String, String)> {
     ))
 }
 
+/// Whether E, of a list of L's, is on L's disk N: by its device in the dump
+/// (DEV), or, on another system, by the name it was given (NAME).  FreeBSD's
+/// dump has no device for a partition of a slice's bsdlabel (/dev/ada1s1a).
+fn is_on(l: &Layout, e: &Value, dev: &str, name: &str, n: &str) -> bool {
+    let d = s(e, dev);
+    if d.is_some_and(|d| l.on_disks(d, &[n.to_string()], 0)) {
+        return true;
+    }
+    let d = d.or_else(|| s(e, name)?.strip_prefix("/dev/"));
+    let rest = d.and_then(|d| d.strip_prefix(n));
+    Family::of_layout(&l.v).is_some()
+        && rest.is_some_and(|r| r.starts_with(|c: char| !c.is_ascii_digit()))
+}
+
 /// Where V's disk N, or a partition of it, was mounted or is by fstab.
 fn mounted(l: &Layout, n: &str) -> Vec<String> {
-    let one = [n.to_string()];
     let mut out: Vec<String> = Vec::new();
-    for (list, dev, at) in [
-        ("mounts", "device", "target"),
-        ("backup_sources", "device", "path"),
-        ("fstab", "resolves_to", "file"),
+    for (list, dev, name, at) in [
+        ("mounts", "device", "source", "target"),
+        ("backup_sources", "device", "source", "path"),
+        ("fstab", "resolves_to", "spec", "file"),
     ] {
         for e in l.arr(&["storage", list]) {
-            let on = s(e, dev).is_some_and(|d| l.on_disks(d, &one, 0));
+            let on = is_on(l, e, dev, name, n);
             if let Some(p) = s(e, at).filter(|p| on && p.starts_with('/')) {
                 if !out.iter().any(|x| x == p) {
                     out.push(p.to_string());
@@ -265,14 +278,16 @@ pub(crate) fn leave_out(l: &Layout, n: &str) -> Option<Result<String, String>> {
             at.join(", ")
         );
     }
-    let swap = [("swaps", "device"), ("fstab", "resolves_to")]
-        .into_iter()
-        .any(|(k, dev)| {
-            l.arr(&["storage", k]).iter().any(|e| {
-                (k == "swaps" || s(e, "type") == Some("swap"))
-                    && s(e, dev).is_some_and(|d| l.on_disks(d, &[n.to_string()], 0))
-            })
-        });
+    let swap = [
+        ("swaps", "device", "file"),
+        ("fstab", "resolves_to", "spec"),
+    ]
+    .into_iter()
+    .any(|(k, dev, name)| {
+        l.arr(&["storage", k])
+            .iter()
+            .any(|e| (k == "swaps" || s(e, "type") == Some("swap")) && is_on(l, e, dev, name, n))
+    });
     if swap {
         said += "; it was swap";
     }

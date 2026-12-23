@@ -89,7 +89,9 @@ writing, and records what it opened in `/run/bko-holt/source.json` for
   note.  A dataset with mountpoint `legacy` (no fstab line) or `none`
   is looked into read-only: one holding files is named in `unmounted`
   (nothing says where the installed system has it), an empty one noted
-  (audit open-3).  The root dataset is the pool's `bootfs`,
+  (audit open-3).  Volumes (a VM's disk, a swap) aren't opened, but
+  Ubuntu's keystore: each is named in `unmounted` with its size, and an
+  fstab line on one stops the run.  The root dataset is the pool's `bootfs`,
   or ZFSBootMenu's `org.zfsbootmenu` properties, else the one dataset
   with mountpoint `/` and canmount not off (Ubuntu sets no `bootfs`).  A DEGRADED pool is
   imported the same way and backed up (D2); no resilver, scrub, `clear`
@@ -109,7 +111,7 @@ writing, and records what it opened in `/run/bko-holt/source.json` for
 - **Coverage:** as v1: every filesystem on the internal disks, through the
   stack, must be mounted by the installed system's fstab or ZFS
   properties, else the run stops naming it.  The exceptions are D8's
-  subvolumes, `canmount=off` datasets, and swap.  D9 (the user,
+  subvolumes, `canmount=off` datasets, ZFS volumes, and swap.  D9 (the user,
   2026-12-08): the filesystems the installed system never mounts but
   needs to boot (ESP copies, ESPs outside fstab, ABRoot's `init`) are
   mounted read-only by the opener itself and backed up.

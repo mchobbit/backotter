@@ -957,9 +957,43 @@ pub fn unhex_udev(name: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// udev's link to the device fstab's SPEC names: /dev/disk/by-uuid/X for
+/// UUID=X or UUID="X" (LABEL, PARTUUID and PARTLABEL likewise), any other
+/// SPEC as it is.
+pub fn udev_link(spec: &str) -> String {
+    for (key, dir) in [
+        ("UUID=", "by-uuid"),
+        ("LABEL=", "by-label"),
+        ("PARTUUID=", "by-partuuid"),
+        ("PARTLABEL=", "by-partlabel"),
+    ] {
+        if let Some(v) = spec.strip_prefix(key) {
+            let v = v
+                .strip_prefix('"')
+                .and_then(|x| x.strip_suffix('"'))
+                .unwrap_or(v);
+            return format!("/dev/disk/{dir}/{}", crate::report::udev_encode(v));
+        }
+    }
+    spec.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udev_link_of_a_tag() {
+        for (spec, link) in [
+            ("UUID=AB12-CD34", "/dev/disk/by-uuid/AB12-CD34"),
+            ("LABEL=my data", "/dev/disk/by-label/my\\x20data"),
+            ("PARTUUID=\"0a-01\"", "/dev/disk/by-partuuid/0a-01"),
+            ("PARTLABEL=a/b", "/dev/disk/by-partlabel/a\\x2fb"),
+            ("/dev/zvol/rpool/vm", "/dev/zvol/rpool/vm"),
+        ] {
+            assert_eq!(udev_link(spec), link);
+        }
+    }
 
     #[test]
     fn udev_link_names_decode() {

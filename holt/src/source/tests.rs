@@ -6826,6 +6826,130 @@ fn legacy_and_none_datasets_are_looked_into_and_those_with_files_listed() {
     all_closed(&f, &["/dev/vda"]);
 }
 
+/// The list of the pool's volumes, each with its size in bytes.
+const ZFS_VOLUMES: &[&str] = &[
+    "zfs",
+    "list",
+    "-r",
+    "-H",
+    "-p",
+    "-o",
+    "name,volsize",
+    "-t",
+    "volume",
+    "rpool",
+];
+
+#[test]
+fn zfs_volumes_are_listed_as_not_backed_up_with_their_size() {
+    // A VM's disk and a swap, which a backup of files hasn't; Ubuntu's
+    // keystore is opened for its key.
+    let f = zfs_fake("ONLINE").text(
+        ZFS_VOLUMES,
+        "rpool/data/vm-100-disk-0\t34359738368\nrpool/keystore\t20971520\nrpool/swap\t4402341478\n",
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let volumes: Vec<(&str, &str)> = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .filter(|u| u.get_str("kind") == Some("volume"))
+        .map(|u| (u.get_str("name").unwrap(), u.get_str("why").unwrap()))
+        .collect();
+    assert_eq!(
+        volumes,
+        [
+            (
+                "rpool/data/vm-100-disk-0",
+                "a ZFS volume of 32 GiB: not backed up; a restore makes it again, empty"
+            ),
+            (
+                "rpool/swap",
+                "a ZFS volume of 4.1 GiB: not backed up; a restore makes it again, empty"
+            ),
+        ]
+    );
+    // Volumes that can't be listed stop nothing: a note says so.
+    let f = zfs_fake("ONLINE").exact(
+        &key(ZFS_VOLUMES),
+        Out::fail(1, "cannot iterate filesystems: I/O error"),
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    let notes = v.get_arr("notes").unwrap();
+    assert!(
+        notes.iter().any(|n| {
+            let n = n.as_str().unwrap();
+            n.contains("volumes") && n.contains("I/O error")
+        }),
+        "{}",
+        v.pretty()
+    );
+}
+
+#[test]
+fn an_fstab_line_on_a_zfs_volume_is_refused_for_what_it_is_or_listed() {
+    // An ext4 for Docker on a volume of its own, named as the volume, as a
+    // partition of it and by its UUID, whose link leads to the volume too.
+    let fake = |spec: &str, options: &str| {
+        zfs_fake("ONLINE")
+            .text(ZFS_VOLUMES, "rpool/docker\t34359738368\n")
+            .content(
+                "rpool/ROOT/void",
+                &[
+                    (
+                        "etc/fstab",
+                        &format!("{spec} /var/lib/docker ext4 {options} 0 2\nUUID=EF /boot/efi vfat defaults 0 0\n"),
+                    ),
+                    ("var/lib/docker/.k", ""),
+                ],
+            )
+            .real("/dev/zvol/rpool/docker", "/dev/zd16")
+            .real("/dev/zvol/rpool/docker-part1", "/dev/zd16p1")
+            .real("/dev/disk/by-uuid/DOCK", "/dev/zd16")
+            .real("/dev/disk/by-label/my\\x20docker", "/dev/zd16p1")
+    };
+    let mut o = opts(&["vda"], &[("rpool/ROOT", "/run/k")]);
+    for spec in [
+        "/dev/zvol/rpool/docker",
+        "/dev/zvol/rpool/docker-part1",
+        "UUID=DOCK",
+        "LABEL=my\\040docker",
+    ] {
+        o.allow_uncovered = false;
+        let f = fake(spec, "defaults");
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "zfs_unhandled"), "{spec}: {text}");
+        assert!(
+            text.contains("/var/lib/docker") && text.contains("on the ZFS volume rpool/docker"),
+            "{spec}: {text}"
+        );
+        assert!(!text.contains("left out"), "{spec}: {text}");
+        all_closed(&f, &["/dev/vda"]);
+        // Listed, for what it is: with --allow-uncovered, and where a
+        // device that isn't here stops nothing either.
+        for (options, allow) in [("defaults", true), ("noauto", false), ("nofail", false)] {
+            o.allow_uncovered = allow;
+            let f = fake(spec, options);
+            let (c, v) = open(&f, &o);
+            ok_or_show(c, &v, &f);
+            let un = v.get_arr("unmounted").unwrap();
+            let line = un
+                .iter()
+                .find(|u| u.compact().contains("/var/lib/docker"))
+                .unwrap_or_else(|| panic!("{spec} {options}: {}", v.pretty()));
+            let why = line.get_str("why").unwrap();
+            assert!(
+                why.contains("on the ZFS volume rpool/docker"),
+                "{spec} {options}: {why}"
+            );
+            assert!(!why.contains("isn't here"), "{spec} {options}: {why}");
+        }
+    }
+}
+
 /// `zfs_fake` with /home an ext4 of its own (vda4) and, for rpool/home,
 /// rpool/media at /home/media.  LEFTOVER: the root's filesystem still has a
 /// home/media directory, under /home.

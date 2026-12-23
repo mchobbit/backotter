@@ -4471,6 +4471,89 @@ impl<'a> Opener<'a> {
         Ok((plan, looks))
     }
 
+    /// The pools' ZFS volumes (a VM's disk, a swap), but a keystore, which
+    /// `keystores` opened: each is listed in `unmounted`, as a backup holds
+    /// files and load makes a volume again empty.  Nothing here needs them,
+    /// so volumes that can't be listed stop nothing.  Their names.
+    fn volumes(&mut self) -> Vec<String> {
+        let mut names = Vec::new();
+        if self.pools.is_empty() {
+            return names;
+        }
+        let mut argv = vec![
+            "zfs",
+            "list",
+            "-r",
+            "-H",
+            "-p",
+            "-o",
+            "name,volsize",
+            "-t",
+            "volume",
+        ];
+        let pools = self.pools.clone();
+        argv.extend(pools.iter().map(String::as_str));
+        let o = self.cmd(&argv);
+        if !o.ok() {
+            self.note(format!(
+                "the pools' ZFS volumes can't be listed ({}): any there are aren't backed up",
+                o.why()
+            ));
+        }
+        for r in parse::tab_rows(&o.stdout) {
+            let [name, size] = r.as_slice() else {
+                continue;
+            };
+            if pools.iter().any(|p| *name == format!("{p}/keystore")) {
+                continue;
+            }
+            let size = size.parse().map_or_else(
+                |_| String::new(),
+                |b| format!(" of {}", crate::report::human(b)),
+            );
+            self.unmounted.push(
+                Obj::new()
+                    .set("kind", "volume")
+                    .set("name", name.as_str())
+                    .set(
+                        "why",
+                        format!(
+                            "a ZFS volume{size}: not backed up; a restore makes it again, empty"
+                        ),
+                    )
+                    .build(),
+            );
+            names.push(name.clone());
+        }
+        names
+    }
+
+    /// The one of VOLUMES (`volumes`) that the device fstab's SPEC names
+    /// is, or is a partition of: by the volume's own link, or by where
+    /// udev's link of a tag leads.
+    fn volume_of(&self, spec: &str, volumes: &[String]) -> Option<String> {
+        let link = parse::udev_link(spec);
+        let real = self.h.realpath(&link);
+        let on = |path: &str, dev: &str, part: &str| {
+            path.strip_prefix(dev).is_some_and(|r| {
+                r.is_empty()
+                    || r.strip_prefix(part)
+                        .is_some_and(|n| n.parse::<u32>().is_ok())
+            })
+        };
+        volumes
+            .iter()
+            .find(|v| {
+                // (udev's link has a + for a space.)
+                let dev = format!("/dev/zvol/{}", v.replace(' ', "+"));
+                on(&link, &dev, "-part")
+                    || real
+                        .as_ref()
+                        .is_some_and(|r| self.h.realpath(&dev).is_some_and(|d| on(r, &d, "p")))
+            })
+            .cloned()
+    }
+
     /// The dataset DS mounted at MP (REL in the installed system), once
     /// its parents are.
     fn mount_dataset(&mut self, ds: &str, mp: &str, rel: &str) -> R<()> {
@@ -4561,6 +4644,7 @@ impl<'a> Opener<'a> {
     #[allow(clippy::too_many_lines)]
     fn mount_rest(&mut self, root: &Root) -> R<()> {
         let (datasets, looks) = self.dataset_plan(root)?;
+        let volumes = self.volumes();
         let alt = self.o.altroot.clone();
         self.etc_upper(root)?;
         let fstab_rel = self.fstab_path(root);
@@ -4660,6 +4744,33 @@ impl<'a> Opener<'a> {
                 continue;
             }
             let Some(d) = self.resolve_spec(&e.spec) else {
+                // On a ZFS volume, which is here but never opened: passed
+                // over where a device that isn't here is.
+                if let Some(vol) = self.volume_of(&e.spec, &volumes) {
+                    let why = format!("is on the ZFS volume {vol}, and volumes aren't opened");
+                    if !self.o.allow_uncovered
+                        && self.degraded.is_empty()
+                        && !opts.iter().any(|o| matches!(*o, "nofail" | "noauto"))
+                    {
+                        return refuse_dev(
+                            "zfs_unhandled",
+                            &e.spec,
+                            format!(
+                                "fstab: {} ({}) {why}: it wouldn't be backed up",
+                                e.file, e.spec
+                            ),
+                        );
+                    }
+                    self.unmounted.push(
+                        Obj::new()
+                            .set("kind", "filesystem")
+                            .set("name", e.spec.as_str())
+                            .set("fstype", e.vfstype.as_str())
+                            .set("why", format!("fstab: {} {why}: not backed up", e.file))
+                            .build(),
+                    );
+                    continue;
+                }
                 let mut why = format!("fstab: {} ({}) isn't on the internal disks", e.file, e.spec);
                 // nofail, or noauto (never mounted at boot: an external
                 // disk's line): its device away is no fault.

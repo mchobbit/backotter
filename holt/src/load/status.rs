@@ -414,17 +414,22 @@ pub(crate) fn copy_marked(
     })
 }
 
-/// Whether --snapshot's A and B name the same snapshot: the same words, or
-/// one's ID (8 characters or more) the start of the other's, with the same
-/// path.  `latest` is only ever itself: which one that is isn't looked up.
+/// Whether --snapshot's A and B may name the same snapshot, with the same
+/// path: the same words, or IDs, one the start of the other.  `latest` may
+/// be any ID's: load never learns which one the archiver took for it.
 fn same_snapshot(a: &str, b: &str) -> bool {
     fn parts(s: &str) -> (&str, &str) {
         let (id, path) = s.split_once(':').unwrap_or((s, ""));
         (id, path.trim_end_matches('/'))
     }
-    let id = |s: &str| s.len() >= 8 && s.bytes().all(|c| c.is_ascii_hexdigit());
+    let id = |s: &str| s.bytes().all(|c| c.is_ascii_hexdigit());
     let ((a, a_path), (b, b_path)) = (parts(a), parts(b));
-    a_path == b_path && (a == b || (id(a) && id(b) && (a.starts_with(b) || b.starts_with(a))))
+    let one = if id(a) && id(b) {
+        a.starts_with(b) || b.starts_with(a)
+    } else {
+        a == b || id(a) || id(b)
+    };
+    a_path == b_path && one
 }
 
 /// --snapshot's SNAP for a message: its ID's first 8 characters.
@@ -3219,8 +3224,8 @@ mod tests {
         );
     }
 
-    /// The same words, or one ID the start of the other's, with the same
-    /// path; `latest` is no ID.
+    /// The same words, or one ID the start of the other, with the same path;
+    /// `latest` may be any ID's.
     #[test]
     fn a_snapshot_by_its_words_or_its_id() {
         let id = "3a91f0c27be845d1a6c2f9e07d4b8153c6e2a07f9d1b4c8e5f30a7b2d9c4e611";
@@ -3231,12 +3236,14 @@ mod tests {
             (id, "3a91f0c2", true),
             (id, &format!("{id}:/"), true),
             (path.as_str(), "3a91f0c2:/mnt/bko-src/", true),
-            (id, "latest", false),
+            (id, "latest", true),
+            (path.as_str(), "latest:/mnt/bko-src", true),
+            (path.as_str(), "latest", false),
             (id, "3a91f0c3", false),
-            // Too short to be sure of.
-            (id, "3a91", false),
+            (id, "3a91", true),
+            (id, "3a92", false),
             (id, path.as_str(), false),
-            ("abcdefgh", "abcdefghi", false),
+            ("latest", "latest~1", false),
         ] {
             assert_eq!(same_snapshot(a, b), same, "{a} {b}");
             assert_eq!(same_snapshot(b, a), same, "{b} {a}");

@@ -498,3 +498,26 @@ fn a_format_that_ended_leaves_no_copy() {
     }
     assert_eq!(r.files(), "B");
 }
+
+/// `latest` can be any backup's name, and nothing asked the repository which:
+/// it is no other one than the ID the copy was made by, nor the other way
+/// round.  Another ID is.
+#[test]
+fn latest_is_no_other_backup() {
+    // The copy fails; its own ID then.
+    let r = Rescue::plain("again-latest");
+    *r.fails.borrow_mut() = Some("rustic-bko");
+    let (code, text, _) = r.go("latest", &CLOSE);
+    assert_eq!(code, EXIT_FAILED, "{text}");
+    r.ok(A, &CLOSE);
+    // An ID, and then no --snapshot: nothing is copied again.
+    let r = Rescue::plain("again-no-snapshot");
+    r.ok(
+        A,
+        &[&ERASE[..], &["--through", "restore", "--commit"]].concat(),
+    );
+    let ran = r.ok("", &["--through", "close", "--commit"]);
+    assert!(!ran.iter().any(|w| w.starts_with("rustic-bko")), "{ran:?}");
+    let (code, text, _) = r.go(B, &["--through", "close", "--commit"]);
+    assert_eq!(code, EXIT_PLAN_PROBLEMS, "{text}");
+}

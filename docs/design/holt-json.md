@@ -2581,10 +2581,11 @@ the rigs see nothing new.
   nothing written, `--only restore` too.  A text run whose plan has format
   make the disks anew first may still find it done: an md array made again
   gives back what it held.  So it asks again before the copy: exit 4, the
-  tree mounted, nothing copied.  It is the same snapshot with the
-  same words (`latest` both times), or with one ID the start of the
-  other's (8 characters or more), and the same path; one reached through
-  a copy of the repository has another ID, so it is another.  Without
+  tree mounted, nothing copied.  It is another snapshot with another path,
+  with two IDs neither of which is the start of the other, or with two
+  words that differ (`latest`, `latest~1`); one reached through
+  a copy of the repository has another ID, so it is another.  `latest` and
+  an ID go on: load never learns which one the archiver took.  Without
   `--repo`, or with marks that name none (an older bko-holt's), the layout
   and the targets alone decide.  After a reboot nothing says which it was:
   bko-rescue's Resume says so (rescue-screens.md, "7. Resume offer").

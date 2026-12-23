@@ -210,6 +210,68 @@ def pid_alive(pid):
     return True
 
 
+def proc_argv(pid):
+    """PID's argv, exactly as it was exec'd, or None (gone, a zombie, or not ours to read): Linux's
+    /proc/PID/cmdline, and where there is no /proc (the Mac, a controller) the kernel's
+    KERN_PROCARGS2, never ps's one line split at its spaces."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            parts = f.read().split(b"\0")
+        if parts and parts[-1] == b"":
+            parts.pop()
+        return [x.decode(errors="replace") for x in parts] or None
+    except OSError:
+        if os.path.isdir("/proc/self"):
+            return None
+    import ctypes
+    import ctypes.util
+    import struct
+    try:
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        mib = (ctypes.c_int * 3)(1, 49, pid)              # CTL_KERN, KERN_PROCARGS2
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0 or size.value < 4:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+            return None
+    except (OSError, AttributeError):
+        return None
+    raw = buf.raw[:size.value]
+    argc = struct.unpack_from("i", raw)[0]
+    rest = raw[4:]
+    at = rest.find(b"\0")                                 # the exec path, then NULs up to argv[0]
+    if at < 0:
+        return None
+    while at < len(rest) and rest[at] == 0:
+        at += 1
+    argv = rest[at:].split(b"\0")[:argc]
+    return [x.decode(errors="replace") for x in argv] if len(argv) == argc else None
+
+
+def proc_zombie(pid):
+    """True when PID has exited and waits to be reaped (a zombie), False when it runs, None when that
+    can't be read: /proc/PID/stat's state, else (no /proc: the Mac) `ps -o stat=`."""
+    try:
+        pid = int(pid)
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            return f.read().rsplit(")", 1)[-1].split()[0] == "Z"
+    except (OSError, IndexError, ValueError, TypeError):
+        if os.path.isdir("/proc/self"):
+            return None
+    import subprocess
+    try:
+        r = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    st = r.stdout.strip()
+    return st.startswith("Z") if r.returncode == 0 and st else None
+
+
 def check_id(kind, s):
     if not isinstance(s, str) or not ID_RE.match(s):
         raise Og2Error(f"{kind} {s!r}: letters, digits, '.', '_' and '-' only (at most 96)")

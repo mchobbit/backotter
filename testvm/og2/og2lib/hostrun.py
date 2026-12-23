@@ -40,7 +40,7 @@ import subprocess
 import sys
 import time
 
-from . import (Og2Error, canonical, guard, host_root, jobs, pid_alive, ram_root, read_json, read_jsonl,
+from . import (Og2Error, canonical, guard, host_root, jobs, pid_alive, proc_zombie, ram_root, read_json, read_jsonl,
                short_host, utc_now, write_json, wt_dir)
 
 POLL_S = float(os.environ.get("OG2_POLL_S") or 30)
@@ -216,11 +216,7 @@ def running(pid):
     """pid_alive, a zombie (exited, not reaped yet: our own child) counting as gone."""
     if not pid_alive(pid):
         return False
-    try:
-        with open(f"/proc/{int(pid)}/stat", encoding="utf-8", errors="replace") as f:
-            return f.read().rsplit(")", 1)[-1].split()[0] != "Z"
-    except (OSError, IndexError, ValueError):
-        return True
+    return proc_zombie(pid) is not True       # unreadable: running (/proc's stat, or the Mac's ps)
 
 
 def end_pids(keep, grace=None, sleep=time.sleep):

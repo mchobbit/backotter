@@ -398,8 +398,11 @@ apart).  A big layer that came in behind the checks waited past cmp-run.sh's BAC
 (30 min) and then held the host for itself: in t2s-20261118T1651-0bf1 gate:loop:linux@chopin
 (13.7 GiB) waited behind qubes43's 16 GiB check, and Chopin ran that one check from 17:27 to
 18:41Z while two others waited 74 min.  First in the line, the layer has its room and the
-checks backfill beside it.  The stop rules are as before: a failed fast gate still starts
-no guest.
+checks backfill beside it.  On a host whose ceiling is under the two loops' reservations
+together (every small one), loop:sparse goes into the line only once loop:linux there has
+ended (`gate.followers`, since 2026-12-23): it can't run beside it, and in the line it held
+the host for itself after those 30 min.  The stop rules are as before: a failed fast gate
+still starts no guest.
 
 GuestTest2's pool starts its guests longest estimated wall first (the plan's estimate: the
 median of the last PASS-like rows, else estimates.tsv; ties in the plan's order), so the

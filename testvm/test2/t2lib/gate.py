@@ -65,7 +65,9 @@ run of the commit, on that host; elsewhere it is SKIP).
                        cmp-run.sh --reserve D M (D from the last rows' RAM peaks).  The small
                        hosts run the same share, so one of them runs it at one key
                        ("one_per_class", class_pass): its PASS stands for the others, in the
-                       plan and as a run starts the layer
+                       plan and as a run starts the layer.  Of two loops that don't fit a
+                       host's ceiling side by side, the smaller starts once the larger has
+                       ended there (followers)
     gate:selftest      on the Mac: t2 self-test and drive.py --self-test, from the run's Mac tree
                        (a composite's: attempt 1 beside its other children, early_selftest)
 
@@ -1428,30 +1430,53 @@ def gate_plan(ctx):
         return None
 
 
+def slow_size(env, c):
+    """Slow cell C's --reserve (reserve_for's D, M); 0, 0 for a layer with none."""
+    try:
+        d, m = reserve_for(entry_or_empty(env.layers, split_cell(c)[0]), env.rows, c)
+        return float(d), float(m)
+    except Exception:   # noqa: BLE001 - a layer with no reserve sorts last
+        return 0.0, 0.0
+
+
 def slow_order(env, cells):
     """The slow CELLS in the order their jobs go into cmp-run.sh's line: the largest --reserve
-    first (reserve_for's D, then M), so the biggest takes the room while it is free and the
+    first (its D, then M), so the biggest takes the room while it is free and the
     smaller ones fit beside it or wait less; then by cell."""
-    def size(c):
-        try:
-            d, m = reserve_for(entry_or_empty(env.layers, split_cell(c)[0]), env.rows, c)
-            return float(d), float(m)
-        except Exception:   # noqa: BLE001 - a layer with no reserve sorts last
-            return 0.0, 0.0
-    return sorted(cells, key=lambda c: (tuple(-x for x in size(c)), c))
+    return sorted(cells, key=lambda c: (tuple(-x for x in slow_size(env, c)), c))
+
+
+def followers(env, order):
+    """{cell: the cell it starts after} among the slow cells ORDER (slow_order's): one whose --reserve
+    doesn't fit its host's ceiling beside the one before it there (on the small hosts loop:sparse beside
+    loop:linux) waits for that one's end here, in no line: in cmp-run.sh's it would be passed for
+    BACKFILL_MAX (30 min) and then hold the host for itself."""
+    from . import facts as factsmod
+    out, on = {}, {}
+    for c in order:
+        host = env.host_for(c)
+        ceil = factsmod.ceiling(env.facts.get(host))
+        d, m = slow_size(env, c)
+        if host in on and ceil is not None:
+            before, d0, m0 = on[host]
+            if d0 + d > ceil[0] + 1e-9 or d0 + m0 + d + m > sum(ceil) + 1e-9:   # (D is memory too: cmp-run.sh)
+                out[c] = before
+        on[host] = (c, d, m)
+    return out
 
 
 def run_layers(ctx, names, part=None, plan=None, env=None, io=None, log=None, on_submitted=None):
     """Run the gate layers NAMES (fast: one after another; slow: all at once, their jobs put
     into cmp-run.sh's line largest first, slow_order: each next one once the one before is in
-    the line, or after SUBMIT_WAIT_S).
+    the line, or after SUBMIT_WAIT_S; but one that doesn't fit beside it on its host after its
+    end, followers).
     {"cells": [entry], "rows": [id], "stops": [text], "stop": None|stop-family|stop-starts,
     "ok": bool, "go": bool, "exit": 0|1}: ok, every layer passed and ran; go, nothing in them
     stops the rest (a slow layer whose host went away under it, host-lost, didn't pass but stops
     nothing: SticTest2 goes on beside it).  Once a run-wide stop rule (RunGuards) has fired, no further layer
-    starts: its entry is outcome not-started, with no row.  ON_SUBMITTED(HOST, NAME): called as
-    each layer's host job is in cmp-run.sh's line (or couldn't start), hostjob.host_job's, or as
-    another run's PASS is taken for it."""
+    starts: its entry is outcome not-started, with no row.  ON_SUBMITTED(HOST, NAME): called once a
+    layer, as its host job is in cmp-run.sh's line (or couldn't start), hostjob.host_job's; at
+    once for a follower, whose place comes later, and for a layer whose PASS is another run's."""
     if env is None:
         if plan is None:
             plan = gate_plan(ctx)
@@ -1467,30 +1492,41 @@ def run_layers(ctx, names, part=None, plan=None, env=None, io=None, log=None, on
         return not_started(env, c) if tripped(env.rs) else fn()
 
     if part == "slow":
-        res, lock = {}, threading.Lock()
+        res, lock, told = {}, threading.Lock(), set()
         put = {c: threading.Event() for c in cells}
+        ended = {c: threading.Event() for c in cells}
         by_job = {(env.host_for(c), split_cell(c)[0]): c for c in cells}
+        order = slow_order(env, cells)
+        after = followers(env, order)
 
         def submitted(host, name):
             c = by_job.get((host, name))
             if c is not None:
                 put[c].set()
-            if on_submitted is not None:
+            with lock:   # (once a layer: a follower's was said as it began to wait, an attempt 2 is no news)
+                news = (host, name) not in told
+                told.add((host, name))
+            if news and on_submitted is not None:
                 on_submitted(host, name)
         env.on_submitted = submitted
 
         def one(c):
             try:
+                if c in after:
+                    env.log(f"{c} starts once {after[c]} has ended: {env.host_for(c)} has no room for both")
+                    submitted(env.host_for(c), split_cell(c)[0])
+                    ended[after[c]].wait()
                 r = guarded(lambda: locked(env, c, lambda: run_cell(env, c)), c)
                 if r.get("outcome") == "adopted":   # (no job of its own to wait for)
                     submitted(env.host_for(c), split_cell(c)[0])
             finally:
                 put[c].set()   # (it ended, or didn't start: the next one goes)
+                ended[c].set()
             with lock:
                 res[c] = r
 
         ths = []
-        for c in slow_order(env, cells):
+        for c in order:
             th = threading.Thread(target=one, args=(c,))
             th.start()
             ths.append(th)

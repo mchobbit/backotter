@@ -1177,6 +1177,43 @@ class Runner(unittest.TestCase):
         finally:
             gate.run_cell, gate.SUBMIT_WAIT_S = saved
 
+    def test_a_loop_that_doesnt_fit_beside_the_larger_starts_after_it(self):
+        """The two loops' reservations are over a small host's ceiling together: the smaller starts
+        once the larger has ended there, in no line until then (cmp-run.sh passes a waiter for 30 min
+        and then holds the host for it).  Its submission is said at once, and once."""
+        def go(ceiling, end="PASS"):
+            said, lock = [], threading.Lock()
+
+            def fake_cell(env, cell, commits=None):
+                name = gate.split_cell(cell)[0]
+                with lock:
+                    said.append(("began", name))
+                env.on_submitted("copland", name)
+                time.sleep(0.3)
+                env.on_submitted("copland", name)       # (attempt 2's job)
+                with lock:
+                    said.append(("ended", name))
+                return {"cell": cell, "verdict": end, "rows": [], "host": "copland"}
+            ctx = Ctx()
+            ctx.hosts, ctx.facts = ["copland"], {"copland": facts("copland")}
+            ctx.facts["copland"]["preflight"] = {"ram": {"ceiling": ceiling}}
+            env, _ = env_with(FakeIO(), ctx=ctx)
+            heard = []
+            with mock.patch.object(gate, "run_cell", fake_cell):
+                r = gate.run_layers(ctx, ["loop:linux", "loop:sparse"], "slow", env=env,
+                                    on_submitted=lambda h, n: (heard.append(n), said.append(("in line", n))))
+            self.assertEqual(sorted(heard), ["loop:linux", "loop:sparse"])
+            self.assertEqual(len(r["cells"]), 2)
+            return [x for x in said if x[0] != "in line"], said, env
+        L, S = "loop:linux", "loop:sparse"
+        order, said, env = go([9.0, 13.1])
+        self.assertEqual(order, [("began", L), ("ended", L), ("began", S), ("ended", S)])
+        self.assertLess(said.index(("in line", S)), said.index(("ended", L)))
+        self.assertIn(f"gate: gate:{S}@copland starts once gate:{L}@copland has ended: copland has no room for both", env.rs.logs)
+        self.assertEqual(go([9.0, 13.1], end="FAIL")[0], order)     # however it ended
+        for ceiling in ([29.0, 23.2], None):        # room for both, or not known: both at once
+            self.assertEqual([x[0] for x in go(ceiling)[0]], ["began", "began", "ended", "ended"], ceiling)
+
     def test_a_layer_another_run_passed_keeps_nobody_waiting_for_its_job(self):
         heard, (env, ctx) = [], env_with(FakeIO())
         with mock.patch.object(gate, "locked", lambda env, c, fn: {"cell": c, "outcome": "adopted", "verdict": "PASS",

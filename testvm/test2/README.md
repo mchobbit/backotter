@@ -409,11 +409,23 @@ rescue/ and gate:rescue.  A private copy holds testvm/, stick/ and holt/ (`SCOPE
 rescue/, so an edit there makes no new copy and no row uncommitted.  gate:rescue, bko-rescue's
 own tests (`gate/rescue-test.sh`, judged by `t2lib/gate_judge_rescue.py`), reads rescue/ as the
 copies' commit has it (`COMMIT_SCOPE`): the plan keys it from there (`keys.CheckoutSource`) and
-the runner puts that commit's rescue/ into the host's copy (`gate.put_rescue`, a `git archive`,
+the runner puts that commit's rescue/ into the host's copy (`gate.put_committed`, a `git archive`,
 so never rescue/target).  It tests committed sources only: with uncommitted files in rescue/ the
 plan says they are not tested.  GateTest2 and SweepTest2 run it; SticTest2's and HoltTest2's gate
 steps don't.  `gate/rescue-pass COMMIT` prints its PASS for a commit's bko-rescue sources, which
 `stick/img-refresh-rescue.sh` asks for before it writes production's rescue-bin.
+
+What gate:holt leaves unchecked.  One of holt's tests that returns early (not root, no tool, no
+file) passes and says so on standard error, and an `#[ignore]`d one gives its reason
+(holt/README.md).  `t2lib/gate_judge_holt.py` reads both from cargo test's output.  A test that
+checked nothing FAILs the layer (its need `skips`) unless `SKIPS_OK` names it; both lists go into
+the row (`extra.skipped`, `extra.ignored`), their counts into the report, with what is new since
+the layer's last PASS (in HoltTest2's report, whose fast gate it is, in short with the cell's
+reasons).  docs/design/holt-json.md, which `the_spec_lists_every_code` compares holt's codes with,
+is COMMIT_SCOPE's other entry: the copies' commit's is put into the copy, and
+`BKO_HOLT_NEED_SPEC=1` fails the test without it.  With `holt/src/load/codes.rs` uncommitted, which
+a commit's protocol can't have yet, that test is left out, the report says so and the row doesn't
+count (`valid: false`).
 
 Unfinished runs and leftovers.  A run that began host work (a `cells-HOST.json`) and
 has no report.txt, changed in the last 12 hours, and holds no lock refuses a new run of its family:

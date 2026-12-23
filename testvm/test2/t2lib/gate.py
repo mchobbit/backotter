@@ -34,12 +34,17 @@ of the calling family starts), a slow one stop-starts.
                        cargo test (--skip golden_), the golden plans in report mode (diff.json goes
                        into extra.plan_diff; a DIFF passes, R23) with their invariants, and
                        redact_dumps over the corpus (and over a host input h1-raw, when the
-                       entry names one: none since F7, the dumps being on no host)
+                       entry names one: none since F7, the dumps being on no host).  A test that
+                       checked nothing FAILs it, but for the few that may (gate_judge_holt.py), and
+                       the note says how many were ignored or checked nothing and what is new since
+                       the last PASS.  docs/design/holt-json.md, which holt's codes are compared
+                       with, is put beside the copy's holt/ as the copy's commit has it
+                       (put_committed)
     gate:rescue        rescue-test.sh, the same for bko-rescue: msrv, cargo test, build, and the
                        terminal tests that need no person (testvm/rescue/pty-test.py,
                        demo-test.py, app-test.py).  rescue/ is in no private copy: it is put
                        beside the copy's testvm/ and holt/ as the copy's commit has it
-                       (put_rescue), so the layer tests committed sources only, as the fork
+                       (put_committed), so the layer tests committed sources only, as the fork
                        layers do.  GateTest2's alone (and so SweepTest2's)
     gate:fork:NAME     testvm/audit/fork-tests.sh --force, run on the Mac, each fork's job
                        on its placed host (with RESERVE its reserve there), BKO_AUDIT_TAG=RUN,
@@ -110,7 +115,7 @@ import sys
 import threading
 import time
 
-from . import DEFAULT_HOSTS, gate_hosts, host_class, parse_utc, utc_now
+from . import DEFAULT_HOSTS, HOLT_SPEC, gate_hosts, host_class, parse_utc, utc_now
 from . import hosts as hosts_table
 from .hostjob import (  # noqa: F401 - host_job and its helpers, as gate.X too
     CMP_RUN, FETCH_SCRIPT, POLL_S, UNKNOWN_MAX, HostIO, JobFailure, _q, guards_of, host_job, host_lost, host_seen,
@@ -119,11 +124,12 @@ from .hostjob import feed_seen as hostjob_feed_seen
 from .gate_judge import (  # noqa: F401 - the judge's names, as gate.X too
     NEED_FAIL, TEXT_MAX, ROOTISH, cut, verdict_of, counts_of, Outcome, harness, CARGO_RESULT,
     CARGO_FAILED, CARGO_ERROR, parse_cargo, parse_steps, parse_kv, parse_diff_json, REDACT_LINE,
-    parse_redact, holt_outcome, REPORT_HEADS, REPORT_TEST, REPORT_BUILD, parse_fork_report,
+    parse_redact, REPORT_HEADS, REPORT_TEST, REPORT_BUILD, parse_fork_report,
     baseline_entry, fork_outcome, GO_RESULT, GO_EVENT, parse_go_v, parse_root_list,
     BINLINE, parse_bincheck, bin_outcome, agreement, loop_outcome,
     selftest_outcome, tail, version_unchecked)
 from .gate_judge_fork import fork_race_outcome, fork_root_core_outcome, fork_root_outcome
+from .gate_judge_holt import holt_outcome
 from .gate_judge_rescue import STEPS as RESCUE_STEPS, rescue_outcome
 from . import gate_judge_selftest as selftest_judge
 
@@ -542,14 +548,32 @@ def _finish(o, host, out, t, tag=None, reserve=None):
 
 # --- the layers ----------------------------------------------------------------------------
 
+HOLT_CODES = "holt/src/load/codes.rs"     # what holt's tests compare HOLT_SPEC's tables with
+
+
+def last_pass(rows, cell):
+    """CELL's newest valid PASS row in ROWS, wherever it ran, or None."""
+    mine = [r for r in rows if r.get("cell") == cell and r.get("kind") == "run" and r.get("valid") is True
+            and r.get("verdict") == "PASS"]
+    return max(mine, key=lambda r: (str(r.get("t") or ""), str(r.get("id") or "")), default=None)
+
+
 def run_holt(env, host, attempt):
     name = "holt"
     e = layer_entry(env.layers, name)
     raw = next((x.get("path") if isinstance(x, dict) else x for x in (e.get("host_inputs") or [])
                 if "h1-raw" in str(x)), None)
+    tree, why = copy_tree(env, host)
+    if not why:
+        why = put_committed(env, host, HOLT_SPEC, tree)[1]
+    if why:
+        return harness(why)
+    # Uncommitted codes, and maybe their rows in the protocol, which a commit can't have yet.
+    no_spec = f"{HOLT_CODES} has uncommitted edits, and {HOLT_SPEC} is the commit's" \
+        if HOLT_CODES in (tree.get("dirty") or {}) else None
     out = env.out_dir(name, attempt)
     cmd = (f"bash {_q(env.copy_path(host) + '/testvm/test2/gate/holt-test.sh')} --out {_q(out)} --ram {_q(env.ram_dir(name, attempt))}"
-           + (f" --raw {_q(raw)}" if raw else ""))
+           + (f" --raw {_q(raw)}" if raw else "") + (f" --no-spec {_q(no_spec)}" if no_spec else ""))
     tag = f"gate:{env.attempt_run(attempt)}:holt"
     res = reserve_for(e, env.rows, "gate:holt", host)
     rc, out, t, why = host_job(env, host, name, attempt, cmd, res, tag,
@@ -567,56 +591,73 @@ def run_holt(env, host, attempt):
         except ValueError:
             diff = None
     info = parse_kv(f.get("info.txt"))
-    o = holt_outcome(parse_steps(f["steps.tsv"]), f, diff, f.get("redact-raw.tsv"), info)
+    o = holt_outcome(parse_steps(f["steps.tsv"]), f, diff, f.get("redact-raw.tsv"), info, last_pass(env.rows, "gate:holt"))
     o.meta["holt"] = {"rustc": info.get("rustc"), "msrv_rustc": info.get("msrv_rustc"), "commit": info.get("commit")}
     return _finish(o, host, out, t, tag, res)
 
 
-RESCUE_MARK = "T2-COMMIT"   # in COPY/rescue: the commit it is of (rescue-test.sh's info.txt names it)
-PUT_RESCUE = r'''
+COMMIT_MARK = "T2-COMMIT"   # in COPY/rescue and COPY/docs: the commit they are of (rescue-test.sh's info.txt names it)
+PUT_COMMITTED = r'''
 set -e
 cd %(copy)s
-t=.rescue.part.$$
+t=.%(top)s.part.$$
 trap 'rm -rf "$t"' EXIT
 mkdir "$t"
 tar -xf - -C "$t"
-echo %(commit)s >"$t/rescue/%(mark)s"
-python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$t/rescue" rescue ||
-    [ "$(cat rescue/%(mark)s)" = %(commit)s ]
+echo %(commit)s >"$t/%(top)s/%(mark)s"
+python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$t/%(top)s" %(top)s ||
+    [ "$(cat %(top)s/%(mark)s)" = %(commit)s ]
 '''
 
 
-def put_rescue(env, host):
-    """rescue/ of the commit HOST's private copy was made from, put into the copy (COPY/rescue)
-    once, by a rename once it is whole: a copy holds SCOPE only, so rescue/'s uncommitted edits
-    are in no copy, dirty map or ID, and are not tested here.  (the commit, None) or (None, why)."""
+def copy_tree(env, host):
+    """What HOST's private copy is (hostrun's tree_info: its commit, its dirty map): (it, None) or
+    (None, why)."""
     copy = env.copy_path(host).rstrip("/")
     try:
-        tree = env.io.script(host, HOST_SCRIPT, {"test2": copy + "/testvm/test2", "env": _host_env(env)}).get("tree")
+        tree = env.io.script(host, HOST_SCRIPT, {"test2": copy + "/testvm/test2", "env": _host_env(env)}).get("tree") or {}
     except (RuntimeError, ValueError) as e:
         return None, f"can't read {host}'s copy: {e}"
-    commit = str((tree or {}).get("commit") or "")
-    if not re.match(r"^[0-9a-f]{40}$", commit):
-        return None, f"the copy on {host} doesn't say what commit it is of ({commit or 'none'})"
-    rc, _, _ = env.io.sh(host, f'test "$(cat {_q(copy + "/rescue/" + RESCUE_MARK)} 2>/dev/null)" = {commit}')
+    if not re.match(r"^[0-9a-f]{40}$", str(tree.get("commit") or "")):
+        return None, f"the copy on {host} doesn't say what commit it is of ({tree.get('commit') or 'none'})"
+    return tree, None
+
+
+def put_committed(env, host, path, tree=None):
+    """PATH, one of COMMIT_SCOPE, of the commit HOST's private copy (TREE, copy_tree's) was made from,
+    put into the copy once, its top-level directory by a rename once it is whole: a copy holds
+    SCOPE only, so PATH's uncommitted edits are in no copy, dirty map or ID, and are not tested
+    here.  (the commit, None) or (None, why)."""
+    copy, top = env.copy_path(host).rstrip("/"), path.split("/", 1)[0]
+    if tree is None:
+        tree, why = copy_tree(env, host)
+        if why:
+            return None, why
+    commit = tree["commit"]
+    rc, _, _ = env.io.sh(host, f'test "$(cat {_q(f"{copy}/{top}/{COMMIT_MARK}")} 2>/dev/null)" = {commit}')
     if rc == 0:
         return commit, None
-    d = os.path.join(env.mac_root, "runs", env.run, "gate", "rescue")
+    d = os.path.join(env.mac_root, "runs", env.run, "gate", top)
     os.makedirs(d, exist_ok=True)
-    tar = os.path.join(d, "rescue.tar")
+    tar = os.path.join(d, top + ".tar")
     try:
-        rc, text = env.io.local(["git", "-C", env.live, "archive", "--format=tar", "-o", tar, commit, "rescue"], timeout=300)
+        rc, text = env.io.local(["git", "-C", env.live, "archive", "--format=tar", "-o", tar, commit, path], timeout=300)
         if rc != 0:
-            return None, f"git archive {commit[:12]} rescue: " + tail(text)
+            return None, f"git archive {commit[:12]} {path}: " + tail(text)
         with open(tar, "rb") as f:
-            rc, text, err = env.io.sh(host, PUT_RESCUE % {"copy": _q(copy), "commit": commit, "mark": RESCUE_MARK},
+            rc, text, err = env.io.sh(host, PUT_COMMITTED % {"copy": _q(copy), "top": top, "commit": commit, "mark": COMMIT_MARK},
                                       timeout=300, input=f.read())
     finally:
         if os.path.exists(tar):
             os.unlink(tar)
     if rc != 0:
-        return None, f"can't put {commit[:12]}'s rescue/ on {host}: " + tail(text + err)
+        return None, f"can't put {commit[:12]}'s {path if '/' in path else path + '/'} on {host}: " + tail(text + err)
     return commit, None
+
+
+def put_rescue(env, host):
+    """rescue/ of the copy's commit, in the copy (put_committed)."""
+    return put_committed(env, host, "rescue")
 
 
 def run_rescue(env, host, attempt):
@@ -1336,6 +1377,8 @@ def run_one(env, cell, attempt_fn):
     name, _ = split_cell(cell)
     if o.note and o.note.startswith(("plan diff not yet accepted", "unproven golden plans", NO_OLD_BUILD, selftest_judge.UNUSUAL)):
         reasons = [o.note] + reasons   # R23: the report names the unaccepted plan diff
+    if getattr(o, "say", None):        # (gate:holt's ignored and skipped tests aren't its last PASS's)
+        reasons = [o.say] + reasons
     cls = {"PASS": "pass", "FLAKY-FAIL": "fail", "FAIL": "fail", "HARNESS": "harness"}.get(o.verdict, "lost")
     if lost:   # the ledger doesn't hold what this entry says: the cell stays due, and the run says so
         cls = "lost"

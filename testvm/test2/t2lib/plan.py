@@ -19,7 +19,7 @@ import re
 import subprocess
 import time
 
-from . import COMMIT_SCOPE, DEFAULT_HOSTS, HARD, canonical, gate_hosts, parse_utc, sha256_hex, utc_now
+from . import DEFAULT_HOSTS, HARD, HOLT_SPEC, canonical, gate_hosts, parse_utc, sha256_hex, utc_now
 from . import bko_git as default_bko_git
 from . import carry, copies, estimates, keys, words
 from . import hosts as hosts_table
@@ -3026,15 +3026,20 @@ class Planner:
         return self.plan
 
     def gate_commit_pass(self, views):
-        """gate:rescue tests rescue/ as the copies' commit has it (keys.CheckoutSource): with other
-        files of it in the checkout, the cell's reasons and a note say what isn't tested."""
-        v = next((x for x in views if x.cell == "gate:rescue" and x.res), None)
-        if v is None or not self.ctx.head or not os.path.isdir(os.path.join(self.ctx.checkout, *COMMIT_SCOPE)):
-            return
-        n = len(self.wt_names(COMMIT_SCOPE))
-        if n:
-            v.pc.reasons.append(f"tests rescue/ at {self.ctx.head[:7]}: {n} uncommitted file(s) there are not tested")
-            self.notes.append(f"{n} uncommitted file(s) in rescue/ are not tested: gate:rescue takes it from a commit")
+        """gate:rescue tests rescue/, and gate:holt reads bko-holt's JSON protocol, as the copies' commit
+        has them (keys.CheckoutSource): with something else there in the checkout, the cell's
+        reasons and a note say what isn't tested."""
+        for cell, root in (("gate:rescue", "rescue"), ("gate:holt", HOLT_SPEC)):
+            v = next((x for x in views if x.cell == cell and x.res), None)
+            if v is None or not self.ctx.head or not os.path.exists(os.path.join(self.ctx.checkout, root)):
+                continue
+            n = len(self.wt_names((root,)))
+            if n and root == HOLT_SPEC:
+                v.pc.reasons.append(f"reads {root} at {self.ctx.head[:7]}: its uncommitted edit is not tested")
+                self.notes.append(f"the uncommitted edit of {root} is not tested: {cell} takes it from a commit")
+            elif n:
+                v.pc.reasons.append(f"tests {root}/ at {self.ctx.head[:7]}: {n} uncommitted file(s) there are not tested")
+                self.notes.append(f"{n} uncommitted file(s) in {root}/ are not tested: {cell} takes it from a commit")
 
     def stale_pass(self, views):
         w = self.w

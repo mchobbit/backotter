@@ -32,8 +32,9 @@ working tree or a private copy, MapSource([...]) for Test1 rows whose
 testvm/stictest1 came from one tree and testvm from another.  Sources see
 only testvm/, stick/ and holt/, less __pycache__/, *.pyc, .DS_Store and
 holt/target/: what a private copy holds.  CheckoutSource (the planner's) and
-the source of a copy (hostrun.HostCtx.source) see rescue/ too, which only
-gate:rescue names, as a commit has it.
+the source of a copy (hostrun.HostCtx.source) see COMMIT_SCOPE's too, as a
+commit has them: rescue/, which only gate:rescue names, and
+docs/design/holt-json.md, which only gate:holt does.
 
 Spec files (one per family; P3, P4 and P5 own them):
     stic  testvm/test2/stic/manifests.json   one entry per check (stic:GUEST)
@@ -220,7 +221,8 @@ def diff_inputs(old, new):
 # --- sources ----------------------------------------------------------------------
 
 def _in_scope(path, scope):
-    return not scope or path.split("/", 1)[0] in scope
+    """Whether PATH is under one of SCOPE's top-level names, or is one of its files."""
+    return not scope or path.split("/", 1)[0] in scope or path in scope
 
 
 class TreeSource:
@@ -385,7 +387,7 @@ class GitSource:
 
 class CheckoutSource(TreeSource):
     """A checkout as a run of it would read it: SCOPE's files from the working tree, whose
-    private copies hold them so, and COMMIT_SCOPE's (rescue/) as COMMIT has them, whatever the
+    private copies hold them so, and COMMIT_SCOPE's (rescue/, ...) as COMMIT has them, whatever the
     working tree has there.  No such files where ROOT is no git checkout, or COMMIT isn't in it."""
 
     def __init__(self, root, commit="HEAD"):

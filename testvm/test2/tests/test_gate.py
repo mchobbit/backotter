@@ -223,8 +223,8 @@ class LayersJson(unittest.TestCase):
             self.assertEqual(r.inputs.get("plumbing", {}), {}, cell)   # nor plumbing
             row = {"inputs": r.inputs, "groups": r.groups, "key": r.key}
             # gate:holt keys every file of holt/** but the corpus (~110 B each), and the corpus
-            # (309 files, 2026-11-27, two or so a guest) and og2's fixtures as one tree: input each, so
-            # a dump or a finding added grows no row: its budget is larger.  gate:selftest's unit tests and fixtures are two tree:
+            # (309 files, 2026-11-27, two or so a guest) and the tests' fixtures as one tree: input each,
+            # so a dump or a finding added grows no row: its budget is larger.  gate:selftest's unit tests and fixtures are two tree:
             # inputs, so a test added grows no row (6.9 KiB, 2026-11-19; one input a file took 40
             # KiB).  Each whole row, at the most fails a row holds, still fits a ledger line.
             budget = 40 * 1024 if cell == "gate:holt" else 24 * 1024
@@ -250,11 +250,11 @@ class LayersJson(unittest.TestCase):
         h = r.inputs["harness"]
         self.assertTrue(h.get("tree:holt/tests/corpus/**", "").startswith("dir:"), h.get("tree:holt/tests/corpus/**"))
         self.assertEqual([p for p in h if p.startswith("holt/tests/corpus/")], [])
-        # og2's fixtures too (one or more a finding): smoke 0's new ones took the row over its budget
-        og2 = "tree:holt/tests/fixtures/og2/**"
-        self.assertTrue(h.get(og2, "").startswith("dir:"), h.get(og2))
-        self.assertEqual([p for p in h if p.startswith("holt/tests/fixtures/og2/")], [])
-        self.assertTrue([p for p in h if p.startswith("holt/tests/fixtures/d9/")])
+        # the tests' fixtures too (og2's: one or more a finding), which took the row over its budget
+        fixtures = "tree:holt/tests/fixtures/**"
+        self.assertTrue(h.get(fixtures, "").startswith("dir:"), h.get(fixtures))
+        self.assertEqual([p for p in h if p.startswith("holt/tests/fixtures/")], [])
+        self.assertIn("holt/tests/common/skip.rs", h)
         self.assertIn("holt/src/boot.rs", h)
         self.assertIn("holt/Cargo.toml", h)
         self.assertIn("testvm/test2/gate/holt-test.sh", h)
@@ -524,7 +524,7 @@ class Parsers(unittest.TestCase):
         in the tree that is a broken copy, a FAIL, never a PASS on cargo test alone."""
         o = self.holt("steps-pass.tsv")
         self.assertEqual(o.needs, {"msrv": "FAIL", "cargo-test": "PASS", "golden-plans": "FAIL", "invariants": "FAIL",
-                                   "redact-dumps": "FAIL"})
+                                   "redact-dumps": "FAIL", "skips": "PASS"})
         self.assertEqual(o.verdict, "FAIL")
         self.assertIn("msrv: didn't run", o.fails)            # a steps.tsv from before the msrv step
         self.assertTrue(any(f.startswith("golden-plans: skipped") for f in o.fails), o.fails)
@@ -535,7 +535,7 @@ class Parsers(unittest.TestCase):
     def test_holt_full_pass_and_diff(self):
         o = self.holt("steps-full.tsv", diff="diff-clean.json", corpus="redact-corpus-pass.log", raw="redact-raw-pass.tsv")
         self.assertEqual(o.needs, {"msrv": "PASS", "cargo-test": "PASS", "golden-plans": "PASS", "invariants": "PASS",
-                                   "redact-dumps": "PASS"})
+                                   "redact-dumps": "PASS", "skips": "PASS"})
         self.assertEqual(o.verdict, "PASS")
         self.assertEqual(o.extra["plan_diff"], {})
         self.assertEqual(o.extra["redact"], "raw 3 ok; corpus 3 ok")
@@ -543,7 +543,7 @@ class Parsers(unittest.TestCase):
         self.assertEqual(d.needs["golden-plans"], "DIFF")
         self.assertEqual(d.verdict, "PASS")                              # R23: a DIFF doesn't fail the gate
         self.assertEqual(sorted(d.extra["plan_diff"]), ["fedora44", "rocky10-raid5"])
-        self.assertEqual(d.note, "plan diff not yet accepted: fedora44, rocky10-raid5")
+        self.assertTrue(d.note.startswith("plan diff not yet accepted: fedora44, rocky10-raid5; "), d.note)
         self.assertEqual(d.extra["invariants_skipped"], {"debian13": 1})   # counts; messages stay on the host
 
     def test_holt_on_the_h1_corpus_from_chopin(self):
@@ -556,7 +556,7 @@ class Parsers(unittest.TestCase):
                               gate.parse_kv(fx("holt", "corpus", "info.txt")))
         self.assertEqual(o.verdict, "PASS")
         self.assertEqual(o.needs, {"msrv": "PASS", "cargo-test": "PASS", "golden-plans": "PASS", "invariants": "PASS",
-                                   "redact-dumps": "PASS"})
+                                   "redact-dumps": "PASS", "skips": "PASS"})
         self.assertEqual(o.extra["cargo"]["passed"], 249)
         self.assertEqual(o.extra["corpus"], 45)
         self.assertEqual(o.extra["redact"], "corpus 45 ok")
@@ -591,7 +591,7 @@ class Parsers(unittest.TestCase):
         o = gate.holt_outcome(gate.parse_steps(steps), logs, fx_json("holt", "diff-clean.json"),
                               fx("holt", "redact-raw-pass.tsv"), info)
         self.assertEqual(o.needs, {"msrv": "FAIL", "cargo-test": "PASS", "golden-plans": "PASS", "invariants": "PASS",
-                                   "redact-dumps": "PASS"})
+                                   "redact-dumps": "PASS", "skips": "PASS"})
         self.assertEqual(o.verdict, "FAIL")
         self.assertEqual(o.fails, ["msrv: holt no longer builds on its rust-version 1.85 (rustc 1.85.1 (4eb161250 "
                                    "2025-03-15)): `let` expressions in this position are unstable"])
@@ -887,7 +887,7 @@ class FakeIO:
             if data.get("append"):
                 self.rows += data["append"]
                 return {"ids": [[f"{host}-20261108T050000Z-{len(self.rows):08x}", True] for _ in data["append"]]}
-        return {}
+        return {"tree": {"commit": "c" * 40, "dirty": {}}}
 
     def local(self, argv, cwd=None, env=None, timeout=None):
         return 0, ""

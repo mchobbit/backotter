@@ -5,7 +5,7 @@
 #
 # Usage (on a KVM test host, as m, from a private copy, under
 # ~/backotter-work/cmp-run.sh --reserve 2 4; t2lib/gate.py starts it so):
-#   holt-test.sh --out DIR [--ram DIR] [--raw DIR] [--holt DIR]
+#   holt-test.sh --out DIR [--ram DIR] [--raw DIR] [--holt DIR] [--no-spec WHY]
 #   holt-test.sh --check [--holt DIR]
 #
 #   --out DIR   the layer's results, on this host (HOST_ROOT/runs/RUN/gate/holt):
@@ -18,7 +18,13 @@
 #               however the run ends
 #   --raw DIR   the raw dumps (HOST_ROOT/h1-raw, Chopin only): redact_dumps
 #               runs over them too; only per-guest ok or FAIL leaves private/
-#   --holt DIR  the holt tree (default: the copy's, ../../../holt from here)
+#   --holt DIR  the holt tree (default: the copy's, ../../../holt from here), with
+#               docs/design/holt-json.md beside it (HOLT/../docs: gate.py puts
+#               the copy's commit's there)
+#   --no-spec WHY
+#               leave out the test that compares holt's codes with that file,
+#               the_spec_lists_every_code (gate.py: the codes have uncommitted
+#               edits, and the file is a commit's); WHY goes into info.txt
 #   --check     resolve and check the toolchains as a run would (the refusals
 #               below), print them and each step's command, run nothing
 #
@@ -37,8 +43,10 @@
 #   msrv           cargo +MSRV check --locked --offline --lib --bins: the library
 #                  and binaries (not the tests) still build on holt's declared
 #                  rust-version (Debian trixie's rustc 1.85, distro builds)
-#   cargo-test     cargo test --locked --offline -- --skip golden_  (every
-#                  target; the golden plans' tests are the next step's)
+#   cargo-test     BKO_HOLT_NEED_SPEC=1 cargo test --locked --offline --
+#                  --skip golden_  (every target; the golden plans' tests are
+#                  the next step's; without docs/design/holt-json.md the test
+#                  that reads it fails, unless --no-spec)
 #   golden-plans   BKO_HOLT_GOLDEN=report BKO_HOLT_PLANS_OUT=OUT/plans
 #                  cargo test --test golden_plans -- --nocapture: differences
 #                  go to plans/diff.json, only invariant violations fail
@@ -47,8 +55,9 @@
 # A step whose test file, corpus or raw dumps aren't there is "skip" with
 # the reason as its NOTE.  info.txt: the copy's COMMIT, toolchain, rustc and
 # cargo (the steps' toolchain), msrv_toolchain, msrv_rustc, msrv_cargo,
-# rust_version, step.NAME (the toolchain each step ran on, with its rustc), the
-# RAM directory's peak (ram_peak_kib, sampled every 0.2 s).
+# rust_version, no_spec (--no-spec's WHY), step.NAME (the toolchain each step
+# ran on, with its rustc), the RAM directory's peak (ram_peak_kib, sampled every
+# 0.2 s).
 #
 # Exit: 0 when every step ran to its end (steps.tsv says how each went);
 # 2 when it refused (no cargo, a cargo that isn't rustup's proxy, a toolchain
@@ -63,15 +72,16 @@ here=$(cd "$(dirname "$0")" && pwd)
 die() { echo "holt-test: $*" >&2; exit 2; }
 log() { echo "$(date -u '+%H:%M:%S') holt-test: $*"; }
 
-out="" ram="" raw="" holt=$here/../../../holt check=""
+out="" ram="" raw="" holt=$here/../../../holt check="" no_spec=""
 while [[ $# -gt 0 ]]; do
     case $1 in
         --out) out=${2:-}; shift 2 ;;
         --ram) ram=${2:-}; shift 2 ;;
         --raw) raw=${2:-}; shift 2 ;;
         --holt) holt=${2:-}; shift 2 ;;
+        --no-spec) no_spec=${2:-}; [[ -n $no_spec ]] || die "--no-spec says why"; shift 2 ;;
         --check) check=1; shift ;;
-        *) die "usage: holt-test.sh --out DIR [--ram DIR] [--raw DIR] [--holt DIR] | --check [--holt DIR]" ;;
+        *) die "usage: holt-test.sh --out DIR [--ram DIR] [--raw DIR] [--holt DIR] [--no-spec WHY] | --check [--holt DIR]" ;;
     esac
 done
 [[ -n $out || -n $check ]] || die "no --out DIR"
@@ -113,11 +123,13 @@ msrv_mm=${BASH_REMATCH[1]}.${BASH_REMATCH[2]}
     die "the MSRV toolchain $msrv_tc is Rust $msrv_mm, holt/Cargo.toml's rust-version is $rv: move HOLT_MSRV_TOOLCHAIN's default here (and holt/clippy.toml's msrv) with the rust-version"
 
 C=("$cargo" "+$tc" test --locked --offline)
+left_out=(--skip golden_)     # of cargo-test
+[[ -z $no_spec ]] || left_out+=(--skip the_spec_lists_every_code)
 M=("$cargo" "+$msrv_tc" check --locked --offline --lib --bins)
 if [[ -n $check ]]; then
     printf '%s\n' "holt=$holt" "toolchain=$tc" "rustc=$tc_rustc" "cargo=$tc_cargo" \
         "msrv_toolchain=$msrv_tc" "msrv_rustc=$msrv_rustc" "msrv_cargo=$msrv_cargo" "rust_version=$rv" \
-        "msrv: ${M[*]}" "cargo-test: ${C[*]} -- --skip golden_" \
+        "msrv: ${M[*]}" "cargo-test: ${C[*]} -- ${left_out[*]}" \
         "golden-plans: ${C[*]} --test golden_plans -- --nocapture" \
         "redact-raw: ${C[*]} --test redact_dumps -- --nocapture" \
         "redact-corpus: ${C[*]} --test redact_dumps -- --nocapture"
@@ -161,7 +173,8 @@ sampler=$!
 
 export CARGO_TARGET_DIR=$ram/target TMPDIR=$ram/tmp CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0
 export PYTHONDONTWRITEBYTECODE=1
-unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER BKO_HOLT_DUMPS BKO_HOLT_DUMPS_ALL BKO_HOLT_GOLDEN BKO_HOLT_PLANS_OUT
+unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER BKO_HOLT_DUMPS BKO_HOLT_DUMPS_ALL BKO_HOLT_GOLDEN BKO_HOLT_PLANS_OUT \
+    BKO_HOLT_NEED_SPEC BKO_HOLT_NEED_ROOT BS2_PLAN_JOBS
 {
     echo "holt=$holt"
     echo "commit=$(head -n 1 "$holt/../COMMIT" 2>/dev/null)"
@@ -172,6 +185,7 @@ unset RUSTFLAGS CARGO_ENCODED_RUSTFLAGS RUSTC_WRAPPER BKO_HOLT_DUMPS BKO_HOLT_DU
     echo "msrv_rustc=$msrv_rustc"
     echo "msrv_cargo=$msrv_cargo"
     echo "rust_version=$rv"
+    [[ -z $no_spec ]] || echo "no_spec=$no_spec"
     echo "host=$(hostname -s)"
     echo "ram=$ram"
 } >"$out/info.txt"
@@ -200,7 +214,7 @@ skip() {  # NAME WHY
 has_dumps() { [[ -d $1 ]] && [[ -n $(find "$1" -name src.json -print -quit 2>/dev/null) ]]; }
 
 step msrv "$out/msrv.log" "$msrv_tc" "${M[@]}"
-step cargo-test "$out/cargo-test.log" "$tc" "${C[@]}" -- --skip golden_
+step cargo-test "$out/cargo-test.log" "$tc" env BKO_HOLT_NEED_SPEC=1 "${C[@]}" -- "${left_out[@]}"
 if [[ -f $holt/tests/golden_plans.rs ]]; then
     step golden-plans "$out/golden.log" "$tc" env BKO_HOLT_GOLDEN=report BKO_HOLT_PLANS_OUT="$ram/plans" \
         "${C[@]}" --test golden_plans -- --nocapture

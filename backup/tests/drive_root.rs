@@ -87,8 +87,13 @@ mod linux {
         format!("bkobdr{pid}")
     }
 
+    /// The tool NAME, wherever the caller's `PATH` leads.
+    fn tool(name: &str) -> Command {
+        Command::new(bko_backup::tool::which(name).unwrap_or_else(|| name.into()))
+    }
+
     fn sh(args: &[&str]) -> String {
-        let out = Command::new(args[0]).args(&args[1..]).output().unwrap();
+        let out = tool(args[0]).args(&args[1..]).output().unwrap();
         assert!(
             out.status.success(),
             "{args:?}: {}",
@@ -117,7 +122,7 @@ mod linux {
                 &["dmsetup", "remove", "--retry", &self.dm],
                 &["losetup", "-d", &self.under],
             ] {
-                let _ = Command::new(args[0]).args(&args[1..]).status();
+                let _ = tool(args[0]).args(&args[1..]).status();
             }
         }
     }
@@ -125,7 +130,7 @@ mod linux {
     impl Dev {
         /// `dmsetup ACTION`, TABLE its standard input.
         fn table(&self, action: &str, table: &str) {
-            let mut c = Command::new("dmsetup")
+            let mut c = tool("dmsetup")
                 .args([action, &self.dm])
                 .stdin(Stdio::piped())
                 .spawn()
@@ -297,6 +302,8 @@ mod linux {
                 id.and_then(|id| r.check(&[id], ReadData::All))
                     .map(|c| {
                         let d = c.findings.damaged();
+                        // Whatever else it found would hide a fault here.
+                        assert_eq!(c.passed, d.is_empty(), "{:?}", c.findings.errors);
                         d.iter().map(|p| (*p).to_string()).collect()
                     })
                     .map_err(|e| e.to_string()),

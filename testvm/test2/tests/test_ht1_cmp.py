@@ -2,7 +2,8 @@
 testvm/holttest1d/README.md, "Comparison runs"): HT_SOURCE_REDUMP (ht1-lib.sh's
 ht_redump_parse and ht_redump, called by ht1.sh and ht1-bsd.sh), HT_NO_T2_ROW,
 ht1.sh's HT_KEY_FILE_FROM, HT_NEW_PASSPHRASE (KL-M's option (b)), HT_GUEST_KEY and
-HT_PROBE (R11, ~/backotter-work/r10-r11-cmp) and ht1-bsd.sh's HT_VARIANT=bootunread.
+HT_PROBE (R11, ~/backotter-work/r10-r11-cmp) and ht1-bsd.sh's HT_VARIANT=bootunread;
+ht1-offline.sh's HT_NO_T2_ROW, and its refusal of the others.
 The drivers' blocks and functions run in bash with a fake ssh: no VM, no root, no host."""
 
 import json
@@ -20,6 +21,7 @@ from t2lib import keys  # noqa: E402
 
 HOLT = TESTS.parent.parent / "holttest1d"
 HT1, BSD, LIB = HOLT / "ht1.sh", HOLT / "ht1-bsd.sh", HOLT / "ht1-lib.sh"
+OFF = HOLT / "ht1-offline.sh"
 FREEBSD_BOOT = "83bd6b9d-7f41-11dc-be0b-001560b84f0f"
 
 
@@ -53,13 +55,15 @@ class Cells(unittest.TestCase):
              (BSD, b"HT_KEY_FILE_FROM"), (BSD, b"bu_kf"), (LIB, b"ht_redump"), (LIB, b"REDUMP_"),
              (HT1, b"HT_GUEST_KEY"), (HT1, b"HT_PROBE"), (HT1, b"ht_probe"), (HT1, b"[[ -n $PROBE ]]"),
              (HT1, b"HT_NEW_PASSPHRASE"), (HT1, b"NEWPASS"), (HT1, b"newpass_add"), (HT1, b"rebuild-newpass"),
-             (BSD, b"HT_NEW_PASSPHRASE"))
+             (BSD, b"HT_NEW_PASSPHRASE"), (OFF, b"HT_NO_T2_ROW"), (OFF, b"HT_SOURCE_REDUMP"), (OFF, b"HT_KEY_FILE_FROM"),
+             (OFF, b"HT_NEW_PASSPHRASE"), (OFF, b"HT_GUEST_KEY"), (OFF, b"HT_PROBE"))
 
     def test_no_cell_keys_them(self):
         for p, word in self.WORDS:
             data = p.read_bytes()
             self.assertIn(word, data, p.name)
-            for variant in (None, "bigger", "oneshot", "degraded", "img", "reformat-ext4", "bs2", "json", "rescue", "espfmt"):
+            for variant in (None, "bigger", "oneshot", "degraded", "img", "reformat-ext4", "bs2", "json", "rescue", "espfmt",
+                            "refuse"):
                 self.assertNotIn(word, keys.only_text(data, variant), (p.name, word, variant))
 
     def test_the_variant_lines_are_as_they_were(self):
@@ -175,7 +179,7 @@ class NoRow(unittest.TestCase):
         return bash(script, {} if value is None else {"HT_NO_T2_ROW": value})
 
     def test_no_row(self):
-        for path in (HT1, BSD):
+        for path in (HT1, BSD, OFF):
             self.assertEqual(self.row(path, None).stdout, "row\n")
             r = self.row(path, "1")
             self.assertEqual((r.stdout, r.returncode), ("", 0), r)
@@ -185,13 +189,43 @@ class NoRow(unittest.TestCase):
 
     def test_it_comes_after_the_drivers_own(self):
         # (Its ht_t2_row is the last one defined before the run starts.)
-        for path in (HT1, BSD):
+        for path in (HT1, BSD, OFF):
             text = path.read_text()
             head = text[:text.index("\nht_paths")]
             last = head.rindex("ht_t2_row() {")
             self.assertLess(head.rindex("# t2-only: no-t2-row"), last, path.name)
             self.assertGreater(head.index("# t2-only-end", last), last)
             self.assertNotIn("# t2-only:", head[head.rindex("# t2-only: no-t2-row") + 1:last], path.name)
+
+
+class Offline(unittest.TestCase):
+    """ht1-offline.sh (Redox, Sculpt, Qubes OS; ht1.sh hands them over before it reads its
+    settings) refuses the comparison settings it doesn't do, before anything is made."""
+
+    SETTINGS = (("redump", "HT_SOURCE_REDUMP", "base=/x/bko-holt"), ("key-file-from", "HT_KEY_FILE_FROM", "boot"),
+                ("new-passphrase", "HT_NEW_PASSPHRASE", "1"), ("guest-key", "HT_GUEST_KEY", "/x/key"),
+                ("probe", "HT_PROBE", "/x/probe.sh"))
+
+    def test_refused(self):
+        for name, var, value in self.SETTINGS:
+            (block,) = blocks(OFF, name)
+            r = bash("set -uo pipefail\n" + block, {var: value})
+            self.assertEqual((r.returncode, r.stdout), (2, ""), (var, r))
+            self.assertIn(f"{var}: ", r.stderr)
+            self.assertIn("not ht1-offline.sh's", r.stderr)
+            self.assertEqual(bash("set -uo pipefail\n" + block).returncode, 0, var)
+            self.assertEqual(bash("set -uo pipefail\n" + block, {var: ""}).returncode, 0, var)
+
+    def test_before_anything_is_made(self):
+        # (After the lib, whose ht_t2_row HT_NO_T2_ROW=1's replaces; before ht_paths and
+        # ht_begin, which make the run's directories.)
+        text = OFF.read_text()
+        lib, made = text.index('\n. "$HERE/ht1-lib.sh"\n'), text.index("\nht_paths")
+        self.assertLess(made, text.index("\nht_begin"))
+        for name, _, _ in self.SETTINGS + (("no-t2-row", "", ""),):
+            at = text.index(f"\n# t2-only: {name}\n")
+            self.assertLess(lib, at, name)
+            self.assertLess(text.index("\n# t2-only-end\n", at), made, name)
 
 
 class KeyFileFrom(unittest.TestCase):
@@ -293,12 +327,15 @@ class NewPassphrase(unittest.TestCase):
     def test_settings(self):
         self.assertEqual(self.settings().stdout, "[]\n")
         good = {"HT_NEW_PASSPHRASE": "1", "K": "boot", "HT_NO_T2_ROW": "1"}
-        for change in ({}, {"K": "format"}, {"K": "mount"}, {"K": "restore"}, {"K": "close"},
+        for change in ({}, {"K": "format"}, {"K": "mount"}, {"K": "restore"},
                        {"HT_THROUGH": "boot"}, {"HT_THROUGH": "close"}):
             r = self.settings(**dict(good, **change))
             self.assertEqual((r.stdout, r.returncode), ("[1]\n", 0), (change, r))
+        # (close: the boot stage gets no --key-file, so its key step is the same for either
+        # bko-holt, one keyslot left.)
         for change, said in (({"HT_NEW_PASSPHRASE": "yes"}, "1 or unset"), ({"HT_NEW_PASSPHRASE": "0"}, "1 or unset"),
                              ({"K": ""}, "not none"), ({"K": "partition"}, "not partition"), ({"K": "assemble"}, "not assemble"),
+                             ({"K": "close"}, "not close"),
                              ({"HT_NO_T2_ROW": ""}, "HT_NO_T2_ROW=1"), ({"HT_NO_T2_ROW": "0"}, "HT_NO_T2_ROW=1"),
                              ({"HT_THROUGH": "restore"}, "HT_THROUGH=restore"), ({"HT_THROUGH": "partition"}, "HT_THROUGH")):
             r = self.settings(**dict(good, **change))

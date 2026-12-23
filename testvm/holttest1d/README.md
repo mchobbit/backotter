@@ -1610,13 +1610,15 @@ Settings for the fsmeta/judge comparisons of one bko-holt against another
 inside; the user approved the comparisons 2026-12-23).  No Test2 cell
 sets them: their lines are `# t2-only:` blocks (`redump`, `no-t2-row`,
 `key-file-from`, `new-passphrase`, `bootunread`, `guest-key`, `probe`) in
-ht1.sh, ht1-bsd.sh and ht1-lib.sh, which key no cell
-(`testvm/test2/tests/test_ht1_cmp.py` tests them).
+ht1.sh, ht1-bsd.sh, ht1-offline.sh and ht1-lib.sh, which key no cell
+(`testvm/test2/tests/test_ht1_cmp.py` tests them).  ht1-offline.sh, which
+ht1.sh hands `redox`, `sculpt*` and `qubes*` before it reads them, takes
+`HT_NO_T2_ROW` and refuses the others (exit 2) before anything is made.
 
-- `HT_NO_T2_ROW=1` (ht1.sh, ht1-bsd.sh): the run writes no Test2 ledger
-  row.  Every comparison run sets it: rows_holt's DEBUG_ENV knows neither
-  `HT_SOURCE_PREP` nor `HT_HOLT_BIN`, so such a run's row, a planned FAIL
-  too, would count for its cell.
+- `HT_NO_T2_ROW=1` (ht1.sh, ht1-bsd.sh, ht1-offline.sh): the run writes
+  no Test2 ledger row.  Every comparison run sets it: rows_holt's
+  DEBUG_ENV knows neither `HT_SOURCE_PREP` nor `HT_HOLT_BIN`, so such a
+  run's row, a planned FAIL too, would count for its cell.
 - `HT_SOURCE_REDUMP='NAME=FILE[:off] ...'` (ht1.sh, ht1-bsd.sh): after the
   source's dump, in the same boot, the source is dumped again by each FILE
   (an absolute path on the host: another bko-holt build), with the main
@@ -1635,8 +1637,10 @@ ht1.sh, ht1-bsd.sh and ht1-lib.sh, which key no cell
   containers are made with load's temporary key, which the boot stage's
   key step removes.  With no `--key-file` to leave out, the run is HARNESS.
 - `HT_NEW_PASSPHRASE=1` (ht1.sh; with `HT_KEY_FILE_FROM` at format, mount,
-  restore, boot or close, and `HT_NO_T2_ROW=1`): assemble's prompt for a
-  new passphrase, emulated on a container that has none (KL-M's option (b),
+  restore or boot, and `HT_NO_T2_ROW=1`; not close, which leaves the boot
+  stage no `--key-file`, so its key step leaves one keyslot whichever
+  bko-holt runs it): assemble's prompt for a new passphrase, emulated on
+  a container that has none (KL-M's option (b),
   on chimera-uefi).  Load asks for one beside its temporary key where GRUB
   reads /boot through the container or the encrypt hook opens it with a key
   file of its own, and ht1's ssh can't answer it.  Between the restore and

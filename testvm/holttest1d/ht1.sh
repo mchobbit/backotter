@@ -405,14 +405,17 @@ kff_split() {  # FLAG...
 # passphrase) in a keyslot of its own: cryptsetup luksAddKey --key-file=THAT KEY, with
 # that luksFormat's own --pbkdf options (and LUKS2's --hash=), as the prompt's luksAddKey
 # has them.  It tests the boot stage's key step beside a key the user keeps (the
-# temporary key's removal), not the prompt.  It goes with HT_KEY_FILE_FROM at a stage
-# after assemble and with HT_NO_T2_ROW=1: such a run is not its cell's.  (No Test2 cell
-# sets it.)
+# temporary key's removal), not the prompt.  It goes with HT_KEY_FILE_FROM at format,
+# mount, restore or boot (the first three read no --key-file, so they act as boot does),
+# not close: the boot stage would then have no --key-file, and its key step (the restored
+# key file added unless it opens the container, then the temporary key removed) leaves
+# one keyslot whichever bko-holt runs it, so the run could show nothing; and with
+# HT_NO_T2_ROW=1: such a run is not its cell's.  (No Test2 cell sets it.)
 NEWPASS=""
 if [[ -n ${HT_NEW_PASSPHRASE:-} ]]; then
     [[ $HT_NEW_PASSPHRASE == 1 ]] || { echo "HT_NEW_PASSPHRASE: 1 or unset, not $HT_NEW_PASSPHRASE" >&2; exit 2; }
-    case $KFF in format|mount|restore|boot|close) ;;
-        *) echo "HT_NEW_PASSPHRASE goes with HT_KEY_FILE_FROM=format, mount, restore, boot or close (assemble without --key-file, so with load's temporary key), not ${KFF:-none}" >&2; exit 2 ;;
+    case $KFF in format|mount|restore|boot) ;;
+        *) echo "HT_NEW_PASSPHRASE goes with HT_KEY_FILE_FROM=format, mount, restore or boot (assemble without --key-file, so with load's temporary key, and the boot stage with it), not ${KFF:-none}" >&2; exit 2 ;;
     esac
     [[ ${HT_NO_T2_ROW:-} == 1 ]] || { echo "HT_NEW_PASSPHRASE goes with HT_NO_T2_ROW=1" >&2; exit 2; }
     case ${HT_THROUGH:-} in ""|boot|close) ;;

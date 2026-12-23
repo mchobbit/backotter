@@ -2082,7 +2082,13 @@ whole-disk md5 the same before and after, no partition record or lock.
     `run.json` beside the sessions names them and its pid; a bko-rescue
     started again follows it ("A restore is still running", Follow it),
     with no Try again (its arguments were the other session's), and wipes
-    them once it ends, or at once when its pid is gone.
+    them once it ends, or at once when its pid is gone.  Since 2026-12-23
+    `run.json` also says how many runs come after this one (`steps_left`)
+    and what those before it did (`done`, `skipped`): the runs to come are
+    in the other bko-rescue's memory alone, so a followed run ends in Done
+    only when it was the last (rescue-screens.md, "10d. A followed step's
+    end").  Before, a followed `--only partition` ended in Done, with
+    Restart.
 - **Found, fixed:** Start again's Review planned `--only partition`,
   which under `--json` is that stage's run (events), not a plan document:
   against the real bko-holt Review would fail.  It plans `--through plan`

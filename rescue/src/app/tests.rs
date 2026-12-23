@@ -115,6 +115,12 @@ struct Seen {
     /// the scenario's: its argument, how many came before.
     review_plan: Option<fn(usize, String) -> String>,
     review_plans: usize,
+    /// The processes that are there (`alive`), each with its start time
+    /// (`proc_start`; None: it can't be read).
+    procs: Vec<(u32, Option<&'static str>)>,
+    /// What a load attached to (an earlier bko-rescue's) still writes
+    /// after what its events file holds.
+    to_come: Vec<String>,
 }
 
 /// ssh-keyscan's answer for nas.local, as OpenSSH 10 writes it.
@@ -627,14 +633,18 @@ impl Sys for Fake {
         self.seen.borrow_mut().load_pid = pid;
         Ok(Box::new(FakeLoad { lines, exit: Some(exit), stderr, seen: self.seen.clone(), detached: how == sys::How::Detached }))
     }
-    fn attach(&mut self, _events: &Path, _stderr: &Path) -> Result<Box<dyn sys::Running>, String> {
-        Err("the fake attaches to nothing".into())
+    fn attach(&mut self, events: &Path, stderr: &Path) -> Result<Box<dyn sys::Running>, String> {
+        let mut lines = event_lines(&fs::read(events).map_err(|e| e.to_string())?);
+        lines.extend(self.seen.borrow_mut().to_come.drain(..));
+        let stderr = fs::read(stderr).map_err(|e| e.to_string())?;
+        // Not ours to reap: its exit status can't be had.
+        Ok(Box::new(FakeLoad { lines, exit: None, stderr, seen: self.seen.clone(), detached: true }))
     }
-    fn alive(&self, _pid: u32) -> bool {
-        false
+    fn alive(&self, pid: u32) -> bool {
+        self.seen.borrow().procs.iter().any(|(p, _)| *p == pid)
     }
-    fn proc_start(&self, _pid: u32) -> Option<String> {
-        None
+    fn proc_start(&self, pid: u32) -> Option<String> {
+        self.seen.borrow().procs.iter().find(|(p, _)| *p == pid).and_then(|(_, at)| at.map(str::to_string))
     }
     fn exists(&self, path: &Path) -> bool {
         let s = self.seen.borrow();
@@ -5242,6 +5252,9 @@ fn a_stick_read_at_start_without_a_label_is_checked_by_its_serial() {
     t.seen.borrow_mut().parts = vec![(PathBuf::from("/dev/sdc3"), pending::FatId { serial: "0123-4567".into(), labels: Vec::new() })];
     assert!(t.app.save_to_stick(&f).unwrap_err().contains("isn't plugged in"));
 }
+
+// An earlier bko-rescue's restore, followed: tests/follow.rs.
+mod follow;
 
 // Backups found on this computer's disks: tests/found.rs.
 mod found;

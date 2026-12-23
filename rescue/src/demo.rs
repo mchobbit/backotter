@@ -1180,6 +1180,11 @@ impl Follow {
         })
     }
 
+    /// The stages `start` named, the run's own; None when it named none.
+    pub fn named(&self) -> Option<Vec<&str>> {
+        self.stages_named.then(|| self.stages.iter().map(|s| s.name.as_str()).collect())
+    }
+
     /// Why this run isn't the dry run the demo asked for, once `start` is
     /// read (holt-json.md, "The flow" 6: stop at once unless `dry_run` is
     /// true and `commit` false), or a command really ran.

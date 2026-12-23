@@ -1802,9 +1802,11 @@ reverse-video space: the bar is reverse-video spaces in every profile
 - Without `progress` events the bar is a timer only ("running for 21
   min").  A skipped stage shows `[-]` and "nothing to do".
 - `l` shows the log's last 200 lines in a text view; Esc there comes back.
-- `end` with exit 0 goes to Done; `failed`, or `end` with any other exit,
-  goes to Failure.  If bko-rescue restarts, it finds load still running
-  and carries on here.
+- `end` with exit 0 goes to Done, once no run is left to start;
+  `failed`, or `end` with any other exit, goes to Failure.  If bko-rescue
+  restarts, it finds load still running and carries on here; a run it
+  only followed goes to Done when it was the restore's last ("10d. A
+  followed step's end").
 - A dry run keeps its title ("What restoring lovelace would do"); each
   stage shows `[~]` and "would run N commands" once through.  Since
   holt-json.md's open question 5 (built 2026-12-09) its restore stage's
@@ -1961,7 +1963,62 @@ reverse-video space: the bar is reverse-video spaces in every profile
 - < Power off > asks first: "The disks stay as they are, half written.
   After a restart, the restore may have to start again from the beginning:
   what this session knows of them goes with the power." (open question 40).
+- A followed restore (one an earlier bko-rescue started) can't be tried
+  again from here, its arguments were the other's: the text says to start
+  again from the first screen, and < First screen >, in < Try again >'s
+  place, goes there.
 - No Back.
+
+## 10d. A followed step's end
+
+(10c, "Restart to go on", is Haiku's: `rescue-tui.md`, "Haiku: the restart
+after partitioning".)
+
+```text
+ BackOtter rescue                                                        Restore
+
+
+  ┌─────────────────── debian13-stack isn't restored yet ────────────────────┐
+  │                                                                          │
+  │   [x] Make partitions           [x] Set up encryption                    │
+  │   [-] Make filesystems          [ ] Ready the filesystems                │
+  │   [x] Copy your files back      [ ] Make it bootable                     │
+  │   [ ] Finish                                                             │
+  │                                                                          │
+  │ That was one step of the restore, and not the last.  The bko-rescue that │
+  │ ran it is gone, so nothing starts the rest.  Don't restart yet:          │
+  │ debian13-stack may not start from these disks.                           │
+  │                                                                          │
+  │ Go on leads to the first screen.  Choose this machine, the same backup   │
+  │ and the same disks there: bko-rescue finds the restore begun here, and   │
+  │ offers to go on with it.                                                 │
+  │                                                                          │
+  │                          < Go on >    < Shell >                          │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+
+
+ Tab: buttons | Enter: press | s: shell
+```
+
+- Go on and Start again are several runs of `bko-holt load`, and only the
+  bko-rescue that started them has the ones still to come.  When it is
+  gone (a crash, a closed SSH session) and the next one follows the run it
+  left, that run's end isn't the restore's: this screen comes then, never
+  Done.  `run.json` says how many runs come after the one it names
+  (`steps_left`), and which stages those before it did or passed over
+  (`done`, `skipped`), ticked here.
+- A followed run that was the last goes to Done, and so does an ordinary
+  restore, which is one run through every stage.
+- An older bko-rescue's `run.json` has none of these.  Unless the run went
+  through every stage by itself, the title is then "debian13-stack may not
+  be restored yet", and the text says that the bko-rescue that ran it
+  "didn't say whether more steps come after it".
+- Focus starts on < Go on >, which goes to the first screen.  With the
+  same machine, backup and disks, Resume offers to go on from what
+  `status` finds.
+- No < Restart > and no < Power off >: bko-holt's records of this restore
+  are in memory.  No Back, and no log is saved, as the restore isn't over.
 
 ## Problems and their help
 

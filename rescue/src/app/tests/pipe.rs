@@ -189,6 +189,19 @@ fn disks_passphrases_and_review_under_the_pipe() {
 }
 
 #[test]
+fn a_followed_step_under_the_pipe_leads_to_the_first_screen() {
+    let make = || {
+        let t = restore_t("app-rec-goon", false);
+        follow::earlier(&t, 2, &["restore"], &follow::left(2));
+        t
+    };
+    let (asked, e) = both(make, follow::followed(&[B(crate::app::restore::B_FIRST), P, P, Reply::Quit]));
+    assert_eq!(e, Exit::Quit);
+    let titles: Vec<&str> = asked.iter().filter(|(k, _)| k != "progress").map(|(_, t)| t.as_str()).collect();
+    assert_eq!(titles, ["A restore is still running", "debian13-stack isn't restored yet", "Which machine is this?"]);
+}
+
+#[test]
 fn a_shell_under_the_pipe_is_the_guis_notice_then_the_same_step() {
     // Machine's Shell: the notice, then Machine again.
     let mut t = tt("stick-three", "lovelace");

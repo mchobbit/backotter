@@ -34,6 +34,9 @@
 //! - While a detached load runs, the session's files are kept for it
 //!   (`Session::keep`) and `run.json` beside the sessions says where, so a
 //!   bko-rescue started again follows it and wipes them once it is gone.
+//!   The runs after it are only in our memory, so run.json says how many
+//!   there are: one followed to its end is Done only when it was the last,
+//!   else the screen leads to the first one, whose Resume goes on.
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
@@ -70,6 +73,7 @@ pub(crate) const B_LEAVE: usize = 70;
 pub(crate) const B_COMMANDS: usize = 71;
 pub(crate) const B_ANYWAY: usize = 72;
 pub(crate) const B_FOLLOW: usize = 73;
+pub(crate) const B_FIRST: usize = 74;
 
 /// The most of the events file read at each look (rescue-tui.md: the
 /// follower reads 4 MiB a tick).
@@ -180,6 +184,10 @@ pub enum End {
     /// `restart_needed`, exit 6: Haiku sees new partitions only at boot);
     /// after it, Go on carries on from NEXT.
     Restart { next: String },
+    /// An earlier bko-rescue's run, followed, is through, and wasn't the
+    /// restore's last: what comes after it was that bko-rescue's to start.
+    /// KNOWN false: its run.json didn't say, so it may have been.
+    Step { known: bool },
 }
 
 /// Where the restore log went.
@@ -274,6 +282,27 @@ impl Run {
     }
 }
 
+/// An earlier bko-rescue's restore, followed from its run.json.
+#[derive(Clone, Debug)]
+pub struct Attached {
+    /// Its session's directory, wiped once it ends.
+    pub dir: PathBuf,
+    /// The runs it had still to start after this one; None: its run.json
+    /// doesn't say (an older bko-rescue's).
+    pub steps_left: Option<u64>,
+}
+
+impl Attached {
+    /// Whether RUN, followed to its end, was the restore's last: as
+    /// run.json says, else only when it was a whole restore by itself.
+    fn was_last(&self, run: Option<&Follow>) -> bool {
+        match self.steps_left {
+            Some(n) => n == 0,
+            None => run.and_then(Follow::named).is_some_and(|n| STAGES.iter().all(|x| n.contains(x))),
+        }
+    }
+}
+
 /// The Restore: its runs, the one running, the stages as shown.
 pub struct Restore {
     pub runs: Vec<Load>,
@@ -297,9 +326,8 @@ pub struct Restore {
     pub would: usize,
     pub cmds: Vec<Clean>,
     samples: VecDeque<(u64, u64)>,
-    /// Followed from an earlier bko-rescue's run.json: its session's
-    /// directory, wiped once it ends; no Try again.
-    pub attached: Option<PathBuf>,
+    /// Followed from an earlier bko-rescue's run.json: no Try again.
+    pub attached: Option<Attached>,
 }
 
 impl Restore {
@@ -730,12 +758,16 @@ impl App {
         None
     }
 
-    /// Start the next run, or, with none left, end Done.
+    /// Start the next run, or, with none left, end Done (a followed run
+    /// only when it was the restore's last).
     fn start_next(&mut self) {
         let now = self.sys.now();
         let Some(r) = self.restore.as_mut() else { return };
         let Some(l) = r.runs.get(r.next).cloned() else {
-            r.end = Some(End::Done);
+            r.end = Some(match &r.attached {
+                Some(a) if !a.was_last(r.last.as_ref()) => End::Step { known: a.steps_left.is_some() },
+                _ => End::Done,
+            });
             r.took_ms = Some(u64::try_from(now.saturating_sub(r.began)).unwrap_or(0).saturating_mul(1000));
             self.restore_ended();
             return;
@@ -812,7 +844,7 @@ impl App {
             let a = {
                 let mut dirs = vec![self.session.dir.clone()];
                 let r = self.restore.as_mut()?;
-                dirs.extend(r.attached.clone());
+                dirs.extend(r.attached.as_ref().map(|a| a.dir.clone()));
                 let assemble = &assemble;
                 let host = &host;
                 let mut tick = || {
@@ -889,10 +921,14 @@ impl App {
 
     /// `run.json`, beside the sessions: where a detached load's events are,
     /// and its session (rescue-tui.md: a restarted bko-rescue "finds load
-    /// still running and carries on here").
+    /// still running and carries on here"); how many runs come after it,
+    /// and the stages those before it did or passed over.
     fn write_run_json(&mut self, events: &Path, stderr: &Path, pid: Option<u32>) {
         let base = self.sys.run_base();
         let install = self.chosen().map(|m| m.install_id.clone()).unwrap_or_default();
+        let r = self.restore.as_ref();
+        let left = r.map_or(0, |r| r.runs.len().saturating_sub(r.next));
+        let rows = |m: Mark| -> Vec<String> { r.map(|r| r.rows.iter().filter(|x| x.mark == m).map(|x| x.name.clone()).collect()).unwrap_or_default() };
         let doc = crate::json::Obj::new()
             .set("format", "bko-rescue-run")
             .set("session", self.session.dir.display().to_string())
@@ -901,6 +937,9 @@ impl App {
             .set("pid", pid.map(u64::from))
             .set("host", self.host_name())
             .set("install_id", install)
+            .set("steps_left", left)
+            .set("done", rows(Mark::Done))
+            .set("skipped", rows(Mark::Skipped))
             .build();
         let tmp = base.join(format!("{RUN_JSON}.{}", std::process::id()));
         sys::wipe_file(&tmp);
@@ -1020,7 +1059,11 @@ impl App {
         // Start again's `--only close` first only lets go of what is open:
         // Finish is ticked by the run that ends the restore, not by it.
         let close = Stage::Only("close".to_string());
-        let prelim = verdict.is_none() && r.next < r.runs.len() && r.next.checked_sub(1).and_then(|i| r.runs.get(i)).is_some_and(|l| l.stage == close);
+        let prelim = verdict.is_none()
+            && match &r.attached {
+                Some(a) => a.steps_left.is_some_and(|n| n > 0) && run.follow.named().is_some_and(|n| n == ["close"]),
+                None => r.next < r.runs.len() && r.next.checked_sub(1).and_then(|i| r.runs.get(i)).is_some_and(|l| l.stage == close),
+            };
         if !prelim {
             merge(&mut r.rows, &run.follow, run.ms());
         }
@@ -1044,7 +1087,8 @@ impl App {
                 r.end = Some(End::Failed { stage, code, what, failure });
             }
             Some(End::Restart { next }) => r.end = Some(End::Restart { next }),
-            Some(End::Done) => {}
+            // `judge` gives neither.
+            Some(End::Done | End::Step { .. }) => {}
         }
         if r.end.is_some() {
             let now = self.sys.now();
@@ -1061,7 +1105,7 @@ impl App {
     fn keys_wiped_now(&mut self) {
         let mut dirs = vec![self.session.dir.clone()];
         let Some(r) = self.restore.as_mut() else { return };
-        dirs.extend(r.attached.clone());
+        dirs.extend(r.attached.as_ref().map(|a| a.dir.clone()));
         let Some(run) = r.run.as_mut() else { return };
         run.wipe_at_keys_done(&dirs);
         if !run.keys_wiped {
@@ -1074,7 +1118,7 @@ impl App {
     }
 
     /// The runs are over: the session's files are its own again, the log
-    /// saved.
+    /// saved (not a followed step's: the restore isn't over).
     fn restore_ended(&mut self) {
         self.session.keep = None;
         let base = self.sys.run_base();
@@ -1082,9 +1126,12 @@ impl App {
         if ours {
             let _ = std::fs::remove_file(base.join(RUN_JSON));
         }
-        if let Some(d) = self.restore.as_mut().and_then(|r| r.attached.take()) {
-            sys::end_session(&d);
+        if let Some(a) = self.restore.as_mut().and_then(|r| r.attached.take()) {
+            sys::end_session(&a.dir);
             let _ = std::fs::remove_file(base.join(RUN_JSON));
+        }
+        if self.restore.as_ref().is_some_and(|r| matches!(r.end, Some(End::Step { .. }))) {
+            return;
         }
         let at = self.save_log();
         if let Some(r) = self.restore.as_mut() {
@@ -1157,6 +1204,7 @@ impl App {
             Some(End::Done) if self.opts.dry_run => self.dry_done(ui),
             Some(End::Done) => self.done(ui),
             Some(End::Restart { next }) => self.restart_to_go_on(ui, &next),
+            Some(End::Step { known }) => self.step_done(ui, known),
             Some(e) => self.failure(ui, e),
             None => Go::Stay,
         }
@@ -1177,7 +1225,10 @@ impl App {
             }
             Some(LogAt::Stick { dir, file, .. }) if at_length => vec![s::log_on_stick_at(&host, &dir, &file), s::log_on_stick(&host)],
             Some(LogAt::Stick { .. }) => vec![s::log_on_stick(&host)],
-            Some(LogAt::Ram { path, why }) => vec![s::log_in_ram(Clean::line(&path, cap::LINE).as_str(), Clean::line(&why, cap::LINE).as_str())],
+            Some(LogAt::Ram { path, why }) => {
+                let path = Clean::line(&path, cap::LINE);
+                vec![s::log_in_ram(path.as_str(), Clean::line(&why, cap::LINE).as_str()), s::log_in_ram_short(path.as_str())]
+            }
             Some(LogAt::None(why)) => vec![s::log_none(Clean::line(&why, cap::LINE).as_str())],
             None => vec![String::new()],
         }
@@ -1322,6 +1373,38 @@ impl App {
         }
     }
 
+    /// 10d. A followed step's end (QA 1): never Done, as the restore's next
+    /// steps were never started.  The stages so far, and < Go on > to the
+    /// first screen, whose Resume goes on from bko-holt's status.  No
+    /// Restart, and no Power off: bko-holt's records of this restore are in
+    /// RAM.
+    fn step_done(&mut self, ui: &mut dyn Ui, known: bool) -> Go {
+        let full = ui.full_screen();
+        let host = self.restore_host();
+        let r = self.restore.as_ref().expect("a restore ended");
+        let assemble = self.assemble();
+        let mut text = if full { rows_two(&r.rows, &assemble, None) } else { rows_plain(&r.rows, &assemble) };
+        text.push('\n');
+        text.push_str(&s::step_text(&host, known));
+        let mut m = Message::new(Chrome::new(o(s::SCR_RESTORE), Clean::line(&s::step_title(&host, known), cap::LINE)), Clean::text(&text, cap::PROBLEM * 2));
+        m.buttons = vec![Button::other(s::BTN_GO_ON, None, B_FIRST), Button::shell()];
+        m.chrome.keys = Some(o(s::DONE_KEYS));
+        loop {
+            match ui.message(&m) {
+                Answer::Button(B_FIRST) => return self.first_screen(),
+                Answer::Back | Answer::Ok(()) | Answer::Button(_) => {}
+                a => return Go::of(a),
+            }
+        }
+    }
+
+    /// From a followed restore's end to the first screen, as at a start.
+    fn first_screen(&mut self) -> Go {
+        self.restore = None;
+        self.secrets_wiped = false;
+        Go::Reset(Step::Start)
+    }
+
     /// The session's secret files wiped and forgotten, before a restart
     /// or a power off from Restart to go on.
     fn forget_secrets(&mut self) {
@@ -1378,7 +1461,7 @@ impl App {
         let (stage, body, stopped) = match &end {
             End::Stopped { stage } => (stage.clone(), s::STOPPED_BY_YOU.to_string(), true),
             End::Failed { stage, what, failure, .. } => (stage.clone(), failure_text(what, failure.as_deref()), false),
-            End::Done | End::Restart { .. } => (None, String::new(), false),
+            End::Done | End::Restart { .. } | End::Step { .. } => (None, String::new(), false),
         };
         let title = match &stage {
             Some(st) => s::stopped_at(&label(st, &assemble)),
@@ -1404,9 +1487,7 @@ impl App {
         });
         let mut m = Message::new(Chrome::new(o(s::SCR_FAILURE), Clean::line(&s::problem_title(&title), cap::LINE)), Clean::text(&text, cap::PROBLEM * 2));
         m.buttons = vec![Button::other(s::BTN_HELP, Some('h'), B_HELP)];
-        if !attached {
-            m.buttons.push(Button::other(s::BTN_TRY_AGAIN, None, B_TRY));
-        }
+        m.buttons.push(if attached { Button::other(s::BTN_FIRST, None, B_FIRST) } else { Button::other(s::BTN_TRY_AGAIN, None, B_TRY) });
         m.buttons.push(Button::shell());
         if self.holt.is_some() {
             m.buttons.push(Button::other(s::BTN_REPORT, Some('r'), B_REPORT));
@@ -1421,6 +1502,7 @@ impl App {
                     }
                 }
                 Answer::Button(B_TRY) if !attached => return self.try_again(ui),
+                Answer::Button(B_FIRST) if attached => return self.first_screen(),
                 Answer::Button(B_REPORT) => {
                     if let Some(g) = self.restore_report(ui) {
                         return g;
@@ -1851,9 +1933,16 @@ impl App {
             Ok(j) => j,
             Err(_) => return None,
         };
-        let mut r = Restore::new(Vec::new(), &[]);
+        // The stages the runs before this one did or passed over.
+        let rows = |k: &str, m: Mark| -> Vec<(String, Mark)> {
+            let list = v.as_ref().and_then(|v| v.get_arr(k)).map(Vec::as_slice).unwrap_or_default();
+            list.iter().filter_map(json::Value::as_str).map(|x| (x.to_string(), m)).collect()
+        };
+        let mut before = rows("done", Mark::Done);
+        before.extend(rows("skipped", Mark::Skipped));
+        let mut r = Restore::new(Vec::new(), &before);
         r.began = self.sys.now();
-        r.attached = Some(dir);
+        r.attached = Some(Attached { dir, steps_left: v.as_ref().and_then(|v| v.get_u64("steps_left")) });
         r.events = Some(events.clone());
         r.run = Some(Run {
             job,

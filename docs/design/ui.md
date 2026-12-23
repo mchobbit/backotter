@@ -1023,8 +1023,11 @@ On Linux that takes a unit of its own (`systemd-run`), because tty1's console
 runs inside `getty@tty1`, and systemd kills everything in that unit's control
 group when the unit stops.  Elsewhere it's a new session.  If the UI crashes,
 the console restarts it, it finds `load` still running, and it carries on
-following.  So that this file stays small, `progress` events come at most once
-a second, and load's JSON writer ignores write errors as its log does.
+following.  Where a restore is several runs of `load` (Go on, Start again),
+the ones to come went with the old `bko-rescue`: the new one says the restore
+isn't over, and goes on from the first screen.  So that this file stays small,
+`progress` events come at most once a second, and load's JSON writer ignores
+write errors as its log does.
 
 A shell is always one key away on the first screen (and from the failure
 screen), for administrators who'd rather type `bko-holt load` themselves.

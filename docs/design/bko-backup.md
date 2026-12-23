@@ -484,9 +484,8 @@ root).*  Where this section left it open:
   not, on a partition, an array, a volume or in a pool.  Not asked: where
   only zeros, swap or a FAT with no files is there now; about BitLocker and
   a LUKS container closed now, which the plan only says.  A pool
-  that wasn't imported needs `--accept-empty` on any disk
-  (`zfs_not_imported`: load can't tell one left out from one forgotten);
-  bko-rescue asks.
+  that wasn't imported and wasn't left out, only forgotten, needs
+  `--accept-empty` on any disk (`zfs_not_imported`); bko-rescue asks.
 - A partition with nothing bko-holt recognises on it (`content` null in the
   dump: BitLocker, ReiserFS, APFS, HFS+; QA 10) is one of those, by its
   PARTUUID, as the backup would say nothing of it and a restore would make
@@ -1981,7 +1980,11 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   the only copy (load/left_out.rs asks; an older stick's asks only about a
   file system it finds as dumped, and about one bko-holt doesn't recognise
   that was mounted at the run, whose mount stays in the layout for that).
-  A left-out dataset has it too.  `keyboard` and `time` copied
+  A left-out dataset has it too.  A left-out pool is none there (so no
+  `zfs_not_imported`): its devices hold nothing (`content` null), and
+  their mark is what they held.  A load from before the mark refuses a
+  pool that isn't imported, with no way through; this one it takes, and
+  only notes that they come back empty.  `keyboard` and `time` copied
   from it to the top level (each left out when over `SECTION_MAX`),
   `keyboard.at_setup` from setup.
 - `layouts_since`: the earliest of the state file's (for this

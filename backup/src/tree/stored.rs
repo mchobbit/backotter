@@ -12,7 +12,7 @@
 
 use super::Setup;
 use super::coverage::{self, Out};
-use super::sources::pool_of;
+use super::sources::{LabelPool, pool_of};
 use bko_holt::json::Value;
 use std::collections::BTreeSet;
 
@@ -22,13 +22,17 @@ const LABELS: &[&str] = &["storage", "zfs", "pools_from_labels"];
 const DATASETS: &[&str] = &["storage", "zfs", "tools", "datasets"];
 const BTRFS: &[&str] = &["storage", "btrfs"];
 const HEADERS: &[&str] = &["storage", "luks_headers"];
+/// What load refuses to find on a device, though it would make none of it.
+const REFUSED: &[&str] = &["zfs_member"];
 
 /// LAYOUT, a dump, as a backup made under SETUP keeps it.
 ///
 /// What is only there while something left out is open (a mapping, an array,
 /// a volume, an imported pool) isn't in it, as it wasn't when setup dumped.
 /// What stays of it is marked `left_out`: by that load asks before it erases
-/// what it was (load/left_out.rs), and says what comes back empty.
+/// what it was (load/left_out.rs), and says what comes back empty.  A pool's
+/// devices hold nothing there but the mark, which says what they held: a load
+/// from before the mark refuses any pool that isn't imported.
 /// `storage.topology`, a text for people, stays the dump's.
 #[allow(clippy::too_many_lines, reason = "the layout, list by list")]
 pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
@@ -68,7 +72,13 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     });
     let shut = |d: &mut Value| {
         if left(d.get_str("name")) {
-            d.put("left_out", Value::from(true));
+            let refused = |c: &&Value| c.get_str("type").is_some_and(|t| REFUSED.contains(&t));
+            if let Some(held) = d.get("content").filter(refused).cloned() {
+                d.put("left_out", held);
+                d.put("content", Value::Null);
+            } else {
+                d.put("left_out", Value::from(true));
+            }
             drop_from(d, &["mounted_at"], &|_| true);
         }
         drop_from(d, &["holders"], &|h| gone(h.as_str()));
@@ -122,7 +132,10 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     }
     drop_from(&mut l, LABELS, &|p| {
         let on = p.arr_at(&["member_devices"]);
-        !on.is_empty() && on.iter().all(|d| gone(d.as_str()))
+        let it = |q: &LabelPool| {
+            p.get_str("name") == Some(&q.name) && on.iter().filter_map(Value::as_str).eq(&q.on)
+        };
+        out.labels.iter().any(it) || !on.is_empty() && on.iter().all(|d| gone(d.as_str()))
     });
     for p in each(&mut l, LABELS) {
         drop_from(p, &["member_devices"], &|d| gone(d.as_str()));
@@ -602,7 +615,8 @@ mod tests {
         ]
     }
 
-    /// The devices of L marked as left out, whose marks it takes away.
+    /// The devices of L marked as left out, whose marks it takes away; what a
+    /// mark says they held is their content again.
     fn marked(l: &mut Value) -> Vec<String> {
         let mut out = Vec::new();
         for at in [DISKS, MD, DM] {
@@ -622,9 +636,13 @@ mod tests {
         let Value::Obj(kv) = d else {
             return None;
         };
-        let all = kv.len();
-        kv.retain(|(k, v)| k != "left_out" || *v != Value::from(true));
-        name.filter(|_| kv.len() < all)
+        let i = kv.iter().position(|(k, _)| k == "left_out")?;
+        let (_, mark) = kv.remove(i);
+        if mark != Value::from(true) {
+            assert_eq!(d.get("content"), Some(&Value::Null));
+            d.put("content", mark);
+        }
+        name
     }
 
     /// QA 22: a run's layout has what setup left out as it was when setup
@@ -634,7 +652,7 @@ mod tests {
     fn left_out_and_in_use_is_kept_as_if_it_were_not() {
         let plain = plan(&corpus("debian13-4kn"), &NONE).unwrap();
         for k in kinds() {
-            // A pool's own are known by its labels.
+            // A pool is none there (`a_left_out_pool_is_only_a_mark`).
             let pool = matches!(k.ids[..], [LeftOutId::Dataset(_)]);
             let left_out: Vec<LeftOut> = k
                 .ids
@@ -645,7 +663,7 @@ mod tests {
                 left_out: &left_out,
                 target_uuid: None,
             };
-            let (shut, open) = (with(&k.shut, &[]), with(&k.open, k.pools));
+            let (mut shut, open) = (with(&k.shut, &[]), with(&k.open, k.pools));
             assert_eq!(
                 plan(&open, &setup).unwrap().entries,
                 plain.entries,
@@ -657,10 +675,11 @@ mod tests {
             let left: Vec<String> = k
                 .shut
                 .iter()
-                .filter(|(at, _)| [PARTS, DM].contains(at) && !pool)
+                .filter(|(at, _)| [PARTS, DM].contains(at))
                 .filter_map(|(_, p)| Some(bko_holt::json::parse(p).ok()?.get_str("name")?.into()))
                 .collect();
             assert_eq!(marked(&mut kept), left, "{}", k.what);
+            drop_from(&mut shut, LABELS, &|_| pool);
             assert_eq!(kept, shut, "{}", k.what);
             // What setup didn't leave out stays as the dump has it.
             assert_eq!(stored(&open, &NONE), open, "{}", k.what);
@@ -732,6 +751,67 @@ mod tests {
             let p = plan(l, &setup).unwrap();
             let of_tank = p.entries.iter().filter(|e| e.path.starts_with("/tank"));
             assert_eq!(of_tank.map(|e| &e.path[..]).collect::<Vec<_>>(), ["/tank"]);
+        }
+    }
+
+    /// QA 22: a pool left out, by its GUID or its name, is none in the layout
+    /// a run keeps, whether something has it imported then or not: a load from
+    /// before the mark refuses one that isn't imported, with no way through,
+    /// and makes one that is anew, empty.  Its devices hold nothing there, and
+    /// their marks say what they held.
+    #[test]
+    fn a_left_out_pool_is_only_a_mark() {
+        let vdev = holds("zfs_member", "filesystem", "77");
+        let on = |n| (PARTS, part(n, DATA, &vdev, ""));
+        // One of its devices holds something else since: its files are kept.
+        let srv = (PARTS, at(&part(28, DATA, &fs("ext4", "e-1"), ""), "/srv"));
+        let labels = r#"{"name": "tank", "pool_guid": "77", "state": 0, "member_devices": ["vda26", "vda27", "vda28"]}"#;
+        let mut shut = vec![on(26), on(27), srv, (LABELS, labels.to_string())];
+        shut.extend(mounted("vda28", "/dev/vda28", "ext4", "/srv"));
+        let mut open = shut.clone();
+        open.extend([
+            imported("tank", "77"),
+            dataset("tank", "filesystem", "/tank", "yes"),
+        ]);
+        open.extend(mounted("", "tank", "zfs", "/tank"));
+        let (shut, open) = (with(&shut, &[]), with(&open, &["tank"]));
+        let tank = LeftOutId::Pool {
+            name: "tank".into(),
+            guid: "77".into(),
+        };
+        let refused = |l: &Value, s: &Setup<'_>| {
+            let all = super::super::restorable::refused(l, &coverage::devices(l), s).list;
+            all.into_iter()
+                .map(|(_, t)| t)
+                .filter(|t| t.contains("tank"))
+                .count()
+        };
+        for id in [tank, LeftOutId::Dataset("tank".into())] {
+            let left_out = [LeftOut { id, path: None }];
+            let setup = Setup {
+                left_out: &left_out,
+                target_uuid: None,
+            };
+            for l in [&shut, &open] {
+                let mut kept = stored(l, &setup);
+                assert_eq!(kept.arr_at(LABELS), []);
+                let empty = |p: &&Value| p.get("content") == Some(&Value::Null);
+                let parts = kept.arr_at(PARTS).iter().filter(empty);
+                let names = parts.filter_map(|p| p.get_str("name"));
+                assert_eq!(names.collect::<Vec<_>>(), ["vda26", "vda27"]);
+                assert_eq!(marked(&mut kept), ["vda26", "vda27"]);
+                let mut without = shut.clone();
+                drop_from(&mut without, LABELS, &|_| true);
+                assert_eq!(kept, without);
+                assert_eq!(refused(l, &setup), 0);
+                assert!(
+                    plan(l, &setup)
+                        .unwrap()
+                        .entries
+                        .iter()
+                        .any(|e| e.path == "/srv")
+                );
+            }
         }
     }
 

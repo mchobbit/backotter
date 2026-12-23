@@ -77,6 +77,17 @@ harness boots), and
 grub-serial: GRUB's menu text on the serial log before the kernel's first line
 (GRUB's own serial terminal, or the firmware's copy of its console).
 
+Every boot, on every platform, also has console-rescue (docs/design/rescue-tui.md,
+"The test hooks"): since RT13 the console runs bko-rescue, and its own menu is only
+the fallback for a bko-rescue that doesn't come up, which this harness drives as
+well.  So a console that put that menu up and never showed bko-rescue's own first
+screen (plain mode: its first question) is a FAIL.  The status line above the
+console's menu says which console it is: an image from before RT13 isn't checked,
+nor is --default-restore's boot, whose own restore comes first, and a "note:
+console-rescue not checked" says so; a serial line with neither bko-rescue nor a
+status line on it is a FAIL: can't tell.  A mode's second boot has the check under
+its own name: setup-console-rescue, boot-env-ignored-console-rescue.
+
 --toram (Linux, USB; docs/design/rescue-ram.md) boots the "run from RAM" serial
 entry, other>bko-rescue-toram-serial, made the default in the stick's
 overlay (above): its serial console is what boot-test reads; the top items run
@@ -390,6 +401,12 @@ DRY_RUN_ARG = "bko.dry-run"
 # The status line of the console before RT13 (its old menu first, no bko-rescue): such an image
 # has no dry run's entry, and still works (D7), so menu-dry-run doesn't want one there.
 PRE_RT13_STATUS = b"BackOtter rescue stick (placeholder console) on "
+# The status line of the console since RT13, above its menu each time it puts that up; and under
+# it, why the menu is up: bko-rescue's failures in a row, or (Linux) a backup or restore, the
+# boot's own or one on another console (console_rescue).
+RT13_STATUS = b"BackOtter rescue stick: the menu, on "
+RESCUE_ENDED = re.compile(rb"bko-rescue ended \(status [^)\r\n]*\) \d+ times in a row")
+RUN_FIRST = re.compile(rb"  Enter: start bko-rescue(?:, once that run has ended)?\r?\n")
 HARNESS_PATHS = ("bko-restore-ram", "bko-backup-ram", "other>bko-restore-serial",
                  "other>bko-backup-serial") + HARMLESS
 # The automatic low-RAM mode's edge (boot-menu.md): MemTotal under 3.0 GiB, in KiB.
@@ -1050,6 +1067,36 @@ def dry_run_gate(checks: list[tuple[str, bool, str]], log: bytes) -> list[tuple[
         return checks
     return [(n, True, d + "; not wanted: the console is from before RT13 (its old menu, no bko-rescue)")
             if n == "menu-dry-run" and not ok else (n, ok, d) for n, ok, d in checks]
+
+
+def console_rescue(log: bytes, own_run: bool = False) -> tuple[bool | None, str]:
+    """console-rescue: did bko-rescue come up on the console?  LOG: all the serial line has had,
+    up to a console's menu at least (MENU).  True: bko-rescue's own first screen, or plain mode's
+    first question.  None, left out: the console is from before RT13 (the last status line is
+    its), or, with OWN_RUN (the boot was to start a backup or restore itself), that run came
+    first.  False: the console since RT13 put its menu up and bko-rescue never came (D7's
+    fallback, whatever bko-rescue's exit status was), or can't tell: no status line either, so no
+    BackOtter console on that line."""
+    if re.search(RESCUE_FIRST, log) or re.search(PLAIN_FIRST, log):
+        return True, "bko-rescue's own first screen came up"
+    old, new = log.rfind(PRE_RT13_STATUS), log.rfind(RT13_STATUS)
+    if old > new:
+        return None, "the console is from before RT13 (its old menu, no bko-rescue)"
+    if new < 0:
+        return False, "can't tell: neither bko-rescue nor the status line of a BackOtter console on the serial line"
+    menu = log[new:]
+    ended = RESCUE_ENDED.search(menu)
+    if ended:
+        why = ended[0].decode(errors="replace")
+    elif RUN_FIRST.search(menu):
+        if own_run:
+            return None, "this boot's own backup or restore came before bko-rescue"
+        why = "it says a backup or restore came first, and this boot starts none"
+    elif b"  Enter: " in menu:
+        why = "bko-rescue ended with 0"
+    else:
+        why = "it has no bko-rescue to run"
+    return False, f"bko-rescue never showed its own screen, and the console put its fallback menu up: {why}"
 
 
 def grub_text(log: bytes) -> bytes:
@@ -2254,6 +2301,13 @@ def boot(img: str, platform: str, mode: str, media: str, log_path: str, timeout:
                     got = con.expect(MENU, PROMPT, timeout=90, nudge="")
                 except TimeoutError:
                     got = None
+            # (A mode's second boot under a name of its own: t2 keeps one result a name.)
+            name = {"setup": "setup-", "env-ignored": "boot-env-ignored-"}.get(job, "") + "console-rescue"
+            up, detail = console_rescue(log_contents(log_path), own_run=bool(auto_mib))
+            if up is None:
+                con.notes.append(f"{name} not checked: {detail}")
+            else:
+                host.append((name, up, detail))
             as_root = True
             if got == 0:
                 con.send("1\n")   # BackOtter's console: "Shell"

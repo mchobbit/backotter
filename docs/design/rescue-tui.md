@@ -2972,6 +2972,21 @@ bko-rescue's `s` (after a Tab off a text field), and the marker's `echo`
 in that shell.  The wait after agetty's autologin is 90 s (was 20):
 bko-rescue asks bko-holt about the stick before its first screen.
 
+**Was it bko-rescue? (`console-rescue`, 2026-12-23).**  The old menu is
+also what the launcher falls back to, and the harnesses drive it the same
+way, so an image whose bko-rescue never comes up passed every other check.
+`console-rescue`, a host check of every boot-test.py boot on every
+platform, FAILs when the serial line never had bko-rescue's first screen or
+plain mode's first question, whatever bko-rescue's exit status was.  The
+status line above the menu tells the image: "BackOtter rescue stick
+(placeholder console) on HOST" is the console from before RT13, which isn't
+checked (a note says so); "BackOtter rescue stick: the menu, on HOST" is
+the launcher; neither on the line is a FAIL, can't tell.
+`--default-restore`'s boot isn't checked either (a note): its own restore
+comes first.  img-boot.py starts no sshd at a menu that fails the check, so
+a `+img` run FAILs at "rescuer boots", and `rescuer-serial.log.vm-run` says
+why.  key-login-test.py has the check in both its cases.
+
 **Tests.**  `testvm/test2/tests/test_console_launcher.py` (71 cases, no
 host): each console sourced with `BKO_CONSOLE_LIB=1` and driven with
 stubs (the loop and its fallback, the slow failure, the end with 0, no
@@ -2982,6 +2997,9 @@ bko-rescue is built, the real one with the fake bko-holt on a pty, through
 boot-test.py's `Console`: its first screen (a Machine list, a Type a
 location), the menu, a shell from it and back, Enter back to bko-rescue.
 test_holt_img.py drives img-boot.py through a scripted first screen.
+`test_console_rescue.py`: `console-rescue` on what the three consoles print
+over a bko-rescue that fails, ends with 0 or isn't there, and through
+boot-test.py, img-boot.py and key-login-test.py on fake guests.
 
 **On the images** (2026-12-19, without a rebuild): the 2026-12-17 `--test`
 images of all seven platforms (2dd7d12, with bko-rescue as a tool) booted

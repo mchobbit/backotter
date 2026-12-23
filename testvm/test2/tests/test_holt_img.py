@@ -353,7 +353,8 @@ class Driver(unittest.TestCase):
         spec = importlib.util.spec_from_file_location("img_boot", os.path.join(HT, "img-boot.py"))
         m = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(m)
-        script = ("import sys\nfor i in range(2):\n print('Choose [1-4]: ',end='',flush=True)\n sys.stdin.readline()\n"
+        script = ("import sys\nfor i in range(2):\n print('BackOtter rescue stick (placeholder console) on x\\n\\nChoose [1-4]: ',"
+                  "end='',flush=True)\n sys.stdin.readline()\n"
                   " print('# ',end='',flush=True)\n while 'BKO-IMG-SSHD' not in sys.stdin.readline(): pass\n print('rebooted',flush=True)\n")
         with tempfile.TemporaryDirectory() as t:
             key = os.path.join(t, "k.pub")

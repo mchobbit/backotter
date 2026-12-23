@@ -1437,7 +1437,11 @@ the stick, onto an old target: the panel is `holt.img_panel` in
   command-line options (`AuthorizedKeysFile`, `PermitRootLogin
   prohibit-password`, `AllowUsers`, no passwords), which win over the
   image's own settings.  Nothing in the image file changes.  The menu, the
-  prompt and the typing rates are `stick/boot-test.py`'s.
+  prompt and the typing rates are `stick/boot-test.py`'s, and so is
+  `console-rescue`: an image whose console runs bko-rescue must have shown
+  bko-rescue's own screen by then.  At its fallback menu alone no sshd is
+  started, the run FAILs at "rescuer boots", and
+  `logs/rescuer-serial.log.vm-run` says why.
   `img-boot.d/PLATFORM.json` holds what differs: FreeBSD turns its line
   editor off first, DragonFly is typed at 960 bytes a second, illumos adds
   `/usr/lib/ssh` to the PATH and marks root `NP` (not locked) in the

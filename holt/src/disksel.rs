@@ -24,9 +24,14 @@ pub struct Here<'a> {
 /// /sys/block/NAME/serial (which udev passes on only as `ID_SERIAL`), and
 /// udev's `ID_SERIAL_SHORT` and `ID_SERIAL`; once each.  The short one also
 /// where the device gives another: a serial bko-backup recorded before
-/// Linux 7.1 gave SCSI disks a device/serial still names the disk.
+/// Linux 7.1 gave SCSI disks a device/serial still names the disk.  None for
+/// a disk the kernel hides, one path to an `NVMe` namespace (nvme0c0n1): its
+/// serial is the shown disk's (nvme0n1).
 pub fn linux_serials(sys: &Sys, b: &crate::blockdev::BlockDev) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    if sys.read_trim(&format!("/sys/block/{}/hidden", b.name)).as_deref() == Some("1") {
+        return out;
+    }
     for s in [
         b.serial.clone(),
         sys.read_trim(&format!("/sys/block/{}/serial", b.name)),

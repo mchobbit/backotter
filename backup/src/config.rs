@@ -37,8 +37,8 @@ pub struct Config {
     pub target: Target,
     /// The repository's `config` id (`rustic-bko cat config`).
     pub repository_id: String,
-    /// The disks recorded, by serial: each run passes one `--only-disk`
-    /// for each.
+    /// The disks recorded, by serial (by kernel name with none of its own):
+    /// each run passes one `--only-disk` for each.
     pub disks: Vec<String>,
     /// File systems on other internal disks that setup left out.
     pub left_out: Vec<LeftOut>,

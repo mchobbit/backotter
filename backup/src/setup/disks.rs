@@ -12,6 +12,8 @@
 use crate::config::{LeftOut, LeftOutId};
 use crate::tree::others::{Facts, OWN_MOUNTS, waited_for};
 use crate::tree::sources::pool_of;
+use bko_holt::disksel::{Here, resolve};
+use bko_holt::sys::Sys;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// One file system of a disk, as setup shows it and leaves it out.
@@ -47,8 +49,10 @@ pub struct Disk {
     pub name: String,
     /// `vdb (Samsung SSD 990, 1 TiB, serial S7...)`.
     pub shown: String,
-    /// Every serial `--only-disk` takes it by.
+    /// Every serial bko-holt reads for it.
     pub serials: Vec<String>,
+    /// The one of them config.json can name it by (`own_serial`).
+    pub serial: Option<String>,
     pub role: Role,
     pub fss: Vec<Fs>,
 }
@@ -145,7 +149,10 @@ pub fn survey(facts: &Facts, needed: &[(String, String)], target: Option<&str>) 
             };
             Disk {
                 shown: shown(facts, &name),
-                serials: x.map(|x| x.serials()).unwrap_or_default(),
+                serials: x
+                    .map(crate::tree::others::Disk::serials)
+                    .unwrap_or_default(),
+                serial: own_serial(facts, &name),
                 fss: by_disk.get(&name).cloned().unwrap_or_default(),
                 role,
                 name,
@@ -203,18 +210,48 @@ pub fn shown(facts: &Facts, d: &str) -> String {
     }
 }
 
+/// The serial of disk D of FACTS that `--only-disk` can be given: the first
+/// `serial_ok`, when bko-holt's own rule finds D by it.  It refuses one
+/// that two disks here have (an `NVMe` drive's namespaces, two cheap disks).
+fn own_serial(facts: &Facts, d: &str) -> Option<String> {
+    let s = facts
+        .disks
+        .get(d)?
+        .serials()
+        .into_iter()
+        .find(|s| serial_ok(s))?;
+    let here: Vec<Here<'_>> = facts
+        .disks
+        .iter()
+        .map(|(name, x)| Here {
+            name,
+            serials: x.serials(),
+            parts: Vec::new(),
+        })
+        .collect();
+    // (The system is read only for a path, which a serial isn't.)
+    let found = resolve(&Sys::host(), "--only-disk", &s, &here);
+    (found.as_deref() == Ok(d)).then_some(s)
+}
+
 /// How config.json records disk D (each run's `--only-disk`): its serial;
-/// with none, its kernel name, and the line that says so (a kernel name
-/// can change when disks are added or moved; bko-holt's `--only-disk`
-/// takes both).
+/// with none of its own, its kernel name, and the line that says so (a
+/// kernel name can change when disks are added or moved; bko-holt's
+/// `--only-disk` takes both).
 pub fn record_id(d: &Disk) -> (String, Option<String>) {
-    match d.serials.iter().find(|s| serial_ok(s)) {
+    match &d.serial {
         Some(s) => (s.clone(), None),
         None => (
             d.name.clone(),
             Some(format!(
-                "{} has no serial: recorded by its kernel name {}, which can change when disks are added or moved (run setup again then)",
-                d.shown, d.name
+                "{} has no serial{}: recorded by its kernel name {}, which can change when disks are added or moved (run setup again then)",
+                d.shown,
+                if d.serials.is_empty() {
+                    ""
+                } else {
+                    " of its own"
+                },
+                d.name
             )),
         ),
     }
@@ -236,8 +273,8 @@ pub enum Choice {
     LeaveOut,
 }
 
-/// Whether answer entry E names disk D: a serial of its, kernel name,
-/// `/dev/` path or a by-id link the facts can't check (taken as its
+/// Whether answer entry E names disk D: any of its serials, its kernel
+/// name, `/dev/` path or a by-id link the facts can't check (taken as its
 /// serial's: `ata-MODEL_SERIAL`, `virtio-SERIAL`).
 pub fn names_disk(e: &str, d: &Disk) -> bool {
     e == d.name
@@ -475,6 +512,24 @@ pub(crate) mod tests {
             assert!(names_disk(yes, &d[0]), "{yes}");
         }
         assert!(!names_disk("S_A", &d[1]));
+    }
+
+    /// A serial another disk here has too (sdc, not even one setup lists)
+    /// is one `--only-disk` refuses: the disk is recorded by kernel name.
+    #[test]
+    fn a_serial_two_disks_have() {
+        let mut f = facts();
+        f.disks.get_mut("sdc").unwrap().serial = Some("SB".into());
+        let d = survey(&f, &needed(), Some("u-sdc1"));
+        assert_eq!(record_id(&d[0]), ("SA".into(), None));
+        assert_eq!(
+            record_id(&d[1]),
+            (
+                "vdb".into(),
+                Some("vdb (M, 1 GiB, serial SB) has no serial of its own: recorded by its kernel name vdb, which can change when disks are added or moved (run setup again then)".into())
+            )
+        );
+        assert!(names_disk("SB", &d[1]) && names_disk("vdb", &d[1]));
     }
 
     #[test]

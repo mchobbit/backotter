@@ -352,11 +352,67 @@ mod tests {
         );
         assert_eq!(of("sdc"), (String::new(), v(&[])));
         for (name, x) in &d {
-            for s in x.serials() {
-                let taken = bko_holt::report::choose_disks(&sys, &[s.clone()], &[]);
-                assert_eq!(taken.unwrap().0, [name.clone()], "{s}");
+            for s in x.serials().chunks(1) {
+                let taken = bko_holt::report::choose_disks(&sys, s, &[]);
+                assert_eq!(taken.unwrap().0, [name.as_str()], "{s:?}");
             }
         }
+    }
+
+    /// Setup records a disk by its serial only when no other disk here has
+    /// it, so bko-holt takes all it recorded: an `NVMe` drive's namespaces
+    /// (nvme0) and two cheap disks (sda, sdb) go by kernel name.  A path the
+    /// kernel hides under the disk it shows (nvme1c1n1) and an eMMC's boot
+    /// partition are no other disk.
+    #[test]
+    fn serials_two_disks_have() {
+        let t = Tree::new("bkob-twins");
+        for (i, (d, serial)) in [
+            ("nvme0n1", "NV0"),
+            ("nvme0n2", "NV0"),
+            ("nvme1n1", "NV1"),
+            ("nvme1c1n1", "NV1"),
+            ("sda", "0123456789AB"),
+            ("sdb", "0123456789AB"),
+            ("mmcblk0", "0x1234"),
+            ("mmcblk0boot0", "0x1234"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            t.disk(d, &format!("259:{i}"), &[0u8; 4096], 512).file(
+                &format!("/sys/block/{d}/device/serial"),
+                format!("{serial}\n"),
+            );
+        }
+        t.file("/sys/block/nvme1c1n1/hidden", "1\n");
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let f = Facts {
+            disks: disks(&sys, BTreeSet::new()),
+            ..Facts::default()
+        };
+        let needed: Vec<(String, String)> =
+            ["mmcblk0", "nvme0n1", "nvme0n2", "nvme1n1", "sda", "sdb"]
+                .map(|d| (d.to_string(), "/ is on it".to_string()))
+                .into();
+        let ids: Vec<String> = survey(&f, &needed, None)
+            .iter()
+            .map(|d| record_id(d).0)
+            .collect();
+        let taken = bko_holt::report::choose_disks(&sys, &ids, &[]).map(|c| c.0);
+        assert_eq!(
+            taken,
+            Ok(v(&[
+                "mmcblk0",
+                "nvme0n1",
+                "nvme0n2",
+                "nvme1n1",
+                "sda",
+                "sdb",
+                "mmcblk0boot0"
+            ]))
+        );
+        assert_eq!(ids, ["0x1234", "nvme0n1", "nvme0n2", "NV1", "sda", "sdb"]);
     }
 
     /// A whole disk that is a PV of volume group vg0: its label, and the

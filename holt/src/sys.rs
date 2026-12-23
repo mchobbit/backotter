@@ -394,12 +394,19 @@ impl FakeRunner {
     }
 }
 
+/// A command as `FakeRunner`'s answers name it: a descriptor of ours
+/// (`crate::lukscopy`'s private copy) is /proc/PID/fd/N.
+fn fake_key(prog: &str, args: &[&str]) -> String {
+    let ours = format!("/proc/{}/fd/", std::process::id());
+    std::iter::once(prog)
+        .chain(args.iter().map(|a| if a.starts_with(&ours) { "/proc/PID/fd/N" } else { *a }))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl Runner for FakeRunner {
     fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
-        let key = std::iter::once(prog)
-            .chain(args.iter().copied())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let key = fake_key(prog, args);
         self.calls.borrow_mut().push(key.clone());
         if !self.installed(prog) {
             return None;
@@ -408,10 +415,7 @@ impl Runner for FakeRunner {
     }
 
     fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
-        let key = std::iter::once(prog)
-            .chain(args.iter().copied())
-            .collect::<Vec<_>>()
-            .join(" ");
+        let key = fake_key(prog, args);
         match self.run(prog, args) {
             Some(o) => Some((o, 0)),
             None => self.exits.get(&key).map(|&c| (String::new(), c)),
@@ -487,6 +491,8 @@ pub struct Sys {
     /// Set when the dump runs in a source `bko-holt source open` mounted.
     source: Option<SourceChroot>,
     warnings: RefCell<Vec<String>>,
+    /// The LUKS headers the dump has looked at, by node.
+    pub(crate) luks_looks: RefCell<HashMap<String, crate::lukscopy::Looked>>,
     /// The kernel's time zone (`sys_tz`'s `tz_minuteswest`, minutes west of
     /// UTC) when this is the running system: Linux's vfat reads and writes
     /// FAT's local-time stamps through it (`crate::report` records it, load
@@ -514,6 +520,7 @@ impl Sys {
             privileged,
             source: None,
             warnings: RefCell::new(Vec::new()),
+            luks_looks: RefCell::default(),
             sys_tz: None,
             keyboard_desktop: false,
             handles: HashMap::new(),

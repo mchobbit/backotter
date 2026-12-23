@@ -11,7 +11,8 @@
 //!   keys_term     the keyboard JSON (`app::keyboard`), `term::keys::Decoder::feed`,
 //!                 `term::out::Lines::parse`, `term::profile::parse_colour`
 //!   text_secrets  `text::Clean` (oracle: no ESC, no control byte but `\n`,
-//!                 text.rs:1-8), `bip39`, `Secret::from_bytes`, plain mode's
+//!                 text.rs:1-8), `bip39`, `Secret::from_bytes`, the GUI's
+//!                 answer line (`pipe::flat::parse`), plain mode's
 //!                 `read_line` over a byte script (`Plain` over a scripted line)
 
 use crate::finding::{Finding, Verdict};
@@ -221,6 +222,7 @@ pub fn text_secrets(data: &[u8]) -> Verdict {
             }
         }
         2 => {
+            d(bko_rescue::pipe::flat::parse(rest));
             let s = bko_rescue::secret::Secret::from_bytes(rest);
             let n = s.len();
             if s.expose() != &rest[..n] || (n < rest.len() && !s.is_full()) {

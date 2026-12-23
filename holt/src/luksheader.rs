@@ -246,12 +246,31 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
             ));
             continue;
         }
-        // cryptsetup won't write over a file.
-        let _ = std::fs::remove_file(sys.p(&path));
-        let ran = sys.run(
-            "cryptsetup",
-            &["luksHeaderBackup", node, "--header-backup-file", &path],
+        // On a private copy of the header (crate::lukscopy): on the source
+        // cryptsetup would repair a damaged copy of the two.  The file has
+        // the repaired header, as it always had, not the source's bytes:
+        // luksHeaderRestore refuses one whose first copy lost its magic,
+        // and a key test of the file (the stick's) would repair it there,
+        // so its SHA-256 would no longer be the dump's.
+        let ran = crate::lukscopy::Header::new(sys, node).run(
+            |from| {
+                // cryptsetup won't write over a file.
+                let _ = std::fs::remove_file(sys.p(&path));
+                sys.run(
+                    "cryptsetup",
+                    &["luksHeaderBackup", from, "--header-backup-file", &path],
+                )
+            },
+            Option::is_none,
         );
+        let ran = match ran {
+            Ok(r) => r,
+            Err(why) => {
+                let _ = std::fs::remove_file(sys.p(&path));
+                sys.warn(format!("{n}: its LUKS2 header isn't kept, so load can't restore this layout: {why}"));
+                continue;
+            }
+        };
         // What cryptsetup wrote, read a MiB at a time and never held whole
         // (ext-audit 015): its size, LUKS's magic at its start, its SHA-256.
         let dst = sys.p(&path);
@@ -486,6 +505,115 @@ fn luks_magic(p: &std::path::Path) -> bool {
         && magic == *b"LUKS\xba\xbe"
 }
 
+/// The content (as the dump's, probe/luks.rs) of the LUKS2 header in the
+/// backup file at PATH, for a dump that couldn't read the device's own: of
+/// the copy luksHeaderRestore takes (libcryptsetup's `LUKS2_disk_hdr_read`,
+/// tried on 2.7.5 case by case, 2026-12-22).  That is the newer of the two
+/// that are whole and have every section; on a tie the first.  A second
+/// copy is looked for only where a whole first one ends, else at each size
+/// a header can have, the first found.  Should two such copies put the data
+/// elsewhere, neither is taken: what is cleared before the header goes on
+/// depends on it.  UUID is the one the dump has.  Err: why it can't be
+/// read.  PATH is `check_file`'s, already found to be the header the dump
+/// kept.
+pub(crate) fn read_kept(path: &str, uuid: Option<&str>) -> Result<Value, String> {
+    use std::io::Read;
+    let mut b = Vec::new();
+    // Both copies, of 4 MiB at most each.
+    std::fs::File::open(path)
+        .and_then(|f| f.take(8 << 20).read_to_end(&mut b))
+        .map_err(|e| format!("{path}: {e}"))?;
+    // Without the first copy's magic it is no backup file to cryptsetup.
+    if !b.starts_with(b"LUKS\xba\xbe") {
+        return Err("its file doesn't start as a LUKS header does".into());
+    }
+    let first = header_copy(&b, 0);
+    let second = match first {
+        Some(c) => header_copy(&b, c.len()),
+        None => (14..=22).find_map(|n| header_copy(&b, 1_usize << n)),
+    };
+    let offsets = |c: &Value| -> Vec<Option<String>> {
+        c.get("segments")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|g| g.get_str("offset").map(str::to_string))
+            .collect()
+    };
+    let c = match (first.and_then(copy_content), second.and_then(copy_content)) {
+        (Some(x), Some(y)) => {
+            if offsets(&x) != offsets(&y) {
+                return Err("the two copies of the header in its file put its data at different places".into());
+            }
+            let seq = |c: &Value| c.get("sequence_id").and_then(Value::as_u64);
+            if seq(&y) > seq(&x) { y } else { x }
+        }
+        (Some(c), None) | (None, Some(c)) => c,
+        (None, None) => {
+            return Err("neither copy of the header in its file can be read".into());
+        }
+    };
+    if uuid.is_none() || c.get_str("uuid") != uuid {
+        return Err("the header in its file has another UUID".into());
+    }
+    // Where every segment starts is what this is read for.
+    let known = |o: &Option<String>| {
+        o.as_ref()
+            .and_then(|o| o.parse::<u64>().ok())
+            .is_some_and(|o| o % 512 == 0)
+    };
+    if !offsets(&c).iter().all(known) {
+        return Err("the header in its file doesn't say where its data starts".into());
+    }
+    Ok(c)
+}
+
+/// The content of the whole COPY of a header (`header_copy`), None when
+/// cryptsetup wouldn't take its metadata: not JSON, or a section missing (or
+/// no segment, or no digest).
+pub(crate) fn copy_content(copy: &[u8]) -> Option<Value> {
+    let json = crate::json::parse(&crate::bytes::cstr(copy.get(4096..)?)).ok()?;
+    let entries = |k: &str| match json.get(k) {
+        Some(Value::Obj(kv)) => Some(kv.len()),
+        _ => None,
+    };
+    for k in ["keyslots", "tokens", "config"] {
+        entries(k)?;
+    }
+    if entries("segments")? == 0 || entries("digests")? == 0 {
+        return None;
+    }
+    let mut img = b"LUKS\xba\xbe".to_vec();
+    img.extend_from_slice(copy.get(6..)?);
+    img.extend_from_slice(b"SKUL\xba\xbe");
+    let c = crate::probe::luks::probe(&crate::bytes::MemSource(img))?.to_json();
+    c.get("json_error").is_none().then_some(c)
+}
+
+/// The copy of a LUKS2 header at AT of B, its binary header and JSON area,
+/// when it is whole: its magic, version, size and own offset, and its
+/// SHA-256 (cryptsetup's only choice unless told another) right.
+pub(crate) fn header_copy(b: &[u8], at: usize) -> Option<&[u8]> {
+    use crate::bytes::{be16, be64, sub};
+    let h = b.get(at..)?;
+    let magic: &[u8] = if at == 0 { b"LUKS\xba\xbe" } else { b"SKUL\xba\xbe" };
+    let size = usize::try_from(be64(h, 8)).ok()?;
+    if sub(h, 0, 6) != magic
+        || be16(h, 6) != 2
+        || !(16 << 10..=4 << 20).contains(&size)
+        || (at != 0 && size != at)
+        || usize::try_from(be64(h, 256)).ok()? != at
+        || crate::bytes::cstr(sub(h, 72, 32)) != "sha256"
+    {
+        return None;
+    }
+    let copy = h.get(..size)?;
+    // The checksum is of the copy with its own field zero.
+    let mut sum = copy.to_vec();
+    sum.get_mut(448..512)?.fill(0);
+    (crate::bytes::sha256(&sum).as_slice() == sub(copy, 448, 32)).then_some(copy)
+}
+
 /// Whether the file at PATH is the header the dump kept (its SHA-256):
 /// None when it is, else why not.  Hashed a MiB at a time, never held
 /// whole (ext-audit 015); a link at PATH is followed, as ever.  Only a
@@ -531,10 +659,110 @@ pub fn check_file(path: &str, h: &Value) -> Option<String> {
 }
 
 #[cfg(test)]
+pub(crate) mod sample {
+    /// A metadata one keyslot, segment and digest make, its data at OFFSET.
+    pub(crate) fn json(offset: u64, keyslots_size: u64) -> String {
+        format!(
+            r#"{{"keyslots":{{"0":{{"type":"luks2","key_size":64,"area":{{"type":"raw","offset":"32768","size":"258048","encryption":"aes-xts-plain64","key_size":64}},"kdf":{{"type":"argon2id","time":4,"memory":1048576,"cpus":4,"salt":""}}}}}},"tokens":{{}},"segments":{{"0":{{"type":"crypt","offset":"{offset}","size":"dynamic","iv_tweak":"0","encryption":"aes-xts-plain64","sector_size":512}}}},"digests":{{"0":{{"type":"pbkdf2","keyslots":["0"],"segments":["0"],"hash":"sha256","iterations":1000,"salt":"","digest":""}}}},"config":{{"json_size":"12288","keyslots_size":"{keyslots_size}"}}}}"#
+        )
+    }
+
+    /// A copy of SIZE bytes for the offset AT, its checksum right.
+    pub(crate) fn copy(uuid: &str, at: u64, size: usize, seq: u64, json: &str) -> Vec<u8> {
+        let mut h = vec![0u8; size];
+        h[..6].copy_from_slice(if at == 0 { b"LUKS\xba\xbe" } else { b"SKUL\xba\xbe" });
+        h[7] = 2;
+        h[8..16].copy_from_slice(&(size as u64).to_be_bytes());
+        h[16..24].copy_from_slice(&seq.to_be_bytes());
+        h[72..78].copy_from_slice(b"sha256");
+        h[168..168 + uuid.len()].copy_from_slice(uuid.as_bytes());
+        h[256..264].copy_from_slice(&at.to_be_bytes());
+        h[4096..4096 + json.len()].copy_from_slice(json.as_bytes());
+        let sum = crate::bytes::sha256(&h);
+        h[448..480].copy_from_slice(&sum);
+        h
+    }
+
+    /// The start of what luksHeaderBackup writes for a header of 16 KiB
+    /// copies with JSON as their metadata, both checksums right; without
+    /// `FIRST_WHOLE`, the first copy's JSON area is damaged after.
+    pub(crate) fn backup(uuid: &str, json: &str, first_whole: bool) -> Vec<u8> {
+        let mut b = copy(uuid, 0, 16384, 3, json);
+        if !first_whole {
+            b[4096..4296].fill(0);
+        }
+        b.extend(copy(uuid, 16384, 16384, 3, json));
+        b.resize(1 << 20, 0);
+        b
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::sys::FakeRunner;
     use crate::testutil::Tree;
+
+    /// The copy load reads is the one luksHeaderRestore writes back: each
+    /// case as cryptsetup 2.7.5 took it (files made and restored, 2026-12-22),
+    /// but for two that put the data elsewhere, which load refuses.
+    #[test]
+    fn read_kept_takes_the_copy_cryptsetup_takes() {
+        use sample::{copy, json};
+        const U: &str = "b93c93b3-cf55-40e1-9972-c5b49656a810";
+        let t = crate::testutil::TempDir::new("read-kept");
+        let p = t.path().join("h.img");
+        // The copies are told apart by their keyslots_size.
+        let (one, two) = (json(4 << 20, 1), json(4 << 20, 2));
+        let read = |b: &[u8]| {
+            std::fs::write(&p, b).unwrap();
+            read_kept(p.to_str().unwrap(), Some(U)).map(|c| c.get_str("keyslots_size").unwrap().to_string())
+        };
+        let pair = |s1: u64, j1: &str, s2: u64, j2: &str| {
+            let mut b = copy(U, 0, 16384, s1, j1);
+            b.extend(copy(U, 16384, 16384, s2, j2));
+            b.resize(1 << 20, 0);
+            b
+        };
+        let ok = |n: &str| Ok(n.to_string());
+        assert_eq!(read(&pair(3, &one, 3, &two)), ok("1"));
+        assert_eq!(read(&pair(3, &one, 4, &two)), ok("2"));
+        assert_eq!(read(&pair(4, &one, 3, &two)), ok("1"));
+        // Damaged: the other one, whichever is newer.
+        let mut b = pair(9, &one, 3, &two);
+        b[5000] ^= 1;
+        assert_eq!(read(&b), ok("2"));
+        let mut b = pair(3, &one, 9, &two);
+        b[16384 + 5000] ^= 1;
+        assert_eq!(read(&b), ok("1"));
+        // Its checksum right, its metadata none cryptsetup takes.
+        let mut unusable = vec![r#"{"keyslots":"#.to_string()];
+        for k in ["keyslots", "tokens", "segments", "digests", "config"] {
+            unusable.push(one.replacen(&format!("\"{k}\":{{"), &format!("\"x{k}\":{{"), 1));
+        }
+        for k in ["segments", "digests"] {
+            unusable.push(one.replacen(&format!("\"{k}\":{{"), &format!("\"{k}\":{{}},\"x{k}\":{{"), 1));
+        }
+        for bad in &unusable {
+            assert_eq!(read(&pair(9, bad, 3, &two)), ok("2"), "{bad}");
+            assert_eq!(read(&pair(3, &two, 9, bad)), ok("2"), "{bad}");
+            assert!(read(&pair(3, bad, 3, bad)).unwrap_err().contains("neither copy"));
+        }
+        // A whole first copy says where the second is: an older, bigger
+        // header's left further on isn't it.  Without it, that one is found.
+        let mut b = pair(3, &one, 3, &one);
+        b[16384..32768].fill(0);
+        b[32768..65536].copy_from_slice(&copy(U, 32768, 32768, 99, &two));
+        assert_eq!(read(&b), ok("1"));
+        b[5000] ^= 1;
+        assert_eq!(read(&b), ok("2"));
+        // No magic at its start: cryptsetup restores nothing from it.
+        let mut b = pair(3, &one, 3, &two);
+        b[..6].fill(0);
+        assert!(read(&b).unwrap_err().contains("doesn't start as"));
+        // Two that put the data elsewhere.
+        assert!(read(&pair(3, &one, 4, &json(8 << 20, 2))).unwrap_err().contains("different places"));
+    }
 
     #[test]
     fn names_and_paths() {
@@ -565,7 +793,9 @@ mod tests {
             if prog != "cryptsetup" || args.first() != Some(&"luksHeaderBackup") {
                 return None;
             }
-            let dev = std::fs::read(self.root.join(args[1].trim_start_matches('/'))).ok()?;
+            // Never on the source (crate::lukscopy).
+            assert!(!cfg!(target_os = "linux") || args[1].starts_with("/proc/"), "{args:?}");
+            let dev = std::fs::read(crate::lukscopy::given(&self.root, args[1])).ok()?;
             std::fs::write(
                 self.root.join(args[3].trim_start_matches('/')),
                 &dev[..dev.len().min(2 * 16384 + 16_744_448).min(dev.len())],

@@ -94,7 +94,8 @@ is Linux).  In strings, the path segments GUEST, PLAT and KIND (or {guest}, {pla
                  when they aren't there (a once-per-host cache, such as alpinebsd's
                  ~/backotter-work/netbsd-tools): not inputs of their own.  A row whose
                  key differs from the planned one only by such an input, absent when
-                 planned and made by the check, still counts (key_absent; ledger.validate)
+                 planned and made by the check, still counts (key_absent; ledger.validate).
+                 A gate row's bko-holt built since the plan counts likewise (gate.built_since)
     pin, plat, kind, guest, notes   not inputs
 
 A facts dict is one host's facts_host.py output.  Options (opts) a caller can give:

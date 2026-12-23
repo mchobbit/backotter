@@ -294,6 +294,18 @@ class FaultGuestController(og2test.Og2Case):
         self.assertEqual(on_disk["exit"], 0)
         self.assertEqual(r.polls, 2)
 
+    def test_a_dropped_ssh_start_that_landed_is_waited_for(self):
+        for answer in ("og2-landed\n", "og2-not-landed\n", ""):
+            r = FgRemote(result={"t": utc_now(), "ok": True, "fails": []})
+            r.start_rc = 124
+            real = r.run
+            r.run = lambda h, c, input=None: (0, answer, "") if "og2-landed" in c else real(h, c, input)
+            if answer == "og2-landed\n":
+                self.assertEqual(self.go(r)[0], 0)
+            else:
+                with self.assertRaisesRegex(HC.HarnessError, "may run there all the same"):
+                    self.go(r)
+
     def test_red_harness_and_timeouts(self):
         rc, rec = self.go(FgRemote(result={"t": utc_now(), "ok": False, "fails": ["x"]}, exit_code="1"))
         self.assertEqual(rc, 1)

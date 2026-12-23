@@ -538,6 +538,23 @@ data partition, LV or md array nothing names only gets a note: it comes back
 empty.  Floppy, CD, loop and memory devices, and a whole disk only a `noauto`
 fstab line names, aren't judged (`src/load/unrecognised.rs`).
 
+A LUKS2 container whose header metadata the dump couldn't read (its content
+has `json_error`) can't be made as it was: `plan` refuses to make it anew
+(`luks_unread`), and `--accept-luks-defaults DEV` (sda3, or VG/LV; every
+stage the same) makes it with cryptsetup's defaults, noting that the source's
+cipher, key size, keyslot cost, tokens and persistent options aren't kept.
+Its data offset and sector size are worked out from the sizes of the device
+and of the container opened on it, so what was in it fits; where the dump
+doesn't show them, the flag is refused too.  A header the dump kept is
+written back as ever, without the flag: load reads its metadata from the
+kept file, and only where that can't be read either does the flag make the
+container anew, without the kept header (`src/load/luksunread.rs`); never
+on Ubuntu Core or GNOME OS, whose TPM and recovery keys open only the
+source's volume key.  Where GRUB reads /boot from the container, its
+passphrase's keyslot is PBKDF2.  A kept header with a LUKS2 requirement no
+cryptsetup restores (`opal`, `offline-reencrypt`) is a problem too
+(`kept_header_requirement`).
+
 A filesystem the source had mounted where no fstab line mounts anything (a
 mount by hand, a `.mount` unit), on a device load formats, is mounted at
 its `backup_sources` path for the restore too, read-write whatever the

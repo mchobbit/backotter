@@ -125,12 +125,51 @@ class NetState(og2test.Og2Case):
                          alive=lambda p: True)
         self.assertEqual(st, {"chopin": False, "cage": True, "czerny": True, "copland": True})
 
-    def test_net_started(self):
-        self.lock("gate", 5)
+    def states(self, runs):
+        return {r["pid"]: (r["family"], r["run"], r["state"]) for r in runs}
+
+    def test_net_runs_started_waiting_and_none(self):
         alive = lambda p: True
-        self.assertFalse(L.net_started(self.mac, alive=alive))
+        self.assertEqual(L.net_runs(self.mac, alive=alive), [])            # none live: nothing has started
+        self.lock("gate", 5)
+        self.lock("stic", 6, shared=True)
+        self.assertEqual(self.states(L.net_runs(self.mac, alive=alive)),
+                         {5: ("gate", "t2-gate", "waiting"), 6: ("stic", "t2-stic", "waiting")})
         self.write("runs/t2-gate/cells-chopin.json", "{}", base=self.mac)
-        self.assertTrue(L.net_started(self.mac, alive=alive))
+        self.assertEqual(self.states(L.net_runs(self.mac, alive=alive)),
+                         {5: ("gate", "t2-gate", "started"), 6: ("stic", "t2-stic", "waiting")})
+
+    def test_net_runs_remembers_the_ones_that_went(self):
+        self.lock("gate", 5)
+        self.lock("holt", 6)
+        self.write("runs/t2-gate/cells-cage.json", "{}", base=self.mac)
+        seen = L.net_runs(self.mac, alive=lambda p: True)
+        got = self.states(L.net_runs(self.mac, seen, alive=lambda p: False))
+        self.assertEqual(got, {5: ("gate", "t2-gate", "started"), 6: ("holt", "t2-holt", "ended")})
+        self.assertEqual(L.net_runs(self.mac, alive=lambda p: False), [])   # never seen live: not ours to name
+
+    def test_net_runs_one_run_with_two_locks_from_pending_to_its_id(self):
+        d = os.path.join(self.mac, "runs")
+        self.write(".lock-holt.d/pid-7-ab.json", {"pid": 7, "run": "pending"}, base=d)
+        self.write(".lock-holt-bin-64dc.json", {"pid": 7, "run": "pending"}, base=d)
+        seen = L.net_runs(self.mac, alive=lambda p: True)
+        self.assertEqual(self.states(seen), {7: ("holt", None, "waiting")})
+        self.write(".lock-holt.d/pid-7-ab.json", {"pid": 7, "run": "t2h-1"}, base=d)
+        seen = L.net_runs(self.mac, seen, alive=lambda p: True)
+        self.assertEqual(self.states(seen), {7: ("holt", "t2h-1", "waiting")})
+        self.write("runs/t2h-1/cells-cage.json", "{}", base=self.mac)       # its first job, and it is over
+        self.assertEqual(self.states(L.net_runs(self.mac, seen, alive=lambda p: False)),
+                         {7: ("holt", "t2h-1", "started")})
+
+    def test_net_runs_a_composites_host_jobs_are_its_childrens(self):
+        st = "20261215T0138-a338"
+        for fam in ("gate", "holt"):
+            self.write(f".lock-{fam}.json", {"pid": 9, "run": f"t2w-{st}"}, base=os.path.join(self.mac, "runs"))
+        self.assertEqual([r["state"] for r in L.net_runs(self.mac, alive=lambda p: True)], ["waiting"])
+        self.write("runs/t2h-20261215T0138-ffff/cells-cage.json", "{}", base=self.mac)       # another's
+        self.assertEqual([r["state"] for r in L.net_runs(self.mac, alive=lambda p: True)], ["waiting"])
+        self.write(f"runs/t2g-{st}/cells-cage.json", "{}", base=self.mac)
+        self.assertEqual([r["state"] for r in L.net_runs(self.mac, alive=lambda p: True)], ["started"])
 
     def test_lanes_file(self):
         p = self.write("lanes.json", json.dumps({"copland": {"narrow": [0, 0, 0], "wide": [2, 4, 6],

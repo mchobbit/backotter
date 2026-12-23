@@ -4,7 +4,10 @@
 //! these names.
 
 use crate::finding::Verdict;
-use crate::{holt, rescue};
+use crate::{devmut, holt, jsonmut, rescue};
+
+/// Input, the most bytes it may come to, seed: the input mutated.
+pub type Mutator = fn(&[u8], usize, u32) -> Option<Vec<u8>>;
 
 pub struct Target {
     pub name: &'static str,
@@ -16,18 +19,18 @@ pub struct Target {
     pub max_len: Option<usize>,
     /// Reaches a private parser through the overlay (`*` in §4.1).
     pub overlay: bool,
-    /// Has a structure-aware mutator (`fuzz_mutator!`).
-    pub mutator: bool,
+    /// Its structure-aware mutator (`crate::mutate`, from `fuzz_mutator!`).
+    pub mutator: Option<Mutator>,
 }
 
 const fn t(name: &'static str, krate: &'static str, body: fn(&[u8]) -> Verdict) -> Target {
-    Target { name, krate, body, max_len: None, overlay: false, mutator: false }
+    Target { name, krate, body, max_len: None, overlay: false, mutator: None }
 }
 
 pub const TARGETS: &[Target] = &[
     // holt
     Target { max_len: Some(1 << 20), ..t("json", "holt", holt::bytes::json) },
-    Target { overlay: true, ..t("parttable", "holt", holt::devices::parttable) },
+    Target { overlay: true, mutator: Some(devmut::table), ..t("parttable", "holt", holt::devices::parttable) },
     Target { overlay: true, ..t("probe", "holt", holt::devices::probe) },
     t("nvlist", "holt", holt::bytes::nvlist),
     t("lvmtext", "holt", holt::bytes::lvmtext),
@@ -36,7 +39,7 @@ pub const TARGETS: &[Target] = &[
     t("grubprefix", "holt", holt::bytes::grubprefix),
     Target { overlay: true, ..t("efi", "holt", holt::bytes::efi) },
     t("geli", "holt", holt::devices::geli),
-    Target { overlay: true, ..t("luks", "holt", holt::devices::luks) },
+    Target { overlay: true, mutator: Some(devmut::luks), ..t("luks", "holt", holt::devices::luks) },
     t("luksfetch", "holt", holt::docs::luksfetch),
     t("jsonin", "holt", holt::docs::jsonin),
     t("secrets", "holt", holt::docs::secrets),
@@ -45,7 +48,7 @@ pub const TARGETS: &[Target] = &[
     t("softraid", "holt", holt::bytes::softraid),
     t("atimes", "holt", holt::bytes::atimes),
     Target { overlay: true, ..t("text", "holt", holt::text::text) },
-    Target { max_len: Some(1 << 20), mutator: true, ..t("layout", "holt", holt::layout::layout) },
+    Target { max_len: Some(1 << 20), mutator: Some(jsonmut::mutate), ..t("layout", "holt", holt::layout::layout) },
     // rescue
     t("plan_stick", "rescue", rescue::plan_stick),
     Target { overlay: true, ..t("repo_restore", "rescue", rescue::repo_restore) },

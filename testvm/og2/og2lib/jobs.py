@@ -18,7 +18,8 @@ Job JSON fields beyond make_job's (OG2-3): `round_bin` (the round's bin dir its 
 against, guard.py; default the .../round<R>/bin they lie in), `wt` (the tree to build and run
 from; og2-wt when absent, a patch plant's copy plant-NAME), and on a plant job only (`plant`
 NAME, made by `og2 prove`, never by dispatch) `plant_kind` (patch or wrap), `plant_real` ({tool:
-the round binary its wrapper runs}) and `plant_sha256` (the wrapper's).
+the round binary its wrapper runs}), `plant_sha256` (the wrapper's) and, for a fuzz job, `prove`
+(the plant's `expect`: the job ends once it has that finding, §4.1).
 """
 
 import os
@@ -38,8 +39,10 @@ CLASSES = {
     "san":        (3.0, 3.0, 1, False, False, "OG2-10"),
     "mutants":    (3.0, 3.0, 2, False, False, "OG2-10"),
     "minimize":   (0.5, 2.5, 1, False, False, "OG2-11"),
-    "replay":     (3.0, 2.0, 1, False, False, "OG2-11"),
-    "build":      (2.0, 3.0, 1, False, False, "OG2-4"),
+    "replay":     (3.0, 2.5, 1, False, False, "OG2-11"),
+    # a run's first job on a host: og2-wt's fuzz and stable builds.  One rustc of holt under ASan peaks at 4.9 GiB
+    # (clementi, 2026-12-22), whatever cargo's -j is; cinqcent's narrow lane holds M 5.
+    "build":      (0.5, 5.0, 1, False, False, "OG2-14"),
     # og2's own test class: sleeps, optionally writes a finding; never planned by dispatch.
     "noop":       (0.1, 0.1, 1, False, False, "OG2-2"),
 }
@@ -47,7 +50,7 @@ BUILT = ("noop", "replay", "minimize")   # the classes og2-host runs today (each
 BUILT = BUILT + ("san", "mutants")   # OG2-10: og2lib/s6.py (san.py, mutants.py)
 BUILT = BUILT + ("prop",)             # OG2-5: og2lib/props.py (prop.*) and parity.py (bb.*)
 BUILT = BUILT + ("layout",)           # OG2-9: og2lib/layouts.py (S5's tier 1 is a rescuer unit, routed there too)
-BUILT = BUILT + ("fuzz",)             # milestone 0 (OG2-4's og2-fuzz): og2lib/fuzz.py
+BUILT = BUILT + ("fuzz", "build")     # milestone 0 (OG2-4's og2-fuzz): og2lib/fuzz.py; build: dispatch's own
 BUILT = BUILT + ("faultguest", "rescuer")   # OG2-7: og2lib/faultguest.py, loadkill.py (bb.* waits for OG2-8)
 BUILT = BUILT + ("fault",)            # OG2-8: og2lib/bbfault.py (S4b host faults; faultguest bb.*: bbguest.py)
 BUILT = BUILT + ("guest",)            # OG2-6: og2lib/guestrt.py (S3 [bb], og2-guest-rt.sh)

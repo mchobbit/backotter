@@ -290,7 +290,7 @@ def validate(row, check_c=True):
     if row["planned_key"] is not None and not HEX64.match(row["planned_key"]):
         err.append("planned_key: not 64 hex")
     elif row["valid"] and row["planned_key"] is not None and row["planned_key"] != row["key"]:
-        made = (row.get("extra") or {}).get("made")   # inputs its check made itself, absent when planned
+        made = (row.get("extra") or {}).get("made")   # inputs absent when planned, made by its check or built since
         if not (isinstance(made, list) and made and all(isinstance(n, str) for n in made)
                 and keys.key_absent(row["cell"], inputs, made) == row["planned_key"]):
             err.append("valid: true, but the key isn't planned_key (such a row is valid: false)")

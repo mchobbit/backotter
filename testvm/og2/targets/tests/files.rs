@@ -1,5 +1,5 @@
 //! The files around the bodies agree with the registry: one fuzz wrapper
-//! and `[[bin]]` per target (and none else), the layout mutator, the
+//! and `[[bin]]` per target (and none else), the mutators, the
 //! overlay's marker on every appended line, each plant's marker, JSON and
 //! local test.
 
@@ -36,7 +36,8 @@ fn one_wrapper_per_target() {
             assert!(w.starts_with("#![no_main]"), "{}", t.name);
             assert!(w.contains(&format!("og2_targets::fuzz(\"{}\", data)", t.name)), "{}", t.name);
             assert!(manifest.contains(&format!("name = \"{0}\"\npath = \"fuzz_targets/{0}.rs\"", t.name)), "{}'s [[bin]]", t.name);
-            assert_eq!(w.contains("fuzz_mutator!"), t.mutator, "{}'s mutator", t.name);
+            assert_eq!(w.contains("fuzz_mutator!"), t.mutator.is_some(), "{}'s mutator", t.name);
+            assert_eq!(w.contains(&format!("og2_targets::mutate(\"{}\", ", t.name)), t.mutator.is_some(), "{}'s mutator", t.name);
         }
     }
 }

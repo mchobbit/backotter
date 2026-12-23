@@ -38,7 +38,7 @@ pub use draw::Gen;
 use crate::registry::Target;
 
 const fn p(name: &'static str, body: fn(&[u8]) -> crate::Verdict, overlay: bool) -> Target {
-    Target { name, krate: "holt", body, max_len: None, overlay, mutator: false }
+    Target { name, krate: "holt", body, max_len: None, overlay, mutator: None }
 }
 
 /// The property targets (holt's fuzz crate: `fuzz/holt/fuzz_targets/NAME.rs`).

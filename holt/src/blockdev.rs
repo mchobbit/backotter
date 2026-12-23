@@ -75,6 +75,44 @@ pub(crate) fn parse_udev(text: &str) -> Udev {
     u
 }
 
+/// Whether the kernel hides the whole disk KNAME, as READ finds it in sysfs:
+/// one controller's path to an NVMe namespace (`nvme0c0n1`), whose I/O all
+/// goes through the disk it does show (`nvme0n1`).  There is no /dev node
+/// for it, and no partition.
+pub fn hidden(read: impl Fn(&str) -> Option<String>, kname: &str) -> bool {
+    read(&format!("/sys/block/{kname}/hidden")).is_some_and(|t| t.trim() == "1")
+}
+
+/// The worldwide name of the whole disk KNAME, as READ finds it in sysfs:
+/// only a kind no two disks should have, and none of a `hidden` one, which
+/// is no other disk than the one shown.  Not a `t10.` one (made of the
+/// maker's name and the serial number), an `naa.3` one (given locally), or
+/// a value no maker gave: nothing but zeros or one digit, a lone digit in
+/// zeros (`eui.0100000000000000`).  A copy, and a disk behind the same USB
+/// bridge, may have it all the same.
+pub fn wwn(read: impl Fn(&str) -> Option<String>, kname: &str) -> Option<String> {
+    if hidden(&read, kname) {
+        return None;
+    }
+    let id = ["wwid", "device/wwid"]
+        .iter()
+        .filter_map(|f| read(&format!("/sys/block/{kname}/{f}")))
+        .map(|t| t.trim().to_ascii_lowercase())
+        .find(|t| !t.is_empty())?;
+    let (kind, value) = id.split_once('.')?;
+    let value = match kind {
+        "naa" if value.starts_with('3') => return None,
+        // (Its first digit is the kind of NAA name.)
+        "naa" => value.get(1..)?,
+        "eui" | "uuid" => value,
+        _ => return None,
+    };
+    let digits: Vec<char> = value.chars().filter(char::is_ascii_alphanumeric).collect();
+    let real =
+        digits.iter().filter(|c| **c != '0').count() > 1 && digits.iter().any(|c| *c != digits[0]);
+    real.then_some(id)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct BlockDev {
     pub name: String,
@@ -468,6 +506,22 @@ mod tests {
             split_lvm_dm_name("vg-thin-tpool"),
             Some(("vg".into(), "thin-tpool".into()))
         );
+    }
+
+    #[test]
+    fn a_hidden_device_has_no_wwn_of_its_own() {
+        let of = |hidden: Option<&str>| {
+            wwn(
+                |p| match p.rsplit('/').next() {
+                    Some("wwid") => Some("eui.0025384361a08d76\n".to_string()),
+                    Some("hidden") => hidden.map(str::to_string),
+                    _ => None,
+                },
+                "nvme0c0n1",
+            )
+        };
+        assert!(of(None).is_some() && of(Some("0\n")).is_some());
+        assert_eq!(of(Some("1\n")), None);
     }
 
     #[test]

@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import time
 import unittest
+from unittest import mock
 
 import og2test
 from og2lib import janitor as J, write_json
@@ -106,7 +107,8 @@ class Rows(og2test.Og2Case):
         for path in ("/bkoscratch/og2/corpus", "/bkoscratch/og2/runs/og2-20261215-c1/fuzz-holt.json-001",
                      "/bkoscratch/og2/plant-gpt", "/bkoscratch/og2/warm/fuzz-nightly", "/bkoscratch/og2/vendor/fuzz-ab",
                      "/bkoscratch/og2/cache/gomod", "/bkoscratch/og2/host-check/fault-guest-20261221T1700Z",
-                     self.jan.expand("{HOME}/backotter-work/og2-wt")):
+                     self.jan.expand("{HOME}/backotter-work/og2-wt"),
+                     self.jan.expand("{HOME}/backotter-work/og2-local/target-0123456789")):
             r = first(rules, path)
             self.assertIsNotNone(r, path)
             self.assertIn(r["glob"], og2, path)
@@ -119,11 +121,14 @@ class Rows(og2test.Og2Case):
     def test_og2_writers_dirs_have_rows(self):
         """Dirs og2's own code writes on a host, by its constants, are units of og2 rows (the janitor
         reports no un-ruled dir under /bkoscratch/og2: unclassified() looks at top-level dirs alone)."""
-        from og2lib import collect as CO, dispatch as DP, hostcheck as HC
+        from og2lib import collect as CO, dispatch as DP, hostcheck as HC, local as LC
         rules = self.live()
         og2 = {self.jan.expand(r[0]) for r in J.ROWS}
         fg = os.path.dirname(HC.start_line("20261221T1700Z")[1])   # (a fault-guest run's log)
-        for path in (fg, HC.GOMODCACHE, f"{DP.HOST_ROOT_REMOTE}/runs/r/j", f"{CO.HOST_RUNS}/r/j"):
+        with mock.patch.dict(os.environ, {"HOME": self.jan.HOME}):
+            os.environ.pop("OG2_LOCAL", None)
+            local = os.path.join(LC.local_dir(), "target-0123456789")
+        for path in (fg, local, HC.GOMODCACHE, f"{DP.HOST_ROOT_REMOTE}/runs/r/j", f"{CO.HOST_RUNS}/r/j"):
             r = first(rules, path)
             self.assertIsNotNone(r, path)
             self.assertIn(r["glob"], og2, path)

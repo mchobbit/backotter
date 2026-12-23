@@ -241,7 +241,7 @@ class Stick(Base):
         (t / "work").mkdir()
         own = "".join(function(STICK, n) for n in ("say", "run", "targets_text", "kept_refusal", "finish", "src_words",
                                                      "esp_gone", "esp_words", "espcopy_words", "mkinitfs_words",
-                                                     "accept_empty_confirm"))
+                                                     "accept_empty_confirm", "luks_defaults_confirm"))
         own += re.search(r"^ESPCOPY=.*\n", STICK.read_text(), re.M).group(0)       # as the script starts them
         own += "".join(function(LIB, n) for n in ("step", "die", "confirm_word"))
         return self.bash(f"""set -uo pipefail
@@ -249,7 +249,7 @@ WORK={t}/work LOG={t}/work/run.log BIN={t}/holt STACKSPY={BIN}/bko-stick-stacks 
 STEP=starting RESULT=FAIL REASON= DRY={'yes' if dry else 'no'} ERASING=no LOADED=no REDO=no TO_MENU=no BK_MNT=no OWN_MNT=no PW_OURS=no
 ANY=no BKPART=p4 BKDISK= STICK=sdz MID=m MREL=m HOST=h OS=Deepin SNAP_ID=1 SNAP_WHEN=now SNAP_BYTES=1 SNAPARG=1:/
 PARTIAL_N= HEALED=no BUILT_DEGRADED=no ROOTMETA=no ONLY_DISK=yes REPO=/r PW=/p LAYOUT={t}/run/layout.json
-DEG_LINES=() TOKENS=() KEYSAID=() OTHER=() EXCLUDED=() DISKS=() SRCS=(vda) TARGETS=(vdb) LEAVE_OUT=() ACCEPT=() ACC_WORDS=() nh={2 if kept else 0}
+DEG_LINES=() TOKENS=() KEYSAID=() OTHER=() EXCLUDED=() DISKS=() SRCS=(vda) TARGETS=(vdb) LEAVE_OUT=() ACCEPT=() ACC_WORDS=() LUKSDEF=() nh={2 if kept else 0}
 LOAD=("$BIN/bko-holt" load "$LAYOUT" --map vda=/dev/vdb --erase /dev/vdb --only-disk vdb)
 {own}
 snap_text() {{ :; }}

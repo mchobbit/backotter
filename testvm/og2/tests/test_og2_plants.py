@@ -8,6 +8,7 @@ OG2_TEST_SUDO=1 where `sudo -n true` works (no password; everything stays in the
 root-owned file is left).  No host is asked."""
 
 import contextlib
+import glob
 import io
 import json
 import os
@@ -18,7 +19,7 @@ from unittest import mock
 
 import og2test
 from og2lib import (Og2Error, dedup as D, dispatch as DP, file_sha256, findings as F, forkitem as FI, guard as G,
-                    hostrun as H, jobs as J, plants as PL, read_json, read_jsonl, write_json)
+                    hostrun as H, jobs as J, local as LC, plants as PL, read_json, read_jsonl, sig as SIG, write_json)
 
 FIX = os.path.join(og2test.HERE, "plants")
 CHECK_PY = """import sys
@@ -101,6 +102,38 @@ class PlantCase(og2test.Og2Case):
                 rel = n if arm else f"./{sub}/{n}"
                 f.write(f"{file_sha256(os.path.join(d, 'bin', sub, n))}  {rel}\n")
         return d
+
+
+class EveryPlantApplies(og2test.Og2Case):
+    def test_no_plant_expects_a_number_in_a_crash_message(self):
+        """A SIG's message has its numbers out (N): an expect with one would never match."""
+        n = 0
+        for name, spec, _ in PL.listing(PL.plants_dir()):
+            want = ((spec or {}).get("expect") or {}).get("message")
+            if want and spec["expect"].get("kind") == "crash":
+                self.assertEqual(SIG.norm_message(want), want, name)
+                n += 1
+        self.assertGreater(n, 2)
+
+    def test_every_diff_applies_to_an_overlaid_copy(self):
+        """A holt or rescue change that breaks a plant shows here, not on the farm: each plants/*.diff (and
+        the og2-11a proof's) by apply.sh's own patch call, on an overlaid copy of this tree."""
+        tree = og2test.REPO
+        if not LC.overlaid(tree):                               # (og2-wt is overlaid already)
+            tree = os.path.join(self.tmp, "copy")
+            r = subprocess.run(["sh", os.path.join(og2test.OG2_DIR, "overlay", "apply.sh"), "--from", og2test.REPO,
+                                tree], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        diffs = sorted(glob.glob(os.path.join(og2test.OG2_DIR, "plants", "*.diff")))
+        self.assertGreater(len(diffs), 25)
+        bad = {}
+        for d in diffs + [os.path.join(FIX, "og2-11a-crypttab.diff")]:
+            with open(d, "rb") as f:
+                r = subprocess.run(["patch", "-p1", "-s", "--forward", "--dry-run", "-d", tree], stdin=f,
+                                   capture_output=True, text=True)
+            if r.returncode or G.patch_refusal(d):
+                bad[os.path.basename(d)] = G.patch_refusal(d) or (r.stdout + r.stderr).strip()[-300:]
+        self.assertEqual(bad, {}, "re-port these plants (then plants/check-local.sh)")
 
 
 class Guards(PlantCase):
@@ -394,6 +427,23 @@ class Prove(PlantCase):
         self.assertFalse(os.path.exists(F.store_path()))                 # never OG2_ROOT/findings.jsonl
         self.assertEqual(G.tree_plants(self.tree), [])
 
+    def test_a_plant_that_does_not_apply_leaves_no_copy(self):
+        self.write("holt/check.py", "print('changed')\n", self.tree)
+        cp = os.path.join(self.host_root, "plant-selftest-patch")
+        out = PL.prove_here("selftest-patch", "prove-na", self.pdir, src=self.tree, poll=0.05)
+        self.assertEqual((out["verdict"], out["found"], out["cleaned"]), ("HARNESS", False, True), out)
+        self.assertIn("does not apply", out["reason"])
+        self.assertFalse(os.path.exists(cp))
+        with mock.patch.object(PL.shutil, "rmtree"):             # a copy that stays is said
+            out = PL.prove_here("selftest-patch", "prove-nb", self.pdir, src=self.tree, poll=0.05)
+        self.assertTrue(os.path.exists(cp))
+        self.assertFalse(out["cleaned"])
+        shutil.rmtree(cp)
+        self.fake_wt(cp)                                         # --from a dir at the copy's place: refused, kept
+        out = PL.prove_here("selftest-patch", "prove-nc", self.pdir, src=cp, poll=0.05)
+        self.assertEqual((out["verdict"], out["cleaned"]), ("HARNESS", False))
+        self.assertTrue(os.path.isdir(cp))
+
     def test_patch_plant_missed(self):
         spec = read_json(os.path.join(self.pdir, "selftest-patch.json"))
         spec["expect"]["message"] = "no such message"
@@ -551,6 +601,44 @@ class Prove(PlantCase):
         self.assertTrue([c for c in rem.calls if c[0] == "pull"])
         proof = read_jsonl(PL.proofs_path())[-1]
         self.assertEqual((proof["host"], proof["found"]), ("chopin", True))
+
+
+    def test_a_patch_plants_builds_have_their_room(self):
+        """In RAM (fuzz.Job): so they are in the reservation, not on the SSD and not in zram."""
+        u = PL.unit_of(PL.load("s1-secrets"))
+        self.assertEqual(J.reserve_of(u), (3.0, 5.0))
+        self.assertEqual(J.slots_of(u), 1)
+
+    def test_prove_picks_its_host_by_that_room(self):
+        rem = og2test.FakeRemote(rank=lambda hs: [h for h in hs if h != "cage"])
+        cli = og2test.load_cli()
+        with mock.patch.object(cli.R, "Remote", return_value=rem), \
+                mock.patch.object(cli, "prove_remote", return_value={"plant": "s1-secrets", "found": True}) as pr, \
+                mock.patch.object(PL, "record", return_value={"found": True}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.main(["prove", "s1-secrets", "--host", "cage,copland", "--no-sync"]), 0)
+            self.assertEqual([c for c in rem.calls if c[0] == "pick"], [("pick", ("cage", "copland"), (3.0, 5.0), None, None)])
+            self.assertEqual(pr.call_args[0][1], "copland")
+            rem.rank = lambda hs: []
+            self.assertEqual(cli.main(["prove", "s1-secrets", "--host", "cage,copland", "--no-sync"]), 2)
+
+    def test_remote_prove_when_the_starts_ssh_drops(self):
+        """The host is asked before "not started" is said: there, the job is waited for."""
+        cli = og2test.load_cli()
+        for answer, want in (("og2-landed\n", None), ("og2-not-landed\n", "not started"), ("", "may run there all the same")):
+            rem = og2test.FakeRemote(start_rc=124)
+
+            def run(host, cmd, input=None):
+                if "og2-landed" in cmd:
+                    self.assertIn("prove-s1-secrets/stop", cmd)
+                    return (0 if answer else 255), answer, ""
+                return 0, '{"plant": "s1-secrets", "found": true}', ""
+            rem.run = run
+            if want is None:
+                self.assertTrue(cli.prove_remote(rem, "chopin", "s1-secrets", "prove-x", {}, None, 60)["found"])
+            else:
+                with self.assertRaisesRegex(Og2Error, want):
+                    cli.prove_remote(rem, "chopin", "s1-secrets", "prove-x", {}, None, 60)
 
 
 class OutOfTheBooks(PlantCase):

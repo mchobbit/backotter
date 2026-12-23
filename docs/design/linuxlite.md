@@ -794,8 +794,9 @@ the user's say-so and its own comparison.
 
 **Fixed in 59a65038** (the user approved the fix, 2026-12-20; layload.md,
 "Keys follow the original system").  The dump now tries each candidate
-key file on each LUKS device no crypttab line gives a key, read-only
-(`cryptsetup open --test-passphrase --verbose --key-file=F DEV`), and
+key file on each LUKS device no crypttab line gives a key
+(`cryptsetup open --test-passphrase --verbose --key-file=F DEV`; since
+2026-12-22 on a private copy of the header, holt/src/lukscopy.rs), and
 records what opened in the device's content: `key_files`, here
 `[{"key_file": "/crypto_keyfile.bin", "slot": 1, "iterations": N}]` on
 both containers (N slot 1's PBKDF2 count from the header).  load acts on

@@ -27,6 +27,7 @@
    "harness": [
     "testvm/test2/gate/holt-test.sh",
     "tree:holt/tests/corpus/**",
+    "tree:holt/tests/fixtures/og2/**",
     "holt/**"
    ],
    "judge": [

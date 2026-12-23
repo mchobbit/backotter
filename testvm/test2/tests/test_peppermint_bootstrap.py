@@ -1584,8 +1584,10 @@ class Guest(unittest.TestCase):
         grub = self.t / "grub"
         grub.write_text(GRUB_IMAGE + "GRUB_ENABLE_CRYPTODISK=y\n")
         cfg = self.t / "grub.cfg"
-        for f in ("chpasswd", "rm", "id", "hostname"):
-            exe(self.bin / f, "#!/bin/sh\ncat >/dev/null 2>&1 </dev/null; exit 0\n")
+        for f in ("rm", "id", "hostname"):
+            exe(self.bin / f, "#!/bin/sh\nexit 0\n")
+        # It reads its input, as the real one: else printf's SIGPIPE, under pipefail, ends the script (141).
+        exe(self.bin / "chpasswd", "#!/bin/sh\ncat >/dev/null\n")
         exe(self.bin / "update-grub", f"#!/bin/sh\n{{ echo '  cryptomount -u 0f1e2d3c4b5a49688776a5b4c3d2e1f0'; "
                                       f"sed -n 's/^GRUB_CMDLINE_LINUX_DEFAULT=\"\\(.*\\)\"$/  linux \\/vmlinuz ro \\1/p' {grub}; }} >{cfg}\n")
         if subprocess.run(["sed", "--version"], capture_output=True).returncode != 0:

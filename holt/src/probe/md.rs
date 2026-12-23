@@ -14,6 +14,9 @@ use crate::bytes::{ByteSource, hex, le16, le32, le64, sub, uuid};
 use crate::json::Obj;
 
 const MAGIC: u32 = 0xa92b_4efc;
+/// What the kernel and mdadm read of a member's superblock, whole or not at
+/// all: a 1.x one's roles end here at the latest, a 0.90 one is this long.
+const SB_SIZE: usize = 4096;
 
 pub fn level_name(level: i32) -> String {
     match level {
@@ -46,10 +49,12 @@ fn locations(size: u64) -> Vec<(&'static str, u64)> {
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     let size = src.size();
     for (version, off) in locations(size) {
-        if off >= size {
+        // One the device's end cuts short is no member's: its missing fields
+        // (the UUIDs, this member's role) would read as empty or as zeros.
+        if size.saturating_sub(off) < SB_SIZE as u64 {
             continue;
         }
-        let Some(b) = src.read_exact_at(off, 4096.min((size - off) as usize)) else {
+        let Some(b) = src.read_exact_at(off, SB_SIZE) else {
             continue;
         };
         if le32(&b, 0) != MAGIC {
@@ -273,6 +278,34 @@ mod tests {
         assert!(probe(&MemSource(img)).is_none());
         assert!(probe(&MemSource(vec![0u8; 1 << 16])).is_none());
         assert!(probe(&MemSource(vec![0u8; 100])).is_none());
+    }
+
+    /// OtterGrind2 e937b47e2e69e474: a device that ends inside the superblock
+    /// is no member, wherever it ends (1.1 cut at 8 to 31 bytes panicked: no
+    /// UUID to print).  1.0 and 0.90 count back from the end: never cut.
+    #[test]
+    fn superblock_cut_short_is_no_member() {
+        for (version, off) in [("1.1", 0), ("1.2", 4096)] {
+            let mut img = sample::v1(off + SB_SIZE, off, "x", 1, 200, 1);
+            let c = probe(&MemSource(img.clone())).unwrap();
+            assert_eq!(c.version.as_deref(), Some(version));
+            assert_eq!(
+                c.details.build().get("device_role").and_then(Value::as_str),
+                Some("unknown") // 200 is past the sample's max_dev, 2
+            );
+            while img.pop().is_some() {
+                let n = img.len();
+                assert!(probe(&MemSource(img.clone())).is_none(), "{version}: {n}");
+            }
+        }
+        for sectors in 0..1024 {
+            for (version, off) in locations(sectors * 512) {
+                assert!(
+                    matches!(version, "1.1" | "1.2") || off + SB_SIZE as u64 <= sectors * 512,
+                    "{version} on {sectors} sectors"
+                );
+            }
+        }
     }
 
     /// ext-audit 011: a 1.2 superblock whose own offset, times 512, wraps

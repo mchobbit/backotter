@@ -3,7 +3,7 @@
 ROWS are in testvm/janitor-rules.tsv above the general rules (first match wins:
 {HOME}/backotter-work/*-wt would take og2-wt, /bkoscratch/*-wt nothing of ours) since Phase 2
 (§18: a file OtterGrind1 syncs and uses waited for it; testvm/og2/phase2/ keeps the rows and
-the janitor diff as applied, and the host-check row added since), and the tests check the live
+the janitor diff as applied, and the host-check and og2-local rows added since), and the tests check the live
 rules against ROWS, the janitor's own parser and the general rules' order, and the live
 janitor's og2_verdict() against ours.
 
@@ -35,6 +35,9 @@ ROWS = (
     ("/bkoscratch/og2/vendor/*", "cache", "days=30", "delete", "-", "*", "og2's vendored crates, one dir per lockfile"),
     ("/bkoscratch/og2/cache/*", "cache", "days=30", "delete", "-", "*", "og2-plant's GOMODCACHE and builds"),
     ("{HOME}/backotter-work/og2-wt", "infra", "-", "keep", "-", "*", "OG2_WT, the cycle's frozen copy"),
+    # Added after the first farm proofs: one OG2_CARGO=1 test_og2_regress_cargo run left 7.7 GB there.
+    ("{HOME}/backotter-work/og2-local/*", "cache", "days=2", "delete", "-", "*",
+     "OG2_LOCAL: og2's overlaid copies and cargo dirs of by-hand builds"),
 )
 FINDING_DAYS = 14
 OG2_RUNS = "/bkoscratch/og2/runs/"

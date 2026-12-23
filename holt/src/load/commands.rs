@@ -13,6 +13,7 @@ use super::lukskeys::{Untabbed, UntabbedKey};
 use super::target::Mapping;
 use super::{Options, RUN_DIR, Stage, shell_quote};
 use crate::json::Value;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// The os-release ids whose GRUB is Debian's (update-grub, and grub-install
@@ -584,6 +585,13 @@ pub(crate) fn luks2_persistent_options(c: &Value) -> Result<Vec<String>, String>
     Ok(opts)
 }
 
+/// What a dump that couldn't read a LUKS2 header's metadata doesn't know of
+/// the container (`luks_unread`'s and `luks_defaults`' words).  Its UUID,
+/// label and subsystem are in the binary header, which was read; its data
+/// offset and sector size come from the opened container
+/// (luksunread.rs, `geometry`), or it isn't made.
+const LUKS2_UNREAD_LOST: &str = "cipher, key size, keyslot cost (PBKDF), tokens and persistent options (such as allow-discards)";
+
 /// The file name of a container's temporary key under `RUN_DIR/keys`, the
 /// same in the format and the boot stage; None for a name that can't be one.
 pub(crate) fn temp_key_name(open_as: &str) -> Option<String> {
@@ -862,9 +870,21 @@ pub(crate) struct Names<'a> {
     pub(crate) layout: &'a Layout,
     pub(crate) mapping: &'a Mapping,
     pub(crate) made: BTreeMap<String, String>,
+    /// The source devices `node` had none for.
+    pub(crate) nowhere: RefCell<BTreeSet<String>>,
 }
 
 impl Names<'_> {
+    /// SRC's device node here, for a command to name.  Where it has none,
+    /// `<SRC>`, and the plan is refused (`Builder::nowhere_problem`): such a
+    /// command fails, or names something else, once the disks are wiped.
+    pub(crate) fn node(&self, src: &str) -> String {
+        self.dev(src).unwrap_or_else(|| {
+            self.nowhere.borrow_mut().insert(src.to_string());
+            format!("<{src}>")
+        })
+    }
+
     pub(crate) fn dev(&self, src: &str) -> Option<String> {
         if let Some(p) = self.made.get(src) {
             return Some(p.clone());
@@ -963,6 +983,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
             layout,
             mapping,
             made: BTreeMap::new(),
+            nowhere: RefCell::default(),
         },
         problems: vec![],
         notes: vec![],
@@ -984,7 +1005,9 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         key_asks: vec![],
         under: BTreeMap::new(),
         accepted: BTreeSet::new(),
+        luks_unread: Vec::new(),
         unmade: BTreeSet::new(),
+        lost_said: BTreeSet::new(),
         own_first: None,
         unlisted_btrfs_ways: vec![],
         unlisted_globs: vec![],
@@ -1061,8 +1084,10 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     }
     b.steamos_unrecognised();
     b.other_disk_problems();
+    b.unmakeable_problems();
     let partition = b.partition();
     let assemble = b.assemble();
+    b.luks_defaults_unknown();
     b.unrecognised_problems();
     let mut format = b.format();
     // EasyOS: no running-flag times from an earlier load (load/easyos.rs,
@@ -1079,6 +1104,9 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     let boot = b.boot();
     let close = b.close();
     let thin_snapshots = b.thin_snapshots();
+    b.nowhere_problem(&[
+        &partition, &assemble, &format, &mount, &restore, &boot, &close,
+    ]);
     Built {
         stages: vec![
             (Stage::Partition, partition),
@@ -1151,9 +1179,15 @@ pub(crate) struct Builder<'a> {
     /// --accept-empty's LVs (`VG/LV`) whose content the dump didn't read
     /// (load/rawvol.rs), and its devices with nothing recognised on them.
     pub(crate) accepted: BTreeSet<String>,
+    /// The LUKS2 containers assemble makes anew whose header metadata the
+    /// dump couldn't read (`luks_unread`): what messages call each, and its
+    /// source name.
+    pub(crate) luks_unread: Vec<(String, String)>,
     /// Those devices (source names), which nothing mounts
     /// (load/unrecognised.rs).
     pub(crate) unmade: BTreeSet<String>,
+    /// The groups `lost_group` has said (load/unmakeable.rs).
+    pub(crate) lost_said: BTreeSet<String>,
     /// The boot entry `efi_entries` makes first, and why: this system's,
     /// where the source's first one starts another system's loader that
     /// has nothing to start (`put_own_first`).
@@ -1233,6 +1267,38 @@ impl OnMark {
 }
 
 impl Builder<'_> {
+    /// A step that names a source device with no node here (`Names::node`)
+    /// must never run.  What makes one says why itself; this is for what
+    /// doesn't, so only where nothing else refuses the plan.  (A name asked
+    /// for before what makes it was planned, a GELI provider's, is in none
+    /// of the STAGES.)
+    fn nowhere_problem(&mut self, stages: &[&Vec<Cmd>]) {
+        let mut at = self.names.nowhere.take();
+        at.retain(|src| {
+            let named = format!("<{src}>");
+            let mut all = stages.iter().flat_map(|s| s.iter());
+            all.any(|c| {
+                let mut words = c.argv.iter().chain(&c.stdin);
+                words.any(|w| w.contains(&named))
+            })
+        });
+        if at.is_empty() || !self.problems.is_empty() {
+            return;
+        }
+        let what = |d: &String| {
+            if d.is_empty() {
+                "a device the dump doesn't name".to_string()
+            } else {
+                d.clone()
+            }
+        };
+        let at: Vec<String> = at.iter().map(what).collect();
+        self.problems.push(format!(
+            "{}: steps of this plan need it, and it has no device here (a disk that isn't mapped, or that the dump lacks), so they would fail with the disks wiped: map every disk of the layout, or dump and back up again with all of them attached",
+            at.join(", ")
+        ));
+    }
+
     /// The source disks source device SRC sits on: the disk itself, the
     /// disk of one of its partitions (a BSD label's too), what assemble
     /// made it on (under), else its slaves' (md members, device-mapper).
@@ -2654,7 +2720,7 @@ fn leaf(
     match names.src_of_path(path) {
         Some(src) => {
             leaves.push(src.clone());
-            words.push(names.dev(&src).unwrap_or_else(|| format!("<{src}>")));
+            words.push(names.node(&src));
         }
         None => problems.push(format!("ZFS vdev {path} isn't a device the layout knows")),
     }
@@ -3878,6 +3944,10 @@ impl Builder<'_> {
                 }
             };
             let missing: Vec<String> = ins.into_iter().filter(|x| !have.contains(x)).collect();
+            if let Some(p) = missing.iter().find_map(|m| self.on_integrity(&what, m)) {
+                self.problems.push(p);
+                continue;
+            }
             self.problems.push(format!(
                 "{what} sits on {}, which nothing in this layout makes (an unmapped disk?)",
                 missing.join(", ")
@@ -4094,7 +4164,7 @@ impl Builder<'_> {
             .flatten()
         {
             let dev = s(m, "device").unwrap_or_default();
-            let node = self.names.dev(&dev).unwrap_or_else(|| format!("<{dev}>"));
+            let node = self.names.node(&dev);
             let slot = s(m, "slot").unwrap_or_default();
             let state = s(m, "state").unwrap_or_default();
             let has = |w: &str| state.split(',').any(|x| x.trim() == w);
@@ -4214,6 +4284,205 @@ impl Builder<'_> {
         self.open_md(&name, &node, s(&md, "uuid").as_deref(), &members);
     }
 
+    /// The LUKS2 container on UNDER (DEV here; content C) load makes anew,
+    /// whose header metadata the dump couldn't read (ERR,
+    /// `luksunread::unread`): a problem (the user's decision, 2026-12-22),
+    /// or with --accept-luks-defaults a note of what isn't kept.  That needs
+    /// where its data starts and its sector size, returned: without them
+    /// what was in it can't be shown to fit, so the flag is no help and the
+    /// problem stays.
+    /// Nor is it any for a container its system opens with sealed keys
+    /// (`luksunread::sealed_system`).  OPEN is the opened device's name and
+    /// the name it is opened as.
+    fn luks_defaults(&mut self, under: &str, dev: &str, open: (&str, &str), c: &Value, err: &str) -> Option<(u64, u64)> {
+        let n = self.luks_called(under);
+        self.luks_unread.push((n.clone(), under.to_string()));
+        let given = &self.opts.accept_luks_defaults;
+        let given = given.contains(&n) || given.iter().any(|g| g == under);
+        // The layout has them already (`luksunread::completed`), and a fit
+        // moved the sizes with them; else they are worked out here.
+        let geometry = match c.at(&["segments", "0"]).and_then(|s| Some((num(s, "offset")?, num(s, "sector_size")?))) {
+            Some(g) => Ok(g),
+            None => super::luksunread::geometry(&self.layout.v, under),
+        };
+        let kept_unread = c.get_str(super::luksunread::KEPT_UNREAD);
+        let kept = kept_unread
+            .map(|e| format!("; the dump kept its header, but that can't be read either ({e}), so the old contents its volume key would bring back can't be cleared: it isn't written back"))
+            .unwrap_or_default();
+        // Keeping it again would keep it as it is.
+        let advice = if kept_unread.is_some() {
+            "put a good backup of that header back on the source (cryptsetup luksHeaderRestore), or make the container anew there, then dump and back up again: kept as it is now, it can't be read then either".to_string()
+        } else {
+            format!("check that header on the source (cryptsetup luksDump), then dump (with --keep-luks-header {n} its own header is written back) and back up again")
+        };
+        let cannot = match (super::luksunread::sealed_system(&self.layout.v, under), &geometry) {
+            (Some(os), _) => Some(format!("one made anew on {dev} would have a new volume key, which neither the TPM-sealed keys nor the recovery key of {os} open, so --accept-luks-defaults can't make it")),
+            (None, Err(why)) => Some(format!("nor can its data offset and sector size be worked out ({why}), so what was in it can't be shown to fit in one made anew on {dev}, and --accept-luks-defaults can't make it")),
+            (None, Ok(_)) => None,
+        };
+        if let Some(cannot) = cannot {
+            self.coded(
+                Problem::new(
+                    ProblemCode::LuksUnread,
+                    format!("{n}: the dump couldn't read its LUKS2 header's metadata ({err}), so what it was made with isn't known: its {LUKS2_UNREAD_LOST}{kept}; {cannot}; {advice}"),
+                )
+                .with("dev", n.as_str())
+                .with("json_error", err)
+                .with("accept", false),
+            );
+            return geometry.ok();
+        }
+        let (off, ss) = geometry.ok()?;
+        if given {
+            let size = num(c, "header_size")
+                .filter(|&h| !super::luksunread::header_size_ok(h))
+                .map(|h| format!(", nor its header's size (recorded as {h}, which cryptsetup makes none of)"))
+                .unwrap_or_default();
+            let grub = if self.grub_reads_boot_through(open.0) {
+                "; its passphrase's keyslot is PBKDF2, not cryptsetup's default argon2id: GRUB reads /boot from it, and GRUB before 2.14 opens no other"
+            } else {
+                ""
+            };
+            // systemd's crypttab options that unlock with a token.
+            let tab: Vec<String> = self
+                .layout
+                .crypttab_entry(open.1, s(c, "uuid").as_deref())
+                .and_then(|e| e.get("options").and_then(Value::as_array))
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|o| ["tpm2-device=", "fido2-device=", "pkcs11-uri="].iter().any(|k| o.starts_with(k)))
+                .map(str::to_string)
+                .collect();
+            let tab = if tab.is_empty() {
+                String::new()
+            } else {
+                format!("; crypttab's {} finds no token on it until then", tab.join(", "))
+            };
+            self.coded_note(
+                Note::new(
+                    NoteCode::LuksDefaults,
+                    format!("--accept-luks-defaults: {n} ({dev}): the dump couldn't read its LUKS2 header's metadata ({err}), so it is made with cryptsetup's defaults: the source's {LUKS2_UNREAD_LOST} aren't kept{size}{kept}; its data offset ({off} bytes) and sector size ({ss}) are worked out from the opened container's{grub}; it has a new volume key and opens only with the keys this restore gives it: its old passphrases and recovery key don't open it, and a TPM2, FIDO2, PKCS#11 or clevis enrolment it had is gone (enrol it again on the restored system, with systemd-cryptenroll or clevis){tab}"),
+                )
+                .with("dev", n.as_str()),
+            );
+            return Some((off, ss));
+        }
+        self.coded(
+            Problem::new(
+                ProblemCode::LuksUnread,
+                format!("{n}: the dump couldn't read its LUKS2 header's metadata ({err}), so what it was made with isn't known: its {LUKS2_UNREAD_LOST}{kept}; load would make it anew on {dev} with cryptsetup's defaults instead (its UUID, label and subsystem are known, and kept; its data offset and sector size are worked out from the opened container's); {advice}, or give --accept-luks-defaults {n} to restore with cryptsetup's defaults"),
+            )
+            .with("dev", n.as_str())
+            .with("json_error", err)
+            .with("accept", true),
+        );
+        Some((off, ss))
+    }
+
+    /// What the kept LUKS2 header of UNDER (content C) requires of the
+    /// cryptsetup that restores it (config.requirements): luksHeaderRestore
+    /// refuses one it can't meet, after the wipe.  `offline-reencrypt` and
+    /// `opal` every version refuses (`LUKS2_hdr_restore`: tried on 2.7.5,
+    /// read in 2.8.4 and later): a problem.  `online-reencrypt-v2` they
+    /// restore (a real one's tried on 2.7.5).  Another depends on the
+    /// version (2.7.5 refuses `inline-hw-tags`, 2.8.4 takes it; one of a
+    /// later cryptsetup's): a note.
+    fn kept_requirements(&mut self, under: &str, c: &Value) {
+        let n = self.luks_called(under);
+        let all: Vec<String> = c
+            .at(&["config_requirements", "mandatory"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|r| r.as_str().map_or_else(|| r.compact(), str::to_string))
+            .filter(|r| r != "online-reencrypt-v2")
+            .collect();
+        let (never, perhaps): (Vec<String>, Vec<String>) = all
+            .into_iter()
+            .partition(|r| matches!(r.as_str(), "offline-reencrypt" | "opal"));
+        if !never.is_empty() {
+            let r = never.join(", ");
+            let mut steps = String::new();
+            if never.iter().any(|r| r == "offline-reencrypt") {
+                steps.push_str(": finish the reencryption on the source (cryptsetup reencrypt), then dump and back up again");
+            }
+            if never.iter().any(|r| r == "opal") {
+                // Without the kept header `luks` makes a software-encrypted
+                // container of it, but for a hw-opal-crypt one whose key
+                // luksFormat refuses (`opal_key_too_big`).
+                let made = match c.at(&["segments", "0"]).and_then(|s| s.get_str("type")) {
+                    Some("hw-opal") => true,
+                    Some("hw-opal-crypt") => opal_key_too_big(c, &luks_passphrase_keyslot(c)).is_none(),
+                    _ => false,
+                };
+                steps.push_str(if made && super::luksunread::sealed_system(&self.layout.v, under).is_none() {
+                    "; opal is the drive's own encryption, which load doesn't set up: dump again without --keep-luks-header for it, and load makes a software-encrypted container instead, with a new volume key"
+                } else {
+                    "; opal is the drive's own encryption, which load doesn't set up, with the kept header or without: on the source, copy its files elsewhere, make the container anew with software encryption alone (cryptsetup luksFormat without --hw-opal) and put them back, then dump and back up again"
+                });
+            }
+            self.coded(
+                Problem::new(
+                    ProblemCode::KeptHeaderRequirement,
+                    format!("{n}: its kept LUKS2 header has the requirement {r}, and cryptsetup luksHeaderRestore refuses such a header (it would after the disk is wiped), so it can't be written back{steps}"),
+                )
+                .with("dev", n.as_str())
+                .with("requirements", never),
+            );
+        } else if !perhaps.is_empty() {
+            self.coded_note(
+                Note::new(
+                    NoteCode::KeptHeaderRequirement,
+                    format!("{n}: its kept LUKS2 header has the requirement {}, which not every cryptsetup restores (luksHeaderRestore refuses what it doesn't know, after the disk is wiped; 2.7.5 refuses inline-hw-tags): be sure the one here is no older than the source's (cryptsetup --version)", perhaps.join(", ")),
+                )
+                .with("dev", n.as_str())
+                .with("requirements", perhaps),
+            );
+        }
+    }
+
+    /// What messages call the container on UNDER: an LV's `VG/LV`.
+    fn luks_called(&self, under: &str) -> String {
+        self.layout
+            .arr(&["storage", "dm_devices"])
+            .iter()
+            .find(|d| s(d, "name").as_deref() == Some(under))
+            .map_or_else(
+                || under.to_string(),
+                |d| super::unrecognised::called(d, under),
+            )
+    }
+
+    /// A problem for each --accept-luks-defaults that answers nothing: no
+    /// container of `luks_unread`, by either name.
+    fn luks_defaults_unknown(&mut self) {
+        for g in &self.opts.accept_luks_defaults {
+            if self.luks_unread.iter().any(|(n, u)| n == g || u == g) {
+                continue;
+            }
+            let names: Vec<&str> = self.luks_unread.iter().map(|(n, _)| n.as_str()).collect();
+            let those = if names.is_empty() {
+                "this layout has none".to_string()
+            } else {
+                format!("those are {}", names.join(", "))
+            };
+            self.problems.push(format!(
+                "--accept-luks-defaults {g}: not a LUKS2 container load makes anew whose header metadata the dump couldn't read; {those}"
+            ));
+        }
+    }
+
+    /// The refusal of WHAT when ON, which it sits on, is a dm-integrity
+    /// device.
+    fn on_integrity(&self, what: &str, on: &str) -> Option<String> {
+        let d = super::layout::device_in(&self.layout.v, on).filter(|d| crate::lukscopy::dm_integrity(d))?;
+        let name = d.str_at(&["dm", "dm_name"]).map_or(String::new(), |n| format!(" ({n})"));
+        Some(format!(
+            "{what} sits on {on}{name}, a dm-integrity device (cryptsetup luksFormat --integrity makes one under a LUKS2 container, integritysetup one by itself), which bko-holt load doesn't make: on the source, copy the files elsewhere, make {what} anew without integrity and put them back, then dump and back up again"
+        ))
+    }
+
     fn luks(&mut self, v: &Value, outs: &[(String, String)], out: &mut Vec<Cmd>) {
         let name = s(v, "name").unwrap_or_default();
         let Some(under) = self.layout.slaves(&name).first().cloned() else {
@@ -4222,24 +4491,40 @@ impl Builder<'_> {
             ));
             return;
         };
-        let dev = self
-            .names
-            .dev(&under)
-            .unwrap_or_else(|| format!("<{under}>"));
+        let dev = self.names.node(&under);
         let node = outs.first().map(|o| o.1.clone()).unwrap_or_default();
         let open_as = node.trim_start_matches("/dev/mapper/").to_string();
         let c = self.layout.content(&under).cloned().unwrap_or(Value::Null);
         if c.get("type").and_then(Value::as_str) != Some("crypto_LUKS") {
+            if let Some(p) = self.on_integrity(&name, &under) {
+                self.problems.push(p);
+                return;
+            }
             self.problems.push(format!("{name}: {under} doesn't hold a LUKS header in the dump (plain dm-crypt isn't supported)"));
             return;
         }
         // The dump kept this header (crate::luksheader): written back, not
         // made anew.
         if let Some(h) = crate::luksheader::kept(&self.layout.v, &under).cloned() {
+            // Its file couldn't be read for what the dump lacks, though it
+            // is the one the dump kept: refused, or with
+            // --accept-luks-defaults made anew, `luks_headers` without it
+            // (luksunread.rs, `completed`).
+            if c.get(super::luksunread::KEPT_UNREAD).is_some() {
+                let e = super::luksunread::unread(&c).unwrap_or_default();
+                self.luks_defaults(&under, &dev, (&name, &open_as), &c, &e);
+                return;
+            }
             self.luks_keep_header(&name, &under, &dev, &open_as, &c, &h, out);
             return;
         }
         let version = s(&c, "version").unwrap_or("2".into());
+        // The dump couldn't read what the container was made with: refused,
+        // or made with cryptsetup's defaults (--accept-luks-defaults).
+        let unread = super::luksunread::unread(&c);
+        let geometry = unread
+            .as_ref()
+            .and_then(|e| self.luks_defaults(&under, &dev, (&name, &open_as), &c, e));
         // LUKS2's persistent flags (the header's config.flags: Anaconda's
         // allow-discards), written once by `open --persistent` below, as
         // the installer's `refresh/open --persistent` did (alma1: one more
@@ -4334,6 +4619,42 @@ impl Builder<'_> {
             // (`content.key_files`) isn't the passphrase's: left out of
             // the choice while another is left (load/lukskeys.rs).
             let ks = luks_passphrase_keyslot(&self.passphrase_cost_view(&name, &c));
+            if let Some((bits, max, cipher)) = opal_key_too_big(&c, &ks) {
+                let n = self.luks_called(&under);
+                self.coded(
+                    Problem::new(
+                        ProblemCode::OpalKeySize,
+                        format!("{n}: its LUKS2 container is encrypted by {cipher} and by the drive itself (OPAL: a hw-opal-crypt segment), and its recorded key, {bits} bits, is both keys together, more than the {max} that cipher takes: cryptsetup luksFormat would refuse to make it anew on {dev} (it would after the disk is wiped), and luksHeaderRestore a header the dump kept: on the source, copy its files elsewhere, make the container anew with software encryption alone (cryptsetup luksFormat without --hw-opal) and put them back, then dump and back up again"),
+                    )
+                    .with("dev", n.as_str())
+                    .with("key_bits", bits),
+                );
+                return;
+            }
+            if let Some(why) = inline_integrity_refused(&c, &ks) {
+                let n = self.luks_called(&under);
+                self.coded(
+                    Problem::new(
+                        ProblemCode::LuksInlineIntegrity,
+                        format!("{n}: its LUKS2 container has inline integrity (the requirement inline-hw-tags: a tag for each sector in the drive's own metadata), which load doesn't set up, and {why}: cryptsetup luksFormat would refuse to make it anew on {dev} without integrity (it would after the disk is wiped): on the source, copy its files elsewhere, make the container anew without integrity (cryptsetup luksFormat without --integrity) and put them back, then dump and back up again"),
+                    )
+                    .with("dev", n.as_str()),
+                );
+                return;
+            }
+            // One luksFormat takes, its key all the cipher's: made, but
+            // without the integrity.
+            if inline_integrity(&c) {
+                let n = self.luks_called(&under);
+                let by = s(&seg, "integrity").map_or(String::new(), |i| format!("{i}, "));
+                self.coded_note(
+                    Note::new(
+                        NoteCode::LuksIntegrityDropped,
+                        format!("{n}: the source's LUKS2 container has inline integrity ({by}the requirement inline-hw-tags: a tag for each sector in the drive's own metadata) and comes back without it: load doesn't set integrity up (it makes the container without luksFormat's --integrity). It is still encrypted, but data changed on the disk, by a fault or by someone, is no longer noticed when it is read"),
+                    )
+                    .with("dev", n.as_str()),
+                );
+            }
             if ks.is_null()
                 && c.get("keyslots")
                     .and_then(Value::as_array)
@@ -4344,19 +4665,27 @@ impl Builder<'_> {
             if let Some(e) = s(&seg, "encryption") {
                 a.push(format!("--cipher={e}"));
             }
-            if let Some(k) = num(&ks, "key_bits")
-                .or_else(|| c.at(&["keyslots", "0"]).and_then(|k| num(k, "key_bits")))
-            {
+            if let Some(k) = luks2_key_bits(&c, &ks) {
                 a.push(format!("--key-size={k}"));
             }
-            if let Some(ss) = num(&seg, "sector_size") {
+            if let Some(ss) = num(&seg, "sector_size").or(geometry.map(|g| g.1)) {
                 a.push(format!("--sector-size={ss}"));
             }
-            if let Some(o) = num(&seg, "offset") {
+            if let Some(o) = num(&seg, "offset").or(geometry.map(|g| g.0)) {
                 a.push(format!("--offset={}", o / 512));
             }
             a.extend(luks2_keyslot_cost(&c, &ks));
-            if let Some(h) = num(&c, "header_size") {
+            // Unread, the source's PBKDF isn't known: GRUB before 2.14 opens
+            // a LUKS2 container by a PBKDF2 keyslot only, never by
+            // cryptsetup's default, argon2id.
+            if unread.is_some() && self.grub_reads_boot_through(&name) {
+                a.push("--pbkdf=pbkdf2".into());
+            }
+            // (With no metadata read, a size cryptsetup makes no header of
+            // would only fail luksFormat, after the wipe.)
+            if let Some(h) =
+                num(&c, "header_size").filter(|&h| unread.is_none() || super::luksunread::header_size_ok(h))
+            {
                 a.push(format!("--luks2-metadata-size={h}"));
             }
             if let Some(k) = num(&c, "keyslots_size") {
@@ -4831,7 +5160,8 @@ impl Builder<'_> {
             &self.opts.layout,
             &s(h, "file").unwrap_or_default(),
         );
-        if let Some(e) = crate::luksheader::check_file(&file, h) {
+        let bad_file = crate::luksheader::check_file(&file, h);
+        if let Some(e) = &bad_file {
             self.problems.push(format!("{under}: the LUKS2 header the dump kept: {e} (dump wrote it to {}; give its directory with --luks-header-dir, where `bko-holt luks-headers` fetches it from the backup)", s(h, "written_to").unwrap_or_default()));
         }
         // The data segment must fit the partition it's restored to.
@@ -4850,7 +5180,15 @@ impl Builder<'_> {
                 _ => {}
             }
         }
-        let wipe = self.kept_wipe(name, under, dev, c);
+        self.kept_requirements(under, c);
+        // Metadata the dump couldn't read is read from that file
+        // (luksunread.rs): without it, its problem alone is said.
+        let wipe = if bad_file.is_some() && super::luksunread::unread(c).is_some() {
+            self.luks_unread.push((self.luks_called(under), under.to_string()));
+            vec![]
+        } else {
+            self.kept_wipe(name, under, dev, c)
+        };
         let key = self
             .opts
             .key_file(open_as)
@@ -5026,6 +5364,9 @@ impl Builder<'_> {
 
     fn vg(&mut self, vg: &Value, out: &mut Vec<Cmd>) {
         let name = s(vg, "name").unwrap_or_default();
+        if self.lost_pv_problems(&name) {
+            return;
+        }
         let text = match vg_metadata(vg) {
             Ok(t) => t,
             Err(e) => {
@@ -5059,7 +5400,7 @@ impl Builder<'_> {
             .map(|pv| {
                 let src = s(pv, "device").unwrap_or_default();
                 (
-                    self.names.dev(&src).unwrap_or_else(|| format!("<{src}>")),
+                    self.names.node(&src),
                     s(pv, "id").unwrap_or_default(),
                 )
             })
@@ -5796,7 +6137,7 @@ impl Builder<'_> {
         // open: the pool imported, its keys loaded (load/open.rs).
         let leaf_devs: Vec<(String, String)> = leaves
             .iter()
-            .map(|l| (l.clone(), self.names.dev(l).unwrap_or_else(|| format!("<{l}>"))))
+            .map(|l| (l.clone(), self.names.node(l)))
             .collect();
         let keys: Vec<(String, String)> = self
             .layout
@@ -7021,7 +7362,7 @@ impl Builder<'_> {
                 continue;
             }
             let Some(dev) = self.names.dev(&src) else {
-                if !self.names.made.contains_key(&src) {
+                if !self.names.made.contains_key(&src) && !self.lost_group(&src) {
                     self.problems.push(format!(
                         "{src} holds {ty}, but nothing in this layout makes {src}"
                     ));
@@ -7145,7 +7486,7 @@ impl Builder<'_> {
                         let devid = mc.and_then(|c| num(c, "devid")).unwrap_or(0);
                         members.push((
                             devid,
-                            self.names.dev(m).unwrap_or_else(|| format!("<{m}>")),
+                            self.names.node(m),
                             mc.and_then(|c| c.get("grub_env_block")).cloned(),
                         ));
                     }
@@ -14547,6 +14888,75 @@ fn luks_untokened_keyslots(c: &Value) -> Vec<Value> {
         .filter(|k| s(k, "id").is_none_or(|id| !bound.contains(&id)))
         .cloned()
         .collect()
+}
+
+/// The key size load gives luksFormat for the LUKS2 content C, KS the
+/// keyslot whose cost the new passphrase's takes: the volume key's.
+fn luks2_key_bits(c: &Value, ks: &Value) -> Option<u64> {
+    num(ks, "key_bits").or_else(|| c.at(&["keyslots", "0"]).and_then(|k| num(k, "key_bits")))
+}
+
+/// A hw-opal-crypt container (C, KS as `luks2_key_bits`'s) whose recorded
+/// key, the cipher's and the drive's (256 bits) together, is more than the
+/// cipher takes, so luksFormat refuses it: (its bits, the cipher's most, the
+/// cipher).  None for one it takes (XTS's 256 bits and the drive's: made as
+/// software encryption with 512), and for any other container.
+fn opal_key_too_big(c: &Value, ks: &Value) -> Option<(u64, u64, String)> {
+    let seg = c.at(&["segments", "0"])?;
+    if seg.get_str("type") != Some("hw-opal-crypt") {
+        return None;
+    }
+    // (With no cipher recorded, luksFormat's own: aes-xts-plain64.)
+    let cipher = seg.get_str("encryption").unwrap_or("aes-xts-plain64");
+    let max = cipher_key_max(cipher)?;
+    luks2_key_bits(c, ks)
+        .filter(|&k| k > max)
+        .map(|k| (k, max, cipher.to_string()))
+}
+
+/// The most key bits luksFormat takes for CIPHER.  Tried on 2.7.5, 2.8.4 and
+/// 2.8.9: XTS up to 512, blowfish 384, CBC and adiantum 256 and not 384 or
+/// 512.  None for cipher_null, which takes any (1024 tried).
+fn cipher_key_max(cipher: &str) -> Option<u64> {
+    if cipher.starts_with("cipher_null") {
+        None
+    } else if cipher.contains("xts") {
+        Some(512)
+    } else if cipher.starts_with("blowfish") {
+        Some(448)
+    } else {
+        Some(256)
+    }
+}
+
+/// Whether the LUKS2 content C has inline integrity: the requirement
+/// `inline-hw-tags`, cryptsetup 2.8's: the tags in the drive's own metadata,
+/// with no dm-integrity device, which load refuses, under it.
+fn inline_integrity(c: &Value) -> bool {
+    c.at(&["config_requirements", "mandatory"])
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|r| r.as_str() == Some("inline-hw-tags")))
+}
+
+/// A container with inline integrity (C, KS as `luks2_key_bits`'s) that
+/// luksFormat without --integrity, all load runs, refuses: why, None when it
+/// takes it (`luks_integrity_dropped` says so then), and for any other
+/// container.  Tried on 2.7.5, 2.8.4
+/// and 2.8.9: a key with the integrity's in it past the cipher's (XTS's 512
+/// bits and hmac-sha256's 256), and a cipher with a random IV (aes-gcm-random,
+/// aegis128-random, aes-xts-random), whatever its key.
+fn inline_integrity_refused(c: &Value, ks: &Value) -> Option<String> {
+    if !inline_integrity(c) {
+        return None;
+    }
+    let seg = c.at(&["segments", "0"])?;
+    let cipher = seg.get_str("encryption").unwrap_or("aes-xts-plain64");
+    if cipher.ends_with("-random") {
+        return Some(format!("its cipher, {cipher}, works only with integrity"));
+    }
+    let bits = luks2_key_bits(c, ks)?;
+    (bits > cipher_key_max(cipher)?)
+        .then(|| format!("its recorded key, {bits} bits, has the integrity's key in it and is more than {cipher} takes"))
 }
 
 /// The PBKDF arguments that give a new LUKS2 keyslot the cost of the

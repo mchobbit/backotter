@@ -3236,6 +3236,80 @@ fn an_old_pool_in_a_luks_container_is_erased_only_on_a_yes() {
     assert!(!plans.is_empty() && plans.iter().all(|l| l.ends_with("--accept-empty dm-3")), "{plans:?}");
 }
 
+/// A LUKS2 volume whose header metadata the backup couldn't read
+/// (`luks_unread`, the user's decision, 2026-12-22): the problem's fix asks
+/// about that device alone, saying what isn't kept, the focus on No; a yes
+/// passes `--accept-luks-defaults DEV` on every load after it, and Review
+/// names it.
+#[test]
+fn a_luks_volume_of_unread_metadata_gets_the_defaults_only_on_a_yes() {
+    let mut t = disks_t("app-lovelace-luks-unread", false);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // luks_unread's problem; No: the same problem again; then yes.
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        // No problem left: the run is Review's.
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("sda3: the dump couldn't read its LUKS2 header's metadata") && help.contains("< Use the defaults >"), "{help}");
+    assert!(help.contains("If cryptsetup's default encryption settings will do, let the restore use them."), "{help}");
+    let title = "Use the default encryption?";
+    assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 2, "{:?}", ui.titles());
+    let q = ui.flat(title, 0);
+    assert!(q.contains("sda3 is an encrypted volume (LUKS2), and the backup couldn't read how it was made") && q.contains("allow-discards aren't known"), "{q}");
+    assert!(q.contains("Make sda3 with cryptsetup's defaults?") && q.contains("Enter: No | Esc: no"), "{q}");
+    assert_eq!(t.app.accept_luks_defaults, ["sda3"]);
+    assert!(t.app.accept_empty.is_empty());
+    let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
+    assert!(last.contains("sda3 is encrypted with cryptsetup's defaults: the backup couldn't read how it was.") && !last.contains("Problem:"), "{last}");
+    assert_eq!(only_run(&t).accept_luks_defaults, t.app.accept_luks_defaults);
+    let plans: Vec<String> = holt_lines(&t).into_iter().map(|(l, _)| l).filter(|l| l.contains("--accept-luks-defaults")).collect();
+    assert!(!plans.is_empty() && plans.iter().all(|l| l.ends_with("--accept-luks-defaults sda3")), "{plans:?}");
+    ui.golden(title, 0, "review-luks-unread");
+    ui.golden("Problem: the plan has a problem", 0, "help-luks-unread");
+    // Another snapshot or machine: asked again.
+    t.app.forget_disks();
+    assert!(t.app.accept_luks_defaults.is_empty());
+}
+
+/// A `luks_unread` the flag can't make (`accept` false): no fix offered.
+#[test]
+fn a_luks_volume_the_defaults_cannot_make_is_not_offered_them() {
+    for (accept, offered) in [(Some(false), false), (Some(true), true), (None, true)] {
+        let mut t = disks_t("app-lovelace-luks-unread", false);
+        let mut ui = Shots::new(script(&[&[Reply::Back]]));
+        let x = plan::Problem { code: plan::LUKS_UNREAD.into(), text: "sda3: no".into(), dev: Some("sda3".into()), accept, ..plan::Problem::default() };
+        t.app.review_problem(&mut ui, &x);
+        ui.done();
+        let help = ui.flat("Problem: the plan has a problem", 0);
+        assert_eq!(help.contains("< Use the defaults >"), offered, "{help}");
+        assert_eq!(help.contains("let the restore use them"), offered, "{help}");
+    }
+}
+
+/// A disk left out takes what was accepted with it, which bko-holt would
+/// refuse as naming nothing; No keeps it.
+#[test]
+fn leaving_a_disk_out_forgets_what_was_accepted() {
+    for yes in [true, false] {
+        let mut t = disks_t("app-lovelace-leave-out", false);
+        t.app.accept_empty = vec!["sdb1".into(), "dm-3".into()];
+        t.app.accept_empty_pools = vec!["dm-3".into()];
+        t.app.accept_luks_defaults = vec!["sdb2".into()];
+        let mut ui = Shots::new(script(&[&[if yes { Reply::Yes } else { Reply::No }]]));
+        assert_eq!(t.app.leave_out_question(&mut ui, "Review", None, &["sdb".to_string()]).ok(), Some(yes));
+        ui.done();
+        let left = [&t.app.accept_empty, &t.app.accept_empty_pools, &t.app.accept_luks_defaults].map(Vec::len);
+        assert_eq!(left, if yes { [0, 0, 0] } else { [2, 1, 1] });
+    }
+}
+
 /// An old disk that holds none of the backup (`disk_not_in_backup`, audit
 /// 2026-12-14 A6): Disks asks before a disk is chosen for it, the focus on
 /// No; Yes leaves it out (`--leave-out-disk sdb` on every load after it, no

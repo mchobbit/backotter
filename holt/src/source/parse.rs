@@ -172,7 +172,32 @@ pub struct Keyslots {
     pub machine: Vec<(String, Vec<String>)>,
 }
 
-/// LUKS2's `cryptsetup luksDump --dump-json-metadata`.
+/// Whether an online re-encryption of a LUKS2 volume (`luksDump
+/// --dump-json-metadata`) stopped in the middle of a segment, as cryptsetup
+/// tells it (`LUKS2_reencrypt_status`, `CRYPT_REENCRYPT_CRASH`): `open` then
+/// repairs that segment first, which writes, `--readonly` or not.  One that
+/// was paused has no such segment, and opens.
+pub fn luks2_reencrypt_crashed(text: &str) -> bool {
+    let Ok(v) = crate::json::parse(text) else {
+        return false;
+    };
+    let has = |a: Option<&Vec<Value>>, f: &dyn Fn(&str) -> bool| {
+        a.into_iter().flatten().filter_map(Value::as_str).any(f)
+    };
+    let online = has(
+        v.at(&["config", "requirements", "mandatory"])
+            .and_then(Value::as_array),
+        &|r| r.starts_with("online-reencrypt"),
+    );
+    let Some(Value::Obj(segs)) = v.get("segments") else {
+        return false;
+    };
+    online
+        && segs
+            .iter()
+            .any(|(_, s)| has(s.get_arr("flags"), &|f| f == "in-reencryption"))
+}
+
 /// Whether a LUKS2 volume (`luksDump --dump-json-metadata`) has a segment
 /// with integrity (dm-integrity under the crypt: S1 never opened one, and
 /// its journal is replayed when it loads).
@@ -189,6 +214,7 @@ pub fn luks2_integrity(text: &str) -> bool {
     })
 }
 
+/// The keyslots of LUKS2's `cryptsetup luksDump --dump-json-metadata`.
 pub fn luks2_keyslots(text: &str) -> Option<Keyslots> {
     let v = crate::json::parse(text).ok()?;
     let mut bound: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -272,23 +298,68 @@ pub fn luksmeta_clevis(bytes: &[u8]) -> Option<Vec<String>> {
 }
 
 /// One kind of row (`vg`, `lv`, `pv`) of LVM's `--reportformat json`, each
-/// row's fields as strings.
-pub fn lvm_report(text: &str, kind: &str) -> Option<Vec<BTreeMap<String, String>>> {
-    let v = crate::json::parse(text).ok()?;
+/// row's fields as strings.  LVM prints KIND's list with no rows too, so a
+/// report without one isn't an empty one.
+///
+/// # Errors
+///
+/// Why it can't be read.
+pub fn lvm_report(text: &str, kind: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
+    let v = crate::json::parse(text).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
-    for r in v.get_arr("report")? {
-        for row in r.get_arr(kind).map(Vec::as_slice).unwrap_or_default() {
-            if let Value::Obj(fields) = row {
-                out.push(
-                    fields
-                        .iter()
-                        .map(|(k, x)| (k.clone(), field_of(x)))
-                        .collect(),
-                );
-            }
+    let mut found = false;
+    for r in v.get_arr("report").into_iter().flatten() {
+        for row in r
+            .get_arr(kind)
+            .inspect(|_| found = true)
+            .into_iter()
+            .flatten()
+        {
+            let Value::Obj(fields) = row else {
+                return Err(format!("a {kind:?} row that is no object"));
+            };
+            out.push(
+                fields
+                    .iter()
+                    .map(|(k, x)| (k.clone(), field_of(x)))
+                    .collect(),
+            );
         }
     }
-    Some(out)
+    if found {
+        Ok(out)
+    } else {
+        Err(format!("no {kind:?} list in it"))
+    }
+}
+
+/// The device's own ID in `btrfs inspect-internal dump-super`'s output.
+pub fn btrfs_devid(out: &str) -> Option<u64> {
+    out.lines().find_map(|l| {
+        let mut w = l.split_whitespace();
+        (w.next()? == "dev_item.devid").then(|| w.next()?.parse().ok())?
+    })
+}
+
+/// Whether LVM's report row R (its `vg_attr`) is of an exported VG.
+pub fn vg_exported(r: &BTreeMap<String, String>) -> bool {
+    r.get("vg_attr").and_then(|a| a.chars().nth(2)) == Some('x')
+}
+
+/// Whether `pvs --foreign --shared` with the system ID and lock type
+/// failed, saying ERR, as this lvm2 knows no such option (glibc's words,
+/// musl's) or field: it passes over no VG for them.
+pub fn lvm_too_old(err: &str) -> bool {
+    let ends = [
+        "Unrecognised field: vg_systemid",
+        "Unrecognised field: vg_lock_type",
+        "unrecognized option '--foreign'",
+        "unrecognized option '--shared'",
+        "unrecognized option: foreign",
+        "unrecognized option: shared",
+    ];
+    err.lines()
+        .any(|l| ends.iter().any(|e| l.trim_end().ends_with(e)))
 }
 
 fn field_of(x: &Value) -> String {
@@ -968,6 +1039,21 @@ mod tests {
     }
 
     #[test]
+    fn luks2_reencryption() {
+        let json = |req: &str, flags: &str| {
+            format!(
+                r#"{{"segments":{{"0":{{"type":"crypt"}},"1":{{"type":"crypt","flags":[{flags}]}},"2":{{"type":"crypt","flags":["backup-final"]}}}},"config":{{"requirements":{{"mandatory":[{req}]}}}}}}"#
+            )
+        };
+        let v2 = r#""online-reencrypt-v2""#;
+        assert!(luks2_reencrypt_crashed(&json(v2, r#""in-reencryption""#)));
+        // Paused, and one with no requirement (cryptsetup sees none then).
+        assert!(!luks2_reencrypt_crashed(&json(v2, "")));
+        assert!(!luks2_reencrypt_crashed(&json("", r#""in-reencryption""#)));
+        assert!(!luks2_reencrypt_crashed(r#"{"segments":{}}"#));
+    }
+
+    #[test]
     fn luks2_integrity_segments() {
         assert!(!luks2_integrity(
             r#"{"segments":{"0":{"type":"crypt","encryption":"aes-xts-plain64"}}}"#
@@ -1115,6 +1201,13 @@ mod tests {
         assert_eq!(dm_name("my-vg", "thin-pool"), "my--vg-thin--pool");
         assert_eq!(regex_exact("/dev/mapper/a.b"), "^/dev/mapper/a\\.b$");
         let r = r#"{"report":[{"lv":[{"vg_name":"vg","lv_name":"[pool_tmeta]","thin_id":""},{"vg_name":"vg","lv_name":"root","thin_id":"1"}]}],"log":[]}"#;
+        assert!(lvm_report(r, "vg").is_err());
+        assert!(lvm_report(r#"{"report":[{"lv":["x"]}]}"#, "lv").is_err());
+        assert!(
+            lvm_report(r#"{"report":[{"lv":[]}]}"#, "lv")
+                .unwrap()
+                .is_empty()
+        );
         let rows = lvm_report(r, "lv").unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1]["thin_id"], "1");

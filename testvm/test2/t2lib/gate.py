@@ -713,6 +713,16 @@ def rescue_versions(env, commits):
     return out
 
 
+def holt_sums(text):
+    """{PLAT: sha256} of sha256sum's lines of a holt-bin/CODE directory (bko-holt is linux's)."""
+    out = {}
+    for line in (text or "").splitlines():
+        m = re.fullmatch(r"([0-9a-f]{64})  (?:([A-Za-z0-9_-]+)/)?bko-holt", line)
+        if m:
+            out[m.group(2) or "linux"] = m.group(1)
+    return out
+
+
 def run_bin(env, check, host, attempt):
     from . import keys
     name = f"bin:{check}"
@@ -752,15 +762,20 @@ def run_bin(env, check, host, attempt):
     holt_arg = ' ${h:+--holt "$h"}' if check in ("abi", "version") else ""
     # holt-bin/CODE isn't there until bko-holt is built: bincheck.sh then has no holt binaries;
     # nor is rescue-bin until a refresh or a promotion brings it: then no bko-rescue lines.
-    cmd = (f"cd {_q(env.copy_path(host))} && h={_q(holt)}; [ -d \"$h\" ] || h=; "
+    # What of bko-holt was there, by its own bytes, before and after the check: a HoltTest2 beside
+    # the gate may ship it meanwhile, and the row counts only for the build the check read (built_since).
+    cmd = (f"sums() {{ [ -z \"$h\" ] || (cd \"$h\" && sha256sum bko-holt */bko-holt 2>/dev/null); }}; "
+           f"cd {_q(env.copy_path(host))} && h={_q(holt)}; [ -d \"$h\" ] || h=; "
+           f"sums > {_q(out + '/holt.before')}; "
            f"r={_q(rescue)}; [ -d \"$r\" ] || r=; "
            f"bash testvm/test2/gate/bincheck.sh {check} --set {_q(env.set_dir)}{holt_arg}"
            f' ${{r:+--rescue "$r"}}{extra_args}'
-           f" > {_q(out + '/bincheck.out')} 2>&1; echo $? > {_q(out + '/.exit')}")
+           f" > {_q(out + '/bincheck.out')} 2>&1; rc=$?; "
+           f"sums > {_q(out + '/holt.after')}; echo $rc > {_q(out + '/.exit')}")
     t0 = time.time()
     env.io.sh(host, cmd, timeout=int(e.get("timeout_s", 600)))
     wall = int(time.time() - t0)
-    f = env.io.fetch(host, out, ["bincheck.out", ".exit"])
+    f = env.io.fetch(host, out, ["bincheck.out", ".exit", "holt.before", "holt.after"])
     brc = int(f[".exit"].strip()) if f.get(".exit", "").strip().isdigit() else None
     if brc is None:
         o = harness(f"bincheck.sh {check} didn't run on {host}")
@@ -771,6 +786,11 @@ def run_bin(env, check, host, attempt):
             version_unchecked(o, commits, exp, rescue=rbf.get("commits") or {}, rescue_exp=rexp)
     o.logs, o.wall_s = f"{host}:{out}", wall
     o.meta["bin"] = {"set": env.set_name, "commits": commits, "build_info": sf.get("build_info"), "holt_code": code}
+    held = holt_sums(f.get("holt.before"))
+    after = holt_sums(f.get("holt.after"))
+    held = {p: s for p, s in held.items() if after.get(p) == s}
+    if held:
+        o.meta["bin"]["holt"] = held   # {PLAT: sha256} of the bko-holt binaries there all through the check
     if rbf.get("sums"):
         o.meta["bin"]["rescue"] = {"sums": rbf.get("sums"), "commits": rbf.get("commits")}
     return o
@@ -954,23 +974,54 @@ def measure(env, host, cell, opts):
         return {"error": f"{type(e).__name__}: {e}"}
 
 
-def make_row(env, cell, attempt, o, m, start, rule, reasons, planned_key, rerun_of=None):
+def built_since(cell, o, m, planned_key, holt_bins):
+    """["bin/PLAT/bko-holt"] of the bko-holt binaries of the tested code that weren't on the
+    host when CELL was planned (HOLT_BINS: its facts' then) and that O's check checked: a
+    HoltTest2 beside the gate builds that code and ships it to every host.  Only when they are
+    all that M's key differs from PLANNED_KEY by (with them absent it is PLANNED_KEY exactly),
+    else [].  One that came during or after the check (its line a SKIP, or none; or its bytes
+    not there all through the check: run_bin's meta) isn't what O tested, nor is another build
+    of it than the one M's key names."""
+    from . import keys
+    if planned_key is None or not (m or {}).get("key") or m["key"] == planned_key:
+        return []
+    tested = o.meta.get("bin") or {}
+    code, held = tested.get("holt_code"), tested.get("holt") or {}
+    then = ((holt_bins or {}).get(code) or {}).get("sums") or {}
+    names = []
+    for n, v in sorted(((m.get("inputs") or {}).get("bin") or {}).items()):
+        plat, _, b = n.rpartition("/")
+        need = "holt/bko-holt" if plat == "linux" else f"holt/{plat}/bko-holt"   # bincheck.sh's names
+        if b == "bko-holt" and held.get(plat) and v == "sha256:" + held[plat] and not then.get(plat) \
+                and o.needs.get(need) in ("PASS", "FAIL"):
+            names.append("bin/" + n)
+    return names if names and keys.key_absent(cell, m["inputs"], names) == planned_key else []
+
+
+def make_row(env, cell, attempt, o, m, start, rule, reasons, planned_key, rerun_of=None, made=()):
     """One attempt's row (contract 1.2) less host, commit, committed, dirty and copy,
-    which HostCtx.row() fills on the host (append_rows() on the Mac)."""
+    which HostCtx.row() fills on the host (append_rows() on the Mac).  MADE: built_since()'s
+    inputs, absent when planned; the key may differ from the planned one by them alone."""
     err, unknown = (m or {}).get("error"), (m or {}).get("unknown") or []
-    valid = not err and not unknown and (planned_key is None or m.get("key") == planned_key) and not o.invalid
+    as_planned = planned_key is None or (m or {}).get("key") == planned_key or bool(made)
+    valid = not err and not unknown and as_planned and not o.invalid
     notes = []
     if o.invalid:
         notes.append(o.invalid)
     if err:
         notes.append(f"inputs not measured: {err}")
-    elif planned_key and m.get("key") != planned_key:
+    elif not as_planned:
         notes.append("its inputs as run differ from the plan's")
+    elif made:
+        notes.append("built since the plan, absent then: " + ", ".join(n.partition("/")[2] for n in made)
+                     + " (the planned key is this one with them absent)")
     if unknown:
         notes.append("not measured: " + ", ".join(unknown[:5]))
     if o.note:
         notes.append(o.note)
     extra = dict(o.extra)
+    if made:
+        extra["made"] = list(made)   # (ledger.validate)
     if rerun_of:
         extra["rerun_of"] = rerun_of
     return {
@@ -1038,8 +1089,9 @@ def run_one(env, cell, attempt_fn):
             o.verdict = "FLAKY-FAIL"
             o.note = cut("passed on the rerun after a FAIL: flaky" + (f"; {o.note}" if o.note else ""), 1000)
         m = measure(env, host, cell, measure_opts(env, cell, o.meta.get("commits")))
+        made = built_since(cell, o, m, planned, (env.facts.get(host) or {}).get("holt_bins"))
         row = make_row(env, cell, a, o, m, start, rule if a == 1 else "rerun",
-                       reasons if a == 1 else ([f"attempt 1: {first}"] + reasons)[:20], planned, prev)
+                       reasons if a == 1 else ([f"attempt 1: {first}"] + reasons)[:20], planned, prev, made)
         rid = append_row(env, host, row)
         if rid and rid[0] == "error":
             env.log(f"{cell}: its row wasn't written: {rid[1]}")

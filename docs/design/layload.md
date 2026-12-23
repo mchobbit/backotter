@@ -997,7 +997,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
             [--map SRC=DST]... [--erase DEV]... [--fit-largest PCT]
             [--fit SRC=PCT|SRC=fill|SRC=fill-lv]...
             [--target DIR] [--new-uuids] [--key-file NAME=FILE]...
-            [--accept-empty VG/LV]... [--no-inactive-bes]
+            [--accept-empty VG/LV]... [--accept-luks-defaults DEV]...
+            [--no-inactive-bes]
             [--no-nvram] [--removable]
             [--leave-out-disk SRC]...
             [--only-disk DISK]... [--exclude-disk DISK]...
@@ -1048,13 +1049,39 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   (inactive then, and not activated for the dump) comes back empty rather
   than being a problem; `plan` says as what (see `assemble`).  One LV each
   time; a name that isn't such an LV is a problem.
+- `--accept-luks-defaults DEV` (the user's decision, 2026-12-22): a LUKS2
+  container whose header metadata the dump couldn't read (`json_error` in
+  its content) is made with cryptsetup's defaults rather than being a
+  problem (`luks_unread`); `plan` says what isn't kept.  DEV is its name in
+  the layout (`sda3`), or `VG/LV`; one each time, and a name that isn't
+  such a container is a problem.  Its data offset is the device's size less
+  the opened container's, its sector size the opened container's logical
+  one (load/luksunread.rs `geometry`; the same as recorded for every LUKS2
+  container of the corpus), so what was in it fits; where the dump doesn't
+  show them (not exactly one LUKS2 mapping on it, dm-integrity between,
+  no room for a header) the problem stays, with the flag too.  A kept
+  header is written back without it: its metadata is read from the kept
+  file, the copy whose checksum is right, never worked out from sizes,
+  since what is cleared before a kept header goes on (`kept_wipe`) depends
+  on it.  Where neither copy can be read, that is `luks_unread` too, and
+  the flag makes the container anew, the kept header not written back;
+  not for a container Ubuntu Core or GNOME OS seals (its encrypted
+  partitions, its root), whose TPM and recovery keys open only the source's
+  volume key: there the problem stays (another container on such a system,
+  a data disk's, is as anywhere else).  Where GRUB reads /boot from
+  a container made so, its passphrase's keyslot is PBKDF2 (GRUB before 2.14
+  opens no argon2id one).
+  Each stage needs the same.
 - `--leave-out-disk SRC`: a backup that is the system's own tree only:
   SteamOS (steamos.md), and since 2026-12-15 (audit r2bugreport-1, -2;
   load/unbacked.rs) KDE Linux, Tiny Hat, Puppy, EasyOS and Ubuntu Core.
   The source disk SRC, which holds none of the tree and so is not in the
   backup (an SD card, a data disk), gets no target and isn't made; a target
   that is that disk is refused.  Without it such a disk is a plan problem,
-  which names the flag.  Each stage needs the same.
+  which names the flag.  Each stage needs the same.  Any other system's
+  (2026-12-22, load/unmakeable.rs): a disk whose partition table load can't
+  make and that the system doesn't need; what the backup has of it goes into
+  the filesystem above.
 - `--only-disk DISK` and `--exclude-disk DISK` (2026-12-05) name disks
   attached here, unlike `--leave-out-disk`, which names one in the layout:
   `--only-disk` the disks load may use, `--exclude-disk` one to leave alone
@@ -1723,6 +1750,41 @@ The JSON records how each container was made but never a key.
 - ZFS native encryption: each encryption root is created with its recorded
   `encryption` and `keyformat`, and its key as below.
 
+### A LUKS2 header with a read error
+
+With one bad 4 KiB block in either copy of the header, cryptsetup mostly
+refuses the container ("ambiguous signatures"), and `cryptsetup repair` fails
+too ("Blkid scan failed"); where they don't, their exit 0 doesn't say that the
+block can be read again (2.7.5 and 2.8.4, 2026-12-22, a dm device with one bad
+block).  A mapping that is open keeps working: copy the data off it before it
+is closed.  A closed container is opened by a copy of its header:
+
+1. Copy the header area, the first 16 MiB unless the container was made with
+   other header sizes (more does no harm), to a file on another disk, with
+   zeros for what can't be read: `ddrescue -d -b 4096 -s 16777216 DEV FILE
+   MAP`, then `truncate -s 16777216 FILE`.  Not
+   with `dd conv=noerror,sync`: Ubuntu 26.04's (uutils) stops at the bad
+   block, exits 0 and leaves a short file.  With any tool, check the file's
+   size (`stat -c %s FILE`).  FILE has the keyslots in it: only root may read
+   it, and it goes when it is no longer needed.
+2. `cryptsetup open --header FILE DEV NAME`: cryptsetup repairs FILE, and
+   writes nothing to DEV.  Mount it without its journal's replay, which a
+   plain read-only mount writes to DEV: `mount -o ro,noload` for ext4, `-o
+   ro,norecovery` for XFS.  Only if that fails, or files are missing or wrong
+   for want of the replay, use a plain `mount -o ro`.  Copy the data to another
+   disk.  Close it with `cryptsetup close --header FILE NAME`, and don't run
+   `cryptsetup status NAME` before the data is copied: a plain `close` or
+   `status` reads DEV's own header and may write to it.  "No key available"
+   here can mean that the bad block is in that passphrase's keyslot; another
+   keyslot's passphrase may still open it.
+3. Replace the disk.  Only if it must go on for now, and still takes writes:
+   `cryptsetup luksDump FILE` (which repairs FILE), then `cryptsetup
+   luksHeaderRestore DEV --header-backup-file FILE`.  It asks to confirm
+   ("does not contain LUKS2 header. Replacing header can destroy data"):
+   expected here, as DEV's own header can't be read; check that DEV is the
+   right device, then answer YES.  Its exit 0 is no
+   proof: check with `cryptsetup open --test-passphrase DEV`.
+
 ### Keys follow the original system
 
 load asks for keys the way the original system asked for them at boot,
@@ -1786,7 +1848,9 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   written plainly (no `//`, `/./`, `..` or trailing `/`), not under /dev,
   /proc, /sys or /run, a regular file of 1 byte to 8 MiB, no symbolic link
   on its path) with `cryptsetup open --test-passphrase --verbose
-  --key-file=FILE DEV` (read-only: no mapping, nothing written;
+  --key-file=FILE` on a private copy of its header (`crate::lukscopy`: no
+  mapping, and nothing written to the device, where cryptsetup would repair
+  a damaged header copy;
   `--disable-external-tokens` on a LUKS2 header with tokens, and a slot a
   token holds is never a key file's; a LUKS2 device whose tokens the dump
   hasn't isn't tried).  Exit 2 ("No key available") is "not a key"; any

@@ -275,9 +275,10 @@ on the hosts; full commands in each script's header):
   luks-<UUID>`; LUKS2 shows `ro 1`, attr `L--r`.
 - **LVM:** every command with `--devicesfile ""` and `--config 'devices
   { use_devicesfile=0 global_filter=[ "a|^PV$|"..., "r|.*|" ] scan_lvs=0
-  hints="none" } global { metadata_read_only=1 event_activation=0
-  thin_check_options=[ "-q" ] } backup { backup=0 archive=0 } activation
-  { monitoring=0 read_only_volume_list=[...] }'`, then `vgchange -ay
+  hints="none" multipath_component_detection=0 } global {
+  metadata_read_only=1 event_activation=0 thin_check_options=[ "-q" ] }
+  backup { backup=0 archive=0 } activation { monitoring=0
+  read_only_volume_list=[...] }'`, then `vgchange -ay
   --ignoremonitoring`; LVs `-Ri-a-----`.  Thin (THIN=dm): `lvchange -ay
   -y` of `_tmeta` and `_tdata` (read-only component activation), `dmsetup
   create VG-POOL-tpool` with table `thin-pool ... 0 1 read_only`, each
@@ -480,7 +481,51 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   stay closed and are listed (`lv`).  A thin pool's health is read off
   its metadata superblock (`needs_check`) and `thin_check -q` on the
   read-only `_tmeta`: LVM's health columns are blank offline.
-- LUKS2 with integrity (dm-integrity) is refused (`luks_unhandled`).
+- LUKS2 with integrity (dm-integrity) is refused (`luks_unhandled`), and
+  so is one whose online re-encryption was interrupted: opening it repairs
+  it first, which writes.  Every LUKS volume there is looked at before a
+  key is asked for.
+- holt never takes two block devices for one disk by itself, whatever their
+  WWNs, serial numbers and contents: only every byte compared would tell a
+  copy that has changed since from a second path, and one taken for a path
+  is a disk left out of the backup.
+- So `source open` refuses two devices with one identity (LUKS volume, PV,
+  md member, ZFS vdev, btrfs device, root), with `--allow-uncovered` too.
+  Where their disks have one WWN it says that they may be one disk by two
+  paths: `--disk` without one of them opens it all by the other, or shut down
+  and disconnect one.  A disk left out that has the WWN of an opened one gets
+  a note, as it may be a copy that has changed; the dump's `--only-disk`
+  warns of it the same.
+- The dump has every disk.  Of those with one WWN (no maker's default) it
+  warns: a restore asks for a target for each, and the way to a dump of one
+  disk is to shut down and disconnect a path.  It never says which path, or
+  that one can go while the system runs: a use may not show (an external
+  journal, another mount namespace, a guest).  Not of those under a
+  multipath map.
+- A disk with a partition table and none of its partitions is refused
+  (`partitions_unread`): nothing on it would be opened or named.  Not one
+  that holds something as a whole (FAT, a RAID or pool member), nor one
+  whose table is empty.  All the disk's paths are named at once.
+- A GPT the kernel doesn't take (`parttable::unshown`) is named by what is
+  wrong: its primary copy damaged and the backup good (`partx -u DISK` shows
+  the partitions with nothing written), made for another sector size (a dock)
+  or for a larger disk.  Refused the same, or with `--allow-uncovered` noted,
+  listed in `unmounted` (fstype `gpt`), and named in a `no_root` or
+  `fstab_device_missing`.  A GPT whose start is gone too, or a protective MBR
+  with no copy of a GPT (a wiped disk, more often than not), is only noted
+  and listed; so is a disk that can't be read (fstype `unknown`).  The dump
+  warns of each, md arrays too, that it has none of the partitions, but not
+  where the disk is held, mounted or holds something as a whole.  (A FAT, exFAT
+  or NTFS is none of that where the disk's first sector has a protective MBR:
+  it was there before the GPT.)
+- An LV and a snapshot of it that LVM activates (no `k`) hold one
+  filesystem twice: refused (`btrfs_copies`, `two_roots`), as nothing says
+  which is wanted; removing it or `lvchange --setactivationskip y` is the
+  way out.
+- LVM: a volume group with an exported or foreign one's name is opened and
+  closed with that one's PVs filtered out (LVM's own answer, `--select
+  vg_uuid=`, exits 0 when it matches nothing and passes over a thin pool's
+  hidden LVs).  Two that could both be opened are refused.
 - Only ext2/3/4, XFS, btrfs and vfat are mounted from fstab; any other
   type (bcachefs, f2fs, ...) is `fs_unhandled`, or listed with
   `--allow-uncovered`.

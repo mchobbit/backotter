@@ -837,6 +837,7 @@ impl App {
             a if a.len() > 2 => v.push(s::come_back_empty(a.len(), a.iter().all(|x| x.contains('/')))),
             a => v.extend(a.iter().map(|lv| s::comes_back_empty(Clean::line(lv, cap::LINE).as_str()))),
         }
+        v.extend(self.accept_luks_defaults.iter().map(|d| s::luks_defaults_change(Clean::line(d, cap::LINE).as_str())));
         for d in &self.leave_out {
             let name = match p.disks.iter().position(|x| x.source.name == *d) {
                 Some(i) => format!("Old disk {} ({})", i + 1, disk_name(p.disks[i].source.model.as_deref(), &p.disks[i].source.name)),
@@ -855,7 +856,7 @@ impl App {
 
     /// A problem the plan still has: its help screen, with the fix its
     /// code has (holt-json.md, "Plan problems").
-    fn review_problem(&mut self, ui: &mut dyn Ui, x: &plan::Problem) -> Go {
+    pub(crate) fn review_problem(&mut self, ui: &mut dyn Ui, x: &plan::Problem) -> Go {
         let first_key = Step::Passphrase(0);
         // One LV at a time, its own words, and its own yes or no.
         let lv = x.lv.clone().filter(|_| x.code == "lv_unread");
@@ -869,6 +870,9 @@ impl App {
             .dev
             .clone()
             .filter(|d| plan::ACCEPT_EMPTY_CODES.contains(&x.code.as_str()) && !d.is_empty() && x.mount.as_deref() != Some("/") && !self.accept_empty.contains(d));
+        // A LUKS2 volume whose metadata the backup couldn't read: made with
+        // cryptsetup's defaults on a yes, and not asked again.
+        let luks = x.dev.clone().filter(|d| x.code == plan::LUKS_UNREAD && x.accept != Some(false) && !d.is_empty() && !self.accept_luks_defaults.contains(d));
         if plan::BYSTANDER_CODES.contains(&x.code.as_str()) {
             return self.bystander_problem(ui, x);
         }
@@ -877,6 +881,7 @@ impl App {
             "only_copy" if fs.is_some() => vec![(s::BTN_ERASE_ONLY_COPY.to_string(), Go::Swap(Step::Review))],
             "fs_unrecognised" if fs.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
             "zfs_stale_pool" if fs.is_some() => vec![(s::BTN_ERASE_ONLY_COPY.to_string(), Go::Swap(Step::Review))],
+            plan::LUKS_UNREAD if luks.is_some() => vec![(s::BTN_LUKS_DEFAULTS.to_string(), Go::Swap(Step::Review))],
             plan::NOT_IN_BACKUP if out.is_some() => vec![(s::BTN_TO_LEAVE_OUT.to_string(), Go::Swap(Step::Review))],
             // holt-json.md, "Plan problems": a disk's, or a plan that
             // changed since it was shown, goes back to Disks.
@@ -896,6 +901,8 @@ impl App {
                 s::LV_UNREAD_TODO
             } else if out.is_some() {
                 s::LEAVE_OUT_TODO
+            } else if luks.is_some() {
+                s::LUKS_UNREAD_TODO
             } else if fs.is_some() && x.code == "only_copy" {
                 s::ONLY_COPY_TODO
             } else if fs.is_some() && x.code == "zfs_stale_pool" {
@@ -910,7 +917,11 @@ impl App {
             again: true,
             back: None,
         };
-        match (self.problem(ui, p), lv, out, fs) {
+        let go = self.problem(ui, p);
+        if let (Go::Swap(Step::Review), Some(dev)) = (&go, &luks) {
+            return self.luks_defaults_question(ui, dev);
+        }
+        match (go, lv, out, fs) {
             (Go::Swap(Step::Review), Some(lv), _, _) => {
                 let text = s::accept_empty(Clean::line(&lv, cap::LINE).as_str());
                 self.accept_empty(ui, lv, s::ACCEPT_EMPTY_TITLE, &text, s::BTN_LEAVE_EMPTY)
@@ -999,6 +1010,13 @@ impl App {
                     self.map.retain(|(src, _, _)| src != d);
                     self.fit.retain(|(src, _, _)| src != d);
                 }
+                // What was accepted may name a device of a disk now left
+                // out, which bko-holt refuses as naming nothing; its name
+                // (`VG/LV`, dm-3) doesn't say which disk it is on.  So all
+                // of it goes, and Review asks again about what is left.
+                self.accept_empty.clear();
+                self.accept_empty_pools.clear();
+                self.accept_luks_defaults.clear();
                 // What will be written changed: the serials go.
                 self.serials.clear();
                 Ok(true)
@@ -1056,6 +1074,30 @@ impl App {
                 if !self.accept_empty.contains(&dev) {
                     self.accept_empty.push(dev);
                 }
+                // What will be written changed: the serials go.
+                self.serials.clear();
+                Go::Stay
+            }
+            Answer::Ok(false) | Answer::Back => Go::Stay,
+            a => Go::of(a),
+        }
+    }
+
+    /// Whether the LUKS2 volume DEV, whose header metadata the backup
+    /// couldn't read (`luks_unread`), may be made with cryptsetup's
+    /// defaults (`--accept-luks-defaults DEV` on every load from then on):
+    /// asked on its own, the focus on No, Esc No.  Review plans again
+    /// either way.
+    fn luks_defaults_question(&mut self, ui: &mut dyn Ui, dev: &str) -> Go {
+        let text = s::luks_unread(Clean::line(dev, cap::LINE).as_str());
+        let mut q = Question::new(Chrome::ours(s::SCR_REVIEW, s::LUKS_UNREAD_TITLE), Clean::text(&text, cap::PROBLEM));
+        q.yes = o(s::BTN_USE_DEFAULTS);
+        q.no = o(s::BTN_DONT);
+        q.no_first = true;
+        q.esc_no = true;
+        match ui.yes_no(&q) {
+            Answer::Ok(true) => {
+                self.accept_luks_defaults.push(dev.to_string());
                 // What will be written changed: the serials go.
                 self.serials.clear();
                 Go::Stay

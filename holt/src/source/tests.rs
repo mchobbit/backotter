@@ -6,6 +6,7 @@
 
 mod deepin;
 
+use super::LOG;
 use super::host::{Host, Out};
 use super::open::Opts;
 use super::parse::LSBLK_COLUMNS;
@@ -67,6 +68,8 @@ struct Fake {
     holders: RefCell<BTreeMap<String, Vec<String>>>,
     /// Devices' first bytes (`read_dev`).
     dev_bytes: BTreeMap<String, Vec<u8>>,
+    /// Devices that can't be opened (`direct`).
+    unopenable: BTreeSet<String>,
     /// Another `source open` or `close` holds the lock.
     lock_held: bool,
     /// Pools whose `zpool export` answers "pool is busy" this many more
@@ -238,6 +241,17 @@ impl Fake {
                 Out::text("")
             }
             "blockdev" if w("--getro") => Out::text("1\n"),
+            // Each PV the filter takes, in no VG LVM passes over.
+            "pvs" if w("--foreign") => {
+                let cfg = argv.join(" ").replace('\\', "");
+                let rows: Vec<String> = cfg
+                    .split("\"a|^")
+                    .skip(1)
+                    .filter_map(|x| x.split("$|").next())
+                    .map(|p| format!(r#"{{"pv_name":"{p}","pv_uuid":"","vg_name":""}}"#))
+                    .collect();
+                Out::text(&format!(r#"{{"report":[{{"pv":[{}]}}]}}"#, rows.join(",")))
+            }
             "blockdev" if w("--getsz") => Out::text("2048\n"),
             "losetup" if w("--find") => {
                 let mut n = self.loops.borrow_mut();
@@ -419,6 +433,16 @@ impl Host for Fake {
         self.dev_bytes
             .get(path)
             .map(|b| b[..len.min(b.len())].to_vec())
+    }
+
+    fn direct(&self, path: &str) -> Option<Box<dyn crate::bytes::ByteSource>> {
+        if self.unopenable.contains(path) {
+            return None;
+        }
+        // (Zeros where nothing is said.)
+        let b = self.dev_bytes.get(path).cloned();
+        let b = b.unwrap_or_else(|| vec![0; 1 << 20]);
+        Some(Box::new(crate::bytes::MemSource(b)))
     }
 
     fn lexists(&self, path: &str) -> bool {
@@ -1160,6 +1184,147 @@ fn md_fake(members: &[(&str, u64)], ndev: u32, assemble: Out) -> Fake {
         );
     }
     f
+}
+
+/// The GPT in an array, damaged: judged as a disk's is.
+#[test]
+fn an_array_whose_gpt_the_kernel_refuses_is_named() {
+    use crate::parttable::build::{GptSpec, write_gpt};
+    let mut img = vec![0u8; 4 << 20];
+    let part = (
+        "0fc63daf-8483-4772-8e79-3d69d8477de4",
+        "cafe0000-0000-4000-8000-000000000001",
+        2048,
+        2057,
+        0,
+        "",
+    );
+    let spec = GptSpec {
+        disk_guid: "cafe0000-0000-4000-8000-0000000000d0",
+        parts: vec![part],
+    };
+    write_gpt(&mut img, 512, &spec);
+    let mut bad = img.clone();
+    bad[512..1024].fill(0);
+    let mut lost = bad.clone();
+    lost[(4 << 20) - 512..].fill(0);
+    let fake = |bytes: &[u8], line: &str| {
+        let root = || n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("R1"));
+        let m = || n("/dev/vdb", "disk", "linux_raid_member").uuid(MD_U);
+        let array = n("/dev/md127", "raid1", "").set("maj:min", "9:127");
+        let (alone, with) = (tree(&[root(), m()]), tree(&[root(), m().kid(array)]));
+        let paths = ["/dev/vda", "/dev/vdb"];
+        let tab = format!("UUID=R1 / ext4 defaults 0 1\n{line}");
+        let export =
+            format!("MD_LEVEL=raid1\nMD_DEVICES=1\nMD_NAME=host:0\nMD_UUID={MD_U}\nMD_EVENTS=4\n");
+        let mut f = clean_ext(Fake::new(), &["/dev/vda1"])
+            .exact(&lsblk_key(&[]), Out::text(&alone))
+            .exact(&lsblk_key(&paths), Out::text(&alone))
+            .words(&["mdadm", "--assemble"], Out::text(""))
+            .on(
+                &["mdadm", "--assemble"],
+                vec![Effect::Answer(lsblk_key(&paths), Out::text(&with))],
+            )
+            .on(
+                &["mdadm", "--stop"],
+                vec![Effect::Answer(lsblk_key(&paths), Out::text(&alone))],
+            )
+            .text(&["mdadm", "--examine", "--export", "/dev/vdb"], &export)
+            .real("/dev/md/0", "/dev/md127")
+            .file("/sys/block/md127/md/array_state", "readonly\n")
+            .file("/sys/block/md127/md/sync_action", "idle\n")
+            .file("/sys/block/md127/size", "8192\n")
+            .file("/sys/block/vdb/size", "8192\n")
+            .content(
+                "/dev/vda1",
+                &[("etc/fstab", &tab), ("etc/os-release", "ID=debian\n")],
+            );
+        f.dev_bytes.insert("/dev/md127".into(), bytes.to_vec());
+        f
+    };
+    let o = opts(&["vda", "vdb"], &[]);
+    let allow = Opts {
+        allow_uncovered: true,
+        ..opts(&["vda", "vdb"], &[])
+    };
+    let what = "/dev/md127: the primary copy of its GPT is damaged";
+    let (c, v) = open(&fake(&bad, ""), &o);
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "partitions_unread"), "{text}");
+    for w in [
+        what,
+        "assemble the array by hand",
+        "leave the array's disks out",
+        "--allow-uncovered",
+    ] {
+        assert!(text.contains(w), "{w}: {text}");
+    }
+    for (bytes, o, what) in [
+        (&bad, &allow, what),
+        (&lost, &o, "no copy of its GPT can be read"),
+    ] {
+        let f = fake(bytes, "");
+        let (c, v) = open(&f, o);
+        ok_or_show(c, &v, &f);
+        let notes = v.get_arr("notes").unwrap();
+        let said = |n: &&Value| n.as_str().is_some_and(|n| n.contains(what));
+        assert_eq!(notes.iter().filter(said).count(), 1, "{notes:?}");
+        let listed = |u: &&Value| u.get_str("name") == Some("/dev/md127");
+        assert_eq!(
+            v.get_arr("unmounted")
+                .unwrap()
+                .iter()
+                .filter(listed)
+                .count(),
+            1
+        );
+        let (_, v) = open(&fake(bytes, "UUID=D1 /srv ext4 defaults 0 2\n"), o);
+        let (code, text) = refusal(&v);
+        assert_eq!(code, "fstab_device_missing", "{text}");
+        assert!(
+            text.contains("; it may be on /dev/md127: ")
+                && text.contains(what.trim_start_matches("/dev/md127: ")),
+            "{text}"
+        );
+    }
+    // One with nothing in it.
+    let f = fake(&vec![0u8; 4 << 20], "");
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    assert!(!v.compact().contains("GPT"), "{}", v.pretty());
+}
+
+/// An offline SCSI disk is still in lsblk's list, and takes no command.
+#[test]
+fn a_disk_that_doesnt_answer_may_be_left_out() {
+    let t = tree(&[
+        n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("R1")),
+        n("/dev/vdb", "disk", ""),
+    ]);
+    for allow_uncovered in [false, true] {
+        let f = Fake::new()
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&["/dev/vda", "/dev/vdb"]), Out::text(&t))
+            .exact(
+                "blockdev --setro /dev/vdb",
+                Out::fail(
+                    1,
+                    "blockdev: cannot open /dev/vdb: No such device or address",
+                ),
+            );
+        let o = Opts {
+            allow_uncovered,
+            ..opts(&["vda", "vdb"], &[])
+        };
+        let (_, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!(code, "guard_failed", "{text}");
+        assert!(
+            text.contains("/dev/vdb: ")
+                && text.contains("leave it out: give --disk for the others only"),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -2258,6 +2423,2029 @@ fn luks_with_integrity_stops_the_run() {
     let (c, v) = open(&f, &opts(&["vda"], &[("any", "/run/k")]));
     assert_eq!((c, refusal(&v).0.as_str()), (1, "luks_unhandled"));
     assert!(!f.called("cryptsetup open"));
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn luks2_metadata_that_cant_be_read_stops_the_run() {
+    // cryptsetup prints the JSON (exit 0) of a LUKS2 header only: not
+    // read, whether dm-integrity is under it isn't known, and the plain
+    // dump isn't a LUKS1 one, even where its label reads as a keyslot's line.
+    for label in ["root", "x\nKey Slot 0: ENABLED"] {
+        for json in [
+            "",
+            r#"{"keyslots":{"0":{"type":"luks2"}},"segments":{"0":{"integrity":{"#,
+            r#"{"keyslots":{"0":{"type":"luks2"}},"tokens":{},"segments":{"0":{"type":"crypt","integrity":{"type":"aead"},"x":NaN}}}"#,
+        ] {
+            let f = luks_lvm()
+                .text(
+                    &[
+                        "cryptsetup",
+                        "luksDump",
+                        "--dump-json-metadata",
+                        "/dev/vda3",
+                    ],
+                    json,
+                )
+                .text(
+                    &["cryptsetup", "luksDump", "/dev/vda3"],
+                    &format!(
+                        "LUKS header information\nVersion:       \t2\nLabel:         \t{label}\n"
+                    ),
+                );
+            let (c, v) = open(&f, &opts(&["vda"], &[("any", "/run/k")]));
+            assert_eq!(c, 1, "{label:?}, {json}: opened");
+            let (code, text) = refusal(&v);
+            assert_eq!(code, "luks_unreadable", "{label:?}, {json}: {text}");
+            assert!(
+                text.contains("LUKS2 metadata") && text.contains("at byte") && text.contains(LOG),
+                "{text}"
+            );
+            assert!(!f.called("cryptsetup open"), "{json}");
+            all_closed(&f, &["/dev/vda"]);
+        }
+    }
+}
+
+#[test]
+fn luks1_or_a_cryptsetup_without_the_json_dump_reads_the_plain_one() {
+    // LUKS1 (its version not given), as cryptsetup answers it; and one
+    // before 2.4, which has no --dump-json-metadata.
+    for err in [
+        "Dump operation is not supported for this device type.",
+        "cryptsetup: --dump-json-metadata: unknown option",
+    ] {
+        let f = luks_lvm()
+            .exact(
+                "cryptsetup luksDump --dump-json-metadata /dev/vda3",
+                Out::fail(1, err),
+            )
+            .text(
+                &["cryptsetup", "luksDump", "/dev/vda3"],
+                "LUKS header information for /dev/vda3\n\nVersion:       \t1\nPayload offset:\t4096\n\nKey Slot 0: ENABLED\nKey Slot 1: DISABLED\n",
+            );
+        let (c, v) = open(&f, &opts(&["vda"], &[("any", "/run/k")]));
+        ok_or_show(c, &v, &f);
+    }
+}
+
+/// The root on vda1, and vda2 a PV whose LV nothing mounts, which stops the
+/// run (`uncovered`).
+fn pv_beside_root(vgs: &str, lvs: &str) -> Fake {
+    let t = |lv: bool| {
+        let pv = n("/dev/vda2", "part", "LVM2_member");
+        let pv = if lv {
+            pv.kid(n("/dev/mapper/vg0-data", "lvm", "ext4").uuid("D1"))
+        } else {
+            pv
+        };
+        tree(&[n("/dev/vda", "disk", "")
+            .kid(n("/dev/vda1", "part", "ext4").uuid("R1"))
+            .kid(pv)])
+    };
+    let f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t(false)))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t(false)))
+        .words(&["vgs", "--reportformat"], Out::text(vgs))
+        .words(&["lvs", "--reportformat"], Out::text(lvs))
+        .words(&["vgchange", "-ay"], Out::text(""))
+        .on(
+            &["vgchange", "-ay"],
+            vec![
+                Effect::Node("/dev/mapper/vg0-data".into()),
+                Effect::Answer(lsblk_key(&["/dev/vda"]), Out::text(&t(true))),
+            ],
+        )
+        .content(
+            "/dev/vda1",
+            &[
+                ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"),
+                ("etc/os-release", "ID=debian\n"),
+            ],
+        )
+        .content("/dev/mapper/vg0-data", &[("x", "")]);
+    clean_ext(f, &["/dev/vda1", "/dev/mapper/vg0-data"])
+}
+
+const DATA_LV: &str = r#"{"report":[{"lv":[{"vg_name":"vg0","lv_name":"data","segtype":"linear","lv_attr":"-wi-------","lv_uuid":"d1","pool_lv":"","thin_id":"","lv_size":"100","chunk_size":"0","lv_health_status":""}]}]}"#;
+
+/// LVM's report of KIND with no rows, as LVM prints it.
+fn no_rows(kind: &str) -> String {
+    format!(r#"{{"report":[{{"{kind}":[]}}]}}"#)
+}
+
+#[test]
+fn an_lvm_report_that_cant_be_read_stops_the_run() {
+    // With a report not read, no LV is seen, and the PV itself is passed
+    // over as a layer's member.
+    let outcome = |vgs: &str, lvs: &str| {
+        let f = pv_beside_root(vgs, lvs);
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        if c == 0 {
+            return "opened".to_string();
+        }
+        all_closed(&f, &["/dev/vda"]);
+        let (code, text) = refusal(&v);
+        if code == "lvm_failed" {
+            assert!(text.contains("/dev/vda2") && text.contains(LOG), "{text}");
+        }
+        code
+    };
+    let vgs = lvm_vgs();
+    let got = [
+        outcome(&vgs, DATA_LV),
+        outcome(&vgs[..30], DATA_LV),
+        outcome(&vgs, &DATA_LV[..60]),
+        outcome(&vgs, "{}"),
+        outcome(&vgs, r#"{"report":[{}]}"#),
+        // A PV in no VG.
+        outcome(&no_rows("vg"), &no_rows("lv")),
+    ];
+    assert_eq!(
+        got,
+        [
+            "uncovered",
+            "lvm_failed",
+            "lvm_failed",
+            "lvm_failed",
+            "lvm_failed",
+            "opened"
+        ]
+    );
+}
+
+/// `pv_beside_root` with ROW, `pvs --foreign --shared`'s for vda2's VG
+/// (`data`, UUID CC, two LVs) changed by it, and FSTAB lines more; LVS: that
+/// `lvs`'s (name, attributes).
+fn passed_over(row: &[(&str, &str)], fstab: &str, lvs: &[(&str, &str)]) -> Fake {
+    let mut r = vec![
+        ("pv_name", "/dev/vda2"),
+        ("pv_uuid", "PV2"),
+        ("vg_name", "data"),
+        ("vg_uuid", "CC"),
+        ("vg_attr", "wz--n-"),
+        ("vg_systemid", ""),
+        ("vg_lock_type", ""),
+        ("lv_count", "2"),
+    ];
+    for (k, v) in row {
+        r.iter_mut().find(|x| x.0 == *k).unwrap().1 = v;
+    }
+    let cells: Vec<String> = r.iter().map(|(k, v)| format!("{k:?}:{v:?}")).collect();
+    let lvs: Vec<String> = lvs
+        .iter()
+        .map(|(n, a)| format!(r#"{{"vg_uuid":"CC","lv_name":"{n}","lv_attr":"{a}"}}"#))
+        .collect();
+    pv_beside_root(&no_rows("vg"), &no_rows("lv"))
+        .words(
+            &["pvs", "--foreign", "--shared"],
+            Out::text(&format!(
+                r#"{{"report":[{{"pv":[{{{}}}]}}]}}"#,
+                cells.join(",")
+            )),
+        )
+        .words(
+            &["lvs", "--foreign", "--shared"],
+            Out::text(&format!(r#"{{"report":[{{"lv":[{}]}}]}}"#, lvs.join(","))),
+        )
+        .content(
+            "/dev/vda1",
+            &[(
+                "etc/fstab",
+                &format!("UUID=R1 / ext4 defaults 0 1\n{fstab}"),
+            )],
+        )
+}
+
+/// Refused as uncovered, saying each of WORDS; the text.
+fn uncovered(f: &Fake, words: &[&str]) -> String {
+    let (c, v) = open(f, &opts(&["vda"], &[]));
+    assert_eq!(c, 1, "{words:?}: opened");
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "uncovered", "{text}");
+    // With a dev, the stick says it in words of its own (bko-stick-lib,
+    // source_refusal), which cuts the text at the flag.
+    assert!(v.get_arr("refused").unwrap()[0].get_str("dev").is_none());
+    let shown = text.split(" (--allow-uncovered").next().unwrap();
+    for w in words {
+        assert!(shown.contains(w), "{w}: {text}");
+    }
+    assert!(!f.called("vgchange") && !f.called("lvchange"));
+    all_closed(f, &["/dev/vda"]);
+    text
+}
+
+/// Opened, with vda2 and why in `unmounted`.
+fn listed(f: &Fake, allow: bool, why: &str) {
+    let mut o = opts(&["vda"], &[]);
+    o.allow_uncovered = allow;
+    let (c, v) = open(f, &o);
+    ok_or_show(c, &v, f);
+    let u = v
+        .get_arr("unmounted")
+        .unwrap()
+        .iter()
+        .find(|u| u.get_str("name") == Some("/dev/vda2"))
+        .unwrap_or_else(|| panic!("{}", v.pretty()));
+    assert_eq!(
+        (u.get_str("kind"), u.get_str("fstype")),
+        (Some("filesystem"), Some("LVM2_member"))
+    );
+    assert!(u.get_str("why").unwrap().contains(why), "{u:?}");
+    assert!(!f.called("vgchange") && !f.called("lvchange"));
+}
+
+#[test]
+fn a_volume_group_lvm_passes_over_is_uncovered() {
+    // vgs and lvs leave out another host's VG and a shared one, exit 0.
+    let plain = [("a", "-wi-------"), ("b", "-wi-------")];
+    for (id, lock, whose, next) in [
+        (
+            "nas1",
+            "",
+            "another host (system ID \"nas1\")",
+            "`lvm systemid`",
+        ),
+        (
+            "nas1",
+            "none",
+            "another host (system ID \"nas1\")",
+            "`lvm systemid`",
+        ),
+        (
+            "",
+            "sanlock",
+            "lock type \"sanlock\"",
+            "disconnect that disk",
+        ),
+    ] {
+        let f = || passed_over(&[("vg_systemid", id), ("vg_lock_type", lock)], "", &plain);
+        let name = "/dev/vda2 is a PV of volume group \"data\"";
+        uncovered(&f(), &[name, whose, next]);
+        listed(&f(), true, whose);
+        // With the root or a line's LV in it, not no_root or a missing device.
+        let mut f1 = f();
+        f1.content.insert("/dev/vda1".into(), BTreeMap::new());
+        uncovered(&f1, &[name, whose]);
+        let f2 = passed_over(
+            &[("vg_systemid", id), ("vg_lock_type", lock)],
+            "/dev/data/a /srv ext4 defaults 0 2\n",
+            &plain,
+        );
+        uncovered(&f2, &[name, whose]);
+    }
+    // Nothing in it to miss; and an lvm2 that knows no such field, or no
+    // such option, goes on as before.
+    let old = |err: &str| {
+        pv_beside_root(&no_rows("vg"), &no_rows("lv"))
+            .words(&["pvs", "--foreign", "--shared"], Out::fail(3, err))
+    };
+    for f in [
+        passed_over(&[("vg_systemid", "nas1"), ("lv_count", "0")], "", &[]),
+        old("  Logical Volume Fields\n  Unrecognised field: vg_lock_type"),
+        old("pvs: unrecognized option '--shared'\n  Error during parsing of command line."),
+    ] {
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
+    }
+    for err in [
+        "  Failed to scan devices",
+        "  /dev/vda2: unrecognised label",
+        "  Unrecognised field: pv_uuid",
+    ] {
+        let (c, v) = open(&old(err), &opts(&["vda"], &[]));
+        assert_eq!((c, refusal(&v).0.as_str()), (1, "lvm_failed"), "{err}");
+    }
+}
+
+#[test]
+fn a_passed_over_volume_group_fstab_doesnt_count_on_is_listed() {
+    // HA-LVM: the cluster's VG, its LVs on noauto or nofail lines.
+    let id = [("vg_systemid", "nas1")];
+    let lines = "/dev/data/a /srv/a ext4 noauto 0 0\n/dev/mapper/data-b--1 /srv/b ext4 defaults,nofail 0 0\n";
+    let ab = [("a", "-wi-------"), ("b-1", "-wi-------")];
+    listed(&passed_over(&id, lines, &ab), false, "noauto");
+    listed(
+        &passed_over(&[("vg_lock_type", "dlm")], lines, &ab),
+        false,
+        "noauto",
+    );
+    // A thin pool, an LV LVM skips, and swap have no files to miss.
+    let four = [("vg_systemid", "nas1"), ("lv_count", "4")];
+    let more = [
+        ("a", "Vwi---tz--"),
+        ("pool", "twi---tz--"),
+        ("snap", "Vwi---tz-k"),
+        ("sw", "-wi-------"),
+    ];
+    let sw = "/dev/data/a /srv/a ext4 noauto 0 0\n/dev/data/sw none swap sw 0 0\n";
+    listed(&passed_over(&four, sw, &more), false, "noauto");
+    // One no line names, one mounted by a line that isn't noauto, and LVs
+    // lvs doesn't list.
+    let f = passed_over(&id, "/dev/data/a /srv/a ext4 noauto 0 0\n", &ab);
+    uncovered(&f, &["volume group \"data\""]);
+    let must = "/dev/data/a /srv/a ext4 noauto 0 0\n/dev/data/b-1 /srv/b ext4 defaults 0 0\n";
+    uncovered(&passed_over(&id, must, &ab), &["volume group \"data\""]);
+    uncovered(
+        &passed_over(&id, lines, &ab[..1]),
+        &["volume group \"data\""],
+    );
+    uncovered(&passed_over(&id, lines, &[]), &["volume group \"data\""]);
+}
+
+#[test]
+fn an_exported_volume_group_or_a_pv_lvm_doesnt_list_is_uncovered() {
+    // Exported: vgs and pvs list it, lvs doesn't.
+    let exported = || {
+        passed_over(&[("vg_attr", "wzx-n-")], "", &[]).words(
+            &["vgs", "--reportformat"],
+            Out::text(
+                r#"{"report":[{"vg":[{"vg_name":"data","vg_uuid":"CC","vg_attr":"wzx-n-"}]}]}"#,
+            ),
+        )
+    };
+    uncovered(
+        &exported(),
+        &[
+            "/dev/vda2 is a PV of volume group \"data\", which is exported",
+            "vgimport",
+        ],
+    );
+    listed(&exported(), true, "exported");
+    // Clustered: pvs has no row for its PV.
+    let absent = |rows: &str| {
+        let t = tree(&[n("/dev/vda", "disk", "")
+            .kid(n("/dev/vda1", "part", "ext4").uuid("R1"))
+            .kid(n("/dev/vda2", "part", "LVM2_member").uuid("PV2"))]);
+        pv_beside_root(&no_rows("vg"), &no_rows("lv"))
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+            .words(
+                &["pvs", "--foreign"],
+                Out::text(&format!(r#"{{"report":[{{"pv":[{rows}]}}]}}"#)),
+            )
+    };
+    let text = uncovered(&absent(""), &["/dev/vda2 is a PV that LVM doesn't list"]);
+    assert!(text.contains("disconnect that disk"), "{text}");
+    listed(&absent(""), true, "doesn't list");
+    // A PV of its VG that isn't here has a row, and is no device.
+    let unknown = r#"{"pv_name":"[unknown]","pv_uuid":"PV9","vg_name":"data","vg_uuid":"CC","vg_attr":"wz-pn-","vg_systemid":"nas1","vg_lock_type":"","lv_count":"2"}"#;
+    let here = unknown
+        .replace("[unknown]", "/dev/vda2")
+        .replace("PV9", "PV2");
+    let text = uncovered(
+        &absent(&format!("{unknown},{here}")),
+        &["/dev/vda2 is a PV of"],
+    );
+    assert!(!text.contains("unknown"), "{text}");
+    // Listed by another name, or by another path to the same PV: healthy.
+    let row = |name: &str, uuid: &str| {
+        format!(
+            r#"{{"pv_name":"{name}","pv_uuid":"{uuid}","vg_name":"","vg_uuid":"","vg_attr":"","vg_systemid":"","vg_lock_type":"","lv_count":""}}"#
+        )
+    };
+    for f in [
+        absent(&row("/dev/disk/by-id/x", "")).real("/dev/disk/by-id/x", "/dev/vda2"),
+        absent(&row("/dev/vdb2", "PV2")),
+    ] {
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
+    }
+}
+
+#[test]
+fn an_interrupted_luks2_reencryption_is_refused_before_any_key_is_asked_for() {
+    let json = |flags: &str| {
+        format!(
+            r#"{{"keyslots":{{"0":{{"type":"luks2"}}}},"tokens":{{}},"segments":{{"0":{{"type":"crypt"}},"1":{{"type":"crypt","flags":[{flags}]}}}},"config":{{"requirements":{{"mandatory":["online-reencrypt-v2"]}}}}}}"#
+        )
+    };
+    let fake = |flags: &str| {
+        luks_lvm().text(
+            &[
+                "cryptsetup",
+                "luksDump",
+                "--dump-json-metadata",
+                "/dev/vda3",
+            ],
+            &json(flags),
+        )
+    };
+    for keys in [&[][..], &[("any", "/run/k")]] {
+        let f = fake(r#""in-reencryption""#);
+        let (c, v) = open(&f, &opts(&["vda"], keys));
+        assert_eq!(c, 1);
+        let (code, text) = refusal(&v);
+        assert_eq!(code, "luks_unhandled", "{text}");
+        assert!(
+            text.contains("re-encryption of /dev/vda3 was interrupted")
+                && text.contains("start the installed system"),
+            "{text}"
+        );
+        assert!(!f.called("cryptsetup open"));
+        all_closed(&f, &["/dev/vda"]);
+    }
+    // Paused between two segments: opened as before.
+    let f = fake("");
+    let (c, v) = open(&f, &opts(&["vda"], &[("any", "/run/k")]));
+    ok_or_show(c, &v, &f);
+}
+
+/// `lsblk -s`'s answer: DEV on the whole disk DISK.
+fn on_disk(f: Fake, dev: &str, disk: &str) -> Fake {
+    let mut k: Vec<&str> = "lsblk -J -s -p -o NAME,KNAME,TYPE".split(' ').collect();
+    k.push(dev);
+    f.text(&k, &tree(&[n(dev, "part", "").kid(n(disk, "disk", ""))]))
+}
+
+/// The activations and deactivations of VGs, each as run.
+fn vgchanges(f: &Fake) -> Vec<String> {
+    let calls = f.calls.borrow();
+    calls
+        .iter()
+        .filter(|c| c.starts_with("vgchange"))
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_pv_whose_volume_groups_metadata_isnt_here_is_uncovered() {
+    // lvm2 2.03.31, `pvcreate --metadatacopies 0` and the VG's other PV
+    // away: no name, no LVs, and `vgs` lists nothing.
+    let f = || {
+        passed_over(
+            &[
+                ("vg_name", "[unknown]"),
+                ("vg_uuid", ""),
+                ("vg_attr", "r-----"),
+                ("lv_count", "0"),
+            ],
+            "",
+            &[],
+        )
+    };
+    let text = uncovered(
+        &f(),
+        &["/dev/vda2 is a PV of a volume group whose metadata"],
+    );
+    assert!(!text.contains("unknown"), "{text}");
+    listed(&f(), true, "metadata");
+    // Its own is here, but damaged.
+    let area = |b: Vec<u8>| {
+        let mut f = f();
+        f.dev_bytes.insert("/dev/vda2".into(), b);
+        f
+    };
+    let mut b = crate::probe::lvm::sample::pv(512, 1 << 20);
+    let whole = uncovered(&area(b.clone()), &["(on a disk that isn't here?)"]);
+    assert!(!whole.contains("damaged"), "{whole}");
+    b[4096..8192].fill(0);
+    let text = uncovered(
+        &area(b),
+        &["/dev/vda2 is a PV whose own metadata area is damaged"],
+    );
+    assert!(!text.contains("isn't here"), "{text}");
+}
+
+/// `pv_beside_root` with vg0 open from vda2 (its `data` on a nofail line),
+/// and on vda3 another VG of that name and LV, with ATTR and SYSID; VGS:
+/// `vgs`'s report.
+fn same_name(vgs: &str, attr: &str, sysid: &str) -> Fake {
+    let t = |lv: bool| {
+        let mut pv = n("/dev/vda2", "part", "LVM2_member").uuid("PV2");
+        if lv {
+            pv = pv.kid(n("/dev/mapper/vg0-data", "lvm", "ext4").uuid("D1"));
+        }
+        tree(&[n("/dev/vda", "disk", "")
+            .kid(n("/dev/vda1", "part", "ext4").uuid("R1"))
+            .kid(pv)
+            .kid(n("/dev/vda3", "part", "LVM2_member").uuid("PV3"))])
+    };
+    let row = |pv: &str, uuid: &str, vg: &str, attr: &str, id: &str| {
+        format!(
+            r#"{{"pv_name":"{pv}","pv_uuid":"{uuid}","vg_name":"vg0","vg_uuid":"{vg}","vg_attr":"{attr}","vg_systemid":"{id}","vg_lock_type":"","lv_count":"1"}}"#
+        )
+    };
+    let rows = [
+        row("/dev/vda2", "PV2", "AA", "wz--n-", ""),
+        row("/dev/vda3", "PV3", "CC", attr, sysid),
+    ];
+    let f = pv_beside_root(vgs, DATA_LV)
+        .exact(&lsblk_key(&[]), Out::text(&t(false)))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t(false)))
+        .on(
+            &["vgchange", "-ay"],
+            vec![Effect::Answer(
+                lsblk_key(&["/dev/vda"]),
+                Out::text(&t(true)),
+            )],
+        )
+        .words(
+            &["pvs", "--foreign", "--shared"],
+            Out::text(&format!(r#"{{"report":[{{"pv":[{}]}}]}}"#, rows.join(","))),
+        )
+        .words(
+            &["lvs", "--foreign", "--shared"],
+            // Not an exported VG's.
+            Out::text(&if sysid.is_empty() {
+                no_rows("lv")
+            } else {
+                r#"{"report":[{"lv":[{"vg_uuid":"AA","lv_name":"data","lv_attr":"-wi-------"},{"vg_uuid":"CC","lv_name":"data","lv_attr":"-wi-------"}]}]}"#.to_string()
+            }),
+        )
+        .content(
+            "/dev/vda1",
+            &[
+                (
+                    "etc/fstab",
+                    "UUID=R1 / ext4 defaults 0 1\n/dev/mapper/vg0-data /srv ext4 nofail 0 2\n",
+                ),
+                ("srv/.keep", ""),
+            ],
+        );
+    on_disk(f, "/dev/mapper/vg0-data", "/dev/vda")
+}
+
+#[test]
+fn a_volume_group_with_an_opened_ones_name_isnt_spared_by_its_lines() {
+    let own = r#"{"report":[{"vg":[{"vg_name":"vg0","vg_uuid":"AA","vg_attr":"wz--n-"}]}]}"#;
+    let f = same_name(own, "wz--n-", "nas1");
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    assert_eq!(c, 1, "{}", v.pretty());
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "uncovered", "{text}");
+    assert!(text.contains("/dev/vda3 is a PV of") && !text.contains("vda2"));
+    all_closed(&f, &["/dev/vda"]);
+    let f = same_name(own, "wz--n-", "nas1");
+    let mut o = opts(&["vda"], &[]);
+    o.allow_uncovered = true;
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    assert!(f.mounted().contains(&format!("{ALT}/srv")));
+}
+
+#[test]
+fn a_volume_group_with_an_exported_ones_name_opens_and_closes() {
+    let twins = |attr: &str| {
+        format!(
+            r#"{{"report":[{{"vg":[{{"vg_name":"vg0","vg_uuid":"CC","vg_attr":"{attr}"}},{{"vg_name":"vg0","vg_uuid":"AA","vg_attr":"wz--n-"}}]}}]}}"#
+        )
+    };
+    // By name, LVM can't tell them apart ("Multiple VGs found with the same
+    // name"): only vg0's own PV is in sight of what opens and closes it.
+    let f = same_name(&twins("wzx-n-"), "wzx-n-", "");
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    assert_eq!(c, 1);
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "uncovered", "{text}");
+    assert!(text.contains("/dev/vda3 is a PV of volume group \"vg0\", which is exported"));
+    let ran = vgchanges(&f);
+    assert_eq!(ran.len(), 2, "{ran:#?}");
+    assert!(ran[0].contains("-ay") && ran[1].contains("-an"));
+    for c in &ran {
+        assert!(c.contains("^/dev/vda2$") && !c.contains("vda3"), "{c}");
+    }
+    all_closed(&f, &["/dev/vda"]);
+    // Neither exported: nothing is tried.
+    let f = same_name(&twins("wz--n-"), "wz--n-", "");
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "lvm_failed"), "{text}");
+    assert!(
+        text.contains("two volume groups here are named vg0"),
+        "{text}"
+    );
+    assert_eq!(vgchanges(&f).len(), 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
+#[test]
+fn a_volume_group_with_the_installed_systems_own_id_isnt_spared() {
+    let ab = [("a", "-wi-------"), ("b", "-wi-------")];
+    let lines =
+        |o: &str| format!("/dev/data/a /srv/a ext4 {o} 0 0\n/dev/data/b /srv/b ext4 {o} 0 0\n");
+    let fake = |o: &str, files: &[(&str, &str)]| {
+        passed_over(&[("vg_systemid", "thisbox")], &lines(o), &ab).content("/dev/vda1", files)
+    };
+    let local = |id: &str| format!("local {{\n system_id = \"{id}\"\n}}\n");
+    let source = |s: &str| format!("global {{\n system_id_source = \"{s}\"\n}}\n");
+    let conf = ("etc/lvm/lvm.conf", &*source("lvmlocal"));
+    let text = uncovered(
+        &fake(
+            "nofail",
+            &[conf, ("etc/lvm/lvmlocal.conf", &local("thisbox"))],
+        ),
+        &[
+            "the installed system's own system ID (\"thisbox\")",
+            "the stick can't open",
+            "back up from the running installed system",
+        ],
+    );
+    assert!(!text.contains("another host") && !text.contains("disconnect"));
+    // Another host's.
+    listed(
+        &fake("nofail", &[conf, ("etc/lvm/lvmlocal.conf", &local("box2"))]),
+        false,
+        "another host",
+    );
+    // Nor does the installed system mount these by itself.
+    let f = || {
+        fake(
+            "noauto",
+            &[conf, ("etc/lvm/lvmlocal.conf", &local("thisbox"))],
+        )
+    };
+    listed(&f(), false, "own system ID");
+    // The note is made before whose it is is known.
+    let (_, v) = open(&f(), &opts(&["vda"], &[]));
+    let notes = v.get_arr("notes").unwrap();
+    let said = notes
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|n| n.contains("thisbox"))
+        .unwrap();
+    assert!(
+        said.contains("which has a system ID") && !said.contains("another host"),
+        "{said}"
+    );
+    // The hostname isn't known: it may be the installed system's.
+    let conf = ("etc/lvm/lvm.conf", &*source("uname"));
+    uncovered(&fake("nofail", &[conf]), &["`lvm systemid`"]);
+    listed(&fake("noauto", &[conf]), false, "another host");
+    let host = ("etc/hostname", "thisbox\n");
+    uncovered(&fake("nofail", &[conf, host]), &["own system ID"]);
+    let full = ("etc/hostname", "thisbox.example.org\n");
+    uncovered(&fake("nofail", &[conf, full]), &["own system ID"]);
+    // Swap has no files to miss.
+    let sw = "/dev/data/a none swap sw 0 0\n/dev/data/b none swap nofail 0 0\n";
+    listed(
+        &passed_over(&[("vg_systemid", "thisbox")], sw, &ab).content("/dev/vda1", &[conf, host]),
+        false,
+        "own system ID",
+    );
+}
+
+#[test]
+fn a_missing_device_is_laid_to_a_passed_over_volume_group_only_where_it_may_be_in_it() {
+    let id = [("vg_systemid", "nas1"), ("lv_count", "1")];
+    let a = [("a", "-wi-------")];
+    let noauto = "/dev/data/a /srv/a ext4 noauto 0 0\n";
+    let of = |fstab: &str| {
+        let f = passed_over(&id, fstab, &a);
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        assert_eq!(c, 1, "{fstab}");
+        all_closed(&f, &["/dev/vda"]);
+        refusal(&v)
+    };
+    for fstab in [
+        &format!("{noauto}UUID=1111-2222 /srv/m ext4 defaults 0 2\n"),
+        "/dev/data2/a /srv/m ext4 defaults 0 2\n",
+        "/dev/mapper/data--2-a /srv/m ext4 defaults 0 2\n",
+        "/dev/vdz1 /srv/m ext4 defaults 0 2\n",
+        "PARTUUID=1111-2222 /srv/m ext4 defaults 0 2\n",
+        "PARTLABEL=data /srv/m ext4 defaults 0 2\n",
+        "/dev/disk/by-partuuid/1111-2222 /srv/m ext4 defaults 0 2\n",
+        "/dev/disk/by-id/ata-DISK_S1-part1 /srv/m ext4 defaults 0 2\n",
+        "/dev/disk/by-id/dm-name-data2-a /srv/m ext4 defaults 0 2\n",
+    ] {
+        let (code, text) = of(fstab);
+        assert_eq!(code, "fstab_device_missing", "{fstab}: {text}");
+    }
+    for fstab in [
+        "UUID=1111-2222 /srv/m ext4 defaults 0 2\n",
+        "/dev/mapper/data-a /srv/m ext4 defaults 0 2\n",
+        "/dev/disk/by-id/dm-name-data-a /srv/m ext4 defaults 0 2\n",
+        "/dev/disk/by-label/x /srv/m ext4 defaults 0 2\n",
+        "/dev/data/a /srv/m ext4 defaults 0 2\n",
+    ] {
+        let (code, text) = of(fstab);
+        assert_eq!(code, "uncovered", "{fstab}: {text}");
+        // The flag doesn't bring the device back.
+        assert!(!text.contains("--allow-uncovered"), "{text}");
+    }
+}
+
+#[test]
+fn every_line_of_an_lv_spares_it_or_none_does() {
+    // A line mount_rest doesn't come to (one a degraded machine's warning
+    // passes over is another).
+    let f = passed_over(
+        &[("vg_systemid", "nas1"), ("lv_count", "1")],
+        "/dev/data/a /srv/a ext4 noauto 0 0\n/dev/mapper/data-a none ext4 defaults 0 0\n",
+        &[("a", "-wi-------")],
+    );
+    uncovered(&f, &["volume group \"data\""]);
+}
+
+const WWN_A: &str = "naa.5000c500a1b2c3d5\n";
+const WWN_B: &str = "naa.5000c500a1b2c3d6\n";
+
+/// F with /dev/vda there by a second path too, /dev/vdb: every answer about
+/// the one is given for the other.
+fn by_two_paths(f: Fake) -> Fake {
+    let both = |t: &str| {
+        let list = t
+            .trim_end()
+            .strip_prefix(r#"{"blockdevices":["#)
+            .and_then(|t| t.strip_suffix("]}"))
+            .unwrap();
+        Out::text(&format!(
+            r#"{{"blockdevices":[{list},{}]}}"#,
+            list.replace("vda", "vdb")
+        ))
+    };
+    let one = lsblk_key(&["/dev/vda"]);
+    let tree = f.exact.borrow()[&one].stdout.clone();
+    let more: Vec<(String, Out)> = f
+        .exact
+        .borrow()
+        .iter()
+        .filter(|(k, _)| k.contains("/dev/vda") && **k != one)
+        .map(|(k, o)| (k.replace("vda", "vdb"), o.clone()))
+        .collect();
+    f.exact.borrow_mut().extend(more);
+    f.exact(&lsblk_key(&[]), both(&tree))
+        .exact(&lsblk_key(&["/dev/vda", "/dev/vdb"]), both(&tree))
+        .file("/sys/block/vda/wwid", WWN_A)
+        .file("/sys/block/vdb/wwid", WWN_A)
+}
+
+/// Both paths are refused, whatever is allowed; either one opens it all, as
+/// if the other weren't there.
+#[test]
+fn a_disk_by_two_paths_is_refused_and_opens_by_one() {
+    let btrfs = || {
+        btrfs_fake(0).text(
+            &["btrfs", "inspect-internal", "dump-super", "/dev/vda2"],
+            "magic\t\t_BHRfS_M [match]\nfsid\t\tFS1\nlog_root\t0\nnum_devices\t1\ndev_item.devid\t\t1\n",
+        )
+    };
+    let md = || {
+        md_fake(&[("/dev/vda1", 9)], 1, Out::text("")).text(
+            &["mdadm", "--examine", "--export", "/dev/vda1"],
+            &format!("MD_LEVEL=raid1\nMD_DEVICES=1\nMD_NAME=h:root\nMD_UUID={MD_U}\nMD_DEV_UUID=e:f\nMD_EVENTS=9\n"),
+        )
+    };
+    let zfs = || {
+        let mut f = zfs_fake("ONLINE");
+        let cfg = r#"{"version":5000,"name":"rpool","state":0,"txg":4,"pool_guid":7,"guid":43}"#;
+        let cfg = crate::json::parse(cfg).unwrap();
+        for d in ["/dev/vda3", "/dev/vdb3"] {
+            f.dev_bytes
+                .insert(d.into(), crate::probe::zfs::pack::vdev(4 << 20, &cfg));
+        }
+        f
+    };
+    type Make<'a> = &'a dyn Fn() -> Fake;
+    let cases: [(Make<'_>, &[(&str, &str)], &str, &str); 4] = [
+        (
+            &luks_lvm,
+            &[("any", "/run/k")],
+            "luks_unhandled",
+            "LUKS volume",
+        ),
+        (&md, &[], "md_unhandled", "RAID member"),
+        (
+            &zfs,
+            &[("rpool/ROOT", "/run/k")],
+            "pool_import_failed",
+            "ZFS pool member",
+        ),
+        (&btrfs, &[], "btrfs_copies", "device of btrfs FS1"),
+    ];
+    for (make, keys, code, what) in cases {
+        let o = opts(&["vda"], keys);
+        let (one, two) = (make(), by_two_paths(make()));
+        let (c, v) = open(&one, &o);
+        ok_or_show(c, &v, &one);
+        let (c, w) = open(&two, &o);
+        ok_or_show(c, &w, &two);
+        for k in ["root", "mounts", "unmounted"] {
+            let text = |v: &Value| v.get(k).map(Value::compact);
+            assert_eq!(text(&v), text(&w), "{what}: {k}");
+        }
+        // But for a note: it may be a copy.
+        let notes = |v: &Value| v.get_arr("notes").unwrap().to_vec();
+        let mut more = notes(&w);
+        let is = "/dev/vdb, left out, has the WWN of /dev/vda: if it is that disk by another path, nothing is missing; if it is a copy, what was changed on it isn't in the backup";
+        let at = more.iter().position(|n| n.as_str() == Some(is)).unwrap();
+        more.remove(at);
+        assert_eq!(more, notes(&v), "{what}");
+        assert_eq!(*one.calls.borrow(), *two.calls.borrow(), "{what}");
+
+        for allow in [false, true] {
+            let f = by_two_paths(make());
+            let mut o = opts(&["vda", "vdb"], keys);
+            o.allow_uncovered = allow;
+            let (c, v) = open(&f, &o);
+            let (got, text) = refusal(&v);
+            assert_eq!((c, got.as_str()), (1, code), "{text}");
+            for w in [
+                &format!("hold the same {what}"),
+                "their disks have one WWN, so they may be one disk by two paths, or one is a copy: not opened; leave one of /dev/vda and /dev/vdb out (--disk with the others only), or shut down and disconnect it: either path, or the copy",
+            ] {
+                assert!(text.contains(w), "{w}: {text}");
+            }
+            assert!(!f.called("mount -t"));
+            all_closed(&f, &["/dev/vda", "/dev/vdb"]);
+        }
+    }
+}
+
+#[test]
+fn a_pv_by_two_paths_or_copied_is_refused() {
+    let paths = ["/dev/vda", "/dev/vdb", "/dev/vdc"];
+    let with = |serials: [&str; 2], opens: bool, disks: &[&str]| {
+        let t = |lv: bool| {
+            let pv = |d: &str, s: &str| n(d, "disk", "LVM2_member").uuid("PV2").set("serial", s);
+            let mut b = pv("/dev/vdb", serials[0]);
+            if lv {
+                b = b.kid(n("/dev/mapper/vg0-data", "lvm", "ext4").uuid("D1"));
+            }
+            let mut all = vec![
+                n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("R1")),
+                b,
+            ];
+            if disks.contains(&"/dev/vdc") {
+                all.push(pv("/dev/vdc", serials[1]));
+            }
+            tree(&all)
+        };
+        let row = if opens {
+            r#""vg_name":"vg0","vg_uuid":"AA","vg_attr":"wz--n-","vg_systemid":"""#
+        } else {
+            r#""vg_name":"vg1","vg_uuid":"CC","vg_attr":"wz--n-","vg_systemid":"nas1""#
+        };
+        let vgs = if opens {
+            r#"{"report":[{"vg":[{"vg_name":"vg0","vg_uuid":"AA","vg_attr":"wz--n-"}]}]}"#.into()
+        } else {
+            no_rows("vg")
+        };
+        let f = pv_beside_root(&vgs, if opens { DATA_LV } else { r#"{"report":[{"lv":[]}]}"# })
+            .exact(&lsblk_key(&[]), Out::text(&t(false)))
+            .exact(&lsblk_key(disks), Out::text(&t(false)))
+            .on(
+                &["vgchange", "-ay"],
+                vec![Effect::Answer(lsblk_key(disks), Out::text(&t(true)))],
+            )
+            .words(
+                &["pvs", "--foreign", "--shared"],
+                Out::text(&format!(
+                    r#"{{"report":[{{"pv":[{{"pv_name":"/dev/vdb","pv_uuid":"PV2",{row},"vg_lock_type":"","lv_count":"1"}}]}}]}}"#
+                )),
+            )
+            .content(
+                "/dev/vda1",
+                &[
+                    (
+                        "etc/fstab",
+                        "UUID=R1 / ext4 defaults 0 1\n/dev/mapper/vg0-data /srv ext4 nofail 0 2\n",
+                    ),
+                    ("srv/.keep", ""),
+                ],
+            );
+        on_disk(f, "/dev/mapper/vg0-data", "/dev/vdb")
+    };
+    let fake = |serials: [&str; 2], opens: bool| with(serials, opens, &paths);
+    let o = opts(&["vda", "vdb", "vdc"], &[]);
+    let wwid = |f: Fake, b: &str, c: &str| {
+        f.file("/sys/block/vdb/device/wwid", b)
+            .file("/sys/block/vdc/device/wwid", c)
+    };
+    // One path alone opens it all.
+    let two = ["/dev/vda", "/dev/vdb"];
+    let f = wwid(with(["S1", "S1"], true, &two), WWN_A, WWN_A);
+    let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
+    let ran = vgchanges(&f);
+    assert_eq!(ran.len(), 1, "{ran:?}");
+    assert!(ran[0].contains("^/dev/vdb$") && !ran[0].contains("vdc"));
+    // Two paths, a copy, two LUNs of one array, nothing to tell by.
+    for f in [
+        wwid(fake(["S1", "S1"], true), WWN_A, WWN_A),
+        fake(["S1", "S2"], true),
+        fake(["S1", "S1"], true),
+        wwid(fake(["S1", "S1"], true), WWN_A, WWN_B),
+        wwid(fake(["S1", "S2"], true), WWN_A, WWN_A),
+        fake(["", ""], true),
+        wwid(fake(["S1", "S1"], true), "t10.ATA x\n", "t10.ATA x\n"),
+    ] {
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "lvm_failed"), "{text}");
+        let says = "/dev/vdb and /dev/vdc hold the same PV of volume group vg0";
+        assert!(text.contains(says), "{text}");
+        let differ = f.files.borrow().get("/sys/block/vdc/device/wwid") == Some(&WWN_B.into());
+        assert_eq!(text.contains("two different disks"), differ, "{text}");
+        let one = f.files.borrow().get("/sys/block/vdc/device/wwid") == Some(&WWN_A.into());
+        assert_eq!(
+            text.contains("leave one of /dev/vdb and /dev/vdc out"),
+            one,
+            "{text}"
+        );
+        assert_eq!(
+            text.contains("by two paths, which the stick can't tell"),
+            !differ && !one,
+            "{text}"
+        );
+        assert_eq!(vgchanges(&f).len(), 0);
+        all_closed(&f, &paths);
+    }
+    // Both are named where neither is opened.
+    for (c, how) in [
+        (
+            WWN_A,
+            " (and /dev/vdc, a copy of it, or its disk by another path: the two disks have one WWN; leave one of them out (--disk), or shut down and disconnect it)",
+        ),
+        (
+            WWN_B,
+            " (and /dev/vdc, a copy of it: they are two different disks)",
+        ),
+        (
+            "t10.x\n",
+            " (and /dev/vdc, a copy of it, or the same disk by another path)",
+        ),
+    ] {
+        let f = wwid(fake(["S1", "S1"], false), WWN_A, c);
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "uncovered"), "{text}");
+        let says = format!("/dev/vdb{how} is a PV of");
+        assert!(text.starts_with(&says), "{text}");
+    }
+}
+
+#[test]
+fn a_filesystem_or_luks_volume_by_two_paths_is_named_twice() {
+    let paths = ["/dev/vda", "/dev/vdb", "/dev/vdc"];
+    let o = opts(&["vda", "vdb", "vdc"], &[]);
+    let fake = |fstype: &str, c: &str| {
+        let t = tree(&[
+            n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("R1")),
+            n("/dev/vdb", "disk", fstype)
+                .uuid("D1")
+                .set("serial", "S1")
+                .set("fsver", "2"),
+            n("/dev/vdc", "disk", fstype)
+                .uuid("D1")
+                .set("serial", "S1")
+                .set("fsver", "2"),
+        ]);
+        let f = Fake::new()
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&paths), Out::text(&t))
+            .words(
+                &["luksDump", "--dump-json-metadata"],
+                Out::text(luks_json()),
+            )
+            .content(
+                "/dev/vda1",
+                &[
+                    (
+                        "etc/fstab",
+                        "UUID=R1 / ext4 defaults 0 1\nUUID=D1 /srv ext4 defaults 0 2\n",
+                    ),
+                    ("etc/os-release", "ID=debian\n"),
+                    ("srv/.keep", ""),
+                ],
+            )
+            .content("/dev/vdb", &[("x", "")])
+            .file("/sys/block/vdb/device/wwid", WWN_A)
+            .file("/sys/block/vdc/device/wwid", c);
+        let f = on_disk(f, "/dev/vdb", "/dev/vdb");
+        clean_ext(f, &["/dev/vda1", "/dev/vdb", "/dev/vdc"])
+    };
+    // lsblk -s of a whole disk is the disk alone.
+    let whole = |f: Fake| {
+        let mut k: Vec<&str> = "lsblk -J -s -p -o NAME,KNAME,TYPE".split(' ').collect();
+        k.push("/dev/vdb");
+        f.text(&k, &tree(&[n("/dev/vdb", "disk", "")]))
+    };
+    for (wwn, says) in [
+        (
+            WWN_A,
+            "/dev/vdc (ext4, with /dev/vdb's UUID: a copy of it, or its disk by another path: the two disks have one WWN; leave one of them out (--disk), or shut down and disconnect it",
+        ),
+        (
+            WWN_B,
+            "/dev/vdc (ext4, with /dev/vdb's UUID: a copy of it: they are two different disks",
+        ),
+    ] {
+        let f = whole(fake("ext4", wwn));
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "uncovered"), "{text}");
+        assert!(text.contains(says), "{text}");
+        // Nothing mounts either.
+        let f = fake("ext4", wwn).content(
+            "/dev/vda1",
+            &[("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n")],
+        );
+        let mut o = o.clone();
+        o.allow_uncovered = true;
+        let (c, v) = open(&f, &o);
+        ok_or_show(c, &v, &f);
+        assert_eq!(v.get_arr("unmounted").unwrap().len(), 2);
+        // LUKS: neither wants the key.
+        let f = fake("crypto_LUKS", wwn);
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "luks_unhandled"), "{text}");
+        assert!(
+            text.contains("/dev/vdb and /dev/vdc hold the same LUKS volume (D1)"),
+            "{text}"
+        );
+        all_closed(&f, &paths);
+    }
+}
+
+#[test]
+fn a_disk_multipathd_holds_is_refused_with_its_map() {
+    let refused = |held: bool, wwid: &str, words: &[&str]| {
+        let path = |d: &str| {
+            let p = n(d, "disk", "mpath_member");
+            let part = n("/dev/mapper/mpatha-part1", "part", "ext4");
+            if held {
+                p.kid(n("/dev/mapper/mpatha", "mpath", "").kid(part))
+            } else {
+                p
+            }
+        };
+        let t = tree(&[
+            path("/dev/vdb"),
+            path("/dev/vdc"),
+            n("/dev/vdd", "disk", "ext4"),
+        ]);
+        let f = Fake::new()
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .file("/sys/block/vdb/wwid", WWN_A)
+            .file("/sys/block/vdc/wwid", wwid);
+        let (c, v) = open(&f, &opts(&["vdb"], &[]));
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "in_use"), "{text}");
+        let other = if held || wwid == WWN_A {
+            "blockdev --rereadpt /dev/vdc; "
+        } else {
+            ""
+        };
+        let back = format!(
+            "make its paths plain disks again (blockdev --rereadpt /dev/vdb; {other}then udevadm trigger --settle --subsystem-match=block), and try again"
+        );
+        for w in words.iter().chain(&[back.as_str()]) {
+            assert!(text.contains(w), "{w}: {text}");
+        }
+        assert!(
+            !text.contains("source close") && !text.contains("multipath -w"),
+            "{text}"
+        );
+        text
+    };
+    refused(
+        true,
+        WWN_B,
+        &[
+            "multipath map mpatha",
+            "stop multipathd",
+            "(multipath -f mpatha)",
+        ],
+    );
+    // The map is gone, its marks aren't: on this disk, and on another one,
+    // which this isn't about.
+    for wwid in [WWN_A, WWN_B, ""] {
+        let text = refused(false, wwid, &["mpath_member"]);
+        assert!(!text.contains("multipath -f"), "{text}");
+    }
+    // LVM would pass over a disk in multipath's list.
+    let f = passed_over(&[], "", &[]);
+    open(&f, &opts(&["vda"], &[]));
+    assert!(f.called("multipath_component_detection=0"));
+}
+
+#[test]
+fn a_pv_without_metadata_in_no_volume_group_isnt_passed_over_silently() {
+    // `pvcreate --metadatacopies 0`, its VG's other PV away, and an lvm2
+    // that didn't mark it as used: like a PV in no VG, but for its count.
+    let fake = |mdas: &str, data: [u8; 2]| {
+        let mut f = pv_beside_root(&no_rows("vg"), &no_rows("lv")).words(
+            &["pvs", "--foreign", "--shared"],
+            Out::text(&format!(
+                r#"{{"report":[{{"pv":[{{"pv_name":"/dev/vda2","pv_uuid":"PV2","vg_name":"","vg_uuid":"","vg_attr":"r-----","vg_systemid":"","vg_lock_type":"","lv_count":"0","pv_mda_used_count":"{mdas}","pe_start":"1048576"}}]}}]}}"#
+            )),
+        );
+        let mut b = vec![0; 3 << 20];
+        b[600] = 1;
+        // Left from before, and ext's magic number.
+        b[(1 << 20) + 5000] = 1;
+        b[(1 << 20) + 1080..][..2].copy_from_slice(&data);
+        f.dev_bytes.insert("/dev/vda2".into(), b);
+        f
+    };
+    let what = "/dev/vda2 is a PV without metadata";
+    let ext = [0x53, 0xef];
+    uncovered(&fake("0", ext), &[what, "left over from a removed one"]);
+    listed(&fake("0", ext), true, "without metadata");
+    for (mdas, data, noted) in [("0", [0, 0], true), ("1", ext, false)] {
+        let f = fake(mdas, data);
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        ok_or_show(c, &v, &f);
+        let notes = v.get_arr("notes").unwrap();
+        let said = notes
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|n| n.starts_with(what));
+        assert_eq!(said, noted, "{notes:?}");
+        assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
+    }
+}
+
+#[test]
+fn a_whole_system_on_a_disk_by_two_paths_opens_by_one() {
+    let (vda, vdb) = (["/dev/vda1", "/dev/vda2"], ["/dev/vdb1", "/dev/vdb2"]);
+    let disk = |d: &str, p: [&str; 2], data: &str| {
+        n(d, "disk", "")
+            .set("serial", "S1")
+            .kid(n(p[0], "part", "ext4").uuid("R1").set("partuuid", "P-1"))
+            .kid(
+                n(p[1], "part", "ext4")
+                    .uuid(data)
+                    .set("partuuid", "P-2")
+                    .set("maj:min", if d == "/dev/vda" { "8:2" } else { "8:18" }),
+            )
+    };
+    let fake = |wwid: &str, data: &str, fstab: &str| {
+        let t = tree(&[disk("/dev/vda", vda, "D1"), disk("/dev/vdb", vdb, data)]);
+        let mut f = Fake::new()
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&["/dev/vda", "/dev/vdb"]), Out::text(&t))
+            .exact(
+                &lsblk_key(&["/dev/vda"]),
+                Out::text(&tree(&[disk("/dev/vda", vda, "D1")])),
+            )
+            .file("/sys/block/vda/wwid", WWN_A)
+            .file("/sys/block/vdb/wwid", wwid)
+            .file("/run/udev/data/b8:2", "S:disk/by-id/wwn-x-part2\n")
+            .file("/run/udev/data/b8:18", "S:disk/by-id/wwn-x-part2\n")
+            .real("/dev/disk/by-id/wwn-x-part2", "/dev/vdb2");
+        for p in [vda, vdb] {
+            let root = [
+                ("etc/fstab", fstab),
+                ("etc/os-release", "ID=debian\n"),
+                ("srv/.k", ""),
+            ];
+            f = f.content(p[0], &root).content(p[1], &[("x", "")]);
+            f = clean_ext(f, &p);
+        }
+        on_disk(f, "/dev/vda2", "/dev/vda")
+    };
+    let o = opts(&["vda", "vdb"], &[]);
+    let root = "UUID=R1 / ext4 defaults 0 1\n";
+    // By one path, whichever of the two the link udev made is to.
+    for spec in ["UUID=D1", "PARTUUID=P-2", "/dev/disk/by-id/wwn-x-part2"] {
+        let f = fake(
+            WWN_A,
+            "D1",
+            &format!("{root}{spec} /srv ext4 defaults 0 2\n"),
+        );
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        ok_or_show(c, &v, &f);
+        assert!(!f.called("/dev/vdb"), "{spec}");
+        assert_eq!(v.get_arr("notes").unwrap().len(), 1);
+        assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
+    }
+    // Both: a copy, or not told apart.
+    for (wwid, data, how) in [
+        (WWN_B, "D1", "two different disks"),
+        ("", "D1", "the same disk by another path"),
+        (WWN_A, "D1", "the two disks have one WWN"),
+        (WWN_A, "D2", "the two disks have one WWN"),
+    ] {
+        let (c, v) = open(&fake(wwid, data, root), &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "two_roots"), "{text}");
+        for w in [
+            "/dev/vdb1 has /dev/vda1's UUID",
+            how,
+            "only one of the two disks (--disk)",
+        ] {
+            assert!(text.contains(w), "{w}: {text}");
+        }
+    }
+}
+
+/// A snapshot in the same volume group: no disk to disconnect.
+#[test]
+fn a_snapshot_lvm_activates_is_refused_with_its_way_out() {
+    let fake = |fstype: &str| {
+        let lv = |name: &str| n(name, "dm", fstype).uuid("VR");
+        let both = tree(&[n("/dev/vda", "disk", "").kid(
+            n("/dev/vda2", "part", "LVM2_member")
+                .kid(n("/dev/mapper/vg-boot", "lvm", "ext4").uuid("VB"))
+                .kid(lv("/dev/mapper/vg-root"))
+                .kid(lv("/dev/mapper/vg-snap")),
+        )]);
+        let mut f = thin_fake_with(
+            "",
+            r#",{"vg_name":"vg","lv_name":"snap","segtype":"thin","lv_attr":"Vwi---tz--","lv_uuid":"s-1","pool_lv":"pool","thin_id":"2","lv_size":"4096","chunk_size":"0","lv_health_status":""}"#,
+        )
+        .on(
+            &["dmsetup", "create", "vg-snap"],
+            vec![Effect::Answer(lsblk_key(&["/dev/vda"]), Out::text(&both))],
+        )
+        .content(
+            "/dev/mapper/vg-snap",
+            &[("etc/fstab", ""), ("etc/os-release", "ID=vanilla\n")],
+        );
+        for d in ["/dev/mapper/vg-root", "/dev/mapper/vg-snap"] {
+            f = clean_ext(f, &[d]).text(
+                &["btrfs", "inspect-internal", "dump-super", d],
+                "magic\t\t_BHRfS_M [match]\nfsid\t\tVR\nlog_root\t0\nnum_devices\t1\ndev_item.uuid\t\tx\ndev_item.devid\t\t1\n",
+            );
+        }
+        f
+    };
+    for (fstype, code, says) in [
+        (
+            "btrfs",
+            "btrfs_copies",
+            "/dev/mapper/vg-root and /dev/mapper/vg-snap hold the same device of btrfs VR, and are two LVs of volume group vg, so one is a snapshot or a copy: not opened; ",
+        ),
+        (
+            "ext4",
+            "two_roots",
+            "/dev/mapper/vg-snap has /dev/mapper/vg-root's UUID (a snapshot or a copy of it, both in volume group vg): ",
+        ),
+    ] {
+        let f = fake(fstype);
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        let (got, text) = refusal(&v);
+        assert_eq!((c, got.as_str()), (1, code), "{text}");
+        for w in [
+            says,
+            "lvremove VG/LV",
+            "lvchange --setactivationskip y VG/LV",
+        ] {
+            assert!(text.contains(w), "{w}: {text}");
+        }
+        assert!(
+            !text.contains("disconnect") && !text.contains("WWN"),
+            "{text}"
+        );
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// A partition table and no partitions: a multipath path taken back whose
+/// table the kernel wasn't told to read again.  What is on them would be
+/// nowhere.
+#[test]
+fn a_disk_whose_partitions_the_kernel_doesnt_show_is_refused() {
+    use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
+    let gpt = |first: &[u64], ss: usize| {
+        let mut img = vec![0u8; 4 << 20];
+        let part = |f: &u64| {
+            let t = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+            (t, "cafe0000-0000-4000-8000-000000000001", *f, f + 9, 0, "")
+        };
+        write_gpt(
+            &mut img,
+            ss,
+            &GptSpec {
+                disk_guid: "cafe0000-0000-4000-8000-0000000000d0",
+                parts: first.iter().map(part).collect(),
+            },
+        );
+        img
+    };
+    let mbr = |ptype: u8, flag: u8, start: u32| {
+        let mut img = vec![0u8; 1 << 20];
+        mbr_entry(&mut img[..512], 0, flag, ptype, start, 1000);
+        img
+    };
+    let fake = |fstype: &str, bytes: Vec<u8>, kids: bool| {
+        let mut b = n("/dev/vdb", "disk", fstype).uuid("X1");
+        if kids {
+            b = b.kid(n("/dev/vdb1", "part", ""));
+        }
+        let t = tree(&[
+            n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("R1")),
+            b,
+        ]);
+        let mut f = clean_ext(Fake::new(), &["/dev/vda1"])
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&["/dev/vda", "/dev/vdb"]), Out::text(&t))
+            .file("/sys/block/vdb/size", "8192\n")
+            .content(
+                "/dev/vda1",
+                &[
+                    ("etc/fstab", "UUID=R1 / ext4 defaults 0 1\n"),
+                    ("etc/os-release", "ID=debian\n"),
+                ],
+            );
+        f.dev_bytes.insert("/dev/vdb".into(), bytes);
+        f
+    };
+    let o = opts(&["vda", "vdb"], &[]);
+    let big = |f: Fake| f.file("/sys/block/vdb/queue/logical_block_size", "4096\n");
+    for (f, what) in [
+        (
+            fake("", gpt(&[2048, 4096], 512), false),
+            "it has a GPT partition table with 2 partitions the kernel doesn't show",
+        ),
+        (
+            big(fake("", gpt(&[256], 4096), false)),
+            "it has a GPT partition table with 1 partition the",
+        ),
+        (
+            fake("", mbr(0x83, 0x80, 2048), false),
+            "it has an MBR partition table with 1 partition the",
+        ),
+    ] {
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "partitions_unread"), "{text}");
+        let way = "(blockdev --rereadpt /dev/vdb; then udevadm trigger --settle --subsystem-match=block), and try again";
+        for w in [&format!("/dev/vdb: {what}"), way] {
+            assert!(text.contains(w), "{w}: {text}");
+        }
+        assert_eq!(
+            v.get_arr("refused").unwrap()[0].get_str("dev"),
+            Some("/dev/vdb")
+        );
+        assert!(!f.called("blockdev --setro"));
+    }
+    // Reading the table again may not help.
+    let f = fake("", mbr(0x42, 0, 63), false);
+    let (c, v) = open(&f, &o);
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "partitions_unread"), "{text}");
+    let says = "/dev/vdb: it is a Windows dynamic disk (MBR type 42) and the kernel shows no volume on it, so";
+    assert!(text.starts_with(says), "{text}");
+    assert!(
+        text.contains("if it has any, have the table read again (blockdev --rereadpt /dev/vdb; "),
+        "{text}"
+    );
+    // Both paths of a disk are named at once, not one after the other; nor
+    // a disk whose partitions are shown.
+    let vdb = || n("/dev/vdb", "disk", "");
+    let t = tree(&[
+        vdb(),
+        n("/dev/vdc", "disk", ""),
+        n("/dev/vdd", "disk", "").kid(n("/dev/vdd1", "part", "ext4")),
+    ]);
+    let mut f = Fake::new().exact(&lsblk_key(&[]), Out::text(&t));
+    for d in ["vdb", "vdc", "vdd"] {
+        f = f
+            .file(&format!("/sys/block/{d}/size"), "8192\n")
+            .file(&format!("/sys/block/{d}/wwid"), WWN_A);
+        f.dev_bytes.insert(format!("/dev/{d}"), gpt(&[2048], 512));
+    }
+    let (_, text) = refusal(&open(&f, &opts(&["vdb"], &[])).1);
+    let way = "(blockdev --rereadpt /dev/vdb; blockdev --rereadpt /dev/vdc; then udevadm";
+    assert!(text.contains(way), "{text}");
+    // A disk that holds something as a whole (FAT's, NTFS's and an
+    // isohybrid's first sector may look like an MBR; a member of a mirror
+    // or pool may keep an older table, or show the array's), and one the
+    // kernel does show partitions of, or never would.
+    for f in [
+        fake("vfat", mbr(0x0c, 0x80, 2048), false),
+        fake("ntfs", mbr(0x07, 0x80, 2048), false),
+        fake("iso9660", mbr(0x17, 0x80, 64), false),
+        fake("linux_raid_member", gpt(&[2048], 512), false),
+        fake("zfs_member", gpt(&[2048], 512), false),
+        fake("", gpt(&[2048], 512), true),
+        fake("", gpt(&[], 512), false),
+        fake("", mbr(0, 0, 0), false),
+        fake("", mbr(0x83, 0x12, 2048), false),
+        fake("", mbr(0x83, 0, 9000), false),
+        fake("", vec![0u8; 1 << 20], false),
+    ] {
+        let (_, v) = open(&f, &o);
+        assert!(!v.compact().contains("partitions_unread"), "{}", v.pretty());
+        assert!(f.called("blockdev --setro /dev/vdb"));
+    }
+}
+
+/// A GPT the kernel doesn't take: refused by what is wrong with it, or with
+/// --allow-uncovered noted, listed, and named where something is missing.
+#[test]
+fn a_disk_whose_gpt_the_kernel_refuses_is_named() {
+    use crate::parttable::build::{GptSpec, write_gpt};
+    let gpt = |ss: usize, first: u64| {
+        let mut img = vec![0u8; 4 << 20];
+        let part = (
+            "0fc63daf-8483-4772-8e79-3d69d8477de4",
+            "cafe0000-0000-4000-8000-000000000001",
+            first,
+            first + 9,
+            0,
+            "",
+        );
+        write_gpt(
+            &mut img,
+            ss,
+            &GptSpec {
+                disk_guid: "cafe0000-0000-4000-8000-0000000000d0",
+                parts: vec![part],
+            },
+        );
+        img
+    };
+    let zeroed = |from: usize, to: usize| {
+        let mut img = gpt(512, 2048);
+        img[from..to].fill(0);
+        img
+    };
+    // DISK: what vdb is; ROOT: whether vda has an installed system, whose
+    // fstab has LINE too.
+    let fake = |bytes: Vec<u8>, fstype: &str, size: &str, ss: &str, root: bool, line: &str| {
+        let t = tree(&[
+            n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("R1")),
+            n("/dev/vdb", "disk", fstype),
+        ]);
+        let tab = format!("UUID=R1 / ext4 defaults 0 1\n{line}");
+        let files: &[(&str, &str)] = if root {
+            &[
+                ("etc/fstab", &tab),
+                ("etc/os-release", "ID=debian\n"),
+                ("srv/.k", ""),
+            ]
+        } else {
+            &[("x", "")]
+        };
+        let mut f = clean_ext(Fake::new(), &["/dev/vda1"])
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&["/dev/vda", "/dev/vdb"]), Out::text(&t))
+            .file("/sys/block/vdb/size", size)
+            .file("/sys/block/vdb/queue/logical_block_size", ss)
+            .content("/dev/vda1", files);
+        f.dev_bytes.insert("/dev/vdb".into(), bytes);
+        f
+    };
+    let o = opts(&["vda", "vdb"], &[]);
+    let mut allow = o.clone();
+    allow.allow_uncovered = true;
+    let damaged = "/dev/vdb: the primary copy of its GPT is damaged and the backup copy is good, so the kernel shows none of its 1 partition";
+    let partx =
+        "`partx -u /dev/vdb` shows it with nothing written to the disk; or repair the table";
+    let dock = "attach the disk without the dock or enclosure";
+    let cases = [
+        (zeroed(512, 1024), "8192", "512", damaged, partx),
+        // Its entries.
+        (zeroed(1024, 1152), "8192", "512", damaged, partx),
+        (
+            gpt(4096, 256),
+            "8192",
+            "512",
+            "/dev/vdb: its GPT was made for sectors of 4096 bytes and here it has sectors of 512, so",
+            dock,
+        ),
+        (
+            gpt(512, 2048),
+            "8192",
+            "4096",
+            "/dev/vdb: its GPT was made for sectors of 512 bytes and here it has sectors of 4096, so",
+            dock,
+        ),
+        (
+            gpt(512, 2048),
+            "8100",
+            "512",
+            "/dev/vdb: its GPT was made for a larger disk (it goes to sector 8158, and the disk has 8100), so",
+            "reading the table again doesn't help",
+        ),
+    ];
+    for (img, size, ss, what, way) in cases {
+        let with = |root: bool, line: &str| fake(img.clone(), "", size, ss, root, line);
+        let f = with(true, "");
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "partitions_unread"), "{text}");
+        assert!(text.starts_with(what) && text.contains(way), "{text}");
+        assert!(
+            text.contains("--allow-uncovered") && !text.contains("--rereadpt"),
+            "{text}"
+        );
+        assert!(!f.called("blockdev --setro"));
+
+        let f = with(true, "UUID=D1 /srv ext4 nofail 0 2\n");
+        let (c, v) = open(&f, &allow);
+        ok_or_show(c, &v, &f);
+        let notes = v.get_arr("notes").unwrap();
+        let noted = |n: &Value| {
+            n.as_str()
+                .is_some_and(|n| n.contains(what) && n.contains(way))
+        };
+        assert_eq!(notes.iter().filter(|n| noted(n)).count(), 1, "{notes:?}");
+        let listed = |u: &&Value| u.get_str("name") == Some("/dev/vdb");
+        assert_eq!(
+            v.get_arr("unmounted")
+                .unwrap()
+                .iter()
+                .filter(listed)
+                .count(),
+            1
+        );
+
+        for (root, line, want) in [
+            (
+                true,
+                "UUID=D1 /srv ext4 defaults 0 2\n",
+                "fstab_device_missing",
+            ),
+            (false, "", "no_root"),
+        ] {
+            let (c, v) = open(&with(root, line), &allow);
+            let (code, text) = refusal(&v);
+            assert_eq!((c, code.as_str()), (1, want), "{text}");
+            assert!(
+                text.contains(&format!("; it may be on {what}")) && text.contains(way),
+                "{text}"
+            );
+        }
+    }
+    // A disk whose start was wiped, or both copies, and one that can't be
+    // read are noted and listed, no more; one that holds something as a
+    // whole isn't.
+    let wiped = "only the backup copy at its end is left";
+    let mut lost = zeroed(512, 1024);
+    lost[(4 << 20) - 512..].fill(0);
+    let gone = "no copy of its GPT can be read";
+    let unread = "it can't be read, so whether";
+    for (img, fstype, size, opens, what) in [
+        (zeroed(0, 1 << 16), "", "8192", true, Some((wiped, "gpt"))),
+        (zeroed(0, 1 << 16), "ext4", "8192", true, None),
+        (zeroed(0, 1 << 16), "linux_raid_member", "8192", true, None),
+        (lost.clone(), "", "8192", true, Some((gone, "gpt"))),
+        (lost, "ext4", "8192", true, None),
+        (Vec::new(), "", "8192", true, Some((unread, "unknown"))),
+        (Vec::new(), "", "8192", false, Some((unread, "unknown"))),
+        (Vec::new(), "", "0", false, None),
+        (Vec::new(), "ext4", "8192", false, None),
+    ] {
+        let line = if fstype.is_empty() {
+            ""
+        } else {
+            "UUID=D1 /srv ext4 nofail 0 2\n"
+        };
+        let mut f = fake(img, fstype, size, "512", true, line);
+        if !opens {
+            f.unopenable.insert("/dev/vdb".into());
+        }
+        let (c, v) = open(&f, &o);
+        assert!(!v.compact().contains("partitions_unread"), "{}", v.pretty());
+        assert!(f.called("blockdev --setro /dev/vdb"));
+        for x in [wiped, gone, unread] {
+            let said = v.compact().contains(x);
+            assert_eq!(said, what.is_some_and(|w| w.0 == x), "{x}: {}", v.pretty());
+        }
+        if let Some((_, fstype)) = what {
+            ok_or_show(c, &v, &f);
+            let u = &v.get_arr("unmounted").unwrap()[0];
+            assert_eq!(u.get_str("name"), Some("/dev/vdb"));
+            assert_eq!(u.get_str("fstype"), Some(fstype));
+        }
+    }
+}
+
+/// A GPT over an older FAT, whose boot sector udev still sees: the disk is
+/// no filesystem, and its table is judged as any other's.  And an fstab line
+/// by a link to a disk left out says so.
+#[test]
+fn an_old_fat_under_a_gpt_isnt_one() {
+    let mut img = crate::probe::fat::sample::fat32(8192, 7, "OLD");
+    let boot = img[..446].to_vec();
+    img.resize(4 << 20, 0);
+    let fat = img.clone();
+    let part = (
+        "0fc63daf-8483-4772-8e79-3d69d8477de4",
+        "cafe0000-0000-4000-8000-000000000001",
+        2048,
+        2057,
+        0,
+        "",
+    );
+    let spec = crate::parttable::build::GptSpec {
+        disk_guid: "cafe0000-0000-4000-8000-0000000000d0",
+        parts: vec![part],
+    };
+    crate::parttable::build::write_gpt(&mut img, 512, &spec);
+    img[..446].copy_from_slice(&boot);
+    let fake = |img: &[u8], shown: bool, line: &str| {
+        let mut b = n("/dev/vdb", "disk", "vfat").uuid("OLD1");
+        if shown {
+            b = b.kid(n("/dev/vdb1", "part", "ext4").uuid("D1"));
+        }
+        let a = || n("/dev/vda", "disk", "").kid(n("/dev/vda1", "part", "ext4").uuid("R1"));
+        let t = tree(&[a(), b]);
+        let tab = format!("UUID=R1 / ext4 defaults 0 1\n{line}");
+        let files = [
+            ("etc/fstab", tab.as_str()),
+            ("etc/os-release", "ID=debian\n"),
+            ("srv/.k", ""),
+        ];
+        let mut f = clean_ext(Fake::new(), &["/dev/vda1", "/dev/vdb1"])
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&["/dev/vda", "/dev/vdb"]), Out::text(&t))
+            .exact(&lsblk_key(&["/dev/vda"]), Out::text(&tree(&[a()])))
+            .file("/sys/block/vdb/size", "8192")
+            .content("/dev/vda1", &files)
+            .content("/dev/vdb1", &[("x", "")]);
+        f.dev_bytes.insert("/dev/vdb".into(), img.to_vec());
+        f.real
+            .insert("/dev/disk/by-path/p-part1".into(), "/dev/vdb1".into());
+        f
+    };
+    let o = opts(&["vda", "vdb"], &[]);
+    let srv = "UUID=D1 /srv ext4 defaults 0 2\n";
+    let f = on_disk(fake(&img, true, srv), "/dev/vdb1", "/dev/vdb");
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.get_arr("unmounted").unwrap().len(), 0, "{}", v.pretty());
+
+    // Its table damaged, and both copies.
+    let mut bad = img.clone();
+    bad[512..1024].fill(0);
+    let (_, v) = open(&fake(&bad, false, ""), &o);
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "partitions_unread", "{text}");
+    assert!(text.contains("the primary copy of its GPT is damaged"));
+    bad[(4 << 20) - 512..].fill(0);
+    let (_, v) = open(&fake(&bad, false, srv), &o);
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "fstab_device_missing", "{text}");
+    assert!(text.contains("; it may be on /dev/vdb: it has a protective MBR, but no copy"));
+
+    // A FAT made since is one.
+    let (_, v) = open(&fake(&fat, false, ""), &o);
+    let (_, text) = refusal(&v);
+    assert!(text.contains("/dev/vdb (vfat)"), "{text}");
+
+    let by_path = "/dev/disk/by-path/p-part1 /srv ext4 defaults 0 2\n";
+    let (_, v) = open(&fake(&img, true, by_path), &opts(&["vda"], &[]));
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "not_internal", "{text}");
+    assert!(
+        text.contains("it is /dev/vdb1, on a disk left out (not given with --disk)"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_copied_btrfs_zfs_or_md_member_is_refused() {
+    let paths = ["/dev/vda", "/dev/vdb"];
+    let o = opts(&["vda", "vdb"], &[]);
+    let fake = |fstype: &str, wwid: &str| {
+        let t = tree(&paths.map(|d| n(d, "disk", fstype).uuid("U1").set("serial", "S1")));
+        Fake::new()
+            .exact(&lsblk_key(&[]), Out::text(&t))
+            .exact(&lsblk_key(&paths), Out::text(&t))
+            .file("/sys/block/vda/wwid", WWN_A)
+            .file("/sys/block/vdb/wwid", wwid)
+    };
+    let copies = |f: &Fake, code: &str, what: &str| {
+        let (c, v) = open(f, &o);
+        let (got, text) = refusal(&v);
+        assert_eq!((c, got.as_str()), (1, code), "{text}");
+        let says =
+            format!("/dev/vda and /dev/vdb hold the same {what}, and are two different disks");
+        assert!(text.starts_with(&says), "{text}");
+        assert!(!f.called("mount -t"));
+        all_closed(f, &paths);
+    };
+    // Past the look for copies: these fakes answer nothing after it.
+    let none = |f: &Fake| {
+        let (_, v) = open(f, &o);
+        let (code, text) = refusal(&v);
+        assert!(!text.contains("hold the same"), "{code}: {text}");
+    };
+
+    let btrfs = |wwid: &str, ids: [u32; 2]| {
+        let mut f = fake("btrfs", wwid);
+        for (d, id) in paths.iter().zip(ids) {
+            // (Not said, as 0.)
+            let id = if id == 0 {
+                "?".to_string()
+            } else {
+                id.to_string()
+            };
+            f = f.text(
+                &["btrfs", "inspect-internal", "dump-super", d],
+                &format!("magic\t\t_BHRfS_M [match]\nfsid\t\tU1\nlog_root\t0\nnum_devices\t2\ndev_item.uuid\t\tx\ndev_item.devid\t\t{id}\n"),
+            );
+        }
+        f
+    };
+    let f = btrfs(WWN_B, [1, 1]);
+    copies(&f, "btrfs_copies", "device of btrfs U1");
+    assert!(!f.called("btrfs device scan /dev"));
+    let f = btrfs(WWN_B, [1, 2]);
+    none(&f);
+    assert!(f.called("btrfs device scan /dev/vda") && f.called("btrfs device scan /dev/vdb"));
+    // Which device each is can't be told.
+    for ids in [[0, 0], [1, 0], [0, 2]] {
+        let f = btrfs(WWN_B, ids);
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "btrfs_copies"), "{text}");
+        assert!(
+            text.starts_with("/dev/vda and /dev/vdb are both of btrfs U1, and which"),
+            "{text}"
+        );
+        assert!(!f.called("btrfs device scan"));
+        all_closed(&f, &paths);
+    }
+
+    let zfs = |guids: [u32; 2]| {
+        let mut f = fake("zfs_member", WWN_B);
+        for (d, g) in paths.iter().zip(guids) {
+            let cfg = format!(
+                r#"{{"version":5000,"name":"rpool","state":0,"txg":4,"pool_guid":7,"guid":{g}}}"#
+            );
+            let cfg = crate::json::parse(&cfg).unwrap();
+            f.dev_bytes
+                .insert((*d).into(), crate::probe::zfs::pack::vdev(4 << 20, &cfg));
+        }
+        f
+    };
+    copies(&zfs([43, 43]), "pool_import_failed", "ZFS pool member");
+    let f = zfs([43, 44]);
+    none(&f);
+    assert!(f.called("zpool import -d /dev/vda -d /dev/vdb"));
+
+    let md = |ids: [&str; 2], events: [u32; 2]| {
+        let mut f = fake("linux_raid_member", WWN_B);
+        for (i, d) in paths.iter().enumerate() {
+            f = f.text(
+                &["mdadm", "--examine", "--export", d],
+                &format!("MD_LEVEL=raid1\nMD_DEVICES=2\nMD_NAME=h:0\nMD_UUID=a:b:c:d\nMD_DEV_UUID={}\nMD_EVENTS={}\n", ids[i], events[i]),
+            );
+        }
+        f
+    };
+    copies(&md(["e:f", "e:f"], [9, 9]), "md_unhandled", "RAID member");
+    none(&md(["e:f", "e:0"], [9, 9]));
+    none(&md(["e:f", "e:f"], [9, 8]));
+}
+
+#[test]
+fn a_pv_on_the_roots_disk_isnt_to_be_disconnected() {
+    for row in [
+        ("vg_systemid", "nas1"),
+        ("vg_lock_type", "dlm"),
+        ("vg_attr", "wzx-n-"),
+    ] {
+        let plain = [("a", "-wi-------"), ("b", "-wi-------")];
+        let f = |disk: &str| {
+            let f = on_disk(passed_over(&[row], "", &plain), "/dev/vda1", "/dev/vda");
+            on_disk(f, "/dev/vda2", disk)
+        };
+        uncovered(&f("/dev/vdb"), &["disconnect that disk"]);
+        let near = uncovered(&f("/dev/vda"), &["installed system"]);
+        assert!(!near.contains("disconnect"), "{near}");
+        // The running system can't open another host's either.
+        assert_eq!(
+            near.contains("noauto line"),
+            row.0 == "vg_systemid",
+            "{near}"
+        );
+    }
+}
+
+#[test]
+fn every_luks_volume_is_looked_at_before_a_key_is_asked_for() {
+    // A healthy one first, the interrupted one second, and no key.
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda2", "part", "ext4").uuid("B1"))
+        .kid(
+            n("/dev/vda3", "part", "crypto_LUKS")
+                .uuid(L1)
+                .set("fsver", "2"),
+        )
+        .kid(
+            n("/dev/vda4", "part", "crypto_LUKS")
+                .uuid("L-4")
+                .set("fsver", "2"),
+        )]);
+    for keys in [&[][..], &[("any", "/run/k")]] {
+        let f = luks_lvm()
+            .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+            .text(
+                &["cryptsetup", "luksDump", "--dump-json-metadata", "/dev/vda4"],
+                r#"{"keyslots":{"0":{"type":"luks2"}},"tokens":{},"segments":{"0":{"type":"crypt"},"1":{"type":"crypt","flags":["in-reencryption"]}},"config":{"requirements":{"mandatory":["online-reencrypt-v2"]}}}"#,
+            );
+        let (c, v) = open(&f, &opts(&["vda"], keys));
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "luks_unhandled"), "{text}");
+        // The installed system may know the disk by another name.
+        assert!(
+            text.contains("--resume-only /dev/disk/by-uuid/L-4)"),
+            "{text}"
+        );
+        assert!(!f.called("cryptsetup open"));
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+#[test]
+fn a_btrfs_default_subvolume_not_read_stops_the_run_where_it_decides_the_root() {
+    let top = format!("{WORK}/top-FS1");
+    let fstab = "UUID=FS1 / btrfs defaults 0 0\nUUID=BOOT /boot ext4 defaults 0 2\n";
+    // The default subvolume (@new) boots, and nothing else names it.
+    let fake = |def: Out| {
+        let mut f = btrfs_roots(
+            "",
+            "ID 256 gen 9 top level 5 parent_uuid - path @old\n\
+             ID 257 gen 9 top level 5 parent_uuid - path @home\n\
+             ID 258 gen 9 top level 5 parent_uuid 1-2 path @new\n",
+            &[(256, "@old", "@old"), (258, "@new", "@new")],
+            258,
+        )
+        .content("/dev/vda1", &[("grub/grub.cfg", "")])
+        .content(
+            "/dev/vda2",
+            &[("@old/etc/fstab", fstab), ("@new/etc/fstab", fstab)],
+        )
+        .exact(&format!("btrfs subvolume get-default {top}"), def);
+        f.default_sub.insert("/dev/vda2".into(), "@new".into());
+        f
+    };
+    let f = fake(Out::text("ID 258 gen 9 top level 5 path @new\n"));
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.str_at(&["root", "subvol"]), Some("@new"));
+    for (def, why) in [
+        (Out::fail(1, "ERROR: failed to search"), "failed to search"),
+        (Out::text("garbled\n"), "it says \"garbled\""),
+    ] {
+        let f = fake(def.clone());
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        assert_eq!(c, 1, "{why}: opened");
+        let (code, text) = refusal(&v);
+        assert_eq!(code, "command_failed", "{text}");
+        assert!(
+            text.contains("/dev/vda2") && text.contains(why) && text.contains(LOG),
+            "{text}"
+        );
+        all_closed(&f, &["/dev/vda"]);
+        // The kernel's line names @, the one root there: whatever the
+        // default is, it is that one.
+        let f = btrfs_roots(
+            "",
+            "ID 256 gen 9 top level 5 parent_uuid - path @\n\
+             ID 257 gen 9 top level 5 parent_uuid - path @home\n",
+            &[(256, "@", "@")],
+            256,
+        )
+        .exact(&format!("btrfs subvolume get-default {top}"), def);
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(v.str_at(&["root", "subvol"]), Some("@"));
+        let notes = v.get_arr("notes").unwrap();
+        assert!(
+            notes
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|n| n.contains("/dev/vda2's default btrfs subvolume") && n.contains(why)),
+            "{notes:?}"
+        );
+    }
+}
+
+/// The root on vda1 (ext4), and a btrfs of data on vda2, at /data.
+fn data_btrfs(root: bool) -> Fake {
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(n("/dev/vda1", "part", "ext4").uuid("R1"))
+        .kid(n("/dev/vda2", "part", "btrfs").uuid("FS1"))]);
+    let top = format!("{WORK}/top-FS1");
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .text(&["btrfs", "inspect-internal", "dump-super", "/dev/vda2"], "csum_type\t0 (crc32c)\nmagic\t\t_BHRfS_M [match]\nfsid\t\tFS1\nlog_root\t0\nnum_devices\t1\n")
+        .text(&["btrfs", "subvolume", "get-default", &top], "ID 5 (FS_TREE)\n")
+        .exact(
+            &format!("btrfs subvolume list -q {top}"),
+            Out::fail(1, "ERROR: can't perform the search"),
+        )
+        .content("/dev/vda2", &[("m/x", "")]);
+    f = if root {
+        f.content(
+            "/dev/vda1",
+            &[
+                (
+                    "etc/fstab",
+                    "UUID=R1 / ext4 defaults 0 1\nUUID=FS1 /data btrfs defaults 0 0\n",
+                ),
+                ("etc/os-release", "ID=debian\n"),
+                ("data/.k", ""),
+            ],
+        )
+    } else {
+        f.content("/dev/vda1", &[("x", "")])
+    };
+    for d in ["/dev/vda1", "/dev/vda2"] {
+        let (argv, out) = lsblk_s(d, "/dev/vda");
+        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+        f = f.text(&a, &out);
+    }
+    clean_ext(f, &["/dev/vda1"])
+}
+
+#[test]
+fn btrfs_subvolumes_that_cant_be_listed_go_through_allow_uncovered() {
+    let mut allow = opts(&["vda"], &[]);
+    allow.allow_uncovered = true;
+    let refused = |f: &Fake, o: &Opts, code: &str| {
+        let (c, v) = open(f, o);
+        assert_eq!(c, 1, "opened");
+        let (got, text) = refusal(&v);
+        assert_eq!(got, code, "{text}");
+        // "DEV isn't mounted" is what the stick makes of an uncovered dev.
+        if code == "uncovered" {
+            assert!(v.get_arr("refused").unwrap()[0].get_str("dev").is_none());
+        }
+        assert!(
+            text.contains("/dev/vda2's btrfs subvolumes can't be listed (exit 1: ERROR: can't perform the search)")
+                && text.contains(LOG),
+            "{text}"
+        );
+        all_closed(f, &["/dev/vda"]);
+    };
+    // It only names what isn't backed up.
+    refused(&data_btrfs(true), &opts(&["vda"], &[]), "uncovered");
+    let f = data_btrfs(true);
+    let (c, v) = open(&f, &allow);
+    ok_or_show(c, &v, &f);
+    let notes = v.get_arr("notes").unwrap();
+    assert!(
+        notes
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|n| n.contains("/dev/vda2's btrfs subvolumes can't be listed")),
+        "{notes:?}"
+    );
+    // A root may be in one: none is found elsewhere, or its top level holds
+    // one too.
+    refused(&data_btrfs(false), &allow, "command_failed");
+    let f = data_btrfs(false).content(
+        "/dev/vda2",
+        &[("etc/fstab", ""), ("etc/os-release", "ID=arch\n")],
+    );
+    refused(&f, &allow, "command_failed");
+}
+
+#[test]
+fn a_zfs_bootfs_not_read_stops_the_run_where_it_decides_the_root() {
+    let bootfs = |f: Fake| {
+        f.exact(
+            "zpool get -H -o value bootfs rpool",
+            Out::fail(1, "cannot open 'rpool'"),
+        )
+    };
+    let o = opts(&["vda"], &[("rpool/ROOT", "/run/k")]);
+    // One dataset holds a system: bootfs can name no other.
+    let f = bootfs(zfs_fake("ONLINE"));
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.str_at(&["root", "dataset"]), Some("rpool/ROOT/void"));
+    // rpool/ROOT/old holds one too, which bootfs may name.
+    let two = |f: Fake| {
+        let mut f = f
+            .text(
+                &[
+                    "zfs",
+                    "get",
+                    "-H",
+                    "-o",
+                    "value",
+                    "mountpoint",
+                    "rpool/ROOT/old",
+                ],
+                "/\n",
+            )
+            .content(
+                "rpool/ROOT/old",
+                &[("etc/fstab", ""), ("etc/os-release", "ID=void\n")],
+            );
+        f.zfs_mp.insert("rpool/ROOT/old".into(), ALT.into());
+        f
+    };
+    let f = two(zfs_fake("ONLINE"));
+    let (c, v) = open(&f, &o);
+    ok_or_show(c, &v, &f);
+    let f = bootfs(two(zfs_fake("ONLINE")));
+    let (c, v) = open(&f, &o);
+    assert_eq!(c, 1, "opened {:?}", v.str_at(&["root", "dataset"]));
+    let (code, text) = refusal(&v);
+    assert_eq!(code, "command_failed", "{text}");
+    assert!(
+        text.contains("pool rpool's bootfs can't be read (exit 1: cannot open 'rpool')")
+            && text.contains("rpool/ROOT/void, rpool/ROOT/old")
+            && text.contains(LOG),
+        "{text}"
+    );
     all_closed(&f, &["/dev/vda"]);
 }
 
@@ -3567,6 +5755,9 @@ fn release_survives_a_process_gone() {
             Some("22 1 0:40 / /mnt/bko-src rw - ext4 /dev/vda2 rw\n".into())
         }
         fn read_dev(&self, _: &str, _: usize) -> Option<Vec<u8>> {
+            None
+        }
+        fn direct(&self, _: &str) -> Option<Box<dyn crate::bytes::ByteSource>> {
             None
         }
         fn lexists(&self, _: &str) -> bool {

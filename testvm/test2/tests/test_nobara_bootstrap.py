@@ -839,8 +839,10 @@ echo "$HOST $TDEV [$PS] $SIZE"
                 f"initrd /initramfs-7.3.7.img\n{self.opts_line if opts is None else opts}\ngrub_users $grub_users\ngrub_arg --unrestricted\ngrub_class nobara\n")
         for n in ("root-password", "tester-password"):
             (root / "root" / n).write_text("x\n")
-        for f in ("chpasswd", "systemctl", "id", "hostname"):
-            exe(self.bin / f, "#!/bin/sh\ncat >/dev/null 2>&1 </dev/null; exit 0\n")
+        for f in ("systemctl", "id", "hostname"):
+            exe(self.bin / f, "#!/bin/sh\nexit 0\n")
+        # It reads its input, as the real one: else printf's SIGPIPE, under pipefail, ends the script (141).
+        exe(self.bin / "chpasswd", "#!/bin/sh\ncat >/dev/null\n")
         exe(self.bin / "grub2-mkconfig", f"#!/bin/sh\n[ \"$1 $2\" = \"-o /boot/grub2/grub.cfg\" ] || exit 9\n"
                                          f"echo 'insmod blscfg' >{root}/boot/grub2/grub.cfg\necho done\n")
         s = self.setup_script()

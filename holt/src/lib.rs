@@ -25,6 +25,7 @@ pub mod fatfs;
 pub mod json;
 pub(crate) mod keyboard;
 pub mod load;
+pub(crate) mod lukscopy;
 pub mod luksfetch;
 pub mod luksheader;
 pub(crate) mod lukskeys;

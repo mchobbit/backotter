@@ -133,6 +133,8 @@ fn read_metadata(src: &dyn ByteSource, off: u64, size: u64) -> Result<String, St
         || (size != 0 && area_size > size)
         || loc_off >= area_size
         || loc_off < MDA_HEADER_SIZE
+        // Every offset below is within the area.
+        || off.checked_add(area_size).is_none()
     {
         return Err("metadata location out of range".into());
     }
@@ -945,6 +947,22 @@ mod tests {
                 .unwrap()
                 .contains("not in a volume group")
         );
+        // A metadata location that runs past the end of a u64: the PV
+        // header gives the area no size, so nothing else bounds it.
+        for loc_off in [u64::MAX - 4096, u64::MAX - 1] {
+            let mut img = pv(512, 1 << 20);
+            img[512 + 32 + 80..512 + 32 + 88].fill(0);
+            img[4096 + 32..4096 + 40].copy_from_slice(&u64::MAX.to_le_bytes());
+            img[4096 + 40..4096 + 48].copy_from_slice(&loc_off.to_le_bytes());
+            let c = probe(&MemSource(img)).unwrap();
+            assert_eq!(
+                c.details
+                    .build()
+                    .get("metadata_error")
+                    .and_then(Value::as_str),
+                Some("metadata location out of range")
+            );
+        }
         // Ignored area.
         let mut img = pv(512, 1 << 20);
         img[4096 + 60] = 1;
@@ -989,6 +1007,46 @@ mod tests {
                 .unwrap()
                 .contains("range")
         );
+    }
+
+    /// The other sizes `vg_summary` works out (og2 322f48a8244e45ed's
+    /// sweep): one past a u64 is unknown, never a wrapped number.
+    #[test]
+    #[ignore = "og2 322f48a8244e45ed: a VG's sizes past u64 wrap in a release build; the fix changes output"]
+    fn sizes_past_u64_are_unknown() {
+        let vg = |from: &str, to: &str| {
+            assert_eq!(sample::METADATA.matches(from).count(), 1, "{from}");
+            vg_summary(&parse_config(&sample::METADATA.replace(from, to)).unwrap()).unwrap()
+        };
+        let pv = ["physical_volumes", "0"];
+        for (from, key) in [
+            ("dev_size = 31455232", "dev_size_bytes"),
+            ("pe_start = 2048", "pe_start_bytes"),
+        ] {
+            let name = from.split(' ').next().unwrap();
+            let fits = vg(from, &format!("{name} = {}", (1u64 << 55) - 1));
+            assert_eq!(
+                fits.at(&[pv[0], pv[1], key]).and_then(Value::as_u64),
+                Some(u64::MAX - 511)
+            );
+            let past = vg(from, &format!("{name} = {}", 1u64 << 55));
+            assert_eq!(past.at(&[pv[0], pv[1], key]), Some(&Value::Null), "{key}");
+        }
+        // The LV's extents times the extent size, that times 512, and the
+        // sum of its segments' extents.
+        let root = ["logical_volumes", "0", "size_bytes"];
+        for n in [1u64 << 52, 1 << 45] {
+            let v = vg("extent_count = 3000", &format!("extent_count = {n}"));
+            assert_eq!(v.at(&root), Some(&Value::Null), "{n}");
+        }
+        let max = i64::MAX;
+        let v = vg(
+            "extent_count = 3000",
+            &format!(
+                "extent_count = {max}\n}}\nsegment2 {{\nextent_count = {max}\n}}\nsegment3 {{\nextent_count = 3"
+            ),
+        );
+        assert_eq!(v.at(&root), Some(&Value::Null));
     }
 
     #[test]

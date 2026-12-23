@@ -255,6 +255,47 @@ NEW_UUIDS_FILES = (r"^etc/(fstab|crypttab|mdadm\.conf|mdadm/mdadm\.conf|default/
 ID_FIELD = re.compile(r"(^|\.)(uuid|disk_guid|disk_signature|hash_seed|luks_uuid|vg_uuid|lv_uuid|id|dm_uuid)$")
 
 
+# t2-only: luksunread
+# (No Test2 cell passes --luks-defaults, so none keys these blocks, and
+# without the flag they do nothing.)
+# --luks-defaults DEV: DEV's LUKS2 container was made with cryptsetup's
+# defaults (load --accept-luks-defaults: the dump it was made from couldn't
+# read the header's metadata).  What may differ in its content, by name; its
+# UUID, label, data offset, sector size, header and keyslot area sizes, flags,
+# requirements and its number of keyslots are compared as ever.
+LUKS_DEFAULTS = [
+    (r"^(segments\.\d+\.encryption|keyslots\.\d+\.(cipher|key_bits))$", "the cipher and key size"),
+    (r"^keyslots\.\d+\.kdf(_(hash|time|memory|cpus|iterations))?$", "the keyslots' KDF and its cost"),
+    (r"^tokens\.\d+(\.|$)", "the tokens"),
+]
+
+
+def luks_contents(d, dev, path=""):
+    """The flattened paths of the LUKS2 contents of the devices named DEV in D."""
+    out = []
+    if isinstance(d, dict):
+        c = d.get("content")
+        if d.get("name") == dev and isinstance(c, dict) and c.get("type") == "crypto_LUKS" and str(c.get("version")) == "2":
+            out.append(f"{path}.content." if path else "content.")
+        for k, x in d.items():
+            out += luks_contents(x, dev, f"{path}.{k}" if path else k)
+    elif isinstance(d, list):
+        for i, x in enumerate(d):
+            out += luks_contents(x, dev, f"{path}.{i}" if path else str(i))
+    return out
+
+
+def luks_defaults_why(k, made):
+    """Why field K may differ in a container of MADE ({content path: DEV})."""
+    for at, dev in made.items():
+        if k.startswith(at):
+            for p, what in LUKS_DEFAULTS:
+                if re.search(p, k[len(at):]):
+                    return f"--luks-defaults {dev}: {what}, cryptsetup's defaults as load --accept-luks-defaults said"
+    return None
+
+
+# t2-only-end
 def id_map(a, b):
     """{old: new} from the flattened source A and restored B, for --new-uuids:
     each identifier field's value at the same place.  Problems: an old value
@@ -5221,6 +5262,13 @@ def main():
         sys.argv.remove("--no-nvram")
         flags.add("--no-nvram")
 # t2-only-end
+# t2-only: luksunread
+    luks_made = []
+    while "--luks-defaults" in sys.argv[1:-3]:
+        i = sys.argv.index("--luks-defaults")
+        luks_made.append(sys.argv[i + 1])
+        del sys.argv[i:i + 2]
+# t2-only-end
     while sys.argv[1] in ("--steamos-preboot", "--steamos-source", "--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--grow", "--fit", "--fit-pct", "--fit-plan", "--reformat", "--fit-lv"):
         if sys.argv[1] in ("--expect", "--new-uuids", "--removable", "--nvram-kept", "--disk-ports", "--fit-lv"):
             flags.add(sys.argv.pop(1))
@@ -5337,6 +5385,12 @@ def main():
             if k.endswith(".md.array_state") and v in ("active", "clean", "active-idle", "write-pending"):
                 m[k] = "clean (or active)"
     real, ignored = [], {}
+# t2-only: luksunread
+    luks_at = {at: dev for dev in luks_made for at in luks_contents(src, dev)}
+    for dev in luks_made:
+        if dev not in luks_at.values():
+            sys.exit(f"judge.py: --luks-defaults {dev}: the source has no LUKS2 container on {dev}")
+# t2-only-end
     port_moves = set()
     geli = geli_records(src)
     for k in sorted(set(a) | set(b)):
@@ -5344,6 +5398,10 @@ def main():
             continue
         kk = geli_key(k, geli)
         why = next((w for p, w in IGNORED + (EXPECT_IGNORED if "--expect" in flags else []) if re.search(p, kk)), None)
+# t2-only: luksunread
+        if not why and luks_at:
+            why = luks_defaults_why(k, luks_at)
+# t2-only-end
         # GELI's provsize is its consumer's size: it may differ where the
         # partition's own size does, which is compared (or allowed) itself.
         gh = next((h for h, r in geli if k in (r + ".provsize", r + ".provsize_bytes")), None)

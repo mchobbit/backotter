@@ -29,6 +29,8 @@ net-tools (`arp`) or iproute2 (`ip neigh`).
 
 - Debian/Ubuntu:
   `sudo apt-get install -y git python3 openssh-client rsync tar coreutils util-linux jq xz-utils shellcheck avahi-daemon libnss-mdns`
+  and, for OtterGrind2's workflow tests (test_ottergrind2.py, skipped
+  without it), `sudo apt-get install -y --no-install-recommends nodejs`
 - Fedora: `sudo dnf install -y git python3 openssh-clients rsync tar coreutils util-linux jq xz ShellCheck avahi nss-mdns`
 - Arch: `sudo pacman -S --needed git python openssh rsync tar coreutils util-linux jq xz shellcheck avahi nss-mdns`
 - macOS: the system git, ssh, rsync (openrsync works), tar, bash 3.2 and
@@ -243,7 +245,9 @@ worktree, clean, at origin's tip of the branch, or at origin/main for a new
 branch; the OtterGrind1 files committed), tools, the controller state above,
 the fork clones (fetched; behind FAILs, ahead WARNs), ssh BatchMode to each
 host, the bins on each host (`~/backotter-work/bko-bin`, `holt-bin`,
-`roundROUND/bin`), no t2 batch beacon on any host, each host's sync stamp
+`roundROUND/bin`), no t2 batch beacon on any host, each host's free space on
+`/bkoscratch` against t2's own floor (under it t2 refuses every run that names
+the host: free some or leave the host out), each host's sync stamp
 against this checkout (WARN: the claim holder syncs), and the farm claim
 (free or yours). A host that is down or not on the farm yet: leave it out
 with `--hosts` here and in the workflow's `hosts` arg, with the user's OK.

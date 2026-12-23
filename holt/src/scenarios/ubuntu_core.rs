@@ -332,7 +332,7 @@ struct SnapcoreRunner {
 impl crate::sys::Runner for SnapcoreRunner {
     fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
         if prog == "cryptsetup" && args.first() == Some(&"luksHeaderBackup") {
-            let dev = std::fs::read(self.root.join(args[1].trim_start_matches('/'))).ok()?;
+            let dev = std::fs::read(crate::lukscopy::given(&self.root, args[1])).ok()?;
             std::fs::write(
                 self.root.join(args[3].trim_start_matches('/')),
                 &dev[..dev.len().min(2 * 16384 + 16_744_448)],
@@ -918,6 +918,24 @@ fn snapcore_fde_guest() {
             .any(|c| c.argv.get(1).is_some_and(|a| a == "luksFormat")),
         "the generic path, refused by the problem above"
     );
+}
+
+/// snapd's state.json there but not JSON: the snaps are read from their
+/// files alone, and the dump says so.
+#[test]
+fn snapcore_unreadable_state_is_warned_of() {
+    let t = snapcore_tree(false);
+    let f = "/run/mnt/data/system-data/var/lib/snapd/state.json";
+    t.file(f, "{\"data\": {\"snaps\"");
+    let v = snapcore_run(&snapcore_sys(&t, ""));
+    let w = arr(&v, &["warnings"]);
+    assert_eq!(w.len(), 1, "{w:?}");
+    let text = w[0].as_str().unwrap();
+    assert!(
+        text.contains("state.json") && text.contains("at byte 17"),
+        "{text}"
+    );
+    assert_eq!(crate::snapcore::refusal(&v), None);
 }
 
 /// What the dump refuses (docs/design/ubuntu-core.md, "dump", v1): not run

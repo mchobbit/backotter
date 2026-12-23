@@ -849,7 +849,9 @@ impl Layout {
     /// docs/design/steamos.md): `SteamOS`'s only, whose backup is its eight
     /// partitions, and only a disk that holds none of those; likewise the
     /// other systems whose backup is their own tree (load/unbacked.rs), a
-    /// disk that holds none of `backup_sources`.
+    /// disk that holds none of `backup_sources`; any other's, a disk whose
+    /// table load can't make and the system doesn't need
+    /// (load/unmakeable.rs).
     pub fn leave_out_disks(&self, names: &[String]) -> LeftOut {
         let mut v = self.v.clone();
         let mut notes = Vec::new();
@@ -865,6 +867,7 @@ impl Layout {
                 problems.push(format!("--leave-out-disk {n}: the layout has no disk {n}"));
                 continue;
             };
+            let mut then = String::from("; its files aren't in the backup, and lines of the restored fstab that mount it stay");
             let os = match (st, own) {
                 (Some(st), _) => {
                     let holds = super::steamos::roles_on(st, d);
@@ -896,10 +899,20 @@ impl Layout {
                     }
                     os
                 }
-                (None, None) => {
-                    problems.push(format!("--leave-out-disk {n}: only SteamOS's backup, which is its eight partitions, and the others that are the system's own tree (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core) leave a disk out; dump this system again with --only-disk naming the disks to restore"));
-                    continue;
-                }
+                (None, None) => match super::unmakeable::leave_out(self, n) {
+                    Some(Ok(said)) => {
+                        then = said;
+                        "this system"
+                    }
+                    Some(Err(need)) => {
+                        problems.push(format!("--leave-out-disk {n}: {need}"));
+                        continue;
+                    }
+                    None => {
+                        problems.push(format!("--leave-out-disk {n}: only SteamOS's backup, which is its eight partitions, and the others that are the system's own tree (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core) leave a disk out, and any other's a disk whose partition table load can't make; dump this system again with --only-disk naming the disks to restore"));
+                        continue;
+                    }
+                },
             };
             if std::iter::once(&d.content)
                 .chain(d.parts.iter().map(|p| &p.content))
@@ -909,7 +922,7 @@ impl Layout {
                 continue;
             }
             notes.push(format!(
-                "--leave-out-disk: source disk {} gets no target and isn't made; its files aren't in the backup, and lines of the restored fstab that mount it stay",
+                "--leave-out-disk: source disk {} gets no target and isn't made{then}",
                 d.describe()
             ));
             left.push(d.clone());

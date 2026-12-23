@@ -8,7 +8,7 @@
 //!   og2-replay seeds TARGET DIR        TARGET's seeds into DIR
 //!   og2-replay sig [LOG]               a crash's or finding's SIG, as JSON (LOG or stdin)
 //!   og2-replay inventory [--draft]     inventory.tsv's check (--draft: rows to add)
-//!   og2-replay mutate FILE SEED        layout's mutator once, to stdout
+//!   og2-replay mutate TARGET FILE SEED TARGET's mutator once, to stdout
 //!   og2-replay prop cases NAME SEED COUNT [DIR]
 //!                                      S2's host-check cases (bytes, quote,
 //!                                      time, tables: images into DIR), JSONL
@@ -22,7 +22,7 @@
 //! is the process's own (101), as under libFuzzer it is a crash.
 
 use og2_targets::{inventory, known, registry, seeds, sig};
-use std::io::Read as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -38,7 +38,7 @@ usage: og2-replay list
        og2-replay seeds TARGET DIR
        og2-replay sig [LOG]
        og2-replay inventory [--draft]
-       og2-replay mutate FILE SEED
+       og2-replay mutate TARGET FILE SEED
        og2-replay prop cases NAME SEED COUNT [DIR]
        og2-replay prop probe FILE
        og2-replay prop search TARGET SEED COUNT [LEN]
@@ -50,7 +50,7 @@ fn main() -> ExitCode {
     match a.as_slice() {
         ["list"] => {
             for t in registry::all() {
-                println!("{}\t{}\t{}\t{}\t{}", t.name, t.krate, t.max_len.map_or("-".into(), |m| m.to_string()), t.overlay, t.mutator);
+                println!("{}\t{}\t{}\t{}\t{}", t.name, t.krate, t.max_len.map_or("-".into(), |m| m.to_string()), t.overlay, t.mutator.is_some());
             }
             ExitCode::SUCCESS
         }
@@ -155,12 +155,12 @@ fn main() -> ExitCode {
                 ExitCode::from(1)
             }
         }
-        ["mutate", file, seed] => {
+        ["mutate", target, file, seed] => {
             let (Ok(b), Ok(s)) = (std::fs::read(file), seed.parse::<u32>()) else { return usage() };
-            match og2_targets::jsonmut::mutate(&b, 1 << 20, s) {
+            match og2_targets::mutate(target, &b, 1 << 20, s) {
                 Some(m) => {
-                    print!("{}", String::from_utf8_lossy(&m));
-                    ExitCode::SUCCESS
+                    let ok = std::io::stdout().write_all(&m).is_ok();
+                    if ok { ExitCode::SUCCESS } else { ExitCode::from(1) }
                 }
                 None => ExitCode::from(1),
             }

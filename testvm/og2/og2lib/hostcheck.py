@@ -35,9 +35,11 @@ from . import Og2Error, og2_root, parse_utc, ram_root, read_json, sha256_hex, sh
 from . import budgets as B
 from . import jobs as J
 from . import lanes as L
+from . import local as LC
+from . import remote as R
 
 NIGHTLY = "nightly-2026-10-31"            # §2.16, §7.2 (fuzz.NIGHTLY)
-STABLE = "1.94.1"                         # §7.2 (mutants.STABLE)
+STABLE = LC.STABLE                        # §7.2
 GO_VERSION = "go1.26.10"                  # §2.18
 GO_BIN = f"$HOME/sdk/{GO_VERSION}/bin/go"
 GOMODCACHE = "/bkoscratch/og2/cache/gomod"    # og2-plant/build.sh's default
@@ -66,8 +68,8 @@ CLASS_NEEDS = {
     "rescuer": ("ports", "bko-ram"),
     "guest": ("gomod", "ports", "bko-ram"),
     "layout": (),
-    "replay": (),
-    "minimize": (),
+    "replay": ("nightly", "cargo-fuzz", "fuzz-vendor"),        # og2-fuzz rerun, tmin
+    "minimize": ("nightly", "cargo-fuzz", "fuzz-vendor"),
     "build": (),
 }
 
@@ -420,8 +422,9 @@ def fault_guest(host, remote, holt=None, tree=REMOTE_TREE, guest=None, wait_s=72
     stamp = utc_stamp()
     cmd, log, res, ex = start_line(stamp, holt, tree, guest)
     rc, out, err = remote.start(host, cmd, log)
-    if rc or "started" not in out:
-        raise HarnessError(f"{host}: the start failed: {(err or out).strip()[-200:]}")
+    if (rc or "started" not in out) and not (R.unsure(rc) and R.landed(remote, host, log)):
+        maybe = f"; it may run there all the same: look at {log} before another start" if R.unsure(rc) else ""
+        raise HarnessError(f"{host}: the start failed: {(err or out).strip()[-200:]}{maybe}")
     say(f"host-check: fault guest started on {host} (log {log}); polling every {poll_s:g} s, up to {wait_s:g} s")
     end = clock() + wait_s
     while True:

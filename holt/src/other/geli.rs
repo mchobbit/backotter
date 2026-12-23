@@ -2836,6 +2836,25 @@ mod tests {
         assert!(why.starts_with("/dev/vtbd1p3.eli is authenticated (HMAC/SHA256): every sector's checksum is written once, all 14 GiB of it (about 2 min"), "{why}");
     }
 
+    /// og2 2c5b84305ce2573f: a layout partition whose sectors in bytes don't
+    /// fit in 64 bits overflowed in `providers`: a panic with overflow
+    /// checks, and in a release build a wrapped size in the plan's text.
+    #[test]
+    #[ignore = "og2 2c5b84305ce2573f: a partition size past u64 wraps (changes release output: the user's)"]
+    fn og2_2c5b84305ce2573f_a_provider_size_past_u64() {
+        use crate::load::Stage;
+        let mut v = zfs_on_geli(|r| {
+            put(r, "flags_raw", Value::from("0x52"));
+            put(r, "aalgo_id", Value::from(18u64));
+            put(r, "sectorsize", Value::from(512u64));
+        });
+        let p3 = at_mut(&mut v, &["storage", "disks", "0", "partitions", "2"]);
+        put(p3, "sectors", Value::from(1u64 << 55));
+        let b = plan(v, &["--key-file", "vtbd0p3=/k"]);
+        let why = b.stage(Stage::Assemble)[2].why.clone().unwrap();
+        assert!(why.contains("all 16 EiB of it"), "{why}; problems: {:?}", b.problems);
+    }
+
     #[test]
     fn what_this_rescue_geli_cannot_make_is_refused() {
         let cases: Vec<(Box<dyn Fn(&mut Value)>, &str)> = vec![

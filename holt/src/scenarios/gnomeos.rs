@@ -203,7 +203,7 @@ struct GnomeRunner {
 impl crate::sys::Runner for GnomeRunner {
     fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
         if prog == "cryptsetup" && args.first() == Some(&"luksHeaderBackup") {
-            let dev = std::fs::read(self.root.join(args[1].trim_start_matches('/'))).ok()?;
+            let dev = std::fs::read(crate::lukscopy::given(&self.root, args[1])).ok()?;
             std::fs::write(
                 self.root.join(args[3].trim_start_matches('/')),
                 &dev[..dev.len().min(16 << 20)],

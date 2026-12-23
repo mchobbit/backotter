@@ -606,8 +606,11 @@ impl Parser<'_> {
             .s
             .get(self.i..self.i + 4)
             .ok_or_else(|| self.err("short \\u escape"))?;
-        let h = std::str::from_utf8(h).map_err(|_| self.err("bad \\u escape"))?;
-        let n = u32::from_str_radix(h, 16).map_err(|_| self.err("bad \\u escape"))?;
+        // Digits only: from_str_radix would take "+12f".
+        let n = h
+            .iter()
+            .try_fold(0, |n, &c| Some(n << 4 | char::from(c).to_digit(16)?))
+            .ok_or_else(|| self.err("bad \\u escape"))?;
         self.i += 4;
         Ok(n)
     }
@@ -713,9 +716,12 @@ impl Parser<'_> {
                 return Ok(Value::Int(n));
             }
         }
-        text.parse::<f64>()
-            .map(Value::Float)
-            .map_err(|_| self.err("bad number"))
+        match text.parse::<f64>() {
+            Ok(f) if f.is_finite() => Ok(Value::Float(f)),
+            // Past f64 `parse` gives an infinity, which no JSON text is.
+            Ok(_) => Err(self.err("number out of range")),
+            Err(_) => Err(self.err("bad number")),
+        }
     }
 }
 
@@ -932,6 +938,30 @@ mod tests {
     }
 
     #[test]
+    fn parse_refuses_a_number_past_f64() {
+        // OtterGrind2 346ac003824e5f46: these were read as an infinity, which
+        // prints as null.  An integer past u64 goes the same way.
+        let long = "9".repeat(400);
+        for bad in ["2E367", "-2E367", "1e309", "[1, 2e999]", &long] {
+            let e = parse(bad).unwrap_err();
+            assert_eq!(e.message, "number out of range", "{bad}");
+        }
+        // The largest there are, and what rounds to zero, still read and
+        // print back as they are.
+        for ok in [
+            "1.7976931348623157e308",
+            "-1.7976931348623157e308",
+            "5e-324",
+            "1e-400",
+            "-0.0",
+        ] {
+            let v = parse(ok).unwrap();
+            assert_eq!(parse(&v.compact()).unwrap(), v, "{ok}");
+            assert_eq!(parse(&v.pretty()).unwrap(), v, "{ok}");
+        }
+    }
+
+    #[test]
     fn parse_unicode_escapes() {
         assert_eq!(
             parse(r#""\u00e9\ud83d\ude00\/""#).unwrap(),
@@ -942,6 +972,22 @@ mod tests {
         assert!(parse(r#""\ud83d\u0041""#).is_err());
         assert!(parse(r#""\u12""#).is_err());
         assert!(parse(r#""\uzzzz""#).is_err());
+    }
+
+    #[test]
+    fn parse_wants_four_hex_digits_after_u() {
+        // from_str_radix takes a '+': "\\u+12f" was read as U+012F.
+        for bad in [
+            r#""\u+12f""#,
+            r#""\u-12f""#,
+            r#""\u 12f""#,
+            r#""\u12g0""#,
+            r#""\ud83d\u+c00""#,
+            "\"\\u12é\"",
+        ] {
+            assert_eq!(parse(bad).unwrap_err().message, "bad \\u escape", "{bad}");
+        }
+        assert_eq!(parse(r#""\u012f\u012F""#).unwrap(), Value::from("įį"));
     }
 
     #[test]

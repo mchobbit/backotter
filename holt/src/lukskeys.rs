@@ -10,8 +10,9 @@
 //!
 //! dump can't tell that from the files: whether a file is a key of the
 //! container is only known by trying it.  So the dump tries each
-//! candidate, read-only, with `cryptsetup open --test-passphrase` (no
-//! mapping is made, nothing is written), and records in the LUKS
+//! candidate with `cryptsetup open --test-passphrase` (no mapping is made)
+//! on a private copy of the header (`crate::lukscopy`: on the source itself
+//! cryptsetup would repair a damaged header copy), and records in the LUKS
 //! device's content which file opened which key slot
 //! (`content.key_files`: `key_file`, `slot`, and for LUKS1 that slot's
 //! PBKDF2 `iterations`, read from the header).  load adds the restored
@@ -198,6 +199,7 @@ pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Val
             .get("path")
             .and_then(Value::as_str)
             .map_or_else(|| format!("/dev/{name}"), str::to_string);
+        let header = crate::lukscopy::Header::new(sys, &node);
         let mut found = Vec::new();
         for k in &candidates {
             let key = format!("--key-file={k}");
@@ -207,18 +209,28 @@ pub(crate) fn record(sys: &Sys, sections: &mut [&mut Vec<Value>], crypttab: &Val
             if version != "1" && !held.is_empty() {
                 args.push("--disable-external-tokens");
             }
-            args.push(node.as_str());
             // Exit 2 is cryptsetup's "No key available with this
             // passphrase": not a key of it.  Any other failure (no memory
             // for an argon2 slot, a cryptsetup without
             // --disable-external-tokens, the time limit) leaves it
             // unknown, and the restore then gives it no slot: said.
-            let out = match sys.run_code("cryptsetup", &args) {
+            let test = |on: &str| {
+                let args: Vec<&str> = args.iter().copied().chain([on]).collect();
+                sys.run_code("cryptsetup", &args)
+            };
+            let tested = match header.run(test, |r| matches!(r, Some((_, c)) if !matches!(c, 0 | 2))) {
+                Ok(r) => r,
+                Err(why) => {
+                    sys.warn(format!("{node}: the key file {k} wasn't tested, so whether it is a key of the container isn't known, and a restore gives it no key slot: {why}"));
+                    continue;
+                }
+            };
+            let out = match tested {
                 Some((out, 0)) => out,
                 Some((_, 2)) => continue,
                 r => {
                     sys.warn(format!(
-                        "{node}: cryptsetup's read-only test of the key file {k} {}: whether it is a key of the container isn't known, and a restore gives it no key slot",
+                        "{node}: cryptsetup's test of the key file {k} {}: whether it is a key of the container isn't known, and a restore gives it no key slot",
                         r.map_or_else(|| "didn't finish".to_string(), |(_, c)| format!("failed (exit {c})"))
                     ));
                     continue;
@@ -296,17 +308,31 @@ mod tests {
         )
     }
 
+    /// A tree with the containers' device files.
+    fn tree(name: &str) -> Tree {
+        let t = Tree::new(name);
+        for d in ["vda2", "vda3"] {
+            t.file(&format!("/dev/{d}"), crate::lukscopy::sample_device());
+        }
+        t
+    }
+
+    /// What the test is run on for /dev/D: the private copy of its header.
+    fn on(d: &str) -> String {
+        crate::lukscopy::fake_node(&format!("/dev/{d}")).to_string()
+    }
+
     const TEST: &str = "cryptsetup open --test-passphrase --verbose --key-file=/crypto_keyfile.bin";
 
     /// The Linux Lite shape: crypttab `none` on both, the key file in slot
     /// 1 of each; recorded on each, with the slot.
     #[test]
     fn records_the_slot_a_key_file_opens() {
-        let t = Tree::new("lukskeys-record");
+        let t = tree("lukskeys-record");
         t.file("/crypto_keyfile.bin", vec![7u8; 2048]);
         let r = FakeRunner::default()
-            .with(&format!("{TEST} /dev/vda2"), "Key slot 1 unlocked.\nCommand successful.\n")
-            .with(&format!("{TEST} /dev/vda3"), "Key slot 1 unlocked.\nCommand successful.\n");
+            .with(&format!("{TEST} {}", on("vda2")), "Key slot 1 unlocked.\nCommand successful.\n")
+            .with(&format!("{TEST} {}", on("vda3")), "Key slot 1 unlocked.\nCommand successful.\n");
         let calls = r.calls.clone();
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut disks = vec![disk(vec![luks("vda2", "2", "[]"), luks("vda3", "2", "[]")])];
@@ -324,7 +350,7 @@ mod tests {
     /// fails; no key file; a link; not root; --sysroot; a token's slot.
     #[test]
     fn records_nothing_it_did_not_see() {
-        let t = Tree::new("lukskeys-none");
+        let t = tree("lukskeys-none");
         t.file("/crypto_keyfile.bin", vec![7u8; 2048]);
         let opens = "Key slot 0 unlocked.\n";
         let run = |sys: &Sys, d: &mut Vec<Value>, crypttab: &Value| {
@@ -332,7 +358,7 @@ mod tests {
             d[0].at(&["partitions", "0", "content", "key_files"]).map(Value::compact)
         };
         // crypttab names the key file for it: load's crypttab path; not tried.
-        let r = FakeRunner::default().with(&format!("{TEST} /dev/vda2"), opens);
+        let r = FakeRunner::default().with(&format!("{TEST} {}", on("vda2")), opens);
         let calls = r.calls.clone();
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut d = vec![disk(vec![luks("vda2", "1", "[]")])];
@@ -340,25 +366,25 @@ mod tests {
         assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
         // The key file doesn't open it (cryptsetup exits 2): nothing, and
         // no warning.
-        let sys = Sys::new(t.root(), Box::new(FakeRunner::default().exits(&format!("{TEST} /dev/vda2"), 2)), true);
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default().exits(&format!("{TEST} {}", on("vda2")), 2)), true);
         let mut d = vec![disk(vec![luks("vda2", "1", "[]")])];
         assert_eq!(run(&sys, &mut d, &Value::Null), None);
         assert!(sys.warnings().is_empty(), "{:?}", sys.warnings());
         // The test fails otherwise (exit 1: no memory for argon2, an old
         // cryptsetup) or doesn't finish: nothing recorded, and a warning.
-        for r in [FakeRunner::default().exits(&format!("{TEST} /dev/vda2"), 1), FakeRunner::default()] {
+        for r in [FakeRunner::default().exits(&format!("{TEST} {}", on("vda2")), 1), FakeRunner::default()] {
             let sys = Sys::new(t.root(), Box::new(r), true);
             let mut d = vec![disk(vec![luks("vda2", "1", "[]")])];
             assert_eq!(run(&sys, &mut d, &Value::Null), None);
             assert!(
-                sys.warnings().iter().any(|w| w.starts_with("/dev/vda2: cryptsetup's read-only test of the key file /crypto_keyfile.bin ")),
+                sys.warnings().iter().any(|w| w.starts_with("/dev/vda2: cryptsetup's test of the key file /crypto_keyfile.bin ")),
                 "{:?}",
                 sys.warnings()
             );
         }
         // LUKS2 whose tokens the dump hasn't: not tried (a token could
         // open it by itself).
-        let r = FakeRunner::default().with(&format!("{TEST} /dev/vda2"), opens);
+        let r = FakeRunner::default().with(&format!("{TEST} {}", on("vda2")), opens);
         let calls = r.calls.clone();
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut d = vec![disk(vec![luks("vda2", "2", "null")])];
@@ -366,7 +392,7 @@ mod tests {
         assert!(calls.borrow().is_empty(), "{:?}", calls.borrow());
         // Not root, or --sysroot: nothing runs.
         for sys in [
-            Sys::new(t.root(), Box::new(FakeRunner::default().with(&format!("{TEST} /dev/vda2"), opens)), false),
+            Sys::new(t.root(), Box::new(FakeRunner::default().with(&format!("{TEST} {}", on("vda2")), opens)), false),
             Sys::sysroot(t.root(), true),
         ] {
             let mut d = vec![disk(vec![luks("vda2", "1", "[]")])];
@@ -374,13 +400,13 @@ mod tests {
         }
         // A token's slot (systemd-tpm2 opened it, not the file): left out;
         // external tokens are kept out of the test.
-        let r = FakeRunner::default().with(&format!("{TEST} --disable-external-tokens /dev/vda2"), opens);
+        let r = FakeRunner::default().with(&format!("{TEST} --disable-external-tokens {}", on("vda2")), opens);
         let sys = Sys::new(t.root(), Box::new(r), true);
         let mut d = vec![disk(vec![luks("vda2", "2", r#"[{"id":"0","type":"systemd-tpm2","keyslots":["0"]}]"#)])];
         assert_eq!(run(&sys, &mut d, &Value::Null), None);
         // No key file, or a link in its place: nothing tried.
         for (n, setup) in [("lukskeys-nofile", 0), ("lukskeys-link", 1), ("lukskeys-dirlink", 2), ("lukskeys-empty", 3)] {
-            let t = Tree::new(n);
+            let t = tree(n);
             match setup {
                 1 => {
                     t.file("/etc/k.bin", vec![7u8; 16]);
@@ -396,8 +422,8 @@ mod tests {
                 _ => {}
             }
             let r = FakeRunner::default()
-                .with(&format!("{TEST} /dev/vda2"), opens)
-                .with("cryptsetup open --test-passphrase --verbose --key-file=/keys/k.bin /dev/vda2", opens);
+                .with(&format!("{TEST} {}", on("vda2")), opens)
+                .with(&format!("cryptsetup open --test-passphrase --verbose --key-file=/keys/k.bin {}", on("vda2")), opens);
             let calls = r.calls.clone();
             let sys = Sys::new(t.root(), Box::new(r), true);
             let mut d = vec![disk(vec![luks("vda2", "1", "[]")])];
@@ -407,14 +433,41 @@ mod tests {
         }
     }
 
+    /// Tried on a private copy of the header, which cryptsetup may write to,
+    /// never on the source (crate::lukscopy).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_key_is_tried_on_a_copy() {
+        struct Opens;
+        impl crate::sys::Runner for Opens {
+            fn run(&self, _: &str, args: &[&str]) -> Option<String> {
+                let on = args.last()?;
+                assert!(on.starts_with("/proc/"), "{args:?}");
+                std::fs::write(on, b"repaired").ok()?;
+                Some("Key slot 1 unlocked.\n".into())
+            }
+        }
+        let t = Tree::new("lukskeys-copy");
+        t.file("/crypto_keyfile.bin", vec![7u8; 2048]);
+        t.file("/dev/vda2", vec![3u8; 70_000]);
+        let sys = Sys::new(t.root(), Box::new(Opens), true);
+        let mut d = vec![disk(vec![luks("vda2", "2", "[]")])];
+        record(&sys, &mut [&mut d], &Value::Null, None);
+        assert_eq!(
+            d[0].at(&["partitions", "0", "content", "key_files"]).map(Value::compact).as_deref(),
+            Some(r#"[{"key_file":"/crypto_keyfile.bin","slot":1}]"#)
+        );
+        assert!(std::fs::read(t.p("/dev/vda2")).unwrap() == vec![3u8; 70_000]);
+    }
+
     /// Another container's crypttab key file is a candidate too; with no
     /// "Key slot" line the slot is null.
     #[test]
     fn other_crypttab_key_file_and_unknown_slot() {
-        let t = Tree::new("lukskeys-other");
+        let t = tree("lukskeys-other");
         t.file("/etc/keys/home.key", vec![1u8; 64]);
         let r = FakeRunner::default().with(
-            "cryptsetup open --test-passphrase --verbose --key-file=/etc/keys/home.key /dev/vda2",
+            &format!("cryptsetup open --test-passphrase --verbose --key-file=/etc/keys/home.key {}", on("vda2")),
             "Command successful.\n",
         );
         let sys = Sys::new(t.root(), Box::new(r), true);
@@ -427,7 +480,7 @@ mod tests {
         // The same file written otherwise (`//`, `/./`): not tried, since
         // the boot stage's check compares the path as text.
         for k in ["//etc/keys/home.key", "/etc/./keys/home.key"] {
-            let r = FakeRunner::default().with(&format!("cryptsetup open --test-passphrase --verbose --key-file={k} /dev/vda2"), "Key slot 1 unlocked.\n");
+            let r = FakeRunner::default().with(&format!("cryptsetup open --test-passphrase --verbose --key-file={k} {}", on("vda2")), "Key slot 1 unlocked.\n");
             let calls = r.calls.clone();
             let sys = Sys::new(t.root(), Box::new(r), true);
             let mut d = vec![disk(vec![luks("vda2", "2", "[]")])];

@@ -464,9 +464,10 @@ fails until the bug is fixed.  The step `pinned` runs these alone, and the need 
 one passes (the bug is fixed: its `#[ignore]` and its ledger row go; or the test is too lax), when
 one has no result, when its ID has no open row with that test in docs/audit-ledger.md
 (COMMIT_SCOPE's, like the protocol; OtterGrind2's keys have an input under holt/tests/fixtures/og2
-instead), and when an ignored test gives none of the known reasons.  With uncommitted files in
-holt/ an ID without a row is no failure, but the row doesn't count.  `tests/test_gate_holt_pins.py`
-compares the ledger with the `#[ignore]`s both ways.
+instead), when an open row's test isn't ignored for it or is gone, and when an ignored test gives
+none of the known reasons.  With uncommitted files in holt/ an ID without a row, or a row without
+its test, is no failure, but the layer's row doesn't count.  `tests/test_gate_holt_pins.py`
+compares the ledger with the `#[ignore]`s of the checkout.
 
 gate:holt-root.  The tests ignored as `root only: ...` build md, LUKS, LVM, btrfs, overlayfs and ZFS on
 loop devices of the running system.  `gate/holt-root.sh` builds them as m, finds them by that

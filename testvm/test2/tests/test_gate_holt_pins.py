@@ -1,8 +1,9 @@
 """gate:holt's need "pinned": each of holt's ignored tests that pins an open bug is run and must fail,
 for a bug that docs/audit-ledger.md has open with that test, so that an ignored test can't hide a
-new failure, nor a pin outlive its bug (gate/holt-test.sh, t2lib/gate_judge_holt.py).  And that
-ledger against the ignored tests of this checkout, both ways: the layer sees a pin without a row,
-not a row without its test.  The helpers and fixtures are test_gate_holt.py's.  No host needed."""
+new failure, nor a pin outlive its bug, and each open row must have its pin (gate/holt-test.sh,
+t2lib/gate_judge_holt.py).  And that ledger against the ignored tests of this checkout, both ways,
+which the layer sees in cargo test's output.  The helpers and fixtures are test_gate_holt.py's.
+No host needed."""
 
 import os
 import re
@@ -95,7 +96,8 @@ class Judge(unittest.TestCase):
         for why in ("", "flaky", "slow: a minute", "audit-records-7: two dashes", "Records-7: capitals"):
             o = self.judge(cargo=lambda t: re.sub(re.escape(was) + ".*", was[:-2] + (f", {why}" if why else ""), t))
             self.assertEqual(o.fails, ["pinned: records_7a_latin1_ext_label is ignored for no reason holt/tests/suite.rs knows: "
-                                       + (why or "none")])
+                                       + (why or "none"), f"pinned: {BUG} is open in {AUDIT_LEDGER}, and no ignored test "
+                                       "records_7a_latin1_ext_label pins it (close its row, or put the test back)"])
             self.assertEqual(o.needs["pinned"], "FAIL")
         # one whose line isn't read (its name has a space: a #[should_panic] test)
         self.fails("cargo test counts 81 ignored tests and names 80",
@@ -104,15 +106,35 @@ class Judge(unittest.TestCase):
     def test_an_id_the_ledger_hasnt_open_fails_the_layer(self):
         """An invented one, a finding fixed since, or another test's: none is why this test fails."""
         lost = "records_7a_latin1_ext_label pins %s, no open finding of " + AUDIT_LEDGER + " with that test"
+        none = f"{BUG} is open in {AUDIT_LEDGER}, and no ignored test %s pins it (close its row, or put the test back)"
         row = f"| {BUG} | `{PIN}` | minor | B1 | open |"
-        self.fails(lost % "flaky-1", cargo=lambda t: t.replace(f"test {PIN} ... ignored, {BUG}: ", f"test {PIN} ... ignored, flaky-1: "))
+        self.fails(lost % "flaky-1", none % "records_7a_latin1_ext_label", cargo=lambda t: t.replace(f"test {PIN} ... ignored, {BUG}: ", f"test {PIN} ... ignored, flaky-1: "))
         self.fails(lost % BUG, ledger=lambda t: t.replace(row, row.replace("open", "fixed on main (6e2f3f0a)")))
-        self.fails(lost % BUG, ledger=lambda t: t.replace(f"`{PIN}`", "`scenarios::records::another`"))
+        self.fails(lost % BUG, none % "another", ledger=lambda t: t.replace(f"`{PIN}`", "`scenarios::records::another`"))
         o = self.judge(ledger=lambda t: "")                      # no ledger: none of the 64 has a row (at most 20 are kept)
         self.assertEqual((o.verdict, len(o.fails)), ("FAIL", 20))
         # a row whose test has moved to another module since is still its row
         o = self.judge(ledger=lambda t: t.replace(f"`{PIN}`", "`scenarios::old::records_7a_latin1_ext_label`"))
         self.assertEqual(o.verdict, "PASS")
+
+    def test_an_open_row_whose_test_isnt_ignored_fails_the_layer(self):
+        """The bug was fixed and its row left open, or its test is gone."""
+        want = (f"{BUG} is open in {AUDIT_LEDGER}, and no ignored test records_7a_latin1_ext_label pins it "
+                "(close its row, or put the test back)")
+
+        def fixed(t):       # (its #[ignore] dropped: its test binary has one ignored test fewer)
+            head, line, rest = re.split(rf"(test {PIN} \.\.\. )ignored, .*", t)
+            return head + line + "ok" + re.sub(r"(\d+) ignored;", lambda m: f"{int(m[1]) - 1} ignored;", rest, count=1)
+
+        def not_run(t):
+            return t.replace(f"test {PIN} ... FAILED\n", "")
+        self.fails(want, cargo=fixed, pinned=not_run)
+        closed = f"| {BUG} | `{PIN}` | minor | B1 | fixed on main (6e2f3f0a) |"
+        o = self.judge(cargo=fixed, pinned=not_run, ledger=lambda t: t.replace(closed.replace("fixed on main (6e2f3f0a)", "open"), closed))
+        self.assertEqual((o.verdict, o.fails), ("PASS", []))
+        # the row's change may wait with the fix, uncommitted
+        o = self.judge(dirty=True, cargo=fixed, pinned=not_run)
+        self.assertEqual((o.verdict, o.fails, o.invalid), ("PASS", [], "holt/ has uncommitted files, and " + want))
 
     def test_an_uncommitted_pin_is_no_failure_and_no_pass_of_a_commit(self):
         """Its row, uncommitted too, isn't in the copy: docs/ is a commit's."""
@@ -121,7 +143,8 @@ class Judge(unittest.TestCase):
         o = self.judge(dirty=True, cargo=new)
         self.assertEqual((o.verdict, o.needs["pinned"], o.fails), ("PASS", "PASS", []))
         self.assertEqual(o.invalid, "holt/ has uncommitted files, and records_7a_latin1_ext_label pins newlist-1, no open finding "
-                                    f"of {AUDIT_LEDGER} with that test")
+                                    f"of {AUDIT_LEDGER} with that test; {BUG} is open in {AUDIT_LEDGER}, and no ignored test "
+                                    "records_7a_latin1_ext_label pins it (close its row, or put the test back)")
         self.assertIsNone(self.judge(dirty=True).invalid)
         o = self.judge(dirty=True, pinned=lambda t: t.replace(f"test {OG2} ... FAILED", f"test {OG2} ... ok"))
         self.assertEqual((o.verdict, o.invalid), ("FAIL", None))

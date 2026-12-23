@@ -646,10 +646,11 @@ class World:
                 "digest_texts": dt, "build_info": f"build {tag}"}
 
     def images(self, tag="i1", commit=None, only=None, pin_current=True):
-        """facts.images: every platform (ONLY: those), the bko-holt commit COMMIT (default HEAD; "": none)."""
+        """facts.images: every platform (ONLY: those), the bko-holt commit COMMIT (default HEAD; "": none).
+        i1's bko-rescue is the one facts() has in rescue-bin."""
         out = {}
         for p_ in (only or PLATS):
-            names = ["rustic-bko", "bko-holt"] + ([] if p_ == "haiku" else ["restic-bko"])
+            names = ["rustic-bko", "bko-holt", "bko-rescue"] + ([] if p_ == "haiku" else ["restic-bko"])
             c = self.head() if commit is None else (commit or None)
             out[p_] = {"bins": {n: H(f"{tag} {p_} {n}") for n in names},
                        "release": {"name": f"{p_}.img", "sha256": H(f"release {tag} {p_}")},
@@ -674,7 +675,7 @@ class World:
               round_commits=None, sets_extra=None, uefi_rescuer=("chopin", "cinqcent"), hosts=HOSTS, images=None,
               fps=None, qemu=None, rescue="i1"):
         """FPS: {guest: fp(...)}: its fingerprint record, generation filled in.  QEMU: {host: version}.
-        RESCUE: the tag of the bko-rescue in the hosts' rescue-bin."""
+        RESCUE: the tag of images() whose bko-rescue the hosts' rescue-bin has."""
         out = {}
         rc = round_commits or self.round_commits["rel4"]
         for h in hosts:

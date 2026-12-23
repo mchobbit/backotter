@@ -1,6 +1,6 @@
 # bko-rescue: the terminal layer and its widgets
 
-Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image, and again from the committed harness after the second review (`rt16a`, 7f8f0462); illumos (omnios60) plain and full screen PASS the same day, the same way; Haiku (haiku6) built, plain and full screen stopped at Make filesystems (bko-holt's load needs a restart there that neither it nor bko-rescue made); fixed 2026-12-20, plain and full screen PASS (`rt17f`, its logs since deleted; again after the review of 602cbef6, `rt18a`, and of e83e39e6, `rt19a`; with the boot told by its identity, not the clock, `rt20a`, and after that change's review, `rt21a`) (see "Haiku: the restart after partitioning" and "Haiku: the boot's identity"): bko-holt stops after partition on Haiku (exit 6), bko-rescue shows Restart to go on, and Go on resumes after the restart; the disk holding the backup is refused there too).  The `plymouth` branch's PL7 (2026-12-20; docs/design/plymouth.md) added to the Linux launcher the failed-units line in the first notes and on the status screen and the doubled 32x16 font with its step-down rule (see "What RT13 built").  HoltTest2's `GUEST+rescue` cells, 2026-12-23 (see "The +rescue cells").  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
+Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image, and again from the committed harness after the second review (`rt16a`, 7f8f0462); illumos (omnios60) plain and full screen PASS the same day, the same way; Haiku (haiku6) built, plain and full screen stopped at Make filesystems (bko-holt's load needs a restart there that neither it nor bko-rescue made); fixed 2026-12-20, plain and full screen PASS (`rt17f`, its logs since deleted; again after the review of 602cbef6, `rt18a`, and of e83e39e6, `rt19a`; with the boot told by its identity, not the clock, `rt20a`, and after that change's review, `rt21a`) (see "Haiku: the restart after partitioning" and "Haiku: the boot's identity"): bko-holt stops after partition on Haiku (exit 6), bko-rescue shows Restart to go on, and Go on resumes after the restart; the disk holding the backup is refused there too).  The `plymouth` branch's PL7 (2026-12-20; docs/design/plymouth.md) added to the Linux launcher the failed-units line in the first notes and on the status screen and the doubled 32x16 font with its step-down rule (see "What RT13 built").  HoltTest2's `GUEST+rescue` cells, and ImgTest2 asking a PASS of them for an image's bko-rescue, 2026-12-23 (see "The +rescue cells").  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
 
 An implementation plan for the stick's terminal UI that `ui.md` describes and
 the user decided on 2026-11-19: one Whiptail-style 80x24 program,
@@ -969,8 +969,8 @@ the console is still the old menu, and RT13's launchers stay unbuilt.
 - **Left lenient, on purpose.** `img-xcopy.sh` still only WARNS when it
   can't bring DEST's rescue-bin in line (the image carries its own;
   DEST's set only feeds a later build there), and ImgTest2's pin is still
-  never stale for bko-rescue (no cell runs it from the pin: "The +rescue
-  cells").  GateTest2's
+  never stale for bko-rescue (no cell runs it from the pin; an image's own
+  needs a PASS at its sha256 since 2026-12-23: "The +rescue cells").  GateTest2's
   `gate:bin` layers still SKIP a host without a rescue-bin (they check a
   host's sets, not an image); making that a FAIL is the user's call, and
   `gate_judge.py` and `bincheck.sh`, which still say "optional until
@@ -1055,7 +1055,7 @@ first, so the shipped bko-rescue has every bko-holt it needs
     testvm/promote-bins.sh --from "$N" --sets holt-bin,rescue-bin all
 
     # 6. (since 2026-12-23, "The +rescue cells") each platform restored by the new bko-rescue, before the
-    #    round: due from the refresh, ~62 guest-minutes
+    #    round: due from the refresh, ~62 guest-minutes; ImgTest2 refuses the new images without these PASSes
     testvm/test2/t2 HoltTest2 debian13+rescue freebsd15+rescue netbsd11+rescue openbsd8+rescue \
         dragonfly6+rescue omnios60+rescue haiku6+rescue
 
@@ -3091,7 +3091,9 @@ covered by its unit tests), rw1a-qemu.py, RescueGrind's L1.
   `s: shell` and `L: lines`).
 - `gate_judge.py` and `bincheck.sh` still say "optional until RT13"; their
   rewording re-keys every gate layer, so it waits for the user's call (as
-  does making their SKIP of a host without a rescue-bin a FAIL).
+  does making their SKIP of a host without a rescue-bin a FAIL).  They check
+  a host's sets; an image's own bko-rescue is ImgTest2's to hold ("The
+  +rescue cells").
 
 ## What RT14 built
 
@@ -3671,8 +3673,10 @@ are refused by ht1.sh until then.
 
 ## The +rescue cells
 
-Built 2026-12-23 (script audit, issue 2): RT14's runs wrote no ledger row, so
-nothing said which bko-rescue had restored a machine.
+Built 2026-12-23 (script audit, issue 2).  ImgTest2 wants a PASS at its own
+sha256 for every binary of an image, and its plan left bko-rescue out "until
+RT13".  RT13 and RT14 landed on 2026-12-19 and wrote no row, so an image
+passed with a console program that nothing had tested at that digest.
 
 **The cells.**  HoltTest2 has RT14's run as seven cells, `GUEST+rescue`, one
 BIOS guest per platform (classes.json `holt.variants`): debian13, freebsd15,
@@ -3722,6 +3726,28 @@ plain-mode PASS by hand took 2.4 guest-minutes on debian13, 6.3 on freebsd15,
 a run that has them all.  HoltTest2All runs them; SweepTest2 doesn't
 (`holt.rescue.in_sweep`: CLAUDE.md says not to widen it, and it has no
 ImgTest2 child).
+
+**What ImgTest2 asks** (plan.py's `judge_rescue`; the row's
+`refuse:bko-rescue`).  An image's bko-rescue needs a PASS of its platform's
++rescue cell at its sha256, like the other three binaries: without one the
+image isn't run and the plan names the command.  A newest run at that sha256
+that failed refuses it, and so does the newest one with the image's own
+bko-holt.  Two gaps let an image by, and are never silent: the plan's note,
+the image's row (`refuse:bko-rescue` SKIP for the first) and the report say
+
+- `bko-rescue untested at its digest`: no run at all, on an image built
+  before 2026-12-24 (its file name's day; `holt.rescue.images_from`), or of a
+  platform with no +rescue cell;
+- `bko-rescue not tested with its image's own bko-holt`: a PASS, but with
+  another bko-holt.  The cell takes the checkout's, so an image older than
+  the last bko-holt change says this until a run by hand on its own two.
+
+So the published images of 2026-12-17 still run, and say it.  They carry the
+bko-rescue that rescue-bin still has, so the cells' first PASSes speak for
+them too, with the second gap.  Their bko-holt is older than the fixes RT14's
+runs led to (the disk chooser on the BSDs and illumos, Haiku's restart), so a
+run by hand on their own two is expected to fail there, and that row would
+refuse them.
 
 **For a new image,** then: HoltTest2, `img-refresh-holt.sh` and
 `img-refresh-rescue.sh`, the +rescue cells (step 6 of "The first image round

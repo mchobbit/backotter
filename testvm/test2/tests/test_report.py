@@ -235,6 +235,15 @@ class Report(unittest.TestCase):
         self.assertIn("sweep: SweepTest2 never ran, due now", text)
         self.assertNotRegex(text, r"serial")
 
+    def test_a_bko_rescue_no_run_tested_is_a_note(self):
+        """The plan's note of an image whose bko-rescue has no PASS at its digest is the report's too."""
+        gap = "bko-rescue untested at its digest: img:linux's 3f6a01d2c4b5 (no holt:debian13+rescue PASS at it)"
+        p = plan.Plan(argparse.Namespace(text="ImgTest2", word="ImgTest2", sweep=False, update=False), "img")
+        p.notes = [gap, "the plan's own"]
+        text = report.render_report(dict(self.RR, word="ImgTest2", family="img"), p, [], {"budget": {"run_gb": 2}}, now=1794182400)
+        self.assertIn(f"\nnote: {gap}\n", text)
+        self.assertNotIn("the plan's own", text)
+
 
 class ReserveNotes(unittest.TestCase):
     """A note for each row of the run whose RAM peak is over the --reserve DISK its job ran under."""

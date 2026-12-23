@@ -233,6 +233,13 @@ def manifest_of(files):
     return m if isinstance(m, dict) and m else None
 
 
+def rescue_gap(pc):
+    """What no +rescue run has shown of image PC's bko-rescue (plan.py's judge_rescue), as its row's note
+    and the report's line say it, or None."""
+    gap = ((getattr(pc, "binaries", None) or {}).get("bko-rescue") or {}).get("gap")
+    return f"bko-rescue {gap}" if gap else None
+
+
 def check_manifest_bins(manifest, bins):
     """(need, fails): the image's binaries, as its manifest reads them, against bko-bin.sha256's
     (BINS: {NAME: hex})."""
@@ -664,7 +671,7 @@ class Runner:
         needs["manifest:bins"] = n
         fails += f
         for name, res in sorted((getattr(pc, "binaries", None) or {}).items()):
-            needs[f"refuse:{name}"] = "PASS"
+            needs[f"refuse:{name}"] = "SKIP" if (res or {}).get("state") == "untested" else "PASS"   # (bko-rescue's: rescue_gap)
         if plat == "linux":
             rs = self.pin_of(host, plat).get("release_same") or {}
             needs["release-same"] = "PASS" if rs.get("same") is True else "FAIL"
@@ -717,6 +724,8 @@ class Runner:
             notes.append(cut(o.why))
         if plat != "linux" and "release-same" in o.needs:
             notes.append("release-same: separate builds; release build not tested")
+        if rescue_gap(pc):
+            notes.append(rescue_gap(pc))
         if console_text(o.console):
             notes.append(console_text(o.console))
         ex = dict(extra)
@@ -1160,6 +1169,8 @@ class Runner:
             line = f"{pc.cell:<13}boot {boot:<7}{self.panel_text(st)}"
             if boot == "PASS" and plat != "linux":
                 line += "    release build not tested"
+            if rescue_gap(pc):
+                line += "    " + rescue_gap(pc)
             out.append(line)
         for c, why in sorted(self.not_runnable.items()):
             out.append(f"{c:<13}not runnable: {why}")

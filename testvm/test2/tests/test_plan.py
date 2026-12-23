@@ -1174,6 +1174,15 @@ class ImgCase(WorldCase):
         return self.w.row(pc, h, inputs=inp, verdict=verdict, kind=kind, rule=rule, via=via, age_h=age_h, plan_=p,
                           committed=committed, dirty=dirty, klass=None)
 
+    def rescue_row(self, plat, im, holt=None, **kw):
+        """A row of PLAT's +rescue cell: it drove image IM's bko-rescue, with IM's own bko-holt (HOLT: that one)."""
+        cell = next(c.cell for c in self.p_holt.cells if c.cell.endswith("+rescue")
+                    and f"{plat}/bko-rescue" in next(iter(c.res.values())).inputs["bin"])
+        r = self.bin_row(cell, f"{plat}/bko-rescue", "sha256:" + im["bins"]["bko-rescue"], **kw)
+        r["inputs"]["bin"][f"{plat}/bko-holt"] = holt or \
+            "code:" + keys.holt_code(keys.GitSource(self.w.repo, im["holt_commit"], scope=("holt",)))
+        return r
+
     def good(self, plat="netbsd", guest=None, images=None, skip=()):
         """Rows that give every binary of PLAT's image a real PASS, less SKIP."""
         im = (images or self.w.images())[plat]
@@ -1181,9 +1190,9 @@ class ImgCase(WorldCase):
         g = guest or {"netbsd": "netbsd11", "illumos": "omnios60", "haiku": "haiku6"}.get(plat, "debian12")
         code = "code:" + keys.holt_code(keys.GitSource(self.w.repo, im["holt_commit"], scope=("holt",)))
         rows = [self.bin_row(f"stic:{g}", f"{os_}/{n}", "sha256:" + h) for n, h in im["bins"].items()
-                if n != "bko-holt" and n not in skip]
+                if n not in ("bko-holt", "bko-rescue") and n not in skip]
         rows.append(self.bin_row(f"holt:{g}", f"{plat}/bko-holt", code))
-        return rows
+        return rows + ([] if "bko-rescue" in skip else [self.rescue_row(plat, im)])
 
     def plan_img(self, rows=(), text="ImgTest2 netbsd plan", **kw):
         return self.w.plan(text, rows, **kw)
@@ -1196,7 +1205,7 @@ class ImgRefusal(ImgCase):
         self.assertEqual(by(p), {("not-runnable", None): 7})
         self.assertTrue(all(c.refused for c in p.cells))
         why = "; ".join(p.cell("img:netbsd").reasons)
-        for n in ("restic-bko", "rustic-bko", "bko-holt"):
+        for n in ("restic-bko", "rustic-bko", "bko-holt", "bko-rescue"):
             self.assertIn("netbsd/" + n, why)
         self.assertIn("t2 ", why)
         self.assertEqual(run.plan_exit(p, 0), 2)
@@ -1205,16 +1214,6 @@ class ImgRefusal(ImgCase):
         p = self.plan_img(self.good())
         self.assertEqual(st(p, "img:netbsd"), ("due", "fresh:names"))
         self.assertEqual({r["state"] for r in p.cell("img:netbsd").binaries.values()}, {"real"})
-
-    def test_an_image_carrying_bko_rescue_is_not_refused_for_it(self):
-        """rescue-tui.md RT9: no family writes rows for bko-rescue until RT13, so the image's
-        own checks vouch for it, not a PASS at its digest."""
-        im = self.w.images()
-        im["netbsd"]["bins"]["bko-rescue"] = "7" * 64
-        p = self.plan_img(self.good(images=im, skip=("bko-rescue",)), facts=self.w.facts(images=im))
-        pc = p.cell("img:netbsd")
-        self.assertEqual(pc.status, "due", pc.reasons)
-        self.assertNotIn("bko-rescue", pc.binaries)
 
     def test_bare_runs_its_due_image(self):
         p = self.plan_img(self.good(), text="ImgTest2 plan")
@@ -1340,7 +1339,7 @@ class ImgRefusal(ImgCase):
 
     def test_bko_holt_by_sha256_from_a_holt_bin_row(self):
         im = self.w.images()["netbsd"]
-        rows = [r for r in self.good() if not r["cell"].startswith("holt:")]
+        rows = [r for r in self.good() if r["cell"] != "holt:netbsd11"]
         rows.append(self.bin_row("holt:netbsd11", "netbsd/bko-holt", "sha256:" + im["bins"]["bko-holt"]))
         self.assertEqual(st(self.plan_img(rows), "img:netbsd")[0], "due")
 
@@ -1434,7 +1433,7 @@ class ImgRefusal(ImgCase):
         self.w.edit("holt/src/load/exec.rs", "// runs the plan, changed\n", commit=True)
         new = self.holt_code()
         self.assertNotEqual(new, self.holt_code(old))
-        rows = [r for r in self.good(images=im) if not r["cell"].startswith("holt:")]
+        rows = [r for r in self.good(images=im) if not r["cell"].startswith("holt:") or r["cell"].endswith("+rescue")]
         refresh = f"stick/img-refresh-holt.sh {self.w.head()} {new} netbsd and stick/img-lanes.sh netbsd to rebuild the image"
         ok = self.bin_row("holt:netbsd11", "netbsd/bko-holt", "code:" + new)
         c = self.plan_img(rows + [ok], facts=self.w.facts(images=im)).cell("img:netbsd")
@@ -1481,7 +1480,7 @@ class ImgRefusal(ImgCase):
         im = self.w.images()
         im["netbsd"]["bins"] = {}
         c = self.plan_img(facts=self.w.facts(images=im)).cell("img:netbsd")
-        self.assertEqual(sorted(c.binaries), ["bko-holt", "restic-bko", "rustic-bko"])
+        self.assertEqual(sorted(c.binaries), ["bko-holt", "bko-rescue", "restic-bko", "rustic-bko"])
 
     def test_haiku_lists_no_restic(self):
         self.assertNotIn("restic-bko", self.plan_img(text="ImgTest2 haiku plan").cell("img:haiku").binaries)

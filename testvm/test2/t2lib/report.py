@@ -22,7 +22,7 @@ FAMILY_ALL = {"stic": "SticTest2All", "holt": "HoltTest2All", "gate": "GateTest2
 GB = 1e9
 STANDS = "another host's PASS stands"    # (the plan's note: a gate layer one host of a class ran for the others)
 PLAN_NOTES = ("verdict changed", "the fork heads' round", "testvm/test2/", "no round", "inputs differ", "disk differs",
-              "fingerprint rules", "not in any spec", "not in a bare", "no section ", STANDS)
+              "fingerprint rules", "not in any spec", "not in a bare", "no section ", "bko-rescue ", STANDS)
 
 
 def fmt_min(s):
@@ -452,7 +452,7 @@ def render_report(rr, plan, ledger=(), policy=None, now=None):
                                                if by else ""))
     for n in (plan.notes if plan else ()):
         if n.startswith(("due after", "no longer due", "dropped after", "verdict changed", "debian13+oneshot",
-                         "disk differs", "fingerprint rules", "not in any spec", "not in a bare", STANDS)):
+                         "disk differs", "fingerprint rules", "not in any spec", "not in a bare", "bko-rescue ", STANDS)):
             out.append("note: " + n)
     for n in rr.get("notes") or ():
         out.append("note: " + str(n))

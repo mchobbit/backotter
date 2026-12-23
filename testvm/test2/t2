@@ -637,7 +637,8 @@ def seed_rows(p, ctx, perturb=None, ages=None):
 def seed_img_rows(p, ctx):
     """Synthetic PASS rows that pass ImgTest2's refusal for the plan's images (contract 2): each
     of an image's binaries, at its digest, on its platform's cheapest cell (a stic cell for an
-    archiver, a holt cell for bko-holt).  No img: row: the image itself stays to be tested."""
+    archiver, a holt cell for bko-holt, a +rescue one for bko-rescue).  No img: row: the image
+    itself stays to be tested."""
     pl = planmod.Planner(p.word, ctx)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     run, pv, out, seen = f"seed-{stamp}", ctx.copy_preview or {}, [], set()

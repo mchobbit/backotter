@@ -9,8 +9,9 @@ image it was pinned from, plus release_same on Linux); restic-bko, rustic-bko an
 bko-holt, the binaries images/PLATFORM/bko-bin.sha256 records; bins-stale, only when
 they no longer can be had: a line for each, "NAME: " and where it was looked for, what was
 there, what the image records and what brings them in line.  bko-rescue (from rescue-bin/)
-is pinned when it can be had and never makes the pin stale: it is optional until
-docs/design/rescue-tui.md's RT13, and no test runs it from the pin.  Nothing under
+is pinned when it can be had and never makes the pin stale, though every image has one: no
+test runs it from the pin (HoltTest2's +rescue cells drive rescue-bin's, a +rescue run by
+hand the image's own, whose sha256 its manifest has from the pin).  Nothing under
 images/, bko-bin/, holt-bin/ or rescue-bin/ is written.
 
 Prints one JSON object {PLATFORM: result}:

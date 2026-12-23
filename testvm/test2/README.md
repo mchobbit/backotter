@@ -82,7 +82,8 @@ its rows count only where the binaries are equal (R14).
   its digest (`ImgTest2` names the binary and the command: every cell whose newest row at
   that digest failed, at once, and for a bko-holt of another holt code than the checkout's,
   which no HoltTest2 run here can test, the `stick/img-refresh-holt.sh` and `img-lanes.sh`
-  rebuild with the checkout's code, after its HoltTest2 run when it has no PASS; a bare run
+  rebuild with the checkout's code, after its HoltTest2 run when it has no PASS; a
+  bko-rescue's PASS is a `+rescue` cell's; a bare run
   runs its other due images first, then exits 2), freebsd15-ufs
   (the FreeBSD rescuer) as a HoltTest source,
   unknown names, a ROUND missing on a host in use, a second run of a family while
@@ -267,7 +268,7 @@ source commits didn't is never carried, but under dfly-image.
 rescuer-uefi.qcow2), `holt.canaries`, `holt.rescuer_panel`, `holt.rustic_panel`,
 `holt.plan_visible`, `holt.img_panel` (ImgTest2's panel: the `+img` guests per image, and a
 `blocked` reason where one can't pass), `holt.rescue` (the `+rescue` cells: the bko-holt files that
-make them due), `guest.canaries` (GuestTest2's, after a plumbing or
+make them due, the day from which an image needs one), `guest.canaries` (GuestTest2's, after a plumbing or
 host change), and `policy`: `judge_change`, `beside`, `budget` (warn only
 while `bind_from` is null or a later date; it binds from that date), `stop`, `sweep` (due every 7 days until
 `shadow_days` after the first complete SweepTest2, then every 14), `guest` (`run`: the 7-day `--try`, RAM sizes,
@@ -633,4 +634,9 @@ speaks for the current generation, else the generation; a new generation at the 
 fingerprint is soft-stale and runs no canary, and the first plan after a fingerprint
 appears writes `carry:fingerprint` rows.  An image is due when its binaries moved
 (`img:new`) or its panel is owed (`img:panel-owed`); a harness change alone is soft-stale.
+Its bko-rescue is held to a PASS at its sha256 as the others are, since 2026-12-23, by its
+platform's `+rescue` cell.  Where that can't be asked (an image built before
+`holt.rescue.images_from`, a platform with no such cell) the image runs, and the plan, its row
+(`refuse:bko-rescue` SKIP) and the report say `bko-rescue untested at its digest`; a PASS with
+another bko-holt than the image's is said to be one.
 Guest and img cells need a PASS at every reachable host's key.

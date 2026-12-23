@@ -905,6 +905,24 @@ class Flow(unittest.TestCase):
         self.assertIn("boot.sh", job)
         self.assertEqual(len(io.started), 1)
 
+    def test_a_bko_rescue_no_run_tested_is_said(self):
+        """docs/design/rescue-tui.md, "The +rescue cells": an image let by with a gap of plan.py's
+        judge_rescue says it in its row (refuse:bko-rescue SKIP, never PASS, when no run drove that
+        binary at all) and in the report's line; one with neither says nothing of it."""
+        no_pair = "not tested with its image's own bko-holt"
+        for state, gap, need in (("untested", "untested at its digest", "SKIP"), ("real", no_pair, "PASS"), ("real", None, "PASS")):
+            pc = PC("img:netbsd")
+            pc.binaries["bko-rescue"] = dict({"state": state, "why": "w"}, **({"gap": gap} if gap else {}))
+            self.setUp()       # (a run dir of its own)
+            io = IO({1: passing()}, manifest())
+            res = self.go([pc], io, rows=[passrow(manifest(), cell="img:netbsd")])
+            r = io.rows[0]
+            self.assertEqual((res["exit"], r["verdict"], r["needs"]["refuse:bko-rescue"], r["extra"]["refuse"]["bko-rescue"]),
+                             (0, "PASS", need, state))
+            for text in (r["note"] or "", res["blocks"][0]):
+                self.assertEqual("bko-rescue" in text, bool(gap), text)
+                self.assertIn(f"bko-rescue {gap}" if gap else "", text)
+
     def test_the_console_notes_reach_the_row_and_the_report(self):
         res1 = dict(passing(), bios=(0, Parse.NOTED))
         io = IO({1: res1}, manifest())

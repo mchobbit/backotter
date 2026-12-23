@@ -9,7 +9,8 @@ use super::host::{Host, Out};
 use super::parse::{self, Dev, norm_uuid};
 use super::state::{State, Step};
 use crate::json::{Obj, Value};
-use crate::parttable::{TRIGGER, Unshown};
+use crate::parttable::{TRIGGER, Table, Unshown};
+use crate::probe::md::TableOf;
 use crate::sys::safe_dev_name;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -24,6 +25,11 @@ pub(super) use extra::{MASK_RE, SHARED_NAME_RE, esp_masks, shared_lib_names};
 /// An md array being put together: its UUID, its members with their event
 /// counts, and the first member's `mdadm --examine --export`.
 type MdGroup = (String, Vec<(String, u64)>, BTreeMap<String, String>);
+
+/// What tells a partition table from another one: the disk's ID and each
+/// partition's number, start and length.  (Not the boot code: GRUB may be
+/// installed on one disk of an array.)
+type TableId = (String, Vec<(u32, u64, u64)>);
 
 /// The way out of two LVs of one volume group that hold the same: no disk to
 /// disconnect, and `source open` activates both but for LVM's own mark.
@@ -285,6 +291,9 @@ pub struct Opener<'a> {
     pub disk_info: Vec<Value>,
     devs: Vec<Dev>,
     done: Vec<String>,
+    /// The member disks that show the partitions inside their array: the
+    /// array's own nodes for them are opened.
+    md_disks: Vec<String>,
     md_open: Vec<MdOpen>,
     luks_open: Vec<LuksOpen>,
     pools: Vec<String>,
@@ -329,6 +338,7 @@ impl<'a> Opener<'a> {
             disk_info: Vec::new(),
             devs: Vec::new(),
             done: Vec::new(),
+            md_disks: Vec::new(),
             md_open: Vec::new(),
             luks_open: Vec::new(),
             pools: Vec::new(),
@@ -479,11 +489,24 @@ impl<'a> Opener<'a> {
         self.settle();
         let paths: Vec<String> = self.disks.iter().map(|k| format!("/dev/{k}")).collect();
         self.devs = self.lsblk(&paths)?;
+        let inside: Vec<String> = (self.devs.iter())
+            .filter(|d| self.md_disks.contains(&d.name))
+            .flat_map(|d| d.children.iter().filter(|c| self.is_part(c)))
+            .cloned()
+            .collect();
+        self.devs.retain(|d| !inside.contains(&d.name));
+        for d in &mut self.devs {
+            d.children.retain(|c| !inside.contains(c));
+        }
         Ok(())
     }
 
     fn dev(&self, name: &str) -> Option<&Dev> {
         self.devs.iter().find(|d| d.name == name)
+    }
+
+    fn is_part(&self, name: &str) -> bool {
+        self.dev(name).is_some_and(|d| d.ty == "part")
     }
 
     // ---- keys --------------------------------------------------------------
@@ -773,6 +796,14 @@ impl<'a> Opener<'a> {
         sectors.trim().parse::<u64>().ok()?.checked_mul(512)
     }
 
+    /// The whole disk D's sector size, as the kernel has it.
+    fn sector_size(&self, d: &Dev) -> u64 {
+        self.h
+            .read(&format!("/sys/block/{}/queue/logical_block_size", d.kname))
+            .and_then(|t| t.trim().parse().ok())
+            .unwrap_or(512)
+    }
+
     /// Why the kernel shows no partition of the whole disk D, which has a
     /// table, and how many that has.  None for a disk that holds something
     /// as a whole (a filesystem, whose first sector may look like an MBR; a
@@ -782,11 +813,7 @@ impl<'a> Opener<'a> {
         if !d.fstype.is_empty() && !self.old_fat(d) || !d.children.is_empty() {
             return None;
         }
-        let ss = self
-            .h
-            .read(&format!("/sys/block/{}/queue/logical_block_size", d.kname))
-            .and_then(|t| t.trim().parse().ok())
-            .unwrap_or(512);
+        let ss = self.sector_size(d);
         let size = self.disk_size(d).unwrap_or(u64::MAX);
         let Some(src) = self.h.direct(&d.name) else {
             // (No size: a card reader with no card.)
@@ -1012,13 +1039,20 @@ impl<'a> Opener<'a> {
         self.d3()
     }
 
-    /// `check_table` for the md arrays.
+    /// `check_table` for the md arrays, and a note for each that has
+    /// partitions, which load doesn't make (`md_partitions`).
     fn array_tables(&mut self) -> R<()> {
         self.unshown.retain(|h| !h.array);
         let mut seen = BTreeSet::new();
         for d in self.devs.clone() {
             if is_array(&d) && seen.insert(d.kname.clone()) {
                 self.check_table(&d, &[])?;
+                if d.children.iter().any(|c| self.is_part(c)) {
+                    self.note(format!(
+                        "WARNING: {} has a partition table: its files are backed up, but bko-holt load makes no partitions inside an md array, so it won't restore this disk layout",
+                        d.name
+                    ));
+                }
             }
         }
         Ok(())
@@ -1031,6 +1065,7 @@ impl<'a> Opener<'a> {
             return refuse("close_failed", format!("{w}: {e}"));
         }
         self.done.clear();
+        self.md_disks.clear();
         self.md_open.clear();
         self.luks_open.clear();
         self.pools.clear();
@@ -1128,19 +1163,86 @@ impl<'a> Opener<'a> {
         Ok(format!("/dev/mapper/{name}"))
     }
 
+    /// The partition table of the whole disk D, which shows partitions and
+    /// has an md superblock, and whose it is.
+    fn member_table(&self, d: &Dev) -> Option<(TableId, TableOf)> {
+        if d.ty != "disk" || d.children.is_empty() || !d.children.iter().all(|c| self.is_part(c)) {
+            return None;
+        }
+        let ss = self.sector_size(d);
+        let src = self.h.direct(&d.name)?;
+        let table = crate::parttable::read_table(&*src, ss)?;
+        let of = crate::probe::md::table_of(&*src, ss, &table)?;
+        let id = match &table {
+            Table::Gpt { gpt, .. } => gpt.disk_guid.clone(),
+            Table::Mbr(mbr) => format!("{:08x}", mbr.disk_signature),
+        };
+        Some(((id, table.extents()), of))
+    }
+
+    /// The disk M, with an md superblock, is taken for an ordinary one.
+    fn not_a_member(&mut self, m: String) {
+        self.note(format!(
+            "{m} is marked as a member of an md array, which isn't opened: the partitions it shows are taken as its own"
+        ));
+        self.done.push(m);
+    }
+
+    /// Takes out of GROUPS the disks that show partitions (TABLES) but are
+    /// an old array's: those of a RAID1 that don't all have one table (each
+    /// was partitioned by itself since), and one that is alone of another
+    /// level's, which wouldn't start.
+    fn drop_old_members(&mut self, groups: &mut Vec<MdGroup>, tables: &BTreeMap<String, TableId>) {
+        for (_, members, ex) in &mut *groups {
+            let max = members.iter().map(|m| m.1).max();
+            let good = members.iter().filter(|m| Some(m.1) == max);
+            let mut theirs = good.filter_map(|m| tables.get(&m.0));
+            let first = theirs.next();
+            let old = if ex.get("MD_LEVEL").is_some_and(|l| l == "raid1") {
+                theirs.any(|t| Some(t) != first)
+            } else {
+                members.len() == 1
+            };
+            if old {
+                let (own, rest) = std::mem::take(members)
+                    .into_iter()
+                    .partition(|m| tables.contains_key(&m.0));
+                *members = rest;
+                for (m, _) in own {
+                    self.not_a_member(m);
+                }
+            }
+        }
+        groups.retain(|g| !g.1.is_empty());
+    }
+
     #[allow(clippy::too_many_lines)]
     fn md_layer(&mut self) -> R<()> {
         // UUID -> (members with their event counts, the export of the first).
         let mut groups: Vec<MdGroup> = Vec::new();
         // Each member, its own ID and its event count.
         let mut ids: Vec<(String, String, u64)> = Vec::new();
-        let cands: Vec<String> = self
-            .devs
-            .iter()
-            .filter(|d| d.fstype == "linux_raid_member" && d.children.is_empty())
-            .filter(|d| !self.done.contains(&d.name))
-            .map(|d| d.name.clone())
-            .collect();
+        // The members, and the partition tables of those that show the
+        // array's partitions: whole disks, whatever type blkid gives them.
+        let mut cands: Vec<String> = Vec::new();
+        let mut tables: BTreeMap<String, TableId> = BTreeMap::new();
+        for d in self.devs.clone() {
+            if self.done.contains(&d.name) {
+                continue;
+            }
+            match self.member_table(&d) {
+                Some((t, TableOf::Array)) => {
+                    tables.insert(d.name.clone(), t);
+                }
+                Some((_, TableOf::Disk)) => {
+                    self.not_a_member(d.name);
+                    continue;
+                }
+                None if d.fstype == "linux_raid_member" && d.children.is_empty() => {}
+                None => continue,
+            }
+            cands.push(d.name);
+        }
         for m in cands {
             let ex = parse::export(
                 &self.must("md_unreadable", &["mdadm", "--examine", "--export", &m])?,
@@ -1175,6 +1277,7 @@ impl<'a> Opener<'a> {
                 None => groups.push((uuid, vec![(m, events)], ex)),
             }
         }
+        self.drop_old_members(&mut groups, &tables);
         for (uuid, members, ex) in groups {
             let level = ex.get("MD_LEVEL").cloned().unwrap_or_default();
             let mdname = ex.get("MD_NAME").cloned().unwrap_or_default();
@@ -1248,6 +1351,9 @@ impl<'a> Opener<'a> {
             }
             for m in &names {
                 self.done.push(m.clone());
+                if tables.contains_key(m) {
+                    self.md_disks.push(m.clone());
+                }
             }
             let kname = self
                 .h

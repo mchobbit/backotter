@@ -541,8 +541,8 @@ root).*  Where this section left it open:
   so a run that starts just then doesn't find it taken.  The run whose
   `run.log` the holder has open is "running now" (code `running`); any
   other without a result.json was stopped before its end.  A `check`,
-  `setup`, `stick` or dry run that holds it is named (`running` in the
-  JSON: its `command`, and its `run`, null when it makes none).
+  `prune`, `setup`, `stick` or dry run that holds it is named (`running`
+  in the JSON: its `command`, and its `run`, null when it makes none).
   A local target's repository is shown as `backotter/machines/ID/repo
   on the backup drive (file system UUID U)`, never by the path of the
   run's own mount (`/run/bko-backup/...`, gone once status ends).

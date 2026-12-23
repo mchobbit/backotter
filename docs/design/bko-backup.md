@@ -700,7 +700,9 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
    `setup_again` by itself), in `status` and to the hooks
    (`BKO_BACKUP_SETUP_AGAIN`).  A run that was refused then is refused
    still, and names all of it.  What that setup left out by UUID or name
-   stays out where the system has come to use it, and is named too.
+   stays out where the system has come to use it, and is named too.  A
+   bko-backup from before `asked_all` refuses a config.json that has it
+   (exit 2): after going back to one, run its setup again.
    Said in every result, and in setup, but refusing no run, as the files
    are worth saving all the same: the dump's `warnings`, and what load
    would refuse in the layout (above; setup stops on it), as "a restore

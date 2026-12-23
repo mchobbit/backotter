@@ -3327,6 +3327,12 @@ pub(crate) fn vg_metadata_at(vg: &Value, seqno: u64) -> Result<String, String> {
         .flatten()
     {
         let pn = lvm_name("PV", s(pv, "name").ok_or("a PV without a name")?)?;
+        // vgcfgrestore takes a PV without a size, never one without this.
+        if num(pv, "pe_start_bytes").is_none() {
+            return Err(format!(
+                "the dump doesn't give where {pn}'s extents start (pe_start_bytes)"
+            ));
+        }
         pvs.put(
             &pn,
             Obj::new()

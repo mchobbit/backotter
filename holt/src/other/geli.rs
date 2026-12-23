@@ -2839,20 +2839,27 @@ mod tests {
     /// og2 2c5b84305ce2573f: a layout partition whose sectors in bytes don't
     /// fit in 64 bits overflowed in `providers`: a panic with overflow
     /// checks, and in a release build a wrapped size in the plan's text.
+    /// Such a layout is refused before anything is worked out from it
+    /// (layout.rs `impossible_numbers`), with the partition and the field
+    /// named; one of 2^49 bytes is a provider of that size.
     #[test]
-    #[ignore = "og2 2c5b84305ce2573f: a partition size past u64 wraps (changes release output: the user's)"]
     fn og2_2c5b84305ce2573f_a_provider_size_past_u64() {
-        use crate::load::Stage;
-        let mut v = zfs_on_geli(|r| {
-            put(r, "flags_raw", Value::from("0x52"));
-            put(r, "aalgo_id", Value::from(18u64));
-            put(r, "sectorsize", Value::from(512u64));
-        });
-        let p3 = at_mut(&mut v, &["storage", "disks", "0", "partitions", "2"]);
-        put(p3, "sectors", Value::from(1u64 << 55));
-        let b = plan(v, &["--key-file", "vtbd0p3=/k"]);
-        let why = b.stage(Stage::Assemble)[2].why.clone().unwrap();
-        assert!(why.contains("all 16 EiB of it"), "{why}; problems: {:?}", b.problems);
+        let sized = |sectors: u64| {
+            let mut v = zfs_on_geli(|r| {
+                put(r, "flags_raw", Value::from("0x52"));
+                put(r, "aalgo_id", Value::from(18u64));
+                put(r, "sectorsize", Value::from(512u64));
+            });
+            let p3 = at_mut(&mut v, &["storage", "disks", "0", "partitions", "2"]);
+            put(p3, "sectors", Value::from(sectors));
+            Layout::from_json(v)
+        };
+        let why = sized(1 << 55).err().unwrap();
+        assert!(
+            why.starts_with("vtbd0p3: the layout gives sectors 36028797018963968, more than any device has"),
+            "{why}"
+        );
+        assert_eq!(providers(&sized(1 << 40).unwrap())[0].size, 1 << 49);
     }
 
     #[test]

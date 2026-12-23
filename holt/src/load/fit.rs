@@ -7556,13 +7556,15 @@ mod tests {
     }
 
     /// A largest partition of no sectors, past a smaller target's end: a
-    /// refusal, not a division by zero (og2 7a06a2b590d77187's sweep).
+    /// refusal, not a division by zero (og2 7a06a2b590d77187's sweep), and
+    /// since top20-19 one for its size of 0, before anything is worked out.
     #[test]
     fn a_largest_partition_of_no_sectors_is_refused() {
         let total = 8 * G;
         let v = D::gpt(total).part(1, total - 2048, 0, "null", "").build();
         let small = (total - G) * 512;
-        assert!(refused(&v, small, 50).is("other").contains("vda1 is only"));
+        let why = refused(&v, small, 50).is("other");
+        assert!(why.contains("the layout gives partition 1 a size of 0"), "{}", &*why);
         assert_eq!(verdict(&v, "vda", "sdb", small).verdict, "cant_resize");
     }
 

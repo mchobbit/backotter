@@ -7,17 +7,18 @@ use super::{Family, Found, RawDisk, freebsd, open, read_disk};
 use crate::blockdev::{BlockDev, Kind};
 use crate::json::Value;
 use crate::load::commands::{Builder, Cmd};
-use crate::load::layout::{Disk, Layout, TableKind};
+use crate::load::layout::{Disk, Layout, Part, TableKind};
 use crate::load::target::{self, System, TargetDisk};
 use crate::load::{Options, RUN_DIR, shell_quote as q};
 use crate::mounts::{self, Mount};
 use crate::sys::Sys;
+use std::borrow::Cow;
 
 /// The node of partition `n` of target disk `t` (a source partition of `d`).
 /// NetBSD names a GPT's partitions as wedges, dkN in the order it finds
 /// them: they're named by their wedge name (NAME=), which mount and newfs
-/// take: `wedge_names`.  An MBR partition that holds a disklabel has no node
-/// of its own.
+/// take: `wedge_names`, or in a table that stays `find_wedges`.  An MBR
+/// partition that holds a disklabel has no node of its own.
 pub fn part_node(fam: Family, d: &Disk, t: &str, n: u32) -> String {
     match fam {
         Family::FreeBsd | Family::DragonFly => match d.table.as_ref().map(|t| t.kind) {
@@ -32,7 +33,10 @@ pub fn part_node(fam: Family, d: &Disk, t: &str, n: u32) -> String {
             wedge_names(d)
                 .into_iter()
                 .find(|w| w.part.number == n)
-                .and_then(|w| w.name),
+                .and_then(|w| match &w.part.in_place {
+                    Some(Ok(there)) => Some(there.clone()),
+                    _ => w.name,
+                }),
         ) {
             (Some(TableKind::Gpt), Some(w)) => format!("NAME={w}"),
             _ => format!("/dev/{t}mbr{n}"),
@@ -185,6 +189,34 @@ pub fn wedge_clashes(
         }
     }
     out
+}
+
+/// Finds the wedge of each GPT partition of the NetBSD layout `l` on a target
+/// whose table this run leaves as it is: the one at its sectors there.
+/// `wedge_names` can't tell: an entry made since the dump, before one of the
+/// dump's with its GPT name, may have that name, and the dump's its GUID.
+pub(crate) fn find_wedges(
+    l: &mut Cow<'_, Layout>,
+    system: &System,
+    m: &target::Mapping,
+    sys: &Sys,
+) {
+    if m.partition_runs || Family::of_layout(&l.v) != Some(Family::NetBsd) {
+        return;
+    }
+    for (src, tgt) in &m.pairs {
+        let i = l.disks.iter().position(|d| d.name == *src);
+        let (Some(i), Some(t)) = (i, system.disk(tgt)) else {
+            continue;
+        };
+        let wedges = sys.run("dkctl", &[tgt, "listwedges"]).unwrap_or_default();
+        for (_, name, at) in super::labelled::parse_wedges(&wedges) {
+            let there = |p: &Part| p.start_lba == at && target::number_in_place(p, t).is_some();
+            if let Some(n) = l.disks[i].parts.iter().position(there) {
+                l.to_mut().disks[i].parts[n].in_place = Some(Ok(name));
+            }
+        }
+    }
 }
 
 /// The node of the disklabel partition `src` of source disk `d` on target
@@ -2581,6 +2613,72 @@ mod tests {
         // Distinct names on the two: none.
         l.disks[1].parts[2].label = Some("AlpineBSD1".into());
         assert!(wedge_clashes(&l, &pairs, &sys()).is_empty());
+    }
+
+    /// A partition made since the dump, in an entry that was empty, with the
+    /// GPT name of a later one has that one's wedge name, and the later one
+    /// its GUID (found with QA 28).  On a table that stays each partition is
+    /// made and mounted on the wedge at its sectors, whatever its name.
+    #[test]
+    fn a_partition_in_place_is_the_wedge_at_its_sectors() {
+        use crate::load::{Stage, plan};
+        use crate::parttable::build::{GptSpec, write_gpt};
+        const ROOT: &str = "bc000000-0000-4000-8000-000000000004";
+        let mut v = alpinebsd().v;
+        let parts = v.at_mut(&["storage", "disks", "0", "partitions"]);
+        let parts = parts.and_then(Value::as_array_mut).unwrap();
+        parts[1].put("sectors", 2_097_152_u64);
+        parts[2].put("number", 4_u64);
+        let l = Layout::from_json(v).unwrap();
+        let ffs = l.disks[0].parts[2].ptype.clone();
+        let old = l.disks[0].parts.iter().map(|p| {
+            let (guid, name) = (p.uuid.as_deref().unwrap(), p.label.as_deref().unwrap());
+            (
+                p.ptype.as_str(),
+                guid,
+                p.start_lba,
+                p.start_lba + p.sectors - 1,
+                0,
+                name,
+            )
+        });
+        let mut now: Vec<_> = old.collect();
+        let new = "bc000000-0000-4000-8000-000000000005";
+        now.insert(2, (&ffs, new, 4_194_338, 6_291_489, 0, "AlpineBSD"));
+        let mut img = vec![0; 1 << 20];
+        let disk_guid = "bc000000-0000-4000-8000-000000000001";
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid,
+                parts: now,
+            },
+        );
+        let wedges = format!(
+            "/dev/rsdq: 4 wedges:\ndk0: EFI, 2097152 blocks at 34, type: msdos\ndk1: swap, 2097152 blocks at 2097186, type: swap\ndk2: AlpineBSD, 2097152 blocks at 4194338, type: ffs\ndk3: {ROOT}, 27262909 blocks at 6291490, type: ffs\n"
+        );
+        let t = Tree::new("wedge-in-place");
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
+            .disk("sdq", "8:0", &img, 512)
+            .file("/sys/block/sdq/size", "33554432\n");
+        let r = FakeRunner::default().with("dkctl sdq listwedges", &wedges);
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        for (only, tool) in [(Stage::Format, "newfs "), (Stage::Mount, "mount -t ffs ")] {
+            let mut o = opts();
+            o.maps = vec![("ld0".into(), "sdq".into())];
+            (o.only, o.erase) = (Some(only), vec!["sdq".into()]);
+            let p = plan::check(&l, &o, &sys);
+            let steps = p.built.stage(only).iter().map(|c| c.argv.join(" "));
+            let on: Vec<String> = steps.filter(|c| c.starts_with(tool)).collect();
+            let root = |c: &String| c.split(' ').any(|w| w == format!("NAME={ROOT}"));
+            assert!(
+                on.len() == 1 && on.iter().all(root),
+                "{on:?}: {:?}",
+                p.problems
+            );
+        }
     }
 
     /// OG4 C-NAMES (and `RustAudit1` H6-04's note): NetBSD's GPT partitions

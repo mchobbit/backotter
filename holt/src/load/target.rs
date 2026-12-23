@@ -3030,8 +3030,9 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
         ..o2.clone()
     };
     mapping.partition_runs = partition_runs(&out, &whole, &system, sys, &mapping);
-    // Haiku: its own nodes in a table this run leaves as it is.
+    // Haiku, NetBSD: their own nodes in a table this run leaves as it is.
     crate::other::haiku::find_in_place(&mut out, &system, &mapping);
+    crate::other::load::find_wedges(&mut out, &system, &mapping, sys);
     mapping.windows_found = windows_found(&out, &o2, &system, sys, &mapping);
     Prepared {
         system,

@@ -60,7 +60,8 @@ pub struct Part {
     pub logical: bool,
     /// Where this run leaves the target's table as it is, on Haiku its node
     /// in the target's directory, or why it has none there (other/haiku.rs
-    /// `find_in_place`).
+    /// `find_in_place`), on NetBSD its wedge's name (other/load.rs
+    /// `find_wedges`).
     pub in_place: Option<Result<String, &'static str>>,
     pub content: Value,
 }

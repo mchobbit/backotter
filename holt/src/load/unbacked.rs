@@ -23,6 +23,9 @@
 //!     LUKS or md, the container whose wipe erases it, a plan problem,
 //!     `zfs_stale_pool`, unless `--accept-empty` names its device
 //!     (`stale_pool_problems`, audit list A entry 6; review-today P-5);
+//!   - a ZFS pool that wasn't imported when the dump was made, nor another
+//!     of its name: a plan problem, `zfs_not_imported`, unless
+//!     `--accept-empty` names one of its devices (`pool_not_imported`);
 //!   - on an own-tree system, a whole other disk none of the tree is on: a
 //!     plan problem, as `SteamOS`'s (the user's call of 2026-12-03,
 //!     docs/design/steamos.md), with `--leave-out-disk` to leave it
@@ -578,6 +581,58 @@ impl Builder<'_> {
         self.layout
             .content(src)
             .is_some_and(|c| cant_make(c) && self.unbacked(src, c).is_some())
+    }
+
+    /// Pool NAME of label record P, which wasn't imported when the dump was
+    /// made (WHY), nor was another of its name: a plan problem unless
+    /// --accept-empty names one of its devices, then a note; a note too for
+    /// a destroyed one.  Nothing is made on its devices, so status's close
+    /// check doesn't look for its label there (`Built::zfs_set_aside`).
+    pub(crate) fn pool_not_imported(&mut self, p: &Value, name: &str, why: &str) {
+        const DESTROYED: u64 = 2; // OpenZFS's POOL_STATE_DESTROYED
+        let on: Vec<String> = p
+            .get("member_devices")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        let devs = on.join(", ");
+        let asked: Vec<String> = on
+            .iter()
+            .filter(|d| self.opts.accept_empty.contains(d))
+            .cloned()
+            .collect();
+        if p.get("state").and_then(Value::as_u64) == Some(DESTROYED) {
+            self.notes.push(format!(
+                "ZFS pool {name} (on {devs}) was destroyed before the dump was made: nothing is made there"
+            ));
+        } else if asked.is_empty() {
+            let dev = on.first().map_or("", String::as_str);
+            self.coded(
+                Problem::new(
+                    ProblemCode::ZfsNotImported,
+                    format!(
+                        "{why}: no backup has what is in it, and load would make nothing on {devs}; import it, then dump and back up again, or give --accept-empty {dev} to restore without it, {devs} left empty"
+                    ),
+                )
+                .with("dev", dev)
+                .with("pool", name)
+                .with("guid", s(p, "pool_guid").unwrap_or_default()),
+            );
+            return;
+        } else {
+            self.accepted.extend(asked);
+            self.notes.push(format!(
+                "--accept-empty: ZFS pool {name} (on {devs}) isn't made again: it wasn't imported when the dump was made, so no backup has what was in it, and whatever the target holds there is erased"
+            ));
+        }
+        for d in on {
+            if !self.zfs_set_aside.contains(&d) {
+                self.zfs_set_aside.push(d);
+            }
+        }
     }
 
     /// On an own-tree system, a plan problem for each used disk that holds

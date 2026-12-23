@@ -277,9 +277,9 @@ pub struct Plan {
 /// Refused (exit 3), every reason said: a source the backup can't read
 /// (no `/` on the recorded disks, a source nothing mounts and no hint
 /// mounts, a raw one), a file system on a recorded disk nothing mounts, or
-/// at a mount point that isn't UTF-8, a dataset whose key isn't loaded or
-/// that nothing mounts and load wouldn't either, the target on a recorded
-/// disk.  Bad layout: exit 1.
+/// at a mount point that isn't UTF-8, a pool there that isn't imported, a
+/// dataset whose key isn't loaded or that nothing mounts and load wouldn't
+/// either, the target on a recorded disk.  Bad layout: exit 1.
 pub fn plan(layout: &Value, setup: &Setup<'_>) -> Result<Plan, Stop> {
     let (plan, r) = judge(layout, setup)?;
     r.result()?;
@@ -312,6 +312,7 @@ fn judge(layout: &Value, setup: &Setup<'_>) -> Result<(Plan, Refusals), Stop> {
     coverage::target(&devs, setup, &mut r);
     coverage::filesystems(&devs, &entries, setup, &mut said, &mut r);
     coverage::subvolumes(layout, setup, &mut r);
+    coverage::pools(layout, &devs, setup, &mut said, &mut r);
     coverage::zfs(
         &coverage::datasets(layout),
         &mut entries,
@@ -638,6 +639,114 @@ pub(crate) mod tests {
             assert_eq!(p.said.len(), 1, "{:?}", p.said);
             assert!(p.said[0].contains("left out by setup"), "{:?}", p.said);
         }
+    }
+
+    /// Label record of pool NAME with GUID on partition DEV, in STATE.
+    fn label(name: &str, guid: &str, state: u32, dev: &str) -> String {
+        format!(
+            r#"{{"name": "{name}", "pool_guid": "{guid}", "state": {state}, "member_devices": ["{dev}"]}}"#
+        )
+    }
+
+    /// QA 2: a pool on a recorded disk that isn't imported is refused, by
+    /// its GUID, unless setup left it out; one with an imported pool's name
+    /// and a destroyed one are said.
+    #[test]
+    fn pools_not_imported() {
+        let member = |guid: &str| {
+            format!(r#"{{"type": "zfs_member", "usage": "filesystem", "uuid": "{guid}"}}"#)
+        };
+        const LABELS: &[&str] = &["storage", "zfs", "pools_from_labels"];
+        // Beside no pool that is imported, and beside one that is.
+        for name in ["debian13-4kn", "chimera-zfs"] {
+            let base = corpus(name);
+            let with = |label: &str| {
+                let mut l = base.clone();
+                add(
+                    &mut l,
+                    PARTS,
+                    &format!("[{}]", part(21, DATA, &member("77"), "")),
+                );
+                if l.at(LABELS).is_none() {
+                    l.at_mut(&["storage"]).unwrap().put(
+                        "zfs",
+                        bko_holt::json::parse(r#"{"pools_from_labels": [], "tools": null}"#)
+                            .unwrap(),
+                    );
+                }
+                add(&mut l, LABELS, &format!("[{label}]"));
+                l
+            };
+            let entries = plan(&base, &NONE).unwrap().entries;
+            let l = with(&label("tank", "77", 0, "vda21"));
+            let s = plan(&l, &NONE).unwrap_err();
+            assert_eq!((s.exit, s.code), (Exit::Refused, "uncovered"), "{name}");
+            assert_eq!(
+                s.text,
+                "ZFS pool tank (on vda21) isn't imported, so nothing in it is in the backup and a restore wouldn't bring it back: import it (and mount what is in it) before the run, or leave it out with setup"
+            );
+            let ids: Vec<LeftOutId> = uncovered(&l, &NONE)
+                .unwrap()
+                .into_iter()
+                .map(|i| i.id)
+                .collect();
+            assert_eq!(ids, [LeftOutId::Dataset("tank".into())]);
+            let lo = left(ids);
+            let view = Setup {
+                left_out: &lo,
+                target_uuid: None,
+            };
+            let p = plan(&l, &view).unwrap();
+            assert_eq!(p.entries, entries);
+            assert_eq!(
+                p.said,
+                ["ZFS pool tank (on vda21): left out by setup: a restore doesn't bring it back"]
+            );
+            // A destroyed one; a spare's label, of no pool.
+            let p = plan(&with(&label("tank", "77", 2, "vda21")), &NONE).unwrap();
+            assert_eq!(p.entries, entries);
+            assert_eq!(
+                p.said,
+                ["ZFS pool tank (on vda21) was destroyed: not in the backup"]
+            );
+            let spare =
+                r#"{"name": null, "pool_guid": "", "state": 3, "member_devices": ["vda21"]}"#;
+            assert_eq!(
+                plan(&with(spare), &NONE).unwrap().said,
+                Vec::<String>::new()
+            );
+            // The system's own, by its fstab.
+            let mut l = with(&label("tank", "77", 0, "vda21"));
+            add(
+                &mut l,
+                &["storage", "fstab"],
+                r#"[{"spec": "tank/boot", "file": "/boot/grub", "type": "zfs", "options": "defaults", "resolves_to": null}]"#,
+            );
+            assert_eq!(uncovered(&l, &NONE).unwrap(), []);
+            let t = plan(&l, &NONE).unwrap_err().text;
+            assert!(
+                t.ends_with("setup can't leave it out: the system has it at /boot/grub"),
+                "{t}"
+            );
+        }
+        // An earlier install's, with the imported one's name.
+        let mut l = corpus("chimera-zfs");
+        add(
+            &mut l,
+            LABELS,
+            &format!("[{}]", label("rpool", "77", 1, "vda21")),
+        );
+        let p = plan(&l, &NONE).unwrap();
+        assert_eq!(
+            p.entries,
+            plan(&corpus("chimera-zfs"), &NONE).unwrap().entries
+        );
+        assert_eq!(
+            p.said,
+            [
+                "ZFS pool rpool (on vda21, GUID 77) isn't the imported rpool, but another one of that name: not in the backup"
+            ]
+        );
     }
 
     /// QA 22: what the system needs isn't offered, though nothing mounts

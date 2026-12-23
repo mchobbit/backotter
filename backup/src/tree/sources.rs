@@ -191,15 +191,79 @@ pub fn pool_of(ds: &str) -> &str {
     ds.split(['/', '@']).next().unwrap_or(ds)
 }
 
-/// The names of the pools the dump found on its disks (vdev labels:
-/// `storage.zfs.pools_from_labels`): with `--only-disk`, the recorded
-/// disks' pools.
-pub fn layout_pools(layout: &Value) -> BTreeSet<String> {
+/// A pool the dump found on its disks by its vdev labels
+/// (`storage.zfs.pools_from_labels`): with `--only-disk`, one on the
+/// recorded disks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelPool {
+    pub name: String,
+    pub guid: String,
+    /// The devices with its labels, by kernel name.
+    pub on: Vec<String>,
+    /// `zpool destroy` was the last thing done to it.
+    pub destroyed: bool,
+    /// The name it is imported under; None: it isn't.
+    pub imported: Option<String>,
+    /// It isn't imported, and another pool of its name is (an earlier
+    /// install's rpool beside this one's).
+    pub namesake: bool,
+}
+
+/// The pools of LAYOUT's vdev labels.  Which are imported goes by GUID where
+/// both have one, as `bko-holt load` tells them.
+pub fn label_pools(layout: &Value) -> Vec<LabelPool> {
+    const DESTROYED: u64 = 2; // OpenZFS's POOL_STATE_DESTROYED
+    let guid = |g: Option<&Value>| {
+        g.and_then(|g| {
+            g.as_str()
+                .map(str::to_string)
+                .or_else(|| g.as_u64().map(|n| n.to_string()))
+        })
+        .filter(|t| !t.is_empty() && t != "-")
+    };
+    let imported: Vec<(&str, Option<String>)> = layout
+        .arr_at(&["storage", "zfs", "tools", "imported_pools"])
+        .iter()
+        .filter_map(|p| Some((p.get_str("name")?, guid(p.at(&["properties", "guid"])))))
+        .collect();
     layout
         .arr_at(&["storage", "zfs", "pools_from_labels"])
         .iter()
-        .filter_map(|p| p.get_str("name"))
-        .map(str::to_string)
+        .filter_map(|p| {
+            // (The label of a spare or cache device names no pool.)
+            let name = p.get_str("name").filter(|n| !n.is_empty())?;
+            let g = guid(p.get("pool_guid"));
+            let now = imported
+                .iter()
+                .find(|(n, i)| match (&g, i) {
+                    (Some(g), Some(i)) => g == i,
+                    _ => *n == name,
+                })
+                .map(|(n, _)| (*n).to_string());
+            Some(LabelPool {
+                name: name.to_string(),
+                on: p
+                    .arr_at(&["member_devices"])
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
+                destroyed: p.get("state").and_then(Value::as_u64) == Some(DESTROYED),
+                namesake: now.is_none() && imported.iter().any(|(n, _)| *n == name),
+                imported: now,
+                guid: g.unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
+/// The names of the pools the dump found on its disks, a `namesake` aside:
+/// the pool that has its name now may be on another disk.
+pub fn layout_pools(layout: &Value) -> BTreeSet<String> {
+    label_pools(layout)
+        .into_iter()
+        .filter(|p| !p.namesake)
+        .map(|p| p.imported.unwrap_or(p.name))
         .collect()
 }
 
@@ -392,5 +456,43 @@ mod tests {
         let codes: Vec<&str> = r.list.iter().map(|(c, _)| *c).collect();
         assert_eq!(codes, ["unhinted", "raw_source"]);
         assert!(r.list[0].1.starts_with("/gone (ext4 /dev/vdb4)"));
+    }
+
+    /// QA 2: which pool is imported goes by its GUID: the imported pool of
+    /// an old one's name may be on another disk.
+    #[test]
+    fn pools_by_guid() {
+        let l = json(
+            r#"{"storage": {"zfs": {
+                "pools_from_labels": [
+                    {"name": "rpool", "pool_guid": "1", "state": 0, "member_devices": ["vda3"]},
+                    {"name": "was", "pool_guid": 5, "state": 0, "member_devices": ["vda4"]},
+                    {"name": "tank", "pool_guid": "3", "state": 1, "member_devices": ["vda5"]},
+                    {"name": "old", "pool_guid": "4", "state": 2, "member_devices": ["vda6", "vda7"]},
+                    {"name": null, "pool_guid": "", "state": 3, "member_devices": ["vda8"]}],
+                "tools": {"imported_pools": [
+                    {"name": "rpool", "properties": {"guid": "1"}},
+                    {"name": "now", "properties": {"guid": "5"}},
+                    {"name": "tank", "properties": {"guid": "2"}}]}}}}"#,
+        )
+        .unwrap();
+        let got: Vec<(String, Option<String>, bool, bool)> = label_pools(&l)
+            .into_iter()
+            .map(|p| (p.name, p.imported, p.namesake, p.destroyed))
+            .collect();
+        let s = |x: &str| x.to_string();
+        assert_eq!(
+            got,
+            [
+                (s("rpool"), Some(s("rpool")), false, false),
+                (s("was"), Some(s("now")), false, false),
+                (s("tank"), None, true, false),
+                (s("old"), None, false, true),
+            ]
+        );
+        assert_eq!(
+            layout_pools(&l).into_iter().collect::<Vec<_>>(),
+            ["now", "old", "rpool"]
+        );
     }
 }

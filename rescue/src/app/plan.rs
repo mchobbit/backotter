@@ -85,7 +85,10 @@ pub const NOT_IN_BACKUP: &str = "disk_not_in_backup";
 /// `zfs_stale_pool` (audit 2026-12-14 list A, entry 6; A14): an exported
 /// pool with the imported pool's name but another GUID, not in the backup,
 /// on a target this run's partition stage wipes; a yes lets it be erased.
-pub const ACCEPT_EMPTY_CODES: &[&str] = &["only_copy", "fs_unrecognised", "zfs_stale_pool"];
+/// And `zfs_not_imported` (QA 2): a pool that wasn't imported when the dump
+/// was made (bko-backup's setup can leave one out); a yes restores without
+/// it.
+pub const ACCEPT_EMPTY_CODES: &[&str] = &["only_copy", "fs_unrecognised", "zfs_stale_pool", "zfs_not_imported"];
 
 /// The keys' problems, the Passphrases screen's.
 pub const KEY_CODES: &[&str] = &["key_needed", "kept_header_key_needed", "key_file_unrestorable"];
@@ -309,9 +312,9 @@ pub struct Problem {
     /// `disk_not_in_backup`'s: the system, as bko-holt names it (`Ubuntu
     /// Core`, `SteamOS`).
     pub os: Option<String>,
-    /// `only_copy`'s, `fs_unrecognised`'s and `zfs_stale_pool`'s
-    /// (`ACCEPT_EMPTY_CODES`): the device, as `--accept-empty` takes it
-    /// (`sda3`, `VG/LV`).
+    /// `only_copy`'s, `fs_unrecognised`'s, `zfs_stale_pool`'s and
+    /// `zfs_not_imported`'s (`ACCEPT_EMPTY_CODES`): the device, as
+    /// `--accept-empty` takes it (`sda3`, `VG/LV`).
     pub dev: Option<String>,
     /// Theirs too: the mount point (`only_copy`: fstab's, or empty;
     /// `fs_unrecognised`: the first it is named for).
@@ -322,8 +325,10 @@ pub struct Problem {
     /// `backup_sources`).
     pub by: Option<String>,
     /// `zfs_stale_pool`'s: the pool's name (the imported pool's too).
+    /// `zfs_not_imported`'s: the pool's.
     pub pool: Option<String>,
-    /// `zfs_stale_pool`'s: the stale pool's GUID.
+    /// `zfs_stale_pool`'s: the stale pool's GUID.  `zfs_not_imported`'s:
+    /// the pool's.
     pub guid: Option<String>,
     /// `zfs_stale_pool`'s: the imported pool's GUID, the one the backup has.
     pub live_guid: Option<String>,

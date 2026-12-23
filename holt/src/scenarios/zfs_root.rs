@@ -824,6 +824,56 @@ fn a14_in_place_a_stale_same_named_pool_is_not_erased_unasked() {
     }
 }
 
+/// QA 2: a pool of another name that wasn't imported at the dump (tank,
+/// GUID 900, on vdb1; bko-backup's setup can leave one out) is refused,
+/// naming the way through: `--accept-empty` with its device, after which
+/// nothing is made on it, said, and status doesn't look for its label
+/// there.  A destroyed pool's label is no reason to refuse.
+#[test]
+fn a_pool_not_imported_comes_back_empty_when_told() {
+    use crate::load::codes::ProblemCode;
+    let dump = |state: u64| {
+        let (t, runner) = zfs_root_tree();
+        let label = format!(
+            r#"{{"version": 5000, "name": "tank", "state": {state}, "txg": 9, "pool_guid": 900, "top_guid": 2, "guid": 2,
+            "vdev_children": 1, "vdev_tree": {{"type": "disk", "id": 0, "guid": 2, "path": "/dev/vdb1", "ashift": 9}}}}"#
+        );
+        zfs_more_disk(&t, "vdb", 16, Some(&label));
+        run(&t, true, runner)
+    };
+    let pairs = [("vda", "sdq"), ("vdb", "sdr")];
+    let of = |b: &crate::load::commands::Built| -> Vec<crate::load::codes::Problem> {
+        let p = b.coded_problems().0;
+        p.into_iter().filter(|p| p.text.contains("tank") || p.text.contains("vdb1")).collect()
+    };
+    let b = zfs_plan_onto(dump(1), &pairs, &[]);
+    let p = of(&b);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert_eq!(p[0].code, ProblemCode::ZfsNotImported);
+    let f = |k: &str| p[0].str_field(k).map(str::to_string);
+    assert_eq!(
+        (f("dev"), f("pool"), f("guid")),
+        (Some("vdb1".into()), Some("tank".into()), Some("900".into()))
+    );
+    assert!(
+        p[0].text.starts_with("ZFS pool tank has labels on disk but wasn't imported when the dump was made, so its properties and datasets weren't recorded")
+            && p[0].text.contains("--accept-empty vdb1"),
+        "{}",
+        p[0].text
+    );
+    for (state, extra, says) in [
+        (1, &["--accept-empty", "vdb1"][..], "--accept-empty: ZFS pool tank (on vdb1) isn't made again"),
+        (2, &[][..], "ZFS pool tank (on vdb1) was destroyed before the dump was made"),
+    ] {
+        let b = zfs_plan_onto(dump(state), &pairs, extra);
+        assert!(of(&b).is_empty(), "{:?}", of(&b));
+        assert_eq!(b.zfs_set_aside, ["vdb1"]);
+        assert_eq!(b.notes.iter().filter(|n| n.contains("tank")).count(), 1, "{:?}", b.notes);
+        assert!(b.notes.iter().any(|n| n.starts_with(says)), "{:?}", b.notes);
+        assert!(!all_cmds(&b).contains("tank"));
+    }
+}
+
 /// What a probe of IMG finds first, as the dump writes a device's content.
 fn probed(img: &[u8]) -> Value {
     crate::probe::probe_all(&crate::bytes::MemSource(img.to_vec()))

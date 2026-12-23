@@ -66,6 +66,8 @@ struct Seen {
     holt_hidden: usize,
     /// The scenario calls that answered `load`, in order.
     loads: Vec<String>,
+    /// The plans' `problems`, in place of the scenario's, where it has any.
+    problems: Option<&'static str>,
     /// The Restore's loads: (command line, its environment, how), in order.
     started: Vec<Started>,
     /// The pids SIGTERM went to.
@@ -447,6 +449,14 @@ impl Fake {
                         }
                         if let Some(k) = self.keys {
                             stdout = String::from_utf8(stdout).unwrap().replace(LOVELACE_KEYS, k).into_bytes();
+                        }
+                        if let Some(p) = self.seen.borrow().problems {
+                            let t = String::from_utf8(stdout).unwrap();
+                            stdout = match (t.split_once("\"problems\": [{"), t.split_once("}], \"notes\"")) {
+                                (Some((a, _)), Some((_, b))) => format!("{a}\"problems\": [{p}], \"notes\"{b}"),
+                                _ => t,
+                            }
+                            .into_bytes();
                         }
                         Output { code: Some(code), stdout, ..Output::default() }
                     }
@@ -3323,6 +3333,37 @@ fn an_old_pool_not_in_the_backup_is_erased_only_on_a_yes() {
     assert!(!plans.is_empty() && plans.iter().all(|l| l.ends_with("--accept-empty sdb2")), "{plans:?}");
     ui.golden(title, 0, "review-stale-pool");
     ui.golden("Problem: the plan has a problem", 0, "help-stale-pool");
+}
+
+/// The same for a pool that wasn't imported when the backup was made
+/// (`zfs_not_imported`, QA 2; bko-backup's setup can leave one out), in its
+/// own words.
+#[test]
+fn a_pool_not_in_the_backup_comes_back_empty_on_a_yes() {
+    let mut t = disks_t("app-lovelace-stale-pool", false);
+    t.seen.borrow_mut().problems =
+        Some(r#"{"code": "zfs_not_imported", "text": "ZFS pool tank has labels on disk but wasn't imported when the dump was made", "dev": "sdb2", "pool": "tank", "guid": "900"}"#);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("ZFS pool tank has labels on disk") && help.contains("< It may come back empty >"), "{help}");
+    assert!(help.contains("If you can do without that pool"), "{help}");
+    let q = ui.flat("Restore without a pool?", 0);
+    assert!(q.contains("The ZFS pool tank (GUID 900) on sdb2 wasn't imported when the backup was made, so the backup has none of its data."), "{q}");
+    assert!(q.contains("come back EMPTY") && q.contains("Restore without the pool tank?"), "{q}");
+    assert!(q.contains("< Yes, empty >") && q.contains("Enter: No | Esc: no"), "{q}");
+    assert_eq!(t.app.accept_empty, ["sdb2"]);
+    let last = ui.flat("Ready to restore", ui.titles().iter().filter(|x| *x == "Ready to restore").count() - 1);
+    assert!(last.contains("sdb2 comes back empty: its content isn't in the backup.") && !last.contains("Problem:"), "{last}");
+    assert_eq!(only_run(&t).accept_empty, t.app.accept_empty);
 }
 
 /// The same for an old pool in a LUKS container on that disk

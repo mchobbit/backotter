@@ -680,9 +680,9 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
      refused, left out or not; a removable or USB disk of one whose others
      are recorded is said: a restore can't make it without that disk.  A
      file system on a ZFS volume is on the disks of the volume's pool, and
-     one on no disk of the machine (a network block device, nbd) is said to
-     be in no backup (QA 43); one in a file (a loop device) or in memory
-     isn't said.
+     left out with a pool that setup left out; one on no disk of the machine
+     (a network block device, nbd) is said to be in no backup (QA 43); one in
+     a file (a loop device) or in memory isn't said.
    Setup asked about all of that when config.json has `asked_all`.  One
    without it is from before setup asked about partitions with nothing
    recognised on them and pools that aren't imported, and an update stops

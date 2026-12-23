@@ -329,9 +329,11 @@ fn place(f: &mut Facts, sys: &Path, volumes: &BTreeMap<String, String>) {
     for k in devs {
         let mut on = BTreeSet::new();
         for d in under(sys, &k) {
-            match volumes.get(&d).and_then(|p| f.pools.get(p)) {
-                Some(vdevs) if !vdevs.is_empty() => {
+            match volumes.get(&d).and_then(|p| f.pools.get_key_value(p)) {
+                Some((pool, vdevs)) if !vdevs.is_empty() => {
                     on.extend(vdevs.iter().flat_map(|v| under(sys, v)));
+                    let pools = f.volume_pools.entry(k.clone()).or_default();
+                    pools.insert(pool.clone());
                 }
                 _ => {
                     on.insert(d);
@@ -356,6 +358,7 @@ fn place(f: &mut Facts, sys: &Path, volumes: &BTreeMap<String, String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{LeftOut, LeftOutId};
 
     #[test]
     fn zpool_list() {
@@ -495,6 +498,31 @@ mod tests {
             said,
             ["/far (xfs /dev/nbd0) is on no disk of this machine: not in the backup"]
         );
+        // What is on the volumes of a pool that setup left out (one from
+        // before it knew of volumes too) is left out with it.
+        f.pool_guids.insert("my tank".into(), "77".into());
+        for id in [
+            LeftOutId::Dataset("my tank".into()),
+            LeftOutId::Pool {
+                name: "my tank".into(),
+                guid: "77".into(),
+            },
+        ] {
+            let left_out = [LeftOut { id, path: None }];
+            let setup = crate::tree::Setup {
+                left_out: &left_out,
+                target_uuid: None,
+            };
+            let (said, refused) = crate::tree::others::check(&on(&["vda"]), &setup, &f);
+            assert_eq!(refused, Vec::<String>::new());
+            for at in ["/srv", "/vm", "/private"] {
+                assert!(
+                    said.iter()
+                        .any(|l| l.starts_with(at) && l.contains(" on vdb: left out by setup")),
+                    "{at}: {said:?}"
+                );
+            }
+        }
         // With the pool's disk recorded, what is on its volumes is the
         // coverage check's.
         let (_, refused) = crate::tree::others::check(&on(&["vda", "vdb"]), &setup, &f);

@@ -28,7 +28,7 @@
 # test -race -count=1 -json` on the list's packages.  A race fails the tests
 # that ran at the time; t2lib/gate_judge_fork.py judges them: one need per
 # package, which FAILs for a race the list doesn't name and for a test that
-# failed without one.
+# failed without one, or by itself beside a known one.
 #
 # Exit: 0 when go test ran to its end (races.json says how the tests went), 2
 # when it refused (no tree, no go, no C compiler, no list).

@@ -182,8 +182,9 @@ def race_text(race):
 
 def fork_race_outcome(listing, files):
     """gate:fork-race:restic: one need per package of restic-race.txt.  A data race the list
-    doesn't know FAILs it, and so does a test that failed without one; the tests a known race
-    alone failed are in extra (gate:fork:restic runs them without the detector)."""
+    doesn't know FAILs it, and so does a test that failed without one, or by itself beside one
+    (go-races.py's "own"); the tests a known race alone failed are in extra (gate:fork:restic runs
+    them without the detector)."""
     pkgs, known = race_list(listing)
     if not pkgs:
         return harness("restic-race.txt lists no package")
@@ -206,6 +207,8 @@ def fork_race_outcome(listing, files):
         for x in failed:
             if not x["raced"]:
                 bad.append(f"{x['test']} failed: {x['tail'] or '(no output)'}")
+            elif x.get("own"):
+                bad.append(f"{x['test']} failed by itself too, beside a data race: {'; '.join(x['own'])}")
             elif not races:
                 bad.append(f"{x['test']} failed by a data race whose report isn't in the output")
             elif not new:

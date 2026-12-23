@@ -896,7 +896,9 @@ in every plan.
   builder's identity enters the base digest, so a host with an older
   generation is told so and gets no units (C7). Every small host's
   freebsd15-builder is its own (§3.2), so until they are brought alike the
-  FreeBSD units stay on the hosts whose fingerprint matches.
+  FreeBSD units stay on the hosts whose fingerprint matches. *(Since
+  2026-12-23 only Chopin and Czerny keep it, by the user's decision: §15,
+  item 6.)*
 - **Linux** needs `server/` on the small hosts: the 26.10 ISO (2.7 GB) and
   `slim-20261120` (2.2 GB). `stick/img-seed.sh HOST...` (from the Mac) copies
   them the way `shared-slim-path` says:
@@ -930,7 +932,11 @@ in every plan.
   `.vm-update.lock` and refused while a process has its disk open, then every
   file's SHA-256 compared on both and the source's files unchanged since. Its
   `fingerprint` comes along, so the host's FreeBSD identity is the source's
-  and the planner deals it FreeBSD units. Run 2026-11-27: copland, cage and
+  and the planner deals it FreeBSD units. *Since 2026-12-23* `--builder`
+  mends only the two hosts that keep the builder (`BUILDER_HOSTS` in
+  `stick/img_seed.py`), or a HOST named alone: with `--seeded` or several
+  hosts the others are left without it, which is said, and `--check` calls
+  none of them unready for it. Run 2026-11-27: copland, cage and
   czerny seeded (Linux and media), copland's builder copied (17 files
   checked); `--check` says all four non-reference build hosts ready, and
   `img-round.sh plan --full all` puts linux on copland and finds copland able
@@ -2568,7 +2574,12 @@ refusal's wording), `t2lib/img.py` and `img/boot.sh` (width), and
    is its own folder (§3.2), so FreeBSD units go only where the fingerprint
    matches the plan's. Publishing the builder to vm-store, or rebuilding it
    from `builder-setup.sh` on each host, would let FreeBSD spread like the
-   rest. That is not part of the seven.
+   rest. That is not part of the seven. *Settled 2026-12-23 (the user): it
+   is not spread.* The builder, about 60 GiB, is kept on Chopin and Czerny
+   only (`BUILDER_HOSTS` in `stick/img_seed.py`), with one fingerprint, and
+   was removed from the other hosts, whose `vms/freebsd15-builder` dangles.
+   The planner refuses those ("no freebsd15-builder there") and deals the
+   FreeBSD unit to one of the two; `img-seed.sh --builder HOST` restores it.
 
 ## 16. Review of 2026-11-26
 

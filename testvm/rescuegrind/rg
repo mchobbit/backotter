@@ -73,6 +73,8 @@ Guards (the point of this tool):
     (--builder-wait, default 3600 s) until it is free; still held: exit 3.
     Snapshot builders get grind ports (2471-2475) so a grind build never
     collides with a real one's port.
+  - A host without P's builder (vms/BUILD_VM/*.qcow2; FreeBSD's is kept on two
+    hosts only, stick/img_seed.py) builds no P: refused at once, exit 2.
   - A grind build of P already under way (the grind's images/.lock-P held): exit 3.
 
 `l6 P` (rescuegrind1.md §4.6, L6: image hygiene) checks a set: the grind's images/P, the
@@ -157,6 +159,7 @@ import argparse
 import datetime
 import fcntl
 import fnmatch
+import glob
 import hashlib
 import importlib.machinery
 import importlib.util
@@ -530,6 +533,16 @@ def builder_of(stick, plat):
     return vm, pnum, mode, penv
 
 
+def builder_missing(w, plat, stick):
+    """Why PLAT can't be built on this host at all: its builder's disk isn't in vms/ (pick-host
+    --guest's rule), else None.  No wait mends it, so do_build refuses before cmp-run.sh's line."""
+    b = builder_of(stick, plat)
+    if b is None or any(os.path.isfile(q) for q in glob.glob(os.path.join(w.root, "vms", b[0], "*.qcow2"))):
+        return None
+    return (f"{socket.gethostname()} has no {b[0]} ({w.root}/vms/{b[0]}/*.qcow2), the VM that builds {plat}: "
+            f"build it on a host `testvm/pick-host --guest {b[0]}` names")
+
+
 def builder_busy(w, plat, stick, locks_file="/proc/locks"):
     """Why PLAT's build can't start now (its builder's lock or port, the grind's own lock), else
     None.  Read only."""
@@ -829,6 +842,9 @@ def do_build(w, plan, builder_wait=3600, dry=False, out=say):
         raise Refused(f"the grind world {w.root} isn't ready: rg world init --label {w.label}" +
                       (f" ({check_links_bad(w)})" if os.path.isdir(w.images) else ""))
     plat = plan["platform"]
+    why = builder_missing(w, plat, w.stick)
+    if why:
+        raise Refused(why)
     show_plan(plan, w)
     if dry:
         why = builder_busy(w, plat, w.stick)

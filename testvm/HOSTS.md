@@ -175,9 +175,9 @@ build role; so do the small hosts since 2026-11-14, but only a big one builds
 bko-holt (any build host may be promote-bins.sh's `--from` since 2026-11-27). Only Chopin has the fleet role (since 2026-11-13). Cinqcent is a
 cache host with every guest: most of its `vms/` entries are links into its
 vm-store cache (cap 150G, floor 50G), and the rest are full folders: the
-guests whose disks back kept qcow2 overlays outside `vms/`, the 21 versions
-published 2026-11-13 (relinked once Bigfoot has them), and
-freebsd15-builder (a link to imgbuild). A publish reaches its links itself:
+guests whose disks back kept qcow2 overlays outside `vms/`, and the 21
+versions published 2026-11-13 (relinked once Bigfoot has them). A publish
+reaches its links itself:
 Chopin's `vm-store publish` runs `vm-store link` on each cache host for the
 guests it moved, and `vm-store status --farm` on Chopin shows any host left
 behind. vm-update doesn't reach them, and link never replaces a full
@@ -195,6 +195,15 @@ the CN600's mkfs options; rsync -aHAXS, checksum compare 0 differences;
 fstab backup `/etc/fstab.bak-20261128-sk900`). The CN600 sits in a USB
 enclosure, relabelled `cinq-fast-us`, and nothing mounts it; the cache's
 cap and floor are unchanged.
+
+**The FreeBSD image builder**, `vms/freebsd15-builder` (a link to
+`/bkoscratch/imgbuild/vms`, about 60 GiB), is kept on two hosts only since
+2026-12-23 (the user): Chopin, the image round's reference, and Czerny. The
+one record of them is `BUILDER_HOSTS` in `stick/img_seed.py`. On the other
+hosts the link dangles, which is as it should be: an image round deals its
+FreeBSD unit to one of the two, `rg build freebsd` refuses any other host, and
+`testvm/pick-host --all --guest freebsd15-builder` names them. To have it on
+another host again: `stick/img-seed.sh --builder HOST`, that host named alone.
 
 vm-update updates every guest it can reach over SSH. Sculpt OS
 (`sculpt2610`) has no sshd: its `no-ssh` makes vm-update refuse it, and
@@ -702,9 +711,10 @@ other sessions' runs.
      Without it `caps.netbsd_build` is false.
    - `bash stick/zig-tools.sh --install` as `m` on the host (zig and
      cargo-zigbuild for arm64 builds).
-   - `stick/img-seed.sh --check NAME`, then `stick/img-seed.sh --media
-     --builder NAME` from the Mac (docs/design/img-speed.md §5.1): the Linux
-     image's slim and ISO, img-media, and vms/freebsd15-builder.
+   - `stick/img-seed.sh --check NAME`, then `stick/img-seed.sh --media NAME`
+     from the Mac (docs/design/img-speed.md §5.1): the Linux image's slim and
+     ISO, and img-media. No `--builder`: Chopin and Czerny alone keep
+     vms/freebsd15-builder ("Big and small hosts" above).
 7. **Binaries.** First run `testvm/promote-bins.sh --dry-run NAME`, then
    `testvm/promote-bins.sh NAME`. This copies bko-bin, cmp-bin and holt-bin
    from Chopin, each file checked by sha256. Then, for each round still in use,

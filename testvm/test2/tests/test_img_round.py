@@ -421,6 +421,23 @@ class Hosts(unittest.TestCase):
         self.assertEqual(sorted(h for h, w in r["able"].items() if w is None), ["chopin", "cinqcent"])
         self.assertIn("builder freebsd15-builder", r["able"]["cage"])
 
+    def test_freebsd_goes_only_where_its_builder_is(self):
+        """The builder is kept on two hosts (stick/img_seed.py): no other gets the unit, nor any
+        when the reference lacks it too and so compares equal (it would fail late in img-one.sh)."""
+        g, rows, _ = fresh_world()
+        for h in BUILDERS:
+            fp = sha("fp") if h in ("chopin", "czerny") else None
+            g[h]["facts"]["digests"]["freebsd"] = dig("freebsd", builder={"vm": "freebsd15-builder",
+                                                                        "kind": "fingerprint", "sha256": fp})
+        opts = {"full": {"freebsd"}, "no_refresh": False}
+        r = plan(g, rows, opts=opts)["platforms"]["freebsd"]
+        self.assertEqual(sorted(h for h, w in r["able"].items() if w is None), ["chopin", "czerny"])
+        self.assertIn(r["host"], ("chopin", "czerny"))
+        self.assertEqual(r["able"]["cage"], "no freebsd15-builder there (no fingerprint)")
+        p = plan(g, rows, ref="cage", opts=opts)
+        self.assertEqual([u["platform"] for d in p["deal"] for u in d["units"] if u["platform"] == "freebsd"], [])
+        self.assertEqual([x["platform"] for x in p["left"]], ["freebsd"])
+
     def test_the_media_dont_refuse_a_host_nor_move_the_base(self):
         g, rows, _ = fresh_world()
         g["copland"]["facts"]["digests"]["netbsd"] = dig("netbsd", media=None)    # no MEDIA there yet

@@ -259,6 +259,9 @@ img-one.sh runs with `BKO_WORK`, `BKO_IMG_DIR`, `BKO_HOLT_BIN`,
 `BKO_RESCUE_BIN` and `S` pointing there (2.2). Its `images/.lock-P` is the
 grind's, so it never blocks the farm's pins. The FreeBSD builder's lock is
 shared (2.3): a grind FreeBSD build waits for, and delays, any real one.
+Since 2026-12-23 that builder is on two hosts only (testvm/HOSTS.md): `rg
+build freebsd` on another is refused at once (exit 2), and
+`testvm/pick-host --all --guest freebsd15-builder` names the two.
 
 As built (RG1-1, from the code): the links are read only but for what
 every real build writes there too. Through `vms/`, a FreeBSD build holds

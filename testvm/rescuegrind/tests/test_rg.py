@@ -80,6 +80,8 @@ class Base(unittest.TestCase):
         for d in ("images/linux/test", "images/haiku/test", "bko-bin", "vms/haiku6", "vms/netbsd11",
                   "vms/freebsd15-builder", "img-media", "holt-bin"):
             os.makedirs(os.path.join(self.real, d))
+        for g, q in (("haiku6", "haiku6"), ("netbsd11", "netbsd11"), ("freebsd15-builder", "freebsd15")):
+            write(os.path.join(self.real, "vms", g, q + ".qcow2"), "disk")
         os.symlink(os.path.join(self.t, "imgbuild-server"), os.path.join(self.real, "server"))
         os.makedirs(os.path.join(self.t, "imgbuild-server"))
         self.make_real_set("linux")
@@ -426,6 +428,24 @@ class Build(Base):
         self.assertEqual(rc, 7, out + err)
         self.assertIn("THE REAL IMAGES CHANGED", err)
         self.assertIn("linux/test/backotter-live-linux-real-amd64.img", err)
+
+    def test_a_host_without_the_builder_refuses_at_once(self):
+        """FreeBSD's builder is kept on two hosts; on the others vms/freebsd15-builder dangles."""
+        w = self.init()
+        self.assertIsNone(rg.builder_missing(w, "freebsd", w.stick))
+        b = os.path.join(self.real, "vms", "freebsd15-builder")
+        shutil.rmtree(b)
+        os.symlink(os.path.join(self.t, "imgbuild", "vms", "freebsd15-builder"), b)
+        for more in ([], ["--dry-run"]):
+            rc, out, err = self.cli("build", "freebsd", "--label", "t", "--tree", self.tree, "--run", "b4", *more,
+                                    extra={"RG_TEST_RESERVE": os.path.join(self.t, "res")})
+            self.assertEqual(rc, 2, out + err)
+            self.assertIn("has no freebsd15-builder", err)
+            self.assertIn("testvm/pick-host --guest freebsd15-builder", err)
+        self.assertFalse(os.path.exists(os.path.join(self.t, "res")))   # (never in cmp-run.sh's line)
+        self.assertFalse(os.listdir(self.ram))
+        for p in ("linux", "haiku", "netbsd"):     # (the other platforms build there as before)
+            self.assertIsNone(rg.builder_missing(w, p, w.stick), p)
 
     def test_not_initialised(self):
         rc, _, err = self.cli("build", "linux", "--label", "t", "--tree", self.tree)

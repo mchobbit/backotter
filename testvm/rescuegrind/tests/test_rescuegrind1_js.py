@@ -53,6 +53,8 @@ class Script(unittest.TestCase):
         self.assertTrue(start["never_push"])
         self.assertFalse(start["merge"])
         calls = {c["label"]: c for c in d["calls"]}
+        for x in ("c0:start", "c0:build", "freeze:start"):   # (what seeds or builds: FreeBSD's builder is on two hosts)
+            self.assertTrue(calls[x]["fbsd"], x)
         # cycle 0: all seven built, the whole matrix due; L3 and L5 on Linux only
         self.assertEqual(len(json.loads(calls["c0:build"]["plats"])), 7)
         w0 = set(calls["c0:run"]["words"])

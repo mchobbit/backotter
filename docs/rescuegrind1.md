@@ -108,7 +108,9 @@ Example: "until Sunday 16:00" (+0100) on Thu 2026-12-17: report_by
    the platforms the fixers' commits touch: a refresh when only `holt/src`
    or `rescue/src` moved, a full build when `stick/` did. At most
    `max_builds`. `rg --host H build P [--refresh]`, then `rg fanout` to the
-   hosts that test it. A failed build is a bug entry (kind `image`). Exit 7
+   hosts that test it. FreeBSD builds only on the two hosts that keep its
+   builder (`testvm/pick-host --all --guest freebsd15-builder`; `rg` refuses
+   another, exit 2). A failed build is a bug entry (kind `image`). Exit 7
    (the real images changed) stops everything.
 4. **Run** (light). Cycle 0: the whole matrix of the layers that are on.
    Later: each rebuilt platform's smoke (L1, L6) and the cells the fixers

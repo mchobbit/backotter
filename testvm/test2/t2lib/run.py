@@ -1275,7 +1275,7 @@ class StopEngine:
     """Runners feed it each cell's result as it lands:
 
         feed({cell, family, part ("fast"/"slow" for gate layers, else None), verdict, class,
-              needs {need: v}, os, host, flake, net, host_lost})
+              needs {need: v}, os, host, flake, net, host_lost, first})
                                                                net: a harness result stalled on the
                                                                network, the family's own stop at
                                                                harness_max, never the run-wide count;
@@ -1285,6 +1285,8 @@ class StopEngine:
                                                                rule (the runner requeues it once);
                                                                lost_again: why it was lost on a second
                                                                host after that requeue: it counts
+                                                               first: why a FAIL of it stops what
+                                                               hasn't started (Planner.first_wave)
         feed_seen(host, seen)                                  a look at HOST (HostWatch.feed): the host
                                                                rule's holds; a hold that lasts is stop-starts
         feed_host(host, swap_out_bytes=..., ours_bytes=..., allowed=..., kept=...)
@@ -1399,6 +1401,10 @@ class StopEngine:
             if not self.stop_starts:
                 self.stop_starts = True
                 out = self._worse(out, self._stop("stop-starts", f"slow gate {res.get('cell')} {verdict}"))
+        elif res.get("first") and verdict in FAILING and klass != "known-flake" and not self.stop_starts:
+            self.stop_starts = True
+            out = self._worse(out, self._stop("stop-starts", f"first wave: {res.get('cell')} {verdict} ({res['first']}): "
+                                                             "the cells not started stay due"))
         if klass in ("harness", "lost") and res.get("lost_again") and verdict not in FAILING:
             # its host went away under it again, on another host than the first time (the runner
             # requeues once): two hosts lost under one cell is the cell's as much as theirs, so it

@@ -51,8 +51,9 @@ the copy on each host, write_cells(), replan(), the StopEngine).  In order:
   3. cells.json on every host (RunState.write_cells, the rekeyed plan: R1).
   4. The queue: the due cells' GVs as todo lines on the queue host's (queue_host: the
      run's default host first, then hosts.tie_key's order, kept in holt.json: F15)
-     /bkoscratch/holttest1d/queue/RUN/todo, canaries first, then the guests whose
-     golden plan changed, then the rest, each part biggest first
+     /bkoscratch/holttest1d/queue/RUN/todo, canaries and the plan's first wave first
+     (Planner.first_wave), then the guests whose golden plan changed, then the rest,
+     each part biggest first
      (ht1-queue.sh --order), its +img and +rescue lines among themselves longest first
      (img_longest_first); a runner on every host from the copy, as m,
      detached (BASEPORT 2600, MAXJOBS the host's holt_jobs in testvm/hosts.json, 3 by
@@ -71,7 +72,8 @@ the copy on each host, write_cells(), replan(), the StopEngine).  In order:
      (1800 s; 0: no rule) has hung, as copland's did on 2026-11-27: the queue's stop is
      touched on its host alone and a problem names it (idle_check).  Every new done row's ledger row
      feeds the stop rules (stop-os OS takes that OS's lines out of the todo, an
-     offline guest being an OS of its own; stop-starts, stop-family and stop-run
+     offline guest being an OS of its own; stop-starts, a FAIL of the first wave
+     among them, stop-family and stop-run
      touch /bkoscratch/holttest1d/queue/RUN/stop on every host, the file ht1-queue.sh
      reads; not HOST_ROOT/runs/RUN/stop).  Ctrl-C, TERM or HUP on the Mac's t2 (in the
      main thread: a composite's child has its guards) writes that stop too, its line
@@ -327,14 +329,14 @@ def holt_build_hosts(hosts, table=None):
     return [h for h in hosts if h in role]
 
 
-def order_groups(pcs):
-    """The due cells in three parts: the canaries (canary:plumbing, canary:host), the guests
-    whose golden plan changed (holt:plan-diff, holt:variants), the rest.  ht1-queue.sh
-    --order then puts each part biggest first."""
+def order_groups(pcs, wave=()):
+    """The due cells in three parts: the canaries (canary:plumbing, canary:host) and the first
+    wave (WAVE: Planner.first_wave's cells), the guests whose golden plan changed (holt:plan-diff,
+    holt:variants), the rest.  ht1-queue.sh --order then puts each part biggest first."""
     first, diff, rest = [], [], []
     for pc in pcs:
         rule = pc.rule or ""
-        if rule.startswith("canary:"):
+        if rule.startswith("canary:") or pc.cell in wave:
             first.append(pc.cell)
         elif rule in ("holt:plan-diff", "holt:variants") or any("holt:plan-diff" in r for r in pc.reasons or ()):
             diff.append(pc.cell)
@@ -1665,11 +1667,12 @@ class Runner:
         if not q.get("todo_written"):
             lines = []
             walls = {todo_line(pc.cell): (getattr(pc, "est", None) or {}).get("wall_s") for pc in pcs}
-            for part in order_groups(pcs):
+            wave = getattr(self.plan, "first", None) or {}
+            for part in order_groups(pcs, wave):
                 lines += img_longest_first(self.remote.order(self.qhost, self.tool(self.qhost, "ht1-queue.sh"),
                                                              [todo_line(c) for c in part]), walls)
             self.remote.write(self.qhost, f"{QUEUE}/{qrun}/todo", "".join(x + "\n" for x in lines))
-            q.update(todo=lines, todo_written=utc_now())
+            q.update(todo=lines, todo_written=utc_now(), first=dict(wave))
             q.setdefault("runners", {})
             self.state.save()
         q.setdefault("runners", {})
@@ -1854,7 +1857,8 @@ class Runner:
     def feed(self, row, host):
         res = {"cell": row.get("cell"), "family": "holt", "part": None, "verdict": row.get("verdict"),
                "class": row.get("class"), "needs": row.get("needs") or {}, "os": os_of(self.sf, row.get("cell") or ""),
-               "host": host, "flake": row.get("class") == "known-flake", "start": row.get("start"), "end": row.get("t")}
+               "host": host, "flake": row.get("class") == "known-flake", "start": row.get("start"), "end": row.get("t"),
+               "first": self.first_why(row)}
         try:
             res["host_lost"] = self.judge_lost(row, host)
         except Exception:   # noqa: BLE001 - a rule that can't be asked: the row counts as it would
@@ -1863,6 +1867,13 @@ class Runner:
             return self.rs.stops.feed(res)
         except Exception:   # a stop engine that fails stops nothing
             return "ok"
+
+    def first_why(self, row):
+        """Why a FAIL of ROW's cell stops what hasn't started, or None: by the plan's first wave
+        as its queue's todo was made."""
+        o = (row.get("origin") or "").split(":")        # ht1:QRUN:GV:ATTEMPT
+        q = (self.state["queues"] or {}).get(o[1] if len(o) > 1 else None) or {}
+        return (q.get("first") or {}).get(row.get("cell"))
 
     def act(self, qrun, what):
         """A stop rule's answer for queue QRUN."""

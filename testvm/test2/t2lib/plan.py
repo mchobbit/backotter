@@ -317,6 +317,7 @@ class Plan:
         self.notes = []
         self.header = {}
         self.classes = []       # [{class, rep, members}]
+        self.first = {}         # holt: {cell: why its FAIL stops the rest, or None}: Planner.first_wave
         self.unmapped = []
         self.set = None         # the binaries' set: {name, dir, pending, round}
         self.options = {}       # what resume needs back: extra_due, identity_bad, gate_fresh
@@ -1738,11 +1739,15 @@ class Planner:
                 continue
             if r.get("key") == v.P.get("key") and t(r) > t(v.P):
                 return r
-            if v.family in OWN_FAILS and r.get("kind") == "run" and self.valid(r)[1] \
-                    and (own is None or t(r) > t(own)) and r.get("rule") not in BY_HAND \
-                    and not (r.get("extra") or {}).get("to_class_only") and not self.known_flake(v, r):
+            if v.family in OWN_FAILS and (own is None or t(r) > t(own)) and self.own_fail(v, r):
                 return r
         return None
+
+    def own_fail(self, v, r):
+        """Whether R is a FAIL of V's own that counts at any key (failed_since says which don't)."""
+        return r.get("kind") == "run" and r.get("verdict") in ("FAIL", "FLAKY-FAIL") and self.valid(r)[1] \
+            and r.get("rule") not in BY_HAND and not (r.get("extra") or {}).get("to_class_only") \
+            and not self.known_flake(v, r)
 
     def known_flake(self, v, r):
         """Whether R's FAILs are a known flake: marked so (SticTest2), or by the flakes file as it is now."""
@@ -2664,6 +2669,37 @@ class Planner:
             return "due", "holt:variants", f"{v.name}'s golden plan changed in {', '.join(sorted(set(base) & vst)) or 'stages unknown'}"
         return "none", None, why + "; the variant's plans are unchanged"
 
+    def first_wave(self, views):
+        """What a run starts first when many cells are due by holt:code (holt.first_wave's cells or
+        more; else {}): {cell: why a FAIL of it stops the others, or None: it only goes first}, the
+        due holt.canaries and the due cells that failed last (one that never passed, too).  Those stop
+        nothing where one more FAIL says nothing of the change: at a key they failed at (so the same
+        word again runs the rest), after a rerun that passed, once more than its fails runs have
+        FAILed since their last PASS, or a +rescue cell's, which may be bko-rescue's own."""
+        wave = self.cls["holt"].get("first_wave")
+        due = [v for v in views if v.pc.status == "due"]
+        code = {v.cell for v in due if v.pc.rule == "holt:code"}
+        if not wave or len(code) < wave["cells"]:
+            return {}
+        first = {c: "a canary" for c in self.canaries("holt") if c in code}
+        for v in due:
+            fails = []      # (its own runs' since the last that passed, newest first)
+            for r in v.rows:
+                if r.get("kind") == "run" and pass_like(r):
+                    break
+                if self.own_fail(v, r):
+                    fails.append(r)
+            if fails:
+                news = v.variant != "rescue" and fails[0].get("verdict") == "FAIL" \
+                    and fails[0].get("key") not in v.pc.keys.values() and len({r.get("run") for r in fails}) <= wave["fails"]
+                first[v.cell] = f"it failed last, too: {fails[0].get('id')}" if news else None
+        stops, only = ([c[5:] for c in sorted(first) if bool(first[c]) == x] for x in (True, False))
+        says = [f"{', '.join(stops)} start first, and a FAIL of one stops the rest"] if stops else []
+        says += [f"{', '.join(only)} failed before: first too, but they stop nothing"] if only else []
+        if says:
+            self.notes.append(f"first wave ({len(code)} cells are due by holt:code): " + "; ".join(says))
+        return first
+
     def unshipped(self, commit, dirty, ch):
         """({path: why} of CH, what differs under holt/ since a row's tree (COMMIT, DIRTY), that changes
         nothing of bko-holt's program, why nothing can be left out or None): rustcode.py.  None is
@@ -3049,6 +3085,8 @@ class Planner:
             self.notes.append("inputs differ between hosts (a row counts only for the host whose key it matches): "
                               + "; ".join(differ[:10]) + (f"; +{len(differ) - 10} more" if len(differ) > 10 else ""))
         self.plan.cells = [v.pc for v in views]
+        if self.fam == "holt":
+            self.plan.first = self.first_wave(views)
         self.estimate(views)
         self.header()
         return self.plan
@@ -3301,6 +3339,10 @@ def check_classes(ctx, holt_names=None, notes=None):
             g, _, var = cell.partition("+")
             if g not in h.get("families", {}).get(x, ()) or g not in h.get("variants", {}).get(var, ()):
                 errs.append(f"holt: family_variants {x}: {cell} isn't a variant of that family's guest")
+    fw = h.get("first_wave")
+    if fw is not None and not (isinstance(fw, dict) and set(fw) == {"cells", "fails"}
+                               and all(type(x) is int and x > 0 for x in fw.values())):
+        errs.append("holt.first_wave: cells and fails, two numbers over 0 (or leave it out: no first wave)")
     for g in list(h.get("canaries", [])) + list(h.get("pins", {})) + list(h.get("uefi", [])):
         if g not in src:
             errs.append(f"holt: {g} (canary, pin or uefi) is no source")

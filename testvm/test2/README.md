@@ -290,7 +290,8 @@ source commits didn't is never carried, but under dfly-image.
 `stic.classes`, `stic.alone`, `stic.canaries` (9, one per run style),
 `holt.families` (decision 11; devuan6 in none), `holt.family_variants`,
 `holt.variants`, `holt.pins`, `holt.uefi` (R17: a UEFI source keys only on hosts with
-rescuer-uefi.qcow2), `holt.canaries`, `holt.rescuer_panel`, `holt.rustic_panel`,
+rescuer-uefi.qcow2), `holt.canaries`, `holt.first_wave` (the stop rules, below),
+`holt.rescuer_panel`, `holt.rustic_panel`,
 `holt.plan_visible`, `holt.img_panel` (ImgTest2's panel: the `+img` guests per image, and a
 `blocked` reason where one can't pass), `holt.rescue` (the `+rescue` cells: the bko-holt files that
 make them due, the day from which an image needs one), `guest.canaries` (GuestTest2's, after a plumbing or
@@ -536,6 +537,14 @@ policy.stop.write_budget_x x budget.run_gb) start nothing new.
 `--harness-stop N` (or `T2_HARNESS_STOP=N`) on a word or `t2 resume`: N harness-class results
 stop the run in place of policy.stop.harness_results, for every family and a composite's children,
 entering no key; run.log and the report say `harness stop: N (override; policy P)`.
+HoltTest2's first wave (`holt.first_wave`, since 2026-12-23): with 20 cells or more due by
+`holt:code`, `holt.canaries` and the due cells that failed last start first (the others fill
+the free slots at once: a wave that passes loses no time), and a FAIL of one starts nothing
+new.  What hasn't started stays due: the fix makes all of it due again anyway.  A cell that
+failed before stops nothing where one more FAIL says nothing of the change: at a key it
+failed at (so the same word again runs the rest), after a rerun that passed, once more than
+2 runs (`fails`) have FAILed since its last PASS, or a `+rescue` cell's, which may be
+bko-rescue's own.  The plan's `first wave` note names them all.
 The swap rule is per host (run.py's `HostHolds`, since 2026-11-18): a host whose swap-out
 over the last 10 min is over 1 GiB is held, and only it: nothing new starts there, its
 running jobs go on, and its queued cells go to the other hosts that can take them under

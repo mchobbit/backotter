@@ -202,7 +202,8 @@ physical testbeds.
      controller pids, each matched to its lock file) so the freeze has the
      farm.
    - **Classify** (light model): read each run's rows. A run that stopped
-     early (harness stop, host loss): rerun only its unfinished cells by name
+     early (harness stop, host loss; not HoltTest2's `first wave`, whose rest
+     waits for the fix): rerun only its unfinished cells by name
      from loop-wt with `--harness-stop 4`, before the cutoff, and wait. Every
      non-PASS row (FAIL, FLAKY-FAIL, HARNESS, LOST, invalid, stop) gets a
      kind: bug, flake, lines-only, harness, upstream, infra. Auto-accept a

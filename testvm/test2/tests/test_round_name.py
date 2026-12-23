@@ -215,6 +215,25 @@ class DistOnly(Base):
         self.assertNotIn("the other build there under", r.stdout)
         self.assertIn("No other host asked holds another build of roundr1.", r.stdout)
 
+    def test_an_arm64_hosts_other_build_is_refused_or_replaced(self):
+        """The arm64 host gets only linux-arm64/, and gives up only another build's directories."""
+        b = RD.round_bin(self.w)
+        for n in ("restic", "rustic"):
+            self.w.put("chopin", f"{b}/linux-arm64/{n}-bko", f"{n} arm64\n", 0o755)
+            self.w.put("chopin", f"{b}/linux-arm64/{n}-commit", self.w.read("chopin", f"{b}/linux/{n}-commit"))
+        self.w.put("chopin", f"{b}/linux-arm64/SHA256SUMS", self.w.sums("chopin", f"{b}/linux-arm64"))
+        self.w.put("chopin", f"{b}/SHA256SUMS", self.w.sums("chopin", b))
+        hold(self.w, "bigfoot", "r1", OLD, dirs=("linux-arm64", "linux"))
+        self.w.put("bigfoot", f"{W}/roundr1/holt-bin/bko-holt", "not build-round.sh's\n")
+        r = self.br("--dist-hosts", "bigfoot", "r1")
+        self.refused(r, "bigfoot")
+        r = self.br("--replace", "--dist-hosts", "bigfoot", "r1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.w.files("bigfoot", f"{W}/roundr1"),
+                         {"holt-bin/bko-holt": "not build-round.sh's\n",
+                          **{f"bin/linux-arm64/{f}": t for f, t in self.w.files("chopin", f"{b}/linux-arm64").items()}})
+        self.assertIn("No other host asked holds another build of roundr1.", r.stdout)
+
     def test_a_source_that_doesnt_check_replaces_nothing(self):
         b = RD.round_bin(self.w)
         self.w.put("chopin", f"{b}/linux/rustic-bko", "changed after SHA256SUMS\n")

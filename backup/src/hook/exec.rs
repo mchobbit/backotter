@@ -294,8 +294,9 @@ fn kill_group(pid: i32, sig: std::ffi::c_int) {
 /// PID's process group, start time and whether it is a zombie, from
 /// `PROC/PID/stat` (Linux's).
 fn stat_of(proc: &Path, pid: &str) -> Option<(i32, u64, bool)> {
-    let s = std::fs::read_to_string(proc.join(pid).join("stat")).ok()?;
-    // pid (comm) state ppid pgrp ...: comm may hold spaces and ')'.
+    let s = crate::ns::read_lossy(proc.join(pid).join("stat")).ok()?;
+    // pid (comm) state ppid pgrp ...: comm may hold any byte, spaces and
+    // ')' too.
     let f: Vec<&str> = s.rsplit_once(')')?.1.split_whitespace().collect();
     let zombie = matches!(f.first().copied(), Some("Z" | "X"));
     Some((f.get(2)?.parse().ok()?, f.get(19)?.parse().ok()?, zombie))
@@ -1120,6 +1121,29 @@ mod tests {
         stat(500, "new", "S", 500, 2000);
         assert!(members(p, g).is_empty());
         assert!(members(p, Group { pgid: 1, start: 0 }).is_empty());
+    }
+
+    /// A process's name is any 15 bytes: a script's longer one cut inside a
+    /// letter, one with a `)`, spaces and a line's end in it.
+    #[test]
+    fn a_process_s_name_is_any_bytes() {
+        let t = bko_holt::testutil::TempDir::new("bkob-hook-comm");
+        std::fs::create_dir(t.path().join("500")).unwrap();
+        for comm in [
+            &b"\xd1\x80\xd0\xb5\xd0\xb7\xd0\xb5\xd1\x80\xd0\xb2\xd0\xbd\xd0"[..],
+            b"\xe9) Z 1 2 3 (",
+            b") Z 1\n) R",
+        ] {
+            let after = b") S 1 400 400 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 1000 0\n";
+            let stat = [&b"500 ("[..], comm, after].concat();
+            std::fs::write(t.path().join("500/stat"), stat).unwrap();
+            assert_eq!(
+                stat_of(t.path(), "500"),
+                Some((400, 1000, false)),
+                "{}",
+                comm.escape_ascii()
+            );
+        }
     }
 
     #[test]

@@ -303,7 +303,7 @@ pub fn read_procs(proc: &Path, me: u32) -> Vec<Proc> {
         }
         let dir = proc.join(pid);
         let comm = comm_of(pid);
-        let Ok(cgroup) = std::fs::read_to_string(dir.join("cgroup")) else {
+        let Ok(cgroup) = crate::ns::read_lossy(dir.join("cgroup")) else {
             continue;
         };
         let server = server_kind(&comm).is_some();
@@ -687,6 +687,9 @@ mod tests {
         let d = mk("200", "gitea", "0::/system.slice/gitea.service\n", "1");
         std::os::unix::fs::symlink("/var/lib/gitea/gitea.db-wal", d.join("fd/7")).unwrap();
         std::os::unix::fs::symlink("/var/lib/gitea/gitea.db", d.join("fd/6")).unwrap();
+        // Below a cgroup named in Latin-1.
+        let latin1 = b"0::/caf\xe9/system.slice/gitea.service\n";
+        std::fs::write(proc.join("200/cgroup"), latin1).unwrap();
         mk("300", "me", "0::/system.slice/gitea.service\n", "1");
         std::fs::write(proc.join("self"), "").unwrap();
         let procs = read_procs(proc, 300);

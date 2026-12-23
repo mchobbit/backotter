@@ -240,8 +240,14 @@ mod linux {
 
     /// Whether process PID runs as root (effective user ID 0).
     pub fn pid_root(pid: i64) -> bool {
+        root_under(Path::new("/proc"), pid)
+    }
+
+    /// `pid_root`, with PROC for `/proc`.
+    pub(super) fn root_under(proc: &Path, pid: i64) -> bool {
         pid > 0
-            && std::fs::read_to_string(format!("/proc/{pid}/status")).is_ok_and(|t| status_root(&t))
+            && crate::ns::read_lossy(proc.join(format!("{pid}/status")))
+                .is_ok_and(|t| status_root(&t))
     }
 
     /// The device of the mount the open file F is on (its `mnt_id` in
@@ -429,6 +435,21 @@ mod tests {
         assert!(status_root("Name:\tx\nUid:\t1000\t0\t0\t0\n"));
         assert!(!status_root("Name:\tx\nUid:\t0\t1000\t1000\t1000\n"));
         assert!(!status_root(""));
+    }
+
+    /// A process whose name the kernel cut inside a letter.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_owner_whatever_the_name() {
+        let t = bko_holt::testutil::TempDir::new("bkob-busy-comm");
+        std::fs::create_dir(t.path().join("42")).unwrap();
+        for (euid, root) in [(0, true), (1000, false)] {
+            let ids = format!("Umask:\t0022\nUid:\t1000\t{euid}\t0\t0\n");
+            let status = [&b"Name:\tmise-a-jour-d\xc3\n"[..], ids.as_bytes()].concat();
+            std::fs::write(t.path().join("42/status"), status).unwrap();
+            assert_eq!(linux::root_under(t.path(), 42), root, "{euid}");
+        }
+        assert!(!linux::root_under(t.path(), 43));
     }
 
     #[test]

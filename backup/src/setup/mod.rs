@@ -1855,10 +1855,7 @@ mod tests {
         });
         assert!(stays.unwrap());
         let ids: Vec<LeftOutId> = lo.into_iter().map(|l| l.id).collect();
-        assert_eq!(
-            ids,
-            [LeftOutId::Uuid("n-1".into()), held(partuuid(22))]
-        );
+        assert_eq!(ids, [LeftOutId::Uuid("n-1".into()), held(partuuid(22))]);
         // What it left out on a partition that has something else on it now
         // is asked about as new: Enter leaves nothing out.
         let nothing_there = [LeftOut {

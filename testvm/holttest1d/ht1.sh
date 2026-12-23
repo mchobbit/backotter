@@ -255,8 +255,8 @@ fi
 # t2-only: json
 # "json" (docs/design/holt-json.md, "Testing"; RT10j) is a plain run whose
 # rebuild and verify run again with --json (ht1-json.sh), in a directory of
-# its own, GUEST-json.  (No Test2 cell is a json one: these blocks key no
-# cell, and do nothing in any other run.)
+# its own, GUEST-json: HoltTest2's GUEST+json cells.  (Only those cells key
+# these blocks, and they do nothing in any other run.)
 JSON_RUN=""
 [[ $VARIANT != json ]] || JSON_RUN=1 VARIANT=""
 # t2-only-end

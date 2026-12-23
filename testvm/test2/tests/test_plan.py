@@ -37,7 +37,8 @@ STIC = [g for g in world.stic_guests() if not g.endswith("-arm64")]
 N_STIC = len(STIC)
 N_STIC_LINUX = sum(1 for g in STIC if g not in world.STIC_OS)
 N_RESCUE = 7    # the +rescue cells, one per platform
-N_HOLT = 134 + N_RESCUE     # 116 sources, their 11 variant cells, the 7 +reformat-TYPE cells and those
+N_JSON = 2      # the +json cells: a source with key files on Linux and on FreeBSD
+N_HOLT = 134 + N_RESCUE + N_JSON    # 116 sources, their 11 variant cells, the 7 +reformat-TYPE cells and those
 
 
 def by(p):
@@ -400,7 +401,7 @@ class Holt(WorldCase):
     def test_code_no_plan_shows_all_87(self):
         self.w.edit("holt/src/load/exec.rs", "// runs the plan, changed\n", commit=True)
         p = self.w.plan("HoltTest2 plan", self.r_holt)
-        self.assertEqual(sum(1 for c in p.cells if c.rule == "holt:code"), N_HOLT - 11 - N_RESCUE)
+        self.assertEqual(sum(1 for c in p.cells if c.rule == "holt:code"), N_HOLT - 11 - N_RESCUE - N_JSON)
         self.assertEqual(st(p, "holt:debian13+oneshot")[0] in ("soft-stale", "due"), True)
         self.assertNotEqual(st(p, "holt:debian13+oneshot")[1], "holt:variants")
         # the variants of a guest whose golden plan changed in partition, assemble or close run
@@ -416,7 +417,7 @@ class Holt(WorldCase):
     def test_commands_rs_with_and_without_the_gate_row(self):
         self.w.edit("holt/src/load/commands.rs", "// prints the plan, changed\n", commit=True)
         p = self.w.plan("HoltTest2 plan", self.r_holt + self.r_gate)
-        self.assertEqual(sum(1 for c in p.cells if c.rule == "holt:code"), N_HOLT - 11 - N_RESCUE)
+        self.assertEqual(sum(1 for c in p.cells if c.rule == "holt:code"), N_HOLT - 11 - N_RESCUE - N_JSON)
         self.assertIn("plan diff not known", "; ".join(p.cell("holt:arch").reasons))
         g = self.w.plan("GateTest2 plan", self.r_gate)
         gh = self.w.row(g.cell("gate:holt"), "chopin", plan_=g, extra={"plan_diff": {
@@ -461,15 +462,16 @@ class Holt(WorldCase):
         self.assertEqual({c.cell for c in p.due()},
                          {"holt:debian13", "holt:debian13-zfs", "holt:debian13-stack", "holt:debian13-stack+bigger",
                           "holt:debian13+oneshot", "holt:debian13-stack+degraded", "holt:debian13+reformat-ext4", "holt:debian13+rescue",
-                          "holt:debian13-hostile", "holt:debian13-4kn"})
+                          "holt:debian13-stack+json", "holt:debian13-hostile", "holt:debian13-4kn"})
         self.assertTrue(all(c.rule == "holt:new" for c in p.due()))
 
     def test_harness_change_selects_that_kind(self):
         self.w.edit("testvm/holttest1d/ht1-bsd.sh", "# changed\n")
         p = self.w.plan("HoltTest2 plan", self.r_holt)
         due = {c.cell for c in p.due() if c.rule == "holt:harness"}
-        rescue = {f"holt:{g}+rescue" for g in json.loads(self.w.read("testvm/test2/classes.json"))["holt"]["variants"]["rescue"]}
-        self.assertEqual(due, {f"holt:{g}" for g in world.BSD_PLAT if g not in world.GUEST_ONLY} | (rescue - {"holt:debian13+rescue"}))
+        var = json.loads(self.w.read("testvm/test2/classes.json"))["holt"]["variants"]
+        own = {f"holt:{g}+{v}" for v in ("rescue", "json") for g in var[v]} - {"holt:debian13+rescue", "holt:debian13-stack+json"}
+        self.assertEqual(due, {f"holt:{g}" for g in world.BSD_PLAT if g not in world.GUEST_ONLY} | own)
 
     def test_pins_and_uefi_rescuer(self):
         # F11 (docs/design/img-speed.md): no pins; a one-time rescuer prep places by its file
@@ -703,7 +705,7 @@ class Estimates(unittest.TestCase):
             self.assertAlmostEqual(tsv[f"holt:{renamed.get(g, g)}"]["gm"], round(r["sec"] / 60, 2), places=2)
         fam = collections.defaultdict(float)
         for c, e in tsv.items():
-            if not c.endswith(("+img", "+rescue")) and "+reformat-" not in c and c not in ("holt:endeavouros", "holt:endeavouros-grub", "holt:manjaro",
+            if not c.endswith(("+img", "+rescue", "+json")) and "+reformat-" not in c and c not in ("holt:endeavouros", "holt:endeavouros-grub", "holt:manjaro",
                                                    "holt:ubuntu26-luks", "holt:chimera", "holt:kinoite44",
                                                    "holt:chimera-uefi", "holt:chimera-zfs", "holt:gentoo", "holt:gentoo-systemd",
                                                    "holt:cachyos-zfs", "holt:anduinos2", "holt:neon24", "holt:garuda", "holt:biglinux", "holt:proxmox9", "holt:proxmox9-mirror",
@@ -725,8 +727,9 @@ class Estimates(unittest.TestCase):
         # 116 sources and 11 variants (kubuntu2604's, pearos2611's, gentoo-btrfs's, deepin25's and rocky10-thinlvm's estimates until their first runs; kdelinux's from K7's HoltTest1 runs, tuxedo's from its tux1 run, ultramarine45's from its um1 run, steamos3's from its s7b, debian14's from its deb14a run, lubuntu2604's as kubuntu2604's until its lub1 wall is read, peppermint's as mx25's until pep1's is, sparky's from its spk1 run, gnomeos51's and gnomeos51-tpm's GN7's runs), and the five arm64 guests' (docs/design/arm64.md A6), and the 7
         # +reformat-TYPE cells' (rel11rf's HT_REFORMAT runs, 2026-11-21);
         # slackware15's and slackware15-uefi's are estimates until their first runs (slackware.md S4);
-        # the +rescue cells' are HoltTest1's HT_VARIANT=rescue runs (2026-12-20 and 22)
-        self.assertEqual(sum(1 for c in tsv if c.startswith("holt:") and not c.endswith("+img")), 139 + N_RESCUE)
+        # the +rescue cells' are HoltTest1's HT_VARIANT=rescue runs (2026-12-20 and 22), the +json ones' its
+        # HT_VARIANT=json runs (2026-11-24)
+        self.assertEqual(sum(1 for c in tsv if c.startswith("holt:") and not c.endswith("+img")), 139 + N_RESCUE + N_JSON)
         self.assertEqual(sum(1 for c in tsv if c.startswith("gate:")), 17)
 
     def test_pack_and_gate_wall(self):
@@ -1732,9 +1735,9 @@ class ClassTable(unittest.TestCase):
         h = ctx.classes["holt"]
         src = {g for f in h["families"].values() for g in f} | set(h["no_family"])
         self.assertEqual(len(src), 116)
-        self.assertEqual(sum(len(v) for k, v in h["variants"].items() if k != "rescue" and not k.startswith("reformat-")), 11)
+        self.assertEqual(sum(len(v) for k, v in h["variants"].items() if k not in ("rescue", "json") and not k.startswith("reformat-")), 11)
         self.assertEqual(sum(len(v) for k, v in h["variants"].items() if k.startswith("reformat-")), 7)
-        self.assertEqual(len(h["variants"]["rescue"]), N_RESCUE)
+        self.assertEqual([len(h["variants"][k]) for k in ("rescue", "json")], [N_RESCUE, N_JSON])
         self.assertEqual(sorted(set(world.GUESTS) - src), sorted(["aeon", "freebsd15-builder", "freebsd15-ufs"] + list(world.GUEST_ONLY)))
 
     def test_check_catches_errors(self):

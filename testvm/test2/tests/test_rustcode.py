@@ -353,11 +353,17 @@ class Rule(unittest.TestCase):
         self.assertEqual(self.rules()[0], {("due", "holt:code")})
 
     def test_a_change_of_the_program_is_due(self):
-        self.change(EXEC, "a()", "b()")
+        load = "holt/src/load.rs"
+        self.change(load, "mod exec;", "mod exec;\nfn more() {}")
         self.change(TESTS, "fn t() {}", "fn t() { assert!(true); }")
         got, p = self.rules()
         self.assertEqual(got, {("due", "holt:code")})
-        self.assertEqual(p.cell("holt:debian13").reasons, [f"holt code changed: {TESTS}, {EXEC}"])
+        self.assertEqual(p.cell("holt:debian13").reasons, [f"holt code changed: {load}, {TESTS}"])
+        # (a protocol file of the +rescue or +json cells among them: every file is read, and the test code not named)
+        self.change(EXEC, "a()", "b()")
+        got, p = self.rules()
+        self.assertEqual(got, {("due", "holt:code")})
+        self.assertEqual(p.cell("holt:debian13").reasons, [f"holt code changed: {load}, {EXEC}"])
 
     def test_comments_beside_a_plan_visible_change_leave_it_plan_visible(self):
         """(A comment in exec.rs made it a change of code no plan shows: every cell.)"""
@@ -378,6 +384,16 @@ class Rule(unittest.TestCase):
         self.assertEqual((got, p.cell("holt:debian13+rescue").status), ({("due", "holt:code")}, "soft-stale"))
         self.change(JSONOUT, "a()", "b()")
         self.assertEqual(self.rules()[1].cell("holt:debian13+rescue").rule, "holt:protocol")
+
+    def test_a_json_cell_too(self):
+        """(holt.json.protocol: exec.rs too)"""
+        self.change("holt/src/load.rs", "mod exec;", "mod exec;\nfn more() {}")
+        self.change(EXEC, "fn exec", "// what it does\nfn exec")
+        got, p = self.rules()
+        self.assertEqual((got, p.cell("holt:freebsd15-geli+json").status), ({("due", "holt:code")}, "soft-stale"))
+        self.change(EXEC, "a()", "b()")
+        p = self.rules()[1]
+        self.assertEqual([p.cell(f"holt:{c}").rule for c in ("freebsd15-geli+json", "debian13-stack+json")], ["holt:protocol"] * 2)
 
     def test_where_nothing_can_be_left_out_the_plan_says_why(self):
         self.w.edit("holt/Cargo.toml", self.w.read("holt/Cargo.toml") + "\n[dependencies]\nserde = \"1\"\n", commit=True)

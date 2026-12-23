@@ -4511,6 +4511,70 @@
    "running": null,
    "status": "carried",
    "via": "chopin-20261107T000447Z-0000011f"
+  },
+  {
+   "cell": "holt:debian13-stack+json",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "0eaa8544768cdcd65802f5c64ca33c836645c9f946e86fe6f605486d122072c3",
+   "keys": {
+    "chopin": "0eaa8544768cdcd65802f5c64ca33c836645c9f946e86fe6f605486d122072c3",
+    "cinqcent": "0eaa8544768cdcd65802f5c64ca33c836645c9f946e86fe6f605486d122072c3"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000448Z-00000120",
+    "key": "1aa99388aff964be88a776990f2c4f92102bba38420b6b7959dd44c22048ba19",
+    "t": "2026-11-07T00:04:48Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000448Z-00000120"
+  },
+  {
+   "cell": "holt:freebsd15-geli+json",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "73dab860b4afd20e88cc1063fbace9cc885fa74758c528b3911dae1facd74908",
+   "keys": {
+    "chopin": "73dab860b4afd20e88cc1063fbace9cc885fa74758c528b3911dae1facd74908",
+    "cinqcent": "73dab860b4afd20e88cc1063fbace9cc885fa74758c528b3911dae1facd74908"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000449Z-00000121",
+    "key": "b703bebf19039a4c906a6bac34ce69a3dcf977b0b76665c1fbf239c18a614106",
+    "t": "2026-11-07T00:04:49Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000449Z-00000121"
   }
  ],
  "classes": [],
@@ -4522,8 +4586,8 @@
    "chopin": "2026-11-08T05:00:00Z",
    "cinqcent": "2026-11-08T05:00:00Z"
   },
-  "fresh": "fresh: 0 of 141 cells have no PASS by a run of their own in 14 days; the oldest is holt:aerynos's, 1 days ago",
-  "ledger_rows": 155,
+  "fresh": "fresh: 0 of 143 cells have no PASS by a run of their own in 14 days; the oldest is holt:aerynos's, 1 days ago",
+  "ledger_rows": 157,
   "pulled": {
    "chopin": null,
    "cinqcent": null
@@ -4539,11 +4603,11 @@
   "name": "bko-bin"
  },
  "totals": {
-  "cells": 141,
+  "cells": 143,
   "counts": {
    "awaiting-canaries": 0,
    "canary-verified": 0,
-   "carried": 135,
+   "carried": 137,
    "class-pending": 0,
    "current": 0,
    "due": 6,

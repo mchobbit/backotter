@@ -355,7 +355,8 @@ class World:
                     "testvm/test2/guest/check-image.sh", "testvm/test2/guest/check-after.sh", "testvm/test2/guest/new-guest.sh",
                     "testvm/test2/guest/probe-redox.sh", "testvm/test2/guest/probe-sculpt.sh", "testvm/test2/guest/probe-qubes.sh", "testvm/test2/t2lib/guest_judge.py",
                     "testvm/test2/img/boot.sh", "stick/boot-test.py", "testvm/holttest1d/img-boot.py",
-                    "testvm/holttest1d/rescue-drive.py", "stick/layer/usr/lib/backotter/console", "stick/bsd/console"):
+                    "testvm/holttest1d/rescue-drive.py", "stick/layer/usr/lib/backotter/console", "stick/bsd/console",
+                    "testvm/holttest1d/ht1-json.sh", "testvm/holttest1d/ht1-json.py", "testvm/rescue/holt_schema.py"):
             write(r, rel, f"# fixture {rel}\n")
         for p_ in PLATS:
             write(r, f"stick/{p_}/checks.sh", f"# fixture {p_}\n")
@@ -492,16 +493,17 @@ class World:
         # +rescue: +img's, with the bko-rescue and the bko-holt the next image carries (rescue-bin's, CODE's).
         res = lambda replace, console: {"replace": replace, "bins": ["PLAT/bko-holt", "PLAT/bko-rescue"], "rescuer": ["@image"],
                                         "harness": var([])["harness"] + ["testvm/holttest1d/rescue-drive.py", console]}
+        js = {"harness": ["testvm/holttest1d/ht1-json.sh", "testvm/holttest1d/ht1-json.py", "testvm/rescue/holt_schema.py"]}
         kinds = {"linux": {"plat": "linux", "bins": ["PLAT/bko-holt", "PLAT/rustic-bko"],
                            "harness": ["testvm/holttest1d/ht1.sh", "testvm/vm-mount", "testvm/vm-umount",
                                        "testvm/compare/fsmeta.py"],
                            "judge": ["testvm/holttest1d/judge.py"], "rescuer": ["@firmware", "bin/*.deb", "bin/bcachefs"],
-                           "variants": {"img": var(["rescuer", "bins"]),
+                           "variants": {"img": var(["rescuer", "bins"]), "json": js,
                                         "rescue": res(["rescuer", "bins"], "stick/layer/usr/lib/backotter/console")}},
                  "bsd": {"bins": ["PLAT/bko-holt", "PLAT/rustic-bko"],
                          "harness": ["testvm/holttest1d/ht1.sh", "testvm/holttest1d/ht1-bsd.sh"],
                          "judge": ["testvm/holttest1d/judge.py"],
-                         "variants": {"img": var(["bins"]), "rescue": res(["bins"], "stick/bsd/console")}},
+                         "variants": {"img": var(["bins"]), "json": js, "rescue": res(["bins"], "stick/bsd/console")}},
                  "offline": {"plat": "linux", "bins": ["PLAT/bko-holt", "PLAT/rustic-bko"],
                              "harness": ["testvm/holttest1d/ht1.sh", "testvm/holttest1d/ht1-offline.sh"],
                              "judge": ["testvm/holttest1d/judge.py"], "rescuer": ["rescuer.qcow2"]}}

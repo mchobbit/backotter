@@ -18,12 +18,13 @@ Check `t2 batch status` before starting heavy work: a running batch holds whole 
 | `GateTest2All [ROUND]` | every layer, fresh | runs them all anyway |
 | `SticTest2 [ROUND] [GUEST...] [stale]` | the due SticTest checks on ROUND's binaries | one line |
 | `SticTest2All [ROUND]` | all 47 checks, fresh (SticTest1's scope) | runs them all anyway |
-| `HoltTest2 [GUEST[+VARIANT]...] [stale] [+bigger] [+oneshot] [+degraded] [+img] [+rescue] [+reformat]` | the due HoltTest cells | one line |
+| `HoltTest2 [GUEST[+VARIANT]...] [stale] [+bigger] [+oneshot] [+degraded] [+img] [+rescue] [+json] [+reformat]` | the due HoltTest cells | one line |
 | `HoltTest2 G+reformat-TYPE`, `HoltTest2 +reformat` | the `load --reformat /=TYPE` round trips (classes.json `holt.variants`: 7 cells, one per boot family), fresh; `+reformat` alone: all of them | runs them anyway |
 | `HoltTest2X [X...]`, X in D A M U Z F C V BSD H I G Obscure | that family's guests, fresh (HoltTest1's letters) | runs them anyway |
-| `HoltTest2All` | all 116 sources and their 25 variant cells (7 of them `+reformat`, 7 `+rescue`), fresh (no `+img` cells) | runs them all anyway |
+| `HoltTest2All` | all 116 sources and their 27 variant cells (7 of them `+reformat`, 7 `+rescue`, 2 `+json`), fresh (no `+img` cells) | runs them all anyway |
 | `HoltTest2 G+img`, `HoltTest2 +img` | those cells fresh, a real rescue image as rescuer; `+img` alone: all 19 | runs them anyway |
 | `HoltTest2 G+rescue` | bko-rescue restoring on the serial console of a real rescue image (docs/design/rescue-tui.md, "The +rescue cells": debian13, freebsd15, netbsd11, openbsd8, dragonfly6, omnios60, haiku6), fresh | runs them anyway |
+| `HoltTest2 G+json` | the rebuild and the verify again with `load --json`, held to the text run (docs/design/rescue-tui.md, "The +json cells": debian13-stack, freebsd15-geli), fresh | runs them anyway |
 | `GuestTest2 [GUEST...] [stale]` | the due guests, or those guests fresh: identity, image checks, a `--try` in RAM, the checks after it, the log sweep | the guests whose last `--try` is over 7 days old; else one line |
 | `GuestTest2All` | the graded audit: all 119 guests fresh, sha256 identity | runs them all anyway |
 | `GuestTest2 update [GUEST...]` | the real update round (merges; sculpt2610 by `testvm/sculpt-update`); never with `stale` or All | a bare round needs a `--try` PASS within 7 days (not sculpt2610, which has no `--try`) |
@@ -234,7 +235,10 @@ the first and the platform's image.  After a code change it follows its guest's 
 as `+bigger` does, and runs too when bko-holt's side of what bko-rescue reads changed
 (`holt.rescue.protocol`: json.rs, load/jsonout.rs) or git can't show the change
 (`holt:protocol`); a new image alone leaves it soft-stale.  All seven take ~62 gm; SweepTest2
-has none of them (`holt.rescue.in_sweep`).
+has none of them (`holt.rescue.in_sweep`).  A `+json` cell (`HT_VARIANT=json`, since
+2026-12-23; docs/design/rescue-tui.md, "The +json cells": debian13-stack, freebsd15-geli) is
+due by the same rule with load --json's own files (`holt.json.protocol`: json.rs and load's
+jsonout.rs, exec.rs, codes.rs, plan.rs, status.rs).  Both take ~12 gm; SweepTest2 has neither.
 
 **GateTest2.** Any changed input selects a layer.  The two loop layers are a cell per host,
 but the small hosts all run the same share with the same inputs, so at one key one of them
@@ -300,7 +304,7 @@ rescuer-uefi.qcow2), `holt.canaries`, `holt.first_wave` (the stop rules, below),
 `holt.rescuer_panel`, `holt.rustic_panel`,
 `holt.plan_visible`, `holt.img_panel` (ImgTest2's panel: the `+img` guests per image, and a
 `blocked` reason where one can't pass), `holt.rescue` (the `+rescue` cells: the bko-holt files that
-make them due, the day from which an image needs one), `guest.canaries` (GuestTest2's, after a plumbing or
+make them due, the day from which an image needs one), `holt.json` (the `+json` cells: theirs), `guest.canaries` (GuestTest2's, after a plumbing or
 host change), and `policy`: `judge_change`, `beside`, `budget` (warn only
 while `bind_from` is null or a later date; it binds from that date), `stop`, `sweep` (due every 7 days until
 `shadow_days` after the first complete SweepTest2, then every 14), `guest` (`run`: the 7-day `--try`, RAM sizes,

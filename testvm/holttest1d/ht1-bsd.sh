@@ -48,7 +48,7 @@ VARIANT=${HT_VARIANT:-}
 # t2-only: json
 # "json" (docs/design/holt-json.md, "Testing"; RT10j): ht1.sh's, a plain run
 # whose rebuild and verify run again with --json (ht1-json.sh), in
-# GUEST-json.  (No Test2 cell's: these blocks do nothing in any other run.)
+# GUEST-json: HoltTest2's GUEST+json cells, which alone key these blocks.
 JSON_RUN=""
 [[ $VARIANT != json ]] || JSON_RUN=1 VARIANT=""
 # t2-only-end

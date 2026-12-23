@@ -3,7 +3,7 @@
   "family": "holt",
   "about": "What a HoltTest cell's key covers (contract 1.3, rulings R5, R14, R17). keys.py reads it: an entry (holt:GUEST[+VARIANT] is entries[GUEST]) merges over kinds[its kind], lists adding up; PLAT in a path is the entry's plat. A kind is the driver ht1.sh hands the guest to (ht1.sh:70-76); 'driver' names it and 'variants_run' the HT_VARIANT values it takes as Test2 cells (ht1.sh's fitting variants, smaller, fitbigger, nearfull and refuse, are HoltTest1's only). Variants have no inputs of their own: the cell name is in the key. Pins and family lists are classes.json's (holt.pins, holt.families). The floor is ht_manifest's list (ht1-lib.sh's manifest.txt): the driver, ht1-lib.sh, judge.py, fsmeta.py, vm-run, vm-mount, the rescuer image, bin/'s debs and bcachefs, bko-holt, rustic-bko and the guest's disks.",
   "notes": [
-    "json: ht1.sh's and ht1-bsd.sh's HT_VARIANT=json (docs/design/holt-json.md, Testing; RT10j), a plain run whose rebuild and verify run again with --json (ht1-json.sh), in GUEST-json. HoltTest1's only, no Test2 cell (not in variants_run or classes.json holt.variants): its lines are '# t2-only: json' blocks, which key no cell, and its files are this variant's harness only, so they key nothing either.",
+    "json: ht1.sh's and ht1-bsd.sh's HT_VARIANT=json (docs/design/holt-json.md, Testing; RT10j; rescue-tui.md, 'The +json cells'), a plain run whose rebuild and verify run again with --json (ht1-json.sh), in GUEST-json: the cells GUEST+json (classes.json holt.variants, holt.json). The drivers' lines for it are '# t2-only: json' blocks and its files are this variant's harness, which key these cells alone.",
     "rolog: ht1.sh's HT_ROLOG=1 (docs/design/rolog.md, R2 and R3), a plain vanilla3 run whose source's other root and init LV are left with dirty logs (testvm/rolog/make-dirty, dirty-guest.sh). HoltTest1's only, no Test2 cell (not in variants_run or classes.json holt.variants), and such a run writes no ledger row: its lines are a '# t2-only: rolog' block, which keys no cell, and its files are this variant's harness only, so they key nothing either.",
     "rescue: ht1.sh's and ht1-bsd.sh's HT_VARIANT=rescue (docs/design/rescue-tui.md, RT14 and 'The +rescue cells'), an +img run whose rebuild is bko-rescue's, driven over the image's serial console (rescue-drive.py through img-boot.py's relay). Plain mode, in GUEST-rescue, is the cell GUEST+rescue, one guest per platform (classes.json holt.variants); full mode, in GUEST-rescue-full, is by hand only and writes no ledger row. The cell boots the pinned image (@image) and puts on it the two binaries the next image will carry: rescue-bin's bko-rescue and CODE's bko-holt, which are its bins; the rustic-bko is the image's own. The drivers' lines for it are '# t2-only: rescue' blocks, which key these cells alone.",
     "img: boot-test.py imports stick/zoo_guard.py (the ro-boot-zoo regression guard, docs/design/ro-boot-other.md), so the img variants key it too.",
@@ -29,7 +29,7 @@
   "kinds": {
     "linux": {
       "driver": "testvm/holttest1d/ht1.sh",
-      "variants_run": ["bigger", "smaller", "oneshot", "degraded", "img", "rescue", "reformat-ext4", "reformat-xfs"],
+      "variants_run": ["bigger", "smaller", "oneshot", "degraded", "img", "rescue", "json", "reformat-ext4", "reformat-xfs"],
       "plat": "linux",
       "bins": ["PLAT/bko-holt", "PLAT/rustic-bko"],
       "harness": ["testvm/holttest1d/ht1.sh", "testvm/holttest1d/ht1-tu.sh", "testvm/vm-mount", "testvm/vm-umount", "testvm/ostree_paths.py", "testvm/compare/fsmeta.py"],
@@ -59,7 +59,7 @@
     },
     "bsd": {
       "driver": "testvm/holttest1d/ht1-bsd.sh",
-      "variants_run": ["bigger", "oneshot", "img", "rescue"],
+      "variants_run": ["bigger", "oneshot", "img", "rescue", "json"],
       "bins": ["PLAT/bko-holt", "PLAT/rustic-bko"],
       "harness": ["testvm/holttest1d/ht1.sh", "testvm/holttest1d/ht1-bsd.sh"],
       "judge": ["testvm/holttest1d/judge.py"],

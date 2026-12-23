@@ -38,7 +38,7 @@ FLAKES = "testvm/test2/stic/flakes.json"
 WATCH_ROOTS = ("testvm", "stick", "holt")
 RAM_SIZE = "testvm/holttest1d/ram-size.sh"
 # ram-size.sh's GUEST[+VARIANT] (a name it refuses would fail the whole call)
-RAM_SIZE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*([+](bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|rescue|reformat-[a-z0-9]+))?\Z")
+RAM_SIZE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*([+](bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|rescue|json|reformat-[a-z0-9]+))?\Z")
 # The gate layers when the gate spec is missing: the per-host loops on gate_hosts() (the default hosts).
 GATE_FALLBACK = (("holt", "rescue", "holt-root", "fork:restic", "fork:rustic_core", "fork:rustic",
                   "fork-root:restic", "fork-root:rustic_core", "fork-race:restic", "bin:abi", "bin:static",
@@ -52,6 +52,9 @@ _HOLD_NAME = re.compile(r"[a-z0-9][a-z0-9_.-]*\Z")
 # The day an image was built, in its file's name (make-img.sh's and make-img-bsd.sh's dev.YYYYMMDD.COMMIT)
 IMAGE_DAY = re.compile(r"-dev\.(\d{8})\.")
 RESCUE_GAP = "untested at its digest"   # what the plan, an image's row and the report say of such a bko-rescue
+# The HoltTest2 variants with bko-holt files of their own that make them due (classes.json holt.VARIANT.protocol),
+# and what those are.
+PROTOCOL = {"rescue": "bko-holt's side of what bko-rescue reads", "json": "bko-holt's --json code"}
 
 
 class PlanError(Exception):
@@ -720,7 +723,7 @@ class Planner:
             src = [g for f in h["families"].values() for g in f] + list(h.get("no_family", []))
             cells = [f"holt:{g}" for g in sorted(set(src)) if self.ctx.arch_ok(g)]
             for v, gs in h["variants"].items():
-                if v == "rescue" and self.w.sweep and not (h.get("rescue") or {}).get("in_sweep"):
+                if v in PROTOCOL and self.w.sweep and not (h.get(v) or {}).get("in_sweep"):
                     continue
                 cells += [f"holt:{g}+{v}" for g in gs]
             if self.img_asked(u):
@@ -2630,10 +2633,9 @@ class Planner:
         # version-only on its own: only the other paths decide plan-visible
         vis_paths = [b[:-len(" added")] if b.endswith(" added") else b[:-len(" deleted")] if b.endswith(" deleted")
                      else b for b in bad]
-        if v.variant == "rescue":       # (then as +bigger and +oneshot: no plan shows what bko-rescue reads)
-            proto = [p for p in vis_paths if p in (self.cls["holt"].get("rescue") or {}).get("protocol", ())]
-            if proto:
-                return "due", "holt:protocol", f"bko-holt's side of what bko-rescue reads changed: {', '.join(proto)}"
+        proto = [p for p in vis_paths if p in self.protocol(v.variant)]     # (else as +bigger and +oneshot)
+        if proto:
+            return "due", "holt:protocol", f"{PROTOCOL[v.variant]} changed: {', '.join(proto)}"
         golden, known = self.golden_changes(full, dirty or {})
         mine = golden.get(v.name if v.variant is None else f"{v.name}+{v.variant}")
         base = golden.get(v.name)
@@ -2707,7 +2709,7 @@ class Planner:
         """({path: why} of CH, what differs under holt/ since a row's tree (COMMIT, DIRTY), that changes
         nothing of bko-holt's program, why nothing can be left out or None): rustcode.py.  None is
         named beside a change of the program outside plan_visible: every plain cell is due then (but
-        a +rescue one's rule asks about holt.rescue.protocol's files)."""
+        a +rescue or +json one's rule asks about its protocol files)."""
         k = (commit, canonical(dirty))
         if k not in self._unshipped:
             if self._crate is None:
@@ -2716,10 +2718,15 @@ class Planner:
             old = rustcode.Crate((new.files - set(ch)) | {p for p, (was, _) in ch.items() if was}, lambda p: (
                 carry.old_content(self.ctx.git, self.ctx.head, commit, dirty, p) if p in ch else new.bytes(p)))
             visible = self.cls["holt"].get("plan_visible", [])
-            asked = set(paths) & set((self.cls["holt"].get("rescue") or {}).get("protocol", ()))
+            asked = set(paths) & {p for x in PROTOCOL for p in self.protocol(x)}
             enough = [] if asked else [p for p in paths if p not in visible]
             self._unshipped[k] = rustcode.unshipped(old, new, paths, enough), new.whole
         return self._unshipped[k]
+
+    def protocol(self, variant):
+        """The bko-holt files that make a VARIANT cell due by themselves: classes.json's
+        holt.rescue.protocol and holt.json.protocol, what no golden plan shows; else none."""
+        return (self.cls["holt"].get(variant) or {}).get("protocol", ()) if variant in PROTOCOL else ()
 
     def has_golden(self, v):
         """Whether the corpus keeps v's own golden plan, GUEST/plan+VARIANT.txt (golden_plans.rs)."""
@@ -2731,9 +2738,9 @@ class Planner:
         return "none", None, why + " (a variant runs on its plan diff)"
 
     def holt_unknown(self, v, why):
-        """holt_all for a change that can't be read: a +rescue cell runs then, too."""
-        if v.variant == "rescue":
-            return "due", "holt:protocol", why + ": whether what bko-rescue reads changed isn't known"
+        """holt_all for a change that can't be read: a +rescue or +json cell runs then, too."""
+        if v.variant in PROTOCOL:
+            return "due", "holt:protocol", f"{why}: whether {PROTOCOL[v.variant]} changed isn't known"
         return self.holt_all(v, why)
 
     def golden_changes(self, old_commit, old_dirty):

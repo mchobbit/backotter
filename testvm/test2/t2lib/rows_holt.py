@@ -57,7 +57,7 @@ SPEC = "testvm/test2/holt/spec.json"
 HOLT_BIN = "/bkoscratch/holttest1d/bin"
 RESCUERS = "/bkoscratch/holttest1d/rescuer"
 DRIVERS = {"ht1.sh": "linux", "ht1-bsd.sh": "bsd", "ht1-offline.sh": "offline"}
-VARIANTS = ("bigger", "oneshot", "degraded", "img", "rescue", "smaller", "fitbigger", "nearfull", "refuse")
+VARIANTS = ("bigger", "oneshot", "degraded", "img", "rescue", "json", "smaller", "fitbigger", "nearfull", "refuse")
 # ht1.sh's HT_VARIANT=reformat-TYPE (HoltTest2's +reformat-TYPE cells): HT_REFORMAT=/=TYPE.
 REFORMAT_SUFFIX = re.compile(r"(.+)-(reformat-[a-z0-9]+)\Z")
 # HoltTest1's refusal variants (ht1.sh, ht1-offline.sh): source and rebuild are the whole run.
@@ -225,6 +225,8 @@ NEEDS = [
     (r"^bko-rescue( \(| over the serial console)", "bko-rescue"),
     (r"^config partition: ", "rescue-config"),
     (r"^rescue image: ", "rescue-image"),
+    # HT_VARIANT=json's second pass, whose "json: load restore: ..." isn't the text run's stage.
+    (r"^json: ", "json"),
     (r"status after bko-rescue's restore", "status:rescue"),
     (r"source boots", "source-boots"),
     (r"source's arrays degraded|no array of the source is degraded", "source-degraded"),

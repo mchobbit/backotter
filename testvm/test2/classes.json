@@ -62,9 +62,10 @@
       "degraded": ["debian13-stack", "ubuntu26-raid"],
       "reformat-ext4": ["debian13", "leap16", "anduinos2", "biglinux", "pclinuxos-bios"],
       "reformat-xfs": ["fedora44", "void-musl"],
-      "rescue": ["debian13", "freebsd15", "netbsd11", "openbsd8", "dragonfly6", "omnios60", "haiku6"]
+      "rescue": ["debian13", "freebsd15", "netbsd11", "openbsd8", "dragonfly6", "omnios60", "haiku6"],
+      "json": ["debian13-stack", "freebsd15-geli"]
     },
-    "variants_why": "reformat-TYPE: ht1.sh's HT_VARIANT=reformat-TYPE, HT_REFORMAT=/=TYPE (bko-holt load --reformat /=TYPE, docs/design/reformat.md) judged by judge.py --reformat; one guest per boot family: debian13 GRUB BIOS off ext4, fedora44 BLS off btrfs, void-musl GRUB with an ext4 /boot, leap16 Secure Boot and SELinux off btrfs with snapper, anduinos2 the ESP's GRUB stubs off btrfs, biglinux grub-btrfs's menu off btrfs, pclinuxos-bios a nash mkinitrd image off XFS. Unlike bigger and oneshot, a holt code change makes them due as it does a plain cell (plan.py holt_code_rule), and their golden plans (holt/tests/corpus GUEST/plan+reformat-TYPE.txt) count as the cell's. rescue: HT_VARIANT=rescue, holt.rescue below",
+    "variants_why": "reformat-TYPE: ht1.sh's HT_VARIANT=reformat-TYPE, HT_REFORMAT=/=TYPE (bko-holt load --reformat /=TYPE, docs/design/reformat.md) judged by judge.py --reformat; one guest per boot family: debian13 GRUB BIOS off ext4, fedora44 BLS off btrfs, void-musl GRUB with an ext4 /boot, leap16 Secure Boot and SELinux off btrfs with snapper, anduinos2 the ESP's GRUB stubs off btrfs, biglinux grub-btrfs's menu off btrfs, pclinuxos-bios a nash mkinitrd image off XFS. Unlike bigger and oneshot, a holt code change makes them due as it does a plain cell (plan.py holt_code_rule), and their golden plans (holt/tests/corpus GUEST/plan+reformat-TYPE.txt) count as the cell's. rescue: HT_VARIANT=rescue, holt.rescue below. json: HT_VARIANT=json, holt.json below",
     "rescue": {
       "about": "The +rescue cells (docs/design/rescue-tui.md, 'The +rescue cells'): one BIOS guest per platform, restored by bko-rescue over the pinned image's serial console; the bko-rescue is rescue-bin's, which the next image carries. ImgTest2 refuses an image whose bko-rescue has no PASS of its platform's cell at its sha256",
       "protocol": ["holt/src/json.rs", "holt/src/load/jsonout.rs"],
@@ -73,6 +74,13 @@
       "images_from_why": "an image built before that day (its file name's date) is tested though its bko-rescue has no +rescue run at its sha256, and the plan, its row and the report say 'bko-rescue untested at its digest'; a FAIL there refuses it like any other",
       "in_sweep": false,
       "in_sweep_why": "SweepTest2 isn't widened (CLAUDE.md) and has no ImgTest2 child; HoltTest2 and HoltTest2All have the cells"
+    },
+    "json": {
+      "about": "The +json cells (docs/design/rescue-tui.md, 'The +json cells'): the plain run's rebuild and verify again with --json, which is how bko-rescue runs load, and held to the text run: its commands, load.log and verdict, every event and document by holt_schema.py. One stacked source with key files on Linux (LUKS on md RAID, LVM, two disks) and one on FreeBSD (GELI under ZFS). The +rescue cells run load --json to its end on all seven platforms, but off plain sources, and read its events only as far as bko-rescue does; that code is the same on every platform, so a +json cell on the other five would add nothing",
+      "protocol": ["holt/src/json.rs", "holt/src/load/jsonout.rs", "holt/src/load/exec.rs", "holt/src/load/codes.rs", "holt/src/load/plan.rs", "holt/src/load/status.rs"],
+      "protocol_why": "load --json's own code: its documents and events (json.rs, jsonout.rs), the run that writes them (exec.rs), the problems' codes, plan --json and status --json. A change to one makes the cells due; any other bko-holt change does what it does to a +bigger or +oneshot cell. Both take about 12 guest-minutes, and 12 of the 20 HoltTest2 waves that holt code made due from 2026-12-08 to 12-17 would have had them",
+      "in_sweep": false,
+      "in_sweep_why": "as holt.rescue's: SweepTest2 isn't widened; HoltTest2 and HoltTest2All have the cells"
     },
     "variant_stages": ["partition", "assemble", "close"],
     "pins": {},
@@ -151,7 +159,7 @@
                         "testvm/holttest1d/holt-cross.sh", "testvm/holttest1d/holt-e2.sh", "testvm/holttest1d/illumos-cc.sh", "testvm/holttest1d/holt_e2.py", "testvm/holttest1d/holt-ref.py",
                         "testvm/holttest1d/ht1-debug.sh", "testvm/holttest1d/ht1-lib-test.sh", "testvm/holttest1d/ht1-bsd-test.sh", "testvm/holttest1d/ht1-snap-test.sh",
                         "testvm/holttest1d/judge-test.py", "testvm/holttest1d/config-part.py", "testvm/holttest1d/rescue-drive.py",
-                        "testvm/holttest1d/ht1-json.sh", "testvm/holttest1d/ht1-json.py", "testvm/holttest1d/ht1-json-test.py",
+                        "testvm/holttest1d/ht1-json-test.py",
                         "testvm/holttest1d/ht1-farm.sh", "testvm/audit/guest-tools.sh", "testvm/audit/probe.sh",
                         "testvm/compare/cmp-run-test.sh", "testvm/compare/slot-wait-test.sh", "testvm/compare/rt-decoder-test.sh", "testvm/compare/rustic-exact-round.sh",
                         "testvm/make-guix.sh", "testvm/make-qubes.sh", "testvm/make-truenas.sh", "testvm/make-ubuntu-core.sh",

@@ -3760,7 +3760,42 @@ holds the pins.
 
 **Not covered:** full screen on a whole machine, UEFI and arm64 sources,
 GELI and softraid ("Not done", above), and linux-arm64's bko-rescue, which
-no ImgTest2 image carries.
+no ImgTest2 image carries.  `load --json` off a LUKS and a GELI source, with
+no bko-rescue, is the `+json` cells', below.
+
+## The +json cells
+
+Built 2026-12-23 (script audit, issue 25).  bko-rescue always restores with
+`load --json`, and what held that second path to the first, `HT_VARIANT=json`
+(holt-json.md, "Testing"), was HoltTest1's, run by hand: last on 2026-11-24,
+with 102 commits to exec.rs or jsonout.rs since.  Two such runs are HoltTest2's
+now (classes.json `holt.variants.json`), about 12 guest-minutes together:
+`debian13-stack+json` (LUKS on md RAID, LVM, two disks, UEFI; 5.1) and
+`freebsd15-geli+json` (GELI under ZFS; 7.3).
+
+**Why two, not one per platform.**  The +rescue cells already run `load --json
+--through close` to its end on all seven platforms, and the code is the same on
+each (exec.rs asks only whether it is on Haiku, which haiku6+rescue covers).
+But they restore plain sources, read the events only as far as bko-rescue does,
+and hold nothing to a text run.  So there is a +json cell where one adds
+something: a source with key files (`key_needed`, the private copies, `private`
+writes), on Linux and on FreeBSD, the one other platform with such a HoltTest2
+source.  With it come the checks +rescue has none of: holt_schema.py over every
+event and document; the commands, load.log and verdict the text run's; the
+refusals under `BKO_HOLT_NO_COMMIT`; `plan --json`, `--expect-plan` and
+`status --json` at each stage.  Softraid (openbsd8-crypt) stays by hand: it is
+no HoltTest2 source, having no dump in holt/tests/corpus.
+
+**When they are due** (plan.py), as +rescue's: a change of load --json's own
+files (`holt.json.protocol`: json.rs and load's jsonout.rs, exec.rs, codes.rs,
+plan.rs and status.rs; not of comments or tests alone), or of a bko-holt git
+can't show, is `holt:protocol`; the guest's golden plan in partition, assemble
+or close; the guest, the judge, the driver less other variants' `# t2-only`
+blocks, ht1-json.sh, ht1-json.py, holt_schema.py.  Any other bko-holt change
+leaves them soft-stale.  commands.rs, which adds the archiver's
+`--json-progress`, is left out: it changes in nearly every wave.  Of the 20
+waves that holt code made due from 12-08 to 12-17, 12 would have had them.
+HoltTest2All runs them, SweepTest2 doesn't (`holt.json.in_sweep`).
 
 ## The app on top (later)
 

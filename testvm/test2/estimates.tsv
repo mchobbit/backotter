@@ -365,6 +365,8 @@ holt	holt:openbsd8+rescue	4.73	284	0.00	-	peaks.tsv: openbsd8-rescue PASS, run r
 holt	holt:dragonfly6+rescue	16.80	1008	0.00	-	peaks.tsv: dragonfly6-rescue PASS, run rt16a on clementi, 12-20
 holt	holt:omnios60+rescue	21.43	1286	0.00	-	peaks.tsv: omnios60-rescue PASS, run rt16a on cinqcent, 12-20
 holt	holt:haiku6+rescue	5.18	311	0.00	-	peaks.tsv: haiku6-rescue PASS, run rt21a on cinqcent, 12-20
+holt	holt:debian13-stack+json	5.05	303	0.00	6.10	peaks.tsv and the ledger: debian13-stack-json PASS, run rt10jr2 on chopin, 11-24; gb_disk its RAM-disk peak
+holt	holt:freebsd15-geli+json	7.32	439	0.00	1.70	peaks.tsv and the ledger: freebsd15-geli-json PASS, run rt10jr2 on cinqcent, 11-24; gb_disk its RAM-disk peak
 holt	holt:endeavouros	4.00	240	0.00	-	contract: about one Linux source, 11-09
 holt	holt:endeavouros-grub	4.00	240	0.00	-	contract: about one Linux source, 11-09
 holt	holt:manjaro	4.00	240	0.00	-	contract: about one Linux source, 11-09

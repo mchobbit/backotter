@@ -1487,11 +1487,14 @@ passed since 2026-11-17.
 2026-11-24) is a plain run, in `RUN/GUEST-json`, whose rebuild and verify
 run a second time with bko-holt's `--json`, the way bko-rescue will run
 it; both drivers take it (ht1.sh, ht1-bsd.sh), and it needs a bko-holt
-with `--json` (`HT_HOLT`, until holt-bin's has one).  HoltTest1's only:
-no Test2 cell is a json one, its lines in the drivers are `# t2-only:
-json` blocks (which key no cell), and its own files, `ht1-json.sh` (the
-second pass) and `ht1-json.py` (its checks; `ht1-json-test.py` tests
-them), are the json variant's harness in holt/spec.json alone.
+with `--json` (`HT_HOLT`, until holt-bin's has one).  Since 2026-12-23 it
+is HoltTest2's cell `GUEST+json` on debian13-stack and freebsd15-geli
+(docs/design/rescue-tui.md, "The +json cells"); on another guest it is run
+by hand.  Its lines in the drivers are `# t2-only: json` blocks, and its
+own files `ht1-json.sh` (the second pass) and `ht1-json.py` (its checks;
+`ht1-json-test.py` tests them): those cells alone key them.  It keeps both
+rebuilds' targets, so it needs more of the RAM disk than the plain run
+(ram-sizes.tsv's json rows; another guest's by hand: `=D`).
 
 - **The text run** is a plain run's but for its key files: in both runs
   the passphrase file and the repository's password file are copies in a
@@ -2190,7 +2193,7 @@ as root, no RAM disk) says why in its `.out` file only: its log,
 `queue/RUN/runner-HOST.log`, begins once it runs.
 
 - **todo** has a line per guest, `GUEST[+VARIANT][=D][%M]` (`#` starts a
-  comment): `+bigger`, `+oneshot`, `+degraded`, `+img`, `+smaller`,
+  comment): `+bigger`, `+oneshot`, `+degraded`, `+img`, `+json`, `+smaller`,
   `+fitbigger`, `+nearfull` or `+refuse` is `HT_VARIANT`, and `=D`
   and `%M` override ram-size.sh's sizes.  `ht1-queue.sh --order GUEST...`
   prints guests biggest first, for writing it.  Lines are taken from the

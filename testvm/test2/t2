@@ -4,7 +4,7 @@
   t2 WORD [ARG...] [plan] [--json] [--hosts H,H] [--universe CELL,...]
         GateTest2 [ROUND] [LAYER...] [stale] [plan]       GateTest2All [ROUND] [plan]
         SticTest2 [ROUND] [GUEST...] [stale] [plan]       SticTest2All [ROUND] [plan]
-        HoltTest2 [GUEST[+VARIANT]...] [stale] [plan] [+bigger] [+oneshot] [+degraded] [+img] [+rescue] [--holt-bin DIR]
+        HoltTest2 [GUEST[+VARIANT]...] [stale] [plan] [+bigger] [+oneshot] [+degraded] [+img] [+rescue] [+json] [--holt-bin DIR]
         HoltTest2X [X...] for X in D A M U Z F C V BSD H I G Obscure ARM  HoltTest2All [plan]
         GuestTest2 [GUEST...] [stale] [plan]              GuestTest2All [plan]
         GuestTest2 update [GUEST...] [plan]               the real update round

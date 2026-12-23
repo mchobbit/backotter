@@ -5708,8 +5708,9 @@ fn two_luks(files: &[(&str, &str)], esp: &[(&str, &str)]) -> String {
         .content("/dev/vdb1", esp);
     f = on_disk(f, "/dev/vdb1", "/dev/vdb");
     let (l1, l2) = (format!("luks-{L1}"), format!("luks-{L2}"));
-    for name in [l1.as_str(), l2.as_str(), "cryptroot", "old", "data"] {
-        let map = format!("/dev/mapper/{name}");
+    let (l1, l2) = (l1.as_str(), l2.as_str());
+    for name in [l1, l2, "cryptroot", "old", "data", "donn\u{e9}es"] {
+        let map = format!("/dev/mapper/{}", crate::sys::dm_escaped(name));
         for (dev, fs) in [("/dev/vda2", "D2"), ("/dev/vdb2", "R1")] {
             let is = format!(r#""name":"{dev}""#);
             let kid = n(&map, "crypt", "ext4").uuid(fs).json().compact();
@@ -5736,6 +5737,13 @@ fn two_luks(files: &[(&str, &str)], esp: &[(&str, &str)]) -> String {
     all_closed(&f, &["/dev/vda", "/dev/vdb"]);
     names.replace(L1, "L1").replace(L2, "L2")
 }
+
+/// `two_luks`' fstab where the root's mapping is `données`, as the
+/// installed system has it.
+const ESCAPED_FSTAB: (&str, &str) = (
+    "etc/fstab",
+    "/dev/mapper/donn\\xc3\\xa9es / ext4 defaults 0 1\nUUID=E1 /efi vfat defaults 0 2\nUUID=D2 /srv/data ext4 defaults 0 2\n/dev/mapper/donn\\xc3\\xa9es /srv/vol ext4 defaults 0 2\n",
+);
 
 /// CASES (a line of /etc/default/grub, a loader entry's options) whose
 /// machine (`two_luks`) doesn't come out as WANT.
@@ -5819,6 +5827,12 @@ fn a_leftover_cryptdevice_line_leaves_the_name_told_by_uuid() {
         not_as("cryptroot, luks-L2", &[(&by_uuid, ""), (&by_uuid, &other)]),
         Vec::<String>::new()
     );
+    // (Which has it as device-mapper writes it.)
+    let by_uuid = by_uuid.replace("cryptroot", "donn\u{e9}es") + "\n";
+    let other = format!("title Arch\noptions {other} rw\n");
+    let files = [("etc/default/grub", by_uuid.as_str()), ESCAPED_FSTAB];
+    let esp = [("loader/entries/arch.conf", other.as_str())];
+    assert_eq!(two_luks(&files, &esp), "donn\u{e9}es, luks-L2");
 }
 
 #[test]
@@ -5907,6 +5921,126 @@ fn limine_s_command_lines_name_the_mapping_too() {
     for (files, text) in [(&files[..], &old), (&files[..1], &comment)] {
         let got = two_luks(files, &[("limine.conf", text)]);
         assert_eq!(got, "luks-L1, luks-L2", "{text}");
+    }
+}
+
+#[test]
+fn a_name_on_the_command_line_is_checked_however_it_is_given() {
+    // By the volume's UUID, a tag or a path, for GRUB, systemd-boot and
+    // Limine: one that cryptsetup refuses (or that isn't UTF-8) is passed
+    // over, and one that device-mapper escapes opens.
+    let mut wrong = Vec::new();
+    let mut check = |name: &str, fstab: (&str, &str), want: &str| {
+        for line in [
+            format!("rd.luks.name={L1}={name}"),
+            format!("cryptdevice=UUID={L1}:{name}"),
+            format!("cryptdevice=PARTUUID=part-1:{name}:allow-discards"),
+            format!("cryptdevice=/dev/vda2:{name}"),
+            format!("cryptroot=/dev/vda2 cryptdm={name}"),
+        ] {
+            let grub = format!("GRUB_CMDLINE_LINUX=\"{line}\"\n");
+            let entry = format!("title Arch\noptions {line} rw\n");
+            let limine = format!("/Arch\n    protocol: linux\n    cmdline: {line} rw\n");
+            for (root, esp, text) in [
+                ("etc/default/grub", "", &grub),
+                ("", "loader/entries/arch.conf", &entry),
+                ("etc/default/limine", "", &grub),
+                ("boot/limine.conf", "", &limine),
+                ("", "limine.conf", &limine),
+            ] {
+                let got = two_luks(&[fstab, (root, text)], &[(esp, text)]);
+                if got != want {
+                    wrong.push(format!("{root}{esp}: {line}: {got}"));
+                }
+            }
+        }
+    };
+    let by_uuid = "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /efi vfat defaults 0 2\nUUID=D2 /srv/data ext4 defaults 0 2\n";
+    let long = "\u{437}".repeat(13);
+    for name in [long.as_str(), r"a\x20b(c)", "donn\u{fffd}es"] {
+        check(name, ("etc/fstab", by_uuid), "luks-L1, luks-L2");
+    }
+    check("donn\u{e9}es", ESCAPED_FSTAB, "donn\u{e9}es, luks-L2");
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+#[test]
+fn a_cryptdevice_path_names_neither_volume_of_a_root_on_two() {
+    // btrfs on both: the hook opens one of them, and which isn't said.  Nor
+    // is it once the other is open again under crypttab's name for it.
+    const L2: &str = "2b2c3d4e-0000-4000-8000-00000000000b";
+    let vda = lsblk_key(&["/dev/vda"]);
+    let luks = |dev: &str, uuid: &str| n(dev, "part", "crypto_LUKS").uuid(uuid).set("fsver", "2");
+    let bare = tree(&[n("/dev/vda", "disk", "")
+        .kid(luks("/dev/vda2", L1))
+        .kid(luks("/dev/vda3", L2))]);
+    let top = format!("{WORK}/top-FS1");
+    for name in ["data", "donn\u{e9}es"] {
+        let tab = format!("{name} UUID={L2} none luks\n");
+        let mut f = Fake::new()
+            .exact(&lsblk_key(&[]), Out::text(&bare))
+            .exact(&vda, Out::text(&bare))
+            .words(
+                &["luksDump", "--dump-json-metadata"],
+                Out::text(luks_json()),
+            )
+            .words(&["cryptsetup", "open"], Out::text(""))
+            .on(
+                &["cryptsetup", "close"],
+                vec![Effect::Answer(vda.clone(), Out::text(&bare))],
+            )
+            .text(
+                &["btrfs", "subvolume", "get-default", &top],
+                "ID 5 (FS_TREE)\n",
+            )
+            .text(
+                &["btrfs", "subvolume", "list", "-q", &top],
+                "ID 256 gen 9 top level 5 parent_uuid - path root\n",
+            )
+            .text(&["btrfs", "inspect-internal", "rootid", ALT], "256\n")
+            .content(
+                "/dev/vda2",
+                &[
+                    ("root/etc/fstab", "UUID=FS1 / btrfs subvol=root 0 0\n"),
+                    ("root/etc/os-release", "ID=arch\n"),
+                    ("root/etc/crypttab", &tab),
+                    (
+                        "root/etc/default/grub",
+                        "GRUB_CMDLINE_LINUX=\"cryptdevice=/dev/vda2:cryptroot\"\n",
+                    ),
+                ],
+            );
+        f.subvol_ids.insert(256, "root".into());
+        for (dev, id, name) in [
+            ("/dev/vda2", 1, format!("luks-{L1}").as_str()),
+            ("/dev/vda2", 1, "cryptroot"),
+            ("/dev/vda3", 2, format!("luks-{L2}").as_str()),
+            ("/dev/vda3", 2, name),
+        ] {
+            let map = format!("/dev/mapper/{}", crate::sys::dm_escaped(name));
+            let is = format!(r#""name":"{dev}""#);
+            let kid = n(&map, "crypt", "btrfs").uuid("FS1").json().compact();
+            let with = format!(r#"{is},"children":[{kid}]"#);
+            f = f.on(
+                &["cryptsetup", "open", &format!("{dev} {name}")],
+                vec![Effect::Edit(vda.clone(), is, with)],
+            );
+            f = on_disk(f, &map, "/dev/vda").text(
+                &["btrfs", "inspect-internal", "dump-super", &map],
+                &format!("magic\t\t_BHRfS_M [match]\nfsid\t\tFS1\nlog_root\t0\nnum_devices\t2\ndev_item.devid\t\t{id}\n"),
+            );
+        }
+        let (c, v) = open(&f, &opts(&["vda"], &[("any", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        let opened = v.get_arr("opened").unwrap().iter();
+        let names: Vec<&str> = opened
+            .filter(|o| o.get_str("kind") == Some("luks"))
+            .filter_map(|o| o.get_str("name"))
+            .collect();
+        assert_eq!(names, [format!("luks-{L1}").as_str(), name]);
+        let (c, _) = super::close(&f, STATE);
+        assert_eq!(c, 0);
+        all_closed(&f, &["/dev/vda"]);
     }
 }
 
@@ -7638,7 +7772,7 @@ fn an_fstab_line_on_a_zfs_volume_is_refused_for_what_it_is_or_listed() {
                         "etc/fstab",
                         &format!("{spec} /var/lib/docker ext4 {options} 0 2\nUUID=EF /boot/efi vfat defaults 0 0\n"),
                     ),
-                    ("etc/crypttab", "vault /dev/zvol/rpool/docker none luks\nvault2 UUID=DOCK none luks\nloop /dev/mapper/loop\n"),
+                    ("etc/crypttab", "vault /dev/zvol/rpool/docker none luks\nvault2 UUID=DOCK none luks\ndonn\u{e9}es UUID=DOCK none luks\nloop /dev/mapper/loop\n"),
                     ("var/lib/docker/.k", ""),
                 ],
             )
@@ -7655,6 +7789,7 @@ fn an_fstab_line_on_a_zfs_volume_is_refused_for_what_it_is_or_listed() {
         "LABEL=my\\040docker",
         "/dev/mapper/vault",
         "/dev/mapper/vault2",
+        r"/dev/mapper/donn\xc3\xa9es",
     ] {
         o.allow_uncovered = false;
         let f = fake(spec, "defaults");

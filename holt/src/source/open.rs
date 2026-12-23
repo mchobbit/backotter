@@ -4265,7 +4265,7 @@ impl<'a> Opener<'a> {
         let fstab = self.mounted.as_ref().map(|r| self.fstab_text(r));
         let fstab = crate::mounts::parse_fstab(&fstab.unwrap_or_default());
         let uses = |name: &str| {
-            let map = format!("/dev/mapper/{name}");
+            let map = format!("/dev/mapper/{}", dm_escaped(name));
             fstab.iter().any(|e| e.spec == map)
         };
         let by_uuid = |texts: &[String], uuid: &str| {
@@ -4346,7 +4346,7 @@ impl<'a> Opener<'a> {
             }
         };
         let mut under = self.luks_open.iter().filter_map(|l| {
-            let map = format!("/dev/mapper/{}", l.name);
+            let map = format!("/dev/mapper/{}", dm_escaped(&l.name));
             let dev = self.devs.iter().find(|d| d.children.contains(&map))?;
             let on = Self::subtree(&self.devs, &map).into_iter().any(holds);
             on.then(|| (l.clone(), dev.clone()))
@@ -4368,7 +4368,7 @@ impl<'a> Opener<'a> {
         let mut said: Vec<(String, String)> = texts
             .iter()
             .flat_map(|t| parse::cmdline_crypt_root(t))
-            .filter(|(spec, name)| safe_dev_name(name) && self.may_be(spec, &dev))
+            .filter(|(spec, name)| Self::usable(name) && self.may_be(spec, &dev))
             .collect();
         let by_uuid = |x: &(String, String)| x.0.starts_with("/dev/disk/by-uuid/");
         if said.iter().any(by_uuid) {
@@ -4778,7 +4778,7 @@ impl<'a> Opener<'a> {
         let tab = crate::mounts::parse_crypttab(&tab.unwrap_or_default());
         let luks = spec
             .strip_prefix("/dev/mapper/")
-            .and_then(|n| tab.iter().find(|c| c.name == n));
+            .and_then(|n| tab.iter().find(|c| dm_escaped(&c.name) == n));
         let link = parse::udev_link(luks.map_or(spec, |c| &c.device));
         let real = self.h.realpath(&link);
         let on = |path: &str, dev: &str, part: &str| {

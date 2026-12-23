@@ -1,0 +1,29 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(git worktree remove .claude/worktrees/*)",
+      "Bash(git branch -d claude/*)"
+    ],
+    "deny": [
+      "Bash(git worktree remove --force*)",
+      "Bash(git worktree remove * --force*)",
+      "Bash(git worktree remove -f*)",
+      "Bash(git worktree remove * -f*)",
+      "Bash(git branch -D*)",
+      "Bash(git branch * -D*)"
+    ]
+  },
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Agent",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/.claude/hooks/require-opus.sh"
+          }
+        ]
+      }
+    ]
+  }
+}

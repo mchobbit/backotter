@@ -1,0 +1,12 @@
+# OtterGrind2's cargo-fuzz workspace (docs/design/ottergrind2.md §3, §4.1):
+# crates holt and rescue, thin libFuzzer wrappers over ../targets.
+# Its Cargo.lock (libfuzzer-sys and its deps only) is OG2-1's, from the
+# vendored crates; until then nothing here builds, and no stable local
+# build or test reaches it (og2-targets is its own workspace).
+# Run through ./og2-fuzz, by cargo fuzz --fuzz-dir holt|rescue.
+[workspace]
+members = ["holt", "rescue"]
+resolver = "2"
+
+[profile.release]
+debug = 1

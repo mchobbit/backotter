@@ -1,0 +1,4 @@
+# Masks /usr/lib/udev/rules.d/69-bcache.rules: an /etc file of the same name replaces it.
+# That rule registers bcache devices, which attaches a cache, replays its journal and writes its
+# dirty data back to the backing disk.  BackOtter never registers a machine's bcache on its own;
+# a user can still echo a device to /sys/fs/bcache/register.  See docs/design/ro-boot.md.

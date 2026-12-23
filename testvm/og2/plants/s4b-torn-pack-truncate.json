@@ -1,0 +1,25 @@
+{
+ "kind": "wrap",
+ "harness": "S4bbb",
+ "target": "bb.torn",
+ "tool": "rustic",
+ "budget_slot_min": 40,
+ "params": {
+  "tool": "rustic",
+  "frac": [
+   0.3,
+   0.7
+  ],
+  "torn": {
+   "kind": "pack"
+  },
+  "cases_n": 4
+ },
+ "expect": {
+  "kind": "fault",
+  "fault": "torn",
+  "outcome": "repo-broken",
+  "program": "rustic-bko"
+ },
+ "note": "\u00a710 S4b torn [bb]: the kill lands mid-backup (frac 0.3-0.7), the harness tears the newest pack, one the killed backup was writing; the next backup on the torn copy is the wrapper's, which truncates its own newest pack: a torn writing file must leave check passing, it fails (repo-broken). Local proof: tests/test_og2_bbfault.py."
+}

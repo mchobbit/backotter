@@ -1,0 +1,725 @@
+# BackShot1 on FreeBSD (docs/design/freebsd-bs1.md): bs1-common's Linux
+# functions, again for FreeBSD.  Sourced by bs1-common, after everything it
+# defines, when bash says the system is FreeBSD; the Linux paths never read
+# this file.  Nothing here runs anything when sourced but the tool root's
+# check and PATH below.
+#
+# What changes: no /proc, /sys, /run, lsblk, findmnt, blkid or systemd.
+# Disks by `sysctl kern.disks` and their ident (`diskinfo -v`, "Disk ident."),
+# partitions by `gpart list`, labels by `glabel status`, mounts by `mount -p`,
+# file systems by `fstyp`, the tree by nullfs.  No LVM, md or LUKS; GELI
+# instead (geli list, geli dump).
+
+# The tool root on the lane drive (D5): pkg's bash and python3 for the stick,
+# whose image carries neither, built by bs1-tools on the installed system.
+# Ahead of bs1-common's PATH, which dropped whatever the caller put first.
+# On the installed system they come from pkg in /usr/local, already on
+# bs1-common's PATH.  BS1_TOOLS moves it.  On the stick a root that isn't
+# whole (bs1-tools-check: a build or copy cut short, or one for another
+# base) stops everything here, before python3 is missed halfway through.
+BSD_MARKER=/.disk/backotter.json
+BSD_TOOLS=${BS1_TOOLS:-}
+if [[ -z $BSD_TOOLS && -e $BSD_MARKER ]]; then
+    BSD_TOOLS=$HERE/freebsd/tools
+    sh "$HERE/bs1-tools-check" "$BSD_TOOLS" || exit 2
+fi
+if [[ -n $BSD_TOOLS ]]; then
+    PATH=$BSD_TOOLS/usr/local/bin:$PATH
+    export LD_LIBRARY_PATH=$BSD_TOOLS/usr/local/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+fi
+
+# No /run: under /var/run, which is on the source's root, so the empty
+# directories are in the backup (var/run/* is on the manifest's churn list).
+# bs1-common's SYS_RUN too: the preflight's header directory goes there
+# (bs1-backup), and is gone with it.
+# shellcheck disable=SC2034
+SYS_RUN=/var/run
+TREE=/var/run/bs1-src
+RO_MOUNTS=/var/run/bs1-ro
+# shellcheck disable=SC2034
+UNLOCK_MARK=/var/run/backshot1-unlock
+REAL_FS='ufs|msdosfs|zfs'
+# The GELI record family F's adopt writes (F11), in the installed system.
+GELI_REC=/etc/backshot1/geli-unlock
+
+this_host() { local h; h=$(hostname -s); printf '%s\n' "${h%%.*}"; }
+
+# bsd_ident DISK: the disk's ident ("Disk ident." in diskinfo -v), or nothing.
+bsd_ident() {
+    diskinfo -v "/dev/${1#/dev/}" 2>/dev/null | sed -n 's/^[[:space:]]*\([^[:space:]#][^[:space:]]*\)[[:space:]]*# Disk ident\..*/\1/p' | head -n 1
+}
+
+# bsd_no_medium DISK: a da(4) with no medium in it, as a USB card reader's
+# empty slot: diskinfo can't read its media size (DIOCGMEDIASIZE), so there is
+# nothing on it to touch or to count (bs1-lane's no_medium, D3).
+bsd_no_medium() {
+    local e
+    [[ $1 == da[0-9]* ]] || return 1
+    e=$(diskinfo "/dev/$1" 2>&1 >/dev/null) && return 1
+    [[ $e == *DIOCGMEDIASIZE* ]]
+}
+
+# bsd_disks: kern.disks, less the medium-less (bsd_no_medium).
+bsd_disks() {
+    local d
+    for d in $(sysctl -n kern.disks 2>/dev/null | tr ' ' '\n' | sed '/^$/d' | LC_ALL=C sort); do
+        bsd_no_medium "$d" || printf '%s\n' "$d"
+    done
+}
+
+# bsd_provider DEV: the GEOM provider under DEV, by name: /dev/gpt/efiboot0
+# is nda0p1, /dev/nda0p3.eli is nda0p3.
+bsd_provider() {
+    local p=${1#/dev/}
+    p=${p%.eli}
+    if [[ $p == */* ]]; then
+        p=$(glabel status -s 2>/dev/null | awk -v l="$p" '$1 == l { print $3; exit }')
+        p=${p%.eli}
+    fi
+    printf '%s\n' "$p"
+}
+
+# The one disk with INTERNAL_SERIAL, by name.
+internal_disk() {
+    local found='' d
+    for d in $(bsd_disks); do
+        [[ $(bsd_ident "$d") == "$INTERNAL_SERIAL" ]] && found+=$d$'\n'
+    done
+    found=${found%$'\n'}
+    [[ -n $found && $(wc -l <<<"$found") -eq 1 ]] || return 1
+    echo "$found"
+}
+
+# disk_of DEV: the whole disk DEV is a partition, slice or label of.
+disk_of() {
+    local p d
+    p=$(bsd_provider "$1")
+    [[ -n $p ]] || return 0
+    for d in $(bsd_disks); do
+        if [[ $p == "$d" || $p =~ ^$d(p[0-9]+|s[0-9]+[a-h]?)$ ]]; then echo "$d"; return 0; fi
+    done
+}
+
+# bsd_umass DISK: DISK is a USB mass-storage disk (da on umass-sim).
+bsd_umass() {
+    camcontrol devlist -v 2>/dev/null | awk -v d="$1" '
+        /^scbus/ { u = ($3 ~ /^umass-sim/); next }
+        u && match($0, /\([^()]*\)$/) { n = split(substr($0, RSTART + 1, RLENGTH - 2), p, ","); for (i = 1; i <= n; i++) if (p[i] == d) f = 1 }
+        END { exit !f }'
+}
+
+# The lane drive's own disk, checked: on USB, and not the internal disk.
+backup_disk() {
+    local disk
+    [[ -e /dev/ufs/$BACKUP_LABEL ]] || return 1
+    disk=$(disk_of "/dev/ufs/$BACKUP_LABEL")
+    [[ -n $disk && $disk != "$1" ]] && bsd_umass "$disk" || return 1
+    echo "$disk"
+}
+
+# bsd_parts DISK: "NAME RAWTYPE RAWUUID START EFIMEDIA" for each of the
+# disk's partitions (slices on MBR), from gpart list; "-" for what it lacks.
+bsd_parts() {
+    gpart list "$1" 2>/dev/null | awk '
+        function out() { if (n != "") print n, (t == "" ? "-" : t), (u == "" ? "-" : u), (s == "" ? "-" : s), (e == "" ? "-" : e); n = t = u = s = e = "" }
+        /^Providers:/ { p = 1; next }
+        /^Consumers:/ { out(); p = 0; next }
+        !p { next }
+        /^[0-9]+\. Name: / { out(); n = $3; next }
+        $1 == "rawtype:" { t = $2 }
+        $1 == "rawuuid:" { u = tolower($2) }
+        $1 == "start:" { s = $2 }
+        $1 == "efimedia:" { e = $2 }
+        END { out() }'
+}
+
+# bsd_all_parts DISK: bsd_parts, and each MBR slice's own BSD label's
+# partitions (nda0s1a...) after it.
+bsd_all_parts() {
+    local line name
+    bsd_parts "$1" | while read -r line; do
+        printf '%s\n' "$line"
+        name=${line%% *}
+        [[ $name != "$1" && $name =~ s[0-9]+$ ]] && bsd_parts "$name"
+    done
+    return 0
+}
+
+bsd_scheme() { gpart show "$1" 2>/dev/null | awk 'NR == 1 { print $5; exit }'; }
+
+# disk_esps DISK: as bs1-common's: "DEVICE KEY", KEY the HD() node's name
+# for the partition in lower case: its GUID on GPT, mbr,0xSIG,0xSTART on MBR
+# (no leading zeros).  From gpart's efimedia where it has one.  On MBR the
+# EFI type (0xef, 239) first, then the FAT types (0x0b, 0x0c, 0x0e) holding
+# msdosfs.
+disk_esps() {
+    local scheme name type uuid start media sig key fat=''
+    scheme=$(bsd_scheme "$1")
+    case $scheme in
+    GPT)
+        while read -r name type uuid start media; do
+            [[ $(tr 'A-F' 'a-f' <<<"$type") == "$ESP_TYPE" && $uuid != - ]] || continue
+            printf '/dev/%s %s\n' "$name" "$uuid"
+        done < <(bsd_parts "$1")
+        ;;
+    MBR)
+        sig=$(dd if="/dev/$1" bs=512 count=1 2>/dev/null | od -An -tx4 -j440 -N4 | tr -d ' \n')
+        [[ $sig =~ ^[0-9a-fA-F]{1,8}$ ]] || return 1
+        while read -r name type uuid start media; do
+            case $type in
+            239 | 11 | 12 | 14) ;;
+            *) continue ;;
+            esac
+            [[ $(fstyp "/dev/$name" 2>/dev/null) == msdosfs ]] || continue
+            if [[ $media == HD\(*,MBR,* ]]; then
+                key=$(awk -F'[(,)]' '{ print "mbr," $4 "," $5 }' <<<"$media" | tr 'A-F' 'a-f' | sed -E 's/0x0+([0-9a-f])/0x\1/g')
+            else
+                [[ $start =~ ^[0-9]+$ ]] || return 1
+                key=$(printf 'mbr,0x%x,0x%x' "$((16#$sig))" "$start")
+            fi
+            if [[ $type == 239 ]]; then printf '/dev/%s %s\n' "$name" "$key"; else fat+="/dev/$name $key"$'\n'; fi
+        done < <(bsd_parts "$1")
+        printf '%s' "$fat"
+        ;;
+    esac
+}
+
+# boot_entry_for KEY: as bs1-common's, from FreeBSD's efibootmgr -v, whose
+# entries start with "+" (BootCurrent) or a space, and whose BootOrder line
+# is "BootOrder  : 0001, 0000"; Linux's form is read too.
+boot_entry_for() {
+    awk -v k="$1" '
+        /^BootOrder *:/ { s = $0; sub(/^[^:]*:/, "", s); gsub(/[ \t]/, "", s); n = split(s, ord, ",") }
+        /^[+ ]?Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f]/ {
+            l = tolower($0)
+            while (match(l, /0x0[0-9a-f]/)) l = substr(l, 1, RSTART + 1) substr(l, RSTART + 3)
+            i = index($0, "Boot")
+            if (index(l, k ",")) { e = toupper(substr($0, i + 4, 4)); has[e] = 1; if (first == "") first = e }
+        }
+        END {
+            for (i = 1; i <= n; i++) if (toupper(ord[i]) in has) { print toupper(ord[i]); exit }
+            if (first != "") print first
+        }'
+}
+
+# bsd_entries_named LABEL: the numbers of the boot entries labelled so, in
+# BootOrder or not.  Only efibootmgr -v lists those that aren't (under
+# "Unreferenced Variables:"), and it puts the device path after the label:
+# " Boot0009* BKO rescue HD(1,MBR,...)/File(...)".
+bsd_entries_named() {
+    efibootmgr -v | awk -v l="$1" '
+        match($0, /^[+ ]?Boot[0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][0-9A-Fa-f][* ] /) {
+            n = toupper(substr($0, RSTART + RLENGTH - 6, 4))
+            d = substr($0, RSTART + RLENGTH); sub(/[ \t]+$/, "", d)
+            if (d == l || (index(d, l " ") == 1 && substr(d, length(l) + 2) ~ /^[A-Za-z]+\(/)) print n
+        }'
+}
+
+removable_loader() {
+    local esp key tmp found
+    while read -r esp key; do
+        [[ -n $esp ]] || continue
+        tmp=$(mktemp -d) || return 1
+        if mount -t msdosfs -o ro "$esp" "$tmp"; then
+            found=$(find "$tmp" -maxdepth 3 -ipath "$tmp/efi/boot/bootx64.efi" | head -n 1)
+            umount "$tmp"
+        else
+            found=
+            say "can't mount $esp" >&2
+        fi
+        rmdir "$tmp"
+        if [[ -n $found ]]; then
+            printf '%s %s\n' "$esp" "${found#"$tmp"}"
+            return 0
+        fi
+    done < <(disk_esps "$1")
+    return 1
+}
+
+# mount -p: "SOURCE<tab>TARGET<tab>FSTYPE<tab>OPTIONS<tab>0<tab>0".
+bsd_mounts() { mount -p 2>/dev/null; }
+bsd_mounted() { bsd_mounts | awk -v m="$1" '$2 == m { f = 1 } END { exit !f }'; }
+root_source() { bsd_mounts | awk '$2 == "/" { s = $1 } END { print s }'; }
+
+# hold_snapshotters: nothing snapshots on a FreeBSD base system.
+hold_snapshotters() { return 0; }
+
+# hold_awake WHY: FreeBSD's base system doesn't suspend by itself; what
+# changes files under a backup or a verify is cron (periodic daily at 03:01,
+# save-entropy every 11 min, newsyslog), so cron stops until this script
+# exits, and starts again after, by a detached child that waits for it.  Two
+# scripts can overlap by a few seconds (the child polls), so each registers
+# by PID and the last one's child starts cron: CRON_HOLD/held says cron was
+# running and is held, CRON_HOLD/PID who holds it, under lockf(1).  /var/run
+# is emptied at boot (rc.d/cleanvar), so nothing outlives one.
+CRON_HOLD=/var/run/bs1-cron
+# GhostBSD (F13): a desktop session suspends (mate-power-manager), and only
+# LightDM's autologin starts one unattended: named at each hold.
+hold_awake() {
+    local u
+    hold_periodic "$@"
+    if u=$(desktop_autologin); then
+        say "WARNING: LightDM logs $u in at boot ($LIGHTDM_CONF): that session's power manager could suspend this machine under this"
+    fi
+    return 0
+}
+# desktop_autologin: LightDM's autologin user, if one is set (bs1-adopt has
+# the same function).
+LIGHTDM_CONF=/usr/local/etc/lightdm/lightdm.conf
+desktop_autologin() {
+    [[ -r $LIGHTDM_CONF ]] || return 1
+    awk -F= '/^[[:space:]]*autologin-user[[:space:]]*=/ { v = $2; gsub(/[[:space:]]/, "", v); if (v != "") { print v; f = 1; exit } } END { exit !f }' "$LIGHTDM_CONF"
+}
+# Whether a script's hold is on (its child may not have started cron yet).
+cron_held() { [[ -e $CRON_HOLD/held ]]; }
+# Exit 3: nothing to hold; 4: cron didn't stop.
+# shellcheck disable=SC2016
+CRON_TAKE='cd "$1" || exit 1
+[ -e held ] || service cron onestatus >/dev/null 2>&1 || exit 3
+: >"$2"
+: >held
+if service cron onestatus >/dev/null 2>&1; then
+    service cron onestop >/dev/null 2>&1 || { rm -f "$2"; ls | grep -q "^[0-9]" || rm -f held; exit 4; }
+fi'
+# shellcheck disable=SC2016
+CRON_GIVE='cd "$1" || exit 1
+rm -f "$2"
+for p in [0-9]*; do
+    [ -e "$p" ] || continue
+    if kill -0 "$p" 2>/dev/null; then exit 0; fi
+    rm -f "$p"
+done
+service cron onestart
+rm -f held'
+hold_periodic() {
+    local rc=0
+    mkdir -p "$CRON_HOLD" || return 0
+    lockf -k "$CRON_HOLD/lock" sh -c "$CRON_TAKE" bs1-cron "$CRON_HOLD" "$$" || rc=$?
+    case $rc in
+        0) ;;
+        3) say "cron isn't running: nothing to hold"; return 0 ;;
+        *) say "WARNING: cron didn't stop (service cron onestop): periodic(8) could change files under this"; return 0 ;;
+    esac
+    # shellcheck disable=SC2016
+    daemon -f sh -c 'while kill -0 "$2" 2>/dev/null; do sleep 5; done; exec lockf -k "$1/lock" sh -c "$3" bs1-cron "$1" "$2"' bs1-cron "$CRON_HOLD" "$$" "$CRON_GIVE" </dev/null >/dev/null 2>&1
+    say "holding cron (periodic, save-entropy, newsyslog) off while this runs: $1"
+}
+
+# on_disk SOURCE DISK: does this mount's source rest on DISK, through a
+# label, GELI, or a ZFS pool's vdevs?
+on_disk() {
+    local src=$1 disk=$2 v
+    if [[ $src == /dev/* ]]; then
+        [[ $(disk_of "$src") == "$disk" ]]
+        return
+    fi
+    command -v zpool >/dev/null || return 1
+    for v in $(zpool list -vHP "${src%%/*}" 2>/dev/null | awk '$1 ~ /^\// { print $1 }'); do
+        [[ $(disk_of "$v") == "$disk" ]] && return 0
+    done
+    return 1
+}
+
+# The real file systems mounted from DISK, parents first:
+# PATH<tab>FROM<tab>FSTYPE.  A ZFS dataset mounted twice is in it once.
+internal_mounts() {
+    local disk=$1 src target fs
+    bsd_mounts | while read -r src target fs _; do
+        [[ $fs =~ ^($REAL_FS)$ ]] || continue
+        on_disk "$src" "$disk" || continue
+        printf '%s\t%s\t%s\t%s\n' "$target" "$target" "$fs" "$([[ $fs == zfs ]] && printf '%s' "$src")"
+    done | LC_ALL=C sort | awk -F'\t' '$4 != "" && seen[$4]++ { next } { print $1 "\t" $2 "\t" $3 }'
+}
+
+# bsd_pools DISK: the imported pools with a vdev on DISK.
+bsd_pools() {
+    local pool v
+    command -v zpool >/dev/null || return 0
+    for pool in $(zpool list -Ho name 2>/dev/null); do
+        for v in $(zpool list -vHP "$pool" 2>/dev/null | awk '$1 ~ /^\// { print $1 }'); do
+            if [[ $(disk_of "$v") == "$1" ]]; then echo "$pool"; break; fi
+        done
+    done
+}
+
+# bsd_esp_type RAWTYPE: gpart's rawtype is an EFI system partition's: the
+# GUID on GPT, 239 (0xef) on MBR.
+bsd_esp_type() {
+    [[ $(tr 'A-F' 'a-f' <<<"$1") == c12a7328-f81f-11d2-ba4b-00a0c93ec93b || $1 == 239 ]]
+}
+
+# bsd_esp_mounts: each ESP on an internal disk (an efi partition in gpart
+# show -p, on no USB disk: bsd_umass, so not the lane drive or a stick), as
+# "PROVIDER LISTED MOUNTPOINTS": LISTED "yes" when an /etc/fstab line's
+# device is it, else "no"; MOUNTPOINTS where mount -p has it mounted,
+# comma-separated, "-" for none.  Every device is resolved to its GEOM
+# provider (bsd_provider), so /dev/gpt/efiboot0, /dev/gptid/...,
+# /dev/msdosfs/... and /dev/nda0p1 are all the same ESP.
+bsd_esp_mounts() {
+    local disk p spec mp listed at
+    { gpart show -p 2>/dev/null || true; } | awk '$1 == "=>" { d = $4; next } $4 == "efi" { print d, $3 }' |
+        while read -r disk p; do
+            bsd_umass "$disk" </dev/null && continue
+            listed=no
+            while read -r spec _; do
+                [[ $spec == /dev/* && $(bsd_provider "$spec" </dev/null) == "$p" ]] && { listed=yes; break; }
+            done < <(awk '!/^[[:space:]]*#/ && NF >= 2' /etc/fstab 2>/dev/null)
+            at=
+            while read -r spec mp _; do
+                [[ $spec == /dev/* && $(bsd_provider "$spec" </dev/null) == "$p" ]] && at+=${at:+,}$mp
+            done < <(mount -p 2>/dev/null)
+            echo "$p $listed ${at:--}"
+        done
+}
+
+# Stops if DISK holds a file system the running system hasn't mounted: it
+# would be erased without being in the backup.  A partition, a BSD label's
+# inside an MBR slice too, by fstyp -u (without -u it says nothing of zfs and
+# geli), on its .eli where GELI is attached: an unattached one stops it, and
+# so does any other type (ext2fs, ntfs...), which nothing here backs up; a ZFS
+# pool must be imported, and its datasets mounted, but one holding under
+# 1 MiB (bsdinstall's canmount=off zroot/usr and zroot/var; zroot/ROOT,
+# mountpoint none; the pool root): any other stops it (an inactive boot
+# environment: D9).  An ESP (FAT on an EFI system partition) needn't be
+# mounted: bko-holt's dump keeps an unmounted one as an image (esp_image),
+# written back with the table (GhostBSD's pc-sysinstall puts no ESP in
+# fstab; a bsdinstall mirror's efiboot1); bsd_esp_images checks the layout
+# has it.
+check_coverage() {
+    local mounted pools name type dev fs label pool ds mnt can mp ref
+    mounted=$(bsd_mounts | while read -r src _; do [[ $src == /dev/* ]] && bsd_provider "$src"; done)
+    pools=$(zpool list -Ho name 2>/dev/null)
+    while read -r name type _; do
+        dev=/dev/$name
+        [[ -e $dev.eli ]] && dev=$dev.eli
+        fs=$(fstyp -u "$dev" 2>/dev/null) || continue
+        case $fs in
+        ufs | msdosfs)
+            grep -qxF "$name" <<<"$mounted" && continue
+            if [[ $fs == msdosfs && $dev == "/dev/$name" ]] && bsd_esp_type "$type"; then
+                say "$dev (msdosfs, an ESP) isn't mounted, so it isn't in the backup: kept as an image by bko-holt"
+                continue
+            fi
+            die "$dev ($fs) isn't mounted, so it wouldn't be backed up"
+            ;;
+        zfs)
+            label=$(fstyp -u -l "$dev" 2>/dev/null | awk '{ print $2 }')
+            if [[ -z $label ]] || ! grep -qxF "$label" <<<"$pools"; then
+                die "$dev holds the ZFS pool ${label:-(no name)}, which isn't imported, so it wouldn't be backed up"
+            fi
+            ;;
+        geli) die "$dev is GELI and isn't attached, so it wouldn't be backed up" ;;
+        *) die "$dev holds $fs, which wouldn't be backed up" ;;
+        esac
+    done < <(bsd_all_parts "$1")
+    for pool in $(bsd_pools "$1"); do
+        while IFS=$'\t' read -r ds mnt can mp ref; do
+            [[ $mnt == yes ]] && continue
+            (( ref < 1048576 )) && continue
+            die "the ZFS dataset $ds (mountpoint $mp, canmount $can, $ref bytes) isn't mounted, so it wouldn't be backed up$([[ $can == noauto ]] && printf ' (an inactive boot environment? bectl list)')"
+        done < <(zfs list -Hp -t filesystem -o name,mounted,canmount,mountpoint,referenced -r "$pool" 2>/dev/null)
+    done
+}
+
+# bsd_esp_images LAYOUT: each ESP (FAT on an EFI system partition) the
+# dump found not mounted must be kept as its image (esp_image), else the
+# restore would make it an empty FAT: one over 4 GiB, or whose image would
+# be over bko-holt's 64 MiB (esp_image_too_big), stops it.  The 64 MiB are
+# the bytes stored: of a FAT, its metadata and allocated clusters only
+# (esp_image_format kind fat: leftover bytes in free clusters aren't kept,
+# and come back zeros), else (kind raw: not a FAT bko-holt reads, or its
+# chains are damaged) the partition's non-zero bytes; holt decides, and
+# this reads its answer, so the two can't disagree.  One the dump found
+# mounted must be mounted from fstab (a line resolving to it, or at one of
+# its mount points): bko-holt keeps no image of a mounted ESP, and
+# FreeBSD's restore mounts only what fstab lists, so one mounted by hand
+# would come back empty; that stops it too.  Prints a line for each one
+# kept, nothing when none is unmounted.
+bsd_esp_images() {
+    python3 - "$1" <<'PY'
+import base64, json, sys
+ESP = ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "0xef")
+try:
+    storage = json.load(open(sys.argv[1]))["storage"]
+    disks = storage["disks"]
+    fstab = [e for e in storage.get("fstab") or [] if isinstance(e, dict)]
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+    print(f"can't read the disks in {sys.argv[1]}: {e}")
+    sys.exit(1)
+bad = []
+for d in disks or []:
+    for p in d.get("partitions") or []:
+        if str(p.get("type") or "").lower() not in ESP or (p.get("content") or {}).get("type") != "vfat":
+            continue
+        name = p.get("name") or "?"
+        at = p.get("mounted_at")
+        if at:
+            if not any(e.get("resolves_to") == name or e.get("file") in at for e in fstab):
+                bad.append(f"{name} (an ESP) is mounted at {', '.join(map(str, at))}, but not from fstab: bko-holt keeps no image of a mounted ESP, and the restore mounts only what fstab lists, so it would come back empty; unmount it, or add it to fstab")
+            continue
+        img = p.get("esp_image")
+        fmt = p.get("esp_image_format") if isinstance(p.get("esp_image_format"), dict) else {}
+        kind = fmt.get("kind")
+        if p.get("esp_image_too_big") or img is None:
+            if not p.get("esp_image_too_big"):
+                why = "bko-holt kept no image of it (over 4 GiB?)"
+            elif kind == "fat":
+                why = f"more than bko-holt's 64 MiB of it is in use (its {fmt.get('fat') or 'FAT'}'s metadata and allocated clusters)"
+            elif kind == "raw":
+                why = f"more than bko-holt's 64 MiB of it isn't zeros (kept whole: {fmt.get('why') or 'not a FAT bko-holt reads'})"
+            else:
+                why = "more than bko-holt's 64 MiB of it isn't zeros"
+            bad.append(f"{name} (an ESP) isn't mounted, so it isn't in the backup, and {why}: the restore would make it empty; mount it from fstab")
+            continue
+        n = sum(len(base64.b64decode(c.get("b64") or "")) for c in img)
+        what = ""
+        if kind == "fat":
+            what = f": its {fmt.get('fat') or 'FAT'}'s metadata and {fmt.get('allocated_clusters', '?')} allocated clusters, free clusters written as zeros"
+        elif kind == "raw":
+            what = f": the whole partition ({fmt.get('why') or 'not a FAT bko-holt reads'})"
+        print(f"{name}: the ESP, not mounted: kept as an image by bko-holt ({n} bytes in {len(img)} runs{what}), written back with the table")
+if bad:
+    print("; ".join(bad))
+    sys.exit(1)
+PY
+}
+
+# bsd_esp_images_same BEFORE AFTER: every ESP image the backup's layout kept
+# (bsd_esp_images) is the restored system's own dump's (the same partition,
+# by its GUID): the same bytes at the same offsets, however the runs are
+# cut.  Of a FAT (esp_image_format kind fat) that is its boot sector,
+# FSInfo, FATs, root directory and every allocated cluster, so its files;
+# free clusters are zeros after the restore, where the source may have had
+# an earlier install's bytes, and neither image holds them.  A backup's
+# image of the whole partition (kind raw, or none: bko-holt before
+# 2026-12-18) against the restored ESP's FAT image: every byte the latter
+# holds is the backup's (the backup's bytes in free clusters are the ones
+# that legitimately came back as zeros).
+bsd_esp_images_same() {
+    python3 - "$1" "$2" <<'PY'
+import base64, json, sys
+def esps(path):
+    out = {}
+    for d in json.load(open(path))["storage"].get("disks") or []:
+        for p in d.get("partitions") or []:
+            if p.get("esp_image") is not None:
+                fmt = p.get("esp_image_format") if isinstance(p.get("esp_image_format"), dict) else {}
+                out[(p.get("uuid") or p.get("name") or "?").lower()] = (p.get("name"), p["esp_image"], fmt.get("kind"))
+    return out
+def runs(img):
+    """The image's bytes as merged (offset, bytes) runs, in order."""
+    out = []
+    for off, b in sorted((int(c.get("offset") or 0), base64.b64decode(c.get("b64") or "")) for c in img):
+        if not b:
+            continue
+        if out and out[-1][0] + len(out[-1][1]) == off:
+            out[-1] = (out[-1][0], out[-1][1] + b)
+        else:
+            out.append((off, b))
+    return out
+def within(small, big):
+    """None if every byte of SMALL is BIG's at its offset (zeros where BIG
+    has none), else the first offset where not.  Both sorted, apart."""
+    j = 0
+    for off, b in small:
+        pos, end = off, off + len(b)
+        while pos < end:
+            while j < len(big) and big[j][0] + len(big[j][1]) <= pos:
+                j += 1
+            if j < len(big) and big[j][0] <= pos:
+                boff, bb = big[j]
+                hi = min(end, boff + len(bb))
+                x, y = b[pos - off:hi - off], bb[pos - boff:hi - boff]
+            else:
+                hi = min(end, big[j][0]) if j < len(big) else end
+                x = b[pos - off:hi - off]
+                y = bytes(len(x))
+            if x != y:
+                return pos + next(i for i in range(len(x)) if x[i] != y[i])
+            pos = hi
+    return None
+before, after = esps(sys.argv[1]), esps(sys.argv[2])
+fails = 0
+for k, (name, img, kind) in sorted(before.items()):
+    got = after.get(k)
+    if got is None:
+        print(f"{name}: the backup kept its image; the restored system's dump has none")
+        fails += 1
+        continue
+    b, a = runs(img), runs(got[1])
+    if a == b:
+        print(f"{name}: the same bytes as the backup's image ({len(b)} runs{', its FAT and allocated clusters' if kind == 'fat' else ''})")
+    elif kind != "fat" and got[2] == "fat" and within(a, b) is None:
+        print(f"{name}: the restored ESP's FAT and allocated clusters are the backup's whole-partition image's bytes ({len(a)} runs; its free clusters now zeros)")
+    else:
+        where = within(a, b)
+        if where is None:
+            where = within(b, a)
+        print(f"{name}: its bytes differ from the backup's image" + (f" (first at offset {where})" if where is not None else ""))
+        fails += 1
+sys.exit(1 if fails else 0)
+PY
+}
+
+# The read-only tree of DISK's file systems at $TREE: a read-only nullfs
+# mount of each one alone, parents first, so /dev, /tmp's tmpfs and the
+# lane drive aren't in it.
+make_tree() {
+    local path from list
+    bsd_mounted "$TREE" && die "$TREE is already mounted"
+    list=$(internal_mounts "$1") || die "can't tell which file systems to back up"
+    mkdir -p "$TREE"
+    while IFS=$'\t' read -r path from _; do
+        [[ -n $path ]] || continue
+        must mount -t nullfs -o ro "$from" "$TREE${path%/}"
+    done <<<"$list"
+    bsd_mounted "$TREE" || die "nothing on $1 is mounted"
+}
+
+# Deepest first.
+drop_tree() {
+    local m
+    bsd_mounts | awk -v t="$TREE" -v r="$RO_MOUNTS" '$2 == t || index($2, t "/") == 1 || index($2, r "/") == 1 { print $2 }' |
+        LC_ALL=C sort -r | while read -r m; do umount "$m"; done
+    sync
+}
+
+# pkg's packages (the base system's too, on pkgbase), NAME<tab>VERSION.  pkg -N
+# first: without a bootstrapped pkg, /usr/sbin/pkg would offer to fetch one.
+package_list() {
+    if pkg -N >/dev/null 2>&1; then pkg query '%n %v' | tr ' ' '\t'
+    else echo "no package manager known"
+    fi 2>/dev/null | LC_ALL=C sort
+}
+
+# No GRUB on LVM.
+lvmid_record() { echo "GRUBLV -"; }
+
+swap_names() { swapctl -l 2>/dev/null | awk 'NR > 1 { print $1 }' | LC_ALL=C sort; }
+
+# The enabled rc.d services that aren't running (ht1-bsd.sh's SERVICE_STATE).
+failed_units() {
+    local s o
+    for s in $(service -e 2>/dev/null); do
+        o=$("$s" status 2>&1)
+        case $o in *"is not running"*) echo "${s##*/}" ;; esac
+    done | LC_ALL=C sort
+}
+
+# No zvols are stacked on here (no LUKS on a zvol), no LUKS at all.
+zvols_on() { return 0; }
+disk_devices() {
+    local name
+    echo "/dev/$1"
+    bsd_parts "$1" | while read -r name _; do echo "/dev/$name"; [[ ! -e /dev/$name.eli ]] || echo "/dev/$name.eli"; done
+}
+luks_devices() { return 0; }
+luks_names() { return 0; }
+luks_key_test() { geli_key_test "$@"; }
+
+zfs_passphrase_roots() {
+    local pool
+    for pool in $(bsd_pools "$1"); do
+        zfs list -H -o name,encryptionroot,keyformat -r "$pool" 2>/dev/null | awk -F'\t' '$1 == $2 && $3 == "passphrase" { print $1 }'
+    done | LC_ALL=C sort -u
+}
+
+# geli_providers DISK: "PARTITION FLAGS ITERATIONS" for each GELI provider
+# on DISK's partitions, attached or not, but the onetime ones (swap keyed
+# from random at each boot).  ITERATIONS -1: no passphrase, key files only.
+geli_providers() {
+    local name dump flags it
+    while read -r name _; do
+        dump=$(geli dump "/dev/$name" 2>/dev/null) || continue
+        flags=$(awk '$1 == "flags:" { print $2; exit }' <<<"$dump")
+        it=$(awk '$1 == "iterations:" { print $2; exit }' <<<"$dump")
+        # G_ELI_FLAG_ONETIME 0x1; G_ELI_FLAG_GELIBOOT 0x80.
+        (( ${flags:-0} & 0x1 )) && continue
+        printf '%s %s %s\n' "$name" "${flags:-0}" "${it:-0}"
+    done < <(bsd_parts "$1")
+}
+
+# geli_keyfiles NAME: the key files the loader loads for the boot provider
+# NAME (nda0p4), one path a line in key-file order: loader.conf(5)'s
+# geli_NAME_keyfileN_name whose geli_NAME_keyfileN_load is YES, from
+# /boot/loader.conf, loader.conf.d/*.conf and loader.conf.local (the later
+# setting wins, as the loader reads them).  The installer's boot-pool layout
+# (zfs-bootpool-geli: geli init -b -K /boot/encryption.key) writes them; the
+# paths are the loader's, on its boot pool, which is /boot here too.
+BSD_LOADER_CONFS=${BSD_LOADER_CONFS:-/boot/loader.conf /boot/loader.conf.d/*.conf /boot/loader.conf.local}
+geli_keyfiles() {
+    local f files=()
+    # shellcheck disable=SC2086  # the glob in the list
+    for f in $BSD_LOADER_CONFS; do [[ -f $f ]] && files+=("$f"); done
+    [[ ${#files[@]} -gt 0 ]] || return 0
+    awk -v p="geli_$1_keyfile" '
+        { sub(/#.*/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, "") }
+        index($0, p) == 1 && match($0, /^[^=]+=/) {
+            k = substr($0, 1, RLENGTH - 1); v = substr($0, RLENGTH + 1)
+            gsub(/[[:space:]]/, "", k); gsub(/^[[:space:]]*"?|"?[[:space:]]*$/, "", v)
+            r = substr(k, length(p) + 1)
+            if (r ~ /^[0-9]+_load$/) { sub(/_load$/, "", r); load[r] = (toupper(v) == "YES") }
+            else if (r ~ /^[0-9]+_name$/) { sub(/_name$/, "", r); name[r] = v }
+        }
+        END { for (n = 0; n < 100; n++) if ((n "") in name && load[n ""] && name[n ""] != "") print name[n ""] }' "${files[@]}"
+}
+
+# geli_key_test DISK KEY: KEY's passphrase opens every GELI provider on DISK
+# that asks for one: geli attach -C, a dry run that attaches nothing.  A
+# provider keyed by the loader's key files as well (geli_keyfiles: the
+# boot-pool layout's keyed_by both) is tested with them, as the kernel
+# attaches it; one named in loader.conf but missing here fails the test.
+geli_key_test() {
+    local name flags it bad=0 kf args
+    while read -r name flags it; do
+        [[ -n $name && $it != -1 ]] || continue
+        args=()
+        while read -r kf; do
+            [[ -n $kf ]] || continue
+            if [[ ! -r $kf ]]; then echo "the GELI provider $name's key file $kf (loader.conf) isn't here"; bad=1; continue 2; fi
+            args+=(-k "$kf")
+        done < <(geli_keyfiles "$name")
+        geli attach -C ${args[@]+"${args[@]}"} -j "$2" "/dev/$name" >/dev/null 2>&1 ||
+            { echo "the drive's key doesn't open the GELI provider $name${args[*]:+ (with its key files ${args[*]})}"; bad=1; }
+    done < <(geli_providers "$1")
+    return $bad
+}
+
+# unlock_mode DISK [LAYOUT]: as bs1-common's, for GELI and ZFS native
+# encryption.  A GELIBOOT provider makes the loader ask: attended.  One keyed
+# by key files alone opens by itself: own.  One that asks for a passphrase
+# without GELIBOOT (the boot-pool layout) is family F's, drive when the
+# loader's local.lua found the drive's key at this boot (kenv bs1.unlock,
+# F11), else typed.
+unlock_mode() {
+    local disk=$1 layout=${2:-} zfs name flags it how mode=own why='' lines='' n=0 kv
+    if [[ -n $layout ]]; then zfs=$(layout_zfs_passphrase "$layout" | tr '\n' ' ')
+    else zfs=$(zfs_passphrase_roots "$disk" | tr '\n' ' ')
+    fi
+    if [[ -n $zfs ]]; then echo "attended: ZFS native encryption asks for ${zfs% }"; return 0; fi
+    kv=$(kenv -q bs1.unlock 2>/dev/null)
+    while read -r name flags it; do
+        [[ -n $name ]] || continue
+        n=$((n + 1))
+        if (( flags & 0x80 )); then
+            how=typed mode=attended why="the loader asks for the passphrase of the GELIBOOT provider $name"
+        elif [[ $it == -1 ]]; then
+            how=own
+        # (G_ELI_FLAG_BOOT 0x2: the kernel attaches it at boot, with the
+        # passphrase local.lua cached for it; rc.d/geli's would ask.)
+        elif [[ $kv == drive* && -r $GELI_REC ]] && (( flags & 0x2 )); then
+            how=drive
+            [[ $mode == attended ]] || mode=drive why="the lane drive's key opened every GELI provider that asks at this boot ($kv)"
+        else
+            how=typed mode=attended
+            why="$name asks for a passphrase and the drive's key didn't open it at this boot${kv:+ (bs1.unlock=$kv)}"
+        fi
+        lines+="  $name $how"$'\n'
+    done < <(geli_providers "$disk")
+    if (( n == 0 )); then echo "none: nothing on $disk is encrypted"; return 0; fi
+    [[ $mode != own ]] || why="every GELI provider opens with no one typing"
+    echo "$mode: $why"
+    printf '%s' "$lines"
+}
+
+:

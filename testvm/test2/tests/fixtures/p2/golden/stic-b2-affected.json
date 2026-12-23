@@ -1,0 +1,2936 @@
+{
+ "cells": [
+  {
+   "cell": "stic:aeon",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "c18acb26463ce50c2aa4496d27948c1110a96f8c7b4d3225b2579562f9e28a0f",
+   "keys": {
+    "chopin": "c18acb26463ce50c2aa4496d27948c1110a96f8c7b4d3225b2579562f9e28a0f",
+    "cinqcent": "c18acb26463ce50c2aa4496d27948c1110a96f8c7b4d3225b2579562f9e28a0f"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000438Z-00000116",
+    "key": "52807fd3570df7cd9d9198c0bf751d3de04bdb20229003a89f9e1dd2e0d35ece",
+    "t": "2026-11-07T00:04:38Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000438Z-00000116"
+  },
+  {
+   "cell": "stic:aerynos",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "dc983a6e01cfd11c7b77a118a71c7ff8f3c6ab975149495ccc604d3b2f6d0b36",
+   "keys": {
+    "chopin": "dc983a6e01cfd11c7b77a118a71c7ff8f3c6ab975149495ccc604d3b2f6d0b36",
+    "cinqcent": "dc983a6e01cfd11c7b77a118a71c7ff8f3c6ab975149495ccc604d3b2f6d0b36"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000439Z-00000117",
+    "key": "a60200e1aeddd0622b0937aa7bced4589df27306df07c5d1810b3efa0228f46a",
+    "t": "2026-11-07T00:04:39Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000439Z-00000117"
+  },
+  {
+   "cell": "stic:alpine324",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "dbf3da5562ce21ad4e82c59b9ad707302a4830392b5eb5bf552754e6c24fe5df",
+   "keys": {
+    "chopin": "dbf3da5562ce21ad4e82c59b9ad707302a4830392b5eb5bf552754e6c24fe5df",
+    "cinqcent": "dbf3da5562ce21ad4e82c59b9ad707302a4830392b5eb5bf552754e6c24fe5df"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000440Z-00000118",
+    "key": "342415a4d182054370869b8a091380d0b12553fbaabee3f3c1eba9ebe550c2cf",
+    "t": "2026-11-07T00:04:40Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000440Z-00000118"
+  },
+  {
+   "cell": "stic:alpine325",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "b18703db2223d2e6389934364bdbded8defd8eb67667c61d94a233dc21c42078",
+   "keys": {
+    "chopin": "b18703db2223d2e6389934364bdbded8defd8eb67667c61d94a233dc21c42078",
+    "cinqcent": "b18703db2223d2e6389934364bdbded8defd8eb67667c61d94a233dc21c42078"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000441Z-00000119",
+    "key": "16238d0024f866f93e53378ed090b8757c3184ab5b232e9ae82f6b4a6681b790",
+    "t": "2026-11-07T00:04:41Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000441Z-00000119"
+  },
+  {
+   "cell": "stic:alpinebsd",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "9238626cf3b3a1d48dbeaa202a7ee2f0ffdbf37f35011e7beac255baed5eb92b",
+   "keys": {
+    "chopin": "9238626cf3b3a1d48dbeaa202a7ee2f0ffdbf37f35011e7beac255baed5eb92b",
+    "cinqcent": "9238626cf3b3a1d48dbeaa202a7ee2f0ffdbf37f35011e7beac255baed5eb92b"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000442Z-0000011a",
+    "key": "d805d482daea42209826e506560c16ce0a050c2d920d3352e1cc909f35db536b",
+    "t": "2026-11-07T00:04:42Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000442Z-0000011a"
+  },
+  {
+   "cell": "stic:anduinos2",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "ce222d07944d6b38c1ebb70187d2e20a6616efe4bbe729a8c6a6b217145700ab",
+   "keys": {
+    "chopin": "ce222d07944d6b38c1ebb70187d2e20a6616efe4bbe729a8c6a6b217145700ab",
+    "cinqcent": "ce222d07944d6b38c1ebb70187d2e20a6616efe4bbe729a8c6a6b217145700ab"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000443Z-0000011b",
+    "key": "970ad5732b04585efc8459147901cfe3a79673a9ee5e03de8f820ce2262251da",
+    "t": "2026-11-07T00:04:43Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000443Z-0000011b"
+  },
+  {
+   "cell": "stic:arch",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "ccba26330bbb03df08a9952715ad2d12fa2e21f316893d68f5d7f6d8609eef8f",
+   "keys": {
+    "chopin": "ccba26330bbb03df08a9952715ad2d12fa2e21f316893d68f5d7f6d8609eef8f",
+    "cinqcent": "ccba26330bbb03df08a9952715ad2d12fa2e21f316893d68f5d7f6d8609eef8f"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000444Z-0000011c",
+    "key": "e4a1386b706cdf1453935ec61271935be4cf2498be0e0083c9e5f56e5e1283f9",
+    "t": "2026-11-07T00:04:44Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000444Z-0000011c"
+  },
+  {
+   "cell": "stic:artix-dinit",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "fdabe1e05f8e3c934da5ed4ce14940a62ac1175d383cbb0dd383188eb0a69313",
+   "keys": {
+    "chopin": "fdabe1e05f8e3c934da5ed4ce14940a62ac1175d383cbb0dd383188eb0a69313",
+    "cinqcent": "fdabe1e05f8e3c934da5ed4ce14940a62ac1175d383cbb0dd383188eb0a69313"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000445Z-0000011d",
+    "key": "c02ac81b2ae2ad3d84ed06cc34e187a4ae91ef6f19e4cadf12874672c5ca53ce",
+    "t": "2026-11-07T00:04:45Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000445Z-0000011d"
+  },
+  {
+   "cell": "stic:artix-s6",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "ea74379169ea2f226931446de4eedbf1c6ca342bd3713ab39129e802cd592231",
+   "keys": {
+    "chopin": "ea74379169ea2f226931446de4eedbf1c6ca342bd3713ab39129e802cd592231",
+    "cinqcent": "ea74379169ea2f226931446de4eedbf1c6ca342bd3713ab39129e802cd592231"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000446Z-0000011e",
+    "key": "4d53e155d5a025abaa9c24e1a0bb76a6f19370e2da5082141a6e4b011da8d365",
+    "t": "2026-11-07T00:04:46Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000446Z-0000011e"
+  },
+  {
+   "cell": "stic:biglinux",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "d24b7591d47b59cea593279e3e8e6b46c1960d407498b68bf924dd26342c630a",
+   "keys": {
+    "chopin": "d24b7591d47b59cea593279e3e8e6b46c1960d407498b68bf924dd26342c630a",
+    "cinqcent": "d24b7591d47b59cea593279e3e8e6b46c1960d407498b68bf924dd26342c630a"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000447Z-0000011f",
+    "key": "12dbc91a6f933a243db1b1fe45c1f5ebac919e5ccefa0b02171d9963a5c2b167",
+    "t": "2026-11-07T00:04:47Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000447Z-0000011f"
+  },
+  {
+   "cell": "stic:cachyos",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "8caadbdb66dc50d51382db8bbcc3120bc020e8b0b9ee653181a5f18e75e17b8e",
+   "keys": {
+    "chopin": "8caadbdb66dc50d51382db8bbcc3120bc020e8b0b9ee653181a5f18e75e17b8e",
+    "cinqcent": "8caadbdb66dc50d51382db8bbcc3120bc020e8b0b9ee653181a5f18e75e17b8e"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000448Z-00000120",
+    "key": "fbbe9aa4acad722a337e9431e577a3e6d27ef2750fa6f4ebfbf93bf6b8ae7655",
+    "t": "2026-11-07T00:04:48Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000448Z-00000120"
+  },
+  {
+   "cell": "stic:chimera",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "521f0eb06da37aab5fb4e7f6fe1c4f5df6c14bf242a2ccfa896d320683929c04",
+   "keys": {
+    "chopin": "521f0eb06da37aab5fb4e7f6fe1c4f5df6c14bf242a2ccfa896d320683929c04",
+    "cinqcent": "521f0eb06da37aab5fb4e7f6fe1c4f5df6c14bf242a2ccfa896d320683929c04"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000449Z-00000121",
+    "key": "44861549eadfe82018a0cec195535d28f7b84a0e94f90e70cc3b6623f30dff27",
+    "t": "2026-11-07T00:04:49Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000449Z-00000121"
+  },
+  {
+   "cell": "stic:chimera-uefi",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "f72e7c79610b43ecec3076da3b1e616eb83c1e29763b56dfb419783935dc14e9",
+   "keys": {
+    "chopin": "f72e7c79610b43ecec3076da3b1e616eb83c1e29763b56dfb419783935dc14e9",
+    "cinqcent": "f72e7c79610b43ecec3076da3b1e616eb83c1e29763b56dfb419783935dc14e9"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000450Z-00000122",
+    "key": "03e1cd207f130e0f3c2d04cc6cf5a247542ebb5d9d6be300b3a5450093d4f7d7",
+    "t": "2026-11-07T00:04:50Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000450Z-00000122"
+  },
+  {
+   "cell": "stic:chimera-zfs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "bbc23fa77de95bfdd34af2231482478cdbdb552b18563f4ceb09d88f444b217d",
+   "keys": {
+    "chopin": "bbc23fa77de95bfdd34af2231482478cdbdb552b18563f4ceb09d88f444b217d",
+    "cinqcent": "bbc23fa77de95bfdd34af2231482478cdbdb552b18563f4ceb09d88f444b217d"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000451Z-00000123",
+    "key": "bb1400c21f5c63227b21dd011257a45efa30663270899820a2bc5b210b9b6463",
+    "t": "2026-11-07T00:04:51Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000451Z-00000123"
+  },
+  {
+   "cell": "stic:debian12",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "ee2d9834c979b2da7badfec8d386049d08400a8a2d6f8c1d809907ec1f81be1b",
+   "keys": {
+    "chopin": "ee2d9834c979b2da7badfec8d386049d08400a8a2d6f8c1d809907ec1f81be1b",
+    "cinqcent": "ee2d9834c979b2da7badfec8d386049d08400a8a2d6f8c1d809907ec1f81be1b"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000452Z-00000124",
+    "key": "00c06a1a4e02753dfd49f4cfec681d6bf43393dd17d9c03cd04b35f73df8fb39",
+    "t": "2026-11-07T00:04:52Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000452Z-00000124"
+  },
+  {
+   "cell": "stic:debian13",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "5e320ae114a5e863047e9adfc3d07855bf5b312d5b6f0fbcf5ff883ddbb4ad2a",
+   "keys": {
+    "chopin": "5e320ae114a5e863047e9adfc3d07855bf5b312d5b6f0fbcf5ff883ddbb4ad2a",
+    "cinqcent": "5e320ae114a5e863047e9adfc3d07855bf5b312d5b6f0fbcf5ff883ddbb4ad2a"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000453Z-00000125",
+    "key": "29c16ce0e3cbbe8c40d74a919dcd543945d7bc72f757238caee4da0066763706",
+    "t": "2026-11-07T00:04:53Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000453Z-00000125"
+  },
+  {
+   "cell": "stic:debian13-stack",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "b2b11f379020aa348abf22cc33294c297b9405f19a811ed47e909448a0355ee8",
+   "keys": {
+    "chopin": "b2b11f379020aa348abf22cc33294c297b9405f19a811ed47e909448a0355ee8",
+    "cinqcent": "b2b11f379020aa348abf22cc33294c297b9405f19a811ed47e909448a0355ee8"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000454Z-00000126",
+    "key": "9e12258d38b8c319477f1bbdd0d81b6f5d8705623d11c0712fc7131b65fb47c3",
+    "t": "2026-11-07T00:04:54Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000454Z-00000126"
+  },
+  {
+   "cell": "stic:debian13-zfs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "412919a3c3947c263bbf753ae172b20b61ca00076bf9d4e84c3b5fda8a2c9f47",
+   "keys": {
+    "chopin": "412919a3c3947c263bbf753ae172b20b61ca00076bf9d4e84c3b5fda8a2c9f47",
+    "cinqcent": "412919a3c3947c263bbf753ae172b20b61ca00076bf9d4e84c3b5fda8a2c9f47"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000455Z-00000127",
+    "key": "b69d7241667045b7232a68933914653b22e0e6eb4f1629e84f32af02845345f8",
+    "t": "2026-11-07T00:04:55Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000455Z-00000127"
+  },
+  {
+   "cell": "stic:devuan6",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "6af2cb54d12bab3286187bcceaaace4a46281411b2106f5eccf684c4cf91d97a",
+   "keys": {
+    "chopin": "6af2cb54d12bab3286187bcceaaace4a46281411b2106f5eccf684c4cf91d97a",
+    "cinqcent": "6af2cb54d12bab3286187bcceaaace4a46281411b2106f5eccf684c4cf91d97a"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000456Z-00000128",
+    "key": "545e3b969c8a46b7c1d7ed479d2bb9b51ae8191486c7820f3f543ca37868467a",
+    "t": "2026-11-07T00:04:56Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000456Z-00000128"
+  },
+  {
+   "cell": "stic:dragonfly6",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "83257f3597d8684ea1e798105d71733a73a5e8a439f18e297124df231bb3309b",
+   "keys": {
+    "chopin": "83257f3597d8684ea1e798105d71733a73a5e8a439f18e297124df231bb3309b",
+    "cinqcent": "83257f3597d8684ea1e798105d71733a73a5e8a439f18e297124df231bb3309b"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000457Z-00000129",
+    "key": "e73370ee62d3c064d3b5fbb52abf9c74994b4769b84c475fe5357e21425d7b36",
+    "t": "2026-11-07T00:04:57Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000457Z-00000129"
+  },
+  {
+   "cell": "stic:elementary8",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "bc9d668bab56ec74b00d15883c36698ad6b72d6cfbeb7e29ad26b3dc8b5bfd7e",
+   "keys": {
+    "chopin": "bc9d668bab56ec74b00d15883c36698ad6b72d6cfbeb7e29ad26b3dc8b5bfd7e",
+    "cinqcent": "bc9d668bab56ec74b00d15883c36698ad6b72d6cfbeb7e29ad26b3dc8b5bfd7e"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000458Z-0000012a",
+    "key": "f24b8e4db25a3a45c351a56db5d8d154cef1640f5a88cbf7d175e1ddb4599885",
+    "t": "2026-11-07T00:04:58Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000458Z-0000012a"
+  },
+  {
+   "cell": "stic:elementary8-luks",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "42722d1915f0cae0416fd406f693ff7b6966eaebafedb834f207e2d808c0d008",
+   "keys": {
+    "chopin": "42722d1915f0cae0416fd406f693ff7b6966eaebafedb834f207e2d808c0d008",
+    "cinqcent": "42722d1915f0cae0416fd406f693ff7b6966eaebafedb834f207e2d808c0d008"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000459Z-0000012b",
+    "key": "a8831ad0a1e7ade00765e8f330aa526204d6dfbb40664c7ab8ca4431347f6365",
+    "t": "2026-11-07T00:04:59Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000459Z-0000012b"
+  },
+  {
+   "cell": "stic:fedora44",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "87f8923f4f80542687cbe6123412d0251ecf590b044fb31e7d478a1a18a48e3f",
+   "keys": {
+    "chopin": "87f8923f4f80542687cbe6123412d0251ecf590b044fb31e7d478a1a18a48e3f",
+    "cinqcent": "87f8923f4f80542687cbe6123412d0251ecf590b044fb31e7d478a1a18a48e3f"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000500Z-0000012c",
+    "key": "a03784b8a31713146a200d9af8b3a6d37b29a0c80ad4c3b6eac02ce03ce31538",
+    "t": "2026-11-07T00:05:00Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000500Z-0000012c"
+  },
+  {
+   "cell": "stic:fedora44-uefi",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "96487257d7bd5994ac555a2195b78b09ba0496e17a4810a801034f890e2e2ec2",
+   "keys": {
+    "chopin": "96487257d7bd5994ac555a2195b78b09ba0496e17a4810a801034f890e2e2ec2",
+    "cinqcent": "96487257d7bd5994ac555a2195b78b09ba0496e17a4810a801034f890e2e2ec2"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000501Z-0000012d",
+    "key": "f5073e541c8ec5ea8bf46e3f5b9aa170ef8968b16611735624b571a408de4a8f",
+    "t": "2026-11-07T00:05:01Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000501Z-0000012d"
+  },
+  {
+   "cell": "stic:freebsd14",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "875070a28462c3c44bd8aa2d8b7d935a14362c3afe7740cf3f0b2261b2ab8785",
+   "keys": {
+    "chopin": "875070a28462c3c44bd8aa2d8b7d935a14362c3afe7740cf3f0b2261b2ab8785",
+    "cinqcent": "875070a28462c3c44bd8aa2d8b7d935a14362c3afe7740cf3f0b2261b2ab8785"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000502Z-0000012e",
+    "key": "638b007f1946c02fa649a3404096be4aac4ab0f51692d3182900400d5846f11f",
+    "t": "2026-11-07T00:05:02Z"
+   },
+   "part": null,
+   "reasons": [
+    "bin:freebsd/restic-bko ca73..->b4d3.. (restic 1c0ad47->0755dcf)",
+    "bin:freebsd/rustic-bko 1a8e..->c55e.. (rustic 8a58531->054ac7a, rustic_core f237baf->7506f78)",
+    "freebsd/restic-bko: affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "changed:bin",
+   "running": null,
+   "status": "due",
+   "via": null
+  },
+  {
+   "cell": "stic:freebsd15",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "6d80786efda951bc7232f933297a7f80283e7e503b6c9b679d177daa10c7d288",
+   "keys": {
+    "chopin": "6d80786efda951bc7232f933297a7f80283e7e503b6c9b679d177daa10c7d288",
+    "cinqcent": "6d80786efda951bc7232f933297a7f80283e7e503b6c9b679d177daa10c7d288"
+   },
+   "klass": "B2",
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261106T000503Z-0000012f",
+    "key": "accdd97620609e9185192df7a2f715c24e946d096a92aa013b0c7d35d24edef9",
+    "t": "2026-11-06T00:05:03Z"
+   },
+   "part": null,
+   "reasons": [
+    "bin:freebsd/restic-bko ca73..->b4d3.. (restic 1c0ad47->0755dcf)",
+    "bin:freebsd/rustic-bko 1a8e..->c55e.. (rustic 8a58531->054ac7a, rustic_core f237baf->7506f78)",
+    "freebsd/restic-bko: affected.sh says freebsd",
+    "stalest of B2 (freebsd15, freebsd15-geli, ghostbsd26-zfs, hardenedbsd15-zfs)"
+   ],
+   "rep": null,
+   "rule": "class:B2",
+   "running": null,
+   "status": "due",
+   "via": null
+  },
+  {
+   "cell": "stic:freebsd15-geli",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "58f9444cb358590fac8ae4bb53aa4607676ddcf5ead247b12227064f00243b1b",
+   "keys": {
+    "chopin": "58f9444cb358590fac8ae4bb53aa4607676ddcf5ead247b12227064f00243b1b",
+    "cinqcent": "58f9444cb358590fac8ae4bb53aa4607676ddcf5ead247b12227064f00243b1b"
+   },
+   "klass": "B2",
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000504Z-00000130",
+    "key": "536bc35ad01ad9520f41071c73dc1af7284d43ac9771cd2029c25e31872b4ab0",
+    "t": "2026-11-07T00:05:04Z"
+   },
+   "part": null,
+   "reasons": [
+    "B2, covered if stic:freebsd15 passes",
+    "bin:freebsd/restic-bko ca73..->b4d3.. (restic 1c0ad47->0755dcf)",
+    "bin:freebsd/rustic-bko 1a8e..->c55e.. (rustic 8a58531->054ac7a, rustic_core f237baf->7506f78)"
+   ],
+   "rep": "stic:freebsd15",
+   "rule": "class:B2",
+   "running": null,
+   "status": "class-pending",
+   "via": null
+  },
+  {
+   "cell": "stic:freebsd15-ufs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "a57ad88593abf0c1e2216411c59a92716b549641c2de71b5e7d80c3a4b24ef76",
+   "keys": {
+    "chopin": "a57ad88593abf0c1e2216411c59a92716b549641c2de71b5e7d80c3a4b24ef76",
+    "cinqcent": "a57ad88593abf0c1e2216411c59a92716b549641c2de71b5e7d80c3a4b24ef76"
+   },
+   "klass": "B3",
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000505Z-00000131",
+    "key": "69460c2c6f8b5c4b6116586ed03d29bdc1d90498711fad89873358dd1a70edec",
+    "t": "2026-11-07T00:05:05Z"
+   },
+   "part": null,
+   "reasons": [
+    "bin:freebsd/restic-bko ca73..->b4d3.. (restic 1c0ad47->0755dcf)",
+    "bin:freebsd/rustic-bko 1a8e..->c55e.. (rustic 8a58531->054ac7a, rustic_core f237baf->7506f78)",
+    "freebsd/restic-bko: affected.sh says freebsd",
+    "stalest of B3 (freebsd15-ufs, hardenedbsd15, ghostbsd26)"
+   ],
+   "rep": null,
+   "rule": "class:B3",
+   "running": null,
+   "status": "due",
+   "via": null
+  },
+  {
+   "cell": "stic:garuda",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "54735bc9d5a4313a847ad88c537bc9542012c69e2b05333b71870965a4050ad0",
+   "keys": {
+    "chopin": "54735bc9d5a4313a847ad88c537bc9542012c69e2b05333b71870965a4050ad0",
+    "cinqcent": "54735bc9d5a4313a847ad88c537bc9542012c69e2b05333b71870965a4050ad0"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000506Z-00000132",
+    "key": "17273da158e77735e42c40ab801601a6249d61250e6069d20e0e358e3eadef9f",
+    "t": "2026-11-07T00:05:06Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000506Z-00000132"
+  },
+  {
+   "cell": "stic:gentoo",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "cae0242174e47ff61376972112bc4d26e1ed330834fe4de26ff2cd15252ef92b",
+   "keys": {
+    "chopin": "cae0242174e47ff61376972112bc4d26e1ed330834fe4de26ff2cd15252ef92b",
+    "cinqcent": "cae0242174e47ff61376972112bc4d26e1ed330834fe4de26ff2cd15252ef92b"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000507Z-00000133",
+    "key": "cd5c86c632b13f2a1b51b4d7ef7fdd67c7d409452dcb078a163e7abd5df1f7d4",
+    "t": "2026-11-07T00:05:07Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000507Z-00000133"
+  },
+  {
+   "cell": "stic:gentoo-btrfs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "9c7b22c3e74aaa81c86b2854d572f41047450f505afd5bab51e794eb60d5dfa5",
+   "keys": {
+    "chopin": "9c7b22c3e74aaa81c86b2854d572f41047450f505afd5bab51e794eb60d5dfa5",
+    "cinqcent": "9c7b22c3e74aaa81c86b2854d572f41047450f505afd5bab51e794eb60d5dfa5"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000508Z-00000134",
+    "key": "f1e783c7ab5c1cdf9f476fdcdebff5663e915a27f0ff2e31a5b54362380e6dc3",
+    "t": "2026-11-07T00:05:08Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000508Z-00000134"
+  },
+  {
+   "cell": "stic:gentoo-systemd",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "4286dfa5677a2341f39b38c1d58760dd90bd34ec4fc964811b69ed4ca3bff202",
+   "keys": {
+    "chopin": "4286dfa5677a2341f39b38c1d58760dd90bd34ec4fc964811b69ed4ca3bff202",
+    "cinqcent": "4286dfa5677a2341f39b38c1d58760dd90bd34ec4fc964811b69ed4ca3bff202"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000509Z-00000135",
+    "key": "411723391aa50bec8c832db69109cbfbf14828a5989208f2850d996152416817",
+    "t": "2026-11-07T00:05:09Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000509Z-00000135"
+  },
+  {
+   "cell": "stic:ghostbsd26",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "c36ef84e0201e3a7f2ba1d384d6b782bc9c44843e3286e0626d691bd654e0c5f",
+   "keys": {
+    "chopin": "c36ef84e0201e3a7f2ba1d384d6b782bc9c44843e3286e0626d691bd654e0c5f",
+    "cinqcent": "c36ef84e0201e3a7f2ba1d384d6b782bc9c44843e3286e0626d691bd654e0c5f"
+   },
+   "klass": "B3",
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000510Z-00000136",
+    "key": "bddffb96af1341c13a393773fdbdee420092a085d2c6878a3095ab01d9f64c93",
+    "t": "2026-11-07T00:05:10Z"
+   },
+   "part": null,
+   "reasons": [
+    "B3, covered if stic:freebsd15-ufs passes",
+    "bin:freebsd/restic-bko ca73..->b4d3.. (restic 1c0ad47->0755dcf)",
+    "bin:freebsd/rustic-bko 1a8e..->c55e.. (rustic 8a58531->054ac7a, rustic_core f237baf->7506f78)"
+   ],
+   "rep": "stic:freebsd15-ufs",
+   "rule": "class:B3",
+   "running": null,
+   "status": "class-pending",
+   "via": null
+  },
+  {
+   "cell": "stic:ghostbsd26-zfs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "524ab062ceb274c1809a0f210015adfa7597ea066c701d1ebf38db408dd65e66",
+   "keys": {
+    "chopin": "524ab062ceb274c1809a0f210015adfa7597ea066c701d1ebf38db408dd65e66",
+    "cinqcent": "524ab062ceb274c1809a0f210015adfa7597ea066c701d1ebf38db408dd65e66"
+   },
+   "klass": "B2",
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261106T180511Z-00000137",
+    "key": "99a5c3cbabf2ab114b4cc58dbd1986c64872fec0745a216d632cd571f1847f57",
+    "t": "2026-11-06T18:05:11Z"
+   },
+   "part": null,
+   "reasons": [
+    "B2, covered if stic:freebsd15 passes",
+    "bin:freebsd/restic-bko ca73..->b4d3.. (restic 1c0ad47->0755dcf)",
+    "bin:freebsd/rustic-bko 1a8e..->c55e.. (rustic 8a58531->054ac7a, rustic_core f237baf->7506f78)"
+   ],
+   "rep": "stic:freebsd15",
+   "rule": "class:B2",
+   "running": null,
+   "status": "class-pending",
+   "via": null
+  },
+  {
+   "cell": "stic:gnomeos51",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "6fe0fa830b323707f47461e0d104fd7762518cdd79a1a290630b1f8528c302b2",
+   "keys": {
+    "chopin": "6fe0fa830b323707f47461e0d104fd7762518cdd79a1a290630b1f8528c302b2",
+    "cinqcent": "6fe0fa830b323707f47461e0d104fd7762518cdd79a1a290630b1f8528c302b2"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000512Z-00000138",
+    "key": "3bafa123a0c7e6698271425bd28324629e770a4ccc3ecc9f2d2733f5a6d44633",
+    "t": "2026-11-07T00:05:12Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000512Z-00000138"
+  },
+  {
+   "cell": "stic:guix15",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "7fb026819ffca6b2baea85229b9bccbc0948601bff3d1d3f83a4b1c0b5bf2ea7",
+   "keys": {
+    "chopin": "7fb026819ffca6b2baea85229b9bccbc0948601bff3d1d3f83a4b1c0b5bf2ea7",
+    "cinqcent": "7fb026819ffca6b2baea85229b9bccbc0948601bff3d1d3f83a4b1c0b5bf2ea7"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000513Z-00000139",
+    "key": "6a72880e5fc5df7cd337d55d082d3a9912fcc98ab945af1fe53f7422beaa343e",
+    "t": "2026-11-07T00:05:13Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000513Z-00000139"
+  },
+  {
+   "cell": "stic:guix15-bios",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "ad1ba2f03708c221b831fad458ad42528189d185d4ef8e496e7bf63cbee7e7d0",
+   "keys": {
+    "chopin": "ad1ba2f03708c221b831fad458ad42528189d185d4ef8e496e7bf63cbee7e7d0",
+    "cinqcent": "ad1ba2f03708c221b831fad458ad42528189d185d4ef8e496e7bf63cbee7e7d0"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000514Z-0000013a",
+    "key": "a388337d1494662c6dc2f1b25392c13150095f2bc66fb2ebe11638743c680a6e",
+    "t": "2026-11-07T00:05:14Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000514Z-0000013a"
+  },
+  {
+   "cell": "stic:guix15-luks",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "0dff7e2c54b7e0228457b30678c759068e09d6c7120cab09e41af85bed7e6fc8",
+   "keys": {
+    "chopin": "0dff7e2c54b7e0228457b30678c759068e09d6c7120cab09e41af85bed7e6fc8",
+    "cinqcent": "0dff7e2c54b7e0228457b30678c759068e09d6c7120cab09e41af85bed7e6fc8"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000515Z-0000013b",
+    "key": "06abb6e8aa11a7fdced966f6a24695c8187d9cbe43881e17cb7bba8c024a6a12",
+    "t": "2026-11-07T00:05:15Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000515Z-0000013b"
+  },
+  {
+   "cell": "stic:guix15-lvm",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "0575a02cd66314e1f8c8f256b19e1f6dbdf9fa54d9da46813d647fb3699f465b",
+   "keys": {
+    "chopin": "0575a02cd66314e1f8c8f256b19e1f6dbdf9fa54d9da46813d647fb3699f465b",
+    "cinqcent": "0575a02cd66314e1f8c8f256b19e1f6dbdf9fa54d9da46813d647fb3699f465b"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000516Z-0000013c",
+    "key": "ab9240158f9c2ca50706742aace068bde7c5e7940fb8d8a8eb1301a21afc0f7d",
+    "t": "2026-11-07T00:05:16Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000516Z-0000013c"
+  },
+  {
+   "cell": "stic:guix15-zfs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "e178f91f55b8cd8385ec36af1f553cb3ac48b929a8005280954c20487e7f72b6",
+   "keys": {
+    "chopin": "e178f91f55b8cd8385ec36af1f553cb3ac48b929a8005280954c20487e7f72b6",
+    "cinqcent": "e178f91f55b8cd8385ec36af1f553cb3ac48b929a8005280954c20487e7f72b6"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000517Z-0000013d",
+    "key": "bfdd8c3d30c8faec6f1ff781fd15834a4670f80cc7e1b239c678d46de67c380d",
+    "t": "2026-11-07T00:05:17Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000517Z-0000013d"
+  },
+  {
+   "cell": "stic:haiku6",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "27c1bb623f88ab57a8647d10df2d49099f630e2e335555a06a3584c015ec6094",
+   "keys": {
+    "chopin": "27c1bb623f88ab57a8647d10df2d49099f630e2e335555a06a3584c015ec6094",
+    "cinqcent": "27c1bb623f88ab57a8647d10df2d49099f630e2e335555a06a3584c015ec6094"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000518Z-0000013e",
+    "key": "fe07a9619fd8cb56881fd720495ac5692d5a8f4a79be6819d4006724be53a767",
+    "t": "2026-11-07T00:05:18Z"
+   },
+   "part": null,
+   "reasons": [
+    "bin:haiku/rustic-bko 887a..->13fd.. (rustic 8a58531->054ac7a, rustic_core f237baf->7506f78)",
+    "bin:linux/restic-bko a371..->d151.. (restic 1c0ad47->0755dcf)",
+    "haiku/rustic-bko: haiku is never carried by affected.sh (it has no Haiku); rustic_core f237baf..7506f78 changes crates/core/src/backend/osattrs/freebsd.rs"
+   ],
+   "rep": null,
+   "rule": "changed:bin",
+   "running": null,
+   "status": "due",
+   "via": null
+  },
+  {
+   "cell": "stic:hardenedbsd15",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "452e4da8da3d7dc2e3b8c1c0410aefa503dba089a1cac8e28f067a5a70d155cd",
+   "keys": {
+    "chopin": "452e4da8da3d7dc2e3b8c1c0410aefa503dba089a1cac8e28f067a5a70d155cd",
+    "cinqcent": "452e4da8da3d7dc2e3b8c1c0410aefa503dba089a1cac8e28f067a5a70d155cd"
+   },
+   "klass": "B3",
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000519Z-0000013f",
+    "key": "2333cbe8bb18d7bdc632a92aef14ce0cab0d2ef235f65d2732c52c6a681a6ade",
+    "t": "2026-11-07T00:05:19Z"
+   },
+   "part": null,
+   "reasons": [
+    "B3, covered if stic:freebsd15-ufs passes",
+    "bin:freebsd/restic-bko ca73..->b4d3.. (restic 1c0ad47->0755dcf)",
+    "bin:freebsd/rustic-bko 1a8e..->c55e.. (rustic 8a58531->054ac7a, rustic_core f237baf->7506f78)"
+   ],
+   "rep": "stic:freebsd15-ufs",
+   "rule": "class:B3",
+   "running": null,
+   "status": "class-pending",
+   "via": null
+  },
+  {
+   "cell": "stic:hardenedbsd15-zfs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "ade59a9a984d223e1a8004fbd623d3e17a4584a09e4d3f71d53d20a592a3d024",
+   "keys": {
+    "chopin": "ade59a9a984d223e1a8004fbd623d3e17a4584a09e4d3f71d53d20a592a3d024",
+    "cinqcent": "ade59a9a984d223e1a8004fbd623d3e17a4584a09e4d3f71d53d20a592a3d024"
+   },
+   "klass": "B2",
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000520Z-00000140",
+    "key": "5d3d59d9d4127b77ebd192af1964fab0d57a20876f6090a49b438fa7d7ab1eb7",
+    "t": "2026-11-07T00:05:20Z"
+   },
+   "part": null,
+   "reasons": [
+    "B2, covered if stic:freebsd15 passes",
+    "bin:freebsd/restic-bko ca73..->b4d3.. (restic 1c0ad47->0755dcf)",
+    "bin:freebsd/rustic-bko 1a8e..->c55e.. (rustic 8a58531->054ac7a, rustic_core f237baf->7506f78)"
+   ],
+   "rep": "stic:freebsd15",
+   "rule": "class:B2",
+   "running": null,
+   "status": "class-pending",
+   "via": null
+  },
+  {
+   "cell": "stic:kali",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "6d3968696748b18248e60a77a08a1a321ad1e77332b55d77733741afe92876ed",
+   "keys": {
+    "chopin": "6d3968696748b18248e60a77a08a1a321ad1e77332b55d77733741afe92876ed",
+    "cinqcent": "6d3968696748b18248e60a77a08a1a321ad1e77332b55d77733741afe92876ed"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000521Z-00000141",
+    "key": "3b58c287a4d25f9fc2f4e750097bc35470e0ae639c54f55eca540a37abe3cae6",
+    "t": "2026-11-07T00:05:21Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000521Z-00000141"
+  },
+  {
+   "cell": "stic:kdelinux",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "66af00b1dda9301cdbab38560247bd7b55a8066852d8c49f5c9e9c44cc92daa8",
+   "keys": {
+    "chopin": "66af00b1dda9301cdbab38560247bd7b55a8066852d8c49f5c9e9c44cc92daa8",
+    "cinqcent": "66af00b1dda9301cdbab38560247bd7b55a8066852d8c49f5c9e9c44cc92daa8"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000522Z-00000142",
+    "key": "a115a9fd9beac47eebd1c0e743f55ead7960c28e753926ecd1f01a1c159e2576",
+    "t": "2026-11-07T00:05:22Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000522Z-00000142"
+  },
+  {
+   "cell": "stic:kinoite44",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "fc5729cdb45f73f817bafd5f2fa8734bf97abd4b6ab58b6522722decda98572b",
+   "keys": {
+    "chopin": "fc5729cdb45f73f817bafd5f2fa8734bf97abd4b6ab58b6522722decda98572b",
+    "cinqcent": "fc5729cdb45f73f817bafd5f2fa8734bf97abd4b6ab58b6522722decda98572b"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000523Z-00000143",
+    "key": "704e58e153d1afcc33e36218995043dbd688a970a6bf2a8ef2dd2e4d29333649",
+    "t": "2026-11-07T00:05:23Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000523Z-00000143"
+  },
+  {
+   "cell": "stic:leap16",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "c6b0177c44f35420548c0a93561f4fb64ff4485dc4f02c4990fed1ca8bc9bee3",
+   "keys": {
+    "chopin": "c6b0177c44f35420548c0a93561f4fb64ff4485dc4f02c4990fed1ca8bc9bee3",
+    "cinqcent": "c6b0177c44f35420548c0a93561f4fb64ff4485dc4f02c4990fed1ca8bc9bee3"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000524Z-00000144",
+    "key": "8ff8f8a2568c446b98674e0278ae43e1b892fd5d17d8a667e7398851a66f0822",
+    "t": "2026-11-07T00:05:24Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000524Z-00000144"
+  },
+  {
+   "cell": "stic:mageia10",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "1cff00e32135f24ba58664508264af77568317547c16c765489a4c94f41310e0",
+   "keys": {
+    "chopin": "1cff00e32135f24ba58664508264af77568317547c16c765489a4c94f41310e0",
+    "cinqcent": "1cff00e32135f24ba58664508264af77568317547c16c765489a4c94f41310e0"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000525Z-00000145",
+    "key": "51b839b8d472ad11e90a2b0cf296c5ca0fb7630939a6b15aaf37058bfa89205e",
+    "t": "2026-11-07T00:05:25Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000525Z-00000145"
+  },
+  {
+   "cell": "stic:microos",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "898f051004490f8d626dd8faa5415b17b9cf71356a38e861577d3e7ab3ce0bc5",
+   "keys": {
+    "chopin": "898f051004490f8d626dd8faa5415b17b9cf71356a38e861577d3e7ab3ce0bc5",
+    "cinqcent": "898f051004490f8d626dd8faa5415b17b9cf71356a38e861577d3e7ab3ce0bc5"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000526Z-00000146",
+    "key": "7e0874a1eda020ed07482b44eeb412e6405e506ce4356a2d7c74b3920119668d",
+    "t": "2026-11-07T00:05:26Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000526Z-00000146"
+  },
+  {
+   "cell": "stic:mint22",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "b4c1665e624c140abd45ce0e7c03141e11fce7b1407bfe0a8d7e2d2aa4bd80aa",
+   "keys": {
+    "chopin": "b4c1665e624c140abd45ce0e7c03141e11fce7b1407bfe0a8d7e2d2aa4bd80aa",
+    "cinqcent": "b4c1665e624c140abd45ce0e7c03141e11fce7b1407bfe0a8d7e2d2aa4bd80aa"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000527Z-00000147",
+    "key": "b2d94f88f8a0cf6c8e98e446daa41a89215fced8b8d2fda561b236949ab4e14c",
+    "t": "2026-11-07T00:05:27Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000527Z-00000147"
+  },
+  {
+   "cell": "stic:mx25",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "b21e496b1b9a3419aadc77932f4207fb1e6968b82b2a980913dbfb12b04037ae",
+   "keys": {
+    "chopin": "b21e496b1b9a3419aadc77932f4207fb1e6968b82b2a980913dbfb12b04037ae",
+    "cinqcent": "b21e496b1b9a3419aadc77932f4207fb1e6968b82b2a980913dbfb12b04037ae"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000528Z-00000148",
+    "key": "ec4a86c1db53e4f084a35baa4339fb0453b402098fb881fbfedfa803803bf84c",
+    "t": "2026-11-07T00:05:28Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000528Z-00000148"
+  },
+  {
+   "cell": "stic:neon24",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "f133e2ecb324fbfa5f83cbc527179539122341245746ca361cc669e4fb04ddcc",
+   "keys": {
+    "chopin": "f133e2ecb324fbfa5f83cbc527179539122341245746ca361cc669e4fb04ddcc",
+    "cinqcent": "f133e2ecb324fbfa5f83cbc527179539122341245746ca361cc669e4fb04ddcc"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000529Z-00000149",
+    "key": "5b0eccbfb235312cf12e4b162bcb1e1f423e3ecd1d9a37ba0a037a56dfd2b1b7",
+    "t": "2026-11-07T00:05:29Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000529Z-00000149"
+  },
+  {
+   "cell": "stic:netbsd11",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "39c88196b8214aac888e6886414b3293eddd34427cf9df0d06ca4091436b9e7b",
+   "keys": {
+    "chopin": "39c88196b8214aac888e6886414b3293eddd34427cf9df0d06ca4091436b9e7b",
+    "cinqcent": "39c88196b8214aac888e6886414b3293eddd34427cf9df0d06ca4091436b9e7b"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000530Z-0000014a",
+    "key": "afeeabaf713adb72ece6b5b99341c4868485a420bc7ce433182e95710eb55d2e",
+    "t": "2026-11-07T00:05:30Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000530Z-0000014a"
+  },
+  {
+   "cell": "stic:nixos2605",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "2ec17d59c576154ac607a2559b12bde790ec0b7bf5470008cffc3d0e56d21c17",
+   "keys": {
+    "chopin": "2ec17d59c576154ac607a2559b12bde790ec0b7bf5470008cffc3d0e56d21c17",
+    "cinqcent": "2ec17d59c576154ac607a2559b12bde790ec0b7bf5470008cffc3d0e56d21c17"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000531Z-0000014b",
+    "key": "d7bdc9eadf2e53d40c8aa9c0efcef682dc035023bc41069c890a273ce4ed18a7",
+    "t": "2026-11-07T00:05:31Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000531Z-0000014b"
+  },
+  {
+   "cell": "stic:oi2610",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "758409352af29d5df83d20f724712b87acd5bbc6a27ab338dad11e6cde68b71c",
+   "keys": {
+    "chopin": "758409352af29d5df83d20f724712b87acd5bbc6a27ab338dad11e6cde68b71c",
+    "cinqcent": "758409352af29d5df83d20f724712b87acd5bbc6a27ab338dad11e6cde68b71c"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000532Z-0000014c",
+    "key": "65bd6c32ba946176fe8e751deb2a2552876e425a04d94e4a2c3c5ebc2b1c1c1e",
+    "t": "2026-11-07T00:05:32Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000532Z-0000014c"
+  },
+  {
+   "cell": "stic:omarchy",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "f50c3f342b63d701692e3570c2e7fea2d1a65475cd94ca3bd0644cf3ebbd2ac1",
+   "keys": {
+    "chopin": "f50c3f342b63d701692e3570c2e7fea2d1a65475cd94ca3bd0644cf3ebbd2ac1",
+    "cinqcent": "f50c3f342b63d701692e3570c2e7fea2d1a65475cd94ca3bd0644cf3ebbd2ac1"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000533Z-0000014d",
+    "key": "faba744e52d95ab9de1c589b3e92aae734636f7bdaf50ca6ebc6953979109f2c",
+    "t": "2026-11-07T00:05:33Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000533Z-0000014d"
+  },
+  {
+   "cell": "stic:omnios60",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "6b6768b85d767289b3d74d8f0901b4a8a40986da72fcb95efbc55408c8a5c946",
+   "keys": {
+    "chopin": "6b6768b85d767289b3d74d8f0901b4a8a40986da72fcb95efbc55408c8a5c946",
+    "cinqcent": "6b6768b85d767289b3d74d8f0901b4a8a40986da72fcb95efbc55408c8a5c946"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000534Z-0000014e",
+    "key": "c646f96db815fd4cc23d02e7aeec66eb7a854ab72585ee9326dad37b53499af4",
+    "t": "2026-11-07T00:05:34Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000534Z-0000014e"
+  },
+  {
+   "cell": "stic:openbsd8",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "8d42da92e97b5e34a8f381a8c850018937093d9e05f3be4c2b5bf936ecd81514",
+   "keys": {
+    "chopin": "8d42da92e97b5e34a8f381a8c850018937093d9e05f3be4c2b5bf936ecd81514",
+    "cinqcent": "8d42da92e97b5e34a8f381a8c850018937093d9e05f3be4c2b5bf936ecd81514"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000535Z-0000014f",
+    "key": "e96e6ba78768844d4d2de1516c4c51468b093e20d0f14b25e66be7402da42a4d",
+    "t": "2026-11-07T00:05:35Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000535Z-0000014f"
+  },
+  {
+   "cell": "stic:openbsd8-crypt",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "e31ab9b87401ad176284e049ba3479b62426452bc952bfe3c008d25a094559a0",
+   "keys": {
+    "chopin": "e31ab9b87401ad176284e049ba3479b62426452bc952bfe3c008d25a094559a0",
+    "cinqcent": "e31ab9b87401ad176284e049ba3479b62426452bc952bfe3c008d25a094559a0"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000536Z-00000150",
+    "key": "04f886b6582c41e21c70281cf7920c8d2a649a2ced6565b639445d8ec06af9ee",
+    "t": "2026-11-07T00:05:36Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000536Z-00000150"
+  },
+  {
+   "cell": "stic:pclinuxos",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "59b1210d63e540eb0679d7439dabce43c1d2398f03c72e36c996ad045634c03b",
+   "keys": {
+    "chopin": "59b1210d63e540eb0679d7439dabce43c1d2398f03c72e36c996ad045634c03b",
+    "cinqcent": "59b1210d63e540eb0679d7439dabce43c1d2398f03c72e36c996ad045634c03b"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000537Z-00000151",
+    "key": "56a9f6bd3137a3853a23aa295a494fad66454ff4fc19c6542bc7687fa4923d85",
+    "t": "2026-11-07T00:05:37Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000537Z-00000151"
+  },
+  {
+   "cell": "stic:pclinuxos-bios",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "f566f0b5031fcb043d428221e0f8813fc5652516880ebe06991b884b19378007",
+   "keys": {
+    "chopin": "f566f0b5031fcb043d428221e0f8813fc5652516880ebe06991b884b19378007",
+    "cinqcent": "f566f0b5031fcb043d428221e0f8813fc5652516880ebe06991b884b19378007"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000538Z-00000152",
+    "key": "03b1f544c0e12e2c5172644e7189330cd69a0d6e8325f480e9adcf41add4ee5e",
+    "t": "2026-11-07T00:05:38Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000538Z-00000152"
+  },
+  {
+   "cell": "stic:pikaos4",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "49b039c74fd59f43c6e1cef20c55c36b56a08ff0e2022eb3061da6743ddb85fc",
+   "keys": {
+    "chopin": "49b039c74fd59f43c6e1cef20c55c36b56a08ff0e2022eb3061da6743ddb85fc",
+    "cinqcent": "49b039c74fd59f43c6e1cef20c55c36b56a08ff0e2022eb3061da6743ddb85fc"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000539Z-00000153",
+    "key": "b6e960deeccec0a989f46b8c98a5527c3deae23e341275fec900998f410e02cc",
+    "t": "2026-11-07T00:05:39Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000539Z-00000153"
+  },
+  {
+   "cell": "stic:pikaos4-luks",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "1284313aa93ff78d1e5275958e564097761f871abb3962255581ec2d56a07fd2",
+   "keys": {
+    "chopin": "1284313aa93ff78d1e5275958e564097761f871abb3962255581ec2d56a07fd2",
+    "cinqcent": "1284313aa93ff78d1e5275958e564097761f871abb3962255581ec2d56a07fd2"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000540Z-00000154",
+    "key": "86b2fcc8da46c9f0d324c286762e98a2bbaf55e13f8666d9df722c5c06b9c3f5",
+    "t": "2026-11-07T00:05:40Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000540Z-00000154"
+  },
+  {
+   "cell": "stic:pop24",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "eda59dc648e1a9201b9c1780fd0073cca128e6f1623c9defc6e48819c0c9dffd",
+   "keys": {
+    "chopin": "eda59dc648e1a9201b9c1780fd0073cca128e6f1623c9defc6e48819c0c9dffd",
+    "cinqcent": "eda59dc648e1a9201b9c1780fd0073cca128e6f1623c9defc6e48819c0c9dffd"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000541Z-00000155",
+    "key": "a40d3953ce2e2ef6454554a27db79f90cd248e0b4dd9f095d37df7224624d554",
+    "t": "2026-11-07T00:05:41Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000541Z-00000155"
+  },
+  {
+   "cell": "stic:proxmox9",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "f6f73a9c3cde9da3fbd09fbc74aae736e271d24e1ff7c9616196a738619d5e42",
+   "keys": {
+    "chopin": "f6f73a9c3cde9da3fbd09fbc74aae736e271d24e1ff7c9616196a738619d5e42",
+    "cinqcent": "f6f73a9c3cde9da3fbd09fbc74aae736e271d24e1ff7c9616196a738619d5e42"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000542Z-00000156",
+    "key": "99754b0288153d5a0c0838cd195aaf9244f3444d8ea440eea8c1aa2bbb6561e0",
+    "t": "2026-11-07T00:05:42Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000542Z-00000156"
+  },
+  {
+   "cell": "stic:proxmox9-mirror",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "6ea550d656b2deaaca1e88a6fbd24889dd26939c070784f37a4a1ab8872ca9c2",
+   "keys": {
+    "chopin": "6ea550d656b2deaaca1e88a6fbd24889dd26939c070784f37a4a1ab8872ca9c2",
+    "cinqcent": "6ea550d656b2deaaca1e88a6fbd24889dd26939c070784f37a4a1ab8872ca9c2"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000543Z-00000157",
+    "key": "742543ea1f081113c9f8b087c194e654c15537384fa7d939adda52d24a2daa55",
+    "t": "2026-11-07T00:05:43Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000543Z-00000157"
+  },
+  {
+   "cell": "stic:qubes43",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "c68d3b6521fe2fcc19f65f491aece497249495a22c9462fb97db4d69562ac4d8",
+   "keys": {
+    "chopin": "c68d3b6521fe2fcc19f65f491aece497249495a22c9462fb97db4d69562ac4d8",
+    "cinqcent": "c68d3b6521fe2fcc19f65f491aece497249495a22c9462fb97db4d69562ac4d8"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000544Z-00000158",
+    "key": "677fdacc5fe4743c2ede6425612d826d30d54bcdab1f12aef6350d36fac15fd0",
+    "t": "2026-11-07T00:05:44Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000544Z-00000158"
+  },
+  {
+   "cell": "stic:rocky10",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "eea5753ffd5595098cca41e72ce9d77d82627478e3da178f2efde85e30b752c4",
+   "keys": {
+    "chopin": "eea5753ffd5595098cca41e72ce9d77d82627478e3da178f2efde85e30b752c4",
+    "cinqcent": "eea5753ffd5595098cca41e72ce9d77d82627478e3da178f2efde85e30b752c4"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000545Z-00000159",
+    "key": "3a24c729cd0c4e8a6539d48977d4d6d9f753450a6d8fceb5b1948fe43669269b",
+    "t": "2026-11-07T00:05:45Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000545Z-00000159"
+  },
+  {
+   "cell": "stic:rocky10-lvm",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "966f3f9d3c80f382e5a377279b5cd85d349f9c85a2bc896646d66a939cd9f46c",
+   "keys": {
+    "chopin": "966f3f9d3c80f382e5a377279b5cd85d349f9c85a2bc896646d66a939cd9f46c",
+    "cinqcent": "966f3f9d3c80f382e5a377279b5cd85d349f9c85a2bc896646d66a939cd9f46c"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000546Z-0000015a",
+    "key": "e39110190e4a2905bdbd524783f815fc708054dc649f4427887c6c0677ae4fdd",
+    "t": "2026-11-07T00:05:46Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000546Z-0000015a"
+  },
+  {
+   "cell": "stic:sculpt2610",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "7c9b2f18a1e8adbcf3fcbc78d73da7417f4bc36c5734080decd67ebc7301f865",
+   "keys": {
+    "chopin": "7c9b2f18a1e8adbcf3fcbc78d73da7417f4bc36c5734080decd67ebc7301f865",
+    "cinqcent": "7c9b2f18a1e8adbcf3fcbc78d73da7417f4bc36c5734080decd67ebc7301f865"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000547Z-0000015b",
+    "key": "7b935c2ff38605f43788aac17b2ae33a9f494c5800b73d30ce2fe0c46090496f",
+    "t": "2026-11-07T00:05:47Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000547Z-0000015b"
+  },
+  {
+   "cell": "stic:slackware15",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "55b9aa8632aa34559c19745e44c5525d1849dac518511a3629e5cbc15a1b5249",
+   "keys": {
+    "chopin": "55b9aa8632aa34559c19745e44c5525d1849dac518511a3629e5cbc15a1b5249",
+    "cinqcent": "55b9aa8632aa34559c19745e44c5525d1849dac518511a3629e5cbc15a1b5249"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000548Z-0000015c",
+    "key": "b89df3b752beeba8f0e1b5a204e84113c1124092a14657ba1c015734c8b6df4e",
+    "t": "2026-11-07T00:05:48Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000548Z-0000015c"
+  },
+  {
+   "cell": "stic:slackware15-uefi",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "3f79602cad9e5a875ad47e4e9f823e588233f79ab94c3160e773e987f4fab0b9",
+   "keys": {
+    "chopin": "3f79602cad9e5a875ad47e4e9f823e588233f79ab94c3160e773e987f4fab0b9",
+    "cinqcent": "3f79602cad9e5a875ad47e4e9f823e588233f79ab94c3160e773e987f4fab0b9"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000549Z-0000015d",
+    "key": "5fc12925d80ba47eec8a1de2e99680ab53e26ba309b5c6f0b64daf38c14308cc",
+    "t": "2026-11-07T00:05:49Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000549Z-0000015d"
+  },
+  {
+   "cell": "stic:solus49",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "cb26a691235bcdcfedc3db39c02ec08536a2f44336fb72d04d6b1c2a2f2f0208",
+   "keys": {
+    "chopin": "cb26a691235bcdcfedc3db39c02ec08536a2f44336fb72d04d6b1c2a2f2f0208",
+    "cinqcent": "cb26a691235bcdcfedc3db39c02ec08536a2f44336fb72d04d6b1c2a2f2f0208"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000550Z-0000015e",
+    "key": "c28e6c3dc6c6614baa74f77b55fd0655f1a5f7f4b4125222afa7bb0966861b87",
+    "t": "2026-11-07T00:05:50Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000550Z-0000015e"
+  },
+  {
+   "cell": "stic:steamos3",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "99e8d9aa289c105129cf5e43a32b97133ba19f99705e4350dc43d08e71eee1b8",
+   "keys": {
+    "chopin": "99e8d9aa289c105129cf5e43a32b97133ba19f99705e4350dc43d08e71eee1b8",
+    "cinqcent": "99e8d9aa289c105129cf5e43a32b97133ba19f99705e4350dc43d08e71eee1b8"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000551Z-0000015f",
+    "key": "f0b768523d94500aee061f7a91c1b858fd3c40e0322187111a3b61cda819f0fd",
+    "t": "2026-11-07T00:05:51Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000551Z-0000015f"
+  },
+  {
+   "cell": "stic:tinyhat64",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "0046d00fe52e1effb03ee732b489ec8bd85b9986bb4b1db564426384ec12c951",
+   "keys": {
+    "chopin": "0046d00fe52e1effb03ee732b489ec8bd85b9986bb4b1db564426384ec12c951",
+    "cinqcent": "0046d00fe52e1effb03ee732b489ec8bd85b9986bb4b1db564426384ec12c951"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000552Z-00000160",
+    "key": "ef1df13887f19da8949237c5e88624c9fead37d2fa4955fee52fd5326d199d6a",
+    "t": "2026-11-07T00:05:52Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000552Z-00000160"
+  },
+  {
+   "cell": "stic:truenas25",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "c12ffd791e01c9a7518d42ccaf66d648d1121917d57179a70b7150816577814a",
+   "keys": {
+    "chopin": "c12ffd791e01c9a7518d42ccaf66d648d1121917d57179a70b7150816577814a",
+    "cinqcent": "c12ffd791e01c9a7518d42ccaf66d648d1121917d57179a70b7150816577814a"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000553Z-00000161",
+    "key": "0cf9ca9eed68fefbf2b490769f96dc2cfe8e45b2b1eb474d80010652ca5dbe79",
+    "t": "2026-11-07T00:05:53Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000553Z-00000161"
+  },
+  {
+   "cell": "stic:tumbleweed",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "7935a6a1729138ee2fe449088208ba5acf8c5091e63bb3d6d8c28c12854fe872",
+   "keys": {
+    "chopin": "7935a6a1729138ee2fe449088208ba5acf8c5091e63bb3d6d8c28c12854fe872",
+    "cinqcent": "7935a6a1729138ee2fe449088208ba5acf8c5091e63bb3d6d8c28c12854fe872"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000554Z-00000162",
+    "key": "392c1bc698f7dcec6b94d7d41653105c4a525391c035d6a067b09aea8286005a",
+    "t": "2026-11-07T00:05:54Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000554Z-00000162"
+  },
+  {
+   "cell": "stic:ubuntu24",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "ba8058fb53c03e60d21d083700cfdaf5e971dedfc294a1ed043c68622a85c363",
+   "keys": {
+    "chopin": "ba8058fb53c03e60d21d083700cfdaf5e971dedfc294a1ed043c68622a85c363",
+    "cinqcent": "ba8058fb53c03e60d21d083700cfdaf5e971dedfc294a1ed043c68622a85c363"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000555Z-00000163",
+    "key": "02da17928090a302a5230535f0d33c035f14e2b8d0262866dfa00c13f61f79a5",
+    "t": "2026-11-07T00:05:55Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000555Z-00000163"
+  },
+  {
+   "cell": "stic:ubuntu24-luks",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "d26957c046f04204725141c1083f521143b860ad85b97748f34d11eefbba9bbd",
+   "keys": {
+    "chopin": "d26957c046f04204725141c1083f521143b860ad85b97748f34d11eefbba9bbd",
+    "cinqcent": "d26957c046f04204725141c1083f521143b860ad85b97748f34d11eefbba9bbd"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000556Z-00000164",
+    "key": "921e3891378ee56ff5e5232b7d03326156f9cd8b9ed3a8d87bcc09f8bff35bed",
+    "t": "2026-11-07T00:05:56Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000556Z-00000164"
+  },
+  {
+   "cell": "stic:ubuntu24-uefi",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "93dc4497867268c2865bbecdbd5ed51347e117d8be1d601b8ce41f289cb2ca4d",
+   "keys": {
+    "chopin": "93dc4497867268c2865bbecdbd5ed51347e117d8be1d601b8ce41f289cb2ca4d",
+    "cinqcent": "93dc4497867268c2865bbecdbd5ed51347e117d8be1d601b8ce41f289cb2ca4d"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000557Z-00000165",
+    "key": "07492509ad8bbb254a7b33b46d6dc5fa71962abb25eee84364ab3997bf48e698",
+    "t": "2026-11-07T00:05:57Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000557Z-00000165"
+  },
+  {
+   "cell": "stic:ubuntu26-uefi",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "8d8d4ffe651d1a02e03a852881aa1950dd1b5f51e356b54f1deaaeff50292e22",
+   "keys": {
+    "chopin": "8d8d4ffe651d1a02e03a852881aa1950dd1b5f51e356b54f1deaaeff50292e22",
+    "cinqcent": "8d8d4ffe651d1a02e03a852881aa1950dd1b5f51e356b54f1deaaeff50292e22"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000558Z-00000166",
+    "key": "d395b01b8aa95cd7ecc73f9bb823128bc6c593954533814c2c087b6913ac135d",
+    "t": "2026-11-07T00:05:58Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000558Z-00000166"
+  },
+  {
+   "cell": "stic:ubuntu26-zfs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "59d92994318fc89174b6bad9a437459de0e259b1edf7367a92fc2f9b1c468107",
+   "keys": {
+    "chopin": "59d92994318fc89174b6bad9a437459de0e259b1edf7367a92fc2f9b1c468107",
+    "cinqcent": "59d92994318fc89174b6bad9a437459de0e259b1edf7367a92fc2f9b1c468107"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000559Z-00000167",
+    "key": "35ca839c5669b6ebaf8f755dae90e62593503c9b34daece6013fe20d1ade2514",
+    "t": "2026-11-07T00:05:59Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000559Z-00000167"
+  },
+  {
+   "cell": "stic:ubuntu26-zfsmirror",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "cbfcf1a55036097ad9155bf48eaa36f7334b0b0a9f152f00192d22c64b8b8f76",
+   "keys": {
+    "chopin": "cbfcf1a55036097ad9155bf48eaa36f7334b0b0a9f152f00192d22c64b8b8f76",
+    "cinqcent": "cbfcf1a55036097ad9155bf48eaa36f7334b0b0a9f152f00192d22c64b8b8f76"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000600Z-00000168",
+    "key": "3a240bdc1b12865a7d5c7469b7b8d3e7eb91084acef2fd285f66c8c506a8ec2f",
+    "t": "2026-11-07T00:06:00Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000600Z-00000168"
+  },
+  {
+   "cell": "stic:uc24",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "141b91e6e3104a9b16f0311ee13264d3a0eec5c8b986ef582e2d64e125972534",
+   "keys": {
+    "chopin": "141b91e6e3104a9b16f0311ee13264d3a0eec5c8b986ef582e2d64e125972534",
+    "cinqcent": "141b91e6e3104a9b16f0311ee13264d3a0eec5c8b986ef582e2d64e125972534"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000601Z-00000169",
+    "key": "988b4a2b045dd1d0ce8cc4ae46f7f573afcc42c4529d44cc3573f101e673ac80",
+    "t": "2026-11-07T00:06:01Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000601Z-00000169"
+  },
+  {
+   "cell": "stic:vanilla3",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "971a6b9fcb58f6330c9920f830f8bc90ed3dec1e47385cfefdca436ad6cca29d",
+   "keys": {
+    "chopin": "971a6b9fcb58f6330c9920f830f8bc90ed3dec1e47385cfefdca436ad6cca29d",
+    "cinqcent": "971a6b9fcb58f6330c9920f830f8bc90ed3dec1e47385cfefdca436ad6cca29d"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000602Z-0000016a",
+    "key": "d7e06cbe0981c30c7a73118d130e5dd1a741233ae772ac9e20a92d6bda84448a",
+    "t": "2026-11-07T00:06:02Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000602Z-0000016a"
+  },
+  {
+   "cell": "stic:void-musl",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "225f9398d04d5001757b16ee790e41fe52d606431c31783a884e478285f44bad",
+   "keys": {
+    "chopin": "225f9398d04d5001757b16ee790e41fe52d606431c31783a884e478285f44bad",
+    "cinqcent": "225f9398d04d5001757b16ee790e41fe52d606431c31783a884e478285f44bad"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000603Z-0000016b",
+    "key": "546d3b9cd1b0325c98761fe694897cd2cd3dd3d370b00a270e62c22985258bac",
+    "t": "2026-11-07T00:06:03Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000603Z-0000016b"
+  },
+  {
+   "cell": "stic:void-zbm",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "8139050cc99411b6ac07682b35df752d88d656695db2dbdd46da0a6d84d6bd16",
+   "keys": {
+    "chopin": "8139050cc99411b6ac07682b35df752d88d656695db2dbdd46da0a6d84d6bd16",
+    "cinqcent": "8139050cc99411b6ac07682b35df752d88d656695db2dbdd46da0a6d84d6bd16"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000604Z-0000016c",
+    "key": "8f62de461628420cd966a3de50af94789d163aa06cef04a772809617703bd27a",
+    "t": "2026-11-07T00:06:04Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000604Z-0000016c"
+  },
+  {
+   "cell": "stic:zorin18",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "c5c1cf2b533c0bae013fd86ad39a4616af1e2a164d329031bfe560668bd33691",
+   "keys": {
+    "chopin": "c5c1cf2b533c0bae013fd86ad39a4616af1e2a164d329031bfe560668bd33691",
+    "cinqcent": "c5c1cf2b533c0bae013fd86ad39a4616af1e2a164d329031bfe560668bd33691"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000605Z-0000016d",
+    "key": "a3157475354afb16f4835b34a7373401de161174670900f58a61127bf3e1fd48",
+    "t": "2026-11-07T00:06:05Z"
+   },
+   "part": null,
+   "reasons": [
+    "affected.sh says freebsd"
+   ],
+   "rep": null,
+   "rule": "carry:affected-v1",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000605Z-0000016d"
+  }
+ ],
+ "classes": [
+  {
+   "change": [
+    "bin:freebsd/restic-bko",
+    "bin:freebsd/restic-bko#digest",
+    "bin:freebsd/rustic-bko",
+    "bin:freebsd/rustic-bko#digest"
+   ],
+   "class": "B2",
+   "members": [
+    "stic:freebsd15-geli",
+    "stic:ghostbsd26-zfs",
+    "stic:hardenedbsd15-zfs"
+   ],
+   "rep": "stic:freebsd15"
+  },
+  {
+   "change": [
+    "bin:freebsd/restic-bko",
+    "bin:freebsd/restic-bko#digest",
+    "bin:freebsd/rustic-bko",
+    "bin:freebsd/rustic-bko#digest"
+   ],
+   "class": "B3",
+   "members": [
+    "stic:hardenedbsd15",
+    "stic:ghostbsd26"
+   ],
+   "rep": "stic:freebsd15-ufs"
+  }
+ ],
+ "family": "stic",
+ "header": {
+  "base": "BASE",
+  "copy": "fixture",
+  "facts": {
+   "chopin": "2026-11-08T05:00:00Z",
+   "cinqcent": "2026-11-08T05:00:00Z"
+  },
+  "ledger_rows": 88,
+  "pulled": {
+   "chopin": null,
+   "cinqcent": null
+  },
+  "sweep": "sweep: SweepTest2 never ran, due now",
+  "uncommitted": 0,
+  "unreachable": []
+ },
+ "notes": [],
+ "set": {
+  "dir": "~/backotter-work/roundrel4/bin",
+  "missing_on": [],
+  "name": "roundrel4",
+  "pending": null,
+  "round": "rel4"
+ },
+ "totals": {
+  "cells": 88,
+  "counts": {
+   "awaiting-canaries": 0,
+   "canary-verified": 0,
+   "carried": 79,
+   "class-pending": 5,
+   "current": 0,
+   "due": 4,
+   "not-runnable": 0,
+   "soft-stale": 0,
+   "to-class": 0
+  },
+  "due": 4,
+  "gb": {
+   "chopin": 0.0,
+   "cinqcent": 0.0
+  },
+  "gm": 4.0
+ },
+ "unmapped": [],
+ "v": 1,
+ "word": {
+  "all": false,
+  "family": "stic",
+  "form": "bare",
+  "letters": [],
+  "names": [],
+  "notes": [],
+  "plan": true,
+  "prefixes": [],
+  "release": false,
+  "round": "rel4",
+  "stale": false,
+  "sweep": false,
+  "text": "SticTest2 rel4 plan",
+  "update": false,
+  "variants": [],
+  "word": "SticTest2"
+ }
+}

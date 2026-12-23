@@ -1,0 +1,3742 @@
+//! `bko-holt load` for the systems in other/: the target disks as the
+//! system's own tools see them, and the stages that differ from Linux's.
+//! ZFS (pools, datasets, mounts) and the archiver's restore are load's own
+//! (commands.rs), with this system's device names.
+
+use super::{Family, Found, RawDisk, freebsd, open, read_disk};
+use crate::blockdev::{BlockDev, Kind};
+use crate::json::Value;
+use crate::load::commands::{Builder, Cmd};
+use crate::load::layout::{Disk, Layout, TableKind};
+use crate::load::target::{self, System, TargetDisk};
+use crate::load::{Options, RUN_DIR, shell_quote as q};
+use crate::mounts::{self, Mount};
+use crate::sys::Sys;
+
+/// The node of partition `n` of target disk `t` (a source partition of `d`).
+/// NetBSD names a GPT's partitions as wedges, dkN in the order it finds
+/// them: they're named by their wedge name (NAME=), which mount and newfs
+/// take: `wedge_names`.  An MBR partition that holds a disklabel has no node
+/// of its own.
+pub fn part_node(fam: Family, d: &Disk, t: &str, n: u32) -> String {
+    match fam {
+        Family::FreeBsd | Family::DragonFly => match d.table.as_ref().map(|t| t.kind) {
+            Some(TableKind::Mbr) => format!("/dev/{t}s{n}"),
+            _ => format!("/dev/{t}p{n}"),
+        },
+        Family::Haiku => super::haiku::part_path(t, n),
+        Family::Redox | Family::Genode => crate::load::commands::part_path(t, n),
+        Family::Illumos => format!("/dev/dsk/{}", super::illumos::slice_name(t, n)),
+        Family::NetBsd => match (
+            d.table.as_ref().map(|t| t.kind),
+            wedge_names(d)
+                .into_iter()
+                .find(|w| w.part.number == n)
+                .and_then(|w| w.name),
+        ) {
+            (Some(TableKind::Gpt), Some(w)) => format!("NAME={w}"),
+            _ => format!("/dev/{t}mbr{n}"),
+        },
+        _ => format!("/dev/{t}{n}"),
+    }
+}
+
+/// A GPT entry and the name NetBSD gives its wedge.
+struct Wedge<'a> {
+    part: &'a crate::load::layout::Part,
+    /// Its GPT name, or its GUID when it has none.
+    first: Option<String>,
+    /// The name it gets; none when it gets no wedge.
+    name: Option<String>,
+}
+
+/// The names NetBSD gives a GPT disk's wedges (sys/dev/dkwedge/
+/// `dkwedge_gpt.c`), in table order: an entry's GPT name, or, for an entry
+/// with none, its unique GUID as `uuid_snprintf` prints it (lower case).
+/// GPT names needn't be unique, and wedge names must: when an earlier
+/// entry of the disk has the name, dk.c's `dkwedge_add` refuses it (EEXIST)
+/// and `dkwedge_gpt.c` names the wedge by its GUID instead, or makes none
+/// when that is taken too (or the dump has no GUID for it).  Another
+/// disk's wedges are `wedge_clashes`'.
+fn wedge_names(d: &Disk) -> Vec<Wedge<'_>> {
+    let mut parts: Vec<&crate::load::layout::Part> = d.parts.iter().collect();
+    parts.sort_by_key(|p| p.number);
+    let mut out: Vec<Wedge<'_>> = Vec::new();
+    for part in parts {
+        let guid = part
+            .uuid
+            .as_ref()
+            .filter(|u| !u.is_empty())
+            .map(|u| u.to_ascii_lowercase());
+        let first = part.label.clone().or_else(|| guid.clone());
+        let taken = |n: &str| out.iter().any(|w| w.name.as_deref() == Some(n));
+        let name = match &first {
+            Some(n) if taken(n) => guid.filter(|g| g != n && !taken(g)),
+            n => n.clone(),
+        };
+        out.push(Wedge { part, first, name });
+    }
+    out
+}
+
+/// NetBSD's wedge names are the whole system's, not a disk's: dk.c's
+/// `dkwedge_add` refuses (EEXIST) a name any wedge of any disk has, and
+/// `dkwedge_gpt.c` then names the new wedge by its GUID.  So a wedge of a
+/// disk that isn't a target (the source's own disk, still attached) with
+/// the name a target's partition is to have would take its place: load's
+/// newfs and mount of NAME=that would write to that other disk, and status
+/// and readback (`node_path`) read it.  One problem per such wedge.  So is
+/// a GPT name two targets' partitions both have: which gets it, and which
+/// its GUID, is the order the disks' wedges are made in (and the old
+/// wedges a target still has then), which load can't know when it names
+/// the nodes; and so is a partition that gets no wedge at all (a
+/// duplicate GPT name and no GUID).  Nothing for a layout that isn't
+/// NetBSD's.  `pairs` are the mapping's (source disk, target disk).
+pub fn wedge_clashes(
+    layout: &Layout,
+    pairs: &[(String, String)],
+    sys: &Sys,
+) -> Vec<crate::load::codes::Problem> {
+    use crate::load::codes::{Problem, ProblemCode};
+    if Family::of_layout(&layout.v) != Some(Family::NetBsd) {
+        return Vec::new();
+    }
+    // Each target's partitions by the wedge names they're to have.
+    let mut wanted: Vec<(String, String, String, String)> = Vec::new();
+    let mut out = Vec::new();
+    for (src, tgt) in pairs {
+        let Some(d) = layout
+            .disk(src)
+            .filter(|d| d.table.as_ref().map(|t| t.kind) == Some(TableKind::Gpt))
+        else {
+            continue;
+        };
+        let wedges = wedge_names(d);
+        for w in &wedges {
+            let part = &w.part.name;
+            match (&w.name, &w.first) {
+                (Some(name), _) => {
+                    if let Some((_, otgt, opart, _)) =
+                        wanted.iter().find(|o| o.3 == *name && o.1 != *tgt)
+                    {
+                        let text = format!(
+                            "{src} -> /dev/{tgt}: {part}'s wedge is to be named {name}, as {opart}'s on /dev/{otgt} is: NetBSD's wedge names are the whole system's, and which of the two gets the name (and which its GUID) is the order their wedges are made in, so newfs and mount of NAME={name} could write to the other one; give one of them another GPT name (gpt label) on the source, and dump it again, first"
+                        );
+                        out.push(
+                            Problem::new(ProblemCode::WedgeClash, text)
+                                .with("disk", src)
+                                .with("target", tgt),
+                        );
+                    }
+                    wanted.push((src.clone(), tgt.clone(), part.clone(), name.clone()));
+                }
+                (None, Some(first)) => {
+                    let other = wedges
+                        .iter()
+                        .find(|o| o.name.as_deref() == Some(first.as_str()))
+                        .map_or("another entry", |o| o.part.name.as_str());
+                    let why = if w.part.uuid.as_ref().is_some_and(|u| !u.is_empty()) {
+                        "its GUID is another's wedge name too"
+                    } else {
+                        "it has no GUID"
+                    };
+                    let text = format!(
+                        "{src} -> /dev/{tgt}: {part}'s GPT name is {first}, as {other}'s is, and {why}: NetBSD would make no wedge for it, so there'd be nothing for newfs and mount to write it to; give it another GPT name (gpt label) on the source, and dump it again, first"
+                    );
+                    out.push(
+                        Problem::new(ProblemCode::WedgeClash, text)
+                            .with("disk", src)
+                            .with("target", tgt),
+                    );
+                }
+                (None, None) => {}
+            }
+        }
+    }
+    if wanted.is_empty() {
+        return out;
+    }
+    // Every disk but the wedges themselves (cgd, raid and vnd disks have
+    // wedges too), and but the targets.
+    let names = sys
+        .run("sysctl", &["-n", "hw.disknames"])
+        .unwrap_or_default();
+    let others = names
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .map(|w| w.split(':').next().unwrap_or(w))
+        .filter(|n| {
+            !n.is_empty() && !(n.starts_with("dk") && n[2..].chars().all(|c| c.is_ascii_digit()))
+        })
+        .filter(|n| !pairs.iter().any(|(_, t)| t == n));
+    for disk in others {
+        for (dk, name, _) in super::labelled::parse_wedges(
+            &sys.run("dkctl", &[disk, "listwedges"]).unwrap_or_default(),
+        ) {
+            for (src, tgt, part, _) in wanted.iter().filter(|w| w.3 == name) {
+                let text = format!(
+                    "{src} -> /dev/{tgt}: {part}'s wedge is to be named {name}, and {disk}, which isn't a target, has a wedge of that name ({dk}): NetBSD's wedge names are the whole system's, so newfs and mount of NAME={name} would write to {disk}; disconnect {disk}, or give its partition another GPT name (gpt label), first"
+                );
+                out.push(
+                    Problem::new(ProblemCode::WedgeClash, text)
+                        .with("disk", src)
+                        .with("target", tgt),
+                );
+            }
+        }
+    }
+    out
+}
+
+/// The node of the disklabel partition `src` of source disk `d` on target
+/// disk `t` (NetBSD, OpenBSD: /dev/ld1a, /dev/sd1a).
+pub fn label_node(layout: &Layout, d: &Disk, t: &str, src: &str) -> Option<String> {
+    let v = layout.device(&d.name)?;
+    let p = v
+        .get("label_partitions")?
+        .as_array()?
+        .iter()
+        .find(|p| s(p, "name").as_deref() == Some(src))?;
+    // DragonFly's disklabel64 is a slice's: vbd1s1d.
+    match p.get("slice").and_then(Value::as_u64) {
+        Some(n) => Some(format!("/dev/{t}s{n}{}", s(p, "letter")?)),
+        None => Some(format!("/dev/{t}{}", s(p, "letter")?)),
+    }
+}
+
+/// A disk's size here (NetBSD, OpenBSD): disklabel's total sectors.
+fn labelled_size(sys: &Sys, disk: &str) -> Option<(u64, u64)> {
+    let l = super::bsdlabel::parse(&sys.run_any("disklabel", &[disk])?);
+    (l.total_sectors > 0).then_some((
+        l.total_sectors * l.bytes_per_sector.max(512),
+        l.bytes_per_sector.max(512),
+    ))
+}
+
+fn s(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+/// The rescue stick's config partition's FAT label (stick-config.md), as
+/// load/target.rs has it for Linux: a disk with it is the stick.
+const STICK_CONFIG_LABEL: &str = "BACKOTTER";
+
+/// A `DragonFly` slice's disklabel64 name (its `d_packname`), read off the
+/// slice: what devfs shows as /dev/part-by-label/NAME.LETTER.  The label
+/// is in the slice's first sectors (the second, as disklabel64 writes it).
+fn label64_name(slice: &dyn crate::bytes::ByteSource) -> Option<String> {
+    const DISKMAGIC64: u32 = 0xc446_4c59;
+    (0..16u64).find_map(|i| {
+        let b = slice.read_exact_at(i * 512, 512)?;
+        (crate::bytes::le32(&b, 0) == DISKMAGIC64)
+            .then(|| crate::bytes::label(crate::bytes::sub(&b, 72, 64)))?
+    })
+}
+
+/// OpenBSD's disklabel prototype PROTO (the source's disklabel, SRC_C
+/// sectors in its raw partition c) made to fit a bigger TGT before
+/// `disklabel -R`: where TGT's own sector count (disklabel's, read at run
+/// time) is more than SRC_C, the prototype's "total sectors" and c's size
+/// become that count, every other line as the source's; otherwise it stays
+/// as it is.  OpenBSD's setdisklabel() refuses (EBUSY, "DIOCWDINFO: Device
+/// busy") a label that moves or shrinks an open partition, and disklabel
+/// itself holds c open (/dev/rsdNc), which covers the whole disk: on a
+/// bigger target the source's c shrank it, and every such write failed.
+/// The kernel writes the disk's own total sectors whatever the prototype
+/// says (tried on openbsd8 8.0, 2026-12-21: a prototype with the source's
+/// total and the target's c left 35022848, the target's, on the disk).  A
+/// target no bigger than SRC_C gets the prototype it always got, so what a
+/// restore writes there is unchanged.
+fn openbsd_whole_disk(tgt: &str, proto: &str, src_c: u64) -> Cmd {
+    let (qtgt, qp, qn) = (q(tgt), q(proto), q(&format!("{proto}.fit")));
+    Cmd::new(&[
+        "sh",
+        "-c",
+        &format!(
+            "n=$(disklabel {qtgt} | awk '/^total sectors:/ {{ print $3 }}'); \
+             case $n in ''|*[!0-9]*) echo \"disklabel {tgt}: no total sectors\" >&2; exit 1;; esac; \
+             [ \"$n\" -gt {src_c} ] || exit 0; \
+             sed -e \"s/^total sectors:.*/total sectors: $n/\" -e \"s/^\\( *c: *\\)[0-9][0-9]*/\\1$n/\" {qp} > {qn} && mv {qn} {qp}"
+        ),
+    ])
+}
+
+/// A partition's MBR type ("0xa5"), when it is an MBR's.
+fn mbr_type(f: &Found) -> Option<&str> {
+    f.field("type")
+}
+
+/// The whole disks here, as the system lists them (no table read yet):
+/// scan's, and `bko-holt stick`'s (stick.rs).
+pub fn raw_disks(sys: &Sys, fam: Family) -> Vec<RawDisk> {
+    match fam {
+        Family::FreeBsd => freebsd::disks(sys),
+        Family::DragonFly => super::dfly::disks(sys),
+        Family::Haiku => super::haiku::disks(sys),
+        Family::Illumos => super::illumos::disks(sys),
+        // Rebuilt from Linux: scan is Linux's (target.rs).
+        Family::Redox | Family::Genode => Vec::new(),
+        Family::NetBsd | Family::OpenBsd => super::labelled::disk_names(
+            fam,
+            &sys.run("sysctl", &["-n", "hw.disknames"])
+                .unwrap_or_default(),
+        )
+        .into_iter()
+        .filter_map(|(n, duid)| {
+            let (size, sector) = labelled_size(sys, &n)?;
+            Some(RawDisk {
+                path: format!("/dev/r{n}{}", super::labelled::raw_letter(fam)),
+                name: n,
+                size,
+                sector,
+                model: None,
+                serial: duid,
+            })
+        })
+        .collect(),
+    }
+}
+
+/// What stands on the disks here beyond their own partitions, for scan's
+/// in-use checks (RT14 review): OpenBSD's softraid volumes (`bioctl
+/// softraid0`: a volume on its chunks and its key disk), NetBSD's cgd and
+/// RAIDframe units (`cgdconfig -l`, `raidctl -s`: a unit, its partitions
+/// and its wedges, on its device or its components), and FreeBSD's GEOM
+/// providers with the whole disks under them (`kern.geom.conftxt`: GPT and
+/// disk-id labels, GELI, gmirror, graid).  None of these is a disk's own
+/// partition, so a mount of one names no disk scan reads.
+#[derive(Default)]
+struct Stacked {
+    /// (a unit's names, the devices it stands on).
+    units: Vec<(Vec<String>, Vec<String>)>,
+    /// (a GEOM provider, the whole disks under it).
+    geom: Vec<(String, Vec<String>)>,
+}
+
+impl Stacked {
+    fn read(sys: &Sys, fam: Family) -> Self {
+        let run = |p: &str, a: &[&str]| sys.run(p, a).unwrap_or_default();
+        let wedges = |u: &str| -> Vec<String> {
+            super::labelled::parse_wedges(&run("dkctl", &[u, "listwedges"]))
+                .into_iter()
+                .map(|(dk, _, _)| dk)
+                .collect()
+        };
+        let mut units = Vec::new();
+        let mut geom = Vec::new();
+        match fam {
+            Family::OpenBsd => {
+                for v in super::softraid::parse_bioctl(&run("bioctl", &["softraid0"])) {
+                    let under = v.chunks.iter().chain(&v.key_disk).cloned().collect();
+                    units.push((vec![v.device], under));
+                }
+            }
+            Family::NetBsd => {
+                // "cgd0: dk3" (cgdconfig.c's show_cgd), "cgd1: not in use".
+                for l in run("cgdconfig", &["-l"]).lines() {
+                    let Some((u, rest)) = l.split_once(':') else {
+                        continue;
+                    };
+                    let u = u.trim();
+                    let Some(dev) = rest
+                        .split_whitespace()
+                        .next()
+                        .filter(|w| *w != "not" && *w != "dev")
+                    else {
+                        continue;
+                    };
+                    if !is_unit(u, "cgd") {
+                        continue;
+                    }
+                    let mut names = vec![u.to_string()];
+                    names.extend(wedges(u));
+                    units.push((names, vec![dev.to_string()]));
+                }
+                let names = run("sysctl", &["-n", "hw.disknames"]);
+                for u in names
+                    .split(|c: char| c == ',' || c.is_whitespace())
+                    .map(|w| w.split(':').next().unwrap_or(w))
+                    .filter(|w| is_unit(w, "raid"))
+                {
+                    let under = raid_components(&run("raidctl", &["-s", u]));
+                    if under.is_empty() {
+                        continue;
+                    }
+                    let mut names = vec![u.to_string()];
+                    names.extend(wedges(u));
+                    units.push((names, under));
+                }
+            }
+            Family::FreeBsd => {
+                geom = freebsd::geom_disks(&run("sysctl", &["-n", "kern.geom.conftxt"]));
+            }
+            _ => {}
+        }
+        Self { units, geom }
+    }
+
+    /// Whether the device SPEC (a /dev path) stands on the disk DISK, whose
+    /// own names MINE takes, through what's stacked on it, at any depth (a
+    /// cgd on a RAIDframe unit's partition on wedges).  A spec that isn't a
+    /// /dev path (a ZFS dataset) stands on nothing here.
+    fn on(&self, disk: &str, mine: &dyn Fn(&str) -> bool, spec: &str) -> bool {
+        let Some(first) = spec.strip_prefix("/dev/") else {
+            return false;
+        };
+        let mut todo = vec![first.to_string()];
+        let mut seen: Vec<String> = Vec::new();
+        while let Some(n) = todo.pop() {
+            if seen.contains(&n) {
+                continue;
+            }
+            if mine(&n)
+                || self
+                    .geom
+                    .iter()
+                    .any(|(p, ds)| *p == n && ds.iter().any(|d| d == disk))
+            {
+                return true;
+            }
+            for (names, under) in &self.units {
+                if names.iter().any(|u| unit_part(u, &n)) {
+                    todo.extend(
+                        under
+                            .iter()
+                            .map(|l| l.strip_prefix("/dev/").unwrap_or(l).to_string()),
+                    );
+                }
+            }
+            seen.push(n);
+        }
+        false
+    }
+}
+
+/// Whether W is the unit PREFIX followed by its number (cgd0, raid1).
+fn is_unit(w: &str, prefix: &str) -> bool {
+    w.strip_prefix(prefix)
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+}
+
+/// Whether N is the unit U or one of its disklabel partitions (sd2, sd2a).
+fn unit_part(u: &str, n: &str) -> bool {
+    n.strip_prefix(u).is_some_and(|rest| {
+        rest.is_empty() || (rest.len() == 1 && rest.bytes().all(|c| c.is_ascii_lowercase()))
+    })
+}
+
+/// A RAIDframe unit's components, as `raidctl -s` lists them: the
+/// indented "/dev/wd0e: optimal" lines (spares too).  A failed component
+/// it names "component0: failed" stands on nothing.
+fn raid_components(text: &str) -> Vec<String> {
+    text.lines()
+        .filter(|l| l.starts_with(char::is_whitespace))
+        .filter_map(|l| l.split_whitespace().next())
+        .filter_map(|w| w.strip_suffix(':'))
+        .filter(|w| w.starts_with("/dev/"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// The device name a /dev symlink stands for: `DragonFly`'s
+/// /dev/serno/SERIAL.s1d is a link to da1s1d (devfs links are one level,
+/// into /dev).  None for what isn't a link (FreeBSD's GEOM labels are
+/// device nodes, not links: `Stacked`).
+fn link_name(sys: &Sys, spec: &str) -> Option<String> {
+    if !spec.starts_with("/dev/") {
+        return None;
+    }
+    std::fs::read_link(sys.p(spec))
+        .ok()?
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+}
+
+/// The disks here, read as `dump` reads them, for load's checks.
+pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
+    let raw = raw_disks(sys, fam);
+    let mount_list: Vec<mounts::FstabEntry> = match fam {
+        Family::Illumos => {
+            super::illumos::parse_mnttab(&sys.read("/etc/mnttab").unwrap_or_default())
+                .into_iter()
+                .map(|(spec, file, vfstype, options)| mounts::FstabEntry {
+                    spec,
+                    file,
+                    vfstype,
+                    options,
+                    freq: 0,
+                    passno: 0,
+                })
+                .collect()
+        }
+        Family::Haiku => super::haiku::parse_df_wrapped(&sys.run("df", &[]).unwrap_or_default())
+            .into_iter()
+            .map(|(file, vfstype, spec)| mounts::FstabEntry {
+                spec,
+                file,
+                vfstype,
+                options: String::new(),
+                freq: 0,
+                passno: 0,
+            })
+            .collect(),
+        Family::NetBsd | Family::OpenBsd => sys
+            .run("mount", &[])
+            .unwrap_or_default()
+            .lines()
+            .filter_map(super::bsdlabel::parse_mount_line)
+            .map(|(spec, file, vfstype, options)| mounts::FstabEntry {
+                spec,
+                file,
+                vfstype,
+                options,
+                freq: 0,
+                passno: 0,
+            })
+            .collect(),
+        _ => sys
+            .run("mount", &["-p"])
+            .map(|t| mounts::parse_fstab(&t))
+            .unwrap_or_default(),
+    };
+    let mounts: Vec<Mount> = mount_list
+        .iter()
+        .map(|m| Mount {
+            target: m.file.clone(),
+            source: m.spec.clone(),
+            fstype: m.vfstype.clone(),
+            options: m.options.clone(),
+            ..Mount::default()
+        })
+        .collect();
+    let swaps: Vec<String> = sys
+        .run("swapctl", &["-l"])
+        .unwrap_or_default()
+        .lines()
+        .skip(1)
+        .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+        .collect();
+    let pools = target::imported_pools(sys);
+    // The pools' vdevs as `zpool status -P` names them: a FreeBSD GEOM
+    // label (/dev/gpt/LABEL) is a device node, not a link, so the pools'
+    // own resolved names lose it ("LABEL").
+    let pool_paths =
+        target::parse_zpool_status(&sys.run("zpool", &["status", "-P"]).unwrap_or_default());
+    let stacked = Stacked::read(sys, fam);
+    let mut seen: Vec<(RawDisk, Vec<Found>, Vec<(String, String)>)> = Vec::new();
+    let mut tables = Vec::new();
+    let mut whole = Vec::new();
+    // What a mount's device may name inside a slice, beyond the disk's own
+    // partitions: FreeBSD's bsdlabel partitions (vtbd0s2a), for resolve.
+    let mut inner: Vec<Vec<Found>> = Vec::new();
+    for d in raw {
+        let (table, found, labels, w, x) = match open(sys, &d) {
+            Some(src) => {
+                let name = d.name.clone();
+                let (t, f) = read_disk(&src, &d, &|n, t| match fam {
+                    Family::FreeBsd => freebsd::part_name(&name, n, t),
+                    Family::DragonFly => format!("{name}s{n}"),
+                    Family::Haiku => super::haiku::part_name(&name, n),
+                    Family::Illumos => super::illumos::slice_name(&name, n),
+                    _ => format!("{name}:{n}"),
+                });
+                let part = |p: &Found| crate::bytes::OffsetSource {
+                    inner: &src,
+                    start: p.start,
+                    len: p.size,
+                };
+                let mut labels: Vec<(String, String)> = f
+                    .iter()
+                    .filter_map(|p| super::glabel(&part(p)).map(|l| (p.name.clone(), l)))
+                    .collect();
+                let mut x = Vec::new();
+                for p in &f {
+                    match (fam, mbr_type(p)) {
+                        // FreeBSD's rescue image: / is the "a" of slice 2's bsdlabel.
+                        (Family::FreeBsd, Some("0xa5")) => {
+                            for (letter, start, len) in freebsd::bsdlabel_parts(&part(p)) {
+                                let contents =
+                                    crate::probe::probe_all(&crate::bytes::OffsetSource {
+                                        inner: &src,
+                                        start: p.start + start,
+                                        len,
+                                    });
+                                x.push(Found {
+                                    name: format!("{}{letter}", p.name),
+                                    number: p.number,
+                                    start: p.start + start,
+                                    size: len,
+                                    json: crate::json::Obj::new(),
+                                    contents,
+                                });
+                            }
+                        }
+                        // DragonFly's: / is part-by-label/NAME.a, NAME slice 2's disklabel64's.
+                        (Family::DragonFly, Some("0x6c")) => {
+                            labels.extend(label64_name(&part(p)).map(|l| (p.name.clone(), l)));
+                        }
+                        _ => {}
+                    }
+                }
+                let w = if t.is_none() {
+                    crate::probe::probe_all(&src)
+                } else {
+                    Vec::new()
+                };
+                (t, f, labels, w, x)
+            }
+            None => (None, Vec::new(), Vec::new(), Vec::new(), Vec::new()),
+        };
+        tables.push(table);
+        whole.push(w);
+        inner.push(x);
+        seen.push((d, found, labels));
+    }
+    let rseen: Vec<(RawDisk, Vec<Found>, Vec<(String, String)>)> = seen
+        .iter()
+        .zip(&inner)
+        .map(|((d, f, l), x)| (d.clone(), f.iter().chain(x).cloned().collect(), l.clone()))
+        .collect();
+    let mut disks = Vec::new();
+    for (i, (d, found, _)) in seen.iter().enumerate() {
+        let b = BlockDev {
+            name: d.name.clone(),
+            kind: Kind::Disk,
+            size_bytes: d.size,
+            logical_block_size: d.sector,
+            physical_block_size: d.sector,
+            model: d.model.clone(),
+            serial: d.serial.clone(),
+            ..BlockDev::default()
+        };
+        let parts: Vec<BlockDev> = found
+            .iter()
+            .map(|f| BlockDev {
+                name: f.name.clone(),
+                kind: Kind::Partition,
+                size_bytes: f.size,
+                parent: Some(d.name.clone()),
+                partition_number: Some(f.number),
+                start_sectors: Some(f.start / 512),
+                ..BlockDev::default()
+            })
+            .collect();
+        let mut signatures = Vec::new();
+        let mut uuids = Vec::new();
+        let named = found
+            .iter()
+            .map(|f| (f.name.clone(), &f.contents))
+            .chain(std::iter::once((d.name.clone(), &whole[i])));
+        for (n, cs) in named {
+            for c in cs {
+                signatures.push(format!(
+                    "{n}: {}{}{}",
+                    c.kind,
+                    c.uuid
+                        .as_ref()
+                        .map(|u| format!(" UUID={u}"))
+                        .unwrap_or_default(),
+                    c.label
+                        .as_ref()
+                        .map(|l| format!(" LABEL={l}"))
+                        .unwrap_or_default()
+                ));
+                if let Some(u) = &c.uuid {
+                    uuids.push(u.to_ascii_lowercase());
+                }
+            }
+        }
+        // NetBSD GPT partitions attach as dkN wedges not prefixed with the
+        // parent disk's name: list them via dkctl so holds_root and in_use
+        // account for mounted GPT filesystems, ZFS vdevs, and swap.
+        let wedges: Vec<String> = if fam == Family::NetBsd {
+            super::labelled::parse_wedges(
+                &sys.run("dkctl", &[&d.name, "listwedges"])
+                    .unwrap_or_default(),
+            )
+            .into_iter()
+            .map(|(dk, _, _)| dk)
+            .collect()
+        } else {
+            Vec::new()
+        };
+        let mine = |n: &str| {
+            n == d.name
+                || found.iter().any(|f| f.name == n)
+                || wedges.iter().any(|w| w == n)
+                || (n.starts_with(&d.name)
+                    && n[d.name.len()..].starts_with(|c: char| !c.is_ascii_digit()))
+        };
+        // A /dev path on this disk through what's stacked on it (`Stacked`),
+        // a GEOM label or GELI provider of one of its partitions (a pool's
+        // vdev), or a link to one of its names (DragonFly's /dev/serno/).
+        let deep = |spec: &str| {
+            stacked.on(&d.name, &mine, spec)
+                || (spec.starts_with("/dev/")
+                    && freebsd::resolve(spec, &rseen).is_some_and(|p| mine(&p)))
+                || link_name(sys, spec).is_some_and(|n| mine(&n))
+        };
+        let mut in_use = Vec::new();
+        let mut holds_root = false;
+        let mut mounted = Vec::new();
+        for m in &mount_list
+            .iter()
+            .map(|m| {
+                // DragonFly's HAMMER2 PFS (vbd0s1d@ROOT) is its device's; Haiku
+                // boots from the volume at /boot.
+                let mut m = m.clone();
+                if let Some((dev, _)) = m.spec.split_once('@') {
+                    m.spec = dev.to_string();
+                }
+                if fam == Family::Haiku && m.file == "/boot" {
+                    m.file = "/".into();
+                }
+                m
+            })
+            .collect::<Vec<_>>()
+        {
+            let haiku = (fam == Family::Haiku)
+                .then(|| {
+                    m.spec
+                        .rsplit_once('/')
+                        .map(|(dir, i)| format!("{}_{i}", super::haiku::name_of(dir)))
+                })
+                .flatten();
+            let dev = haiku
+                .or_else(|| freebsd::resolve(&m.spec, &rseen))
+                .or_else(|| {
+                    m.spec
+                        .strip_prefix("/dev/dsk/")
+                        .or_else(|| m.spec.strip_prefix("/dev/"))
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    (!m.spec.contains('/') && m.spec.starts_with(&d.name)).then(|| m.spec.clone())
+                });
+            let Some(dev) = dev
+                .filter(|x| mine(x))
+                .or_else(|| deep(&m.spec).then(|| m.spec.trim_start_matches("/dev/").to_string()))
+            else {
+                continue;
+            };
+            mounted.push(m.file.clone());
+            if m.file == "/" {
+                holds_root = true;
+            }
+            if !(m.file == opts.target || m.file.starts_with(&format!("{}/", opts.target))) {
+                in_use.push(format!("{dev} is mounted at {}", m.file));
+            }
+        }
+        for sw in &swaps {
+            if let Some(dev) = freebsd::resolve(sw, &rseen)
+                .or_else(|| sw.strip_prefix("/dev/").map(str::to_string))
+                .filter(|x| mine(x))
+                .or_else(|| deep(sw).then(|| sw.trim_start_matches("/dev/").to_string()))
+            {
+                in_use.push(format!("{dev} is in use as swap"));
+            }
+        }
+        let vdev_here = |p: &target::ImportedPool| {
+            p.devices.iter().any(|x| mine(x))
+                || pool_paths
+                    .iter()
+                    .filter(|(n, _)| *n == p.name)
+                    .flat_map(|(_, v)| v)
+                    .any(|x| deep(x))
+        };
+        for p in pools.iter().filter(|p| vdev_here(p)) {
+            if !p.is_ours(ours, &opts.target) {
+                in_use.push(format!(
+                    "{} is a vdev of the imported pool {}",
+                    d.name, p.name
+                ));
+            }
+            let datasets = mount_list.iter().filter(|m| {
+                m.vfstype == "zfs" && m.spec.split('/').next() == Some(p.name.as_str())
+            });
+            for m in datasets {
+                if m.file == "/" {
+                    holds_root = true;
+                }
+                mounted.push(m.file.clone());
+            }
+        }
+        // The stick: its config partition's label, on every system (illumos'
+        // root is a RAM disk, so nothing mounted names the stick there).
+        let boot_medium = found
+            .iter()
+            .chain(&inner[i])
+            .flat_map(|f| f.contents.iter())
+            .chain(whole[i].iter())
+            .any(|c| c.label.as_deref() == Some(STICK_CONFIG_LABEL));
+        // Nothing here is let go of with --erase (release.rs is Linux's).
+        let hard_use = in_use.clone();
+        disks.push(TargetDisk {
+            b,
+            parts,
+            table: tables[i].clone(),
+            signatures,
+            uuids,
+            in_use,
+            hard_use,
+            boot_medium,
+            holds_root,
+            mounted,
+        });
+    }
+    System {
+        disks,
+        mounts,
+        pools,
+        pvs: vec![],
+        devs: vec![],
+        swaps: vec![],
+    }
+}
+
+/// The sector size the device `src`'s filesystem goes on counts in, `rec`
+/// being that device's record (`Layout::device`): a GELI provider's own
+/// (`geli init -s`, kept in its record as `sectorsize`), else the logical
+/// sector size of the disk whose partition it is.  512 where the dump
+/// doesn't say (a disklabel partition), which leaves the source's own
+/// numbers as they are.
+pub(super) fn newfs_sector(layout: &Layout, src: &str, rec: &Value) -> u64 {
+    if let Some(n) = rec.get("sectorsize").and_then(Value::as_u64) {
+        return n.max(512);
+    }
+    layout
+        .disks
+        .iter()
+        .find(|d| d.name == src || d.parts.iter().any(|p| p.name == src))
+        .map_or(512, |d| d.sector_size.max(512))
+}
+
+/// Validates a `dumpfs -m` / `labelled` `newfs` command from a layout JSON:
+/// must invoke `newfs` with known UFS/FFS option flags and end with a single
+/// `DEVICE` placeholder, never an empty command, another binary, `-N`, or an
+/// extra positional device.
+fn valid_newfs_words(raw: &[&str]) -> bool {
+    if raw.len() < 2 || raw[0] != "newfs" || raw.last() != Some(&"DEVICE") {
+        return false;
+    }
+    let args = &raw[1..raw.len() - 1];
+    let mut i = 0;
+    while i < args.len() {
+        let w = args[i];
+        if w == "DEVICE" || w.contains('\0') {
+            return false;
+        }
+        match w {
+            "-E" | "-J" | "-j" | "-l" | "-t" | "-U" | "-X" => i += 1,
+            "-n" => {
+                if args.get(i + 1).is_some_and(|v| v.parse::<u64>().is_ok()) {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "-O" => {
+                if !args
+                    .get(i + 1)
+                    .is_some_and(|v| matches!(*v, "0" | "1" | "2" | "2ea"))
+                {
+                    return false;
+                }
+                i += 2;
+            }
+            "-o" => {
+                if !args
+                    .get(i + 1)
+                    .is_some_and(|v| matches!(*v, "time" | "space"))
+                {
+                    return false;
+                }
+                i += 2;
+            }
+            "-L" => {
+                if !args
+                    .get(i + 1)
+                    .is_some_and(|v| !v.is_empty() && *v != "DEVICE" && !v.contains('\0'))
+                {
+                    return false;
+                }
+                i += 2;
+            }
+            "-a" | "-b" | "-c" | "-d" | "-e" | "-f" | "-g" | "-h" | "-i" | "-k" | "-m" | "-p"
+            | "-r" | "-s" | "-S" | "-v" => {
+                if args.get(i + 1).is_none_or(|v| v.parse::<u64>().is_err()) {
+                    return false;
+                }
+                i += 2;
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// `dumpfs -m`'s `-s`, which is in `DEV_BSIZE` (512-byte) units, made the
+/// count of `sector`-byte sectors FreeBSD's `newfs` reads it as (newfs asks
+/// the device for its sector size and counts in those).  On a device with
+/// larger sectors -- a GELI provider made with `geli init -s 4096`, a 4Kn
+/// disk -- the source's number names the same bytes but `sector`/512 times
+/// too many sectors, and newfs refuses it ("maximum file system size is
+/// ...").  A size that isn't a whole number of sectors is rounded down:
+/// newfs must not be given more than the device holds.  `words` is the
+/// command, changed in place; the answer is what to say in the Cmd's `why`,
+/// and None where there was nothing to change.
+fn newfs_size_in_sectors(words: &mut [String], sector: u64) -> Option<String> {
+    if sector <= 512 {
+        return None;
+    }
+    let i = words.iter().position(|w| w == "-s")?;
+    let blocks: u64 = words.get(i + 1)?.parse().ok()?;
+    let per = sector / 512;
+    let sectors = blocks / per;
+    words[i + 1] = sectors.to_string();
+    let mut why = format!(
+        "dumpfs's -s {blocks} is in 512-byte units, and newfs counts this device's {sector}-byte sectors: -s {sectors}"
+    );
+    if blocks % per != 0 {
+        why += &format!(
+            ", rounded down ({blocks} of them isn't a whole number of {sector}-byte sectors, and newfs must not be given more than the device holds)"
+        );
+    }
+    Some(why)
+}
+
+/// For write-table's why: the ESPs of D the dump kept as their bytes
+/// (`esp_image`), which it writes whole, zeros first (write-table's
+/// `zero_spans`); empty when there are none.
+fn imaged_esps(layout: &Layout, d: &Disk) -> String {
+    let names: Vec<&str> = d
+        .parts
+        .iter()
+        .filter(|p| {
+            layout
+                .device(&p.name)
+                .is_some_and(|v| v.get("esp_image").is_some())
+        })
+        .map(|p| p.name.as_str())
+        .collect();
+    if names.is_empty() {
+        return String::new();
+    }
+    // A dump since 2026-12-18 keeps only a FAT's metadata and allocated
+    // clusters (other::esp_image); an older one, and anything not FAT,
+    // the whole partition.
+    let fat = d.parts.iter().any(|p| {
+        layout.device(&p.name).is_some_and(|v| {
+            v.get("esp_image").is_some()
+                && v.at(&["esp_image_format", "kind"]).and_then(Value::as_str) == Some("fat")
+        })
+    });
+    format!(
+        ", and the ESP {} as the source's bytes (zeroed whole, then its non-zero runs{})",
+        names.join(", "),
+        if fat {
+            " in its FAT's metadata and allocated clusters: free clusters stay zeros"
+        } else {
+            ""
+        }
+    )
+}
+
+impl Builder<'_> {
+    /// The table, written by bko-holt itself from the dump (GUIDs, names
+    /// and attributes exactly), with the boot code the source's MBR and
+    /// boot partitions held; then GEOM labels.
+    pub(crate) fn other_partition(&mut self, fam: Family) -> Vec<Cmd> {
+        let exe = std::env::current_exe()
+            .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
+        let mut out = Vec::new();
+        for (src, tgt) in self.names.mapping.pairs.clone() {
+            let Some(d) = self.layout.disk(&src).cloned() else {
+                continue;
+            };
+            let dev = format!("/dev/{tgt}");
+            // The words the sh -c scripts below take, quoted (a word with
+            // nothing to quote stays bare).
+            let (qtgt, qdev) = (q(&tgt), q(&dev));
+            if d.table.is_none() {
+                out.push(Cmd::note(format!(
+                    "{src} has no partition table: its content goes on {dev} itself"
+                )));
+                continue;
+            }
+            if self.opts.erase.iter().any(|e| e == &dev || e == &tgt) || fam.on_linux() {
+                match fam {
+                    Family::Redox | Family::Genode => out.push(Cmd::new(&["wipefs", "--all", &dev]).why(format!("{src} -> {dev}: clear the old table and signatures"))),
+                    Family::FreeBsd => out.push(Cmd::new(&["sh", "-c", &format!("gpart destroy -F {qtgt} 2>/dev/null; dd if=/dev/zero of={qdev} bs=1m count=1 2>/dev/null; true")]).why(format!("--erase {dev}: its old table"))),
+                    Family::DragonFly => out.push(Cmd::new(&["sh", "-c", &format!("dd if=/dev/zero of={qdev} bs=1m count=1 2>/dev/null; true")]).why(format!("--erase {dev}: its old table"))),
+                    Family::Illumos => out.push(Cmd::new(&["sh", "-c", &format!("dd if=/dev/zero of={} bs=1048576 count=1 2>/dev/null; true", q(&format!("/dev/rdsk/{tgt}p0")))]).why(format!("--erase {tgt}: its old label"))),
+                    Family::Haiku => {
+                        let raw = format!("{}/raw", super::haiku::dir_of(&tgt));
+                        out.push(Cmd::new(&["sh", "-c", &format!("dd if=/dev/zero of={} bs=1048576 count=1 2>/dev/null; true", q(&raw))]).why(format!("--erase {raw}: its old table")));
+                    }
+                    Family::NetBsd | Family::OpenBsd => {
+                        let raw = format!("/dev/r{tgt}{}", super::labelled::raw_letter(fam));
+                        if fam == Family::NetBsd {
+                            out.push(Cmd::new(&["sh", "-c", &format!("dkctl {qtgt} listwedges 2>/dev/null | sed -n 's/^\\(dk[0-9]*\\):.*/\\1/p' | while read -r w; do dkctl {qtgt} delwedge $w; done; true")]).why(format!("--erase {dev}: its wedges")));
+                        }
+                        out.push(Cmd::new(&["sh", "-c", &format!("dd if=/dev/zero of={} bs=1m count=1 2>/dev/null; true", q(&raw))]).why(format!("--erase {dev}: its old table and label")));
+                    }
+                }
+            }
+            let (node, size) = match fam {
+                Family::Redox | Family::Genode => {
+                    (dev.clone(), format!("$(blockdev --getsize64 {qdev})"))
+                }
+                Family::Haiku => (
+                    format!("{}/raw", super::haiku::dir_of(&tgt)),
+                    "auto".to_string(),
+                ),
+                Family::Illumos => (format!("/dev/rdsk/{tgt}p0"), "auto".to_string()),
+                Family::DragonFly => (
+                    dev.clone(),
+                    format!(
+                        "$(printf %d 0x$(diskinfo {qdev} | sed -n 's/.*size=0x\\([0-9a-fA-F]*\\).*/\\1/p'))"
+                    ),
+                ),
+                Family::NetBsd | Family::OpenBsd => {
+                    let raw = format!("/dev/r{tgt}{}", super::labelled::raw_letter(fam));
+                    let size = format!(
+                        "$(disklabel {qtgt} | awk '/^bytes.sector:/ {{ b = $2 }} /^total sectors:/ {{ t = $3 }} END {{ print b * t }}')"
+                    );
+                    (raw, size)
+                }
+                _ => (dev.clone(), format!("$(diskinfo {qdev} | cut -f3)")),
+            };
+            out.push(
+                Cmd::new(&[
+                    "sh",
+                    "-c",
+                    &format!(
+                        "{} write-table {} {} {} {size}",
+                        q(&exe),
+                        q(&self.opts.layout),
+                        q(&src),
+                        q(&node)
+                    ),
+                ])
+                .why(format!(
+                    "{src} -> {dev}: the source's table, GUIDs and boot code exactly{}",
+                    imaged_esps(&self.layout, &d)
+                )),
+            );
+            match fam {
+                Family::Haiku => out.push(Cmd::note("Haiku publishes a new table's partitions only at boot: restart this system before the format stage".to_string())),
+                Family::Redox | Family::Genode => {
+                    out.push(Cmd::new(&["partx", "-u", &dev]).why("the kernel reads the new table"));
+                    out.push(Cmd::new(&["udevadm", "settle"]));
+                }
+                // GEOM tastes the new table when the writer closes the disk.
+                Family::FreeBsd => out.push(Cmd::new(&["gpart", "show", &tgt])),
+                Family::DragonFly => {
+                    // Each slice's disklabel64, and its boot1/boot2 (-B, the
+                    // rescue system's, the same release's).
+                    for l in self.layout.device(&src).and_then(|v| v.get("disklabels64")).and_then(Value::as_array).cloned().unwrap_or_default() {
+                        let (Some(n), Some(text)) = (l.get("slice").and_then(Value::as_u64), s(&l, "text")) else { continue };
+                        let proto = format!("{RUN_DIR}/{}s{n}.disklabel64", super::safe_run_token(&src, "disk"));
+                        out.push(Cmd::write_file(&proto, text));
+                        out.push(Cmd::new(&["disklabel64", "-R", "-B", &format!("{tgt}s{n}"), &proto]).why(format!("{src}s{n}'s disklabel64, and DragonFly's boot1/boot2")));
+                    }
+                }
+                Family::NetBsd | Family::OpenBsd => {
+                    let label = self.layout.device(&src).and_then(|v| s(v, "disklabel"));
+                    match (d.table.as_ref().map(|t| t.kind), label) {
+                        (_, Some(text)) => {
+                            // The source's disklabel, as disklabel printed
+                            // it (OpenBSD's DUID line included).
+                            let proto = format!("{RUN_DIR}/{}.disklabel", super::safe_run_token(&src, "disk"));
+                            // (OpenBSD's raw partition c, as the source had it.)
+                            let l = super::bsdlabel::parse(&text);
+                            let raw_c = l.parts.iter().find(|p| p.letter == 'c').map_or(l.total_sectors, |p| p.size);
+                            out.push(Cmd::write_file(&proto, text));
+                            if fam == Family::OpenBsd {
+                                out.push(openbsd_whole_disk(&tgt, &proto, raw_c).why(format!("{src}'s disklabel: on a bigger target, its c and total sectors the disk's own (OpenBSD's kernel won't shrink c, which disklabel holds open)")));
+                            }
+                            out.push(Cmd::new(&["disklabel", "-R", &tgt, &proto]).why(format!("{src}'s disklabel")));
+                            // disklabel -R makes a DUID of its own; fstab names the source's.
+                            if let Some(duid) = self.layout.device(&src).and_then(|v| s(v, "duid")) {
+                                out.push(Cmd::new(&["sh", "-c", &format!("printf 'i\\n%s\\nw\\nq\\n' {} | disklabel -E {qtgt} >/dev/null", q(&duid))]).why(format!("{src}'s disklabel UID, {duid}")));
+                            }
+                        }
+                        (Some(TableKind::Gpt), None) if fam == Family::NetBsd => {
+                            out.push(Cmd::new(&["sh", "-c", &format!("dkctl {qtgt} listwedges | grep -q '^dk' || dkctl {qtgt} makewedges")]).why("the GPT's partitions as wedges"));
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// newfs as the source's dumpfs -m printed it, with its size in the
+    /// target device's sectors, and the tunefs settings newfs doesn't take.
+    pub(crate) fn other_newfs(&mut self, src: &str, dev: &str) -> Vec<Cmd> {
+        let p = self.layout.device(src).cloned().unwrap_or(Value::Null);
+        let Some(cmd) = s(&p, "newfs") else {
+            self.problems.push(format!(
+                "{src}: UFS, but the dump has no newfs command for it (dumpfs -m)"
+            ));
+            return vec![];
+        };
+        let raw: Vec<&str> = cmd.split_whitespace().collect();
+        if !valid_newfs_words(&raw) {
+            self.problems.push(format!(
+                "{src}: UFS newfs command {cmd:?} isn't a valid dumpfs -m command"
+            ));
+            return vec![];
+        }
+        // On the partition itself, -s (the source's size) and all: a GEOM
+        // label, labelled after, takes its last sector (GhostBSD's
+        // installer makes the filesystem first, so that it spans it).
+        // NetBSD's and OpenBSD's newfs take the raw (character) device.
+        let node = match self.fam {
+            Some(Family::NetBsd | Family::OpenBsd) if dev.starts_with("/dev/") => {
+                dev.replacen("/dev/", "/dev/r", 1)
+            }
+            _ => dev.to_string(),
+        };
+        let mut words: Vec<String> = raw
+            .into_iter()
+            .map(|w| {
+                if w == "DEVICE" {
+                    node.clone()
+                } else {
+                    w.to_string()
+                }
+            })
+            .collect();
+        let mut why = format!("{src}: UFS as the source's (dumpfs -m)");
+        // DragonFly's dumpfs -m gives -s in fragments, newfs takes sectors:
+        // the whole partition (what made it) instead.
+        if self.fam == Some(Family::DragonFly) {
+            if let Some(i) = words.iter().position(|w| w == "-s") {
+                words.drain(i..(i + 2).min(words.len()));
+            }
+        } else if self.fam == Some(Family::FreeBsd) {
+            if let Some(said) =
+                newfs_size_in_sectors(&mut words, newfs_sector(self.layout, src, &p))
+            {
+                why += &format!("; {said}");
+            }
+        }
+        let mut out = vec![Cmd {
+            argv: words,
+            why: Some(why),
+            ..Cmd::default()
+        }];
+        let tf = p.get("tunefs").cloned().unwrap_or(Value::Null);
+        for (flag, on) in [
+            ("-a", "POSIX.1e ACLs"),
+            ("-N", "NFSv4 ACLs"),
+            ("-l", "MAC multilabel"),
+        ] {
+            if s(&tf, flag).as_deref() == Some("enabled") {
+                out.push(Cmd::new(&["tunefs", flag, "enable", dev]).why(format!("{src}: {on}")));
+            }
+        }
+        if let Some(l) = s(&tf, "-L").filter(|l| !l.is_empty()) {
+            out.push(Cmd::new(&["tunefs", "-L", &l, dev]));
+        }
+        out
+    }
+
+    /// HAMMER2 with the source's PFSs (`newfs_hammer2` makes LOCAL itself).
+    pub(crate) fn other_newfs_hammer2(&mut self, src: &str, dev: &str) -> Vec<Cmd> {
+        let pfs: Vec<String> = self
+            .layout
+            .device(src)
+            .and_then(|v| v.get("pfs"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .filter(|p| p != "LOCAL")
+            .collect();
+        let mut a = vec!["newfs_hammer2".to_string()];
+        for p in &pfs {
+            a.extend(["-L".into(), p.clone()]);
+        }
+        a.push(dev.to_string());
+        vec![Cmd {
+            argv: a,
+            why: Some(format!("{src}: HAMMER2, with the PFSs {}", pfs.join(", "))),
+            ..Cmd::default()
+        }]
+    }
+
+    /// BFS (Haiku) with the source's block size and volume name.  `--`
+    /// before DEV: mkfs reads its options by `getopt_long`, which would take
+    /// a name starting with `-` for one (ext-audit 005).
+    pub(crate) fn other_mkbfs(&mut self, src: &str, dev: &str, c: &Value) -> Vec<Cmd> {
+        let name = s(c, "label").unwrap_or_else(|| "Haiku".into());
+        let mut a = vec!["mkfs".to_string(), "-t".into(), "bfs".into(), "-q".into()];
+        if let Some(b) = c.get("block_size").and_then(Value::as_u64) {
+            a.extend(["-o".into(), format!("block_size {b}")]);
+        }
+        a.extend(["--".into(), dev.to_string(), name]);
+        vec![Cmd {
+            argv: a,
+            why: Some(format!("{src}: BFS, as the source's")),
+            ..Cmd::default()
+        }]
+    }
+
+    /// A FAT filesystem (an ESP the dump didn't image) as the source's, by
+    /// this system's own formatter: `newfs_msdos` on the BSDs, mkfs -F pcfs
+    /// on illumos, mkfs -t fat on Haiku (neither of whose rescue images has
+    /// `newfs_msdos`).  What illumos' or Haiku's can't be told and the boot
+    /// sector holds (volume ID, media byte, OEM name, hidden sectors) is set
+    /// after it by `bko-holt fat-set` (load/fatset.rs); what neither can
+    /// make as the source's is said in a note.
+    pub(crate) fn other_newfs_msdos(&mut self, src: &str, dev: &str, c: &Value) -> Vec<Cmd> {
+        let why = format!("{src}: FAT, as the source's");
+        let part = self.layout.device(src).cloned().unwrap_or(Value::Null);
+        let fat = match self.fam {
+            Some(Family::Illumos) => mkfs_pcfs(dev, c, &part),
+            Some(Family::Haiku) => mkfs_haiku_fat(dev, c, &part),
+            _ => {
+                return vec![Cmd {
+                    argv: newfs_msdos(dev, c),
+                    why: Some(why),
+                    ..Cmd::default()
+                }];
+            }
+        };
+        let fat = match fat {
+            Ok(f) => f,
+            Err(e) => {
+                self.problems.push(format!("{src}: {e}"));
+                return vec![];
+            }
+        };
+        let mut out = vec![fat.mkfs.why(why)];
+        if let Some(args) = fat_set_args(&fat.set) {
+            let exe = std::env::current_exe()
+                .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
+            let mut a = vec![exe, "fat-set".to_string(), fat.node.clone()];
+            a.extend(args);
+            out.push(Cmd {
+                argv: a,
+                why: Some(format!(
+                    "{src}: the source's {}, which {} can't be told",
+                    fat_set_words(&fat.set),
+                    fat.tool
+                )),
+                ..Cmd::default()
+            });
+        }
+        if !fat.lost.is_empty() {
+            self.notes.push(format!(
+                "{src}: {} makes its own {}, not the source's",
+                fat.tool,
+                fat.lost.join(", ")
+            ));
+        }
+        self.notes.push(match self.fam {
+            Some(Family::Illumos) => format!("{src}: the new FAT holds nothing of the backup (an illumos restore mounts ZFS only); an ESP gets illumos' loader from installboot"),
+            _ => format!("{src}: the new FAT holds nothing of the backup (a Haiku restore puts back the boot volume only)"),
+        });
+        out
+    }
+
+    /// GEOM labels (glabel) on the partitions the source had them on,
+    /// after their filesystems: a label takes the last sector.
+    pub(crate) fn other_glabels(&mut self) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        for (src, tgt) in self.names.mapping.pairs.clone() {
+            let Some(d) = self.layout.disk(&src).cloned() else {
+                continue;
+            };
+            for p in &d.parts {
+                if let Some(l) = self.layout.device(&p.name).and_then(|v| s(v, "glabel")) {
+                    let node = part_node(Family::FreeBsd, &d, &tgt, p.number);
+                    out.push(
+                        Cmd::new(&["glabel", "label", &l, &node])
+                            .why(format!("{}: GEOM label {l}, as the source's", p.name))
+                            .made_on(vec![src.clone()]),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// The boot code went on with the table (partition stage); what's left
+    /// is each pool's zpool.cache where the source kept it, and load's log.
+    pub(crate) fn other_boot(&mut self, fam: Family) -> Vec<Cmd> {
+        let t = self.opts.target.clone();
+        let mut out = vec![Cmd::note(
+            "the boot code (MBR, freebsd-boot) was written with the partition table".to_string(),
+        )];
+        out.extend(self.geli_boot());
+        // newfs -U makes /.snap (for UFS snapshots); a source without it
+        // gets none.
+        for e in self.layout.arr(&["storage", "fstab"]).to_vec() {
+            let (Some(file), Some(src)) = (s(&e, "file"), s(&e, "resolves_to")) else {
+                continue;
+            };
+            if !crate::load::commands::safe_target_subpath(&file) {
+                continue;
+            }
+            if self
+                .layout
+                .device(&src)
+                .and_then(|v| v.get("snap_dir"))
+                .and_then(Value::as_bool)
+                == Some(false)
+            {
+                let top = format!("{t}{}", if file == "/" { "" } else { file.as_str() });
+                let (snap, top) = (q(&format!("{top}/.snap")), q(&top));
+                let r = format!("{RUN_DIR}/snapref");
+                out.push(Cmd::new(&["sh", "-c", &format!("[ ! -d {snap} ] || {{ touch -r {top} {r} && rmdir {snap} && touch -r {r} {top}; }}")]).why(format!("{file} had no .snap on the source (its directory's times kept)")));
+            }
+        }
+        if let Some(c) = self.cache_rewrite() {
+            out.push(c);
+        }
+        if matches!(fam, Family::NetBsd | Family::OpenBsd) {
+            out.extend(self.labelled_boot(fam));
+        }
+        if fam == Family::Illumos {
+            out.extend(self.illumos_boot());
+        }
+        if fam == Family::Haiku {
+            // The BFS boot block (the MBR's code went on with the table).
+            for (src, tgt) in self.names.mapping.pairs.clone() {
+                let Some(d) = self.layout.disk(&src).cloned() else {
+                    continue;
+                };
+                // makebootable takes the volume by a directory on it (Haiku's
+                // partitions are no block devices it can open).
+                let _ = (&d, &tgt);
+                out.push(
+                    Cmd::new(&["makebootable", &t])
+                        .why("Haiku's boot block, on the restored volume"),
+                );
+            }
+        }
+        // Sculpt's partition is its data: no log goes there.
+        if fam == Family::Genode {
+            self.notes.push("Sculpt OS: load's log stays in the rescue system (its partition has no place for it)".into());
+            return out;
+        }
+        // Haiku's /var is the boot volume's system/var.
+        let logdir = if fam == Family::Haiku {
+            format!("{t}/system/var/log/bko-holt")
+        } else {
+            format!("{t}/var/log/bko-holt")
+        };
+        out.push(
+            crate::load::commands::log_copy(&t, &logdir)
+                .why("this restore's log, on the restored system"),
+        );
+        out
+    }
+
+    /// The restored system's zpool.cache files (/etc/zfs's, /boot/zfs's,
+    /// each where the restore put the source's), written again to name the
+    /// new pools: the pools the source's cache named (all made, when it
+    /// named none of them).  ZFS keeps one cache file per pool, and moving
+    /// a pool's cachefile rewrites the file it leaves, without the pool
+    /// (removed when no pool is left in it); so every pool's cachefile is
+    /// set to the first of those files, and the others get its contents
+    /// (each keeps its own owner, mode and inode).  Pool by pool and file
+    /// by file, both files of a source with both ended with /boot/zfs's
+    /// alone, and the boot-pool layout (/boot a link into bootpool, which
+    /// only /etc/zfs's names at boot) restored without its bootpool
+    /// imported.  A file that leads outside the target (an absolute link
+    /// on the way) is left as it is.  (`cd -P`, not realpath(1), which
+    /// illumos lacks.)
+    fn cache_rewrite(&self) -> Option<Cmd> {
+        let cache = self.layout.v.at(&["storage", "zfs", "zpool_cache"]);
+        if cache.is_none_or(Value::is_null) || self.pools.is_empty() {
+            return None;
+        }
+        let pools = cache_pools(&self.pools, &self.names.mapping.pool_names, cache);
+        let t = &self.opts.target;
+        let qt = q(t);
+        let ps = pools.iter().map(|p| q(p)).collect::<Vec<_>>().join(" ");
+        Some(
+            Cmd::new(&["sh", "-c", &format!(
+                "set --; for c in /etc/zfs/zpool.cache /boot/zfs/zpool.cache; do [ -f {qt}$c ] && [ ! -L {qt}$c ] || continue; r=$(cd -P {qt}${{c%/*}} 2>/dev/null && pwd -P) || continue; r=$r/zpool.cache; case $r in {qt}/*) ;; *) echo \"$c leads outside the target ($r): left as it is\" >&2; continue ;; esac; for o; do [ \"$o\" != \"$r\" ] || continue 2; done; set -- \"$@\" \"$r\"; done; [ $# -gt 0 ] || exit 0; for p in {ps}; do zpool set cachefile=\"$1\" \"$p\" || exit 1; done; f=$1; shift; for c; do cat \"$f\" > \"$c\" || exit 1; done"
+            )])
+            .why(format!(
+                "the restored system's zpool.cache {} the new {}",
+                if pools.len() == 1 { "names" } else { "name" },
+                if pools.len() == 1 { "pool" } else { "pools" }
+            )),
+        )
+    }
+
+    /// illumos: the boot archive remade (it holds zpool.cache, now the new
+    /// pool's) and the BIOS boot blocks, pmbr and gptzfsboot, from the
+    /// restored system's /boot (installboot -m); a UEFI ESP came back with
+    /// the partition table, or, one format made, gets illumos' loader from
+    /// installboot.
+    fn illumos_boot(&mut self) -> Vec<Cmd> {
+        let t = self.opts.target.clone();
+        self.illumos_data_pools_note();
+        // OmniOS' bootadm (the rescue system's; not upstream illumos-gate's)
+        // remakes etc/versions/build in update-archive from the
+        // etc/versions/build.* fragments (assemble_files), and deletes it
+        // when etc/versions holds none, as OpenIndiana's does.  So a build
+        // with no fragment gets one, a copy of it, for the run, and the
+        // fragment goes again after (etc/versions' times kept).
+        // assemble_files puts the old mtime back only when its nanoseconds
+        // aren't 0 (a packaged build's are), so such a build gets 1 ns for
+        // the run (the second, all bootadm's filestat compares, kept) and
+        // the fragment's exact mtime (cp -p) back after.
+        let v = q(&format!("{t}/etc/versions"));
+        let r = format!("{RUN_DIR}/versref");
+        let mut out = vec![
+            Cmd::new(&["sh", "-c", &format!("[ -f {v}/build ] && [ ! -h {v}/build ] || exit 0; for f in {v}/build.*; do if [ -e \"$f\" ] || [ -h \"$f\" ]; then exit 0; fi; done; touch -r {v} {r} && cp -p {v}/build {v}/build.bko-holt && s=$(/usr/gnu/bin/stat -c %.9Y {v}/build) && case $s in *.000000000) /usr/gnu/bin/touch -m -d @${{s%.*}}.000000001 {v}/build;; esac")])
+                .why("etc/versions/build as a fragment of itself, so OmniOS' bootadm remakes it rather than deleting it"),
+            Cmd::new(&["bootadm", "update-archive", "-R", &t]).why("the boot archive, with the new pool's zpool.cache"),
+            Cmd::new(&["sh", "-c", &format!("[ ! -f {r} ] || {{ /usr/gnu/bin/touch -m -r {v}/build.bko-holt {v}/build && rm -f {v}/build.bko-holt && touch -r {r} {v} && rm -f {r}; }}")]).why("etc/versions/build's fragment gone again, and its mtime back"),
+        ];
+        let uefi = self.layout.uefi();
+        for (src, tgt) in self.names.mapping.pairs.clone() {
+            let Some(d) = self.layout.disk(&src).cloned() else {
+                continue;
+            };
+            // On UEFI, a disk whose ESP format made (not imaged: other_newfs_msdos)
+            // gets its loader from installboot too, as illumos' installer put
+            // it there: EFI/Boot/bootx64.efi (and bootia32.efi), from the
+            // restored /boot, with pmbr and gptzfsboot, which it always writes.
+            let formatted_esp = d.parts.iter().any(|p| {
+                (p.ptype.eq_ignore_ascii_case(crate::parttable::ESP)
+                    || p.ptype.eq_ignore_ascii_case("0xef"))
+                    && matches!(
+                        p.content.get("type").and_then(Value::as_str),
+                        Some("vfat" | "msdos")
+                    )
+                    && self
+                        .layout
+                        .device(&p.name)
+                        .is_none_or(|v| v.get("esp_image").is_none())
+            });
+            if uefi && !formatted_esp {
+                continue;
+            }
+            let why = if uefi {
+                "illumos' UEFI loader on the new ESP (EFI/Boot), and gptzfsboot in the pool's boot area"
+            } else {
+                "illumos' gptzfsboot, in the pool's boot area"
+            };
+            for p in d
+                .parts
+                .iter()
+                .filter(|p| p.content.get("type").and_then(Value::as_str) == Some("zfs_member"))
+            {
+                let raw = format!("/dev/rdsk/{}", super::illumos::slice_name(&tgt, p.number));
+                // (No -m: the partition stage wrote the source's MBR code.)
+                out.push(
+                    Cmd::new(&["installboot", "-f", "-b", &format!("{t}/boot"), &raw]).why(why),
+                );
+            }
+        }
+        out
+    }
+
+    /// NetBSD's and OpenBSD's boot blocks, from the rescue system's
+    /// /usr/mdec (the same system's): on BIOS, the primary bootstrap in the
+    /// root partition (installboot); on UEFI, the ESP's loader.
+    fn labelled_boot(&mut self, fam: Family) -> Vec<Cmd> {
+        let t = self.opts.target.clone();
+        let mut out = Vec::new();
+        let uefi = self.layout.uefi();
+        // The root filesystem's partition here.
+        let root = self
+            .layout
+            .arr(&["storage", "fstab"])
+            .iter()
+            .find(|e| s(e, "file").as_deref() == Some("/"))
+            .and_then(|e| s(e, "resolves_to"));
+        let Some(root) = root else {
+            self.problems
+                .push("no fstab entry for /: no boot blocks can be installed".into());
+            return out;
+        };
+        let Some(rdev) = self.names.dev(&root) else {
+            return out;
+        };
+        if uefi {
+            // The ESP (not mounted on the source, so not in the backup):
+            // the loader on its removable path.
+            for (src, tgt) in self.names.mapping.pairs.clone() {
+                let Some(d) = self.layout.disk(&src).cloned() else {
+                    continue;
+                };
+                for p in d
+                    .parts
+                    .iter()
+                    .filter(|p| p.ptype.eq_ignore_ascii_case(crate::parttable::ESP))
+                {
+                    let node = part_node(fam, &d, &tgt, p.number);
+                    let mnt = format!("{RUN_DIR}/esp");
+                    out.push(
+                        Cmd::new(&["sh", "-c", &esp_loader(&node, &mnt)])
+                            .why("the ESP's loader (BOOTX64.EFI), as the source's"),
+                    );
+                }
+            }
+        } else if fam == Family::NetBsd {
+            let ffs = if self
+                .layout
+                .content(&root)
+                .and_then(|c| s(c, "version"))
+                .as_deref()
+                == Some("1")
+            {
+                "ffsv1"
+            } else {
+                "ffsv2"
+            };
+            let raw = rdev.replacen("/dev/", "/dev/r", 1);
+            out.push(
+                Cmd::new(&[
+                    "installboot",
+                    "-v",
+                    &raw,
+                    &format!("/usr/mdec/bootxx_{ffs}"),
+                ])
+                .why("NetBSD's primary bootstrap, in the root partition"),
+            );
+        } else if let Some(find) = self.softraid_of(&root) {
+            // / in a softraid volume: installboot on the volume writes
+            // biosboot to its chunk's disk and /boot to the chunk's boot area.
+            out.push(
+                Cmd::new(&["sh", "-c", &format!("{find}installboot -v -r {} \"$v\" /usr/mdec/biosboot /usr/mdec/boot", q(&t))])
+                    .why("OpenBSD's biosboot, and /boot it loads, through the softraid volume / is in (onto its chunk)"),
+            );
+        } else {
+            let disk = rdev
+                .trim_start_matches("/dev/")
+                .trim_end_matches(|c: char| c.is_ascii_lowercase())
+                .to_string();
+            out.push(
+                Cmd::new(&[
+                    "installboot",
+                    "-v",
+                    "-r",
+                    &t,
+                    &disk,
+                    "/usr/mdec/biosboot",
+                    "/usr/mdec/boot",
+                ])
+                .why("OpenBSD's biosboot, and /boot it loads"),
+            );
+        }
+        out
+    }
+
+    pub(crate) fn other_close(&mut self, _fam: Family) -> Vec<Cmd> {
+        let mut out = Vec::new();
+        let mut mps = self.mount_points.clone();
+        mps.sort_by_key(|m| std::cmp::Reverse(m.matches('/').count()));
+        let t = self.opts.target.clone();
+        if _fam.on_linux() {
+            out.push(Cmd::new(&["umount", "--recursive", &t]).why("the restored tree"));
+            out.extend(self.closers.iter().rev().cloned());
+            return out;
+        }
+        if _fam == Family::Haiku {
+            out.push(Cmd::new(&["unmount", &t]).why("the restored volume"));
+            out.extend(self.closers.iter().rev().cloned());
+            return out;
+        }
+        let list = match _fam {
+            Family::Illumos => "awk '{ print $2 }' /etc/mnttab".to_string(),
+            Family::NetBsd | Family::OpenBsd => {
+                "mount | sed -n 's/^.* on \\(.*\\) type .*/\\1/p'".to_string()
+            }
+            _ => "mount -p | awk '{ print $2 }'".to_string(),
+        };
+        // On a softraid volume (OpenBSD), umount can find the restored
+        // tree busy with no file open on it, fstat showing nothing: a
+        // reference the kernel holds, seen twice in HoltTest1's
+        // openbsd8-crypt runs and not reproduced on demand.  Then, and only
+        // then, it unmounts with -f, which still writes everything out.
+        let softraid = _fam == Family::OpenBsd
+            && !self.layout.arr(&["storage", "softraid_volumes"]).is_empty();
+        let umount = if softraid {
+            super::softraid::UMOUNT_BUSY
+        } else {
+            "umount \"$m\" || exit"
+        };
+        // A target with a character to quote can't go in awk's program: it
+        // goes to the shell's case as a quoted word instead.
+        let script = if q(&t) == t {
+            format!(
+                "{list} | awk '$0 == \"{t}\" || index($0, \"{t}/\") == 1' | sort -r | while read -r m; do {umount}; done"
+            )
+        } else {
+            format!(
+                "t={}; {list} | sort -r | while read -r m; do case $m in \"$t\" | \"$t\"/*) {umount};; esac; done",
+                q(&t)
+            )
+        };
+        out.push(
+            Cmd::new(&["sh", "-c", &script]).why("everything under the target, deepest first"),
+        );
+        let _ = mps;
+        out.extend(self.closers.iter().rev().cloned());
+        out
+    }
+}
+
+/// The pools whose cachefile `cache_rewrite` sets: those of the made pools
+/// (`made`, each by its name here, as zpool knows it now) the source's
+/// zpool.cache named, or all made when it named none.  The cache's names
+/// are the source's: a pool renamed here (`pool_names`, a pool of its name
+/// imported on the rescuer) is looked up by its source name, or it would
+/// drop out of the cache whenever some other pool is in it.
+fn cache_pools(
+    made: &[String],
+    pool_names: &[(String, String)],
+    cache: Option<&Value>,
+) -> Vec<String> {
+    let named: Vec<String> = made
+        .iter()
+        .filter(|h| {
+            let src = pool_names
+                .iter()
+                .find(|(_, here)| here == *h)
+                .map_or(h.as_str(), |(s, _)| s.as_str());
+            cache.and_then(|c| c.get(src)).is_some()
+        })
+        .cloned()
+        .collect();
+    if named.is_empty() {
+        made.to_vec()
+    } else {
+        named
+    }
+}
+
+/// `newfs_msdos`'s words for FAT content C on DEV (FreeBSD, NetBSD,
+/// OpenBSD and `DragonFly` read them alike): the source's FAT size, volume
+/// ID, label, cluster size and media byte (the dump's hex text, read as
+/// Linux's mkfs.fat -M reads it: `RustAudit1` H7-09; `newfs_msdos` -m takes
+/// 0x hex).
+fn newfs_msdos(dev: &str, c: &Value) -> Vec<String> {
+    let mut a = vec!["newfs_msdos".to_string()];
+    if let Some(b) = c.get("fat_bits").and_then(Value::as_u64) {
+        a.extend(["-F".into(), b.to_string()]);
+    }
+    if let Some(id) = s(c, "uuid").map(|u| u.replace('-', "")) {
+        a.extend(["-I".into(), format!("0x{id}")]);
+    }
+    if let Some(l) = s(c, "label") {
+        a.extend(["-L".into(), l]);
+    }
+    if let Some(n) = c.get("cluster_size").and_then(Value::as_u64) {
+        a.extend([
+            "-c".into(),
+            (n / c
+                .get("bytes_per_sector")
+                .and_then(Value::as_u64)
+                .unwrap_or(512)
+                .max(1))
+            .to_string(),
+        ]);
+    }
+    if let Some(m) = c.get_u64_lenient("media") {
+        a.extend(["-m".into(), format!("0x{m:02x}")]);
+    }
+    a.push(dev.to_string());
+    a
+}
+
+/// A FAT as illumos' or Haiku's formatter makes it: the command, the node
+/// `bko-holt fat-set` then writes, what that sets, and the source's fields
+/// neither keeps (the note's words).
+#[derive(Debug)]
+struct FatMake {
+    tool: &'static str,
+    mkfs: Cmd,
+    node: String,
+    set: crate::load::fatset::Set,
+    lost: Vec<String>,
+}
+
+fn num(c: &Value, k: &str) -> Option<u64> {
+    c.get(k).and_then(Value::as_u64)
+}
+
+/// The source FAT's bytes per sector: 512, the only size either formatter
+/// is given here (both take the device's own).
+fn fat_512(c: &Value, tool: &str) -> Result<(), String> {
+    match num(c, "bytes_per_sector") {
+        Some(b) if b != 512 => Err(format!(
+            "its FAT has {b}-byte sectors; {tool} makes the device's own, and bko-holt load gives it 512-byte ones only"
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The source's volume ID, media byte and OEM name where they differ from
+/// what the formatter writes (ID, MEDIA, OEM; None: one it can't foretell),
+/// for fat-set; LOST gets an OEM name fat-set can't write.
+fn fat_fields(
+    c: &Value,
+    id: Option<u32>,
+    media: Option<u8>,
+    oem: Option<&str>,
+    lost: &mut Vec<String>,
+) -> crate::load::fatset::Set {
+    use crate::load::fatset::{Set, parse_id, parse_oem};
+    let mut set = Set::default();
+    match s(c, "uuid").map(|u| (parse_id(&u), u)) {
+        Some((Some(v), _)) if Some(v) != id => set.id = Some(v),
+        Some((None, u)) => lost.push(format!(
+            "volume ID (the source's {u:?} isn't a FAT volume ID)"
+        )),
+        _ => {}
+    }
+    if let Some(m) = c
+        .get_u64_lenient("media")
+        .and_then(|m| u8::try_from(m).ok())
+        .filter(|&m| Some(m) != media)
+    {
+        set.media = Some(m);
+    }
+    if let Some(o) = s(c, "oem_name").filter(|o| Some(o.as_str()) != oem) {
+        match parse_oem(&o) {
+            Some(b) => set.oem = Some(b),
+            None => lost.push(format!("OEM name (the source's {o:?})")),
+        }
+    }
+    set
+}
+
+/// The FAT's size in 512-byte sectors: the source's filesystem's, within
+/// its partition (fit can only have made that bigger).
+fn fat_sectors(c: &Value, part: &Value) -> Option<u64> {
+    let p = num(part, "sectors").or_else(|| num(part, "size_bytes").map(|b| b / 512));
+    match (num(c, "total_sectors"), p) {
+        (Some(t), Some(p)) => Some(t.min(p)),
+        (t, p) => t.or(p),
+    }
+}
+
+/// illumos' mkfs -F pcfs (`mkfs_pcfs(8)`, illumos-gate's
+/// usr/src/cmd/fs.d/pcfs/mkfs) on DEV's raw node: on the slice itself
+/// (nofdisk, so its size= the source FAT's sectors), with the source's FAT
+/// type (fat=), sectors per cluster (spc=), reserved sectors (reserve=) and
+/// label (b=).  It writes volume ID 0, media 0xF8, OEM name "MSWIN4.1", no
+/// hidden sectors, 2 FATs and, for FAT12/16, 512 root entries, and asks
+/// nothing when its standard input isn't a terminal (an empty one here).
+/// Never hidden=: `mkfs_pcfs`'s `seek_nofdisk()` also seeks that many sectors
+/// into DEV and makes the FAT there (hidden=40 on the `OmniOS` rescue: the
+/// boot sector at sector 40, sector 0 left as it was), so the source's
+/// hidden sectors are fat-set's, like its volume ID.
+fn mkfs_pcfs(dev: &str, c: &Value, part: &Value) -> Result<FatMake, String> {
+    const TOOL: &str = "mkfs -F pcfs";
+    fat_512(c, TOOL)?;
+    let node = dev.replacen("/dev/dsk/", "/dev/rdsk/", 1);
+    let size = fat_sectors(c, part).ok_or("its FAT's size isn't in the dump")?;
+    let mut o = vec!["nofdisk".to_string(), format!("size={size}")];
+    let mut lost = Vec::new();
+    let bits = num(c, "fat_bits");
+    if let Some(b) = bits {
+        o.push(format!("fat={b}"));
+    }
+    match num(c, "sectors_per_cluster") {
+        Some(n) if n.is_power_of_two() && n <= 128 => o.push(format!("spc={n}")),
+        Some(n) => lost.push(format!("cluster size ({n} sectors)")),
+        None => {}
+    }
+    match num(c, "reserved_sectors") {
+        Some(r) if (if bits == Some(32) { 32 } else { 1 }..=0xffff).contains(&r) => {
+            o.push(format!("reserve={r}"));
+        }
+        Some(r) => lost.push(format!("reserved sectors ({r})")),
+        None => {}
+    }
+    match s(c, "label") {
+        // getsubopt(3C) ends a value at a comma; mkfs_pcfs upper-cases it
+        // (b=esp writes "ESP" on the OmniOS rescue), so a lower-case one
+        // keeps its letters, not its case.
+        Some(l)
+            if l.len() <= 11
+                && !l.contains(',')
+                && l.bytes().all(|b| (0x20..0x7f).contains(&b)) =>
+        {
+            let up = l.to_ascii_uppercase();
+            if up != l {
+                lost.push(format!("label's case ({l:?}: it writes {up:?})"));
+            }
+            o.push(format!("b={up}"));
+        }
+        Some(l) => lost.push(format!(
+            "label ({l:?}: it writes labels of up to 11 characters, without a comma)"
+        )),
+        None => lost.push("label (the source's FAT has none; it writes NONAME)".into()),
+    }
+    if let Some(n) = num(c, "fats").filter(|&n| n != 2) {
+        lost.push(format!("FAT count ({n}; it makes 2)"));
+    }
+    if let Some(n) = num(c, "root_entries").filter(|&n| n != 512 && bits != Some(32)) {
+        lost.push(format!("root directory size ({n} entries; it makes 512)"));
+    }
+    let mut set = fat_fields(c, Some(0), Some(0xf8), Some("MSWIN4.1"), &mut lost);
+    set.hidden = num(c, "hidden_sectors")
+        .filter(|&h| h > 0)
+        .and_then(|h| u32::try_from(h).ok());
+    let mkfs = Cmd {
+        argv: vec![
+            "mkfs".into(),
+            "-F".into(),
+            "pcfs".into(),
+            "-o".into(),
+            o.join(","),
+            node.clone(),
+        ],
+        stdin: Some(String::new()),
+        ..Cmd::default()
+    };
+    Ok(FatMake {
+        tool: TOOL,
+        mkfs,
+        node,
+        set,
+        lost,
+    })
+}
+
+/// Haiku's fat add-on's sectors per cluster for a FAT of BITS bits on a
+/// partition of BYTES (mkdos.cpp's _`dosfs_initialize`, Microsoft's size
+/// cutoffs), 512-byte sectors: 0 for a size it refuses.
+fn haiku_fat_spc(bits: u64, bytes: u64) -> u64 {
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+    const FLOPPY_MAX: u64 = 2 * 80 * 36 * 512;
+    // Each table ascends: the first cutoff the size is within.
+    let cut = |table: &[(u64, u64)], default: u64| {
+        table
+            .iter()
+            .find(|(max, _)| bytes <= *max)
+            .map_or(default, |x| x.1)
+    };
+    match bits {
+        12 if bytes >= 16 * MIB => 0,
+        12 => cut(&[(737_280, 2), (1_474_560, 1), (2_949_120, 2)], 8),
+        16 => cut(
+            &[
+                (FLOPPY_MAX, 0),
+                (16 * MIB, 2),
+                (128 * MIB, 4),
+                (256 * MIB, 8),
+                (512 * MIB, 16),
+                (GIB, 32),
+                (2 * GIB, 64),
+            ],
+            0,
+        ),
+        _ => cut(
+            &[
+                (66_600 * 512, 0),
+                (532_480 * 512, 1),
+                (8 * GIB, 8),
+                (16 * GIB, 16),
+                (32 * GIB, 32),
+            ],
+            64,
+        ),
+    }
+}
+
+/// Haiku's mkfs -t fat (its fat add-on's initialize: mkdos.cpp) on DEV,
+/// the whole partition: the source's FAT type (`-o 'fat N'`) and label
+/// (its volume name, which it needs).  It writes a volume ID from the
+/// clock, media 0xF8 (0xF0 on a removable disk), OEM name "Haiku", the
+/// partition's size as its hidden sectors, 2 FATs, 32 (FAT32) or 1
+/// reserved sectors, 512 root entries (FAT12/16) and its own cluster size
+/// for the partition's size.  -q: it asks nothing.
+fn mkfs_haiku_fat(dev: &str, c: &Value, part: &Value) -> Result<FatMake, String> {
+    const TOOL: &str = "Haiku's mkfs -t fat";
+    fat_512(c, TOOL)?;
+    let bytes = num(part, "size_bytes")
+        .or_else(|| num(part, "sectors").map(|s| s * 512))
+        .ok_or("its partition's size isn't in the dump")?;
+    let bits = num(c, "fat_bits").unwrap_or(32);
+    let spc = haiku_fat_spc(bits, bytes);
+    if spc == 0 {
+        return Err(format!(
+            "{TOOL} can't make FAT{bits} on a partition of {bytes} bytes"
+        ));
+    }
+    let mut lost = Vec::new();
+    if let Some(n) = num(c, "sectors_per_cluster").filter(|&n| n != spc) {
+        lost.push(format!("cluster size ({n} sectors; it makes {spc})"));
+    }
+    if let Some(r) = num(c, "reserved_sectors").filter(|&r| r != if bits == 32 { 32 } else { 1 }) {
+        lost.push(format!("reserved sectors ({r})"));
+    }
+    if let Some(n) = num(c, "fats").filter(|&n| n != 2) {
+        lost.push(format!("FAT count ({n}; it makes 2)"));
+    }
+    if let Some(n) = num(c, "root_entries").filter(|&n| n != 512 && bits != 32) {
+        lost.push(format!("root directory size ({n} entries; it makes 512)"));
+    }
+    if num(c, "total_sectors").is_some_and(|t| t * 512 < bytes) {
+        lost.push("size (it fills the partition)".into());
+    }
+    let label = match s(c, "label").or_else(|| s(c, "boot_sector_label")) {
+        // Its name may not be empty or start with a space; it is made a
+        // FAT label, upper-cased ('efi' writes "EFI" on the Haiku rescue),
+        // so a lower-case one keeps its letters, not its case.
+        Some(l)
+            if !l.starts_with(' ')
+                && l.len() <= 11
+                && l.bytes().all(|b| (0x20..0x7f).contains(&b)) =>
+        {
+            let up = l.to_ascii_uppercase();
+            if up != l {
+                lost.push(format!("label's case ({l:?}: it writes {up:?})"));
+            }
+            up
+        }
+        Some(l) => {
+            lost.push(format!("label ({l:?})"));
+            "NO NAME".into()
+        }
+        None => {
+            lost.push("label (the source's FAT has none; it needs one: NO NAME)".into());
+            "NO NAME".into()
+        }
+    };
+    if s(c, "uuid").is_none() {
+        lost.push("volume ID (the source's FAT has none)".into());
+    }
+    // Its volume ID and (on a removable disk) media byte can't be foretold:
+    // the source's are always set.
+    let mut set = fat_fields(c, None, None, Some("Haiku"), &mut lost);
+    set.hidden = num(c, "hidden_sectors").and_then(|h| u32::try_from(h).ok());
+    let mut argv: Vec<String> = vec!["mkfs".into(), "-t".into(), "fat".into(), "-q".into()];
+    if let Some(b) = num(c, "fat_bits") {
+        argv.extend(["-o".into(), format!("fat {b}")]);
+    }
+    // `--` before DEV, as other_mkbfs's: the label may start with `-`.
+    argv.extend(["--".into(), dev.to_string(), label]);
+    Ok(FatMake {
+        tool: TOOL,
+        mkfs: Cmd {
+            argv,
+            ..Cmd::default()
+        },
+        node: dev.to_string(),
+        set,
+        lost,
+    })
+}
+
+/// fat-set's arguments for S, or None when there's nothing to set.
+fn fat_set_args(s: &crate::load::fatset::Set) -> Option<Vec<String>> {
+    let mut a = Vec::new();
+    if let Some(id) = s.id {
+        a.extend([
+            "--id".into(),
+            format!("{:04X}-{:04X}", id >> 16, id & 0xffff),
+        ]);
+    }
+    if let Some(m) = s.media {
+        a.extend(["--media".into(), format!("0x{m:02x}")]);
+    }
+    if let Some(o) = &s.oem {
+        a.extend([
+            "--oem".into(),
+            String::from_utf8_lossy(o).trim_end().to_string(),
+        ]);
+    }
+    if let Some(h) = s.hidden {
+        a.extend(["--hidden".into(), h.to_string()]);
+    }
+    (!a.is_empty()).then_some(a)
+}
+
+/// What S sets, as words for the step's comment.
+fn fat_set_words(s: &crate::load::fatset::Set) -> String {
+    let w: Vec<&str> = [
+        (s.id.is_some(), "volume ID"),
+        (s.media.is_some(), "media byte"),
+        (s.oem.is_some(), "OEM name"),
+        (s.hidden.is_some(), "hidden sectors"),
+    ]
+    .iter()
+    .filter(|x| x.0)
+    .map(|x| x.1)
+    .collect();
+    match w.as_slice() {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
+    }
+}
+
+/// The `sh -c` script that puts the rescue system's BOOTX64.EFI on the ESP
+/// NODE (a NetBSD wedge by its GPT name, NAME=EFI system), mounted at MNT.
+fn esp_loader(node: &str, mnt: &str) -> String {
+    let (node, mnt) = (q(node), q(mnt));
+    format!(
+        "mkdir -p {mnt} && mount -t msdos {node} {mnt} && mkdir -p {mnt}/EFI/BOOT && cp /usr/mdec/bootx64.efi {mnt}/EFI/BOOT/BOOTX64.EFI; s=$?; umount {mnt}; exit $s"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parttable::build::mbr_entry;
+    use crate::sys::FakeRunner;
+    use crate::testutil::Tree;
+
+    const ROOT_LABEL: &str = "BACKOTTER-0123abcd";
+    const L64_NAME: &str = "BKO_0123456789abcdef0123456789abcdef";
+
+    fn opts() -> Options {
+        match crate::load::parse_args(&["l.json".to_string()]).unwrap() {
+            crate::load::Parsed::Run(o) => o,
+            _ => unreachable!(),
+        }
+    }
+
+    /// FreeBSD's rescue image as its build.sh lays it out, shrunk: slice 2 a
+    /// bsdlabel whose "a", 16 sectors in, is the UFS2 root; slice 3 the
+    /// config partition (with `config`).  1 MiB.
+    fn freebsd_stick(config: bool) -> Vec<u8> {
+        let mut img = vec![0u8; 2048 * 512];
+        mbr_entry(&mut img[..512], 1, 0x80, 0xa5, 64, 400);
+        let l = &mut img[65 * 512..66 * 512];
+        l[0..4].copy_from_slice(&0x8256_4557u32.to_le_bytes());
+        l[40..44].copy_from_slice(&512u32.to_le_bytes());
+        l[132..136].copy_from_slice(&0x8256_4557u32.to_le_bytes());
+        l[138..140].copy_from_slice(&8u16.to_le_bytes());
+        l[148..152].copy_from_slice(&384u32.to_le_bytes());
+        l[152..156].copy_from_slice(&16u32.to_le_bytes());
+        l[180..184].copy_from_slice(&400u32.to_le_bytes());
+        let ufs = crate::probe::ufs::sample::image(ROOT_LABEL);
+        img[80 * 512..80 * 512 + ufs.len()].copy_from_slice(&ufs);
+        if config {
+            mbr_entry(&mut img[..512], 2, 0, 0x06, 1024, 1024);
+            let fat = crate::probe::fat::sample::fat16(1024, 0x3f2a_9c71, STICK_CONFIG_LABEL);
+            img[1024 * 512..].copy_from_slice(&fat);
+        }
+        img
+    }
+
+    fn freebsd_sys(t: &Tree, mounts: &str) -> Sys {
+        let info = |n: &str| {
+            format!(
+                "{n}\n\t512         \t# sectorsize\n\t1048576     \t# mediasize in bytes (1.0M)\n"
+            )
+        };
+        let r = FakeRunner::default()
+            .with("sysctl -n kern.disks", "vtbd1 vtbd0")
+            .with("diskinfo -v vtbd0", &info("vtbd0"))
+            .with("diskinfo -v vtbd1", &info("vtbd1"))
+            .with("mount -p", mounts);
+        Sys::new(t.root(), Box::new(r), true)
+    }
+
+    #[test]
+    fn the_freebsd_stick_holds_root_and_is_the_boot_medium() {
+        // Its / is /dev/ufs/BACKOTTER-...: the bsdlabel's "a" (defect d), and
+        // its config partition says it's the stick (defect b).
+        let t = Tree::new("other-load-fbsd");
+        t.file("/dev/vtbd0", freebsd_stick(true))
+            .file("/dev/vtbd1", vec![0u8; 2048 * 512]);
+        let s = freebsd_sys(
+            &t,
+            &format!(
+                "/dev/ufs/{ROOT_LABEL}\t/\tufs\tro,noatime\t1 1\ntmpfs\t/tmp\ttmpfs\trw\t0 0\n"
+            ),
+        );
+        let sys = scan(&s, Family::FreeBsd, &opts(), &[]);
+        let stick = sys.disk("vtbd0").unwrap();
+        assert!(stick.holds_root, "{:?}", stick.in_use);
+        assert!(stick.boot_medium);
+        assert!(
+            stick.in_use.iter().any(|u| u == "vtbd0s2a is mounted at /"),
+            "{:?}",
+            stick.in_use
+        );
+        // The bsdlabel's partition isn't one of the disk's own.
+        assert!(stick.parts.iter().all(|p| p.name != "vtbd0s2a"));
+        let other = sys.disk("vtbd1").unwrap();
+        assert!(!other.holds_root && !other.boot_medium && other.blank());
+    }
+
+    #[test]
+    fn the_config_partition_alone_makes_the_stick() {
+        // As on illumos, whose / is a RAM disk: nothing mounted names the
+        // stick, and its config partition still does.
+        let t = Tree::new("other-load-cfg");
+        t.file("/dev/vtbd0", freebsd_stick(true))
+            .file("/dev/vtbd1", vec![0u8; 2048 * 512]);
+        let s = freebsd_sys(&t, "/dev/md0\t/\tufs\trw\t0 0\n");
+        let sys = scan(&s, Family::FreeBsd, &opts(), &[]);
+        let stick = sys.disk("vtbd0").unwrap();
+        assert!(stick.boot_medium && !stick.holds_root);
+        assert!(!sys.disk("vtbd1").unwrap().boot_medium);
+        // No config partition: not the stick (and / still found, by its label).
+        let t = Tree::new("other-load-nocfg");
+        t.file("/dev/vtbd0", freebsd_stick(false))
+            .file("/dev/vtbd1", vec![0u8; 2048 * 512]);
+        let s = freebsd_sys(&t, &format!("/dev/ufs/{ROOT_LABEL}\t/\tufs\tro\t1 1\n"));
+        let sys = scan(&s, Family::FreeBsd, &opts(), &[]);
+        let d = sys.disk("vtbd0").unwrap();
+        assert!(!d.boot_medium && d.holds_root);
+        // A FAT with a label that only starts so isn't the config partition.
+        let mut img = freebsd_stick(false);
+        mbr_entry(&mut img[..512], 2, 0, 0x06, 1024, 1024);
+        img[1024 * 512..].copy_from_slice(&crate::probe::fat::sample::fat16(1024, 1, "BACKOTTERX"));
+        let t = Tree::new("other-load-otherfat");
+        t.file("/dev/vtbd0", img)
+            .file("/dev/vtbd1", vec![0u8; 2048 * 512]);
+        let s = freebsd_sys(&t, "");
+        assert!(
+            !scan(&s, Family::FreeBsd, &opts(), &[])
+                .disk("vtbd0")
+                .unwrap()
+                .boot_medium
+        );
+    }
+
+    /// dumpfs -m's -s counts 512-byte units and newfs the device's own
+    /// sectors: on a 4096-byte-sector provider (freebsd15-geli-ufs's p3,
+    /// geli2.md) the source's 28819448 is 3602431 of them, which is what
+    /// newfs's "maximum file system size" says there.
+    #[test]
+    fn newfs_size_is_the_devices_own_sectors() {
+        let words = |t: &str| {
+            t.split_whitespace()
+                .map(str::to_string)
+                .collect::<Vec<String>>()
+        };
+        let size = |t: &str, sector: u64| {
+            let mut w = words(t);
+            let why = newfs_size_in_sectors(&mut w, sector);
+            (w.join(" "), why)
+        };
+        let (cmd, why) = size("newfs -O 2 -f 4096 -s 28819448 /dev/vtbd1p3.eli", 4096);
+        assert_eq!(cmd, "newfs -O 2 -f 4096 -s 3602431 /dev/vtbd1p3.eli");
+        assert_eq!(
+            why.unwrap(),
+            "dumpfs's -s 28819448 is in 512-byte units, and newfs counts this device's 4096-byte sectors: -s 3602431"
+        );
+        // 512-byte sectors (the guest's p4): the source's own number.
+        assert_eq!(
+            size("newfs -O 2 -U -s 1050616 /dev/vtbd1p4.eli", 512),
+            (
+                "newfs -O 2 -U -s 1050616 /dev/vtbd1p4.eli".to_string(),
+                None
+            )
+        );
+        // Not a whole number of sectors: down, never up.
+        let (cmd, why) = size("newfs -s 28819455 /dev/vtbd1p3.eli", 4096);
+        assert_eq!(cmd, "newfs -s 3602431 /dev/vtbd1p3.eli");
+        assert!(why.unwrap().ends_with("-s 3602431, rounded down (28819455 of them isn't a whole number of 4096-byte sectors, and newfs must not be given more than the device holds)"));
+        // Nothing to change: no -s, no number after it, not a number.
+        for t in [
+            "newfs -O 2 -U /dev/vtbd1p3.eli",
+            "newfs -O 2 -s",
+            "newfs -s all /dev/vtbd1p3.eli",
+        ] {
+            assert_eq!(size(t, 4096), (t.to_string(), None), "{t}");
+        }
+    }
+
+    /// `DragonFly`'s rescue image, shrunk: slice 2 a disklabel64 (in its second
+    /// sector) named NAME.
+    fn dragonfly_stick() -> Vec<u8> {
+        let mut img = vec![0u8; 2048 * 512];
+        mbr_entry(&mut img[..512], 1, 0x80, 0x6c, 64, 1024);
+        let l = &mut img[65 * 512..66 * 512];
+        l[0..4].copy_from_slice(&0xc446_4c59u32.to_le_bytes());
+        l[72..72 + L64_NAME.len()].copy_from_slice(L64_NAME.as_bytes());
+        img
+    }
+
+    #[test]
+    fn the_dragonfly_stick_holds_root_by_its_label() {
+        // Its / is /dev/part-by-label/NAME.a (defect c).
+        let t = Tree::new("other-load-dfly");
+        t.file("/dev/vbd0", dragonfly_stick())
+            .file("/dev/vbd1", vec![0u8; 2048 * 512]);
+        let info = |n: &str| {
+            format!(
+                "/dev/{n}        blksize=512  offset=0x000000000000 size=0x000000100000 1.00 MB\n"
+            )
+        };
+        let r = FakeRunner::default()
+            .with("sysctl -n kern.disks", "vbd0 vbd1")
+            .with("diskinfo /dev/vbd0", &info("vbd0"))
+            .with("diskinfo /dev/vbd1", &info("vbd1"))
+            .with("mount -p", &format!("/dev/part-by-label/{L64_NAME}.a\t/\tufs\tro,noatime\t0 0\ntmpfs\t/tmp\ttmpfs\trw\t0 0\n"));
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let sys = scan(&s, Family::DragonFly, &opts(), &[]);
+        let stick = sys.disk("vbd0").unwrap();
+        assert!(stick.holds_root, "{:?}", stick.in_use);
+        assert!(
+            stick.in_use.iter().any(|u| u == "vbd0s2a is mounted at /"),
+            "{:?}",
+            stick.in_use
+        );
+        assert!(!sys.disk("vbd1").unwrap().holds_root);
+    }
+
+    #[test]
+    fn the_illumos_stick_is_the_boot_medium_by_its_config_partition() {
+        // illumos' rescue image: an EFI label (GPT) whose 4th entry, slice
+        // s3, is the config partition, and / the RAM disk, so nothing
+        // mounted names the stick (defect b).
+        use crate::parttable::build::{GptSpec, write_gpt};
+        let mut img = vec![0u8; 2048 * 512];
+        const DATA: &str = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid: "11111111-2222-3333-4444-555555555555",
+                parts: vec![
+                    (
+                        "c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+                        "00000000-0000-0000-0000-000000000001",
+                        34,
+                        99,
+                        0,
+                        "esp",
+                    ),
+                    (
+                        DATA,
+                        "00000000-0000-0000-0000-000000000002",
+                        100,
+                        199,
+                        0,
+                        "two",
+                    ),
+                    (
+                        DATA,
+                        "00000000-0000-0000-0000-000000000003",
+                        200,
+                        899,
+                        0,
+                        "three",
+                    ),
+                    (
+                        DATA,
+                        "00000000-0000-0000-0000-000000000004",
+                        900,
+                        1923,
+                        0,
+                        "config",
+                    ),
+                ],
+            },
+        );
+        img[900 * 512..1924 * 512].copy_from_slice(&crate::probe::fat::sample::fat16(
+            1024,
+            0x0123_4567,
+            STICK_CONFIG_LABEL,
+        ));
+        let t = Tree::new("other-load-illumos");
+        t.file("/dev/rdsk/c1t0d0p0", img)
+            .file("/dev/rdsk/c2t0d0p0", vec![0u8; 2048 * 512]);
+        let r = FakeRunner::default()
+            .with("diskinfo -Hp", "SCSI\tc1t0d0\tQEMU\tHARDDISK\t1048576\tno\tno\nSCSI\tc2t0d0\tQEMU\tHARDDISK\t1048576\tno\tno\n");
+        t.file(
+            "/etc/mnttab",
+            "/devices/ramdisk:a\t/\tufs\trw,nologging\t0\nswap\t/tmp\ttmpfs\txattr\t0\n",
+        );
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let sys = scan(&s, Family::Illumos, &opts(), &[]);
+        let stick = sys.disk("c1t0d0").unwrap();
+        assert!(
+            stick.parts.iter().any(|p| p.name == "c1t0d0s3"),
+            "{:?}",
+            stick.parts.iter().map(|p| &p.name).collect::<Vec<_>>()
+        );
+        assert!(
+            stick
+                .signatures
+                .iter()
+                .any(|s| s.starts_with("c1t0d0s3: vfat")),
+            "{:?}",
+            stick.signatures
+        );
+        assert!(stick.boot_medium && !stick.holds_root, "{:?}", stick.in_use);
+        let other = sys.disk("c2t0d0").unwrap();
+        assert!(!other.boot_medium && !other.holds_root && other.blank());
+    }
+
+    /// What a shell makes of SCRIPT: its syntax checked (sh -n).
+    fn parses(script: &str) -> bool {
+        std::process::Command::new("sh")
+            .arg("-n")
+            .arg("-c")
+            .arg(script)
+            .status()
+            .unwrap()
+            .success()
+    }
+
+    /// `RustAudit1` H9-04: a --target with a space, quotes, $, a backtick and
+    /// a newline, planned for each BSD's and illumos' corpus dump, is quoted
+    /// in every sh -c script: no script holds it raw (quoted, its ' is
+    /// '\'') and each one parses.  A UFS without .snap (ghostbsd26) has its
+    /// .snap command so, a geli guest its passphrase prompt, and illumos its
+    /// inactive boot environments' unmounts and a pending activation (the
+    /// corpus' dumps given the sources a dump of now has).
+    #[test]
+    fn sh_scripts_quote_a_hostile_target() {
+        use crate::load::{Parsed, Stage, commands, target::Mapping};
+        let hostile = "/mnt/new d'isk\"$x`y`\nz";
+        for g in [
+            "freebsd15",
+            "freebsd15-geli",
+            "freebsd15-geli-ufs",
+            "freebsd15-mirror",
+            "ghostbsd26",
+            "netbsd11",
+            "openbsd8",
+            "omnios58",
+            "omnios60",
+            "oi2610",
+            "oi2610-bios",
+            "dragonfly6",
+            "alpinebsd",
+        ] {
+            let text = std::fs::read_to_string(format!(
+                "{}/tests/corpus/{g}/src.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap();
+            let mut v = crate::json::parse(&text).unwrap();
+            if Family::of_layout(&v) == Some(Family::Illumos) {
+                let st = v.get_mut("storage").unwrap();
+                let (_, src, _) = crate::zfs_be::dump_sources_illumos(st);
+                if let Some(b) = src.first() {
+                    st.at_mut(&["zfs", "tools", "imported_pools"])
+                        .and_then(|p| match p {
+                            Value::Arr(a) => a[0].get_mut("properties"),
+                            _ => None,
+                        })
+                        .unwrap()
+                        .put("bootfs", b.source.as_str());
+                    let list: Vec<Value> = src.iter().map(|b| b.to_json()).collect();
+                    st.put("backup_sources", list);
+                }
+            }
+            let l = Layout::from_json(v).unwrap();
+            let pairs = l
+                .disks
+                .iter()
+                .map(|d| (d.name.clone(), d.name.clone()))
+                .collect();
+            let Ok(Parsed::Run(o)) =
+                crate::load::parse_args(&["l.json".into(), "--target".into(), hostile.into()])
+            else {
+                unreachable!()
+            };
+            let b = commands::build(
+                &l,
+                &o,
+                &Mapping {
+                    pairs,
+                    ..Mapping::default()
+                },
+            );
+            let mut n = 0;
+            for s in Stage::ALL {
+                for c in b
+                    .stage(s)
+                    .iter()
+                    .filter(|c| c.argv.len() > 2 && c.argv[0] == "sh" && c.argv[1] == "-c")
+                {
+                    let script = &c.argv[2];
+                    assert!(!script.contains(hostile), "{g} {}: {script}", s.name());
+                    assert!(parses(script), "{g} {}: {script}", s.name());
+                    n += usize::from(script.contains("new d"));
+                }
+            }
+            assert!(n > 0, "{g}: no sh -c script names the target");
+        }
+        // NetBSD's ESP by its GPT name.
+        let e = esp_loader("NAME=EFI sys'part", "/var/run/bko-holt/esp");
+        assert!(
+            e.contains("mount -t msdos 'NAME=EFI sys'\\''part' /var/run/bko-holt/esp &&"),
+            "{e}"
+        );
+        assert!(parses(&e));
+        assert_eq!(
+            esp_loader("NAME=EFI", "/m"),
+            "mkdir -p /m && mount -t msdos NAME=EFI /m && mkdir -p /m/EFI/BOOT && cp /usr/mdec/bootx64.efi /m/EFI/BOOT/BOOTX64.EFI; s=$?; umount /m; exit $s"
+        );
+    }
+
+    /// alpinebsd's corpus dump: NetBSD on a GPT (ld0: EFI, swap, `AlpineBSD`).
+    fn alpinebsd() -> Layout {
+        let text = std::fs::read_to_string(format!(
+            "{}/tests/corpus/alpinebsd/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap();
+        Layout::from_json(crate::json::parse(&text).unwrap()).unwrap()
+    }
+
+    /// `RustAudit1` H9-03: a NetBSD GPT entry with no name is its wedge's
+    /// GUID-named node (`dkwedge_gpt.c`), in lower case, never /dev/wd1mbrN;
+    /// a named one is NAME=its name, and an MBR's partition stays as it was.
+    #[test]
+    fn an_unnamed_gpt_entry_is_its_guid() {
+        let mut l = alpinebsd();
+        let d = &mut l.disks[0];
+        assert_eq!(part_node(Family::NetBsd, d, "wd1", 3), "NAME=AlpineBSD");
+        d.parts[2].label = None;
+        d.parts[2].uuid = Some("BC000000-0000-4000-8000-000000000004".into());
+        assert_eq!(
+            part_node(Family::NetBsd, d, "wd1", 3),
+            "NAME=bc000000-0000-4000-8000-000000000004"
+        );
+        // Format and mount go there too.
+        use crate::load::{Stage, commands, target::Mapping};
+        let b = commands::build(
+            &l,
+            &opts(),
+            &Mapping {
+                pairs: vec![("ld0".into(), "wd1".into())],
+                ..Mapping::default()
+            },
+        );
+        let words: Vec<String> = [Stage::Format, Stage::Mount]
+            .iter()
+            .flat_map(|s| b.stage(*s).iter().map(|c| c.argv.join(" ")))
+            .collect();
+        assert!(
+            words.iter().any(|w| w.starts_with("newfs ")
+                && w.ends_with(" NAME=bc000000-0000-4000-8000-000000000004")),
+            "{words:?}"
+        );
+        assert!(words.iter().all(|w| !w.contains("mbr")), "{words:?}");
+        // Neither a name nor a GUID: as before.
+        l.disks[0].parts[2].uuid = None;
+        assert_eq!(
+            part_node(Family::NetBsd, &l.disks[0], "wd1", 3),
+            "/dev/wd1mbr3"
+        );
+    }
+
+    /// `RustAudit1` H9-02: a disk that isn't a target with a wedge of the name
+    /// a target partition is to have (the source's own wd0, attached) is a
+    /// problem; the target's own wedges, another name, or a layout that
+    /// isn't NetBSD's are none.
+    #[test]
+    fn a_wedge_name_on_another_disk_is_refused() {
+        let l = alpinebsd();
+        let pairs = vec![("ld0".to_string(), "wd1".to_string())];
+        let wedges = "/dev/rwd0: 3 wedges:\ndk0: EFI, 262144 blocks at 2048, type: msdos\ndk1: swap, 1048576 blocks at 264192, type: swap\ndk2: AlpineBSD, 31457280 blocks at 1312768, type: ffs\n";
+        let sys = |w0: &str, w1: &str| {
+            let r = FakeRunner::default()
+                .with("sysctl -n hw.disknames", "wd0 wd1 dk0 dk1 dk2 cd0")
+                .with("dkctl wd0 listwedges", w0)
+                .with("dkctl wd1 listwedges", w1);
+            Sys::new("/nonexistent", Box::new(r), true)
+        };
+        let p = wedge_clashes(&l, &pairs, &sys(wedges, ""));
+        assert_eq!(p.len(), 3, "{p:?}");
+        assert!(p[2].starts_with("ld0 -> /dev/wd1: dk2's wedge is to be named AlpineBSD, and wd0, which isn't a target, has a wedge of that name (dk2): "), "{p:?}");
+        assert!(
+            p.iter()
+                .all(|x| x.code == crate::load::codes::ProblemCode::WedgeClash
+                    && x.str_field("disk") == Some("ld0")
+                    && x.str_field("target") == Some("wd1")),
+            "{p:?}"
+        );
+        // On the target itself: an earlier run's, or what --erase deletes.
+        assert!(wedge_clashes(&l, &pairs, &sys("", wedges)).is_empty());
+        assert!(
+            wedge_clashes(
+                &l,
+                &pairs,
+                &sys("dk0: other, 2048 blocks at 2048, type: ffs\n", "")
+            )
+            .is_empty()
+        );
+        // Not NetBSD's layout.
+        let mut fb = l.clone();
+        fb.v = crate::json::parse(r#"{"os": {"family": "freebsd"}}"#).unwrap();
+        assert!(wedge_clashes(&fb, &pairs, &sys(wedges, "")).is_empty());
+    }
+
+    /// `RustAudit1` HD3-02: GPT names needn't be unique.  On one disk the
+    /// kernel names the first entry by its name and a later one of the same
+    /// name by its GUID (dk.c refuses, EEXIST; `dkwedge_gpt.c` retries), so
+    /// that later one's node is its GUID-named wedge, and format and mount go
+    /// there, not to the first entry's.  Across two targets which wedge gets
+    /// the name depends on the order the disks' wedges are made: refused, one
+    /// problem per clash; so is a later entry with no GUID to fall back on.
+    #[test]
+    fn duplicate_gpt_names_are_told_apart_or_refused() {
+        use crate::load::{Stage, commands, target::Mapping};
+        let sys = || {
+            let r = FakeRunner::default()
+                .with("sysctl -n hw.disknames", "wd0 wd1 wd2 cd0")
+                .with("dkctl wd0 listwedges", "");
+            Sys::new("/nonexistent", Box::new(r), true)
+        };
+        // One disk: the ESP's name on the FFS root too.
+        let mut l = alpinebsd();
+        l.disks[0].parts[2].label = l.disks[0].parts[0].label.clone();
+        let d = &l.disks[0];
+        assert_eq!(part_node(Family::NetBsd, d, "wd1", 1), "NAME=EFI");
+        assert_eq!(
+            part_node(Family::NetBsd, d, "wd1", 3),
+            "NAME=bc000000-0000-4000-8000-000000000004"
+        );
+        let pairs = vec![("ld0".to_string(), "wd1".to_string())];
+        assert!(wedge_clashes(&l, &pairs, &sys()).is_empty());
+        let b = commands::build(
+            &l,
+            &opts(),
+            &Mapping {
+                pairs: pairs.clone(),
+                ..Mapping::default()
+            },
+        );
+        let words: Vec<String> = [Stage::Format, Stage::Mount]
+            .iter()
+            .flat_map(|s| b.stage(*s).iter().map(|c| c.argv.join(" ")))
+            .collect();
+        assert!(
+            words.iter().any(|w| w.starts_with("newfs ")
+                && w.ends_with(" NAME=bc000000-0000-4000-8000-000000000004")),
+            "{words:?}"
+        );
+        assert!(
+            words
+                .iter()
+                .all(|w| !(w.starts_with("newfs ") && w.ends_with(" NAME=EFI"))),
+            "{words:?}"
+        );
+        // And the root is mounted from that wedge, not from the ESP's.
+        assert!(
+            words.iter().any(|w| w.starts_with("mount -t ffs ")
+                && w.contains(" NAME=bc000000-0000-4000-8000-000000000004 /mnt/bko-target")),
+            "{words:?}"
+        );
+        assert!(
+            words
+                .iter()
+                .all(|w| !(w.starts_with("mount -t ffs ") && w.contains(" NAME=EFI "))),
+            "{words:?}"
+        );
+        // A later entry of that name with no GUID: no wedge at all.
+        l.disks[0].parts[2].uuid = None;
+        let p = wedge_clashes(&l, &pairs, &sys());
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p[0].starts_with(
+                "ld0 -> /dev/wd1: dk2's GPT name is EFI, as dk0's is, and it has no GUID"
+            ),
+            "{p:?}"
+        );
+        // Two targets sharing a name: one problem, for the second.
+        let mut l = alpinebsd();
+        let mut d1 = l.disks[0].clone();
+        d1.name = "ld1".into();
+        for (p, (name, label)) in
+            d1.parts
+                .iter_mut()
+                .zip([("dk3", "EFI1"), ("dk4", "swap1"), ("dk5", "AlpineBSD")])
+        {
+            p.name = name.into();
+            p.label = Some(label.into());
+            p.uuid = p.uuid.as_ref().map(|u| u.replacen("bc", "bd", 1));
+        }
+        l.disks.push(d1);
+        let pairs = vec![
+            ("ld0".to_string(), "wd1".to_string()),
+            ("ld1".to_string(), "wd2".to_string()),
+        ];
+        let p = wedge_clashes(&l, &pairs, &sys());
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p[0].starts_with(
+                "ld1 -> /dev/wd2: dk5's wedge is to be named AlpineBSD, as dk2's on /dev/wd1 is"
+            ),
+            "{p:?}"
+        );
+        assert!(
+            p[0].code == crate::load::codes::ProblemCode::WedgeClash
+                && p[0].str_field("disk") == Some("ld1")
+                && p[0].str_field("target") == Some("wd2"),
+            "{p:?}"
+        );
+        // Distinct names on the two: none.
+        l.disks[1].parts[2].label = Some("AlpineBSD1".into());
+        assert!(wedge_clashes(&l, &pairs, &sys()).is_empty());
+    }
+
+    /// OG4 C-NAMES (and `RustAudit1` H6-04's note): NetBSD's GPT partitions
+    /// are named by their wedge names, NAME=W, which `part_node` gives as
+    /// they are.  With hostile GPT names (a double quote, ", ", a space,
+    /// '$', a backtick, a newline, a single quote, non-ASCII), every sh -c
+    /// script of the plan parses and none holds a name raw; a command run
+    /// as argv gets NAME=W as one word, the name as it is.  And a wedge of
+    /// that name on a disk that isn't a target (dkctl's "dkN: NAME, N
+    /// blocks at N, type: T", the name with its ", ") is still refused.
+    #[test]
+    fn hostile_wedge_names_are_quoted() {
+        use crate::load::{Stage, commands, target::Mapping};
+        let hostile = ["EFI \"sys\", 1", "sw$x `y`\nz", "root d'isk ☃, $HOME"];
+        let mut l = alpinebsd();
+        for (p, n) in l.disks[0].parts.iter_mut().zip(hostile) {
+            p.label = Some(n.to_string());
+        }
+        let d = &l.disks[0];
+        for (i, n) in hostile.iter().enumerate() {
+            assert_eq!(
+                part_node(Family::NetBsd, d, "wd1", i as u32 + 1),
+                format!("NAME={n}")
+            );
+        }
+        let pairs = vec![("ld0".to_string(), "wd1".to_string())];
+        let b = commands::build(
+            &l,
+            &opts(),
+            &Mapping {
+                pairs: pairs.clone(),
+                ..Mapping::default()
+            },
+        );
+        let (mut scripts, mut argv_names) = (0, Vec::new());
+        for s in Stage::ALL {
+            for c in b.stage(s) {
+                if c.argv.len() > 2 && c.argv[0] == "sh" && c.argv[1] == "-c" {
+                    let script = &c.argv[2];
+                    // Raw only inside its own quoting, and never with its '.
+                    for n in hostile {
+                        assert!(
+                            !script.contains(n) || script.contains(&q(&format!("NAME={n}"))),
+                            "{}: {script}",
+                            s.name()
+                        );
+                    }
+                    assert!(!script.contains(hostile[2]), "{}: {script}", s.name());
+                    assert!(parses(script), "{}: {script}", s.name());
+                    scripts += usize::from(script.contains("NAME="));
+                } else {
+                    argv_names.extend(
+                        c.argv
+                            .iter()
+                            .filter_map(|a| a.strip_prefix("NAME="))
+                            .map(str::to_string),
+                    );
+                }
+            }
+        }
+        assert!(scripts > 0, "no sh -c script names a wedge");
+        assert!(!argv_names.is_empty(), "no argv names a wedge");
+        assert!(
+            argv_names.iter().all(|a| hostile.contains(&a.as_str())),
+            "{argv_names:?}"
+        );
+        // Another disk's wedge of the root's name: refused, by its name.
+        let w0 = format!(
+            "/dev/rwd0: 1 wedge:\ndk2: {}, 31457280 blocks at 1312768, type: ffs\n",
+            hostile[2]
+        );
+        let r = FakeRunner::default()
+            .with("sysctl -n hw.disknames", "wd0 wd1 dk2")
+            .with("dkctl wd0 listwedges", &w0)
+            .with("dkctl wd1 listwedges", "");
+        let p = wedge_clashes(&l, &pairs, &Sys::new("/nonexistent", Box::new(r), true));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(
+            p[0].text.contains(&format!(
+                "dk2's wedge is to be named {}, and wd0, which isn't a target, has a wedge of that name (dk2)",
+                hostile[2]
+            )),
+            "{p:?}"
+        );
+    }
+
+    #[test]
+    fn label64_names() {
+        use crate::bytes::MemSource;
+        let img = dragonfly_stick();
+        assert_eq!(
+            label64_name(&MemSource(img[64 * 512..1088 * 512].to_vec())).as_deref(),
+            Some(L64_NAME)
+        );
+        assert_eq!(label64_name(&MemSource(vec![0u8; 8192])), None);
+    }
+
+    /// The source's FAT media byte (dump's hex text, "0xf0" on FreeBSD's
+    /// ESPs) is kept, as Linux's mkfs.fat -M keeps it (`RustAudit1` H7-09);
+    /// a dump without one adds nothing.
+    #[test]
+    fn newfs_msdos_keeps_the_sources_media_byte() {
+        let c = crate::json::parse(r#"{"type": "vfat", "fat_bits": 32, "uuid": "BC00-0001", "cluster_size": 512, "bytes_per_sector": 512, "media": "0xf0"}"#).unwrap();
+        assert_eq!(
+            newfs_msdos("/dev/vtbd0p1", &c).join(" "),
+            "newfs_msdos -F 32 -I 0xBC000001 -c 1 -m 0xf0 /dev/vtbd0p1"
+        );
+        let c = crate::json::parse(r#"{"type": "vfat", "fat_bits": 16, "media": 248}"#).unwrap();
+        assert_eq!(
+            newfs_msdos("/dev/dk0", &c).join(" "),
+            "newfs_msdos -F 16 -m 0xf8 /dev/dk0"
+        );
+        let c =
+            crate::json::parse(r#"{"type": "vfat", "fat_bits": 32, "uuid": "BC00-0001"}"#).unwrap();
+        assert_eq!(
+            newfs_msdos("/dev/vtbd0p1", &c).join(" "),
+            "newfs_msdos -F 32 -I 0xBC000001 /dev/vtbd0p1"
+        );
+    }
+
+    /// `OmniOS`' and `OpenIndiana`'s ESP (the corpus dumps' content): mkfs -F
+    /// pcfs makes it as the source's, nothing to set after and nothing lost;
+    /// FreeBSD's (`newfs_msdos`'s: volume ID, media 0xF0, OEM name BSD4.4, no
+    /// label, 40 hidden sectors) gets those four set by fat-set, the label
+    /// said.
+    #[test]
+    fn mkfs_pcfs_makes_illumos_own_esp_and_sets_the_rest() {
+        let omnios = crate::json::parse(r#"{"type": "vfat", "uuid": "0000-0000", "label": "NONAME", "version": "FAT32", "fat_bits": 32, "bytes_per_sector": 512, "sectors_per_cluster": 1, "cluster_size": 512, "reserved_sectors": 32, "fats": 2, "fat_sectors": 4064, "total_sectors": 524288, "size_bytes": 268435456, "hidden_sectors": 0, "media": "0xf8", "oem_name": "MSWIN4.1", "backup_boot_sector": 6, "boot_sector_label": "NONAME"}"#).unwrap();
+        let part = crate::json::parse(r#"{"sectors": 524288, "size_bytes": 268435456}"#).unwrap();
+        let f = mkfs_pcfs("/dev/dsk/c3t0d0s0", &omnios, &part).unwrap();
+        assert_eq!(
+            f.mkfs.argv.join(" "),
+            "mkfs -F pcfs -o nofdisk,size=524288,fat=32,spc=1,reserve=32,b=NONAME /dev/rdsk/c3t0d0s0"
+        );
+        assert_eq!(
+            f.mkfs.stdin.as_deref(),
+            Some(""),
+            "not a terminal: mkfs_pcfs asks nothing"
+        );
+        assert_eq!(
+            (fat_set_args(&f.set), f.lost.len()),
+            (None, 0),
+            "{:?}",
+            f.lost
+        );
+        let freebsd = crate::json::parse(r#"{"type": "vfat", "fat_bits": 32, "uuid": "BC00-0001", "label": null, "bytes_per_sector": 512, "sectors_per_cluster": 1, "reserved_sectors": 32, "fats": 2, "total_sectors": 532480, "hidden_sectors": 40, "media": "0xf0", "oem_name": "BSD4.4"}"#).unwrap();
+        let f = mkfs_pcfs(
+            "/dev/dsk/c3t0d0s0",
+            &freebsd,
+            &crate::json::parse(r#"{"sectors": 532480}"#).unwrap(),
+        )
+        .unwrap();
+        // Its hidden sectors by fat-set, not hidden=, which moves the FAT.
+        assert_eq!(
+            f.mkfs.argv[4],
+            "nofdisk,size=532480,fat=32,spc=1,reserve=32"
+        );
+        assert_eq!(
+            fat_set_args(&f.set).unwrap().join(" "),
+            "--id BC00-0001 --media 0xf0 --oem BSD4.4 --hidden 40"
+        );
+        assert_eq!(
+            (f.node.as_str(), fat_set_words(&f.set).as_str()),
+            (
+                "/dev/rdsk/c3t0d0s0",
+                "volume ID, media byte, OEM name and hidden sectors"
+            )
+        );
+        assert_eq!(
+            f.lost,
+            ["label (the source's FAT has none; it writes NONAME)"]
+        );
+        // What it can't be told: a comma or lower case in the label, 1 FAT.
+        let odd = crate::json::parse(r#"{"type": "vfat", "fat_bits": 16, "label": "a,b", "fats": 1, "root_entries": 256, "total_sectors": 9000, "bytes_per_sector": 512}"#).unwrap();
+        let f = mkfs_pcfs(
+            "/dev/dsk/c1t0d0s1",
+            &odd,
+            &crate::json::parse(r#"{"sectors": 8192}"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(f.mkfs.argv[4], "nofdisk,size=8192,fat=16");
+        assert_eq!(f.lost.len(), 3, "{:?}", f.lost);
+        // A lower-case label: its letters, upper-cased as mkfs_pcfs would.
+        let lower = crate::json::parse(r#"{"type": "vfat", "fat_bits": 16, "label": "esp", "total_sectors": 8192, "bytes_per_sector": 512}"#).unwrap();
+        let f = mkfs_pcfs("/dev/dsk/c1t0d0s1", &lower, &Value::Null).unwrap();
+        assert_eq!(
+            (f.mkfs.argv[4].as_str(), f.lost.as_slice()),
+            (
+                "nofdisk,size=8192,fat=16,b=ESP",
+                &["label's case (\"esp\": it writes \"ESP\")".to_string()][..]
+            )
+        );
+        let big = crate::json::parse(
+            r#"{"type": "vfat", "fat_bits": 32, "bytes_per_sector": 4096, "total_sectors": 9000}"#,
+        )
+        .unwrap();
+        assert!(
+            mkfs_pcfs("/dev/dsk/c1t0d0s1", &big, &Value::Null)
+                .unwrap_err()
+                .contains("4096-byte sectors")
+        );
+    }
+
+    /// Haiku's fat add-on picks the cluster size by the partition's size,
+    /// as mkdos.cpp does, and refuses a FAT32 under 32.5 MB.
+    #[test]
+    fn haiku_fat_cluster_sizes() {
+        const M: u64 = 1 << 20;
+        assert_eq!(haiku_fat_spc(32, 260 * M), 1);
+        assert_eq!(haiku_fat_spc(32, 532_480 * 512 + 512), 8);
+        assert_eq!(haiku_fat_spc(32, 9 << 30), 16);
+        assert_eq!(haiku_fat_spc(32, 64 << 30), 64);
+        assert_eq!(haiku_fat_spc(32, 32 * M), 0);
+        assert_eq!(haiku_fat_spc(16, 100 * M), 4);
+        assert_eq!(haiku_fat_spc(16, 3 << 30), 0);
+        assert_eq!(haiku_fat_spc(12, 1_000_000), 1);
+        assert_eq!(haiku_fat_spc(12, 700_000), 2);
+        assert_eq!(haiku_fat_spc(12, 20 * M), 0);
+    }
+
+    /// Haiku's mkfs -t fat upper-cases a volume name: a lower-case label
+    /// keeps its letters (the note says its case), one with a leading space
+    /// or none at all is NO NAME.
+    #[test]
+    fn haiku_fat_label_is_upper_cased() {
+        let part = crate::json::parse(r#"{"sectors": 524288, "size_bytes": 268435456}"#).unwrap();
+        let fat = |label: &str| {
+            crate::json::parse(&format!(r#"{{"type": "vfat", "fat_bits": 32, "uuid": "1A2B-3C4D", "label": {label}, "bytes_per_sector": 512, "sectors_per_cluster": 1, "reserved_sectors": 32, "fats": 2, "total_sectors": 524288}}"#)).unwrap()
+        };
+        for (label, word, lost) in [
+            (r#""EFI""#, "EFI", 0),
+            (r#""efi""#, "EFI", 1),
+            (r#"" efi""#, "NO NAME", 1),
+            ("null", "NO NAME", 1),
+        ] {
+            let f = mkfs_haiku_fat("/dev/disk/scsi/0/0/0/1", &fat(label), &part).unwrap();
+            assert_eq!(
+                (f.mkfs.argv.last().map(String::as_str), f.lost.len()),
+                (Some(word), lost),
+                "{label}: {:?}",
+                f.lost
+            );
+        }
+    }
+
+    /// A Haiku volume name or FAT label starting with `-` is the source's,
+    /// kept; `--` before DEV stops mkfs's `getopt_long` reading it as an
+    /// option (ext-audit 005).
+    #[test]
+    fn haiku_mkfs_names_after_double_dash() {
+        use crate::load::layout::Layout;
+        use crate::load::target::Mapping;
+        let part = crate::json::parse(r#"{"sectors": 524288, "size_bytes": 268435456}"#).unwrap();
+        let c = crate::json::parse(r#"{"type": "vfat", "fat_bits": 32, "uuid": "1A2B-3C4D", "label": "-X", "bytes_per_sector": 512, "sectors_per_cluster": 1, "reserved_sectors": 32, "fats": 2, "total_sectors": 524288}"#).unwrap();
+        let f = mkfs_haiku_fat("/dev/disk/scsi/0/0/0/1", &c, &part).unwrap();
+        assert_eq!(
+            f.mkfs.argv,
+            [
+                "mkfs",
+                "-t",
+                "fat",
+                "-q",
+                "-o",
+                "fat 32",
+                "--",
+                "/dev/disk/scsi/0/0/0/1",
+                "-X"
+            ]
+        );
+        let src = include_str!("../../tests/corpus/haiku6/src.json")
+            .replace(r#""label": "Haiku","#, r#""label": "-q","#);
+        assert!(src.contains(r#""label": "-q","#));
+        let l = Layout::from_json(crate::json::parse(&src).unwrap()).unwrap();
+        let b = crate::load::commands::build(
+            &l,
+            &opts(),
+            &Mapping {
+                pairs: vec![("scsi_2_0_0".into(), "scsi_3_0_0".into())],
+                ..Mapping::default()
+            },
+        );
+        let mkfs: Vec<&Vec<String>> = b
+            .stages
+            .iter()
+            .flat_map(|(_, c)| c.iter().map(|c| &c.argv))
+            .filter(|a| a.first().map(String::as_str) == Some("mkfs"))
+            .collect();
+        assert_eq!(
+            mkfs,
+            [&[
+                "mkfs",
+                "-t",
+                "bfs",
+                "-q",
+                "-o",
+                "block_size 2048",
+                "--",
+                "/dev/disk/scsi/3/0/0/0",
+                "-q"
+            ]
+            .map(String::from)
+            .to_vec()],
+            "{:?}",
+            b.problems
+        );
+    }
+
+    /// haiku6's dump with a 256 MiB ESP after its BFS volume, unimaged
+    /// (as the dump leaves a mounted one): the format stage makes it with Haiku's
+    /// mkfs -t fat, then fat-set gives it the source's volume ID, media
+    /// byte and hidden sectors; no `newfs_msdos`, which Haiku has none of.
+    #[test]
+    fn haiku_formats_fat_with_its_own_mkfs() {
+        use crate::load::layout::Layout;
+        use crate::load::target::Mapping;
+        let mut v = crate::json::parse(include_str!("../../tests/corpus/haiku6/src.json")).unwrap();
+        let parts = v
+            .at_mut(&["storage", "disks", "0", "partitions"])
+            .and_then(Value::as_array_mut)
+            .unwrap();
+        let esp_start = 2048 + 33_552_384 - 524_288;
+        parts[0].put("sectors", 33_552_384u64 - 524_288);
+        parts.push(crate::json::parse(&format!(
+            r#"{{"name": "scsi_2_0_0_1", "number": 2, "start_lba": {esp_start}, "sectors": 524288, "size_bytes": 268435456, "type": "0xef", "bootable": false, "logical": false, "extended": false, "uuid": "00000000-02", "mounted_at": [],
+                "content": {{"type": "vfat", "usage": "filesystem", "uuid": "1A2B-3C4D", "label": "EFI", "fat_bits": 32, "bytes_per_sector": 512, "sectors_per_cluster": 1, "cluster_size": 512, "reserved_sectors": 32, "fats": 2, "total_sectors": 524288, "hidden_sectors": {esp_start}, "media": "0xf8", "oem_name": "mkfs.fat"}}}}"#
+        )).unwrap());
+        let l = Layout::from_json(v).unwrap();
+        let b = crate::load::commands::build(
+            &l,
+            &opts(),
+            &Mapping {
+                pairs: vec![("scsi_2_0_0".into(), "scsi_3_0_0".into())],
+                ..Mapping::default()
+            },
+        );
+        let format: Vec<String> = b
+            .stages
+            .iter()
+            .filter(|(s, _)| *s == crate::load::Stage::Format)
+            .flat_map(|(_, c)| c.iter().map(|c| c.argv.join(" ")))
+            .collect();
+        let exe = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            format.contains(&"mkfs -t fat -q -o fat 32 -- /dev/disk/scsi/3/0/0/1 EFI".to_string()),
+            "{format:?}"
+        );
+        assert!(format.contains(&format!("{exe} fat-set /dev/disk/scsi/3/0/0/1 --id 1A2B-3C4D --media 0xf8 --oem mkfs.fat --hidden {esp_start}")), "{format:?}");
+        assert!(
+            !format.iter().any(|c| c.contains("newfs_msdos")),
+            "{format:?}"
+        );
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert!(b.notes.iter().any(|n| n == "scsi_2_0_0_1: the new FAT holds nothing of the backup (a Haiku restore puts back the boot volume only)"), "{:?}", b.notes);
+    }
+
+    #[test]
+    fn newfs_rejects_arbitrary_or_empty_commands() {
+        for ok in [
+            "newfs -O 2 -U -a 32 -b 32768 -d 32768 -e 4096 -f 4096 -g 16384 -h 64 -i 8192 -j -k 6400 -m 8 -o time -s 29359024 -t DEVICE",
+            "newfs -O 2ea -b 16384 -f 2048 -n 1654272 -m 5 -o time DEVICE",
+            "newfs -O 2 -U -n -L rootfs DEVICE",
+        ] {
+            let raw: Vec<&str> = ok.split_whitespace().collect();
+            assert!(valid_newfs_words(&raw), "{ok}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "sh -c id DEVICE",
+            "/sbin/newfs -O 2 DEVICE",
+            "newfs",
+            "newfs -O 2",
+            "newfs -N DEVICE",
+            "newfs /dev/sda1 DEVICE",
+            "newfs DEVICE DEVICE",
+            "newfs -s DEVICE",
+            "newfs -o fast DEVICE",
+        ] {
+            let raw: Vec<&str> = bad.split_whitespace().collect();
+            assert!(!valid_newfs_words(&raw), "{bad}");
+        }
+    }
+
+    /// The source's zpool.cache names pools by their source names; a pool
+    /// renamed here (tank as tank_bko) is still one it named.
+    #[test]
+    fn cache_pools_maps_renamed_pools_back() {
+        let v = |x: &[&str]| x.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let cache = crate::json::parse(r#"{"zroot":{},"tank":{}}"#).unwrap();
+        let renamed = vec![("tank".to_string(), "tank_bko".to_string())];
+        assert_eq!(
+            cache_pools(&v(&["zroot", "tank_bko"]), &renamed, Some(&cache)),
+            v(&["zroot", "tank_bko"])
+        );
+        // A pool the cache didn't name stays out of it, renamed or not.
+        let only = crate::json::parse(r#"{"zroot":{}}"#).unwrap();
+        assert_eq!(
+            cache_pools(&v(&["zroot", "tank_bko"]), &renamed, Some(&only)),
+            v(&["zroot"])
+        );
+        let zr = vec![("zroot".to_string(), "zroot_bko".to_string())];
+        assert_eq!(
+            cache_pools(&v(&["zroot_bko", "tank"]), &zr, Some(&only)),
+            v(&["zroot_bko"])
+        );
+        // A cache naming none of them: all of them.
+        let none = crate::json::parse(r#"{"other":{}}"#).unwrap();
+        assert_eq!(
+            cache_pools(&v(&["zroot", "tank_bko"]), &renamed, Some(&none)),
+            v(&["zroot", "tank_bko"])
+        );
+    }
+
+    /// load's plan of `l` onto PAIRS, its boot stage's ESP scripts run by sh
+    /// against fake ESPs: each of ESPS is (its node, its EFI/BOOT/BOOTX64.EFI,
+    /// or None for a file system with nothing on it).  mount and umount are
+    /// shell functions that copy an ESP's files in and out; the rescue
+    /// system's loader is "NetBSD's loader".  Each ESP's loader after.
+    fn boot_the_esps(
+        l: &Layout,
+        pairs: &[(&str, &str)],
+        esps: &[(&str, Option<&str>)],
+    ) -> (Vec<Option<String>>, Vec<String>) {
+        use crate::load::{Stage, commands, target::Mapping};
+        let pairs = pairs
+            .iter()
+            .map(|(s, t)| ((*s).to_string(), (*t).to_string()))
+            .collect();
+        let b = commands::build(
+            l,
+            &opts(),
+            &Mapping {
+                pairs,
+                ..Mapping::default()
+            },
+        );
+        assert_eq!(b.problems, Vec::<String>::new());
+        let t = Tree::new("boot-esps");
+        t.file("/mdec/bootx64.efi", "NetBSD's loader");
+        let dir = |node: &str| {
+            let word: String = node
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect();
+            format!("/esps/{word}")
+        };
+        for (node, loader) in esps {
+            t.dir(&dir(node));
+            if let Some(l) = loader {
+                t.file(&format!("{}/EFI/BOOT/BOOTX64.EFI", dir(node)), l);
+            }
+        }
+        let fakes = format!(
+            "mount() {{ n=; d=; for a; do n=$d; d=$a; done; e={esps}/$(printf %s \"$n\" | tr -c 'A-Za-z0-9' _); [ -d \"$e\" ] && cp -a \"$e/.\" \"$d/\" && M=$e; }}\nmount_msdos() {{ mount \"$@\"; }}\numount() {{ rm -rf \"$M\" && mkdir \"$M\" && cp -a \"$1/.\" \"$M/\" && rm -rf \"$1\" && mkdir \"$1\"; }}\n",
+            esps = t.p("/esps").display()
+        );
+        let mut ran = Vec::new();
+        for c in b
+            .stage(Stage::Boot)
+            .iter()
+            .filter(|c| c.argv.len() > 2 && c.argv[0] == "sh" && c.argv[2].contains("msdos"))
+        {
+            let script = c.argv[2]
+                .replace(RUN_DIR, &t.p("/run").display().to_string())
+                .replace("/usr/mdec", &t.p("/mdec").display().to_string());
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(format!("{fakes}{script}"))
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{script}: {out:?}");
+            ran.push(c.argv[2].clone());
+        }
+        let after = esps
+            .iter()
+            .map(|(node, _)| {
+                std::fs::read_to_string(t.p(&format!("{}/EFI/BOOT/BOOTX64.EFI", dir(node)))).ok()
+            })
+            .collect();
+        (after, ran)
+    }
+
+    /// Audit r2bsd-2: on NetBSD UEFI, an ESP load writes as the source's
+    /// bytes keeps the loader it had on the removable path (a shared ESP's
+    /// rEFInd, GRUB or Windows fallback; another disk's).  Only an ESP made
+    /// empty needs NetBSD's.
+    #[test]
+    #[ignore = "r2bsd-2: an imaged ESP's fallback loader is overwritten"]
+    fn audit_r2bsd_2_an_imaged_esps_fallback_loader_is_not_overwritten() {
+        // The control: an ESP the dump didn't image is made empty, and gets
+        // NetBSD's loader.
+        let mut empty = alpinebsd();
+        empty
+            .v
+            .at_mut(&["storage", "disks", "0", "partitions", "0"])
+            .and_then(|p| match p {
+                Value::Obj(o) => {
+                    o.retain(|(k, _)| k != "esp_image");
+                    Some(())
+                }
+                _ => None,
+            })
+            .unwrap();
+        let (after, _) = boot_the_esps(&empty, &[("ld0", "ld0")], &[("NAME=EFI", None)]);
+        assert_eq!(after, [Some("NetBSD's loader".to_string())]);
+
+        // alpinebsd with a second disk, another system's: its own ESP alone.
+        let l = alpinebsd();
+        let mut v = l.v.clone();
+        let mut second = v.at(&["storage", "disks", "0"]).unwrap().clone();
+        second.put("name", "ld1");
+        second.put("path", "/dev/rld1d");
+        let mut esp = second.at(&["partitions", "0"]).unwrap().clone();
+        assert!(esp.get("esp_image").is_some(), "the corpus changed");
+        for (k, x) in [
+            ("name", "dk3"),
+            ("partlabel", "EFI system partition"),
+            ("wedge_name", "EFI system partition"),
+            ("uuid", "bc000000-0000-4000-8000-000000000012"),
+        ] {
+            esp.put(k, x);
+        }
+        second.put("partitions", vec![esp]);
+        second
+            .at_mut(&["partition_table"])
+            .unwrap()
+            .put("disk_guid", "bc000000-0000-4000-8000-000000000011");
+        match v.at_mut(&["storage", "disks"]).unwrap() {
+            Value::Arr(a) => a.push(second),
+            _ => panic!("no disks"),
+        }
+        let two = Layout::from_json(v).unwrap();
+        let (after, ran) = boot_the_esps(
+            &two,
+            &[("ld0", "ld0"), ("ld1", "ld1")],
+            &[
+                ("NAME=EFI", Some("rEFInd")),
+                ("NAME=EFI system partition", Some("Windows Boot Manager")),
+            ],
+        );
+        assert_eq!(
+            after,
+            [
+                Some("rEFInd".to_string()),
+                Some("Windows Boot Manager".to_string())
+            ],
+            "EFI/BOOT/BOOTX64.EFI of the two ESPs written as the source's, after the boot stage ran {ran:#?}"
+        );
+    }
+
+    /// Audit r2bsd-4: a NetBSD or OpenBSD MBR disk with a FAT partition
+    /// beside the BSD slice (dual boot, shared data, /boot): load refuses it
+    /// before writing, or makes the FAT on a node that exists, not on
+    /// /dev/ld4mbr1 or /dev/sd11.
+    #[test]
+    #[ignore = "r2bsd-4: a FAT beside a BSD slice is made on a missing node"]
+    fn audit_r2bsd_4_a_fat_beside_the_bsd_slice_is_not_made_on_a_missing_node() {
+        use crate::other::labelled::tests as fix;
+        let root = crate::probe::ufs::sample::image("");
+        let mut wrong = Vec::new();
+        let mut check =
+            |what: &str, b: &crate::load::commands::Built, lines: &[String], node: [&str; 2]| {
+                let bad: Vec<&String> = lines
+                    .iter()
+                    .filter(|l| node.iter().any(|n| l.contains(n)))
+                    .collect();
+                if b.problems.is_empty() && !bad.is_empty() {
+                    wrong.push(format!("{what}: no problem, and {bad:#?}"));
+                }
+            };
+        for e in [true, false] {
+            let (t, r) = fix::netbsd_mbr(
+                "netbsd-fat",
+                true,
+                e,
+                &root,
+                &fix::netbsd_dumpfs("FFSv2", "19540119", "wapbl "),
+            );
+            let (v, b, lines) = fix::dump_and_plan(Family::NetBsd, &t, r, &["ld4"]);
+            // The fixture: the FAT is the MBR's first partition.
+            assert_eq!(
+                v.at(&[
+                    "storage",
+                    "disks",
+                    "0",
+                    "partitions",
+                    "0",
+                    "content",
+                    "type"
+                ])
+                .and_then(Value::as_str),
+                Some("vfat")
+            );
+            let what = if e {
+                "NetBSD, the FAT in the disklabel as e"
+            } else {
+                "NetBSD, the FAT in the MBR alone"
+            };
+            check(what, &b, &lines, ["/dev/ld4mbr", "/dev/rld4mbr"]);
+        }
+        // OpenBSD, which spoofs a FAT slice into the disklabel as "i".
+        let dos = crate::probe::fat::sample::fat16(2048, 0x1a2b_3c4d, "DOS");
+        let duid = "1111111111111111";
+        let t = Tree::new("openbsd-fat");
+        t.file(
+            "/dev/rsd0c",
+            fix::bsd_disk(
+                &[(0, 0x0e, 64, 2048), (3, 0xa6, 4096, 12288)],
+                &[(64, &dos), (4096, &root)],
+            ),
+        )
+        .file("/etc/fstab", format!("{duid}.a / ffs rw 1 1\n"));
+        let r = FakeRunner::default()
+            .with("dmesg", "OpenBSD 8.0 (GENERIC)\nbios0 at mainbus0\n")
+            .with("sysctl -n hw.disknames", &format!("sd0:{duid}"))
+            .with(
+                "disklabel sd0",
+                &fix::disklabel(
+                    16384,
+                    Some(duid),
+                    &[
+                        ('a', 12288, 4096, "4.2BSD"),
+                        ('c', 16384, 0, "unused"),
+                        ('i', 2048, 64, "MSDOS"),
+                    ],
+                ),
+            )
+            .with("mount", "/dev/sd0a on / type ffs (local)\n");
+        let (_, b, lines) = fix::dump_and_plan(Family::OpenBsd, &t, r, &["sd1"]);
+        check("OpenBSD", &b, &lines, ["/dev/sd11", "/dev/rsd11"]);
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Audit r2bsd-8: an OpenBSD disk with a disklabel and no MBR
+    /// (disklabel -E alone) gets its disklabel back before newfs runs on its
+    /// partitions, or load refuses it.
+    #[test]
+    #[ignore = "r2bsd-8: an OpenBSD disklabel without an MBR is not written"]
+    fn audit_r2bsd_8_a_disklabel_without_an_mbr_is_written() {
+        use crate::other::labelled::tests as fix;
+        let ufs = crate::probe::ufs::sample::image("");
+        let (root, data) = ("1111111111111111", "2222222222222222");
+        let t = Tree::new("openbsd-no-mbr");
+        t.file(
+            "/dev/rsd0c",
+            fix::bsd_disk(&[(3, 0xa6, 64, 16320)], &[(64, &ufs)]),
+        )
+        .file("/dev/rsd1c", fix::bsd_disk(&[], &[(64, &ufs)]))
+        .file(
+            "/etc/fstab",
+            format!("{root}.a / ffs rw 1 1\n{data}.a /data ffs rw,nodev 1 2\n"),
+        );
+        let label = |duid| {
+            fix::disklabel(
+                16384,
+                Some(duid),
+                &[('a', 16320, 64, "4.2BSD"), ('c', 16384, 0, "unused")],
+            )
+        };
+        let r = FakeRunner::default()
+            .with("dmesg", "OpenBSD 8.0 (GENERIC)\nbios0 at mainbus0\n")
+            .with("sysctl -n hw.disknames", &format!("sd0:{root},sd1:{data}"))
+            .with("disklabel sd0", &label(root))
+            .with("disklabel sd1", &label(data))
+            .with(
+                "mount",
+                "/dev/sd0a on / type ffs (local)\n/dev/sd1a on /data type ffs (local, nodev)\n",
+            );
+        let (v, b, lines) = fix::dump_and_plan(Family::OpenBsd, &t, r, &["sd2", "sd3"]);
+        // The fixture: sd1 has no table, and its disklabel is in the dump.
+        let sd1 = v.at(&["storage", "disks", "1"]).unwrap();
+        assert_eq!(sd1.get("partition_table"), Some(&Value::Null));
+        assert!(sd1.get("disklabel").and_then(Value::as_str).is_some());
+        let at = |words: &[&str]| {
+            lines
+                .iter()
+                .position(|l| words.iter().all(|w| l.contains(w)))
+        };
+        // sd0, with an MBR, has its disklabel written.
+        assert!(at(&["disklabel -R sd2 "]).is_some(), "{lines:#?}");
+        let written = at(&["disklabel -R sd3 "]);
+        let newfs = at(&["newfs ", "/dev/rsd3a"]);
+        assert!(
+            !b.problems.is_empty()
+                || (written.is_some() && newfs.is_none_or(|n| written < Some(n))),
+            "no problem, no disklabel -R on sd3 before newfs (it is at {written:?}, newfs /dev/rsd3a at {newfs:?}): notes {:?}, {lines:#?}",
+            b.notes
+        );
+    }
+
+    // ---- Audit 2026-12-14, integer math and sizes (r2numbers) --------------
+
+    /// Audit r2numbers-3: NetBSD's disklabel counts a disk's sectors in 32
+    /// bits (`d_secperunit`; a bigger disk's "total sectors" is capped at
+    /// 4294967295), while its GPT and wedges are 64-bit.  A 4 TB disk with a
+    /// root partition reaching past sector 2^32 is to be dumped, seen as a
+    /// target and written at its real size.  The fake NetBSD also answers
+    /// drvctl's sectors-per-unit, the 64-bit count (not tried on a real
+    /// NetBSD): a fix that asks something else adds that answer here.
+    #[test]
+    #[ignore = "r2numbers-3: a NetBSD disk over 2 TiB loses its size"]
+    fn audit_r2numbers3_a_netbsd_disk_over_2_tib_keeps_its_size() {
+        use crate::load::{Stage, commands, target::Mapping, writetable};
+        use std::os::unix::fs::FileExt;
+        // What the dump, the target scan and the partition stage's SIZE say
+        // of a disk of SECTORS 512-byte sectors, and write-table's answer to
+        // the dump's disk at that SIZE: empty when all four are right.
+        let wrong_about = |sectors: u64| -> Vec<String> {
+            let bytes = sectors * 512;
+            // The disk: a sparse file with its GPT, swap then the root, to
+            // the last usable sector.
+            let gpt = crate::json::parse(&format!(
+                r#"{{"size_bytes": {bytes}, "partition_table": {{"type": "gpt", "sector_size": 512, "disk_guid": "0a1b2c3d-4e5f-4061-8293-a4b5c6d7e8f9"}},
+                  "partitions": [
+                    {{"number": 1, "start_lba": 2048, "sectors": 8388608, "type": "49f48d32-b10e-11dc-b99b-0019d1879648", "uuid": "11111111-2222-4333-8444-555555555555", "partlabel": "swap0"}},
+                    {{"number": 2, "start_lba": 8390656, "end_lba": {}, "type": "49f48d5a-b10e-11dc-b99b-0019d1879648", "uuid": "66666666-7777-4888-9999-aaaaaaaaaaaa", "partlabel": "root"}}]}}"#,
+                sectors - 34
+            ))
+            .unwrap();
+            let t = Tree::new("audit-r2numbers3");
+            t.file("/dev/rsd0d", []).file(
+                "/etc/fstab",
+                "NAME=root / ffs rw 1 1\nNAME=swap0 none swap sw 0 0\n",
+            );
+            let disk = std::fs::OpenOptions::new()
+                .write(true)
+                .open(t.p("/dev/rsd0d"))
+                .unwrap();
+            disk.set_len(bytes).unwrap();
+            for (off, b) in writetable::plan(&gpt, bytes).unwrap() {
+                disk.write_all_at(&b, off).unwrap();
+            }
+            let label = format!(
+                "# /dev/rsd0d:\ntype: SCSI\nbytes/sector: 512\ntotal sectors: {}\n\n4 partitions:\n#        size    offset     fstype [fsize bsize cpg/sgs]\n d: {0}         0     unused      0     0\n",
+                sectors.min(u64::from(u32::MAX))
+            );
+            let wedges = format!(
+                "/dev/rsd0d: 2 wedges:\ndk0: swap0, 8388608 blocks at 2048, type: swap\ndk1: root, {} blocks at 8390656, type: ffs\n",
+                sectors - 34 - 8_390_656 + 1
+            );
+            let r = FakeRunner::default()
+                .with("uname -s", "NetBSD")
+                .with("uname -r", "11.0")
+                .with("sysctl -n machdep.bootmethod", "bios")
+                .with("sysctl -n hw.disknames", "sd0 dk0 dk1 cd0")
+                .with("disklabel sd0", &label)
+                .with("dkctl sd0 listwedges", &wedges)
+                .with(
+                    "drvctl -p sd0 disk-info/geometry/sectors-per-unit",
+                    &format!("{sectors}\n"),
+                );
+            let sys = Sys::new(t.root(), Box::new(r), true);
+            let mut wrong = Vec::new();
+
+            let v = crate::other::dump(&sys, Family::NetBsd, "2026-12-14T00:00:00Z", &[]).unwrap();
+            let d = v.at(&["storage", "disks", "0"]).unwrap();
+            // Control: the table and both partitions were read.
+            assert_eq!(
+                d.get("partitions").and_then(Value::as_array).map(Vec::len),
+                Some(2),
+                "{}",
+                d.compact()
+            );
+            let dumped = d.get_u64_lenient("size_bytes").unwrap();
+            if dumped != bytes {
+                wrong.push(format!(
+                    "the dump says {dumped} bytes, the disk has {bytes}"
+                ));
+            }
+            let scanned = raw_disks(&sys, Family::NetBsd)[0].size;
+            if scanned != bytes {
+                wrong.push(format!(
+                    "the target scan says {scanned} bytes, the disk has {bytes}"
+                ));
+            }
+
+            // The partition stage's write-table, its SIZE worked out by sh
+            // on the target (a disk like the source's).
+            let l = Layout::from_json(v.clone()).unwrap();
+            let b = commands::build(
+                &l,
+                &opts(),
+                &Mapping {
+                    pairs: vec![("sd0".into(), "sd1".into())],
+                    ..Mapping::default()
+                },
+            );
+            let script = b
+                .stage(Stage::Partition)
+                .iter()
+                .filter_map(|c| c.argv.get(2))
+                .find_map(|s| s.split_once(" write-table ").map(|(_, rest)| rest))
+                .unwrap_or_else(|| panic!("no write-table: {:?}", b.problems));
+            // The target's disklabel and drvctl, programs on PATH.  Each is
+            // written by a child process, so that no fd of this one is open
+            // for writing when another test's thread forks (ETXTBSY).
+            for (name, body) in [
+                ("disklabel", format!("printf '%s' '{label}'")),
+                ("drvctl", format!("echo {sectors}")),
+            ] {
+                let st = std::process::Command::new("/bin/sh")
+                    .args([
+                        "-c",
+                        "printf '#!/bin/sh\\n%s\\n' \"$2\" >\"$1\" && chmod 755 \"$1\"",
+                        "sh",
+                    ])
+                    .arg(t.p(name))
+                    .arg(body)
+                    .status()
+                    .unwrap();
+                assert!(st.success());
+            }
+            let out = std::process::Command::new("/bin/sh")
+                .args(["-c", &format!("echo {script}")])
+                .env("PATH", format!("{}:/usr/bin:/bin", t.root().display()))
+                .output()
+                .unwrap();
+            let words = String::from_utf8(out.stdout).unwrap();
+            let size: u64 = words.split_whitespace().last().unwrap().parse().unwrap();
+            if size != bytes {
+                wrong.push(format!(
+                    "write-table is given {size} bytes, the disk has {bytes}"
+                ));
+            }
+            if let Err(e) = writetable::plan(d, size) {
+                wrong.push(format!("write-table of the dump's disk: {e}"));
+            }
+            wrong
+        };
+        // Control: 1 TB, all of it within disklabel's 32 bits.
+        assert_eq!(wrong_about(1_953_525_168), Vec::<String>::new());
+        let wrong = wrong_about(7_814_037_168);
+        assert!(wrong.is_empty(), "a 4 TB disk:\n{}", wrong.join("\n"));
+    }
+
+    // ---- RT14 review: the backup's disk under what's stacked on it ------
+
+    /// Each disk scan finds on SYS (FAM), with its refusal's code when the
+    /// repository is REPO, and its in-use reasons.
+    fn refusals_with_repo(
+        s: &Sys,
+        fam: Family,
+        repo: &str,
+    ) -> Vec<(String, Option<&'static str>, Vec<String>)> {
+        let o = match crate::load::parse_args(&["l.json".into(), "--repo".into(), repo.into()])
+            .unwrap()
+        {
+            crate::load::Parsed::Run(o) => o,
+            _ => unreachable!(),
+        };
+        let layout = Layout::from_json(
+            crate::json::parse(&crate::load::layout::sample::bios_mbr()).unwrap(),
+        )
+        .unwrap();
+        let sy = scan(s, fam, &o, &[]);
+        sy.disks
+            .iter()
+            .map(|d| {
+                let code = target::refusal(&layout, &o, &sy, s, d).map(|(c, _)| c.as_str());
+                (d.b.name.clone(), code, d.in_use.clone())
+            })
+            .collect()
+    }
+
+    fn code_of<'a>(
+        r: &'a [(String, Option<&'static str>, Vec<String>)],
+        disk: &str,
+    ) -> (Option<&'static str>, &'a [String]) {
+        let (_, c, u) = r
+            .iter()
+            .find(|(n, _, _)| n == disk)
+            .unwrap_or_else(|| panic!("no {disk} in {r:?}"));
+        (*c, u)
+    }
+
+    /// OpenBSD: a repository on a softraid CRYPTO volume (sd2) whose chunk
+    /// is sd1a, on the USB disk sd1.  sd1 holds the repository's mount
+    /// through the volume (backup_drive, as sd2 does), the bystander sd3
+    /// is offered, and the chunk of a volume mounted elsewhere is in use.
+    #[test]
+    fn openbsd_a_softraid_chunks_disk_holds_the_backup() {
+        use crate::other::labelled::tests as fix;
+        let t = Tree::new("other-load-softraid");
+        let label = |duid: &str| {
+            fix::disklabel(
+                16384,
+                Some(duid),
+                &[('a', 16320, 64, "4.2BSD"), ('c', 16384, 0, "unused")],
+            )
+        };
+        let mut r = FakeRunner::default().with(
+            "sysctl -n hw.disknames",
+            "sd0:1111111111111111,sd1:2222222222222222,sd2:3333333333333333,sd3:4444444444444444,sd4:5555555555555555,sd5:6666666666666666",
+        );
+        for (n, d) in [
+            ("sd0", '1'),
+            ("sd1", '2'),
+            ("sd2", '3'),
+            ("sd3", '4'),
+            ("sd4", '5'),
+            ("sd5", '6'),
+        ] {
+            r = r.with(&format!("disklabel {n}"), &label(&d.to_string().repeat(16)));
+        }
+        let r = r
+            .with(
+                "mount",
+                "/dev/sd0a on / type ffs (local)\n/dev/sd2a on /mnt/usb type ffs (local, nodev)\n/dev/sd5a on /mnt/other type ffs (local)\n",
+            )
+            .with(
+                "bioctl softraid0",
+                concat!(
+                    "Volume      Status               Size Device  \n",
+                    "softraid0 0 Online        17179566080 sd2     CRYPTO\n",
+                    "          0 Online        17179566080 0:0.0   noencl <sd1a>\n",
+                    "softraid0 1 Online        17179566080 sd5     RAID1\n",
+                    "          0 Online        17179566080 1:0.0   noencl <sd4a>\n",
+                ),
+            );
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let got = refusals_with_repo(&s, Family::OpenBsd, "/mnt/usb/repo");
+        assert_eq!(code_of(&got, "sd0").0, Some("running_root"), "{got:?}");
+        assert_eq!(code_of(&got, "sd1").0, Some("backup_drive"), "{got:?}");
+        assert_eq!(code_of(&got, "sd2").0, Some("backup_drive"), "{got:?}");
+        assert_eq!(code_of(&got, "sd3").0, None, "{got:?}");
+        let (c, u) = code_of(&got, "sd4");
+        assert_eq!(c, Some("in_use"), "{got:?}");
+        assert_eq!(u, ["sd5a is mounted at /mnt/other"]);
+    }
+
+    /// NetBSD: a repository on cgd0a, a cgd on the wedge dk1 of the USB
+    /// disk sd1, and a cgd on a RAIDframe unit's partition (raid0a) whose
+    /// components are wedges of sd2 and sd3, mounted elsewhere.  Neither
+    /// cgd nor raid is a disk scan lists; sd1 is the backup's disk
+    /// (backup_drive), sd2 and sd3 in use, the bystander sd4 offered.
+    #[test]
+    fn netbsd_cgd_and_raidframe_disks_hold_their_mounts() {
+        use crate::other::labelled::tests as fix;
+        let t = Tree::new("other-load-cgd");
+        let label = fix::disklabel(16384, None, &[('d', 16384, 0, "unused")]);
+        let mut r = FakeRunner::default().with(
+            "sysctl -n hw.disknames",
+            "wd0 sd1 sd2 sd3 sd4 raid0 cgd0 cgd1 dk0 dk1 dk2 dk3 dk4",
+        );
+        for n in ["wd0", "sd1", "sd2", "sd3", "sd4"] {
+            r = r.with(&format!("disklabel {n}"), &label);
+        }
+        let wedge = |disk: &str, dk: &str, name: &str| {
+            format!("/dev/r{disk}: 1 wedges:\n{dk}: {name}, 16000 blocks at 64, type: ffs\n")
+        };
+        let r = r
+            .with("dkctl wd0 listwedges", &wedge("wd0", "dk0", "root"))
+            .with("dkctl sd1 listwedges", &wedge("sd1", "dk1", "usbcrypt"))
+            .with("dkctl sd2 listwedges", &wedge("sd2", "dk2", "r0"))
+            .with("dkctl sd3 listwedges", &wedge("sd3", "dk3", "r1"))
+            .with("cgdconfig -l", "cgd0: dk1\ncgd1: raid0a\ncgd2: not in use\n")
+            .with(
+                "raidctl -s raid0",
+                concat!(
+                    "Components:\n",
+                    "            /dev/dk2: optimal\n",
+                    "            /dev/dk3: optimal\n",
+                    "No spares.\n",
+                    "Component label for /dev/dk2:\n",
+                    "   Row: 0, Column: 0, Num Rows: 1, Num Columns: 2\n",
+                ),
+            )
+            .with(
+                "mount",
+                "/dev/dk0 on / type ffs (local)\n/dev/cgd0a on /mnt/usb type ffs (local)\n/dev/cgd1a on /mnt/other type ffs (local)\n",
+            );
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let got = refusals_with_repo(&s, Family::NetBsd, "/mnt/usb/repo");
+        assert_eq!(code_of(&got, "wd0").0, Some("running_root"), "{got:?}");
+        assert_eq!(code_of(&got, "sd1").0, Some("backup_drive"), "{got:?}");
+        for d in ["sd2", "sd3"] {
+            let (c, u) = code_of(&got, d);
+            assert_eq!(c, Some("in_use"), "{got:?}");
+            assert_eq!(u, ["cgd1a is mounted at /mnt/other"]);
+        }
+        assert_eq!(code_of(&got, "sd4").0, None, "{got:?}");
+        assert!(
+            got.iter()
+                .all(|(n, _, _)| !n.starts_with("cgd") && !n.starts_with("raid"))
+        );
+    }
+
+    /// FreeBSD: a repository on a ZFS dataset of the pool backup, whose
+    /// vdev is /dev/gpt/usbbk (a GEOM label on the USB disk da1: a device
+    /// node, so its resolved name is the label's alone), and a UFS on GELI
+    /// on a label of da2 mounted elsewhere.  da1 holds the repository's
+    /// mount (backup_drive), da2 is in use, the bystander da3 offered.
+    #[test]
+    fn freebsd_a_pool_on_a_gpt_label_holds_the_backup() {
+        let t = Tree::new("other-load-gptzfs");
+        let info = |n: &str| {
+            format!(
+                "{n}\n\t512         \t# sectorsize\n\t1048576     \t# mediasize in bytes (1.0M)\n"
+            )
+        };
+        let mut r = FakeRunner::default().with("sysctl -n kern.disks", "da0 da1 da2 da3");
+        for n in ["da0", "da1", "da2", "da3"] {
+            r = r.with(&format!("diskinfo -v {n}"), &info(n));
+        }
+        let r = r
+            .with(
+                "mount -p",
+                "/dev/md0\t/\tufs\trw\t0 0\nbackup\t/backup\tzfs\trw\t0 0\nbackup/r\t/backup/r\tzfs\trw\t0 0\n/dev/gpt/other.eli\t/mnt/o\tufs\trw\t2 2\n",
+            )
+            .with("zpool list -H -o name,altroot", "backup\t-\n")
+            .with(
+                "zpool status -P",
+                "  pool: backup\n state: ONLINE\nconfig:\n\n\tNAME              STATE     READ WRITE CKSUM\n\tbackup            ONLINE       0     0     0\n\t  /dev/gpt/usbbk  ONLINE       0     0     0\n\nerrors: No known data errors\n",
+            )
+            .with(
+                "sysctl -n kern.geom.conftxt",
+                concat!(
+                    "0 DISK da1 1048576 512 hd 16 sc 63\n",
+                    "1 PART da1p1 1000000 512 i 1 o 20480 ty freebsd-zfs xs GPT\n",
+                    "2 LABEL gpt/usbbk 1000000 512 i 0 o 0\n",
+                    "0 DISK da2 1048576 512 hd 16 sc 63\n",
+                    "1 PART da2p1 1000000 512 i 1 o 20480 ty freebsd-ufs xs GPT\n",
+                    "2 LABEL gpt/other 1000000 512 i 0 o 0\n",
+                    "3 ELI gpt/other.eli 1000000 4096\n",
+                    "0 DISK da3 1048576 512 hd 16 sc 63\n",
+                    "0 MD md0 1048576 512\n",
+                ),
+            );
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let got = refusals_with_repo(&s, Family::FreeBsd, "/backup/r/repo");
+        let (c, u) = code_of(&got, "da1");
+        assert_eq!(c, Some("backup_drive"), "{got:?}");
+        assert_eq!(u, ["da1 is a vdev of the imported pool backup"]);
+        let (c, u) = code_of(&got, "da2");
+        assert_eq!(c, Some("in_use"), "{got:?}");
+        assert_eq!(u, ["gpt/other.eli is mounted at /mnt/o"]);
+        assert_eq!(code_of(&got, "da0").0, None, "{got:?}");
+        assert_eq!(code_of(&got, "da3").0, None, "{got:?}");
+    }
+
+    /// `DragonFly`: a repository mounted by /dev/serno/SERIAL.s1d, devfs's
+    /// link to da1s1d (a disklabel letter of da1's slice 1): da1 holds it
+    /// (backup_drive), da2 is offered.
+    #[test]
+    fn dragonfly_a_serno_mount_holds_the_backup() {
+        let t = Tree::new("other-load-serno");
+        t.file("/dev/da1s1d", "")
+            .symlink("/dev/serno/USB1.s1d", "../da1s1d");
+        let info = |n: &str| {
+            format!(
+                "/dev/{n}        blksize=512  offset=0x000000000000 size=0x000000100000 1.00 MB\n"
+            )
+        };
+        let r = FakeRunner::default()
+            .with("sysctl -n kern.disks", "vbd0 da1 da2")
+            .with("diskinfo /dev/vbd0", &info("vbd0"))
+            .with("diskinfo /dev/da1", &info("da1"))
+            .with("diskinfo /dev/da2", &info("da2"))
+            .with(
+                "mount -p",
+                "/dev/vbd0s1a\t/\tufs\trw\t0 0\n/dev/serno/USB1.s1d\t/mnt/usb\tufs\trw\t0 0\n",
+            );
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let got = refusals_with_repo(&s, Family::DragonFly, "/mnt/usb/repo");
+        let (c, u) = code_of(&got, "da1");
+        assert_eq!(c, Some("backup_drive"), "{got:?}");
+        assert_eq!(u, ["serno/USB1.s1d is mounted at /mnt/usb"]);
+        assert_eq!(code_of(&got, "vbd0").0, Some("running_root"), "{got:?}");
+        assert_eq!(code_of(&got, "da2").0, None, "{got:?}");
+    }
+
+    /// The units' names and what they stand on, as the tools print them.
+    #[test]
+    fn stacked_unit_names() {
+        assert!(unit_part("sd2", "sd2") && unit_part("sd2", "sd2a"));
+        assert!(
+            !unit_part("sd2", "sd20") && !unit_part("sd2", "sd2ab") && !unit_part("cgd1", "cgd10a")
+        );
+        assert!(is_unit("raid0", "raid") && !is_unit("raid", "raid") && !is_unit("raidx", "raid"));
+        assert_eq!(
+            raid_components(
+                "Components:\n           /dev/wd0e: optimal\n          component1: failed\nSpares:\n           /dev/wd2e: spare\nComponent label for /dev/wd0e:\n   Row: 0, Column: 0\n"
+            ),
+            ["/dev/wd0e", "/dev/wd2e"]
+        );
+    }
+
+    /// BackShot2 openbsd8-495b8c69e4020c85 (cinqcent, tier 1, a target
+    /// 750 MB bigger): "disklabel: DIOCWDINFO: Device busy".  The source's
+    /// prototype gets the target's own sector count in c and total sectors
+    /// before `disklabel -R`; its other lines stay the source's, and on a
+    /// target of the source's size the prototype is unchanged.  The script
+    /// runs under sh with a stand-in disklabel.
+    #[test]
+    fn openbsd_label_takes_the_target_s_whole_disk() {
+        let t = Tree::new("openbsd-whole-disk");
+        let proto = t.p("/run/sd0.disklabel").to_string_lossy().into_owned();
+        let src = "# /dev/rsd0c:\ntype: SCSI\nduid: 1a4a1728e6a303a2\nbytes/sector: 512\ntotal sectors: 33554432\nboundstart: 64\nboundend: 33554432\n\n16 partitions:\n#                size           offset  fstype [fsize bsize   cpg]\n  a:         29360064               64  4.2BSD   2048 16384 12960 # /\n  b:          4194304         29360128    swap                    # none\n  c:         33554432                0  unused                    \n";
+        let bin = t.p("/bin").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&bin).unwrap();
+        let run = |total: u64| -> (bool, String) {
+            std::fs::create_dir_all(std::path::Path::new(&proto).parent().unwrap()).unwrap();
+            std::fs::write(&proto, src).unwrap();
+            let fake = format!("{bin}/disklabel");
+            std::fs::write(
+                &fake,
+                format!("#!/bin/sh\n[ \"$1\" = sd1 ] || exit 1\nprintf 'bytes/sector: 512\\ntotal sectors: {total}\\nboundstart: 64\\n'\n"),
+            )
+            .unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let c = openbsd_whole_disk("sd1", &proto, 33_554_432);
+            assert_eq!(c.argv[..2], ["sh", "-c"]);
+            let ok = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(&c.argv[2])
+                .env("PATH", format!("{bin}:/usr/bin:/bin"))
+                .status()
+                .unwrap()
+                .success();
+            (ok, std::fs::read_to_string(&proto).unwrap())
+        };
+        // The bigger target: c and total sectors are its own, the rest the source's.
+        let (ok, got) = run(35_022_848);
+        assert!(ok, "{got}");
+        let want = src
+            .replace("total sectors: 33554432", "total sectors: 35022848")
+            .replace("  c:         33554432", "  c:         35022848");
+        assert_eq!(got, want);
+        assert!(got.contains("boundend: 33554432\n"), "{got}");
+        assert!(
+            got.contains("  a:         29360064               64  4.2BSD"),
+            "{got}"
+        );
+        // The source's size: unchanged.
+        let (ok, got) = run(33_554_432);
+        assert!(ok);
+        assert_eq!(got, src);
+        // A smaller target: the prototype it always got.
+        let (ok, got) = run(30_000_000);
+        assert!(ok);
+        assert_eq!(got, src);
+        // No count read: it stops, the prototype as it was.
+        std::fs::write(format!("{bin}/disklabel"), "#!/bin/sh\nexit 1\n").unwrap();
+        let c = openbsd_whole_disk("sd1", &proto, 33_554_432);
+        let ok = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(&c.argv[2])
+            .env("PATH", format!("{bin}:/usr/bin:/bin"))
+            .status()
+            .unwrap()
+            .success();
+        assert!(!ok);
+        assert_eq!(std::fs::read_to_string(&proto).unwrap(), src);
+    }
+}

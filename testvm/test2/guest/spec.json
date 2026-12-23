@@ -1,0 +1,3409 @@
+{
+ "v": 1,
+ "family": "guest",
+ "about": "What a GuestTest2 cell's key covers (contract 1.4, 2.1). keys.py reads it: entries[GUEST] merges over kinds[its kind], lists adding up. A kind says how the guest is reached: ssh (vm-update --try), probe (no --try: vm-update --probe), redox, sculpt and qubes (no SSH: a console probe). checks is what the judge reads, and keyed as a judge input; the rest (ram_gib, cpus, memory, timeout_s, update) is the runner's. S-*, L-*, K-*, B-* and M-* are guest_judge.py's rule codes. Not in guest: keys: update/trim.sh, update/pkgset.sh, update/fingerprint.py, holttest1d/judge.py (contract D2). sculpt2610 has no SSH: its no-ssh file (written by make-sculpt.sh) makes vm-update refuse it, and testvm/sculpt-update updates it offline, recording image-state, so its generation keys its cells as any guest's does; an update round runs sculpt-update for it (guest/update-sculpt.sh, mode console-update), which boots the update before it merges, so no --try PASS gates it in a bare round. vm-update keys as pycode: (keys.python_code: less its comments and docstrings, which only --help reads), so a comment or help-text change re-tests no guest; vm-mount and vm-umount key only the Linux guests (plats), since vm-update runs them only on a guest whose uname -s is Linux (its host mount check). fresh_install false: the guest's builder takes no fresh-install snapshot (make-ubuntu-core.sh), and vm-update retakes one only on an image that had it, so the identity step (guest.wants_snapshot) asks for none; not keyed, it changes no cell's key.",
+ "plumbing": [
+  "testvm/vm-run",
+  "testvm/vm-lib.sh",
+  "shared:cmp-run.sh",
+  "shared:testvm/compare/iolog.sh"
+ ],
+ "soft": [
+  "kernel",
+  "zfs"
+ ],
+ "defaults": {
+  "host": [
+   "qemu",
+   "ovmf"
+  ],
+  "judge": [
+   "testvm/test2/t2lib/guest_judge.py",
+   "entry:testvm/test2/guest/known-lines.json#all",
+   "entry:testvm/test2/guest/known-lines.json#host",
+   "entry:testvm/test2/guest/limits.json#{guest}",
+   "entry:testvm/test2/guest/spec.json#entries.{guest}.checks",
+   "entry:testvm/test2/classes.json#policy.guest.judge"
+  ],
+  "bins": []
+ },
+ "excluded": {
+  "freebsd15-builder": "a build helper",
+  "omnios58": "OmniOS r151058: every family moved to omnios60 (r151060, illumos 18322's vioblk fix) on 2026-11-27, HoltTest2 too (e712424f, corpus 1cf4eb38); it stays as the illumos Rust build image's base, in vm-store and on the caches",
+  "omnios58-mirror": "OmniOS r151058: every family moved to omnios60-mirror on 2026-11-27, HoltTest2 too (e712424f, corpus 1cf4eb38); it stays in vm-store and on the caches",
+  "debian13-hostile": "a HoltTest2 source only (OtterGrind1 r4 C-GUESTS, 2026-12-04): a host-built Debian 13 for bko-holt's hostile names and LUKS1 key file; testvm/make-debian-hostile.sh rebuilds it, no vm-update",
+  "debian13-4kn": "a HoltTest2 source only (OtterGrind1 r4 C-GUESTS, 2026-12-04): a host-built Debian 13 on a 4096-byte-sector disk; testvm/make-debian-hostile.sh --4kn rebuilds it, no vm-update",
+  "deepin25": "a HoltTest2 source only (2026-12-14, docs/design/deepin.md \"The farm guest\"): immutable deepin 25.3.0 on LUKS2, its /usr a read-only deployment (deepin-immutable-ctl), which in-guest.sh has no section for and whose upgrade is untested (deepin.md, Unknowns), so no vm-update and no GuestTest2 cell; testvm/make-deepin.sh rebuilds it"
+ },
+ "kinds": {
+  "ssh": {
+   "try": true,
+   "harness": [
+    "pycode:testvm/vm-update",
+    "testvm/update/in-guest.sh#prologue",
+    "testvm/test2/guest/job.sh",
+    "testvm/test2/guest/check-image.sh",
+    "testvm/test2/guest/check-after.sh"
+   ]
+  },
+  "probe": {
+   "try": false,
+   "harness": [
+    "pycode:testvm/vm-update",
+    "testvm/update/in-guest.sh#prologue",
+    "testvm/test2/guest/job.sh",
+    "testvm/test2/guest/check-image.sh",
+    "testvm/test2/guest/check-after.sh"
+   ]
+  },
+  "redox": {
+   "try": false,
+   "harness": [
+    "testvm/test2/guest/job.sh"
+   ]
+  },
+  "sculpt": {
+   "try": false,
+   "harness": [
+    "testvm/test2/guest/job.sh"
+   ]
+  },
+  "qubes": {
+   "try": false,
+   "harness": [
+    "testvm/test2/guest/job.sh"
+   ]
+  }
+ },
+ "plats": {
+  "linux": {
+   "harness": [
+    "testvm/vm-mount",
+    "testvm/vm-umount"
+   ]
+  },
+  "linux-arm64": {
+   "harness": [
+    "testvm/vm-mount",
+    "testvm/vm-umount"
+   ]
+  }
+ },
+ "entries": {
+  "aeon": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-opensuse.sh",
+    "testvm/opensuse/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.tukit",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#tukit"
+   ],
+   "checks": {
+    "pm": "tukit",
+    "rules": {
+     "source": "S-zyp",
+     "loader": "L-sd",
+     "kernel": "K-sdbu",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": false
+   }
+  },
+  "aerynos": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-aerynos.sh",
+    "testvm/aerynos/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.moss",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#moss"
+   ],
+   "checks": {
+    "pm": "moss",
+    "rules": {
+     "source": "S-moss",
+     "loader": "L-sd",
+     "kernel": "K-moss",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": true
+   }
+  },
+  "alpine324": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apk",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apk"
+   ],
+   "checks": {
+    "pm": "apk",
+    "rules": {
+     "source": "S-apk",
+     "loader": "L-grub",
+     "kernel": "K-apk",
+     "boot": "B-lin",
+     "mounts": "M-alp"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "alpine324-arm64": {
+   "kind": "ssh",
+   "plat": "linux-arm64",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apk",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apk"
+   ],
+   "checks": {
+    "pm": "apk",
+    "rules": {
+     "source": "S-apk",
+     "loader": "L-grub",
+     "kernel": "K-apk",
+     "boot": "B-lin",
+     "mounts": "M-alp"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "docs/design/arm64.md A5/A6: an arm64 guest on Bigfoot, its builder's --arch arm64; established false until its first GuestTest2 run there"
+  },
+  "alpine324-luks": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apk",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apk"
+   ],
+   "checks": {
+    "pm": "apk",
+    "rules": {
+     "source": "S-apk",
+     "loader": "L-grub",
+     "kernel": "K-apk",
+     "boot": "B-lin",
+     "mounts": "M-alp"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "BackShot2Alpine's LUKS source (make-bootstrap.sh alpine-luks: ESP, /boot ext4, LUKS2 holding vg0 with root ext4 and swap); the initramfs opens it with its embedded /crypto_keyfile.bin, so nothing is typed, and vm-update's host mount takes vms/alpine324-luks/luks-keyfile as vm-mount's key (docs/design/backshot2.md B7); established false until its first GuestTest2 run"
+  },
+  "alpine324-lvm": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apk",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apk"
+   ],
+   "checks": {
+    "pm": "apk",
+    "rules": {
+     "source": "S-apk",
+     "loader": "L-grub",
+     "kernel": "K-apk",
+     "boot": "B-lin",
+     "mounts": "M-alp"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "BackShot2Alpine's LVM source (make-bootstrap.sh alpine-lvm: ESP at /boot/efi, VG vg0 with LVs root (XFS) and swap, free extents left; --uefi --no-secure-boot; docs/design/backshot2.md B7); established false until its first GuestTest2 run"
+  },
+  "alpine324-uefi": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apk",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apk"
+   ],
+   "checks": {
+    "pm": "apk",
+    "rules": {
+     "source": "S-apk",
+     "loader": "L-grub",
+     "kernel": "K-apk",
+     "boot": "B-lin",
+     "mounts": "M-alp"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "BackShot2Alpine's plain UEFI source (make-bootstrap.sh alpine-uefi: GPT, GRUB in a 512 MiB ESP at /boot/efi, swap, / on ext4; vm-run-options --uefi --no-secure-boot; docs/design/backshot2.md B7); established false until its first GuestTest2 run"
+  },
+  "alpine325": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apk",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apk"
+   ],
+   "checks": {
+    "pm": "apk",
+    "rules": {
+     "source": "S-apk",
+     "loader": "L-grub",
+     "kernel": "K-apk",
+     "boot": "B-lin",
+     "mounts": "M-alp"
+    },
+    "fw": "bios",
+    "established": false
+   }
+  },
+  "alpinebsd": {
+   "kind": "ssh",
+   "plat": "netbsd",
+   "harness": [
+    "testvm/make-netbsd.sh",
+    "testvm/netbsd/**",
+    "testvm/update/in-guest.sh#NetBSD"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#alpinebsd"
+   ],
+   "checks": {
+    "pm": "alpinebsd",
+    "rules": {
+     "source": "S-apk",
+     "loader": "L-nbsd",
+     "kernel": "K-alpbsd",
+     "boot": "B-alpbsd",
+     "mounts": "M-bsd"
+    },
+    "fw": "uefi",
+    "established": true
+   }
+  },
+  "anduinos2": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-anduinos.sh",
+    "testvm/anduinos/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-anduinos",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": false
+   }
+  },
+  "arch": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-arch.sh",
+    "testvm/arch/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.pacman",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#pacman"
+   ],
+   "checks": {
+    "pm": "pacman",
+    "rules": {
+     "source": "S-pac",
+     "loader": "L-grub",
+     "kernel": "K-pac",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "artix-dinit": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.pacman",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#pacman"
+   ],
+   "checks": {
+    "pm": "pacman",
+    "rules": {
+     "source": "S-pac",
+     "loader": "L-grub",
+     "kernel": "K-pac",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "artix-s6": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.pacman",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#pacman"
+   ],
+   "checks": {
+    "pm": "pacman",
+    "rules": {
+     "source": "S-pac",
+     "loader": "L-grub",
+     "kernel": "K-pac",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "biglinux": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-arch.sh",
+    "testvm/arch/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.pacman",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#pacman"
+   ],
+   "checks": {
+    "pm": "pacman",
+    "rules": {
+     "source": "S-pac",
+     "loader": "L-grub",
+     "kernel": "K-pac",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false,
+    "kernels_max": 3
+   }
+  },
+  "cachyos": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-arch.sh",
+    "testvm/arch/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.pacman",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#pacman"
+   ],
+   "checks": {
+    "pm": "pacman",
+    "rules": {
+     "source": "S-pac",
+     "loader": "L-grub",
+     "kernel": "K-pac",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "cachyos-zfs": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-cachyos-zfs.sh",
+    "testvm/arch/install-cachyos-zfs.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.pacman",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#pacman"
+   ],
+   "checks": {
+    "pm": "pacman",
+    "rules": {
+     "source": "S-pac",
+     "loader": "L-limine",
+     "kernel": "K-pac",
+     "boot": "B-lin",
+     "mounts": "M-zfs"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "chimera": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apk",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apk"
+   ],
+   "checks": {
+    "pm": "apk",
+    "rules": {
+     "source": "S-apk",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": false
+   }
+  },
+  "chimera-uefi": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apk",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apk"
+   ],
+   "checks": {
+    "pm": "apk",
+    "rules": {
+     "source": "S-apk",
+     "loader": "L-sd",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "chimera-zfs": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-chimera-zfs.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apk",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apk"
+   ],
+   "checks": {
+    "pm": "apk",
+    "rules": {
+     "source": "S-apk",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-zfs"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "debian12": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-debian.sh",
+    "testvm/debian/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "debian13": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-debian.sh",
+    "testvm/debian/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "debian13-arm64": {
+   "kind": "ssh",
+   "plat": "linux-arm64",
+   "harness": [
+    "testvm/make-debian.sh",
+    "testvm/debian/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "docs/design/arm64.md A5/A6: an arm64 guest on Bigfoot, its builder's --arch arm64; established false until its first GuestTest2 run there"
+  },
+  "debian13-stack": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-debian-stack.sh",
+    "testvm/debian-stack/**",
+    "testvm/console-boot.py",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": true
+   }
+  },
+  "debian13-zfs": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-debian-zfs.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-zfs"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "debian13-zfs-arm64": {
+   "kind": "ssh",
+   "plat": "linux-arm64",
+   "harness": [
+    "testvm/make-debian-zfs.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-zfs"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "docs/design/arm64.md A5/A6: an arm64 guest on Bigfoot, its builder's --arch arm64; established false until its first GuestTest2 run there"
+  },
+  "devuan6": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-debian.sh",
+    "testvm/debian/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "dragonfly6": {
+   "kind": "ssh",
+   "plat": "dragonfly",
+   "harness": [
+    "testvm/make-dragonfly.sh",
+    "testvm/dragonfly/**",
+    "testvm/update/in-guest.sh#DragonFly"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dragonfly"
+   ],
+   "checks": {
+    "pm": "dragonfly",
+    "rules": {
+     "source": "S-dfly",
+     "loader": "L-dfly",
+     "kernel": "K-dfly",
+     "boot": "B-bsd",
+     "mounts": "M-bsd"
+    },
+    "fw": "bios",
+    "established": true
+   },
+   "cpus": 4,
+   "memory": 6144,
+   "timeout_s": 7200
+  },
+  "elementary8": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-from-live.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": false
+   }
+  },
+  "elementary8-luks": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-from-live.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": false
+   }
+  },
+  "endeavouros": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-arch.sh",
+    "testvm/arch/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.pacman",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#pacman"
+   ],
+   "checks": {
+    "pm": "pacman",
+    "rules": {
+     "source": "S-pac",
+     "loader": "L-sd",
+     "kernel": "K-pac",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "endeavouros-grub": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-arch.sh",
+    "testvm/arch/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.pacman",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#pacman"
+   ],
+   "checks": {
+    "pm": "pacman",
+    "rules": {
+     "source": "S-pac",
+     "loader": "L-grub",
+     "kernel": "K-pac",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "fedora44": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-fedora.sh",
+    "testvm/fedora/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.dnf",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dnf"
+   ],
+   "checks": {
+    "pm": "dnf",
+    "rules": {
+     "source": "S-dnf",
+     "loader": "L-bls",
+     "kernel": "K-fed",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "fedora44-arm64": {
+   "kind": "ssh",
+   "plat": "linux-arm64",
+   "harness": [
+    "testvm/make-fedora.sh",
+    "testvm/fedora/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.dnf",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dnf"
+   ],
+   "checks": {
+    "pm": "dnf",
+    "rules": {
+     "source": "S-dnf",
+     "loader": "L-bls",
+     "kernel": "K-fed",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "docs/design/arm64.md A5/A6: an arm64 guest on Bigfoot, its builder's --arch arm64; established false until its first GuestTest2 run there"
+  },
+  "fedora44-raid": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-fedora.sh",
+    "testvm/fedora/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.dnf",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dnf"
+   ],
+   "checks": {
+    "pm": "dnf",
+    "rules": {
+     "source": "S-dnf",
+     "loader": "L-bls",
+     "kernel": "K-fed",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": false
+   }
+  },
+  "fedora44-uefi": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-fedora.sh",
+    "testvm/fedora/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.dnf",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dnf"
+   ],
+   "checks": {
+    "pm": "dnf",
+    "rules": {
+     "source": "S-dnf",
+     "loader": "L-bls",
+     "kernel": "K-fed",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": true
+   }
+  },
+  "freebsd14": {
+   "kind": "ssh",
+   "plat": "freebsd",
+   "harness": [
+    "testvm/make-freebsd.sh",
+    "testvm/freebsd/**",
+    "testvm/update/in-guest.sh#FreeBSD"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#freebsd"
+   ],
+   "checks": {
+    "pm": "freebsd",
+    "rules": {
+     "source": "S-fbsd",
+     "loader": "L-fbsd",
+     "kernel": "K-fbsd",
+     "boot": "B-bsd",
+     "mounts": "M-bsd"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "freebsd15": {
+   "kind": "ssh",
+   "plat": "freebsd",
+   "harness": [
+    "testvm/make-freebsd.sh",
+    "testvm/freebsd/**",
+    "testvm/update/in-guest.sh#FreeBSD"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#freebsd"
+   ],
+   "checks": {
+    "pm": "freebsd",
+    "rules": {
+     "source": "S-fbsd",
+     "loader": "L-fbsd",
+     "kernel": "K-fbsd",
+     "boot": "B-bsd",
+     "mounts": "M-bsd"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "freebsd15-geli": {
+   "kind": "ssh",
+   "plat": "freebsd",
+   "harness": [
+    "testvm/make-freebsd.sh",
+    "testvm/freebsd/**",
+    "testvm/update/in-guest.sh#FreeBSD"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#freebsd"
+   ],
+   "checks": {
+    "pm": "freebsd",
+    "rules": {
+     "source": "S-fbsd",
+     "loader": "L-fbsd",
+     "kernel": "K-fbsd",
+     "boot": "B-bsd",
+     "mounts": "M-bsd"
+    },
+    "fw": "uefi",
+    "established": true
+   }
+  },
+  "freebsd15-geli-bios": {
+   "kind": "ssh",
+   "plat": "freebsd",
+   "harness": [
+    "testvm/make-freebsd.sh",
+    "testvm/freebsd/**",
+    "testvm/console-boot.py",
+    "testvm/update/in-guest.sh#FreeBSD",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#freebsd"
+   ],
+   "checks": {
+    "pm": "freebsd",
+    "rules": {
+     "source": "S-fbsd",
+     "loader": "L-fbsd",
+     "kernel": "K-fbsd",
+     "boot": "B-bsd",
+     "mounts": "M-bsd"
+    },
+    "fw": "bios",
+    "established": false
+   },
+   "notes": "docs/design/geli2.md: GELI round 2 (passphrase typed through console-boot.py); established false until its first GuestTest2 run"
+  },
+  "freebsd15-geli-ufs": {
+   "kind": "ssh",
+   "plat": "freebsd",
+   "harness": [
+    "testvm/make-freebsd.sh",
+    "testvm/freebsd/**",
+    "testvm/console-boot.py",
+    "testvm/update/in-guest.sh#FreeBSD",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#freebsd"
+   ],
+   "checks": {
+    "pm": "freebsd",
+    "rules": {
+     "source": "S-fbsd",
+     "loader": "L-fbsd",
+     "kernel": "K-fbsd",
+     "boot": "B-bsd",
+     "mounts": "M-bsd"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "docs/design/geli2.md: GELI round 2 (passphrase typed through console-boot.py); established false until its first GuestTest2 run"
+  },
+  "freebsd15-mirror": {
+   "kind": "ssh",
+   "plat": "freebsd",
+   "harness": [
+    "testvm/make-freebsd.sh",
+    "testvm/freebsd/**",
+    "testvm/update/in-guest.sh#FreeBSD",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#freebsd"
+   ],
+   "checks": {
+    "pm": "freebsd",
+    "rules": {
+     "source": "S-fbsd",
+     "loader": "L-fbsd",
+     "kernel": "K-fbsd",
+     "boot": "B-bsd",
+     "mounts": "M-bsd"
+    },
+    "fw": "bios",
+    "established": false
+   }
+  },
+  "freebsd15-ufs": {
+   "kind": "ssh",
+   "plat": "freebsd",
+   "harness": [
+    "testvm/make-freebsd.sh",
+    "testvm/freebsd/**",
+    "testvm/update/in-guest.sh#FreeBSD"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#freebsd"
+   ],
+   "checks": {
+    "pm": "freebsd",
+    "rules": {
+     "source": "S-fbsd",
+     "loader": "L-fbsd",
+     "kernel": "K-fbsd",
+     "boot": "B-bsd",
+     "mounts": "M-bsd"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "garuda": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-arch.sh",
+    "testvm/arch/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.pacman",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#pacman"
+   ],
+   "checks": {
+    "pm": "pacman",
+    "rules": {
+     "source": "S-pac",
+     "loader": "L-grub",
+     "kernel": "K-pac",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "gentoo": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.portage",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#portage"
+   ],
+   "checks": {
+    "pm": "portage",
+    "rules": {
+     "source": "S-portage",
+     "loader": "L-grub",
+     "kernel": "K-gentoo",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "gentoo-systemd": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.portage",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#portage"
+   ],
+   "checks": {
+    "pm": "portage",
+    "rules": {
+     "source": "S-portage",
+     "loader": "L-grub",
+     "kernel": "K-gentoo",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "gentoo-btrfs": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.portage",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#portage"
+   ],
+   "checks": {
+    "pm": "portage",
+    "rules": {
+     "source": "S-portage",
+     "loader": "L-grub",
+     "kernel": "K-gentoo",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "gentoo-uki": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.portage",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#portage"
+   ],
+   "checks": {
+    "pm": "portage",
+    "rules": {
+     "source": "S-portage",
+     "loader": "L-sd",
+     "kernel": "K-gentoo",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "gentoo-luks": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.portage",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#portage"
+   ],
+   "checks": {
+    "pm": "portage",
+    "rules": {
+     "source": "S-portage",
+     "loader": "L-grub",
+     "kernel": "K-gentoo",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "gentoo-ugrd": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.portage",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#portage"
+   ],
+   "checks": {
+    "pm": "portage",
+    "rules": {
+     "source": "S-portage",
+     "loader": "L-grub",
+     "kernel": "K-gentoo",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "gentoo-sdboot": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.portage",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#portage"
+   ],
+   "checks": {
+    "pm": "portage",
+    "rules": {
+     "source": "S-portage",
+     "loader": "L-sd",
+     "kernel": "K-gentoo",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "ghostbsd26": {
+   "kind": "ssh",
+   "plat": "freebsd",
+   "harness": [
+    "testvm/make-ghostbsd.sh",
+    "testvm/ghostbsd/**",
+    "testvm/update/in-guest.sh#FreeBSD"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#ghostbsd"
+   ],
+   "checks": {
+    "pm": "ghostbsd",
+    "rules": {
+     "source": "S-gbsd",
+     "loader": "L-fbsd",
+     "kernel": "K-fbsd",
+     "boot": "B-bsd",
+     "mounts": "M-bsd"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "ghostbsd26-zfs": {
+   "kind": "ssh",
+   "plat": "freebsd",
+   "harness": [
+    "testvm/make-ghostbsd.sh",
+    "testvm/ghostbsd/**",
+    "testvm/update/in-guest.sh#FreeBSD"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#ghostbsd"
+   ],
+   "checks": {
+    "pm": "ghostbsd",
+    "rules": {
+     "source": "S-gbsd",
+     "loader": "L-fbsd",
+     "kernel": "K-fbsd",
+     "boot": "B-bsd",
+     "mounts": "M-bsd"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "guix15": {
+   "kind": "ssh",
+   "plat": "linux",
+   "timeout_s": 7200,
+   "harness": [
+    "testvm/make-guix.sh",
+    "testvm/guix/**",
+    "testvm/update/in-guest.sh#Guix",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#guix"
+   ],
+   "checks": {
+    "pm": "guix",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-grub",
+     "kernel": "K-none",
+     "boot": "B-none",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "docs/design/guix.md: Guix System 1.5.0, UEFI without Secure Boot (vm-run-options --uefi --no-secure-boot), GPT ESP /boot/efi + swap + ext4 /; in-guest.sh#Guix runs guix pull, reconfigure --allow-downgrades, keeps two generations, gc (~32 min).  K-none and B-none for now: GRUB boots the kernel from /gnu/store (no /boot/vmlinuz for K-deb's count) and Shepherd is an init boot-state.sh doesn't know (it would say init unknown); a K-guix rule and a shepherd arm are later work, and touch every ssh guest's harness.  established false until its first GuestTest2 run"
+  },
+  "guix15-luks": {
+   "kind": "ssh",
+   "plat": "linux",
+   "timeout_s": 7200,
+   "harness": [
+    "testvm/make-guix.sh",
+    "testvm/guix/**",
+    "testvm/update/in-guest.sh#Guix",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#guix"
+   ],
+   "checks": {
+    "pm": "guix",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-grub",
+     "kernel": "K-none",
+     "boot": "B-none",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "docs/design/guix.md guix15-luks: Guix System 1.5.0, UEFI without Secure Boot, GPT ESP /boot/efi + swap + LUKS1 cryptroot holding Btrfs guixroot with @, @home and @gnu, as Guix's installer encrypts (GRUB opens the volume, then the initrd: vm-update types console-passphrase at both prompts).  The same updater and rules as guix15 (K-none, B-none: its notes say why).  established false until its first GuestTest2 run"
+  },
+  "guix15-lvm": {
+   "kind": "ssh",
+   "plat": "linux",
+   "timeout_s": 7200,
+   "harness": [
+    "testvm/make-guix.sh",
+    "testvm/guix/**",
+    "testvm/update/in-guest.sh#Guix",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#guix"
+   ],
+   "checks": {
+    "pm": "guix",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-grub",
+     "kernel": "K-none",
+     "boot": "B-none",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "docs/design/guix.md guix15-lvm and guix15-zfs: Guix System 1.5.0, UEFI without Secure Boot, GPT ESP /boot/efi + swap + LUKS1 cryptroot (as guix15-luks's) holding LVM VG guixvg: LV root ext4 / and LV home XFS /home (lvm-device-mapping in config.scm's mapped-devices); GRUB opens the volume (prefix (lvmid/VG/LV)/boot/grub), then the initrd: vm-update types console-passphrase at both prompts.  The same updater and rules as guix15 (K-none, B-none: its notes say why).  established false until its first GuestTest2 run"
+  },
+  "guix15-zfs": {
+   "kind": "ssh",
+   "plat": "linux",
+   "timeout_s": 7200,
+   "harness": [
+    "testvm/make-guix.sh",
+    "testvm/guix/**",
+    "testvm/update/in-guest.sh#Guix",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#guix"
+   ],
+   "checks": {
+    "pm": "guix",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-grub",
+     "kernel": "K-none",
+     "boot": "B-none",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "docs/design/guix.md guix15-lvm and guix15-zfs: Guix System 1.5.0, UEFI without Secure Boot, GPT ESP /boot/efi + swap + ext4 / + a ZFS pool guixzfs on vda4 (guixzfs/home at /home, guixzfs/data at /data, guixzfs/data/projects), imported and mounted by config.scm's one-shot Shepherd service zfs (Guix has no zfs-service-type); kernel linux-libre-lts, the zfs package's #:linux, its module built in the guest (zfs is #:substitutable? #f, so in-guest.sh#Guix's hold leaves zfs-* out).  The same updater and rules as guix15 (K-none, B-none: its notes say why); a reconfigure that moves zfs or linux-libre-lts builds zfs in the guest, so its update is the longest Guix one.  established false until its first GuestTest2 run"
+  },
+  "guix15-bios": {
+   "kind": "ssh",
+   "plat": "linux",
+   "timeout_s": 7200,
+   "harness": [
+    "testvm/make-guix.sh",
+    "testvm/guix/**",
+    "testvm/update/in-guest.sh#Guix",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#guix"
+   ],
+   "checks": {
+    "pm": "guix",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-grub",
+     "kernel": "K-none",
+     "boot": "B-none",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": false
+   },
+   "notes": "docs/design/guix.md: Guix System 1.5.0, BIOS: GPT with a BIOS boot partition, swap, Btrfs guixroot with @, @home and @gnu (fstab by label); GRUB in the MBR reads /@gnu/store.  The same updater and rules as guix15 (K-none, B-none: its notes say why).  established false until its first GuestTest2 run"
+  },
+  "haiku6": {
+   "kind": "probe",
+   "plat": "haiku",
+   "harness": [
+    "testvm/make-haiku.sh",
+    "testvm/haiku/**",
+    "testvm/update/in-guest.sh#Haiku"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#haiku"
+   ],
+   "checks": {
+    "pm": "haiku",
+    "rules": {
+     "source": "S-haiku",
+     "loader": "L-none",
+     "kernel": "K-haiku",
+     "boot": "B-none",
+     "mounts": "M-haiku"
+    },
+    "fw": "bios",
+    "established": true
+   },
+   "update": "name-only"
+  },
+  "hardenedbsd15": {
+   "kind": "ssh",
+   "plat": "freebsd",
+   "harness": [
+    "testvm/make-hardenedbsd.sh",
+    "testvm/hardenedbsd/**",
+    "testvm/update/in-guest.sh#FreeBSD"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#hbsd"
+   ],
+   "checks": {
+    "pm": "hbsd",
+    "rules": {
+     "source": "S-hbsd",
+     "loader": "L-fbsd",
+     "kernel": "K-fbsd",
+     "boot": "B-bsd",
+     "mounts": "M-bsd"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "hardenedbsd15-zfs": {
+   "kind": "ssh",
+   "plat": "freebsd",
+   "harness": [
+    "testvm/make-hardenedbsd.sh",
+    "testvm/hardenedbsd/**",
+    "testvm/update/in-guest.sh#FreeBSD",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#hbsd"
+   ],
+   "checks": {
+    "pm": "hbsd",
+    "rules": {
+     "source": "S-hbsd",
+     "loader": "L-fbsd",
+     "kernel": "K-fbsd",
+     "boot": "B-bsd",
+     "mounts": "M-bsd"
+    },
+    "fw": "bios",
+    "established": false
+   }
+  },
+  "kali": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-debian.sh",
+    "testvm/debian/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "docs/design/kali.md: kali-rolling built by make-debian.sh --kali (testvm/debian/preseed.cfg), UEFI without Secure Boot (vm-run-options --uefi --no-secure-boot), GRUB in EFI/kali; its one apt source has no -security suite (guest/limits.json); established false until its first GuestTest2 run"
+  },
+  "kdelinux": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "ram_gib": 10,
+   "harness": [
+    "testvm/make-kdelinux.sh",
+    "testvm/kdelinux/**",
+    "stick/add-ssh-key.sh",
+    "testvm/update/in-guest.sh#Linux.sysupdate",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#sysupdate"
+   ],
+   "checks": {
+    "pm": "sysupdate",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-sd",
+     "kernel": "K-uki",
+     "boot": "B-lin",
+     "mounts": "M-none"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "KDE Linux (docs/design/kde-linux.md, K4 and K8): UEFI without Secure Boot (vm-run-options --uefi --no-secure-boot --memory 4096), systemd-boot with a Type #2 UKI a version, an erofs image file a version on the btrfs top level; two versions kept (InstancesMax=2 by an /etc/sysupdate.d override). vm-update's Linux.sysupdate: updatectl update, the newest version booted and its UKI blessed after the reboot (K-uki: one UKI a version, each .osrel's IMAGE_VERSION matched); no package source (S-none), no fstab (M-none). A --try downloads a whole version (~8 GB: 8007 MiB of overlay, 23 min on chopin 2026-12-03), so ram_gib 10. established false until its first GuestTest2 run"
+  },
+  "kinoite44": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-fedora.sh",
+    "testvm/fedora/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.ostree",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#rpm-ostree"
+   ],
+   "checks": {
+    "pm": "rpm-ostree",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-bls",
+     "kernel": "K-ostree",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "kubuntu2604": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-kubuntu.sh",
+    "testvm/realworld/kubuntu-bootstrap.sh",
+    "testvm/realworld/kubuntu-bootstrap-qemu.sh",
+    "testvm/omarchy/type-luks-passphrase.py",
+    "stick/add-ssh-key.sh",
+    "testvm/realworld/backshot1/bs1-common",
+    "testvm/realworld/backshot1/bs1-verify",
+    "testvm/ostree_paths.py",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "Kubuntu 26.04.1 as Calamares 3.3.14 lays out Erase disk + Encrypt system + btrfs (make-kubuntu.sh around realworld/kubuntu-bootstrap.sh, BackShot1's installer replay): ESP, ext4 /boot, LUKS2 luks-<UUID> holding btrfs @, @home, @swap; shim and GRUB from grub-install's NVRAM entry (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOKUBTEST --memory 4096: the install disk's serial, as debconf's grub-efi/install_devices names virtio-BKOKUBTEST-part1); the passphrase typed on ttyS0 (console-passphrase); the harness lists bs1-common, bs1-verify and ostree_paths.py, which only the rehearsal's adopt and drive paths use (KUBUNTU_GUEST stops before them), because check-manifests --spec follows kubuntu-bootstrap-qemu.sh's references and fails without them; established false until its first GuestTest2 run"
+  },
+  "tuxedo": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-tuxedo.sh",
+    "testvm/realworld/tuxedo-bootstrap.sh",
+    "testvm/realworld/tuxedo-bootstrap-qemu.sh",
+    "testvm/omarchy/type-luks-passphrase.py",
+    "stick/add-ssh-key.sh",
+    "testvm/realworld/backshot1/bs1-common",
+    "testvm/realworld/backshot1/bs1-verify",
+    "testvm/ostree_paths.py",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "TUXEDO OS 24.04 (TUXEDO-OS-202610191505.iso, Ubuntu noble base, KDE Plasma) as tux-install.sh lays out the encrypted whole-disk install (make-tuxedo.sh around realworld/tuxedo-bootstrap.sh, BackShot1's installer replay): ext3 /boot, ESP at /boot/efi, LUKS2 crypt_dev_vda3 holding LVM system/root, ext4 /; shim and GRUB from grub-install's NVRAM entry \"TUXEDO OS\" (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOTUXTEST --memory 4096: the install disk's serial and the installer's variable store, with its iPXE WebFAI entry last); the passphrase typed on ttyS0 (console-passphrase); TUXEDO's own apt archive beside Ubuntu's; the harness lists bs1-common, bs1-verify and ostree_paths.py, which only the rehearsal's adopt and drive paths use (TUXEDO_GUEST stops before them), because check-manifests --spec follows tuxedo-bootstrap-qemu.sh's references and fails without them; established false until its first GuestTest2 run"
+  },
+  "ultramarine45": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-ultramarine.sh",
+    "testvm/realworld/ultramarine-bootstrap.sh",
+    "testvm/realworld/ultramarine-bootstrap-qemu.sh",
+    "testvm/omarchy/type-luks-passphrase.py",
+    "stick/add-ssh-key.sh",
+    "testvm/realworld/backshot1/bs1-common",
+    "testvm/realworld/backshot1/bs1-verify",
+    "testvm/ostree_paths.py",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.dnf",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dnf"
+   ],
+   "checks": {
+    "pm": "dnf",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-bls",
+     "kernel": "K-fed",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "Ultramarine Linux 45 (ultramarine-45-live-anaconda-x86_64.iso, KDE edition, a Fedora 45 remix with Terra and RPM Fusion) as Anaconda 45.30's Web UI lays out Use entire disk + Encrypt (make-ultramarine.sh around realworld/ultramarine-bootstrap.sh, BackShot1's install): ESP at /boot/efi, ext4 /boot, LUKS2 luks-<UUID> holding btrfs root and home, swap on zram; shim and GRUB with BLS entries from the installer's NVRAM entry Ultramarine (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOUMTEST --memory 4096); SELinux enforcing; the passphrase typed on ttyS0 (console-passphrase); a mutable dnf system, so vm-update's Linux.dnf updates it (/etc/fedora-release is a link to ultramarine-release, so it removes mcelog, which fails on the AMD hosts); source S-none: S-dnf reads /etc/yum.repos.d/fedora-updates.repo, and Fedora 45's repository files (fedora-repos 45, Terra's, RPM Fusion's, ultramarine.repo) are in /usr/share/dnf5/repos.d, with /etc/yum.repos.d empty (um1's fsmeta), until S-dnf reads that directory too; the harness lists bs1-common, bs1-verify and ostree_paths.py, which only the rehearsal's adopt and drive paths use (ULTRAMARINE_GUEST stops before them), because check-manifests --spec follows ultramarine-bootstrap-qemu.sh's references and fails without them; established false until its first GuestTest2 run"
+  },
+  "leap16": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-opensuse.sh",
+    "testvm/opensuse/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.zypper",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#zypper"
+   ],
+   "checks": {
+    "pm": "zypper",
+    "rules": {
+     "source": "S-zyp",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": false
+   },
+   "notes": "docs/design/leap16.md: openSUSE Leap 16.1 by Agama, UEFI with Secure Boot (vm-run-options --uefi: SUSE's shim), btrfs with snapper, SELinux enforcing; Linux.zypper's Leap arm runs zypper up; established false until its first GuestTest2 run"
+  },
+  "mageia10": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-mageia.sh",
+    "testvm/mageia/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.urpmi",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#urpmi"
+   ],
+   "checks": {
+    "pm": "urpmi",
+    "rules": {
+     "source": "S-mga",
+     "loader": "L-grub",
+     "kernel": "K-mga",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "manjaro": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-arch.sh",
+    "testvm/arch/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.pacman",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#pacman"
+   ],
+   "checks": {
+    "pm": "pacman",
+    "rules": {
+     "source": "S-pac",
+     "loader": "L-grub",
+     "kernel": "K-pac",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false,
+    "kernels_max": 3
+   }
+  },
+  "pearos2611": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-pearos.sh",
+    "testvm/realworld/pearos-bootstrap.sh",
+    "testvm/realworld/pearos-bootstrap-qemu.sh",
+    "testvm/console-boot.py",
+    "stick/add-ssh-key.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.pacman",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#pacman"
+   ],
+   "checks": {
+    "pm": "pacman",
+    "rules": {
+     "source": "S-pac",
+     "loader": "L-grub",
+     "kernel": "K-pac",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "pearOS NiceC0re 2026.11 (Arch, os-release ID=arch; CachyOS's linux-cachyos-lts) as its Calamares 3.4.2 lays out Erase disk + Encrypt system (make-pearos.sh around realworld/pearos-bootstrap.sh, BackShot1's installer replay): ESP at /boot/efi, LUKS1 luks-<UUID> holding ext4 / with /boot inside, no swap; GRUB (EFI/pearOS_NiceC0re, cryptodisk) asks for the passphrase on OVMF's console, typed from console-passphrase, and mkinitcpio's encrypt hook opens the volume with /crypto_keyfile.bin (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --memory 4096); multi-user.target, the rest stock (the user default, the live session's units: reflector rewrites the mirrorlist at boot); established false until its first GuestTest2 run"
+  },
+  "microos": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-opensuse.sh",
+    "testvm/opensuse/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.tukit",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#tukit"
+   ],
+   "checks": {
+    "pm": "tukit",
+    "rules": {
+     "source": "S-zyp",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": false
+   }
+  },
+  "mint22": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-from-live.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "mx25": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-from-live.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "neon24": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-from-live.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": false
+   }
+  },
+  "netbsd11": {
+   "kind": "ssh",
+   "plat": "netbsd",
+   "harness": [
+    "testvm/make-netbsd.sh",
+    "testvm/netbsd/**",
+    "testvm/update/in-guest.sh#NetBSD"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#netbsd"
+   ],
+   "checks": {
+    "pm": "netbsd",
+    "rules": {
+     "source": "S-nbsd",
+     "loader": "L-nbsd",
+     "kernel": "K-nbsd",
+     "boot": "B-bsd",
+     "mounts": "M-bsd"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "nixos2605": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#NixOS",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#nix"
+   ],
+   "checks": {
+    "pm": "nix",
+    "rules": {
+     "source": "S-nix",
+     "loader": "L-grub",
+     "kernel": "K-nix",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "omarchy": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 6144,
+   "notes": "memory 6144 (make-omarchy.sh installs it with 2048): room in RAM for a big update's downloads, which in-guest.sh's Linux.pacman puts in a tmpfs when they would leave the 14 GiB btrfs root under 2 GiB free (2026-12-08: 2.6 GiB downloaded, 3.3 GiB free, 'could not extract ... (Write failed)' in both attempts, GuestTest2 t2v-20261208T0611-2f86 on czerny), so M is 7",
+   "harness": [
+    "testvm/make-omarchy.sh",
+    "testvm/omarchy/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.pacman",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#pacman"
+   ],
+   "checks": {
+    "pm": "pacman",
+    "rules": {
+     "source": "S-pac",
+     "loader": "L-limine",
+     "kernel": "K-pac",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": true
+   }
+  },
+  "oi2610": {
+   "kind": "ssh",
+   "plat": "illumos",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-openindiana.sh",
+    "testvm/openindiana/**",
+    "testvm/update/in-guest.sh#SunOS",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#ips"
+   ],
+   "checks": {
+    "pm": "ips",
+    "rules": {
+     "source": "S-ips",
+     "loader": "L-ill",
+     "kernel": "K-ill",
+     "boot": "B-ill",
+     "mounts": "M-ill"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "memory 4096: pkg update's solver in vm-run's 2 GB swapped for 20-43 min (Solver setup 1231-2566 s, 2026-11-14), and on t2v-20261117T1639-dc6b oi2610 ran out of swap (tmpfs /etc/svc/volatile full) and hung"
+  },
+  "oi2610-bios": {
+   "kind": "ssh",
+   "plat": "illumos",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-openindiana.sh",
+    "testvm/openindiana/**",
+    "testvm/update/in-guest.sh#SunOS",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#ips"
+   ],
+   "checks": {
+    "pm": "ips",
+    "rules": {
+     "source": "S-ips",
+     "loader": "L-ill",
+     "kernel": "K-ill",
+     "boot": "B-ill",
+     "mounts": "M-ill"
+    },
+    "fw": "bios",
+    "established": false
+   },
+   "notes": "memory 4096: pkg update's solver in vm-run's 2 GB swapped for 20-43 min (Solver setup 1231-2566 s, 2026-11-14), and on t2v-20261117T1639-dc6b oi2610 ran out of swap (tmpfs /etc/svc/volatile full) and hung"
+  },
+  "omnios60": {
+   "kind": "ssh",
+   "plat": "illumos",
+   "harness": [
+    "testvm/make-omnios.sh",
+    "testvm/omnios/**",
+    "testvm/update/in-guest.sh#SunOS",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#ips"
+   ],
+   "checks": {
+    "pm": "ips",
+    "rules": {
+     "source": "S-ips",
+     "loader": "L-ill",
+     "kernel": "K-ill",
+     "boot": "B-ill",
+     "mounts": "M-ill"
+    },
+    "fw": "bios",
+    "established": false
+   }
+  },
+  "omnios60-mirror": {
+   "kind": "ssh",
+   "plat": "illumos",
+   "harness": [
+    "testvm/make-omnios.sh",
+    "testvm/omnios/**",
+    "testvm/update/in-guest.sh#SunOS",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#ips"
+   ],
+   "checks": {
+    "pm": "ips",
+    "rules": {
+     "source": "S-ips",
+     "loader": "L-ill",
+     "kernel": "K-ill",
+     "boot": "B-ill",
+     "mounts": "M-ill"
+    },
+    "fw": "bios",
+    "established": false
+   }
+  },
+  "openbsd8": {
+   "kind": "ssh",
+   "plat": "openbsd",
+   "harness": [
+    "testvm/make-openbsd.sh",
+    "testvm/openbsd/**",
+    "testvm/update/in-guest.sh#OpenBSD"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#openbsd"
+   ],
+   "checks": {
+    "pm": "openbsd",
+    "rules": {
+     "source": "S-obsd",
+     "loader": "L-obsd",
+     "kernel": "K-obsd",
+     "boot": "B-obsd",
+     "mounts": "M-bsd"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "openbsd8-crypt": {
+   "kind": "ssh",
+   "plat": "openbsd",
+   "harness": [
+    "testvm/make-openbsd.sh",
+    "testvm/openbsd/**",
+    "testvm/update/in-guest.sh#OpenBSD",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#openbsd"
+   ],
+   "checks": {
+    "pm": "openbsd",
+    "rules": {
+     "source": "S-obsd",
+     "loader": "L-obsd",
+     "kernel": "K-obsd",
+     "boot": "B-obsd",
+     "mounts": "M-bsd"
+    },
+    "fw": "bios",
+    "established": false
+   },
+   "notes": "docs/design/openbsd-crypto.md: openbsd8 with its root disklabel inside a softraid CRYPTO volume (sd1 on chunk sd0a); vm-update types vms/openbsd8-crypt/console-passphrase at /boot's Passphrase: prompt on the serial console; the qcow2 is named openbsd8.qcow2 in its folder; established false until its first GuestTest2 run"
+  },
+  "pclinuxos": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/**",
+    "testvm/update/in-guest.sh#Linux.pclos",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dnf-pclos"
+   ],
+   "checks": {
+    "pm": "dnf-pclos",
+    "rules": {
+     "source": "S-dnf-pclos",
+     "loader": "L-grub",
+     "kernel": "K-pclos",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "pclinuxos-bios": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/**",
+    "testvm/update/in-guest.sh#Linux.pclos",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dnf-pclos"
+   ],
+   "checks": {
+    "pm": "dnf-pclos",
+    "rules": {
+     "source": "S-dnf-pclos",
+     "loader": "L-grub",
+     "kernel": "K-pclos",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": false
+   }
+  },
+  "pikaos4": {
+   "kind": "ssh",
+   "plat": "linux",
+   "ram_gib": 10,
+   "harness": [
+    "testvm/make-pikaos.sh",
+    "testvm/pika/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-none",
+     "kernel": "K-pika",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "pikaos4-luks": {
+   "kind": "ssh",
+   "plat": "linux",
+   "ram_gib": 10,
+   "harness": [
+    "testvm/make-pikaos.sh",
+    "testvm/pika/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-none",
+     "kernel": "K-pika",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "pop24": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-from-live.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-sd",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": true
+   },
+   "ram_gib": 12
+  },
+  "proxmox9": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-proxmox.sh",
+    "testvm/proxmox/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-pve",
+     "kernel": "K-pve",
+     "boot": "B-lin",
+     "mounts": "M-zfs"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "memory 4096: at vm-run's 2048 (no swap, ZFS root) the update ran out of memory, pve-manager's restarts holding old and new pvedaemon/pveproxy workers at once, 1.6 GB anon; the OOM killer took pvedaemon, pveproxy workers and root's user manager mid-apt-get (t2v-20261204T0725-2db8)"
+  },
+  "proxmox9-mirror": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-proxmox.sh",
+    "testvm/proxmox/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-pve",
+     "kernel": "K-pve",
+     "boot": "B-lin",
+     "mounts": "M-zfs"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "memory 4096: at vm-run's 2048 (no swap, ZFS root) the update ran out of memory, pve-manager's restarts holding old and new pvedaemon/pveproxy workers at once, 1.6 GB anon; the OOM killer took pvedaemon, pveproxy workers and root's user manager mid-apt-get (t2v-20261204T0725-2db8)"
+  },
+  "qubes43": {
+   "kind": "qubes",
+   "plat": "qubes",
+   "timeout_s": 7200,
+   "ram_gib": 4,
+   "memory": 10240,
+   "harness": [
+    "testvm/make-qubes.sh",
+    "testvm/qubes/**",
+    "testvm/test2/guest/probe-qubes.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#qubes"
+   ],
+   "checks": {
+    "pm": "qubes",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-none",
+     "kernel": "K-none",
+     "boot": "B-none",
+     "mounts": "M-none"
+    },
+    "fw": "uefi",
+    "established": true
+   },
+   "update": false,
+   "notes": "docs/design/qubes.md: Qubes OS 4.3, dom0 with no network, so no SSH (vms/qubes43/no-ssh: refreshed by a reinstall, make-qubes.sh, never vm-update). probe-qubes.sh: make-qubes.sh --check-only (the check boot, nested Xen with QEMU's amd-iommu, its -snapshot in RAM), which must end in BKO-QUBES-CHECK DONE PASS, then make-qubes.sh --check for image:current. memory 10240 is the guest's RAM (make-qubes.sh's MEMORY), so M 11; ram_gib 4 (est., not measured: the check boot's writes, five qubes started once, est. 1-3 GiB). Placement needs no flag of its own: M 11 is over the ceilings of choubox (Intel, no amd-iommu; 7.0) and czerny (10.1), and probe-qubes.sh refuses a host without kvm_amd nested=1 as a harness fault. timeout_s: over make-qubes.sh's CHECK_TIMEOUT (5400)."
+  },
+  "redox": {
+   "kind": "redox",
+   "plat": "redox",
+   "harness": [
+    "testvm/make-redox.sh",
+    "testvm/redox/**",
+    "testvm/test2/guest/probe-redox.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#redox"
+   ],
+   "checks": {
+    "pm": "redox",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-none",
+     "kernel": "K-none",
+     "boot": "B-none",
+     "mounts": "M-none"
+    },
+    "fw": "q35",
+    "established": true
+   },
+   "update": false
+  },
+  "rocky10": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-rocky.sh",
+    "testvm/rocky/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.dnf",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dnf"
+   ],
+   "checks": {
+    "pm": "dnf",
+    "rules": {
+     "source": "S-dnf",
+     "loader": "L-bls",
+     "kernel": "K-fed",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "rocky10-lvm": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-rocky.sh",
+    "testvm/rocky/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.dnf",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dnf"
+   ],
+   "checks": {
+    "pm": "dnf",
+    "rules": {
+     "source": "S-dnf",
+     "loader": "L-bls",
+     "kernel": "K-fed",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "rocky10-raid5": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-rocky.sh",
+    "testvm/rocky/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.dnf",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dnf"
+   ],
+   "checks": {
+    "pm": "dnf",
+    "rules": {
+     "source": "S-dnf",
+     "loader": "L-bls",
+     "kernel": "K-fed",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": false
+   }
+  },
+  "rocky10-thinlvm": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-rocky.sh",
+    "testvm/rocky/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.dnf",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#dnf"
+   ],
+   "checks": {
+    "pm": "dnf",
+    "rules": {
+     "source": "S-dnf",
+     "loader": "L-bls",
+     "kernel": "K-fed",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": false
+   }
+  },
+  "sculpt2610": {
+   "kind": "sculpt",
+   "plat": "sculpt",
+   "harness": [
+    "testvm/make-sculpt.sh",
+    "testvm/sculpt-update",
+    "testvm/test2/guest/probe-sculpt.sh",
+    "testvm/test2/guest/update-sculpt.sh",
+    "testvm/sculpt-check.sh",
+    "testvm/haiku/drive.py"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#sculpt"
+   ],
+   "checks": {
+    "pm": "sculpt",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-none",
+     "kernel": "K-none",
+     "boot": "B-none",
+     "mounts": "M-none"
+    },
+    "fw": "q35",
+    "established": true
+   }
+  },
+  "solus49": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-solus.sh",
+    "testvm/solus/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.eopkg",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#eopkg"
+   ],
+   "checks": {
+    "pm": "eopkg",
+    "rules": {
+     "source": "S-eopkg",
+     "loader": "L-cbm",
+     "kernel": "K-cbm",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": false
+   }
+  },
+  "slackware15": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.slackpkg",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#slackpkg"
+   ],
+   "checks": {
+    "pm": "slackpkg",
+    "rules": {
+     "source": "S-slackpkg",
+     "loader": "L-lilo",
+     "kernel": "K-slackware",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": false
+   }
+  },
+  "slackware15-uefi": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.slackpkg",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#slackpkg"
+   ],
+   "checks": {
+    "pm": "slackpkg",
+    "rules": {
+     "source": "S-slackpkg",
+     "loader": "L-elilo",
+     "kernel": "K-slackware",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   }
+  },
+  "tumbleweed": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-opensuse.sh",
+    "testvm/opensuse/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.zypper",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#zypper"
+   ],
+   "checks": {
+    "pm": "zypper",
+    "rules": {
+     "source": "S-zyp",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "truenas25": {
+   "kind": "probe",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-truenas.sh",
+    "testvm/truenas/**",
+    "testvm/truenas-update",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#truenas"
+   ],
+   "checks": {
+    "pm": "truenas",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-zfs"
+    },
+    "fw": "uefi",
+    "established": true
+   },
+   "update": false,
+   "notes": "docs/design/truenas.md: TrueNAS CE 25.10; apt is off and no-vm-update refuses --try and the real update, so a probe boot only (vm-update --probe: check-image.sh before, no in-guest.sh); updates are rebuilds with a newer .update file (make-truenas.sh), staleness by testvm/truenas-update --check.  memory 4096: the middleware wants more than vm-run's 2048.  established true, as haiku6's: a probe never runs new-guest.sh"
+  },
+  "truenas25-mirror": {
+   "kind": "probe",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-truenas.sh",
+    "testvm/truenas/**",
+    "testvm/truenas-update",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#truenas"
+   ],
+   "checks": {
+    "pm": "truenas",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-zfs"
+    },
+    "fw": "bios",
+    "established": true
+   },
+   "update": false,
+   "notes": "docs/design/truenas.md: TrueNAS CE 25.10, BIOS: boot-pool a two-disk mirror plus data pool tank on a third disk (vm-run-options --disk truenas25-mirror-b.qcow2 --disk truenas25-mirror-data.qcow2 --disk-serials BKOTN0,BKOTN1,BKOTN2); a probe boot only, as truenas25's (its notes say why); in the vm-store since 2026-11-27 (docs/design/img-speed.md F5), so copland, cage and czerny hold it beside Chopin and Cinqcent (choubox does not)"
+  },
+  "steamos3": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "update": false,
+   "harness": [
+    "testvm/make-steamos.sh",
+    "testvm/steamos/**",
+    "testvm/update/in-guest.sh#Linux.steamos",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#steamos"
+   ],
+   "checks": {
+    "pm": "steamos",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-none",
+     "kernel": "K-steamos",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "SteamOS 3 (docs/design/steamos.md S5 and S8): UEFI without Secure Boot (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-bus nvme --memory 4096), steamcl and a GRUB a slot, two slots. vm-update's Linux.steamos: steamos-update writes the other slot's image, the reboot must come up in it (K-steamos: one kernel a slot in each rootfs's /boot). No package source (S-none). update false: only a --try, on an overlay, never an update round, because a merge writes image-state and vm-store publish --changed would then take the guest, which Valve's EULA keeps out of the vm-store (Decision 13); it is rebuilt by make-steamos.sh instead. The guest is only in Chopin's and Cinqcent's vms/. established false until its first GuestTest2 run"
+  },
+  "tinyhat64": {
+   "kind": "probe",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-tinyhat.sh",
+    "testvm/tinyhat/**",
+    "testvm/tinyhat-update",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [],
+   "checks": {
+    "pm": "tinyhat",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-none",
+     "kernel": "K-tinyhat",
+     "boot": "B-lin",
+     "mounts": "M-none"
+    },
+    "fw": "uefi",
+    "established": true
+   },
+   "update": false,
+   "notes": "docs/design/tinyhat.md (TH4, TH7): Tiny Hat 1.0.9 x86_64, UEFI without Secure Boot (vm-run-options --uefi --no-secure-boot --memory 2048); no updates between releases (pacman -Syu is refused by upstream), so vm-update refuses it by name (NOT_UPDATED) except --probe: a probe boot only (check-image.sh before, no in-guest.sh), as truenas25's; a new release is a rebuild (make-tinyhat.sh, testvm/tinyhat-update --check says when to re-pin). K-tinyhat: the one kernel is TINYHAT's boot/vmlinuz with its modules in the squashfs; no apt source (S-none), GRUB's grub.cfg is the image's own and not a package's (L-none), /etc/fstab is comments only (M-none). established true, as truenas25's: a probe never runs new-guest.sh"
+  },
+  "ubuntu24": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-ubuntu.sh",
+    "testvm/ubuntu/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-zfs"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "ubuntu24-uefi": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-ubuntu.sh",
+    "testvm/ubuntu/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": false
+   }
+  },
+  "ubuntu24-luks": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-ubuntu.sh",
+    "testvm/ubuntu/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": false
+   }
+  },
+  "ubuntu26-arm64": {
+   "kind": "ssh",
+   "plat": "linux-arm64",
+   "harness": [
+    "testvm/make-ubuntu.sh",
+    "testvm/ubuntu/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": false
+   },
+   "notes": "docs/design/arm64.md A5/A6: an arm64 guest on Bigfoot, its builder's --arch arm64; established false until its first GuestTest2 run there"
+  },
+  "ubuntu26-luks": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-ubuntu.sh",
+    "testvm/ubuntu/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": false
+   }
+  },
+  "ubuntu26-raid": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-ubuntu.sh",
+    "testvm/ubuntu/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": false
+   }
+  },
+  "ubuntu26-uefi": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-ubuntu.sh",
+    "testvm/ubuntu/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": true
+   }
+  },
+  "ubuntu26-zfs": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-ubuntu.sh",
+    "testvm/ubuntu/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-zfs"
+    },
+    "fw": "uefi-sb",
+    "established": true
+   }
+  },
+  "ubuntu26-zfsmirror": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-ubuntu.sh",
+    "testvm/ubuntu/**",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-zfs"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "uc24": {
+   "kind": "ssh",
+   "plat": "linux",
+   "fresh_install": false,
+   "harness": [
+    "testvm/make-ubuntu-core.sh",
+    "testvm/ubuntu-core/**",
+    "testvm/hosts.json",
+    "testvm/update/in-guest.sh#Linux.snapcore",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#snap"
+   ],
+   "checks": {
+    "pm": "snap",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-none",
+     "kernel": "K-snapcore",
+     "boot": "B-lin",
+     "mounts": "M-none"
+    },
+    "fw": "uefi-sb",
+    "established": false
+   },
+   "notes": "docs/design/ubuntu-core.md: Ubuntu Core 24, no TPM, not encrypted (vm-run-options --uefi --memory 2048); Linux.snapcore runs snapd's refresh and ends before Linux.common; snapd owns GRUB on ubuntu-boot (L-none, K-snapcore checks kernel.efi), there is no fstab of the four roots (M-none) and no apt source (S-none); established false until its first GuestTest2 run"
+  },
+  "vanilla3": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-vanilla.sh",
+    "testvm/vanilla/**",
+    "testvm/update/in-guest.sh#Linux.abroot",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#abroot"
+   ],
+   "checks": {
+    "pm": "abroot",
+    "rules": {
+     "source": "S-none",
+     "loader": "L-none",
+     "kernel": "K-abroot",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi-sb",
+    "established": false
+   }
+  },
+  "void-musl": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-bootstrap.sh",
+    "testvm/bootstrap/**",
+    "testvm/pclinuxos/install.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.xbps",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#xbps"
+   ],
+   "checks": {
+    "pm": "xbps",
+    "rules": {
+     "source": "S-xbps",
+     "loader": "L-grub",
+     "kernel": "K-void",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": true
+   }
+  },
+  "void-zbm": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-void-zfs.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.xbps",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#xbps"
+   ],
+   "checks": {
+    "pm": "xbps",
+    "rules": {
+     "source": "S-xbps",
+     "loader": "L-zbm",
+     "kernel": "K-void",
+     "boot": "B-lin",
+     "mounts": "M-zfs"
+    },
+    "kernels_max": 3,
+    "zbm_images": {
+     "VMLINUZ.EFI": "d4c2af93db661730e74d923c712a699c3d9f05681329c4db4d3ca2bfb6cdf84b",
+     "VMLINUZ-BACKUP.EFI": "d4c2af93db661730e74d923c712a699c3d9f05681329c4db4d3ca2bfb6cdf84b"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "docs/design/zfsbootmenu.md: glibc Void on a ZFS root booted by ZFSBootMenu through its own NVRAM entry (vm-run-options --guest-vars uefi-vars.fd); L-zbm holds the ESP's EFI/ZBM images to the builder's (make-void-zfs.sh's zbm-kcl'd v3.1.0 release EFI, SOURCE_DATE_EPOCH-stamped), each boot environment's kernels and initramfs, BE void booted on its newest kernel, and hostid 00bab10c; kernels_max 3: two kernel series in BE void (linux and linux7.2), and vkpurge keeps the running one through an update"
+  },
+  "void-zbm-enc": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-void-zfs.sh",
+    "testvm/console-boot.py",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.xbps",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#xbps"
+   ],
+   "checks": {
+    "pm": "xbps",
+    "rules": {
+     "source": "S-xbps",
+     "loader": "L-zbm",
+     "kernel": "K-void",
+     "boot": "B-lin",
+     "mounts": "M-zfs"
+    },
+    "kernels_max": 3,
+    "zbm_images": {
+     "VMLINUZ.EFI": "d4c2af93db661730e74d923c712a699c3d9f05681329c4db4d3ca2bfb6cdf84b",
+     "VMLINUZ-BACKUP.EFI": "d4c2af93db661730e74d923c712a699c3d9f05681329c4db4d3ca2bfb6cdf84b"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "docs/design/zfsbootmenu.md: glibc Void on a ZFS root booted by ZFSBootMenu through its own NVRAM entry (vm-run-options --guest-vars uefi-vars.fd); L-zbm holds the ESP's EFI/ZBM images to the builder's (make-void-zfs.sh's zbm-kcl'd v3.1.0 release EFI, SOURCE_DATE_EPOCH-stamped), each boot environment's kernels and initramfs, BE void booted on its newest kernel, and hostid 00bab10c; kernels_max 3: two kernel series in BE void (linux and linux7.2), and vkpurge keeps the running one through an update; vm-update types vms/void-zbm-enc/zfs-passphrase at ZBM's prompt (its PROMPT pattern), and check-image.sh's read-only mount of BE void-6.18 needs zroot's key, loaded at boot"
+  },
+  "zorin18": {
+   "kind": "ssh",
+   "plat": "linux",
+   "harness": [
+    "testvm/make-from-live.sh",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "bios",
+    "established": true
+   },
+   "ram_gib": 13
+  },
+  "debian14": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-debian14.sh",
+    "testvm/realworld/debian14-bootstrap.sh",
+    "testvm/realworld/debian14-bootstrap-qemu.sh",
+    "testvm/omarchy/type-luks-passphrase.py",
+    "testvm/console-boot.py",
+    "stick/add-ssh-key.sh",
+    "testvm/realworld/backshot1/bs1-common",
+    "testvm/realworld/backshot1/bs1-verify",
+    "testvm/ostree_paths.py",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "Debian 14 forky (testing, from the 2026-12-14 weekly debian-testing-amd64-netinst.iso that debian14-bootstrap.sh pins) as BackShot1's debian14-bootstrap.sh installs it (make-debian14.sh around realworld/debian14-bootstrap-qemu.sh's DEBIAN14_GUEST mode): ESP, plain ext4 /boot, LUKS2 vda3_crypt holding XFS /, LUKS2 vda4_crypt holding btrfs /home, LUKS2 vda5_crypt holding the ZFS data pool tank (zfs-dkms; no zfs-initramfs), swap; shim and GRUB through grub-install's NVRAM entry debian (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKODEB14TEST --memory 4096; d-i makes no EFI/BOOT copy); ifupdown names enp0s2; cryptroot's askpass asks for the root on /dev/console (ttyS0) and console-boot.py, or vm-update, types console-passphrase, /home and tank open by their key files in crypttab; apt's sources forky, forky-security and forky-updates, so S-apt; mounts M-lin, not M-zfs: the root is XFS and tank a data pool; vm-update's Linux.apt updates it (testing moves every day, so zfs-dkms must build for each new kernel); the harness lists bs1-common, bs1-verify and ostree_paths.py, which only the rehearsal's adopt and drive paths use (DEBIAN14_GUEST stops before them), because check-manifests --spec follows debian14-bootstrap-qemu.sh's references; established false until its first GuestTest2 run"
+  },
+  "lubuntu2604": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-lubuntu.sh",
+    "testvm/realworld/lubuntu-bootstrap.sh",
+    "testvm/realworld/lubuntu-bootstrap-qemu.sh",
+    "testvm/omarchy/type-luks-passphrase.py",
+    "stick/add-ssh-key.sh",
+    "testvm/realworld/backshot1/bs1-common",
+    "testvm/realworld/backshot1/bs1-verify",
+    "testvm/ostree_paths.py",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "Lubuntu 26.04.1 LTS as Calamares 3.3.14 lays out Erase disk + Encrypt system with the default ext4 (make-lubuntu.sh around realworld/lubuntu-bootstrap.sh, BackShot1's installer replay, in realworld/lubuntu-bootstrap-qemu.sh's LUBUNTU_GUEST mode): ESP, ext4 /boot (lubuntu_boot), LUKS2 luks-<UUID> holding ext4 / (lubuntu_2604) with a /swapfile; dracut's initramfs (systemd-cryptsetup), shim and GRUB from grub-install's NVRAM entry ubuntu (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOLUBTEST --memory 4096: the install disk's serial, as debconf's grub-efi/install_devices names virtio-BKOLUBTEST-part1); Plymouth off, so systemd-ask-password-console asks on ttyS0 and console-boot.py types console-passphrase; the harness lists bs1-common, bs1-verify and ostree_paths.py, which only the rehearsal's adopt and drive paths use (LUBUNTU_GUEST stops before them), because check-manifests --spec follows lubuntu-bootstrap-qemu.sh's references and fails without them; established false until its first GuestTest2 run"
+  }
+ }
+}

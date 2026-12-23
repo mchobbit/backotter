@@ -1,0 +1,6 @@
+#!/bin/sh
+# The tests' stand-in sudo (first in PATH when OG2_TEST_SUDO is unset): `sudo -n CMD...` runs
+# CMD as the caller.  Anything but -n first is refused, as a real `sudo -n` without a rule would.
+[ "${1:-}" = -n ] || { echo "sudo.fake: only -n" >&2; exit 1; }
+shift
+exec "$@"

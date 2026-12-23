@@ -1,0 +1,1589 @@
+//! A `bko-holt dump` read back: the contract checks, and typed views of the
+//! parts `load` rebuilds.  Everything else stays in the JSON (`Layout::v`),
+//! read where it's needed.
+
+use crate::json::Value;
+
+/// The formats `load` reads: this tool's, and the same document from before
+/// the rename (bko-laydump 0.1).
+pub const FORMATS: [&str; 2] = [crate::report::FORMAT, crate::report::FORMAT_OLD];
+pub const SCHEMA: u64 = 1;
+/// Every dump schema `load` reads: the api document's `dump_schemas`, which
+/// an image build copies into the stick's marker, so the backup tool can
+/// warn when a stick can't read a machine's dump (holt-json.md's open
+/// question 11).
+pub const DUMP_SCHEMAS: &[u64] = &[SCHEMA];
+
+/// `DUMP_SCHEMAS` in words: "schema 1", or "schemas 1, 2".
+fn schemas_read() -> String {
+    let l: Vec<String> = DUMP_SCHEMAS.iter().map(u64::to_string).collect();
+    format!(
+        "schema{} {}",
+        if l.len() == 1 { "" } else { "s" },
+        l.join(", ")
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableKind {
+    Gpt,
+    Mbr,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Table {
+    pub kind: TableKind,
+    /// The disk GUID (GPT) or the 32-bit disk signature as "0x1234abcd" (MBR).
+    pub id: Option<String>,
+    pub first_usable_lba: Option<u64>,
+    pub last_usable_lba: Option<u64>,
+    /// GPT's backup header, where the source had it (its last sector, but
+    /// on a disk grown without moving the table).
+    pub backup_lba: Option<u64>,
+    pub entry_count: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Part {
+    pub number: u32,
+    /// Its kernel name on the source (vda1, nvme0n1p2).
+    pub name: String,
+    pub start_lba: u64,
+    pub sectors: u64,
+    /// A GPT type GUID, or an MBR type as "0x83".
+    pub ptype: String,
+    pub uuid: Option<String>,
+    pub label: Option<String>,
+    pub attributes: u64,
+    pub bootable: bool,
+    pub extended: bool,
+    pub logical: bool,
+    pub content: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Disk {
+    pub name: String,
+    pub size_bytes: u64,
+    pub sector_size: u64,
+    pub model: Option<String>,
+    pub serial: Option<String>,
+    pub wwid: Option<String>,
+    pub table: Option<Table>,
+    pub parts: Vec<Part>,
+    /// What's on the whole disk when it has no table (a pool member, a PV).
+    pub content: Value,
+    /// Whether the disk holds anything at all; an empty one needs no target.
+    pub used: bool,
+}
+
+impl Disk {
+    pub fn describe(&self) -> String {
+        let mut s = format!("{} ({}", self.name, crate::report::human(self.size_bytes));
+        if let Some(m) = &self.model {
+            s += &format!(", {m}");
+        }
+        if let Some(n) = &self.serial {
+            s += &format!(", serial {n}");
+        }
+        s + ")"
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Layout {
+    pub v: Value,
+    pub disks: Vec<Disk>,
+}
+
+fn s(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+fn b(v: &Value, k: &str) -> bool {
+    v.get(k).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// The key of OpenRC dmcrypt's `swap=` entry E with no `key=`: its
+/// cryptsetup `options=` (dmcrypt's default `-c aes -h sha1 -d
+/// /dev/urandom` when there are none) name it with `-d`/`--key-file`.
+/// None for a `target=`, a `key=`, or options naming no key file (a
+/// passphrase at every boot).
+fn dmcrypt_swap_key(e: &Value) -> Option<String> {
+    if s(e, "type").as_deref() != Some("swap") || s(e, "key_file").is_some() {
+        return None;
+    }
+    let opts = s(e, "cryptsetup_options").unwrap_or_else(|| "-c aes -h sha1 -d /dev/urandom".into());
+    let mut key = None;
+    let mut w = opts.split_whitespace();
+    while let Some(o) = w.next() {
+        if o == "-d" || o == "--key-file" {
+            key = w.next().map(str::to_string);
+        } else if let Some(k) = o.strip_prefix("--key-file=") {
+            key = Some(k.to_string());
+        } else if let Some(k) = o.strip_prefix("-d").filter(|k| !k.is_empty()) {
+            key = Some(k.to_string());
+        }
+    }
+    key
+}
+
+/// `"0x0000000000000001"` or a number.
+fn attrs(v: &Value) -> u64 {
+    match v.get("attributes") {
+        Some(Value::Str(t)) => u64::from_str_radix(t.trim_start_matches("0x"), 16).unwrap_or(0),
+        Some(x) => x.as_u64().unwrap_or(0),
+        None => 0,
+    }
+}
+
+fn table(v: &Value) -> Option<Table> {
+    let kind = match v.get("type").and_then(Value::as_str)? {
+        "gpt" => TableKind::Gpt,
+        "dos" | "mbr" => TableKind::Mbr,
+        _ => return None,
+    };
+    let id = match kind {
+        TableKind::Gpt => s(v, "disk_guid"),
+        // dump writes the MBR signature as bare hex ("ffe14ceb"); sfdisk
+        // wants it with 0x, or reads it as decimal.
+        TableKind::Mbr => match v.get("disk_signature") {
+            Some(Value::Str(t)) => u32::from_str_radix(t.trim_start_matches("0x"), 16)
+                .ok()
+                .map(|n| format!("0x{n:08x}")),
+            Some(x) => x.as_u64().map(|n| format!("0x{n:08x}")),
+            None => None,
+        },
+    };
+    Some(Table {
+        kind,
+        id,
+        first_usable_lba: v.get_u64_lenient("first_usable_lba"),
+        last_usable_lba: v.get_u64_lenient("last_usable_lba"),
+        backup_lba: v.get_u64_lenient("backup_lba"),
+        entry_count: v.get_u64_lenient("entry_count"),
+    })
+}
+
+fn part(v: &Value, sector: u64) -> Option<Part> {
+    let start_lba = v
+        .get_u64_lenient("start_lba")
+        .or_else(|| v.get_u64_lenient("start_bytes").map(|b| b / sector))?;
+    let sectors = v
+        .get_u64_lenient("sectors")
+        .or_else(|| v.get_u64_lenient("size_bytes").map(|b| b / sector))?;
+    let ptype = match v.get("type") {
+        Some(Value::Str(t)) => t.clone(),
+        Some(x) => format!("0x{:02x}", x.as_u64().unwrap_or(0)),
+        None => return None,
+    };
+    Some(Part {
+        number: v.get_u64_lenient("number")? as u32,
+        name: s(v, "name").unwrap_or_default(),
+        start_lba,
+        sectors,
+        ptype,
+        uuid: s(v, "uuid"),
+        label: s(v, "partlabel").filter(|l| !l.is_empty()),
+        attributes: attrs(v),
+        bootable: b(v, "bootable"),
+        extended: b(v, "extended"),
+        logical: b(v, "logical"),
+        content: v.get("content").cloned().unwrap_or(Value::Null),
+    })
+}
+
+/// The storage sections whose entries are block devices with partitions,
+/// in the order load walks them.
+const DEVICE_SECTIONS: [&str; 3] = ["disks", "md_arrays", "dm_devices"];
+
+/// Every device of layout V: storage's disks, md arrays and dm devices,
+/// each followed by its partitions.
+pub fn all_devices(v: &Value) -> impl Iterator<Item = &Value> {
+    DEVICE_SECTIONS
+        .iter()
+        .flat_map(move |sect| {
+            v.at(&["storage", sect])
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+        })
+        .flat_map(|d| {
+            std::iter::once(d).chain(
+                d.get("partitions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten(),
+            )
+        })
+}
+
+/// The first of `all_devices(V)` named NAME.
+pub fn find_device<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
+    all_devices(v).find(|d| d.get("name").and_then(Value::as_str) == Some(name))
+}
+
+/// Every block device's entry of layout V by its kernel name on the source:
+/// disks, their partitions, md arrays, device-mapper devices and OpenBSD's
+/// softraid volumes.
+pub(crate) fn device_in<'a>(v: &'a Value, name: &str) -> Option<&'a Value> {
+    for sect in ["disks", "md_arrays", "dm_devices", "softraid_volumes"] {
+        for d in v
+            .at(&["storage", sect])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if d.get("name").and_then(Value::as_str) == Some(name) {
+                return Some(d);
+            }
+            // A BSD disklabel's partitions (other/) are the disk's too.
+            for k in ["partitions", "label_partitions"] {
+                for p in d.get(k).and_then(Value::as_array).into_iter().flatten() {
+                    if p.get("name").and_then(Value::as_str) == Some(name) {
+                        return Some(p);
+                    }
+                }
+            }
+            // A GELI provider (FreeBSD's vtbd0p3.eli): its record, whose
+            // content is what's inside it.
+            for p in std::iter::once(d).chain(
+                d.get("partitions")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten(),
+            ) {
+                if p.at(&["geli", "provider"]).and_then(Value::as_str) == Some(name) {
+                    return p.get("geli");
+                }
+            }
+        }
+    }
+    None
+}
+
+/// F on each of `all_devices(V)`, in the same order, for writing: a device
+/// before its partitions (which F may have changed).
+pub fn for_each_device_mut(v: &mut Value, mut f: impl FnMut(&mut Value)) {
+    for sect in DEVICE_SECTIONS {
+        for d in v
+            .at_mut(&["storage", sect])
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            f(d);
+            for p in d
+                .get_mut("partitions")
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                f(p);
+            }
+        }
+    }
+}
+
+/// A dump from before `rewrite-1`'s fix resolved a UEFI boot entry's
+/// partition (`boot.efi.entries[].partition.device`) on GPT only: an entry
+/// on a dos disk (HD(N,MBR,SIGNATURE,...)) has `device` null, so load made
+/// no entry for it.  Each such entry on a primary partition (1-4) gets the
+/// partition of the one layout disk whose `disk_signature` is SIGNATURE,
+/// as `efi::boot_json` now resolves it (the kernel's SIGNATURE-NN).
+fn mbr_efi_entry_devices(v: &mut Value, disks: &[Disk]) {
+    let Some(entries) = v
+        .at_mut(&["boot", "efi", "entries"])
+        .and_then(Value::as_array_mut)
+    else {
+        return;
+    };
+    for e in entries {
+        let Some(p) = e.get_mut("partition") else {
+            continue;
+        };
+        if s(p, "table").as_deref() != Some("dos")
+            || !p.get("device").is_none_or(Value::is_null)
+        {
+            continue;
+        }
+        let (Some(sig), Some(num)) = (
+            s(p, "uuid").and_then(|u| u32::from_str_radix(&u, 16).ok()),
+            p.get_u64_lenient("number"),
+        ) else {
+            continue;
+        };
+        if sig == 0 || !(1..=4).contains(&num) {
+            continue;
+        }
+        let id = format!("0x{sig:08x}");
+        let mut on = disks.iter().filter(|d| {
+            d.table
+                .as_ref()
+                .is_some_and(|t| t.kind == TableKind::Mbr && t.id.as_deref() == Some(id.as_str()))
+        });
+        let (Some(d), None) = (on.next(), on.next()) else {
+            continue;
+        };
+        if let Some(part) = d.parts.iter().find(|x| u64::from(x.number) == num) {
+            p.put("device", part.name.as_str());
+        }
+    }
+}
+
+/// A dump from before `r2stacks-1`'s fix may give an LVM physical volume on
+/// an md array with metadata 1.0 or 0.90 (whose data starts at its members'
+/// start) as one of the array's members: LVM refuses an md member, so the
+/// array is the PV.  Each such `device` becomes the array that has it as a
+/// member and shows the same PV's label itself.
+fn pv_on_md_member(v: &mut Value) {
+    // (member, array, the PV id the array shows)
+    let mut array_of: Vec<(String, String, String)> = Vec::new();
+    for a in v
+        .at(&["storage", "md_arrays"])
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let (Some(name), Some(pv)) = (s(a, "name"), a.get("content")) else {
+            continue;
+        };
+        let Some(id) = s(pv, "uuid").filter(|_| s(pv, "type").as_deref() == Some("LVM2_member"))
+        else {
+            continue;
+        };
+        for m in a
+            .at(&["md", "members"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(dev) = s(m, "device") {
+                array_of.push((dev, name.clone(), id.clone()));
+            }
+        }
+    }
+    if array_of.is_empty() {
+        return;
+    }
+    for vg in v
+        .at_mut(&["storage", "lvm", "volume_groups"])
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        for pv in vg
+            .get_mut("physical_volumes")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let (Some(dev), Some(id)) = (s(pv, "device"), s(pv, "id")) else {
+                continue;
+            };
+            let Some((_, md, _)) = array_of.iter().find(|(m, _, i)| *m == dev && *i == id) else {
+                continue;
+            };
+            if let Some(d) = pv.get_mut("device") {
+                *d = Value::from(md.clone());
+            }
+        }
+    }
+}
+
+impl Layout {
+    /// Checks the document is a dump `load` can read, and reads its disks.
+    pub fn from_json(v: Value) -> Result<Self, String> {
+        let format = v.get("format").and_then(Value::as_str).unwrap_or("");
+        if format == "backotter-system" {
+            // A stick's system.json: the dump is inside it (open question 8).
+            return Err("a backotter-system document (a stick's system.json), not a bko-holt dump: `bko-holt stick --copy INSTALL_ID OUT --json` writes the layout it carries to OUT, which load takes".into());
+        }
+        if !FORMATS.contains(&format) {
+            return Err(format!(
+                "not a bko-holt dump (format {format:?}, want {:?})",
+                FORMATS[0]
+            ));
+        }
+        match v.get("schema").and_then(Value::as_u64) {
+            Some(s) if DUMP_SCHEMAS.contains(&s) => {}
+            other => {
+                return Err(format!(
+                    "schema {other:?} isn't one this bko-holt knows (it reads {})",
+                    schemas_read()
+                ));
+            }
+        }
+        let id = v.at(&["os", "id"]).and_then(Value::as_str).unwrap_or("");
+        let ver = v
+            .at(&["os", "version_id"])
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        // Slackware -current by its codename (osrel::check_supported).
+        let codename = v.at(&["os", "version_codename"]).and_then(Value::as_str);
+        // Debian 14 forky while testing by its codename too, sid in forky's
+        // cycle with it (osrel::debian_forky).
+        if !crate::osrel::supported(id, ver)
+            && !crate::osrel::slackware_current(id, ver, codename)
+            && !crate::osrel::debian_forky(id, ver, codename)
+        {
+            let what = if ver.is_empty() { id.to_string() } else { format!("{id} {ver}") };
+            return Err(format!(
+                "the source system is {what}; bko-holt load supports only {}",
+                crate::osrel::supported_names()
+            ));
+        }
+        // Peppermint OS: its Devuan edition only (osrel::peppermint_codename_ok).
+        if !crate::osrel::peppermint_codename_ok(id, codename) {
+            return Err(format!(
+                "the source system is Peppermint OS with VERSION_CODENAME={}; bko-holt load supports only its Devuan edition (VERSION_CODENAME=excalibur)",
+                codename.unwrap_or("")
+            ));
+        }
+        // -current on x86_64 only (osrel::check_slackware_current_machine);
+        // a dump with no os.machine is from before A3, so x86_64.
+        let machine = v
+            .at(&["os", "machine"])
+            .and_then(Value::as_str)
+            .unwrap_or("x86_64");
+        if crate::osrel::slackware_current(id, ver, codename) && machine != "x86_64" {
+            return Err(format!(
+                "the source system is Slackware -current on {machine}; bko-holt load supports -current on x86_64 (Slackware64-current) only"
+            ));
+        }
+        if v.get("privileged").and_then(Value::as_bool) == Some(false) {
+            return Err("the dump wasn't made as root, so it has udev's view of the disks only; dump again as root".into());
+        }
+        let mut disks = Vec::new();
+        for d in v
+            .at(&["storage", "disks"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            // A RAM disk; a ZFS volume (zdN), made inside its pool, not
+            // mapped to a disk.
+            if crate::rawpart::unmapped_kind(d) {
+                continue;
+            }
+            let sector = d
+                .get_u64_lenient("logical_sector_size")
+                .unwrap_or(512)
+                .max(512);
+            let tv = d.get("partition_table").cloned().unwrap_or(Value::Null);
+            let table = table(&tv);
+            if !tv.is_null() && table.is_none() {
+                let t = tv.get("type").and_then(Value::as_str).unwrap_or("?");
+                return Err(format!(
+                    "{}: partition table type {t:?} isn't one bko-holt load can make",
+                    s(d, "name").unwrap_or_default()
+                ));
+            }
+            let parts: Vec<Part> = d
+                .get("partitions")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|p| part(p, sector))
+                .collect();
+            let content = d.get("content").cloned().unwrap_or(Value::Null);
+            disks.push(Disk {
+                name: s(d, "name").unwrap_or_default(),
+                size_bytes: d.get_u64_lenient("size_bytes").unwrap_or(0),
+                sector_size: sector,
+                model: s(d, "model"),
+                serial: s(d, "serial"),
+                wwid: s(d, "wwid"),
+                used: table.is_some() || !content.is_null(),
+                table,
+                parts,
+                content,
+            });
+        }
+        let mut v = v;
+        pv_on_md_member(&mut v);
+        mbr_efi_entry_devices(&mut v, &disks);
+        Ok(Self { v, disks })
+    }
+
+    pub fn disk(&self, name: &str) -> Option<&Disk> {
+        self.disks.iter().find(|d| d.name == name)
+    }
+
+    pub fn arr(&self, path: &[&str]) -> &[Value] {
+        self.v
+            .at(path)
+            .and_then(Value::as_array)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub fn str_at(&self, path: &[&str]) -> Option<&str> {
+        self.v.at(path).and_then(Value::as_str)
+    }
+
+    pub fn uefi(&self) -> bool {
+        self.str_at(&["boot", "loader", "firmware"]) == Some("uefi")
+            || self.str_at(&["firmware", "mode"]) == Some("uefi")
+    }
+
+    /// The firmware the source boots with, as people name it: what its disks
+    /// boot with ("BIOS or UEFI") where the dump says (`dump --disk`'s
+    /// `firmware.boots`), else the one it was booted with.
+    pub fn boots(&self) -> String {
+        let b: Vec<String> = self
+            .arr(&["firmware", "boots"])
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_uppercase)
+            .collect();
+        if b.is_empty() {
+            String::from(if self.uefi() { "UEFI" } else { "BIOS" })
+        } else {
+            b.join(" or ")
+        }
+    }
+
+    pub fn hostname(&self) -> &str {
+        self.str_at(&["host", "hostname"]).unwrap_or("?")
+    }
+
+    /// The source system as people name it: os-release's `PRETTY_NAME`, else
+    /// its ID and `VERSION_ID`; a product built on it (os.product, Proxmox
+    /// VE's) first.
+    pub fn os_name(&self) -> String {
+        let base = match self.str_at(&["os", "pretty_name"]).map(str::trim) {
+            Some(p) if !p.is_empty() => p.to_string(),
+            _ => {
+                let id = self.str_at(&["os", "id"]).unwrap_or("?");
+                match self.str_at(&["os", "version_id"]) {
+                    Some(v) if !v.is_empty() => format!("{id} {v}"),
+                    _ => id.to_string(),
+                }
+            }
+        };
+        match self.str_at(&["os", "product"]) {
+            Some(p) if !p.is_empty() => format!("{p} ({base})"),
+            _ => base,
+        }
+    }
+
+    /// Every block device's entry by its kernel name on the source
+    /// (`device_in`).
+    pub fn device(&self, name: &str) -> Option<&Value> {
+        device_in(&self.v, name)
+    }
+
+    /// The content (filesystem, container, member signature) of a source device.
+    pub fn content(&self, name: &str) -> Option<&Value> {
+        self.device(name)
+            .and_then(|d| d.get("content"))
+            .filter(|c| !c.is_null())
+    }
+
+    /// The source devices a device-mapper or md device sits on.
+    pub fn slaves(&self, name: &str) -> Vec<String> {
+        let Some(d) = self.device(name) else {
+            return vec![];
+        };
+        if let Some(m) = d.at(&["md", "members"]).and_then(Value::as_array) {
+            return m
+                .iter()
+                .filter_map(|x| x.get("device").and_then(Value::as_str).map(str::to_string))
+                .collect();
+        }
+        d.get("slaves")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|x| x.as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// The crypttab line for a LUKS container, found by the name it was
+    /// opened under or by its UUID; else OpenRC's dmcrypt entry for it
+    /// (`storage.dmcrypt`, gentoo-finish.md GF6a), which the dump writes
+    /// in crypttab's shape: its key file is restored and given a keyslot
+    /// as crypttab's is; else ugrd's container for it
+    /// (`boot.initramfs.ugrd.cryptsetup`, GF7), likewise.
+    pub fn crypttab_entry(&self, dm_name: &str, luks_uuid: Option<&str>) -> Option<&Value> {
+        let names_it = |e: &&Value| {
+            e.get("name").and_then(Value::as_str) == Some(dm_name)
+                || luks_uuid.is_some_and(|u| {
+                    e.get("device")
+                        .and_then(Value::as_str)
+                        .is_some_and(|d| d.eq_ignore_ascii_case(&format!("UUID={u}")))
+                })
+        };
+        self.arr(&["storage", "crypttab"])
+            .iter()
+            .find(names_it)
+            .or_else(|| self.arr(&["storage", "dmcrypt", "entries"]).iter().find(names_it))
+            .or_else(|| {
+                self.arr(&["boot", "initramfs", "ugrd", "cryptsetup"])
+                    .iter()
+                    .find(names_it)
+            })
+    }
+
+    /// A plain dm-crypt device that crypttab makes afresh at every boot,
+    /// with a random key (/dev/urandom or /dev/random) and the `swap` or
+    /// `tmp` option (Ubuntu's encrypted swap, `dm_crypt-0 PARTUUID=...
+    /// /dev/urandom ...,plain,swap`): (its open name, the key, the option).
+    /// Nothing on it outlives a boot, so load makes nothing on it and
+    /// leaves it to the restored crypttab.  A plain one with a real key
+    /// isn't this, and stays a Problem.  OpenRC's dmcrypt `swap=` with no
+    /// `key=` is this too: dmcrypt opens it with its `options=`, by
+    /// default `-c aes -h sha1 -d /dev/urandom` (sys-fs/cryptsetup's
+    /// dmcrypt.rc, the stock conf.d's own swap example), so the key is
+    /// those options' `-d`/`--key-file`.  The last is what makes it:
+    /// `crypttab` or `/etc/conf.d/dmcrypt`.
+    pub fn random_key_crypt(&self, name: &str) -> Option<(String, String, String, &'static str)> {
+        let dm = self
+            .arr(&["storage", "dm_devices"])
+            .iter()
+            .find(|d| d.get("name").and_then(Value::as_str) == Some(name))?;
+        if dm.at(&["dm", "target"]).and_then(Value::as_str) != Some("crypt")
+            || dm.at(&["dm", "crypt_type"]).and_then(Value::as_str) != Some("PLAIN")
+        {
+            return None;
+        }
+        let dm_name = dm
+            .at(&["dm", "dm_name"])
+            .and_then(Value::as_str)
+            .unwrap_or(name);
+        let e = self.crypttab_entry(dm_name, None)?;
+        let by = if self
+            .arr(&["storage", "dmcrypt", "entries"])
+            .iter()
+            .any(|d| std::ptr::eq(d, e))
+        {
+            "/etc/conf.d/dmcrypt"
+        } else {
+            "crypttab"
+        };
+        let key = s(e, "key_file")
+            .or_else(|| (by != "crypttab").then(|| dmcrypt_swap_key(e)).flatten())
+            .filter(|k| matches!(k.as_str(), "/dev/urandom" | "/dev/random"))?;
+        let opt = e
+            .get("options")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .find(|o| *o == "swap" || *o == "tmp" || o.starts_with("tmp="))?;
+        Some((
+            s(e, "name").unwrap_or_else(|| dm_name.to_string()),
+            key,
+            opt.to_string(),
+            by,
+        ))
+    }
+
+    /// The dump's record of the key file mkinitcpio's encrypt hook opens
+    /// its `cryptdevice=` container with by itself
+    /// (`boot.initramfs.encrypt_key`: FILES's /crypto_keyfile.bin, or
+    /// `cryptkey=rootfs:PATH`'s): (the file, whether it was there at the
+    /// dump, each `cryptdevice=` value the boot entries give).  Which
+    /// container that is, is the builder's to say (`encrypt_hook_key`).
+    pub fn encrypt_hook_key(&self) -> Option<(String, bool, Vec<String>)> {
+        if self.str_at(&["boot", "initramfs", "generator"]) != Some("mkinitcpio") {
+            return None;
+        }
+        let k = self.v.at(&["boot", "initramfs", "encrypt_key"])?;
+        let file = s(k, "file")?;
+        let present = k.get("present").and_then(Value::as_bool).unwrap_or(false);
+        let devices = k
+            .get("cryptdevice")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+        Some((file, present, devices))
+    }
+}
+
+/// What `--pools` makes of a layout (`Layout::only_pools`).
+pub struct OnlyPools {
+    /// The layout without the pools left out and the disks they're on.
+    pub layout: Layout,
+    pub notes: Vec<String>,
+    pub problems: Vec<String>,
+    /// The source disks left out.
+    pub disks: Vec<String>,
+    /// The left-out pools' GUIDs (lower case): a target holding one is
+    /// one of their disks here.
+    pub guids: Vec<(String, String)>,
+}
+
+/// What `--leave-out-disk` makes of a layout (`Layout::leave_out_disks`).
+pub struct LeftOut {
+    /// The layout without the disks left out.
+    pub layout: Layout,
+    pub notes: Vec<String>,
+    pub problems: Vec<String>,
+    /// The disks left out, as the dump has them.
+    pub disks: Vec<Disk>,
+}
+
+impl Layout {
+    /// Whether DEV is on one of DISKS: a disk of them, a partition of one, or
+    /// what sits on one (md, device-mapper: its slaves).
+    pub(crate) fn on_disks(&self, dev: &str, disks: &[String], depth: usize) -> bool {
+        if disks.iter().any(|d| d == dev)
+            || self
+                .disks
+                .iter()
+                .filter(|d| disks.contains(&d.name))
+                .any(|d| d.parts.iter().any(|p| p.name == dev))
+        {
+            return true;
+        }
+        depth < 8
+            && self
+                .slaves(dev)
+                .iter()
+                .any(|s| self.on_disks(s, disks, depth + 1))
+    }
+
+    /// Takes `OUT_DISKS` out of V (this layout's JSON), with the md arrays,
+    /// volume groups, device-mapper devices and btrfs filesystems on them;
+    /// one that is on a kept disk too is a problem of FLAG's.
+    fn drop_disks(
+        &self,
+        v: &mut Value,
+        out_disks: &[String],
+        flag: &str,
+        problems: &mut Vec<String>,
+    ) {
+        let kept_disks: Vec<String> = self
+            .disks
+            .iter()
+            .map(|d| d.name.clone())
+            .filter(|n| !out_disks.contains(n))
+            .collect();
+        let mut check_split = |what: &str, name: &str, devs: &[String]| -> bool {
+            let has_out = devs.iter().any(|d| self.on_disks(d, out_disks, 0));
+            if has_out && devs.iter().any(|d| self.on_disks(d, &kept_disks, 0)) {
+                problems.push(format!("{flag}: {what} {name} spans kept and left-out disks; bko-holt load can't do half of it"));
+            }
+            has_out
+        };
+        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "md_arrays"]) {
+            a.retain(|m| {
+                let mems: Vec<String> = m
+                    .at(&["md", "members"])
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| s(x, "device"))
+                    .collect();
+                !check_split("md array", &s(m, "name").unwrap_or_default(), &mems)
+            });
+        }
+        let mut out_vgs: Vec<String> = Vec::new();
+        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "lvm", "volume_groups"]) {
+            a.retain(|vg| {
+                let pvs: Vec<String> = vg
+                    .get("physical_volumes")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|p| s(p, "device"))
+                    .collect();
+                let vn = s(vg, "name").unwrap_or_default();
+                let drop_vg = check_split("volume group", &vn, &pvs);
+                if drop_vg {
+                    out_vgs.push(vn);
+                }
+                !drop_vg
+            });
+        }
+        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "dm_devices"]) {
+            a.retain(|d| {
+                let in_out_vg = d
+                    .at(&["dm", "vg"])
+                    .and_then(Value::as_str)
+                    .is_some_and(|g| out_vgs.iter().any(|x| x == g));
+                let sl: Vec<String> = d
+                    .get("slaves")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect();
+                !in_out_vg
+                    && !check_split(
+                        "device-mapper device",
+                        &s(d, "name").unwrap_or_default(),
+                        &sl,
+                    )
+            });
+        }
+        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "btrfs"]) {
+            a.retain(|fs| {
+                let devs: Vec<String> = fs
+                    .get("devices")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|x| x.as_str().map(str::to_string))
+                    .collect();
+                !check_split(
+                    "btrfs filesystem",
+                    &s(fs, "uuid").unwrap_or_default(),
+                    &devs,
+                )
+            });
+        }
+        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "xfs_external_logs"]) {
+            a.retain(|l| !s(l, "log_device").is_some_and(|ld| self.on_disks(&ld, out_disks, 0)));
+        }
+        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "disks"]) {
+            a.retain(|d| !s(d, "name").is_some_and(|n| out_disks.contains(&n)));
+        }
+    }
+
+    /// The layout without the source disks NAMES (--leave-out-disk,
+    /// docs/design/steamos.md): `SteamOS`'s only, whose backup is its eight
+    /// partitions, and only a disk that holds none of those; likewise the
+    /// other systems whose backup is their own tree (load/unbacked.rs), a
+    /// disk that holds none of `backup_sources`; any other's, a disk whose
+    /// table load can't make and the system doesn't need
+    /// (load/unmakeable.rs).
+    pub fn leave_out_disks(&self, names: &[String]) -> LeftOut {
+        let mut v = self.v.clone();
+        let mut notes = Vec::new();
+        let mut problems = Vec::new();
+        let mut left: Vec<Disk> = Vec::new();
+        let st = super::steamos::of(&self.v);
+        // The other systems whose backup is their own tree (load/unbacked.rs):
+        // a disk none of the tree is on, likewise.
+        let own = super::unbacked::own_tree(&self.v);
+        let tree_devs = super::unbacked::source_devices(self);
+        for n in names {
+            let Some(d) = self.disk(n) else {
+                problems.push(format!("--leave-out-disk {n}: the layout has no disk {n}"));
+                continue;
+            };
+            let mut then = String::from("; its files aren't in the backup, and lines of the restored fstab that mount it stay");
+            let os = match (st, own) {
+                (Some(st), _) => {
+                    let holds = super::steamos::roles_on(st, d);
+                    if !holds.is_empty() {
+                        problems.push(format!(
+                            "--leave-out-disk {n}: it holds SteamOS's own {}",
+                            holds.join(", ")
+                        ));
+                        continue;
+                    }
+                    "SteamOS"
+                }
+                (None, Some((os, _))) => {
+                    if !super::unbacked::holds_no_source(self, &tree_devs, n) {
+                        let on: Vec<String> = self
+                            .arr(&["storage", "backup_sources"])
+                            .iter()
+                            .filter(|b| {
+                                s(b, "device")
+                                    .is_some_and(|x| self.on_disks(&x, std::slice::from_ref(n), 0))
+                            })
+                            .filter_map(|b| s(b, "path"))
+                            .collect();
+                        problems.push(format!(
+                            "--leave-out-disk {n}: it holds {os}'s backup tree ({})",
+                            on.join(", ")
+                        ));
+                        continue;
+                    }
+                    os
+                }
+                (None, None) => match super::unmakeable::leave_out(self, n) {
+                    Some(Ok(said)) => {
+                        then = said;
+                        "this system"
+                    }
+                    Some(Err(need)) => {
+                        problems.push(format!("--leave-out-disk {n}: {need}"));
+                        continue;
+                    }
+                    None => {
+                        problems.push(format!("--leave-out-disk {n}: only SteamOS's backup, which is its eight partitions, and the others that are the system's own tree (KDE Linux, Tiny Hat, Puppy, EasyOS, Ubuntu Core) leave a disk out, and any other's a disk whose partition table load can't make; dump this system again with --only-disk naming the disks to restore"));
+                        continue;
+                    }
+                },
+            };
+            if std::iter::once(&d.content)
+                .chain(d.parts.iter().map(|p| &p.content))
+                .any(|c| s(c, "type").as_deref() == Some("zfs_member"))
+            {
+                problems.push(format!("--leave-out-disk {n}: it holds a ZFS pool's vdev, which load can't leave out on {os}; dump again with --only-disk naming the system's disk"));
+                continue;
+            }
+            notes.push(format!(
+                "--leave-out-disk: source disk {} gets no target and isn't made{then}",
+                d.describe()
+            ));
+            left.push(d.clone());
+        }
+        let out: Vec<String> = left.iter().map(|d| d.name.clone()).collect();
+        self.drop_disks(&mut v, &out, "--leave-out-disk", &mut problems);
+        let layout = match Self::from_json(v) {
+            Ok(l) => l,
+            Err(e) => {
+                problems.push(format!("--leave-out-disk: the layout without the disks it leaves out isn't one load can read back ({e})"));
+                self.clone()
+            }
+        };
+        LeftOut {
+            layout,
+            notes,
+            problems,
+            disks: left,
+        }
+    }
+
+    /// The layout `--pools KEEP` plans (docs/design/truenas.md, decision
+    /// 6): the ZFS pools not in KEEP are left untouched, with the disks
+    /// that hold their vdevs.  Those disks aren't partitioned, the pools
+    /// and datasets aren't made, and the files of their backup sources
+    /// aren't restored (`storage.zfs.left_out_pools`, the restore's globs).
+    /// A disk that holds a vdev of a kept pool too is a problem, as is a
+    /// name in KEEP that isn't one of the layout's pools.
+    pub fn only_pools(&self, keep: &[String]) -> OnlyPools {
+        let mut v = self.v.clone();
+        let mut notes = Vec::new();
+        let mut problems = Vec::new();
+        let mut names: Vec<String> = self
+            .arr(&["storage", "zfs", "tools", "imported_pools"])
+            .iter()
+            .filter_map(|p| s(p, "name"))
+            .collect();
+        for p in self.arr(&["storage", "zfs", "pools_from_labels"]) {
+            if let Some(n) = s(p, "name").filter(|n| !names.contains(n)) {
+                names.push(n);
+            }
+        }
+        for k in keep.iter().filter(|k| !names.contains(k)) {
+            problems.push(format!(
+                "--pools {k}: the layout has no ZFS pool {k} (it has {})",
+                if names.is_empty() {
+                    "none".to_string()
+                } else {
+                    names.join(", ")
+                }
+            ));
+        }
+        let left: Vec<String> = names
+            .iter()
+            .filter(|n| !keep.contains(n))
+            .cloned()
+            .collect();
+        let pool_of = |c: &Value| {
+            (s(c, "type").as_deref() == Some("zfs_member"))
+                .then(|| s(c, "pool_name").or_else(|| s(c, "label")))
+                .flatten()
+        };
+        let mut out_disks: Vec<String> = Vec::new();
+        let mut on: Vec<(String, Vec<String>)> =
+            left.iter().map(|n| (n.clone(), Vec::new())).collect();
+        // Inspect GELI inner content as well as direct partition content when
+        // selecting disks for `--pools`, refuse stacked md/dm/LVM/btrfs/XFS
+        // structures that span kept and excluded disks, and prune those
+        // sitting on excluded disks only.
+        for d in &self.disks {
+            let geli_c = std::iter::once(d.name.as_str())
+                .chain(d.parts.iter().map(|p| p.name.as_str()))
+                .filter_map(|n| self.device(n)?.at(&["geli", "content"]));
+            let pools: Vec<String> = std::iter::once(&d.content)
+                .chain(d.parts.iter().map(|p| &p.content))
+                .chain(geli_c)
+                .filter_map(pool_of)
+                .collect();
+            let gone: Vec<&String> = pools.iter().filter(|p| left.contains(p)).collect();
+            if gone.is_empty() {
+                continue;
+            }
+            if let Some(k) = pools.iter().find(|p| !left.contains(p)) {
+                problems.push(format!("--pools: {} holds a vdev of pool {k}, which is restored, and of pool {}, which --pools leaves untouched; bko-holt load can't do half a disk", d.name, gone[0]));
+                continue;
+            }
+            out_disks.push(d.name.clone());
+            for g in gone {
+                if let Some((_, ds)) = on.iter_mut().find(|(n, _)| n == g) {
+                    if !ds.contains(&d.name) {
+                        ds.push(d.name.clone());
+                    }
+                }
+            }
+        }
+        let pool_part = |ds: &str| ds.split('/').next().unwrap_or(ds).to_string();
+        let mut left_json = Vec::new();
+        let mut all_paths: Vec<String> = Vec::new();
+        for (n, ds) in &on {
+            let paths: Vec<String> = self
+                .arr(&["storage", "backup_sources"])
+                .iter()
+                .filter(|b| {
+                    s(b, "fstype").as_deref() == Some("zfs")
+                        && s(b, "source").is_some_and(|x| pool_part(&x) == *n)
+                })
+                .filter_map(|b| s(b, "path"))
+                .collect();
+            let guid = self
+                .arr(&["storage", "zfs", "pools_from_labels"])
+                .iter()
+                .find(|l| s(l, "name").as_deref() == Some(n.as_str()))
+                .and_then(|l| l.get("pool_guid"))
+                .and_then(|g| {
+                    g.as_str()
+                        .map(str::to_string)
+                        .or_else(|| g.as_u64().map(|x| x.to_string()))
+                });
+            if ds.is_empty() {
+                problems.push(format!("--pools: pool {n} is to be left untouched, but no disk of the layout holds a vdev of it (its label wasn't read, or it's inside GELI or LUKS), so bko-holt load can't tell which disks to leave alone"));
+            }
+            if guid.is_none() {
+                problems.push(format!("--pools: pool {n} has no GUID in the dump (storage.zfs.pools_from_labels), so a target disk holding it couldn't be recognised and refused"));
+            }
+            let files = if paths.is_empty() {
+                String::new()
+            } else {
+                format!("; its files under {} aren't restored", paths.join(", "))
+            };
+            notes.push(format!(
+                "--pools: pool {n} on {} left untouched (not partitioned, made or restored){files}",
+                if ds.is_empty() {
+                    "no disk of the layout".to_string()
+                } else {
+                    ds.join(", ")
+                }
+            ));
+            all_paths.extend(paths.iter().cloned());
+            left_json.push(
+                crate::json::Obj::new()
+                    .set("name", n.as_str())
+                    .set("guid", guid)
+                    .set("disks", ds.clone())
+                    .set("paths", paths)
+                    .build(),
+            );
+        }
+        // Whatever else those disks hold (an ext4 /srv beside the pool's
+        // partition) isn't made either: its files aren't restored.
+        let mut others: Vec<String> = Vec::new();
+        for b in self.arr(&["storage", "backup_sources"]) {
+            let (Some(path), Some(dev)) = (s(b, "path"), s(b, "device")) else {
+                continue;
+            };
+            if !all_paths.contains(&path) && self.on_disks(&dev, &out_disks, 0) {
+                others.push(format!("{path} ({dev})"));
+                all_paths.push(path);
+            }
+        }
+        if !others.is_empty() {
+            notes.push(format!(
+                "--pools: the left-out disks also hold {}, which aren't made or restored either",
+                others.join(", ")
+            ));
+        }
+        let guids: Vec<(String, String)> = left_json
+            .iter()
+            .filter_map(|p| Some((s(p, "name")?, s(p, "guid")?.to_ascii_lowercase())))
+            .collect();
+        self.drop_disks(&mut v, &out_disks, "--pools", &mut problems);
+        for path in [
+            &["storage", "zfs", "tools", "imported_pools"][..],
+            &["storage", "zfs", "pools_from_labels"][..],
+        ] {
+            if let Some(Value::Arr(a)) = v.at_mut(path) {
+                a.retain(|p| !s(p, "name").is_some_and(|n| left.contains(&n)));
+            }
+        }
+        if let Some(Value::Arr(a)) = v.at_mut(&["storage", "zfs", "tools", "datasets"]) {
+            a.retain(|d| !s(d, "name").is_some_and(|n| left.contains(&pool_part(&n))));
+        }
+        if let Some(Value::Obj(z)) = v.at_mut(&["storage", "zfs"]) {
+            z.retain(|(k, _)| k != "left_out_pools" && k != "left_out_paths");
+            z.push(("left_out_pools".into(), Value::Arr(left_json)));
+            z.push((
+                "left_out_paths".into(),
+                Value::Arr(all_paths.into_iter().map(Value::from).collect()),
+            ));
+        }
+        let layout = match Self::from_json(v) {
+            Ok(l) => l,
+            Err(e) => {
+                problems.push(format!("--pools: the layout without the pools it leaves untouched isn't one load can read back ({e}), so --pools can't be honoured"));
+                self.clone()
+            }
+        };
+        OnlyPools {
+            layout,
+            notes,
+            problems,
+            disks: out_disks,
+            guids,
+        }
+    }
+}
+
+#[cfg(test)]
+pub mod sample {
+    /// The same dump with the figures --fit-largest needs: the root
+    /// filesystem's size on its partition, and how much of it is used.
+    pub fn fittable() -> String {
+        bios_mbr().replace("\"devid\": 1", "\"devid\": 1, \"total_bytes\": 14178844672").replace(
+            "\"mounts\": []",
+            "\"mounts\": [{\"target\": \"/\", \"source\": \"/dev/vda3\", \"device\": \"vda3\", \"fstype\": \"btrfs\", \"size_bytes\": 14178844672, \"used_bytes\": 2147483648}]",
+        )
+    }
+
+    /// `bios_mbr` with vda3 an LVM physical volume (holt-json.md's open
+    /// question 37): volume group vg0, / the ext4 on its linear LV root
+    /// (3252 extents of 4 MiB, filling it), then swap (128), no extent
+    /// free.  With LUKS, the PV is inside LUKS2 on vda3 (cryptroot).
+    pub fn fittable_lvm(luks: bool) -> String {
+        let t = bios_mbr();
+        let a = t.find(r#""content": {"type": "btrfs""#).unwrap();
+        let b = t[a..].find(r#""block_group_tree"]}"#).unwrap() + a + r#""block_group_tree"]}"#.len();
+        let (pv_dev, vda3) = if luks {
+            ("dm-2", r#""content": {"type": "crypto_LUKS", "usage": "crypto", "uuid": "a3a3a3a3-0000-4000-8000-000000000003", "label": null, "version": "2", "segments": {"0": {"offset": "16777216", "size": "dynamic"}}}"#)
+        } else {
+            ("vda3", r#""content": {"type": "LVM2_member", "usage": "raid", "uuid": "bkoLVM-0000-0000-0000-0000-0000-000001"}"#)
+        };
+        let mut t = format!("{}{vda3}{}", &t[..a], &t[b..]);
+        let a = t.find(r#""btrfs": [{"uuid""#).unwrap();
+        let b = t[a..].find(r#""qgroups": null}]"#).unwrap() + a + r#""qgroups": null}]"#.len();
+        t = format!("{}\"btrfs\": []{}", &t[..a], &t[b..]);
+        let root = 3252u64 * 4 * 1024 * 1024;
+        let ext4 = format!(
+            r#"{{"type": "ext4", "usage": "filesystem", "uuid": "e4e4e4e4-0000-4000-8000-000000000004", "label": null, "block_size": 4096, "blocks": {}, "size_bytes": {root}, "blocks_per_group": 32768, "inode_size": 256, "free_blocks": 2000000, "features": ["has_journal", "extent", "64bit"]}}"#,
+            root / 4096
+        );
+        let pv_size: u64 = if luks { 14_178_844_672 - 16_777_216 } else { 14_178_844_672 };
+        let crypt = if luks {
+            format!(
+                r#"{{"name": "dm-2", "kind": "dm", "size_bytes": {pv_size}, "slaves": ["vda3"], "holders": ["dm-0", "dm-1"],
+                   "content": {{"type": "LVM2_member", "usage": "raid", "uuid": "bkoLVM-0000-0000-0000-0000-0000-000001"}},
+                   "dm": {{"dm_name": "cryptroot", "mapper_path": "/dev/mapper/cryptroot", "target": "crypt", "crypt_type": "LUKS2"}}}}, "#
+            )
+        } else {
+            String::new()
+        };
+        let dm = format!(
+            r#""dm_devices": [{crypt}
+              {{"name": "dm-0", "kind": "dm", "size_bytes": {root}, "slaves": ["{pv_dev}"], "holders": [], "content": {ext4},
+               "dm": {{"dm_name": "vg0-root", "mapper_path": "/dev/mapper/vg0-root", "target": "linear", "vg": "vg0", "lv": "root"}}}},
+              {{"name": "dm-1", "kind": "dm", "size_bytes": 536870912, "slaves": ["{pv_dev}"], "holders": [],
+               "content": {{"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000009", "label": null, "page_size": 4096}},
+               "dm": {{"dm_name": "vg0-swap", "mapper_path": "/dev/mapper/vg0-swap", "target": "linear", "vg": "vg0", "lv": "swap"}}}}]"#
+        );
+        let lv = |name: &str, n: u64, at: u64, id: u64| {
+            format!(
+                r#"{{"name": "{name}", "id": "bkoLVM-0000-0000-0000-0000-0000-00000{id}", "status": ["READ", "WRITE", "VISIBLE"], "flags": [], "size_bytes": {},
+                    "segments": [{{"start_extent": 0, "extent_count": {n}, "type": "striped", "stripe_count": 1, "stripes": ["pv0", {at}]}}]}}"#,
+                n * 4 * 1024 * 1024
+            )
+        };
+        let vg = format!(
+            r#""lvm": {{"volume_groups": [{{"name": "vg0", "id": "bkoLVM-0000-0000-0000-0000-0000-000002", "seqno": 4, "format": "lvm2",
+                 "status": ["RESIZEABLE", "READ", "WRITE"], "flags": [], "extent_size_bytes": 4194304, "max_lv": 0, "max_pv": 0, "metadata_copies": 0,
+                 "physical_volumes": [{{"name": "pv0", "id": "bkoLVM-0000-0000-0000-0000-0000-000001", "device_hint": "/dev/{pv_dev}",
+                   "dev_size_bytes": {pv_size}, "pe_start_bytes": 1048576, "pe_count": {}, "status": ["ALLOCATABLE"], "device": "{pv_dev}"}}],
+                 "logical_volumes": [{}, {}]}}]}}"#,
+            (pv_size - 1_048_576) / 4_194_304,
+            lv("root", 3252, 0, 3),
+            lv("swap", 128, 3252, 4)
+        );
+        let mut t = t
+            .replace(r#""dm_devices": []"#, &dm)
+            .replace(r#""lvm": {"volume_groups": []}"#, &vg)
+            .replace(
+                r#""mounts": []"#,
+                &format!(r#""mounts": [{{"target": "/", "source": "/dev/mapper/vg0-root", "device": "dm-0", "fstype": "ext4", "size_bytes": {root}, "used_bytes": 2147483648}}]"#),
+            )
+            .replace(
+                r#"{"spec": "UUID=b7b7b7b7-0000-4000-8000-000000000003", "file": "/", "type": "btrfs", "options": "defaults,subvol=@rootfs", "freq": 0, "passno": 0, "resolves_to": "vda3"}"#,
+                r#"{"spec": "/dev/mapper/vg0-root", "file": "/", "type": "ext4", "options": "defaults", "freq": 0, "passno": 1, "resolves_to": "dm-0"}"#,
+            );
+        if luks {
+            t = t.replace(
+                r#""crypttab": null"#,
+                r#""crypttab": [{"name": "cryptroot", "device": "UUID=a3a3a3a3-0000-4000-8000-000000000003", "key_file": "/etc/keys/root.key", "options": ["luks"], "resolves_to": "vda3"}]"#,
+            );
+        }
+        t
+    }
+
+    /// `bios_mbr` with / in a LUKS2 container (cryptroot, its key file in
+    /// crypttab): assemble opens it, and so does the open stage.
+    pub fn luks_keyfile() -> String {
+        bios_mbr()
+            .replacen(
+                r#""content": {"type": "btrfs", "usage": "filesystem", "uuid": "b7b7b7b7-0000-4000-8000-000000000003""#,
+                r#""content": {"type": "crypto_LUKS", "usage": "crypto", "uuid": "a3a3a3a3-0000-4000-8000-000000000003", "label": null, "version": "2"}, "x": {"type": "btrfs", "usage": "filesystem", "uuid": "b7b7b7b7-0000-4000-8000-000000000003""#,
+                1,
+            )
+            .replace(
+                r#""dm_devices": []"#,
+                r#""dm_devices": [
+                  {"name": "dm-1", "kind": "dm", "size_bytes": 14178844672, "slaves": ["vda3"], "holders": [],
+                   "content": {"type": "btrfs", "usage": "filesystem", "uuid": "b7b7b7b7-0000-4000-8000-000000000003", "label": null, "node_size": 16384, "sector_size": 4096, "checksum": "crc32c", "devid": 1, "features": [], "compat_ro_features": []},
+                   "dm": {"dm_name": "cryptroot", "mapper_path": "/dev/mapper/cryptroot", "target": "crypt", "crypt_type": "LUKS2"}}]"#,
+            )
+            .replace(r#""devices": ["vda3"]"#, r#""devices": ["dm-1"]"#)
+            .replace(r#""resolves_to": "vda3""#, r#""resolves_to": "dm-1""#)
+            .replace(
+                r#""crypttab": null"#,
+                r#""crypttab": [{"name": "cryptroot", "device": "UUID=a3a3a3a3-0000-4000-8000-000000000003", "key_file": "/etc/keys/root.key", "options": ["luks"], "resolves_to": "vda3"}]"#,
+            )
+    }
+
+    /// A minimal dump: Debian 13, one BIOS + MBR disk with /boot, swap and /.
+    pub fn bios_mbr() -> String {
+        r#"{
+  "format": "bko-holt", "schema": 1, "privileged": true,
+  "host": {"hostname": "deb13"},
+  "os": {"id": "debian", "version_id": "13"},
+  "firmware": {"mode": "bios"},
+  "storage": {
+    "disks": [{
+      "name": "vda", "kind": "disk", "size_bytes": 17179869184, "logical_sector_size": 512,
+      "model": null, "serial": null, "wwid": null,
+      "partition_table": {"type": "dos", "sector_size": 512, "disk_signature": "1f2e3d4c"},
+      "partitions": [
+        {"name": "vda1", "number": 1, "start_lba": 2048, "sectors": 1953792, "type": "0x83", "bootable": true,
+         "content": {"type": "ext4", "usage": "filesystem", "uuid": "0b0e2c6e-1111-4222-8333-444455556666", "label": null,
+                     "block_size": 4096, "inode_size": 256, "inodes": 61056, "blocks_per_group": 32768,
+                     "features": ["has_journal", "ext_attr", "resize_inode", "dir_index", "filetype", "extent", "64bit", "flex_bg", "sparse_super", "large_file", "huge_file", "dir_nlink", "extra_isize", "metadata_csum", "needs_recovery"],
+                     "hash_seed": "9a6c1c0e-aaaa-4bbb-8ccc-dddddddddddd", "flex_bg_size": 16, "reserved_blocks": 12211, "blocks": 244224}},
+        {"name": "vda2", "number": 2, "start_lba": 1955840, "sectors": 3905536, "type": "0x82", "bootable": false,
+         "content": {"type": "swap", "usage": "other", "uuid": "5e5e5e5e-0000-4000-8000-000000000002", "label": null, "page_size": 4096}},
+        {"name": "vda3", "number": 3, "start_lba": 5861376, "sectors": 27693056, "type": "0x83", "bootable": false,
+         "content": {"type": "btrfs", "usage": "filesystem", "uuid": "b7b7b7b7-0000-4000-8000-000000000003", "label": null,
+                     "node_size": 16384, "sector_size": 4096, "checksum": "crc32c", "devid": 1,
+                     "features": ["mixed_backref", "big_metadata", "extended_iref", "skinny_metadata", "no_holes"],
+                     "compat_ro_features": ["free_space_tree", "free_space_tree_valid", "block_group_tree"]}}
+      ],
+      "content": null, "boot_code": {"kind": "grub2"}
+    }],
+    "md_arrays": [], "dm_devices": [],
+    "lvm": {"volume_groups": []},
+    "zfs": {"pools_from_labels": [], "tools": null},
+    "btrfs": [{"uuid": "b7b7b7b7-0000-4000-8000-000000000003", "label": null, "devices": ["vda3"],
+               "allocation_profiles": {"data": ["single"], "metadata": ["dup"], "system": ["dup"]},
+               "subvolumes": [{"id": 256, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "properties": {"compression": "zstd"}}],
+               "default_subvolume": {"id": 5}, "quota_enabled": false, "qgroups": null}],
+    "xfs_external_logs": [],
+    "fstab": [
+      {"spec": "UUID=b7b7b7b7-0000-4000-8000-000000000003", "file": "/", "type": "btrfs", "options": "defaults,subvol=@rootfs", "freq": 0, "passno": 0, "resolves_to": "vda3"},
+      {"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/boot", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "vda1"},
+      {"spec": "UUID=5e5e5e5e-0000-4000-8000-000000000002", "file": "none", "type": "swap", "options": "sw", "freq": 0, "passno": 0, "resolves_to": "vda2"}
+    ],
+    "crypttab": null, "mounts": [], "swaps": []
+  },
+  "boot": {
+    "loader": {"name": "grub", "firmware": "bios", "via_shim": false},
+    "efi": null,
+    "grub": {"debconf": {"grub-pc/install_devices": "/dev/disk/by-id/virtio-x"}},
+    "kernels": {"installed": [{"version": "6.12.48+deb13-amd64", "running": true}]}
+  }
+}"#
+        .to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_schema_dump_writes_is_one_load_reads() {
+        // Bumping report's SCHEMA alone would write dumps that this
+        // bko-holt's load, and its image's marker, refuse.
+        assert!(DUMP_SCHEMAS.contains(&u64::from(crate::report::SCHEMA)));
+        assert_eq!(schemas_read(), "schema 1");
+        let e = Layout::from_json(
+            crate::json::parse(&sample::bios_mbr().replacen("\"schema\": 1", "\"schema\": 9", 1))
+                .unwrap(),
+        )
+        .err()
+        .unwrap();
+        assert_eq!(
+            e,
+            "schema Some(9) isn't one this bko-holt knows (it reads schema 1)"
+        );
+    }
+
+    #[test]
+    fn device_walk_order() {
+        let mut v = crate::json::parse(
+            r#"{"storage": {"dm_devices": [{"name": "dm-0"}], "disks": [{"name": "sda", "partitions": [{"name": "sda1"}, {"name": "sda2"}]}, {"name": "sdb"}],
+                "md_arrays": [{"name": "md0", "partitions": [{"name": "md0p1"}]}], "softraid_volumes": [{"name": "sd9"}]}}"#,
+        )
+        .unwrap();
+        let names = |v: &Value| {
+            all_devices(v)
+                .filter_map(|d| d.get("name").and_then(Value::as_str))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(&v),
+            ["sda", "sda1", "sda2", "sdb", "md0", "md0p1", "dm-0"]
+        );
+        assert_eq!(
+            find_device(&v, "md0p1")
+                .and_then(|d| d.get("name"))
+                .and_then(Value::as_str),
+            Some("md0p1")
+        );
+        assert!(find_device(&v, "sd9").is_none());
+        let mut seen = Vec::new();
+        for_each_device_mut(&mut v, |d| {
+            seen.push(
+                d.get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            );
+            d.put("seen", seen.len() as u64);
+        });
+        assert_eq!(seen, names(&v));
+        assert_eq!(
+            v.at(&["storage", "disks", "0", "partitions", "1", "seen"])
+                .and_then(Value::as_u64),
+            Some(3)
+        );
+        assert_eq!(
+            names(&crate::json::parse("{}").unwrap()),
+            Vec::<String>::new()
+        );
+    }
+
+    fn parse(t: &str) -> Result<Layout, String> {
+        Layout::from_json(crate::json::parse(t).unwrap())
+    }
+
+    #[test]
+    fn reads_the_sample() {
+        let l = parse(&sample::bios_mbr()).unwrap();
+        assert_eq!(l.disks.len(), 1);
+        let d = &l.disks[0];
+        assert_eq!(d.name, "vda");
+        assert_eq!(d.table.as_ref().unwrap().kind, TableKind::Mbr);
+        assert_eq!(d.table.as_ref().unwrap().id.as_deref(), Some("0x1f2e3d4c"));
+        assert_eq!(d.parts.len(), 3);
+        assert!(d.parts[0].bootable);
+        assert_eq!(d.parts[1].ptype, "0x82");
+        assert!(d.used);
+        assert!(!l.uefi());
+        assert_eq!(
+            l.content("vda3")
+                .and_then(|c| c.get("type"))
+                .and_then(Value::as_str),
+            Some("btrfs")
+        );
+        assert_eq!(l.hostname(), "deb13");
+    }
+
+    /// `RustAudit1` H7-09: a partition's and a disk's numbers read the same
+    /// in each spelling dump writes (`Value::get_u64_lenient`), as fit's and
+    /// write-table's readers read them, so they agree on the partitions.
+    #[test]
+    fn numbers_in_every_spelling() {
+        let good = sample::bios_mbr();
+        for (start, sectors, number, size) in [
+            ("2048", "1953792", "1", "17179869184"),
+            ("\"2048\"", "\"1953792\"", "\"1\"", "\"17179869184\""),
+            ("\"0x800\"", "\"0x1dd000\"", "\"0x1\"", "\"0x400000000\""),
+        ] {
+            let t = good
+                .replace(
+                    "\"number\": 1, \"start_lba\": 2048, \"sectors\": 1953792",
+                    &format!(
+                        "\"number\": {number}, \"start_lba\": {start}, \"sectors\": {sectors}"
+                    ),
+                )
+                .replace(
+                    "\"size_bytes\": 17179869184, \"logical_sector_size\": 512",
+                    &format!("\"size_bytes\": {size}, \"logical_sector_size\": \"0x200\""),
+                );
+            assert_ne!(t, good, "{start}");
+            let l = parse(&t).unwrap();
+            let d = &l.disks[0];
+            assert_eq!(
+                (d.size_bytes, d.sector_size, d.parts.len()),
+                (17_179_869_184, 512, 3),
+                "{start}"
+            );
+            assert_eq!(
+                (d.parts[0].number, d.parts[0].start_lba, d.parts[0].sectors),
+                (1, 2048, 1_953_792),
+                "{start}"
+            );
+        }
+        // Not a spelling dump writes: the partition isn't read.
+        let t = good.replace("\"start_lba\": 2048,", "\"start_lba\": \"0X800\",");
+        assert_eq!(parse(&t).unwrap().disks[0].parts.len(), 2);
+    }
+
+    #[test]
+    fn contract_checks() {
+        let good = sample::bios_mbr();
+        assert!(parse(&good.replace("\"bko-holt\"", "\"bko-laydump\"")).is_ok());
+        assert!(
+            parse(&good.replace("\"bko-holt\"", "\"other\""))
+                .unwrap_err()
+                .contains("not a bko-holt dump")
+        );
+        assert!(
+            parse(&good.replace("\"schema\": 1", "\"schema\": 2"))
+                .unwrap_err()
+                .contains("schema")
+        );
+        assert!(
+            parse(&good.replace("\"version_id\": \"13\"", "\"version_id\": \"11\""))
+                .unwrap_err()
+                .contains("supports only Debian 13, Linux Mint 22")
+        );
+        let mint = good.replace(
+            "\"id\": \"debian\", \"version_id\": \"13\"",
+            "\"id\": \"linuxmint\", \"version_id\": \"22.3\"",
+        );
+        assert!(parse(&mint).is_ok());
+        // Debian 14 forky: released ("14"), or testing by its codename with
+        // no VERSION_ID (sid in forky's cycle says the same and is taken
+        // too; osrel::debian_forky).  Not another codename's empty
+        // VERSION_ID, nor an empty one.
+        let deb = |os: &str| good.replace("\"id\": \"debian\", \"version_id\": \"13\"", os);
+        assert!(parse(&deb("\"id\": \"debian\", \"version_id\": \"14\"")).is_ok());
+        assert!(parse(&deb("\"id\": \"debian\", \"version_id\": null, \"version_codename\": \"forky\"")).is_ok());
+        assert!(parse(&deb("\"id\": \"debian\", \"version_codename\": \"forky\"")).is_ok());
+        let e = parse(&deb("\"id\": \"debian\", \"version_id\": null")).map(|_| ()).unwrap_err();
+        assert!(e.starts_with("the source system is debian; bko-holt load supports only"), "{e}");
+        for os in [
+            "\"id\": \"debian\", \"version_id\": null, \"version_codename\": \"duke\"",
+            "\"id\": \"debian\", \"version_id\": null, \"version_codename\": \"trixie\"",
+            "\"id\": \"debian\", \"version_id\": null",
+            "\"id\": \"debian\", \"version_id\": \"15\", \"version_codename\": \"forky\"",
+            "\"id\": \"devuan\", \"version_id\": null, \"version_codename\": \"forky\"",
+        ] {
+            let e = parse(&deb(os)).map(|_| ()).unwrap_err();
+            assert!(e.contains("Debian 14"), "{os}: {e}");
+        }
+        assert!(
+            parse(&good.replace("\"privileged\": true", "\"privileged\": false"))
+                .unwrap_err()
+                .contains("as root")
+        );
+        assert!(
+            parse(&good.replace("\"type\": \"dos\"", "\"type\": \"sun\""))
+                .unwrap_err()
+                .contains("isn't one")
+        );
+    }
+
+    /// What goes with the disks a layout leaves out (`--leave-out-disk`,
+    /// `--pools`): the md arrays, volume groups (and their LVs),
+    /// device-mapper devices (on them through md too), btrfs filesystems
+    /// and XFS external logs on them; one on a kept disk as well is a
+    /// problem (the plan is refused), and goes too.  What is on the kept
+    /// disks alone stays.
+    #[test]
+    fn what_goes_with_the_disks_left_out() {
+        let mut v = crate::json::parse(&sample::bios_mbr()).unwrap();
+        let vda4 = crate::json::parse(r#"{"name": "vda4", "number": 4, "start_lba": 33554432, "sectors": 2048, "type": "0x83", "bootable": false, "content": null}"#).unwrap();
+        v.at_mut(&["storage", "disks", "0", "partitions"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .push(vda4);
+        let vdb = crate::json::parse(&format!(
+            r#"{{"name": "vdb", "kind": "disk", "size_bytes": 17179869184, "logical_sector_size": 512, "partition_table": {{"type": "dos", "sector_size": 512, "disk_signature": "2f2e3d4c"}}, "partitions": [{}], "content": null}}"#,
+            (1..=6)
+                .map(|n| format!(r#"{{"name": "vdb{n}", "number": {n}, "start_lba": {}, "sectors": 2048, "type": "0x83", "bootable": false, "content": null}}"#, 2048 * n))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
+        .unwrap();
+        v.at_mut(&["storage", "disks"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .push(vdb);
+        let storage = |k: &str, j: &str| crate::json::parse(j).map(|x| (k.to_string(), x)).unwrap();
+        for (k, x) in [
+            storage(
+                "md_arrays",
+                r#"[{"name": "md0", "md": {"members": [{"device": "vda4"}, {"device": "vdb1"}]}},
+                    {"name": "md1", "md": {"members": [{"device": "vdb2"}]}}]"#,
+            ),
+            storage(
+                "lvm",
+                r#"{"volume_groups": [{"name": "vg0", "physical_volumes": [{"device": "vdb3"}]},
+                                      {"name": "vgk", "physical_volumes": [{"device": "vda4"}]}]}"#,
+            ),
+            storage(
+                "dm_devices",
+                r#"[{"name": "vg0-root", "dm": {"vg": "vg0"}, "slaves": ["vdb3"]},
+                    {"name": "crypt1", "slaves": ["vdb4"]},
+                    {"name": "crypt2", "slaves": ["md1"]},
+                    {"name": "crypt3", "slaves": ["vda4", "vdb5"]},
+                    {"name": "vgk-home", "dm": {"vg": "vgk"}, "slaves": ["vda4"]}]"#,
+            ),
+            storage(
+                "xfs_external_logs",
+                r#"[{"log_device": "vdb6"}, {"log_device": "vda4"}]"#,
+            ),
+        ] {
+            v.at_mut(&["storage"]).unwrap().put(&k, x);
+        }
+        v.at_mut(&["storage", "btrfs"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .extend([
+                crate::json::parse(r#"{"uuid": "b-out", "devices": ["vdb5"]}"#).unwrap(),
+                crate::json::parse(r#"{"uuid": "b-split", "devices": ["vda3", "vdb6"]}"#).unwrap(),
+            ]);
+        let l = Layout::from_json(v.clone()).unwrap();
+        let mut problems = Vec::new();
+        l.drop_disks(&mut v, &["vdb".to_string()], "--test", &mut problems);
+        let names = |p: &[&str], k: &str| -> Vec<String> {
+            v.at(p)
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|x| x.get(k).and_then(Value::as_str).map(str::to_string))
+                .collect()
+        };
+        assert_eq!(names(&["storage", "disks"], "name"), ["vda"]);
+        assert_eq!(
+            names(&["storage", "md_arrays"], "name"),
+            Vec::<String>::new()
+        );
+        assert_eq!(names(&["storage", "lvm", "volume_groups"], "name"), ["vgk"]);
+        assert_eq!(names(&["storage", "dm_devices"], "name"), ["vgk-home"]);
+        assert_eq!(
+            names(&["storage", "btrfs"], "uuid"),
+            ["b7b7b7b7-0000-4000-8000-000000000003"]
+        );
+        assert_eq!(
+            names(&["storage", "xfs_external_logs"], "log_device"),
+            ["vda4"]
+        );
+        let spans = |what: &str| {
+            format!(
+                "--test: {what} spans kept and left-out disks; bko-holt load can't do half of it"
+            )
+        };
+        assert_eq!(
+            problems,
+            [
+                spans("md array md0"),
+                spans("device-mapper device crypt3"),
+                spans("btrfs filesystem b-split")
+            ]
+        );
+    }
+}

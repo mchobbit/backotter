@@ -1,0 +1,78 @@
+ BackOtter rescue                                                           Done
+  ┌────────────────────────── lovelace is restored ──────────────────────────┐  
+  │                                                                          │  
+  │   [x] Make partitions           [x] Set up RAID and encryption           │  
+  │   [x] Make filesystems          [x] Ready the filesystems                │  
+  │   [x] Copy your files back      [x] Make it bootable                     │  
+  │   [x] Finish                                       in 0 s                │  
+  │                                                                          │  
+  │ At the next start, type the passphrase you chose for the disks.          │  
+  │                                                                          │  
+  │ After the first start:                                                   │  
+  │   - To have md1_crypt unlock by itself again (TPM2), run as root:        │  
+  │       systemd-cryptenroll --tpm2-device=auto DEVICE                      │  
+  │     DEVICE is md1_crypt's, as cryptsetup status md1_crypt names it.      │  
+  │ Until you do, the computer asks for the passphrase at each start.        │  
+  │                                                                          │  
+  │ The log is on the stick, in lovelace's folder.  A clock looks wrong, so  │  
+  │ no old log was removed.                                                  │  
+  │                                                                          │  
+  │ Remove the stick, then press Enter to restart into lovelace.             │  
+  │                                                                          │  
+  │                < Restart >    < Shell >    < Power off >                 │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+ Tab: buttons | Enter: press | s: shell                                         
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddDDDDDDDDDDDddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbssssssssssssssssssssssssssssssssssssssssb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                           Done
+  +-------------------------- lovelace is restored --------------------------+  
+  |                                                                          |  
+  |   [x] Make partitions           [x] Set up RAID and encryption           |  
+  |   [x] Make filesystems          [x] Ready the filesystems                |  
+  |   [x] Copy your files back      [x] Make it bootable                     |  
+  |   [x] Finish                                       in 0 s                |  
+  |                                                                          |  
+  | At the next start, type the passphrase you chose for the disks.          |  
+  |                                                                          |  
+  | After the first start:                                                   |  
+  |   - To have md1_crypt unlock by itself again (TPM2), run as root:        |  
+  |       systemd-cryptenroll --tpm2-device=auto DEVICE                      |  
+  |     DEVICE is md1_crypt's, as cryptsetup status md1_crypt names it.      |  
+  | Until you do, the computer asks for the passphrase at each start.        |  
+  |                                                                          |  
+  | The log is on the stick, in lovelace's folder.  A clock looks wrong, so  |  
+  | no old log was removed.                                                  |  
+  |                                                                          |  
+  | Remove the stick, then press Enter to restart into lovelace.             |  
+  |                                                                          |  
+  |                < Restart >    < Shell >    < Power off >                 |  
+  +--------------------------------------------------------------------------+  
+ Tab: buttons | Enter: press | s: shell                                         

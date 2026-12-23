@@ -1,0 +1,9 @@
+# ro-boot-zoo: the seeded disks stick/boot-modes.sh attaches to every boot test
+# (docs/design/ro-boot-other.md, "Regression guard"; stick/zoo_guard.py).
+# vid: the disk set's version in the image store (vm-store ensure ro-boot-zoo@VID).
+# seed.raw, usbzoo.raw: the sha256 of the raw seeds its zoo.qcow2 and usbzoo.qcow2 were
+# converted from (testvm/realworld/ro-boot-zoo.py --seed-only; its docstring says how to
+# publish a new seed and update this pin).
+vid i9250496601aab0c0
+seed.raw c6f671d4cc2d543bd9ee52edd28dab82fdc4eeb41c112dd4db379df4324738b6
+usbzoo.raw 7a4776c5e7718a2b7b9f1147c6275a8f5df9e34011b39cca4402a5309fefb30b

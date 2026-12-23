@@ -1,0 +1,46 @@
+--- a/testvm/janitor
++++ b/testvm/janitor
+@@ -287,6 +287,30 @@
+     return _VERDICTS[base]
+ 
+ 
++OG2_RUNS = "/bkoscratch/og2/runs/"
++OG2_FINDING_DAYS = 14   # an og2 job dir with a finding: kept 14 days (ottergrind2.md §5.1)
++
++
++def og2_verdict(unit, now=None):
++    """An og2 job dir RUN/JOB: its KEEP/verdict.json's (og2-host writes it): PASS for PASS,
++    HARNESS or STOPPED; FAIL (a finding) until its file is FINDING_DAYS old, then EXPIRED;
++    None without one.  testvm/og2/og2lib/janitor.py og2_verdict() is the same rule, tested."""
++    p = os.path.join(unit, "verdict.json")
++    try:
++        with open(p) as f:
++            v = json.load(f)
++    except (OSError, ValueError):
++        return None
++    verdict = v.get("verdict") if isinstance(v, dict) else None
++    if verdict != "FAIL":
++        return "PASS" if verdict in ("PASS", "HARNESS", "STOPPED") else None
++    try:
++        age = (now or time.time()) - os.stat(p).st_mtime
++    except OSError:
++        return "FAIL"
++    return "EXPIRED" if age > OG2_FINDING_DAYS * 86400 else "FAIL"
++
++
+ def bs2_verdict(unit):
+     """A BackShot2 case dir RUN-tN/CASE: its verdict from runs/RUN/*.jsonl (the newest row),
+     FIXED when a later PASS of the same case (a replay, any run) followed a FAIL.  None when
+@@ -364,10 +388,10 @@
+                 why = f"younger than {rule['keep']['hours']} h"
+             elif rule["keep"].get("fails") and not (os.path.exists(os.path.join(p, ".janitor-release"))
+                                                     or any(fnmatch.fnmatch(p, h) for h in releases)):
+-                v = bs2_verdict(p)
++                v = og2_verdict(p, now) if p.startswith(OG2_RUNS) else bs2_verdict(p)
+                 if v is None:
+                     why = "no verdict found for it (held as triage)"
+-                elif v not in ("PASS", "FIXED"):
++                elif v not in ("PASS", "FIXED", "EXPIRED"):
+                     why = f"verdict {v}, not fixed (held as triage)"
+             u["keep"] = why
+             units.append(u)

@@ -1,0 +1,7 @@
+--repository
+opendal:sftp
+--password-file
+*
+--no-progress
+snapshots
+--json

@@ -1,0 +1,1803 @@
+#!/bin/sh
+# BackShot1: make a fresh install on a testbed ready.  Once per install, as
+# root, on the machine, from the backup drive:
+#
+#   sudo sh /PATH/TO/DRIVE/backshot1/bs1-adopt
+#
+# Sets the hostname, lets the controller's key log in as root, and installs the
+# fixed host key, so the controller sees one identity on every install and on the
+# stick.  Installs sshd, an mDNS responder and what the BackShot1 scripts use, if
+# the system lacks them, under whichever init system it has.  On TrueNAS the
+# hostname, the host key, sshd and mDNS go into its middleware's database, and
+# the preflight wants a reboot after it (truenas_hostname and the rest, below).
+# On FreeBSD (docs/design/freebsd-bs1.md, from the lane drive) it runs the
+# lane's disk guard first (bs1-lane, D3), puts the hostname and services in
+# rc.conf (sysrc), installs bash, python3 and avahi-app from pkg, and checks
+# a UEFI boot's ESP: mounted from fstab at /boot/efi (bsdinstall's), or not
+# mounted at all (GhostBSD's stock install: bko-holt keeps it as an image);
+# one mounted by hand with no fstab line is refused (bsd_esp_check).  On an image
+# system (SteamOS: image_system, below) it installs nothing: it never runs
+# the package manager nor makes the root writable, and stops naming what is
+# missing; its /etc files go into the update keep list (steamos_keep).  On
+# Puppy Linux (docs/design/puppy.md) it installs and changes nothing:
+# puppy-bootstrap.sh set BackShot1 up offline, and adopt only checks that
+# (puppy_check, below).  On EasyOS (docs/design/easyos.md) it installs
+# nothing either: easyos-bootstrap.sh set BackShot1 up offline; adopt puts
+# back root's keys, the fixed host key and the start script's mode bits if
+# they aren't so, under rc.services (init_system), and checks the rest
+# (easyos_adopt, easyos_check, below).
+#
+# Then, on an install with LUKS, sets its initramfs to unlock with the
+# passphrase in keys/disk-passphrase on this drive, falling back to the prompt
+# when the drive isn't there (bs1-luks; TESTBED ONLY).  BS1_LUKS=no skips that;
+#
+#   sudo sh /PATH/TO/DRIVE/backshot1/bs1-adopt --luks-off
+#
+# undoes it, and does nothing else.  On deepin that step replaces deepin's own
+# keyscript, in the default entry's initrd alone: the rollback entry still asks
+# (docs/design/deepin.md; bs1-luks, "deepin").
+#
+#   sudo BS1_DEEPIN_UNLOCK=no sh /PATH/TO/DRIVE/backshot1/bs1-adopt
+#
+# leaves it, and the runs attended.
+#
+# First of all it stops the testbed from ever suspending or hibernating, by a
+# sleep.conf drop-in of BackShot1's own (no_sleep, below), under systemd or
+# elogind;
+#
+#   sudo sh /PATH/TO/DRIVE/backshot1/bs1-adopt --sleep-on
+#
+# removes it, and does nothing else.
+
+# apk-tools 3 (Chimera's) asks before it changes anything when it has a tty;
+# --no-interactive stops that, and apk 2 may not know it.  Plain sh, for below.
+apk_add() {
+    if apk --version 2>/dev/null | grep -q '^apk-tools 3'; then apk --no-interactive add "$@"; else apk add "$@"; fi
+}
+
+# Alpine and Chimera come without bash, so this much has to be plain sh
+# (Chimera's is FreeBSD's).
+if [ -z "${BASH_VERSION:-}" ]; then
+    # FreeBSD (docs/design/freebsd-bs1.md): pkg's bash, by its full path,
+    # since root's PATH over ssh needn't have /usr/local/bin.
+    if [ "$(uname -s)" = FreeBSD ]; then
+        [ -x /usr/local/bin/bash ] || env ASSUME_ALWAYS_YES=yes pkg install -y bash ||
+            { echo "bs1-adopt: this needs bash (pkg install -y bash failed)" >&2; exit 2; }
+        exec /usr/local/bin/bash "$0" "$@"
+    fi
+    command -v bash >/dev/null || apk_add bash || { echo "bs1-adopt: this needs bash" >&2; exit 2; }
+    exec bash "$0" "$@"
+fi
+
+set -euo pipefail
+# Our Python writes no bytecode into the system (bs1-common's rule; its
+# midclt and sqlite3 checks run before bs1-common is sourced).
+export PYTHONDONTWRITEBYTECODE=1
+
+here=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+# shellcheck disable=SC1091
+. "$here/bs1.conf"
+keys=$here/keys
+# Slackware's service scripts, and the trees on this drive it is installed
+# from (slk_install, below).
+RC_D=/etc/rc.d
+SLK_CACHE=$here/../slackware-cache
+SLK_PKGS=/var/lib/pkgtools/packages
+
+# This testbed never sleeps.  GNOME's idle auto-suspend (15 min after the
+# last input, at GDM too) suspended the Thinkpad during a phase 1, and the
+# controller's SSH timed out (Fedora 45, 2026-11-20); KDE's powerdevil,
+# Xfce's power manager and logind's IdleAction all suspend through logind,
+# which refuses what sleep.conf disallows, and reads it again at every
+# request.  bs1-backup and bs1-verify hold an inhibitor while they run
+# (hold_awake in bs1-common); this covers the time between the steps, the
+# restored system's first boot (the backup carries the drop-in, and the
+# restore brings it back) and adopt's own updates, as it's written first.
+# BackShot1's by its name, and by its first line.
+SLEEP_DROPINS="/etc/systemd/sleep.conf.d/90-backshot1.conf /etc/elogind/sleep.conf.d/90-backshot1.conf"
+# SteamOS 3.9's own /usr/lib/systemd/sleep.conf.d/steamos-suspend-then-hibernate.conf
+# allows hibernation and sorts after 90-backshot1.conf (the last one wins), so
+# there the same text goes into SLEEP_LAST too.  steamos-bootstrap.sh's seed
+# has both files already, word for word.
+SLEEP_LAST=/etc/systemd/sleep.conf.d/zz-backshot1.conf
+SLEEP_HEAD="# BackShot1 (bs1-adopt): this testbed never sleeps"
+# GhostBSD (F13): LightDM's autologin user, if one is set.  A logged-in
+# session brings the desktop's power manager (mate-power-manager, which
+# suspends) and Update Station; with nobody logged in, nothing suspends or
+# updates by itself.  bs1-common-freebsd has the same function.
+LIGHTDM_CONF=/usr/local/etc/lightdm/lightdm.conf
+# The hosts line bsd_sshd_dns_note reads.
+NSSWITCH_CONF=/etc/nsswitch.conf
+desktop_autologin() {
+    [[ -r $LIGHTDM_CONF ]] || return 1
+    awk -F= '/^[[:space:]]*autologin-user[[:space:]]*=/ { v = $2; gsub(/[[:space:]]/, "", v); if (v != "") { print v; f = 1; exit } } END { exit !f }' "$LIGHTDM_CONF"
+}
+no_sleep() {
+    local sd=${SLEEP_DROPINS%% *} el=${SLEEP_DROPINS##* } f content files d
+    # FreeBSD's base system suspends only when asked (acpiconf, zzz);
+    # GhostBSD's desktop only in a session (bsd_desktop_note).
+    if [[ $init == bsd ]]; then echo "FreeBSD: nothing here suspends by itself; nothing set"; return 0; fi
+    if [[ $init == systemd ]]; then f=$sd
+    elif [[ -d ${el%/sleep.conf.d/*} ]]; then f=$el
+    else
+        echo "no logind (systemd's or elogind's) here: nothing set; a desktop's own power manager could still suspend the machine"
+        return 0
+    fi
+    content="$SLEEP_HEAD, so that no idle desktop suspends it under a
+# backup or a check.  bs1-adopt --sleep-on removes this file.
+[Sleep]
+AllowSuspend=no
+AllowHibernation=no
+AllowSuspendThenHibernate=no
+AllowHybridSleep=no"
+    files=("$f")
+    [[ ${distro:-} != steamos ]] || files+=("$SLEEP_LAST")
+    for f in "${files[@]}"; do
+        if [[ -f $f && $(cat "$f") == "$content" ]]; then echo "unchanged: $f"
+        elif mkdir -p "${f%/*}" && printf '%s\n' "$content" >"$f"; then
+            echo "wrote $f"
+        else
+            echo "bs1-adopt: couldn't write $f: an idle desktop could suspend the machine" >&2
+            continue
+        fi
+        # SELinux: what mkdir and printf make here is etc_t, its parent's type, and
+        # the policy wants systemd_conf_t (Ultramarine, docs/design/ultramarine.md,
+        # "Fourth run").  restorecon gives the policy's labels to the drop-in, and
+        # to its directory when that holds nothing else (BackShot1's own); also
+        # when unchanged, for a machine adopted before this.  Never -R.  -v says
+        # what it changed, and only that; with SELinux off restorecon does
+        # nothing; a failure is only a note.
+        if command -v restorecon >/dev/null; then
+            d=
+            [ "$(ls -A "${f%/*}" 2>/dev/null)" != "${f##*/}" ] || d=${f%/*}
+            restorecon -v -- ${d:+"$d"} "$f" ||
+                echo "bs1-adopt: restorecon failed on ${d:+$d }$f: its SELinux labels may not be the policy's" >&2
+        fi
+    done
+    return 0
+}
+sleep_on() {
+    local f found=0
+    for f in $SLEEP_DROPINS ${SLEEP_LAST:-}; do
+        [[ -f $f ]] || continue
+        if [[ $(head -n 1 "$f") != "$SLEEP_HEAD"* ]]; then
+            echo "bs1-adopt: $f isn't BackShot1's; left there" >&2
+            continue
+        fi
+        rm -f "$f" || return 1
+        rmdir "${f%/*}" 2>/dev/null || true
+        echo "removed $f: the machine may sleep again"
+        found=1
+    done
+    [[ $found -eq 1 ]] || echo "nothing to remove: no drop-in of BackShot1's"
+}
+
+[[ $EUID -eq 0 ]] || { echo "bs1-adopt: run it as root" >&2; exit 2; }
+case ${1:-} in
+"") ;;
+--sleep-on)
+    sleep_on || exit 1
+    exit 0
+    ;;
+--luks-off)
+    # shellcheck disable=SC1091
+    . "$here/bs1-common"
+    # shellcheck disable=SC1091
+    . "$here/bs1-luks"
+    # In an || list, so set -e leaves its checks to it.
+    luks_off || exit 1
+    exit 0
+    ;;
+*) echo "usage: bs1-adopt [--luks-off | --sleep-on]" >&2; exit 2 ;;
+esac
+for f in authorized_keys ssh_host_ed25519_key ssh_host_ed25519_key.pub; do
+    [[ -s $keys/$f ]] || { echo "bs1-adopt: no $keys/$f" >&2; exit 2; }
+done
+
+distro=$(. /etc/os-release; echo "${ID:-}")
+# TrueNAS (bs1-common's is_truenas; os-release says Debian): its middleware
+# owns /etc (truenas_hostname and the rest, below).  In a subshell, so that
+# nothing bs1-common sets reaches the rest of adopt.
+truenas=no
+# shellcheck disable=SC1091
+if (. "$here/bs1-common" && is_truenas); then truenas=yes; fi
+# A systemd-sysupdate image (bs1-common's is_sysupdate: GNOME OS), the same way.
+sysupdate=no
+# shellcheck disable=SC1091
+if (. "$here/bs1-common" && is_sysupdate); then sysupdate=yes; fi
+# EasyOS (bs1-common's is_easyos, by DISTRO_SPECS; os-release says Devuan,
+# easy.sfs's, and PUPSTATE is there too, so is_puppy is false), the same way.
+easyos=no
+# shellcheck disable=SC1091
+if (. "$here/bs1-common" && is_easyos); then easyos=yes; fi
+# Puppy Linux (bs1-common's is_puppy, by PUPSTATE; os-release says Debian,
+# bdrv's), the same way.
+puppy=no
+# shellcheck disable=SC1091
+if (. "$here/bs1-common" && is_puppy); then puppy=yes; fi
+
+# init_system COMM [EXE]: the init system, by PID 1's name and the distro.
+# Slackware's PID 1 is sysvinit's, but its services aren't in /etc/init.d
+# (a link to an empty rc.d/init.d): rc.M, rc.inet2 and the rest start each
+# /etc/rc.d/rc.NAME that is executable, and there is no update-rc.d or
+# service.  A PID 1 the kernel started as /sbin/init is named init even
+# when that is a link to another init's binary (KaOS: /sbin/init ->
+# /usr/bin/dinit, docs/design/kaos.md): then EXE, PID 1's executable,
+# names it (" (deleted)" after an upgrade replaced the binary).  sysvinit's
+# own is init, busybox's busybox: as before.  EasyOS's is busybox's, and
+# its services are rc.services': it runs every executable /etc/init.d/*
+# with start at boot (rc.shutdown with stop), with no runlevels, no
+# update-rc.d and no service: rc.services, never sysv.  Obarun's 66 (0.9:
+# no longer on s6, docs/design/obarun.md): PID 1 is 66-scandir, started by
+# /sbin/init's `66 boot`; 66 with its own command, before s6's test.
+init_system() {
+    local n=$1
+    if [[ $n == init && -n ${2:-} ]]; then n=${2##*/}; n=${n% (deleted)}; fi
+    if [[ $n == 66-scandir ]] && command -v 66 >/dev/null; then echo 66; return; fi
+    case $n in
+    systemd | dinit | runit) echo "$n" ;;
+    s6-svscan) echo s6 ;;
+    *)
+        if [[ ${easyos:-no} == yes ]]; then echo rc.services
+        elif [[ $distro == slackware ]]; then echo rc.d
+        elif command -v rc-service >/dev/null; then echo openrc
+        else echo sysv
+        fi
+        ;;
+    esac
+}
+# FreeBSD has no /proc to ask, and one init: rc.d, started by sysrc and
+# service (bsd, below).
+bsd=no
+[[ $OSTYPE != freebsd* ]] || bsd=yes
+if [[ $bsd == yes ]]; then
+    init=bsd
+    # D3: nothing here touches a disk, but the lane's every step runs the
+    # guard, so a mybig512 left plugged in is named before anything changes.
+    sh "$here/bs1-lane" guard --lane || exit 1
+else
+    init=$(init_system "$(cat /proc/1/comm)" "$(readlink /proc/1/exe 2>/dev/null || true)")
+fi
+echo "== $distro, under $init"
+echo "== sleep: never, on this testbed"
+no_sleep
+
+# Artix packages each service's init script apart, per init system.
+with_script() { if [[ $distro == artix ]]; then echo "$1 $1-$init"; else echo "$1"; fi; }
+
+# image_system: the name of an image system this is, whose root is its
+# image's, read-only, with no package manager to run on it (Decision 8 of
+# docs/design/steamos.md): SteamOS 3, which `holo-readonly disable` and
+# pacman could change, but the next update would throw that away and the
+# KEPT rule forbids it; and a systemd-sysupdate image (is_sysupdate), whose
+# /usr is an erofs image on dm-verity with nothing to install into: GNOME OS
+# (docs/design/gnome-os.md, "BackShot1 on the A100" 2; its build tools are
+# a sysext, `updatectl enable devel --now`, which BackShot1 doesn't need),
+# KDE Linux.  False elsewhere.
+image_system() {
+    case $distro in
+        steamos) echo "SteamOS" ;;
+        org.gnome.os) echo "GNOME OS" ;;
+        kde-linux) echo "KDE Linux" ;;
+        *) if [[ $sysupdate == yes ]]; then echo "sysupdate image (${distro:-?})"; else return 1; fi ;;
+    esac
+}
+
+# kdelinux_layers: KDE Linux keeps an /etc layer per version
+# (/system/etc.mstack.v/etc_V.mstack/rw/data, the upper of that version's
+# /etc), and an update starts the new version's from the booted one's: what
+# adopt writes in /etc (the host name, sshd's settings and the fixed host
+# key, the sleep drop-in, the LUKS record) is in the booted version's alone.
+# Names each other version whose layer lacks the fixed host key, which a
+# boot of it (bs1-verify --boot, by bootctl set-oneshot) needs to answer as
+# this host: boot it and run adopt there too.  Reads only.
+KDELINUX_MSTACK=/system/etc.mstack.v
+kdelinux_layers() {
+    local d v booted lacking=()
+    booted=$(. /etc/os-release && echo "${IMAGE_VERSION:-}")
+    for d in "$KDELINUX_MSTACK"/etc_*.mstack; do
+        [[ -d $d ]] || continue
+        v=${d##*/etc_}; v=${v%.mstack}
+        [[ $v != "$booted" ]] || continue
+        cmp -s "$d/rw/data/ssh/ssh_host_ed25519_key.pub" "$keys/ssh_host_ed25519_key.pub" || lacking+=("$v")
+    done
+    echo "adopt's /etc changes are in version $booted's /etc layer ($KDELINUX_MSTACK/etc_$booted.mstack); an update made after this starts from it"
+    if [[ ${#lacking[@]} -gt 0 ]]; then
+        echo "bs1-adopt: WARNING: version(s) ${lacking[*]} have /etc layers of their own without the fixed host key: boot each (bootctl set-oneshot kde-linux_V.efi) and run bs1-adopt there too, before the backup" >&2
+    fi
+}
+
+pkg_install() {     # pkg_install DEBIAN FEDORA SUSE ARCH ALPINE VOID AERYNOS CHIMERA GENTOO SOLUS SLACKWARE MAGEIA, each one or more names
+    local img
+    # An ostree system's /usr is its image's, read-only: nothing is installed
+    # here.  Everything this installs is something BackShot1 needs, so it
+    # stops and names it (Fedora's names: Bazzite, Silverblue and Kinoite
+    # are Fedora's), and leaves layering it, and the reboot, to the person.
+    # Kinoite 44 has it all (docs/design/bazzite.md, B1).
+    # deepin's immutable system has that file too, but its apt-get (a wrapper)
+    # installs into the booted deployment's layer, by Debian's names below.
+    if [[ -e /run/ostree-booted ]] && ! (. "$here/bs1-common" && is_deepin); then
+        echo "bs1-adopt: this image-mode (ostree) system lacks $2, and its /usr is read-only." >&2
+        echo "bs1-adopt: layer it with \"rpm-ostree install $2\", reboot, and run bs1-adopt again." >&2
+        return 1
+    fi
+    # An image system (SteamOS: Arch's names) gets nothing installed: its
+    # image has to carry what BackShot1 uses.
+    if img=$(image_system); then
+        echo "bs1-adopt: this $img system lacks $4, and its root is its image's, read-only." >&2
+        echo "bs1-adopt: BackShot1 installs nothing on an image system (no package manager, no writable root): it needs an image that has $4." >&2
+        return 1
+    fi
+    # MocaccinoOS by os-release, before Gentoo (it has /etc/gentoo-release,
+    # but no Portage database): luet, by Gentoo's names (luet_add, below).
+    # Gentoo first, by os-release: dpkg, rpm or apk may be emerged there as
+    # tools.  Binary packages from its binhost, as the install has them;
+    # --noreplace leaves one already installed alone, --ask=n stops an
+    # EMERGE_DEFAULT_OPTS --ask from waiting for an answer.
+    # shellcheck disable=SC2086
+    if [[ $distro == mocaccinoos ]]; then luet_add $9
+    elif [[ $distro == gentoo ]]; then emerge --ask=n --getbinpkg --noreplace $9
+    elif [[ $distro == solus ]]; then eopkg_add ${10}
+    # Slackware by os-release too: it ships rpm, as a tool.
+    elif [[ $distro == slackware ]]; then slk_install ${11}
+    # Mageia by os-release too: it has dnf5 beside urpmi, with no repos of
+    # its own; urpmi is what the install uses (docs/design/mageia.md).
+    elif [[ $distro == mageia ]]; then urpmi_add ${12}
+    elif command -v apt-get >/dev/null; then
+        export DEBIAN_FRONTEND=noninteractive
+        apt-get install -y $1 || { apt-get update && apt-get install -y $1; }
+    elif command -v dnf >/dev/null; then dnf install -y $2
+    elif command -v zypper >/dev/null; then zypper --non-interactive install $3
+    elif command -v pacman >/dev/null; then pacman -Sy --noconfirm --needed $4
+    # Chimera has apk too, with its own names.
+    elif [[ $distro == chimera ]]; then apk_add $8
+    elif command -v apk >/dev/null; then apk_add $5
+    elif command -v xbps-install >/dev/null; then xbps_add $6
+    elif command -v moss >/dev/null; then moss -y pkg add $7
+    else echo "bs1-adopt: no package manager I know; install $1 by hand" >&2; return 1
+    fi
+}
+
+# MocaccinoOS (docs/design/mocaccino.md): luet, from MocaccinoOS's desktop
+# repository, which BackShot1's call sites name by the GENTOO column.  Its
+# packages are mostly layers (layers/system-x) that list the Gentoo
+# packages built into them as provides (net-misc/openssh, sys-apps/dbus,
+# sys-apps/util-linux, dev-lang/python), and luet's solver takes a provided
+# name for its provider.  26.12's KDE install has all of them (openssh,
+# python3, util-linux, avahi): the call sites ask only for what is missing.
+# luet install syncs its repositories itself (online); -y asks nothing.
+luet_add() {
+    luet install -y "$@" && return 0
+    echo "bs1-adopt: luet couldn't install $* (MocaccinoOS's repositories name it by Gentoo's name, through a layer's provides)." >&2
+    echo "bs1-adopt: install it by hand (\"luet search NAME\" finds the package that provides it), and run bs1-adopt again." >&2
+    return 1
+}
+
+# Void is rolling and refuses a partial update: on an install older than its
+# repo, "avahi dbus" pulls a new dbus-libs that "breaks installed pkg
+# dbus-x11", and the transaction aborts.  Then xbps first (it must update
+# itself before anything else), the whole system, and the packages.
+xbps_add() {
+    xbps-install -Sy "$@" && return 0
+    echo "bs1-adopt: xbps refused a partial update; updating the whole system first" >&2
+    xbps-install -Syu xbps && xbps-install -yu && xbps-install -y "$@"
+}
+
+# Solus is a curated rolling release, and takes no partial update either
+# (docs/design/solus.md, What S1 found): on an install older than its
+# repository, eopkg can find a package or a newer dependency gone.  Then the
+# repository's index, the whole system, and the packages.  eopkg runs
+# usysconf after each transaction, which applies the presets again
+# (solus_presets, below).
+eopkg_add() {
+    eopkg it -y "$@" && return 0
+    echo "bs1-adopt: eopkg couldn't install $*; updating the index and the whole system first" >&2
+    eopkg ur && eopkg up -y && eopkg it -y "$@"
+}
+
+# Mageia (docs/design/mageia.md): urpmi, from an online medium.  A DVD
+# install made offline has only the DVD's "(Installer)" media, cdrom://
+# ones, and then adopt stops and says how to add Mageia's mirrors.  An
+# install older than its media may want their index first.
+mageia_media() {
+    local m online=no
+    while IFS= read -r m; do
+        [[ -n $m && $m != *"(Installer)" ]] && online=yes
+    done < <(urpmq --list-media active 2>/dev/null)
+    [[ $online == yes ]] && return 0
+    echo "bs1-adopt: urpmi has no online medium (only the install's, or none): add Mageia's with" >&2
+    echo "bs1-adopt:   urpmi.addmedia --distrib --mirrorlist '\$MIRRORLIST'" >&2
+    echo "bs1-adopt: and run bs1-adopt again." >&2
+    return 1
+}
+urpmi_add() {
+    mageia_media || return 1
+    urpmi --auto "$@" && return 0
+    echo "bs1-adopt: urpmi couldn't install $*; updating the media's index first" >&2
+    urpmi.update -a && urpmi --auto "$@"
+}
+
+# Solus's presets end with "disable *" (99-default.preset), and usysconf
+# applies them again after every eopkg transaction, which turns an enabled
+# sshd or avahi-daemon off again (S1's second build).  A preset of BackShot1's
+# own, written before anything is installed, keeps them on.
+solus_presets() {
+    mkdir -p /etc/systemd/system-preset
+    printf '%s\n' "# Written by BackShot1's bs1-adopt: usysconf's preset run keeps these on." \
+        "enable sshd.service" "enable avahi-daemon.service" "enable avahi-daemon.socket" >/etc/systemd/system-preset/50-backshot1.preset
+}
+
+# eopkg's updates leave /var/lib/qol-assist/trigger, and
+# qol-assist-migration.service (ConditionPathExists on it) runs `qol-assist
+# migrate` at the next boot: usermod -aG input and groupmod, so etc/group and
+# etc/gshadow change.  A backup taken before that reboot had it pending, and
+# the restored system's first boot made those changes
+# (solus-4.9-20261117-202222).  So they're made now, after the last eopkg
+# transaction, and adopt leaves nothing pending.
+solus_qol() {
+    local trigger=/var/lib/qol-assist/trigger
+    if [[ ! -e $trigger ]]; then
+        echo "none pending"
+        return 0
+    fi
+    "$(command -v qol-assist || echo /usr/sbin/qol-assist)" migrate ||
+        { echo "bs1-adopt: qol-assist migrate failed" >&2; exit 1; }
+    rm -f "$trigger"
+    echo "qol-assist migrate ran; nothing is pending for the next boot"
+}
+
+# Slackware: installpkg, by name, from the tree on this backup drive that this
+# system was installed from (slackware-bootstrap.sh's CACHE_DIR, SLK_CACHE:
+# slackware64-15.0, or a pin of -current, current-DATE), never slackpkg.
+# One package from live -current would unpin a system installed from a pin:
+# every install and restore test of the -current Thinkpad runs on the pinned
+# tree (README.md, "The pin").  A tree counts only if it is checked as
+# slackware-bootstrap.sh checks it: slackware64-15.0, or a pin slk_pin_sha
+# knows (not a .part slackware-pin.sh left, nor a current-DATE pinned since)
+# whose CHECKSUMS.md5 has that SHA-256 and the SHA-256 its PINNED.txt
+# names; and its CHECKSUMS.md5 signed by Slackware's key (a pin's own
+# GPG-KEY, 15.0's slackware-key.gpg beside the trees, either held to
+# SLK_KEY's fingerprint).  Of those, the tree is the one whose packages are
+# the ones installed here: each installed package it has (series of
+# slackware64/ only, not patches/, extra/, pasture/ or testing/) must be at
+# its version, arch and build, so a system that took any package from
+# elsewhere (an upgrade from the live mirror, 15.0's patches) matches no
+# tree, and adopt stops and names it; two trees that both match are not
+# guessed between either.  Each package is held to the tree's CHECKSUMS.md5
+# and to its own .asc before installpkg.  installpkg resolves no
+# dependencies, so each name list below has them.  A full install (series
+# a, ap, d, l and n, as slackware-bootstrap.sh makes it) has everything
+# BackShot1 needs, so this runs only on a smaller one.
+SLK_KEY=EC5649DA401E22ABFA6736EF6A4463C040102233
+# slk_pin_sha PIN: its CHECKSUMS.md5's SHA-256, as slackware-bootstrap.sh's
+# PINS has it (testvm/realworld/slackware-current.pin); a new pin, a new line
+# in both.
+slk_pin_sha() {
+    case $1 in
+    current-20261121) echo 9418aee6f8c5a06d1b051c2d25064d468cc0b19946912fc2898a949ee7fb9917 ;;
+    *) return 1 ;;
+    esac
+}
+# slk_keyring TREE OUT: Slackware's key for TREE's signatures into OUT (a
+# keyring gpgv reads), by fingerprint; else says why, and false.
+slk_keyring() {
+    local src home fpr rc=0
+    case ${1##*/} in
+    current-*) src=$1/GPG-KEY ;;
+    *) src=$SLK_CACHE/slackware-key.gpg ;;
+    esac
+    [[ -s $src ]] || { echo "there is no $src to check it with"; return 1; }
+    command -v gpg >/dev/null && command -v gpgv >/dev/null || { echo "this system has no gpg and gpgv to check it with (n/gnupg2)"; return 1; }
+    home=$(mktemp -d) || return 1
+    if ! GNUPGHOME=$home gpg -q --batch --import "$src" 2>/dev/null; then
+        echo "$src isn't a key gpg imports"; rc=1
+    else
+        fpr=$(GNUPGHOME=$home gpg --batch --with-colons --fingerprint --list-keys "$SLK_KEY" 2>/dev/null || true)
+        if ! grep -q "^fpr:*$SLK_KEY:" <<<"$fpr"; then
+            echo "$src is not Slackware's key $SLK_KEY"; rc=1
+        elif ! GNUPGHOME=$home gpg -q --batch --export "$SLK_KEY" >"$2" || [[ ! -s $2 ]]; then
+            echo "can't export Slackware's key from $src"; rc=1
+        fi
+    fi
+    gpgconf --homedir "$home" --kill all >/dev/null 2>&1 || true
+    rm -rf "$home"
+    return "$rc"
+}
+# slk_checked TREE: true if TREE is a tree slackware-bootstrap.sh installs
+# from and its CHECKSUMS.md5 checks; else says why, and false.
+slk_checked() {
+    local n=${1##*/} want got pinned key rc=0
+    case $n in
+    *.part) echo "a pin slackware-pin.sh didn't finish"; return 1 ;;
+    slackware64-15.0) ;;
+    current-*)
+        want=$(slk_pin_sha "$n") || { echo "not a pin bs1-adopt knows (slk_pin_sha)"; return 1; }
+        [[ -s $1/PINNED.txt ]] || { echo "it has no PINNED.txt"; return 1; }
+        got=$(sha256sum <"$1/CHECKSUMS.md5" | awk '{ print $1 }')
+        [[ $got == "$want" ]] || { echo "its CHECKSUMS.md5 isn't the pinned one (sha256 $got, pinned $want)"; return 1; }
+        pinned=$(sed -n 's/^CHECKSUMS_MD5_SHA256=//p' "$1/PINNED.txt")
+        [[ $pinned == "$want" ]] || { echo "its PINNED.txt names another CHECKSUMS.md5 ($pinned)"; return 1; }
+        ;;
+    *) echo "not a tree slackware-bootstrap.sh installs from"; return 1 ;;
+    esac
+    [[ -s $1/CHECKSUMS.md5.asc ]] || { echo "it has no CHECKSUMS.md5.asc"; return 1; }
+    key=$(mktemp) || return 1
+    if ! slk_keyring "$1" "$key"; then
+        rc=1
+    elif ! gpgv --keyring "$key" "$1/CHECKSUMS.md5.asc" "$1/CHECKSUMS.md5" >/dev/null 2>&1; then
+        echo "its CHECKSUMS.md5 isn't signed by Slackware's key"; rc=1
+    fi
+    rm -f "$key"
+    return "$rc"
+}
+slk_tree() {
+    local t why found=()
+    for t in "$SLK_CACHE"/*/; do
+        t=${t%/}
+        [[ -s $t/CHECKSUMS.md5 ]] || continue
+        if ! why=$(slk_checked "$t"); then
+            echo "bs1-adopt: not $t: $why" >&2
+        elif why=$(slk_mismatch "$t"); then
+            found+=("$t")
+        else
+            echo "bs1-adopt: not $t: $why" >&2
+        fi
+    done
+    if [[ ${#found[@]} -eq 1 ]]; then
+        echo "${found[0]}"
+        return 0
+    fi
+    if [[ ${#found[@]} -gt 1 ]]; then
+        echo "bs1-adopt: more than one tree in $SLK_CACHE has this system's packages (${found[*]}): which it came from is not guessed" >&2
+    else
+        echo "bs1-adopt: no checked tree in $SLK_CACHE has this system's packages" >&2
+    fi
+    return 1
+}
+# slk_mismatch TREE: true if every installed package TREE has is at TREE's
+# version, arch and build; else says the first that isn't, and false.
+slk_mismatch() {
+    (cd "$SLK_PKGS" && printf '%s\n' *) | awk -v sums="$1/CHECKSUMS.md5" '
+        function name(p) { sub(/-[^-]*-[^-]*-[^-]*$/, "", p); return p }
+        BEGIN {
+            while ((getline l < sums) > 0) {
+                k = split(l, f, " ")
+                p = f[k]
+                if (p !~ /^\.\/slackware64\/[^\/]+\/[^\/]+\.t[gxlb]z$/) continue
+                sub(/.*\//, "", p)
+                sub(/\.t[gxlb]z$/, "", p)
+                tree[name(p)] = p
+                any = 1
+            }
+            if (!any) { print "its CHECKSUMS.md5 lists no packages"; bad = 1; exit 1 }
+        }
+        name($0) in tree {
+            same++
+            if (tree[name($0)] != $0) { print "this system has " $0 ", the tree " tree[name($0)]; bad = 1; exit 1 }
+        }
+        END {
+            if (bad) exit 1
+            if (!same) { print "none of its packages is installed here"; exit 1 }
+        }'
+}
+slk_install() {     # slk_install NAME...: those not installed, from the tree
+    local tree n line sum path f key why missing=()
+    for n in "$@"; do
+        (cd "$SLK_PKGS" && printf '%s\n' *) | awk -v n="$n" '{ p = $0; sub(/-[^-]*-[^-]*-[^-]*$/, "", p) } p == n { f = 1 } END { exit !f }' ||
+            missing+=("$n")
+    done
+    [[ ${#missing[@]} -gt 0 ]] || return 0
+    tree=$(slk_tree) || { echo "bs1-adopt: install ${missing[*]} by hand (installpkg, from the tree this system came from; not slackpkg, if it is a pin)" >&2; return 1; }
+    key=$(mktemp) || return 1
+    why=$(slk_keyring "$tree" "$key") || { echo "bs1-adopt: $why" >&2; rm -f "$key"; return 1; }
+    echo "bs1-adopt: installing ${missing[*]} from $tree"
+    for n in "${missing[@]}"; do
+        line=$(awk -v n="$n" '{ p = $NF; sub(/.*\//, "", p); sub(/-[^-]*-[^-]*-[^-]*\.t[gxlb]z$/, "", p) }
+            p == n && $NF ~ /^\.\/slackware64\/[^\/]+\/[^\/]+\.t[gxlb]z$/ { print $1, $NF; exit }' "$tree/CHECKSUMS.md5")
+        [[ -n $line ]] || { echo "bs1-adopt: $tree has no package $n" >&2; rm -f "$key"; return 1; }
+        read -r sum path <<<"$line"
+        f=$tree/${path#./}
+        [[ -f $f ]] || { echo "bs1-adopt: $tree lacks $path (a series it didn't fetch?)" >&2; rm -f "$key"; return 1; }
+        [[ $(md5sum <"$f" | awk '{ print $1 }') == "$sum" ]] || { echo "bs1-adopt: $f doesn't match $tree/CHECKSUMS.md5" >&2; rm -f "$key"; return 1; }
+        gpgv --keyring "$key" "$f.asc" "$f" >/dev/null 2>&1 ||
+            { echo "bs1-adopt: $f isn't signed by Slackware's key (its .asc)" >&2; rm -f "$key"; return 1; }
+        installpkg "$f" || { rm -f "$key"; return 1; }
+    done
+    rm -f "$key"
+}
+
+start_runit() {     # start_runit NAME: a service just linked in takes runsvdir a few seconds to notice
+    local dir=/etc/sv live=/var/service i
+    if [[ -d /etc/runit/sv ]]; then dir=/etc/runit/sv live=/run/runit/service   # Artix
+    elif [[ ! -d $live && -d /etc/service ]]; then
+        # Debian, Devuan: runsvdir -P and sv use /etc/service (-> runsvdir/current,
+        # normally default).  runit-services' services (avahi-daemon) are in
+        # /usr/share/runit/sv.current, with no /etc/sv copy; /etc/sv's win, as
+        # in trigger_sv.
+        live=/etc/service
+        [[ -d $dir/$1 || ! -d /usr/share/runit/sv.current/$1 ]] || dir=/usr/share/runit/sv.current
+    fi
+    [[ -d $dir/$1 ]] || return 2
+    [[ -e $live/$1 ]] || ln -s "$dir/$1" "$live/"
+    for i in $(seq 20); do
+        sv restart "$1" && return 0
+        sleep 1
+    done
+    return 1
+}
+
+# dinit_pid NAME: the PID of NAME's process, if dinit has one and it runs.
+dinit_pid() {
+    local pid
+    pid=$(dinitctl status "$1" 2>/dev/null | awk '$1 == "Process" && $2 == "ID:" { print $3; exit }') || true
+    [[ $pid =~ ^[0-9]+$ && -d /proc/$pid ]] && echo "$pid"
+}
+
+# sysv_enable NAME: started at boot.  Debian's sysv-rc by update-rc.d;
+# PCLinuxOS's Mandriva rc.d by chkconfig (docs/design/pclinuxos.md), and only
+# where this runlevel has no start link for it: chkconfig works a script's
+# priorities out again every time and can move its kill links (messagebus's
+# K00 to K66), and it reads no link it made with priority -1
+# (S-1avahi-daemon), so it calls that service off.
+SYSV_RC=/etc/rc.d
+sysv_enable() {
+    local l
+    if command -v update-rc.d >/dev/null || ! command -v chkconfig >/dev/null; then
+        update-rc.d "$1" defaults >/dev/null 2>&1 || true
+        return 0
+    fi
+    # ("unknown", and 1, where utmp has no runlevel.)
+    l=$(runlevel 2>/dev/null | awk '{ print $2 }') || true
+    if ! compgen -G "$SYSV_RC/rc${l:-5}.d/S??$1" >/dev/null; then
+        chkconfig --add "$1" && chkconfig "$1" on || echo "bs1-adopt: chkconfig couldn't enable $1" >&2
+    fi
+}
+
+# s66_status NAME: 66's Status line for NAME ("enabled, up (pid 767) since
+# 2s by boot", "enabled, done since 4s by boot"), its colours taken out.
+# Every 66 call is bounded: a 66 that hangs stops nothing for good.
+s66_status() {
+    timeout -k 5 10 66 status "$1" 2>/dev/null | awk '{ gsub(/\033\[[0-9;]*m/, "") } sub(/^Status *: */, "") { print; exit }'
+}
+# s66_frontend NAME...: whether 66 has a frontend for one of the NAMEs, in
+# /etc/66/service (the local one, which wins) or /usr/share/66/service.
+s66_frontend() {
+    local s
+    for s in "$@"; do
+        [[ -e /etc/66/service/$s || -e /usr/share/66/service/$s ]] && return 0
+    done
+    return 1
+}
+
+start_service() {   # start_service NAME...: the first name this system knows
+    local s rc i pid st
+    [[ $init != systemd ]] || systemctl daemon-reload
+    for s in "$@"; do
+        case $init in
+        systemd)
+            systemctl cat "$s.service" >/dev/null 2>&1 || continue
+            systemctl enable "$s.service" >/dev/null 2>&1 || true
+            systemctl restart "$s.service" && return 0
+            ;;
+        openrc)
+            [[ -e /etc/init.d/$s ]] || continue
+            rc-update add "$s" default >/dev/null 2>&1 || true
+            rc-service "$s" restart && return 0
+            ;;
+        sysv)
+            [[ -e /etc/init.d/$s ]] || continue
+            sysv_enable "$s"
+            service "$s" restart && return 0
+            ;;
+        runit)
+            rc=0
+            start_runit "$s" || rc=$?
+            [[ $rc -eq 2 ]] && continue
+            [[ $rc -eq 0 ]] && return 0
+            ;;
+        dinit)
+            # Chimera's services are in /usr/lib/dinit.d, Artix's in /etc.
+            [[ -e /etc/dinit.d/$s || -e /usr/lib/dinit.d/$s ]] || continue
+            dinitctl enable "$s" >/dev/null 2>&1 || true
+            # start returns once a process service is launched, so it says
+            # nothing of one that dies at once, and with smooth-recovery (as
+            # Chimera's avahi-daemon has) is-started says STARTED while dinit
+            # restarts a dead one.  Up means one live process, the same one
+            # 3 s later (not a restarted one).
+            for i in 1 2 3 4 5; do
+                dinitctl restart "$s" >/dev/null 2>&1 || dinitctl start "$s" >/dev/null 2>&1 || true
+                sleep 3
+                pid=$(dinit_pid "$s") || continue
+                sleep 3
+                [[ $(dinit_pid "$s") == "$pid" ]] && return 0
+            done
+            ;;
+        rc.services)
+            # EasyOS: executable, so that rc.services starts it at boot (its
+            # mode bits are all there is to enabling it); restarted now, or
+            # started when nothing of it runs.
+            [[ -f /etc/init.d/$s ]] || continue
+            chmod 755 "/etc/init.d/$s"
+            "/etc/init.d/$s" restart || "/etc/init.d/$s" start || continue
+            return 0
+            ;;
+        rc.d)
+            # Executable, so that rc.M (rc.inet2, for sshd) starts it at boot.
+            # rc.sshd restart stops only the listener, so the sessions stay,
+            # and fails when none runs: then start.
+            [[ -e $RC_D/rc.$s ]] || continue
+            chmod 755 "$RC_D/rc.$s"
+            "$RC_D/rc.$s" restart || "$RC_D/rc.$s" start || continue
+            return 0
+            ;;
+        bsd)
+            # FreeBSD: base's scripts in /etc/rc.d, pkg's in
+            # /usr/local/etc/rc.d; NAME_enable in rc.conf (a dash in the
+            # name is an underscore there: avahi_daemon_enable).  sshd's
+            # restart stops only the listener, so the sessions stay.
+            [[ -x /etc/rc.d/$s || -x /usr/local/etc/rc.d/$s ]] || continue
+            sysrc "${s//-/_}_enable=YES" >/dev/null || return 1
+            service "$s" restart || service "$s" start || continue
+            return 0
+            ;;
+        66)
+            # Obarun: a frontend in /etc/66/service (the local one, which
+            # wins) or /usr/share/66/service; sshd's is sshd-66serv's.  One
+            # that was up already is restarted, so that it takes what adopt
+            # changed (sshd: the fixed host key); up means 66 status says so.
+            # `66 enable --start` of one enabled already needn't start it: one
+            # that is enabled and not up then is started by name.
+            s66_frontend "$s" || continue
+            pid=no
+            [[ $(s66_status "$s") != "enabled, up "* ]] || pid=up
+            timeout -k 5 60 66 enable --start "$s" >/dev/null 2>&1 || true
+            [[ $pid != up ]] || timeout -k 5 60 66 restart "$s" >/dev/null 2>&1 || true
+            st=$(s66_status "$s") || st=
+            if [[ $st == enabled,* && $st != "enabled, up "* ]]; then
+                timeout -k 5 60 66 start "$s" >/dev/null 2>&1 || true
+            fi
+            for i in 1 2 3 4 5; do
+                [[ $(s66_status "$s") != "enabled, up "* ]] || return 0
+                sleep 2
+            done
+            ;;
+        s6)
+            [[ -d /etc/s6/sv/$s-srv ]] || continue
+            s6 repository sync
+            s6 set enable "$s"
+            s6 set commit
+            s6 live install
+            s6 live start "$s"
+            s6-svc -r "/run/service/$s-srv" && { sleep 2; return 0; }
+            ;;
+        esac
+    done
+    echo "bs1-adopt: couldn't start any of: $*" >&2
+    return 1
+}
+
+running() {
+    # shellcheck disable=SC2009
+    if [[ $init == bsd ]]; then ps -axo comm= 2>/dev/null | grep -Eqx "$1"; return; fi
+    grep -Eqx "$1" /proc/[0-9]*/comm 2>/dev/null
+}
+
+set_hostname() {
+    if [[ $truenas == yes ]]; then
+        truenas_hostname
+        return
+    fi
+    if [[ $init == systemd ]] && command -v hostnamectl >/dev/null; then
+        hostnamectl set-hostname "$SOURCE_HOST"
+        sysconfig_hostname
+        return
+    fi
+    if [[ $distro == slackware ]]; then
+        slk_hostname
+        return
+    fi
+    # FreeBSD: rc.conf's hostname, which rc.d/hostname sets at boot; and
+    # the running kernel's now.
+    if [[ $init == bsd ]]; then
+        sysrc hostname="$SOURCE_HOST"
+        hostname "$SOURCE_HOST"
+        return
+    fi
+    echo "$SOURCE_HOST" >/etc/hostname
+    echo "$SOURCE_HOST" >/proc/sys/kernel/hostname
+    # OpenRC's own place for it, on Artix.
+    if [[ -f /etc/conf.d/hostname ]]; then sed -i "s/^hostname=.*/hostname=\"$SOURCE_HOST\"/" /etc/conf.d/hostname; fi
+    [[ $init != 66 ]] || s66_hostname_check
+    sysconfig_hostname
+}
+# 66: boot@system's HOSTNAME names the machine at boot, and only 66's own
+# commands change it (obarun-bootstrap.sh sets it); said, not set.  The
+# configuration 66 uses is its version link's in /etc/66/conf/boot@system
+# (version -> 0.9.2.0); without one, the directory named for the installed
+# 66's version, else the newest: an older version's directory left beside it
+# says nothing.  The line exactly, the name no pattern.
+s66_boot_conf() {
+    local d=/etc/66/conf/boot@system v
+    if [[ -e $d/version/boot@system ]]; then echo "$d/version/boot@system"; return 0; fi
+    v=$(pacman -Q 66 2>/dev/null | awk '{ sub(/-[^-]*$/, "", $2); print $2 }') || v=
+    if [[ -n $v && -e $d/$v/boot@system ]]; then echo "$d/$v/boot@system"; return 0; fi
+    v=$(printf '%s\n' "$d"/*/ | sed 's|/$||; s|.*/||' | grep -E '^[0-9][0-9.]*$' | sort -V | tail -n 1) || v=
+    [[ -n $v && -e $d/$v/boot@system ]] || return 1
+    echo "$d/$v/boot@system"
+}
+s66_hostname_check() {
+    local f
+    if f=$(s66_boot_conf) && grep -qsxF "HOSTNAME=!$SOURCE_HOST" "$f"; then return 0; fi
+    echo "bs1-adopt: 66's boot@system (${f:-none found}) names another host at boot: 66 configure -r 'HOSTNAME=!$SOURCE_HOST' boot@system, then reboot" >&2
+}
+
+# Mageia: DrakX's install keeps the name in /etc/hostname, and hostnamectl's
+# holds across reboots (docs/design/mageia.md, What M2 found).  An older
+# install's /etc/sysconfig/network may still carry a HOSTNAME= that
+# initscripts would apply: it gets the same name, written back into the file.
+# PCLinuxOS's installer writes both, and its rc.sysinit reads /etc/hostname
+# first (docs/design/pclinuxos.md): the same there, under sysvinit.
+SYSCONFIG_NETWORK=/etc/sysconfig/network
+sysconfig_hostname() {
+    local f=$SYSCONFIG_NETWORK
+    [[ ($distro == mageia || $distro == pclinuxos) && -f $f ]] && grep -q '^HOSTNAME=' "$f" || return 0
+    ! grep -qx "HOSTNAME=$SOURCE_HOST" "$f" || return 0
+    awk -v h="$SOURCE_HOST" '/^HOSTNAME=/ { $0 = "HOSTNAME=" h } { print }' "$f" >"$f.bs1"
+    cat "$f.bs1" >"$f"
+    rm -f "$f.bs1"
+    echo "$f: HOSTNAME=$SOURCE_HOST"
+}
+
+# Slackware's rc.M sets the host name from /etc/HOSTNAME, a fully qualified
+# one (thinkpad.localdomain), and that is what the kernel then has;
+# bs1-common's this_host reads it up to the first dot.  The domain stays
+# what it was (setup's netconfig, or slackware-bootstrap.sh's localdomain),
+# and the name goes into /etc/hosts if it isn't there, as netconfig puts it.
+# /etc/hostname is a link to HOSTNAME on -current; a file of its own gets
+# the short name, as elsewhere.
+slk_hostname() {
+    local old dom=localdomain fqdn
+    old=$(head -n 1 /etc/HOSTNAME 2>/dev/null) || old=
+    [[ $old != *.* ]] || dom=${old#*.}
+    fqdn=$SOURCE_HOST.$dom
+    [[ $old == "$fqdn" ]] || echo "$fqdn" >/etc/HOSTNAME
+    [[ -L /etc/hostname || $(cat /etc/hostname 2>/dev/null) == "$SOURCE_HOST" ]] || echo "$SOURCE_HOST" >/etc/hostname
+    echo "$fqdn" >/proc/sys/kernel/hostname
+    if ! awk -v n="$fqdn" '!/^[[:space:]]*#/ { for (i = 2; i <= NF; i++) if ($i == n) f = 1 } END { exit !f }' /etc/hosts 2>/dev/null; then
+        printf '127.0.0.1\t\t%s %s\n' "$fqdn" "$SOURCE_HOST" >>/etc/hosts
+    fi
+    echo "/etc/HOSTNAME: $fqdn"
+}
+
+# TrueNAS Community Edition (docs/design/truenas.md): its middleware writes
+# much of /etc again from its configuration database, /data/freenas-v1.db,
+# at every boot (etc.generate_checkpoint), so what adopt wrote there itself
+# was gone at the next boot: the restored Thinkpad came up as "truenas",
+# with the install's own host key and ssh.service disabled
+# (debian-12-20261125-170305), and so would the source have.  On TrueNAS
+# these go into the database instead, by the middleware's own calls:
+# - the hostname: network.configuration.update, whose etc.generate hostname
+#   writes /etc/hostname and sets the kernel's (etc_files/hostname.py);
+# - the fixed host key: ssh.save_keys reads /etc/ssh's keys into
+#   services_ssh's columns, base64 (plugins/ssh.py; the ssh service's start
+#   runs it too), and etc.generate ssh writes them and sshd_config back from
+#   there.  It writes the RSA and ECDSA keys the database has back too.  Its
+#   sshd_config lets root in by key (PermitRootLogin without-password unless
+#   root may log in by password), so adopt adds nothing to it;
+# - ssh.service at boot: service.update ssh enable, or the middleware's
+#   systemd group disables it again at the next boot;
+# - mDNS: the middleware runs avahi while network.configuration's
+#   service_announcement has mdns.
+# root's authorized_keys is the file itself (user.query reads sshpubkey from
+# it), and the sleep drop-in is BackShot1's own: the middleware writes
+# neither.  Then a reboot: the preflight stops while this boot is the one
+# adopt last changed the database in (TRUENAS_STAMP, truenas_adopted in
+# bs1-backup), so that the baseline is what a boot makes of the database, as
+# the restored system's first boot is, and the reboot shows the settings
+# stay (TRUENAS_STAMP is bs1-common's: truenas_stamp runs once it's
+# sourced).  It also finishes a fresh install's /etc: the first boot
+# couldn't generate the nfsd group (no system.globalid yet: /etc/nfs.conf,
+# exports, idmapd.conf), which every later boot does.
+truenas_changed=no
+TRUENAS_SSHD_CONFIG=/etc/ssh/sshd_config
+# tn_get EXPR METHOD [ARG...]: EXPR, of d, the JSON midclt call METHOD ARG...
+# returns, as Python prints it.
+tn_get() {
+    local expr=$1
+    shift
+    midclt call "$@" | python3 -c 'import json, sys; d = json.load(sys.stdin); print(eval(sys.argv[1]))' "$expr"
+}
+truenas_hostname() {
+    local now
+    now=$(tn_get 'd["hostname"]' network.configuration.config)
+    if [[ $now == "$SOURCE_HOST" ]]; then
+        echo "unchanged: the middleware's hostname is $SOURCE_HOST"
+    else
+        midclt call network.configuration.update "{\"hostname\": \"$SOURCE_HOST\"}" >/dev/null
+        now=$(tn_get 'd["hostname"]' network.configuration.config)
+        [[ $now == "$SOURCE_HOST" ]] || { echo "bs1-adopt: the middleware's hostname is still $now" >&2; exit 1; }
+        truenas_changed=yes
+        echo "the middleware's hostname (network.configuration): $SOURCE_HOST"
+    fi
+    [[ $(cat /proc/sys/kernel/hostname 2>/dev/null) == "$SOURCE_HOST" ]] || midclt call etc.generate hostname >/dev/null
+}
+# After the fixed key's files are in /etc/ssh.
+truenas_ssh() {
+    local want have pairs
+    pairs='(d["ssh_host_ed25519_key"] or "") + " " + (d["ssh_host_ed25519_key_pub"] or "")'
+    want="$(base64 -w0 <"$keys/ssh_host_ed25519_key") $(base64 -w0 <"$keys/ssh_host_ed25519_key.pub")"
+    have=$(tn_get "$pairs" datastore.config services.ssh)
+    if [[ $have == "$want" ]]; then
+        echo "unchanged: the middleware's ed25519 host key is the fixed one"
+    else
+        midclt call ssh.save_keys >/dev/null
+        have=$(tn_get "$pairs" datastore.config services.ssh)
+        [[ $have == "$want" ]] || { echo "bs1-adopt: ssh.save_keys didn't put the fixed host key in the middleware's database" >&2; exit 1; }
+        truenas_changed=yes
+        echo "the middleware's ed25519 host key (services_ssh): the fixed one"
+    fi
+    midclt call etc.generate ssh >/dev/null
+    grep -qE '^PermitRootLogin[[:space:]]+(without-password|prohibit-password|yes)([[:space:]]|$)' "$TRUENAS_SSHD_CONFIG" ||
+        { echo "bs1-adopt: the middleware's sshd_config doesn't let root in by key" >&2; exit 1; }
+    if [[ $(tn_get 'd["enable"]' service.query '[["service", "=", "ssh"]]' '{"get": true}') == True ]]; then
+        echo "unchanged: the middleware starts ssh at boot"
+    else
+        midclt call service.update ssh '{"enable": true}' >/dev/null
+        [[ $(tn_get 'd["enable"]' service.query '[["service", "=", "ssh"]]' '{"get": true}') == True ]] ||
+            { echo "bs1-adopt: the middleware still doesn't start ssh at boot" >&2; exit 1; }
+        truenas_changed=yes
+        echo "the middleware starts ssh at boot (service.update ssh enable)"
+    fi
+}
+truenas_mdns() {
+    local sa
+    sa=$(tn_get 'json.dumps(dict(d["service_announcement"], mdns=True))' network.configuration.config)
+    if [[ $(tn_get 'd["service_announcement"]["mdns"]' network.configuration.config) == True ]]; then
+        echo "unchanged: the middleware announces mDNS"
+    else
+        midclt call network.configuration.update "{\"service_announcement\": $sa}" >/dev/null
+        [[ $(tn_get 'd["service_announcement"]["mdns"]' network.configuration.config) == True ]] ||
+            { echo "bs1-adopt: the middleware still doesn't announce mDNS" >&2; exit 1; }
+        truenas_changed=yes
+        echo "the middleware announces mDNS (network.configuration's service_announcement)"
+    fi
+}
+# The boot adopt last changed the database in, or one already there when it
+# changed nothing.  Says whether a reboot is due.
+truenas_stamp() {
+    local boot
+    boot=$(cat "$BOOT_ID")
+    if [[ $truenas_changed == no && -s $TRUENAS_STAMP ]]; then
+        echo "unchanged: $TRUENAS_STAMP"
+    else
+        install -d -m 755 "${TRUENAS_STAMP%/*}"
+        printf '# BackShot1 (bs1-adopt): the boot it last changed the middleware'"'"'s configuration in\nboot_id=%s\n' "$boot" >"$TRUENAS_STAMP"
+        echo "wrote $TRUENAS_STAMP"
+    fi
+    if [[ $(sed -n 's/^boot_id=//p' "$TRUENAS_STAMP") == "$boot" ]]; then
+        echo "TrueNAS: reboot now (systemctl reboot); the preflight stops until this boot is over"
+    else
+        echo "TrueNAS: this boot is a later one than adopt's last change"
+    fi
+}
+
+# FreeBSD: sshd, efibootmgr and everything else the scripts use but bash and
+# python3 are in base; those two come from pkg (bash is there already: the
+# sh above installed it).  ASSUME_ALWAYS_YES: pkg would ask to bootstrap
+# itself, or to install, on a terminal.
+bsd_pkg() { env ASSUME_ALWAYS_YES=yes pkg install -y "$@"; }
+bsd_tools() {
+    local py=/usr/local/bin/python3 v
+    if [[ -x $py ]]; then echo "unchanged: python3"
+    else bsd_pkg python3 || return 1
+    fi
+    # FreeBSD's python packages its sqlite3 module apart (pyXY-sqlite3), and
+    # bs1-manifest imports it: phase 1 stopped at "No module named
+    # '_sqlite3'" on freebsd15 without it.
+    if "$py" -c 'import sqlite3' 2>/dev/null; then echo "unchanged: python3's sqlite3"
+    else
+        v=$("$py" -c 'import sys; print("%d%d" % sys.version_info[:2])') || return 1
+        bsd_pkg "py$v-sqlite3" || return 1
+    fi
+}
+# bsd_desktop_note: GhostBSD's desktop suspends only in a logged-in
+# session, which LightDM's autologin would start at every boot: named, not
+# changed (Install Station takes it out; the image has none).
+bsd_desktop_note() {
+    local u
+    if u=$(desktop_autologin); then
+        echo "bs1-adopt: LightDM logs $u in at every boot ($LIGHTDM_CONF): that session's power manager could suspend this machine; take autologin-user out" >&2
+    elif [[ -r $LIGHTDM_CONF ]]; then
+        echo "LightDM logs nobody in: no desktop session, so its power manager and Update Station don't run"
+    fi
+    return 0
+}
+# bsd_sshd_dns_note: a note, nothing changed (adopt's one change to sshd's
+# configuration is root's login by key): FreeBSD's sshd looks the client's
+# address up before it sends its banner, UseDNS being FreeBSD's default
+# yes, and GhostBSD's nsswitch.conf asks mdns after dns ("hosts: files dns
+# mdns"), whose answers ipfw's "workstation" rules drop: each login waits
+# ~10 s for the banner (F13).  ghostbsd-bootstrap.sh's installs say UseDNS
+# no; an install without it is left so, and the driver waits for it
+# (a100-bsd.conf's SSH_CONNECT_TIMEOUT).  mdns_minimal asks only for .local
+# and link-local addresses, so it isn't counted.
+bsd_sshd_dns_note() {
+    local t hosts m words=()
+    t=$("$(command -v sshd || echo /usr/sbin/sshd)" -T 2>/dev/null) || return 0
+    grep -qix 'usedns yes' <<<"$t" || return 0
+    hosts=$(awk '$1 == "hosts:" { $1 = ""; sub(/^ +/, ""); print; exit }' "$NSSWITCH_CONF" 2>/dev/null) || return 0
+    # Words, unglobbed: "[NOTFOUND=return]" is a bracket expression.
+    read -r -a words <<<"$hosts" || true
+    for m in ${words[@]+"${words[@]}"}; do
+        case $m in
+        mdns|mdns4|mdns6)
+            echo "sshd: UseDNS yes, and nsswitch.conf's hosts line asks $m (\"$hosts\"): sshd looks the controller's address up before its banner, which can take ~10 s where mDNS goes unanswered; left so (the driver's SSH_CONNECT_TIMEOUT waits for it)"
+            return 0 ;;
+        esac
+    done
+    return 0
+}
+# bsd_be_note: the boot environments, after adopt's packages (D9; GhostBSD's
+# pkg comes from its own repositories, F13's R4): the preflight refuses all
+# but the active one, so more are named here, before it.
+bsd_be_note() {
+    local n out
+    [[ $(mount -p | awk '$2 == "/" { print $3 }') == zfs ]] || return 0
+    # A note only: a bectl that fails (a root not in BE layout) stops nothing.
+    if ! out=$(bectl list -H 2>/dev/null); then
+        echo "boot environments: unknown (bectl list failed)"
+        return 0
+    fi
+    n=$(awk 'NF { c++ } END { print c + 0 }' <<<"$out")
+    if [[ ${n:-0} -gt 1 ]]; then
+        echo "bs1-adopt: $n boot environments (bectl list): the preflight refuses all but the active one (D9)" >&2
+        bectl list >&2 || true
+    else
+        echo "boot environments: ${n:-?} (bectl list)"
+    fi
+}
+# bsd_esp_check: on a system booted by UEFI, the ESP mounted from fstab at
+# /boot/efi as bsdinstall sets it up (its files then in the backup), or not
+# mounted at all, as GhostBSD's pc-sysinstall leaves it (no fstab line, F13):
+# bko-holt's dump keeps an unmounted ESP as its image (esp_image) and load
+# writes it back with the table, so it isn't added to fstab (the preflight's
+# bsd_esp_images checks the layout has it).  An ESP mounted by hand, by any
+# of its names (/dev/nda0p1, /dev/gpt/..., /dev/gptid/..., /dev/msdosfs/...),
+# with no fstab line is refused: bko-holt keeps no image of a mounted ESP,
+# and FreeBSD's restore mounts only what fstab lists, so it would come back
+# empty (bs1-common-freebsd's bsd_esp_mounts lists them; a USB disk's are
+# left out).  Nothing on a BIOS boot.
+# mount -p names the mount point by its real path: /bootpool/boot/efi when
+# /boot is the link to bootpool/boot (a boot pool, zfs-bootpool-geli), where
+# "/boot/efi" never matched and the second mount failed "Device busy" (F11).
+bsd_esp_check() {
+    local src at esps p listed mps bad=0
+    if [[ $(sysctl -n machdep.bootmethod 2>/dev/null) != UEFI ]]; then
+        echo "booted by $(sysctl -n machdep.bootmethod 2>/dev/null || echo BIOS): no ESP to check"
+        return 0
+    fi
+    # "PROVIDER LISTED MOUNTPOINTS" for each internal ESP.
+    # shellcheck disable=SC1091
+    esps=$( (. "$here/bs1-common" && bsd_esp_mounts) ) ||
+        { echo "bs1-adopt: can't list the ESPs (bs1-common-freebsd's bsd_esp_mounts)" >&2; return 1; }
+    while read -r p listed mps; do
+        [[ -n $p && $listed == no && $mps != - ]] || continue
+        echo "bs1-adopt: the ESP /dev/$p is mounted at $mps, but not from /etc/fstab: bko-holt keeps no image of a mounted ESP, and the restore mounts only what fstab lists, so it would come back empty; unmount it (umount ${mps//,/ }), or add it to /etc/fstab at /boot/efi" >&2
+        bad=1
+    done <<<"$esps"
+    ((bad == 0)) || return 1
+    if ! awk '!/^[[:space:]]*#/ && $2 == "/boot/efi" { f = 1 } END { exit !f }' /etc/fstab; then
+        [[ -n $esps ]] ||
+            { echo "bs1-adopt: booted by UEFI, but no disk has an efi partition and /etc/fstab mounts nothing at /boot/efi" >&2; return 1; }
+        while read -r p listed mps; do
+            if [[ $listed == yes ]]; then
+                echo "the ESP: /dev/$p, from fstab (mounted at $mps)"
+            else
+                echo "the ESP: /dev/$p, not mounted (no fstab line, as the installer left it): not in the backup, kept as an image by bko-holt"
+            fi
+        done <<<"$esps"
+        return 0
+    fi
+    at=$(realpath /boot/efi 2>/dev/null) || at=/boot/efi
+    src=$(mount -p | awk -v at="$at" '$2 == "/boot/efi" || $2 == at { print $1 " (" $3 ")" }')
+    [[ -n $src ]] || mount /boot/efi || { echo "bs1-adopt: /boot/efi is in fstab but won't mount" >&2; return 1; }
+    src=$(mount -p | awk -v at="$at" '$2 == "/boot/efi" || $2 == at { print $1 " (" $3 ")" }')
+    echo "the ESP: $src at /boot/efi, from fstab"
+}
+
+install_tools() {
+    if [[ $init == bsd ]]; then bsd_tools; return; fi
+    command -v sshd >/dev/null || [[ -x /usr/sbin/sshd ]] ||
+        pkg_install openssh-server openssh-server openssh "$(with_script openssh)" openssh openssh openssh-server openssh net-misc/openssh openssh-server openssh openssh-server
+    # BusyBox's df, umount and blkid lack options the scripts use, and it has no
+    # findmnt, lsblk or sfdisk.  Alpine's names; Chimera has no BusyBox, and
+    # an apk on Gentoo is a tool, not its package manager.
+    if [[ $distro != chimera && $distro != gentoo ]] && command -v apk >/dev/null; then apk_add coreutils findmnt lsblk blkid sfdisk mount umount util-linux-misc; fi
+    # Alpine's kernel doesn't load the drive's file system (bs1.conf's
+    # BACKUP_FSTYPE, xfs or ext4) by itself when BusyBox mount asks for it: the
+    # drive's mount (backshot1's DRIVE, bs1-to-stick, the restored system's
+    # verify) needs it loaded, so load it now and at every boot.
+    if [[ $distro == alpine ]]; then
+        local fs=${BACKUP_FSTYPE:-xfs}
+        modprobe "$fs"
+        grep -qx "$fs" /etc/modules 2>/dev/null || echo "$fs" >>/etc/modules
+    fi
+    # Chimera's python package gives the python3 command; it has no python3 package.
+    command -v python3 >/dev/null || pkg_install python3 python3 python3 python python3 python3 python python dev-lang/python python3 python3 python3
+    # (PCLinuxOS's is util-linux-ng, in every install of it: never asked for.)
+    if ! command -v findmnt >/dev/null || ! command -v lsblk >/dev/null; then
+        pkg_install util-linux util-linux util-linux util-linux util-linux-misc util-linux util-linux util-linux sys-apps/util-linux util-linux util-linux util-linux
+    fi
+    # bs1-to-stick's BootNext needs it, and a Chimera install with systemd-boot
+    # (bootctl) can lack it, as can a Gentoo one (it is no part of @system).
+    # AerynOS packages none: there bs1-to-stick writes the same entry through
+    # efivarfs by bs1-efi, and bs1-backup's baseline lists them by it.
+    # The other systems' rehearsals all had it; NixOS gets it from adopt_nixos.
+    # PikaOS's installer leaves it (rEFInd's refind-mkdefault uses it), but
+    # it isn't held by anything there: apt's, if it was removed.  Solus's
+    # clr-boot-manager writes NVRAM through libefivar and needs none.
+    # Mageia's DrakX installs it with grub2-efi (urpmi's, if it went).
+    # PCLinuxOS's image has it.
+    if [[ -d /sys/firmware/efi ]] && ! command -v efibootmgr >/dev/null; then
+        case $distro in
+            alpine|chimera) apk_add efibootmgr ;;
+            gentoo) emerge --ask=n --getbinpkg --noreplace sys-boot/efibootmgr ;;
+            mocaccinoos) luet_add sys-boot/efibootmgr ;;
+            pika) DEBIAN_FRONTEND=noninteractive apt-get install -y efibootmgr ;;
+            solus) eopkg_add efibootmgr ;;
+            slackware) slk_install efibootmgr efivar popt ;;
+            mageia) urpmi_add efibootmgr ;;
+            pclinuxos) dnf install -y efibootmgr ;;
+        esac
+    fi
+    # Solus 4.9 ships without diffutils (no cmp or diff; comm is coreutils').
+    # bs1-verify no longer needs them (same_as), but the first Thinkpad run's
+    # verify did (solus-4.9-20261117-202222), and comparing by hand wants them.
+    if [[ $distro == solus ]] && ! command -v cmp >/dev/null; then eopkg_add diffutils; fi
+}
+
+allow_root_key_login() {
+    local conf=/etc/ssh/sshd_config value=prohibit-password
+    # Mageia: msec (security level standard) appends "PermitRootLogin
+    # without-password" to the main file when no line there has a value its
+    # regex knows, and prohibit-password isn't one.  So there it's msec's
+    # own value, in the main file, which msec then leaves alone; OpenSSH 10
+    # takes the old alias (docs/design/mageia.md, What M2 found).
+    # Written above the file's Include, so it is still the first sshd reads.
+    [[ $distro != mageia || ! -e $conf ]] || value=without-password
+    # AerynOS keeps the file itself in /usr, and reads /etc/ssh/sshd_config.d.
+    if [[ $value == prohibit-password ]] && { [[ ! -e $conf ]] || grep -qE '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/' "$conf"; }; then
+        mkdir -p /etc/ssh/sshd_config.d
+        echo 'PermitRootLogin prohibit-password' >/etc/ssh/sshd_config.d/00-backshot1.conf
+    elif ! grep -q 'BackShot1' "$conf"; then
+        # sshd keeps the first value it reads.  Not sed -i '1i': GNU's alone
+        # takes that, and FreeBSD's (Chimera's) -i wants a suffix.  Written
+        # back into the file itself, so its mode, owner and label stay.
+        # Three commands, not an && list, so set -e stops at a failing one.
+        { printf '# BackShot1\nPermitRootLogin %s\n' "$value"; cat "$conf"; } >"$conf.bs1"
+        cat "$conf.bs1" >"$conf"
+        rm -f "$conf.bs1"
+    fi
+}
+
+start_mdns() {
+    local img
+    # FreeBSD: avahi-app from pkg (it brings dbus); both by rc.conf.
+    if [[ $init == bsd ]]; then
+        [[ -x /usr/local/sbin/avahi-daemon ]] || bsd_pkg avahi-app || return 1
+        running dbus-daemon || start_service dbus || return 1
+        start_service avahi-daemon
+        return
+    fi
+    # An image system without avahi (GNOME OS 51 has it, enabled; the image
+    # could drop it): no mDNS, and the machine is reached by its address
+    # (gnome-os.md, "BackShot1 on the A100" 2).  Not a failure.
+    if ! command -v avahi-daemon >/dev/null && [[ ! -x /usr/sbin/avahi-daemon ]] && img=$(image_system); then
+        echo "== no avahi-daemon in this $img image: mDNS skipped, reach $SOURCE_HOST by its address"
+        return 0
+    fi
+    # 66 without an avahi frontend (Obarun: avahi, and no avahi-66serv in
+    # its repositories): no mDNS either, and BackShot1 adds no frontend of
+    # its own (the user, 2026-12-15).  The controller's find_host reaches the
+    # testbed by its address (its MACs' ARP entries, or BS1_HOST).
+    if [[ $init == 66 ]] && ! s66_frontend avahi-daemon avahidaemon; then
+        echo "== no avahi frontend for 66 (/etc/66/service, /usr/share/66/service): mDNS skipped, reach $SOURCE_HOST by its address"
+        return 0
+    fi
+    command -v avahi-daemon >/dev/null || [[ -x /usr/sbin/avahi-daemon ]] ||
+        pkg_install avahi-daemon avahi avahi "$(with_script avahi)" "avahi dbus" "avahi dbus" avahi avahi "net-dns/avahi sys-apps/dbus" avahi \
+            "avahi libdaemon nss-mdns dbus" avahi
+    [[ $distro != slackware ]] || slk_mdns
+    if [[ $init == s6 ]]; then
+        s6 repository sync
+        s6 set enable dbus
+    elif ! running 'dbus-(daemon|broker.*)'; then
+        # Slackware's is rc.messagebus, KaOS's (dinit) dbusd.
+        start_service dbus messagebus dbusd
+    fi
+    # A running dbus-daemon needn't read the policy avahi's install just added
+    # (Chimera's doesn't), and without it avahi-daemon may not own its name.
+    if running 'dbus-(daemon|broker.*)' && command -v dbus-send >/dev/null; then
+        dbus-send --system --print-reply --dest=org.freedesktop.DBus / org.freedesktop.DBus.ReloadConfig >/dev/null || true
+    fi
+    start_service avahi-daemon avahidaemon
+}
+
+# What -current's avahi and nss-mdns need besides (slackware-bootstrap.sh
+# checks the same of a fresh install): the avahi user and group (in
+# aaa_base's /etc/passwd since avahi joined series l, UID and GID 214, as
+# Slackware's UID list has them), D-Bus started at boot (rc.M starts
+# rc.messagebus, then rc.avahidaemon, if executable), and nsswitch.conf
+# asking mdns4_minimal, as nss-mdns ships it.  15.0 has no avahi.
+slk_mdns() {
+    if ! grep -q '^avahi:' /etc/group; then groupadd -g 214 avahi; fi
+    if ! grep -q '^avahi:' /etc/passwd; then useradd -u 214 -g avahi -d /dev/null -s /bin/false -c 'User for avahi' avahi; fi
+    [[ ! -e $RC_D/rc.messagebus ]] || chmod 755 "$RC_D/rc.messagebus"
+    # Written back into the file itself, as allow_root_key_login does.
+    local ns=/etc/nsswitch.conf
+    if [[ -e $ns ]] && ! grep -qE '^hosts:.*[[:space:]]mdns4_minimal([[:space:]]|$)' "$ns"; then
+        awk '/^hosts:/ { $0 = "hosts:          files mdns4_minimal [NOTFOUND=return] dns mdns4" } { print }' "$ns" >"$ns.bs1"
+        cat "$ns.bs1" >"$ns"
+        rm -f "$ns.bs1"
+        echo "nsswitch.conf: $(grep '^hosts:' "$ns")"
+    fi
+}
+
+# An active firewall must let ssh and the mDNS answers through: EndeavourOS's
+# firewalld zone allows only ssh and DHCPv6, so $SOURCE_HOST.local never
+# resolved; openSUSE's doesn't allow ssh.  NixOS's avahi module opens its own.
+open_firewall() {
+    local z f
+    # FreeBSD: base has neither on by default; a ruleset of the person's own
+    # isn't rewritten here, only named.  ipfw's switch is firewall_enable.
+    # GhostBSD's (F13) is ipfw's "workstation" rules (rc.firewall): in only
+    # what firewall_myservices lists (ghostbsd-bootstrap.sh adds 22/tcp) and
+    # answers to the system's own traffic, so mDNS queries (to 224.0.0.251,
+    # not "me") get no answer and the lane goes by address (BS1_HOST).
+    if [[ $init == bsd ]]; then
+        for f in pf firewall; do
+            [[ $(sysrc -n "${f}_enable" 2>/dev/null) == [Yy][Ee][Ss] ]] || continue
+            if [[ $f == pf ]]; then
+                echo "bs1-adopt: pf is enabled: check that its rules pass 22/tcp and 5353/udp in, or $SOURCE_HOST.local won't answer" >&2
+            elif [[ $(sysrc -n firewall_type 2>/dev/null) == workstation ]]; then
+                if [[ " $(sysrc -n firewall_myservices 2>/dev/null) " == *" 22/tcp "* ]]; then
+                    echo "ipfw (\"workstation\"): 22/tcp is in firewall_myservices; mDNS queries aren't let in, so $SOURCE_HOST.local won't answer: go by address (BS1_HOST)"
+                else
+                    echo "bs1-adopt: ipfw (\"workstation\") is enabled with no 22/tcp in firewall_myservices: sshd can't be reached at the next boot; add it (sysrc firewall_myservices+=\" 22/tcp\")" >&2
+                fi
+            else
+                echo "bs1-adopt: ipfw is enabled: check that its rules pass 22/tcp and 5353/udp in, or $SOURCE_HOST.local won't answer" >&2
+            fi
+        done
+        return 0
+    fi
+    if command -v firewall-cmd >/dev/null && firewall-cmd --state >/dev/null 2>&1; then
+        # --get-active-zones: "public (default)", then indented "interfaces: ..."
+        for z in $( { firewall-cmd --get-default-zone; firewall-cmd --get-active-zones | awk '!/^[[:space:]]/ { print $1 }'; } | sort -u); do
+            firewall-cmd -q --permanent --zone="$z" --add-service=ssh --add-service=mdns
+            echo "firewalld: ssh and mdns allowed in zone $z"
+        done
+        firewall-cmd -q --reload
+    fi
+    if command -v ufw >/dev/null && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        ufw allow 22/tcp >/dev/null && ufw allow 5353/udp >/dev/null && echo "ufw: 22/tcp and 5353/udp allowed"
+    fi
+    # Mageia's drakx-net (shorewall: docs/design/mageia.md).
+    for f in shorewall shorewall6; do
+        command -v "$f" >/dev/null || continue
+        { [[ $init == systemd ]] && systemctl is-active -q "$f.service"; } || "$f" status >/dev/null 2>&1 || continue
+        shorewall_open "$f" || return 1
+    done
+}
+
+# shorewall_open shorewall|shorewall6: 22/tcp and 5353/udp from each zone of
+# its interfaces to the firewall's own, in a rules file of BackShot1's that
+# the rules file INCLUDEs; then check and restart, when that changed
+# anything.  drakx-net (Mageia) writes zones, interfaces, policy (net all
+# DROP) and rules.drakx (the ports drakfirewall opens), and adds to rules
+# only its "INCLUDE rules.drakx" when that is missing, keeping every other
+# line: so this INCLUDE survives drakfirewall, and rules.drakx is never
+# touched here.
+SHOREWALL_ETC=/etc
+shorewall_open() {
+    local n=$1 d=$SHOREWALL_ETC/$1 fw zones z content changed=no
+    fw=$(awk '!/^[[:space:]]*([#?]|$)/ && $2 == "firewall" { print $1; exit }' "$d/zones" 2>/dev/null)
+    [[ -n $fw ]] || fw=fw
+    zones=$(awk '!/^[[:space:]]*([#?]|$)/ && $1 != "-" { print $1 }' "$d/interfaces" 2>/dev/null | sort -u | paste -sd ' ' -)
+    [[ -n $zones ]] || zones=net
+    content="# BackShot1 (bs1-adopt): ssh, and the mDNS answers for $SOURCE_HOST.local"
+    for z in $zones; do
+        content+=$'\n'"ACCEPT $z $fw tcp 22"$'\n'"ACCEPT $z $fw udp 5353"
+    done
+    if [[ ! -f $d/rules.backshot1 || $(cat "$d/rules.backshot1") != "$content" ]]; then
+        (umask 077 && printf '%s\n' "$content" >"$d/rules.backshot1")
+        changed=yes
+    fi
+    if ! grep -qE '^[[:space:]]*INCLUDE[[:space:]]+rules\.backshot1([[:space:]]|$)' "$d/rules" 2>/dev/null; then
+        # Written back into the file itself, as allow_root_key_login does.
+        { [[ ! -f $d/rules ]] || awk 1 "$d/rules"; echo "INCLUDE rules.backshot1"; } >"$d/rules.bs1"
+        cat "$d/rules.bs1" >"$d/rules"
+        rm -f "$d/rules.bs1"
+        changed=yes
+    fi
+    if [[ $changed == no ]]; then
+        echo "$n: 22/tcp and 5353/udp allowed already ($d/rules.backshot1)"
+        return 0
+    fi
+    "$n" check >/dev/null || { echo "bs1-adopt: \"$n check\" fails with $d/rules.backshot1: see its output" >&2; return 1; }
+    "$n" restart >/dev/null || { echo "bs1-adopt: \"$n restart\" failed" >&2; return 1; }
+    echo "$n: 22/tcp and 5353/udp allowed from $zones to $fw ($d/rules.backshot1)"
+}
+
+# SteamOS: an update gives the new slot a fresh /etc upper, into which
+# atomupd copies only the keep list's files (/etc/atomic-update.conf, and
+# /etc/atomic-update.conf.d/*.conf, its extension point).  The default list
+# keeps the host keys and little else, so adopt's own /etc files are added
+# to bko.conf there (the test guest's seed and steamos-bootstrap.sh's write
+# that file too: lines are added, none removed).  Never /etc/bko-slot: each
+# slot has its own letter.  Root's keys are in /root, home's offload, which
+# updates don't touch.
+STEAMOS_KEEP=/etc/atomic-update.conf.d/bko.conf
+STEAMOS_KEEP_LINES="/etc/hostname
+/etc/ssh/ssh_host_ed25519_key
+/etc/ssh/ssh_host_ed25519_key.pub
+/etc/ssh/sshd_config.d/*
+/etc/systemd/system/multi-user.target.wants/sshd.service
+/etc/systemd/system/multi-user.target.wants/avahi-daemon.service
+/etc/systemd/system/sockets.target.wants/avahi-daemon.socket
+/etc/systemd/system/dbus-org.freedesktop.Avahi.service
+/etc/systemd/sleep.conf.d/90-backshot1.conf
+/etc/systemd/sleep.conf.d/zz-backshot1.conf
+/etc/udev/rules.d/98-backshot1.rules
+/etc/firewalld/zones/*"
+steamos_keep() {
+    local line added=0 lines=$STEAMOS_KEEP_LINES
+    # sshd_config itself only when allow_root_key_login wrote into it (an
+    # image whose sshd_config has no Include): otherwise the image's own.
+    if grep -q '^# BackShot1' /etc/ssh/sshd_config 2>/dev/null; then lines+=$'\n/etc/ssh/sshd_config'; fi
+    mkdir -p "${STEAMOS_KEEP%/*}"
+    [[ -f $STEAMOS_KEEP ]] || printf '# BackShot1 (bs1-adopt) and the seed: kept across SteamOS updates\n' >"$STEAMOS_KEEP"
+    while IFS= read -r line; do
+        grep -qxF -- "$line" "$STEAMOS_KEEP" && continue
+        printf '%s\n' "$line" >>"$STEAMOS_KEEP"
+        added=$((added + 1))
+    done <<<"$lines"
+    if [[ $added -eq 0 ]]; then echo "unchanged: $STEAMOS_KEEP"; else echo "$STEAMOS_KEEP: $added lines added"; fi
+}
+
+# SteamOS automounts every ext4 on an sd* disk at boot (udev's
+# 99-steamos-automount.rules on 3.8, 99-holo-automount.rules on 3.9, then
+# hwsupport/block-device-event.sh), the backup drive too: fsck.ext4 -y on it,
+# a mount of its own under /run/media, and chmod 777 of its root where the
+# user can't write.  Both rules pass over a device without
+# ID_FS_USAGE=filesystem, so ours, read between 60-persistent-storage.rules
+# (the by-label links are made by then) and them, drops that property from
+# BackShot1's drives.  Nothing else reads it after that; udisks then offers
+# the desktop no mount of them either.  The same file as steamos-bootstrap.sh's
+# seed.
+STEAMOS_UDEV=/etc/udev/rules.d/98-backshot1.rules
+steamos_no_automount() {
+    local content='# BackShot1 (bs1-adopt): SteamOS'"'"'s automounter (99-steamos-automount.rules,
+# 99-holo-automount.rules) keeps off BackShot1'"'"'s drives.
+SUBSYSTEM=="block", KERNEL=="mmcblk*|sd*", ENV{ID_FS_LABEL}=="bs1-*", ENV{ID_FS_USAGE}=""'
+    if [[ -f $STEAMOS_UDEV && $(cat "$STEAMOS_UDEV") == "$content" ]]; then echo "unchanged: $STEAMOS_UDEV"; return 0; fi
+    mkdir -p "${STEAMOS_UDEV%/*}" && printf '%s\n' "$content" >"$STEAMOS_UDEV" ||
+        { echo "bs1-adopt: couldn't write $STEAMOS_UDEV: SteamOS would fsck and mount the backup drive at every boot" >&2; return 1; }
+    echo "wrote $STEAMOS_UDEV"
+    udevadm control --reload || true
+}
+
+# NixOS builds /etc from its configuration, so all of that goes in there.
+# On a LUKS install the LUKS step (bs1-luks, family N) then writes
+# backshot1-luks.nix, which this module imports while it exists, and
+# rebuilds again if that changed anything.
+adopt_nixos() {
+    local conf=/etc/nixos/configuration.nix module=/etc/nixos/backshot1.nix line lines=
+    if [[ -e /etc/nixos/flake.nix ]]; then
+        echo "bs1-adopt: this system is built from a flake; add BackShot1's settings to it by hand" >&2
+        return 1
+    fi
+    while read -r line; do lines+="\"$line\" "; done <"$keys/authorized_keys"
+    cat >"$module" <<EOF
+# Written by BackShot1's bs1-adopt.
+{ lib, pkgs, ... }:
+{
+  # bs1-luks's unlocking from the backup drive (family N), while bs1-adopt
+  # has it on: bs1-adopt --luks-off removes the file.
+  imports = builtins.filter builtins.pathExists [ ./backshot1-luks.nix ];
+  networking.hostName = lib.mkForce "$SOURCE_HOST";
+  services.openssh.enable = true;
+  services.openssh.settings.PermitRootLogin = lib.mkForce "prohibit-password";
+  users.users.root.openssh.authorizedKeys.keys = [ $lines];
+  services.avahi = { enable = true; publish = { enable = true; addresses = true; }; };
+  environment.systemPackages = [ pkgs.python3 pkgs.efibootmgr ];
+}
+EOF
+    if ! grep -q 'backshot1\.nix' "$conf"; then
+        # nixos-generate-config puts the [ on the line after "imports =", with
+        # a comment after it; spaces, newlines and # comments may come between.
+        # -z reads the whole file as one line, and s/// changes the first list.
+        # NixOS has GNU sed.
+        sed -z -E -i 's/imports([[:space:]]|#[^\n]*)*=([[:space:]]|#[^\n]*)*\[/& .\/backshot1.nix/' "$conf"
+        grep -q 'backshot1\.nix' "$conf" || { echo "bs1-adopt: no imports list in $conf to add $module to" >&2; return 1; }
+    fi
+    nixos-rebuild switch || return
+    # switch writes /etc/hostname but leaves the running kernel's name alone,
+    # so until a reboot hostname still says nixos and avahi publishes
+    # nixos.local, and BackShot1's preflight stops.  Set it now, as
+    # set_hostname does, and have avahi publish the new name.
+    echo "$SOURCE_HOST" >/proc/sys/kernel/hostname
+    if systemctl -q is-active avahi-daemon.service; then systemctl restart avahi-daemon.service; fi
+}
+
+# Guix System builds /etc, sshd_config and the system profile from its
+# configuration too (docs/design/guix.md, GX8).  A configuration file is one
+# operating-system expression, with no imports list to add to, so this writes
+# /etc/backshot1/system.scm, which loads /etc/config.scm and adds BackShot1's
+# settings to what it returns: the hostname, openssh (root by key only, the
+# drive's keys), avahi, and python, efibootmgr, btrfs-progs and cryptsetup
+# (the LUKS step's key test, and preflight's).  An openssh or avahi service in
+# /etc/config.scm gives way to these.  While /etc/backshot1/luks.scm exists
+# (bs1-luks, family G), the result goes through the procedure it returns.
+# Then it reconfigures from that file; a reconfigure from /etc/config.scm
+# alone takes them away again.  --allow-downgrades: after a `guix pull`,
+# 1.5.0's own commit is not an ancestor of the pulled one (What GX1-GX5
+# found).
+adopt_guix() {
+    local conf=/etc/config.scm sys=/etc/backshot1/system.scm keys_scm= line
+    [[ -s $conf ]] || { echo "bs1-adopt: no $conf: write this system's configuration there" >&2; return 1; }
+    # The keys as one Scheme string: backslashes and quotes escaped, \n between.
+    while read -r line; do
+        [[ -n $line ]] || continue
+        line=${line//\\/\\\\}
+        keys_scm+="${line//\"/\\\"}\\n"
+    done <"$keys/authorized_keys"
+    install -d -m 755 /etc/backshot1
+    cat >"$sys" <<EOF
+;; Written by BackShot1's bs1-adopt: $conf plus what BackShot1 needs.
+;;   guix system reconfigure --allow-downgrades $sys
+(use-modules (gnu) (srfi srfi-1))
+(use-service-modules avahi ssh)
+
+;; primitive-load, not load: load takes a compiled copy of the file from
+;; Guile's cache (~/.cache/guile/ccache) while it is newer than the file,
+;; and one compiled by another Guix (a guix repl's, before a pull or a
+;; reconfigure) stops with "record ABI mismatch" (bs1-qemu guix15-luks,
+;; 2026-11-24).
+(define %base (primitive-load "$conf"))
+
+(define %backshot1
+ (operating-system
+  (inherit %base)
+  (host-name "$SOURCE_HOST")
+  (packages (delete-duplicates
+              (append (map specification->package
+                           '("python" "efibootmgr" "btrfs-progs" "cryptsetup"))
+                      (operating-system-packages %base))
+              eq?))
+  (services
+    (append (list (service openssh-service-type
+                    (openssh-configuration
+                      (permit-root-login 'prohibit-password)
+                      (password-authentication? #f)
+                      (authorized-keys
+                        \`(("root" ,(plain-file "backshot1-root.pub" "$keys_scm"))))))
+                  (service avahi-service-type))
+            (remove (lambda (s)
+                      (memq (service-kind s) (list openssh-service-type avahi-service-type)))
+                    (operating-system-user-services %base))))))
+
+;; bs1-luks's unlocking from the backup drive (family G), while it is there.
+(if (file-exists? "/etc/backshot1/luks.scm")
+    ((primitive-load "/etc/backshot1/luks.scm") %backshot1)
+    %backshot1)
+EOF
+    guix system reconfigure --allow-downgrades "$sys"
+}
+
+# EasyOS (docs/design/easyos.md): easyos-bootstrap.sh set BackShot1 up in
+# the session offline (root by key only, the fixed host key, "sshd: ALL"
+# in hosts.allow, the start script /etc/init.d/sshd-backshot1 that
+# rc.services runs at every boot, the host name; the image's own
+# /etc/init.d/sshd left off: it fails on 7.5.3).  Adopt installs no
+# package (EasyOS's PKGget isn't one BackShot1 drives, and the image has
+# what the scripts use).  easyos_adopt puts back what a farm guest or a
+# changed drive may lack, each written through the running overlay into
+# the session, only where it isn't so already: the drive's keys in root's
+# authorized_keys, the fixed host key (in place), the start script's mode
+# bits, and then sshd restarted by it (start_service under rc.services).
+# easyos_check then checks and names whatever isn't so: the session written
+# straight to the disk (bko-holt dump's one live mode), the working
+# partition mounted, the host name, the keys, sshd's configuration (sshd -t;
+# sshd -T: root by key only, no passwords), TCP wrappers, the start script
+# on and the image's sshd off, sshd running, the tools the scripts use,
+# and the drive's bko-holt.  No mDNS (the image has no avahi-daemon:
+# BackShot1 reaches EasyOS by its address, BS1_HOST) and no firewall step
+# (the image starts none).  No LUKS step: EasyOS's image is a FAT and a
+# plain ext4, and bko-holt refuses an fscrypt policy.
+
+# host_name_ours: /etc/hostname and the kernel's name agree, on SOURCE_HOST or
+# one of FORMER_NAMES.  For the checks below of systems whose host name adopt
+# doesn't set (EasyOS, Puppy): a backup from before the testbed was renamed
+# brings the former name back, and nothing here would ever change it.
+host_name_ours() {
+    local k
+    k=$(cat /proc/sys/kernel/hostname 2>/dev/null)
+    k=${k%%.*}
+    [[ -n $k && $(cat /etc/hostname 2>/dev/null) == "$k" && " $SOURCE_HOST ${FORMER_NAMES:-} " == *" $k "* ]]
+}
+
+EASYOS_START=sshd-backshot1
+EASYOS_IMAGE_SSHD=/etc/init.d/sshd
+EASYOS_HOSTS_ALLOW=/etc/hosts.allow
+easyos_adopt() {
+    local line f changed=no
+    install -d -m 700 /root/.ssh
+    [[ -f /root/.ssh/authorized_keys ]] || install -m 600 /dev/null /root/.ssh/authorized_keys
+    while read -r line; do
+        [[ -z $line ]] || grep -qxF "$line" /root/.ssh/authorized_keys && continue
+        echo "$line" >>/root/.ssh/authorized_keys
+        echo "added to root's authorized_keys: ${line:0:40}..."
+    done <"$keys/authorized_keys"
+    for f in ssh_host_ed25519_key ssh_host_ed25519_key.pub; do
+        cmp -s "$keys/$f" "/etc/ssh/$f" && continue
+        [[ -e /etc/ssh/$f ]] || install -m "$([[ $f == *.pub ]] && echo 644 || echo 600)" /dev/null "/etc/ssh/$f"
+        cat "$keys/$f" >"/etc/ssh/$f"
+        echo "wrote the fixed host key's /etc/ssh/$f"
+        changed=yes
+    done
+    chmod 600 /etc/ssh/ssh_host_ed25519_key
+    [[ -f /etc/init.d/$EASYOS_START ]] ||
+        { echo "bs1-adopt: no /etc/init.d/$EASYOS_START: this EasyOS isn't as easyos-bootstrap.sh leaves it; install it with that" >&2; return 1; }
+    [[ -x /etc/init.d/$EASYOS_START ]] || changed=yes
+    if [[ $changed == no ]] && running sshd; then
+        echo "unchanged: the host key, and /etc/init.d/$EASYOS_START (executable; sshd runs)"
+        return 0
+    fi
+    "$(command -v sshd || echo /usr/sbin/sshd)" -t || { echo "bs1-adopt: sshd -t refuses the configuration" >&2; return 1; }
+    start_service "$EASYOS_START"
+}
+# (pc runs each check it is given: shellcheck can't see them called.)
+# shellcheck disable=SC2317
+easyos_check() {
+    local bad=0 t h at why
+    pc() {
+        local what=$1
+        shift
+        if "$@" >/dev/null 2>&1; then echo "ok    $what"; else echo "bs1-adopt: FAIL  $what" >&2; bad=1; fi
+    }
+    pc_session() { (. "$here/bs1-common" && easyos_session_check); }
+    pc_keys() {
+        local line
+        [[ -f /root/.ssh/authorized_keys ]] || return 1
+        while read -r line; do
+            [[ -z $line ]] || grep -qxF "$line" /root/.ssh/authorized_keys || return 1
+        done <"$keys/authorized_keys"
+    }
+    pc_sshd_t() {
+        local t
+        t=$("$(command -v sshd || echo /usr/sbin/sshd)" -T 2>/dev/null) || return 1
+        grep -qixE 'permitrootlogin (prohibit-password|without-password)' <<<"$t" && grep -qix 'passwordauthentication no' <<<"$t"
+    }
+    # shellcheck disable=SC1091
+    at=$( (. "$here/bs1-common" && easyos_wkg_at) ) || at=
+    why=$(pc_session 2>&1) && why= || why=": ${why:0:300}"
+    pc "the session is written straight to the disk (.zramtl.flg 0, / an overlay whose upper is .session/session1)$why" pc_session
+    pc "the working partition is mounted at ${at:-/mnt/? (wkg_uuid= names none)}" findmnt -rn "${at:-/nonexistent}"
+    h=$(cat /proc/sys/kernel/hostname 2>/dev/null)
+    pc "the host name is $SOURCE_HOST${FORMER_NAMES:+, or the former $FORMER_NAMES} (/etc/hostname, and the kernel's: ${h:-none})" host_name_ours
+    pc "root's authorized_keys has the drive's keys" pc_keys
+    pc "the ed25519 host key is the drive's fixed one" cmp -s "$keys/ssh_host_ed25519_key" /etc/ssh/ssh_host_ed25519_key
+    pc "the ed25519 host key's .pub is the drive's fixed one" cmp -s "$keys/ssh_host_ed25519_key.pub" /etc/ssh/ssh_host_ed25519_key.pub
+    pc "sshd -t" "$(command -v sshd || echo /usr/sbin/sshd)" -t
+    pc "sshd -T: root by key only, no passwords" pc_sshd_t
+    pc "TCP wrappers let sshd in (\"sshd: ALL\" in $EASYOS_HOSTS_ALLOW)" grep -qx 'sshd: ALL' "$EASYOS_HOSTS_ALLOW"
+    pc "/etc/init.d/$EASYOS_START is executable (rc.services runs it at every boot)" test -x "/etc/init.d/$EASYOS_START"
+    pc "the image's own $EASYOS_IMAGE_SSHD isn't executable (rc.services would run it, and it fails on 7.5.3)" test ! -x "$EASYOS_IMAGE_SSHD"
+    pc "sshd runs" running sshd
+    for t in python3 findmnt lsblk sfdisk blkid dpkg-query modprobe; do
+        pc "$t is there" command -v "$t"
+    done
+    if [[ -d /sys/firmware/efi ]]; then pc "efibootmgr is there" command -v efibootmgr; fi
+    pc "the drive's bko-holt runs here ($here/bin/bko-holt --version)" "$here/bin/bko-holt" --version
+    [[ $bad -eq 0 ]] || { echo "bs1-adopt: this EasyOS isn't as easyos-bootstrap.sh leaves it: put it right, or install it again" >&2; return 1; }
+}
+
+if [[ $easyos == yes ]]; then
+    echo "== EasyOS: root's keys, the fixed host key and sshd's start script (nothing installed)"
+    easyos_adopt || exit 1
+    echo "== EasyOS: easyos-bootstrap.sh's setup, checked"
+    easyos_check || exit 1
+    echo "== LUKS: none on EasyOS"
+    ssh-keygen -l -f /etc/ssh/ssh_host_ed25519_key.pub
+    echo "bs1-adopt: done.  Tell Claude: \"Let's run BackShot1.\""
+    exit 0
+fi
+
+# Puppy Linux (docs/design/puppy.md): puppy-bootstrap.sh set BackShot1 up
+# in the save layer offline (Puppy's apt's openssh-server, avahi-daemon and
+# fdisk, held; root by key only; the fixed host key; "sshd: ALL" in
+# hosts.allow; /etc/init.d/rc.firewall-backshot1, which opens tcp 22 and udp
+# 5353 in front of rc.firewall's DROP and starts sshd and avahi at every
+# boot; the host name).  Adopt installs nothing and changes nothing there:
+# a package from apt would change the held set, and a busybox-init system
+# has no service manager for start_service.  It checks, and names whatever
+# isn't so: PUPMODE 12 (the only one bko-holt dumps), the frugal install's
+# partition at /initrd/mnt/dev_save, the host name, root's keys, the host
+# key, sshd's configuration (sshd -t; sshd -T: root by key only, no
+# passwords), TCP wrappers, the start script (and Debian's own two scripts
+# off), sshd and avahi running, the firewall's two rules, the tools the
+# scripts use, and the drive's bko-holt.  No LUKS step: a Puppy frugal
+# install is a FAT ESP and a plain ext4, and bko-holt refuses anything else.
+# (no_sleep, first, is as on any system: a drop-in only where there is
+# elogind.)
+PUPPY_START=/etc/init.d/rc.firewall-backshot1
+PUPPY_HOSTS_ALLOW=/etc/hosts.allow
+# (pc runs each check it is given: shellcheck can't see them called.)
+# shellcheck disable=SC2317
+puppy_check() {
+    local bad=0 mode t h
+    pc() {
+        local what=$1
+        shift
+        if "$@" >/dev/null 2>&1; then echo "ok    $what"; else echo "bs1-adopt: FAIL  $what" >&2; bad=1; fi
+    }
+    pc_keys() {
+        local line
+        [[ -f /root/.ssh/authorized_keys ]] || return 1
+        while read -r line; do
+            [[ -z $line ]] || grep -qxF "$line" /root/.ssh/authorized_keys || return 1
+        done <"$keys/authorized_keys"
+    }
+    pc_sshd_t() {
+        local t
+        t=$("$(command -v sshd || echo /usr/sbin/sshd)" -T 2>/dev/null) || return 1
+        grep -qixE 'permitrootlogin (prohibit-password|without-password)' <<<"$t" && grep -qix 'passwordauthentication no' <<<"$t"
+    }
+    pc_debian_off() { [[ ! -x /etc/init.d/ssh && ! -x /etc/init.d/avahi-daemon ]]; }
+    pc_rules() {
+        command -v iptables >/dev/null || return 1
+        iptables -C INPUT -p tcp --dport 22 -j ACCEPT && iptables -C INPUT -p udp --dport 5353 -j ACCEPT
+    }
+    # shellcheck disable=SC1091
+    mode=$( (. "$here/bs1-common" && puppy_mode) ) || mode=
+    pc "PUPMODE is 12 (PUPSTATE says ${mode:-none}): the save folder is the overlay's upper, written as it goes" test "$mode" = 12
+    pc "the frugal install's partition is mounted at /initrd/mnt/dev_save" findmnt -rn /initrd/mnt/dev_save
+    h=$(cat /proc/sys/kernel/hostname 2>/dev/null)
+    pc "the host name is $SOURCE_HOST${FORMER_NAMES:+, or the former $FORMER_NAMES} (/etc/hostname, and the kernel's: ${h:-none})" host_name_ours
+    pc "root's authorized_keys has the drive's keys" pc_keys
+    pc "the ed25519 host key is the drive's fixed one" cmp -s "$keys/ssh_host_ed25519_key" /etc/ssh/ssh_host_ed25519_key
+    pc "the ed25519 host key's .pub is the drive's fixed one" cmp -s "$keys/ssh_host_ed25519_key.pub" /etc/ssh/ssh_host_ed25519_key.pub
+    pc "sshd -t" "$(command -v sshd || echo /usr/sbin/sshd)" -t
+    pc "sshd -T: root by key only, no passwords" pc_sshd_t
+    pc "TCP wrappers let sshd in (\"sshd: ALL\" in $PUPPY_HOSTS_ALLOW)" grep -qx 'sshd: ALL' "$PUPPY_HOSTS_ALLOW"
+    pc "$PUPPY_START is executable (rc.services runs it at every boot)" test -x "$PUPPY_START"
+    pc "Debian's own /etc/init.d/ssh and avahi-daemon aren't executable (rc.services would start them too)" pc_debian_off
+    pc "sshd runs" running sshd
+    pc "avahi-daemon runs ($SOURCE_HOST.local)" running avahi-daemon
+    pc "the firewall lets tcp 22 and udp 5353 in (iptables)" pc_rules
+    for t in python3 findmnt lsblk sfdisk blkid dpkg-query; do
+        pc "$t is there" command -v "$t"
+    done
+    if [[ -d /sys/firmware/efi ]]; then pc "efibootmgr is there" command -v efibootmgr; fi
+    pc "the drive's bko-holt runs here ($here/bin/bko-holt --version)" "$here/bin/bko-holt" --version
+    [[ $bad -eq 0 ]] || { echo "bs1-adopt: this Puppy isn't as puppy-bootstrap.sh leaves it; adopt changes nothing on Puppy: put it right, or install it again" >&2; return 1; }
+}
+
+if [[ $puppy == yes ]]; then
+    echo "== Puppy Linux: puppy-bootstrap.sh's setup, checked (adopt installs and changes nothing here)"
+    puppy_check || exit 1
+    echo "== LUKS: none on a Puppy frugal install"
+    ssh-keygen -l -f /etc/ssh/ssh_host_ed25519_key.pub
+    echo "bs1-adopt: done.  Tell Claude: \"Let's run BackShot1.\""
+    exit 0
+fi
+
+if [[ $distro == guix ]]; then
+    :   # adopt_guix, below: the hostname and the tools are in the configuration
+elif [[ ! -e /etc/NIXOS ]]; then
+    echo "== hostname: $SOURCE_HOST"
+    set_hostname
+    if [[ $distro == solus ]]; then
+        echo "== Solus: a preset that keeps sshd and avahi-daemon enabled"
+        solus_presets
+    fi
+    echo "== what's missing"
+    install_tools
+    if [[ $init == bsd ]]; then
+        echo "== FreeBSD: the ESP"
+        bsd_esp_check || exit 1
+        bsd_be_note
+        bsd_desktop_note
+    fi
+fi
+
+echo "== root's authorized_keys"
+install -d -m 700 /root/.ssh
+touch /root/.ssh/authorized_keys
+chmod 600 /root/.ssh/authorized_keys
+while read -r line; do
+    grep -qxF "$line" /root/.ssh/authorized_keys || echo "$line" >>/root/.ssh/authorized_keys
+done <"$keys/authorized_keys"
+
+echo "== the fixed host key"
+rm -f /etc/ssh/ssh_host_rsa_key* /etc/ssh/ssh_host_ecdsa_key* /etc/ssh/ssh_host_dsa_key*
+install -m 600 "$keys/ssh_host_ed25519_key" /etc/ssh/ssh_host_ed25519_key
+install -m 644 "$keys/ssh_host_ed25519_key.pub" /etc/ssh/ssh_host_ed25519_key.pub
+if command -v restorecon >/dev/null; then restorecon -R /root/.ssh /etc/ssh; fi
+
+if [[ -e /etc/NIXOS ]]; then
+    echo "== NixOS: $SOURCE_HOST, sshd, mDNS, Python and efibootmgr, in its configuration"
+    adopt_nixos
+    systemctl restart sshd.service
+elif [[ $distro == guix ]]; then
+    echo "== Guix System: $SOURCE_HOST, sshd, mDNS, Python, efibootmgr and btrfs-progs, in /etc/backshot1/system.scm"
+    adopt_guix
+    # A reconfigure starts the services that are new and leaves running ones
+    # alone: sshd takes the host key and its new configuration at a restart
+    # (the sessions it has open stay).
+    herd restart ssh-daemon
+    herd start avahi-daemon
+else
+    if [[ $truenas == yes ]]; then
+        echo "== TrueNAS: the host key and ssh.service in the middleware's database"
+        truenas_ssh
+    else
+        allow_root_key_login
+    fi
+    # sshd -t, and sshd itself, stop without its privilege separation
+    # directory, which only the service's own start makes on Debian and Ubuntu.
+    # Not on FreeBSD: it has no /run, and a /run made here would be on the
+    # root, in the backup.  Its rc.d/sshd makes every host key type it is
+    # enabled for that is missing: only the fixed ed25519 one stays.  15.2's
+    # makes a mldsa44-ed25519 one too (sshd_mldsa44_ed25519_enable, on by
+    # default): off, and any it made removed, where this rc.d/sshd knows it.
+    if [[ $init == bsd ]]; then
+        sysrc sshd_rsa_enable=NO sshd_ecdsa_enable=NO >/dev/null
+        if grep -q sshd_mldsa44_ed25519_enable /etc/rc.d/sshd 2>/dev/null; then
+            sysrc sshd_mldsa44_ed25519_enable=NO >/dev/null
+            rm -f /etc/ssh/ssh_host_mldsa44_ed25519_key /etc/ssh/ssh_host_mldsa44_ed25519_key.pub
+        fi
+    else
+        mkdir -p /run/sshd
+    fi
+    "$(command -v sshd || echo /usr/sbin/sshd)" -t
+    start_service ssh sshd
+    [[ $init != bsd ]] || bsd_sshd_dns_note
+    echo "== mDNS, for $SOURCE_HOST.local"
+    [[ $truenas == no ]] || truenas_mdns
+    start_mdns
+    echo "== the firewall, if one is on"
+    open_firewall
+fi
+if [[ $distro == steamos ]]; then
+    echo "== SteamOS: its automounter off the backup drive"
+    steamos_no_automount || exit 1
+    echo "== SteamOS: adopt's /etc files on the update keep list"
+    steamos_keep
+fi
+# After start_mdns, whose avahi install is the last eopkg transaction.
+if [[ $distro == solus ]]; then
+    echo "== Solus: qol-assist's migrations, pending for the next boot"
+    solus_qol
+fi
+
+echo "== LUKS: unlocking from the backup drive"
+# bs1-common's PATH, LC_ALL and internal_disk; bs1-luks's step.  set -e
+# doesn't reach into a function called with ||: it checks for itself.
+# shellcheck disable=SC1091
+. "$here/bs1-common"
+# shellcheck disable=SC1091
+. "$here/bs1-luks"
+luks_adopt || exit 1
+
+if [[ $truenas == yes ]]; then
+    echo "== TrueNAS: a reboot, for the baseline"
+    truenas_stamp
+fi
+if is_kdelinux; then
+    echo "== KDE Linux: each version's own /etc"
+    kdelinux_layers
+fi
+ssh-keygen -l -f /etc/ssh/ssh_host_ed25519_key.pub
+echo "bs1-adopt: done.  Tell Claude: \"Let's run BackShot1.\""

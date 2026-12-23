@@ -1,0 +1,907 @@
+#!/bin/bash
+# BackShot1, phase 2: wipe the internal disk and restore it.  As root, on the
+# rescue stick, from the backup drive.
+#
+# Usage: bs1-restore --erase-serial SERIAL [--plan-only] [--detach] [--fit-largest PCT]
+#                    [--reformat MOUNT=TYPE]... [--load-wipes] RUN
+#
+# SERIAL has to be the internal disk's, repeated here on purpose.  Reads the whole
+# backup again first, and wipes nothing unless that passes and the restore plan
+# touches only that disk.  Leaves BootNext on the restored system; the caller
+# reboots.  RUN can be restored any number of times: each attempt logs to its own
+# runs/RUN/restores/STAMP/, where RESTORED marks success (STAMP-plan for a
+# --plan-only).  In one boot of the stick too, once nothing of the internal
+# disk is mounted or open any more: an attempt that failed with its tree
+# mounted leaves it so, and the preflight stops at that.
+#
+# On Linux any disk besides the internal disk, the drive and the stick is a
+# bystander (a made-up block device such as the stick's zram0 is no disk:
+# real_disk): logged (name, size, model, serial), never a target of load
+# (--only-disk), and outside every step here, which acts on the internal
+# disk's own stack alone.  That needs a bko-holt whose load has --only-disk;
+# with an older one, and on FreeBSD (D3, below), the three-disk guard.
+#
+# A backup from another testbed (the A100's onto g3) may name its disk
+# otherwise (nvme0n1, where the internal disk is sda): load maps the
+# layout's disk onto the internal disk only when it is the layout's one disk,
+# or its one disk that holds anything (SOURCE_DISK_PY); else it refuses before
+# anything is erased.  The target is the internal disk, by the serial, always.
+#
+# --detach starts the restore apart from this session, so a dropped connection
+# can't stop it halfway: output in /run/backotter/restore.out, and its exit status
+# in /run/backotter/restore.exit once it ends.
+#
+# FreeBSD (docs/design/freebsd-bs1.md), on the FreeBSD stick: the same steps
+# by FreeBSD's tools (bs1-common-freebsd), /var/run for /run, daemon(8) for
+# setsid, D3's guard (bs1-lane) beside the three-disk one, the old disk's
+# GELI and ZFS labels cleared before load's --erase, and BootNext by base's
+# efibootmgr.
+#
+# --reformat MOUNT=TYPE is bko-holt load's (docs/design/reformat.md): the
+# filesystem at MOUNT comes back as TYPE.  The attempt's reformat file lists
+# them, for bs1-verify.
+#
+# --load-wipes (docs/design/bs1-all.md, piece c; Linux only, exit 2 on
+# FreeBSD) leaves the release and the wipe to bko-holt load --erase: this
+# script's own (each volume group, array and pool on the disk stopped, the
+# "still active" check, wipefs of every partition and of the disk, blockdev
+# --rereadpt) are skipped.  Every guard stays: the serial right before the
+# commit, nothing mounted, the plan's checks of the drive, the stick and the
+# bystanders, --only-disk.  It refuses, before anything is erased, unless
+# load's plan says the partition stage will run (its --json plan's
+# will_erase for the internal disk, plan.json: the text plan lists every
+# stage whether it runs or not; over a restore from earlier in this boot
+# whose LUKS2 headers the backup kept, load --only partition runs by itself
+# first, and its own dry run says so, plan-erase.txt), and fails after the commit if load skipped
+# the partition, format or restore stage ("# ---- STAGE: done already").
+# The attempt's load-wipes file marks such a restore.
+
+# shellcheck disable=SC1091
+. "$(dirname "$(readlink -f "$0")")/bs1-common"
+
+ERASE= PLAN_ONLY=no DETACH=no RUN_NAME= WIPED=no LOAD_WIPES=no
+ARGS=() REFORMAT=()
+FIT=
+FREEBSD=
+[[ $OSTYPE != freebsd* ]] || FREEBSD=1
+RUNDIR=/run/backotter HOLT_RUN=/run/bko-holt
+[[ -z $FREEBSD ]] || RUNDIR=/var/run/backotter HOLT_RUN=/var/run/bko-holt
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --erase-serial) ERASE=$2; ARGS+=("$1" "$2"); shift 2 ;;
+        --plan-only) PLAN_ONLY=yes; ARGS+=("$1"); shift ;;
+        --load-wipes) LOAD_WIPES=yes; ARGS+=("$1"); shift ;;
+        --detach) DETACH=yes; shift ;;
+        --fit-largest) FIT=$2; ARGS+=("$1" "$2"); shift 2 ;;
+        --reformat) [[ ${2:-} == /*=* ]] || { echo "--reformat wants MOUNT=TYPE" >&2; exit 2; }
+            REFORMAT+=("$2"); ARGS+=("$1" "$2"); shift 2 ;;
+        -*) echo "unknown option $1" >&2; exit 2 ;;
+        *) RUN_NAME=$1; ARGS+=("$1"); shift ;;
+    esac
+done
+[[ -n $RUN_NAME ]] || { echo "usage: $0 --erase-serial SERIAL [--plan-only] [--detach] [--fit-largest PCT] [--reformat MOUNT=TYPE]... [--load-wipes] RUN" >&2; exit 2; }
+# FreeBSD's load --erase is gpart destroy -F and a 1 MiB dd, which leaves
+# GELI's and ZFS's end-of-disk labels: the script's own wipe below stays.
+if [[ $LOAD_WIPES == yes && -n $FREEBSD ]]; then
+    echo "--load-wipes is Linux only: on FreeBSD the script wipes the disk itself" >&2
+    exit 2
+fi
+RUN=$RUNS/$RUN_NAME
+[[ -d $RUN ]] || { echo "no run $RUN" >&2; exit 2; }
+# Before anything is written: a refused restore isn't an attempt.
+if [[ $ERASE != "$INTERNAL_SERIAL" ]]; then
+    echo "--erase-serial isn't this machine's internal disk ($INTERNAL_SERIAL)" >&2
+    exit 1
+fi
+
+if [[ $DETACH == yes && -n $FREEBSD ]]; then
+    # daemon -o appends the child's output there (-f would send it to
+    # /dev/null); bash by its own path, the tool root's on the stick.
+    install -d -m 700 $RUNDIR
+    rm -f $RUNDIR/restore.exit
+    : >$RUNDIR/restore.out
+    # shellcheck disable=SC2016
+    daemon -o $RUNDIR/restore.out "$BASH" -c '"$0" "$@"; echo $? >'$RUNDIR'/restore.exit' "$BASH" "$(readlink -f "$0")" "${ARGS[@]}" </dev/null >/dev/null 2>&1 ||
+        { echo "daemon couldn't start the restore" >&2; exit 2; }
+    echo "started: output in $RUNDIR/restore.out"
+    exit 0
+fi
+if [[ $DETACH == yes ]]; then
+    mkdir -p -m 700 /run/backotter
+    rm -f /run/backotter/restore.exit
+    setsid -f bash -c 'bash "$0" "$@"; echo $? >/run/backotter/restore.exit' "$(readlink -f "$0")" "${ARGS[@]}" </dev/null >/run/backotter/restore.out 2>&1
+    echo "started: output in /run/backotter/restore.out"
+    exit 0
+fi
+
+ATTEMPT=$RUN/restores/$(date -u +%Y%m%d-%H%M%S)
+[[ $PLAN_ONLY == no ]] || ATTEMPT=$ATTEMPT-plan
+mkdir -p "$ATTEMPT" || { echo "can't make $ATTEMPT" >&2; exit 2; }
+LOG=$ATTEMPT/restore.log
+touch "$LOG"
+[[ ${#REFORMAT[@]} -eq 0 ]] || printf '%s\n' "${REFORMAT[@]}" >"$ATTEMPT/reformat"
+[[ $LOAD_WIPES == no ]] || echo "the script's release and wipe skipped: bko-holt load --erase does them" >"$ATTEMPT/load-wipes"
+
+# load_wiped: under --load-wipes, what bko-holt load's own log
+# ($HOLT_RUN/log/load.log, from line HOLT_LOG_AT on: this commit's) says it
+# did to the disk.  It logs each command before running it: a dd zeroing
+# /dev/$disk comes only after its wipefs succeeded.  Short of that, a stage
+# begun (partition's release and wipefs, or a later one after a skipped
+# partition) may have written.  No stage begun: load wrote nothing.
+# Prints yes, no or the reason it may have.
+load_wiped() {
+    local l=$HOLT_RUN/log/load.log ours st
+    [[ -n ${HOLT_LOG_AT:-} && -f $l ]] || { echo no; return; }
+    # (Captured first: grep -q leaving early under pipefail could hide a match.)
+    ours=$(tail -n +$((HOLT_LOG_AT + 1)) "$l")
+    if grep -q "^dd if=/dev/zero of=/dev/$disk " <<<"$ours"; then
+        echo yes
+        return
+    fi
+    st=$(sed -n 's/^==== stage \([a-z]*\)$/\1/p' <<<"$ours" | tail -n 1)
+    if [[ -n $st ]]; then
+        echo "bko-holt load --erase got to its $st stage without zeroing /dev/$disk (bko-holt-log/load.log)"
+    else
+        echo no
+    fi
+}
+
+# kept_refusal PLAN: whether the only thing load's refused text plan has
+# against it is that assemble would clear containers whose LUKS2 headers the
+# backup kept, over a restore from earlier in this boot, finished or not
+# (holt/src/load/keptwipe.rs, whose words these are; bko-stick-restore's
+# kept_refusal).  Every problem counted in its "# Problems (N)" has to be
+# that one.
+kept_refusal() {
+    awk '/^# Problems \([0-9]+\)/ { f = 1; want = $3; gsub(/[^0-9]/, "", want); next }
+         f && /^#   - / { n++; if (!index($0, ": assemble would clear the LUKS containers whose headers the backup kept, ")) other = 1; next }
+         f { exit }
+         END { exit !(n > 0 && n == want + 0 && !other) }' "$1"
+}
+
+finish() {
+    local rc=$?
+    trap - EXIT
+    printf '\n' | tee -a "$LOG"
+    if [[ $rc -eq 0 ]]; then
+        say "RESULT: PASS"
+    else
+        [[ $WIPED != load ]] || WIPED=$(load_wiped)
+        case $WIPED in
+            yes) say "RESULT: FAIL during \"$STEP\"; the internal disk has been wiped" ;;
+            no) say "RESULT: FAIL during \"$STEP\"; the internal disk has not been wiped" ;;
+            *) say "RESULT: FAIL during \"$STEP\"; the internal disk may have been wiped: $WIPED" ;;
+        esac
+    fi
+    if [[ -n $FREEBSD ]]; then
+        { gpart show -lp; bsd_disk_list; mount -p; } >"$ATTEMPT/gpart-rescue.txt" 2>&1
+        efibootmgr -v >"$ATTEMPT/efibootmgr-rescue.txt" 2>&1
+        dmesg -a >"$ATTEMPT/dmesg-rescue.txt" 2>&1
+    else
+    lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL,UUID,PARTUUID,MOUNTPOINT,MODEL,SERIAL >"$ATTEMPT/lsblk-rescue.txt" 2>&1
+    efibootmgr -v >"$ATTEMPT/efibootmgr-rescue.txt" 2>&1
+    dmesg -T >"$ATTEMPT/dmesg-rescue.txt" 2>&1
+    journalctl -b --no-pager 2>/dev/null | gzip -c >"$ATTEMPT/journal-rescue.txt.gz"
+    fi
+    [[ -d $HOLT_RUN/log ]] && cp -r $HOLT_RUN/log "$ATTEMPT/bko-holt-log"
+    if [[ $rc -ne 0 && ${LOADED:-no} == yes ]]; then
+        "$BIN/bko-holt" report-bug --output "$ATTEMPT/bko-report.txt" >>"$LOG" 2>&1
+    fi
+    sync
+    exit "$rc"
+}
+trap finish EXIT
+trap 'die "interrupted"' INT TERM HUP
+
+# LOAD_WIPES_PY PLAN_JSON DISK: whether load's --json plan says its
+# partition stage wipes DISK (each source disk mapped to it: will_erase).
+# Prints the verdict; exit 1, saying why, unless it does.
+# shellcheck disable=SC2016
+LOAD_WIPES_PY='import json, sys
+path, disk = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as f:
+        doc = json.load(f)
+except (OSError, ValueError) as e:
+    sys.exit("load --json gave no plan document: %s" % e)
+if not isinstance(doc, dict) or doc.get("format") != "bko-holt-plan":
+    sys.exit("load --json gave no bko-holt-plan document")
+mine = [d for d in doc.get("disks") or []
+        if isinstance(d, dict) and isinstance(d.get("target"), dict) and d["target"].get("node") == disk]
+if not mine:
+    sys.exit("the plan maps no disk to /dev/%s" % disk)
+for d in mine:
+    src = (d.get("source") or {}).get("name") or "?"
+    we = d["target"].get("will_erase")
+    if we is None:
+        sys.exit("this bko-holt plan does not say whether its partition stage runs (no will_erase): stage a newer bko-holt")
+    if we is not True:
+        sys.exit("%s -> /dev/%s: the partition stage would not run (will_erase false: a record from this boot says load wrote that table already; a restore without --load-wipes wipes it), and nothing else would wipe it" % (src, disk))
+print("the partition stage wipes /dev/%s (the plan: %s)" % (disk, ", ".join("%s -> /dev/%s will_erase" % ((d.get("source") or {}).get("name") or "?", disk) for d in mine)))
+'
+
+# SOURCE_DISK_PY LAYOUT DISK: the layout's disk that load restores onto the
+# internal disk DISK (--map SRC=/dev/DISK).  DISK itself when the layout has
+# a disk of that name, or none at all (as before: load says what is wrong).
+# Otherwise, a backup from another testbed (the A100's nvme0n1 onto g3's
+# sda), only where that is unambiguous: the layout's one disk, else its one
+# disk that holds anything (a partition table or content, as load's
+# Disk::used; a RAM disk or a ZFS volume, which load maps to no disk, isn't
+# one).  Else exit 1, saying why.  It names the source alone: the target is
+# DISK, by the serial, whatever this prints.
+# shellcheck disable=SC2016
+SOURCE_DISK_PY='import json, sys
+path, disk = sys.argv[1], sys.argv[2]
+try:
+    with open(path) as f:
+        doc = json.load(f)
+except (OSError, ValueError) as e:
+    sys.exit("can not read the layout %s: %s" % (path, e))
+disks = [d for d in ((doc.get("storage") or {}).get("disks") or []) if isinstance(d, dict)] if isinstance(doc, dict) else []
+if not disks or disk in [d.get("name") for d in disks]:
+    print(disk)
+    sys.exit(0)
+def unmapped(d):
+    return d.get("kind") == "ram" or any(isinstance(l, str) and l.startswith("/dev/zvol/") for l in d.get("links") or [])
+real = [d for d in disks if not unmapped(d) and isinstance(d.get("name"), str) and d["name"]]
+used = [d for d in real if d.get("partition_table") is not None or d.get("content") is not None]
+pick = real if len(real) == 1 else used if len(used) == 1 else []
+if len(pick) != 1:
+    sys.exit("the layout has no disk %s, and which of its disks (%s) is to go onto /dev/%s can not be told: %s" % (
+        disk, ", ".join(str(d.get("name")) for d in disks) or "none", disk,
+        "none holds anything" if not used else "%d hold something (%s)" % (len(used), ", ".join(d["name"] for d in used))))
+print(pick[0]["name"])
+'
+
+# FreeBSD: each disk with its ident, for the logs.
+bsd_disk_list() {
+    local d
+    for d in $(bsd_disks); do printf '%s %s\n' "$d" "$(bsd_ident "$d")"; done
+}
+# FreeBSD: the attached GELI providers and imported pools on DISK, and what
+# of it is mounted or a swap: what would hold it busy, or be lost.
+bsd_busy() {
+    local src
+    while read -r src _; do
+        [[ $src == /dev/* && $(disk_of "$src") == "$1" ]] && echo "$src (mounted)"
+    done < <(bsd_mounts)
+    # shellcheck disable=SC2119
+    for src in $(swap_names); do [[ $(disk_of "$src") != "$1" ]] || echo "$src (swap)"; done
+    bsd_pools "$1" | sed 's/$/ (an imported pool)/'
+    geli status -s 2>/dev/null | awk '{ print $3 }' | while read -r src; do
+        [[ $(disk_of "$src") != "$1" ]] || echo "$src.eli (attached GELI)"
+    done
+}
+
+# stick_role STICK DISK DRIVE: whether the live medium's disk STICK can be
+# told from the internal disk DISK.  It may be the backup drive DRIVE: on a
+# rescue disk (docs/design/rescue-disk.md) the image's partitions and the
+# backups' share one USB disk.  Prints why it refuses, or the note for the
+# log when STICK is the drive; nothing when it is a disk of its own.
+stick_role() {
+    if [[ -z $1 ]]; then
+        echo "can't tell which disk the stick is: the live medium has no parent disk"
+        return 1
+    fi
+    if [[ $1 == "$2" ]]; then
+        echo "the stick ($1) is the internal disk: it would be wiped"
+        return 1
+    fi
+    [[ $1 != "$3" ]] || echo "the stick is the backup drive, $3 (a rescue disk, docs/design/rescue-disk.md)"
+}
+
+step "preflight"
+say "restoring run $RUN_NAME, attempt $(basename "$ATTEMPT")"
+[[ $LOAD_WIPES == no ]] || say "--load-wipes: the script's release and wipe skipped: bko-holt load --erase does them"
+MARKER=/cdrom/.disk/backotter.json
+[[ -z $FREEBSD ]] || MARKER=/.disk/backotter.json
+[[ -f $MARKER ]] || die "this isn't the BackOtter rescue stick"
+run cat "$MARKER"
+run uname -a
+[[ -f $RUN/PHASE1_OK ]] || die "this run's backup never passed its check"
+if [[ -n $FREEBSD ]]; then sum=$(sha256 -q "$RUN/layout.json"); else sum=$(sha256sum "$RUN/layout.json" | cut -d' ' -f1); fi
+[[ $sum == "$(cat "$RUN/PHASE1_OK")" ]] || die "layout.json changed since phase 1"
+# D3: every disk here the internal disk, the lane drive or the stick, by
+# ident, and none mybig512's, before the three-disk guard below.
+[[ -z $FREEBSD ]] || must sh "$HERE/bs1-lane" guard --lane
+disk=$(internal_disk) || die "no single disk has serial $INTERNAL_SERIAL"
+drive=$(backup_disk "$disk") || die "LABEL=$BACKUP_LABEL isn't a USB drive apart from $disk"
+# Other disks may be here now (Linux), so one more with the drive's label
+# would leave blkid -L to pick either.
+if [[ -z $FREEBSD ]]; then
+    n=$(blkid -c /dev/null -o device -t "LABEL=$BACKUP_LABEL" | wc -l)
+    [[ $n -eq 1 ]] || die "$n filesystems are labelled $BACKUP_LABEL: can't tell which is the backup drive"
+fi
+if [[ -n $FREEBSD ]]; then
+    # The stick's root is its UFS slice, by label (/dev/ufs/...); a ZFS
+    # root's (a rescue system on ZFS, the rehearsal's guest) by its pool's
+    # first vdev.
+    medium=$(root_source)
+    if [[ $medium != /dev/* ]]; then
+        medium=$(zpool list -vHP "${medium%%/*}" 2>/dev/null | awk '$1 ~ /^\/dev\// { print $1; exit }')
+    fi
+    [[ $medium == /dev/* ]] || die "the stick's root isn't mounted from a disk ($(root_source))"
+else
+medium=$(findmnt -nro SOURCE /cdrom) || die "the live medium isn't mounted"
+# Run from RAM (casper toram, docs/design/rescue-ram.md R3): /cdrom is a
+# tmpfs; the stick is the live-media= partition, if it is still plugged in.
+if [[ $(findmnt -nro FSTYPE /cdrom) == tmpfs ]]; then
+    lm=$(tr ' ' '\n' </proc/cmdline | sed -n 's/^live-media=//p' | head -n1)
+    if [[ -n $lm && -b $lm ]]; then medium=$(readlink -f "$lm"); else medium=; fi
+fi
+fi
+if [[ -z $FREEBSD && -z $medium ]]; then
+    stick=
+    say "running from RAM and the stick is unplugged: no stick to leave alone"
+else
+stick=$(disk_of "$medium")
+role=$(stick_role "$stick" "$disk" "$drive") || die "$role"
+[[ -z $role ]] || say "$role"
+fi
+# When the stick is the drive, the filters and the plan's checks below name
+# that one disk twice, which changes nothing.
+bystanders=
+# real_disk NAME: whether the kernel's disk NAME (sda) has hardware behind it,
+# /sys/block/NAME/device, as bko-stick-lib's real_disk.  lsblk calls some
+# made-up block devices TYPE disk too: the stick's own swap, zram0
+# (docs/design/rescue-ram.md), ram* (brd), nbd*, ublk.  None is a bystander,
+# nor one of the unexpected disks below: zram0 was logged as one (2026-12-07).
+real_disk() { [[ -e /sys/block/$1/device ]]; }
+# other_disks: the disks here, with hardware behind them, besides the
+# internal disk, the drive and the stick.
+other_disks() {
+    local o
+    for o in $(lsblk -dnro NAME,TYPE | awk -v a="$disk" -v b="$drive" -v c="$stick" '$2 == "disk" && $1 != a && $1 != b && $1 != c { print $1 }'); do
+        real_disk "$o" && echo "$o"
+    done
+    return 0
+}
+# Linux: bystanders need a bko-holt whose load has --only-disk (0.2.6 from
+# 2026-12-05 on); with an older one staged, the three-disk guard as before.
+ONLY_DISK=no
+# (The help captured first: grep -q leaving early under pipefail would make a
+# match look like none.)
+if [[ -z $FREEBSD ]]; then
+    load_help=$("$BIN/bko-holt" load --help 2>&1)
+    ! grep -qE '^ +--only-disk[ =]' <<<"$load_help" || ONLY_DISK=yes
+fi
+if [[ -n $FREEBSD ]]; then
+    others=$(bsd_disks | awk -v a="$disk" -v b="$drive" -v c="$stick" '$1 !~ /^cd[0-9]/ && $1 != a && $1 != b && $1 != c')
+    others=${others//$'\n'/ }
+    [[ -z $others ]] || die "unexpected disks here: $others"
+elif [[ $ONLY_DISK == no ]]; then
+    others=$(other_disks)
+    others=${others//$'\n'/ }
+    [[ -z $others ]] || die "unexpected disks here: $others (this bko-holt has no load --only-disk; unplug them, or stage a newer bko-holt)"
+else
+    # Linux: any other disk (a second USB stick, a card reader) is a
+    # bystander.  It is logged, load gets --only-disk $disk so it is never a
+    # target nor written, and every step below is scoped to $disk.  One with
+    # the internal disk's serial is no bystander (internal_disk refuses two
+    # by lsblk; this catches one that only sysfs names so).
+    bystanders=$(other_disks)
+    for o in $bystanders; do
+        serial=$(lsblk -dno SERIAL "/dev/$o" | tr -d ' ')
+        [[ -n $serial ]] || serial=$(cat "/sys/block/$o/serial" "/sys/block/$o/device/serial" 2>/dev/null | tr -d ' \n')
+        [[ $serial != "$INTERNAL_SERIAL" ]] || die "$o has the internal disk's serial $INTERNAL_SERIAL too: can't tell which is the internal disk"
+        model=$(lsblk -dno MODEL "/dev/$o" | sed 's/^ *//; s/ *$//')
+        say "bystander, left alone: $o, $(lsblk -dno SIZE "/dev/$o" | tr -d ' '), model ${model:-unknown}, serial ${serial:-none}"
+    done
+fi
+if [[ -n $FREEBSD ]]; then
+    busy=$(bsd_busy "$disk")
+    [[ -z $busy ]] || die "something on $disk is in use: ${busy//$'\n'/; }"
+elif lsblk -lnpo MOUNTPOINT "/dev/$disk" | grep -q .; then die "something on $disk is mounted"; fi
+say "internal: $disk; backup drive: $drive; stick: ${stick:-unplugged (run from RAM)}$([[ -z $stick || $stick != "$drive" ]] || echo " (the same disk)")"
+run "$BIN/bko-holt" --version
+# Which binaries restored it, as bs1-backup logs the ones that backed it up.
+run "$BIN/rustic-bko" --version
+if [[ -n $FREEBSD ]]; then
+    run sha256 -r "$BIN/bko-holt" "$BIN/rustic-bko"
+else
+    run sha256sum "$BIN/bko-holt" "$BIN/rustic-bko"
+fi
+if [[ -n $FREEBSD ]]; then
+    run gpart show -lp
+    run bsd_disk_list
+else
+run lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL,MOUNTPOINT,MODEL,SERIAL
+fi
+
+# A network repository (README.md, "Network repository"): the run's own
+# URL, RUN/repo-url, whatever bs1.conf says now; the server must answer,
+# take the login (keys/rest-password) and have it.
+REPO=$(repo_of "$RUN")
+if [[ $REPO == rest:* ]]; then
+    why=$(backup_repo_check "$REPO") || die "$why"
+    why=$(rest_check "$REPO") || die "$why"
+    [[ $why == present ]] || die "the REST server has no repository at $REPO"
+    say "the repository is on the network: $REPO (the REST login's password from keys/rest-password, by bs1-rustic)"
+fi
+rustic_in "$RUN"
+step "reading the whole backup again, from the rescue system"
+must "${RUSTIC[@]}" snapshots
+must "${RUSTIC[@]}" check --read-data
+
+step "planning the restore"
+if [[ -n $FREEBSD ]]; then
+    [[ $(sysctl -n machdep.bootmethod 2>/dev/null) == UEFI ]] && efi=yes || efi=no
+elif [[ -d /sys/firmware/efi ]]; then efi=yes; else efi=no; fi
+if layout_is_uefi "$RUN/layout.json" && [[ $efi == no ]]; then
+    die "the system is UEFI but the stick booted BIOS, so it can't write boot entries; boot the stick in UEFI mode"
+fi
+# The layout's disk for the internal disk: its own name, or, for a backup
+# from another testbed, the layout's one disk (SOURCE_DISK_PY).  The target
+# and --erase stay the internal disk, by its serial; --only-disk too.
+src_disk=$(python3 -c "$SOURCE_DISK_PY" "$RUN/layout.json" "$disk" 2>&1) || die "$src_disk; nothing has been erased"
+[[ $src_disk == "$disk" ]] || say "the layout's disk is $src_disk, not $disk (a backup from another machine): load restores it onto the internal disk, --map $src_disk=/dev/$disk"
+# A network repository's archiver is bs1-rustic: load names the URL with
+# the user alone, in --repo, and bs1-rustic gives rustic-bko the password.
+LOAD=("$BIN/bko-holt" load "$RUN/layout.json" --map "$src_disk=/dev/$disk" --erase "/dev/$disk"
+      --repo "$REPO" --password-file "$RUN/repo-password"
+      --snapshot "latest:$SNAP" --archiver "$(archiver_for "$REPO")")
+# Linux: load may use and write the internal disk alone; every other disk
+# here (the drive, the stick, any bystander) is one of its bystanders.
+[[ $ONLY_DISK == no ]] || LOAD+=(--only-disk "$disk")
+[[ -z $FIT ]] || LOAD+=(--fit-largest "$FIT")
+for r in ${REFORMAT[@]+"${REFORMAT[@]}"}; do LOAD+=(--reformat "$r"); done
+while read -r k; do
+    [[ -n $k ]] || continue
+    [[ -s ${k#*=} ]] || die "no passphrase file ${k#*=}"
+    LOAD+=(--key-file "$k")
+done < <(layout_keys "$RUN/layout.json" "$HERE/keys/disk-passphrase")
+LOADED=yes
+"${LOAD[@]}" >"$ATTEMPT/plan.txt" 2>&1
+rc=$?
+tee -a "$LOG" <"$ATTEMPT/plan.txt"
+PLANS=("$ATTEMPT/plan.txt") REDO=no
+# A restore from earlier in this boot is on the disk, and load won't clear
+# its containers, whose LUKS2 headers the backup kept, unless the partition
+# stage wipes the disk first: planned so here (no --commit: nothing is
+# written), and run so only after the wipe below, which --erase-serial asked
+# for.  This plan has load's other checks too, so nothing else is passed over.
+if [[ $rc -eq 4 ]] && kept_refusal "$ATTEMPT/plan.txt"; then
+    say "a restore from earlier in this boot, finished or not, is on $disk: load won't restore over it, so the plan is to erase it first, from the partition stage (the Problems above are only that)"
+    "${LOAD[@]}" --only partition >"$ATTEMPT/plan-erase.txt" 2>&1
+    rc=$?
+    tee -a "$LOG" <"$ATTEMPT/plan-erase.txt"
+    PLANS+=("$ATTEMPT/plan-erase.txt") REDO=yes
+fi
+[[ $rc -eq 0 ]] || die "the restore plan found problems (exit $rc); nothing has been erased"
+if [[ -n $FREEBSD || $ONLY_DISK == no ]]; then
+    for d in "$drive" ${stick:+"$stick"}; do
+        ! grep -qE "/dev/$d([^a-z0-9]|$)" "${PLANS[@]}" || die "the plan touches /dev/$d; nothing has been erased"
+    done
+else
+    # Linux with load --only-disk: a disk, or a partition of it, that the
+    # plan maps to ("# ... -> /dev/X") or a command names.
+    # Not the plan's other comments: under --only-disk its notes list the
+    # disks it leaves alone, the drive and the stick among them.
+    for d in "$drive" ${stick:+"$stick"} $bystanders; do
+        ! awk -v re="/dev/$d(p?[0-9]+)?([^a-z0-9]|\$)" '(!/^#/ || /^#   .* -> \/dev\//) && $0 ~ re { f = 1 } END { exit !f }' "${PLANS[@]}" ||
+            die "the plan touches /dev/$d; nothing has been erased"
+    done
+fi
+# has_partition FILE: whether load's text plan or dry run FILE has a command in
+# its partition stage.
+has_partition() {
+    awk '/^# ---- partition ----$/ { p = 1; next } /^# ---- / { p = 0 } p && !/^#/ && NF { f = 1 } END { exit !f }' "$1"
+}
+if [[ $LOAD_WIPES == yes && $REDO == yes ]]; then
+    # Over this boot's earlier restore (REDO) load is told --only partition
+    # first, which runs that stage whatever its records say, and its dry run
+    # (plan-erase.txt) lists just what runs: no will_erase to ask for.
+    # load --json's plan is the whole one, which the kept headers refuse.
+    has_partition "$ATTEMPT/plan-erase.txt" ||
+        die "--load-wipes: load --only partition has no partition stage to run (plan-erase.txt); nothing has been erased"
+    say "--load-wipes: load --only partition wipes /dev/$disk, the restore from earlier in this boot with it"
+elif [[ $LOAD_WIPES == yes ]]; then
+    # The script won't wipe, so load must: its partition stage has to run.
+    # The text plan lists every stage's commands whether --through would
+    # skip it or not, so load's --json plan says: will_erase, for the
+    # internal disk (holt-json.md J19), false where the table is load's by
+    # this boot's record.  Read-only, as the plan above.
+    # Under --json load takes a key file only as a private file in a private
+    # directory (its problem key_file_unsafe, check dir_mode): the run's
+    # repo-password sits in the run's directory, mode 755, and a drive whose
+    # filesystem has no modes shows them all as its mount says.  So the
+    # --json plan reads copies, mode 600 in a 700 directory in RUNDIR (a
+    # tmpfs), removed after it; the text plan and the restore keep the drive's.
+    priv=$(umask 077 && mkdir -p "$RUNDIR" && mktemp -d "$RUNDIR/load-keys.XXXXXX") || die "--load-wipes: no private directory for the --json plan's key files; nothing has been erased"
+    JLOAD=() n=0 next=
+    for w in "${LOAD[@]}"; do
+        case $next in
+        pw) n=$((n + 1)); (umask 077 && cp -- "$w" "$priv/$n") || { rm -rf -- "$priv"; die "--load-wipes: can't copy $w; nothing has been erased"; }
+            w=$priv/$n ;;
+        key) n=$((n + 1)); f=${w#*=}    # NAME=FILE, or FILE alone
+            (umask 077 && cp -- "$f" "$priv/$n") || { rm -rf -- "$priv"; die "--load-wipes: can't copy $f; nothing has been erased"; }
+            if [[ $w == *=* ]]; then w=${w%%=*}=$priv/$n; else w=$priv/$n; fi ;;
+        esac
+        case $w in --password-file) next=pw ;; --key-file) next=key ;; *) next= ;; esac
+        JLOAD+=("$w")
+    done
+    "${JLOAD[@]}" --json >"$ATTEMPT/plan.json" 2>>"$LOG"
+    rc=$?
+    rm -rf -- "$priv"
+    [[ $rc -eq 0 ]] || die "--load-wipes: load's --json plan failed (exit $rc, plan.json); nothing has been erased"
+    has_partition "$ATTEMPT/plan.txt" ||
+        die "--load-wipes: the plan has no partition stage to run (plan.txt); nothing has been erased"
+    why=$(python3 -c "$LOAD_WIPES_PY" "$ATTEMPT/plan.json" "$disk" 2>&1) ||
+        die "--load-wipes: $why (plan.json); nothing has been erased"
+    say "--load-wipes: $why"
+fi
+if [[ $PLAN_ONLY == yes ]]; then
+    say "plan only: nothing has been erased"
+    [[ $REDO == no ]] || say "the restore from earlier in this boot is still on $disk; a restore without --plan-only erases it first"
+    exit 0
+fi
+
+step "wiping the internal disk"
+if [[ $LOAD_WIPES == yes ]]; then
+    # Linux only (above).  The serial and nothing mounted, as just before a
+    # wipe of the script's own; load --erase then lets go of what holds the
+    # disk (it refuses what is mounted or in use), zeroes its ends and
+    # writes the table.
+    [[ -n $(lsblk -dno SERIAL "/dev/$disk") && $(lsblk -dno SERIAL "/dev/$disk") == "$ERASE" ]] || die "$disk's serial changed"
+    # (Captured first: grep -q leaving early under pipefail could hide a match.)
+    mnts=$(lsblk -lnpo MOUNTPOINT "/dev/$disk") || die "lsblk can't read /dev/$disk; nothing has been erased"
+    [[ -z ${mnts//[[:space:]]/} ]] || die "something on $disk is mounted: ${mnts//$'\n'/ }; nothing has been erased"
+    say "the script's release and wipe skipped (--load-wipes): bko-holt load --erase does them"
+    # Not yet wiped: load's log says what it did (load_wiped), once it runs.
+    HOLT_LOG_AT=0
+    [[ ! -f $HOLT_RUN/log/load.log ]] || HOLT_LOG_AT=$(wc -l <"$HOLT_RUN/log/load.log" | tr -d ' ')
+    WIPED=load
+elif [[ -n $FREEBSD ]]; then
+    [[ -n $(bsd_ident "$disk") && $(bsd_ident "$disk") == "$ERASE" ]] || die "$disk's serial changed"
+    busy=$(bsd_busy "$disk")
+    [[ -z $busy ]] || die "still active on $disk: ${busy//$'\n'/; }; nothing has been erased"
+    WIPED=yes
+    # load's --erase is gpart destroy -F and a 1 MiB dd: a GELI provider's
+    # metadata (its last sector), ZFS's labels L2 and L3 (the last 512 KiB)
+    # and the backup GPT would outlive it, and the new partitions, at the
+    # same offsets, would taste as the old ones.  So each partition's first.
+    while read -r p _; do
+        [[ -n $p ]] || continue
+        if geli dump "/dev/$p" >/dev/null 2>&1; then must geli clear "/dev/$p"; fi
+        # -u: without it fstyp says nothing of ZFS (it isn't mountable so).
+        if [[ $(fstyp -u "/dev/$p" 2>/dev/null) == zfs ]]; then must zpool labelclear -f "/dev/$p"; fi
+    done < <(bsd_all_parts "$disk")
+    # A slice's own BSD label would keep the disk busy.
+    while read -r p _; do
+        if [[ $p =~ s[0-9]+$ && -n $(bsd_scheme "$p") ]]; then must gpart destroy -F "$p"; fi
+    done < <(bsd_parts "$disk")
+    if [[ -n $(bsd_scheme "$disk") ]]; then must gpart destroy -F "$disk"; fi
+    ! gpart show "$disk" >/dev/null 2>&1 || die "$disk still has a partition table after gpart destroy -F"
+else
+[[ -n $(lsblk -dno SERIAL "/dev/$disk") && $(lsblk -dno SERIAL "/dev/$disk") == "$ERASE" ]] || die "$disk's serial changed"
+# Whatever the rescue system's udev assembled from the old disk holds it busy.
+# Only what rests on $disk (on_disk: through partitions, md, LUKS, LVM or a
+# pool) is stopped, never a bystander's: no vgchange -an, mdadm --stop --scan
+# or zpool export -a of everything (an export writes the pool's labels).
+# Volume groups by UUID, which two disks' groups needn't share as they may a
+# name; then arrays, the outermost first; then pools.
+if command -v pvs >/dev/null; then
+    for u in $(pvs --noheadings -o pv_name,vg_uuid 2>/dev/null | while read -r pv vg; do
+                   [[ -n $vg ]] && on_disk "$pv" "$disk" && echo "$vg"
+               done | sort -u); do
+        run vgchange -an -S "vg_uuid=$u"
+    done
+fi
+if command -v mdadm >/dev/null; then
+    for md in $(lsblk -lnpo NAME,TYPE "/dev/$disk" | awk '$2 ~ /^raid/ && !seen[$1]++ { print $1 }' | tac); do
+        run mdadm --stop "$md"
+    done
+fi
+if command -v zpool >/dev/null; then
+    for pool in $(zpool list -Ho name 2>/dev/null); do
+        on_disk "$pool" "$disk" && run zpool export "$pool"
+    done
+fi
+must udevadm settle
+stacked=$(lsblk -lnpo NAME,TYPE "/dev/$disk" | awk '$2 != "disk" && $2 != "part" { print $1 }')
+[[ -z $stacked ]] || die "still active on $disk: $stacked; nothing has been erased"
+WIPED=yes
+while read -r p type; do
+    if [[ $type == part ]]; then must wipefs --all "$p"; fi
+done < <(lsblk -lnpo NAME,TYPE "/dev/$disk")
+must wipefs --all "/dev/$disk"
+must blockdev --rereadpt "/dev/$disk"
+must udevadm settle
+fi
+
+step "repartitioning, reformatting and restoring"
+if [[ $REDO == yes ]]; then must "${LOAD[@]}" --only partition --commit; fi
+log_at=$(wc -l <"$LOG")
+must "${LOAD[@]}" --through restore --commit
+if [[ $LOAD_WIPES == yes ]]; then
+    WIPED=$(load_wiped)
+    # With nothing wiped before it, a stage load skips as done would leave
+    # the old disk's table, filesystems or files in place.  Once partition
+    # runs under --erase no later stage is skipped as done, so these are a
+    # second guard; partition can't be "nothing to do" with --erase.
+    # (REDO: the partition stage ran by itself, just above, so done is right
+    # for it here, once load's log shows the disk zeroed.)
+    redone='partition: (done|nothing to do)|'
+    if [[ $REDO == yes ]]; then
+        [[ $WIPED == yes ]] || die "--load-wipes: bko-holt load --only partition ran, but its log doesn't show /dev/$disk zeroed"
+        redone=
+    fi
+    skipped=$(tail -n +$((log_at + 1)) "$LOG" | grep -E "^# ---- (${redone}format: done|restore: done) already" | tr '\n' ' ')
+    [[ -z $skipped ]] || die "--load-wipes: bko-holt load skipped what it had to redo: $skipped"
+fi
+
+step "comparing the restored files with the backup"
+# Content and existence only.  --metadata also compares ctime, inode and link
+# count, which no restored file can match; bs1-verify's manifest checks modes,
+# owners and mtimes.  Rustic can't compare device nodes, so calls them all M;
+# and some versions count the top directory as added, with no line of its own
+# (0.11.4+backotter.11 doesn't): an added entry without a "+ NAME" line is
+# taken for it, once.  (Symlinks went uncounted before: no space before its colon.)
+#
+# It reads every file, which would change nearly every atime; the boot stage
+# would then put each one back with a touch of its own, for a quarter of an hour.
+# So noatime for this, and each mount as it was afterwards.  If a filesystem
+# won't have it, that's only slower.
+# FreeBSD: mount -u, on UFS and ZFS alike (ZFS takes it as the temporary
+# atime=off, which the pool doesn't keep), and back to atime unless it was
+# noatime; mount -p's FSTYPE and OPTIONS are its third and fourth fields.
+if [[ -n $FREEBSD ]]; then
+    target_mounts=$(bsd_mounts | awk '$2 == "/mnt/bko-target" || index($2, "/mnt/bko-target/") == 1 { print $2, $4 }')
+    while read -r m _; do
+        [[ -n $m ]] || continue
+        mount -u -o noatime "$m" || say "couldn't make $m noatime: the boot stage will take longer"
+    done <<<"$target_mounts"
+else
+target_mounts=$(findmnt -R -rno TARGET,OPTIONS /mnt/bko-target)
+while read -r m _; do
+    mount -o remount,noatime "$(printf %b "$m")" || say "couldn't make $m noatime: the boot stage will take longer"
+done <<<"$target_mounts"
+fi
+"${RUSTIC[@]}" diff "latest:$SNAP" /mnt/bko-target >"$ATTEMPT/diff.txt" 2>&1
+rc=$?
+if [[ -n $FREEBSD ]]; then
+    while read -r m opts; do
+        [[ -n $m ]] || continue
+        case ,$opts, in *,noatime,*) continue ;; esac
+        mount -u -o atime "$m" || say "couldn't put $m back to atime"
+    done <<<"$target_mounts"
+else
+# With atime too: a ZFS dataset keeps noatime (atime=off temporary) through a
+# remount,relatime, and dracut in the boot stage would write it into the
+# restored initramfs's rootflags (run ubuntu-26.10-20261119-050205).  A mount
+# with neither relatime nor noatime is strictatime (findmnt never says so).
+while read -r m opts; do
+    case ,$opts, in
+        *,noatime,*) a=noatime ;;
+        *,relatime,*) a=atime,relatime ;;
+        *) a=atime,strictatime ;;
+    esac
+    case ,$opts, in *,nodiratime,*) a=$a,nodiratime ;; esac
+    mount -o "remount,$a" "$(printf %b "$m")" || say "couldn't put $m back to $a"
+done <<<"$target_mounts"
+fi
+tail -n 20 "$ATTEMPT/diff.txt" | tee -a "$LOG"
+[[ $rc -eq 0 ]] || die "rustic-bko diff failed (exit $rc)"
+changes=$(awk '
+    /^(Files|Dirs|Symlinks|Others) *:/ {
+        sub(/:/, " :")   # "Symlinks: N" has no space before its colon: one field fewer
+        n += $7; add += $5
+        if ($1 != "Others") { n += $9 }
+    }
+    /^\+ +"[^"]/ { named++ }
+    /^T[[:space:]]/ { n++ }
+    END { print n + add - (add > named ? 1 : 0) }' "$ATTEMPT/diff.txt")
+grep -qE '^(Files|Dirs|Symlinks|Others) *:' "$ATTEMPT/diff.txt" || die "rustic-bko diff printed no totals"
+# A filesystem reformatted onto ext4 has mke2fs's lost+found, which the backup
+# of another type can't have.
+for r in ${REFORMAT[@]+"${REFORMAT[@]}"}; do
+    [[ ${r#*=} == ext4 ]] || continue
+    rel=${r%%=*}; rel=${rel#/}
+    if grep -qxF "+    \"${rel:+$rel/}lost+found\"" "$ATTEMPT/diff.txt"; then
+        changes=$((changes - 1))
+        say "${r%%=*}'s lost+found is mke2fs's (--reformat $r), not a difference"
+    fi
+done
+# Raw partitions (a sysupdate image's /usr slots: bs1-backup's rawpart_stage
+# put them in the tree at /.bko-holt/rawpart/PARTUUID.img): load writes each
+# back to its partition, checked against the dump's SHA-256, and leaves
+# /.bko-holt out of the files, so the diff lists the layout's images and
+# their two directories as removed.  Those only.
+if grep -qE '^-    "\.bko-holt[/"]' "$ATTEMPT/diff.txt"; then
+    raw_want=$(python3 -c "$RAWPARTS_PY" "$RUN/layout.json" | awk '{ print "-    \".bko-holt/rawpart/" $1 ".img\"" }')
+    raw_gone=$(grep -E '^-    "\.bko-holt' "$ATTEMPT/diff.txt" |
+        awk -v want="$raw_want" 'BEGIN { n = split(want, w, "\n"); for (i = 1; i <= n; i++) ok[w[i]] = 1 }
+             ok[$0] || /^-    "\.bko-holt(\/rawpart)?\/?"$/ { c++ } END { print c + 0 }')
+    if [[ -n $raw_want && $raw_gone -gt 0 ]]; then
+        changes=$((changes - raw_gone))
+        say "$raw_gone of the diff's removals are the raw partitions' images and /.bko-holt/rawpart, which load wrote back to their partitions, not files"
+    fi
+fi
+# Raw volumes (Nobara's nobara_reserve: bs1-backup's rawvol_stream put each
+# LV's bytes in the snapshot at /.bko-holt/raw/VG/LV.img, with LV.img.sha256
+# beside it): load writes each back to its LV and restores /.bko-holt/raw
+# without what is under it, so the diff lists each group's directory, image
+# and .sha256 as removed.  Those are no difference once each restored LV
+# reads to the size and SHA-256 phase 1 read from the source's
+# (baseline/rawvol.txt; rawvol_same): one that doesn't stops it.  Nothing
+# else under .bko-holt is excused.  Linux only: FreeBSD's dump lists none.
+if [[ -z $FREEBSD ]]; then
+    rv_list=$(rawvol_list "$RUN/layout.json") || die "$rv_list"
+    if [[ -n $rv_list ]]; then
+        rv_same=$(rawvol_same "$RUN/layout.json" "$RUN/baseline/rawvol.txt")
+        rc=$?
+        printf '%s\n' "$rv_same" >"$ATTEMPT/rawvol.txt"
+        tee -a "$LOG" <"$ATTEMPT/rawvol.txt"
+        [[ $rc -eq 0 ]] || die "a restored raw volume isn't the source's bytes (rawvol.txt): $(grep -m 1 '^DIFFERS' "$ATTEMPT/rawvol.txt")"
+        # (A directory as rustic-bko diff names it, with its slash or without.)
+        rv_want=$(awk '{ d = "-    \".bko-holt/raw/" $1; print d "\""; print d "/\""; print d "/" $2 ".img\""; print d "/" $2 ".img.sha256\"" }' <<<"$rv_list")
+        rv_gone=$(awk -v want="$rv_want" 'BEGIN { n = split(want, w, "\n"); for (i = 1; i <= n; i++) ok[w[i]] = 1 } ok[$0] { c++ } END { print c + 0 }' "$ATTEMPT/diff.txt")
+        if [[ $rv_gone -gt 0 ]]; then
+            changes=$((changes - rv_gone))
+            say "$rv_gone of the diff's removals are the raw volumes' images, their .sha256 and their groups' directories under /.bko-holt/raw, which load wrote back to their LVs, each the source's bytes by its SHA-256 (rawvol.txt)"
+        fi
+    fi
+fi
+# Puppy (docs/design/puppy.md): load restores the save folder's work/
+# empty (holt's puppy_restore_globs: overlayfs's scratch, which it wants
+# empty at mount; its boot stage checks it is), so the diff lists what the
+# backup had under it as removed.  Those only: under the save folder that
+# boot.puppy names, below the ext4 at initrd/mnt/dev_save.
+puppy_work=$(python3 -c 'import json, sys; print((((json.load(open(sys.argv[1])).get("boot") or {}).get("puppy") or {}).get("save") or {}).get("path") or "")' "$RUN/layout.json" 2>/dev/null) || puppy_work=
+if [[ -n $puppy_work ]]; then
+    puppy_work="initrd/mnt/dev_save/${puppy_work#/}/work/"
+    work_gone=$(awk -v p="-    \"$puppy_work" 'index($0, p) == 1 { c++ } END { print c + 0 }' "$ATTEMPT/diff.txt")
+    if [[ $work_gone -gt 0 ]]; then
+        changes=$((changes - work_gone))
+        say "$work_gone of the diff's removals are under Puppy's /$puppy_work, which load restores empty (overlayfs's scratch), not differences"
+    fi
+fi
+# EasyOS (docs/design/easyos.md): load restores the session's
+# .session/tempwork empty (holt's easyos_restore_globs: overlayfs's work
+# directory, which EasyOS's initrd empties at every boot), so the diff
+# lists what the backup had under it as removed.  Those only: under the
+# working directory boot.easyos names, on the working partition at the
+# layout's path for it (/mnt/NAME, the dump's, never assumed).  And where
+# the source's working partition had no lost+found at its root
+# (boot.easyos.wkg.root_lost_found), load's mount stage removed mke2fs's:
+# one there now is a difference, named.  For a dump of a running EasyOS
+# load's boot stage resets the working directory's running flags (holt's
+# load/easyos.rs flags_cmd; the user's decision, 2026-12-12): the diff
+# lists .fsckme.flg as removed and .XLOADED as changed.  Those only, and
+# each only where load's log on the restored partition says it did that
+# (an older bko-holt's restore, or a kept REQUEST flag, says nothing).
+IFS=$'\t' read -r eo_at eo_dir eo_lf _ < <(easyos_layout "$RUN/layout.json") || true
+if [[ -n ${eo_at:-} ]]; then
+    [[ $eo_dir != . ]] || eo_dir=
+    eo_work="${eo_at#/}/${eo_dir:+$eo_dir/}.session/tempwork/"
+    work_gone=$(awk -v p="-    \"$eo_work" 'index($0, p) == 1 { c++ } END { print c + 0 }' "$ATTEMPT/diff.txt")
+    if [[ $work_gone -gt 0 ]]; then
+        changes=$((changes - work_gone))
+        say "$work_gone of the diff's removals are under EasyOS's /$eo_work, which load restores empty (overlayfs's work directory), not differences"
+    fi
+    for eo_flag in "- .fsckme.flg removed" "M .XLOADED true written false"; do
+        read -r eo_mark eo_name eo_did <<<"$eo_flag"
+        if grep -qxF -e "$eo_mark    \"${eo_at#/}/${eo_dir:+$eo_dir/}$eo_name\"" "$ATTEMPT/diff.txt" &&
+            easyos_flag_said "/mnt/bko-target$eo_at" "${eo_dir:-.}" "$eo_name $eo_did"; then
+            changes=$((changes - 1))
+            say "EasyOS's running flag /${eo_at#/}/${eo_dir:+$eo_dir/}$eo_name: $eo_did by load (its log says; a clean shutdown's), not a difference"
+        fi
+    done
+    if [[ $eo_lf == no ]] && [[ -e /mnt/bko-target$eo_at/lost+found || -L /mnt/bko-target$eo_at/lost+found ]]; then
+        die "EasyOS: the restored working partition has a lost+found at its root ($eo_at), where the source's had none: load's mount stage should have removed mke2fs's (its log says why it didn't)"
+    fi
+fi
+# A reformatted btrfs's snapshots and aliases, which the restore left out (load's
+# restore.globs, !DIR/** each): the backup has their files, the new filesystem
+# can't hold them, so the diff lists each as removed.  Only under --reformat: a
+# btrfs load remakes has its shared snapshots and aliases back by now, so the
+# file names nothing the diff would list then.
+if [[ ${#REFORMAT[@]} -gt 0 && -s $HOLT_RUN/restore.globs ]]; then
+    cp $HOLT_RUN/restore.globs "$ATTEMPT/restore.globs"
+    left=$(awk 'NR == FNR { if (sub(/^!\//, "") && sub(/\/\*\*$/, "")) p[n++] = "-    \"" $0 "/"; next }
+                { for (i = 0; i < n; i++) if (index($0, p[i]) == 1) { c++; break } }
+                END { print c + 0 }' "$ATTEMPT/restore.globs" "$ATTEMPT/diff.txt")
+    if [[ $left -gt 0 ]]; then
+        changes=$((changes - left))
+        say "$left removed under what --reformat left out of the restore (restore.globs: btrfs snapshots and aliases), not differences"
+    fi
+fi
+# bko-holt load's mount points for a second ZFS boot environment
+# (/run/bko-be/NAME or POOL/NAME, holt's zfs_be BE_DIR), made on the restored
+# root, with the BE still mounted there until the close stage; the diff
+# doesn't cross into it.  Only while the root's part of them is directories
+# alone, whatever is mounted under them is ZFS, and the diff lists them as
+# added and nothing else under them.  The booted system's /run hides them
+# (run void-20261119-104402, void-zbm-enc).
+# FreeBSD's mount -p has the same fields as /proc/self/mounts' first three.
+bedir=/mnt/bko-target/run/bko-be
+if [[ -n $FREEBSD ]]; then mounts_now=$(bsd_mounts); else mounts_now=$(cat /proc/self/mounts); fi
+if [[ -d $bedir && ! -L $bedir ]] &&
+    ! awk -v p="$bedir" '($2 == p || index($2, p "/") == 1) && $3 != "zfs" { f = 1 } END { exit !f }' <<<"$mounts_now" &&
+    [[ -z $(find "$bedir" -xdev ! -type d -print -quit 2>/dev/null) ]]; then
+    be_all=$(grep -cE '^[-+MUT][[:space:]]+"run/bko-be(/|")' "$ATTEMPT/diff.txt")
+    be_add=$(grep -cE '^\+ +"run/bko-be(/[^"]*)?"$' "$ATTEMPT/diff.txt")
+    if [[ $be_add -gt 0 && $be_add -eq $be_all ]]; then
+        changes=$((changes - be_add))
+        say "$be_add empty directories under /run/bko-be are bko-holt load's mount points for a second boot environment, not differences"
+    fi
+fi
+say "differences: $changes (the list is in diff.txt)"
+[[ $changes -eq 0 ]] || die "$changes files differ from the backup after the restore"
+
+step "redoing the boot loader"
+must "${LOAD[@]}" --through close --commit
+# A restored system still boots here if the stage is skipped, from the boot files
+# in its backup and the firmware's old entry.  It wouldn't on another disk.
+! grep -q '^# ---- boot: done already' "$LOG" || die "bko-holt skipped the boot stage"
+
+step "checking the rebuilt disk against the layout"
+"${LOAD[@]}" --only status >"$ATTEMPT/status.txt" 2>&1
+rc=$?
+tee -a "$LOG" <"$ATTEMPT/status.txt"
+[[ $rc -eq 0 ]] && grep -q '^next: nothing; every stage is done' "$ATTEMPT/status.txt" ||
+    die "the disk doesn't match the layout (status.txt)"
+
+# FreeBSD: base's efibootmgr in place of bs1-efi (bsd_entries_named:
+# bs1-common-freebsd).
+bsd_efi_delete() {
+    local n
+    for n in $(bsd_entries_named "$1"); do must efibootmgr -B -b "$n"; done
+}
+# bsd_efi_oneshot LABEL ESP LOADER: a new active entry for ESP's LOADER as
+# BootNext, left out of BootOrder (efibootmgr -c puts it first).
+bsd_efi_oneshot() {
+    local order before n
+    order=$(efibootmgr | sed -n 's/^BootOrder *: *//p' | tr -d ' ')
+    before=$(bsd_entries_named "$1")
+    must efibootmgr -a -c -l "${2#/dev/}:$3" -L "$1"
+    n=$(bsd_entries_named "$1" | grep -vxF "${before:-////}" | tail -n 1)
+    [[ -n $n ]] || die "efibootmgr made no \"$1\" entry"
+    if [[ -n $order ]]; then must efibootmgr -o "$order"; fi
+    must efibootmgr -n -b "$n"
+}
+
+step "booting the restored system next"
+[[ -n $FREEBSD ]] || must udevadm settle
+if layout_is_uefi "$RUN/layout.json"; then
+    # An earlier round's one-shot entry (below) names this ESP too, maybe at
+    # another size: it goes first, so only the system's own entries match.
+    if [[ -n $FREEBSD ]]; then bsd_efi_delete "BKO restored"
+    else must python3 "$HERE/bs1-efi" delete "BKO restored"; fi
+    # The first in BootOrder that names a restored ESP, as the firmware would
+    # pick it, then any: with two on one ESP (ZFSBootMenu's VMLINUZ.EFI and
+    # VMLINUZ-BACKUP.EFI, the backup made first and so numbered lower) the
+    # lowest number isn't the system's own way in (void-zbm-enc family Z: the
+    # backup image has no BackShot1 hooks and asks).
+    # On a dos disk too (Artix by Calamares on the X13: ESP type c, the entry
+    # HD(1,MBR,0xe30bd8c7,0x1000,0x96000)): disk_esps names each ESP as the
+    # entries do.
+    entry=
+    nv=$(efibootmgr -v)
+    esps=$(disk_esps "$disk") || die "can't tell $disk's ESPs (partition table, sysfs)"
+    while read -r espdev key; do
+        [[ -n $key ]] || continue
+        entry=$(boot_entry_for "$key" <<<"$nv")
+        [[ -z $entry ]] || { say "$espdev ($key) is Boot$entry's"; break; }
+    done <<<"$esps"
+    if [[ -n $entry && -n $FREEBSD ]]; then
+        must efibootmgr -n -b "$entry"
+    elif [[ -n $entry ]]; then
+        must efibootmgr --bootnext "$entry"
+    else
+        # None names a restored ESP (AerynOS: blsforme and bootctl install
+        # --no-variables write none, and it boots the removable-media path).
+        # Left to choose, a firmware that prefers a plugged-in stick boots the
+        # stick again, so BootNext names that loader, once, by an entry left
+        # out of BootOrder, as bs1-to-stick's is.
+        [[ -n $esps ]] || die "no boot entry names a restored ESP, and $disk has none"
+        read -r esp loader < <(removable_loader "$disk") ||
+            die "no boot entry names a restored ESP, and no ESP of $disk has EFI/BOOT/BOOTX64.EFI: ${esps//$'\n'/; }"
+        say "no boot entry names a restored ESP: BootNext is a one-shot \"BKO restored\" for $esp's $loader"
+        if [[ -n $FREEBSD ]]; then bsd_efi_oneshot "BKO restored" "$esp" "$loader"
+        else must python3 "$HERE/bs1-efi" oneshot "BKO restored" "$esp" "${loader//\//\\}"; fi
+    fi
+    run efibootmgr -v
+fi
+date -u >"$ATTEMPT/RESTORED"
+sync

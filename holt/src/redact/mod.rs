@@ -1,0 +1,201 @@
+//! Redaction for bug reports (`bko-holt report-bug`).  GitHub issues are
+//! public, and a dump names the machine: its hostname, machine-id, every
+//! UUID and GUID, disk serials and WWIDs, labels, user names (in /home
+//! paths), key-file paths and MAC addresses.  Each of those gets a
+//! pseudonym, the same one everywhere it appears, in every form it takes
+//! (upper and lower case, with and without dashes, md's colon form, the
+//! device-mapper escaping, GPT's mixed-endian bytes in an EFI load option),
+//! so a reference from fstab to a partition, or from a dm name to its LUKS
+//! header, still resolves.  Sizes, offsets, feature flags, partition and
+//! filesystem types, kernel device names and the topology stay as they are,
+//! and so do names that identify no one (an installer's default hostname,
+//! labels such as EFI or swap0).  A recovery key, a secret's value (a
+//! `password=`, `password2=`, `pass=`, `pass2=`, `passwd=`, `passphrase=`
+//! or `secret=` item, LILO's or a mount's, in its `KEY=VALUE`, `--KEY
+//! VALUE` and `"KEY": "VALUE"` forms; a URL's password; a CIFS user name's
+//! `%PASS`), and a network mount's whole options field
+//! (`scrub::is_network_mount`) are never in a report, `--no-redact` or not.
+//! load hides the same in everything it prints and logs
+//! (`scrub_passwords`, `scrub_value`).
+//!
+//! A `Collector` learns the identifiers from one or more dumps (and any
+//! extra values, such as a repository URL), then `seal` gives the
+//! `Redactor` that rewrites JSON and text with them.  `unredact` maps the
+//! pseudonyms back, which is how the tests prove that `load`'s plan of a
+//! redacted dump is the plan of the original.
+
+use crate::json::Value;
+
+mod collect;
+mod redactor;
+mod scrub;
+mod seal;
+mod seal_ids;
+mod seal_names;
+mod spans;
+mod tables;
+
+pub use collect::Collector;
+pub use redactor::Redactor;
+pub use scrub::{
+    MOUNT_OPTIONS_MARK, PASSWORD_MARK, RECOVERY_KEY_MARK, scrub_passwords, scrub_recovery_keys,
+    scrub_value,
+};
+pub use tables::{STRIP_MIN, is_b64_key, is_blob_key};
+
+use spans::{is_alnum, is_hex};
+use tables::{HOST_KEYS, LABEL_KEYS, SERIAL_KEYS};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Kind {
+    Hostname,
+    MachineId,
+    Uuid,
+    Serial,
+    Label,
+    User,
+    KeyFile,
+    Mac,
+    /// ZFS GUIDs, hostids, MBR disk signatures, FAT and NTFS serials, DUIDs.
+    Id,
+    /// A repository, a password file: given on load's command line.
+    Secret,
+}
+
+impl Kind {
+    /// Every kind, in the summary's order (report-bug's `--no-redact` line
+    /// names them all from here, so it can't drift).
+    pub const ALL: [Self; 10] = [
+        Self::Hostname,
+        Self::MachineId,
+        Self::Uuid,
+        Self::Serial,
+        Self::Label,
+        Self::User,
+        Self::KeyFile,
+        Self::Mac,
+        Self::Id,
+        Self::Secret,
+    ];
+
+    pub fn plural(self) -> &'static str {
+        match self {
+            Self::Hostname => "hostnames",
+            Self::MachineId => "machine-ids",
+            Self::Uuid => "UUIDs and GUIDs",
+            Self::Serial => "serial numbers and WWIDs",
+            Self::Label => "labels",
+            Self::User => "user names",
+            Self::KeyFile => "key-file paths",
+            Self::Mac => "MAC addresses",
+            Self::Id => {
+                "other identifiers (ZFS GUIDs, hostids, disk signatures, FAT/NTFS serials, DUIDs)"
+            }
+            Self::Secret => "repositories and password-file paths",
+        }
+    }
+
+    /// Whether the summary may print the originals (on the terminal only).
+    pub fn shown(self) -> bool {
+        matches!(
+            self,
+            Self::Hostname | Self::Label | Self::User | Self::KeyFile | Self::Serial | Self::Secret
+        )
+    }
+}
+
+/// One identifier: what it was, and what the bundle calls it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub kind: Kind,
+    pub original: String,
+    pub pseudonym: String,
+}
+
+/// Where a substitution may match.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Edge {
+    /// Anywhere (long, random-looking forms).
+    Any,
+    /// Not inside a longer run of letters and digits.
+    Word,
+    /// Not inside a longer run of hex digits ("0x02290173" and
+    /// "02290173-01" hold the signature 02290173; "1102290173" doesn't).
+    Hex,
+    /// Not followed by a letter or digit ("/system.key" at the end of any
+    /// path, not in "/system.keys").
+    Right,
+    /// Not preceded by one (a serial in FreeBSD's DISK-SERIALp2).
+    Left,
+}
+
+impl Edge {
+    fn fits(self, b: &[u8], i: usize, len: usize) -> bool {
+        let edge = |c: u8| match self {
+            Self::Any => false,
+            Self::Word | Self::Right | Self::Left => is_alnum(c),
+            Self::Hex => is_hex(c),
+        };
+        (self == Self::Right || i == 0 || !edge(b[i - 1]))
+            && (self == Self::Left || b.get(i + len).is_none_or(|&c| !edge(c)))
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Sub {
+    from: String,
+    to: String,
+    edge: Edge,
+    /// Whether it applies in JSON object keys too.  A string to strip
+    /// doesn't: one that is a word bko-holt's documents use as a key
+    /// ("disks", "boot") would leave the report's JSON no layout.
+    in_keys: bool,
+    /// Whether `unredact` takes its pseudonym back to it.  Not for another
+    /// form of a name (shell-quoted, JSON-escaped) that report-bug's free
+    /// text may hold: the pseudonym goes back to the name itself.
+    maps_back: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Ident {
+    /// 16 bytes in the order the canonical text form prints them.
+    Uuid([u8; 16], Kind),
+    /// LVM's 32 letters and digits (printed 6-4-4-4-4-4-6).
+    Lvm(String),
+    /// Hex digits, lower case, without separators; the form first seen.
+    Hex(String, String, Kind),
+    /// A decimal number and the width of its hex form (16 for ZFS GUIDs as
+    /// GRUB prints them, 8 for a hostid).
+    Dec(u64, usize),
+    Name(Kind, String),
+    Path(Kind, String),
+    /// A value replaced only where something around it says what it is
+    /// (`Collector::learn_keyed`): the value, and each form it takes as
+    /// [before, the value as written there, after].
+    Keyed(Kind, String, Vec<[String; 3]>),
+    /// A string given to be stripped (report-bug's `--strip-file`): replaced
+    /// wherever it appears, as an other identifier.
+    Strip(String),
+}
+
+/// Whether a whole-value pseudonym of `kind` applies under `key`.
+fn kind_key(kind: Kind, key: &str) -> bool {
+    match kind {
+        Kind::Hostname => HOST_KEYS.contains(&key),
+        Kind::Serial => SERIAL_KEYS.contains(&key),
+        Kind::Label => LABEL_KEYS.contains(&key),
+        _ => false,
+    }
+}
+
+/// Redacts one dump on its own.
+#[must_use = "the redacted copy is the one to show; the original still holds the identifiers"]
+pub fn redact(v: &Value) -> (Value, Redactor) {
+    let mut c = Collector::new();
+    c.learn(v);
+    let r = c.seal();
+    (r.value(v), r)
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,4 @@
+Hand-written by ../../make-disk-fixtures.py: app-lovelace-unchecked's bko-holt as recorded, its api
+listing snapshot_layout but not layouts_since (from before holt-json.md's open question 32), so a
+backup that holds no layout of its own is planned from the stick's copy, and Disks says it can't
+tell whether that backup's check failed.  With ../../rustic/lovelace.

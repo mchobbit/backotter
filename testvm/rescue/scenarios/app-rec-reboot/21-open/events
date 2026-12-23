@@ -1,0 +1,26 @@
+# Built: the open stage after a reboot (RT10o).
+delay 0.01
+{"event":"start","format":"bko-holt-events","schema":1,"version":"0.2.6","generated":"2026-11-24T22:01:04Z","pid":6393,"commit":true,"dry_run":false,"stages":["open"],"stage_commands":{"open":10},"plan_sha256":"d96eb1cb050075fea9a149802f66715587293889b6fbaa05015e53c0edfd54b1","log":"/run/bko-holt/log/load.log","layout":{"hostname":"debian13-stack","generated":"2026-11-24T21:58:37Z"}}
+{"event":"stage","stage":"open","commands":10}
+{"event":"cmd","stage":"open","n":1,"of":10,"kind":"check","argv":[],"env":[],"why":null,"path":null,"dev":"/dev/vdb2","stdin_bytes":null,"private":false,"archiver":null,"would":false}
+{"event":"cmd_done","stage":"open","n":1,"status":null,"signal":null,"secs":0.05}
+{"event":"cmd","stage":"open","n":2,"of":10,"kind":"check","argv":[],"env":[],"why":null,"path":null,"dev":"/dev/vdc2","stdin_bytes":null,"private":false,"archiver":null,"would":false}
+{"event":"cmd_done","stage":"open","n":2,"status":null,"signal":null,"secs":0.05}
+{"event":"cmd","stage":"open","n":3,"of":10,"kind":"run","argv":["sh","-c","[ -e /dev/md/0 ] || { for m in /dev/vdb2 /dev/vdc2; do b=$(basename \"$(readlink -f \"$m\")\"); for h in /sys/class/block/\"$b\"/holders/md*; do [ -e \"$h\" ] || continue; mdadm --stop \"/dev/${h##*/}\" || exit; done; done; mdadm --assemble /dev/md/0 --run --uuid=75f651e9:d640a5a9:c9fdc179:785e99b1 /dev/vdb2 /dev/vdc2; }"],"env":[["LC_ALL","C"]],"why":"md array 0: assembled from its members as they are, nothing made (unless /dev/md/0 is there already)","path":null,"dev":null,"stdin_bytes":null,"private":false,"archiver":null,"would":false}
+{"event":"cmd_done","stage":"open","n":3,"status":0,"signal":null,"secs":0.05}
+{"event":"cmd","stage":"open","n":4,"of":10,"kind":"check","argv":[],"env":[],"why":null,"path":null,"dev":"/dev/vdb3","stdin_bytes":null,"private":false,"archiver":null,"would":false}
+{"event":"cmd_done","stage":"open","n":4,"status":null,"signal":null,"secs":0.05}
+{"event":"cmd","stage":"open","n":5,"of":10,"kind":"check","argv":[],"env":[],"why":null,"path":null,"dev":"/dev/vdc3","stdin_bytes":null,"private":false,"archiver":null,"would":false}
+{"event":"cmd_done","stage":"open","n":5,"status":null,"signal":null,"secs":0.05}
+{"event":"cmd","stage":"open","n":6,"of":10,"kind":"run","argv":["sh","-c","[ -e /dev/md/1 ] || { for m in /dev/vdb3 /dev/vdc3; do b=$(basename \"$(readlink -f \"$m\")\"); for h in /sys/class/block/\"$b\"/holders/md*; do [ -e \"$h\" ] || continue; mdadm --stop \"/dev/${h##*/}\" || exit; done; done; mdadm --assemble /dev/md/1 --run --uuid=8c25610f:3e9f010c:4f310be2:70c96517 /dev/vdb3 /dev/vdc3; }"],"env":[["LC_ALL","C"]],"why":"md array 1: assembled from its members as they are, nothing made (unless /dev/md/1 is there already)","path":null,"dev":null,"stdin_bytes":null,"private":false,"archiver":null,"would":false}
+{"event":"cmd_done","stage":"open","n":6,"status":0,"signal":null,"secs":0.05}
+{"event":"cmd","stage":"open","n":7,"of":10,"kind":"check","argv":[],"env":[],"why":null,"path":null,"dev":"/dev/md/1","stdin_bytes":null,"private":false,"archiver":null,"would":false}
+{"event":"cmd_done","stage":"open","n":7,"status":null,"signal":null,"secs":0.05}
+{"event":"cmd","stage":"open","n":8,"of":10,"kind":"run","argv":["sh","-c","[ -e /dev/mapper/md1_crypt ] || cryptsetup open --key-file=/run/ht1-keys/passphrase /dev/md/1 md1_crypt"],"env":[["LC_ALL","C"]],"why":"LUKS on /dev/md/1: opened as md1_crypt, nothing made (unless it is open already)","path":null,"dev":null,"stdin_bytes":null,"private":false,"archiver":null,"would":false}
+{"event":"cmd_done","stage":"open","n":8,"status":0,"signal":null,"secs":0.05}
+{"event":"cmd","stage":"open","n":9,"of":10,"kind":"check","argv":[],"env":[],"why":null,"path":null,"dev":"/dev/mapper/md1_crypt","stdin_bytes":null,"private":false,"archiver":null,"would":false}
+{"event":"cmd_done","stage":"open","n":9,"status":null,"signal":null,"secs":0.05}
+{"event":"cmd","stage":"open","n":10,"of":10,"kind":"run","argv":["vgchange","--devicesfile","","--devices","/dev/mapper/md1_crypt","--activate","y","--ignoreactivationskip","debian13-stack-vg"],"env":[["LC_ALL","C"]],"why":"volume group debian13-stack-vg: activated as it is, nothing made","path":null,"dev":null,"stdin_bytes":null,"private":false,"archiver":null,"would":false}
+{"event":"cmd_done","stage":"open","n":10,"status":0,"signal":null,"secs":0.05}
+{"event":"stage_done","stage":"open","secs":1.4,"checked":true}
+{"event":"end","exit":0,"stopped":false,"secs":1.6}

@@ -1,0 +1,15 @@
+load
+*
+--json
+--through
+plan
+--key-file
+md1_crypt=*
+--map
+vda=*
+--map
+vdb=*
+--only-disk
+*
+--only-disk
+*

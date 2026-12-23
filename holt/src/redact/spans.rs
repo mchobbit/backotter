@@ -1,0 +1,247 @@
+pub(super) fn is_hex(c: u8) -> bool {
+    c.is_ascii_hexdigit()
+}
+
+pub(super) fn is_alnum(c: u8) -> bool {
+    c.is_ascii_alphanumeric()
+}
+
+fn hex_val(c: u8) -> u8 {
+    (c as char).to_digit(16).unwrap_or(0) as u8
+}
+
+pub(super) fn hex_bytes(h: &str) -> Vec<u8> {
+    h.as_bytes()
+        .chunks(2)
+        .map(|p| (hex_val(p[0]) << 4) | hex_val(*p.get(1).unwrap_or(&b'0')))
+        .collect()
+}
+
+/// The UUID-shaped runs in `s`: 8-4-4-4-12 hex digits, not inside a longer
+/// run of letters and digits.
+pub(super) fn uuid_spans(s: &str) -> Vec<(usize, usize)> {
+    pattern_spans(s, &[8, 4, 4, 4, 12], b'-', is_hex)
+}
+
+pub(super) fn lvm_spans(s: &str) -> Vec<(usize, usize)> {
+    pattern_spans(s, &[6, 4, 4, 4, 4, 4, 6], b'-', is_alnum)
+        .into_iter()
+        .filter(|&(a, b)| {
+            let t = &s.as_bytes()[a..b];
+            t.iter().any(u8::is_ascii_digit)
+                && t.iter().any(u8::is_ascii_alphabetic)
+                && !t.iter().all(|&c| is_hex(c) || c == b'-')
+        })
+        .collect()
+}
+
+pub(super) fn md_spans(s: &str) -> Vec<(usize, usize)> {
+    pattern_spans(s, &[8, 8, 8, 8], b':', is_hex)
+}
+
+pub(super) fn mac_spans(s: &str) -> Vec<(usize, usize)> {
+    let mut out = pattern_spans(s, &[2, 2, 2, 2, 2, 2], b':', is_hex);
+    // EFI's "MAC:525400123456" (a PXE entry's description) and "MAC(5254...".
+    for pre in ["MAC:", "MAC("] {
+        let b = s.as_bytes();
+        let mut from = 0;
+        while let Some(i) = s[from..].find(pre) {
+            let st = from + i + pre.len();
+            if b.len() >= st + 12
+                && b[st..st + 12].iter().all(|&c| is_hex(c))
+                && b.get(st + 12).is_none_or(|&c| !is_hex(c))
+            {
+                out.push((st, st + 12));
+            }
+            from = st;
+        }
+    }
+    out
+}
+
+/// The MAC addresses in an EFI load option (`load_option_hex`: attributes,
+/// the device path's length, the description in UTF-16 to its NUL, then
+/// the device path): each `MAC()` node's (type 3, subtype 11) first six
+/// bytes, as 12 lower-case hex digits, none all zero or all ff.  A load
+/// option that doesn't parse gives what was read before it stopped.
+pub(super) fn load_option_macs(h: &str) -> Vec<String> {
+    let h = h.trim();
+    if h.len() % 2 != 0 || !h.bytes().all(is_hex) {
+        return Vec::new();
+    }
+    let b = hex_bytes(&h.to_ascii_lowercase());
+    if b.len() < 6 {
+        return Vec::new();
+    }
+    let path_len = usize::from(u16::from_le_bytes([b[4], b[5]]));
+    let mut i = 6;
+    while i + 1 < b.len() && (b[i], b[i + 1]) != (0, 0) {
+        i += 2;
+    }
+    i += 2;
+    let end = i.saturating_add(path_len).min(b.len());
+    let mut out = Vec::new();
+    while i + 4 <= end {
+        let (ty, sub, len) = (
+            b[i],
+            b[i + 1],
+            usize::from(u16::from_le_bytes([b[i + 2], b[i + 3]])),
+        );
+        if len < 4 || i + len > end || (ty, sub) == (0x7f, 0xff) {
+            break;
+        }
+        if (ty, sub) == (3, 11) && len >= 10 {
+            let mac: String = b[i + 4..i + 10]
+                .iter()
+                .map(|x| format!("{x:02x}"))
+                .collect();
+            if mac.bytes().any(|c| c != b'0') && mac != "ffffffffffff" && !out.contains(&mac) {
+                out.push(mac);
+            }
+        }
+        i += len;
+    }
+    out
+}
+
+pub(super) fn pattern_spans(
+    s: &str,
+    groups: &[usize],
+    sep: u8,
+    ok: fn(u8) -> bool,
+) -> Vec<(usize, usize)> {
+    let b = s.as_bytes();
+    let len: usize = groups.iter().sum::<usize>() + groups.len() - 1;
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + len <= b.len() {
+        let before_ok = i == 0 || !(is_alnum(b[i - 1]) || (sep == b':' && b[i - 1] == b':'));
+        let after_ok = b
+            .get(i + len)
+            .is_none_or(|&c| !(is_alnum(c) || (sep == b':' && c == b':')));
+        if before_ok && after_ok && fits(&b[i..i + len], groups, sep, ok) {
+            out.push((i, i + len));
+            i += len;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn fits(t: &[u8], groups: &[usize], sep: u8, ok: fn(u8) -> bool) -> bool {
+    let mut p = 0;
+    for (n, g) in groups.iter().enumerate() {
+        if n > 0 {
+            if t[p] != sep {
+                return false;
+            }
+            p += 1;
+        }
+        if !t[p..p + g].iter().all(|&c| ok(c)) {
+            return false;
+        }
+        p += g;
+    }
+    true
+}
+
+/// A user name as /etc/passwd allows it.
+pub(super) fn user_like(u: &str) -> bool {
+    let b = u.as_bytes();
+    !b.is_empty()
+        && b.len() <= 32
+        && (b[0].is_ascii_alphabetic() || b[0] == b'_')
+        && b.iter()
+            .all(|&c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+}
+
+/// The serial numbers in /dev/disk/by-id links (udev's BUS-MODEL_SERIAL,
+/// with spaces as '_') and FreeBSD's diskid/DISK-SERIAL: a device whose
+/// serial is nowhere else in the dump (a CD drive, a USB stick) still has
+/// it there.
+pub(super) fn link_serials(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for (pre, buses) in [
+        (
+            "by-id/",
+            &[
+                "ata-",
+                "scsi-",
+                "usb-",
+                "nvme-",
+                "mmc-",
+                "ieee1394-",
+                "memstick-",
+                "virtio-",
+                "cciss-",
+            ][..],
+        ),
+        ("diskid/", &["DISK-"][..]),
+    ] {
+        let mut from = 0;
+        while let Some(i) = s[from..].find(pre) {
+            let st = from + i + pre.len();
+            from = st;
+            let rest = &s[st..];
+            let name = &rest[..rest
+                .find(|c: char| c == '"' || c == '/' || c.is_whitespace() || c == ',')
+                .unwrap_or(rest.len())];
+            let Some(bus) = buses.iter().find(|b| name.starts_with(**b)) else {
+                continue;
+            };
+            let mut id = &name[bus.len()..];
+            // -part3 (udev), -0:0 (a USB LUN), p3 / s1a (FreeBSD's slices).
+            if let Some(p) = id
+                .rfind("-part")
+                .filter(|&p| id[p + 5..].bytes().all(|c| c.is_ascii_digit()) && p + 5 < id.len())
+            {
+                id = &id[..p];
+            }
+            if let Some(p) = id.rfind('-').filter(|&p| {
+                id[p + 1..].contains(':')
+                    && id[p + 1..].bytes().all(|c| c.is_ascii_digit() || c == b':')
+            }) {
+                id = &id[..p];
+            }
+            let mut segs: Vec<&str> = id.split('_').collect();
+            // nvme-MODEL_SERIAL_1: the namespace.
+            if segs.len() > 2
+                && segs
+                    .last()
+                    .is_some_and(|l| l.len() <= 2 && l.bytes().all(|c| c.is_ascii_digit()))
+            {
+                segs.pop();
+            }
+            let ser = if *bus == "DISK-" {
+                strip_slice(id)
+            } else if segs.len() >= 2 {
+                segs.last().copied().unwrap_or("")
+            } else {
+                ""
+            };
+            if ser.len() >= 4 && !out.iter().any(|x| x == ser) {
+                out.push(ser.to_string());
+            }
+        }
+    }
+    out
+}
+
+/// FreeBSD's partition suffix: p2, s1, s1a.
+fn strip_slice(id: &str) -> &str {
+    let b = id.as_bytes();
+    let mut e = b.len();
+    if e > 0 && (b'a'..=b'h').contains(&b[e - 1]) && e > 1 && b[e - 2].is_ascii_digit() {
+        e -= 1;
+    }
+    let digits_end = e;
+    while e > 0 && b[e - 1].is_ascii_digit() {
+        e -= 1;
+    }
+    if e < digits_end && e > 1 && (b[e - 1] == b'p' || b[e - 1] == b's') {
+        &id[..e - 1]
+    } else {
+        id
+    }
+}

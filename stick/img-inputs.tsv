@@ -1,0 +1,97 @@
+# stick/img-inputs.tsv: what each platform's rescue image is built from (docs/design/img-speed.md §3.2).
+# PLATFORMS	GLOB	KIND	REASON.  PLATFORMS: all, vm (the six VM platforms), - (none), or names joined by commas.
+# KIND: base (the base digest), tests (the tests digest) or none (not an input; REASON says why).  For each
+# platform the last matching row decides.  stick/img_inputs.py reads it; its lint fails on a stick/ file no row names.
+
+# --- Every platform
+all	stick/img-one.sh	base
+all	stick/marker.py	base
+all	stick/config-partition/*	base
+all	stick/boot-test.py	tests
+all	stick/boot-modes.sh	tests
+all	stick/zoo_guard.py	tests
+all	stick/ro-boot-zoo.pin	tests
+# --- The six VM platforms: the builder script, stick/bsd/, vm-run, and all of stick/P/ but its test files
+vm	stick/make-img-bsd.sh	base
+vm	stick/bsd/*	base
+vm	testvm/vm-run	base
+vm	stick/img_gpt.py	base
+freebsd	stick/freebsd/**	base
+netbsd	stick/netbsd/**	base
+openbsd	stick/openbsd/**	base
+dragonfly	stick/dragonfly/**	base
+illumos	stick/illumos/**	base
+haiku	stick/haiku/**	base
+# --- Linux
+linux	stick/build-backotter-layer.sh	base
+linux	stick/make-img.sh	base
+linux	stick/layer/**	base
+linux	stick/grub/**	base
+linux	stick/initrd/**	base
+linux	stick/keys/*	base
+# --- Each platform's checks (boot-test.py --platform P) and ImgTest2's manifest
+linux	stick/linux/checks.sh	tests
+linux	stick/linux/config-checks.sh	tests
+linux	stick/linux/manifest.sh	tests
+linux	stick/linux/two-stick-checks.sh	tests
+-	stick/linux/oldmenu-checks.sh	none	uefi-2stick-oldmenu's checks; that mode isn't in img-one.sh's list
+linux	stick/linux/swapdisk-checks.sh	tests
+linux	stick/linux/toram-checks.sh	tests
+linux	stick/linux/toram-pulled-checks.sh	tests
+-	stick/linux/lowmem-checks.sh	none	the toram-lowmem modes' checks (rescue-ram.md); those modes aren't in img-one.sh's list
+-	stick/linux/auto-lowmem-checks.sh	none	uefi-default-restore-2g's checks (boot-menu.md, "Automatic low-RAM mode"); that mode isn't in img-one.sh's list
+-	stick/linux/auto-toram-checks.sh	none	uefi-default-restore-4g's checks (boot-menu.md, "Automatic low-RAM mode"); that mode isn't in img-one.sh's list
+linux	stick/linux/ramcopy-checks.sh	tests
+linux	stick/linux/toram-repo-checks.sh	tests
+linux	stick/linux/replug-checks.sh	tests
+linux	stick/linux/screen-checks.sh	tests
+freebsd	stick/freebsd/checks.sh	tests
+freebsd	stick/freebsd/config-checks.sh	tests
+freebsd	stick/freebsd/manifest.sh	tests
+netbsd	stick/netbsd/checks.sh	tests
+netbsd	stick/netbsd/config-checks.sh	tests
+netbsd	stick/netbsd/manifest.sh	tests
+openbsd	stick/openbsd/checks.sh	tests
+openbsd	stick/openbsd/config-checks.sh	tests
+openbsd	stick/openbsd/manifest.sh	tests
+dragonfly	stick/dragonfly/checks.sh	tests
+dragonfly	stick/dragonfly/config-checks.sh	tests
+dragonfly	stick/dragonfly/manifest.sh	tests
+illumos	stick/illumos/checks.sh	tests
+illumos	stick/illumos/config-checks.sh	tests
+illumos	stick/illumos/manifest.sh	tests
+haiku	stick/haiku/checks.sh	tests
+haiku	stick/haiku/config-checks.sh	tests
+haiku	stick/haiku/manifest.sh	tests
+# --- Not inputs
+all	stick/*/README.md	none	documentation
+all	stick/*/build-rustic.sh	none	builds rustic-bko, which the bins digest covers
+-	stick/img-inputs.tsv	none	this list: a change to it shows in the input list it gives
+-	stick/img_inputs.py	none	computes the digests and the tree listing; reads the image, never writes it
+-	stick/img-digest.sh	none	prints the digests
+-	stick/img-swap.tsv	none	the swap list, read by the provenance; not by any build
+-	stick/slim-base-layer.sh	none	makes slim, which enters by its own files (base.slim)
+-	stick/art/**	none	the boot art's source (logo.svg) and generator (make-art.py), not installed; its PNGs in stick/grub/ (and the layer's copy of watermark.png) are inputs there
+-	stick/add-ssh-key.sh	none	run by the user on a written stick, not by a build
+-	stick/key-login-test.py	none	FreeBSD's key-login case (freebsd-bs1.md F1), run by hand on a built image; no build or boot test runs it
+-	stick/build-round.sh	none	builds bko-bin, which the bins digest covers
+-	stick/build-rustic-native.sh	none	sourced by build-rustic.sh: bko-bin
+-	stick/prep-rustic-src.sh	none	prepares rustic's source: bko-bin
+-	stick/zig-tools.sh	none	arm64 bko-bin builds
+-	stick/zigbuild/cargo	none	arm64 bko-bin builds
+-	stick/deal-units.py	none	deals build-round's units
+-	stick/compress-images.sh	none	compresses a built image; the raw image is what is tested
+-	stick/img-lanes.sh	none	runs img-one.sh under reservations
+-	stick/img-xcopy.sh	none	copies a built image to another host
+-	stick/img-refresh-holt.sh	none	installs holt-bin, which the bins digest covers
+-	stick/img-refresh-rescue.sh	none	installs rescue-bin, which the bins digest covers
+-	stick/img-round.sh	none	the round's dealer, on the Mac: plans, builds nothing itself
+-	stick/img_round.py	none	the round's planner, on the Mac
+-	stick/img_round_facts.py	none	the planner's facts on a host: reads digests and images, writes nothing
+-	stick/img-seed.sh	none	the Linux inputs' seeder, on the Mac: copies the ISO and slim, which are base inputs by their own digests
+-	stick/img_seed.py	none	the seeder's rules, on the Mac
+-	stick/img-seed-host.sh	none	the seeder's half on a host, sent over ssh
+-	stick/img-retain.sh	none	deletes old prev-* sets (D6) after a build; never the current image
+-	stick/img-publish.sh	none	publishes a tested set for download, on the Mac
+-	stick/img_publish.py	none	the publisher's rules, on the Mac
+-	stick/img-publish-host.sh	none	compresses copies of tested images; reads images/P, never writes it

@@ -1,0 +1,3408 @@
+#!/usr/bin/env python3
+"""Bring BackOtter test guests up to date, on every test host at once.
+
+Usage: vm-update [--try | --probe | --ship] [--hosts H,...] [--jobs N] [--cpus N] [--memory MB]
+                 [--out DIR] [--hook before=FILE]... [--hook after=FILE]... [--push LOCAL=REMOTE]...
+                 [--write-fingerprint] [--merge-gate CMD] [--keep-failed] [--guest-vars] GUEST...
+       vm-update --status|--finish [--hosts H,...] GUEST...
+       vm-update --reproject [--hosts H,...] GUEST...
+       vm-update --sync-fingerprints [GUEST...]
+       vm-update --hold-fleet-lock RUN
+
+Run on the host that has the guests (Chopin), from anywhere: GUEST is a
+folder in vms/ next to this script's testvm/ (or under BKO_WORK).  For each
+GUEST, vm-update
+
+  1. checks that nothing uses the guest's images, here or on the other hosts
+     (a QEMU program with them open, or a qcow2 overlay on top of them), and
+     that each host's images are still the ones the last update (or the
+     copy) left there: the SHA-256s recorded in vms/GUEST/image-state, and
+     the same generation as here;
+  2. boots the guest with vm-run --ram --keep (its vm-run-options, the
+     passphrase typed when it has one), so that every write goes to an
+     overlay, beside the image or in RAM (VM_UPDATE_RAM), and the image
+     itself is only read, once this host has memory to spare for the VM;
+  3. lists its packages (update/pkgset.sh), then runs update/in-guest.sh in
+     it over SSH: the guest's own package manager (apt, dnf, pacman, zypper,
+     xbps, apk, eopkg, moss, emerge on Gentoo, building from source only what an
+     allowlist names, slackpkg on Slackware (with lilo or ELILO's ESP
+     copies after a kernel upgrade), dnf distro-sync on PCLinuxOS (and the
+     kernel its kernel-latest names), abroot upgrade on Vanilla OS (into
+     the other root, which the reboot below boots), steamos-update on
+     SteamOS (into slot A, always from slot B: booted from A, the guest is
+     rebooted into B first; the reboot below must boot the updated slot, and
+     vm-update sees to its serial console and mark; give it --memory 8192),
+     transactional-update
+     dup on MicroOS (into a new snapshot, which the reboot below must
+     boot), snap refresh on Ubuntu Core (every snap, the kernel, base,
+     gadget and snapd too; when the change waits for a restart, the reboot
+     below makes it, and vm-update waits across the reboots more it takes
+     until snapd has nothing in progress, then holds the auto-refreshes
+     again), updatectl update on KDE Linux and GNOME OS (a whole OS
+     image beside the ones kept; the reboot below must boot the newest
+     version, and vm-update waits for its boot to be blessed),
+     nixos-rebuild, pkg, syspatch and pkg_add, pkg on
+     OmniOS, pkgman on Haiku, hbsd-update on HardenedBSD), unattended, after
+     pointing a guest that its builder froze at its distribution's live
+     repositories; as root, or as the user named in vms/GUEST/ssh-user
+     (Haiku's "user", which is uid 0: Haiku has no root);
+  4. reboots it and waits for SSH again, so a broken kernel or boot loader
+     stops here (a kernel that panicked into its debugger, ddb's prompt the
+     console's last word, fails the run at once with its panic's line, not
+     after the wait for SSH), and lists the packages again.  The merge rule:
+     there is an update to merge when the two listings differ, or in-guest.sh printed a
+     "step:" line (a fix no package shows), or either listing is unknown.
+     With nothing to merge, the guest is powered off and its overlay thrown
+     away: no trim, no new generation.  With --merge-gate, its command then
+     decides: exit 0 merges, exit 10 doesn't, and the overlay goes.  Next a
+     `bko-holt dump` for the fingerprint (update/fingerprint.py), and
+     update/trim.sh in it (fstrim, zpool trim: vm-run --discard makes the room
+     the guest frees, its old packages and downloads, zero clusters that hold
+     no data in the overlay; the merge carries them into the image, where
+     retaking the snapshot frees them), then it is powered off.  Last, this
+     host mounts the updated disks (the overlay on top of the image)
+     read-only with vm-mount, as compare.py and the other tools on the hosts
+     do, and unmounts them again.  If it can't (an update that moved a file
+     system or pool past what the hosts' kernel and tools read: bcachefs's
+     on-disk version, a zpool upgrade, a new ext4, xfs or btrfs feature, a
+     LUKS or LVM change), the update fails and nothing merges.  A guest that
+     isn't Linux (the BSDs, illumos, Haiku) is passed by: vm-mount reads none
+     of their disks; so is a ZFS guest on a host with no OpenZFS (none
+     since 2026-11-14: all four run 2.4, testvm/BACKPORTS.md, so this check
+     no longer catches a pool moved to 2.4's features), which the fleet's
+     hosts check;
+  5. copies the overlay (only the blocks the update wrote) to every other
+     host, checks step 1 again on every host, and then merges the overlay
+     into the image (qemu-img commit) on one host at a time, this one last,
+     so that a host always holds a good image; retakes the "fresh-install"
+     snapshot, gives the clusters that freed back to the host's file system
+     (qcow2-punch.py) and records the new SHA-256s and generation in
+     image-state, with image-fingerprint.json and image-stat.json beside it.
+
+So the hosts' images stay identical in what the guest sees, while only the
+update crosses the network.  (Not byte-identical: the snapshot tables carry
+each host's own timestamps, hence image-state.)  A guest that nothing can
+update (NetBSD: a release's base sets) is reported and left alone.
+
+  --try         stop after step 4 and throw the overlay away: test that the
+                guest updates and still boots, and that this host still
+                mounts it when there is something to merge, changing
+                nothing.  No trim, no dump; result.json says what would merge
+  --probe       boot the guest and run its hooks only: no update, no reboot.
+                With --write-fingerprint also its listing and dump, which
+                make its image-fingerprint.json on every host (the hosts must
+                be at one generation), and on each vm-store cache at that
+                generation (below)
+  --hosts HOST,...
+                the other hosts (default: the fleet, testvm/hosts.json's
+                hosts with the role fleet, chopin and cinqcent, but this
+                one; a cache host such as copland.local only when named);
+                --hosts '' updates only this host's copy, after which the
+                others no longer match it
+  --jobs N      update N guests at once (default 3); each takes a 2 GB VM,
+                its overlay and a free SSH port, and waits for the memory it
+                needs
+  --cpus N      the VM's CPUs instead of vm-run's 2 (DragonFly rebuilds its
+                base system from source: about 25 min with 8 and --memory
+                6144, the whole update)
+  --memory MB   the VM's RAM instead of vm-run's 2048
+  --out DIR     update.log, serial.log, journal.log, result.json, the two
+                listings, the steps and the hooks' outputs go in DIR (DIR/GUEST
+                with several guests); the guest's own
+                update.log gets one line saying so.  Without it, result.json
+                goes in vms/GUEST/.vm-update-last/
+  --hook before=FILE, --hook after=FILE
+                run FILE in the guest with sh, after SSH is up and before the
+                update, or after the reboot; its output goes in
+                DIR/hook-NAME.out, NAME the file's name less any extension
+                (a second of one name: NAME-2).  A hook ends by
+                printing "=== end".  One that fails, or doesn't get there,
+                doesn't stop the run, and no merge follows it
+  --push LOCAL=REMOTE
+                copy LOCAL to the guest's REMOTE, executable, before the hooks
+  --write-fingerprint
+                with --probe, as above.  A real update always writes one
+  --merge-gate CMD
+                a real update's last word, run with sh on this host after the
+                after-hooks and before the trim: exit 0 merges, exit 10 is a
+                blocked merge, anything else a failure that doesn't merge
+  --ship        a real update on a host that isn't the fleet's (a vm-store
+                cache: Copland, Cage, ...), of its copy of the guest: steps
+                1-4 run here, on this host's copy, which must be the fleet's
+                generation byte for byte (the SHA-256s in the first fleet
+                host's image-state); step 5 copies only the overlay to the
+                fleet and merges it there, never here (this host's copy is
+                vm-store's, read only; it takes the new generation by
+                `vm-store link` once Chopin publishes it).  The guest's
+                .vm-update.lock on the first fleet host is held from step 1
+                to the end, so that no two hosts update one guest at once;
+                the fleet lock, by hand, only for step 5 (waited for up to
+                30 min); a round's job holds it shared throughout.  Its
+                dumps go to the first fleet host.  No --hosts
+  --keep-failed with --try or --probe: a run that fails leaves its folder
+                (its overlays and logs) for the caller, named in result.json
+  --guest-vars  boot on the guest's own UEFI variable store, vms/GUEST/
+                uefi-vars.fd (vm-run --guest-vars, on a copy: the file is only
+                read), not on a fresh one, so through the NVRAM entry its
+                install wrote instead of the removable-media path EFI/BOOT.
+                For repairing a guest whose EFI/BOOT copy no longer boots
+                while its own entry does (guix15-lvm and guix15-zfs,
+                2026-12-04: GRUB 2.12's EFI/BOOT/BOOTX64.EFI under 2.14's
+                modules); with it the update itself puts the copy right
+                (update/in-guest.sh's Guix).  Only a guest whose
+                vm-run-options have --uefi and whose folder has the file
+  --status      only step 1's checks: whether the hosts agree, and what uses
+                the images (and, with those checked, image-stat.json if the
+                host has none)
+  --finish      complete merges that step 5 left undone on some host (it
+                says so, and keeps the overlay there for this)
+  --reproject   recompute the guests' fingerprints from their stored dumps
+                (HOST_ROOT/guest-dumps/GUEST/GEN.*), with no boot, after
+                fingerprint.py or holttest1d/judge.py changed.  A digest that
+                moved goes in the sidecar's `was`
+  --sync-fingerprints
+                on the first fleet host, with no boot: copy each GUEST's
+                image-fingerprint.json (default: every guest here whose
+                sidecar is of its generation) to the vm-store caches at that
+                generation, for a cache that linked it since the sidecar was
+                written.  The real tree only
+
+The caches: vm-store never stores image-fingerprint.json (docs/design/
+image-store.md 1.8), so every sidecar written or removed (--probe
+--write-fingerprint, a real update's or --finish's merge, --ship's,
+--reproject) also goes to each enabled host with the role cache in
+testvm/hosts.json that isn't this one or in the hosts: there vms/GUEST is a
+link into its cache's live dir, written only when its image-state names the
+sidecar's generation.  A cache that is down, has no copy, or is at another
+generation is passed by with a line, never a failure.  Never with --hosts,
+nor in a test's world (BKO_WORK not the real tree).
+  --hold-fleet-lock RUN
+                for GuestTest2 update's driver: take the fleet lock for round
+                RUN, print "held", and keep it while a line arrives on stdin
+                at least every 120 s
+
+A real update or --finish holds the fleet lock, vms/.vm-update.fleet.lock on
+the first host, exclusively for as long as it runs: one driver at a time,
+from either host.  A job of a GuestTest2 update round (VM_UPDATE_ROUND=RUN)
+holds it shared instead, and needs .vm-update.fleet.round to name RUN.
+--hold-fleet-lock removes that file when it lets go, whatever the cause
+(end of input, no heartbeat, TERM or HUP), so no later job of a round whose
+holder is gone passes the check.
+
+Environment:
+  VM_UPDATE_RAM=GIB        the overlays in /mnt/bko-ram, kept there up to the
+                           merge, under the reservation of GIB this job holds
+                           from `cmp-run.sh --reserve` (an ancestor's row, or
+                           it fails, and never falls back to disk).  One guest
+                           to a reservation.  A run that outgrows it, or
+                           outlives it, is stopped.  Unset: beside the image
+  VM_UPDATE_ROUND=RUN      this job belongs to round RUN
+  BKO_WORK                 the tree holding vms/ instead of this script's
+  VM_UPDATE_REMOTE_VMS     the other hosts' vms/, relative to their home.  A
+                           tree of its own (BKO_WORK) must name it before
+                           anything looks at or changes the other hosts: the
+                           default is the real fleet's
+  VM_UPDATE_HOLT_BIN       the bko-holt set for the dump (default
+                           /bkoscratch/holttest1d/bin)
+  VM_SSH_CONNECT_TIMEOUT=S how long ssh waits for the guest sshd's banner
+                           (default 30, as vm-lib.sh's vm_ssh): a FreeBSD-
+                           family sshd looks up 10.0.2.2's name first, and
+                           one lost DNS answer costs it 5 s.  Waiting for a
+                           boot tries 5 s at a time for its first minute
+  VM_MOUNT_NBD="nbd14 ..." the nbd devices step 4's mount may take (default:
+                           any free one, as vm-mount picks them)
+  VM_UPDATE_LIMIT_KIB, VM_UPDATE_FREE_KIB
+                           tests only: the overrun limit and the RAM disk's
+                           free room, in place of the real ones
+
+Real updates run only from a synced tree (this script at WORK/testvm, vms/
+not a link), and neither they, --finish, --reproject nor --probe
+--write-fingerprint run on the real tree with T2_HOST_ROOT or T2_WORK pointing
+elsewhere: a test's world has a tree of its own.
+
+Logs: vms/GUEST/update.log (what ran, with the guest's output),
+vms/GUEST/update-serial.log (the serial console) and, on a guest whose PID 1
+is systemd, vms/GUEST/update-journal.log (its journal's warnings and worse
+since the run's first boot, read just before the power-off, or when the run
+fails with the guest still answering), or --out's update.log, serial.log and
+journal.log.  Stopping
+vm-update (Ctrl-C, or a hangup or TERM) stops its VMs and deletes their
+overlays, changing nothing; merges already under way finish first.
+"""
+
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import fcntl
+import hashlib
+import importlib.util
+import json
+import math
+import os
+import re
+import select
+import shlex
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import traceback
+from pathlib import Path
+
+TESTVM = Path(__file__).resolve().parent
+WORK = Path(os.environ["BKO_WORK"]).expanduser() if os.environ.get("BKO_WORK") else TESTVM.parent
+VMS = WORK / "vms"
+# The other hosts' vms/, relative to their home.
+REMOTE_VMS = (os.environ.get("VM_UPDATE_REMOTE_VMS") or "backotter-work/vms").rstrip("/")
+
+
+def _host_table():
+    """testvm/test2/t2lib/hosts.py, the loader of the host table testvm/hosts.json, by its path."""
+    spec = importlib.util.spec_from_file_location("vm_update_hosts_table", TESTVM / "test2" / "t2lib" / "hosts.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+# The fleet: the hosts with the role fleet in testvm/hosts.json (chopin alone
+# since 2026-11-13), each by its ssh destination's host part.  Every host here
+# must hold every guest updated (step 1 fails on a host without vms/GUEST), so
+# a cache host (cinqcent, copland, cage), whose vms/ holds links into its
+# vm-store cache for the guests it has fetched (cinqcent: and full folders for
+# some), is not in it; it takes a new generation by `vm-store link` after a
+# publish.  Name one with --hosts once it holds a copy of each guest updated.  ALL_HOSTS[0], the table's first
+# fleet host, holds the fleet lock.
+HOSTS_TABLE = _host_table()
+ALL_HOSTS = [HOSTS_TABLE.addr(h) for h in HOSTS_TABLE.with_role("fleet")]
+# The vm-store caches the sidecar also goes to (main sets it: cache_hosts), and those found down.
+CACHES: list[str] = []
+caches_down: set[str] = set()
+SNAPSHOT = "fresh-install"
+STATE_FILE = "image-state"
+PENDING_FILE = ".vm-update.pending"     # a merge step 5 left undone, for --finish
+FP_FILE = "image-fingerprint.json"      # beside image-state: see update/fingerprint.py
+# Guests vm-update refuses by name, and what takes their place: no marker file in vms/GUEST (as
+# no-ssh's and no-vm-update's) for a guest whose builder writes none.  --probe goes on (it updates
+# nothing: the hooks, the listing and a fingerprint).
+NOT_UPDATED = {
+    # Tiny Hat (docs/design/tinyhat.md, decision 6): no updates between releases (pacman -Syu leaves
+    # its own packages, kernel and squashfs alone, and upstream warns it breaks things); a release
+    # is a new image, so a rebuild.
+    "tinyhat64": "Tiny Hat has no updates between releases (docs/design/tinyhat.md, decision 6): a new "
+                 "release is a rebuild; testvm/tinyhat-update --check says when to re-pin make-tinyhat.sh",
+    "tinyhat32": "Tiny Hat has no updates between releases (docs/design/tinyhat.md, decision 6): a new "
+                 "release is a rebuild; testvm/tinyhat-update --check says when to re-pin make-tinyhat.sh "
+                 "(tinyhat32's image in its flavor table)",
+}
+STAT_FILE = "image-stat.json"           # each disk's size, mtime and inode at its last merge
+FLEET_LOCK = ".vm-update.fleet.lock"
+FLEET_ROUND = ".vm-update.fleet.round"
+HEARTBEAT_TIMEOUT = 120                 # --hold-fleet-lock: a line on stdin at least this often
+SHIP_FLEET_WAIT = 1800                  # a by-hand --ship waits this long for the fleet lock at step 5
+DEFAULT_HOST_ROOT = "/bkoscratch/test2"
+DEFAULT_HOLT_BIN = "/bkoscratch/holttest1d/bin"
+HOOK_SENTINEL = "=== end"               # the last thing a hook prints
+GATE_BLOCKED = 10                       # --merge-gate's "don't merge"
+WATCH_INTERVAL = 5
+RESERVE_WAIT = 3600                     # at most this long for room on another host
+SSH_UP_TIMEOUT = 900
+# The first boot's wait (wait_ssh's stall_s): this long with no console output and no write to
+# the run's overlays, SSH never up, is a stalled boot (VM.stalled), and vm-update boots the guest
+# once more.  openbsd8, GuestTest2 t2v-20261204T0725-2db8 on cinqcent: the console stopped 24 s
+# into the boot, mid rc's relink line, the overlay took its last write 0.2 s later, and nothing
+# came for 900 s (one such hang in ~150 OpenBSD cells; the host logged nothing).  Only the
+# first boot: a reboot after an update that never comes up is the update's finding.
+BOOT_STALL_S = 300
+SSH_SHORT_TRIES_S = 60                  # wait_ssh's first minute: 5 s ssh tries (vm-lib.sh's vm_boot)
+SSH_SHORT_CONNECT = 5
+UPDATE_TIMEOUT = 3 * 3600
+TRIM_TIMEOUT = 1800
+POWEROFF_TIMEOUT = 300
+HOOK_TIMEOUT = 1800
+PKGSET_TIMEOUT = 600
+DUMP_TIMEOUT = 900
+GATE_TIMEOUT = 600
+MOUNT_TIMEOUT = 600                     # vm-mount, and vm-umount, each
+
+print_lock = threading.Lock()
+running: set["VM"] = set()                     # VMs to stop when stopping
+stopping = threading.Event()
+
+
+class Failed(Exception):
+    rc = 1
+    status = None                              # the exit status of what failed, when that was a command
+
+
+class Stalled(Failed):
+    """wait_ssh(stall_s=...): the guest's boot stalled; WHY is VM.stalled's."""
+
+    def __init__(self, why: str, serial: os.PathLike | str):
+        super().__init__(f"{why}; see {serial}")
+        self.why = why
+
+
+class OverlayLost(Failed):
+    """A merge began on a host and its overlay is gone: only a copy of the image mends it."""
+    rc = 4
+
+
+class Blocked(Failed):
+    """No merge, by the hooks' or the gate's word; nothing went wrong in vm-update."""
+    rc = GATE_BLOCKED
+
+
+def say(guest: str, msg: str) -> None:
+    with print_lock:
+        try:
+            print(f"vm-update: {guest}: {msg}", flush=True)
+        except OSError:                        # the terminal is gone (a hangup)
+            pass
+
+
+def run(cmd: list[str], **kw) -> subprocess.CompletedProcess:
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", **kw)
+
+
+# --- Hosts -------------------------------------------------------------------------
+# Every check and change runs as a bash script, here or over SSH, so that
+# this host and the others are handled alike.  A host is None for this one,
+# else its SSH name.
+
+def where(host: str | None) -> str:
+    return host or "this host"
+
+
+def on_host(host: str | None, script: str, *args: str, input: str | None = None) -> str:
+    """Run bash SCRIPT with ARGS on HOST; its stdout, or Failed."""
+    if host is None:
+        cmd = ["bash", "-c", script, "bash", *args]
+    else:
+        remote = " ".join(shlex.quote(a) for a in ["bash", "-c", script, "bash", *args])
+        cmd = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15", host, remote]
+    # In a session of its own: Ctrl-C stops vm-update, which then lets a
+    # merge under way finish rather than leave it half done.
+    r = run(cmd, input=input, start_new_session=True)
+    if r.returncode != 0:
+        e = Failed(f"on {where(host)}: {(r.stderr or r.stdout).strip() or f'exit status {r.returncode}'}")
+        e.status = r.returncode
+        raise e
+    return r.stdout
+
+
+# Another host's merge writes to its disk outside any reservation of this
+# job: in a scope of its own under iolog.sh, as cmp-run.sh's, so that the wear
+# log counts it.  $1 is the wear tag, $2 what to log, the rest the command.
+COUNTED = (
+    'exec sudo -E systemd-run --quiet --scope --collect -p IOAccounting=yes '
+    'setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups '
+    'env PATH="$PATH" HOME="$HOME" WEAR_TAG="$1" "$HOME/backotter-work/testvm/compare/iolog.sh" "$2" -- "${@:3}"'
+)
+
+
+def on_host_counted(host: str | None, tag: str, what: str, script: str, *args: str) -> str:
+    """on_host, the writes of a script run on another host counted under TAG.
+    (This host's run under the job's own reservation, already counted.)"""
+    if host is None:
+        return on_host(None, script, *args)
+    return on_host(host, COUNTED, tag, what, "bash", "-c", script, "bash", *args)
+
+
+# Paths on another host are relative to its home: ~/backotter-work/vms/GUEST.
+def guest_dir_on(host: str | None, guest: str) -> str:
+    return str(VMS / guest) if host is None else f"{REMOTE_VMS}/{guest}"
+
+
+# Prints a line for each thing that uses IMAGE (in GUEST_DIR), but the
+# overlays named after them.  Two ways to tell:
+#  - QEMU's own locks.  Every QEMU program that has the image open, whether as
+#    a disk or as the base of an overlay anywhere (vm-run, vm-mount's
+#    qemu-nbd, compare.py), holds fcntl locks on bytes 100-299 of it.  Testing
+#    for them needs only read access, whoever the program runs as.
+#  - Overlays on top of it that no program has open: a kept vm-run --ram
+#    overlay, or one a vm-update left.  Those in RAM and in the guest's
+#    folder (and its vm-update run folders), and the guest's folder in the
+#    RAM disk with its shipped overlays, are looked at; one that can't be
+#    read but is named after the guest or image counts too.
+#  - A comparison of the guest under way (compare.py, compare-freebsd.sh):
+#    between its mounts it holds no lock.  The src.qcow2 a comparison leaves
+#    behind doesn't count: the next one makes it anew.
+BUSY_SCRIPT = r"""
+shopt -s nullglob dotglob
+img=$(realpath "$1") dir=$(realpath "$2"); shift 2
+exclude=" $* "
+guest=$(basename "$dir") base=$(basename "$img" .qcow2)
+python3 -I - "$img" <<'EOF'
+import fcntl, os, struct, sys
+fd = os.open(sys.argv[1], os.O_RDONLY)
+probe = struct.pack("hhqqi4x", fcntl.F_WRLCK, os.SEEK_SET, 100, 200, 0)
+held = struct.unpack("hhqqi4x", fcntl.fcntl(fd, fcntl.F_OFD_GETLK, probe))
+if held[0] != fcntl.F_UNLCK:
+    print("a QEMU program has it open" + (f" (pid {held[4]})" if held[4] > 0 else ""))
+EOF
+for p in $(pgrep -f 'compare(\.py|-freebsd\.sh)' || true); do
+    [[ $p != $$ ]] && tr '\0' '\n' <"/proc/$p/cmdline" 2>/dev/null | grep -qx -- "$guest" &&
+        echo "a comparison of $guest runs (pid $p)"
+done
+for o in /dev/shm/*.qcow2 /dev/shm/*/*.qcow2 "$dir"/*.qcow2 "$dir"/.vm-update-run.*/*.qcow2 \
+         /mnt/bko-ram/vm-update."$guest"/.vm-update-run.*/*.qcow2 /mnt/bko-ram/vm-update."$guest"/*.qcow2 \
+         /mnt/bko-ram/vm-update.????????."$guest"/.vm-update-run.*/*.qcow2 /mnt/bko-ram/vm-update.????????."$guest"/*.qcow2; do
+    o=$(realpath "$o")
+    [[ $o != "$img" && $exclude != *" $o "* ]] || continue
+    if info=$(qemu-img info -U --output=json "$o" 2>/dev/null); then
+        b=$(python3 -c 'import json, sys; print(json.load(sys.stdin).get("full-backing-filename", ""))' <<<"$info")
+        [[ -n $b && $(realpath -m "$b") == "$img" ]] && echo "overlay $o is on top of it"
+    elif [[ $o == *"$base"* || $o == *"/$guest/"* ]]; then
+        echo "overlay $o may be on top of it (it can't be read)"
+    fi
+done
+true
+"""
+
+
+def qemu_holds(path: Path) -> bool:
+    """Whether a QEMU program here has PATH open (its locks, as in BUSY_SCRIPT)."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return True                            # can't tell: as if it had
+    try:
+        probe = struct.pack("hhqqi4x", fcntl.F_WRLCK, os.SEEK_SET, 100, 200, 0)
+        return struct.unpack("hhqqi4x", fcntl.fcntl(fd, fcntl.F_OFD_GETLK, probe))[0] != fcntl.F_UNLCK
+    finally:
+        os.close(fd)
+
+
+def busy(host: str | None, guest: str, img: str, exclude: list[str] = ()) -> list[str]:
+    d = guest_dir_on(host, guest)
+    return [f"{where(host)}: {img}: {u}" for u in on_host(host, BUSY_SCRIPT, f"{d}/{img}", d, *exclude).splitlines()]
+
+
+def sha256_on(host: str | None, path: str) -> str:
+    return on_host(host, 'sha256sum -- "$1" | cut -d" " -f1', path).strip()
+
+
+def read_json(host: str | None, guest: str, name: str) -> dict | None:
+    path = f"{guest_dir_on(host, guest)}/{name}"
+    out = on_host(host, '[[ -f $1 ]] && cat -- "$1" || true', path)
+    try:
+        return json.loads(out) if out.strip() else None
+    except ValueError:
+        raise Failed(f"{where(host)}: {path} isn't valid JSON")
+
+
+def write_json(host: str | None, guest: str, name: str, data: dict | None) -> None:
+    """Write NAME in the guest's folder on HOST (None data: delete it)."""
+    path = f"{guest_dir_on(host, guest)}/{name}"
+    if data is None:
+        on_host(host, 'rm -f -- "$1"', path)
+    else:
+        on_host(host, 'cat >"$1.tmp" && mv "$1.tmp" "$1"', path, input=json.dumps(data, indent=1) + "\n")
+
+
+def machine_id(host: str | None, guest: str) -> str:
+    """Which machine and folder HOST's copy of the guest is, to catch one host named twice."""
+    return on_host(host, 'echo "$(cat /etc/machine-id) $(stat -c %d:%i -- "$1")"', guest_dir_on(host, guest)).strip()
+
+
+# --- The guest's images and how it boots -------------------------------------------
+
+class Guest:
+    def __init__(self, name: str, out: Path | None = None, log_here: bool = False):
+        """OUT: the run's own folder for its logs (log_here: use it)."""
+        self.name = name
+        self.dir = VMS / name
+        if not self.dir.is_dir():
+            raise Failed(f"no such guest: {self.dir}")
+        opts_file = self.dir / "vm-run-options"
+        self.options = shlex.split(opts_file.read_text()) if opts_file.exists() else []
+        extra = [self.options[i + 1] for i, o in enumerate(self.options[:-1]) if o == "--disk"]
+        main = sorted(p.name for p in self.dir.glob("*.qcow2") if p.name not in extra and p.name[0] != ".")
+        if len(main) != 1:
+            raise Failed(f"{self.dir} should have one boot image besides vm-run-options' --disk ones, has {main}")
+        # Image file names, the boot disk first, as vm-run attaches them.
+        self.images = main + extra
+        user_file = self.dir / "ssh-user"
+        self.user = user_file.read_text().strip() if user_file.exists() else "root"
+        self.out = out
+        if out is not None and log_here:
+            with open(self.dir / "update.log", "a", encoding="utf-8") as shared:
+                shared.write(f"{time.strftime('%F %T')} this run's log is {out}/update.log\n")
+            self.log = open(out / "update.log", "a", encoding="utf-8")
+            self.serial_path = out / "serial.log"
+            self.journal_path = out / "journal.log"
+        else:
+            self.log = open(self.dir / "update.log", "a", encoding="utf-8")
+            self.serial_path = self.dir / "update-serial.log"
+            self.journal_path = self.dir / "update-journal.log"
+        # One vm-update at a time per guest; held until this process exits.
+        self.lock = open(self.dir / ".vm-update.lock", "a")
+        try:
+            fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Failed("its .vm-update.lock is held: another vm-update, or an image build that boots it (stick/img-one.sh, stick/make-img-bsd.sh), is working on it")
+        # A run folder left by a vm-update that died at once (a second
+        # Ctrl-C, SIGKILL, a crash): with the lock ours, no vm-update uses it,
+        # and if no QEMU has its overlays open either, it's dead.  (One whose
+        # VM still runs stays, and busy() names it.)
+        for run_dir in [*self.dir.glob(".vm-update-run.*"), *ram_dir_of(self.name).glob(".vm-update-run.*")]:
+            if not any(qemu_holds(o) for o in run_dir.glob("*.qcow2")):
+                shutil.rmtree(run_dir, ignore_errors=True)
+                self.note(f"removed {run_dir}, a dead run's folder")
+
+    def note(self, msg: str) -> None:
+        self.log.write(f"{time.strftime('%F %T')} {msg}\n")
+        self.log.flush()
+
+    def path(self, img: str) -> str:
+        return os.path.realpath(self.dir / img)
+
+    def ssh_cmd(self, port: int, *remote: str, connect_timeout: int | None = None) -> list[str]:
+        """ssh to the guest; CONNECT_TIMEOUT (default ssh_connect_timeout()) bounds the wait
+        for its sshd's banner, QEMU's user network having taken the TCP connection at once."""
+        ct = ssh_connect_timeout() if connect_timeout is None else connect_timeout
+        return ["ssh", "-q", "-i", str(self.dir / "id_ed25519"), "-p", str(port),
+                "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+                "-o", "BatchMode=yes", "-o", f"ConnectTimeout={ct}", "-o", "ServerAliveInterval=15",
+                f"{self.user}@127.0.0.1", *remote]
+
+
+def ssh_connect_timeout() -> int:
+    """VM_SSH_CONNECT_TIMEOUT (default 30 s, vm-lib.sh's vm_ssh's): ssh's wait for a guest
+    sshd's banner.  A FreeBSD-family sshd (UseDNS yes by default) looks up the client's name,
+    10.0.2.2, before it sends the banner, through QEMU's DNS to the host's nameserver: one
+    lost answer costs its resolver 5 s, two 15 s.  At 5 s (until 2026-11-18) a lost answer
+    was a failed ssh (873b2b9)."""
+    v = os.environ.get("VM_SSH_CONNECT_TIMEOUT") or "30"
+    try:
+        ct = int(v)
+    except ValueError:
+        ct = 0
+    if ct < 1:
+        raise Failed(f"VM_SSH_CONNECT_TIMEOUT={v}: whole seconds, at least 1")
+    return ct
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+ANSI = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
+# A passphrase prompt on the serial console: Ubuntu's ZFS keystore's,
+# cryptsetup-initramfs's (debian13-stack), FreeBSD's loader's (GELI: its
+# boot code's "GELI Passphrase for DEVICE", or loader.lua's "GELI
+# Passphrase:" when geom_eli_passphrase_prompt is set, the boot-pool layout's)
+# or OpenBSD's boot loader's "Passphrase:" at the start of a line (softraid
+# CRYPTO), as console-boot.py's.
+PROMPT = re.compile(rb"(?i)(enter passphrase[^\n]*|please unlock disk [^\n]*:\s*|geli passphrase for \S+\s*|geli passphrase:\s*|(?:^|\n)passphrase:\s*)$")
+# Typed with no console output at all for this long: one Enter more.
+NUDGE_S = 30
+# A kernel that stopped in its debugger and waits there for a key: ddb's
+# prompt (FreeBSD's and DragonFly's "db> ", NetBSD's "db{0}> ", OpenBSD's
+# "ddb> " and "ddb{0}> ") as the console's last output for DEBUGGER_S.  Such a
+# guest never answers again on its own (hardenedbsd15, GuestTest2
+# t2v-20261123T1729-550e: "panic: softdep_waitidle: work added after flush"
+# in the last unmount of the reboot after hbsd-update, then 900 s of waiting
+# for its SSH).
+DEBUGGER = re.compile(rb"(?:^|[\r\n])d?db(?:\{\d+\})?> $")
+DEBUGGER_S = 10
+# The panic's line, wherever on its line it starts: after getty's "login: "
+# (a panic with the system up), or NetBSD's "[  12.3456789] ".
+PANIC = re.compile(rb"(?<![\w.])panic: ([^\r\n]+)")
+KEPT = re.compile(r"vm-run: kept this run's writes to (\S+) in (\S+) \(")
+# Root's PATH over SSH lacks /sbin on some guests (NetBSD).
+SBIN = "PATH=/sbin:/usr/sbin:/bin:/usr/bin:$PATH; export PATH\n"
+# Haiku has only shutdown: -q, at once, without asking its applications.
+# sync first: a shutdown an update broke (artix-s6's, once its s6-rc
+# needed the skalibs the update replaced) then loses no data.
+# Then, on Linux with /boot on XFS, a freeze and thaw of /boot's file system:
+# sync only forces XFS's log, whose metadata reaches its place on the disk
+# when the log worker pushes it (every 30 s, fs.xfs.xfssyncd_centisecs) or
+# the file system is frozen, unmounted or remounted read-only; GRUB reads
+# /boot without replaying the log.  Alpine 3.24's shutdown never remounts /
+# read-only (its serial console ends at killprocs: mount-ro doesn't run), so
+# alpine324-lvm rebooted within those 30 s of its kernel upgrade booted the
+# old kernel, whose modules the upgrade had removed: no vfat, no AF_PACKET
+# for udhcpc, no SSH (GuestTest2 t2v-20261204T0725-2db8).  The tool:
+# util-linux's fsfreeze, else xfs_io (one process: no gap between freeze
+# and thaw; -r, /boot is a directory), else xfs_freeze.  in-guest.sh gives
+# Alpine xfsprogs-extra's; a guest with none reboots as before.
+REBOOT = SBIN + ("(sleep 1; sync; if [ $(uname) = Linux ] && [ \"$(stat -f -c %T /boot 2>/dev/null)\" = xfs ]; then"
+                 " if command -v fsfreeze >/dev/null; then fsfreeze -f /boot; fsfreeze -u /boot;"
+                 " elif command -v xfs_io >/dev/null; then xfs_io -x -r -c freeze -c thaw /boot;"
+                 " elif command -v xfs_freeze >/dev/null; then xfs_freeze -f /boot; xfs_freeze -u /boot; fi; fi;"
+                 " if [ $(uname) = Haiku ]; then shutdown -r -q; else reboot; fi)"
+                 " >/dev/null 2>&1 </dev/null &")
+# How long init has run, as ps prints it: [[DD-]HH:]MM:SS.  (Haiku's ps
+# has no -o: no answer, and the reboot is taken from SSH going down and up.)
+UPTIME = SBIN + "ps -o etime= -p 1"
+# A transactional guest (MicroOS): the snapshot booted, and the btrfs default.
+TU_BOOTED = SBIN + ("echo \"booted=$(findmnt -no FSROOT / | sed 's|^/||')\";"
+                    " echo \"default=$(btrfs subvolume get-default / | sed 's/.* path //')\"")
+# A systemd-sysupdate guest (KDE Linux, GNOME OS): the version booted, and the files on the ESP
+# of @V@'s UKI (a name with a counter, ID+LEFT-DONE.efi, isn't blessed yet).
+SU_STATE = SBIN + ("""echo "booted=$(sed -n 's/^IMAGE_VERSION=//p' /etc/os-release | tr -d '"')"
+/usr/lib/systemd/systemd-sysupdate --offline --json=short list @V@ 2>/dev/null </dev/null |
+    grep -o '"path":"[^"]*/EFI/Linux/[^"/]*\\.efi"' | sed 's|.*/|uki=|; s|"$||'
+""")
+POWEROFF = SBIN + """case $(uname) in
+    # Guix System has no poweroff: Shepherd's halt powers off.
+    Linux|SunOS|Redox) if command -v poweroff >/dev/null; then poweroff; else halt; fi ;;
+    Haiku) shutdown -q ;;
+    # DragonFly's init ignores shutdown -p's request here; halt -p works.
+    DragonFly) halt -p ;;
+    # OpenBSD relinks its kernel (KARL) in the background at every boot,
+    # replacing /bsd at the end: not halted midway, which leaves the next
+    # relink failing too.  At most 4 min, then halted anyway.
+    OpenBSD) boot=$(sysctl -n kern.boottime) i=0
+             while [ $i -lt 240 ] && { pgrep -qf reorder_kernel || [ $(stat -f %m /bsd) -lt $boot ]; }; do
+                 sleep 1; i=$((i + 1))
+             done
+             halt -p ;;
+    *) if command -v apk >/dev/null; then /sbin/poweroff; else shutdown -p now; fi ;;
+esac"""
+
+# GuestTest2's log sweep reads a systemd guest's journal in place of its serial
+# console, whose boot status lines and kernel chatter differ run to run.
+# JOURNAL_SINCE, at the first boot's SSH: when systemd is PID 1 and journalctl
+# is there, that boot's start in seconds since the epoch on the guest's clock
+# (/proc/stat's btime), else nothing.  Every entry of this run's boots is at or
+# after it, and every entry the image brought (its builder's boots, an earlier
+# update's) is long before it.  (A clock QEMU set from the host's: no step.)
+JOURNAL_SINCE = SBIN + r"""if [ "$(cat /proc/1/comm 2>/dev/null)" = systemd ] && command -v journalctl >/dev/null 2>&1; then
+    while read -r k v _; do if [ "$k" = btime ]; then echo "$v"; fi; done </proc/stat
+fi"""
+# At most this many lines of it, the newest (the sweep reads 20000).
+JOURNAL_LINES = 50000
+JOURNAL_TIMEOUT = 120
+JOURNAL_RC = re.compile(r"^journalctl-rc=(\d+)$", re.M)
+
+
+def journal_script(since: int) -> str:
+    """The journal's warnings and worse (-p warning: kernel and services, as the console showed
+    them) of every boot from SINCE on.  short-iso, UTC: "TIME IDENT[PID]: MESSAGE" once
+    normalized (no locale's month names, no hostname, the PID a number), one line an entry and a
+    multi-line message's other lines indented; --quiet leaves out "-- Boot ID --" and "-- No
+    entries --".  journalctl's exit status on stderr, as journalctl-rc=N: tail's is the pipe's."""
+    return SBIN + ("{ TZ=UTC journalctl --no-pager --quiet --no-hostname --output=short-iso --priority=warning"
+                   f" --since=@{int(since)}; echo \"journalctl-rc=$?\" >&2; }} | tail -n {JOURNAL_LINES}")
+
+
+def merge_journal(pre: str | None, final: str) -> str:
+    """The run's journal: FINAL, read at the end, and PRE, read the same way just before the
+    update's reboot.  FINAL alone when it still has PRE's first line (a persistent journal,
+    /var/log/journal); else PRE, then FINAL (a volatile one, /run/log/journal, which the reboot
+    emptied: Ubuntu Core's).  Lines in both twice do no harm: the sweep reads a set."""
+    first = next((l for l in (pre or "").splitlines() if l.strip()), None)
+    if first is None or first in final.splitlines():
+        return final
+    return pre.rstrip("\n") + "\n" + final
+
+
+memory_lock = threading.Lock()
+promised = 0                                   # MiB of guest RAM our running VMs may yet take
+
+
+def wait_for_memory(g: Guest, mb: int) -> None:
+    """Wait until this host has MB of memory to spare, and 2 GiB besides,
+    and promise it to the VM about to start: starting one short of it would
+    have the kernel kill some other VM.  QEMU takes a guest's RAM only as the
+    guest uses it, so what our running VMs were promised counts as taken.
+    While they run, their memory will come back; with none running and none
+    coming back for an hour, the host is too busy."""
+    global promised
+    deadline = time.monotonic() + 3600
+    while True:
+        meminfo = Path("/proc/meminfo").read_text()
+        available = int(re.search(r"^MemAvailable:\s+(\d+) kB", meminfo, re.M)[1]) // 1024
+        with memory_lock:
+            if available - promised >= mb + 2048:
+                promised += mb
+                return
+            ours = promised
+        if ours:
+            deadline = time.monotonic() + 3600
+        elif time.monotonic() > deadline:
+            raise Failed(f"this host never had {mb + 2048} MiB of memory free (it has {available})")
+        g.note(f"waiting for memory: {available} MiB available, {ours} of it promised to our VMs,"
+               f" {mb + 2048} needed")
+        if stopping.wait(30):
+            raise Failed("stopped")
+
+
+# The tmpfs (not /dev/shm, which the VMs' RAM shares) that VM_UPDATE_RAM=GIB
+# puts the overlays in.  Only under a cmp-run.sh reservation of that size,
+# held by an ancestor of this process: the ledger is what keeps the RAM disk
+# from filling under someone else's run (two Fedora updates' overlays filled
+# it under a compare.py run, 2026-11-04), so without a row in it, this fails;
+# it never falls back to disk.
+RAM_BASE = Path("/mnt/bko-ram")
+
+
+def same_path(a: str | os.PathLike, b: str | os.PathLike) -> bool:
+    """Whether A and B are one directory by any path: /bkoscratch/work and
+    ~/backotter-work are one through two mounts, which realpath can't see."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.realpath(a) == os.path.realpath(b)
+
+
+def world_tag() -> str:
+    """The RAM folder's mark for a tree other than the real one: a test's
+    world mustn't meet the real guest of the same name there."""
+    if same_path(VMS, os.path.expanduser("~/backotter-work/vms")):
+        return ""
+    return hashlib.sha256(os.path.realpath(VMS).encode()).hexdigest()[:8] + "."
+
+
+def ram_dir_of(guest: str) -> Path:
+    return RAM_BASE / f"vm-update.{world_tag()}{guest}"
+
+
+def ram_gib() -> float | None:
+    """VM_UPDATE_RAM's reservation in GiB; None when the overlays stay on disk."""
+    v = os.environ.get("VM_UPDATE_RAM")
+    if not v:
+        return None
+    try:
+        gib = float(v)
+    except ValueError:
+        gib = 0.0
+    if gib <= 0:
+        raise Failed(f"VM_UPDATE_RAM={v}: GiB, the reservation this job holds")
+    return gib
+
+
+def ancestors() -> list[int]:
+    """This process and those above it, nearest first."""
+    pids, p = [], os.getpid()
+    for _ in range(64):
+        if p <= 1:
+            break
+        pids.append(p)
+        r = run(["ps", "-o", "ppid=", "-p", str(p)])
+        try:
+            p = int(r.stdout.strip())
+        except ValueError:
+            break
+    return pids
+
+
+def pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass                                   # cmp-run.sh's reserving PID can be sudo's
+    return True
+
+
+def reserve_rows() -> dict[int, float]:
+    """cmp-run.sh's ledger: {PID: DISK GiB}.  Read, never locked."""
+    rows = {}
+    try:
+        text = (RAM_BASE / ".reserve").read_text()
+    except OSError:
+        return rows
+    for line in text.splitlines():
+        f = line.split()
+        try:
+            rows[int(f[0])] = float(f[1])
+        except (IndexError, ValueError):
+            continue
+    return rows
+
+
+def reserve_row() -> tuple[int, float] | None:
+    """The reservation this process holds, (PID, DISK GiB): the nearest
+    ancestor's live row.  (A row outlives its holder until cmp-run.sh prunes it.)"""
+    rows = reserve_rows()
+    for p in ancestors():
+        if p in rows and pid_alive(p):
+            return p, rows[p]
+    return None
+
+
+def require_reservation(gib: float) -> int:
+    """The PID of the row that GIB of the RAM disk runs under, or Failed."""
+    if not os.path.ismount(RAM_BASE):
+        raise Failed(f"VM_UPDATE_RAM is set but {RAM_BASE} isn't mounted")
+    row = reserve_row()
+    if row is None:
+        raise Failed("RAM requires an ancestor's reservation: run under cmp-run.sh --reserve DISK MEM")
+    if gib > row[1]:
+        raise Failed(f"VM_UPDATE_RAM={gib:g} is more than the {row[1]:g} GiB reserved (pid {row[0]})")
+    return row[0]
+
+
+def run_id() -> str | None:
+    """The Test2 run this job is of, if any (its wear tag is guest:RUN:GUEST)."""
+    tag = (os.environ.get("WEAR_TAG") or "").split(":")
+    return os.environ.get("T2_RUN") or os.environ.get("VM_UPDATE_ROUND") or (tag[1] if tag[0] == "guest" and len(tag) > 1 else None)
+
+
+def overlay_dir(g: "Guest") -> Path:
+    """Where g's run folder goes: beside the image, or in the RAM disk."""
+    if ram_gib() is None:
+        return g.dir
+    d = ram_dir_of(g.name)
+    d.mkdir(exist_ok=True)
+    return d
+
+
+def tree_kib(path: str | os.PathLike) -> int:
+    """What the files under PATH hold, in KiB (st_blocks: a tmpfs file's real size)."""
+    blocks = 0
+    for root, _, files in os.walk(path):
+        for name in files:
+            try:
+                blocks += os.lstat(os.path.join(root, name)).st_blocks
+            except OSError:
+                pass
+    return blocks // 2
+
+
+def free_kib() -> int | None:
+    v = os.environ.get("VM_UPDATE_FREE_KIB")
+    if v:
+        return int(v)
+    try:
+        st = os.statvfs(RAM_BASE)
+    except OSError:
+        return None
+    return st.f_bavail * st.f_frsize // 1024
+
+
+def overrun_why(kib: int, reserved_gib: float, free: int | None, misses: int, limit_kib: int | None = None) -> str | None:
+    """Why a run using KIB of its RESERVED_GIB is to be stopped, or None: ht1-lib.sh's sampler's
+    three rules.  Past the reservation by a margin; past it at all with
+    under 1 GiB left on the RAM disk; or the reservation gone (MISSES: read
+    gone so many times in a row, for cmp-run.sh rewrites the ledger in place)."""
+    reserved_kib = int(reserved_gib * 1048576)
+    limit = limit_kib if limit_kib is not None else int((reserved_gib + max(1, reserved_gib * 0.1)) * 1048576)
+    if kib > limit:
+        return f"over its reservation: {kib / 1048576:.2f} GiB, past the limit of {limit / 1048576:.2f} GiB ({reserved_gib:g} reserved)"
+    if free is not None and free < 1048576 and kib > reserved_kib:
+        return f"the RAM disk has under 1 GiB free ({free / 1048576:.2f} GiB), the run over its reservation at {kib / 1048576:.2f} of {reserved_gib:g} GiB"
+    if misses >= 2:
+        return "its reservation ended (no live row in the ledger)"
+    return None
+
+
+# Which bko-holt a guest's `uname -s` runs: the folders of VM_UPDATE_HOLT_BIN
+# ("": Linux's, at its top).  HardenedBSD and GhostBSD say FreeBSD, AlpineBSD says NetBSD.
+DUMP_PLATS = {"Linux": "", "FreeBSD": "freebsd", "NetBSD": "netbsd", "OpenBSD": "openbsd",
+              "DragonFly": "dragonfly", "SunOS": "illumos", "Haiku": "haiku"}
+
+
+def dump_plat(system: str, guest: str) -> str | None:
+    """The folder of VM_UPDATE_HOLT_BIN whose bko-holt guest GUEST, of `uname -s` SYSTEM, runs;
+    None for none.  An arm64 guest's (hosts.guest_arch, by its name: docs/design/arm64.md) is
+    PLAT-arm64, as the bin sets lay ARM64's out beside the unchanged amd64 folders (linux-arm64/)."""
+    plat = DUMP_PLATS.get(system)
+    if plat is None or HOSTS_TABLE.guest_arch(guest) == HOSTS_TABLE.DEFAULT_ARCH:
+        return plat
+    return f"{plat or 'linux'}-{HOSTS_TABLE.guest_arch(guest)}"
+
+
+class VM:
+    """The guest under vm-run --ram --keep, its serial console on a pipe and
+    its overlays in a folder of its own, where overlay_dir() says.  (Not in /dev/shm: a big update's overlay
+    holds gigabytes, which there would starve this host's other VMs.)
+    A thread keeps the peak of what the folder holds, and with VM_UPDATE_RAM
+    stops a VM that outgrows its reservation."""
+
+    # The console's last output (4 KiB of it, ANSI sequences taken out) and when it came.
+    console: tuple[bytes, float | None] = (b"", None)
+    # VM.stalled's clocks: QEMU's start, and when the overlays last took a write (note_disk).
+    booted_at: float | None = None
+    disk_at: float | None = None
+    disk_mtime: int | None = None
+
+    def __init__(self, g: Guest, memory: int | None, cpus: int | None = None, guest_vars: bool = False):
+        if guest_vars:
+            # vm-update --guest-vars: the guest's install-time store, found
+            # by vm-run in its working directory, g.dir.
+            if "--uefi" not in g.options:
+                raise Failed("--guest-vars: its vm-run-options have no --uefi")
+            if not (g.dir / "uefi-vars.fd").is_file():
+                raise Failed(f"--guest-vars: no {g.dir}/uefi-vars.fd")
+        if memory:
+            mb = memory
+        elif "--memory" in g.options:
+            mb = int(g.options[g.options.index("--memory") + 1])
+        else:
+            mb = int(os.environ.get("MEMORY", 2048))      # vm-run's default
+        self.reserved = ram_gib()
+        self.reserve_pid = require_reservation(self.reserved) if self.reserved is not None else None
+        where_to = overlay_dir(g)
+        wait_for_memory(g, mb)
+        self.mb = mb
+        self.g, self.port = g, free_port()
+        self.peak_kib = 0
+        self.overrun: str | None = None
+        self.watch_end = threading.Event()
+        try:
+            self.ram_dir = tempfile.mkdtemp(prefix=".vm-update-run.", dir=where_to)
+        except BaseException:
+            self.release_memory()
+            raise
+        # --pdeathsig: should vm-update die at once (SIGKILL), vm-run gets its
+        # TERM, whose trap stops QEMU.  setpriv execs, so the PID is vm-run's.
+        cmd = ["setpriv", "--pdeathsig", "TERM", str(TESTVM / "vm-run"), "--ram", "--keep", "--discard", *g.options]
+        if memory:
+            cmd += ["--memory", str(memory)]
+        if cpus:
+            cmd += ["--cpus", str(cpus)]
+        if guest_vars and "--guest-vars" not in g.options and "--uefi-vars" not in g.options:
+            cmd += ["--guest-vars", "uefi-vars.fd"]
+        cmd.append(g.images[0])
+        self.monitor = self.typer = None
+        if (g.dir / "luks-passphrase").exists():
+            # Typed on the keyboard through a second monitor (Omarchy: Plymouth).
+            self.monitor = f"{self.ram_dir}/monitor"
+            cmd += ["--", "-monitor", f"unix:{self.monitor},server,nowait"]
+        # Typed on the serial console at its prompt: zfs-passphrase (Ubuntu's
+        # ZFS keystore), console-passphrase (a LUKS root's initramfs).
+        pw_file = next((f for f in (g.dir / "zfs-passphrase", g.dir / "console-passphrase") if f.exists()), None)
+        self.passphrase = pw_file.read_text().strip().encode() if pw_file else None
+        g.note(f"boot: SSH_PORT={self.port} RAM_DIR={self.ram_dir} {shlex.join(cmd)}")
+        self.stderr: list[str] = []
+        self.proc = self.stderr_thread = None
+        # journal_start's: the first boot's start, on a systemd guest; the journal read before the reboot
+        self.journal_since: int | None = None
+        self.journal_pre: str | None = None
+        self.journal_saved = False
+        try:
+            g.journal_path.unlink(missing_ok=True)     # an earlier run's: never this one's
+            self.serial = open(g.serial_path, "wb")
+            self.proc = subprocess.Popen(cmd, cwd=g.dir,
+                                         env=dict(os.environ, SSH_PORT=str(self.port), RAM_DIR=self.ram_dir),
+                                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                         start_new_session=True)
+            self.booted_at = time.monotonic()
+            running.add(self)
+            (Path(self.ram_dir) / "owner.json").write_text(json.dumps({
+                "run": run_id(),
+                "vm_update_pid": os.getpid(), "vm_run_pid": self.proc.pid}) + "\n")
+            threading.Thread(target=self._watch, daemon=True).start()
+            threading.Thread(target=self._console, daemon=True).start()
+            self.stderr_thread = threading.Thread(target=self._stderr, daemon=True)
+            self.stderr_thread.start()
+            self.type_passphrase()
+        except BaseException:
+            self.discard()
+            raise
+
+    def _watch(self) -> None:
+        misses = 0
+        limit = os.environ.get("VM_UPDATE_LIMIT_KIB")
+        while not self.watch_end.wait(WATCH_INTERVAL):
+            self.note_disk()
+            kib = tree_kib(self.ram_dir)
+            self.peak_kib = max(self.peak_kib, kib)
+            if self.reserved is None:
+                continue
+            alive = self.reserve_pid in reserve_rows() and pid_alive(self.reserve_pid)
+            misses = 0 if alive else misses + 1
+            why = overrun_why(kib, self.reserved, free_kib(), misses, int(limit) if limit else None)
+            if why:
+                self.overrun = why
+                self.g.note(f"overrun: {why}")
+                say(self.g.name, f"stopping the VM: {why}")
+                self.signal()
+                return
+
+    def note_disk(self) -> None:
+        """When the run's overlays last took a write, as their newest mtime shows it: disk_at
+        moves to now when that mtime changed since the last look."""
+        try:
+            newest = max((e.stat().st_mtime_ns for e in os.scandir(self.ram_dir) if e.is_file()), default=None)
+        except OSError:
+            return
+        if newest is not None and newest != self.disk_mtime:
+            self.disk_mtime, self.disk_at = newest, time.monotonic()
+
+    def stalled(self, limit: float) -> str | None:
+        """Why the boot has stalled, if it has: no console output and no write to the overlays
+        (note_disk) for LIMIT s or more, each counted from QEMU's start when there was none."""
+        start = self.booted_at
+        if start is None:
+            return None
+        tail, said = self.console
+        quiet = time.monotonic() - max(said if said is not None else start, self.disk_at if self.disk_at is not None else start)
+        if quiet < limit:
+            return None
+        why = f"the guest stalled while booting: no console output and no disk write for {int(quiet)} s"
+        lines = [l.strip(b"\r") for l in tail.split(b"\n") if l.strip()]
+        return why + (f" (the console's last line: {lines[-1].decode(errors='replace')!r})" if lines else "")
+
+    def _send(self, data: bytes, gap: float) -> bool:
+        """Type DATA on the serial console one key at a time, GAP s apart:
+        OpenBSD's /boot and FreeBSD's BIOS loader read the BIOS keyboard
+        buffer, which holds only 15 keys (all at once, keys were lost)."""
+        try:
+            with self.type_lock:
+                for b in data:
+                    self.proc.stdin.write(bytes([b]))
+                    self.proc.stdin.flush()
+                    if gap:
+                        time.sleep(gap)
+        except (OSError, ValueError):
+            return False
+        return True
+
+    def _nudge(self) -> None:
+        """Keys typed into a BIOS loader can still be lost (a host too busy
+        to run the guest hands it a burst): when the passphrase got no output
+        at all for NUDGE_S, one Enter more, so that a loader still at the
+        prompt takes what it has, finds it wrong and asks again (at most 3)."""
+        while not self.watch_end.wait(1) and self.proc.poll() is None:
+            at = self.typed["at"]
+            if at is not None and time.monotonic() - at > NUDGE_S and self.typed["nudges"] < 3:
+                self.typed.update(at=None, last=0.0, nudges=self.typed["nudges"] + 1)
+                self.g.note("console: no output since the passphrase, one Enter more")
+                if not self._send(b"\r", 0):
+                    return
+
+    def _console(self) -> None:
+        buf = b""
+        # at: when the passphrase was last typed with no output since; last:
+        # when it was last typed at all (a prompt within 5 s of that is the
+        # same one, still on its way out), forgotten by a nudge.
+        self.typed = {"at": None, "last": 0.0, "nudges": 0}
+        self.type_lock = threading.Lock()
+        if self.passphrase:
+            threading.Thread(target=self._nudge, daemon=True).start()
+        while chunk := self.proc.stdout.read1(4096):
+            self.typed["at"] = None
+            try:
+                self.serial.write(chunk)
+                self.serial.flush()
+            except ValueError:                 # closed: the run is over
+                pass
+            buf = (buf + ANSI.sub(b"", chunk))[-4096:]
+            self.console = (buf, time.monotonic())
+            if self.passphrase and PROMPT.search(buf) and time.monotonic() - self.typed["last"] > 5:
+                time.sleep(1)
+                if not self._send(self.passphrase + b"\r", 0.05):
+                    return
+                buf = b""
+                self.typed["at"] = self.typed["last"] = time.monotonic()
+
+    def _stderr(self) -> None:
+        for line in self.proc.stderr:
+            self.stderr.append(line.decode(errors="replace"))
+
+    def type_passphrase(self) -> None:
+        """Type the LUKS passphrase on the keyboard, if the guest has one, every
+        30 s from 25 s on until SSH answers: nothing tells when its prompt is
+        up, and typed at a login prompt instead it does no harm."""
+        if self.monitor:
+            self.stop_typing()
+            delays = [str(d) for d in range(25, SSH_UP_TIMEOUT, 30)]
+            self.typer = subprocess.Popen(["python3", str(TESTVM / "omarchy/type-luks-passphrase.py"),
+                                           self.monitor, str(self.g.dir / "luks-passphrase"), *delays],
+                                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def stop_typing(self) -> None:
+        if self.typer and self.typer.poll() is None:
+            self.typer.terminate()
+            self.typer.wait()
+
+    def ssh(self, script: str, timeout: float, log: bool = True,
+            connect_timeout: int | None = None) -> subprocess.CompletedProcess:
+        """Run sh SCRIPT in the guest as root.  TIMEOUT bounds SCRIPT; the wait for the
+        sshd's banner (CONNECT_TIMEOUT, default ssh_connect_timeout()) comes on top."""
+        ct = ssh_connect_timeout() if connect_timeout is None else connect_timeout
+        try:
+            r = run(self.g.ssh_cmd(self.port, "sh", "-s", connect_timeout=ct), input=script, timeout=timeout + ct)
+        except subprocess.TimeoutExpired:
+            r = subprocess.CompletedProcess([], 124, "", f"timed out after {timeout + ct:.0f} s")
+        if log:
+            self.g.log.write(r.stdout + r.stderr)
+            self.g.note(f"exit status {r.returncode}")
+        return r
+
+    def ssh_checked(self, script: str, timeout: float, log: bool = False) -> subprocess.CompletedProcess:
+        """VM.ssh for what a verdict hangs on (hooks, the listing, the dump,
+        uname): once more on ssh's own failure, 255, after 10 s
+        (ghostbsd26-zfs's connection once failed just after boot where a
+        moment before and six runs since went fine), and then a failed run,
+        never a wrong answer."""
+        r = self.ssh(script, timeout, log)
+        if r.returncode == 255:
+            self.g.note("ssh failed (exit status 255); again in 10 s")
+            if stopping.wait(10):
+                raise Failed("stopped")
+            r = self.ssh(script, timeout, log)
+            if r.returncode == 255:
+                raise Failed(f"ssh to the guest failed twice (exit status 255); see {self.g.serial_path}")
+        return r
+
+    def ssh_bytes(self, remote: list[str], data: bytes | None, timeout: float) -> subprocess.CompletedProcess:
+        """Run REMOTE in the guest, bytes in and out, retried as ssh_checked.  TIMEOUT
+        bounds REMOTE, the wait for the banner coming on top (VM.ssh)."""
+        ct = ssh_connect_timeout()
+
+        def once():
+            try:
+                return subprocess.run(self.g.ssh_cmd(self.port, *remote, connect_timeout=ct), input=data or b"",
+                                      capture_output=True, timeout=timeout + ct)
+            except subprocess.TimeoutExpired:
+                return subprocess.CompletedProcess([], 124, b"", b"timed out")
+        r = once()
+        if r.returncode == 255:
+            self.g.note("ssh failed (exit status 255); again in 10 s")
+            if stopping.wait(10):
+                raise Failed("stopped")
+            r = once()
+            if r.returncode == 255:
+                raise Failed(f"ssh to the guest failed twice (exit status 255); see {self.g.serial_path}")
+        return r
+
+    def put(self, local: str | os.PathLike, remote: str) -> int:
+        """Copy LOCAL to the guest's REMOTE, executable, over cat (some
+        guests' scp support is thin); ssh's exit status."""
+        q = shlex.quote(remote)
+        return self.ssh_bytes([f"cat >{q} && chmod 755 {q}"], Path(local).read_bytes(), 600).returncode
+
+    def listing(self) -> str:
+        """update/pkgset.sh's output.  What it couldn't list it says; a
+        script that fails outright is unknown too.  Its error output goes to
+        the log, and so does the line that makes a listing unknown: the
+        caller keeps only what it printed."""
+        r = self.ssh_checked((TESTVM / "update/pkgset.sh").read_text(), PKGSET_TIMEOUT)
+        if r.stderr.strip():
+            self.g.log.write(f"pkgset.sh's error output:\n{r.stderr.rstrip()}\n")
+        if r.returncode != 0 or not r.stdout.strip():
+            out = f"unknown pkgset.sh: exit status {r.returncode}\n"
+        else:
+            out = r.stdout
+        bad = [l.strip() for l in out.splitlines() if l.strip() and l.split()[0] not in LISTING_TYPES]
+        if bad:
+            self.g.note(f"package listing: {bad[0][:200]}")
+        return out
+
+    def dump(self, uname: str) -> tuple[bytes | None, str]:
+        """bko-holt dump of the running guest: (its bytes, ""), or (None, why).
+        Only an ssh failure fails the run: without a dump there is simply no
+        fingerprint, and the generation stands in."""
+        system = uname.split()[0] if uname else ""
+        plat = dump_plat(system, self.g.name)
+        if plat is None:
+            return None, f"no bko-holt for {system or 'this system'}"
+        binary = Path(os.environ.get("VM_UPDATE_HOLT_BIN") or DEFAULT_HOLT_BIN) / plat / "bko-holt"
+        if not binary.is_file():
+            return None, f"no {binary}"
+        dest = ("/root" if system == "Linux" else "/tmp") + "/bko-holt"
+        if (rc := self.put(binary, dest)) != 0:
+            return None, f"copying bko-holt in failed (exit status {rc})"
+        r = self.ssh_bytes([dest, "dump"], None, DUMP_TIMEOUT)
+        self.ssh_bytes(["rm", "-f", dest], None, 60)
+        if r.returncode != 0:
+            # The error itself, not only the last line: bko-holt ends a
+            # failure with its report-bug hint, which says nothing of why.
+            lines = [l for l in r.stderr.decode(errors="replace").strip().splitlines()
+                     if l.strip() and "report-bug" not in l and "needs into one redacted file" not in l]
+            return None, f"bko-holt dump: exit status {r.returncode} {' | '.join(lines[-4:])}"
+        return r.stdout, ""
+
+    def stderr_tail(self, n: int = 6) -> str:
+        """vm-run's (and QEMU's) last lines of error output, for a message."""
+        if self.stderr_thread:
+            self.stderr_thread.join(timeout=5)
+        lines = [l for l in "".join(self.stderr).strip().splitlines() if not KEPT.search(l)][-n:]
+        return ("; vm-run said:\n  " + "\n  ".join(lines)) if lines else ""
+
+    def uptime(self) -> int | None:
+        """Seconds since the guest's init started, or None if ps can't tell."""
+        r = self.ssh(UPTIME, timeout=30, log=False)
+        m = re.fullmatch(r"(?:(?:(\d+)-)?(\d+):)?(\d+):(\d+)", r.stdout.strip())
+        if r.returncode != 0 or not m:
+            return None
+        d, h, mi, sec = (int(x or 0) for x in m.groups())
+        return ((d * 24 + h) * 60 + mi) * 60 + sec
+
+    def debugger(self) -> str | None:
+        """debugger_why of the console as it has stood for DEBUGGER_S or more
+        (a prompt with nothing after it for that long is waited at, not passed
+        by); the panic's line from serial.log's last 64 KiB when the console's
+        last 4 KiB no longer hold it."""
+        tail, at = self.console
+        if at is None or time.monotonic() - at < DEBUGGER_S or not DEBUGGER.search(tail):
+            return None
+        log = b""
+        if not PANIC.search(tail):
+            try:
+                with open(self.g.serial_path, "rb") as f:
+                    f.seek(max(0, os.fstat(f.fileno()).st_size - 65536))
+                    log = ANSI.sub(b"", f.read())
+            except OSError:
+                pass
+        return debugger_why(tail, log)
+
+    def wait_ssh(self, rebooting: bool = False, stall_s: float | None = None) -> None:
+        """Wait until the guest answers on SSH, twice in a row (an sshd that
+        starts before the network is done can lose its connections);
+        REBOOTING, until it has stopped answering first.  (Not by a boot id:
+        the BSDs' kern.boottime moves when ntpd steps the clock.)  A guest
+        whose kernel waits in its debugger (VM.debugger) fails at once, with
+        its panic in the message: it would only be waited out.  STALL_S (the
+        first boot's): a boot quiet that long (VM.stalled) raises Stalled."""
+        began = time.monotonic()
+        deadline = began + SSH_UP_TIMEOUT
+        down, answers = not rebooting, 0
+        while time.monotonic() < deadline:
+            if stopping.is_set():
+                raise Failed("stopped")
+            if self.proc.poll() is not None:
+                raise Failed(f"the VM stopped while booting (vm-run exit status {self.proc.returncode});"
+                             f" see {self.g.serial_path}{self.stderr_tail()}")
+            # Within a timeout: QEMU's user network accepts the connection
+            # before the guest is up, so ConnectTimeout alone never fires.
+            # Short tries for the first minute (a try made before the
+            # guest's network is up waits out its whole ConnectTimeout), the
+            # full one after: a FreeBSD-family guest whose sshd can't reach
+            # DNS just then answers only once its lookup gives up (as
+            # vm-lib.sh's vm_boot).
+            short = time.monotonic() - began < SSH_SHORT_TRIES_S
+            ct = min(SSH_SHORT_CONNECT, ssh_connect_timeout()) if short else ssh_connect_timeout()
+            r = self.ssh("echo up", timeout=15, log=False, connect_timeout=ct)
+            if r.returncode == 0 and r.stdout.strip() == "up":
+                if down:
+                    answers += 1
+                    if answers == 2:
+                        self.stop_typing()
+                        return
+            else:
+                down, answers = True, 0
+                if why := self.debugger():
+                    self.g.note(f"console: {why}")
+                    raise Failed(f"{why}; see {self.g.serial_path}")
+                if stall_s and (why := self.stalled(stall_s)):
+                    self.g.note(f"boot: {why}")
+                    raise Stalled(why, self.g.serial_path)
+            time.sleep(2 if not down else 5)
+        raise Failed(f"no SSH as {self.g.user} within {SSH_UP_TIMEOUT} s; see {self.g.serial_path}")
+
+    def journal_start(self) -> None:
+        """At the first boot's SSH: on a guest whose PID 1 is systemd, where its journal for this
+        run begins (JOURNAL_SINCE).  Asked as the hooks are (ssh_checked): an ssh that fails
+        twice fails the run, rather than a run swept from the serial console by mistake."""
+        r = self.ssh_checked(JOURNAL_SINCE, 30)
+        said = r.stdout.strip()
+        if r.returncode == 0 and said.isdigit():
+            self.journal_since = int(said)
+            self.g.note(f"journal: systemd is PID 1; this run's journal is from @{said} on")
+        elif said or r.returncode != 0:
+            self.g.note(f"journal: no start (exit status {r.returncode}, {said[:100]!r}): the serial console only")
+
+    def read_journal(self) -> str | None:
+        """journal_script's output, or None (no ssh, or journalctl failed: noted)."""
+        r = self.ssh(journal_script(self.journal_since), timeout=JOURNAL_TIMEOUT, log=False)
+        rc = [int(x) for x in JOURNAL_RC.findall(r.stderr)]
+        if r.returncode == 0 and rc == [0]:
+            return r.stdout
+        err = [l for l in r.stderr.strip().splitlines() if not JOURNAL_RC.match(l)][-2:]
+        self.g.note(f"journal: not read (ssh exit status {r.returncode}, journalctl's {rc[0] if rc else '?'})"
+                    + (f": {' | '.join(err)[:200]}" if err else ""))
+        return None
+
+    def journal_before_reboot(self) -> None:
+        """Before the update's reboot: the journal so far, for a volatile one the reboot empties."""
+        if self.journal_since is not None:
+            # Each reboot's (a reboot first, then the update's): a volatile
+            # journal loses what came before each one.
+            text = self.read_journal()
+            if text is not None:
+                self.journal_pre = merge_journal(self.journal_pre, text) if self.journal_pre else text
+
+    def save_journal(self) -> None:
+        """Write the run's journal (merge_journal) to the guest's journal_path: just before the
+        power-off, or on a failure with the guest still up.  Once; best effort, never a failure:
+        without it the sweep reads the serial console, as for a guest without systemd."""
+        if self.journal_since is None or self.journal_saved or (self.proc is not None and self.proc.poll() is not None):
+            return
+        self.journal_saved = True
+        try:
+            final = self.read_journal()
+            if final is None:
+                return
+            text = merge_journal(self.journal_pre, final)
+            self.g.journal_path.write_text(text, encoding="utf-8")
+            self.g.note(f"journal: {len(text.splitlines())} lines in {self.g.journal_path.name}")
+        except Exception as e:  # noqa: BLE001 - the journal is for the log sweep only
+            self.g.note(f"journal: not written: {type(e).__name__}: {e}")
+
+    def poweroff(self) -> dict[str, str]:
+        """Power the guest off; {image path: overlay holding its writes}."""
+        self.save_journal()
+        deadline = time.monotonic() + POWEROFF_TIMEOUT
+        while True:
+            # Again if SSH lost the command (255) and the guest is still up.
+            r = self.ssh(POWEROFF, timeout=60)
+            try:
+                self.proc.wait(timeout=30 if r.returncode == 255 else max(1, deadline - time.monotonic()))
+                break
+            except subprocess.TimeoutExpired:
+                if why := self.debugger():   # (the same last unmount as a reboot's)
+                    raise Failed(f"{why}; see {self.g.serial_path}")
+                if time.monotonic() >= deadline:
+                    raise Failed(f"the guest didn't power off within {POWEROFF_TIMEOUT} s")
+        running.discard(self)              # off: from here on, stopping waits for the merge
+        self.release_memory()
+        self.watch_end.set()
+        self.peak_kib = max(self.peak_kib, tree_kib(self.ram_dir))
+        if stopping.is_set():
+            raise Failed("stopped")
+        overlays = self.overlays()
+        # Only the guest's own power-off counts: a QEMU that crashed, or was
+        # killed, left its file systems in the middle of shutting down.
+        if self.proc.returncode != 0 or any("terminating on signal" in l for l in self.stderr):
+            raise Failed(f"QEMU didn't end by the guest powering off (vm-run exit status"
+                         f" {self.proc.returncode}){self.stderr_tail()}")
+        return overlays
+
+    def overlays(self) -> dict[str, str]:
+        """{image path: overlay} as vm-run reported them when it exited."""
+        if self.stderr_thread:
+            self.stderr_thread.join(timeout=30)    # vm-run's last lines
+        return {os.path.realpath(m[1]): m[2] for line in self.stderr if (m := KEPT.search(line))}
+
+    def signal(self) -> None:
+        if self.proc is None:
+            return
+        try:
+            os.killpg(self.proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+    def kill(self) -> None:
+        self.stop_typing()
+        if self.proc is not None and self.proc.poll() is None:
+            self.signal()
+            try:
+                self.proc.wait(timeout=60)
+            except subprocess.TimeoutExpired:
+                try:
+                    os.killpg(self.proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                self.proc.wait()
+
+    def release_memory(self) -> None:
+        global promised
+        with memory_lock:
+            promised -= self.mb
+            self.mb = 0
+
+    def discard(self, keep: bool = False) -> None:
+        """Stop the VM if it still runs, and delete its overlays (KEEP: leave them)."""
+        running.discard(self)
+        self.watch_end.set()
+        self.kill()
+        self.release_memory()
+        if not keep:
+            shutil.rmtree(self.ram_dir, ignore_errors=True)
+        try:
+            self.serial.close()
+        except (OSError, AttributeError):
+            pass
+
+
+# --- Step 1: the hosts agree -------------------------------------------------------
+
+# The merge marks of the images $2... in folder $1 that exist, by name.  (Beside
+# the file the image name resolves to, as COMMIT_SCRIPT puts them.)
+MARKS_SCRIPT = r"""
+d=$1; shift
+for f; do
+    i=$(realpath -- "$d/$f")
+    for m in "$(dirname "$i")/.vm-update.$(basename "$i").merging"{,.committed}; do
+        if [[ -e $m ]]; then basename -- "$m"; fi
+    done
+done
+"""
+MARKS_RM_SCRIPT = r"""
+i=$(realpath -- "$1")
+m=$(dirname "$i")/.vm-update.$(basename "$i").merging
+rm -f -- "$m" "$m.committed"
+"""
+
+def check_hosts(g: Guest, hosts: list[str | None], start: bool, exclude: dict | None = None,
+                ref: str | None = None) -> dict:
+    """Check that nothing uses the images and every host holds the same
+    generation of them (EXCLUDE: {host: overlays of ours not to count}); each
+    host's image-state.  Before the first update there is none: with START,
+    make it (on every host) once the hosts' images are found identical;
+    without, return {host: None}.  REF is the host the others are held to
+    (this one, but for --ship: the fleet's first host; REF is one of HOSTS)."""
+    def one(host):
+        if not on_host(host, '[[ -d $1 ]] && echo yes || true', guest_dir_on(host, g.name)).strip():
+            raise Failed(f"{where(host)} has no {g.name}; copy it there first")
+        users = [u for img in g.images for u in busy(host, g.name, img, (exclude or {}).get(host, []))]
+        sums = {img: sha256_on(host, f"{guest_dir_on(host, g.name)}/{img}") for img in g.images}
+        pending = read_json(host, g.name, PENDING_FILE)
+        marks = on_host(host, MARKS_SCRIPT, guest_dir_on(host, g.name), *g.images).split()
+        return users, sums, read_json(host, g.name, STATE_FILE), pending, machine_id(host, g.name), marks
+
+    with concurrent.futures.ThreadPoolExecutor(len(hosts)) as pool:
+        results = dict(zip(hosts, pool.map(one, hosts)))
+    ids = {}
+    for host, r in results.items():
+        if r[4] in ids:
+            raise Failed(f"{where(ids[r[4]])} and {where(host)} are the same folder; leave one out of --hosts")
+        ids[r[4]] = host
+    problems = [u for r in results.values() for u in r[0]]
+    problems += [f"{where(h)}: a merge left undone (vm-update --finish)" for h, r in results.items() if r[3]]
+    problems += [f"{where(h)}: {', '.join(r[5])} with no merge pending: left over if the images match {STATE_FILE}, "
+                 "and then to be deleted by hand; a merge that began and lost its record if not"
+                 for h, r in results.items() if r[5] and not r[3]]
+    if problems:
+        raise Failed("in use: " + "; ".join(problems))
+
+    here_sums, here_state = results[ref][1], results[ref][2]
+    if here_state is None:
+        for host, (_, sums, state, *_) in results.items():
+            if state is not None:
+                raise Failed(f"{where(host)} has an {STATE_FILE} but {where(ref)} has none")
+            if sums != here_sums:
+                raise Failed(f"{where(host)}'s images differ from {where(ref)}'s; copy them there again")
+        if not start:
+            return {host: None for host in hosts}
+        generation = hashlib.sha256(json.dumps(here_sums, sort_keys=True).encode()).hexdigest()
+        states = {host: {"generation": generation, "updates": 0, "sha256": results[host][1]} for host in hosts}
+        for host in hosts:
+            write_json(host, g.name, STATE_FILE, states[host])
+        g.note(f"{STATE_FILE} started on {len(hosts)} host(s), generation {generation[:12]}")
+        return states
+    for host, (_, sums, state, *_) in results.items():
+        if state is None:
+            raise Failed(f"{where(host)} has no {STATE_FILE}; copy {g.name} there again")
+        if state["sha256"] != sums:
+            raise Failed(f"{where(host)}'s images changed since vm-update last recorded them; copy them there again")
+        if state["generation"] != here_state["generation"]:
+            raise Failed(f"{where(host)} is at update {state['updates']} ({state['generation'][:12]}), "
+                         f"{where(ref)} at {here_state['updates']} ({here_state['generation'][:12]})")
+    return {host: results[host][2] for host in hosts}
+
+
+# --- Step 5: every host merges the update ------------------------------------------
+
+# Merge OVERLAY into IMAGE if IMAGE is still what vm-update checked (SHA-256
+# WANT) and OVERLAY what it shipped (OSUM), retake the snapshot if IMAGE had
+# it, delete OVERLAY; prints IMAGE's new SHA-256.  Safe to repeat after it
+# failed or was cut short anywhere (--finish): once the checks have passed, a
+# mark beside the image says so and holds the old snapshots' IDs and which
+# merge it is (WANT and OSUM); once the commit is done and on disk,
+# MARK.committed says that.  Both stay for the caller to remove once it has
+# recorded the result.  A mark of another merge is refused, for it would pass
+# for this one's: no checks, no commit, and the overlay deleted.  (A mark that
+# names no merge is an older vm-update's, which wrote no committed marker: with
+# one beside it, it is refused too.)  The new snapshot is
+# made before the old ones go (they share a name; their IDs tell them
+# apart, and qemu-img deletes the oldest of a name), so the image always
+# has one.
+#
+# The overlay can be in RAM, the marks are on disk: after a crash the mark
+# with no overlay and no MARK.committed means a commit that may be half
+# done, and nothing here can tell or mend it.  Exit 4, the snapshots
+# untouched and the marks kept: vm-update --finish says what to do.
+COMMIT_SCRIPT = r"""
+set -euo pipefail
+overlay=$1 img=$(realpath "$2") snapshot=$3 want=$4 osum=${5:-}
+mark=$(dirname "$img")/.vm-update.$(basename "$img").merging
+committed=$mark.committed
+stamp="$want ${osum:--}"
+snaps() { qemu-img snapshot -l "$img" | awk -v s="$snapshot" 'NR > 2 && $2 == s { print $1 }'; }
+if [[ ! -e $mark ]]; then
+    rm -f -- "$committed"                      # a marker with no mark is no merge's
+    [[ -e $overlay ]] || {
+        echo "$overlay is missing and $img has no merge mark: no merge began here, unless a crash lost the mark." \
+             "If $img's SHA-256 is still the one in image-state, remove .vm-update.pending on the hosts that took it" \
+             "and update again; if not, copy $(basename "$img") and image-state from the other host first" >&2
+        exit 1
+    }
+    [[ $(sha256sum -- "$img" | cut -d' ' -f1) == "$want" ]] ||
+        { echo "$img changed since vm-update checked it" >&2; exit 1; }
+    [[ -z $osum || $(sha256sum -- "$overlay" | cut -d' ' -f1) == "$osum" ]] ||
+        { echo "$overlay isn't the overlay vm-update shipped" >&2; exit 1; }
+    { echo $(snaps); echo "$stamp"; } >"$mark.tmp"
+    mv "$mark.tmp" "$mark"
+    sync -- "$mark" "$(dirname "$img")"
+fi
+{ IFS= read -r ids || true; IFS= read -r marked || true; } <"$mark"
+if [[ $marked != "$stamp" && ( -n $marked || -e $committed ) ]]; then
+    echo "$mark isn't this merge's: it says ${marked:-nothing}, this merge is $stamp." \
+         "If $(basename "$img")'s SHA-256 is the one in image-state, it is left over: remove it and $(basename "$committed")" >&2
+    exit 1
+fi
+old=" $ids "
+if [[ ! -e $committed ]]; then
+    if [[ ! -e $overlay ]]; then
+        echo "OVERLAY-LOST: $overlay is gone and $img's commit may be half done" >&2
+        exit 4
+    fi
+    fmt=$(qemu-img info -U --output=json "$img" | python3 -c 'import json, sys; print(json.load(sys.stdin)["format"])')
+    # The overlay names its base by the path it had where it was made.
+    qemu-img rebase -u -b "$img" -F "$fmt" "$overlay"
+    qemu-img commit -q -d "$overlay"
+    sync -- "$img"
+    : >"$committed"
+    sync -- "$committed" "$(dirname "$img")"
+fi
+if [[ -n ${old// } ]]; then
+    now=" $(snaps | tr '\n' ' ') " made=no
+    for id in $now; do
+        if [[ $old != *" $id "* ]]; then made=yes; fi
+    done
+    if [[ $made == no ]]; then qemu-img snapshot -c "$snapshot" "$img"; fi
+    # qemu-img deletes by name only: the oldest of that name, an old one.
+    for id in $old; do
+        if [[ $now == *" $id "* ]]; then
+            qemu-img snapshot -d "$snapshot" "$img"
+            after=" $(snaps | tr '\n' ' ') "
+            if [[ $after == *" $id "* ]]; then
+                echo "$img: deleting snapshot $id deleted another; its snapshots are now:$after" >&2; exit 1
+            fi
+            now=$after
+        fi
+    done
+fi
+rm -f -- "$overlay"
+# The clusters the old snapshot and the update freed: given back to the
+# host's file system (qcow2-punch.py), else they stay stored and the image
+# grows by every update's replaced blocks.  Only unused clusters, so what
+# the guest sees doesn't change; failing to only costs space.
+punch=${BKO_WORK:-$HOME/backotter-work}/testvm/qcow2-punch.py
+if [[ -f $punch ]]; then python3 "$punch" "$img" >&2 || echo "$img: qcow2-punch.py failed; its unused space stays" >&2; fi
+sha256sum -- "$img" | cut -d' ' -f1
+"""
+
+
+def shipped_name(img: str) -> str:
+    """The overlay's name in the guest's folder on each host, from when it
+    is copied there until its merge is done."""
+    return f".vm-update.{img}"
+
+
+def wear_tag(g: Guest) -> str:
+    return os.environ.get("WEAR_TAG") or f"guest:by-hand:{g.name}"
+
+
+def overlay_lost_steps(g: Guest, host: str | None, img: str) -> str:
+    return (f"OVERLAY-LOST on {where(host)}: {img}'s overlay is gone and its commit may be half done, so the image"
+            f" there can't be trusted.  Nothing more was changed.  To mend it: copy {img} and {STATE_FILE} from the"
+            f" other host (which holds either the old image or the finished merge); remove"
+            f" .vm-update.{img}.merging, .vm-update.{img}.merging.committed and {PENDING_FILE} on the hosts that"
+            f" took them; and update {g.name} again")
+
+
+def stat_of(host: str | None, g: Guest) -> dict:
+    """image-stat.json's "disks" as this moment's HOST sees them."""
+    d = guest_dir_on(host, g.name)
+    out = on_host(host, 'for f in "${@:2}"; do stat -L -c "%s %.9Y %i" -- "$1/$f"; done', d, *g.images)
+    disks = {}
+    for img, line in zip(g.images, out.splitlines()):
+        size, mtime, inode = line.split()
+        disks[img] = {"size": int(size), "mtime_ns": int(mtime.replace(".", "")), "inode": int(inode)}
+    return disks
+
+
+def write_stat(host: str | None, g: Guest, generation: str) -> None:
+    write_json(host, g.name, STAT_FILE, {"generation": generation, "disks": stat_of(host, g)})
+
+
+def merge_on(g: Guest, host: str | None, pending: dict) -> None:
+    """Merge the overlays named in PENDING on HOST and record the new state,
+    noting each image's progress in PENDING as it goes."""
+    d = guest_dir_on(host, g.name)
+    done = pending.setdefault("done", {})
+    sums = pending.get("overlay_sums") or {}
+    for img, overlay in pending["overlays"].items():
+        if img not in done:
+            try:
+                done[img] = on_host_counted(host, pending.get("wear_tag") or wear_tag(g), f"vm-update merge {g.name}",
+                                            COMMIT_SCRIPT, overlay, f"{d}/{img}", SNAPSHOT, pending["before"][img],
+                                            sums.get(img, "")).strip()
+            except Failed as e:
+                if e.status == 4:
+                    raise OverlayLost(overlay_lost_steps(g, host, img))
+                raise
+            write_json(host, g.name, PENDING_FILE, pending)
+        # For an image already in DONE too: a run cut short just after
+        # recording it leaves its marks, for this pass to remove.
+        on_host(host, MARKS_RM_SCRIPT, f"{d}/{img}")
+    sums_after = {img: done.get(img, pending["before"][img]) for img in g.images}
+    write_json(host, g.name, STATE_FILE, dict(pending["state"], sha256=sums_after))
+    if pending.get("fingerprint"):
+        write_json(host, g.name, FP_FILE, pending["fingerprint"])
+    write_stat(host, g, pending["state"]["generation"])
+    write_json(host, g.name, PENDING_FILE, None)
+    g.note(f"merged on {where(host)}: update {pending['state']['updates']}, "
+           f"generation {pending['state']['generation'][:12]}")
+
+
+# On the host that takes an overlay: reserve $1 GiB, and hold it while ssh keeps
+# our stdin open.  cmp-run.sh waiting in line reads no stdin and writes nothing,
+# so the end of ssh wouldn't reach it: it would keep its place in the line, and
+# hold up those behind it, until room came.  So it runs in a session of its own
+# (WEAR_LOG=off: no sudo, its PID stays the group's, ours to signal) and goes
+# the moment stdin ends, its `sleep 30` with it.  Signalled under the ledger's
+# lock ($2), the one thing that can't catch it rewriting the ledger in place.
+# Its row in the line goes at the next prune.  The held command watches this
+# shell, so a reservation can't outlive it however it dies.  It must stay one
+# line: the ledger's rows are lines, and name it.
+ROOM_SCRIPT = r"""
+WEAR_LOG=off setsid "$HOME/backotter-work/cmp-run.sh" --reserve "$1" 0 \
+    sh -c 'echo reserved; while kill -0 "$1" 2>/dev/null; do sleep 5; done' sh "$$" </dev/null &
+pid=$!
+while kill -0 "$pid" 2>/dev/null; do
+    read -r -t 2 line
+    rc=$?
+    if (( rc != 0 && rc <= 128 )); then
+        flock -w 30 "$2" kill -TERM -- "-$pid" 2>/dev/null || kill -TERM -- "-$pid" 2>/dev/null
+        exit 0
+    fi
+done
+wait "$pid"
+"""
+
+
+class RoomElsewhere:
+    """A reservation on another host's RAM disk for an overlay on its way
+    there, held as long as our end of this ssh stays open."""
+
+    def __init__(self, host: str, gib: int):
+        self.host, self.gib = host, gib
+        remote = " ".join(shlex.quote(a) for a in ["bash", "-c", ROOM_SCRIPT, "bash", str(gib), f"{RAM_BASE}/.reserve.lock"])
+        self.proc = subprocess.Popen(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+                                      "-o", "ServerAliveInterval=15", host, remote],
+                                     stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     start_new_session=True)
+
+    def wait(self, seconds: float) -> None:
+        """Until it is held; Failed when SECONDS pass, or vm-update is stopped."""
+        deadline, seen = time.monotonic() + seconds, b""
+        fd = self.proc.stdout.fileno()
+        while b"reserved" not in seen:
+            if stopping.is_set():
+                raise Failed("stopped")
+            if time.monotonic() > deadline:
+                raise Failed(f"no room for the overlay in {self.host}'s RAM disk within {seconds:.0f} s")
+            if select.select([fd], [], [], 5)[0]:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    raise Failed(f"the reservation on {self.host} failed: "
+                                 f"{self.proc.stderr.read().decode(errors='replace').strip() or 'no reason given'}")
+                seen += chunk
+
+    def release(self) -> None:
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(30)
+        except subprocess.TimeoutExpired:
+            self.proc.terminate()
+            self.proc.wait()
+
+
+def merge_order(hosts: list[str | None]) -> list[str | None]:
+    """One at a time, this host last: at most one image is ever mid-commit,
+    and the other stays a good source."""
+    return [h for h in hosts if h is not None] + [h for h in hosts if h is None]
+
+
+def overlays_to_disk(g: Guest, host: str | None, pending: dict) -> None:
+    """A merge failed: PENDING's overlays still in RAM move to the guest's
+    folder on HOST, as --finish must outlive a reboot."""
+    d = guest_dir_on(host, g.name)
+    moved = False
+    for img, overlay in list(pending["overlays"].items()):
+        if img in pending.get("done", {}) or not overlay.startswith(f"{RAM_BASE}/"):
+            continue
+        dest = f"{d}/{shipped_name(img)}"
+        on_host(host, '[[ ! -e $1 ]] || mv -- "$1" "$2"', overlay, dest)
+        pending["overlays"][img] = dest
+        moved = True
+    if moved:
+        write_json(host, g.name, PENDING_FILE, pending)
+
+
+def remove_empty_ram_dir(g: Guest, host: str | None = None) -> None:
+    try:
+        on_host(host, 'rmdir --ignore-fail-on-non-empty -- "$1" 2>/dev/null || true', str(ram_dir_of(g.name)))
+    except Failed:
+        pass
+
+
+def ship_and_commit(g: Guest, hosts: list[str | None], overlays: dict[str, str], states: dict,
+                    rec: dict | None = None, dump: bytes | None = None, listing: str | None = None,
+                    ref: str | None = None) -> str:
+    """Step 5; the new generation.  REC: fingerprint.py's record of this
+    update, with DUMP and LISTING what it was made from.  REF: the host whose
+    image-state the update began from (check_hosts'); with --ship the fleet's
+    first host, and HOSTS the fleet alone: this host's copy, a vm-store
+    cache's, is only read, and nothing merges here."""
+    others = [h for h in hosts if h is not None]
+    changed = [img for img in g.images if g.path(img) in overlays]   # an image nothing wrote has none
+    in_ram = ram_gib() is not None
+    shipped_dir = ram_dir_of(g.name) if in_ram else g.dir
+    # Out of the run's folder, which vm-update deletes, into the guest's (or
+    # its RAM folder: a rename): what step 5 leaves undone must survive it.
+    local = {}
+    try:
+        for img in changed:
+            dest = str(shipped_dir / shipped_name(img))
+            shutil.move(overlays[g.path(img)], dest)
+            local[img] = dest
+    except OSError as e:
+        for path in local.values():
+            Path(path).unlink(missing_ok=True)
+        raise Failed(f"moving the overlay into {shipped_dir}: {e}")
+    # Where it goes on the other hosts (relative to their home, as guest_dir_on).
+    remote = {img: (str(shipped_dir / shipped_name(img)) if in_ram else f"{REMOTE_VMS}/{g.name}/{shipped_name(img)}")
+              for img in changed}
+
+    def copy(host):
+        if in_ram:
+            on_host(host, 'mkdir -p -- "$1"', str(shipped_dir))
+        for img in changed:
+            r = run(["scp", "-q", "-o", "BatchMode=yes", local[img], f"{host}:{remote[img]}"])
+            if r.returncode != 0:
+                raise Failed(f"copying the overlay to {host}: {r.stderr.strip()}")
+            if sha256_on(host, remote[img]) != sums[img]:
+                raise Failed(f"the overlay copied to {host} doesn't match")
+
+    def remove_overlays():
+        for path in local.values():
+            Path(path).unlink(missing_ok=True)
+        for host in others:
+            for img in changed:
+                try:
+                    on_host(host, 'rm -f -- "$1"', remote[img])
+                except Failed:
+                    say(g.name, f"couldn't delete {remote[img]} on {host}; delete it by hand")
+
+    written = []
+    rooms: list[RoomElsewhere] = []
+    try:
+        # From the moves on, anything that goes wrong before the merges takes the
+        # overlays with it: with no pending to name them, they would only
+        # block the guest (on disk) or hold RAM outside any reservation.
+        try:
+            sums = {img: sha256_on(None, local[img]) for img in changed}
+            say(g.name, f"copying the update ({', '.join(f'{os.path.getsize(o) >> 20} MiB' for o in local.values())})"
+                        f" to {', '.join(others) or 'no other host'}")
+            generation = hashlib.sha256((states[ref]["generation"] + json.dumps(sums, sort_keys=True)).encode()).hexdigest()
+            new_state = {"generation": generation, "updates": states[ref]["updates"] + 1}
+            side = None
+            if rec is not None:
+                side = fingerprint_mod().sidecar(rec, generation, "update", utc_now(), read_json(ref, g.name, FP_FILE))
+            pend = {h: {"overlays": dict(local if h is None else remote), "before": states[h]["sha256"], "state": new_state,
+                        "overlay_sums": sums, "wear_tag": wear_tag(g), "fingerprint": side}
+                    for h in hosts}
+            if in_ram and others:
+                gib = max(1, math.ceil(sum(os.path.getsize(p) for p in local.values()) / (1 << 30) + 0.25))
+                for host in others:
+                    say(g.name, f"waiting for {gib} GiB of room in {host}'s RAM disk")
+                    rooms.append(RoomElsewhere(host, gib))
+                    rooms[-1].wait(RESERVE_WAIT)
+            with concurrent.futures.ThreadPoolExecutor(max(1, len(others))) as pool:
+                list(pool.map(copy, others))
+            # Step 1 again: the images may have changed, or come into use, since.
+            exclude = {None: [os.path.realpath(p) for p in local.values()]}
+            exclude.update({h: [on_host(h, 'realpath -- "$1"', remote[img]).strip() for img in changed] for h in others})
+            now = check_hosts(g, hosts, start=False, exclude=exclude, ref=ref)
+            if now != states:
+                raise Failed("the hosts' image-state changed during the update")
+            if stopping.is_set():
+                raise Failed("stopped")
+            keep_dump(g, ref, generation, dump, listing)
+            # Recorded on every host before any merges, so that a merge that
+            # fails or is cut short can be finished later (--finish).
+            for host in hosts:
+                write_json(host, g.name, PENDING_FILE, pend[host])
+                written.append(host)
+        except BaseException:
+            for host in written:
+                try:
+                    write_json(host, g.name, PENDING_FILE, None)
+                except Failed:
+                    say(g.name, f"couldn't delete {PENDING_FILE} on {where(host)}; delete it by hand")
+            remove_overlays()
+            raise
+
+        failed = None
+        for host in merge_order(hosts):
+            try:
+                merge_on(g, host, pend[host])
+            except Exception as e:
+                failed = (host, e)
+                break
+        if failed:
+            for host in hosts:
+                try:
+                    if read_json(host, g.name, PENDING_FILE):
+                        overlays_to_disk(g, host, pend[host])
+                except Failed as e:
+                    say(g.name, f"keeping the overlay on {where(host)}: {e}")
+            host, e = failed
+            if isinstance(e, OverlayLost):
+                raise e
+            raise Failed(f"the merge failed on {where(host)} ({e if isinstance(e, Failed) else f'{type(e).__name__}: {e}'})"
+                         ", so the hosts may now differ.  The overlays are kept there: once the cause is gone,"
+                         f" vm-update --finish {g.name}{'' if ref is None else f' on {ref}'} completes it")
+        if side is not None:
+            to_caches(g, side, generation)
+    finally:
+        for room in rooms:
+            room.release()
+        if None not in hosts:
+            # --ship: this host merges nothing, so its copy of the overlay
+            # (shipped) is done with, whatever happened there: a merge left
+            # undone is the fleet's, with the fleet's copy (--finish there).
+            for path in local.values():
+                Path(path).unlink(missing_ok=True)
+            if in_ram:
+                remove_empty_ram_dir(g)
+        if in_ram:
+            for host in others:
+                remove_empty_ram_dir(g, host)
+    return generation
+
+
+def finish(g: Guest, hosts: list[str | None]) -> str:
+    done = []
+    side = None
+    for host in merge_order(hosts):
+        pending = read_json(host, g.name, PENDING_FILE)
+        if not pending:
+            continue
+        side = pending.get("fingerprint") or side
+        users = [u for img in g.images for u in busy(host, g.name, img, [
+            on_host(host, 'realpath -m -- "$1"', p).strip() for p in pending["overlays"].values()])]
+        if users:
+            raise Failed("in use: " + "; ".join(users))
+        merge_on(g, host, pending)
+        done.append(where(host))
+    if not done:
+        return "no merge left undone"
+    if side:
+        to_caches(g, side, side["generation"])
+    state = check_hosts(g, hosts, start=False)[None]
+    return f"merged on {', '.join(done)}; update {state['updates']} on {len(hosts)} host(s)"
+
+
+# --- Fingerprints ------------------------------------------------------------------
+
+_fingerprint = None
+
+
+def fingerprint_mod():
+    """update/fingerprint.py, loaded from this tree."""
+    global _fingerprint
+    if _fingerprint is None:
+        spec = importlib.util.spec_from_file_location("bko_fingerprint", TESTVM / "update" / "fingerprint.py")
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        _fingerprint = m
+    return _fingerprint
+
+
+def utc_now() -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def host_root() -> Path:
+    return Path(os.environ.get("T2_HOST_ROOT") or DEFAULT_HOST_ROOT).expanduser()
+
+
+def dumps_dir(guest: str) -> Path:
+    return host_root() / "guest-dumps" / guest
+
+
+def save_dump(g: Guest, generation: str, dump: bytes | None, listing: str | None) -> None:
+    """HOST_ROOT/guest-dumps/G/GEN.{json,pkgset}: what --reproject reads.  A
+    raw dump holds serials and hostnames: 0600 in a 0700 folder, and it stays
+    on this host.  Best effort: a fingerprint needs none of it."""
+    if dump is None:
+        return
+    d = dumps_dir(g.name)
+    try:
+        for p in (d.parent, d):
+            p.mkdir(parents=True, exist_ok=True)
+            p.chmod(0o700)
+        for name, data in ((f"{generation}.json", dump), (f"{generation}.pkgset", (listing or "").encode())):
+            tmp = d / (name + ".tmp")
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+            os.replace(tmp, d / name)
+    except OSError as e:
+        g.note(f"couldn't keep the dump for --reproject: {e}")
+
+
+# On another host (--ship's fleet host): the dump and listing as save_dump
+# writes them here, from stdin ($1 the folder, $2 the generation; the listing
+# follows the dump after a line of its own, $3).
+KEEP_DUMP_SCRIPT = r"""
+set -euo pipefail
+umask 077
+d=$1 gen=$2 sep=$3
+mkdir -p "$d"
+chmod 0700 "$(dirname "$d")" "$d"
+python3 -I -c '
+import os, sys
+d, gen, sep = sys.argv[1:4]
+data = sys.stdin.buffer.read()
+dump, _, listing = data.partition(b"\n" + sep.encode() + b"\n")
+for name, part in ((gen + ".json", dump), (gen + ".pkgset", listing)):
+    tmp = os.path.join(d, name + ".tmp")
+    with open(tmp, "wb") as f:
+        f.write(part)
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, os.path.join(d, name))
+' "$d" "$gen" "$sep"
+"""
+
+
+def keep_dump(g: Guest, host: str | None, generation: str, dump: bytes | None, listing: str | None) -> None:
+    """save_dump on HOST: with --ship the dumps go to the fleet's first host,
+    where --reproject and tool_guest pkgdiff read them (they never stay on a
+    cache host).  Best effort, as save_dump."""
+    if host is None:
+        save_dump(g, generation, dump, listing)
+        return
+    if dump is None:
+        return
+    sep = "--vm-update-listing-" + hashlib.sha256(dump).hexdigest()[:16] + "--"
+    try:
+        on_host(host, KEEP_DUMP_SCRIPT, str(dumps_dir(g.name)), generation, sep,
+                input=dump.decode("utf-8", errors="replace") + "\n" + sep + "\n" + (listing or ""))
+    except Failed as e:
+        g.note(f"couldn't keep the dump on {host} for --reproject: {e}")
+
+
+def make_record(g: Guest, res: dict, dump: bytes | None, why: str, listing: str) -> dict | None:
+    """fingerprint.py's record of a dump, or None with res saying why.  No
+    fingerprint is never an error: the generation stands in."""
+    rec = None
+    if dump is None:
+        res["fingerprint_why"] = why
+    else:
+        fp = fingerprint_mod()
+        try:
+            rec = fp.build(json.loads(dump), listing)
+        except fp.NoFingerprint as e:
+            res["fingerprint_why"] = str(e)
+        except Exception as e:                 # a bug of ours mustn't stop an update
+            res["fingerprint_why"] = f"{type(e).__name__}: {e}"
+    if rec is None:
+        g.note(f"no fingerprint: {res['fingerprint_why']}")
+        say(g.name, f"no fingerprint: {res['fingerprint_why']}")
+    else:
+        res["fingerprint"] = rec["holt"]["digest"]
+    return rec
+
+
+def sidecar_current(side: dict | None, generation: str | None) -> bool:
+    """Whether SIDE is the fingerprint of GENERATION: one of another counts for nothing."""
+    return bool(side) and generation is not None and side.get("generation") == generation
+
+
+def write_sidecars(g: Guest, hosts: list[str | None], rec: dict, generation: str, source: str,
+                   ref: str | None = None) -> None:
+    side = fingerprint_mod().sidecar(rec, generation, source, utc_now(), read_json(ref, g.name, FP_FILE))
+    for host in hosts:
+        write_json(host, g.name, FP_FILE, side)
+    to_caches(g, side, generation)
+
+
+def cache_hosts(named: bool, others: list[str]) -> list[str]:
+    """CACHES: the enabled hosts with the role cache, but this one and OTHERS; none when the
+    hosts were NAMED (--hosts) or in a test's world, which must never reach the real caches."""
+    if named or not real_tree(WORK):
+        return []
+    skip = {h.split(".")[0].casefold() for h in [socket.gethostname(), *others]}
+    return [HOSTS_TABLE.addr(h) for h in HOSTS_TABLE.with_role("cache") if h.casefold() not in skip]
+
+
+def to_caches(g: Guest, side: dict | None, generation: str) -> str:
+    """SIDE (None: remove it) as image-fingerprint.json on each of CACHES whose copy (vms/G, a
+    link into its vm-store live dir) is at GENERATION.  Best effort: one line says what each did."""
+    done, passed = [], []
+    for host in CACHES:
+        if host in caches_down or not HOSTS_TABLE.runs_on(g.name, host):
+            continue
+        try:
+            state = read_json(host, g.name, STATE_FILE)
+            if not state:
+                passed.append(f"{host} (no copy)")
+            elif state.get("generation") != generation:
+                passed.append(f"{host} (at {str(state.get('generation'))[:12]})")
+            else:
+                write_json(host, g.name, FP_FILE, side)
+                done.append(host)
+        except Failed as e:
+            if e.status == 255:                # ssh's own: down, for the rest of this run
+                caches_down.add(host)
+            passed.append(f"{host} ({str(e).splitlines()[-1] if str(e) else e.status})")
+    msg = (f"{FP_FILE} {'written' if side else 'removed'} on cache(s) {', '.join(done) or 'none'}"
+           + (f"; passed by {', '.join(passed)}" if passed else ""))
+    if done or passed:
+        g.note(msg)
+        say(g.name, msg)
+    return msg
+
+
+def sync_fingerprints(g: Guest) -> str:
+    """--sync-fingerprints: this host's sidecar, if of its generation, to the caches at it."""
+    side = read_json(None, g.name, FP_FILE)
+    if not sidecar_current(side, (read_json(None, g.name, STATE_FILE) or {}).get("generation")):
+        return f"no {FP_FILE} of its generation here: nothing to sync"
+    return to_caches(g, side, side["generation"])
+
+
+def current_sidecars() -> list[str]:
+    """--sync-fingerprints' default: each guest here whose sidecar is of its generation."""
+    out = []
+    for d in sorted(VMS.iterdir()) if VMS.is_dir() else []:
+        try:
+            if d.is_dir() and sidecar_current(read_json(None, d.name, FP_FILE),
+                                              (read_json(None, d.name, STATE_FILE) or {}).get("generation")):
+                out.append(d.name)
+        except Failed:
+            pass
+    return out
+
+
+def generations(g: Guest, hosts: list[str | None]) -> str:
+    """The generation every host's image-state names, or Failed."""
+    gens = {}
+    for host in hosts:
+        state = read_json(host, g.name, STATE_FILE)
+        if state is None:
+            raise Failed(f"{where(host)} has no {STATE_FILE}: no generation to fingerprint")
+        gens[host] = state["generation"]
+    if len(set(gens.values())) != 1:
+        raise Failed("the hosts' generations differ: " + ", ".join(f"{where(h)} {v[:12]}" for h, v in gens.items()))
+    return gens[None]
+
+
+def reproject(g: Guest, hosts: list[str | None]) -> str:
+    """The sidecars recomputed from the stored dump, with no boot."""
+    side = read_json(None, g.name, FP_FILE)
+    if not side:
+        return "no fingerprint to reproject"
+    gen = side["generation"]
+    jpath, ppath = dumps_dir(g.name) / f"{gen}.json", dumps_dir(g.name) / f"{gen}.pkgset"
+    if not jpath.exists() or not ppath.exists():
+        raise Failed(f"no stored dump of generation {gen[:12]} here ({jpath}): vm-update --probe --write-fingerprint makes one")
+    fp = fingerprint_mod()
+    try:
+        new = fp.reproject(side, json.loads(jpath.read_text()), ppath.read_text())
+    except fp.NoFingerprint as e:
+        for host in hosts:
+            write_json(host, g.name, FP_FILE, None)
+        to_caches(g, None, gen)
+        return f"no fingerprint by today's rules ({e}): the sidecars are gone, and the generation stands in"
+    for host in hosts:
+        write_json(host, g.name, FP_FILE, new)
+    to_caches(g, new, gen)
+    moved = [f for f in ("holt", "stic") if new[f]["digest"] != side[f]["digest"]]
+    return f"reprojected; {'moved: ' + ', '.join(moved) if moved else 'the digests are as they were'}"
+
+
+# --- The merge rule ----------------------------------------------------------------
+
+STEP = re.compile(r"^in-guest: step: (.*)$", re.M)
+# in-guest.sh's Linux.tukit: the snapshot transactional-update left the default.
+TU_DEFAULT = re.compile(r"^in-guest: tukit: default (\S+)$", re.M)
+# in-guest.sh's Linux.sysupdate: the newest version installed, which the reboot must boot.
+SU_NEWEST = re.compile(r"^in-guest: sysupdate: newest (\S+)$", re.M)
+# in-guest.sh's Linux.snapcore: snapd's refresh change CHANGE waits for a restart (Ubuntu Core).
+SNAP_PENDING = re.compile(r"^in-guest: snapcore: restart pending (\d+)$", re.M)
+# in-guest.sh's exit 4: what it changed needs a boot before the update runs
+# (kho=off under ZFS); rebooted, it runs again, once.
+REBOOT_FIRST = re.compile(r"^in-guest: reboot first: (.+)$", re.M)
+# What snapd is at, on its first line: "restart ..." (a shutdown scheduled, or a change that
+# waits for a restart), "busy ID:STATUS..." (a change in progress) or "settled"; then
+# "change STATUS", the refresh change CHANGE's own.
+SNAP_STATE = SBIN + (
+    "c=$(snap changes 2>/dev/null)\n"
+    "b=$(printf '%s\\n' \"$c\" | awk 'NR > 1 && $2 ~ /^(Do|Doing|Undo|Undoing|Wait|Hold)$/ { printf \" %s:%s\", $1, $2 }')\n"
+    "if [ -e /run/systemd/shutdown/scheduled ]; then echo \"restart$b\"\n"
+    "else case $b in *:Wait*) echo \"restart$b\" ;; '') echo settled ;; *) echo \"busy$b\" ;; esac; fi\n"
+    "printf '%s\\n' \"$c\" | awk '$1 == \"CHANGE\" { print \"change\", $2 }'\n")
+# in-guest.sh's Linux.steamos: the slot and the build that the reboot must boot.
+STEAMOS_EXPECT = re.compile(r"^in-guest: steamos: expect ([AB]) (\S+)$", re.M)
+# What a SteamOS guest booted: the slot, the one steamcl would boot next, the build, and whether
+# its boot is registered good (holo-boot, which zeroes boot-attempts after graphical.target).
+STEAMOS_STATE = SBIN + '''b=$(command -v holo-bootconf || command -v steamos-bootconf)
+ls /efi/EFI /esp/SteamOS/conf >/dev/null 2>&1
+s=$($b this-image)
+echo "slot=$s"; echo "selected=$($b selected-image)"
+echo "build=$(sed -n 's/^BUILD_ID=//p' /etc/os-release | tr -d '"')"
+echo "attempts=$(sed -n 's/^boot-attempts:[[:space:]]*//p' "/esp/SteamOS/conf/$s.conf")"
+for u in holo-boot.service steamos-boot.service; do systemctl -q is-active $u && echo boot=good; done
+'''
+# The slot's own files that an update makes afresh: its mark, and the console on its grub.cfg
+# (in-guest.sh put it there; asked again after the first boot, which may have rewritten it).
+STEAMOS_SEED = SBIN + '''s=$($(command -v holo-bootconf || command -v steamos-bootconf) this-image)
+c=/efi/EFI/steamos/grub.cfg
+grep -q console=ttyS0 $c || { echo console=added
+    sed -i -E '/^[[:space:]]*(steamenv_boot[[:space:]]+)?linux[[:space:]]/ s/$/ console=ttyS0,115200/' $c; }
+m=$(echo "$s" | tr AB ab)
+[ "$(cat /etc/bko-slot 2>/dev/null)" = "$m" ] || { echo mark=added; echo "$m" >/etc/bko-slot; }
+sync
+grep -q console=ttyS0 $c && [ "$(cat /etc/bko-slot)" = "$m" ] && echo seed=ok
+'''
+STEAMOS_BOOT_TIMEOUT = 300
+SNAP_SETTLE_TIMEOUT = 3600
+SNAP_REBOOTS_MORE = 4
+# How long a sysupdate guest's boot may take to be blessed (sysupdate_check).
+SU_BLESS_TIMEOUT = 300
+SU_COUNTER = re.compile(r"\+\d+(-\d+)?\.efi\Z")
+LISTING_TYPES = ("pkg", "base", "nix-pkg", "nix-system", "syspatch")
+
+
+def snapcore_settle(vm, g, change: str, res: dict) -> None:
+    """Ubuntu Core (docs/design/ubuntu-core.md): in-guest.sh stopped where snapd's refresh
+    change CHANGE waited for a restart, which the reboot before this made.  snapd completes the
+    change once booted, now and then after a restart more (snapd first, then the kernel or base
+    in the same change): reboot again while it waits for one, and wait out a reboot of snapd's
+    own, until it has no change in progress, twice 20 s apart (make-ubuntu-core.sh's settle).
+    Then CHANGE must be Done, and the auto-refreshes are held again (snap refresh --hold: a
+    refresh's own hold may not outlive it).  RES["snapcore"] says how it went."""
+    deadline = time.monotonic() + SNAP_SETTLE_TIMEOUT
+    script = SNAP_STATE.replace("CHANGE", change)
+    settled = reboots = 0
+    status, state = None, []
+    while True:
+        if stopping.is_set():
+            raise Failed("stopped")
+        r = vm.ssh(script, timeout=60, log=False)
+        lines = r.stdout.splitlines() if r.returncode == 0 else []
+        state = lines[0].split() if lines and lines[0].strip() else []
+        status = next((x.split()[1] for x in lines if x.startswith("change ") and len(x.split()) == 2), status)
+        if not state:
+            # No answer: snapd's own reboot (its shutdown -r), most likely.
+            settled = 0
+            vm.type_passphrase()
+            vm.wait_ssh()
+        elif state[0] == "settled":
+            settled += 1
+            if settled >= 2:
+                break
+        elif state[0] == "restart":
+            settled = 0
+            if reboots >= SNAP_REBOOTS_MORE:
+                raise Failed(f"snapd still waits for a restart after {reboots} reboots more: {' '.join(state[1:])}")
+            reboots += 1
+            g.note(f"snapd: a change waits for a restart ({' '.join(state[1:]) or 'a shutdown scheduled'});"
+                   f" rebooting, {reboots} more")
+            for _ in range(5):
+                if vm.ssh(REBOOT, timeout=30).returncode == 0:
+                    break
+                if stopping.wait(10):
+                    raise Failed("stopped")
+            else:
+                raise Failed(f"the reboot command failed; see {g.log.name}")
+            vm.type_passphrase()
+            vm.wait_ssh(rebooting=True)
+            continue
+        else:
+            settled = 0
+        if time.monotonic() >= deadline:
+            raise Failed(f"snapd hasn't settled {SNAP_SETTLE_TIMEOUT} s after the reboot: {' '.join(state) or 'no SSH'}")
+        if stopping.wait(20):
+            raise Failed("stopped")
+    res["snapcore"] = {"change": change, "status": status, "reboots_more": reboots}
+    g.note(f"snapd settled: change {change} {status}, {reboots} reboot(s) more")
+    if status != "Done":
+        vm.ssh(SBIN + f"snap tasks {change} 2>&1 | tail -n 30", timeout=60)
+        raise Failed(f"snapd's refresh (change {change}) ended {status or 'unlisted'}; its tasks are in {g.log.name}")
+    if vm.ssh(SBIN + "snap refresh --hold", timeout=120).returncode != 0:
+        raise Failed(f"snap refresh --hold failed after the refresh; see {g.log.name}")
+
+
+def sysupdate_check(vm, g, version: str, res: dict) -> None:
+    """A systemd-sysupdate guest (docs/design/kde-linux.md), after the reboot: the newest VERSION
+    must be booted, and its UKI blessed, its boot counter gone from the file name, within
+    SU_BLESS_TIMEOUT (KDE Linux blesses once its display manager is up): an image with a counter
+    left would count down at every later boot, until the menu passes it by.
+    RES["sysupdate"] says how it went."""
+    deadline = time.monotonic() + SU_BLESS_TIMEOUT
+    while True:
+        lines = [l.split("=", 1) for l in
+                 vm.ssh(SU_STATE.replace("@V@", version), timeout=60, log=False).stdout.splitlines() if "=" in l]
+        booted = next((v for k, v in lines if k == "booted"), None)
+        ukis = [v for k, v in lines if k == "uki"]
+        res["sysupdate"] = {"expected": version, "booted": booted, "ukis": ukis}
+        if booted and booted != version:
+            vm.ssh(SBIN + "bootctl list --no-pager; bootctl status --no-pager", timeout=60)
+            raise Failed(f"booted version {booted}, not the newest installed, {version}; bootctl's listing is in {g.log.name}")
+        if booted and ukis and not any(SU_COUNTER.search(u) for u in ukis):
+            g.note(f"sysupdate: {version} booted, its UKI {', '.join(ukis)} blessed")
+            return
+        if time.monotonic() >= deadline:
+            vm.ssh(SBIN + "systemctl status --no-pager boot-complete.target systemd-bless-boot.service; systemctl --failed --no-pager", timeout=60)
+            raise Failed(f"version {version} booted, but {'its UKI still has a boot counter: ' + ', '.join(ukis) if ukis else 'no UKI of it is on the ESP'}"
+                         f" after {SU_BLESS_TIMEOUT} s; see {g.log.name}")
+        if stopping.wait(10):
+            raise Failed("stopped")
+
+
+def steamos_check(vm, g, slot: str, build: str, res: dict) -> None:
+    """A SteamOS guest (docs/design/steamos.md), after the reboot: SLOT must be booted, of BUILD
+    and what boots next, and its boot registered good with boot-attempts 0 within
+    STEAMOS_BOOT_TIMEOUT: a slot that isn't is passed by after a few boots.  Then its mark and
+    its serial console, which an update doesn't keep.  RES["steamos"] says how it went."""
+    deadline = time.monotonic() + STEAMOS_BOOT_TIMEOUT
+    while True:
+        out = vm.ssh(STEAMOS_STATE, timeout=60, log=False).stdout
+        st = dict(l.split("=", 1) for l in out.splitlines() if "=" in l)
+        res["steamos"] = {"expected": [slot, build], **st}
+        if st.get("slot") and (st["slot"], st.get("build")) != (slot, build):
+            raise Failed(f"booted slot {st['slot']} (build {st.get('build')}), not slot {slot} (build {build})")
+        if st.get("selected") == slot and st.get("attempts") == "0" and st.get("boot") == "good":
+            break
+        if time.monotonic() >= deadline:
+            vm.ssh(SBIN + "systemctl --failed --no-pager; systemctl list-jobs --no-pager; cat /esp/SteamOS/conf/*.conf", timeout=60)
+            raise Failed(f"slot {slot}'s boot isn't registered good after {STEAMOS_BOOT_TIMEOUT} s:"
+                         f" next boot {st.get('selected')}, boot-attempts {st.get('attempts')}, see {g.log.name}")
+        if stopping.wait(5):
+            raise Failed("stopped")
+    added = vm.ssh(STEAMOS_SEED, timeout=60).stdout.split()
+    res["steamos"]["added"] = [a for a in added if a.endswith("=added")]
+    if "seed=ok" not in added:
+        raise Failed(f"slot {slot}: its serial console or /etc/bko-slot can't be written; see {g.log.name}")
+    g.note(f"steamos: slot {slot} booted, build {build}, boot-attempts 0; {', '.join(res['steamos']['added']) or 'nothing added'}")
+
+
+def reboot_guest(vm, g) -> None:
+    """Reboot the guest (REBOOT, asked up to five times) and wait for its SSH to come back."""
+    for _ in range(5):
+        if vm.ssh(REBOOT, timeout=30).returncode == 0:
+            break
+        if stopping.wait(10):
+            raise Failed("stopped")
+    else:
+        raise Failed(f"the reboot command failed; see {g.log.name}")
+    vm.type_passphrase()
+    vm.wait_ssh(rebooting=True)
+
+
+def debugger_why(tail: bytes, log: bytes = b"") -> str | None:
+    """Why a guest whose console ends in TAIL never answers again: its kernel
+    waits at its debugger's prompt (DEBUGGER), with the panic that took it
+    there (the last one in TAIL, else in LOG, more of the console); else None."""
+    if not DEBUGGER.search(tail):
+        return None
+    said = PANIC.findall(tail) or PANIC.findall(log)
+    if not said:
+        return "the guest's kernel stopped in its debugger and waits there"
+    return ("the guest's kernel panicked and waits in its debugger (panic: "
+            + said[-1].decode(errors="replace").strip()[:200] + ")")
+
+
+def parse_steps(stdout: str) -> list[str]:
+    """What in-guest.sh says it changed besides packages."""
+    return [m[1].strip() for m in STEP.finditer(stdout)]
+
+
+def listing_lines(text: str) -> set[str] | None:
+    """A listing's lines, or None when it is unknown: says so, is empty, or
+    holds a line of no known type."""
+    lines = {l.strip() for l in text.splitlines() if l.strip()}
+    if not lines or any(l.split()[0] not in LISTING_TYPES for l in lines):
+        return None
+    return lines
+
+
+def merge_decision(before: str, after: str, steps: list[str]) -> dict:
+    """The merge rule.  {decided, why, pkg_changed, steps, unknown, gate}, DECIDED: there is an update to merge."""
+    a, b = listing_lines(before), listing_lines(after)
+    unknown = a is None or b is None
+    changed = not unknown and a != b
+    n = 0 if unknown else len({" ".join(l.split()[:2]) for l in a ^ b})
+    if unknown:
+        why = "a package listing is unknown: merging"
+    elif changed and steps:
+        why = f"{n} package(s) changed and {len(steps)} step(s)"
+    elif changed:
+        why = f"{n} package(s) changed"
+    elif steps:
+        why = f"{len(steps)} step(s): {steps[0]}"
+    else:
+        why = "nothing changed"
+    return {"decided": bool(unknown or changed or steps), "why": why, "pkg_changed": changed, "packages": n,
+            "steps": steps, "unknown": unknown, "gate": None}
+
+
+def hook_status(rc: int, stdout: str) -> dict:
+    """A hook's {rc, sentinel}: SENTINEL, whether its output got to its end."""
+    lines = [l.strip() for l in stdout.splitlines() if l.strip()]
+    return {"rc": rc, "sentinel": bool(lines) and lines[-1] == HOOK_SENTINEL}
+
+
+def hook_problems(hooks: dict) -> list[str]:
+    return [name for name, h in hooks.items() if h["rc"] != 0 or not h["sentinel"]]
+
+
+def run_gate(cmd: str, res_merge: dict, g: Guest) -> None:
+    """--merge-gate: returns to merge; Blocked or Failed not to, RES_MERGE saying which."""
+    try:
+        r = run(["sh", "-c", cmd], timeout=GATE_TIMEOUT, stdin=subprocess.DEVNULL)
+        rc, out = r.returncode, (r.stdout + r.stderr).strip()
+    except subprocess.TimeoutExpired:
+        rc, out = 124, f"timed out after {GATE_TIMEOUT} s"
+    g.log.write(out + "\n")
+    g.note(f"merge gate: exit status {rc}")
+    if rc != 0 and stopping.is_set():
+        raise Failed("stopped")
+    res_merge["gate"] = rc
+    if rc == 0:
+        return
+    res_merge["decided"] = False
+    last = (out.splitlines() or [f"exit status {rc}"])[-1]
+    if rc == GATE_BLOCKED:
+        res_merge["why"] = f"the merge gate blocked it: {last}"
+        raise Blocked(res_merge["why"])
+    res_merge["why"] = f"the merge gate failed (exit status {rc}): {last}"
+    raise Failed(res_merge["why"])
+
+
+# --- Step 4's last check: this host still mounts it --------------------------------
+
+# Why vm-mount can't read a guest of each `uname -s` but Linux (as the
+# make-*.sh scripts say): the check passes these by.  HardenedBSD and GhostBSD
+# say FreeBSD.  Sculpt and Redox never get here: their no-ssh refuses them
+# first (testvm/sculpt-update updates Sculpt, offline; nothing updates Redox).
+NO_HOST_MOUNT = {
+    "FreeBSD": "Linux can't write UFS, and the ZFS pool would have to be imported on this host",
+    "NetBSD": "Linux's ufs driver reads FFSv2 at most, and not through a disklabel or NetBSD's wedges",
+    "OpenBSD": "Linux can't mount OpenBSD's disklabel partitions read-write",
+    "DragonFly": "Linux reads neither disklabel64 nor HAMMER2",
+    "SunOS": "Linux's OpenZFS may refuse an illumos pool, and importing it would mark it as this host's",
+    "Haiku": "Linux has no read-write BFS driver",
+}
+
+
+def key_file(g: Guest) -> Path | None:
+    """What vm-mount --key unlocks the guest's disks with, as holttest1d/ht1.sh
+    picks it: a passphrase typed at boot, or the key file its initramfs
+    unlocks / with (make-bootstrap.sh's LUKS guests), or else the LUKS recovery
+    key of a guest whose TPM unlocks it at boot (aeon: tik's, a passphrase
+    slot of its own)."""
+    names = ("console-passphrase", "zfs-passphrase", "luks-passphrase", "luks-keyfile", "recovery-key")
+    return next((f for n in names if (f := g.dir / n).exists()), None)
+
+
+def as_root(*cmd: str) -> list[str]:
+    """CMD under sudo, within MOUNT_TIMEOUT, with what of vm-mount's environment sudo would drop."""
+    env = [f"{v}={os.environ[v]}" for v in ("VM_MOUNT_NBD", "TMPDIR") if os.environ.get(v)]
+    return ["sudo", "-n", "env", *env, "timeout", "-k", "10", str(MOUNT_TIMEOUT), *cmd]
+
+
+def host_umount(g: Guest, mp: Path) -> str | None:
+    """Undo whatever vm-mount set up at MP, all of it or the part it got to,
+    and remove MP; None, or why that failed."""
+    try:
+        r = run(as_root(str(TESTVM / "vm-umount"), str(mp)), stdin=subprocess.DEVNULL,
+                timeout=MOUNT_TIMEOUT + 30, start_new_session=True)
+        rc, text = r.returncode, (r.stdout + r.stderr).strip()
+    except subprocess.TimeoutExpired:
+        rc, text = 124, f"timed out after {MOUNT_TIMEOUT} s"
+    # "was not mounted by vm-mount": vm-mount undid itself, or never began.
+    if rc != 0 and "was not mounted by vm-mount" not in text:
+        g.log.write(text + "\n")
+        g.note(f"host mount: vm-umount exit status {rc}")
+        return (f"vm-umount {mp} failed ({(text.splitlines() or [f'exit status {rc}'])[-1]}): its nbd devices still"
+                f" hold the image; sudo {TESTVM}/vm-umount {mp} by hand")
+    try:
+        mp.rmdir()
+    except OSError:
+        pass
+    return None
+
+
+def host_mount(g: Guest, overlays: dict[str, str], uname: str) -> dict:
+    """Whether this host can mount the guest as the update left it: each disk
+    its overlay, or the image where nothing wrote, under vm-mount --ro, and
+    whatever was mounted there unmounted again.  {ok, why, mounts, warnings,
+    tail, left, by}: OK None when the check passes the guest by (WHY says
+    why, BY in a word or two), MOUNTS findmnt's TARGET SOURCE FSTYPE lines,
+    WARNINGS what vm-mount skipped (a file system fstab names that isn't on
+    these disks, a RAID it can't read), TAIL vm-mount's last lines when it
+    failed, LEFT why the unmount failed, if it did.  No tree walk: the mount
+    is the test."""
+    rec = {"ok": None, "why": None, "mounts": [], "warnings": [], "tail": [], "left": None, "by": None}
+    system = uname.split()[0] if uname else ""
+    if system != "Linux":
+        rec["why"] = NO_HOST_MOUNT.get(system, f"vm-mount reads only Linux guests' disks, and this is {system or 'unknown'}")
+        rec["by"] = system or "unknown"
+        return rec
+    disks = [overlays.get(g.path(img), g.path(img)) for img in g.images]
+    key = key_file(g)
+    mp = Path(tempfile.mkdtemp(prefix=f"vm-update-mount.{g.name}."))
+    cmd = [str(TESTVM / "vm-mount"), "--ro", *[a for d in disks[1:] for a in ("--disk", d)],
+           *(["--key", str(key)] if key else []), disks[0], str(mp)]
+    g.note(f"host mount: {shlex.join(cmd)}")
+    try:
+        # In a session of its own, as a merge: Ctrl-C lets the mount and
+        # unmount finish (seconds), then stops vm-update.
+        try:
+            r = run(as_root(*cmd), stdin=subprocess.DEVNULL, timeout=MOUNT_TIMEOUT + 30, start_new_session=True)
+            rc, out, err = r.returncode, r.stdout, r.stderr
+        except subprocess.TimeoutExpired:
+            rc, out, err = 124, "", f"timed out after {MOUNT_TIMEOUT} s\n"
+        g.log.write(out + err)
+        g.note(f"host mount: vm-mount exit status {rc}")
+        if rc == 0:
+            f = run(["findmnt", "-R", "-n", "-r", "-o", "TARGET,SOURCE,FSTYPE", str(mp)])
+            rec["mounts"] = [l for l in f.stdout.splitlines() if l.strip()]
+            if not rec["mounts"] or rec["mounts"][0].split()[0] != str(mp):
+                rc, err = 1, f"vm-mount exited 0, but nothing is mounted at {mp}\n"
+        rec["warnings"] = [l.strip() for l in err.splitlines() if l.startswith("vm-mount: ")] if rc == 0 else []
+        if rc != 0 and "but this host has no OpenZFS" in err:
+            # A host's gap, not the update's (cage and copland have none):
+            # the fleet's hosts, which have it, check this guest.
+            rec["why"], rec["by"] = "the guest's pool needs OpenZFS, which this host lacks", "no OpenZFS here"
+        elif rc != 0:
+            rec["ok"] = False
+            rec["tail"] = [l.strip() for l in (out + err).strip().splitlines()][-6:]
+            rec["why"] = f"vm-mount --ro exit status {rc}"
+        else:
+            rec["ok"] = True
+    finally:
+        rec["left"] = host_umount(g, mp)
+    return rec
+
+
+def check_host_mount(g: Guest, res: dict, overlays: dict[str, str], uname: str, try_: bool = False) -> str:
+    """Step 4's last check, with the guest off: the summary's words, or Failed
+    when this host can't mount the updated disks (and so nothing merges)."""
+    res["phase"] = "host-mount"
+    system = uname.split()[0] if uname else ""
+    if system == "Linux":
+        say(g.name, "mounting it here, read-only (vm-mount --ro)")
+    rec = res["host_mount"] = host_mount(g, overlays, uname)
+    if stopping.is_set():
+        raise Failed("stopped")
+    if rec["ok"] is None:
+        g.note(f"host mount: passed by ({rec['why']})")
+        return f"no host mount ({rec['by']})"
+    then = "a real update wouldn't merge it" if try_ else "nothing is merged, and the image stays as it was"
+    if not rec["ok"]:
+        raise Failed(f"this host can no longer mount the updated disk read-only ({rec['why']}): compare.py and the"
+                     f" other tools on the hosts couldn't read it; {then}.  vm-mount said:\n  "
+                     + "\n  ".join(rec["tail"] + ([rec["left"]] if rec["left"] else [])))
+    if rec["left"]:
+        raise Failed(f"this host mounted the updated disk, but not unmounted it: {rec['left']}; {then}")
+    for w in rec["warnings"]:
+        g.note(f"host mount: {w}")
+    g.note(f"host mount: ok, {len(rec['mounts'])} file system(s): " + "; ".join(rec["mounts"]))
+    return f"this host mounts it ({len(rec['mounts'])} file system(s))"
+
+
+# --- One guest, start to end -------------------------------------------------------
+
+def out_dir(name: str, args) -> Path:
+    """Where this guest's run records go."""
+    if args.out:
+        return Path(args.out) if len(args.guests) == 1 else Path(args.out) / name
+    return VMS / name / ".vm-update-last"
+
+
+def new_result(name: str, mode: str) -> dict:
+    return {"guest": name, "mode": mode, "rc": None, "phase": "start", "uname": None,
+            "merge": {"decided": False, "why": None, "pkg_changed": False, "steps": [], "unknown": False, "gate": None},
+            "merged": False, "overlay_mib": None, "overlay_dir": None, "ram_peak_kib": None,
+            "reserved_gib": None, "overrun": False, "overrun_why": None, "generation_before": None,
+            "generation_after": None, "trim_rc": None, "wall_s": None, "tail": [], "hooks": {},
+            "kept_failed": False, "fingerprint": None, "fingerprint_why": None, "host_mount": None,
+            "boot_stalled": None}
+
+
+def write_result(out: Path, res: dict) -> None:
+    tmp = out / "result.json.tmp"
+    tmp.write_text(json.dumps(res, indent=1) + "\n")
+    tmp.replace(out / "result.json")
+
+
+def by_hand_row(res: dict, out: Path, g_note) -> None:
+    """A plain --try or real update's ledger row, valid: false (it ran no Test2
+    checks): best effort, at most 30 s, as ht1-lib.sh's ht_t2_row."""
+    if os.environ.get("T2_CELLS") or res["mode"] not in ("try", "update"):
+        return
+    tool = TESTVM / "test2" / "t2-host"
+    if not tool.is_file():
+        return
+    try:
+        r = run(["timeout", "-k", "5", "30", "python3", "-B", str(tool), "row", "guest", "--by-hand",
+                 "--guest", res["guest"], "--out", str(out), "--mode", res["mode"], "--rc", str(res["rc"])],
+                env=dict(os.environ, T2_WORK=str(WORK)), stdin=subprocess.DEVNULL)
+        note = (r.stdout + r.stderr).strip().splitlines()[-1:] or [f"exit status {r.returncode}"]
+    except OSError as e:
+        note = [str(e)]
+    g_note(f"Test2 ledger row: {note[0][:200]}")
+
+
+def hooks_of(args) -> dict[str, list[tuple[str, Path]]]:
+    """{phase: [(NAME, file)]}: NAME is the file's, less any extension; a
+    second file of that name gets -2, and so on."""
+    out: dict[str, list[tuple[str, Path]]] = {"before": [], "after": []}
+    seen: dict[str, int] = {}
+    for spec in args.hook or ():
+        phase, _, path = spec.partition("=")
+        stem = Path(path).stem
+        seen[stem] = seen.get(stem, 0) + 1
+        out[phase].append((stem if seen[stem] == 1 else f"{stem}-{seen[stem]}", Path(path)))
+    return out
+
+
+def run_hooks(vm: VM, phase: str, hooks: list[tuple[str, Path]], res: dict, out: Path) -> None:
+    for name, path in hooks:
+        res["phase"] = f"{phase}-hook"
+        r = vm.ssh_checked(path.read_text(), HOOK_TIMEOUT)
+        (out / f"hook-{name}.out").write_text(r.stdout, encoding="utf-8")
+        if r.stderr.strip():
+            vm.g.log.write(f"hook {name}'s error output:\n{r.stderr}")
+        res["hooks"][name] = hook_status(r.returncode, r.stdout)
+        vm.g.note(f"hook {name}: exit status {r.returncode}, sentinel {res['hooks'][name]['sentinel']}")
+
+
+def probe(g: Guest, vm: VM, args, hosts: list[str | None], hooks: dict, res: dict, out: Path) -> str:
+    """--probe, with the VM up: the hooks, and the fingerprint if asked for."""
+    run_hooks(vm, "before", hooks["before"], res, out)
+    res["phase"] = "uname"
+    res["uname"] = uname = vm.ssh_checked("uname -sr", 30).stdout.strip()
+    run_hooks(vm, "after", hooks["after"], res, out)
+    msg = f"probed ({uname})"
+    if args.write_fingerprint:
+        res["phase"] = "pkgset"
+        listing = vm.listing()
+        (out / "pkgset-after.txt").write_text(listing, encoding="utf-8")
+        res["phase"] = "dump"
+        dump, why = vm.dump(uname)
+        rec = make_record(g, res, dump, why, listing)
+        generation = generations(g, hosts)         # again: nothing may have moved since the boot
+        res["generation_before"] = res["generation_after"] = generation
+        if rec is not None:
+            write_sidecars(g, hosts, rec, generation, "probe")
+            save_dump(g, generation, dump, listing)
+            msg += f"; fingerprint {rec['holt']['digest'][:12]}"
+        else:
+            msg += f"; no fingerprint: {res['fingerprint_why']}"
+    res["phase"] = "poweroff"
+    vm.poweroff()
+    return msg
+
+
+def real_tree(work: Path) -> bool:
+    return same_path(work, os.path.expanduser("~/backotter-work"))
+
+
+def refuse_on_real_tree() -> None:
+    """A test's T2_HOST_ROOT or T2_WORK with the real tree under this script:
+    someone's test is about to merge into the real fleet."""
+    if not real_tree(WORK):
+        return
+    root = os.environ.get("T2_HOST_ROOT")
+    if root and os.path.realpath(os.path.expanduser(root)) != os.path.realpath(DEFAULT_HOST_ROOT):
+        raise Failed(f"T2_HOST_ROOT={root} with the real tree: a test merges only in a world of its own (BKO_WORK)")
+    work = os.environ.get("T2_WORK")
+    if work and not real_tree(Path(work).expanduser()):
+        raise Failed(f"T2_WORK={work} with the real tree: a test merges only in a world of its own (BKO_WORK)")
+
+
+def refuse_real_update() -> None:
+    if os.path.realpath(TESTVM) != os.path.realpath(WORK / "testvm"):
+        raise Failed(f"a real update runs only from a synced tree: this is {TESTVM}, not {WORK}/testvm")
+    if VMS.is_symlink():
+        raise Failed(f"{VMS} is a link: a real update runs only from a synced tree")
+    refuse_no_vms()
+    refuse_on_real_tree()
+
+
+def refuse_no_vms() -> None:
+    if not VMS.is_dir():
+        raise Failed(f"no {VMS}: nothing here to update (a private copy has none; a world sets BKO_WORK)")
+
+
+def refuse_unaimed_world(others: list[str], lock_elsewhere: bool) -> None:
+    """A tree of its own whose other hosts' path was left to the default,
+    which is the real fleet's: its guards would all pass, for they look at
+    this tree, while its reads and writes went to the real guests over there."""
+    if real_tree(WORK) or os.environ.get("VM_UPDATE_REMOTE_VMS"):
+        return
+    if others or lock_elsewhere:
+        raise Failed(f"BKO_WORK={WORK} with no VM_UPDATE_REMOTE_VMS: on the other hosts that would be the real fleet"
+                     " (name the world's vms/ there, or --hosts '')")
+
+
+def on_first_host() -> bool:
+    return socket.gethostname().split(".")[0].casefold() == ALL_HOSTS[0].split(".")[0].casefold()
+
+
+def fleet_paths() -> tuple[Path, Path]:
+    return VMS / FLEET_LOCK, VMS / FLEET_ROUND
+
+
+def round_name() -> str:
+    try:
+        return fleet_paths()[1].read_text().strip()
+    except OSError:
+        return ""
+
+
+# On the first host, for a driver on another: take the lock on fd 9 and hold
+# it for as long as ssh keeps our stdin open.  $3 -x or -s; $4 how many
+# seconds to wait for it (0: not at all).
+FLEET_SCRIPT = r"""
+exec 9>>"$1"
+if (( ${4:-0} > 0 )); then flock -w "$4" "$3" 9; else flock -n "$3" 9; fi ||
+    { echo "$(cat -- "$2" 2>/dev/null)"; exit 75; }
+echo held
+echo "$(cat -- "$2" 2>/dev/null)"
+exec cat >/dev/null
+"""
+
+
+def fleet_held_error(by: str) -> Failed:
+    return Failed(f"the fleet lock is held, by a by-hand update or a round: {FLEET_ROUND} says {by or 'nothing'}")
+
+
+def take_fleet_lock(shared_run: str | None, wait: int = 0):
+    """The fleet lock for this process's life: exclusive for a by-hand
+    driver, shared for SHARED_RUN's job, which must be that round's.  What
+    keeps it held is returned, to be kept referenced.  WAIT: seconds a
+    driver on another host waits for it (a by-hand --ship, at its step 5)."""
+    if on_first_host():
+        lock, _ = fleet_paths()
+        f = open(lock, "a")
+        try:
+            fcntl.flock(f, (fcntl.LOCK_SH if shared_run else fcntl.LOCK_EX) | fcntl.LOCK_NB)
+        except BlockingIOError:
+            f.close()
+            raise fleet_held_error(round_name())
+        by = round_name()
+        keep = f
+    else:
+        remote = " ".join(shlex.quote(a) for a in ["bash", "-c", FLEET_SCRIPT, "bash", f"{REMOTE_VMS}/{FLEET_LOCK}",
+                                                   f"{REMOTE_VMS}/{FLEET_ROUND}", "-s" if shared_run else "-x", str(wait)])
+        p = subprocess.Popen(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
+                              ALL_HOSTS[0], remote], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE, text=True, start_new_session=True)
+        first = p.stdout.readline().strip()
+        if first != "held":
+            p.stdin.close()
+            err = p.stderr.read().strip()
+            p.wait()
+            if p.returncode == 75 or first:
+                raise fleet_held_error(first)
+            raise Failed(f"taking the fleet lock on {ALL_HOSTS[0]}: {err or f'exit status {p.returncode}'}")
+        by = p.stdout.readline().strip() if shared_run else ""
+        keep = p
+    if shared_run and by != shared_run:
+        raise Failed(f"this job is of round {shared_run}, but the round in progress is {by or 'none'}")
+    return keep
+
+
+# On the fleet's first host, for a --ship driver: the guest's own
+# .vm-update.lock there (Guest's: what a vm-update of the guest on that host,
+# or an image build that boots it, holds), for as long as ssh keeps our stdin
+# open.  $1 the guest's folder.
+GUEST_LOCK_SCRIPT = r"""
+[[ -d $1 ]] || { echo "no $1"; exit 66; }
+exec python3 -I -c '
+import fcntl, sys
+f = open(sys.argv[1] + "/.vm-update.lock", "a")
+try:
+    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    print("busy", flush=True)
+    sys.exit(75)
+print("held", flush=True)
+while sys.stdin.buffer.read(65536):
+    pass
+' "$1"
+"""
+
+
+class RemoteGuestLock:
+    """The per-guest lock of an update that runs on another host than the
+    fleet's (--ship): GUEST's .vm-update.lock on HOST, held from step 1 to the
+    end, so that no two hosts update one guest at once, and no update on
+    HOST (nor a build booting the guest there) runs beside it."""
+
+    def __init__(self, host: str, guest: str):
+        self.host = host
+        remote = " ".join(shlex.quote(a) for a in ["bash", "-c", GUEST_LOCK_SCRIPT, "bash", f"{REMOTE_VMS}/{guest}"])
+        self.proc = subprocess.Popen(["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=15",
+                                      host, remote], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     stderr=subprocess.PIPE, text=True, start_new_session=True)
+        first = self.proc.stdout.readline().strip()
+        if first != "held":
+            self.release()
+            if self.proc.returncode == 75:
+                raise Failed(f"its .vm-update.lock on {host} is held: another vm-update of it (here, there or on"
+                             " another host), or an image build that boots it, is working on it")
+            if self.proc.returncode == 66:
+                raise Failed(f"{host} has no {guest}")
+            raise Failed(f"taking its .vm-update.lock on {host}: "
+                         f"{self.proc.stderr.read().strip() or first or f'exit status {self.proc.returncode}'}")
+
+    def lost(self) -> bool:
+        return self.proc.poll() is not None
+
+    def release(self) -> None:
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+        try:
+            self.proc.wait(30)
+        except subprocess.TimeoutExpired:
+            self.proc.terminate()
+            self.proc.wait()
+
+
+def check_cached_base(g: Guest, state: dict, ref: str) -> None:
+    """--ship's step 1 here: this host's copy of the guest is the fleet's
+    generation STATE, byte for byte (its disks' SHA-256s those REF recorded),
+    so that the overlay made on it merges into REF's image as into its own."""
+    here = read_json(None, g.name, STATE_FILE)
+    gen = (here or {}).get("generation")
+    if gen != state["generation"]:
+        raise Failed(f"this host's copy is at {(gen or 'no generation')[:12]}, {ref}'s at {state['generation'][:12]}:"
+                     f" only a copy of the fleet's generation is updated here (once it is published, vm-store link"
+                     f" {g.name}; else update it on {ref})")
+    sums = {img: sha256_on(None, g.path(img)) for img in g.images}
+    if sums != state.get("sha256"):
+        raise Failed(f"this host's images of {g.name} aren't {ref}'s: their SHA-256s differ from its {STATE_FILE}")
+
+
+def hold_fleet_lock(run_id: str) -> int:
+    """--hold-fleet-lock: EX to be sure nothing else is at work, then the
+    round's name, then SH, which its jobs share."""
+    if not re.fullmatch(r"[A-Za-z0-9._-]+", run_id):
+        print(f"vm-update: not a run id: {run_id}", file=sys.stderr)
+        return 2
+    if not on_first_host():
+        print(f"vm-update: --hold-fleet-lock runs on {ALL_HOSTS[0]}", file=sys.stderr)
+        return 2
+    if not VMS.is_dir():
+        print(f"vm-update: no {VMS}", file=sys.stderr)
+        return 2
+    lock, rnd = fleet_paths()
+    f = open(lock, "a")
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"vm-update: {fleet_held_error(round_name())}", file=sys.stderr)
+        return 75
+    def gone(signum, _frame):
+        raise SystemExit(75)
+
+    old = {s: signal.signal(s, gone) for s in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        tmp = rnd.with_name(rnd.name + ".tmp")
+        tmp.write_text(run_id + "\n")
+        tmp.replace(rnd)
+        try:
+            fcntl.flock(f, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:                # flock converts by letting go first
+            print("vm-update: lost the fleet lock while making it shared", file=sys.stderr)
+            try:                               # held again: the round's name can go
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return 75
+            clear_round(rnd, run_id)
+            return 75
+        try:
+            print("held", flush=True)
+            # A line at least this often, or the driver is gone and the jobs it
+            # started finish by themselves, each holding the lock for its life.
+            while True:
+                if not select.select([0], [], [], HEARTBEAT_TIMEOUT)[0]:
+                    print(f"vm-update: no heartbeat in {HEARTBEAT_TIMEOUT} s; letting go", file=sys.stderr)
+                    return 75
+                if not os.read(0, 4096):
+                    return 0
+        finally:
+            clear_round(rnd, run_id)           # still held (shared): no writer can be at work
+    finally:
+        for s, h in old.items():
+            signal.signal(s, h)
+
+
+def clear_round(rnd: Path, run_id: str) -> None:
+    """The round's name goes when its holder lets go, whatever the cause, so a
+    job of a round whose holder is gone fails the round check instead of
+    passing it on a stale file.  Only while the lock is still held, and only
+    if the file still names RUN; the round's running jobs checked at their
+    start, and keep their shared lock to their end."""
+    try:
+        if rnd.read_text().strip() == run_id:
+            rnd.unlink()
+    except OSError:
+        pass
+
+
+def run_guest(name: str, args, hosts: list[str | None], res: dict, out: Path, hold: list) -> str:
+    g = Guest(name, out, log_here=bool(args.out))
+    hold.append(g)
+    ship = bool(getattr(args, "ship", False))
+    # --ship: HOSTS is the fleet alone, and its first host the one the update
+    # is held to and merged into first; this host's copy is only read.
+    ref = hosts[0] if ship else None
+    mode = "--try" if args.try_ else "--probe" if args.probe else "--ship" if ship else ""
+    g.note(f"vm-update {mode} on {socket.gethostname()}, hosts {[where(h) for h in hosts]}")
+    # A guest whose sshd serves no logins (Redox today), or that has no sshd
+    # (Sculpt: sculpt-update updates it), can't be updated over SSH: refused
+    # at once, rather than after a boot's timeout.
+    no_ssh = g.dir / "no-ssh"
+    if no_ssh.exists():
+        raise Failed(f"no SSH to update it over: {no_ssh.read_text().strip()}")
+    # A guest whose package manager is off by design (TrueNAS: a new boot
+    # environment per update, made by its rebuild; docs/design/truenas.md)
+    # says how it is updated instead.  --probe updates nothing (GuestTest2's
+    # probe cells of these guests: boot, the hooks, uname), so it goes on.
+    no_update = g.dir / "no-vm-update"
+    if no_update.exists() and not args.probe:
+        raise Failed(f"not updated by vm-update: {no_update.read_text().strip()}")
+    if name in NOT_UPDATED and not args.probe:
+        raise Failed(f"not updated by vm-update: {NOT_UPDATED[name]}")
+    # A guest that boots on its own TPM (vm-run-options' --guest-tpm: Aeon's
+    # LUKS2 by systemd-pcrlock) has its disk's key policy in the TPM, which
+    # sdbootutil rewrites when an update brings a new kernel or initrd.  The
+    # run's TPM is a copy, thrown away: merging the disks alone would leave
+    # the master's TPM sealed to the old boot chain, and the guest asking for
+    # its recovery key.  Until a merge carries the TPM too, --try and --probe
+    # only (docs/design/aeon.md, "What A1 found").  Ubuntu Core's uc24-fde
+    # likewise: snapd reseals its keys for a refreshed kernel, base or gadget
+    # and advances the TPM's policy counter, so the merged disk on the
+    # master's TPM would loop in run mode (docs/design/ubuntu-core.md); a
+    # --try still checks that the refreshed guest boots unattended, its
+    # reboots on the run's one copy of the TPM.
+    if "--guest-tpm" in g.options and not (args.try_ or args.probe):
+        raise Failed("boots on its own TPM (--guest-tpm), which vm-update can't merge yet: --try or --probe only")
+    states = None
+    state_now = None
+    if args.try_:
+        # Nothing to check: the images are only read, and a VM writing to
+        # them would keep vm-run from opening them.
+        state_now = read_json(None, name, STATE_FILE)
+    elif args.probe:
+        if args.write_fingerprint:
+            generations(g, hosts)              # before spending a boot on it
+        state_now = read_json(None, name, STATE_FILE)
+    elif ship:
+        hold.append(RemoteGuestLock(ref, name))
+        states = check_hosts(g, hosts, start=False, ref=ref)
+        if states[ref] is None:
+            raise Failed(f"{ref} has no {STATE_FILE} for it: its first update runs on {ref}")
+        check_cached_base(g, states[ref], ref)
+        state_now = states[ref]
+        res["shipped_to"] = ref
+    else:
+        states = check_hosts(g, hosts, start=True)
+        state_now = states[None]
+    res["generation_before"] = res["generation_after"] = state_now["generation"] if state_now else None
+    if stopping.is_set():
+        raise Failed("stopped")
+    hooks = hooks_of(args)
+    res["phase"] = "boot"
+    vm = VM(g, args.memory, args.cpus, guest_vars=args.guest_vars)
+    res["overlay_dir"], res["reserved_gib"] = vm.ram_dir, vm.reserved
+    keep = False
+    try:
+        say(name, f"booting (SSH port {vm.port})")
+        try:
+            vm.wait_ssh(stall_s=BOOT_STALL_S)
+        except Stalled as e:
+            # Nothing has run in it yet: that VM and its writes go, its console is kept
+            # beside the new one's, and the guest boots once more (a second stall is
+            # waited out, as any boot).
+            stalled_log = g.serial_path.with_name(f"{g.serial_path.stem}.stalled{g.serial_path.suffix}")
+            res["boot_stalled"] = f"{e.why}; see {stalled_log}"
+            say(name, f"{e.why}: booting it once more")
+            g.note(f"boot: booting it once more; the stalled boot's console is in {stalled_log.name}")
+            vm.discard()
+            g.serial_path.replace(stalled_log)
+            vm = VM(g, args.memory, args.cpus, guest_vars=args.guest_vars)
+            res["overlay_dir"], res["reserved_gib"] = vm.ram_dir, vm.reserved
+            say(name, f"booting (SSH port {vm.port})")
+            vm.wait_ssh()
+        vm.journal_start()
+        for spec in args.push or ():
+            local, _, remote = spec.partition("=")
+            res["phase"] = "push"
+            if (rc := vm.put(local, remote)) != 0:
+                raise Failed(f"copying {local} to the guest's {remote} failed (exit status {rc})")
+        if args.probe:
+            msg = probe(g, vm, args, hosts, hooks, res, out)
+            res["phase"] = "done"
+            return msg
+        run_hooks(vm, "before", hooks["before"], res, out)
+        res["phase"] = "pkgset"
+        listing_before = vm.listing()
+        (out / "pkgset-before.txt").write_text(listing_before, encoding="utf-8")
+        say(name, "updating")
+        res["phase"] = "update"
+        r = vm.ssh((TESTVM / "update/in-guest.sh").read_text(), timeout=UPDATE_TIMEOUT)
+        first_out = ""
+        if r.returncode == 4 and (m := REBOOT_FIRST.search(r.stdout)) and not stopping.is_set():
+            say(name, f"rebooting before the update: {m[1]}")
+            g.note(f"in-guest.sh asked for a reboot before the update: {m[1]}")
+            res["phase"] = "reboot-first"
+            vm.journal_before_reboot()
+            reboot_guest(vm, g)
+            res["phase"] = "update"
+            first_out = r.stdout                   # its step lines count with the update's
+            r = vm.ssh((TESTVM / "update/in-guest.sh").read_text(), timeout=UPDATE_TIMEOUT)
+        if r.returncode == 3:
+            vm.poweroff()
+            res["phase"] = "done"
+            res["merge"]["why"] = "nothing updates this guest"
+            return "nothing updates this guest: " + (r.stdout.strip().splitlines() or ["?"])[-1]
+        if r.returncode != 0 and stopping.is_set():
+            raise Failed("stopped")                # its ssh died with the VM: no finding about the guest
+        if r.returncode != 0:
+            res["tail"] = (r.stdout + r.stderr).strip().splitlines()[-8:]
+            raise Failed(f"the update failed (exit status {r.returncode}); see {g.log.name}:\n  "
+                         + "\n  ".join(res["tail"]))
+        steps = parse_steps(first_out + r.stdout)
+        tu_default, su_newest = TU_DEFAULT.search(r.stdout), SU_NEWEST.search(r.stdout)
+        steamos = STEAMOS_EXPECT.search(r.stdout)
+        (out / "steps.txt").write_text("".join(f"{s}\n" for s in steps), encoding="utf-8")
+        if stopping.is_set():
+            raise Failed("stopped")
+        say(name, "rebooting")
+        res["phase"] = "reboot"
+        vm.journal_before_reboot()
+        up_before, t_before = vm.uptime(), time.monotonic()
+        reboot_guest(vm, g)
+        # Proof that it did reboot: init is younger than it would be had it
+        # run on.  The slack, for a clock the guest steps as it boots, is
+        # 30 s, but less when that's all the time there was (a quick update).
+        up_after = vm.uptime()
+        if up_before is None or up_after is None:
+            g.note("no ps -o etime here: the reboot is taken from SSH going down and up")
+        elif up_after >= (ran_on := up_before + (time.monotonic() - t_before)) - min(30, ran_on / 2):
+            raise Failed(f"the guest didn't reboot (init has run {up_after} s)")
+        if m := SNAP_PENDING.search(r.stdout):
+            # Ubuntu Core: snapd completes its refresh now, across reboots more if it takes them.
+            say(name, f"waiting for snapd's refresh (change {m[1]}) to settle")
+            res["phase"] = "snapd"
+            snapcore_settle(vm, g, m[1], res)
+        res["uname"] = uname = vm.ssh_checked("uname -sr", 30).stdout.strip()
+        say(name, f"booted again ({uname})")
+        if su_newest:
+            res["phase"] = "sysupdate"
+            sysupdate_check(vm, g, su_newest[1], res)
+        if steamos:
+            res["phase"] = "steamos"
+            steamos_check(vm, g, steamos[1], steamos[2], res)
+        if m := tu_default:
+            # The update's snapshot must be the one booted, and still the
+            # default: health-checker sets the default back to the last good
+            # one, and reboots into that, when a new snapshot fails its first
+            # boot.
+            tu = dict(l.split("=", 1) for l in vm.ssh_checked(TU_BOOTED, 30).stdout.split("\n") if "=" in l)
+            res["tukit"] = {"expected": m[1], **tu}
+            if tu.get("booted") != m[1] or tu.get("default") != m[1]:
+                vm.ssh(SBIN + "journalctl -u health-checker.service --no-pager | tail -n 40", timeout=30)
+                raise Failed(f"booted snapshot {tu.get('booted')} (default {tu.get('default')}), not the update's"
+                             f" {m[1]}: health-checker rolled back? Its journal is in {g.log.name}")
+        run_hooks(vm, "after", hooks["after"], res, out)
+        res["phase"] = "pkgset"
+        listing_after = vm.listing()
+        (out / "pkgset-after.txt").write_text(listing_after, encoding="utf-8")
+        res["merge"] = decision = merge_decision(listing_before, listing_after, steps)
+        g.note(f"merge rule: {decision['why']}")
+
+        if args.try_:
+            res["phase"] = "poweroff"
+            overlays = vm.poweroff()
+            sizes = [os.path.getsize(o) for o in overlays.values()]
+            res["overlay_mib"] = sum(sizes) >> 20
+            would = "nothing to merge"
+            if decision["decided"]:
+                # Only what a real update would merge: without, the image stays.
+                would = f"would merge: {decision['why']}; {check_host_mount(g, res, overlays, uname, try_=True)}"
+            res["phase"] = "done"
+            return (f"updated and rebooted ({uname}); {would}; overlay"
+                    f" {', '.join(f'{s >> 20} MiB' for s in sizes)} thrown away (--try)")
+
+        if not decision["decided"]:
+            # The reboot came first: illumos's and Haiku's package sets change
+            # only with it.  The guest stands as it was: nothing to merge,
+            # but what it is can still be recorded.
+            generation = state_now["generation"]
+            side_now = read_json(ref, name, FP_FILE)
+            if ship and sidecar_current(side_now, generation) and ((side_now.get("holt") or {}).get("digest")):
+                # --ship: the row reads the fingerprint from result.json (the
+                # cache's own sidecar can be of older rules), so name the fleet's.
+                res["fingerprint"] = side_now["holt"]["digest"]
+            if not sidecar_current(side_now, generation):
+                res["phase"] = "dump"
+                dump, why = vm.dump(uname)
+                if (rec := make_record(g, res, dump, why, listing_after)) is not None:
+                    write_sidecars(g, hosts, rec, generation, "update-nochange", ref=ref)
+                    keep_dump(g, ref, generation, dump, listing_after)
+            res["phase"] = "poweroff"
+            vm.poweroff()
+            res["phase"] = "done"
+            return f"updated and rebooted ({uname}); nothing changed; no merge"
+
+        bad = hook_problems(res["hooks"])
+        if bad:
+            decision["decided"] = False
+            decision["why"] = f"no merge: hook(s) {', '.join(bad)} failed or were cut off"
+            raise Blocked(decision["why"])
+        if args.merge_gate:
+            res["phase"] = "gate"
+            write_result(out, res)             # the gate reads the hooks' results here
+            run_gate(args.merge_gate, decision, g)
+
+        res["phase"] = "dump"
+        dump, why = vm.dump(uname)
+        rec = make_record(g, res, dump, why, listing_after)
+        say(name, "trimming")
+        res["phase"] = "trim"
+        # Room it can't hand back only stays allocated, as before: not a failure.
+        trim = (TESTVM / "update/trim.sh").read_text()
+        r = vm.ssh(trim, timeout=TRIM_TIMEOUT)
+        # 255 is ssh's own failure (silent: -q), not trim.sh's, and it
+        # passes: once, ghostbsd26-zfs's connection failed just after boot
+        # where a moment before and six runs since went fine (2026-11).
+        # trim.sh can run twice.
+        if r.returncode == 255 and not stopping.wait(10):
+            g.note("ssh failed (exit status 255); trimming again")
+            r = vm.ssh(trim, timeout=TRIM_TIMEOUT)
+        if stopping.is_set():
+            raise Failed("stopped")
+        res["trim_rc"] = r.returncode
+        if r.returncode != 0:
+            say(name, f"trimming failed (exit status {r.returncode}), see {g.log.name}; going on")
+        say(name, "powering off")
+        res["phase"] = "poweroff"
+        overlays = vm.poweroff()
+        if not overlays or not set(overlays) <= {g.path(img) for img in g.images}:
+            raise Failed(f"vm-run didn't report the overlays: {overlays}")
+        res["overlay_mib"] = sum(os.path.getsize(o) for o in overlays.values()) >> 20
+        # Before anything leaves this host: an update the hosts can't mount
+        # never reaches an image.
+        mounts = check_host_mount(g, res, overlays, uname)
+        res["phase"] = "ship"
+        if ship:
+            if any(callable(getattr(h, "lost", None)) and h.lost() for h in hold[1:]):
+                raise Failed(f"its .vm-update.lock on {ref} was lost (the ssh holding it ended): nothing merged")
+            if not os.environ.get("VM_UPDATE_ROUND"):
+                # By hand, the fleet lock only for the merge: the guest's own
+                # lock kept the update to itself up to here.
+                say(name, f"waiting for the fleet lock on {ref}")
+                hold.append(take_fleet_lock(None, wait=SHIP_FLEET_WAIT))
+        generation = ship_and_commit(g, hosts, overlays, states, rec, dump, listing_after, ref=ref)
+        res["merged"], res["generation_after"] = True, generation
+        res["phase"] = "done"
+        if ship:
+            return f"updated ({uname}), {mounts}, shipped to {ref} and merged on {len(hosts)} host(s) there"
+        return f"updated ({uname}), {mounts}, merged on {len(hosts)} host(s)"
+    except BaseException as e:
+        g.log.write(traceback.format_exc())
+        if vm.overrun:
+            res["overrun"], res["overrun_why"] = True, vm.overrun
+        elif isinstance(e, Exception) and not stopping.is_set():
+            vm.save_journal()                  # a guest still up: its journal up to the failure
+        keep = args.keep_failed and not isinstance(e, Blocked) and not stopping.is_set()
+        res["kept_failed"] = keep
+        raise
+    finally:
+        res["ram_peak_kib"] = vm.peak_kib or tree_kib(vm.ram_dir)
+        vm.discard(keep=keep)
+        if not keep and ram_gib() is not None:
+            remove_empty_ram_dir(g)
+
+
+def arch_hosts(name: str, hosts: list[str | None]) -> list[str | None]:
+    """HOSTS without the other hosts whose architecture isn't guest NAME's (hosts.json's arch; a
+    guest's by its name, hosts.guest_arch): an arm64 guest's copies are never merged on Chopin,
+    nor an amd64 one's on Bigfoot.  None (this host) stays."""
+    return [h for h in hosts if h is None or HOSTS_TABLE.runs_on(name, h)]
+
+
+def update(name: str, args, hosts: list[str | None]) -> str:
+    hosts = arch_hosts(name, hosts)
+    if getattr(args, "ship", False) and not hosts:
+        raise Failed("no fleet host runs this guest's architecture: --ship has nowhere to merge it")
+    sync = getattr(args, "sync_fingerprints", False)
+    if args.status or args.finish or args.reproject or sync:
+        g = Guest(name)
+        what = "--status" if args.status else "--finish" if args.finish else "--reproject" if args.reproject else "--sync-fingerprints"
+        g.note(f"vm-update {what} on {socket.gethostname()}, hosts {[where(h) for h in hosts]}, caches {CACHES}")
+        if args.finish:
+            return finish(g, hosts)
+        if args.reproject:
+            return reproject(g, hosts)
+        if sync:
+            return sync_fingerprints(g)
+        states = check_hosts(g, hosts, start=False)
+        state = states[None]
+        if state is None:
+            return f"not updated by vm-update yet; the images are identical on {len(hosts)} host(s)"
+        for host in hosts:
+            if not sidecar_current(read_json(host, name, STAT_FILE), state["generation"]):
+                write_stat(host, g, state["generation"])   # check_hosts just matched its sha256s
+        return f"update {state['updates']}, generation {state['generation'][:12]}, the same on {len(hosts)} host(s)"
+
+    mode = "try" if args.try_ else "probe" if args.probe else "update"
+    res = new_result(name, mode)
+    if not args.out and not (VMS / name).is_dir():         # the default place for records is in the guest's folder
+        raise Failed(f"no such guest: {VMS / name}")
+    out = out_dir(name, args)
+    out.mkdir(parents=True, exist_ok=True)
+    t0 = time.monotonic()
+    hold: list = []
+    try:
+        msg = run_guest(name, args, hosts, res, out, hold)
+        res["rc"] = 0
+        return msg
+    except BaseException as e:
+        res["rc"] = getattr(e, "rc", 1)
+        if not res["tail"]:
+            res["tail"] = [l.strip() for l in str(e).strip().splitlines()][-8:]
+        raise
+    finally:
+        for h in reversed(hold[1:]):           # --ship's locks on the fleet host, once this guest is done
+            try:
+                if callable(getattr(h, "release", None)):     # RemoteGuestLock
+                    h.release()
+                elif isinstance(h, subprocess.Popen):
+                    h.stdin.close()
+                    h.wait(30)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        res["wall_s"] = round(time.monotonic() - t0, 1)
+        write_result(out, res)
+        if hold:
+            by_hand_row(res, out, hold[0].note)
+
+
+# argparse's usage line: the docstring's Usage paragraph, which test_vm_update holds it to.  Only
+# --help reads the docstring, so that GuestTest2's keys can leave it out (keys.python_code).
+USAGE = """vm-update [--try | --probe | --ship] [--hosts H,...] [--jobs N] [--cpus N] [--memory MB]
+                 [--out DIR] [--hook before=FILE]... [--hook after=FILE]... [--push LOCAL=REMOTE]...
+                 [--write-fingerprint] [--merge-gate CMD] [--keep-failed] [--guest-vars] GUEST...
+       vm-update --status|--finish [--hosts H,...] GUEST...
+       vm-update --reproject [--hosts H,...] GUEST...
+       vm-update --sync-fingerprints [GUEST...]
+       vm-update --hold-fleet-lock RUN"""
+
+
+def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
+        print(__doc__)
+        return 0
+    p = argparse.ArgumentParser(prog="vm-update", usage=USAGE, add_help=False)
+    p.add_argument("--try", dest="try_", action="store_true")
+    p.add_argument("--probe", action="store_true")
+    p.add_argument("--status", action="store_true")
+    p.add_argument("--finish", action="store_true")
+    p.add_argument("--reproject", action="store_true")
+    p.add_argument("--sync-fingerprints", action="store_true")
+    p.add_argument("--hold-fleet-lock", metavar="RUN")
+    p.add_argument("--hosts")
+    p.add_argument("--jobs", type=int, default=3)
+    p.add_argument("--cpus", type=int)
+    p.add_argument("--memory", type=int)
+    p.add_argument("--out")
+    p.add_argument("--hook", action="append")
+    p.add_argument("--push", action="append")
+    p.add_argument("--write-fingerprint", action="store_true")
+    p.add_argument("--merge-gate")
+    p.add_argument("--keep-failed", action="store_true")
+    p.add_argument("--ship", action="store_true")
+    p.add_argument("--guest-vars", action="store_true")
+    p.add_argument("guests", nargs="*")
+    args = p.parse_args()
+    if args.hold_fleet_lock:
+        if args.guests:
+            p.error("--hold-fleet-lock takes no guests")
+        return hold_fleet_lock(args.hold_fleet_lock)
+    sync = args.sync_fingerprints
+    if not args.guests and not sync:
+        p.error("no guests named")
+    if sum([args.try_, args.probe, args.status, args.finish, args.reproject, sync]) > 1:
+        p.error("--try, --probe, --status, --finish, --reproject and --sync-fingerprints don't combine")
+    real_update = not (args.try_ or args.probe or args.status or args.finish or args.reproject or sync)
+    if args.ship and not real_update:
+        p.error("--ship is a real update: not with --try, --probe, --status, --finish or --reproject")
+    if args.ship and args.hosts is not None:
+        p.error("--ship merges on the fleet (testvm/hosts.json's fleet role): it takes no --hosts")
+    for spec in args.hook or ():
+        phase, eq, path = spec.partition("=")
+        if phase not in ("before", "after") or not eq or not os.path.isfile(path):
+            p.error(f"--hook {spec}: before=FILE or after=FILE, of a file that exists")
+    for spec in args.push or ():
+        local, eq, remote = spec.partition("=")
+        if not eq or not remote or not os.path.isfile(local):
+            p.error(f"--push {spec}: LOCAL=REMOTE, of a file that exists")
+    if args.hook and not args.out:
+        p.error("--hook needs --out: that is where its output goes")
+    if args.keep_failed and not (args.try_ or args.probe):
+        p.error("--keep-failed is for --try and --probe: after a failed merge the overlays belong to --finish")
+    if args.guest_vars and (args.status or args.finish or args.reproject or sync):
+        p.error("--guest-vars is for a run that boots the guest: --try, --probe or a real update")
+    if args.merge_gate and not real_update:
+        p.error("--merge-gate is for a real update")
+    if args.write_fingerprint and not (args.probe or real_update):
+        p.error("--write-fingerprint is for --probe or a real update")
+    if (args.status or args.finish or args.reproject or sync) and (args.hook or args.push or args.out):
+        p.error("--status, --finish, --reproject and --sync-fingerprints take no --out, --hook or --push")
+    if sync and args.hosts is not None:
+        p.error("--sync-fingerprints copies to the caches (testvm/hosts.json's cache role): it takes no --hosts")
+    me = socket.gethostname().split(".")[0].casefold()
+    names = ALL_HOSTS if args.hosts is None else [h for h in args.hosts.split(",") if h]
+    others = list(dict.fromkeys(h for h in names if h.split(".")[0].casefold() != me))
+    hosts: list[str | None] = [None, *others]
+    if args.ship:
+        if on_first_host() or len(others) != len(ALL_HOSTS):
+            print(f"vm-update: --ship is for a host that caches the guests, not a fleet host: on"
+                  f" {socket.gethostname()} update them without it", file=sys.stderr)
+            return 2
+        hosts = list(others)                   # the fleet alone: nothing merges on this host
+    CACHES[:] = cache_hosts(args.hosts is not None, others)
+    if sync and not args.guests:
+        args.guests = current_sidecars()
+        if not args.guests:
+            print(f"vm-update: no guest in {VMS} has an {FP_FILE} of its generation")
+    guests = args.guests = list(dict.fromkeys(name.rstrip("/") for name in args.guests))
+    boots = not (args.status or args.finish or args.reproject or sync)
+    if boots and os.environ.get("VM_UPDATE_RAM") and len(guests) > 1:
+        p.error("VM_UPDATE_RAM is one guest's reservation: each guest watches only its own overlays against it")
+
+    # Before anything starts: who may change the fleet, and when.
+    _fleet_lock = None                         # held as long as this function runs
+    round_run = os.environ.get("VM_UPDATE_ROUND")
+    writes_sidecars = args.reproject or (args.probe and args.write_fingerprint)
+    takes_lock = real_update or args.finish
+    try:
+        if real_update:
+            refuse_real_update()
+        elif args.finish:
+            refuse_no_vms()
+        if takes_lock or writes_sidecars or args.status:
+            refuse_unaimed_world(others, takes_lock and not on_first_host())
+        if args.finish or writes_sidecars or sync:
+            refuse_on_real_tree()
+        if sync and not (real_tree(WORK) and on_first_host()):
+            raise Failed("--sync-fingerprints copies the real fleet's sidecars to the real caches:"
+                         f" only on the real tree on {ALL_HOSTS[0]}")
+        # A by-hand --ship takes the fleet lock only for its merge (run_guest);
+        # a round's job holds it shared throughout, as on the fleet.
+        if takes_lock and not (args.ship and not round_run):
+            _fleet_lock = take_fleet_lock(round_run)
+    except Failed as e:
+        print(f"vm-update: {e}", file=sys.stderr)
+        if boots:
+            mode = "try" if args.try_ else "probe" if args.probe else "update"
+            for name in guests:
+                if (VMS / name).is_dir() or args.out:
+                    res = dict(new_result(name, mode), rc=e.rc, tail=str(e).splitlines()[-8:])
+                    try:
+                        out = out_dir(name, args)
+                        out.mkdir(parents=True, exist_ok=True)
+                        write_result(out, res)
+                    except OSError:
+                        pass
+        return e.rc
+
+    # Ctrl-C, a hangup (the SSH session to this host dropped) or TERM stops it.
+    # The handler only counts them, for the loop below to act on: raising from
+    # here, a second signal could land inside the first one's handling and
+    # lose the stop, or end up in a hard exit.  Only a second Ctrl-C (of a human,
+    # who means it) stops at once.
+    asked = [0]
+
+    def on_signal(signum, frame):
+        if signum == signal.SIGHUP:
+            sys.stdout = sys.stderr = open(os.devnull, "w")
+        if signum == signal.SIGINT and asked[0]:
+            try:
+                os.write(2, b"vm-update: stopped at once; VMs may be left running, merges half done\n")
+            except OSError:
+                pass
+            os._exit(130)
+        asked[0] += 1
+    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, on_signal)
+
+    def stop_everything(futures) -> None:
+        stopping.set()
+        try:
+            print("vm-update: stopping: the running VMs are stopped and their overlays deleted;"
+                  " merges under way finish (Ctrl-C again to stop at once)", file=sys.stderr)
+        except OSError:
+            pass
+        for fut in futures:
+            fut.cancel()
+        vms = list(running)
+        for vm in vms:                         # all at once, then wait
+            vm.signal()
+        for vm in vms:
+            vm.kill()
+
+    results = {}
+    failures: dict[str, int] = {}
+    with concurrent.futures.ThreadPoolExecutor(max(1, args.jobs)) as pool:
+        futures = {pool.submit(update, name, args, hosts): name for name in guests}
+        pending = set(futures)
+        while pending:
+            if asked[0] and not stopping.is_set():
+                stop_everything(futures)
+            done, pending = concurrent.futures.wait(pending, timeout=0.5)
+            for fut in done:
+                name = futures[fut]
+                if fut.cancelled():
+                    continue
+                try:
+                    results[name] = (True, fut.result())
+                except Failed as e:
+                    results[name] = (False, str(e))
+                    failures[name] = e.rc
+                except Exception as e:
+                    results[name] = (False, f"{type(e).__name__}: {e}")
+                    failures[name] = 1
+                say(name, ("" if results[name][0] else "FAILED: ") + results[name][1])
+    print()
+    for name in guests:
+        ok, msg = results.get(name, (False, "not run"))
+        print(f"{'ok    ' if ok else 'FAILED'} {name}: {msg.splitlines()[0]}")
+    if all(results.get(name, (False,))[0] for name in guests):
+        return 0
+    # One guest: its own status (10: a blocked merge, 4: an overlay lost).
+    if OverlayLost.rc in failures.values():
+        return OverlayLost.rc
+    return failures.get(guests[0], 1) if len(guests) == 1 else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,2427 @@
+//! The Restore with its Cancel?, Done and Failure (rescue-screens.md,
+//! sections 9, 10a and 10b), a stage's help, and the restore log
+//! (rescue-tui.md, RT12).
+//!
+//! - The runs are Review's (`App::reviewed`): one `--through close
+//!   --commit --expect-plan`, or Start again's three, or Try again's and
+//!   Install without an entry's stage by stage.  Each is started on its
+//!   own (sys.rs's `How`): detached in a real restore (`systemd-run`,
+//!   else a session of its own), a direct child in a dry run, its events
+//!   to a 0600 file in the session's directory, followed a tick at a time
+//!   (at most EVENTS_PER_TICK) by demo.rs's `Follow`.
+//! - A dry run stops its child at once unless `start` says `dry_run` true
+//!   and `commit` false, or once a command runs (holt-json.md, "The
+//!   flow" 6).  A restore whose `start` doesn't say `commit` true, or names
+//!   another plan's hash or bko-holt's version, isn't the run asked for:
+//!   Failure, never Done (Principle 6).
+//! - Cancel asks first; Stop sends SIGTERM to load's pid as its lock
+//!   names it (pid and start time), checked against `start`'s pid, never a
+//!   group (J7); a dry run's child, ours and not reaped, by its pid.
+//! - Done only when every run ended 0 with every stage it named through;
+//!   anything else is Failure, with the stage's help.  Try again runs
+//!   status's `next` to `close` a stage at a time, within this session
+//!   (J14 interim: after a reboot only Start again).
+//! - The log (bko-holt's own, `start.log`) is saved on the stick, gzipped,
+//!   in the machine's `restore-logs/` (the newest LOGS_KEPT kept, at most
+//!   LOG_GZ_MAX), and in RAM; a dry run writes nothing to the stick.
+//! - A log whose stamp isn't later than every other log there removes
+//!   none (holt-json.md's open question 26): a clock is wrong, this
+//!   computer's or the one that saved the later log, and "newest" can't be
+//!   told.  The end screen says so, with the latest stamp, or in short
+//!   when its box has no room (`fit_log`).  The log just written is never
+//!   removed.  A log from the future stops the removal until it is copied
+//!   off, so there may be more than LOGS_KEPT.
+//! - While a detached load runs, the session's files are kept for it
+//!   (`Session::keep`) and `run.json` beside the sessions says where, so a
+//!   bko-rescue started again follows it and wipes them once it is gone.
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use crate::demo::{self, Failure, Follow, State};
+use crate::json;
+use crate::term::profile::Os;
+use crate::text::{cap, Clean};
+use crate::ui::{Act, Answer, Button, Chrome, Message, Progress, Question, TextView, Tick, Ui};
+
+use super::holt_args::{HoltCmd, Load, Stage};
+use super::plan::{self, Plan, STAGES};
+use super::strings as s;
+use super::sys::{self, Cmd, How, Running};
+use super::{time, wait, write_new, App, Go, Step};
+
+fn o(x: &str) -> Clean {
+    Clean::ours(x)
+}
+
+// Buttons.
+pub(crate) const B_CANCEL: usize = 60;
+pub(crate) const B_LOG: usize = 61;
+pub(crate) const B_HELP: usize = 62;
+pub(crate) const B_TRY: usize = 63;
+pub(crate) const B_POWER: usize = 64;
+pub(crate) const B_RESTART: usize = 65;
+pub(crate) const B_REPORT: usize = 66;
+pub(crate) const B_RAW: usize = 67;
+pub(crate) const B_FIX: usize = 68;
+pub(crate) const B_STOP: usize = 69;
+pub(crate) const B_LEAVE: usize = 70;
+pub(crate) const B_COMMANDS: usize = 71;
+pub(crate) const B_ANYWAY: usize = 72;
+pub(crate) const B_FOLLOW: usize = 73;
+
+/// The most of the events file read at each look (rescue-tui.md: the
+/// follower reads 4 MiB a tick).
+pub const EVENTS_PER_TICK: usize = 4 * 1024 * 1024;
+/// How often the screen looks at the events.
+pub const TICK_MS: u64 = 250;
+/// The log view's lines (rescue-screens.md, "9. Restore": its last 200).
+pub const LOG_LINES: usize = 200;
+/// What of a log is read for the view.
+pub const LOG_VIEW_MAX: usize = 512 * 1024;
+/// The restore log on the stick: at most this much compressed, the newest
+/// LOGS_KEPT kept (stick-config.md, "Restore logs"), or more under a wrong
+/// clock (`logs_to_remove`).
+pub const LOG_GZ_MAX: u64 = 2 * 1024 * 1024;
+pub const LOGS_KEPT: usize = 10;
+/// What of bko-holt's log is saved, at most, before compressing.
+pub const LOG_READ_MAX: usize = 32 * 1024 * 1024;
+/// Where restore logs go on the stick, under the machine's folder.
+pub const LOGS_DIR: &str = "restore-logs";
+/// Time left is the rate over this long (rescue-screens.md, "9. Restore":
+/// "the rate over the last minute of `progress`").
+pub const RATE_WINDOW_MS: u64 = 60_000;
+/// Lines of a stage's error Failure shows; Raw output has the rest.
+pub const ERROR_LINES: usize = 6;
+/// The boot loader's programs whose failure in the boot stage Help offers
+/// "Install without an entry" for (rescue-screens.md, "A stage's command
+/// failed"), beside holt's own `efi_vars`.
+pub const BOOT_PROGRAMS: &[&str] = &["grub-install", "grub2-install", "efibootmgr"];
+/// A dry run's Done offers Leave and the commands, never Restart or Power
+/// off: `sudo bko-rescue --dry-run` runs on installed systems too (a
+/// default taken: the mock is a restore's).
+pub const DRY_RUN_RESTARTS: bool = false;
+/// The file beside the sessions that says a detached load is running,
+/// and in which session's files.
+pub const RUN_JSON: &str = "run.json";
+/// The most of run.json read.
+const RUN_JSON_MAX: usize = 64 * 1024;
+/// The most of bko-holt's lock read.
+const LOCK_MAX: usize = 4096;
+
+/// Each platform's restart and power off (*Check* each on the images at
+/// RT13).
+pub fn restart_argv(os: Os) -> &'static [&'static str] {
+    match os {
+        Os::Linux | Os::Illumos => &["reboot"],
+        // (-q: no asking the running programs first, as the launcher's
+        // menu restarts: no desktop here to answer them.)
+        Os::Haiku => &["shutdown", "-r", "-q"],
+        _ => &["shutdown", "-r", "now"],
+    }
+}
+
+pub fn power_off_argv(os: Os) -> &'static [&'static str] {
+    match os {
+        Os::Linux | Os::Illumos => &["poweroff"],
+        Os::Haiku => &["shutdown", "-q"],
+        Os::OpenBsd => &["shutdown", "-hp", "now"],
+        Os::MacOs => &["shutdown", "-h", "now"],
+        _ => &["shutdown", "-p", "now"],
+    }
+}
+
+/// The problems whose key is asked for again after the wipe (open
+/// question 25): a passphrase, or a kept header's.
+pub const KEYS_ASKED_AGAIN: &[&str] = &["key_needed", "kept_header_key_needed"];
+
+/// What runs once the keys asked for again are typed (`App::key_retry`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retry {
+    /// Failure's Try again.
+    Again,
+    /// Install without an entry.
+    NoEntry,
+}
+
+/// A stage on the screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mark {
+    Waiting,
+    Running,
+    Done,
+    /// A dry run's: its commands would run.
+    Would,
+    Skipped,
+    Failed,
+    Stopped,
+}
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub name: String,
+    pub mark: Mark,
+    pub took_ms: Option<u64>,
+    /// A dry run's commands that would run.
+    pub would: usize,
+    /// A dry run's restore stage: what its archiver, run read-only, says
+    /// a restore would copy (holt-json.md's open question 5).
+    pub would_restore: Option<demo::WouldRestore>,
+}
+
+/// How the runs ended.
+#[derive(Clone, Debug)]
+pub enum End {
+    Done,
+    Stopped { stage: Option<String> },
+    Failed { stage: Option<String>, code: String, what: String, failure: Option<Box<Failure>> },
+    /// The run stopped after partitioning for a restart (bko-holt's
+    /// `restart_needed`, exit 6: Haiku sees new partitions only at boot);
+    /// after it, Go on carries on from NEXT.
+    Restart { next: String },
+}
+
+/// Where the restore log went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LogAt {
+    /// On the stick: the machine's folder and the file's name there; and,
+    /// when another log there is stamped as late or later (a wrong clock:
+    /// holt-json.md's open question 26), this log's stamp and the latest
+    /// other, and no log was removed.
+    Stick { dir: String, file: String, clock: Option<(String, String)> },
+    /// In RAM only, and why not on the stick.
+    Ram { path: String, why: String },
+    None(String),
+}
+
+/// One `bko-holt load` running, or ended, and what its events said.
+pub struct Run {
+    job: Box<dyn Running>,
+    pub follow: Follow,
+    buf: Vec<u8>,
+    t0: Instant,
+    drained: bool,
+    pub exit: Option<Option<i32>>,
+    pub events: PathBuf,
+    /// The plan hash it was given (`--expect-plan`), and whether it was to
+    /// commit: what its `start` must say.
+    expect: Option<String>,
+    commit: bool,
+    dry_run: bool,
+    /// It was stopped by us for not being the run asked for.
+    killed: Option<String>,
+    /// Its `keys_done` came and the secrets were wiped (`wipe_at_keys_done`).
+    keys_wiped: bool,
+}
+
+impl Run {
+    fn ms(&self) -> u64 {
+        u64::try_from(self.t0.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn pid(&self) -> Option<u32> {
+        self.follow.pid.and_then(|p| u32::try_from(p).ok())
+    }
+
+    /// One look: whether it ended, then new events (read after the end
+    /// is seen, so a read to the end after it has every event).  A dry
+    /// run that isn't one is stopped at once.
+    fn poll(&mut self) {
+        if !self.drained {
+            if self.exit.is_none() {
+                self.exit = self.job.ended(self.pid());
+            }
+            let at_end = if self.follow.error.is_some() {
+                true
+            } else {
+                self.buf.clear();
+                let end = self.job.read(&mut self.buf, EVENTS_PER_TICK);
+                let ms = self.ms();
+                self.follow.feed(&self.buf, ms);
+                end
+            };
+            if self.dry_run && self.killed.is_none() {
+                let why = self.follow.error.as_ref().map(|e| e.as_str().to_string()).or_else(|| self.follow.not_dry().map(|_| s::NOT_ASKED.to_string()));
+                if let Some(w) = why {
+                    self.killed = Some(w);
+                    self.job.kill();
+                    self.exit = self.job.ended(self.pid());
+                }
+            }
+            if self.exit.is_some() && at_end {
+                self.drained = true;
+            }
+        }
+    }
+
+    fn finished(&self) -> bool {
+        self.drained
+    }
+
+    /// holt-json.md's open question 25 (approved 2026-12-10 by the user):
+    /// once its `keys_done` came, the session's secret files (DIRS: ours,
+    /// and an earlier bko-rescue's when following its run) are wiped, at
+    /// the look that read it, before the boot stage goes on to the
+    /// restored system's programs.  Once a run.
+    fn wipe_at_keys_done(&mut self, dirs: &[PathBuf]) {
+        if self.follow.keys_done && !self.keys_wiped {
+            self.keys_wiped = true;
+            for d in dirs {
+                sys::wipe_secrets(d);
+            }
+        }
+    }
+}
+
+/// The Restore: its runs, the one running, the stages as shown.
+pub struct Restore {
+    pub runs: Vec<Load>,
+    pub next: usize,
+    pub run: Option<Run>,
+    pub rows: Vec<Row>,
+    pub t0: Instant,
+    /// When it began, by the system's clock (seconds), and how long it
+    /// took (ms): Done's "in 36 min".
+    pub began: i64,
+    pub took_ms: Option<u64>,
+    pub stop_asked: bool,
+    pub end: Option<End>,
+    pub log: Option<LogAt>,
+    /// The last run's events and stderr, for Failure's raw output and the
+    /// report.
+    pub last: Option<Follow>,
+    pub stderr: Vec<Clean>,
+    pub events: Option<PathBuf>,
+    /// Commands a dry run showed, every run's.
+    pub would: usize,
+    pub cmds: Vec<Clean>,
+    samples: VecDeque<(u64, u64)>,
+    /// Followed from an earlier bko-rescue's run.json: its session's
+    /// directory, wiped once it ends; no Try again.
+    pub attached: Option<PathBuf>,
+}
+
+impl Restore {
+    /// Its runs, and the stages as they were before them (`before`: a
+    /// resume's, Try again's): the rest wait.
+    pub fn new(runs: Vec<Load>, before: &[(String, Mark)]) -> Restore {
+        let rows = STAGES
+            .iter()
+            .map(|n| Row { name: n.to_string(), mark: before.iter().find(|(d, _)| d == n).map_or(Mark::Waiting, |x| x.1), took_ms: None, would: 0, would_restore: None })
+            .collect();
+        Restore {
+            runs,
+            next: 0,
+            run: None,
+            rows,
+            t0: Instant::now(),
+            began: 0,
+            took_ms: None,
+            stop_asked: false,
+            end: None,
+            log: None,
+            last: None,
+            stderr: Vec::new(),
+            events: None,
+            would: 0,
+            cmds: Vec::new(),
+            samples: VecDeque::new(),
+            attached: None,
+        }
+    }
+
+    /// The rows, with the running run's stages over them.
+    fn merged(&self) -> Vec<Row> {
+        let mut rows = self.rows.clone();
+        if let Some(r) = &self.run {
+            merge(&mut rows, &r.follow, r.ms());
+        }
+        rows
+    }
+
+    /// The stage where it stopped: the one that failed, ran, or came next.
+    fn stage_at(&self) -> Option<String> {
+        let rows = self.merged();
+        rows.iter()
+            .find(|r| matches!(r.mark, Mark::Failed | Mark::Running | Mark::Stopped))
+            .or_else(|| rows.iter().find(|r| r.mark == Mark::Waiting))
+            .map(|r| r.name.clone())
+    }
+
+    /// Time left from the copy's rate over the last minute.
+    fn left(&mut self, bytes: Option<u64>, total: Option<u64>, ms: u64) -> Option<String> {
+        let (b, t) = (bytes?, total?);
+        if self.samples.back().is_none_or(|x| x.1 != b) {
+            self.samples.push_back((ms, b));
+        }
+        while self.samples.front().is_some_and(|x| ms.saturating_sub(x.0) > RATE_WINDOW_MS) && self.samples.len() > 2 {
+            self.samples.pop_front();
+        }
+        let (&(t0, b0), &(t1, b1)) = (self.samples.front()?, self.samples.back()?);
+        if t1 <= t0 || b1 <= b0 {
+            return None;
+        }
+        let rate = (b1 - b0) as f64 / (t1 - t0) as f64;
+        let left_ms = t.saturating_sub(b) as f64 / rate;
+        let min = (left_ms / 60_000.0).ceil() as u64;
+        Some(if min <= 1 && left_ms < 60_000.0 { s::LESS_THAN_A_MINUTE.to_string() } else { s::minutes_left(min) })
+    }
+}
+
+/// A Follow's stages over the rows: what it ran, skipped or failed.
+fn merge(rows: &mut [Row], f: &Follow, ms: u64) {
+    for st in &f.stages {
+        let Some(r) = rows.iter_mut().find(|r| r.name == row_of(st.name.as_str())) else { continue };
+        let mark = match st.state {
+            State::Waiting => continue,
+            // Done by an earlier run of this restore (Start again's
+            // partition, then `--through close`): a skip of it as done
+            // doesn't untick it.
+            State::Skipped if r.mark == Mark::Done => continue,
+            State::Running if f.stopped == Some(true) || f.ended.is_some() => Mark::Stopped,
+            State::Running => Mark::Running,
+            State::Done => Mark::Done,
+            State::Would => Mark::Would,
+            State::Skipped => Mark::Skipped,
+            // Not plainly done: shown as skipped, never ticked.
+            State::SkippedWhy => Mark::Skipped,
+            State::Failed => Mark::Failed,
+        };
+        r.mark = mark;
+        r.would = st.would;
+        if st.would_restore.is_some() {
+            r.would_restore = st.would_restore.clone();
+        }
+        r.took_ms = match mark {
+            Mark::Running => Some(ms.saturating_sub(st.from_ms)),
+            _ => st.took_ms,
+        };
+    }
+}
+
+/// The stages before status's `next`, as a resume's runs leave them:
+/// done where status says `done`, else not ticked (Principle 6).
+pub fn before_next(st: &plan::Status, next: &str) -> Vec<(String, Mark)> {
+    STAGES.iter().take_while(|x| **x != next).map(|x| (x.to_string(), if st.done(x) { Mark::Done } else { Mark::Skipped })).collect()
+}
+
+/// The rows Go on's runs (status's `resume.stages`) don't run, as they
+/// leave them: done where status says `done`, else not ticked.  `open`
+/// runs on assemble's row (it opens what assemble made).
+pub fn before_go_on(st: &plan::Status) -> Vec<(String, Mark)> {
+    let runs = |x: &str| st.resume_stages.iter().any(|r| r == x || (r == "open" && x == "assemble"));
+    STAGES.iter().filter(|x| !runs(x)).map(|x| (x.to_string(), if st.done(x) { Mark::Done } else { Mark::Skipped })).collect()
+}
+
+/// A stage's row: `open`'s is assemble's (it opens what assemble made).
+fn row_of(name: &str) -> &str {
+    if name == "open" { "assemble" } else { name }
+}
+
+/// Whether a new plan writes only the disks confirmed on Review, each the
+/// same disk (its size, model, link and serial): Err says which isn't.  On
+/// OpenBSD and NetBSD a disk's serial is its disklabel's DUID, which the
+/// partition stage writes (holt-json.md, "What RT10j found"): once
+/// partition is done (`duid_written`) it may differ, nothing else.
+pub fn same_disks(confirmed: &[plan::Disk], p: &Plan, duid_written: bool) -> Result<(), String> {
+    for pair in &p.disks {
+        let Some(t) = &pair.target else { continue };
+        let node = Clean::line(&t.node, 64).as_str().to_string();
+        let Some(c) = p.candidate(&t.node) else { return Err(s::moved_unknown(&node)) };
+        let Some(k) = confirmed.iter().find(|k| k.node == c.node) else {
+            if t.will_erase || !t.writes.is_empty() {
+                return Err(s::moved_new(&node));
+            }
+            continue;
+        };
+        let what = if k.size_bytes != c.size_bytes {
+            Some(s::WORD_SIZE)
+        } else if k.model != c.model {
+            Some(s::WORD_MODEL)
+        } else if k.by_id != c.by_id || k.path != c.path {
+            Some(s::WORD_LINK)
+        } else if k.serial != c.serial && !duid_written {
+            Some(s::WORD_SERIAL)
+        } else {
+            None
+        };
+        if let Some(w) = what {
+            return Err(s::moved_what(&node, w));
+        }
+    }
+    Ok(())
+}
+
+/// What the tail of an events file says: load's pid (from its `start`,
+/// when the tail has it) and whether its `end` came.  A tail that isn't
+/// the whole file begins mid-line: that line is left out.
+fn scan_tail(b: &[u8], whole: bool) -> (Option<u64>, bool) {
+    let (mut pid, mut ended) = (None, false);
+    let mut lines = b.split(|&c| c == b'\n');
+    if !whole {
+        lines.next();
+    }
+    for l in lines {
+        let Some(v) = std::str::from_utf8(l).ok().and_then(|x| json::parse(x.trim()).ok()) else { continue };
+        match v.get_str("event") {
+            Some("start") => pid = v.get_u64("pid"),
+            Some("end") => ended = true,
+            _ => {}
+        }
+    }
+    (pid, ended)
+}
+
+/// The boot loader's help's why and what to do, by the mode this computer
+/// was started in as the plan says (`here.boot_mode`): on a UEFI start
+/// the variables may still be read-only (`efi_vars`, `here.efivars`
+/// false).
+pub fn boot_why(mode: Option<&str>, efivars: Option<bool>, code: &str) -> (&'static str, &'static str) {
+    let unwritable = code == "efi_vars" || efivars == Some(false);
+    match mode {
+        Some("bios") => (s::BOOT_WHY_BIOS, s::BOOT_TODO_BIOS),
+        Some("uefi") if unwritable => (s::BOOT_WHY_READ_ONLY, s::BOOT_TODO_UEFI),
+        Some("uefi") => (s::BOOT_WHY_UEFI, s::BOOT_TODO_UEFI),
+        // The plan doesn't say: as its variables are.
+        _ if unwritable => (s::BOOT_WHY_BIOS, s::BOOT_TODO_BIOS),
+        _ => (s::BOOT_WHY_UEFI, s::BOOT_TODO_UEFI),
+    }
+}
+
+/// The progress screen as the Restore shows it, its text and gauge
+/// aside.
+fn progress_of(full: bool, dry: bool, host: &str) -> Progress {
+    // Plain mode's first line is the screen's name, as its transcript.
+    let title = if !full { s::SCR_RESTORE.to_string() } else if dry { s::dry_title(host) } else { s::restoring_title(host) };
+    let mut p = Progress::new(Chrome::new(o(s::SCR_RESTORE), Clean::line(&title, cap::LINE)), Clean::default());
+    if full {
+        p.after = o(if dry { s::DRY_AFTER } else { s::RESTORE_AFTER });
+        p.buttons = vec![Button::other(s::BTN_CANCEL, None, B_CANCEL)];
+        p.hidden = vec![Button::other(s::BTN_LOG, Some('l'), B_LOG)];
+        p.chrome.keys = Some(o(s::RESTORE_KEYS));
+    } else {
+        p.buttons = vec![Button::other(s::BTN_STOP_PLAIN, Some('c'), B_CANCEL)];
+        p.hidden = vec![Button::other(s::BTN_LOG, Some('l'), B_LOG)];
+    }
+    p
+}
+
+/// `2 s`, `21 min`, `1 h 5 min`.
+pub fn dur(ms: u64) -> String {
+    let s = ms / 1000;
+    if s < 120 {
+        format!("{s} s")
+    } else if s < 3600 * 2 {
+        format!("{} min", s / 60)
+    } else {
+        format!("{} h {} min", s / 3600, s / 60 % 60)
+    }
+}
+
+/// A stage's plain words; the assemble stage's from what it runs.
+pub fn label(name: &str, assemble: &[String]) -> String {
+    if name == "assemble" {
+        let enc = assemble.iter().any(|p| matches!(p.as_str(), "cryptsetup" | "geli" | "bioctl"));
+        let raid = assemble.iter().any(|p| matches!(p.as_str(), "mdadm" | "pvcreate" | "vgcreate" | "lvcreate" | "zpool" | "vgchange" | "lvchange"));
+        return match (enc, raid) {
+            (false, true) => "Set up RAID and volumes",
+            (true, true) => "Set up RAID and encryption",
+            _ => "Set up encryption",
+        }
+        .to_string();
+    }
+    demo::stage_label(name).map_or_else(|| Clean::line(name, 32).as_str().to_string(), str::to_string)
+}
+
+fn mark_word(m: Mark) -> &'static str {
+    match m {
+        Mark::Waiting => "[ ]",
+        Mark::Running => "[>]",
+        Mark::Done => "[x]",
+        Mark::Would => "[~]",
+        Mark::Skipped => "[-]",
+        Mark::Failed | Mark::Stopped => "[!]",
+    }
+}
+
+/// A dry run's stage: "would run 12 commands", or the restore's figures
+/// where its archiver ran read-only ("would restore 184,233 files, 41.7
+/// GB").
+fn would_words(r: &Row) -> String {
+    r.would_restore.as_ref().and_then(demo::WouldRestore::words).unwrap_or_else(|| s::would_run(r.would))
+}
+
+/// The stages, a row each, as the Restore mock draws them.
+fn rows_text(rows: &[Row], assemble: &[String]) -> String {
+    let mut t = String::new();
+    for r in rows {
+        let after = match r.mark {
+            Mark::Waiting => String::new(),
+            Mark::Running => s::running_for(&dur(r.took_ms.unwrap_or(0))),
+            Mark::Done => r.took_ms.map(dur).unwrap_or_default(),
+            Mark::Would => would_words(r),
+            Mark::Skipped => s::NOTHING_TO_DO.to_string(),
+            Mark::Failed => s::FAILED_WORD.to_string(),
+            Mark::Stopped => s::STOPPED_WORD.to_string(),
+        };
+        let row = format!("  {} {:<26}{after}", mark_word(r.mark), label(&r.name, assemble));
+        t.push_str(row.trim_end());
+        t.push('\n');
+    }
+    t
+}
+
+/// Plain mode's: only the stages begun, `[x] Make partitions: done in 2 s`.
+fn rows_plain(rows: &[Row], assemble: &[String]) -> String {
+    let mut t = String::new();
+    for r in rows {
+        let l = label(&r.name, assemble);
+        let line = match r.mark {
+            Mark::Waiting => continue,
+            Mark::Running => s::plain_started(&l),
+            Mark::Done => r.took_ms.map_or_else(|| l.clone(), |ms| s::done_in(&l, &dur(ms))),
+            Mark::Would => format!("{l}: {}", would_words(r)),
+            Mark::Skipped => format!("{l}: {}", s::NOTHING_TO_DO),
+            Mark::Failed => format!("{l}: {}", s::FAILED_WORD),
+            Mark::Stopped => format!("{l}: {}", s::STOPPED_WORD),
+        };
+        t.push_str(&format!("{} {line}\n", mark_word(r.mark)));
+    }
+    t
+}
+
+/// Done's and Failure's stages, two a row (rescue-screens.md, 10a, 10b).
+fn rows_two(rows: &[Row], assemble: &[String], took: Option<&str>) -> String {
+    let cells: Vec<String> = rows.iter().map(|r| format!("{} {}", mark_word(r.mark), label(&r.name, assemble))).collect();
+    let mut t = String::new();
+    let mut i = 0;
+    while i < cells.len() {
+        let last = i + 2 >= cells.len();
+        let mut line = match cells.get(i + 1) {
+            Some(b) => format!("  {:<30}{b}", cells[i]),
+            None => format!("  {}", cells[i]),
+        };
+        if let (true, Some(d)) = (last, took) {
+            let w = line.chars().count();
+            line.push_str(&" ".repeat(51usize.saturating_sub(w).max(2)));
+            line.push_str(&s::in_time(d));
+        }
+        t.push_str(&line);
+        t.push('\n');
+        i += 2;
+    }
+    t
+}
+
+/// bko-holt's lock: its pid and start time (J8).
+pub fn read_lock(b: &[u8]) -> Option<(u32, Option<String>)> {
+    let v = json::parse(std::str::from_utf8(b).ok()?.trim()).ok()?;
+    let pid = u32::try_from(v.get_u64("pid")?).ok()?;
+    Some((pid, v.get_str("start").map(str::to_string)))
+}
+
+/// An absolute path with no `..`: one bko-holt named that may be read.
+fn plain_path(p: &str) -> bool {
+    p.starts_with('/') && !p.split('/').any(|c| c == "..") && !p.contains('\0') && p.len() < 4096
+}
+
+/// A name that can be a folder on the stick: an install ID.
+fn plain_name(x: &str) -> bool {
+    !x.is_empty() && x.len() <= 64 && x != "." && x != ".." && x.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+impl App {
+    fn assemble(&self) -> Vec<String> {
+        self.plan.as_ref().map(|p| p.assemble.clone()).unwrap_or_default()
+    }
+
+    // ---- 9. Restore ----
+
+    pub(crate) fn restore_screen(&mut self, ui: &mut dyn Ui) -> Go {
+        // Back from the keys asked for again after the wipe: with each
+        // typed, the run is made again; else Failure, as it was.
+        if let Some(retry) = self.key_retry.take() {
+            let need = std::mem::take(&mut self.need_keys);
+            if need.iter().all(|n| self.keys.iter().any(|(_, names, _)| names.contains(n))) {
+                let g = match retry {
+                    Retry::Again => self.try_again(ui),
+                    Retry::NoEntry => self.no_entry(ui),
+                };
+                if g != Go::Stay {
+                    return g;
+                }
+            }
+        }
+        if self.restore.is_none() {
+            if self.reviewed.is_empty() {
+                return Go::Back;
+            }
+            // Go on's runs begin at status's next: the stages before it
+            // are as status says.
+            let before = match (self.resume, self.status.as_ref()) {
+                (Some(true), Some(st)) if !st.resume_stages.is_empty() => before_go_on(st),
+                (Some(true), Some(st)) => st.next.as_deref().map(|n| before_next(st, n)).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            let mut r = Restore::new(self.reviewed.clone(), &before);
+            r.began = self.sys.now();
+            self.restore = Some(r);
+        }
+        loop {
+            if self.restore.is_none() {
+                return Go::Back;
+            }
+            if self.restore.as_ref().is_some_and(|r| r.end.is_some()) {
+                return self.end_screen(ui);
+            }
+            if self.restore.as_ref().is_some_and(|r| r.run.is_none()) {
+                if let Some(g) = self.replan_after_wipe(ui) {
+                    return g;
+                }
+                self.start_next();
+                continue;
+            }
+            match self.follow(ui) {
+                Some(g) => return g,
+                None => self.run_ended(),
+            }
+        }
+    }
+
+    /// Go on's stages run one by one, each with the secrets Review had:
+    /// once boot's `keys_done` wiped them, close's run would still name
+    /// the password file gone (bko-holt: "--password-file ...: isn't
+    /// there", RT14 haiku6 rt17e).  The runs left, if any carries a secret,
+    /// are made again from a new plan with none (`full_load` after the
+    /// wipe), as Try again does: the same disks (`same_disks`), else
+    /// Disks; the keys a plan still asks for, typed again.  None: on.
+    fn replan_after_wipe(&mut self, ui: &mut dyn Ui) -> Option<Go> {
+        if !self.secrets_wiped {
+            return None;
+        }
+        let r = self.restore.as_ref()?;
+        let left = r.runs.get(r.next..).unwrap_or_default();
+        let secret = |l: &Load| l.repo.is_some() || l.password_file.is_some() || l.ssh_key.is_some() || !l.key_files.is_empty();
+        if !left.iter().any(secret) {
+            return None;
+        }
+        let stages: Vec<Stage> = left.iter().map(|l| l.stage.clone()).collect();
+        let erase = left.iter().any(|l| !l.erase.is_empty());
+        let removable = left.iter().any(|l| l.removable);
+        let mut pl = self.review_load(Stage::Plan, erase)?;
+        pl.removable = removable;
+        let p = match self.plan_run(ui, &pl, s::PLANNING_REVIEW) {
+            Ok(p) => p,
+            Err(g) => return Some(if g == Go::Back { Go::Stay } else { g }),
+        };
+        let duid = matches!(self.wh.os, Os::OpenBsd | Os::NetBsd);
+        if let Err(what) = same_disks(&self.confirmed, &p, duid) {
+            return Some(self.disks_moved(ui, what));
+        }
+        if let Some(g) = self.keys_again(&p, Retry::Again) {
+            return Some(g);
+        }
+        let runs: Vec<Load> = stages.into_iter().map(|x| pl.run_of(x, &p.plan_sha256)).collect();
+        self.plan = Some(p);
+        let r = self.restore.as_mut()?;
+        r.runs.truncate(r.next);
+        r.runs.extend(runs);
+        None
+    }
+
+    /// Start the next run, or, with none left, end Done.
+    fn start_next(&mut self) {
+        let now = self.sys.now();
+        let Some(r) = self.restore.as_mut() else { return };
+        let Some(l) = r.runs.get(r.next).cloned() else {
+            r.end = Some(End::Done);
+            r.took_ms = Some(u64::try_from(now.saturating_sub(r.began)).unwrap_or(0).saturating_mul(1000));
+            self.restore_ended();
+            return;
+        };
+        r.next += 1;
+        r.stop_asked = false;
+        let dry = self.opts.dry_run;
+        let n = r.next;
+        if let Some(f) = self.holt_lack(&HoltCmd::Load(&l)) {
+            self.fail_now(s::NOT_STARTED, s::holt_lacks_what(s::lacks_words(f)));
+            return;
+        }
+        let Some(mut cmd) = self.holt_cmd(&HoltCmd::Load(&l)) else {
+            self.fail_now(s::NOT_STARTED, s::holt_missing("bko-holt"));
+            return;
+        };
+        cmd.timeout_ms = u64::MAX;
+        let events = self.session.path(&format!("events-{n}"));
+        let stderr = self.session.path(&format!("stderr-{n}"));
+        sys::wipe_file(&events);
+        sys::wipe_file(&stderr);
+        let how = if dry { How::Child } else { How::Detached };
+        match self.sys.start_load(cmd, how, &events, &stderr) {
+            Ok(job) => {
+                if job.detached() {
+                    // Its key files and password outlive us, as it does.
+                    self.session.keep = Some(None);
+                    self.write_run_json(&events, &stderr, None);
+                }
+                let run = Run {
+                    job,
+                    follow: Follow::new(),
+                    buf: Vec::new(),
+                    t0: Instant::now(),
+                    drained: false,
+                    exit: None,
+                    events: events.clone(),
+                    expect: l.expect_plan.clone(),
+                    commit: l.commit && !dry,
+                    dry_run: dry,
+                    killed: None,
+                    keys_wiped: false,
+                };
+                if let Some(r) = self.restore.as_mut() {
+                    r.events = Some(events);
+                    r.run = Some(run);
+                }
+            }
+            Err(e) => self.fail_now(s::NOT_STARTED, e),
+        }
+    }
+
+    fn fail_now(&mut self, what: &str, why: String) {
+        if let Some(r) = self.restore.as_mut() {
+            let stage = r.stage_at();
+            r.end = Some(End::Failed { stage, code: "not_started".into(), what: format!("{what}: {}", Clean::line(&why, cap::PROBLEM).as_str()), failure: None });
+        }
+        self.restore_ended();
+    }
+
+    /// The progress screen until the run ends (None), or an answer that
+    /// leaves it.
+    fn follow(&mut self, ui: &mut dyn Ui) -> Option<Go> {
+        let full = ui.full_screen();
+        let dry = self.opts.dry_run;
+        let host = self.restore_host();
+        let assemble = self.assemble();
+        let mut p = progress_of(full, dry, &host);
+        loop {
+            {
+                let r = self.restore.as_mut()?;
+                p.text = screen_text(r, &assemble, full, &host, dry);
+            }
+            let a = {
+                let mut dirs = vec![self.session.dir.clone()];
+                let r = self.restore.as_mut()?;
+                dirs.extend(r.attached.clone());
+                let assemble = &assemble;
+                let host = &host;
+                let mut tick = || {
+                    let Some(run) = r.run.as_mut() else { return Tick::Done };
+                    run.poll();
+                    run.wipe_at_keys_done(&dirs);
+                    if run.finished() {
+                        return Tick::Done;
+                    }
+                    let ms = run.ms();
+                    let (bytes, total, pct) = (run.follow.bytes, run.follow.total, run.follow.pct());
+                    let mut fig = run.follow.figures().as_str().to_string();
+                    if let Some(l) = r.left(bytes, total, ms) {
+                        fig = if fig.is_empty() { l } else if full { format!("{fig}   {l}") } else { format!("{fig}, {l}") };
+                    }
+                    Tick::At { text: Some(screen_text(r, assemble, full, host, dry)), pct, line: Clean::line(&fig, cap::LINE), next_ms: TICK_MS }
+                };
+                ui.progress(&p, &mut tick)
+            };
+            self.keys_wiped_now();
+            self.keep_for_run();
+            match a {
+                Answer::Ok(()) => {
+                    if self.restore.as_ref().and_then(|r| r.run.as_ref()).is_some_and(Run::finished) {
+                        return None;
+                    }
+                }
+                Answer::Button(B_CANCEL) => {
+                    if let Some(g) = self.cancel(ui) {
+                        return Some(g);
+                    }
+                }
+                Answer::Button(B_LOG) => {
+                    if let Some(g) = self.log_view(ui) {
+                        return Some(g);
+                    }
+                }
+                // A signal, or plain mode: the run goes on (a detached
+                // one outlives us; a dry run's child is stopped with the
+                // session).
+                Answer::Quit => return Some(Go::Quit),
+                Answer::Plain => return Some(Go::Plain),
+                Answer::Shell => return Some(Go::Shell),
+                _ => {}
+            }
+        }
+    }
+
+    /// The host the restore is of: the machine's, else the run's own.
+    fn restore_host(&self) -> String {
+        if self.chosen().is_some() || self.host.is_some() {
+            return self.host_name();
+        }
+        self.restore
+            .as_ref()
+            .and_then(|r| r.run.as_ref().and_then(|x| x.follow.hostname.clone()).or_else(|| r.last.as_ref().and_then(|f| f.hostname.clone())))
+            .map_or_else(|| "this machine".to_string(), |h| h.as_str().to_string())
+    }
+
+    /// The session keeps its files while a detached load runs, and
+    /// run.json says its pid once it is known.
+    fn keep_for_run(&mut self) {
+        let Some(run) = self.restore.as_ref().and_then(|r| r.run.as_ref()) else { return };
+        if !run.job.detached() {
+            return;
+        }
+        let pid = run.pid();
+        if self.session.keep == Some(None) && pid.is_some() {
+            self.session.keep = Some(pid);
+            let (e, st) = (run.events.clone(), self.session.path(&format!("stderr-{}", self.restore.as_ref().map_or(0, |r| r.next))));
+            self.write_run_json(&e, &st, pid);
+        }
+    }
+
+    /// `run.json`, beside the sessions: where a detached load's events are,
+    /// and its session (rescue-tui.md: a restarted bko-rescue "finds load
+    /// still running and carries on here").
+    fn write_run_json(&mut self, events: &Path, stderr: &Path, pid: Option<u32>) {
+        let base = self.sys.run_base();
+        let install = self.chosen().map(|m| m.install_id.clone()).unwrap_or_default();
+        let doc = crate::json::Obj::new()
+            .set("format", "bko-rescue-run")
+            .set("session", self.session.dir.display().to_string())
+            .set("events", events.display().to_string())
+            .set("stderr", stderr.display().to_string())
+            .set("pid", pid.map(u64::from))
+            .set("host", self.host_name())
+            .set("install_id", install)
+            .build();
+        let tmp = base.join(format!("{RUN_JSON}.{}", std::process::id()));
+        sys::wipe_file(&tmp);
+        if write_new(&tmp, doc.compact().as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, base.join(RUN_JSON));
+        }
+    }
+
+    /// Cancel?: Keep going (the focus, and Esc) or Stop.
+    fn cancel(&mut self, ui: &mut dyn Ui) -> Option<Go> {
+        let dry = self.opts.dry_run;
+        let host = self.restore_host();
+        let copying = self.restore.as_ref().and_then(|r| r.stage_at()).as_deref() == Some("restore");
+        let (title, text) = if dry { (s::DRY_STOP_TITLE, s::DRY_STOP_TEXT.to_string()) } else { (s::STOP_TITLE, s::stop_text(&host, copying)) };
+        let mut m = Message::new(Chrome::ours(s::SCR_RESTORE, title), Clean::text(&text, cap::PROBLEM));
+        // Esc is Keep going: it is the Back of this box.
+        m.buttons = vec![Button::new(s::BTN_KEEP_GOING, Some('k'), Act::Back), Button::other(s::BTN_STOP, None, B_STOP)];
+        m.chrome.keys = Some(o(s::STOP_KEYS));
+        match ui.message(&m) {
+            Answer::Button(B_STOP) => {}
+            Answer::Back | Answer::Ok(()) | Answer::Button(_) => return None,
+            a => return Some(Go::of(a)),
+        }
+        match self.stop_load() {
+            Ok(()) => {
+                if let Some(r) = self.restore.as_mut() {
+                    r.stop_asked = true;
+                }
+                None
+            }
+            Err(why) => {
+                let m = Message::new(Chrome::ours(s::SCR_RESTORE, s::STOP_FAILED_TITLE), Clean::text(&s::stop_failed(&why), cap::PROBLEM));
+                match ui.message(&m) {
+                    Answer::Ok(()) | Answer::Back => None,
+                    a => Some(Go::of(a)),
+                }
+            }
+        }
+    }
+
+    /// SIGTERM to load (J7): the pid its lock names, which must be the
+    /// one its `start` said, and on Linux of the start time the lock
+    /// recorded; a dry run's child (no lock: its runs don't commit) by
+    /// its pid, ours and not reaped.
+    fn stop_load(&mut self) -> Result<(), String> {
+        let run_dir = self.run_dir.clone();
+        let dry = self.opts.dry_run;
+        let Some(run) = self.restore.as_mut().and_then(|r| r.run.as_mut()) else { return Ok(()) };
+        run.poll();
+        if run.finished() {
+            return Ok(());
+        }
+        let pid = run.pid().ok_or(s::STOP_NO_PID)?;
+        if dry || !run.commit {
+            return if run.job.term(pid) { Ok(()) } else { Err(s::STOP_NOT_SENT.to_string()) };
+        }
+        let lock = run_dir.map(|d| d.join("load.lock")).and_then(|p| self.sys.read(&p, LOCK_MAX)).and_then(|b| read_lock(&b)).ok_or(s::STOP_NO_LOCK)?;
+        if lock.0 != pid {
+            return Err(s::STOP_LOCK_OTHER.to_string());
+        }
+        if let (Some(want), Some(got)) = (&lock.1, self.sys.proc_start(pid)) {
+            if *want != got {
+                return Err(s::STOP_LOCK_OTHER.to_string());
+            }
+        }
+        let run = self.restore.as_mut().and_then(|r| r.run.as_mut()).ok_or(s::STOP_NOT_SENT)?;
+        if run.job.term(pid) {
+            Ok(())
+        } else {
+            Err(s::STOP_NOT_SENT.to_string())
+        }
+    }
+
+    /// `l`: bko-holt's log, its last lines; a dry run's, the commands
+    /// shown so far.
+    fn log_view(&mut self, ui: &mut dyn Ui) -> Option<Go> {
+        let dry = self.opts.dry_run;
+        let lines = self.log_lines();
+        let mut v = TextView::new(Chrome::ours(s::SCR_RESTORE, if dry { s::DRY_LOG_TITLE } else { s::LOG_TITLE }), lines);
+        v.buttons.push(Button::back());
+        match ui.view(&v) {
+            Answer::Ok(()) | Answer::Back => None,
+            a => Some(Go::of(a)),
+        }
+    }
+
+    fn log_lines(&self) -> Vec<Clean> {
+        let Some(r) = self.restore.as_ref() else { return Vec::new() };
+        let f = r.run.as_ref().map(|x| &x.follow).or(r.last.as_ref());
+        let mut cmds: Vec<Clean> = r.cmds.clone();
+        if let Some(run) = &r.run {
+            cmds.extend(run.follow.cmds.iter().cloned());
+        }
+        if self.opts.dry_run {
+            let n = cmds.len().saturating_sub(demo::CMDS_MAX);
+            return cmds.split_off(n);
+        }
+        let log = f.and_then(|f| f.log.clone()).filter(|p| plain_path(p));
+        let text = log.and_then(|p| self.sys.read_tail(Path::new(&p), LOG_VIEW_MAX));
+        match text {
+            Some(b) => {
+                let t = String::from_utf8_lossy(&b).to_string();
+                let all: Vec<&str> = t.lines().collect();
+                all[all.len().saturating_sub(LOG_LINES)..].iter().map(|l| Clean::line(l, cap::LOG_LINE)).collect()
+            }
+            None => vec![o(s::LOG_NONE)],
+        }
+    }
+
+    /// A run ended: what it says, then the next run, or the end.
+    fn run_ended(&mut self) {
+        self.keys_wiped_now();
+        let version = self.version.clone();
+        let Some(r) = self.restore.as_mut() else { return };
+        let Some(run) = r.run.take() else { return };
+        let verdict = judge(&run, version.as_deref());
+        // Start again's `--only close` first only lets go of what is open:
+        // Finish is ticked by the run that ends the restore, not by it.
+        let close = Stage::Only("close".to_string());
+        let prelim = verdict.is_none() && r.next < r.runs.len() && r.next.checked_sub(1).and_then(|i| r.runs.get(i)).is_some_and(|l| l.stage == close);
+        if !prelim {
+            merge(&mut r.rows, &run.follow, run.ms());
+        }
+        r.would += run.follow.would;
+        r.cmds.extend(run.follow.cmds.iter().cloned());
+        r.stderr = String::from_utf8_lossy(&run.job.stderr()).lines().map(|l| Clean::line(l, cap::LOG_LINE)).collect();
+        r.last = Some(run.follow);
+        match verdict {
+            None => {}
+            Some(End::Stopped { stage }) => {
+                let stage = stage.or_else(|| r.stage_at());
+                for row in &mut r.rows {
+                    if Some(&row.name) == stage.as_ref() && matches!(row.mark, Mark::Running | Mark::Waiting) {
+                        row.mark = Mark::Stopped;
+                    }
+                }
+                r.end = Some(End::Stopped { stage });
+            }
+            Some(End::Failed { stage, code, what, failure }) => {
+                let stage = stage.or_else(|| r.stage_at());
+                r.end = Some(End::Failed { stage, code, what, failure });
+            }
+            Some(End::Restart { next }) => r.end = Some(End::Restart { next }),
+            Some(End::Done) => {}
+        }
+        if r.end.is_some() {
+            let now = self.sys.now();
+            if let Some(r) = self.restore.as_mut() {
+                r.took_ms = Some(u64::try_from(now.saturating_sub(r.began)).unwrap_or(0).saturating_mul(1000));
+            }
+            self.restore_ended();
+        }
+    }
+
+    /// The running run's `keys_done` came: its secrets wiped (also when no
+    /// look of the progress screen took it), and the session forgets them,
+    /// so nothing passes them again (`secrets_wiped`).
+    fn keys_wiped_now(&mut self) {
+        let mut dirs = vec![self.session.dir.clone()];
+        let Some(r) = self.restore.as_mut() else { return };
+        dirs.extend(r.attached.clone());
+        let Some(run) = r.run.as_mut() else { return };
+        run.wipe_at_keys_done(&dirs);
+        if !run.keys_wiped {
+            return;
+        }
+        self.secrets_wiped = true;
+        self.keys.clear();
+        self.password = None;
+        self.ssh_key = None;
+    }
+
+    /// The runs are over: the session's files are its own again, the log
+    /// saved.
+    fn restore_ended(&mut self) {
+        self.session.keep = None;
+        let base = self.sys.run_base();
+        let ours = std::fs::read(base.join(RUN_JSON)).ok().is_some_and(|b| String::from_utf8_lossy(&b).contains(&self.session.dir.display().to_string()));
+        if ours {
+            let _ = std::fs::remove_file(base.join(RUN_JSON));
+        }
+        if let Some(d) = self.restore.as_mut().and_then(|r| r.attached.take()) {
+            sys::end_session(&d);
+            let _ = std::fs::remove_file(base.join(RUN_JSON));
+        }
+        let at = self.save_log();
+        if let Some(r) = self.restore.as_mut() {
+            r.log = Some(at);
+        }
+    }
+
+    // ---- The restore log ----
+
+    /// bko-holt's log, gzipped, into RAM and onto the stick's machine
+    /// folder.
+    fn save_log(&mut self) -> LogAt {
+        if self.opts.dry_run {
+            return LogAt::None(s::REPORT_DRY_RUN.to_string());
+        }
+        let Some(src) = self.restore.as_ref().and_then(|r| r.last.as_ref()).and_then(|f| f.log.clone()).filter(|p| plain_path(p)) else {
+            return LogAt::None(s::LOG_NO_HOLT_LOG.to_string());
+        };
+        let Some(mut data) = self.sys.read_tail(Path::new(&src), LOG_READ_MAX) else { return LogAt::None(s::LOG_NOT_READ.to_string()) };
+        let dir = self.sys.run_base().join(LOGS_DIR);
+        if let Err(e) = sys::own_dir(&dir, None) {
+            return LogAt::None(e.to_string());
+        }
+        let stamp = time::stamp_z(self.sys.now());
+        let mut file = dir.join(format!("{stamp}.log"));
+        // gzip in place, a smaller tail each time it is too big.
+        for _ in 0..8 {
+            sys::wipe_file(&file);
+            let gz = dir.join(format!("{stamp}.log.gz"));
+            sys::wipe_file(&gz);
+            if write_new(&file, &data).is_err() {
+                return LogAt::None(s::LOG_NOT_READ.to_string());
+            }
+            let Some(gzip) = self.sys.which("gzip") else { break };
+            let mut c = Cmd::new(&gzip, vec!["-n".into(), "-9".into(), file.as_os_str().to_owned()]);
+            c.timeout_ms = 120_000;
+            let out = wait(self.sys.start(c), &mut *self.sys);
+            let size = std::fs::metadata(&gz).map(|m| m.len()).ok();
+            match size {
+                Some(n) if out.code == Some(0) && n <= LOG_GZ_MAX => {
+                    file = gz;
+                    break;
+                }
+                Some(_) if out.code == Some(0) && data.len() > 64 * 1024 => {
+                    sys::wipe_file(&gz);
+                    let keep = data.len() / 2;
+                    data = data.split_off(data.len() - keep);
+                }
+                _ => {
+                    sys::wipe_file(&gz);
+                    break;
+                }
+            }
+        }
+        let name = file.file_name().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+        let ram = file.display().to_string();
+        let install = self.chosen().map(|m| m.install_id.clone()).filter(|x| plain_name(x));
+        let Some(id) = install else { return LogAt::Ram { path: ram, why: s::LOG_NO_FOLDER.to_string() } };
+        let rel = format!("backotter/machines/{id}/{LOGS_DIR}");
+        match self.save_to_stick_dir(&file, &rel, Some(LOGS_KEPT)) {
+            Ok((_, pruned)) => LogAt::Stick { dir: format!("backotter/machines/{id}"), file: format!("{LOGS_DIR}/{name}"), clock: pruned.clock },
+            Err(why) => LogAt::Ram { path: ram, why },
+        }
+    }
+
+    // ---- 10a. Done, 10b. Failure ----
+
+    fn end_screen(&mut self, ui: &mut dyn Ui) -> Go {
+        match self.restore.as_ref().and_then(|r| r.end.clone()) {
+            Some(End::Done) if self.opts.dry_run => self.dry_done(ui),
+            Some(End::Done) => self.done(ui),
+            Some(End::Restart { next }) => self.restart_to_go_on(ui, &next),
+            Some(e) => self.failure(ui, e),
+            None => Go::Stay,
+        }
+    }
+
+    /// The log's words for an end screen, the longest first: the screen
+    /// takes the first that fits its box (`fit_log`).  AT_LENGTH gives the
+    /// path first (Failure).  A wrong clock's words (open question 26)
+    /// take the path's place, then go short, then go: the screen's last
+    /// line (Done's "Remove the stick") must never be cut for them.
+    fn log_words(&self, at_length: bool) -> Vec<String> {
+        let host = self.restore_host();
+        match self.restore.as_ref().and_then(|r| r.log.clone()) {
+            Some(LogAt::Stick { clock: Some((new, latest)), .. }) => {
+                let on = s::log_on_stick(&host);
+                let long = s::logs_clock(&super::report::stamp_words(&new), &super::report::stamp_words(&latest));
+                vec![format!("{on}  {long}"), format!("{on}  {}", s::LOGS_CLOCK_SHORT), on]
+            }
+            Some(LogAt::Stick { dir, file, .. }) if at_length => vec![s::log_on_stick_at(&host, &dir, &file), s::log_on_stick(&host)],
+            Some(LogAt::Stick { .. }) => vec![s::log_on_stick(&host)],
+            Some(LogAt::Ram { path, why }) => vec![s::log_in_ram(Clean::line(&path, cap::LINE).as_str(), Clean::line(&why, cap::LINE).as_str())],
+            Some(LogAt::None(why)) => vec![s::log_none(Clean::line(&why, cap::LINE).as_str())],
+            None => vec![String::new()],
+        }
+    }
+
+    fn done(&mut self, ui: &mut dyn Ui) -> Go {
+        let full = ui.full_screen();
+        let host = self.restore_host();
+        let r = self.restore.as_ref().expect("a restore ended");
+        let assemble = self.assemble();
+        let took = r.took_ms.map(dur);
+        let mut head = if full { rows_two(&r.rows, &assemble, took.as_deref()) } else { rows_plain(&r.rows, &assemble) };
+        head.push('\n');
+        if !self.keys.is_empty() {
+            head.push_str(s::DONE_PASSPHRASE);
+            head.push_str("\n\n");
+        }
+        let after = self.after_first();
+        if !after.is_empty() {
+            head.push_str(s::AFTER_FIRST);
+            for a in &after {
+                head.push('\n');
+                head.push_str(a);
+            }
+            head.push_str("\n\n");
+        }
+        let tail = s::remove_stick(&host);
+        let text = fit_log(full, self.log_words(false), |log| format!("{head}{log}\n\n{tail}"));
+        let mut m = Message::new(Chrome::new(o(s::SCR_DONE), Clean::line(&s::done_title(&host), cap::LINE)), Clean::text(&text, cap::PROBLEM * 2));
+        m.buttons = vec![Button::other(s::BTN_RESTART, None, B_RESTART), Button::shell(), Button::other(s::BTN_POWER_OFF, None, B_POWER)];
+        m.chrome.keys = Some(o(s::DONE_KEYS));
+        loop {
+            match ui.message(&m) {
+                Answer::Button(B_RESTART) => {
+                    if let Some(g) = self.restart(ui) {
+                        return g;
+                    }
+                }
+                Answer::Button(B_POWER) => {
+                    if let Some(g) = self.power_off(ui) {
+                        return g;
+                    }
+                }
+                // No Back: nothing is left to go back to.
+                Answer::Back | Answer::Ok(()) | Answer::Button(_) => {}
+                a => return Go::of(a),
+            }
+        }
+    }
+
+    /// "After the first start": the tokens to enrol again, the
+    /// filesystems made anew (rescue-screens.md, 10a: from `tokens` and
+    /// `notes`).
+    fn after_first(&self) -> Vec<String> {
+        let mut v = Vec::new();
+        if let Some(p) = &self.plan {
+            for (c, k) in &p.tokens {
+                let c = Clean::line(c, 64).as_str().to_string();
+                v.push(match k.as_str() {
+                    "systemd-tpm2" | "tpm2" => s::token_tpm2(&c),
+                    "systemd-fido2" | "fido2" => s::token_fido2(&c),
+                    k => s::token_other(&c, Clean::line(k, 32).as_str()),
+                });
+            }
+            for (m, t) in &self.reformat {
+                let was = p.reformat.iter().find(|r| r.mount == *m).map(|r| super::review::fs_name(&r.kind)).unwrap_or_default();
+                v.push(s::reformat_after(Clean::line(m, 64).as_str(), &super::review::fs_name(t), &was));
+            }
+        }
+        v
+    }
+
+    fn dry_done(&mut self, ui: &mut dyn Ui) -> Go {
+        let full = ui.full_screen();
+        let host = self.restore_host();
+        let r = self.restore.as_ref().expect("a restore ended");
+        let assemble = self.assemble();
+        let mut text = if full { rows_two(&r.rows, &assemble, None) } else { rows_plain(&r.rows, &assemble) };
+        text.push('\n');
+        // The figures where the archiver ran read-only (open question 5);
+        // nothing from a stick's bko-holt before it.
+        let figures = r.rows.iter().find_map(|x| x.would_restore.as_ref()).and_then(|w| w.figures().map(|x| (x, w.not_run)));
+        text.push_str(&s::dry_done(r.would, figures.as_ref().map(|(x, n)| (x.as_str(), *n))));
+        let mut m = Message::new(Chrome::new(o(s::SCR_DONE), Clean::line(&s::dry_done_title(&host), cap::LINE)), Clean::text(&text, cap::PROBLEM));
+        m.buttons = vec![Button::other(s::BTN_SHOW_COMMANDS, Some('l'), B_COMMANDS), Button::other(s::BTN_LEAVE, None, B_LEAVE), Button::shell()];
+        if DRY_RUN_RESTARTS {
+            m.buttons.push(Button::other(s::BTN_RESTART, None, B_RESTART));
+        }
+        m.chrome.keys = Some(o(s::DRY_DONE_KEYS));
+        loop {
+            match ui.message(&m) {
+                Answer::Button(B_COMMANDS) => {
+                    if let Some(g) = self.log_view(ui) {
+                        return g;
+                    }
+                }
+                Answer::Button(B_LEAVE) => return Go::Exit(0),
+                Answer::Back | Answer::Ok(()) | Answer::Button(_) => {}
+                a => return Go::of(a),
+            }
+        }
+    }
+
+    /// 10c. Restart to go on (RT14): the run stopped after partitioning,
+    /// as bko-holt does on Haiku, which sees new partitions only at boot.
+    /// Nothing failed: the stages so far, what to do, the stage Go on
+    /// carries on from (NEXT, bko-holt's), and Restart (the stick stays
+    /// in: it starts bko-rescue again, whose Resume offers Go on), Shell
+    /// and Power off.  The session's secrets are wiped and forgotten
+    /// first, as at any end: on Haiku they are in RAM (`session_base`), so
+    /// the restart would lose them anyway, and Go on asks for what it
+    /// still needs.  (bko-holt's own files in its `RUN_DIR`, its partition
+    /// records and marks, are on the boot volume and last.)
+    fn restart_to_go_on(&mut self, ui: &mut dyn Ui, next: &str) -> Go {
+        let full = ui.full_screen();
+        let r = self.restore.as_ref().expect("a restore ended");
+        let assemble = self.assemble();
+        let mut text = if full { rows_two(&r.rows, &assemble, None) } else { rows_plain(&r.rows, &assemble) };
+        text.push('\n');
+        text.push_str(s::RESTART_TEXT);
+        text.push_str(&s::restart_goes_on(&label(next, &assemble)));
+        let mut m = Message::new(Chrome::ours(s::SCR_RESTART, s::RESTART_TITLE), Clean::text(&text, cap::PROBLEM * 2));
+        m.buttons = vec![Button::other(s::BTN_RESTART, None, B_RESTART), Button::shell(), Button::other(s::BTN_POWER_OFF, None, B_POWER)];
+        m.chrome.keys = Some(o(s::RESTART_KEYS));
+        loop {
+            match ui.message(&m) {
+                Answer::Button(B_RESTART) => {
+                    self.forget_secrets();
+                    if let Some(g) = self.off(ui, restart_argv(self.wh.os), s::BTN_RESTART) {
+                        return g;
+                    }
+                }
+                Answer::Button(B_POWER) => {
+                    self.forget_secrets();
+                    if let Some(g) = self.power_off(ui) {
+                        return g;
+                    }
+                }
+                Answer::Back | Answer::Ok(()) | Answer::Button(_) => {}
+                a => return Go::of(a),
+            }
+        }
+    }
+
+    /// The session's secret files wiped and forgotten, before a restart
+    /// or a power off from Restart to go on.
+    fn forget_secrets(&mut self) {
+        sys::wipe_secrets(&self.session.dir);
+        self.secrets_wiped = true;
+        self.keys.clear();
+        self.password = None;
+        self.ssh_key = None;
+    }
+
+    /// Restart: the stick still in is said first, with Restart anyway.
+    fn restart(&mut self, ui: &mut dyn Ui) -> Option<Go> {
+        let dev = self.stick.as_ref().and_then(|st| st.dev.clone());
+        if dev.is_some_and(|d| self.sys.exists(Path::new(&d))) {
+            let mut m = Message::new(Chrome::ours(s::SCR_DONE, s::STICK_IN_TITLE), o(s::STICK_IN));
+            m.buttons = vec![Button::back(), Button::other(s::BTN_RESTART_ANYWAY, None, B_ANYWAY)];
+            match ui.message(&m) {
+                Answer::Button(B_ANYWAY) => {}
+                Answer::Back | Answer::Ok(()) | Answer::Button(_) => return None,
+                a => return Some(Go::of(a)),
+            }
+        }
+        self.off(ui, restart_argv(self.wh.os), s::BTN_RESTART)
+    }
+
+    fn power_off(&mut self, ui: &mut dyn Ui) -> Option<Go> {
+        self.off(ui, power_off_argv(self.wh.os), s::BTN_POWER_OFF)
+    }
+
+    /// Run the restart or power off; once it is under way bko-rescue ends.
+    fn off(&mut self, ui: &mut dyn Ui, argv: &[&str], what: &str) -> Option<Go> {
+        let why = match self.sys.which(argv[0]) {
+            Some(prog) => {
+                let mut c = Cmd::new(&prog, argv[1..].iter().map(Into::into).collect());
+                c.timeout_ms = 60_000;
+                let out = wait(self.sys.start(c), &mut *self.sys);
+                if out.code == Some(0) {
+                    return Some(Go::Exit(0));
+                }
+                super::first_line(&out)
+            }
+            None => format!("{} isn't here", argv[0]),
+        };
+        let m = Message::new(Chrome::ours(s::SCR_DONE, s::OFF_FAILED_TITLE), Clean::text(&s::off_failed(what, &why), cap::PROBLEM));
+        match ui.message(&m) {
+            Answer::Ok(()) | Answer::Back => None,
+            a => Some(Go::of(a)),
+        }
+    }
+
+    fn failure(&mut self, ui: &mut dyn Ui, end: End) -> Go {
+        let full = ui.full_screen();
+        let assemble = self.assemble();
+        let (stage, body, stopped) = match &end {
+            End::Stopped { stage } => (stage.clone(), s::STOPPED_BY_YOU.to_string(), true),
+            End::Failed { stage, what, failure, .. } => (stage.clone(), failure_text(what, failure.as_deref()), false),
+            End::Done | End::Restart { .. } => (None, String::new(), false),
+        };
+        let title = match &stage {
+            Some(st) => s::stopped_at(&label(st, &assemble)),
+            None => s::STOPPED_EARLY.to_string(),
+        };
+        let r = self.restore.as_ref().expect("a restore ended");
+        let mut head = if full { format!("{}\n", rows_two(&r.rows, &assemble, None)) } else { String::new() };
+        head.push_str(&body);
+        head.push_str("\n\n");
+        head.push_str(s::BACKUP_SAFE);
+        let attached = r.attached.is_some() || self.reviewed.is_empty();
+        let text = fit_log(full, self.log_words(true), |log| {
+            let mut t = head.clone();
+            if !log.is_empty() {
+                t.push_str("\n\n");
+                t.push_str(log);
+            }
+            if attached {
+                t.push_str("\n\n");
+                t.push_str(s::ATTACHED_NO_RETRY);
+            }
+            t
+        });
+        let mut m = Message::new(Chrome::new(o(s::SCR_FAILURE), Clean::line(&s::problem_title(&title), cap::LINE)), Clean::text(&text, cap::PROBLEM * 2));
+        m.buttons = vec![Button::other(s::BTN_HELP, Some('h'), B_HELP)];
+        if !attached {
+            m.buttons.push(Button::other(s::BTN_TRY_AGAIN, None, B_TRY));
+        }
+        m.buttons.push(Button::shell());
+        if self.holt.is_some() {
+            m.buttons.push(Button::other(s::BTN_REPORT, Some('r'), B_REPORT));
+        }
+        m.buttons.push(if self.opts.dry_run { Button::other(s::BTN_LEAVE, None, B_LEAVE) } else { Button::other(s::BTN_POWER_OFF, None, B_POWER) });
+        m.chrome.keys = Some(o(s::FAILURE_KEYS));
+        loop {
+            match ui.message(&m) {
+                Answer::Button(B_HELP) => {
+                    if let Some(g) = self.stage_help(ui, &end, stopped) {
+                        return g;
+                    }
+                }
+                Answer::Button(B_TRY) if !attached => return self.try_again(ui),
+                Answer::Button(B_REPORT) => {
+                    if let Some(g) = self.restore_report(ui) {
+                        return g;
+                    }
+                }
+                Answer::Button(B_LEAVE) => return Go::Exit(1),
+                Answer::Button(B_POWER) => {
+                    let mut q = Question::new(Chrome::ours(s::SCR_FAILURE, s::POWER_OFF_TITLE), o(s::POWER_OFF_TEXT));
+                    q.yes = o(s::BTN_POWER_OFF);
+                    q.no = o(s::BTN_BACK);
+                    q.no_first = true;
+                    q.esc_no = true;
+                    match ui.yes_no(&q) {
+                        Answer::Ok(true) => {
+                            if let Some(g) = self.power_off(ui) {
+                                return g;
+                            }
+                        }
+                        Answer::Ok(false) | Answer::Back | Answer::Button(_) => {}
+                        a => return Go::of(a),
+                    }
+                }
+                Answer::Back | Answer::Ok(()) | Answer::Button(_) => {}
+                a => return Go::of(a),
+            }
+        }
+    }
+
+    /// Report, with the last run's events attached (RT10i).
+    fn restore_report(&mut self, ui: &mut dyn Ui) -> Option<Go> {
+        self.attach = self.restore.as_ref().and_then(|r| r.events.clone()).into_iter().collect();
+        let g = self.report(ui);
+        self.attach.clear();
+        g
+    }
+
+    /// Try again (rescue-screens.md, 10b): `status --json`, then each stage
+    /// of its `resume.stages` when Go on is offered (open first after a
+    /// reboot, J14; mount, boot, close when the copy is complete and only
+    /// the boot stage failed: audit review P-1), else from its `next` to
+    /// `close`, `--only STAGE --commit`, under a new plan's hash (the plan
+    /// may change after partition: holt-json.md, "What RT10j found").
+    /// `--erase` only when partition runs again.
+    ///
+    /// The new plan must write only the disks confirmed on Review, each
+    /// the same disk (`same_disks`): else Disks, never a run.  `--erase`
+    /// only when that Review erased them (not Go on's).
+    fn try_again(&mut self, ui: &mut dyn Ui) -> Go {
+        let Some(l) = self.review_load(Stage::Status, false) else { return Go::Stay };
+        let st = match self.status_run(ui, &l) {
+            Ok(st) => st,
+            Err(g) => return if g == Go::Back { Go::Stay } else { g },
+        };
+        // Status's own stages when it offers Go on: after a reboot it
+        // opens first (J14); with this session's copy complete it leaves
+        // the copy out (audit review P-1).  Else from next to close.
+        let (stages, before, erase): (Vec<String>, Vec<(String, Mark)>, bool) = if st.go_on && !st.resume_stages.is_empty() {
+            let erase = !st.opens() && st.resume_stages.first().is_some_and(|x| x == "partition") && self.confirmed_erase;
+            (st.resume_stages.clone(), before_go_on(&st), erase)
+        } else {
+            let Some(next) = st.next.clone().filter(|n| STAGES.contains(&n.as_str())) else {
+                // Done only when bko-holt also gives no reason Go on can't
+                // run: after a reboot, a target it can't tell from the
+                // source's own disk leaves nothing open could take, so
+                // `all_done` is true though the copy may not have ended
+                // (audit list A, entry 1); its reasons are shown below.
+                if st.all_done && st.earlier.is_empty() && st.why_not.is_empty() {
+                    let before: Vec<(String, Mark)> = STAGES.iter().map(|x| (x.to_string(), if st.done(x) { Mark::Done } else { Mark::Skipped })).collect();
+                    let mut r = Restore::new(Vec::new(), &before);
+                    let now = self.sys.now();
+                    r.began = now;
+                    // The restore's own time and log, as Failure had them.
+                    if let Some(old) = self.restore.take() {
+                        r.began = old.began;
+                        r.log = old.log;
+                        r.last = old.last;
+                        r.events = old.events;
+                    }
+                    r.took_ms = Some(u64::try_from(now.saturating_sub(r.began)).unwrap_or(0).saturating_mul(1000));
+                    r.end = Some(End::Done);
+                    self.restore = Some(r);
+                    return Go::Stay;
+                }
+                // Go on refused (a target after a reboot that open can't
+                // take back): bko-holt's reasons, not only the generic text.
+                let why: Vec<String> = if st.go_on { Vec::new() } else { st.why_not.iter().take(4).map(|w| Clean::line(w, cap::LINE).as_str().to_string()).collect() };
+                let text = if why.is_empty() { o(s::NO_NEXT) } else { Clean::text(&s::no_next(&why.join("; ")), cap::PROBLEM) };
+                let m = Message::new(Chrome::ours(s::SCR_FAILURE, s::NO_NEXT_TITLE), text);
+                return match ui.message(&m) {
+                    Answer::Ok(()) | Answer::Back | Answer::Button(_) => Go::Stay,
+                    a => Go::of(a),
+                };
+            };
+            let from = STAGES.iter().position(|x| *x == next).unwrap_or(0);
+            (STAGES[from..].iter().map(|x| x.to_string()).collect(), before_next(&st, &next), next == "partition" && self.confirmed_erase)
+        };
+        // After the wipe only mount, boot and close are left: anything
+        // else would read the backup, or make or open the containers
+        // again, with secrets this session no longer has.  Mount needs
+        // none (bko-holt asks for no key once the copy is complete and the
+        // key steps ran: audit review P-1).
+        if self.secrets_wiped && stages.iter().any(|x| !matches!(x.as_str(), "mount" | "boot" | "close")) {
+            let m = Message::new(Chrome::ours(s::SCR_FAILURE, s::NO_NEXT_TITLE), Clean::text(&s::wiped_no_next(&stages.join(", ")), cap::PROBLEM));
+            return match ui.message(&m) {
+                Answer::Ok(()) | Answer::Back | Answer::Button(_) => Go::Stay,
+                a => Go::of(a),
+            };
+        }
+        let Some(mut pl) = self.review_load(Stage::Plan, erase) else { return Go::Stay };
+        if let Some(rm) = self.restore.as_ref().and_then(|r| r.runs.last()) {
+            pl.removable = rm.removable;
+        }
+        let p = match self.plan_run(ui, &pl, s::PLANNING_REVIEW) {
+            Ok(p) => p,
+            Err(g) => return if g == Go::Back { Go::Stay } else { g },
+        };
+        let duid = matches!(self.wh.os, Os::OpenBsd | Os::NetBsd) && st.done("partition");
+        if let Err(what) = same_disks(&self.confirmed, &p, duid) {
+            return self.disks_moved(ui, what);
+        }
+        if let Some(g) = self.keys_again(&p, Retry::Again) {
+            return g;
+        }
+        let runs: Vec<Load> = stages.iter().map(|x| pl.run_of(Stage::Only(x.clone()), &p.plan_sha256)).collect();
+        self.plan = Some(p);
+        let mut r = Restore::new(runs, &before);
+        r.began = self.sys.now();
+        self.restore = Some(r);
+        Go::Stay
+    }
+
+    /// After the wipe (open question 25): the keys plan P still asks for
+    /// (`KEYS_ASKED_AGAIN`: its boot stage would run its key steps again,
+    /// bko-holt's keys.done not being there), and only those, asked for
+    /// again on the passphrase screens (typed once: the containers are
+    /// there), then RETRY made again (`restore_screen`).  None: on.
+    /// Normally none: the key steps ran, so bko-holt skips them.
+    fn keys_again(&mut self, p: &Plan, retry: Retry) -> Option<Go> {
+        if !self.secrets_wiped {
+            return None;
+        }
+        let mut need: Vec<String> = p.problems_in(KEYS_ASKED_AGAIN).filter_map(|x| x.name.clone()).collect();
+        need.sort();
+        need.dedup();
+        if need.is_empty() || need.iter().all(|n| self.keys.iter().any(|(_, names, _)| names.contains(n))) {
+            return None;
+        }
+        self.need_keys = need;
+        self.key_retry = Some(retry);
+        self.plan = Some(p.clone());
+        Some(Go::To(Step::Passphrase(0)))
+    }
+
+    /// The new plan writes a disk that isn't one confirmed on Review: its
+    /// help, with Disks (the confirmations asked for again) and Back.
+    fn disks_moved(&mut self, ui: &mut dyn Ui, what: String) -> Go {
+        let p = super::Problem {
+            code: "disks_moved",
+            screen: s::SCR_FAILURE,
+            title: s::MOVED_TITLE.to_string(),
+            what,
+            why: s::MOVED_WHY.to_string(),
+            todo: s::MOVED_TODO.to_string(),
+            fixes: vec![(s::BTN_TO_DISKS.to_string(), Go::BackTo(Step::Disks))],
+            again: false,
+            back: Some(Go::Stay),
+        };
+        let g = self.problem(ui, p);
+        if matches!(g, Go::BackTo(_)) {
+            self.forget_review();
+            // After the wipe (open question 25) a new Review needs the
+            // repository's password again: from there, as `fix_review`'s
+            // Disks does.
+            if self.secrets_wiped {
+                self.resume = None;
+                return Go::BackTo(Step::Repository);
+            }
+        }
+        g
+    }
+
+    /// Review's runs and confirmations, gone: Disks or the passphrases
+    /// again lead to a Review of its own.
+    fn forget_review(&mut self) {
+        self.restore = None;
+        self.reviewed.clear();
+        self.serials.clear();
+        self.confirmed.clear();
+    }
+
+    /// A stage's help (rescue-screens.md, "A stage's command failed"):
+    /// what happened, why, what to do, the backup-is-safe line, a fix only
+    /// where one is known, never the focus.  None: back to Failure.
+    fn stage_help(&mut self, ui: &mut dyn Ui, end: &End, stopped: bool) -> Option<Go> {
+        let host = self.restore_host();
+        let failure: Option<Failure> = match end {
+            End::Failed { failure, .. } => failure.as_deref().cloned(),
+            _ => None,
+        };
+        let code = match end {
+            End::Failed { code, .. } => code.clone(),
+            _ => String::new(),
+        };
+        let program = failure.as_ref().and_then(|f| f.program.as_ref()).map(|p| p.as_str().to_string()).unwrap_or_default();
+        let stage = failure.as_ref().map(|f| f.stage.as_str().to_string()).unwrap_or_default();
+        let plan_here = self.plan.as_ref().map(|p| (p.boot_mode.clone(), p.efivars));
+        let attached = self.restore.as_ref().is_some_and(|r| r.attached.is_some()) || self.reviewed.is_empty();
+        enum Fix {
+            NoEntry,
+            Passphrase,
+            Disks,
+        }
+        let (title, what, why, todo, fix, again): (String, String, String, String, Option<Fix>, bool) = if stopped {
+            let copying = matches!(end, End::Stopped { stage: Some(x) } if x == "restore");
+            (s::STOPPED_TITLE.into(), s::STOPPED_WHAT.into(), s::stopped_why(copying), s::STOPPED_TODO.into(), None, true)
+        } else if code == "efi_vars" || (code == "cmd_failed" && stage == "boot" && BOOT_PROGRAMS.contains(&program.as_str())) {
+            let (mode, efivars) = plan_here.unwrap_or_default();
+            let (why, todo) = boot_why(mode.as_deref(), efivars, &code);
+            let prog = if program.is_empty() { "the boot loader".to_string() } else { program.clone() };
+            (s::BOOT_TITLE.into(), s::boot_what(&prog, &host), why.into(), todo.into(), Some(Fix::NoEntry), false)
+        } else {
+            match code.as_str() {
+                "wrong_passphrase" => (s::PASSPHRASE_TITLE_HELP.into(), s::PASSPHRASE_WHAT.into(), s::PASSPHRASE_WHY.into(), s::PASSPHRASE_TODO.into(), Some(Fix::Passphrase), false),
+                "archiver_failed" => (s::COPY_TITLE.into(), s::COPY_WHAT.into(), s::COPY_WHY.into(), s::COPY_TODO.into(), None, true),
+                "lock_held" => (s::LOCK_TITLE.into(), s::LOCK_WHAT.into(), s::LOCK_WHY.into(), s::LOCK_TODO.into(), None, true),
+                "problems" => {
+                    let what = match end {
+                        End::Failed { what, .. } => what.clone(),
+                        _ => String::new(),
+                    };
+                    (s::CHECKS_TITLE.into(), what, s::CHECKS_WHY.into(), s::CHECKS_TODO.into(), Some(Fix::Disks), false)
+                }
+                "readback_failed" | "not_done_after" | "write_failed" | "internal" | "commit_refused" => {
+                    let what = failure.as_ref().map(|f| f.text.as_str().to_string()).unwrap_or_default();
+                    let todo = if code == "commit_refused" { s::REFUSED_TODO } else { s::REPORT_TODO };
+                    (s::GENERAL_TITLE.into(), what, s::GENERAL_WHY.into(), todo.into(), None, false)
+                }
+                _ => {
+                    let what = match end {
+                        End::Failed { what, failure: Some(f), .. } if what.is_empty() => f.text.as_str().to_string(),
+                        End::Failed { what, .. } => what.clone(),
+                        _ => String::new(),
+                    };
+                    (s::GENERAL_TITLE.into(), what, s::GENERAL_WHY.into(), s::GENERAL_TODO.into(), None, true)
+                }
+            }
+        };
+        let text = format!("{}{what}\n\n{}{why}\n\n{}{todo}\n\n{}", s::WHAT_HAPPENED, s::WHY, s::TODO, s::BACKUP_SAFE);
+        let mut m = Message::new(Chrome::new(o(s::SCR_FAILURE), Clean::line(&s::problem_title(&title), cap::LINE)), Clean::text(&text, cap::PROBLEM));
+        m.buttons = Vec::new();
+        let fix_label = match fix {
+            Some(Fix::NoEntry) => Some(s::BTN_NO_ENTRY),
+            Some(Fix::Passphrase) => Some(s::BTN_PASSPHRASE_AGAIN),
+            Some(Fix::Disks) => Some(s::BTN_TO_DISKS),
+            None => None,
+        };
+        if let Some(lb) = fix_label.filter(|_| !attached) {
+            m.buttons.push(Button::other(lb, None, B_FIX));
+        }
+        let first = m.buttons.len();
+        if again && !attached {
+            m.buttons.push(Button::other(s::BTN_TRY_AGAIN, None, B_TRY));
+        }
+        m.buttons.push(Button::shell());
+        if self.holt.is_some() {
+            m.buttons.push(Button::other(s::BTN_REPORT, Some('r'), B_REPORT));
+        }
+        m.buttons.push(Button::other(s::BTN_RAW, Some('o'), B_RAW));
+        // Esc is back, as the mock's key line says; its buttons fill the
+        // row, so < Back > is drawn only in plain mode, as a choice.
+        if ui.full_screen() {
+            m.esc_back = true;
+        } else {
+            m.buttons.push(Button::back());
+        }
+        // The fix is offered, not chosen.
+        m.focus = if again && !attached { first + 1 } else { first };
+        m.chrome.keys = Some(o(s::HELP_KEYS));
+        loop {
+            match ui.message(&m) {
+                Answer::Button(B_FIX) => match fix {
+                    Some(Fix::NoEntry) => {
+                        let mut q = Question::new(Chrome::ours(s::SCR_FAILURE, s::NO_ENTRY_TITLE), o(s::NO_ENTRY_TEXT));
+                        q.yes = o(s::BTN_NO_ENTRY);
+                        q.no = o(s::BTN_BACK);
+                        q.no_first = true;
+                        q.esc_no = true;
+                        match ui.yes_no(&q) {
+                            Answer::Ok(true) => return Some(self.no_entry(ui)),
+                            Answer::Ok(false) | Answer::Back | Answer::Button(_) => {}
+                            a => return Some(Go::of(a)),
+                        }
+                    }
+                    // After the wipe (open question 25) a new Review
+                    // needs the repository's password again: from there.
+                    Some(Fix::Passphrase | Fix::Disks) if self.secrets_wiped => {
+                        self.forget_review();
+                        self.resume = None;
+                        return Some(Go::BackTo(Step::Repository));
+                    }
+                    Some(Fix::Passphrase) => {
+                        self.forget_review();
+                        self.resume = None;
+                        return Some(Go::BackTo(Step::Passphrase(0)));
+                    }
+                    Some(Fix::Disks) => {
+                        self.forget_review();
+                        return Some(Go::BackTo(Step::Disks));
+                    }
+                    None => {}
+                },
+                Answer::Button(B_TRY) => return Some(self.try_again(ui)),
+                Answer::Button(B_REPORT) => {
+                    if let Some(g) = self.restore_report(ui) {
+                        return Some(g);
+                    }
+                }
+                Answer::Button(B_RAW) => {
+                    if let Some(g) = self.failed_raw(ui, failure.as_ref()) {
+                        return Some(g);
+                    }
+                }
+                Answer::Back => return None,
+                Answer::Ok(()) | Answer::Button(_) => {}
+                a => return Some(Go::of(a)),
+            }
+        }
+    }
+
+    /// Install without an entry: the boot stage again with `--removable
+    /// --no-nvram`, then close, under that plan's hash.
+    /// The new plan must write only the disks confirmed on Review, as Try
+    /// again's.
+    fn no_entry(&mut self, ui: &mut dyn Ui) -> Go {
+        let Some(mut pl) = self.review_load(Stage::Plan, false) else { return Go::Stay };
+        pl.removable = true;
+        let p = match self.plan_run(ui, &pl, s::PLANNING_REVIEW) {
+            Ok(p) => p,
+            Err(g) => return if g == Go::Back { Go::Stay } else { g },
+        };
+        // The stages before boot as this restore left them.
+        let before: Vec<(String, Mark)> =
+            self.restore.as_ref().map(|r| r.rows.iter().take_while(|x| x.name != "boot").map(|x| (x.name.clone(), x.mark)).collect()).unwrap_or_default();
+        let partitioned = before.iter().any(|(n, m)| n == "partition" && *m == Mark::Done);
+        let duid = matches!(self.wh.os, Os::OpenBsd | Os::NetBsd) && partitioned;
+        if let Err(what) = same_disks(&self.confirmed, &p, duid) {
+            return self.disks_moved(ui, what);
+        }
+        if let Some(g) = self.keys_again(&p, Retry::NoEntry) {
+            return g;
+        }
+        let runs = vec![pl.run_of(Stage::Only("boot".into()), &p.plan_sha256), pl.run_of(Stage::Only("close".into()), &p.plan_sha256)];
+        self.plan = Some(p);
+        let mut r = Restore::new(runs, &before);
+        r.began = self.sys.now();
+        self.restore = Some(r);
+        Go::Stay
+    }
+
+    /// `o`: the command, its exit status, its last output, bko-holt's own
+    /// stderr.
+    fn failed_raw(&mut self, ui: &mut dyn Ui, f: Option<&Failure>) -> Option<Go> {
+        let mut lines: Vec<Clean> = Vec::new();
+        if let Some(f) = f {
+            let argv: Vec<&str> = f.argv.iter().map(Clean::as_str).collect();
+            if !argv.is_empty() {
+                lines.push(Clean::line(&s::raw_command(&argv.join(" ")), cap::LOG_LINE));
+            }
+            lines.push(o(&s::raw_status(&s::status_words(f.status, f.signal))));
+            lines.extend(Clean::text(f.text.as_str(), cap::PROBLEM).lines());
+            if !f.tail.is_empty() {
+                lines.push(o(s::RAW_TAIL));
+                lines.extend(f.tail.iter().map(|l| Clean::line(&format!("  {}", l.as_str()), cap::LOG_LINE)));
+            }
+        }
+        let stderr = self.restore.as_ref().map(|r| r.stderr.clone()).unwrap_or_default();
+        if !stderr.is_empty() {
+            lines.push(Clean::default());
+            lines.push(o(s::RAW_STDERR));
+            lines.extend(stderr);
+        }
+        let mut v = TextView::new(Chrome::ours(s::SCR_FAILURE, s::RAW_FAILED_TITLE), lines);
+        v.buttons.push(Button::back());
+        match ui.view(&v) {
+            Answer::Ok(()) | Answer::Back => None,
+            a => Some(Go::of(a)),
+        }
+    }
+
+    // ---- An earlier bko-rescue's restore ----
+
+    /// At start: run.json names a session whose load is still running
+    /// (follow it), or one whose load is gone (its files wiped now).
+    pub(crate) fn earlier_run(&mut self, ui: &mut dyn Ui) -> Option<Go> {
+        let base = self.sys.run_base();
+        let b = self.sys.read(&base.join(RUN_JSON), RUN_JSON_MAX)?;
+        let v = std::str::from_utf8(&b).ok().and_then(|t| json::parse(t.trim()).ok());
+        let field = |k: &str| v.as_ref().and_then(|v| v.get_str(k)).map(PathBuf::from);
+        let session = field("session").filter(|d| d.parent() == Some(base.as_path()) && d.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("s-")));
+        let (Some(dir), Some(events), Some(stderr)) = (session, field("events"), field("stderr")) else {
+            let _ = std::fs::remove_file(base.join(RUN_JSON));
+            return None;
+        };
+        if dir == self.session.dir || !events.starts_with(&dir) || !stderr.starts_with(&dir) {
+            let _ = std::fs::remove_file(base.join(RUN_JSON));
+            return None;
+        }
+        // Its pid: run.json's, else its events' start; and whether its
+        // end came, from the file's last EVENTS_PER_TICK (a long run's
+        // begins mid-line there).
+        let tail = self.sys.read_tail(&events, EVENTS_PER_TICK).unwrap_or_default();
+        let (start_pid, ended) = scan_tail(&tail, tail.len() < EVENTS_PER_TICK);
+        let pid = v.as_ref().and_then(|v| v.get_u64("pid")).or(start_pid).and_then(|p| u32::try_from(p).ok());
+        let alive = pid.is_some_and(|p| self.sys.alive(p)) && !ended;
+        if !alive {
+            sys::end_session(&dir);
+            let _ = std::fs::remove_file(base.join(RUN_JSON));
+            return None;
+        }
+        let host = v.as_ref().and_then(|v| v.get_str("host")).map_or_else(|| "this machine".to_string(), |h| Clean::line(h, cap::HOSTNAME).as_str().to_string());
+        let mut m = Message::new(Chrome::ours(s::SCR_RESTORE, s::EARLIER_TITLE).first(), Clean::text(&s::earlier(&host, pid.unwrap_or(0)), cap::PROBLEM));
+        m.buttons = vec![Button::other(s::BTN_FOLLOW, None, B_FOLLOW), Button::shell()];
+        match ui.message(&m) {
+            Answer::Button(B_FOLLOW) | Answer::Ok(()) => {}
+            a => return Some(Go::of(a)),
+        }
+        let job = match self.sys.attach(&events, &stderr) {
+            Ok(j) => j,
+            Err(_) => return None,
+        };
+        let mut r = Restore::new(Vec::new(), &[]);
+        r.began = self.sys.now();
+        r.attached = Some(dir);
+        r.events = Some(events.clone());
+        r.run = Some(Run {
+            job,
+            follow: Follow::new(),
+            buf: Vec::new(),
+            t0: Instant::now(),
+            drained: false,
+            exit: None,
+            events,
+            expect: None,
+            commit: true,
+            dry_run: false,
+            killed: None,
+            keys_wiped: false,
+        });
+        self.restore = Some(r);
+        self.first = Step::Restore;
+        Some(Go::Swap(Step::Restore))
+    }
+}
+
+/// The progress screen's text: the stages, then what runs now; in plain
+/// mode the line before them and the stages begun.
+fn screen_text(r: &Restore, assemble: &[String], full: bool, host: &str, dry: bool) -> Clean {
+    let rows = r.merged();
+    if !full {
+        let head = if dry { s::dry_plain(host) } else { s::restoring_plain(host) };
+        let begun = rows_plain(&rows, assemble);
+        let t = if begun.is_empty() { head } else { format!("{head}\n{}", begun.trim_end()) };
+        return Clean::text(&t, cap::PROBLEM);
+    }
+    let mut t = rows_text(&rows, assemble);
+    t.push('\n');
+    let f = r.run.as_ref().map(|x| &x.follow);
+    let now = match f {
+        _ if r.stop_asked && f.is_some_and(|f| !f.stopping) => s::NOW_STOPPING.to_string(),
+        Some(f) if f.error.is_some() => s::now_unreadable(f.error.as_ref().map_or("", Clean::as_str)),
+        Some(f) if f.doing.is_some() => s::now(f.doing.as_ref().map_or("", Clean::as_str)),
+        Some(f) if f.started => match rows.iter().find(|x| x.mark == Mark::Running) {
+            Some(x) => s::now(&label(&x.name, assemble).to_lowercase()),
+            None => s::NOW_BETWEEN.to_string(),
+        },
+        _ => s::NOW_STARTING.to_string(),
+    };
+    t.push_str(&now);
+    Clean::text(&t, cap::PROBLEM)
+}
+
+/// An end screen's text, from BUILD with the first of the log's WORDS
+/// (`log_words`, the longest first) whose text fits the box: text past
+/// MAX_BODY rows is cut, not scrolled.  The last words when none fits (as
+/// before open question 26), and the first on a line Ui, which cuts
+/// nothing.
+fn fit_log(full: bool, words: Vec<String>, build: impl Fn(&str) -> String) -> String {
+    let fits = |t: &str| crate::text::wrap(&Clean::text(t, cap::PROBLEM * 2), usize::from(crate::widgets::TEXT_W)).len() <= usize::from(crate::widgets::MAX_BODY);
+    let mut last = String::new();
+    for w in &words {
+        last = build(w);
+        if !full || fits(&last) {
+            break;
+        }
+    }
+    last
+}
+
+/// A failed stage's error as Failure shows it: `grub-install failed (exit
+/// status 1):` and bko-holt's lines under it, at most ERROR_LINES.
+fn failure_text(what: &str, f: Option<&Failure>) -> String {
+    let Some(f) = f else { return what.to_string() };
+    let mut lines: Vec<String> = Vec::new();
+    if let Some(p) = &f.program {
+        lines.push(s::exit_status(p.as_str(), &s::status_words(f.status, f.signal)));
+    }
+    let body: Vec<&str> = f.text.as_str().lines().collect();
+    // bko-holt's first line says what failed; Failure's own line says it
+    // when the program is named.
+    let skip = usize::from(f.program.as_ref().is_some_and(|p| body.first().is_some_and(|l| l.starts_with(&format!("{} failed", p.as_str())))));
+    // Indented, its wrapped lines too (the mock's).
+    let inner = usize::from(crate::widgets::TEXT_W).saturating_sub(2);
+    let rest: Vec<String> = body[skip..].iter().flat_map(|l| crate::text::wrap(&Clean::line(l.trim(), cap::PROBLEM), inner)).map(|l| format!("  {}", l.as_str())).collect();
+    let more = rest.len().saturating_sub(ERROR_LINES);
+    lines.extend(rest.into_iter().take(ERROR_LINES));
+    if more > 0 {
+        lines.push(s::error_more(more));
+    }
+    lines.join("\n")
+}
+
+/// How a run ended, from its events and exit (holt-json.md, "Exit
+/// statuses"): None when it is through and the next may start.  Whatever
+/// isn't plainly done isn't (Principle 6).
+fn judge(run: &Run, version: Option<&str>) -> Option<End> {
+    let f = &run.follow;
+    let failed = |code: &str, what: String, failure: Option<Box<Failure>>| Some(End::Failed { stage: None, code: code.to_string(), what, failure });
+    if let Some(why) = &run.killed {
+        return failed("not_asked", format!("{}: {}.", s::NOT_ASKED, Clean::line(why, cap::LINE).as_str()), None);
+    }
+    if let Some(e) = &f.error {
+        return failed("bad_events", format!("{}: {}.", s::BAD_EVENTS, e.as_str()), None);
+    }
+    let status = s::status_words(run.exit.flatten().map(i64::from), None);
+    if let Some(r) = &f.refusal {
+        return failed("refused", s::refused(r.text.as_str()), None);
+    }
+    if f.started {
+        let commit_ok = if run.dry_run { f.not_dry().is_none() } else { f.commit == Some(run.commit) && f.dry_run == Some(false) };
+        let version_ok = version.is_none_or(|v| f.version.as_deref() == Some(v));
+        let hash_ok = run.expect.as_ref().is_none_or(|h| f.plan_sha256.as_ref() == Some(h));
+        if !(commit_ok && version_ok && hash_ok) {
+            return failed("not_asked", format!("{}.", s::NOT_ASKED), None);
+        }
+    }
+    if f.ended == Some(5) || f.stopped == Some(true) {
+        return Some(End::Stopped { stage: None });
+    }
+    if let Some(ps) = &f.problems {
+        let text: Vec<String> = ps.iter().map(|(c, t)| format!("{} ({})", t.as_str(), c.as_str())).collect();
+        return failed("problems", s::checks_stopped(&text.join("; ")), None);
+    }
+    // Haiku's stop for a restart after partitioning (RT14): its event, end
+    // 6 and exit 6, nothing failed.  Anything less is no restart.
+    if let Some(next) = &f.restart_next {
+        if f.ended == Some(6) && run.exit == Some(Some(6)) && f.failed.is_none() {
+            return Some(End::Restart { next: next.as_str().to_string() });
+        }
+    }
+    if let Some(x) = &f.failed {
+        let code = x.code.as_str().to_string();
+        return Some(End::Failed { stage: Some(x.stage.as_str().to_string()), code, what: String::new(), failure: Some(Box::new(x.clone())) });
+    }
+    let exit_ok = run.exit.flatten().is_none_or(|c| c == 0) && run.exit.is_some();
+    match f.ended {
+        Some(0) if exit_ok && !f.odd_skip && f.unfinished().is_none() => None,
+        Some(0) if exit_ok => failed("unclear", format!("{}.", s::UNCLEAR), None),
+        // A stop that came too late is the first arm's (end 0, exit 0, all
+        // through); end 0 with another exit says two things: not Done.
+        Some(e) => failed("exit", s::ended_with(&format!("bko-holt's end event says exit {e}"), &status), None),
+        None => failed("no_end", s::ended_with(s::NO_END, &status), None),
+    }
+}
+
+/// A restore log's stamp (`YYYYMMDDTHHMMSSZ`, time::stamp_z) from its
+/// name, when it is one of ours: `STAMP.log.gz`, or `STAMP.log` where
+/// there was no gzip.
+fn log_stamp(name: &str) -> Option<&str> {
+    let (stamp, tail) = (name.get(..16)?, name.get(16..)?);
+    let b = stamp.as_bytes();
+    let ok = b[..8].iter().all(u8::is_ascii_digit) && b[8] == b'T' && b[9..15].iter().all(u8::is_ascii_digit) && b[15] == b'Z';
+    (ok && (tail == ".log.gz" || tail == ".log")).then_some(stamp)
+}
+
+/// The logs in NAMES (a machine's `restore-logs/`) that go once NEW is
+/// written there: the others beyond the newest KEEP - 1, by stamp (a UTC
+/// timestamp: fixed-width digits, so by name is by time).  NEW always
+/// stays; files that aren't logs stay.
+///
+/// When another log's stamp isn't earlier than NEW's, none go, and the
+/// latest other stamp comes back (holt-json.md's open question 26): a
+/// clock is wrong, this computer's or the one that saved that log, so
+/// "newest" can't be told, and the log just written would sort first.
+/// Stamps come from the clocks alone (FAT's file times too), so no other
+/// order is safe.  Defaults taken: this holds however few logs there are,
+/// so the end screen says the clock looks wrong even when nothing would
+/// have gone; and a log of the same second (`.log` beside `.log.gz`)
+/// counts as not earlier: two restores never end in one second under a
+/// right clock.
+pub(crate) fn logs_to_remove(names: &[String], new: &str, keep: usize) -> (Vec<String>, Option<String>) {
+    let new_stamp = log_stamp(new);
+    let mut others: Vec<(&str, &String)> = names.iter().filter(|n| n.as_str() != new).filter_map(|n| log_stamp(n).map(|st| (st, n))).collect();
+    others.sort_unstable();
+    if let (Some(n), Some((latest, _))) = (new_stamp, others.last()) {
+        if *latest >= n {
+            return (Vec::new(), Some((*latest).to_string()));
+        }
+    }
+    let room = keep.saturating_sub(usize::from(new_stamp.is_some() && names.iter().any(|x| x == new)));
+    let gone = &others[..others.len().saturating_sub(room)];
+    (gone.iter().map(|(_, n)| (*n).clone()).collect(), None)
+}
+
+/// Once NEW is written in `dir`, the restore logs there beyond the newest
+/// `keep` removed, unless a clock looks wrong (`logs_to_remove`).  How
+/// many went, or NEW's stamp and the latest other when none did.
+pub(crate) fn prune(dir: &Path, keep: usize, new: &str) -> super::report::Pruned {
+    let Ok(rd) = std::fs::read_dir(dir) else { return super::report::Pruned::default() };
+    // Files only: a folder with a log's name is no log, and can't go.
+    let names: Vec<String> = rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())).filter_map(|e| e.file_name().to_str().map(str::to_string)).collect();
+    let (gone, latest) = logs_to_remove(&names, new, keep);
+    let removed = gone.iter().filter(|x| std::fs::remove_file(dir.join(x)).is_ok()).count();
+    let clock = latest.map(|l| (log_stamp(new).unwrap_or_default().to_string(), l));
+    super::report::Pruned { removed, clock }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn durations_and_labels() {
+        assert_eq!(dur(2_100), "2 s");
+        assert_eq!(dur(21 * 60_000 + 5), "21 min");
+        assert_eq!(dur(3 * 3_600_000 + 5 * 60_000), "3 h 5 min");
+        assert_eq!(label("assemble", &["cryptsetup".into()]), "Set up encryption");
+        assert_eq!(label("assemble", &["mdadm".into(), "pvcreate".into()]), "Set up RAID and volumes");
+        assert_eq!(label("assemble", &["mdadm".into(), "cryptsetup".into()]), "Set up RAID and encryption");
+        assert_eq!(label("restore", &[]), "Copy your files back");
+    }
+
+    #[test]
+    fn the_lock_and_paths() {
+        assert_eq!(read_lock(br#"{"pid": 4711, "start": "123456"}"#), Some((4711, Some("123456".into()))));
+        assert_eq!(read_lock(br#"{"pid": 4711, "start": null}"#), Some((4711, None)));
+        assert_eq!(read_lock(b"not json"), None);
+        assert_eq!(read_lock(br#"{"pid": -1}"#), None);
+        assert!(plain_path("/run/bko-holt/log/load.log") && !plain_path("/run/../etc/shadow") && !plain_path("log"));
+        assert!(plain_name("0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90") && !plain_name("../../etc") && !plain_name("..") && !plain_name(""));
+    }
+
+    #[test]
+    fn two_a_row_with_the_time() {
+        let rows: Vec<Row> = STAGES.iter().map(|n| Row { name: n.to_string(), mark: Mark::Done, took_ms: None, would: 0, would_restore: None }).collect();
+        let t = rows_two(&rows, &["cryptsetup".into()], Some("36 min"));
+        let l: Vec<&str> = t.lines().collect();
+        assert_eq!(l[0], "  [x] Make partitions           [x] Set up encryption");
+        assert_eq!(l[3], format!("  [x] Finish{}in 36 min", " ".repeat(51 - 12)));
+    }
+
+    /// A run whose job is over: only its events matter.
+    struct Over;
+    impl sys::Running for Over {
+        fn read(&mut self, _: &mut Vec<u8>, _: usize) -> bool {
+            true
+        }
+        fn ended(&mut self, _: Option<u32>) -> Option<Option<i32>> {
+            Some(Some(0))
+        }
+        fn term(&mut self, _: u32) -> bool {
+            false
+        }
+        fn stderr(&self) -> Vec<u8> {
+            Vec::new()
+        }
+        fn detached(&self) -> bool {
+            true
+        }
+        fn kill(&mut self) {}
+    }
+
+    const START: &str = r#"{"event":"start","format":"bko-holt-events","schema":1,"version":"0.2.6","pid":4711,"commit":true,"dry_run":false,"stages":["partition","assemble","format","mount","restore","boot","close"],"plan_sha256":"d96eb1cb050075fea9a149802f66715587293889b6fbaa05015e53c0edfd54b1","log":"/run/bko-holt/log/load.log","layout":{"hostname":"lovelace"}}"#;
+
+    /// A Run fed `lines`, each at its ms, begun `ago_ms` ago.
+    fn run_of(lines: &[(&str, u64)], exit: Option<i32>, ago_ms: u64) -> Run {
+        let mut follow = Follow::new();
+        for (l, ms) in lines {
+            follow.feed(format!("{l}\n").as_bytes(), *ms);
+        }
+        let t0 = Instant::now().checked_sub(std::time::Duration::from_millis(ago_ms)).expect("up long enough");
+        Run { job: Box::new(Over), follow, buf: Vec::new(), t0, drained: true, exit: Some(exit), events: PathBuf::new(), expect: None, commit: true, dry_run: false, killed: None, keys_wiped: false }
+    }
+
+    fn stage(st: &str, from: u64, secs: u64) -> Vec<(String, u64)> {
+        vec![(format!(r#"{{"event":"stage","stage":"{st}","commands":1}}"#), from), (format!(r#"{{"event":"stage_done","stage":"{st}","secs":{secs},"checked":true}}"#), from + secs * 1000)]
+    }
+
+    #[test]
+    fn an_end_zero_with_another_exit_is_never_done() {
+        let mut lines: Vec<(String, u64)> = vec![(START.to_string(), 0)];
+        for st in STAGES {
+            lines.extend(stage(st, 0, 1));
+        }
+        lines.push((r#"{"event":"end","exit":0,"stopped":false,"secs":7.0}"#.to_string(), 9000));
+        let l: Vec<(&str, u64)> = lines.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+        assert!(judge(&run_of(&l, Some(0), 0), None).is_none(), "end 0, exit 0, every stage through: Done");
+        // The same events, its exit 1 (a stop asked or not): Failure.
+        match judge(&run_of(&l, Some(1), 0), None) {
+            Some(End::Failed { code, .. }) => assert_eq!(code, "exit"),
+            e => panic!("{e:?}"),
+        }
+        // A stage start named that never came: not Done, end 0 or not.
+        let short: Vec<(&str, u64)> = l.iter().filter(|(x, _)| !x.contains("\"close\"")).copied().collect();
+        assert!(matches!(judge(&run_of(&short, Some(0), 0), None), Some(End::Failed { .. })));
+    }
+
+    /// RT14 (Haiku): bko-holt's stop after partitioning for a restart is
+    /// Restart to go on only with its event, end 6 and exit 6, and nothing
+    /// failed; end 6 without the event, or the event with another exit, is
+    /// a Failure, as any end bko-rescue can't account for.
+    #[test]
+    fn a_restart_after_partitioning_is_no_failure() {
+        let mut lines: Vec<(String, u64)> = vec![(START.to_string(), 0)];
+        lines.extend(stage("partition", 0, 1));
+        let restart = r#"{"event":"restart_needed","stage":"partition","next":"assemble","why":"this system sees the new partitions only once restarted"}"#;
+        let end6 = r#"{"event":"end","exit":6,"stopped":false,"secs":1.0}"#;
+        let with = |extra: &[&str]| -> Vec<(String, u64)> {
+            let mut v = lines.clone();
+            v.extend(extra.iter().map(|x| (x.to_string(), 2000)));
+            v
+        };
+        let judged = |l: &[(String, u64)], exit: i32| {
+            let l: Vec<(&str, u64)> = l.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+            judge(&run_of(&l, Some(exit), 0), None)
+        };
+        match judged(&with(&[restart, end6]), 6) {
+            Some(End::Restart { next }) => assert_eq!(next, "assemble"),
+            e => panic!("{e:?}"),
+        }
+        for (l, exit) in [(with(&[end6]), 6), (with(&[restart, end6]), 1), (with(&[restart, r#"{"event":"end","exit":1,"stopped":false}"#]), 1)] {
+            assert!(matches!(judged(&l, exit), Some(End::Failed { .. })), "{l:?} {exit}");
+        }
+        // Haiku's restart and power off ask nothing of the programs running.
+        assert_eq!(restart_argv(Os::Haiku), ["shutdown", "-r", "-q"]);
+        assert_eq!(power_off_argv(Os::Haiku), ["shutdown", "-q"]);
+    }
+
+    #[test]
+    fn a_skip_doesnt_untick_an_earlier_runs_stage() {
+        let mut rows: Vec<Row> = STAGES.iter().map(|n| Row { name: n.to_string(), mark: if *n == "partition" { Mark::Done } else { Mark::Waiting }, took_ms: Some(2000), would: 0, would_restore: None }).collect();
+        let skip = r#"{"event":"skip","stage":"partition","state":"done","why":""}"#;
+        let r = run_of(&[(START, 0), (skip, 0)], None, 0);
+        merge(&mut rows, &r.follow, 0);
+        assert_eq!(rows[0].mark, Mark::Done, "Start again's partition, then --through close skipping it");
+        let mut fresh: Vec<Row> = STAGES.iter().map(|n| Row { name: n.to_string(), mark: Mark::Waiting, took_ms: None, would: 0, would_restore: None }).collect();
+        merge(&mut fresh, &r.follow, 0);
+        assert_eq!(fresh[0].mark, Mark::Skipped, "a skip alone is never a tick");
+    }
+
+    #[test]
+    fn a_long_runs_tail_still_shows_its_end() {
+        let mut b = b"ress\",\"bytes\":5}\n".to_vec();
+        b.extend_from_slice(b"{\"event\":\"progress\",\"bytes\":9}\n{\"event\":\"end\",\"exit\":0}\n");
+        assert_eq!(scan_tail(&b, false), (None, true), "the line it began in is left out, the end found");
+        let mut whole = START.as_bytes().to_vec();
+        whole.extend_from_slice(b"\n{\"event\":\"stage\",\"stage\":\"partition\"}\n{\"event\":\"cmd\",\"st");
+        assert_eq!(scan_tail(&whole, true), (Some(4711), false), "its pid from start; a line being written isn't an end");
+    }
+
+    #[test]
+    fn the_boot_help_follows_the_plans_boot_mode() {
+        // holt's efi_vars on a UEFI start whose variables are read-only.
+        assert_eq!(boot_why(Some("uefi"), Some(false), "efi_vars"), (s::BOOT_WHY_READ_ONLY, s::BOOT_TODO_UEFI));
+        assert_eq!(boot_why(Some("uefi"), Some(true), "cmd_failed"), (s::BOOT_WHY_UEFI, s::BOOT_TODO_UEFI));
+        assert_eq!(boot_why(Some("bios"), Some(false), "efi_vars"), (s::BOOT_WHY_BIOS, s::BOOT_TODO_BIOS));
+        assert_eq!(boot_why(None, Some(false), "cmd_failed"), (s::BOOT_WHY_BIOS, s::BOOT_TODO_BIOS));
+    }
+
+    #[test]
+    fn only_the_disks_confirmed_are_written() {
+        let disk = |node: &str, size: u64, serial: Option<&str>| plan::Disk { node: node.into(), path: format!("/dev/{node}"), size_bytes: size, serial: serial.map(str::to_string), ..plan::Disk::default() };
+        let plan_of = |c: Vec<plan::Disk>| Plan {
+            disks: c.iter().map(|d| plan::Pair { source: plan::Source::default(), target: Some(plan::Target { node: d.node.clone(), writes: vec!["format".into()], ..plan::Target::default() }) }).collect(),
+            candidates: c,
+            ..Plan::default()
+        };
+        let confirmed = vec![disk("sd1", 12_884_901_888, Some("52fcb0b7cd1d05e5"))];
+        assert_eq!(same_disks(&confirmed, &plan_of(confirmed.clone()), false), Ok(()));
+        // Another disk at sd1: its size, then its serial.
+        let bigger = plan_of(vec![disk("sd1", 16_106_127_360, Some("52fcb0b7cd1d05e5"))]);
+        assert_eq!(same_disks(&confirmed, &bigger, false), Err(s::moved_what("sd1", s::WORD_SIZE)));
+        let other = plan_of(vec![disk("sd1", 12_884_901_888, Some("a0b1c2d3e4f50617"))]);
+        assert_eq!(same_disks(&confirmed, &other, false), Err(s::moved_what("sd1", s::WORD_SERIAL)));
+        // OpenBSD's DUID, written by the partition stage: once it is done.
+        assert_eq!(same_disks(&confirmed, &other, true), Ok(()));
+        assert!(same_disks(&confirmed, &bigger, true).is_err(), "the DUID only");
+        // A disk not confirmed, written: never.
+        let more = plan_of(vec![confirmed[0].clone(), disk("sd2", 12_884_901_888, None)]);
+        assert_eq!(same_disks(&confirmed, &more, false), Err(s::moved_new("sd2")));
+        assert_eq!(same_disks(&[], &plan_of(confirmed.clone()), false), Err(s::moved_new("sd1")), "nothing confirmed: nothing written");
+    }
+
+    #[test]
+    fn the_restore_screen_as_the_mock_draws_it() {
+        // rescue-screens.md, "9. Restore": four stages done, the copy
+        // running for 21 min, 62 %; no files count (progress has none).
+        let mut lines: Vec<(String, u64)> = vec![(START.to_string(), 0)];
+        let mut at = 0;
+        for (st, secs) in [("partition", 2), ("assemble", 9), ("format", 4), ("mount", 1)] {
+            lines.extend(stage(st, at, secs));
+            at += secs * 1000;
+        }
+        lines.push((r#"{"event":"stage","stage":"restore","commands":2}"#.to_string(), at));
+        lines.push((r#"{"event":"cmd","stage":"restore","n":1,"of":2,"kind":"run","argv":["/usr/bin/rustic-bko","restore","latest","/mnt/bko-target"],"why":"","archiver":{"part":1,"parts":1},"would":false}"#.to_string(), at));
+        lines.push((r#"{"event":"progress","stage":"restore","n":1,"part":1,"parts":1,"bytes":38200000000,"total_bytes":61200000000,"secs":1260,"errors":0}"#.to_string(), at + 1_260_000));
+        let l: Vec<(&str, u64)> = lines.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+        let mut r = Restore::new(Vec::new(), &[]);
+        r.run = Some(run_of(&l, None, at + 21 * 60_000 + 30_000));
+        let mut p = progress_of(true, false, "lovelace");
+        p.text = screen_text(&r, &["cryptsetup".to_string()], true, "lovelace", false);
+        let f = &r.run.as_ref().unwrap().follow;
+        let fig = format!("{}   {}", f.figures().as_str(), s::minutes_left(14));
+        let mut d = crate::widgets::Dialog::progress(&p);
+        d.set_progress(None, f.pct(), Clean::line(&fig, cap::LINE));
+        let c = d.canvas();
+        let mut text = c.dump(crate::term::out::Lines::Utf8, true);
+        let screen: Vec<&str> = text.lines().take(24).collect();
+        for want in [
+            "  │   [x] Make partitions           2 s                                      │",
+            "  │   [>] Copy your files back      running for 21 min                       │",
+            "  │   [ ] Finish                                                             │",
+            "  │ Now: copying your files back.                                            │",
+            " l: log | Tab: to Cancel | Enter on Cancel: stop (asks first) | Esc: nothing",
+        ] {
+            assert!(screen.iter().any(|x| x.trim_end() == want.trim_end()), "{want}\n{}", screen.join("\n"));
+        }
+        // The gauge, its figures and Cancel are the widgets' own (their
+        // bar, `38.2 GB of 61.2 GB` and a padded button: w-progress.txt).
+        assert!(screen.iter().any(|x| x.contains("62 %")) && screen.iter().any(|x| x.contains("38.2 GB of 61.2 GB   about 14 min left")), "{}", screen.join("\n"));
+        assert!(screen[20].contains("Cancel") && screen[19].trim_matches(|c| c == ' ' || c == '│').is_empty(), "Cancel at the box's foot: {}", screen.join("\n"));
+        text.push_str(&c.dump(crate::term::out::Lines::Ascii, false).lines().take(24).collect::<Vec<_>>().join("\n"));
+        text.push('\n');
+        crate::testkit::golden("tests/screens/app-restore.txt", &text);
+    }
+
+    /// A dry run's Restore since open question 5: the dry-run title kept,
+    /// the archiver's progress under the gauge while it reads the backup,
+    /// then its figures on the restore's row.
+    #[test]
+    fn a_dry_runs_restore_screen_shows_the_archivers_figures() {
+        let start = START.replace(r#""commit":true,"dry_run":false"#, r#""commit":false,"dry_run":true"#).replace(r#""log":"/run/bko-holt/log/load.log""#, r#""log":null"#);
+        let mut lines: Vec<(String, u64)> = vec![(start, 0)];
+        let mut at = 0;
+        for st in ["partition", "assemble", "format", "mount"] {
+            lines.push((format!(r#"{{"event":"stage","stage":"{st}","commands":1}}"#), at));
+            lines.push((format!(r#"{{"event":"cmd","stage":"{st}","n":1,"of":1,"kind":"run","argv":["true"],"would":true}}"#), at));
+            lines.push((format!(r#"{{"event":"stage_done","stage":"{st}","secs":0.0,"checked":false}}"#), at));
+            at += 100;
+        }
+        lines.push((r#"{"event":"stage","stage":"restore","commands":2}"#.to_string(), at));
+        lines.push((r#"{"event":"cmd","stage":"restore","n":1,"of":2,"kind":"run","argv":["/usr/bin/rustic-bko","restore","latest","/mnt/bko-target"],"why":"","archiver":{"part":1,"parts":1},"would":true,"runs_dry":true}"#.to_string(), at));
+        lines.push((r#"{"event":"progress","stage":"restore","n":1,"part":1,"parts":1,"bytes":38200000000,"total_bytes":61200000000,"secs":20,"errors":0}"#.to_string(), at + 20_000));
+        let l: Vec<(&str, u64)> = lines.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+        let mut r = Restore::new(Vec::new(), &[]);
+        r.run = Some(run_of(&l, None, at + 21_000));
+        let mut p = progress_of(true, true, "lovelace");
+        p.text = screen_text(&r, &["cryptsetup".to_string()], true, "lovelace", true);
+        let f = &r.run.as_ref().unwrap().follow;
+        assert!(f.not_dry().is_none(), "a dry archiver is no command that ran");
+        let mut d = crate::widgets::Dialog::progress(&p);
+        d.set_progress(None, f.pct(), f.figures());
+        let c = d.canvas();
+        let mut text = c.dump(crate::term::out::Lines::Utf8, true);
+        let screen: Vec<&str> = text.lines().take(24).collect();
+        for want in [
+            "  │   [~] Make partitions           would run 1 command                      │",
+            "  │   [>] Copy your files back      running for 21 s                         │",
+            "  │ Now: reading the backup for what would be copied back.                   │",
+        ] {
+            assert!(screen.iter().any(|x| x.trim_end() == want.trim_end()), "{want}\n{}", screen.join("\n"));
+        }
+        assert!(screen.iter().any(|x| x.contains("What restoring lovelace would do")), "the dry-run title kept: {}", screen.join("\n"));
+        assert!(screen.iter().any(|x| x.contains("62 %")) && screen.iter().any(|x| x.contains("38.2 GB of 61.2 GB")), "{}", screen.join("\n"));
+        text.push_str(&c.dump(crate::term::out::Lines::Ascii, false).lines().take(24).collect::<Vec<_>>().join("\n"));
+        text.push('\n');
+        crate::testkit::golden("tests/screens/app-restore-dry.txt", &text);
+        // The stage done: its figures on its row, as Done reads them.
+        lines.push((r#"{"event":"cmd","stage":"restore","n":2,"of":2,"kind":"run","argv":["sh","-c","x"],"would":true}"#.to_string(), at + 21_000));
+        lines.push((r#"{"event":"stage_done","stage":"restore","secs":21.0,"checked":false,"would_restore":{"files":184233,"dirs":20114,"bytes":61200000000,"size":"57.0 GiB","ran":1,"not_run":0}}"#.to_string(), at + 21_000));
+        let l: Vec<(&str, u64)> = lines.iter().map(|(a, b)| (a.as_str(), *b)).collect();
+        r.run = Some(run_of(&l, None, at + 22_000));
+        let t = screen_text(&r, &["cryptsetup".to_string()], true, "lovelace", true);
+        assert!(t.as_str().contains("  [~] Copy your files back      would restore 184,233 files, 61.2 GB"), "{}", t.as_str());
+        let plain = screen_text(&r, &["cryptsetup".to_string()], false, "lovelace", true);
+        assert!(plain.as_str().contains("[~] Copy your files back: would restore 184,233 files, 61.2 GB"), "{}", plain.as_str());
+    }
+
+    #[test]
+    fn only_the_newest_logs_are_kept() {
+        let d = std::env::temp_dir().join(format!("bko-rescue-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for i in 0..13 {
+            std::fs::write(d.join(format!("202611{:02}T120000Z.log.gz", i + 1)), b"x").unwrap();
+        }
+        std::fs::write(d.join("notes.txt"), b"x").unwrap();
+        let p = prune(&d, 10, "20261113T120000Z.log.gz");
+        assert_eq!(p, super::super::report::Pruned { removed: 3, clock: None });
+        let mut left: Vec<String> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        left.sort();
+        assert_eq!(left.len(), 11);
+        assert_eq!(left[0], "20261104T120000Z.log.gz");
+        assert!(left.contains(&"20261113T120000Z.log.gz".to_string()), "the new log stays");
+        assert!(left.contains(&"notes.txt".to_string()), "not a log: left alone");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    fn names(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn a_wrong_clock_removes_no_log() {
+        // holt-json.md's open question 26.  A dead clock (2000): the new log
+        // sorts first; with 10 later ones there, none go, the new one
+        // stays, and the latest stamp comes back.
+        let mut v: Vec<String> = (1..=10).map(|d| format!("202611{d:02}T120000Z.log.gz")).collect();
+        v.push("20000101T000312Z.log.gz".into());
+        let (gone, latest) = logs_to_remove(&v, "20000101T000312Z.log.gz", 10);
+        assert!(gone.is_empty(), "{gone:?}");
+        assert_eq!(latest.as_deref(), Some("20261110T120000Z"));
+        // A log from the future (2099) and 10 real ones: the new real one
+        // isn't the latest, so none go, though there are 12.
+        let mut v: Vec<String> = (1..=10).map(|d| format!("202611{d:02}T120000Z.log.gz")).collect();
+        v.push("20990101T000000Z.log.gz".into());
+        v.push("20261123T142630Z.log.gz".into());
+        let (gone, latest) = logs_to_remove(&v, "20261123T142630Z.log.gz", 10);
+        assert!(gone.is_empty() && latest.as_deref() == Some("20990101T000000Z"), "{gone:?} {latest:?}");
+        // Once the far-off one is copied off, the oldest go down to 10.
+        v.retain(|x| !x.starts_with("2099"));
+        let (gone, latest) = logs_to_remove(&v, "20261123T142630Z.log.gz", 10);
+        assert_eq!((gone, latest), (names(&["20261101T120000Z.log.gz"]), None));
+        // The same second (a `.log` where there was no gzip, beside a
+        // `.log.gz`): not earlier, so none go, and it says so.
+        let v = names(&["20000101T000005Z.log", "20000101T000005Z.log.gz"]);
+        assert_eq!(logs_to_remove(&v, "20000101T000005Z.log.gz", 1), (Vec::new(), Some("20000101T000005Z".to_string())));
+        // Under a right clock, with fewer than 10, nothing goes and nothing
+        // is said; files that aren't logs never count.
+        let v = names(&["20261101T120000Z.log.gz", "notes.txt", "20991301T000000Z.log.gz.bak", "20261123T142630Z.log"]);
+        assert_eq!(logs_to_remove(&v, "20261123T142630Z.log", 10), (Vec::new(), None));
+        // Keep 1: only the new one stays; it is never among those that go.
+        let v = names(&["20261101T120000Z.log.gz", "20261102T120000Z.log", "20261123T142630Z.log.gz"]);
+        assert_eq!(logs_to_remove(&v, "20261123T142630Z.log.gz", 1).0, names(&["20261101T120000Z.log.gz", "20261102T120000Z.log"]));
+    }
+
+    #[test]
+    fn a_wrong_clock_keeps_the_log_just_written() {
+        let d = std::env::temp_dir().join(format!("bko-rescue-prune-clock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for i in 0..10 {
+            std::fs::write(d.join(format!("202611{:02}T120000Z.log.gz", i + 1)), b"x").unwrap();
+        }
+        std::fs::write(d.join("20000101T000312Z.log.gz"), b"the failed restore's log").unwrap();
+        let p = prune(&d, 10, "20000101T000312Z.log.gz");
+        assert_eq!(p, super::super::report::Pruned { removed: 0, clock: Some(("20000101T000312Z".into(), "20261110T120000Z".into())) });
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 11);
+        assert_eq!(std::fs::read(d.join("20000101T000312Z.log.gz")).unwrap(), b"the failed restore's log");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_folder_named_as_a_log_is_no_log() {
+        // A folder with a log's name: never counted, never "removed".
+        let d = std::env::temp_dir().join(format!("bko-rescue-prune-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("20990101T000000Z.log")).unwrap();
+        std::fs::create_dir_all(d.join("20200101T000000Z.log")).unwrap();
+        for i in 0..11 {
+            std::fs::write(d.join(format!("202611{:02}T120000Z.log.gz", i + 1)), b"x").unwrap();
+        }
+        let p = prune(&d, 10, "20261111T120000Z.log.gz");
+        assert_eq!(p, super::super::report::Pruned { removed: 1, clock: None });
+        assert!(!d.join("20261101T120000Z.log.gz").exists() && d.join("20990101T000000Z.log").is_dir() && d.join("20200101T000000Z.log").is_dir());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn the_end_screen_takes_the_longest_log_words_that_fit() {
+        let rows = |n: usize| (1..=n).map(|i| format!("row {i}")).collect::<Vec<_>>().join("\n");
+        let words = || vec!["long ".repeat(40).trim_end().to_string(), "short words".to_string(), "least".to_string()];
+        // 15 rows and the last: the long words (3 rows) don't fit, the
+        // short ones do.
+        let build = |head: String| move |log: &str| format!("{head}\n{log}\nRemove the stick.");
+        assert!(fit_log(true, words(), build(rows(14))).contains("short words\nRemove"));
+        assert!(fit_log(true, words(), build(rows(12))).contains("long long\nRemove"));
+        // None fits: the last, as before.
+        assert!(fit_log(true, words(), build(rows(20))).contains("least\nRemove"));
+        // A line Ui cuts nothing: the first.
+        assert!(fit_log(false, words(), build(rows(20))).contains("long long\nRemove"));
+        let t = fit_log(true, words(), build(rows(14)));
+        assert!(crate::text::wrap(&Clean::text(&t, usize::MAX), usize::from(crate::widgets::TEXT_W)).len() <= usize::from(crate::widgets::MAX_BODY));
+    }
+}

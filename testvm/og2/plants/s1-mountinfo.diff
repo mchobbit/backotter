@@ -1,0 +1,11 @@
+--- a/holt/src/mounts.rs
++++ b/holt/src/mounts.rs
+@@ -18,6 +18,8 @@
+                 + u32::from(b[i + 3] - b'0');
+             if v <= 0xff {
+                 out.push(v as u8);
++                // OG2-PLANT: the byte after the escape, read without a length check
++                let _next = b[i + 4];
+                 i += 4;
+                 continue;
+             }

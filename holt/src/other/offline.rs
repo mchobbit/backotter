@@ -1,0 +1,657 @@
+//! `bko-holt dump --disk DEV...` on Linux: the report of a system that
+//! can't run bko-holt itself, read off its disks from a Linux rescue system
+//! (Redox, whose sshd serves no logins and whose libc this doesn't build
+//! for, and Sculpt OS, Genode, which has no shell).  The system is told by
+//! what's on the disks: `RedoxFS` is Redox's; a GPT partition named GENODE*
+//! holding ext2 is Sculpt's.  Neither has an fstab: the report makes up one
+//! line, its root filesystem's.  Raw boot areas (a BIOS boot partition, an
+//! ESP that nothing mounts, the MBR's code) are kept byte for byte, for
+//! load to write back.
+//!
+//! Nothing on the disks says which firmware booted the machine, but they say
+//! which can: `firmware.boots` lists "bios" (there is MBR boot code) and
+//! "uefi" (an ESP holds EFI/BOOT/BOOTX64.EFI, what firmware boots with no
+//! NVRAM entry).  Sculpt's and Redox's images have both.  `firmware.mode`
+//! keeps its one value, "uefi" only where UEFI is all the disks boot with:
+//! load does the same for either, as it writes both boot areas back.
+
+use super::{Family, RawDisk, found_json, read_disk};
+use crate::bytes::{ByteSource, FileSource, OffsetSource};
+use crate::fatfs::Volume;
+use crate::json::{Obj, Value};
+use crate::parttable::Table;
+
+use crate::sys::Sys;
+
+/// GPT's BIOS boot partition (GRUB's core, Redox's stage 2).
+pub const BIOS_BOOT: &str = "21686148-6449-6e6f-744e-656564454649";
+
+/// The EFI loader firmware boots off a disk with no NVRAM entry.
+const FALLBACK: &str = "EFI/BOOT/BOOTX64.EFI";
+
+pub fn report(sys: &Sys, devs: &[String], generated: &str) -> Result<Value, String> {
+    let mut disks_json = Vec::new();
+    let mut fam: Option<Family> = None;
+    let mut root: Option<(String, String, Option<String>)> = None;
+    let (mut bios, mut uefi) = (false, false);
+    let mut evidence =
+        vec!["read off the disks: their boot areas are kept byte for byte".to_string()];
+    for dev in devs {
+        let src = FileSource::open(&sys.p(dev)).map_err(|e| format!("{dev}: {e}"))?;
+        let name = dev.trim_start_matches("/dev/").to_string();
+        let d = RawDisk {
+            name: name.clone(),
+            path: dev.clone(),
+            size: src.size(),
+            sector: 512,
+            model: None,
+            serial: None,
+        };
+        let nm = name.clone();
+        let (table, found) = read_disk(&src, &d, &|n, _| {
+            crate::load::commands::part_path(&nm, n)
+                .trim_start_matches("/dev/")
+                .to_string()
+        });
+        // A Tiny Hat disk (crate::tinyhat): its ESP is in the backup tree
+        // as files, and boot.tinyhat has its MBR code and gap, so neither
+        // the ESP's image nor gap_b64 is kept here.
+        let tinyhat = is_tinyhat(table.as_ref(), &found);
+        let mut parts = Vec::new();
+        for f in &found {
+            let mut extra = Obj::new();
+            let ty = f.field("type").unwrap_or("").to_ascii_lowercase();
+            let label = f.field("partlabel").unwrap_or("").to_string();
+            if ty == BIOS_BOOT {
+                extra.put(
+                    "boot_code",
+                    Obj::new().set("kind", "bios-boot").set(
+                        "image_b64",
+                        super::image_b64(&OffsetSource {
+                            inner: &src,
+                            start: f.start,
+                            len: f.size,
+                        }),
+                    ),
+                );
+            }
+            // A Puppy frugal install's ESP keeps its image here too until
+            // crate::puppy::offline says it is one (`drop_esp_images`).
+            if !tinyhat {
+                super::esp_image(&src, f, &[], &mut extra);
+            }
+            if ty == crate::parttable::ESP || ty == "0xef" {
+                let esp = OffsetSource {
+                    inner: &src,
+                    start: f.start,
+                    len: f.size,
+                };
+                match Volume::open(&esp).and_then(|v| v.find(FALLBACK)) {
+                    Ok(Some(e)) if !e.dir => {
+                        uefi = true;
+                        evidence.push(format!("{}: {FALLBACK}", f.name));
+                    }
+                    Ok(_) => {}
+                    Err(e) => sys.warn(format!(
+                        "{}: the ESP can't be read ({e}), so whether UEFI boots it isn't known",
+                        f.name
+                    )),
+                }
+            }
+            let c = f.contents.first();
+            if c.is_some_and(|c| c.kind == "redoxfs") {
+                fam = Some(Family::Redox);
+                root = Some((
+                    f.name.clone(),
+                    "redoxfs".into(),
+                    c.and_then(|c| c.uuid.clone()),
+                ));
+            } else if label.starts_with("GENODE") && c.is_some_and(|c| c.kind.starts_with("ext")) {
+                fam = fam.or(Some(Family::Genode));
+                root = root.or(Some((
+                    f.name.clone(),
+                    c.map(|c| c.kind.clone()).unwrap_or_default(),
+                    c.and_then(|c| c.uuid.clone()),
+                )));
+            }
+            parts.push(found_json(f, vec![], extra));
+        }
+        let mut o = super::disk_obj(&d, "disk", Obj::new())
+            .set("partition_table", super::table_json(table.as_ref(), &d))
+            .set("partitions", parts);
+        if let Some(t) = &table {
+            let code = t.boot_code();
+            if !crate::bytes::is_zero(code) {
+                bios = true;
+                evidence.push(format!(
+                    "{name}: MBR boot code ({})",
+                    crate::bootcode::identify(code).kind
+                ));
+            }
+            o.put(
+                "boot_code",
+                super::boot_code_json(t)
+                    // GRUB's core.img in the gap after the MBR, when there is one.
+                    .set(
+                        "gap_b64",
+                        match t {
+                            Table::Mbr(_) if tinyhat => None,
+                            Table::Mbr(m) => m
+                                .parts
+                                .iter()
+                                .map(|p| u64::from(p.start))
+                                .min()
+                                .filter(|&s| s > 1)
+                                .map(|s| {
+                                    super::image_b64(&OffsetSource {
+                                        inner: &src,
+                                        start: 512,
+                                        len: (s - 1) * 512,
+                                    })
+                                }),
+                            _ => None,
+                        },
+                    ),
+            );
+        }
+        o.put("mounted_at", Vec::<String>::new());
+        disks_json.push(o.build());
+    }
+    // Tiny Hat (crate::tinyhat): read off its three partitions.
+    if let Some(th) = crate::tinyhat::offline(sys, &disks_json) {
+        let v = tinyhat_report(sys, &th, disks_json, (bios, uefi), evidence, generated);
+        return crate::tinyhat::refusal(&v).map_or(Ok(v), Err);
+    }
+    // ZimaOS (crate::zimaos): p1-p7 raw, p8's files; told only by its
+    // fixed PARTUUIDs, before EasyOS's look (an MBR disk's, never ZimaOS's
+    // GPT) and Puppy's, which would mount its ext4s.  Its refusals first,
+    // then check_supported (its row: 1.8.x only).
+    if fam.is_none() {
+        if let Some(z) = crate::zimaos::offline(sys, &mut disks_json) {
+            // p1 is raw: no image of it as an ESP.
+            let esp: Vec<String> = z.boot_device.iter().cloned().collect();
+            let disks_json = drop_esp_images(disks_json, &esp);
+            let v = crate::zimaos::report(sys, &z, disks_json, (bios, uefi), evidence, generated);
+            if let Some(e) = crate::zimaos::refusal(&v) {
+                return Err(e);
+            }
+            crate::osrel::check_supported(z.os.as_ref())?;
+            return Ok(v);
+        }
+    }
+    // EasyOS (crate::easyos): its working partition and the FAT, named by
+    // the FAT's limine.conf.
+    if fam.is_none() {
+        if let Some(e) = crate::easyos::offline(sys, &disks_json) {
+            // Its FAT is in the backup tree as files: no image of it.
+            let disks_json = drop_esp_images(disks_json, &e.devices);
+            let v = easyos_report(sys, &e, disks_json, (bios, uefi), evidence, generated);
+            return crate::easyos::refusal(&v).map_or(Ok(v), Err);
+        }
+    }
+    // Puppy (crate::puppy): its frugal install's ext4 and the ESP.
+    if fam.is_none() {
+        if let Some(p) = crate::puppy::offline(sys, &disks_json) {
+            // Its ESP is in the backup tree as files: no image of it.
+            let disks_json = drop_esp_images(disks_json, &p.devices);
+            let v = puppy_report(sys, &p, disks_json, (bios, uefi), evidence, generated);
+            return crate::puppy::refusal(&v).map_or(Ok(v), Err);
+        }
+    }
+    let fam = fam.ok_or("the disks hold neither RedoxFS (Redox), a GENODE partition with ext2 (Sculpt OS), ZimaOS's installer layout (its fixed PARTUUIDs), EasyOS's drive image, a Puppy Linux frugal install, nor Tiny Hat's TINYHAT: bko-holt dump --disk reads only those")?;
+    let (rootdev, rootfs, _uuid) = root.unwrap_or_default();
+    let (id, name) = match fam {
+        Family::Redox => ("redox", "Redox"),
+        _ => ("sculpt", "Sculpt OS"),
+    };
+    let os = Obj::new()
+        .set("family", fam.name())
+        .set("id", id)
+        .set("version_id", Value::Null)
+        .set("pretty_name", name)
+        .set("read_offline", true)
+        .set("architecture", "x86_64");
+    let fstab = vec![
+        Obj::new()
+            // The device, not the UUID: RedoxFS's newfs makes a new one.
+            .set("spec", format!("/dev/{rootdev}"))
+            .set("file", "/")
+            .set("type", rootfs.as_str())
+            .set("options", "")
+            .set("freq", 0)
+            .set("passno", 0)
+            .set("resolves_to", rootdev.as_str())
+            .set("made_up", true)
+            .build(),
+    ];
+    let storage = Obj::new()
+        .set("disks", disks_json)
+        .set("mounts", Vec::<Value>::new())
+        .set("swaps", Vec::<Value>::new())
+        .set("fstab", fstab);
+    let mode = if uefi && !bios { "uefi" } else { "bios" };
+    let boots: Vec<String> = [(bios, "bios"), (uefi, "uefi")]
+        .into_iter()
+        .filter(|(b, _)| *b)
+        .map(|(_, m)| m.to_string())
+        .collect();
+    let boot = Obj::new().set(
+        "loader",
+        Obj::new()
+            .set("name", id)
+            .set("firmware", mode)
+            .set("evidence", evidence),
+    );
+    let mut out = Obj::new()
+        .set("format", crate::report::FORMAT)
+        .set("schema", crate::report::SCHEMA)
+        .set(
+            "tool",
+            Obj::new()
+                .set("name", "bko-holt")
+                .set("version", env!("CARGO_PKG_VERSION")),
+        )
+        .set("generated", generated)
+        .set("privileged", sys.privileged)
+        .set("host", Obj::new().set("hostname", Value::Null))
+        .set("os", os)
+        .set("firmware", Obj::new().set("mode", mode).set("boots", boots))
+        .set("storage", storage)
+        .set("boot", boot);
+    out.put("warnings", sys.warnings());
+    Ok(out.build())
+}
+
+/// Whether TABLE and FOUND are a Tiny Hat disk's: an MBR with its id and
+/// a TINYHAT XFS as partition 2 (`crate::tinyhat::is_tinyhat_disk`, on
+/// what `read_disk` found).
+fn is_tinyhat(table: Option<&Table>, found: &[super::Found]) -> bool {
+    let id = matches!(table, Some(Table::Mbr(m))
+        if format!("{:08x}", m.disk_signature) == crate::tinyhat::DISK_ID);
+    id && found.iter().any(|f| {
+        f.number == 2
+            && f.contents.first().is_some_and(|c| {
+                c.kind == "xfs" && c.label.as_deref() == Some(crate::tinyhat::BOOT_LABEL)
+            })
+    })
+}
+
+/// DISKS with no `esp_image` (nor `esp_image_too_big`, `esp_image_format`) on the partitions
+/// named in DEVICES (kernel names): those of a Puppy frugal install
+/// `crate::puppy::offline` found, whose ESP is in the backup tree as files.
+/// Every other disk's ESP keeps its image, for load to write back.
+fn drop_esp_images(mut disks: Vec<Value>, devices: &[String]) -> Vec<Value> {
+    for d in &mut disks {
+        for p in d
+            .get_mut("partitions")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            let ours = p
+                .get("name")
+                .and_then(Value::as_str)
+                .is_some_and(|n| devices.iter().any(|x| x == n));
+            if let (true, Value::Obj(kv)) = (ours, p) {
+                kv.retain(|(k, _)| {
+                    !matches!(k.as_str(), "esp_image" | "esp_image_too_big" | "esp_image_format")
+                });
+            }
+        }
+    }
+    disks
+}
+
+/// The report of a Puppy frugal install read offline: its os-release made
+/// from DISTRO_SPECS, the ext4 and the ESP as the backup's sources (each
+/// with the read-only mount a backup makes for it), boot.puppy.  No fstab:
+/// Puppy's is empty.  The firmware is UEFI where the ESP has FrugalPup's
+/// shim (`EFI/Puppy/bootx64.efi`), which boots by its NVRAM entry.
+pub(crate) fn puppy_report(
+    sys: &Sys,
+    p: &crate::puppy::Dump,
+    disks_json: Vec<Value>,
+    (bios, uefi): (bool, bool),
+    mut evidence: Vec<String>,
+    generated: &str,
+) -> Value {
+    let g = |k: &str| p.os.as_ref().and_then(|o| o.get(k)).map(str::to_string);
+    let arch = p.arch.clone().unwrap_or_else(|| "x86_64".to_string());
+    let os = Obj::new()
+        .set("id", g("ID"))
+        .set("version_id", g("VERSION_ID"))
+        .set("variant_id", g("VARIANT_ID"))
+        .set("pretty_name", g("PRETTY_NAME"))
+        .set("read_offline", true)
+        .set("architecture", arch.as_str())
+        .set("machine", arch.as_str());
+    let shim = p.json.at(&["esp", "shim"]) == Some(&Value::Bool(true));
+    if shim {
+        evidence.push(format!("the ESP: {}", crate::puppy::SHIM));
+    }
+    let (mode, boots) = if shim {
+        let mut b = firmware_of(bios, true).1;
+        b.sort();
+        ("uefi", b)
+    } else {
+        firmware_of(bios, uefi)
+    };
+    let storage = Obj::new()
+        .set("disks", disks_json)
+        .set("mounts", Vec::<Value>::new())
+        .set(
+            "backup_sources",
+            p.sources
+                .iter()
+                .map(crate::report::BackupSource::to_json)
+                .collect::<Vec<_>>(),
+        )
+        .set("swaps", Vec::<Value>::new())
+        .set("fstab", Vec::<Value>::new());
+    let boot = Obj::new()
+        .set(
+            "loader",
+            Obj::new()
+                .set("name", "grub")
+                .set("firmware", mode)
+                .set("evidence", evidence),
+        )
+        .build();
+    let boot = crate::puppy::add_to_boot(boot, Some(p));
+    let mut out = Obj::new()
+        .set("format", crate::report::FORMAT)
+        .set("schema", crate::report::SCHEMA)
+        .set(
+            "tool",
+            Obj::new()
+                .set("name", "bko-holt")
+                .set("version", env!("CARGO_PKG_VERSION")),
+        )
+        .set("generated", generated)
+        .set("privileged", sys.privileged)
+        .set("host", Obj::new().set("hostname", Value::Null))
+        .set("os", os)
+        .set("firmware", Obj::new().set("mode", mode).set("boots", boots))
+        .set("storage", storage)
+        .set("boot", boot);
+    out.put("warnings", sys.warnings());
+    out.build()
+}
+
+/// The report of EasyOS read offline: its os-release made from the
+/// initrd's DISTRO_SPECS, the working partition and the FAT as the
+/// backup's sources (each with the read-only mount a backup makes for it),
+/// boot.easyos.  No fstab: EasyOS has none of its own (the merged root's is
+/// easy.sfs's).  The firmware is what the disk boots with: Limine's MBR
+/// code (BIOS) and the FAT's removable path (UEFI).
+pub(crate) fn easyos_report(
+    sys: &Sys,
+    e: &crate::easyos::Dump,
+    disks_json: Vec<Value>,
+    (bios, uefi): (bool, bool),
+    evidence: Vec<String>,
+    generated: &str,
+) -> Value {
+    let g = |k: &str| e.os.as_ref().and_then(|o| o.get(k)).map(str::to_string);
+    let arch = e.arch.clone().unwrap_or_else(|| "x86_64".to_string());
+    let os = Obj::new()
+        .set("id", g("ID"))
+        .set("version_id", g("VERSION_ID"))
+        .set("version_codename", g("VERSION_CODENAME"))
+        .set("pretty_name", g("PRETTY_NAME"))
+        .set("read_offline", true)
+        .set("architecture", arch.as_str())
+        .set("machine", arch.as_str());
+    let (mode, boots) = firmware_of(bios, uefi);
+    let storage = Obj::new()
+        .set("disks", disks_json)
+        .set("mounts", Vec::<Value>::new())
+        .set(
+            "backup_sources",
+            e.sources
+                .iter()
+                .map(crate::report::BackupSource::to_json)
+                .collect::<Vec<_>>(),
+        )
+        .set("swaps", Vec::<Value>::new())
+        .set("fstab", Vec::<Value>::new());
+    let boot = Obj::new()
+        .set(
+            "loader",
+            Obj::new()
+                .set("name", "limine")
+                .set("firmware", mode)
+                .set("evidence", evidence),
+        )
+        .build();
+    let boot = crate::easyos::add_to_boot(boot, Some(e));
+    let mut out = Obj::new()
+        .set("format", crate::report::FORMAT)
+        .set("schema", crate::report::SCHEMA)
+        .set(
+            "tool",
+            Obj::new()
+                .set("name", "bko-holt")
+                .set("version", env!("CARGO_PKG_VERSION")),
+        )
+        .set("generated", generated)
+        .set("privileged", sys.privileged)
+        .set("host", Obj::new().set("hostname", Value::Null))
+        .set("os", os)
+        .set("firmware", Obj::new().set("mode", mode).set("boots", boots))
+        .set("storage", storage)
+        .set("boot", boot);
+    out.put("warnings", sys.warnings());
+    out.build()
+}
+
+/// The firmware a disk boots with as `report` tells it: "uefi" only where
+/// UEFI is all it boots with.
+fn firmware_of(bios: bool, uefi: bool) -> (&'static str, Vec<String>) {
+    let mode = if uefi && !bios { "uefi" } else { "bios" };
+    let boots = [(bios, "bios"), (uefi, "uefi")]
+        .into_iter()
+        .filter(|(b, _)| *b)
+        .map(|(_, m)| m.to_string())
+        .collect();
+    (mode, boots)
+}
+
+/// The report of a Tiny Hat disk read offline: os-release and the
+/// architecture out of its squashfs and arch.cfg, the three roots as the
+/// backup's sources (each with the read-only mount a backup makes for
+/// it), boot.tinyhat.  No fstab: Tiny Hat's is comments only.
+pub(crate) fn tinyhat_report(
+    sys: &Sys,
+    th: &crate::tinyhat::Dump,
+    disks_json: Vec<Value>,
+    (bios, uefi): (bool, bool),
+    evidence: Vec<String>,
+    generated: &str,
+) -> Value {
+    let g = |k: &str| th.os.as_ref().and_then(|o| o.get(k)).map(str::to_string);
+    let arch = th.arch.clone().unwrap_or_else(|| "x86_64".to_string());
+    let os = Obj::new()
+        .set("id", g("ID"))
+        .set("id_like", g("ID_LIKE"))
+        .set("version_id", g("VERSION_ID"))
+        .set("pretty_name", g("PRETTY_NAME"))
+        .set("read_offline", true)
+        .set("architecture", arch.as_str())
+        .set("machine", arch.as_str());
+    let (mode, boots) = firmware_of(bios, uefi);
+    let storage = Obj::new()
+        .set("disks", disks_json)
+        .set("mounts", Vec::<Value>::new())
+        .set(
+            "backup_sources",
+            th.sources
+                .iter()
+                .map(crate::report::BackupSource::to_json)
+                .collect::<Vec<_>>(),
+        )
+        .set("swaps", Vec::<Value>::new())
+        .set("fstab", Vec::<Value>::new());
+    let boot = Obj::new()
+        .set(
+            "loader",
+            Obj::new()
+                .set("name", "grub")
+                .set("firmware", mode)
+                .set("evidence", evidence),
+        )
+        .build();
+    let boot = crate::tinyhat::add_to_boot(boot, Some(th));
+    let mut out = Obj::new()
+        .set("format", crate::report::FORMAT)
+        .set("schema", crate::report::SCHEMA)
+        .set(
+            "tool",
+            Obj::new()
+                .set("name", "bko-holt")
+                .set("version", env!("CARGO_PKG_VERSION")),
+        )
+        .set("generated", generated)
+        .set("privileged", sys.privileged)
+        .set("host", Obj::new().set("hostname", Value::Null))
+        .set("os", os)
+        .set("firmware", Obj::new().set("mode", mode).set("boots", boots))
+        .set("storage", storage)
+        .set("boot", boot);
+    out.put("warnings", sys.warnings());
+    out.build()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fatfs::Kind;
+    use crate::fatfs::testimg::{Geometry, Node, dir, fat, file};
+    use crate::load::layout::Layout;
+    use crate::parttable::build::{GptSpec, write_gpt};
+    use crate::sys::FakeRunner;
+    use crate::testutil::Tree;
+
+    /// The dump of a Sculpt disk laid out as its image is (a BIOS boot
+    /// partition, a 2.5 MiB FAT12 ESP holding ESP's nodes, GENODE* with
+    /// ext2), with MBR boot code or none.
+    fn sculpt(mbr: bool, esp: &[u8]) -> Value {
+        let mut img = vec![0u8; 8 << 20];
+        let spec = GptSpec {
+            disk_guid: "11111111-2222-3333-4444-555555555555",
+            parts: vec![
+                (
+                    BIOS_BOOT,
+                    "aaaaaaaa-0000-0000-0000-000000000001",
+                    40,
+                    140,
+                    0,
+                    "BIOSBOOT",
+                ),
+                (
+                    crate::parttable::ESP,
+                    "aaaaaaaa-0000-0000-0000-000000000002",
+                    141,
+                    5255,
+                    0,
+                    "GRUB2",
+                ),
+                (
+                    "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                    "aaaaaaaa-0000-0000-0000-000000000003",
+                    5552,
+                    16000,
+                    0,
+                    "GENODE*",
+                ),
+            ],
+        };
+        write_gpt(&mut img, 512, &spec);
+        if mbr {
+            img[..3].copy_from_slice(&[0xeb, 0x63, 0x90]);
+        }
+        img[141 * 512..141 * 512 + esp.len()].copy_from_slice(esp);
+        let ext = crate::probe::ext::sample::image(0, 2, 1, "GENODE");
+        img[5552 * 512..5552 * 512 + ext.len()].copy_from_slice(&ext);
+        let t = Tree::new("offline");
+        t.file("/dev/vdb", &img);
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        report(&sys, &["/dev/vdb".to_string()], "2026-12-03T00:00:00Z").unwrap()
+    }
+
+    fn esp(nodes: &[Node]) -> Vec<u8> {
+        let g = Geometry {
+            kind: Kind::Fat12,
+            total: 5088,
+            spc: 4,
+            reserved: 1,
+            fatsz: 4,
+            root_entries: 512,
+            first: 2,
+        };
+        fat(g, 1, "GRUB2", nodes)
+    }
+
+    fn loader() -> Vec<u8> {
+        esp(&[dir(
+            "efi",
+            vec![dir("boot", vec![file("bootx64.efi", "MZ")])],
+        )])
+    }
+
+    /// (`firmware.mode`, `firmware.boots`, what the plan calls it); the
+    /// loader's own `firmware` says the same as the mode.
+    fn firmware(v: &Value) -> (String, Vec<String>, String) {
+        let l = Layout::from_json(v.clone()).unwrap();
+        let mode = l.str_at(&["firmware", "mode"]).unwrap().to_string();
+        assert_eq!(l.str_at(&["boot", "loader", "firmware"]), Some(&*mode));
+        let boots = l
+            .arr(&["firmware", "boots"])
+            .iter()
+            .map(|b| b.as_str().unwrap().to_string())
+            .collect();
+        (mode, boots, l.boots())
+    }
+
+    /// What the disks boot with is read off them: Sculpt's image (GRUB in
+    /// the MBR and in the ESP) both ways.
+    #[test]
+    fn firmware_read_off_the_disk() {
+        let f = |m: &str, b: &[&str], p: &str| {
+            (
+                m.to_string(),
+                b.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                p.to_string(),
+            )
+        };
+        let v = sculpt(true, &loader());
+        assert_eq!(firmware(&v), f("bios", &["bios", "uefi"], "BIOS or UEFI"));
+        let ev = v.at(&["boot", "loader", "evidence"]).unwrap().compact();
+        assert!(ev.contains("vdb2: EFI/BOOT/BOOTX64.EFI"), "{ev}");
+        assert!(ev.contains("vdb: MBR boot code"), "{ev}");
+        assert_eq!(
+            firmware(&sculpt(false, &loader())),
+            f("uefi", &["uefi"], "UEFI")
+        );
+        // An ESP with no loader, or one that's a directory, doesn't boot.
+        for e in [
+            esp(&[dir("efi", vec![])]),
+            esp(&[dir(
+                "efi",
+                vec![dir("boot", vec![dir("bootx64.efi", vec![])])],
+            )]),
+        ] {
+            assert_eq!(firmware(&sculpt(true, &e)), f("bios", &["bios"], "BIOS"));
+        }
+        assert_eq!(firmware(&sculpt(false, &esp(&[]))), f("bios", &[], "BIOS"));
+    }
+
+    /// An ESP this can't read is said, not taken for one with no loader.
+    #[test]
+    fn unreadable_esp_is_said() {
+        let v = sculpt(true, &[0u8; 512]);
+        assert_eq!(firmware(&v).1, ["bios"]);
+        let w = v.get("warnings").unwrap().compact();
+        assert!(w.contains("vdb2: the ESP can't be read"), "{w}");
+    }
+}

@@ -1,0 +1,1010 @@
+#!/bin/bash
+# BackShot1: did the restored system come back?  As root, on the restored system.
+#
+# Usage: bs1-verify RUN
+#        bs1-verify --boot RUN     ostree, ABRoot, SteamOS, sysupdate, deepin:
+#                                  check the system this boot started
+#        bs1-verify --unlock       how this boot opened the LUKS volumes: UNLOCK=...
+#
+# Checks the run's newest restore, which has to have succeeded: an older attempt's
+# success says nothing about what's on the disk now.  Exit 0 only if every check
+# passed.  Writes verify.log and RESULT beside that restore's logs.
+#
+# On ostree (docs/design/bazzite.md) it also holds the updaters off and fails
+# if one ran since the boot, then compares the files, then the deployments
+# with the baseline's deployments.txt: the booted one by checksum and serial,
+# ostree admin status, the BLS entries, link counts, the deployment roots'
+# flags, btrfs space, ostree fsck, bootupd and grubenv.  --boot, after the
+# main check, checks a boot of the restored rollback (or of the default
+# again) against the baseline's record of that deployment: its kargs,
+# hostname and SELinux, and that the deployments haven't moved.  It writes
+# boot-STAMP.log and a line in BOOTS.
+#
+# On ABRoot (Vanilla OS: docs/design/vanillaos.md) it holds vanilla-updates
+# off the same way, compares the six-path tree's files (bs1-manifest: the
+# present root's /etc upper as /etc, the other root, its upper and the init
+# LV as they were, the master grub.cfg, grub.cfg.future, EFI/vanilla and
+# EFI/BOOT byte for byte), then both roots with the baseline's abroot.txt
+# (bs1-abroot): the present root, the master grub.cfg's default and entries,
+# each root's UUID, LV, ABImage digest, abroot.cfg and init files, abroot.json,
+# the kargs, hostnames and the command line, and this boot (bs1-abroot
+# boot-check).  --boot checks a boot of the other root (its GRUB entry picked
+# by hand), or of the default again, against the baseline's record of it.
+#
+# On SteamOS 3 (docs/design/steamos.md) it masks atomupd and rauc for this
+# boot and fails if rauc ran since it started or an update waits for its
+# reboot, compares the eight-path tree's files (bs1-manifest's SteamOS
+# rules: both rootfs byte for byte, the slot's /etc upper as /etc, the
+# other slot's var as it was, GRUB, the partsets and steamcl held, the boot
+# records' boot keys only), then both slots with the baseline's slots.txt
+# (bs1-steamos): the eight partitions' PARTUUIDs and filesystems, each
+# slot's build, ro, /etc/bko-slot mark, partsets and GRUB, steamcl, the
+# running and chosen slot and the command line; then this boot (bs1-steamos
+# boot-check: the slot, its build and mark, / read-only, boot-attempts 0
+# after holo-boot), steamcl's NVRAM entry and load's log in home's offload.
+# --boot checks a boot of the other slot (holo-reboot --reboot-other), or of
+# the default again (a second --reboot-other, since its flag is sticky),
+# against the baseline's record of it.
+#
+# On a systemd-sysupdate image (GNOME OS: docs/design/gnome-os.md) it stops
+# and masks sysupdate's and fwupd's units for this boot and fails if an
+# update ran since it started; compares the tree's files (bs1-manifest's
+# sysupdate rules: shim, systemd-boot, the UKIs by their names without a
+# boot counter, Secure Boot's keys and the extension images byte for
+# byte); each raw partition (the /usr slots and their verity hash
+# partitions) by PARTUUID, label, type, size and SHA-256 against the
+# backup's layout (the restored system's own dump); and this boot against
+# the baseline's sysupdate.txt (bs1-sysupdate boot-check: the slot, its
+# usrhash and /usr partition, the UKI systemd-boot started, its bytes and
+# blessing, no one-shot entry left, the command line).  --boot checks a
+# boot of the other slot (bootctl set-oneshot), or of the default again.
+# KDE Linux (bs1-common's is_kdelinux) has versions, not slots: also its
+# delta proxy held; the manifest by judge.py's KDE mapping (bs1-manifest);
+# no raw partition, but each version's image file line, every subvolume
+# with its read-only flag and the quota mode (bs1-sysupdate kdelinux-check);
+# boot-check's /usr is the version's image file; and family U's unlock
+# (unlock_how U: the drive's key device, one cryptsetup unit).
+#
+# On deepin 25 (docs/design/deepin.md) it first waits for deepin's cleanup
+# job, which comes 5 min after the restored system's first boot and could
+# make a new deployment, then stops and masks it and the updaters for this
+# boot (bs1-common's deepin_settle and deepin_hold_updates); compares the
+# files (bs1-manifest's deepin rules: the booted deployment's layers matched
+# as /etc, /usr and /opt, the rollback one's as they were, /boot and the ESP
+# byte for byte, the link counts of the three ostree repositories); then
+# the system with the baseline's deepin.txt (bs1-deepin compare: the
+# deployments, their bases and layers, grub.cfg, each kernel and initrd, the
+# UUIDs, and the LUKS2 header's key slots and tokens, deepin's usec-full-crypt
+# among them), ostree fsck of the three repositories, and this boot
+# (bs1-deepin boot-check).  --boot, after the main check, checks a boot of
+# the rollback entry, picked by hand in GRUB, or of the default one again.
+# A rollback boot asks in place of the login screen whether to make the
+# rollback permanent, and Confirm has the focus (bs1-deepin visit): --boot
+# first makes that impossible for this boot (deepin_hold_rollback), then
+# checks without waiting for the cleanup job.  Where it was confirmed already,
+# it says so, compares nothing and fails.  The system state and the failed
+# units are read before that hold, so a unit the hold makes fail
+# (lastore-daemon, stopped) isn't taken for the boot's (visit_units).
+# The rollback entry writes its own /var layer, so it comes last: the files
+# wouldn't match after it.
+#
+# On Puppy Linux (docs/design/puppy.md) the files' tree is the layout's,
+# the frugal install's partition and the ESP, mounted read-only under
+# RO_MOUNTS as before the backup (bs1-manifest's Puppy rules: the save
+# folder's upper matched as /, its boot's churn); the root-on-disk check is
+# of /initrd/mnt/dev_save, the boot is over when rc.services is (bs1-common's
+# system_settled), and the restore's log is beside the install's directory,
+# /initrd/mnt/dev_save/bko-holt (load writes nothing into the save folder).
+#
+# On EasyOS (docs/design/easyos.md) the same way: the tree is the layout's
+# (the restored system's own dump's, whose path for the working partition,
+# /mnt/NAME, is this boot's), the working partition and the FAT, the FAT
+# read-only under RO_MOUNTS (bs1-manifest's EasyOS rules: the session's
+# upper matched as /, its boot's churn); the root-on-disk check is of the
+# working partition, the boot is over when rc.services is, the restore's
+# log is beside the working directory (/mnt/NAME/bko-holt), and where the
+# source's working partition had no lost+found at its root (the backup's
+# boot.easyos.wkg.root_lost_found) the restored one has none either: load
+# removed the live snapshot's running flag .fsckme.flg (its log says so), so
+# the restored first boot ran no e2fsck.  Only a restore whose log doesn't
+# say so (an older bko-holt; a flag asking for a check, REQUEST) may have
+# e2fsck's lost+found from that boot.
+#
+# When the baseline's unlock.txt says drive, each LUKS volume it lists as
+# opened by the backup drive's key must have been opened that way at this
+# boot too, not typed (unlock_mode in bs1-common); each it lists as own by a
+# TPM2 token (a sysupdate image's root) must have been opened by its token
+# at this boot, as its systemd-cryptsetup@ journal says.  --unlock prints that
+# alone, for the preflight and the rehearsal, with no run: exit 0 if the
+# mode is drive, own or none.
+#
+# On TrueNAS (docs/design/truenas.md) it compares the middleware's
+# configuration database by its rows, with those phase 1 recorded
+# (truenas_db_same): the manifest leaves its bytes, which a boot writes
+# again, to that.
+#
+# On every Linux system with btrfs it compares the subvolumes, nested ones
+# too, by path and read-only flag, with those phase 1 recorded
+# (btrfs_subvols_check); a baseline from before that has no record, and is
+# said to be skipped.
+#
+# Where the files' tree is the running system's mounts (not a layout's), a
+# filesystem the backup had that nothing mounts now (mounted by hand then,
+# in no fstab: the A100's /mnt/debian, 2026-12-16) is found by the backup's
+# layout (PARTUUID, else UUID), mounted read-only under RO_MOUNTS for the
+# tree and taken down with it; one that can't be (an encrypted volume that
+# isn't open, no such device, ZFS) is said, and its files show as missing
+# (mount_unlisted in bs1-common).  A btrfs subvolume of a filesystem nothing
+# mounts is bound from its top level, mounted read-only under RO_MOUNTS
+# too, and the subvolume check sees it at its path (btrfs_subvols_check
+# runs after the tree is made).  Not on FreeBSD.
+#
+# The check and --boot hold a sleep, idle and lid-switch inhibitor while
+# they run (hold_awake in bs1-common).
+#
+# On FreeBSD (docs/design/freebsd-bs1.md) the same checks by FreeBSD's tools
+# (bs1-common-freebsd): the boot is finished when /etc/rc is; the stick's
+# marker is /.disk/backotter.json; BootCurrent by efibootmgr -v; cron, which
+# hold_awake stops while this runs, must have been running before it.
+
+# shellcheck disable=SC1091
+. "$(dirname "$(readlink -f "$0")")/bs1-common"
+
+FREEBSD=
+[[ $OSTYPE != freebsd* ]] || FREEBSD=1
+MARKER=/cdrom/.disk/backotter.json
+[[ -z $FREEBSD ]] || MARKER=/.disk/backotter.json
+# D3: only the internal disk, the lane drive and the stick here.
+if [[ -n $FREEBSD ]]; then sh "$HERE/bs1-lane" guard --lane >&2 || exit 1; fi
+
+if [[ ${1:-} == --unlock ]]; then
+    disk=$(internal_disk) || { echo "no single disk has serial $INTERNAL_SERIAL" >&2; exit 2; }
+    unlock=$(unlock_mode "$disk")
+    printf '%s\n' "$unlock"
+    echo "UNLOCK=${unlock%%:*}"
+    [[ ${unlock%%:*} =~ ^(drive|own|none)$ ]]
+    exit
+fi
+BOOT_CHECK=no
+if [[ ${1:-} == --boot ]]; then BOOT_CHECK=yes; shift; fi
+RUN=$RUNS/${1:?usage: bs1-verify [--boot] RUN}
+ATTEMPT=$(ls -d "$RUN"/restores/*[0-9] 2>/dev/null | tail -n 1)
+[[ -n $ATTEMPT && -f $ATTEMPT/RESTORED ]] || { echo "$RUN's newest restore (${ATTEMPT:-none}) didn't finish" >&2; exit 2; }
+if [[ $BOOT_CHECK == yes ]]; then
+    is_ostree || is_abroot || is_steamos || is_sysupdate || is_deepin || { echo "--boot is for an ostree system's deployments, an ABRoot system's roots, a SteamOS system's slots, a sysupdate image's slots or deepin's deployments" >&2; exit 2; }
+    [[ -s $ATTEMPT/RESULT ]] || { echo "bs1-verify $1 hasn't checked this restore yet" >&2; exit 2; }
+    LOG=$ATTEMPT/boot-$(date -u +%Y%m%d-%H%M%S).log
+else
+    LOG=$ATTEMPT/verify.log
+fi
+: >"$LOG"
+say "checking restore $(basename "$ATTEMPT") of $(basename "$RUN")"
+# FreeBSD: whether rc started cron at this boot, before hold_awake stops it.
+cron_at_boot=
+# Not grep -q: it would exit at cron's line, service -e's next echo would get
+# SIGPIPE, and pipefail (bs1-common) would lose the check.  cron_held: a
+# verify run just after another finds cron held still, as it was running.
+if [[ -n $FREEBSD ]] && service -e 2>/dev/null | grep -x /etc/rc.d/cron >/dev/null; then
+    if cron_held || service cron onestatus >/dev/null 2>&1; then cron_at_boot=running; else cron_at_boot=stopped; fi
+fi
+# The restored system boots to its own desktop, which may suspend it when idle.
+hold_awake "bs1-verify: a suspend would cut the controller's SSH"
+fails=0
+check() {       # check WHAT COMMAND...
+    local what=$1; shift
+    if "$@" >>"$LOG" 2>&1; then say "  ok    $what"; else say "  FAIL  $what"; fails=$((fails + 1)); fi
+}
+na=0
+# not_applicable WHAT: a check that can say nothing here, told and counted
+# apart: neither passed nor failed.
+not_applicable() { say "  n/a   $1"; na=$((na + 1)); }
+trap drop_tree EXIT
+
+# The updaters stopped for this boot (SteamOS's also masked, in /run), then:
+# did one run since it started?
+hold_updates() {
+    local u t
+    for u in $UPDATERS; do
+        for t in timer service; do
+            if systemctl is-active -q "$u.$t"; then systemctl stop "$u.$t"; say "stopped $u.$t for this boot"; fi
+        done
+    done
+    steamos_hold_updates
+    sysupdate_hold_updates
+    deepin_hold_updates
+}
+updaters_quiet() {
+    local u j ran=
+    for u in $UPDATERS; do
+        # SteamOS: the Steam client asks atomupd for updates at its start,
+        # before verify can mask it, and a check writes only
+        # var/lib/steamos-atomupd and remote-info.conf (bs1-manifest's
+        # STEAMOS_EXPECTED).  An update writes the other slot through rauc
+        # (checked here) and leaves /run/steamos-atomupd/reboot_for_update
+        # (checked apart): so atomupd's journal alone fails nothing.
+        if [[ $u == atomupd ]] && is_steamos; then continue; fi
+        j=$(journalctl -b -q --no-pager -u "$u.service" 2>/dev/null)
+        # Vanilla OS starts vso upgrade at boot (vanilla-updates.service,
+        # before verify can hold it): a run that found nothing to update
+        # (abroot upgrade --check-only) wrote nothing.
+        if [[ $u == vanilla-updates ]] && grep -q 'sysUpgrade.info.noUpdates' <<<"$j" &&
+           ! grep -E 'COMMAND=/usr/bin/abroot upgrade' <<<"$j" | grep -vq -- '--check-only'; then
+            continue
+        fi
+        ran+=$j
+    done
+    [[ -z $ran ]] || { echo "the journal since this boot:"; tail -n 20 <<<"$ran"; return 1; }
+}
+OSTREE_TOOL=$HERE/bs1-ostree
+ABROOT_TOOL=$HERE/bs1-abroot
+STEAMOS_TOOL=$HERE/bs1-steamos
+SYSUPDATE_TOOL=$HERE/bs1-sysupdate
+DEEPIN_TOOL=$HERE/bs1-deepin
+# A sysupdate image: each raw partition of the backup's layout (the /usr
+# slots and their verity hash partitions) is on the restored disk with the
+# same PARTUUID, label, type, size and SHA-256, by the restored system's
+# own dump (AFTER); and no other raw partition is there.
+sysupdate_raw_same() {
+    python3 - "$1" "$2" <<'PY'
+import json, sys
+def raw(path):
+    r = {}
+    for disk in (json.load(open(path)).get("storage") or {}).get("disks") or []:
+        for p in disk.get("partitions") or []:
+            rp = p.get("raw_partition")
+            if isinstance(rp, dict) and p.get("uuid"):
+                r[str(p["uuid"]).lower()] = (p.get("partlabel"), str(p.get("type") or "").lower(), rp.get("empty"), rp.get("size_bytes"), rp.get("sha256"))
+    return r
+a, b = raw(sys.argv[1]), raw(sys.argv[2])
+bad = [f"{u}: {a.get(u)} -> {b.get(u)}" for u in sorted(set(a) | set(b)) if a.get(u) != b.get(u)]
+for u, v in sorted(a.items()):
+    print(f"{u} {v[0]} {v[3]} {v[4]}")
+for x in bad:
+    print("DIFFERS " + x)
+sys.exit(1 if bad or not a else 0)
+PY
+}
+# SteamOS: no update written and waiting for its reboot, nor the shutdown's
+# sync of /etc into the other slot's var that follows one.
+steamos_no_pending() {
+    local f
+    for f in /run/steamos-atomupd/reboot_for_update /run/steamos-atomupd/holo-booted-slot-sync-trigger; do
+        [[ ! -e $f ]] || { echo "$f is there"; return 1; }
+    done
+}
+# SteamOS: an NVRAM entry for steamcl (\EFI\steamos\steamcl.efi) on the
+# disk's ESP, the partition named esp, as load's boot stage makes it.
+steamos_nvram() {
+    local u ev
+    u=$(lsblk -lnpo NAME,PARTLABEL,PARTUUID "/dev/$disk" | awk '$2 == "esp" { print tolower($3); exit }')
+    [[ -n $u ]] || { echo "no partition named esp on $disk"; return 1; }
+    ev=$(efibootmgr -v) || return 1
+    printf '%s\n' "$ev" | grep -E '^Boot[0-9A-Fa-f]{4}'
+    printf '%s\n' "$ev" | tr 'A-F' 'a-f' | grep -E '^boot[0-9a-f]{4}' | grep -F "$u" | grep -qF 'steamcl.efi'
+}
+rpm_ostree_same() {
+    diff <(grep '^rpm-ostree ' "$RUN/baseline/deployments.txt") <(python3 "$OSTREE_TOOL" rpm-ostree)
+}
+# same_as FILE: whether stdin is FILE's bytes, with a diff from FILE in the
+# log if not.  Not cmp: Solus 4.9 ships without diffutils, and an install
+# adopted before bs1-adopt added it still has to verify
+# (solus-4.9-20261117-202222).  python3 is there: bs1-manifest needs it.
+same_as() {
+    python3 -c '
+import difflib, sys
+now = sys.stdin.buffer.read()
+try:
+    with open(sys.argv[1], "rb") as f:
+        then = f.read()
+except OSError as e:
+    sys.exit(f"{sys.argv[1]}: {e.strerror}")
+if now == then:
+    sys.exit(0)
+lines = lambda b: b.decode("utf-8", "replace").splitlines(True)
+sys.stdout.writelines(difflib.unified_diff(lines(then), lines(now), sys.argv[1], "now"))
+sys.exit(1)
+' "$1"
+}
+packages_same() { package_list | same_as "$RUN/baseline/packages.txt"; }
+swap_same() {
+    local how=
+    grep -qs '^/dev/dm-' "$RUN/baseline/swap-names.txt" && how=raw
+    swap_names ${how:+"$how"} | same_as "$RUN/baseline/swap-names.txt"
+}
+# From the firmware's variables themselves: AerynOS has no efibootmgr to ask.
+# Each ESP by disk_esps' KEY, its GUID on GPT, mbr,0xSIG,0xSTART on a dos disk
+# (Artix's type c ESP on the X13).
+booted_the_restored_esp() {
+    local keys
+    keys=$(disk_esps "$disk" | awk '{ print $2 }')
+    [[ -n $keys ]] || return 1
+    findmnt -rn /sys/firmware/efi/efivars >/dev/null || mount -t efivarfs efivarfs /sys/firmware/efi/efivars || return 1
+    # shellcheck disable=SC2086
+    python3 - $keys <<'PY'
+import sys, uuid
+root, guid = "/sys/firmware/efi/efivars", "8be4df61-93ca-11d2-aa0d-00e098032b8c"
+# Each variable starts with four bytes of attributes.
+current = int.from_bytes(open(f"{root}/BootCurrent-{guid}", "rb").read()[4:6], "little")
+entry = open(f"{root}/Boot{current:04X}-{guid}", "rb").read()
+start = 10
+while entry[start:start + 2] != b"\0\0":
+    start += 2
+name = entry[10:start].decode("utf-16-le", "replace")
+# The device path follows the description: its partitions (HD() nodes), named
+# as disk_esps names them.
+i, end, parts = start + 2, start + 2 + int.from_bytes(entry[8:10], "little"), []
+while i + 4 <= end and entry[i] != 0x7f:
+    step = int.from_bytes(entry[i + 2:i + 4], "little")
+    if step < 4:
+        break
+    if entry[i] == 4 and entry[i + 1] == 1:
+        body = entry[i + 4:i + step]
+        if len(body) >= 38 and body[37] == 2:
+            parts.append(str(uuid.UUID(bytes_le=bytes(body[20:36]))))
+        elif len(body) >= 38 and body[37] == 1:
+            parts.append(f"mbr,{int.from_bytes(body[20:24], 'little'):#x},{int.from_bytes(body[4:12], 'little'):#x}")
+        else:
+            parts.append("?")
+    i += step
+print(f"BootCurrent: {current:04X} ({name}), the disk's ESP: {' '.join(sys.argv[1:])}, entry: {entry[4:].hex()}")
+if set(parts) & set(sys.argv[1:]):
+    sys.exit(0)
+# AerynOS installs its loader without a boot entry, so the firmware makes one for
+# the whole disk and takes the removable-media path.  Which disk is checked apart.
+sys.exit(1 if parts else 0)
+PY
+}
+
+# FreeBSD: BootCurrent's entry in efibootmgr -v ("+Boot0004* LABEL
+# HD(1,GPT,GUID,...)/File(...)") names one of the disk's ESPs by disk_esps'
+# KEY; an entry naming no partition (the firmware's own for a whole disk)
+# passes, as above.
+bsd_booted_the_restored_esp() {
+    local keys key cur
+    keys=$(disk_esps "$disk" | awk '{ print $2 }')
+    [[ -n $keys ]] || return 1
+    cur=$(efibootmgr -v | awk '/^\+Boot[0-9A-Fa-f]{4}/ { print; exit }')
+    echo "BootCurrent: ${cur:-none}; the disk's ESP: ${keys//$'\n'/ }"
+    [[ -n $cur ]] || return 1
+    cur=$(tr '[:upper:]' '[:lower:]' <<<"$cur" | sed -E 's/0x0+([0-9a-f])/0x\1/g')
+    for key in $keys; do
+        [[ $cur != *"$key,"* ]] || return 0
+    done
+    [[ $cur != *"hd("* ]]
+}
+efi_booted() {
+    if [[ -n $FREEBSD ]]; then [[ $(sysctl -n machdep.bootmethod 2>/dev/null) == UEFI ]]
+    else [[ -d /sys/firmware/efi ]]; fi
+}
+# mount -p's or findmnt's type of the file system at MOUNT.
+fstype_at() {
+    if [[ -n $FREEBSD ]]; then bsd_mounts | awk -v m="$1" '$2 == m { t = $3 } END { print t }'
+    else findmnt -nro FSTYPE -M "$1"; fi
+}
+
+# boot_finished STATE RC: whether system_settled (bs1-common), which said
+# STATE and returned RC, saw the boot finish: systemd running or degraded
+# (degraded's failed units are judged by "no unit fails that didn't before
+# the backup"), FreeBSD's rc, Slackware's rc.M, PCLinuxOS's rc or Puppy's
+# rc.services done, or dinit or 66 with no service changing state.  no-systemd, an
+# init it can't judge, isn't asked: not applicable.  Not a boot still "starting" or "initializing" after its
+# 5 min, nor one in "maintenance", "stopping" or "offline": until 2026-12-01
+# only "unknown" failed, and those passed.
+boot_finished() {
+    if [[ $2 -eq 0 ]]; then
+        case $1 in
+            running|degraded|rc-finished|rc.M-finished|rc.d-finished|rc.services-finished|dinit-finished|66-finished) return 0 ;;
+        esac
+    fi
+    if [[ $2 -ne 0 ]]; then echo "the boot hadn't finished after 5 min: it was still \"$1\""
+    else echo "system_settled said \"$1\", not a finished boot's state"; fi
+    return 1
+}
+
+# A --boot visit's failed units, by name and by whose doing.  visit_before: the
+# system state and the failed units while nothing is stopped or masked yet.
+# visit_units, once all is: says each unit failed by now, and leaves in
+# visit_bad those that are this boot's own and didn't fail before the backup.
+# Not this boot's own: a unit the visit holds (deepin's, bs1-common), and any
+# that failed after visit_before saw the boot over.
+visit_state='' visit_failed='' visit_bad=''
+visit_before() {
+    visit_state=$(systemctl is-system-running 2>/dev/null) || true
+    visit_failed=$(failed_units)
+}
+visit_units() {
+    local u now held='' known
+    now=$(failed_units)
+    visit_bad=
+    ! is_deepin || held=" $DEEPIN_TIMERS $DEEPIN_SERVICES "
+    say "before this visit stopped or masked anything: system state ${visit_state:-unknown}, failed units: $(paste -sd ' ' <<<"${visit_failed:-none}")"
+    while read -r u; do
+        [[ -n $u ]] || continue
+        known=
+        ! grep -Fxqs -e "$u" "$RUN/baseline/failed-units.txt" || known=", and before the backup too"
+        if grep -Fxq -e "$u" <<<"$visit_failed"; then
+            say "  $u failed before this visit touched anything${known:-, and not before the backup}"
+        elif [[ $held == *" $u "* ]]; then
+            say "  $u failed by this visit, which stops or masks it: not the restore's"
+            continue
+        elif [[ $visit_state == running || $visit_state == degraded ]]; then
+            say "  WARNING: $u failed during this visit, with the boot already over${known:-, and not before the backup}: look at its journal"
+            continue
+        else
+            say "  $u failed during this visit, with the boot not over when it began (${visit_state:-unknown})${known:-, and not before the backup}"
+        fi
+        [[ -n $known ]] || visit_bad+="${visit_bad:+ }$u"
+    done < <(printf '%s\n' "$visit_failed" "$now" | LC_ALL=C sort -u)
+    # A sysupdate image's older slot: the units bs1-sysupdate's
+    # OLDER_SLOT_ALLOWED lets fail there (GNOME OS's TPM units, the user's
+    # decision of 2026-12-18), none if it can't tell.
+    if [[ -n $visit_bad ]] && is_sysupdate; then
+        local allowed keep=''
+        # shellcheck disable=SC2086 # visit_bad: unit names, one word each
+        allowed=$(python3 "$SYSUPDATE_TOOL" older-slot-allowed "$RUN/baseline/sysupdate.txt" $visit_bad 2>>"$LOG") || allowed=
+        if [[ -n $allowed ]]; then
+            say "  allowed on the older slot: $(paste -sd ' ' <<<"$allowed") (bs1-sysupdate's OLDER_SLOT_ALLOWED)"
+            for u in $visit_bad; do
+                grep -Fxq -e "$u" <<<"$allowed" || keep+="${keep:+ }$u"
+            done
+            visit_bad=$keep
+        fi
+    fi
+}
+
+# deepin_visit: what this boot is (DEEPIN_VISIT: bs1-deepin visit's word), and
+# deepin_stays: whether its rollback is neither confirmed nor being confirmed.
+DEEPIN_VISIT='' DEEPIN_WHY=
+deepin_visit() {
+    local said
+    said=$(python3 "$DEEPIN_TOOL" visit "$RUN/baseline/deepin.txt" 2>>"$LOG") || said=unknown
+    DEEPIN_VISIT=$(head -n 1 <<<"$said")
+    DEEPIN_WHY=$(sed -n 2p <<<"$said")
+}
+deepin_stays() { deepin_visit; [[ $DEEPIN_VISIT != confirm* ]]; }
+# The cleanup job at work already, which the hold leaves alone.
+deepin_cleaning() { [[ $(systemctl show -P ActiveState "$DEEPIN_CLEAN.service" 2>/dev/null) =~ ^(activating|active|deactivating)$ ]]; }
+if [[ $BOOT_CHECK == yes ]] && is_deepin; then
+    # Before anything else: one Enter at the machine ends this visit.
+    deepin_visit
+    if [[ $DEEPIN_VISIT == rollback ]]; then
+        visit_before
+        check "deepin can't be told to confirm the rollback in this boot (lastore-daemon stopped and masked, --runtime)" deepin_hold_rollback deepin_stays
+        deepin_visit
+    fi
+    if [[ $DEEPIN_VISIT == confirm* ]]; then
+        say "$DEEPIN_WHY"
+        echo "$(basename "$LOG" .log) $DEEPIN_VISIT: FAIL: the rollback was confirmed, nothing compared" >>"$ATTEMPT/BOOTS"
+        printf '\n' | tee -a "$LOG"
+        say "BOOT: $DEEPIN_VISIT: FAIL: the rollback was confirmed, nothing compared"
+        exit 1
+    fi
+fi
+
+settled=0
+state=$(system_settled) || settled=$?
+say "system state: $state"
+[[ $state != degraded ]] || say "failed units now: $(failed_units | paste -sd ' ')"
+
+if [[ $BOOT_CHECK == yes ]]; then
+    # Nothing is stopped or masked yet but in deepin's rollback boot (above).
+    [[ -n $visit_state ]] || visit_before
+    step "this boot's deployment, against the baseline"
+    disk=$(internal_disk) || { say "no single disk has serial $INTERNAL_SERIAL"; exit 1; }
+    # deepin: its cleanup job first, to its end, then the hold; but not in a
+    # rollback boot, which is held above, unless the job is at work already.
+    if is_deepin; then
+        if [[ $DEEPIN_VISIT == rollback ]] && ! deepin_cleaning; then say "not waiting for deepin's cleanup job: its timer is held in this rollback boot"
+        else check "deepin's cleanup job ran in this boot and is done" deepin_settle; fi
+    fi
+    hold_updates
+    visit_units
+    check "no unit fails in this boot that didn't before the backup, this visit's own doing aside${visit_bad:+: $visit_bad}" test -z "$visit_bad"
+    check "no updater ran since this boot" updaters_quiet
+    check "$(root_mount) is on the restored $disk" on_disk "$(root_source)" "$disk"
+    if is_abroot; then
+        # Which root this boot started, the default or the other (its GRUB
+        # entry picked by hand), against the baseline's record of it.
+        python3 "$ABROOT_TOOL" boot-check "$RUN/baseline/abroot.txt" >"$LOG.check" 2>&1
+    elif is_steamos; then
+        # Which slot this boot started, the default or the other
+        # (holo-reboot --reboot-other), against the baseline's record of it.
+        check "no update waits for its reboot" steamos_no_pending
+        python3 "$STEAMOS_TOOL" boot-check "$RUN/baseline/slots.txt" >"$LOG.check" 2>&1
+    elif is_sysupdate; then
+        # Which slot this boot started, the default or the other (bootctl
+        # set-oneshot), against the baseline's record of it.
+        python3 "$SYSUPDATE_TOOL" boot-check "$RUN/baseline/sysupdate.txt" >"$LOG.check" 2>&1
+    elif is_deepin; then
+        # Which deployment this boot started, the default or the rollback
+        # one (its GRUB entry picked by hand), against the baseline's record.
+        python3 "$DEEPIN_TOOL" boot-check "$RUN/baseline/deepin.txt" >"$LOG.check" 2>&1
+    else
+        python3 "$OSTREE_TOOL" boot-check "$RUN/baseline/deployments.txt" >"$LOG.check" 2>&1
+    fi
+    rc=$?
+    tee -a "$LOG" <"$LOG.check"
+    [[ $rc -eq 0 ]] || fails=$((fails + 1))
+    which=$(sed -n '1s/^booted: the \([a-z]*\) .*/\1/p' "$LOG.check")
+    rm -f "$LOG.check"
+    if [[ $fails -eq 0 ]]; then r=PASS; else r="FAIL: $fails checks"; fi
+    echo "$(basename "$LOG" .log) ${which:-unknown}: $r" >>"$ATTEMPT/BOOTS"
+    printf '\n' | tee -a "$LOG"
+    say "BOOT: ${which:-unknown}: $r"
+    [[ $fails -eq 0 ]]
+    exit
+fi
+
+step "the checks"
+disk=$(internal_disk) || { say "no single disk has serial $INTERNAL_SERIAL"; exit 1; }
+# Mounts an ESP that's on an automount.
+ls /boot/efi /efi /boot >/dev/null 2>&1
+# Solus's ESP, out of fstab: at /boot by clr-boot-manager mount-boot, as
+# before the backup, for the dump and the files' tree (bs1-common).
+if command -v clr-boot-manager >/dev/null; then
+    check "the ESP is at /boot, on $disk (clr-boot-manager mount-boot)" mount_cbm_esp "$disk"
+fi
+hold_snapshotters
+if is_ostree; then
+    # First, so nothing stages a deployment while the rest is compared.
+    hold_updates
+    check "no updater ran since this boot" updaters_quiet
+    check "rpm-ostree's deployments are the baseline's: none staged or new" rpm_ostree_same
+elif is_abroot; then
+    # First, so no upgrade writes the other root while the rest is compared.
+    hold_updates
+    check "no updater ran since this boot" updaters_quiet
+    check "no ABRoot operation is running (/run/abroot/operation.lock)" test ! -e /run/abroot/operation.lock
+elif is_steamos; then
+    # First, so no update writes the other slot while the rest is compared.
+    hold_updates
+    check "no updater ran since this boot (rauc)" updaters_quiet
+    check "no update waits for its reboot" steamos_no_pending
+    steamos_automounts
+elif is_sysupdate; then
+    # First, so no update writes a slot while the rest is compared.
+    hold_updates
+    check "no updater ran since this boot (systemd-sysupdate's update and reboot units)" updaters_quiet
+    check "no update or firmware flash is at work (bs1-sysupdate busy)" python3 "$SYSUPDATE_TOOL" busy
+elif is_deepin; then
+    # Its cleanup job first, to its end, as before the backup: it clears a
+    # merge's leftovers away and could make a new deployment, which the
+    # comparison below would then show.  Then the hold.
+    check "deepin's rollback wasn't confirmed after the restore" deepin_stays
+    [[ -z $DEEPIN_WHY ]] || say "$DEEPIN_WHY"
+    say "waiting for deepin's cleanup job, 5 min after the boot"
+    check "deepin's cleanup job ran in this boot and is done" deepin_settle
+    check "no package or deployment job is at work (bs1-deepin busy)" python3 "$DEEPIN_TOOL" busy
+    hold_updates
+fi
+# The backup's own name, even where the testbed has been renamed since; a run
+# from before phase 1 recorded it: any name the testbed has had.
+want_host=$(head -n 1 "$RUN/baseline/hostname.txt" 2>/dev/null)
+if [[ -n $want_host ]]; then check "hostname is the backup's, $want_host" test "$(this_host)" == "$want_host"
+else check "hostname is $SOURCE_HOST${FORMER_NAMES:+, or the former $FORMER_NAMES}" our_name "$(this_host)"
+fi
+check "$(root_mount) is on the restored $disk" on_disk "$(root_source)" "$disk"
+check "this isn't the rescue stick" test ! -f "$MARKER"
+if [[ $state == no-systemd ]]; then not_applicable "the boot finished: nothing here tells under this init ($(pid1_name))"
+else check "the boot finished (system state: $state)" boot_finished "$state" "$settled"
+fi
+[[ -z $cron_at_boot ]] || check "cron was running at this boot (rc started it; a held cron came back)" test "$cron_at_boot" = running
+failed_units >"$ATTEMPT/failed-units-after.txt"
+# Only those failing now that didn't before: a unit that failed at both
+# boots isn't the restore's.
+new_failed=$(comm -13 "$RUN/baseline/failed-units.txt" "$ATTEMPT/failed-units-after.txt")
+[[ -z $new_failed ]] || say "failed since the backup: $new_failed"
+if ! by=$(failed_units_by); then
+    not_applicable "no unit fails that didn't before the backup: nothing here tells which failed under this init ($(pid1_name))"
+elif [[ $by == dinit && $(cat "$RUN/baseline/failed-units-by.txt" 2>/dev/null) != dinit ]]; then
+    # bs1-backup asked dinit nothing until 2026-12-13.
+    not_applicable "no unit fails that didn't before the backup: that backup didn't ask dinit"
+else
+    check "no unit fails that didn't before the backup" test -z "$new_failed"
+fi
+check "the same swap is in use" swap_same
+if is_easyos; then
+    eo_at=$(root_mount)
+    check "the restore's log is on the restored working partition ($eo_at/bko-holt)" test -d "$eo_at/bko-holt"
+    IFS=$'\t' read -r _ eo_dir eo_lf eo_fsck < <(easyos_layout "$RUN/layout.json") || true
+    if [[ ${eo_lf:-} == no ]]; then
+        if [[ ${eo_fsck:-} == yes ]] && easyos_flag_reset "$eo_at" "${eo_dir:-.}"; then
+            # Load removed the snapshot's running flag (bko-holt's boot
+            # stage, for a dump of a running EasyOS; the user's decision,
+            # 2026-12-12), so the restored first boot was no boot after an
+            # improper shutdown and ran no e2fsck: no lost+found, as the
+            # source's.
+            check "the working partition's root has no lost+found, as the source's had none (load removed mke2fs's, and the snapshot's running flag .fsckme.flg, its log says, so the restored first boot ran no e2fsck)" test ! -e "$eo_at/lost+found" -a ! -L "$eo_at/lost+found"
+        elif [[ ${eo_fsck:-} == yes && -d $eo_at/lost+found && ! -L $eo_at/lost+found ]]; then
+            # A restore whose log doesn't say load removed the flag (a
+            # bko-holt before 2026-12-12's reset; a flag asking for a check,
+            # REQUEST, which load keeps): the snapshot held rc.sysinit's
+            # running flag, so EasyOS's initrd took the restored disk's
+            # first boot for one after an improper shutdown (init:
+            # .fsckme.flg -> /sbin/fscheck, e2fsck -p -f), and e2fsck's
+            # pass 3 made /lost+found ("not found.  CREATED."), as the
+            # source's own boot after a power cut would.  That one is
+            # e2fsck's: empty, 0700, root's, one block (mke2fs's has 16
+            # KiB, and load removed it).
+            check "the working partition's lost+found is e2fsck's, made at the restored first boot (the snapshot carried EasyOS's running flag .fsckme.flg, so its initrd ran e2fsck -p -f): $(easyos_fsck_said "$eo_at")" easyos_fsck_lost_found "$eo_at"
+        else
+            check "the working partition's root has no lost+found, as the source's had none (load removes mke2fs's)" test ! -e "$eo_at/lost+found" -a ! -L "$eo_at/lost+found"
+        fi
+    fi
+elif is_puppy; then
+    check "the restore's log is on the restored frugal install's partition" test -d "$PUPPY_SAVE_AT/bko-holt"
+else
+    check "the restore's log is on the restored system" test -d /var/log/bko-holt
+fi
+if efi_booted && [[ -n $FREEBSD ]]; then
+    check "firmware booted the restored ESP's entry" bsd_booted_the_restored_esp
+elif efi_booted; then
+    check "firmware booted the restored ESP's entry" booted_the_restored_esp
+fi
+check "the package list is unchanged" packages_same
+# bs1-restore --reformat: each filesystem it names is that type now.
+reformatted=
+if [[ -s $ATTEMPT/reformat ]]; then
+    reformatted=--reformatted
+    while IFS='=' read -r m ty; do
+        check "$m is $ty now" test "$(fstype_at "$m")" = "$ty"
+    done <"$ATTEMPT/reformat"
+fi
+# The baseline's volumes the drive's key opened: so must it now, at the
+# restored system's boot, from its remade initramfs (a baseline older than
+# this has no unlock.txt).  But a system adopted from a drive with another
+# label (mybig512, another testbed's) looks for that one, so its passphrase
+# is typed here until bs1-adopt runs from this drive: no fault of the restore,
+# and no pass.  By its own record; with no label to read there, as ever.
+if [[ $(head -n 1 "$RUN/baseline/unlock.txt" 2>/dev/null) == drive:* ]]; then
+    unlock_now=$(unlock_mode "$disk")
+    printf '%s\n' "$unlock_now" >"$ATTEMPT/unlock-after.txt"
+    other=$(luks_rec label) || other=
+    [[ $other != "$BACKUP_LABEL" ]] || other=
+    # FreeBSD family F (D7): the loader's local.lua says in kenv bs1.unlock
+    # that it found the drive's key.
+    vol=LUKS
+    if [[ -n $FREEBSD ]]; then
+        vol=GELI
+        if [[ -n $other ]]; then
+            not_applicable "the loader read the lane drive's key at this boot: the restored system looks for it on LABEL=$other, not $BACKUP_LABEL"
+        else
+            # shellcheck disable=SC2016
+            check "the loader read the lane drive's key at this boot (kenv bs1.unlock=$(kenv -q bs1.unlock 2>/dev/null))" sh -c 'case $(kenv -q bs1.unlock) in drive*) ;; *) exit 1 ;; esac'
+        fi
+    fi
+    while read -r name how; do
+        [[ $how == drive ]] || continue
+        if [[ -n $other ]]; then
+            not_applicable "$vol $name was opened by the backup drive's key: the restored system looks for it on LABEL=$other, the drive it was adopted from, and this one is $BACKUP_LABEL (bs1-adopt, after this, moves it)"
+            continue
+        fi
+        check "$vol $name was opened by the backup drive's key, not typed" grep -qx "  $name drive" "$ATTEMPT/unlock-after.txt"
+    done < <(tail -n +2 "$RUN/baseline/unlock.txt")
+fi
+# Own by a TPM2 token (a sysupdate image's root: unlock_mode's NAME:UUID:tpm2
+# record): opened by its token at this boot, by its systemd-cryptsetup@
+# journal, not typed.
+if grep -q '^own:' "$RUN/baseline/unlock.txt" 2>/dev/null && [[ $(luks_rec own 2>/dev/null) == *:tpm2* ]]; then
+    unlock_now=$(unlock_mode "$disk")
+    printf '%s\n' "$unlock_now" >"$ATTEMPT/unlock-after.txt"
+    for v in $(luks_rec own); do
+        [[ $v == *:tpm2 ]] || continue
+        check "LUKS ${v%%:*} was opened by its TPM2 token at this boot, not typed (systemd-cryptsetup@${v%%:*}'s journal)" grep -qx "  ${v%%:*} own" "$ATTEMPT/unlock-after.txt"
+    done
+fi
+# Where GRUB names its LV by UUID, before or now: the restored LV's, in every
+# EFI binary that embeds one (a baseline older than this has no lvmid.txt).
+lvmid_record >"$ATTEMPT/lvmid-after.txt" 2>&1
+if grep -qs '^EMBED ' "$ATTEMPT/lvmid-after.txt" "$RUN/baseline/lvmid.txt"; then
+    check "GRUB's embedded lvmid is /boot/grub's restored LV, $(awk '$1 == "GRUBLV" { print $3 " " $2 }' "$ATTEMPT/lvmid-after.txt"), in $(grep -c '^EMBED ' "$ATTEMPT/lvmid-after.txt") EFI binaries" lvmid_ok "$ATTEMPT/lvmid-after.txt"
+fi
+
+# btrfs_subvols_compare BEFORE AFTER [REFORMAT]: btrfs_subvols' records (bs1-common)
+# of the baseline and of this boot, compared by path and read-only flag,
+# never by ID; each filesystem by where it is mounted (its KEY).  Only what
+# the backup reached is compared: a subvolume under one of the baseline's
+# mounts of it, as the tree binds them (Timeshift's, at the top level
+# outside every mount, are left out of the backup, README BigLinux), and
+# never one a snapshotter owns: what is under a .snapshots directory
+# (snapper's, @/.snapshots/N/snapshot), under timeshift-btrfs/, or under
+# whatever is mounted at /.snapshots (AnduinOS's @snapshots), which may
+# come and go between phase 1 and this (gentoo-finish.md's Risks).  A
+# filesystem mounted at a REFORMAT file's MOUNT (bs1-restore --reformat) is
+# not compared.  Prints a line a filesystem and each difference under it;
+# exit 1 if any.
+btrfs_subvols_compare() {
+    python3 - "$@" <<'PY'
+import os, sys
+
+def load(path):
+    fs, mounts, subs = {}, {}, {}
+    with open(path, encoding="utf-8", errors="surrogateescape") as f:
+        for line in f:
+            x = line.rstrip("\n").split("\t")
+            if x[0] == "fs" and len(x) >= 3:
+                fs[x[1]] = x[2]
+            elif x[0] == "mount" and len(x) >= 4:
+                mounts.setdefault(x[1], []).append((x[2], x[3]))
+            elif x[0] == "subvol" and len(x) >= 4:
+                subs.setdefault(x[1], {})[x[3]] = x[2]
+    return fs, mounts, subs
+
+bfs, bmounts, bsubs = load(sys.argv[1])
+afs, amounts, asubs = load(sys.argv[2])
+reformat = set()
+if len(sys.argv) > 3 and os.path.isfile(sys.argv[3]):
+    with open(sys.argv[3]) as f:
+        reformat = {ln.split("=", 1)[0] for ln in f if "=" in ln}
+# The restored system's filesystems, by each place one is mounted.
+after_at = {t: key for key, ms in amounts.items() for t, _ in ms}
+snapdirs = {r.strip("/") for ms in bmounts.values() for t, r in ms if t == "/.snapshots" and r.strip("/")}
+
+def owned(p):
+    parts = p.split("/")
+    return ".snapshots" in parts[:-1] or parts[0] == "timeshift-btrfs" or any(p.startswith(d + "/") for d in snapdirs)
+
+bad = 0
+for key in sorted(bfs):
+    ms = bmounts.get(key, [])
+    if any(t in reformat for t, _ in ms):
+        print(f"btrfs at {key}: reformatted by the restore (--reformat), not compared")
+        continue
+    roots = [r.strip("/") for _, r in ms]
+
+    def kept(p):
+        return not owned(p) and any(r == "" or p == r or p.startswith(r + "/") for r in roots)
+
+    want = {p: ro for p, ro in bsubs.get(key, {}).items() if kept(p)}
+    left = len(bsubs.get(key, {})) - len(want)
+    note = f" ({left} left out: outside the backup's mounts, or a snapshotter's)" if left else ""
+    akey = after_at.get(key)
+    if akey is None:
+        print(f"btrfs at {key}: nothing is mounted there now, and the baseline has {len(want)} subvolumes there{note}")
+        bad = 1
+        continue
+    have = {p: ro for p, ro in asubs.get(akey, {}).items() if kept(p)}
+    missing = sorted(set(want) - set(have))
+    new = sorted(set(have) - set(want))
+    flipped = sorted(p for p in want if p in have and want[p] != have[p])
+    if not (missing or new or flipped):
+        print(f"btrfs at {key}: the baseline's {len(want)} subvolumes, the same{note}")
+        continue
+    bad = 1
+    print(f"btrfs at {key}: {len(want)} subvolumes before, {len(have)} now{note}")
+    for p in missing:
+        print(f"  missing: {p} ({want[p]})")
+    for p in new:
+        print(f"  new: {p} ({have[p]})")
+    for p in flipped:
+        print(f"  {p}: {want[p]} before, {have[p]} now")
+sys.exit(bad)
+PY
+}
+# btrfs_subvols_same: this boot's record (beside the restore's logs), against
+# the baseline's; its words in btrfs-subvolumes-compare.txt.
+btrfs_subvols_same() {
+    btrfs_subvols "$disk" >"$ATTEMPT/btrfs-subvolumes-after.txt" 2>"$ATTEMPT/btrfs-subvolumes-compare.txt" || return 1
+    btrfs_subvols_compare "$RUN/baseline/btrfs-subvolumes.txt" "$ATTEMPT/btrfs-subvolumes-after.txt" "$ATTEMPT/reformat" >"$ATTEMPT/btrfs-subvolumes-compare.txt"
+}
+# btrfs_subvols_check (GF3, docs/design/gentoo-finish.md): on every system,
+# ostree's included, the btrfs subvolumes are the baseline's.  A baseline
+# without the record (a phase 1 from before it: every backup on mybig512
+# until GF3) is skipped, and said; one with no btrfs in it has nothing to
+# compare.  Not on FreeBSD.  Run once the files' tree is made: a btrfs the
+# backup had that nothing mounts now (a subvolume mounted by hand, the
+# A100's /srv/btr, 2026-12-20) is mounted then (mount_unlisted), and
+# btrfs_subvols takes that mount as at the backup's path.
+btrfs_subvols_check() {
+    local base=$RUN/baseline/btrfs-subvolumes.txt
+    [[ -z $FREEBSD ]] || return 0
+    if [[ ! -e $base ]]; then
+        say "  skip  the btrfs subvolumes: the baseline has no btrfs-subvolumes.txt (a phase 1 from before they were recorded)"
+        return 0
+    fi
+    grep -q '^fs' "$base" || return 0
+    check "the btrfs subvolumes are the baseline's, by path and read-only flag (btrfs-subvolumes-compare.txt)" btrfs_subvols_same
+    [[ ! -s $ATTEMPT/btrfs-subvolumes-compare.txt ]] || head -n 20 "$ATTEMPT/btrfs-subvolumes-compare.txt" | sed 's/^/        /' | tee -a "$LOG"
+}
+
+step "the layout, as the restored system sees it"
+check "bko-holt dump works" sh -c "'$BIN/bko-holt' dump --only-disk '$disk' >'$ATTEMPT/after.json'"
+# FreeBSD: an ESP the backup kept as its image (not mounted, so not in the
+# files: GhostBSD's stock layout) came back byte for byte.
+if [[ -n $FREEBSD ]] && grep -q '"esp_image"' "$RUN/layout.json"; then
+    check "each ESP kept as an image came back byte for byte" bsd_esp_images_same "$RUN/layout.json" "$ATTEMPT/after.json"
+fi
+
+step "the files, against the manifest from before the backup"
+# On ostree the tree is laid out from a dump: the restored system's own, else
+# the backup's.
+tree_layout=$ATTEMPT/after.json
+python3 -c 'import json, sys; json.load(open(sys.argv[1]))' "$tree_layout" 2>/dev/null || tree_layout=$RUN/layout.json
+# A filesystem the backup had that nothing mounts now (mounted by hand then,
+# in no fstab) is mounted read-only for the tree, found by the backup's
+# layout (make_tree's TREE_BASELINE, mount_unlisted in bs1-common), and
+# taken down with the tree (drop_tree, the EXIT trap).  Not on FreeBSD
+# (bs1-common-freebsd's make_tree): there only what is mounted now.
+TREE_BASELINE=$RUN/layout.json
+make_tree "$disk" "$tree_layout"
+btrfs_subvols_check
+must python3 "$HERE/bs1-manifest" "$TREE" "$ATTEMPT/manifest-after.tsv"
+# --lvm: the dumps say which volume groups load left above the source's
+# seqno (a thin pool, a fit), whose LVM backup and archive may be written
+# anew (bs1-manifest's lvm_groups); any other group's must stay as it was.
+python3 "$HERE/bs1-manifest" --compare "$RUN/baseline/manifest.tsv" "$ATTEMPT/manifest-after.tsv" ${reformatted:+"$reformatted"} \
+    --lvm "$RUN/layout.json" "$ATTEMPT/after.json" 2>&1 | tee "$ATTEMPT/compare.txt" | tee -a "$LOG" | tail -n 40
+[[ ${PIPESTATUS[0]} -eq 0 ]] || { say "  FAIL  files differ outside what a boot changes (compare.txt)"; fails=$((fails + 1)); }
+
+# TrueNAS: the manifest leaves the middleware's database's bytes alone (a
+# boot writes its pages again), so its rows are compared with those phase 1
+# recorded (bs1-backup), every table but bs1-manifest's TRUENAS_DB_VOLATILE.
+# A baseline without them fails: nothing else would see a lost setting.
+truenas_db_same() {
+    [[ -s $RUN/baseline/truenas-db.txt ]] ||
+        { echo "the baseline has no truenas-db.txt (its phase 1 recorded no rows), and the manifest doesn't compare $TRUENAS_DB's bytes"; return 1; }
+    python3 "$HERE/bs1-manifest" --db-dump "$TRUENAS_DB" "$ATTEMPT/truenas-db-after.txt" || return 1
+    python3 "$HERE/bs1-manifest" --db-compare "$RUN/baseline/truenas-db.txt" "$ATTEMPT/truenas-db-after.txt" | tee "$ATTEMPT/truenas-db-compare.txt"
+    return "${PIPESTATUS[0]}"
+}
+if is_truenas; then
+    step "TrueNAS's configuration database, against the baseline's rows"
+    check "the middleware's database holds the baseline's rows (truenas-db-compare.txt)" truenas_db_same
+fi
+
+if is_ostree; then
+    step "the deployments, against the baseline's"
+    B=$RUN/baseline O=$ATTEMPT/ostree
+    mkdir -p "$O"
+    python3 "$OSTREE_TOOL" record "$TREE" >"$O/deployments.txt" 2>>"$LOG"
+    python3 "$OSTREE_TOOL" links "$TREE" >"$O/links.txt" 2>>"$LOG"
+    python3 "$OSTREE_TOOL" space "$TREE" >"$O/space.txt" 2>>"$LOG"
+    same() { diff <(grep "^$1 " "$B/deployments.txt") <(grep "^$1 " "$O/deployments.txt"); }
+    # One-sided: compression makes a good restore smaller; broken hard links
+    # would make it about three times as big.
+    space_within() {
+        awk 'NR == FNR { b[$1] = $2; next }
+             { seen[$1] = 1; printf "%s: %d bytes before, %d after\n", $1, b[$1], $2; if (!($1 in b) || $2 > b[$1] * 1.05) bad = 1 }
+             END { for (u in b) if (!(u in seen)) { print u ": not in the tree"; bad = 1 }; exit bad }' "$B/space.txt" "$O/space.txt"
+    }
+    no_boot_counter() { ! grep '^grubenv boot_counter=' "$O/deployments.txt"; }
+    at_latest() { grep -x 'bootupctl At latest version' "$O/deployments.txt"; }
+    check "the booted deployment is the baseline's, checksum and serial: $(sed -n 's/^booted //p' "$O/deployments.txt")" same booted
+    check "/ is a composefs overlay" test "$(findmnt -no FSTYPE,SOURCE /)" == "overlay composefs"
+    check "SELinux is as before: $(sed -n 's/^selinux //p' "$O/deployments.txt")" same selinux
+    check "ostree admin status is the baseline's: deployments, order, pins" same status
+    check "the deployments and their hostnames are the baseline's" same deployment
+    check "each BLS entry's options line is the baseline's" same entry
+    check "/boot/loader is the baseline's: $(sed -n 's/^loader //p' "$O/deployments.txt")" same loader
+    check "the kernel command line is the baseline's" same cmdline
+    check "the regular files' link counts are the baseline's, per filesystem" diff "$B/links.txt" "$O/links.txt"
+    check "the deployment roots' flags (lsattr -d) are the baseline's" same lsattr
+    check "each btrfs filesystem uses at most 5% more than before" space_within
+    check "ostree fsck passes (every object's checksum)" sh -c "ostree fsck >'$O/fsck.txt' 2>&1"
+    check "rpm-ostree status works" rpm-ostree status
+    check "bootupctl status says At latest version" at_latest
+    check "bootupd-state.json is the baseline's" same bootupd-state
+    check "grubenv has no boot_counter" no_boot_counter
+fi
+
+if is_abroot; then
+    step "the two roots, against the baseline's"
+    B=$RUN/baseline O=$ATTEMPT/abroot
+    mkdir -p "$O"
+    python3 "$ABROOT_TOOL" record "$tree_layout" "$TREE" >"$O/abroot.txt" 2>>"$LOG"
+    # asame 'KEY|KEY': those lines of the record, before and after.
+    asame() { [[ -s $B/abroot.txt ]] && diff <(grep -E "^($1) " "$B/abroot.txt") <(grep -E "^($1) " "$O/abroot.txt"); }
+    check "the baseline has its ABRoot record (abroot.txt)" test -s "$B/abroot.txt"
+    check "the present root is the baseline's: $(sed -n 's/^present //p' "$O/abroot.txt"), the other $(sed -n 's/^future //p' "$O/abroot.txt")" asame 'present|future'
+    check "the master grub.cfg's default and entries are the baseline's: $(sed -n 's/^default //p' "$O/abroot.txt")" asame 'default|entry'
+    check "both roots and the init LV are the baseline's filesystems: UUID, type, LV, ABImage digest" asame 'root|init'
+    check "each root's abroot.cfg leads to the baseline's kernel, initrd and root" asame 'abroot-cfg'
+    check "each root's kernels, initramfs and abroot.cfg in the init LV are the baseline's bytes" asame 'init-file'
+    check "the master grub.cfg and grub.cfg.future are the baseline's bytes" asame 'grub'
+    check "abroot.json, merged and each root's own, is the baseline's" asame 'config|abroot-json'
+    check "the kernel arguments (/etc/abroot/kargs) are the baseline's" asame 'kargs'
+    check "each root's hostname and /etc/bko-root are the baseline's" asame 'hostname|bko-root'
+    check "the kernel command line is the baseline's" asame 'cmdline'
+    # abroot finds the present root from the mounts: with the tree's
+    # read-only bind of / up, "present partition not found", and abroot
+    # status exits 1 saying nothing (Thinkpad, 2026-11-17).  The record is
+    # made; the rest needs only the running system.
+    drop_tree
+    python3 "$ABROOT_TOOL" boot-check "$B/abroot.txt" >"$O/boot-check.txt" 2>&1
+    rc=$?
+    cat "$O/boot-check.txt" >>"$LOG"
+    check "this boot is the baseline's default root, as bs1-abroot boot-check sees it (abroot/boot-check.txt)" \
+        test "$rc" = 0 -a "$(head -n 1 "$O/boot-check.txt")" = "booted: the default root $(sed -n 's/^default [^ ]* //p' "$B/abroot.txt" 2>/dev/null)"
+    check "abroot status works" sh -c 'abroot status >/dev/null'
+fi
+
+if is_steamos; then
+    step "the two slots, against the baseline's"
+    B=$RUN/baseline O=$ATTEMPT/steamos
+    mkdir -p "$O"
+    python3 "$STEAMOS_TOOL" record "$tree_layout" "$TREE" >"$O/slots.txt" 2>>"$LOG"
+    # ssame 'KEY|KEY': those lines of the record, before and after.
+    ssame() { [[ -s $B/slots.txt ]] && diff <(grep -E "^($1) " "$B/slots.txt") <(grep -E "^($1) " "$O/slots.txt"); }
+    check "the baseline has its SteamOS record (slots.txt)" test -s "$B/slots.txt"
+    check "the booted slot is the baseline's: $(sed -n 's/^self //p' "$O/slots.txt"), the other $(sed -n 's/^other //p' "$O/slots.txt")" ssame 'self|other'
+    check "steamcl boots the baseline's slot next: $(sed -n 's/^selected //p' "$O/slots.txt") (holo-bootconf: this $(sed -n 's/^this-image //p' "$O/slots.txt"), next $(sed -n 's/^selected-image //p' "$O/slots.txt"))" \
+        ssame 'selected|this-image|selected-image'
+    check "the eight partitions are the baseline's: PARTUUID, filesystem UUID, type and label" ssame 'part'
+    check "each slot's build is the baseline's: $(sed -n 's/^build \([AB]\) buildid=\([^ ]*\).*/\1 \2/p' "$O/slots.txt" | paste -sd ',' -)" ssame 'build'
+    check "each rootfs's top level is read-only, as before" ssame 'ro'
+    check "each slot's /etc/bko-slot is the baseline's" ssame 'bko-slot'
+    check "each slot's partsets are the baseline's bytes" ssame 'partsets'
+    check "each slot's GRUB (EFI/steamos/grub.cfg, grubx64.efi) is the baseline's bytes" ssame 'efi'
+    check "steamcl on the ESP (steamcl.efi, bootx64.efi, steamcl-version) is the baseline's bytes" ssame 'esp'
+    check "the kernel command line is the baseline's" ssame 'cmdline'
+    drop_tree
+    python3 "$STEAMOS_TOOL" boot-check "$B/slots.txt" >"$O/boot-check.txt" 2>&1
+    rc=$?
+    cat "$O/boot-check.txt" >>"$LOG"
+    check "this boot is the baseline's default slot, as bs1-steamos boot-check sees it (steamos/boot-check.txt): its build and mark, / read-only, boot-attempts 0" \
+        test "$rc" = 0 -a "$(head -n 1 "$O/boot-check.txt")" = "booted: the default slot $(sed -n 's/^self //p' "$B/slots.txt" 2>/dev/null)"
+    check "NVRAM has steamcl's entry (\\EFI\\steamos\\steamcl.efi) on the ESP" steamos_nvram
+    check "the restore's log is in home's offload (/home/.steamos/offload/var/log/bko-holt)" test -d /home/.steamos/offload/var/log/bko-holt
+fi
+
+if is_sysupdate; then
+    step "the slots and UKIs, against the baseline's"
+    B=$RUN/baseline O=$ATTEMPT/sysupdate
+    mkdir -p "$O"
+    sysupdate_raw_same_as_backup() { sysupdate_raw_same "$RUN/layout.json" "$ATTEMPT/after.json" >"$O/raw.txt"; }
+    check "the baseline has its sysupdate record (sysupdate.txt)" test -s "$B/sysupdate.txt"
+    if is_kdelinux; then
+        # No raw partition: the versions are image files in the tree, whose
+        # bytes the manifest held.  Each version's line, every subvolume
+        # with its read-only flag and the quota mode, as recorded now.
+        sysupdate_kdelinux_same() {
+            local rc
+            python3 "$SYSUPDATE_TOOL" record "$ATTEMPT/after.json" >"$O/sysupdate.txt" || return 1
+            python3 "$SYSUPDATE_TOOL" kdelinux-check "$B/sysupdate.txt" "$O/sysupdate.txt" >"$O/kdelinux.txt" 2>&1
+            rc=$?
+            cat "$O/kdelinux.txt"
+            return $rc
+        }
+        check "KDE Linux: each version's image file, every subvolume with its read-only flag and the quota mode are the baseline's (sysupdate/kdelinux.txt)" \
+            sysupdate_kdelinux_same
+    else
+    check "each raw partition (the /usr slots and their verity hash partitions) is the backup's: PARTUUID, label, type, size and SHA-256 (sysupdate/raw.txt)" \
+        sysupdate_raw_same_as_backup
+    fi
+    python3 "$SYSUPDATE_TOOL" boot-check "$B/sysupdate.txt" >"$O/boot-check.txt" 2>&1
+    rc=$?
+    cat "$O/boot-check.txt" >>"$LOG"
+    check "this boot is the baseline's default slot, as bs1-sysupdate boot-check sees it (sysupdate/boot-check.txt): its usrhash, /usr partition, UKI and its bytes, the command line" \
+        test "$rc" = 0 -a "$(head -n 1 "$O/boot-check.txt")" = "booted: the default slot $(sed -n 's/^booted //p' "$B/sysupdate.txt" 2>/dev/null)"
+fi
+
+if is_deepin; then
+    step "deepin's deployments, /boot and LUKS2 header, against the baseline's"
+    B=$RUN/baseline O=$ATTEMPT/deepin
+    mkdir -p "$O"
+    check "the baseline has its deepin record (deepin.txt)" test -s "$B/deepin.txt"
+    if python3 "$DEEPIN_TOOL" record "$TREE" >"$O/deepin.txt" 2>>"$LOG"; then
+        python3 "$DEEPIN_TOOL" compare "$B/deepin.txt" "$O/deepin.txt" >"$O/compare.txt" 2>&1
+        rc=$?
+        tee -a "$LOG" <"$O/compare.txt"
+        # Its own lines say which; a crash before any counts as one.
+        n=$(grep -c '^  FAIL' "$O/compare.txt")
+        [[ $rc -eq 0 ]] || fails=$((fails + (n > 0 ? n : 1)))
+    else
+        check "bs1-deepin record works on the restored system" false
+    fi
+    check "ostree fsck passes on the three repositories (deepin/fsck.txt)" sh -c "python3 '$DEEPIN_TOOL' fsck >'$O/fsck.txt' 2>&1"
+    drop_tree
+    python3 "$DEEPIN_TOOL" boot-check "$B/deepin.txt" >"$O/boot-check.txt" 2>&1
+    rc=$?
+    cat "$O/boot-check.txt" >>"$LOG"
+    check "this boot is the baseline's default deployment, as bs1-deepin boot-check sees it (deepin/boot-check.txt): its layers, kernel, initrd and command line" \
+        test "$rc" = 0 -a "$(head -n 1 "$O/boot-check.txt")" = "booted: the default deployment $(sed -n 's/^booted //p' "$B/deepin.txt" 2>/dev/null)"
+fi
+
+if [[ $fails -eq 0 ]]; then r=PASS; else r="FAIL: $fails checks"; fi
+[[ $na -eq 0 ]] || r+=" ($na not applicable, NOT checked: see n/a in verify.log)"
+echo "$r" >"$ATTEMPT/RESULT"
+printf '\n' | tee -a "$LOG"
+say "RESULT: $r"
+[[ $fails -eq 0 ]]

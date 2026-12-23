@@ -1,0 +1,32 @@
+# Golden plans of variants (holt/tests/golden_plans.rs), GUEST+VARIANT a line;
+# each is GUEST/plan+VARIANT.txt.  +bigger plans GUEST's dump onto targets
+# 1 GiB bigger than its disks, as ht1.sh's bigger variant rebuilds: these are
+# testvm/test2/classes.json's holt.variants.bigger.  +oneshot plans as its
+# guest does, and +degraded has no dump here, so neither has a plan of its own.
+aerynos+bigger
+debian13-stack+bigger
+mint22+bigger
+tinyhat64+bigger
+# +reformat-TYPE plans GUEST's dump with --reformat /=TYPE
+# (docs/design/reformat.md): golden-only, not HoltTest2 cells.  A tree
+# whose load has no --reformat skips them.  The omarchy ones are
+# refusals: it has no xfsprogs (xfs), and it hibernates into a swap file
+# on its btrfs (ext4).  ubuntu24-luks onto btrfs makes its /swap.img
+# again, without copy-on-write (BackShot2's bs2all-20261128-101037).
+# mageia10's is a refusal too: GRUB reads /boot from its /.
+debian13+reformat-ext4
+endeavouros+reformat-xfs
+fedora44+reformat-xfs
+mageia10+reformat-xfs
+omarchy+reformat-ext4
+omarchy+reformat-xfs
+pclinuxos-bios+reformat-ext4
+tumbleweed+reformat-ext4
+ubuntu24-luks+reformat-btrfs
+void-musl+reformat-xfs
+# +espfmt plans GUEST's dump with its ESPs as the dump records one it
+# doesn't image (esp_image_too_big: over 64 MiB of data; or over 4 GiB, or
+# mounted), so load formats each instead of writing it with the table:
+# golden-only, not HoltTest2 cells.  omnios58 is BIOS, oi2610 UEFI.
+omnios58+espfmt
+oi2610+espfmt

@@ -1,0 +1,55 @@
+--- a/testvm/ottergrind/preflight
++++ b/testvm/ottergrind/preflight
+@@ -4,7 +4,7 @@
+ 
+     testvm/ottergrind/preflight [--owner LABEL] [--branch B] [--hosts H,H,...]
+                                 [--round R] [--no-fetch] [--allow-dirty]
+-                                [--allow-ahead] [--no-forks] [--json]
++                                [--allow-ahead] [--no-forks] [--og2] [--json]
+ 
+ Prints one line per check, PASS, WARN or FAIL, and exits 1 when any check
+ FAILs (0 otherwise; WARN does not fail).  docs/ottergrind1-setup.md says what
+@@ -43,6 +43,10 @@
+             checkout's HEAD (WARN when it differs: the claim holder syncs).
+   claim     the farm claim (testvm/ottergrind/farm-claim) is free, expired or
+             --owner's (FARM_CLAIM_OWNER).
++  og2       with --og2 only (OtterGrind2): testvm/og2/preflight-og2's checks, its
++            lines prefixed og2: (og2's controller dirs, host-check results not
++            older than 7 days, no OG2-PLANT or OG2-OVERLAY in holt/ or rescue/,
++            the plants' and the overlay's markers).  Without --og2 nothing changes.
+ """
+ 
+ import argparse
+@@ -322,6 +326,17 @@
+                "%s; no --owner/FARM_CLAIM_OWNER given, so it cannot be ours" % j.get("said"))
+ 
+ 
++def check_og2(a):
++    """--og2: testvm/og2/preflight-og2 --json, its results added as they are."""
++    rc, out, err = sh([sys.executable, os.path.join(REPO, "testvm", "og2", "preflight-og2"), "--json"], timeout=300)
++    try:
++        rows = json.loads(out)
++    except ValueError:
++        report("FAIL", "og2", "testvm/og2/preflight-og2: exit %d: %s" % (rc, (err or out)[-200:]))
++        return
++    results.extend(r for r in rows if isinstance(r, dict) and r.get("status") in ("PASS", "WARN", "FAIL"))
++
++
+ def main(argv=None):
+     ap = argparse.ArgumentParser(prog="preflight", description="Is this controller ready for OtterGrind1? Checks only.")
+     ap.add_argument("--owner", default=os.environ.get("FARM_CLAIM_OWNER"), help="this controller's farm-claim label")
+@@ -333,9 +348,13 @@
+     ap.add_argument("--allow-dirty", action="store_true", help="uncommitted files are WARN, not FAIL")
+     ap.add_argument("--allow-ahead", action="store_true", help="unpushed commits are WARN, not FAIL")
+     ap.add_argument("--no-forks", action="store_true", help="missing fork clones are WARN, not FAIL")
++    ap.add_argument("--og2", action="store_true", help="also OtterGrind2's checks (testvm/og2/preflight-og2)")
+     ap.add_argument("--json", action="store_true")
+     a = ap.parse_args(argv)
+-    for f in (check_git, check_tracked, check_tools, check_work, check_forks, check_notify, check_hosts, check_claim):
++    checks = [check_git, check_tracked, check_tools, check_work, check_forks, check_notify, check_hosts, check_claim]
++    if a.og2:
++        checks.append(check_og2)
++    for f in checks:
+         try:
+             f(a)
+         except Exception as e:   # a check that breaks is a FAIL, never a crash

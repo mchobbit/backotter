@@ -1,0 +1,519 @@
+//! The repository: where the backups are kept, and what rustic-bko says
+//! about it (rescue-screens.md, "3. Repository", "4. Snapshot"; "Problems
+//! and their help", bko-rescue's own codes).
+//!
+//! bko-rescue only ever reads the repository: `rustic-bko cat config`
+//! (its ID, checked against the stick's) and `rustic-bko snapshots
+//! --json`, each with `--password-file` in the session's directory.
+//!
+//! rustic-bko has no `sftp:` backend of its own: an sftp address goes
+//! to opendal's sftp service (`--repository opendal:sftp`), its options
+//! in `OPENDAL_*` variables (rustic's `process_config`): the endpoint,
+//! the root, the user, the key file the user gave, and the strict
+//! known-hosts check (`sftp_env`).
+
+use std::ffi::OsString;
+use std::path::Path;
+
+use crate::json::{self, Value};
+use crate::text::{cap, Clean};
+
+use super::sys::{Cmd, Output};
+use super::time;
+
+/// A snapshot list is read only up to this (rescue-tui.md, "Hard limits
+/// in parsing").
+pub const SNAPSHOTS_MAX: usize = 16 * 1024 * 1024;
+/// The config file is small.
+pub const CONFIG_MAX: usize = 64 * 1024;
+/// How long one repository run may take: an sftp server far away.
+pub const RUN_MS: u64 = 300_000;
+/// The fewest hex digits of the stick's repository ID compared: a
+/// shorter one says nothing, and is skipped.
+pub const ID_MIN: usize = 8;
+/// rustic-bko's repository for an sftp address: opendal's sftp service,
+/// its options in the environment (`sftp_env`).
+pub const SFTP_REPOSITORY: &str = "opendal:sftp";
+
+/// What rustic-bko's standard error says, matched in this order, case
+/// aside: the first code whose words are in it.  rustic_core's wrong
+/// password is its error C002 ("No suitable key found for the given
+/// password"); the others are ssh's, opendal's and the OS's words.
+pub const MARKERS: &[(Code, &[&str])] = &[
+    (Code::WrongPassword, &["c002", "no suitable key found", "incorrect password"]),
+    (
+        Code::LoginFailed,
+        &[
+            "host key verification failed",
+            "remote host identification has changed",
+            "permission denied",
+            "authentication failed",
+            "too many authentication failures",
+            "no matching host key",
+        ],
+    ),
+    (
+        Code::Unreachable,
+        &[
+            "connection refused",
+            "no route to host",
+            "network is unreachable",
+            "connection timed out",
+            "could not resolve hostname",
+            "name or service not known",
+            "temporary failure in name resolution",
+            "nodename nor servname",
+        ],
+    ),
+    (Code::NotFound, &["no repository config file found", "no such file or directory", "not found"]),
+];
+
+/// bko-rescue's own problem codes from the repository.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+    Unreachable,
+    NotFound,
+    LoginFailed,
+    WrongPassword,
+    IdMismatch,
+    Error,
+}
+
+impl Code {
+    pub fn name(self) -> &'static str {
+        match self {
+            Code::Unreachable => "repo_unreachable",
+            Code::NotFound => "repo_not_found",
+            Code::LoginFailed => "repo_login_failed",
+            Code::WrongPassword => "wrong_password",
+            Code::IdMismatch => "repo_id_mismatch",
+            Code::Error => "repo_error",
+        }
+    }
+}
+
+/// Where the backups are, from an address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub url: String,
+    /// The server's name (`nas.local`); None for a local path.
+    pub host: Option<String>,
+    pub port: u16,
+}
+
+/// An address as rustic-bko takes it: `sftp://[user@]host[:port]/path`,
+/// `rest:http[s]://host[:port]/path`, or an absolute path.  None for
+/// anything else, or one with a password in it (holt-json.md, Secrets 9:
+/// the password goes in its file).  An sftp address is refused as
+/// bko-holt refuses it (holt/src/sftp.rs, `parse`), so one that logs in
+/// here is one bko-holt takes too: no white space of any kind (a no-break
+/// space included), port 0 never, and a path that is more than slashes.
+pub fn place(url: &str) -> Option<Place> {
+    let url = url.trim();
+    if url.is_empty() || url.len() > cap::LINE || url.chars().any(|c| c.is_control() || c == ' ') {
+        return None;
+    }
+    if url.starts_with('/') {
+        return Some(Place { url: url.to_string(), host: None, port: 0 });
+    }
+    let (rest, default_port) = if let Some(r) = url.strip_prefix("sftp://") {
+        (r, 22)
+    } else if let Some(r) = url.strip_prefix("rest:https://") {
+        (r, 443)
+    } else if let Some(r) = url.strip_prefix("rest:http://") {
+        (r, 80)
+    } else {
+        return None;
+    };
+    let sftp = url.starts_with("sftp://");
+    if sftp && url.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let (auth, path) = rest.split_once('/')?;
+    if path.is_empty() || (sftp && path.trim_matches('/').is_empty()) {
+        return None;
+    }
+    let hostport = match auth.rsplit_once('@') {
+        Some((user, _)) if user.contains(':') => return None,
+        // An sftp login name goes to ssh: a plain one only.
+        Some((user, _)) if sftp && !plain_user(user) => return None,
+        Some((_, hp)) => hp,
+        None => auth,
+    };
+    let (host, port) = match hostport.strip_prefix('[') {
+        Some(v6) => {
+            let (h, after) = v6.split_once(']')?;
+            let port = match after.strip_prefix(':') {
+                Some(p) => p.parse().ok()?,
+                None if after.is_empty() => default_port,
+                None => return None,
+            };
+            (h.to_string(), port)
+        }
+        None => match hostport.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse().ok()?),
+            None => (hostport.to_string(), default_port),
+        },
+    };
+    if port == 0 || host.is_empty() || host.starts_with('-') || !host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '_')) {
+        return None;
+    }
+    Some(Place { url: url.to_string(), host: Some(host), port })
+}
+
+/// A login name ssh takes as it is: letters, digits, `.`, `_`, `-`, not
+/// first.
+fn plain_user(u: &str) -> bool {
+    !u.is_empty() && u.len() <= 64 && !u.starts_with('-') && u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// An sftp address, as opendal's sftp service takes it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sftp {
+    /// The login name in the address; None: root (`sftp_env`).
+    pub user: Option<String>,
+    pub host: String,
+    pub port: u16,
+    /// The folder, from `/`: opendal's root is always from `/` (unlike
+    /// restic's `sftp://`, whose path is from the login's home).
+    pub root: String,
+}
+
+/// `sftp://[user@]host[:port]/path`'s parts; None for any other address.
+pub fn sftp(url: &str) -> Option<Sftp> {
+    let p = place(url)?;
+    let rest = p.url.strip_prefix("sftp://")?;
+    let (auth, path) = rest.split_once('/')?;
+    let user = auth.rsplit_once('@').map(|(u, _)| u.to_string());
+    Some(Sftp { user, host: p.host?, port: p.port, root: format!("/{}", path.trim_start_matches('/')) })
+}
+
+/// The variables rustic-bko's opendal sftp service reads (`OPENDAL_` and
+/// the option's name): the endpoint with its port always (opendal's ssh
+/// takes `ssh://HOST:PORT`, a bare IPv6 address included, the port after
+/// its last colon), the root, the user (the address's, else root, always
+/// given as bko-holt gives it: a `User` in root's ssh_config never picks
+/// another), the key file, and strict
+/// known-hosts checking (ssh never adds a key itself: the host-key
+/// screen does, hostkey.rs).  A path, never a secret: the key stays in
+/// its file.
+pub fn sftp_env(s: &Sftp, key: Option<&Path>) -> Vec<(String, String)> {
+    let mut v = vec![
+        ("OPENDAL_ENDPOINT".to_string(), format!("ssh://{}:{}", s.host, s.port)),
+        ("OPENDAL_ROOT".to_string(), s.root.clone()),
+        ("OPENDAL_KNOWN_HOSTS_STRATEGY".to_string(), "strict".to_string()),
+    ];
+    v.push(("OPENDAL_USER".to_string(), s.user.clone().unwrap_or_else(|| "root".to_string())));
+    if let Some(k) = key {
+        v.push(("OPENDAL_KEY".to_string(), k.display().to_string()));
+    }
+    v
+}
+
+/// rustic-bko's command line for `what` (`cat config`, `snapshots
+/// --json`) on the repository; an sftp one's through opendal, with the
+/// key file the user gave, if any (`sftp_env`).
+pub fn cmd(rustic: &Path, url: &str, password_file: &Path, what: &[&str], max: usize, key: Option<&Path>) -> Cmd {
+    let sf = sftp(url);
+    let repo = if sf.is_some() { SFTP_REPOSITORY } else { url };
+    let mut a: Vec<OsString> = vec!["--repository".into(), repo.into(), "--password-file".into(), password_file.as_os_str().to_owned(), "--no-progress".into()];
+    a.extend(what.iter().map(OsString::from));
+    let mut c = Cmd::new(rustic, a);
+    if let Some(s) = &sf {
+        c.env = sftp_env(s, key);
+    }
+    c.stdout_max = max;
+    c.timeout_ms = RUN_MS;
+    c
+}
+
+/// Why an sftp login failed, from ssh's words in rustic-bko's error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoginWhy {
+    /// The server's key isn't the one this computer knows for it.
+    KeyChanged,
+    /// No key is known for it (strict checking: ssh never asks).
+    KeyUnknown,
+    /// The server refused every key: it wants a password, or another key.
+    Refused,
+    Other,
+}
+
+/// ssh's words, matched in this order, case aside.
+pub fn login_why(o: &Output) -> LoginWhy {
+    let e = o.stderr_text().to_lowercase();
+    if e.contains("remote host identification has changed") || (e.contains("host key for") && e.contains("has changed")) {
+        LoginWhy::KeyChanged
+    } else if e.contains("host key is known for") || e.contains("host key verification failed") {
+        LoginWhy::KeyUnknown
+    } else if ["permission denied", "authentication failed", "too many authentication failures"].iter().any(|w| e.contains(w)) {
+        LoginWhy::Refused
+    } else {
+        LoginWhy::Other
+    }
+}
+
+/// Why a run failed, by its exit and text; None when it didn't.
+pub fn classify(o: &Output) -> Option<Code> {
+    if o.code == Some(0) && !o.too_big && o.not_started.is_none() {
+        return None;
+    }
+    if o.timed_out {
+        return Some(Code::Unreachable);
+    }
+    if o.not_started.is_some() || o.too_big {
+        return Some(Code::Error);
+    }
+    let e = o.stderr_text().to_lowercase();
+    for (code, words) in MARKERS {
+        if words.iter().any(|w| e.contains(w)) {
+            return Some(*code);
+        }
+    }
+    Some(Code::Error)
+}
+
+/// The repository's ID from `cat config`'s JSON.
+pub fn config_id(stdout: &[u8]) -> Option<String> {
+    let v = json::parse(std::str::from_utf8(stdout).ok()?).ok()?;
+    let id = v.get_str("id")?;
+    (id.len() >= ID_MIN && id.len() <= 128 && id.bytes().all(|b| b.is_ascii_hexdigit())).then(|| id.to_ascii_lowercase())
+}
+
+/// What the ID check found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdCheck {
+    /// The stick names no ID (a typed address): nothing to check.
+    NoneKept,
+    Matches,
+    /// The repository's ID isn't the stick's.
+    Differs,
+    /// The stick names one, but it or the repository's can't be compared
+    /// (too short, not hex, or no readable `id` in `cat config`): this
+    /// fails closed, as a mismatch does.
+    CantCheck,
+}
+
+/// The stick's ID against the repository's (stick-config.md, "Which copy
+/// wins"): the stick may keep its first hex digits only, at least
+/// `ID_MIN`.  An ID the stick has but that can't be checked is never
+/// passed over.
+pub fn id_check(stick: Option<&str>, repo: Option<&str>) -> IdCheck {
+    let Some(s) = stick.map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()) else { return IdCheck::NoneKept };
+    if s.len() < ID_MIN || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return IdCheck::CantCheck;
+    }
+    match repo {
+        None => IdCheck::CantCheck,
+        Some(r) if r.starts_with(&s) => IdCheck::Matches,
+        Some(_) => IdCheck::Differs,
+    }
+}
+
+/// One backup.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snap {
+    pub id: String,
+    /// Seconds since 1970, and the offset rustic-bko stored it with.
+    pub time: i64,
+    pub offset: i32,
+    pub hostname: String,
+    pub tags: Vec<String>,
+    /// The bytes the backup read (`summary.total_bytes_processed`).
+    pub bytes: Option<u64>,
+    /// Its one path, when it has one (an old stick's: `/mnt/bko-src`).
+    pub path: Option<String>,
+    /// The snapshot it replaced, when a tag change rewrote it.
+    pub original: Option<String>,
+}
+
+/// The tag the backup tool gives a snapshot whose read-back after the
+/// backup failed (holt-json.md's open question 22, stick-config.md).
+pub const UNCHECKED_TAG: &str = "bko-unchecked";
+
+impl Snap {
+    /// Its check after the backup failed (`UNCHECKED_TAG`).
+    pub fn unchecked(&self) -> bool {
+        self.tags.iter().any(|t| t == UNCHECKED_TAG)
+    }
+
+    pub fn short_id(&self) -> Clean {
+        Clean::line(&self.id.chars().take(8).collect::<String>(), 8)
+    }
+}
+
+fn snap(v: &Value) -> Option<Snap> {
+    let id = v.get_str("id")?.to_string();
+    if id.is_empty() || id.len() > 128 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let (time, offset) = time::parse_rfc3339(v.get_str("time")?)?;
+    let tags = match v.get("tags") {
+        Some(Value::Arr(a)) => a.iter().filter_map(Value::as_str).map(str::to_string).collect(),
+        Some(Value::Str(s)) => s.split(',').filter(|t| !t.is_empty()).map(str::to_string).collect(),
+        _ => Vec::new(),
+    };
+    Some(Snap {
+        id,
+        time,
+        offset,
+        hostname: v.get_str("hostname").unwrap_or("").to_string(),
+        tags,
+        bytes: v.at(&["summary", "total_bytes_processed"]).and_then(Value::as_u64),
+        path: match v.get_arr("paths").map(Vec::as_slice) {
+            Some([p]) => p.as_str().filter(|p| p.starts_with('/') && !p.chars().any(char::is_control)).map(str::to_string),
+            _ => None,
+        },
+        original: v.get_str("original").map(str::to_string),
+    })
+}
+
+/// `snapshots --json`: a list of snapshots, or of groups, each with its
+/// `snapshots` (rustic groups by host, label and paths unless told
+/// not).  Newest first.  Entries that don't parse are left out and
+/// counted.
+pub fn snapshots(stdout: &[u8]) -> Result<(Vec<Snap>, usize), String> {
+    let text = std::str::from_utf8(stdout).map_err(|_| "not UTF-8".to_string())?;
+    let v = json::parse(text).map_err(|e| format!("not JSON: {e:?}"))?;
+    let top = v.as_array().ok_or("not a list")?;
+    let mut out = Vec::new();
+    let mut bad = 0;
+    for item in top {
+        let list: Vec<&Value> = match item.get_arr("snapshots") {
+            Some(g) => g.iter().collect(),
+            None => vec![item],
+        };
+        for s in list {
+            match snap(s) {
+                Some(x) => out.push(x),
+                None => bad += 1,
+            }
+        }
+    }
+    out.sort_by(|a, b| b.time.cmp(&a.time).then_with(|| a.id.cmp(&b.id)));
+    Ok((out, bad))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses() {
+        let p = place("sftp://nas.local/backotter/lovelace").unwrap();
+        assert_eq!((p.host.as_deref(), p.port), (Some("nas.local"), 22));
+        assert_eq!(place("sftp://bko@nas.local:2222/x").unwrap().port, 2222);
+        assert_eq!(place("rest:http://10.0.0.5:8000/lovelace").unwrap().host.as_deref(), Some("10.0.0.5"));
+        assert_eq!(place("rest:https://b.example/x").unwrap().port, 443);
+        assert_eq!(place("sftp://[fd00::5]:22/x").unwrap().host.as_deref(), Some("fd00::5"));
+        assert_eq!(place("/mnt/backup/repo").unwrap().host, None);
+        for bad in [
+            "",
+            "nas.local/x",
+            "sftp://nas.local",
+            "sftp://nas.local/",
+            "sftp://u:pw@nas/x",
+            "rest:http://u:pw@h/x",
+            "s3:x",
+            "sftp://na s/x",
+            "sftp://nas;rm/x",
+            "ftp://h/x",
+            "sftp://-oProxyCommand=x/y",
+            "sftp://-x@nas/y",
+            "sftp://a$b@nas/y",
+            "sftp://@nas/y",
+            // As bko-holt refuses them (holt/src/sftp.rs): any white space,
+            // port 0, a path of slashes only.
+            "sftp://nas/srv/a\u{a0}b",
+            "sftp://nas/srv/a\u{2003}b",
+            "sftp://nas:0/x",
+            "rest:https://h:0/x",
+            "sftp://nas//",
+            "sftp://nas///",
+        ] {
+            assert_eq!(place(bad), None, "{bad}");
+        }
+        assert_eq!(place("sftp://bko.backup_1@nas/x").unwrap().host.as_deref(), Some("nas"));
+    }
+
+    #[test]
+    fn sftp_through_opendal() {
+        let s = sftp("sftp://bko@nas.local:2222/backotter/lovelace").unwrap();
+        assert_eq!(s, Sftp { user: Some("bko".into()), host: "nas.local".into(), port: 2222, root: "/backotter/lovelace".into() });
+        assert_eq!(sftp("sftp://nas.local//srv/bko").unwrap().root, "/srv/bko", "from / either way");
+        assert_eq!(sftp("rest:http://h/x"), None);
+        assert_eq!(sftp("/srv/x"), None);
+        let pw = Path::new("/run/bko-rescue/s-1-0/password");
+        let c = cmd(Path::new("/r"), "sftp://nas.local/backotter/lovelace", pw, &["cat", "config"], 10, None);
+        assert_eq!(c.line(), "/r --repository opendal:sftp --password-file /run/bko-rescue/s-1-0/password --no-progress cat config");
+        assert_eq!(
+            c.env,
+            [("OPENDAL_ENDPOINT", "ssh://nas.local:22"), ("OPENDAL_ROOT", "/backotter/lovelace"), ("OPENDAL_KNOWN_HOSTS_STRATEGY", "strict"), ("OPENDAL_USER", "root")].map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+        // A bare IPv6 address: opendal's ssh takes the port after the last
+        // colon, so the port is always written.
+        let c = cmd(Path::new("/r"), "sftp://bko@[fd00::5]/x", pw, &["snapshots"], 10, Some(Path::new("/run/k/ssh-key")));
+        let env: Vec<String> = c.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        assert_eq!(env, ["OPENDAL_ENDPOINT=ssh://fd00::5:22", "OPENDAL_ROOT=/x", "OPENDAL_KNOWN_HOSTS_STRATEGY=strict", "OPENDAL_USER=bko", "OPENDAL_KEY=/run/k/ssh-key"]);
+        // Anything else as it was, no variables.
+        let c = cmd(Path::new("/r"), "rest:https://b.example/x", pw, &["cat", "config"], 10, Some(Path::new("/k")));
+        assert!(c.line().contains("--repository rest:https://b.example/x") && c.env.is_empty());
+    }
+
+    #[test]
+    fn why_a_login_failed() {
+        let o = |err: &str| Output { code: Some(1), stderr: err.as_bytes().to_vec(), ..Output::default() };
+        assert_eq!(login_why(&o("failed to connect to the remote host: No ED25519 host key is known for nas.local and you have requested strict checking.\nHost key verification failed.")), LoginWhy::KeyUnknown);
+        assert_eq!(login_why(&o("@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@\nHost key verification failed.")), LoginWhy::KeyChanged);
+        assert_eq!(login_why(&o("failed to connect to the remote host: bko@nas.local: Permission denied (publickey,password).")), LoginWhy::Refused);
+        assert_eq!(login_why(&o("ssh error")), LoginWhy::Other);
+        assert_eq!(classify(&o("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!")), Some(Code::LoginFailed));
+    }
+
+    #[test]
+    fn what_rustic_said() {
+        let o = |code: i32, err: &str| Output { code: Some(code), stderr: err.as_bytes().to_vec(), ..Output::default() };
+        assert_eq!(classify(&o(0, "")), None);
+        assert_eq!(
+            classify(&o(1, "[ERROR] The password that has been entered, seems to be incorrect. No suitable key found for the given password. [C002]")),
+            Some(Code::WrongPassword)
+        );
+        assert_eq!(classify(&o(1, "ssh: connect to host nas.local port 22: Connection refused")), Some(Code::Unreachable));
+        assert_eq!(classify(&o(1, "Host key verification failed.")), Some(Code::LoginFailed));
+        assert_eq!(classify(&o(1, "No repository config file found for `x`. Please check the repository.")), Some(Code::NotFound));
+        assert_eq!(classify(&o(101, "thread 'main' panicked")), Some(Code::Error));
+        assert_eq!(classify(&Output { timed_out: true, ..Output::default() }), Some(Code::Unreachable));
+        assert_eq!(classify(&Output::failed_to_start("No such file".into())), Some(Code::Error), "a missing rustic-bko isn't a missing repository");
+    }
+
+    #[test]
+    fn ids() {
+        assert_eq!(config_id(br#"{"version":2,"id":"FB1E7EC987523D2C0000","chunker_polynomial":"1"}"#).as_deref(), Some("fb1e7ec987523d2c0000"));
+        assert_eq!(config_id(b"{}"), None);
+        assert_eq!(config_id(br#"{"id":"a3f9"}"#), None, "too short to be one");
+        let r = Some("fb1e7ec987523d2c0000");
+        assert_eq!(id_check(Some("fb1e7ec987523d2c"), r), IdCheck::Matches);
+        assert_eq!(id_check(Some(" FB1E7EC9 "), r), IdCheck::Matches);
+        assert_eq!(id_check(Some("deadbeef"), r), IdCheck::Differs);
+        assert_eq!(id_check(Some("a3f9"), r), IdCheck::CantCheck, "too short to say: fails closed");
+        assert_eq!(id_check(Some("not-hex-at-all"), r), IdCheck::CantCheck);
+        assert_eq!(id_check(Some("fb1e7ec987523d2c"), None), IdCheck::CantCheck, "no readable id in the repository's config");
+        assert_eq!(id_check(None, r), IdCheck::NoneKept);
+        assert_eq!(id_check(Some(""), None), IdCheck::NoneKept);
+    }
+
+    #[test]
+    fn snapshot_lists() {
+        let grouped = br#"[{"group_key":{"hostname":"lovelace"},"snapshots":[
+            {"time":"2026-11-21T02:00:00.5+01:00","hostname":"lovelace","tags":[],"id":"3be04d2a11","summary":{"total_bytes_processed":61000000000}},
+            {"time":"2026-11-22T02:00:00+01:00","hostname":"lovelace","tags":["weekly"],"id":"a7f3c90100"},
+            {"time":"bad","id":"00"}]}]"#;
+        let (s, bad) = snapshots(grouped).unwrap();
+        assert_eq!(bad, 1);
+        assert_eq!(s[0].id, "a7f3c90100", "newest first");
+        assert_eq!((s[0].offset, s[0].tags.clone(), s[1].bytes), (3600, vec!["weekly".to_string()], Some(61_000_000_000)));
+        let flat = br#"[{"time":"2026-11-22T01:00:00Z","hostname":"x","id":"ab"}]"#;
+        assert_eq!(snapshots(flat).unwrap().0.len(), 1);
+        assert!(snapshots(b"{}").is_err());
+    }
+}

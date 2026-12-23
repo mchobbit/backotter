@@ -1,0 +1,837 @@
+//! `load`'s side of the ZFS boot environments a backup reaches through
+//! their own backup sources (`crate::zfs_be`; docs/design/truenas.md,
+//! decisions 2-4).  Every BE's datasets are made in format as any dataset
+//! is.  The mount stage mounts each inactive one the dump lists a source
+//! for at the source's path under the target (`TARGET/run/bko-be/NAME`, its
+//! descendants below), so the archiver restores it from that source; the
+//! boot stage unmounts them first (deepest first) and removes the mount
+//! points it made (rmdir), so the restored root's /run is as it was.  A BE
+//! the dump has no source for (its key wasn't loaded, or an older dump)
+//! comes back empty, as before.  Encrypted datasets are made with their key
+//! loaded (keylocation=file://, `Builder::ds_props`), so they mount here as
+//! any other.
+//!
+//! On illumos (docs/design/openindiana.md, FO3) the directory is
+//! /var/run/bko-be, and what its mount won't take `bko-holt zfs-mount`
+//! mounts.  The mount stage's own loop leaves every dataset of a boot
+//! environment that isn't booted alone, restored or not.  The restore stage
+//! mounts again what the boot stage has unmounted, so that neither stage run
+//! twice leaves a boot environment's files in the booted one, and leaves out
+//! of the archiver's run whatever the backup has of one that isn't mounted
+//! (the layout given may be another backup's than the snapshot's).  An
+//! activation
+//! awaiting its reboot (the bootfs isn't the booted BE) is restored as it
+//! was: format makes the booted one the bootfs, and the boot stage the
+//! activated one, once it has seen its files there.
+//!
+//! Also here: legacy-mountpoint datasets the source had mounted at a path
+//! that is a backup source (`TrueNAS`'s boot-pool/grub at /boot/grub, its
+//! .system at /var/db/system), mounted there with the system's mount; the
+//! note for datasets that were clones (they come back as full copies, and
+//! no snapshot is remade); and `readonly=on`, held back when datasets are
+//! made (nothing could be restored into one) and set again at the end of
+//! the boot stage.
+
+use super::commands::{Builder, Cmd};
+use super::{RUN_DIR, shell_quote};
+use crate::json::Value;
+use crate::other::Family;
+use crate::report::human;
+use crate::zfs_be::{self, BootEnv};
+
+fn s(v: &Value, k: &str) -> Option<String> {
+    v.get(k).and_then(Value::as_str).map(str::to_string)
+}
+
+/// One dataset of an inactive BE that the dump lists as a backup source.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BeMount {
+    /// The source's path (`/run/bko-be/25.10.6/usr`).
+    pub path: String,
+    pub dataset: String,
+    pub legacy: bool,
+}
+
+/// Full copies that take less than this more than the source's clones go
+/// without a note.
+const COPIES_NOTE: u64 = 64 << 20;
+
+/// What an inactive illumos BE's root has when it can boot.
+const BOOTABLE: [&str; 2] = ["etc", "platform/i86pc"];
+
+/// A shell test that the directory D (quoted) has more in it than the MADE
+/// mount points the mount stage made there, which doesn't read it (its atime
+/// stays): ZFS counts a directory's entries, `.` and `..` too, as its size.
+fn not_empty(d: &str, made: usize) -> String {
+    format!("[ \"$(/usr/gnu/bin/stat -c %s {d})\" -gt {} ]", 2 + made)
+}
+
+/// A shell test that the dataset DS (quoted) is mounted.
+fn is_mounted(ds: &str) -> String {
+    format!("[ \"$(zfs get -H -o value mounted {ds})\" = yes ]")
+}
+
+/// What load runs itself as.
+fn self_exe() -> String {
+    std::env::current_exe().map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned())
+}
+
+/// What restoring a pool's boot environments in full takes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Copies {
+    /// More than they (and their snapshots) took on the source.
+    more: u64,
+    /// What the pool's restored datasets and its volumes take, and what it
+    /// has for them.
+    need: u64,
+    have: u64,
+}
+
+/// `Copies` for the pool POOL of `tools`, whose boot environments BES (the
+/// booted one too) are restored; None where the dump has no figures.
+///
+/// A clone's files come back in full, and no snapshot does: so it is each
+/// filesystem's `referenced`, against what the source's snapshots and clones
+/// together `used`.  What the pool has for them is the source's, whose slices
+/// the target's are: its root dataset's used and available, so net of
+/// raidz parity and the pool's own reserve.  (Integers: no wrap.)
+fn copies(tools: &Value, pool: &str, bes: &[&BootEnv]) -> Option<Copies> {
+    let in_pool = format!("{pool}/");
+    let datasets: Vec<(String, &Value)> = tools
+        .get("datasets")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter_map(|d| Some((s(d, "name")?, d)))
+        .filter(|(n, _)| n == pool || n.starts_with(&in_pool))
+        .collect();
+    let fig = |d: &Value, k: &str| d.get_u64_lenient(k);
+    let of = |name: &str| datasets.iter().find(|(n, _)| n == name).map(|(_, d)| *d);
+    let top = of(pool)?;
+    let (mut copied, mut need) = (0u64, 0u64);
+    for (n, d) in &datasets {
+        if s(d, "type").as_deref() == Some("volume") {
+            // Made empty: what it reserves.
+            let kept = d
+                .at(&["properties", "refreservation", "value"])
+                .and_then(Value::as_str)
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(0);
+            need = need.saturating_add(kept.min(fig(d, "used")?));
+            continue;
+        }
+        let in_be = bes.iter().any(|b| b.holds(n));
+        if in_be || s(d, "mounted").as_deref() == Some("yes") {
+            let r = fig(d, "referenced")?;
+            need = need.saturating_add(r);
+            if in_be {
+                copied = copied.saturating_add(r);
+            }
+        }
+    }
+    Some(Copies {
+        more: copied.saturating_sub(fig(of(&format!("{pool}/ROOT"))?, "used")?),
+        need,
+        have: fig(top, "used")?.saturating_add(fig(top, "available")?),
+    })
+}
+
+impl Builder<'_> {
+    fn illumos(&self) -> bool {
+        self.fam == Some(Family::Illumos)
+    }
+
+    /// The source's boot environments, the booted ones too.
+    fn source_bes(&self) -> Vec<BootEnv> {
+        self.layout
+            .v
+            .get("storage")
+            .map_or_else(Vec::new, |st| zfs_be::list_for(self.fam, st))
+    }
+
+    /// The dataset an illumos source was booted from (None elsewhere).
+    pub(crate) fn illumos_root(&self) -> Option<String> {
+        self.illumos()
+            .then(|| self.layout.v.get("storage").and_then(zfs_be::illumos_root))
+            .flatten()
+    }
+
+    /// An illumos source's BEs that aren't booted (none elsewhere).
+    pub(crate) fn illumos_other_bes(&self) -> Vec<BootEnv> {
+        if !self.illumos() {
+            return Vec::new();
+        }
+        let mut bes = self.source_bes();
+        bes.retain(BootEnv::inactive);
+        bes
+    }
+
+    fn zfs_tools(&self) -> Value {
+        self.layout
+            .v
+            .at(&["storage", "zfs", "tools"])
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    fn dataset_mountpoint(&self, ds: &str) -> Option<String> {
+        self.layout
+            .arr(&["storage", "zfs", "tools", "datasets"])
+            .iter()
+            .find(|d| s(d, "name").as_deref() == Some(ds))
+            .and_then(|d| s(d, "mountpoint"))
+    }
+
+    /// The inactive BEs' datasets the dump has backup sources for: entries
+    /// with no `from`, a zfs mount hint and a path under the family's
+    /// directory (`zfs_be::be_dir`), by path.  Where it has none, and under
+    /// --no-inactive-bes, the inactive BEs come back empty, as before.
+    /// Worked out once, in `commands::build` (`Builder::be_mounts`).
+    pub(crate) fn find_be_mounts(&self) -> Vec<BeMount> {
+        let Some(dir) = zfs_be::be_dir(self.fam).filter(|_| !self.opts.no_inactive_bes) else {
+            return Vec::new();
+        };
+        let mut out: Vec<BeMount> = self
+            .layout
+            .arr(&["storage", "backup_sources"])
+            .iter()
+            .filter(|b| b.get("from").is_none_or(Value::is_null))
+            .filter(|b| b.at(&["mount", "fstype"]).and_then(Value::as_str) == Some("zfs"))
+            .filter_map(|b| {
+                let path = s(b, "path")?;
+                let ds = b
+                    .at(&["mount", "device"])
+                    .and_then(Value::as_str)?
+                    .to_string();
+                path.starts_with(&format!("{dir}/")).then(|| {
+                    let legacy = self.dataset_mountpoint(&ds).as_deref() == Some("legacy");
+                    BeMount {
+                        path,
+                        dataset: ds,
+                        legacy,
+                    }
+                })
+            })
+            .collect();
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        if self.illumos() {
+            // Only what the plan makes and keeps off the booted BE's mount
+            // points: --pools can have left a BE's pool out.
+            let mut bes = self.illumos_other_bes();
+            bes.retain(|b| b.busy.is_none() && out.iter().any(|m| m.dataset == b.dataset));
+            out.retain(|m| bes.iter().any(|b| b.holds(&m.dataset)));
+        }
+        out
+    }
+
+    /// The BEs restored through their sources (their root has one), once
+    /// `find_be_mounts` has run (`Builder::restored_bes`).
+    pub(crate) fn find_restored_bes(&self) -> Vec<BootEnv> {
+        if self.be_mounts.is_empty() {
+            return Vec::new();
+        }
+        self.source_bes()
+            .into_iter()
+            .filter(|b| b.inactive() && self.be_mounts.iter().any(|m| m.dataset == b.dataset))
+            .collect()
+    }
+
+    /// The BEs restored through their sources (`Builder::be_restored`).
+    pub(crate) fn restored_bes(&self) -> Vec<BootEnv> {
+        self.be_restored.clone()
+    }
+
+    /// Whether DS is a dataset of a BE restored through its sources: the
+    /// mount stage's ZFS loop leaves it to `be_mount_cmds`.
+    pub(crate) fn in_restored_be(&self, ds: &str) -> bool {
+        self.be_restored.iter().any(|b| b.holds(ds))
+    }
+
+    /// A `TrueNAS` pool whose bootfs isn't the BE the dump was made on: that
+    /// BE has no backup source, and the mount stage would mount it as `/`
+    /// with the booted one's files (`crate::zfs_be::bootfs_not_booted`).
+    pub(crate) fn be_problems(&mut self) {
+        if self.fam.is_some() {
+            return;
+        }
+        for (bootfs, booted) in zfs_be::bootfs_not_booted(&zfs_be::list(&self.zfs_tools())) {
+            self.problems.push(format!(
+                "ZFS: the pool's bootfs is {bootfs}, but the dump was made on boot environment {booted}: the backup has no source for {bootfs}, and the restore would put {booted}'s files under {bootfs}'s name; boot {bootfs} (or make {booted} the bootfs) and dump again"
+            ));
+        }
+    }
+
+    /// The mount stage's mounts of the restored BEs: (path in the restored
+    /// tree, command).  mount.zfs wants zfsutil for a dataset whose
+    /// mountpoint isn't legacy, and refuses it for a legacy one; illumos'
+    /// mount takes legacy ones only (zfsmount.rs does the rest).
+    pub(crate) fn be_mount_cmds(&self) -> Vec<(String, Cmd)> {
+        let t = self.opts.target.clone();
+        let exe = self_exe();
+        self.be_mounts
+            .iter()
+            .map(|m| {
+                let dir = format!("{t}{}", m.path);
+                let ds = self.zname(&m.dataset);
+                let cmd = match (self.illumos(), m.legacy) {
+                    (true, true) => Cmd::new(&["mount", "-F", "zfs", &ds, &dir]),
+                    (true, false) => Cmd::new(&[exe.as_str(), "zfs-mount", &ds, &dir]),
+                    (false, true) => Cmd::new(&["mount", "-t", "zfs", &ds, &dir]),
+                    (false, false) => Cmd::new(&["mount", "-t", "zfs", "-o", "zfsutil", &ds, &dir]),
+                };
+                (
+                    m.path.clone(),
+                    cmd.why(format!(
+                        "{}: an inactive boot environment's, restored from its backup source here",
+                        m.dataset
+                    )),
+                )
+            })
+            .collect()
+    }
+
+    /// The restore stage's first steps on illumos: each restored BE's dataset
+    /// mounted (zfs-mount: nothing to do where it is already, an error where
+    /// it's mounted elsewhere), since the boot stage unmounts them, and a
+    /// restore run again after it would put their files in the booted one.
+    pub(crate) fn be_remount_cmds(&self) -> Vec<Cmd> {
+        if !self.illumos() {
+            return Vec::new();
+        }
+        let exe = self_exe();
+        let mut out = Vec::new();
+        for m in &self.be_mounts {
+            let dir = format!("{}{}", self.opts.target, m.path);
+            out.push(Cmd::new(&["mkdir", "-p", &dir]));
+            out.push(Cmd::new(&[
+                exe.as_str(),
+                "zfs-mount",
+                &self.zname(&m.dataset),
+                &dir,
+            ]));
+        }
+        if let Some(c) = out.first_mut() {
+            c.why = Some("the inactive boot environments, mounted as the mount stage did: nothing to do unless the boot stage has unmounted them since".into());
+        }
+        out
+    }
+
+    /// The boot stage's first steps: the restored BEs unmounted, deepest
+    /// first, then the mount points the mount stage made removed (rmdir:
+    /// each is empty once its dataset is gone), up to the BE directory.  Both
+    /// guarded, so a second run of the stage passes them.
+    pub(crate) fn be_unmount_cmds(&self) -> Vec<Cmd> {
+        let mounts = &self.be_mounts;
+        let Some(be_dir) = zfs_be::be_dir(self.fam).filter(|_| !mounts.is_empty()) else {
+            return Vec::new();
+        };
+        let t = self.opts.target.clone();
+        let mut out = Vec::new();
+        for m in mounts.iter().rev() {
+            let script = if self.illumos() {
+                self.illumos_be_unmount(m)
+            } else {
+                let d = shell_quote(&format!("{t}{}", m.path));
+                format!("! mountpoint -q {d} || umount {d}")
+            };
+            out.push(Cmd::new(&["sh", "-c", &script]));
+        }
+        // The BEs' roots' mount points and the directories above them.
+        let mut dirs: Vec<String> = Vec::new();
+        for m in mounts {
+            let mut p = m.path.as_str();
+            while p.len() > be_dir.len() {
+                if !mounts
+                    .iter()
+                    .any(|o| o.path != p && p.starts_with(&format!("{}/", o.path)))
+                    && !dirs.iter().any(|x| x == p)
+                {
+                    dirs.push(p.to_string());
+                }
+                p = p.rsplit_once('/').map_or("", |(a, _)| a);
+            }
+        }
+        dirs.push(be_dir.to_string());
+        dirs.sort_by(|a, b| {
+            b.matches('/')
+                .count()
+                .cmp(&a.matches('/').count())
+                .then(b.cmp(a))
+        });
+        if self.illumos() {
+            for p in dirs {
+                out.push(Cmd::new(&["sh", "-c", &self.illumos_be_rmdir(&p, be_dir)]));
+            }
+            out = out.into_iter().map(Cmd::warns).collect();
+        } else {
+            out.push(Cmd::new(&["sh", "-c", &linux_be_rmdirs(&t, be_dir, &dirs)]));
+        }
+        if let Some(c) = out.first_mut() {
+            let above = be_dir.rsplit_once('/').map_or("", |(a, _)| a);
+            c.why = Some(format!(
+                "the inactive boot environments, restored: unmounted, and {t}{be_dir} removed, {t}{above}'s times kept"
+            ));
+        }
+        out
+    }
+
+    /// The rmdir of an illumos BE's mount point P, or of `BE_DIR` above them.
+    /// One that something is left in (a restore by hand with a boot
+    /// environment not mounted) is a warning: the boot stage's own work
+    /// doesn't depend on it, and a rerun would find the same.  /var/run is a
+    /// directory of the restored tree (its tmpfs is the running system's):
+    /// its times kept.
+    fn illumos_be_rmdir(&self, p: &str, be_dir: &str) -> String {
+        let t = &self.opts.target;
+        let d = shell_quote(&format!("{t}{p}"));
+        let warning = shell_quote(&format!(
+            "warning: {t}{p} isn't empty, so it stays: files of a boot environment that wasn't mounted there are in the booted one's own /var/run"
+        ));
+        if p != be_dir {
+            return format!("[ ! -d {d} ] || rmdir {d} || echo {warning} >&2");
+        }
+        let above = shell_quote(&format!(
+            "{t}{}",
+            be_dir.rsplit_once('/').map_or("", |(a, _)| a)
+        ));
+        let r = format!("{RUN_DIR}/runref");
+        format!(
+            "[ ! -d {d} ] || {{ touch -r {above} {r} && {{ rmdir {d} || echo {warning} >&2; }} && touch -r {r} {above} && rm -f {r}; }}"
+        )
+    }
+
+    /// The directories right under M's mount point that the mount stage made
+    /// for other datasets' mounts (BE/var's, for BE/var/log's).
+    fn mount_points_made_in(&self, m: &BeMount) -> usize {
+        let mut made: Vec<&str> = self
+            .be_mounts
+            .iter()
+            .filter_map(|o| o.path.strip_prefix(&m.path)?.strip_prefix('/'))
+            .map(|rest| rest.split('/').next().unwrap_or(rest))
+            .collect();
+        made.sort_unstable();
+        made.dedup();
+        made.len()
+    }
+
+    /// The unmount of an illumos BE's dataset M (there is no mountpoint(1)
+    /// there), with a warning when it came back empty: a backup made without
+    /// the mounts the dump's sources ask for has nothing for it, and mustn't
+    /// pass as one.  Only while it's mounted, so that a second run of the
+    /// stage doesn't say so of what it has unmounted.
+    fn illumos_be_unmount(&self, m: &BeMount) -> String {
+        let d = shell_quote(&format!("{}{}", self.opts.target, m.path));
+        let ds = shell_quote(&self.zname(&m.dataset));
+        let be = self.be_restored.iter().find(|b| b.holds(&m.dataset));
+        let (filled, what) = match be {
+            Some(b) if b.dataset != m.dataset => (
+                not_empty(&d, self.mount_points_made_in(m)),
+                format!(
+                    "boot environment {}'s {}",
+                    b.name,
+                    &m.dataset[b.dataset.len() + 1..]
+                ),
+            ),
+            _ => (
+                format!("[ -e {d}/etc ]"),
+                format!("boot environment {}", be.map_or("", |b| b.name.as_str())),
+            ),
+        };
+        let warning = shell_quote(&format!(
+            "warning: {what} came back empty: the backup holds nothing at {}",
+            m.path
+        ));
+        format!(
+            "! {} || {{ {filled} || echo {warning} >&2; umount {d}; }}",
+            is_mounted(&ds)
+        )
+    }
+
+    /// The bootfs format gives POOL, whose own was BOOTFS: on illumos, the
+    /// booted BE where that is another of the pool (an activation awaiting
+    /// its reboot), until the boot stage has seen the other's files.
+    pub(crate) fn bootfs_made(&self, pool: &str, bootfs: &str) -> String {
+        self.illumos_root()
+            .filter(|r| r.split('/').next() == Some(pool))
+            .unwrap_or_else(|| bootfs.to_string())
+    }
+
+    /// An illumos source's activation awaiting its reboot: (pool, its
+    /// bootfs, the dataset it was booted from).
+    fn pending(&self) -> Option<(String, String, String)> {
+        let booted = self.illumos_root()?;
+        let pool = booted.split('/').next().unwrap_or_default().to_string();
+        let bootfs = self
+            .layout
+            .arr(&["storage", "zfs", "tools", "imported_pools"])
+            .iter()
+            .find(|p| s(p, "name").as_deref() == Some(pool.as_str()))?
+            .at(&["properties", "bootfs"])
+            .and_then(Value::as_str)
+            .filter(|b| !matches!(*b, "-" | "") && *b != booted)?
+            .to_string();
+        Some((pool, bootfs, booted))
+    }
+
+    /// The BE a pending activation's bootfs is, when it's restored.
+    fn pending_restored(&self, bootfs: &str) -> Option<&BootEnv> {
+        self.be_restored.iter().find(|b| b.dataset == bootfs)
+    }
+
+    /// The boot stage's first step where an activation was pending and its
+    /// BE is restored: it's the pool's bootfs again, if its root and each
+    /// of its other datasets have files (a backup made without the sources'
+    /// mounts has none, and the machine wouldn't boot).  Before they're
+    /// unmounted, so only while they're mounted, and once: a second run
+    /// neither warns nor changes it.
+    pub(crate) fn be_activate_cmds(&self) -> Vec<Cmd> {
+        let Some((pool, bootfs, booted)) = self.pending() else {
+            return Vec::new();
+        };
+        let Some(be) = self.pending_restored(&bootfs) else {
+            return Vec::new();
+        };
+        let (qpool, qds) = (
+            shell_quote(&self.zname(&pool)),
+            shell_quote(&self.zname(&bootfs)),
+        );
+        let mut tests: Vec<String> = Vec::new();
+        for m in self.be_mounts.iter().filter(|m| be.holds(&m.dataset)) {
+            let d = shell_quote(&format!("{}{}", self.opts.target, m.path));
+            if m.dataset == bootfs {
+                tests.extend(BOOTABLE.iter().map(|f| format!("[ -e {d}/{f} ]")));
+            } else {
+                tests.push(is_mounted(&shell_quote(&self.zname(&m.dataset))));
+                tests.push(not_empty(&d, self.mount_points_made_in(m)));
+            }
+        }
+        let warning = shell_quote(&format!(
+            "warning: boot environment {} ({bootfs}), activated on the source, didn't come back whole: the bootfs of pool {pool} stays {booted}",
+            be.name
+        ));
+        let script = format!(
+            "{} || exit 0; [ \"$(zpool get -H -o value bootfs {qpool})\" != {qds} ] || exit 0; if {}; then zpool set bootfs={qds} {qpool}; else echo {warning} >&2; fi",
+            is_mounted(&qds),
+            tests.join(" && ")
+        );
+        vec![Cmd::new(&["sh", "-c", &script]).warns().why(format!(
+            "{bootfs} was activated on the source and not rebooted into: the bootfs again, if its files are there"
+        ))]
+    }
+
+    /// Legacy-mountpoint datasets the source had mounted at a path that is
+    /// a backup source (`TrueNAS`'s boot-pool/grub at /boot/grub), which `zfs
+    /// mount` won't mount: with the system's mount, at that path.  HAVE are
+    /// the paths something mounts already.
+    ///
+    /// The path is the mount's, not the dataset's name (`TrueNAS`'s
+    /// .system/netdata-UUID at /var/db/system/netdata).  A dataset the
+    /// source mounted at several paths (.system/cores, also at
+    /// /var/lib/systemd/coredump) is mounted at the first only, with a
+    /// note: its files are restored once, and the restored system mounts it
+    /// again where it wants it.
+    pub(crate) fn legacy_mounts(&mut self, have: &[String]) -> Vec<(String, Cmd)> {
+        let t = self.opts.target.clone();
+        let fs_flag = if self.illumos() { "-F" } else { "-t" };
+        let mut out: Vec<(String, Cmd)> = Vec::new();
+        let mut done: Vec<(String, String)> = Vec::new();
+        for b in self.layout.arr(&["storage", "backup_sources"]).to_vec() {
+            let (Some(path), Some(ds)) = (s(&b, "path"), s(&b, "source")) else {
+                continue;
+            };
+            if s(&b, "fstype").as_deref() != Some("zfs")
+                || b.get("from").is_none_or(Value::is_null)
+                || path == "/"
+                || !path.starts_with('/')
+            {
+                continue;
+            }
+            if self.dataset_mountpoint(&ds).as_deref() != Some("legacy")
+                || have.contains(&path)
+                || out.iter().any(|(p, _)| *p == path)
+            {
+                continue;
+            }
+            if done.iter().any(|(d, _)| *d == ds) {
+                continue; // (an older dump lists it at each path: the second below)
+            }
+            let dir = format!("{t}{path}");
+            out.push((
+                path.clone(),
+                Cmd::new(&["mount", fs_flag, "zfs", &self.zname(&ds), &dir]).why(format!(
+                    "{ds}: mountpoint=legacy, mounted at {path} on the source"
+                )),
+            ));
+            done.push((ds, path));
+        }
+        // Its other mounts on the source, as storage.mounts has them.
+        for (ds, path) in &done {
+            let mut also: Vec<String> = Vec::new();
+            for m in self.layout.arr(&["storage", "mounts"]) {
+                if s(m, "fstype").as_deref() == Some("zfs")
+                    && s(m, "source").as_deref() == Some(ds.as_str())
+                {
+                    if let Some(tg) = s(m, "target").filter(|tg| tg != path && !also.contains(tg)) {
+                        also.push(tg);
+                    }
+                }
+            }
+            if !also.is_empty() {
+                self.notes.push(format!("ZFS dataset {ds} was also mounted at {} on the source: mounted at {path} only here (its files are restored once; the restored system mounts it again)", also.join(", ")));
+            }
+        }
+        out
+    }
+
+    /// Whether this layout's BEs come back filled (it has BE sources, or
+    /// is `TrueNAS`'s): then the clones among their datasets are noted.
+    fn be_restore(&self) -> bool {
+        !self.be_mounts.is_empty()
+            || self
+                .layout
+                .v
+                .at(&["boot", "truenas"])
+                .is_some_and(|v| !v.is_null())
+    }
+
+    /// A note for each BE some of whose datasets were clones: they come
+    /// back as plain datasets, full copies, and no snapshot is remade.
+    pub(crate) fn clone_notes(&mut self) {
+        if !self.be_restore() {
+            return;
+        }
+        let bes = self.source_bes();
+        for be in &bes {
+            // (illumos: one that comes back empty is no copy.)
+            if self.illumos() && be.inactive() && !self.be_restored.contains(be) {
+                continue;
+            }
+            let mut what: Vec<String> = Vec::new();
+            let mut from: Vec<String> = Vec::new();
+            let mut add = |rel: String, origin: &str| {
+                what.push(rel);
+                let ds = origin.split('@').next().unwrap_or(origin);
+                let who = bes
+                    .iter()
+                    .find(|o| o.holds(ds))
+                    .map_or_else(|| origin.to_string(), |o| format!("{}'s snapshots", o.name));
+                if !from.contains(&who) {
+                    from.push(who);
+                }
+            };
+            if let Some(o) = &be.origin {
+                add("its root".to_string(), o);
+            }
+            for c in &be.children {
+                if let Some(o) = &c.origin {
+                    add(c.dataset[be.dataset.len() + 1..].to_string(), o);
+                }
+            }
+            if what == ["its root"] {
+                // A BE that is a clone itself (ZFSBootMenu's void-6.12).
+                self.notes.push(format!("ZFS: {} ({}) was a clone of {}; it comes back as a full copy (no snapshot is remade)", be.name, be.dataset, from.join(", ")));
+            } else if !what.is_empty() {
+                self.notes.push(format!("ZFS: {}'s datasets {} were clones of {}; they come back as full copies (no snapshot is remade)", be.name, what.join(", "), from.join(", ")));
+            }
+        }
+    }
+
+    /// What becomes of an illumos source's boot environments, beside the
+    /// mount stage's note on each that comes back empty.
+    pub(crate) fn illumos_be_notes(&mut self) {
+        if !self.illumos() {
+            return;
+        }
+        self.pending_note();
+        self.copies_notes();
+        for (ds, be) in zfs_be::zone_bes(&self.zfs_tools(), &self.source_bes()) {
+            let of = be.map_or_else(String::new, |n| format!(" of boot environment {n}"));
+            self.notes.push(format!(
+                "zone boot environment {ds}{of} isn't in the backup: it comes back empty"
+            ));
+        }
+    }
+
+    fn pending_note(&mut self) {
+        let Some((pool, bootfs, booted)) = self.pending() else {
+            return;
+        };
+        let note = if self.pending_restored(&bootfs).is_some() {
+            let bios = if self.layout.uefi() {
+                ""
+            } else {
+                ", and installboot's boot blocks are the booted one's"
+            };
+            format!(
+                "ZFS pool {pool}: its bootfs was {bootfs}, activated on the source and not rebooted into ({booted} was booted): the boot stage makes it the bootfs again once its files are seen to be there, so the restored machine boots it next, as the source would have{bios}; else the bootfs stays {booted}"
+            )
+        } else if self.opts.no_inactive_bes {
+            format!(
+                "ZFS pool {pool}: its bootfs {bootfs} isn't restored (--no-inactive-bes): the bootfs is set to the booted {booted}"
+            )
+        } else {
+            format!(
+                "ZFS pool {pool}: its bootfs {bootfs} isn't in the backup: the bootfs is set to the booted {booted}"
+            )
+        };
+        self.notes.push(note);
+    }
+
+    /// The room the restored BEs take as full copies: a note when it's more
+    /// than on the source, and a problem where they clearly don't fit (one
+    /// archiver run writes them and `/`, so the booted BE's files would run
+    /// out of room too).
+    fn copies_notes(&mut self) {
+        let bes = self.source_bes();
+        let tools = self.zfs_tools();
+        let mut pools: Vec<&str> = self.be_restored.iter().map(|b| b.pool.as_str()).collect();
+        pools.dedup();
+        let mut notes = Vec::new();
+        for pool in pools {
+            let restored: Vec<&BootEnv> = bes
+                .iter()
+                .filter(|b| b.pool == pool)
+                .filter(|b| !b.inactive() || self.be_restored.contains(b))
+                .collect();
+            let Some(c) = copies(&tools, pool, &restored) else {
+                continue;
+            };
+            if c.more > 0 && c.need > c.have {
+                self.problems.push(format!(
+                    "ZFS pool {pool}: the boot environments that aren't booted come back as full copies, and with them the pool needs about {}, of the {} it has; give --no-inactive-bes to restore without them (they come back empty), or destroy those not needed (beadm destroy), dump and back up again",
+                    human(c.need),
+                    human(c.have)
+                ));
+            } else if c.more > COPIES_NOTE {
+                notes.push(format!(
+                    "ZFS pool {pool}: the inactive boot environments come back as full copies: about {} more than on the source",
+                    human(c.more)
+                ));
+            }
+        }
+        self.notes.extend(notes);
+    }
+
+    /// The restored illumos BEs' own zpool.cache names the source's pools:
+    /// the root pool is imported by its label, but not another.
+    pub(crate) fn illumos_data_pools_note(&mut self) {
+        let root = self.illumos_root().unwrap_or_default();
+        let root = root.split('/').next().unwrap_or_default();
+        let others: Vec<String> = self
+            .layout
+            .arr(&["storage", "zfs", "tools", "imported_pools"])
+            .iter()
+            .filter_map(|p| s(p, "name"))
+            .filter(|n| n != root)
+            .collect();
+        if !self.be_restored.is_empty() && !others.is_empty() {
+            self.notes.push(format!(
+                "the restored boot environments keep the source's zpool.cache: after booting one, data pools ({}) may need `zpool import`",
+                others.join(", ")
+            ));
+        }
+    }
+
+    /// illumos' restore globs, the first of all: what the backup has under
+    /// the BE directory is restored only into the BEs mounted there.  A
+    /// snapshot can have others (--no-inactive-bes, a pool --pools leaves
+    /// out, an older dump's layout or one from before a `pkg update`, as a
+    /// stick's copy may be), and their files would land in the booted one's
+    /// /var/run.  A glob without `!` lets a path through again, and then
+    /// every path must be let through by one: hence the `**`.
+    pub(crate) fn be_globs(&self) -> Vec<String> {
+        let Some(dir) = zfs_be::be_dir(self.fam).filter(|_| self.illumos()) else {
+            return Vec::new();
+        };
+        let roots = self.be_mount_roots();
+        if roots.is_empty() {
+            return vec![format!("!{dir}/**"), format!("!{dir}")];
+        }
+        let mut out = vec!["**".to_string(), format!("!{dir}/**")];
+        for r in roots {
+            let r = super::shared::glob_literal(r);
+            out.extend([r.clone(), format!("{r}/**")]);
+        }
+        out
+    }
+
+    /// The paths of `be_mounts` that aren't below another's.
+    fn be_mount_roots(&self) -> Vec<&str> {
+        let below = |p: &str, o: &str| p.strip_prefix(o).is_some_and(|r| r.starts_with('/'));
+        self.be_mounts
+            .iter()
+            .map(|m| m.path.as_str())
+            .filter(|p| !self.be_mounts.iter().any(|o| below(p, &o.path)))
+            .collect()
+    }
+
+    /// The same for a restore by hand.
+    pub(crate) fn be_by_hand_note(&self) -> Option<Cmd> {
+        let dir = zfs_be::be_dir(self.fam).filter(|_| self.illumos())?;
+        let roots = self.be_mount_roots();
+        Some(Cmd::note(if roots.is_empty() {
+            format!(
+                "no --repo: leave out {dir} too (boot environments that aren't booted: none is mounted for the restore)"
+            )
+        } else {
+            format!(
+                "no --repo: of {dir}, restore only {} (mounted by the mount stage, unmounted by the boot stage), and only while mounted",
+                roots.join(" and ")
+            )
+        }))
+    }
+
+    /// The datasets whose readonly=on was held back, made read-only again:
+    /// the last of the boot stage, before close exports the pools.
+    pub(crate) fn readonly_sets(&self) -> Vec<Cmd> {
+        let mut out: Vec<Cmd> = self
+            .readonly_later
+            .iter()
+            .map(|ds| Cmd::new(&["zfs", "set", "readonly=on", ds]))
+            .collect();
+        if let Some(c) = out.first_mut() {
+            c.why = Some("readonly=on as on the source, held back until now so that the restore and this stage could write".into());
+        }
+        out
+    }
+
+    /// Restore globs leaving out the backup sources --pools left untouched
+    /// (layout.rs `only_pools)`: the pools' datasets and everything else on
+    /// their disks, which aren't made, so their files would land in the
+    /// restored tree's own.
+    pub(crate) fn left_out_pool_globs(&self) -> Vec<String> {
+        self.layout
+            .arr(&["storage", "zfs", "left_out_paths"])
+            .iter()
+            .filter_map(|p| {
+                p.as_str().map(|p| {
+                    format!(
+                        "!{}/**",
+                        super::shared::glob_literal(p.trim_end_matches('/'))
+                    )
+                })
+            })
+            .collect()
+    }
+}
+
+/// The rmdirs of DIRS (load's own mount points for the inactive BEs, under
+/// T, deepest first, `BE_DIR` last) on Linux, in one script that keeps the
+/// restored T/run's times: removing `BE_DIR` changes /run's mtime, which
+/// the restore set to the source's (stick-stacks.md N3; espdir.rs does the
+/// same for `TREE_ESP_DIR`).  The first rmdir that fails stops it, with its
+/// status, the times put back all the same.
+fn linux_be_rmdirs(t: &str, be_dir: &str, dirs: &[String]) -> String {
+    let parent = be_dir.rsplit_once('/').map_or("", |(a, _)| a);
+    let run = shell_quote(&format!("{t}{parent}"));
+    let rm: Vec<String> = dirs
+        .iter()
+        .map(|p| {
+            let d = shell_quote(&format!("{t}{p}"));
+            format!("{{ [ ! -d {d} ] || rmdir {d}; }}")
+        })
+        .collect();
+    format!(
+        "r=; if [ -d {run} ] && [ ! -L {run} ]; then r=$(mktemp) && touch -r {run} \"$r\" || {{ rm -f \"$r\"; exit 1; }}; fi; {}; s=$?; [ -z \"$r\" ] || {{ touch -c -r \"$r\" {run}; rm -f \"$r\"; }}; exit $s",
+        rm.join(" && ")
+    )
+}

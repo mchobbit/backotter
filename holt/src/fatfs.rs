@@ -1,0 +1,1150 @@
+//! Reading files off a FAT12, FAT16 or FAT32 file system without mounting
+//! it: the rescue stick's config partition (stick.rs, holt-json.md's
+//! `bko-holt-stick`), read through the boot disk's own device.
+//!
+//! Read-only, and nothing on the disk is trusted: every size and cluster
+//! number is checked against the volume before it's used, a cluster chain
+//! that loops or leaves the volume is an error, and the caller gives each
+//! read its limit.  Long names (VFAT) are read when their checksum matches
+//! the short entry after them, else the short name is used; names compare
+//! without regard to ASCII case, as FAT's do.  `probe/fat.rs` reads only the
+//! boot sector, for the dump; this reads directories and files.
+
+use crate::bytes::{ByteSource, le16, le32, sub, u8_at};
+use std::cell::OnceCell;
+
+pub mod used;
+
+/// The most of the first FAT this reads into memory (a 256 MiB FAT16 has
+/// 128 KiB of it; a FAT32 of 2 TiB with 32 KiB clusters 256 MiB).
+const FAT_MAX: u64 = 16 << 20;
+
+/// The most entries one directory may have here: a directory read stops
+/// with an error past it.
+pub const DIR_ENTRIES_MAX: usize = 16384;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Fat12,
+    Fat16,
+    Fat32,
+}
+
+/// A file or directory in a directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// Its long name, or its short one (`NAME.EXT`, lower-cased as the
+    /// entry's case flags say).
+    pub name: String,
+    pub dir: bool,
+    /// Its first cluster (0 for an empty file).
+    pub cluster: u32,
+    /// Its size in bytes (0 for a directory).
+    pub size: u32,
+}
+
+/// An open FAT volume.
+pub struct Volume<'a> {
+    src: &'a dyn ByteSource,
+    pub kind: Kind,
+    /// The boot sector's volume serial (`blkid`'s UUID, `XXXX-XXXX`).
+    pub serial: Option<u32>,
+    /// The boot sector's label, trailing spaces dropped.
+    pub boot_label: Option<String>,
+    cluster_bytes: u64,
+    fat_start: u64,
+    fat_bytes: u64,
+    /// FAT12/16's fixed root directory: its offset and size.
+    root: (u64, u64),
+    root_cluster: u32,
+    data_start: u64,
+    /// How many data clusters there are (2 to clusters + 1 are valid).
+    clusters: u32,
+    fat: OnceCell<Result<Vec<u8>, String>>,
+}
+
+impl<'a> Volume<'a> {
+    /// The volume on SRC, from its boot sector.  An error says why it isn't
+    /// a FAT file system this can read.
+    pub fn open(src: &'a dyn ByteSource) -> Result<Self, String> {
+        let b = src
+            .read_exact_at(0, 512)
+            .ok_or("its first sector can't be read")?;
+        if b[510] != 0x55 || b[511] != 0xaa || !(b[0] == 0xeb || b[0] == 0xe9) {
+            return Err("no FAT boot sector".into());
+        }
+        let bps = u64::from(le16(&b, 11));
+        let spc = u64::from(u8_at(&b, 13));
+        let reserved = u64::from(le16(&b, 14));
+        let fats = u64::from(u8_at(&b, 16));
+        let root_entries = u64::from(le16(&b, 17));
+        let total16 = u64::from(le16(&b, 19));
+        let fatsz16 = u64::from(le16(&b, 22));
+        let total32 = u64::from(le32(&b, 32));
+        if !matches!(bps, 512 | 1024 | 2048 | 4096)
+            || spc == 0
+            || !spc.is_power_of_two()
+            || reserved == 0
+            || fats == 0
+            || fats > 4
+        {
+            return Err("its boot sector's geometry isn't FAT's".into());
+        }
+        let fatsz = if fatsz16 != 0 {
+            fatsz16
+        } else {
+            u64::from(le32(&b, 36))
+        };
+        let total = if total16 != 0 { total16 } else { total32 };
+        if fatsz == 0 || total == 0 {
+            return Err("its boot sector gives no FAT size or no size".into());
+        }
+        let root_sectors = (root_entries * 32).div_ceil(bps);
+        let meta = reserved + fats * fatsz + root_sectors;
+        let clusters = total
+            .checked_sub(meta)
+            .ok_or("its FATs are bigger than the volume")?
+            / spc;
+        let kind = if fatsz16 == 0 {
+            Kind::Fat32
+        } else if clusters < 4085 {
+            Kind::Fat12
+        } else {
+            Kind::Fat16
+        };
+        if total * bps > src.size() {
+            return Err(format!(
+                "its boot sector says {} bytes, and the partition has {}",
+                total * bps,
+                src.size()
+            ));
+        }
+        let clusters = u32::try_from(clusters).map_err(|_| "too many clusters".to_string())?;
+        if clusters == 0 || clusters > 0x0fff_fff5 {
+            return Err("no data clusters, or more than FAT32 has".into());
+        }
+        let (serial, boot_label) = boot_ids(&b);
+        let entry_bits = match kind {
+            Kind::Fat12 => 12,
+            Kind::Fat16 => 16,
+            Kind::Fat32 => 32,
+        };
+        // The FAT itself must hold an entry for every cluster.
+        if fatsz * bps * 8 < (u64::from(clusters) + 2) * entry_bits {
+            return Err("its FAT is too small for its clusters".into());
+        }
+        Ok(Volume {
+            src,
+            kind,
+            serial,
+            boot_label,
+            cluster_bytes: bps * spc,
+            fat_start: reserved * bps,
+            fat_bytes: fatsz * bps,
+            root: ((reserved + fats * fatsz) * bps, root_sectors * bps),
+            root_cluster: if kind == Kind::Fat32 {
+                le32(&b, 44) & 0x0fff_ffff
+            } else {
+                0
+            },
+            data_start: meta * bps,
+            clusters,
+            fat: OnceCell::new(),
+        })
+    }
+
+    /// The volume serial as blkid shows it (`3F2A-9C71`).
+    pub fn serial_text(&self) -> Option<String> {
+        self.serial
+            .map(|s| format!("{:04X}-{:04X}", s >> 16, s & 0xffff))
+    }
+
+    /// The root directory's volume-label entry, the label people see.
+    pub fn dir_label(&self) -> Option<String> {
+        let raw = self.root_bytes().ok()?;
+        for e in raw.chunks_exact(32) {
+            match e[0] {
+                0x00 => return None,
+                0xe5 => continue,
+                _ => {}
+            }
+            let attr = e[11];
+            if attr & 0x0f != 0x0f && attr & 0x08 != 0 && attr & 0x10 == 0 {
+                return crate::bytes::label(&e[..11]);
+            }
+        }
+        None
+    }
+
+    fn fat(&self) -> Result<&[u8], String> {
+        let r = self.fat.get_or_init(|| {
+            let need = match self.kind {
+                Kind::Fat12 => (u64::from(self.clusters) + 2) * 3 / 2 + 1,
+                Kind::Fat16 => (u64::from(self.clusters) + 2) * 2,
+                Kind::Fat32 => (u64::from(self.clusters) + 2) * 4,
+            }
+            .min(self.fat_bytes);
+            if need > FAT_MAX {
+                return Err(format!(
+                    "its FAT is {need} bytes, more than this reads ({FAT_MAX})"
+                ));
+            }
+            self.src
+                .read_exact_at(self.fat_start, need as usize)
+                .ok_or_else(|| "its FAT can't be read".to_string())
+        });
+        r.as_deref().map_err(Clone::clone)
+    }
+
+    /// The cluster after C in its chain: None at the chain's end.  A free,
+    /// bad or out-of-range entry is an error: a chain never reaches one.
+    fn next(&self, c: u32) -> Result<Option<u32>, String> {
+        let fat = self.fat()?;
+        let i = c as usize;
+        let v = match self.kind {
+            Kind::Fat12 => {
+                let o = i + i / 2;
+                let x = u32::from(le16(fat, o));
+                if o + 2 > fat.len() {
+                    return Err("a cluster chain leaves the FAT".into());
+                }
+                if i % 2 == 0 { x & 0xfff } else { x >> 4 }
+            }
+            Kind::Fat16 => {
+                if i * 2 + 2 > fat.len() {
+                    return Err("a cluster chain leaves the FAT".into());
+                }
+                u32::from(le16(fat, i * 2))
+            }
+            Kind::Fat32 => {
+                if i * 4 + 4 > fat.len() {
+                    return Err("a cluster chain leaves the FAT".into());
+                }
+                le32(fat, i * 4) & 0x0fff_ffff
+            }
+        };
+        let end = match self.kind {
+            Kind::Fat12 => 0xff8,
+            Kind::Fat16 => 0xfff8,
+            Kind::Fat32 => 0x0fff_fff8,
+        };
+        if v >= end {
+            return Ok(None);
+        }
+        if v < 2 || v > self.clusters + 1 {
+            return Err(format!(
+                "cluster {c}'s FAT entry ({v:#x}) is free, bad or past the volume's end"
+            ));
+        }
+        Ok(Some(v))
+    }
+
+    /// The clusters of the chain from FIRST, at most MAX of them.
+    fn chain(&self, first: u32, max: u64) -> Result<Vec<u32>, String> {
+        if first < 2 || first > self.clusters + 1 {
+            return Err(format!(
+                "a file starts at cluster {first}, which the volume hasn't"
+            ));
+        }
+        let mut out = vec![first];
+        let mut c = first;
+        while let Some(n) = self.next(c)? {
+            // Longer than the volume has clusters: it loops.
+            if out.len() as u64 >= max || out.len() > self.clusters as usize {
+                return Err("a cluster chain is longer than its file, or loops".into());
+            }
+            out.push(n);
+            c = n;
+        }
+        Ok(out)
+    }
+
+    fn cluster_offset(&self, c: u32) -> u64 {
+        self.data_start + u64::from(c - 2) * self.cluster_bytes
+    }
+
+    /// Each run of adjacent clusters is one read, up to `RUN_MAX` bytes: on a
+    /// BSD's or illumos' raw device, with no readahead, a 64 MiB
+    /// system.json read a cluster at a time is 16384 USB reads.
+    fn read_chain(&self, first: u32, max_clusters: u64) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        for (c, n) in runs(
+            &self.chain(first, max_clusters)?,
+            (RUN_MAX as u64 / self.cluster_bytes).max(1) as u32,
+        ) {
+            let b = self
+                .src
+                .read_exact_at(
+                    self.cluster_offset(c),
+                    n as usize * self.cluster_bytes as usize,
+                )
+                .ok_or_else(|| format!("cluster {c} can't be read"))?;
+            out.extend_from_slice(&b);
+        }
+        Ok(out)
+    }
+
+    fn root_bytes(&self) -> Result<Vec<u8>, String> {
+        if self.kind == Kind::Fat32 {
+            let max = (DIR_ENTRIES_MAX as u64 * 32).div_ceil(self.cluster_bytes) + 1;
+            return self.read_chain(self.root_cluster, max);
+        }
+        self.src
+            .read_exact_at(self.root.0, self.root.1 as usize)
+            .ok_or_else(|| "the root directory can't be read".to_string())
+    }
+
+    /// The entries of directory DIR (the root when None), without `.`,
+    /// `..`, deleted entries and the volume label.  Err when DIR isn't a
+    /// directory, or is one at cluster 0 or 1 (damaged), or its chain is
+    /// broken.
+    pub fn read_dir(&self, dir: Option<&Entry>) -> Result<Vec<Entry>, String> {
+        let raw = match dir {
+            None => self.root_bytes()?,
+            Some(e) if !e.dir => return Err(format!("{} isn't a directory", e.name)),
+            // Only `..` of a directory in the root says cluster 0, and
+            // `..` is skipped below: any other directory there is damaged,
+            // not the root again (ext-audit 012).
+            Some(e) if e.cluster < 2 => {
+                return Err(format!(
+                    "{}: a directory at cluster {}, which no directory has",
+                    e.name, e.cluster
+                ));
+            }
+            Some(e) => self.read_chain(
+                e.cluster,
+                (DIR_ENTRIES_MAX as u64 * 32).div_ceil(self.cluster_bytes) + 1,
+            )?,
+        };
+        let mut out = Vec::new();
+        let mut long: Vec<(u8, [u16; 13], u8)> = Vec::new();
+        for e in raw.chunks_exact(32) {
+            if e[0] == 0x00 {
+                break;
+            }
+            if e[0] == 0xe5 {
+                long.clear();
+                continue;
+            }
+            let attr = e[11];
+            if attr & 0x3f == 0x0f {
+                let mut u = [0u16; 13];
+                for (k, o) in [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+                    .into_iter()
+                    .enumerate()
+                {
+                    u[k] = le16(e, o);
+                }
+                long.push((e[0], u, e[13]));
+                continue;
+            }
+            let pieces = std::mem::take(&mut long);
+            if attr & 0x08 != 0 {
+                continue;
+            }
+            let short = &e[..11];
+            if short == b".          " || short == b"..         " {
+                continue;
+            }
+            let name = long_name(&pieces, short).unwrap_or_else(|| short_name(short, e[12]));
+            let cluster = if self.kind == Kind::Fat32 {
+                (u32::from(le16(e, 20)) << 16) | u32::from(le16(e, 26))
+            } else {
+                u32::from(le16(e, 26))
+            };
+            let dir = attr & 0x10 != 0;
+            out.push(Entry {
+                name,
+                dir,
+                cluster,
+                size: if dir { 0 } else { le32(e, 28) },
+            });
+            if out.len() > DIR_ENTRIES_MAX {
+                return Err(format!(
+                    "a directory has more than {DIR_ENTRIES_MAX} entries"
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The entry at PATH (`backotter/machines`, slash-separated, from the
+    /// root), its names compared without regard to ASCII case.
+    pub fn find(&self, path: &str) -> Result<Option<Entry>, String> {
+        let mut at: Option<Entry> = None;
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            if at.as_ref().is_some_and(|e| !e.dir) {
+                return Ok(None);
+            }
+            match self
+                .read_dir(at.as_ref())?
+                .into_iter()
+                .find(|e| e.name.eq_ignore_ascii_case(part))
+            {
+                Some(e) => at = Some(e),
+                None => return Ok(None),
+            }
+        }
+        Ok(at)
+    }
+
+    /// The bytes of file E, which must be no bigger than MAX: a bigger one
+    /// is an error, read no further.
+    pub fn read_file(&self, e: &Entry, max: u64) -> Result<Vec<u8>, String> {
+        if e.dir {
+            return Err(format!("{} is a directory", e.name));
+        }
+        let size = u64::from(e.size);
+        if size > max {
+            return Err(format!("{} is {size} bytes, more than {max}", e.name));
+        }
+        if size == 0 {
+            return Ok(Vec::new());
+        }
+        let need = size.div_ceil(self.cluster_bytes);
+        let mut b = self.read_chain(e.cluster, need)?;
+        if (b.len() as u64) < size {
+            return Err(format!(
+                "{} is {size} bytes, and its clusters hold {}",
+                e.name,
+                b.len()
+            ));
+        }
+        b.truncate(size as usize);
+        Ok(b)
+    }
+}
+
+/// The most `read_chain` reads at once.
+const RUN_MAX: usize = 1 << 20;
+
+/// CHAIN as runs of adjacent clusters (the first, how many), each at most
+/// MAX long.
+fn runs(chain: &[u32], max: u32) -> Vec<(u32, u32)> {
+    let mut out: Vec<(u32, u32)> = Vec::new();
+    for &c in chain {
+        match out.last_mut() {
+            Some((s, n)) if *n < max && u64::from(*s) + u64::from(*n) == u64::from(c) => *n += 1,
+            _ => out.push((c, 1)),
+        }
+    }
+    out
+}
+
+/// A FAT boot sector B's volume serial and label, from its extended boot
+/// record: at FAT32's offsets when it gives no 16-bit FAT size (as
+/// `Volume::open` tells FAT32), else FAT12/16's.  None for each without
+/// the record's signature.  For a reader of the first sector only.
+pub fn boot_ids(b: &[u8]) -> (Option<u32>, Option<String>) {
+    let ebr = if le16(b, 22) == 0 { 64 } else { 36 };
+    if u8_at(b, ebr + 2) != 0x29 {
+        return (None, None);
+    }
+    (
+        Some(le32(b, ebr + 3)),
+        crate::bytes::label(sub(b, ebr + 7, 11)),
+    )
+}
+
+/// The long name the pieces before SHORT spell, when they are whole: in
+/// order from the last, numbered down to 1, each with SHORT's checksum.
+fn long_name(pieces: &[(u8, [u16; 13], u8)], short: &[u8]) -> Option<String> {
+    let (first, _, _) = pieces.first()?;
+    if first & 0x40 == 0 {
+        return None;
+    }
+    let n = usize::from(first & 0x1f);
+    if n == 0 || n != pieces.len() {
+        return None;
+    }
+    let sum = short
+        .iter()
+        .fold(0u8, |s, &c| s.rotate_right(1).wrapping_add(c));
+    let mut units = Vec::with_capacity(13 * n);
+    for (k, (ord, u, ck)) in pieces.iter().rev().enumerate() {
+        if usize::from(ord & 0x1f) != k + 1 || *ck != sum {
+            return None;
+        }
+        units.extend_from_slice(u);
+    }
+    let end = units.iter().position(|&x| x == 0).unwrap_or(units.len());
+    let name = String::from_utf16(&units[..end]).ok()?;
+    (!name.is_empty()).then_some(name)
+}
+
+/// An 8.3 entry's name, `NAME.EXT`; byte 12's flags lower-case the base
+/// (0x08) or the extension (0x10), as Windows writes `system.txt`.
+fn short_name(s: &[u8], flags: u8) -> String {
+    let conv = |b: &[u8], lower: bool| -> String {
+        let t: String = b
+            .iter()
+            .map(|&c| if c == 0x05 { 0xe5 } else { c })
+            .map(char::from)
+            .collect();
+        let t = t.trim_end_matches(' ').to_string();
+        if lower { t.to_ascii_lowercase() } else { t }
+    };
+    let base = conv(&s[..8], flags & 0x08 != 0);
+    let ext = conv(&s[8..11], flags & 0x10 != 0);
+    if ext.is_empty() {
+        base
+    } else {
+        format!("{base}.{ext}")
+    }
+}
+
+/// FAT images for tests: FAT16 laid out as `mkfs.fat -F 16` does
+/// (512-byte sectors, 4 sectors a cluster, 512 root entries), FAT12 and
+/// FAT32 by `fat`'s geometry, with directories and files under long names
+/// as mtools' `mcopy` writes them.  Not cfg(test): the integration tests
+/// (tests/json_cli.rs) make sticks too.
+#[doc(hidden)]
+pub mod testimg {
+    use super::Kind;
+
+    /// A file or directory to put in an image.
+    pub enum Node {
+        File(String, Vec<u8>),
+        Dir(String, Vec<Self>),
+    }
+
+    pub fn file(name: &str, data: impl AsRef<[u8]>) -> Node {
+        Node::File(name.to_string(), data.as_ref().to_vec())
+    }
+
+    pub fn dir(name: &str, nodes: Vec<Node>) -> Node {
+        Node::Dir(name.to_string(), nodes)
+    }
+
+    /// A volume's layout, in 512-byte sectors: two FATs of FATSZ sectors
+    /// each after RESERVED, then (FAT12/16) `ROOT_ENTRIES` root entries, then
+    /// clusters of SPC sectors; FIRST the first cluster stored (2, or past
+    /// 65535 to try FAT32's high cluster bits).
+    #[derive(Clone, Copy)]
+    pub struct Geometry {
+        pub kind: Kind,
+        pub total: u32,
+        pub spc: usize,
+        pub reserved: usize,
+        pub fatsz: usize,
+        pub root_entries: usize,
+        pub first: u32,
+    }
+
+    /// The image: TOTAL sectors, the boot sector's SERIAL and LABEL, the
+    /// root's NODES.
+    pub fn fat16(total: u16, serial: u32, label: &str, nodes: &[Node]) -> Vec<u8> {
+        let g = Geometry {
+            kind: Kind::Fat16,
+            total: u32::from(total),
+            spc: 4,
+            reserved: 4,
+            fatsz: 64,
+            root_entries: 512,
+            first: 2,
+        };
+        fat(g, serial, label, nodes)
+    }
+
+    /// An image of geometry G, its boot sector's SERIAL and LABEL, the
+    /// root's NODES.
+    pub fn fat(g: Geometry, serial: u32, label: &str, nodes: &[Node]) -> Vec<u8> {
+        let mut img = boot(g, serial, label);
+        let root_off = (g.reserved + 2 * g.fatsz) * 512;
+        let data_off = root_off + g.root_entries * 32;
+        let mut b = Builder {
+            img: &mut img,
+            g,
+            data_off,
+            next: g.first,
+            serial: 0,
+        };
+        let (media, end) = match g.kind {
+            Kind::Fat12 => (0xff8, 0xfff),
+            Kind::Fat16 => (0xfff8, 0xffff),
+            Kind::Fat32 => (0x0fff_fff8, 0x0fff_ffff),
+        };
+        b.set_fat(0, media);
+        b.set_fat(1, end);
+        let mut root = Vec::new();
+        if !label.is_empty() {
+            let mut l = [b' '; 11];
+            l[..label.len()].copy_from_slice(label.as_bytes());
+            let mut e = [0u8; 32];
+            e[..11].copy_from_slice(&l);
+            e[11] = 0x08;
+            root.extend_from_slice(&e);
+        }
+        for n in nodes {
+            root.extend(b.node(n));
+        }
+        if g.kind == Kind::Fat32 {
+            let cb = g.spc * 512;
+            root.resize(root.len().div_ceil(cb).max(1) * cb, 0);
+            let c = b.store(&root);
+            b.img[44..48].copy_from_slice(&c.to_le_bytes());
+        } else {
+            assert!(root.len() <= g.root_entries * 32);
+            b.img[root_off..root_off + root.len()].copy_from_slice(&root);
+        }
+        img
+    }
+
+    /// The boot sector of such a volume, the rest zeros.
+    fn boot(g: Geometry, serial: u32, label: &str) -> Vec<u8> {
+        let mut img = vec![0u8; g.total as usize * 512];
+        let b = &mut img[..512];
+        b[0..3].copy_from_slice(&[0xeb, 0x3c, 0x90]);
+        b[3..11].copy_from_slice(b"mkfs.fat");
+        b[11..13].copy_from_slice(&512u16.to_le_bytes());
+        b[13] = g.spc as u8;
+        b[14..16].copy_from_slice(&(g.reserved as u16).to_le_bytes());
+        b[16] = 2;
+        b[17..19].copy_from_slice(&(g.root_entries as u16).to_le_bytes());
+        match u16::try_from(g.total) {
+            Ok(t) if g.kind != Kind::Fat32 => b[19..21].copy_from_slice(&t.to_le_bytes()),
+            _ => b[32..36].copy_from_slice(&g.total.to_le_bytes()),
+        }
+        b[21] = 0xf8;
+        let ebr = if g.kind == Kind::Fat32 {
+            b[36..40].copy_from_slice(&(g.fatsz as u32).to_le_bytes());
+            64
+        } else {
+            b[22..24].copy_from_slice(&(g.fatsz as u16).to_le_bytes());
+            36
+        };
+        b[ebr + 2] = 0x29;
+        b[ebr + 3..ebr + 7].copy_from_slice(&serial.to_le_bytes());
+        let mut l = *b"NO NAME    ";
+        if !label.is_empty() {
+            l = [b' '; 11];
+            l[..label.len()].copy_from_slice(label.as_bytes());
+        }
+        b[ebr + 7..ebr + 18].copy_from_slice(&l);
+        b[ebr + 18..ebr + 26].copy_from_slice(match g.kind {
+            Kind::Fat12 => b"FAT12   ",
+            Kind::Fat16 => b"FAT16   ",
+            Kind::Fat32 => b"FAT32   ",
+        });
+        b[510] = 0x55;
+        b[511] = 0xaa;
+        img
+    }
+
+    struct Builder<'a> {
+        img: &'a mut Vec<u8>,
+        g: Geometry,
+        data_off: usize,
+        next: u32,
+        serial: u16,
+    }
+
+    impl Builder<'_> {
+        fn set_fat(&mut self, c: u32, v: u32) {
+            let c = c as usize;
+            for f in 0..2 {
+                let base = (self.g.reserved + f * self.g.fatsz) * 512;
+                match self.g.kind {
+                    Kind::Fat12 => {
+                        let o = base + c + c / 2;
+                        let (lo, hi) = (self.img[o], self.img[o + 1]);
+                        let (lo, hi) = if c % 2 == 0 {
+                            (v as u8, (hi & 0xf0) | ((v >> 8) as u8 & 0x0f))
+                        } else {
+                            ((lo & 0x0f) | ((v << 4) as u8), (v >> 4) as u8)
+                        };
+                        self.img[o] = lo;
+                        self.img[o + 1] = hi;
+                    }
+                    Kind::Fat16 => self.img[base + 2 * c..base + 2 * c + 2]
+                        .copy_from_slice(&(v as u16).to_le_bytes()),
+                    Kind::Fat32 => {
+                        self.img[base + 4 * c..base + 4 * c + 4].copy_from_slice(&v.to_le_bytes());
+                    }
+                }
+            }
+        }
+
+        /// DATA in a new chain of clusters: its first (0 when empty).
+        fn store(&mut self, data: &[u8]) -> u32 {
+            if data.is_empty() {
+                return 0;
+            }
+            let cb = self.g.spc * 512;
+            let end = match self.g.kind {
+                Kind::Fat12 => 0xfff,
+                Kind::Fat16 => 0xffff,
+                Kind::Fat32 => 0x0fff_ffff,
+            };
+            let n = data.len().div_ceil(cb);
+            let first = self.next;
+            for k in 0..n {
+                let c = first + k as u32;
+                let o = self.data_off + (c as usize - 2) * cb;
+                let piece = &data[k * cb..((k + 1) * cb).min(data.len())];
+                self.img[o..o + piece.len()].copy_from_slice(piece);
+                self.set_fat(c, if k + 1 == n { end } else { c + 1 });
+            }
+            self.next += n as u32;
+            first
+        }
+
+        /// The directory entries for N, long-name pieces first.
+        fn node(&mut self, n: &Node) -> Vec<u8> {
+            let cb = self.g.spc * 512;
+            let (name, cluster, size, attr) = match n {
+                Node::File(name, data) => {
+                    (name.clone(), self.store(data), data.len() as u32, 0x20u8)
+                }
+                Node::Dir(name, kids) => {
+                    let mut d = vec![0u8; 64];
+                    d[..11].copy_from_slice(b".          ");
+                    d[11] = 0x10;
+                    d[32..43].copy_from_slice(b"..         ");
+                    d[43] = 0x10;
+                    for k in kids {
+                        d.extend(self.node(k));
+                    }
+                    d.resize(d.len().div_ceil(cb) * cb, 0);
+                    (name.clone(), self.store(&d), 0, 0x10u8)
+                }
+            };
+            self.serial += 1;
+            let short = format!("BKO{:05}   ", self.serial);
+            let short = short.as_bytes();
+            let sum = short
+                .iter()
+                .fold(0u8, |s, &c| s.rotate_right(1).wrapping_add(c));
+            let units: Vec<u16> = name.encode_utf16().collect();
+            let pieces = units.len().div_ceil(13);
+            let mut out = Vec::new();
+            for p in (0..pieces).rev() {
+                let mut e = [0u8; 32];
+                e[0] = (p as u8 + 1) | if p + 1 == pieces { 0x40 } else { 0 };
+                e[11] = 0x0f;
+                e[13] = sum;
+                for (k, o) in [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+                    .into_iter()
+                    .enumerate()
+                {
+                    let i = p * 13 + k;
+                    let u = match i.cmp(&units.len()) {
+                        std::cmp::Ordering::Less => units[i],
+                        std::cmp::Ordering::Equal => 0,
+                        std::cmp::Ordering::Greater => 0xffff,
+                    };
+                    e[o..o + 2].copy_from_slice(&u.to_le_bytes());
+                }
+                out.extend_from_slice(&e);
+            }
+            let mut e = [0u8; 32];
+            e[..11].copy_from_slice(short);
+            e[11] = attr;
+            if self.g.kind == Kind::Fat32 {
+                e[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+            }
+            e[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
+            e[28..32].copy_from_slice(&size.to_le_bytes());
+            out.extend_from_slice(&e);
+            out
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testimg::{self, dir, fat16, file};
+    use super::*;
+    use crate::bytes::MemSource;
+
+    fn img() -> Vec<u8> {
+        let big: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        fat16(
+            32768,
+            0x3f2a_9c71,
+            "BACKOTTER",
+            &[
+                dir(
+                    "backotter",
+                    vec![
+                        file("stick.json", b"{}"),
+                        dir(
+                            "machines",
+                            vec![dir(
+                                "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90",
+                                vec![file("system.json", &big), file("system.json.sha256", b"x")],
+                            )],
+                        ),
+                    ],
+                ),
+                file("README.txt", b"hello"),
+            ],
+        )
+    }
+
+    #[test]
+    fn reads_directories_and_files_under_long_names() {
+        let src = MemSource(img());
+        let v = Volume::open(&src).unwrap();
+        assert_eq!(v.kind, Kind::Fat16);
+        assert_eq!(v.serial_text().as_deref(), Some("3F2A-9C71"));
+        assert_eq!(v.boot_label.as_deref(), Some("BACKOTTER"));
+        assert_eq!(v.dir_label().as_deref(), Some("BACKOTTER"));
+        let root: Vec<String> = v
+            .read_dir(None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(root, ["backotter", "README.txt"]);
+        let m = v.find("BACKOTTER/Machines").unwrap().unwrap();
+        assert!(m.dir);
+        let ids = v.read_dir(Some(&m)).unwrap();
+        assert_eq!(ids.len(), 1);
+        assert_eq!(ids[0].name, "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90");
+        let f = v
+            .find("backotter/machines/0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90/system.json")
+            .unwrap()
+            .unwrap();
+        let b = v.read_file(&f, 1 << 20).unwrap();
+        assert_eq!(b.len(), 10_000);
+        assert!(b.iter().enumerate().all(|(i, &x)| x == (i % 251) as u8));
+        assert_eq!(
+            v.read_file(&v.find("README.txt").unwrap().unwrap(), 100)
+                .unwrap(),
+            b"hello"
+        );
+        assert!(v.find("backotter/nothing").unwrap().is_none());
+        assert!(v.find("README.txt/x").unwrap().is_none());
+        // Over the caller's limit: refused, unread.
+        assert!(
+            v.read_file(&f, 9_999)
+                .unwrap_err()
+                .contains("more than 9999")
+        );
+    }
+
+    #[test]
+    fn adjacent_clusters_are_read_at_once() {
+        assert_eq!(runs(&[5, 6, 7, 9, 10, 3], 8), [(5, 3), (9, 2), (3, 1)]);
+        assert_eq!(runs(&[2, 3, 4, 5, 6], 2), [(2, 2), (4, 2), (6, 1)]);
+        assert_eq!(runs(&[7], 1), [(7, 1)]);
+        assert_eq!(runs(&[], 4), []);
+        // A file's clusters in a row: one read for them all, the same bytes.
+        struct Count<'a>(&'a MemSource, std::cell::Cell<usize>);
+        impl ByteSource for Count<'_> {
+            fn size(&self) -> u64 {
+                self.0.size()
+            }
+            fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+                self.1.set(self.1.get() + 1);
+                self.0.read_at(offset, len)
+            }
+        }
+        let mem = MemSource(img());
+        let src = Count(&mem, std::cell::Cell::new(0));
+        let v = Volume::open(&src).unwrap();
+        let f = v
+            .find("backotter/machines/0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90/system.json")
+            .unwrap()
+            .unwrap();
+        assert!(10_000u64.div_ceil(v.cluster_bytes) > 1);
+        let before = src.1.get();
+        let b = v.read_file(&f, 1 << 20).unwrap();
+        assert_eq!(src.1.get() - before, 1);
+        assert!(b.len() == 10_000 && b.iter().enumerate().all(|(i, &x)| x == (i % 251) as u8));
+    }
+
+    #[test]
+    fn short_names_and_their_case_flags() {
+        assert_eq!(short_name(b"README  TXT", 0), "README.TXT");
+        assert_eq!(short_name(b"README  TXT", 0x18), "readme.txt");
+        assert_eq!(short_name(b"BIN        ", 0x08), "bin");
+        // A long name whose checksum isn't its short entry's: the short.
+        let mut u = [0xffffu16; 13];
+        u[..2].copy_from_slice(&[u16::from(b'a'), 0]);
+        assert_eq!(long_name(&[(0x41, u, 0)], b"BKO00001   "), None);
+        let sum = b"BKO00001   "
+            .iter()
+            .fold(0u8, |s, &c| s.rotate_right(1).wrapping_add(c));
+        assert_eq!(
+            long_name(&[(0x41, u, sum)], b"BKO00001   ").as_deref(),
+            Some("a")
+        );
+        // Pieces out of order, or the last one's flag missing: the short.
+        assert_eq!(long_name(&[(0x01, u, sum)], b"BKO00001   "), None);
+        assert_eq!(
+            long_name(&[(0x42, u, sum), (0x02, u, sum)], b"BKO00001   "),
+            None
+        );
+    }
+
+    /// The FAT entry of cluster C (both copies) in a testimg image.
+    fn set_fat(img: &mut [u8], c: usize, v: u16) {
+        for f in 0..2 {
+            let o = (4 + f * 64) * 512 + 2 * c;
+            img[o..o + 2].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn chains_that_loop_or_leave_the_volume_are_errors() {
+        // README.txt is the last file stored: its cluster's entry made to
+        // point back at itself, then past the end, then free.
+        let base = img();
+        let src = MemSource(base.clone());
+        let v = Volume::open(&src).unwrap();
+        let readme = v.find("README.txt").unwrap().unwrap();
+        let c = readme.cluster as usize;
+        drop(v);
+        for (val, words) in [
+            (c as u16, "loops"),
+            (0xfff0, "past the volume's end"),
+            (0, "free"),
+        ] {
+            let mut b = base.clone();
+            set_fat(&mut b, c, val);
+            let src = MemSource(b);
+            let v = Volume::open(&src).unwrap();
+            let mut e = readme.clone();
+            e.size = 100_000;
+            let err = v.read_file(&e, 1 << 20).unwrap_err();
+            assert!(err.contains(words), "{val:#x}: {err}");
+        }
+        // A file that says it's bigger than its chain.
+        let v = Volume::open(&src).unwrap();
+        let mut e = readme.clone();
+        e.size = 5000;
+        assert!(
+            v.read_file(&e, 1 << 20)
+                .unwrap_err()
+                .contains("longer than its file")
+                || v.read_file(&e, 1 << 20)
+                    .unwrap_err()
+                    .contains("clusters hold")
+        );
+        // A first cluster the volume hasn't.
+        e.cluster = 60_000;
+        assert!(v.read_file(&e, 1 << 20).unwrap_err().contains("hasn't"));
+    }
+
+    /// ext-audit 012: a directory entry damaged to say cluster 0 (or 1)
+    /// is an error, not the root's entries again; its siblings still list
+    /// and read.
+    #[test]
+    fn a_directory_at_cluster_0_is_damaged() {
+        let base = fat16(
+            32768,
+            1,
+            "BACKOTTER",
+            &[dir(
+                "machines",
+                vec![
+                    dir("bad machine", vec![file("system.json", b"bad")]),
+                    dir("good machine", vec![file("system.json", b"good")]),
+                ],
+            )],
+        );
+        let src = MemSource(base.clone());
+        let vol = Volume::open(&src).unwrap();
+        let machines_dir = vol.find("machines").unwrap().unwrap();
+        let bad = vol.find("machines/bad machine").unwrap().unwrap();
+        let at = usize::try_from(vol.cluster_offset(machines_dir.cluster)).unwrap();
+        drop(vol);
+        for cluster in [0u16, 1] {
+            let mut img = base.clone();
+            // The short entry of "bad machine" in machines' cluster.
+            let off = (at..at + 512)
+                .step_by(32)
+                .find(|&off| {
+                    img[off + 11] == 0x10 && u32::from(le16(&img, off + 26)) == bad.cluster
+                })
+                .unwrap();
+            img[off + 26..off + 28].copy_from_slice(&cluster.to_le_bytes());
+            let src = MemSource(img);
+            let vol = Volume::open(&src).unwrap();
+            let machines_dir = vol.find("machines").unwrap().unwrap();
+            let names: Vec<String> = vol
+                .read_dir(Some(&machines_dir))
+                .unwrap()
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect();
+            assert_eq!(names, ["bad machine", "good machine"]);
+            let entry = vol.find("machines/bad machine").unwrap().unwrap();
+            assert_eq!((entry.dir, entry.cluster), (true, u32::from(cluster)));
+            let err = vol.read_dir(Some(&entry)).unwrap_err();
+            assert!(err.contains("which no directory has"), "{cluster}: {err}");
+            assert!(vol.find("machines/bad machine/system.json").is_err());
+            let good = vol
+                .find("machines/good machine/system.json")
+                .unwrap()
+                .unwrap();
+            assert_eq!(vol.read_file(&good, 100).unwrap(), b"good");
+        }
+    }
+
+    /// The tree `img` holds, plus N more files in the root.
+    fn tree(n: usize) -> Vec<testimg::Node> {
+        let big: Vec<u8> = (0..10_000u32).map(|i| (i % 251) as u8).collect();
+        let mut v = vec![
+            dir(
+                "backotter",
+                vec![
+                    file("stick.json", b"{}"),
+                    dir(
+                        "machines",
+                        vec![dir(
+                            "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90",
+                            vec![file("system.json", &big), file("system.json.sha256", b"x")],
+                        )],
+                    ),
+                ],
+            ),
+            file("README.txt", b"hello"),
+        ];
+        v.extend((0..n).map(|k| file(&format!("file number {k:02}.txt"), format!("{k}"))));
+        v
+    }
+
+    /// What `reads_directories_and_files_under_long_names` reads, on V.
+    fn reads_the_tree(v: &Volume<'_>, n: usize) {
+        assert_eq!(v.serial_text().as_deref(), Some("3F2A-9C71"));
+        assert_eq!(
+            (v.boot_label.as_deref(), v.dir_label().as_deref()),
+            (Some("BACKOTTER"), Some("BACKOTTER"))
+        );
+        let root: Vec<String> = v
+            .read_dir(None)
+            .unwrap()
+            .into_iter()
+            .map(|e| e.name)
+            .collect();
+        assert_eq!(root.len(), 2 + n);
+        assert_eq!(root[..2], ["backotter", "README.txt"]);
+        let f = v
+            .find("backotter/machines/0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90/system.json")
+            .unwrap()
+            .unwrap();
+        let b = v.read_file(&f, 1 << 20).unwrap();
+        assert_eq!(b.len(), 10_000);
+        assert!(b.iter().enumerate().all(|(i, &x)| x == (i % 251) as u8));
+        assert_eq!(
+            v.read_file(&v.find("README.txt").unwrap().unwrap(), 100)
+                .unwrap(),
+            b"hello"
+        );
+        for k in 0..n {
+            assert_eq!(
+                v.read_file(
+                    &v.find(&format!("FILE NUMBER {k:02}.TXT")).unwrap().unwrap(),
+                    10
+                )
+                .unwrap(),
+                format!("{k}").as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn fat12_volumes() {
+        // 1011 clusters of 2 KiB: FAT12, whose 12-bit entries share bytes;
+        // the 10 000-byte file's chain crosses odd and even entries.
+        let g = testimg::Geometry {
+            kind: Kind::Fat12,
+            total: 4096,
+            spc: 4,
+            reserved: 4,
+            fatsz: 8,
+            root_entries: 512,
+            first: 2,
+        };
+        let src = MemSource(testimg::fat(g, 0x3f2a_9c71, "BACKOTTER", &tree(3)));
+        let v = Volume::open(&src).unwrap();
+        assert_eq!(v.kind, Kind::Fat12);
+        reads_the_tree(&v, 3);
+        assert_eq!(
+            boot_ids(&src.0[..512]),
+            (Some(0x3f2a_9c71), Some("BACKOTTER".to_string()))
+        );
+    }
+
+    #[test]
+    fn fat32_volumes_with_a_root_chain_and_high_clusters() {
+        // 512-byte clusters from just below 65536, so chains cross into the
+        // clusters whose number needs the entry's high 16 bits; a root of
+        // 40 files is a chain of several clusters.
+        let first = 0x1_0000 - 8;
+        let clusters = first as usize + 200;
+        let fatsz = ((clusters + 2) * 4).div_ceil(512);
+        let total = (32 + 2 * fatsz + clusters) as u32;
+        let g = testimg::Geometry {
+            kind: Kind::Fat32,
+            total,
+            spc: 1,
+            reserved: 32,
+            fatsz,
+            root_entries: 0,
+            first,
+        };
+        let src = MemSource(testimg::fat(g, 0x3f2a_9c71, "BACKOTTER", &tree(40)));
+        let v = Volume::open(&src).unwrap();
+        assert_eq!(v.kind, Kind::Fat32);
+        assert!(v.root_cluster > 0xffff, "{}", v.root_cluster);
+        reads_the_tree(&v, 40);
+        let f = v
+            .find("backotter/machines/0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90/system.json")
+            .unwrap()
+            .unwrap();
+        assert!(
+            f.cluster < 0x1_0000 && f.cluster + 20 > 0x1_0000,
+            "the chain crosses 65536: {}",
+            f.cluster
+        );
+        assert!(v.find("README.txt").unwrap().unwrap().cluster > 0xffff);
+        // Its serial and label at FAT32's offsets, for a first-sector reader.
+        assert_eq!(
+            boot_ids(&src.0[..512]),
+            (Some(0x3f2a_9c71), Some("BACKOTTER".to_string()))
+        );
+        assert_eq!((le32(&src.0, 67), u8_at(&src.0, 66)), (0x3f2a_9c71, 0x29));
+    }
+
+    #[test]
+    fn boot_ids_need_the_records_signature() {
+        let mut b = img()[..512].to_vec();
+        assert_eq!(
+            boot_ids(&b),
+            (Some(0x3f2a_9c71), Some("BACKOTTER".to_string()))
+        );
+        b[38] = 0;
+        assert_eq!(boot_ids(&b), (None, None));
+        assert_eq!(boot_ids(&[]), (None, None));
+    }
+
+    #[test]
+    fn boot_sectors_that_are_not_fat() {
+        assert!(
+            Volume::open(&MemSource(vec![0u8; 4096]))
+                .err()
+                .unwrap()
+                .contains("no FAT boot sector")
+        );
+        let mut b = img();
+        b[13] = 3;
+        assert!(
+            Volume::open(&MemSource(b))
+                .err()
+                .unwrap()
+                .contains("geometry")
+        );
+        // Cut short: the boot sector says more than the partition has.
+        let b = img()[..1 << 20].to_vec();
+        assert!(
+            Volume::open(&MemSource(b))
+                .err()
+                .unwrap()
+                .contains("partition has")
+        );
+    }
+}

@@ -1,0 +1,124 @@
+{
+ "ghostbsd26-zfs": {
+  "after:shadow": {
+   "lines": ["/tmp is shadowed by a later mount on /tmp"],
+   "why": "GhostBSD's own installer does it on every ZFS install: pc-sysinstall's setup_fstab (backend/functions-cleanup.sh) always appends 'tmpfs /tmp tmpfs rw,mode=1777' to fstab, and Install Station's zfs_datasets (install_station/data.py, make-ghostbsd.sh's ZFS_DATASETS) has a zroot/tmp dataset at /tmp, which the zfs rc script mounts over fstab's tmpfs at every boot; harmless, the tmpfs under it stays empty, and the UFS guest has the tmpfs alone (GuestTest2 t2v-20261117T1944-5b0f, the before and after hooks on Cage, 2026-11-17)"
+  }
+ },
+ "kali": {
+  "image:sources": {
+   "lines": ["no -security suite in apt's sources"],
+   "why": "Kali is Debian testing rebuilt as kali-rolling: its one apt source is http.kali.org/kali kali-rolling (kali.sources, deb822, written by kali.postinst), which carries the security fixes too; there is no -security suite to point at, as on pikaos4 (docs/design/kali.md, What K1 found)"
+  }
+ },
+ "kinoite44": {
+  "image:free": {
+   "lines": ["/ is at least 90% full"],
+   "why": "ostree: / is the composefs overlay, a read-only EROFS image that df always shows 100% full; the physical root's btrfs shows at /etc and /var (docs/design/bazzite.md, What B7 found)"
+  },
+  "after:boot-state": {
+   "lines": ["state degraded"],
+   "why": "systemd-remount-fs fails at every boot on ostree (below), so the system is degraded (bazzite.md, What B1 found)"
+  },
+  "after:failed-units": {
+   "lines": ["failed systemd-remount-fs.service"],
+   "why": "it remounts / with fstab's options and the composefs overlay refuses (\"No changes allowed in reconfigure\"); every boot, the Thinkpad's fstab the same (bazzite.md, What B1 found)"
+  },
+  "after:fstab": {
+   "lines": ["findmnt --verify failed", "findmnt: [E] wrong order: /var/home specified before /var"],
+   "why": "Anaconda's ostree fstab lists /home (a link to var/home) before /var; findmnt resolves the link, systemd orders the mounts itself, and HoltTest1 sees the same on source and restore (bazzite.md, What B6 found)"
+  }
+ },
+ "mageia10": {
+  "after:boot-state": {
+   "lines": ["state degraded"],
+   "why": "lm_sensors.service and mdmonitor.service fail at every boot of the guest (below), so the system is degraded; accepted rather than masked, so the guest stays stock (docs/design/mageia.md, decision D-B)"
+  },
+  "after:failed-units": {
+   "lines": ["failed lm_sensors.service", "failed mdmonitor.service"],
+   "why": "stock Mageia, as DrakX installs it: lm_sensors finds no sensors in a VM and mdmonitor no MD array, at every boot, before and after an update alike (docs/design/mageia.md, What M2 found and What F17 found; decision D-B)"
+  }
+ },
+ "microos": {
+  "image:free": {
+   "lines": ["/boot/efi has under 200 MiB free"],
+   "why": "openSUSE's MicroOS VM image (make-opensuse.sh microos) has a 20 MiB ESP, 16 MiB free, holding only shim and GRUB: GRUB loads the kernel and initrd from the btrfs root's /boot inside the snapshot (grub.cfg's linux /boot/vmlinuz-*), so a kernel update never writes to the ESP and the 200 MiB floor for kernel-holding ESPs doesn't apply; image:free's 90% full line still guards it (GuestTest2 t2v-20261117T1944-5b0f, the before hook on Chopin, 2026-11-17)"
+  }
+ },
+ "omnios60": {
+  "after:boot-state": {
+   "lines": ["down svc:/system/cloud-init:final", "down svc:/system/cloud-init:init", "down svc:/system/cloud-init:modules"],
+   "why": "make-omnios.sh's first boot ends with svcadm disable cloud-init:initlocal (testvm/omnios/user-data): later boots have no CIDATA disk, and searching for one stalls the boot.  cloud-init's init, modules and final stages require initlocal, so SMF holds them offline at every boot, by design; multi-user and console-login want cloud-init:final only optionally"
+  }
+ },
+ "omnios60-mirror": {
+  "after:boot-state": {
+   "lines": ["down svc:/system/cloud-init:final", "down svc:/system/cloud-init:init", "down svc:/system/cloud-init:modules"],
+   "why": "make-omnios.sh's first boot ends with svcadm disable cloud-init:initlocal (testvm/omnios/user-data): later boots have no CIDATA disk, and searching for one stalls the boot.  cloud-init's init, modules and final stages require initlocal, so SMF holds them offline at every boot, by design; multi-user and console-login want cloud-init:final only optionally"
+  }
+ },
+ "pclinuxos": {
+  "after:shadow": {
+   "lines": ["/proc is shadowed by a later mount on /proc", "/proc/sys/fs/binfmt_misc is shadowed by a later mount on /proc/sys/fs/binfmt_misc"],
+   "why": "fstab's proc line mounts /proc again over the one rc.sysinit made, and with it binfmt_misc twice, at every boot of both guests (the installer's fstab has the line); harmless, the same file systems (docs/design/pclinuxos.md PC3: the hooks of update 2 on Cage, 2026-12-02, and PC4's probe on Chopin)"
+  }
+ },
+ "pclinuxos-bios": {
+  "after:shadow": {
+   "lines": ["/proc is shadowed by a later mount on /proc", "/proc/sys/fs/binfmt_misc is shadowed by a later mount on /proc/sys/fs/binfmt_misc"],
+   "why": "fstab's proc line mounts /proc again over the one rc.sysinit made, and with it binfmt_misc twice, at every boot of both guests (the installer's fstab has the line); harmless, the same file systems (docs/design/pclinuxos.md PC3: the hooks of update 2 on Cage, 2026-12-02, and PC4's probe on Chopin)"
+  }
+ },
+ "pikaos4": {
+  "image:sources": {
+   "lines": ["no -security suite in apt's sources"],
+   "why": "PikaOS is Debian sid rebuilt: its one apt source is ppa.pika-os.com's rolling suite pika (system.sources), which carries the security fixes too; there is no -security suite to point at (docs/design/pikaos.md, P1's --try)"
+  }
+ },
+ "pikaos4-luks": {
+  "image:sources": {
+   "lines": ["no -security suite in apt's sources"],
+   "why": "PikaOS is Debian sid rebuilt: its one apt source is ppa.pika-os.com's rolling suite pika (system.sources), which carries the security fixes too; there is no -security suite to point at (docs/design/pikaos.md, P1's --try)"
+  }
+ },
+ "slackware15": {
+  "after:shadow": {
+   "lines": ["/dev/pts is shadowed by a later mount on /dev/pts"],
+   "why": "a second devpts is mounted over /dev/pts late in each boot of the stock guest (the boot's own devpts, then fstab's devpts line again; the cause not traced further), both guests alike; harmless, as both are the same devpts options (docs/design/slackware.md S4: the before hook on Chopin, 2026-11-15)"
+  },
+  "after:fstab": {
+   "lines": ["findmnt --verify failed", "findmnt: [E] cannot detect on-disk filesystem type", "findmnt: [E] cannot detect on-disk filesystem type (No such device or address)"],
+   "why": "Slackware's stock fstab keeps setup's /dev/fd0 /mnt/floppy auto noauto line; the guest has no floppy, so findmnt --verify can't detect that source's file system. Every boot, before and after an update alike (docs/design/slackware.md S4: the before hook on Chopin, 2026-11-15); util-linux 2.42.4 (Slackware 15.0's patches, from 2.37.3) adds strerror to the line, ENXIO: the i440FX machine has a floppy controller but no disk (run t2v-20261208T0611-2f86, Chopin)"
+  }
+ },
+ "slackware15-uefi": {
+  "after:shadow": {
+   "lines": ["/dev/pts is shadowed by a later mount on /dev/pts"],
+   "why": "a second devpts is mounted over /dev/pts late in each boot of the stock guest (the boot's own devpts, then fstab's devpts line again; the cause not traced further), both guests alike; harmless, as both are the same devpts options (docs/design/slackware.md S4: the before hook on Chopin, 2026-11-15)"
+  },
+  "after:fstab": {
+   "lines": ["findmnt --verify failed", "findmnt: [E] cannot detect on-disk filesystem type", "findmnt: [E] cannot detect on-disk filesystem type (No such file or directory)"],
+   "why": "Slackware's stock fstab keeps setup's /dev/fd0 /mnt/floppy auto noauto line; the guest has no floppy, so findmnt --verify can't detect that source's file system. Every boot, before and after an update alike (docs/design/slackware.md S4: the before hook on Chopin, 2026-11-15); util-linux 2.42.4 (Slackware 15.0's patches, from 2.37.3) adds strerror to the line, ENOENT: the q35 machine has no /dev/fd0 (run t2v-20261208T0611-2f86, Chopin)"
+  }
+ },
+ "steamos3": {
+  "after:boot-state": {
+   "lines": ["state degraded"],
+   "why": "kdumpst-init.service fails at every boot of 3.9.5 (below), so the system is degraded (docs/design/steamos.md, What S1 found and What S5 found)"
+  },
+  "after:failed-units": {
+   "lines": ["failed kdumpst-init.service"],
+   "why": "SteamOS 3.9 no longer sets crashkernel= (GRUB_AUTOSET=0), so no memory is reserved and kdumpst can't load its crash kernel: at every boot, in both slots, before and after an update, source and restored alike (docs/design/steamos.md, What S5 found; HoltTest1 s7b on Chopin and s7c on Cinqcent, 2026-12-14)"
+  }
+ },
+ "vanilla3": {
+  "after:boot-state": {
+   "lines": ["state degraded"],
+   "why": "systemd-networkd-wait-online.service fails at every boot of the guest (below), so the system is degraded (docs/design/vanillaos.md, What V1 found and What V11 found)"
+  },
+  "after:failed-units": {
+   "lines": ["failed systemd-networkd-wait-online.service"],
+   "why": "networkd's wait-online fails at every boot of vanilla3 under vm-run (QEMU's user network), source and restored alike: the build's boots, and all twelve boots of both HoltTest1 runs, whose raw boot states ht1.sh's FLAKY_UNITS hid (docs/design/vanillaos.md, What V1 found, What V7 found and What V11 found)"
+  }
+ }
+}

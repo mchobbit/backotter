@@ -1,0 +1,1763 @@
+#!/usr/bin/env bash
+# Mount a test VM's disk image on the host, while the VM is off.
+#
+# Usage: sudo vm-mount [--ro] [--disk IMAGE2]... [--key FILE] IMAGE MOUNTPOINT
+#
+# Attaches IMAGE (qcow2 or raw) to a free /dev/nbdN, mounts the filesystem that
+# holds /etc/fstab at MOUNTPOINT, then the guest's other filesystems from that
+# fstab beneath it (swap and noauto entries are skipped).  Look around, or
+# use vm-chroot, then undo it all with vm-umount MOUNTPOINT.
+#
+#   --ro          attach and mount read-only; nothing in the image can change
+#   --disk IMAGE2 the guest's other disks (repeatable), e.g. a ZFS mirror's
+#                 second half: attached too, their partitions searched as well
+#   --key FILE    the passphrase (as a file) that unlocks the guest's LUKS
+#                 partitions and its ZFS pool's encryption: a passphrase key,
+#                 or the LUKS keystore volume that Ubuntu's installer puts in
+#                 the pool to hold the real key
+#
+# LVM: the logical volumes of a volume group on the guest's partitions,
+# arrays or LUKS volumes are set up as device-mapper devices named
+# vmm-nbdN-VG-LV (read-only with --ro), from the group's metadata, and count
+# as partitions; fstab's /dev/mapper/VG-LV and the like resolve to them, and
+# vm-umount removes them.  So two guests whose groups share a name
+# (ubuntu-vg), or two mounts of one guest, can be mounted at once.  A group
+# with a thin, cache or RAID LV, or a snapshot, is activated by LVM itself,
+# under its own name, which another group of that name active here makes it refuse.  LVM
+# looks at this image's devices only (--devices), with no devices file of
+# this host's.  Under vm-chroot, the LVs aren't at the guest's own
+# /dev/mapper names: don't make an initramfs or grub.cfg there.
+#
+# ostree (Fedora's atomic desktops, Bazzite): MOUNTPOINT gets the physical
+# root (fstab's /, which holds ostree/repo and the deployments), with the
+# default deployment's fstab mounted beneath it: /boot, /boot/efi, /home,
+# /var.  That is the tree load's mount stage makes, and what a backup of
+# the system holds; the composefs / it boots from is made from it at boot.
+# vm-chroot runs commands in the default deployment, with /usr read-only.
+#
+# ABRoot (Vanilla OS): MOUNTPOINT gets the present root (the one the master
+# grub.cfg's default boots), with /var, /boot, /boot/efi, the init LV at
+# /boot/init and the other root at /part-future beneath it: the tree
+# bko-holt's dump lists (mount_abroot below).  / is read raw (its /etc is
+# the lower); vm-chroot runs commands with /etc as the guest's overlay.
+# The roots are thin LVs, so vos-root is activated by LVM: one mount of a
+# group of that name at a time on a host, a second waiting for the first's
+# vm-umount (VM_MOUNT_VG_WAIT seconds, default 3600), and refused while a
+# group of that name is active here other than by a vm-mount.
+#
+# Ubuntu Core (docs/design/ubuntu-core.md: uc24, uc24-fde), found by the pc
+# gadget's GPT names ubuntu-seed, ubuntu-boot, ubuntu-save and ubuntu-data:
+# there is no root filesystem (the root is the base snap's squashfs, which
+# snap-bootstrap loop-mounts), so MOUNTPOINT gets a read-only tmpfs (dated
+# 1970) with the four partitions at run/mnt/ubuntu-seed, run/mnt/ubuntu-boot,
+# run/mnt/ubuntu-save and run/mnt/data beneath it: snap-bootstrap's run-mode
+# mount points, the four roots bko-holt dump's backup_sources list
+# (mount_snapcore below).  With full-disk encryption, ubuntu-save and
+# ubuntu-data are LUKS2 volumes (ubuntu-save-enc, ubuntu-data-enc) whose
+# keyslot for the recovery key holds that key's 16 bytes, not its text: --key
+# is then the recovery key's file, `snap recovery --show-keys`' eight groups
+# of five digits (converted here by ubuntu-core/recovery-key-bytes.py, on a
+# pipe to cryptsetup: never on disk, never printed), or the 16 bytes
+# themselves (bko-holt recovery-key-file's).  Without --key an encrypted
+# Ubuntu Core is refused.  vm-chroot refuses it: there is no root to enter.
+#
+# KDE Linux (docs/design/kde-linux.md: kdelinux, kdelinux-luks), found by a
+# btrfs on a GPT partition of type root-x86-64 (or on the LUKS volume in one)
+# whose top level holds @system and etc.mstack.v: no fstab, and / is put
+# together at boot, so MOUNTPOINT gets the raw btrfs top level, where the
+# running system has /system, and the same disk's ESP at
+# MOUNTPOINT/@system/boot: the tree bko-holt's dump lists (mount_kdelinux
+# below).  vm-chroot runs commands in the composed system.
+# GNOME OS (docs/design/gnome-os.md: gnomeos51, gnomeos51-tpm), found by a
+# GPT partition named gnomeos_usr_* (a /usr slot) and one named root of a
+# DPS root type: no fstab (gpt-auto finds the root by type and label), so
+# MOUNTPOINT gets the root's btrfs top level (the running system's /; with
+# full-disk encryption, the LUKS2 volume in the partition is opened with
+# --key, the recovery key's file, vms/GUEST/recovery-key), the same disk's
+# ESP at /boot (gpt-auto's automount point: there is no /efi), and /usr
+# read-only: the erofs of the newest version with both its partitions
+# (gnomeos_usr_V, gnomeos_usr_v_V) and a UKI on the ESP with tries left, the
+# one systemd-boot boots, opened through dm-verity by the root hash its
+# PARTUUIDs make (gnomeos/slot.py; VM_MOUNT_GNOMEOS_SLOT=V: version V's).
+# /etc is its overlay's upper alone (the changes, with the whiteouts).
+# VM_MOUNT_GNOMEOS_USR=no leaves /usr out: the tree bko-holt dump backs up as
+# files (its /usr slots are raw partitions), which compare.py takes.
+# VM_MOUNT_GNOMEOS_ESP_OPTS: more mount options for the ESP (HoltTest1's
+# ht1.sh: the FAT time option load mounts it with, tz=UTC or time_offset=,
+# so its local times read here as load wrote them, whatever this host's
+# sys_tz; letters, digits and _=,.:- only).
+# vm-chroot puts /etc together.
+# Tiny Hat (docs/design/tinyhat.md: tinyhat64), found by its MBR disk id
+# 0x7417a700 and an XFS labelled TINYHAT as partition 2: there is no root
+# filesystem (/ is an overlay the initramfs makes of TINYHAT's
+# tinyhat/root.sfs, a squashfs, and THDATA's root-<time>/upper), so
+# MOUNTPOINT gets a read-only tmpfs (dated 1970) with partition 1 (the ESP)
+# at run/tinyhat/esp, partition 2 (TINYHAT) at run/tinyhat/boot and
+# partition 3 (THDATA) at persist: the tree bko-holt's dump lists
+# (mount_tinyhat below).  By device, XFS with nouuid: every Tiny Hat disk has
+# the same labels and XFS UUID.  vm-chroot refuses it: there is no root to
+# enter.  With --ro, an XFS whose log isn't clean (THDATA's, after every
+# poweroff) is read through a throwaway snapshot where the log is replayed,
+# so the tree is the guest's true state; the image is never written.
+# VM_MOUNT_TINYHAT_ESP_OPTS=OPTS mounts the ESP with OPTS too (uid=,
+# gid=, fmask=, dmask=, tz=: the options a live dump read it through, udev's
+# automount's, so a backup records the owners load's restore can set on a
+# vfat mounted the same way: HoltTest1's tinyhat64, ht1.sh).
+# SteamOS 3 (docs/design/steamos.md: steamos3), found by its eight GPT names
+# (esp, efi-A, efi-B, rootfs-A, rootfs-B, var-A, var-B, home): MOUNTPOINT
+# gets the slot steamcl would boot by the ESP's records (steamos/confs.py),
+# rootfs-S at /, with var-S at /var, efi-S at /efi, the ESP at /esp and home
+# at /home, and the other slot's rootfs at /var/mnt with its var and efi at
+# /var/mnt/var and /var/mnt/efi: the tree bko-holt's dump lists
+# (mount_steamos below).  The filesystems are found by partition name only:
+# their labels repeat.  / is read raw (its /etc is the lower, its offloaded
+# directories are home's .steamos/offload); vm-chroot puts them together.
+# VM_MOUNT_STEAMOS_SLOT=A or B: / is that slot instead, for a booted slot
+# that isn't the selected one.
+# deepin 25, immutable (docs/design/deepin.md), found by its fstab's
+# /persistent and the base deployments below / (ostree/deploy/deepin): the
+# four filesystems bko-holt's dump lists, Roota at /, _dde_data at
+# /persistent, /boot and the ESP at /boot/efi (noauto in fstab, for systemd's
+# automount, so mounted here by name).  / is read raw: its /usr, /opt, /var,
+# /home and /root are empty directories, and its /etc only has fstab.  They
+# are overlays of layers in both filesystems and binds of /persistent's;
+# vm-chroot puts them together.
+# EasyOS (docs/design/easyos.md: easyos), found by a FAT partition of an MBR
+# disk whose limine.conf names wkg_uuid=UUID, UUID an ext4 partition of the
+# same disk: there is no root filesystem (/ is an overlay the initrd makes of
+# the sfs and the working directory's .session/session1), so MOUNTPOINT gets
+# a read-only tmpfs (dated 1970) with the ext4 at mnt/NAME and the FAT at
+# run/easyos/esp: the tree bko-holt's dump lists (mount_easyos below).  NAME
+# is VM_MOUNT_EASYOS_WKG, the kernel name the running EasyOS gives the
+# partition and its dump's tree has (ht1.sh reads it off the source's dump),
+# default nvme0n1p2 (the easyos guest's NVMe disk).  With --ro an ext4 whose
+# journal needs recovery (EasyOS's poweroff may leave it so) is read through
+# a throwaway snapshot where the kernel replays it, as Tiny Hat's XFS: the
+# true state, the image never written.  VM_MOUNT_EASYOS_ESP_OPTS: more mount
+# options for the FAT (as Tiny Hat's).  vm-chroot refuses it: no root.
+#
+# / may be a partition, a logical volume, a btrfs subvolume, or a ZFS dataset.  A ZFS pool is
+# imported from the image's partition only, under a temporary name (so it
+# can't clash with a pool of the host's, and the guest's own name is kept),
+# with MOUNTPOINT as its altroot; vm-umount exports it again, so the guest
+# imports it normally at its next boot.  That needs OpenZFS on the host.
+# A dataset whose mount point is ZFS's default, made of the pool's name
+# (Proxmox's rpool at /rpool, rpool/data at /rpool/data), is mounted at that
+# path under the guest's own pool name, not the temporary one; one whose
+# mount point directory isn't in its parent is skipped (nothing is made).
+# The pool's other boot environments (ZFSBootMenu's, TrueNAS's) are mounted
+# read-only at /run/bko-be/NAME, on a tmpfs at /run, where bko-holt dump's
+# backup sources have them.
+#
+# VM_MOUNT_NBD="nbd40 nbd41 ..." limits the nbd devices it may take to those
+# (compare.py's COMPARE_NBD sets it).
+#
+# QEMU locks an image while the VM runs, so this refuses a running VM's disk.
+# Never write to a guest's filesystems while it runs.
+# A vm-store object (testvm/vm-store) is never written: it mounts only with --ro.
+
+set -euo pipefail
+
+STATE_DIR=/run/vm-mount
+die() { echo "vm-mount: $*" >&2; exit 1; }
+# Whether FILE is a vm-store object (as in vm-run): by path, not -w.
+in_store() {
+    local d
+    d=$(realpath -- "$1" 2>/dev/null) || return 1
+    d=${d%/*}
+    while [[ $d == /?* ]]; do
+        [[ ${d##*/} == objects && -f ${d%/*}/store.json ]] && return 0
+        d=${d%/*}
+    done
+    return 1
+}
+
+ro=no key="" images=()
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --ro) ro=yes; shift ;;
+        --disk) images+=("$(realpath "$2")"); shift 2 ;;
+        --key) key=$(realpath "$2"); shift 2 ;;
+        -*) die "unknown option $1" ;;
+        *) break ;;
+    esac
+done
+[[ $# -eq 2 ]] || die "usage: $0 [--ro] [--disk IMAGE2]... [--key FILE] IMAGE MOUNTPOINT"
+if [[ $ro == no ]]; then
+    for i in "$1" "${images[@]}"; do
+        if in_store "$i"; then die "$(realpath -- "$i") is a vm-store object: mount it with --ro"; fi
+    done
+fi
+[[ $EUID -eq 0 ]] || die "must run as root"
+image=$(realpath "$1")
+images=("$image" "${images[@]}")
+mkdir -p "$2"
+mp=$(realpath "$2")
+# (A block device is a raw disk: BackShot2's zram restore target, ht1-bs2.sh bs2_zram_target.)
+for i in "${images[@]}"; do [[ -f $i || -b $i ]] || die "no such image: $i"; done
+[[ -z $key || -f $key ]] || die "no such key file: $key"
+mountpoint -q "$mp" && die "$mp is already a mount point"
+state=$STATE_DIR/$(systemd-escape --path "$mp")
+[[ -e $state ]] && die "$mp is already in use by vm-mount (see $state)"
+
+[[ -d /sys/module/nbd ]] || modprobe nbd max_part=16
+mkdir -p "$STATE_DIR"
+# The state file: line 1, the first image's nbd device; further lines, what
+# else was set up, as "nbd DEVICE", "md DEVICE", "loop DEVICE", "luks NAME",
+# "vg NAME DEVICE,..." (the volume group and the PVs LVM activated it from),
+# "lvm NAME DEVICE,..." and "lv VG LV DMNAME" (a group set up by hand, and
+# each of its LVs, a record), "dm NAME" or "pool NAME", which vm-umount
+# undoes in reverse order.
+: >"$state"
+undo() { "$(dirname "$(realpath "$0")")/vm-umount" "$mp" >/dev/null 2>&1 || rm -f "$state"; }
+devs=()
+for i in "${images[@]}"; do
+    # Shared with make-from-live.sh: finding a free device and attaching it
+    # must be one step, or two at once pick the same device.
+    exec 9>/run/lock/backotter-nbd.lock
+    flock 9
+    dev=""
+    for b in /sys/block/nbd*; do
+        [[ -n ${VM_MOUNT_NBD:-} && " $VM_MOUNT_NBD " != *" ${b##*/} "* ]] && continue
+        # An nbd device is free while no qemu-nbd process serves it.
+        if [[ ! -e $b/pid ]]; then dev=/dev/${b##*/}; break; fi
+    done
+    [[ -n $dev ]] || { flock -u 9; undo; die "no free /dev/nbd device${VM_MOUNT_NBD:+ in VM_MOUNT_NBD}"; }
+    info=$(qemu-img info --output=json "$i" 2>&1) ||
+        { flock -u 9; undo; die "can't open $i (is the VM running?): $(head -n 1 <<<"$info")"; }
+    format=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["format"])' <<<"$info")
+    [[ ! -b $i ]] || format=raw   # (never probed: what a restore wrote there is its content)
+    nbd_opts=(--format="$format")
+    [[ $ro == yes ]] && nbd_opts+=(--read-only)
+    qemu-nbd --connect="$dev" "${nbd_opts[@]}" "$i" ||
+        { flock -u 9; undo; die "qemu-nbd could not attach $i (is the VM running?)"; }
+    flock -u 9
+    if [[ ${#devs[@]} -eq 0 ]]; then echo "$dev" >>"$state"; else echo "nbd $dev" >>"$state"; fi
+    devs+=("$dev")
+done
+trap 'undo; die "failed"' ERR
+exec 9>&-       # the nbd lock, not for the commands below (LVM complains of it)
+udevadm settle
+# A disk of 4096-byte logical sectors (4Kn: debian13-4kn, which vm-run's
+# --disk-block-sizes 4096 gives the guest): the nbd device has 512-byte
+# ones, so its GPT header, in LBA 1 at byte 4096, isn't found there.  Such
+# a disk (a GPT signature at byte 4096 and none at 512) is read through a
+# loop device of 4096-byte sectors over the nbd device, which stands for
+# it from here on (its partitions, /dev/vdXN); vm-umount detaches it first.
+for k in "${!devs[@]}"; do
+    dev=${devs[k]}
+    # (qemu-nbd --connect returns before the device has its size: reads
+    # until then are empty.)
+    for _ in $(seq 20); do [[ $(blockdev --getsize64 "$dev" 2>/dev/null || echo 0) -gt 0 ]] && break; sleep 0.25; done
+    [[ $(dd if="$dev" bs=8 skip=64 count=1 status=none 2>/dev/null | tr -d "\\0") != "EFI PART" &&
+       $(dd if="$dev" bs=8 skip=512 count=1 status=none 2>/dev/null | tr -d "\\0") == "EFI PART" ]] || continue
+    lo_opts=(--find --show --partscan --sector-size 4096)
+    [[ $ro == yes ]] && lo_opts+=(--read-only)
+    l=$(losetup "${lo_opts[@]}" "$dev") || { undo; die "${images[k]}: a 4Kn GPT, and no loop device of 4096-byte sectors over $dev"; }
+    echo "loop $l" >>"$state"
+    devs[k]=$l
+done
+udevadm settle
+parts=()
+for dev in "${devs[@]}"; do
+    for _ in 1 2 3 4 5; do compgen -G "${dev}p*" >/dev/null && break; sleep 1; done
+    mapfile -t -O "${#parts[@]}" parts < <(compgen -G "${dev}p*" || true)
+done
+[[ ${#parts[@]} -gt 0 ]] || { undo; die "no partitions on $image"; }
+
+# mdadm RAID members, assembled into arrays that count as partitions, e.g. a
+# /boot mirrored across two disks.  md won't take read-only devices, so with
+# --ro a RAID 1 is read through one member instead: its data area, on a
+# read-only loop device.  A RAID 10 with two near copies on an even number
+# of members (mdadm's default) is a RAID 0 of each pair's first member that
+# is there: read so, through device-mapper's striped target over those
+# members' data areas, with no md (this host's md may not read a newer
+# kernel's superblock: Linux 7's records its logical block size where 6.12's
+# expects zeros).  Any other level (RAID 5) is assembled read-only from
+# throwaway snapshots of its members (device-mapper's snapshot target, which
+# reads its origin only), their copy-on-write space a sparse file vm-umount
+# deletes.
+declare -A raids=() raid_uuid=()
+for p in "${parts[@]}"; do
+    [[ $(blkid -s TYPE -o value "$p" || true) == linux_raid_member ]] || continue
+    u=$(blkid -s UUID -o value "$p")
+    raids[$u]="${raids[$u]:-} $p"
+done
+# This host's udev may have assembled an array by itself the moment DEV, one
+# of its members, appeared (mdadm --incremental, as md126 and up): stop that,
+# so it is set up here as below, and isn't left behind.  This host's LVM may
+# have activated a group on it by itself too (event activation): that first,
+# or the array is busy.  Both run behind udev's back (LVM's activation is a
+# systemd-run service udevadm settle doesn't wait for), so a new LV can still
+# be held open for a moment (udev's blkid, udisks) or appear after the first
+# look: settle and look again, a few times, before giving up.
+remove_dm_tree() {      # a dm-N under /sys/class/block, holders first
+    local d
+    for d in /sys/class/block/"$1"/holders/dm-*; do
+        [[ -e $d ]] && remove_dm_tree "${d##*/}"
+    done
+    [[ -e /sys/class/block/$1/dm/name ]] || return 0
+    dmsetup remove --retry "$(cat "/sys/class/block/$1/dm/name")" 2>/dev/null
+}
+release_host_md() {
+    local h d err
+    for h in /sys/class/block/"$(basename "$(realpath "$1")")"/holders/md*; do
+        [[ -e $h ]] || continue
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            udevadm settle
+            err=""
+            for d in "$h"/holders/dm-*; do
+                [[ -e $d ]] && { remove_dm_tree "${d##*/}" || err="${d##*/} holds ${h##*/}"; }
+            done
+            [[ -z $err ]] && mdadm --stop "/dev/${h##*/}" >/dev/null 2>&1 && continue 2
+            [[ -n $err ]] || err="could not stop ${h##*/}, which this host assembled from ${1##*/}"
+            sleep 1
+        done
+        undo; die "$err"
+    done
+}
+n=0
+for u in "${!raids[@]}"; do
+    # shellcheck disable=SC2206  # the members, one word each
+    members=(${raids[$u]})
+    for m in "${members[@]}"; do release_host_md "$m"; done
+    level=""
+    [[ $ro == yes ]] && level=$(mdadm --examine "${members[0]}" | awk -F' : ' '/Raid Level/ { print $2 }')
+    if [[ $level == raid10 ]]; then
+        info=$(mdadm --examine "${members[0]}")
+        ndev=$(awk -F' : ' '/Raid Devices/ { print $2 + 0 }' <<<"$info")
+        chunk=$(awk -F' : ' '/Chunk Size/ { print $2 + 0 }' <<<"$info")     # KiB
+        size=$(awk -F' : ' '/Array Size/ { print $2 + 0 }' <<<"$info")      # KiB
+        if [[ $(awk -F' : ' '/Layout/ { print $2 }' <<<"$info") != near=2 ]] || ((ndev % 2)); then
+            echo "vm-mount: skipping the RAID 10 of ${members[*]}: only two near copies on an even number of members can be read with --ro" >&2
+            continue
+        fi
+        unset slot; declare -A slot=()
+        for m in "${members[@]}"; do
+            r=$(mdadm --examine "$m" | awk -F' : ' '/Device Role/ { print $2 }')
+            [[ $r == "Active device "* ]] && slot[${r##* }]=$m
+        done
+        table="0 $((size * 2)) striped $((ndev / 2)) $((chunk * 2))"
+        for ((i = 0; i < ndev; i += 2)); do
+            m=${slot[$i]:-${slot[$((i + 1))]:-}}
+            [[ -n $m ]] || { table=""; break; }
+            # The member itself, from its data offset: a loop device of the
+            # data area would show this host's LVM a PV it might activate.
+            table+=" $m $(mdadm --examine "$m" | awk -F' : ' '/Data Offset/ { print $2 + 0 }')"
+        done
+        [[ -n $table ]] || { echo "vm-mount: skipping the RAID 10 of ${members[*]}: a pair has neither member" >&2; continue; }
+        c=vm-mount-$$-raid10-$((n++))
+        dmsetup create --readonly "$c" --table "$table"
+        echo "dm $c" >>"$state"
+        udevadm settle
+        parts+=("$(realpath "/dev/mapper/$c")")
+        raid_uuid[$(realpath "/dev/mapper/$c")]=$(mdadm --examine --export "${members[0]}" | sed -n 's/^MD_UUID=//p')
+    elif [[ -n $level && $level != raid1 ]]; then
+        cows=()
+        for m in "${members[@]}"; do
+            f=$(mktemp -p "${TMPDIR:-/tmp}" vm-mount-cow.XXXXXX)
+            truncate -s 1G "$f"
+            l=$(losetup --find --show "$f")
+            c=vm-mount-$$-cow-${m##*/}
+            dmsetup create "$c" --table "0 $(blockdev --getsz "$m") snapshot $m $l N 8"
+            echo "cow $c $l $f" >>"$state"
+            cows+=("/dev/mapper/$c")
+        done
+        udevadm settle
+        # This host's udev (and LVM) may have assembled them by itself, as above.
+        for c in "${cows[@]}"; do release_host_md "$c"; done
+        modprobe -q raid456 raid10 || true
+        md=/dev/md/vm-mount-$$-$((n++))
+        if ! mdadm --assemble --readonly --run "$md" "${cows[@]}" >/dev/null 2>&1; then
+            echo "vm-mount: skipping the RAID of ${members[*]}: this host's md can't assemble it" >&2
+            continue
+        fi
+        echo "md $md" >>"$state"
+        parts+=("$(realpath "$md")")
+        raid_uuid[$(realpath "$md")]=$(mdadm --examine --export "${members[0]}" | sed -n 's/^MD_UUID=//p')
+    elif [[ $ro == yes ]]; then
+        info=$(mdadm --examine "${members[0]}")
+        offset=$(awk -F' : ' '/Data Offset/ { print $2 + 0 }' <<<"$info")
+        size=$(awk -F' : ' '/Array Size/ { print $2 + 0 }' <<<"$info")
+        loop=$(losetup --read-only --find --show --offset $((offset * 512)) \
+            --sizelimit $((size * 1024)) "${members[0]}")
+        echo "loop $loop" >>"$state"
+        parts+=("$loop")
+        raid_uuid[$loop]=$(mdadm --examine --export "${members[0]}" | sed -n 's/^MD_UUID=//p')
+    else
+        modprobe -q raid1 raid456 raid10 || true
+        md=/dev/md/vm-mount-$$-$((n++))
+        # Writing to one member alone would leave the mirror's halves
+        # different, unknown to md, so there is no fallback here.  (A newer
+        # guest's superblock may be one this host's md can't read.)
+        if ! mdadm --assemble --run "$md" "${members[@]}" >/dev/null 2>&1; then
+            echo "vm-mount: skipping the RAID of ${members[*]}: this host's md can't assemble it (try --ro)" >&2
+            continue
+        fi
+        echo "md $md" >>"$state"
+        parts+=("$(realpath "$md")")
+        raid_uuid[$(realpath "$md")]=$(mdadm --examine --export "${members[0]}" | sed -n 's/^MD_UUID=//p')
+    fi
+    udevadm settle
+done
+
+# Ubuntu Core (above): the pc gadget's four GPT names, each once, on this
+# image's partitions (blkid -p: the partition table's entry itself).
+snapcore=""
+declare -A snapcore_part=()
+for p in "${parts[@]}"; do
+    n=$(blkid -p -s PART_ENTRY_NAME -o value "$p" 2>/dev/null || true)
+    case $n in
+        ubuntu-seed|ubuntu-boot|ubuntu-save|ubuntu-data)
+            [[ -z ${snapcore_part[$n]:-} ]] || { undo; die "Ubuntu Core: two partitions named $n (${snapcore_part[$n]}, $p): one Ubuntu Core disk at a time"; }
+            snapcore_part[$n]=$p ;;
+    esac
+done
+[[ ${#snapcore_part[@]} -eq 4 ]] && snapcore=yes
+# SteamOS 3 (above): its eight GPT names, all there.
+steamos=""
+declare -A steamos_part=() steamos_twice=()
+for p in "${parts[@]}"; do
+    n=$(blkid -p -s PART_ENTRY_NAME -o value "$p" 2>/dev/null || true)
+    case $n in
+        esp|efi-A|efi-B|rootfs-A|rootfs-B|var-A|var-B|home)
+            [[ -z ${steamos_part[$n]:-} ]] || steamos_twice[$n]=yes
+            steamos_part[$n]=$p ;;
+    esac
+done
+if [[ ${#steamos_part[@]} -eq 8 ]]; then
+    [[ ${#steamos_twice[@]} -eq 0 ]] || { undo; die "SteamOS: more than one partition named ${!steamos_twice[*]}: one SteamOS disk at a time"; }
+    steamos=yes
+fi
+# Tiny Hat (above): the XFS labelled TINYHAT that is partition 2 of an MBR
+# disk whose id is 0x7417a700, once; THDATA is partition 3 of that disk and
+# the ESP partition 1.  By device, never by label or UUID: every Tiny Hat
+# disk has the same label and XFS UUID.
+tinyhat="" tinyhat_esp="" tinyhat_boot="" tinyhat_data=""
+for p in "${parts[@]}"; do
+    [[ $(blkid -p -s TYPE -o value "$p" 2>/dev/null || true) == xfs &&
+       $(blkid -p -s LABEL -o value "$p" 2>/dev/null || true) == TINYHAT &&
+       $(blkid -p -s PART_ENTRY_NUMBER -o value "$p" 2>/dev/null || true) == 2 ]] || continue
+    th_disk=${p%p2}
+    [[ $th_disk != "$p" && $(blkid -p -s PTTYPE -o value "$th_disk" 2>/dev/null || true) == dos &&
+       $(blkid -p -s PTUUID -o value "$th_disk" 2>/dev/null || true) == 7417a700 ]] || continue
+    [[ -z $tinyhat ]] || { undo; die "Tiny Hat: two TINYHAT disks ($tinyhat_boot, $p): one Tiny Hat disk at a time"; }
+    tinyhat=yes tinyhat_esp=${th_disk}p1 tinyhat_boot=$p tinyhat_data=""
+    if [[ -b ${th_disk}p3 && $(blkid -p -s LABEL -o value "${th_disk}p3" 2>/dev/null || true) == THDATA ]]; then
+        tinyhat_data=${th_disk}p3
+    fi
+done
+# snapcore_key: the recovery key in $key as the 16 bytes its LUKS2 keyslot
+# holds, on stdout (a pipe to cryptsetup): converted from the dashed digits
+# by recovery-key-bytes.py's convert(), or a file of 16 bytes as it is.
+# Never echoed: the errors name the file only.
+snapcore_key() {
+    python3 -I - "$(dirname "$(realpath "$0")")/ubuntu-core/recovery-key-bytes.py" "$key" <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("recovery_key_bytes", sys.argv[1])
+m = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(m)
+data = open(sys.argv[2], "rb").read()
+if len(data) == 16:
+    key = data
+else:
+    try:
+        key = m.convert(data.decode("ascii"))
+    except (UnicodeDecodeError, ValueError) as e:
+        sys.exit(f"vm-mount: {sys.argv[2]} is not an Ubuntu Core recovery key ({e})")
+sys.stdout.buffer.write(key)
+PY
+}
+
+# LUKS partitions, opened with --key; the opened devices count as partitions.
+# open_luks FROM: those from parts[FROM] on.  Called again after LVM below,
+# for LUKS on a logical volume (ABRoot's encrypted /var, on vos-var/var).
+# On Ubuntu Core, with the recovery key's 16 bytes (snapcore_key).
+open_luks() {
+    local p name
+    for p in "${parts[@]:$1}"; do
+        [[ $(blkid -s TYPE -o value "$p" || true) == crypto_LUKS ]] || continue
+        [[ -n $key ]] || { echo "vm-mount: $p is LUKS-encrypted; skipped (no --key)" >&2; continue; }
+        name=vm-mount-$$-${p##*/}
+        if [[ -n $snapcore ]]; then
+            snapcore_key | cryptsetup open $([[ $ro == yes ]] && echo --readonly) --key-file - "$p" "$name" ||
+                { undo; die "could not unlock $p with the recovery key in $key"; }
+        else
+        # The passphrase without the file's final newline, as typed at boot.
+        tr -d '\n' <"$key" | cryptsetup open $([[ $ro == yes ]] && echo --readonly) --key-file - "$p" "$name" ||
+            { undo; die "could not unlock $p with $key"; }
+        fi
+        echo "luks $name" >>"$state"
+        udevadm settle || true
+        parts+=("/dev/mapper/$name")
+    done
+}
+open_luks 0
+
+# LVM physical volumes: each volume group's logical volumes set up as
+# device-mapper devices under names of this mount's own (TAG-VG-LV, TAG from
+# the first image's nbd device), from the group's metadata, and counted as
+# partitions.  LVM itself activates nothing: its names are the host's, and
+# two guests' groups often share one (ubuntu-vg), as do two mounts of one
+# guest.  The guest's own names for them (/dev/mapper/VG-LV, /dev/VG/LV,
+# /dev/disk/by-id/dm-name-... and dm-uuid-LVM-...) are resolved in fstab to
+# those devices.  A group with an LV of another type than linear or striped
+# (thin, cache, raid), or a classic snapshot, is activated by LVM as it was
+# before, under its own names, and refused if a group of that name is active
+# here already.
+declare -A lvdev=()
+pvs=()
+before_lvm=${#parts[@]}
+for p in "${parts[@]}"; do
+    [[ $(blkid -s TYPE -o value "$p" || true) == LVM2_member ]] && pvs+=("$(realpath "$p")")
+done
+if [[ ${#pvs[@]} -gt 0 ]]; then
+    pvlist=$(IFS=,; echo "${pvs[*]}")
+    lvm_opts=(--devicesfile "" --devices "$pvlist")
+    # (The process substitutions' descriptors, which LVM would warn of.)
+    export LVM_SUPPRESS_FD_WARNINGS=1
+    tag=vmm-${devs[0]##*/}
+    # The PVs' kernel names (nbd0p3), as dm_leaves prints them.
+    ours=$(for p in "${pvs[@]}"; do echo "${p##*/}"; done)
+    # dm_leaves NAME: the block devices below device-mapper device NAME,
+    # through any devices stacked between (a thin LV's pool and its data and
+    # metadata LVs), one kernel name a line; one of the PVs (a LUKS volume's
+    # dm-N) is as far as it goes.
+    dm_leaves() {
+        local d
+        d=$(realpath "/dev/mapper/$1" 2>/dev/null) || return 0
+        leaves_of "${d##*/}"
+    }
+    leaves_of() {
+        local s below=no
+        grep -qxF "$1" <<<"$ours" && { echo "$1"; return 0; }
+        for s in "/sys/class/block/$1/slaves/"*; do
+            [[ -e $s ]] || continue
+            below=yes
+            leaves_of "${s##*/}"
+        done
+        [[ $below == yes ]] || echo "$1"
+    }
+    declare -A pestart=()
+    while IFS='|' read -r pv start; do
+        pv=${pv// /}; [[ -n $pv ]] && pestart[$(realpath "$pv")]=${start// /}
+    done < <(pvs "${lvm_opts[@]}" --noheadings --separator '|' --units s --nosuffix -o pv_name,pe_start 2>/dev/null)
+    for vg in $(vgs "${lvm_opts[@]}" --noheadings -o vg_name 2>/dev/null | sort -u); do
+        # device-mapper names a VG's volumes VG-LV, with VG's dashes doubled.
+        # Active already on this image's PVs when this host's LVM activated it
+        # by itself as they appeared (event activation): undone here.  On
+        # others, it's another group of the same name (another guest's, or a
+        # mount of this one): no matter, but for a group LVM activates below.
+        active=$(dmsetup ls 2>/dev/null | awk '{ print $1 }' | grep "^${vg//-/--}-[^-]" || true)
+        mine=no others=no
+        for lv in $active; do
+            # Down any stack of device-mapper devices (a thin LV's pool) to the disks.
+            # (All read: grep -q's early exit would break dm_leaves' pipe, under pipefail.)
+            if [[ -n $(dm_leaves "$lv" | grep -vxF "$ours") ]]; then others=yes; else mine=yes; fi
+        done
+        [[ $mine == yes ]] && { vgchange "${lvm_opts[@]}" -a n "$vg" >/dev/null || { undo; die "could not deactivate $vg"; }; }
+        types=$(lvs "${lvm_opts[@]}" --noheadings --segments -o segtype "$vg" 2>/dev/null | tr -d ' ' | sort -u)
+        # A classic snapshot and its origin have linear segments too, but are
+        # no plain mapping of their extents (lv_attr o, O, s or S).
+        snaps=$(lvs "${lvm_opts[@]}" --noheadings -o lv_attr "$vg" 2>/dev/null | tr -d ' ' | grep '^[oOsS]' || true)
+        if [[ -z $(grep -vxE 'linear|striped' <<<"$types" || true) && -z $snaps ]]; then
+            esz=$(vgs "${lvm_opts[@]}" --noheadings --units s --nosuffix -o vg_extent_size "$vg" | tr -d ' ')
+            echo "lvm $vg $pvlist" >>"$state"
+            while IFS='|' read -r lv lvuuid vguuid; do
+                lv=${lv// /} lvuuid=${lvuuid// /} vguuid=${vguuid// /}
+                [[ -n $lv ]] || continue
+                table=""
+                while IFS='|' read -r start size type stripes ssize ranges; do
+                    start=${start// /} size=${size// /} type=${type// /} stripes=${stripes// /} ssize=${ssize// /}
+                    targets=()
+                    for r in $ranges; do
+                        d=$(realpath "${r%:*}") pe=${r##*:}; pe=${pe%%-*}
+                        [[ -n ${pestart[$d]:-} ]] || { undo; die "$vg/$lv: no PV $d among $pvlist"; }
+                        targets+=("$d $((pestart[$d] + pe * esz))")
+                    done
+                    case $type in
+                        linear) table+="$start $size linear ${targets[0]}"$'\n' ;;
+                        striped) table+="$start $size striped $stripes $ssize ${targets[*]}"$'\n' ;;
+                    esac
+                done < <(lvs "${lvm_opts[@]}" --noheadings --segments --separator '|' --units s --nosuffix \
+                             -o seg_start,seg_size,segtype,stripes,stripe_size,seg_pe_ranges "$vg/$lv")
+                name=$tag-${vg//-/--}-${lv//-/--}
+                ro_opt=(); [[ $ro == yes ]] && ro_opt=(--readonly)
+                printf '%s' "$table" | dmsetup create "${ro_opt[@]}" "$name" || { undo; die "could not set up $vg/$lv as $name"; }
+                echo "dm $name" >>"$state"
+                echo "lv $vg $lv $name" >>"$state"
+                lvd=$(realpath "/dev/mapper/$name")
+                parts+=("$lvd")
+                for n in "/dev/mapper/${vg//-/--}-${lv//-/--}" "/dev/$vg/$lv" "/dev/disk/by-id/dm-name-${vg//-/--}-${lv//-/--}" \
+                         "/dev/disk/by-id/dm-uuid-LVM-${vguuid//-/}${lvuuid//-/}"; do
+                    lvdev[$n]=$lvd
+                done
+            done < <(lvs "${lvm_opts[@]}" --noheadings --separator '|' -o lv_name,lv_uuid,vg_uuid "$vg")
+            udevadm settle
+            # The host's event activation of this group, if it came only now:
+            # its own mappings of these PVs, by the group's UUIDs (vm-umount
+            # does this again, for one later still).
+            dmsetup ls 2>/dev/null | awk '{ print $1 }' | grep -q "^${vg//-/--}-[^-]" &&
+                { vgchange "${lvm_opts[@]}" -a n "$vg" >/dev/null 2>&1 || true; }
+            continue
+        fi
+        # LVM's own activation, under the guest's names.  (ABRoot's vos-root,
+        # whose roots are thin: every Vanilla OS disk has one.)  Its name is
+        # the host's, one at a time: while another vm-mount holds a group of
+        # that name (its state file's "vg NAME" line: two BackShot2 cases of
+        # one Vanilla OS source at once), this one waits for that mount's
+        # vm-umount, up to VM_MOUNT_VG_WAIT seconds (default 3600), saying so
+        # once on stderr; a group of that name active otherwise (the host's,
+        # or a disk's set up by hand) is refused at once, as is one still
+        # held when the wait runs out.  The check and the activation are one
+        # step under /run/lock/vm-mount-vg-NAME.lock (not held while
+        # waiting), or two waiters would both find the name free.
+        vg_lock=/run/lock/vm-mount-vg-$vg.lock
+        vg_wait=${VM_MOUNT_VG_WAIT:-3600} waited=0 said=no
+        [[ $vg_wait =~ ^[0-9]+$ ]] || { undo; die "VM_MOUNT_VG_WAIT must be a number of seconds, not $vg_wait"; }
+        exec 8>"$vg_lock"
+        # (-w: a stray holder of the lock, never a hang.)
+        flock -w "$((vg_wait + 60))" 8 || { undo; die "could not take $vg_lock in $((vg_wait + 60)) s"; }
+        while :; do
+            # The group's devices active now not on this image's PVs (ours
+            # were deactivated above).
+            others=no
+            for lv in $(dmsetup ls 2>/dev/null | awk '{ print $1 }' | grep "^${vg//-/--}-[^-]" || true); do
+                [[ -n $(dm_leaves "$lv" | grep -vxF "$ours") ]] && others=yes
+            done
+            [[ $others == yes ]] || break
+            holders=""
+            for s in "$STATE_DIR"/*; do
+                [[ -f $s && $s != "$state" ]] || continue
+                awk -v v="$vg" '$1 == "vg" && $2 == v { f = 1 } END { exit !f }' "$s" && holders+="${holders:+, }$(systemd-escape --unescape --path "${s##*/}")"
+            done
+            [[ -n $holders ]] || { exec 8>&-; undo; die "a volume group named $vg is already active on this host (another guest's or disk's of that name, not a vm-mount's): deactivate it first"; }
+            ((waited < vg_wait)) || { exec 8>&-; undo; die "a volume group named $vg is already active on this host (vm-mount at $holders, still after ${waited} s): vm-umount it first"; }
+            [[ $said == yes ]] || echo "vm-mount: waiting for vm-umount of $holders, whose volume group is named $vg too (up to ${vg_wait} s)" >&2
+            said=yes
+            flock -u 8; sleep 5; waited=$((waited + 5))
+            flock -w "$((vg_wait + 60))" 8 || { undo; die "could not take $vg_lock in $((vg_wait + 60)) s"; }
+        done
+        # A VG's name in read_only_volume_list covers all of its LVs ("*"
+        # there would match only a VG named "*").
+        ro_cfg=()
+        [[ $ro == yes ]] && ro_cfg=(--config "activation { read_only_volume_list = [ \"$vg\" ] }")
+        act_pvs=$pvlist
+        if [[ $ro == yes ]] && grep -qx thin-pool <<<"$types"; then
+            # A thin pool is never a read-only table ("thin-pool: target type
+            # may not be included in a read-only table"), and its data and
+            # metadata need writable devices.  So with --ro LVM activates the
+            # group from throwaway snapshots of its PVs (device-mapper's
+            # snapshot target, which reads its origin only, the read-only
+            # nbd device), their copy-on-write space a sparse file vm-umount
+            # deletes: what the pool writes at activation never reaches the
+            # image, and the filesystems are mounted read-only as ever.
+            ro_cfg=() cows=()
+            for pv in $(pvs "${lvm_opts[@]}" --noheadings --separator '|' -o pv_name,vg_name 2>/dev/null |
+                        awk -F'|' -v vg="$vg" '{ gsub(/ /, ""); } $2 == vg { print $1 }'); do
+                pv=$(realpath "$pv")
+                f=$(mktemp -p "${TMPDIR:-/tmp}" vm-mount-cow.XXXXXX)
+                truncate -s 1G "$f"
+                l=$(losetup --find --show "$f")
+                c=vm-mount-$$-cow-${pv##*/}
+                dmsetup create "$c" --table "0 $(blockdev --getsz "$pv") snapshot $pv $l N 8" ||
+                    { losetup -d "$l"; rm -f "$f"; undo; die "could not make a throwaway snapshot of $pv"; }
+                echo "cow $c $l $f" >>"$state"
+                cows+=("$(realpath "/dev/mapper/$c")")
+            done
+            act_pvs=$(IFS=,; echo "${cows[*]}")
+            udevadm settle
+        fi
+        # Recorded first: vm-umount deactivates what a failed activation left.
+        echo "vg $vg $act_pvs" >>"$state"
+        # (8>&-: a dmeventd that vgchange starts, to watch a thin pool, keeps no copy of the lock.)
+        vgchange --devicesfile "" --devices "$act_pvs" "${ro_cfg[@]}" -a y "$vg" >/dev/null 8>&- || { undo; die "could not activate volume group $vg"; }
+        exec 8>&-   # the group active, its name taken: the next mount of it waits above
+        udevadm settle
+        while read -r lv; do
+            [[ -n $lv && -b $lv ]] && parts+=("$(realpath "$lv")")
+        done < <(lvs --devicesfile "" --devices "$act_pvs" --noheadings -o lv_dm_path "$vg" 2>/dev/null | tr -d ' ')
+    done
+fi
+open_luks "$before_lvm"
+
+# Resolve fstab's device names against this image's partitions only, never
+# the host's disks (a cloned image may share UUIDs with something else).
+resolve() {
+    local spec=$1 p k
+    # A logical volume by one of the guest's own names for it (above).
+    [[ -n ${lvdev[$spec]:-} ]] && { echo "${lvdev[$spec]}"; return; }
+    # fstab(5)'s octal escapes (a space is \040: debian13-hostile's
+    # PARTLABEL=data,\040"x"), and udev's \xNN in a /dev/disk/by-* name.
+    if [[ $spec == *\\* ]]; then
+        spec=$(python3 -I -c 'import re, sys
+s = sys.argv[1]
+s = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), s) if not s.startswith("/dev/disk/by-") else s
+print(re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), s) if s.startswith("/dev/disk/by-") else s)' "$spec")
+    fi
+    # A virtio kernel name, /dev/vdXN (Slackware's setup writes fstab by
+    # device names): partition N of the guest's disk X, vda being IMAGE and
+    # vdb on the --disk images in order, as vm-run attaches them.
+    if [[ $spec =~ ^/dev/vd([a-z])([1-9][0-9]*)$ ]]; then
+        k=$(($(printf '%d' "'${BASH_REMATCH[1]}") - 97))
+        p=${devs[k]:-}${devs[k]:+p${BASH_REMATCH[2]}}
+        [[ -n $p && -b $p ]] && { echo "$p"; return; }
+        return 1
+    fi
+    for p in "${parts[@]}"; do
+        # Both spellings: UUID=... and /dev/disk/by-uuid/... (Ubuntu's installer).
+        case $spec in
+            UUID=*|/dev/disk/by-uuid/*)
+                [[ $(blkid -s UUID -o value "$p") == "${spec##*[=/]}" ]] && { echo "$p"; return; } ;;
+            PARTUUID=*|/dev/disk/by-partuuid/*)
+                [[ $(blkid -s PARTUUID -o value "$p") == "${spec##*[=/]}" ]] && { echo "$p"; return; } ;;
+            /dev/disk/by-id/md-uuid-*)
+                [[ ${raid_uuid[$p]:-} == "${spec#*md-uuid-}" ]] && { echo "$p"; return; } ;;
+            LABEL=*|/dev/disk/by-label/*)
+                [[ $(blkid -s LABEL -o value "$p") == "${spec##*[=/]}" ]] && { echo "$p"; return; } ;;
+            # A GPT partition's name, which may hold a "/" or an "=".
+            PARTLABEL=*|/dev/disk/by-partlabel/*)
+                k=${spec#PARTLABEL=}; k=${k#/dev/disk/by-partlabel/}
+                [[ $(blkid -p -s PART_ENTRY_NAME -o value "$p" 2>/dev/null) == "$k" ]] && { echo "$p"; return; } ;;
+            # A logical volume of a group LVM activated above, under the
+            # guest's own names: as /dev/mapper/VG-LV or /dev/VG/LV.
+            /dev/mapper/*|/dev/*/*)
+                [[ -b $spec && $(realpath "$spec") == "$(realpath "$p")" ]] && { echo "$p"; return; } ;;
+        esac
+    done
+    return 1
+}
+
+# mount_fs DEVICE TARGET [OPTIONS]; read-only mounts must not replay a
+# journal or log, since that would mean writing.
+mount_fs() {
+    local opts=$3 fstype
+    fstype=$(blkid -s TYPE -o value "$1" || true)
+    if [[ $ro == yes ]]; then
+        case $fstype in
+            ext3|ext4) opts=ro,noload${opts:+,$opts} ;;   # ext2 has no journal, and rejects noload
+            btrfs) opts=ro,rescue=nologreplay${opts:+,$opts} ;;
+            xfs|f2fs|nilfs2) opts=ro,norecovery${opts:+,$opts} ;;
+            bcachefs) opts=ro,nochanges${opts:+,$opts} ;;
+            *) opts=ro${opts:+,$opts} ;;
+        esac
+    fi
+    # XFS refuses a second filesystem of a UUID already mounted on this host
+    # ("Filesystem has duplicate UUID"): another slot's copy of the same
+    # guest, a source and its restore.  nouuid lets both mount.
+    [[ $fstype == xfs ]] && opts=${opts:+$opts,}nouuid
+    # btrfs: this host's kernel keeps a device it once scanned, by path, after
+    # the nbd device is gone (a multi-device filesystem attached again on
+    # other nbd devices then fails to mount: "failed to open device for path
+    # /dev/nbd10p3").  So forget every unmounted one, and name this image's
+    # members of the filesystem (device=), which registers them at the mount
+    # itself, whatever another mount forgets meanwhile.
+    if [[ $fstype == btrfs ]]; then
+        local u q devs=""
+        u=$(blkid -s UUID -o value "$1")
+        command -v btrfs >/dev/null && btrfs device scan --forget >/dev/null 2>&1
+        for q in "${parts[@]}"; do
+            [[ $(blkid -s UUID -o value "$q" 2>/dev/null) == "$u" && $(blkid -s TYPE -o value "$q") == btrfs ]] && devs+=,device=$q
+        done
+        opts=${opts:+$opts}${devs:+${opts:+,}${devs#,}}
+    fi
+    mount ${opts:+-o "$opts"} "$1" "$2"
+}
+# try_mount DEVICE TARGET [OPTIONS]: mount_fs, quietly; a failure's message
+# is kept in mount_err (the last one is in the error if no partition turns
+# out to hold /etc/fstab).
+mount_err=""
+try_mount() {
+    local e
+    { e=$(mount_fs "$@" 2>&1 1>&3 3>&-); } 3>&1 && return 0
+    mount_err="$1: ${e//$'\n'/; }"
+    return 1
+}
+# guest_file ROOT PATH: PATH inside the guest mounted at ROOT, its symlinks
+# followed as the guest would follow them (an absolute link means ROOT/...,
+# never the host's file), as a host path; fails if there is no such file.
+# NixOS's /etc/fstab, for one, is a link into /nix/store.
+guest_file() {
+    python3 - "$1" "$2" <<'PY'
+import os, sys
+root, path = sys.argv[1], sys.argv[2]
+parts, done, hops = path.strip("/").split("/"), [], 0
+while parts:
+    name = parts.pop(0)
+    if name in ("", "."):
+        continue
+    if name == "..":
+        done = done[:-1]
+        continue
+    host = os.path.join(root, *done, name)
+    if os.path.islink(host):
+        hops += 1
+        if hops > 40:
+            sys.exit(1)
+        target = os.readlink(host)
+        if target.startswith("/"):
+            done = []
+        parts = target.strip("/").split("/") + parts
+        continue
+    done.append(name)
+host = os.path.join(root, *done)
+if not os.path.isfile(host):
+    sys.exit(1)
+print(host)
+PY
+}
+# store_link_copy MP TARGET: for a link to TARGET (/gnu/store/NAME) that the
+# btrfs top level mounted at MP can't follow, the file from the top-level
+# subvolume that holds it as store/NAME (the one mounted at /gnu), copied to
+# a temporary file whose name it prints; fails if none holds it.
+fstab_copy=""
+store_link_copy() {
+    local d f c rest=${2#/}
+    rest=${rest#*/}
+    [[ $2 == /* && -n $rest && $rest != "${2#/}" ]] || return 1
+    for d in "$1"/*/; do
+        f=$d$rest
+        [[ -f $f && ! -L $f ]] || continue
+        c=$(mktemp "${TMPDIR:-/tmp}/vm-mount-fstab.XXXXXX")
+        cp "$f" "$c" && { echo "$c"; return 0; }
+    done
+    return 1
+}
+# The btrfs subvolume options (subvol=, subvolid=) from fstab options on stdin.
+subvol_opts() { tr ',' '\n' | grep -E '^subvol(id)?=' | paste -sd, - || true; }
+# fstab_line FSTAB TARGET: TARGET's line in FSTAB, as SPEC TYPE OPTIONS.
+fstab_line() { awk -v t="$2" '!/^[[:space:]]*(#|$)/ && $2 == t { print $1, $3, $4; exit }' "$1"; }
+
+# ostree (docs/design/bazzite.md): no /etc/fstab at the top of anything,
+# but one in each deployment, ostree/deploy/STATEROOT/deploy/CSUM.N/etc/, in
+# the physical root (a btrfs subvolume one level down, Fedora's "root", or a
+# filesystem's top).  It is mounted at MP as load's mount stage mounts it:
+# fstab's / (the physical root), then the rest of the default deployment's
+# fstab beneath it (/boot, /boot/efi, /home, /var).  The default deployment
+# is ostree_paths.py's: the BLS entry on /boot with the highest version,
+# followed to its deployment, so /boot is mounted first, by any deployment's
+# fstab, to find it.  Its etc/fstab is then the one the rest is mounted by.
+# Called with PARTITION mounted at MP at its top level; on success sets
+# ostree_dep and fstab_file, and leaves the physical root mounted at MP.
+ostree_dep=""
+mount_ostree() {
+    local p=$1 type=$2 cands cand phys="" sub sub2 line spec bdev booted=no
+    cands=$(compgen -G "$mp/ostree/deploy/*/deploy/*/etc/fstab" || true)
+    if [[ -z $cands && $type == btrfs ]]; then
+        cands=$(compgen -G "$mp/*/ostree/deploy/*/deploy/*/etc/fstab" || true)
+    fi
+    [[ -n $cands ]] || return 1
+    cand=$(head -n 1 <<<"$cands")
+    if [[ $cand != "$mp"/ostree/* ]]; then phys=${cand#"$mp"/}; phys=${phys%%/*}; fi
+    sub=$(fstab_line "$cand" / | awk '{ print $3 }' | subvol_opts)
+    if [[ -n $phys ]]; then
+        [[ -n $sub ]] || sub=subvol=$phys
+        umount "$mp"
+        mount_fs "$p" "$mp" "$sub" || { undo; die "ostree: could not mount $p's $sub"; }
+        cand=$mp/${cand#"$mp/$phys/"}       # now at MP's top
+        [[ -f $cand ]] || { undo; die "ostree: $p's $sub isn't the subvolume $phys"; }
+    fi
+    line=$(fstab_line "$cand" /boot)
+    if [[ -n $line ]]; then
+        read -r spec _ _ <<<"$line"
+        bdev=$(resolve "$spec") || { undo; die "ostree: /boot's $spec is not on this image"; }
+        mount_fs "$bdev" "$mp/boot" "" || { undo; die "ostree: could not mount /boot ($bdev)"; }
+        booted=yes
+    fi
+    ostree_dep=$(python3 "$(dirname "$(realpath "$0")")/ostree_paths.py" default "$mp" || true)
+    [[ $booted == no ]] || umount "$mp/boot"
+    [[ -n $ostree_dep ]] || { undo; die "ostree: no default deployment among the $(wc -l <<<"$cands") on $p"; }
+    fstab_file=$mp/$ostree_dep/etc/fstab
+    [[ -f $fstab_file ]] || { undo; die "ostree: the default deployment $ostree_dep has no etc/fstab"; }
+    # The default deployment's / may name another subvolume than the first's.
+    sub2=$(fstab_line "$fstab_file" / | awk '{ print $3 }' | subvol_opts)
+    if [[ $sub2 != "$sub" ]]; then
+        [[ -n $sub2 || -z $phys ]] || sub2=subvol=$phys
+        umount "$mp"
+        mount_fs "$p" "$mp" "$sub2" || { undo; die "ostree: could not mount $p's $sub2"; }
+        [[ -f $fstab_file ]] || { undo; die "ostree: $p's ${sub2:-top level} holds no $ostree_dep"; }
+    fi
+}
+
+# ABRoot (Vanilla OS; docs/design/vanillaos.md): two root filesystems on
+# thin LVs (labels vos-a and vos-b: abroot.json's partLabelA and
+# partLabelB), an LV `init` (label vos-init: thinInitVolume) with both
+# roots' kernels and GRUB configs, /boot (vos-boot: partLabelBoot), whose
+# master grub.cfg's `set default=` entry leads to the root that boots
+# (`configfile "/vos-b/abroot.cfg"`), and /var (vos-var: partLabelVar; on
+# LUKS with the installer's encryption, which --key opens).  No fstab holds
+# the tree: a root's lower /etc/fstab lists both roots at /, and its live
+# one, in its /etc overlay's upper on /var, only itself, /boot and
+# /boot/efi.  So MOUNTPOINT gets the tree bko-holt's dump and load use, at
+# ABRoot's own mount points: / the present root (the one the master
+# grub.cfg's default leads to), /var, the live fstab's /boot and /boot/efi
+# (the lower fstab's without one), /boot/init the init LV and /part-future
+# the other root.  / is read raw: its /etc is the lower, and both roots'
+# /etc uppers are in /var/lib/abroot/etc/; vm-chroot puts the overlay
+# together.  abroot.json is the root's /usr/share/abroot/abroot.json, then
+# its /etc/abroot/abroot.json (the upper's if there is one), merged as
+# ABRoot's viper does (keys whatever their case, the later value winning).
+# Recognised by an LV named init and a root holding
+# /usr/share/abroot/abroot.json (the init LV first, so no other guest's
+# filesystems are mounted to look); then the whole tree is mounted or
+# vm-mount fails.  Sets abroot_present and abroot_future (labels) and
+# abroot_root (the present root's device).
+abroot_present="" abroot_future="" abroot_root=""
+# abroot_py config FILE...: abroot.json's labels from FILEs merged, as
+# KEY=VALUE lines (keys in lower case, ABRoot's defaults for those missing).
+# abroot_py present GRUBCFG: the label the master grub.cfg's default entry
+# leads to, as bko-holt's abroot::parse_master reads it.
+abroot_py() {
+    python3 -I - "$@" <<'PY'
+import json, re, sys
+cmd, args = sys.argv[1], sys.argv[2:]
+if cmd == "config":
+    keys = {}
+    for f in args:
+        try:
+            with open(f) as fh:
+                pairs = json.load(fh, object_pairs_hook=lambda kv: kv)
+        except (OSError, ValueError):
+            continue
+        for k, v in pairs if isinstance(pairs, list) else ():
+            keys[k.lower()] = v
+    for k, d in (("partlabela", "vos-a"), ("partlabelb", "vos-b"), ("partlabelvar", "vos-var"),
+                 ("partlabelboot", "vos-boot"), ("thininitvolume", "vos-init")):
+        v = keys.get(k)
+        v = v if isinstance(v, str) and v else d
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", v):
+            sys.exit(f"abroot.json's {k} is {v!r}")
+        print(f"{k}={v}")
+elif cmd == "present":
+    default, entries, inside = None, [], False
+    with open(args[0], errors="replace") as fh:
+        for line in fh:
+            l = line.strip()
+            if l.startswith("#"):
+                continue
+            if l.startswith("menuentry "):
+                m = re.match(r"""menuentry\s+(?:"([^"]*)"|'([^']*)'|(\S+))""", l)
+                title = next((g for g in m.groups() if g is not None), "") if m else ""
+                entries.append({"title": title, "cfg": None})
+                inside = True
+            elif l.startswith("}"):
+                inside = False
+            elif not inside:
+                if default is None and l.startswith("set default="):
+                    default = l[len("set default="):].strip().strip("\"'")
+            elif l.startswith("configfile "):
+                entries[-1]["cfg"] = l.split(None, 1)[1].strip().strip("\"'")
+    e = None
+    if default is not None and default.isdigit():
+        e = entries[int(default)] if int(default) < len(entries) else None
+    elif default is not None:
+        e = next((x for x in entries if x["title"] == default), None)
+    if e is None or not e["cfg"]:
+        sys.exit(f"{args[0]}: no default entry ({default!r}) with a configfile among its {len(entries)}")
+    # "/vos-b/abroot.cfg", or with a (device) in front
+    print(re.sub(r"^\([^)]*\)", "", e["cfg"]).strip("/").split("/")[0])
+PY
+}
+# part_label LABEL: the first of the image's partitions and volumes whose
+# filesystem is labelled LABEL (ABRoot's own search: the first match).
+part_label() {
+    local p t
+    for p in "${parts[@]}"; do
+        t=$(blkid -s TYPE -o value "$p" 2>/dev/null || true)
+        [[ $t == crypto_LUKS || $t == LVM2_member || $t == linux_raid_member ]] && continue
+        [[ $(blkid -s LABEL -o value "$p" 2>/dev/null || true) == "$1" ]] && { echo "$p"; return 0; }
+    done
+    return 1
+}
+mount_abroot() {
+    local p n init=no tmp cfgroot="" conf l0 up A B V BOOT I dI dA dB dV dB0 dP dF present
+    local spec target type options q
+    for p in "${parts[@]}"; do
+        n=$(cat "/sys/class/block/${p##*/}/dm/name" 2>/dev/null) || continue
+        # VG-init, the VG's dashes doubled (vmm-nbdN-VG-init by hand)
+        [[ $n == *-init && $n != *--init ]] && { init=yes; break; }
+    done
+    [[ $init == yes ]] || return 1
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/vm-mount-abroot.XXXXXX")
+    for p in "${parts[@]}"; do
+        case $(blkid -s TYPE -o value "$p" 2>/dev/null || true) in btrfs|ext4|xfs) ;; *) continue ;; esac
+        ro=yes try_mount "$p" "$tmp" "" || continue
+        [[ -f $tmp/usr/share/abroot/abroot.json ]] && { cfgroot=$p; break; }
+        umount "$tmp"
+    done
+    [[ -n $cfgroot ]] || { rmdir "$tmp"; return 1; }
+    abroot_fail() { umount "$tmp" 2>/dev/null; rmdir "$tmp" 2>/dev/null; undo; die "ABRoot: $*"; }
+    conf=$(abroot_py config "$tmp/usr/share/abroot/abroot.json" "$tmp/etc/abroot/abroot.json") || abroot_fail "$conf"
+    V=$(sed -n 's/^partlabelvar=//p' <<<"$conf")
+    # This root's /etc upper on /var: its abroot.json, if it has one, is
+    # the /etc one ABRoot reads (a whiteout there: none).
+    l0=$(blkid -s LABEL -o value "$cfgroot" || true)
+    if [[ -n $l0 ]] && dV=$(part_label "$V"); then
+        up=$(mktemp -d "${TMPDIR:-/tmp}/vm-mount-abroot-var.XXXXXX")
+        if ro=yes try_mount "$dV" "$up" ""; then
+            q=$up/lib/abroot/etc/$l0/abroot/abroot.json
+            if [[ -f $q ]]; then
+                conf=$(abroot_py config "$tmp/usr/share/abroot/abroot.json" "$q") || { umount "$up"; rmdir "$up"; abroot_fail "$conf"; }
+            elif [[ -c $q ]]; then
+                conf=$(abroot_py config "$tmp/usr/share/abroot/abroot.json") || { umount "$up"; rmdir "$up"; abroot_fail "$conf"; }
+            fi
+            umount "$up"
+        fi
+        rmdir "$up"
+    fi
+    umount "$tmp"
+    A=$(sed -n 's/^partlabela=//p' <<<"$conf") B=$(sed -n 's/^partlabelb=//p' <<<"$conf")
+    V=$(sed -n 's/^partlabelvar=//p' <<<"$conf") BOOT=$(sed -n 's/^partlabelboot=//p' <<<"$conf")
+    I=$(sed -n 's/^thininitvolume=//p' <<<"$conf")
+    dA=$(part_label "$A") || abroot_fail "no filesystem labelled $A (partLabelA) on this image"
+    dB=$(part_label "$B") || abroot_fail "no filesystem labelled $B (partLabelB) on this image"
+    dI=$(part_label "$I") || abroot_fail "no filesystem labelled $I (thinInitVolume) on this image"
+    if ! dV=$(part_label "$V"); then
+        for p in "${parts[@]}"; do
+            [[ -z $key && $(blkid -s TYPE -o value "$p" 2>/dev/null || true) == crypto_LUKS ]] &&
+                abroot_fail "no filesystem labelled $V (partLabelVar): is it in the LUKS volume $p? (give --key)"
+        done
+        abroot_fail "no filesystem labelled $V (partLabelVar) on this image"
+    fi
+    dB0=$(part_label "$BOOT") || abroot_fail "no filesystem labelled $BOOT (partLabelBoot) on this image"
+    # The master grub.cfg's default: the present root.
+    ro=yes try_mount "$dB0" "$tmp" "" || abroot_fail "could not mount /boot ($dB0) to read its grub.cfg: $mount_err"
+    present=$(abroot_py present "$tmp/grub/grub.cfg" 2>&1) || abroot_fail "$present"
+    umount "$tmp"
+    rmdir "$tmp"
+    if [[ $present == "$A" ]]; then dP=$dA dF=$dB abroot_future=$B
+    elif [[ $present == "$B" ]]; then dP=$dB dF=$dA abroot_future=$A
+    else abroot_fail "the master grub.cfg's default boots $present, neither $A nor $B"
+    fi
+    abroot_present=$present abroot_root=$dP
+    # The tree, parents first.
+    mount_fs "$dP" "$mp" "" || { undo; die "ABRoot: could not mount the present root $present ($dP)"; }
+    mount_fs "$dV" "$mp/var" "" || { undo; die "ABRoot: could not mount /var ($dV)"; }
+    q=$mp/var/lib/abroot/etc/$present/fstab
+    [[ -f $q ]] || q=$mp/etc/fstab
+    while read -r spec target type options; do
+        # / (in the lower fstab both roots), and what ABRoot mounts itself
+        case $target in /|/var|/boot/init|/part-future) continue ;; esac
+        [[ $type == swap || $target != /* || ,$options, == *,noauto,* ]] && continue
+        p=$(resolve "$spec") || { echo "vm-mount: skipping $target: $spec is not on this image" >&2; continue; }
+        mount_fs "$p" "$mp$target" "$(subvol_opts <<<"$options")" || { undo; die "ABRoot: could not mount $target ($p)"; }
+    done < <([[ -f $q ]] && awk '!/^[[:space:]]*(#|$)/ { print $1, $2, $3, $4 }' "$q" |
+                 awk '{ print gsub("/", "/", $2), $0 }' | sort -n | cut -d' ' -f2-)
+    mountpoint -q "$mp/boot" || mount_fs "$dB0" "$mp/boot" "" || { undo; die "ABRoot: could not mount /boot ($dB0)"; }
+    for q in boot/init:"$dI" part-future:"$dF"; do
+        if [[ ! -d $mp/${q%%:*} ]]; then
+            # ABRoot's own empty directories; made only on a read-write mount
+            [[ $ro == no ]] && mkdir "$mp/${q%%:*}" ||
+                { undo; die "ABRoot: there is no /${q%%:*} to mount ${q#*:} at (and --ro makes none)"; }
+        fi
+        mount_fs "${q#*:}" "$mp/${q%%:*}" "" || { undo; die "ABRoot: could not mount /${q%%:*} (${q#*:})"; }
+    done
+    return 0
+}
+
+# Find /: the filesystem whose /etc/fstab this is.  On btrfs it is usually
+# in a subvolume: one level down from the top level (Debian's installer uses
+# @rootfs, Fedora's root), in which case mount the subvolume fstab names for
+# /, or the default subvolume (openSUSE's snapper makes that a snapshot,
+# @/.snapshots/1/snapshot), which fstab doesn't name.
+# load_zfs_keys POOL: with --key, load the keys of POOL's locked encryption
+# roots: from the LUKS keystore volume POOL/keystore if there is one (the key
+# file inside it), else the passphrase itself.
+load_zfs_keys() {
+    local pool=$1 roots ks tmp keyfile r
+    roots=$(zfs get -H -r -o name,value keystatus "$pool" | awk '$2 == "unavailable" { print $1 }')
+    [[ -n $roots && -n $key ]] || return 0
+    ks=/dev/zvol/$pool/keystore
+    keyfile=$key
+    if zfs list "$pool/keystore" >/dev/null 2>&1; then
+        udevadm settle
+        for _ in 1 2 3 4 5; do [[ -e $ks ]] && break; sleep 1; done
+        tr -d '\n' <"$key" | cryptsetup open --readonly --key-file - "$ks" "vm-mount-$$-keystore" || return 1
+        tmp=$(mktemp -d)
+        mount -o ro "/dev/mapper/vm-mount-$$-keystore" "$tmp"
+        keyfile=$(find "$tmp" -maxdepth 1 -name '*.key' | head -n 1)
+    fi
+    for r in $(zfs get -H -r -o name,value encryptionroot "$pool" | awk '$1 == $2 { print $1 }'); do
+        grep -qx "$r" <<<"$roots" && zfs load-key -L "file://$keyfile" "$r"
+    done
+    if [[ -n ${tmp:-} ]]; then
+        umount "$tmp"; rmdir "$tmp"
+        cryptsetup close "vm-mount-$$-keystore"
+    fi
+}
+# mount_renamed NAME ORIG: pool NAME (the guest's ORIG, imported under a
+# temporary name) has datasets whose mount point is ZFS's default, made of
+# the pool's name: with the altroot, $mp/NAME/..., not the guest's path.
+# Mount them at $mp/ORIG/... instead, parents first (the canmount=on ones,
+# as ZFS would), skipping one whose mount point directory isn't there.
+# The mount loops below leave them out (in_tmp_name).  BASE (default $mp)
+# is the altroot, when it isn't $mp (TrueNAS's data pools: $mp/mnt).
+mount_renamed() {
+    local name=$1 orig=$2 base=${3:-$mp} at ds opts=zfsutil
+    [[ -n $orig && $orig != "$name" ]] || return 0
+    [[ $ro == yes ]] && opts+=,ro
+    zfs list -H -o mountpoint,canmount,name -t filesystem -r "$name" |
+        awk -F'\t' -v t="$base/$name" '$2 == "on" && ($1 == t || index($1, t "/") == 1) { print $1 "\t" $3 }' |
+        LC_ALL=C sort |
+        while IFS=$'\t' read -r at ds; do
+            at=$base/$orig${at#"$base/$name"}
+            mountpoint -q "$at" && continue
+            [[ -d $at ]] || { echo "vm-mount: skipping $ds: no directory ${at#"$mp"} to mount it on" >&2; continue; }
+            mount -t zfs -o "$opts" "$ds" "$at" || echo "vm-mount: could not mount $ds at ${at#"$mp"}" >&2
+        done
+}
+# in_tmp_name NAME [BASE]: awk's filter for the datasets mount_renamed mounts.
+in_tmp_name() { printf '($3 == "%s" || index($3, "%s/") == 1)' "${2:-$mp}/$1" "${2:-$mp}/$1"; }
+# A legacy root (TrueNAS's bootfs; mount_zfs_root), its pool's temporary
+# name, and the guest's pool names to the temporary ones (fstab's zfs lines).
+legacy_root="" legacy_pool=""
+# A / dataset that isn't legacy (mount_zfs_root's; ZFSBootMenu's BEs below).
+zfs_root=""
+declare -A tmpname=()
+# mount_be_children DATASET PREFIX: DATASET's descendant filesystems at
+# $mp/PREFIX plus their own mount points (a legacy one at its path below
+# DATASET's), parents first, read-only with --ro: one boot environment's
+# children, where bko-holt dump's backup sources have them
+# (holt/src/zfs_be.rs).  zfsutil, since their mount point isn't legacy;
+# one with canmount=off or no mount point holds no files and is skipped,
+# as is one whose directory isn't there.
+mount_be_children() {
+    local be=$1 prefix=$2 ds m at o
+    zfs list -H -o name,canmount,mountpoint -t filesystem -r "$be" |
+        awk -F'\t' -v be="$be" -v mp="$mp" '$1 != be && $2 != "off" && $3 != "none" && $3 != "-" {
+            m = $3
+            if (m == "legacy") m = "/" substr($1, length(be) + 2)
+            else if (index(m, mp "/") == 1) m = substr(m, length(mp) + 1)
+            else next
+            print m "\t" $1 "\t" ($3 == "legacy") }' |
+        LC_ALL=C sort |
+        while IFS=$'\t' read -r m ds o; do
+            at=$mp$prefix$m
+            [[ -d $at ]] || { echo "vm-mount: skipping $ds: no directory ${at#"$mp"} to mount it on" >&2; continue; }
+            if [[ $o == 1 ]]; then o=""; else o=zfsutil; fi
+            [[ $ro == yes ]] && o=${o:+$o,}ro
+            mount -t zfs ${o:+-o "$o"} "$ds" "$at" || echo "vm-mount: could not mount $ds at ${at#"$mp"}" >&2
+        done
+}
+# mount_zfs_root PARTITION: import the pool on it and mount its / dataset at
+# $mp (or its legacy bootfs, TrueNAS's); fails (leaving nothing imported)
+# if there is no such dataset.
+mount_zfs_root() {
+    local p=$1 id name orig rootds q search=() listing
+    command -v zpool >/dev/null || { echo "vm-mount: $p is ZFS, but this host has no OpenZFS" >&2; return 1; }
+    # Every ZFS partition of the guest's disks, so a mirror's halves are found.
+    for q in "${parts[@]}"; do
+        [[ $(blkid -s TYPE -o value "$q" || true) == zfs_member ]] && search+=(-d "$q")
+    done
+    listing=$(zpool import -d "$p" 2>/dev/null || true)
+    id=$(awk '$1 == "id:" { print $2; exit }' <<<"$listing")
+    orig=$(awk '$1 == "pool:" { print $2; exit }' <<<"$listing")
+    [[ -n $id ]] || return 1
+    name=vm-mount-$$
+    local opts=(-N -f "${search[@]}" -R "$mp")
+    [[ $ro == yes ]] && opts+=(-o readonly=on)
+    # -f: a root pool is never exported by the guest itself.
+    zpool import "${opts[@]}" -t "$id" "$name" || return 1
+    echo "pool $name" >>"$state"
+    load_zfs_keys "$name"
+    # With an altroot, zfs list shows mountpoints under it: / appears as $mp.
+    # The pool's own top dataset often says / too, but with canmount=off.
+    rootds=$(zfs list -H -o name,canmount,mountpoint -r "$name" |
+        awk -v root="$mp" '$2 != "off" && $3 == root { print $1; exit }')
+    if [[ -z $rootds ]]; then
+        # TrueNAS: / is the pool's bootfs, a mountpoint=legacy boot
+        # environment, and every BE's children claim the same mount points
+        # (/usr, /etc, ...) with canmount=noauto: the bootfs and its own
+        # children only (mount_be_children), the rest after fstab's.
+        local bfs mo=(); [[ $ro == yes ]] && mo=(-o ro)
+        bfs=$(zpool get -H -o value bootfs "$name" 2>/dev/null || true)
+        if [[ $bfs == "$name"/* && $(zfs get -H -o value mountpoint "$bfs" 2>/dev/null) == legacy &&
+              $(zfs get -H -o value keystatus "$bfs" 2>/dev/null) != unavailable ]] &&
+                mount -t zfs "${mo[@]}" "$bfs" "$mp"; then
+            legacy_root=$bfs legacy_pool=$name
+            tmpname[$orig]=$name
+            mount_be_children "$bfs" ""
+            mount_renamed "$name" "$orig"
+            return 0
+        fi
+        zpool export "$name"
+        sed -i '$d' "$state"
+        return 1
+    fi
+    if [[ $(zfs get -H -o value keystatus "$rootds") == unavailable ]]; then
+        echo "vm-mount: $rootds is encrypted and locked (give --key)" >&2
+        zpool export "$name"
+        sed -i '$d' "$state"
+        return 1
+    fi
+    # Ubuntu's root dataset is canmount=noauto, so mount it by name; then the
+    # pool's datasets that mount by themselves.
+    zfs mount "$rootds"
+    zfs_root=$rootds
+    zfs list -H -o name,canmount,mountpoint -r "$name" |
+        awk '$2 == "on" && $3 != "none" && $3 != "legacy" && !'"$(in_tmp_name "$name")"' { print $1 }' |
+        while read -r ds; do zfs mount "$ds" 2>/dev/null || true; done
+    mount_renamed "$name" "$orig"
+}
+
+# Ubuntu Core (above): a read-only tmpfs at MP, dated 1970 so that two
+# mounts of one tree record the same, holding snap-bootstrap's mount points,
+# and each of the gadget's partitions there (ubuntu-save and ubuntu-data
+# through the LUKS2 volumes open_luks opened, when encrypted), each with the
+# filesystem the gadget gives it.  No fstab: the running system's is the
+# base snap's binds and tmpfs, none of them these.
+mount_snapcore() {
+    local r n at p dev t
+    mount -t tmpfs -o mode=0755,size=1m vm-mount-snapcore "$mp" || { undo; die "Ubuntu Core: could not mount a tmpfs at $mp"; }
+    mkdir -p "$mp"/run/mnt/{ubuntu-seed,ubuntu-boot,ubuntu-save,data}
+    touch -d @0 "$mp" "$mp/run" "$mp/run/mnt" "$mp"/run/mnt/*
+    mount -o remount,ro "$mp"
+    for r in ubuntu-seed:ubuntu-seed:vfat ubuntu-boot:ubuntu-boot:ext4 ubuntu-save:ubuntu-save:ext4 ubuntu-data:data:ext4; do
+        IFS=: read -r n at t <<<"$r"
+        p=${snapcore_part[$n]} dev=${snapcore_part[$n]}
+        if [[ $(blkid -s TYPE -o value "$p" 2>/dev/null || true) == crypto_LUKS ]]; then
+            dev=/dev/mapper/vm-mount-$$-${p##*/}
+            [[ -b $dev ]] || { undo; die "Ubuntu Core: $n ($p) is LUKS2-encrypted: give --key, the file of its recovery key (snap recovery --show-keys' digits, or bko-holt recovery-key-file's 16 bytes)"; }
+        fi
+        [[ $(blkid -s TYPE -o value "$dev" 2>/dev/null || true) == "$t" ]] ||
+            { undo; die "Ubuntu Core: $n ($dev) holds $(blkid -s TYPE -o value "$dev" 2>/dev/null || echo nothing), not the gadget's $t"; }
+        mount_fs "$dev" "$mp/run/mnt/$at" "" || { undo; die "Ubuntu Core: could not mount $n ($dev) at /run/mnt/$at"; }
+    done
+    [[ -f $mp/run/mnt/data/system-data/var/lib/snapd/modeenv ]] ||
+        { undo; die "Ubuntu Core: ubuntu-data holds no system-data/var/lib/snapd/modeenv"; }
+}
+
+# xfs_log_clean DEVICE: whether the XFS on DEVICE has a clean log, by
+# xfs_logprint -t's "state: <CLEAN>" (it only reads).  No xfs_logprint, or
+# no answer, counts as not clean.
+xfs_log_clean() {
+    local s=""
+    command -v xfs_logprint >/dev/null || return 1
+    s=$(xfs_logprint -t "$1" 2>/dev/null | sed -n 's/.*state: <\([A-Z]*\)>.*/\1/p' | head -n 1) || true
+    [[ $s == CLEAN ]]
+}
+# xfs_replay_snapshot DEVICE: a throwaway writable snapshot of DEVICE
+# (device-mapper's snapshot target, which reads its origin only: here the
+# read-only nbd partition), its copy-on-write space a sparse file vm-umount
+# deletes ("cow" in the state file, as a RAID member's); its device on stdout.
+xfs_replay_snapshot() {
+    local f l c
+    f=$(mktemp -p "${TMPDIR:-/tmp}" vm-mount-cow.XXXXXX) || return 1
+    truncate -s 1G "$f"
+    l=$(losetup --find --show "$f") || { rm -f "$f"; return 1; }
+    c=vm-mount-$$-cow-${1##*/}
+    dmsetup create "$c" --table "0 $(blockdev --getsz "$1") snapshot $1 $l N 8" ||
+        { losetup -d "$l"; rm -f "$f"; return 1; }
+    echo "cow $c $l $f" >>"$state"
+    udevadm settle
+    realpath "/dev/mapper/$c"
+}
+
+# Tiny Hat (above): a read-only tmpfs at MP, dated 1970 as Ubuntu Core's,
+# holding the three mount points of docs/design/tinyhat.md's tree, each
+# partition mounted there by device (mount_fs: XFS with nouuid, so a second
+# Tiny Hat disk's, or a restore's, mounts beside it).  THDATA is made at
+# the first boot: a disk never booted has none, and its /persist stays empty.
+# Tiny Hat never unmounts THDATA cleanly at poweroff: its XFS log is left
+# dirty, and with --ro mount_fs's norecovery would show THDATA without the
+# logged changes (stale times and files: HoltTest1's tinyhat64, TH6).  So
+# with --ro an XFS of the disk whose log isn't clean is mounted (ro, nouuid,
+# with recovery) from a throwaway snapshot of its partition, where the
+# kernel replays the log: the true state, the image never written.  One
+# with a clean log (a restore never booted; TINYHAT so far) is mounted as
+# ever.  Without --ro the mount replays the log into the image itself.
+mount_tinyhat() {
+    local r dev at t
+    mount -t tmpfs -o mode=0755,size=1m vm-mount-tinyhat "$mp" || { undo; die "Tiny Hat: could not mount a tmpfs at $mp"; }
+    mkdir -p "$mp"/run/tinyhat/{esp,boot} "$mp/persist"
+    touch -d @0 "$mp" "$mp/run" "$mp/run/tinyhat" "$mp"/run/tinyhat/* "$mp/persist"
+    mount -o remount,ro "$mp"
+    for r in "$tinyhat_esp:run/tinyhat/esp:vfat" "$tinyhat_boot:run/tinyhat/boot:xfs" "$tinyhat_data:persist:xfs"; do
+        IFS=: read -r dev at t <<<"$r"
+        if [[ -z $dev ]]; then
+            echo "vm-mount: Tiny Hat: no THDATA (partition 3) on the disk: never booted; /persist left empty" >&2
+            continue
+        fi
+        [[ $(blkid -s TYPE -o value "$dev" 2>/dev/null || true) == "$t" ]] ||
+            { undo; die "Tiny Hat: $dev holds $(blkid -s TYPE -o value "$dev" 2>/dev/null || echo nothing), not $t"; }
+        local o=""; [[ $t != vfat ]] || o=${VM_MOUNT_TINYHAT_ESP_OPTS:-}
+        [[ $o =~ ^[A-Za-z0-9_=,.:-]*$ ]] || { undo; die "Tiny Hat: VM_MOUNT_TINYHAT_ESP_OPTS: not mount options: $o"; }
+        if [[ $ro == yes && $t == xfs ]] && ! xfs_log_clean "$dev"; then
+            local snap
+            snap=$(xfs_replay_snapshot "$dev") || { undo; die "Tiny Hat: could not make a throwaway snapshot of $dev"; }
+            echo "vm-mount: Tiny Hat: $dev's XFS log needs recovery: replayed into a throwaway snapshot ($snap), the image untouched" >&2
+            mount -t xfs -o ro,nouuid "$snap" "$mp/$at" || { undo; die "Tiny Hat: could not mount $dev (its snapshot $snap, log replayed) at /$at"; }
+        else
+            mount_fs "$dev" "$mp/$at" "$o" || { undo; die "Tiny Hat: could not mount $dev at /$at"; }
+        fi
+    done
+    [[ -f $mp/run/tinyhat/boot/tinyhat/root.sfs ]] ||
+        { undo; die "Tiny Hat: TINYHAT ($tinyhat_boot) holds no tinyhat/root.sfs"; }
+}
+
+# EasyOS (above): a vfat partition of a dos-labelled disk whose limine.conf
+# (looked at read-only first) has wkg_uuid=UUID and wkg_dir=DIR, UUID the
+# ext4 of another partition of that disk.  Its tree on a read-only tmpfs:
+# the ext4 at mnt/NAME (VM_MOUNT_EASYOS_WKG, default nvme0n1p2), the FAT at
+# run/easyos/esp.  Sets easyos_wkg (the ext4's device).
+easyos_wkg=""
+mount_easyos() {
+    local p disk tmp conf u d="" esp="" q name=${VM_MOUNT_EASYOS_WKG:-nvme0n1p2} o=${VM_MOUNT_EASYOS_ESP_OPTS:-} dev
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/vm-mount-easyos.XXXXXX")
+    for p in "${parts[@]}"; do
+        [[ $(blkid -s TYPE -o value "$p" 2>/dev/null || true) == vfat ]] || continue
+        disk=$(lsblk -dno PKNAME "$p" 2>/dev/null || true)
+        [[ -n $disk && $(blkid -p -s PTTYPE -o value "/dev/$disk" 2>/dev/null || true) == dos ]] || continue
+        ro=yes try_mount "$p" "$tmp" "" || continue
+        conf=""; [[ -f $tmp/limine.conf ]] && conf=$(grep -o 'wkg_uuid=[^ ]*\|wkg_dir=[^ ]*' "$tmp/limine.conf" | head -n 2 || true)
+        umount "$tmp"
+        u=$(sed -n 's/^wkg_uuid=//p' <<<"$conf" | tr -d '"') d=$(sed -n 's/^wkg_dir=//p' <<<"$conf" | tr -d '"')
+        [[ -n $u ]] || continue
+        for q in "${parts[@]}"; do
+            [[ $(lsblk -dno PKNAME "$q" 2>/dev/null || true) == "$disk" && $(blkid -s TYPE -o value "$q" 2>/dev/null || true) == ext4 &&
+               $(blkid -s UUID -o value "$q" 2>/dev/null || true) == "$u" ]] || continue
+            [[ -z $easyos_wkg ]] || { rmdir "$tmp"; undo; die "EasyOS: two ext4 of UUID $u on $disk"; }
+            easyos_wkg=$q
+        done
+        [[ -z $easyos_wkg ]] || { esp=$p; break; }
+    done
+    rmdir "$tmp"
+    [[ -n $easyos_wkg ]] || return 1
+    [[ $name =~ ^[A-Za-z0-9_-]+$ ]] || { undo; die "EasyOS: VM_MOUNT_EASYOS_WKG: not a kernel name: $name"; }
+    [[ $o =~ ^[A-Za-z0-9_=,.:-]*$ ]] || { undo; die "EasyOS: VM_MOUNT_EASYOS_ESP_OPTS: not mount options: $o"; }
+    mount -t tmpfs -o mode=0755,size=1m vm-mount-easyos "$mp" || { undo; die "EasyOS: could not mount a tmpfs at $mp"; }
+    mkdir -p "$mp/mnt/$name" "$mp/run/easyos/esp"
+    touch -d @0 "$mp" "$mp/mnt" "$mp/mnt/$name" "$mp/run" "$mp/run/easyos" "$mp/run/easyos/esp"
+    mount -o remount,ro "$mp"
+    dev=$easyos_wkg
+    if [[ $ro == yes ]] && dumpe2fs -h "$dev" 2>/dev/null | grep -q '^Filesystem features:.*needs_recovery'; then
+        # (The snapshot is Tiny Hat's helper's: a dm snapshot of the partition, vm-umount's "cow".)
+        dev=$(xfs_replay_snapshot "$easyos_wkg") || { undo; die "EasyOS: could not make a throwaway snapshot of $easyos_wkg"; }
+        echo "vm-mount: EasyOS: $easyos_wkg's ext4 journal needs recovery: replayed into a throwaway snapshot ($dev), the image untouched" >&2
+        mount -t ext4 -o ro "$dev" "$mp/mnt/$name" || { undo; die "EasyOS: could not mount $easyos_wkg (its snapshot $dev, journal replayed) at /mnt/$name"; }
+    else
+        mount_fs "$dev" "$mp/mnt/$name" "" || { undo; die "EasyOS: could not mount $easyos_wkg at /mnt/$name"; }
+    fi
+    [[ -n $d && -f $mp/mnt/$name/${d%/}/initrd ]] || { undo; die "EasyOS: the working partition ($easyos_wkg) holds no ${d:-?}/initrd"; }
+    mount_fs "$esp" "$mp/run/easyos/esp" "$o" || { undo; die "EasyOS: could not mount the FAT ($esp) at /run/easyos/esp"; }
+}
+
+# KDE Linux (above): no partition holds an fstab.  The root is what gpt-auto
+# finds: the btrfs on the root-x86-64 partition, or on the LUKS volume in it
+# (open_luks's vm-mount-PID-PARTITION).  Looked at read-only first, so a
+# guest with such a partition that isn't KDE Linux is left to the loop below.
+# The ESP is the one on the same disk.  Sets kdelinux_root.
+kdelinux_root=""
+mount_kdelinux() {
+    local p part n tmp found="" esps=() disk q
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/vm-mount-kdelinux.XXXXXX")
+    for p in "${parts[@]}"; do
+        [[ $(blkid -s TYPE -o value "$p" 2>/dev/null || true) == btrfs ]] || continue
+        part=$p n=${p##*/}
+        [[ $n == vm-mount-$$-* ]] && part=/dev/${n#"vm-mount-$$-"}
+        [[ $(blkid -p -s PART_ENTRY_TYPE -o value "$part" 2>/dev/null || true) == 4f68bce3-e8cd-4db1-96e7-fbcaf984b709 ]] || continue
+        ro=yes try_mount "$p" "$tmp" subvolid=5 || continue
+        [[ -d $tmp/@system && -d $tmp/etc.mstack.v ]] && found=$p
+        umount "$tmp"
+        [[ -z $found ]] || break
+    done
+    rmdir "$tmp"
+    [[ -n $found ]] || return 1
+    disk=$(lsblk -dno PKNAME "$part")
+    for q in "${parts[@]}"; do
+        [[ $(lsblk -dno PARTTYPE,PKNAME "$q" 2>/dev/null | awk '{ print $1, $2 }') == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b $disk" ]] && esps+=("$q")
+    done
+    [[ ${#esps[@]} -eq 1 ]] || { undo; die "KDE Linux: ${#esps[@]} ESPs on the root's disk ($disk), not one"; }
+    mount_fs "$found" "$mp" subvolid=5 || { undo; die "KDE Linux: could not mount $found's top level"; }
+    [[ -d $mp/@system/boot ]] || { undo; die "KDE Linux: there is no @system/boot to mount the ESP at"; }
+    mount_fs "${esps[0]}" "$mp/@system/boot" "" || { undo; die "KDE Linux: could not mount the ESP (${esps[0]})"; }
+    kdelinux_root=$found
+}
+
+# GNOME OS (above): a GPT partition named gnomeos_usr_* (a /usr slot) and one
+# named root of a DPS root type.  The root is the btrfs on it, or on the LUKS
+# volume in it (open_luks's vm-mount-PID-PARTITION: --key, the recovery
+# key's file).  Its top level at /, the same disk's ESP at /boot and, unless
+# VM_MOUNT_GNOMEOS_USR=no, /usr: the erofs of the slot gnomeos/slot.py picks
+# (VM_MOUNT_GNOMEOS_SLOT=V: version V's), through dm-verity by the root hash
+# its PARTUUIDs make, as the initrd opens it; a "dm" line for vm-umount.
+# Sets gnomeos_root, and gnomeos_usr to the version at /usr.
+gnomeos_root="" gnomeos_usr=""
+mount_gnomeos() {
+    local p n t found="" rootpart="" dev disk q esps=() slot v udev hdev hash name o=${VM_MOUNT_GNOMEOS_ESP_OPTS:-}
+    for p in "${parts[@]}"; do
+        n=$(blkid -p -s PART_ENTRY_NAME -o value "$p" 2>/dev/null || true)
+        [[ $n == gnomeos_usr_* ]] && found=yes
+        [[ $n == root ]] || continue
+        t=$(blkid -p -s PART_ENTRY_TYPE -o value "$p" 2>/dev/null || true)
+        case ${t,,} in
+            4f68bce3-e8cd-4db1-96e7-fbcaf984b709|b921b045-1df0-41c3-af44-4c6f280d3fae)   # root-x86-64, root-arm64
+                [[ -z $rootpart ]] || { undo; die "GNOME OS: two root partitions ($rootpart, $p): one GNOME OS disk at a time"; }
+                rootpart=$p ;;
+        esac
+    done
+    [[ -n $found && -n $rootpart ]] || return 1
+    dev=$rootpart
+    if [[ $(blkid -s TYPE -o value "$rootpart" 2>/dev/null || true) == crypto_LUKS ]]; then
+        dev=/dev/mapper/vm-mount-$$-${rootpart##*/}
+        [[ -b $dev ]] || { undo; die "GNOME OS: the root ($rootpart) is LUKS-encrypted, and not open: --key the recovery key's file (vms/GUEST/recovery-key)"; }
+    fi
+    t=$(blkid -s TYPE -o value "$dev" 2>/dev/null || true)
+    [[ $t == btrfs ]] || { undo; die "GNOME OS: the root ($dev) holds ${t:-nothing known}, not btrfs"; }
+    disk=$(lsblk -dno PKNAME "$rootpart")
+    for q in "${parts[@]}"; do
+        [[ $(lsblk -dno PARTTYPE,PKNAME "$q" 2>/dev/null | awk '{ print $1, $2 }') == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b $disk" ]] && esps+=("$q")
+    done
+    [[ ${#esps[@]} -eq 1 ]] || { undo; die "GNOME OS: ${#esps[@]} ESPs on the root's disk ($disk), not one"; }
+    mount_fs "$dev" "$mp" subvolid=5 || { undo; die "GNOME OS: could not mount $dev's top level"; }
+    [[ -d $mp/boot ]] || { undo; die "GNOME OS: the root has no /boot to mount the ESP at"; }
+    [[ $o =~ ^[A-Za-z0-9_=,.:-]*$ ]] || { undo; die "GNOME OS: VM_MOUNT_GNOMEOS_ESP_OPTS: not mount options: $o"; }
+    mount_fs "${esps[0]}" "$mp/boot" "$o" || { undo; die "GNOME OS: could not mount the ESP (${esps[0]}${o:+ with -o $o})"; }
+    gnomeos_root=$dev
+    [[ ${VM_MOUNT_GNOMEOS_USR:-yes} != no ]] || return 0
+    slot=$(for q in "${parts[@]}"; do
+               [[ $(lsblk -dno PKNAME "$q" 2>/dev/null) == "$disk" ]] || continue
+               printf '%s %s %s %s\n' "$q" "$(blkid -p -s PART_ENTRY_TYPE -o value "$q" 2>/dev/null || echo -)" \
+                   "$(blkid -p -s PART_ENTRY_UUID -o value "$q" 2>/dev/null || echo -)" \
+                   "$(blkid -p -s PART_ENTRY_NAME -o value "$q" 2>/dev/null || echo -)"
+           done | python3 -I "$(dirname "$(realpath "$0")")/gnomeos/slot.py" "$mp/boot" ${VM_MOUNT_GNOMEOS_SLOT:+"$VM_MOUNT_GNOMEOS_SLOT"}) ||
+        { undo; die "GNOME OS: no /usr slot to mount (VM_MOUNT_GNOMEOS_USR=no mounts none)"; }
+    read -r v udev hdev hash <<<"$slot"
+    [[ -d $mp/usr ]] || { undo; die "GNOME OS: the root has no /usr to mount version $v's at"; }
+    name=vm-mount-$$-usr
+    veritysetup open "$udev" "$name" "$hdev" "$hash" ||
+        { undo; die "GNOME OS: veritysetup could not open version $v's /usr ($udev, its hash $hdev; dm-verity in this host's kernel?)"; }
+    echo "dm $name" >>"$state"
+    udevadm settle || true
+    mount -t erofs -o ro "/dev/mapper/$name" "$mp/usr" ||
+        { undo; die "GNOME OS: could not mount version $v's /usr (erofs in this host's kernel?)"; }
+    gnomeos_usr=$v
+}
+
+# SteamOS 3 (above): the tree by partition names, parents first.  The slot
+# is steamcl's choice from the ESP's SteamOS/conf/{A,B}.conf.  Two rootfs of
+# one fsid (two slots of one build, which Valve's updates write raw) can't be
+# told apart once mounted, and bko-holt's load refuses them too: refused.
+steamos_self="" steamos_other=""
+mount_steamos() {
+    local tmp why r n at t S O d
+    for r in A B; do
+        [[ $(blkid -s TYPE -o value "${steamos_part[rootfs-$r]}" 2>/dev/null || true) == btrfs ]] ||
+            { undo; die "SteamOS: rootfs-$r (${steamos_part[rootfs-$r]}) holds no btrfs"; }
+    done
+    [[ $(blkid -s UUID -o value "${steamos_part[rootfs-A]}") != "$(blkid -s UUID -o value "${steamos_part[rootfs-B]}")" ]] ||
+        { undo; die "SteamOS: rootfs-A and rootfs-B have one fsid (both slots are the same build)"; }
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/vm-mount-steamos.XXXXXX")
+    if ! ro=yes try_mount "${steamos_part[esp]}" "$tmp" ""; then
+        rmdir "$tmp"; undo; die "SteamOS: could not mount the ESP (${steamos_part[esp]}): $mount_err"
+    fi
+    S=$(python3 -I "$(dirname "$(realpath "$0")")/steamos/confs.py" selected "$tmp/SteamOS/conf" 2>&1) && why="" || why=$S
+    umount "$tmp"
+    rmdir "$tmp"
+    [[ -z $why ]] || { undo; die "SteamOS: $why"; }
+    case ${VM_MOUNT_STEAMOS_SLOT:-} in
+        "") ;;
+        A|B) S=$VM_MOUNT_STEAMOS_SLOT; echo "vm-mount: / is SteamOS's slot $S (VM_MOUNT_STEAMOS_SLOT)" ;;
+        *) undo; die "VM_MOUNT_STEAMOS_SLOT=$VM_MOUNT_STEAMOS_SLOT is neither A nor B" ;;
+    esac
+    if [[ $S == A ]]; then O=B; else O=A; fi
+    steamos_self=$S steamos_other=$O
+    for r in "rootfs-$S::btrfs" "var-$S:var:ext4" "efi-$S:efi:vfat" esp:esp:vfat home:home:ext4 \
+             "rootfs-$O:var/mnt:btrfs" "var-$O:var/mnt/var:ext4" "efi-$O:var/mnt/efi:vfat"; do
+        IFS=: read -r n at t <<<"$r"
+        d=${steamos_part[$n]}
+        [[ $(blkid -s TYPE -o value "$d" 2>/dev/null || true) == "$t" ]] ||
+            { undo; die "SteamOS: $n ($d) holds $(blkid -s TYPE -o value "$d" 2>/dev/null || echo nothing), not $t"; }
+        if [[ ! -d $mp/$at ]]; then
+            # /var/mnt is tmpfiles', made at a slot's first boot; made here only on a read-write mount
+            [[ $at == var/mnt && $ro == no ]] && mkdir -m 555 "$mp/$at" ||
+                { undo; die "SteamOS: there is no /$at to mount $n ($d) at"; }
+        fi
+        mount_fs "$d" "$mp${at:+/$at}" "$([[ $t != btrfs ]] || echo subvolid=5)" || { undo; die "SteamOS: could not mount $n ($d) at /$at"; }
+    done
+}
+
+root=""
+if [[ -n $steamos ]]; then
+    mount_steamos
+    root=${steamos_part[rootfs-$steamos_self]}
+fi
+if [[ -n $snapcore ]]; then
+    mount_snapcore
+    root=${snapcore_part[ubuntu-data]}
+fi
+if [[ -z $root && -n $tinyhat ]]; then
+    mount_tinyhat
+    root=$tinyhat_boot
+fi
+if [[ -z $root ]] && mount_easyos; then root=$easyos_wkg; fi
+# (Not under the ERR trap: mount_abroot fails by itself, through undo and die.)
+[[ -n $root ]] || { mount_abroot && root=$abroot_root; }
+if [[ -z $root ]] && mount_gnomeos; then root=$gnomeos_root; fi
+if [[ -z $root ]] && mount_kdelinux; then root=$kdelinux_root; fi
+for p in "${parts[@]}"; do
+    [[ -z $root ]] || break
+    type=$(blkid -s TYPE -o value "$p" || true)
+    [[ -z $type || $type == swap ]] && continue
+    if [[ $type == zfs_member ]]; then
+        mount_zfs_root "$p" || continue
+        if [[ -f $mp/etc/fstab ]]; then root=$p; break; fi
+        zfs_root=""
+        umount -R "$mp"
+        zpool export "$(tail -n 1 "$state" | cut -d' ' -f2)"
+        sed -i '$d' "$state"
+        continue
+    fi
+    top=""
+    [[ $type == btrfs ]] && top=subvolid=5   # the top level, whatever the default
+    try_mount "$p" "$mp" "$top" || continue
+    fstab=$(guest_file "$mp" /etc/fstab || true)
+    if [[ -z $fstab ]] && mount_ostree "$p" "$type"; then root=$p; break; fi
+    if [[ -z $fstab && $type == btrfs ]]; then
+        # One level down: the subvolume's fstab.
+        fstab=$(compgen -G "$mp/*/etc/fstab" | head -n 1 || true)
+        # Guix: @/etc/fstab is a link into /gnu/store, and /gnu may be a
+        # subvolume of its own (guix15-bios's @gnu), so from the top level
+        # the link leads nowhere: read the file from the subvolume that
+        # holds it (one with store/NAME for /gnu/store/NAME), and keep a copy.
+        if [[ -n $fstab && -L $fstab && ! -e $fstab ]]; then
+            fstab_copy=$(store_link_copy "$mp" "$(readlink "$fstab")") || fstab_copy=""
+        fi
+        if [[ -z $fstab ]]; then
+            umount "$mp"
+            try_mount "$p" "$mp" "" || continue
+            if guest_file "$mp" /etc/fstab >/dev/null; then root=$p; break; fi
+        fi
+    fi
+    if [[ -z $fstab ]]; then umount "$mp"; continue; fi
+    root=$p
+    if [[ $fstab == "$mp"/*/etc/fstab && ! -e $mp/etc ]]; then
+        sub=$(awk '!/^[[:space:]]*#/ && $2 == "/" { print $4 }' "${fstab_copy:-$fstab}" | subvol_opts)
+        [[ -n $sub ]] || sub=subvol=$(basename "$(dirname "$(dirname "$fstab")")")
+        umount "$mp"
+        mount_fs "$p" "$mp" "$sub"
+    fi
+    break
+done
+[[ -n $root ]] || { undo; die "no partition holds /etc/fstab${mount_err:+ (the last mount that failed: $mount_err)}"; }
+# VM_MOUNT_BTRFS_ROOT=PATH: / is that btrfs subvolume (its path from the top
+# level), not the default subvolume or fstab's: a transactional-update
+# guest's booted slot, while its default is an update not booted yet, so
+# that the tree is the one the running system had (holttest1d/ht1-tu.sh).
+if [[ -n ${VM_MOUNT_BTRFS_ROOT:-} ]]; then
+    [[ $(blkid -s TYPE -o value "$root" || true) == btrfs ]] || { undo; die "VM_MOUNT_BTRFS_ROOT=$VM_MOUNT_BTRFS_ROOT: / isn't on btrfs"; }
+    umount "$mp"
+    mount_fs "$root" "$mp" "subvol=$VM_MOUNT_BTRFS_ROOT" && [[ -f $mp/etc/fstab ]] ||
+        { undo; die "VM_MOUNT_BTRFS_ROOT=$VM_MOUNT_BTRFS_ROOT: no such subvolume with an etc/fstab"; }
+    echo "vm-mount: / is the btrfs subvolume $VM_MOUNT_BTRFS_ROOT (VM_MOUNT_BTRFS_ROOT)"
+fi
+
+# The guest's other ZFS pools (Ubuntu's bpool, /boot): those with a dataset
+# that mounts somewhere ZFS itself mounts it, not through fstab.  A
+# canmount=noauto dataset (Ubuntu's bpool/BOOT/ubuntu_X) is mounted when its
+# last name part is the root dataset's.  Under a legacy root (TrueNAS) they
+# are data pools, which its middleware imports under the altroot /mnt.
+if command -v zpool >/dev/null; then
+    zalt=$mp; [[ -z $legacy_root ]] || zalt=$mp/mnt
+    rootsuffix=$(zfs list -H -o name,mountpoint 2>/dev/null | awk -v root="$mp" '$2 == root { n = $1; sub(/.*\//, "", n); print n; exit }')
+    n=0
+    while read -r id orig; do
+        [[ -n $id ]] || continue
+        n=$((n + 1))
+        name=vm-mount-$$-$n
+        search=()
+        for q in "${parts[@]}"; do
+            [[ $(blkid -s TYPE -o value "$q" || true) == zfs_member ]] && search+=(-d "$q")
+        done
+        opts=(-N -f "${search[@]}" -R "$zalt")
+        [[ $ro == yes ]] && opts+=(-o readonly=on)
+        zpool import "${opts[@]}" -t "$id" "$name" || continue
+        echo "pool $name" >>"$state"
+        tmpname[$orig]=$name
+        load_zfs_keys "$name"
+        zfs list -H -o name,canmount,mountpoint -r "$name" |
+            awk -v sfx="$rootsuffix" '$3 != "none" && $3 != "legacy" && !'"$(in_tmp_name "$name" "$zalt")"' { n = $1; sub(/.*\//, "", n); if ($2 == "on" || ($2 == "noauto" && n == sfx)) print $1 }' |
+            while read -r ds; do zfs mount "$ds" 2>/dev/null || true; done
+        mount_renamed "$name" "$orig" "$zalt"
+    done < <(
+        # Pools on the guest's partitions that aren't imported yet: "ID NAME".
+        imported=$(zpool list -H -o guid 2>/dev/null)
+        for q in "${parts[@]}"; do
+            [[ $(blkid -s TYPE -o value "$q" || true) == zfs_member ]] || continue
+            zpool import -d "$q" 2>/dev/null | awk '$1 == "pool:" { n = $2 } $1 == "id:" { print $2, n }'
+        done | sort -u | awk -v imp="${imported:-none}" 'BEGIN { k = split(imp, g, "\n"); for (i = 1; i <= k; i++) skip[g[i]] = 1 } !($1 in skip)' || true
+    )
+fi
+
+# The guest's other filesystems, parents before children.
+[[ -n $ostree_dep || -n $abroot_present || -n $snapcore || -n $kdelinux_root || -n $gnomeos_root || -n $steamos || -n $tinyhat || -n $easyos_wkg ]] || fstab_file=${fstab_copy:-$(guest_file "$mp" /etc/fstab)}
+[[ -z $abroot_present ]] || fstab_file=/dev/null     # mount_abroot mounted the tree
+[[ -z $snapcore ]] || fstab_file=/dev/null           # mount_snapcore did: Ubuntu Core has no fstab of them
+[[ -z $kdelinux_root ]] || fstab_file=/dev/null      # mount_kdelinux did: KDE Linux has no fstab
+[[ -z $gnomeos_root ]] || fstab_file=/dev/null       # mount_gnomeos did: GNOME OS has no fstab
+[[ -z $steamos ]] || fstab_file=/dev/null            # mount_steamos did: its fstab names by-partsets links only
+[[ -z $tinyhat ]] || fstab_file=/dev/null            # mount_tinyhat did: Tiny Hat's fstab is comments only
+[[ -z $easyos_wkg ]] || fstab_file=/dev/null         # mount_easyos did: EasyOS's fstab is the session's, not of these
+# The spec fstab gives /: whatever else it names is on the root's device,
+# whatever resolve makes of the name (Guix's installer names every
+# subvolume of a LUKS volume /dev/mapper/cryptroot, a name from its
+# config.scm that no crypttab records and open_luks doesn't give: guix15-luks).
+root_spec=$(awk '!/^[[:space:]]*(#|$)/ && $2 == "/" { print $1; exit }' "$fstab_file" 2>/dev/null || true)
+# deepin (above): its ESP is noauto, and its fstab's binds are not of the tree.
+deepin=""
+if [[ $fstab_file == "$mp/etc/fstab" && -d $mp/ostree/deploy/deepin/deploy ]] && [[ -n $(fstab_line "$fstab_file" /persistent) ]]; then deepin=yes; fi
+while read -r spec target type options; do
+    if [[ -n $deepin ]]; then
+        [[ ,$options, != *,bind,* ]] || continue
+        [[ $target != /boot/efi ]] || options=defaults
+    fi
+    [[ $target == / || $type == swap || $target != /* || ,$options, == *,noauto,* ]] && continue
+    if [[ -n $legacy_root && $type == zfs ]]; then
+        # TrueNAS's boot-pool/grub at /boot/grub: the guest's pool name is
+        # the temporary one here.
+        ds=${tmpname[${spec%%/*}]:-}${spec#"${spec%%/*}"}
+        if [[ $ds == /* || $(zfs get -H -o value mountpoint "$ds" 2>/dev/null) != legacy ]]; then
+            echo "vm-mount: skipping $target: $spec is no legacy dataset of a pool here" >&2; continue
+        fi
+        if [[ $ro == yes ]]; then mount -t zfs -o ro "$ds" "$mp$target"; else mount -t zfs "$ds" "$mp$target"; fi
+        continue
+    fi
+    p=$(resolve "$spec") || { [[ -n $root_spec && $spec == "$root_spec" ]] && p=$root; } ||
+        { echo "vm-mount: skipping $target: $spec is not on this image" >&2; continue; }
+    mount_fs "$p" "$mp$target" "$(subvol_opts <<<"$options")"
+done < <(awk '!/^[[:space:]]*(#|$)/ { print $1, $2, $3, $4 }' "$fstab_file" |
+    awk '{ print gsub("/", "/", $2), $0 }' | sort -n | cut -d' ' -f2-)
+
+if [[ -n $deepin ]]; then
+    for t in persistent boot boot/efi; do
+        mountpoint -q "$mp/$t" || { undo; die "deepin: /$t isn't mounted: its filesystem isn't on this image, or fstab doesn't name it"; }
+    done
+    deepin=$(python3 -I "$(dirname "$(realpath "$0")")/ostree_paths.py" deepin "$mp" | sed -n 's/^deployment //p') && [[ -n $deepin ]] ||
+        { undo; die "deepin: its default deployment can't be put together (above)"; }
+fi
+
+# TrueNAS (docs/design/truenas.md): what its middleware and a backup of the
+# running system mount besides fstab's, where bko-holt dump's backup sources
+# have them.  The system dataset .system at /var/db/system, its children
+# beneath it (netdata-UUID at netdata; cores is also the running system's
+# /var/lib/systemd/coredump, which dump backs up once, here): a data pool's
+# when one holds it, the middleware's choice once there is one, else the boot
+# pool's.  Then the inactive boot environments (the bootfs's siblings), each
+# read-only at /run/bko-be/NAME with its children (holt/src/zfs_be.rs), on a
+# tmpfs at /run as on the running system (/ is read-only), whose directories
+# are dated 1970 so that two mounts of one tree record the same.
+if [[ -n $legacy_root ]]; then
+    tro=(); [[ $ro == yes ]] && tro=(-o ro)
+    sysds=""
+    for o in "${!tmpname[@]}"; do
+        n=${tmpname[$o]}
+        zfs list -H -o name "$n/.system" >/dev/null 2>&1 || continue
+        [[ -z $sysds || $n != "$legacy_pool" ]] && sysds=$n/.system
+    done
+    if [[ -n $sysds ]]; then
+        if [[ ! -d $mp/var/db/system ]]; then
+            echo "vm-mount: TrueNAS: no /var/db/system to mount $sysds on" >&2
+        elif mount -t zfs "${tro[@]}" "$sysds" "$mp/var/db/system"; then
+            while read -r ds; do
+                rel=${ds#"$sysds"/} first=${ds#"$sysds"/}; first=${first%%/*}
+                [[ $first != netdata-* ]] || rel=netdata${rel#"$first"}
+                [[ -d $mp/var/db/system/$rel ]] || { echo "vm-mount: TrueNAS: no /var/db/system/$rel to mount $ds on" >&2; continue; }
+                mount -t zfs "${tro[@]}" "$ds" "$mp/var/db/system/$rel" || echo "vm-mount: could not mount $ds at /var/db/system/$rel" >&2
+            done < <(zfs list -H -o name -t filesystem -r "$sysds" | awk -v s="$sysds" '$1 != s' | LC_ALL=C sort)
+        fi
+    fi
+    bes=$(zfs list -H -o name -t filesystem -d 1 "${legacy_root%/*}" | awk -v p="${legacy_root%/*}" -v b="$legacy_root" '$1 != p && $1 != b')
+    if [[ -n $bes ]]; then
+        mountpoint -q "$mp/run" || mount -t tmpfs -o mode=0755,size=16m vm-mount-run "$mp/run"
+        for be in $bes; do mkdir -p "$mp/run/bko-be/${be##*/}"; done
+        touch -d @0 "$mp/run/bko-be" "$mp/run/bko-be"/* "$mp/run"
+        for be in $bes; do
+            at=$mp/run/bko-be/${be##*/}
+            if [[ $(zfs get -H -o value keystatus "$be") == unavailable ]]; then
+                echo "vm-mount: TrueNAS: boot environment $be is locked: not mounted" >&2; continue
+            fi
+            if [[ $(zfs get -H -o value mountpoint "$be") == legacy ]]; then
+                mount -t zfs "${tro[@]}" "$be" "$at" || { echo "vm-mount: could not mount $be at ${at#"$mp"}" >&2; continue; }
+            else
+                mount -t zfs -o "zfsutil${tro[1]:+,ro}" "$be" "$at" || { echo "vm-mount: could not mount $be at ${at#"$mp"}" >&2; continue; }
+            fi
+            mount_be_children "$be" "${at#"$mp"}"
+        done
+    fi
+fi
+
+# ZFSBootMenu (docs/design/zfsbootmenu.md): with / a dataset that isn't
+# legacy (zfs_root), its pool's other boot environments as bko-holt dump
+# finds them (holt/src/zfs_be.rs's ZFSBootMenu rule): every filesystem whose
+# mount point is / (here $mp, the altroot) and canmount isn't off, unless
+# org.zfsbootmenu:active is off (inherited too), and a legacy one whose
+# org.zfsbootmenu:active is on; one inside another BE is that one's.  Each
+# is mounted read-only at /run/bko-be/NAME with its children, on a tmpfs at
+# /run dated 1970, as TrueNAS's above: where dump's backup sources have
+# them, so a backup holds them and fsmeta.py records them (void-zbm's clone).
+# (Two pools with a BE of one name, dump's /run/bko-be/POOL/NAME: not here.)
+if [[ -n $zfs_root && -z $legacy_root ]]; then
+    zbes=()
+    while IFS=$'\t' read -r be bmp bcan bact; do
+        [[ $be == "$zfs_root" ]] && continue
+        if [[ $bmp == "$mp" && $bcan != off && $bact != off ]] || [[ $bmp == legacy && $bact == on ]]; then
+            inside=no
+            for o in "$zfs_root" "${zbes[@]}"; do [[ $be == "$o"/* ]] && inside=yes; done
+            [[ $inside == yes ]] || zbes+=("$be")
+        fi
+    done < <(zfs list -H -o name,mountpoint,canmount,org.zfsbootmenu:active -t filesystem -r "${zfs_root%%/*}" 2>/dev/null | LC_ALL=C sort || true)
+    if [[ ${#zbes[@]} -gt 0 ]]; then
+        tro=(); [[ $ro == yes ]] && tro=(-o ro)
+        mountpoint -q "$mp/run" || mount -t tmpfs -o mode=0755,size=16m vm-mount-run "$mp/run"
+        for be in "${zbes[@]}"; do mkdir -p "$mp/run/bko-be/${be##*/}"; done
+        touch -d @0 "$mp/run/bko-be" "$mp/run/bko-be"/* "$mp/run"
+        for be in "${zbes[@]}"; do
+            at=$mp/run/bko-be/${be##*/}
+            if [[ $(zfs get -H -o value keystatus "$be") == unavailable ]]; then
+                echo "vm-mount: boot environment $be is locked: not mounted" >&2; continue
+            fi
+            if [[ $(zfs get -H -o value mountpoint "$be") == legacy ]]; then
+                mount -t zfs "${tro[@]}" "$be" "$at" || { echo "vm-mount: could not mount $be at ${at#"$mp"}" >&2; continue; }
+            else
+                mount -t zfs -o "zfsutil${tro[1]:+,ro}" "$be" "$at" || { echo "vm-mount: could not mount $be at ${at#"$mp"}" >&2; continue; }
+            fi
+            mount_be_children "$be" "${at#"$mp"}"
+            echo "vm-mount: boot environment $be (not the root) at ${at#"$mp"}"
+        done
+    fi
+fi
+
+# Solus (docs/design/solus.md): the ESP is /boot, but not in fstab
+# (clr-boot-manager mounts it when it needs it), so mount it there as the
+# running system would: the image's one ESP by GPT type.
+if [[ $(. "$mp/usr/lib/os-release" 2>/dev/null; echo "${ID:-}") == solus ]] && ! mountpoint -q "$mp/boot"; then
+    esps=()
+    for q in "${parts[@]}"; do
+        [[ $(lsblk -dno PARTTYPE "$q" 2>/dev/null) == c12a7328-f81f-11d2-ba4b-00a0c93ec93b ]] && esps+=("$q")
+    done
+    if [[ ${#esps[@]} -eq 1 ]]; then
+        mount_fs "${esps[0]}" "$mp/boot" ""
+        echo "vm-mount: Solus: the ESP ${esps[0]} at /boot (not in fstab: clr-boot-manager's)"
+    else
+        echo "vm-mount: Solus: ${#esps[@]} ESPs on the image, so none mounted at /boot" >&2
+    fi
+fi
+
+trap - ERR
+[[ -z $fstab_copy ]] || rm -f "$fstab_copy"
+how=read-write
+[[ $ro == yes ]] && how=read-only
+echo "Mounted $image ($dev, $how) at $mp:"
+findmnt -R -n -o TARGET,SOURCE,FSTYPE "$mp" | sed 's/^/  /'
+[[ -z $ostree_dep ]] || echo "ostree: the default deployment is $ostree_dep (its etc/fstab mounted the rest)"
+[[ -z $abroot_present ]] || echo "ABRoot: the present root (the master grub.cfg's default) is $abroot_present, at /; the future root $abroot_future is at /part-future"
+[[ -z $kdelinux_root ]] || echo "KDE Linux: the btrfs top level (the running system's /system), with the ESP at /@system/boot; vm-chroot runs commands in the composed system"
+if [[ -n $gnomeos_root ]]; then
+    if [[ -n $gnomeos_usr ]]; then u="/usr of version $gnomeos_usr (dm-verity, read-only)"; else u="no /usr (VM_MOUNT_GNOMEOS_USR=no)"; fi
+    echo "GNOME OS: the root's btrfs top level at /, the ESP at /boot, $u; /etc is its overlay's upper alone (vm-chroot puts it together)"
+fi
+[[ -z $deepin ]] || echo "deepin: Roota at /, _dde_data at /persistent; the default deployment is $deepin; /usr, /opt, /etc, /var, /home and /root are put together at boot (vm-chroot does it)"
+[[ -z $steamos ]] || echo "SteamOS: slot $steamos_self at /, slot $steamos_other at /var/mnt"
+[[ -z $snapcore ]] || echo "Ubuntu Core: no root filesystem; the gadget's four partitions at /run/mnt/{ubuntu-seed,ubuntu-boot,ubuntu-save,data} on a read-only tmpfs"
+[[ -z $tinyhat ]] || echo "Tiny Hat: no root filesystem (/ is an overlay of TINYHAT's tinyhat/root.sfs and THDATA's root-*/upper); its three partitions at /run/tinyhat/esp, /run/tinyhat/boot and /persist on a read-only tmpfs"
+[[ -z $easyos_wkg ]] || echo "EasyOS: no root filesystem (/ is an overlay of the sfs and the working directory's .session/session1); the working partition at /mnt/${VM_MOUNT_EASYOS_WKG:-nvme0n1p2} and the FAT at /run/easyos/esp on a read-only tmpfs"

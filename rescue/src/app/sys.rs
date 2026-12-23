@@ -1,0 +1,1494 @@
+//! What the app asks of the system, behind one trait so the screens'
+//! tests run on a fake (`Sys`): the programs it starts (bko-holt,
+//! rustic-bko, the keyboard tools, mount), the shell, the clock, files
+//! it reads (zoneinfo), the network ports, and the session's private
+//! directory in RAM.
+//!
+//! Every program gets a small, known environment (holt-json.md, Secrets
+//! 8), never bko-rescue's own, standard input from /dev/null or a pipe
+//! (never the terminal: nothing can prompt), its own process group, and
+//! its standard output and error in files of the session's private
+//! directory, read back capped once it exits.
+
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use crate::secret::Secret;
+
+/// The environment's variables a child may get from ours: only those the
+/// pty tests' fakes read (`FAKE_BKO_HOLT_*`), which nothing on a stick
+/// sets.
+pub const PASS_PREFIX: &str = "FAKE_BKO_";
+
+/// Set to 1 by the pty tests, whose repositories are fakes with no
+/// server: every server counts as reachable.  Nothing on a stick sets it.
+pub const ASSUME_REACHABLE: &str = "BKO_RESCUE_ASSUME_REACHABLE";
+
+/// The PATH every child gets when ours is unset.
+pub const DEFAULT_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+/// A program to run.
+pub struct Cmd {
+    pub prog: PathBuf,
+    pub args: Vec<OsString>,
+    /// Added to the small environment (PATH, LC_ALL=C).
+    pub env: Vec<(String, String)>,
+    /// Bytes for its standard input through a pipe (the recovery words);
+    /// None is /dev/null.  Kept in a `Secret`, wiped after the write.
+    pub stdin: Option<Secret>,
+    /// The most of its standard output kept; past it the run is
+    /// `Output::too_big`.
+    pub stdout_max: usize,
+    /// Killed after this long.
+    pub timeout_ms: u64,
+}
+
+impl Cmd {
+    pub fn new(prog: &Path, args: Vec<OsString>) -> Cmd {
+        Cmd { prog: prog.to_path_buf(), args, env: Vec::new(), stdin: None, stdout_max: 64 * 1024, timeout_ms: 120_000 }
+    }
+
+    /// The command line, for raw output and tests: the program and its
+    /// arguments as given (never a secret: those go in files).
+    pub fn line(&self) -> String {
+        let mut v = vec![self.prog.display().to_string()];
+        v.extend(self.args.iter().map(|a| a.to_string_lossy().to_string()));
+        v.join(" ")
+    }
+}
+
+/// How a program ended.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Output {
+    /// Its exit status; None when a signal ended it, or it couldn't start.
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    /// Its last 64 KiB.
+    pub stderr: Vec<u8>,
+    /// Standard output was over `stdout_max`: `stdout` is empty then.
+    pub too_big: bool,
+    pub timed_out: bool,
+    /// It couldn't be started: why.
+    pub not_started: Option<String>,
+}
+
+impl Output {
+    pub fn failed_to_start(why: String) -> Output {
+        Output { not_started: Some(why), ..Output::default() }
+    }
+
+    pub fn stderr_text(&self) -> String {
+        String::from_utf8_lossy(&self.stderr).to_string()
+    }
+}
+
+/// A program running.
+pub trait Job {
+    /// How it ended, once it has.
+    fn poll(&mut self) -> Option<Output>;
+    fn kill(&mut self);
+}
+
+/// A network port (rescue-screens.md, "2. Network").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Port {
+    /// The kernel's name (`enp3s0`).
+    pub name: String,
+    /// A cable is in: None when the system can't tell.
+    pub carrier: Option<bool>,
+    pub has_address: Option<bool>,
+}
+
+/// How the Restore starts `bko-holt load` (rescue-tui.md, RT12;
+/// holt-json.md, "Stop" and "The flow").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    /// A dry run's: a direct child in a session of its own (`setsid`),
+    /// with exactly the small environment (BKO_HOLT_NO_COMMIT among it),
+    /// stopped and reaped when bko-rescue is done with it.
+    Child,
+    /// A restore's: outlives bko-rescue.  A transient unit (`systemd-run`)
+    /// where systemd runs and we are root, else a session of its own.
+    Detached,
+}
+
+/// A `bko-holt load` started for the Restore, or found running: its
+/// events file followed, its end seen, its stop asked for.
+pub trait Running {
+    /// What's new in its events file since the last read, at most `max`
+    /// bytes, added to `buf`; true when it read to the file's end.
+    fn read(&mut self, buf: &mut Vec<u8>, max: usize) -> bool;
+    /// Whether load has ended: Some(its exit status, when it can be had).
+    /// `pid` is load's own, from its `start` event, when one came.
+    fn ended(&mut self, pid: Option<u32>) -> Option<Option<i32>>;
+    /// SIGTERM to load's pid, which the caller checked against its lock
+    /// (J7): never to a group.  Whether the signal went.
+    fn term(&mut self, pid: u32) -> bool;
+    /// The last 64 KiB of its standard error.
+    fn stderr(&self) -> Vec<u8>;
+    /// It outlives bko-rescue: its key files must too.
+    fn detached(&self) -> bool;
+    /// A dry run's child, still running, stopped and reaped (its whole
+    /// session's group, which setsid made it lead).
+    fn kill(&mut self);
+}
+
+pub trait Sys {
+    fn start(&mut self, c: Cmd) -> Box<dyn Job>;
+    /// Start a load for the Restore, its standard output (the events) to
+    /// `events` and its standard error to `stderr`, both new 0600 files.
+    fn start_load(&mut self, c: Cmd, how: How, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, String>;
+    /// Follow a load an earlier bko-rescue started (its `run.json`).
+    fn attach(&mut self, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, String>;
+    /// Whether a process `pid` is there.
+    fn alive(&self, pid: u32) -> bool;
+    /// A process's start time as bko-holt's lock records it (Linux:
+    /// /proc/PID/stat's starttime); None where this can't read it.
+    fn proc_start(&self, pid: u32) -> Option<String>;
+    /// Whether a path is there (the stick's partition, before Restart).
+    fn exists(&self, path: &Path) -> bool;
+    /// A shell on the terminal, until it exits.  The full screen has
+    /// handed the terminal back first.
+    fn shell(&mut self);
+    /// Now, in seconds since 1970 (UTC).
+    fn now(&self) -> i64;
+    /// A file's bytes, at most `max` (zoneinfo, a report to view).
+    fn read(&self, path: &Path, max: usize) -> Option<Vec<u8>>;
+    /// A file's last `max` bytes (a log that may be long).
+    fn read_tail(&self, path: &Path, max: usize) -> Option<Vec<u8>>;
+    /// A program on PATH, as an absolute path.
+    fn which(&self, name: &str) -> Option<PathBuf>;
+    fn ports(&self) -> Option<Vec<Port>>;
+    /// Whether HOST:PORT takes a TCP connection within `ms`.
+    fn reachable(&mut self, host: &str, port: u16, ms: u64) -> bool;
+    /// Where bko-rescue keeps its files in RAM: `/run/bko-rescue`.
+    fn run_base(&self) -> PathBuf;
+    /// Where a file for the stick waits while the stick is gone
+    /// (docs/design/rescue-ram.md, R5c): PENDING_DIR, its paths as on the
+    /// config partition.
+    fn pending_base(&self) -> PathBuf {
+        PathBuf::from(PENDING_DIR)
+    }
+    /// Wait a little (a gauge's step).
+    fn sleep_ms(&mut self, ms: u64);
+    /// The room on the file system `dir` is on (statvfs): bytes free and
+    /// the fragment size (FAT's cluster); None when it can't be read.
+    fn room(&self, dir: &Path) -> Option<(u64, u64)>;
+    /// The partitions the kernel lists (Linux: `/sys/block/*/*/partition`),
+    /// as devices, for the stick that comes back (pending.rs); none
+    /// elsewhere.
+    fn partitions(&self) -> Vec<PathBuf> {
+        Vec::new()
+    }
+    /// The FAT file system on DEV: its serial and labels, read off the
+    /// device, nothing mounted (pending.rs); None when it isn't one or
+    /// can't be read.
+    fn fat_id(&self, _dev: &Path) -> Option<super::pending::FatId> {
+        None
+    }
+    /// The known_hosts file ssh reads for us: `~/.ssh/known_hosts` in our
+    /// user's home as the passwd file names it (ssh's own, never $HOME);
+    /// None when it can't be told (hostkey.rs).
+    fn known_hosts(&self) -> Option<PathBuf> {
+        None
+    }
+}
+
+/// Where files for the stick wait while it is gone: the restore log and
+/// bug reports of a system run from RAM whose stick was pulled
+/// (docs/design/rescue-ram.md, R5c).  Under key-access's /run/backotter,
+/// root's alone.
+pub const PENDING_DIR: &str = "/run/backotter/pending";
+
+/// The source.json of the copy key-access makes of the config partition at
+/// boot (docs/design/rescue-ram.md, R5a; bko-holt's stick.rs `RAM_COPY`):
+/// there, this is the Linux image, which may run from RAM with its stick
+/// pulled.
+pub const RAM_COPY_SOURCE: &str = "/run/backotter/config/source.json";
+
+/// The real system.
+pub struct RealSys {
+    pub base: PathBuf,
+    /// Where each job's output files go: the session's directory.
+    pub scratch: PathBuf,
+    n: u32,
+}
+
+impl RealSys {
+    pub fn new(base: PathBuf, scratch: PathBuf) -> RealSys {
+        RealSys { base, scratch, n: 0 }
+    }
+}
+
+/// The small environment: PATH (ours, or DEFAULT_PATH), LC_ALL=C, the
+/// fakes' variables, then the command's own.
+pub fn small_env(extra: &[(String, String)]) -> Vec<(String, String)> {
+    let path = std::env::var("PATH").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| DEFAULT_PATH.to_string());
+    let mut v = vec![("PATH".to_string(), path), ("LC_ALL".to_string(), "C".to_string())];
+    for (k, val) in std::env::vars() {
+        if k.starts_with(PASS_PREFIX) {
+            v.push((k, val));
+        }
+    }
+    v.extend(extra.iter().cloned());
+    v
+}
+
+/// A job's own `XDG_STATE_HOME`, for rustic-bko's ssh masters (bko-holt's
+/// holt/src/sftp.rs, `Masters`, says why): opendal's sftp service starts
+/// `ssh -M -f -N -o ControlPersist=yes`, its control socket in
+/// `$XDG_STATE_HOME/.ssh-connection*/master`, a daemon out of the job's
+/// process group that only the session's drop ends.  A job killed (its
+/// time out, a quit) or one that exits without it would leave a root ssh
+/// logged in to the backup server, the key file wiped or not.  So each job
+/// gets a new directory 0700 in the session's (bko-holt, given it, makes
+/// its own runs' there too), and when the job ends, however, each master's
+/// socket in it gets `ssh -O exit` and the directory goes.
+struct SshState(Option<PathBuf>);
+
+/// The variable opendal's ssh (crate `openssh`) reads for its control
+/// directory.
+pub const SSH_STATE_VAR: &str = "XDG_STATE_HOME";
+
+impl SshState {
+    /// `xN` in SCRATCH, made new; none when it can't be made (the job runs
+    /// as before).  Short: a socket's path must fit in 108 bytes.
+    fn new(scratch: &Path, n: u32) -> SshState {
+        let d = scratch.join(format!("x{n}"));
+        match fs::DirBuilder::new().mode(0o700).create(&d) {
+            Ok(()) => SshState(Some(d)),
+            Err(_) => SshState(None),
+        }
+    }
+
+    fn set(&self, cmd: &mut Command) {
+        if let Some(d) = &self.0 {
+            cmd.env(SSH_STATE_VAR, d);
+        }
+    }
+
+    /// Its masters ended and the directory removed (once).
+    fn end(&mut self) {
+        if let Some(d) = self.0.take() {
+            if let Some(ssh) = which("ssh") {
+                end_ssh_masters(&d, &ssh);
+            }
+            let _ = fs::remove_dir_all(&d);
+        }
+    }
+}
+
+impl Drop for SshState {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// Each `master` socket in a `.ssh-connection*` directory in DIR, at most
+/// three levels down (a bko-holt run's own directory is one), links never
+/// followed.
+pub fn ssh_master_sockets(dir: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::FileTypeExt as _;
+    fn walk(d: &Path, depth: u32, out: &mut Vec<PathBuf>) {
+        let Ok(rd) = fs::read_dir(d) else { return };
+        for e in rd.flatten() {
+            if !e.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let p = e.path();
+            if e.file_name().to_string_lossy().starts_with(".ssh-connection") {
+                let m = p.join("master");
+                if fs::symlink_metadata(&m).is_ok_and(|x| x.file_type().is_socket()) {
+                    out.push(m);
+                }
+            } else if depth > 1 {
+                walk(&p, depth - 1, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, 3, &mut out);
+    out.sort();
+    out
+}
+
+/// `SSH -S SOCKET -O exit` for each master's socket in DIR, 5 s each.
+pub fn end_ssh_masters(dir: &Path, ssh: &Path) {
+    for s in ssh_master_sockets(dir) {
+        let Ok(mut child) = Command::new(ssh)
+            .arg("-S")
+            .arg(&s)
+            .args(["-O", "exit", "bko-master"])
+            .env_clear()
+            .envs(small_env(&[]))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let t0 = Instant::now();
+        while matches!(child.try_wait(), Ok(None)) {
+            if t0.elapsed() >= Duration::from_secs(5) {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+struct RealJob {
+    child: Option<Child>,
+    ssh: SshState,
+    out: PathBuf,
+    err: PathBuf,
+    max: usize,
+    started: Instant,
+    timeout: Duration,
+    timed_out: bool,
+    done: Option<Output>,
+}
+
+/// The last `max` bytes of a file, or the first `max` and whether there
+/// was more.
+fn read_capped(path: &Path, max: usize, tail: bool) -> (Vec<u8>, bool) {
+    let Ok(mut f) = File::open(path) else { return (Vec::new(), false) };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0) as usize;
+    if tail && len > max {
+        use std::io::{Seek, SeekFrom};
+        let _ = f.seek(SeekFrom::Start((len - max) as u64));
+    }
+    let mut b = Vec::new();
+    let _ = (&mut f).take(max as u64 + 1).read_to_end(&mut b);
+    let over = b.len() > max;
+    b.truncate(max);
+    (b, over)
+}
+
+impl RealJob {
+    fn finish(&mut self, code: Option<i32>) -> Output {
+        let (stdout, over) = read_capped(&self.out, self.max, false);
+        let (stderr, _) = read_capped(&self.err, 64 * 1024, true);
+        for p in [&self.out, &self.err] {
+            wipe_file(p);
+        }
+        Output {
+            code,
+            stdout: if over { Vec::new() } else { stdout },
+            stderr,
+            too_big: over,
+            timed_out: self.timed_out,
+            not_started: None,
+        }
+    }
+}
+
+impl Job for RealJob {
+    fn poll(&mut self) -> Option<Output> {
+        if let Some(o) = &self.done {
+            return Some(o.clone());
+        }
+        let c = self.child.as_mut()?;
+        match c.try_wait() {
+            Ok(Some(st)) => {
+                self.child = None;
+                self.ssh.end();
+                let o = self.finish(st.code());
+                self.done = Some(o.clone());
+                Some(o)
+            }
+            Ok(None) if self.started.elapsed() >= self.timeout => {
+                self.timed_out = true;
+                self.kill();
+                self.done.clone()
+            }
+            Ok(None) => None,
+            Err(_) => {
+                self.kill();
+                self.done.clone()
+            }
+        }
+    }
+
+    fn kill(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            // The whole group it leads (`process_group(0)` below), so what
+            // it started (rustic-bko's ssh, report-bug's dump) goes too;
+            // before the wait, so the group's id can't have been reused.
+            crate::term::ffi::kill_group(c.id(), crate::term::ffi::SIGKILL);
+            let _ = c.kill();
+            // Not wait(): a child in uninterruptible sleep (a mount, a read
+            // of a failing disk) never ends, SIGKILL or not, and a wait for
+            // it would hang the console for good (rescue-tui.md, "What RT13
+            // built").  It is left behind after KILL_WAIT, its status unknown.
+            let st = reap(&mut c, KILL_WAIT);
+            self.ssh.end();
+            let code = st.and_then(|s| if s.signal().is_some() { None } else { s.code() });
+            let o = self.finish(code);
+            self.done = Some(o);
+        }
+    }
+}
+
+/// How long a killed job's child gets to end before it is left behind.
+const KILL_WAIT: Duration = Duration::from_secs(5);
+
+/// C's exit status once it has ended, waiting at most LIMIT; None if it
+/// hasn't (or can't be asked).
+fn reap(c: &mut Child, limit: Duration) -> Option<std::process::ExitStatus> {
+    let t0 = Instant::now();
+    loop {
+        match c.try_wait() {
+            Ok(Some(st)) => return Some(st),
+            Ok(None) if t0.elapsed() < limit => std::thread::sleep(Duration::from_millis(20)),
+            _ => return None,
+        }
+    }
+}
+
+impl Drop for RealJob {
+    fn drop(&mut self) {
+        self.kill();
+        for p in [&self.out, &self.err] {
+            wipe_file(p);
+        }
+    }
+}
+
+/// A unit's name for a detached load: ours, and new each time.
+fn unit_name(n: u32) -> String {
+    format!("bko-rescue-load-{}-{n}", std::process::id())
+}
+
+/// Whether a detached load goes in a systemd unit: Linux, systemd as its
+/// init, its tools there, and we are root (a system unit needs it).
+fn use_systemd(scratch: &Path) -> bool {
+    cfg!(target_os = "linux")
+        && Path::new("/run/systemd/system").is_dir()
+        && which("systemd-run").is_some()
+        && which("systemctl").is_some()
+        && fs::metadata(scratch).map(|m| m.uid() == 0).unwrap_or(false)
+}
+
+/// `systemd-run`'s arguments for a detached load (holt-json.md, "Stop"):
+/// SIGTERM to load alone on a stop or a shutdown (`KillMode=mixed`), five
+/// minutes for it to end, no core, its output to the files, and exactly
+/// the small environment.
+pub fn systemd_run_args(unit: &str, c: &Cmd, events: &Path, stderr: &Path) -> Vec<OsString> {
+    // Not `--collect`: a unit that failed stays loaded, so its exit
+    // status can be read when the events have no `end`.
+    let mut v: Vec<OsString> = ["--quiet", "--no-ask-password"].iter().map(OsString::from).collect();
+    v.push(format!("--unit={unit}").into());
+    for p in ["KillMode=mixed", "TimeoutStopSec=300", "LimitCORE=0", "StandardInput=null"] {
+        v.push("-p".into());
+        v.push(p.into());
+    }
+    let mut out = OsString::from("StandardOutput=file:");
+    out.push(events);
+    let mut err = OsString::from("StandardError=file:");
+    err.push(stderr);
+    v.extend(["-p".into(), out, "-p".into(), err]);
+    for (k, val) in small_env(&c.env) {
+        v.push(format!("--setenv={k}={val}").into());
+    }
+    v.push("--".into());
+    v.push(c.prog.as_os_str().to_owned());
+    v.extend(c.args.iter().cloned());
+    v
+}
+
+/// A load's events file, read as it grows.
+struct Events {
+    file: Option<File>,
+    stderr: PathBuf,
+}
+
+impl Events {
+    fn open(events: &Path, stderr: &Path) -> Result<Events, String> {
+        let file = File::open(events).map_err(|e| format!("{}: {e}", events.display()))?;
+        Ok(Events { file: Some(file), stderr: stderr.to_path_buf() })
+    }
+
+    fn read(&mut self, buf: &mut Vec<u8>, max: usize) -> bool {
+        let Some(f) = self.file.as_mut() else { return true };
+        let mut chunk = [0u8; 64 * 1024];
+        let mut got = 0;
+        while got < max {
+            // A regular file: this never blocks.
+            match f.read(&mut chunk[..(max - got).min(64 * 1024)]) {
+                Ok(0) => return true,
+                Ok(n) => {
+                    got += n;
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return true,
+            }
+        }
+        false
+    }
+
+    fn stderr(&self) -> Vec<u8> {
+        read_capped(&self.stderr, 64 * 1024, true).0
+    }
+}
+
+/// A load that is our child: a dry run's (`How::Child`), or a detached one
+/// in a session of its own where there's no systemd.
+struct ChildLoad {
+    ev: Events,
+    child: Option<Child>,
+    pid: u32,
+    status: Option<Option<i32>>,
+    detached: bool,
+    /// A dry run's ssh state (`SshState`), ended when it is reaped; a
+    /// detached load's none (it outlives us: bko-holt ends its own).
+    ssh: SshState,
+}
+
+impl Running for ChildLoad {
+    fn read(&mut self, buf: &mut Vec<u8>, max: usize) -> bool {
+        self.ev.read(buf, max)
+    }
+    fn ended(&mut self, _pid: Option<u32>) -> Option<Option<i32>> {
+        if self.status.is_none() {
+            if let Some(c) = self.child.as_mut() {
+                match c.try_wait() {
+                    Ok(Some(st)) => {
+                        self.status = Some(st.code());
+                        self.child = None;
+                        self.ssh.end();
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        self.status = Some(None);
+                        self.child = None;
+                        self.ssh.end();
+                    }
+                }
+            }
+        }
+        self.status
+    }
+    fn term(&mut self, pid: u32) -> bool {
+        // Only our own child, not yet reaped: its pid can't be another's.
+        pid == self.pid && self.child.is_some() && crate::term::ffi::signal_pid(pid, crate::term::ffi::SIGTERM)
+    }
+    fn stderr(&self) -> Vec<u8> {
+        self.ev.stderr()
+    }
+    fn detached(&self) -> bool {
+        self.detached
+    }
+    fn kill(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            // setsid made it its group's leader: the group goes.  Under
+            // --json bko-holt puts each command in a group of its own (J7),
+            // so what it started is left to end by itself: a dry run's are
+            // read-only probes, and its read-only archiver (open question
+            // 5) runs in load's group, so it goes too.
+            crate::term::ffi::kill_group(self.pid, crate::term::ffi::SIGKILL);
+            let _ = c.kill();
+            self.status = Some(c.wait().ok().and_then(|s| s.code()));
+            self.ssh.end();
+        }
+    }
+}
+
+impl Drop for ChildLoad {
+    fn drop(&mut self) {
+        if !self.detached {
+            self.kill();
+        }
+    }
+}
+
+/// A load in a transient systemd unit, or one an earlier bko-rescue
+/// started: not our child, so its end is seen by its pid (and the unit's
+/// state, for a unit), its exit status from the unit when it can be had.
+struct OtherLoad {
+    ev: Events,
+    unit: Option<String>,
+    status: Option<Option<i32>>,
+    /// When systemctl was last asked.
+    asked: Option<Instant>,
+}
+
+impl OtherLoad {
+    /// The unit's state, at most every 2 s: Some(exit status) once it
+    /// is inactive or failed.
+    fn unit_ended(&mut self) -> Option<Option<i32>> {
+        let unit = self.unit.as_ref()?;
+        if self.asked.is_some_and(|t| t.elapsed() < Duration::from_secs(2)) {
+            return None;
+        }
+        self.asked = Some(Instant::now());
+        let out = Command::new(which("systemctl")?)
+            .args(["show", "--property=ActiveState,ExecMainCode,ExecMainStatus", unit])
+            .env_clear()
+            .envs(small_env(&[]))
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .ok()?;
+        let text = String::from_utf8_lossy(&out.stdout).to_string();
+        let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('='))).map(str::trim).map(str::to_string);
+        match get("ActiveState").as_deref() {
+            Some("inactive" | "failed") => {}
+            _ => return None,
+        }
+        // ExecMainCode 1 is CLD_EXITED: the status is an exit code.
+        let code = if get("ExecMainCode").as_deref() == Some("1") { get("ExecMainStatus").and_then(|x| x.parse().ok()) } else { None };
+        Some(code)
+    }
+}
+
+impl Running for OtherLoad {
+    fn read(&mut self, buf: &mut Vec<u8>, max: usize) -> bool {
+        self.ev.read(buf, max)
+    }
+    fn ended(&mut self, pid: Option<u32>) -> Option<Option<i32>> {
+        if self.status.is_none() {
+            if self.unit.is_some() {
+                self.status = self.unit_ended();
+            } else if let Some(p) = pid {
+                if !crate::term::ffi::exists(p) {
+                    self.status = Some(None);
+                }
+            }
+        }
+        self.status
+    }
+    fn term(&mut self, pid: u32) -> bool {
+        crate::term::ffi::exists(pid) && crate::term::ffi::signal_pid(pid, crate::term::ffi::SIGTERM)
+    }
+    fn stderr(&self) -> Vec<u8> {
+        self.ev.stderr()
+    }
+    fn detached(&self) -> bool {
+        true
+    }
+    fn kill(&mut self) {}
+}
+
+struct Done(Output);
+
+impl Job for Done {
+    fn poll(&mut self) -> Option<Output> {
+        Some(self.0.clone())
+    }
+    fn kill(&mut self) {}
+}
+
+impl Sys for RealSys {
+    fn start(&mut self, c: Cmd) -> Box<dyn Job> {
+        self.n += 1;
+        let out = self.scratch.join(format!("out-{}", self.n));
+        let err = self.scratch.join(format!("err-{}", self.n));
+        let made = || -> io::Result<(File, File)> {
+            let o = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&out)?;
+            let e = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&err)?;
+            Ok((o, e))
+        };
+        let (o, e) = match made() {
+            Ok(x) => x,
+            Err(e) => return Box::new(Done(Output::failed_to_start(format!("its output files: {e}")))),
+        };
+        let ssh = SshState::new(&self.scratch, self.n);
+        let mut cmd = Command::new(&c.prog);
+        cmd.args(&c.args)
+            .env_clear()
+            .envs(small_env(&c.env))
+            .stdin(if c.stdin.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(o)
+            .stderr(e)
+            .process_group(0);
+        ssh.set(&mut cmd);
+        let mut child = match cmd.spawn() {
+            Ok(ch) => ch,
+            Err(e) => {
+                wipe_file(&out);
+                wipe_file(&err);
+                return Box::new(Done(Output::failed_to_start(e.to_string())));
+            }
+        };
+        if let (Some(s), Some(mut pipe)) = (c.stdin.as_ref(), child.stdin.take()) {
+            // At most 1 KiB: the pipe takes it whole.
+            let _ = pipe.write_all(s.expose());
+        }
+        drop(c.stdin);
+        Box::new(RealJob {
+            child: Some(child),
+            ssh,
+            out,
+            err,
+            max: c.stdout_max,
+            started: Instant::now(),
+            timeout: Duration::from_millis(c.timeout_ms),
+            timed_out: false,
+            done: None,
+        })
+    }
+
+    fn start_load(&mut self, c: Cmd, how: How, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, String> {
+        let made = |p: &Path| OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).map_err(|e| format!("{}: {e}", p.display()));
+        let out = made(events)?;
+        let err = match made(stderr) {
+            Ok(f) => f,
+            Err(e) => {
+                wipe_file(events);
+                return Err(e);
+            }
+        };
+        let ev = Events::open(events, stderr)?;
+        if how == How::Detached && use_systemd(&self.scratch) {
+            drop((out, err));
+            self.n += 1;
+            let unit = unit_name(self.n);
+            let prog = which("systemd-run").ok_or("systemd-run isn't here")?;
+            let mut r = Cmd::new(&prog, systemd_run_args(&unit, &c, events, stderr));
+            r.timeout_ms = 60_000;
+            let mut j = self.start(r);
+            let o = loop {
+                if let Some(o) = j.poll() {
+                    break o;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            if o.code != Some(0) {
+                let why = o.not_started.clone().unwrap_or_else(|| o.stderr_text().lines().next().unwrap_or("it failed").to_string());
+                return Err(format!("systemd-run: {why}"));
+            }
+            return Ok(Box::new(OtherLoad { ev, unit: Some(unit), status: None, asked: None }));
+        }
+        let detached = how == How::Detached;
+        let ssh = if detached {
+            SshState(None)
+        } else {
+            self.n += 1;
+            SshState::new(&self.scratch, self.n)
+        };
+        let mut cmd = Command::new(&c.prog);
+        cmd.args(&c.args).env_clear().envs(small_env(&c.env)).stdin(Stdio::null()).stdout(out).stderr(err);
+        ssh.set(&mut cmd);
+        // No terminal, and no one signals it but by its pid.
+        crate::term::ffi::new_session(&mut cmd);
+        let child = cmd.spawn().map_err(|e| e.to_string())?;
+        let pid = child.id();
+        Ok(Box::new(ChildLoad { ev, child: Some(child), pid, status: None, detached, ssh }))
+    }
+
+    fn attach(&mut self, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, String> {
+        Ok(Box::new(OtherLoad { ev: Events::open(events, stderr)?, unit: None, status: None, asked: None }))
+    }
+
+    fn alive(&self, pid: u32) -> bool {
+        crate::term::ffi::exists(pid)
+    }
+
+    fn proc_start(&self, pid: u32) -> Option<String> {
+        if !cfg!(target_os = "linux") {
+            return None;
+        }
+        let st = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        // After the command's name, in parentheses: field 3 on; starttime
+        // is field 22.
+        let (_, rest) = st.rsplit_once(')')?;
+        rest.split_whitespace().nth(19).map(str::to_string)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok()
+    }
+
+    fn shell(&mut self) {
+        let sh = ["/bin/sh", "/system/bin/sh"].into_iter().find(|p| Path::new(p).exists()).unwrap_or("/bin/sh");
+        {
+            use std::io::Write as _;
+            let mut o = std::io::stdout().lock();
+            let _ = o.write_all(b"A shell.  Type exit to go back to bko-rescue.\n");
+            let _ = o.flush();
+        }
+        let _ = Command::new(sh).arg("-i").status();
+    }
+
+    fn now(&self) -> i64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+    }
+
+    fn read(&self, path: &Path, max: usize) -> Option<Vec<u8>> {
+        let (b, over) = read_capped(path, max, false);
+        (!over && fs::metadata(path).is_ok()).then_some(b)
+    }
+
+    fn read_tail(&self, path: &Path, max: usize) -> Option<Vec<u8>> {
+        fs::metadata(path).ok().filter(|m| m.is_file())?;
+        Some(read_capped(path, max, true).0)
+    }
+
+    fn which(&self, name: &str) -> Option<PathBuf> {
+        which(name)
+    }
+
+    fn ports(&self) -> Option<Vec<Port>> {
+        linux_ports()
+    }
+
+    fn reachable(&mut self, host: &str, port: u16, ms: u64) -> bool {
+        // The pty tests' servers are fakes with no network behind them.
+        if std::env::var_os(ASSUME_REACHABLE).is_some_and(|v| v == "1") {
+            return true;
+        }
+        reachable(host, port, ms)
+    }
+
+    fn run_base(&self) -> PathBuf {
+        self.base.clone()
+    }
+
+    fn known_hosts(&self) -> Option<PathBuf> {
+        // The pty tests' fakes: never the developer's own file.
+        if std::env::var_os(ASSUME_REACHABLE).is_some_and(|v| v == "1") {
+            return None;
+        }
+        // Our uid: the session's directory is ours, made by us.
+        let uid = fs::symlink_metadata(&self.scratch).ok()?.uid();
+        let passwd = fs::read("/etc/passwd").ok().filter(|b| b.len() <= 4 << 20);
+        let home = passwd.and_then(|b| home_of(&String::from_utf8_lossy(&b), uid)).or_else(|| std::env::var("HOME").ok().filter(|h| h.starts_with('/')))?;
+        Some(Path::new(&home).join(".ssh/known_hosts"))
+    }
+
+    fn sleep_ms(&mut self, ms: u64) {
+        std::thread::sleep(Duration::from_millis(ms));
+    }
+
+    fn partitions(&self) -> Vec<PathBuf> {
+        if cfg!(target_os = "linux") {
+            super::pending::partitions_in(Path::new("/sys/block"))
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn fat_id(&self, dev: &Path) -> Option<super::pending::FatId> {
+        super::pending::read_fat_id(dev)
+    }
+
+    fn room(&self, dir: &Path) -> Option<(u64, u64)> {
+        crate::term::ffi::free_room(dir).ok()
+    }
+}
+
+/// `name` on PATH (or the default PATH), as an absolute path; a name
+/// with a `/` is taken as it is, made absolute.
+pub fn which(name: &str) -> Option<PathBuf> {
+    if name.contains('/') {
+        let p = Path::new(name);
+        let abs = if p.is_absolute() { p.to_path_buf() } else { std::env::current_dir().ok()?.join(p) };
+        return is_exe(&abs).then_some(abs);
+    }
+    let path = std::env::var("PATH").ok().filter(|p| !p.is_empty()).unwrap_or_else(|| DEFAULT_PATH.to_string());
+    path.split(':').filter(|d| d.starts_with('/')).map(|d| Path::new(d).join(name)).find(|p| is_exe(p))
+}
+
+fn is_exe(p: &Path) -> bool {
+    fs::metadata(p).map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+}
+
+/// Linux's wired ports, from /sys/class/net: not the loopback, not
+/// Wi-Fi (the images are wired only), not virtual.  Elsewhere None: the
+/// screen says the ports can't be listed.
+fn linux_ports() -> Option<Vec<Port>> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let mut v = Vec::new();
+    let rd = fs::read_dir("/sys/class/net").ok()?;
+    let mut names: Vec<String> = rd.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    names.sort();
+    for n in names {
+        let d = Path::new("/sys/class/net").join(&n);
+        if n == "lo" || d.join("wireless").exists() || d.join("phy80211").exists() || !d.join("device").exists() {
+            continue;
+        }
+        let carrier = fs::read_to_string(d.join("carrier")).ok().map(|s| s.trim() == "1");
+        let has_address = Some(ipv4_on(&n));
+        v.push(Port { name: n, carrier, has_address });
+    }
+    Some(v)
+}
+
+/// Whether the port has a route of its own in /proc/net/route (a DHCP
+/// lease gives one).
+fn ipv4_on(name: &str) -> bool {
+    fs::read_to_string("/proc/net/route").map(|s| s.lines().skip(1).any(|l| l.split_whitespace().next() == Some(name))).unwrap_or(false)
+}
+
+/// A TCP connection to HOST:PORT within `ms`, the name looked up on a
+/// thread of its own so a resolver that hangs can't hold the screen.
+pub fn reachable(host: &str, port: u16, ms: u64) -> bool {
+    use std::net::{TcpStream, ToSocketAddrs};
+    let (tx, rx) = std::sync::mpsc::channel();
+    let h = host.to_string();
+    std::thread::spawn(move || {
+        let addrs: Vec<_> = (h.as_str(), port).to_socket_addrs().map(|a| a.collect()).unwrap_or_default();
+        let ok = addrs.iter().any(|a| TcpStream::connect_timeout(a, Duration::from_millis(ms.max(100))).is_ok());
+        let _ = tx.send(ok);
+    });
+    rx.recv_timeout(Duration::from_millis(ms.saturating_mul(2).max(500))).unwrap_or(false)
+}
+
+/// Overwrites PATH with zeros to its length, then unlinks it
+/// (holt-json.md, Secrets 6).  Only a regular file (lstat) is
+/// overwritten: anything else in its place is only unlinked.
+pub fn wipe_file(path: &Path) {
+    if let Ok(m) = fs::symlink_metadata(path) {
+        if m.is_file() {
+            if let Ok(mut f) = OpenOptions::new().write(true).open(path) {
+                let zeros = [0u8; 4096];
+                let mut left = m.len();
+                while left > 0 {
+                    let n = left.min(zeros.len() as u64) as usize;
+                    if f.write_all(&zeros[..n]).is_err() {
+                        break;
+                    }
+                    left -= n as u64;
+                }
+                let _ = f.sync_data();
+            }
+        }
+    }
+    let _ = fs::remove_file(path);
+}
+
+/// The secret files a session writes (holt-json.md's open question 25):
+/// the repository's password (typed, or from the recovery words), the
+/// sftp login's key file, and each passphrase's `kN`.
+pub const SECRET_NAMES: &[&str] = &["password", "recovery-password", "ssh-key"];
+
+/// Whether NAME is one of a session's secret files: `SECRET_NAMES`, or
+/// `k` and digits (review.rs's passphrase files).
+pub fn is_secret_name(name: &str) -> bool {
+    SECRET_NAMES.contains(&name) || name.strip_prefix('k').is_some_and(|d| !d.is_empty() && d.len() <= 6 && d.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The secret files (`is_secret_name`) at the top of the session directory
+/// DIR, by name: what a run that may reach the boot stage hands bko-holt
+/// as `--wipe-secret`, so they are gone before the first chroot whatever
+/// bko-rescue is doing then (holt-json.md's open question 25, review of
+/// 2026-12-10).
+pub fn secret_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .filter(|e| is_secret_name(&e.file_name().to_string_lossy()))
+                .map(|e| e.path())
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+/// Every secret file (`is_secret_name`) at the top of the session
+/// directory DIR wiped, as `wipe_file` does, once the boot stage's key
+/// steps are done (`keys_done`, approved 2026-12-10 by the user): before
+/// anything from the restored system runs as root here.  The other files
+/// (the events being written, the layout, the LUKS2 headers) stay.  The
+/// names wiped.
+pub fn wipe_secrets(dir: &Path) -> Vec<String> {
+    let mut gone = Vec::new();
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if is_secret_name(&name) {
+                wipe_file(&e.path());
+                gone.push(name);
+            }
+        }
+    }
+    gone.sort();
+    gone
+}
+
+/// A directory of ours with no group or other bits, made 0700 if it
+/// isn't there: a real directory (not a symlink), owned by `uid` when
+/// given.
+pub fn own_dir(dir: &Path, uid: Option<u32>) -> io::Result<()> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?,
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let m = fs::symlink_metadata(dir)?;
+    if !m.is_dir() {
+        return Err(io::Error::other(format!("{} is not a directory", dir.display())));
+    }
+    if m.permissions().mode() & 0o077 != 0 {
+        return Err(io::Error::other(format!("{} can be read by others (mode {:o})", dir.display(), m.permissions().mode() & 0o777)));
+    }
+    if let Some(u) = uid {
+        if m.uid() != u {
+            return Err(io::Error::other(format!("{} isn't bko-rescue's own (owner {})", dir.display(), m.uid())));
+        }
+    }
+    Ok(())
+}
+
+/// The session's private directory: a new one under `base`, made here
+/// with mode 0700 (never one that was there already), `base` itself
+/// checked to be ours with no group or other bits.  Every file in it is
+/// wiped and the directory removed when it drops: on Done, the shell's
+/// exit, a caught signal or a panic's unwinding.
+pub struct Session {
+    pub dir: PathBuf,
+    /// A detached load uses the files (its key files, the password, its
+    /// events): Some(its pid, once known) keeps them while it runs, for a
+    /// later bko-rescue to wipe once it is gone (rescue-tui.md, "Security":
+    /// "Load outlives the UI").
+    pub keep: Option<Option<u32>>,
+}
+
+impl Session {
+    pub fn new(base: &Path) -> io::Result<Session> {
+        own_dir(base, None)?;
+        let pid = std::process::id();
+        for i in 0..1000 {
+            let d = base.join(format!("s-{pid}-{i}"));
+            match fs::DirBuilder::new().mode(0o700).create(&d) {
+                Ok(()) => {
+                    fs::set_permissions(&d, fs::Permissions::from_mode(0o700))?;
+                    let me = fs::symlink_metadata(&d)?.uid();
+                    // The base is ours too: made by us, or root's /run
+                    // made it for root, who we are.
+                    let s = Session { dir: d, keep: None };
+                    own_dir(base, Some(me))?;
+                    return Ok(s);
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::other("no free name for bko-rescue's directory"))
+    }
+
+    /// A path in the directory for a new file (not made).
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+
+    /// A secret written to a new 0600 file `name` (no newline), the file
+    /// wiped first if one of ours is there (a password typed again).
+    pub fn secret_file(&self, name: &str, s: &Secret) -> io::Result<PathBuf> {
+        let p = self.path(name);
+        wipe_file(&p);
+        s.write_file(&self.dir, name)
+    }
+
+    /// A file of strings, one a line, for `report-bug --strip-file`.
+    pub fn strip_file(&self, lines: &[String]) -> io::Result<PathBuf> {
+        let p = self.path("strip");
+        wipe_file(&p);
+        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p)?;
+        let written = lines.iter().try_for_each(|l| {
+            let one: String = l.chars().filter(|c| !c.is_control()).collect();
+            f.write_all(one.as_bytes())?;
+            f.write_all(b"\n")
+        });
+        if let Err(e) = written {
+            wipe_file(&p);
+            return Err(e);
+        }
+        Ok(p)
+    }
+
+    /// BYTES in a new 0600 file `name`, one of ours there wiped first
+    /// (an old stick's layout, copied off its read-only folder).
+    pub fn bytes_file(&self, name: &str, bytes: &[u8]) -> io::Result<PathBuf> {
+        let p = self.path(name);
+        wipe_file(&p);
+        let mut f = OpenOptions::new().write(true).create_new(true).mode(0o600).open(&p)?;
+        if let Err(e) = f.write_all(bytes) {
+            wipe_file(&p);
+            return Err(e);
+        }
+        Ok(p)
+    }
+}
+
+/// UID's home in a passwd file's TEXT (`name:pw:uid:gid:gecos:home:shell`),
+/// when it is an absolute path.
+pub fn home_of(text: &str, uid: u32) -> Option<String> {
+    text.lines().find_map(|l| {
+        let f: Vec<&str> = l.split(':').collect();
+        (f.len() >= 7 && f[2].parse::<u32>().ok() == Some(uid) && f[5].starts_with('/')).then(|| f[5].to_string())
+    })
+}
+
+/// A session's directory at its end: the host keys it added to
+/// known_hosts taken out (hostkey.rs), then its files wiped.
+pub fn end_session(dir: &Path) {
+    super::hostkey::undo_all(dir);
+    wipe_dir(dir);
+}
+
+/// Every file in a session's directory wiped, then the directory gone.
+/// Of the directories in it, only the LUKS2 headers' (`h`,
+/// layout::HEADERS_DIR) on the session's own file system has its files
+/// wiped too; any other is only removed when empty.  So a mount point
+/// left there (the stick's config partition at `mnt`, its umount
+/// failed) stays as it is, every file on it untouched.
+pub fn wipe_dir(dir: &Path) {
+    wipe_in(dir, true);
+}
+
+fn wipe_in(dir: &Path, top: bool) {
+    let dev = fs::symlink_metadata(dir).ok().map(|m| m.dev());
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            // symlink_metadata: a link is never followed.
+            match fs::symlink_metadata(&p) {
+                Ok(m) if m.is_dir() => {
+                    if top && e.file_name() == super::layout::HEADERS_DIR && Some(m.dev()) == dev {
+                        wipe_in(&p, false);
+                    } else {
+                        let _ = fs::remove_dir(&p);
+                    }
+                }
+                _ => wipe_file(&p),
+            }
+        }
+    }
+    let _ = fs::remove_dir(dir);
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(pid) = self.keep {
+            if pid.is_none_or(crate::term::ffi::exists) {
+                return;
+            }
+        }
+        end_session(&self.dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The secrets go at keys_done; the session's other files stay.
+    #[test]
+    fn secrets_wiped_after_the_key_steps() {
+        let d = scratch("secrets");
+        let s = Session { dir: d.clone(), keep: Some(None) };
+        for n in ["password", "recovery-password", "ssh-key", "k0", "k12"] {
+            s.secret_file(n, &Secret::from_bytes(b"hunter2")).unwrap();
+        }
+        for n in ["events-1", "layout.json", "host-key", "keymap", "kx", "k"] {
+            s.bytes_file(n, b"x").unwrap();
+        }
+        assert!(!is_secret_name("k") && !is_secret_name("kx") && !is_secret_name("k1234567") && is_secret_name("k3"));
+        let gone = wipe_secrets(&d);
+        assert_eq!(gone, ["k0", "k12", "password", "recovery-password", "ssh-key"]);
+        let mut left: Vec<String> = fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["events-1", "host-key", "k", "keymap", "kx", "layout.json"]);
+        assert!(wipe_secrets(&d).is_empty());
+        drop(s);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bko-rescue-sys-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn a_session_is_new_private_and_wiped() {
+        let base = scratch("session");
+        let s = Session::new(&base).unwrap();
+        let m = fs::metadata(&s.dir).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o700);
+        let p = s.secret_file("password", &Secret::from_bytes(b"hunter2")).unwrap();
+        assert_eq!(fs::read(&p).unwrap(), b"hunter2");
+        assert_eq!(fs::metadata(&p).unwrap().permissions().mode() & 0o777, 0o600);
+        // Typed again: the old one wiped, a new one made.
+        let p2 = s.secret_file("password", &Secret::from_bytes(b"x")).unwrap();
+        assert_eq!((p.clone(), fs::read(&p2).unwrap()), (p2, b"x".to_vec()));
+        // A directory of its own (the LUKS2 headers', h): its files too,
+        // and a link in it is removed, not followed.
+        let h = s.path("h");
+        fs::DirBuilder::new().mode(0o700).create(&h).unwrap();
+        fs::write(h.join("luks2-header-a.img"), b"LUKS header").unwrap();
+        let outside = base.join("outside");
+        fs::write(&outside, b"not ours to wipe").unwrap();
+        std::os::unix::fs::symlink(&outside, h.join("link")).unwrap();
+        // Any other directory (`mnt`, the stick's config partition, its
+        // umount failed): never gone into, so its files are left; an
+        // empty one goes.
+        let mnt = s.path("mnt");
+        fs::create_dir_all(mnt.join("x")).unwrap();
+        fs::write(mnt.join("x").join("system.json"), b"another machine's layout").unwrap();
+        fs::write(mnt.join("system.json"), b"a layout").unwrap();
+        fs::create_dir(s.path("empty")).unwrap();
+        let dir = s.dir.clone();
+        drop(s);
+        assert_eq!(fs::read(mnt.join("system.json")).unwrap(), b"a layout", "a directory other than h/ is left as it is");
+        assert_eq!(fs::read(mnt.join("x").join("system.json")).unwrap(), b"another machine's layout");
+        assert!(!dir.join("h").exists() && !dir.join("empty").exists() && !dir.join("password").exists());
+        fs::remove_dir_all(&mnt).unwrap();
+        wipe_dir(&dir);
+        assert!(!dir.exists(), "removed with every file");
+        assert_eq!(fs::read(&outside).unwrap(), b"not ours to wipe", "a link's target is left as it is");
+        // A base others can read is refused.
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(Session::new(&base).is_err());
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn systemd_runs_load_with_kill_mode_mixed_and_the_small_environment() {
+        let mut c = Cmd::new(Path::new("/usr/bin/bko-holt"), vec!["load".into(), "/run/bko-rescue/s-1-0/layout.json".into(), "--commit".into()]);
+        c.env.push(("X".into(), "1".into()));
+        let a: Vec<String> = systemd_run_args("bko-rescue-load-1-1", &c, Path::new("/run/bko-rescue/s-1-0/events-1"), Path::new("/run/bko-rescue/s-1-0/stderr-1"))
+            .iter()
+            .map(|x| x.to_string_lossy().to_string())
+            .collect();
+        let line = a.join(" ");
+        for want in [
+            "--unit=bko-rescue-load-1-1",
+            "-p KillMode=mixed",
+            "-p TimeoutStopSec=300",
+            "-p LimitCORE=0",
+            "-p StandardInput=null",
+            "-p StandardOutput=file:/run/bko-rescue/s-1-0/events-1",
+            "-p StandardError=file:/run/bko-rescue/s-1-0/stderr-1",
+            "--setenv=LC_ALL=C",
+            "--setenv=X=1",
+            "-- /usr/bin/bko-holt load /run/bko-rescue/s-1-0/layout.json --commit",
+        ] {
+            assert!(line.contains(want), "{want}: {line}");
+        }
+        assert!(!line.contains("--collect"), "a failed unit stays, for its exit status");
+        assert!(line.ends_with("--commit"), "load's own arguments last, as given");
+    }
+
+    #[test]
+    #[cfg_attr(target_os = "haiku", ignore = "Haiku's ps has no -o: no session id to read")]
+    fn a_dry_runs_load_is_a_child_in_a_session_of_its_own() {
+        let base = scratch("load");
+        let mut sys = RealSys::new(base.clone(), base.clone());
+        // Its session id is its own pid.  Linux: /proc/self/stat's field
+        // 6.  FreeBSD, NetBSD and illumos: ps's `sid` (no /proc/self/stat;
+        // FreeBSD mounts no /proc).  OpenBSD and DragonFly: ps's `sess`
+        // (their keyword.c: p_sid, and kinfo_proc's sid; neither has a
+        // `sid` keyword; NetBSD's `sess` is a pointer).  macOS (development
+        // only), whose ps gives no session id (sess= is 0): its process
+        // group, and ps's "s" (session leader) flag, which setpgid alone
+        // would not give.  One -o per column: FreeBSD's ps takes all after
+        // the first `=` as that column's header.
+        let leader = cfg!(target_os = "macos");
+        let script = if leader {
+            "set -- $(ps -o pgid= -o stat= -p $$); echo \"{\\\"sid\\\":$1,\\\"pid\\\":$$,\\\"stat\\\":\\\"$2\\\"}\"; echo oops >&2; exit 3"
+        } else if cfg!(target_os = "linux") {
+            "read -r st < /proc/self/stat; set -- ${st##*) }; echo \"{\\\"sid\\\":$4,\\\"pid\\\":$$}\"; echo oops >&2; exit 3"
+        } else if cfg!(any(target_os = "openbsd", target_os = "dragonfly")) {
+            "set -- $(ps -o sess= -p $$); echo \"{\\\"sid\\\":$1,\\\"pid\\\":$$}\"; echo oops >&2; exit 3"
+        } else {
+            "set -- $(ps -o sid= -p $$); echo \"{\\\"sid\\\":$1,\\\"pid\\\":$$}\"; echo oops >&2; exit 3"
+        };
+        let c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), script.into()]);
+        let (ev, er) = (base.join("events-1"), base.join("stderr-1"));
+        let mut j = sys.start_load(c, How::Child, &ev, &er).unwrap();
+        assert!(!j.detached());
+        let mut buf = Vec::new();
+        let code = loop {
+            j.read(&mut buf, 1 << 20);
+            if let Some(c) = j.ended(None) {
+                j.read(&mut buf, 1 << 20);
+                break c;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(code, Some(3));
+        let line = String::from_utf8_lossy(&buf).to_string();
+        let v = crate::json::parse(line.trim()).unwrap();
+        assert_eq!(v.get_u64("sid"), v.get_u64("pid"), "{line}");
+        assert!(!leader || v.get_str("stat").is_some_and(|s| s.contains('s')), "a session leader: {line}");
+        assert_eq!(j.stderr(), b"oops\n");
+        assert_eq!(fs::metadata(&ev).unwrap().permissions().mode() & 0o777, 0o600);
+        assert!(sys.start_load(Cmd::new(Path::new("/bin/true"), Vec::new()), How::Child, &ev, &er).is_err(), "never a file that was there");
+        drop(j);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A child that doesn't end (as one in uninterruptible sleep, which
+    /// SIGKILL can't end) is waited for KILL_WAIT at most, never for good.
+    #[test]
+    fn reap_waits_a_bounded_time() {
+        let mut c = Command::new("/bin/sh").args(["-c", "sleep 30"]).spawn().unwrap();
+        let t0 = Instant::now();
+        assert!(reap(&mut c, Duration::from_millis(200)).is_none());
+        let took = t0.elapsed();
+        assert!(took >= Duration::from_millis(200) && took < Duration::from_secs(5), "{took:?}");
+        let _ = c.kill();
+        assert!(reap(&mut c, Duration::from_secs(5)).is_some_and(|st| st.signal().is_some()));
+        assert!(KILL_WAIT <= Duration::from_secs(10));
+    }
+
+    /// Each job and a dry run's load get an ssh state directory of their
+    /// own in the session's, gone once they end; each master's socket in
+    /// one, a nested bko-holt run's too, gets `ssh -S SOCKET -O exit`.
+    #[test]
+    fn a_jobs_ssh_masters_are_ended() {
+        let base = scratch("ssh");
+        let mut sys = RealSys::new(base.clone(), base.clone());
+        let script = "test -d \"$XDG_STATE_HOME\" && printf %s \"$XDG_STATE_HOME\"";
+        let mut j = sys.start(Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), script.into()]));
+        let o = loop {
+            if let Some(o) = j.poll() {
+                break o;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let d = PathBuf::from(String::from_utf8_lossy(&o.stdout).to_string());
+        assert!(d.starts_with(&base) && d != base, "{d:?}");
+        assert!(!d.exists(), "{d:?}");
+        // Killed at its time out: gone too.
+        let mut c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), "printf %s \"$XDG_STATE_HOME\"; exec sleep 30".into()]);
+        c.timeout_ms = 200;
+        let mut j = sys.start(c);
+        let o = loop {
+            if let Some(o) = j.poll() {
+                break o;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(o.timed_out);
+        let d = PathBuf::from(String::from_utf8_lossy(&o.stdout).to_string());
+        assert!(d.starts_with(&base) && !d.exists(), "{d:?}");
+        // A dry run's load.
+        let c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), script.into()]);
+        let (ev, er) = (base.join("events-1"), base.join("stderr-1"));
+        let mut l = sys.start_load(c, How::Child, &ev, &er).unwrap();
+        let mut buf = Vec::new();
+        while l.ended(None).is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        l.read(&mut buf, 1 << 20);
+        let d = PathBuf::from(String::from_utf8_lossy(&buf).to_string());
+        assert!(d.starts_with(&base) && !d.exists(), "{d:?}");
+        drop(l);
+        let _ = fs::remove_dir_all(&base);
+        // The sockets, in a short directory (a socket's path must fit).
+        let d = PathBuf::from(format!("/tmp/bkor-sm-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let sock = |p: PathBuf| {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::os::unix::net::UnixListener::bind(&p).unwrap()
+        };
+        let _a = sock(d.join(".ssh-connectionAb12Cd/master"));
+        let _b = sock(d.join("h9.0/.ssh-connectionEf34Gh/master"));
+        fs::create_dir_all(d.join(".ssh-connectionX")).unwrap();
+        fs::write(d.join(".ssh-connectionX/master"), "").unwrap();
+        let found = ssh_master_sockets(&d);
+        assert_eq!(found, [d.join(".ssh-connectionAb12Cd/master"), d.join("h9.0/.ssh-connectionEf34Gh/master")]);
+        let said = d.join("said");
+        let ssh = d.join("ssh");
+        fs::write(&ssh, format!("#!/bin/sh\necho \"$@\" >> {}\n", said.display())).unwrap();
+        fs::set_permissions(&ssh, fs::Permissions::from_mode(0o755)).unwrap();
+        end_ssh_masters(&d, &ssh);
+        let want: Vec<String> = found.iter().map(|s| format!("-S {} -O exit bko-master", s.display())).collect();
+        assert_eq!(fs::read_to_string(&said).unwrap().lines().collect::<Vec<_>>(), want);
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_job_runs_with_the_small_environment_and_its_output_capped() {
+        let base = scratch("job");
+        let mut sys = RealSys::new(base.clone(), base.clone());
+        std::env::set_var("BKO_RESCUE_TEST_SECRET", "leak");
+        let mut c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), "env; echo oops >&2; exit 3".into()]);
+        c.env.push(("BKO_HOLT_NO_COMMIT".into(), "1".into()));
+        let mut j = sys.start(c);
+        let o = loop {
+            if let Some(o) = j.poll() {
+                break o;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let out = String::from_utf8_lossy(&o.stdout).to_string();
+        assert_eq!(o.code, Some(3));
+        assert!(out.contains("BKO_HOLT_NO_COMMIT=1") && out.contains("LC_ALL=C"), "{out}");
+        assert!(!out.contains("BKO_RESCUE_TEST_SECRET"), "never our own environment: {out}");
+        assert_eq!(o.stderr_text(), "oops\n");
+        let mut c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), "yes | head -c 100000".into()]);
+        c.stdout_max = 1000;
+        let mut j = sys.start(c);
+        let o = loop {
+            if let Some(o) = j.poll() {
+                break o;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(o.too_big && o.stdout.is_empty());
+        let mut c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), "cat".into()]);
+        c.stdin = Some(Secret::from_bytes(b"words on a pipe"));
+        let mut j = sys.start(c);
+        let o = loop {
+            if let Some(o) = j.poll() {
+                break o;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(o.stdout, b"words on a pipe");
+        let mut c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), "sleep 30".into()]);
+        c.timeout_ms = 100;
+        let mut j = sys.start(c);
+        let o = loop {
+            if let Some(o) = j.poll() {
+                break o;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(o.timed_out && o.code.is_none());
+        // What it started goes with it: its whole process group.
+        let pidfile = base.join("bg.pid");
+        let script = format!("sleep 30 & echo $! > {}; wait", pidfile.display());
+        let mut c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), script.into()]);
+        c.timeout_ms = 1000;
+        let mut j = sys.start(c);
+        let o = loop {
+            if let Some(o) = j.poll() {
+                break o;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert!(o.timed_out);
+        let pid: u32 = fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+        fs::remove_file(&pidfile).unwrap();
+        // Killed: gone once reaped, a zombie (`Z`) until then.
+        let zombie = || fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|st| st.rsplit_once(')').is_some_and(|(_, r)| r.trim_start().starts_with('Z')));
+        let gone = (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            !crate::term::ffi::exists(pid) || zombie()
+        });
+        assert!(gone, "the background sleep {pid} outlived its job");
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 0, "every output file gone");
+        let _ = fs::remove_dir_all(&base);
+    }
+}

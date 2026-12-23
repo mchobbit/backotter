@@ -1,0 +1,13 @@
+# testvm/janitor's nightly pass (docs/design/janitor.md); installed by `testvm/janitor farm install`.
+[Unit]
+Description=BackOtter retention janitor (archive old records to Bigfoot, prune caches)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/default/bko-janitor
+ExecStart=/usr/local/lib/bko-janitor/janitor host nightly
+Nice=19
+IOSchedulingClass=idle
+TimeoutStartSec=7h

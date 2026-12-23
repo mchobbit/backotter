@@ -1,0 +1,16 @@
+# RescueGrind1 L1's RAM floors (docs/design/rescuegrind1.md §4.1, §14 Open 3; build step RG1-3),
+# read by l1.py: the profiles' `floor` and `floor+N` rows.  The floor: the lowest MiB, in 32 MiB
+# steps, at which the platform's test image boots and passes its checks with its default hardware
+# (2 vCPUs, boot-test.py's machine and USB controller, the zoo attached), bisected under uefi,
+# confirmed by a second boot, and booted under bios at it (`rg l1 P --parts floor`).  Measured on
+# the farm's images of 2026-12-09 (`--real`); a new image round may move them.
+#
+# platform	floor_mib	step	measured	host	run	below the floor (uefi)
+platform	floor_mib	step	measured	host	run	below
+linux	448	32	2026-12-10	czerny	RG1-3-floor	416: Kernel panic - not syncing: No working init found; 288: GRUB's command line
+freebsd	224	32	2026-12-10	cage	RG1-3-floor	192, 160: OVMF's UEFI shell (the loader never starts)
+netbsd	224	32	2026-12-10	clementi	RG1-3-floor2	192, 160: the loader says "couldn't allocate kernel space." and stops
+openbsd	192	32	2026-12-10	copland	RG1-3-floor	160: the menu came, then the console was Killed (out of memory)
+dragonfly	160	32	2026-12-10	czerny	RG1-3-floor2	128, 96: panic within 3 s
+illumos	1024	32	2026-12-10	chopin	RG1-3-floor	992, 928, 800, 544: nothing on the serial port after the loader's Booting...
+haiku	256	32	2026-12-10	chopin	RG1-3-floor	224, 160: the shell came, the checks stalled (no prompt again)

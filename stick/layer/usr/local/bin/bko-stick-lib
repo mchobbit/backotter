@@ -1,0 +1,1405 @@
+# shellcheck shell=bash
+# BackOtter rescue stick: what bko-realworld-1a, bko-stick-backup and
+# bko-stick-restore share.
+#
+# Sourced, never run.  The caller sets, before using these:
+#   LOG      the run's log file (/dev/null until there is one)
+#   LOGDIR   where save_rustic_log puts rustic's logs
+#   SRC      where the installed system is mounted, read-only
+#   RUN BIN  RUN is in /run; BIN, a tmpfs of our own, takes the tools (copy_tools)
+#   THIS     how refusals name the command: "this test", "bko-stick-backup"
+#   STEP REASON, and an EXIT trap that reports them (die exits)
+# and gets STICK, CONFIG_DEV (find_stick), INTERNAL and EXTERNALS (find_disks),
+# ROOTS and DEEPIN_ROOTS (find_roots); for open_source, also WORK (a private
+# directory in RAM) and KEYS (NAME=FILE key files given), and gets SRC_ROOT,
+# SRC_DOC, KEYS.
+#
+# The tools mount the same places (/mnt/bko-src, /mnt/bko-config): each takes
+# stick_lock first, before any mount, and holds it until it exits; its EXIT
+# trap unmounts them only once it has checked they were free (OWN_MNT=yes).
+#
+# find_roots, mount_installed and refuse_unmounted handle plain partitions
+# holding ext2/3/4, XFS, vfat and swap, nothing else.  Disks that hold LUKS,
+# LVM, md RAID, btrfs or ZFS (stacked_disks) are opened by bko-holt source
+# open instead (open_source, close_source: docs/design/stick-stacks.md), and
+# so is a deepin 25 on plain partitions (DEEPIN_ROOTS), whose /usr, /etc and
+# /opt are layers on two filesystems (docs/design/deepin.md).
+# Every function here only reads the internal disks, and mounts them read-only.
+
+INTERNAL=() EXTERNALS=() ROOTS=() DEEPIN_ROOTS=()
+STICK= CONFIG_DEV= OWN_MNT=no BOUND=no BOUND_DIRS=()
+SRC_OPEN=no OPEN_STARTED=no SRC_ROOT= SRC_DOC= STACK_WHAT=
+SOURCE_STATE=/run/bko-holt/source.json      # bko-holt source open's own state file (source_view)
+[[ -n ${KEYS+x} ]] || KEYS=()      # the caller's key files, if it set any
+[[ -n ${HOLD_DISKS+x} ]] || HOLD_DISKS=()   # the caller's disks find_disks leaves out, if it set any
+LIB=$(readlink -f "${BASH_SOURCE[0]}")
+
+# stick_lock NAME [STATUS]: one lock for bko-realworld-1a, bko-stick-backup
+# and bko-stick-restore, held (by an open file) until the process exits, so a
+# crashed run leaves none.  A refusal exits with STATUS (default 2).  Run it
+# before the EXIT trap is set: a refused run must unmount nothing.
+stick_lock() {
+    local rc=${2:-2}
+    mkdir -p -m 700 "$RUN"
+    exec {STICK_LOCK_FD}>>"$RUN/stick.lock" || { echo "$1: can't open $RUN/stick.lock" >&2; exit "$rc"; }
+    if ! flock -n "$STICK_LOCK_FD"; then
+        echo "$1: another run of bko-stick-backup, bko-stick-restore or bko-realworld-1a is going ($(cat "$RUN/stick.lock.owner" 2>/dev/null || echo unknown)); wait for it to end" >&2
+        exit "$rc"
+    fi
+    echo "$1, pid $$, since $(date -u +%H:%M:%S) UTC" >"$RUN/stick.lock.owner"
+}
+
+say() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" | tee -a "$LOG"; }
+step() { STEP=$1; sync; printf '\n' | tee -a "$LOG"; say "==== $STEP"; }
+
+# run CMD...: logs the command, its output and its exit status.
+run() {
+    say "\$ $*"
+    local t0=$SECONDS rc
+    "$@" 2>&1 | tee -a "$LOG"
+    rc=${PIPESTATUS[0]}
+    say "  exit $rc after $((SECONDS - t0)) s"
+    return "$rc"
+}
+
+die() { REASON=$*; say "STOPPED: $REASON"; exit 1; }
+must() { run "$@" || die "$STEP: this failed: $*"; }
+
+save_rustic_log() {     # save_rustic_log NAME
+    [[ -s $RUN/log/$1.log ]] && gzip -c "$RUN/log/$1.log" >"$LOGDIR/rustic-$1.log.gz"
+    sync
+}
+
+# ---- Low-RAM mode (docs/design/boot-menu.md, "Other Options and the low-RAM
+# entries", LR2, and "Automatic low-RAM mode") ---------------------------------
+# A boot runs in low-RAM mode from the stick (no RAM copy) in two ways: the
+# top GRUB entries, "Restore this PC" and "Back up this PC" (toram
+# bko.lowmem=auto), on a PC with under 3.0 GiB of MemTotal, where the
+# initrd's copy_live_to (make-img.sh) skips the copy and leaves
+# LOWMEM_MARK; or bko.lowmem on the kernel's command line, whatever the RAM
+# (no menu entry has it since the user's 2026-12-15 decision; scripts, tests
+# and GRUB's e can still give it).  lowmem_mode says which.
+# /usr/lib/backotter/lowmem-zram makes zram0 about all of RAM then, instead
+# of half.  lowmem_cap, run by bko-stick-backup and bko-stick-restore once
+# their log is open, caps the archiver: LOWMEM_THREADS threads (bko-holt
+# load's BKO_ARCHIVER_THREADS, LR1, and GOMAXPROCS and RAYON_NUM_THREADS for
+# the archivers this script runs itself), and the whole run pinned to that
+# many CPUs, which rustic-bko's restore readers (4 a CPU) and backup maps
+# count (they read none of the variables).  2, not 1: rustic-bko's restore
+# peaked at 660 MiB with 2 CPUs and 982 MiB with 8 (rescue-ram.md,
+# measured), so 2 is the measured point; 1 is unmeasured and halves the
+# speed again.  BKO_ARCHIVER_THREADS already in the environment wins (0: no
+# cap).  Only threads and CPUs change: nothing written differs.
+LOWMEM_ARG=bko.lowmem LOWMEM_MARK=/run/backotter-lowmem LOWMEM_THREADS=2 LOWMEM=no
+
+# cmdline_has WORD: whether WORD is one of the kernel command line's words.
+cmdline_has() {
+    local words w
+    read -r -a words 2>/dev/null </proc/cmdline || return 1
+    for w in "${words[@]}"; do
+        [[ $w == "$1" ]] && return 0
+    done
+    return 1
+}
+
+# first_cpus N [STATUS]: the first N of the CPUs this process may use
+# (Cpus_allowed_list in /proc/self/status), as taskset's list "0,1".  Fails 2,
+# printing nothing, when it may use N or fewer (nothing to pin); 1 when the
+# list can't be read.
+first_cpus() {
+    local n=$1 k v list= r a b c count=0 out=
+    while read -r k v; do
+        [[ $k == Cpus_allowed_list: ]] && list=$v
+    done 2>/dev/null <"${2:-/proc/self/status}"
+    [[ $list =~ ^[0-9][0-9,-]*$ ]] || return 1
+    local IFS=,
+    for r in $list; do
+        a=${r%-*} b=${r#*-}
+        [[ $a =~ ^[0-9]+$ && $b =~ ^[0-9]+$ && $a -le $b ]] || return 1
+        for ((c = a; c <= b; c++)); do
+            count=$((count + 1))
+            [[ $count -gt $n ]] || out=${out:+$out,}$c
+        done
+    done
+    [[ $count -gt $n ]] || return 2
+    echo "$out"
+}
+
+# lowmem_mode: true on a low-RAM boot, printing why: "bko.lowmem" (the
+# kernel argument) or "automatic: under 3.0 GiB of RAM" (LOWMEM_MARK, the
+# initrd's).  False, printing nothing, on any other boot.
+lowmem_mode() {
+    if cmdline_has "$LOWMEM_ARG"; then
+        echo "$LOWMEM_ARG"
+    elif [[ -e $LOWMEM_MARK ]]; then
+        echo "automatic: under 3.0 GiB of RAM"
+    else
+        return 1
+    fi
+}
+
+# lowmem_cap: on a low-RAM boot (lowmem_mode), the cap above, said in the
+# log; LOWMEM=yes.  Nothing on any other boot.
+lowmem_cap() {
+    local why
+    why=$(lowmem_mode) || return 0
+    LOWMEM=yes
+    local n=$LOWMEM_THREADS cpus rc where zram=
+    if [[ -n ${BKO_ARCHIVER_THREADS:-} ]]; then
+        if [[ $BKO_ARCHIVER_THREADS == 0 ]]; then
+            say "low-RAM mode ($why): BKO_ARCHIVER_THREADS=0 in the environment, so no thread cap"
+            return 0
+        elif [[ $BKO_ARCHIVER_THREADS =~ ^[1-9][0-9]{0,3}$ && $BKO_ARCHIVER_THREADS -le 1024 ]]; then
+            n=$BKO_ARCHIVER_THREADS
+        else
+            say "low-RAM mode ($why): BKO_ARCHIVER_THREADS=$BKO_ARCHIVER_THREADS in the environment isn't a number from 1 to 1024: $n instead"
+        fi
+    fi
+    export BKO_ARCHIVER_THREADS=$n GOMAXPROCS=$n RAYON_NUM_THREADS=$n
+    cpus=$(first_cpus "$n")
+    rc=$?
+    if [[ $rc -eq 2 ]]; then
+        where="it has no more than $n CPU(s), so nothing to pin"
+    elif [[ $rc -ne 0 ]]; then
+        where="its CPUs unreadable, so not pinned: the variables only"
+    elif taskset -p -c "$cpus" $$ >/dev/null 2>&1; then
+        where="pinned to CPU(s) $cpus"
+    else
+        where="taskset failed, so not pinned: the variables only"
+    fi
+    [[ ! -r /sys/block/zram0/disksize ]] ||
+        zram="; zram0 $(($(</sys/block/zram0/disksize) / 1048576)) MiB"
+    say "low-RAM mode ($why): the archiver runs with $n thread(s) (BKO_ARCHIVER_THREADS, GOMAXPROCS, RAYON_NUM_THREADS), this run $where$zram"
+}
+
+# unbind: chroot_dump's binds of /dev, /proc, /sys and /run off $SRC again.
+# (umount --recursive takes the bind on top and what is mounted on it, not
+# what is beneath: a mount of the tree's own at $SRC/run, or the tmpfs an
+# older bko-holt source open put there for the ESP copies.  BOUND says
+# whether the binds are there, for a caller that must not run it twice.)
+# Only the binds chroot_dump made (BOUND_DIRS), last first: a bind that
+# failed leaves what is under it alone.
+unbind() {
+    local i b
+    for ((i = ${#BOUND_DIRS[@]} - 1; i >= 0; i--)); do
+        b=${BOUND_DIRS[$i]}
+        findmnt -rn "$SRC/$b" >/dev/null && umount --recursive "$SRC/$b" 2>&1 | tee -a "$LOG"
+    done
+    BOUND_DIRS=() BOUND=no
+}
+
+# live_medium: the partition the live medium came from (the stick's partition
+# 1), printed as /dev/NAME (docs/design/rescue-ram.md, R3c):
+#   - /cdrom's source, as casper mounted it, when that is a block device (on
+#     a CD, the CD's: no stick);
+#   - else, run from RAM (toram: /cdrom is a tmpfs holding casper's copy of
+#     the squashfs files and .disk/), the partition the command line's
+#     live-media=/dev/disk/by-partuuid/<p1> names, which make-img.sh's menu
+#     writes on every stick boot (through $RUN/moved-partuuids once
+#     bko-stick-backup gave the stick new GUIDs), and only if its marker,
+#     mounted read-only to look (ISO 9660 never writes,
+#     docs/design/ro-boot.md), has the RAM copy's image_id: a stick of
+#     another image plugged in its place since the boot isn't taken for it.
+# Fails, printing nothing: 1 when nothing is mounted at /cdrom; 2 when run
+# from RAM with no such partition (off a CD, or the stick unplugged); 3 when
+# that partition's marker isn't the RAM copy's.  Uses no say, die or LOG: the
+# console and key-access run it too, in a subshell of their own.
+live_medium() {
+    local src arg uuid= old new part dir want got=
+    src=$(findmnt -nro SOURCE /cdrom 2>/dev/null) && [[ -n $src ]] || return 1
+    if [[ -b $src ]]; then
+        echo "$src"
+        return 0
+    fi
+    for arg in $(</proc/cmdline); do
+        case $arg in
+            live-media=/dev/disk/by-partuuid/*) uuid=${arg#live-media=/dev/disk/by-partuuid/}; uuid=${uuid,,} ;;
+        esac
+    done
+    [[ $uuid =~ ^[0-9a-f-]+$ ]] || return 2
+    if [[ -s ${RUN:-/run/backotter}/moved-partuuids ]]; then
+        while read -r old new; do
+            [[ $old == "$uuid" && $new =~ ^[0-9a-f-]+$ ]] && uuid=$new
+        done <"${RUN:-/run/backotter}/moved-partuuids"
+    fi
+    part=$(readlink -f "/dev/disk/by-partuuid/$uuid" 2>/dev/null) && [[ -b $part ]] || return 2
+    want=$(json_get /cdrom/.disk/backotter.json image_id 2>/dev/null) && [[ -n $want ]] || return 3
+    mkdir -p -m 700 /run/backotter && dir=$(mktemp -d /run/backotter/live-medium.XXXXXX) || return 2
+    if mount -t iso9660 -o ro,nosuid,nodev,noexec "$part" "$dir" 2>/dev/null; then
+        got=$(json_get "$dir/.disk/backotter.json" image_id 2>/dev/null)
+        umount "$dir" 2>/dev/null || umount -l "$dir" 2>/dev/null
+    fi
+    rmdir "$dir" 2>/dev/null || true
+    [[ -n $got && $got == "$want" ]] || return 3
+    echo "$part"
+}
+
+# The disk the live medium was mounted from (casper's /cdrom, or after toram
+# the stick live_medium names), and its BACKOTTER partition.  Nothing is
+# guessed: the stick is the live medium's, and other disks are only looked at
+# to refuse (one_stick).
+find_stick() {
+    local medium rc=0
+    medium=$(live_medium) || rc=$?
+    case $rc in
+        0) ;;
+        1) die "the live medium isn't mounted at /cdrom" ;;
+        2) die "this system runs from RAM, and the stick it was started from isn't plugged in (or it was started from a CD): plug that stick in again" ;;
+        *) die "this system runs from RAM, and the stick plugged in where it was started from isn't that stick (its image isn't this system's): plug in the stick this system was started from" ;;
+    esac
+    STICK=$(lsblk -no PKNAME "$medium" | head -n 1)
+    [[ -n $STICK ]] || die "$medium isn't a partition: this needs the image written to a stick"
+    CONFIG_DEV=$(lsblk -lnpo NAME,LABEL "/dev/$STICK" | awk '$2 == "BACKOTTER" { print $1; exit }')
+    [[ -n $CONFIG_DEV ]] || die "the stick has no BACKOTTER partition"
+    one_stick "$medium"
+}
+
+# The partition of the stick with number N, as the kernel knows it.
+part_dev() {
+    local f
+    for f in /sys/class/block/"$STICK"/*/partition; do
+        [[ -r $f && $(<"$f") == "$1" ]] || continue
+        f=${f%/partition}
+        echo "/dev/${f##*/}"
+        return 0
+    done
+    return 1
+}
+
+json_get() {    # json_get FILE KEY: the value, empty for null or none
+    python3 -c 'import json, sys
+v = json.load(open(sys.argv[1])).get(sys.argv[2])
+print("" if v is None else v)' "$1" "$2"
+}
+
+hsize() { awk -v b="$1" 'BEGIN { if (b >= 1073741824) printf "%.1f GiB", b / 1073741824; else printf "%.0f MiB", b / 1048576 }'; }
+
+# menu DEFAULT OPTION...: numbered; sets PICK to the chosen index from 0.
+# Anything but a number on the list stops the run: nothing was changed.
+menu() {
+    local def=$1 i a
+    shift
+    for ((i = 1; i <= $#; i++)); do echo "  $i. ${!i}"; done | tee -a "$LOG"
+    read -r -p "Choose 1-$#${def:+ [$def]}: " a || die "no answer"
+    say "answer: $a"
+    [[ -z $a && -n $def ]] && a=$def
+    [[ $a =~ ^[0-9]+$ && $a -ge 1 && $a -le $# ]] || { REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1; }
+    PICK=$((a - 1))
+}
+
+# confirm_word PROMPT WORD: goes on only if the answer is WORD exactly;
+# anything else stops the run, nothing changed.
+confirm_word() {
+    local answer
+    read -r -p "$1" answer || die "no answer"
+    say "answer: $answer"
+    [[ $answer == "$2" ]] || { REASON="not confirmed; nothing was changed"; say "$REASON"; exit 1; }
+}
+
+# keyboard_note: on a Linux VT (tty1-tty63) the stick's keymap is what the
+# password is typed with, the image's US layout (stick-backup-boot.md, D5).
+# Over SSH or a serial console the far terminal sends the characters: no note.
+keyboard_note() {
+    if [[ $(tty 2>/dev/null) =~ ^/dev/tty([1-9]|[1-5][0-9]|6[0-3])$ ]]; then
+        echo "The keyboard is the US layout (type the password with it)."
+    fi
+}
+
+read_password() {   # read_password PROMPT VAR: as typed, spaces and all
+    local v
+    IFS= read -r -s -p "$1" v || die "no password given"
+    echo >&2
+    printf -v "$2" '%s' "$v"
+}
+
+# disk_words DEV: how the user tells a disk apart, for "unplug ...".
+disk_words() {
+    local model size serial
+    model=$(lsblk -dno MODEL "$1" 2>/dev/null | sed 's/ *$//')
+    size=$(lsblk -dno SIZE "$1" 2>/dev/null | tr -d ' ')
+    serial=$(lsblk -dno SERIAL "$1" 2>/dev/null | tr -d ' ')
+    echo "$1 (${model:-no model}, ${size:-?}${serial:+, serial $serial})"
+}
+
+# is_bko_image DISK: true if DISK carries a BackOtter image: an ISO 9660 and
+# a BACKOTTER partition, or an ISO 9660 with /.disk/backotter.json (mounted
+# read-only to look: ISO 9660 never writes, docs/design/ro-boot.md).
+is_bko_image() {
+    local p fs isos=() mnt=$RUN/other-medium found=no
+    while read -r p fs; do
+        [[ $fs == iso9660 ]] && isos+=("$p")
+    done < <(lsblk -lnpo NAME,FSTYPE "$1")
+    [[ ${#isos[@]} -gt 0 ]] || return 1
+    lsblk -lnpo NAME,LABEL "$1" | awk '$2 == "BACKOTTER" { f = 1 } END { exit !f }' && return 0
+    mkdir -p "$mnt"
+    for p in "${isos[@]}"; do
+        mount -t iso9660 -o ro "$p" "$mnt" 2>/dev/null || continue
+        [[ -e $mnt/.disk/backotter.json ]] && found=yes
+        umount "$mnt"
+        [[ $found == yes ]] && return 0
+    done
+    return 1
+}
+
+# one_stick MEDIUM: stops unless /cdrom (MEDIUM, a partition of $STICK;
+# run from RAM, the partition live_medium names) is surely the stick that
+# booted (docs/design/ro-boot.md, "Two sticks").  The
+# image's GRUB passes live-media=/dev/disk/by-partuuid/<partition 1 of the
+# stick it was loaded from>, the stick the firmware booted, and casper mounts
+# that at /cdrom.  Stops when:
+#   - live-media= names another partition than /cdrom's: the system came up
+#     from another stick than the one booted;
+#   - another disk has a partition with /cdrom's PARTUUID: an identical copy
+#     of this stick, and which of the two is /cdrom can't be told;
+#   - there's no live-media= (an older image, or GRUB couldn't tell), and
+#     another disk carries a BackOtter image;
+#   - it stopped for one of these before in this boot: unplugging a stick
+#     doesn't change which one the system came up from, only a new boot does.
+# Writes nothing to a disk: other disks' ISO 9660s are mounted read-only, if
+# at all.  A refusal is noted in $RUN/refused-two-sticks, gone at the reboot.
+one_stick() {
+    local mine want=no_pin arg d type p u list others=() copies=()
+    if [[ -s $RUN/refused-two-sticks ]]; then
+        die "an earlier run in this boot stopped because of another BackOtter stick, and unplugging one doesn't change which stick this system came up from.  Boot from the stick to use again, with no other BackOtter stick plugged in.  It said: $(<"$RUN/refused-two-sticks")"
+    fi
+    mine=$(lsblk -dno PARTUUID "$1" 2>/dev/null)
+    mine=${mine,,}
+    for arg in $(</proc/cmdline); do
+        case $arg in
+            live-media=/dev/disk/by-partuuid/*) want=${arg#live-media=/dev/disk/by-partuuid/}; want=${want,,} ;;
+        esac
+    done
+    say "the stick: the live medium is $1 (PARTUUID ${mine:-none}) on /dev/$STICK; the boot named ${want/no_pin/no partition (no live-media=)}"
+    # bko-stick-backup's first run gave the stick new GUIDs since this boot.
+    if [[ $want != no_pin && $want != "$mine" && -s $RUN/moved-partuuids ]] &&
+        grep -qx "$want $mine" "$RUN/moved-partuuids"; then
+        say "the stick's PARTUUID $want became $mine (sgdisk -G) since this boot"
+        want=$mine
+    fi
+    if [[ $want != no_pin && $want != "$mine" ]]; then
+        refuse "this system came up from another stick than the one the computer booted (it booted partition $want; the live medium is $1, on $(disk_words "/dev/$STICK")).  Unplug every BackOtter stick but the one to use, and boot from it again"
+    fi
+    while read -r d type; do
+        [[ $d != "/dev/$STICK" && ($type == disk || $type == rom) ]] || continue
+        real_disk "${d#/dev/}" || continue
+        if [[ -n $mine ]]; then
+            while read -r p u; do
+                [[ -n $u && ${u,,} == "$mine" ]] && copies+=("$d")
+            done < <(lsblk -lnpo NAME,PARTUUID "$d" 2>/dev/null)
+        fi
+        if [[ $want == no_pin && " ${copies[*]} " != *" $d "* ]] && is_bko_image "$d"; then
+            others+=("$d")
+        fi
+    done < <(lsblk -dnpo NAME,TYPE)
+    if [[ ${#copies[@]} -gt 0 ]]; then
+        list=
+        for d in "${copies[@]}"; do list+="${list:+, }$(disk_words "$d")"; done
+        refuse "an identical copy of this stick is plugged in: $list, beside $(disk_words "/dev/$STICK").  Which of them this system came from can't be told.  Unplug all but the one to use, and boot from it again"
+    fi
+    if [[ ${#others[@]} -gt 0 ]]; then
+        list=
+        for d in "${others[@]}"; do list+="${list:+, }$(disk_words "$d")"; done
+        refuse "another BackOtter stick is plugged in: $list.  This stick's boot didn't say which stick it came from (an older image, or its boot menu couldn't tell), so this system may be running from either.  Unplug the other one, and boot from this stick, $(disk_words "/dev/$STICK"), again"
+    fi
+}
+
+# refuse REASON: one_stick's die, noted for the rest of this boot.
+refuse() {
+    mkdir -p "$RUN" && printf '%s\n' "$*" >"$RUN/refused-two-sticks"
+    die "$*"
+}
+
+# copy_tools CFG: bko-holt and rustic-bko into $BIN, from BACKOTTER (mounted
+# at CFG) when it has them, else the image's own.  The stick's /run is
+# noexec.  A tmpfs of our own isn't, and chroot_dump's bind of /run brings it
+# along.
+copy_tools() {
+    local b
+    mkdir -p "$BIN"
+    findmnt -rn "$BIN" >/dev/null || mount -t tmpfs -o mode=700,size=128M tmpfs "$BIN" || die "can't make $BIN"
+    for b in bko-holt rustic-bko; do
+        if [[ -s $1/backotter/bin/$b ]]; then
+            cp "$1/backotter/bin/$b" "$BIN/$b" || die "can't copy $b"
+            say "$b: from BACKOTTER's backotter/bin"
+        else
+            cp "$(command -v "$b")" "$BIN/$b" || die "no $b on this stick"
+            say "$b: the image's own; BACKOTTER has none"
+        fi
+        chmod 755 "$BIN/$b"
+        must "$BIN/$b" --version
+        run sha256sum "$BIN/$b"
+    done
+}
+
+# real_disk NAME: whether the kernel's disk NAME (sda, not /dev/sda) has
+# hardware behind it: only then has it /sys/block/NAME/device (an NVMe
+# multipath head too, whose device is its subsystem).  lsblk calls some made-up
+# block devices TYPE disk as well: the stick's own swap, zram0
+# (docs/design/rescue-ram.md), ram* (brd), nbd*, ublk; never an internal
+# disk, nor a stick.  (loop, dm and md have no device either, but other TYPEs.)
+real_disk() { [[ -e /sys/block/$1/device ]]; }
+
+# Internal disks are those that aren't the stick and aren't on USB or an SD
+# card (mmcblk*); those are EXTERNALS.  Neither takes a made-up disk (real_disk),
+# nor a disk in HOLD_DISKS: bko-stick-restore --any-disk's disk that holds the
+# backup it reads (boot-menu.md), which is never written.
+find_disks() {
+    local name type tran ro
+    INTERNAL=() EXTERNALS=()
+    while read -r name type tran ro; do
+        [[ $type == disk && $ro == 0 && $name != "$STICK" ]] || continue
+        [[ " ${HOLD_DISKS[*]:-} " != *" $name "* ]] || continue
+        real_disk "$name" || continue
+        if [[ $tran == usb || $name == mmcblk* ]]; then
+            EXTERNALS+=("$name")
+        else
+            INTERNAL+=("$name")
+        fi
+    done < <(lsblk -dnro NAME,TYPE,TRAN,RO | awk 'NF == 3 { print $1, $2, "-", $3; next } { print }')
+    say "stick: ${STICK:-none}; internal: ${INTERNAL[*]:-none}; external: ${EXTERNALS[*]:-none}${HOLD_DISKS[*]:+; holding the backup, left alone: ${HOLD_DISKS[*]}}"
+}
+
+parts_of() { lsblk -lnpo NAME,TYPE,FSTYPE "/dev/$1" | awk '$2 == "part" { print $1, $3 }'; }
+
+ro_opts() {
+    case $1 in
+        ext3 | ext4) echo ro,noload ;;
+        xfs) echo ro,norecovery ;;
+        *) echo ro ;;
+    esac
+}
+
+# Stops at anything on the internal disks but plain partitions of ext2/3/4,
+# XFS, vfat and swap.
+refuse_unhandled() {
+    local d whole p fs
+    for d in "${INTERNAL[@]}"; do
+        whole=$(lsblk -dno FSTYPE "/dev/$d")
+        [[ -z $whole ]] || die "/dev/$d holds $whole on the whole disk, which $THIS doesn't handle"
+        while read -r p fs; do
+            case $fs in
+                ext2 | ext3 | ext4 | xfs | vfat | swap | "") ;;
+                *) die "$p holds $fs, which $THIS doesn't handle (plain ext, XFS, vfat and swap only)" ;;
+            esac
+        done < <(parts_of "$d")
+    done
+}
+
+# deepin_root DIR: whether the filesystem mounted at DIR is the root (Roota)
+# of an installed deepin 25 (docs/design/deepin.md): an fstab, its ostree
+# deployments and the mount point of its second filesystem, real directories
+# all, as bko-holt source open tells it (holt/src/source/deepin.rs,
+# is_deepin_root).  It has no os-release: that is in a layer.
+deepin_root() {
+    local d
+    [[ -e $1/etc/fstab || -L $1/etc/fstab ]] || return 1
+    for d in ostree ostree/deploy ostree/deploy/deepin ostree/deploy/deepin/deploy persistent; do
+        [[ -d $1/$d && ! -L $1/$d ]] || return 1
+    done
+}
+
+# ROOTS: the partitions holding an installed system's root; DEEPIN_ROOTS:
+# those holding a deepin 25's, which mount_installed can't mount whole.
+find_roots() {
+    ROOTS=() DEEPIN_ROOTS=()
+    local d p fs
+    for d in "${INTERNAL[@]}"; do
+        while read -r p fs; do
+            case $fs in ext2 | ext3 | ext4 | xfs) ;; *) continue ;; esac
+            mount -t "$fs" -o "$(ro_opts "$fs")" "$p" "$SRC" 2>>"$LOG" || continue
+            if [[ -f $SRC/etc/fstab && (-e $SRC/etc/os-release || -e $SRC/usr/lib/os-release) ]]; then
+                ROOTS+=("$p")
+            fi
+            ! deepin_root "$SRC" || DEEPIN_ROOTS+=("$p")
+            umount "$SRC"
+        done < <(parts_of "$d")
+    done
+}
+
+is_internal_dev() {
+    local parent i
+    parent=$(lsblk -no PKNAME "$1" 2>/dev/null | head -n 1)
+    for i in "${INTERNAL[@]}"; do [[ $i == "$parent" ]] && return 0; done
+    return 1
+}
+
+# refuse_dirty DEV FS: an ext3/4 whose journal needs replaying stops the run:
+# mounted without the replay (noload), it would be read as it was before its
+# last writes.
+refuse_dirty() {
+    if [[ $2 == ext3 || $2 == ext4 ]] && dumpe2fs -h "$1" 2>/dev/null | grep -q '^Filesystem features:.*needs_recovery'; then
+        die "$1 wasn't shut down cleanly (its journal needs replaying); boot the installed system and shut it down properly first"
+    fi
+}
+
+# Mounts the installed system read-only at $SRC, by its own fstab.
+mount_installed() {
+    local root=$1 fs source target type real
+    fs=$(lsblk -no FSTYPE "$root")
+    refuse_dirty "$root" "$fs"
+    run mount -t "$fs" -o "$(ro_opts "$fs")" "$root" "$SRC" || die "can't mount $root"
+    while read -r source target type; do
+        case $type in
+            swap | tmpfs | proc | sysfs | devpts | none | auto | squashfs | nfs* | cifs | efivarfs | debugfs) say "fstab: not mounting $target ($type)"; continue ;;
+        esac
+        [[ $target != / && $target != none ]] || continue
+        [[ $source == /* ]] || die "fstab: can't find the device for $target ($source)"
+        real=$(readlink -f "$source")
+        [[ -b $real ]] || { say "fstab: not mounting $target ($source isn't a device)"; continue; }
+        is_internal_dev "$real" || die "fstab: $target is on $real, which isn't an internal disk"
+        fs=$(lsblk -no FSTYPE "$real")
+        refuse_dirty "$real" "$fs"
+        [[ -d $SRC$target ]] || die "fstab: $target has no mount point in the installed system"
+        run mount -t "$fs" -o "$(ro_opts "$fs")" "$real" "$SRC$target" || die "can't mount $real at $target"
+    done < <(findmnt -F "$SRC/etc/fstab" -enro SOURCE,TARGET,FSTYPE | sort -k2,2)
+}
+
+# refuse_unmounted WHY: stops at a filesystem on the internal disks that the
+# installed system (mounted at $SRC) doesn't mount: it wouldn't be in the
+# backup.  WHY ends the message.
+refuse_unmounted() {
+    local d p fs
+    for d in "${INTERNAL[@]}"; do
+        while read -r p fs; do
+            case $fs in swap | "") continue ;; esac
+            findmnt -rn -S "$p" >/dev/null || die "$p ($fs) isn't mounted by the installed system, so it wouldn't be backed up; $1"
+        done < <(parts_of "$d")
+    done
+}
+
+# unmounted_esps: true when a partition of the internal disks of the ESP
+# type (GPT's C12A7328-F81F-11D2-BA4B-00A0C93EC93B, MBR's 0xef) holds vfat
+# and nothing mounts it (the installed system at $SRC mounts it nowhere):
+# UNMOUNTED_ESPS names them (E6).
+# shellcheck disable=SC2034  # UNMOUNTED_ESPS is the callers'
+unmounted_esps() {
+    local d p fs pt
+    UNMOUNTED_ESPS=
+    for d in "${INTERNAL[@]}"; do
+        while read -r p fs pt; do
+            [[ $fs == vfat ]] || continue
+            case $(tr 'A-F' 'a-f' <<<"$pt") in c12a7328-f81f-11d2-ba4b-00a0c93ec93b | 0xef) ;; *) continue ;; esac
+            findmnt -rn -S "$p" >/dev/null || UNMOUNTED_ESPS+="${UNMOUNTED_ESPS:+ }$p"
+        done < <(lsblk -lnpo NAME,TYPE,FSTYPE,PARTTYPE "/dev/$d" | awk '$2 == "part" { print $1, $3, $4 }')
+    done
+    [[ -n $UNMOUNTED_ESPS ]]
+}
+
+# The bytes the filesystems mounted at $SRC use, together: each filesystem
+# once, by df's source (btrfs subvolumes mounted apart are one filesystem;
+# on plain partitions every mount has a source of its own).
+src_used_bytes() {
+    local used=0 t n src seen=" "
+    while read -r t; do
+        read -r src n < <(df -B1 --output=source,used "$t" | tail -n 1)
+        n=$(tr -dc 0-9 <<<"$n")
+        [[ $seen != *" $src "* ]] || continue
+        seen+="$src "
+        used=$((used + ${n:-0}))
+    done < <(findmnt -R -nro TARGET "$SRC")
+    echo "$used"
+}
+
+# A service started while a tree was mounted has its own copy of the mounts,
+# in its own namespace, and that keeps the partitions busy after our umount.
+# The process a namespace is entered by may be a short-lived one (a udev
+# worker) gone before nsenter opens its namespace: the namespace counts as
+# done only if that process is still in it afterwards, else the next process
+# in it (udevd itself) does it again (bko-holt's close, 2026-12-15).
+release_src() { release_mnt "$SRC"; }
+release_mnt() {     # release_mnt DIR
+    local me f p ns seen=
+    me=$(readlink /proc/self/ns/mnt)
+    for f in /proc/[0-9]*/mountinfo; do
+        grep -q " ${1}[ /]" "$f" 2>/dev/null || continue
+        p=${f#/proc/}
+        p=${p%/mountinfo}
+        ns=$(readlink "/proc/$p/ns/mnt") || continue
+        [[ $ns != "$me" && " $seen " != *" $ns "* ]] || continue
+        say "unmounting $1 in $ns (pid $p, $(cat "/proc/$p/comm"))"
+        nsenter -t "$p" -m umount --recursive "$1" 2>&1 | tee -a "$LOG"
+        [[ $(readlink "/proc/$p/ns/mnt" 2>/dev/null) != "$ns" ]] || seen+=" $ns"
+    done
+}
+
+# Whether $BIN/bko-holt's load takes --only-disk (bko-holt from 2026-12-05
+# on): with it, a disk load isn't given is never a target and never written.
+# The images and BACKOTTER partitions before the next image round carry one
+# without it; then load runs as before.  (The help captured first: grep -q
+# leaving early under pipefail would make a match look like none.)
+holt_has_only_disk() {
+    local h
+    h=$("$BIN/bko-holt" load --help 2>&1)
+    grep -qE '^ +--only-disk[ =]' <<<"$h"
+}
+
+# Runs the tested dump inside the installed system, where /etc and the mounts
+# are its own.  The stick's kernel and command line are what it reports as
+# running; load uses neither.  On a failure DUMP_WHY says why, for die:
+# bko-holt's own words when it refused the disks (from 2026-12-05 on, a system
+# that mounts something at a system path from a disk outside INTERNAL is
+# refused, "--only-disk leaves out D, which the system being dumped needs
+# (why): name it too"), a deepin it can't back up as it is (writable, or
+# a deploy, merge or cleanup unfinished), or inactive ZFS boot environments
+# source open mounted at places the dump doesn't list (F6), else "bko-holt
+# dump failed".
+# shellcheck disable=SC2034  # DUMP_WHY is the callers'
+# DUMP_EXTRA (an array, if set): more of dump's options, e.g. --keyboard-desktop.
+chroot_dump() {     # chroot_dump OUTPUT
+    local args=() d b rc err why
+    DUMP_WHY="bko-holt dump failed"
+    for d in "${INTERNAL[@]}"; do args+=(--only-disk "$d"); done
+    [[ -z ${DUMP_EXTRA[0]+x} ]] || args+=("${DUMP_EXTRA[@]}")
+    BOUND=yes
+    for b in dev proc sys run; do
+        mount --rbind --make-rslave "/$b" "$SRC/$b" || { unbind; return 1; }
+        BOUND_DIRS+=("$b")
+    done
+    err=$RUN/dump.err
+    say "\$ chroot $SRC $BIN/bko-holt dump ${args[*]} > $1"
+    env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin chroot "$SRC" "$BIN/bko-holt" dump "${args[@]}" >"$1" 2>"$err"
+    rc=$?
+    cat "$err" >>"$LOG"
+    say "  exit $rc, $(wc -c <"$1") bytes"
+    unbind
+    if [[ $rc -ne 0 ]]; then
+        # "bko-holt dump: A; B": each refusal of the disks on its own line.
+        why=$(sed -n 's/^bko-holt dump: //p' "$err" | sed 's/; /\n/g' |
+            grep -E -e '--only-disk leaves out ' -e '^--exclude-disk .*needs this disk')
+        if [[ -n $why ]]; then
+            DUMP_WHY="the installed system needs a disk besides the internal ones (${INTERNAL[*]}), which are all this backs up: ${why//$'\n'/; }"
+        else
+            # holt/src/deepin.rs's refusals, and report::tree_bes_refusal
+            # (F6: the ZFS boot environments source open mounted aren't
+            # where the dump lists them), one line.
+            why=$(sed -n 's/^bko-holt dump: //p' "$err" |
+                grep -E -e '^(this )?deepin\b' -e '^source open mounted ZFS boot environments ' | head -n 1)
+            [[ -z $why ]] || DUMP_WHY="bko-holt can't back this system up as it is: $why"
+        fi
+    fi
+    rm -f "$err"
+    return "$rc"
+}
+
+# ---- Stacked disks: bko-holt source open (docs/design/stick-stacks.md) ------
+
+# stacked_disks: true when an internal disk holds, whole or in a partition,
+# LUKS, LVM, md RAID, btrfs or ZFS, which find_roots and mount_installed don't
+# open: bko-holt source open opens those disks (open_source).  STACK_WHAT
+# names what it found ("LUKS, LVM").  Plain partitions alone (ext2/3/4, XFS,
+# vfat, swap) keep v1's path, and anything else on them refuse_unhandled's.
+stacked_disks() {
+    local d fs w what=
+    for d in "${INTERNAL[@]}"; do
+        while read -r fs; do
+            case $fs in
+                crypto_LUKS) w=LUKS ;;
+                LVM2_member) w=LVM ;;
+                linux_raid_member) w="md RAID" ;;
+                btrfs) w=btrfs ;;
+                zfs_member) w=ZFS ;;
+                *) continue ;;
+            esac
+            [[ ", $what, " == *", $w, "* ]] || what+="${what:+, }$w"
+        done < <(lsblk -nro FSTYPE "/dev/$d")
+    done
+    STACK_WHAT=$what
+    [[ -n $what ]]
+}
+
+# source_doc FILE PART: a part of bko-holt source's document FILE
+# (holt-json.md, bko-holt-source), a line each, its fields by tabs:
+#   refused    CODE DEV TEXT              the first refusal; - for an empty
+#                                         field (bash's read merges two tabs)
+#   root       DEV-OR-DATASET KIND UUID   UUID: a btrfs root's, else empty
+#   degraded   TAG TEXT                   TAG the snapshot's: degraded:NAME
+#   extra      TARGET DEV KIND            D9's: nothing mounts them, backed up
+#   esp_copies TARGET AT                  D9's ESP copies (E2): backed up from
+#                                         AT on the stick as TARGET
+#   be_copies  TARGET AT                  the inactive ZFS boot environments'
+#                                         datasets (F6): backed up from AT on
+#                                         the stick as TARGET (/run/bko-be/...)
+#   unmounted  TEXT                       not backed up, and why
+#   notes      TEXT
+#   opened     TEXT                       one line: what was opened
+#   luks       N                          LUKS volumes and keystores opened
+#   problems   TEXT                       close_problems, a line each
+source_doc() {
+    python3 -c '
+import json, re, sys
+d = json.load(open(sys.argv[1]))
+part = sys.argv[2]
+def one(s):
+    return " ".join(str("" if s is None else s).split())
+def tag(name):
+    n = re.sub(r"^/dev/(md/)?", "", str(name or ""))
+    return "degraded:" + (re.sub(r"[^A-Za-z0-9._:+-]", "_", n) or "_")
+if part == "refused":
+    for r in d.get("refused") or []:
+        print("\t".join(one(x) or "-" for x in (r.get("code"), r.get("dev"), r.get("text"))))
+        break
+elif part == "root":
+    r = d.get("root") or {}
+    print("\t".join(one(x) for x in (r.get("dataset") or r.get("dev"), r.get("kind"), r.get("uuid"))))
+elif part == "degraded":
+    for g in d.get("degraded") or []:
+        if g.get("kind") == "md":
+            present = g.get("present") or []
+            text = "the RAID array %s (%s) is degraded: %d of its %s disks are here (%s)" % (
+                g.get("name"), g.get("level") or "md", len(present), g.get("raid_devices", "?"),
+                ", ".join(present) or "none")
+            if g.get("stale"):
+                text += "; left out as stale: " + ", ".join(g["stale"])
+        else:
+            bad = ["%s %s" % (v.get("vdev"), v.get("state")) for v in g.get("vdevs") or []
+                   if v.get("state") not in (None, "ONLINE")]
+            text = "the ZFS pool %s is %s%s" % (g.get("name"), g.get("health"), (": " + ", ".join(bad)) if bad else "")
+        print(tag(g.get("name")) + "\t" + one(text))
+elif part == "extra":
+    for e in d.get("extra") or []:
+        print("\t".join(one(x) for x in (e.get("target"), e.get("dev"), e.get("kind"))))
+elif part == "esp_copies":
+    for e in d.get("extra") or []:
+        if e.get("kind") == "esp_copy" and e.get("at"):
+            print("\t".join(one(x) for x in (e.get("target"), e.get("at"))))
+elif part == "be_copies":
+    for e in d.get("extra") or []:
+        if e.get("kind") == "zfs_be" and e.get("at"):
+            print("\t".join(one(x) for x in (e.get("target"), e.get("at"))))
+elif part == "unmounted":
+    for u in d.get("unmounted") or []:
+        print(one("%s (%s): %s" % (u.get("name"), u.get("kind"), u.get("why"))))
+elif part == "notes":
+    for n in d.get("notes") or []:
+        print(one(n))
+elif part == "opened":
+    words = {"md": ("md RAID", "name"), "luks": ("LUKS", "name"), "vg": ("LVM", "vg"), "pool": ("ZFS pool", "pool"),
+             "keystore": ("ZFS keystore", "pool"), "zfs_key": ("ZFS key", "dataset")}
+    seen = {}
+    for o in d.get("opened") or []:
+        w = words.get(o.get("kind"))
+        if w:
+            seen.setdefault(w[0], []).append(str(o.get(w[1]) or "?"))
+    print("; ".join("%s %s" % (k, ", ".join(v)) for k, v in seen.items()) or "nothing but the disks")
+elif part == "luks":
+    print(sum(1 for o in d.get("opened") or [] if o.get("kind") in ("luks", "keystore")))
+elif part == "problems":
+    for p in d.get("close_problems") or []:
+        print(one("%s: %s" % (p.get("step"), p.get("why"))))
+' "$1" "$2"
+}
+
+# source_view: what the installed system mounts over its own root from
+# directories already in it, as bko-holt source open worked it out (its state
+# file's view, which the chrooted dump mounts too: holt/src/source/view.rs):
+# {"etc": [DIR, ...], ...}, each DIR from the root, the topmost layer first,
+# for resolve_in_src.  Only deepin has one.  Fails, printing why, when the
+# file isn't this open's or doesn't cover what a deepin's names are read from.
+source_view() {
+    python3 -c '
+import json, re, sys
+plain = re.compile(r"(?!\.{1,2}(/|$))[A-Za-z0-9._-]+(/(?!\.{1,2}(/|$))[A-Za-z0-9._-]+)*")
+try:
+    d = json.load(open(sys.argv[1]))
+    if d.get("format") != "bko-holt-source-state" or d.get("altroot") != sys.argv[2]:
+        sys.exit("%s is not the state of what is open at %s" % tuple(sys.argv[1:3]))
+    view = {v["at"]: v["dirs"] for v in d.get("view") or []}
+    if not all(plain.fullmatch(p) for at, dirs in view.items() for p in [at] + dirs):
+        sys.exit("%s names a path that is not a plain one" % sys.argv[1])
+except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+    sys.exit("%s: %s" % (sys.argv[1], e))
+lacks = [at for at in ("usr", "etc", "var") if not view.get(at)]
+if lacks:
+    sys.exit("%s has nothing of /%s" % (sys.argv[1], ", /".join(lacks)))
+print(json.dumps(view))' "$SOURCE_STATE" "$SRC" 2>&1
+}
+
+# deepin_view: source_view's JSON for a deepin 25 no source open has opened:
+# its root is mounted at $SRC and its second filesystem at $SRC/persistent.
+# /usr and /etc only, which is all an os-release is read through.  The layers
+# are the default deployment's, as deepin's initramfs and bko-holt work them
+# out (holt/src/deepin.rs, Deployment::read and stack).  Fails, with why on
+# stderr, when a file that says which they are is missing or damaged; no link
+# is followed, and only regular files are read.
+deepin_view() {
+    python3 -c '
+import json, os, re, stat, sys
+DATA, OVERLAY, BASES = "persistent/ostree/data", "persistent/overlay/data", "ostree/deploy/deepin/deploy"
+def mode(path):
+    full, m = sys.argv[1], stat.S_IFDIR
+    for c in path.split("/"):
+        if not stat.S_ISDIR(m):
+            raise ValueError("%s: not a directory on the way" % path)
+        full = os.path.join(full, c)
+        m = os.lstat(full).st_mode
+    return m
+def is_dir(path):
+    try:
+        return stat.S_ISDIR(mode(path))
+    except (OSError, ValueError):
+        return False
+def read(path):
+    if not stat.S_ISREG(mode(path)):
+        raise ValueError("%s is not a regular file" % path)
+    with open(os.path.join(sys.argv[1], path), errors="replace") as f:
+        return f.read(65536)
+def an_id(i, path):
+    if not re.fullmatch("[A-Za-z0-9._-]{1,128}", i) or not i.strip("."):
+        raise ValueError("%s: %r is no id" % (path, i[:80]))
+    return i
+try:
+    ids = [l.strip() for l in read(DATA + "/status.list").splitlines()]
+    ids = [l for l in ids if l and ":" not in l]
+    if not ids:
+        raise ValueError("status.list names no deployment")
+    me = DATA + "/" + an_id(ids[0], "status.list")
+    config = {}
+    for l in read(me + "/config").splitlines():
+        k, eq, v = l.strip().partition("=")
+        if eq and v.strip() and not k.startswith("#"):
+            config[k.strip()] = v.strip()
+    parent = me + "/checkout/usr/share/deepin-immutable-ctl/state/ostree-parent"
+    base = BASES + "/" + an_id(read(parent).strip(), parent)
+    if not is_dir(base + "/usr"):
+        raise ValueError("%s is not there, or has no usr" % base)
+    tops = []
+    for v in (config.get("upper", "default"), config.get("lower", "none")):
+        if v == "default" or v.startswith("default:"):
+            tops.append(OVERLAY + "/" + an_id(v[8:] if ":" in v else ids[0], "config") + "/%s-upper")
+        elif v != "none":
+            tops.append(OVERLAY + "/layer-" + an_id(v, "config") + "/%s")
+    view = {}
+    for at in ("usr", "etc"):
+        dirs = [t % at for t in tops] + [me + "/checkout/" + at, base + "/" + at]
+        view[at] = [d for i, d in enumerate(dirs) if d not in dirs[:i] and is_dir(d)]
+        if not view[at]:
+            raise ValueError("no layer has /" + at)
+except (OSError, ValueError) as e:
+    sys.exit("deepin: %s" % e)
+print(json.dumps(view))' "$SRC"
+}
+
+# (bko-stick-backup has this and in_src too, the same, and runs its own.)
+#
+# Paths in the installed system, one a line, as they really are inside $SRC:
+# its symlinks followed there, not on the stick's own root.  On a deepin 25
+# ($SRC_VIEW) a path under /usr, /etc, /opt, /var, /home or /root is where the
+# running system has it from: the topmost layer that has it (a whiteout hides
+# the layers below it, and so does an opaque directory), or the directory of
+# /persistent bound there (/home/u is /persistent/home/u).
+resolve_in_src() {
+    python3 -c '
+import json, os, stat, sys
+root = sys.argv[1]
+view = json.loads(sys.argv[2] or "{}")
+def opaque(p):
+    try:
+        return os.getxattr(p, "trusted.overlay.opaque", follow_symlinks=False) == b"y"
+    except (OSError, AttributeError):
+        return False
+def where(parts):   # PARTS, a path of the running system: the same from $SRC
+    if not parts or parts[0] not in view:
+        return parts
+    rest, dirs = parts[1:], [d.split("/") for d in view[parts[0]]]
+    for d in dirs:
+        hides = False
+        for i in range(len(rest) + 1):
+            p = os.path.join(root, *d, *rest[:i])
+            try:
+                st = os.lstat(p)
+            except OSError:
+                break
+            # Found; or a file or a whiteout on the way: no layer below counts.
+            if i == len(rest) or not stat.S_ISDIR(st.st_mode):
+                return d + rest
+            hides = hides or opaque(p)
+        if hides:
+            return d + rest
+    return dirs[0] + rest
+def real(path):
+    parts, out, hops = [p for p in path.split("/") if p], [], 0
+    while parts:
+        c = parts.pop(0)
+        if c == ".":
+            continue
+        if c == "..":
+            if out:
+                out.pop()
+            continue
+        full = os.path.join(root, *where(out + [c]))
+        if os.path.islink(full):
+            hops += 1
+            if hops > 40:
+                return None
+            t = os.readlink(full)
+            if t.startswith("/"):
+                out = []
+            parts = [p for p in t.split("/") if p] + parts
+        else:
+            out.append(c)
+    return "/" + "/".join(where(out))
+for line in sys.stdin:
+    r = real(line.rstrip("\n"))
+    if r is not None:
+        print(r)' "$SRC" "$SRC_VIEW"
+}
+
+# in_src PATH...: the first of these paths of the installed system that is a
+# file there, as the stick reads it ($SRC and all); nothing when none is.
+in_src() {
+    printf '%s\n' "$@" | resolve_in_src | while IFS= read -r f; do [[ -f $SRC$f ]] && { echo "$SRC$f"; break; }; done
+}
+
+# esp_copies_dir: ESP_COPIES, the one directory on the stick that holds the
+# ESP copies source open mounted ($SRC_DOC's esp_copies: each at DIR/KEY,
+# backed up as /run/bko-esp/KEY), or empty when there are none; dies when
+# they aren't laid out so (a copy a backup of DIR as /run/bko-esp would put
+# elsewhere, or one in the tree, as an older bko-holt mounted them).
+# shellcheck disable=SC2034  # ESP_COPIES is the callers'
+esp_copies_dir() {
+    local tgt at dir=
+    ESP_COPIES=
+    while IFS=$'\t' read -r tgt at; do
+        [[ $at == /* && $at != "$SRC" && $at != "$SRC"/* && ${at##*/} == "${tgt##*/}" && ${tgt%/*} == /run/bko-esp ]] ||
+            die "bko-holt source open put the ESP copy $tgt at '$at': not one directory on the stick, outside the tree, that a backup as /run/bko-esp puts at $tgt"
+        [[ -z $dir || $dir == "${at%/*}" ]] ||
+            die "bko-holt source open put the ESP copies in two places (${dir}, ${at%/*})"
+        dir=${at%/*}
+    done < <(source_doc "$SRC_DOC" esp_copies)
+    ESP_COPIES=$dir
+    local n
+    n=$(source_doc "$SRC_DOC" extra | awk -F '\t' '$3 == "esp_copy"' | wc -l)
+    [[ $n -eq 0 || -n $dir ]] ||
+        die "this bko-holt mounts the ESP copies in the tree, under its /run; this stick's bko-stick-backup backs them up from the stick only (E2): use a bko-holt from the same image"
+    [[ -z $dir ]] || say "the ESP copies are on the stick at $dir: backed up as /run/bko-esp"
+}
+
+# be_copies_dir: BE_COPIES, the one directory on the stick that holds the
+# inactive ZFS boot environments source open mounted (F6; $SRC_DOC's
+# be_copies: each dataset at DIR/REL, backed up as /run/bko-be/REL), or
+# empty when there are none; dies when they aren't laid out so (a dataset
+# a backup of DIR as /run/bko-be would put elsewhere, or one in the tree).
+# shellcheck disable=SC2034  # BE_COPIES is the callers'
+be_copies_dir() {
+    local tgt at rel dir=
+    BE_COPIES=
+    while IFS=$'\t' read -r tgt at; do
+        rel=${tgt#/run/bko-be/}
+        # No empty, . or .. component in REL, nor a . or .. in AT (a name
+        # with .. in it, as void..old, is a component like any other).
+        [[ $tgt == /run/bko-be/?* && /$rel/ != *//* && /$rel/ != */./* && /$rel/ != */../* && $at == /* && $at/ != */./* && $at/ != */../* && $at != "$SRC" && $at != "$SRC"/* && $at == */"$rel" ]] ||
+            die "bko-holt source open put the boot environment $tgt at '$at': not one directory on the stick, outside the tree, that a backup as /run/bko-be puts at $tgt"
+        [[ -z $dir || $dir == "${at%/"$rel"}" ]] ||
+            die "bko-holt source open put the boot environments in two places (${dir}, ${at%/"$rel"})"
+        dir=${at%/"$rel"}
+    done < <(source_doc "$SRC_DOC" be_copies)
+    BE_COPIES=$dir
+    local n
+    n=$(source_doc "$SRC_DOC" extra | awk -F '\t' '$3 == "zfs_be"' | wc -l)
+    [[ $n -eq $(source_doc "$SRC_DOC" be_copies | wc -l) ]] ||
+        die "bko-holt source open mounted a boot environment without saying where on the stick"
+    [[ -z $dir ]] || say "the inactive ZFS boot environments are on the stick at $dir: backed up as /run/bko-be"
+}
+
+# source_refusal CODE DEV TEXT: bko-holt source open's refusal, in v1's words
+# where v1 had them (refuse_dirty, refuse_unmounted, find_roots's), with
+# bko-holt's own words after.  DEV empty or -: the refusal names no device.
+source_refusal() {
+    local code=$1 dev=$2 text=$3
+    [[ $text != - ]] || text=
+    if [[ -z $dev || $dev == - ]]; then
+        dev="the internal disks"
+        # holt's own words name what nothing mounts: they stand alone.
+        [[ $code != uncovered || -z $text ]] ||
+            { echo "${text%% (--allow-uncovered*}; $THIS backs up only what the installed system mounts"; return; }
+    fi
+    case $code in
+        log_replay) echo "$dev wasn't shut down cleanly (its journal or log needs replaying); boot the installed system and shut it down properly first ($text)" ;;
+        luks_machine_only) echo "$dev opens only with this machine's own key (TPM2, FIDO2 or clevis): no passphrase opens it.  Add a passphrase or a recovery key on the installed system first, then run $THIS again ($text)" ;;
+        needs_force) echo "a RAID array on the internal disks won't start without forcing it, which $THIS never does: too few of its disks are here, or they disagree ($text)" ;;
+        uncovered) echo "$dev isn't mounted by the installed system, so it wouldn't be backed up; $THIS backs up only what the installed system mounts ($text)" ;;
+        fs_unhandled) echo "$dev holds a filesystem $THIS can't read without writing to it yet ($text)" ;;
+        no_root) echo "no installed system on the internal disks ($text)" ;;
+        two_roots) echo "more than one installed system ($text); $THIS handles one" ;;
+        no_key) echo "$dev can't be opened: $text" ;;
+        md_unhandled | lvm_unhandled | luks_unhandled | vg_partial | btrfs_missing_device | thin_pool_unhealthy | log_unknown)
+            echo "$THIS doesn't handle what is on $dev yet: $text" ;;
+        *) echo "bko-holt source open refused ($code): $text" ;;
+    esac
+}
+
+# ask_passphrase DEV FILE TRY: DEV's passphrase, typed, into FILE (mode 600,
+# in RAM, no final newline: bko-holt's --key-file).  TRY: how many were typed
+# for DEV before it, each of them wrong.  It is read with echo off, never
+# logged, never in a command's arguments (printf is bash's own).
+ask_passphrase() {
+    local what pp
+    if [[ $1 == /dev/* ]]; then what="The encrypted volume $1 (LUKS)"; else what="The encrypted ZFS dataset $1"; fi
+    [[ $3 -eq 0 ]] || say "that passphrase doesn't open $1 (try $(($3 + 1)) of 3 next)"
+    say "$what is locked: the passphrase this machine asks for when it starts opens it, read-only.  It stays in RAM, for this run only."
+    keyboard_note
+    IFS= read -r -s -p "Passphrase for $1: " pp || die "no passphrase was given for $1; nothing was backed up"
+    echo >&2
+    [[ -n $pp ]] || die "no passphrase was given for $1; nothing was backed up"
+    (umask 077 && printf '%s' "$pp" >"$2") || die "can't write $2"
+    unset pp
+}
+
+# open_source: the internal disks opened read-only, layer by layer, by
+# bko-holt source open (stick-stacks.md section 1), and the installed system
+# mounted read-only at $SRC by its own fstab and ZFS properties, with the
+# boot filesystems it never mounts (D9).  A LUKS volume or ZFS encryption
+# root that no key file opens is asked for (ask_passphrase), three tries a
+# volume; the one typed last is tried first on the next volume (bko-holt's
+# order), so one passphrase everywhere is typed once.  Each try is a new open:
+# a refused open closed everything it had opened.  Any other refusal stops
+# the run (source_refusal).  Sets SRC_OPEN, SRC_DOC (the document), SRC_ROOT
+# (the root's device or dataset) and KEYS (NAME=FILE: the caller's, then the
+# typed ones, in $WORK/keys).
+open_source() {
+    # Per volume asked for (parallel arrays: bash 3's too, for the Mac's tests):
+    # its name in bko-holt's refusal, its key file, how many were typed.
+    local vols=() files=() tries=()
+    local args d k i rc code dev text n f name round=0 problems err=$WORK/source-open.err
+    SRC_DOC=$WORK/source-open.json
+    [[ $("$BIN/bko-holt" source --help 2>&1) == *"source open --disk"* ]] ||
+        die "the internal disks hold $STACK_WHAT, and this stick's bko-holt ($("$BIN/bko-holt" --version 2>/dev/null | head -n 1)) can't open them read-only: write a newer image to the stick"
+    mkdir -p -m 700 "$WORK/keys" || die "can't make $WORK/keys"
+    while :; do
+        round=$((round + 1))
+        [[ $round -le 30 ]] || die "bko-holt source open was refused $((round - 1)) times; stopping"
+        args=(source open --altroot "$SRC")
+        for d in "${INTERNAL[@]}"; do args+=(--disk "/dev/$d"); done
+        for k in ${KEYS[@]+"${KEYS[@]}"}; do args+=(--key-file "$k"); done
+        args+=(--json)
+        OPEN_STARTED=yes
+        # The key files by their paths only: what is in them is never here.
+        say "\$ $BIN/bko-holt ${args[*]}"
+        "$BIN/bko-holt" "${args[@]}" >"$SRC_DOC" 2>"$err"
+        rc=$?
+        tee -a "$LOG" <"$err"
+        say "  exit $rc"
+        [[ $rc -ne 0 ]] || break
+        [[ $rc -eq 1 && -s $SRC_DOC ]] || die "bko-holt source open failed (exit $rc): $(tail -n 1 "$err")"
+        IFS=$'\t' read -r code dev text < <(source_doc "$SRC_DOC" refused)
+        [[ $dev != - ]] || dev=
+        [[ $text != - ]] || text=
+        # Another open's state file: not ours to close.
+        [[ $code != already_open ]] || OPEN_STARTED=no
+        problems=$(source_doc "$SRC_DOC" problems | tr '\n' ';')
+        [[ -z $problems ]] || die "bko-holt source open was refused ($code: $text), and then couldn't close everything it had opened ($problems): reboot the stick before using these disks"
+        # A key from Ubuntu's keystore that doesn't load isn't a passphrase's.
+        if [[ $code == no_key && -n $dev && $text != *"/run/keystore/"* ]]; then
+            i=0
+            while [[ $i -lt ${#vols[@]} && ${vols[$i]} != "$dev" ]]; do i=$((i + 1)); done
+            if [[ $i -eq ${#vols[@]} ]]; then
+                f=$WORK/keys/key-$((i + 1))
+                vols+=("$dev") files+=("$f") tries+=(0)
+                # Named for the volume, so bko-holt tries it there first;
+                # else (a name the caller gave already) only by its order.
+                name=$dev
+                for k in ${KEYS[@]+"${KEYS[@]}"}; do [[ ${k%%=*} != "$name" ]] || name=typed-$((i + 1)); done
+                KEYS+=("$name=$f")
+            fi
+            n=${tries[$i]}
+            [[ $n -lt 3 ]] || die "three passphrases were typed for $dev, and none of them opens it; nothing was backed up"
+            ask_passphrase "$dev" "${files[$i]}" "$n"
+            tries[$i]=$((n + 1))
+            continue
+        fi
+        die "$(source_refusal "$code" "$dev" "$text")"
+    done
+    SRC_OPEN=yes
+    IFS=$'\t' read -r SRC_ROOT _ _ < <(source_doc "$SRC_DOC" root)
+    [[ -n $SRC_ROOT ]] || die "bko-holt source open names no root"
+}
+
+# close_source: bko-holt source close (unmount, export, deactivate, stop,
+# close, the disks read-write again), after chroot_dump's binds are off and
+# the tree's mounts are gone from other mount namespaces.  True when
+# everything closed (or nothing of ours was open).
+close_source() {
+    local rc
+    [[ $OPEN_STARTED == yes || $SRC_OPEN == yes ]] || return 0
+    [[ $BOUND == no ]] || unbind
+    release_src
+    say "\$ $BIN/bko-holt source close --json"
+    "$BIN/bko-holt" source close --json >"$WORK/source-close.json" 2>>"$LOG"
+    rc=$?
+    say "  exit $rc"
+    if [[ $rc -eq 0 ]]; then
+        SRC_OPEN=no OPEN_STARTED=no
+        return 0
+    fi
+    say "bko-holt source close didn't close everything: $(source_doc "$WORK/source-close.json" problems 2>/dev/null | tr '\n' ';')"
+    return 1
+}
+
+# rustic-bko exits as restic-bko does (--strict-exit, 0.11.4+backotter.8): 3
+# for a backup that left out files or metadata it couldn't read, so that
+# `must` stops there; 1 for a restore that couldn't set metadata.  The
+# variable, not the flag: an older rustic-bko ignores it.
+export RUSTIC_STRICT_EXIT=true
+rlog() { echo --log-level-logfile debug --log-file "$RUN/log/$1.log"; }
+
+# snapshot_ids FILE: the snapshot IDs in FILE, `rustic-bko snapshots --json`'s
+# output (grouped or not), one a line.
+snapshot_ids() {
+    python3 -c 'import json, sys
+def walk(v):
+    if isinstance(v, dict):
+        if "time" in v and "tree" in v and "id" in v:
+            print(v["id"])
+            return
+        for x in v.values():
+            walk(x)
+    elif isinstance(v, list):
+        for x in v:
+            walk(x)
+walk(json.load(open(sys.argv[1])))' "$1"
+}
+
+# meta_compare REPO PASSWORD_FILE SNAPSHOT:PATH TREE OUTDIR: the restored
+# TREE against the snapshot, by metadata only (stick-restore-boot.md, D8):
+# each entry's name, type (a link's target, a device's number), a file's
+# size, mode, owner and group (as numbers) and mtime.  Not the content:
+# decrypting it authenticated every blob the restore wrote.
+#
+# Why not `rustic-bko diff`: its --metadata compares whole nodes (inode,
+# ctime, atime, link count, device id: no restored file can match those),
+# and without it it reads every file's content again; --no-content compares
+# no sizes.  So both sides come from `rustic-bko ls --json --long`, the
+# snapshot's (--recursive) and the local tree's, read the same way the
+# backup read the disk, and are joined here in rustic's own path order.
+#
+# Expected, and listed as such: what the snapshot has that a restore never
+# makes (sockets); owners and modes on FAT, which keeps none, and its mtimes
+# to its 2 s; a FAT root's times, which it doesn't keep; the backup tool's
+# own /.bko-holt (its system.json), which load leaves out; what is mounted
+# over TREE that isn't a block device's (a bind of the rescue system's /dev,
+# /proc, ...; an inactive ZFS boot environment's dataset); and load's own
+# mount points for those boot environments under /run/bko-be (/var/run on
+# illumos) where the backup has none, which load's boot stage unmounts and
+# removes (stick-stacks.md N3).  Anything else is unexpected, bko-holt's own log
+# (/var/log/bko-holt) too: the compare runs before load's boot stage, which
+# is where load writes it.  Writes OUTDIR/compare-unexpected.txt and
+# compare-expected.txt, a line each, and prints the totals.  Returns 0 when
+# nothing is unexpected, 1 when something is, 2 when it couldn't compare.
+meta_compare() {
+    local repo=$1 pw=$2 snap=$3 tree=${4%/} out=$5
+    # None when TREE isn't a mount point; then nothing is mounted over it.
+    findmnt -R -nro TARGET,FSTYPE,SOURCE "$tree" >"$out/compare-mounts.txt" 2>>"$LOG" || : >"$out/compare-mounts.txt"
+    python3 -c '
+import calendar, io, json, re, subprocess, sys
+
+rustic, repo, pw, snap, tree, out = sys.argv[1:7]
+FAT = {"vfat", "msdos", "exfat", "ntfs", "ntfs3", "fuseblk"}
+CAP = 20000
+# The directory bko-holt load mounts the inactive ZFS boot environments in for
+# the restore (zfs_be.rs BE_DIR, ILLUMOS_BE_DIR), relative to TREE.
+BE_DIRS = ("run/bko-be", "var/run/bko-be")
+
+def unescape(s):
+    return re.sub(r"\\x([0-9a-fA-F]{2})", lambda m: chr(int(m.group(1), 16)), s)
+
+def rel_of(target):
+    if target == tree:
+        return ""
+    return target[len(tree) + 1:] if target.startswith(tree + "/") else None
+
+fat, virtual = [], {}
+for line in open(out + "/compare-mounts.txt"):
+    f = line.split()
+    if len(f) < 3:
+        continue
+    t, fs, src = unescape(f[0]), f[1], unescape(f[2])
+    r = rel_of(t)
+    if r is None or r == "":
+        continue
+    if fs in FAT:
+        fat.append(r)
+    elif not src.startswith("/dev/"):
+        virtual[r] = fs
+
+def under(r, roots):
+    return any(r == x or r.startswith(x + "/") for x in roots)
+
+def below(r, roots):
+    return any(r.startswith(x + "/") for x in roots)
+
+def entries(cmd, errfile):
+    with open(errfile, "w") as err:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=err)
+    r = io.TextIOWrapper(p.stdout, encoding="utf-8", errors="surrogateescape")
+    dec = json.JSONDecoder()
+    buf, pos, eof, state = "", 0, False, "start"
+    while True:
+        while pos < len(buf) and buf[pos] in " \t\r\n":
+            pos += 1
+        if pos >= len(buf):
+            if eof:
+                break
+            chunk = r.read(1 << 20)
+            eof = not chunk
+            buf, pos = buf[pos:] + chunk, 0
+            continue
+        c = buf[pos]
+        if state == "start":
+            if c != "[":
+                raise ValueError("%s: not a JSON list" % cmd[-1])
+            pos, state = pos + 1, "list"
+        elif state == "end":
+            raise ValueError("%s: something after the list" % cmd[-1])
+        elif c == "]":
+            pos, state = pos + 1, "end"
+        elif c == ",":
+            pos += 1
+        else:
+            try:
+                obj, end = dec.raw_decode(buf, pos)
+            except ValueError:
+                if eof:
+                    raise
+                chunk = r.read(1 << 20)
+                eof = not chunk
+                buf, pos = buf[pos:] + chunk, 0
+                continue
+            pos = end
+            yield obj
+    rc = p.wait()
+    if rc != 0 or state != "end":
+        raise RuntimeError("rustic-bko ls %s: exit %d (%s)" % (cmd[-1], rc, errfile))
+
+TS = re.compile(r"(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d{1,9}))?(Z|[+-]\d\d:?\d\d)?$")
+
+def ns(s):
+    m = TS.match(s or "")
+    if not m:
+        return s
+    y, mo, d, h, mi, se, frac, tz = m.groups()
+    t = calendar.timegm((int(y), int(mo), int(d), int(h), int(mi), int(se)))
+    if tz and tz != "Z":
+        z = tz[1:].replace(":", "")
+        t -= (1 if tz[0] == "+" else -1) * (int(z[:2]) * 3600 + int(z[2:]) * 60)
+    return t * 10**9 + int((frac or "0").ljust(9, "0"))
+
+def node(e):
+    kind = (e.get("type"), e.get("linktarget"), e.get("linktarget_raw"), e.get("device"))
+    return {"kind": kind, "size": e.get("size", 0) if e.get("type") == "file" else None,
+            "mode": e.get("mode"), "uid": e.get("uid"), "gid": e.get("gid"), "mtime": ns(e.get("mtime")),
+            "mtime_text": e.get("mtime")}
+
+def shown(k, v, w):
+    """A mode as its permission bits when those differ, else whole, in hex."""
+    if k == "mode" and isinstance(v, int) and isinstance(w, int):
+        return ("%03o" % (v & 0o777), "%03o" % (w & 0o777)) if (v ^ w) & 0o777 else ("0x%x" % v, "0x%x" % w)
+    return v, w
+
+def key(r):
+    return tuple(c.encode("utf-8", "surrogateescape") for c in r.split("/"))
+
+base = ["--no-progress", "--no-cache", "-r", repo, "--password-file", pw]
+snap_side = ((e["path"], e) for e in entries([rustic] + base + ["ls", "--json", "--long", "--recursive", snap], out + "/compare-ls-snapshot.err"))
+
+def local():
+    for e in entries([rustic] + base + ["ls", "--json", "--long", tree], out + "/compare-ls-tree.err"):
+        r = rel_of(e["path"])
+        if r:
+            yield r, e
+
+unexpected, expected, n = [], [], 0
+reasons = {}
+
+def note(lst, r, what):
+    if lst is expected:
+        reasons[what.split(":")[0]] = reasons.get(what.split(":")[0], 0) + 1
+    lst.append("%s: %s" % (r, what))
+
+def compare(r, s, l):
+    global n
+    n += 1
+    if below(r, virtual):
+        return
+    if r in virtual:
+        note(expected, r, "mounted over (%s), not the restored system" % virtual[r])
+        return
+    if r == ".bko-holt" or r.startswith(".bko-holt/"):
+        # The backup tool files (its system.json, docs/design/backup-store.md):
+        # in the snapshot, never restored.
+        if l is None:
+            note(expected, r, "a backup tool file, which a restore leaves out")
+        else:
+            note(unexpected, r, "restored, but it is a backup tool file, which a restore leaves out")
+        return
+    if l is None:
+        if s["kind"][0] == "socket":
+            note(expected, r, "a socket: a restore never makes one")
+        else:
+            note(unexpected, r, "in the backup, not restored (%s)" % s["kind"][0])
+        return
+    if s is None:
+        if l["kind"][0] == "dir" and under(r, BE_DIRS) and any(v.startswith(r + "/") for v in virtual):
+            note(expected, r, "a mount point bko-holt load made for a boot environment, which its boot stage removes")
+        else:
+            note(unexpected, r, "restored, not in the backup (%s)" % l["kind"][0])
+        return
+    onfat = under(r, fat)
+    diffs, fatdiffs = [], []
+    if s["kind"] != l["kind"]:
+        diffs.append("type %s, restored %s" % (s["kind"], l["kind"]))
+    if s["size"] != l["size"]:
+        diffs.append("size %s, restored %s" % (s["size"], l["size"]))
+    for k in ("mode", "uid", "gid"):
+        if s[k] != l[k]:
+            (fatdiffs if onfat else diffs).append("%s %s, restored %s" % ((k,) + shown(k, s[k], l[k])))
+    if s["mtime"] != l["mtime"]:
+        w = "mtime %s, restored %s" % (s["mtime_text"], l["mtime_text"])
+        if onfat and r in fat:
+            fatdiffs.append(w + " (a FAT root keeps no times)")
+        elif onfat and isinstance(s["mtime"], int) and isinstance(l["mtime"], int) and abs(s["mtime"] - l["mtime"]) <= 2 * 10**9:
+            fatdiffs.append(w)
+        else:
+            diffs.append(w)
+    if diffs:
+        note(unexpected, r, "; ".join(diffs + fatdiffs))
+    elif fatdiffs:
+        note(expected, r, "FAT keeps no Unix owners or modes, and mtimes to 2 s: " + "; ".join(fatdiffs))
+
+try:
+    local_side = local()
+    a, b = next(snap_side, None), next(local_side, None)
+    left_s, left_l = {}, {}
+    while a is not None or b is not None:
+        if b is None or (a is not None and key(a[0]) < key(b[0])):
+            left_s[a[0]] = node(a[1])
+            a = next(snap_side, None)
+        elif a is None or key(b[0]) < key(a[0]):
+            left_l[b[0]] = node(b[1])
+            b = next(local_side, None)
+        else:
+            compare(a[0], node(a[1]), node(b[1]))
+            a, b = next(snap_side, None), next(local_side, None)
+    # Both sides come in the same order, rustic diff relies on it; anything
+    # left on one side is matched again by name here, in case it did not.
+    for r in sorted(set(left_s) | set(left_l), key=key):
+        compare(r, left_s.get(r), left_l.get(r))
+except Exception as e:
+    print("the compare could not run: %s" % e)
+    sys.exit(2)
+
+for name, lst in (("unexpected", unexpected), ("expected", expected)):
+    with open("%s/compare-%s.txt" % (out, name), "w", encoding="utf-8", errors="surrogateescape") as f:
+        for line in lst[:CAP]:
+            f.write(line + "\n")
+        if len(lst) > CAP:
+            f.write("... and %d more\n" % (len(lst) - CAP))
+print("compared %d entries: %d unexpected differences, %d expected" % (n, len(unexpected), len(expected)))
+for what, k in sorted(reasons.items()):
+    print("  expected: %d x %s" % (k, what))
+for line in unexpected[:20]:
+    print("  UNEXPECTED: " + line)
+if len(unexpected) > 20:
+    print("  ... and %d more (compare-unexpected.txt)" % (len(unexpected) - 20))
+sys.exit(1 if unexpected else 0)
+' "$BIN/rustic-bko" "$repo" "$pw" "$snap" "$tree" "$out"
+}

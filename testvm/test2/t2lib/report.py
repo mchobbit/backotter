@@ -1,0 +1,571 @@
+"""What Test2 prints: the plan form (contract 1.7) and a run's report (1.9, R22, R27).
+
+render_plan(plan)          the plan form: selection, reasons, estimates (one line when nothing is due)
+render_report(rr, plan, ledger, policy, now)
+                           the report: a line per cell, stops, the rows written, a note for each
+                           row whose RAM peak is over its reservation, budget warnings, the sweep
+                           line, and last the wear line per host and disk (no serials)
+sweep_line(policy, last, now)   how long since the last complete SweepTest2, on every report
+verdict_flips(rows, run_ids)    what changed at an unchanged key, against other runs
+render_composite(children, flips, totals, coverage, policy)     BkoTest2's and SweepTest2's report
+"""
+
+import re
+import time
+
+from . import harness_stop_line, parse_utc
+from . import words
+
+NOUN = {"stic": "checks", "holt": "cells", "gate": "layers", "guest": "guests", "img": "images"}
+FAMILY_ALL = {"stic": "SticTest2All", "holt": "HoltTest2All", "gate": "GateTest2All", "guest": "GuestTest2All",
+              "img": "ImgTest2All"}
+GB = 1e9
+PLAN_NOTES = ("verdict changed", "the fork heads' round", "testvm/test2/", "no round", "inputs differ", "disk differs",
+              "fingerprint rules", "not in any spec", "not in a bare", "no section ")
+
+
+def fmt_min(s):
+    s = int(s or 0)
+    if s < 90:
+        return f"~{s} s"
+    if s < 5400:
+        return f"~{round(s / 60)} min"
+    return f"~{s / 3600:.1f} h"
+
+
+def gb(x):
+    return f"{x:.1f}" if x is not None else "?"
+
+
+def cut(text, n):
+    return text if len(text) <= n else text[:n - 2] + ".."
+
+
+def grouped(cells, key):
+    """[(key, [cells])] in first-seen order."""
+    out = {}
+    for c in cells:
+        out.setdefault(key(c), []).append(c)
+    return list(out.items())
+
+
+def names(cells, n=8):
+    cs = [c.cell for c in cells]
+    return ", ".join(cs[:n]) + (f" and {len(cs) - n} more" if len(cs) > n else "")
+
+
+def hhmm(t):
+    e = t if isinstance(t, (int, float)) else parse_utc(t)
+    return time.strftime("%H:%MZ", time.gmtime(e)) if e else "?"
+
+
+# --- the plan form -------------------------------------------------------------------
+
+def plan_header(plan):
+    w, h, s = plan.word, plan.header, plan.set or {}
+    parts = []
+    if plan.family == "holt":
+        code = (s.get("holt_code") or "")[:7]
+        built = s.get("holt_built")
+        parts.append(f"bko-holt code {code} ({'built on ' + ', '.join(built) if built else 'not built'}), "
+                     f"rustic-bko {s.get('name', 'bko-bin')}")
+    elif s.get("round"):
+        parts.append(f"round {s['round']} ({s.get('dir')})" + (", not built" if s.get("pending") else ""))
+    elif s.get("name"):
+        parts.append(f"set {s['name']}" + (f" ({s['why']})" if s.get("why") else ""))
+    base = f"base {h.get('base')}"
+    if h.get("uncommitted"):
+        base += f" + {h['uncommitted']} uncommitted path{'s' if h['uncommitted'] != 1 else ''}"
+    parts.append(base)
+    pulled = [f"{x}" for x in (h.get("pulled") or {}).values() if x]
+    pt = [hhmm(p.get("t")) for p in (h.get("pulled") or {}).values() if isinstance(p, dict) and p.get("t")]
+    parts.append(f"ledger {h.get('ledger_rows', 0)} rows" + (f" (pulled {max(pt)})" if pt else "")
+                 + ("" if pulled else " (not pulled)"))
+    facts = h.get("facts") or {}
+    fx = " ".join(f"{k} {hhmm(t)}" for k, t in facts.items())
+    for u in h.get("unreachable") or []:
+        fx += f" {u} unreachable"
+    parts.append("facts " + (fx.strip() or "none"))
+    return f"{w.word} plan: " + ", ".join(parts)
+
+
+def nothing_due_line(plan):
+    c = plan.totals.get("counts", {})
+    bits = [f"{c[s]} {s}" for s in ("current", "canary-verified", "awaiting-canaries", "soft-stale", "carried",
+                                     "class-pending", "to-class", "not-runnable") if c.get(s)]
+    s = plan.set or {}
+    where = []
+    if s.get("round"):
+        where.append(f"round {s['round']}")
+    elif plan.family == "holt" and s.get("holt_code"):
+        where.append(f"bko-holt code {s['holt_code'][:7]}")
+    elif s.get("name"):
+        where.append(f"set {s['name']}")
+    where.append(f"base {plan.header.get('base')}")
+    return f"{plan.word.word}: nothing due ({', '.join(bits) or 'no cells'}); {', '.join(where)}"
+
+
+def each_line(plan):
+    """A cell per not-runnable line: each one's reason names what to run for that cell."""
+    return plan.family == "img" or getattr(plan.word, "update", False)
+
+
+def render_plan(plan):
+    t = plan.totals
+    if not t.get("due"):
+        lines = [nothing_due_line(plan)]
+        nr = plan.by_status("not-runnable")
+        if each_line(plan):
+            lines += [f"not runnable: {c.cell} ({'; '.join(c.reasons)})" for c in nr]
+        elif nr:
+            why = {}
+            for c in nr:
+                why.setdefault("; ".join(c.reasons) or "no host can run it", []).append(c.cell)
+            for w_, cs in sorted(why.items(), key=lambda x: -len(x[1]))[:3]:
+                lines.append(f"not runnable: {', '.join(cs[:6])}{' ...' if len(cs) > 6 else ''} ({cut(w_, 120)})")
+        for c in plan.by_status("to-class"):
+            lines.append(f"to-class: {c.cell} ({cut('; '.join(c.reasons), 120)})")
+        for n in plan.notes:
+            if n.startswith(PLAN_NOTES) or "unreachable" in n:
+                lines.append("note: " + n)
+        if plan.header.get("sweep"):
+            lines.append(plan.header["sweep"])
+        return "\n".join(lines) + "\n"
+    out = [plan_header(plan)]
+    noun = NOUN.get(plan.family, "cells")
+    gbh = t.get("gb") or {}
+    out.append(f"due: {t['due']} of {t.get('cells', len(plan.cells))} {noun}, est. {t['gm']:.1f} gm, "
+               f"{fmt_min(t['wall_s'])} wall, {sum(gbh.values()):.1f} GB"
+               + (" (" + ", ".join(f"{h} {x:.1f}" for h, x in gbh.items()) + ")" if gbh else ""))
+    due = plan.by_status("due")
+    w1 = max([len(c.cell) for c in due] + [10])
+    w3 = max([len(c.rule or "") for c in due] + [8])
+    for c in due:
+        why = "; ".join(c.reasons) or "-"
+        run = f"  [running {c.running}]" if c.running else ""
+        out.append(f"  {c.cell:<{w1}}  {c.host:<8} {c.rule or '-':<{w3}}  {cut(why, 110)}  "
+                   f"{c.est.get('gm', 0):.1f} gm  {c.est.get('src', '')}{run}")
+    pend = plan.by_status("class-pending")
+    by_rep = {}
+    for c in pend:
+        by_rep.setdefault((c.klass, c.rep), []).append(c.cell)
+    for (k, rep), cs in sorted(by_rep.items(), key=lambda x: str(x[0])):
+        out.append(f"class-pending: {', '.join(cs)} ({k}, covered if {rep} passes)")
+    car = plan.by_status("carried")
+    for (rule, why), cs in grouped(car, lambda c: (c.rule, cut("; ".join(c.reasons), 90))):
+        out.append(f"carried: {names(cs)} ({rule}: {why})")
+    aw = plan.by_status("awaiting-canaries")
+    if aw:
+        out.append(f"awaiting canaries: {len(aw)} ({', '.join(c.cell for c in aw[:8])}"
+                   + (" ..." if len(aw) > 8 else "") + f"): {aw[0].reasons[-1] if aw[0].reasons else ''}")
+    cv = plan.by_status("canary-verified")
+    soft = plan.by_status("soft-stale")
+    beside = [c.cell for c in due if c.rule == "stale:beside"]
+    if soft or beside:
+        parts = [f"{names(cs, 4)}: {why}" for (why,), cs in grouped(soft, lambda c: (cut(c.reasons[0] if c.reasons else "", 70),))]
+        out.append(f"soft-stale: {len(soft)}" + (" (" + "; ".join(parts) + ")" if parts else "")
+                   + (f"; beside this run: {', '.join(beside)}" if beside else ""))
+    for c in plan.by_status("to-class"):
+        out.append(f"to-class: {c.cell} ({cut('; '.join(c.reasons), 110)})")
+    if plan.header.get("panel"):
+        out.append(plan.header["panel"])
+    nr = plan.by_status("not-runnable")
+    tail = f"current: {len(plan.by_status('current'))}"
+    if cv:
+        tail += f"   canary-verified: {len(cv)}"
+    if nr and each_line(plan):
+        tail += "\n" + "\n".join(f"not runnable: {c.cell} ({'; '.join(c.reasons)})" for c in nr)
+    elif nr:
+        tail += "   not runnable: " + "; ".join(f"{c.cell} ({cut('; '.join(c.reasons), 70)})" for c in nr[:6]) \
+                + (f"; +{len(nr) - 6} more" if len(nr) > 6 else "")
+    out.append(tail)
+    if plan.unmapped:
+        out.append("unmapped: name them in a spec or in policy.unmapped_ignore: " + ", ".join(plan.unmapped[:20]))
+    for n in plan.notes:
+        out.append("note: " + n)
+    if plan.header.get("sweep"):
+        out.append(plan.header["sweep"])
+    if plan.word.plan:
+        out.append("plan only: nothing started, nothing written")
+    return "\n".join(out) + "\n"
+
+
+# --- the run report ----------------------------------------------------------------------
+
+def _when(t):
+    return t if isinstance(t, (int, float)) else parse_utc(t)
+
+
+def sweep_line(policy, last, now):
+    """R27, on every report and nothing-due line.  LAST: run.last_sweep's document, or None.  A sweep
+    is due every policy.sweep.days until shadow_days after the first complete one, then every
+    then_days.  A hand-run family All doesn't count."""
+    sw = (policy or {}).get("sweep") or {}
+    t = _when((last or {}).get("t"))
+    if not t:
+        return "sweep: SweepTest2 never ran, due now"
+    first = _when(last.get("first_t")) or t
+    days = sw.get("days", 7)
+    if now > first + float(sw.get("shadow_days", 14)) * 86400:
+        days = sw.get("then_days", days)
+    ago = int((now - t) // 86400)
+    return (f"sweep: SweepTest2 last ran {time.strftime('%Y-%m-%d', time.gmtime(t))} ({ago} days ago), "
+            f"due in {max(days - ago, 0)} days")
+
+
+def wear_lines(wear):
+    """wear: {host: {disk: {model, window_bytes, ours_bytes, today_bytes[, kept_bytes]}}} (no
+    serials).  kept_bytes, the part of our jobs' a failed run's state kept wrote (iolog.sh's
+    keep=), is real wear: it stays in the total, and the line says how much of it it was."""
+    out = []
+    for h in sorted(wear or {}):
+        for d in sorted(wear[h] or {}):
+            x = wear[h][d] or {}
+
+            def g(k):
+                v = x.get(k)
+                return f"{v / GB:.2f} GB" if isinstance(v, (int, float)) else "?"
+            model = f" ({x['model']})" if x.get("model") else ""
+            kb = x.get("kept_bytes")
+            kept = f"; {kb / GB:.2f} GB of it a failed run's state kept or a job's SSD scratch" if isinstance(kb, (int, float)) and kb > 0 else ""
+            out.append(f"{h} {d}{model}: run window {g('window_bytes')} (diskstats, all writers), our jobs "
+                       f"{g('ours_bytes')} (wear tags{kept}), today {g('today_bytes')} (SMART)")
+    return out or ["wear: no disk figures (facts or wear logs unreachable)"]
+
+
+# --- RAM peaks over the reservation ------------------------------------------------------------
+# A row's extra.reserve_gib is [DISK, MEM] (MEM may be null), the cmp-run.sh --reserve its job ran
+# under; nothing enforces a reservation, so a job that outgrows its DISK GiB of /mnt/bko-ram goes
+# unseen until a neighbour hits ENOSPC (gate:holt, 2026-11-17).  A row without the field (an old
+# row, img's) is never checked.  Where each family's reservation comes from:
+RESERVE_FIX = {
+    "gate": 'raise "reserve" or set "peak_reserve" in gate/layers.json',
+    "stic": "raise the --reserve DISK in testvm/stictest1/{name}/check.sh",
+    "holt": "raise its D in testvm/holttest1d/ram-sizes.tsv (ram-size.sh)",
+    "guest": 'the next run sizes D from this peak (1.1 x + 0.25 GiB); if that is past "ram_gib_max" '
+             '(classes.json policy.guest), raise it',
+}
+KIB_PER_GIB = 1048576
+
+
+def reserve_gib(row):
+    """The DISK GiB of ROW's extra.reserve_gib, or None when it records none."""
+    r = (row.get("extra") or {}).get("reserve_gib") if isinstance(row, dict) else None
+    if isinstance(r, (list, tuple)) and r and isinstance(r[0], (int, float)) and not isinstance(r[0], bool):
+        return float(r[0])
+    return None
+
+
+def over_reserve(row):
+    """(peak GiB, reserved GiB) when ROW's RAM peak is over the DISK GiB it reserved, else None."""
+    peak, d = row.get("ram_peak_kib") if isinstance(row, dict) else None, reserve_gib(row)
+    if d is None or not isinstance(peak, int) or isinstance(peak, bool) or peak <= 0:
+        return None
+    return (peak / KIB_PER_GIB, d) if peak > d * KIB_PER_GIB else None
+
+
+def gib_pair(peak, d):
+    """PEAK and D as GiB text that never reads the same figure twice: one decimal, else two,
+    else MiB (a peak within a few MiB of D)."""
+    for f in ("{:.1f}", "{:.2f}"):
+        a, b = f.format(peak), f.format(d)
+        if a != b:
+            return a + " GiB", b + " GiB"
+    return f"{peak * 1024:.0f} MiB", f"{d * 1024:.0f} MiB"
+
+
+def reserve_notes(rr, ledger=()):
+    """A note for each run row of RR's cells (ids looked up in LEDGER) whose RAM peak is over
+    the reservation its job ran under."""
+    by_id = {r.get("id"): r for r in ledger or () if isinstance(r, dict)}
+    # Only rows this run (or its retries) wrote: an adopted cell lists another run's row, and
+    # that run's report has already noted it.
+    mine = {rr.get("run")} | {f"{rr.get('run')}-r{a}" for a in range(2, 10)}
+    out, seen = [], set()
+    for c in rr.get("cells") or ():
+        if c.get("outcome") == "adopted":
+            continue
+        for i in c.get("rows") or ():
+            rid = i.get("id") if isinstance(i, dict) else i
+            row = by_id.get(rid) or (i if isinstance(i, dict) else None)
+            if not row or rid in seen or row.get("kind", "run") != "run":
+                continue
+            if rr.get("run") and row.get("run") and row.get("run") not in mine:
+                continue
+            seen.add(rid)
+            o = over_reserve(row)
+            if o is None:
+                continue
+            cell = row.get("cell") or c.get("cell") or "?"
+            fam, _, name = cell.partition(":")
+            peak, d = gib_pair(*o)
+            fix = RESERVE_FIX.get(fam)
+            out.append(f"over its RAM reservation: {cell} on {row.get('host') or c.get('host') or '?'} peaked {peak}, "
+                       f"reserved {d} (cmp-run.sh --reserve)"
+                       + (": " + fix.format(name=name.split("@")[0].split("+")[0]) if fix else ""))
+    return out
+
+
+def budget_binds(bind_from, now=None):
+    """policy.budget.bind_from: null warns only; a date (YYYY-MM-DD or a UTC time) binds from then
+    on ("warn for two weeks, then bind")."""
+    if not bind_from:
+        return False
+    t = parse_utc(bind_from + "T00:00:00Z" if len(str(bind_from)) == 10 else bind_from)
+    return bool(t) and (now or time.time()) >= t
+
+
+def run_bytes(rr):
+    """{host: GB} this run's jobs wrote: the cells' gb when a runner gives it, else the wear
+    tags' sums (rr["wear"][HOST][DISK]["ours_bytes"], R22)."""
+    per = {}
+    for c in rr.get("cells", ()):
+        if c.get("host") and c.get("gb") is not None:
+            per[c["host"]] = per.get(c["host"], 0.0) + float(c["gb"] or 0)
+    for h, disks in (rr.get("wear") or {}).items():
+        if h in per:
+            continue
+        vals = [d.get("ours_bytes") for d in (disks or {}).values() if isinstance(d, dict)]
+        vals = [v for v in vals if isinstance(v, (int, float))]
+        if vals:
+            per[h] = sum(vals) / GB
+    return per
+
+
+def budget_lines(rr, policy, sweep=False, ledger=(), now=None, update=False):
+    """Budget warnings (1.9, R22): this run's jobs per host (their wear tags), and the day's
+    Test2 jobs per host (the ledger's rows of today, other runs', plus this run's).  Other
+    sessions' writes count in neither: SMART's day figure is on the wear line, never acted on.
+    The run line is the true total; rr's write_allowed ({host: {cell: bytes}}, holt's write
+    allowances) and write_kept ({host: bytes} failed runs' state wrote as it was kept, the
+    jobs.log lines' keep=) add how much of it the stop rule left out."""
+    b = (policy or {}).get("budget") or {}
+    run_gb = b.get("update_gb", 40) if update else b.get("sweep_gb" if sweep else "run_gb", 2)
+    day_gb = b.get("day_gb", 50)
+    bind = b.get("bind_from")
+    mode = ("binds" if budget_binds(bind, now) else f"warn only until {bind}") if bind else \
+        "warn only (bind_from not set)"
+    out = []
+    per = run_bytes(rr)
+    allowed = rr.get("write_allowed") or {}     # {host: {cell: bytes}}: holt's write allowances
+    allow_gb = rr.get("write_allow_gb") or {}   # {cell: GB}
+    kept = rr.get("write_kept") or {}           # {host: bytes}: failed runs' state, kept
+    for h, x in sorted(per.items()):
+        if x > run_gb:
+            line = f"budget: {h} wrote {x:.2f} GB in this run's jobs, over {run_gb} GB ({mode})"
+            kb = kept.get(h)
+            if isinstance(kb, (int, float)) and kb > 0:
+                line += (f"; {min(kb / GB, x):.2f} GB of it a failed run's kept state or a job's SSD scratch on /bkoscratch, "
+                         "which the stop rule doesn't count")
+            mine = {c: v for c, v in (allowed.get(h) or {}).items() if isinstance(v, (int, float)) and v > 0}
+            if mine:
+                cells = ", ".join(f"{c}'s {allow_gb[c]:g} GB" if isinstance(allow_gb.get(c), (int, float)) else c
+                                  for c in sorted(mine))
+                # (the allowed bytes are the runner's last poll of jobs.log, the total the cells'
+                # or the final wear figures: never more of it than the total)
+                line += (f"; {min(sum(mine.values()) / GB, x):.2f} GB of it within the write allowance of {cells}, "
+                         "which the stop rule doesn't count")
+            out.append(line)
+    day = time.strftime("%Y-%m-%d", time.gmtime(now or time.time()))
+    daily = dict(per)
+    mine = {rr.get("run")} | {f"{rr.get('run')}-r{a}" for a in range(2, 10)}
+    for r in ledger or ():
+        if not str(r.get("t") or "").startswith(day) or not str(r.get("run") or "").startswith("t2"):
+            continue
+        if r.get("run") in mine:
+            continue   # this run's: in PER, from its wear tags
+        vals = [v for v in (r.get("wear") or {}).values() if isinstance(v, (int, float))]
+        if vals and r.get("host"):
+            daily[r["host"]] = daily.get(r["host"], 0.0) + sum(vals) / GB
+    for h, x in sorted(daily.items()):
+        if x > day_gb:
+            out.append(f"budget: {h}: Test2's jobs wrote {x:.1f} GB today, over {day_gb} GB a day ({mode})")
+    return out
+
+
+def render_report(rr, plan, ledger=(), policy=None, now=None):
+    """rr: a runner's RunResult as a dict (contract 1.9's runner API)."""
+    now = now or time.time()
+    h = plan.header if plan else {}
+    s = (plan.set if plan else None) or {}
+    hosts = rr.get("hosts") or (sorted({c.get("host") for c in rr.get("cells", ()) if c.get("host")}))
+    head = (f"{rr.get('word') or (plan.word.word if plan else '?')} report: run {rr.get('run')}, "
+            f"word \"{plan.word.text if plan else rr.get('word')}\", base {h.get('base', '?')}"
+            + (f" + {h['uncommitted']} uncommitted" if h.get("uncommitted") else "")
+            + f", copy {rr.get('copy') or h.get('copy') or '?'}"
+            + (f", round {s['round']}" if s.get("round") else "")
+            + (f", bko-holt code {s['holt_code'][:7]}" if s.get("holt_code") else "")
+            + f", hosts {' '.join(hosts) or '-'}")
+    out = [head]
+    hs = harness_stop_line((policy or {}).get("stop"))   # (T2_HARNESS_STOP: never the policy's own number)
+    if hs:
+        out.append(hs)
+    seen = set()
+    cells = rr.get("cells") or []
+    by_id = {r.get("id"): r for r in ledger or ()}
+    wc = max([len(c.get("cell", "")) for c in cells] + [len(pc.cell) for pc in (plan.cells if plan else ())] + [10])
+    for c in cells:
+        seen.add(c.get("cell"))
+        rows = c.get("rows") or []
+        rid = rows[-1] if rows else "-"
+        if isinstance(rid, dict):
+            rid = rid.get("id", "-")
+        gbs = c.get("gb")
+        if gbs is None:     # the wear pulled in for this cell's rows
+            tags = {t: v for i in rows for t, v in ((by_id.get(i.get("id") if isinstance(i, dict) else i) or {}).get("wear") or {}).items()
+                    if isinstance(v, (int, float))}
+            gbs = sum(tags.values()) / GB if tags else None
+        out.append(f"  {c.get('outcome', 'ran'):<8} {c.get('cell', ''):<{wc}} {c.get('verdict') or '-':<10} "
+                   f"{c.get('rule') or '-':<16} {cut('; '.join(c.get('reasons') or []), 70) or '-'}  "
+                   f"{float(c.get('gm') or 0):.1f} gm  {'-' if gbs is None else f'{float(gbs):.2f}'} GB  "
+                   f"{c.get('host') or '-'}  {rid}")
+    if plan:
+        for pc in plan.cells:
+            if pc.cell in seen:
+                continue
+            why = pc.rule or pc.status
+            out.append(f"  {'skipped':<8} {pc.cell:<{wc}} {'-':<10} {why:<16} "
+                       f"{cut(pc.status + (': ' + '; '.join(pc.reasons) if pc.reasons else ''), 70)}")
+    for block in rr.get("blocks") or ():
+        out.append(str(block).rstrip("\n"))
+    stops = rr.get("stops") or []
+    out.append("stops: " + ("; ".join(stops) if stops else "none"))
+    rows = [r for c in cells for r in (c.get("rows") or [])] + list(rr.get("derived") or [])
+    by = {}
+    for c in cells:
+        for _ in c.get("rows") or []:
+            by[c.get("host") or "?"] = by.get(c.get("host") or "?", 0) + 1
+    if rr.get("derived"):
+        by["mac"] = by.get("mac", 0) + len(rr["derived"])
+    out.append(f"rows: {len(rows)} written" + (" (" + ", ".join(f"{k} {v}" for k, v in sorted(by.items())) + ")"
+                                               if by else ""))
+    for n in (plan.notes if plan else ()):
+        if n.startswith(("due after", "no longer due", "dropped after", "verdict changed", "debian13+oneshot",
+                         "disk differs", "fingerprint rules", "not in any spec", "not in a bare")):
+            out.append("note: " + n)
+    for n in rr.get("notes") or ():
+        out.append("note: " + str(n))
+    out += ["note: " + n for n in reserve_notes(rr, ledger)]
+    fam = rr.get("family") or (plan.family if plan else None)
+    sweep = bool(plan and getattr(plan.word, "sweep", False))   # SweepTest2's budget only
+    update = bool(plan and getattr(plan.word, "update", False))     # an update round's
+    out += budget_lines(rr, policy, sweep, ledger, now, update=update)
+    if fam:
+        out.append(sweep_line(policy, rr.get("last_sweep"), now))
+    out += wear_lines(rr.get("wear"))
+    return "\n".join(out) + "\n"
+
+
+# --- what changed at an unchanged key (SweepTest2) ---------------------------------------------
+
+DECISIVE = ("PASS", "FAIL", "FLAKY-FAIL")
+_ATTEMPT = re.compile(r"-r\d\Z")
+
+
+def _base_run(run):
+    return _ATTEMPT.sub("", run or "")
+
+
+def _input_diff(a, b, group):
+    x, y = (a.get("inputs") or {}).get(group) or {}, (b.get("inputs") or {}).get(group) or {}
+    return [(n, x.get(n), y.get(n)) for n in sorted(set(x) | set(y)) if x.get(n) != y.get(n)]
+
+
+def _soft_says(a, b):
+    """(text, [(guest, old generation, new generation)]) of what differs in soft and plumbing:
+    a host fact is a bare name, a guest's generation or fine fingerprint has "G:"."""
+    soft = _input_diff(a, b, "soft")
+    host = [d for d in soft if ":" not in d[0]]
+    guest = [d for d in soft if ":" in d[0]]
+    plumb = _input_diff(a, b, "plumbing")
+    bits = []
+    if host:
+        bits.append("host soft inputs differ (" + ", ".join(d[0] for d in host) + ")")
+    if guest:
+        bits.append("the fingerprint may miss an input (" + ", ".join(d[0] for d in guest) + ")")
+    if plumb:
+        bits.append("plumbing differs (" + ", ".join(d[0] for d in plumb) + ")")
+    gens = [(d[0].split(":", 1)[0], (d[1] or "").replace("gen:", ""), (d[2] or "").replace("gen:", ""))
+            for d in guest if d[0].endswith(":generation")]
+    return "; ".join(bits) or "soft and plumbing inputs are the same", gens
+
+
+def verdict_flips(rows, run_ids):
+    """For each decisive row of RUN_IDS (or HARNESS/LOST, on their own lines), the newest earlier
+    decisive valid row at the same cell and key from another run.  Returns dicts:
+      {kind: verdict | harness | needs, cell, prev, now, ids: [prev id, now id], text,
+       guest_gens: [(guest, generation before, generation after)], flake: bool}
+    guest_gens is for the conductor: tool_guest pkgdiff G GENa GENb."""
+    run_ids = {_base_run(r) for r in run_ids or ()}
+    order = sorted((r for r in rows or () if isinstance(r, dict) and r.get("cell")),
+                   key=lambda r: (r.get("t") or "", r.get("id") or ""))
+    prior, out = {}, []     # {(cell, key): the newest decisive valid row of another run}
+    for r in order:
+        mine = _base_run(r.get("run")) in run_ids
+        verdict = r.get("verdict")
+        k = (r.get("cell"), r.get("key"))
+        if mine and r.get("kind") == "run" and (verdict in DECISIVE or verdict in ("HARNESS", "LOST")):
+            p = prior.get(k)
+            if p is not None:
+                flake = "known-flake" in (r.get("class"), p.get("class"))
+                tag = " (known flake)" if flake else ""
+                ids = [p.get("id"), r.get("id")]
+                says, gens = _soft_says(p, r)
+                base = {"cell": r["cell"], "prev": p.get("verdict"), "now": verdict, "ids": ids, "guest_gens": gens,
+                        "flake": flake}
+                if verdict != p.get("verdict"):
+                    if verdict in ("HARNESS", "LOST"):
+                        out.append(dict(base, kind="harness", text=f"{verdict.lower()} result at an unchanged key: {r['cell']} "
+                                        f"{p.get('verdict')} to {verdict} ({ids[0]}, {ids[1]}){tag}: {says}"))
+                    else:
+                        out.append(dict(base, kind="verdict", text=f"new verdict at an unchanged key: {r['cell']} "
+                                        f"{p.get('verdict')} to {verdict} ({ids[0]}, {ids[1]}){tag}: {says}"))
+                elif (p.get("needs") or {}) != (r.get("needs") or {}) and verdict in DECISIVE:
+                    out.append(dict(base, kind="needs", text=f"needs differ at an unchanged key: {r['cell']} ({ids[0]}, {ids[1]})"))
+        if not mine and r.get("kind") in ("run", "carried", "class") and verdict in DECISIVE and r.get("valid") is True:
+            prior[k] = r
+    return out
+
+
+def render_composite(children, flips, totals, coverage, policy):
+    """BkoTest2's and SweepTest2's report.
+    children  [{word, run, exit, text (the child's report or one line), gm, wall_s, gb {host: x}}]
+    flips     verdict_flips()'s list (a "pkgdiff" text in one is printed under it)
+    totals    {word, run, gm, wall_s, gb {host: x}, stops [text], last_sweep, now}: gm, wall_s and gb
+              default to the children's sums
+    coverage  [line]: printed as "coverage: LINE"
+    """
+    t = totals or {}
+    kids = list(children or ())
+    gm = t.get("gm", sum(float(c.get("gm") or 0) for c in kids))
+    wall = t.get("wall_s", sum(int(c.get("wall_s") or 0) for c in kids))
+    per = dict(t.get("gb") or {})
+    if not per:
+        for c in kids:
+            for h, x in (c.get("gb") or {}).items():
+                per[h] = per.get(h, 0.0) + float(x or 0)
+    out = [f"{t.get('word', 'composite')} report: run {t.get('run', '?')}"]
+    hs = harness_stop_line((policy or {}).get("stop"))
+    if hs:
+        out.append(hs)
+    for c in kids:
+        out.append(f"== {c.get('word', '?')} {c.get('run') or '-'} (exit {c.get('exit', '-')})")
+        out.append(str(c.get("text") or "not run").rstrip("\n"))
+    out.append("== the whole run")
+    out.append(f"total: {float(gm):.1f} gm, {fmt_min(wall)} wall, "
+               + (", ".join(f"{h} {float(x):.2f} GB" for h, x in sorted(per.items())) or "0 GB"))
+    stops = t.get("stops") or []
+    out.append("stops: " + ("; ".join(stops) if stops else "none"))
+    for f in flips or ():
+        out.append(f["text"] if isinstance(f, dict) else str(f))
+        if isinstance(f, dict) and f.get("pkgdiff"):
+            out.append("  " + str(f["pkgdiff"]))
+    for line in coverage or ():
+        line = str(line)
+        out.append(line if line.startswith("coverage:") else "coverage: " + line)
+    out.append(sweep_line(policy, t.get("last_sweep"), t.get("now") or time.time()))
+    return "\n".join(out) + "\n"
+
+
+def word_of(plan):
+    return plan.word.word if plan else words.FAMILY_WORD.get("stic")

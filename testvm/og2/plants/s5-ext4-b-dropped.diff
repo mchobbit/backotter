@@ -1,0 +1,13 @@
+--- a/holt/src/load/commands.rs
++++ b/holt/src/load/commands.rs
+@@ -4992,8 +4992,8 @@
+     if let Some(l) = s(c, "label") {
+         a.extend(["-L".into(), l]);
+     }
+-    if let Some(b) = num(c, "block_size") {
+-        a.extend(["-b".into(), b.to_string()]);
++    if let Some(_b) = num(c, "block_size") {
++        // OG2-PLANT: the planned -b block size left out of mke2fs
+     }
+     if let Some(i) = num(c, "inode_size") {
+         a.extend(["-I".into(), i.to_string()]);

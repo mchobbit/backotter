@@ -1,0 +1,3 @@
+Hand-written by ../../make-disk-fixtures.py: hand-set verdicts reaching each size branch
+(a Grow refused by its second plan, a grow not possible, a shrink only fill takes, an older
+bko-holt's beyond_limit).

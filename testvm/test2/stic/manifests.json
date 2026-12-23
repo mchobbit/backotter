@@ -1,0 +1,1812 @@
+{
+ "v": 1,
+ "family": "stic",
+ "notes": "SticTest's input specs, one entry per check (cell stic:GUEST): what its key covers (contract 1.3, rulings R2, R3, R5). harness: the check's own directory and the repo files outside it its scripts use; judge: what reads the records (judge.py, verdict.py, expected-coverage.json) and its limits.json entry. The guest group (generation and vm-run-options, ssh-user, console-passphrase, luks-passphrase, zfs-passphrase, no-ssh) and the soft host facts come by default. check-manifests.py checks it.",
+ "plumbing": [
+  "testvm/vm-run",
+  "testvm/vm-lib.sh",
+  "testvm/compare/guest-slot.sh",
+  "testvm/hosts.sh",
+  "testvm/hosts.json",
+  "testvm/test2/t2lib/hosts.py",
+  "testvm/console-boot.py",
+  "testvm/stictest1/drive.py",
+  "shared:cmp-run.sh",
+  "shared:testvm/compare/iolog.sh"
+ ],
+ "soft": [
+  "kernel",
+  "zfs",
+  "qemu",
+  "ovmf"
+ ],
+ "defaults": {
+  "guest_files": [
+   "vm-run-options",
+   "ssh-user",
+   "console-passphrase",
+   "luks-passphrase",
+   "zfs-passphrase",
+   "no-ssh"
+  ]
+ },
+ "entries": {
+  "aeon": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/aeon/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/aeon/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#aeon"
+   ]
+  },
+  "aerynos": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/aerynos/**"
+   ],
+   "judge": [
+    "testvm/stictest1/aerynos/judge.py",
+    "entry:testvm/test2/stic/limits.json#aerynos"
+   ]
+  },
+  "alpine324": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/alpine324/**",
+    "testvm/stictest1/apk-add.sh",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#alpine324"
+   ]
+  },
+  "alpine324-arm64": {
+   "os": "linux-arm64",
+   "bins": [
+    "linux-arm64/restic-bko",
+    "linux-arm64/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/alpine324-arm64/**",
+    "testvm/stictest1/apk-add.sh",
+    "testvm/stictest1/alpine324/check-inner.sh",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#alpine324-arm64"
+   ]
+  },
+  "alpine325": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/alpine325/**",
+    "testvm/stictest1/apk-add.sh",
+    "testvm/stictest1/alpine324/check-inner.sh",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#alpine325"
+   ]
+  },
+  "alpinebsd": {
+   "os": "netbsd",
+   "bins": [
+    "netbsd/restic-bko",
+    "netbsd/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/alpinebsd/**",
+    "testvm/compare/netbsd/roundtrip.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#alpinebsd"
+   ],
+   "xguest": [
+    "netbsd11",
+    "host:~/backotter-work/netbsd-tools"
+   ],
+   "made": [
+    "~/backotter-work/netbsd-tools"
+   ],
+   "notes": "NetBSD's tools: ~/backotter-work/netbsd-tools, fetched from a throwaway netbsd11 when a tool is missing (made: a host's first check fetches them, its row still counts)"
+  },
+  "anduinos2": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/anduinos2/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/stictest1/tumbleweed/bkoshim.py"
+   ],
+   "judge": [
+    "testvm/stictest1/anduinos2/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#anduinos2"
+   ]
+  },
+  "arch": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/arch/**",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#arch"
+   ],
+   "host": [
+    "kernel"
+   ],
+   "notes": "host phase: the restored ext4 images are mounted on the host and compared there with arch's own fsmeta.py"
+  },
+  "artix-dinit": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/artix-dinit/**",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#artix-dinit"
+   ],
+   "host": [
+    "kernel"
+   ],
+   "host_inputs": [
+    "/etc/nsswitch.conf"
+   ],
+   "notes": "host step: both tools back up and restore owners with no name on the host, as root, through the host's nsswitch.conf (its nsswitch.conf is a host input; no fact keys the NSS modules)"
+  },
+  "artix-s6": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/artix-s6/**",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#artix-s6"
+   ],
+   "host": [
+    "kernel"
+   ],
+   "host_inputs": [
+    "/etc/nsswitch.conf"
+   ],
+   "notes": "host step: as artix-dinit's (owners with no name, the host's NSS)"
+  },
+  "biglinux": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/biglinux/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/biglinux/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#biglinux"
+   ]
+  },
+  "cachyos": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/cachyos/**",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#cachyos"
+   ]
+  },
+  "chimera": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/chimera/**",
+    "testvm/stictest1/apk-add.sh",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#chimera"
+   ]
+  },
+  "chimera-uefi": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/chimera-uefi/**",
+    "testvm/stictest1/apk-add.sh",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#chimera-uefi"
+   ]
+  },
+  "chimera-zfs": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/chimera-zfs/**",
+    "testvm/stictest1/apk-add.sh",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#chimera-zfs"
+   ]
+  },
+  "debian12": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/debian12/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#debian12"
+   ]
+  },
+  "debian13": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/debian13/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/debian13/judge.py",
+    "entry:testvm/test2/stic/limits.json#debian13"
+   ]
+  },
+  "debian13-arm64": {
+   "os": "linux-arm64",
+   "bins": [
+    "linux-arm64/restic-bko",
+    "linux-arm64/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/debian13-arm64/**",
+    "testvm/stictest1/ubuntu26-uefi/inner.sh",
+    "testvm/stictest1/ubuntu26-uefi/nracl.py",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/ubuntu26-uefi/judge.py",
+    "entry:testvm/test2/stic/limits.json#debian13-arm64"
+   ]
+  },
+  "debian13-stack": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/debian13-stack/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/debian13-stack/judge.py",
+    "entry:testvm/test2/stic/limits.json#debian13-stack"
+   ]
+  },
+  "debian13-zfs": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/debian13-zfs/**",
+    "testvm/stictest1/scratch.sh",
+    "testvm/compare/boot-state.sh",
+    "testvm/compare/compare.py",
+    "testvm/compare/fs_roundtrip.py",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#debian13-zfs"
+   ]
+  },
+  "debian13-zfs-arm64": {
+   "os": "linux-arm64",
+   "bins": [
+    "linux-arm64/restic-bko",
+    "linux-arm64/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/debian13-zfs-arm64/**",
+    "testvm/stictest1/debian13-zfs/real.sh",
+    "testvm/stictest1/debian13-zfs/inv.sh",
+    "testvm/compare/boot-state.sh",
+    "testvm/compare/compare.py",
+    "testvm/compare/fs_roundtrip.py",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#debian13-zfs-arm64"
+   ]
+  },
+  "devuan6": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/devuan6/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/devuan6/judge.py",
+    "entry:testvm/test2/stic/limits.json#devuan6"
+   ]
+  },
+  "dragonfly6": {
+   "os": "dragonfly",
+   "bins": [
+    "dragonfly/restic-bko",
+    "dragonfly/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/dragonfly6/**",
+    "testvm/compare/dragonfly/roundtrip.sh",
+    "testvm/compare/freebsd/fsmeta.sh",
+    "testvm/compare/freebsd/torture.sh",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/nonroot-rt.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/run-guest-rt.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#dragonfly6"
+   ],
+   "notes": "run-guest-rt.sh lists freebsd/torture.sh and fsmeta.sh for FreeBSD only; they stay listed (the checker reads no OS branch)"
+  },
+  "elementary8": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/elementary8/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/elementary8/judge.py",
+    "entry:testvm/test2/stic/limits.json#elementary8"
+   ],
+   "host": [
+    "pkg:dosfstools"
+   ],
+   "notes": "the ESP's FAT32 is made on the host (mkfs.vfat, as kali's) with the geometry read from the guest's ESP"
+  },
+  "elementary8-luks": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/elementary8-luks/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/elementary8-luks/judge.py",
+    "entry:testvm/test2/stic/limits.json#elementary8-luks"
+   ],
+   "host": [
+    "pkg:dosfstools"
+   ],
+   "notes": "the ESP's FAT32 is made on the host (mkfs.vfat, as kali's) with the geometry read from the guest's ESP"
+  },
+  "fedora44": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/fedora44/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/fedora44/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#fedora44"
+   ]
+  },
+  "fedora44-arm64": {
+   "os": "linux-arm64",
+   "bins": [
+    "linux-arm64/restic-bko",
+    "linux-arm64/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/fedora44-arm64/**",
+    "testvm/stictest1/fedora44-uefi/fixture.sh",
+    "testvm/stictest1/fedora44-uefi/inner.sh",
+    "testvm/stictest1/fedora44-uefi/fatattr.py",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/fedora44-uefi/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#fedora44-arm64"
+   ]
+  },
+  "fedora44-uefi": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/fedora44-uefi/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/fedora44-uefi/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#fedora44-uefi"
+   ]
+  },
+  "freebsd14": {
+   "os": "freebsd",
+   "bins": [
+    "freebsd/restic-bko",
+    "freebsd/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/freebsd14/**",
+    "testvm/compare/freebsd/fsmeta.sh",
+    "testvm/compare/freebsd/roundtrip.sh",
+    "testvm/compare/freebsd/torture.sh",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/stictest1/freebsd15/extra.sh"
+   ],
+   "judge": [
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#freebsd14"
+   ],
+   "notes": "freebsd15/extra.sh, freebsd15's checklist"
+  },
+  "freebsd15": {
+   "os": "freebsd",
+   "bins": [
+    "freebsd/restic-bko",
+    "freebsd/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/freebsd15/**",
+    "testvm/compare/freebsd/fsmeta.sh",
+    "testvm/compare/freebsd/roundtrip.sh",
+    "testvm/compare/freebsd/torture.sh",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#freebsd15"
+   ]
+  },
+  "freebsd15-geli": {
+   "os": "freebsd",
+   "bins": [
+    "freebsd/restic-bko",
+    "freebsd/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/freebsd15-geli/**",
+    "testvm/compare/freebsd/fsmeta.sh",
+    "testvm/compare/freebsd/roundtrip.sh",
+    "testvm/compare/freebsd/torture.sh",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/stictest1/freebsd15/extra.sh"
+   ],
+   "judge": [
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#freebsd15-geli"
+   ],
+   "notes": "freebsd15/extra.sh; GELI's passphrase typed by vm_boot (console-passphrase)"
+  },
+  "freebsd15-ufs": {
+   "os": "freebsd",
+   "bins": [
+    "freebsd/restic-bko",
+    "freebsd/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/freebsd15-ufs/**",
+    "testvm/compare/freebsd/fsmeta.sh",
+    "testvm/compare/freebsd/roundtrip.sh",
+    "testvm/compare/freebsd/torture.sh",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/nonroot-rt.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/run-guest-rt.sh"
+   ],
+   "judge": [
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#freebsd15-ufs"
+   ]
+  },
+  "garuda": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/garuda/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/garuda/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#garuda"
+   ]
+  },
+  "gentoo": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/gentoo/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/gentoo/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#gentoo"
+   ]
+  },
+  "gentoo-btrfs": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/gentoo-btrfs/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/gentoo-btrfs/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#gentoo-btrfs"
+   ]
+  },
+  "gentoo-systemd": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/gentoo-systemd/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/gentoo-systemd/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#gentoo-systemd"
+   ]
+  },
+  "ghostbsd26": {
+   "os": "freebsd",
+   "bins": [
+    "freebsd/restic-bko",
+    "freebsd/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/ghostbsd26/**",
+    "testvm/compare/freebsd/fsmeta.sh",
+    "testvm/compare/freebsd/roundtrip.sh",
+    "testvm/compare/freebsd/torture.sh",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/nonroot-rt.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/run-guest-rt.sh"
+   ],
+   "judge": [
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#ghostbsd26"
+   ]
+  },
+  "ghostbsd26-zfs": {
+   "os": "freebsd",
+   "bins": [
+    "freebsd/restic-bko",
+    "freebsd/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/ghostbsd26-zfs/**",
+    "testvm/compare/freebsd/fsmeta.sh",
+    "testvm/compare/freebsd/roundtrip.sh",
+    "testvm/compare/freebsd/torture.sh",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/stictest1/freebsd15/extra.sh"
+   ],
+   "judge": [
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#ghostbsd26-zfs"
+   ],
+   "notes": "freebsd15/extra.sh, freebsd15's checklist"
+  },
+  "guix15": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/guix15/**",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#guix15"
+   ]
+  },
+  "guix15-bios": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/guix15-bios/**",
+    "testvm/stictest1/guix15/inner.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#guix15-bios"
+   ],
+   "notes": "guix15/inner.sh, shared with guix15 (its check.sh is the same file)"
+  },
+  "guix15-luks": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/guix15-luks/**",
+    "testvm/stictest1/guix15/inner.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#guix15-luks"
+   ],
+   "notes": "guix15/inner.sh, shared with guix15 and guix15-bios (its check.sh is guix15-bios's, but for the header); the guest boots with console-passphrase typed by vm-lib.sh's vm_boot (console-boot.py)"
+  },
+  "guix15-lvm": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/guix15-lvm/**",
+    "testvm/stictest1/guix15/inner.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#guix15-lvm"
+   ],
+   "notes": "guix15/inner.sh, shared with guix15, guix15-bios and guix15-luks (its check.sh is guix15-luks's, but for the header; TORTURE_BIG_MB=128 since 2026-12-04: a 128 MiB big-random, which at 1 GiB filled the root, t2s-20261204T0459-8358; guix15, guix15-bios and guix15-luks since 2026-12-22); ext4 / on an LV like guix15's; the guest boots with console-passphrase typed by vm-lib.sh's vm_boot (console-boot.py)"
+  },
+  "guix15-zfs": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/guix15-zfs/**",
+    "testvm/stictest1/guix15/inner.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#guix15-zfs"
+   ],
+   "notes": "guix15/inner.sh, shared with guix15, guix15-bios and guix15-luks (its check.sh is guix15-luks's, but for the header; TORTURE_BIG_MB=128 since 2026-12-04: a 128 MiB big-random, which at 1 GiB filled the root, t2s-20261204T0459-8358; guix15, guix15-bios and guix15-luks since 2026-12-22); ext4 / like guix15's, its fixture on ext4 scratch disks: the guest's ZFS pool (/home, /data) isn't part of it"
+  },
+  "haiku6": {
+   "os": "haiku",
+   "bins": [
+    "haiku/rustic-bko",
+    "linux/restic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/haiku6/**",
+    "testvm/haiku/attrs.py"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#haiku6"
+   ],
+   "host": [
+    "kernel"
+   ],
+   "notes": "host-side read: Linux's restic-bko checks and restores the Haiku repository on the host's tmpfs; rustic-bko for Haiku; Linux's restic-bko (BIN_DIR/../linux) reads the repository"
+  },
+  "hardenedbsd15": {
+   "os": "freebsd",
+   "bins": [
+    "freebsd/restic-bko",
+    "freebsd/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/hardenedbsd15/**",
+    "testvm/compare/freebsd/fsmeta.sh",
+    "testvm/compare/freebsd/roundtrip.sh",
+    "testvm/compare/freebsd/torture.sh",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/nonroot-rt.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/run-guest-rt.sh",
+    "testvm/stictest1/freebsd15-ufs/extras.sh"
+   ],
+   "judge": [
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#hardenedbsd15"
+   ],
+   "notes": "freebsd15-ufs/extras.sh in the extras VM"
+  },
+  "hardenedbsd15-zfs": {
+   "os": "freebsd",
+   "bins": [
+    "freebsd/restic-bko",
+    "freebsd/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/hardenedbsd15-zfs/**",
+    "testvm/compare/freebsd/fsmeta.sh",
+    "testvm/compare/freebsd/roundtrip.sh",
+    "testvm/compare/freebsd/torture.sh",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/stictest1/freebsd15/extra.sh"
+   ],
+   "judge": [
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#hardenedbsd15-zfs"
+   ],
+   "notes": "freebsd15/extra.sh, freebsd15's checklist (ghostbsd26-zfs's check)"
+  },
+  "kali": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/kali/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/kali/judge.py",
+    "entry:testvm/test2/stic/limits.json#kali"
+   ],
+   "host": [
+    "pkg:dosfstools"
+   ],
+   "notes": "the ESP's FAT32 is made on the host (mkfs.vfat, the guest has no dosfstools) with the geometry read from the guest's ESP"
+  },
+  "kdelinux": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/kdelinux/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/kdelinux/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#kdelinux"
+   ]
+  },
+  "gnomeos51": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/gnomeos51/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/gnomeos51/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#gnomeos51"
+   ]
+  },
+  "kinoite44": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/kinoite44/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/kinoite44/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#kinoite44"
+   ]
+  },
+  "leap16": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/leap16/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/leap16/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#leap16"
+   ]
+  },
+  "mageia10": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/mageia10/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/mageia10/judge.py",
+    "entry:testvm/test2/stic/limits.json#mageia10"
+   ],
+   "notes": "solus49's check with the ESP at /boot/EFI (a FAT made in the guest with its ESP's geometry), booted as void-zbm's: vm-run-options' --guest-vars, no Secure Boot; msec, cron and the timers stopped"
+  },
+  "mint22": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/mint22/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#mint22"
+   ]
+  },
+  "microos": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/microos/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/microos/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#microos"
+   ]
+  },
+  "mx25": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/mx25/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#mx25"
+   ]
+  },
+  "neon24": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/neon24/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/neon24/judge.py",
+    "entry:testvm/test2/stic/limits.json#neon24"
+   ],
+   "host": [
+    "pkg:dosfstools"
+   ],
+   "notes": "kali's check with elementary8's gptcopy.py (docs/design/kde-neon.md N9): the ESP's FAT32 made on the host with the guest's ESP's geometry"
+  },
+  "netbsd11": {
+   "os": "netbsd",
+   "bins": [
+    "netbsd/restic-bko",
+    "netbsd/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/netbsd11/**",
+    "testvm/compare/netbsd/roundtrip.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#netbsd11"
+   ]
+  },
+  "nixos2605": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/nixos2605/**",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#nixos2605"
+   ]
+  },
+  "oi2610": {
+   "os": "omnios",
+   "bins": [
+    "omnios/restic-bko",
+    "omnios/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/oi2610/**",
+    "testvm/compare/illumos/roundtrip.sh",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#oi2610"
+   ],
+   "notes": "a copy of omnios60's check (once omnios58's); the illumos binaries (built on omnios58) run on OpenIndiana as they are (docs/design/openindiana.md Decision 4)"
+  },
+  "omarchy": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/omarchy/**",
+    "testvm/compare/rt-common.sh",
+    "testvm/omarchy/type-luks-passphrase.py"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#omarchy"
+   ],
+   "notes": "om-boot.sh boots it; LUKS typed through QEMU's monitor (testvm/omarchy/type-luks-passphrase.py)"
+  },
+  "omnios60": {
+   "os": "omnios",
+   "bins": [
+    "omnios/restic-bko",
+    "omnios/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/omnios60/**",
+    "testvm/compare/illumos/roundtrip.sh",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#omnios60"
+   ]
+  },
+  "openbsd8": {
+   "os": "openbsd",
+   "bins": [
+    "openbsd/restic-bko",
+    "openbsd/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/openbsd8/**",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#openbsd8"
+   ]
+  },
+  "openbsd8-crypt": {
+   "os": "openbsd",
+   "bins": [
+    "openbsd/restic-bko",
+    "openbsd/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/openbsd8-crypt/**",
+    "testvm/stictest1/openbsd8/guest.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#openbsd8-crypt"
+   ],
+   "notes": "openbsd8's check (its guest.sh) on the softraid CRYPTO guest, the passphrase typed at /boot by vm_boot (docs/design/openbsd-crypto.md)"
+  },
+  "pclinuxos": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/pclinuxos/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/pclinuxos/judge.py",
+    "entry:testvm/test2/stic/limits.json#pclinuxos"
+   ],
+   "notes": "slackware15's check for PCLinuxOS's UEFI layout (GPT: the ESP at /boot/EFI, swap, ext4 / with the feature ext4; rpm's ndb database, /etc/rc.d, mkinitrd's images, /boot/grub2); the same files as pclinuxos-bios's, which read the layout from the guest"
+  },
+  "pclinuxos-bios": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/pclinuxos-bios/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/pclinuxos-bios/judge.py",
+    "entry:testvm/test2/stic/limits.json#pclinuxos-bios"
+   ],
+   "notes": "the same files as pclinuxos's for the BIOS layout: MBR, an ext4 /boot inside the tree, swap, XFS / made with the root's -m/-i/-n options; GRUB's i386-pc modules and core.img"
+  },
+  "pikaos4": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/pikaos4/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/pikaos4/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#pikaos4"
+   ]
+  },
+  "pikaos4-luks": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/pikaos4-luks/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/pikaos4-luks/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#pikaos4-luks"
+   ]
+  },
+  "pop24": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/pop24/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#pop24"
+   ]
+  },
+  "proxmox9": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/proxmox9/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/proxmox9/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#proxmox9"
+   ]
+  },
+  "proxmox9-mirror": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/proxmox9-mirror/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/proxmox9-mirror/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#proxmox9-mirror"
+   ]
+  },
+  "qubes43": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/qubes43/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/vm-mount",
+    "testvm/vm-umount"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#qubes43"
+   ],
+   "host": [
+    "kernel",
+    "pkg:cryptsetup-bin",
+    "pkg:e2fsprogs",
+    "pkg:lvm2",
+    "pkg:qemu-utils",
+    "pkg:thin-provisioning-tools",
+    "pkg:util-linux"
+   ],
+   "notes": "host-side: the whole check runs on the host as root (vm-mount --ro --key of the guest's disk: LUKS, qubes_dom0's thin pools from throwaway PV snapshots; mkfs.ext4, both tools); one Qubes disk at a time per host (LVM activates qubes_dom0 under its own name)"
+  },
+  "rocky10": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/rocky10/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/rocky10/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#rocky10"
+   ]
+  },
+  "rocky10-lvm": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/rocky10-lvm/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/rocky10-lvm/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#rocky10-lvm"
+   ]
+  },
+  "sculpt2610": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/sculpt2610/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#sculpt2610"
+   ],
+   "host": [
+    "kernel",
+    "qemu",
+    "pkg:e2fsprogs",
+    "pkg:util-linux"
+   ],
+   "notes": "host-side: the whole check runs on the host as root (qemu-img convert, losetup, mkfs.ext2, both tools)"
+  },
+  "slackware15": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/slackware15/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/slackware15/judge.py",
+    "entry:testvm/test2/stic/limits.json#slackware15"
+   ],
+   "notes": "solus49's check for Slackware's BIOS layout (MBR: swap, ext4 /; LILO, the huge kernel, no initrd); inner.sh, judge.py, fatattr.py and nracl.py shared with slackware15-uefi (its check.sh is the same file)"
+  },
+  "slackware15-uefi": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/slackware15-uefi/**",
+    "testvm/stictest1/slackware15/inner.sh",
+    "testvm/stictest1/slackware15/fatattr.py",
+    "testvm/stictest1/slackware15/nracl.py",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/slackware15/judge.py",
+    "entry:testvm/test2/stic/limits.json#slackware15-uefi"
+   ],
+   "notes": "slackware15's inner.sh, judge.py, fatattr.py and nracl.py (its check.sh is the same file) for the UEFI layout: GPT, the ESP at /boot/efi (FAT32 made in the guest with the ESP's geometry), swap, XFS / made with the root's -m/-i options; ELILO, the generic kernel with mkinitrd"
+  },
+  "solus49": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/solus49/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/solus49/judge.py",
+    "entry:testvm/test2/stic/limits.json#solus49"
+   ],
+   "notes": "kali's check with the ESP at /boot (out of fstab: clr-boot-manager mounts it); the FAT32s are made in the guest (its dosfstools) with the geometry read from the guest's ESP"
+  },
+  "steamos3": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/steamos3/**",
+    "testvm/stictest1/vanilla3/fatattr.py",
+    "testvm/stictest1/vanilla3/gpt.py",
+    "testvm/stictest1/vanilla3/nodecopy.py",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/steamos3/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#steamos3"
+   ],
+   "notes": "the guest is only in the caches of hosts it was copied to, never in the vm-store (Decision 13, EULA): the check is offered to those hosts only"
+  },
+  "tinyhat64": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/tinyhat64/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/tinyhat64/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#tinyhat64"
+   ]
+  },
+  "tumbleweed": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/tumbleweed/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/tumbleweed/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#tumbleweed"
+   ]
+  },
+  "tinyhat64": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/tinyhat64/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/tinyhat64/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#tinyhat64"
+   ]
+  },
+  "truenas25": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/truenas25/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/truenas25/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#truenas25"
+   ]
+  },
+  "ubuntu24": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/ubuntu24/**",
+    "testvm/stictest1/scratch.sh",
+    "testvm/compare/boot-state.sh",
+    "testvm/compare/compare.py",
+    "testvm/compare/fs_roundtrip.py",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#ubuntu24"
+   ]
+  },
+  "ubuntu24-uefi": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/ubuntu24-uefi/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/ubuntu24-uefi/judge.py",
+    "entry:testvm/test2/stic/limits.json#ubuntu24-uefi"
+   ]
+  },
+  "ubuntu24-luks": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/ubuntu24-luks/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/ubuntu24-luks/judge.py",
+    "entry:testvm/test2/stic/limits.json#ubuntu24-luks"
+   ],
+   "host": [
+    "pkg:dosfstools"
+   ],
+   "notes": "elementary8-luks's check (its inner.sh and judge.py taking a VG with free extents and no swap LV); the ESP's FAT32 is made on the host (mkfs.vfat, as kali's) with the geometry read from the guest's ESP; LUKS typed at boot by vm_boot's console-boot.py from vms/ubuntu24-luks/console-passphrase, as the Holt and Guest cells boot it"
+  },
+  "ubuntu26-arm64": {
+   "os": "linux-arm64",
+   "bins": [
+    "linux-arm64/restic-bko",
+    "linux-arm64/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/ubuntu26-arm64/**",
+    "testvm/stictest1/ubuntu26-uefi/inner.sh",
+    "testvm/stictest1/ubuntu26-uefi/nracl.py",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/ubuntu26-uefi/judge.py",
+    "entry:testvm/test2/stic/limits.json#ubuntu26-arm64"
+   ]
+  },
+  "ubuntu26-uefi": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/ubuntu26-uefi/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/ubuntu26-uefi/judge.py",
+    "entry:testvm/test2/stic/limits.json#ubuntu26-uefi"
+   ]
+  },
+  "ubuntu26-zfs": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/ubuntu26-zfs/**",
+    "testvm/stictest1/scratch.sh",
+    "testvm/compare/boot-state.sh",
+    "testvm/compare/compare.py",
+    "testvm/compare/fs_roundtrip.py",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/torture.sh",
+    "testvm/stictest1/ubuntu24/real.sh"
+   ],
+   "judge": [
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#ubuntu26-zfs"
+   ],
+   "notes": "ubuntu24/real.sh, the guest's own examples"
+  },
+  "ubuntu26-zfsmirror": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/ubuntu26-zfsmirror/**",
+    "testvm/stictest1/scratch.sh",
+    "testvm/compare/boot-state.sh",
+    "testvm/compare/compare.py",
+    "testvm/compare/fs_roundtrip.py",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/nonroot-rt.sh",
+    "testvm/compare/rt-common.sh",
+    "testvm/compare/sparse-rt.sh",
+    "testvm/compare/torture.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#ubuntu26-zfsmirror"
+   ]
+  },
+  "uc24": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/uc24/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/uc24/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#uc24"
+   ],
+   "notes": "the guest's own four roots (/run/mnt/ubuntu-seed, ubuntu-boot, ubuntu-save, data: its snaps up to 16/40 MiB, modeenv, hello's revisions) are copied into the fixture: a guest image change re-keys the cell through the guest's generation; uc24-fde's LUKS2 layout is made on the scratch disk (its own disk is never booted here)"
+  },
+  "vanilla3": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/vanilla3/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/vanilla3/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#vanilla3"
+   ],
+   "notes": "the guest's own /var/lib/abroot (its /etc uppers whole, its containers storage's whiteouts by nodecopy.py) is copied into the fixture: a guest image change re-keys the cell through the guest's generation"
+  },
+  "void-musl": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/void-musl/**"
+   ],
+   "judge": [
+    "testvm/stictest1/void-musl/judge.py",
+    "entry:testvm/test2/stic/limits.json#void-musl"
+   ]
+  },
+  "void-zbm": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/void-zbm/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/nonroot-inner.sh",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "testvm/stictest1/void-zbm/judge.py",
+    "testvm/compare/verdict.py",
+    "testvm/compare/expected-coverage.json",
+    "entry:testvm/test2/stic/limits.json#void-zbm"
+   ]
+  },
+  "zorin18": {
+   "os": "linux",
+   "bins": [
+    "linux/restic-bko",
+    "linux/rustic-bko"
+   ],
+   "harness": [
+    "testvm/stictest1/zorin18/**",
+    "testvm/compare/fsmeta.py",
+    "testvm/compare/rt-common.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/stic/limits.json#zorin18"
+   ]
+  }
+ }
+}

@@ -1107,7 +1107,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   which names the flag.  Each stage needs the same.  Any other system's
   (2026-12-22, load/unmakeable.rs): a disk whose partition table load can't
   make and that the system doesn't need; what the backup has of it goes into
-  the filesystem above.
+  the filesystem above.  A path of the system on a device that the dump has
+  on no disk (FreeBSD's `/dev/ufs/usr`, in a slice's bsdlabel) may be on any
+  of them, so none is left out then.
 - `--only-disk DISK` and `--exclude-disk DISK` (2026-12-05) name disks
   attached here, unlike `--leave-out-disk`, which names one in the layout:
   `--only-disk` the disks load may use, `--exclude-disk` one to leave alone

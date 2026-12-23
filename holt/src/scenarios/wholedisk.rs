@@ -769,6 +769,100 @@ fn a_disk_another_system_needs_is_not_left_out() {
             ],
             "the system's /usr is on it",
         ),
+        // By a label, an id or a volume that the dump has on no disk.
+        (
+            "freebsd15",
+            vec![
+                (&["storage", "mounts", "1"], "device", "null"),
+                (&["storage", "mounts", "1"], "source", r#""/dev/ufs/usr""#),
+                (&["storage", "mounts", "1"], "target", r#""/usr""#),
+            ],
+            "the system's /usr may be on it (/dev/ufs/usr, which the dump has on no disk)",
+        ),
+        (
+            "freebsd15",
+            vec![
+                (&["storage", "fstab", "1"], "resolves_to", "null"),
+                (
+                    &["storage", "fstab", "1"],
+                    "spec",
+                    r#""/dev/ufsid/5f1e28d9a7c3b604""#,
+                ),
+                (&["storage", "fstab", "1"], "file", r#""/var""#),
+            ],
+            "the system's /var may be on it (/dev/ufsid/5f1e28d9a7c3b604, which the dump has on no disk)",
+        ),
+        (
+            "freebsd15-geli-ufs",
+            vec![
+                (&["storage", "fstab", "3"], "resolves_to", "null"),
+                (
+                    &["storage", "fstab", "3"],
+                    "spec",
+                    r#""/dev/label/usr.eli""#,
+                ),
+                (&["storage", "fstab", "3"], "file", r#""/usr""#),
+            ],
+            "the system's /usr may be on it (/dev/label/usr.eli, which the dump has on no disk)",
+        ),
+        (
+            "ghostbsd26",
+            vec![(
+                ST,
+                "backup_sources",
+                r#"[{"path": "/usr/home", "source": "/dev/mirror/gm0s1e", "device": null}]"#,
+            )],
+            "the system's /usr/home may be on it (/dev/mirror/gm0s1e, which the dump has on no disk)",
+        ),
+        (
+            "netbsd11",
+            vec![
+                (&["storage", "fstab", "1"], "resolves_to", "null"),
+                (&["storage", "fstab", "1"], "spec", r#""NAME=usr""#),
+                (&["storage", "fstab", "1"], "file", r#""/usr""#),
+            ],
+            "the system's /usr may be on it (NAME=usr, which the dump has on no disk)",
+        ),
+        (
+            "openbsd8",
+            vec![
+                (&["storage", "fstab", "0"], "resolves_to", "null"),
+                (
+                    &["storage", "fstab", "0"],
+                    "spec",
+                    r#""bc000000000000ff.d""#,
+                ),
+                (&["storage", "fstab", "0"], "file", r#""/usr/local""#),
+            ],
+            "the system's /usr/local may be on it (bc000000000000ff.d, which the dump has on no disk)",
+        ),
+        (
+            "dragonfly6",
+            vec![
+                (&["storage", "mounts", "1"], "device", "null"),
+                (
+                    &["storage", "mounts", "1"],
+                    "source",
+                    r#""serno/S1.s1d@USR""#,
+                ),
+                (&["storage", "mounts", "1"], "target", r#""/usr""#),
+                (&["storage", "mounts", "1"], "fstype", r#""hammer2""#),
+            ],
+            "the system's /usr may be on it (serno/S1.s1d@USR, which the dump has on no disk)",
+        ),
+        (
+            "omnios60",
+            vec![
+                (&["storage", "mounts", "1"], "device", "null"),
+                (
+                    &["storage", "mounts", "1"],
+                    "source",
+                    r#""/dev/md/dsk/d10""#,
+                ),
+                (&["storage", "mounts", "1"], "target", r#""/usr""#),
+            ],
+            "the system's /usr may be on it (/dev/md/dsk/d10, which the dump has on no disk)",
+        ),
         (
             "netbsd11",
             vec![(
@@ -801,6 +895,22 @@ fn a_disk_another_system_needs_is_not_left_out() {
         let (p, _) = checked(&v, &[], &[]);
         let not = format!("{why}, so it can't be left out: move what");
         assert!(p.iter().any(|p| p.contains(&not)), "{name}: {p:?}");
+    }
+}
+
+/// What is mounted from a memory disk or a ZFS volume isn't on the disk to
+/// leave out: the one is on none, the other on its pool's (QA 28).
+#[test]
+fn a_disk_isnt_needed_for_a_memory_disk_or_a_zfs_volume() {
+    for name in ["/dev/md0", "/dev/md12s1a", "/dev/zvol/zroot/obj"] {
+        let mut v = with_extra("freebsd15");
+        let m = v.at_mut(&["storage", "mounts", "1"]).unwrap();
+        m.put("device", Value::Null);
+        m.put("source", name);
+        m.put("target", "/usr/obj");
+        let l = Layout::from_json(v).unwrap();
+        let left = l.leave_out_disks(&["extra".to_string()]);
+        assert_eq!(left.problems, [""; 0], "{name}");
     }
 }
 

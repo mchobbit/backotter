@@ -165,20 +165,59 @@ fn is_on(l: &Layout, e: &Value, dev: &str, name: &str, n: &str) -> bool {
         && rest.is_some_and(|r| r.starts_with(|c: char| !c.is_ascii_digit()))
 }
 
+/// The lists of what is mounted, or is by fstab, and their fields for the
+/// device, for its name there and for the path.
+const MOUNTS: [(&str, &str, &str, &str); 3] = [
+    ("mounts", "device", "source", "target"),
+    ("backup_sources", "device", "source", "path"),
+    ("fstab", "resolves_to", "spec", "file"),
+];
+
 /// Where V's disk N, or a partition of it, was mounted or is by fstab.
 fn mounted(l: &Layout, n: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for (list, dev, name, at) in [
-        ("mounts", "device", "source", "target"),
-        ("backup_sources", "device", "source", "path"),
-        ("fstab", "resolves_to", "spec", "file"),
-    ] {
+    for (list, dev, name, at) in MOUNTS {
         for e in l.arr(&["storage", list]) {
             let on = is_on(l, e, dev, name, n);
             if let Some(p) = s(e, at).filter(|p| on && p.starts_with('/')) {
                 if !out.iter().any(|x| x == p) {
                     out.push(p.to_string());
                 }
+            }
+        }
+    }
+    out
+}
+
+/// What another system has mounted, or has by fstab, from a device that L's
+/// dump has on none of its disks: the path, and the device's name.  It may be
+/// on any: FreeBSD's label or id of a partition in a slice's bsdlabel, or a
+/// volume (gmirror, NetBSD's raid).  Not a ZFS volume, which is on its pool's
+/// disks, nor a memory disk.
+fn unplaced(l: &Layout) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if Family::of_layout(&l.v).is_none() {
+        return out;
+    }
+    for (list, dev, name, at) in MOUNTS {
+        for e in l
+            .arr(&["storage", list])
+            .iter()
+            .filter(|e| s(e, dev).is_none())
+        {
+            let (Some(p), Some(x)) = (s(e, at), s(e, name)) else {
+                continue;
+            };
+            let hammer2 = s(e, "fstype").or_else(|| s(e, "type")) == Some("hammer2");
+            let device = ["/dev/", "NAME="].iter().any(|d| x.starts_with(d))
+                || crate::other::softraid::duid_node(x).is_some()
+                || hammer2;
+            let memory = x.strip_prefix("/dev/md").and_then(|r| r.chars().next());
+            let elsewhere =
+                x.starts_with("/dev/zvol/") || memory.is_some_and(|c| c.is_ascii_digit());
+            let mut disks = l.disks.iter();
+            if device && !elsewhere && !disks.any(|d| is_on(l, e, dev, name, &d.name)) {
+                out.push((p.to_string(), x.to_string()));
             }
         }
     }
@@ -244,6 +283,11 @@ fn needed(l: &Layout, n: &str) -> Option<String> {
     };
     if let Some(p) = mounted(l, n).iter().find(system) {
         return Some(format!("the system's {p} is on it"));
+    }
+    if let Some((p, x)) = unplaced(l).iter().find(|(p, _)| system(&p)) {
+        return Some(format!(
+            "the system's {p} may be on it ({x}, which the dump has on no disk)"
+        ));
     }
     let other = Family::of_layout(&l.v).is_some();
     let boots = |d: &Value| {

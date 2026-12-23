@@ -214,10 +214,11 @@ fn files_missing(s: &Snapshot) -> u64 {
 }
 
 /// The newest checked snapshot of SNAPS (no label, no `bko-unchecked` or
-/// `bko-damaged` tag) that WANTED takes.
+/// `bko-damaged` tag) that WANTED takes, each backup once
+/// (`decide::leftovers`).
 fn newest_checked(snaps: &[Snapshot], wanted: fn(&Snapshot) -> bool) -> Option<&Snapshot> {
-    snaps
-        .iter()
+    decide::each_once(snaps)
+        .into_iter()
         .filter(|s| s.label.is_empty())
         .filter(|s| !s.has_tag(crate::rustic::UNCHECKED) && !s.has_tag(decide::DAMAGED_TAG))
         .filter(|s| wanted(s))
@@ -225,11 +226,13 @@ fn newest_checked(snaps: &[Snapshot], wanted: fn(&Snapshot) -> bool) -> Option<&
 }
 
 /// The newest checked snapshot of SNAPS and the unchecked ones, newest
-/// first.
+/// first; each backup once (`decide::leftovers`).
 pub fn sort_out(snaps: &[Snapshot]) -> (Option<&Snapshot>, Vec<&Snapshot>, usize) {
     let checked = newest_checked(snaps, |_| true);
+    let snaps = decide::each_once(snaps);
     let mut unchecked: Vec<&Snapshot> = snaps
         .iter()
+        .copied()
         .filter(|s| s.has_tag(crate::rustic::UNCHECKED))
         .collect();
     unchecked.sort_by(|a, b| b.utc.cmp(&a.utc).then_with(|| b.id.cmp(&a.id)));
@@ -308,7 +311,7 @@ pub fn gather(h: &mut dyn SetupHost) -> Result<Status, Stop> {
                     st.install_id.as_str(),
                     &o.r.repo().shown(),
                 ),
-                snapshots: o.snaps.len(),
+                snapshots: decide::each_once(&o.snaps).len(),
                 checked,
                 missing,
                 complete: newest_checked(&o.snaps, |s| files_missing(s) == 0)
@@ -784,6 +787,7 @@ mod tests {
         Snapshot {
             id: id.into(),
             original: None,
+            tree: String::new(),
             time: t.into(),
             utc,
             hostname: "h".into(),
@@ -833,6 +837,24 @@ mod tests {
             u.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
             ["e", "b"]
         );
+        assert_eq!(d, 1);
+        // The copies a cut tag change left: each backup counted once, a
+        // damaged one never the newest checked by its older copy.
+        let copy = |id: &str, day: u32, tags: &[&str]| Snapshot {
+            original: Some(format!("first{day}")),
+            tree: format!("tree{day}"),
+            ..snap(id, &format!("2026-12-{day:02}T00:00:00Z"), tags, "")
+        };
+        let snaps = [
+            copy("a", 1, &[crate::rustic::UNCHECKED]),
+            copy("b", 1, &[]),
+            copy("c", 2, &[]),
+            copy("d", 2, &[crate::rustic::UNCHECKED, decide::DAMAGED_TAG]),
+            copy("e", 2, &[crate::rustic::UNCHECKED, decide::DAMAGED_TAG]),
+        ];
+        let (c, u, d) = sort_out(&snaps);
+        assert_eq!(c.map(|s| s.id.as_str()), Some("b"));
+        assert_eq!(u.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["e"]);
         assert_eq!(d, 1);
     }
 

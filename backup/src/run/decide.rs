@@ -37,18 +37,80 @@ pub fn iso_weekday(secs: i64) -> u32 {
 
 /// The group's newest checked snapshot (Run step 11's C): of HOST, no
 /// label (the run's `--group-by host,label` group), without
-/// `bko-unchecked`, and not EXCEPT (the run's own).
+/// `bko-unchecked`, and not EXCEPT (the run's own); each backup once
+/// (`leftovers`).
 pub fn newest_checked<'a>(
     snaps: &'a [Snapshot],
     host: &str,
     except: Option<&str>,
 ) -> Option<&'a Snapshot> {
-    snaps
-        .iter()
+    each_once(snaps)
+        .into_iter()
         .filter(|s| s.hostname == host && s.label.is_empty())
         .filter(|s| !s.has_tag(UNCHECKED) && !s.has_tag(DAMAGED_TAG))
         .filter(|s| Some(s.id.as_str()) != except)
         .max_by(|a, b| a.utc.cmp(&b.utc).then_with(|| a.id.cmp(&b.id)))
+}
+
+/// Whether T is a tag this tool changes on a saved snapshot.
+fn state_tag(t: &str) -> bool {
+    [UNCHECKED, DAMAGED_TAG, READ_OWED].contains(&t)
+        || t.starts_with("partial:")
+        || t.starts_with("inconsistent:")
+}
+
+/// Whether A and B are one backup saved twice: the same first ID and the
+/// same tree, alike but for the tags this tool changes.
+fn same_backup(a: &Snapshot, b: &Snapshot) -> bool {
+    let others = |s: &Snapshot| {
+        let mut t: Vec<String> = s.tags.clone();
+        t.retain(|t| !state_tag(t));
+        t.sort_unstable();
+        t
+    };
+    a.utc == b.utc
+        && a.first_id() == b.first_id()
+        && !a.tree.is_empty()
+        && (&a.tree, &a.hostname, &a.label, &a.paths) == (&b.tree, &b.hostname, &b.label, &b.paths)
+        && others(a) == others(b)
+}
+
+/// The copies left over in SNAPS by a tag change that was cut short, each
+/// with the copy of its backup that stands.  rustic-bko saves a snapshot
+/// anew with its new tags, then deletes the old one: a power cut (or a
+/// kill) between the two leaves both.  The one that stands has the later
+/// tags, as far as they tell: `bko-damaged` never comes off, `bko-unchecked`
+/// goes on only with it, `partial:N` and `inconsistent:WHAT` only go on;
+/// `bko-read-owed` does both, and on means a read too many, never one too
+/// few.
+pub fn leftovers(snaps: &[Snapshot]) -> Vec<(&Snapshot, &Snapshot)> {
+    let rank = |s: &Snapshot| {
+        (
+            s.has_tag(DAMAGED_TAG),
+            !s.has_tag(UNCHECKED),
+            s.has_tag(READ_OWED),
+            s.tags.len(),
+        )
+    };
+    snaps
+        .iter()
+        .filter_map(|s| {
+            let stands = snaps
+                .iter()
+                .filter(|o| same_backup(s, o))
+                .max_by(|a, b| rank(a).cmp(&rank(b)).then_with(|| a.id.cmp(&b.id)))?;
+            (stands.id != s.id).then_some((s, stands))
+        })
+        .collect()
+}
+
+/// SNAPS less its `leftovers`: each backup once.
+pub fn each_once(snaps: &[Snapshot]) -> Vec<&Snapshot> {
+    let left = leftovers(snaps);
+    snaps
+        .iter()
+        .filter(|s| !left.iter().any(|(l, _)| l.id == s.id))
+        .collect()
 }
 
 /// Run step 11's read of the new snapshot: with a checked snapshot C in
@@ -500,6 +562,7 @@ mod tests {
         Snapshot {
             id: id.into(),
             original: None,
+            tree: String::new(),
             time: String::new(),
             utc: (t, 0),
             hostname: host.into(),
@@ -552,6 +615,32 @@ mod tests {
         let mut l = snap(C, 40, "h", &[]);
         l.label = "x".into();
         assert_eq!(newest_checked(&[l], "h", None), None, "another group");
+    }
+
+    /// A tag change cut short, then another on the copy it saved: three
+    /// copies, and the one with the last tags stands for all of them.
+    #[test]
+    fn one_copy_of_a_backup_stands() {
+        let copy = |id: &str, tags: &[&str]| Snapshot {
+            original: (id != A).then(|| A.into()),
+            tree: B.into(),
+            ..snap(id, 10, "h", tags)
+        };
+        let s = [
+            copy(A, &[UNCHECKED]),
+            copy(C, &[READ_OWED]),
+            copy(B, &[]),
+            snap(&A.replace('a', "d"), 10, "h", &[]),
+        ];
+        let left: Vec<(&str, &str)> = leftovers(&s)
+            .iter()
+            .map(|(l, by)| (l.id.as_str(), by.id.as_str()))
+            .collect();
+        assert_eq!(left, [(A, C), (B, C)]);
+        assert_eq!(each_once(&s), [&s[1], &s[3]]);
+        // A damaged backup's older copy isn't a checked one.
+        let s = [copy(C, &[]), copy(B, &[UNCHECKED, DAMAGED_TAG])];
+        assert_eq!(newest_checked(&s, "h", None), None);
     }
 
     #[test]

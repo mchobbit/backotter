@@ -1247,7 +1247,8 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
             if let Some(first) = rep.first_id.clone() {
                 match opened.r.snapshots_after_stop() {
                     Ok(snaps) => {
-                        if let Some(s) = crate::rustic::parse::renamed(&snaps, &first) {
+                        let once = decide::each_once(&snaps);
+                        if let Some(s) = once.iter().find(|s| s.first_id() == first) {
                             rep.id = Some(s.id.clone());
                         }
                     }
@@ -1263,10 +1264,16 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     let stepped = stepped?;
     let inconsistent = stepped.forgotten_inconsistent;
     let damaged = stepped.forgotten_damaged;
-    let checked_gone = stepped.forgotten.len() - inconsistent - damaged;
+    let copies = stepped.forgotten_copies;
+    let checked_gone = stepped.forgotten.len() - inconsistent - damaged - copies;
     if checked_gone > 0 {
         rep.note(format!(
             "forgot {checked_gone} checked snapshot(s) the keep policy left out"
+        ));
+    }
+    if copies > 0 {
+        rep.note(format!(
+            "forgot {copies} snapshot(s) left over by a tag change that was cut short, each a second copy of a backup"
         ));
     }
     if inconsistent > 0 {

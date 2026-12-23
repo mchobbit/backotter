@@ -1418,6 +1418,7 @@ mod tests {
             utc: crate::rustic::parse::utc(time).unwrap(),
             time: time.to_string(),
             original: None,
+            tree: String::new(),
             hostname: host.to_string(),
             label: String::new(),
             paths: vec!["/".into()],

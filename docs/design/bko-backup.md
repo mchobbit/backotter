@@ -724,14 +724,22 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     repository goes to bko-holt by `--repo-file` (BB12), a 0600 copy of
     `rest-url` in the run's work directory, never in its argv.  D, DIR and FILE are then zeroed and removed.
 12. **Result.**  Pass: `tag --add partial:N` if partial, then `tag --remove
-    bko-unchecked` (each tag change gives a new ID; the tool finds it again
-    as bko-store's `renamed` does and logs both IDs); `layouts-since` set
+    bko-unchecked` (each tag change gives a new ID; the tool finds it again,
+    the snapshot that wasn't there before with the same first ID, and
+    logs both IDs); `layouts-since` set
     if it had none.  A local drive is synced (`syncfs`) before the tags
     and after them, after step 14, and before the result is written: one
     that can't be has dropped out, and the run fails (exit 1), its result
     `checked: true` only when the sync after the tags had passed.
     Fail: the snapshot stays `bko-unchecked`, both IDs
     said, exit 1.
+    A tag change saves the snapshot anew, then deletes the old one, so
+    one that a power cut stops leaves both: one first ID, one tree, and
+    tags that differ only by those this tool changes.  They are one
+    backup.  The copy with the later tags stands (the `bko-damaged` one,
+    else the checked one, else the one tagged `bko-read-owed`, else the
+    one with more tags); the other takes no slot, is read and counted
+    nowhere, and the next run's step 14 forgets it, whatever its tags.
 13. **Damaged repository.**  When the check names a pack that fails its
     read (not only a mismatch in the tool's own files), the repository is
     marked damaged in state, the run exits 6 ("repository damaged", said

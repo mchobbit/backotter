@@ -956,8 +956,8 @@ impl Rustic {
     }
 
     /// `tag` ID (a whole ID): the snapshot as it is after the change,
-    /// under its new ID (a tag change saves it anew; found as bko-store's
-    /// `renamed` finds it, by the ID it was first saved with).
+    /// under its new ID (a tag change saves it anew; found by the ID it
+    /// was first saved with, `parse::retagged`).
     ///
     /// # Errors
     ///
@@ -970,11 +970,10 @@ impl Rustic {
             .iter()
             .find(|s| s.id == id)
             .ok_or_else(|| Failed::refused("tag", format!("no snapshot {id}")))?
-            .first_id()
-            .to_string();
+            .first_id();
         self.ok("tag", args, MIB)?;
         let after = self.snapshots()?;
-        let now = parse::renamed(&after, &first).ok_or_else(|| {
+        let now = parse::retagged(&before, &after, id).ok_or_else(|| {
             Failed::refused(
                 "tag",
                 format!(

@@ -45,6 +45,10 @@
 //!   that failed or was stopped part-way.  One this tool doesn't forget
 //!   (another tool's, another group's) is kept, and said before a prune,
 //!   which it may still make refuse.
+//! - A copy of a snapshot left over by a tag change that was cut short (a
+//!   power cut: `decide::leftovers`) is no backup of its own: it takes no
+//!   slot, is counted nowhere, and is forgotten with the policy's.  The
+//!   copy that stands is kept or forgotten as if it were alone.
 //! - `prune` every `keep.prune_days` days (state's `pruned`), never while
 //!   a read is owed (a snapshot tagged `bko-read-owed`, or state's
 //!   `read-all` or `read-packs`), nor with no checked snapshot in the
@@ -54,7 +58,7 @@
 //!   the days are counted from this run.
 
 use super::check::{Lost, lost};
-use super::decide::{DAMAGED_TAG, OWN_TAG, READ_OWED, newest_checked};
+use super::decide::{DAMAGED_TAG, OWN_TAG, READ_OWED, leftovers, newest_checked};
 use super::owed::{self, Point};
 use crate::config::Keep;
 use crate::exit::{Exit, Stop};
@@ -75,8 +79,12 @@ pub(super) const FORGET_CHUNK: usize = 50;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Selection {
     /// The snapshots to forget (whole IDs), oldest first: the keep
-    /// policy's and open question 14's, never a `bko-damaged` one.
+    /// policy's and open question 14's, never a `bko-damaged` one; and
+    /// `copies`'.
     pub forget: Vec<String>,
+    /// Of `forget`, the copies a cut tag change left over, each with the
+    /// copy of the same backup that stands.
+    pub copies: Vec<(String, String)>,
     /// Each snapshot kept, newest first, and why (rustic's words for the
     /// policy's slots: `daily`, `weekly`, `monthly`; `complete daily`,
     /// `complete weekly`, `complete monthly`: kept beside a partial one
@@ -234,6 +242,9 @@ fn is_partial(s: &Snapshot) -> bool {
 /// at or after the group's newest checked one without `partial:N` (or
 /// with no such one) is kept (`this run partial`): like `complete`, it
 /// may hold the newest full copy of files this run couldn't read.
+///
+/// A copy left over by a cut tag change (`leftovers`) is forgotten, and
+/// all else is as if it weren't there; the run's own is never one.
 #[allow(
     clippy::too_many_lines,
     reason = "the policy's slots, then the unchecked ones: open questions 14 and 19"
@@ -246,11 +257,14 @@ pub fn select(
     now: i64,
 ) -> Selection {
     let is_own = |s: &Snapshot| own.is_some_and(|o| s.first_id() == o);
-    let group: Vec<&Snapshot> = snaps
+    let mut group: Vec<&Snapshot> = snaps
         .iter()
         .filter(|s| s.hostname == host && s.label.is_empty())
         .filter(|s| s.has_tag(OWN_TAG) || is_own(s))
         .collect();
+    let mut copies = leftovers(snaps);
+    copies.retain(|(c, _)| !is_own(c) && group.iter().any(|s| s.id == c.id));
+    group.retain(|s| !copies.iter().any(|(c, _)| c.id == s.id));
     let is_checked = |s: &Snapshot| !s.has_tag(UNCHECKED) && !s.has_tag(DAMAGED_TAG);
     let mut checked: Vec<&Snapshot> = group.iter().copied().filter(|s| is_checked(s)).collect();
     checked.sort_by(|a, b| newest_first(a, b));
@@ -258,8 +272,14 @@ pub fn select(
         .iter()
         .find(|s| !is_partial(s))
         .map(|s| s.id.clone());
-    let mut sel = Selection::default();
-    let mut forget: Vec<&Snapshot> = Vec::new();
+    let mut sel = Selection {
+        copies: copies
+            .iter()
+            .map(|(c, stands)| (c.id.clone(), stands.id.clone()))
+            .collect(),
+        ..Default::default()
+    };
+    let mut forget: Vec<&Snapshot> = copies.iter().map(|(c, _)| *c).collect();
     let mut damaged: Vec<&Snapshot> = Vec::new();
     // rustic_core's `KeepOptions::matches`, its daily, weekly and monthly
     // rows: newest first, a snapshot takes a slot of a kind when it is the
@@ -469,6 +489,8 @@ pub fn prune_blocked(
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Done {
     pub forgotten: Vec<String>,
+    /// Of `forgotten`, the copies a cut tag change had left over.
+    pub forgotten_copies: usize,
     /// Of `forgotten`, open question 14's unchecked inconsistent ones.
     pub forgotten_inconsistent: usize,
     /// Of `forgotten`, open question 19's `bko-damaged` ones (still
@@ -507,11 +529,15 @@ fn rfc(t: i64) -> String {
 
 /// Why the snapshot S, forgotten by the keep policy's forget, falls out
 /// (a `forget` line's words).
-fn forgotten_why(sel: &Selection, id: &str) -> &'static str {
-    if sel.inconsistent.iter().any(|i| i == id) {
-        "inconsistent, over 7 days old, not among the newest 3"
+fn forgotten_why(sel: &Selection, id: &str) -> String {
+    if let Some((_, stands)) = sel.copies.iter().find(|(c, _)| c == id) {
+        format!(
+            "left over by a tag change that was cut short: snapshot {stands} is the same backup"
+        )
+    } else if sel.inconsistent.iter().any(|i| i == id) {
+        "inconsistent, over 7 days old, not among the newest 3".into()
     } else {
-        "checked, out of the keep policy"
+        "checked, out of the keep policy".into()
     }
 }
 
@@ -822,6 +848,10 @@ pub fn step(
                 return Ok(done);
             }
             done.forgotten.extend(chunk.iter().cloned());
+            done.forgotten_copies += chunk
+                .iter()
+                .filter(|i| sel.copies.iter().any(|(c, _)| c == *i))
+                .count();
             done.forgotten_inconsistent += chunk
                 .iter()
                 .filter(|i| sel.inconsistent.contains(i))
@@ -1077,9 +1107,11 @@ pub fn preview(
     let kept_damaged: Vec<(&Snapshot, String)> = damaged_kept(&snaps, host, &[])
         .into_iter()
         .filter(|(s, _)| {
-            !sel.kept
-                .iter()
-                .any(|(i, w)| *i == s.id && w.as_slice() == [DAMAGED_TAG])
+            !sel.forget.contains(&s.id)
+                && !sel
+                    .kept
+                    .iter()
+                    .any(|(i, w)| *i == s.id && w.as_slice() == [DAMAGED_TAG])
         })
         .collect();
     if !kept_damaged.is_empty() {
@@ -1142,6 +1174,7 @@ mod tests {
         Snapshot {
             id: id(n),
             original: None,
+            tree: String::new(),
             time: t.into(),
             utc: crate::rustic::parse::utc(t).unwrap(),
             hostname: h.into(),
@@ -1525,6 +1558,124 @@ mod tests {
         let sel = select(&snaps, "h", Some(&id(9999)), &POLICY, now);
         assert!(!sel.forget.contains(&id(9999)));
         assert_eq!(sel.forget.len(), before.forget.len() - 1);
+    }
+
+    /// Copy N, tagged TAGS, of the backup first saved as FIRST (its tree
+    /// goes by that number).
+    fn copy(n: usize, first: usize, t: &str, tags: &[&str]) -> Snapshot {
+        Snapshot {
+            original: (n != first).then(|| id(first)),
+            tree: id(1000 + first),
+            ..snap(n, t, "h", tags)
+        }
+    }
+
+    /// A tag change that a power cut stopped leaves two copies of one
+    /// backup.  The copy left over goes, and all else is as if it weren't
+    /// there: the slots, the counts, what is kept and why.  Whichever of
+    /// the two has the greater ID or was the first.
+    #[test]
+    fn a_cut_tag_change_s_leftover_goes() {
+        let now = at("2026-12-22T12:00:00Z");
+        // The tags of the copy that stands, and of the one left over
+        // (inconsistent:boot twice, so open question 14's rule has more
+        // than the 3 it keeps).
+        let cuts: [(&[&str], &[&str]); 9] = [
+            (&[], &["bko-unchecked"]),
+            (&["bko-unchecked", "partial:3"], &["bko-unchecked"]),
+            (&["partial:3"], &["bko-unchecked", "partial:3"]),
+            (&["bko-unchecked", "inconsistent:boot"], &["bko-unchecked"]),
+            // Going on, or coming off: a read too many, never one too few.
+            (&["bko-read-owed"], &[]),
+            (&["bko-unchecked", "bko-damaged"], &[]),
+            (&["bko-unchecked", "bko-damaged"], &["bko-unchecked"]),
+            // Cut, then repaired: both damaged.
+            (
+                &["bko-unchecked", "bko-damaged", "partial:3"],
+                &["bko-unchecked", "bko-damaged"],
+            ),
+            (&["bko-unchecked", "inconsistent:boot"], &["bko-unchecked"]),
+        ];
+        for flip in [false, true] {
+            let (hi, lo) = if flip { (0, 500) } else { (500, 0) };
+            // Three weeks of runs, each cut so in turn, and the run's own.
+            let mut once = Vec::new();
+            let mut both = Vec::new();
+            let mut left = Vec::new();
+            for d in 1..=21 {
+                let (stands, over) = cuts[d % cuts.len()];
+                let t = format!("2026-12-{d:02}T02:00:00Z");
+                // The first ID the one left over's, as a first cut has it,
+                // or neither's.
+                let first = if d % 2 == 0 { d + lo } else { d + 2000 };
+                once.push(copy(d + hi, first, &t, stands));
+                both.push(copy(d + hi, first, &t, stands));
+                both.push(copy(d + lo, first, &t, over));
+                left.push(id(d + lo));
+            }
+            let own = copy(3001, 3000, "2026-12-22T02:00:00Z", &[]);
+            once.push(own.clone());
+            both.push(own);
+            let own = id(3000);
+            let want = select(&once, "h", Some(&own), &POLICY, now);
+            let sel = select(&both, "h", Some(&own), &POLICY, now);
+            assert_eq!(sel.kept, want.kept, "flip {flip}");
+            assert_eq!(sel.damaged, want.damaged, "flip {flip}");
+            assert_eq!(sel.inconsistent, want.inconsistent, "flip {flip}");
+            let set = |v: Vec<String>| v.into_iter().collect::<std::collections::BTreeSet<_>>();
+            assert_eq!(
+                set(sel.forget.clone()),
+                set([want.forget, left.clone()].concat()),
+                "flip {flip}"
+            );
+            for i in &left {
+                let n = usize::from_str_radix(i, 16).unwrap() - lo + hi;
+                let why = forgotten_why(&sel, i);
+                assert!(why.contains(&id(n)), "the one that stands: {why}");
+            }
+        }
+        // Two alike, one of them a person's own, of another tree or of one
+        // that isn't known: each a snapshot, and none is a leftover.
+        let t = "2026-12-20T02:00:00Z";
+        let a = copy(2, 1, t, &["bko-unchecked"]);
+        let other_tree = Snapshot {
+            tree: id(7),
+            ..copy(3, 1, t, &[])
+        };
+        let mine = copy(3, 1, t, &["rewrite"]);
+        for b in [other_tree, mine] {
+            let sel = select(&[a.clone(), b], "h", None, &POLICY, now);
+            assert!(sel.forget.is_empty(), "{sel:#?}");
+            assert_eq!(sel.kept.len(), 2);
+        }
+        let unknown = |n, tags| Snapshot {
+            tree: String::new(),
+            ..copy(n, 1, t, tags)
+        };
+        let sel = select(
+            &[unknown(2, &["bko-unchecked"]), unknown(3, &[])],
+            "h",
+            None,
+            &POLICY,
+            now,
+        );
+        assert!(sel.forget.is_empty(), "{sel:#?}");
+        // Another tool's, another group's, and the run's own: never.
+        let b = copy(3, 1, t, &[]);
+        for (change, own) in [
+            (
+                (|s: &mut Snapshot| s.tags.retain(|t| t != OWN_TAG)) as fn(&mut Snapshot),
+                None,
+            ),
+            (|s| s.hostname = "other".into(), None),
+            (|s| s.label = "x".into(), None),
+            (|_| (), Some(id(1))),
+        ] {
+            let mut two = [a.clone(), b.clone()];
+            two.iter_mut().for_each(change);
+            let sel = select(&two, "h", own.as_deref(), &POLICY, now);
+            assert!(sel.forget.is_empty(), "{sel:#?}");
+        }
     }
 
     /// Open question 19: a bko-damaged snapshot of this tool's, of the

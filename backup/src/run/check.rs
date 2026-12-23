@@ -264,7 +264,8 @@ fn repair(
 
 /// Step 4 of the repair: a check without `--read-data` of each snapshot
 /// not tagged `bko-damaged`; those whose blobs or trees are now missing
-/// tagged `bko-unchecked` and `bko-damaged`.  How many were.
+/// tagged `bko-unchecked` and `bko-damaged`.  How many were, a backup
+/// counted once (a cut tag change can leave two copies of it).
 ///
 /// # Errors
 ///
@@ -274,7 +275,7 @@ fn tag_lost(r: &crate::rustic::Rustic, rep: &mut Report) -> Result<usize, Stop> 
     // The index `repair index` just wrote, from the drive.
     r.fresh().map_err(|e| failed("check_failed", e))?;
     let snaps = r.snapshots().map_err(|e| failed("snapshots", e))?;
-    let mut tagged_damaged = 0;
+    let mut tagged_damaged = std::collections::BTreeSet::new();
     let mut other = Vec::new();
     for s in snaps.iter().filter(|s| !s.has_tag(DAMAGED_TAG)) {
         let c = r
@@ -293,13 +294,13 @@ fn tag_lost(r: &crate::rustic::Rustic, rep: &mut Report) -> Result<usize, Stop> 
                     "snapshot {} lost blobs or trees with the damaged pack(s): tagged bko-unchecked and bko-damaged (now {})",
                     s.id, t.id
                 ));
-                tagged_damaged += 1;
+                tagged_damaged.insert((s.first_id(), &s.tree));
             }
             Lost::Other(lines) => other.push(format!("snapshot {}: {}", s.id, lines.join("; "))),
         }
     }
     if other.is_empty() {
-        Ok(tagged_damaged)
+        Ok(tagged_damaged.len())
     } else {
         Err(failed(
             "check_failed",

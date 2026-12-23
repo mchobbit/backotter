@@ -249,11 +249,12 @@ fn tag_tracked(
 
 /// The IDs a whole read names: every snapshot not tagged `bko-damaged`
 /// (open question 19: a damaged one's missing blobs would fail every such
-/// read while it is kept).  Empty when there is none: then `check` reads
+/// read while it is kept), each backup once (`decide::leftovers`).
+/// Empty when there is none: then `check` reads
 /// every snapshot, which only `check --repair` does.
 pub fn whole_read_ids(snaps: &[Snapshot]) -> Vec<String> {
-    snaps
-        .iter()
+    decide::each_once(snaps)
+        .into_iter()
         .filter(|s| !s.has_tag(DAMAGED_TAG))
         .map(|s| s.id.clone())
         .collect()
@@ -661,6 +662,7 @@ mod tests {
         let s = |id: &str, tags: &[&str]| Snapshot {
             id: id.into(),
             original: None,
+            tree: String::new(),
             time: String::new(),
             utc: (0, 0),
             hostname: "h".into(),
@@ -675,5 +677,19 @@ mod tests {
             s("c", &["bko-unchecked"]),
         ];
         assert_eq!(whole_read_ids(&snaps), ["a", "c"]);
+        // The copies a cut tag change left: a backup once, and nothing of
+        // a damaged one, whose older copy lacks the same blobs.
+        let copy = |id: &str, first: &str, tags: &[&str]| Snapshot {
+            original: Some(first.into()),
+            tree: first.into(),
+            ..s(id, tags)
+        };
+        let snaps = [
+            copy("a", "1", &["bko-unchecked"]),
+            copy("b", "1", &[]),
+            copy("c", "2", &[]),
+            copy("d", "2", &[DAMAGED_TAG, "bko-unchecked"]),
+        ];
+        assert_eq!(whole_read_ids(&snaps), ["b"]);
     }
 }

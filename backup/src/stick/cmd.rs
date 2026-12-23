@@ -1238,6 +1238,7 @@ mod tests {
         Snapshot {
             id: format!("{n:064x}"),
             original: None,
+            tree: String::new(),
             time: bko_holt::report::rfc3339(u64::try_from(t).unwrap()),
             utc: (t, 0),
             hostname: "h".into(),

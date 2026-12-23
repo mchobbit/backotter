@@ -8,7 +8,10 @@
 //! A drive that drops out, found by each of the run's syncs in turn: exit
 //! 1, never called checked before its tag change is on the drive, and the
 //! run after it passes with what the drive kept; the same at the end of a
-//! `check --repair`, the damage mark left.
+//! `check --repair`, the damage mark left.  A power cut inside a tag
+//! change, which leaves the snapshot's old copy beside the new one: one
+//! backup to `check`, `check --repair` and the next run, which forgets the
+//! copy left over.
 
 use bko_backup::exit::{Exit, Stop};
 use bko_backup::installid::InstallId;
@@ -96,6 +99,10 @@ struct Test {
     /// The repository's snapshot files at the last sync that passed: what
     /// a drive that dropped out after it is sure to have.
     kept: RefCell<BTreeMap<String, Vec<u8>>>,
+    /// Every snapshot file a sync ever saw.
+    seen: RefCell<BTreeMap<String, Vec<u8>>>,
+    /// What the last check said.
+    check_log: String,
 }
 
 impl Test {
@@ -162,6 +169,8 @@ impl Test {
             lost_at: None,
             syncs: Cell::new(0),
             kept: RefCell::default(),
+            seen: RefCell::default(),
+            check_log: String::new(),
             paths,
             _tmp: tmp,
         };
@@ -223,6 +232,13 @@ impl Test {
         }
     }
 
+    /// The snapshot ID back, as a power cut leaves it: the copy with its
+    /// new tags saved, the old one not yet deleted.
+    fn put_back(&self, id: &str) {
+        let seen = self.seen.borrow();
+        std::fs::write(self.repo.join("snapshots").join(id), &seen[id]).unwrap();
+    }
+
     /// A run: how it ended, its report, its result.json and its run.log.
     fn run(&mut self, dry_run: bool) -> (Result<usize, Stop>, Report, Value, String) {
         self.syncs.set(0);
@@ -252,7 +268,12 @@ impl Test {
 
     fn check(&mut self, full: bool, repair: bool) -> Result<(), Stop> {
         self.syncs.set(0);
-        let done = check::check(self, full, repair, &mut Report::default());
+        let dir = self.paths.work.clone();
+        let log = dir.join("check.log");
+        let mut rep = Report::default();
+        rep.log_to(std::fs::File::create(&log).unwrap(), dir);
+        let done = check::check(self, full, repair, &mut rep);
+        self.check_log = std::fs::read_to_string(log).unwrap();
         eprintln!("== check full={full} repair={repair}: {done:?}");
         done
     }
@@ -370,6 +391,7 @@ impl Host for Test {
         // Once the drive is gone, a sync that passes keeps nothing.
         if self.lost_at.is_none_or(|at| n < at) {
             *self.kept.borrow_mut() = self.files();
+            self.seen.borrow_mut().extend(self.files());
         }
         None
     }
@@ -460,4 +482,61 @@ fn a_repair_that_cant_be_synced_keeps_the_mark() {
     assert_eq!(t.check(false, true), Ok(()));
     assert!(!mark.exists());
     t.passes();
+}
+
+/// The power cut while `bko-unchecked` came off a snapshot: its old copy
+/// is there beside the checked one.  A damaged pack found then is repaired
+/// at the first try, both copies tagged; and the next run forgets the copy
+/// left over, never the one that stands, and counts one backup.
+#[test]
+fn a_cut_tag_change_leaves_one_backup() {
+    let Some(mut t) = Test::new("debian13-4kn") else {
+        return;
+    };
+    let ids = |t: &Test| -> Vec<String> {
+        let mut v: Vec<String> = t.files().into_keys().collect();
+        v.sort();
+        v
+    };
+    let (rep, _) = t.passes();
+    let (old, now) = (rep.first_id.unwrap(), rep.id.unwrap());
+    t.put_back(&old);
+    assert_eq!(ids(&t).len(), 2);
+    assert_eq!(t.check(true, false), Ok(()));
+    let said = "reading all the data of 1 snapshot(s)";
+    assert!(t.check_log.contains(said), "{}", t.check_log);
+    damage(&t.repo);
+    assert_eq!(t.check(true, false).unwrap_err().exit, Exit::Damaged);
+    assert_eq!(t.check(false, true), Ok(()));
+    let said = " 1 snapshot(s) tagged bko-damaged";
+    assert!(t.check_log.contains(said), "{}", t.check_log);
+    let snaps = t.rustic().snapshots().unwrap();
+    assert_eq!(snaps.len(), 2, "{snaps:?}");
+    for s in &snaps {
+        assert_eq!(s.original.as_ref(), Some(&old));
+        assert!(
+            s.has_tag("bko-damaged") && s.has_tag("bko-unchecked"),
+            "{s:?}"
+        );
+        assert_ne!(s.id, now);
+    }
+    // The next run: of the two damaged copies one is left for the next due
+    // prune's check, as any damaged snapshot is.
+    let (rep, log) = t.passes();
+    let snaps = t.rustic().snapshots().unwrap();
+    assert_eq!(snaps.len(), 2, "{log}");
+    assert_eq!(snaps.iter().filter(|s| s.has_tag("bko-damaged")).count(), 1);
+    // The cut again, the repository whole: the checked copy stays.
+    let (old, now) = (rep.first_id.unwrap(), rep.id.unwrap());
+    t.put_back(&old);
+    let (rep, log) = t.passes();
+    let after = ids(&t);
+    assert!(after.contains(&now) && !after.contains(&old), "{log}");
+    assert!(after.contains(rep.id.as_ref().unwrap()));
+    let forgot: Vec<&String> = rep.said.iter().filter(|l| l.contains("forgot ")).collect();
+    assert_eq!(forgot.len(), 1, "{:?}", rep.said);
+    assert!(
+        forgot[0].contains("forgot 1 snapshot(s) left over"),
+        "{forgot:?}"
+    );
 }

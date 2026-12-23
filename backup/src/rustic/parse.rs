@@ -16,6 +16,8 @@ pub struct Snapshot {
     /// rewrites.  None for one never saved anew (rustic-bko's own
     /// `original`, its ID, is left out).
     pub original: Option<String>,
+    /// Its root tree's ID; empty when the list doesn't give one.
+    pub tree: String,
     /// As rustic-bko wrote it (RFC 3339, its offset the system's).
     pub time: String,
     /// The same time in UTC: seconds since 1970 and nanoseconds.
@@ -102,6 +104,7 @@ pub fn snapshot(v: &Value) -> Result<Snapshot, String> {
         .map_or(Some(0), Value::as_u64);
     Ok(Snapshot {
         original,
+        tree: v.get_str("tree").unwrap_or_default().to_string(),
         utc,
         hostname: v.get_str("hostname").unwrap_or_default().to_string(),
         label: v.get_str("label").unwrap_or_default().to_string(),
@@ -152,6 +155,19 @@ pub fn renamed<'a>(snaps: &'a [Snapshot], first: &str) -> Option<&'a Snapshot> {
         .iter()
         .filter(|s| s.original.as_deref() == Some(first))
         .max_by(|a, b| a.utc.cmp(&b.utc))
+}
+
+/// The snapshot ID as a tag change left it, by the snapshots BEFORE and
+/// AFTER the change: the one saved by it (not there before, its first ID
+/// that of ID), else ID itself (it was tagged so already, and nothing was
+/// saved).  Never an older copy of it (`renamed` takes the first one),
+/// which a tag change that was cut short leaves in the repository.
+pub fn retagged<'a>(before: &[Snapshot], after: &'a [Snapshot], id: &str) -> Option<&'a Snapshot> {
+    let first = before.iter().find(|s| s.id == id)?.first_id();
+    after
+        .iter()
+        .find(|s| s.first_id() == first && !before.iter().any(|b| b.id == s.id))
+        .or_else(|| after.iter().find(|s| s.id == id))
 }
 
 /// The repository's config as `cat config` writes it.
@@ -905,6 +921,7 @@ mod tests {
         let mk = |id: &str, orig: Option<&str>, t: i64| Snapshot {
             id: id.into(),
             original: orig.map(Into::into),
+            tree: String::new(),
             time: String::new(),
             utc: (t, 0),
             hostname: String::new(),
@@ -921,6 +938,35 @@ mod tests {
         assert_eq!(renamed(&snaps, A).unwrap().id, A);
         assert_eq!(renamed(&snaps, C).unwrap().id, "d".repeat(64));
         assert!(renamed(&snaps, &"e".repeat(64)).is_none());
+    }
+
+    /// A tag change on ID is followed to what it saved, also with an older
+    /// copy of the snapshot there: the first one itself, or one saved
+    /// from it.
+    #[test]
+    fn retagged_past_an_older_copy() {
+        let d = "d".repeat(64);
+        let mk = |id: &str, orig: Option<&str>, tag: &str| {
+            let orig = orig.map_or_else(String::new, |o| format!(r#","original":"{o}""#));
+            let tag = format!(r#","tags":["{tag}"]{orig}"#);
+            let s = snap_json(id, "2026-12-16T03:01:04Z", "", &tag);
+            snapshot(&json::parse(&s).unwrap()).unwrap()
+        };
+        let old = mk(A, None, "bko-unchecked");
+        let id = |s: Option<&Snapshot>| s.map(|s| s.id.clone());
+        // B, first saved as A, now D; A beside it, or not.
+        let before = [old.clone(), mk(B, Some(A), "x")];
+        let after = [old.clone(), mk(&d, Some(A), "y")];
+        assert_eq!(id(retagged(&before, &after, B)), Some(d.clone()));
+        assert_eq!(id(retagged(&before[1..], &after[1..], B)), Some(d.clone()));
+        // The older copy itself changed, the newer one beside it.
+        let after = [before[1].clone(), mk(&d, Some(A), "y")];
+        assert_eq!(id(retagged(&before, &after, A)), Some(d));
+        // Tagged so already: nothing saved, B as it was.
+        assert_eq!(id(retagged(&before, &before, B)), Some(B.into()));
+        // Gone, and nothing new; or not there at all.
+        assert_eq!(id(retagged(&before, &before[..1], B)), None);
+        assert_eq!(id(retagged(&before, &before, C)), None);
     }
 
     #[test]

@@ -306,6 +306,23 @@ Since 2026-11-18 it holds slackware15 and slackware15-uefi: another session's gu
 progress, whose HoltTest2 FAILs made stop-os linux skip the other Linux cells (HoltTest2All
 t2h-20261118T1218-0d2f lost 12); remove them when their corpus dumps and fixes land.
 
+## A check that went: needs-gone.json
+
+A run can pass with less checked than before: a check that no longer finds what it looks at
+says nothing.  So a stic, holt or img run that passes without a check its cell's newest valid
+PASS made, at the same harness and judge, is no PASS (`run.prev_needs_of`; `prev_needs` in
+cells.json).  SticTest2 FAILs the need; HoltTest2 and ImgTest2 (since 2026-12-23) write a
+HARNESS row with the names in `extra.needs_gone`, and the report says them.  It stays so until
+the check is back, its harness or judge changed (an edited check may drop one), or
+`needs-gone.json` accepts it: `{"v": 1, "cells": {CELL: {NEED: WHY}}}`, CELL a cell or a
+pattern (`holt:*`).  Delete an entry once its cells passed without the check.  Never missed: a
+LIMIT (some appear only when the guest shows the condition), HoltTest's lines on a by-hand
+run's preparation (`HT_PREP`) and ImgTest2's `panel`.  The file is in no key.
+
+HoltTest's own `note: harness:` lines, a check it couldn't make though nothing failed (an old
+boot environment that doesn't come up on the source, say), go into the row
+(`extra.harness_notes`) and the report too; the run may still pass.
+
 ## Estimates: estimates.tsv
 
 A cell's estimate is the median of its last 3 PASS-like run rows (gm, wall, wear),

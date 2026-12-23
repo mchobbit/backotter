@@ -400,6 +400,7 @@ class Outcome:
         self.verdict, self.needs, self.fails, self.why = verdict, needs or {}, fails or [], why
         self.manifest, self.wall_s, self.waits_s, self.still_running = None, 0, 0, False
         self.console = None   # console_counts of the job's boots
+        self.gone = []        # the checks its last PASS made and this boot test says nothing about
 
 
 # --- the runner -----------------------------------------------------------------------------------
@@ -681,6 +682,12 @@ class Runner:
             needs["release-same"] = "SKIP"
         o.needs, o.fails = needs, fails
         o.verdict = "FAIL" if any(v == "FAIL" for v in needs.values()) else "PASS"
+        from . import run as runmod
+        prev = runmod.prev_needs_of(pc, host, getattr(self.ctx, "ledger", None), getattr(self.rs, "needs_gone", None))
+        o.gone = sorted(set(prev or ()) - set(needs)) if o.verdict == "PASS" else []
+        if o.gone:
+            o.verdict = "HARNESS"
+            o.why = cut("no verdict for checks its last PASS made: " + ", ".join(o.gone))
         return o, out, times
 
     def image_bins(self, host, plat):
@@ -731,6 +738,8 @@ class Runner:
         ex = dict(extra)
         if o.console is not None:
             ex["console"] = o.console
+        if o.gone:
+            ex["needs_gone"] = o.gone[:20]
         if rerun_of:
             ex["rerun_of"] = rerun_of
         tag = f"img:{self.run_id}:{plat}"

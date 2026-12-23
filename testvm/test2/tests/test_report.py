@@ -675,8 +675,8 @@ class Runs(unittest.TestCase):
         self.assertEqual(rs.cells_doc(plan, "cinqcent")["cells"]["x"]["prev_needs"], ["b"])
         rs.ctx.ledger[0]["groups"] = dict(g, harness="edited")      # an edited check may change its needs
         self.assertIsNone(rs.cells_doc(plan, "cinqcent")["cells"]["x"]["prev_needs"])
-        hp = argparse.Namespace(cells=[argparse.Namespace(**dict(vars(pc), cell="holt:x", family="holt"))])
-        self.assertNotIn("prev_needs", rs.cells_doc(hp, "cinqcent")["cells"]["x"])
+        gp = argparse.Namespace(cells=[argparse.Namespace(**dict(vars(pc), cell="gate:x", family="gate"))])
+        self.assertNotIn("prev_needs", rs.cells_doc(gp, "cinqcent")["cells"]["x"])     # (holt's: test_needs_gone.py)
 
     def test_leftovers(self):
         rid = "t2s-20261101T0000-dead"

@@ -24,6 +24,7 @@ module's RunState as ctx.run):
 
 import errno
 import fcntl
+import fnmatch
 import importlib
 import json
 import os
@@ -1648,11 +1649,20 @@ def driver_id(cell):
 
 # --- the run's state, for the runners -------------------------------------------------------------
 
-def prev_needs_of(pc, host, rows):
+# The checks a PASS may lack though the cell's last one made them, {CELL or a pattern: {NEED: why}}
+# under "cells": a check that went for a good reason is accepted here (README, "A check that went").
+NEEDS_GONE = "testvm/test2/needs-gone.json"
+# What no PASS is asked for again: HoltTest's lines on a by-hand run's preparation (HT_PREP), and
+# the need of the second row ImgTest2 writes once an image's panel ran.
+UNMISSED = re.compile(r"other:source-(prepared-by|rebooted-after)-|panel\Z")
+
+
+def prev_needs_of(pc, host, rows, gone=None):
     """The needs a cell's newest valid PASS run row passed, while the row's own check and judge
     are the cell's now; else None (a resumed plan.json has no pc.res, so it says None too).
     Not its LIMITs: some checks print one only when the guest shows the condition, and a
-    limit that stopped applying has lost nothing."""
+    limit that stopped applying has lost nothing.  Nor UNMISSED's, nor the ones GONE
+    (needs-gone.json's cells) accepts for the cell."""
     now = getattr(getattr(pc, "res", None) or {}, "get", lambda _h: None)(host)
     now = getattr(now, "groups", None) or {}
     found = [r for r in rows or () if r.get("cell") == pc.cell and r.get("kind") == "run"
@@ -1661,7 +1671,8 @@ def prev_needs_of(pc, host, rows):
     g = (best or {}).get("groups") or {}
     if not (best and now and all(g.get(x) == now.get(x) for x in ("harness", "judge"))):
         return None
-    return sorted(n for n, v in best["needs"].items() if v != "LIMIT")
+    ok = {n for pat, needs in (gone or {}).items() if fnmatch.fnmatchcase(pc.cell, pat) for n in needs}
+    return sorted(n for n, v in best["needs"].items() if v != "LIMIT" and n not in ok and not UNMISSED.match(n))
 
 
 class RunState:
@@ -1670,7 +1681,7 @@ class RunState:
         run, word, family, mac_dir (MAC_ROOT/runs/RUN), host_root, hosts
         copy           {host: {id, path, commit, dirty}} once lifecycle step 5 made it
         stops          the StopEngine
-        flakes         flakes.json's entries; limits: limits.json
+        flakes         flakes.json's entries; limits: limits.json; needs_gone: needs-gone.json's cells
         write_cells(plan, attempt=1, name="cells.json", reruns=None)   R1's step 6, on every host
         replan(facts, ledger_rows)   R1's step 5a: (plan, added, dropped) after a build
         cell_locks     a holt run's own CellLocks (the re-plan holds what it adds), else None
@@ -1703,6 +1714,7 @@ class RunState:
         if isinstance(self.flakes, dict):
             self.flakes = self.flakes.get("flakes") or []
         self.limits = read_json(os.path.join(ctx.checkout, "testvm", "test2", d, "limits.json"), {}) or {}
+        self.needs_gone = (read_json(os.path.join(ctx.checkout, NEEDS_GONE), {}) or {}).get("cells") or {}
         self._log = log
         os.makedirs(self.mac_dir, exist_ok=True)
         notify.begun(run, word.word)
@@ -1758,8 +1770,8 @@ class RunState:
                    "attempt": int((rr or {}).get("attempt") or attempt),
                    "rerun_of": (rr or {}).get("rerun_of"), "flake": (rr or {}).get("flake"),
                    "limits_classed": limits_classed(pc.cell, self.limits, rows) if pc.family == "stic" else []}
-            if pc.family == "stic":
-                ent["prev_needs"] = prev_needs_of(pc, host, rows)
+            if pc.family in ("stic", "holt"):
+                ent["prev_needs"] = prev_needs_of(pc, host, rows, self.needs_gone)
             if rr and rr.get("rule"):
                 ent["rule"] = rr["rule"]
             if rr and rr.get("rerun_why"):   # (HoltTest2's rescuer-made: not after a FAIL)

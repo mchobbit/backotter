@@ -284,14 +284,13 @@ def gib_pair(peak, d):
     return f"{peak * 1024:.0f} MiB", f"{d * 1024:.0f} MiB"
 
 
-def reserve_notes(rr, ledger=()):
-    """A note for each run row of RR's cells (ids looked up in LEDGER) whose RAM peak is over
-    the reservation its job ran under."""
+def run_rows(rr, ledger=()):
+    """(row, its cell's entry) of each run row this run wrote for RR's cells, ids looked up in LEDGER."""
     by_id = {r.get("id"): r for r in ledger or () if isinstance(r, dict)}
     # Only rows this run (or its retries) wrote: an adopted cell lists another run's row, and
     # that run's report has already noted it.
     mine = {rr.get("run")} | {f"{rr.get('run')}-r{a}" for a in range(2, 10)}
-    out, seen = [], set()
+    seen = set()
     for c in rr.get("cells") or ():
         if c.get("outcome") == "adopted":
             continue
@@ -303,16 +302,37 @@ def reserve_notes(rr, ledger=()):
             if rr.get("run") and row.get("run") and row.get("run") not in mine:
                 continue
             seen.add(rid)
-            o = over_reserve(row)
-            if o is None:
-                continue
-            cell = row.get("cell") or c.get("cell") or "?"
-            fam, _, name = cell.partition(":")
-            peak, d = gib_pair(*o)
-            fix = RESERVE_FIX.get(fam)
-            out.append(f"over its RAM reservation: {cell} on {row.get('host') or c.get('host') or '?'} peaked {peak}, "
-                       f"reserved {d} (cmp-run.sh --reserve)"
-                       + (": " + fix.format(name=name.split("@")[0].split("+")[0]) if fix else ""))
+            yield row, c
+
+
+def reserve_notes(rr, ledger=()):
+    """A note for each run row of RR's cells whose RAM peak is over the reservation its job ran under."""
+    out = []
+    for row, c in run_rows(rr, ledger):
+        o = over_reserve(row)
+        if o is None:
+            continue
+        cell = row.get("cell") or c.get("cell") or "?"
+        fam, _, name = cell.partition(":")
+        peak, d = gib_pair(*o)
+        fix = RESERVE_FIX.get(fam)
+        out.append(f"over its RAM reservation: {cell} on {row.get('host') or c.get('host') or '?'} peaked {peak}, "
+                   f"reserved {d} (cmp-run.sh --reserve)"
+                   + (": " + fix.format(name=name.split("@")[0].split("+")[0]) if fix else ""))
+    return out
+
+
+def check_notes(rr, ledger=()):
+    """A note for each run row of RR's cells with checks that weren't made: those its last PASS made
+    (extra.needs_gone, a HARNESS row: rows_holt.py, img.py), and what HoltTest itself said it
+    couldn't check (extra.harness_notes, its "note: harness:" lines; such a run may have passed)."""
+    out = []
+    for row, c in run_rows(rr, ledger):
+        ex, at = row.get("extra") or {}, f"{row.get('cell') or c.get('cell')} on {row.get('host') or c.get('host') or '?'}"
+        if ex.get("needs_gone"):
+            out.append(f"{at}: no verdict for {', '.join(ex['needs_gone'])}, which its last PASS had: no PASS until it is back, "
+                       "its check or judge changed, or needs-gone.json accepts it")
+        out += [f"{at}: a check not made: {n}" for n in ex.get("harness_notes") or ()]
     return out
 
 
@@ -456,7 +476,7 @@ def render_report(rr, plan, ledger=(), policy=None, now=None):
             out.append("note: " + n)
     for n in rr.get("notes") or ():
         out.append("note: " + str(n))
-    out += ["note: " + n for n in reserve_notes(rr, ledger)]
+    out += ["note: " + n for n in check_notes(rr, ledger) + reserve_notes(rr, ledger)]
     fam = rr.get("family") or (plan.family if plan else None)
     sweep = bool(plan and getattr(plan.word, "sweep", False))   # SweepTest2's budget only
     update = bool(plan and getattr(plan.word, "update", False))     # an update round's

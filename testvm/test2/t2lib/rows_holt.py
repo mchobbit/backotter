@@ -31,7 +31,8 @@ Verdicts and classes (for the stop rules):
                        or that its host went away under attempt 1 (rerun_why host-lost: run.HostWatch)
     FAIL, fail         a check failed
     HARNESS, harness   refused (exit 2), stopped over its reservation before its RESULT line, no RESULT line,
-                       RESULT: PASS without every phase asked for begun and ended (phase_gaps)
+                       RESULT: PASS without every phase asked for begun and ended (phase_gaps), or
+                       without a check the cell's last PASS made (T2_CELLS's prev_needs: run.prev_needs_of)
     LOST, lost         swept (the run died), ended by a signal, its records not copied to K
 """
 
@@ -920,6 +921,12 @@ def build(argv, hostctx=None):
     # missing, so holt.run reruns the cell at their sums.
     made = [m.group(1) for m in (re.match(r"made the one-time rescuer (/\S+)", n) for n in rep["notes"]) if m]
     needs = {} if (a.refused or a.lost) else rep["needs"]
+    # A check the cell's last PASS made and this run says nothing about: what it guards went unchecked.
+    gone = sorted(set((ce or {}).get("prev_needs") or ()) - set(needs)) if verdict == "PASS" else []
+    if gone:
+        verdict, klass = "HARNESS", "harness"
+        why = "; ".join(x for x in ("no verdict for checks its last PASS made: " + ", ".join(gone[:5])
+                                    + (f", and {len(gone) - 5} more" if len(gone) > 5 else ""), why) if x)
     if verdict in ("HARNESS", "LOST") and not a.refused and not a.lost:
         needs = dict(needs, harness="FAIL")
 
@@ -1062,6 +1069,12 @@ def build(argv, hostctx=None):
         row["extra"]["rerun_why"] = ce["rerun_why"]
     if made:
         row["extra"]["rescuer_made"] = made
+    if gone:
+        row["extra"]["needs_gone"] = gone[:MAX_FAILS]
+    # (ht1's "note: harness:" lines: a check it couldn't make, though nothing failed)
+    said = [_cut(n[len("harness: "):]) for n in rep["notes"] if n.startswith("harness: ")]
+    if said:
+        row["extra"]["harness_notes"] = said[:MAX_FAILS]
     # The --reserve D its run ran under (the manifest's "reserved", ht1-queue.sh's; report.py
     # notes a RAM peak over it).  M isn't in the manifest.
     if re.fullmatch(r"[0-9]+(?:[.][0-9]+)?", str(man["reserved"] or "")):

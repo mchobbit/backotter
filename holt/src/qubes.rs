@@ -15,8 +15,9 @@
 //!   the dump and let go after (`activate_inactive`; by the next dump where
 //!   this one is killed: `leftovers`), each then a raw volume; those nothing
 //!   read, which dump warns of and load refuses (`inactive_lvs`);
-//! - **active LVs** with a filesystem that nothing mounts, which dump warns
-//!   of (`warn_unmounted_lvs`);
+//! - **active LVs** with a filesystem that nothing mounts, or with what
+//!   nothing has open (`unopened`), which dump warns of
+//!   (`warn_unmounted_lvs`);
 //! - **boot.xen**: the Xen hypervisor GRUB boots dom0 through.
 
 use crate::json::{Obj, Value};
@@ -480,10 +481,6 @@ fn inner_vgs(dm: &[Value], vgs: &[Value]) -> Vec<(String, String)> {
 /// activated it.
 const WAS_INACTIVE: &str = "it wasn't active";
 
-/// Why the dump leaves an LV alone (`Activated::left`) that is active when
-/// its turn comes.
-const TAKEN: &str = "something else had activated them when the dump came to them (a guest's start, as like as not)";
-
 /// Takes the raw mark off the devices NAMES, where only the dump's
 /// activation gave it, and their entries off SOURCES: ABRoot's own (its
 /// `init` and other root), which are backed up as files whether mounted or
@@ -638,9 +635,6 @@ fn named(full: &str, bytes: u64, kind: &str, skip: bool) -> String {
 /// those another dump activated (`Activated::others`).  Not
 /// those with activation skip that would be raw volumes anyway (a snapshot
 /// of another LV, a qube's revision): their `backup_sources` notes say it.
-/// Then those left to a guest (`TAKEN`) whose content makes them no raw
-/// volume either: one with a closed LUKS container, say.  (One with a
-/// filesystem is among `warn_unmounted_lvs`'s.)
 pub(crate) fn warn_activated(sys: &Sys, dm: &[Value], activated: &Activated<'_>) {
     let (others, own): (Vec<_>, Vec<_>) = dm
         .iter()
@@ -672,28 +666,6 @@ pub(crate) fn warn_activated(sys: &Sys, dm: &[Value], activated: &Activated<'_>)
             let names: Vec<String> = l.into_iter().map(|(_, n)| n).collect();
             sys.warn(format!("LVM: {what}: {}: each is a raw volume, whose image the backup must hold at its path in storage.backup_sources, so it must be active when the backup is made too (lvchange -ay); a restore from a backup without it fails", names.join(", ")));
         }
-    }
-    let taken: Vec<String> = dm
-        .iter()
-        .filter_map(|d| {
-            let of = |k: &str| d.str_at(&["dm", k]);
-            let full = format!("{}/{}", of("vg")?, of("lv")?);
-            let ty = d.str_at(&["content", "type"])?;
-            let none = |k: &str| d.arr_at(&[k]).is_empty();
-            (activated.left.get(&full).is_some_and(|w| w == TAKEN)
-                && d.get("raw_volume").is_none_or(Value::is_null)
-                && none("mounted_at")
-                && none("holders")
-                && ty != "swap"
-                && !crate::load::unbacked::FILLED.contains(&ty))
-            .then(|| {
-                let size = crate::report::human(d.get_u64("size_bytes").unwrap_or(0));
-                format!("{full} ({size}, {ty})")
-            })
-        })
-        .collect();
-    if !taken.is_empty() {
-        sys.warn(format!("LVM: the dump left these alone, as {TAKEN}: {}: no image and no backup of files has what is on them, so no restore brings it back; stop the guest that uses them, if one does, and let them go (lvchange -an), then dump and back up again", taken.join(", ")));
     }
 }
 
@@ -744,15 +716,71 @@ pub(crate) fn warn_inactive(sys: &Sys, inactive: &[InactiveLv], activated: &Acti
     }
 }
 
+/// The devices of DM with what the dump couldn't look into, as nothing here
+/// has it open: a closed LUKS container, a member of no md array of MD (one
+/// that can't start has no size, so the dump doesn't have it), a PV of no
+/// volume group of LVM, or a device of a ZFS pool that isn't imported (ZFS:
+/// `zfs_section`'s).  Not a pool's with the name of an imported one, which
+/// `stale_pool_warnings` names, nor a hot spare or cache device, whose
+/// label has no pool's GUID.  For `warn_unmounted_lvs`: load makes nothing
+/// on such an LV (`closed_lv_note`) and refuses the dump for such a pool.
+pub(crate) fn unopened<'a>(
+    dm: &'a [Value],
+    md: &[Value],
+    lvm: &Value,
+    zfs: &Value,
+) -> Vec<&'a Value> {
+    let holds = |h: &Value| {
+        let h = h.as_str().unwrap_or_default();
+        !h.starts_with("md") || md.iter().any(|m| m.get_str("name") == Some(h))
+    };
+    let in_group = |d: &Value| {
+        let groups = lvm.arr_at(&["volume_groups"]).iter();
+        groups
+            .flat_map(|g| g.arr_at(&["physical_volumes"]))
+            .any(|p| p.get_str("device") == d.get_str("name"))
+    };
+    let pools = zfs.arr_at(&["tools", "imported_pools"]);
+    let imported = |guid: &str, name: Option<&str>| {
+        // (Where zpool or zfs fails, that is said, and load refuses the dump.)
+        zfs.at(&["tools", "error"]).is_some()
+            || pools.iter().any(|p| {
+                let g = p.at(&["properties", "guid"]);
+                let g = g.and_then(|g| {
+                    g.as_str()
+                        .map(str::to_string)
+                        .or_else(|| g.as_u64().map(|n| n.to_string()))
+                });
+                g.as_deref() == Some(guid) || p.get_str("name") == name
+            })
+    };
+    dm.iter()
+        .filter(|d| {
+            let of = |k: &str| d.str_at(&["content", k]);
+            d.arr_at(&["mounted_at"]).is_empty()
+                && !d.arr_at(&["holders"]).iter().any(holds)
+                && match of("type") {
+                    Some("crypto_LUKS" | "linux_raid_member") => true,
+                    Some("LVM2_member") => !in_group(d),
+                    Some("zfs_member") => of("uuid").is_some_and(|g| !imported(g, of("label"))),
+                    _ => false,
+                }
+        })
+        .collect()
+}
+
 /// One warning naming the LVs among UNMOUNTED, devices with a filesystem
 /// that nothing had mounted and no backup source has (`crate::report`'s
-/// `warn_unmounted`), that were active before the dump: a running
-/// container's, or one that was activated and not let go again.  Not a raw
+/// `warn_unmounted`) or with what nothing had open (`unopened`), that were
+/// active before the dump: a running container's or virtual machine's, or
+/// one that was activated and not let go again.  Not a raw
 /// volume, whose image the backup has; a layer of an LV (a pool's device
 /// shows a thin LV's superblock); a classic snapshot, which sits on its
 /// -cow, as it is its origin at another time; a Qubes volatile volume; one of
 /// a volume group inside raw volumes, which comes back with them; or, with
-/// --only-disk (ONLY), one of a volume group on none of those disks.
+/// --only-disk (ONLY), one of a volume group on none of those disks.  A
+/// second warning names those among them that hold a device of a ZFS pool
+/// that isn't imported (`unopened`), as load refuses the dump for it.
 pub(crate) fn warn_unmounted_lvs(
     sys: &Sys,
     lvm: &Value,
@@ -773,6 +801,7 @@ pub(crate) fn warn_unmounted_lvs(
                 && x.get("raw_volume").is_some_and(|r| !r.is_null())
         })
     };
+    let mut pools = Vec::new();
     let names: Vec<String> = unmounted
         .iter()
         .filter_map(|d| {
@@ -789,16 +818,25 @@ pub(crate) fn warn_unmounted_lvs(
                 && !d.arr_at(&["slaves"]).iter().any(cow)
                 && !is_volatile(qubes, dom0, vg, lv))
             .then(|| {
-                format!(
-                    "{vg}/{lv} ({}, {})",
-                    crate::report::human(d.get_u64("size_bytes").unwrap_or(0)),
-                    d.str_at(&["content", "type"]).unwrap_or_default()
-                )
+                let ty = d.str_at(&["content", "type"]).unwrap_or_default();
+                let named = format!(
+                    "{vg}/{lv} ({}, {ty})",
+                    crate::report::human(d.get_u64("size_bytes").unwrap_or(0))
+                );
+                if ty == "zfs_member" {
+                    let pool = d.str_at(&["content", "label"]).unwrap_or_default();
+                    pools.push(format!("{vg}/{lv} (pool {pool})"));
+                }
+                named
             })
         })
         .collect();
     if !names.is_empty() {
-        sys.warn(format!("LVM: active, but mounted nowhere here: {}: no backup of files has what is on them, and a restore makes them anew, empty; mount what is this system's own, then dump and back up again; a guest's is backed up as an image if the guest is stopped and the volume isn't active (lvchange -an) when the dump is made, unless that dump says it left the volume alone (RAID, shared storage and others): back up such a one another way", names.join(", ")));
+        sys.warn(format!("LVM: active, but mounted nowhere here: {}: no backup of files has what is on them, and a restore makes them anew without it; mount what is this system's own, then dump and back up again; a guest's is backed up as an image if the guest is stopped and the volume isn't active (lvchange -an) when the dump is made, unless that dump says it left the volume alone (RAID, shared storage and others): back up such a one another way", names.join(", ")));
+    }
+    // (load/commands.rs: "has labels on disk but wasn't imported".)
+    if !pools.is_empty() {
+        sys.warn(format!("ZFS: {}: a device of a pool that isn't imported here, so its datasets aren't recorded, and bko-holt load refuses this dump; stop the guest that uses it, if one does, and let it go (lvchange -an), so that the next dump has it as an image, or import the pool if it is this system's own, then dump and back up again", pools.join(", ")));
     }
 }
 
@@ -1535,7 +1573,8 @@ pub(crate) fn activate_inactive<'a>(
             if theirs {
                 act.others.push(full);
             } else {
-                act.left.insert(full, TAKEN.into());
+                let why = "something else had activated them when the dump came to them (a guest's start, as like as not)";
+                act.left.insert(full, why.into());
             }
             continue;
         }
@@ -2792,51 +2831,6 @@ mod tests {
         assert!(s.warnings().is_empty(), "{:?}", s.warnings());
     }
 
-    /// An LV that was left to a guest is named where no backup has what is on
-    /// it: not a raw volume by its content, one with a filesystem
-    /// (`warn_unmounted_lvs`), swap, or one in use here by then.  Nor is one
-    /// left for another reason, or one that was active all along.
-    #[test]
-    fn what_a_guest_took_and_no_backup_has_is_named() {
-        let taken = ["luks", "md", "ct", "swap", "raw", "open", "iso"].map(|n| format!("vg/{n}"));
-        let lvs = taken.each_ref().map(|n| (&n[..], "-wi-------", false));
-        let (t, lvm) = state_sys("qubes-taken-8", &lvs, &[]);
-        let mut after = "signals held";
-        for n in &taken {
-            let then = (after.to_string(), n.clone(), true, false);
-            lvm.meanwhile.borrow_mut().push(then);
-            after = LOOK;
-        }
-        let s = next_sys(&t, &lvm, None);
-        let mut act = activate_inactive(&s, &[], None, false);
-        assert_eq!((act.names().len(), act.left.len()), (0, 7));
-        act.left.insert("vg/raid".into(), "R".into());
-        let dms = [
-            ("luks", "crypto_LUKS", ""),
-            ("md", "linux_raid_member", r#", "raw_volume": null"#),
-            ("ct", "ext4", ""),
-            ("swap", "swap", ""),
-            ("raw", "zfs_member", r#", "raw_volume": {"image": "x"}"#),
-            ("open", "crypto_LUKS", r#", "holders": ["dm-9"]"#),
-            ("iso", "iso9660", r#", "mounted_at": ["/mnt"]"#),
-            ("raid", "crypto_LUKS", ""),
-            ("up", "crypto_LUKS", ""),
-        ]
-        .map(|(lv, ty, more)| {
-            crate::json::parse(&format!(
-                r#"{{"size_bytes": 1073741824, "dm": {{"vg": "vg", "lv": "{lv}"}}, "content": {{"type": "{ty}"}}{more}}}"#
-            ))
-            .unwrap()
-        });
-        warn_activated(&s, &dms, &act);
-        assert_eq!(
-            s.warnings(),
-            [
-                "LVM: the dump left these alone, as something else had activated them when the dump came to them (a guest's start, as like as not): vg/luks (1 GiB, crypto_LUKS), vg/md (1 GiB, linux_raid_member): no image and no backup of files has what is on them, so no restore brings it back; stop the guest that uses them, if one does, and let them go (lvchange -an), then dump and back up again"
-            ]
-        );
-    }
-
     /// An activation that fails though it was done (it was ended halfway, or
     /// the device can't be set read-only) is undone at once.  Where that
     /// fails too, the LV is one of those activated, raw as they are and let
@@ -3363,7 +3357,7 @@ mod tests {
         };
         let says = |names: &str| {
             [format!(
-                "LVM: active, but mounted nowhere here: {names}: no backup of files has what is on them, and a restore makes them anew, empty; mount what is this system's own, then dump and back up again; a guest's is backed up as an image if the guest is stopped and the volume isn't active (lvchange -an) when the dump is made, unless that dump says it left the volume alone (RAID, shared storage and others): back up such a one another way"
+                "LVM: active, but mounted nowhere here: {names}: no backup of files has what is on them, and a restore makes them anew without it; mount what is this system's own, then dump and back up again; a guest's is backed up as an image if the guest is stopped and the volume isn't active (lvchange -an) when the dump is made, unless that dump says it left the volume alone (RAID, shared storage and others): back up such a one another way"
             )]
         };
         let sda = ["sda".to_string()];
@@ -3380,6 +3374,76 @@ mod tests {
             says(&format!("{own}, half/h (1 GiB, ext4)"))
         );
         assert!(warned(&Value::Null, &all, &sda).is_empty());
+    }
+
+    /// What nothing here has open, straight on an LV, is named with them, and
+    /// in a warning of its own that load refuses the dump for a pool.  Not a
+    /// container that is open, a member of a running array, a PV of a group
+    /// the dump has, a device of an imported pool, by its GUID (as text or
+    /// a number) or its name (then `stale_pool_warnings` says it), or whose
+    /// label has no pool, nor a mounted one with an old label; and no pool's
+    /// where zpool or zfs fails.
+    #[test]
+    fn unopened_lvs_are_named() {
+        let p = |j: &str| crate::json::parse(j).unwrap();
+        let md = [p(r#"{"name": "md0"}"#)];
+        let lvm = p(
+            r#"{"volume_groups": [{"id": "in", "physical_volumes": [{"device": "sda1"}, {"device": "pv"}]}]}"#,
+        );
+        let zfs = |error: &str| {
+            p(&format!(
+                r#"{{"tools": {{"imported_pools": [{{"name": "rpool", "properties": {{"guid": "1"}}}}]{error}}}}}"#
+            ))
+        };
+        // (zpool's guid may be read as a number.)
+        let number =
+            p(r#"{"tools": {"imported_pools": [{"name": "rpool", "properties": {"guid": 1}}]}}"#);
+        let dms = [
+            ("luks", "crypto_LUKS", ""),
+            ("open", "crypto_LUKS", r#""holders": ["dm-9"],"#),
+            ("half", "linux_raid_member", r#""holders": ["md127"],"#),
+            ("run", "linux_raid_member", r#""holders": ["md0"],"#),
+            ("lone", "LVM2_member", ""),
+            ("pv", "LVM2_member", ""),
+            ("pool", r#"zfs_member", "uuid": "2", "label": "tank"#, ""),
+            ("own", r#"zfs_member", "uuid": "1", "label": "was"#, ""),
+            ("old", r#"zfs_member", "uuid": "3", "label": "rpool"#, ""),
+            ("cache", "zfs_member", ""),
+            (
+                "ext4",
+                r#"zfs_member", "uuid": "4", "label": "gone"#,
+                r#""mounted_at": ["/srv"],"#,
+            ),
+            ("log", "xfs_external_log", ""),
+            ("swap", "swap", ""),
+        ]
+        .map(|(lv, content, more)| {
+            p(&format!(
+                r#"{{"name": "{lv}", "size_bytes": 1073741824, "content": {{"type": "{content}"}}, {more} "dm": {{"vg": "vg", "lv": "{lv}"}}}}"#
+            ))
+        });
+        let names = |zfs: &Value| -> Vec<String> {
+            let found = unopened(&dms, &md, &lvm, zfs);
+            found.iter().map(|d| s(d, "name").unwrap()).collect()
+        };
+        assert_eq!(names(&zfs("")), ["luks", "half", "lone", "pool"]);
+        assert_eq!(names(&number), ["luks", "half", "lone", "pool"]);
+        assert_eq!(names(&zfs(r#", "error": "x""#)), ["luks", "half", "lone"]);
+        let t = crate::testutil::Tree::new("qubes-unopened-warn");
+        let runner = Box::new(crate::sys::FakeRunner::default());
+        let sys = Sys::new(t.root(), runner, true);
+        let found = unopened(&dms, &md, &lvm, &zfs(""));
+        warn_unmounted_lvs(&sys, &lvm, &dms, &found, &[], None, false);
+        let w = sys.warnings();
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].starts_with("LVM: active, but mounted nowhere here: vg/luks (1 GiB, crypto_LUKS), vg/half (1 GiB, linux_raid_member), vg/lone (1 GiB, LVM2_member), vg/pool (1 GiB, zfs_member): no backup of files has what is on them, and a restore makes them anew without it; mount what"), "{w:?}");
+        assert!(!w[0].contains("refuses"), "{w:?}");
+        assert!(w[1].starts_with("ZFS: vg/pool (pool tank): a device of a pool that isn't imported here, so its datasets aren't recorded, and bko-holt load refuses this dump; stop the guest"), "{w:?}");
+        // Without a pool's: no word of a refusal.
+        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let found = unopened(&dms, &md, &lvm, &zfs(r#", "error": "x""#));
+        warn_unmounted_lvs(&sys, &lvm, &dms, &found, &[], None, false);
+        assert_eq!(sys.warnings().len(), 1, "{:?}", sys.warnings());
     }
 
     /// What the dump activated is raw whatever it holds, but swap; an active

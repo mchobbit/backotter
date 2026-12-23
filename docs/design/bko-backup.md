@@ -1054,7 +1054,7 @@ this spec left it open, and what later steps fill in:
   the next seventh of the rest; the whole data with no such
   snapshot), system.json and every kept header byte for byte, then
   `bko-holt snapshot-layout` and `luks-headers` as a restore runs them.
-  Every LUKS2 volume of the dump must have its header kept (exit 1
+  Every LUKS2 volume of the layout saved must have its header kept (exit 1
   otherwise).
 - Open question 11 reads older snapshots' system.json only when the
   newest one's DMI UUID differs from this machine's.
@@ -2125,10 +2125,11 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
 - `layout`: the dump, with `snapshot_root`, and with what setup left out as
   if nothing had it mounted or open (`tree/stored.rs`), whatever a file
   manager did during the run: it is in no backup source, so load asks before
-  it wipes it (`only_copy`, `lv_unread`, `zfs_not_imported`), an older
-  stick's too.  A LUKS2 volume that is only there while something left out
-  is open (in its LVM group) isn't in it, so the snapshot hasn't its header
-  either: the read-back asks for the layout's.  A left-out disk, partition or array (not a pool's) has
+  it wipes it (`only_copy`, `lv_unread`).  It is what coverage judged (Run
+  step 4).  A LUKS2 volume that is only there while something left out is
+  open (in its LVM group, on firmware RAID) isn't in it, so the snapshot
+  hasn't its header either: the read-back asks for the layout's.  A left-out
+  disk, partition or array (not a pool's) has
   `"left_out": true`, for what load can't see by itself: a second EFI
   system partition is none its boot stage fills, and whatever it is may be
   the only copy (load/left_out.rs asks; an older stick's asks only about a

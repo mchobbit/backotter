@@ -64,9 +64,14 @@ fn taken(c: &Value) -> bool {
         && !yes("external_log")
 }
 
-/// `stored` for a run on a machine whose setup wrote CONFIG.
+/// `stored` for a run on a machine whose setup wrote CONFIG, of LAYOUT as the
+/// run judges it (`blank::marked`), without those marks.
 pub fn of_run(layout: &Value, config: &Config) -> Value {
-    stored(layout, &Setup::with(config, &left_out_by(config)))
+    let mut l = stored(layout, &Setup::with(config, &left_out_by(config)));
+    if let Value::Obj(top) = &mut l {
+        top.retain(|(k, _)| k != "blank");
+    }
+    l
 }
 
 /// LAYOUT, a dump, as a backup made under SETUP keeps it.
@@ -138,15 +143,19 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     drop_from(&mut l, &["storage", "xfs_external_logs"], &|x| {
         gone(x.get_str("filesystem_device"))
     });
-    // (The dump has no list of headers when it kept none.)
-    let of_gone = |h: &Value| gone(h.get_str("device"));
+    // (The dump has no list of headers when it kept none.  A disk of firmware
+    // RAID shows a volume on it, whose header has the same file name.)
+    let unused = |h: &Value| {
+        let dev = h.get_str("device");
+        gone(dev) || dev.is_some_and(|d| bare.contains(d))
+    };
     let headers = layout.arr_at(HEADERS);
-    if !headers.is_empty() && headers.iter().all(of_gone) {
+    if !headers.is_empty() && headers.iter().all(unused) {
         if let Some(Value::Obj(storage)) = l.at_mut(&["storage"]) {
             storage.retain(|(k, _)| k != "luks_headers");
         }
     }
-    drop_from(&mut l, HEADERS, &of_gone);
+    drop_from(&mut l, HEADERS, &unused);
     let forget = |v: &mut Value, k: &str| {
         if gone(v.get_str(k)) {
             v.put(k, Value::Null);
@@ -1228,6 +1237,44 @@ mod tests {
                 && !t.contains("leave it out"),
             "{t}"
         );
+    }
+
+    /// QA 9+22: a mirror's disks hold what is on it, so the dump keeps the
+    /// header of a LUKS2 volume on firmware RAID once for each of them too,
+    /// all by its UUID.  Left out, none is in the layout: a restore makes no
+    /// such volume, and `bko-holt luks-headers` takes no file named twice.
+    #[test]
+    fn firmware_raid_left_out_has_no_luks_header() {
+        let mut luks = vec![0u8; 8 * MIB];
+        luks[..8].copy_from_slice(b"LUKS\xba\xbe\x00\x02");
+        luks[8..16].copy_from_slice(&16384u64.to_be_bytes());
+        luks[168..171].copy_from_slice(b"l-9");
+        let mut l = intel_raid(&luks, "", "");
+        let of = |dev: &str| {
+            let sha = "0".repeat(64);
+            format!(
+                r#"{{"device": "{dev}", "file": "luks2-header-l-9.img", "bytes": 16384, "sha256": "{sha}"}}"#
+            )
+        };
+        let list = |devs: &[&str]| {
+            let all: Vec<String> = devs.iter().map(|d| of(d)).collect();
+            bko_holt::json::parse(&format!("[{}]", all.join(","))).unwrap()
+        };
+        let storage = l.at_mut(&["storage"]).unwrap();
+        storage.put("luks_headers", list(&["sdb", "sdc", "md126"]));
+        assert!(bko_holt::luksfetch::entries(&l).is_err());
+        let lo = leave_all_out(&l);
+        let ids: Vec<&LeftOutId> = lo.iter().map(|l| &l.id).collect();
+        assert_eq!(ids, [&LeftOutId::Uuid("l-9".into())]);
+        let setup = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        plan(&l, &setup).unwrap();
+        let mut kept = stored(&l, &setup);
+        assert_eq!(bko_holt::luksfetch::entries(&kept), Ok(Vec::new()));
+        assert!(kept.at(HEADERS).is_none());
+        assert_eq!(marked(&mut kept), ["sdb", "sdc"]);
     }
 
     /// Whether T is of the bare tree the dump is made of, with no boot loader.

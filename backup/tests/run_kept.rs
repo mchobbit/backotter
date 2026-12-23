@@ -20,6 +20,9 @@ use std::path::{Path, PathBuf};
 const UUID: &str = "1b2c3d4e-0000-4000-8000-000000000001";
 const ID: &str = "0f1e2d3c-4b5a-4987-8a1b-2c3d4e5f6a7b";
 const REPO: &str = "58e6d50e46218b9aa5f58b62ee74ac5c2198bea560ccca33c48aa8ba4e1d7a01";
+/// Every LUKS2 header the dump keeps.
+const HEADER: &[u8] = b"LUKS\xba\xbe\x00\x02 a header";
+const HEADERS: &[&str] = &["storage", "luks_headers"];
 
 struct Test {
     paths: Paths,
@@ -64,7 +67,12 @@ impl Host for Test {
 
     fn hold_awake(&mut self, _say: &mut dyn FnMut(&str)) {}
 
-    fn dump(&mut self, _req: &bko_holt::DumpRequest) -> Result<String, bko_holt::DumpError> {
+    fn dump(&mut self, req: &bko_holt::DumpRequest) -> Result<String, bko_holt::DumpError> {
+        if let Some(dir) = &req.luks.dir {
+            for file in files(&self.layout) {
+                std::fs::write(std::path::Path::new(dir).join(file), HEADER).unwrap();
+            }
+        }
         Ok(self.layout.compact())
     }
 
@@ -72,9 +80,9 @@ impl Host for Test {
         bko_backup::special::Live::default()
     }
 
-    /// Only the start of `vda32` is all zeros.
+    /// Only the starts of `vda32` and `md126p2` are all zeros.
     fn blank(&mut self, dev: &str) -> bool {
-        dev.ends_with("vda32")
+        dev.ends_with("vda32") || dev.ends_with("md126p2")
     }
 
     fn others(&mut self, _layout: &Value, _setup: &Setup<'_>) -> Result<Vec<String>, Stop> {
@@ -107,6 +115,40 @@ fn json(t: &str) -> Value {
     bko_holt::json::parse(t).unwrap()
 }
 
+const DISKS: &[&str] = &["storage", "disks"];
+const PARTS: &[&str] = &["storage", "disks", "0", "partitions"];
+const MD: &[&str] = &["storage", "md_arrays"];
+
+/// ITEM put at the end of L's list AT.
+fn add(l: &mut Value, at: &[&str], item: &str) {
+    let list = l.at_mut(at).and_then(Value::as_array_mut).unwrap();
+    list.push(json(item));
+}
+
+/// Partition DEV, whose PARTUUID ends in N, with HOLDERS and CONTENT, mounted
+/// at MOUNTED.
+fn part(dev: &str, n: u32, holders: &str, content: &str, mounted: &str) -> String {
+    format!(
+        r#"{{"name": "{dev}", "path": "/dev/{dev}", "number": {n}, "links": [], "holders": [{holders}],
+            "type": "0fc63daf-8483-4772-8e79-3d69d8477de4", "uuid": "bc000000-0000-4000-8000-0000000000{n}",
+            "start_lba": 64, "size_sectors": 8, "size_bytes": 32768, "attributes": [],
+            "content": {content}, "mounted_at": [{mounted}]}}"#
+    )
+}
+
+/// What holds TY, by UUID.
+fn holds(ty: &str, usage: &str, uuid: &str) -> String {
+    format!(r#"{{"type": "{ty}", "usage": "{usage}", "uuid": "{uuid}"}}"#)
+}
+
+/// A LUKS2 volume a passphrase opens.
+fn luks2(uuid: &str) -> String {
+    format!(
+        r#"{{"type": "crypto_LUKS", "usage": "crypto", "uuid": "{uuid}", "version": "2",
+            "keyslots": [{{"id": "0"}}], "tokens": []}}"#
+    )
+}
+
 /// Debian's dump with partitions 31 (Windows, mounted by a file manager), 32
 /// (nothing bko-holt recognises, and only zeros) and 33 (an ext4 at /home).
 fn dump() -> Value {
@@ -117,59 +159,59 @@ fn dump() -> Value {
         ))
         .unwrap(),
     );
-    let mut add = |at: &[&str], item: &str| {
-        let a = l.at_mut(at).and_then(Value::as_array_mut).unwrap();
-        a.push(json(item));
-    };
     for (n, content, at) in [
-        (
-            31,
-            r#"{"type": "ntfs", "usage": "filesystem", "uuid": "W-1"}"#,
-            "/run/media/m/W",
-        ),
-        (32, "null", ""),
-        (
-            33,
-            r#"{"type": "ext4", "usage": "filesystem", "uuid": "H-1"}"#,
-            "/home",
-        ),
+        (31, holds("ntfs", "filesystem", "W-1"), "/run/media/m/W"),
+        (32, "null".into(), ""),
+        (33, holds("ext4", "filesystem", "H-1"), "/home"),
     ] {
         let mounted = if at.is_empty() {
             String::new()
         } else {
             format!("{at:?}")
         };
-        add(
-            &["storage", "disks", "0", "partitions"],
-            &format!(
-                r#"{{"name": "vda{n}", "path": "/dev/vda{n}", "number": {n}, "links": [], "holders": [],
-                    "type": "0fc63daf-8483-4772-8e79-3d69d8477de4", "uuid": "bc000000-0000-4000-8000-0000000000{n}",
-                    "start_lba": 64, "size_sectors": 8, "size_bytes": 32768, "attributes": [],
-                    "content": {content}, "mounted_at": [{mounted}]}}"#
-            ),
-        );
+        let dev = format!("vda{n}");
+        add(&mut l, PARTS, &part(&dev, n, "", &content, &mounted));
         if at.is_empty() {
             continue;
         }
         add(
+            &mut l,
             &["storage", "mounts"],
             &format!(
-                r#"{{"target": "{at}", "source": "/dev/vda{n}", "fstype": "auto", "device": "vda{n}", "root": "/", "options": "rw"}}"#
+                r#"{{"target": "{at}", "source": "/dev/{dev}", "fstype": "auto", "device": "{dev}", "root": "/", "options": "rw"}}"#
             ),
         );
         add(
+            &mut l,
             &["storage", "backup_sources"],
             &format!(
-                r#"{{"path": "{at}", "from": "{at}", "source": "/dev/vda{n}", "device": "vda{n}", "fstype": "auto", "subvol": null}}"#
+                r#"{{"path": "{at}", "from": "{at}", "source": "/dev/{dev}", "device": "{dev}", "fstype": "auto", "subvol": null}}"#
             ),
         );
     }
     l
 }
 
-/// The `layout` a run with config.json's KEYS puts in the backup's
-/// system.json, and what the run said.
-fn kept(keys: &str) -> (Value, Vec<String>) {
+/// The header the dump keeps of DEV's LUKS2 volume in FILE, which is BYTES.
+fn header(dev: &str, file: &str, bytes: &[u8]) -> String {
+    format!(
+        r#"{{"device": "{dev}", "file": "{file}", "bytes": {}, "sha256": "{}"}}"#,
+        bytes.len(),
+        bko_holt::bytes::sha256_hex(bytes)
+    )
+}
+
+/// The files of LAYOUT's LUKS2 headers.
+fn files(layout: &Value) -> Vec<String> {
+    let list = layout.arr_at(HEADERS).iter();
+    list.map(|h| h.get_str("file").unwrap().to_string())
+        .collect()
+}
+
+/// What a run gave rustic-bko to back up, on a machine whose dump is LAYOUT,
+/// with config.json's KEYS: system.json's `layout` and the files of the LUKS2
+/// headers; and what the run said.
+fn kept(layout: Value, keys: &str) -> (Value, Vec<String>, Vec<String>) {
     let tmp = TempDir::new("bkob-kept");
     let tp = tmp.path();
     let paths = Paths {
@@ -187,7 +229,7 @@ fn kept(keys: &str) -> (Value, Vec<String>) {
         std::fs::create_dir_all(d).unwrap();
         std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
-    let aside = tp.join("system.json");
+    let (aside, args) = (tp.join("system.json"), tp.join("args"));
     let rustic = format!(
         r#"#!/bin/sh
 for a; do
@@ -199,11 +241,12 @@ for a; do
 	backup) backup=1 ;;
 	esac
 done
-[ "$backup" ] && /bin/cp '{}/system.json' '{}'
+[ "$backup" ] && /bin/cp '{}/system.json' '{}' && printf '%s\n' "$@" >'{}'
 exit 1
 "#,
         paths.work.display(),
-        aside.display()
+        aside.display(),
+        args.display()
     );
     let mut sums = String::new();
     for (name, bytes) in [
@@ -241,7 +284,7 @@ exit 1
     let mut t = Test {
         paths,
         drive,
-        layout: dump(),
+        layout,
         tree,
     };
     let mut rep = Report::default();
@@ -257,7 +300,19 @@ exit 1
         stop.text
     );
     let doc = json(&std::fs::read_to_string(aside).unwrap());
-    (doc.at(&["layout"]).unwrap().clone(), rep.said)
+    let layout = doc.at(&["layout"]).unwrap().clone();
+    let args = std::fs::read_to_string(args).unwrap();
+    let at = format!("--add-file={}/", run::HEADERS_AT);
+    let headers = args.lines().filter_map(|a| a.strip_prefix(&at));
+    let headers = headers.filter_map(|a| Some(a.split_once('=')?.0.to_string()));
+    (layout, headers.collect(), rep.said)
+}
+
+/// The names of those of DEVS that are marked `left_out`.
+fn marks(devs: &[Value]) -> Vec<&str> {
+    let marked = |d: &&Value| d.get("left_out").is_some();
+    let devs = devs.iter().filter(marked);
+    devs.filter_map(|d| d.get_str("name")).collect()
 }
 
 /// QA 22: what the backup keeps isn't the dump as it is: what setup left out
@@ -269,22 +324,122 @@ fn what_setup_left_out_is_marked() {
     let since = r#""asked_all": true, "left_out": [{"uuid": "W-1"}]"#;
     let earlier = r#""left_out": [{"uuid": "W-1"}, {"uuid": "H-1"}]"#;
     for (keys, marked) in [(since, &["vda31"][..]), (earlier, &["vda31", "vda33"])] {
-        let (l, said) = kept(keys);
-        let parts = l.arr_at(&["storage", "disks", "0", "partitions"]);
-        let name = |v: &Value, k: &str| v.get_str(k).unwrap_or_default().to_string();
-        let marks: Vec<String> = parts
-            .iter()
-            .filter(|p| p.get("left_out").is_some())
-            .map(|p| name(p, "name"))
-            .collect();
+        let (l, _, said) = kept(dump(), keys);
+        let marks = marks(l.arr_at(PARTS));
         assert_eq!(marks, marked, "{keys}");
-        for (list, key) in [("mounts", "device"), ("backup_sources", "device")] {
+        for list in ["mounts", "backup_sources"] {
             let listed = l.arr_at(&["storage", list]);
-            let of = |v: &&Value| marks.contains(&name(v, key));
+            let of = |v: &&Value| v.get_str("device").is_some_and(|d| marks.contains(&d));
             assert_eq!(listed.iter().filter(of).count(), 0, "{keys}: {list}");
         }
         // (The run went on with vda32, whose start is read.)
         let blank = |l: &&String| l.starts_with("vda32") && l.contains("all zeros");
         assert_eq!(said.iter().filter(blank).count(), 1, "{said:?}");
+    }
+}
+
+/// QA 10+22: the LUKS2 headers a backup has are those its layout lists, or
+/// its read-back fails.  By an earlier setup's config.json an LVM group stays
+/// out though a line left in fstab has its partition at /home, and the header
+/// of a volume in it with it; that of a container left out closed is kept.
+#[test]
+fn the_headers_kept_are_those_the_layout_lists() {
+    let mut l = dump();
+    let storage = l.at_mut(&["storage"]).unwrap();
+    storage.put("luks_headers", Value::Arr(Vec::new()));
+    let pv = holds("LVM2_member", "raid", "P-1");
+    add(&mut l, PARTS, &part("vda34", 34, r#""dm-13""#, &pv, ""));
+    add(&mut l, PARTS, &part("vda35", 35, "", &luks2("L-1"), ""));
+    add(
+        &mut l,
+        &["storage", "dm_devices"],
+        &format!(
+            r#"{{"name": "dm-13", "path": "/dev/dm-13", "kind": "dm", "links": ["/dev/mapper/data-old"],
+                "slaves": ["vda34"], "holders": [], "partition_table": null, "partitions": [],
+                "content": {}, "mounted_at": []}}"#,
+            luks2("L-2")
+        ),
+    );
+    add(
+        &mut l,
+        &["storage", "lvm", "volume_groups"],
+        r#"{"name": "data", "id": "data", "extent_size_bytes": 4096,
+            "physical_volumes": [{"name": "pv0", "id": "P-1", "device": "vda34",
+                                  "dev_size_bytes": 32768, "pe_start_bytes": 4096, "pe_count": 7}],
+            "logical_volumes": [{"name": "old", "id": "old", "size_bytes": 4096, "active_device": "dm-13",
+                                 "segments": [{"start_extent": 0, "extent_count": 1, "type": "striped",
+                                               "stripe_count": 1, "stripes": ["pv0", 0]}]}]}"#,
+    );
+    add(
+        &mut l,
+        &["storage", "fstab"],
+        r#"{"spec": "/dev/vda34", "file": "/home", "type": "ext4", "options": "nofail", "resolves_to": "vda34"}"#,
+    );
+    for dev in ["vda35", "dm-13"] {
+        add(&mut l, HEADERS, &header(dev, &format!("{dev}.img"), HEADER));
+    }
+    let left_out =
+        r#""left_out": [{"uuid": "W-1"}, {"uuid": "H-1"}, {"uuid": "P-1"}, {"uuid": "L-1"}]"#;
+    let (saved, headers, _) = kept(l, left_out);
+    assert_eq!(files(&saved), ["vda35.img"]);
+    assert_eq!(headers, ["vda35.img"]);
+}
+
+/// QA 10+22: a run keeps the layout it judges.  Firmware RAID goes with what
+/// setup left out on it, though a partition there was never formatted, which
+/// only its start tells; and with a LUKS2 volume over the whole of it, whose
+/// header the dump finds on its first disk too, with that disk's part of it.
+#[test]
+fn firmware_raid_left_out_is_marked() {
+    let ntfs = part("md126p1", 41, "", &holds("ntfs", "filesystem", "X-1"), "");
+    let zeros = part("md126p2", 42, "", "null", "");
+    let on_it = |table: &str, parts: &str, content: &str, first: &str| {
+        let mut l = dump();
+        for (disk, holds) in [("vdb", first), ("vdc", "null")] {
+            add(
+                &mut l,
+                DISKS,
+                &format!(
+                    r#"{{"name": "{disk}", "path": "/dev/{disk}", "kind": "disk", "size_bytes": 1048576,
+                        "logical_sector_size": 512, "links": [], "holders": ["md126", "md127"], "slaves": [],
+                        "partition_table": null, "partitions": [], "content": {holds}, "mounted_at": []}}"#
+                ),
+            );
+        }
+        for (md, level, metadata, table, parts, content) in [
+            ("md127", "container", "external:imsm", "null", "", "null"),
+            ("md126", "raid0", "external:/md127/0", table, parts, content),
+        ] {
+            add(
+                &mut l,
+                MD,
+                &format!(
+                    r#"{{"name": "{md}", "path": "/dev/{md}", "kind": "md", "size_bytes": 1048576,
+                        "logical_sector_size": 512, "links": [], "holders": [], "slaves": ["vdb", "vdc"],
+                        "md": {{"level": "{level}", "metadata_version": "{metadata}"}},
+                        "partition_table": {table}, "partitions": [{parts}], "content": {content}, "mounted_at": []}}"#
+                ),
+            );
+        }
+        l
+    };
+    let volume = luks2("X-1");
+    let mut whole = on_it("null", "", &volume, &volume);
+    let storage = whole.at_mut(&["storage"]).unwrap();
+    storage.put("luks_headers", Value::Arr(Vec::new()));
+    for (dev, bytes) in [("vdb", &b"its first stripe"[..]), ("md126", HEADER)] {
+        add(&mut whole, HEADERS, &header(dev, "x.img", bytes));
+    }
+    let table = r#"{"type": "gpt", "sector_size": 512}"#;
+    let parts = format!("{ntfs},{zeros}");
+    let keys = r#""asked_all": true, "left_out": [{"uuid": "W-1"}, {"uuid": "X-1"}]"#;
+    for l in [on_it(table, &parts, "null", "null"), whole] {
+        let (saved, headers, said) = kept(l, keys);
+        assert_eq!(saved.arr_at(MD), []);
+        assert_eq!(marks(saved.arr_at(DISKS)), ["vdb", "vdc"]);
+        assert_eq!((files(&saved), headers), (vec![], vec![]));
+        assert!(saved.get("blank").is_none());
+        let refused = |l: &String| l.contains("would be refused");
+        assert!(!said.iter().any(refused), "{said:?}");
     }
 }

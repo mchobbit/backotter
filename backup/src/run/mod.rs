@@ -1031,13 +1031,12 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     if !token_only.is_empty() {
         return Err(decide::token_only_stop(&token_only));
     }
-    let mut headers = kept_headers(&layout, &hdr_dir)?;
     let setup = Setup::of(&st.config);
-    // The layout saved hasn't what is only open in something left out
-    // (`tree::stored`): nothing would ask for the header of a volume there.
-    let saved = tree::stored::stored(&layout, &setup);
-    let listed = saved.arr_at(&["storage", "luks_headers"]);
-    headers.retain(|h| listed.iter().any(|l| l.get_str("file") == Some(&h.file)));
+    let judged = tree::blank::marked(layout.clone(), &mut |dev| h.blank(dev));
+    // The layout the backup keeps.  It hasn't what is only open in something
+    // left out: nothing would ask for the header of a volume there.
+    let kept = tree::stored::of_run(&judged, &st.config);
+    let headers = kept_headers(&kept, &hdr_dir)?;
     if !headers.is_empty() {
         rep.say(&format!(
             "LUKS2 headers kept: {}",
@@ -1046,7 +1045,6 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     }
     hardware_check(&opened, &layout, h.now(), rep)?;
     // 4. Coverage.
-    let judged = tree::blank::marked(layout.clone(), &mut |dev| h.blank(dev));
     let (plan, mut again) = tree::plan_run(&judged, &st.config)?;
     for l in setup.left_out_lines() {
         rep.note(l);
@@ -1182,7 +1180,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         h,
         &st,
         &mut opened,
-        &layout,
+        &kept,
         snapshot_root,
         &tree_dir,
         &sp.top_level_paths(),
@@ -2077,7 +2075,7 @@ fn backup_step(
         ));
     }
     let doc = system::build(&system::Inputs {
-        layout: &tree::stored::of_run(layout, &st.config),
+        layout,
         install_id: &st.install_id,
         sequence,
         written: u64::try_from(h.now()).unwrap_or(0),

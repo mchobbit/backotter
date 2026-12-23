@@ -1751,8 +1751,10 @@ The JSON records how each container was made but never a key.
   give, the passphrase's keyslot may be an argon2 one and every PBKDF2 one
   beside it a key file's, whose cost can be far below what a typed
   passphrase needs (the dump doesn't try crypttab's key file, nor one only
-  the initramfs knows of): with both kinds no cost is copied, unless
-  crypttab's `key-slot=` names a PBKDF2 one for a typed passphrase.  With
+  the initramfs knows of): with both kinds no cost is ever copied, whatever
+  crypttab's `key-slot=` says.  With no key file named there, that keyslot
+  isn't the typed passphrase's for sure: systemd tries
+  `/etc/cryptsetup-keys.d/NAME.key` in it by itself.  With
   no PBKDF2 keyslot to copy, it is PBKDF2 still, its iterations benchmarked
   on this machine, and a note says so and why (GRUB may take longer to open
   it than the source's; on a machine slower than the source it may get

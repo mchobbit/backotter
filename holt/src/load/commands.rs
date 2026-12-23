@@ -4842,16 +4842,16 @@ impl Builder<'_> {
             // too: with such a GRUB, the passphrase's own may be one, and
             // the PBKDF2 ones key files' that nothing in the dump places
             // (crypttab's, which it doesn't try: crate::lukskeys), so with
-            // both kinds nothing is copied (`doubt`), lest a cheap key
-            // file's cost guard the typed passphrase.  With nothing to
-            // copy, PBKDF2 still, benchmarked here, and a note says so.
+            // both kinds nothing is copied (`doubt`), whatever `key-slot=`
+            // says, lest a cheap key file's cost guard the typed
+            // passphrase.  With nothing to copy, PBKDF2 still, benchmarked
+            // here, and a note says so.
             let grub = self.grub_reads_boot_through(&name);
-            let (file_slot, typed_slot) =
-                if grub { self.crypttab_keyslot(&open_as, &c) } else { (None, None) };
+            let file_slot = if grub { self.crypttab_key_file_slot(&open_as, &c) } else { None };
             let view = self.passphrase_cost_view(&name, &c, file_slot);
             let argon2 = if grub { self.grub_opens_argon2() } else { None };
             let (ks, doubt) = if grub {
-                match luks_grub_passphrase_keyslot(&view, argon2.is_some(), typed_slot) {
+                match luks_grub_passphrase_keyslot(&c, &view, argon2.is_some()) {
                     Ok(k) => (k, None),
                     Err(d) => (Value::Null, Some(d)),
                 }
@@ -5371,18 +5371,17 @@ impl Builder<'_> {
         self.reaches(dev, name)
     }
 
-    /// The keyslot crypttab's `key-slot=` names for the LUKS2 container
-    /// opened as OPEN_AS (its LUKS content C): its key file's, or, second,
-    /// the typed passphrase's when crypttab gives no key file (keyctl's key
-    /// name is a passphrase's).  At most one of them is Some.
-    fn crypttab_keyslot(&self, open_as: &str, c: &Value) -> (Option<u64>, Option<u64>) {
-        let Some(e) = self.layout.crypttab_entry(open_as, s(c, "uuid").as_deref()) else {
-            return (None, None);
-        };
-        let slot = crypttab_key_slot(e, "2").ok().flatten();
+    /// The keyslot crypttab's `key-slot=` names for its key file of the
+    /// LUKS2 container opened as OPEN_AS (its LUKS content C).  None where
+    /// crypttab gives no key file (keyctl's key name is a passphrase's):
+    /// the keyslot isn't the typed passphrase's for that, as systemd tries
+    /// /etc/cryptsetup-keys.d/NAME.key in it by itself, and Debian a
+    /// keyscript's key.
+    fn crypttab_key_file_slot(&self, open_as: &str, c: &Value) -> Option<u64> {
+        let e = self.layout.crypttab_entry(open_as, s(c, "uuid").as_deref())?;
         let file = Self::keyctl_key(e).is_none()
             && s(e, "key_file").is_some_and(|k| !matches!(k.as_str(), "none" | "-" | ""));
-        if file { (slot, None) } else { (None, slot) }
+        if file { crypttab_key_slot(e, "2").ok().flatten() } else { None }
     }
 
     /// The source's GRUB's version, in a note's words, when it may open
@@ -15635,44 +15634,47 @@ pub(crate) struct KeyslotDoubt {
 }
 
 /// The keyslot a new passphrase that GRUB asks for copies the cost of
-/// (crypto-3): of the LUKS2 content C's luks2 keyslots no token names, the
-/// PBKDF2 one with the most iterations (the first of those on a tie).
-/// Ok(Null) when there is none.  A GRUB before 2.14 opens no argon2
-/// keyslot, so the passphrase it asked for opened a PBKDF2 one, and the
-/// most iterations are at least that one's, whichever a key file opens.
-/// ARGON2: the source's GRUB may open argon2 ones too
-/// (`Builder::grub_opens_argon2`).  Then, with both kinds, the passphrase's
-/// may be an argon2 one and every PBKDF2 one a key file's, far cheaper than
-/// a typed passphrase needs: Err, no cost copied; except when TYPED, the
-/// keyslot crypttab's `key-slot=` names for a typed passphrase, is a PBKDF2
-/// one.
+/// (crypto-3): of the luks2 keyslots no token names in VIEW, the LUKS2
+/// content C less those taken for key files'
+/// (`Builder::passphrase_cost_view`), the PBKDF2 one with the most
+/// iterations (the first of those on a tie).  Ok(Null) when there is none.
+/// A GRUB before 2.14 opens no argon2 keyslot, so the passphrase it asked
+/// for opened a PBKDF2 one, and the most iterations are at least that
+/// one's, whichever a key file opens.  ARGON2: the source's GRUB may open
+/// argon2 ones too (`Builder::grub_opens_argon2`).  Then, with both kinds
+/// in C, the passphrase's may be an argon2 one and every PBKDF2 one a key
+/// file's, far cheaper than a typed passphrase needs: Err, no cost copied,
+/// with no exception: what crypttab's `key-slot=` names is no proof of
+/// whose keyslot it is.
 pub(crate) fn luks_grub_passphrase_keyslot(
     c: &Value,
+    view: &Value,
     argon2: bool,
-    typed: Option<u64>,
 ) -> Result<Value, KeyslotDoubt> {
-    let slots: Vec<Value> = luks_untokened_keyslots(c)
-        .into_iter()
-        .filter(|k| s(k, "type").is_none_or(|t| t == "luks2"))
-        .collect();
-    let of = |is: fn(&str) -> bool| -> Vec<&Value> {
-        slots.iter().filter(|k| s(k, "kdf").as_deref().is_some_and(is)).collect()
+    let of = |c: &Value, is: fn(&str) -> bool| -> Vec<Value> {
+        luks_untokened_keyslots(c)
+            .into_iter()
+            .filter(|k| s(k, "type").is_none_or(|t| t == "luks2"))
+            .filter(|k| s(k, "kdf").as_deref().is_some_and(is))
+            .collect()
     };
-    let pbkdf2 = of(|d| d == "pbkdf2");
-    let costly = of(|d| d.starts_with("argon2"));
-    let told = typed.is_some_and(|n| pbkdf2.iter().any(|k| k.get_u64_lenient("id") == Some(n)));
-    if argon2 && !told && !pbkdf2.is_empty() && !costly.is_empty() {
-        let ids = |v: &[&Value]| v.iter().map(|k| s(k, "id").unwrap_or_else(|| "?".into())).collect();
-        return Err(KeyslotDoubt {
-            argon2: ids(&costly),
-            pbkdf2: ids(&pbkdf2),
-        });
-    }
-    Ok(pbkdf2
+    let pbkdf2 = |d: &str| d == "pbkdf2";
+    let Some((_, strongest)) = of(view, pbkdf2)
         .into_iter()
         .enumerate()
         .max_by_key(|(i, k)| (num(k, "kdf_iterations").unwrap_or(0), std::cmp::Reverse(*i)))
-        .map_or(Value::Null, |(_, k)| k.clone()))
+    else {
+        return Ok(Value::Null);
+    };
+    let costly = of(c, |d| d.starts_with("argon2"));
+    if argon2 && !costly.is_empty() {
+        let ids = |v: &[Value]| v.iter().map(|k| s(k, "id").unwrap_or_else(|| "?".into())).collect();
+        return Err(KeyslotDoubt {
+            argon2: ids(&costly),
+            pbkdf2: ids(&of(c, pbkdf2)),
+        });
+    }
+    Ok(strongest)
 }
 
 /// The LUKS2 content C's keyslots that no token names, in the dump's order.

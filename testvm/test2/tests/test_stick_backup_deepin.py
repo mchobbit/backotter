@@ -359,11 +359,27 @@ class LeaveOut(Base):
         self.assertEqual(re.findall("ASKED (.*)", out), ["/persistent/home/ada", "/persistent/home", "/persistent/var"])
 
     def test_a_plain_system_offers_what_it_did(self):
+        # As before, but for /ostree and /var (F7): /var's folders outside
+        # /var/lib instead.
         plain(self.src)
         (self.src / "persistent/home/x").mkdir(parents=True)
         got, out = self.offered(False, ["", "/boot", "/home"])
-        self.assertEqual(got, ["/home", "/home/ada", "/opt", "/ostree", "/persistent", "/srv", "/var"], out)
+        self.assertEqual(got, ["/home", "/home/ada", "/opt", "/persistent", "/srv", "/var/log"], out)
         self.assertIn("HOME=/home", out)
+
+    def test_never_what_the_system_boots_or_runs_from(self):
+        # F7: the stores and deployments, /var and /var/lib, and any folder
+        # holding (or where a link leads to) init, the kernel's modules or
+        # the package database.
+        plain(self.src)
+        put(self.src, {"nix/store/abc-init/init": "x", "gnu/store/def/f": "x", "sysroot/ostree/f": "x",
+                       "var/cache/big/f": "x", "var/db/xbps/pkgdb-0.38.plist": "x", "var/lib/docker/f": "x",
+                       "var/home/u/f": "x", "data/init/systemd": "x", "sbin/init": ("../data/init/systemd",),
+                       "pkgs/packages/bash": "x", "var/spool/f": "x"})
+        os.makedirs(self.src / "var/log/x")
+        os.symlink("../../pkgs/packages", self.src / "var/log/packages")
+        got, out = self.offered(False, ["", "/nix", "/var/lib/docker", "/var/cache"])
+        self.assertEqual(got, ["/home", "/home/ada", "/opt", "/srv", "/var/cache", "/var/home", "/var/spool"], out)
 
 
 @unittest.skipUnless(BASH, "needs bash")

@@ -79,8 +79,10 @@
 #
 # When the backup won't fit, it offers to leave a folder out (on a terminal; a
 # run without one needs --exclude or --try-anyway): a separate mount, a
-# top-level folder of / or a /home/<user>, never one the system can't boot
-# without.  What's left out is said in the snapshot's tags (excluded:PATH),
+# top-level folder of /, a folder of /var outside /var/lib or a /home/<user>,
+# never one the system can't boot or run without (the system folders, /nix,
+# /gnu, /ostree, /sysroot, /var, /var/lib, or one holding the kernel, init or
+# the package database).  What's left out is said in the snapshot's tags (excluded:PATH),
 # README.txt, the log, and the last line it prints.
 #
 # On a low-RAM boot ("Back up this PC" on a PC with under 3.0 GiB of RAM, or
@@ -509,19 +511,33 @@ in_src() {
 }
 
 # The folders it may leave out, with their sizes, into CAND: each mount point,
-# each top-level folder of /, /home and each /home/<user>, by their real paths
-# in the installed system; never / or a folder it can't boot without.  On a
-# deepin 25 those are its deployments (/ostree) and all of /persistent, the
-# layers of /usr and /etc and the system's /var, but for the users' own
+# each top-level folder of /, each folder of /var but /var/lib, /home and
+# each /home/<user>, by their real paths in the installed system; never / or
+# a folder it can't boot or run without: the FHS system folders, the stores
+# and deployments (/nix, /gnu, /ostree, /sysroot), /var itself and /var/lib,
+# and any folder that holds (as named, or where a symlink leads) the kernel
+# and its modules, init, or the package database (VITAL).  On a deepin 25
+# those are its deployments (/ostree) and all of /persistent, the layers of
+# /usr and /etc and the system's /var, but for the users' own
 # /persistent/home (its /home).
 candidates() {
     [[ $CAND_DONE == no ]] || return 0
     CAND_DONE=yes
-    local t rel d b
+    local t rel d b v p var_real vital=()
+    local VITAL=(/boot /init /sbin/init /usr/sbin/init /lib/systemd/systemd /usr/lib/systemd/systemd /lib/modules
+        /usr/lib/modules /var/lib /var/db/pkg /var/db/xbps /var/log/packages /usr/lib/sysimage /lib/apk/db
+        /nix/store /nix/var /gnu/store /var/guix /ostree /sysroot)
     HOME_REAL=$(echo /home | resolve_in_src)
+    var_real=$(echo /var | resolve_in_src)
+    for v in "${VITAL[@]}"; do
+        p=$(echo "${v%/*}" | resolve_in_src)
+        for p in "${p%/}/${v##*/}" "$(echo "$v" | resolve_in_src)"; do
+            [[ -n $p && ( -e $SRC$p || -L $SRC$p ) ]] && vital+=("$p")
+        done
+    done
     {
         while read -r t; do echo "${t#"$SRC"}"; done < <(findmnt -R -nro TARGET "$SRC")
-        for d in "$SRC"/* "$SRC$HOME_REAL"/*; do
+        for d in "$SRC"/* "$SRC$HOME_REAL"/* ${var_real:+"$SRC$var_real"/*}; do
             [[ -d $d && ! -L $d ]] && echo "${d#"$SRC"}"
         done
         echo "$HOME_REAL"
@@ -530,9 +546,13 @@ candidates() {
         case $rel in
             "" | / | /bin | /bin/* | /boot | /boot/* | /dev | /dev/* | /efi | /efi/* | /etc | /etc/* | /lib | /lib/* | \
                 /lib32 | /lib32/* | /lib64 | /lib64/* | /libx32 | /libx32/* | /lost+found | /proc | /proc/* | /run | /run/* | \
-                /sbin | /sbin/* | /sys | /sys/* | /usr | /usr/*) continue ;;
+                /sbin | /sbin/* | /sys | /sys/* | /usr | /usr/* | /nix | /nix/* | /gnu | /gnu/* | /ostree | /ostree/* | \
+                /sysroot | /sysroot/* | /var | /var/lib | /var/lib/*) continue ;;
             *,*) continue ;;    # a tag can't hold it
         esac
+        for v in ${vital[@]+"${vital[@]}"}; do
+            [[ $v == "$rel" || $v == "$rel"/* ]] && continue 2
+        done
         if [[ $DEEPIN == yes ]]; then
             case $rel in
                 /persistent/home | /persistent/home/*) ;;

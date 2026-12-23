@@ -410,6 +410,9 @@ impl Dialog {
     /// past that is cut.  Then the lists and the view share the rest.  So
     /// the parts never take more than MAX_BODY rows, and a list's focused
     /// row is never under the buttons.
+    /// A list whose items take several rows keeps enough to show any one
+    /// of them whole, as long as the text above it stays whole and the
+    /// text under it has two.
     fn layout(&mut self) {
         let lines = |t: &Clean| u16::try_from(text::wrap(t, usize::from(TEXT_W)).len()).unwrap_or(u16::MAX);
         let len = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
@@ -418,6 +421,8 @@ impl Dialog {
         let mut text_want = 0u16;
         let mut flex_least = 0u16;
         let mut flexible = 0u16;
+        // A list's rows to show any one item whole, and the text above it.
+        let mut need = (0u16, 0u16);
         for p in &self.parts {
             match p {
                 Part::Text(t) => text_want = text_want.saturating_add(lines(t)),
@@ -429,11 +434,13 @@ impl Dialog {
                     fixed = fixed.saturating_add(2);
                     flexible += 1;
                     flex_least += least(len(l.lines_len()));
+                    need = (len(l.need()), text_want);
                 }
                 Part::Serials(x) => {
                     fixed = fixed.saturating_add(2);
                     flexible += 1;
                     flex_least += least(len(x.lines_len()));
+                    need = (len(x.need()), text_want);
                 }
                 Part::Cycle(x) => {
                     fixed = fixed.saturating_add(3 + cycle::NOTE_ROWS);
@@ -446,7 +453,10 @@ impl Dialog {
                 }
             }
         }
-        let mut text_room = MAX_BODY.saturating_sub(fixed.saturating_add(flex_least));
+        let (rows, above) = need;
+        let beside = fixed.saturating_add(above).saturating_add(text_want.saturating_sub(above).min(2));
+        let whole = rows.min(MAX_BODY.saturating_sub(beside));
+        let mut text_room = MAX_BODY.saturating_sub(fixed.saturating_add(flex_least.max(whole)));
         let text_used = text_want.min(text_room);
         let mut left = MAX_BODY.saturating_sub(fixed.saturating_add(text_used));
         let share = left.checked_div(flexible).unwrap_or(0);
@@ -1021,6 +1031,84 @@ mod tests {
             assert!(rs.iter().any(cut), "the text is cut with >");
             assert!(d.heights.iter().sum::<u16>() <= MAX_BODY);
             d.key(Key::Down);
+        }
+    }
+
+    /// Review's text above the list, six rows of it.
+    const REVIEW_TEXT: &str = "Restore nas (Debian 13) from the backup of 22 Nov 2026 02:00 UTC+01:00, 61.2 GB.  Backed up from this computer.\n\nThese disks will be ERASED, then filled from the backup.  Type the last six characters of each serial.  Check it against the label on the disk if you can: that's how you know it is the right disk.";
+
+    /// Review of N disks, AFTER under them.  Each takes two lines, its
+    /// serial (`own_serial`) the second, as a long name and serial do.
+    fn review(n: usize, after: &str) -> ui::Review {
+        let row = |i: usize| ui::SerialRow {
+            text: o(&format!("ERASED  1.00 TB  Samsung SSD 990 PRO 1TB\n{:40}{}", "", own_serial(i))),
+            expect: own_serial(i)[9..].to_string(),
+            width: 6,
+            ask: Clean::default(),
+            wrong: o("That isn't the end of its serial."),
+            confirmed: Clean::default(),
+        };
+        ui::Review {
+            chrome: Chrome::ours("Review", "Ready to restore"),
+            text: o(REVIEW_TEXT),
+            rows: (0..n).map(row).collect(),
+            after: o(after),
+            blocked: None,
+            notice: None,
+            plain: Clean::default(),
+            buttons: vec![Button::new("Restore", None, Act::Ok), Button::other("Commands", Some('c'), 1), Button::back()],
+        }
+    }
+
+    fn own_serial(i: usize) -> String {
+        format!("S6Z1NJ0W1{i:06}")
+    }
+
+    /// Three disks go back into their own machine, the lines under them
+    /// more than fit: the disk whose serial is typed is on the screen with
+    /// both its lines, the middle one too.
+    #[test]
+    fn the_disk_typed_for_shows_whole_on_review() {
+        for n in 1..=6 {
+            let mut d = Dialog::review(&review(n, &"a line under the list\n".repeat(9)), &[]);
+            for i in 0..n {
+                let c = d.canvas();
+                let rs = rows(&c);
+                let field = c.cursor.map(|(r, _)| usize::from(r)).expect("the field typed into shows");
+                assert!(rs[field].contains("Samsung") && rs[field + 1].contains(&own_serial(i)), "disk {i} of {n}: {rs:#?}");
+                assert!(rs.iter().any(|l| l.contains("it is the right disk.")), "the text above the list stays whole: {rs:#?}");
+                d.key(Key::Enter);
+            }
+            assert_eq!(d.focus, Focus::Button(0));
+        }
+    }
+
+    /// One old disk's list on a machine of many: three disks used already
+    /// and the stick under it, four disks on offer, each a few rows.  The
+    /// one chosen shows whole, to four rows (then its first four).
+    #[test]
+    fn the_disk_chosen_to_be_erased_shows_whole() {
+        for tall in 1..=6 {
+            let item = |i: usize| (0..tall).map(|k| format!("disk{i} row {k}")).collect::<Vec<_>>().join("\n  ");
+            let mut r = Radio::new(
+                Chrome::ours("Disks", "Where does it go?"),
+                o("From the backup of nas:\n  Old disk 4: X, 500 GB, /srv\n  serial S9\n\nPut it on this disk of this computer.  The disk you pick is ERASED."),
+                (0..4).map(|i| o(&item(i))).collect(),
+                Some(0),
+            );
+            r.after = o("Already used: a\nAlready used: b\nAlready used: c\nNot offered: this stick");
+            let mut d = Dialog::radio(&r);
+            for (i, k) in [(0, Key::Down), (1, Key::Down), (2, Key::Down), (3, Key::Up), (2, Key::Up), (1, Key::Up), (0, Key::Up)] {
+                let rs = rows(&d.canvas());
+                let shows = |t: &str| rs.iter().any(|l| l.contains(t));
+                assert!(shows(&format!("(*) disk{i} row 0")), "disk {i} of {tall} rows: {rs:#?}");
+                for row in 0..tall.min(4) {
+                    assert!(shows(&format!("disk{i} row {row}")), "disk {i} of {tall} rows, row {row}: {rs:#?}");
+                }
+                assert!(shows("The disk you pick is ERASED."), "the text above the list stays whole: {rs:#?}");
+                assert!(shows("Already used: a"), "the text under it keeps two rows: {rs:#?}");
+                d.key(k);
+            }
         }
     }
 

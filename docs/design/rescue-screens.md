@@ -106,7 +106,9 @@ location; Restore, Done and Failure have no Back.
   `w` Warnings.
 - **Lists** show as many rows as fit; a longer one scrolls with the focus,
   and shows `^ more above` and `v more below` as its first or last row,
-  only when there is more that way.
+  only when there is more that way.  An item of several rows (a disk)
+  scrolls whole, and its list is high enough to show any one of them whole
+  between the two: the lines under the list give way.
 - **Text** wraps at word boundaries to the box's 72 columns.  A long
   word (a path, a serial) never breaks: it goes on a line of its own.  Text
   views (Commands, the log, raw output, the report) never wrap: a long line
@@ -1610,7 +1612,8 @@ the KINGSTON with a shrink, and `/srv` made XFS.
 ```
 
 - Four disks still fit with one fewer "Changes" line; more than that, the
-  list scrolls (`v 1 more below`) and stays three rows high.
+  list scrolls (`v 1 more below`) and stays three rows high, or four where
+  a disk's serial has a row of its own.
 - The passphrase line doesn't say "new": bko-rescue can't tell whether
   the one typed is the old one.  It names the disks it opens instead.
 

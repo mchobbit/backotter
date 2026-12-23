@@ -49,8 +49,9 @@ pub fn list_window(n: usize, h: usize, sel: usize, top: usize) -> (usize, usize,
 }
 
 /// `list_window` for items of HS rows each: which items show in `h` rows
-/// with `sel` selected, `top` the first shown before.  An item never shows
-/// in part, unless it alone is taller than the window.
+/// with `sel` selected, `top` the first shown before.  The selected one
+/// always does.  An item never shows in part, unless it alone is taller
+/// than the window.
 pub fn items_window(hs: &[usize], h: usize, sel: usize, top: usize) -> (usize, usize, bool, bool) {
     let n = hs.len();
     if hs.iter().sum::<usize>() <= h {
@@ -75,7 +76,12 @@ pub fn items_window(hs: &[usize], h: usize, sel: usize, top: usize) -> (usize, u
             }
         }
         if count == 0 {
-            // Taller than the window: shown cut.
+            // Taller than the window: passed over on the way to `sel`,
+            // and `sel` itself shown cut.
+            if sel > top {
+                top += 1;
+                continue;
+            }
             return (top, 1, above, top + 1 < n);
         }
         if sel >= top + count {
@@ -84,6 +90,14 @@ pub fn items_window(hs: &[usize], h: usize, sel: usize, top: usize) -> (usize, u
         }
         return (top, count, above, below);
     }
+}
+
+/// The rows a window needs to show any one of items of HS rows whole,
+/// with the markers around it: all the items' rows, when that is fewer.
+pub fn items_need(hs: &[usize]) -> usize {
+    let n = hs.len();
+    let one = hs.iter().enumerate().map(|(i, h)| h + usize::from(i > 0) + usize::from(i + 1 < n)).max().unwrap_or(0);
+    one.min(hs.iter().sum())
 }
 
 pub struct List {
@@ -131,6 +145,11 @@ impl List {
 
     fn heights(&self) -> Vec<usize> {
         self.rows.iter().map(Vec::len).collect()
+    }
+
+    /// Rows that show any one item whole (`items_need`).
+    pub fn need(&self) -> usize {
+        items_need(&self.heights())
     }
 
     pub fn is_empty(&self) -> bool {
@@ -238,6 +257,65 @@ mod tests {
         assert_eq!(items_window(&[3, 3, 3], 7, 0, 0), (0, 2, false, true));
         assert_eq!(items_window(&[3, 3, 3], 7, 2, 0), (1, 2, true, false));
         assert_eq!(items_window(&[3, 3, 3], 9, 2, 0), (0, 3, false, false));
+    }
+
+    /// Every item height 1-4, list length, window 1-12, selection and top:
+    /// the selected item is in the window, whole when it fits at all, and
+    /// the markers say which way there is more.
+    #[test]
+    fn the_selected_item_always_shows() {
+        for n in 1..=5usize {
+            for code in 0..4usize.pow(n as u32) {
+                let hs: Vec<usize> = (0..n as u32).map(|i| code / 4usize.pow(i) % 4 + 1).collect();
+                // The rows items f to e take, with their markers.
+                let taken = |f: usize, e: usize| hs[f..e].iter().sum::<usize>() + usize::from(f > 0) + usize::from(e < n);
+                for h in 1..=12usize {
+                    // The layout gives a list 3 rows, or all it has.
+                    let rows = h.max(3);
+                    let whole = |sel: usize| (0..=sel).any(|f| (sel + 1..=n).any(|e| taken(f, e) <= rows));
+                    assert_eq!(items_need(&hs) <= rows, (0..n).all(whole), "items_need: {hs:?} window {h}");
+                    for sel in 0..n {
+                        let fits = whole(sel);
+                        for top in 0..n {
+                            let (f, c, above, below) = items_window(&hs, h, sel, top);
+                            let at = || format!("{hs:?} window {h} sel {sel} top {top}: {:?}", (f, c, above, below));
+                            assert!(f <= sel && sel < f + c && f + c <= n, "not shown: {}", at());
+                            assert_eq!((above, below), (f > 0, f + c < n), "the markers: {}", at());
+                            if fits {
+                                assert!(taken(f, f + c) <= rows, "cut: {}", at());
+                            } else {
+                                assert_eq!((f, c), (sel, 1), "too tall, so alone: {}", at());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The list of disks to erase, where the lines under it leave it 3 or 4
+    /// rows and each disk takes 2 or 3: the one chosen is on the screen,
+    /// with the focus, all the way down and up again.
+    #[test]
+    fn the_chosen_of_tall_items_is_drawn() {
+        for lines in ["\n  blank", "\n  blank\n  fits"] {
+            for window in [3, 4] {
+                let items: Vec<Clean> = (0..4).map(|i| o(&format!("disk{i}{lines}"))).collect();
+                let mut l = List::radio(&items, Some(0));
+                l.window = window;
+                for want in [0, 1, 2, 3, 3, 2, 1, 0] {
+                    while l.cur != Some(want) {
+                        l.key(if l.cur < Some(want) { Key::Down } else { Key::Up });
+                    }
+                    let mut c = Canvas::new(8, 80, DIALOG);
+                    l.draw(&mut c, 0, true);
+                    let d = c.dump(Lines::Ascii, true);
+                    let row = d.lines().position(|r| r.contains(&format!("(*) disk{want}")));
+                    assert!(row.is_some(), "disk{want} of {lines:?} in {window} rows: {d}");
+                    assert_eq!(c.cursor.map(|(r, _)| usize::from(r)), row, "{d}");
+                }
+            }
+        }
     }
 
     #[test]

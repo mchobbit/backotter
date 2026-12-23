@@ -1,7 +1,8 @@
 #!/bin/sh
 # bko-rescue-gui's tests, on a Linux farm host (docs/design/ui.md,
 # "Development and tests"), from a copy of the worktree, never the synced
-# testvm/:
+# testvm/ (flow-test.sh's is ~/backotter-work/rescue-gui-wt-TAG, one per
+# run; the paths are this script's own, wherever the copy is):
 #
 #   cd ~/backotter-work && WEAR_TAG=rescue-gui:RUN ./cmp-run.sh --reserve 1 2 \
 #       ~/backotter-work/rescue-gui-wt/rescue-gui/check.sh [protocol] [dialogs] [shots]

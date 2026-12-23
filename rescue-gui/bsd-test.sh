@@ -11,12 +11,15 @@
 #   rescue-gui/bsd-test.sh [HOST] [STEP ...]
 #
 # HOST: an ssh name (default: testvm/pick-host --reserve 8 6 --guest
-# freebsd15).  STEPs: bsd-guest.sh's (default: all).  The tree goes to
-# ~/backotter-work/rescue-gui-bsd-wt on the host (never sync-hosts.sh); the
-# overlay and the output to /mnt/bko-ram/rescue-gui-bsd-$TAG under
-# cmp-run.sh --reserve 8 6 as the host's user, deleted at the end.  The
-# logs, pkgs.txt (versions, sizes) and the screenshots land in
-# ~/backotter-work/rescue-gui-shots/freebsd/ here, replaced each run.
+# freebsd15).  STEPs: bsd-guest.sh's (default: all).  TAG is the run's
+# (its time and this script's pid), so two runs on one host, from any
+# sessions, never share a dir.  The tree goes to
+# ~/backotter-work/rescue-gui-bsd-wt-$TAG on the host (never
+# sync-hosts.sh); the overlay and the output to
+# /mnt/bko-ram/rescue-gui-bsd-$TAG under cmp-run.sh --reserve 8 6 as the
+# host's user; both are deleted at the end.  The logs, pkgs.txt (versions,
+# sizes) and the screenshots land in
+# ~/backotter-work/rescue-gui-shots/freebsd-$TAG/ here.
 # BSD_GUEST=freebsd14 runs on 14's build image; BSD_HOLD=1 keeps the
 # guest up afterwards until RAM_DIR/stop exists on the host (bsd-host.sh).  Exit: 1 when a step
 # failed.
@@ -26,15 +29,17 @@ cd "$top"
 host=${1:-}
 [ $# -gt 0 ] && shift
 [ -n "$host" ] || host=$(testvm/pick-host --reserve 8 6 --guest "${BSD_GUEST:-freebsd15}" --field ssh)
-tag=$(date +%Y%m%d-%H%M%S)
+tag=$(date +%Y%m%d-%H%M%S)-$$
 ram=/mnt/bko-ram/rescue-gui-bsd-$tag
-out=$HOME/backotter-work/rescue-gui-shots/freebsd
-echo "bsd-test: $host, $ram"
+wt=backotter-work/rescue-gui-bsd-wt-$tag    # (under the host's home)
+out=$HOME/backotter-work/rescue-gui-shots/freebsd-$tag
+echo "bsd-test: $host, $ram, ~/$wt"
 # On the way out, an interrupted run's bsd-host.sh too: a local ssh that
 # ends leaves the remote one running (no tty), with the guest up for
 # BSD_STEP_TIMEOUT (BSD_HOLD: for good) and the RAM dir it boots from
 # about to go.  TERM to the pid it wrote, once ps says that pid is still
-# bsd-host.sh; its EXIT trap powers the guest off; then the RAM dir goes.
+# bsd-host.sh; its EXIT trap powers the guest off; then the RAM dir and the
+# tree go.
 cleanup() {
     ssh "$host" "p=\$(cat $ram/host.pid 2>/dev/null) &&
         ps -o args= -p \$p 2>/dev/null | grep -q bsd-host.sh && {
@@ -42,18 +47,17 @@ cleanup() {
             kill -TERM \$p
             for _ in \$(seq 150); do kill -0 \$p 2>/dev/null || break; sleep 1; done
         }
-        rm -rf $ram" || true
+        rm -rf $ram ~/$wt" || true
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 rsync -aR --delete --exclude target --exclude __pycache__ \
     rescue holt/src/json.rs holt/src/bip39-english.txt testvm/rescue rescue-gui \
-    "$host:backotter-work/rescue-gui-bsd-wt/"
+    "$host:$wt/"
 rc=0
 ssh "$host" "cd ~/backotter-work && WEAR_TAG=rescue-gui:bsd-$tag ./cmp-run.sh --reserve 8 6 \
-    env ${BSD_GUEST:+BSD_GUEST=$BSD_GUEST} ${BSD_HOLD:+BSD_HOLD=$BSD_HOLD} bash ~/backotter-work/rescue-gui-bsd-wt/rescue-gui/bsd-host.sh $ram $*" || rc=$?
+    env ${BSD_GUEST:+BSD_GUEST=$BSD_GUEST} ${BSD_HOLD:+BSD_HOLD=$BSD_HOLD} bash ~/$wt/rescue-gui/bsd-host.sh $ram $*" || rc=$?
 mkdir -p "$out"
-rm -rf "${out:?}"/*
 rsync -a "$host:$ram/out/" "$out/" || true
 echo "bsd-test: summary:"
 cat "$out/summary.txt" 2>/dev/null || echo "  (none: the guest didn't get that far; $out has the serial log)"

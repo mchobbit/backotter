@@ -101,9 +101,9 @@
 # known commit where every other commit is this round's is no other build but a
 # copy of this one cut short (a binary goes before its commit file): the round
 # goes on and copies over it, and fails when the collector still has one after
-# the gather (--only left its unit out).  --replace takes
-# the name, from a build no run is testing: the other build's bin and check are
-# deleted there first (its logs stay; every build makes src and prepped again),
+# the gather (no unit of this run made it).  --replace takes the name, from a
+# build no run is testing: the other build's bin and check, or the cut copy's,
+# are deleted there first (its logs stay; every build makes src and prepped again),
 # a builder's once nothing else refuses the round, a --dist-hosts host's just
 # before its copy, when every host is asked again.  A host this round doesn't
 # use can hold another build of the name all the same, so a round ends, and so
@@ -313,15 +313,15 @@ tree_digest() {
 
 # held_by BIN: the commits a round's BIN was built from, by its binaries'
 # commit files, a line each: "restic COMMIT", "rustic COMMIT", "rustic_core
-# COMMIT" (COMMIT ? for a binary with no commit file).  Nothing for no BIN, or
-# no binary in it.  (The Mac runs it on the hosts, over ssh, from this text.)
+# COMMIT" ("restic ? OS/NAME" for a binary with no commit file).  Nothing for no
+# BIN, or no binary in it.  (The Mac runs it on the hosts, over ssh, from this text.)
 held_by() {
-    local f t c
+    local f t c o
     for f in "$1"/*/restic-bko "$1"/*/rustic-bko; do
         [[ -f $f ]] || continue
-        t=${f##*/} t=${t%-bko}
+        t=${f##*/} t=${t%-bko} o=${f#"$1"/}
         c=$(sed -n -e "1s/^\([^ ,]*\).*/$t \1/p" -e '2s/^\(rustic_core [^ ,]*\).*/\1/p' "${f%/*}/$t-commit" 2>/dev/null)
-        echo "${c:-$t ?}"
+        echo "${c:-$t ? $o}"
     done | LC_ALL=C sort -u
 }
 # held_sums BIN: the binaries its SHA256SUMS files list (an arm64 host's has only
@@ -335,16 +335,17 @@ held_sums() {
 }
 # held_not LINES: held_by's lines (stdin) that aren't among LINES, this round's;
 # status 1 when there are none.  No known commit is never the same one, but beside
-# this round's commits alone it is a copy of the round cut short: no line then.
+# this round's commits alone it is a copy of the round cut short: no line then,
+# but with --replace, which clears that too.
 held_not() {
     local l o mine
-    l=$(cat) mine=$(grep -v ' ?$' <<<"$1")
+    l=$(cat) mine=$(grep -v ' ? ' <<<"$1")
     o=$(grep -vxF -- "$mine" <<<"$l")
-    ! grep -qxF -- "$mine" <<<"$l" || grep -qv ' ?$' <<<"$o" || return 1
+    [[ $replace == yes ]] || ! grep -qxF -- "$mine" <<<"$l" || grep -qv ' ? ' <<<"$o" || return 1
     grep . <<<"$o"
 }
 # held_text: held_by's lines (stdin) as a phrase, for a message.
-held_text() { sed -e 's/^\([^ ]* .\{12\}\).*/\1/' -e 's/ ?$/ of no known commit/' | paste -s -d , - | sed 's/,/, /g'; }
+held_text() { sed -e 's/^[^ ]* ? \(.*\)/\1 of no known commit/' -e t -e 's/^\([^ ]* .\{12\}\).*/\1/' | paste -s -d , - | sed 's/,/, /g'; }
 
 dry=no hosts=all only="" mode=mac dist="" distonly=no arch=amd64 units=""
 split=deal hosts_given=no collector="" replace=no
@@ -656,8 +657,8 @@ Give it a name of its own, or --replace to delete the other build there."
         for n in $(hosts_names); do
             [[ $n != "$src_name" ]] || continue
             l=$(holds "$(hostof "$n")") || { deaf+=", $n"; continue; }
-            x=$(grep -v '^sum ' <<<"$l" | held_not "$ours" | held_text)
-            [[ -n $x ]] || x=$(grep ' ?$' <<<"$l" | held_text | sed 's/..*/a copy cut short (&)/')
+            x=$(grep -v '^sum ' <<<"$l" | replace=no held_not "$ours" | held_text)
+            [[ -n $x ]] || x=$(grep ' ? ' <<<"$l" | held_text | sed 's/..*/a copy cut short (&)/')
             [[ -n $x ]] || ! awk '$1 != "sum" { next } NR == FNR { m[$3] = $2; next }
                 $3 in m && m[$3] != $2 { d = 1 } END { exit !d }' <(echo "$mine") - <<<"$l" || x="the same commits, other binaries"
             [[ -z $x ]] || left+="  $n: $x"$'\n' to+=",$n"
@@ -1002,9 +1003,20 @@ guest_size && echo \"\$GUEST_CPUS \$GUEST_MEMORY \$GUEST_SIZE_WHY\"") && [[ -n $
             [[ $h == "$src_name" ]] && continue
             gather_one "$h" || rc=1
         done
-        # No SHA256SUMS over a copy cut short that this round didn't make again.
-        if cut=$(holds "$src_ssh" | grep ' ?$' | held_text); then
-            log "FAILED: $src_name:$rbin still has a copy cut short ($cut): build it again too (without --only)"
+        # No SHA256SUMS over a copy cut short that this run didn't make again,
+        # nor while the collector doesn't say whether it has one.
+        if ! cut=$(holds "$src_ssh"); then
+            log "FAILED: can't ask $src_name what it holds as round$round (ssh $src_ssh): the round isn't summed or copied"
+            rc=1
+        elif cut=$(grep ' ? ' <<<"$cut"); then
+            # Every unit of its arch makes it, but for a directory that no unit has.
+            how=${only:+ without --only}
+            case $arch in
+                amd64) ! grep -q -e '-arm64/' <<<"$cut" ;;
+                arm64) ! grep -qv -e '-arm64/' <<<"$cut" ;;
+            esac || how+="${how:+ and} with --arch all"
+            log "FAILED: $src_name:$rbin still has a copy cut short ($(held_text <<<"$cut")):" \
+                "run it again${how:+$how, and if it is still there then,} with --replace${how:+ too}, which deletes round$round there first"
             rc=1
         else
             ssh -o BatchMode=yes "$src_ssh" \

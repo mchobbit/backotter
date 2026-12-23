@@ -107,15 +107,27 @@ if [[ -f $L/boot.fail ]]; then add FAIL "guest boots" "$(cat $L/boot.fail) ($L/v
 # roundtrip.sh's sections, per need, across the four directions (and the
 # four restores again in a fresh boot, where the section exists there).
 declare -A JUDGED=()  # per run: the sections a need was judged by
-sect() {  # NEED SECTION-REGEX [again]
+# roundtrip.sh skips a section whose feature a tool lacks (by its snapshot or its
+# version) and says PASS all the same.  "ran RUN...": a need of these runs alone, each
+# of which must have come to the section's own "identical (N lines)" or "yes".
+unjudged() {  # RUN SECTION-REGEX: why it didn't; nothing where it did, each time the section came up
+    LC_ALL=C awk -v re="$2" '/^== / { if (t != "") exit; if ($0 ~ re) { t = $0; n++ } }
+        /^(yes$|identical \([1-9])/ { t = "" }
+        /^skipped/ && t != "" { t = $0 }
+        END { if (t != "") print t; else if (!n) print "no such section in the log" }' "$L/rt-$1.log"
+}
+sect() {  # NEED SECTION-REGEX [again | ran RUN...]
     local need=$1 re=$2 bad="" d v runs=$DIRS
     [[ ${3:-} == again ]] && runs="$DIRS $(for d in $DIRS; do echo -n "$d-again "; done)"
+    [[ ${3:-} == ran ]] && runs="${*:4}"
     for d in $runs; do
         JUDGED[$d]+="${JUDGED[$d]:+|}$re"
         v=$(rtv $d)
         [[ -n $v ]] || { bad="$bad $d:no-verdict"; continue; }
         if [[ $v == "roundtrip: FAIL"* ]] && grep -qE "$re" <<<"${v#roundtrip: FAIL: }"; then
             bad="$bad $d:$(grep -oE "($re)[^;]*" <<<"$v" | head -n 1)"
+        elif [[ ${3:-} == ran ]] && v=$(unjudged $d "$re") && [[ -n $v ]]; then
+            bad="$bad $d:not judged: ${v#== }"
         fi
     done
     if [[ -z $bad ]]; then add PASS "$need" "roundtrip.sh, $(wc -w <<<"$runs") runs, fresh ZFS datasets"
@@ -124,11 +136,12 @@ sect() {  # NEED SECTION-REGEX [again]
 sect "File contents, types, sizes, modes (set-id, sticky), owners incl. no-name, links, ns atime/mtime, symlinks and their times, FIFO, non-UTF-8 names, NFSv4 ACLs, system attributes, named attributes (main listing)" "compare \(" again
 sect "Creation times (crtime, unix.birthtime)" "creation times" again
 sect "Named attribute files' own owner, mode, times, ACL (illumos.xattr_meta)" "attribute files" again
-sect "A named attribute file's SID owner and group, where rustic restores (illumos.xattr_meta owner_sid, group_sid)" "attribute file's SID owner" again
-sect "Named attribute files' owners as the restore sets owners, where rustic restores (none under --no-ownership, by name with their file)" "as the restore sets owners"
+sect "A named attribute file's SID owner and group, where both tools are rustic, in the same boot and in a fresh one (illumos.xattr_meta owner_sid, group_sid)" "attribute file's SID owner" ran rustic-rustic rustic-rustic-again
+sect "Named attribute files' owners as the restore sets owners, where rustic restores (none under --no-ownership, by name with their file)" "as the restore sets owners" ran rustic-rustic restic-rustic
+sect "An ACL entry, system attributes and a ZFS project given after the backup are gone after a restore in place, where rustic restores (aclmode=passthrough; a second --exact sets nothing)" "given after the backup" ran rustic-rustic restic-rustic
 sect "SID owners and SID ACL entries (same boot, after idmap restart, and in a fresh boot)" "SID owners" again
 sect "System attributes cleared from a new file's default (noarchive, noav_modified)" "system attributes off" again
-sect "ZFS project IDs" "ZFS project" again
+sect "ZFS project IDs" "ZFS project IDs" again
 sect "Hard links (one inode)" "hard links" again
 sect "Sockets skipped (no node, no restore, no message)" "socket" again
 sect "Sparse file marked and restored with no more blocks" "sparse"

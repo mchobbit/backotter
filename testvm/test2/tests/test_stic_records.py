@@ -647,6 +647,30 @@ class Roundtrip(unittest.TestCase):
     AGAIN = [d + "-again" for d in DIRS]
     NODES = "Both tools' snapshots node-identical (roundtrip tree)"
     ELSE = "Nothing else failed in roundtrip.sh"
+    # illumos' sections that it skips where a tool lacks the feature: the need of each, and the runs that must have come to it.
+    SID = "an attribute file's SID owner and group (illumos.xattr_meta owner_sid, group_sid)"
+    OWNERS = "extended attributes' owners as the restore sets owners: none under --no-ownership, by name with their file (ForkAudit1 G5-01)"
+    RESET = ("an ACL entry, system attributes and a ZFS project given after the backup are gone after a restore in place "
+             "(aclmode=passthrough), and a second --exact sets nothing (ForkAudit1 G5-02, G5-08)")
+    OVER = " (over an existing tree)"
+    SKIPS = {SID: ("A named attribute file's SID owner and group, where both tools are rustic", ("rustic-rustic", "rustic-rustic-again")),
+             OWNERS: ("Named attribute files' owners as the restore sets owners, where rustic restores", ("rustic-rustic", "restic-rustic")),
+             RESET: ("An ACL entry, system attributes and a ZFS project given after the backup are gone", ("rustic-rustic", "restic-rustic"))}
+
+    def skippable(self, run, lost=()):
+        """What RUN's log says of those sections, in roundtrip.sh's words; LOST: the ones a tool has no feature for any more."""
+        t = (TESTVM / "compare/illumos/roundtrip.sh").read_text(encoding="utf-8")
+        title, why = re.search(r'echo "(== an attribute file.s SID owner and group)\$x(: skipped [^"]*)"', t).groups()
+        old = re.search(r'g5_old="(skipped: [^"]*)"', t)[1].replace("$g5v", "0.12.0")
+        restic = dict(zip((self.OWNERS, self.RESET), re.findall(r'echo "(skipped: restic-bko [^"]*)"', t)))
+        out = []
+        for x in ("",) if run in self.AGAIN else ("", self.OVER):
+            ran = run in self.SKIPS[self.SID][1] and self.SID not in lost
+            out += [f"== {self.SID}{x}", "identical (1 lines)"] if ran else [title + x + why]
+            out += [f"== system attributes off by default (illumos.system_attributes){x}", "identical (6 lines)"]
+        for s in () if run in self.AGAIN else (self.OWNERS, self.RESET):
+            out += [f"== {s}"] + ([restic[s]] if run not in self.SKIPS[s][1] else [old] if s in lost else ["restore done.", "yes"])
+        return "".join(line + "\n" for line in out)
 
     def titles(self, system):
         """What SYSTEM's roundtrip.sh and rt-common.sh's rt_snapshots can say failed: (in every
@@ -658,14 +682,15 @@ class Roundtrip(unittest.TestCase):
             words = " ".join(re.findall(r'checks="([^"]*)"', t)).replace("$checks", "").split()
             self.assertLess(set(arms), set(words))
             named = [n for n in named if n != "$t$x"] + [arms.get(w, w) + "$x" for w in words]
-        both = [n[:-2] + x for n in named if n.endswith("$x") for x in ("", " (over an existing tree)")]
+        both = [n[:-2] + x for n in named if n.endswith("$x") for x in ("", self.OVER)]
         self.assertEqual([n for n in named if "$" in re.sub(r"\$x$", "", n)], [])     # else a title is not what it says
         node = re.search(r'^ *rt_t="(snapshot nodes of )', (TESTVM / "compare/rt-common.sh").read_text(encoding="utf-8"), re.M)[1]
         return ([n for n in named if not n.endswith("$x")] + both, [node + "/root/bko-rt, restic-bko against rustic-bko"],
                 [n[:-2] for n in named if n.endswith("$x")] + ["restore", "no message about the socket from either tool (backups, restores)"])
 
-    def needs(self, guest, failed, last=None):
-        """(the needs that FAIL, {need: detail}); FAILED: {run: its titles}, LAST: {run: its log's end}."""
+    def needs(self, guest, failed, last=None, said=None):
+        """(the needs that FAIL, {need: detail}); FAILED: {run: its titles}, LAST: {run: its log's end},
+        SAID: {run: its log of the sections in SKIPS}."""
         t = text(guest, "check.sh")
         needs = t[t.index("out=()\n"):t.index("# extra.sh\nex() {")]
         if guest in self.FREEBSD:
@@ -673,7 +698,8 @@ class Roundtrip(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             for run in self.DIRS + (self.AGAIN if guest in self.ILLUMOS else []):
                 end = "roundtrip: " + ("FAIL: " + "; ".join(failed[run]) if run in failed else "PASS")
-                Path(d, f"rt-{run}.log").write_text("== snapshot nodes of /root/bko-rt\nidentical\n" + (last or {}).get(run, end) + "\n")
+                skippable = (said or {}).get(run) or (self.skippable(run) if guest in self.ILLUMOS else "")
+                Path(d, f"rt-{run}.log").write_text("== snapshot nodes of /root/bko-rt\nidentical\n" + skippable + (last or {}).get(run, end) + "\n")
             r = subprocess.run([BASH, "-c", 'set -uo pipefail; L=.\n' + "".join(re.findall(r"^DIRS=.*\n", t, re.M))
                                 + needs + "printf '%s\\n' \"${out[@]}\"\n"],
                                cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
@@ -685,18 +711,19 @@ class Roundtrip(unittest.TestCase):
         every, cross, again = self.titles("illumos")
         self.assertGreater((len(every), len(again)), (30, 10))
         self.assertEqual([n for n in every + cross + again if "; " in n], [])       # check.sh takes them apart there
-        sid = "an attribute file's SID owner and group (illumos.xattr_meta owner_sid, group_sid)"
-        owners = "extended attributes' owners as the restore sets owners: none under --no-ownership, by name with their file (ForkAudit1 G5-01)"
-        self.assertLess({sid, owners}, set(every))
+        self.assertLess(set(self.SKIPS), set(every))
         for g in self.ILLUMOS:
             with self.subTest(g, title=None):
                 self.assertEqual(self.needs(g, {})[0], [])
             with self.subTest(g, title="every one"):
-                fails, by = self.needs(g, dict({d: every + (cross if d in self.CROSS else []) for d in self.DIRS}, **{d: again for d in self.AGAIN}))
-                self.assertEqual((set(by) - set(fails), len(by)), ({self.ELSE}, 17), by[self.ELSE])
-            for title, runs, need in ((sid, ("rustic-rustic", "restic-rustic-again"), "A named attribute file's SID owner and group"),
-                                      (sid + " (over an existing tree)", ("restic-rustic",), "A named attribute file's SID owner and group"),
-                                      (owners, ("rustic-rustic",), "Named attribute files' owners as the restore sets owners"),
+                def judged(d, title):
+                    return d in self.SKIPS.get(title.replace(self.OVER, ""), ("", (d,)))[1]
+                fails, by = self.needs(g, {d: [n for n in (again if d in self.AGAIN else every + (cross if d in self.CROSS else [])) if judged(d, n)]
+                                           for d in self.DIRS + self.AGAIN})
+                self.assertEqual((set(by) - set(fails), len(by)), ({self.ELSE}, 18), by[self.ELSE])
+            for title, runs, need in (*((s, runs, need) for s, (need, runs) in self.SKIPS.items()),
+                                      (self.SID + self.OVER, ("rustic-rustic",), self.SKIPS[self.SID][0]),
+                                      ("ZFS project IDs (illumos.zfs_project, SPEC2 5.4)", ("restic-restic",), "ZFS project IDs"),
                                       ("restore", ("restic-restic-again",), "Backup and restore exit 0"), (cross[0], ("rustic-restic",), self.NODES)):
                 for run in runs:
                     with self.subTest(g, title=title, run=run):
@@ -704,12 +731,37 @@ class Roundtrip(unittest.TestCase):
                         self.assertEqual((len(fails), fails[0][:len(need)]), (1, need), fails)
                         self.assertIn(run, by[fails[0]])
 
+    def test_an_illumos_section_skipped_though_the_tools_have_it(self):
+        def judged(g, said, want):
+            fails, by = self.needs(g, {}, said=said)
+            self.assertEqual({s: by[n].split(":not judged: ")[0] for n in fails for s, (need, _) in self.SKIPS.items() if n.startswith(need)}, want)
+            self.assertEqual(len(fails), len(want), fails)
+            return by
+        for g in self.ILLUMOS:
+            for i in (0, 1):                    # each section skipped in one of its runs
+                want = {s: runs[i] for s, (_, runs) in self.SKIPS.items()}
+                by = judged(g, {run: self.skippable(run, [s for s in want if want[s] == run]) for run in want.values()}, want)
+                self.assertEqual(sorted(x.split(":not judged: ")[1].split(" (")[0] for x in by.values() if ":not judged: " in x),
+                                 ["an attribute file's SID owner and group: skipped"] + ["skipped: this rustic-bko"] * 2)
+            # Skipped over the existing tree alone; told only at the section's end (0.12.0+backotter.1); not in the log at all.
+            run, other = "rustic-rustic", "restic-rustic"
+            ran = self.skippable(run)
+            over = next(x for x in self.skippable(run, self.SKIPS).splitlines() if f"{self.OVER}: skipped" in x)
+            half = ran.replace(f"== {self.SID}{self.OVER}\nidentical (1 lines)", over).replace("\nyes\n", "\nskipped: this rustic-bko\n", 1)
+            gone = self.skippable(other).replace(f"== {self.RESET}\nrestore done.\nyes\n", "")
+            by = judged(g, {run: half, other: gone}, {self.SID: run, self.OWNERS: run, self.RESET: other})
+            self.assertIn(f"{other}:not judged: no such section in the log", by.values())
+            # Nothing compared, and a section cut short.
+            judged(g, {run: ran.replace("identical (1 lines)", "identical (0 lines)").replace("restore done.\nyes\n", "restore done.\n")},
+                   dict.fromkeys(self.SKIPS, run))
+
     def test_an_illumos_section_no_need_looks_for(self):
         new = "a section added to it later"
         for g in self.ILLUMOS:
-            fails, by = self.needs(g, {"restic-rustic": ["restore", new], "rustic-restic-again": [new, "sparse: none of --again's"]})
-            self.assertEqual((fails, by[self.ELSE]), (["Backup and restore exit 0", self.ELSE],
-                                                      f"restic-rustic:{new}; rustic-restic-again:{new}; rustic-restic-again:sparse: none of --again's;"))
+            # (The SID's is not looked for where restic backs up.)
+            fails, by = self.needs(g, {"restic-rustic": ["restore", new, self.SID], "rustic-restic-again": [new, "sparse: none of --again's"]})
+            self.assertEqual((fails, by[self.ELSE]), (["Backup and restore exit 0", self.ELSE], f"restic-rustic:{new}; restic-rustic:{self.SID}; "
+                                                      f"rustic-restic-again:{new}; rustic-restic-again:sparse: none of --again's;"))
             # A run cut short after a line of its own that is no verdict has none.
             fails, by = self.needs(g, {}, {"rustic-rustic": "roundtrip: skipped (unsupported here): chmod S+vimmutable a"})
             self.assertEqual(set(by) - set(fails), {self.NODES, self.ELSE})

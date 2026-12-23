@@ -89,6 +89,45 @@ pub(crate) fn thin_pool_own<'a>(name: &str, dev: &dyn Fn(&str) -> Option<LvDev<'
     own(name, dev, 0)
 }
 
+/// `thin_pool_own` of device D of a dump (an entry of storage's device
+/// lists); FIND gives the dump's device by its name.  By D's layer alone
+/// where it has no name.
+pub(crate) fn thin_pool_own_in<'a>(d: &'a Value, find: &dyn Fn(&str) -> Option<&'a Value>) -> bool {
+    fn view(x: &Value) -> Option<LvDev<'_>> {
+        let layer = x.at(&["dm", "lv_layer"]).and_then(Value::as_str);
+        if layer.is_none() && x.at(&["dm", "target"]).and_then(Value::as_str) != Some("lvm") {
+            return None;
+        }
+        Some(LvDev {
+            layer,
+            vg: x
+                .at(&["dm", "vg_uuid"])
+                .or_else(|| x.at(&["dm", "vg"]))
+                .and_then(Value::as_str),
+            holders: x
+                .get("holders")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .collect(),
+        })
+    }
+    let Some(name) = d.get("name").and_then(Value::as_str) else {
+        return view(d)
+            .and_then(|x| x.layer)
+            .is_some_and(|l| matches!(l, "tdata" | "tmeta" | "tpool" | "pool"));
+    };
+    let dev = |n: &str| {
+        if n == name {
+            view(d)
+        } else {
+            find(n).and_then(view)
+        }
+    };
+    thin_pool_own(name, &dev)
+}
+
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     let head = src.read_exact_at(0, 2048)?;
     let (sector, label) = (0..4)
@@ -178,7 +217,8 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
 /// their volume groups aren't in the dump.  Each PV once, though an LV's
 /// hidden layers can show its label too.  Not one in a raw volume or raw
 /// partition, which comes back byte for byte, nor what a thin pool's own
-/// devices show: a thin LV's label, or a removed one's.
+/// devices show (`thin_pool_own`: the images of a raid1 pool's data too): a
+/// thin LV's label, or a removed one's.
 pub fn unread_pvs<'a>(
     devs: impl IntoIterator<Item = &'a Value>,
     vgs: &[Value],
@@ -191,18 +231,21 @@ pub fn unread_pvs<'a>(
         .collect();
     let mut devs: Vec<&Value> = devs.into_iter().collect();
     devs.sort_by_key(|d| d.at(&["dm", "lv_layer"]).is_some());
+    let named = |n: &str| {
+        let is = |x: &&Value| x.get("name").and_then(Value::as_str) == Some(n);
+        devs.iter().copied().find(is)
+    };
     let mut out = Vec::new();
-    for d in devs {
+    for &d in &devs {
         let st = |k: &str| d.at(&["content", k]).and_then(Value::as_str);
         let Some(why) = st("metadata_error").filter(|e| ![EMPTY, IGNORED].contains(e)) else {
             continue;
         };
-        let pool = matches!(
-            d.at(&["dm", "lv_layer"]).and_then(Value::as_str),
-            Some("tdata" | "tmeta" | "tpool" | "pool")
-        );
         // A second area may have read well.
-        if pool || st("type") != Some("LVM2_member") || st("vg_name").is_some() {
+        if st("type") != Some("LVM2_member")
+            || st("vg_name").is_some()
+            || thin_pool_own_in(d, &named)
+        {
             continue;
         }
         if let Some(u) = st("uuid") {
@@ -1209,6 +1252,29 @@ mod tests {
         for l in ["tdata", "tmeta", "tpool", "pool"] {
             assert!(names(&[layer(l)], "[]").is_empty(), "{l}");
         }
+        // And what lvm2 gives no layer under them: a raid1 pool's images, a
+        // cached one's origin.  The thin LV itself is said, and so is an
+        // image of an LV that is no pool's.
+        let lv = |name: &str, layer: &str, holders: &str| {
+            let dm = format!(r#","dm":{{"target":"lvm","vg":"g"{layer}}},"holders":[{holders}]"#);
+            dev(name, &dm, "x")
+        };
+        let under = [
+            lv("dm-0", "", r#""dm-3""#),
+            lv("dm-1", "", r#""dm-3""#),
+            lv("dm-3", r#","lv_layer":"tdata""#, r#""dm-4""#),
+            lv("dm-4", r#","lv_layer":"tpool""#, r#""dm-5""#),
+        ];
+        assert!(names(&under, "[]").is_empty());
+        let mut all = under.to_vec();
+        all.push(lv("dm-5", "", ""));
+        assert_eq!(names(&all, "[]"), ["dm-5"]);
+        let plain = [
+            lv("dm-0", "", r#""dm-2""#),
+            lv("dm-1", "", r#""dm-2""#),
+            lv("dm-2", "", ""),
+        ];
+        assert_eq!(names(&plain, "[]"), ["dm-0"]);
     }
 
     #[test]

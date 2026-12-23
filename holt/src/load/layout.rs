@@ -433,46 +433,14 @@ fn mbr_efi_entry_devices(v: &mut Value, disks: &[Disk]) {
 /// a thin LV's (its first chunk), or nothing.  lvcreate makes them (vg).
 /// A dump without `holders` gives the layers alone, as before audit D2.
 pub(crate) fn thin_pool_own<'a>(v: &'a Value, d: &'a Value) -> bool {
-    use crate::probe::lvm::LvDev;
-    fn view(x: &Value) -> Option<LvDev<'_>> {
-        let layer = x.at(&["dm", "lv_layer"]).and_then(Value::as_str);
-        if layer.is_none() && x.at(&["dm", "target"]).and_then(Value::as_str) != Some("lvm") {
-            return None;
-        }
-        Some(LvDev {
-            layer,
-            vg: x
-                .at(&["dm", "vg_uuid"])
-                .or_else(|| x.at(&["dm", "vg"]))
-                .and_then(Value::as_str),
-            holders: x
-                .get("holders")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect(),
-        })
-    }
     let dms: &'a [Value] = v
         .at(&["storage", "dm_devices"])
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
-    let Some(name) = d.get("name").and_then(Value::as_str) else {
-        return view(d)
-            .and_then(|x| x.layer)
-            .is_some_and(|l| matches!(l, "tdata" | "tmeta" | "tpool" | "pool"));
-    };
-    let dev = |n: &str| {
-        if n == name {
-            view(d)
-        } else {
-            dms.iter()
-                .find(|x| x.get("name").and_then(Value::as_str) == Some(n))
-                .and_then(view)
-        }
-    };
-    crate::probe::lvm::thin_pool_own(name, &dev)
+    crate::probe::lvm::thin_pool_own_in(d, &|n| {
+        dms.iter()
+            .find(|x| x.get("name").and_then(Value::as_str) == Some(n))
+    })
 }
 
 /// The source devices of V whose bytes load writes back as they were, and

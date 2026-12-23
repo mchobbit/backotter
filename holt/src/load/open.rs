@@ -280,11 +280,47 @@ impl Builder<'_> {
         mountpoint: bool,
         zvols: &[String],
     ) {
-        let illumos = self.fam == Some(crate::other::Family::Illumos);
-        let keep_guid = guid.is_some() && !illumos;
+        let keep_guid = guid.is_some() && self.fam != Some(crate::other::Family::Illumos);
         for (src, dev) in leaves {
             self.open_check(src, dev, keep_guid);
         }
+        let (c, hostid) = self.pool_import(name, here, guid, leaves);
+        let c = c.why(format!(
+            "ZFS pool {name}: imported from its own disks, nothing made or mounted (unless {here} is imported already){}",
+            hostid.map_or_else(String::new, |h| format!(", {}", super::commands::hostid_words(h)))
+        ));
+        self.openers.push(c);
+        for (ds, key) in keys {
+            self.openers.push(zfs_load_key(ds, key));
+        }
+        if mountpoint {
+            self.openers.push(
+                Cmd::new(&["zfs", "set", &format!("mountpoint=/{name}"), here])
+                    .why(format!("{here} mounts where {name} does, as assemble set it")),
+            );
+        }
+        let on_linux = self.fam.is_none_or(crate::other::Family::on_linux);
+        for zv in zvols.iter().filter(|_| on_linux) {
+            self.openers.push(zvol_wait(zv));
+        }
+    }
+
+    /// The import of pool NAME (HERE on this system) from its LEAVES'
+    /// devices alone, by its GUID where load gave the pool the source's
+    /// (else by name), without mounting, under --target, unless a pool
+    /// named HERE is imported already: a `sh -c`, under the source's hostid
+    /// where the dump has one (F6; that hostid given back), with no why.
+    /// The open stage's, and assemble's import again of a pool whose
+    /// source's vdevs record a `devid` or `phys_path` (`pool_rescan`).
+    pub(crate) fn pool_import(
+        &self,
+        name: &str,
+        here: &str,
+        guid: Option<&str>,
+        leaves: &[(String, String)],
+    ) -> (Cmd, Option<u64>) {
+        let illumos = self.fam == Some(crate::other::Family::Illumos);
+        let keep_guid = guid.is_some() && !illumos;
         let mut a: Vec<String> = ["zpool", "import", "-f", "-N", "-o", "cachefile=none", "-R"]
             .iter()
             .map(ToString::to_string)
@@ -319,38 +355,28 @@ impl Builder<'_> {
             ),
             None => format!("zpool list -H -o name {qh} >/dev/null 2>&1 || {import}"),
         };
-        let mut c = Cmd::new(&["sh", "-c", &script]).why(format!(
-            "ZFS pool {name}: imported from its own disks, nothing made or mounted (unless {here} is imported already){}",
-            hostid.map_or_else(String::new, |h| format!(", {}", super::commands::hostid_words(h)))
-        ));
+        let mut c = Cmd::new(&["sh", "-c", &script]);
         if hostid.is_some() {
             c = c.warns();
         }
-        self.openers.push(c);
-        for (ds, key) in keys {
-            let q = shell_quote(ds);
-            let loc = shell_quote(&format!("file://{key}"));
-            self.openers.push(
-                Cmd::new(&[
-                    "sh",
-                    "-c",
-                    &format!("[ \"$(zfs get -H -o value keystatus {q})\" = available ] || zfs load-key -L {loc} {q}"),
-                ])
-                .why(format!("ZFS encryption root {ds}: its key, the one assemble made it with")),
-            );
-        }
-        if mountpoint {
-            self.openers.push(
-                Cmd::new(&["zfs", "set", &format!("mountpoint=/{name}"), here])
-                    .why(format!("{here} mounts where {name} does, as assemble set it")),
-            );
-        }
-        let on_linux = self.fam.is_none_or(crate::other::Family::on_linux);
-        for zv in zvols.iter().filter(|_| on_linux) {
-            self.openers.push(zvol_wait(zv));
-        }
+        (c, hostid)
     }
+}
 
+/// ZFS encryption root DS's key loaded from the file KEY (the one
+/// assemble made it with), unless it is loaded already.
+pub(crate) fn zfs_load_key(ds: &str, key: &str) -> Cmd {
+    let q = shell_quote(ds);
+    let loc = shell_quote(&format!("file://{key}"));
+    Cmd::new(&[
+        "sh",
+        "-c",
+        &format!("[ \"$(zfs get -H -o value keystatus {q})\" = available ] || zfs load-key -L {loc} {q}"),
+    ])
+    .why(format!("ZFS encryption root {ds}: its key, the one assemble made it with"))
+}
+
+impl Builder<'_> {
     /// GELI: the provider read back, then `geli attach` with the key it was
     /// made with (ATTACH: assemble's own key arguments; empty asks on the
     /// terminal, text mode only), unless its .eli node is there.

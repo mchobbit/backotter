@@ -6617,6 +6617,344 @@ fn debian_grub_removable_script_runs() {
     );
 }
 
+/// zfs-vdev-devid (docs/design/zfs-vdev-devid.md): which pools are
+/// imported again by a scan.  A source vdev with a `devid` or `phys_path`
+/// (a non-empty string), in its labels' tree or in `zpool status -j`'s,
+/// at any depth (a mirror's children): yes; none, or null or empty: no.
+#[test]
+fn zfs_records_dev_strs_decides_from_the_dump() {
+    let p = |j: &str| crate::json::parse(j).unwrap();
+    let label = |vdev: &str| p(&format!(r#"{{"name":"tank","top_level_vdevs":[{vdev}]}}"#));
+    let none = p(r#"{"name":"tank","vdevs":{"vdevs":{"tank":{"vdevs":{"/dev/vda3":{"path":"/dev/vda3"}}}}}}"#);
+    let cases: [(Option<Value>, &Value, bool); 9] = [
+        (None, &none, false),
+        (Some(label(r#"{"type":"disk","path":"/dev/vda3"}"#)), &none, false),
+        (Some(label(r#"{"type":"disk","path":"/dev/vda3","devid":null,"phys_path":null}"#)), &none, false),
+        (Some(label(r#"{"type":"disk","path":"/dev/vda3","devid":"","phys_path":""}"#)), &none, false),
+        (Some(label(r#"{"type":"disk","path":"/dev/mapper/v","devid":"dm-uuid-CRYPT-LUKS2-a-v"}"#)), &none, true),
+        (Some(label(r#"{"type":"disk","path":"/dev/mapper/v","phys_path":"/dev/disk/by-uuid/7"}"#)), &none, true),
+        (
+            Some(label(r#"{"type":"mirror","children":[{"type":"disk","path":"/dev/vda3"},{"type":"disk","path":"/dev/vdb3","devid":"ata-X-part3"}]}"#)),
+            &none,
+            true,
+        ),
+        (None, &p(r#"{"name":"tank","vdevs":{"vdevs":{"tank":{"vdevs":{"/dev/vda3":{"path":"/dev/vda3","phys_path":"pci-0000:00:05.0"}}}}}}"#), true),
+        (None, &p(r#"{"name":"tank","vdevs":{"vdevs":{"tank":{"vdevs":{"/dev/vda3":{"path":"/dev/vda3","devid":null}}}},"spares":null}}"#), false),
+    ];
+    for (i, (l, pool, want)) in cases.iter().enumerate() {
+        assert_eq!(records_dev_strs(l.as_ref(), pool), *want, "case {i}");
+    }
+}
+
+/// V (a dump) with DEVID and PHYS set on its pool labels' first top-level
+/// vdev of pool POOL (at PATH below it: a mirror's child), and on the
+/// matching leaf in `zpool status -j`'s tree.
+fn with_dev_strs(v: &mut Value, pool: &str, path: &[&str], devid: &str, phys: &str) {
+    let labels = at_mut(v, &["storage", "zfs", "pools_from_labels"]);
+    let Value::Arr(ls) = labels else { panic!() };
+    let l = ls
+        .iter_mut()
+        .find(|l| l.get("name").and_then(Value::as_str) == Some(pool))
+        .unwrap();
+    let leaf = at_mut(l, &[&["top_level_vdevs", "0"][..], path].concat());
+    let Value::Obj(o) = leaf else { panic!() };
+    o.retain(|(k, _)| k != "devid" && k != "phys_path");
+    o.push(("devid".into(), devid.into()));
+    o.push(("phys_path".into(), phys.into()));
+}
+
+/// zfs-vdev-devid: on Linux, a pool whose source vdevs record a `devid` or
+/// `phys_path` is, after its reguid and its own dataset's unmount, exported
+/// (udev shown its devices again, settled) and imported again by a scan
+/// of its own devices, as open imports it (by its GUID, -N, cachefile=none,
+/// under the source's hostid, F6): a cache-file import (the restored
+/// system's first) never writes them.  The rest of the plan as before; a
+/// pool without them, or FreeBSD's, as before.
+#[test]
+fn zfs_pool_with_source_devids_is_imported_again_by_a_scan() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/debian13-zfs/src.json"
+    ))
+    .unwrap();
+    let src = crate::json::parse(&j).unwrap();
+    let h = src
+        .at(&["storage", "zfs", "pools_from_labels", "0", "hostid"])
+        .and_then(Value::as_u64)
+        .unwrap();
+    let g = src
+        .at(&["storage", "zfs", "pools_from_labels", "0", "pool_guid"])
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    let before = built_from(&j, &[]);
+    let asm0 = text(before.stage(Stage::Assemble));
+    assert!(!asm0.contains("zpool export") && !asm0.contains("zpool import"), "{asm0}");
+    let mut v = src.clone();
+    with_dev_strs(&mut v, "rpool", &[], "virtio-bkodisk-part3", "virtio-pci-0000:00:05.0");
+    let b = built_from(&v.compact(), &[]);
+    let asm = text(b.stage(Stage::Assemble));
+    let lines: Vec<&str> = asm.lines().collect();
+    let at = |w: &str| lines.iter().position(|l| l.contains(w)).unwrap_or_else(|| panic!("{w}: {asm}"));
+    let (reguid, unmount, export, import) = (
+        at(&format!("zpool reguid -g {g} rpool")),
+        at("zfs unmount"),
+        at("zpool export rpool"),
+        at("zpool import "),
+    );
+    assert!(reguid < unmount && unmount < export && export < import, "{asm}");
+    let ex = lines[export];
+    assert!(ex.contains("until udevadm settle; zpool export rpool; do"), "{ex}");
+    assert!(ex.contains("; udevadm trigger --action=change /dev/vdb3 || echo \"warning: udevadm trigger failed"), "{ex}");
+    assert!(ex.ends_with("; udevadm settle || echo \"warning: udevadm settle failed, so the pool'\\''s vdevs may get no devid or phys_path\" >&2'"), "{ex}");
+    let im = lines[import];
+    assert!(
+        im.contains(&format!("zpool import -f -N -o cachefile=none -R /mnt/bko-target -d /dev/vdb3 {g} 9>&-")),
+        "{im}"
+    );
+    assert!(im.starts_with("sh -c 'zpool list -H -o name rpool >/dev/null 2>&1 && exit 0; ho=; pb() { "), "{im}");
+    assert!(im.contains(&format!("{{ echo {h} > /sys/module/spl/parameters/spl_hostid; }}")), "{im}");
+    assert!(asm.contains("# ZFS pool rpool: imported again by a scan of its own devices, nothing mounted, so that its vdevs' labels and the restored zpool.cache record their devid and phys_path"), "{asm}");
+    assert!(b.stage(Stage::Assemble).iter().filter(|c| c.warns).count() >= 3);
+    // The same import as open's, why aside.
+    let open = text(b.stage(Stage::Open));
+    assert!(open.lines().any(|l| l == im), "{open}\n{im}");
+    // Nothing else changed: the plan is the one before, with the two steps.
+    let strip = |cs: &[Cmd]| -> Vec<String> {
+        cs.iter()
+            .map(Cmd::shell)
+            .filter(|c| !c.contains("zpool export rpool") && !c.contains("zpool import "))
+            .collect()
+    };
+    for st in [Stage::Partition, Stage::Assemble, Stage::Format, Stage::Mount, Stage::Boot, Stage::Close, Stage::Open] {
+        assert_eq!(strip(before.stage(st)), strip(b.stage(st)), "{st:?}");
+    }
+    assert_eq!(b.stage(Stage::Assemble).len(), before.stage(Stage::Assemble).len() + 2);
+    // FreeBSD: no rescan (its ZFS writes no such strings this way).
+    let mut f = v.clone();
+    if let Value::Obj(o) = at_mut(&mut f, &["os"]) {
+        o.retain(|(k, _)| k != "family");
+        o.push(("family".into(), "freebsd".into()));
+    }
+    let fb = text(built_from(&f.compact(), &[]).stage(Stage::Assemble));
+    assert!(!fb.contains("zpool export") && !fb.contains("zpool import"), "{fb}");
+}
+
+/// zfs-vdev-devid with more than one pool (Ubuntu's bpool and rpool): only
+/// the pool whose source vdevs record them is imported again; and with a
+/// mirror whose root is an encryption root (ubuntu26-zfsmirror): each of
+/// its devices shown to udev and named to the import, and its key loaded
+/// again after, before the datasets below it are made.
+#[test]
+fn zfs_rescan_is_per_pool_and_loads_the_roots_key() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/ubuntu26-zfs/src.json"
+    ))
+    .unwrap();
+    let mut v = crate::json::parse(&j).unwrap();
+    with_dev_strs(&mut v, "rpool", &[], "", "/dev/disk/by-uuid/1");
+    let asm = text(built_from(&v.compact(), &[]).stage(Stage::Assemble));
+    assert!(asm.contains("zpool export rpool;"), "{asm}");
+    assert!(!asm.contains("zpool export bpool"), "{asm}");
+    assert_eq!(asm.matches("zpool import ").count(), 1, "{asm}");
+    assert!(asm.contains(" -d /dev/vdb4 "), "{asm}");
+    assert!(!asm.contains(" -d /dev/vdb2 "), "{asm}");
+
+    let mut v = crate::json::parse(&zfsmirror_json()).unwrap();
+    with_dev_strs(&mut v, "rpool", &["children", "1"], "virtio-b-part3", "");
+    let b = zfsmirror_built(&v.compact(), &[("vda", "sdq"), ("vdb", "sdr")]);
+    let asm = text(b.stage(Stage::Assemble));
+    let lines: Vec<&str> = asm.lines().collect();
+    let at = |w: &str| lines.iter().position(|l| l.contains(w)).unwrap_or_else(|| panic!("{w}: {asm}"));
+    let (export, import, key) = (at("zpool export rpool"), at("zpool import "), at("zfs load-key -L "));
+    assert!(lines[export].contains("udevadm trigger --action=change /dev/sdq3 /dev/sdr3 ||"), "{}", lines[export]);
+    assert!(lines[import].contains(" -d /dev/sdq3 -d /dev/sdr3 "), "{}", lines[import]);
+    assert!(export < import && import < key, "{asm}");
+    assert!(lines[key].contains(&format!("keystatus rpool)\" = available ] || zfs load-key -L file://{RUN_DIR}/keys/rpool rpool")), "{}", lines[key]);
+    // Before any dataset below the root is made.
+    let first_child = at("zfs create ");
+    assert!(key < first_child, "{asm}");
+}
+
+/// zfs-vdev-devid review: the rescan's first step fails only when the
+/// export does.  udev's trigger and settle after it (udevadm missing, or
+/// its queue busy past settle's timeout) are warnings, so an exported pool
+/// always goes on to the import; an export that keeps failing (busy) ends
+/// the step 1, after settled_loop's tries, the pool still imported.
+#[test]
+fn zfs_rescan_export_step_fails_only_on_the_export() {
+    let mut v = corpus_dump("debian13-zfs");
+    with_dev_strs(&mut v, "rpool", &[], "virtio-bkodisk-part3", "");
+    let b = built_from(&v.compact(), &[]);
+    let script = b
+        .stage(Stage::Assemble)
+        .iter()
+        .find(|c| c.argv.len() == 3 && c.argv[2].contains("zpool export rpool"))
+        .map(|c| c.argv[2].clone())
+        .unwrap();
+    let t = crate::testutil::TempDir::new("zfs-rescan-export");
+    let (r, tmp) = (t.path().join("root"), t.path().join("tmp"));
+    std::fs::create_dir_all(&r).unwrap();
+    let log = t.path().join("calls");
+    let rec = |ret: &str| format!("echo \"$(basename \"$0\") $*\" >> {}; {ret}", log.display());
+    // udevadm fails every time (settle and trigger); the export works.
+    let udev_fails = fakes(
+        t.path(),
+        &[("udevadm", rec("exit 1")), ("zpool", rec("exit 0")), ("sleep", ":".into())],
+    );
+    for sh in shells() {
+        let _ = std::fs::remove_file(&log);
+        let o = run_script_in(&sh, &script, &udev_fails, &r, &tmp, None);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert!(o.status.success(), "{sh:?}: {err}");
+        assert!(err.contains("warning: udevadm trigger failed"), "{sh:?}: {err}");
+        assert!(err.contains("warning: udevadm settle failed"), "{sh:?}: {err}");
+        let calls = std::fs::read_to_string(&log).unwrap();
+        assert_eq!(calls.matches("zpool export rpool").count(), 1, "{calls}");
+        assert!(calls.trim_end().ends_with("udevadm settle"), "{calls}");
+    }
+    // The export fails every try: the step fails, and runs no udev step after.
+    let busy = fakes(
+        t.path(),
+        &[("udevadm", rec("exit 0")), ("zpool", rec("exit 1")), ("sleep", ":".into())],
+    );
+    let _ = std::fs::remove_file(&log);
+    let o = run_script(&script, &busy, &r, &tmp, None);
+    assert_eq!(o.status.code(), Some(1));
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(calls.matches("zpool export rpool").count(), 5, "{calls}");
+    assert!(!calls.contains("udevadm trigger"), "{calls}");
+}
+
+/// zfs-vdev-devid review, the rescan's import in its other forms: (a) a
+/// pool renamed here (the system load runs on has an rpool) is imported
+/// as `-t GUID HERE`, its root's key loaded under HERE, and both come
+/// before the `zfs set mountpoint=/NAME HERE` of a pool whose own
+/// mountpoint isn't local; (b) with no pool GUID in the dump it is imported
+/// by its name; (c) with no source hostid, with no F6 wrapper.
+#[test]
+fn zfs_rescan_import_renamed_no_guid_no_hostid() {
+    let lines_of = |b: &Built| text(b.stage(Stage::Assemble));
+    let find = |asm: &str, w: &str| -> usize {
+        asm.lines().position(|l| l.contains(w)).unwrap_or_else(|| panic!("{w}: {asm}"))
+    };
+    // (a)
+    let mut v = crate::json::parse(&zfsmirror_json()).unwrap();
+    with_dev_strs(&mut v, "rpool", &[], "virtio-a-part3", "");
+    let g = v
+        .at(&["storage", "zfs", "pools_from_labels", "0", "pool_guid"])
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    if let Value::Arr(ds) = at_mut(&mut v, &["storage", "zfs", "tools", "datasets"]) {
+        let root = ds
+            .iter_mut()
+            .find(|d| d.get("name").and_then(Value::as_str) == Some("rpool"))
+            .unwrap();
+        *at_mut(root, &["properties", "mountpoint", "source"]) = "default".into();
+    }
+    let l = Layout::from_json(v).unwrap();
+    let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    let m = Mapping {
+        pairs: vec![("vda".into(), "sdq".into()), ("vdb".into(), "sdr".into())],
+        pool_names: vec![("rpool".into(), "rpool_bko".into())],
+        ..Mapping::default()
+    };
+    let b = build(&l, &o, &m);
+    let asm = lines_of(&b);
+    let (export, import, key, set_mp) = (
+        find(&asm, "zpool export rpool_bko;"),
+        find(&asm, "zpool import "),
+        find(&asm, "zfs load-key -L "),
+        find(&asm, "zfs set mountpoint=/rpool rpool_bko"),
+    );
+    assert!(export < import && import < key && key < set_mp, "{asm}");
+    let al: Vec<&str> = asm.lines().collect();
+    assert!(al[import].starts_with("sh -c 'zpool list -H -o name rpool_bko >/dev/null 2>&1 && exit 0; "), "{}", al[import]);
+    assert!(al[import].contains(&format!(" -d /dev/sdq3 -d /dev/sdr3 -t {g} rpool_bko 9>&-")), "{}", al[import]);
+    assert!(al[key].ends_with(&format!("zfs load-key -L file://{RUN_DIR}/keys/rpool rpool_bko'")), "{}", al[key]);
+    assert!(!asm.contains("zpool export rpool;") && !asm.contains(" rpool'\n"), "{asm}");
+
+    // (b) and (c), on debian13-zfs.
+    let base = || {
+        let mut v = corpus_dump("debian13-zfs");
+        with_dev_strs(&mut v, "rpool", &[], "virtio-bkodisk-part3", "");
+        v
+    };
+    let import_of = |v: &Value| -> String {
+        let asm = lines_of(&built_from(&v.compact(), &[]));
+        asm.lines()
+            .find(|l| l.contains("zpool import "))
+            .unwrap_or_else(|| panic!("{asm}"))
+            .to_string()
+    };
+    let mut no_guid = base();
+    if let Value::Obj(o) = at_mut(&mut no_guid, &["storage", "zfs", "pools_from_labels", "0"]) {
+        o.retain(|(k, _)| k != "pool_guid");
+    }
+    if let Value::Obj(o) = at_mut(&mut no_guid, &["storage", "zfs", "tools", "imported_pools", "0", "properties"]) {
+        o.retain(|(k, _)| k != "guid");
+    }
+    let asm = lines_of(&built_from(&no_guid.compact(), &[]));
+    assert!(!asm.contains("zpool reguid"), "{asm}");
+    let im = import_of(&no_guid);
+    assert!(im.contains(" -d /dev/vdb3 rpool 9>&-"), "{im}");
+    assert!(im.contains("/sys/module/spl/parameters/spl_hostid"), "{im}");
+
+    let mut no_hostid = base();
+    without_label_hostid(&mut no_hostid);
+    let g = no_hostid
+        .at(&["storage", "zfs", "pools_from_labels", "0", "pool_guid"])
+        .and_then(Value::as_str)
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        import_of(&no_hostid),
+        format!("sh -c 'zpool list -H -o name rpool >/dev/null 2>&1 || zpool import -f -N -o cachefile=none -R /mnt/bko-target -d /dev/vdb3 {g}'")
+    );
+}
+
+/// zfs-vdev-devid review: a pool's spare or cache device is shown to udev
+/// and named to the import with its other devices.  (A file vdev isn't
+/// planned at all: `leaf` refuses a path that isn't a layout device.)
+#[test]
+fn zfs_rescan_names_spare_and_cache_devices() {
+    for k in ["spares", "l2cache"] {
+        let mut v = corpus_value("proxmox9-mirror");
+        without_label_hostid(&mut v);
+        let pool = at_mut(&mut v, &["storage", "zfs", "tools", "imported_pools", "0", "vdevs"]);
+        *at_mut(pool, &["vdevs", "rpool", "vdevs"]) = crate::json::parse(
+            r#"{"/dev/vda3": {"name": "/dev/vda3", "vdev_type": "disk", "path": "/dev/vda3", "devid": "virtio-a-part3"}}"#,
+        )
+        .unwrap();
+        *at_mut(pool, &[k]) = crate::json::parse(&format!("{{{}}}", leaf3("vdb"))).unwrap();
+        let b = zfsmirror_built(&v.compact(), &[("vda", "vda"), ("vdb", "vdb")]);
+        assert!(b.problems.is_empty(), "{k}: {:?}", b.problems);
+        let asm = text(b.stage(Stage::Assemble));
+        let ex = asm.lines().find(|l| l.contains("zpool export rpool;")).unwrap_or_else(|| panic!("{k}: {asm}"));
+        assert!(ex.contains("udevadm trigger --action=change /dev/vda3 /dev/vdb3 ||"), "{k}: {ex}");
+        let im = asm.lines().find(|l| l.contains("zpool import ")).unwrap();
+        assert!(im.contains(" -d /dev/vda3 -d /dev/vdb3 "), "{k}: {im}");
+    }
+}
+
+/// zfs-vdev-devid review: illumos' dumps record devid and phys_path, but
+/// its load makes no rescan (illumos' ZFS writes them at its own import).
+#[test]
+fn zfs_rescan_not_on_illumos() {
+    let v = corpus_dump("omnios58");
+    let pool = v.at(&["storage", "zfs", "tools", "imported_pools", "0"]).unwrap();
+    let labels = v.at(&["storage", "zfs", "pools_from_labels", "0"]);
+    assert!(records_dev_strs(labels, pool));
+    let b = zfsmirror_built(&v.compact(), &[("c3t0d0", "sdq")]);
+    let asm = text(b.stage(Stage::Assemble));
+    assert!(asm.contains("zpool create "), "{asm}");
+    assert!(!asm.contains("zpool export") && !asm.contains("zpool import"), "{asm}");
+}
+
 /// The value at PATH (keys and indexes) in V.
 fn at_mut<'v>(v: &'v mut Value, path: &[&str]) -> &'v mut Value {
     path.iter().fold(v, |v, k| match v {

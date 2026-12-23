@@ -27,6 +27,10 @@ const ANSWERED: &[ProblemCode] = &[
     ProblemCode::ZfsNotImported,
 ];
 
+/// The code of what a restore only asks about, `--accept-empty` the answer:
+/// an LV the dump couldn't activate, which setup can't leave out.
+pub const ASKED: &str = "load_asks";
+
 /// What the dump warns of.
 pub fn warnings(layout: &Value) -> Vec<String> {
     layout
@@ -65,7 +69,11 @@ pub fn refused(layout: &Value, devs: &[Dev], setup: &Setup<'_>) -> Refusals {
                 coverage::way_out(d, devs),
             ),
             None => r.add(
-                "load_refuses",
+                if p.code == ProblemCode::LvUnread {
+                    ASKED
+                } else {
+                    "load_refuses"
+                },
                 format!("a restore would be refused: {}", p.text),
             ),
         }

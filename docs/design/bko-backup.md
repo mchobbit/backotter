@@ -502,7 +502,9 @@ root).*  Where this section left it open:
   the layout, each disk its own target, so setup knows of everything load
   can't make (firmware RAID, bcache, an XFS realtime section, an inactive
   RAID or cached LV, half an array).  Not counted: a key the restore asks
-  for, and a pool that isn't imported (the coverage check's).  A mounted
+  for, and a pool that isn't imported (the coverage check's).  An LV the
+  dump couldn't activate (`lv_unread`) is only said, as a restore takes it
+  with `--accept-empty` and setup can't leave it out.  A mounted
   file system bko-holt doesn't recognise can be left out by its partition's
   PARTUUID; the restore then asks whether it may come back empty.  Only
   said when a mounted file system is on a removable or USB disk as well as

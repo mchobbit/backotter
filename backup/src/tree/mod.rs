@@ -373,7 +373,8 @@ pub fn plan_run(layout: &Value, config: &Config) -> Result<(Plan, Vec<String>), 
 }
 
 /// `plan` for setup, which stops too on what a restore would be refused
-/// for: no backup of the machine could be restored.  A run on one already
+/// for: no backup of the machine could be restored (but what a restore only
+/// asks about, `restorable::ASKED`, is said).  A run on one already
 /// set up says it only (`plan`), as its files are worth saving all the same.
 ///
 /// # Errors
@@ -381,7 +382,9 @@ pub fn plan_run(layout: &Value, config: &Config) -> Result<(Plan, Vec<String>), 
 /// `plan`'s, and a layout load would refuse (exit 3).
 pub fn plan_restorable(layout: &Value, setup: &Setup<'_>) -> Result<Plan, Stop> {
     let (plan, mut r) = judge(layout, setup)?;
-    r.list.extend(unrestorable(layout, setup).list);
+    let refused = unrestorable(layout, setup).list.into_iter();
+    r.list
+        .extend(refused.filter(|(code, _)| *code != restorable::ASKED));
     r.result()?;
     Ok(plan)
 }
@@ -980,6 +983,44 @@ pub(crate) mod tests {
             t.ends_with("setup can't leave it out: the system has it at /var"),
             "{t}"
         );
+    }
+
+    /// QA 9: an LV the dump couldn't activate stops neither setup nor a run:
+    /// setup has no way to leave it out, and a restore takes the backup with
+    /// `--accept-empty`.  Both say so.
+    #[test]
+    fn an_lv_the_dump_could_not_read() {
+        let mut l = corpus("elementary8");
+        for (list, key) in [
+            ("fstab", "resolves_to"),
+            ("swaps", "device"),
+            ("dm_devices", "name"),
+        ] {
+            l.at_mut(&["storage", list])
+                .and_then(Value::as_array_mut)
+                .unwrap()
+                .retain(|e| e.get_str(key) != Some("dm-1"));
+        }
+        let vg = &[
+            "storage",
+            "lvm",
+            "volume_groups",
+            "0",
+            "logical_volumes",
+            "1",
+        ];
+        l.at_mut(vg).unwrap().put("active_device", Value::Null);
+        let run = plan(&l, &NONE).unwrap();
+        let of = |s: &String| s.contains("wasn't active when the dump was made");
+        assert!(
+            run.said
+                .iter()
+                .any(|s| of(s) && s.contains("--accept-empty")),
+            "{:?}",
+            run.said
+        );
+        assert_eq!(uncovered(&l, &NONE).unwrap(), []);
+        assert_eq!(plan_restorable(&l, &NONE).unwrap(), run);
     }
 
     /// QA 10: a partition with nothing bko-holt recognises on it (Windows

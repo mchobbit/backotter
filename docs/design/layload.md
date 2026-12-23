@@ -1145,7 +1145,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   path `EFI/BOOT/BOOTX64.EFI`.
 
 Exit status: 0 done, 1 a stage failed, 2 bad arguments, 3 the layout isn't
-one load supports, 4 `plan` found problems.
+one load supports, 4 `plan` found problems (nothing written), or in text
+mode `format` or `restore` was refused as its turn came, after the stages
+before it had run (holt-json.md, "Exit statuses").
 
 ## Safety
 

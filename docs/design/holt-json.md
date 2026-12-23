@@ -131,7 +131,8 @@ Read from the code, so the protocol is built on what's there.
   between a partition stage's end and a format stage's, or a restore
   stage's, on the same disk (`RUN_DIR/unformatted/HASH`, layload.md; QA 3).
 - `exec::run`: the same checks first (exit 4 on any problem, nothing
-  written); `--commit` refused under `--sysroot` or not root (exit 1);
+  written; text mode asks two of them again later, "Exit statuses"
+  below); `--commit` refused under `--sysroot` or not root (exit 1);
   `--through` skips a stage status shows done or nothing to do (no skip
   after a partition stage on an `--erase` disk); `--only` does what it's
   told, every time.  Without `--commit` each stage prints its commands.
@@ -519,7 +520,7 @@ Unchanged, plus 5 under `--json` only and 6 on Haiku:
 | 1 | a stage failed; `--commit` not allowed here; another load is running (J8) | `failed`, then `end` |
 | 2 | bad arguments, an unreadable layout, `BKO_HOLT_NO_COMMIT` refusing `--commit` | `bko-holt-error` |
 | 3 | a layout load can't take (not JSON, another format or schema, unsupported OS, another architecture) | `bko-holt-error` |
-| 4 | plan problems: nothing written | the plan with `problems`; for a writing run, `start`, `problems`, `end` |
+| 4 | plan problems: nothing written.  In text mode also when `format` or `restore`, as its turn comes, would write over a restore that finished or another backup's copy, which an md array showed only once it was made again (J10, J19): the stages before it ran, and it wrote nothing | the plan with `problems`; for a writing run, `start`, `problems`, `end` |
 | 5 | stopped on request (SIGTERM, SIGHUP or SIGINT, J7) | `end` with `stopped: true` |
 | 6 | on a system that sees a new table's partitions only once restarted (Haiku; RT14), a committed run came to a stage after partition in the boot a partition stage ran in (its restart mark, `RUN_DIR/partitioned.boot`, names the boot by its identity, kept in rootfs at `/.bko-holt-boot-id`, not by the clock), whatever the run's shape: a `--through` past partition, one that skipped partition as done, an `--only format`.  Restart, then run the same load again, which goes on (partition done, by its records in `RUN_DIR`, which Haiku keeps on the boot volume).  `--only partition` ends 0.  Text mode too, its stderr saying so | `restart_needed`, then `end` |
 | 101 | bko-holt panicked (Rust's own status) | `failed` with `internal`, then `end` (the panic hook, new under `--json`) |

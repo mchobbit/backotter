@@ -197,6 +197,9 @@ pub fn line(dev: &str, content: &Value) -> String {
         return format!("# check: {dev} is still the layout's {ty}{what} (read back by bko-holt's own probe), before it is opened\n");
     }
     let what = match ty {
+        "vfat" | "msdos" if content.get("mbr").is_some() => {
+            "with the source's FAT size, sector count, sector and cluster size"
+        }
         "vfat" | "msdos" => "with the source's FAT size, sector and cluster size",
         "swap" => "with the source's UUID, label and page size",
         "jfs" => "with the source's UUID, label and version",
@@ -296,7 +299,14 @@ pub fn differences(dev: &str, want: &Value, got: &Value) -> Vec<String> {
             shown(label(want).as_ref())
         ));
     }
-    for k in geometry(ty) {
+    // A FAT on a whole disk is told its size (commands.rs, `fat_disk_kib`),
+    // which mkfs.fat may take past the disk's end with only a warning.
+    let whole_fat: &[&str] = if matches!(ty, "vfat" | "msdos") && want.get("mbr").is_some() {
+        &["total_sectors"]
+    } else {
+        &[]
+    };
+    for k in geometry(ty).iter().chain(whole_fat) {
         let Some(w) = want.get(k).filter(|w| !w.is_null()) else {
             continue;
         };
@@ -725,6 +735,17 @@ mod tests {
             e,
             "/dev/vda1: its UUID reads back as 1234-ABCE, not the source's 1234-ABCD"
         );
+        // Its sector count: held to the source's on a whole disk only, where
+        // mkfs.fat is told it (and may go past the disk's end).
+        let bigger = content(fat::sample::fat32((1 << 20) + 2, 0x1234_abcd, "EFI"));
+        assert!(differences("/dev/vda1", &src, &bigger).is_empty());
+        let whole = with(&src, "mbr", crate::json::parse(r#"{"entries":[]}"#).unwrap());
+        let e = one(differences("/dev/sdr", &whole, &bigger));
+        assert_eq!(
+            e,
+            "/dev/sdr: its total_sectors reads back as 1048578, not the source's 1048576"
+        );
+        assert!(line("/dev/sdr", &whole).contains("sector count"));
     }
 
     #[test]

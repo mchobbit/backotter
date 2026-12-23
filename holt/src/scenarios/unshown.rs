@@ -38,11 +38,15 @@ fn lost() -> Vec<u8> {
     img
 }
 
-fn with(img: &[u8], more: impl Fn(&Tree)) -> Vec<String> {
+fn dump(img: &[u8], more: impl Fn(&Tree)) -> crate::json::Value {
     let t = luks_lvm_tree();
     t.disk("sdb", "8:16", img, 512);
     more(&t);
-    let mut w = warning_texts(&run(&t, true, FakeRunner::default()));
+    run(&t, true, FakeRunner::default())
+}
+
+fn with(img: &[u8], more: impl Fn(&Tree)) -> Vec<String> {
+    let mut w = warning_texts(&dump(img, more));
     w.retain(|w| w.starts_with("sdb"));
     w
 }
@@ -193,12 +197,21 @@ fn a_healthy_disk_or_one_in_use_as_a_whole_is_not() {
     let mut ext4 = zeroed(0, 1 << 16);
     let fs = crate::probe::ext::sample::image(0x4, 0x2 | 0x40, 0x1, "data");
     ext4[..fs.len().min(1 << 16)].copy_from_slice(&fs[..fs.len().min(1 << 16)]);
+    let v = dump(&ext4, |_| ());
+    let sdb = v.at(&["storage", "disks"]).and_then(|d| d.as_array()).unwrap();
+    let sdb = sdb.iter().find(|d| d.get_str("name") == Some("sdb")).unwrap();
+    assert_eq!(sdb.get("partition_table"), Some(&crate::json::Value::Null));
+    assert_eq!(sdb.at(&["content", "type"]).and_then(|t| t.as_str()), Some("ext4"));
     let w = with(&ext4, |_| ());
     assert!(
-        w[0].starts_with("sdb: ext4 is on the disk itself, in use by nothing here")
-            && !w[0].contains("GPT is damaged"),
+        w.len() == 2
+            && w[0].starts_with("sdb: ext4 is on the disk itself, in use by nothing here")
+            && w[0].contains("older GPT lists 1 partition, which the kernel doesn't show")
+            && w[0].contains("repair the table")
+            && !w.iter().any(|w| w.contains("GPT is damaged")),
         "{w:?}"
     );
+    assert!(w[1].contains("makes it anew, empty"), "{w:?}");
     for img in [&good, &bad] {
         for udev in ["E:ID_FS_TYPE=linux_raid_member\n", "S:zvol/tank/v\n"] {
             let w = with(img, |t| {

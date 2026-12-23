@@ -137,6 +137,10 @@ pub(crate) fn is_fat(src: &dyn ByteSource, t: &Table) -> bool {
 /// Whether the disk D of DEVS has an MBR with boot code and no entry, and
 /// nothing else that SRC, udev or the kernel's tables show: code that needs
 /// no other sector, and no filesystem's (NTFS, exFAT: no probe knows them).
+/// Load zeroes the disk's head and end and writes back the sector alone, so
+/// all else there is zero (`rest_zero`): a loader that keeps more of itself
+/// after the MBR (GRUB4DOS's grldr.mbr, Plop) isn't, nor are the partitions
+/// of a table whose entries were wiped, from sector 63 or 2048.
 fn code_only(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> bool {
     let Some(Table::Mbr(m)) = &d.table else {
         return false;
@@ -156,6 +160,23 @@ fn code_only(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> bool {
                 BootKind::Unknown | BootKind::Windows | BootKind::Syslinux
             )
         })
+        && rest_zero(src)
+}
+
+/// Whether SRC, a disk, is all zero past its first 512 bytes where load
+/// zeroes it (load/commands.rs, `zero_disk`): the rest of its first
+/// `ZERO_HEAD` bytes, and its last `ZERO_TAIL`.  A read that comes back
+/// short isn't.
+fn rest_zero(src: &dyn ByteSource) -> bool {
+    use crate::load::commands::{ZERO_HEAD, ZERO_TAIL};
+    let size = src.size();
+    let head = ZERO_HEAD.min(size);
+    let tail = size.saturating_sub(ZERO_TAIL).max(head);
+    let zero = |at: u64, end: u64| {
+        let len = usize::try_from(end.saturating_sub(at)).unwrap_or(usize::MAX);
+        len == 0 || src.read_exact_at(at, len).is_some_and(|b| is_zero(&b))
+    };
+    size >= 512 && zero(512, head) && zero(tail, size)
 }
 
 /// Gives each disk and md array of DEVS that holds something itself that,
@@ -344,20 +365,18 @@ fn signature(t: &Value) -> Option<[u8; 4]> {
 }
 
 /// Bytes 440 to 509 of the first sector of the FAT C on a whole disk
-/// (`fat_layout`): the disk signature and the entries.  One for the whole
-/// disk, of SRC bytes in sectors of SS, is for the target's HERE.
-pub(crate) fn fat_mbr(c: &Value, src: u64, here: u64, ss: u64) -> Option<Vec<u8>> {
+/// (`fat_layout`) of SRC bytes in sectors of SS: the disk signature and the
+/// entries, as the source's, on a target of any size.  The FAT keeps the
+/// source's size there (load/commands.rs, `fat_disk_kib`), and so does an
+/// entry for all of it, as on the source, and as mkfs.fat 4.2's own entry
+/// follows the FAT's size, not the disk's.
+pub(crate) fn fat_mbr(c: &Value, src: u64, ss: u64) -> Option<Vec<u8>> {
     let mbr = c.get("mbr")?;
-    let (src, here) = (src.checked_div(ss)?, here.checked_div(ss)?);
-    let mut entries = mbr.get("entries").and_then(Value::as_array)?.clone();
-    for e in &mut entries {
-        if src != here && e.get_u64_lenient("sectors") == Some(src) {
-            e.put("sectors", here.min(u64::from(u32::MAX)));
-        }
-    }
+    let src = src.checked_div(ss)?;
+    let entries = mbr.get("entries").and_then(Value::as_array)?;
     let mut out = signature(mbr)?.to_vec();
     out.extend([0, 0]);
-    out.extend(crate::load::writetable::pmbr_area(&entries, src, here).bytes);
+    out.extend(crate::load::writetable::pmbr_area(entries, src, src).bytes);
     Some(out)
 }
 

@@ -2474,6 +2474,56 @@ fn mkfs_fat_unaligned_takes_the_sources_geometry() {
     );
 }
 
+/// The review of the whole-disk FAT (V1, 2026-12-23): a FAT on a whole disk
+/// is told its size in KiB, and mkfs.fat 4.2 adds the disk's own odd
+/// 512-byte sector to it (and, without `-a`, rounds down to whole tracks),
+/// so the size it is told comes out as the source's `total_sectors` on
+/// that disk, never past it.  Rounded up (as before), a FAT of 1000003
+/// sectors made with `-a` came out 1000005 on a disk of 1000003.  Where no
+/// size can give the count, the plan says so.  The sizes and what
+/// dosfstools 4.2 makes of them were checked on image files on Bigfoot.
+#[test]
+fn mkfs_fat_on_a_whole_disk_has_the_sources_count() {
+    let kib = |total: u64, fat: u64, geo: &str, disk: Option<u64>| {
+        let c = format!(
+            r#"{{"fat_bits":32,"bytes_per_sector":512,"sectors_per_cluster":8,"fats":2,"fat_sectors":{fat},"reserved_sectors":32,"hidden_sectors":0,"total_sectors":{total}{geo},"mbr":{{"disk_signature":"5a3cf017","entries":[]}}}}"#
+        );
+        let c = crate::json::parse(&c).unwrap();
+        mkfs_fat_on("/dev/sdr", &c, disk.map(|d| d * 512)).map(|a| {
+            assert_eq!(a[..2], ["mkfs.fat", "-I"], "{a:?}");
+            let at = a.iter().position(|x| x == "/dev/sdr").unwrap();
+            assert_eq!(a.len(), at + 2, "{a:?}");
+            a[at + 1].parse::<u64>().unwrap()
+        })
+    };
+    let geo = r#","heads":16,"sectors_per_track":63"#;
+    // Unaligned (-a, its FAT no whole clusters): nothing rounded.  1000003
+    // sectors: 500001 KiB and the disk's odd sector, on a disk with one.
+    for disk in [None, Some(1_000_003), Some(2_000_001)] {
+        assert_eq!(kib(1_000_003, 1023, geo, disk), Ok(500_001), "{disk:?}");
+    }
+    assert_eq!(kib(1_000_004, 1023, geo, Some(2_000_000)), Ok(500_002));
+    // On a disk with no odd sector it is 1000002 or 1000004, never 1000003.
+    let e = kib(1_000_003, 1023, geo, Some(2_000_000)).unwrap_err();
+    assert!(e.contains("1000002 or 1000004 sectors, not 1000003"), "{e}");
+    assert!(kib(1_000_004, 1023, geo, Some(2_000_001)).is_err());
+    // Aligned, of whole 63-sector tracks: one sector more where the disk
+    // has no odd one, which mkfs.fat rounds off again.
+    assert_eq!(kib(999_999, 1024, geo, Some(999_999)), Ok(499_999));
+    assert_eq!(kib(999_999, 1024, geo, Some(2_000_000)), Ok(500_000));
+    assert_eq!(kib(999_999, 1024, geo, Some(2_000_001)), Ok(499_999));
+    // A prime count, no geometry in the dump: 1 sector to a track, which
+    // rounds nothing off.
+    assert_eq!(kib(1_000_003, 1024, "", Some(1_000_003)), Ok(500_001));
+    assert!(kib(1_000_003, 1024, "", Some(2_000_000)).is_err());
+    // A disk smaller than the FAT.
+    assert!(kib(1_000_003, 1023, geo, Some(999_999)).is_err());
+    // A FAT in a partition is told no size.
+    let part = r#"{"fat_bits":32,"bytes_per_sector":512,"sectors_per_cluster":8,"fat_sectors":1023,"total_sectors":1000003}"#;
+    let a = mkfs_fat_on("/dev/sdr1", &crate::json::parse(part).unwrap(), Some(1 << 40)).unwrap();
+    assert_eq!(a.last().map(String::as_str), Some("/dev/sdr1"));
+}
+
 /// OG4 C-LOAD (H7-09's -M, Linux): a FAT's media byte other than 0xf8 goes
 /// to mkfs.fat as the source's, in the spellings dump writes (0x-hex text,
 /// as the corpus's three 0xf0 BSD ESPs have it) and as a plain number.

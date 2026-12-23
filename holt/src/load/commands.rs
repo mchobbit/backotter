@@ -6883,7 +6883,17 @@ pub fn grub_env_block(dev: &str, vars: &Value) -> Result<Cmd, String> {
 /// an older dump, a FAT whose sector count isn't whole 63-sector tracks
 /// takes one, or it comes out short; one that is takes it on an NVMe
 /// target, or it fills its partition (F5).
+/// A FAT on a whole disk is told its size (`fat_disk_kib`), as the source's
+/// FAT's own: the disk here is the source's size (`mkfs_fat_on` for another).
 pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
+    // With no disk size, the FAT's own: its size is always one it can have.
+    mkfs_fat_on(dev, c, None).unwrap_or_default()
+}
+
+/// `mkfs_fat` for the FAT C on DEV, which for a FAT on a whole disk is a
+/// disk of DISK bytes (None: the FAT's own size); an error where mkfs.fat
+/// can't make a FAT of the source's sector count there (`fat_disk_kib`).
+pub fn mkfs_fat_on(dev: &str, c: &Value, disk: Option<u64>) -> Result<Vec<String>, String> {
     let mut a = vec!["mkfs.fat".to_string()];
     // On a whole disk.
     if c.get("mbr").is_some() {
@@ -6914,7 +6924,8 @@ pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
             a.extend([f.into(), n.to_string()]);
         }
     }
-    if let Some((heads, spt)) = fat_geometry(c, dev, unaligned) {
+    let geometry = fat_geometry(c, dev, unaligned);
+    if let Some((heads, spt)) = geometry {
         a.extend(["-g".into(), format!("{heads}/{spt}")]);
     }
     if let Some(m) = num(c, "media") {
@@ -6922,14 +6933,67 @@ pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
     }
     a.push(dev.to_string());
     // A partition has the source's size.  A disk may be bigger: the FAT, of
-    // the source's clusters, may not fill it.  In KiB: an odd sector more is
-    // rounded down to whole tracks.
-    if c.get("mbr").is_some() {
-        if let (Some(n), Some(b)) = (num(c, "total_sectors"), num(c, "bytes_per_sector")) {
-            a.push(n.saturating_mul(b).div_ceil(1024).to_string());
-        }
+    // the source's clusters, may not fill it.
+    if let Some(kib) = fat_disk_kib(c, disk, unaligned, geometry.map(|g| g.1))? {
+        a.push(kib.to_string());
     }
-    a
+    Ok(a)
+}
+
+/// The size in KiB mkfs.fat is told for the FAT C on a whole disk of DISK
+/// bytes (None: the FAT's own size), so that it has the source's
+/// `total_sectors`; None for a FAT in a partition, or one the dump has no
+/// size for.  UNALIGNED is whether mkfs.fat is told `-a`, SPT the sectors
+/// per track it is told (`fat_geometry`).
+/// mkfs.fat 4.2 makes it that many KiB and adds by itself the disk's own
+/// sectors past its last whole KiB (its `orphaned_sectors`: 1 on a disk of
+/// an odd number of 512-byte sectors); unless told `-a`, it then rounds the
+/// count down to whole tracks.  Told more than the disk has, it only warns
+/// ("block count mismatch") and makes the FAT past the disk's end (seen
+/// with dosfstools 4.2 on Bigfoot, 2026-12-23).  So a FAT of 512-byte
+/// sectors whose count and the disk's differ in being odd is told one
+/// sector more, which whole tracks of more than one sector take off again;
+/// with `-a`, or 1 sector to a track, no size gives its count: an error.
+fn fat_disk_kib(
+    c: &Value,
+    disk: Option<u64>,
+    unaligned: bool,
+    spt: Option<u64>,
+) -> Result<Option<u64>, String> {
+    if c.get("mbr").is_none() {
+        return Ok(None);
+    }
+    let (Some(n), Some(b)) = (
+        num(c, "total_sectors"),
+        num(c, "bytes_per_sector").filter(|&b| b > 0),
+    ) else {
+        return Ok(None);
+    };
+    let fat = n.saturating_mul(b);
+    let disk = disk.unwrap_or(fat);
+    if disk < fat {
+        return Err(format!(
+            "its FAT has {n} sectors of {b} bytes, more than the {disk} bytes of the disk here"
+        ));
+    }
+    let odd = (disk % 1024) / b;
+    let bytes = n.saturating_sub(odd).saturating_mul(b);
+    if n >= odd && bytes % 1024 == 0 {
+        return Ok(Some(bytes / 1024));
+    }
+    if !unaligned && spt.is_some_and(|s| s > 1 && n % s == 0) {
+        return Ok(Some(bytes.div_ceil(1024)));
+    }
+    let parity = |x: u64| if x % 2 == 1 { "an odd" } else { "an even" };
+    Err(format!(
+        "its FAT has {n} sectors, {} number, with no whole tracks to round to, and the disk here has {}, {} number: mkfs.fat 4.2 sizes a FAT in KiB and adds a disk's odd sector itself, so there it makes {} or {} sectors, not {n}; restore it to a disk with {} number of sectors",
+        parity(n),
+        disk / b,
+        parity(disk / b),
+        n.saturating_sub(1),
+        n.saturating_add(1),
+        parity(n)
+    ))
 }
 
 /// Whether mkfs.fat is given `-a` for the FAT C: the source's FAT (its
@@ -7557,19 +7621,29 @@ impl Builder<'_> {
                             .device(&src)
                             .is_none_or(|v| v.get("esp_image").is_none()) =>
                 {
-                    out.push(Cmd {
-                        argv: mkfs_fat(&dev, &c),
-                        why: Some(why),
-                        ..Cmd::default()
-                    });
-                    // On a whole disk mkfs.fat 4.2 puts a partition entry in
-                    // the FAT's first sector by its own rule, older ones none.
-                    if let Some(b) = self.layout.disk(&src).and_then(|d| {
+                    // A FAT on a whole disk: the disk here, by its size.
+                    let whole = self.layout.disk(&src);
+                    let here = whole.map(|d| {
                         let m = &self.names.mapping;
                         let here = m.target_bytes.iter().find(|(s, _)| *s == src);
-                        let here = here.map_or(d.size_bytes, |&(_, b)| b);
-                        crate::wholedisk::fat_mbr(&c, d.size_bytes, here, d.sector_size)
-                    }) {
+                        here.map_or(d.size_bytes, |&(_, b)| b)
+                    });
+                    match mkfs_fat_on(&dev, &c, here) {
+                        Ok(argv) => out.push(Cmd {
+                            argv,
+                            why: Some(why),
+                            ..Cmd::default()
+                        }),
+                        Err(e) => {
+                            self.problems.push(format!("{src}: {e}"));
+                            continue;
+                        }
+                    }
+                    // On a whole disk mkfs.fat 4.2 puts a partition entry in
+                    // the FAT's first sector by its own rule, older ones none.
+                    if let Some(b) = whole
+                        .and_then(|d| crate::wholedisk::fat_mbr(&c, d.size_bytes, d.sector_size))
+                    {
                         out.push(write_bytes(&dev, 440, &b).why(format!(
                             "{src}: the partition entries in the FAT's first sector, as the source's"
                         )));

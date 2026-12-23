@@ -2792,15 +2792,24 @@ not the content.  Now:
   run mkfs.fat without `-I`, which stops there with the disks wiped.  This one
   takes the disk as one with no table, what was tied to the partition tied to
   the disk (`Layout::from_json`), so the plan names the disk alone: `mkfs.fat
-  -I`, of the source's size on a bigger disk too, then the disk signature and
-  the entries (bytes 440 to 509) as the source's, one for the whole disk
-  being for the whole target.
+  -I`, of the source's sector count on a bigger disk too, then the disk
+  signature and the entries (bytes 440 to 509) as the source's, on a bigger
+  disk too (an entry for the whole source disk stays the FAT's size, as
+  mkfs.fat 4.2's own entry does).  mkfs.fat 4.2 is told the size in KiB and
+  adds the disk's own odd 512-byte sector, so load gives the size that comes
+  out as the source's count on the disk here (`fat_disk_kib`); where none
+  can (a count unaligned or of 1-sector tracks whose oddness differs from
+  the disk's), the plan says so and stops before any write.  The read-back
+  holds such a FAT to the source's `total_sectors` as well.
 - **An MBR with boot code, no partition and nothing else on the disk**:
   `boot_code.code_b64`, the 440 bytes (as the other systems' dumps have for
   every disk).  load writes the sector itself, not sfdisk.  Without it (an
   older dump; a boot loader with more in other sectors, as GRUB's; a disk in
-  use, or whose sector is an NTFS's, exFAT's, BitLocker's or ReFS's), the
-  disk is refused as before, as a bko-holt from before refuses a dump with it.
+  use, or whose sector is an NTFS's, exFAT's, BitLocker's or ReFS's; anything
+  but zeros in the rest of the disk's first 4 MiB or its last 1 MiB, which
+  load zeroes: another loader's later stages (GRUB4DOS's grldr.mbr, Plop),
+  the partitions of a table whose entries were wiped), the disk is refused
+  as before, as a bko-holt from before refuses a dump with it.
 
 ### Schema
 

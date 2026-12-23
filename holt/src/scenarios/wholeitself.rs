@@ -439,7 +439,8 @@ fn a_fat_on_the_disk_itself() {
             t.file(&table_record("sdr"), table_record_text(&l, d, tg, &sys));
         }
     }
-    // On a bigger disk the entry is for all of it.
+    // On a bigger disk the entry is the source's, as the FAT keeps the
+    // source's size there.
     let img = fat_disk(true);
     let v = M {
         part: Some(0),
@@ -461,8 +462,9 @@ fn a_fat_on_the_disk_itself() {
     )
     .unwrap();
     let c = &l.disk("sdb").unwrap().content;
-    let b = crate::wholedisk::fat_mbr(c, SIZE as u64, 2 * SIZE as u64, 512).unwrap();
-    assert_eq!(b[18..22], 32768u32.to_le_bytes());
+    let b = crate::wholedisk::fat_mbr(c, SIZE as u64, 512).unwrap();
+    assert_eq!(b[..], img[440..510]);
+    assert_eq!(b[18..22], 16384u32.to_le_bytes());
     // On a smaller one it doesn't fit, which is said before anything is.
     let t = Tree::new("wholeitself-small");
     t.file("/proc/self/mountinfo", "")
@@ -536,7 +538,24 @@ fn an_empty_disk_with_boot_code() {
     let grub = mbr(&crate::bootcode::samples::grub2_boot_img(1)[..440]);
     let ntfs = mbr(b"\xeb\x52\x90NTFS    ");
     let code = mbr(b"\x33\xc0\x8e");
+    // Code no probe names with more of itself after the MBR (GRUB4DOS's
+    // grldr.mbr, Plop), or the partitions of a table whose entries were
+    // wiped, from sector 63 or 2048, or something at the disk's end: load
+    // zeroes all of those and writes back the sector alone.
+    let more = |at: usize, what: &[u8]| {
+        let mut img = code.clone();
+        img[at..at + what.len()].copy_from_slice(what);
+        img
+    };
+    let stage2 = more(512, b"\xfa\xeb\x7cGRLDR");
+    let at63 = more(63 * 512, &ext4(0x33, "data")[..4096]);
+    let at2048 = more(2048 * 512, &ext4(0x33, "data")[..4096]);
+    let end = more(SIZE - 512, b"\x01");
     for mach in [
+        m(&stage2),
+        m(&at63),
+        m(&at2048),
+        m(&end),
         m(&grub),
         m(&ntfs),
         M {

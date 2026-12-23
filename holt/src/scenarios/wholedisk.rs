@@ -544,9 +544,11 @@ fn an_extended_partition_already_there_is_not_refused() {
     }
     for (on, args, refused) in [
         (&[][..], &[][..], 1),
+        (&[], &["--only", "plan"], 1),
         (&[], &["--only", "partition"], 1),
         (&[], &["--only", "format"], 0),
         (&img, &[], 0),
+        (&img, &["--only", "plan"], 0),
         (&img, &["--only", "partition"], 1),
         (&img, &["--erase", "sdq"], 1),
     ] {

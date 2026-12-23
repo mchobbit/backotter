@@ -1041,7 +1041,7 @@ impl Names<'_> {
                 return Some(n);
             }
             if let Some(p) = d.parts.iter().find(|p| p.name == src) {
-                if p.skipped {
+                if matches!(p.in_place, Some(Err(_))) {
                     // Refused only for a step that needs it: an ESP the dump
                     // kept the bytes of has none.
                     self.nowhere.borrow_mut().insert(src.to_string());
@@ -1479,13 +1479,13 @@ impl Builder<'_> {
     /// of the STAGES, `Stage::WRITING`'s.)
     fn nowhere_problem(&mut self, stages: &[&Vec<Cmd>]) {
         let mut at = self.names.nowhere.take();
-        // The disk of a partition Haiku makes none of in a table this run
-        // leaves as it is.  Such a one stops this run's own steps only.
+        // A partition that isn't in a table this run leaves as it is (Haiku):
+        // its disk, and why.  It stops this run's own steps only.
         let disks = &self.layout.disks;
         let lost = |src: &str| {
             disks.iter().find_map(|d| {
                 let p = d.parts.iter().find(|p| p.name == src)?;
-                p.skipped.then_some(d.name.as_str())
+                Some((d.name.as_str(), p.in_place.as_ref()?.as_ref().err()?))
             })
         };
         let run = self.opts.stages();
@@ -1504,9 +1504,9 @@ impl Builder<'_> {
         if at.is_empty() || !self.problems.is_empty() {
             return;
         }
-        if let Some((p, disk)) = at.iter().find_map(|p| Some((p, lost(p)?))) {
+        if let Some((p, (disk, why))) = at.iter().find_map(|p| Some((p, lost(p)?))) {
             self.problems.push(format!(
-                "{p}: Haiku makes no partition of it on /dev/{}, whose table this run leaves as it is, so its filesystem can't be made or mounted there: {}",
+                "{p}: {why} on /dev/{}, whose table this run leaves as it is, so its filesystem can't be made or mounted there: {}",
                 self.names.mapping.target_of(disk).unwrap_or_default(),
                 self.way_to_table(disk)
             ));

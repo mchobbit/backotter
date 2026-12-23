@@ -1175,7 +1175,11 @@ The tool erases disks.  So:
    `RUN_DIR/partitioned/DISK` (`/run/bko-holt` on Linux), which the stage
    writes once its commands have run (and removes before they start),
    naming the layout (host and dump time), the source disk, the target and
-   the table and partitions written.  A source disk with no table (its
+   the table and partitions written.  A partition made there since the dump
+   doesn't change that, but Haiku numbers it too: where a run leaves the
+   table as it is, each of the layout's is the one at its sectors there, and
+   a step on one that isn't there is refused (other/haiku.rs
+   `find_in_place`).  A source disk with no table (its
    content on the whole disk) has no table to check, but its target is
    wiped and zeroed by the partition stage too: named with `--erase`, it
    counts (in status, as one of the disks the stage is done on or not) only

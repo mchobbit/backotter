@@ -547,7 +547,8 @@ pub struct Mapping {
     /// (`hybrid_mbr`, load/biosboot.rs).
     pub target_bytes: Vec<(String, u64)>,
     /// Whether this run's partition stage runs (`partition_runs`), and so
-    /// writes each disk's table (load/unmakeable.rs).
+    /// writes each disk's table (load/unmakeable.rs, other/haiku.rs); of the
+    /// plan and status, given with --only too, whether the whole run's would.
     pub partition_runs: bool,
 }
 
@@ -1179,6 +1180,16 @@ pub fn partition_done(d: &Disk, t: &TargetDisk) -> bool {
                 .any(|&(n, s, len)| n == p.number && s == p.start_lba && len == p.sectors)
                 && named(p)
         })
+}
+
+/// The number, in T's table, of the partition at P's sectors: P's own, or
+/// another when the table was changed since the dump.
+pub(crate) fn number_in_place(p: &super::layout::Part, t: &TargetDisk) -> Option<u32> {
+    let there = t.table.as_ref().map(Table::extents).unwrap_or_default();
+    let at = there
+        .iter()
+        .filter(|x| (x.1, x.2) == (p.start_lba, p.sectors));
+    at.map(|x| x.0).min_by_key(|n| *n != p.number)
 }
 
 /// Where the partition stage records what it did to target disk TGT (a
@@ -3012,9 +3023,15 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     }
     release_holders(&out, &o2, &system, sys, &mut mapping);
     mapping.records = records(&out, &system, &mapping, sys, &fit);
-    mapping.partition_runs = partition_runs(&out, &o2, &system, sys, &mapping);
-    // Haiku: the entries it skips in a table this run leaves as it is.
-    crate::other::haiku::skip_in_place(&mut out, &system, &mapping);
+    let whole = Options {
+        only: o2
+            .only
+            .filter(|s| !matches!(s, Stage::Plan | Stage::Status)),
+        ..o2.clone()
+    };
+    mapping.partition_runs = partition_runs(&out, &whole, &system, sys, &mapping);
+    // Haiku: its own nodes in a table this run leaves as it is.
+    crate::other::haiku::find_in_place(&mut out, &system, &mapping);
     mapping.windows_found = windows_found(&out, &o2, &system, sys, &mapping);
     Prepared {
         system,
@@ -5604,7 +5621,7 @@ mod tests {
                 bootable: false,
                 extended: false,
                 logical: false,
-                skipped: false,
+                in_place: None,
                 content: crate::json::Value::Null,
             };
         let d = Disk {

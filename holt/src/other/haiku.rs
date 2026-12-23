@@ -9,7 +9,7 @@ use crate::bytes::FileSource;
 use crate::json::{Obj, Value};
 use crate::load::codes::{Problem, ProblemCode};
 use crate::load::layout::{Disk, Layout, Part, TableKind, device_in};
-use crate::load::target::{Mapping, System};
+use crate::load::target::{Mapping, System, number_in_place};
 use crate::parttable::Table;
 
 use crate::sys::Sys;
@@ -263,36 +263,50 @@ pub fn part_path(d: &RawDisk, n: u32, t: &Table) -> Option<String> {
     ))
 }
 
-/// The node of partition `n` of the dump's disk `d` on its target `t`, by
-/// the table load writes there: write-table refuses an entry Haiku would
-/// skip, or writes it with a boot flag it takes.  In a table this run leaves
-/// as it is Haiku still skips it (`skip_in_place`).
+/// The node of partition `n` of the dump's disk `d` on its target `t`: in a
+/// table this run leaves as it is, the one it has there (`find_in_place`);
+/// else by the table load writes: write-table refuses an entry Haiku would
+/// skip, or writes it with a boot flag it takes.
 pub fn target_path(d: &Disk, t: &str, n: u32) -> String {
-    let entries = layout_entries(d, |p| !p.skipped);
-    let leaf = leaf(&entries, n).unwrap_or_else(|| format!("part{n}"));
-    format!("{}/{leaf}", dir_of(t))
+    let part = d.parts.iter().find(|p| p.number == n);
+    let node = match part.and_then(|p| p.in_place.as_ref()) {
+        Some(there) => there.clone().ok(),
+        None => leaf(&layout_entries(d, |_| true), n),
+    };
+    let node = node.unwrap_or_else(|| format!("part{n}"));
+    format!("{}/{node}", dir_of(t))
 }
 
-/// Marks the partitions of the Haiku layout `l` that Haiku makes none of on a
-/// target whose table this run leaves as it is, mostly the source's own disk:
-/// those with no node by load's scan of it (`part_name`).
-pub(crate) fn skip_in_place(l: &mut Cow<'_, Layout>, system: &System, m: &Mapping) {
+/// Finds the partitions of the Haiku layout `l` on each target whose table
+/// this run leaves as it is, mostly the source's own disk.  Haiku numbers
+/// what is in that table now, a partition made since the dump too, so each
+/// is the one load's scan has at its place, by start and size, and not the
+/// one its number in the dump gives.
+pub(crate) fn find_in_place(l: &mut Cow<'_, Layout>, system: &System, m: &Mapping) {
     if m.partition_runs || Family::of_layout(&l.v) != Some(Family::Haiku) {
         return;
     }
     for (src, tgt) in &m.pairs {
-        let there = system.disk(tgt).map_or(&[][..], |t| &t.parts);
-        let none = |n: u32| {
-            let name = format!("{tgt}_part{n}");
-            there.iter().any(|p| p.name == name)
-        };
-        let Some(i) = l.disks.iter().position(|d| d.name == *src) else {
+        let i = l.disks.iter().position(|d| d.name == *src);
+        let (Some(i), Some(t)) = (i, system.disk(tgt)) else {
             continue;
         };
-        if l.disks[i].parts.iter().any(|p| none(p.number)) {
-            for p in &mut l.to_mut().disks[i].parts {
-                p.skipped = none(p.number);
-            }
+        // (Nothing on a blank one to take for another: a dry run of a stage
+        // after the partition stage.)
+        if t.blank() {
+            continue;
+        }
+        for p in &mut l.to_mut().disks[i].parts {
+            let there = |n| t.parts.iter().find(|x| x.partition_number == Some(n));
+            p.in_place = Some(match number_in_place(p, t).and_then(there) {
+                Some(x) => x
+                    .name
+                    .strip_prefix(&format!("{tgt}_"))
+                    .filter(|n| !n.starts_with("part"))
+                    .map(str::to_string)
+                    .ok_or("Haiku makes no partition of it"),
+                None => Err("there is no partition at its place"),
+            });
         }
     }
 }
@@ -1260,7 +1274,7 @@ mod tests {
                 ..Mapping::default()
             };
             let mut l = Cow::Owned(l);
-            skip_in_place(&mut l, &here, &m);
+            find_in_place(&mut l, &here, &m);
             let b = commands::build(&l, &load_opts(), &m);
             let on = |stage: Stage, cmd: &str| -> Vec<String> {
                 let steps = b.stage(stage).iter().map(|s| &s.argv);
@@ -1307,7 +1321,8 @@ mod tests {
 
     /// `load ARGS` of the dump V in place, on the disk IMG, of which NOW is a
     /// dump: its exit status, the volumes it makes and mounts ("mkfs 0, mkfs
-    /// 2", by their nodes), and what it says.
+    /// 2", by their nodes) or status's word on the format stage, and what it
+    /// says.
     fn in_place(v: &Value, img: &[u8], now: &Value, args: &str) -> (u8, String, String) {
         use crate::load::{Parsed, parse_args, run};
         let t = target(16, img, Some(now));
@@ -1335,6 +1350,10 @@ mod tests {
         let (code, out, err) = run(&o, &v.pretty(), &sys);
         let on = |l: &str| {
             let tool = l.split(' ').next()?;
+            if tool == "format" {
+                let words: Vec<&str> = l.split_whitespace().collect();
+                return Some(words.join(" "));
+            }
             let node = l
                 .split(' ')
                 .find_map(|w| w.strip_prefix("/dev/disk/sdq/"))?;
@@ -1348,6 +1367,166 @@ mod tests {
     fn dump_of(img: &[u8], boot: &str) -> Value {
         let (_t, sys) = haiku_on(img, &[("/boot", boot)]);
         dumped(&sys)
+    }
+
+    /// Haiku numbers a partition made since the dump, in an entry that was
+    /// empty, too, and so those after it anew (QA 28).  On a table that stays
+    /// each volume is made and mounted on the partition at its place there,
+    /// whatever its number, and never on the new one.
+    #[test]
+    fn a_partition_made_since_the_dump_is_left_alone() {
+        const HAIKU: u32 = 2048;
+        let mut wrong = Vec::new();
+        for (what, was, now, boot, made) in [
+            (
+                "GPT, between Haiku and Data",
+                gpt(&[2048, 0, 4096]),
+                gpt(&[2048, 6152, 4096]),
+                ["0", "0"],
+                "mkfs 0, mkfs 2",
+            ),
+            (
+                "GPT, before Haiku",
+                gpt(&[0, 2048]),
+                gpt(&[4096, 2048]),
+                ["0", "1"],
+                "mkfs 1",
+            ),
+            (
+                "GPT, before Haiku, nothing in it yet",
+                gpt(&[0, 2048]),
+                gpt(&[24576, 2048]),
+                ["0", "1"],
+                "mkfs 1",
+            ),
+            (
+                "MBR, before Haiku",
+                mbr(&[(1, 0x80, 0xeb, HAIKU)]),
+                mbr(&[(0, 0, 0xeb, 4096), (1, 0x80, 0xeb, HAIKU)]),
+                ["0", "1"],
+                "mkfs 1",
+            ),
+            (
+                "MBR, before Haiku and logical ones",
+                mbr(&[(1, 0x80, 0xeb, HAIKU), (2, 0, 5, 6144)]),
+                mbr(&[(0, 0, 0xeb, 4096), (1, 0x80, 0xeb, HAIKU), (2, 0, 5, 6144)]),
+                ["0", "1"],
+                "mkfs 1, mkfs 2_0, mkfs 2_1",
+            ),
+        ] {
+            let there = dump_of(&now, boot[1]);
+            let new = dump_of(&was, boot[0]);
+            for (dump, v) in [("this", &new), ("an older", &older(&new))] {
+                let root = format!("mount {}", boot[1]);
+                for (args, code, on) in [
+                    ("--only mount", 0, root.as_str()),
+                    ("--only format --erase sdq", 0, made),
+                    // (As far as boot: a dry run has restored nothing.)
+                    ("--through boot", 1, &root),
+                    ("--only status", 0, "format done"),
+                ] {
+                    let got = in_place(v, &now, &there, args);
+                    if (got.0, got.1.as_str()) != (code, on) {
+                        wrong.push(format!("{what}, {dump} bko-holt's dump, {args}: {got:?}"));
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Where the table that stays has no partition at the place of one of the
+    /// dump's, by its start and size, no other stands in for it: a step that
+    /// needs it is refused with nothing written.  Its number in the table
+    /// says nothing.
+    #[test]
+    fn a_partition_that_isnt_at_its_place_is_refused() {
+        let two = mbr(&[(0, 0x80, 0xeb, 2048), (1, 0, 0xeb, 4096)]);
+        let as_big = mbr(&[(0, 0x80, 0xeb, 2048), (1, 0, 0xef, 4096)]);
+        let was = gpt(&[2048, 4096]);
+        for (what, was, now, boot, mount, gone) in [
+            (
+                "the two change entries",
+                &was,
+                gpt(&[4096, 2048]),
+                "1",
+                "mount 1",
+                None,
+            ),
+            (
+                "Data is elsewhere",
+                &was,
+                gpt(&[2048, 6152]),
+                "0",
+                "mount 0",
+                Some("1"),
+            ),
+            (
+                "Data has another size",
+                &two,
+                as_big,
+                "0",
+                "mount 0",
+                Some("1"),
+            ),
+            (
+                "Haiku is elsewhere",
+                &was,
+                gpt(&[6152, 4096]),
+                "0",
+                "",
+                Some("0"),
+            ),
+        ] {
+            let there = dump_of(&now, boot);
+            let new = dump_of(was, "0");
+            for v in [&new, &older(&new)] {
+                let (code, on, err) = in_place(v, &now, &there, "--only mount");
+                let want = if mount.is_empty() { 4 } else { 0 };
+                assert_eq!((code, on.as_str()), (want, mount), "{what}: {err}");
+                let (code, on, err) = in_place(v, &now, &there, "--only format --erase sdq");
+                let Some(gone) = gone else {
+                    assert_eq!((code, on.as_str()), (0, "mkfs 1, mkfs 0"), "{what}: {err}");
+                    continue;
+                };
+                assert_eq!((code, on.as_str()), (4, ""), "{what}: {err}");
+                let why =
+                    format!("scsi_2_0_0_{gone}: there is no partition at its place on /dev/sdq, ");
+                assert!(
+                    err.contains(&why) && err.contains("--erase /dev/sdq"),
+                    "{what}: {err}"
+                );
+            }
+        }
+    }
+
+    /// Onto a target whose table load has yet to write, the plan and status,
+    /// asked for by name too, have the nodes of that table; so does a dry run
+    /// of one stage onto a blank disk.
+    #[test]
+    fn a_table_load_will_write_is_numbered_as_it_writes_it() {
+        const STATUS: &str =
+            "format not done (not made yet: /dev/disk/sdq/0 (befs), /dev/disk/sdq/1 (befs))";
+        let v = dump_of(&gpt(&[0, 2048, 0, 4096]), "0");
+        let blank = vec![0; 32768 * 512];
+        let other = gpt(&[24576]);
+        for (img, args, on) in [
+            (&blank, "--through plan", "mkfs 0, mkfs 1, mount 0"),
+            (&blank, "--only plan", "mkfs 0, mkfs 1, mount 0"),
+            (&blank, "--only status", STATUS),
+            (&blank, "--only format", "mkfs 0, mkfs 1"),
+            (&blank, "--only mount", "mount 0"),
+            (
+                &other,
+                "--through plan --erase sdq",
+                "mkfs 0, mkfs 1, mount 0",
+            ),
+            (&other, "--only plan --erase sdq", "mkfs 0, mkfs 1, mount 0"),
+            (&other, "--only status", STATUS),
+        ] {
+            let (code, got, err) = in_place(&v, img, &dump_of(img, "0"), args);
+            assert_eq!((code, got.as_str()), (0, on), "{args}: {err}");
+        }
     }
 
     /// A volume on an entry Haiku makes no partition of stops only a step of

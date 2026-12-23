@@ -345,6 +345,26 @@ fn unasked(layout: &Layout, o: &On<'_>, n: &Now<'_>) -> bool {
     }
 }
 
+/// Whether DEV was left out and load makes nothing on it, though the layout
+/// has its `content`: a container or a member that nothing in the layout is
+/// in.  A finished restore has none on it (status.rs).
+pub(super) fn not_made(layout: &Layout, dev: &str) -> bool {
+    let over = |sect: &str| {
+        let on = |d: &Value| {
+            d.get_str("name")
+                .is_some_and(|n| layout.slaves(n).iter().any(|x| x == dev))
+        };
+        layout.arr(&["storage", sect]).iter().any(on)
+    };
+    layout
+        .device(dev)
+        .and_then(held)
+        .is_some_and(|c| matches!(ty(c), "crypto_LUKS" | "linux_raid_member" | "LVM2_member"))
+        && !over("md_arrays")
+        && !over("dm_devices")
+        && !in_group(layout, dev)
+}
+
 /// Whether DEV is a physical volume of one of LAYOUT's volume groups.
 fn in_group(layout: &Layout, dev: &str) -> bool {
     layout

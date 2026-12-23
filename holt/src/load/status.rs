@@ -1026,6 +1026,10 @@ pub(crate) fn read_as<'a>(
         if built.md_left_out.iter().any(|d| d == name) {
             return;
         }
+        // Closed, and left out by bko-backup's setup.
+        if super::left_out::not_made(layout, name) {
+            return;
+        }
         let ty = layout
             .content(name)
             .and_then(|c| c.get("type"))

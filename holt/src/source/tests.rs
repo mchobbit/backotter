@@ -2934,9 +2934,9 @@ fn a_btrfs_built_on_a_seed_device_is_refused_for_that() {
     // FS1 on /dev/vda3 with DEVS in its chunk tree, the first HERE of them
     // plugged in too: seeds, each built on those before it.
     let refused = |devs: &[(u32, &str)], here: usize, chunks: bool| {
-        let mut all: Vec<(&str, &str, &[(u32, &str)])> = Vec::new();
+        let mut all = Vec::new();
         for (i, dev) in ["/dev/vda1", "/dev/vda2"].iter().take(here).enumerate() {
-            all.push((dev, devs[i].1, &devs[..=i]));
+            all.push((*dev, devs[i].1, &devs[..=i]));
         }
         all.push(("/dev/vda3", "FS1", devs));
         let mut disk = n("/dev/vda", "disk", "").set("serial", "S1");

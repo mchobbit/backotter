@@ -507,6 +507,34 @@ fn temp_key_removal(tmp: &str, open_as: &str, under: &str, t: &str, k: &str, sli
     )
 }
 
+/// What follows `||` after the luksAddKey of a boot key step with
+/// --key-file GIVEN (the restored key file K's keyslot, for OPEN_AS on
+/// UNDER): the step ends with luksAddKey's status, nothing after it
+/// running on a keyslot that isn't there.  GIVEN's key not opening UNDER
+/// (the plain mixed case: a format stage without --key-file, its
+/// temporary key TMP the only keyslot) is said in words, not by
+/// cryptsetup's "No key available" alone: which key, that no keyslot
+/// changed, TMP's keyslot kept while the run has it, what to do.  A
+/// luksAddKey failing for another reason (crypttab's keyslot N taken):
+/// cryptsetup's own word alone.
+pub(crate) fn given_add_failed(given: &str, under: &str, open_as: &str, k: &str, tmp: Option<&str>) -> String {
+    let (g, u) = (shell_quote(given), shell_quote(under));
+    let no_open = shell_quote(&format!(
+        "{open_as}: --key-file's key does not open {under}, so no keyslot of the restored key file {k} was added and none removed. Give --key-file {open_as}=FILE with a key that opens {under}, or run the boot stage again without --key-file, before rebooting"
+    ));
+    let still_tmp = match tmp {
+        Some(x) => format!(
+            "[ -e {} ] && echo {} >&2; ",
+            shell_quote(x),
+            shell_quote(&format!(
+                "{open_as}: the temporary key {x}'s keyslot on {under} (a format stage without --key-file made {under} with it) stays, and opens it while this run has the key: the boot stage without --key-file adds the restored key file's keyslot with it"
+            ))
+        ),
+        None => String::new(),
+    };
+    format!("{{ ak=$?; cryptsetup open --test-passphrase --key-file={g} {u} 2>/dev/null || {{ echo {no_open} >&2; {still_tmp}}}; exit \"$ak\"; }}")
+}
+
 /// The boot stage's --key-file key step (`keylink::Kept::Given`): removal
 /// of the temporary key TMP (`RUN_DIR/keys/NAME`) that a format stage run
 /// without --key-file made OPEN_AS with (luks), once the step has shown
@@ -12139,10 +12167,12 @@ impl Builder<'_> {
                     continue;
                 }
                 let (r, g, u) = (keylink::VAR, shell_quote(given), shell_quote(&under));
+                let tmp = temp_key_name(&open_as).map(|n| format!("{RUN_DIR}/keys/{n}"));
                 // A luksAddKey that fails ends the step there, with its
                 // status: nothing after it (the temporary key's removal)
-                // runs on a keyslot that isn't there.
-                let add = key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice}{slot_opts} {u} {r} || exit"));
+                // runs on a keyslot that isn't there (given_add_failed).
+                let add_failed = given_add_failed(given, &under, &open_as, &k, tmp.as_deref());
+                let add = key_test(&format!("{r}{test_slice}"), &u, ":", &format!("cryptsetup luksAddKey --key-file={g}{new_slice}{slot_opts} {u} {r} || {add_failed}"));
                 // A format stage without --key-file made the container
                 // with a temporary key (luks): once the key file's keyslot
                 // is in place (it opens UNDER, in keyslot N with crypttab's
@@ -12153,7 +12183,6 @@ impl Builder<'_> {
                 // while the key is there; none at all after a format
                 // stage with --key-file).  A recorded key file's keyslot
                 // is the dump's, not crypttab's N: any keyslot it opens.
-                let tmp = temp_key_name(&open_as).map(|n| format!("{RUN_DIR}/keys/{n}"));
                 let keep_slot = pin
                     .filter(|_| untabbed.is_none())
                     .map(|n| format!(" --key-slot={n}"))

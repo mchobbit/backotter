@@ -406,8 +406,9 @@ fn sparky_guest() {
         "{asm}"
     );
     let bt = plan_text_of(b.stage(Stage::Boot));
+    let af = super::given_add_failed("/root/disk-passphrase", &open_as(), "/dev/vdb2", "/crypto_keyfile.bin");
     assert!(
-        bt.contains(" 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb2 \"$k\" || exit ;; ")
+        bt.contains(&format!(" 2) cryptsetup luksAddKey --key-file=/root/disk-passphrase /dev/vdb2 \"$k\" || {af} ;; "))
             // --key-file's keyslot stays: only a temporary key a format
             // stage without --key-file left is removed.
             && super::removes_only_temp(&bt)

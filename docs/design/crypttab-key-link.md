@@ -171,7 +171,13 @@ documented key file is a regular file (Calamares' /crypto_keyfile.bin,
     `--key-file`'s key opens no keyslot or crypttab's keyslot N is taken,
     went on to remove the temporary key, the container's only keyslot in
     the plain mixed case: a lockout. A sh test with a failing luksAddKey
-    pins it.);
+    pins it.) `--key-file`'s key not opening the container then (the
+    plain mixed case) is said in words, not by cryptsetup's "No key
+    available" alone (`commands::given_add_failed`, review 2026-12-23):
+    no keyslot added or removed, the temporary key's keyslot kept while
+    the run has it, and to give a key that opens it or run the boot stage
+    again without `--key-file`, before a reboot; the step still ends with
+    luksAddKey's status;
   - only while TMP is there (`[ -e TMP ]`), differs from FILE (`cmp -s`:
     the temporary key given back as `--key-file` keeps its keyslot,
     which is FILE's too) and still opens the container (`cryptsetup open

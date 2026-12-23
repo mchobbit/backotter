@@ -932,6 +932,15 @@ fn given_temp_removal(tmp: &str, given: &str, name: &str, under: &str, k: &str, 
     ))
 }
 
+/// What follows `||` after the luksAddKey of a boot key step with
+/// --key-file GIVEN, inside its `sh -c '...'`, for crypttab's key file K
+/// of NAME on UNDER, its temporary key `RUN_DIR/keys/NAME`
+/// (crate::load::commands::given_add_failed).
+fn given_add_failed(given: &str, name: &str, under: &str, k: &str) -> String {
+    let tmp = format!("{}/keys/{name}", crate::sys::RUN_DIR);
+    in_sh(&crate::load::commands::given_add_failed(given, under, name, k, Some(&tmp)))
+}
+
 /// The removal of the temporary key TMP after a recorded key file was
 /// refused, in a boot key step with --key-file GIVEN (`or_warn_else`'s
 /// REFUSED, not yet inside `sh -c '...'`): once GIVEN opens UNDER (any
@@ -948,8 +957,9 @@ fn given_refused_removal(tmp: &str, given: &str, name: &str, under: &str) -> Str
 /// gated in its own line (one step's script): right after a key test
 /// (`if cryptsetup open --test-passphrase ... 2>/dev/null; then`, the
 /// key kept shown to open the device just before), and every luksAddKey
-/// before it in that script ends the script on failure (`|| exit`), so
-/// no removal runs after a luksAddKey that failed.
+/// before it in that script ends the script on failure (`|| exit`, or
+/// given_add_failed's block ending with its status), so no removal runs
+/// after a luksAddKey that failed.
 fn removes_only_temp(bt: &str) -> bool {
     let keys = format!("{}/keys/", crate::load::RUN_DIR);
     // Where a command starts (not a word in a text a step prints: "remove
@@ -974,7 +984,12 @@ fn removes_only_temp(bt: &str) -> bool {
                 line[a..]
                     .split(";;")
                     .next()
-                    .is_some_and(|seg| seg.trim_end().ends_with("|| exit"))
+                    .is_some_and(|seg| {
+                        let seg = seg.trim_end();
+                        // `|| exit`, or given_add_failed's block, which
+                        // ends with luksAddKey's status too.
+                        seg.ends_with("|| exit") || (seg.contains(" || { ak=$?; ") && seg.ends_with("exit \"$ak\"; }"))
+                    })
             });
         gated
             && adds_guarded

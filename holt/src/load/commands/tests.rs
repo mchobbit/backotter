@@ -15500,14 +15500,28 @@ fn a_key_file_key_step_removes_the_format_stages_temporary_key() {
         // luksAddKey failing: --key-file's key opening no keyslot (the
         // plain mixed case: the temporary key the only keyslot, exit 2),
         // or crypttab's keyslot N taken (exit 1).  The step ends there,
-        // with its status: no luksRemoveKey, nothing after the luksAddKey,
-        // the temporary key's keyslot kept.
-        for (fail, brk) in [("2", "G"), ("1", "")] {
-            let (code, err, calls) = sh_env(&script, 0, Some("random"), brk, &[("FAILADD", fail)]);
-            assert_eq!(code.map(|c| c.to_string()).as_deref(), Some(fail), "{tag}, FAILADD={fail}: {err}");
-            assert!(!calls.contains("luksRemoveKey"), "{tag}, FAILADD={fail}: {calls}");
-            assert!(calls.trim_end().lines().last().is_some_and(|l| l.contains("luksAddKey")), "{tag}, FAILADD={fail}: {calls}");
+        // with its status: no luksRemoveKey, after the luksAddKey only a
+        // test of --key-file's key, the temporary key's keyslot kept.
+        // --key-file's key not opening the device is said in words, and
+        // the temporary key's keyslot kept while the run has it (and only
+        // then); a key that opens it, cryptsetup's own word alone.
+        for (fail, brk, tmp_key) in [("2", "G", Some("random")), ("2", "G", None), ("1", "", Some("random"))] {
+            let (code, err, calls) = sh_env(&script, 0, tmp_key, brk, &[("FAILADD", fail)]);
+            let tag = format!("{tag}, FAILADD={fail}, BREAK={brk}, tmp {}", tmp_key.is_some());
+            assert_eq!(code.map(|c| c.to_string()).as_deref(), Some(fail), "{tag}: {err}");
+            assert!(!calls.contains("luksRemoveKey"), "{tag}: {calls}");
+            let lines: Vec<&str> = calls.trim_end().lines().collect();
+            assert!(lines.len() >= 2 && lines[lines.len() - 2].contains("luksAddKey"), "{tag}: {calls}");
+            assert!(lines[lines.len() - 1].starts_with(&format!("cryptsetup open --test-passphrase --key-file={given} /dev/vdb2")), "{tag}: {calls}");
             assert!(!std::path::Path::new(&format!("{dir}/removed")).exists(), "{tag}");
+            let said = "data: --key-file's key does not open /dev/vdb2, so no keyslot of the restored key file /etc/keys/data.key was added and none removed. Give --key-file data=FILE with a key that opens /dev/vdb2, or run the boot stage again without --key-file, before rebooting";
+            let kept = format!("data: the temporary key {tmp}'s keyslot on /dev/vdb2 (a format stage without --key-file made /dev/vdb2 with it) stays");
+            if brk == "G" {
+                assert!(err.contains(said), "{tag}: {err}");
+                assert_eq!(err.contains(&kept), tmp_key.is_some(), "{tag}: {err}");
+            } else {
+                assert!(err.is_empty(), "{tag}: {err}");
+            }
         }
         // The key file not opening the device right before the removal
         // (its keyslot "added", or found, but it doesn't open): nothing

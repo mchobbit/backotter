@@ -162,8 +162,9 @@ fn linuxlite_key_file_slot_back() {
         assert_eq!(p.keys, [("cryptdata".to_string(), "passphrase", true)]);
         assert!(!p.asm.contains("luksAddKey") && !p.asm.contains("--key-slot") && !p.asm.contains(&format!("of={tmp} ")), "{}", p.asm);
         assert!(p.asm.contains(" --key-file=/root/disk-passphrase /dev/vdb3\n"), "{}", p.asm);
+        let af = super::given_add_failed("/root/disk-passphrase", "cryptdata", "/dev/vdb3", "/crypto_keyfile.bin");
         assert!(
-            p.boot.contains(&format!("cryptsetup luksAddKey --key-file=/root/disk-passphrase --key-slot=1 --pbkdf-force-iterations=1000000 /dev/vdb3 {r} || exit ;; ")),
+            p.boot.contains(&format!("cryptsetup luksAddKey --key-file=/root/disk-passphrase --key-slot=1 --pbkdf-force-iterations=1000000 /dev/vdb3 {r} || {af} ;; ")),
             "{}",
             p.boot
         );
@@ -293,10 +294,15 @@ fn linuxlite_key_file_step_removes_the_temporary_key_under_sh() {
         ],
         "{calls}"
     );
-    // luksAddKey failing: the step ends with its status, nothing removed.
-    let (code, _, calls, removed) = sh(0, true, "", "2");
+    // luksAddKey failing: the step ends with its status, nothing removed,
+    // after it only a test of --key-file's key (which opens the device
+    // here, so cryptsetup's word alone: commands::given_add_failed).
+    let (code, err, calls, removed) = sh(0, true, "", "2");
     assert_eq!(code, Some(2), "{calls}");
-    assert!(removed.is_empty() && calls.trim_end().lines().last().is_some_and(|l| l.contains("luksAddKey")), "{calls}");
+    let lines: Vec<&str> = calls.trim_end().lines().collect();
+    assert!(removed.is_empty() && lines.len() >= 2 && lines[lines.len() - 2].contains("luksAddKey"), "{calls}");
+    assert_eq!(lines[lines.len() - 1], format!("cryptsetup open --test-passphrase --key-file={given} /dev/vdb3"), "{calls}");
+    assert!(err.is_empty(), "{err}");
     // The key file refused: the warning, then the temporary key removed
     // once --key-file's key opens the device; it still opens after.
     let (code, err, calls, removed) = sh(3, true, "", "");

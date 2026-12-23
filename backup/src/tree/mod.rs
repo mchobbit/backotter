@@ -191,20 +191,21 @@ impl<'a> Setup<'a> {
         })
     }
 
-    /// Whether setup left out what ID names: a partition with the same on
-    /// it, a pool by its GUID (by its name where an entry has that alone).
+    /// Whether an entry names what ID names: a partition whatever is on it,
+    /// a pool by its GUID, or by its name where one of the two has no GUID.
     pub fn left_out_id(&self, id: &LeftOutId) -> bool {
-        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
         let mut entries = self.left_out.iter().map(|l| &l.id);
         match id {
             LeftOutId::Uuid(u) => self.left_out_uuid(u),
-            LeftOutId::Partuuid(u) => {
-                entries.any(|e| matches!(e, LeftOutId::Partuuid(x) if same(x, u)))
-            }
-            LeftOutId::Held { partuuid: u, holds } => entries.any(|e| {
-                matches!(e, LeftOutId::Held { partuuid: x, holds: h } if same(x, u) && h == holds)
+            LeftOutId::Partuuid(u) | LeftOutId::Held { partuuid: u, .. } => entries.any(|e| {
+                matches!(e, LeftOutId::Partuuid(x) | LeftOutId::Held { partuuid: x, .. }
+                    if x.eq_ignore_ascii_case(u))
             }),
-            LeftOutId::Dataset(d) => self.left_out_dataset(d),
+            LeftOutId::Dataset(d) => {
+                let pool = sources::pool_of(d);
+                self.left_out_dataset(d)
+                    || entries.any(|e| matches!(e, LeftOutId::Pool { name, .. } if name == pool))
+            }
             LeftOutId::Pool { name, guid } => {
                 self.left_out_pool(guid) || self.left_out_dataset(name)
             }

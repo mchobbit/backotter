@@ -635,7 +635,9 @@ fn choose_disks(
 
 /// Asks about each thing on LAYOUT's disks that no backup would have, and
 /// adds those left out to `LEFT_OUT`; the first one that stays is
-/// `tree::plan`'s to refuse, with the rest.  True: there is one.
+/// `tree::plan`'s to refuse, with the rest.  True: there is one.  What an
+/// entry of EARLIER names but no longer covers (`coverage::unlike`) is
+/// asked about as if it were new.
 fn leave_out_uncovered(
     layout: &Value,
     target_uuid: Option<&str>,
@@ -643,6 +645,11 @@ fn leave_out_uncovered(
     left_out: &mut Vec<LeftOut>,
     ask: &mut dyn Ask,
 ) -> Result<bool, Stop> {
+    let before = Setup {
+        left_out: earlier.left_out,
+        target_uuid,
+    };
+    let anew = tree::uncovered(layout, &before)?;
     loop {
         let view = Setup {
             left_out,
@@ -651,9 +658,8 @@ fn leave_out_uncovered(
         let Some(item) = tree::uncovered(layout, &view)?.into_iter().next() else {
             return Ok(false);
         };
-        if left_out.iter().any(|l| l.id == item.id)
-            || !ask.leave_out(&item, earlier.left_out_id(&item.id))?
-        {
+        let still = before.left_out_id(&item.id) && !anew.iter().any(|i| i.id == item.id);
+        if left_out.iter().any(|l| l.id == item.id) || !ask.leave_out(&item, still)? {
             return Ok(true);
         }
         left_out.push(LeftOut {
@@ -661,6 +667,23 @@ fn leave_out_uncovered(
             path: item.path,
         });
     }
+}
+
+/// Whether NOW leaves out what L, an entry of an earlier config.json, names:
+/// by the same name, or on LAYOUT's disks by another (a partition formatted
+/// since, by its file system's UUID; what it is in, whole).
+fn still_left_out(l: &LeftOut, layout: &Value, now: &Setup<'_>) -> bool {
+    let was = Setup {
+        left_out: std::slice::from_ref(l),
+        target_uuid: None,
+    };
+    let devs = tree::coverage::devices(layout);
+    let out = tree::coverage::left_out(&devs, now);
+    let mut on = devs
+        .iter()
+        .filter(|d| was.naming(d).next().is_some())
+        .peekable();
+    now.left_out_id(&l.id) || (on.peek().is_some() && on.all(|d| out.contains(&d.name)))
 }
 
 /// The UUID of LAYOUT's root file system, for `root-<uuid>` (open
@@ -1005,7 +1028,7 @@ fn steps(
     })?;
     ask.disks_done(&survey)?;
     for l in earlier.left_out {
-        if !setup_view.left_out_id(&l.id) {
+        if !still_left_out(l, &layout, &setup_view) {
             rep.note(format!(
                 "config.json left out {}: it is no longer left out",
                 l.shown()
@@ -1836,6 +1859,52 @@ mod tests {
             ids,
             [LeftOutId::Uuid("n-1".into()), held(partuuid(22))]
         );
+        // What it left out on a partition that has something else on it now
+        // is asked about as new: Enter leaves nothing out.
+        let nothing_there = [LeftOut {
+            id: LeftOutId::Partuuid(partuuid(22)),
+            path: None,
+        }];
+        let earlier = Setup {
+            left_out: &nothing_there,
+            target_uuid: None,
+        };
+        let mut lo = vec![LeftOut {
+            id: LeftOutId::Uuid("n-1".into()),
+            path: None,
+        }];
+        let (stays, shown) = ask::tests::at_terminal("\n", |t| {
+            leave_out_uncovered(&l, None, &earlier, &mut lo, t)
+        });
+        assert!(stays.unwrap() && lo.len() == 1, "{shown}");
+        assert!(shown.contains("Leave it out all the same?"), "{shown}");
+        // Left out again, by what is on it: still left out.  So is what is
+        // left out by its UUID now, and one whose entry has gone isn't.
+        let now = |id: LeftOutId| {
+            let now = [LeftOut { id, path: None }];
+            let view = Setup {
+                left_out: &now,
+                target_uuid: None,
+            };
+            still_left_out(&nothing_there[0], &l, &view)
+        };
+        assert!(now(held(partuuid(22))));
+        assert!(!now(held(partuuid(23))));
+        let by_partition = LeftOut {
+            id: LeftOutId::Partuuid(partuuid(21)),
+            path: None,
+        };
+        for (id, still) in [("N-1", true), ("e-1", false)] {
+            let now = [LeftOut {
+                id: LeftOutId::Uuid(id.into()),
+                path: None,
+            }];
+            let view = Setup {
+                left_out: &now,
+                target_uuid: None,
+            };
+            assert_eq!(still_left_out(&by_partition, &l, &view), still, "{id}");
+        }
     }
 
     /// QA 22 and 46: a disk whose every file system config.json leaves out
@@ -1844,8 +1913,9 @@ mod tests {
     fn disks_left_out_before() {
         use crate::config::LeftOutId;
         let needed = vec![("vda".to_string(), "/".to_string())];
-        let survey = disks::survey(&disks::tests::facts(), &needed, Some("u-sdc1"));
-        let choose = |before: &[LeftOutId], typed: &str| {
+        let facts = disks::tests::facts();
+        let survey = disks::survey(&facts, &needed, Some("u-sdc1"));
+        let choose_of = |survey: &[disks::Disk], before: &[LeftOutId], typed: &str| {
             let before: Vec<LeftOut> = before
                 .iter()
                 .map(|id| LeftOut {
@@ -1859,12 +1929,13 @@ mod tests {
             };
             let mut rep = Report::default();
             let (r, shown) = ask::tests::at_terminal(typed, |t| {
-                choose_disks(&survey, &[], &earlier, t, &mut rep)
+                choose_disks(survey, &[], &earlier, t, &mut rep)
             });
             let r = r.unwrap();
             let left: Vec<LeftOutId> = r.left_out.into_iter().map(|l| l.id).collect();
             (r.ids, left, shown.matches("Say r or l.").count())
         };
+        let choose = |before: &[LeftOutId], typed: &str| choose_of(&survey, before, typed);
         let uuid = |u: &str| LeftOutId::Uuid(u.into());
         let tank = LeftOutId::Dataset("tank".into());
         // vdb (/srv and /data), the pool on vdd; vde's was recorded.
@@ -1880,7 +1951,37 @@ mod tests {
         // /data is new.
         let (ids, left, again) = choose(&all[..1], "\nr\n\nl\nr\n");
         assert_eq!(ids, ["SA", "SB", "vde"]);
-        assert_eq!((left, again), (vec![tank], 2));
+        assert_eq!((left, again), (vec![tank.clone()], 2));
+        // The pool by its GUID now: one left out by its name is offered so
+        // again, and stays left out; another pool of its name isn't.
+        let mut by_guid = facts;
+        by_guid.pool_guids.insert("tank".into(), "77".into());
+        let survey = disks::survey(&by_guid, &needed, Some("u-sdc1"));
+        let pool = |guid: &str| LeftOutId::Pool {
+            name: "tank".into(),
+            guid: guid.into(),
+        };
+        for (before, typed, again) in [
+            (tank.clone(), "r\n\nr\n", 0),
+            (pool("77"), "r\n\nr\n", 0),
+            (pool("78"), "r\n\nl\nr\n", 1),
+        ] {
+            let (_, left, n) = choose_of(&survey, &[before.clone()], typed);
+            assert_eq!((left, n), (vec![pool("77")], again), "{before:?}");
+        }
+        let now = [LeftOut {
+            id: pool("77"),
+            path: None,
+        }];
+        let now = Setup {
+            left_out: &now,
+            target_uuid: None,
+        };
+        let none = bko_holt::json::parse("{}").unwrap();
+        for (id, still) in [(tank, true), (pool("77"), true), (pool("78"), false)] {
+            let l = LeftOut { id, path: None };
+            assert_eq!(still_left_out(&l, &none, &now), still, "{l:?}");
+        }
     }
 
     #[test]

@@ -387,7 +387,8 @@ refuses: see setup step 11).
    needs (below).
    Setup again offers what config.json leaves out, on either kind of disk,
    as left out still, kept with Enter (an answers file's list is the whole
-   of it), and names each entry that is no longer left out.
+   of it), and names each entry that is no longer left out.  What changed
+   since, so that its entry doesn't cover it (below), is asked about as new.
    Setup stops too (exit 3, `load_refuses`) on a layout `bko-holt load`
    would refuse: no backup of the machine could be restored.
 4. The target (see "Targets"): a local drive (its file system UUID), or a

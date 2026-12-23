@@ -337,12 +337,19 @@ impl Collector {
             .collect::<String>()
             .to_ascii_lowercase();
         if digits.len() >= 8 && digits.bytes().any(|c| c != b'0') {
-            if !self
-                .idents
-                .iter()
-                .any(|i| matches!(i, Ident::Hex(d, _, _) if *d == digits))
-            {
-                self.add(Ident::Hex(digits, form.to_string(), kind));
+            let known = self.idents.iter_mut().find_map(|i| match i {
+                Ident::Hex(d, f, k) if *d == digits => Some((f, *k)),
+                _ => None,
+            });
+            match known {
+                None => self.add(Ident::Hex(digits, form.to_string(), kind)),
+                // A FAT on a whole disk has its volume ID as the disk
+                // signature too (mkfs.fat's): the form with the dash stands
+                // for both.
+                Some((f, k)) if k == kind && form.contains('-') && !f.contains('-') => {
+                    *f = form.to_string();
+                }
+                Some(_) => {}
             }
         }
     }

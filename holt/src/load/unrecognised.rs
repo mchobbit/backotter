@@ -559,6 +559,7 @@ impl Builder<'_> {
     /// makes.
     pub(crate) fn unrecognised_problems(&mut self) {
         let all = named(&self.layout.v);
+        let linux = crate::other::Family::of_layout(&self.layout.v).is_none();
         for n in &all {
             // A disk with no table and nothing recognised gets no target
             // (layout.rs `used`): named all the same, it is judged here.
@@ -638,10 +639,15 @@ impl Builder<'_> {
                 )
             } else {
                 format!(
-                    "{}: {} (its content in the dump is null), but {}: load would make no filesystem there, and {would}{fix}",
+                    "{}: {} (its content in the dump is null), but {}: load would make no filesystem there, and {would}{fix}{}",
                     n.name,
                     n.lacks(),
-                    n.how()
+                    n.how(),
+                    if n.gpt && !n.parts && linux {
+                        super::unmakeable::NEWER
+                    } else {
+                        ""
+                    }
                 )
             };
             self.coded(

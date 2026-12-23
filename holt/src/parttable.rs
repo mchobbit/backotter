@@ -713,11 +713,20 @@ fn mbr_part_obj(p: &MbrPart, ss: u64, sig: u32) -> Obj {
 /// which load writes back with the rest of the entry (audit cmds-4, fit-1:
 /// load/biosboot.rs `hybrid_mbr`).  A plain one is sfdisk's to write.
 fn pmbr_part_json(p: &MbrPart, ss: u64, sig: u32, plain: bool) -> Value {
-    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     let o = mbr_part_obj(p, ss, sig);
     if plain {
         return o.build();
     }
+    with_chs(o, p)
+}
+
+/// The MBR entry P with its CHS bytes, for load to write back as it is.
+pub(crate) fn entry_json(p: &MbrPart, ss: u64, sig: u32) -> Value {
+    with_chs(mbr_part_obj(p, ss, sig), p)
+}
+
+fn with_chs(o: Obj, p: &MbrPart) -> Value {
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
     o.set("chs_start", hex(&p.chs[..3]))
         .set("chs_end", hex(&p.chs[3..]))
         .build()

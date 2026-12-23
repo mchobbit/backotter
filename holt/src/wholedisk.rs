@@ -1,0 +1,382 @@
+//! A disk that holds a filesystem, swap, a RAID member or a PV itself, with
+//! what is left of a partition table over or under it: the dump has what is
+//! on the disk and no table, so that a restore brings back just that
+//! (`settle`, from `report::devices`; Linux only).
+//!
+//! The table counts for nothing only when nothing can use it: the kernel
+//! shows no partition of it, and either its primary GPT is damaged or gone
+//! (the kernel takes no other), or it lists no partition and the disk is in
+//! use as a whole.  Whatever else is there, a signature may be an older
+//! system's: the table stays, and with it dump's warning and load's refusal
+//! (load/unmakeable.rs, load/unrecognised.rs).
+//!
+//! A FAT's first sector is an MBR to whoever reads it as one, and
+//! `mkfs.vfat -I` puts an entry in it for a partition from sector 0.  Such a
+//! disk keeps its table in the dump, marked `whole_disk`: a bko-holt from
+//! before 2026-12-22 refuses it as ever, where without the table it would
+//! run mkfs.fat with no `-I`, which stops there with the disks wiped.
+//! `Layout::from_json` takes the mark (`fat_layout`).
+//!
+//! And an MBR with boot code and no partition on a disk with nothing else:
+//! the dump has the code, and load writes the sector back.
+
+use crate::blockdev::Kind;
+use crate::bootcode::BootKind;
+use crate::bytes::{ByteSource, is_zero, sub};
+use crate::json::{Obj, Value};
+use crate::mounts;
+use crate::parttable::{self, Table, Unshown};
+use crate::probe::{self, Content};
+use crate::report::Dev;
+use crate::sys::Sys;
+
+/// What the kernel has on the disk D of DEVS as a whole: the types of
+/// content that explain it (a `None`: nothing this knows does).
+fn uses(sys: &Sys, devs: &[Dev], d: &Dev) -> Vec<Option<&'static str>> {
+    let path = d.b.dev_path();
+    let mut out = Vec::new();
+    let mountinfo = sys.read("/proc/self/mountinfo").unwrap_or_default();
+    for m in mounts::parse_mountinfo(&mountinfo) {
+        if m.devno == d.b.devno || m.source == path {
+            out.push(match m.fstype.as_str() {
+                "ext2" | "ext3" | "ext4" => Some("ext"),
+                "xfs" => Some("xfs"),
+                "btrfs" => Some("btrfs"),
+                "f2fs" => Some("f2fs"),
+                "bcachefs" => Some("bcachefs"),
+                "nilfs2" => Some("nilfs2"),
+                "jfs" => Some("jfs"),
+                "vfat" | "msdos" => Some("vfat"),
+                _ => None,
+            });
+        }
+    }
+    let swaps = sys.read("/proc/swaps").unwrap_or_default();
+    if mounts::parse_swaps(&swaps).iter().any(|s| s.file == path) {
+        out.push(Some("swap"));
+    }
+    for h in &d.b.holders {
+        let over = devs.iter().find(|x| x.b.name == *h);
+        let dm = over.and_then(|x| x.b.dm_uuid.as_deref()).unwrap_or("");
+        out.push(match over.map(|x| x.b.kind) {
+            Some(Kind::Md) => Some("linux_raid_member"),
+            Some(Kind::Dm) if dm.starts_with("LVM-") => Some("LVM2_member"),
+            Some(Kind::Dm) if dm.starts_with("CRYPT-LUKS") => Some("crypto_LUKS"),
+            _ => None,
+        });
+    }
+    out
+}
+
+/// Whether content of type KIND explains USE (`uses`).
+fn explains(kind: &str, used: Option<&str>) -> bool {
+    used.is_some_and(|u| kind == u || u == "ext" && matches!(kind, "ext2" | "ext3" | "ext4"))
+}
+
+/// What the disk D of DEVS, whose first bytes and end SRC reads, holds
+/// itself, if the table it has counts for nothing.
+fn content(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Option<Vec<Content>> {
+    let table = d.table.as_ref()?;
+    let used = uses(sys, devs, d);
+    let dead = match table {
+        Table::Gpt { gpt, .. } if gpt.primary_ok => {
+            if !gpt.parts.is_empty() || used.is_empty() {
+                return None;
+            }
+            true
+        }
+        Table::Gpt { .. } => true,
+        // The protective MBR a GPT left, no copy of which is there.
+        Table::Mbr(m) => {
+            !m.parts.is_empty()
+                && m.parts.iter().all(|p| p.ptype == 0xee)
+                && matches!(
+                    parttable::unshown(src, d.ss(), d.b.size_bytes),
+                    Some((Unshown::Lost, _))
+                )
+        }
+    };
+    // A boot loader there, or code nothing names, would be lost.
+    let code = d.boot_code.as_ref().map_or(BootKind::None, |b| b.kind);
+    if !dead || code != BootKind::None {
+        return None;
+    }
+    let mut found = probe::probe_all(src);
+    found.retain(|c| !parttable::under_gpt(src, &c.kind));
+    // What is in use is what is there: any other signature is older.
+    if !used.is_empty() {
+        let at = |u: &Option<&str>| found.iter().position(|c| explains(&c.kind, *u));
+        let first = at(used.first()?)?;
+        if used.iter().any(|u| at(u) != Some(first)) {
+            return None;
+        }
+        let c = found.remove(first);
+        found.insert(0, c);
+    }
+    (!found.is_empty()).then_some(found)
+}
+
+/// Whether SRC, a disk with the table T, holds a FAT and nothing else, whose
+/// first sector is what makes T: no entry in it, or one for a partition
+/// from sector 0 (`mkfs.vfat -I`'s).
+pub(crate) fn is_fat(src: &dyn ByteSource, t: &Table) -> bool {
+    let Table::Mbr(m) = t else { return false };
+    let entries = src.read_at(0, 512);
+    let entries = sub(&entries, 446, 64);
+    let own = match m.parts.as_slice() {
+        [] => is_zero(entries),
+        [p] => p.number == 1 && p.start == 0 && is_zero(sub(entries, 16, 48)),
+        _ => false,
+    };
+    let code = crate::bootcode::identify(&m.boot_code).kind;
+    let found = probe::probe_all(src);
+    own && matches!(code, BootKind::None | BootKind::Unknown | BootKind::Windows)
+        && matches!(found.as_slice(), [c] if c.kind == "vfat")
+}
+
+/// Whether the disk D of DEVS has an MBR with boot code and no entry, and
+/// nothing else that SRC, udev or the kernel's tables show: code that needs
+/// no other sector, and no filesystem's (NTFS, exFAT: no probe knows them).
+fn code_only(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> bool {
+    let Some(Table::Mbr(m)) = &d.table else {
+        return false;
+    };
+    let sector = src.read_at(0, 512);
+    m.parts.is_empty()
+        && is_zero(sub(&sector, 444, 66))
+        && d.contents.is_empty()
+        && d.b.udev.get("ID_FS_TYPE").is_none()
+        && uses(sys, devs, d).is_empty()
+        // A boot sector's jump over its BPB, and the name in it.
+        && !matches!(sub(&sector, 3, 8), b"NTFS    " | b"EXFAT   " | b"-FVE-FS-" | b"ReFS\0\0\0\0")
+        && !(matches!(sector.first(), Some(0xeb | 0xe9)) && sub(&sector, 3, 8).iter().all(|b| (0x20..0x7f).contains(b)))
+        && d.boot_code.as_ref().is_some_and(|b| {
+            matches!(
+                b.kind,
+                BootKind::Unknown | BootKind::Windows | BootKind::Syslinux
+            )
+        })
+}
+
+/// Gives each disk and md array of DEVS that holds something itself that,
+/// and no table (`content`); and marks a FAT's (`is_fat`), and an MBR's
+/// with nothing but its code (`code_only`).
+pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
+    #[cfg(test)]
+    if as_before::on() {
+        return;
+    }
+    for i in 0..devs.len() {
+        let Some(d) = devs.get(i) else { continue };
+        let name = d.b.name.clone();
+        if !matches!(d.b.kind, Kind::Disk | Kind::Md) || name.starts_with("zd") || d.table.is_none()
+        {
+            continue;
+        }
+        let Some(src) = sys.open_dev(&d.b.dev_path()) else {
+            continue;
+        };
+        let kids: Vec<&Dev> = devs
+            .iter()
+            .filter(|p| p.b.parent.as_deref() == Some(name.as_str()))
+            .collect();
+        let own = |t: &Table| is_fat(&src, t);
+        let fat = d.b.kind == Kind::Disk
+            && kids
+                .iter()
+                .all(|k| k.b.start_sectors == Some(0) && k.b.holders.is_empty())
+            && d.b.holders.is_empty()
+            && d.table.as_ref().is_some_and(own);
+        let listed = match &d.table {
+            Some(Table::Gpt { gpt, .. }) => gpt.parts.len(),
+            _ => 0,
+        };
+        let unused = uses(sys, devs, d).is_empty();
+        let code = d.b.kind == Kind::Disk && kids.is_empty() && code_only(sys, devs, d, &src);
+        let found = if fat || !kids.is_empty() {
+            None
+        } else {
+            content(sys, devs, d, &src)
+        };
+        if let Some(found) = &found {
+            if unused && listed > 0 {
+                sys.warn(format!(
+                    "{name}: {} is on the disk itself, in use by nothing here, and what is left of an older GPT lists {listed} partition{}, which the kernel doesn't show: this dump has {} and not the table; if the partitions are what is wanted, repair the table (the backup copy is at the disk's end) and dump again",
+                    found.iter().map(|c| c.kind.as_str()).collect::<Vec<_>>().join(" and "),
+                    if listed == 1 { "" } else { "s" },
+                    found.first().map_or("it", |c| c.kind.as_str()),
+                ));
+            }
+        }
+        let Some(d) = devs.get_mut(i) else { continue };
+        if let Some(found) = found {
+            d.table = None;
+            d.first_partition_lba = None;
+            d.contents = found;
+        }
+        d.fat_itself = fat;
+        d.code_only = code;
+    }
+}
+
+/// What `partition_table` of the disk that is a FAT itself (T, from SS-byte
+/// sectors) has besides an MBR's header: the mark, and the entry.
+pub(crate) fn fat_mark(o: &mut Value, t: &Table, ss: u64) {
+    let (Value::Obj(o), Table::Mbr(m)) = (o, t) else {
+        return;
+    };
+    let entries: Vec<Value> = m
+        .parts
+        .iter()
+        .map(|p| parttable::entry_json(p, ss, m.disk_signature))
+        .collect();
+    o.push(("whole_disk".into(), Value::Bool(true)));
+    o.push(("entries".into(), entries.into()));
+}
+
+/// Whether D, a disk of a dump, is a FAT itself (`fat_mark`).
+pub(crate) fn marked_fat(d: &Value) -> bool {
+    d.at(&["partition_table", "whole_disk"])
+        .and_then(Value::as_bool)
+        == Some(true)
+        && d.at(&["content", "type"]).and_then(Value::as_str) == Some("vfat")
+}
+
+/// The dump V as load takes it: a disk that is a FAT itself has no table and
+/// no partition, its content the bytes that make one of its first sector
+/// (`mbr`), and what the dump ties to the partition from sector 0 is tied to
+/// the disk.
+pub(crate) fn fat_layout(v: &mut Value) {
+    let mut renamed: Vec<(String, String)> = Vec::new();
+    for d in v
+        .at_mut(&["storage", "disks"])
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        if !marked_fat(d) {
+            continue;
+        }
+        let name = d.get_str("name").unwrap_or_default().to_string();
+        for p in d
+            .get("partitions")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if let Some(p) = p.get_str("name") {
+                renamed.push((p.to_string(), name.clone()));
+            }
+        }
+        let get = |k: &str| {
+            d.at(&["partition_table", k])
+                .cloned()
+                .unwrap_or(Value::Null)
+        };
+        let mbr = Obj::new()
+            .set("disk_signature", get("disk_signature"))
+            .set("entries", get("entries"))
+            .build();
+        if let Some(Value::Obj(c)) = d.get_mut("content") {
+            c.push(("mbr".into(), mbr));
+        }
+        d.put("partition_table", Value::Null);
+        d.put("partitions", Vec::<Value>::new());
+    }
+    if renamed.is_empty() {
+        return;
+    }
+    if let Some(s) = v.get_mut("storage") {
+        rename(s, None, &renamed);
+    }
+}
+
+/// Gives every device of V (a value of the key KEY) its name by RENAMED.
+fn rename(v: &mut Value, key: Option<&str>, renamed: &[(String, String)]) {
+    match v {
+        Value::Obj(o) => {
+            for (k, x) in o.iter_mut() {
+                let k = k.clone();
+                rename(x, Some(&k), renamed);
+            }
+        }
+        Value::Arr(a) => {
+            for x in a.iter_mut() {
+                rename(x, key, renamed);
+            }
+            if key == Some("devices") {
+                a.dedup();
+            }
+        }
+        Value::Str(s) if matches!(key, Some("device" | "devices" | "resolves_to" | "slaves")) => {
+            if let Some((_, to)) = renamed.iter().find(|(from, _)| from == s) {
+                *s = to.clone();
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The first sector of D, a disk of a dump, where its table is an MBR with
+/// boot code and no partition and nothing else is there (`code_only`).
+pub(crate) fn code_sector(d: &Value) -> Option<Vec<u8>> {
+    let code = d.at(&["boot_code", "code_b64"]).and_then(Value::as_str)?;
+    let table = d.get("partition_table")?;
+    let bare = |k: &str| d.get(k).and_then(Value::as_array).is_none_or(Vec::is_empty);
+    if !matches!(table.get_str("type"), Some("dos" | "mbr"))
+        || !bare("partitions")
+        || !bare("label_partitions")
+        || !d.get("content").is_none_or(Value::is_null)
+    {
+        return None;
+    }
+    let mut s = crate::bytes::unbase64(code).filter(|c| c.len() == 440)?;
+    s.extend(signature(table)?);
+    s.resize(510, 0);
+    s.extend([0x55, 0xaa]);
+    Some(s)
+}
+
+/// The disk signature of T, as an MBR has it.
+fn signature(t: &Value) -> Option<[u8; 4]> {
+    let s = t.get_str("disk_signature")?;
+    Some(u32::from_str_radix(s, 16).ok()?.to_le_bytes())
+}
+
+/// Bytes 440 to 509 of the first sector of the FAT C on a whole disk
+/// (`fat_layout`): the disk signature and the entries.  One for the whole
+/// disk, of SRC bytes in sectors of SS, is for the target's HERE.
+pub(crate) fn fat_mbr(c: &Value, src: u64, here: u64, ss: u64) -> Option<Vec<u8>> {
+    let mbr = c.get("mbr")?;
+    let (src, here) = (src.checked_div(ss)?, here.checked_div(ss)?);
+    let mut entries = mbr.get("entries").and_then(Value::as_array)?.clone();
+    for e in &mut entries {
+        if src != here && e.get_u64_lenient("sectors") == Some(src) {
+            e.put("sectors", here.min(u64::from(u32::MAX)));
+        }
+    }
+    let mut out = signature(mbr)?.to_vec();
+    out.extend([0, 0]);
+    out.extend(crate::load::writetable::pmbr_area(&entries, src, here).bytes);
+    Some(out)
+}
+
+/// Dumps as made before `settle` (2026-12-22): load still refuses those.
+#[cfg(test)]
+pub(crate) mod as_before {
+    use std::cell::Cell;
+
+    thread_local!(static ON: Cell<bool> = const { Cell::new(false) });
+
+    pub(crate) fn on() -> bool {
+        ON.get()
+    }
+
+    /// F, its dumps made as before.
+    pub(crate) fn dumps<T>(f: impl FnOnce() -> T) -> T {
+        ON.set(true);
+        let out = f();
+        ON.set(false);
+        out
+    }
+}

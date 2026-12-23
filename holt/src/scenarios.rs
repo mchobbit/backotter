@@ -74,6 +74,7 @@ mod unbacked;
 mod unshown;
 mod vanilla;
 mod wholedisk;
+mod wholeitself;
 mod zfs_root;
 mod zfsbootmenu;
 mod zimaos;

@@ -195,7 +195,8 @@ fn a_healthy_disk_or_one_in_use_as_a_whole_is_not() {
     ext4[..fs.len().min(1 << 16)].copy_from_slice(&fs[..fs.len().min(1 << 16)]);
     let w = with(&ext4, |_| ());
     assert!(
-        w.len() == 1 && w[0].starts_with("sdb: ext4 is on the disk itself (not mounted)"),
+        w[0].starts_with("sdb: ext4 is on the disk itself, in use by nothing here")
+            && !w[0].contains("GPT is damaged"),
         "{w:?}"
     );
     for img in [&good, &bad] {

@@ -32,7 +32,7 @@ fn arr<'a>(v: &'a Value, path: &[&str]) -> &'a [Value] {
 /// Why load can't make the table of the disk D of V, if it can't.
 pub(crate) fn why(v: &Value, d: &Value) -> Option<String> {
     let kind = d.at(&["partition_table", "type"]).and_then(Value::as_str)?;
-    if crate::rawpart::unmapped_kind(d) {
+    if crate::rawpart::unmapped_kind(d) || crate::wholedisk::marked_fat(d) {
         return None;
     }
     let parts = arr(d, &["partitions"]);
@@ -48,7 +48,8 @@ pub(crate) fn why(v: &Value, d: &Value) -> Option<String> {
     }
     (matches!(kind, "dos" | "mbr")
         && parts.is_empty()
-        && crate::other::Family::of_layout(v).is_none())
+        && crate::other::Family::of_layout(v).is_none()
+        && crate::wholedisk::code_sector(d).is_none())
     .then(|| {
         "its table in the dump is an MBR with no partition (a filesystem or RAID member on the whole disk, or a table that is damaged or wiped)".to_string()
     })
@@ -192,6 +193,19 @@ pub(crate) fn clear_table(n: &str) -> String {
     format!(
         "clear what is left of the table on the source, if none of its partitions is wanted (`wipefs /dev/{n}` lists what is on the disk; `wipefs -b -f -o OFFSET /dev/{n}` for only the gpt lines, never another's, clears one and keeps a copy of it in root's home)"
     )
+}
+
+/// What load says besides, of a disk that an older dump lacks the content
+/// of (crate::wholedisk): the dump doesn't say which it is.
+pub(crate) const NEWER: &str = "; a bko-holt from 2026-12-22 or later dumps what is on such a disk itself: if this dump is older, dump again with a newer bko-holt first, which may be all it takes";
+
+/// Whether a dump made now may have what is on D, whose table load can't
+/// make (`why`).
+fn newer_may(d: &Value) -> bool {
+    let on = d.at(&["content", "type"]).and_then(Value::as_str);
+    let code = d.at(&["boot_code", "kind"]).and_then(Value::as_str);
+    let named = matches!(code, Some("unknown" | "windows"));
+    on != Some("iso9660") && (named || on.is_some() && code.is_none_or(|k| k == "none"))
 }
 
 /// A PV that is on no device of the dump.
@@ -357,9 +371,10 @@ impl Builder<'_> {
                 Problem::new(
                     ProblemCode::Unsupported,
                     format!(
-                        "{}, so load can't make the group again: the restore would stop there with the disks wiped; {}; then dump and back up again",
+                        "{}, so load can't make the group again: the restore would stop there with the disks wiped; {}; then dump and back up again{}",
                         p.says(),
-                        p.way()
+                        p.way(),
+                        if p.disks.is_empty() { "" } else { NEWER }
                     ),
                 )
                 .with("vg", vg),
@@ -425,7 +440,8 @@ impl Builder<'_> {
                 Problem::new(
                     ProblemCode::Unsupported,
                     format!(
-                        "{n}: {why}: load can't make such a table, and the restore would stop there with the disks wiped; {way}"
+                        "{n}: {why}: load can't make such a table, and the restore would stop there with the disks wiped; {way}{}",
+                        if newer_may(d) && crate::other::Family::of_layout(&self.layout.v).is_none() { NEWER } else { "" }
                     ),
                 )
                 .with("disk", n),

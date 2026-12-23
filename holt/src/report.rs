@@ -34,18 +34,22 @@ pub const FORMAT_OLD: &str = "bko-laydump";
 pub const SCHEMA: u32 = 1;
 
 /// One block device and what we learned about it.
-struct Dev {
-    b: BlockDev,
-    table: Option<Table>,
-    contents: Vec<Content>,
-    boot_code: Option<bootcode::BootCode>,
+pub(crate) struct Dev {
+    pub(crate) b: BlockDev,
+    pub(crate) table: Option<Table>,
+    pub(crate) contents: Vec<Content>,
+    pub(crate) boot_code: Option<bootcode::BootCode>,
     partition_boot_code: Option<&'static str>,
-    first_partition_lba: Option<u64>,
+    pub(crate) first_partition_lba: Option<u64>,
     read_ok: bool,
+    /// Its table is only a FAT's first sector (`wholedisk::is_fat`).
+    pub(crate) fat_itself: bool,
+    /// It has an MBR's boot code and nothing else (`wholedisk::settle`).
+    pub(crate) code_only: bool,
 }
 
 impl Dev {
-    fn ss(&self) -> u64 {
+    pub(crate) fn ss(&self) -> u64 {
         self.b.logical_block_size.max(512)
     }
     // What's on the device: from its superblocks when we read it, from
@@ -233,6 +237,8 @@ fn examine(sys: &Sys, b: BlockDev) -> Dev {
         partition_boot_code: None,
         first_partition_lba: None,
         read_ok: false,
+        fat_itself: false,
+        code_only: false,
     };
     // Removable-media drives: often empty (reads fail with ENXIO), and
     // never part of the system's layout.
@@ -901,7 +907,13 @@ fn whole_json(ctx: &Ctx<'_>, sys: &Sys, d: &Dev, src: Option<&dyn ByteSource>) -
     o.put("slaves", b.slaves.clone());
     let total_sectors = b.size_bytes / d.ss();
     let table = match &d.table {
-        Some(t) => t.header_json(d.ss(), total_sectors),
+        Some(t) => {
+            let mut j = t.header_json(d.ss(), total_sectors);
+            if d.fat_itself {
+                crate::wholedisk::fat_mark(&mut j, t, d.ss());
+            }
+            j
+        }
         None if !d.read_ok => match b.udev.get("ID_PART_TABLE_TYPE") {
             Some(t) => Obj::new()
                 .set("type", t)
@@ -939,7 +951,11 @@ fn whole_json(ctx: &Ctx<'_>, sys: &Sys, d: &Dev, src: Option<&dyn ByteSource>) -
     }
     o.put("partitions", parts);
     if let Some(bc) = &d.boot_code {
-        o.put("boot_code", bc.to_json(src, d.ss(), d.first_partition_lba));
+        let mut bc = bc.to_json(src, d.ss(), d.first_partition_lba);
+        if let Some(t) = d.table.as_ref().filter(|_| d.code_only) {
+            bc.put("code_b64", crate::bytes::base64(t.boot_code()));
+        }
+        o.put("boot_code", bc);
     }
     o.put("content", content_json(d));
     o.put("mounted_at", {
@@ -1994,6 +2010,7 @@ fn devices(sys: &Sys, only: &[String], exclude: &[String]) -> Vec<Dev> {
                 .unwrap_or(usize::MAX)
         });
     }
+    crate::wholedisk::settle(sys, &mut devs);
     devs
 }
 
@@ -2344,6 +2361,17 @@ fn warn_unmounted(
             .is_some_and(|a| !a.is_empty())
     };
     let name = |x: &Value| st(x, &["name"]).unwrap_or_default();
+    // A FAT that is a disk itself, and the partition from sector 0 its own
+    // entry makes: one filesystem, said once, as the disk's.
+    let fat = |x: &Value| -> Option<Vec<String>> {
+        let parts = x.get("partitions").and_then(Value::as_array)?;
+        crate::wholedisk::marked_fat(x).then(|| parts.iter().map(name).collect())
+    };
+    let fat_parts: Vec<String> = all.iter().filter_map(|x| fat(x)).flatten().collect();
+    let used_as = |n: &str| {
+        let mut of = all.iter().filter(|x| name(x) == n);
+        source_devs.contains(&n) || of.any(|x| mounted(x))
+    };
     // The filesystems a mounted (or backed-up) device has: a btrfs of
     // several devices is mounted by one of them.
     let covered: Vec<String> = all
@@ -2360,7 +2388,10 @@ fn warn_unmounted(
             .get("holders")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
+        let as_part = fat(x).unwrap_or_default();
         if held
+            || fat_parts.contains(&n)
+            || as_part.iter().any(|p| used_as(p))
             || mounted(x)
             || source_devs.contains(&n.as_str())
             || x.get("raw_partition").is_some()
@@ -2372,7 +2403,7 @@ fn warn_unmounted(
         }
         let line = fstab
             .iter()
-            .find(|(_, r)| r.as_deref() == Some(n.as_str()))
+            .find(|(_, r)| r.as_ref().is_some_and(|r| *r == n || as_part.contains(r)))
             .map(|(e, _)| (e.file.as_str(), e.options.split(',').collect::<Vec<_>>()));
         // An automount: trigger_automounts listed it, and said so if it
         // stayed unmounted.
@@ -2403,7 +2434,10 @@ fn warn_unmounted(
         };
         let anew = if in_md.iter().any(|p| std::ptr::eq(*p, x)) {
             "a restore doesn't make it (bko-holt load makes no partitions inside an md array)"
-        } else if line.is_none() && under_mbr.iter().any(|d| std::ptr::eq(*d, x)) {
+        } else if line.is_none()
+            && !crate::wholedisk::marked_fat(x)
+            && under_mbr.iter().any(|d| std::ptr::eq(*d, x))
+        {
             // Mounted, a backup source or held, it was passed over above.
             "a restore doesn't make it (bko-holt load takes a signature on the whole disk for a leftover under its partition table when nothing mounts the whole disk, and makes its partitions)"
         } else {
@@ -5917,6 +5951,8 @@ mod tests {
                 partition_boot_code: None,
                 first_partition_lba: None,
                 read_ok: false,
+                fat_itself: false,
+                code_only: false,
             })
         };
         let v = mk(
@@ -6016,6 +6052,8 @@ mod tests {
                 partition_boot_code: None,
                 first_partition_lba: None,
                 read_ok: false,
+                fat_itself: false,
+                code_only: false,
             })
         };
         // 'é' is 2 bytes; 31 ASCII bytes put it across byte 32.

@@ -233,7 +233,10 @@ the table:
   between the two runs again.  A name with a newline, carriage return or
   NUL is a problem: no plan line holds it.
 - MBR: the disk signature, primaries, the extended partition and its logical
-  partitions at their recorded sectors, types and boot flags.
+  partitions at their recorded sectors, types and boot flags.  One with no
+  partition is written as a sector where the dump has its boot code, and is
+  refused where it hasn't; a FAT on a whole disk has no table to write
+  (holt-json.md "What a disk holds itself").
 - Hybrid MBRs are recreated from `protective_mbr.entries` (audit cmds-4,
   fit-1).  sfdisk writes a plain protective MBR (one 0xEE entry, in slot
   1); after it, the partition stage writes the source's four entries over

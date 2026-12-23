@@ -454,6 +454,8 @@ impl Layout {
         if v.get("privileged").and_then(Value::as_bool) == Some(false) {
             return Err("the dump wasn't made as root, so it has udev's view of the disks only; dump again as root".into());
         }
+        let mut v = v;
+        crate::wholedisk::fat_layout(&mut v);
         let mut disks = Vec::new();
         for d in v
             .at(&["storage", "disks"])
@@ -500,7 +502,6 @@ impl Layout {
                 content,
             });
         }
-        let mut v = v;
         pv_on_md_member(&mut v);
         mbr_efi_entry_devices(&mut v, &disks);
         Ok(Self { v, disks })

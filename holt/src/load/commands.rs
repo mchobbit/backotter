@@ -2379,6 +2379,20 @@ fn release_cmds(steps: &[super::release::Step]) -> Vec<Cmd> {
     out
 }
 
+/// BYTES written on DEV from its byte AT.
+fn write_bytes(dev: &str, at: usize, bytes: &[u8]) -> Cmd {
+    let oct: String = bytes.iter().map(|b| format!("\\{b:03o}")).collect();
+    Cmd::new(&[
+        "sh",
+        "-c",
+        &format!(
+            "printf '{oct}' | dd of={} bs=1 seek={at} count={} conv=notrunc status=none",
+            shell_quote(dev),
+            bytes.len()
+        ),
+    ])
+}
+
 impl Builder<'_> {
     fn partition(&mut self) -> Vec<Cmd> {
         let mut out = release_cmds(&self.names.mapping.release);
@@ -2401,6 +2415,16 @@ impl Builder<'_> {
             if d.table.is_none() {
                 out.push(Cmd::note(format!(
                     "{src} has no partition table: its content goes on {dev} itself"
+                )));
+                continue;
+            }
+            if let Some(sector) = self
+                .layout
+                .device(&src)
+                .and_then(crate::wholedisk::code_sector)
+            {
+                out.push(write_bytes(&dev, 0, &sector).why(format!(
+                    "{src} has an MBR with no partition: its boot code and disk signature, as the source's"
                 )));
                 continue;
             }
@@ -6861,6 +6885,10 @@ pub fn grub_env_block(dev: &str, vars: &Value) -> Result<Cmd, String> {
 /// target, or it fills its partition (F5).
 pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
     let mut a = vec!["mkfs.fat".to_string()];
+    // On a whole disk.
+    if c.get("mbr").is_some() {
+        a.push("-I".into());
+    }
     let unaligned = fat_unaligned(c);
     if unaligned {
         a.push("-a".into());
@@ -6893,6 +6921,14 @@ pub fn mkfs_fat(dev: &str, c: &Value) -> Vec<String> {
         a.extend(["-M".into(), format!("0x{m:02x}")]);
     }
     a.push(dev.to_string());
+    // A partition has the source's size.  A disk may be bigger: the FAT, of
+    // the source's clusters, may not fill it.  In KiB: an odd sector more is
+    // rounded down to whole tracks.
+    if c.get("mbr").is_some() {
+        if let (Some(n), Some(b)) = (num(c, "total_sectors"), num(c, "bytes_per_sector")) {
+            a.push(n.saturating_mul(b).div_ceil(1024).to_string());
+        }
+    }
     a
 }
 
@@ -7526,6 +7562,18 @@ impl Builder<'_> {
                         why: Some(why),
                         ..Cmd::default()
                     });
+                    // On a whole disk mkfs.fat 4.2 puts a partition entry in
+                    // the FAT's first sector by its own rule, older ones none.
+                    if let Some(b) = self.layout.disk(&src).and_then(|d| {
+                        let m = &self.names.mapping;
+                        let here = m.target_bytes.iter().find(|(s, _)| *s == src);
+                        let here = here.map_or(d.size_bytes, |&(_, b)| b);
+                        crate::wholedisk::fat_mbr(&c, d.size_bytes, here, d.sector_size)
+                    }) {
+                        out.push(write_bytes(&dev, 440, &b).why(format!(
+                            "{src}: the partition entries in the FAT's first sector, as the source's"
+                        )));
+                    }
                     out.push(Cmd::read_back(&dev, &c));
                 }
                 "f2fs" => {

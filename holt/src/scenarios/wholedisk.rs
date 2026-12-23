@@ -1,6 +1,7 @@
 //! A filesystem, swap or an ISO image on a whole disk that has a partition
 //! table too: what the restore can't make again is said by dump, and refused
-//! by load before a disk is wiped.
+//! by load before a disk is wiped.  All in dumps as they were made before
+//! crate::wholedisk; what is made of such a disk since: wholeitself.rs.
 
 use super::audit_probe::{ext4, machine, planned};
 use super::{run, warning_texts};
@@ -13,6 +14,7 @@ use crate::load::layout::Layout;
 use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
 use crate::parttable::{Table, read_table};
 use crate::sys::FakeRunner;
+use crate::wholedisk::as_before;
 
 const SIZE: usize = 8 << 20;
 const FSTAB: &str = "/dev/sdb /srv ext4 defaults 0 2\n";
@@ -60,7 +62,7 @@ fn dump(img: &[u8], start: Option<u64>, fstab: &str, mounts: &str, swap: bool) -
             "Filename\tType\tSize\tUsed\tPriority\n/dev/sdb partition 8188 0 -2\n",
         );
     }
-    run(&t, true, FakeRunner::default())
+    as_before::dumps(|| run(&t, true, FakeRunner::default()))
 }
 
 fn said(v: &Value) -> Vec<String> {
@@ -484,7 +486,7 @@ fn dump_vg(pvs: &[(&str, &[u8])]) -> Value {
         .file(&format!("/sys/block/dm-0/slaves/{on}"), "")
         .file(&format!("/sys/block/{on}/holders/dm-0"), "")
         .symlink("/dev/mapper/vg0-root", "../dm-0");
-    run(&t, true, FakeRunner::default())
+    as_before::dumps(|| run(&t, true, FakeRunner::default()))
 }
 
 /// What `wipefs` is told: the lines of the table alone.

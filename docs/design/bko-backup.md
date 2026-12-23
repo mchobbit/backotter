@@ -849,9 +849,12 @@ this spec left it open, and what later steps fill in:
   too; one that can't be read stops the runs, and `status` counts it.
   `check` marks too, never untags.
 - The target drive: found by `/dev/disk/by-uuid`, used where the
-  system mounted it (read-write, at its root), else mounted
+  system mounted it (read-write, at its root, with no other mount over
+  that place or a folder above it), else mounted
   `nosuid,nodev,noexec` at `/run/bko-backup/target` in the run's
   namespace (a dry run: read-only, and no store file is written).
+  The folder opened must have the drive's device number, but on btrfs,
+  which has numbers of its own: nothing goes to another file system.
   Absent: exit 4.
 - Busy (exit 4): dpkg, rpm, xbps and apk locks held (fcntl or flock,
   through /proc/locks), pacman's lock file, zypper's pid, an `emerge`
@@ -2062,7 +2065,8 @@ this spec left it open:
 
 - **Local drive**: a file system the kernel mounts read-write (ext4, XFS,
   btrfs; FAT and exFAT allowed), recorded by UUID.  The run mounts it in
-  its namespace at `/run/bko-backup/target` when it isn't mounted, and
+  its namespace at `/run/bko-backup/target` when it isn't mounted (or
+  another mount covers it there), and
   uses it as is when it is.  backup-store.md's layout at its top:
   `backotter/{README.txt, store.json, machines/<install-id>/{repo/,
   backups.txt, README.txt, logs/<stamp>/}}`, so bko-rescue's scan finds

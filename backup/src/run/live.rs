@@ -144,26 +144,37 @@ impl Drop for System {
 ///
 /// The device number is the kernel's own; the source is only what the
 /// mount was given (a FUSE mount's is whatever its user chose, `-o
-/// fsname=/dev/sdb1`), so a match by the source alone, which btrfs needs
-/// (its device number is an anonymous `0:N`), is taken only for a file
-/// system that isn't FUSE.  CLOSED says whether a mount point's folders
-/// above it are closed to other users (`closed_above`): one that isn't
-/// could be moved while the run uses it, so the run mounts the drive
-/// itself instead.
+/// fsname=/dev/sdb1`), so a match by the source alone is taken only for
+/// btrfs, which needs it (its device number is an anonymous `0:N`).  A
+/// mount that another covers is passed over: its path is the file system
+/// on top.  USABLE says whether the run can use a mount: its folders above
+/// closed to other users (`closed_above`; one that isn't could be moved
+/// while the run uses it) and the folder there on the drive (`on_drive`).
+/// None: the run mounts the drive itself instead.
 pub fn mounted_at(
     table: &[bko_holt::mounts::Mount],
     dev: &str,
     rdev: (u32, u32),
-    closed: &dyn Fn(&str) -> bool,
+    usable: &dyn Fn(&bko_holt::mounts::Mount) -> bool,
 ) -> Option<(String, bool)> {
     let devno = format!("{}:{}", rdev.0, rdev.1);
-    let fuse = |t: &str| t == "fuse" || t.starts_with("fuse.");
     table
         .iter()
-        .filter(|m| m.root == "/" && (m.devno == devno || (m.source == dev && !fuse(&m.fstype))))
+        .filter(|m| m.root == "/" && (m.devno == devno || (m.source == dev && m.fstype == "btrfs")))
         .filter(|m| !m.target.starts_with(ns::RUN_DIR) || m.target == TARGET_DIR)
-        .find(|m| m.target == TARGET_DIR || closed(&m.target))
+        .filter(|m| !bko_holt::mounts::hidden(table, m))
+        .find(|m| m.target == TARGET_DIR || usable(m))
         .map(|m| (m.target.clone(), m.options.split(',').any(|o| o == "rw")))
+}
+
+/// Whether the folder at M's mount point, opened now, is on the device
+/// whose node's number is RDEV (the backup drive's), so that nothing is
+/// written to another file system.  A btrfs's folders have anonymous
+/// numbers of their own, a bcachefs's that of any of its disks: for these
+/// the mount table alone tells.
+fn on_drive(m: &bko_holt::mounts::Mount, rdev: u64) -> bool {
+    matches!(m.fstype.as_str(), "btrfs" | "bcachefs")
+        || std::fs::metadata(&m.target).is_ok_and(|f| f.dev() == rdev)
 }
 
 /// Whether every folder above the mount point AT (not AT itself, which the
@@ -303,12 +314,17 @@ impl Host for System {
             return Ok(None);
         };
         let dev_s = dev.display().to_string();
-        let info = ns::read_lossy("/proc/thread-self/mountinfo")
-            .map_err(|e| Stop::new(Exit::Failed, "target", format!("mountinfo: {e}")))?;
-        let table = bko_holt::mounts::parse_mountinfo(&info);
-        let closed = |t: &str| closed_above(Path::new(t));
+        let mounts = || {
+            ns::read_lossy("/proc/thread-self/mountinfo")
+                .map(|t| bko_holt::mounts::parse_mountinfo(&t))
+                .map_err(|e| Stop::new(Exit::Failed, "target", format!("mountinfo: {e}")))
+        };
+        let table = mounts()?;
+        let usable = |t: &bko_holt::mounts::Mount| {
+            closed_above(Path::new(&t.target)) && on_drive(t, m.rdev())
+        };
         if let Some((at, rw)) =
-            mounted_at(&table, &dev_s, (major(m.rdev()), minor(m.rdev())), &closed)
+            mounted_at(&table, &dev_s, (major(m.rdev()), minor(m.rdev())), &usable)
         {
             if !rw && !dry {
                 return Err(Stop::new(
@@ -339,6 +355,14 @@ impl Host for System {
                 Exit::Failed,
                 "target_mount_failed",
                 o.why(&tool::shown("mount", &["-o", opts, &dev_s, TARGET_DIR])),
+            ));
+        }
+        let own = mounts()?.into_iter().rev().find(|t| t.target == TARGET_DIR);
+        if own.is_none_or(|t| !on_drive(&t, m.rdev())) {
+            return Err(Stop::new(
+                Exit::Failed,
+                "target_mount_failed",
+                format!("{dev_s} was mounted at {TARGET_DIR}, but the folder there isn't on it"),
             ));
         }
         say(&format!(
@@ -702,7 +726,7 @@ mod tests {
 42 22 0:45 / /media/b rw shared:4 - btrfs /dev/sdc1 rw
 ";
         let t = bko_holt::mounts::parse_mountinfo(info);
-        let yes = |_: &str| true;
+        let yes = |_: &bko_holt::mounts::Mount| true;
         assert_eq!(
             mounted_at(&t, "/dev/sdb1", (8, 17), &yes),
             Some(("/media/usb".into(), false))
@@ -716,17 +740,65 @@ mod tests {
         assert_eq!(mounted_at(&t, "/dev/sdb1", (8, 17), &|_| false), None);
     }
 
-    /// A FUSE mount that names the drive as its source isn't the drive;
-    /// fuseblk (ntfs-3g) is, by its device number.
+    /// Where another mount covers the drive's, its path is the file system
+    /// on top: that mount is passed over, for one nothing covers or for
+    /// the run's own.
+    #[test]
+    fn a_covered_mount_is_passed_over() {
+        let at = |lines: &[&str]| {
+            let root = "22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw";
+            let info = [&[root], lines].concat().join("\n");
+            let t = bko_holt::mounts::parse_mountinfo(&info);
+            mounted_at(&t, "/dev/sdb1", (8, 17), &|_| true)
+        };
+        let found = |at: &str, rw: bool| Some((at.to_string(), rw));
+        let usb = "40 22 8:17 / /mnt/usb rw shared:2 - ext4 /dev/sdb1 rw";
+        assert_eq!(at(&[usb]), found("/mnt/usb", true));
+        // Another file system at the same place, or on a folder above it.
+        let over = "41 40 8:5 / /mnt/usb rw shared:3 - ext4 /dev/sda5 rw";
+        assert_eq!(at(&[usb, over]), None);
+        let above = "42 22 8:5 / /mnt rw shared:3 - ext4 /dev/sda5 rw";
+        assert_eq!(at(&[usb, above]), None);
+        // Beside it or below it: nothing covered.
+        let beside = "43 22 8:5 / /mnt/usb2 rw shared:3 - ext4 /dev/sda5 rw";
+        let below = "44 40 8:5 / /mnt/usb/x rw shared:3 - ext4 /dev/sda5 rw";
+        assert_eq!(at(&[usb, beside, below]), found("/mnt/usb", true));
+        // Mounted twice, one of them free: on top again, or elsewhere, read
+        // only there as it is.
+        let again = "45 42 8:17 / /mnt/usb rw shared:2 - ext4 /dev/sdb1 rw";
+        assert_eq!(at(&[usb, above, again]), found("/mnt/usb", true));
+        let free = "46 22 8:17 / /media/usb rw shared:2 - ext4 /dev/sdb1 rw";
+        assert_eq!(at(&[usb, over, free]), found("/media/usb", true));
+        let ro = "47 22 8:17 / /media/ro ro shared:2 - ext4 /dev/sdb1 rw";
+        assert_eq!(at(&[usb, over, ro]), found("/media/ro", false));
+        // A read-only mount that is covered stops nothing.
+        let ro_over = "48 47 8:5 / /media/ro rw shared:3 - ext4 /dev/sda5 rw";
+        assert_eq!(at(&[ro, ro_over]), None);
+        assert_eq!(at(&[ro, ro_over, free]), found("/media/usb", true));
+        // A folder of the drive's bound over it (the same device), or alone.
+        let bound = "49 40 8:17 /old /mnt/usb rw shared:2 - ext4 /dev/sdb1 rw";
+        assert_eq!(at(&[usb, bound]), None);
+        let folder = "50 22 8:17 /old /srv rw shared:2 - ext4 /dev/sdb1 rw";
+        assert_eq!(at(&[folder]), None);
+        assert_eq!(at(&[folder, usb]), found("/mnt/usb", true));
+        // btrfs, known by its source.
+        let btrfs = "51 22 0:45 / /mnt/usb rw shared:4 - btrfs /dev/sdb1 rw";
+        assert_eq!(at(&[btrfs]), found("/mnt/usb", true));
+        assert_eq!(at(&[btrfs, above]), None);
+    }
+
+    /// A FUSE mount that names the drive as its source isn't the drive
+    /// (nor is a tmpfs); fuseblk (ntfs-3g) is, by its device number.
     #[test]
     fn a_fuse_mount_named_for_the_drive() {
         let info = "\
 22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
 50 22 0:61 / /home/u/fake rw,nosuid,nodev shared:5 - fuse.sshfs /dev/sdb1 rw,user_id=1000
 51 22 0:62 / /home/u/fake2 rw,nosuid,nodev shared:6 - fuse /dev/sdb1 rw,user_id=1000
+53 22 0:63 / /srv/fake3 rw shared:8 - tmpfs /dev/sdb1 rw
 ";
         let t = bko_holt::mounts::parse_mountinfo(info);
-        let yes = |_: &str| true;
+        let yes = |_: &bko_holt::mounts::Mount| true;
         assert_eq!(mounted_at(&t, "/dev/sdb1", (8, 17), &yes), None);
         let info = "\
 22 1 8:2 / / rw,relatime shared:1 - ext4 /dev/sda2 rw
@@ -737,6 +809,25 @@ mod tests {
             mounted_at(&t, "/dev/sdb1", (8, 17), &yes),
             Some(("/media/ntfs".into(), true))
         );
+    }
+
+    /// The folder opened has the drive's device number, but on a file
+    /// system with numbers of its own.
+    #[test]
+    fn the_folder_is_on_the_drive() {
+        let t = bko_holt::testutil::TempDir::new("bkob-on-drive");
+        let dev = std::fs::metadata(t.path()).unwrap().dev();
+        let mount = |fstype: &str, target: &Path| bko_holt::mounts::Mount {
+            target: target.display().to_string(),
+            fstype: fstype.into(),
+            ..Default::default()
+        };
+        assert!(on_drive(&mount("ext4", t.path()), dev));
+        assert!(!on_drive(&mount("ext4", t.path()), dev + 1));
+        assert!(!on_drive(&mount("ext4", &t.path().join("gone")), dev));
+        for own in ["btrfs", "bcachefs"] {
+            assert!(on_drive(&mount(own, t.path()), dev + 1), "{own}");
+        }
     }
 
     #[test]

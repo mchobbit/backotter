@@ -518,6 +518,9 @@ class HostScripts(unittest.TestCase):
     def setUp(self):
         self.t = os.path.realpath(tempfile.mkdtemp(prefix="t2-i8-host-"))
         self.addCleanup(shutil.rmtree, self.t, True)
+        # img-lanes.sh makes /dev/shm/img-RUN-P: a RUN of this test's own, or two self-tests at
+        # once on one machine refuse each other.
+        self.run_id = os.path.basename(self.t)
 
     def test_img_refresh_holt_refuses_while_a_round_holds_the_host(self):
         w, hr, code = os.path.join(self.t, "w"), os.path.join(self.t, "state"), "c" * 64
@@ -559,12 +562,25 @@ class HostScripts(unittest.TestCase):
 
     def test_img_lanes_passes_the_run_the_refresh_and_the_plan(self):
         par = "f" * 64
-        r = self.lanes("--run", "r8", f"netbsd linux@{par}", BKO_PLAN_BUILDER_netbsd='{"vm":"netbsd11"}',
+        r = self.lanes("--run", self.run_id, f"netbsd linux@{par}", BKO_PLAN_BUILDER_netbsd='{"vm":"netbsd11"}',
                        BKO_PLAN_BKO_BIN="b" * 64)
         self.assertEqual(r.returncode, 0, r.stderr)
         calls = sorted(rd(os.path.join(self.t, "one.calls")).splitlines())
-        self.assertEqual(calls, [f"--refresh-from {par} linux|r8||{'b' * 64}",
-                                 f'netbsd|r8|{{"vm":"netbsd11"}}|{"b" * 64}'])
+        self.assertEqual(calls, [f"--refresh-from {par} linux|{self.run_id}||{'b' * 64}",
+                                 f'netbsd|{self.run_id}|{{"vm":"netbsd11"}}|{"b" * 64}'])
+
+    def test_img_lanes_peak_counts_a_deleted_open_file(self):
+        """The peak a lane's next --reserve is made from holds what is deleted and still open in
+        its TMPDIR (qemu's, a loop's), not only what du sees."""
+        self.lanes()     # (the stand-ins)
+        one = os.path.join(self.t, "stick", "img-one.sh")
+        wr(one, "#!/usr/bin/env bash\n"
+           'exec 5>"$TMPDIR/held"; rm "$TMPDIR/held"; head -c 30000000 /dev/zero >&5\n'
+           'for i in {1..300}; do k=$(cat "$BKO_IMG_DIR"/.peak-* 2>/dev/null); ((${k:-0} > 29000)) && break; sleep 0.1; done\n'
+           'mkdir -p "$BKO_IMG_DIR/linux"; echo 0 >"$BKO_IMG_DIR/linux/done.exit"\n', 0o755)
+        r = self.lanes("--run", self.run_id, "linux")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertGreater(int(rd(os.path.join(self.t, "w", "images", "linux", "peak-kib"))), 29000)
 
     def test_img_lanes_refuses_a_bad_unit(self):
         r = self.lanes("--run", "r8", "netbsd linux@abc")

@@ -5,9 +5,13 @@ import importlib.machinery
 import importlib.util
 import os
 import shutil
+import signal
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
+from unittest import mock
 
 TESTS = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(TESTS)
@@ -167,6 +171,89 @@ class UnitTests(unittest.TestCase):
                 os.environ["T2_SELFTEST_JOBS"] = old
         self.assertEqual(len(res), 3)
 
+    def test_jobs_by_the_cpus_the_load_leaves(self):
+        """UNIT_JOBS at least, more where CPUs are free, never more than there are; T2_SELFTEST_JOBS
+        overrides, and neither can pass the CPUs."""
+        env = {k: v for k, v in os.environ.items() if k != "T2_SELFTEST_JOBS"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            for cpus, load, want in ((12, 0.4, 11), (12, 3.0, 9), (12, 30.0, t2.UNIT_JOBS), (64, 10.0, 54), (4, 0.0, 4), (4, 9.0, 4)):
+                with mock.patch.object(t2.os, "cpu_count", lambda: cpus), mock.patch.object(t2.os, "getloadavg", lambda: (load, 0, 0)):
+                    self.assertEqual(t2.unit_jobs(), want, (cpus, load))
+            os.environ["T2_SELFTEST_JOBS"] = "3"
+            self.assertEqual(t2.unit_jobs(), min(3, os.cpu_count()))
+            os.environ["T2_SELFTEST_JOBS"] = "9999"
+            self.assertEqual(t2.unit_jobs(), os.cpu_count())
+
+    def test_each_file_is_told_as_it_ends(self):
+        """ENDED gets each file's result as it ends, in the order they end; UNIT_FIRST's start first."""
+        with open(os.path.join(self.d, "test_d.py"), "w") as f:   # the longest name on the list, a tiny file
+            f.write("import unittest\nclass T(unittest.TestCase):\n    def test_t(self):\n        pass\n")
+        told = []
+        with mock.patch.object(t2, "UNIT_FIRST", ("test_d.py", "test_gone.py")):
+            res = t2.unit_tests(sys.executable, dict(os.environ), tests=self.d, jobs=1, serial=("test_a",),
+                                ended=lambda *r: told.append(r))
+        self.assertEqual((told[0][0], told[-1][0]), ("test_d.py", "test_a.py (alone: test_a)"))
+        self.assertEqual(sorted(told), sorted(res))
+        self.assertTrue(all("\nCPU " in r[2] for r in told), told)
+
+    def test_the_real_first_list(self):
+        """UNIT_FIRST's files are there (a renamed one would only start late, unseen)."""
+        have = {n for d in t2.UNIT_DIRS for n in os.listdir(d)}
+        self.assertEqual([n for n in t2.UNIT_FIRST if n not in have], [])
+        self.assertTrue(os.path.isfile(t2.WARM))
+
+    def test_a_term_says_what_still_ran(self):
+        """`t2 self-test` over this test's own files, one of them hanging, sent a TERM."""
+        flag = os.path.join(self.d, "hangs")
+        with open(os.path.join(self.d, "test_slow.py"), "w") as f:
+            f.write("import subprocess, unittest\nclass T(unittest.TestCase):\n    def test_t(self):\n"
+                    f"        open({flag!r}, 'w').close()\n        subprocess.run(['sleep', '120'])\n")
+        code = ("import sys\nsys.path.insert(0, %r)\nfrom test_selftest import t2\n"
+                "t2.UNIT_DIRS, t2.UNIT_SERIAL, t2.UNIT_WARM = (%r,), ('test_a',), 0\n"
+                "sys.exit(t2.cmd_self_test([]))\n" % (TESTS, self.d))
+        env = dict(os.environ, T2_SELFTEST_JOBS="2", TMPDIR=self.d)
+        log = flag + ".log"
+
+        def said():
+            with open(log) as f:
+                return f.read()
+        with open(log, "w") as f:
+            p = subprocess.Popen([sys.executable, "-B", "-c", code], env=env, stdout=f, stderr=subprocess.STDOUT,
+                                 start_new_session=True)
+
+        def end():     # (the hanging test's sleep, which a TERM to t2 alone leaves)
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        self.addCleanup(end)
+        while not (os.path.exists(flag) and "test_b.py" in said() and "test_c.py" in said()):
+            self.assertIsNone(p.poll(), said())
+            time.sleep(0.05)
+        p.terminate()
+        p.wait(60)
+        text = said()
+        self.assertEqual(p.returncode, 143)
+        self.assertRegex(text, r"(?m)^     FAIL +[\d.]+ s \(CPU [\d.]+ s\) test_b\.py: exit 1$")
+        self.assertIn("ValueError: boom", text)     # a failure's output, said before the stop
+        self.assertRegex(text, r"(?m)^     ok   +[\d.]+ s \(CPU [\d.]+ s\) test_c\.py$")
+        self.assertRegex(text, r"(?m)^FAIL unit tests: stopped after [\d.]+ s; still running: test_slow\.py \(\d+ s\)$")
+        self.assertNotIn("test_a.py", text)         # nothing more started
+        self.assertEqual([n for n in os.listdir(self.d) if n.startswith("t2-selftest-")], [])
+
+    def test_the_gates_limit_keeps_the_output(self):
+        """hostjob.HostIO.local, which runs it for gate:selftest: past its limit rc 124 and all it
+        had said, what it says on the TERM too; the row's reason names what still ran."""
+        still = "FAIL unit tests: stopped after 2700.0 s; still running: test_slow.py (2600 s)"
+        rc, text = gate.HostIO().local(
+            ["/bin/sh", "-c", f"trap 'echo \"{still}\"; echo self-test: FAILED; exit 143' TERM\n"
+             "head -c 5000 /dev/zero | tr '\\0' x; echo; echo said; echo oops >&2; sleep 60 & wait"], timeout=3)
+        self.assertEqual((rc, text.splitlines()), (124, ["timed out after 3 s", "x" * 5000, "said", still,
+                                                         "self-test: FAILED", "oops"]))
+        o = gate.selftest_outcome({"t2-self-test": (rc, text), "drive-self-test": (0, "ok")})
+        self.assertEqual((o.verdict, o.needs), ("FAIL", {"t2-self-test": "FAIL", "drive-self-test": "PASS"}))
+        self.assertIn("exit 124: " + still, str(vars(o)))
+
     def test_signals_at_their_defaults_whatever_t2_inherited(self):
         """A t2 started as `nohup t2 ... &` from a script inherits SIGHUP, SIGINT and SIGQUIT
         ignored, and an ignored signal stays ignored across exec, so a test's child script
@@ -174,7 +261,6 @@ class UnitTests(unittest.TestCase):
         the test timed out (test_bs1_mageia's and test_bs1_pclinuxos's Stopped.test_signals,
         test_img_round_run's hup, OG4 2026-12-04).  Each test file's process starts with them
         at their defaults, so its children do too."""
-        import signal
         sigs = (signal.SIGHUP, signal.SIGINT, signal.SIGQUIT, signal.SIGTERM)
         with open(os.path.join(self.d, "test_d.py"), "w") as f:
             f.write("import signal, subprocess, unittest\nclass T(unittest.TestCase):\n"

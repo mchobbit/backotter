@@ -848,6 +848,11 @@ def run_loop(env, kind, host, attempt):
 EARLY = "early.json"   # gate:selftest's attempt 1, run beside a composite's children (early_selftest)
 
 
+# t2 self-test's limit (s): 1702 s on Bigfoot at load 20-37 (12 CPUs), 2026-12-23.  Past it,
+# its output so far is kept, and says what still ran (t2's unit_tests, hostjob.HostIO.local).
+SELFTEST_S = 2700
+
+
 def selftest_results(checkout, d, io):
     """{suite: (rc, output)}: t2 self-test and drive.py --self-test from CHECKOUT, with roots
     of their own under D (removed after: never this run's, never the defaults)."""
@@ -860,7 +865,7 @@ def selftest_results(checkout, d, io):
     e.pop("T2_LEDGER", None)
     res = {}
     t2 = os.path.join(checkout, "testvm", "test2", "t2")
-    res["t2-self-test"] = (io.local([sys.executable, "-B", t2, "self-test"], cwd=checkout, env=e, timeout=1800)
+    res["t2-self-test"] = (io.local([sys.executable, "-B", t2, "self-test"], cwd=checkout, env=e, timeout=SELFTEST_S)
                            if os.path.exists(t2) else (None, "no testvm/test2/t2"))
     drive = os.path.join(checkout, "testvm", "stictest1", "drive.py")
     res["drive-self-test"] = io.local([sys.executable, "-B", drive, "--self-test"], cwd=checkout, env=e, timeout=600)

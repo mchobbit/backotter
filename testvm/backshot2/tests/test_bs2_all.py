@@ -22,7 +22,8 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 BS2_DIR = os.path.dirname(HERE)
 sys.path.insert(0, BS2_DIR)
-from bs2lib import allrun as AR, ledger as L, sources as S  # noqa: E402
+import corpus_cases as K  # noqa: E402
+from bs2lib import allrun as AR, ledger as L, room as RM, sources as S  # noqa: E402
 
 
 def load(name, file):
@@ -158,6 +159,7 @@ class Skipped(unittest.TestCase):
                 mock.patch.dict(B.LISTED, clear=True), mock.patch.dict(B.CEILINGS, clear=True), \
                 mock.patch.dict(B.SCRATCH, clear=True), mock.patch.dict(B.COUNTS, {"sweep": AR.T0}), \
                 mock.patch.object(B, "rooms_of", lambda so: {h: {"free": 500 << 30, "sources": {}} for h in so}), \
+                mock.patch.object(RM, "growth", K.growth), \
                 contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             B.all_plan()
         t = out.getvalue()

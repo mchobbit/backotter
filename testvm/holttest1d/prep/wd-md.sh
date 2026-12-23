@@ -80,7 +80,7 @@ if first; then
         dd if=/dev/zero of="$d" bs=512 seek=$(($(sectors "$d") - 33)) count=33 conv=notrunc,fsync 2>/dev/null || bad "md: $d's backup GPT"
     done
     mdadm --create /dev/md/wd --run --quiet --level=1 --raid-devices=2 --metadata=1.2 --bitmap=none --assume-clean \
-        --homehost='<none>' --name=wd --uuid="$MD" "$@" || bad "md: mdadm --create"
+        --homehost=wdhost --name=wd --uuid="$MD" "$@" || bad "md: mdadm --create"
     settle
     mkfs.xfs -q -K -m uuid="$FS" -L ht-wd /dev/md/wd || bad "md: mkfs.xfs"
     corpus /dev/md/wd

@@ -648,7 +648,20 @@ than r151060, ...)"); the illumos image's build refuses one too
 (stick/illumos/platform.conf's `BASE_RELEASE_MIN`, and its build VM's
 kernel in `build.sh info`).  The boot state is the enabled services that say they
 aren't running (FreeBSD's `service -e`, OpenBSD's `rcctl ls failed`,
-illumos' `svcs`).
+illumos' `svcs`, AlpineBSD's `s6-rc -da list`).
+
+The listings, mtree's comparison, the boot state and the health check each
+prove that they ran to their end (`ask`): the guest says so, with the
+script's exit status, in a last line that is taken off the record.  An
+answer without it (a lost ssh, a timeout, a guest gone) is asked for 3 times
+and is then a harness FAIL ("... no whole answer from the guest in 3 tries",
+the run's class HARNESS when nothing else failed), never a PASS and never
+the restore's FAIL.  What the tools say of themselves counts too: an mtree
+that gave up (exit 1; 0 and 2 are its two verdicts), a find or sha256sum
+that failed, a service tool that lists no service at all, or a health check
+that ended before its last question is a FAIL that says so (a harness one on
+the source), and a comparison that doesn't name `var/log/bko-holt`, load's
+own log and new in every restored tree, compared nothing: a FAIL.
 
 The guest's disks are its image and its `vm-run-options`' `--disk` ones
 (named relative to its directory), as `ht1.sh` takes them, and each goes

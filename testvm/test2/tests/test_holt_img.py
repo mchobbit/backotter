@@ -236,11 +236,11 @@ class Driver(unittest.TestCase):
             self.assertEqual(src(name).count("-o ConnectTimeout=$SSH_CTO -o ServerAliveInterval=15"), n, name)
         ht = src("ht1-bsd.sh")
         listing = ht[ht.index("# Sockets aren't backed up"):ht.index('umount_script "$R/dumps/src.json" /mnt/src')]
-        self.assertIn("for li in 1 2 3; do", listing)
-        self.assertIn("[[ $lrc == 255 && ! -s $R/src.listing && ! -s $R/logs/fsmeta-src.log ]] || break", listing)
+        # (ask: an answer without its end is asked for 3 times, ht1-bsd-test.sh has its cases)
+        self.assertIn('ask "$rkey" "$(list_tree /mnt/src)" "$R/src.listing" "$R/logs/fsmeta-src.log"', listing)
         self.assertIn("elif [[ ! -s $R/src.listing ]]; then", listing)
-        verify = ht[ht.index('bad "mtree: not compared'):]
-        self.assertLess(verify.index('bad "mtree: not compared'), verify.index('mtree -f $RH/src.mtree'))
+        verify = ht[ht.index("\ntree_compare() {"):]
+        self.assertLess(verify.index("if [[ ! -s $R/src.listing ]]; then"), verify.index("mtree -f $RH/src.mtree"))
 
     def test_bsd_rescuer_disks_named_or_a_fail_line(self):
         # (copland 2026-11-19, omnios58-mirror: iostat -En a serial short, RN 3 of 4, and the

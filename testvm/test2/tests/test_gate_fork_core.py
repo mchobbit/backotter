@@ -6,6 +6,8 @@ Fixtures (gate_fork/): core-m-test.log, clementi's `cargo test -- --show-output`
 (2026-12-23), cut to the 21 tests that said they were skipped and some that didn't; core/, fork-root-core.sh's
 output for the same commit there (26 tests as root, all run); libtest-fail.txt, a small crate's with a failure."""
 
+import errno
+import fcntl
 import json
 import os
 import re
@@ -25,6 +27,7 @@ sys.path.insert(0, HERE)
 from t2lib import gate  # noqa: E402
 from t2lib import gate_judge_fork as judge  # noqa: E402
 import test_gate as tg  # noqa: E402 - its fakes and facts
+from test_gate_fork import FULL, MRunAgain, WAITS, m_run, m_skips, wait_for  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 FX = os.path.join(HERE, "fixtures", "gate_fork")
@@ -65,7 +68,7 @@ def core_files(**changed):
     """fork-root-core.sh's output on clementi, with CHANGED files (skips_tsv="..."; None: not there)."""
     d = os.path.join(FX, "core")
     f = {n: read(d, n) for n in os.listdir(d)}
-    f.update({re.sub(r"_(tsv|txt)$", r".\1", k): v for k, v in changed.items()})
+    f.update({re.sub(r"_(tsv|txt|log)$", r".\1", k): v for k, v in changed.items()})
     return {k: v for k, v in f.items() if v is not None}
 
 
@@ -73,12 +76,14 @@ def listing():
     return read(GATE, "rustic_core-root-tests.txt")
 
 
-def parse(case, text):
+def parse(case, text, steps=""):
     """results.py cargo's rows {(suite, test): status} and details.json for a test.log of TEXT; and its directory."""
     d = tempfile.mkdtemp(prefix="t2-core-")
     case.addCleanup(shutil.rmtree, d, True)
     with open(os.path.join(d, "test.log"), "w", encoding="utf-8") as f:
         f.write(text)
+    with open(os.path.join(d, "steps.tsv"), "w", encoding="utf-8") as f:
+        f.write(steps)
     r = subprocess.run([sys.executable, "-B", os.path.join(AUDIT, "results.py"), "cargo", d], capture_output=True, text=True,
                        timeout=60)
     case.assertEqual(r.stderr, "")
@@ -126,13 +131,163 @@ class MRun(unittest.TestCase):
 
     def test_the_layers_skips_are_its(self):
         """fork-root-core.sh's skips.tsv, made by its own lines from results.py's files."""
-        _, _, d = parse(self, read(FX, "core-m-test.log"))
-        code = re.search(r"python3 -I - \"\$mrun\" >\"\$out/skips\.tsv\" <<'EOF'\n(.*?\n)EOF\n",
-                         read(GATE, "fork-root-core.sh"), re.S).group(1)
-        r = subprocess.run([sys.executable, "-I", "-", d], input=code, capture_output=True, text=True, timeout=60)
-        self.assertEqual((r.returncode, r.stderr), (0, ""))
-        tests = [line.split("\t")[:2] for line in r.stdout.splitlines()]
+        log = read(FX, "core-m-test.log")
+        _, _, d = parse(self, log)
+        whole = dict(test_log=log, results_tsv=read(d, "results.tsv"), details_json=read(d, "details.json"))
+
+        def skips(commit=COMMIT, **files):
+            d = m_run(self, COMMIT, **dict(whole, **files))
+            said, out = m_skips("fork-root-core.sh", d, commit)
+            return said.replace(d, "D"), {n: x.replace(d, "D") for n, x in out.items()}
+        said, out = skips()
+        self.assertEqual((said, list(out)), ("", ["skips.tsv"]))
+        tests = [line.split("\t")[:2] for line in out["skips.tsv"].splitlines()]
         self.assertEqual(sorted(tests), sorted(line.split("\t")[:2] for line in core_files()["skips.tsv"].splitlines()))
+        # what can't be read leaves no list (an empty one would say that m skipped nothing)
+        for text, why in (('{"a', "JSONDecodeError: .*"), (None, "FileNotFoundError: .*details.json'")):
+            said, out = skips(details_json=text)
+            self.assertRegex(said, rf"^the m run's skips can't be read: \S*{why} \(D\)\n$")
+            self.assertEqual(out, {})
+        # nor does a run that was stopped: results.py writes details.json after results.tsv
+        for kw, why in ((dict(exit=None, results_tsv=None, details_json=None), "was stopped and has no results.tsv"), (dict(exit=None), "was stopped"),
+                        (dict(exit="1\n"), "ended with exit 1"), (dict(results_tsv=""), "ended with exit 0 and has no results.tsv")):
+            self.assertEqual(skips(**kw), (WAITS % "D" + f"the m run's skips can't be read: the run at D {why}\n", {}), kw)
+        # no run of the commit, or one from before audit-host.sh had cargo show what the tests print, says so
+        self.assertEqual(skips("b" * 40), ("", {"skips.none": f"no m run of rustic_core {'b' * 40} here (D): root-list not checked\n"}))
+        self.assertEqual(skips(test_log="test x ... ok\n"),
+                         ("", {"skips.none": "the m run at D didn't show what its tests printed: root-list not checked\n"}))
+
+    def test_a_test_program_that_ended_early_leaves_no_list(self):
+        """It shows what its tests printed as it ends: one that was killed lost the skips of all its tests."""
+        log = read(FX, "core-m-test.log")
+        lib, integration = log[:log.index("     Running tests/")], log[log.index("     Running tests/"):]
+        nested = lib.index("test result: ok. 1 passed; ")      # of a child process of a test
+        failed = "     Running tests/x.rs (target/debug/deps/x-0123456789abcdef)\n" + read(FX, "libtest-fail.txt")
+        nocompile = "error: could not compile `rustic_core` (lib test) due to 1 previous error\n"
+        for text, rc, why in ((lib[:nested] + integration, 101, f"#bin {LIB}"),
+                              (lib[:nested + 200] + integration, 101, "#build cargo test"),
+                              (lib[:nested + 200] + integration + failed, 101, "one has no test result"),
+                              (nocompile, 101, "#build cargo test"),
+                              (lib + failed, 137, "cargo test 137")):
+            steps = f"cargo test\t{rc}\t9\ncargo test --doc\t0\t9\n"
+            _, _, d = parse(self, text, steps)
+            d = m_run(self, COMMIT, test_log=text, results_tsv=read(d, "results.tsv"), details_json=read(d, "details.json"), steps_tsv=steps)
+            self.assertEqual(m_skips("fork-root-core.sh", d, COMMIT),
+                             (f"the m run's skips can't be read: not all test programs of {d} were built and got to their end: {why}\n", {}))
+        # a test that failed, in a program that ran to its end
+        steps = "cargo test\t101\t9\n"
+        _, _, d = parse(self, log + failed, steps)
+        d = m_run(self, COMMIT, test_log=log + failed, results_tsv=read(d, "results.tsv"), details_json=read(d, "details.json"), steps_tsv=steps)
+        said, out = m_skips("fork-root-core.sh", d, COMMIT)
+        self.assertEqual((said, list(out)), ("", ["skips.tsv"]))
+
+
+def both_scripts(case):
+    """(script, commit, its m run's directory, which of its files is read, what the script lists)"""
+    log = read(FX, "core-m-test.log")
+    _, _, d = parse(case, log)
+    core = m_run(case, COMMIT, test_log=log, results_tsv=read(d, "results.tsv"), details_json=read(d, "details.json"))
+    restic = m_run(case, "a" * 40, test_json=read(FX, "restic-m-test.json"))
+    for script, commit, d, name in (("fork-root.sh", "a" * 40, restic, "test.json"), ("fork-root-core.sh", COMMIT, core, "details.json")):
+        said, out = m_skips(script, d, commit)
+        case.assertEqual((said, list(out)), ("", ["skips.tsv"]))
+        case.assertGreater(len(out["skips.tsv"].splitlines()), 5)
+        yield script, commit, d, name, out
+
+
+class FailedCopy(unittest.TestCase):
+    """The lists are made in RAM; the disk that they are copied to is full: no list, and not the part that was written."""
+    CUTS = ('head -n 1 "$1"', ":")
+
+    def test_of_the_skips(self):
+        for script, commit, d, _, _ in both_scripts(self):
+            for cut in self.CUTS:
+                said, out = m_skips(script, d, commit, cp=FULL.replace("CUT", cut))
+                self.assertEqual(out, {}, (script, cut))
+                self.assertRegex(said, r"^the m run's skips can't be read: cp: error writing '\S+/out/skips\.tsv': No space left on device.*\n$")
+            # nor does a reader that was killed, which says nothing itself
+            said, out = m_skips(script, d, commit, python3="#!/bin/sh\nkill -9 $$\n")
+            self.assertEqual(out, {}, script)
+            self.assertRegex(said, r"(?m)^the m run's skips can't be read: .*%s\)\n\Z" % re.escape(d), script)
+
+    def test_of_the_quiet_tests(self):
+        line, = re.findall(r'^python3 -I "\$here/rust-quiet-tests\.py" .*(?:\n    .*)*', read(GATE, "fork-root-core.sh"), re.M)
+        for cut in (None, *self.CUTS):
+            with tempfile.TemporaryDirectory(prefix="t2-quiet-") as d:
+                for n in ("ram", "out", "bin"):
+                    os.mkdir(os.path.join(d, n))
+                tests = "".join(f"x\t{d}/lib.rs\ttests::{t}\n" for t in "ab")      # not in that source: both are listed
+                for n, text in (("lib.rs", ""), ("ram/tests.tsv", tests), *([("bin/cp", FULL.replace("CUT", cut))] if cut else [])):
+                    with open(os.path.join(d, n), "w", encoding="utf-8") as f:
+                        f.write(text)
+                    os.chmod(os.path.join(d, n), 0o755)
+                r = subprocess.run(["bash", "-uc", line], capture_output=True, text=True, timeout=60, env=dict(
+                    os.environ, here=GATE, ram=d + "/ram", out=d + "/out", PATH=d + "/bin:" + os.environ["PATH"]))
+                self.assertEqual(len(read(d, "ram", "quiet.tsv").splitlines()), 2, r.stderr)
+                self.assertEqual(os.listdir(d + "/out"), [] if cut else ["quiet.tsv"], cut)
+                self.assertEqual("No space left" in r.stderr, bool(cut), r.stderr)
+
+
+class AnotherMRun(unittest.TestCase):
+    """Another run starts the m run of the same commit again (fork-tests.sh --force) while fork-root.sh or fork-root-core.sh
+    runs: its files are gone, or a part, until it ends."""
+
+    def goes_on(self, target, said):
+        """The script waits, and audit-host.sh gets the target's lock, which it takes after its own."""
+        self.assertTrue(wait_for(lambda: "waiting for it" in said()), "it doesn't wait")
+
+        def taken():
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True
+            except BlockingIOError:
+                return False
+        with open(target, "a") as f:
+            self.assertTrue(wait_for(taken, 5), "it waits for the m run and keeps the lock that this one waits for")
+
+    def test_one_that_runs_is_waited_for(self):
+        for script, commit, d, _, want in both_scripts(self):
+            for rc, said, left in (("0\n", "", want), ("1\n", f"the m run's skips can't be read: the run at {d} ended with exit 1\n", {})):
+                again = MRunAgain(self, d)
+                again.begin()
+
+                def meanwhile(target, log):
+                    self.goes_on(target, log)
+                    again.end(rc)
+                self.assertEqual(m_skips(script, d, commit, meanwhile), (WAITS % d + said, left), script)
+
+    def test_one_that_begins_while_its_files_are_read(self):
+        for script, commit, d, name, want in both_scripts(self):
+            again = MRunAgain(self, d)
+            os.unlink(os.path.join(d, name))
+            os.mkfifo(os.path.join(d, name))       # the script reads it, until this end is closed
+            fds = []
+
+            def read_now():
+                try:
+                    fds.append(os.open(os.path.join(d, name), os.O_WRONLY | os.O_NONBLOCK))
+                except OSError as e:
+                    self.assertEqual(e.errno, errno.ENXIO)
+                return fds
+
+            def meanwhile(target, log):
+                self.assertTrue(wait_for(read_now), "it doesn't read the m run's files")
+                again.begin()
+                os.write(fds[0], b'{"Action": "start", "Pack')
+                os.close(fds[0])
+                self.goes_on(target, log)
+                again.end()
+            self.assertEqual(m_skips(script, d, commit, meanwhile), (WAITS % d, want), script)
+
+    def test_the_wait_has_a_limit(self):
+        for script, commit, d, _, _ in both_scripts(self):
+            MRunAgain(self, d).begin()
+            self.assertEqual(m_skips(script, d, commit, flock_max=0.2),
+                             (WAITS % d + f"the m run's skips can't be read: the run at {d} still goes on\n", {}), script)
+        for name, (_, script, *_) in gate.FORK_SCRIPTS.items():
+            if name.startswith("fork-root:"):      # it ends before the layer's own time does
+                limit, = re.findall(r"flock -s -w \$\(\(SECONDS < (\d+) \? \1 - SECONDS : 0\)\) ", read(GATE, script))
+                self.assertLessEqual(int(limit) + 600, gate.layer_entry(gate.load_layers(REPO), name)["timeout_s"])
 
 
 class QuietTests(unittest.TestCase):
@@ -288,6 +443,12 @@ class Judge(unittest.TestCase):
         o = self.outcome(skips_tsv=None, **{"skips.none": "no m run of rustic_core here: root-list not checked\n"})
         self.assertEqual((o.verdict, o.needs["root-list"]), ("PASS", "SKIP"))
         self.assertIn("no m run", o.extra["root_list"])
+        o = self.outcome(skips_tsv=None)        # there is one, and it couldn't be read
+        self.assertEqual((o.verdict, o.needs["root-list"]), ("FAIL", "FAIL"))
+        self.assertEqual(o.fails, ["the m run's skips can't be read (job.log): a skip that nobody reviewed isn't noticed"])
+        why = "the m run's skips can't be read: the run at /x was stopped"
+        o = self.outcome(skips_tsv=None, job_log=f"07:59:42 fork-root-core: {why}\n07:59:42 fork-root-core: done; results in /y\n")
+        self.assertEqual((o.verdict, o.needs["root-list"], o.fails), ("FAIL", "FAIL", [why]))
         o = self.outcome(quiet_tsv=None)
         self.assertEqual((o.verdict, o.needs["root-list"]), ("FAIL", "FAIL"))
 

@@ -18,6 +18,17 @@ from .gate_judge import GO_EVENT, Outcome, cut, harness, parse_root_list, tail
 GO_SUBSKIP = re.compile(r"^\s*--- SKIP: ([^/\s]+)/(\S+) \([\d.]+s\)")
 
 
+# What fork-root.sh and fork-root-core.sh say of an m run whose skips they couldn't list.
+SKIPS_UNREAD = "the m run's skips can't be read"
+
+
+def skips_unread(files):
+    """The fail line of a script that ran to its end and left neither skips.tsv nor skips.none, which
+    says that there is no m run: its own words in job.log."""
+    said = re.search(re.escape(SKIPS_UNREAD) + ": .+", files.get("job.log") or "")
+    return said.group() if said else f"{SKIPS_UNREAD} (job.log): a skip that nobody reviewed isn't noticed"
+
+
 def skipped_subtests(text):
     """go test -test.v output: {top-level test: [(subtest, what it said)]} of its skipped subtests."""
     said, skipped, cur = {}, {}, None
@@ -35,8 +46,9 @@ def skipped_subtests(text):
 
 
 def fork_root_outcome(listing, files):
-    """gate:fork-root:restic: gate_judge.fork_root_outcome's needs, and a listed test with a
-    skipped subtest FAILs: go test passes such a test, which didn't run in full."""
+    """gate:fork-root:restic: gate_judge.fork_root_outcome's needs, a listed test with a skipped
+    subtest FAILs (go test passes such a test, which didn't run in full), and root-list does when
+    the m run's skips couldn't be read."""
     o = gate_judge.fork_root_outcome(listing, files)
     if o.harness:
         return o
@@ -53,6 +65,10 @@ def fork_root_outcome(listing, files):
                 said = subs[0][1]            # its reason ends the line, which Outcome cuts at 200
                 fails.append(f"{t}: {len(subs)} subtests skipped ({', '.join(s for s, _ in subs[:3])}): "
                              + (said if len(said) <= 70 else ".." + said[-68:]))
+    if "skips.tsv" not in files and "skips.none" not in files:
+        needs["root-list"] = "FAIL"
+        fails.insert(0, skips_unread(files))
+        o.extra.pop("root_list", None)       # its "no m run": there is one
     return Outcome(needs, fails, o.extra, note=o.note)
 
 
@@ -141,16 +157,19 @@ def fork_root_core_outcome(listing, files):
             unreviewed.setdefault(f"{p[0]} {p[1]}", cut(f"may return early and say nothing, {p[2]}: {p[3]}", 160))
     if "quiet.tsv" not in files:
         needs["root-list"] = "FAIL"
-        fails.insert(0, "rust-quiet-tests.py didn't run: a test that returns early and says nothing isn't noticed")
+        fails.insert(0, "rust-quiet-tests.py left no list (job.log): a test that returns early and says nothing isn't noticed")
     elif unreviewed:
         needs["root-list"] = "FAIL"
         # First: Outcome keeps 20 fails.
         fails.insert(0, "not reviewed (a run or out line in rustic_core-root-tests.txt): " +
                      ", ".join(k.rsplit("::", 1)[-1] for k in sorted(unreviewed)[:8]))
         extra["unreviewed"] = unreviewed
+    elif "skips.tsv" not in files and "skips.none" not in files:
+        needs["root-list"] = "FAIL"
+        fails.insert(0, skips_unread(files))
     elif "skips.tsv" not in files:
         needs["root-list"] = "SKIP"
-        extra["root_list"] = cut(files.get("skips.none") or "no m run of this commit on the host", 150)
+        extra["root_list"] = cut(files["skips.none"] or "no m run of this commit on the host", 150)
     else:
         needs["root-list"] = "PASS"
     extra["cleanup"] = cleaned or "nothing was left mounted or attached"

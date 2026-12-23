@@ -75,6 +75,7 @@ A cell is **due** when a scope rule selects it and it has no PASS at its current
 - Added cases: 16 and 64 KiB xattrs (torture.sh:46 stops at 3,000 bytes), a hard link changed between backups, near-full compressed btrfs and bcachefs, and every fixture case that needs no LSM from the 28 checks the Linux binaries run (27 Linux guests and sculpt2610). The 13 non-Linux templates and the SELinux cases need their guests.
 - The OS-gated fork tests, in the build guests.
 - The small hosts' shares are one test: since 2026-12-23 one of them runs each loop for all of them at one key (testvm/test2/README.md, "How a plan decides"); Chopin and Cinqcent run their own.
+- A layer, fast or slow, that another run has passed at its key since a run's plan was made is taken, not run again (since 2026-12-23; the same section; `T2_GATE_ADOPT=0` turns it off; never for a fresh word).
 
 **Pass.** Each due layer passes or gives a LIMIT the baseline allows; a plan diff is accepted once its guests pass HoltTest2. **Cost.** Fast part 2–10 min (fork suites 97 s warm, 8.8 min cold). Slow part ~30–35 min per host at 4–6 runs at once (8 took 26 min [cheap (a)]), plus ~30 gm of build guests; est. ≤2 GB of build cache.
 

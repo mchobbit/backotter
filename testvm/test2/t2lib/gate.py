@@ -81,15 +81,14 @@ HOST_ROOT/runs/RUN/gate/LAYER/ (scratch only in reserved RAM directories), and i
 are measured there afterwards, from the copy, with the host's facts, through the copy's
 own t2lib (hostrun.HostCtx, as t2-host's row builders are).  A layer holds
 MAC_ROOT/runs/.lock-gate-LAYER while it runs, so that two runs never run one layer at
-once (R21).  With T2_GATE_ADOPT=1 (opt-in; unset, a run that waited runs the layer itself,
-as before), a run that had to wait for that lock adopts the other run's row instead of
-running the layer again (adopt_after_wait), when that row is a valid PASS of the same cell
-(layer and host), written on that host since the wait began, by the same commit and tree
-(dirty files alike, and known on both sides), for the same set, its key this run's planned
-key; anything else (a FAIL, another commit or key, no planned key, a tree not known, the
-host not answering) runs it as before.  A layer one host of a class runs needs no opt-in: runs
-of it at one key wait for each other on every host of the class (.lock-gate-LAYER-CLASS-KEY),
-and take each other's PASS (class_passed).
+once (R21).  With the lock held, just before the layer starts, its host's ledger is read
+again, and a PASS that another run has got since this run's plan was made is taken instead of
+running the layer again (passed_since; T2_GATE_ADOPT=0: never): a valid one at the planned key,
+from the same commit and dirty files (adoptable), begun after every failure at that key was
+written.  A fresh word's cell (All, SweepTest2, a layer named) always runs, and so does one
+whose host doesn't answer.  For a layer one host of a class runs, runs of it at one key wait
+for each other on every host of the class (.lock-gate-LAYER-CLASS-KEY), and take each other's
+PASS.
 """
 
 import fcntl
@@ -1576,104 +1575,89 @@ def not_started(env, cell):
             "plan_diff": None}
 
 
+# Another run's PASS, taken as a layer starts.
 ADOPT_ENV = "T2_GATE_ADOPT"
+OWN_ONLY = ("failed", "new", "pass-uncommitted")   # what only a PASS of the cell's own host answers
 
 
 def adopt_enabled():
-    """Adopt-after-wait is opt-in: T2_GATE_ADOPT=1.  Off, locked() is the lock alone."""
-    return os.environ.get(ADOPT_ENV) == "1"
+    """T2_GATE_ADOPT=0: every due layer runs, whatever another run has passed since the plan."""
+    return os.environ.get(ADOPT_ENV) != "0"
+
+
+def taken_from(env, cell):
+    """(KEY, HOSTS): a PASS another run gets after this run's plan was made may stand for CELL when it
+    is at KEY (a class_key: CELL's as planned) and ran on one of HOSTS, CELL's own host or, for a
+    layer one host of a class runs, any of the class (class_hosts; its own alone for a rule in
+    OWN_ONLY).  (None, ()): CELL runs whatever passed (a fresh word's, no plan, T2_GATE_ADOPT=0;
+    a self-test whose attempt 1 ran beside the composite's children: its result is this run's)."""
+    name, at = split_cell(cell)
+    pc = env.plan_cell(cell)
+    rule = getattr(pc, "rule", None) or ""
+    if not adopt_enabled() or not (rule in OWN_ONLY or rule.startswith("changed:")) \
+            or (name == "selftest" and os.path.exists(os.path.join(env.mac_root, "runs", env.run, "gate", "selftest", EARLY))):
+        return None, ()
+    host = env.host_for(cell)
+    inp = (getattr(pc, "inp", None) or {}).get(host)
+    if not inp:
+        return None, ()
+    others = () if rule in OWN_ONLY else class_hosts(entry_or_empty(env.layers, name), at)
+    return class_key(cell, inp), others or (host,)
 
 
 def locked(env, cell, fn):
-    """FN()'s entry for CELL, run under its LayerLock, or the entry of another run's PASS taken for it:
-    its class's (class_passed), and, opted in, the one it waited for (adopt_after_wait)."""
-    key = shared_key(env, cell)
-    if key is None:
-        return locked_cell(env, cell, fn)
+    """FN()'s entry for CELL, run under its LayerLock, or the entry of another run's PASS taken for it
+    once the lock is held (passed_since)."""
+    key, hosts = taken_from(env, cell)
 
     def take_or_run():
-        return class_passed(env, cell, key) or fn()
-    if getattr(env.plan_cell(cell), "rule", None) == "failed":   # (its own host's rerun: it waits for no other's)
-        return locked_cell(env, cell, take_or_run)
+        with LayerLock(env, cell):
+            return passed_since(env, cell, key, hosts) or fn()
+    if len(hosts) < 2:
+        return take_or_run()
     name, host = split_cell(cell)
     # one run of it at a time at this key, on whichever host of the class
     with LayerLock(env, f"gate:{name}@{host_class(host)}-{key[:12]}"):
-        return locked_cell(env, cell, take_or_run)
+        return take_or_run()
 
 
-def locked_cell(env, cell, fn):
-    if not adopt_enabled():
-        with LayerLock(env, cell):
-            return fn()
-    with LayerLock(env, cell) as lk:
-        if lk.waited_from:
-            e = adopt_after_wait(env, cell, lk.waited_from)
-            if e is not None:
-                return e
-        return fn()
+def adoptable(r, tree, set_name, run):
+    """Whether PASS row R is of the test this run (RUN) would do on TREE, its copy on R's host (tree_info):
+    another run's, from the same commit and dirty files (both known: tree_info's None, a copy whose
+    stamps don't say it is clean, is like no other), on SET_NAME (None: the layer tests no set)."""
+    commit, dirty = (tree or {}).get("commit"), (tree or {}).get("dirty")
+    return (r.get("run") != run and bool(commit) and r.get("commit") == commit
+            and isinstance(dirty, dict) and r.get("dirty") == dirty
+            and (set_name is None or (r.get("meta") or {}).get("set") == set_name))
 
 
-def shared_key(env, cell):
-    """CELL's class_key as planned, when a PASS its class has had since the plan was made may stand for
-    it: a layer one host of a class runs (class_hosts), due since its inputs changed or for a rerun.
-    None: it runs whatever passed meanwhile (a fresh word's cell, a host that never passed the layer,
-    a file changed that no spec names, no plan)."""
-    name, host = split_cell(cell)
-    pc = env.plan_cell(cell)
-    rule = getattr(pc, "rule", None) or ""
-    inp = (getattr(pc, "inp", None) or {}).get(host)
-    if not inp or not class_hosts(entry_or_empty(env.layers, name), host):
+def passed_since(env, cell, key, hosts):
+    """CELL's entry, outcome adopted, from the newest PASS another run has got since this run's plan was
+    made (taken_from's KEY and HOSTS, whose ledgers are read now) of the test this run would do
+    (adoptable), no failure at KEY hidden by it (class_pass).  None: CELL runs, as when a ledger
+    can't be read."""
+    if key is None:
         return None
-    if rule != "failed" and (not rule.startswith("changed:") or rule == "changed:unmapped"):
-        return None
-    return class_key(cell, inp)
-
-
-def class_passed(env, cell, key):
-    """CELL's entry from a PASS at KEY that another run got since this run's plan was made, on any host of its
-    class (class_pass over the ledgers of those with a copy of this run, read now), outcome adopted; a
-    failed cell's only from its own host, whose rerun it is.  None: it runs, as when a ledger can't be read."""
-    name, host = split_cell(cell)
+    name, at = split_cell(cell)
     known = {r.get("id") for r in env.rows}
-    cells = {f"gate:{name}@{h}": h for h in class_hosts(entry_or_empty(env.layers, name), host)}
-    rows = [r for r in env.rows if r.get("cell") in cells]
+    cells = {f"gate:{name}@{h}" if at else cell: h for h in hosts}
+    rows, trees = [r for r in env.rows if r.get("cell") in cells], {}
     for c, h in cells.items():
-        if not env.copy.get(h):
+        if h != "mac" and not env.copy.get(h):
             continue   # (not one of this run's hosts: what the plan knew of it)
         newest = parse_utc(max((str(r.get("t") or "") for r in env.rows if r.get("host") == h), default=""))
-        got, _ = rows_since(env, h, c, utc_now(newest - 600) if newest else "")
+        got, trees[h] = rows_since(env, h, c, utc_now(newest - 600) if newest else "")
         if got is None:
             env.log(f"{cell}: {h}'s ledger can't be read: it runs here")
             return None
         rows += [r for r in got if r.get("id") not in known]
-    pc = env.plan_cell(cell)
-    own = getattr(pc, "rule", None) == "failed"
-    r = class_pass(cell, key, rows, lambda r: r.get("committed") is True and r.get("id") not in known
-                   and (r.get("cell") == cell or not own))
+    set_name = env.set_name if entry_or_empty(env.layers, name).get("bins") else None
+    r = class_pass(cell, key, rows, lambda r: r.get("id") not in known
+                   and adoptable(r, trees.get(r.get("host")), set_name, env.run))
     if r is None:
         return None
     env.log(f"{cell}: {r.get('host')} passed it at this key since the plan ({r.get('id')}, run {r.get('run')}): not run again")
     return adopted(env, cell, r, f"{r.get('host')}'s PASS stands: {r.get('id')}, run {r.get('run')}'s, since the plan")
-
-
-def adoptable(rows, cell, host, tree, planned, set_name, since, run=None):
-    """The newest of ROWS that a run which waited for CELL's lock since SINCE may take as its
-    own: a valid gate run row of CELL on HOST, verdict PASS, written since SINCE by another
-    run (not RUN), from the commit and dirty files of TREE (this run's copy there: tree_info),
-    for SET_NAME, its key PLANNED.  None when there is none (or no commit, no planned key, or
-    TREE's dirty files not known: tree_info's None for a copy whose stamps don't say it is
-    clean, which two unknown trees never count as alike)."""
-    commit = (tree or {}).get("commit")
-    dirty = (tree or {}).get("dirty")
-    if not commit or not planned or not isinstance(dirty, dict):
-        return None
-    ok = [r for r in rows or () if isinstance(r, dict) and r.get("cell") == cell and r.get("host") == host
-          and r.get("family") == "gate" and r.get("kind") == "run" and r.get("verdict") == "PASS"
-          and r.get("valid") is True and r.get("commit") == commit
-          and isinstance(r.get("dirty"), dict) and r.get("dirty") == dirty
-          and r.get("key") == planned and (r.get("meta") or {}).get("set") == set_name
-          and str(r.get("t") or "") >= since and (run is None or r.get("run") != run)]
-    return max(ok, key=lambda r: (str(r.get("t") or ""), str(r.get("id") or ""))) if ok else None
 
 
 def rows_since(env, host, cell, since):
@@ -1695,26 +1679,6 @@ def rows_since(env, host, cell, since):
     except Exception:   # noqa: BLE001 - nothing adopted: the layer runs
         return None, None
     return r.get("rows_of"), r.get("tree")
-
-
-def adopt_after_wait(env, cell, since):
-    """CELL's entry from the row another run wrote while this one waited for its lock
-    (adoptable()), outcome adopted; None: run it."""
-    host = env.host_for(cell)
-    pc = env.plan_cell(cell)
-    if pc is None:
-        return None
-    planned = (getattr(pc, "keys", None) or {}).get(host) or getattr(pc, "key", None)
-    if not planned:
-        return None
-    rows, tree = rows_since(env, host, cell, since)
-    r = adoptable(rows, cell, host, tree, planned, env.set_name, since, env.run)
-    if r is None:
-        env.log(f"{cell} on {host}: nothing to adopt from the run it waited for: it runs here")
-        return None
-    env.log(f"{cell} on {host}: adopted {r.get('id')}, run {r.get('run')}'s PASS")
-    return adopted(env, cell, r, f"adopted {r.get('id')}: run {r.get('run')} passed it on {host} while this run waited, "
-                                 f"same commit and key")
 
 
 def adopted(env, cell, r, why):
@@ -1756,18 +1720,20 @@ def run_cell(env, cell, commits=None):
 
 
 def run_fork_cells(env, cells, commits):
-    """The fork layers: one fork-tests.sh per host and attempt; the layers that FAIL (or
-    don't finish) run again together as attempt 2.  {cell: entry}."""
-    names = [split_cell(c)[0][5:] for c in cells]
+    """The fork layers: one fork-tests.sh per host and attempt, for those no other run has passed since
+    the plan (passed_since); the layers that FAIL (or don't finish) run again together as
+    attempt 2.  {cell: entry}."""
     locks = [LayerLock(env, c) for c in cells]
     for lk in locks:
         lk.__enter__()
     try:
-        first = run_forks(env, names, 1, commits)
+        out = {c: passed_since(env, c, *taken_from(env, c)) for c in cells}
+        left = [c for c in cells if out[c] is None]
+        names = [split_cell(c)[0][5:] for c in left]
+        first = run_forks(env, names, 1, commits) if left else {}
         again = [n for n in names if first[n].verdict in ("FAIL", "HARNESS") and not first[n].still_running]
         second = run_forks(env, again, 2, commits) if again else {}
-        out = {}
-        for c, n in zip(cells, names):
+        for c, n in zip(left, names):
             seq = iter([first[n]] + ([second[n]] if n in second else []))
             out[c] = run_one(env, c, lambda a, seq=seq: next(seq, None) or harness("no second fork-tests.sh run"))
         return out

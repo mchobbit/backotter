@@ -490,7 +490,8 @@ root).*  Where this section left it open:
 - Disks: recorded by serial, the first that no other disk has too, as
   `--only-disk` reads them (the device's own, then udev's, by which udev
   257 tells an NVMe drive's namespaces apart); one with none of its own
-  (two cheap disks alike) by its kernel name, said
+  (two cheap disks alike; an answers file whose `record` gives the serial
+  of two disks is refused, exit 2) by its kernel name, said
   (names can change between boots).  Removable and USB disks are said,
   never offered.  A ZFS pool is left out by its name (`left_out`'s
   dataset form); a file system without a UUID can't be left out (record

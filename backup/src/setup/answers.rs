@@ -26,7 +26,8 @@
 //!   left out.  `leave_out` also names what is on a recorded disk and in no
 //!   backup (a Windows partition, a closed LUKS container, a dataset
 //!   nothing mounts), by the UUID, PARTUUID or dataset setup's refusal of
-//!   it says.  Every entry must name something (exit 2 otherwise).
+//!   it says.  Every entry must name something, and one of `record` no
+//!   more than one disk (exit 2 otherwise).
 //! - `target.holds_data_ok`: a local target on an internal disk that the
 //!   system mounts or fstab names (its own contents then in no backup) is
 //!   taken only when true.

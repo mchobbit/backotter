@@ -82,7 +82,7 @@ pub trait Ask {
     /// No answer.
     fn leave_out(&mut self, item: &Item, earlier: bool) -> Result<bool, Stop>;
     /// After every `disk` and `leave_out`: an answer that named nothing
-    /// setup listed.
+    /// setup listed, or two disks.
     ///
     /// # Errors
     ///
@@ -307,6 +307,17 @@ impl Ask for FromFile {
 
     fn disks_done(&mut self, disks: &[Disk]) -> Result<(), Stop> {
         for (i, e) in self.a.record.iter().enumerate() {
+            let named: Vec<&str> = disks
+                .iter()
+                .filter(|d| names_disk(e, d))
+                .map(|d| d.shown.as_str())
+                .collect();
+            if named.len() > 1 {
+                return Err(bad_answers(format!(
+                    "disks.record {e:?} names {}: give the kernel name of the one meant",
+                    named.join(" and ")
+                )));
+            }
             if self.used_record[i] {
                 continue;
             }
@@ -1398,6 +1409,34 @@ pub(crate) mod tests {
                 .starts_with("disks.leave_out \"nosuch\" names no file system"),
             "{e:?}"
         );
+    }
+
+    /// A `disks.record` answer that two disks go by (a serial both have) is
+    /// refused, naming them: it recorded each one asked about.
+    #[test]
+    fn a_serial_of_two_disks_from_a_file() {
+        let needed = vec![("vda".to_string(), "/".to_string())];
+        for (twin, rest) in [("vdd", r#""vde""#), ("vda", r#""vdd", "vde""#)] {
+            let mut facts = super::super::disks::tests::facts();
+            facts.disks.get_mut(twin).unwrap().serial = Some("SB".into());
+            let disks = super::super::disks::survey(&facts, &needed, Some("u-sdc1"));
+            let answered = |record: &str| -> Result<(), Stop> {
+                let mut f = file_answers(&format!(r#", "disks": {{"record": [{record}]}}"#));
+                for d in disks.iter().filter(|d| d.role == Role::Ask) {
+                    f.disk(d, false)?;
+                }
+                f.disks_done(&disks)
+            };
+            for both in ["SB", "/dev/disk/by-id/ata-M_SB"] {
+                let e = answered(&format!(r#"{rest}, "{both}""#)).unwrap_err();
+                assert_eq!((e.exit, e.code), (Exit::Usage, "bad_answers"), "{both}");
+                for d in ["vdb", twin] {
+                    let shown = format!("{d} (M, 1 GiB, serial SB)");
+                    assert!(e.text.contains(&shown), "{}", e.text);
+                }
+            }
+            answered(r#""vdb", "vdd", "vde""#).unwrap();
+        }
     }
 
     #[test]

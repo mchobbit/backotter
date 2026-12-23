@@ -15,15 +15,24 @@
     clippy::unwrap_used
 )]
 
-use crate::bytes::{ByteSource, OffsetSource, be32, be64, le32, le64, u8_at};
+use super::samples::{MORE, places, volumes, xfs_first};
+use crate::bytes::{ByteSource, OffsetSource, be16, be32, be64, le32, le64, u8_at};
 use crate::parttable::{Table, read_table};
 use crate::probe::md::{Member, member};
 use crate::probe::{Content, probe_all};
-use crate::report::rfc3339;
+use crate::report::{human, rfc3339};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// What to do about two disks that may be an array's, but aren't alike.
 pub const ADVICE: &str = "if this machine runs on that array, start it, see that all its disks are in it (cat /proc/mdstat), shut it down and try again, or back up the running system; if it doesn't, give --disk only for the disk it runs on, or disconnect the others";
+
+/// In how many places the disks of an array are compared, shared out by its
+/// partitions' size (and MORE of each, and half as many again, `places`): what
+/// a hard disk reads in some fifteen seconds.
+const PLACES: u64 = 512;
+
+/// A disk to read, by several threads in turn.
+type Source = Box<dyn ByteSource + Send>;
 
 /// A whole disk with an md superblock.
 #[derive(Debug, Clone)]
@@ -36,17 +45,25 @@ pub struct Disk {
     /// Whether the table can be the array's.
     fits: bool,
     parts: Vec<Part>,
+    /// Where `compare` found this and the array's other disks alike, or what
+    /// isn't.
+    compared: Option<Result<String, String>>,
 }
 
 /// A partition of it.
 #[derive(Debug, Clone)]
 struct Part {
     number: u32,
+    /// Where on the disk it is, in bytes.
+    start: u64,
+    len: u64,
     /// What it holds: each signature's type, UUID and label.
     holds: Vec<(String, Option<String>, Option<String>)>,
     /// What changes with each mount and unmount of that (`written`).
     wrote: Option<Vec<u8>>,
     at: Option<At>,
+    /// When it says it was last written to (`when`).
+    when: Option<u64>,
 }
 
 /// When a file system was last written to.
@@ -58,6 +75,43 @@ enum At {
     Count(u64),
 }
 
+/// When C, a file system on PART or what holds some, says that it was last
+/// written to, by the clock, in seconds since 1970: an ext in its superblock,
+/// an XFS by when the first inodes of each of its allocation groups changed,
+/// among them its root directory's and some of those in it.
+fn when(part: &dyn ByteSource, c: &Content) -> Option<u64> {
+    match c.kind.as_str() {
+        "ext2" | "ext3" | "ext4" => {
+            let sb = part.read_exact_at(1024, 1024)?;
+            // s_wtime, and its high byte.
+            Some(u64::from(le32(&sb, 48)) | u64::from(u8_at(&sb, 0x274)) << 32)
+        }
+        "xfs" => {
+            let size = be16(&part.read_exact_at(0, 512)?, 104).max(1).into();
+            let read = |(at, len)| part.read_exact_at(at, usize::try_from(len).ok()?);
+            let all = xfs_first(part)?.into_iter().filter_map(read);
+            let all = all.collect::<Vec<_>>().concat();
+            let inodes = all.chunks_exact(size).filter(|i| i.starts_with(b"IN"));
+            let changed = inodes.map(|i| {
+                let at = be64(i, 48);
+                // Nanoseconds since 1901, or seconds and nanoseconds.
+                if u8_at(i, 4) > 2 && be64(i, 120) & 8 != 0 {
+                    (at / 1_000_000_000).saturating_sub(1 << 31)
+                } else {
+                    at >> 32
+                }
+            });
+            changed.max()
+        }
+        "LVM2_member" => {
+            let all = volumes(part)?;
+            let each = all.iter().filter_map(|lv| when(lv, lv.holds.as_ref()?));
+            each.max()
+        }
+        _ => None,
+    }
+}
+
 /// What C, a file system or a container on PART, writes there each time it
 /// is mounted and unmounted or its layout changes, and when that was.  What
 /// is in a container isn't looked at.  None where that can't be read, or
@@ -66,9 +120,7 @@ fn written(part: &dyn ByteSource, c: &Content) -> Option<(Vec<u8>, Option<At>)> 
     match c.kind.as_str() {
         "ext2" | "ext3" | "ext4" => {
             let sb = part.read_exact_at(1024, 1024)?;
-            // s_wtime, and its high byte.
-            let at = u64::from(le32(&sb, 48)) | u64::from(u8_at(&sb, 0x274)) << 32;
-            Some((sb, Some(At::Time(at))))
+            Some((sb, when(part, c).map(At::Time)))
         }
         "btrfs" => {
             let sb = part.read_exact_at(0x10000, 4096)?;
@@ -92,7 +144,8 @@ fn written(part: &dyn ByteSource, c: &Content) -> Option<(Vec<u8>, Option<At>)> 
         "LVM2_member" => {
             let vg = c.extra.as_ref().map(crate::json::Value::compact);
             let all = [c.to_json().compact(), vg.unwrap_or_default()];
-            Some((all.concat().into_bytes(), None))
+            let at = when(part, c).map(At::Time);
+            Some((all.concat().into_bytes(), at))
         }
         "zfs_member" | "linux_raid_member" => None,
         _ => Some((Vec::new(), None)),
@@ -159,14 +212,14 @@ fn parts(src: &dyn ByteSource, ss: u64, table: Option<&Table>) -> Vec<Part> {
         .filter(|(n, ..)| !extended(*n))
         .map(|(n, start, sectors)| {
             let (start, len) = (start.saturating_mul(ss), sectors.saturating_mul(ss));
-            let inner = src;
-            Part::read(n, &OffsetSource { inner, start, len })
+            Part::read(n, src, start, len)
         })
         .collect()
 }
 
 impl Part {
-    fn read(number: u32, src: &dyn ByteSource) -> Self {
+    fn read(number: u32, inner: &dyn ByteSource, start: u64, len: u64) -> Self {
+        let src = &OffsetSource { inner, start, len };
         let found = probe_all(src);
         let mut wrote = Some(Vec::new());
         let mut at = None;
@@ -181,6 +234,9 @@ impl Part {
         }
         Self {
             number,
+            start,
+            len,
+            when: found.iter().filter_map(|c| when(src, c)).max(),
             holds: (found.into_iter())
                 .map(|c| (c.kind, c.uuid, c.label))
                 .collect(),
@@ -215,6 +271,7 @@ impl Disk {
             shows,
             parts: parts(src, ss, table.as_ref()),
             table,
+            compared: None,
         })
     }
 
@@ -373,6 +430,19 @@ fn misfit(set: &[&Disk]) -> Option<String> {
             };
             return Some(format!("{} isn't the same on them{last}", p.says()));
         }
+        // An array is written to last of all when its machine stops, after
+        // what is on it.
+        let ran = first.md.updated;
+        if let Some(t) = all.iter().filter_map(|x| x.when).max().filter(|&t| t > ran) {
+            let (t, ran) = (rfc3339(t), rfc3339(ran));
+            let p = p.says();
+            return Some(format!(
+                "{p} was last written to at {t}, and the array at {ran}"
+            ));
+        }
+    }
+    if let Some(Err(why)) = &first.compared {
+        return Some(why.clone());
     }
     let (d, p) = spares.iter().find_map(|d| Some((d, d.in_use()?)))?;
     Some(format!(
@@ -392,6 +462,102 @@ pub fn certain<'a>(set: &[&'a Disk]) -> Vec<&'a Disk> {
         now.clear();
     }
     now
+}
+
+/// Compares what is on the disks of each array among DISKS that all else says
+/// is certain, reading a disk as OPEN gives it.  What `written` compares is at
+/// the start of a partition: a copy of one that stopped early, or left a part
+/// out, has it too.
+pub fn compare(disks: &mut [Disk], open: impl Fn(&str) -> Option<Source>) {
+    let shown = disks.iter().filter(|d| d.shows);
+    let arrays: BTreeSet<String> = shown.map(|d| d.md.uuid.clone()).collect();
+    for uuid in arrays {
+        let set: Vec<&Disk> = disks.iter().filter(|d| d.md.uuid == uuid).collect();
+        let mut on = certain(&set);
+        on.retain(|d| d.md.active());
+        if on.is_empty() {
+            continue;
+        }
+        let found = Some(alike(&on, &open));
+        let on: Vec<String> = on.iter().map(|d| d.dev.clone()).collect();
+        for d in disks.iter_mut().filter(|d| on.contains(&d.dev)) {
+            d.compared.clone_from(&found);
+        }
+    }
+}
+
+/// Where the partitions on the disks ON, which have one table, were compared
+/// and are alike, or what isn't.  Swap may differ on a good array, and so may
+/// what isn't known: a boot loader is written to each disk by itself.
+fn alike(on: &[&Disk], open: &impl Fn(&str) -> Option<Source>) -> Result<String, String> {
+    let read = |d: &&Disk| open(&d.dev).ok_or_else(|| format!("{} can't be read", d.dev));
+    let mut disks = on.iter().map(read).collect::<Result<Vec<_>, _>>()?;
+    let parts = on.first().map_or(&[][..], |d| &d.parts);
+    let skip = |p: &Part| p.holds.iter().all(|h| h.0 == "swap");
+    let all = (parts.iter().filter(|p| !skip(p))).fold(0u64, |n, p| n.saturating_add(p.len));
+    let mut said = Vec::new();
+    for p in parts {
+        let (Some((kind, ..)), false) = (p.holds.first(), skip(p)) else {
+            said.push(format!("{} not at all", p.says()));
+            continue;
+        };
+        let (start, len) = (p.start, p.len);
+        let share = PLACES.saturating_mul(len).checked_div(all);
+        let n = share.unwrap_or(0).saturating_add(MORE);
+        let places = |d: &Source| {
+            let inner = &**d;
+            places(&OffsetSource { inner, start, len }, kind, n)
+        };
+        // (What each says of where its files are.)
+        let mut each = disks.iter().map(places);
+        let Some(places) = each.next().flatten() else {
+            return Err(format!(
+                "{} can't be compared, as where its files are can't be seen",
+                p.says()
+            ));
+        };
+        if each.any(|other| other.as_ref() != Some(&places)) {
+            return Err(format!("{} isn't the same on them", p.says()));
+        }
+        for &(at, len) in &places {
+            let len = usize::try_from(len).unwrap_or(0);
+            let got = at_once(&mut disks, start.saturating_add(at), len);
+            if let Some((d, _)) = on.iter().zip(&got).find(|(_, b)| b.len() < len) {
+                let (p, at) = (p.says(), human(at));
+                return Err(format!(
+                    "{p} can't be compared, as {} can't be read {at} into it",
+                    d.dev
+                ));
+            }
+            let Some((a, rest)) = got.split_first() else {
+                continue;
+            };
+            if let Some(b) = rest.iter().find(|b| *b != a) {
+                let same = a.iter().zip(b).take_while(|(x, y)| x == y).count();
+                let at = human(at.saturating_add(same as u64));
+                return Err(format!("{} isn't the same on them, {at} into it", p.says()));
+            }
+        }
+        let read = places.iter().fold(0u64, |n, x| n.saturating_add(x.1));
+        said.push(if read == len {
+            format!("{} whole", p.says())
+        } else {
+            let (n, read, len) = (places.len(), human(read), human(len));
+            format!("{} in {n} places ({read} of {len})", p.says())
+        });
+    }
+    Ok(said.join(", "))
+}
+
+/// LEN bytes at AT of each of DISKS, all read at the same time.
+fn at_once(disks: &mut [Source], at: u64, len: usize) -> Vec<Vec<u8>> {
+    std::thread::scope(|s| {
+        let reads: Vec<_> = (disks.iter_mut())
+            .map(|d| s.spawn(move || d.read_at(at, len)))
+            .collect();
+        let got = reads.into_iter().map(|r| r.join().unwrap_or_default());
+        got.collect()
+    })
 }
 
 /// Which of SET, disks of one array, was written to last, as far as the file
@@ -487,6 +653,22 @@ pub fn note(d: &Disk, set: &[&Disk]) -> String {
     }
 }
 
+/// The note for ARRAY, `certain` disks that are opened as that: how certain.
+pub fn array_note(array: &[&Disk]) -> Option<String> {
+    let on: Vec<&&Disk> = array.iter().filter(|d| d.md.active()).collect();
+    let d = on.first()?;
+    let devs: Vec<&str> = on.iter().map(|d| d.dev.as_str()).collect();
+    let Some(Ok(places)) = &d.compared else {
+        return None;
+    };
+    Some(format!(
+        "{} are opened as one {} ({}), as they are alike where they were compared: {places}",
+        list(&devs),
+        d.md.raid(),
+        d.md.array()
+    ))
+}
+
 /// The note for D, a spare of an array that is opened, whose partitions
 /// aren't.
 pub fn spare_note(d: &Disk) -> String {
@@ -500,10 +682,13 @@ pub fn spare_note(d: &Disk) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::samples::sample::{Big, ext4, xfs};
     use super::*;
     use crate::bytes::MemSource;
+    use crate::fatfs::{Kind, testimg, testimg::Geometry};
     use crate::parttable::build::mbr_entry;
-    use crate::probe::{btrfs, ext, fat, luks, lvm, md::sample};
+    use crate::probe::{btrfs, ext, fat, luks, lvm, md::sample, misc};
+    use std::sync::Arc;
 
     const START: usize = 2048 * 512;
     const DEVS: [&str; 3] = ["/dev/vda", "/dev/vdb", "/dev/vdc"];
@@ -519,9 +704,13 @@ mod tests {
     }
 
     fn read(images: &[Vec<u8>]) -> Vec<Disk> {
-        let all = DEVS.iter().zip(images);
-        all.map(|(dev, img)| Disk::read(dev, &MemSource(img.clone()), 512, true).unwrap())
-            .collect()
+        let all: BTreeMap<&str, &Vec<u8>> = DEVS.into_iter().zip(images).collect();
+        let open = |dev: &str| Some(Box::new(MemSource(all[dev].clone())) as Source);
+        let mut disks: Vec<Disk> = (all.keys())
+            .map(|dev| Disk::read(dev, &*open(dev).unwrap(), 512, true).unwrap())
+            .collect();
+        compare(&mut disks, open);
+        disks
     }
 
     fn why(images: &[Vec<u8>]) -> Option<String> {
@@ -548,8 +737,15 @@ mod tests {
         img
     }
 
+    /// A volume group's metadata, with one LV from 1 MiB on, of 2.5 MiB.
+    fn one_lv() -> String {
+        let vg = lvm::sample::METADATA.replace("extent_size = 8192", "extent_size = 128");
+        vg.replace("extent_count = 3000", "extent_count = 40")
+    }
+
     /// QA 25: a half that was mounted by itself since is known by what its
-    /// file system writes then; what is in a container is left alone.
+    /// file system writes then, and one that isn't all of the other by what
+    /// else is on it.
     #[test]
     fn halves_are_alike_by_what_a_mount_writes() {
         let set = |img: &[u8], at: usize, bytes: &[u8]| {
@@ -560,8 +756,20 @@ mod tests {
         let ext4 = ext::sample::image(0x4, 0x40, 0, "root");
         let btrfs = btrfs::sample::image("root", 0);
         let luks = luks::sample::luks2("6c3e5f0e-6b0a-4d6c-9a2e-8f7e1d2c3b4a", "");
-        let pv = lvm::sample::pv(512, 1 << 20);
-        let fat = fat::sample::fat32(14080, 7, "EFI");
+        let pv = lvm::sample::pv_with(512, 1 << 20, &one_lv());
+        let esp = Geometry {
+            kind: Kind::Fat32,
+            total: 14080,
+            spc: 1,
+            reserved: 32,
+            fatsz: 111,
+            root_entries: 0,
+            first: 2,
+        };
+        let esp = testimg::fat(esp, 7, "EFI", &[testimg::file("shimx64.efi", [7; 2000])]);
+        // Its cluster NO.
+        let at = |no: usize| (32 + 2 * 111 + no - 2) * 512;
+        let (swap, grub) = (misc::sample::swap(8, "swap"), vec![7; 0x8000]);
         let (a, b) = (
             "/dev/vda was written to last",
             "/dev/vdb was written to last",
@@ -583,54 +791,45 @@ mod tests {
                 Some(a),
             ),
             ("btrfs", btrfs.clone(), set(&btrfs, 0x10048, &[10]), Some(b)),
-            // Not beside its superblock.
-            ("btrfs", btrfs.clone(), set(&btrfs, 0x11000, &[1]), None),
             ("xfs", xfs_image(3, 100), xfs_image(3, 101), Some(b)),
             ("xfs", xfs_image(4, 1), xfs_image(3, 511), Some(a)),
             ("xfs", xfs_image(3, 512), xfs_image(3, 511), Some(a)),
-            // As far, with something else; and past the end, from before.
+            // As far, with something else.
             (
                 "xfs",
                 xfs_image(3, 100),
                 set(&xfs_image(3, 100), (32 + 99) * 512 + 9, &[1]),
                 Some(unknown),
             ),
-            (
-                "xfs",
-                xfs_image(3, 100),
-                set(&xfs_image(3, 100), (32 + 100) * 512 + 9, &[1]),
-                None,
-            ),
-            // The header's sequence number; its data.
+            // The header's sequence number.
             (
                 "crypto_LUKS",
                 luks.clone(),
                 set(&luks, 23, &[9]),
                 Some(unknown),
             ),
-            ("crypto_LUKS", luks.clone(), set(&luks, 0x80000, &[9]), None),
-            ("LVM2_member", pv.clone(), set(&pv, 0x200_000, &[9]), None),
             // Another disk's ESP, one with one more file, and one whose
-            // boot loader wrote into a file.
-            ("vfat", fat.clone(), set(&fat, 67, &[8]), Some(unknown)),
+            // boot loader wrote into a file that is gone since.
+            ("vfat", esp.clone(), set(&esp, 67, &[8]), Some(unknown)),
             (
                 "vfat",
-                fat.clone(),
-                set(&fat, 32 * 512 + 12, &[8]),
+                esp.clone(),
+                set(&esp, 32 * 512 + 4 * 100, &[8]),
                 Some(unknown),
             ),
-            (
-                "vfat",
-                fat.clone(),
-                set(&fat, (32 + 2 * 111 + 7) * 512, &[8]),
-                None,
-            ),
+            ("vfat", esp.clone(), set(&esp, at(100), &[8]), None),
+            // What no LV has, what was swapped out, and a boot loader's own
+            // partition.
+            ("LVM2_member", pv.clone(), set(&pv, 0x380_000, &[9]), None),
+            ("swap", swap.clone(), set(&swap, 0x3000, &[8]), None),
+            ("", grub.clone(), set(&grub, 0x3000, &[8]), None),
         ] {
             let set = [image(0, &one), image(1, &other)];
             let said = why(&set);
             let disks = read(&set);
             let disks: Vec<&Disk> = disks.iter().collect();
-            assert_eq!(certain(&disks).len(), if last_is.is_none() { 2 } else { 0 });
+            let n = if last_is.is_none() { 2 } else { 0 };
+            assert_eq!(certain(&disks).len(), n, "{kind}: {said:?}");
             assert_eq!(
                 words(&disks).is_some(),
                 last_is.is_some(),
@@ -640,7 +839,21 @@ mod tests {
             let said = said.unwrap();
             let part = format!("partition 1 ({kind}) isn't the same on them");
             assert!(said.starts_with(&part), "{said}");
+            assert!(!said.contains("into it"), "{said}");
             assert_eq!(last(&disks), last_is, "{kind}");
+        }
+        // Beside that, a file, or what is in a container.
+        for (kind, fs, at, into) in [
+            ("btrfs", &btrfs, 0x11000, "68 KiB"),
+            // (Past the end of its log, from before.)
+            ("xfs", &xfs_image(3, 100), (32 + 100) * 512, "66 KiB"),
+            ("crypto_LUKS", &luks, 0x80000, "512 KiB"),
+            ("LVM2_member", &pv, 0x200_000, "2 MiB"),
+            ("vfat", &esp, at(4), "128 KiB"),
+        ] {
+            let said = why(&[image(0, fs), image(1, &set(fs, at, &[9]))]);
+            let says = format!("partition 1 ({kind}) isn't the same on them, {into} into it");
+            assert_eq!(said, Some(says));
         }
         // The volume group's metadata.
         let text = "vg0 {\nid = \"x\"\nseqno = 5\n}\n";
@@ -654,6 +867,135 @@ mod tests {
             let said = why(&[image(0, &fs), image(1, &fs)]);
             assert_eq!(said.as_deref(), Some("partition 1 (xfs) can't be compared"));
         }
+    }
+
+    /// What is read of a disk of a terabyte takes seconds, and shows what a
+    /// copy left out.
+    #[test]
+    fn what_a_copy_left_out_shows_on_a_big_disk() {
+        const GROUP: usize = 128 << 20;
+        let len = 7451 * GROUP;
+        let fs = ext::sample::image(0x4, 0x40, 0, "root");
+        // Since the array was given up, 64 MiB of files were written again,
+        // in the same blocks, in one of seven times 16 groups: only their
+        // inodes show it.
+        let changed: Vec<usize> = (0..375)
+            .filter(|n| n % 7 == 3)
+            .flat_map(|n| {
+                let at = n * 16 * GROUP;
+                let files = (0..64).map(move |i| at + GROUP + (i << 20));
+                files.chain([at + (1250 + 32) * 4096 + 100 * 256])
+            })
+            .collect();
+        let disks = |left_out: std::ops::Range<usize>, cut: usize| {
+            let mut disks = read(&[image(0, &fs), image(1, &fs)]);
+            let reads = [Arc::default(), Arc::default()];
+            let big = |on: &[usize], no: usize, cut| Big {
+                size: (START + len - cut) as u64,
+                has: (on.iter().map(|at| ((START + at) as u64, vec![1])))
+                    .chain([(START as u64, ext4(7451, 6000))])
+                    .collect(),
+                reads: Arc::clone(&reads[no]),
+            };
+            let mut copied = changed.clone();
+            copied.retain(|at| !left_out.contains(at));
+            let both = [big(&changed, 0, 0), big(&copied, 1, cut)];
+            for d in &mut disks {
+                (d.parts[0].len, d.compared) = (len as u64, None);
+            }
+            let open = |dev: &str| {
+                let no = DEVS.iter().position(|d| *d == dev).unwrap();
+                Some(Box::new(both[no].clone()) as Source)
+            };
+            compare(&mut disks, open);
+            let array: Vec<&Disk> = disks.iter().collect();
+            let said = misfit(&array).or_else(|| array_note(&array)).unwrap();
+            (said, reads.map(|r| r.lock().unwrap().clone()))
+        };
+        let (said, reads) = disks(0..0, 0);
+        let note = "/dev/vda and /dev/vdb are opened as one RAID1 (md array host:0, metadata 1.0, UUID 30313233:34353637:38393a3b:3c3d3e3f), as they are alike where they were compared: partition 1 (ext4) in ";
+        let places = said.strip_prefix(note).unwrap();
+        assert_eq!(places, "864 places (864 MiB of 931 GiB)");
+        for all in reads {
+            let bytes: usize = all.iter().map(|(_, n)| n).sum();
+            assert!(
+                all.len() < 870 && bytes < 870 << 20,
+                "{}: {bytes}",
+                all.len()
+            );
+        }
+        let all = 6000 * GROUP;
+        for left_out in [
+            0..len,
+            all / 10..len,
+            all / 2..len,
+            all / 5 * 4..len,
+            // And 16 GiB of it, somewhere.
+            all / 3..all / 3 + 128 * GROUP,
+        ] {
+            let (said, _) = disks(left_out.clone(), 0);
+            let (what, into) = said.split_once(", ").unwrap();
+            assert_eq!(what, "partition 1 (ext4) isn't the same on them");
+            assert!(into.ends_with(" GiB into it"), "{left_out:?}: {into}");
+        }
+        // A bad sector: the other disk is read there, with nothing said.
+        let (said, _) = disks(0..0, len / 2);
+        let says = "partition 1 (ext4) can't be compared, as /dev/vdb can't be read ";
+        assert!(said.starts_with(says), "{said}");
+    }
+
+    /// Which places are compared goes by what each disk says of where its
+    /// files are: a block of an XFS's inode tree that isn't itself one.
+    #[test]
+    fn disks_that_say_their_files_are_elsewhere_are_not_alike() {
+        let compared = |byte: u8| {
+            let fs = xfs_image(3, 100);
+            let mut disks = read(&[image(0, &fs), image(1, &fs)]);
+            for d in &mut disks {
+                (d.parts[0].len, d.compared) = (1000 << 30, None);
+            }
+            compare(&mut disks, |dev| {
+                let mut has = xfs();
+                // The first inode in a leaf.
+                let leaf = has.iter_mut().find(|(at, _)| *at == 40_002 * 4096)?;
+                leaf.1[58] ^= if dev == DEVS[1] { byte } else { 0 };
+                for (at, _) in &mut has {
+                    *at += START as u64;
+                }
+                let (size, reads) = (START as u64 + (1000 << 30), Arc::default());
+                Some(Box::new(Big { size, has, reads }))
+            });
+            disks[0].compared.clone().unwrap()
+        };
+        let places = "partition 1 (xfs) in 8";
+        let said = compared(0).unwrap();
+        assert!(said.starts_with(places), "{said}");
+        let says = "partition 1 (xfs) isn't the same on them";
+        assert_eq!(compared(8).unwrap_err(), says);
+    }
+
+    /// Of a LUKS partition that is too big to compare whole, no part a copy
+    /// left out would be sure to show.
+    #[test]
+    fn a_big_partition_whose_files_cant_be_seen_is_not_certain() {
+        let luks = luks::sample::luks2("6c3e5f0e-6b0a-4d6c-9a2e-8f7e1d2c3b4a", "");
+        let compared = |len: u64| {
+            let mut disks = read(&[image(0, &luks), image(1, &luks)]);
+            for d in &mut disks {
+                (d.parts[0].len, d.compared) = (len, None);
+            }
+            compare(&mut disks, |_| {
+                let has = vec![(START as u64, luks.clone())];
+                let (size, reads) = (START as u64 + len, Arc::default());
+                Some(Box::new(Big { size, has, reads }))
+            });
+            misfit(&disks.iter().collect::<Vec<_>>())
+        };
+        assert_eq!(compared(1728 << 20), None);
+        assert_eq!(
+            compared(1729 << 20).unwrap(),
+            "partition 1 (crypto_LUKS) can't be compared, as where its files are can't be seen"
+        );
     }
 
     /// The other reasons not to open an array from such disks.
@@ -710,6 +1052,52 @@ mod tests {
             let said = why(&set).unwrap();
             assert!(said.starts_with(says), "{said}, not {says}");
         }
+        // The machine ran on a half since, and the other is a copy of it.
+        let since = |fs: &[u8], at: usize, time: &dyn Fn(u32) -> Vec<u8>| {
+            for secs in [0, 1] {
+                let mut fs = fs.to_vec();
+                let time = time(sample::UPDATED + secs);
+                fs[at..][..time.len()].copy_from_slice(&time);
+                let said = why(&[image(0, &fs), image(1, &fs)]);
+                let kind = Disk::read("", &MemSource(image(0, &fs)), 512, true).unwrap();
+                let kind = &kind.parts[0].holds[0].0;
+                let says = format!(
+                    "partition 1 ({kind}) was last written to at 2026-11-04T21:44:06Z, and the array at 2026-11-04T21:44:05Z"
+                );
+                assert_eq!(said, (secs > 0).then_some(says));
+            }
+        };
+        since(&ext4, 1024 + 48, &|at| at.to_le_bytes().to_vec());
+        // In a logical volume.
+        let mut pv = lvm::sample::pv_with(512, 1 << 20, &one_lv());
+        pv[1 << 20..][..ext4.len()].copy_from_slice(&ext4);
+        since(&pv, (1 << 20) + 1024 + 48, &|at| at.to_le_bytes().to_vec());
+        // Of an XFS, the change time of one of a group's first inodes, which
+        // the only block of their tree names.
+        let mut xfs = xfs_image(3, 100);
+        xfs.resize((544 + 64) * 512, 0);
+        let (tree, inode) = (3 * 4096, (544 + 63) * 512);
+        for (at, bytes) in [
+            (123, &[3][..]),
+            (1024, b"XAGI"),
+            (1024 + 23, &[3]),
+            (1024 + 27, &[1]),
+            (tree, b"IAB3"),
+            (tree + 7, &[1]),
+            (tree + 56, &544u32.to_be_bytes()),
+            (inode, b"IN\x41\xed\x02"),
+        ] {
+            xfs[at..][..bytes.len()].copy_from_slice(bytes);
+        }
+        since(&xfs, inode + 48, &|at| at.to_be_bytes().to_vec());
+        // (One that counts the nanoseconds from 1901 on.)
+        xfs[inode + 4] = 3;
+        xfs[inode + 127] = 8;
+        since(&xfs, inode + 48, &|at| {
+            ((u64::from(at) + (1 << 31)) * 1_000_000_000 + 7)
+                .to_be_bytes()
+                .to_vec()
+        });
         let mut two = [bare.clone(), bare];
         sample::mark(&mut two[0], "1.0", 0, &[0, 1], 40, sample::UPDATED);
         assert_eq!(why(&two).unwrap(), "the array has no partition table");
@@ -805,9 +1193,12 @@ mod tests {
     fn the_disk_written_to_last_is_named() {
         let part = |number: u32, uuid: &str, at: At| Part {
             number,
+            start: 0,
+            len: 0,
             holds: vec![("ext4".into(), Some(uuid.into()), None)],
             wrote: Some(Vec::new()),
             at: Some(at),
+            when: None,
         };
         let disks = |all: &[&[Part]]| {
             let mut set = read(&vec![image(0, &[]); all.len()]);

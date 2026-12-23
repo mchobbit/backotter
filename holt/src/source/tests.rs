@@ -446,7 +446,7 @@ impl Host for Fake {
             .map(|b| b[..len.min(b.len())].to_vec())
     }
 
-    fn direct(&self, path: &str) -> Option<Box<dyn crate::bytes::ByteSource>> {
+    fn direct(&self, path: &str) -> Option<Box<dyn crate::bytes::ByteSource + Send>> {
         if self.unopenable.contains(path) {
             return None;
         }
@@ -1451,8 +1451,9 @@ fn md_of_disks(disks: &[(&str, u64, Vec<u8>)], fstype: &str, level: &str) -> Fak
     f
 }
 
-/// When `md_half`'s root was last written: 2026-11-05T17:33:20Z.
-const MD_WROTE: u32 = 1_793_900_000;
+/// When `md_half`'s root was last written, 5 seconds before the array:
+/// 2026-11-04T21:44:00Z.
+const MD_WROTE: u32 = 1_793_828_640;
 
 /// Makes AT the time the ext4 in IMG's second partition was last written.
 fn md_wrote(img: &mut [u8], at: u32) {
@@ -1549,6 +1550,12 @@ fn an_array_of_whole_disks_is_assembled_though_they_show_its_partitions() {
         let warned = "/dev/md127 has a partition table: its files are backed up, but";
         assert_eq!(notes.matches(warned).count(), 1, "{notes}");
         assert!(!notes.contains("marked as"), "{notes}");
+        for w in [
+            "/dev/vda and /dev/vdb are opened as one RAID1 (md array",
+            "alike where they were compared: partition 1 (vfat) whole, partition 2 (ext4) whole\"",
+        ] {
+            assert!(notes.contains(w), "{w}: {notes}");
+        }
         assert_eq!(super::close(&f, STATE).0, 0);
         // The disks' own nodes for them are never touched.
         for p in ["/dev/vda1", "/dev/vda2", "/dev/vdb1", "/dev/vdb2"] {
@@ -1641,7 +1648,7 @@ fn halves_that_may_not_be_alike_are_refused_with_the_reason() {
                 "the system ran off vda, and no array was started",
                 (on, 40, new),
                 (on, 40, old),
-                "partition 2 (ext4) isn't the same on them, last written to at different times (/dev/vda: 2026-11-06T17:33:20Z, /dev/vdb: 2026-11-05T17:33:20Z)",
+                "partition 2 (ext4) isn't the same on them, last written to at different times (/dev/vda: 2026-11-05T21:44:00Z, /dev/vdb: 2026-11-04T21:44:00Z)",
                 "/dev/vda was written to last",
             ),
             (
@@ -1700,6 +1707,49 @@ fn halves_that_may_not_be_alike_are_refused_with_the_reason() {
                     assert!(text.contains(w), "{w}: {version}: {text}");
                 }
                 assert!(!text.contains("open only one"), "{version}: {text}");
+            }
+        }
+    }
+}
+
+/// A RAID1 that was given up, and the machine runs on one disk's partitions
+/// since.  A copy of those to the other disk stopped early, or left a part
+/// out: what a mount writes is alike, as it is at a partition's start, and
+/// old files came between the new with nothing said.
+#[test]
+fn halves_alike_only_in_what_a_mount_writes_are_refused() {
+    for version in ["1.0", "0.90"] {
+        for (sector, says) in [
+            (
+                14335,
+                "partition 2 (ext4) isn't the same on them, 5 MiB into it",
+            ),
+            (
+                9216,
+                "partition 2 (ext4) isn't the same on them, 2.5 MiB into it",
+            ),
+            (
+                3072,
+                "partition 1 (vfat) isn't the same on them, 512 KiB into it",
+            ),
+        ] {
+            let mut part = md_half(version, 1);
+            part[sector * 512] ^= 1;
+            let disks = [
+                ("/dev/vda", 40, md_half(version, 0)),
+                ("/dev/vdb", 40, part),
+            ];
+            let f = md_of_disks(&disks, "linux_raid_member", "raid1");
+            let (code, text) = refusal(&open(&f, &opts(&["vda", "vdb"], &[])).1);
+            assert_eq!(code, "two_roots", "{sector}, {version}: {text}");
+            assert!(!f.called("mdadm --assemble"), "{sector}, {version}");
+            for w in [
+                "/dev/vda and /dev/vdb are marked as disks of one RAID1 (md array",
+                says,
+                "which was written to last can't be told",
+                "or back up the running system",
+            ] {
+                assert!(text.contains(w), "{w}: {version}: {text}");
             }
         }
     }
@@ -6452,7 +6502,7 @@ fn release_survives_a_process_gone() {
         fn read_dev(&self, _: &str, _: usize) -> Option<Vec<u8>> {
             None
         }
-        fn direct(&self, _: &str) -> Option<Box<dyn crate::bytes::ByteSource>> {
+        fn direct(&self, _: &str) -> Option<Box<dyn crate::bytes::ByteSource + Send>> {
             None
         }
         fn lexists(&self, _: &str) -> bool {

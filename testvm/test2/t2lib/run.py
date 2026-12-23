@@ -36,6 +36,7 @@ import time
 
 from . import HARD, harness_stop, harness_stop_line
 from . import copies, hostrun, host_root as default_host_root, keys, ledger, mac_root as default_mac_root, notify
+from . import hosts as hosts_table
 from . import utc_now
 from . import plan as planmod
 from . import report
@@ -2131,8 +2132,11 @@ def lifecycle(word, ctx, mac_root=None, host_root=None, out=print, pull=None, sh
         plan = shared.plan if shared is not None and shared.plan is not None else planmod.make(word, ctx)
         miss = (plan.set or {}).get("missing_on")
         if miss:
+            # (built again there it could be another build: its forks' HEADs have moved on)
+            has = [h for h in hosts_table.names(role="build", arch="amd64") if h in ctx.facts and h not in miss]
             out(f"t2: {plan.set['dir']} isn't on {', '.join(miss)}: a ROUND must be on every host in use "
-                "(stick/build-round.sh ROUND, or --hosts)")
+                f"(stick/build-round.sh --dist-only --hosts {has[0] if has else 'HOST'} --dist-hosts {','.join(miss)} "
+                f"{plan.set['round']} copies it from a host that has it; or --hosts)")
             return EXIT_REFUSED
         run = new_run_id(fam, stamp=shared.stamp if shared is not None else None,
                          suffix=shared.suffix if shared is not None else None)

@@ -649,9 +649,42 @@ class Planner:
                                  "pending": self.pending, "heads": heads}
                 self.notes.append(f"the fork heads' round isn't built: round{rid} would be built "
                                   f"(stick/build-round.sh, release profiles)")
+        if self.plan.set.get("round"):
+            self.one_build(reach)
         self.opts = {"set": self.set_name}
         if self.pending:
             self.opts["pending"] = self.pending
+
+    def one_build(self, hosts):
+        """PlanError unless the round is one build on HOSTS.  A name built again reaches some hosts
+        and not others: 26 of the 65 cells of a SticTest2 rel17 (t2s-20261209T0527-113a) ran the
+        older build and passed.  What counts is a binary that two hosts hold with two sums, on each
+        host its own architecture's: arm64 added on some hosts only is no other build."""
+        got = {}
+        for h in hosts:
+            arm = hosts_table.host_arch(h) == "arm64"
+            for n, x in (((self.ctx.facts[h].get("sets") or {}).get(self.set_name) or {}).get("sums") or {}).items():
+                if n.endswith(("/restic-bko", "/rustic-bko")) and n.partition("/")[0].endswith("-arm64") == arm:
+                    got.setdefault(n, {})[h] = x
+        odd = sorted(n for n, by in got.items() if len(set(by.values())) > 1)
+        if not odd:
+            return
+        builds = {}         # {its sums of the ones that differ: [hosts]}
+        for h in hosts:
+            if any(h in got[n] for n in odd):
+                builds.setdefault(tuple(got[n].get(h) for n in odd), []).append(h)
+
+        def commits(h):
+            c = {}
+            for n in odd:
+                for r, x in bin_commits(self.ctx.facts[h]["sets"][self.set_name], n).items():
+                    c.setdefault(r, set()).add(x[:7])
+            return ", ".join(f"{r} {'/'.join(sorted(c[r]))}" for r in ("restic", "rustic", "rustic_core") if r in c) or "no commits named"
+        rnd = self.plan.set["round"]
+        raise PlanError(f"round {rnd} isn't one build on the hosts in use: "
+                        + "; ".join(f"{', '.join(hs)}: {commits(hs[0])}" for hs in builds.values())
+                        + f" (binaries that differ: {len(odd)}, {odd[0]} first).  Name the hosts of one of them (--hosts), or copy "
+                        f"it over the other (stick/build-round.sh --dist-only --replace --hosts FROM --dist-hosts TO {rnd})")
 
     # --- the universe ---
 

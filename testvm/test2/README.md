@@ -86,8 +86,9 @@ its rows count only where the binaries are equal (R14).
   bko-rescue's PASS is a `+rescue` cell's; a bare run
   runs its other due images first, then exits 2), freebsd15-ufs
   (the FreeBSD rescuer) as a HoltTest source,
-  unknown names, a ROUND missing on a host in use, a second run of a family while
-  one runs (its run id, PID and start are named).
+  unknown names, a ROUND missing on a host in use, a round whose binaries differ between
+  the hosts in use (`Planner.one_build`; the hosts and each build's commits are named), a
+  second run of a family while one runs (its run id, PID and start are named).
 
 Examples:
 

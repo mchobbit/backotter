@@ -1192,6 +1192,41 @@ pub(crate) fn number_in_place(p: &super::layout::Part, t: &TargetDisk) -> Option
     at.map(|x| x.0).min_by_key(|n| *n != p.number)
 }
 
+/// For the user, of a partition P that isn't in T's table
+/// (`number_in_place`): where the dump has it, and what is there now.
+pub(crate) fn not_in_place(p: &super::layout::Part, t: &TargetDisk) -> String {
+    let last = |start: u64, sectors: u64| start.saturating_add(sectors.saturating_sub(1));
+    let end = last(p.start_lba, p.sectors);
+    // (An extended partition is only room for logical ones.)
+    let room = |n: u32| {
+        let Some(Table::Mbr(m)) = &t.table else {
+            return false;
+        };
+        m.parts.iter().any(|x| x.number == n && x.is_extended())
+    };
+    let there = t.table.as_ref().map(Table::extents).unwrap_or_default();
+    let there: Vec<String> = there
+        .iter()
+        .filter(|x| x.1 <= end && last(x.1, x.2) >= p.start_lba && !room(x.0))
+        .map(|&(n, start, sectors)| {
+            // (Haiku's name of it, which has another number.)
+            let named = |x: &&BlockDev| x.partition_number == Some(n);
+            let x = t.parts.iter().find(named);
+            let name = x.map_or_else(|| format!("partition {n}"), |x| x.name.clone());
+            format!("{name} (sectors {start}-{})", last(start, sectors))
+        })
+        .collect();
+    let now = match there.len() {
+        0 => "no partition is".to_string(),
+        1 => format!("{} is", there[0]),
+        _ => format!("{} are", there.join(", ")),
+    };
+    format!(
+        "the dump has it at sectors {}-{end}, and {now} there now",
+        p.start_lba
+    )
+}
+
 /// Where the partition stage records what it did to target disk TGT (a
 /// kernel name): the table it wrote, or, for a source disk with no table,
 /// the wipe its content goes on.  `RUN_DIR` is the rescue system's tmpfs: a

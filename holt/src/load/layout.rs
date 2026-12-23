@@ -62,7 +62,7 @@ pub struct Part {
     /// in the target's directory, or why it has none there (other/haiku.rs
     /// `find_in_place`), on NetBSD its wedge's name (other/load.rs
     /// `find_wedges`).
-    pub in_place: Option<Result<String, &'static str>>,
+    pub in_place: Option<Result<String, String>>,
     pub content: Value,
 }
 

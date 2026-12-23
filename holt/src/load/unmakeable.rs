@@ -530,8 +530,8 @@ impl Builder<'_> {
     }
 
     /// What to do where a step needs a partition of the disk N that isn't in
-    /// the target's table, which this run leaves as it is: have load write
-    /// N's there, if it can.
+    /// the target's table, which this run leaves as it is: what it takes to
+    /// have load write N's there, if it can, and what that loses.
     pub(crate) fn way_to_table(&self, n: &str) -> String {
         let (v, m) = (&self.layout.v, self.names.mapping);
         let size = m.target_bytes.iter().find(|(src, _)| src == n);
@@ -543,7 +543,7 @@ impl Builder<'_> {
         unfit.map_or_else(
             || {
                 let to = m.target_of(n).unwrap_or_default();
-                format!("have load write the table there first, from the partition stage on, with --erase /dev/{to} (which wipes that disk)")
+                format!("a run from the partition stage on with --erase /dev/{to} would make it anew, and lose what is on that disk now")
             },
             |(_, way)| way,
         )

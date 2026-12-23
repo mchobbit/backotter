@@ -9,7 +9,7 @@ use crate::bytes::FileSource;
 use crate::json::{Obj, Value};
 use crate::load::codes::{Problem, ProblemCode};
 use crate::load::layout::{Disk, Layout, Part, TableKind, device_in};
-use crate::load::target::{Mapping, System, number_in_place};
+use crate::load::target::{Mapping, System, not_in_place, number_in_place};
 use crate::parttable::Table;
 
 use crate::sys::Sys;
@@ -304,8 +304,8 @@ pub(crate) fn find_in_place(l: &mut Cow<'_, Layout>, system: &System, m: &Mappin
                     .strip_prefix(&format!("{tgt}_"))
                     .filter(|n| !n.starts_with("part"))
                     .map(str::to_string)
-                    .ok_or("Haiku makes no partition of it"),
-                None => Err("there is no partition at its place"),
+                    .ok_or_else(|| "Haiku makes no partition of it".to_string()),
+                None => Err(not_in_place(p, t)),
             });
         }
     }
@@ -1438,12 +1438,19 @@ mod tests {
     /// Where the table that stays has no partition at the place of one of the
     /// dump's, by its start and size, no other stands in for it: a step that
     /// needs it is refused with nothing written.  Its number in the table
-    /// says nothing.
+    /// says nothing.  The refusal says where the dump has it, what is there
+    /// now, and that --erase loses that.
     #[test]
     fn a_partition_that_isnt_at_its_place_is_refused() {
         let two = mbr(&[(0, 0x80, 0xeb, 2048), (1, 0, 0xeb, 4096)]);
         let as_big = mbr(&[(0, 0x80, 0xeb, 2048), (1, 0, 0xef, 4096)]);
+        let grown = mbr(&[(0, 0x80, 0xef, 2048), (1, 0, 0xeb, 6152)]);
         let was = gpt(&[2048, 4096]);
+        // (With a volume where the extended partition begins.)
+        let mut three = mbr(&[(0, 0x80, 0xeb, 2048), (2, 0, 0xeb, 6144)]);
+        three.copy_within(4096 * 512..5120 * 512, 6144 * 512);
+        let extended = mbr(&[(0, 0x80, 0xeb, 2048), (2, 0, 5, 6144)]);
+        const NONE: &str = "no partition is";
         for (what, was, now, boot, mount, gone) in [
             (
                 "the two change entries",
@@ -1459,7 +1466,7 @@ mod tests {
                 gpt(&[2048, 6152]),
                 "0",
                 "mount 0",
-                Some("1"),
+                Some(("1", "4096-6143", NONE)),
             ),
             (
                 "Data has another size",
@@ -1467,7 +1474,15 @@ mod tests {
                 as_big,
                 "0",
                 "mount 0",
-                Some("1"),
+                Some(("1", "4096-6143", "sdq_1 (sectors 4096-8191) is")),
+            ),
+            (
+                "Haiku has another size",
+                &two,
+                grown,
+                "0",
+                "",
+                Some(("0", "2048-4095", "sdq_0 (sectors 2048-6143) is")),
             ),
             (
                 "Haiku is elsewhere",
@@ -1475,7 +1490,27 @@ mod tests {
                 gpt(&[6152, 4096]),
                 "0",
                 "",
-                Some("0"),
+                Some(("0", "2048-4095", NONE)),
+            ),
+            (
+                "two are where Haiku was",
+                &was,
+                gpt(&[1024, 3072]),
+                "0",
+                "",
+                Some((
+                    "0",
+                    "2048-4095",
+                    "sdq_0 (sectors 1024-3071), sdq_1 (sectors 3072-5119) are",
+                )),
+            ),
+            (
+                "an extended partition is where the third was",
+                &three,
+                extended,
+                "0",
+                "mount 0",
+                Some(("1", "6144-8191", "sdq_1_0 (sectors 6152-8199) is")),
             ),
         ] {
             let there = dump_of(&now, boot);
@@ -1484,18 +1519,24 @@ mod tests {
                 let (code, on, err) = in_place(v, &now, &there, "--only mount");
                 let want = if mount.is_empty() { 4 } else { 0 };
                 assert_eq!((code, on.as_str()), (want, mount), "{what}: {err}");
+                let mounts = (code, err);
                 let (code, on, err) = in_place(v, &now, &there, "--only format --erase sdq");
-                let Some(gone) = gone else {
+                let Some((gone, at, is)) = gone else {
                     assert_eq!((code, on.as_str()), (0, "mkfs 1, mkfs 0"), "{what}: {err}");
                     continue;
                 };
                 assert_eq!((code, on.as_str()), (4, ""), "{what}: {err}");
-                let why =
-                    format!("scsi_2_0_0_{gone}: there is no partition at its place on /dev/sdq, ");
-                assert!(
-                    err.contains(&why) && err.contains("--erase /dev/sdq"),
-                    "{what}: {err}"
-                );
+                for (code, err) in [mounts, (code, err)] {
+                    let why = format!(
+                        "scsi_2_0_0_{gone}: the dump has it at sectors {at}, and {is} there now on /dev/sdq, "
+                    );
+                    let way = "with --erase /dev/sdq would make it anew, and lose what is on that disk now";
+                    assert_eq!(
+                        err.contains(&why) && err.contains(way),
+                        code == 4,
+                        "{what}: {err}"
+                    );
+                }
             }
         }
     }

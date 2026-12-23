@@ -4160,10 +4160,13 @@ impl<'a> Opener<'a> {
                 if self.names_luks.contains_key(&l.uuid) || l.name.starts_with("keystore-") {
                     continue;
                 }
-                if let Some(n) = texts
-                    .iter()
-                    .find_map(|t| parse::cmdline_luks_name(t, &l.uuid).filter(|n| safe_dev_name(n)))
-                {
+                let is_it = |spec: &str| {
+                    self.resolve_spec(spec)
+                        .is_some_and(|d| d.fstype == "crypto_LUKS" && norm_uuid(&d.uuid) == l.uuid)
+                };
+                if let Some(n) = texts.iter().find_map(|t| {
+                    parse::cmdline_luks_name(t, &l.uuid, is_it).filter(|n| safe_dev_name(n))
+                }) {
                     self.names_luks.insert(l.uuid.clone(), n);
                 }
             }

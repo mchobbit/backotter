@@ -5288,6 +5288,78 @@ fn a_loader_entry_on_the_esp_names_the_mapping() {
 }
 
 #[test]
+fn cryptdevice_names_the_mapping_whatever_names_its_device() {
+    // Arch's encrypt hook takes cryptdevice=DEVICE:NAME[:OPTIONS], DEVICE a
+    // tag or a path; Alpine's cryptroot= the same.  No crypttab line.
+    let vda = lsblk_key(&["/dev/vda"]);
+    let tags = |tree: &str| {
+        let uuid = format!(r#""uuid":"{L1}""#);
+        let more = r#""label":"ARCH","partuuid":"ab-03","partlabel":"crypt""#;
+        Out::text(&tree.replace(&uuid, &format!("{uuid},{more}")))
+    };
+    let opened_as = |cmdline: &str| {
+        let grub = format!("GRUB_CMDLINE_LINUX=\"{cmdline} root=/dev/mapper/vg0-root\"\n");
+        let files = [("etc/crypttab", ""), ("etc/default/grub", grub.as_str())];
+        let mut f = luks_lvm()
+            .content("/dev/mapper/vg0-root", &files)
+            .real("/dev/disk/by-id/nvme-X-part3", "/dev/vda3");
+        for name in [format!("luks-{L1}"), "cryptroot".to_string()] {
+            let answer = |lvs| Effect::Answer(vda.clone(), tags(&luks_tree(&name, lvs)));
+            f = f
+                .on(&["cryptsetup", "open", &name], vec![answer(false)])
+                .on(
+                    &["vgchange", "-ay", &format!("/dev/mapper/{name}$")],
+                    vec![
+                        answer(true),
+                        Effect::Node("/dev/mapper/vg0-root".into()),
+                        Effect::Node("/dev/mapper/vg0-swap".into()),
+                    ],
+                );
+        }
+        let (c, v) = open(&f, &opts(&["vda"], &[("any", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        let opened = v.get_arr("opened").unwrap().iter();
+        let luks: Vec<&Value> = opened
+            .filter(|o| o.get_str("kind") == Some("luks"))
+            .collect();
+        assert_eq!(luks.len(), 1, "{cmdline}: {luks:?}");
+        luks[0].get_str("name").unwrap().to_string()
+    };
+    let mut wrong = Vec::new();
+    for dev in [
+        format!("UUID={L1}").as_str(),
+        "PARTUUID=AB-03",
+        "LABEL=ARCH",
+        "PARTLABEL=crypt",
+        "/dev/vda3",
+        format!("/dev/disk/by-uuid/{L1}").as_str(),
+        "/dev/disk/by-partuuid/ab-03",
+        "/dev/disk/by-id/nvme-X-part3",
+    ] {
+        for line in [
+            format!("cryptdevice={dev}:cryptroot"),
+            format!("cryptdevice={dev}:cryptroot:allow-discards,no-read-workqueue"),
+            format!("cryptroot={dev} cryptdm=cryptroot"),
+        ] {
+            if opened_as(&line) != "cryptroot" {
+                wrong.push(line);
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+    // Another device's, or none given: under the volume's UUID, as before.
+    for line in [
+        "cryptdevice=/dev/vda2:cryptroot",
+        "cryptdevice=PARTUUID=ab-02:cryptroot",
+        "cryptdevice=/dev/vda3",
+        "cryptdevice=/dev/vda3::allow-discards",
+        "cryptroot=/dev/vda2 cryptdm=cryptroot",
+    ] {
+        assert_eq!(opened_as(line), format!("luks-{L1}"), "{line}");
+    }
+}
+
+#[test]
 fn a_root_inside_another_btrfs_root_is_its_content() {
     // An nspawn machine under the root subvolume has its own fstab and
     // os-release: still one installed system.

@@ -354,6 +354,7 @@ on the hosts; full commands in each script's header):
 - Take LUKS names from crypttab, else `cryptdm=`, `rd.luks.name=`,
   `luks.name=`, Arch's `cryptdevice=` (grub defaults, kernel cmdline,
   loader entries, grub.cfg), else `luks-<UUID>`; alpine has no crypttab.
+  `cryptdevice=` and `cryptroot=` may give the device by any tag or path.
   Reopening costs 2-3 s of KDF a LUKS2 volume; the key stays in RAM.
 - md: `--config=none`, assemble under mdadm.conf's names (else the dump
   carries the invented ones), stop any inactive leftover of a failed

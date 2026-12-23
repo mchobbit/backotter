@@ -784,14 +784,19 @@ pub fn mdadm_conf_arrays(text: &str) -> Vec<(String, String)> {
 /// The name the kernel command line TEXT (a file of them: grub's
 /// defaults, /etc/kernel/cmdline, a loader entry, grub.cfg) gives the LUKS
 /// volume UUID: `rd.luks.name=UUID=NAME`, `luks.name=UUID=NAME`,
-/// `cryptdevice=UUID=UUID:NAME`, or `cryptdm=NAME` beside
-/// `cryptroot=UUID=UUID`.
-pub fn cmdline_luks_name(text: &str, uuid: &str) -> Option<String> {
+/// `cryptdevice=DEVICE:NAME[:OPTIONS]`, or `cryptdm=NAME` beside
+/// `cryptroot=DEVICE`.  `IS_IT` tells whether a DEVICE that isn't
+/// `UUID=UUID` (another tag, or a path) is the volume.
+pub fn cmdline_luks_name(text: &str, uuid: &str, is_it: impl Fn(&str) -> bool) -> Option<String> {
     let words: Vec<&str> = text
         .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
         .filter(|w| !w.is_empty())
         .collect();
     let same = |u: &str| norm_uuid(u) == norm_uuid(uuid);
+    let device = |d: &str| match d.strip_prefix("UUID=") {
+        Some(u) => same(u),
+        None => is_it(d),
+    };
     for w in &words {
         for key in ["rd.luks.name=", "luks.name="] {
             if let Some((u, n)) = w.strip_prefix(key).and_then(|r| r.split_once('=')) {
@@ -800,10 +805,10 @@ pub fn cmdline_luks_name(text: &str, uuid: &str) -> Option<String> {
                 }
             }
         }
-        if let Some(rest) = w.strip_prefix("cryptdevice=UUID=") {
+        if let Some(rest) = w.strip_prefix("cryptdevice=") {
             let mut p = rest.split(':');
-            if let (Some(u), Some(n)) = (p.next(), p.next()) {
-                if same(u) && !n.is_empty() {
+            if let (Some(d), Some(n)) = (p.next(), p.next()) {
+                if !n.is_empty() && device(d) {
                     return Some(n.to_string());
                 }
             }
@@ -811,7 +816,7 @@ pub fn cmdline_luks_name(text: &str, uuid: &str) -> Option<String> {
     }
     let root = words
         .iter()
-        .any(|w| w.strip_prefix("cryptroot=UUID=").is_some_and(same));
+        .any(|w| w.strip_prefix("cryptroot=").is_some_and(device));
     if root {
         return words
             .iter()
@@ -1195,14 +1200,20 @@ mod tests {
         );
         let u = "0a1b2c3d-0000-4000-8000-000000000001";
         let grub = format!("GRUB_CMDLINE_LINUX=\"quiet rd.luks.name={u}=root\"\n");
-        assert_eq!(cmdline_luks_name(&grub, u).as_deref(), Some("root"));
+        let by = |text: &str, u: &str| cmdline_luks_name(text, u, |d| d == "/dev/sda2");
+        assert_eq!(by(&grub, u).as_deref(), Some("root"));
         let arch = format!(
             "options cryptdevice=UUID={u}:cryptroot:allow-discards root=/dev/mapper/cryptroot"
         );
-        assert_eq!(cmdline_luks_name(&arch, u).as_deref(), Some("cryptroot"));
+        assert_eq!(by(&arch, u).as_deref(), Some("cryptroot"));
+        let path = arch.replace(&format!("UUID={u}"), "/dev/sda2");
+        assert_eq!(by(&path, u).as_deref(), Some("cryptroot"));
+        assert_eq!(by(&path.replace("sda2", "sda3"), u), None);
         let alpine = format!("default_kernel_opts=\"cryptroot=UUID={u} cryptdm=lukscrypt\"");
-        assert_eq!(cmdline_luks_name(&alpine, u).as_deref(), Some("lukscrypt"));
-        assert_eq!(cmdline_luks_name(&alpine, "ffff"), None);
+        assert_eq!(by(&alpine, u).as_deref(), Some("lukscrypt"));
+        assert_eq!(by(&alpine, "ffff"), None);
+        let path = alpine.replace(&format!("UUID={u}"), "/dev/sda2");
+        assert_eq!(by(&path, u).as_deref(), Some("lukscrypt"));
     }
 
     #[test]

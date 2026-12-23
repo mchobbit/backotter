@@ -24,14 +24,18 @@
 # vm-run --snapshot: QEMU's -snapshot is global, so gpart's writes to the
 # scratch disk would land in its temporary file, the dumps' reads would be
 # served from there, and the fault would never fire.  The scratch disk,
-# WORK/bad.raw (64 MiB, sparse), comes after vm-run's own devices, as QEMU
-# arguments after --, so the guest's own disk stays the first one, the one
-# the firmware boots (--qemu-options would put it before them, and replace a
-# guest's own --qemu-options):
+# WORK/bad.raw (64 MiB, sparse), is given as QEMU arguments after --
+# (--qemu-options would replace a guest's own), in PCI slot 28 (0x1c), so
+# that the guest's own disk stays the first one, the one the firmware boots:
 #
 #   -drive if=none,id=bad,snapshot=off,driver=raw,file.driver=blkdebug,
 #          file.config=CONF,file.image.driver=file,file.image.filename=bad.raw
-#   -device virtio-blk-pci,drive=bad,serial=BKOBAD
+#   -device virtio-blk-pci,drive=bad,serial=BKOBAD,addr=0x1c
+#
+# (QEMU makes vm-run's if=virtio disks after every -device, wherever that
+# stands on the command line.  Without a slot of its own the scratch disk,
+# still empty in boot 1, came before the guest's, as 07-R's first run found:
+# the firmware booted nothing, and the guest would have called it vtbd0.)
 #
 # The guest finds it by its ident, BKOBAD (diskinfo -s), else as the one disk
 # of 64 MiB.  Boots, the guest's own sshd answering as root:
@@ -212,7 +216,7 @@ g_up() {  # NAME CONF: fresh overlays of the guest's disks, the scratch disk beh
     done
     setsid -f "$T/vm-run" "${fw[@]}" --serial-log "$log" "${more[@]}" "$WORK/disk-0.qcow2" -- \
         -drive "if=none,id=bad,snapshot=off,driver=raw,file.driver=blkdebug,file.config=$conf,file.image.driver=file,file.image.filename=$WORK/bad.raw" \
-        -device virtio-blk-pci,drive=bad,serial=BKOBAD \
+        -device virtio-blk-pci,drive=bad,serial=BKOBAD,addr=0x1c \
         -pidfile "$WORK/qemu.pid" </dev/null >"$log.vm-run" 2>&1
     local t
     for ((t = 0; t < 120; t++)); do

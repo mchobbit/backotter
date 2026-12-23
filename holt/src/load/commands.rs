@@ -272,6 +272,23 @@ impl Cmd {
         }
     }
 
+    /// `sh -c SCRIPT`; or, for one longer than an argument may be (Linux takes
+    /// 128 KiB, the NUL at its end included), sh with a file in `RUN_DIR`,
+    /// which OUT gets the steps to write first.  (Not as sh's input: restic
+    /// asks for the password on the terminal it has there.)
+    fn sh(script: &str, out: &mut Vec<Self>) -> Self {
+        if script.len() < 128 << 10 {
+            return Self::new(&["sh", "-c", script]);
+        }
+        let file = format!("{RUN_DIR}/restore.sh");
+        out.push(Self::new(&["mkdir", "-p", "-m", "700", RUN_DIR]));
+        out.push(
+            Self::write_file(&file, format!("{script}\n"))
+                .why("the next command's script, longer than an argument may be"),
+        );
+        Self::new(&["sh", &file])
+    }
+
     pub fn note(text: impl Into<String>) -> Self {
         Self {
             why: Some(text.into()),
@@ -10623,17 +10640,14 @@ impl Builder<'_> {
                 continue;
             };
             let qt = shell_quote(&top);
+            let script = format!(
+                "mkdir -p {qt} && mount -t btrfs -o subvolid=5,noatime {} {qt} || exit; s=0; for d in {}; do if [ -d \"$d\" ] && [ \"$(stat -c %i \"$d\")\" = 256 ]; then btrfs property set -ts \"$d\" ro false || s=1; fi; done; umount {qt} || exit; exit $s",
+                shell_quote(&dev),
+                ro.join(" ")
+            );
+            let script = Cmd::sh(&script, &mut out);
             out.push(
-                Cmd::new(&[
-                    "sh",
-                    "-c",
-                    &format!(
-                        "mkdir -p {qt} && mount -t btrfs -o subvolid=5,noatime {} {qt} || exit; s=0; for d in {}; do if [ -d \"$d\" ] && [ \"$(stat -c %i \"$d\")\" = 256 ]; then btrfs property set -ts \"$d\" ro false || s=1; fi; done; umount {qt} || exit; exit $s",
-                        shell_quote(&dev),
-                        ro.join(" ")
-                    ),
-                ])
-                .why(format!(
+                script.why(format!(
                     "btrfs {uuid}: the read-only shared snapshots an earlier attempt of this stage made, writable for the restore again (none on a first run)"
                 )),
             );
@@ -10860,20 +10874,19 @@ impl Builder<'_> {
                 why += &kids_above.concat();
                 // It runs the archiver on one branch only: tagged all the
                 // same (holt-json.md: archiver.parts is an upper bound).
-                out.push(Cmd::new(&["sh", "-c", &script]).why(why).archiver());
+                let script = Cmd::sh(&script, out);
+                out.push(script.why(why).archiver());
             }
             if !placeholders.is_empty() {
                 // Those there: a run again after an attempt that deleted
                 // them, or made a snapshot without them, has fewer.
                 let list: Vec<String> = placeholders.iter().map(|p| shell_quote(p)).collect();
-                out.push(Cmd::new(&[
-                    "sh",
-                    "-c",
-                    &format!(
-                        "set --; for p in {}; do [ ! -e \"$p\" ] || set -- \"$@\" \"$p\"; done; [ $# -eq 0 ] || btrfs subvolume delete --commit-after \"$@\"",
-                        list.join(" ")
-                    ),
-                ]));
+                let script = format!(
+                    "set --; for p in {}; do [ ! -e \"$p\" ] || set -- \"$@\" \"$p\"; done; [ $# -eq 0 ] || btrfs subvolume delete --commit-after \"$@\"",
+                    list.join(" ")
+                );
+                let script = Cmd::sh(&script, out);
+                out.push(script);
                 out.push(
                     Cmd::new(&["btrfs", "subvolume", "sync", &top])
                         .why("the placeholders gone before quotas are on (no qgroups for them)"),

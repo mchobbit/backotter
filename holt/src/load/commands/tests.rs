@@ -5986,9 +5986,14 @@ case $(/usr/bin/stat -c %a "$3") in 1755) echo 256 ;; 555) echo 2 ;; ?*) echo 99
 /// are run by sh, and run again after each of the restore's failed once.
 #[test]
 fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
+    // As Docker's btrfs driver names its own.
+    let docker = |n| format!(" 5/var/lib/docker/btrfs/subvolumes/{n:064o}");
+    let docker: String = (1..=80).map(docker).collect();
+    let docker = format!("@ @/.snapshots 5=@{docker}");
     // The subvolumes (N is /.snapshots/N/snapshot; / is on 9, or else on @),
     // and what is removed.
     let cases = [
+        ("more there than one argument has room for", &*docker, ""),
         (
             "below where the root has one nested",
             "@ @/.snapshots 5 5/v/l/d/a 9=5 9/v/l/d",
@@ -6068,17 +6073,29 @@ fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
             let s = s.replace(&exe, "bko-holt-fake");
             s.replace(RUN_DIR, &format!("{d}/run"))
         };
+        for a in b
+            .stages
+            .iter()
+            .flat_map(|(_, cmds)| cmds)
+            .flat_map(|c| &c.argv)
+        {
+            assert!(a.len() < 128 << 10, "{what}: {} bytes: {a:.80}", a.len());
+        }
         // Where the shared snapshots go.
-        let places = restore.iter().filter_map(|c| c.argv.get(2));
+        let places = restore
+            .iter()
+            .filter_map(|c| c.argv.get(2).or(c.stdin.as_ref()));
         let places = places.filter_map(|c| c.strip_prefix("d=")?.split(';').next());
         let places: Vec<String> = places.map(here).collect();
         let script = |cmds: &[Cmd]| format!("set -e\n{}", here(&text(cmds)));
         let (format, restore, top) = (script(&format), script(restore), here(&top));
         let bin = sh_btrfs(t.path());
         let (tmp, left) = (t.path().join("tmp"), t.path().join("left"));
+        let file = t.path().join("script");
         let run = |script: &str, cut: usize| {
             std::fs::write(&left, cut.to_string()).unwrap();
-            let out = run_script(script, &bin, t.path(), &tmp, None);
+            std::fs::write(&file, script).unwrap();
+            let out = run_script(&format!(". {}", file.display()), &bin, t.path(), &tmp, None);
             let said = String::from_utf8_lossy(&out.stderr).into_owned();
             (out.status.success(), said)
         };
@@ -6094,7 +6111,8 @@ fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
         let mut want: Vec<&str> = subs.iter().map(|s| s.1.as_str()).collect();
         want.sort_unstable();
         let find = format!("cd {top}; find . -type d -perm 1755 | sed 's,^./,,' | LC_ALL=C sort");
-        for cut in 0.. {
+        let step = if subs.len() > 60 { 100 } else { 1 };
+        for cut in (0..).step_by(step) {
             let _ = std::fs::remove_dir_all(&top);
             std::fs::create_dir_all(&top).unwrap();
             let (ok, e) = run(&format, 0);
@@ -6122,6 +6140,47 @@ fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
         let gone: Vec<&str> = gone.into_iter().collect();
         assert_eq!(gone.join(" "), removed, "{what}\n{format}{restore}");
     }
+}
+
+/// QA 23: a script is sh's argument for as long as Linux takes it there, and
+/// else in a file, never its input: the archiver may ask for the password.
+#[test]
+fn a_script_longer_than_an_argument_may_be_goes_in_a_file() {
+    let file = format!("{RUN_DIR}/restore.sh");
+    for (len, long) in [(131_071, false), (131_072, true), (1 << 20, true)] {
+        let script = "x".repeat(len);
+        let mut out = Vec::new();
+        let c = Cmd::sh(&script, &mut out);
+        assert_eq!(c.stdin, None, "{len}");
+        if !long {
+            assert!(c.argv == ["sh", "-c", &*script] && out.is_empty(), "{len}");
+            continue;
+        }
+        assert_eq!(c.argv, ["sh", &*file], "{len}");
+        let [dir, write] = &out[..] else {
+            panic!("{len}: {} steps first", out.len());
+        };
+        assert_eq!(dir.argv, ["mkdir", "-p", "-m", "700", RUN_DIR]);
+        assert_eq!(write.write.as_deref(), Some(&*file));
+        assert!(write.stdin == Some(script + "\n"), "{len}");
+    }
+    // Every ID that isn't used is burnt before one that is.
+    let subs = [
+        (256, "@".to_string(), 0),
+        (257, "@/.snapshots".into(), 0),
+        (2300, "@/.snapshots/5/snapshot".into(), 256),
+    ];
+    let b = subvolume_plan(&subs, "@", &["--repo", "/srv/repo"]);
+    let cmds = b.stage(Stage::Restore);
+    assert!(
+        cmds.iter()
+            .flat_map(|c| &c.argv)
+            .all(|a| a.len() < 128 << 10)
+    );
+    let gone = cmds.iter().filter_map(|c| c.stdin.as_ref());
+    let gone: Vec<&String> = gone.filter(|s| s.contains("subvolume delete")).collect();
+    assert_eq!(gone.len(), 1);
+    assert_eq!(gone[0].matches("/.bko-holt-placeholder-").count(), 2042);
 }
 
 #[test]

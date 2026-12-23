@@ -676,6 +676,57 @@ fn copied(ran: &[String]) -> bool {
     ran.iter().any(|w| w.starts_with("rustic-bko"))
 }
 
+/// A copy that wrote nothing (a mistyped ID, which the archiver refused) is
+/// no snapshot's, and the right one goes on.  One that failed part way is, and
+/// stays so after another run that wrote nothing.
+#[test]
+fn a_copy_that_wrote_nothing_is_no_snapshots() {
+    let marks = |r: &Rescue| {
+        let v = r.status(A).1.at(&["marks"]).unwrap().clone();
+        assert_eq!(v.get_bool("restore_started"), Some(true));
+        v.get_str("snapshot").map(str::to_string)
+    };
+    for (i, wrong) in ["3a91f0d2", "newest", B].into_iter().enumerate() {
+        for json in [&[][..], &["--json"]] {
+            let r = Rescue::plain(&format!("again-typo-{i}{}", json.len()));
+            *r.fails.borrow_mut() = Some("rustic-bko");
+            let close = [&CLOSE[..], json].concat();
+            let (code, text, _) = r.go(wrong, &close);
+            assert_eq!(code, EXIT_FAILED, "{text}");
+            assert_eq!(marks(&r), None, "{wrong} {json:?}");
+            r.ok(A, &close);
+            assert_eq!(r.files(), "A");
+        }
+    }
+    let part_way = |r: &Rescue, snap: &str| {
+        let o = opts(snap, &CLOSE);
+        let (code, _, _) = run_with(&r.lay, &o, &r.s, &o.stages(), &|c, _, _| {
+            let done = r.step(c);
+            if c.archiver {
+                Err("no space left".into())
+            } else {
+                done
+            }
+        });
+        assert_eq!(code, EXIT_FAILED);
+    };
+    let r = Rescue::plain("again-part-way");
+    part_way(&r, B);
+    assert_eq!(marks(&r).as_deref(), Some(B));
+    let (code, text, _) = r.go(A, &CLOSE);
+    assert_eq!(
+        (code, r.files().as_str()),
+        (EXIT_PLAN_PROBLEMS, "B"),
+        "{text}"
+    );
+    let r = Rescue::plain("again-part-way-latest");
+    r.says.borrow_mut().answer = Err("no answer".into());
+    part_way(&r, "");
+    *r.fails.borrow_mut() = Some("rustic-bko");
+    assert_eq!(r.go("3a91f0d2", &CLOSE).0, EXIT_FAILED);
+    assert_eq!(marks(&r).as_deref(), Some("latest"));
+}
+
 /// `latest` is the backup it was when its copy began: another's ID after it is
 /// refused, as two IDs are, on an array that gives the first one's files back
 /// too, and its own ID goes on.  The same the other way round.

@@ -23,6 +23,7 @@ use super::jsonout::{self, FailFacts};
 use super::keptwipe;
 use super::layout::Layout;
 use super::status::{self, State};
+use super::treestate;
 use super::{
     EXIT_FAILED, EXIT_OK, EXIT_PLAN_PROBLEMS, EXIT_RESTART, EXIT_STOPPED, Options, RUN_DIR, Stage,
     plan,
@@ -1735,7 +1736,11 @@ fn run_core(
             return (EXIT_PLAN_PROBLEMS, out, err);
         }
         let mut copy_mark = String::new();
+        // What it says until the copy has written something.
+        let mut no_copy = String::new();
         if s == Stage::Restore {
+            let there = status::copied_snapshot(&p.mapping, sys);
+            no_copy = status::copy_mark_text(layout, &p.mapping, there.as_deref());
             let (snap, unnamed) = status::copying(&p.mapping, &p.system, opts, sys);
             copy_mark = status::copy_mark_text(layout, &p.mapping, snap.as_deref());
             // Said here where the plan's notes didn't.
@@ -1972,9 +1977,16 @@ fn run_core(
         // keys are gone (luksAddKey with one would fail), and nothing is
         // asked for them; the wipe after them still runs.
         let keys_were_done = s == Stage::Boot && status::keys_done_here(layout, &p.mapping, sys);
+        // The restore's copy is its first archiver command.  Where it wrote
+        // nothing (an ID the archiver doesn't know, a repository it can't
+        // open), what is there isn't of the snapshot the mark names.
+        let mut copied = s != Stage::Restore || no_copy == copy_mark;
         for (i, c) in cmds.iter().enumerate() {
             // A stop is taken between commands.
             if ev.stop_asked() {
+                if !copied {
+                    nothing_copied(sys, &no_copy, &mut log);
+                }
                 return stopped(ev, &mut log, out, err);
             }
             if keys_were_done && c.key_step {
@@ -2002,6 +2014,9 @@ fn run_core(
                 at.part,
             ));
             hook::note(|h| h.n = Some(at.n));
+            let tree = sys.p(&opts.target);
+            let copy = !copied && c.archiver;
+            let held = if copy { treestate::of(&tree) } else { None };
             let cmd_t0 = Instant::now();
             // The wipe after boot's key steps is bko-holt's own (no `rm`
             // to find): each file zeroed, then the directory removed.
@@ -2017,6 +2032,9 @@ fn run_core(
             } else {
                 step(c, &mut log, sys, ev, &at)
             };
+            if copy {
+                copied = ran.is_ok() || held.is_none() || held != treestate::of(&tree);
+            }
             let done = |status: Option<i32>, signal: Option<i32>| {
                 jsonout::event("cmd_done")
                     .set("stage", s.name())
@@ -2076,6 +2094,9 @@ fn run_core(
                 Err(f) => {
                     ev.emit(done(f.facts.status, f.facts.signal));
                     log_line(&mut log, &format!("FAILED: {}", f.text));
+                    if !copied {
+                        nothing_copied(sys, &no_copy, &mut log);
+                    }
                     // Stopped: the archiver was interrupted, or the command
                     // that ran on after the stop failed; either way no
                     // `failed`, and nothing after it runs.
@@ -3230,6 +3251,13 @@ fn unmount_format_leftovers(layout: &Layout, sys: &Sys, log: &mut Option<std::fs
             ),
         );
     }
+}
+
+/// The restore stage ended before its copy wrote anything: restore.started
+/// has MARK, naming the snapshot it did before, if any.
+fn nothing_copied(sys: &Sys, mark: &str, log: &mut Option<std::fs::File>) {
+    log_line(log, "nothing was copied");
+    let _ = write_mark(sys, &status::restore_started_marker(), mark);
 }
 
 /// The partition stage's record of each table it wrote (`target::table_record`),
@@ -5024,7 +5052,8 @@ mod tests {
 
     /// The restore stage writes its start mark as it begins (text mode
     /// too) and removes the complete one: a copy that fails leaves none,
-    /// so under --json its row is partly and it runs again.
+    /// so under --json its row is partly and it runs again.  This one wrote
+    /// nothing, so its start mark names no snapshot.
     #[test]
     fn a_failed_copy_leaves_no_complete_mark() {
         let t0 = Tree::new("load-exec-archiver");
@@ -5047,6 +5076,7 @@ mod tests {
         let m = crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping;
         let mark = status::copy_mark_text(&lay, &m, Some("latest"));
         assert_eq!(mark, "layout deb13 -\ntarget vda vdb\nsnapshot latest\n");
+        let no_copy = status::copy_mark_text(&lay, &m, None);
         let a = [
             "--map",
             "vda=vdb",
@@ -5076,7 +5106,7 @@ mod tests {
                 std::fs::read_to_string(t.p(&status::restore_started_marker()))
                     .ok()
                     .as_deref(),
-                Some(mark.as_str()),
+                Some(no_copy.as_str()),
                 "{json}"
             );
             assert!(!t.p(&status::restore_done_marker()).exists(), "{json}");

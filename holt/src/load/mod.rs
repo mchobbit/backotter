@@ -66,6 +66,7 @@ pub mod steamos;
 pub mod target;
 pub mod tinyhat;
 pub mod transactional;
+pub mod treestate;
 pub mod truenas;
 pub mod ugrd;
 pub mod umounttree;

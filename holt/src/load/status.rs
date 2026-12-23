@@ -3409,6 +3409,7 @@ mod tests {
             let o = opts_j(&[&base[..], &[A, "--only", "restore", "--commit"]].concat());
             let step = |c: &commands::Cmd, _: &mut Option<std::fs::File>, _: &Sys| {
                 if stops && c.shell().contains(" --repository /srv/r") {
+                    t.file("/mnt/bko-target/home/me/x", "part of it");
                     Err("stopped".to_string())
                 } else {
                     Ok(Vec::new())

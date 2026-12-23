@@ -999,8 +999,9 @@ names resolve): `status::rows`, structured.
   `snapshot`: the one the copy begun on these targets is of, by its ID
   (`--snapshot`'s word where the archiver didn't say which it was), whatever
   its layout (each backup of a machine has its own); null when no copy
-  began on them in this session, or its mark, an older bko-holt's, names
-  none.  With another `--snapshot`, `restore_complete` is false.
+  began on them in this session, or its mark names none (an older
+  bko-holt's, or a copy that wrote nothing).  With another `--snapshot`,
+  `restore_complete` is false.
 - `targets`: per target, `ours` (`TargetDisk::is_ours`), `same_identity`
   and `recorded`, as the plan's.  `ours` alone is no evidence of load's
   work: the source machine's own disk is "ours" too.  `resumable`
@@ -2608,6 +2609,13 @@ the rigs see nothing new.
   as the copy begins, and the note `snapshot_unchecked` in a run that goes
   on with such a copy.  So in text mode without `--password-file` the
   archiver asks for the password twice.
+- A copy that ended before it wrote anything (the archiver knows no such ID,
+  or can't open the repository) is no snapshot's: `restore.started` then
+  names the one it named before the stage, or none, and another snapshot
+  goes on.  Load compares what lstat says of every path in the tree before
+  the archiver's command and after it (`load/treestate.rs`; only where the
+  mark would change, so on a first copy into file systems just made); where
+  it can't read one, the mark stays.
 
 ### Never over the old system (J19)
 

@@ -8,9 +8,10 @@ The lines come from the runs ref-20261218-bsd5 (freebsd, netbsd and dragonfly: 1
 
 Bringing it up to date, when a run FAILs here or has notes:
 
-1. For each DIFF line, find out why the test fails on that system: OUT/native/BINARY.log has what it said. Never add a line without that.
+1. For each DIFF line, find out why the test fails on that system: OUT/native/BINARY.log has what it said (OUT of a holt-ref.py run: ~/backotter-work/test2/holt-ref/NAME/e2/SYSTEM on the Mac). Never add a line without that.
 2. Where bko-holt does something wrong there, fix it, or give the test a group of its own marked as a suspected defect. Where only the test assumes Linux, or runs a script that load runs on Linux alone, add its line to the group that has that cause, or to a new one.
 3. For each note, take the line out, or give it the test's new name.
+4. Judge the same results again, which needs no guest: `python3 -I testvm/holttest1d/holt_e2.py tests OUT/native OUT/cross SYSTEM`.
 
 Most new failures are the `disks` group's, and show without a guest too: a Linux build of the tests that takes itself for FreeBSD (`other::Family::current` returns `Some(Self::FreeBsd)`, `load::RUN_DIR` is /var/run/bko-holt) fails them with the same messages. At 07e9e26ed, 131 of its 132 failures were freebsd's too, and 130 of them all five systems'.
 

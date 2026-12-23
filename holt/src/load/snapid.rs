@@ -12,12 +12,15 @@ use super::{Options, Stage, plan, rawlist};
 use crate::json::Value;
 use crate::sys::Sys;
 use std::cell::OnceCell;
-use std::io::IsTerminal;
+use std::ffi::OsString;
 use std::rc::Rc;
 
 /// The archiver's answer: the ID --snapshot's word has, or why it gave none.
 /// Asked for at most once a run, whose `Options` share it.
 pub(crate) type Asked = Rc<OnceCell<Result<String, String>>>;
+
+/// The environment's variables, by name.
+type Var<'a> = &'a dyn Fn(&str) -> Option<OsString>;
 
 /// Whether the copy on the disks is of the snapshot a run restores.
 #[derive(Debug, PartialEq, Eq)]
@@ -74,36 +77,23 @@ fn id_now(opts: &Options, sys: &Sys) -> Result<String, String> {
         return Err("this run copies nothing".into());
     }
     opts.snapshot_id
-        .get_or_init(|| ask(word, opts, sys, std::io::stdin().is_terminal()))
+        .get_or_init(|| ask(word, opts, sys, &|v| std::env::var_os(v)))
         .clone()
 }
 
-/// Asks the archiver which snapshot WORD is.  TTY: whether standard input is
-/// a terminal, where a password can be typed twice.
-fn ask(word: &str, opts: &Options, sys: &Sys, tty: bool) -> Result<String, String> {
+/// Asks the archiver which snapshot WORD is.  The copy, which comes after,
+/// goes on as if it weren't asked: nothing asks for a password on the
+/// terminal, no password is used up, and an answer isn't waited for longer
+/// than `Runner::ask_archiver` does.
+fn ask(word: &str, opts: &Options, sys: &Sys, var: Var<'_>) -> Result<String, String> {
     let repo = opts.repo.as_deref().filter(|_| rawlist::may_list(opts));
     let repo = repo.ok_or("no repository to ask, or no password for it")?;
-    let asks = rawlist::asks(opts);
-    if asks && !opts.commit {
-        return Err("the archiver would ask for the password: give --password-file".into());
-    }
     if let Some(why) = rawlist::hidden(opts, repo) {
         return Err(why.into());
     }
-    // A pipe gives the password once (`--password-file <(...)`, or restic-bko's
-    // standard input), and the copy needs it.
-    if asks && !tty {
-        return Err("a password from standard input can be read only once".into());
-    }
-    if let Some(f) = &opts.password_file {
-        let at = if f.starts_with('/') {
-            sys.p(f)
-        } else {
-            f.into()
-        };
-        if std::fs::metadata(at).is_ok_and(|m| !m.is_file()) {
-            return Err(format!("--password-file {f} can be read only once"));
-        }
+    password_again(opts, sys, var)?;
+    if super::rawvol::is_restic(&opts.archiver) && repo.starts_with("sftp:") {
+        return Err("its ssh might ask for a password".into());
     }
     let exe = plan::find(sys, &opts.archiver)
         .ok_or_else(|| format!("{} isn't installed here", opts.archiver))?;
@@ -113,16 +103,44 @@ fn ask(word: &str, opts: &Options, sys: &Sys, tty: bool) -> Result<String, Strin
     }
     a.extend(["snapshots", "--json", word].map(String::from));
     let args: Vec<&str> = a.iter().map(String::as_str).collect();
-    if asks {
-        eprintln!(
-            "bko-holt load: {} needs the password to say which snapshot {word} is, and once more if it restores it",
-            opts.archiver
-        );
-    }
     let out = sys
-        .run_archiver(&exe, &args, &rawlist::repo_env(opts, repo), asks)
+        .ask_archiver(&exe, &args, &rawlist::repo_env(opts, repo))
         .map_err(|e| plan::text_repo_redacted(&e).into_owned())?;
     one_id(&out).ok_or_else(|| format!("{exe} gave no answer bko-holt can read"))
+}
+
+/// Whether the archiver has the repository's password from what can be read
+/// again: a regular file, or a value or a command in a variable of its own
+/// (VAR).  Else why not: it would ask for it, or it's a pipe
+/// (`--password-file <(...)`), whose one reading is the copy's.
+fn password_again(opts: &Options, sys: &Sys, var: Var<'_>) -> Result<(), String> {
+    let own = if super::rawvol::is_restic(&opts.archiver) {
+        "RESTIC_PASSWORD"
+    } else {
+        "RUSTIC_PASSWORD"
+    };
+    let set = |v: &str| var(v).filter(|x| !x.is_empty());
+    let own_file = format!("{own}_FILE");
+    let file = match &opts.password_file {
+        Some(f) => Some(("--password-file", f.clone())),
+        None => set(&own_file).map(|f| (own_file.as_str(), f.to_string_lossy().into_owned())),
+    };
+    if let Some((of, f)) = file {
+        let at = if f.starts_with('/') {
+            sys.p(&f)
+        } else {
+            f.clone().into()
+        };
+        return if std::fs::metadata(at).is_ok_and(|m| m.is_file()) {
+            Ok(())
+        } else {
+            Err(format!("{of} {f} isn't a regular file (a pipe is read only once)"))
+        };
+    }
+    if set(own).is_some() || set(&format!("{own}_COMMAND")).is_some() {
+        return Ok(());
+    }
+    Err("the archiver would ask for the password: give --password-file".into())
 }
 
 /// The ID of the one snapshot in OUT, the archiver's `snapshots --json`: a
@@ -200,7 +218,6 @@ mod tests {
         t.file("/usr/sbin/rustic-bko", "")
             .file("/usr/sbin/restic-bko", "");
         t.file("/k/pw", "pw");
-        std::fs::create_dir_all(t.p("/dev/fd/63")).unwrap();
         let log = Rc::default();
         let says = Says(
             answer.map(str::to_string).map_err(str::to_string),
@@ -267,9 +284,7 @@ mod tests {
         }
     }
 
-    /// Not asked: for an ID, in a run that copies nothing, or where that
-    /// would prompt for the password with nothing written, or use up a
-    /// password that can be read only once.
+    /// Not asked: for an ID, or in a run that copies nothing.
     #[test]
     fn when_the_archiver_is_not_asked() {
         let one = format!(r#"[{{"id": "{ID}"}}]"#);
@@ -291,9 +306,6 @@ mod tests {
                 (vec![], want.map(str::to_string).map_err(str::to_string))
             );
         }
-        let asks = "the archiver would ask for the password: give --password-file";
-        let (q, named) = asked(&["--only", "status"], Ok(&one));
-        assert_eq!((q, named), (vec![], Err(asks.to_string())));
         // With the address of a run's record (QA 30), nothing written.
         let hidden = ["--repo", "rest:https://zelda:REDACTED@hyrule/castle"];
         let why = "the repository's address here has REDACTED for its password";
@@ -306,28 +318,52 @@ mod tests {
             Ok(&one),
         );
         assert_eq!((q.len(), named), (1, Ok(ID.to_string())));
-        let once = "--password-file /dev/fd/63 can be read only once";
-        let a = [
-            "--password-file",
-            "/dev/fd/63",
-            "--through",
-            "close",
-            "--commit",
-        ];
-        assert_eq!(asked(&a, Ok(&one)), (vec![], Err(once.to_string())));
-        // A run that copies asks at a terminal, as its copy will; a password
-        // piped in (the tests' standard input is no terminal) is the copy's.
-        let a = ["--repo", "/srv/r", "--through", "close", "--commit"];
-        let t = Tree::new("load-snapid-tty");
-        t.file("/usr/sbin/rustic-bko", "");
-        let log = Rc::default();
-        let says = Says(Ok(one), Rc::clone(&log));
-        let s = Sys::new(t.root(), Box::new(says), true);
-        let once = Err("a password from standard input can be read only once".to_string());
-        assert_eq!(ask("latest", &opts(&a), &s, false), once);
-        assert!(log.borrow().is_empty());
-        assert_eq!(ask("latest", &opts(&a), &s, true), Ok(ID.to_string()));
-        assert!(matches!(&log.borrow()[..], [(_, true)]));
+    }
+
+    /// Nor where the question would cost the copy its password: one it would
+    /// ask for itself, or has from a pipe.  Whatever the run: a plan too.
+    #[test]
+    fn the_password_is_the_copys() {
+        let t = Tree::new("load-snapid-password");
+        t.file("/usr/sbin/rustic-bko", "")
+            .file("/usr/sbin/restic-bko", "")
+            .file("/k/pw", "pw");
+        // (No regular file, as a pipe is none.)
+        std::fs::create_dir_all(t.p("/dev/fd/63")).unwrap();
+        let types = "the archiver would ask for the password: give --password-file";
+        let pipe = |of: &str| format!("{of} isn't a regular file (a pipe is read only once)");
+        let restic = ["--archiver", "restic-bko"];
+        let sftp = ["--archiver", "restic-bko", "--repo", "sftp:m@nas:/r"];
+        for (a, var, why) in [
+            (&[][..], "", types.into()),
+            (&[], "RUSTIC_PASSWORD=pw", String::new()),
+            (&[], "RUSTIC_PASSWORD_COMMAND=cat /k/pw", String::new()),
+            (&[], "RUSTIC_PASSWORD_FILE=/k/pw", String::new()),
+            (&[], "RUSTIC_PASSWORD_FILE=", types.into()),
+            (&[], "RUSTIC_PASSWORD_FILE=/dev/fd/63", pipe("RUSTIC_PASSWORD_FILE /dev/fd/63")),
+            (&[], "RESTIC_PASSWORD=pw", types.into()),
+            (&restic, "RESTIC_PASSWORD=pw", String::new()),
+            (&restic, "RUSTIC_PASSWORD=pw", types.into()),
+            (&sftp, "RESTIC_PASSWORD=pw", "its ssh might ask for a password".into()),
+            (&["--password-file", "/dev/fd/63"], "", pipe("--password-file /dev/fd/63")),
+            (&["--password-file", "-"], "", pipe("--password-file -")),
+            (&["--password-file", "/k/pw"], "RUSTIC_PASSWORD_FILE=/dev/fd/63", String::new()),
+        ] {
+            for run in [&["--only", "status"][..], &["--through", "close", "--commit"]] {
+                let log = Rc::default();
+                let one = format!(r#"[{{"id": "{ID}"}}]"#);
+                let s = Sys::new(t.root(), Box::new(Says(Ok(one), Rc::clone(&log))), true);
+                let repo: &[&str] = if a.contains(&"--repo") { &[] } else { &["--repo", "/srv/r"] };
+                let (name, value) = var.split_once('=').unwrap_or_default();
+                let named = ask("latest", &opts(&[repo, a, run].concat()), &s, &|v| {
+                    (v == name).then(|| value.into())
+                });
+                let want = if why.is_empty() { Ok(ID.into()) } else { Err(why.clone()) };
+                assert_eq!(named, want, "{a:?} {var} {run:?}");
+                let q: Vec<bool> = log.borrow().iter().map(|(_, asks)| *asks).collect();
+                assert_eq!(q, vec![false; usize::from(why.is_empty())], "{a:?} {var} {run:?}");
+            }
+        }
     }
 
     /// The same ID, or one the start of the other, with the same path; a

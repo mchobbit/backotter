@@ -39,6 +39,17 @@ pub trait Runner {
             .ok_or_else(|| format!("{path} failed"))
     }
 
+    /// `run_archiver` for an answer load can do without: it asks nothing on
+    /// the terminal, and is stopped after `ANSWER_LIMIT`.
+    fn ask_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+    ) -> Result<String, String> {
+        self.run_archiver(path, args, env, false)
+    }
+
     /// The command's standard output whatever its exit status, for a tool
     /// that prints what's wanted and fails anyway (NetBSD's disklabel on a
     /// disk without a label: it prints the made-up one).
@@ -74,6 +85,10 @@ pub trait Runner {
 /// The time limit of the running system's commands (`Sys::host`), and any
 /// runner's that doesn't say.
 pub const TIME_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long `Runner::ask_archiver` waits: rustic tries a repository that
+/// doesn't answer again for minutes.
+const ANSWER_LIMIT: Duration = Duration::from_secs(20);
 
 /// Runs real commands, from the system directories only (NixOS's
 /// /run/current-system/sw and Guix's /run/current-system/profile among
@@ -117,16 +132,17 @@ impl Runner for RealRunner {
         env: &[(String, String)],
         asks: bool,
     ) -> Result<String, String> {
-        let argv: Vec<String> = std::iter::once(&path)
-            .chain(args)
-            .map(ToString::to_string)
-            .collect();
-        crate::luksfetch::run_dump(&argv, env, MAX_STDOUT, !asks, asks)
-            .map(|b| String::from_utf8_lossy(&b).into_owned())
-            .map_err(|e| match e {
-                crate::luksfetch::DumpFailed::Fetch { why, .. }
-                | crate::luksfetch::DumpFailed::TooBig(why) => why,
-            })
+        archiver_said(path, args, env, asks, None)
+    }
+
+    fn ask_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+    ) -> Result<String, String> {
+        let limit = ANSWER_LIMIT.min(self.timeout);
+        archiver_said(path, args, env, false, Some(limit))
     }
 
     fn run_any(&self, prog: &str, args: &[&str]) -> Option<String> {
@@ -162,6 +178,26 @@ impl Runner for RealRunner {
     fn time_limit(&self) -> Duration {
         self.timeout
     }
+}
+
+/// `Runner::run_archiver` for real, for as long as LIMIT where there is one.
+fn archiver_said(
+    path: &str,
+    args: &[&str],
+    env: &[(String, String)],
+    asks: bool,
+    limit: Option<Duration>,
+) -> Result<String, String> {
+    let argv: Vec<String> = std::iter::once(&path)
+        .chain(args)
+        .map(ToString::to_string)
+        .collect();
+    crate::luksfetch::run_dump_within(&argv, env, MAX_STDOUT, !asks, asks, limit)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .map_err(|e| match e {
+            crate::luksfetch::DumpFailed::Fetch { why, .. }
+            | crate::luksfetch::DumpFailed::TooBig(why) => why,
+        })
 }
 
 impl RealRunner {
@@ -415,7 +451,7 @@ fn fill(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
 
 /// How long a command killed for running out of time, or its output, is
 /// waited for before `RealRunner` gives up on it.
-const KILL_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const KILL_GRACE: Duration = Duration::from_secs(2);
 
 /// Answers from a table, for tests: key "prog arg1 arg2".  A command it
 /// has no answer for fails (`run_code`: with the status `exits` gives it,
@@ -1188,6 +1224,16 @@ impl Sys {
         asks: bool,
     ) -> Result<String, String> {
         self.runner.run_archiver(path, args, env, asks)
+    }
+
+    /// Asks load's archiver; see `Runner::ask_archiver`.
+    pub fn ask_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        env: &[(String, String)],
+    ) -> Result<String, String> {
+        self.runner.ask_archiver(path, args, env)
     }
 
     /// Whether a system tool `run` would run is installed; see
@@ -2802,6 +2848,28 @@ mod tests {
             .without("zpool");
         assert_eq!(r.run("zpool", &["list", "-H"]), None);
         assert!(!r.installed("zpool") && r.installed("zfs"));
+    }
+
+    /// An archiver that doesn't answer is ended, with SIGTERM, though a
+    /// program it ran still has its output; one that answers in time is
+    /// heard, and `run_archiver` waits as long as it takes.
+    #[test]
+    fn an_answer_is_not_waited_for_long() {
+        let r = RealRunner {
+            timeout: Duration::from_millis(500),
+        };
+        let t = crate::testutil::TempDir::new("sys-ask-archiver");
+        let ended = t.path().join("ended");
+        let sh = |script: &str| r.ask_archiver("/bin/sh", &["-c", script], &[]);
+        assert_eq!(sh("echo yes; echo no >&2"), Ok("yes\n".into()));
+        let e = "/bin/sh exited 3: no".to_string();
+        assert_eq!(sh("echo no >&2; exit 3"), Err(e));
+        let start = Instant::now();
+        let script = format!("trap 'echo > {}; exit' TERM; sleep 20 & wait", ended.display());
+        assert_eq!(sh(&script), Err("/bin/sh gave no answer in 0 s".into()));
+        assert!(start.elapsed() < Duration::from_secs(15) && ended.exists());
+        let slow = ["-c", "sleep 1; echo late"];
+        assert_eq!(r.run_archiver("/bin/sh", &slow, &[], false), Ok("late\n".into()));
     }
 
     #[test]

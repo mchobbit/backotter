@@ -2660,17 +2660,21 @@ the rigs see nothing new.
   that ID as the copy begins, and a later run compares the ID its own word
   has by then, so a `latest` that is a newer backup by now is another
   snapshot.  A run with an ID never asks, nor one that copies nothing.
-  Where the archiver doesn't say (it fails, an older one, an answer load
-  can't read; one that would ask for the password in a run without
-  `--commit`; in such a run, an address with `REDACTED` for its password,
-  which it isn't asked with: report-bug's plan and status of a recorded run
-  have that; a password from a pipe, read only once, which the copy needs),
-  the restore runs all the same: the mark names the word (an ID it named
-  already stays), a word and an ID count as one snapshot, as the same word
-  twice does, and two words that differ as two.  The run says so: a WARNING
-  as the copy begins, and the note `snapshot_unchecked` in a run that goes
-  on with such a copy.  So in text mode without `--password-file` the
-  archiver asks for the password twice.
+  The question costs the copy nothing: it is asked only where the archiver
+  has the password from what can be read again (a regular file, by
+  `--password-file` or its own `*_PASSWORD_FILE`; its own `*_PASSWORD` or
+  `*_PASSWORD_COMMAND`), so never where it would ask for it on the terminal,
+  or has it from a pipe, nor with restic-bko's `sftp:`, whose ssh might ask;
+  and it is given up after 20 s.
+  Nor is it asked in a run without `--commit` with an address that has
+  `REDACTED` for its password: report-bug's plan and status of a recorded run
+  have that.
+  Where it isn't asked, or doesn't say (it fails, an older one, an answer
+  load can't read), the restore runs all the same: the mark names the word
+  (an ID it named already stays), a word and an ID count as one snapshot, as
+  the same word twice does, and two words that differ as two.  The run says
+  so: a WARNING as the copy begins, and the note `snapshot_unchecked` in a
+  run that goes on with such a copy.
 - A copy that ended before it wrote anything (the archiver knows no such ID,
   or can't open the repository) is no snapshot's: `restore.started` then
   names the one it named before the stage, or none, and another snapshot

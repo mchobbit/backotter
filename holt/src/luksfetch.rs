@@ -24,6 +24,7 @@ use crate::load::jsonout::{self, ErrorCode as E};
 use crate::luksheader::HEADER_MAX;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Where the backup keeps the kept headers, inside the snapshot of the
 /// system (beside Qubes's raw volumes, `crate::qubes::RAW_DIR`).  load's
@@ -390,7 +391,36 @@ pub(crate) fn run_dump(
     stdin_null: bool,
     asks: bool,
 ) -> Result<Vec<u8>, DumpFailed> {
+    run_dump_within(argv, env, max, stdin_null, asks, None)
+}
+
+/// Ends CHILD: with SIGTERM first, as restic then takes its lock off the
+/// repository.  Not waited for once it's killed: asleep in the kernel (a
+/// dead NFS server) it outlives that.
+fn end(child: &mut std::process::Child) {
+    if let Ok(pid) = i32::try_from(child.id()) {
+        crate::sys::send_signal(pid, crate::sys::SIGTERM);
+    }
+    let asked = Instant::now();
+    while !matches!(child.try_wait(), Ok(Some(_))) && asked.elapsed() < crate::sys::KILL_GRACE {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let _ = child.kill();
+    let _ = child.try_wait();
+}
+
+/// `run_dump`, ended and given up where there's a LIMIT and its output
+/// hasn't ended by then.
+pub(crate) fn run_dump_within(
+    argv: &[String],
+    env: &[(String, String)],
+    max: u64,
+    stdin_null: bool,
+    asks: bool,
+    limit: Option<Duration>,
+) -> Result<Vec<u8>, DumpFailed> {
     use std::process::{Command, Stdio};
+    use std::sync::mpsc::channel;
     // Its empty profile made (load/archprofile.rs), kept until it is done.
     let ready = crate::load::archprofile::ready(argv).map_err(DumpFailed::fetch)?;
     let argv = &ready.argv;
@@ -421,10 +451,26 @@ pub(crate) fn run_dump(
     let mut err_pipe = child.stderr.take();
     // Standard error in a thread of its own, so a full pipe there can't
     // stop the dump (its last 16 KiB kept).
-    let errs = std::thread::spawn(move || err_pipe.as_mut().map(tail_of).unwrap_or_default());
-    let read = match child.stdout.take() {
-        Some(mut o) => read_capped(&mut o, max),
+    let (tx, errs) = channel();
+    std::thread::spawn(move || tx.send(err_pipe.as_mut().map(tail_of).unwrap_or_default()));
+    let mut out_pipe = child.stdout.take();
+    let mut read_out = move || match out_pipe.as_mut() {
+        Some(o) => read_capped(o, max),
         None => Ok(Vec::new()),
+    };
+    let read = if let Some(limit) = limit {
+        // In a thread too, left behind with what still has the pipe (a
+        // program the archiver ran).
+        let (tx, out) = channel();
+        std::thread::spawn(move || tx.send(read_out()));
+        let Ok(read) = out.recv_timeout(limit) else {
+            end(&mut child);
+            let secs = limit.as_secs();
+            return Err(DumpFailed::fetch(format!("{prog} gave no answer in {secs} s")));
+        };
+        read
+    } else {
+        read_out()
     };
     // Stopped before its end (more than the dump kept, or a read that
     // failed): killed, so the wait can't block on an archiver still
@@ -434,7 +480,10 @@ pub(crate) fn run_dump(
         let _ = child.kill();
     }
     let status = child.wait();
-    let err = errs.join().unwrap_or_default();
+    let err = match limit {
+        Some(limit) => errs.recv_timeout(limit).unwrap_or_default(),
+        None => errs.recv().unwrap_or_default(),
+    };
     let fail = |body: &mut Vec<u8>, why: DumpFailed| {
         crate::recovery::zeroize_bytes(body);
         Err(why)

@@ -77,7 +77,8 @@ stop, close), and sets the disks read-write again last; idempotent.
                    first, then the one that last opened something, then the
                    rest, so one passphrase everywhere needs one file
   --altroot DIR    where the installed system is mounted (default
-                   /mnt/bko-src): an empty directory, not a mount point
+                   /mnt/bko-src): an empty directory, not a mount point,
+                   given by its real path
   --allow-uncovered
                    list a filesystem the installed system doesn't mount
                    instead of stopping (it isn't backed up)

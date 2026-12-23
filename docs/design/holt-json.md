@@ -1717,7 +1717,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   `key_file_unsafe`, `no_such_disk`, `not_a_disk`, `is_stick` (a disk
   with a BACKOTTER partition), `in_use` (anything mounted or open on it;
   or a mapping here already with a LUKS volume's name),
-  `altroot_unsafe`, `already_open` (a state file is there: close first;
+  `altroot_unsafe` (no directory, a mount point, or not its real path),
+  `already_open` (a state file is there: close first;
   the other open's things are left alone), `busy` (another `source open`
   or `close` is running: each holds `/run/bko-holt/source.json.lock`
   throughout), `state_unwritable`,
@@ -1726,8 +1727,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   from: no dm-snapshot, losetup or room in RAM), `needs_force`,
   `not_read_only`, `md_busy`,
   `luks_machine_only` (D5: no passphrase keyslot, only TPM2, FIDO2,
-  PKCS#11 or clevis tokens), `luks_unhandled` (LUKS2 with integrity, or
-  an online re-encryption that was interrupted),
+  PKCS#11 or clevis tokens), `luks_unhandled` (LUKS2 with integrity,
+  an online re-encryption that was interrupted, or two volumes with one
+  UUID or name),
   `luks_unreadable` (also LUKS2 metadata that isn't JSON bko-holt
   reads), `no_key`, `name_unsafe` (a LUKS, LVM or ZFS pool name its own
   tools wouldn't give, or a pool ID that isn't a number), `lvm_failed`,

@@ -113,17 +113,17 @@ Decided 2026-12-14 (decision 5). What it means:
 
 Show that today's `bko-holt` and `rustic-bko` (one build of each, staged on
 all three drives) do a full bare-metal round trip on real machines for every
-row of `testvm/realworld/backshot1/bs1-all/rows.json`: 54 library rows and 11
-bootstrap rows, 10 more set aside (rows.json `waiting`, below). The
+row of `testvm/realworld/backshot1/bs1-all/rows.json`: 55 library rows and 13
+bootstrap rows, 8 more set aside (rows.json `waiting`, below). The
 FreeBSD lane's four rows are outside rows.json ("The FreeBSD block").
 
 ## Testbeds and lanes
 
 | Lane | conf | Disk | Limits that steer rows | Rows (est. min) |
 |---|---|---|---|---|
-| a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 (KDE Linux's from the REST server) | 36 library (1034) |
-| x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 12 library, 2 bootstrap (559) |
-| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun, PCLinuxOS, Linux Lite, Nobara (btrfs; LVM, the default) | 6 library, 9 bootstrap (964) |
+| a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 (KDE Linux's from the REST server) | 36 library, 1 bootstrap (1089) |
+| x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 13 library, 2 bootstrap (609) |
+| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun, PCLinuxOS, Linux Lite, Nobara (btrfs; LVM, the default) | 6 library, 10 bootstrap (995) |
 
 The minutes are rows.json's `est_min` summed. A library row's figure is the
 old table's A+B est. (its round on mybig512, A about R+1, B about 2R+3); a
@@ -350,7 +350,8 @@ many rows of each lane need a person.
 
 - **a100:** Ubuntu 26.10's ZFS keystore (typed once at A; Q8 makes B
   hands-free), Manjaro's GRUB cryptodisk (two prompts at A's and at B's boot),
-  Alpine LUKS (one each); then Aeon, the canary (the newest L, the first
+  Alpine LUKS (one each), Lubuntu (its install, typed at its first boot
+  only); then Aeon, the canary (the newest L, the first
   `cycle --hold` and the first relabel); Bazzite, Proxmox, Void ZBM, Gentoo
   systemd LUKS, PikaOS LUKS (run pika-4-20261127-070909, the newest whose
   restore passed; 064355 isn't on mybig512); the other LUKS rows (Devuan to
@@ -363,10 +364,12 @@ many rows of each lane need a person.
   boot); then deepin (its own run, drive unlock; its rollback entry, typed
   and then a question to leave alone, isn't booted), SteamOS (its own run,
   no LUKS; its other slot isn't booted: `reboot-other` is no driver step),
+  GNOME OS (its own run, its TPM2 token unlocks: unlock `own`; the older slot
+  isn't booted),
   NixOS LUKS, Debian 13,
   CachyOS ZFS, Fedora 44, Ubuntu 24.04, Zorin, BigLinux; Alpine ext4 last.
 - **g3:** AlmaLinux, CentOS, Ultramarine, Nobara (each typed at its first boot
-  only), Peppermint and Linux Lite (every boot); then TUXEDO, Obarun,
+  only), Peppermint, SparkyLinux and Linux Lite (every boot); then TUXEDO, Obarun,
   Debian 14 and Nobara's btrfs and LVM layouts (their own runs, drive
   unlock), AnduinOS, PCLinuxOS, EasyOS, Puppy.
 

@@ -523,13 +523,51 @@ is_internal_dev() {
     return 1
 }
 
-# refuse_dirty DEV FS: an ext3/4 whose journal needs replaying stops the run:
-# mounted without the replay (noload), it would be read as it was before its
-# last writes.
+# refuse_dirty DEV FS: a filesystem not shut down cleanly stops the run, as
+# bko-holt source open's (holt/src/source/open.rs, d3; rolog::parse_dumpe2fs,
+# xfslog::parse_logprint): mounted without the replay (ext's noload, XFS's
+# norecovery), it would be read as it was before its last writes.  So does
+# one whose state can't be read, which might be either.
+#   ext2/3/4: dumpe2fs -h failing or giving no features line (an incompat
+#     feature the stick's e2fsprogs doesn't know, a superblock it can't
+#     read); a journal to replay (needs_recovery); orphans still to clean up
+#     (orphan_present, an orphan_file's pending list; or a first orphan
+#     inode), which the kernel's mount would write; and, without a journal
+#     (ext2, a journal-less ext4), any state but "clean".
+#   XFS: `xfs_logprint -t` (it only reads) saying anything but
+#     `state: <CLEAN>`.
 refuse_dirty() {
-    if [[ $2 == ext3 || $2 == ext4 ]] && dumpe2fs -h "$1" 2>/dev/null | grep -q '^Filesystem features:.*needs_recovery'; then
-        die "$1 wasn't shut down cleanly (its journal needs replaying); boot the installed system and shut it down properly first"
-    fi
+    local out rc feat v st
+    case $2 in
+        ext2 | ext3 | ext4)
+            out=$(dumpe2fs -h "$1" 2>>"$LOG")
+            rc=$?
+            feat=$(sed -n 's/^Filesystem features:[[:space:]]*//p' <<<"$out" | head -n 1)
+            [[ $rc -eq 0 ]] && grep -q '^Filesystem features:' <<<"$out" ||
+                die "$1 ($2): dumpe2fs -h can't read its superblock (exit $rc), so $THIS can't tell whether it was shut down cleanly; check it from the installed system (or with a newer e2fsprogs) first"
+            case " $feat " in
+                *" needs_recovery "*) die "$1 wasn't shut down cleanly (its journal needs replaying); boot the installed system and shut it down properly first" ;;
+                *" orphan_present "*) die "$1 ($2) wasn't shut down cleanly (files deleted while open are still to be cleaned up: orphan_present); boot the installed system and shut it down properly first" ;;
+            esac
+            v=$(sed -n 's/^First orphan inode:[[:space:]]*//p' <<<"$out" | head -n 1)
+            [[ -z $v || $v == 0 ]] ||
+                die "$1 ($2) wasn't shut down cleanly (files deleted while open are still to be cleaned up: first orphan inode $v); boot the installed system and shut it down properly first"
+            if [[ " $feat " != *" has_journal "* ]]; then
+                v=$(sed -n 's/^Filesystem state:[[:space:]]*//p' <<<"$out" | head -n 1)
+                [[ $v == clean ]] ||
+                    die "$1 ($2, no journal) is in state \"${v:-unknown}\", not clean: it wasn't shut down cleanly or has errors; boot the installed system and shut it down properly (or fsck it there) first"
+            fi
+            ;;
+        xfs)
+            out=$(xfs_logprint -t "$1" 2>>"$LOG")
+            st=$(grep -o 'state: <[^>]*>' <<<"$out" | head -n 1)
+            case $st in
+                "state: <CLEAN>") ;;
+                "state: <DIRTY>") die "$1's XFS log needs replaying: it wasn't shut down cleanly; boot the installed system and shut it down properly first" ;;
+                *) die "$1 (xfs): xfs_logprint -t gave no log state, so $THIS can't tell whether its log needs replaying; boot the installed system and shut it down properly first" ;;
+            esac
+            ;;
+    esac
 }
 
 # Mounts the installed system read-only at $SRC, by its own fstab.

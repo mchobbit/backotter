@@ -671,6 +671,52 @@ mod tests {
         assert_eq!(ids, ["0x1234", "nvme0n1", "nvme0n2", "NV1", "sda", "sdb"]);
     }
 
+    /// An `NVMe` drive's namespaces share its serial, but udev 257 gives
+    /// each an `ID_SERIAL` of its own: setup records that one, and bko-holt
+    /// finds each namespace by it when the drives have changed names.
+    #[test]
+    fn namespaces_by_a_serial_of_their_own() {
+        let machine = |first: &str, second: &str| {
+            let t = Tree::new("bkob-namespaces");
+            for (i, (d, drive, ns)) in [
+                (format!("{first}n1"), "NV0", 1),
+                (format!("{first}n2"), "NV0", 2),
+                (format!("{second}n1"), "NV1", 1),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                t.disk(&d, &format!("259:{i}"), &[0u8; 4096], 512)
+                    .file(
+                        &format!("/sys/block/{d}/device/serial"),
+                        format!("{drive}\n"),
+                    )
+                    .file(
+                        &format!("/run/udev/data/b259:{i}"),
+                        format!("E:ID_SERIAL_SHORT={drive}\nE:ID_SERIAL=Disk_{drive}_{ns}\n"),
+                    );
+            }
+            let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            (t, sys)
+        };
+        let (_before, sys) = machine("nvme0", "nvme1");
+        let f = Facts {
+            disks: disks(&sys, BTreeSet::new()),
+            ..Facts::default()
+        };
+        let needed: Vec<(String, String)> = ["nvme0n1", "nvme0n2"]
+            .map(|d| (d.to_string(), "/ is on it".to_string()))
+            .into();
+        let ids: Vec<String> = survey(&f, &needed, None)
+            .iter()
+            .map(|d| record_id(d).0)
+            .collect();
+        assert_eq!(ids, ["Disk_NV0_1", "Disk_NV0_2"]);
+        let (_after, sys) = machine("nvme1", "nvme0");
+        let taken = bko_holt::report::choose_disks(&sys, &ids, &[]).map(|c| c.0);
+        assert_eq!(taken, Ok(v(&["nvme1n1", "nvme1n2"])));
+    }
+
     /// A whole disk that is a PV of volume group vg0: its label, and the
     /// group's metadata in one area at 4096.
     fn pv() -> Vec<u8> {

@@ -186,15 +186,10 @@ pub fn shown(facts: &Facts, d: &str) -> String {
 }
 
 /// The serial of disk D of FACTS that `--only-disk` can be given: the first
-/// `serial_ok`, when bko-holt's own rule finds D by it.  It refuses one
-/// that two disks here have (an `NVMe` drive's namespaces, two cheap disks).
+/// `serial_ok` that bko-holt's own rule finds D by.  It refuses one that
+/// two disks here have (two cheap disks, an `NVMe` drive's namespaces, to
+/// each of which udev 257 gives an `ID_SERIAL` of its own).
 fn own_serial(facts: &Facts, d: &str) -> Option<String> {
-    let s = facts
-        .disks
-        .get(d)?
-        .serials()
-        .into_iter()
-        .find(|s| serial_ok(s))?;
     let here: Vec<Here<'_>> = facts
         .disks
         .iter()
@@ -205,8 +200,13 @@ fn own_serial(facts: &Facts, d: &str) -> Option<String> {
         })
         .collect();
     // (The system is read only for a path, which a serial isn't.)
-    let found = resolve(&Sys::host(), "--only-disk", &s, &here);
-    (found.as_deref() == Ok(d)).then_some(s)
+    let found = |s: &str| resolve(&Sys::host(), "--only-disk", s, &here);
+    facts
+        .disks
+        .get(d)?
+        .serials()
+        .into_iter()
+        .find(|s| serial_ok(s) && found(s).as_deref() == Ok(d))
 }
 
 /// How config.json records disk D (each run's `--only-disk`): its serial;

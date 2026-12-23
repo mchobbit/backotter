@@ -282,9 +282,10 @@ class Unreadable(LibBase):
             2026-12-23T10:00:02 [WARN] - error: scan {s}/srv/big: Input/output error (os error 5)
             """), ["/srv/big\tleft out: Input/output error (os error 5)"])
 
-    def words(self, partial, left, unnamed="no"):
+    def words(self, partial, left, unnamed="no", ign=None):
         fn = function(SCRIPT.read_text(), "partial_words")
-        r = self.run_bash(fn + f"PARTIAL={partial} LEFT_OUT={left} PARTIAL_UNNAMED={unnamed}; partial_words")
+        n = "" if ign is None else f" NO_IGNORE={ign}"
+        r = self.run_bash(fn + f"PARTIAL={partial} LEFT_OUT={left}{n} PARTIAL_UNNAMED={unnamed}; partial_words")
         return r.stdout.split("REASON=")[0].strip()
 
     def test_unnamed_is_not_said_left_out(self):
@@ -319,10 +320,66 @@ class Unreadable(LibBase):
 
     def test_partial_words(self):
         self.assertEqual(self.words(2, 2), "2 path(s) couldn't be read whole, and are NOT in the backup")
+        # (Audit 2026-12-23 review: "some of", as listed: an extended attribute
+        # lost is no owner, mode or times lost.)
         self.assertEqual(self.words(1, 0), "1 path(s) couldn't be read whole: they are in the backup WITHOUT "
-                                           "their metadata (owner, mode, times, attributes)")
+                                           "some of their metadata (as listed: an extended attribute, such as an "
+                                           "SELinux label or an ACL; flags; or all of it)")
         self.assertEqual(self.words(3, 1), "3 path(s) couldn't be read whole: 1 are NOT in the backup, "
-                                           "2 are in it WITHOUT their metadata")
+                                           "2 are in it WITHOUT some of their metadata")
+        self.assertEqual(self.words(3, 1, ign=0), self.words(3, 1))
+
+    def test_partial_words_an_ignore_file_not_read_lost_nothing(self):
+        # The fork's PATH_MAX warning (ignore.rs): the folder is in the backup
+        # whole, and what its ignore file excludes is in it too.
+        self.assertEqual(self.words(1, 0, ign=1), "1 path(s) couldn't be read whole: they are folders whose ignore "
+                                                  "file couldn't be read (a path of PATH_MAX bytes or more): they are "
+                                                  "in the backup whole, and what that file excludes is too")
+        self.assertEqual(self.words(4, 1, ign=1), "4 path(s) couldn't be read whole: 1 are NOT in the backup, 2 are "
+                                                  "in it WITHOUT some of their metadata, 1 are in it whole, but their "
+                                                  "ignore file couldn't be read (what it excludes is in it too)")
+        self.assertEqual(self.words(2, 0, ign=1), "2 path(s) couldn't be read whole: 1 are in the backup WITHOUT some "
+                                                  "of their metadata, 1 are in it whole, but their ignore file couldn't "
+                                                  "be read (what it excludes is in it too)")
+        self.assertEqual(self.words(3, 1, ign=2), "3 path(s) couldn't be read whole: 1 are NOT in the backup, 2 are in "
+                                                  "it whole, but their ignore file couldn't be read (what it excludes is "
+                                                  "in it too)")
+
+    def test_the_ignore_only_rows_are_counted_apart(self):
+        # NO_IGNORE: the rows that lost only their ignore file (a row that
+        # lost metadata too counts as metadata).
+        text = SCRIPT.read_text()
+        line = re.search(r"^    NO_IGNORE=\$\(awk .*$", text, re.M).group(0)
+        f = self.t / "work" / "unreadable.txt"
+        f.parent.mkdir(exist_ok=True)
+        f.write_text("/a\tsaved without its ignore file: .ignore not read\n"
+                     "/b\tsaved without its ignore file: .ignore not read; saved without its metadata: x\n"
+                     "/c\tsaved without its metadata: y; saved without its ignore file: z\n"
+                     "/d\tleft out: e\n/e\tsaved without its ignore file: .gitignore not read\n")
+        r = self.run_bash(line.strip() + '\necho "N=$NO_IGNORE"')
+        self.assertIn("N=2\n", r.stdout, r.stderr)
+        self.assertIn('"not read whole: $PARTIAL: $LEFT_OUT left out, $((PARTIAL - LEFT_OUT - NO_IGNORE)) without some '
+                      'of their metadata, $NO_IGNORE without their ignore file (unreadable.txt)"', text)
+
+    def test_a_refused_listing_above_the_tree_isnt_counted(self):
+        # The fork leaves out of exit 3 a PermissionDenied listing the
+        # extended attributes of a directory above the tree (mapper.rs: above
+        # && xattr_list_refused), as restic does: it is no path of the backup,
+        # and partial:N doesn't count it (audit 2026-12-23 review).
+        s = self.t / "src"
+        pd = '`Os { code: 13, kind: PermissionDenied, message: "Permission denied" }`'
+        io = '`Os { code: 5, kind: Uncategorized, message: "Input/output error" }`'
+        xa = "[WARN] - ignoring error obtaining xargs: Error getting xattrs for"
+        self.assertEqual(self.listed(f"""\
+            2026-12-23T10:00:01 {xa} `"{self.t}"`: {pd}
+            2026-12-23T10:00:01 {xa} `"/"`: {pd}
+            2026-12-23T10:00:02 {xa} `"{s}"`: {pd}
+            2026-12-23T10:00:03 {xa} `"{s}/etc"`: {pd}
+            2026-12-23T10:00:04 {xa} `"{self.t}"`: {io}
+            """), [
+            "/\tsaved without its metadata: its extended attributes couldn't be listed: Permission denied",
+            "/etc\tsaved without its metadata: its extended attributes couldn't be listed: Permission denied",
+            f"{self.t}\tsaved without its metadata: its extended attributes couldn't be listed: Input/output error"])
 
     def dir_with_a_lost_file(self, listed):
         """$SRC/usr/bin holding ld.gold, ld.bfd and a subdir; a fake rustic-bko whose

@@ -528,6 +528,48 @@ echo "${{m:-$2}}"
                 out = self.refuse(["/dev/vda1 - " + pt, "/dev/vda2 ext4 x"], [self.src("/dev/vda2")])
                 self.assertIn("WENT ON", out)
 
+    def test_a_type_that_holds_no_filesystem_is_said(self):
+        out = self.refuse(["/dev/vda1 - 21686148-6449-6E6F-744E-656564454649", "/dev/vda2 ext4 x", "/dev/vda5 - 0x5"],
+                          [self.src("/dev/vda2")])
+        self.assertIn("WENT ON", out)
+        self.assertIn("/dev/vda1: no filesystem, as its type (BIOS boot, 21686148-6449-6e6f-744e-656564454649) holds "
+                      "none: nothing to back up", out)
+        self.assertIn("/dev/vda5: no filesystem, as its type (an extended partition's container, 0x5) holds none", out)
+
+    def test_refuse_nosig_alone_for_the_e6_path(self):
+        # E6 (an ESP the installed system never mounts): bko-holt source open
+        # passes over a partition with no signature in silence, so the run
+        # checks those first, while the installed system is mounted; a
+        # filesystem it doesn't mount is source open's to refuse.
+        parts = ["/dev/vda1 vfat c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "/dev/vda2 ext4 x", "/dev/vda3 - 0x83",
+                 "/dev/vda4 ext4 x"]
+        self.put("parts", *parts)
+        r = self.run_bash('INTERNAL=(vda)\nrefuse_nosig "WHY"\necho WENT ON')
+        self.assertIn("REASON=/dev/vda3 holds no filesystem", r.stdout)
+        self.assertIn("; WHY", r.stdout)
+        self.assertNotIn("WENT ON", r.stdout)
+        self.put("parts", *(parts[:2] + parts[3:]))
+        r = self.run_bash('INTERNAL=(vda)\nLEAVE_EMPTY=()\nrefuse_nosig "WHY"\necho WENT ON')
+        self.assertIn("WENT ON", r.stdout, r.stdout + r.stderr)
+        text = stacks.SCRIPT.read_text()
+        i = text.index("        if unmounted_esps; then\n")
+        e6 = text[i:text.index("            open_stacked\n", i)]
+        self.assertIn('refuse_nosig "$THIS backs up only what the installed system mounts"\n            release_src', e6)
+
+    def test_the_hint_says_where_to_type_it(self):
+        # Audit 2026-12-23 review: the console's backup (menu item 5, the boot
+        # entry's run) takes no options; --leave-empty is typed in its Shell.
+        text = stacks.SCRIPT.read_text()
+        self.assertIn('LEAVE_EMPTY_HINT="if it holds nothing to keep (never formatted, a leftover), this backs up the '
+                      'rest when typed in the stick\'s Shell (menu item 1), and a restore makes the partition again '
+                      'with nothing in it: bko-stick-backup --leave-empty"', text)
+        console = (stacks.BIN.parent.parent / "lib" / "backotter" / "console").read_text()
+        self.assertIn('echo "  1) Shell"', console)
+        self.assertIn("1) bash --login ;;", console)
+        # Tagged left-empty:NAME, the kernel's name, beside excluded: and degraded:.
+        self.assertIn('for p in ${LEFT_EMPTY[@]+"${LEFT_EMPTY[@]}"}; do\n    opts+=(--tag "left-empty:${p#/dev/}")\n'
+                      '    SNAPOPTS+=(--tag "left-empty:${p#/dev/}")\ndone\n', text)
+
     def test_the_user_may_leave_one_empty(self):
         parts = ["/dev/vda2 ext4 x", "/dev/vda3 - 0x83", "/dev/vda4 - 0x83"]
         hint = 'LEAVE_EMPTY_HINT="if so, --leave-empty:"\n'
@@ -542,6 +584,34 @@ echo "${{m:-$2}}"
         out = self.refuse(["/dev/vda2 ext4 x", "/dev/vda3 ext4 x"], [self.src("/dev/vda2")],
                           more="LEAVE_EMPTY=(/dev/vda3)\n")
         self.assertIn("REASON=/dev/vda3 (ext4) isn't mounted by the installed system", out)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class LastLine(stacks.LibBase):
+    """The PASS line names what wasn't backed up: a folder excluded and a
+    partition left empty, both when both (audit 2026-12-23 review)."""
+
+    def last(self, excl, empty):
+        text = stacks.SCRIPT.read_text()
+        i = text.index("        PASS)\n            if [[ ${#EXCL[@]} -gt 0 && ${#LEFT_EMPTY[@]} -gt 0 ]]; then")
+        block = text[text.index("            if", i):text.index("            [[ $POWEROFF == yes ]]", i)]
+        fns = stacks.function(text, "excl_text")
+        exe(self.t / "bin" / "lsblk", '#!/bin/bash\necho 4294967296\n')
+        r = self.run_bash(fns + f"EXCL=({excl}) LEFT_EMPTY=({empty})\n{block}")
+        return r.stdout.split("REASON=")[0].strip()
+
+    def test_both(self):
+        out = self.last("/home", "/dev/vda3")
+        self.assertIn("Done, but /home", out)
+        self.assertIn("NOT backed up (back it up separately), and /dev/vda3 (4.0 GiB) was NOT backed up "
+                      "(--leave-empty: a restore makes it again with nothing restored in it).", out)
+
+    def test_each_alone(self):
+        self.assertIn("NOT backed up.  Back it up separately.", self.last("/home", ""))
+        self.assertNotIn("vda3", self.last("/home", ""))
+        self.assertEqual(self.last("", "/dev/vda3 /dev/vda4"), "Done, but /dev/vda3 (4.0 GiB) and /dev/vda4 (4.0 GiB) were "
+                         "NOT backed up (--leave-empty): a restore makes it again with nothing restored in it.")
+        self.assertEqual(self.last("", ""), "Done: the backup is checked.  You can shut down and remove the stick.")
 
 
 @unittest.skipUnless(BASH, "needs bash")

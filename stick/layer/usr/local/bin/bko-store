@@ -357,11 +357,13 @@ def backup_name(s):
 
 
 # The tags that say what a snapshot left out (backups.txt's last column):
-# a folder's contents (excluded:PATH), N paths not read whole (partial:N,
-# bko-stick-backup's unreadable files), an array or pool backed up with a
-# member missing (degraded:NAME).  A "checked" backup with partial: or
-# degraded: is checked, not whole.
-LEFT_OUT = ("excluded:", "partial:", "degraded:")
+# a folder's contents (excluded:PATH), a partition left empty by choice
+# (left-empty:NAME, bko-stick-backup --leave-empty), N paths not read whole
+# (partial:N, bko-stick-backup's unreadable files), an array or pool backed
+# up with a member missing (degraded:NAME).  A "checked" backup with
+# partial: or degraded: is checked, not whole; one with excluded: or
+# left-empty: is whole but for what was left out on purpose.
+LEFT_OUT = ("excluded:", "left-empty:", "partial:", "degraded:")
 NOT_WHOLE = ("partial:", "degraded:")
 
 
@@ -369,7 +371,8 @@ def backups_txt(snaps_path, out, hostname=None):
     lines = ["# BackOtter: this computer's backups, oldest first.  \"checked\": its",
              "# read-back check passed.  The repository wins where this file differs.",
              "# partial:N: N paths couldn't be read whole; degraded:NAME: the array or",
-             "# pool NAME was backed up with a member missing.",
+             "# pool NAME was backed up with a member missing; left-empty:NAME: the",
+             "# partition NAME was left empty (a restore makes it again, empty).",
              "# name  check  computer  snapshot  [what it left out]"]
     for s in snapshots(snaps_path):
         host = hostname or s.get("hostname") or "-"

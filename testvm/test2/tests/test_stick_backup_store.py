@@ -293,6 +293,18 @@ class Snapshots(Base):
                                 "bko2612071000  checked  thinkpad  " + sid(3)[:8]])
         self.assertIn("# partial:N: N paths couldn't be read whole", text)
 
+    def test_backups_txt_says_a_partition_left_empty(self):
+        # bko-stick-backup --leave-empty's left-empty:NAME (audit 2026-12-23
+        # review): said as excluded: is, and no less checked.
+        p = self.snaps(snap(1, "2026-12-05T10:00:00Z", ["left-empty:sda3", "excluded:/srv"]))
+        out = self.t / "backups.txt"
+        self.cli("backups-txt", p, out, "--hostname", "thinkpad")
+        text = out.read_text()
+        rows = [l for l in text.splitlines() if not l.startswith("#")]
+        self.assertEqual(rows, ["bko2612051000  checked  thinkpad  " + sid(1)[:8] + "  left-empty:sda3  excluded:/srv"])
+        self.assertIn("left-empty:NAME: the\n# partition NAME was left empty (a restore makes it again, empty).", text)
+        self.assertNotIn("left-empty:", store.NOT_WHOLE)
+
     def test_q46_tags_every_snapshot_newer_than_the_checked_one(self):
         p = self.snaps(snap(1, "2026-12-01T00:00:00Z"), snap(2, "2026-12-02T00:00:00Z"),
                        snap(3, "2026-12-03T00:00:00Z"), snap(4, "2026-12-04T00:00:00Z", ["bko-unchecked"]))
@@ -420,6 +432,14 @@ class Store(Base):
                          "only the whole one is plainly checked")
         self.assertEqual((i["checked_partial"], i["newest_checked_partial"]), (2, "2026-12-07T10:00:00Z"))
         self.assertEqual(i["newest"], "2026-12-08T10:00:00Z")
+
+    def test_a_backup_that_left_a_partition_empty_is_checked(self):
+        self.make_store(self.t)
+        m = self.t / "backotter" / "machines" / UUID
+        p = self.snaps(snap(1, "2026-12-05T10:00:00Z", ["left-empty:nvme0n1p5"]), name="p.json")
+        self.cli("backups-txt", p, m / "backups.txt", "--hostname", "lovelace")
+        i = json.loads(self.cli("machine-info", m).stdout)
+        self.assertEqual((i["backups"], i["checked"], i["checked_partial"]), (1, 1, 0))
 
     def test_an_old_folder_says_what_bko_rescue_reads_it_by(self):
         # backup-store.md's open question 2: bko-rescue reads the old

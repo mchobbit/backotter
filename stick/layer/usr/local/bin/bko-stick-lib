@@ -913,34 +913,68 @@ empty_text() {
 # stale once restored), MBR's PReP boot and extended containers.
 NO_FS_TYPES=" 21686148-6449-6e6f-744e-656564454649 9e1a2d38-c612-4316-aa26-8b49521e5a8b e3c9e316-0b5c-4db8-817d-f92df00215ae d3bfe2de-3daf-11df-ba40-e3a556d89593 0x41 0x5 0x05 0xf 0x0f 0x85 "
 
+# no_fs_words PARTTYPE: what a type of NO_FS_TYPES is, in words.
+no_fs_words() {
+    case $1 in
+        21686148-6449-6e6f-744e-656564454649) echo "BIOS boot" ;;
+        9e1a2d38-c612-4316-aa26-8b49521e5a8b | 0x41) echo "PReP boot" ;;
+        e3c9e316-0b5c-4db8-817d-f92df00215ae) echo "Microsoft reserved" ;;
+        d3bfe2de-3daf-11df-ba40-e3a556d89593) echo "Intel Rapid Start" ;;
+        *) echo "an extended partition's container" ;;
+    esac
+}
+
+# nosig_part P WHY: P, a partition of the internal disks with no filesystem
+# signature (a volume not opened, raw data, never formatted), stops the run,
+# since it wouldn't be in the backup, but for those of NO_FS_TYPES,
+# random-key ones (random_key_dev) and those the user leaves empty
+# (LEAVE_EMPTY, then in LEFT_EMPTY), each said in the log.  WHY ends the
+# message; LEAVE_EMPTY_HINT, when the caller sets it, says how to leave one
+# empty.
+nosig_part() {
+    local p=$1 pt
+    pt=$(lsblk -dno PARTTYPE "$p" 2>/dev/null | tr 'A-F' 'a-f')
+    if [[ -n $pt && $NO_FS_TYPES == *" $pt "* ]]; then
+        say "$p: no filesystem, as its type ($(no_fs_words "$pt"), $pt) holds none: nothing to back up"
+        return 0
+    fi
+    if random_key_dev "$p"; then
+        say "$p: a random key's ($RANDOM_KEY_WHY): nothing to back up"
+        return 0
+    fi
+    if leave_empty_dev "$p"; then
+        say "$p: NOT BACKED UP, as asked (--leave-empty): a restore makes the partition again with nothing restored in it"
+        LEFT_EMPTY+=("$p")
+        return 0
+    fi
+    die "$p holds no filesystem $THIS can see (a volume not opened, as plain dm-crypt or VeraCrypt; raw data; or never formatted), so it wouldn't be backed up; $2${LEAVE_EMPTY_HINT:+; $LEAVE_EMPTY_HINT $p}"
+}
+
+# refuse_nosig WHY: nosig_part for each partition of the internal disks with
+# no filesystem signature: refuse_unmounted's check alone, for the plain
+# partitions whose unmounted ESP bko-holt source open mounts (E6), which
+# passes over such a partition in silence.
+refuse_nosig() {
+    local d p fs
+    for d in "${INTERNAL[@]}"; do
+        while read -r p fs; do
+            [[ -n $fs ]] || nosig_part "$p" "$1"
+        done < <(parts_of "$d")
+    done
+}
+
 # refuse_unmounted WHY: stops at a filesystem on the internal disks that the
 # installed system (the tree at $SRC) doesn't mount, a mount of it elsewhere
-# included, and at a partition with no filesystem signature (a volume not
-# opened, raw data, never formatted) but those of NO_FS_TYPES, random-key
-# ones (random_key_dev) and those the user leaves empty (LEAVE_EMPTY, then in
-# LEFT_EMPTY): it wouldn't be in the backup.  WHY ends the message;
-# LEAVE_EMPTY_HINT, when the caller sets it, says how to leave one empty.
+# included, and at a partition with no filesystem signature (nosig_part): it
+# wouldn't be in the backup.  WHY ends the message.
 refuse_unmounted() {
-    local d p fs pt at devs
+    local d p fs at devs
     devs=$(src_devs)
     for d in "${INTERNAL[@]}"; do
         while read -r p fs; do
             case $fs in
                 swap) continue ;;
-                "")
-                    pt=$(lsblk -dno PARTTYPE "$p" 2>/dev/null | tr 'A-F' 'a-f')
-                    [[ -z $pt || $NO_FS_TYPES != *" $pt "* ]] || continue
-                    if random_key_dev "$p"; then
-                        say "$p: a random key's ($RANDOM_KEY_WHY): nothing to back up"
-                        continue
-                    fi
-                    if leave_empty_dev "$p"; then
-                        say "$p: NOT BACKED UP, as asked (--leave-empty): a restore makes the partition again with nothing restored in it"
-                        LEFT_EMPTY+=("$p")
-                        continue
-                    fi
-                    die "$p holds no filesystem $THIS can see (a volume not opened, as plain dm-crypt or VeraCrypt; raw data; or never formatted), so it wouldn't be backed up; $1${LEAVE_EMPTY_HINT:+; $LEAVE_EMPTY_HINT $p}"
-                    ;;
+                "") nosig_part "$p" "$1"; continue ;;
             esac
             ! grep -qxF -- "$(dev_path "$p")" <<<"$devs" || continue
             at=$(findmnt -rn -o TARGET -S "$p" 2>/dev/null | head -n 1)

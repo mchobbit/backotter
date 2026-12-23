@@ -29,6 +29,11 @@ STATUSES = ("due", "current", "canary-verified", "awaiting-canaries", "soft-stal
             "class-pending", "to-class", "not-runnable")
 DECISIVE_KINDS = ("run", "carried", "class")
 DECISIVE_VERDICTS = ("PASS", "FAIL", "FLAKY-FAIL")
+# failed_since: the families whose own FAIL stands at any key until an own PASS, the rules of rows
+# no plan asked for (rows_holt.py, rows_stic.py), and SticTest2's and HoltTest2's known flakes
+OWN_FAILS = ("stic", "holt")
+BY_HAND = ("test1", "unplanned")
+FLAKES = "testvm/test2/stic/flakes.json"
 WATCH_ROOTS = ("testvm", "stick", "holt")
 RAM_SIZE = "testvm/holttest1d/ram-size.sh"
 # ram-size.sh's GUEST[+VARIANT] (a name it refuses would fail the whole call)
@@ -1581,6 +1586,9 @@ class Planner:
         ks = set(pc.keys.values())
         at_k = [r for r in v.rows if r.get("key") in ks and r.get("kind") in DECISIVE_KINDS
                 and r.get("verdict") in DECISIVE_VERDICTS]
+        later = self.failed_since(v)
+        if later is not None and v.family in OWN_FAILS and not any(r.get("kind") == "run" for r in at_k):
+            at_k = []               # (a class or carried PASS at this key answers no FAIL of the cell's own)
         if at_k:
             top = at_k[0]
             failing = []
@@ -1616,16 +1624,12 @@ class Planner:
                 top = self.class_pass(v) or top
             self.at_pass(v, top)
             return
-        # R4 at the last PASS's own key too: a FAIL after it there isn't hidden by a change since
-        if v.P is not None:
-            later = [r for r in v.rows if r.get("key") == v.P.get("key") and r.get("kind") in DECISIVE_KINDS
-                     and r.get("verdict") in ("FAIL", "FLAKY-FAIL") and (row_t(r), r.get("id", "")) >
-                     (row_t(v.P), v.P.get("id", ""))]
-            if later:
-                pc.status, pc.rule = "due", "failed"
-                pc.reasons.append(f"{later[0].get('verdict')} after its last PASS at that key: {later[0].get('id')}; "
-                                  "inputs changed since")
-                return
+        if later is not None:
+            pc.status, pc.rule = "due", "failed"
+            pc.reasons.append(f"{later.get('verdict')} after its last PASS"
+                              f"{' at that key' if later.get('key') == v.P.get('key') else ', at another key'}: "
+                              f"{later.get('id')}; inputs changed since")
+            return
         if v.P is None:
             pc.status = "due"
             pc.rule = {"holt": "img:panel" if v.variant == "img" else "holt:new", "img": "img:new"}.get(v.family, "new")
@@ -1643,6 +1647,35 @@ class Planner:
         v.P = self.class_base(v)
         pc.last_pass = {"id": v.P.get("id"), "t": v.P.get("t"), "key": v.P.get("key"), "host": v.P.get("host")}
         self.changed(v)
+
+    def failed_since(self, v):
+        """R4 past today's keys: V's newest FAIL or FLAKY-FAIL that a change since doesn't answer,
+        or None.  For every family one after the last PASS, at that PASS's own key.  For a SticTest
+        or HoltTest guest at any key: a committed one with no PASS of the cell's own run after it (a
+        class or carried PASS says nothing about what failed here), but for a FAIL that only waits to
+        be classed, a known flake, and a run by hand (HoltTest1, SticTest1), which may have had any
+        settings: those count at their own key alone."""
+        if v.P is None:
+            return None
+        t = lambda r: (row_t(r), r.get("id", ""))  # noqa: E731
+        own = next((r for r in v.rows if r.get("kind") == "run" and pass_like(r)), None)
+        for r in v.rows:
+            if r.get("kind") not in DECISIVE_KINDS or r.get("verdict") not in ("FAIL", "FLAKY-FAIL"):
+                continue
+            if r.get("key") == v.P.get("key") and t(r) > t(v.P):
+                return r
+            if v.family in OWN_FAILS and r.get("kind") == "run" and self.valid(r)[1] \
+                    and (own is None or t(r) > t(own)) and r.get("rule") not in BY_HAND \
+                    and not (r.get("extra") or {}).get("to_class_only") and not self.known_flake(v, r):
+                return r
+        return None
+
+    def known_flake(self, v, r):
+        """Whether R's FAILs are a known flake: marked so (SticTest2), or by the flakes file as it is now."""
+        from . import run as runmod
+        flakes = self.ctx.specs.json(FLAKES)[0]
+        return bool((r.get("extra") or {}).get("flake") or runmod.match_flake(
+            v.name, "\n".join(r.get("fails") or []), flakes if isinstance(flakes, list) else []))
 
     def panel_owed(self, v, at_k, ks):
         """img:P whose newest decisive row at its key leaves the panel owed, failed, or blocked

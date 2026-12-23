@@ -177,6 +177,13 @@ For each cell, in order (`t2lib/plan.py`):
    `canary:plumbing`; the others wait, `awaiting-canaries`, until every runnable
    canary passed with it, `canary-verified`), or the host versions changed (a canary
    is due, `canary:host`; the others are soft-stale).  Else it is current.
+   A FAIL or FLAKY-FAIL at another key since its last PASS makes a stic or holt guest run itself
+   too (`failed`), whatever changed since, until a run of its own passes: no class or carried
+   PASS answers it, at today's key either.  (Its own PASS at today's key does: the change that
+   failed is gone again.)  Left out are a failure that isn't valid and committed, one that waits
+   to be classed (`to-class`), a known flake (`stic/flakes.json`) and a HoltTest1 or SticTest1
+   run by hand (`Planner.failed_since`, since 2026-12-23).  The other families look only at
+   today's keys and the last PASS's.
 3. No PASS ever: due (`new`, `holt:new` with every variant of a new guest; a PASS
    at its key from an uncommitted copy shows as `pass-uncommitted`).
 4. Changed since its last PASS: its family's rule selects it (below), or a

@@ -757,7 +757,8 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
    recognised on them, partitions of an md array, closed GELI containers,
    dm-verity hash trees and pools that aren't imported, and before it saw
    that only some disks of a file system are recorded, or file systems on
-   ZFS volumes and a bcachefs on several disks.  An update stops no backup
+   ZFS volumes and a bcachefs on several disks, or read an fstab that isn't
+   UTF-8 (QA 42).  An update stops no backup
    that worked: its runs go on without such a one and name it, with what to
    do ("run `bko-backup setup` again"), in the result (`said`, and
    `setup_again` by itself), in `status` and to the hooks

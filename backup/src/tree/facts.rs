@@ -239,6 +239,12 @@ pub fn fstab(p: &Path) -> Result<Vec<bko_holt::mounts::FstabEntry>, String> {
     }
 }
 
+/// Whether fstab P isn't UTF-8: a bko-backup from before `Config::asked_all`
+/// took such a one for empty.
+fn unread(p: &Path) -> bool {
+    std::fs::read_to_string(p).is_err_and(|e| e.kind() == std::io::ErrorKind::InvalidData)
+}
+
 /// `zpool list -H -o name,guid`'s GUIDs by pool.
 pub fn parse_guids(out: &str) -> BTreeMap<String, String> {
     out.lines()
@@ -257,9 +263,11 @@ pub fn gather() -> Result<Facts, String> {
     let info = crate::ns::read_lossy("/proc/thread-self/mountinfo")
         .map_err(|e| format!("/proc/thread-self/mountinfo: {e}"))?;
     let mounts = bko_holt::mounts::parse_mountinfo(&info);
+    let table = Path::new("/etc/fstab");
     let mut f = Facts {
         mounts,
-        fstab: fstab(Path::new("/etc/fstab"))?,
+        fstab: fstab(table)?,
+        fstab_unread: unread(table),
         ..Facts::default()
     };
     for (tag, dir) in BY {
@@ -421,7 +429,9 @@ mod tests {
     fn fstabs() {
         let t = bko_holt::testutil::TempDir::new("bkob-fstab");
         let p = t.path().join("fstab");
-        assert!(fstab(&p).unwrap().is_empty());
+        assert!(fstab(&p).unwrap().is_empty() && !unread(&p));
+        std::fs::write(&p, "# Datenträger\nUUID=a /data ext4 defaults 0 2\n").unwrap();
+        assert!(!unread(&p));
         // A comment and a mount point in Latin-1.
         std::fs::write(
             &p,
@@ -430,6 +440,7 @@ mod tests {
         .unwrap();
         let files: Vec<String> = fstab(&p).unwrap().into_iter().map(|e| e.file).collect();
         assert_eq!(files, ["/data", "/mnt/caf\u{fffd}"]);
+        assert!(unread(&p));
         // There, and not to be read.
         let e = fstab(t.path()).unwrap_err();
         assert!(e.starts_with(&t.path().display().to_string()), "{e}");

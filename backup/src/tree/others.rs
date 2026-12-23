@@ -55,6 +55,8 @@ pub struct Facts {
     /// The mount table (the tool's own namespace).
     pub mounts: Vec<Mount>,
     pub fstab: Vec<FstabEntry>,
+    /// It isn't UTF-8 (`refused_before`).
+    pub fstab_unread: bool,
     /// A mount's source, an fstab spec, or a `MAJ:MIN`, to the kernel name
     /// of its block device.
     pub resolve: BTreeMap<String, String>,
@@ -342,13 +344,17 @@ pub fn check_run(
 /// Whether a bko-backup from before `Config::asked_all` refused a run on
 /// this machine.  It took a mount or an fstab line for the one device it
 /// names (a bcachefs's mount that names several for none), knew no disk
-/// under a ZFS volume, and passed over what has a recorded disk.
+/// under a ZFS volume, passed over what has a recorded disk, and took an
+/// fstab that isn't UTF-8 for empty.
 fn refused_before(recorded: &BTreeSet<String>, setup: &Setup<'_>, facts: &Facts) -> bool {
     let mut f = facts.clone();
     f.members.clear();
     f.resolve.retain(|source, _| !source.contains(":/dev/"));
     for d in facts.volume_pools.keys() {
         f.disks_of.remove(d);
+    }
+    if f.fstab_unread {
+        f.fstab.clear();
     }
     // It listed the pools only for a mounted one.
     if !f.mounts.iter().any(|m| m.fstype == "zfs") {
@@ -695,6 +701,30 @@ mod tests {
         let (_, refused, again) = check_run(&recorded, &before, &f);
         assert_eq!((refused.len(), again.len()), (4, 0), "{refused:#?}");
         assert!(refused[2].starts_with("/srv (xfs /dev/vdb2) is on vdb"));
+    }
+
+    /// QA 10+42: an earlier bko-backup took an fstab that isn't UTF-8 for
+    /// empty: a USB disk that it mounts without `nofail` was removable then,
+    /// and a line for a disk that nothing mounted was none.
+    #[test]
+    fn an_fstab_an_earlier_setup_did_not_read() {
+        let recorded: BTreeSet<String> = ["vda".to_string()].into();
+        let t = crate::config::tests::minimal();
+        let before = Config::parse(&t).unwrap();
+        let mut f = facts();
+        f.mounts = vec![mount("/usb", "ext4", "/dev/sdd1", "8:49")];
+        f.fstab = vec![
+            fstab("UUID=u-sdd1", "/usb", "ext4", "defaults"),
+            fstab("UUID=u-vdb2", "/data", "ext4", "defaults"),
+        ];
+        let (_, all, none) = check_run(&recorded, &before, &f);
+        assert_eq!((all.len(), none.len()), (2, 0), "{all:#?}");
+        f.fstab_unread = true;
+        let (_, refused, again) = check_run(&recorded, &before, &f);
+        assert_eq!((refused, again), (vec![], all.clone()));
+        let t = t.replace(r#""disks""#, r#""asked_all": true, "disks""#);
+        let (_, refused, _) = check_run(&recorded, &Config::parse(&t).unwrap(), &f);
+        assert_eq!(refused, all);
     }
 
     /// QA 8, 43: a file system on two devices goes on only where an earlier

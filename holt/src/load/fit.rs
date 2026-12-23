@@ -2231,6 +2231,25 @@ impl One<'_> {
             .unwrap_or(1)
     }
 
+    /// Whether the format stage gives mkfs.xfs a log device of its own for
+    /// the XFS on this content (`-l logdev=`): its log is external, and
+    /// `storage.xfs_external_logs` names the device holding it.  Else
+    /// mkfs.xfs makes the log in the data device, in group agcount/2.
+    fn xfs_log_device(&self, c: &Value) -> bool {
+        if c.get("log_internal").and_then(Value::as_bool) != Some(false) {
+            return false;
+        }
+        let uuid = s(c, "uuid").unwrap_or_default();
+        self.v
+            .at(&["storage", "xfs_external_logs"])
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .find(|l| s(l, "filesystem_uuid").as_deref() == Some(uuid.as_str()))
+            .and_then(|l| s(l, "log_device"))
+            .is_some()
+    }
+
     /// A filesystem resized with the device under it: the source's own slack
     /// is kept, and one that filled its device fills it again.
     fn resize_fs(
@@ -2358,6 +2377,11 @@ impl One<'_> {
                     let source_groups = u(c, "ag_count")
                         .or_else(|| u(c, "blocks").map(|b| b.div_ceil(ag)))
                         .unwrap_or(0);
+                    // The log is in the data device unless mkfs.xfs is given
+                    // one of its own.
+                    let log_in_data = !self.xfs_log_device(c);
+                    let su = u(c, "stripe_unit").filter(|&s| s > 0).unwrap_or(1);
+                    let min = (XFS_AG_MIN_BYTES / bs).max(1);
                     let mut ag = ag;
                     if (blocks > ag && rem != 0 && rem < least)
                         || (blocks == ag && source_groups > 1)
@@ -2366,15 +2390,14 @@ impl One<'_> {
                         // size one group exactly).  Where fstests'
                         // variables don't apply, the whole size is kept as
                         // two groups of about half each (a whole number of
-                        // stripe units), the last still holding the log;
-                        // where they do, the one group is made as before.
+                        // stripe units), the last still holding the log
+                        // where it is in the data device; where they do,
+                        // the one group is made as before.
                         let env = env(blocks - rem);
-                        let su = u(c, "stripe_unit").filter(|&s| s > 0).unwrap_or(1);
                         let half = blocks.div_ceil(2).div_ceil(su) * su;
-                        let min = (XFS_AG_MIN_BYTES / bs).max(1);
                         // The last of two groups holds the log (group
-                        // agcount/2).
-                        let last = min + u(c, "log_blocks").unwrap_or(0);
+                        // agcount/2) where it is in the data device.
+                        let last = min + u(c, "log_blocks").filter(|_| log_in_data).unwrap_or(0);
                         if blocks - rem == ag
                             && !env
                             && half >= min
@@ -2394,18 +2417,29 @@ impl One<'_> {
                         }
                     }
                     // Still one group where the source had more (two halves
-                    // can't hold the log), and fstests' variables don't
-                    // apply: mkfs.xfs would refuse it at commit, after the
-                    // partition stage, so the plan does.
+                    // can't hold the log, or, with the log on a device of
+                    // its own, can't be made in whole stripe units), and
+                    // fstests' variables don't apply: mkfs.xfs would refuse
+                    // it at commit, after the partition stage, so the plan
+                    // does.
                     if blocks.div_ceil(ag) == 1 && source_groups > 1 && !env(blocks) {
                         let log = bytes("log_blocks")
-                            .filter(|_| internal)
+                            .filter(|_| log_in_data)
                             .map(|l| format!(" with an internal log of {}", human(l)))
                             .unwrap_or_default();
+                        let halves = if log_in_data {
+                            "as two groups the last couldn't hold the log".to_string()
+                        } else {
+                            format!(
+                                "as two groups in whole stripe units of {} the last would be under {}",
+                                human(su * bs),
+                                human(min * bs)
+                            )
+                        };
                         return Err(why(
                             "xfs_ag",
                             format!(
-                                "--fit-largest: the XFS on {dev} would be one allocation group of {}{log}, which mkfs.xfs refuses (\"at least 2 superblocks\"), and as two groups the last couldn't hold the log",
+                                "--fit-largest: the XFS on {dev} would be one allocation group of {}{log}, which mkfs.xfs refuses (\"at least 2 superblocks\"), and {halves}",
                                 human(blocks * bs)
                             ),
                         ));
@@ -5211,6 +5245,92 @@ mod tests {
         // Control: a 10 MiB log is fstests' case, made as one group.
         let (out, _) = fitted(&src(2560), (total - (root - 2 * G)) * 512, 90);
         assert_eq!((c(&out, "ag_blocks"), c(&out, "ag_count")), (ag, 1));
+    }
+
+    /// The same XFS with its 1.5 GiB log on a device of its own (the dump's
+    /// log external, on the device its `xfs_external_logs` names, which
+    /// mkfs.xfs is given as -l logdev=): no group holds the log, so the
+    /// halves of one group need hold none, and it is two halves, not
+    /// refused ("the last couldn't hold the log" was false there): fitted
+    /// to exactly one of its groups, or to one and 100 MiB.  A stripe unit
+    /// that leaves no two groups is refused, saying so.  One whose log
+    /// device the dump doesn't name gets an internal log from mkfs.xfs, so
+    /// it is refused as the internal one is.
+    #[test]
+    fn a_one_group_xfs_with_its_log_on_its_own_device_is_two_halves() {
+        let ag = 2 * GIB / 4096;
+        let root = 8 * G;
+        let total = 2048 + root + 34;
+        let src = |log_device: &str, su: u64| {
+            let mut v = D::gpt(total)
+                .part(
+                    1,
+                    2048,
+                    root,
+                    &xfs(4 * ag, ag).replace(
+                        r#""log_blocks": 2560"#,
+                        &format!(
+                            r#""log_blocks": {}, "log_internal": false, "stripe_unit": {su}, "stripe_width": {su}"#,
+                            1536 * MIB / 4096
+                        ),
+                    ),
+                    "",
+                )
+                .mount("vda1", 8 * GIB, 64 * MIB)
+                .build();
+            let logs = format!(
+                r#"[{{"filesystem_uuid": "0b0e2c6e-1111-4222-8333-444455557777", "filesystem_device": "vda1", "log_device": {log_device}, "logdev_option": null}}]"#
+            );
+            let s = v.at_mut(&["storage"]).unwrap();
+            s.put("xfs_external_logs", crate::json::parse(&logs).unwrap());
+            v
+        };
+        let c = |out: &Value, k: &str| {
+            at(
+                out,
+                &["storage", "disks", "0", "partitions", "0", "content", k],
+            )
+        };
+        // Exactly one group: two of 1 GiB, which mkfs.xfs makes with its
+        // log on vdb1.
+        let (out, f) = fitted(&src(r#""vdb1""#, 0), (total - (root - 2 * G)) * 512, 90);
+        assert_eq!(
+            (c(&out, "blocks"), c(&out, "ag_blocks"), c(&out, "ag_count")),
+            (ag, ag / 2, 2)
+        );
+        let notes = &f.disks[0].notes;
+        let made = |n: &String| n.contains("allocation groups are made");
+        assert!(notes.iter().any(made), "{notes:?}");
+        let content = out.at(&["storage", "disks", "0", "partitions", "0", "content"]);
+        let cmd = crate::load::commands::mkfs_xfs("/dev/sdb1", content.unwrap(), Some("/dev/sdc1"));
+        let cmd = cmd.join(" ");
+        assert!(
+            cmd.starts_with("mkfs.xfs ")
+                && cmd.contains(&format!("-d size={},agsize={}", 2 * GIB, GIB))
+                && cmd.contains("logdev=/dev/sdc1"),
+            "{cmd}"
+        );
+        // One group and 100 MiB: two of about half.
+        let more = (total - (root - 2 * G - 100 * M)) * 512;
+        let (out, _) = fitted(&src(r#""vdb1""#, 0), more, 90);
+        let blocks = c(&out, "blocks");
+        assert_eq!(blocks, ag + 100 * MIB / 4096);
+        assert_eq!(
+            (c(&out, "ag_blocks"), c(&out, "ag_count")),
+            (blocks.div_ceil(2), 2)
+        );
+        // A stripe unit of 2 GiB: no two groups, refused for that.
+        let r = refused(&src(r#""vdb1""#, ag), (total - (root - 2 * G)) * 512, 90);
+        assert!(
+            r.is("xfs_ag").contains("would be one allocation group of 2 GiB, which mkfs.xfs refuses (\"at least 2 superblocks\"), and as two groups in whole stripe units of 2 GiB the last would be under 16 MiB"),
+        );
+        // No log device in the dump: mkfs.xfs makes an internal log of 1.5
+        // GiB, which no half holds.
+        let r = refused(&src("null", 0), (total - (root - 2 * G)) * 512, 90);
+        assert!(
+            r.is("xfs_ag")
+                .contains("would be one allocation group of 2 GiB with an internal log of 1.5 GiB, which mkfs.xfs refuses (\"at least 2 superblocks\"), and as two groups the last couldn't hold the log"),
+        );
     }
 
     #[test]

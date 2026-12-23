@@ -356,15 +356,26 @@ def backup_name(s):
     return "bko" + time.strftime("%y%m%d%H%M", time.gmtime(t)) if t is not None else "bko-unknown"
 
 
+# The tags that say what a snapshot left out (backups.txt's last column):
+# a folder's contents (excluded:PATH), N paths not read whole (partial:N,
+# bko-stick-backup's unreadable files), an array or pool backed up with a
+# member missing (degraded:NAME).  A "checked" backup with partial: or
+# degraded: is checked, not whole.
+LEFT_OUT = ("excluded:", "partial:", "degraded:")
+NOT_WHOLE = ("partial:", "degraded:")
+
+
 def backups_txt(snaps_path, out, hostname=None):
     lines = ["# BackOtter: this computer's backups, oldest first.  \"checked\": its",
              "# read-back check passed.  The repository wins where this file differs.",
+             "# partial:N: N paths couldn't be read whole; degraded:NAME: the array or",
+             "# pool NAME was backed up with a member missing.",
              "# name  check  computer  snapshot  [what it left out]"]
     for s in snapshots(snaps_path):
         host = hostname or s.get("hostname") or "-"
         row = [backup_name(s), "unchecked" if unchecked(s) else "checked",
                re.sub(r"\s+", "_", host), s["id"][:8]]
-        row += [t for t in tags(s) if t.startswith("excluded:")]
+        row += [t for t in tags(s) if t.startswith(LEFT_OUT)]
         lines.append("  ".join(row))
     write_atomic(out, "\n".join(lines) + "\n")
 
@@ -525,11 +536,15 @@ def clean(s, n=80):
 def machine_info(d, layout="store"):
     """What a machine folder says before any password: its README.txt's
     "Machine:" line, and backups.txt's lines (the old layout has none: its
-    snapshot files are counted)."""
+    snapshot files are counted).  "checked" and "newest_checked" count only
+    the checked backups that are whole; a checked one tagged partial: or
+    degraded: is counted in "checked_partial" (its newest in
+    "newest_checked_partial") instead, never as plainly checked."""
     mid = os.path.basename(d.rstrip("/"))
     info = {"id": mid, "layout": layout, "repo": os.path.join(d, "repo"),
             "hostname": None, "os": None, "finished": False,
-            "backups": None, "checked": None, "newest": None, "newest_checked": None}
+            "backups": None, "checked": None, "newest": None, "newest_checked": None,
+            "checked_partial": None, "newest_checked_partial": None}
     readme = read_text(os.path.join(d, "README.txt"))
     if readme is not None:
         info["finished"] = True
@@ -544,15 +559,21 @@ def machine_info(d, layout="store"):
             rows = [l.split() for l in txt.splitlines() if l.strip() and not l.startswith("#")]
             rows = [r for r in rows if len(r) >= 4 and re.match(r"^bko\d{10}$", r[0])]
             info["backups"] = len(rows)
-            info["checked"] = sum(1 for r in rows if r[1] == "checked")
+
+            def whole(r):
+                return not any(c.startswith(NOT_WHOLE) for c in r[4:])
+            ok = [r for r in rows if r[1] == "checked" and whole(r)]
+            part = [r for r in rows if r[1] == "checked" and not whole(r)]
+            info["checked"] = len(ok)
+            info["checked_partial"] = len(part)
 
             def when(r):
                 t = time.strptime(r[0][3:], "%y%m%d%H%M")
                 return iso(calendar.timegm(t))
             if rows:
                 info["newest"] = when(rows[-1])
-                ok = [r for r in rows if r[1] == "checked"]
                 info["newest_checked"] = when(ok[-1]) if ok else None
+                info["newest_checked_partial"] = when(part[-1]) if part else None
             if not info["hostname"] and rows and rows[-1][2] != "-":
                 info["hostname"] = clean(rows[-1][2], 64)
     else:

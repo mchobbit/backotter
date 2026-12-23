@@ -694,7 +694,8 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
    that worked: its runs go on without such a one and name it, with what to
    do ("run `bko-backup setup` again"), in the result (`said`, and
    `setup_again` by itself), in `status` and to the hooks
-   (`BKO_BACKUP_SETUP_AGAIN`).
+   (`BKO_BACKUP_SETUP_AGAIN`).  A run that was refused then is refused
+   still, and names all of it.
    Said in every result, and in setup, but refusing no run, as the files
    are worth saving all the same: the dump's `warnings`, and what load
    would refuse in the layout (above; setup stops on it), as "a restore

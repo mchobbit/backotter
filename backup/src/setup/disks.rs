@@ -232,12 +232,13 @@ pub fn record_id(d: &Disk) -> (String, Option<String>) {
     }
 }
 
-/// A serial `--only-disk` can be given: printable, no space or '/'.
+/// A serial `--only-disk` can be given: printable (a space in it too), and
+/// not one it would take for a path.
 fn serial_ok(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 128
-        && s.chars()
-            .all(|c| c.is_ascii_graphic() && c != '/' && c != ',')
+        && !s.starts_with('/')
+        && s.chars().all(|c| c == ' ' || c.is_ascii_graphic())
 }
 
 /// What one disk's answer was.
@@ -474,7 +475,7 @@ pub(crate) mod tests {
     }
 
     /// Every serial bko-holt reads names the disk; the first that
-    /// `--only-disk` can be given is recorded.
+    /// `--only-disk` can be given is recorded, with a space in it too.
     #[test]
     fn every_serial() {
         let mut f = facts();
@@ -482,7 +483,7 @@ pub(crate) mod tests {
         vda.serial = Some("S A".into());
         vda.other_serials = vec!["S_A".into(), "M_S_A".into()];
         let d = survey(&f, &needed(), Some("u-sdc1"));
-        assert_eq!(record_id(&d[0]), ("S_A".into(), None));
+        assert_eq!(record_id(&d[0]), ("S A".into(), None));
         for yes in ["S A", "S_A", "M_S_A", "/dev/disk/by-id/ata-M_S_A"] {
             assert!(names_disk(yes, &d[0]), "{yes}");
         }
@@ -537,10 +538,11 @@ pub(crate) mod tests {
 
     #[test]
     fn serials() {
-        assert!(serial_ok("S4EWNX0R123456"));
-        assert!(serial_ok("QM00001"));
-        for bad in ["", "a b", "a/b", "a,b"] {
-            assert!(!serial_ok(bad), "{bad}");
+        for ok in ["S4EWNX0R123456", "QM00001", "a b", "a/b", "a,b"] {
+            assert!(serial_ok(ok), "{ok}");
+        }
+        for bad in ["", "/a", "a\u{7}b"] {
+            assert!(!serial_ok(bad), "{bad:?}");
         }
     }
 }

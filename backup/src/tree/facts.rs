@@ -717,6 +717,33 @@ mod tests {
         assert_eq!(taken, Ok(v(&["nvme1n1", "nvme1n2"])));
     }
 
+    /// A serial with a space in it (a virtual disk's, given by hand), a ','
+    /// or a '/' is recorded too: `--only-disk` takes it.
+    #[test]
+    fn serials_with_a_space() {
+        let t = Tree::new("bkob-space");
+        for (d, devno, serial) in [("vda", "254:0", "MY DISK 1"), ("vdb", "254:16", "A/1,2")] {
+            t.disk(d, devno, &[0u8; 4096], 512)
+                .dir(&format!("/sys/block/{d}/device"))
+                .file(&format!("/sys/block/{d}/serial"), format!("{serial}\n"));
+        }
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let f = Facts {
+            disks: disks(&sys, BTreeSet::new()),
+            ..Facts::default()
+        };
+        let needed: Vec<(String, String)> = ["vda", "vdb"]
+            .map(|d| (d.to_string(), "/ is on it".to_string()))
+            .into();
+        let ids: Vec<String> = survey(&f, &needed, None)
+            .iter()
+            .map(|d| record_id(d).0)
+            .collect();
+        assert_eq!(ids, ["MY DISK 1", "A/1,2"]);
+        let taken = bko_holt::report::choose_disks(&sys, &ids, &[]).map(|c| c.0);
+        assert_eq!(taken, Ok(v(&["vda", "vdb"])));
+    }
+
     /// A whole disk that is a PV of volume group vg0: its label, and the
     /// group's metadata in one area at 4096.
     fn pv() -> Vec<u8> {

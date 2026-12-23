@@ -171,6 +171,13 @@ and VM images, which snapper's default configs leave out of `/`.
 - A mounted subvolume whose origin is a shared snapshot (the root after
   `snapper rollback`) is made as a plain subvolume.  The note says that it
   was a snapshot of `@/.snapshots/K/snapshot`, which is restored later.
+- A subvolume nested in one made as a snapshot: btrfs leaves an empty
+  directory in a snapshot wherever its origin has a subvolume nested, or
+  such a directory, at that moment, and nothing can be made in it.  The
+  plan keeps track of them (`Nesting`, `commands.rs`) and removes the one in
+  the way with `rmdir`, there or above, with the directories down to it.
+  Where the origin's was nested only later there is none, so nothing is
+  removed (QA 23).
 
 `restore`:
 1. Writes `RUN_DIR/restore.globs`: `!ALIAS` and `!ALIAS/**` per alias, and

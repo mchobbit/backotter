@@ -394,6 +394,17 @@ def row_t(r):
     return r.get("t") or ""
 
 
+def own_fail(r, name, flakes):
+    """Whether R, a valid and committed row of guest NAME, is a FAIL of its own run that counts at any key:
+    Planner.failed_since says which don't.  A known flake is one that SticTest2 marked, or that its own
+    rule (rows_stic.known_flake) finds in FLAKES, the flakes file as it is now: with no other fault beside it."""
+    from . import rows_stic
+    x = r.get("extra") or {}
+    return r.get("kind") == "run" and r.get("verdict") in ("FAIL", "FLAKY-FAIL") and r.get("rule") not in BY_HAND \
+        and not x.get("to_class_only") and not x.get("flake") \
+        and not rows_stic.known_flake(flakes if isinstance(flakes, list) else [], name, r.get("fails") or [])
+
+
 def needs_set(r):
     return frozenset((r.get("needs") or {}).keys())
 
@@ -1755,8 +1766,8 @@ class Planner:
         at_k = [r for r in v.rows if r.get("key") in ks and r.get("kind") in DECISIVE_KINDS
                 and r.get("verdict") in DECISIVE_VERDICTS]
         later = self.failed_since(v)
-        if later is not None and v.family in OWN_FAILS and not any(r.get("kind") == "run" for r in at_k):
-            at_k = []               # (a class or carried PASS at this key answers no FAIL of the cell's own)
+        if later is not None and v.family in OWN_FAILS:
+            at_k = self.answers(v, later, at_k)
         if at_k:
             top = at_k[0]
             failing = []
@@ -1838,18 +1849,22 @@ class Planner:
                 return r
         return None
 
+    def answers(self, v, later, at_k):
+        """The rows of AT_K, V's at today's keys, that say something of LATER (failed_since's): its own runs'
+        alone, as a class or carried PASS ran nothing here, whenever it was written.  When they all passed,
+        before LATER then, only with one at today's key of the host LATER failed on: the change that
+        failed there is gone again.  Another host's older PASS never had that change: none, then."""
+        own, newest = [r for r in at_k if r.get("kind") == "run"], {}
+        for r in own:
+            newest.setdefault(r.get("key"), r)
+        if self.own_fail(v, later) and all(pass_like(r) for r in newest.values()) \
+                and v.pc.keys.get(later.get("host")) not in newest:
+            return []
+        return own
+
     def own_fail(self, v, r):
         """Whether R is a FAIL of V's own that counts at any key (failed_since says which don't)."""
-        return r.get("kind") == "run" and r.get("verdict") in ("FAIL", "FLAKY-FAIL") and self.valid(r)[1] \
-            and r.get("rule") not in BY_HAND and not (r.get("extra") or {}).get("to_class_only") \
-            and not self.known_flake(v, r)
-
-    def known_flake(self, v, r):
-        """Whether R's FAILs are a known flake: marked so (SticTest2), or by the flakes file as it is now."""
-        from . import run as runmod
-        flakes = self.ctx.specs.json(FLAKES)[0]
-        return bool((r.get("extra") or {}).get("flake") or runmod.match_flake(
-            v.name, "\n".join(r.get("fails") or []), flakes if isinstance(flakes, list) else []))
+        return self.valid(r)[1] and own_fail(r, v.name, self.ctx.specs.json(FLAKES)[0])
 
     def panel_owed(self, v, at_k, ks):
         """img:P whose newest decisive row at its key leaves the panel owed, failed, or blocked

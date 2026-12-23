@@ -1910,12 +1910,34 @@ def _of_run(row_run, run):
     return row_run == run or bool(row_run and re.fullmatch(re.escape(run) + r"-r\d", row_run))
 
 
+def failed_beside(pc, rows, ctx):
+    """The FAIL of PC's own, among its ROWS, that a carried or class PASS written now would hide, or None.  PC was
+    planned without one, so a run beside this one left it: at a key PC has, the newest its own runs left
+    there, whatever rule it ran by; at another key, one that the planner counts there (plan.own_fail)."""
+    mine = sorted((r for r in rows if r.get("kind") == "run" and r.get("verdict") in planmod.DECISIVE_VERDICTS
+                   and r.get("valid") is True), key=lambda r: (r.get("t") or "", r.get("id", "")), reverse=True)
+    newest = {}
+    for r in mine:
+        newest.setdefault(r.get("key"), r)
+    for k in sorted(set(pc.keys.values())):
+        if k in newest and newest[k]["verdict"] != "PASS":
+            return newest[k]
+    flakes = ctx.specs.json(planmod.FLAKES)[0] if mine else None
+    for r in mine:
+        if copies.committed_ok(r, ctx.head_sha256):
+            if r["verdict"] == "PASS":
+                return None
+            if planmod.own_fail(r, keys.Cell(pc.cell).name, flakes):
+                return r
+    return None
+
+
 def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
     """Complete carried rows (bare runs; contract 1.6 rule 4) and class rows (a representative's
     PASS covers its class-pending members, 1.6.2), for MAC_ROOT/ledger/mac.jsonl.
 
     PLAN is the run's final plan (after the runner's re-plans).  No row is derived for a cell
-    this run ran, for a host whose inputs differ from the judged change or aren't known, or,
+    this run ran or another failed since (failed_beside), for a host whose inputs differ from the judged change or aren't known, or,
     for carried rows, when a fast gate or a stop-run stopped the family.  A class row needs
     the representative's decisive row: a valid, committed PASS at its planned key."""
     out = []
@@ -1927,8 +1949,15 @@ def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
     ran = {c.get("cell") for c in rcells if c.get("rows") and c.get("outcome", "ran") == "ran"}
     ran |= {r.get("cell") for r in rows if r.get("kind") == "run" and _of_run(r.get("run"), run)}
     stopped = [s for s in (result or {}).get("stops") or [] if str(s).startswith(("stop-family", "stop-run"))]
+    by_cell = {}
+    for r in rows:
+        by_cell.setdefault(r.get("cell"), []).append(r)
 
     def emit(pc, kind, extra):
+        bad = failed_beside(pc, by_cell.get(pc.cell) or (), ctx)
+        if bad is not None:
+            notes.append(f"no {kind} row for {pc.cell}: a run of its own failed since: {bad.get('id')}")
+            return 0
         made = 0
         for h, k in sorted(pc.keys.items()):
             if k in [x["key"] for x in out if x["cell"] == pc.cell]:

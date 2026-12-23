@@ -184,10 +184,13 @@ For each cell, in order (`t2lib/plan.py`):
    is due, `canary:host`; the others are soft-stale).  Else it is current.
    A FAIL or FLAKY-FAIL at another key since its last PASS makes a stic or holt guest run itself
    too (`failed`), whatever changed since, until a run of its own passes: no class or carried
-   PASS answers it, at today's key either.  (Its own PASS at today's key does: the change that
-   failed is gone again.)  Left out are a failure that isn't valid and committed, one that waits
-   to be classed (`to-class`), a known flake (`stic/flakes.json`) and a HoltTest1 or SticTest1
-   run by hand (`Planner.failed_since`, since 2026-12-23).  The same holds for a small host's loops
+   PASS answers it, at today's key either, and none is written for a cell that a run beside this
+   one failed (`run.failed_beside`).  (An older PASS of its own does at today's key of the host
+   that failed: the change that failed there is gone again.  At another host's key it doesn't:
+   that host never had the change.)  Left out are a failure that isn't valid and committed, one
+   that waits to be classed (`to-class`), a known flake with no other fault beside it
+   (`stic/flakes.json`) and a HoltTest1 or SticTest1 run by hand (`Planner.failed_since`,
+   since 2026-12-23).  The same holds for a small host's loops
    (GateTest2, below).  The other families' and layers' cells look only at today's keys and the last
    PASS's.
 3. No PASS ever: due (`new`, `holt:new` with every variant of a new guest; a PASS

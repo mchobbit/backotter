@@ -560,6 +560,59 @@ echo x >"$last/backotter/machines/%(u)s/repo/config"
         calls = (self.t / "calls").read_text().splitlines()
         self.assertEqual([c.split()[0] for c in calls], ["mount", "umount", "mount", "umount"])
 
+    def test_a_damaged_date_costs_its_line_not_the_scan(self):
+        mnt = self.t / "already"
+        self.make_store(mnt)
+        self.make_old(mnt)
+        txt = mnt / "backotter" / "machines" / UUID / "backups.txt"
+        good = txt.read_text()
+        rows = [l for l in good.splitlines() if l.startswith("bko")]
+        # The 99th month, the 31st of April and the 25th hour, last and first.
+        bad = [rows[-1].replace(rows[-1].split()[0], "bko" + x) for x in ("2699999999", "2604311200", "2612072500")]
+        readme = mnt / "backups" / "machines" / ("root-" + UUID) / "README.txt"
+        readme.write_text(readme.read_text().replace("20261205-101112", "20269905-101112"))
+        env = self.fake_tools(str(mnt))
+
+        def scanned():
+            r = self.cli("scan", "--json", "--no-mount", "--base", self.t / "base", env=env)
+            d = json.loads(r.stdout)
+            self.assertEqual(([s["device"] for s in d["stores"]], d["skipped"]), (["/dev/sdb1"], []))
+            return {m["id"]: m for m in d["stores"][0]["machines"]}
+        for text in (good + "\n".join(bad) + "\n", "\n".join(bad) + "\n" + good):
+            txt.write_text(text)
+            m = scanned()
+            self.assertEqual([m[UUID][k] for k in ("backups", "checked", "newest", "newest_checked", "hostname")],
+                             [2, 1, "2026-12-07T16:38:00Z", "2026-12-06T10:00:00Z", "lovelace"])
+            self.assertEqual((m["root-" + UUID]["backups"], m["root-" + UUID]["newest"]), (3, None))
+        txt.write_text("\n".join(bad) + "\n")
+        m = scanned()[UUID]
+        self.assertEqual((m["backups"], m["newest"], m["newest_checked"]), (0, None, None))
+
+    def test_a_filesystem_that_makes_no_sense_is_named_and_the_others_read(self):
+        mnt = self.t / "already"
+        self.make_store(mnt)
+        # (The JSON reader's own answer to brackets without end: RecursionError.)
+        deep = self.t / "deep"
+        (deep / "backotter").mkdir(parents=True)
+        (deep / "backotter" / "store.json").write_text("[" * 200000)
+        nodes = [{"name": "/dev/sd%s1" % x, "type": "part", "fstype": "ext4", "mountpoints": [str(top)]}
+                 for x, top in (("a", self.t / "odd"), ("b", deep), ("c", mnt))]
+        real = store.store_machines
+
+        def machines(top):
+            if top.endswith("odd"):
+                raise ValueError("no sense")
+            return real(top)
+        old = store.lsblk, store.store_machines
+        store.lsblk, store.store_machines = (lambda: nodes), machines
+        try:
+            d = store.scan(str(self.t / "base"), False)
+        finally:
+            store.lsblk, store.store_machines = old
+        self.assertEqual([s["device"] for s in d["stores"]], ["/dev/sdc1"])
+        self.assertEqual([k["device"] for k in d["skipped"]], ["/dev/sda1", "/dev/sdb1"])
+        self.assertEqual(d["skipped"][0]["why"], "no sense")
+
     def test_a_btrfs_on_two_devices_is_listed_once(self):
         mnt = self.t / "already"
         self.make_store(mnt)

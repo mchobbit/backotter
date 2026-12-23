@@ -183,6 +183,15 @@ def iso(t):
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(t))
 
 
+def stamp(s, fmt):
+    """S, a time in FMT, in iso's form; None when it is no time (a damaged
+    line's: 99th month)."""
+    try:
+        return iso(calendar.timegm(time.strptime(s, fmt)))
+    except ValueError:
+        return None
+
+
 def snapshots(path):
     """The snapshots in `snapshots --json`'s output (grouped or not), oldest
     first (by time, then ID)."""
@@ -854,13 +863,12 @@ def machine_info(d, layout="store"):
         txt = read_text(os.path.join(d, "backups.txt"))
         if txt is not None:
             rows = [l.split() for l in txt.splitlines() if l.strip() and not l.startswith("#")]
-            rows = [r for r in rows if len(r) >= 4 and re.match(r"^bko\d{10}$", r[0])]
-            info["backups"] = len(rows)
-            info["checked"] = sum(1 for r in rows if r[1] == "checked")
 
             def when(r):
-                t = time.strptime(r[0][3:], "%y%m%d%H%M")
-                return iso(calendar.timegm(t))
+                return stamp(r[0][3:], "%y%m%d%H%M")
+            rows = [r for r in rows if len(r) >= 4 and re.match(r"^bko\d{10}$", r[0]) and when(r)]
+            info["backups"] = len(rows)
+            info["checked"] = sum(1 for r in rows if r[1] == "checked")
             if rows:
                 info["newest"] = when(rows[-1])
                 ok = [r for r in rows if r[1] == "checked"]
@@ -876,7 +884,7 @@ def machine_info(d, layout="store"):
         if readme is not None:
             m = re.search(r"^Last backup: *(\d{8})-(\d{6})", readme, re.M)
             if m:
-                info["newest"] = iso(calendar.timegm(time.strptime(m.group(1) + m.group(2), "%Y%m%d%H%M%S")))
+                info["newest"] = stamp(m.group(1) + m.group(2), "%Y%m%d%H%M%S")
         # What bko-rescue needs to read it as bko-stick-restore does
         # (backup-store.md's open question 2: read-only until the image
         # round after next): README.txt's checked snapshot (open question
@@ -1049,7 +1057,9 @@ def scan(base, do_mount=True):
             ours = True
         try:
             store, machines = store_machines(mnt)
-        except OSError as e:
+        # A file there that makes no sense isn't a reason to look at no other
+        # filesystem either.
+        except (OSError, ValueError, RecursionError) as e:
             store, machines = None, []
             skipped.append({"device": dev, "why": clean(str(e), 200)})
         if not machines and store is None:

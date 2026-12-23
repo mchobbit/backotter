@@ -1563,7 +1563,7 @@ confirmation before anything is written.
   │ on it after 22 Nov 2026 is lost.                                         │
   │ Changes: none.  No problems found.                                       │
   │ Not touched: this stick, the KINGSTON SA400S37480G.                      │
-  │ Nothing has been changed on any disk yet.  Back is safe.                 │
+  │ No disk is changed before you go on from here.  Back is safe.            │
   │                                                                          │
   │         < Restore >    < Commands >    < Advanced >    < Back >          │
   └──────────────────────────────────────────────────────────────────────────┘
@@ -1578,6 +1578,8 @@ confirmation before anything is written.
 - < Restore > presses only when every field matches, case-insensitive;
   otherwise it says which disk doesn't.  A disk with no serial asks for its
   size and model instead.
+- The last line says nothing of what was: an earlier run may have changed
+  the disks (Resume, a failed restore's fix that leads back here).
 - "Backed up from this computer" or "from a different computer" comes
   from comparing `dmi.system_uuid` with this computer's.
 - Fed by `plan --json`: `source`, `erase`, `disks`, `candidates`,
@@ -1640,7 +1642,7 @@ the KINGSTON with a shrink, and `/srv` made XFS.
   │ The WDC WD20EFRX-68EUZN0 is lovelace's own /srv disk: anything saved     │
   │ on it after 22 Nov 2026 is lost.                                         │
   │ Not touched: this stick.  No problems found.                             │
-  │ Nothing has been changed on any disk yet.  Back is safe.                 │
+  │ No disk is changed before you go on from here.  Back is safe.            │
   │                                                                          │
   │         < Restore >    < Commands >    < Advanced >    < Back >          │
   └──────────────────────────────────────────────────────────────────────────┘
@@ -2571,7 +2573,7 @@ asked for one disk at a time.
 Review
 Restore lovelace (Debian 13) from the backup of 22 Nov 2026 02:00 CET.
 Backed up from a different computer.
-Nothing has been changed on any disk yet.
+No disk is changed before you go on from here.
 These disks will be ERASED, then filled from the backup:
   Disk 1: CT1000P3PSSD8, 1.00 TB, serial 2 3 1 8 E 6 F 3 A 9 C 1
   Disk 2: WDC WD20EFRX-68EUZN0, 2.00 TB,

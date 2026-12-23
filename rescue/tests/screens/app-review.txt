@@ -16,7 +16,7 @@
   │ it after 22 Nov 2026 is lost.                                            │  
   │ Changes:  The encrypted disks open with the passphrase you typed.        │  
   │ Not touched: the KINGSTON SA400S37480G, this stick.  No problems found.  │  
-  │ Nothing has been changed on any disk yet.  Back is safe.                 │  
+  │ No disk is changed before you go on from here.  Back is safe.            │  
   │                                                                          │  
   │         < Restore >    < Commands >    < Advanced >    < Back >          │  
   └──────────────────────────────────────────────────────────────────────────┘  
@@ -70,7 +70,7 @@ s 0;40
   | it after 22 Nov 2026 is lost.                                            |  
   | Changes:  The encrypted disks open with the passphrase you typed.        |  
   | Not touched: the KINGSTON SA400S37480G, this stick.  No problems found.  |  
-  | Nothing has been changed on any disk yet.  Back is safe.                 |  
+  | No disk is changed before you go on from here.  Back is safe.            |  
   |                                                                          |  
   |         < Restore >    < Commands >    < Advanced >    < Back >          |  
   +--------------------------------------------------------------------------+  

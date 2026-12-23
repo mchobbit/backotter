@@ -349,7 +349,8 @@ refuses: see setup step 11).
    Then what the coverage check (Run step 4) finds on the recorded disks
    and in no backup is asked about, one at a time, No the default: a file
    system nothing mounts (Windows, a second Linux), a container nothing
-   opened, a ZFS pool nothing imported, a dataset nothing mounts.  Left
+   opened, a ZFS pool nothing imported, a dataset nothing mounts, a
+   partition bko-holt recognises nothing on (Windows under BitLocker).  Left
    out, it is in `left_out` too, and a restore brings its partition back
    empty; else setup stops, as a run would (exit 3).  Never what the system
    needs (below).
@@ -473,6 +474,17 @@ root).*  Where this section left it open:
   that wasn't imported needs `--accept-empty` on any disk
   (`zfs_not_imported`: load can't tell one left out from one forgotten);
   bko-rescue asks.
+- A partition with nothing bko-holt recognises on it (`content` null in the
+  dump: BitLocker, ReiserFS, APFS, HFS+; QA 10) is one of those, by its
+  PARTUUID, as the backup would say nothing of it and a restore would make
+  it empty.  Not one that something is open on, nor one of a type with
+  nothing to back up (`parttable::NOTHING_TO_BACK_UP`: BIOS boot, PReP,
+  Microsoft reserved, the small one ZFS puts last on a whole disk, swap, an
+  MBR's extended ones).  load's plan notes that it comes back empty, and
+  asks for no `--accept-empty`.  A volume with nothing recognised on it (an
+  LV, an md array, what is in an open LUKS container, a ZFS volume: a
+  virtual machine's disk, as a rule) and a disk with no partition table have
+  no name to be left out by: every result says them, and none is refused.
 - What load would refuse (`tree/restorable.rs`, QA 9): load's own plan of
   the layout, each disk its own target, so setup knows of everything load
   can't make (firmware RAID, bcache, an XFS realtime section, an inactive
@@ -625,8 +637,9 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
 4. **Coverage** (ported from bs1-common, widened), each failure exit 3
    naming it:
    - every real file system on the recorded disks, through any stack, is
-     in the tree (`check_coverage`) or left out by setup; a source with no
-     `from` and no hint is refused (`unhinted_check`); expired automounts
+     in the tree (`check_coverage`) or left out by setup, and every
+     partition with nothing recognised on it left out (above); a source
+     with no `from` and no hint is refused (`unhinted_check`); expired automounts
      (`/boot`, `/efi`, `/boot/efi`) are walked into first; Solus's ESP is
      mounted by `clr-boot-manager mount-boot` first.  A ZFS dataset
      mounted twice goes in once;

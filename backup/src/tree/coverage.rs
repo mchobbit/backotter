@@ -35,7 +35,7 @@ use super::{Entry, Hint, Origin, Refusals, Setup, path_ok};
 use crate::config::LeftOutId;
 use bko_holt::json::Value;
 use bko_holt::parttable;
-use bko_holt::report::system_mount;
+use bko_holt::report::{human, system_mount};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Options of the read-only mount of a dataset nothing mounts, as the
@@ -68,12 +68,23 @@ pub struct Dev {
     /// Why the system needs it though nothing may have it mounted
     /// (`needed`): setup doesn't offer to leave it out.
     pub needed: Option<String>,
+    /// Nothing bko-holt recognises is on it, though something may be
+    /// (`unknown`): what it is said as in place of a type.
+    pub unknown: Option<String>,
+    /// A whole disk, no ZFS volume.
+    pub disk: bool,
 }
 
-/// Every device the layout describes: the disks, their partitions, md
-/// arrays, device-mapper and loop devices, and the rest.
+/// Every device the layout describes: the disks, md arrays and
+/// device-mapper devices, their partitions, loop devices, and the rest.
 pub fn devices(layout: &Value) -> Vec<Dev> {
     let needed = needed(layout);
+    let pool_parts: Vec<&str> = layout
+        .arr_at(&["storage", "dm_devices"])
+        .iter()
+        .filter(|d| matches!(d.str_at(&["dm", "lv_layer"]), Some("tdata" | "tmeta")))
+        .filter_map(|d| d.get_str("name"))
+        .collect();
     let one = |d: &Value| -> Option<Dev> {
         let s = |k: &[&str]| d.str_at(k).map(str::to_string);
         let l = |k: &str| -> Vec<String> {
@@ -109,17 +120,55 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
                 .and_then(Value::as_u64),
             partuuid: s(&["uuid"]),
             needed: needed.get(d.get_str("name")?).cloned(),
+            unknown: unknown(d, &pool_parts),
+            disk: d.get_str("kind") == Some("disk")
+                && !l("links").iter().any(|l| l.starts_with("/dev/zvol/")),
         })
     };
     let mut out = Vec::new();
-    for disk in layout.arr_at(&["storage", "disks"]) {
-        out.extend(one(disk));
-        out.extend(disk.arr_at(&["partitions"]).iter().filter_map(one));
+    for k in ["disks", "md_arrays", "dm_devices"] {
+        for d in layout.arr_at(&["storage", k]) {
+            out.extend(one(d));
+            out.extend(d.arr_at(&["partitions"]).iter().filter_map(one));
+        }
     }
-    for k in ["md_arrays", "dm_devices", "loop_devices", "other_devices"] {
+    for k in ["loop_devices", "other_devices"] {
         out.extend(layout.arr_at(&["storage", k]).iter().filter_map(one));
     }
     out
+}
+
+/// What D, on which the dump recognised nothing (its `content` is null), is
+/// said as: a partition's type, and its size.  None when that is as it
+/// should be: a type with nothing to back up, a device of partitions, LVM's
+/// own layers and a thin pool (over one of `pool_parts`), one the backup has
+/// byte for byte, memory and removable media.
+fn unknown(d: &Value, pool_parts: &[&str]) -> Option<String> {
+    let set = |k: &[&str]| d.at(k).is_some_and(|v| !v.is_null());
+    let ty = d.get_str("type");
+    let nothing = d.get("content").is_some_and(Value::is_null)
+        && matches!(d.get_str("kind"), None | Some("disk" | "md" | "dm"));
+    let as_it_should = set(&["partition_table"])
+        || set(&["dm", "lv_layer"])
+        || set(&["raw_partition"])
+        || set(&["esp_image"])
+        || ty.is_some_and(|t| {
+            parttable::NOTHING_TO_BACK_UP
+                .iter()
+                .any(|n| n.eq_ignore_ascii_case(t))
+        })
+        || d.arr_at(&["slaves"])
+            .iter()
+            .any(|s| s.as_str().is_some_and(|s| pool_parts.contains(&s)));
+    if !nothing || as_it_should {
+        return None;
+    }
+    let size = human(d.get_u64("size_bytes").unwrap_or(0));
+    Some(match (d.get_str("type_name"), ty) {
+        (Some(n), _) => format!("{n}, {size}"),
+        (None, Some(t)) => format!("type {t}, {size}"),
+        (None, None) => size,
+    })
 }
 
 /// The devices the system needs, by kernel name, each with why, found
@@ -259,17 +308,23 @@ fn same_uuid(a: &str, b: &str) -> bool {
     a.eq_ignore_ascii_case(b)
 }
 
-/// How a file system is said: `vdb1 (ext4, UUID ..., label "data")`; a
+/// How a file system is said: `vdb1 (ext4, UUID ..., label "data")`, or
+/// what holds nothing recognised: `vda3 (Microsoft basic data, 300 GiB)`; a
 /// device-mapper device with its `/dev/mapper` name too (`dm-2
-/// (/dev/mapper/vg-data, ext4, ...)`), since its kernel name says nothing
-/// of what it is and changes from boot to boot.
+/// (/dev/mapper/vg-data, ext4, ...)`), and a ZFS volume with its own, since
+/// its kernel name says nothing of what it is and changes from boot to boot.
 pub fn shown(d: &Dev) -> String {
     use std::fmt::Write;
     let mut s = format!("{} (", d.name);
-    if let Some(m) = d.links.iter().find(|l| l.starts_with("/dev/mapper/")) {
+    if let Some(m) = d
+        .links
+        .iter()
+        .find(|l| l.starts_with("/dev/mapper/") || l.starts_with("/dev/zvol/"))
+    {
         let _ = write!(s, "{m}, ");
     }
-    s.push_str(d.fstype.as_deref().unwrap_or("?"));
+    let what = d.fstype.as_deref().or(d.unknown.as_deref());
+    s.push_str(what.unwrap_or("?"));
     if let Some(u) = &d.uuid {
         let _ = write!(s, ", UUID {u}");
     }
@@ -286,6 +341,8 @@ const CONTAINERS: &[(&str, &str)] = &[
     ("crypto_LUKS", "LUKS container"),
     ("linux_raid_member", "md RAID member"),
     ("LVM2_member", "LVM physical volume"),
+    ("geli", "GELI container"),
+    ("DM_verity_hash", "dm-verity hash tree"),
 ];
 
 /// Whether A and B are two devices of one btrfs or bcachefs: the same type
@@ -339,6 +396,27 @@ pub(super) fn way_out(d: &Dev, devs: &[Dev]) -> Result<LeftOutId, String> {
         .ok_or_else(|| "it has no UUID or PARTUUID of its own".to_string())
 }
 
+/// Whether an entry reads D through the dump's hint.
+fn hinted(d: &Dev, entries: &[Entry]) -> bool {
+    entries.iter().any(|e| match &e.origin {
+        Origin::Hint(h) => names(d, &h.device) || e.device.as_deref() == Some(d.name.as_str()),
+        _ => false,
+    })
+}
+
+/// What is said of D, which setup left out.
+fn left_line(d: &Dev, setup: &Setup<'_>) -> String {
+    let by = match (&d.uuid, &d.partuuid) {
+        (Some(u), _) if setup.left_out_uuid(u) => format!("UUID {u}"),
+        (_, Some(p)) if setup.left_out_device(d) => format!("PARTUUID {p}"),
+        _ => "with what it is in".into(),
+    };
+    format!(
+        "{}: left out by setup ({by}): a restore brings it back empty",
+        shown(d)
+    )
+}
+
 /// Every file system on the recorded disks is in the tree (or left out by
 /// setup, said in SAID), and every LUKS container, md member and LVM
 /// physical volume is open; refusals go to R.
@@ -350,12 +428,7 @@ pub fn filesystems(
     r: &mut Refusals,
 ) {
     let left_out = left_out(devs, setup);
-    let hinted = |d: &Dev| {
-        entries.iter().any(|e| match &e.origin {
-            Origin::Hint(h) => names(d, &h.device) || e.device.as_deref() == Some(d.name.as_str()),
-            _ => false,
-        })
-    };
+    let hinted = |d: &Dev| hinted(d, entries);
     let fs: Vec<&Dev> = devs
         .iter()
         .filter(|d| {
@@ -367,17 +440,6 @@ pub fn filesystems(
         .copied()
         .filter(|d| d.mounted || hinted(d))
         .collect();
-    let left_said = |d: &Dev, said: &mut Vec<String>| {
-        let by = match (&d.uuid, &d.partuuid) {
-            (Some(u), _) if setup.left_out_uuid(u) => format!("UUID {u}"),
-            (_, Some(p)) if setup.left_out_device(d) => format!("PARTUUID {p}"),
-            _ => "with what it is in".into(),
-        };
-        said.push(format!(
-            "{}: left out by setup ({by}): a restore brings it back empty",
-            shown(d)
-        ));
-    };
     let mut done = BTreeSet::new();
     for d in fs {
         if !done.insert(d.name.clone()) || hinted(d) {
@@ -404,7 +466,7 @@ pub fn filesystems(
             continue;
         }
         if left_out.contains(&d.name) {
-            left_said(d, said);
+            said.push(left_line(d, setup));
             continue;
         }
         r.uncovered(
@@ -428,7 +490,7 @@ pub fn filesystems(
             continue;
         }
         if left_out.contains(&d.name) {
-            left_said(d, said);
+            said.push(left_line(d, setup));
             continue;
         }
         r.uncovered(
@@ -439,6 +501,53 @@ pub fn filesystems(
             ),
             "open it (and mount what is in it) before the run",
             way_out(d, devs),
+        );
+    }
+}
+
+/// Every partition on the recorded disks with nothing bko-holt recognises
+/// on it (Windows under `BitLocker`) is left out by setup, said in SAID as
+/// what has no name to be left out by is; refusals go to R.
+pub fn unrecognised(
+    devs: &[Dev],
+    entries: &[Entry],
+    setup: &Setup<'_>,
+    said: &mut Vec<String>,
+    r: &mut Refusals,
+) {
+    let left_out = left_out(devs, setup);
+    for d in devs.iter().filter(|d| d.unknown.is_some()) {
+        if d.mounted || !d.holders.is_empty() || hinted(d, entries) {
+            continue;
+        }
+        if left_out.contains(&d.name) {
+            said.push(left_line(d, setup));
+            continue;
+        }
+        let out = way_out(d, devs);
+        if out.is_err() && d.needed.is_none() {
+            // A volume, or a copy: no name to leave it out by, and no other
+            // way on for the user, so it is only said.  (load leaves a disk
+            // with nothing recognised on it alone.)
+            let then = if d.disk {
+                ""
+            } else {
+                ", and a restore makes it empty"
+            };
+            said.push(format!(
+                "{}: nothing bko-holt recognises is on it and nothing mounts it: not in the backup{then}",
+                shown(d)
+            ));
+            continue;
+        }
+        r.uncovered(
+            "uncovered",
+            format!(
+                "{} holds nothing bko-holt recognises and nothing mounts it, so what may be on it wouldn't be in the backup and a restore would make it empty",
+                shown(d)
+            ),
+            "",
+            out,
         );
     }
 }
@@ -863,6 +972,8 @@ mod tests {
             members: (ty == "btrfs").then_some(2),
             partuuid: Some(format!("P-{name}")),
             needed: None,
+            unknown: None,
+            disk: false,
         }
     }
 

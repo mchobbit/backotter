@@ -213,8 +213,9 @@ impl Refusals {
         }
     }
 
-    /// Something no backup would have: WHY, what puts it in one (TODO),
-    /// and what setup leaves it out by, or why it can't.
+    /// Something no backup would have: WHY, what puts it in one (TODO,
+    /// empty when nothing does), and what setup leaves it out by, or why it
+    /// can't.
     pub fn uncovered(
         &mut self,
         code: &'static str,
@@ -222,6 +223,10 @@ impl Refusals {
         todo: &str,
         way_out: Result<LeftOutId, String>,
     ) {
+        let first = |then: &str| match todo {
+            "" => String::new(),
+            t => format!("{t}{then}"),
+        };
         match way_out {
             Ok(id) => {
                 // The other names are in WHY.
@@ -231,7 +236,7 @@ impl Refusals {
                 };
                 self.add(
                     code,
-                    format!("{why}: {todo}, or leave it out with setup{by}"),
+                    format!("{why}: {}leave it out with setup{by}", first(", or ")),
                 );
                 if !self.items.iter().any(|i| i.id == id) {
                     self.items.push(Item { id, why });
@@ -239,7 +244,7 @@ impl Refusals {
             }
             Err(no) => self.add(
                 code,
-                format!("{why}: {todo}; setup can't leave it out: {no}"),
+                format!("{why}: {}setup can't leave it out: {no}", first("; ")),
             ),
         }
     }
@@ -337,6 +342,7 @@ fn judge(layout: &Value, setup: &Setup<'_>) -> Result<(Plan, Refusals), Stop> {
     let dropped = drop_left_out(&mut entries, &devs, setup, &mut said);
     coverage::target(&devs, setup, &mut r);
     coverage::filesystems(&devs, &entries, setup, &mut said, &mut r);
+    coverage::unrecognised(&devs, &entries, setup, &mut said, &mut r);
     coverage::subvolumes(layout, setup, &mut said, &mut r);
     coverage::pools(layout, &devs, setup, &mut said, &mut r);
     coverage::zfs(
@@ -762,6 +768,249 @@ pub(crate) mod tests {
         assert!(
             t.ends_with("setup can't leave it out: the system has it at /var"),
             "{t}"
+        );
+    }
+
+    /// QA 10: a partition with nothing bko-holt recognises on it (Windows
+    /// under `BitLocker`) is refused until setup leaves it out, by its
+    /// PARTUUID.  One of a type that is empty by design, or with something
+    /// open on it, isn't said.
+    #[test]
+    fn a_partition_of_unknown_content() {
+        let with = |parts: &[String]| {
+            let mut l = corpus("debian13-4kn");
+            add(&mut l, PARTS, &format!("[{}]", parts.join(",")));
+            l
+        };
+        let plain = plan(&corpus("debian13-4kn"), &NONE).unwrap();
+        // BIOS boot, Microsoft reserved, PReP, ZFS's own at the end of a
+        // disk it was given whole, swap; an MBR's PReP, extended ones, swap.
+        let mut quiet: Vec<String> = [
+            "21686148-6449-6E6F-744E-656564454649",
+            "e3c9e316-0b5c-4db8-817d-f92df00215ae",
+            "9e1a2d38-c612-4316-aa26-8b49521e5a8b",
+            "6a945a3b-1dd2-11b2-99a6-080020736631",
+            "0657fd6d-a4ab-43c4-84e5-0933c84b4f4f",
+            "0x41",
+            "0x05",
+            "0x0f",
+            "0x85",
+            "0x82",
+        ]
+        .into_iter()
+        .zip(21..)
+        .map(|(ty, n)| part(n, ty, "null", ""))
+        .collect();
+        quiet.push(part(40, DATA, "null", r#""drbd0""#));
+        // (load refuses an MBR's types on a GPT disk, and that is said.)
+        let lines = plan(&with(&quiet), &NONE).unwrap().said;
+        assert!(!lines.iter().any(|l| l.contains("recognises")), "{lines:?}");
+        assert_eq!(plan(&with(&quiet[..5]), &NONE).unwrap(), plain);
+        // Windows's C: under BitLocker, and one whose type has no name.
+        let windows = part(21, bko_holt::parttable::MS_BASIC_DATA, "null", "").replace(
+            r#""links""#,
+            r#""type_name": "Microsoft basic data", "links""#,
+        );
+        let l = with(&[
+            windows,
+            part(22, "bfbfafe7-a34f-448a-9a5b-6213eb736c22", "null", ""),
+        ]);
+        let stop = plan(&l, &NONE).unwrap_err();
+        assert_eq!((stop.exit, stop.code), (Exit::Refused, "uncovered"));
+        assert_eq!(
+            stop.text,
+            "vda21 (Microsoft basic data, 32 KiB) holds nothing bko-holt recognises and nothing mounts it, so what may be on it wouldn't be in the backup and a restore would make it empty: leave it out with setup (PARTUUID bc000000-0000-4000-8000-000000000021)\n\
+             vda22 (type bfbfafe7-a34f-448a-9a5b-6213eb736c22, 32 KiB) holds nothing bko-holt recognises and nothing mounts it, so what may be on it wouldn't be in the backup and a restore would make it empty: leave it out with setup (PARTUUID bc000000-0000-4000-8000-000000000022)"
+        );
+        let ids: Vec<LeftOutId> = uncovered(&l, &NONE)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(ids.len(), 2, "{ids:?}");
+        let lo = left(ids);
+        let view = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        let p = plan_restorable(&l, &view).unwrap();
+        assert_eq!(p.entries, plain.entries);
+        assert_eq!(p.said.len(), 2, "{:?}", p.said);
+        assert_eq!(
+            p.said[0],
+            "vda21 (Microsoft basic data, 32 KiB): left out by setup (PARTUUID bc000000-0000-4000-8000-000000000021): a restore brings it back empty"
+        );
+        // The system's own can't be.
+        let mut l = with(&[part(21, DATA, "null", "")]);
+        add(
+            &mut l,
+            &["storage", "fstab"],
+            r#"[{"spec": "/dev/vda21", "file": "/boot", "type": "reiserfs", "options": "noauto", "resolves_to": "vda21"}]"#,
+        );
+        assert_eq!(uncovered(&l, &NONE).unwrap(), []);
+        let t = plan(&l, &NONE).unwrap_err().text;
+        assert!(
+            t.ends_with(
+                "would make it empty: setup can't leave it out: the system has it at /boot"
+            ),
+            "{t}"
+        );
+        // Containers this system may have no way to open.
+        for (ty, what) in [
+            ("geli", "GELI container"),
+            ("DM_verity_hash", "dm-verity hash tree"),
+        ] {
+            let c = format!(r#"{{"type": "{ty}", "usage": "crypto", "uuid": null}}"#);
+            let l = with(&[part(21, DATA, &c, "")]);
+            let t = plan(&l, &NONE).unwrap_err().text;
+            assert!(
+                t.starts_with(&format!("{what} vda21 ({ty}) isn't open")),
+                "{t}"
+            );
+            assert_eq!(uncovered(&l, &NONE).unwrap().len(), 1, "{ty}");
+        }
+    }
+
+    /// QA 10: a volume or a whole disk with nothing recognised on it has no
+    /// name setup leaves it out by, so it is said.
+    #[test]
+    fn a_volume_of_unknown_content() {
+        let volume = |name: &str, link: &str, more: &str| {
+            let kind = match &name[..2] {
+                "dm" => "dm",
+                "md" => "md",
+                _ => "disk",
+            };
+            format!(
+                r#"[{{"name": "{name}", "path": "/dev/{name}", "kind": "{kind}", "links": ["{link}"],
+                    "slaves": ["vda21"], "holders": [], "size_bytes": 1048576, "mounted_at": [],
+                    "partition_table": null, "partitions": [], "content": null{more}}}]"#
+            )
+        };
+        let luks = r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "l-1"}"#;
+        let md = r#"{"type": "linux_raid_member", "usage": "raid", "uuid": "md-1"}"#;
+        let empty = "nothing bko-holt recognises is on it and nothing mounts it: not in the backup, and a restore makes it empty";
+        for (list, held, dev, said) in [
+            (
+                "dm_devices",
+                part(21, DATA, luks, r#""dm-7""#),
+                volume(
+                    "dm-7",
+                    "/dev/mapper/private",
+                    r#", "dm": {"dm_name": "private", "target": "crypt", "luks_uuid": "l-1"}"#,
+                ),
+                format!("dm-7 (/dev/mapper/private, 1 MiB): {empty}"),
+            ),
+            (
+                "md_arrays",
+                part(21, DATA, md, r#""md7""#),
+                volume("md7", "/dev/md/data", ""),
+                format!("md7 (1 MiB): {empty}"),
+            ),
+            (
+                "disks",
+                String::new(),
+                volume("zd0", "/dev/zvol/tank/vm", ""),
+                format!("zd0 (/dev/zvol/tank/vm, 1 MiB): {empty}"),
+            ),
+            (
+                "disks",
+                String::new(),
+                volume("vdz", "/dev/disk/by-id/z", ""),
+                "vdz (1 MiB): nothing bko-holt recognises is on it and nothing mounts it: not in the backup".into(),
+            ),
+        ] {
+            let mut l = corpus("debian13-4kn");
+            add(&mut l, PARTS, &format!("[{held}]"));
+            add(&mut l, &["storage", list], &dev);
+            assert_eq!(plan(&l, &NONE).unwrap().said, [said], "{dev}");
+        }
+        // An LV (this one's swap taken off it), and what isn't one: a thin
+        // pool with no thin LV yet.
+        let mut l = corpus("elementary8");
+        for (list, key) in [("fstab", "resolves_to"), ("swaps", "device")] {
+            l.at_mut(&["storage", list])
+                .and_then(Value::as_array_mut)
+                .unwrap()
+                .retain(|e| e.get_str(key) != Some("dm-1"));
+        }
+        l.at_mut(&["storage", "dm_devices"])
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .iter_mut()
+            .find(|d| d.get_str("name") == Some("dm-1"))
+            .unwrap()
+            .put("content", Value::Null);
+        assert_eq!(
+            plan_restorable(&l, &NONE).unwrap().said,
+            [format!("dm-1 (/dev/mapper/data-swap, 4 GiB): {empty}")]
+        );
+        let layer = |n: u32, layer: &str| {
+            volume(
+                &format!("dm-{n}"),
+                "/dev/mapper/x",
+                &format!(
+                    r#", "dm": {{"target": "lvm", "vg": "x", "lv": "p", "lv_layer": "{layer}"}}"#
+                ),
+            )
+            .replace(r#""holders": []"#, r#""holders": ["dm-9"]"#)
+        };
+        let mut l = corpus("debian13-4kn");
+        add(&mut l, &["storage", "dm_devices"], &layer(7, "tmeta"));
+        add(&mut l, &["storage", "dm_devices"], &layer(8, "tdata"));
+        add(
+            &mut l,
+            &["storage", "dm_devices"],
+            &volume(
+                "dm-9",
+                "/dev/mapper/x-p",
+                r#", "dm": {"target": "lvm", "vg": "x", "lv": "p"}"#,
+            )
+            .replace(r#"["vda21"]"#, r#"["dm-7", "dm-8"]"#),
+        );
+        assert_eq!(
+            plan(&l, &NONE).unwrap(),
+            plan(&corpus("debian13-4kn"), &NONE).unwrap()
+        );
+    }
+
+    /// QA 10: what is on a partition of an md array is judged as on a
+    /// disk's.
+    #[test]
+    fn a_partition_of_an_array() {
+        let mut l = corpus("debian13-4kn");
+        let md = r#"{"type": "linux_raid_member", "usage": "raid", "uuid": "md-1"}"#;
+        add(
+            &mut l,
+            PARTS,
+            &format!("[{}]", part(21, DATA, md, r#""md7""#)),
+        );
+        let parts = [
+            part(31, DATA, &fs("ext4", "e-1"), ""),
+            part(32, DATA, "null", ""),
+        ]
+        .join(",")
+        .replace("vda", "md7p");
+        add(
+            &mut l,
+            &["storage", "md_arrays"],
+            &format!(
+                r#"[{{"name": "md7", "path": "/dev/md7", "slaves": ["vda21"], "holders": [], "links": [],
+                    "size_bytes": 1048576, "mounted_at": [], "content": null,
+                    "partition_table": {{"type": "gpt"}}, "partitions": [{parts}]}}]"#
+            ),
+        );
+        let ids: Vec<LeftOutId> = uncovered(&l, &NONE)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                LeftOutId::Uuid("e-1".into()),
+                LeftOutId::Partuuid("bc000000-0000-4000-8000-000000000032".into())
+            ]
         );
     }
 

@@ -104,6 +104,7 @@ sums() { (cd "$1$D" && find . -type f -exec sha256 {} + | sort); sha256 -q "$1/u
 blk() { for f in $D/sparse $D/real-sparse-vmboot /usr/mdec/vmboot; do stat -f '%b %z' "$1$f"; done; }
 lst "" | grep -v '|Socket|' >/tmp/src.lst; grp "" >/tmp/src.grp; sums "" >/tmp/src.sum; blk "" >/tmp/src.blk
 echo "fixture entries: $(wc -l </tmp/src.lst)  link groups: $(wc -l </tmp/src.grp)"
+for f in lst grp sum blk; do [ -s /tmp/src.$f ] || res FAIL harness "no record of the source (src.$f)"; done
 grep -E 'dev-|/dev/(console|wd0a)\|' /tmp/src.lst | head -12
 
 ok=1
@@ -115,9 +116,11 @@ done
 [ $ok = 1 ] && res PASS "Both tools back up the fixture" "exit 0" || res FAIL "Both tools back up the fixture" "a backup exited non-zero"
 
 # ---- snapshot identity
-ndiff() {  # PATH -> /tmp/n.diff
+ndiff() {  # PATH -> /tmp/n.diff: the nodes that differ, or for want of a comparison a line each for "." and the rest
+    : >/tmp/n.diff
     rt_nodes $R /root/repo-restic "$1" >/tmp/n.restic && rt_nodes $R /root/repo-rustic "$1" >/tmp/n.rustic &&
-        rt_node_diff /tmp/n.restic /tmp/n.rustic >/tmp/n.diff
+        rt_node_diff /tmp/n.restic /tmp/n.rustic >/tmp/n.diff || [ -s /tmp/n.diff ] ||
+        printf '  .: no comparison of %s\nno comparison of %s\n' "$1" "$1" >/tmp/n.diff
 }
 echo "## nodes /mnt"; ndiff /mnt; s=$?; cat /tmp/n.diff | head -40
 # Ancestors of the backup paths: /mnt itself (.), bkof, top, anc1, anc2.

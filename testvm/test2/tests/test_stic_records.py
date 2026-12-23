@@ -9,7 +9,8 @@ dies where the test says and where its tree isn't there, as the real one does.  
 real one.  What a check says then goes through its own check.sh's summary and rows_stic's judge:
 the verdict its Test2 cell gets.
 
-JudgePy: the judge.py's that read what inner.sh's comparison of the source after its backups left."""
+JudgePy: the judge.py's that read what inner.sh's comparison of the source after its backups left.
+OwnDumps: void-musl, aerynos, haiku6 and openbsd8, which compare listings of their own."""
 
 import json
 import os
@@ -265,6 +266,123 @@ class JudgePy(unittest.TestCase):
                     self.assertEqual(st, want, detail)
                     if want == "FAIL":
                         self.assertTrue(detail.endswith(": rustic->rustic: no full listing; restic->rustic: no full listing"), detail)
+
+
+@unittest.skipUnless(BASH, "no bash 4.4 here")
+class OwnDumps(unittest.TestCase):
+    DUMP = ".|directory|755|\n./own|directory|755|\n./own/plain|regular file|600|\n"
+    LOST = DUMP.replace("./own/plain|regular file|600|\n", "")
+    # restic's cat blob of the two directories above the backed-up path.
+    RESTIC = """#!/bin/sh
+case " $* " in
+    *" snapshots "*) echo '[{"tree": "t"}]' ;;
+    *" t ") echo '{"nodes": [{"name": "mnt", "subtree": "u"}]}' ;;
+    *) echo '{"nodes": [{"name": "bkosrc2", "uid": 4321, "gid": 4322, "mtime": "2024-03-04T05:06:07.111111111Z"}]}' ;;
+esac
+"""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, str(self.d))
+
+    def bash(self, script, **env):
+        r = subprocess.run([BASH, "-c", script], cwd=self.d, env=dict(os.environ, C=str(self.d), **env),
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
+        return r.stdout, r.stderr
+
+    def fails(self, out):
+        return sorted({n for st, n, _ in RS.parse_lines(out) if st == "FAIL"})
+
+    def test_void_and_aerynos_judge_the_dumps(self):
+        # The guest's own counts say 0 throughout: they leave out a path that's gone.
+        (self.d / "restic").write_text(self.RESTIC)
+        (self.d / "restic").chmod(0o755)
+        log = "".join(f"RESTORE {d} 0 0\nOVER {d} 0 0\n" for d in ("rr", "uu", "ru", "ur"))
+        (self.d / "inner.log").write_text(log)
+        names = ["src"] + [d + o for d in ("rr", "uu", "ru", "ur") for o in ("", "-over")]
+        for g in ("void-musl", "aerynos"):
+            over = {"void-musl": "Restore over an existing tree with immutable/append-only files (Linux, btrfs + ext4)",
+                    "aerynos": "Restore over an existing tree with immutable/append-only files (changed immutable, appended append-only, on f2fs)"}[g]
+            for what, dumps, want in (("good", {}, []), ("lost by a restore over it", {"rr-over": self.LOST}, [over]),
+                                      ("no dump after it", {"ur-over": ""}, [over]), ("no dump at all", {n: "" for n in names}, ["harness"])):
+                with self.subTest(g, what=what):
+                    for n in names:
+                        (self.d / (n + ".dump")).write_text(dumps.get(n, self.DUMP))
+                    r = subprocess.run([sys.executable, "-B", str(ST1 / g / "judge.py"), str(self.d / "restic"), str(self.d)],
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
+                    self.assertEqual((self.fails(r.stdout), r.returncode), (want, int(bool(want))), r.stdout + r.stderr)
+
+    def test_void_and_aerynos_non_root(self):
+        for g in ("void-musl", "aerynos"):
+            t = text(g, "inner.sh")
+            script = (shtools.bash_function(t, "R") + "a=0 b=0 c=0 e=0 W=w; : >nr-r.out; : >nr-u.out\n"
+                      + re.search(r"^dump \$N/dst-r [^\n]*\n(.*?)^for d in rr ", t, re.M | re.S)[1])
+            for what, dumps, first, want in (("good", {}, "", "PASS"), ("a lost file", {"nr-r": self.LOST}, "", "FAIL"),
+                                             ("no dump of rustic's", {"nr-u": ""}, "", "FAIL"),
+                                             ("no dump at all", dict.fromkeys(("nr-src", "nr-r", "nr-u"), ""), "", "FAIL"),
+                                             ("a diff that dies", {}, "diff() { return 2; }\n", "FAIL")):
+                with self.subTest(g, what=what):
+                    for n in ("nr-src", "nr-r", "nr-u"):
+                        (self.d / (n + ".dump")).write_text(dumps.get(n, self.DUMP))
+                    out, err = self.bash(first + script)
+                    self.assertEqual(re.findall(r"^RESULT Non-root [^|]*\|(\w+)\|", out, re.M), [want], out + err)
+
+    def test_haiku_comparison_that_dies_leaves_a_line(self):
+        t = text("haiku6", "guest.sh")
+        self.assertEqual(re.findall(r"^python3 ck\.py (?:cmp|anc) .*", t, re.M), [])      # all go through it
+        self.assertEqual(sorted(re.findall(r"^compare (\S+) ", t, re.M)),
+                         sorted(f"cmp-{n}.txt" for n in ("ancestors", "nonroot", "restore1", "restore2", "restore3", "restore4", "source")))
+        for dies, want in ((0, "contents\tx\n"), (1, "contents\tx\nharness\tcmp-source.txt: ck.py cmp ended with 1\n")):
+            _, err = self.bash(shtools.bash_function(t, "compare") + f"OUT=. ; python3() {{ printf 'contents\\tx\\n'; return {dies}; }}\n"
+                               'compare cmp-source.txt cmp a b source ""')
+            self.assertEqual((self.d / "cmp-source.txt").read_text(), want, err)
+
+    def test_haiku_verdicts(self):
+        summary = re.findall(r"<<'EOF'\n(.*?)\nEOF\n", text("haiku6", "check.sh"), re.S)[-1]     # check.sh's last program
+        good = {f"cmp-{n}.txt": "" for n in ("ancestors", "nonroot", "restore1", "restore2", "restore3", "restore4", "source")}
+        good.update({"exits.txt": "".join(f"EXIT {k} 0\n" for k in ("backup", "restore1", "restore2", "restore3", "restore4", "nr-backup", "nr-restore", "check")),
+                     "limits.json": "{}", "naming.txt": "checked\t9 nodes\n", "same-tree.txt": "same tree 1\n", "tree-diff.txt": "{}",
+                     "sockets.txt": "made\nskipped\n", "warnings.txt": "", "mknod.txt": "mknod exit 0\n"})
+        anc = "ancestor directories' metadata (mode, owner, mtime, attributes)"
+        for what, change, want in (("good", {}, []), ("no comparison", {"cmp-ancestors.txt": None}, [anc]),
+                                   ("one that died", {"cmp-ancestors.txt": "harness\tcmp-ancestors.txt: ck.py anc ended with 1\n"}, [anc]),
+                                   ("no restore's", {"cmp-restore3.txt": None}, ["harness"])):
+            with self.subTest(what):
+                log = self.d / what.replace(" ", "-")
+                log.mkdir()
+                for n, body in dict(good, **change).items():
+                    if body is not None:
+                        (log / n).write_text(body)
+                r = subprocess.run([sys.executable, "-S", "-c", summary, str(log), ""], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                   universal_newlines=True, timeout=600)
+                self.assertEqual((self.fails(r.stdout), r.returncode), (want, int(bool(want))), r.stdout + r.stderr)
+                if change:
+                    self.assertRegex(r.stdout, "no cmp-|ended with 1")
+
+    def test_openbsd_node_comparisons(self):
+        # guest.sh's three needs of the node listings, in a dir for its /tmp.  NONE: the listing that
+        # can't be made (then the last one's difference file must not speak for it).
+        t = text("openbsd8", "guest.sh")
+        rt = (TESTVM / "compare/rt-common.sh").read_text(encoding="utf-8")
+        script = (shtools.bash_function(t, "res") + shtools.bash_function(rt, "rt_node_diff") + "rt_awk=awk R=restic; : >/tmp/src.lst\n"
+                  + 'rt_nodes() { [ "$2 $3" != "$NONE" ] || return 1; printf ".\\tuid=%s\\nconsole\\trdev=0\\n" "$([ "$2 $3" = "$ODD" ] && echo 1 || echo 0)"; }\n'
+                  + t[t.index("ndiff() {"):t.index('need="Sockets skipped')])
+        anc, same, rdev = ("Ancestor directories of a backup path stored with their real metadata, the same by both tools",
+                           "Cross-tool snapshot identity for the fixture on FFS2", "Same repository format")    # (cut at its ": ")
+        for none, odd, want in (("", "", []), ("", "/root/repo-rustic /mnt", [anc]), ("/root/repo-rustic /mnt", "", [anc, same]),
+                                ("/root/repo-restic /dev", "", [rdev])):
+            with self.subTest(none=none, odd=odd):
+                out, err = self.bash(script.replace("/tmp/", str(self.d) + "/"), NONE=none, ODD=odd)
+                self.assertEqual((self.fails(out), len(RS.parse_lines(out))), (want, 3), out + err)
+
+    def test_openbsd_no_listing_of_the_source(self):
+        t = text("openbsd8", "guest.sh")
+        guard = re.search(r"^for f in lst grp sum blk; do .*\n", t, re.M)
+        self.assertTrue(guard, "nothing looks at the source's listings")
+        for f, body in (("lst", "x\n"), ("grp", ""), ("sum", "x\n")):
+            (self.d / f"src.{f}").write_text(body)
+        out, err = self.bash(shtools.bash_function(t, "res") + guard[0].replace("/tmp/", str(self.d) + "/"))
+        self.assertEqual(out, "FAIL harness: no record of the source (src.grp)\nFAIL harness: no record of the source (src.blk)\n", err)
 
 
 if __name__ == "__main__":

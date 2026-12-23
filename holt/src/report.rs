@@ -1939,8 +1939,8 @@ pub fn tree_bes_refusal(src: &crate::sys::SourceChroot, v: &Value) -> Option<Str
 /// disks not in `only` (--only-disk), their partitions and what sits on
 /// them alone, when `only` isn't empty, but with the ZFS volumes of the
 /// kept disks' pools and what's on them, save those in `exclude`
-/// (--exclude-disk zd0).
-fn devices(sys: &Sys, only: &[String], exclude: &[String]) -> Vec<Dev> {
+/// (--exclude-disk zd0).  `out_pools`: `pools_left_out`'s.
+fn devices(sys: &Sys, only: &[String], exclude: &[String], out_pools: &[String]) -> Vec<Dev> {
     let mut scanned = blockdev::scan(sys);
     let all = scanned.clone();
     // What sits on left-out disks alone (an md array, an opened LUKS
@@ -1981,7 +1981,13 @@ fn devices(sys: &Sys, only: &[String], exclude: &[String]) -> Vec<Dev> {
     }
     let mut devs: Vec<Dev> = scanned.into_iter().map(|b| examine(sys, b)).collect();
     if !zvols.is_empty() {
-        let pools: Vec<String> = devs.iter().filter_map(member_pool).collect();
+        // (A kept disk may have the label of another pool of a left-out
+        // one's name: the volumes are the imported pool's.)
+        let pools: Vec<String> = devs
+            .iter()
+            .filter_map(member_pool)
+            .filter(|p| !out_pools.contains(p))
+            .collect();
         let keep: Vec<String> = zvols
             .iter()
             .filter(|b| {
@@ -2823,7 +2829,8 @@ pub fn build_with(
     let dom0 = os.and_then(|o| o.get("ID")) == Some(crate::qubes::OS_ID);
     let qubes = crate::qubes::read(sys, os.and_then(|o| o.get("ID")));
     let activated = crate::qubes::activate_inactive(sys, only, qubes.as_ref(), dom0);
-    let devs = devices(sys, only, exclude);
+    let out_pools = pools_left_out(sys, only);
+    let devs = devices(sys, only, exclude, &out_pools);
     let mountinfo = without_tree_esps(sys, trigger_automounts(sys, &devs));
     let ctx = Ctx {
         devs: &devs,
@@ -2991,7 +2998,6 @@ pub fn build_with(
     // ZFS boot environments the running system doesn't mount
     // (crate::zfs_be: ZFSBootMenu's, TrueNAS's): each joins backup_sources
     // with the read-only mount a backup makes for it.  On Linux only.
-    let out_pools = pools_left_out(sys, only);
     let zfs = crate::other::freebsd::drop_pools(zfs_json(sys, &ctx), &out_pools);
     let zfs_tools = zfs.get("tools").cloned().unwrap_or(Value::Null);
     let (bes, be_sources, be_warnings) =

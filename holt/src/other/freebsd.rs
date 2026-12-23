@@ -526,8 +526,10 @@ pub fn in_pools(name: &str, pools: &[String]) -> bool {
 
 /// The zfs section without the pools in `pools` (--only-disk's, of the
 /// disks left out): their label pools, zpool.cache entries, imported pools
-/// and datasets.
+/// and datasets.  The labels of another pool of such a name (exported, on a
+/// disk that is kept) stay: told by the GUID (QA 22).
 pub fn drop_pools(mut zfs: Value, pools: &[String]) -> Value {
+    use crate::load::commands::guid_text;
     if pools.is_empty() {
         return zfs;
     }
@@ -536,12 +538,22 @@ pub fn drop_pools(mut zfs: Value, pools: &[String]) -> Value {
             .and_then(Value::as_str)
             .is_some_and(|n| in_pools(n, pools))
     };
+    let guids: Vec<String> = zfs
+        .arr_at(&["tools", "imported_pools"])
+        .iter()
+        .filter(|p| named(p))
+        .filter_map(|p| guid_text(p.at(&["properties", "guid"])))
+        .collect();
+    let label = |l: &Value| match guid_text(l.get("pool_guid")) {
+        Some(g) => guids.contains(&g),
+        None => named(l),
+    };
     let Value::Obj(o) = &mut zfs else {
         return zfs;
     };
     for (k, v) in o.iter_mut() {
         match (k.as_str(), v) {
-            ("pools_from_labels", Value::Arr(a)) => a.retain(|p| !named(p)),
+            ("pools_from_labels", Value::Arr(a)) => a.retain(|p| !label(p)),
             ("zpool_cache", Value::Obj(c)) => c.retain(|(n, _)| !in_pools(n, pools)),
             ("tools", Value::Obj(t)) => {
                 for (k, v) in t.iter_mut() {

@@ -874,6 +874,56 @@ fn a_pool_not_imported_comes_back_empty_when_told() {
     }
 }
 
+/// QA 22: a pool `tank` exported (GUID 900) on vdb, which --only-disk
+/// keeps, and another `tank` imported (GUID 555) on vdc, which it leaves
+/// out: the other goes with its disk, volume and mount, the exported one
+/// stays in the dump, and load doesn't make vdb anew unasked.
+#[test]
+fn a_same_named_pool_on_a_left_out_disk_is_another() {
+    use crate::load::codes::ProblemCode;
+    let label = |guid: u64, dev: &str, state: u32| {
+        format!(
+            r#"{{"version": 5000, "name": "tank", "state": {state}, "txg": 9, "pool_guid": {guid}, "top_guid": 2, "guid": 2,
+            "vdev_children": 1, "vdev_tree": {{"type": "disk", "id": 0, "guid": 2, "path": "/dev/{dev}", "ashift": 9}}}}"#
+        )
+    };
+    let (t, mut runner) = zfs_root_tree();
+    zfs_more_disk(&t, "vdb", 16, Some(&label(900, "vdb1", 1)));
+    zfs_more_disk(&t, "vdc", 32, Some(&label(555, "vdc1", 0)));
+    t.disk("zd0", "230:0", &[0u8; 8192], 512)
+        .file("/run/udev/data/b230:0", "S:zvol/tank/vm\n");
+    let mounts = std::fs::read_to_string(t.p("/proc/self/mountinfo")).unwrap();
+    t.file("/proc/self/mountinfo", mounts + "90 1 0:90 / /tank rw - zfs tank rw\n");
+    zfs_answer_more(&mut runner, "zpool list -H -o name", "tank\n");
+    zfs_answer_more(&mut runner, "zpool get ", "\nguid\t777\t-\n");
+    let runner = runner
+        .with("zpool list -H -o name,altroot", "rpool\t-\ntank\t-\n")
+        .with(
+            "zpool status -P",
+            "  pool: rpool\n state: ONLINE\nconfig:\n\n\tNAME  STATE\n\trpool  ONLINE\n\t  /dev/vda3  ONLINE\n\n  \
+             pool: tank\n state: ONLINE\nconfig:\n\n\tNAME  STATE\n\ttank  ONLINE\n\t  /dev/vdc1  ONLINE\n",
+        )
+        .with("zpool get -H -p -o property,value,source all tank", "guid\t555\t-\n");
+    let sys = Sys::new(t.root(), Box::new(runner), true);
+    let os = crate::osrel::read(&sys);
+    let only = ["vda", "vdb"].map(String::from);
+    let v = crate::report::build_only(&sys, os.as_ref(), "2026-12-23T00:00:00Z", &only);
+    let all = |at: &[&str], key: &str| -> Vec<String> {
+        arr(&v, at).iter().map(|x| s(x, &[key]).to_string()).collect()
+    };
+    let zfs = |k: &'static str| ["storage", "zfs", k];
+    assert_eq!(all(&["storage", "zfs", "tools", "imported_pools"], "name"), ["rpool"]);
+    assert_eq!(all(&zfs("pools_from_labels"), "pool_guid"), ["777", "900"]);
+    assert_eq!(all(&["storage", "disks"], "name"), ["vda", "vdb"]);
+    assert!(!all(&["storage", "backup_sources"], "path").contains(&"/tank".to_string()));
+    let b = zfs_plan_onto(v, &[("vda", "sdq"), ("vdb", "sdr")], &[]);
+    let p = b.coded_problems().0;
+    let tank: Vec<_> = p.iter().filter(|p| p.text.contains("tank")).collect();
+    assert_eq!(tank.len(), 1, "{p:?}");
+    assert_eq!(tank[0].code, ProblemCode::ZfsNotImported);
+    assert_eq!(tank[0].str_field("guid"), Some("900"));
+}
+
 /// What a probe of IMG finds first, as the dump writes a device's content.
 fn probed(img: &[u8]) -> Value {
     crate::probe::probe_all(&crate::bytes::MemSource(img.to_vec()))

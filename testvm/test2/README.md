@@ -716,21 +716,25 @@ The tests that model the farm read `tests/farm/hosts.json`, the host table as it
 t2lib), so a host leaving or joining testvm/hosts.json changes nothing they test; the live
 table's own checks (test_host_table, the real-table tests of test_host_limits, test_ties and
 test_audit_hosts, drive.py --self-test) read testvm/hosts.json (copland out 2026-11-29 to 2026-12-02, choubox since 2026-12-13).
-`t2 self-test` runs each test file in a process of its own, 6 at once (`T2_SELFTEST_JOBS`,
-never more than the CPUs), the biggest files first, each with a TMPDIR of its own: ~110 s
-rather than 688 s one after another.  The tests in `UNIT_SERIAL` (t2) leave the pool and
-run after it, alone: test_plan.Performance, whose 2 s plan limits took 2.49 s beside the
-other files and 1.56 s alone (~6 s).  Since 2026-11-19 its timings are the best of up to 3
-(2.03 s alone on a Mac busy with other work), and the 12-commit one's scaling is a count of
-its git runs, with a 3 s wall limit for gross slowdowns.  Nothing runs twice: a file that
-fails, in the pool or alone, fails the self-test (a FAIL that passes again is a FLAKY-FAIL).
+`t2 self-test` runs each test file in a process of its own, each with a TMPDIR of its own, as
+many at once as the machine has CPUs less two, or as this process may use when that is fewer
+(its affinity, its cgroup's CPU quota: 6 in Bigfoot's bko.slice); `T2_SELFTEST_JOBS` says
+another number, never more than the CPUs.  `UNIT_FIRST`'s files (t2), the longest, start first,
+then the biggest.  BackShot2's test files share the cases they draw, 300 for each corpus dump,
+through a directory of the run's own (`BS2_TEST_CASES`, backshot2/tests/corpus_cases.py `once()`).
+The tests in `UNIT_SERIAL` (t2) leave the pool and run after it, alone: test_plan.Performance,
+whose 2 s plan limits took 2.49 s beside the other files and 1.56 s alone (~6 s).  Since
+2026-11-19 its timings are the best of up to 3 (2.03 s alone on a Mac busy with other work),
+and the 12-commit one's scaling is a count of its git runs, with a limit of 4 s of CPU for
+gross slowdowns.  Nothing runs twice: a file that fails, in the pool or alone, fails the
+self-test (a FAIL that passes again is a FLAKY-FAIL).
 Its line is the one unittest would print for them all ("OK (skipped=N)", "FAILED (failures=F, ...)"); a failing
 file's last 30 lines follow.
 The steps after the unit tests (drive.py --self-test, the check-manifests.py runs, the leak
 scans) run side by side too, as many at once, their lines printed in their order: one after
 another, after the unit tests, they took the self-test past its caller's 1200 s on Bigfoot
-(2026-12-21); side by side they take the longest one's time (guest/spec.json's check, 152 s
-of 290 s on a busy Mac).
+(2026-12-21).  A check-manifests.py run reads each script once (guest/spec.json's took 42 s of
+CPU reading them again for every kind, 1 s since 2026-12-23).
 In BkoTest2 and SweepTest2, gate:selftest runs beside the stic, holt and guest children
 (`bko.Conductor.early_selftest`, `gate.early_selftest`): its attempt 1 runs from the gate
 child's own Mac tree, made then (`MAC_ROOT/runs/t2g-S/mac-tree.json`, which the gate child

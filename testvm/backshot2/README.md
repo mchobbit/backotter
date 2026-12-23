@@ -363,7 +363,7 @@ load itself.
 | B8 content drift | `bs2lib/content.py` |
 | B9 option sweep | `bs2lib/sweep.py` (`--reformat MOUNT=TYPE` drawn since GENERATOR 9: `reformat_choices()`); judge.py `--new-uuids`, `--removable`, `--nvram-kept`, `--disk-ports`, `--reformat`; bs1-restore and bs1-verify (below) |
 | ledger | `bs2lib/ledger.py`: Test2's ledger, family `bs2` |
-| A1 the family interface (BackShot2All) | `bs2lib/families/` (registry `__init__.py`, `base.py`, one module per family or trait); `tests/test_families.py` (registry, goldens `tests/golden/FAMILY.json`, smoke over every Linux corpus dump), `tests/test_family_*.py` |
+| A1 the family interface (BackShot2All) | `bs2lib/families/` (registry `__init__.py`, `base.py`, one module per family or trait); `tests/test_families.py` (registry, goldens `tests/golden/FAMILY.json`), `tests/test_family_smoke.py` (every Linux corpus dump), `tests/test_family_*.py` |
 | A2 every built Linux source at tiers 1 and 2 | `bs2lib/sources.py` (the source table), `bs2lib/room.py` (`scratch()`: RAM or SSD), bs2-host's queue (the SSD lane), `tests/test_bs2_sources.py`, `tests/test_bs2_placement.py` |
 | A3 ZFS, md, more than one disk (Linux) | `bs2lib/sources.py` (built since 2026-12-17: ht1.sh and `ht1-bs2.sh` take every dumped disk), `bs2lib/case.py` `touches_esp` (an ESP on md), `bs2lib/slim.py` `A3_WHOLE` |
 | A4-A6 the BSDs, illumos, Haiku, Redox (tier 0) | `bs2lib/families/` `freebsd.py`, `netbsd.py`, `openbsd.py`, `dragonfly.py`, `illumos.py`, `haiku.py`, `redox.py` and `_other.py` (what they share); tier 0 from the corpus dump (bs2-host `source_from_corpus()`); `tests/test_family_other.py`, `tests/test_bs2_tier0only.py` |

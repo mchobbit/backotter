@@ -50,7 +50,7 @@ class TestDraw(unittest.TestCase):
         self.assertEqual(F.hooks("x", {"os": {"id": "deepin"}}).sweep({}, ["--reformat", "/=xfs"]), [])
 
     def test_every_drawn_one_is_another_type_and_alone(self):
-        for g in K.linux_guests():
+        for g in K.shared(K.linux_guests()):
             d = K.dump(g)
             for c in K.cases(g):
                 rs = reformat_of(c)

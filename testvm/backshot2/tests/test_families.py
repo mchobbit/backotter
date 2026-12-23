@@ -1,12 +1,16 @@
 """The families registry (bs2lib/families/__init__.py; docs/design/bs2-all.md,
 "The family interface (A1)"): discovery, one family per corpus dump, each
 Linux guest's family and traits, PLANNED for the rest, the conflicts it
-refuses; then the golden case hashes and the smoke run over every Linux
-corpus dump."""
+refuses; then the golden case hashes.  (test_family_smoke.py: the smoke run
+over every Linux corpus dump.)"""
 
+import fcntl
+import glob
 import json
 import os
+import tempfile
 import unittest
+from unittest import mock
 
 import corpus_cases as K
 from bs2lib import case as C, dumpx, edits as E, families as F, rules, tables
@@ -272,6 +276,8 @@ class TestGolden(unittest.TestCase):
         from bs2lib import GENERATOR
         files = sorted(f for f in os.listdir(K.GOLDEN) if f.endswith(".json"))
         self.assertIn("alpine.json", files)
+        for _ in K.shared(K.guests()):
+            pass
         for f in files:
             with open(os.path.join(K.GOLDEN, f)) as fh:
                 g = json.load(fh)
@@ -291,26 +297,42 @@ class TestGolden(unittest.TestCase):
                 self.assertEqual(bad, [], f"{fam}/{guest}: seeds {bad[:10]} draw other cases than the golden's")
 
 
-class TestSmoke(unittest.TestCase):
-    """Every Linux corpus dump: seeds 0-299 (caps {}) draw without an
-    exception, the same twice, and every case's drifted layout passes the
-    rules and the source's quirks."""
+class TestShare(unittest.TestCase):
+    """corpus_cases in a t2 self-test (BS2_TEST_CASES): a guest's cases are drawn by the first test
+    file to want them, for them all."""
 
-    def test_every_linux_dump(self):
-        from bs2lib import generate as G
-        # tinyhat64's TINYHAT (vda2, XFS) is 97 % full by design (docs/design/tinyhat.md), so the
-        # rules' 1.1 x used + metadata margin refuses even the source's own size: no BackShot2
-        # lane for Tiny Hat yet (bs2lib/sources.py EXCLUDE)
-        for g in (g for g in K.linux_guests() if g != "tinyhat64"):
-            d = K.dump(g)
-            h = F.hooks(g, d)
-            cs = K.cases(g)
-            self.assertEqual(len(cs), K.SEEDS)
-            for seed in range(0, K.SEEDS, 10):
-                self.assertEqual(G.generate(g, None, d, seed, caps={}), cs[seed], f"{g} seed {seed}: not deterministic")
-            for seed, c in enumerate(cs):
-                bad = rules.check(d, C.replay(c, d), c["edits"], hooks=h)
-                self.assertEqual(bad, [], f"{g} seed {seed}")
+    def test_drawn_once_a_run(self):
+        two, drawn, real = ("alpine324", "debian13"), [], K.G.generate
+
+        def generate(guest, *a, **kw):
+            drawn.append(guest)
+            return real(guest, *a, **kw)
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, BS2_TEST_CASES=d), \
+                mock.patch.object(K, "SEEDS", 3), mock.patch.object(K.G, "generate", generate):
+            def file():
+                """What another test file of the run reads: it has no cases of its own yet."""
+                with mock.patch.dict(K._CASES, clear=True):
+                    got = {g: K.cases(g) for g in K.shared(two)}
+                    return [got[g] for g in two]
+            one = file()
+            self.assertEqual(drawn, ["alpine324"] * 3 + ["debian13"] * 3)
+            self.assertEqual(one, [tuple(real(g, None, K.dump(g), s, caps={}) for s in range(3)) for g in two])
+            self.assertEqual(file(), one)
+            self.assertEqual(len(drawn), 6)
+            # One that another file is drawing now is left to it, till there is no other.
+            for p in glob.glob(os.path.join(d, "cases-*[!k]")):
+                os.unlink(p)
+            alpine, = glob.glob(os.path.join(d, "cases-alpine324-*.lock"))
+            with open(alpine, "w") as held, mock.patch.dict(K._CASES, clear=True):
+                fcntl.flock(held, fcntl.LOCK_EX)
+                self.assertEqual(list(K.shared(two)), ["debian13", "alpine324"])
+                self.assertIsNone(K.cases("alpine324", wait=False))
+                self.assertEqual(drawn[6:], ["debian13"] * 3)
+            # One drawn already comes first.
+            with mock.patch.dict(K._CASES, clear=True):
+                self.assertEqual(next(K.shared(two)), "debian13")
+            self.assertEqual(file(), one)
+            self.assertEqual(drawn[9:], ["alpine324"] * 3)
 
 
 if __name__ == "__main__":

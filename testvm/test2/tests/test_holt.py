@@ -2859,9 +2859,10 @@ printf 'Name        : %s\\nVersion     : 0.9.2.0\\nStatus      : \\033[1;32m%s\\
           "boot@system:hwclock": "enabled, done since 4s by boot", "boot@system": "enabled, done since 4s by boot",
           "old": "disabled, down"}
 
-    def run_it(self, status, first=None, comm="66-scandir", shell=None):
+    def run_it(self, status, first=None, comm="66-scandir", shell=None, jump=0):
         """BOOTSTATE's (stdout lines, stderr): PID 1 COMM, `66 status NAME`'s Status STATUS[NAME]
-        (FIRST[NAME] on the first call), under SHELL (the first of shells() by default)."""
+        (FIRST[NAME] on the first call), under SHELL (the first of shells() by default), the first
+        sleep taking JUMP s more than it was asked."""
         shell = shell or self.shells()[0]
         text = re.search(r"^BOOTSTATE='(.*?)'$", self.HT1, re.M | re.S)[1]
         with tempfile.TemporaryDirectory() as d:
@@ -2885,7 +2886,7 @@ printf 'Name        : %s\\nVersion     : 0.9.2.0\\nStatus      : \\033[1;32m%s\\
             with open(os.path.join(d, "s", "clock"), "w") as f:
                 f.write("1000\n")
             for n, body in (("66", self.STUB66), ("timeout", 'shift; exec "$@"'), ("date", 'cat "$S/clock"'),
-                            ("sleep", 'c=$(cat "$S/clock"); echo $((c + $1)) >"$S/clock"')):
+                            ("sleep", f'c=$(cat "$S/clock"); [ $c != 1000 ] || c=$((c + {jump})); echo $((c + $1)) >"$S/clock"')):
                 with open(os.path.join(d, "bin", n), "w") as f:
                     f.write(body if body.startswith("#!") else "#!/bin/sh\n" + body + "\n")
                 os.chmod(os.path.join(d, "bin", n), 0o755)
@@ -2929,8 +2930,10 @@ printf 'Name        : %s\\nVersion     : 0.9.2.0\\nStatus      : \\033[1;32m%s\\
                     self.assertEqual(err, "bootstate: waited 2 s for 66\n")
 
     def test_one_with_no_status_is_waited_for_then_down(self):
+        # The first sleep takes 282 s of the clock, the last 18 s go by twos: 2 s a look all the way
+        # was 150 looks of some 30 processes, 34 s of CPU (2026-12-23).
         st = {**self.UP, "sshd": ""}
-        out, err = self.run_it(st)
+        out, err = self.run_it(st, jump=280)
         self.assertEqual(out, ["66", "down sshd"])
         self.assertIn("bootstate: waited 300 s for 66", err)
 

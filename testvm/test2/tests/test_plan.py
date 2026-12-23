@@ -54,7 +54,7 @@ class WorldCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="t2p2-plan-")
-        cls.w = world.World(cls.tmp)
+        cls.w = world.World(cls.tmp, like=world.made())
         cls.base = cls.w.head()
         cls.p_stic = cls.w.plan("SticTest2 rel4 plan")
         cls.r_stic = cls.w.seed(cls.p_stic, age={"stic:freebsd15": 48, "stic:freebsd15-geli": 24,
@@ -752,7 +752,7 @@ class Performance(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = tempfile.mkdtemp(prefix="t2p2-perf-")
-        cls.w = world.World(cls.tmp)
+        cls.w = world.World(cls.tmp, like=world.made())
 
     @classmethod
     def tearDownClass(cls):

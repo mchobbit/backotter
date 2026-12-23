@@ -17,11 +17,15 @@ import shutil
 import signal
 import stat
 import subprocess
+import sys
 import tarfile
 import tempfile
 import time
 import unittest
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import shtools  # noqa: E402
 
 if os.geteuid() == 0:
     raise unittest.SkipTest("BackShot1's tests don't run as root")
@@ -124,6 +128,7 @@ class Case(unittest.TestCase):
         exe(self.t / "bin/scp", '#!/bin/sh\necho "scp" >>"$T/log"\n')
         exe(self.t / "bin/sleep", '#!/bin/sh\n[ ! -x "$T/on-sleep" ] || "$T/on-sleep"\nexit 0\n')
         exe(self.t / "bin/ping", "#!/bin/sh\nexit 1\n")
+        shtools.short_sweep(self.t / "bin")
         exe(self.t / "bin/arp", '#!/bin/sh\ncat "$T/arp" 2>/dev/null\n')
         exe(self.t / "bin/lsblk", '#!/bin/sh\n[ "$*" = "-dno SERIAL" ] || exit 2\ncat "$SERIALS"\n')
         # FreeBSD's, and the stick's mdo.

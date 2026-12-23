@@ -165,6 +165,11 @@ pub fn url_password(url: &str) -> Option<&str> {
 pub struct RestAddress<'a> {
     /// The login, `USER[:PASSWORD]`, as the address holds it.
     pub login: Option<&'a str>,
+    /// The server's name, or its IP address (an IPv6 one without its
+    /// brackets).
+    pub host: &'a str,
+    /// Its port's digits.
+    pub port: Option<&'a str>,
     /// What follows the server's name and port, without its first '/'.
     pub path: &'a str,
 }
@@ -209,22 +214,31 @@ pub fn rest_address(address: &str) -> Result<RestAddress<'_>, &'static str> {
     if host.is_empty() || host.starts_with(':') {
         return Err("an address without a server's name");
     }
-    let port = if let Some(v6) = host.strip_prefix('[') {
+    let (host, port) = if let Some(v6) = host.strip_prefix('[') {
         match v6.split_once(']') {
-            Some((_, "")) => None,
-            Some((_, p)) => Some(
-                p.strip_prefix(':')
-                    .ok_or("more than a port after an IPv6 address")?,
+            Some((h, "")) => (h, None),
+            Some((h, p)) => (
+                h,
+                Some(
+                    p.strip_prefix(':')
+                        .ok_or("more than a port after an IPv6 address")?,
+                ),
             ),
             None => return Err("an IPv6 address without its ']'"),
         }
     } else {
-        host.split_once(':').map(|(_, p)| p)
+        host.split_once(':')
+            .map_or((host, None), |(h, p)| (h, Some(p)))
     };
     if port.is_some_and(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit())) {
         return Err("a port that isn't a number");
     }
-    Ok(RestAddress { login, path })
+    Ok(RestAddress {
+        login,
+        host,
+        port,
+        path,
+    })
 }
 
 /// Whether LOGIN (`USER[:PASSWORD]`) holds only what RFC 3986 allows in a

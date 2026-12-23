@@ -496,6 +496,41 @@ pub fn rest_url_ok(url: &str, password_ok: bool) -> Result<(), String> {
     Ok(())
 }
 
+/// The longest address bko-rescue takes, in bytes (its `cap::LINE`).
+const RESCUE_URL_MAX: usize = 256;
+
+/// Whether bko-rescue can open the repository at URL, one `rest_url_ok`
+/// takes: its `place` (rescue/src/app/repo.rs) takes fewer, and a machine
+/// whose repository it can't open can't be chosen on the stick.  Setup
+/// alone asks: runs go on with an address an earlier setup took.
+///
+/// # Errors
+///
+/// What bko-rescue refuses in it.
+pub fn rescue_opens(url: &str) -> Result<(), String> {
+    let a = bko_holt::repofile::rest_address(url)?;
+    let name_ok = !a.host.is_empty()
+        && !a.host.starts_with('-')
+        && a.host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b".-:_".contains(&b));
+    if !name_ok {
+        return Err("the rescue stick opens only a server whose name is ASCII letters, digits, '.', '-' and '_': give its xn-- form, or its IP address".into());
+    }
+    if a.port
+        .is_some_and(|p| !p.parse::<u16>().is_ok_and(|n| n > 0))
+    {
+        return Err("a port that isn't from 1 to 65535".into());
+    }
+    if url.len() > RESCUE_URL_MAX {
+        return Err(format!(
+            "{} bytes long: the rescue stick opens an address of at most {RESCUE_URL_MAX}",
+            url.len()
+        ));
+    }
+    Ok(())
+}
+
 fn left_out(v: &Value, at: &str) -> Result<LeftOut, String> {
     keys(v, at, &["uuid", "dataset", "path"])?;
     let id = match (v.get("uuid"), v.get("dataset")) {

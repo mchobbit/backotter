@@ -470,6 +470,17 @@ mod tests {
         assert_eq!(place("sftp://bko.backup_1@nas/x").unwrap().host.as_deref(), Some("nas"));
     }
 
+    /// bko-backup's setup takes the rest-server addresses this opens and no
+    /// other (backup/src/config.rs, `rescue_opens`), by the same table.
+    #[test]
+    fn addresses_bko_backup_takes() {
+        let table = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../holt/tests/rest-addresses.txt")).unwrap();
+        for l in table.lines().filter(|l| !l.starts_with('#')) {
+            let (opens, url) = l.split_once(' ').unwrap();
+            assert_eq!(place(url).is_some(), opens == "yes", "{l}");
+        }
+    }
+
     #[test]
     fn sftp_through_opendal() {
         let s = sftp("sftp://bko@nas.local:2222/backotter/lovelace").unwrap();

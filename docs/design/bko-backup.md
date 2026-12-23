@@ -2153,7 +2153,12 @@ this spec left it open:
   hostname (default hostnames repeat).  No store files: the server keeps
   repository files only.  bko-rescue finds it by the stick's system.json
   or a typed address, and asks for a login's password when the address
-  names a user (BB12, open question 16).  Probed at setup and
+  names a user (BB12, open question 16).  Setup refuses an address
+  bko-rescue wouldn't open (`rescue_opens`: over 256 bytes, a server's
+  name with more than ASCII letters, digits, `.`, `-` and `_`, a port
+  not from 1 to 65535; holt/tests/rest-addresses.txt holds it to
+  bko-rescue's own rule); runs go on with one in an earlier config.json.
+  Probed at setup and
   each run through the bundle's rustic-bko (`cat config` against the URL;
   its errors sorted into present, absent and refused), since bko-backup
   has no HTTP or TLS of its own and the machine may have no Python.

@@ -489,6 +489,7 @@ fn check_target(
         TargetAnswer::Rest { url, .. } => {
             // Never the URL as given: a refused one may hold a password.
             config::rest_url_ok(url, false)
+                .and_then(|()| config::rescue_opens(url))
                 .map_err(|e| bad_answer(format!("{}: {e}", url_shown(url))))?;
             Ok(Chosen::Rest { url: url.clone() })
         }
@@ -1724,6 +1725,34 @@ mod tests {
             let e = check_target(&rest(url), &f, &needed).err().unwrap();
             assert!(!e.text.contains("s3"), "{url}: {}", e.text);
             assert!(e.text.contains("m@"), "{url}: {}", e.text);
+        }
+    }
+
+    /// The rest-server addresses setup takes are those bko-rescue opens (a
+    /// table the test of its `place` reads too); a config.json with
+    /// another is still read, and goes on backing up.
+    #[test]
+    fn rest_targets_bko_rescue_opens() {
+        let f = disks::tests::facts();
+        let table = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../holt/tests/rest-addresses.txt"
+        ))
+        .unwrap();
+        for l in table.lines().filter(|l| !l.starts_with('#')) {
+            let (opens, url) = l.split_once(' ').unwrap();
+            let url = url.trim_start();
+            let t = TargetAnswer::Rest {
+                url: url.into(),
+                login_password_file: None,
+            };
+            assert_eq!(check_target(&t, &f, &[]).is_ok(), opens == "yes", "{l}");
+            let kept = format!(
+                r#"{{"format": "bko-backup-config", "schema": 1, "disks": ["SA"], "repository_id": "{}",
+                    "target": {{"kind": "rest", "url": "{url}"}}}}"#,
+                "0".repeat(64)
+            );
+            assert!(Config::parse(&kept).is_ok(), "{l}");
         }
     }
 

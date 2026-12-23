@@ -40,6 +40,9 @@
 //! - run.json also names us (`owner`): while we are open another
 //!   bko-rescue only looks on, from run to run, and wipes, restarts and
 //!   goes on with nothing (QA 4).
+//! - A run's systemd unit is in run.json before systemd is asked for it.
+//!   Until the run has said its pid, a later bko-rescue asks systemd
+//!   whether it runs, and does nothing on a doubt (`earlier_run`).
 //! - What bko-holt warned of, in any of the restore's runs, is on its last
 //!   screen: a warning may be of the next start (QA 6).
 
@@ -80,6 +83,7 @@ pub(crate) const B_ANYWAY: usize = 72;
 pub(crate) const B_FOLLOW: usize = 73;
 pub(crate) const B_FIRST: usize = 74;
 pub(crate) const B_WARNINGS: usize = 75;
+pub(crate) const B_LOOK: usize = 76;
 
 /// The most of the events file read at each look (rescue-tui.md: the
 /// follower reads 4 MiB a tick).
@@ -390,6 +394,8 @@ struct RunFile {
     events: PathBuf,
     stderr: PathBuf,
     pid: Option<u32>,
+    /// The systemd unit it runs in, or was to be started in.
+    unit: Option<String>,
     host: Option<String>,
     steps_left: Option<u64>,
     /// The stages the runs before it did or passed over.
@@ -418,7 +424,8 @@ fn run_file(base: &Path, b: &[u8]) -> Option<RunFile> {
     let mut before = rows("done", Mark::Done);
     before.extend(rows("skipped", Mark::Skipped));
     let (host, steps_left) = (v.get_str("host").map(str::to_string), v.get_u64("steps_left"));
-    Some(RunFile { events, stderr, pid: pid(v.get_u64("pid")), host, steps_left, before, owner, dir })
+    let unit = v.get_str("unit").filter(|u| sys::is_unit_name(u)).map(str::to_string);
+    Some(RunFile { events, stderr, pid: pid(v.get_u64("pid")), unit, host, steps_left, before, owner, dir })
 }
 
 /// F's run: its pid, run.json's (there from a tick after its start on),
@@ -428,6 +435,12 @@ fn load_of(sys: &dyn Sys, f: &RunFile) -> (Option<u32>, bool) {
     let tail = sys.read_tail(&f.events, EVENTS_PER_TICK).unwrap_or_default();
     let (start, ended) = scan_tail(&tail, tail.len() < EVENTS_PER_TICK);
     (f.pid.or(start.and_then(|p| u32::try_from(p).ok())), ended)
+}
+
+/// F's run is in a unit and hasn't said anything yet: its bko-rescue may
+/// still be starting it.
+fn not_begun(sys: &dyn Sys, f: &RunFile) -> bool {
+    f.unit.is_some() && f.pid.is_none() && sys.read_tail(&f.events, 1).is_none_or(|b| b.is_empty())
 }
 
 /// N of a run's `events-N`.
@@ -474,7 +487,7 @@ impl Attached {
 
 /// What a followed restore's bko-rescue did after the run followed.
 enum Other {
-    /// It started this one.
+    /// It started this one, or went while it did (`not_begun`).
     Next(Box<RunFile>),
     /// It is open (its pid), and hasn't started its next yet.
     Between(u32),
@@ -491,10 +504,12 @@ fn other(sys: &dyn Sys, r: &Restore) -> Other {
     let open = a.owner.open(sys);
     let base = sys.run_base();
     let file = sys.read(&base.join(RUN_JSON), RUN_JSON_MAX).and_then(|b| run_file(&base, &b)).filter(|f| f.dir == a.dir);
-    // Try again's runs name their files from 1 again: the pid tells.
+    // Try again's runs name their files from 1 again: the unit tells, or
+    // the pid.
     let last = r.last.as_ref().and_then(|l| l.pid).and_then(|p| u32::try_from(p).ok());
-    let new = |f: &RunFile| r.events.as_ref() != Some(&f.events) || f.pid.or_else(|| load_of(sys, f).0).is_some_and(|p| last.is_some_and(|l| l != p));
+    let new = |f: &RunFile| r.events.as_ref() != Some(&f.events) || r.unit != f.unit || f.pid.or_else(|| load_of(sys, f).0).is_some_and(|p| last.is_some_and(|l| l != p));
     match (file, open) {
+        (Some(f), Some(pid)) if not_begun(sys, &f) => Other::Between(pid),
         (Some(f), _) if new(&f) => Other::Next(Box::new(f)),
         (Some(_), Some(pid)) => Other::Between(pid),
         (_, open) => Other::Over(open),
@@ -520,6 +535,8 @@ pub struct Restore {
     pub last: Option<Follow>,
     pub stderr: Vec<Clean>,
     pub events: Option<PathBuf>,
+    /// The systemd unit of the run started, or followed, last.
+    unit: Option<String>,
     /// Commands a dry run showed, every run's.
     pub would: usize,
     pub cmds: Vec<Clean>,
@@ -550,6 +567,7 @@ impl Restore {
             last: None,
             stderr: Vec::new(),
             events: None,
+            unit: None,
             would: 0,
             cmds: Vec::new(),
             samples: VecDeque::new(),
@@ -1049,7 +1067,9 @@ impl App {
         match &got {
             // Looked at again.
             Other::Between(_) => {}
-            Other::Next(f) if self.follow_run(f).is_ok() => {}
+            // Gone while it started this one: `earlier_run` asks systemd.
+            Other::Next(f) if not_begun(&*self.sys, f) => return Some(self.first_screen()),
+            Other::Next(f) if self.follow_run(f, None).is_ok() => {}
             Other::Next(_) | Other::Over(_) => self.end_with(End::Step { known }),
         }
         None
@@ -1080,6 +1100,16 @@ impl App {
         sys::wipe_file(&events);
         sys::wipe_file(&stderr);
         let how = if dry { How::Child } else { How::Detached };
+        cmd.unit = if dry { None } else { self.sys.new_unit() };
+        if let Some(r) = self.restore.as_mut() {
+            r.unit = cmd.unit.clone();
+        }
+        if cmd.unit.is_some() {
+            // Once systemd is asked it may run, whether or not we are
+            // still here for the answer.
+            self.session.keep = Some(None);
+            self.write_run_json(&events, &stderr, None);
+        }
         match self.sys.start_load(cmd, how, &events, &stderr) {
             Ok(job) => {
                 if job.detached() {
@@ -1107,7 +1137,7 @@ impl App {
                 }
             }
             Err(sys::NotStarted::No(why)) => self.fail_now(s::NOT_STARTED, why),
-            Err(sys::NotStarted::Unsure { unit, why }) => self.may_run(&events, &stderr, &unit, &why),
+            Err(sys::NotStarted::Unsure { unit, why }) => self.may_run(&unit, &why),
         }
     }
 
@@ -1120,11 +1150,9 @@ impl App {
     }
 
     /// systemd doesn't say whether it started the run, in UNIT (WHY: what
-    /// came instead): it may be writing the disks.  Its files are kept, as
-    /// a run's are, and run.json leads the next bko-rescue to them.
-    fn may_run(&mut self, events: &Path, stderr: &Path, unit: &str, why: &str) {
-        self.session.keep = Some(None);
-        self.write_run_json(events, stderr, None);
+    /// came instead): it may be writing the disks.  Its files stay, as a
+    /// run's do, and run.json leads the next bko-rescue to them.
+    fn may_run(&mut self, unit: &str, why: &str) {
         if let Some(r) = self.restore.as_mut() {
             let what = s::may_run(unit, Clean::line(why, cap::PROBLEM).as_str());
             r.end = Some(End::Failed { stage: None, code: "may_run".into(), what, failure: None });
@@ -1240,6 +1268,7 @@ impl App {
             .set("events", events.display().to_string())
             .set("stderr", stderr.display().to_string())
             .set("pid", pid.map(u64::from))
+            .set("unit", r.and_then(|r| r.unit.clone()))
             .set("host", self.host_name())
             .set("install_id", install)
             .set("steps_left", left)
@@ -1530,7 +1559,7 @@ impl App {
             Some(e @ (End::Done | End::Step { .. })) if self.other_open().is_some() => self.end_elsewhere(ui, &e),
             Some(End::Done) if self.opts.dry_run => self.dry_done(ui),
             Some(End::Done) => self.done(ui),
-            Some(End::Failed { code, what, .. }) if code == "may_run" => self.may_be_running(ui, &what),
+            Some(End::Failed { code, what, .. }) if code == "may_run" => self.may_be_running(ui, &what, false),
             Some(End::Restart { next }) => self.restart_to_go_on(ui, &next),
             Some(End::Step { known }) => self.step_done(ui, known),
             Some(e) => self.failure(ui, e),
@@ -1947,14 +1976,19 @@ impl App {
 
     /// `may_run`'s screen: only Shell and Leave, nothing that starts another
     /// restore or turns the computer off.  Shell has the focus, so that an
-    /// Enter typed while systemd was asked doesn't leave.
-    fn may_be_running(&mut self, ui: &mut dyn Ui, text: &str) -> Go {
+    /// Enter typed while systemd was asked doesn't leave.  At a start
+    /// (`earlier_run`) AGAIN: < Look again > first, which asks once more.
+    fn may_be_running(&mut self, ui: &mut dyn Ui, text: &str, again: bool) -> Go {
         let mut m = Message::new(Chrome::new(o(s::SCR_FAILURE), Clean::line(&s::problem_title(s::MAY_RUN_TITLE), cap::LINE)), Clean::text(text, cap::PROBLEM));
         m.buttons = vec![Button::shell(), Button::other(s::BTN_LEAVE, None, B_LEAVE)];
+        if again {
+            m.buttons.insert(0, Button::other(s::BTN_LOOK_AGAIN, None, B_LOOK));
+        }
         m.chrome.keys = Some(o(s::DONE_KEYS));
         loop {
             match ui.message(&m) {
                 Answer::Button(B_LEAVE) => return Go::Exit(1),
+                Answer::Ok(()) | Answer::Button(B_LOOK) if again => return Go::Stay,
                 Answer::Back | Answer::Ok(()) | Answer::Button(_) => {}
                 a => return Go::of(a),
             }
@@ -2330,7 +2364,9 @@ impl App {
 
     /// At start: run.json names a session whose load is still running, or
     /// whose bko-rescue is open and may start another (follow it), or one
-    /// with both gone (its files wiped now).
+    /// with both gone (its files wiped now).  While the load's pid isn't
+    /// known, systemd is asked whether its unit runs.  With no clear
+    /// answer nothing is wiped, and nothing here leads to another restore.
     pub(crate) fn earlier_run(&mut self, ui: &mut dyn Ui) -> Option<Go> {
         let base = self.sys.run_base();
         let at = base.join(RUN_JSON);
@@ -2339,9 +2375,20 @@ impl App {
             let _ = std::fs::remove_file(at);
             return None;
         };
+        let host = f.host.as_deref().map_or_else(|| "this machine".to_string(), |h| Clean::line(h, cap::HOSTNAME).as_str().to_string());
         let (pid, ended) = load_of(&*self.sys, &f);
-        let runs = pid.is_some_and(|p| self.sys.alive(p)) && !ended;
         let open = f.owner.open(&*self.sys);
+        // Its unit, while that is all there is to go by.
+        let mut unit = f.unit.as_deref().filter(|_| pid.is_none() && !ended && open.is_none());
+        if let Some(u) = unit {
+            match self.unit_runs(ui, u) {
+                Ok(Some(true)) => {}
+                Ok(Some(false)) => unit = None,
+                Ok(None) => return Some(self.may_be_running(ui, &s::may_run_yet(&host, u), true)),
+                Err(g) => return Some(g),
+            }
+        }
+        let runs = pid.map_or(unit.is_some(), |p| self.sys.alive(p)) && !ended;
         if !runs && open.is_none() {
             // Unless its bko-rescue started one more before it went.
             if self.sys.read(&at, RUN_JSON_MAX).as_ref() != Some(&b) {
@@ -2351,8 +2398,7 @@ impl App {
             let _ = std::fs::remove_file(at);
             return None;
         }
-        let host = f.host.as_deref().map_or_else(|| "this machine".to_string(), |h| Clean::line(h, cap::HOSTNAME).as_str().to_string());
-        let text = open.map_or_else(|| s::earlier(&host, pid.unwrap_or(0)), |p| s::earlier_open(&host, p));
+        let text = open.map_or_else(|| s::earlier(&host, pid), |p| s::earlier_open(&host, p));
         let mut m = Message::new(Chrome::ours(s::SCR_RESTORE, s::EARLIER_TITLE).first(), Clean::text(&text, cap::PROBLEM));
         m.buttons = vec![Button::other(s::BTN_FOLLOW, None, B_FOLLOW), Button::shell()];
         match ui.message(&m) {
@@ -2361,9 +2407,18 @@ impl App {
         }
         self.restore = None;
         self.warned = Warned::default();
-        self.follow_run(&f).ok()?;
+        self.follow_run(&f, unit).ok()?;
         self.first = Step::Restore;
         Some(Go::Swap(Step::Restore))
+    }
+
+    /// Whether systemd runs UNIT, asked as when it was to start it (sys.rs's
+    /// `start_unit`).  None: it doesn't say, or the start still waits.
+    fn unit_runs(&mut self, ui: &mut dyn Ui, unit: &str) -> Result<Option<bool>, Go> {
+        let Some(ctl) = self.sys.which("systemctl") else { return Ok(None) };
+        let c = sys::ask_unit(&ctl, unit, sys::ASK_SYSTEMD);
+        let out = self.run_job(ui, s::SCR_START, s::CHECK_HOLT_TITLE, o(s::ASKING_SYSTEMD), c)?;
+        Ok(sys::unit_started(&out.stdout))
     }
 
     /// What bko-holt warned of in the runs before run.json F's that weren't
@@ -2373,7 +2428,7 @@ impl App {
         // The runs of a restore tried again count from 1 again.
         let last = self.restore.as_ref().and_then(|r| r.events.as_deref()).and_then(run_no).filter(|&n| n < this).unwrap_or(0);
         for n in last + 1..this {
-            let Ok(mut job) = self.sys.attach(&f.dir.join(format!("events-{n}")), &f.dir.join(format!("stderr-{n}"))) else { return };
+            let Ok(mut job) = self.sys.attach(&f.dir.join(format!("events-{n}")), &f.dir.join(format!("stderr-{n}")), None) else { return };
             let (mut run, mut buf, mut end) = (Follow::new(), Vec::new(), false);
             while !end {
                 buf.clear();
@@ -2385,10 +2440,16 @@ impl App {
     }
 
     /// Follow run.json F's run, from its events' begin: in the Restore
-    /// that followed the one before it, else a new one.
-    fn follow_run(&mut self, f: &RunFile) -> Result<(), String> {
-        let job = self.sys.attach(&f.events, &f.stderr)?;
-        self.warned_before(f);
+    /// that followed the one before it, else a new one.  UNIT: its unit,
+    /// when only systemd says that it runs.  Without that, a run
+    /// `not_begun` is waited for, as its open bko-rescue's next
+    /// (`next_followed`).
+    fn follow_run(&mut self, f: &RunFile, unit: Option<&str>) -> Result<(), String> {
+        let waits = unit.is_none() && not_begun(&*self.sys, f);
+        let job = if waits { None } else { Some(self.sys.attach(&f.events, &f.stderr, unit)?) };
+        if !waits {
+            self.warned_before(f);
+        }
         let now = self.sys.now();
         let r = self.restore.get_or_insert_with(|| {
             let mut r = Restore::new(Vec::new(), &[]);
@@ -2406,9 +2467,12 @@ impl App {
             }
         }
         r.stop_asked = false;
-        r.attached = Some(Attached { dir: f.dir.clone(), steps_left: f.steps_left, owner: f.owner.clone(), open: None, over: false, keys_wiped: false });
-        r.events = Some(f.events.clone());
-        r.run = Some(Run {
+        // The one waited for is still to come too: its wait isn't Done.
+        let steps_left = f.steps_left.map(|n| n.saturating_add(u64::from(waits)));
+        r.attached = Some(Attached { dir: f.dir.clone(), steps_left, owner: f.owner.clone(), open: None, over: false, keys_wiped: false });
+        r.events = (!waits).then(|| f.events.clone());
+        r.unit = f.unit.clone();
+        r.run = job.map(|job| Run {
             job,
             follow: Follow::new(),
             buf: Vec::new(),

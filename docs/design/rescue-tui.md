@@ -2093,10 +2093,16 @@ whole-disk md5 the same before and after, no partition record or lock.
     Before, it was "couldn't be started" each time, and leaving
     bko-rescue wiped a running restore's files.
   - While a detached load runs the session's files are kept for it, and
-    `run.json` beside the sessions names them and its pid; a bko-rescue
+    `run.json` beside the sessions names them, its unit (written before
+    systemd is asked to start it) and, once known, its pid; a bko-rescue
     started again follows it ("A restore is still running", Follow it),
     with no Try again (its arguments were the other session's), and wipes
-    them once it ends, or at once when its pid is gone.  Since 2026-12-23
+    them once it ends, or at once when its pid is gone.  While no pid is
+    known it asks systemd about the unit, as above: one that runs is
+    followed, one that isn't there or failed is gone, and in doubt nothing
+    is wiped and no other restore can be started (rescue-screens.md, 10b).
+    With no unit either (no systemd, or an older bko-rescue's `run.json`)
+    the load counts as gone.  Since 2026-12-23
     `run.json` also says how many runs come after this one (`steps_left`)
     and what those before it did (`done`, `skipped`): the runs to come are
     in the other bko-rescue's memory alone, so a followed run ends in Done

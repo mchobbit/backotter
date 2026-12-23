@@ -2032,7 +2032,10 @@ With three warnings, one of them a command's:
   another restore; bko-rescue started again finds a restore that is
   running, and `systemctl status UNIT` in the shell tells whether it runs.
   It has only < Shell > (the focus) and < Leave bko-rescue >, and the
-  session's files stay for the restore.
+  session's files stay for the restore.  Started again, bko-rescue asks
+  systemd first.  While that still doesn't say, this is its only screen,
+  with < Look again > (the focus) before those two: nothing is wiped, and
+  no other restore can be started.
 - < Try again > runs `status --json`, then `--only STAGE --commit` per
   stage from `next` to `close`.  < Shell > leaves the disks as they are,
   mounted at `/mnt/bko-target`, for a look or `bko-holt load` by hand.
@@ -2139,7 +2142,8 @@ after partitioning".)
   one needs is wiped on a doubt.
 - While it is open, nothing of its session is wiped here, not even at
   `keys_done` (it does that itself): the password, the key files and the
-  layout are what its next run reads.  That run is followed by itself.
+  layout are what its next run reads.  That run is followed by itself,
+  from its first event on: `run.json` names it before it is started.
   When none has started after a second or so the screen above comes, and
   stays until one does.
 - The restore's end while it is open: Done as below, and a step's end
@@ -2152,7 +2156,9 @@ after partitioning".)
   wiped and the usual end screens come: Done, 10b with < First screen >,
   10d with < Go on >.  Whether it is gone is looked at when a run ends,
   while the next one is waited for, and after a Shell: `kill 411` there
-  ends one that can't be got to (an SSH session that hangs, say).
+  ends one that can't be got to (an SSH session that hangs, say).  Gone
+  while it was starting a run, it leads back to the first screen, which
+  asks systemd whether that run is there (10b).
 
 ```text
  BackOtter rescue                                                           Done

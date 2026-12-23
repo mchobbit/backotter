@@ -1774,14 +1774,22 @@ pub const RAW_STDERR: &str = "bko-holt's own standard error:";
 
 // ---- An earlier bko-rescue's restore ----
 pub const EARLIER_TITLE: &str = "A restore is still running";
-pub fn earlier(name: &str, pid: u32) -> String {
-    format!("A restore of {name}, started by an earlier bko-rescue, is still running here (bko-holt, pid {pid}).  It goes on by itself: Follow it shows it, as it was shown.")
+/// PID: its bko-holt's, once that said it.
+pub fn earlier(name: &str, pid: Option<u32>) -> String {
+    let pid = pid.map(|p| format!(", pid {p}")).unwrap_or_default();
+    format!("A restore of {name}, started by an earlier bko-rescue, is still running here (bko-holt{pid}).  It goes on by itself: Follow it shows it, as it was shown.")
 }
 /// The same, with that bko-rescue (pid PID) still open.
 pub fn earlier_open(name: &str, pid: u32) -> String {
     format!("A restore of {name} is open in another bko-rescue on this computer (pid {pid}).  Follow it shows its steps here too, and changes nothing there.")
 }
 pub const BTN_FOLLOW: &str = "Follow it";
+pub const ASKING_SYSTEMD: &str = "Asking systemd whether an earlier restore is running.";
+/// MAY_RUN_TITLE at the next start, while systemd still doesn't say.
+pub fn may_run_yet(name: &str, unit: &str) -> String {
+    format!("An earlier bko-rescue asked systemd to start a restore of {name}.  It may be running now, and writing the disks, or may still start: systemd doesn't say.\n\nDon't turn the computer off.  bko-rescue starts no other restore until this is known.  Look again asks systemd once more, and shows a restore that is running.  In the shell, this tells whether it runs:\n  systemctl status {unit}\n\n{BACKUP_SAFE}")
+}
+pub const BTN_LOOK_AGAIN: &str = "Look again";
 
 // ---- Problems and their help ----
 pub const BACKUP_SAFE: &str = "Your backup is safe: nothing in it has been changed.";
@@ -2105,6 +2113,9 @@ mod tests {
             stop_text("lovelace", true),
             problem_title(MAY_RUN_TITLE),
             may_run("bko-rescue-load-411-1", "no answer in 60 s"),
+            may_run_yet("lovelace", "bko-rescue-load-411-1"),
+            ASKING_SYSTEMD.to_string(),
+            BTN_LOOK_AGAIN.to_string(),
             open_check("/dev/md/1"),
             open_stdin(412),
             row_cant_resize("/", Some("41.7 GB")),
@@ -2117,7 +2128,8 @@ mod tests {
             log_in_ram_short("/run/bko-rescue/restore-logs/20261123T141812Z.log.gz"),
             logs_clock("2000-01-01 00:03:12", "2026-11-23 14:18:12"),
             logs_clock("2000-01-01 00:03:12", "2000-01-01 00:03:12"),
-            earlier("lovelace", 4711),
+            earlier("lovelace", Some(4711)),
+            earlier("lovelace", None),
             step_title("lovelace", true),
             step_text("lovelace", true),
             step_text("lovelace", false),

@@ -70,6 +70,13 @@ struct Seen {
     no_load: Vec<&'static str>,
     /// What start_load gives in place of a load.
     no_start: Option<sys::NotStarted>,
+    /// systemd runs here (`new_unit`, systemctl), and what `systemctl
+    /// show` says, a question each.
+    systemd: Option<VecDeque<String>>,
+    /// run.json as it was when each of the Restore's loads was started.
+    run_json: Vec<String>,
+    /// The unit each load followed was said to run in.
+    attached: Vec<Option<String>>,
     /// bko-holt isn't found for this many lookups (then it is: the
     /// shell fixed PATH).
     holt_hidden: usize,
@@ -595,6 +602,11 @@ impl Fake {
                 seen.console = x.to_string();
                 ok(Vec::new())
             }
+            "systemctl" => {
+                assert!(a.len() == 3 && a[..2] == ["show", "--property=LoadState,ActiveState,Job"], "{a:?}");
+                let said = self.seen.borrow_mut().systemd.as_mut().and_then(VecDeque::pop_front);
+                ok(said.unwrap_or_else(|| panic!("the fake's systemd has no more answers: {a:?}")).into_bytes())
+            }
             "gzip" => {
                 let f = PathBuf::from(a.last().unwrap());
                 let mut gz = b"gzip:".to_vec();
@@ -659,6 +671,8 @@ impl Sys for Fake {
     }
     fn start_load(&mut self, c: Cmd, how: sys::How, _events: &Path, _stderr: &Path) -> Result<Box<dyn sys::Running>, sys::NotStarted> {
         self.seen.borrow_mut().started.push((c.line(), c.env.clone(), how));
+        let now = fs::read_to_string(self.base.join("run.json")).unwrap_or_default();
+        self.seen.borrow_mut().run_json.push(now);
         if let Some(e) = self.seen.borrow().no_start.clone() {
             return Err(e);
         }
@@ -684,7 +698,8 @@ impl Sys for Fake {
         self.seen.borrow_mut().load_pid = pid;
         Ok(Box::new(FakeLoad { lines, exit: Some(exit), stderr, seen: self.seen.clone(), detached: how == sys::How::Detached }))
     }
-    fn attach(&mut self, events: &Path, stderr: &Path) -> Result<Box<dyn sys::Running>, String> {
+    fn attach(&mut self, events: &Path, stderr: &Path, unit: Option<&str>) -> Result<Box<dyn sys::Running>, String> {
+        self.seen.borrow_mut().attached.push(unit.map(str::to_string));
         let mut lines = event_lines(&fs::read(events).map_err(|e| e.to_string())?);
         let pid = lines.front().and_then(|l| crate::json::parse(l).ok()).and_then(|v| v.get_u64("pid"));
         let to_come: Vec<String> = self.seen.borrow_mut().to_come.drain(..).collect();
@@ -696,6 +711,10 @@ impl Sys for Fake {
         let stderr = fs::read(stderr).map_err(|e| e.to_string())?;
         // Not ours to reap: its exit status can't be had.
         Ok(Box::new(FakeLoad { lines, exit: None, stderr, seen: self.seen.clone(), detached: true }))
+    }
+    fn new_unit(&mut self) -> Option<String> {
+        let s = self.seen.borrow();
+        s.systemd.as_ref().map(|_| format!("bko-rescue-load-411-{}", s.started.len() + 1))
     }
     fn alive(&self, pid: u32) -> bool {
         self.seen.borrow().procs.iter().any(|(p, _)| *p == pid)
@@ -749,6 +768,9 @@ impl Sys for Fake {
                 s.holt_hidden -= 1;
                 return None;
             }
+        }
+        if name == "systemctl" {
+            return self.seen.borrow().systemd.as_ref().map(|_| PathBuf::from("/fake/bin/systemctl"));
         }
         self.tools.contains(&name).then(|| PathBuf::from("/fake/bin").join(name))
     }
@@ -1200,8 +1222,8 @@ fn rustics_failures_each_have_their_help() {
             fn start_load(&mut self, c: Cmd, how: sys::How, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, sys::NotStarted> {
                 self.0.start_load(c, how, e, s)
             }
-            fn attach(&mut self, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
-                self.0.attach(e, s)
+            fn attach(&mut self, e: &Path, s: &Path, u: Option<&str>) -> Result<Box<dyn sys::Running>, String> {
+                self.0.attach(e, s, u)
             }
             fn alive(&self, p: u32) -> bool {
                 self.0.alive(p)
@@ -4434,6 +4456,7 @@ fn a_restore_systemd_may_have_started_keeps_its_files() {
     let start = |e: sys::NotStarted, then: &[Reply]| {
         let mut t = restore_t("app-rec-restore", false);
         t.seen.borrow_mut().no_start = Some(e);
+        t.seen.borrow_mut().systemd = Some(VecDeque::new());
         let mut ui = Shots::new(script(&[&to_restore(b"for md1"), then]));
         let end = loop {
             match t.app.run(&mut ui) {
@@ -4450,7 +4473,7 @@ fn a_restore_systemd_may_have_started_keeps_its_files() {
     // systemd doesn't say: the restore may be running, so its files stay
     // for it, and run.json leads the next bko-rescue to them.
     let unsure = sys::NotStarted::Unsure { unit: "bko-rescue-load-411-1".into(), why: "no answer in 60 s".into() };
-    let (ui, end, dir, run_json, _base) = start(unsure, &[Reply::Shell, Back, B(B_LEAVE)]);
+    let (ui, end, dir, run_json, base) = start(unsure, &[Reply::Shell, Back, B(B_LEAVE)]);
     let title = "Problem: the restore may be running";
     assert_eq!((end, ui.titles().iter().filter(|x| *x == title).count()), (Exit::Done(1), 3), "{:?}", ui.titles());
     let p = ui.flat(title, 0);
@@ -4461,7 +4484,22 @@ fn a_restore_systemd_may_have_started_keeps_its_files() {
     let rj = run_json.expect("run.json is there");
     assert!(rj.contains(&dir.display().to_string()) && rj.contains("events-1") && rj.contains("\"pid\":null"), "{rj}");
     assert!(dir.join("k0").exists() && dir.join("password").exists(), "wiped under a restore that may be running");
-    sys::wipe_dir(&dir);
+    // That one asks systemd again: it runs, and is followed to its end.
+    for f in ["events-1", "stderr-1"] {
+        fs::write(dir.join(f), "").unwrap();
+    }
+    let mut next = t_with("stick-three", "lovelace", LINUX, false, |f| f.base = base.0.clone());
+    next.seen.borrow_mut().systemd = Some([String::new(), follow::unit("loaded", "active", "")].into());
+    next.seen.borrow_mut().to_come = follow::events_of(super::plan::STAGES, 6401);
+    let mut ui = Shots::new(script(&[&[P, P, B(super::restore::B_LOOK), P, P, Reply::Quit]]));
+    assert_eq!(next.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles(), [title, "A restore is still running"]);
+    assert!(dir.join("k0").exists() && dir.join("password").exists(), "wiped under a restore that runs");
+    next.seen.borrow_mut().systemd = Some([follow::unit("loaded", "active", "")].into());
+    let mut ui = Shots::new(script(&[&[P, P, B(super::restore::B_FOLLOW), P, B(B_RESTART)]]));
+    assert_eq!(next.app.run(&mut ui), Exit::Done(0));
+    assert_eq!(ui.titles(), ["A restore is still running", "debian13-stack is restored"]);
+    assert!(!dir.exists() && !base.0.join("run.json").exists());
     // It says the unit isn't there: it didn't start, and nothing is kept.
     let no = sys::NotStarted::No("systemd-run: it failed".into());
     let (ui, end, dir, run_json, _base) = start(no, &[Reply::Quit]);

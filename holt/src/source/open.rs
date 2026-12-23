@@ -4372,7 +4372,7 @@ impl<'a> Opener<'a> {
 
     /// The node of the mapping NAME.
     fn node(name: &str) -> String {
-        format!("/dev/mapper/{name}")
+        format!("/dev/mapper/{}", dm_escaped(name))
     }
 
     /// Whether `/` is on D itself, with no layer between.

@@ -5894,6 +5894,11 @@ fn an_old_line_gives_fstab_s_name_for_the_root_to_no_other_volume() {
     let its = format!("cryptroot=UUID={L2} cryptdm=old root=/dev/mapper/old");
     let ways = old_beside_own(&its, alpine);
     assert_eq!(ways_not_as("cryptroot, ", &[], &ways), none);
+    // fstab has the name as device-mapper writes it.
+    let [old_one, own] = [&old[1], hook].map(|l| l.replace("cryptroot", "donn\u{e9}es"));
+    let ways = old_beside_own(&old_one, &own);
+    let got = ways_not_as("donn\u{e9}es, luks-L2", &[ESCAPED_FSTAB], &ways);
+    assert_eq!(got, none);
     // With no line of its own that is read, or one in doubt, the name is
     // nobody's; nor when the other system had this volume as its second.
     let second = format!("{} rd.luks.name={L1}=old", old[1]);
@@ -6147,6 +6152,7 @@ fn a_name_on_the_command_line_is_checked_however_it_is_given() {
     // By the volume's UUID, a tag or a path, for GRUB, systemd-boot and
     // Limine: one that cryptsetup refuses (or that isn't UTF-8) is passed
     // over, and one that device-mapper escapes opens.
+    let node = |name: &str| format!("/dev/mapper/{}", crate::sys::dm_escaped(name));
     let mut wrong = Vec::new();
     let mut check = |name: &str, fstab: (&str, &str), want: &str| {
         for line in [
@@ -6155,6 +6161,7 @@ fn a_name_on_the_command_line_is_checked_however_it_is_given() {
             format!("cryptdevice=PARTUUID=part-1:{name}:allow-discards"),
             format!("cryptdevice=/dev/vda2:{name}"),
             format!("cryptroot=/dev/vda2 cryptdm={name}"),
+            format!("rd.luks.name={L1}={name} root={}", node(name)),
         ] {
             let grub = format!("GRUB_CMDLINE_LINUX=\"{line}\"\n");
             let entry = format!("title Arch\noptions {line} rw\n");

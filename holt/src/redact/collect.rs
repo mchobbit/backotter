@@ -1,6 +1,7 @@
 use crate::json::Value;
 use std::collections::BTreeSet;
 
+use super::passwords::Passwords;
 use super::redactor::Redactor;
 use super::seal::Sealer;
 use super::spans::{
@@ -8,8 +9,8 @@ use super::spans::{
     pattern_spans, user_like, uuid_spans,
 };
 use super::tables::{
-    GENERIC_USERS, GUID_KEYS, HEX_KEYS, HOST_KEYS, LABEL_KEYS, SERIAL_KEYS, STRIP_MIN, TYPE_KEYS,
-    generic_qube, is_b64_key, is_blob_key, is_mbr_partuuid,
+    GENERIC_HOSTS, GENERIC_USERS, GUID_KEYS, HEX_KEYS, HOST_KEYS, LABEL_KEYS, SERIAL_KEYS,
+    STRIP_MIN, TYPE_KEYS, generic_qube, is_b64_key, is_blob_key, is_mbr_partuuid,
 };
 use super::{Ident, Kind};
 
@@ -32,6 +33,11 @@ pub struct Collector {
     /// Every blob's bytes (`_hex`, `_b64` values): a name's stand-in in
     /// binary must not be in one already (`Sealer::standin`).
     pub(super) blobs: Vec<Vec<u8>>,
+    /// bko-holt's own words, lower case (`own_words`).
+    own: BTreeSet<String>,
+    pub(super) passwords: Passwords,
+    /// What the summary never prints (`learn_unlisted`).
+    pub(super) unlisted: BTreeSet<String>,
 }
 
 impl Collector {
@@ -64,6 +70,50 @@ impl Collector {
         self.walk(v, "", "");
     }
 
+    /// bko-holt's own words, from TEXT (its usage), without its examples of
+    /// an address: a repository's login name, server or folder that is one
+    /// is replaced only where it is that (`restic-bko` and `--repo` stay).
+    pub fn own_words(&mut self, text: &str) {
+        let words = text
+            .split_whitespace()
+            .filter(|w| !w.contains("://") && !w.contains('@'))
+            .flat_map(|w| w.split(|c: char| !c.is_ascii_alphabetic()))
+            .filter(|w| w.len() >= 3);
+        self.own.extend(words.map(str::to_ascii_lowercase));
+    }
+
+    /// Whether W is one of them, or a word of a dump's.
+    pub fn own_word(&self, w: &str) -> bool {
+        let l = w.to_ascii_lowercase();
+        self.own.contains(&l) || self.vocab.contains(w) || self.os_words.contains(&l)
+    }
+
+    /// Whether V is a whole value in a dump (a mount point).
+    pub fn dump_value(&self, v: &str) -> bool {
+        self.corpus.contains(&Value::Str(v.to_string()).compact())
+    }
+
+    /// The repositories' passwords, to add one to or to hide in a text.
+    pub fn passwords(&mut self) -> &mut Passwords {
+        &mut self.passwords
+    }
+
+    /// LEARN, but the summary never prints what it learns: it may be a part
+    /// of a password.
+    pub fn learn_unlisted(&mut self, learn: impl FnOnce(&mut Self)) {
+        let known = self.idents.len();
+        learn(self);
+        for id in &self.idents[known..] {
+            if let Ident::Name(_, s)
+            | Ident::Path(_, s)
+            | Ident::Keyed(_, s, _)
+            | Ident::Login(_, s) = id
+            {
+                self.unlisted.insert(s.clone());
+            }
+        }
+    }
+
     /// A value given on the command line or found outside a dump (a
     /// repository URL, a password file): replaced wherever it appears.
     pub fn learn_secret(&mut self, s: &str) {
@@ -91,27 +141,34 @@ impl Collector {
     /// A repository's server HOST and login name USER (crate::sftp:
     /// opendal's `OPENDAL_ENDPOINT` and `OPENDAL_USER` say them apart from
     /// the address): a hostname and a user name, as a dump's are, and one
-    /// too short to be replaced as a word is where it stands as one
-    /// (`Ident::Login`).  An IP address is a secret (no short name); root
-    /// is kept.
+    /// too short to be replaced as a word, or one of bko-holt's own, is
+    /// where it stands as one (`Ident::Login`).  An IP address is a secret
+    /// (no short name); root is kept.
     pub fn learn_login(&mut self, user: Option<&str>, host: Option<&str>) {
         if let Some(h) = host.map(str::trim).filter(|h| !h.is_empty()) {
             if h.contains(':') || h.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
                 self.learn_secret(h);
             } else {
-                self.see_text(h);
-                self.add(Ident::Name(Kind::Hostname, h.to_string()));
+                self.login(Kind::Hostname, h);
                 if let Some((short, _)) = h.split_once('.') {
-                    self.add(Ident::Name(Kind::Hostname, short.to_string()));
+                    self.login(Kind::Hostname, short);
                 }
-                self.add(Ident::Login(Kind::Hostname, h.to_string()));
             }
         }
         if let Some(u) = user.map(str::trim).filter(|u| !u.is_empty() && *u != "root") {
-            self.see_text(u);
-            self.add(Ident::Name(Kind::User, u.to_string()));
-            self.add(Ident::Login(Kind::User, u.to_string()));
+            self.login(Kind::User, u);
         }
+    }
+
+    fn login(&mut self, kind: Kind, name: &str) {
+        self.see_text(name);
+        let l = name.to_ascii_lowercase();
+        // One kept wherever it is (`Sealer::run`) is kept there too.
+        let kept = self.os_words.contains(&l) || GENERIC_HOSTS.contains(&l.as_str());
+        if kept || !self.own.contains(&l) {
+            self.add(Ident::Name(kind, name.to_string()));
+        }
+        self.add(Ident::Login(kind, name.to_string()));
     }
 
     /// A key file named on the command line (--key-file NAME=FILE).
@@ -446,5 +503,15 @@ impl Collector {
     /// The pseudonyms, and what's left as it is.
     pub fn seal(self) -> Redactor {
         Sealer::new(self).run()
+    }
+
+    /// No pseudonyms, the repositories' passwords hidden all the same
+    /// (report-bug's `--no-redact`).
+    pub fn seal_passwords(self) -> Redactor {
+        Self {
+            passwords: self.passwords,
+            ..Self::new()
+        }
+        .seal()
     }
 }

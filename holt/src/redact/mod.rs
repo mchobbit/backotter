@@ -12,7 +12,8 @@
 //! labels such as EFI or swap0).  A recovery key, a secret's value (a
 //! `password=`, `password2=`, `pass=`, `pass2=`, `passwd=`, `passphrase=`
 //! or `secret=` item, LILO's or a mount's, in its `KEY=VALUE`, `--KEY
-//! VALUE` and `"KEY": "VALUE"` forms; a URL's password; a CIFS user name's
+//! VALUE` and `"KEY": "VALUE"` forms; a URL's password, and a repository's
+//! or its start wherever it stands (`Passwords`); a CIFS user name's
 //! `%PASS`), and a network mount's whole options field
 //! (`scrub::is_network_mount`) are never in a report, `--no-redact` or not.
 //! load hides the same in everything it prints and logs
@@ -27,6 +28,7 @@
 use crate::json::Value;
 
 mod collect;
+mod passwords;
 mod redactor;
 mod scrub;
 mod seal;
@@ -36,6 +38,7 @@ mod spans;
 mod tables;
 
 pub use collect::Collector;
+pub use passwords::Passwords;
 pub use redactor::Redactor;
 pub use scrub::{
     MOUNT_OPTIONS_MARK, PASSWORD_MARK, RECOVERY_KEY_MARK, scrub_passwords, scrub_recovery_keys,
@@ -133,7 +136,8 @@ enum Edge {
     Login,
     /// A word that is its server there: after `//` or `@`, or where ssh's
     /// errors name it ("connect to host HOST port 22", "No ED25519 host
-    /// key is known for [HOST]:2222").
+    /// key is known for [HOST]:2222", "Permanently added 'HOST' ...") or an
+    /// archiver's ("lookup HOST: no such host").
     Server,
 }
 
@@ -161,15 +165,28 @@ impl Edge {
                             "\"OPENDAL_USER\", \"",
                         ])
                 }
-                Self::Server => after(&[
-                    "//",
-                    "@",
-                    "to host ",
-                    "hostname ",
-                    "known for ",
-                    "key for ",
-                    "Connection to ",
-                ]),
+                Self::Server => {
+                    after(&[
+                        "//",
+                        "@",
+                        "to host ",
+                        "hostname ",
+                        "known for ",
+                        "key for ",
+                        "Connection to ",
+                        "Timeout, server ",
+                        "-R \"",
+                        "lookup ",
+                        "valid for ",
+                        "valid for name \"",
+                        "valid for name \\\"",
+                        ", not ",
+                        "to match ",
+                    ]) || after(&["'"])
+                        && [&b"'"[..], b",", b"]", b" ("]
+                            .iter()
+                            .any(|s| b[i + len..].starts_with(s))
+                }
                 _ => true,
             }
     }

@@ -1,6 +1,7 @@
 use super::redactor::Redactor;
 use super::scrub::contains_word;
 use super::seal::Sealer;
+use super::spans::is_alnum;
 use super::tables::{GENERIC_LABELS, release_label, sysupdate_slot_label};
 use super::{Edge, Entry, Kind, Sub};
 use crate::report::udev_encode;
@@ -344,14 +345,21 @@ impl Sealer {
             self.next("secret", |n| vec![format!("REDACTED{n}")])[0].clone()
         };
         self.entry(kind, orig, &pseudo);
-        self.sub(orig, &pseudo, Edge::Any);
-        self.quoted(orig, &pseudo, Edge::Any);
+        // `part`, a repository, isn't in `partition`.
+        let edge = if orig.bytes().all(is_alnum) {
+            Edge::Word
+        } else {
+            Edge::Any
+        };
+        self.sub(orig, &pseudo, edge);
+        self.quoted(orig, &pseudo, edge);
         self.name_bin(orig, &pseudo);
     }
 
     /// `sub` for ORIG as it is between a shell's single quotes and in a
-    /// JSON string (or `{:?}`'s), where a quote or a backslash in it is
-    /// written another way: how a report has load's arguments.
+    /// JSON string (or `{:?}`'s, or in one that holds one), where a quote or
+    /// a backslash in it is written another way: how a report has load's
+    /// arguments.
     fn quoted(&mut self, orig: &str, pseudo: &str, edge: Edge) {
         let json = |s: &str| {
             let mut j = String::new();
@@ -361,6 +369,7 @@ impl Sealer {
         let shell = |s: &str| s.replace('\'', "'\\''");
         self.text_form(shell(orig), shell(pseudo), edge);
         self.text_form(json(orig), json(pseudo), edge);
+        self.text_form(json(&json(orig)), json(&json(pseudo)), edge);
     }
 
     /// A value too short to replace wherever it appears (an sftp folder,
@@ -391,24 +400,34 @@ impl Sealer {
     }
 
     /// A repository's login name or server ORIG where it stands as one,
-    /// with the pseudonym `name` gave it; one kept everywhere has none.
+    /// with the pseudonym `name` gave it, or a new one (one of bko-holt's
+    /// own words has no `Ident::Name`); one kept everywhere has none.
     pub(super) fn login(&mut self, kind: Kind, orig: &str) {
-        let entry = |e: &&Entry| e.kind == kind && e.original == orig;
-        if let Some(p) = self
-            .r
-            .entries
-            .iter()
-            .find(entry)
-            .map(|e| e.pseudonym.clone())
-        {
-            let edge = if kind == Kind::User {
-                Edge::Login
-            } else {
-                Edge::Server
-            };
-            self.sub(orig, &p, edge);
-            self.quoted(orig, &p, edge);
+        if self.r.kept.iter().any(|(k, w, _)| *k == kind && w == orig) {
+            return;
         }
+        let (edge, tag) = if kind == Kind::User {
+            (Edge::Login, "user")
+        } else {
+            (Edge::Server, "host")
+        };
+        let entry = |e: &&Entry| e.kind == kind && e.original == orig;
+        let known = self.r.entries.iter().find(entry);
+        let p = if let Some(e) = known {
+            e.pseudonym.clone()
+        } else {
+            let p = self.next(tag, |n| vec![format!("{tag}{n}")])[0].clone();
+            self.entry(kind, orig, &p);
+            p
+        };
+        self.sub(orig, &p, edge);
+        // `HYRULE\zelda` is no word, wherever it stands.
+        let edge = if orig.contains('\\') {
+            Edge::Word
+        } else {
+            edge
+        };
+        self.quoted(orig, &p, edge);
     }
 
     /// A string to strip: `stripped1`, `stripped2`... anywhere it appears.

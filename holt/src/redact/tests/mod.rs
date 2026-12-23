@@ -11,6 +11,7 @@ mod collect;
 mod forms;
 mod inverse;
 mod kept;
+mod passwords;
 mod scrub;
 
 fn dump() -> Value {

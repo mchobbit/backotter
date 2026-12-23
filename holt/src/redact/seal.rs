@@ -413,6 +413,8 @@ impl Sealer {
                 .then_with(|| a.from.cmp(&b.from))
         });
         self.r.bin.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        self.r.passwords = std::mem::take(&mut self.c.passwords);
+        self.r.unlisted = std::mem::take(&mut self.c.unlisted);
         self.r.index();
         self.r
     }

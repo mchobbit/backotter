@@ -651,16 +651,20 @@ they fail.
 It's redacted unless `--no-redact` (`src/redact.rs`).  Every hostname,
 machine-id, UUID and GUID (ZFS's too), serial number and WWID, label, user
 name (from /home and Ubuntu's USERDATA datasets), key-file path, MAC address,
-MBR disk signature, hostid, repository (its server, login name and folder
-too), password-file and ssh-key path gets a
-pseudonym, the same one in every form it takes: upper and lower case, with
-and without dashes, md's colon form, device-mapper's doubled dashes, GPT's
+MBR disk signature, hostid, repository (its server, with the names in its
+certificate, its login name and folder too), password-file and ssh-key path
+gets a pseudonym, the same one in every form it takes: upper and lower case,
+with and without dashes, md's colon form, device-mapper's doubled dashes, GPT's
 mixed-endian bytes inside EFI load options and boot code.  Sizes, offsets,
 feature flags, partition and filesystem types, kernel device names, models,
 pool, VG and LV names and the topology stay, and so do names that identify
 no one (installers' default hostnames, labels such as EFI or swap0); the
-command prints both lists.  Compressed parts of boot code (GRUB's core.img)
-are left as they are.
+command prints both lists.  A repository's name that is one of the report's
+own words (a login `restic`, a folder `partitions`) is replaced only where it
+is that.  A repository's password is `REDACTED` wherever the report has it, or
+a part of it, and in the `command:` line so is what may be one (the value of
+a flag `load` doesn't know), `--no-redact` or not.  Compressed parts of boot
+code (GRUB's core.img) are left as they are.
 
 The plan in the report is the redacted layout's own, checked against the
 original's: mapped back through the pseudonyms it must be the same, byte for

@@ -685,13 +685,27 @@ pub fn repo_redacted(repo: &str) -> String {
 /// `repo_redacted`'s rule for each `SCHEME://`, not only the first (a
 /// load.log line, a command as `Cmd::shell` writes it, an archiver's
 /// stderr: ext-audit 006).  In text a URL's authority ends at its first
-/// `/`, and, as `url_authority_end` says, at its closing quote when the
-/// URL's word opens with one (`{:?}`'s and Go's `%q`'s `"`, a shell's
-/// `'`), else at white space or `"`: a password typed with a space or a
-/// quote in it (rustic-bko takes one, percent-encoding it) is redacted
-/// whole where it is quoted.  TEXT with no such URL is given back as it
-/// is.
+/// `/`, and, as `url_end` says, at its closing quote when the URL's word
+/// opens with one (`{:?}`'s and Go's `%q`'s `"`, a shell's `'`), else at
+/// white space or `"`: a password typed with a space or a quote in it
+/// (rustic-bko takes one, percent-encoding it) is redacted whole where it
+/// is quoted.  A `/` in it ends the authority too early: its start is then
+/// where a port belongs, and in Go's own words for that (`url_password`,
+/// `wrong_url_parts`; review of QA 30).  TEXT with no such URL is given
+/// back as it is.
 pub fn text_repo_redacted(text: &str) -> std::borrow::Cow<'_, str> {
+    urls_redacted(text, false)
+}
+
+/// `text_repo_redacted` for a bug report, which is public: a password goes
+/// on to the last `@` in the URL, what may be a port (`https://u:12/34@h`)
+/// or a server (`https://u:p@1/2@h`) before that too, though the `@` may be
+/// the path's (`sftp://h:22/a@b`).
+pub fn text_repo_redacted_all(text: &str) -> std::borrow::Cow<'_, str> {
+    urls_redacted(text, true)
+}
+
+fn urls_redacted(text: &str, all: bool) -> std::borrow::Cow<'_, str> {
     let mut out = String::new();
     // TEXT's bytes before DONE are in OUT; the next `://` is looked for
     // from AT.
@@ -699,48 +713,140 @@ pub fn text_repo_redacted(text: &str) -> std::borrow::Cow<'_, str> {
     let mut at = 0;
     while let Some(i) = text[at..].find("://") {
         let start = at + i + 3;
-        let rest = &text[start..];
-        let end = url_authority_end(text, at, at + i, start) - start;
-        let userinfo = rest[..end].rsplit_once('@').map(|(u, _)| u);
-        if let Some((userinfo, user)) =
-            userinfo.and_then(|u| u.split_once(':').map(|(user, _)| (u, user)))
-        {
-            // Up to and with the colon after the user name.
-            out.push_str(&text[done..=start + user.len()]);
+        if let Some((from, to)) = url_password(text, at, at + i, all) {
+            out.push_str(&text[done..from]);
             out.push_str("REDACTED");
-            done = start + userinfo.len();
+            done = to;
         }
         // On from this `://`: a quoted authority's span can run up to the
         // next URL's `//`.
         at = done.max(start);
     }
-    if done == 0 {
-        return std::borrow::Cow::Borrowed(text);
+    let urls = if done == 0 {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        out.push_str(&text[done..]);
+        std::borrow::Cow::Owned(out)
+    };
+    match wrong_url_parts(&urls) {
+        Some(t) => std::borrow::Cow::Owned(t),
+        None => urls,
     }
-    out.push_str(&text[done..]);
-    std::borrow::Cow::Owned(out)
 }
 
-/// Where in TEXT the authority of the URL whose `://` is at SEP (its
-/// authority from START) ends, for `text_repo_redacted`.  Always at a `/`
-/// or a line's end.  Else by the quote the URL's word opens with (the
-/// nearest `"` or `'` before SEP, after FROM, the last URL's end, with no
-/// white space between):
+/// Where in TEXT the password of the URL whose `://` is at SEP is, FROM
+/// the last URL's end on.  In an authority with an `@`: from after its
+/// first colon to its last `@` (the URL's last if ALL).  With none, a port
+/// follows the colon: what can't be one (or, if ALL, may, with an `@` after
+/// it in the URL) is the start of a password that has a `/` in it, or a `#`
+/// or `?`, where Go quotes no more of the URL.  That one ends at the last
+/// `@` of the URL's word, else, for a space in it with no quotes around the
+/// URL, at the next `@` in its line, else with the word.
+fn url_password(text: &str, from: usize, sep: usize, all: bool) -> Option<(usize, usize)> {
+    let start = sep + 3;
+    let opener = url_opener(text, from, sep);
+    let authority = &text[start..url_end(text, opener, start, false)];
+    let end = url_end(text, opener, start, true);
+    if let Some((userinfo, _)) = authority.rsplit_once('@') {
+        let pw = start + userinfo.find(':')? + 1;
+        let last = text[pw..end].rfind('@').filter(|_| all);
+        return Some((pw, last.map_or(start + userinfo.len(), |k| pw + k)));
+    }
+    // An IPv6 address's colons; an image's or a branch's name.
+    let v6 = |h: &str| h.parse::<std::net::Ipv6Addr>().is_ok();
+    if authority.starts_with('[')
+        || v6(authority)
+        || authority.rsplit_once(':').is_some_and(|(h, _)| v6(h))
+        || ["docker", "ostree"]
+            .iter()
+            .any(|s| text[..sep].ends_with(s))
+    {
+        return None;
+    }
+    let (host, port) = authority.split_once(':')?;
+    let pw = start + host.len() + 1;
+    let at = text[pw..end].rfind('@').map(|k| pw + k);
+    // Nothing, or digits, and then what a text goes on with.
+    let rest = port.trim_start_matches(|c: char| c.is_ascii_digit());
+    let port_like = if rest.len() == port.len() {
+        rest.is_empty()
+            || rest.starts_with(['"', '\'', '`', '\\', ',', ';', '.', ')', ']', '}', '>'])
+    } else {
+        !rest.starts_with(char::is_alphanumeric)
+    };
+    // `HOST:PORT` in a usage text, and a password redacted before (the
+    // text cut in it, maybe).
+    let said = port.trim_end_matches(']').eq_ignore_ascii_case("port")
+        || port.starts_with("REDACTED")
+        || "REDACTED".starts_with(port)
+            && matches!(text[pw + port.len()..].chars().next(), None | Some('"'));
+    if at.is_none() && (port_like || said) || port_like && !all {
+        return None;
+    }
+    let line = text[end..].split(['\n', '"']).next().unwrap_or("");
+    let line = line.split("://").next().unwrap_or("");
+    let next = line.find('@').filter(|_| opener.is_none());
+    Some((
+        pw,
+        at.or(next.map(|k| end + k))
+            .unwrap_or(pw + text[pw..end].trim_end_matches('\\').len()),
+    ))
+}
+
+/// TEXT with what Go's url.Parse says is wrong in a URL as `REDACTED`:
+/// `invalid port ":s3c" after host`, `invalid URL escape "%cr"`.  It is a
+/// part of the password where that has a `/`, `#` or `?`, or a `%`.  None
+/// for a TEXT without those words.
+fn wrong_url_parts(text: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut done = 0;
+    for (i, _) in text.match_indices("invalid ") {
+        let said = &text[i + "invalid ".len()..];
+        let Some(rest) = said
+            .strip_prefix("port ")
+            .or_else(|| said.strip_prefix("URL escape "))
+        else {
+            continue;
+        };
+        // Its quotes, escaped where the whole is in a JSON string.
+        let quote = text.len() - rest.trim_start_matches('\\').len();
+        if !text[quote..].starts_with('"') || quote < done {
+            continue;
+        }
+        let from = quote + 1 + usize::from(text[quote + 1..].starts_with(':'));
+        let end = url_end(text, Some((quote, '"')), from, true);
+        out.push_str(&text[done..from]);
+        out.push_str("REDACTED");
+        done = from + text[from..end].trim_end_matches('\\').len();
+    }
+    (done > 0).then(|| out + &text[done..])
+}
+
+/// The quote the word of the URL whose `://` is at SEP opens with, and
+/// where: the nearest `"` or `'` before SEP, after FROM, the last URL's
+/// end, with no white space between.
+fn url_opener(text: &str, from: usize, sep: usize) -> Option<(usize, char)> {
+    text[from..sep]
+        .char_indices()
+        .map(|(i, c)| (from + i, c))
+        .rev()
+        .find(|&(_, c)| c.is_whitespace() || c == '"' || c == '\'')
+        .filter(|&(_, c)| c == '"' || c == '\'')
+}
+
+/// Where in TEXT the authority of a URL (from START) ends, for
+/// `url_password`, or the URL's word if WHOLE.  Always at a line's end, and
+/// the authority at a `/`.  Else by OPENER, the quote its word opens with
+/// (`url_opener`):
 /// - `"`, after K backslashes (K is 1 in a JSON string's `\"`): at the
 ///   first `"` after no more than K backslashes; one after more is a quote
 ///   escaped inside the string (`{:?}`'s and `%q`'s `\"`, JSON's `\\\"`).
 /// - `'` (`shell_quote`): at the first `'` that doesn't begin `'\''` (in
 ///   a JSON string `'\\''`), the shell's quote inside a quoted word.
 /// - none: at white space or `"`.
-fn url_authority_end(text: &str, from: usize, sep: usize, start: usize) -> usize {
+fn url_end(text: &str, opener: Option<(usize, char)>, start: usize, whole: bool) -> usize {
     let b = text.as_bytes();
     let backslashes = |k: usize| b[..k].iter().rev().take_while(|&&c| c == b'\\').count();
-    let opener = text[from..sep]
-        .char_indices()
-        .map(|(i, c)| (from + i, c))
-        .rev()
-        .find(|&(_, c)| c.is_whitespace() || c == '"' || c == '\'')
-        .filter(|&(_, c)| c == '"' || c == '\'');
     // The length of the shell's `'\''` at E (`'\\''` in a JSON string),
     // or 0.
     let inner_quote = |e: usize| {
@@ -749,7 +855,7 @@ fn url_authority_end(text: &str, from: usize, sep: usize, start: usize) -> usize
     };
     let mut e = start;
     while let Some(c) = text[e..].chars().next() {
-        let end = c == '/'
+        let end = (c == '/' && !whole)
             || c == '\n'
             || match opener {
                 Some((q, '"')) => c == '"' && backslashes(e) <= backslashes(q),
@@ -2725,6 +2831,79 @@ mod tests {
             back.get_str("text"),
             Some("parse \"https://u:REDACTED@h/r\": invalid; 'sftp://a:REDACTED@h/'")
         );
+    }
+
+    /// A password with a `/`, `#` or `?` in it, where a URL's authority
+    /// ends (review of QA 30): redacted whole, and so is its start where Go
+    /// says that it is no port, or a bad escape in it.  A port, IPv6, an
+    /// image's name and a usage text's placeholder stay; only
+    /// `text_repo_redacted_all` takes a port or a server before a later `@`
+    /// for a part of a password.
+    #[test]
+    fn text_repo_redacted_authority_ends_early() {
+        let said = |t: &str| format!("Fatal: parse {t} after host");
+        let json = |t: &str| crate::json::Value::Str(t.into()).compact();
+        for (t, want) in [
+            (
+                "--repo rest:https://u:pa/ss@h:80/r --commit",
+                "--repo rest:https://u:REDACTED@h:80/r --commit",
+            ),
+            (
+                "at `https://u:pa/s@s/x@h/r`. Please",
+                "at `https://u:REDACTED@h/r`. Please",
+            ),
+            (
+                "'https://u:p/a s'\\''s@h/r' x",
+                "'https://u:REDACTED@h/r' x",
+            ),
+            (
+                "# latest of rest:https://u:pa ss@h/r, with",
+                "# latest of rest:https://u:REDACTED@h/r, with",
+            ),
+            (
+                &said("\"https://u:pa/ss@h/r/\": invalid port \":pa\""),
+                &said("\"https://u:REDACTED@h/r/\": invalid port \":REDACTED\""),
+            ),
+            (
+                &said("\"https://u:p\\\"a\": invalid port \":p\\\"a\""),
+                &said("\"https://u:REDACTED\": invalid port \":REDACTED\""),
+            ),
+            (
+                "\"https://u:p%zz@h\": invalid URL escape \"%zz\"",
+                "\"https://u:REDACTED@h\": invalid URL escape \"REDACTED\"",
+            ),
+            ("lookup https://u:pa: no", "lookup https://u:REDACTED no"),
+        ] {
+            for (t, want) in [(t.to_string(), want.to_string()), (json(t), json(want))] {
+                assert_eq!(text_repo_redacted(&t), want, "{t}");
+                assert_eq!(text_repo_redacted_all(&want), want);
+            }
+        }
+        for t in [
+            "https://h:8000/r, https://h:80: refused, 'https://h:80', https://h:",
+            "http://[fd00::7]:80/a@b http://fd00::7/x@y",
+            "docker://quay.io:tag/a@b ostree-image:docker://quay.io/x:tag",
+            "sftp://[USER@]HOST[:PORT]/PATH https://HOST:PORT/x",
+            "https://u:REDACTED@h https://u:REDACTED https://u:RED",
+        ] {
+            assert_eq!(text_repo_redacted(t), t);
+            assert_eq!(text_repo_redacted_all(t), t);
+        }
+        for (t, want, all) in [
+            (
+                "https://u:12/34@h/r sftp://h:22/a@b",
+                "https://u:12/34@h/r sftp://h:22/a@b",
+                "https://u:REDACTED@h/r sftp://h:REDACTED@b",
+            ),
+            (
+                "https://u:p@s/x@h/r http://u@h/a@b",
+                "https://u:REDACTED@s/x@h/r http://u@h/a@b",
+                "https://u:REDACTED@h/r http://u@h/a@b",
+            ),
+        ] {
+            assert_eq!(text_repo_redacted(t), want);
+            assert_eq!(text_repo_redacted_all(t), all);
+        }
     }
 
     /// OG4 cnames-2: an fstab or crypttab entry the dump marks `ambiguous`

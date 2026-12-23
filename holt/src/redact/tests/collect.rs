@@ -125,6 +125,18 @@ fn a_login_and_a_server_where_they_stand() {
             "Host key for host2 has changed",
         ),
         (
+            "host 'storage (192.0.2.7)' can't, added 'storage' (ED25519), 'storage,192.0.2.7'",
+            "host 'host2 (192.0.2.7)' can't, added 'host2' (ED25519), 'host2,192.0.2.7'",
+        ),
+        (
+            "lookup storage: no. ssh-keygen -R \"storage\". Timeout, server storage not responding.",
+            "lookup host2: no. ssh-keygen -R \"host2\". Timeout, server host2 not responding.",
+        ),
+        (
+            "certificate is valid for storage, x, not storage; not valid for name \\\"storage\\\"",
+            "certificate is valid for host2, x, not host2; not valid for name \\\"host2\\\"",
+        ),
+        (
             "no room for storage on the host, //bko/x",
             "no room for storage on the host, //bko/x",
         ),

@@ -1931,8 +1931,15 @@ in the environment, in a document or in an event.  Only their paths do.
    every `--json` line gets the same redaction once more
    (`jsonout::line`).  A quoted URL (`{:?}`'s and Go's `"..."`, a
    shell's `'...'`, a JSON string of either) ends at its closing quote,
-   so a password typed with a space or a quote in it is redacted whole;
-   an argument that is a URL is redacted whole in `last-load.json`.
+   so a password typed with a space or a quote in it is redacted whole.
+   So is one with a `/`, `#` or `?` in it, where a URL's server part
+   ends, and its start where Go says what is wrong with it (`invalid
+   port ":…" after host`, `invalid URL escape "%…"`; review of QA 30).
+   An argument that is a URL is redacted whole in `last-load.json`, as is
+   one in several arguments (a password with a space, no quotes around
+   it); only one that may have no password (`https://nas:80/a@b`: a
+   server, its port and a folder) is as given there, for report-bug,
+   which hides it.
    The plan text mode prints still shows `--repo` as
    given: it is the user's own command line, to run by hand.
 10. **Core dumps:** under `--json` bko-holt sets `RLIMIT_CORE` to 0 for
@@ -3039,6 +3046,28 @@ once.
   point stay; on another line that names such a type as a word (findmnt
   with more columns), each list of options (`a=b,c`) is.  load's own
   output and log hide the same (Common rules).
+- The password in an address among the reported run's own arguments is
+  `REDACTED` wherever the report, its summary or its notes have it,
+  `--no-redact` or not (`redact::Passwords`; review of QA 30).  It is
+  found by its place, after the login name and before the server, and
+  never replaced as a word: one that is a word of the report's too would
+  be told by the gaps.  So is its start where a URL's server part ends at
+  a `/`, `#` or `?`: the archivers and ssh then take the login name for
+  the server, and digits for its port (`connect to host USER port 1234`).
+  An address that can be read in two ways (`https://nas:80/a@b`: a login
+  and its password, or a server, its port and a folder) is read in both,
+  and the summary doesn't print what that teaches.  `--repo`'s value may
+  lack its scheme, or a slash of it (`zelda:PASSWORD@hyrule:/castle`,
+  `https:/zelda:...`).  In the `command:` line and the plan's, the value
+  of a flag load doesn't know (`-p PASSWORD`) and a second layout file are
+  `REDACTED`, unless it is a `.json` file, a device or an address with its
+  scheme; so are they where load refuses them.
+- A repository's login name, server or folder, or a relative key file's
+  name, that is a word of bko-holt's help or of the dump's is replaced
+  only where it stands as that (`restic@`, `//repo.`, `'storage'`,
+  `--ssh-key disk`; review of QA 30): `restic-bko`, `--repo` and the JSON
+  keys stay.  The names a certificate error lists (`valid for A, not B`)
+  are hostnames, the server's own.
 
 ## What each screen needs, and where it comes from
 
@@ -7737,9 +7766,10 @@ Built 2026-12-07 (RT10N_FIX).
     is refused.  `report-bug` takes `--ssh-key`'s and `OPENDAL_KEY`'s
     paths as key files and a repository's host and login name (root
     kept) as a hostname and a user name, its folder as a secret when 8
-    characters or more (a shorter one only where it is named as
-    `OPENDAL_ROOT`: `OPENDAL_ROOT=R` and the env pair, e8943e2a, or
-    follows its host), from any address (`rest:` and restic's `sftp:`
+    characters or more (a shorter one, or a word of the report's own, only
+    where it is named as `OPENDAL_ROOT`: `OPENDAL_ROOT=R` and the env
+    pair, e8943e2a, or follows its host), from any address (`rest:` and
+    restic's `sftp:`
     too, percent-encoded or not) and from the `OPENDAL_*` variables
     alone: in the documents, the logs and the run's own arguments,
     `--flag VALUE` or `--flag=VALUE`, whether load takes them or not

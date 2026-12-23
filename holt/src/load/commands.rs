@@ -7225,6 +7225,10 @@ pub(crate) const F2FS_SETTABLE: [&str; 13] = [
     "ro",
 ];
 
+/// The most mkfs.f2fs makes: it refuses a bigger device ("F2FS can support
+/// 16TB at most!!!"), unless it's told to use fewer of its sectors.
+pub(crate) const F2FS_MOST: u64 = 16 << 40;
+
 pub fn mkfs_f2fs(dev: &str, c: &Value) -> Vec<String> {
     let feats: Vec<String> = c
         .get("features")
@@ -7526,6 +7530,19 @@ impl Builder<'_> {
         .any(|(list, key)| names(list, key))
     }
 
+    /// Whether SRC goes on a device mkfs.f2fs refuses to fill (`F2FS_MOST`):
+    /// its target where SRC is a whole disk, else as big as the layout says,
+    /// which `--fit` may have grown.
+    fn past_f2fs_most(&self, src: &str) -> bool {
+        let target = &self.names.mapping.target_bytes;
+        target
+            .iter()
+            .find(|(d, _)| d == src)
+            .map(|&(_, b)| b)
+            .or_else(|| self.layout.device(src).and_then(|d| num(d, "size_bytes")))
+            .is_some_and(|b| b > F2FS_MOST)
+    }
+
     fn format(&mut self) -> Vec<Cmd> {
         let mut out = Vec::new();
         let mut btrfs_done: Vec<String> = Vec::new();
@@ -7742,8 +7759,14 @@ impl Builder<'_> {
                     out.push(Cmd::read_back(&dev, &c));
                 }
                 "f2fs" => {
+                    let mut argv = mkfs_f2fs(&dev, &c);
+                    if self.past_f2fs_most(&src) {
+                        let at = argv.len() - 1;
+                        argv.splice(at..at, ["-w".to_string(), "512".into()]);
+                        argv.push((F2FS_MOST / 512).to_string());
+                    }
                     out.push(Cmd {
-                        argv: mkfs_f2fs(&dev, &c),
+                        argv,
                         why: Some(why),
                         ..Cmd::default()
                     });

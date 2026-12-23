@@ -10008,6 +10008,78 @@ fn f2fs() {
     );
 }
 
+/// mkfs.f2fs refuses a device of over 16 TiB ("F2FS can support 16TB at
+/// most!!!") unless it's told how much of it to use (QA 53): on a partition
+/// `--fit` grew past that, or a whole disk that is bigger here, it is told
+/// 16 TiB, the size the fit records; on a smaller one nothing, as ever.
+#[test]
+fn f2fs_on_a_device_of_over_16_tib() {
+    use crate::load::fit::{By, Target, fit_each};
+    const TIB: u64 = 1 << 40;
+    let j = std::fs::read_to_string(format!(
+        "{}/tests/corpus/aerynos/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let words = |b: &Built| {
+        let c = b
+            .stage(Stage::Format)
+            .iter()
+            .find(|c| c.argv.first().is_some_and(|a| a == "mkfs.f2fs"));
+        c.unwrap().argv.join(" ")
+    };
+    let mkfs = |j: &str| words(&built_from(j, &[]));
+    let as_ever = mkfs(&j);
+    assert!(as_ever.ends_with(" /dev/vdb3"), "{as_ever}");
+    let told = format!(
+        "{} -w 512 /dev/vdb3 34359738368",
+        as_ever.strip_suffix(" /dev/vdb3").unwrap()
+    );
+    for (disk, want, blocks) in [(16 * TIB, &as_ever, None), (18 * TIB, &told, Some(1 << 32))] {
+        let to = Target {
+            disk: "vda".into(),
+            path: "/dev/vdb".into(),
+            size_bytes: disk,
+        };
+        let f = fit_each(&crate::json::parse(&j).unwrap(), &[(to, By::Fill)]);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        let v = f.v.unwrap();
+        assert_eq!(&mkfs(&v.compact()), want);
+        let p = v.at(&["storage", "disks", "0", "partitions", "2"]).unwrap();
+        assert_eq!(
+            num(p.get("content").unwrap(), "blocks"),
+            blocks.or(num(p, "size_bytes").map(|b| b / 4096))
+        );
+    }
+    // The same filesystem on the whole of vda, which has no table.
+    let mut v =
+        crate::json::parse(&j.replace(r#""resolves_to": "vda3""#, r#""resolves_to": "vda""#))
+            .unwrap();
+    let c = v
+        .at(&["storage", "disks", "0", "partitions", "2", "content"])
+        .unwrap()
+        .clone();
+    let d = v.at_mut(&["storage", "disks", "0"]).unwrap();
+    d.put("partition_table", Value::Null);
+    d.put("partitions", Vec::<Value>::new());
+    d.put("content", c);
+    let l = Layout::from_json(v).unwrap();
+    for (disk, want) in [(16 * TIB, &as_ever), (18 * TIB, &told)] {
+        let m = Mapping {
+            pairs: vec![("vda".into(), "vdb".into())],
+            target_bytes: vec![("vda".into(), disk)],
+            ..Mapping::default()
+        };
+        let b = build(&l, &unread_opts(&[]), &m);
+        assert_eq!(
+            words(&b),
+            want.replace("/dev/vdb3", "/dev/vdb"),
+            "{:?}",
+            b.problems
+        );
+    }
+}
+
 /// The dump's GPT GUIDs, MBR type bytes and partition names go into the
 /// sfdisk script as they are: one that could add a line to it (or isn't
 /// what sfdisk reads there) is an error, not a script (ext-audit 005).

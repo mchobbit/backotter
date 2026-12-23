@@ -1040,7 +1040,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   it, or inside LUKS on it), the physical volume's new extents all going to
   one logical volume, the root's (else the largest), and its filesystem
   growing with it.  It only grows, and is refused where no LV can grow (a
-  smaller disk, no LVM, a thin root, a filesystem that didn't fill its LV):
+  smaller disk, no LVM, a thin root, a filesystem that didn't fill its LV
+  or already is the most its mkfs makes):
   holt-json.md's "Fill that grows one LV too".
 - `--target DIR`: where `mount` builds the tree, default `/mnt/bko-target`.
 - `--new-uuids`: give every layer new identifiers, and have `boot` rewrite
@@ -1383,7 +1384,13 @@ except that the "target is smaller" problem now names the flag.
   LUKS payload offset (unchanged, so the plaintext device loses the
   difference) and LVM's `dev_size`, `pe_count` and segments.  A filesystem
   the source left smaller than its container keeps that slack; one that
-  filled its container fills it again.  XFS gets one more rule: a last
+  filled its container fills it again, up to the most its mkfs makes: f2fs
+  16 TiB; an ext 2^32 - 1 blocks without `64bit`, or with a `resize_inode`
+  that has no reserved blocks, and without `meta_bg` only as many groups as
+  have their descriptors in 3/4 of one (768 GiB with 1 KiB blocks and
+  `64bit`, 192 TiB with 4 KiB ones).  No feature of the source's is changed
+  to go past that: a note gives the reason and what stays unused.
+  XFS gets one more rule: a last
   allocation group that would be a stub (under 16 MiB, xfsprogs'
   `XFS_AG_MIN_BYTES`) is left out, because `mkfs.xfs` leaves it out too, and
   the dump has to say what the tool will make.  Where that last group is the
@@ -1410,7 +1417,8 @@ except that the "target is smaller" problem now names the flag.
   in use and no further (a dump without that figure is refused); its thin
   LVs keep their virtual sizes.  So growing never grows what is mounted
   there: the size verdicts say so (`sizes[].grow.mount_stays`, as for a
-  filesystem that didn't fill its device), and the screens name the
+  filesystem that didn't fill its device, or that already is the most its
+  mkfs makes), and the screens name the
   partition, not `/` (holt-json.md's open question 37).
 - **Does the data still fit.** For every filesystem that would shrink, the
   dump's own figures (`storage.mounts`' `size_bytes` and `used_bytes`, else

@@ -260,6 +260,10 @@ pub struct App {
     /// The store's machines the password opened: each one's index, its
     /// backups and how many of them couldn't be read.
     pub(crate) opened: Vec<(usize, Vec<Snap>, usize)>,
+    /// The store's machines whose backups couldn't be read (not a wrong
+    /// password): each one's index, bko's name for why (`repo_error`) and
+    /// its words, for Which machine? (audit 2026-12-23 F13).
+    pub(crate) store_failed: Vec<(usize, &'static str, &'static str)>,
     /// The device of the store chosen when the stores were released
     /// (`release_stores`): chosen again in the list looked for anew.
     pub(crate) rescan_pick: Option<String>,
@@ -356,8 +360,10 @@ pub struct App {
     /// twice), Go on's the first time's (once), so a change of answer asks
     /// them again.
     pub(crate) pass_round: Option<bool>,
-    /// Review's fields, as typed.
-    pub(crate) serials: Vec<String>,
+    /// Review's fields, as typed, each with the disk it confirmed
+    /// (review.rs, `DiskId`): kept only for that same disk, and gone
+    /// after Shell and the bystander's help (audit 2026-12-23 F11).
+    pub(crate) serials: Vec<review::Typed>,
     /// The runs Review confirmed, in order (holt_args.rs, `Load::run_of`):
     /// one, or Start again's (J14) `--only close` when anything is open,
     /// `--only partition`, `--through close`.  Empty: none yet.
@@ -439,6 +445,7 @@ impl App {
             store: None,
             store_machine: None,
             opened: Vec::new(),
+            store_failed: Vec::new(),
             rescan_pick: None,
             location: None,
             host: None,
@@ -555,7 +562,12 @@ impl App {
                     }
                 }
                 Go::Stay => {}
-                Go::Shell => return Exit::Shell,
+                Go::Shell => {
+                    // What Shell does to the disks can't be seen from
+                    // here: Review asks for every confirmation again.
+                    self.serials.clear();
+                    return Exit::Shell;
+                }
                 Go::Plain => return Exit::Plain,
                 Go::Quit => return Exit::Quit,
                 Go::Exit(c) => return Exit::Done(c),
@@ -961,6 +973,7 @@ impl App {
         self.store = None;
         self.store_machine = None;
         self.opened.clear();
+        self.store_failed.clear();
     }
 
     /// To Repository, or to Network first when the server can't be
@@ -1487,10 +1500,14 @@ impl App {
 
     /// The password tried on each machine's repository in the store
     /// chosen (each has its own: backup-store.md's open question 1).
-    /// Which machine? lists those it opens, unless it opens one only.
-    /// It opens none: a wrong password (a try counted) when every one
-    /// said so, else the first other failure's help.  An old stick's
-    /// folder's backups are marked as its README.txt says (scan.rs).
+    /// Which machine? lists those it opens, unless it opens one only and
+    /// every other said the password isn't theirs: one whose backups
+    /// couldn't be read (repo_error, repo_unreachable, a timeout, an
+    /// address that can't be used) is listed there too, with why, never
+    /// passed over in silence (audit 2026-12-23 F13).  It opens none: a
+    /// wrong password (a try counted) when every one said so, else the
+    /// first other failure's help.  An old stick's folder's backups are
+    /// marked as its README.txt says (scan.rs).
     fn open_store(&mut self, ui: &mut dyn Ui, t: &Target) -> Go {
         let Some(st) = self.store.clone() else { return Go::Stay };
         if self.rustic.is_none() {
@@ -1505,10 +1522,14 @@ impl App {
         self.location = None;
         self.host = None;
         self.opened.clear();
+        self.store_failed.clear();
         let disk = Clean::line(&st.disk, cap::LINE);
         let mut failed: Option<(Code, Target, Option<String>)> = None;
         for (j, f) in st.machines.iter().enumerate() {
-            let Some(place) = repo::place(&f.repo) else { continue };
+            let Some(place) = repo::place(&f.repo) else {
+                self.store_failed.push((j, "place", s::STORE_PLACE));
+                continue;
+            };
             let mt = Target { name: f.name(), place, repository_id: None };
             let c = repo::cmd(&rustic, &f.repo, &pw, &["cat", "config"], repo::CONFIG_MAX, self.ssh_key.as_deref());
             let out = match self.run_job(ui, s::SCR_REPOSITORY, s::OPENING_TITLE, o(&s::opening_store(mt.name.as_str(), disk.as_str())), c) {
@@ -1518,6 +1539,7 @@ impl App {
             match repo::classify(&out) {
                 Some(Code::WrongPassword) => continue,
                 Some(code) => {
+                    self.store_failed.push(store_why(j, code, &out, None));
                     failed.get_or_insert((code, mt, None));
                     continue;
                 }
@@ -1529,12 +1551,14 @@ impl App {
                 Err(g) => return g,
             };
             if let Some(code) = repo::classify(&out) {
+                self.store_failed.push(store_why(j, code, &out, None));
                 failed.get_or_insert((code, mt, None));
                 continue;
             }
             let (mut snaps, unread) = match repo::snapshots(&out.stdout) {
                 Ok(x) => x,
                 Err(_) => {
+                    self.store_failed.push(store_why(j, Code::Error, &out, Some(s::STORE_LIST_UNREAD)));
                     failed.get_or_insert((Code::Error, mt, Some(s::UNREADABLE_LIST.to_string())));
                     continue;
                 }
@@ -1553,7 +1577,9 @@ impl App {
         self.tries = 0;
         self.snap = None;
         self.opened_from_recovery();
-        if self.opened.len() == 1 {
+        // One opened and none that failed: its backups.  Any that failed
+        // are named on Which machine?, even beside one opened.
+        if self.opened.len() == 1 && self.store_failed.is_empty() {
             self.take_opened(0);
             return Go::To(Step::Snapshot);
         }
@@ -1882,8 +1908,29 @@ impl App {
                 o(&s::which_row(padded.as_str(), snaps.len(), &newest))
             })
             .collect();
-        let mut r = Radio::new(Chrome::ours(s::SCR_MACHINE, s::WHICH_TITLE), o(&s::which_store_text(self.opened.len())), items, None);
+        let mut items = items;
+        // The machines whose backups couldn't be read: after them, each
+        // with why, never chosen (audit 2026-12-23 F13).
+        let failed: Vec<(Clean, &str, &str)> = self.store_failed.iter().map(|(j, code, words)| (st.machines.get(*j).map(scan::Found::name).unwrap_or_default(), *code, *words)).collect();
+        let w = failed.iter().map(|(c, _, _)| c.width() + 3).fold(w, usize::max);
+        let mut blocked = Vec::new();
+        let mut after = Vec::new();
+        for (c, code, words) in &failed {
+            let padded = c.join(&" ".repeat(w - c.width()), &Clean::default());
+            blocked.push((items.len(), o(&s::which_failed_why(c.as_str(), words, code))));
+            items.push(o(&s::which_failed_row(padded.as_str(), code)));
+            after.push(s::which_failed_line(c.as_str(), words, code));
+        }
+        let text = if failed.is_empty() {
+            s::which_store_text(self.opened.len())
+        } else {
+            let names: Vec<&str> = failed.iter().map(|(c, _, _)| c.as_str()).collect();
+            s::which_store_failed_text(self.opened.len(), &names)
+        };
+        let mut r = Radio::new(Chrome::ours(s::SCR_MACHINE, s::WHICH_TITLE), o(&text), items, None);
         r.none = o(s::WHICH_PICK_FIRST);
+        r.blocked = blocked;
+        r.after = Clean::text(&after.join("\n"), cap::PROBLEM);
         match ui.radio(&r) {
             Answer::Ok(i) if i < self.opened.len() => {
                 self.take_opened(i);
@@ -2371,6 +2418,22 @@ impl App {
             }
         }
     }
+}
+
+/// Why the store's machine J's backups couldn't be read, for Which
+/// machine?: bko's name for it and its words, the run's timeout, else
+/// CODE's (WORDS when given).
+fn store_why(j: usize, code: Code, out: &Output, words: Option<&'static str>) -> (usize, &'static str, &'static str) {
+    if out.timed_out {
+        return (j, "timeout", s::STORE_TIMED_OUT);
+    }
+    let w = words.unwrap_or(match code {
+        Code::Unreachable => s::STORE_UNREACHABLE,
+        Code::NotFound => s::STORE_NOT_FOUND,
+        Code::LoginFailed => s::STORE_LOGIN,
+        Code::IdMismatch | Code::Error | Code::WrongPassword => s::STORE_ERROR,
+    });
+    (j, code.name(), w)
 }
 
 /// A machine's state, in words.

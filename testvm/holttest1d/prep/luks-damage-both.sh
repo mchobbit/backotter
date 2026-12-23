@@ -13,9 +13,10 @@
 # wouldn't open.  Run as root in the guest's throwaway overlay.
 set -eu
 COPIES=2
-# The LUKS2 mappings' devices, from sysfs.
+# The LUKS2 mappings' devices, from sysfs.  (The pattern's "(": bash 3.2, the
+# Mac's sh, where the unit tests run too, ends a $(...) at a lone ")".)
 devs=$(for d in /sys/class/block/dm-*; do
-    case $(cat "$d/dm/uuid" 2>/dev/null) in CRYPT-LUKS2-*) ls "$d/slaves" ;; esac
+    case $(cat "$d/dm/uuid" 2>/dev/null) in (CRYPT-LUKS2-*) ls "$d/slaves" ;; esac
 done)
 # shellcheck disable=SC2086  # (devs: one word each)
 set -- $devs
@@ -32,7 +33,7 @@ blk=$((size / 4096))
 systemctl mask --runtime --now udisks2.service >/dev/null 2>&1 || true
 umask 077
 rd 0 $((blk * 2)) > /run/ht-luks-header
-[ "$(stat -c %s /run/ht-luks-header)" -eq $((size * 2)) ] || { echo "$dev: its header couldn't be saved"; exit 1; }
+[ "$(wc -c </run/ht-luks-header)" -eq $((size * 2)) ] || { echo "$dev: its header couldn't be saved"; exit 1; }
 cat > /run/ht-luks-undo <<EOF
 set -eu
 if [ "\$(dd if=$dev bs=4096 skip=1 count=1 status=none | head -c 9)" = BKODAMAGE ]; then echo "$dev: copy 1 still damaged"; else echo "$dev: copy 1 was repaired since it was damaged"; fi

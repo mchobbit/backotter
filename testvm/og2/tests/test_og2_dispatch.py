@@ -535,6 +535,10 @@ class LocalRemote(R.Remote):
 
 
 class DetachedStart(og2test.Og2Case):
+    def setUp(self):
+        super().setUp()
+        og2test.setsid_on_path(self)          # the host line's setsid: a stand-in on a Mac
+
     def test_start_returns_at_once_and_the_job_runs_on(self):
         d = os.path.join(self.tmp, "keep dir")
         log = os.path.join(d, "launcher.log")

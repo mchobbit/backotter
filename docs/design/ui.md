@@ -641,7 +641,9 @@ All on a Linux farm host picked with `testvm/pick-host --reserve D M`,
 never with system Python packages:
 
 - Copy: rsync the worktree (no `target/`, no venvs) to
-  `~/backotter-work/rescue-gui-wt` on the host.
+  `~/backotter-work/rescue-gui-wt` on the host; `flow-test.sh` and
+  `bsd-test.sh` each use a copy of their own run's,
+  `rescue-gui-wt-TAG` and `rescue-gui-bsd-wt-TAG`, deleted at the end.
 - Venv: `~/backotter-work/rescue-gui-venv`, made with `python3 -m venv`,
   then `pip install --require-hashes -r rescue-gui/requirements.txt`; for
   PyQt6, `rescue-gui-venv-pyqt6` from `requirements-pyqt6.txt`.

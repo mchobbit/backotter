@@ -106,8 +106,15 @@ fn scan_doc(old: Option<&OldFolder>) -> String {
 /// The fake system, with bko-store on PATH answering its DOC, and
 /// rustic-bko answering a repository whose path holds a key of REPOS as
 /// its value says: None, a wrong password; Some, that `snapshots --json`
-/// (anything else as the fixture's).
+/// (anything else as the fixture's); `REPO_ERROR` or `TIMED_OUT`, every
+/// call failing so.
 struct Scanning(Fake, String, Vec<(String, Option<Vec<u8>>)>);
+
+/// A repository rustic-bko can't read: exit 1, words that are no
+/// other code's (repo_error).
+const REPO_ERROR: &[u8] = b"!repo_error";
+/// A repository whose every call runs out of time (repo_unreachable).
+const TIMED_OUT: &[u8] = b"!timed_out";
 
 impl Sys for Scanning {
     fn start(&mut self, c: Cmd) -> Box<dyn sys::Job> {
@@ -125,6 +132,14 @@ impl Sys for Scanning {
                     None => {
                         self.0.seen.borrow_mut().ran.push((line.clone(), c.env.clone(), None));
                         return Box::new(Ready(Output { code: Some(1), stderr: fixture("rustic/shared/09-wrong-config/stderr"), ..Output::default() }));
+                    }
+                    Some(b) if b == REPO_ERROR => {
+                        self.0.seen.borrow_mut().ran.push((line.clone(), c.env.clone(), None));
+                        return Box::new(Ready(Output { code: Some(1), stderr: b"error: the pack index is damaged".to_vec(), ..Output::default() }));
+                    }
+                    Some(b) if b == TIMED_OUT => {
+                        self.0.seen.borrow_mut().ran.push((line.clone(), c.env.clone(), None));
+                        return Box::new(Ready(Output { code: None, timed_out: true, ..Output::default() }));
                     }
                     Some(b) if line.ends_with("snapshots --json") => {
                         self.0.seen.borrow_mut().ran.push((line.clone(), c.env.clone(), None));
@@ -272,6 +287,51 @@ fn a_password_that_opens_two_machines_asks_which() {
     assert_eq!(t.app.target().unwrap().place.url, "/run/bko-store/sdb4/backotter/machines/babbage-1/repo");
     assert_eq!(t.app.host.as_deref(), Some("babbage"));
     ui.golden(s::WHICH_TITLE, 0, "found-which");
+}
+
+/// Audit 2026-12-23 F13: the password opens lovelace's backups, and
+/// babbage's can't be read (repo_error).  Which machine? comes all the
+/// same, lovelace to choose, babbage named with why, never chosen.
+#[test]
+fn one_opened_and_one_failed_names_the_failed_one() {
+    let mut t = scanning(scan_doc(None), vec![(format!("machines/{ID}/repo"), Some(fixture("rustic/lovelace/02-snapshots/stdout"))), ("machines/babbage-1/repo".into(), Some(REPO_ERROR.to_vec()))]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, P, P, Pick(1), Pick(0), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [s::LOCATION_TITLE, s::PASSWORD_TITLE, s::WHICH_TITLE, s::WHICH_TITLE, "Which backup?"], "never straight to lovelace's backups");
+    let w = ui.text(s::WHICH_TITLE, 0);
+    let flat = ui.flat(s::WHICH_TITLE, 0);
+    assert!(flat.contains("The password opens the backups of 1 machine on this disk.  Also here, babbage's backups couldn't be read"), "{flat}");
+    assert!(w.contains("( ) lovelace   14 backups") && w.contains("( ) babbage    couldn't be read (repo_error)"), "{w}");
+    assert!(flat.contains("babbage: rustic-bko couldn't read them (repo_error)."), "its why, under the list: {flat}");
+    // babbage's row is never taken: Which machine? again.
+    assert_eq!(t.app.store_machine, Some(0));
+    assert_eq!(t.app.target().unwrap().place.url, format!("/run/bko-store/sdb4/backotter/machines/{ID}/repo"));
+    assert_eq!(t.app.host.as_deref(), Some("lovelace"));
+    ui.golden(s::WHICH_TITLE, 0, "found-which-failed");
+}
+
+/// Audit 2026-12-23 F13: a timeout and an address that can't be used are
+/// named too, each with its own why.
+#[test]
+fn a_timeout_and_an_unusable_address_are_named_too() {
+    let doc = scan_doc(None).replace(r#""repo":"/run/bko-store/sdb4/backotter/machines/babbage-1/repo""#, r#""repo":"/run/bko-store/sdb4/backotter/machines/babbage 1/repo""#);
+    assert!(doc.contains("babbage 1/repo"));
+    let mut t = scanning(doc, vec![(format!("machines/{ID}/repo"), Some(TIMED_OUT.to_vec()))]);
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    // None opened: the first failure's help, as before.
+    assert_eq!(ui.titles().last().map(String::as_str), Some("Problem: the backups can't be reached"), "{:?}", ui.titles());
+    let why: Vec<(usize, &str, &str)> = t.app.store_failed.clone();
+    assert_eq!(why, [(0, "timeout", s::STORE_TIMED_OUT), (1, "place", s::STORE_PLACE)]);
+    // lovelace's opens beside babbage's address: Which machine? names it.
+    let doc = scan_doc(None).replace(r#""repo":"/run/bko-store/sdb4/backotter/machines/babbage-1/repo""#, r#""repo":"/run/bko-store/sdb4/backotter/machines/babbage 1/repo""#);
+    let mut t = scanning(doc, lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[P, Pick(0), Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles().last().map(String::as_str), Some(s::WHICH_TITLE), "{:?}", ui.titles());
+    assert!(ui.text(s::WHICH_TITLE, 0).contains("( ) babbage    couldn't be read (place)"), "{}", ui.text(s::WHICH_TITLE, 0));
+    assert!(ui.flat(s::WHICH_TITLE, 0).contains("babbage: their address on this disk can't be used (place)."), "{}", ui.flat(s::WHICH_TITLE, 0));
 }
 
 #[test]

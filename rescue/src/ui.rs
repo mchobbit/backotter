@@ -544,6 +544,9 @@ pub trait Ui {
     }
 
     /// Review's typed confirmation: `typed` in and out, a value a row.
+    /// What comes in was typed for that row's same disk (the app drops a
+    /// value whose disk changed, review.rs `typed_for`), so a row whose
+    /// value matches is confirmed already.
     fn review(&mut self, d: &Review, typed: &mut Vec<String>) -> Answer<()> {
         let _ = (d, typed);
         Answer::Quit

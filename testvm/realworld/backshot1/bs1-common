@@ -2522,8 +2522,22 @@ unlock_mode() {
         return 0
     fi
     if ! fam=$(luks_rec family); then
-        echo "attended: not set up to unlock from the drive (no $LUKS_REC: bs1-adopt)"
-        for n in $names; do echo "  $n typed"; done
+        # No record (bs1-adopt never ran here, or its record is gone): a
+        # volume this boot's journal shows opened by its TPM2 token
+        # (unlock_how T: a sysupdate image's root, GNOME OS on x13,
+        # 2026-12-18) still opened with no one typing; any other was typed.
+        # Own only if every volume was.
+        for n in $names; do
+            how=$(unlock_how "$n" T)
+            lines+="  $n $how"$'\n'
+            [[ $how != own ]] || tpm+=" $n"
+        done
+        if [[ -n $tpm && $lines != *" typed"$'\n'* ]]; then
+            echo "own: every volume opens with no one typing (by its TPM2 token at this boot:$tpm; no $LUKS_REC, which bs1-adopt writes)"
+        else
+            echo "attended: not set up to unlock from the drive (no $LUKS_REC: bs1-adopt)"
+        fi
+        printf '%s' "$lines"
         return 0
     fi
     if [[ $fam == A ]]; then

@@ -152,8 +152,13 @@ class HostRun(og2test.Og2Case):
 
 class Qmp(unittest.TestCase):
     def test_quit(self):
+        import shutil
         import tempfile
-        d = tempfile.mkdtemp()
+        # A socket's path fits in sun_path (104 bytes on macOS, 108 on Linux): under t2 self-test's
+        # TMPDIR on a Mac (/var/folders/.../T/t2-selftest-.../) it would not, so a long TMPDIR gives /tmp.
+        base = tempfile.gettempdir()
+        d = tempfile.mkdtemp(prefix="qmp-", dir=base if len(base) <= 40 else "/tmp")
+        self.addCleanup(shutil.rmtree, d, True)
         path = os.path.join(d, "qmp.sock")
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         srv.bind(path)

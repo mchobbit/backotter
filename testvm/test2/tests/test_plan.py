@@ -36,7 +36,7 @@ REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
 STIC = [g for g in world.stic_guests() if not g.endswith("-arm64")]
 N_STIC = len(STIC)
 N_STIC_LINUX = sum(1 for g in STIC if g not in world.STIC_OS)
-N_HOLT = 132    # 114 sources, their 11 variant cells and the 7 +reformat-TYPE cells
+N_HOLT = 134    # 116 sources, their 11 variant cells and the 7 +reformat-TYPE cells
 
 
 def by(p):
@@ -713,16 +713,16 @@ class Estimates(unittest.TestCase):
                                                    "holt:hardenedbsd15-zfs", "holt:microos", "holt:solus49", "holt:slackware15", "holt:slackware15-uefi",
                                                    "holt:alpine324-arm64", "holt:debian13-arm64", "holt:debian13-zfs-arm64",
                                                    "holt:fedora44-arm64", "holt:ubuntu26-arm64",
-                                                   "holt:debian13-hostile", "holt:debian13-4kn", "holt:alpine325", "holt:kubuntu2604", "holt:pearos2611", "holt:kdelinux", "holt:gentoo-btrfs", "holt:gentoo-sdboot", "holt:gentoo-uki", "holt:gentoo-luks", "holt:gentoo-ugrd", "holt:tuxedo", "holt:deepin25", "holt:ultramarine45", "holt:steamos3", "holt:debian14", "holt:rocky10-thinlvm", "holt:lubuntu2604",
+                                                   "holt:debian13-hostile", "holt:debian13-4kn", "holt:alpine325", "holt:kubuntu2604", "holt:pearos2611", "holt:kdelinux", "holt:gentoo-btrfs", "holt:gentoo-sdboot", "holt:gentoo-uki", "holt:gentoo-luks", "holt:gentoo-ugrd", "holt:tuxedo", "holt:deepin25", "holt:ultramarine45", "holt:steamos3", "holt:debian14", "holt:rocky10-thinlvm", "holt:lubuntu2604", "holt:peppermint", "holt:sparky",
                                                    "holt:gnomeos51", "holt:gnomeos51-tpm"):
                 fam[c.split(":")[0]] += e["gm"]     # (test2.md's figures are of the 45 sources)
         # test2.md: SticTest2All 282 gm, the checks of st1_marks.tsv (the later ones' rows are their own runs')
         self.assertAlmostEqual(sum(e["gm"] for c, e in tsv.items() if c.startswith("stic:") and c[5:] in marked), 281.9, delta=0.1)
         self.assertAlmostEqual(fam["holt"], 260.2, delta=0.5)     # test2.md: HoltTest2All ~247 gm
-        # 114 sources and 11 variants (kubuntu2604's, pearos2611's, gentoo-btrfs's, deepin25's and rocky10-thinlvm's estimates until their first runs; kdelinux's from K7's HoltTest1 runs, tuxedo's from its tux1 run, ultramarine45's from its um1 run, steamos3's from its s7b, debian14's from its deb14a run, lubuntu2604's as kubuntu2604's until its lub1 wall is read, gnomeos51's and gnomeos51-tpm's GN7's runs), and the five arm64 guests' (docs/design/arm64.md A6), and the 7
+        # 116 sources and 11 variants (kubuntu2604's, pearos2611's, gentoo-btrfs's, deepin25's and rocky10-thinlvm's estimates until their first runs; kdelinux's from K7's HoltTest1 runs, tuxedo's from its tux1 run, ultramarine45's from its um1 run, steamos3's from its s7b, debian14's from its deb14a run, lubuntu2604's as kubuntu2604's until its lub1 wall is read, peppermint's as mx25's until pep1's is, sparky's from its spk1 run, gnomeos51's and gnomeos51-tpm's GN7's runs), and the five arm64 guests' (docs/design/arm64.md A6), and the 7
         # +reformat-TYPE cells' (rel11rf's HT_REFORMAT runs, 2026-11-21);
         # slackware15's and slackware15-uefi's are estimates until their first runs (slackware.md S4)
-        self.assertEqual(sum(1 for c in tsv if c.startswith("holt:") and not c.endswith("+img")), 137)
+        self.assertEqual(sum(1 for c in tsv if c.startswith("holt:") and not c.endswith("+img")), 139)
         self.assertEqual(sum(1 for c in tsv if c.startswith("gate:")), 13)
 
     def test_pack_and_gate_wall(self):
@@ -865,14 +865,14 @@ class Guests(GuestCase):
                                  needs={"identity": "PASS"})
 
     def test_new_guests_ninety_four_cells(self):
-        self.assertEqual(self.p_guest.totals["cells"], 117)
-        self.assertEqual(by(self.p_guest), {("due", "new"): 117})
+        self.assertEqual(self.p_guest.totals["cells"], 119)
+        self.assertEqual(by(self.p_guest), {("due", "new"): 119})
         self.assertNotIn("freebsd15-builder", {c.cell[6:] for c in self.p_guest.cells})
 
     def test_nothing_due_after_a_pass(self):
         p = self.plan()
         self.assertEqual(p.totals["due"], 0)
-        self.assertEqual(p.totals["counts"]["current"], 117)
+        self.assertEqual(p.totals["counts"]["current"], 119)
 
     def test_not_in_any_spec(self):
         f = self.w.facts()
@@ -930,7 +930,7 @@ class Guests(GuestCase):
         pc = p.cell("guest:debian13")
         self.assertEqual((pc.status, pc.rule), ("due", "changed:host"))
         self.assertEqual(pc.host, "chopin")
-        self.assertEqual(p.totals["due"], 117)
+        self.assertEqual(p.totals["due"], 119)
 
     def test_one_section_selects_only_its_guests(self):
         text = self.w.read("testvm/update/in-guest.sh").replace("update with moss", "update with moss, changed")
@@ -1056,14 +1056,14 @@ class Guests(GuestCase):
         self.assertEqual(st(p, "guest:arch"), ("due", "fresh:names"))
         self.assertEqual(len(p.cells), 1)
         p = self.plan(text="GuestTest2All plan")
-        self.assertEqual(by(p), {("due", "fresh:All"): 117})
+        self.assertEqual(by(p), {("due", "fresh:All"): 119})
 
     def test_sweep_child(self):
         ctx = self.w.ctx(self.r_guest)
         w = self.w.word("GuestTest2All plan", ctx)
         w.sweep = True
         p = plan.make(w, ctx)
-        self.assertEqual(by(p), {("due", "fresh:Sweep"): 117})
+        self.assertEqual(by(p), {("due", "fresh:Sweep"): 119})
 
     def test_a_disk_changed_behind_its_generation(self):
         f = self.w.facts()
@@ -1726,7 +1726,7 @@ class ClassTable(unittest.TestCase):
         self.assertEqual(plan.check_classes(ctx, holt_names=world.GUESTS), [])
         h = ctx.classes["holt"]
         src = {g for f in h["families"].values() for g in f} | set(h["no_family"])
-        self.assertEqual(len(src), 114)
+        self.assertEqual(len(src), 116)
         self.assertEqual(sum(len(v) for k, v in h["variants"].items() if not k.startswith("reformat-")), 11)
         self.assertEqual(sum(len(v) for k, v in h["variants"].items() if k.startswith("reformat-")), 7)
         self.assertEqual(sorted(set(world.GUESTS) - src), sorted(["aeon", "freebsd15-builder", "freebsd15-ufs"] + list(world.GUEST_ONLY)))

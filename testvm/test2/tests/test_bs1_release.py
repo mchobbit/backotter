@@ -378,6 +378,7 @@ case $l in
 *'|| exit 96') [ ! -e "$T/$w-down" ] || exit 255; [ ! -e "$T/$w-wrong" ] || exit 96 ;;     # has_disk
 true) [ ! -e "$T/$w-down" ] || exit 255; exit 0 ;;
 *mktemp*) echo "$w mktemp" >>"$T/log"; echo /run/bs1-nodrive.Ab12Cd; exit 0 ;;
+*'sh -s -- drive-check') cat >/dev/null; echo "DRIVE-CHECK OK 1"; exit 0 ;;     # backshot1's drive check: the drive matches
 *"sh -s"*) echo "$w $l | $(head -n 1)" >>"$T/log"; cat >/dev/null; exit "${FAKE_RC:-0}" ;;
 *bs1-to-stick*) echo "$w $l" >>"$T/log"; exit "${FAKE_RC:-0}" ;;
 *) echo "$w other" >>"$T/log" ;;

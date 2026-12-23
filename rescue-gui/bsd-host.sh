@@ -6,8 +6,8 @@
 #
 #   bsd-host.sh RAM_DIR [STEP ...]
 #
-# The tree is the repo-shaped copy this script sits in
-# (~/backotter-work/rescue-gui-bsd-wt).  Out: RAM_DIR/out (summary.txt,
+# The tree is the repo-shaped copy this script sits in (bsd-test.sh's
+# ~/backotter-work/rescue-gui-bsd-wt-TAG, one per run).  Out: RAM_DIR/out (summary.txt,
 # each step's log, pkgs.txt, shots/, flow-shots/, the guest's serial log).
 # The guest's overlay is in RAM_DIR (vm-run's TMPDIR); the cached image is
 # only read.  BSD_GUEST (default freebsd15) names another FreeBSD build

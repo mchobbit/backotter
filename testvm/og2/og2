@@ -101,7 +101,7 @@ sys.path.insert(0, HERE)
 
 from og2lib import (Og2Error, budgets as B, bundle as BU, collect as C, dedup as D, dispatch as DP,  # noqa: E402
                     findings as F, forkitem as FI, guard as G, jobs as J, lanes as L, ledger as LG, mac_root,
-                    og2_root, parse_duration, parse_utc, pid_alive, plants as PL, read_json, read_jsonl,
+                    og2_root, parse_duration, parse_utc, pid_alive, plants as PL, proc_argv, read_json, read_jsonl,
                     regress as RG, remote as R, rm as RM, short_host, wt as WT)
 from og2lib import checkweak as CW, mutants as MU, s6 as S6  # noqa: E402  (OG2-10)
 from og2lib import fuzz as FZ  # noqa: E402  (S1's fuzz class)
@@ -410,10 +410,8 @@ def cmd_status(a):
 
 def is_dispatch(pid):
     """The proof a pid is og2's dispatcher: its argv has .../og2 followed by dispatch or grind."""
-    try:
-        with open(f"/proc/{int(pid)}/cmdline", "rb") as f:
-            argv = [x.decode(errors="replace") for x in f.read().split(b"\0")]
-    except OSError:
+    argv = proc_argv(pid)                # /proc's cmdline, or the Mac's KERN_PROCARGS2
+    if not argv:
         return False
     return any(os.path.basename(x) == "og2" and argv[i + 1] in ("dispatch", "grind", "minimize")
                for i, x in enumerate(argv[:-1]))
@@ -432,7 +430,7 @@ def cmd_stop(a):
                        "hosts' stop files")
     pid = int(info["pid"])
     if not is_dispatch(pid):
-        raise Og2Error(f"pid {pid} is not og2 dispatch or grind (its /proc cmdline): not signalled")
+        raise Og2Error(f"pid {pid} is not og2 dispatch or grind (its argv): not signalled")
     os.kill(pid, 15)
     say(f"TERM sent to og2 dispatch pid {pid} (run {info.get('run')}); its jobs end within 10 min")
     return 0

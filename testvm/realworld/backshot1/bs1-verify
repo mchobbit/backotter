@@ -683,14 +683,19 @@ if [[ $(head -n 1 "$RUN/baseline/unlock.txt" 2>/dev/null) == drive:* ]]; then
     done < <(tail -n +2 "$RUN/baseline/unlock.txt")
 fi
 # Own by a TPM2 token (a sysupdate image's root: unlock_mode's NAME:UUID:tpm2
-# record): opened by its token at this boot, by its systemd-cryptsetup@
+# record, or, with no record, the baseline's own line naming the volumes its
+# token opened): opened by its token at this boot, by its systemd-cryptsetup@
 # journal, not typed.
-if grep -q '^own:' "$RUN/baseline/unlock.txt" 2>/dev/null && [[ $(luks_rec own 2>/dev/null) == *:tpm2* ]]; then
+tpm_vols=$(
+    if grep -q '^own:' "$RUN/baseline/unlock.txt" 2>/dev/null; then
+        for v in $(luks_rec own 2>/dev/null); do [[ $v != *:tpm2 ]] || echo "${v%%:*}"; done
+        head -n 1 "$RUN/baseline/unlock.txt" | sed -n 's/.*(by its TPM2 token at this boot:\([^;)]*\).*/\1/p' | tr -s ' ' '\n'
+    fi | awk 'NF && !seen[$0]++')
+if [[ -n $tpm_vols ]]; then
     unlock_now=$(unlock_mode "$disk")
     printf '%s\n' "$unlock_now" >"$ATTEMPT/unlock-after.txt"
-    for v in $(luks_rec own); do
-        [[ $v == *:tpm2 ]] || continue
-        check "LUKS ${v%%:*} was opened by its TPM2 token at this boot, not typed (systemd-cryptsetup@${v%%:*}'s journal)" grep -qx "  ${v%%:*} own" "$ATTEMPT/unlock-after.txt"
+    for v in $tpm_vols; do
+        check "LUKS $v was opened by its TPM2 token at this boot, not typed (systemd-cryptsetup@$v's journal)" grep -qx "  $v own" "$ATTEMPT/unlock-after.txt"
     done
 fi
 # Where GRUB names its LV by UUID, before or now: the restored LV's, in every

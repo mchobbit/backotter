@@ -27,6 +27,33 @@ if OG2_DIR not in sys.path:
 os.environ.setdefault("BKO_HOSTS_JSON", FARM_HOSTS)
 
 
+SETSID = """#!{py}
+# The tests' stand-in for util-linux setsid(1), which a Mac lacks: PROG exec'd in a session of its
+# own (a group leader first forks, as setsid does).  Only for a host's line run here.
+import os, sys
+if os.getpgrp() == os.getpid() and os.fork():
+    os._exit(0)
+os.setsid()
+os.execvp(sys.argv[1], sys.argv[1:])
+"""
+
+
+def setsid_on_path(case):
+    """A host's shell line run on this machine (a LocalRemote) calls setsid: where there is none on PATH
+    (macOS), a stand-in first on PATH for CASE's run; the real one where it is there (Linux)."""
+    if shutil.which("setsid"):
+        return
+    b = os.path.join(case.tmp, "setsid-bin")
+    os.makedirs(b, exist_ok=True)
+    p = os.path.join(b, "setsid")
+    with open(p, "w") as f:
+        f.write(SETSID.format(py=sys.executable))
+    os.chmod(p, 0o755)
+    m = mock.patch.dict(os.environ, {"PATH": b + os.pathsep + os.environ.get("PATH", "")})
+    m.start()
+    case.addCleanup(m.stop)
+
+
 def load_cli():
     loader = importlib.machinery.SourceFileLoader("og2_cli", os.path.join(OG2_DIR, "og2"))
     spec = importlib.util.spec_from_loader("og2_cli", loader)

@@ -33,6 +33,10 @@
 #   backshot1 put-run NAME        put a saved run back on a drive that lacks it
 #                                 (a stick written anew), so it can be restored
 #   backshot1 list                the backups on the drive, and how each last restored
+#   backshot1 drive-check         the drive's staged scripts, bs1.conf and bin/,
+#                                 read back with the page cache dropped, against
+#                                 this checkout and stage's SHA256SUMS; changes
+#                                 nothing.  to-stick and phase2 run it first
 #   backshot1 to-stick [--no-drive]
 #                                 reboot the machine into the rescue stick, once,
 #                                 then wait for it and find-rescue (BS1_WAIT_STICK
@@ -989,6 +993,8 @@ stage_tree() {
         cp "$here/../ghostbsd-bootstrap.sh" "$t/ghostbsd/"
         chmod 755 "$t/freebsd/freebsd-bootstrap.sh" "$t/freebsd/bsddialog-bs1" "$t/ghostbsd/ghostbsd-bootstrap.sh"
     fi
+    # The drive's SHA256SUMS (drive_check), of the sources here.
+    manifest_of tree "$tools" >"$t/SHA256SUMS"
 }
 # tar_tree DIR: DIR as a tar stream, owned by root, without macOS's metadata.
 # libarchive's tar (macOS's tar, bsdtar on Linux): GNU tar has none of these
@@ -1000,6 +1006,167 @@ tar_tree() {
     fi
     COPYFILE_DISABLE=1 "$t" -C "$1" --uid 0 --gid 0 --uname root --gname wheel --no-mac-metadata --no-xattrs -cf - .
 }
+
+# The drive's check (README.md, "The drive's check").  On g3, 2026-12-20, the
+# drive's staged bs1-to-stick had bit flips ('fi' read 'bi'), found only
+# because bash stopped on them, after BootNext was set (docs/design/nobara.md,
+# "Worth watching"); a flipped bs1-restore could wipe the wrong way.  So stage
+# writes backshot1/SHA256SUMS, the controller's hashes of what it sent, and
+# reads the files back with the page cache dropped; and to-stick and phase2
+# (so each cycle round) first compare the drive's files with this checkout.
+#
+# stage_list KIND TOOLS_DIR: what a stage path puts in the drive's
+# backshot1/ and the check covers, as "DEST SOURCE" lines: the scripts,
+# bs1.conf and bin/, never keys/ (secrets: not even their hashes), runs/ or
+# media.  KIND scp (stage on a Linux installed system: no FreeBSD files),
+# tree (stage_tree's: stage --rescue, and the FreeBSD lane), or all: every
+# script any stage may put there, for drive_check's sources (TOOLS_DIR -).
+# In step with stage's scp lines and stage_tree's cp lines
+# (test_bs1_drive_check.py compares them).
+stage_list() {
+    local kind=$1 tools=$2 b
+    local s=(common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi hold xcheck zimaos deepin rustic)
+    [[ $kind == scp ]] || s+=(common-freebsd lane tools tools-check)
+    [[ -z $STICK_SWITCH && $kind != all ]] || s+=(stick-switch)
+    for b in "${s[@]}"; do echo "bs1-$b $here/bs1-$b"; done
+    echo "ostree_paths.py $here/../../ostree_paths.py"
+    echo "judge.py $here/../../holttest1d/judge.py"
+    if [[ $kind == all || ( $kind == tree && -n $BSD ) ]]; then
+        echo "freebsd/freebsd-bootstrap.sh $here/../freebsd-bootstrap.sh"
+        echo "freebsd/bsddialog-bs1 $here/../bsddialog-bs1"
+        echo "ghostbsd/ghostbsd-bootstrap.sh $here/../ghostbsd-bootstrap.sh"
+    fi
+    [[ $kind != all ]] || return 0
+    echo "bs1.conf $conf"
+    echo "bin/bko-holt $tools/bko-holt"
+    echo "bin/rustic-bko $tools/rustic-bko"
+}
+# sha_in: the SHA-256 of standard input, on the controller (macOS: shasum).
+sha_in() {
+    local s
+    if command -v sha256sum >/dev/null; then s=$(sha256sum); else s=$(shasum -a 256); fi
+    s=${s:0:64}
+    [[ $s =~ ^[0-9a-f]{64}$ ]] || die "can't hash on this controller (sha256sum, shasum)"
+    echo "$s"
+}
+# manifest_of KIND TOOLS_DIR: SHA256SUMS for stage_list KIND, from the
+# sources here (sha256sum -c's format, paths relative to backshot1/).  A
+# source that isn't here is left out: stage's scp or cp of it fails anyway.
+manifest_of() {
+    local f src
+    while read -r f src; do
+        if [[ -f $src ]]; then echo "$(sha_in <"$src")  $f"; fi
+    done < <(stage_list "$1" "$2")
+}
+# drive_check_sh [SUMS]: drive_check's script, POSIX sh as root where the
+# drive is (Linux or FreeBSD): this checkout's hashes of every script any
+# stage puts there (want_of), DRIVE, then each file SHA256SUMS lists hashed
+# after sync and with the page cache dropped (Linux; FreeBSD has no way to,
+# and says so).  A script must be this checkout's (STALE: as staged, but the
+# checkout has changed since; BAD: neither); bin/ and bs1.conf what stage
+# sent (bs1.conf may be another conf's, mybig512's, bs1-d7's: drive-label
+# mybig512 keeps the staged one as bs1.conf.own, and its own is checked to
+# be that with BACKUP_LABEL=mybig512).  SUMS: the hash SHA256SUMS must have
+# (stage's).  Prints DRIVE-CHECK lines; OK N last when all matched.
+drive_check_sh() {
+    local f src
+    echo "set -u"
+    printf '%s\n' "$DRIVE" "$STAGED"
+    # shellcheck disable=SC2016  # expanded on the machine
+    echo 'cd "$d/backshot1" || exit 1'
+    echo "want_of() {"
+    echo "    case \$1 in"
+    while read -r f src; do
+        if [[ -f $src ]]; then echo "    $f) echo $(sha_in <"$src") ;;"; fi
+    done < <(stage_list all -)
+    echo "    *) return 1 ;;"
+    echo "    esac"
+    echo "}"
+    echo "sums=${1:-}"
+    cat <<'DRIVE_CHECK_EOF'
+say() { echo "backshot1: $*" >&2; }
+if command -v sha256sum >/dev/null 2>&1; then
+    h() { sha256sum <"$1" | cut -c1-64; }
+    hs() { sha256sum | cut -c1-64; }
+else
+    h() { sha256 -q <"$1"; }
+    hs() { sha256 -q; }
+fi
+[ -s SHA256SUMS ] || { echo "DRIVE-CHECK NOMANIFEST"; exit 0; }
+sync
+if [ -e /proc/sys/vm/drop_caches ]; then
+    { echo 3 >/proc/sys/vm/drop_caches; } 2>/dev/null || say "the page cache wasn't dropped: the drive's files are read as cached"
+else
+    say "no page cache to drop here (FreeBSD): the drive's files are read as cached, perhaps not as they are on it"
+fi
+bad=0 n=0
+if [ -n "$sums" ] && [ "$(h SHA256SUMS)" != "$sums" ]; then echo "DRIVE-CHECK BAD SHA256SUMS"; bad=1; fi
+while read -r mh p || [ -n "${mh:-}" ]; do
+    [ -n "${p:-}" ] || { [ -z "${mh:-}" ] || { echo "DRIVE-CHECK NOSOURCE $mh"; bad=1; }; continue; }
+    n=$((n + 1))
+    case $p in
+    bin/*|bs1.conf) want=$mh ;;
+    *) want=$(want_of "$p") || { echo "DRIVE-CHECK NOSOURCE $p"; bad=1; continue; } ;;
+    esac
+    if [ ! -f "$p" ]; then echo "DRIVE-CHECK MISSING $p"; bad=1; continue; fi
+    got=$(h "$p")
+    case $p in
+    bs1.conf)
+        if [ "$got" != "$want" ] && [ -f bs1.conf.own ] && [ "$(h bs1.conf.own)" = "$mh" ] &&
+            [ "$({ grep -v '^BACKUP_LABEL=' bs1.conf.own; echo BACKUP_LABEL=mybig512; } | hs)" = "$got" ]; then
+            got=$want
+        fi ;;
+    esac
+    [ "$got" != "$want" ] || continue
+    bad=1
+    if [ "$got" = "$mh" ]; then echo "DRIVE-CHECK STALE $p"; else echo "DRIVE-CHECK BAD $p"; fi
+done <SHA256SUMS
+if [ "$bad" -eq 0 ] && [ "$n" -gt 0 ]; then echo "DRIVE-CHECK OK $n"; else echo "DRIVE-CHECK FAILED"; fi
+DRIVE_CHECK_EOF
+}
+# drive_check WHERE [SUMS]: the drive's staged files, on the installed system
+# (WHERE host) or the stick (rescue), against this checkout (drive_check_sh);
+# after lane_guard WHERE.  Says what differs and fails; changes nothing on
+# the drive.  Quiet when all match; DRIVE_CHECKED is then how many.
+DRIVE_CHECKED=
+drive_check() {
+    local where=$1 script out rc=0 tag what p ok="" none="" bad=() stale=() missing=() nosource=()
+    script=$(drive_check_sh "${2:-}") || exit 1
+    if [[ $where == host ]]; then
+        out=$(on_host "sh -s -- drive-check" <<<"$script") || rc=$?
+    else
+        out=$(on_rescue "$SUDO sh -s -- drive-check" <<<"$script") || rc=$?
+    fi
+    [[ $rc -eq 0 ]] || { echo "backshot1: can't check the drive's files (exit $rc, above)" >&2; return 1; }
+    while read -r tag what p; do
+        [[ $tag == DRIVE-CHECK ]] || continue
+        case $what in
+        OK) ok=$p ;;
+        NOMANIFEST) none=1 ;;
+        BAD) bad+=("$p") ;;
+        STALE) stale+=("$p") ;;
+        MISSING) missing+=("$p") ;;
+        NOSOURCE) nosource+=("$p") ;;
+        esac
+    done <<<"$out"
+    if [[ -n $none ]]; then
+        echo "backshot1: the drive has no backshot1/SHA256SUMS (staged before the drive's check, or by a stage that didn't finish)" >&2
+        return 1
+    fi
+    if [[ -n $ok && ${#bad[@]} -eq 0 && ${#stale[@]} -eq 0 && ${#missing[@]} -eq 0 && ${#nosource[@]} -eq 0 ]]; then
+        DRIVE_CHECKED=$ok
+        return 0
+    fi
+    [[ ${#bad[@]} -eq 0 ]] || echo "backshot1: the drive's copies differ from what stage sent and from this checkout (changed on the drive: bit flips, as on g3 2026-12-20?): ${bad[*]}" >&2
+    [[ ${#stale[@]} -eq 0 ]] || echo "backshot1: the drive's copies are as staged, but this checkout's have changed since: ${stale[*]}" >&2
+    [[ ${#missing[@]} -eq 0 ]] || echo "backshot1: SHA256SUMS lists them, but the drive hasn't: ${missing[*]}" >&2
+    [[ ${#nosource[@]} -eq 0 ]] || echo "backshot1: SHA256SUMS lists them, but no stage puts them there (a damaged SHA256SUMS?): ${nosource[*]}" >&2
+    [[ -n $ok || ${#bad[@]} -gt 0 || ${#stale[@]} -gt 0 || ${#missing[@]} -gt 0 || ${#nosource[@]} -gt 0 ]] ||
+        echo "backshot1: the drive's check said nothing it should" >&2
+    return 1
+}
+# RESTAGE: what to do when drive_check fails.
+RESTAGE="backshot1 stage TOOLS_DIR (stage --rescue TOOLS_DIR from the stick), then this again; should it recur, the drive or the stick may be failing"
 rescue_up() { "$0" find-rescue </dev/null; }
 # stick_switch WHERE: the stick's switch to "internal" (STICK_SWITCH), by
 # bs1-stick-switch as root on the installed system (WHERE host) or the stick
@@ -1591,7 +1758,7 @@ drive-guard|phase1-offline|verify-disk|boot-check|cycle-offline)
         take_lock "$@"
         [[ $1 == reboot || $1 == bootstrap || $1 == wait-install ]] || find_host
     fi ;;
-list|plan|preflight|unlock|entries|drive-info|xcheck) ready_check; find_host ;;
+list|plan|preflight|unlock|entries|drive-info|xcheck|drive-check) ready_check; find_host ;;
 where|find-host) find_host ;;
 find-rescue) [[ -s $STATE/net ]] || NO_SWEEP=1 find_host ;;
 esac
@@ -1618,6 +1785,9 @@ stage)
         stage_tree "$tools" "$t"
         tar_tree "$t" | on_rescue "$root sh -c '$DRIVE; mkdir -p \$d/backshot1 && tar -xpf - -C \$d/backshot1 && cd \$d/backshot1 && { [ ! -e keys/disk-passphrase ] || chmod 600 keys/disk-passphrase; } && bin/bko-holt --version && bin/rustic-bko --version && ls -la'" ||
             die "staging through the stick failed"
+        # Read back as the drive has them (README.md, "The drive's check").
+        drive_check rescue "$(sha_in <"$t/SHA256SUMS")" </dev/null ||
+            die "staged, but the drive's copies aren't what was sent (above): stage again; should it recur, the drive or the stick may be failing"
         exit 0
     fi
     tools=${2:?usage: backshot1 stage TOOLS_DIR}
@@ -1632,14 +1802,20 @@ stage)
         stage_tree "$tools" "$t"
         tar_tree "$t" | on_host "$DRIVE; mkdir -p \$d/backshot1 && tar -xpf - -C \$d/backshot1 && cd \$d/backshot1 && { [ ! -e keys/disk-passphrase ] || chmod 600 keys/disk-passphrase; } && bin/bko-holt --version && bin/rustic-bko --version && ls -la" ||
             die "staging failed"
+        drive_check host "$(sha_in <"$t/SHA256SUMS")" </dev/null ||
+            die "staged, but the drive's copies aren't what was sent (above): stage again; should it recur, the drive may be failing"
         # The stick's tool root: built if missing, partial or stale; quick
         # if not.
         on_host "$DRIVE; exec $PY3 \"\$d/backshot1/bs1-tools\" ensure \"\$d/backshot1/freebsd/tools\"" </dev/null ||
             die "staged, but the stick's tool root isn't ready (bs1-tools said why above): backshot1 tools"
         exit 0
     fi
+    # The drive's SHA256SUMS (README.md, "The drive's check"), of the sources
+    # here, before a file is sent; the old one goes first, so that a stage
+    # that doesn't finish leaves none.
+    sums=$(manifest_of scp "$tools") || exit 1
     d=$(on_host "$DRIVE; echo \"\$d\"")
-    on_host "mkdir -p '$d/backshot1/bin' '$d/backshot1/runs' '$d/backshot1/keys'; chmod 700 '$d/backshot1/keys'"
+    on_host "mkdir -p '$d/backshot1/bin' '$d/backshot1/runs' '$d/backshot1/keys'; chmod 700 '$d/backshot1/keys'; rm -f '$d/backshot1/SHA256SUMS'"
     scp -q "${OPTS[@]}" "$here"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,hold,xcheck,zimaos} "root@$HOST:$d/backshot1/"
     scp -q "${OPTS[@]}" "$here/bs1-deepin" "root@$HOST:$d/backshot1/"   # deepin 25's records and checks (not in the list above: each rehearsal has a copy of it)
     scp -q "${OPTS[@]}" "$here/bs1-rustic" "root@$HOST:$d/backshot1/"   # a network repository's archiver
@@ -1660,6 +1836,10 @@ stage)
     # one anyone can read.
     on_host "chmod 755 '$d'/backshot1/bs1-* '$d'/backshot1/bin/*; chmod 600 '$d'/backshot1/keys/ssh_host_ed25519_key; [ ! -e '$d/backshot1/keys/disk-passphrase' ] || chmod 600 '$d/backshot1/keys/disk-passphrase'; ls -la '$d/backshot1'; for b in bko-holt rustic-bko; do '$d/backshot1/bin/'\$b --version || { echo \"backshot1: \$b doesn't run on this machine (\$(uname -m)): TOOLS_DIR's is built for another? Stage the right one\" >&2; exit 1; }; done" ||
         die "staging failed"
+    on_host "cat >'$d/backshot1/SHA256SUMS.tmp' && mv -f '$d/backshot1/SHA256SUMS.tmp' '$d/backshot1/SHA256SUMS'" <<<"$sums" ||
+        die "staged, but can't write the drive's SHA256SUMS: stage again"
+    drive_check host "$(sha_in <<<"$sums")" </dev/null ||
+        die "staged, but the drive's copies aren't what was sent (above): stage again; should it recur, the drive may be failing"
     ;;
 adopt)
     old_login_if_new
@@ -1807,6 +1987,10 @@ to-stick)
     *) die "usage: backshot1 to-stick [--no-drive]" ;;
     esac
     lane_guard host
+    # The drive's scripts are this checkout's, as stage sent them, before
+    # any of them runs (README.md, "The drive's check").
+    drive_check host ||
+        die "not booting the stick: the drive's files aren't this checkout's (above): $RESTAGE: nothing changed"
     # FreeBSD: the stick can't build its tool root, so it must be whole
     # before the stick boots.
     [[ -z $BSD ]] || on_host "$DRIVE; sh \"\$d/backshot1/bs1-tools-check\" \"\$d/backshot1/freebsd/tools\"" </dev/null ||
@@ -1835,6 +2019,13 @@ release-drive)
     else
         die "neither $HOST nor the stick (find-rescue's address) answers: nothing released, and nothing says it is safe to pull"
     fi
+    ;;
+drive-check)
+    [[ $# -eq 1 ]] || usage_err "usage: backshot1 drive-check"
+    at=$(testbed_at) || exit 1
+    [[ -z $BSD ]] || lane_guard "$at"
+    drive_check "$at" || die "the drive's files aren't this checkout's (above): $RESTAGE"
+    echo "backshot1: the drive's $DRIVE_CHECKED staged files are this checkout's, as stage sent them ($at)" >&2
     ;;
 find-rescue)
     controller_os
@@ -1913,7 +2104,14 @@ plan)
     ;;
 phase2)
     : "${2:?usage: backshot1 phase2 NAME}"
-    machine_check up
+    # machine_check up, where drive_check needs to know which.
+    if at_host; then w=host; else w=rescue; fi
+    machine_check "$w"
+    # The drive's scripts are this checkout's, as stage sent them, before
+    # any of them runs, bs1-restore above all (README.md, "The drive's check").
+    [[ -z $BSD ]] || lane_guard "$w"
+    drive_check "$w" ||
+        die "not restoring: the drive's files aren't this checkout's (above): $RESTAGE: nothing changed"
     run=$(resolve_run "$2")
     echo "backup: $run"
     keep_if_unsaved "$run"

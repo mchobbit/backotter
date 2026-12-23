@@ -1301,7 +1301,7 @@ class LeaveOut(unittest.TestCase):
         (t / "work").mkdir(mode=0o700)
         exe(t / "bin" / "bko-holt", FAKE_HOLT)
         os.environ["FAKE_T"] = str(t)
-        self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("src_words", "leave_out_offer"))
+        self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("src_words", "printable", "leave_out_offer"))
 
     def plan(self, *problems):
         (self.t / "plan.json").write_text(json.dumps({"format": "bko-holt-plan", "schema": 1, "problems": list(problems)}))
@@ -1631,6 +1631,7 @@ layout_info() {{ printf 'x\\n1\\n2\\n3\\n'; }}
 confirm_word() {{ echo "ASK: $1"; read -r w; [[ $w == "$2" ]] || die "not confirmed"; }}
 efivars_rw() {{ {"true" if efivars else "false"}; }}
 {function(t, "src_words")}
+{function(t, "printable")}
 {function(t, "esp_gone")}
 {function(t, "esp_words")}
 {function(t, "espcopy_words")}
@@ -2141,6 +2142,116 @@ esac
             self.assertIn("printf '%s' \"$pp\" >\"$KEYFILE\"", f)
             self.assertNotRegex(f, r"say [^\n]*\$pp")
             self.assertNotRegex(f, r"echo [^\n]*\$pp")
+
+
+
+# rustic-bko ls --json --long: $FAKE_T/snap.json for the snapshot (--recursive),
+# $FAKE_T/tree.json for the restored tree.  zfs get canmount: $FAKE_T/canmount.json.
+FAKE_RUSTIC = r"""#!/usr/bin/env python3
+import json, os, sys
+T = os.environ["FAKE_T"]
+print(open(os.path.join(T, "snap.json" if "--recursive" in sys.argv else "tree.json")).read())
+"""
+FAKE_ZFS = r"""#!/usr/bin/env python3
+import json, os, sys
+T = os.environ["FAKE_T"]
+a = sys.argv[1:]
+cm = json.load(open(os.path.join(T, "canmount.json")))
+if a[:5] != ["get", "-H", "-o", "value", "canmount"] or a[5] not in cm:
+    sys.exit(1)
+print(cm[a[5]])
+"""
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class MetaCompare(unittest.TestCase):
+    """meta_compare's mounts (audit 2026-12-23 F5): a ZFS dataset of the restored
+    pool that load mounts over the tree (/home on Ubuntu ZFS-on-root, Proxmox,
+    TrueNAS) is the restored system and is compared; only binds and an inactive
+    boot environment under /run/bko-be are not."""
+
+    TREE = "/mnt/bko-target"
+
+    def setUp(self):
+        self.t = t = Path(tempfile.mkdtemp(prefix="bko-metacmp-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        (t / "bin").mkdir()
+        (t / "out").mkdir()
+        exe(t / "bin" / "rustic-bko", FAKE_RUSTIC)
+        exe(t / "bin" / "zfs", FAKE_ZFS)
+        os.environ["FAKE_T"] = str(t)
+        self.func = function(LIB.read_text(), "meta_compare")
+        self.canmount = {"rpool/ROOT/ubuntu_new": "noauto", "rpool/USERDATA/home": "on",
+                         "rpool/ROOT/ubuntu_old": "noauto", "rpool/srv": "noauto"}
+
+    @staticmethod
+    def e(path, kind="dir", size=0, mode=0o40755):
+        d = {"path": path, "type": kind, "mode": mode, "uid": 0, "gid": 0, "mtime": "2026-12-01T00:00:00Z"}
+        if kind == "file":
+            d["size"] = size
+        return d
+
+    def go(self, mounts, snap, tree):
+        T = self.TREE
+        (self.t / "mounts").write_text("".join(" ".join(m) + "\n" for m in mounts))
+        (self.t / "snap.json").write_text(json.dumps([self.e(*x) for x in snap]))
+        (self.t / "tree.json").write_text(json.dumps([self.e(T + "/" + x[0], *x[1:]) for x in tree]))
+        (self.t / "canmount.json").write_text(json.dumps(self.canmount))
+        exe(self.t / "bin" / "findmnt", f"#!/bin/sh\ncat {self.t}/mounts\n")
+        script = f"""set -uo pipefail
+export PATH={self.t}/bin:$PATH LOG={self.t}/log BIN={self.t}/bin
+{self.func}
+meta_compare repo pw snap:/ {T} {self.t}/out
+echo "RC=$?"
+"""
+        exe(self.t / "s.sh", script)
+        r = subprocess.run([BASH, str(self.t / "s.sh")], capture_output=True, text=True, timeout=60)
+        return r, (self.t / "out" / "compare-unexpected.txt").read_text(), (self.t / "out" / "compare-expected.txt").read_text()
+
+    def ubuntu(self):
+        T = self.TREE
+        mounts = [(T, "zfs", "rpool/ROOT/ubuntu_new"), (T + "/home", "zfs", "rpool/USERDATA/home"),
+                  (T + "/dev", "devtmpfs", "udev"), (T + "/run/bko-be/ubuntu_old", "zfs", "rpool/ROOT/ubuntu_old")]
+        snap = [("dev",), ("etc",), ("home",), ("home/u",), ("home/u/notes", "file", 5, 0o100644),
+                ("run",), ("srv",)]
+        tree = [("dev",), ("dev/null", "char"), ("etc",), ("home",), ("home/u",), ("home/u/notes", "file", 6, 0o100600),
+                ("run",), ("run/bko-be",), ("run/bko-be/ubuntu_old",), ("run/bko-be/ubuntu_old/etc",), ("srv",)]
+        return mounts, snap, tree
+
+    def test_a_dataset_of_the_restored_pool_is_compared(self):
+        r, unexpected, expected = self.go(*self.ubuntu())
+        self.assertIn("RC=1", r.stdout, r.stdout + r.stderr)
+        self.assertIn("home/u/notes: size 5, restored 6; mode 644, restored 600", unexpected, r.stdout)
+        self.assertNotIn("home: mounted over", expected)
+        self.assertNotIn("home/u/notes", expected)
+
+    def test_binds_and_an_inactive_boot_environment_are_not(self):
+        r, unexpected, expected = self.go(*self.ubuntu())
+        self.assertIn("dev: mounted over (devtmpfs), not the restored system", expected)
+        self.assertIn("run/bko-be/ubuntu_old: mounted over (zfs), not the restored system", expected)
+        self.assertIn("run/bko-be: a mount point bko-holt load made for a boot environment", expected)
+        self.assertNotIn("run/bko-be", unexpected)
+        self.assertNotIn("dev/null", unexpected + expected)
+        self.assertEqual(unexpected.splitlines(), ["home/u/notes: size 5, restored 6; mode 644, restored 600"])
+
+    def test_a_whole_restore_passes(self):
+        mounts, snap, tree = self.ubuntu()
+        tree = [x if x[0] != "home/u/notes" else ("home/u/notes", "file", 5, 0o100644) for x in tree]
+        r, unexpected, _ = self.go(mounts, snap, tree)
+        self.assertIn("RC=0", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(unexpected, "")
+
+    def test_noauto_outside_the_be_dir_or_unknown_is_compared(self):
+        # A canmount=noauto dataset the source had mounted (load mounts it at
+        # its own place) is the system's; so is one whose canmount zfs can't tell.
+        T = self.TREE
+        mounts, snap, tree = self.ubuntu()
+        mounts += [(T + "/srv", "zfs", "rpool/srv"), (T + "/run/bko-be/ghost", "zfs", "rpool/ROOT/ghost")]
+        tree += [("srv/x", "file", 1, 0o100644), ("run/bko-be/ghost",)]
+        r, unexpected, expected = self.go(mounts, snap, tree)
+        self.assertIn("srv/x: restored, not in the backup (file)", unexpected, r.stdout)
+        self.assertIn("run/bko-be/ghost: restored, not in the backup (dir)", unexpected)
+        self.assertNotIn("srv: mounted over", expected)
 
 
 if __name__ == "__main__":

@@ -343,6 +343,84 @@ if [[ -n ${HT_KEEP_LUKS:-}${HT_LOAD_ARGS:-} ]]; then
     ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_KEEP_LUKS and HT_LOAD_ARGS are not the plain cell's run)" >&2; }
 fi
 # t2-only-end
+# t2-only: redump
+# HT_SOURCE_REDUMP='NAME=FILE[:off] ...' (ht1-lib.sh's ht_redump_parse, README
+# "Comparison runs"): after the source's dump, the source dumped again in the same boot
+# by each FILE, with the main dump's flags, into dumps/src-NAME.json; ":off" turns the
+# source prep's fault off first (/run/bko-fault/off).
+ht_redump_parse
+# t2-only-end
+# t2-only: no-t2-row
+# HT_NO_T2_ROW=1 (README "Comparison runs"): the run writes no Test2 ledger row, whatever
+# else it sets.  A comparison's run (a fault prep, another bko-holt by HT_HOLT_BIN) isn't
+# its cell's, and rows_holt's DEBUG_ENV knows neither HT_SOURCE_PREP nor HT_HOLT_BIN, so
+# its row would count for holt:GUEST, a planned FAIL too.  (No Test2 cell sets it.)
+case ${HT_NO_T2_ROW:-} in
+    "") ;;
+    1) ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_NO_T2_ROW=1)" >&2; } ;;
+    *) echo "HT_NO_T2_ROW: 1 or unset, not $HT_NO_T2_ROW" >&2; exit 2 ;;
+esac
+# t2-only-end
+# t2-only: key-file-from
+# HT_KEY_FILE_FROM=STAGE (README "Comparison runs"; crypttab-key-link's mixed case): the
+# --key-file arguments ht1.sh gives load for the source's encrypted volumes are left out
+# of the dry run and of every stage before STAGE (and of the status calls after them),
+# and given to STAGE and every stage after it, as one who made the containers without a
+# key file and booted with one would.  boot: the containers are made with load's
+# temporary key, which the boot stage's key step removes.  A plain run only, and a source
+# with a passphrase (else the rebuild says the run tests nothing, a harness FAIL).
+# (No Test2 cell sets it.)
+KFF="" KFF_KEYS=() KFF_REST=()
+if [[ -n ${HT_KEY_FILE_FROM:-} ]]; then
+    case $HT_KEY_FILE_FROM in partition|assemble|format|mount|restore|boot|close) ;;
+        *) echo "HT_KEY_FILE_FROM: a load stage (partition, assemble, format, mount, restore, boot, close), not $HT_KEY_FILE_FROM" >&2; exit 2 ;;
+    esac
+    [[ -z $VARIANT && -z $RF_VARIANT && -z $JSON_RUN && -z $RESCUE && -z $ROLOG && -z $LUNREAD && -z ${HT_REFORMAT:-} && -z ${HT_RESUME:-} ]] ||
+        { echo "HT_KEY_FILE_FROM goes with a plain run (no HT_VARIANT, HT_REFORMAT, HT_ROLOG, HT_KEEP_LUKS, HT_LOAD_ARGS or HT_RESUME)" >&2; exit 2; }
+    KFF=$HT_KEY_FILE_FROM
+fi
+# The --key-file pairs of FLAGS (load's flags) into KFF_KEYS, and the others into
+# KFF_REST.  Exit 1 when there are none (the harness's FAIL said).
+kff_split() {  # FLAG...
+    local a=("$@") i
+    KFF_KEYS=() KFF_REST=()
+    for ((i = 0; i < ${#a[@]}; i++)); do
+        if [[ ${a[i]} == --key-file ]] && ((i + 1 < ${#a[@]})); then KFF_KEYS+=(--key-file "${a[i + 1]}"); i=$((i + 1))
+        else KFF_REST+=("${a[i]}"); fi
+    done
+    if ((${#KFF_KEYS[@]} == 0)); then
+        harness "HT_KEY_FILE_FROM=$KFF: load gets no --key-file for this source, so the run tests nothing"; return 1
+    fi
+    say "note: HT_KEY_FILE_FROM=$KFF: ${KFF_KEYS[*]} left out of the dry run and the stages before $KFF, given from $KFF on"
+}
+# t2-only-end
+# t2-only: probe
+# HT_PROBE=FILE (README "Comparison runs"; R11's probe/zfs-r11-probe.sh): a read-only
+# script of the test's, copied to /run/ht-probe and run as root by sh (TMO 300) in the
+# source right after its dump (logs/probe-src.txt, stderr probe-src.err) and in the
+# restored system once its boot has settled, before its dump (logs/probe-dst.txt).  Its
+# exit status goes to logs/probe-src.rc and probe-dst.rc and is never a verdict: an
+# oracle that doesn't go through bko-holt's dump, judged by hand or by cmp-rig.py.  It
+# goes with HT_NO_T2_ROW=1: such a run is not its cell's.  (No Test2 cell sets it.)
+PROBE=""
+if [[ -n ${HT_PROBE:-} ]]; then
+    [[ -f $HT_PROBE && -r $HT_PROBE ]] || { echo "HT_PROBE: no file $HT_PROBE" >&2; exit 2; }
+    [[ ${HT_NO_T2_ROW:-} == 1 ]] || { echo "HT_PROBE goes with HT_NO_T2_ROW=1" >&2; exit 2; }
+    PROBE=$(realpath "$HT_PROBE")
+fi
+# ht_probe src|dst KEY: PROBE run in the guest up on PORT, its records in logs/probe-WHO.*.
+ht_probe() {
+    [[ -n $PROBE ]] || return 0
+    local f=$R/logs/probe-$1 rc
+    if scpk "$2" "$PROBE" root@127.0.0.1:/run/ht-probe 2> "$f.err"; then
+        TMO=300 sshk "$2" 'sh /run/ht-probe; r=$?; rm -f /run/ht-probe; exit $r' > "$f.txt" 2>> "$f.err"; rc=$?
+    else
+        rc=scp; : > "$f.txt"
+    fi
+    echo "$rc" > "$f.rc"
+    say "note: HT_PROBE ${PROBE##*/} in the $([[ $1 == src ]] && echo source || echo "restored system"): exit $rc, $(wc -l < "$f.txt" | tr -d ' ') lines (logs/probe-$1.txt)"
+}
+# t2-only-end
 # DELTA: how far the targets are from the source's disks.  FIT: load is given
 # --fit-largest FIT_PCT, so it fits the layout to them.  FITONLY: the run is a
 # refusal, and stops after plan.
@@ -663,6 +741,20 @@ PY
 # vm-mount and load too, and is typed at the restored disk's prompts: its
 # TPM2 token doesn't unseal on a new machine's TPM (gvars).
 gpass=""; for f in console-passphrase zfs-passphrase luks-passphrase luks-keyfile recovery-key; do [[ -f $W/vms/$G/$f ]] && gpass=$W/vms/$G/$f && break; done
+# t2-only: guest-key
+# HT_GUEST_KEY=FILE (README "Comparison runs"; R11's prep/zfs-r11-vault.pass): the
+# guest's key when vms/GUEST has none, for a source a prep encrypted: it is gpass, so
+# vm-mount --key, the share's passphrase and load's --key-file for each LUKS volume and
+# each ZFS encryption root with a passphrase.  Never a file dropped into the shared
+# vms/GUEST, which other runs read.  A guest with a key of its own refuses it.  It goes
+# with HT_NO_T2_ROW=1: such a run is not its cell's.  (No Test2 cell sets it.)
+if [[ -n ${HT_GUEST_KEY:-} ]]; then
+    [[ -f $HT_GUEST_KEY && -s $HT_GUEST_KEY ]] || { echo "HT_GUEST_KEY: no file $HT_GUEST_KEY, or it is empty" >&2; exit 2; }
+    [[ ${HT_NO_T2_ROW:-} == 1 ]] || { echo "HT_GUEST_KEY goes with HT_NO_T2_ROW=1" >&2; exit 2; }
+    [[ -z $gpass ]] || { echo "HT_GUEST_KEY: $G has a key of its own ($gpass)" >&2; exit 2; }
+    gpass=$(realpath "$HT_GUEST_KEY")
+fi
+# t2-only-end
 ckey=$gpass; [[ $gpass != */luks-keyfile ]] || ckey=""
 # Where the run works and what a pass keeps (ht1-lib.sh; README "Where a run works, and what it keeps").
 HT_BULK=(share 'src-*.qcow2' 'dst-*.qcow2' decoy.qcow2 rescuer.qcow2 rescuer-vmlinuz rescuer-initrd rustic-bko tmp img-key img-key.pub source-vars.fd restored-vars.fd 'restored-disk*-vars.fd')
@@ -684,6 +776,21 @@ dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_
 [[ -z $dbg ]] || ht_note "set for debugging or tests:$dbg"
 # t2-only: luksunread
 [[ -z $LUNREAD ]] || ht_note "set for a test:${HT_KEEP_LUKS:+ HT_KEEP_LUKS=1}${HT_LOAD_ARGS:+ HT_LOAD_ARGS=$HT_LOAD_ARGS}"
+# t2-only-end
+# t2-only: redump
+((${#REDUMP_NAMES[@]} == 0)) || ht_note "set for a test: HT_SOURCE_REDUMP=$HT_SOURCE_REDUMP"
+# t2-only-end
+# t2-only: no-t2-row
+[[ -z ${HT_NO_T2_ROW:-} ]] || ht_note "set for a test: HT_NO_T2_ROW=1"
+# t2-only-end
+# t2-only: key-file-from
+[[ -z $KFF ]] || ht_note "set for a test: HT_KEY_FILE_FROM=$KFF"
+# t2-only-end
+# t2-only: guest-key
+[[ -z ${HT_GUEST_KEY:-} ]] || ht_note "set for a test: HT_GUEST_KEY=$gpass"
+# t2-only-end
+# t2-only: probe
+[[ -z $PROBE ]] || ht_note "set for a test: HT_PROBE=$PROBE"
 # t2-only-end
 # A transactional-update guest's own history of slots (docs/design/aeon.md, M5).
 case $G in microos*|aeon*) [[ -n ${HT_SOURCE_PREP+set} ]] || HT_SOURCE_PREP=$HERE/prep/microos-tu.sh ;; esac
@@ -3984,6 +4091,9 @@ phase_source() {
     else
         bad "dump on the live source: $(tail -1 "$R/logs/source-dump.err")"
     fi
+# t2-only: probe
+    ht_probe src "$gkey"
+# t2-only-end
 # t2-only: rolog
     # (The dump's exit status is 0 when the report line above says PASS.)
     [[ -z $ROLOG ]] || rolog_dump_checks "$(grep -q '^PASS dump on the live source' "$R/report.txt" && echo 0 || echo failed)"
@@ -3998,6 +4108,9 @@ phase_source() {
     fi
 # t2-only: luksunread
     [[ -z $LUNREAD ]] || lunread_source || { vm_down "$gkey"; return; }
+# t2-only-end
+# t2-only: redump
+    ((${#REDUMP_NAMES[@]} == 0)) || ht_redump "$gkey" /root gput "${dflags[@]}"
 # t2-only-end
     sshk "$gkey" 'rm -f /root/bko-holt'
     rawvol_source || { vm_down "$gkey"; return; }
@@ -4457,6 +4570,10 @@ PY
         flags+=("${LOAD_ARGS[@]}")
     fi
 # t2-only-end
+# t2-only: key-file-from
+    # (The key files come back in the stage loop, at KFF.)
+    if [[ -n $KFF ]]; then kff_split "${flags[@]}" || { kept_or_down; return; }; flags=("${KFF_REST[@]}"); fi
+# t2-only-end
     # The fitting variants' own checks come before the dry run (and for
     # nearfull and refuse they are as far as the run goes), on load's
     # arguments as they are here, without --fit-largest: one of the checks is
@@ -4545,6 +4662,9 @@ PY
         ((resumed)) && tag=$s-$((resumed + 1))
         [[ $s == restore || $s == oneshot ]] && extra=("${repo[@]}")
         [[ $s == oneshot ]] && how=(--through close)
+# t2-only: key-file-from
+        [[ -z $KFF || $s != "$KFF" ]] || map+=("${KFF_KEYS[@]}")
+# t2-only-end
         TMO=3600 load_step 0 "$tag" "${map[@]}" "${extra[@]}" "${how[@]}" --commit || {
             sshk "$rkey" 'cat /run/bko-holt/log/load.log' > "$R/logs/rebuild-load.log"
             # What the rescuer looked like when the stage failed.
@@ -4813,6 +4933,9 @@ phase_verify() {
     else
         ok "boot state no worse than the source's (running; the source's $(tr '\n' ' ' < "$R/logs/source-bootstate.txt" | sed 's/ $//'))"
     fi
+# t2-only: probe
+    ht_probe dst "$gkey"
+# t2-only-end
     tinyhat_record restored "$gkey"; tinyhat_compare restored "$( ((uefi)) && echo uefi || echo bios)"
     easyos_record restored "$gkey"; easyos_compare restored
     lvmid_check "$gkey"

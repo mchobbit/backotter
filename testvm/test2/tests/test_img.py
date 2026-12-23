@@ -1735,10 +1735,19 @@ class Refresh(unittest.TestCase):
         self.stubs = os.path.join(self.t, "path")
         os.makedirs(self.stubs)
         self.d = os.path.join(self.w, "holt-bin", "netbsd")
-        wr(os.path.join(self.hr, "holt-bin", self.CODE, "netbsd", "bko-holt"), "new\n", 0o755)
+        self.src = os.path.join(self.hr, "holt-bin", self.CODE)
+        wr(os.path.join(self.src, "netbsd", "bko-holt"), "new\n", 0o755)
+        # HoltTest2's CODE files (t2lib/holt.py's write_code_files) for that build.
+        wr(os.path.join(self.src, "SHA256SUMS"), self.line("netbsd", "new\n"))
+        self.build_info(self.NEW[:7])
         wr(os.path.join(self.d, "bko-holt"), "old\n", 0o755)
         wr(os.path.join(self.d, "COMMIT"), self.OLD + "\n")
         os.makedirs(os.path.join(self.w, "images"))
+
+    def build_info(self, short, code=None):
+        wr(os.path.join(self.src, "BUILD-INFO"),
+           f"bko-holt code {code or self.CODE} (holt {short}), HoltTest2's builds (testvm/test2/t2lib/holt.py)\n"
+           f"sha256 {hashlib.sha256(b'new').hexdigest()} netbsd/bko-holt rustc 1.92 host cage time 0 run r1\n")
 
     def run_it(self):
         e = dict(os.environ, BKO_WORK=self.w, T2_HOST_ROOT=self.hr, PATH=self.stubs + ":" + os.environ["PATH"])
@@ -1806,6 +1815,49 @@ class Refresh(unittest.TestCase):
             r = self.run_it()
         self.assertEqual(r.returncode, 2, r.stderr)
         self.assertEqual(rd(os.path.join(self.d, "COMMIT")), self.OLD + "\n")
+
+    def assert_refused(self, r, why):
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(why, r.stderr)
+        self.assertEqual((rd(os.path.join(self.d, "bko-holt")), rd(os.path.join(self.d, "COMMIT"))),
+                         ("old\n", self.OLD + "\n"))
+
+    def test_no_sha256sums_or_no_line_for_the_binary_refuses(self):
+        os.unlink(os.path.join(self.src, "SHA256SUMS"))
+        self.assert_refused(self.run_it(), f"no {self.src}/SHA256SUMS: nothing to check the builds against")
+        wr(os.path.join(self.src, "SHA256SUMS"), self.line("freebsd", "new\n"))
+        self.assert_refused(self.run_it(), "SHA256SUMS has no line for netbsd/bko-holt")
+        wr(os.path.join(self.src, "SHA256SUMS"), self.line("netbsd", "other\n"))
+        self.assert_refused(self.run_it(), "its SHA256SUMS says")
+
+    def test_no_build_info_refuses(self):
+        os.unlink(os.path.join(self.src, "BUILD-INFO"))
+        self.assert_refused(self.run_it(), "BUILD-INFO: nothing says which commit CODE was built from")
+        wr(os.path.join(self.src, "BUILD-INFO"), "something else\n")
+        self.assert_refused(self.run_it(), "BUILD-INFO's first line isn't HoltTest2's")
+
+    def test_a_commit_build_info_doesnt_name_refuses(self):
+        self.build_info("aaaaaaa")
+        self.assert_refused(self.run_it(), f"was built from holt aaaaaaa, not {self.NEW[:7]}")
+
+    def test_a_dirty_or_unknown_build_refuses(self):
+        self.build_info(self.NEW[:7] + ".dirty")
+        self.assert_refused(self.run_it(), "was built from a dirty tree, holt bbbbbbb.dirty")
+        self.build_info("?")
+        self.assert_refused(self.run_it(), "was built from an unknown commit")
+
+    def test_another_codes_build_info_refuses(self):
+        self.build_info(self.NEW[:7], code="d" * 64)
+        self.assert_refused(self.run_it(), "BUILD-INFO names code dddddddddddd, not cccccccccccc")
+
+    def test_a_binary_that_changed_after_the_check_is_not_installed(self):
+        # (cp's stub copies something else: a build that landed between check and copy.)
+        wr(os.path.join(self.stubs, "cp"), f'#!/bin/sh\nfor a; do last=$a; done\necho changed >"$last"\n', 0o755)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 1, r.stderr)
+        self.assertIn("netbsd: not refreshed", r.stderr)
+        self.assertEqual(rd(os.path.join(self.d, "bko-holt")), "old\n")
+        self.assertEqual(sorted(os.listdir(self.d)), ["COMMIT", "bko-holt"])
 
     def test_the_lock_is_held_while_it_copies(self):
         # (cp's stub tries the lock: it must find it taken.)

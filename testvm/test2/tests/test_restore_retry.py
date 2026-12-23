@@ -250,7 +250,7 @@ class Stick(Base):
         t, kept = self.t, self.disk()["kept"]
         shutil.rmtree(t / "work")
         (t / "work").mkdir()
-        own = "".join(function(STICK, n) for n in ("say", "run", "targets_text", "kept_refusal", "finish", "src_words",
+        own = "".join(function(STICK, n) for n in ("say", "run", "targets_text", "kept_refusal", "finish", "src_words", "printable",
                                                      "esp_gone", "esp_words", "espcopy_words", "mkinitfs_words",
                                                      "accept_empty_confirm", "luks_defaults_confirm"))
         own += re.search(r"^ESPCOPY=.*\n", STICK.read_text(), re.M).group(0)       # as the script starts them

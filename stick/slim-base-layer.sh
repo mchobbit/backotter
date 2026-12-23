@@ -177,14 +177,33 @@ has_tier() { [[ " $TIERS " == *" $1 "* ]]; }
 
 [[ $EUID -eq 0 ]] || die "must run as root"
 [[ -f $SOURCE_ISO ]] || die "no such ISO: $SOURCE_ISO"
-for c in xorriso unsquashfs mksquashfs; do
+for c in xorriso unsquashfs mksquashfs findmnt mountpoint; do
     command -v "$c" >/dev/null || die "missing $c"
 done
-# OUT_DIR is wiped on every run, so only reuse one this script created.
-if [[ -e $OUT ]]; then
+# mounts_under DIR: the mount points at or under DIR, one a line (findmnt's
+# TARGETs, their \xHH escapes undone).  Status 1 when findmnt fails.
+mounts_under() {
+    local all t
+    all=$(findmnt -rn -o TARGET) || return 1
+    while IFS= read -r t; do
+        t=$(printf '%b' "$t")
+        if [[ $t == "$1" || $t == "$1"/* ]]; then printf '%s\n' "$t"; fi
+    done <<<"$all"
+}
+# remove_old_out: OUT_DIR is wiped on every run, so only reuse one this
+# script created.  A run that died can leave its chroots' mounts in it (the
+# host's /proc and /sys among them; cleanup says so): with one mounted it is
+# refused, and the rm never leaves OUT_DIR's file system either way.
+remove_old_out() {
+    local left
+    [[ -e $OUT ]] || return 0
     [[ -e $OUT/.slim-base-layer ]] || die "$OUT exists and was not made by this script"
-    rm -rf "$OUT"
-fi
+    left=$(mounts_under "$(realpath "$OUT")") || die "can't list the mounts (findmnt failed)"
+    [[ -z $left ]] ||
+        die "$OUT still has mounts from an earlier run; unmount them first, innermost first:"$'\n'"$left"
+    rm -rf --one-file-system "$OUT"
+}
+remove_old_out
 mkdir -p "$OUT"
 touch "$OUT/.slim-base-layer"
 OUT=$(realpath "$OUT")
@@ -229,10 +248,36 @@ commands_before=$(present_commands)
 
 # --- Chroot setup ---------------------------------------------------------------
 mounts=()
+# cleanup (on any exit before the squashfs, and before it): unmount what is
+# still mounted, innermost first, each recursively and with a few tries (a
+# chroot's mount can stay busy for a moment after its last process), then
+# lazily as the last resort; then say what is still mounted in OUT_DIR, if
+# anything, so that it is no surprise when the next run refuses it.
+# Status 1 then.
 cleanup() {
-    local i
-    for ((i = ${#mounts[@]} - 1; i >= 0; i--)); do umount -R "${mounts[i]}" || true; done
+    local k m n idx=("${!mounts[@]}") left
+    for ((k = ${#idx[@]} - 1; k >= 0; k--)); do
+        m=${mounts[idx[k]]}
+        n=0
+        while mountpoint -q -- "$m" && ((n++ < 5)); do
+            umount -R -- "$m" 2>/dev/null || sleep 1
+        done
+        if mountpoint -q -- "$m"; then
+            echo "slim-base-layer: $m is still busy: unmounting it lazily" >&2
+            umount -R -l -- "$m" || true
+        fi
+    done
+    mounts=()
     rm -f "$ROOT/usr/sbin/policy-rc.d"
+    if ! left=$(mounts_under "$OUT"); then
+        echo "slim-base-layer: can't list the mounts left in $OUT (findmnt failed): check by hand" >&2
+        return 1
+    fi
+    if [[ -n $left ]]; then
+        echo "slim-base-layer: still mounted in $OUT (unmount them by hand before the next run with it):" >&2
+        sed 's/^/  /' <<<"$left" >&2
+        return 1
+    fi
 }
 trap cleanup EXIT
 # api_mounts DIR: the host's /proc, and /sys read-only, in DIR; a /dev of
@@ -549,8 +594,9 @@ done
 [[ $(sha256sum <"$boot_initrd") == "$boot_initrd_sum" ]] ||
     die "something after the plymouth install rebuilt /boot/initrd.img-$kver"
 
-cleanup
+# (Nothing may be left mounted in the root that mksquashfs packs.)
 trap - EXIT
+cleanup || die "mounts are left in $OUT"
 
 # --- Rebuild the layer ---------------------------------------------------------------
 in_root dpkg-query -W -f '${binary:Package}\t${Version}\n' >"$OUT/$LAYER.manifest"

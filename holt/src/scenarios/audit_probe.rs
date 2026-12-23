@@ -270,10 +270,10 @@ fn probe_3_an_unrecognised_whole_disk_is_refused() {
         .and_then(Value::as_array_mut)
         .unwrap();
     for d in disks {
-        if d.get("name").and_then(Value::as_str) == Some("sdb")
-            && let Value::Obj(o) = d
-        {
-            o.retain(|(k, _)| k != "boot_code");
+        if d.get("name").and_then(Value::as_str) == Some("sdb") {
+            if let Value::Obj(o) = d {
+                o.retain(|(k, _)| k != "boot_code");
+            }
         }
     }
     let control = planned(&c);

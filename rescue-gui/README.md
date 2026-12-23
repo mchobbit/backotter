@@ -109,14 +109,17 @@ Mono first).
 
 The two halves together: `rescue-gui/flow-test.sh [HOST] [STEP ...]`
 from the repo's top on the Mac builds bko-rescue from this tree on HOST
-(default: `testvm/pick-host --reserve 6 4`) in `/mnt/bko-ram`, runs
-`check.sh real` (or the STEPs named) with `BKO_RESCUE` set to it, deletes
-the RAM dir and brings the flow's screenshots back to
-`~/backotter-work/rescue-gui-shots/flow/` (with `check.log` on a failure).
+(default: `testvm/pick-host --reserve 6 4`) in `/mnt/bko-ram`, from its
+own copy of the tree, `~/backotter-work/rescue-gui-wt-TAG` (TAG: the run's
+time and pid, so runs from two sessions on one host never share one),
+runs `check.sh real` (or the STEPs named) with `BKO_RESCUE` set to it,
+deletes the RAM dir and the copy, and brings the flow's screenshots back
+to `~/backotter-work/rescue-gui-shots/flow-TAG/` (with `check.log` on a
+failure).
 `check.sh real` alone needs `BKO_RESCUE`; with it set, a bare `check.sh`
 runs `real` after the other three.  `BKO_QT_BINDING=pyqt6
 rescue-gui/flow-test.sh HOST` runs it under PyQt6 (shots in
-`rescue-gui-shots/flow-pyqt6/`).
+`rescue-gui-shots/flow-pyqt6-TAG/`).
 
 On FreeBSD: `rescue-gui/bsd-test.sh [HOST] [STEP ...]` from the repo's
 top on the Mac boots freebsd15's Rust build image on a throwaway
@@ -124,8 +127,10 @@ top on the Mac boots freebsd15's Rust build image on a throwaway
 --reserve 8 6 --guest freebsd15`), installs Python 3.12, PySide6 and the
 Noto fonts there with pkg, and runs bko-rescue's cargo test, its header
 test, testvm/rescue's pty tools, then check.sh's four steps with pkg's
-python3.12, offscreen.  The logs, `pkgs.txt` (versions and disk used) and
-the screenshots land in `~/backotter-work/rescue-gui-shots/freebsd/`.
+python3.12, offscreen, from its own copy of the tree on HOST,
+`~/backotter-work/rescue-gui-bsd-wt-TAG`, deleted at the end.  The logs,
+`pkgs.txt` (versions and disk used) and the screenshots land in
+`~/backotter-work/rescue-gui-shots/freebsd-TAG/`.
 bsd-guest.sh's header lists the steps.
 
 The venvs' rows in testvm/janitor-rules.tsv are

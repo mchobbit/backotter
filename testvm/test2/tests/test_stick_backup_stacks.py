@@ -179,9 +179,14 @@ class Stacked(LibBase):
         r = self.run_bash('INTERNAL=(nvme0n1 nvme1n1); stacked_disks && echo "STACKED [$STACK_WHAT]"')
         self.assertIn("STACKED [md RAID, LUKS, ZFS, LVM]", r.stdout)
 
-    def esps(self, rows, mounted):
+    def esps(self, rows, mounted, elsewhere=()):
+        # MOUNTED: in the tree at $SRC (findmnt -R); ELSEWHERE: mounted, but
+        # not there (bko-store scan's, a mount by hand), which counts as none.
         exe(self.t / "bin" / "lsblk", '#!/bin/bash\ncat <<"EOF"\n' + "".join(r + "\n" for r in rows) + "EOF\n")
-        exe(self.t / "bin" / "findmnt", '#!/bin/bash\n[[ " %s " == *" $3 "* ]]\n' % " ".join(mounted))
+        exe(self.t / "bin" / "findmnt", '#!/bin/bash\ncase "$*" in\n'
+            f'"-R -nro SOURCE {self.t}/src") printf "%s\\n" {" ".join(mounted)} ;;\n'
+            f'"-rn -S "*) [[ " {" ".join((*mounted, *elsewhere))} " == *" $3 "* ]] ;;\n'
+            '*) exit 1 ;;\nesac\n')
         r = self.run_bash('INTERNAL=(vda); unmounted_esps && echo "ESPS [$UNMOUNTED_ESPS]" || echo "NONE [$UNMOUNTED_ESPS]"')
         return r.stdout.split("REASON=")[0].strip()
 
@@ -196,6 +201,8 @@ class Stacked(LibBase):
                 "/dev/vda5 part  c12a7328-f81f-11d2-ba4b-00a0c93ec93b"]
         self.assertEqual(self.esps(rows, ["/dev/vda3"]), "ESPS [/dev/vda1 /dev/vda4]")
         self.assertEqual(self.esps(rows, ["/dev/vda1", "/dev/vda3", "/dev/vda4"]), "NONE []")
+        # Audit F2: an ESP mounted outside $SRC is one the installed system doesn't mount.
+        self.assertEqual(self.esps(rows, ["/dev/vda3", "/dev/vda4"], ["/dev/vda1"]), "ESPS [/dev/vda1]")
 
     def test_whole_disk_btrfs(self):
         self.lsblk({"vda": ["btrfs"]})
@@ -240,10 +247,75 @@ class Unreadable(LibBase):
                                  "/home\tsaved without its metadata: not a directory",
                                  "/gone\tleft out: x: No such file or directory"])
 
-    def words(self, partial, left):
+    def listed(self, text):
+        log = self.t / "backup.log"
+        log.write_text(textwrap.dedent(text))
+        fn = function(SCRIPT.read_text(), "unreadable_list")
+        r = self.run_bash(fn + f"unreadable_list {log}")
+        return r.stdout.split("REASON=")[0].strip().split("\n")
+
+    def test_the_forks_metadata_warnings(self):
+        # F6: the rustic_core fork's warnings that count toward exit 3
+        # (backend/ignore/mapper.rs, osattrs.rs, ignore.rs): the paths are in
+        # the backup, without that metadata.
+        s = self.t / "src"
+        self.assertEqual(self.listed(f"""\
+            2026-12-23T10:00:01 [WARN] - ignoring extended attribute security.selinux of {s}/etc/shadow: Permission denied (os error 13)
+            2026-12-23T10:00:01 [WARN] - ignoring extended attribute system.posix_acl_access of {s}/etc/shadow: Input/output error (os error 5)
+            2026-12-23T10:00:02 [WARN] - ignoring error obtaining xargs: Error getting xattrs for `"{s}/srv/a \\"q\\" \\u{{e9}}"`: `Os {{ code: 5, kind: Uncategorized, message: "Input/output error" }}`
+            2026-12-23T10:00:03 [WARN] - ignoring file flags of {s}/var/f: Operation not supported (os error 95)
+            2026-12-23T10:00:04 [WARN] - ignoring attributes of {s}/var/g: Input/output error (os error 5)
+            2026-12-23T10:00:05 [WARN] - {s}/home/ada/deep: .ignore not read (a path of PATH_MAX bytes or more), so what it excludes is backed up
+            """), [
+            "/etc/shadow\tsaved without its metadata: extended attribute security.selinux: Permission denied (os error 13); "
+            "saved without its metadata: extended attribute system.posix_acl_access: Input/output error (os error 5)",
+            '/srv/a "q" \u00e9\tsaved without its metadata: its extended attributes couldn\'t be listed: Input/output error',
+            "/var/f\tsaved without its metadata: file flags: Operation not supported (os error 95)",
+            "/var/g\tsaved without its metadata: attributes: Input/output error (os error 5)",
+            "/home/ada/deep\tsaved without its ignore file: .ignore not read (a path of PATH_MAX bytes or more), "
+            "so what it excludes is backed up"])
+
+    def test_left_out_wins_over_metadata(self):
+        s = self.t / "src"
+        self.assertEqual(self.listed(f"""\
+            2026-12-23T10:00:01 [WARN] - ignoring extended attribute user.x of {s}/srv/big: Input/output error (os error 5)
+            2026-12-23T10:00:02 [WARN] - error: scan {s}/srv/big: Input/output error (os error 5)
+            """), ["/srv/big\tleft out: Input/output error (os error 5)"])
+
+    def words(self, partial, left, unnamed="no"):
         fn = function(SCRIPT.read_text(), "partial_words")
-        r = self.run_bash(fn + f"PARTIAL={partial} LEFT_OUT={left}; partial_words")
+        r = self.run_bash(fn + f"PARTIAL={partial} LEFT_OUT={left} PARTIAL_UNNAMED={unnamed}; partial_words")
         return r.stdout.split("REASON=")[0].strip()
+
+    def test_unnamed_is_not_said_left_out(self):
+        # F6: exit 3 with a log the list knows nothing of: never "NOT in the backup".
+        w = self.words(1, 0, "yes")
+        self.assertNotIn("NOT in the backup", w)
+        self.assertIn("doesn't say what", w)
+
+    def said(self, rows, partial, left):
+        f = self.t / "unreadable.txt"
+        f.write_text("".join(f"{p}\t{w}\n" for p, w in rows))
+        t = SCRIPT.read_text()
+        fn = function(t, "partial_list") + function(t, "partial_rest")
+        r = self.run_bash(fn + f"SNAP_ID=abc PARTIAL={partial} LEFT_OUT={left} PARTIAL_UNNAMED=no; "
+                               f"partial_list {f} /x/unreadable.txt; say \"$(partial_rest)\"")
+        return re.sub(r"^\S+ ", "", r.stdout.split("REASON=")[0].strip(), flags=re.M)
+
+    def test_metadata_losses_listed_apart_and_never_the_rest(self):
+        out = self.said([("/srv/big", "left out: Input/output error"),
+                         ("/etc/shadow", "saved without its metadata: extended attribute security.selinux: x")], 2, 1)
+        self.assertEqual(out.split("\n")[:4], [
+            "  Left out, NOT in the backup:", "    /srv/big: Input/output error",
+            "  Saved without some of their metadata (they ARE in the backup; a restore gives them back without what's said):",
+            "    /etc/shadow: saved without its metadata: extended attribute security.selinux: x"])
+        self.assertNotIn("The rest is backed up", out)
+        out = self.said([("/etc/shadow", "saved without its metadata: x")], 1, 0)
+        self.assertNotIn("Left out", out)
+        self.assertNotIn("The rest is backed up", out)
+        out = self.said([("/srv/big", "left out: Input/output error")], 1, 1)
+        self.assertNotIn("Saved without", out)
+        self.assertIn("The rest is backed up and checked: snapshot abc, tagged partial:1.", out)
 
     def test_partial_words(self):
         self.assertEqual(self.words(2, 2), "2 path(s) couldn't be read whole, and are NOT in the backup")
@@ -293,6 +365,22 @@ class Unreadable(LibBase):
         lines = r.stdout.split("REASON=")[0].strip().split("\n")
         self.assertEqual(lines, ["/usr/bin\tleft out: Error: Error while backing up `/usr/bin`"], r.stderr)
         self.assertFalse((self.t / "rustic-args").exists())
+
+    def test_each_run_starts_without_the_last_runs_logs(self):
+        # F12: rustic-bko's --log-file appends (log4rs) and /run/backotter
+        # lives for the whole boot: every log a run writes (rlog NAME) is
+        # removed at its start, or a second run's unreadable_list reads the
+        # first run's warnings too.
+        text = SCRIPT.read_text()
+        used = set(re.findall(r"\$\(rlog ([a-z0-9-]+)\)", text))
+        if '$(rlog "backup-$part")' in text:
+            parts = re.search(r"^    for part in ([a-z ]+); do$", text, re.M)
+            self.assertTrue(parts, "the ESP/BE loop moved")
+            used |= {"backup-" + x for x in parts.group(1).split()}
+        rm = re.search(r'^rm -f "\$RUN"/log/\{([a-z0-9,-]+)\}\.log$', text, re.M)
+        self.assertTrue(rm, "the run's rm of its logs moved")
+        self.assertIn("backup-be", used)
+        self.assertEqual(used - set(rm.group(1).split(",")), set())
 
     def test_list_waits_for_the_snapshot(self):
         # The list is made once the run's snapshot is known, from it.

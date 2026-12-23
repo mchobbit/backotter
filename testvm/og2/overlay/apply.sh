@@ -34,7 +34,8 @@ usage() {
 }
 
 guard() {
-    hits=$(grep -rlE 'OG2-(OVERLAY|PLANT)' "$1/holt" "$1/rescue" 2>/dev/null \
+    # target/ (cargo's, 12 GiB in the Mac's checkout) skipped, not read and then dropped: preflight-og2 timed out.
+    hits=$(grep -rlE --exclude-dir=target 'OG2-(OVERLAY|PLANT)' "$1/holt" "$1/rescue" 2>/dev/null \
         | grep -v '/target/' || true)
     if [ -n "$hits" ]; then
         echo "og2 overlay guard: $1 holds an overlay or a plant:" >&2

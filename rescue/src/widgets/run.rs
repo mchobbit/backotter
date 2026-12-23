@@ -435,6 +435,9 @@ impl<I: Io> Ui for FullScreen<I> {
     }
 
     fn review(&mut self, r: &ui::Review, typed: &mut Vec<String>) -> Answer<()> {
+        // The fields start as typed before for each row's same disk (the
+        // app drops a value whose disk changed); a row is confirmed only
+        // by what its own field holds.
         let mut d = Dialog::review(r, typed);
         let mut fresh = true;
         loop {

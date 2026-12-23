@@ -93,6 +93,33 @@ pub fn opening_store(name: &str, disk: &str) -> String {
 pub fn which_store_text(n: usize) -> String {
     format!("The password opens the backups of {n} machines on this disk.  Pick the one you are restoring.")
 }
+/// Which machine? for a store where the backups of the machines FAILED
+/// couldn't be read (audit 2026-12-23 F13): the password opened N others.
+pub fn which_store_failed_text(n: usize, failed: &[&str]) -> String {
+    let machines = if n == 1 { "1 machine".to_string() } else { format!("{n} machines") };
+    let them = if failed.len() == 1 { format!("{}'s backups", failed[0]) } else { format!("the backups of {}", failed.join(", ")) };
+    format!("The password opens the backups of {machines} on this disk.  Also here, {them} couldn't be read, marked below: they are there, but can't be chosen until that is put right.  Pick the one you are restoring.")
+}
+/// A store's machine whose backups couldn't be read: NAME padded, then
+/// bko's name for why (`repo_error`).
+pub fn which_failed_row(name: &str, code: &str) -> String {
+    format!("{name}couldn't be read ({code})")
+}
+/// Under the list, a line each: NAME, why in WORDS, CODE.
+pub fn which_failed_line(name: &str, words: &str, code: &str) -> String {
+    format!("{name}: {words} ({code}).")
+}
+/// What OK on that row says.
+pub fn which_failed_why(name: &str, words: &str, code: &str) -> String {
+    format!("{name}'s backups couldn't be read: {words} ({code}).  Back, then the password again, tries them again; Shell to look into it.")
+}
+pub const STORE_TIMED_OUT: &str = "it took too long to answer";
+pub const STORE_UNREACHABLE: &str = "they can't be reached";
+pub const STORE_NOT_FOUND: &str = "no repository at their address";
+pub const STORE_LOGIN: &str = "the login was refused";
+pub const STORE_ERROR: &str = "rustic-bko couldn't read them";
+pub const STORE_LIST_UNREAD: &str = "rustic-bko's list of them couldn't be read";
+pub const STORE_PLACE: &str = "their address on this disk can't be used";
 
 // ---- An old stick's folder (scan.rs) ----
 /// Disks says where the layout came from: when it was saved, if its
@@ -1903,6 +1930,7 @@ pub const ALL: &[&str] = &[
     OPENING_TITLE, FROM_DEFAULT, FROM_CHOSEN, K_CHANGES, KEYBOARD_SSH, KEYBOARD_SERIAL, KEYBOARD_FIXED, OFFER_TITLE,
     OFFER_DESKTOP, BTN_ANOTHER_LAYOUT, LAYOUT_TITLE, LAYOUT_TEXT, TRY_IT, LAYOUT_FAILED_TITLE, RECOVERY_TITLE, RECOVERY_TEXT,
     RECOVERY_PLAIN, RECOVERY_AFTER, RECOVERY_CHECKING, RECOVERY_SUM, RECOVERY_NOT_IT, RECOVERY_PROBLEM_TITLE, WHICH_TITLE,
+    STORE_TIMED_OUT, STORE_UNREACHABLE, STORE_NOT_FOUND, STORE_LOGIN, STORE_ERROR, STORE_LIST_UNREAD, STORE_PLACE,
     WHICH_PICK_FIRST, SNAPSHOT_TITLE, NEWEST, NEWEST_USUAL, NONE_ROW, NONE_ROW_WHY, SNAPSHOT_NO_PATH, NEWEST_UNCHECKED, NO_SNAPSHOTS_TITLE, BACKUP_SAFE,
     WHAT_HAPPENED, WHY, TODO, BTN_REPORT, BTN_RAW, BTN_NETWORK, BTN_MACHINE, RAW_TITLE, UNREACHABLE_WHY, UNREACHABLE_TODO,
     UNREACHABLE_TITLE, NOT_FOUND_WHY, NOT_FOUND_TODO, NOT_FOUND_TITLE, LOGIN_WHY, LOGIN_TODO, LOGIN_TITLE, LOGIN_KEY_WHY, LOGIN_KEY_TODO, LOGIN_OTHER_TODO, KEY_CHANGED_TITLE, KEY_CHANGED_WHY, KEY_CHANGED_TODO, KEY_UNKNOWN_TITLE, KEY_UNKNOWN_WHY, KEY_UNKNOWN_TODO, BTN_USE_KEY, HOSTKEY_ASKING_TITLE, BTN_THEY_MATCH, HOSTKEY_KEYS, HOSTKEY_NOT_KEPT, HOSTKEY_NO_HOME, LOGIN_AFTER, KEY_NOT_ABSOLUTE, KEY_UNREADABLE, KEY_TOO_BIG, KEY_PUBLIC, KEY_NOT_KEY, KEY_PASSPHRASE, MISMATCH_WHY,
@@ -1938,6 +1966,11 @@ mod tests {
             store_kept("WD Elements 25A3, 4.00 TB", "/run/bko-store/sdb4"),
             opening_store("lovelace", "WD Elements 25A3, 4.00 TB"),
             which_store_text(2),
+            which_store_failed_text(1, &["babbage"]),
+            which_store_failed_text(2, &["babbage", "turing"]),
+            which_failed_row("babbage    ", "repo_error"),
+            which_failed_line("babbage", STORE_ERROR, "repo_error"),
+            which_failed_why("babbage", STORE_TIMED_OUT, "timeout"),
             layout_from_old(Some("22 Nov 2026 01:00 UTC")),
             layout_from_old(None),
             network_text("x", "y"),

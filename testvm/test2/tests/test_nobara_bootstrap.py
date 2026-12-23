@@ -1,7 +1,8 @@
 """nobara-bootstrap.sh (testvm/realworld: Nobara 44 on the
 A100, from the rescue stick, laid out as Nobara's Calamares does
 "Erase disk" with "Encrypt system", its default: ext4 with LVM in LUKS2, a
-plain ext4 /boot) and its QEMU rehearsal: the arguments, and the installer's
+plain ext4 /boot; or --fs btrfs: btrfs with @ and @home in LUKS2, swap an
+unencrypted partition or a file in @swap) and its QEMU rehearsal: the arguments, and the installer's
 rules as the script's own functions run them from its text: the partition
 table (the 4 KiB-aligned last usable sector), the swap suggestion and
 Nobara's LVM plan (against the reader's figures for the A100's 512 GB disk
@@ -10,17 +11,27 @@ as the fstab module's Python formats them, nobaralvm's crypttab rewrite,
 90-nobara-lvm.conf, storage.json and offline.json, grubcfg's
 /etc/default/grub, the greetd config, the keyboard and locale files, the
 users module's /etc/hosts, the NVIDIA test, the bootloader module's
-partition number, the passphrase file's shape.  The rehearsal's BackShot1
+partition number, the passphrase file's shape; for btrfs the table
+(doAutopartition's swap partition and its room rule), fstab, crypttab,
+calamares-luks.conf, grubcfg's command line, storage.json, and bs1-luks's
+adopt on those files (family S).  The rehearsal's BackShot1
 phase: what it stages (`backshot1 stage`'s scripts), its family S record,
 and bs1-luks's adopt and --luks-off on Nobara's files as the script writes
 them (family S, rd.luks.options taken off GRUB's BLS command line).  The
+rehearsal's --fs/--swap (passed through to nobara-bootstrap.sh, the ext4
+command line unchanged) and its layout-aware checks (the btrfs layout's
+fstab, crypttab, GRUB and partition sizes judged on nobara-bootstrap.sh's
+own files and plan line; which checks each layout runs).  The
 nobara44 farm guest (make-nobara.sh, the rehearsal's NOBARA_GUEST mode):
 its QEMU line (the disk first in the boot order past the rescue boot),
 its stop before adopt, its first boot's setup script, the evidence its
-failure keeps.  No
+failure keeps; its --fs/--swap (NAME fixed by the layout, passed through
+to the rehearsal, nothing for ext4; the ext4 check boot's commands the
+bytes of before --fs, the btrfs one's run against a faked guest).  No
 root, no disk: the script stops at its root check.  Only the bs1-luks
 tests need bash 4 (skipped without one); the rest runs on bash 3.2."""
 
+import hashlib
 import json
 import os
 import re
@@ -96,10 +107,13 @@ def block(name):
 PV_NAME_LINE = re.search(r'^PV_NAME="[^"]*"\n', TEXT, re.M).group(0)
 CONSTANTS = "".join(f"{n}={pinned(n)}\n" for n in
                     ("ESP_START_MIB", "ESP_MIB", "BOOT_MIB", "GPT_TAIL", "ESP_NAME", "BOOT_NAME",
-                     "GUID_ESP", "GUID_LINUX")) + PV_NAME_LINE + block("CRYPTTAB_HEADER")
-FUNCTIONS = ["die", "check_passphrase", "last_usable", "layout_sfdisk", "swap_suggestion", "lvm_plan",
-             "kernel_params", "fstab_disk_name", "disk_ssd", "fstab_line", "crypttab_line", "fstab_text",
-             "crypttab_text", "crypttab_rewrite", "dracut_lvm_conf", "grub_default_text", "vconsole_rewrite",
+                     "GUID_ESP", "GUID_LINUX", "ROOT_NAME", "GUID_SWAP", "BTRFS_OPTS", "BTRFS_SWAP_OPTS",
+                     "REQUIRED_GIB")) + PV_NAME_LINE + block("CRYPTTAB_HEADER")
+FUNCTIONS = ["die", "check_passphrase", "last_usable", "layout_sfdisk", "swap_partition_fits", "btrfs_root_end",
+             "layout_btrfs_sfdisk", "swap_suggestion", "lvm_plan", "kernel_params", "btrfs_kernel_params",
+             "fstab_disk_name", "disk_ssd", "fstab_line", "crypttab_line", "fstab_header", "fstab_text",
+             "fstab_btrfs_text", "crypttab_text", "crypttab_rewrite", "dracut_lvm_conf", "dracut_luks_conf",
+             "grub_default_text", "vconsole_rewrite",
              "x11_keyboard_text", "locale_conf_text", "hosts_text", "nvidia_gpu", "efi_partno",
              "greetd_command", "greetd_config", "nobaralvm_files"]
 # The A100's Samsung PM9C1a 512 GB (IDEMA) and the rehearsal's 128 GiB disk.
@@ -131,6 +145,33 @@ def plan_py(pv, swap, required):
     if avail < root + res + 4 * GIB:
         return None
     return root, avail - root - res, res, s
+
+
+def btrfs_layout_py(sectors, swap):
+    """doAutopartition for btrfs (core/PartitionActions.cpp, Nobara's
+    patches): (boot start, root start, root end, swap end or None)."""
+    u = sectors - 67
+    last = u - (u + 1) % 8
+    first = (2 + 600) * 2048
+    fits = (last - first + 1) * 512 > 32 * GIB + 600 * MIB + swap
+    end = last
+    if swap and fits:
+        end = last - (swap // 512 + 1)
+        end -= (end + 1) % 8
+    return first, first + 4194304, end, (last if swap and fits else None)
+
+
+BTRFS = "9a8b7c6d-5e4f-4321-8765-0fedcba98765"
+BTRFS_OPTS = "defaults,relatime,compress=zstd:1,discard=async,X-fstrim.notrim,x-systemd.device-timeout=0"
+BTRFS_SWAP_OPTS = "defaults,relatime,discard=async,X-fstrim.notrim"
+# dracutlukscfg's file (DracutLuksCfgJob.cpp's strings) for an encrypted
+# root, an unencrypted /boot and no LUKS swap.
+CALAMARES_LUKS = ("# Configuration file automatically written by the Calamares system installer\n"
+                  "# (This file is written once at install time and should be safe to edit.)\n"
+                  "# Enables support for LUKS full disk encryption with single sign on from GRUB.\n"
+                  "\n"
+                  "# force installing /etc/crypttab even if hostonly=\"no\"\n"
+                  "install_items+=\" /etc/crypttab \"\n")
 
 
 def swap_py(ram):
@@ -177,6 +218,11 @@ class Arguments(unittest.TestCase):
         iso = "/nonexistent/bko-test/Nobara-44-Desktop-2026-12-04.iso"
         self.accepted("BKOTESTNOSUCHDISK1", iso, "/nonexistent/bko-test/keys", "a100")
         self.accepted("BKOTESTNOSUCHDISK2", iso, "/nonexistent/bko-test/keys", "nobtest")
+        keys = "/nonexistent/bko-test/keys"
+        self.accepted("--fs", "btrfs", "BKOTESTNOSUCHDISK1", iso, keys, "g3")
+        self.accepted("--fs", "btrfs", "--swap", "file", "BKOTESTNOSUCHDISK1", iso, keys, "g3")
+        self.accepted("--swap", "suspend", "--fs", "btrfs", "BKOTESTNOSUCHDISK1", iso, keys, "g3")
+        self.accepted("--fs", "ext4", "--swap", "suspend", "BKOTESTNOSUCHDISK1", iso, keys, "g3")
 
     def test_bad_command_lines(self):
         iso, keys = "/x/n.iso", "/x/keys"
@@ -190,6 +236,13 @@ class Arguments(unittest.TestCase):
         self.refused("isn't a plain host name", "S7XMNF0Y787118", iso, keys, "think.pad")
         self.refused("absolute paths", "S7XMNF0Y787118", "n.iso", keys, "a100")
         self.refused("absolute paths", "S7XMNF0Y787118", iso, "keys", "a100")
+        self.refused("--fs takes ext4 or btrfs", "--fs", "xfs", "S7XMNF0Y787118", iso, keys, "a100")
+        self.refused("--swap takes suspend or file", "--fs", "btrfs", "--swap", "small", "S7XMNF0Y787118", iso, keys, "a100")
+        self.refused("is for --fs btrfs", "--swap", "file", "S7XMNF0Y787118", iso, keys, "a100")
+        self.refused("usage:", "--fs", "btrfs", "S7XMNF0Y787118", iso, keys)
+        self.refused("usage:", "--fs")
+        self.refused("usage:", "--fs=btrfs", "S7XMNF0Y787118", iso, keys, "a100")
+        self.refused("usage:", "--zap", "x", "S7XMNF0Y787118", iso, keys, "a100")
 
 
 class Pins(unittest.TestCase):
@@ -238,6 +291,39 @@ class Pins(unittest.TestCase):
         pos = [TEXT.index(m) for m in marks]
         self.assertEqual(pos, sorted(pos))
 
+    def test_btrfs_pins(self):
+        # partition.conf's and mount.conf's btrfs settings (checked against
+        # the ISO's files at run time), kpmcore's commands for btrfs inside
+        # LUKS and for the swap partition, the fstab module's swap file.
+        self.assertEqual((pinned("ROOT_NAME"), pinned("GUID_SWAP"), pinned("SWAPFILE_MIB")),
+                         ("root", "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F", "512"))
+        self.assertEqual((pinned("BTRFS_OPTS"), pinned("BTRFS_SWAP_OPTS")), (BTRFS_OPTS, BTRFS_SWAP_OPTS))
+        for want in ('live mkfs.btrfs --force "/dev/mapper/$MAP"', 'live btrfs filesystem label "/dev/mapper/$MAP" ""',
+                     'live btrfs check "/dev/mapper/$MAP"', 'live mkswap "$SWAPP"', 'live swaplabel --label swap "$SWAPP"',
+                     'mount -t btrfs -o "$BTRFS_OPTS" "/dev/mapper/$MAP" "$T"',
+                     'subvols=(@ @home); [[ $SWAP != file ]] || subvols+=(@swap)',
+                     'live btrfs subvolume create "$TL/$s"',
+                     'mount -t btrfs -o "subvol=/@,$BTRFS_OPTS" "/dev/mapper/$MAP" "$T"',
+                     'mount -t btrfs -o "subvol=/@home,$BTRFS_OPTS" "/dev/mapper/$MAP" "$T/home"',
+                     'mount -t btrfs -o "subvol=/@swap,$BTRFS_SWAP_OPTS" "/dev/mapper/$MAP" "$T/swap"',
+                     'live chattr +C +m "$TL/swap/swapfile"', 'chmod 600 "$T/swap/swapfile"',
+                     'live mkswap "$TL/swap/swapfile"', 'dracut_luks_conf >"$T/etc/dracut.conf.d/calamares-luks.conf"',
+                     'nobaralvm_files "$TL"\n', "'availableFileSystemTypes:  [\"ext4\",\"btrfs\"]'",
+                     "'btrfsSwapSubvol: /@swap'", '"      options: [ ${BTRFS_OPTS//,/, } ]"',
+                     'rootflags=subvol=@ "rd.luks.uuid=$LUKS_UUID"'):
+            self.assertIn(want, TEXT)
+        # The mount module's order: the btrfs as a whole, its subvolumes
+        # made, unmounted, then @ and @home (before /boot).
+        order = [TEXT.index(w) for w in ('mount -t btrfs -o "$BTRFS_OPTS"', 'live btrfs subvolume create', 'umount "$T"\n',
+                                         'mount -t btrfs -o "subvol=/@,', 'mount -t btrfs -o "subvol=/@home,',
+                                         'mount -t ext4 -o defaults,relatime,nodiscard "$BOOTP" "$T/boot"')]
+        self.assertEqual(order, sorted(order))
+        # create_swapfile's order: chattr on the empty file, then the zeros.
+        order = [TEXT.index(w) for w in (': >"$T/swap/swapfile"', "live chattr +C +m", "head -c $((SWAPFILE_MIB",
+                                         'chmod 600 "$T/swap/swapfile"', 'live mkswap "$TL/swap/swapfile"',
+                                         'fstab_btrfs_text "$ESP_UUID"')]
+        self.assertEqual(order, sorted(order))
+
     def test_no_backshot1_unlock(self):
         # A stock installer-made system: BackShot1's unlock comes later.
         self.assertNotIn("keyfile-timeout", TEXT)
@@ -265,6 +351,57 @@ class Layout(Base):
                 start, size = (int(x) for x in re.findall(r"(?:start|size)=(\d+)", line))
                 self.assertEqual((start % 8, size % 8), (0, 0), (n, line))
                 self.assertLessEqual(start + size, n - 67)
+
+
+class BtrfsLayout(Base):
+    """doAutopartition's btrfs table: the root to the swap partition's
+    start (4 KiB-aligned), the swap partition to the last usable sector,
+    left out without room for requiredStorage + 600 MiB + the swap."""
+
+    def table(self, n, swap):
+        return [tuple(int(x) for x in re.findall(r"(?:start|size)=(\d+)", line))
+                for line in self.out(f"layout_btrfs_sfdisk {n} {swap}").splitlines()[1:]]
+
+    def test_a100_suspend(self):
+        out = self.out(f"layout_btrfs_sfdisk {A100_SECTORS} 9448928051").splitlines()
+        self.assertEqual(out, [
+            "label: gpt",
+            'start=4096, size=1228800, type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B, name="EFI"',
+            'start=1232896, size=4194304, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="boot"',
+            'start=5427200, size=976333000, type=0FC63DAF-8483-4772-8E79-3D69D8477DE4, name="root"',
+            "start=981760200, size=18454944, type=0657FD6D-A4AB-43C4-84E5-0933C84B4F4F"])
+
+    def test_against_the_installer(self):
+        for n in (A100_SECTORS, QEMU_SECTORS, 500118192, 976773168 + 5, 2000409264, 80 * GIB // 512):
+            for swap in (0, 2 * GIB, 9448928051, 17_000_000_000, 35 * GIB):
+                boot, root, end, swap_end = btrfs_layout_py(n, swap)
+                fits = swap_end is not None
+                rc, _, _ = self.sh(f"swap_partition_fits {n} {swap}")
+                if swap:
+                    self.assertEqual(rc == 0, fits, (n, swap))
+                t = self.table(n, swap if fits else 0)
+                self.assertEqual(t[0], (4096, 1228800))
+                self.assertEqual(t[1], (boot, 4194304))
+                self.assertEqual(t[2], (root, end - root + 1), (n, swap))
+                if fits:
+                    self.assertEqual(t[3], (end + 1, swap_end - end), (n, swap))
+                    # At least the suggestion: the installer's partition is never smaller.
+                    self.assertGreaterEqual(t[3][1] * 512, swap)
+                else:
+                    self.assertEqual(len(t), 3)
+                for start, size in t:
+                    self.assertEqual((start % 8, size % 8), (0, 0), (n, swap))
+                # The last partition (the swap, or the root) ends on the last usable sector.
+                self.assertEqual(sum(t[-1]) - 1, int(self.out(f"last_usable {n}")), (n, swap))
+
+    def test_no_room_for_the_swap(self):
+        # 40 GiB: 32 GiB + 600 MiB + 9 GiB doesn't fit after the ESP.
+        n = 40 * GIB // 512
+        rc, _, _ = self.sh(f"swap_partition_fits {n} 9448928051")
+        self.assertEqual(rc, 1)
+        rc, _, _ = self.sh(f"swap_partition_fits {n} {2 * GIB}")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.out(f"btrfs_root_end {n} 0"), self.out(f"last_usable {n}"))
 
 
 class Plan(Base):
@@ -361,6 +498,62 @@ class Tabs(Base):
         self.assertEqual(self.out(f"grub_default_text '{p}' s1 no Nobara"), want.replace(" splash", ""))
 
 
+class BtrfsTabs(Base):
+    """The btrfs choice's fstab (the fstab module's lines for each subvolume,
+    named by the LUKS mapping), crypttab (its padded line, no rewrite),
+    calamares-luks.conf and grubcfg's command line."""
+
+    def test_fstab_suspend(self):
+        dev = "/dev/mapper/" + MAP
+        lines = [fstab_py("UUID=ABCD-1234", "/boot/efi", "vfat", "defaults,relatime,umask=0077", 2),
+                 fstab_py("UUID=b1", "/boot", "ext4", "defaults,relatime,nodiscard", 2),
+                 fstab_py(dev, "/", "btrfs", "subvol=/@," + BTRFS_OPTS, 0),
+                 fstab_py(dev, "/home", "btrfs", "subvol=/@home," + BTRFS_OPTS, 0),
+                 fstab_py("UUID=s1", "swap", "swap", "defaults", 0),
+                 fstab_py("tmpfs", "/tmp", "tmpfs", "defaults,relatime,mode=1777", 0)]
+        self.assertEqual(self.out(f"fstab_btrfs_text ABCD-1234 b1 {MAP} s1 no yes"),
+                         FSTAB_HEADER + "\n" + "".join(line + "\n" for line in lines))
+        self.assertEqual(self.out(f"fstab_btrfs_text ABCD-1234 b1 {MAP} s1 no no"),
+                         FSTAB_HEADER + "\n" + "".join(line + "\n" for line in lines[:-1]))
+
+    def test_fstab_file(self):
+        dev = "/dev/mapper/" + MAP
+        lines = [fstab_py("UUID=ABCD-1234", "/boot/efi", "vfat", "defaults,relatime,umask=0077", 2),
+                 fstab_py("UUID=b1", "/boot", "ext4", "defaults,relatime,nodiscard", 2),
+                 fstab_py(dev, "/", "btrfs", "subvol=/@," + BTRFS_OPTS, 0),
+                 fstab_py(dev, "/home", "btrfs", "subvol=/@home," + BTRFS_OPTS, 0),
+                 fstab_py(dev, "/swap", "btrfs", "subvol=/@swap," + BTRFS_SWAP_OPTS, 0),
+                 fstab_py("/swap/swapfile", "swap", "swap", "defaults", 0)]
+        self.assertEqual(self.out(f"fstab_btrfs_text ABCD-1234 b1 {MAP} '' yes no"),
+                         FSTAB_HEADER + "\n" + "".join(line + "\n" for line in lines))
+        # The shellprocess's ESP stub reads /boot's UUID from it, as from ext4's.
+        text = self.out(f"fstab_btrfs_text ABCD-1234 b1 {MAP} '' yes yes")
+        boot = [line for line in text.splitlines() if "boot" in line and "efi" not in line]
+        self.assertEqual([line.split(" ")[0].split("=")[1] for line in boot], ["b1"])
+
+    def test_root_partition_disk(self):
+        # The SSD test reads the LUKS partition's disk (globalstorage's device).
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        Path(d, "nvme0n1", "queue").mkdir(parents=True)
+        Path(d, "nvme0n1", "queue", "rotational").write_text("0\n")
+        self.assertEqual(self.out(f"disk_ssd {d} $(fstab_disk_name /dev/nvme0n1p3)"), "yes\n")
+
+    def test_crypttab_dracut_grub(self):
+        self.assertEqual(self.out(f"crypttab_text {MAP} {UUID}").splitlines()[-1],
+                         crypttab_py(MAP, "UUID=" + UUID, "none", "luks,discard,x-initrd.attach"))
+        self.assertEqual(self.out("dracut_luks_conf"), CALAMARES_LUKS)
+        p = f"rd.luks.uuid={UUID} rd.luks.options={UUID}=discard,x-initrd.attach"
+        self.assertEqual(self.out(f"btrfs_kernel_params {UUID}"), p + "\n")
+        head = ("GRUB_DEFAULT='saved'\nGRUB_DISABLE_RECOVERY='true'\nGRUB_DISABLE_SUBMENU='true'\nGRUB_ENABLE_BLSCFG='true'\n"
+                "GRUB_TERMINAL_OUTPUT='console'\nGRUB_TIMEOUT='5'\n")
+        self.assertEqual(self.out(f"grub_default_text '{p}' s1 yes Nobara"),
+                         head + f"GRUB_CMDLINE_LINUX_DEFAULT='quiet rhgb {p} splash resume=UUID=s1'\nGRUB_DISTRIBUTOR='Nobara'\n")
+        # The swap file: no resume= (no swap partition in globalstorage).
+        self.assertEqual(self.out(f"grub_default_text '{p}' '' yes Nobara"),
+                         head + f"GRUB_CMDLINE_LINUX_DEFAULT='quiet rhgb {p} splash'\nGRUB_DISTRIBUTOR='Nobara'\n")
+
+
 class InstallerFiles(Base):
     def setUp(self):
         self.t = Path(tempfile.mkdtemp(prefix="nob-"))
@@ -385,6 +578,16 @@ class InstallerFiles(Base):
         self.assertEqual(json.loads((self.t / "etc/nobara-updater/offline.json").read_text()),
                          {"a": 1, "require_offline_recovery": True})
         self.assertEqual((self.t / "etc/default/grub").read_text(), "GRUB_TIMEOUT=5\nGRUB_DEFAULT=saved\n")
+
+    def test_nobaralvm_files_btrfs(self):
+        # nobaraGuidedStorage without nobaraLvmCreated: {"fs": "btrfs"}.
+        (self.t / "etc/default").mkdir(parents=True)
+        (self.t / "etc/default/grub").write_text("")
+        self.out(f"nobaralvm_files {self.t}")
+        self.assertEqual((self.t / "etc/nobara-updater/storage.json").read_text(), '{\n  "fs": "btrfs"\n}\n')
+        self.assertEqual((self.t / "etc/nobara-updater/offline.json").read_text(),
+                         '{\n  "require_offline_recovery": true\n}\n')
+        self.assertEqual((self.t / "etc/default/grub").read_text(), "\nGRUB_DEFAULT=saved\n")
 
     @unittest.skipUnless(sys.version_info >= (3, 11), "tomllib")
     def test_greetd(self):
@@ -479,12 +682,12 @@ class Scripts(unittest.TestCase):
     def test_qemu_usage(self):
         r = subprocess.run([BASH, str(QEMU)], capture_output=True, text=True, timeout=30)
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("usage: nobara-bootstrap-qemu.sh TEST_IMG ISO WORK_DIR [PORT]", r.stderr)
+        self.assertIn("usage: nobara-bootstrap-qemu.sh [--fs ext4|btrfs] [--swap suspend|file] TEST_IMG ISO WORK_DIR [PORT]", r.stderr)
 
     def test_qemu_drive_layout(self):
         self.assertIn("backshot1/nobara", QTEXT)
         self.assertIn("backshot1/keys", QTEXT)
-        self.assertIn("nobara-bootstrap.sh $SERIAL", QTEXT)
+        self.assertIn("nobara-bootstrap.sh ${BOOTSTRAP_ARGS}$SERIAL", QTEXT)
         self.assertIn("BKO-NOBARA-INSTALL-OK", QTEXT)
         self.assertTrue(TEXT.rstrip().endswith("echo BKO-NOBARA-INSTALL-OK"))
         # The plan line the rehearsal reads.
@@ -548,6 +751,302 @@ class RehearsalBs1(unittest.TestCase):
         rx = self.rehearsal(f"want_crypttab_re {UUID}")
         line = f"{MAP}\tUUID={UUID}\t/backshot1/keys/disk-passphrase:LABEL=mybig512\tluks,discard,x-initrd.attach,keyfile-timeout=30s"
         self.assertRegex(line, rx)
+
+
+# The rehearsal's layout block (BOOTSTRAP_ARGS, the btrfs words) and the
+# block after the rescue boot that reads the plan and picks the LUKS
+# partition (PLAN, LUKS_PART), as the script has them.
+Q_LAYOUT = re.search(r"^BOOTSTRAP_ARGS=\n.*?^fi\n", QTEXT, re.M | re.S).group(0)
+Q_PLAN = re.search(r"^PLAN=\$\(sed .*?^fi\n", QTEXT, re.M | re.S).group(0)
+Q_FUNCS = ["btrfs_plan", "btrfs_crypttab_line", "btrfs_fstab_ok", "btrfs_grub_ok", "has_words",
+           "layout_ext4", "layout_btrfs", "adopt_ext4", "adopt_btrfs", "booted"]
+# nobara-bootstrap.sh's btrfs plan: from "SWAP_B=0" to its plan line.
+B_PLAN = re.search(r"^    SWAP_B=0\n.*?^    echo \"plan: btrfs [^\n]*\n", TEXT, re.M | re.S).group(0)
+# The rehearsal's 8 GiB guest's MemTotal (about 7.7 GiB: the swap
+# suggestion's 8 GiB ramp step).
+QEMU_RAM = 8_123_456_512
+
+
+class RehearsalLayout(Base):
+    """nobara-bootstrap-qemu.sh's --fs/--swap: parsed and refused as
+    nobara-bootstrap.sh does, passed through to it (ext4's command line
+    unchanged), in guest mode too; and its layout-aware checks: which ones
+    each layout runs, and the btrfs ones judged on nobara-bootstrap.sh's own
+    fstab, crypttab, GRUB defaults and plan line.  No QEMU: the script stops
+    at its missing TEST_IMG, the checks run with `on` and `check` faked."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="nob-qlayout-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+
+    def run_qemu(self, *args, env=None):
+        e = {k: v for k, v in os.environ.items() if not k.startswith("NOBARA_")}
+        r = subprocess.run([BASH, str(QEMU), *args], capture_output=True, text=True, timeout=30, env={**e, **(env or {})})
+        return r.returncode, r.stderr
+
+    def test_arguments(self):
+        img, iso = "/nonexistent/bko-test/test.img", "/nonexistent/bko-test/Nobara.iso"
+        for i, opts in enumerate(([], ["--fs", "ext4"], ["--fs", "btrfs"], ["--fs", "btrfs", "--swap", "file"],
+                                  ["--swap", "suspend", "--fs", "btrfs"], ["--fs", "ext4", "--swap", "suspend"])):
+            w = self.t / f"ok{i}"
+            rc, err = self.run_qemu(*opts, img, iso, str(w))
+            # Accepted: as far as the missing TEST_IMG.
+            self.assertEqual((rc, err), (1, f"nobara-bootstrap-qemu: no {img} or {iso}\n"), opts)
+        for i, (opts, want) in enumerate(((["--fs", "xfs"], '--fs takes ext4 or btrfs, not "xfs"'),
+                                          (["--fs", "btrfs", "--swap", "small"], '--swap takes suspend or file, not "small"'),
+                                          (["--swap", "file"], "--swap file is for --fs btrfs"),
+                                          (["--fs", "ext4", "--swap", "file"], "--swap file is for --fs btrfs"),
+                                          (["--fs=btrfs"], "usage: nobara-bootstrap-qemu.sh [--fs ext4|btrfs]"),
+                                          (["--zap", "x"], "usage: nobara-bootstrap-qemu.sh [--fs ext4|btrfs]"))):
+            w = self.t / f"bad{i}"
+            rc, err = self.run_qemu(*opts, img, iso, str(w))
+            self.assertEqual(rc, 2, (opts, err))
+            self.assertIn(want, err)
+            self.assertFalse(w.exists(), opts)
+        rc, err = self.run_qemu("--fs")
+        self.assertEqual(rc, 2)
+        self.assertIn("usage: nobara-bootstrap-qemu.sh [--fs ext4|btrfs]", err)
+        rc, err = self.run_qemu("--fs", "btrfs", img)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("usage: nobara-bootstrap-qemu.sh [--fs ext4|btrfs]", err)
+
+    def test_guest_mode_takes_the_options(self):
+        (self.t / "setup.sh").write_text("true\n")
+        img, iso = "/nonexistent/bko-test/test.img", "/nonexistent/bko-test/Nobara.iso"
+        env = {"NOBARA_GUEST": "nobara44", "NOBARA_GUEST_SETUP": str(self.t / "setup.sh")}
+        rc, err = self.run_qemu("--fs", "btrfs", "--swap", "file", img, iso, str(self.t / "g"), env=env)
+        self.assertEqual((rc, err), (1, f"nobara-bootstrap-qemu: no {img} or {iso}\n"))
+        rc, err = self.run_qemu("--fs", "btrfs", img, iso, str(self.t / "g2"), env={"NOBARA_GUEST": "nobara44"})
+        self.assertEqual(rc, 2)
+        self.assertIn("NOBARA_GUEST needs NOBARA_GUEST_SETUP", err)
+
+    def words(self, fs, swap):
+        r = subprocess.run([BASH, "-c", f"set -euo pipefail\nFS={fs} SWAP={swap}\n{Q_LAYOUT}"
+                            'printf "[%s]|%s|%s|%s|%s\\n" "$BOOTSTRAP_ARGS" "${SUBVOLS:-}" "${BTRFS_OPTS:-}" '
+                            '"${BTRFS_SWAP_OPTS:-}" "${SWAPFILE_B:-}"'], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.rstrip("\n").split("|")
+
+    def test_passed_through_and_ext4_unchanged(self):
+        self.assertEqual(self.words("ext4", "suspend"), ["[]", "", "", "", ""])
+        sf = str(int(pinned("SWAPFILE_MIB")) * MIB)
+        self.assertEqual(self.words("btrfs", "suspend"), ["[--fs btrfs --swap suspend ]", "@ @home", pinned("BTRFS_OPTS"),
+                                                          pinned("BTRFS_SWAP_OPTS"), sf])
+        self.assertEqual(self.words("btrfs", "file"), ["[--fs btrfs --swap file ]", "@ @home @swap", pinned("BTRFS_OPTS"),
+                                                       pinned("BTRFS_SWAP_OPTS"), sf])
+        # The bootstrap's command line: for ext4 exactly the one before --fs.
+        cmd = re.search(r'^ON_TIMEOUT=7200 on backotter ("sudo -n bash -c .*?") >"\$W/bootstrap.log" 2>&1$', QTEXT, re.M).group(1)
+        before = "\"sudo -n bash -c 'cd / && bash $P/nobara-bootstrap.sh $SERIAL $P/$(basename \"$ISO\") $KD $HOST'\""
+
+        def expand(fs, swap, text):
+            r = subprocess.run([BASH, "-c", f"set -euo pipefail\nFS={fs} SWAP={swap}\n{Q_LAYOUT}"
+                                f"P=/mnt/bs1-backup/backshot1/nobara SERIAL=BKONOBTEST ISO=/x/{pinned('ISO_NAME')} "
+                                f"KD=/mnt/bs1-backup/backshot1/keys HOST=nobtest\nprintf '%s\\n' {text}"],
+                               capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            return r.stdout
+        self.assertEqual(expand("ext4", "suspend", cmd), expand("ext4", "suspend", before))
+        self.assertEqual(expand("btrfs", "file", cmd),
+                         "sudo -n bash -c 'cd / && bash /mnt/bs1-backup/backshot1/nobara/nobara-bootstrap.sh --fs btrfs --swap file "
+                         f"BKONOBTEST /mnt/bs1-backup/backshot1/nobara/{pinned('ISO_NAME')} /mnt/bs1-backup/backshot1/keys nobtest'\n")
+        # The main flow picks the layout's checks by --fs.
+        self.assertIn('\n        "layout_$FS"\n', QTEXT)
+        self.assertIn('\n    "adopt_$FS"\n', QTEXT)
+
+    def plan_line(self, sectors, ram, swap):
+        """nobara-bootstrap.sh's own btrfs plan line for SECTORS and RAM."""
+        return self.out(f"DISK=/dev/nvme0n1; part() {{ echo \"${{DISK}}p$1\"; }}\nSWAPFILE_MIB={pinned('SWAPFILE_MIB')}\n"
+                        f"sectors={sectors} ram={ram} SWAP={swap} SWAPP=''\nSWAP_SUGGESTED=$(swap_suggestion $ram)\n" + B_PLAN)
+
+    def qbash(self, body, fs="btrfs", swap="suspend", stdin=None):
+        script = (f"set -euo pipefail\nFS={fs} SWAP={swap} W={self.t} TDEV=nvme0n1 PS=p BIG=mybig512 B=/mnt/bs1-backup\n"
+                  + Q_LAYOUT + "".join(function(f, QTEXT) for f in Q_FUNCS) + body)
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60, input=stdin)
+        return r.returncode, r.stdout, r.stderr
+
+    def test_btrfs_plan_against_the_bootstrap(self):
+        """The rehearsal's reading of the plan line gives the partitions
+        nobara-bootstrap.sh's table makes (layout_btrfs_sfdisk)."""
+        for swap in ("suspend", "file"):
+            line = self.plan_line(QEMU_SECTORS, QEMU_RAM, swap)
+            (self.t / "bootstrap.log").write_text("copy took 1 s\n" + line + "BKO-NOBARA-INSTALL-OK\n")
+            rc, out, err = self.qbash('btrfs_plan "$W/bootstrap.log"', swap=swap)
+            self.assertEqual(rc, 0, err)
+            sw = swap_py(QEMU_RAM) if swap == "suspend" else 0
+            table = [tuple(int(x) for x in re.findall(r"(?:start|size)=(\d+)", t))
+                     for t in self.out(f"layout_btrfs_sfdisk {QEMU_SECTORS} {sw}").splitlines()[1:]]
+            want = f"p3 {table[2][1] * 512}" + (f" p4 {table[3][1] * 512}" if swap == "suspend" else "")
+            self.assertEqual(out, want + "\n", line)
+            self.assertEqual(len(table), 4 if swap == "suspend" else 3)
+        # No room: "swap none".
+        line = self.plan_line(40 * GIB // 512, QEMU_RAM, "suspend")
+        self.assertIn("swap none (", line)
+        (self.t / "bootstrap.log").write_text(line)
+        rc, out, _ = self.qbash('btrfs_plan "$W/bootstrap.log"')
+        self.assertRegex(out, r"^p3 \d+\n$")
+        # ext4's plan line gives nothing.
+        (self.t / "bootstrap.log").write_text("plan: root=1 home=2 reserve=3 swap=4 (MemTotal 5 B)\n")
+        rc, out, _ = self.qbash('btrfs_plan "$W/bootstrap.log"')
+        self.assertEqual((rc, out), (0, ""))
+
+    def fstab(self, swap_uuid, swapfile, ssd):
+        return self.out(f"fstab_btrfs_text ABCD-1234 b1b1b1b1-0000-4000-8000-000000000001 {MAP} '{swap_uuid}' {swapfile} {ssd}")
+
+    def judge(self, fn, text, *args, swap="suspend"):
+        f = self.t / "file"
+        f.write_text(text)
+        rc, out, err = self.qbash(f'{fn} "$W/file" ' + " ".join(f"'{a}'" for a in args), swap=swap)
+        return rc
+
+    def test_fstab_judged_on_the_bootstraps(self):
+        s4 = SWAP_UUID
+        for ssd, rot in (("yes", "0"), ("no", "1")):
+            self.assertEqual(self.judge("btrfs_fstab_ok", self.fstab(s4, "no", ssd), UUID, s4, rot), 0, ssd)
+            self.assertEqual(self.judge("btrfs_fstab_ok", self.fstab("", "yes", ssd), UUID, "", rot, swap="file"), 0, ssd)
+            # /tmp's line disagreeing with the disk's rotational.
+            other = "1" if rot == "0" else "0"
+            self.assertEqual(self.judge("btrfs_fstab_ok", self.fstab(s4, "no", ssd), UUID, s4, other), 1, ssd)
+        good = self.fstab(s4, "no", "yes")
+        self.assertEqual(self.judge("btrfs_fstab_ok", good, UUID, s4, "0", swap="file"), 1)
+        self.assertEqual(self.judge("btrfs_fstab_ok", self.fstab("", "yes", "yes"), UUID, "", "0"), 1)
+        self.assertEqual(self.judge("btrfs_fstab_ok", good, UUID, "0" * 8 + SWAP_UUID[8:], "0"), 1)
+        self.assertEqual(self.judge("btrfs_fstab_ok", good.replace(MAP, "luks-" + "f" * 8 + UUID[8:]), UUID, s4, "0"), 1)
+        self.assertEqual(self.judge("btrfs_fstab_ok", good + good.splitlines()[-1] + "\n", UUID, s4, "0"), 1)
+        self.assertEqual(self.judge("btrfs_fstab_ok", good + "/dev/sdz1 /mnt ext4 defaults 0 2\n", UUID, s4, "0"), 1)
+        self.assertEqual(self.judge("btrfs_fstab_ok", good.replace("compress=zstd:1,", ""), UUID, s4, "0"), 1)
+        ext4 = self.out(f"fstab_text ABCD-1234 b1 r1 h1 {s4} yes")
+        self.assertEqual(self.judge("btrfs_fstab_ok", ext4, UUID, s4, "0"), 1)
+
+    def test_crypttab_and_grub_judged_on_the_bootstraps(self):
+        rc, out, err = self.qbash(f"btrfs_crypttab_line {UUID}")
+        self.assertEqual(out, self.out(f"crypttab_text {MAP} {UUID}").splitlines()[-1])
+        self.assertNotEqual(out, NOBARA_TAB.rstrip("\n"))   # nobaralvm's rewrite is ext4's only
+        p = f'"$(btrfs_kernel_params {UUID})"'
+        grub4 = self.out(f"grub_default_text {p} {SWAP_UUID} yes Nobara")
+        grubf = self.out(f"grub_default_text {p} '' yes Nobara")
+        self.assertEqual(self.judge("btrfs_grub_ok", grub4, UUID, SWAP_UUID), 0)
+        self.assertEqual(self.judge("btrfs_grub_ok", grubf, UUID, ""), 0)
+        self.assertEqual(self.judge("btrfs_grub_ok", grub4, UUID, ""), 1)
+        self.assertEqual(self.judge("btrfs_grub_ok", grubf, UUID, SWAP_UUID), 1)
+        self.assertEqual(self.judge("btrfs_grub_ok", grub4 + "GRUB_ENABLE_CRYPTODISK=y\n", UUID, SWAP_UUID), 1)
+        lvm = self.out(f'grub_default_text "$(kernel_params {VG} {UUID})" {SWAP_UUID} yes Nobara')
+        self.assertEqual(self.judge("btrfs_grub_ok", lvm, UUID, SWAP_UUID), 1)
+        (self.t / "cmdline").write_text(f"BOOT_IMAGE=(hd0,gpt2)/vmlinuz root=UUID={BTRFS} ro rootflags=subvol=@ quiet\n")
+        rc, out, _ = self.qbash(f'has_words "$W/cmdline" root=UUID={BTRFS} rootflags=subvol=@')
+        self.assertEqual(rc, 0, out)
+        rc, out, _ = self.qbash(f'has_words "$W/cmdline" root=UUID={BTRFS} rd.luks.uuid={UUID}')
+        self.assertEqual((rc, out), (1, f"        no rd.luks.uuid={UUID}\n"))
+
+    # The faked ssh: the installed system's answers, from files nobara-bootstrap.sh's own functions wrote.
+    FAKES = r'''
+check() {
+    if [[ $2 == on ]]; then printf 'REMOTE %s\n' "$1"; printf '%s\n' "${@:4}" >>"$W/remote.txt"
+    elif "${@:2}" >/dev/null 2>&1; then printf 'ok %s\n' "$1"; else printf 'FAIL %s\n' "$1"; fi
+}
+on() {
+    shift
+    case $1 in
+    "cryptsetup luksUUID "*) echo "$FX_U" ;;
+    "blkid -s UUID -o value /dev/mapper/"*) echo "$FX_B" ;;
+    "blkid -s UUID -o value /dev/nvme0n1p4") echo "$FX_S4" ;;
+    "cat /sys/block/nvme0n1/queue/rotational") echo 0 ;;
+    "for n in 1 2 3 4;"*) cat "$W/fx-parts" ;;
+    "cat /etc/fstab") cat "$W/fx-fstab" ;;
+    "cat /etc/crypttab") cat "$W/fx-crypttab" ;;
+    "cat /etc/default/grub") cat "$W/fx-grub" ;;
+    "cat /proc/cmdline") cat "$W/fx-cmdline" ;;
+    *) return 0 ;;
+    esac
+}
+fails=()
+'''
+
+    def installed(self, swap):
+        """The installed btrfs system's answers, as nobara-bootstrap.sh
+        writes its files, for the rehearsal's disk."""
+        sw = swap_py(QEMU_RAM) if swap == "suspend" else 0
+        s4 = SWAP_UUID if swap == "suspend" else ""
+        (self.t / "bootstrap.log").write_text(self.plan_line(QEMU_SECTORS, QEMU_RAM, swap))
+        parts = [tuple(int(x) for x in re.findall(r"(?:start|size)=(\d+)", t))
+                 for t in self.out(f"layout_btrfs_sfdisk {QEMU_SECTORS} {sw}").splitlines()[1:]]
+        (self.t / "fx-parts").write_text("".join(f"p{i} {a} {b}\n" for i, (a, b) in enumerate(parts, 1)))
+        (self.t / "fx-fstab").write_text(self.fstab(s4, "yes" if swap == "file" else "no", "yes"))
+        (self.t / "fx-crypttab").write_text(self.out(f"crypttab_text {MAP} {UUID}"))
+        (self.t / "fx-grub").write_text(self.out(f'grub_default_text "$(btrfs_kernel_params {UUID})" "{s4}" yes Nobara'))
+        cmd = self.out(f'grub_default_text "$(btrfs_kernel_params {UUID})" "{s4}" yes Nobara').split("LINUX_DEFAULT='")[1].split("'")[0]
+        (self.t / "fx-cmdline").write_text(f"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-7.3.7 root=UUID={BTRFS} ro rootflags=subvol=@ {cmd}\n")
+        return f"FX_U={UUID} FX_B={BTRFS} FX_S4={s4}\n"
+
+    def layout_run(self, fs, swap, what):
+        fx = self.installed(swap) if fs == "btrfs" else (
+            (self.t / "bootstrap.log").write_text("plan: root=1 home=2 reserve=3 swap=4 (MemTotal 5 B)\n") and "")
+        (self.t / "remote.txt").write_text("")
+        rc, out, err = self.qbash(self.FAKES + fx + Q_PLAN + what, fs=fs, swap=swap)
+        self.assertEqual(rc, 0, err)
+        return out.splitlines(), (self.t / "remote.txt").read_text()
+
+    def test_btrfs_layout_checks_pass_on_the_bootstraps_files(self):
+        for swap in ("suspend", "file"):
+            out, remote = self.layout_run("btrfs", swap, '"layout_$FS"')
+            self.assertEqual([line for line in out if line.startswith("FAIL")], [], swap)
+            local = [line for line in out if line.startswith("ok ")]
+            self.assertEqual(len(local), 5, out)    # sizes, fstab, crypttab, GRUB, /proc/cmdline
+            names = "\n".join(out)
+            self.assertIn("the partitions have the plan's sizes (p1 4096 1228800 p2 1232896 4194304 p3 5427200 ", names)
+            self.assertNotRegex(names, r"VG nobara_|Nobara LVM|volumes have|ext4 nobara_root|90-nobara-lvm.conf;")
+            self.assertIn("REMOTE no LVM: no PV, no LV (no nobara_reserve), no 90-nobara-lvm.conf", out)
+            self.assertIn("compress=zstd:1; the top level's subvolumes: " + ("@ @home @swap" if swap == "file" else "@ @home"), names)
+            self.assertIn('storage.json {"fs": "btrfs"}', names)
+            self.assertIn("awk '$2 == \"root\" { print $1 }'", remote)
+            self.assertNotIn("Nobara LVM", remote)
+            if swap == "file":
+                self.assertIn("REMOTE the swap in use: /swap/swapfile (536870912 B, mode 600, chattr C) on /swap, /@swap of the same btrfs", out)
+                self.assertIn("and no p4 (a swap file)", names)
+                self.assertNotIn("resume=", names)
+            else:
+                self.assertIn("REMOTE the swap in use: p4, labelled swap", out)
+                self.assertIn("p4 (no GPT name, type 0657fd6d, swap labelled swap)", names)
+                self.assertIn("ok /proc/cmdline: root=UUID=<btrfs> rootflags=subvol=@ rd.luks.uuid=<UUID> resume=UUID=<p4>", out)
+                self.assertRegex(names, r"p3 5427200 \d+ p4 \d+ \d+\)")
+
+    def test_ext4_layout_checks_are_the_lvm_ones(self):
+        out, remote = self.layout_run("ext4", "suspend", '"layout_$FS"')
+        names = "\n".join(out)
+        for want in ('"Nobara LVM (system, home, rollback)"', "the VG nobara_<12 hex>", "the volumes have the plan's sizes "
+                     "(root 1 home 2 nobara_reserve 3 swap 4)", "ext4 nobara_root and nobara_home", "90-nobara-lvm.conf",
+                     "rd.luks words and resume=", "no calamares; offline.json and storage.json; /etc/nobara/newinstall"):
+            self.assertIn(want, names)
+        self.assertIn("awk '/Nobara LVM/ { print $1 }'", remote)
+        self.assertIn('grep -q "\\"fs\\": \\"ext4\\"" /etc/nobara-updater/storage.json', remote)
+        self.assertNotIn("subvol", remote)
+
+    def test_adopt_and_later_boots_by_layout(self):
+        for fs in ("ext4", "btrfs"):
+            out, remote = self.layout_run(fs, "file" if fs == "btrfs" else "suspend",
+                                          f'uuid={UUID}\n"adopt_$FS"\nbooted nobara-drive\n')
+            names = "\n".join(out)
+            if fs == "btrfs":
+                self.assertIn("REMOTE the installer's crypttab kept for --luks-off (the fstab module's padded line)", out)
+                self.assertIn(f"grep -qxF '{crypttab_py(MAP, 'UUID=' + UUID, 'none', 'luks,discard,x-initrd.attach')}'", remote)
+                self.assertIn("REMOTE root=UUID= and rootflags=subvol=@ kept on /etc/kernel/cmdline and the running kernel's entry", out)
+                self.assertIn("no etc/cmdline.d file of the initramfs has rd.luks.options", names)
+                self.assertNotIn("/etc/dracut.conf.d/90-nobara-lvm.conf'", remote)
+                self.assertIn(f"REMOTE / is /@ of the btrfs on /dev/mapper/{MAP} (crypt)", out)
+                self.assertNotIn("/ is LVM", names)
+            else:
+                self.assertIn("REMOTE the installer's crypttab kept for --luks-off", out)
+                self.assertIn(f"grep -qxF '{MAP} UUID={UUID} none luks,discard,x-initrd.attach'", remote)
+                self.assertIn("every BLS entry and 90-nobara-lvm.conf; rd.luks.uuid kept", names)
+                self.assertIn("the initramfs's etc/cmdline.d/01-default.conf has rd.luks.uuid=<UUID> and no rd.luks.options", names)
+                self.assertIn(f"REMOTE / is LVM on /dev/mapper/{MAP}", out)
+                self.assertNotIn("subvol", names)
+            for both in ("REMOTE the installer's GRUB defaults kept for --luks-off", "the remade initramfs has that crypttab"):
+                self.assertIn(both, names)
+
+    def test_family_s_record_is_the_same_for_btrfs(self):
+        # want_record has no layout in it: bs1-luks makes both family S (dracut).
+        self.assertNotIn("$FS", function("want_record", QTEXT))
+        self.assertNotIn("$FS", function("want_crypttab_re", QTEXT))
 
 
 def modern_bash():
@@ -665,6 +1164,57 @@ class FamilyS(FakesBase):
         r = subprocess.run([BASH4, "-c", script, "x", str(tab), f"{MAP}|S|{UUID}|1|0"], capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn(f"{MAP}\tUUID={UUID}\t{KEYSPEC}\tluks,discard,x-initrd.attach,keyfile-timeout=30s\n", r.stdout)
+
+
+@unittest.skipUnless(BASH4, "bs1-luks needs bash 4 or newer")
+class FamilySBtrfs(FakesBase):
+    """bs1-luks on what the btrfs choice writes: the fstab module's padded
+    crypttab line, GRUB's defaults with btrfs_kernel_params, the BLS options
+    grub2-mkconfig's 10_linux makes (root=UUID=, rootflags=subvol=@),
+    calamares-luks.conf and no 90-nobara-lvm.conf."""
+
+    def setUp(self):
+        super().setUp()
+        self.vols = [f"/dev/nvme0n1p3 {UUID} {MAP}"]
+        grub = bootstrap_out(f'grub_default_text "$(btrfs_kernel_params {UUID})" {SWAP_UUID} yes Nobara')
+        tab = bootstrap_out(f"crypttab_text {MAP} {UUID}")
+        self.options = (f"root=UUID={BTRFS} ro rootflags=subvol=@ quiet rhgb rd.luks.uuid={UUID} "
+                        f"rd.luks.options={UUID}=discard,x-initrd.attach splash resume=UUID={SWAP_UUID}")
+        self.write(tab, grub, self.options + "\n", self.options, "", luks.gb_grubenv(""))
+        self.dconf.unlink()
+        self.dconf = self.t / "etc/dracut.conf.d/calamares-luks.conf"
+        self.dconf.write_text(bootstrap_out("dracut_luks_conf"))
+
+    def test_family_s(self):
+        out = self.adopt()
+        self.assertIn(f"family S (initramfs: dracut): {MAP}:{UUID}:S", out)
+        for f in (self.grub, self.kcmd, self.entry, self.rescue):
+            text = f.read_text()
+            self.assertNotIn("rd.luks.options", text, f)
+            self.assertIn(f"rd.luks.uuid={UUID}", text, f)
+            self.assertIn(f"resume=UUID={SWAP_UUID}", text, f)
+        for f in (self.kcmd, self.entry, self.rescue):
+            self.assertIn(f"root=UUID={BTRFS} ro rootflags=subvol=@ ", f.read_text(), f)
+        self.assertEqual(self.dconf.read_text(), CALAMARES_LUKS)
+        line = [x for x in self.tab.read_text().splitlines() if x.startswith(MAP)]
+        self.assertEqual(len(line), 1)
+        self.assertRegex(line[0], rehearsal_out(f"want_crypttab_re {UUID}"))
+        self.assertNotIn("rd.luks.options", self.image().get("etc/cmdline.d/01-default.conf", ""))
+
+    def test_rerun_and_luks_off(self):
+        before = self.files()
+        self.adopt()
+        adopted = self.files()
+        self.assertIn("unchanged; the initramfs isn't remade", self.adopt())
+        self.assertEqual(self.files(), adopted)
+        self.adopt("luks_off")
+        # The padded crypttab line comes back byte for byte.
+        self.assertEqual(self.files(), before)
+
+    def test_tab_line(self):
+        r = subprocess.run([BASH4, "-c", f'. "{BS1}/bs1-luks"; lk_tab_line "$1" {MAP} /dev/nvme0n1p3 {UUID}', "x", str(self.tab)],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout), (0, "none luks,discard,x-initrd.attach\n"), r.stderr)
 
 
 def exe(path, text):
@@ -960,6 +1510,235 @@ echo "$HOST $TDEV [$PS] $SIZE"
                   "qemu-img snapshot -c fresh-install", "console-boot.py", "NOBARA_GUEST=$name NOBARA_GUEST_SETUP=",
                   "DISK_DIR=$wdir", "realworld/nobara-bootstrap-qemu.sh", "== INSTALLED"):
             self.assertIn(f, text)
+
+
+class GuestLayout(unittest.TestCase):
+    """make-nobara.sh's --fs/--swap: parsed and refused as the rehearsal
+    does, NAME fixed by the layout (nobara44, nobara44btrfs,
+    nobara44btrfsfile: a btrfs build never overwrites nobara44), passed
+    through to nobara-bootstrap-qemu.sh (nothing for ext4: its command line
+    as before), and the check boot's commands: for ext4 the bytes of before
+    --fs, for btrfs the layout's checks, run here against a faked guest.
+    No QEMU: the install is a fake bash that records its arguments."""
+
+    MAKE = TESTVM / "make-nobara.sh"
+    MTEXT = MAKE.read_text()
+    ISO = "Nobara-44-Desktop-2026-12-04.iso"
+    KARGS = "console=tty0 console=ttyS0,115200n8 plymouth.enable=0"
+    # sha256 of the check boot's commands as make-nobara.sh sent them before
+    # --fs (46b091bd); FS=ext4 must send the same bytes.
+    EXT4_SHA256 = "6fd7872daf5ef27dd1edc83c76a32b78f92eb581e41d269217b707e3581bb1bc"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="nob-glayout-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.bin = self.t / "bin"
+        self.bin.mkdir()
+
+    def make(self, *args, env=None):
+        e = {k: v for k, v in os.environ.items() if not k.startswith(("NOBARA_", "ADD_SSH_KEY"))}
+        r = subprocess.run([BASH, str(self.MAKE), *args], capture_output=True, text=True, timeout=60,
+                           env={**e, **(env or {})})
+        return r.returncode, r.stderr
+
+    def test_arguments_and_names(self):
+        iso = self.t / self.ISO
+        iso.write_text("")
+        rest = [str(iso), "/nonexistent/bko-test/rescue.img", str(self.t / "wd")]
+        # Accepted, as far as the missing rescue image.
+        for opts, name in (([], "nobara44"), (["--fs", "ext4"], "nobara44"),
+                           (["--fs", "ext4", "--swap", "suspend"], "nobara44"),
+                           (["--fs", "btrfs"], "nobara44btrfs"), (["--swap", "suspend", "--fs", "btrfs"], "nobara44btrfs"),
+                           (["--fs", "btrfs", "--swap", "file"], "nobara44btrfsfile")):
+            rc, err = self.make(*opts, name, *rest)
+            self.assertEqual((rc, err), (1, "make-nobara: no such rescue image: /nonexistent/bko-test/rescue.img\n"), opts)
+        usage = "[--fs ext4|btrfs] [--swap suspend|file] NAME ISO TEST_IMG WORK_DIR"
+        for opts, name, want in (
+                (["--fs", "xfs"], "nobara44", '--fs takes ext4 or btrfs, not "xfs"'),
+                (["--fs", "btrfs", "--swap", "small"], "nobara44btrfs", '--swap takes suspend or file, not "small"'),
+                (["--swap", "file"], "nobara44", "--swap file is for --fs btrfs"),
+                (["--fs", "ext4", "--swap", "file"], "nobara44", "--swap file is for --fs btrfs"),
+                (["--fs=btrfs"], "nobara44btrfs", usage), (["--zap", "x"], "nobara44", usage),
+                ([], "nobara44btrfs", "NAME is nobara44, not 'nobara44btrfs'"),
+                (["--fs", "btrfs"], "nobara44", "NAME is nobara44btrfs for --fs btrfs --swap suspend, not 'nobara44'"),
+                (["--fs", "btrfs"], "nobara44btrfsfile", "NAME is nobara44btrfs for --fs btrfs --swap suspend"),
+                (["--fs", "btrfs", "--swap", "file"], "nobara44btrfs",
+                 "NAME is nobara44btrfsfile for --fs btrfs --swap file, not 'nobara44btrfs'")):
+            rc, err = self.make(*opts, name, *rest)
+            self.assertEqual(rc, 1, (opts, err))
+            self.assertIn(want, err)
+        self.assertFalse((self.t / "wd").exists())
+        for args in (["--fs"], ["--fs", "btrfs", "nobara44btrfs"]):
+            rc, err = self.make(*args)
+            self.assertEqual(rc, 1)
+            self.assertIn(usage, err)
+
+    def install_argv(self, *opts):
+        """The rehearsal's command line as make-nobara.sh runs it (a fake
+        bash records it, and its NOBARA_GUEST, and fails)."""
+        log = self.t / "argv"
+        exe(self.bin / "bash", f"#!/bin/sh\nprintf '%s\\n' \"$@\" >{log}\nenv | grep '^NOBARA_GUEST=' >>{log}\n"
+                               "echo 'the fake install'\nexit 1\n")
+        for f in ("qemu-system-x86_64", "qemu-img", "mkfs.xfs", "sfdisk", "ssh"):
+            exe(self.bin / f, "#!/bin/sh\nexit 0\n")
+        iso, img, key = self.t / self.ISO, self.t / "rescue.img", self.t / "add-ssh-key.sh"
+        for f in (iso, img, key):
+            f.write_text("")
+        name = opts[-1]
+        wd = self.t / f"wd-{len(list(self.t.glob('wd-*')))}"
+        path = ":".join([str(self.bin), os.path.dirname(sys.executable),
+                         os.path.dirname(shutil.which("openssl") or "/usr/bin"), "/usr/bin", "/bin"])
+        rc, err = self.make(*opts, str(iso), str(img), str(wd),
+                            env={"PATH": path, "ADD_SSH_KEY": str(key), "TMPDIR": str(self.t)})
+        self.assertEqual(rc, 1, err)
+        self.assertIn("make-nobara: the install failed (exit 1)", err)
+        self.assertEqual((wd / "install.log").read_text(), "the fake install\n")
+        self.assertFalse((wd / f"{name}.qcow2").exists())
+        lines = log.read_text().splitlines()
+        self.assertEqual(lines[-1], f"NOBARA_GUEST={name}")
+        argv = lines[:-1]
+        self.assertEqual(argv[0], str(TESTVM / "realworld" / "nobara-bootstrap-qemu.sh"))
+        self.assertEqual(argv[-4:-2], [str(img.resolve()), str(iso.resolve())])
+        self.assertTrue(argv[-2].startswith(str(self.t) + "/") and argv[-2].endswith("/nq"), argv)
+        self.assertRegex(argv[-1], r"^\d+$")
+        return argv[1:-4]
+
+    def test_passed_through(self):
+        if not shutil.which("openssl"):
+            self.skipTest("no openssl")
+        # ext4: no option, the command line as before --fs (also when named).
+        self.assertEqual(self.install_argv("nobara44"), [])
+        self.assertEqual(self.install_argv("--fs", "ext4", "--swap", "suspend", "nobara44"), [])
+        self.assertEqual(self.install_argv("--fs", "btrfs", "nobara44btrfs"), ["--fs", "btrfs", "--swap", "suspend"])
+        self.assertEqual(self.install_argv("--swap", "file", "--fs", "btrfs", "nobara44btrfsfile"),
+                         ["--fs", "btrfs", "--swap", "file"])
+        self.assertIn('bash "$here/realworld/nobara-bootstrap-qemu.sh" ${LAYOUT_ARGS[@]+"${LAYOUT_ARGS[@]}"} "$img" "$iso" ',
+                      self.MTEXT)
+
+    def check_script(self, fs, swap, name):
+        subvols = {"ext4": "", "suspend": "@ @home", "file": "@ @home @swap"}[swap if fs == "btrfs" else "ext4"]
+        r = subprocess.run([BASH, "-c", f"set -euo pipefail\nFS={fs} SWAP={swap} name={name} SUBVOLS='{subvols}'\n"
+                            + function("check_script", self.MTEXT) + 'x=$(check_script); printf "%s" "$x"'],
+                           capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def test_ext4_check_is_the_one_before_fs(self):
+        s = self.check_script("ext4", "suspend", "nobara44")
+        self.assertEqual(hashlib.sha256(s.encode()).hexdigest(), self.EXT4_SHA256)
+        self.assertIn("\n    lvs -o lv_name,lv_size,lv_attr --units b\n", s)
+        self.assertIn('t "/ is ext4 nobara_root on LVM', s)
+        self.assertNotIn("btrfs", s)
+        self.assertIn('timeout 600 "${ssh_root[@]}" "$(check_script)" </dev/null >check-boot.txt', self.MTEXT)
+        for swap, name in (("suspend", "nobara44btrfs"), ("file", "nobara44btrfsfile")):
+            s = self.check_script("btrfs", swap, name)
+            self.assertNotIn("nobara_root", s)
+            self.assertNotIn("lvs -o lv_name", s)
+            self.assertIn(f'\n    t "hostname {name}" "[ \\"\\$(hostname)\\" = {name} ]"\n', s)
+            self.assertTrue(s.endswith("\n    exit $fail"))
+
+    def fake_guest(self, swap, name, subvols=None, lvm=False, vda4=None, crypttab=None, cmdline=None):
+        """The btrfs check run against a faked guest (its commands faked,
+        its files under self.t/r); returns (exit, output)."""
+        root = self.t / "r"
+        if root.exists():
+            shutil.rmtree(root)
+        for d in ("proc", "etc/dracut.conf.d", "swap", "dev", "root"):
+            (root / d).mkdir(parents=True)
+        vda4 = swap == "suspend" if vda4 is None else vda4
+        params = bootstrap_out(f"btrfs_kernel_params {UUID}").strip()
+        resume = f" resume=UUID={SWAP_UUID}" if swap == "suspend" else ""
+        (root / "proc/cmdline").write_text(
+            cmdline or f"BOOT_IMAGE=(hd0,gpt2)/vmlinuz-7.3.7-201.nobara.fc44.x86_64 root=UUID={BTRFS} ro "
+                       f"rootflags=subvol=@ quiet rhgb {params} splash{resume} {self.KARGS}\n")
+        (root / "etc/os-release").write_text('NAME="Nobara Linux"\nID=nobara\nVERSION_ID=44\n')
+        (root / "etc/crypttab").write_text(crypttab or bootstrap_out(f"crypttab_text {MAP} {UUID}"))
+        (root / "etc/fstab").write_text("# fstab\n")
+        sw = root / "swap/swapfile"
+        sw.write_text("")
+        os.chmod(sw, 0o600)
+        if vda4:
+            (root / "dev/vda4").write_text("")
+        subvols = subvols or {"suspend": ["@", "@home"], "file": ["@", "@home", "@swap"]}[swap]
+        swapdev = str(root / "dev/vda4") if swap == "suspend" else str(sw)
+        fakes = {
+            "systemctl": 'case "$1" in is-system-running) echo running ;; get-default) echo multi-user.target ;; esac',
+            "hostname": f"echo {name}",
+            "efibootmgr": "printf 'BootCurrent: 0003\\nBootOrder: 0003,0001\\n"
+                          "Boot0003* Fedora\\tHD(1,GPT,x)/\\\\EFI\\\\fedora\\\\shimx64.efi\\n'",
+            "findmnt": (
+                'case "$*" in\n'
+                f'    "-nvo SOURCE /"|"-nvo SOURCE /home"|"-nvo SOURCE /swap") echo /dev/mapper/{MAP} ;;\n'
+                '    "-no FSTYPE /") echo btrfs ;;\n'
+                '    "-no FSROOT /") echo /@ ;;\n'
+                '    "-no FSROOT /home") echo /@home ;;\n'
+                '    "-no FSROOT /swap") echo /@swap ;;\n'
+                '    "-no OPTIONS /") echo rw,relatime,compress=zstd:1,ssd,discard=async,space_cache=v2,subvolid=256,subvol=/@ ;;\n'
+                f'    "-no UUID /") echo {BTRFS} ;;\n'
+                f'    "-R /"|"-no TARGET,SOURCE,FSROOT,OPTIONS -t btrfs") echo "/ /dev/mapper/{MAP}[/@] btrfs" ;;\n'
+                '    *) echo "findmnt: $*?" >&2; exit 1 ;;\n'
+                'esac'),
+            "swapon": f'case "$*" in "--show=NAME --noheadings --raw") echo {swapdev} ;; *) echo "NAME TYPE"; echo {swapdev} ;; esac',
+            "lsblk": f'case "$*" in "-dnro TYPE /dev/mapper/{MAP}") echo crypt ;; *) echo "vda 128G" ;; esac',
+            "pvs": f"echo /dev/mapper/{MAP}" if lvm else "true",
+            "lvs": "echo root" if lvm else "true",
+            "btrfs": "".join(f"echo 'ID {256 + i} gen 9 top level 5 path {v}'\n" for i, v in enumerate(subvols)),
+            "blkid": (f'case "$*" in "-s LABEL -o value {root}/dev/vda4") echo swap ;; '
+                      f'"-s UUID -o value {root}/dev/vda4") echo {SWAP_UUID} ;; esac'),
+            "lsattr": 'echo "---------------C------ $1"',
+            "getent": 'echo "$2:\\$6\\$salt\\$h4sh:20000:0:99999:7:::"',
+            # GNU stat's -c %a on any host (the Mac's BSD stat has no -c).
+            "stat": ('if [ "$1" = -c ] && [ "$2" = %a ]; then '
+                     'python3 -c "import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])" "$3"; '
+                     'else exec /usr/bin/stat "$@"; fi'),
+        }
+        for f, body in fakes.items():
+            exe(self.bin / f, f"#!/bin/sh\n{body}\n")
+        script = re.sub(r"/proc/cmdline|/etc/|/root/|/swap/swapfile|/dev/vda4", lambda m: f"{root}{m.group(0)}",
+                        self.check_script("btrfs", swap, name))
+        r = subprocess.run([BASH, "-c", script], capture_output=True, text=True, timeout=60,
+                           env={"PATH": f"{self.bin}:/usr/bin:/bin", "LC_ALL": "C"})
+        return r.returncode, r.stdout
+
+    @staticmethod
+    def results(out):
+        return [l for l in out.splitlines() if l.startswith(("ok    ", "FAIL  "))]
+
+    def test_btrfs_check_passes_on_the_layout(self):
+        for swap, name in (("suspend", "nobara44btrfs"), ("file", "nobara44btrfsfile")):
+            rc, out = self.fake_guest(swap, name)
+            self.assertEqual(rc, 0, out)
+            lines = self.results(out)
+            self.assertEqual(len(lines), 14, out)
+            self.assertTrue(all(l.startswith("ok    ") for l in lines), out)
+            self.assertIn(f"ok    hostname {name}", lines)
+            want = "@ @home" + (" @swap" if swap == "file" else "")
+            self.assertIn(f"ok    the top level's subvolumes: {want}", lines)
+
+    def test_btrfs_check_fails_on_the_wrong_layout(self):
+        def failed(rc, out):
+            self.assertEqual(rc, 1, out)
+            return [l[6:] for l in self.results(out) if l.startswith("FAIL  ")]
+        f = failed(*self.fake_guest("suspend", "nobara44btrfs", subvols=["@", "@home", "@snapshots"]))
+        self.assertEqual(f, ["the top level's subvolumes: @ @home"])
+        f = failed(*self.fake_guest("suspend", "nobara44btrfs", lvm=True))
+        self.assertEqual(f, ["no LVM: no PV, no LV, no 90-nobara-lvm.conf"])
+        f = failed(*self.fake_guest("file", "nobara44btrfsfile", vda4=True))
+        self.assertEqual(len(f), 1, f)
+        self.assertTrue(f[0].startswith("the swap in use: ") and f[0].endswith("/@swap of the same btrfs; no vda4, no resume="), f)
+        f = failed(*self.fake_guest("suspend", "nobara44btrfs", crypttab=NOBARA_TAB + NOBARA_TAB))
+        self.assertEqual(f, ["crypttab: the installer's padded line, its only one"])
+        f = failed(*self.fake_guest("suspend", "nobara44btrfs", crypttab=NOBARA_TAB.replace(" none ", " /k ")))
+        self.assertEqual(f, ["crypttab: the installer's padded line, its only one"])
+        # No resume= for the swap partition.
+        cmd = f"BOOT_IMAGE=/vmlinuz root=UUID={BTRFS} ro rootflags=subvol=@ quiet rd.luks.uuid={UUID} splash {self.KARGS}\n"
+        f = failed(*self.fake_guest("suspend", "nobara44btrfs", cmdline=cmd))
+        self.assertEqual(len(f), 1, f)
+        self.assertTrue(f[0].startswith("the swap in use: vda4"), f)
+        # / mounted without rootflags=subvol=@ on the command line.
+        f = failed(*self.fake_guest("file", "nobara44btrfsfile", cmdline=cmd.replace(" rootflags=subvol=@", "")))
+        self.assertEqual(len(f), 1, f)
+        self.assertTrue(f[0].endswith("/proc/cmdline: root=UUID=<the btrfs> rootflags=subvol=@"), f)
 
 
 if __name__ == "__main__":

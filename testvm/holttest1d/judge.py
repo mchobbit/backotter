@@ -2805,6 +2805,77 @@ def dm_by_name(d):
     return d
 
 
+# A zvol's kernel name (zdN) or its partition's (zdNpM), bare or under /dev,
+# the whole of a string.
+ZD_NAME = re.compile(r"(/dev/)?(zd\d+)(?:p(\d+))?")
+# storage's records of a configuration file: their words are the file's, but
+# for the devices the dump found a line to name.
+CONF_FILES = ("fstab", "vfstab", "crypttab", "dmcrypt", "mdadm_conf")
+CONF_FOUND = ("resolves_to", "ambiguous")
+
+
+def zvol_names(d):
+    """{zdN: its dataset} of the dump's zvols (storage.disks), by udev's
+    /dev/zvol/DATASET link, as load finds them."""
+    out = {}
+    for x in (d.get("storage") or {}).get("disks") or []:
+        ds = next((v[len("/dev/zvol/"):] for v in x.get("links") or [] if isinstance(v, str) and v.startswith("/dev/zvol/")), None)
+        if ds and re.fullmatch(r"zd\d+", x.get("name") or ""):
+            out[x["name"]] = ds
+    return out
+
+
+def zvols_by_link(src, dst):
+    """A zvol's kernel number (zdN) is the order its pool's zvols came up in
+    at this import: it changes from one import of a pool to the next (R11-A,
+    2026-12-23: rpool/r11/thinafter was zd0 on the source, zd48 restored),
+    and load doesn't choose it.  So where the two dumps number their zvols
+    differently, a zvol is compared with the one of its dataset, by the
+    /dev/zvol/DATASET link: storage.disks has the zvols after the other
+    disks, first those both dumps have, in the order of their datasets, then
+    those only one has (each a DIFF); a zdN is called zvol:DATASET and
+    /dev/zdN /dev/zvol/DATASET wherever storage names it (a partition's
+    zdNpM: ...-partM; the words of CONF_FILES stay the file's), and its
+    device number is that name's.  Its by-diskseq link is main's to ignore,
+    as any disk's.  Which zvols there are, their sizes, block sizes and
+    contents, and what is on them, stay compared.  Changes SRC and DST; the
+    note, or None when their numbers agree or they share no zvol."""
+    ns, nd = zvol_names(src), zvol_names(dst)
+    both = set(ns.values()) & set(nd.values())
+    if ns == nd or not both:
+        return None
+    for d, names in ((src, ns), (dst, nd)):
+        def named(v):
+            m = ZD_NAME.fullmatch(v)
+            ds = names.get(m.group(2)) if m else None
+            if ds is None:
+                return v
+            return ("/dev/zvol/" if m.group(1) else "zvol:") + ds + (f"-part{m.group(3)}" if m.group(3) else "")
+
+        def walk(v, conf):
+            if isinstance(v, dict):
+                return {(k if conf else named(k)): walk(x, conf and k not in CONF_FOUND) for k, x in v.items()}
+            if isinstance(v, list):
+                return [walk(x, conf) for x in v]
+            return named(v) if isinstance(v, str) and not conf else v
+
+        def place(x):
+            ds = names.get(x.get("name"))
+            if ds in both:
+                return 1, ds
+            return (2, ds or x["name"]) if re.fullmatch(r"zd\d+", x.get("name") or "") else (0, "")
+
+        st = d["storage"]
+        st["disks"].sort(key=place)
+        for x in st["disks"]:
+            for y in [x] + (x.get("partitions") or []) if x.get("name") in names else []:
+                y["devno"] = f"<{named(y['name'])}'s>"
+        d["storage"] = {k: walk(x, k in CONF_FILES) for k, x in st.items()}
+    rs, rd = {v: k for k, v in ns.items()}, {v: k for k, v in nd.items()}
+    return ("zvols compared by their /dev/zvol links: their zdN differ ("
+            + ", ".join(f"{ds} {rs.get(ds, 'none')} -> {rd.get(ds, 'none')}" for ds in sorted(set(rs) | set(rd)) if rs.get(ds) != rd.get(ds)) + ")")
+
+
 def lvcreate_made(d):
     """The LVs load makes anew by lvcreate, which vgcfgrestore can't
     (docs/design/vanillaos.md, V3): each thin pool, its data and metadata
@@ -5368,6 +5439,10 @@ def main():
     if ns != nd and sorted(ns.values()) == sorted(nd.values()):
         src, dst = dm_by_name(src), dm_by_name(dst)
         print(f"device-mapper devices compared by name: their dm-N differ ({', '.join(f'{v} {k}' for k, v in sorted(ns.items()) if nd.get(k) != v)} on the source)")
+    # The same zvols numbered in another order: by their datasets.
+    zv = zvols_by_link(src, dst)
+    if zv:
+        print(zv)
     tu_bad, tu_notes = transactional_judge(src, dst)
     so_bad, so_notes = steamos_dump_judge(src, dst, preboot, disk)
     rf_bad, rf_notes = reformat_expect(src, dst, reforms) if reforms else ([], [])

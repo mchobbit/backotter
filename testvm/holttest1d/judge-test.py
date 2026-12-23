@@ -5179,6 +5179,190 @@ class DmByName(unittest.TestCase):
         self.assertNotIn("compared by name", out)
 
 
+class ZvolsByLink(unittest.TestCase):
+    """R11-A (2026-12-23): a pool's zvols come up as other zdN at each import,
+    so the restored machine's zvols are the source's under other names, in
+    another order: compared by their datasets (udev's /dev/zvol link)
+    instead.  A zvol gone, new or changed still counts, on its own."""
+
+    judge = Fit.judge
+    SIZES = {"rpool/r11/odd": 1 * GIB, "rpool/r11/parted": 3 * GIB, "rpool/r11/sparse": 2 * GIB, "rpool/r11/thinafter": 256 * MIB}
+    # The numbers of the source's zvols, and of the restored machine's.
+    SRC = {"rpool/r11/thinafter": 0, "rpool/r11/sparse": 16, "rpool/r11/odd": 32, "rpool/r11/parted": 48}
+    DST = {"rpool/r11/odd": 0, "rpool/r11/parted": 16, "rpool/r11/thinafter": 32, "rpool/r11/sparse": 48}
+    NOTE = ("zvols compared by their /dev/zvol links: their zdN differ (rpool/r11/odd zd32 -> zd0, rpool/r11/parted zd48 -> zd16, "
+            "rpool/r11/sparse zd16 -> zd48, rpool/r11/thinafter zd0 -> zd32)")
+
+    @staticmethod
+    def zvol(ds, n, size):
+        """The dump's entry of the zvol DS as zdN: whole, or with two
+        partitions (the ones named parted)."""
+        name, parts = f"zd{n}", []
+        if ds.endswith("/parted"):
+            parts = [part(f"{name}p1", 1, 2048, 2097152, ext4(1 * GIB, "99999999-9999-4999-8999-999999999999"), gpt=True, devno=f"230:{n + 1}",
+                          links=[f"/dev/zvol/{ds}-part1"], mounted_at=["/srv"]),
+                     part(f"{name}p2", 2, 2099200, 2097152, swap(1 * GIB), gpt=True, devno=f"230:{n + 2}", links=[f"/dev/zvol/{ds}-part2"])]
+        d = disk(name, size, parts, gpt=bool(parts))
+        d.update(devno=f"230:{n}", physical_sector_size=16384, links=[f"/dev/disk/by-diskseq/{n + 9}", f"/dev/zvol/{ds}"], holders=[], slaves=[],
+                 boot_code={"kind": "none", "first_bytes": "00000000"})
+        if not parts:
+            d["partition_table"] = None
+        return d
+
+    def guest(self, numbers, base=None, **storage):
+        """BASE's (mbr_guest's) disks and the zvols of NUMBERS ({dataset: N}),
+        as a dump lists them: in the order of their numbers."""
+        d = base or mbr_guest()
+        d["storage"]["disks"] += [self.zvol(ds, n, self.SIZES[ds]) for ds, n in sorted(numbers.items(), key=lambda x: x[1])]
+        d["storage"].update(storage)
+        return d
+
+    @staticmethod
+    def of(d, ds):
+        return next(x for x in d["storage"]["disks"] if f"/dev/zvol/{ds}" in x.get("links", []))
+
+    def differs(self, src, dst, *fields):
+        """The judge's DIFF lines of SRC and DST are FIELDS's, no more."""
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(sorted(re.findall(r"^DIFF ([^ ]+): ", out, re.M)), sorted(fields), out)
+        return out
+
+    def test_renumbered_zvols_compare_by_link(self):
+        rc, out = self.judge(self.guest(self.SRC), self.guest(self.DST))
+        self.assertEqual(rc, 0, out)
+        self.assertIn(self.NOTE, out.splitlines())
+        self.assertNotIn("DIFF ", out)
+        self.assertIn("ignored (by-diskseq links count the disks the kernel has seen since it booted): 4: ", out)
+
+    def test_same_numbers_change_nothing(self):
+        """No note, and a DIFF has the kernel's names, as before."""
+        rc, out = self.judge(self.guest(self.SRC), self.guest(self.SRC))
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("zvols compared", out)
+        dst = self.guest(self.SRC)
+        self.of(dst, "rpool/r11/parted")["partitions"][0]["name"] = "zd48p3"
+        self.assertIn('"zd48p1" -> "zd48p3"', self.differs(self.guest(self.SRC), dst, "storage.disks.4.partitions.0.name"))
+
+    def test_no_zvol_of_both_sides(self):
+        """None to pair: the lists are compared as they are, and differ."""
+        rc, out = self.judge(self.guest({"rpool/r11/odd": 0}), self.guest({"rpool/r11/sparse": 0}))
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("zvols compared", out)
+        self.assertIn('DIFF storage.disks.1.links.1: "/dev/zvol/rpool/r11/odd" -> "/dev/zvol/rpool/r11/sparse"', out)
+
+    def test_a_changed_zvol_still_counts(self):
+        """Its size, its volblocksize (the physical sector size), a partition
+        of it, and what it holds: each a DIFF of that zvol, the others none."""
+        def resized(d):
+            self.of(d, "rpool/r11/sparse")["size_bytes"] += MIB
+
+        def blocks(d):
+            self.of(d, "rpool/r11/thinafter")["physical_sector_size"] = 8192
+
+        def partition(d):
+            self.of(d, "rpool/r11/parted")["partitions"][1]["sectors"] -= 2048
+
+        def held(d):
+            self.of(d, "rpool/r11/odd")["content"] = swap(1 * GIB)
+        # vda, then the zvols in the order of their datasets.
+        for change, fields in ((resized, ["storage.disks.3.size_bytes"]), (blocks, ["storage.disks.4.physical_sector_size"]),
+                               (partition, ["storage.disks.2.partitions.1.sectors"])):
+            dst = self.guest(self.DST)
+            change(dst)
+            self.assertIn(self.NOTE, self.differs(self.guest(self.SRC), dst, *fields))
+        dst = self.guest(self.DST)
+        held(dst)
+        rc, out = self.judge(self.guest(self.SRC), dst)
+        self.assertEqual(rc, 1, out)
+        fields = re.findall(r"^DIFF ([^ ]+): ", out, re.M)
+        self.assertTrue(fields and all(x.startswith("storage.disks.1.content") for x in fields), out)
+
+    def test_a_zvol_swapped_for_another_still_counts(self):
+        """Two zvols with each other's contents, as a restore that mixed them
+        up would make them: the links say which is which."""
+        dst = self.guest(self.DST)
+        a, b = self.of(dst, "rpool/r11/odd"), self.of(dst, "rpool/r11/sparse")
+        a["links"][1], b["links"][1] = b["links"][1], a["links"][1]
+        rc, out = self.judge(self.guest(self.SRC), dst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF storage.disks.1.size_bytes: 1073741824 -> 2147483648", out)
+        self.assertIn("DIFF storage.disks.3.size_bytes: 2147483648 -> 1073741824", out)
+
+    def test_a_missing_zvol_counts_alone(self):
+        """rpool/r11/odd isn't there: DIFFs of it (last in the list), none of
+        the zvols after it, which its loss would have moved up."""
+        gone = {k: v for k, v in self.DST.items() if k != "rpool/r11/odd"}
+        for src, dst, a, b in ((self.SRC, gone, '"zvol:rpool/r11/odd"', '"<absent>"'), (gone, self.SRC, '"<absent>"', '"zvol:rpool/r11/odd"')):
+            rc, out = self.judge(self.guest(src), self.guest(dst))
+            self.assertEqual(rc, 1, out)
+            self.assertIn(f"DIFF storage.disks.4.name: {a} -> {b}", out)
+            self.assertEqual({x.split(".")[2] for x in re.findall(r"^DIFF (storage\.disks\.[^ ]+): ", out, re.M)}, {"4"}, out)
+            self.assertIn("rpool/r11/odd zd32 -> none" if src is self.SRC else "rpool/r11/odd none -> zd32", out)
+
+    def test_a_renamed_zvol_counts_on_both_sides(self):
+        dst = self.guest(self.DST)
+        self.of(dst, "rpool/r11/odd")["links"][1] = "/dev/zvol/rpool/r11/odd2"
+        rc, out = self.judge(self.guest(self.SRC), dst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('DIFF storage.disks.4.name: "zvol:rpool/r11/odd" -> "zvol:rpool/r11/odd2"', out)
+
+    def test_a_zvol_without_its_link_counts(self):
+        """udev's link is what tells the zvols apart: one without it is no
+        dataset's, so it is never taken for the source's."""
+        dst = self.guest(self.DST)
+        self.of(dst, "rpool/r11/odd")["links"].pop()
+        rc, out = self.judge(self.guest(self.SRC), dst)
+        self.assertEqual(rc, 1, out)
+        self.assertIn('DIFF storage.disks.4.name: "zvol:rpool/r11/odd" -> "zd0"', out)
+
+    def stacked(self, n, k, conf="/dev/zd16"):
+        """The dump where rpool/keystore (a LUKS container, open on dm-0) is
+        zdN and rpool/r11/parted, with a mounted filesystem and swap, zdK."""
+        lk = {"type": "crypto_LUKS", "usage": "crypto", "uuid": "ks", "version": "2"}
+        ks = self.zvol("rpool/keystore", n, 512 * MIB)
+        ks.update(content=lk, holders=["dm-0"])
+        d = self.guest({"rpool/r11/parted": k})
+        d["storage"]["disks"].append(ks)
+        d["storage"]["disks"][1:] = sorted(d["storage"]["disks"][1:], key=lambda x: int(x["name"][2:]))
+        d["storage"].update(
+            dm_devices=[{"name": "dm-0", "kind": "dm", "devno": "253:0", "size_bytes": 496 * MIB, "slaves": [f"zd{n}"],
+                         "dm": {"dm_name": "keystore-rpool", "target": "crypt", "luks_uuid": "ks"}, "content": ext4(496 * MIB)}],
+            mounts=[{"target": "/srv", "source": f"/dev/zd{k}p1", "device": f"zd{k}p1", "fstype": "ext4", "devno": f"230:{k + 1}"}],
+            swaps=[{"file": f"/dev/zd{k}p2", "device": f"zd{k}p2", "type": "partition", "size_bytes": GIB - 4096}],
+            fstab=[{"spec": conf + "p1", "file": "/srv", "type": "ext4", "resolves_to": f"zd{k}p1"}],
+            crypttab=[{"name": "keystore-rpool", "device": conf, "key_file": "none", "resolves_to": f"zd{n}"}])
+        return d
+
+    def test_what_is_on_a_zvol_follows_its_name(self):
+        """dm slaves and holders, mounts, swaps and what fstab's and
+        crypttab's lines name (the dump's word); the lines' own words, the
+        file's, are compared as they are."""
+        src, dst = self.stacked(0, 16), self.stacked(16, 0)
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("rpool/keystore zd0 -> zd16, rpool/r11/parted zd16 -> zd0", out)
+        dst["storage"]["dm_devices"][0]["slaves"] = ["zd0"]
+        dst["storage"]["mounts"][0].update(source="/dev/zd0p2", device="zd0p2")
+        dst["storage"]["fstab"][0]["resolves_to"] = "zd16"
+        out = self.differs(src, dst, "storage.dm_devices.0.slaves.0", "storage.mounts.0.source", "storage.mounts.0.device", "storage.fstab.0.resolves_to")
+        self.assertIn('DIFF storage.mounts.0.source: "/dev/zvol/rpool/r11/parted-part1" -> "/dev/zvol/rpool/r11/parted-part2"', out)
+        self.assertIn('DIFF storage.dm_devices.0.slaves.0: "zvol:rpool/keystore" -> "zvol:rpool/r11/parted"', out)
+        # A file the restore rewrote for the new numbers is a change.
+        out = self.differs(self.stacked(0, 16), self.stacked(16, 0, conf="/dev/zd0"), "storage.fstab.0.spec", "storage.crypttab.0.device")
+        self.assertIn('DIFF storage.crypttab.0.device: "/dev/zd16" -> "/dev/zd0"', out)
+
+    def test_a_fit_beside_renumbered_zvols(self):
+        """--fit's plan goes by a disk's place in the source's list: the
+        zvols, which have no table, are no disks to fit, wherever they are."""
+        src, dst = (self.guest({k: v for k, v in n.items() if k != "rpool/r11/parted"}) for n in (self.SRC, self.DST))
+        x = shrink_disk(dst, 0, -GIB)
+        refit_fs(fit_part(x, 2, -GIB)["content"], -GIB)
+        rc, out = self.judge(src, dst, "--fit", str(-GIB), "--fit-pct", "10")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("fitted as --fit asks: vda by -1073741824 bytes, vda3 by -1073741824", out)
+
+
 class ThinPoolMade(unittest.TestCase):
     """vanilla3 (V7): load makes a thin pool, its data and metadata LVs, the
     spare and the thin LVs anew by lvcreate, so their LV UUIDs, host and

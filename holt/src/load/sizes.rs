@@ -204,34 +204,82 @@ pub(crate) fn vg_impossible(vg: &Value) -> Option<String> {
     None
 }
 
-/// The partitions of LAYOUT that end past the target disk they're for
-/// (PAIRS: source disk and its target's path and bytes): sfdisk refuses such
-/// a table, after the disk was wiped.  One the dump has past its own disk's
-/// end (a disk image cut short, a disk that shows less than it did) can
-/// still be made on a target that holds it.  A target smaller than its
-/// source is refused, or fitted, elsewhere; the other systems' tables are
-/// written as they were (write-table).
-pub(crate) fn past_target(layout: &super::layout::Layout, pairs: &[(String, String, u64)]) -> Vec<Problem> {
+/// The partitions of LAYOUT that end past where the table sfdisk makes on
+/// their target lets them (PAIRS: source disk, its target's path and bytes,
+/// and where its table ends when that moves, `Mapping::new_end`): sfdisk
+/// refuses such a table, after the disk was wiped.  On MBR that is the
+/// disk's end; on GPT the last usable LBA the table gets there, the
+/// script's last-lba line (`commands::gpt_last_lba`) or else sfdisk's own,
+/// before the backup's entries and header, and a line past sfdisk's own is
+/// refused as that.  One the dump has past its own disk's end (a disk image
+/// cut short, a disk that shows less than it did) can still be made on a
+/// target that holds it.  A target smaller than its source is refused, or
+/// fitted, elsewhere; the other systems' tables are written as they were
+/// (write-table).
+pub(crate) fn past_target(
+    layout: &super::layout::Layout,
+    pairs: &[(String, String, u64, Option<u64>)],
+) -> Vec<Problem> {
+    use super::commands::{gpt_entry_sectors, gpt_last_lba, sfdisk_last_usable};
     let mut out = Vec::new();
     if crate::other::Family::of_layout(&layout.v).is_some() {
         return out;
     }
-    for (src, path, bytes) in pairs {
+    for (src, path, bytes, new_end) in pairs {
         let Some(d) = layout.disk(src).filter(|d| d.size_bytes <= *bytes) else {
             continue;
         };
-        let here = bytes / d.sector_size;
+        let (here, ss) = (bytes / d.sector_size, d.sector_size);
+        // Where a partition's sectors may end (a sector past its last), and
+        // on GPT what puts that there.
+        let (end, gpt) = match d.table.as_ref().filter(|t| t.kind == super::layout::TableKind::Gpt) {
+            None => (here, None),
+            Some(t) => {
+                let entries = gpt_entry_sectors(t.entry_count, ss);
+                let own = sfdisk_last_usable(here, entries);
+                let tail = format!(
+                    "{here} sectors of {ss} bytes, less the backup GPT's header and its {entries} sectors of entries"
+                );
+                match gpt_last_lba(d, t, *new_end) {
+                    Some(l) if l > own => {
+                        out.push(
+                            Problem::new(
+                                ProblemCode::LayoutInconsistent,
+                                format!(
+                                    "{src} -> {path}: the dump's GPT ends its usable sectors at {l}, past {own}, the last sfdisk gives a GPT of {} entries here ({tail}): the dump is damaged, or that disk's table was, and sfdisk makes no such table; a target that holds it takes it",
+                                    t.entry_count.unwrap_or(128)
+                                ),
+                            )
+                            .with("disk", src.as_str())
+                            .with("last_usable_lba", l),
+                        );
+                        continue;
+                    }
+                    Some(l) if new_end.is_none() => (
+                        l + 1,
+                        Some(format!("sector {l}, the dump's last usable LBA, which a target of the source's size keeps")),
+                    ),
+                    Some(l) => (l + 1, Some(format!("sector {l}, the last usable LBA its table keeps here"))),
+                    None => (own + 1, Some(format!("sector {own}: {tail}"))),
+                }
+            }
+        };
         // (from_json holds each to 64 PiB: no sum wraps.)
-        for p in d.parts.iter().filter(|p| p.start_lba.saturating_add(p.sectors) > here) {
+        for p in d.parts.iter().filter(|p| p.start_lba.saturating_add(p.sectors) > end) {
             let what = if p.name.is_empty() { format!("number {}", p.number) } else { p.name.clone() };
-            let problem = Problem::new(
-                ProblemCode::LayoutInconsistent,
-                format!(
-                    "{src} -> {path}: the dump's partition {what} has {} sectors from sector {}, which end past the end of the disk ({} sectors of {} bytes on the source, {here} here): the dump is damaged, or that disk's table was, and sfdisk makes no such partition; a target that holds it takes it",
-                    p.sectors, p.start_lba, d.size_bytes / d.sector_size, d.sector_size
+            let text = match &gpt {
+                None => format!(
+                    "{src} -> {path}: the dump's partition {what} has {} sectors from sector {}, which end past the end of the disk ({} sectors of {ss} bytes on the source, {here} here): the dump is damaged, or that disk's table was, and sfdisk makes no such partition; a target that holds it takes it",
+                    p.sectors,
+                    p.start_lba,
+                    d.size_bytes / ss
                 ),
-            )
-            .with("disk", src.as_str());
+                Some(last) => format!(
+                    "{src} -> {path}: the dump's partition {what} has {} sectors from sector {}, which end past the last its GPT can use here ({last}): the dump is damaged, or that disk's table was, and sfdisk makes no such partition; a target that holds it takes it",
+                    p.sectors, p.start_lba
+                ),
+            };
+            let problem = Problem::new(ProblemCode::LayoutInconsistent, text).with("disk", src.as_str());
             // A partition with no name: its number, as the text gives it.
             out.push(if p.name.is_empty() {
                 problem.with("number", p.number)
@@ -693,26 +741,37 @@ mod tests {
         assert!(w.starts_with("the extent_count of vg0's logical volumes together is past 2^64 bytes"), "{w}");
     }
 
-    /// A partition that ends past its disk is refused where the target is
-    /// no bigger than that, and made where it is; the big disks are as fine.
+    /// A partition that ends past where its target's table lets it is
+    /// refused: on MBR the disk's end; on GPT the last usable LBA sfdisk
+    /// gives the table there (the dump's on a target the source's size,
+    /// else sfdisk's own before the backup's entries and header).  So is a
+    /// GPT whose last usable LBA is past sfdisk's own.  A target that holds
+    /// them takes them, and the big disks are as fine.
     #[test]
     fn a_partition_past_the_target() {
-        let of = |disk: u64, ss: u64, start: u64, sectors: u64, target: u64| {
+        // sda (DISK bytes of SS-byte sectors, partition table TABLE) with
+        // sda1 SECTORS long from START, onto a target of TARGET bytes whose
+        // table ends at NEW_END (`Mapping::new_end`).
+        let of = |table: &str, disk: u64, ss: u64, start: u64, sectors: u64, target: u64, new_end: Option<u64>| {
             let l = crate::load::layout::Layout::from_json(
                 parse(&format!(
                     r#"{{"format": "bko-holt", "schema": 1, "os": {{"id": "debian", "version_id": "13"}},
-                        "storage": {{"disks": [{{"name": "sda", "size_bytes": {disk}, "logical_sector_size": {ss}, "partition_table": {{"type": "gpt"}},
+                        "storage": {{"disks": [{{"name": "sda", "size_bytes": {disk}, "logical_sector_size": {ss}, "partition_table": {table},
                           "partitions": [{{"name": "sda1", "number": 1, "start_lba": {start}, "sectors": {sectors}, "type": "x"}}]}}]}}}}"#
                 ))
                 .unwrap(),
             )
             .unwrap();
-            past_target(&l, &[("sda".into(), "/dev/sdq".into(), target)])
+            past_target(&l, &[("sda".into(), "/dev/sdq".into(), target, new_end)])
         };
+        let end = "the dump is damaged, or that disk's table was, and sfdisk makes no such partition; a target that holds it takes it";
         for (disk, ss) in [(32 * M, 512), (16 << 40, 512), (16 << 40, 4096), (1 << 50, 512), (1 << 50, 4096)] {
-            let all = disk / ss - 2048;
-            assert!(of(disk, ss, 2048, all, disk).is_empty(), "{disk} {ss}");
-            let p = of(disk, ss, 2048, all + 1, disk);
+            let (total, more) = (disk / ss, Some(disk + (1 << 20)));
+            // MBR: to the disk's last sector.
+            let dos = r#"{"type": "dos"}"#;
+            let all = total - 2048;
+            assert!(of(dos, disk, ss, 2048, all, disk, None).is_empty(), "{disk} {ss}");
+            let p = of(dos, disk, ss, 2048, all + 1, disk, None);
             assert_eq!(p.len(), 1, "{disk} {ss}");
             assert_eq!(p[0].str_field("dev"), Some("sda1"));
             assert!(
@@ -720,10 +779,77 @@ mod tests {
                 "{}",
                 p[0]
             );
-            assert!(of(disk, ss, 2048, all + 1, disk + ss).is_empty());
+            assert!(of(dos, disk, ss, 2048, all + 1, disk + ss, Some(disk + ss)).is_empty());
             // A target smaller than the source is refused as that.
-            assert!(of(disk, ss, 2048, all, disk - ss).is_empty());
+            assert!(of(dos, disk, ss, 2048, all, disk - ss, None).is_empty());
+
+            // GPT with no last usable LBA in the dump: sfdisk's own, before
+            // the backup's 16 KiB of entries and its header.
+            let gpt = r#"{"type": "gpt"}"#;
+            let entries = 16384 / ss;
+            let own = total - 2 - entries;
+            let all = own + 1 - 2048;
+            assert!(of(gpt, disk, ss, 2048, all, disk, None).is_empty(), "{disk} {ss}");
+            let p = of(gpt, disk, ss, 2048, all + 1, disk, None);
+            assert_eq!(p.len(), 1, "{disk} {ss}");
+            assert_eq!(p[0].str_field("dev"), Some("sda1"));
+            assert_eq!(
+                p[0].text,
+                format!(
+                    "sda -> /dev/sdq: the dump's partition sda1 has {} sectors from sector 2048, which end past the last its GPT can use here (sector {own}: {total} sectors of {ss} bytes, less the backup GPT's header and its {entries} sectors of entries): {end}",
+                    all + 1
+                )
+            );
+            // A target a sector bigger moves the backup a sector on.
+            assert!(of(gpt, disk, ss, 2048, all + 1, disk + ss, Some(disk + ss)).is_empty());
+            assert_eq!(of(gpt, disk, ss, 2048, all + 2, disk + ss, Some(disk + ss)).len(), 1);
+
+            // The dump's last usable LBA, kept on a target the same size.
+            let last = own - 7;
+            let kept = format!(r#"{{"type": "gpt", "last_usable_lba": {last}, "entry_count": 128, "backup_lba": {}}}"#, total - 1);
+            let all = last + 1 - 2048;
+            assert!(of(&kept, disk, ss, 2048, all, disk, None).is_empty());
+            let p = of(&kept, disk, ss, 2048, all + 1, disk, None);
+            assert_eq!(p.len(), 1, "{p:?}");
+            assert!(
+                p[0].ends_with(&format!(
+                    "which end past the last its GPT can use here (sector {last}, the dump's last usable LBA, which a target of the source's size keeps): {end}"
+                )),
+                "{}",
+                p[0]
+            );
+            // On a bigger one the table keeps the source's tail past it.
+            assert!(of(&kept, disk, ss, 2048, all + 1, disk + (1 << 20), more).is_empty());
+
+            // A last usable LBA past sfdisk's own: no table on a target the
+            // same size, whatever its partitions; a bigger one takes it.
+            let past = format!(r#"{{"type": "gpt", "last_usable_lba": {}, "entry_count": 128}}"#, own + 1);
+            let p = of(&past, disk, ss, 2048, 2048, disk, None);
+            assert_eq!(p.len(), 1, "{p:?}");
+            assert_eq!(p[0].str_field("disk"), Some("sda"));
+            assert_eq!(p[0].field("last_usable_lba").and_then(Value::as_u64), Some(own + 1));
+            assert_eq!(
+                p[0].text,
+                format!(
+                    "sda -> /dev/sdq: the dump's GPT ends its usable sectors at {}, past {own}, the last sfdisk gives a GPT of 128 entries here ({total} sectors of {ss} bytes, less the backup GPT's header and its {entries} sectors of entries): the dump is damaged, or that disk's table was, and sfdisk makes no such table; a target that holds it takes it",
+                    own + 1
+                )
+            );
+            assert_eq!(of(&past, disk, ss, 2048, all + 9, disk, None).len(), 1);
+            assert!(of(&past, disk, ss, 2048, 2048, disk + (1 << 20), more).is_empty());
         }
+        // The og2 review's case (util-linux 2.41.5: "The last usable GPT
+        // sector is 65502, but 65530 is requested"): 32 MiB, the dump's last
+        // usable LBA 65502, sda1 to sector 65530, in the backup's entries.
+        let gpt = r#"{"type": "gpt", "last_usable_lba": 65502, "entry_count": 128, "backup_lba": 65535}"#;
+        let p = of(gpt, 32 * M, 512, 2048, 63483, 32 * M, None);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].contains("63483 sectors from sector 2048, which end past the last its GPT can use here (sector 65502,"), "{}", p[0]);
+        // Fewer entries: less of the end is the backup's (4 of them, one
+        // sector: sfdisk's own last usable LBA is 65533).
+        let four = r#"{"type": "gpt", "entry_count": 4}"#;
+        assert!(of(four, 32 * M, 512, 2048, 65534 - 2048, 32 * M, None).is_empty());
+        assert_eq!(of(four, 32 * M, 512, 2048, 65535 - 2048, 32 * M, None).len(), 1);
         // A partition with no name: its number, in the text and the JSON,
         // no empty dev.
         let l = crate::load::layout::Layout::from_json(
@@ -735,7 +861,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let p = past_target(&l, &[("sda".into(), "/dev/sdq".into(), 32 * M)]);
+        let p = past_target(&l, &[("sda".into(), "/dev/sdq".into(), 32 * M, None)]);
         assert_eq!(p.len(), 1, "{p:?}");
         assert_eq!(p[0].str_field("dev"), None);
         assert_eq!(p[0].field("number").and_then(Value::as_u64), Some(1));

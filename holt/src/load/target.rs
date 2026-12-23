@@ -558,6 +558,19 @@ impl Mapping {
             .find(|(s, _)| s == src_disk)
             .map(|(_, t)| t.as_str())
     }
+
+    /// Where source disk SRC's table ends on its target, in bytes, where
+    /// that moves (`bigger`; `commands::sfdisk_script`'s NEW_END): the
+    /// target's size as found, or OWN (the dump's) where the scan gave none.
+    /// None where the table stays the source's length.
+    pub fn new_end(&self, src: &str, own: u64) -> Option<u64> {
+        self.bigger.iter().any(|b| b == src).then(|| {
+            self.target_bytes
+                .iter()
+                .find(|(s, _)| s == src)
+                .map_or(own, |&(_, b)| b)
+        })
+    }
 }
 
 pub(crate) fn same_identity(src: &Disk, t: &BlockDev) -> bool {
@@ -3002,10 +3015,14 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     // and a partition Linux keeps past the disk's end there (an MBR disk
     // cloned onto a slightly smaller one) is mounted as it is.
     if partition_runs(&out, &o2, &system, sys, &mapping) {
-        let targets: Vec<(String, String, u64)> = mapping
+        let targets: Vec<(String, String, u64, Option<u64>)> = mapping
             .pairs
             .iter()
-            .filter_map(|(s, t)| system.disk(t).map(|t| (s.clone(), t.path(), t.b.size_bytes)))
+            .filter_map(|(s, t)| {
+                let t = system.disk(t)?;
+                let own = out.disk(s).map_or(0, |d| d.size_bytes);
+                Some((s.clone(), t.path(), t.b.size_bytes, mapping.new_end(s, own)))
+            })
             .collect();
         mapping
             .problems

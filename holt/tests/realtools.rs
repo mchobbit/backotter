@@ -18,6 +18,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[allow(dead_code, unused_imports)]
+mod common;
+
 const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
 fn tool(name: &str) -> Option<PathBuf> {
@@ -2118,6 +2121,113 @@ fn load_recreates_a_hybrid_mbr() {
     );
     // Byte for byte, the CHS fields sgdisk wrote included.
     assert_eq!(table_area(&new), table_area(&src), "the MBR's partition table bytes");
+}
+
+/// Whether sfdisk makes SCRIPT's table on IMG, run as the partition stage
+/// runs it; else what it said.
+fn sfdisk_takes(img: &Path, script: &str) -> Result<(), String> {
+    use std::io::Write;
+    let exe = tool("sfdisk").unwrap_or_else(|| panic!("sfdisk missing"));
+    let mut child = Command::new(&exe)
+        .args(["--wipe", "always", "--wipe-partitions", "always", s(img)])
+        .env("PATH", PATH)
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(script.as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+/// og2 review 2026-12-23 (`sizes::past_target`): load refuses at plan time
+/// the GPT ends that sfdisk refuses after the wipe, and no other: a
+/// partition past the table's last usable LBA (the dump's, kept on a
+/// target of the source's size, else sfdisk's own before the backup's
+/// entries and header), and a last usable LBA past sfdisk's own.  Each case
+/// of the corpus's arm64-grub-shim disk (vda: 131072 sectors, its last
+/// usable LBA 131038, vda2 from 73728 to it) is planned (tests/common) onto
+/// a target of its size or a bigger one, and the partition stage's sfdisk
+/// script for it run on an image of the target's size.
+#[test]
+fn load_refuses_the_gpt_ends_sfdisk_refuses() {
+    use bko_holt::load::commands::sfdisk_script;
+    use bko_holt::load::layout::Layout;
+    if need("sfdisk").is_none() {
+        return;
+    }
+    let dump = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/arm64-grub-shim/src.json"
+    ))
+    .unwrap();
+    // The dump with vda2 to sector END (its ext4 needs 57304 sectors: to
+    // 131031 at the least), its GPT's last usable LBA LAST (null: none
+    // given) and ENTRIES entries.
+    let edit = |end: u64, last: &str, entries: u64| {
+        let sectors = end + 1 - 73_728;
+        let mut t = dump.clone();
+        for (from, to) in [
+            ("\"sectors\": 57311,".to_string(), format!("\"sectors\": {sectors},")),
+            ("\"end_lba\": 131038,".to_string(), format!("\"end_lba\": {end},")),
+            ("\"size_bytes\": 29343232,".to_string(), format!("\"size_bytes\": {},", sectors * 512)),
+            ("\"last_usable_lba\": 131038,".to_string(), format!("\"last_usable_lba\": {last},")),
+            ("\"entry_count\": 128,".to_string(), format!("\"entry_count\": {entries},")),
+        ] {
+            assert_eq!(t.matches(&from).count(), 1, "{from}");
+            t = t.replace(&from, &to);
+        }
+        t
+    };
+    const MORE: u64 = 1 << 20;
+    let dir = TempDir::new("rt-gpt-end");
+    // (what, vda2's last sector, the last usable LBA, entries, the target's
+    // bytes past the source's, whether sfdisk takes it)
+    let cases: &[(&str, u64, &str, u64, u64, bool)] = &[
+        ("as dumped", 131_038, "131038", 128, 0, true),
+        ("as dumped, on a bigger target", 131_038, "131038", 128, MORE, true),
+        ("a sector past the last usable LBA", 131_039, "131038", 128, 0, false),
+        ("a sector past it, on a bigger target", 131_039, "131038", 128, MORE, true),
+        ("to the source's last sector, on a target a sector bigger", 131_071, "131038", 128, 512, false),
+        ("to the source's last sector, on a bigger target", 131_071, "131038", 128, MORE, true),
+        ("a longer tail, to its last usable LBA", 131_034, "131034", 128, 0, true),
+        ("a longer tail, a sector past it", 131_035, "131034", 128, 0, false),
+        ("a longer tail, a sector past it, on a bigger target", 131_035, "131034", 128, MORE, true),
+        ("none given, to sfdisk's own", 131_038, "null", 128, 0, true),
+        ("none given, a sector past sfdisk's own", 131_039, "null", 128, 0, false),
+        ("a last usable LBA past sfdisk's own", 131_038, "131039", 128, 0, false),
+        ("a last usable LBA past sfdisk's own, on a bigger target", 131_038, "131039", 128, MORE, true),
+        ("4 entries, to their last usable LBA", 131_069, "131069", 4, 0, true),
+        ("4 entries, none given, a sector past sfdisk's own", 131_070, "null", 4, 0, false),
+    ];
+    for &(what, end, last, entries, grow, takes) in cases {
+        let text = edit(end, last, entries);
+        let p = common::plan_onto(&text, &|_, s| s + grow, &[]).unwrap();
+        let refused: Vec<&str> = p
+            .out
+            .lines()
+            .chain(p.err.lines())
+            .filter(|l| l.contains("sfdisk makes no such"))
+            .collect();
+        let l = Layout::from_json(json::parse(&text).unwrap()).unwrap();
+        let d = &l.disks[0];
+        let script = sfdisk_script(d, "sdq", (grow > 0).then_some(d.size_bytes + grow)).unwrap();
+        let made = sfdisk_takes(&image_bytes(&dir, "vda", d.size_bytes + grow), &script);
+        assert_eq!(made.is_ok(), takes, "{what}: sfdisk {made:?}\n{script}");
+        assert_eq!(refused.is_empty(), takes, "{what}: load said {refused:?}\n{script}");
+        assert_eq!(p.code, if takes { 0 } else { 4 }, "{what}:\n{}{}", p.out, p.err);
+    }
 }
 
 /// Bytes 446..510 of IMG's first sector: its MBR's four entries.

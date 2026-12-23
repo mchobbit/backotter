@@ -2573,7 +2573,7 @@ asked for one disk at a time.
 Review
 Restore lovelace (Debian 13) from the backup of 22 Nov 2026 02:00 CET.
 Backed up from a different computer.
-No disk is changed before you go on from here.
+No disk is changed before you go on from here.  Back is safe.
 These disks will be ERASED, then filled from the backup:
   Disk 1: CT1000P3PSSD8, 1.00 TB, serial 2 3 1 8 E 6 F 3 A 9 C 1
   Disk 2: WDC WD20EFRX-68EUZN0, 2.00 TB,

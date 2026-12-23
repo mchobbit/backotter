@@ -1871,7 +1871,14 @@ All three drivers write the same way, through `ht1-lib.sh`:
   before its RESULT line: …`, `… was ended by SIGTERM …`, `FAIL harness: …:
   the run was stopped …`; the driver's stderr, the job's log, has bash's
   own reason) and `RESULT: FAIL (…; ended … before its RESULT, exit N)`,
-  that FAIL counted.  `logs/kept.txt` says which:
+  that FAIL counted.  A run that comes to its end without every phase it
+  was asked for is a FAIL too: an arithmetic or expansion error in a phase
+  (a `$((…))` over a command's empty answer) ends bash's whole loop over
+  the phases, and the driver goes on after it with no FAIL said, which was
+  a PASS until 2026-12-23.  `ht_phase_end` counts the phases that end, and
+  `ht_summary` says the harness's failure (`FAIL the run ended after 2 of
+  its 4 phases (…), with no FAIL said: a shell error in the rebuild phase
+  (the run's log)`, exit 1).  `logs/kept.txt` says which:
   `pass:`, `overrun:`, `swept:` or `lost: records only …`, or `fail:
   everything kept …`.
 

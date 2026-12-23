@@ -934,7 +934,9 @@ otherwise finish early (`bs2 BackShot2 mint22 mx25 neon24 ...`) takes them.
    names began (`== P`) and ended (its row in `logs/phases.tsv`); short of
    that the case is HARNESS, "phase P never ran (log ends: ...)": bash
    abandons ht1.sh's whole phase loop on an expansion error in a hook, and
-   ht1.sh then says PASS for phases it never ran (bs2a-20261114-0655).  A
+   ht1.sh then said PASS for phases it never ran (bs2a-20261114-0655;
+   since 2026-12-23 ht1-lib.sh says a FAIL for them, `the run ended after 2
+   of its 4 phases …`, which is the same HARNESS here).  A
    preparation's run (`bs2-host source`) is held to the same.
 4. **Tier 2** (UEFI sources, cases that touch an ESP or the NVRAM): tier 1
    with one OVMF variable store for the rescuer and the restored boot, and

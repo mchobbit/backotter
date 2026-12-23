@@ -17,9 +17,10 @@ failing check (the shrinker keeps a case failing at that check).
 A RESULT: PASS is a PASS only when every phase the report's header names
 ("phases: source backup rebuild verify") began (its "== P" line) and ended
 (its row in logs/phases.tsv): bash abandons ht1.sh's whole phase loop on an
-expansion error in a hook, and ht1.sh then says RESULT: PASS for the phases
-it never ran (bs2a-20261114-0655).  Short of that: HARNESS, "phase P never
-ran (log ends: ...)".
+expansion error in a hook, and ht1.sh then said RESULT: PASS for the phases
+it never ran (bs2a-20261114-0655; since 2026-12-23 ht1-lib.sh's ht_summary
+says a FAIL for them, UNENDED).  Short of that: HARNESS, "phase P never ran
+(log ends: ...)".
 """
 
 import json
@@ -30,7 +31,9 @@ import time
 
 from . import case as C, ledger as L, sources as SRC
 
-HARNESS = [r"^FAIL source boots", r"^FAIL rescuer boots", r"^FAIL rescuer setup", r"rescue image:", r"over its reservation",
+UNENDED = r"^FAIL the run ended after \d+ of its \d+ phases "   # ht1-lib's ht_summary, no other FAIL said
+
+HARNESS = [UNENDED, r"^FAIL source boots", r"^FAIL rescuer boots", r"^FAIL rescuer setup", r"rescue image:", r"over its reservation",
            r"^FAIL mount the source", r"^FAIL rustic-bko init", r"the pin changed", r"^FAIL fsmeta record", r"bs2-host apply", r"bs2-host bsd-scripts",
            r"^FAIL the rescuer's QEMU didn't quit",
            # (ht1-bs2.sh's bs2_repo_copy: the preparation's repository neither bound nor, in a reservation
@@ -47,7 +50,7 @@ def check_of(line):
 
 ZRAM_FULL = r"^FAIL zram target: .* was full: "   # (ht1-bs2.sh bs2_phase_after)
 
-SUMMARY = re.compile(r"^(RAM disk: |disk \()")   # ht1-lib's ht_summary: the line before RESULT
+SUMMARY = re.compile(rf"^(RAM disk: |disk \()|{UNENDED}")   # ht1-lib's ht_summary: the line or two before RESULT
 
 
 def log_end(text):
@@ -82,11 +85,12 @@ def verdict_of(report, phases_tsv=None, log=None):
     LOG (ht1.sh's stdout and stderr): (verdict, check, why)."""
     fails = [l for l in report.splitlines() if l.startswith("FAIL ")]
     res = next((l for l in report.splitlines() if l.startswith("RESULT: ")), "")
-    if res.startswith("RESULT: PASS") and not fails:
+    if (res.startswith("RESULT: PASS") and not fails) or (fails and re.search(UNENDED, fails[0])):
         gap = phase_gaps(report, phases_tsv, log)
         if gap:
             return "HARNESS", gap, [gap]
-        return "PASS", None, []
+        if not fails:
+            return "PASS", None, []
     if not res:
         return "HARNESS", "no RESULT line", fails
     if not fails:

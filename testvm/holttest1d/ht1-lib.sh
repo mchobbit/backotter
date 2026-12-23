@@ -22,7 +22,8 @@
 # and HT_BULK (globs in R a pass deletes) and HT_ZIP (files in R a pass
 # compresses) before ht_begin.
 # It may define ht_release (its own mounts), which ht_end calls before the
-# lib releases the rest.  The calls, in order: ht_paths; the driver's own
+# lib releases the rest, and harness (bad, for a FAIL that is the harness's),
+# which ht_summary calls.  The calls, in order: ht_paths; the driver's own
 # refusals; ht_require; ht_seed PATTERN...; ht_begin; ht_rustic_take PLAT; the
 # header say; ht_manifest [FILE...]; for each phase ht_phase_start P, phase_P,
 # ht_phase_end P; ht_summary; the RESULT say and the exit.  The lib sets R, K,
@@ -96,6 +97,7 @@ HT_STARTED=0 HT_MADE_R=0 HT_SUMMED=0 HT_SAMPLER="" HT_LOCKER="" HT_SIG="" HT_NOT
 HT_FD1="" HT_FD2=""
 HT_WHERE=""   # the phase the run is in or after, for ht_end's FAIL line
 HT_PHASE=""   # the phase the run is in, for ht_stage
+HT_RAN=0      # how many of PHASES have ended, for ht_summary
 HT_PEAK=0 HT_PEAK_ANON=- HT_CG="" HT_T0=0 HT_P0=0 HT_PLAT=linux HT_RESERVE_ROW=""
 HT_RUSTIC_REC="" HT_RUSTIC_SRC="" HT_RUSTIC_SHA="" HT_MODE="" RESERVED=0
 HT_BULK=() HT_ZIP=()
@@ -822,13 +824,25 @@ ht_phase_end() {  # P: its row in logs/phases.tsv
     [[ -s $t ]] || printf 'phase\tstart_utc\tseconds\tpeak_disk_kib\tpeak_anon_kib\treserved_gib\tmode\tfails\n' >"$t"
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$p" "$(date -u -d "@$HT_P0" +%FT%TZ)" "$(($(date +%s) - HT_P0))" \
         "$m" "$ma" "$RESERVED" "$HT_MODE" "$fails" >>"$t"
+    HT_RAN=$((HT_RAN + 1))
 }
 
-# The run's peaks, before its RESULT line.  Use past the reservation stops a
-# run in RAM (the sampler), but the line itself is no check.
+# Before the run's RESULT line: whether its phases all ended, then its peaks
+# (use past the reservation stops a run in RAM, the sampler, but the line
+# itself is no check).
+# In a script, an arithmetic or expansion error in a function (a $((...)) over
+# a command's empty answer, a "bad substitution") ends the whole command bash
+# runs at its top level: for a phase the driver's loop over them all, and the
+# driver goes on after it with no FAIL said.  That was a PASS for phases that
+# never ran (bs2a-20261114-0655; freebsd15's first rescue run), so with no
+# FAIL said and phases left, the run is a harness failure.
 ht_summary() {
-    local over="" mem
+    local over="" mem why
     : >"$R/.ht/summed"   # (the sampler stops nothing after this)
+    if ((fails == 0 && HT_RAN < ${#PHASES[@]})); then   # (the words of the drivers' own guard, HT_VARIANT=rescue's)
+        why="the run ended after $HT_RAN of its ${#PHASES[@]} phases (${PHASES[*]}), with no FAIL said: a shell error in the ${PHASES[HT_RAN]} phase (the run's log)"
+        if declare -F harness >/dev/null; then harness "$why"; else bad "$why"; fi   # (bs2-offline.sh has no harness)
+    fi
     [[ ! -e $R/.ht/lowfree ]] || ht_note "the RAM disk had under 1 GiB free; this run was within its reservation"
     [[ -z $HT_NOTE ]] || { say "note: $HT_NOTE"; HT_NOTE=""; }   # any added after the manifest's
     if [[ $HT_PEAK_ANON == - ]]; then mem="memory: not measured (no reservation's scope)"

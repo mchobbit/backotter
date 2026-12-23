@@ -366,7 +366,7 @@ def cmd_ledger(argv):
             last = 0
         if last < 1:
             raise Usage(f"--last takes a number of rows, 1 or more, not {opts['--last']}")
-    v = ledger.view()
+    v = ledger.view(bs2=not opts.get("--cell") or opts["--cell"].startswith("bs2:"))
     rows = [r for r in v.rows if not opts.get("--cell") or r.get("cell") == opts["--cell"]]
     if last:
         rows = rows[-last:]

@@ -1356,6 +1356,15 @@ kept_refusal() {
          END { exit !(n > 0 && n == want + 0 && !other) }' "$1"
 }
 
+# another_refusal PLAN: the same, of another backup's restore from earlier in
+# this boot, which load won't copy this one over (holt/src/load/status.rs).
+another_refusal() {
+    awk '/^# Problems \([0-9]+\)/ { f = 1; want = $3; gsub(/[^0-9]/, "", want); next }
+         f && /^#   - / { n++; if (!index($0, " restore began on it is of snapshot ")) other = 1; next }
+         f { exit }
+         END { exit !(n > 0 && n == want + 0 && !other) }' "$1"
+}
+
 finish() {
     local rc=$?
     trap - EXIT
@@ -1363,8 +1372,8 @@ finish() {
     [[ $rc -eq 0 ]] || RESULT=FAIL
     [[ -n $REASON || $RESULT != FAIL ]] || REASON="stopped during: $STEP (exit $rc)"
     # A failed restore's tree is let go, so that the restore can run again
-    # in this boot.  Where the backup kept LUKS2 headers, the next run starts
-    # over from the partition stage, after its own ERASE (REDO).  Elsewhere
+    # in this boot.  Where the backup kept LUKS2 headers, and for another
+    # backup, it starts over from the partition stage, after ERASE (REDO); else
     # load skips what it finds done (the partitions by its record of them,
     # file systems that are there), makes closed containers anew and copies
     # everything again.
@@ -1999,11 +2008,11 @@ cat "$WORK/plan.txt" >>"$LOG"
 say "  exit $rc (the plan: plan.txt)"
 PLANS=("$WORK/plan.txt")
 # A restore from earlier in this boot is on the disks, and load won't clear
-# its containers, whose LUKS2 headers the backup kept, unless the partition
-# stage wipes the disks first: planned so here (no --commit: nothing is
-# written), and run so only after ERASE.  This plan has load's other checks
-# too, so nothing else is passed over.
-if [[ $rc -eq 4 && $nh -gt 0 ]] && kept_refusal "$WORK/plan.txt"; then
+# its containers, whose LUKS2 headers the backup kept, nor copy another
+# backup over it, unless the partition stage wipes the disks first: planned
+# so here (no --commit: nothing is written), and run so only after ERASE.
+# This plan has load's other checks too, so nothing else is passed over.
+if [[ $rc -eq 4 ]] && { { [[ $nh -gt 0 ]] && kept_refusal "$WORK/plan.txt"; } || another_refusal "$WORK/plan.txt"; }; then
     say "a restore from earlier in this boot, finished or not, is on $(targets_text): load won't restore over it, so the plan is to erase it first, from the partition stage (the Problems in plan.txt are only that)"
     say "\$ ${LOAD[*]} --only partition"
     "${LOAD[@]}" --only partition >"$WORK/plan-erase.txt" 2>&1
@@ -2174,7 +2183,18 @@ step "erasing the disks and restoring the backup"
 if [[ $REDO == yes ]]; then
     run "${LOAD[@]}" --only partition --commit || die "bko-holt load --only partition failed (exit $?)"
 fi
-run "${LOAD[@]}" --through restore --commit || die "bko-holt load --through restore failed (exit $?)"
+run "${LOAD[@]}" --through restore --commit
+rc=$?
+# Another backup's restore that the plan couldn't see, as its file systems are
+# on an md array: load made the array again, and stopped before the copy.
+if [[ $rc -eq 4 && $REDO == no ]] && grep -q ' restore began on it is of snapshot ' "$LOG"; then
+    say "a restore of another backup, from earlier in this boot, is on $(targets_text): erasing it first"
+    run "${LOAD[@]}" --only close --commit || die "bko-holt load --only close failed (exit $?)"
+    run "${LOAD[@]}" --only partition --commit || die "bko-holt load --only partition failed (exit $?)"
+    run "${LOAD[@]}" --through restore --commit
+    rc=$?
+fi
+[[ $rc -eq 0 ]] || die "bko-holt load --through restore failed (exit $rc)"
 
 # D8: with the restored tree still mounted, before the boot stage rewrites
 # the boot loader's files.

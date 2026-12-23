@@ -580,8 +580,8 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   of them give it one name: the kernel numbers /dev/sda2 as it finds the
   disks, on the stick maybe in another order.  The name on fstab's `/` line
   is of a volume `/` is on: from a command line, in whichever file, no
-  other gets it.  In doubt a volume stays `luks-<UUID>`, and one name never
-  goes to two.
+  other gets it.  Nor does another get the name crypttab has for one.  In
+  doubt a volume stays `luks-<UUID>`, and one name never goes to two.
 - Roots: a btrfs root inside another (nspawn, containers) is content; with
   several ZFS boot environments at `/` and no bootfs, the canmount=on one;
   other boot environments' children are left unmounted and listed.

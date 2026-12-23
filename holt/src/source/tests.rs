@@ -5659,13 +5659,16 @@ fn cryptdevice_names_the_mapping_whatever_names_its_device() {
 }
 
 const L2: &str = "2b2c3d4e-0000-4000-8000-00000000000b";
+const L3: &str = "3b2c3d4e-0000-4000-8000-00000000000c";
 
 /// What the open makes of a machine with two LUKS volumes and FILES in its
 /// root, ESP on its ESP: the names of the root's volume and of the other,
 /// or the refusal's code.  The stick finds the data disk first: vda, L2 on
 /// vda2; the root is on vdb, on L1 on vdb2, by the mapping cryptroot in its
-/// fstab, which mounts that one once more.
+/// fstab, which mounts that one once more.  A third volume, L3 on vdb3, is
+/// there if a file has its UUID, and its name comes last.
 fn two_luks(files: &[(&str, &str)], esp: &[(&str, &str)]) -> String {
+    let third = files.iter().chain(esp).any(|(_, t)| t.contains(L3));
     let disks = lsblk_key(&["/dev/vda", "/dev/vdb"]);
     let luks = |dev: &str, uuid: &str| {
         n(dev, "part", "crypto_LUKS")
@@ -5674,12 +5677,14 @@ fn two_luks(files: &[(&str, &str)], esp: &[(&str, &str)]) -> String {
             .set("partlabel", "crypt")
             .set("partuuid", format!("part-{}", &uuid[..1]))
     };
-    let bare = tree(&[
-        n("/dev/vda", "disk", "").kid(luks("/dev/vda2", L2)),
-        n("/dev/vdb", "disk", "")
-            .kid(n("/dev/vdb1", "part", "vfat").uuid("E1"))
-            .kid(luks("/dev/vdb2", L1)),
-    ]);
+    let mut vdb = n("/dev/vdb", "disk", "")
+        .kid(n("/dev/vdb1", "part", "vfat").uuid("E1"))
+        .kid(luks("/dev/vdb2", L1));
+    if third {
+        vdb = vdb.kid(luks("/dev/vdb3", L3));
+    }
+    let vda = n("/dev/vda", "disk", "").kid(luks("/dev/vda2", L2));
+    let bare = tree(&[vda, vdb]);
     let fstab = "/dev/mapper/cryptroot / ext4 defaults 0 1\nUUID=E1 /efi vfat defaults 0 2\nUUID=D2 /srv/data ext4 defaults 0 2\n/dev/mapper/cryptroot /srv/vol ext4 defaults 0 2\n";
     let mut f = Fake::new()
         .exact(&lsblk_key(&[]), Out::text(&bare))
@@ -5694,6 +5699,7 @@ fn two_luks(files: &[(&str, &str)], esp: &[(&str, &str)]) -> String {
             vec![Effect::Answer(disks.clone(), Out::text(&bare))],
         )
         .content("/dev/vda2", &[("theirs", "")])
+        .content("/dev/vdb3", &[("new", "")])
         .content(
             "/dev/vdb2",
             &[
@@ -5723,6 +5729,16 @@ fn two_luks(files: &[(&str, &str)], esp: &[(&str, &str)]) -> String {
         }
         f = clean_ext(on_disk(f, &map, "/dev/vdb"), &[map.as_str()]);
     }
+    for name in [format!("luks-{L3}"), "data".into()] {
+        let map = format!("/dev/mapper/{name}");
+        let is = r#""name":"/dev/vdb3""#;
+        let kid = n(&map, "crypt", "ext4").uuid("D3").json().compact();
+        let with = format!(r#"{is},"children":[{kid}]"#);
+        f = clean_ext(on_disk(f, &map, "/dev/vdb"), &[map.as_str()]).on(
+            &["cryptsetup", "open", &format!("/dev/vdb3 {name}")],
+            vec![Effect::Edit(disks.clone(), is.into(), with)],
+        );
+    }
     let (c, v) = open(&f, &opts(&["vda", "vdb"], &[("any", "/run/k")]));
     if c != 0 {
         return refusal(&v).0;
@@ -5732,11 +5748,15 @@ fn two_luks(files: &[(&str, &str)], esp: &[(&str, &str)]) -> String {
         let l = opened.iter().find(|o| o.get_str("dev") == Some(dev));
         l.unwrap().get_str("name").unwrap().to_string()
     };
-    let names = format!("{}, {}", named("/dev/vdb2"), named("/dev/vda2"));
+    let mut names = format!("{}, {}", named("/dev/vdb2"), named("/dev/vda2"));
+    if third {
+        names = format!("{names}, {}", named("/dev/vdb3"));
+    }
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
     all_closed(&f, &["/dev/vda", "/dev/vdb"]);
-    names.replace(L1, "L1").replace(L2, "L2")
+    let names = names.replace(L1, "L1").replace(L2, "L2");
+    names.replace(L3, "L3")
 }
 
 /// `two_luks`' fstab where the root's mapping is `données`, as the
@@ -5898,6 +5918,37 @@ fn limine_s_lines_name_only_the_volume_they_boot_from() {
         let ways = &old_beside_own(old, "quiet")[3..];
         assert_eq!(ways_not_as("fstab_device_missing", &files, ways), none);
     }
+}
+
+#[test]
+fn a_name_that_a_volume_has_goes_to_no_other_by_a_command_line() {
+    // The data disk is a new one, and crypttab has it: an entry of the days
+    // before has the name for the old disk, which is still here.
+    let none = Vec::<String>::new();
+    let map = "UUID=E1 /efi vfat defaults 0 2\n/dev/mapper/data /srv/data ext4 defaults 0 2\n";
+    let own = format!("rd.luks.name={L1}=cryptroot root=/dev/mapper/cryptroot");
+    let old = format!("{own} rd.luks.name={L2}=data");
+    let tab = |uuid: &str| format!("data UUID={uuid} none luks\n");
+    let (new, here, gone) = (tab(L3), tab(L2), tab("gone"));
+    let fstab = format!(
+        "/dev/mapper/cryptroot / ext4 defaults 0 1\nUUID=D2 /srv/vol ext4 defaults 0 2\n{map}"
+    );
+    let files = [("etc/crypttab", new.as_str()), ("etc/fstab", &fstab)];
+    let ways = old_beside_own(&old, &own);
+    assert_eq!(ways_not_as("cryptroot, luks-L2, data", &files, &ways), none);
+    // The old entry has it for the volume `/` is on: it is the other's by
+    // crypttab, or by a loader entry, which goes before Limine's.
+    let fstab = format!("UUID=R1 / ext4 defaults 0 1\n{map}");
+    let files = |tab| [("etc/crypttab", tab), ("etc/fstab", fstab.as_str())];
+    let old = format!("rd.luks.name={L1}=data root=/dev/mapper/data");
+    let ways = old_beside_own(&old, "quiet");
+    let want = "luks-L1, data";
+    assert_eq!(ways_not_as(want, &files(&here), &ways), none);
+    let entry = &old_beside_own(&old, &format!("rd.luks.name={L2}=data"))[6..];
+    assert_eq!(ways_not_as(want, &files(""), entry), none);
+    // crypttab's volume isn't here: Limine's entry doesn't stand in for it.
+    let got = ways_not_as("fstab_device_missing", &files(&gone), &ways[3..]);
+    assert_eq!(got, none);
 }
 
 #[test]

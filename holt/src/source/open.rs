@@ -4284,11 +4284,20 @@ impl<'a> Opener<'a> {
             !roots.is_empty() && fstab.iter().any(|e| e.file == "/" && e.spec == map)
         };
         let on_root = |uuid: &str| roots.iter().any(|(l, _)| l.uuid == uuid);
-        let told = |texts: &[String], uuid: &str| {
-            let free = |n: &String| !slash(n) || on_root(uuid);
+        // Any other name is of the volume that has it already: crypttab's
+        // line, or a better one, says so.
+        let told = |texts: &[String], uuid: &str, given: &[String]| {
+            let free = |n: &String| {
+                if slash(n) {
+                    on_root(uuid)
+                } else {
+                    !given.contains(n)
+                }
+            };
             let one = |t: &String| by_uuid(std::slice::from_ref(t), uuid).filter(free);
             texts.iter().find_map(one)
         };
+        let mut given: Vec<String> = self.names_luks.values().cloned().collect();
         let mut texts = self.own_boot_texts(&alt);
         let limine = self.read_in(&alt, "etc/default/limine");
         let mut limine: Vec<String> = limine.iter().map(|t| parse::uncommented(t)).collect();
@@ -4309,11 +4318,13 @@ impl<'a> Opener<'a> {
             if pass == 2 {
                 let boots = |t: &String| roots.iter().any(|(l, dev)| self.boots(t, l, dev));
                 bare.extend(limine.drain(..).filter(boots));
+                given = self.names_luks.values().cloned().collect();
+                given.extend(crypttab.iter().map(|e| e.name.clone()));
             }
             let its = |l: &LuksOpen| pass < 2 || on_root(&l.uuid);
             for l in self.unnamed().into_iter().filter(its) {
-                let used = told(&texts, &l.uuid).filter(|n| uses(n));
-                if let Some(n) = used.or_else(|| told(&bare, &l.uuid)) {
+                let used = told(&texts, &l.uuid, &given).filter(|n| uses(n));
+                if let Some(n) = used.or_else(|| told(&bare, &l.uuid, &given)) {
                     self.names_luks.insert(l.uuid, n);
                 }
             }
@@ -4328,8 +4339,9 @@ impl<'a> Opener<'a> {
         if let Some((uuid, n)) = self.root_name(&bare, crypttab) {
             self.names_luks.insert(uuid, n);
         }
+        given = self.names_luks.values().cloned().collect();
         for l in self.unnamed() {
-            if let Some(n) = told(&texts, &l.uuid) {
+            if let Some(n) = told(&texts, &l.uuid, &given) {
                 self.names_luks.insert(l.uuid, n);
             }
         }

@@ -254,6 +254,27 @@ impl Rescue {
         self
     }
 
+    /// With a subvolume of / mounted at /data too: the tree shows it twice,
+    /// and the restore stage first checks what options the archiver has.
+    fn with_alias(mut self) -> Self {
+        let subvolume = r#"{"id": 257, "top_level": 256, "path": "<FS_TREE>/@rootfs/srv"}"#;
+        let mount = format!(
+            r#"{{"spec": "UUID={ROOT}", "file": "/data", "type": "btrfs", "options": "subvol=@rootfs/srv", "resolves_to": "vda3"}}"#
+        );
+        let mut v = self.lay.v.clone();
+        for (at, new) in [
+            (&["storage", "btrfs", "0", "subvolumes"][..], subvolume),
+            (&["storage", "fstab"], &mount),
+        ] {
+            let Some(Value::Arr(a)) = v.at_mut(at) else {
+                panic!("{at:?}")
+            };
+            a.push(crate::json::parse(new).unwrap());
+        }
+        self.lay = Layout::from_json(v).unwrap();
+        self
+    }
+
     /// vdb unplugged, and back as vdc.
     fn replug(&self) {
         let mv = |a: &str, b: &str| std::fs::rename(self.t.p(a), self.t.p(b)).unwrap();
@@ -342,7 +363,14 @@ impl Rescue {
             }
             "mount" if w.contains("/mnt/bko-target") => {
                 let n = self.node.borrow().clone().unwrap_or("/dev/vdb3".into());
-                self.t.file("/proc/self/mountinfo", format!("36 35 0:44 / /mnt/bko-target rw,relatime - btrfs {n} rw\n37 36 253:17 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdb1 rw\n"));
+                let mut data = String::new();
+                let there = self.s.read("/proc/self/mountinfo").unwrap();
+                if format!("{w} {there}").contains("/mnt/bko-target/data ") {
+                    data = format!(
+                        "38 36 0:44 /@rootfs/srv /mnt/bko-target/data rw,relatime - btrfs {n} rw\n"
+                    );
+                }
+                self.t.file("/proc/self/mountinfo", format!("36 35 0:44 / /mnt/bko-target rw,relatime - btrfs {n} rw\n37 36 253:17 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdb1 rw\n{data}"));
                 if !self.files().is_empty() {
                     self.tree();
                 }
@@ -352,7 +380,7 @@ impl Rescue {
                 self.rm("/mnt/bko-target/etc/fstab");
                 self.rm("/mnt/bko-target/etc/os-release");
             }
-            _ if c.archiver => {
+            _ if c.archiver && !w.contains(" restore --help ") => {
                 let newest = w.contains(" latest") && self.latest() == Some(B);
                 let of = if newest || w.contains(B) { "B" } else { "A" };
                 self.root
@@ -684,8 +712,9 @@ fn copied(ran: &[String]) -> bool {
 }
 
 /// A copy that wrote nothing (a mistyped ID, which the archiver refused) is
-/// no snapshot's, and the right one goes on.  One that failed part way is, and
-/// stays so after another run that wrote nothing.
+/// no snapshot's, and the right one goes on, where the archiver's options were
+/// checked before it too.  One that failed part way is, and stays so after
+/// another run that wrote nothing.
 #[test]
 fn a_copy_that_wrote_nothing_is_no_snapshots() {
     let marks = |r: &Rescue| {
@@ -694,13 +723,24 @@ fn a_copy_that_wrote_nothing_is_no_snapshots() {
         v.get_str("snapshot").map(str::to_string)
     };
     for (i, wrong) in ["3a91f0d2", "newest", B].into_iter().enumerate() {
-        for json in [&[][..], &["--json"]] {
-            let r = Rescue::plain(&format!("again-typo-{i}{}", json.len()));
-            *r.fails.borrow_mut() = Some("rustic-bko");
+        for (json, checks) in [
+            (&[][..], false),
+            (&["--json"], false),
+            (&[], true),
+            (&["--json"], true),
+        ] {
+            let name = format!("again-typo-{i}{}{checks}", json.len());
+            let mut r = Rescue::plain(&name);
+            if checks {
+                r = r.with_alias();
+            }
+            *r.fails.borrow_mut() = Some(" --repository /srv/r");
             let close = [&CLOSE[..], json].concat();
-            let (code, text, _) = r.go(wrong, &close);
+            let (code, text, ran) = r.go(wrong, &close);
             assert_eq!(code, EXIT_FAILED, "{text}");
-            assert_eq!(marks(&r), None, "{wrong} {json:?}");
+            let checked = ran.iter().any(|w| w.contains(" restore --help "));
+            assert_eq!(checked, checks, "{ran:?}");
+            assert_eq!(marks(&r), None, "{wrong} {json:?} {checks}");
             r.ok(A, &close);
             assert_eq!(r.files(), "A");
         }

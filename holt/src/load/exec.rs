@@ -1977,9 +1977,10 @@ fn run_core(
         // keys are gone (luksAddKey with one would fail), and nothing is
         // asked for them; the wipe after them still runs.
         let keys_were_done = s == Stage::Boot && status::keys_done_here(layout, &p.mapping, sys);
-        // The restore's copy is its first archiver command.  Where it wrote
-        // nothing (an ID the archiver doesn't know, a repository it can't
-        // open), what is there isn't of the snapshot the mark names.
+        // The restore's copy is its first archiver command but the check of
+        // the archiver's options.  Where it wrote nothing (an ID the archiver
+        // doesn't know, a repository it can't open), what is there isn't of
+        // the snapshot the mark names.
         let mut copied = s != Stage::Restore || no_copy == copy_mark;
         for (i, c) in cmds.iter().enumerate() {
             // A stop is taken between commands.
@@ -2015,7 +2016,7 @@ fn run_core(
             ));
             hook::note(|h| h.n = Some(at.n));
             let tree = sys.p(&opts.target);
-            let copy = !copied && c.archiver;
+            let copy = !copied && c.archiver && !asks_restore_help(c);
             let held = if copy { treestate::of(&tree) } else { None };
             let cmd_t0 = Instant::now();
             // The wipe after boot's key steps is bko-holt's own (no `rm`

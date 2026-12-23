@@ -946,7 +946,8 @@ stage_tree() {
     mkdir -p "$t/bin" "$t/runs" "$t/keys"
     chmod 700 "$t/keys"
     cp "$here"/bs1-{common,common-freebsd,lane,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,hold,xcheck,zimaos,tools,tools-check} "$here/bs1-deepin" "$here/../../ostree_paths.py" "$t/"
-    cp "$here/../../holttest1d/judge.py" "$t/"     # bs1-manifest's, on KDE Linux (kdelinux_path)
+    cp "$here/bs1-layout" "$t/"         # bs1-verify's layout comparison
+    cp "$here/../../holttest1d/judge.py" "$t/"     # bs1-layout's; and bs1-manifest's, on KDE Linux (kdelinux_path)
     cp "$here/bs1-rustic" "$t/"         # a network repository's archiver
     [[ -z $STICK_SWITCH ]] || cp "$here/bs1-stick-switch" "$t/"
     cp "$conf" "$t/bs1.conf"
@@ -1019,7 +1020,7 @@ tar_tree() {
 # (test_bs1_drive_check.py compares them).
 stage_list() {
     local kind=$1 tools=$2 b
-    local s=(common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi hold xcheck zimaos deepin rustic)
+    local s=(common backup restore verify manifest ostree abroot steamos sysupdate adopt luks unlock-key list to-stick efi hold xcheck zimaos deepin layout rustic)
     [[ $kind == scp ]] || s+=(common-freebsd lane tools tools-check)
     [[ -z $STICK_SWITCH && $kind != all ]] || s+=(stick-switch)
     for b in "${s[@]}"; do echo "bs1-$b $here/bs1-$b"; done
@@ -1812,10 +1813,11 @@ stage)
     on_host "mkdir -p '$d/backshot1/bin' '$d/backshot1/runs' '$d/backshot1/keys'; chmod 700 '$d/backshot1/keys'; rm -f '$d/backshot1/SHA256SUMS'"
     scp -q "${OPTS[@]}" "$here"/bs1-{common,backup,restore,verify,manifest,ostree,abroot,steamos,sysupdate,adopt,luks,unlock-key,list,to-stick,efi,hold,xcheck,zimaos} "root@$HOST:$d/backshot1/"
     scp -q "${OPTS[@]}" "$here/bs1-deepin" "root@$HOST:$d/backshot1/"   # deepin 25's records and checks (not in the list above: each rehearsal has a copy of it)
+    scp -q "${OPTS[@]}" "$here/bs1-layout" "root@$HOST:$d/backshot1/"   # bs1-verify's layout comparison
     scp -q "${OPTS[@]}" "$here/bs1-rustic" "root@$HOST:$d/backshot1/"   # a network repository's archiver
     [[ -z $STICK_SWITCH ]] || scp -q "${OPTS[@]}" "$here/bs1-stick-switch" "root@$HOST:$d/backshot1/"
     scp -q "${OPTS[@]}" "$here/../../ostree_paths.py" "root@$HOST:$d/backshot1/"   # bs1-manifest's and bs1-ostree's
-    scp -q "${OPTS[@]}" "$here/../../holttest1d/judge.py" "root@$HOST:$d/backshot1/"   # bs1-manifest's, on KDE Linux
+    scp -q "${OPTS[@]}" "$here/../../holttest1d/judge.py" "root@$HOST:$d/backshot1/"   # bs1-layout's; and bs1-manifest's, on KDE Linux
     scp -q "${OPTS[@]}" "$conf" "root@$HOST:$d/backshot1/bs1.conf"
     scp -q "${OPTS[@]}" "$tools/bko-holt" "$tools/rustic-bko" "root@$HOST:$d/backshot1/bin/"
     scp -q "${OPTS[@]}" "$KEYS/id_ed25519.pub" "root@$HOST:$d/backshot1/keys/authorized_keys"

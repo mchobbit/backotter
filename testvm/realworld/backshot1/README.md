@@ -3930,6 +3930,60 @@ either, and nothing is under `--reformat`, nor for a run without its
 `baseline/manifest.tsv`.  ZimaOS has its own check of this kind
 (`bs1-zimaos`'s `manifest_exact`).
 
+### After the first boot: the layout comparison
+
+`verify` holds the restored disk's layout to the source's: `bs1-layout` has
+HoltTest1's `judge.py` compare the restored system's own dump (`after.json`)
+with the run's `layout.json`, field by field: the partitions, LUKS headers,
+volume groups, pools, subvolumes and filesystems, what mounts them, the boot
+loaders and the firmware's entries.  It gets the restore's `--reformat`, its
+`--fit-largest` where load's plan says it fitted the layout, and on a bigger
+disk `--grow`.  The attempt's record is `layout-compare.txt`.
+
+**It is a note so far: it has never run on a real machine**, so what it finds,
+or that it couldn't be made, is printed, again just before the `RESULT`, and
+stops nothing.  `LAYOUT=check` at the top of `bs1-verify` makes either a failed
+check.
+
+`judge.py` knows what two boots of one virtual machine may differ in.  A real
+machine changes more that isn't the layout's, and `bs1-layout` takes that out
+of both dumps first, by a rule each (`RULES`), saying which it used
+(`allowed: ...`): mounts of other drives; a disk with another kernel name; the
+other testbed's names; the firmware's own `UEFI OS` entry, and on FreeBSD the
+stick's; a source that ran an older kernel or loader than the one it had
+installed; a ZFS vdev's other name; a swap with a random key.  A rule has its
+condition, and the same field in any other state is a difference.  A new one
+is a fault until its cause is known; then it gets a rule, with a test of what
+it allows and one of what it doesn't (`test_bs1_layout.py`).
+
+It needs only the two files, so an attempt that is over can be compared too:
+
+    testvm/realworld/backshot1/bs1-layout RUN/layout.json RUN/restores/STAMP/after.json
+
+with `--reformat MOUNT=TYPE` for each line of the attempt's `reformat`, and
+`--fit-pct PCT` if its `plan.txt` says `fitted with --fit-largest PCT%`.
+
+Of the 80 pairs of dumps kept from 2026-11-16 to 2026-12-21 (on Bigfoot), 54
+have no difference.  26 have, 19 of them runs that passed, and none is the
+machine's doing:
+
+- a volume group's metadata sequence number one too high, on every system with
+  LVM (15; bko-holt until 2026-12-19);
+- a LUKS2 header's flags and sequence number (Fedora 45, AlmaLinux, Omarchy;
+  until 2026-12-12), its key slots and token (Aeon's first run) or a second key
+  slot (Arch, 2026-12-12), a LUKS1 header's iterations (Guix, Manjaro; until
+  2026-11-24);
+- Void's second boot environment, which came back empty in a run that passed
+  (void-20261119-133257; `bs1-backup` refuses such a source now);
+- a ZFS dataset's `atime` (Ubuntu 26.10), TrueNAS's hostname, EasyOS's
+  `lost+found` and mount options, each gone in the next run;
+- the loader at the removable path, shim where the source had GRUB (KDE neon),
+  and btrfs's `metadata_uuid` (Omarchy).
+
+No pair is of FreeBSD, SteamOS, GNOME OS or KDE Linux.  It can be made a check
+once real runs with today's `bko-holt` have said `no differences` for each main
+kind: LUKS2, LVM, ZFS, btrfs, FreeBSD, a sysupdate image and ABRoot.
+
 ## Rehearsal
 
 `bs1-qemu.py TEST_IMG GUEST_DIR TOOLS_DIR WORK_DIR` runs these same scripts on a

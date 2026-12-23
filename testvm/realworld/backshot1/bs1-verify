@@ -123,6 +123,10 @@
 # (truenas_db_same): the manifest leaves its bytes, which a boot writes
 # again, to that.
 #
+# On every system it compares the restored system's own dump with the
+# source's, field by field (bs1-layout, by HoltTest1's judge.py): for now a
+# note, which stops nothing (LAYOUT, below).
+#
 # On every Linux system with btrfs it compares the subvolumes, nested ones
 # too, by path and read-only flag, with those phase 1 recorded
 # (btrfs_subvols_check); a baseline from before that has no record, and is
@@ -149,6 +153,12 @@
 
 # shellcheck disable=SC1091
 . "$(dirname "$(readlink -f "$0")")/bs1-common"
+
+# The layout comparison (README.md, "After the first boot: the layout
+# comparison"): the restored system's dump against the source's.  note: what
+# it finds is printed and kept, and stops nothing, nor does it if it can't be
+# made; it has never run on a real machine.  check: either one is a FAIL.
+LAYOUT=note
 
 FREEBSD=
 [[ $OSTYPE != freebsd* ]] || FREEBSD=1
@@ -643,16 +653,18 @@ elif efi_booted; then
 fi
 check "the package list is unchanged" packages_same
 # bs1-restore --reformat: each filesystem it names is that type now.
-reformatted=
+reformatted= layout_args=()
 if [[ -s $ATTEMPT/reformat ]]; then
     reformatted=--reformatted
     while IFS='=' read -r m ty; do
         check "$m is $ty now" test "$(fstype_at "$m")" = "$ty"
+        layout_args+=(--reformat "$m=$ty")
     done <"$ATTEMPT/reformat"
 fi
 # bs1-restore --fit-largest, onto a disk of another size: the PCT, as load's
 # plan says it fitted the layout (nothing on a disk of the source's size).
 fit=$(sed -n 's/^# .*: fitted with --fit-largest \([0-9]*\)%: .*/\1/p' "$ATTEMPT/plan.txt" 2>/dev/null | head -n 1)
+[[ -z $fit ]] || layout_args+=(--fit-pct "$fit")
 # The baseline's volumes the drive's key opened: so must it now, at the
 # restored system's boot, from its remade initramfs (a baseline older than
 # this has no unlock.txt).  But a system adopted from a drive with another
@@ -821,6 +833,23 @@ check "bko-holt dump works" sh -c "'$BIN/bko-holt' dump --only-disk '$disk' >'$A
 # files: GhostBSD's stock layout) came back byte for byte.
 if [[ -n $FREEBSD ]] && grep -q '"esp_image"' "$RUN/layout.json"; then
     check "each ESP kept as an image came back byte for byte" bsd_esp_images_same "$RUN/layout.json" "$ATTEMPT/after.json"
+fi
+# (TMPDIR: the restored system's files are still to be compared.)
+TMPDIR=$ATTEMPT python3 "$HERE/bs1-layout" ${layout_args[@]+"${layout_args[@]}"} "$RUN/layout.json" "$ATTEMPT/after.json" \
+    >"$ATTEMPT/layout-compare.txt" 2>"$ATTEMPT/layout-compare.err" </dev/null
+layout_rc=$?
+grep -E '^(allowed|DIFF)' "$ATTEMPT/layout-compare.txt" | head -n 40 | cut -c 1-300 | sed 's/^/        /' | tee -a "$LOG"
+n=$(sed -n 's/^differences: //p' "$ATTEMPT/layout-compare.txt")
+case $layout_rc:$n in
+    0:0) layout_out="no differences" ;;
+    1:[1-9]*) layout_out="$n differences (layout-compare.txt)" ;;
+    *) layout_rc=2 layout_out="couldn't be made (layout-compare.err)"
+       tail -n 5 "$ATTEMPT/layout-compare.err" | sed 's/^/        /' | tee -a "$LOG" ;;
+esac
+layout_out="the layout comparison with the source's dump: $layout_out"
+if [[ $LAYOUT == check ]]; then check "$layout_out" test "$layout_rc" = 0
+else [[ $layout_rc -eq 0 ]] || layout_out+="; a note, which stops nothing"
+    say "  note  $layout_out"
 fi
 
 step "the files, against the manifest from before the backup"
@@ -1010,6 +1039,7 @@ if is_deepin; then
         test "$rc" = 0 -a "$(head -n 1 "$O/boot-check.txt")" = "booted: the default deployment $(sed -n 's/^booted //p' "$B/deepin.txt" 2>/dev/null)"
 fi
 
+say "$layout_out"
 if [[ $fails -eq 0 ]]; then r=PASS; else r="FAIL: $fails checks"; fi
 [[ $na -eq 0 ]] || r+=" ($na not applicable, NOT checked: see n/a in verify.log)"
 echo "$r" >"$ATTEMPT/RESULT"

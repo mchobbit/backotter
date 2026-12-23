@@ -461,6 +461,19 @@ Where it departs from the plan:
 - md names: mdadm.conf's, else the superblock's name (`/dev/md/NAME`),
   else `/dev/md/bko-<uuid8>`.  ABRoot's present root from `vos-boot`'s
   grub.cfg, as lvm.sh does.
+- md arrays of whole disks, partitioned inside (QA 25, 2026-12-23): with
+  metadata 1.0 and 0.90 the array's data starts where the disk does, so
+  the kernel shows each disk of a RAID1 the array's partitions until
+  mdadm, which removes them, assembles from the disk itself.  blkid gives
+  the disk `linux_raid_member` and leaves its table out (util-linux 2.41.5
+  on image files, GPT and MBR).  Such a disk is a member, with that type
+  or none, and its partitions are passed over, a stale member's too: the
+  array's own are opened.  A note says that load doesn't make such a
+  layout (`md_partitions`).  The disk is an ordinary one with an old
+  array's superblock, and noted, when a partition ends past the array,
+  its GPT is the whole disk's, the array's data starts further in (1.1,
+  1.2), the disks of a RAID1 have different tables, or it is alone of
+  another level's array.
 - Inactive boot environments (canmount noauto, mountpoint /) are listed in
   `unmounted`, so the caller can say they aren't backed up.
 

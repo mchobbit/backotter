@@ -1353,6 +1353,226 @@ fn an_array_whose_gpt_the_kernel_refuses_is_named() {
     assert!(!v.compact().contains("GPT"), "{}", v.pretty());
 }
 
+/// Whole disks (each with its md event count and its bytes) of an array that
+/// is partitioned inside: an ESP and a root.  With metadata 1.0 and 0.90 the
+/// kernel shows them on each disk too (QA 25), until its array runs there.
+/// FSTYPE is what blkid makes of the disks.
+fn md_of_disks(disks: &[(&str, u64, Vec<u8>)], fstype: &str, level: &str) -> Fake {
+    let parts = |d: N, name: &str| {
+        d.kid(n(&format!("{name}1"), "part", "vfat").uuid("E1"))
+            .kid(n(&format!("{name}2"), "part", "ext4").uuid("R1"))
+    };
+    let newest = disks.iter().map(|d| d.1).max().unwrap();
+    let show = |runs: bool| {
+        let disk = |(d, events, _): &(&str, u64, Vec<u8>)| {
+            let disk = parts(n(d, "disk", fstype).uuid(MD_U), d);
+            if !runs || *events < newest {
+                return disk;
+            }
+            let array = n("/dev/md127", level, "").set("maj:min", "9:127");
+            let snap = d.replace("/dev/", "/dev/mapper/bko-src-md-");
+            disk.kid(n(&snap, "dm", "linux_raid_member").kid(parts(array, "/dev/md127p")))
+        };
+        Out::text(&tree(&disks.iter().map(disk).collect::<Vec<_>>()))
+    };
+    let paths: Vec<&str> = disks.iter().map(|d| d.0).collect();
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), show(false))
+        .exact(&lsblk_key(&paths), show(false))
+        .words(&["mdadm", "--assemble"], Out::text(""))
+        .on(
+            &["mdadm", "--assemble"],
+            vec![Effect::Answer(lsblk_key(&paths), show(true))],
+        )
+        .on(
+            &["mdadm", "--stop"],
+            vec![Effect::Answer(lsblk_key(&paths), show(false))],
+        )
+        .real("/dev/md/0", "/dev/md127")
+        .real("/dev/md0", "/dev/md127")
+        .file("/sys/block/md127/md/array_state", "readonly\n")
+        .file("/sys/block/md127/md/sync_action", "idle\n");
+    let mut holds = |dev: &str, events: u64| {
+        let os = format!("ID=debian\nVERSION_ID={events}\n");
+        let g = std::mem::take(&mut f);
+        f = clean_ext(g, &[&format!("{dev}2")])
+            .content(&format!("{dev}1"), &[("EFI/debian/shimx64.efi", "x")])
+            .content(
+                &format!("{dev}2"),
+                &[
+                    (
+                        "etc/fstab",
+                        "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /boot/efi vfat defaults 0 1\n",
+                    ),
+                    ("etc/os-release", &os),
+                    ("boot/efi/.k", ""),
+                ],
+            );
+    };
+    holds("/dev/md127p", newest);
+    for (d, events, _) in disks {
+        holds(d, *events);
+    }
+    f = on_disk(f, "/dev/md127p1", paths[0]);
+    for (d, events, bytes) in disks {
+        f = on_disk(f, &format!("{d}1"), d).text(
+            &["mdadm", "--examine", "--export", d],
+            &format!("MD_LEVEL={level}\nMD_DEVICES=2\nMD_NAME=host:0\nMD_UUID={MD_U}\nMD_DEV_UUID={d}\nMD_EVENTS={events}\n"),
+        );
+        f.dev_bytes.insert((*d).into(), bytes.clone());
+    }
+    f
+}
+
+/// A whole disk of 16384 sectors in a RAID1 of metadata VERSION with 16128,
+/// and a GPT with `md_of_disks`' partitions on its first LEN sectors.
+fn md_half(version: &str, len: usize) -> Vec<u8> {
+    use crate::parttable::build::{GptSpec, write_gpt};
+    let mut img = crate::probe::md::sample::disk(version, 16384, 1, 16128);
+    let spec = GptSpec {
+        disk_guid: "cafe0000-0000-4000-8000-0000000000d0",
+        parts: vec![
+            (
+                crate::parttable::ESP,
+                "cafe0000-0000-4000-8000-000000000001",
+                2048,
+                4095,
+                0,
+                "",
+            ),
+            (
+                "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                "cafe0000-0000-4000-8000-000000000002",
+                4096,
+                14335,
+                0,
+                "",
+            ),
+        ],
+    };
+    write_gpt(&mut img[..len * 512], 512, &spec);
+    img
+}
+
+/// QA 25: the disks show the array's partitions, so each was opened as an
+/// ordinary disk: "two installed systems", and with one of the two left out,
+/// as that said to, the other half, stale or not.
+#[test]
+fn an_array_of_whole_disks_is_assembled_though_they_show_its_partitions() {
+    let snaps = "/dev/mapper/bko-src-md-vda /dev/mapper/bko-src-md-vdb";
+    let conf = format!("ARRAY /dev/md0 UUID={MD_U}\n");
+    // (Without a type: udev's blkid didn't run, or failed.)
+    for (version, fstype, conf, dev) in [
+        ("1.0", "linux_raid_member", "", "/dev/md/0"),
+        ("0.90", "linux_raid_member", "", "/dev/md/0"),
+        ("1.0", "", "", "/dev/md/0"),
+        ("0.90", "", "", "/dev/md/0"),
+        // Opened again by its installed name.
+        ("1.0", "linux_raid_member", conf.as_str(), "/dev/md0"),
+    ] {
+        let half = md_half(version, 16128);
+        let mut disks = [("/dev/vda", 40, half.clone()), ("/dev/vdb", 40, half)];
+        // GRUB, installed on one disk by itself.
+        disks[1].2[..2].copy_from_slice(&[0xeb, 0x63]);
+        let mut f = md_of_disks(&disks, fstype, "raid1");
+        if !conf.is_empty() {
+            f = f.content("/dev/md127p2", &[("etc/mdadm/mdadm.conf", conf)]);
+        }
+        let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
+        ok_or_show(c, &v, &f);
+        assert!(f.called(&format!(
+            "mdadm --assemble --readonly --config=none --run {dev} --uuid={MD_U} {snaps}"
+        )));
+        assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/md127p2"));
+        assert_eq!(v.get_arr("degraded").unwrap().len(), 0);
+        assert_eq!(v.get_arr("unmounted").unwrap().len(), 0);
+        let notes = v.get("notes").unwrap().compact();
+        let warned = "/dev/md127 has a partition table: its files are backed up, but";
+        assert_eq!(notes.matches(warned).count(), 1, "{notes}");
+        assert_eq!(super::close(&f, STATE).0, 0);
+        // The disks' own nodes for them are never touched.
+        for p in ["/dev/vda1", "/dev/vda2", "/dev/vdb1", "/dev/vdb2"] {
+            assert!(!f.called(p), "{p}: {:#?}", f.calls.borrow());
+        }
+        assert!(f.called(&format!("mdadm --stop {dev}")));
+        all_closed(&f, &["/dev/vda", "/dev/vdb"]);
+    }
+}
+
+#[test]
+fn a_stale_whole_disk_member_is_left_out_with_its_partitions() {
+    let half = md_half("1.0", 16128);
+    let disks = [("/dev/vda", 31, half.clone()), ("/dev/vdb", 40, half)];
+    let f = md_of_disks(&disks, "linux_raid_member", "raid1");
+    let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
+    ok_or_show(c, &v, &f);
+    let a = f.calls.borrow()[f.index("mdadm --assemble")].clone();
+    assert!(
+        a.ends_with(&format!(" --uuid={MD_U} /dev/mapper/bko-src-md-vdb")),
+        "{a}"
+    );
+    assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/md127p2"));
+    assert_eq!(v.str_at(&["root", "os", "version_id"]), Some("40"));
+    assert!(!f.called("/dev/vda1") && !f.called("/dev/vda2") && !f.called("bko-src-md-vda"));
+    let d = &v.get_arr("degraded").unwrap()[0];
+    let stale = d.get_arr("stale").unwrap()[0].as_str();
+    assert_eq!(stale, Some("/dev/vda (events 31 < 40)"));
+    // Alone, nothing shows that it is: what can be said is.
+    let f = md_of_disks(&disks[..1], "linux_raid_member", "raid1");
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/md127p2"));
+    let d = &v.get_arr("degraded").unwrap()[0];
+    assert_eq!(d.get_u64("missing"), Some(1));
+    let notes = v.get("notes").unwrap().compact();
+    assert!(
+        notes.contains("md /dev/md/0 is degraded: 1 of 2 members missing"),
+        "{notes}"
+    );
+}
+
+/// An ordinary disk that an older array left its superblock on is one still.
+#[test]
+fn a_disk_with_an_old_md_superblock_keeps_its_own_partitions() {
+    let mbr = |version: &str, level: i32, sectors: u32| {
+        let mut img = crate::probe::md::sample::disk(version, 16384, level, 16128);
+        for (slot, start, n) in [(0, 2048, 2048), (1, 4096, sectors)] {
+            crate::parttable::build::mbr_entry(&mut img[..512], slot, 0, 0x83, start, n);
+        }
+        img
+    };
+    let member = "linux_raid_member";
+    for (bytes, fstype, level, said) in [
+        (md_half("0.90", 16384), member, "raid1", 1),
+        (mbr("1.0", 1, 12200), member, "raid1", 1),
+        (mbr("1.2", 1, 10240), member, "raid1", 1),
+        (mbr("1.0", 5, 10240), member, "raid5", 1),
+        // The last partition's own, which blkid doesn't give the disk.
+        (mbr("0.90", 1, 12288), "", "raid1", 0),
+    ] {
+        let f = md_of_disks(&[("/dev/vda", 40, bytes)], fstype, level);
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        ok_or_show(c, &v, &f);
+        assert!(!f.called("mdadm --assemble"));
+        assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/vda2"));
+        let notes = v.get("notes").unwrap().compact();
+        assert_eq!(
+            notes.matches("/dev/vda is marked as").count(),
+            said,
+            "{notes}"
+        );
+    }
+    // The disks of an old RAID1, each partitioned by itself since (alike:
+    // only the disk signatures differ).
+    let bytes = mbr("1.0", 1, 10240);
+    let mut disks = [("/dev/vda", 40, bytes.clone()), ("/dev/vdb", 40, bytes)];
+    disks[1].2[440] = 7;
+    let f = md_of_disks(&disks, member, "raid1");
+    let (code, text) = refusal(&open(&f, &opts(&["vda", "vdb"], &[])).1);
+    assert_eq!(code, "two_roots", "{text}");
+    assert!(!f.called("mdadm --assemble"));
+}
+
 /// An offline SCSI disk is still in lsblk's list, and takes no command.
 #[test]
 fn a_disk_that_doesnt_answer_may_be_left_out() {

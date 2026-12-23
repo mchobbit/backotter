@@ -12,6 +12,7 @@
 use super::Content;
 use crate::bytes::{ByteSource, hex, le16, le32, le64, sub, uuid};
 use crate::json::Obj;
+use crate::parttable::Table;
 
 const MAGIC: u32 = 0xa92b_4efc;
 /// What the kernel and mdadm read of a member's superblock, whole or not at
@@ -75,6 +76,77 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
         return Some(v1(&b, version));
     }
     None
+}
+
+/// Whose the partitions are that a whole disk with an md superblock shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableOf {
+    /// The array's.  With metadata 1.0 and 0.90, which are near the disk's
+    /// end, the array's data starts where the disk does, so until the array
+    /// runs the kernel finds its table there.
+    Array,
+    /// The disk's: an older array left its superblock on it.
+    Disk,
+}
+
+/// Whose TABLE is, the partition table of SRC, a whole disk with sectors of
+/// SS bytes.  None for a disk with no md superblock of its own: one whose
+/// checksum is wrong is none to blkid and the kernel either.
+///
+/// The disk's, when the array's data starts further in (metadata 1.1 and
+/// 1.2), when a partition ends past the array, or when the GPT was written
+/// for the whole disk.  An MBR that none of these tells is the array's, as
+/// blkid and mdadm take it.
+pub fn table_of(src: &dyn ByteSource, ss: u64, table: &Table) -> Option<TableOf> {
+    let c = probe(src)?;
+    let size = src.size();
+    let mut places = locations(size).into_iter();
+    let (version, at) = places.find(|(v, _)| c.version.as_deref() == Some(*v))?;
+    let parts: Vec<(u64, u64)> = (table.extents().into_iter())
+        .map(|(_, start, n)| (start.saturating_mul(ss), n.saturating_mul(ss)))
+        .collect();
+    if version == "0.90" {
+        // The last partition's own is in the same place.
+        let own = |(start, n): &(u64, u64)| {
+            let places = locations(*n);
+            let mut its = places.iter().filter(|(v, _)| *v == version);
+            its.any(|(_, o)| start.checked_add(*o) == Some(at))
+        };
+        if parts.iter().any(own) {
+            return None;
+        }
+    } else {
+        let sb = src.read_exact_at(at, SB_SIZE)?;
+        if crate::mdsb::csum(&sb) != Some(le32(&sb, crate::mdsb::CSUM)) {
+            return None;
+        }
+    }
+    let d = c.details.build();
+    if d.get_u64("data_offset_bytes").unwrap_or(0) != 0 {
+        return Some(TableOf::Disk);
+    }
+    if let Table::Gpt { gpt, .. } = table {
+        if gpt.backup_lba.checked_add(1) == size.checked_div(ss) {
+            return Some(TableOf::Disk);
+        }
+    }
+    let last = (parts.iter())
+        .map(|(start, n)| start.saturating_add(*n))
+        .max()
+        .unwrap_or(0);
+    let end = if d.get_str("level") == Some("raid1") {
+        d.get_u64("component_size_bytes").unwrap_or(at)
+    } else if last > size {
+        // A striped array is longer than its first disk, which has the table.
+        u64::MAX
+    } else {
+        at
+    };
+    Some(if last > end {
+        TableOf::Disk
+    } else {
+        TableOf::Array
+    })
 }
 
 fn v1(b: &[u8], version: &str) -> Content {
@@ -203,6 +275,46 @@ pub mod sample {
         b[220..224].copy_from_slice(&2u32.to_le_bytes());
         let r = 256 + 2 * dev_number as usize;
         b[r..r + 2].copy_from_slice(&role.to_le_bytes());
+        img
+    }
+
+    /// A blank disk of `sectors` sectors but for a member superblock of
+    /// metadata `version` (1.0, 1.2 or 0.90): of a `level` array that takes
+    /// `component` sectors of each disk.
+    #[allow(
+        clippy::arithmetic_side_effects,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    pub fn disk(version: &str, sectors: usize, level: i32, component: u64) -> Vec<u8> {
+        let size = sectors * 512;
+        let places = super::locations(size as u64);
+        let off = places
+            .iter()
+            .find(|l| l.0 == version)
+            .map_or(0, |l| l.1 as usize);
+        if version == "0.90" {
+            let mut img = vec![0u8; size];
+            for (i, v) in [
+                (0, super::MAGIC),
+                (8, 90),
+                (20, 0x3031_3233),
+                (28, level as u32),
+                (32, (component / 2) as u32),
+                (40, 2),
+            ] {
+                img[off + i..][..4].copy_from_slice(&v.to_le_bytes());
+            }
+            return img;
+        }
+        let mut img = v1(size, off, "host:0", level, 0, 0);
+        let sb = &mut img[off..][..4096];
+        sb[80..88].copy_from_slice(&component.to_le_bytes());
+        if version == "1.0" {
+            sb[128..136].fill(0);
+        }
+        let sum = crate::mdsb::csum(sb).unwrap_or_default();
+        sb[crate::mdsb::CSUM..][..4].copy_from_slice(&sum.to_le_bytes());
         img
     }
 }
@@ -366,6 +478,68 @@ mod tests {
             Some(960 * 1024)
         );
         assert_eq!(d.get("chunk_size").and_then(Value::as_u64), Some(65536));
+    }
+
+    /// QA 25: until its array runs, a whole disk of a RAID1 with metadata
+    /// 1.0 or 0.90 shows the array's partitions, as an ordinary disk that an
+    /// older array left its superblock on shows its own.
+    #[test]
+    fn whose_the_partitions_on_a_member_are() {
+        use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
+        use crate::parttable::read_table;
+        const N: usize = 16384;
+        // A GPT made for a device of LEN sectors.
+        let gpt = |mut img: Vec<u8>, len: usize| {
+            let spec = GptSpec {
+                disk_guid: "cafe0000-0000-4000-8000-0000000000d0",
+                parts: vec![(
+                    "0fc63daf-8483-4772-8e79-3d69d8477de4",
+                    "cafe0000-0000-4000-8000-000000000001",
+                    2048,
+                    4095,
+                    0,
+                    "root",
+                )],
+            };
+            write_gpt(&mut img[..len * 512], 512, &spec);
+            img
+        };
+        // An MBR with a partition of N sectors from 2048.
+        let mbr = |mut img: Vec<u8>, n: u32| {
+            mbr_entry(&mut img[..512], 0, 0x80, 0x83, 2048, n);
+            img
+        };
+        let of = |img: Vec<u8>| {
+            let src = MemSource(img);
+            table_of(&src, 512, &read_table(&src, 512).unwrap())
+        };
+        let raid1 = |v: &str| sample::disk(v, N, 1, 16128);
+        for v in ["1.0", "0.90"] {
+            // Made inside the array.
+            assert_eq!(of(gpt(raid1(v), 16128)), Some(TableOf::Array), "{v}");
+            assert_eq!(of(mbr(raid1(v), 14080)), Some(TableOf::Array), "{v}");
+            // Past its end: made on the disk.
+            assert_eq!(of(mbr(raid1(v), 14081)), Some(TableOf::Disk), "{v}");
+        }
+        // The disk's own GPT (over a 1.0 superblock it leaves nothing).
+        assert_eq!(of(gpt(raid1("0.90"), N)), Some(TableOf::Disk));
+        assert_eq!(of(gpt(raid1("1.0"), N)), None);
+        // The last partition's own 0.90 superblock is where the disk's is.
+        let last = mbr(sample::disk("0.90", N, 1, 14208), 14336);
+        assert_eq!(of(last), None);
+        // A RAID5's first disk: its table is of the array, twice as long.
+        for v in ["1.0", "0.90"] {
+            let raid5 = |n| of(mbr(sample::disk(v, N, 5, 16128), n));
+            assert_eq!(raid5(2 * 16128 - 2048), Some(TableOf::Array), "{v}");
+            assert_eq!(raid5(4096), Some(TableOf::Array), "{v}");
+            assert_eq!(raid5(14330), Some(TableOf::Disk), "{v}");
+        }
+        // Data that starts further in, and a superblock that isn't whole.
+        assert_eq!(of(mbr(raid1("1.2"), 4096)), Some(TableOf::Disk));
+        let mut bad = mbr(raid1("1.0"), 4096);
+        bad[N * 512 - 8192 + 8] ^= 2;
+        assert_eq!(of(bad), None);
+        assert_eq!(of(mbr(vec![0u8; N * 512], 4096)), None);
     }
 
     #[test]

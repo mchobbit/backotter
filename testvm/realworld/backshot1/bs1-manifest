@@ -11,6 +11,13 @@ bs1-manifest --compare OLD NEW [--reformatted] [--lvm LAYOUT AFTER]
                                      --lvm: the source's and the restored system's
                                      bko-holt dumps, for the volume groups whose
                                      LVM backup may be written anew: lvm_groups)
+bs1-manifest --strict BASELINE RESTORED --layout LAYOUT [--without PATH WHY]...
+                                     the restored tree before its first boot
+                                     against the baseline, nothing excused; on
+                                     stdin the snapshot's rustic-bko ls --json
+                                     --long --recursive.  Exit 1 if it found
+                                     more than the running source's changes
+                                     ("differences: N", N > 0)
 bs1-manifest --db-dump DB OUT        an SQLite database's schema and rows, sorted
 bs1-manifest --db-compare OLD NEW    two of those; exit 1 if they differ
                                      (TrueNAS's freenas-v1.db, TRUENAS_DB_VOLATILE)
@@ -157,6 +164,7 @@ name or link target), and the fields before the mode as its path (tabs).
 """
 
 import base64
+import datetime
 import fcntl
 import fnmatch
 import glob
@@ -3965,6 +3973,235 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
     return 1 if bad else 0
 
 
+# The strict comparison (--strict): bs1-restore has the restored tree offline,
+# as load's restore stage left it, before its boot stage and before any boot,
+# so no list above applies and nothing is excused.  But the source kept
+# running between its baseline and its backup, a minute or more, so the
+# snapshot's own nodes (rustic-bko ls --json --long --recursive) say whose a
+# difference is (whose, in strict).  They have no hash of a file's bytes:
+# rustic-bko's diff has just compared those with the tree's.
+GO_KINDS = {"file": stat.S_IFREG, "dir": stat.S_IFDIR, "symlink": stat.S_IFLNK, "dev": stat.S_IFBLK, "chardev": stat.S_IFCHR,
+            "fifo": stat.S_IFIFO, "socket": stat.S_IFSOCK}
+GO_BITS = ((1 << 23, stat.S_ISUID), (1 << 22, stat.S_ISGID), (1 << 20, stat.S_ISVTX))  # a node's mode is Go's FileMode
+NODE_TIME = re.compile(r"(\d{4}-\d\d-\d\d)T(\d\d):(\d\d):(\d\d)(?:\.(\d{1,9}))?(?:Z|([+-])(\d\d):(\d\d))")
+BETWEEN_NODES = re.compile(r"[\s\[,]*")
+UNSAID = "?"
+STRICT_FIELDS = ("mode", "uid", "gid", "size", "mtime", "content")      # a row's first six
+FAT_TYPES = ("vfat", "msdos", "msdosfs")
+# A store into a mapped file (an SQLite -shm) gives it a new time only when
+# its page was clean: the time can be older than the bytes by the 30 s a dirty
+# page waits for writeback, and 5 s between two rounds of that.
+MAPPED_LAG = 60 * 10**9
+
+
+def node_time(s):
+    """A node's time (RFC 3339) in ns since 1970; None for none."""
+    m = NODE_TIME.fullmatch(s or "")
+    if not m:
+        return None
+    day, h, mi, sec, frac, sign, eh, em = m.groups()
+    t = (datetime.date.fromisoformat(day) - datetime.date(1970, 1, 1)).days * 86400 + int(h) * 3600 + int(mi) * 60 + int(sec)
+    if sign:
+        t -= (int(eh) * 3600 + int(em) * 60) * (1 if sign == "+" else -1)
+    return t * 10**9 + int((frac or "").ljust(9, "0"))
+
+
+def nodes(f):
+    """The nodes of a listing, one by one: an array of maybe hundreds of MB
+    on one line of the text file F.  ValueError where it ends early."""
+    dec, buf, at = json.JSONDecoder(), "", 0
+    while True:
+        at = BETWEEN_NODES.match(buf, at).end()
+        if buf[at:at + 1] == "]":
+            return
+        try:
+            node, at = dec.raw_decode(buf, at)
+        except ValueError:
+            more = f.read(1 << 20)
+            if not more:
+                raise ValueError("it ends early") from None
+            buf, at = buf[at:] + more, 0
+            continue
+        yield node
+
+
+def in_node(node, k, bsd=False):
+    """What the snapshot's NODE has for K, one of strict_moved's, as a
+    manifest's row has it: None for an attribute it hasn't, UNSAID where it
+    doesn't say (a file's content; on FreeBSD, BSD, whose rows have names of
+    their own for them, an attribute: bsd_attrs)."""
+    typ = node.get("type")
+    if k == "type":
+        return typ
+    if k == "mode":
+        go = node.get("mode") or 0
+        return oct(GO_KINDS.get(typ, 0) | go & 0o777 | sum(bit for b, bit in GO_BITS if go & b))
+    if k in ("uid", "gid", "links"):
+        return str(node.get(k, UNSAID))
+    if k == "size":
+        return str(node.get("size", 0)) if typ == "file" else UNSAID
+    if k == "mtime":
+        t = node_time(node.get("mtime"))
+        return UNSAID if t is None else str(t)
+    if k == "content" and typ == "symlink":
+        raw = node.get("linktarget_raw")
+        return base64.b64decode(raw).decode("utf-8", "surrogateescape") if raw else node.get("linktarget", UNSAID)
+    if k == "content" and typ in ("dev", "chardev"):
+        return f"dev:{os.major(node.get('device', 0))}:{os.minor(node.get('device', 0))}"
+    if k == "content" or bsd:
+        return UNSAID
+    return next((x.get("value") or "" for x in node.get("extended_attributes") or [] if x.get("name") == k), None)
+
+
+def strict_moved(a, b, fat=False, skip=()):
+    """What differs between an entry's rows, A in the baseline and B in the
+    restored tree: {"type", one of STRICT_FIELDS, "links" or an attribute's
+    name: (before, after)}, None for an attribute it hasn't.  Not a
+    directory's size, nor which of its paths the walk met first (alias:), nor
+    SKIP's, nor on a FAT (FAT) the mode, owner and attributes.  A file's inode
+    flags aren't compared (links_same)."""
+    ka, kb = (next((k for k, v in GO_KINDS.items() if v == stat.S_IFMT(int(r[0], 8))), "?") for r in (a, b))
+    if ka != kb:
+        return {"type": (ka, kb)}
+    moved = {k: (x, y) for k, x, y in zip(STRICT_FIELDS, a, b) if x != y}
+    drop = (*skip, *(("size", "content") if ka == "dir" else ()), *(("mode", "uid", "gid") if fat else ()))
+    if len(a) > 6 and len(b) > 6 and not fat and not compress_property(a, b):
+        x, y = parse_xattrs(a[6]), parse_xattrs(b[6])
+        moved.update((k, (x.get(k), y.get(k))) for k in sorted({*x, *y}) if x.get(k) != y.get(k))
+    if not links_same(a, b, flags=False):
+        moved["links"] = (a[7], b[7])
+    return {k: v for k, v in moved.items() if k not in drop}
+
+
+def strict(old_path, new_path, layout, without, listing):
+    """The restored tree's manifest NEW_PATH, from before its first boot,
+    against the baseline OLD_PATH (above).  LAYOUT: the dump, for its time,
+    its FATs and its swap files.  WITHOUT: (path, why) of what isn't compared;
+    with a slash at its end, what is under it.  LISTING: the snapshot's nodes,
+    a text file.  Prints what it left out and what it found; exit status 1 if
+    that is more than the running source's own changes."""
+    old, new = read(old_path)[0], read(new_path)[0]
+    storage = layout.get("storage") or {}
+    # (FreeBSD's dump has no backup_sources.)
+    fats = sorted({p for x in storage.get("backup_sources") or storage.get("fstab") or [] if (x.get("fstype") or x.get("type")) in FAT_TYPES
+                   and (p := (x.get("path") or x.get("file") or "").strip("/")) in new})
+    steamos, bsd = STEAMOS_SOURCE in old, bool(freebsd_lists(old)[0])
+    # What the kernel writes in place, giving it no new time: a swap file in
+    # use, and a UFS's soft-updates journal (FREEBSD_EXPECTED).
+    silent = {p for x in storage.get("swaps") or [] if x.get("type") == "file" and (p := (x.get("file") or "").strip("/")) in old}
+    silent |= {p for p in old if bsd and os.path.basename(p) == ".sujournal"}
+    left = {w: 0 for w, _ in without}
+
+    moved, went, came, aliases, compressed = {}, set(), set(), set(), 0
+    for p in sorted({*old, *new}):
+        a, b = old.get(p), new.get(p)
+        if any(r and r[5].startswith("alias:") for r in (a, b)):
+            aliases.add(p)
+        w = a != b and next((w for w in left if (p.startswith(w) if w.endswith("/") else under(p, w))), None)
+        if w:
+            left[w] += 1
+        elif a is None or b is None:
+            (came if a is None else went).add(p)
+        elif a != b:
+            compressed += compress_property(a, b)
+            # A FAT keeps no time for its root.
+            skip = (*((OVL_MARK,) if steamos else ()), *(("content",) if p in silent else ()), *(("mtime",) if p in fats else ()))
+            m = strict_moved(a, b, any(under(p, f) for f in fats), skip)
+            if m:
+                moved[p] = m
+    # A directory with two paths is listed at the one the walk met first.
+    twice = {p for p in came | went if any(under(p, q) for q in aliases)}
+    came, went = came - twice, went - twice
+
+    # The nodes of those, and of the directories what came or went was in.
+    need = {*moved, *came, *went}
+    for p in came | went:
+        while p := os.path.dirname(p):
+            need.add(p)
+    have, short = {}, None
+    try:
+        for node in nodes(listing) if need else ():
+            if node.get("path") in need:
+                have[node["path"]] = node
+    except ValueError as e:
+        short = str(e)
+    dumped = node_time(layout.get("generated"))
+
+    def live(p):
+        """Whether P changed on the running source since the dump, which comes
+        just before the baseline; None if the snapshot doesn't say."""
+        times = [t for k in ("ctime", "mtime") if (t := node_time(have.get(p, {}).get(k))) is not None]
+        return any(t >= dumped - MAPPED_LAG for t in times) if times and dumped else None
+
+    def live_in(p):
+        """The same of P, which came or went, or a directory it did so with,
+        or the one it did so in.  The root has no node: None."""
+        while p and not live(p):
+            p = os.path.dirname(p)
+            if p in old and p in new:
+                break
+        return live(p)
+
+    def whose(p):
+        """Whose P's difference is: the restore's, where the tree isn't as the
+        snapshot has it; else the running source's (None), where it changed P
+        since the dump; else the backup's."""
+        n, m = have.get(p), moved.get(p, {})
+        if n is None and short:
+            return "not told apart"
+        now = live(p) if m else live_in(p)
+        # (A file that grew as it was read: its node has the size before.)
+        if (n is None) != (p in went) or any(in_node(n, k, bsd) not in (UNSAID, y) and not (k == "size" and now) for k, (_, y) in m.items()):
+            return "restored wrong"
+        if now:
+            return None
+        return "not told apart" if now is None or any(in_node(n, k, bsd) == UNSAID for k in m if k != "content") else "backed up wrong"
+
+    def said(p):
+        """P's difference, a content's hash by its first digits."""
+        n = have.get(p)
+        if p in came:
+            return "not in the baseline" + ("" if n else ", nor in the snapshot")
+        if p in went:
+            return "missing" + (", though the snapshot has it" if n else "")
+        told = []
+        for k, (x, y) in moved[p].items():
+            now = in_node(n, k, bsd) if n else UNSAID
+            x, y, now = (v[:12] if k == "content" and len(v) == 64 else v if v == UNSAID or k in ("type", "links", *STRICT_FIELDS) else show(v)
+                         for v in (x, y, now))
+            told.append(f"{k} {x} -> {y}" + (f", {now} in the snapshot" if now not in (UNSAID, x, y) else ""))
+        return "; ".join(told) + ("" if n or short else "; not in the snapshot")
+
+    found = {p: whose(p) for p in sorted({*moved, *came, *went})}
+    print(f"strict: {len({*old, *new})} paths, the restored tree's before any boot against the baseline's")
+    for w, why in without:
+        if left[w]:
+            print(f"left out: {w} ({left[w]} paths): {why}")
+    if fats:
+        print(f"left out: modes, owners and attributes on the FAT at {', '.join(fats)}: its mount's")
+    if silent:
+        print(f"left out: the content of {', '.join(sorted(silent))}: the kernel writes it in place, without a new time")
+    if steamos:
+        print(f"left out: {OVL_MARK}, what each {OVL_ORIGIN} names: load's boot stage writes those anew")
+    if compressed:
+        print(f"left out: the {BTRFS_COMPRESSION} that {compressed} files with the compress flag gained, as a restore can't help")
+    if twice:
+        print(f"left out: {len(twice)} paths under a directory with two paths, listed at the other")
+    if not any(len(r) > 6 for r in old.values()):
+        print("xattrs: this baseline has none, so they weren't compared")
+    if short:
+        print(f"the snapshot's listing can't be read whole ({short})")
+    # Those whose mode, owner or attributes moved first: a log grows all the time.
+    theirs = sorted((p for p, w in found.items() if not w), key=lambda p: {*moved.get(p, ())} <= {"size", "mtime", "content"})
+    print(f"changed on the running source meanwhile, and restored as backed up: {len(theirs)}"
+          + (f" ({', '.join(map(shown, theirs[:10]))}{', ...' if len(theirs) > 10 else ''})" if theirs else ""))
+    print(f"differences: {len(found) - len(theirs)}")
+    for p, w in found.items():
+        if w:
+            print(f"{w}: {shown(p)} ({said(p)})")
+    return 1 if len(theirs) < len(found) else 0
+
+
 def db_value(v):
     """A column's value as JSON holds it: a blob as {"blob": BASE64}."""
     return {"blob": base64.b64encode(v).decode()} if isinstance(v, bytes) else v
@@ -4039,6 +4276,16 @@ def main():
             else:
                 sys.exit(__doc__)
         return compare(a[1], a[2], reformatted=reformatted, lvm=lvm)
+    if len(a) >= 5 and a[0] == "--strict" and a[3] == "--layout":
+        rest, without = a[5:], []
+        while len(rest) >= 3 and rest[0] == "--without":
+            without, rest = [*without, (rest[1], rest[2])], rest[3:]
+        if rest:
+            sys.exit(__doc__)
+        with open(a[4]) as f:
+            layout = json.load(f)
+        sys.stdin.reconfigure(encoding="utf-8", errors="surrogateescape")
+        return strict(a[1], a[2], layout, without, sys.stdin)
     if len(a) == 3 and a[0] == "--db-dump":
         db_dump(a[1], a[2])
         return 0

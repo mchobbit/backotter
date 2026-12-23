@@ -3888,6 +3888,48 @@ That's a check on the whole trip, `bko-holt`'s boot stage and the live backup
 included; SticTest1 is what tests `rustic-bko` itself, inode flags too.  A
 baseline taken before this has no attributes, and only the rest is compared.
 
+### Before the first boot: the strict comparison
+
+`verify` comes after a boot, so it has to excuse what a boot may change.
+`phase2` compares once before any (`bs1-manifest --strict`): when its diff with
+the backup has passed, and before load's boot stage, it takes the manifest of
+the restored tree and compares every column with the baseline's, none of the
+lists above applied.  The restore's record is `strict.txt`, and
+`manifest-restored.tsv` if anything differed.
+
+**It is a note so far: it has never run on a real machine**, so what it finds,
+or that it couldn't be made, is printed, again among the restore's last lines,
+and stops nothing.  `STRICT=check` at the top of `bs1-restore` makes either
+fail the restore, before the boot loader is redone.
+
+The source keeps running between its baseline and its backup, a minute or
+more, and what it changed meanwhile is no fault.  The snapshot's own metadata
+(`rustic-bko ls --json --long`) tells:
+
+- `restored wrong`: the tree isn't as the snapshot has it (never said of a
+  file's bytes, which the diff has just compared);
+- the running source's, only counted, with ten names: the tree is as the
+  snapshot has it, and the snapshot has the entry's ctime or mtime after the
+  dump, which comes just before the baseline (for one that came or went, a
+  directory's it was in);
+- `backed up wrong`: the tree is as the snapshot has it, but nothing had
+  changed the entry since the dump;
+- `not told apart`: the snapshot doesn't say (an ACL, flag or attribute on
+  FreeBSD, whose manifest names them its own way; something gone from `/`
+  itself; a listing that ended early).
+
+A line each names what isn't compared: modes, owners and attributes on a FAT,
+which are its mount's; the content of a swap file in use and of a UFS's
+`.sujournal`, which the kernel writes in place without a new time; the
+`btrfs.compression` that a file with the compress flag gains (above);
+SteamOS's `bko.overlay-origin` marks, which load's boot stage makes right; the
+overlay work directory that load empties on Puppy and EasyOS, and the running
+flags it resets on EasyOS; a second boot environment's mount points.  Inode
+flags, a directory's size and hard links outside `ostree/` aren't compared
+either, and nothing is under `--reformat`, nor for a run without its
+`baseline/manifest.tsv`.  ZimaOS has its own check of this kind
+(`bs1-zimaos`'s `manifest_exact`).
+
 ## Rehearsal
 
 `bs1-qemu.py TEST_IMG GUEST_DIR TOOLS_DIR WORK_DIR` runs these same scripts on a

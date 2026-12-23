@@ -45,6 +45,10 @@ pub const DATASET_OPTIONS: &str = "ro,zfsutil,nodev,nosuid,noexec";
 
 /// One device of the layout, as coverage needs it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "what the dump says of it, each by itself"
+)]
 pub struct Dev {
     pub name: String,
     pub path: Option<String>,
@@ -74,7 +78,7 @@ pub struct Dev {
     /// Nothing bko-holt recognises is on it, though something may be
     /// (`unknown`): what it is said as in place of a type.
     pub unknown: Option<String>,
-    /// Its first MiBs are all zeros (`blank.rs`).
+    /// Its start is all zeros (`blank.rs`).
     pub blank: bool,
     /// A whole disk, no ZFS volume.
     pub disk: bool,
@@ -502,8 +506,8 @@ pub fn left_out(devs: &[Dev], setup: &Setup<'_>) -> BTreeSet<String> {
     }
 }
 
-/// Whether D is only there while something of LEFT_OUT is open: all it is on
-/// is of that.
+/// Whether D is only there while something of `LEFT_OUT` is open: all it is
+/// on is of that.
 fn gone_without(d: &Dev, left_out: &BTreeSet<String>) -> bool {
     !d.on.is_empty() && d.on.iter().all(|o| left_out.contains(o))
 }

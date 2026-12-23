@@ -207,6 +207,7 @@ impl Config {
     /// # Errors
     ///
     /// Why V isn't a config this bko-backup reads.
+    #[allow(clippy::too_many_lines, reason = "the config, key by key")]
     pub fn from_json(v: &Value) -> Result<Self, String> {
         keys(
             v,

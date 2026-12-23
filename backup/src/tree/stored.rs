@@ -30,6 +30,7 @@ const HEADERS: &[&str] = &["storage", "luks_headers"];
 /// What stays of it is marked `left_out`: load takes an EFI system partition
 /// for one its boot stage fills again, and says nothing, without the mark.
 /// `storage.topology`, a text for people, stays the dump's.
+#[allow(clippy::too_many_lines, reason = "the layout, list by list")]
 pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     let devs = coverage::devices(layout);
     let out = Out::of(layout, &devs, setup);

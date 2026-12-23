@@ -734,6 +734,7 @@ pub fn frame(
     for w in crate::load::unrecognised::dump_warnings(&out) {
         sys.warn(w);
     }
+    crate::report::idle_pool_warnings(sys, Some(fam), &out);
     out.put("warnings", sys.warnings());
     out
 }

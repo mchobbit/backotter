@@ -24,6 +24,7 @@ pub use btrfs::{btrfs_reachable_path, parse_btrfs_qgroups, parse_btrfs_subvol_li
 pub use sources::{
     BackupSource, MountHint, backup_sources, not_backed_up, unmatched_fstab, zfs_mounted_twice,
 };
+pub(crate) use zfs::idle_pool_warnings;
 use zfs::zfs_json;
 pub use zfs::{parse_zfs_get, parse_zpool_status_text, zfs_section, zfs_tools_json};
 
@@ -3806,6 +3807,7 @@ pub fn build_with(
     for w in crate::load::unrecognised::dump_warnings(&out) {
         sys.warn(w);
     }
+    idle_pool_warnings(sys, None, &out);
     out.put("warnings", sys.warnings());
     out
 }

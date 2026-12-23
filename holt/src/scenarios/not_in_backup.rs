@@ -1,21 +1,24 @@
 // ---- files that are in no backup, and what says so ----
 //
-// The dump sees the filesystem, no backup of files has what is in it, and a
-// restore makes it anew empty (the user, 2026-12-23): a mounted filesystem
-// on an LV that isn't part of an own tree (load/unbacked.rs).  A test for
-// each such warning and for each case that must stay quiet.  A warning only
-// adds words: the plan's problems and commands and the exit status are what
-// they were.
+// The dump sees the filesystem or the pool, no backup of files has what is
+// in it, and a restore makes it anew empty or refuses the dump (the user,
+// 2026-12-23): a mounted filesystem on an LV that isn't part of an own tree
+// (load/unbacked.rs), a ZFS pool that isn't imported (report/zfs.rs).  A
+// test for each such warning and for each case that must stay quiet.  A
+// warning only adds words: the plan's problems and commands and the exit
+// status are what they were.
 
-use super::audit_probe::{ext4, machine};
+use super::audit_probe::{SECTORS, START, ext4, machine, mbr_disk};
 use super::audit_r2bugreport::planned_on;
-use super::{MIB, easyos, kdelinux, puppy, put, run, tinyhat, ubuntu_core, zimaos};
+use super::{
+    MIB, easyos, kdelinux, puppy, put, run, set_in, tinyhat, ubuntu_core, warning_texts, zimaos,
+};
 use crate::json::Value;
 use crate::load::codes::{Note, NoteCode};
 use crate::load::commands::{Built, Cmd};
 use crate::load::{Parsed, parse_args};
-use crate::parttable::build::mbr_entry;
-use crate::probe::{btrfs, lvm};
+use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
+use crate::probe::{btrfs, lvm, ufs, xfs, zfs};
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 use std::fmt::Write as _;
@@ -327,4 +330,594 @@ fn a_mounted_lv_that_is_backed_up_is_not_said() {
         "{:?}",
         b.notes
     );
+}
+
+// ---- a ZFS pool that isn't imported (report/zfs.rs) ----
+
+/// The config in the labels of pool NAME, GUID, on DEV alone: STATE 0 in
+/// use when it was last written, 1 exported, 2 destroyed.
+fn pool(name: &str, guid: u64, state: u64, dev: &str) -> Value {
+    crate::json::parse(&format!(
+        r#"{{"version": 5000, "name": "{name}", "state": {state}, "txg": 4711, "pool_guid": {guid}, "hostid": 2216001353, "hostname": "oldnas",
+            "top_guid": 5, "guid": 5, "vdev_children": 1,
+            "vdev_tree": {{"type": "disk", "id": 0, "guid": 5, "path": "/dev/{dev}", "whole_disk": 0, "ashift": 12}},
+            "features_for_read": {{"com.delphix:hole_birth": true}}}}"#
+    ))
+    .unwrap()
+}
+
+/// Disk NAME (its major and minor NR) in T, partition 1 a device of a pool
+/// with this CFG.
+fn pool_disk(t: &Tree, name: &str, nr: (u32, u32), cfg: &Value) {
+    let img = mbr_disk(&zfs::pack::vdev(64 * MIB, cfg));
+    data_disk(t, name, nr, &img);
+}
+
+/// Disk NAME, IMG, in T: partition 1 where `mbr_disk` has it.
+fn data_disk(t: &Tree, name: &str, (major, minor): (u32, u32), img: &[u8]) {
+    let part = format!("{name}1");
+    t.disk(name, &format!("{major}:{minor}"), img, 512)
+        .partition(
+            name,
+            &part,
+            &format!("{major}:{}", minor + 1),
+            1,
+            START,
+            SECTORS,
+            img,
+        );
+}
+
+/// `bko-holt dump` of T, its commands answered by R, without the disks OUT
+/// (--exclude-disk).
+fn dump(t: &Tree, r: FakeRunner, out: &[&str]) -> Value {
+    let sys = Sys::new(t.root(), Box::new(r), true);
+    let out: Vec<String> = out.iter().map(ToString::to_string).collect();
+    let (only, exclude) = crate::report::choose_disks(&sys, &[], &out).unwrap();
+    let os = crate::osrel::read(&sys);
+    let luks = crate::luksheader::Options::default();
+    crate::report::build_with(
+        &sys,
+        os.as_ref(),
+        "2026-11-04T00:00:00Z",
+        &only,
+        &exclude,
+        &luks,
+    )
+}
+
+/// Dump V's warnings of ZFS.
+fn zfs_warnings(v: &Value) -> Vec<String> {
+    let mut w = warning_texts(v);
+    w.retain(|w| w.starts_with("ZFS"));
+    w
+}
+
+/// The pools load refuses dump V for, as they weren't imported.
+fn refused_pools(b: &Built) -> Vec<String> {
+    let of = |p: &String| {
+        let (_, p) = p.split_once("ZFS pool ")?;
+        let (n, _) =
+            p.split_once(" has labels on disk but wasn't imported when the dump was made")?;
+        Some(n.to_string())
+    };
+    b.problems.iter().filter_map(of).collect()
+}
+
+/// What the dump says of the pool on sdk1, up to the ways out.
+fn idle(state: u64) -> &'static str {
+    match state {
+        1 => {
+            "ZFS: the exported ZFS pool tank (GUID 888) on sdk1 of disk sdk isn't imported: nothing in it is in the backup, and bko-holt load refuses this dump as it stands; "
+        }
+        2 => {
+            "ZFS: the ZFS pool tank (GUID 888) on sdk1 of disk sdk was destroyed, but its labels are still there: nothing that was in it is in the backup, and bko-holt load may refuse this dump as it stands; "
+        }
+        _ => {
+            "ZFS: the ZFS pool tank (GUID 888) on sdk1 of disk sdk isn't imported: nothing in it is in the backup, and bko-holt load refuses this dump as it stands; "
+        }
+    }
+}
+const WITHOUT_SDK: &str = "if it isn't wanted, dump again without that disk (--exclude-disk sdk), which leaves out everything on it";
+
+/// A data disk with a pool nothing imported, in use when its machine died,
+/// exported or destroyed: load refuses the dump, and the dump says so, with
+/// the ways out, which are ways out.  The warning is all that is new: the
+/// plan is the same without it.
+#[test]
+fn a_pool_that_isnt_imported_is_said_by_the_dump() {
+    let r = rescue(&["vdb", "vdc"]);
+    let maps = ["--map", "sda=vdb", "--map", "sdk=vdc"];
+    for state in [0, 1, 2] {
+        let t = machine("not-in-backup-idle", "", "");
+        pool_disk(&t, "sdk", (8, 160), &pool("tank", 888, state, "sdk1"));
+        let v = run(&t, true, FakeRunner::default());
+        let import = if state == 2 {
+            "to have it back, import it (`zpool import -D 888`), then dump and back up again; "
+        } else {
+            "if it holds data, import it (`zpool import 888`), then dump and back up again; "
+        };
+        assert_eq!(
+            zfs_warnings(&v),
+            [format!("{}{import}{WITHOUT_SDK}", idle(state))],
+            "{state}"
+        );
+        let b = planned_on(&v, "sda");
+        // (Of a destroyed one the dump only says that load may refuse it.)
+        if state != 2 {
+            assert_eq!(refused_pools(&b), ["tank"], "{state}: {:?}", b.problems);
+            let (code, text) = load(&v, &r, &maps);
+            assert_eq!(code, crate::load::EXIT_PLAN_PROBLEMS, "{state}: {text}");
+        }
+        let mut quiet = v.clone();
+        set_in(&mut quiet, &["warnings"], Value::Arr(Vec::new()));
+        let without = planned_on(&quiet, "sda");
+        assert_eq!(
+            (&b.problems, commands(&b)),
+            (&without.problems, commands(&without)),
+            "{state}"
+        );
+        // Without that disk there is nothing to say, and load takes the dump.
+        let v = dump(&t, FakeRunner::default(), &["sdk"]);
+        assert!(
+            zfs_warnings(&v).is_empty(),
+            "{state}: {:?}",
+            zfs_warnings(&v)
+        );
+        let (code, text) = load(&v, &r, &maps[..2]);
+        assert_eq!(code, crate::load::EXIT_OK, "{state}: {text}");
+    }
+}
+
+/// Which devices and disks it names: a pool on two disks, one on a whole
+/// disk, one that `zpool create tank /dev/sdk` gave a table of its own; and
+/// a pool without a GUID, which `zpool import` takes by its name.
+#[test]
+fn the_pools_devices_and_disks_are_named() {
+    let said = |add: &dyn Fn(&Tree)| {
+        let t = machine("not-in-backup-idle-devs", "", "");
+        add(&t);
+        let v = run(&t, true, FakeRunner::default());
+        let w = zfs_warnings(&v);
+        assert_eq!(refused_pools(&planned_on(&v, "sda")), ["tank"]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        w[0].clone()
+    };
+    let cfg = pool("tank", 888, 0, "sdk1");
+    let w = said(&|t| {
+        pool_disk(t, "sdk", (8, 160), &cfg);
+        pool_disk(t, "sdl", (8, 176), &cfg);
+    });
+    assert!(
+        w.contains(" on sdk1, sdl1 of disks sdk, sdl isn't imported: ")
+            && w.ends_with("; if it isn't wanted, dump again without those disks (--exclude-disk sdk --exclude-disk sdl), which leaves out everything on them"),
+        "{w}"
+    );
+    let w = said(&|t| {
+        t.disk("sdk", "8:160", &zfs::pack::vdev(72 * MIB, &cfg), 512);
+    });
+    assert!(
+        w.contains(" on sdk isn't imported: ") && w.ends_with(WITHOUT_SDK),
+        "{w}"
+    );
+    let w = said(&|t| {
+        let mut img = vec![0u8; 80 * MIB];
+        let vdev = (
+            "6a898cc3-1dd2-11b2-99a6-080020736631",
+            "1b0a1b0a-0000-4000-8000-000000000001",
+            START,
+            START + SECTORS - 1,
+            0,
+            "zfs-0f3c9d3be1b1d1a4",
+        );
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid: "1b0a1b0a-0000-4000-8000-00000000d15c",
+                parts: vec![vdev],
+            },
+        );
+        put(&mut img, 2048, &zfs::pack::vdev(64 * MIB, &cfg));
+        data_disk(t, "sdk", (8, 160), &img);
+    });
+    assert!(w.starts_with(idle(0)) && w.ends_with(WITHOUT_SDK), "{w}");
+    let Value::Obj(mut o) = cfg.clone() else {
+        unreachable!()
+    };
+    o.retain(|(k, _)| k != "pool_guid");
+    let w = said(&|t| pool_disk(t, "sdk", (8, 160), &Value::Obj(o.clone())));
+    assert!(
+        w.contains(" ZFS pool tank on sdk1 of disk sdk isn't imported: ")
+            && w.contains("(`zpool import tank`)"),
+        "{w}"
+    );
+}
+
+/// A pool on a disk the system needs (a dual boot): --exclude-disk isn't
+/// offered, as dump wouldn't take it, but clearing the labels.
+#[test]
+fn a_pool_on_the_systems_disk_is_to_be_imported_or_cleared() {
+    let t = machine("not-in-backup-idle-dual", "", "");
+    let mut img = std::fs::read(t.p("/dev/sda")).unwrap();
+    img.resize(144 * MIB, 0);
+    mbr_entry(&mut img[..512], 1, 0, 0xa5, 147_456, 131_072);
+    put(
+        &mut img,
+        147_456,
+        &zfs::pack::vdev(64 * MIB, &pool("tank", 888, 0, "ada0p4")),
+    );
+    t.disk("sda", "8:0", &img, 512)
+        .partition("sda", "sda1", "8:1", 1, START, SECTORS, &img)
+        .partition("sda", "sda2", "8:2", 2, 147_456, 131_072, &img);
+    let v = run(&t, true, FakeRunner::default());
+    assert_eq!(
+        zfs_warnings(&v),
+        [
+            "ZFS: the ZFS pool tank (GUID 888) on sda2 of disk sda isn't imported: nothing in it is in the backup, and bko-holt load refuses this dump as it stands; if it holds data, import it (`zpool import 888`), then dump and back up again; if it isn't wanted, clear its labels (`zpool labelclear`) and dump again (sda can't be left out: / is mounted from sda1)"
+        ]
+    );
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    assert!(crate::report::choose_disks(&sys, &[], &["sda".to_string()]).is_err());
+    // Nor is the last disk there is.
+    let t = machine("not-in-backup-idle-net", "", "");
+    t.file(
+        "/proc/self/mountinfo",
+        "22 1 0:30 / / rw,relatime shared:1 - nfs4 nas:/srv/root rw\n",
+    );
+    let img = mbr_disk(&zfs::pack::vdev(64 * MIB, &pool("tank", 888, 0, "sda1")));
+    data_disk(&t, "sda", (8, 0), &img);
+    let w = zfs_warnings(&run(&t, true, FakeRunner::default()));
+    assert!(
+        w.len() == 1
+            && w[0].ends_with(
+                "; if it isn't wanted, clear its labels (`zpool labelclear`) and dump again"
+            ),
+        "{w:?}"
+    );
+}
+
+/// An LV with a pool on it is a virtual machine's disk as like as not: the
+/// next dump has an image of it once nothing has it active.
+#[test]
+fn a_pool_on_an_lv_may_be_a_virtual_machines() {
+    let t = machine("not-in-backup-idle-lv", "", "");
+    let vdev = zfs::pack::vdev(64 * MIB, &pool("tank", 888, 0, "vda"));
+    lvm_disk(&t, &[("guest", 16, vdev)]);
+    let v = run(&t, true, FakeRunner::default());
+    let w = zfs_warnings(&v);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(
+        w[0].starts_with("ZFS: the ZFS pool tank (GUID 888) on dm-21 (nas-guest) of disk sdk isn't imported: ")
+            && w[0].contains("; if a virtual machine uses it, stop that and deactivate the volume (`lvchange -an nas/guest`), so that the next dump has an image of it; if it isn't wanted, "),
+        "{w:?}"
+    );
+    assert_eq!(refused_pools(&planned_on(&v, "sda")), ["tank"]);
+}
+
+/// An XFS made over an older pool's disk leaves that one's labels, and load
+/// refuses the dump for them, its files backed up or not: said, but never to
+/// import that pool or to clear the labels, which would destroy the XFS.
+/// The same for a disk that was partitioned since, and for a volume group.
+#[test]
+fn an_old_pools_labels_under_what_is_in_use_are_not_to_be_cleared() {
+    let cfg = pool("tank", 888, 0, "sdk1");
+    let mut fs = zfs::pack::vdev(64 * MIB, &cfg);
+    fs[..4096].copy_from_slice(&xfs::sample::image("srv")[..4096]);
+    let srv = "24 22 8:161 / /srv rw,relatime shared:3 - xfs /dev/sdk1 rw\n";
+    let t = machine(
+        "not-in-backup-idle-xfs",
+        "/dev/sdk1 /srv xfs defaults 0 2\n",
+        srv,
+    );
+    data_disk(&t, "sdk", (8, 160), &mbr_disk(&fs));
+    let v = run(&t, true, FakeRunner::default());
+    assert_eq!(
+        zfs_warnings(&v),
+        [
+            "ZFS: sdk1 is in use (xfs mounted at /srv), but still has the labels of an older ZFS pool, tank (GUID 888), that isn't imported: bko-holt load refuses this dump as it stands; don't import that pool or clear its labels (`zpool labelclear`), which would destroy what sdk1 holds now: save that, wipe sdk1 and make it anew, then dump and back up again; or dump again without that disk (--exclude-disk sdk), which leaves out everything on it"
+        ]
+    );
+    assert_eq!(refused_pools(&planned_on(&v, "sda")), ["tank"]);
+    // Not mounted: which of the two is there isn't known.
+    let t = machine("not-in-backup-idle-xfs2", "", "");
+    data_disk(&t, "sdk", (8, 160), &mbr_disk(&fs));
+    let w = zfs_warnings(&run(&t, true, FakeRunner::default()));
+    assert!(
+        w.len() == 1
+            && w[0].starts_with(idle(0))
+            && w[0].ends_with(&format!("{WITHOUT_SDK}; sdk1 has the signature of xfs too: make sure first which of the two it holds")),
+        "{w:?}"
+    );
+    // Label 1 of a pool that once had the whole of sda, below partition 1.
+    let t = machine("not-in-backup-idle-whole", "", "");
+    let mut img = std::fs::read(t.p("/dev/sda")).unwrap();
+    put(
+        &mut img,
+        (256 + 16) * 2,
+        &zfs::pack::packed(&pool("tank", 888, 0, "sda")),
+    );
+    data_disk(&t, "sda", (8, 0), &img);
+    let w = zfs_warnings(&run(&t, true, FakeRunner::default()));
+    assert!(
+        w.len() == 1
+            && w[0].starts_with(
+                "ZFS: sda is in use (it has partitions), but still has the labels of "
+            )
+            && w[0]
+                .ends_with(": save that, wipe sda and make it anew, then dump and back up again"),
+        "{w:?}"
+    );
+    // The same label in a PV with an active LV.
+    let t = machine("not-in-backup-idle-pv", "", "");
+    share_disk(&t, false);
+    let mut img = std::fs::read(t.p("/dev/sdk")).unwrap();
+    put(&mut img, 2048 + (256 + 16) * 2, &zfs::pack::packed(&cfg));
+    data_disk(&t, "sdk", (8, 160), &img);
+    let w = zfs_warnings(&run(&t, true, FakeRunner::default()));
+    assert!(
+        w.len() == 1
+            && w[0].starts_with("ZFS: sdk1 is in use (LVM2_member, with dm-20, dm-21 on it), but still has the labels of ")
+            && w[0].contains("don't import that pool or clear its labels"),
+        "{w:?}"
+    );
+}
+
+/// What zpool answers of an imported pool NAME with this GUID on DEV.
+fn imported(name: &str, guid: u64, dev: &str) -> FakeRunner {
+    FakeRunner::default()
+        .with("zpool list -H -o name", &format!("{name}\n"))
+        .with(
+            &format!("zpool get -H -p -o property,value,source all {name}"),
+            &format!("size\t1000\t-\nguid\t{guid}\t-\nashift\t12\tlocal\n"),
+        )
+        .with(
+            &format!("zpool status -j --json-int -P {name}"),
+            &format!(
+                r#"{{"pools": {{"{name}": {{"name": "{name}", "state": "ONLINE", "vdevs": {{"{name}": {{"name": "{name}", "vdev_type": "root", "vdevs": {{"/dev/{dev}": {{"name": "/dev/{dev}", "vdev_type": "disk", "path": "/dev/{dev}"}}}}}}}}}}}}}}"#
+            ),
+        )
+        .with("zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies,com.sun:auto-snapshot", "")
+        .with("zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all", "")
+}
+
+/// The dump keeps quiet where load does: a pool that is imported (by its
+/// GUID: it may have been renamed), a spare's or a cache device's label,
+/// which has no pool's name, and a pool on an LV the backup has an image of.
+/// One with an imported pool's name keeps the warning it had, and where
+/// zpool failed with ZFS mounted that failure's is all: what is imported
+/// isn't known.
+#[test]
+fn a_pool_load_takes_is_not_said() {
+    let quiet = |what: &str, add: &dyn Fn(&Tree), r: FakeRunner| {
+        let t = machine("not-in-backup-idle-quiet", "", "");
+        add(&t);
+        let v = run(&t, true, r);
+        assert!(
+            zfs_warnings(&v).is_empty(),
+            "{what}: {:?}",
+            zfs_warnings(&v)
+        );
+        let b = planned_on(&v, "sda");
+        assert!(refused_pools(&b).is_empty(), "{what}: {:?}", b.problems);
+    };
+    let tank = |t: &Tree| pool_disk(t, "sdk", (8, 160), &pool("tank", 888, 0, "sdk1"));
+    quiet("imported", &tank, imported("tank", 888, "sdk1"));
+    quiet("renamed", &tank, imported("vault", 888, "sdk1"));
+    for (state, what) in [(3, "a spare"), (4, "a cache device")] {
+        let aux = crate::json::parse(&format!(
+            r#"{{"version": 5000, "state": {state}, "guid": 5}}"#
+        ))
+        .unwrap();
+        quiet(
+            what,
+            &|t| pool_disk(t, "sdk", (8, 160), &aux),
+            FakeRunner::default(),
+        );
+    }
+    // (An LV with a partition table is a guest's disk: an image.)
+    let image = |t: &Tree| {
+        let mut lv = zfs::pack::vdev(64 * MIB, &pool("tank", 888, 0, "vda"));
+        mbr_entry(&mut lv[..512], 0, 0, 0x83, 2048, 2048);
+        lvm_disk(t, &[("guest", 16, lv)]);
+    };
+    quiet("in an image", &image, FakeRunner::default());
+
+    let t = machine("not-in-backup-idle-twin", "", "");
+    pool_disk(&t, "sdk", (8, 160), &pool("tank", 888, 0, "sdk1"));
+    pool_disk(&t, "sdl", (8, 176), &pool("tank", 999, 1, "sdl1"));
+    let w = zfs_warnings(&run(&t, true, imported("tank", 888, "sdk1")));
+    assert!(
+        w.len() == 1 && w[0].starts_with("ZFS: an exported ZFS pool tank (GUID 999, on sdl1) has the imported tank's name but isn't it"),
+        "{w:?}"
+    );
+
+    let t = machine("not-in-backup-idle-error", "", "");
+    tank(&t);
+    mounted(
+        &t,
+        "24 22 0:41 / /tank rw,relatime shared:3 - zfs tank rw,xattr,noacl",
+    );
+    let v = run(&t, true, FakeRunner::default());
+    let w = zfs_warnings(&v);
+    assert!(
+        w.len() == 1 && w[0].starts_with("ZFS file systems are mounted, but "),
+        "{w:?}"
+    );
+    // Not where they only say that there is none: it isn't imported.
+    let none = FakeRunner::default().with("zpool list -H -o name", "");
+    let t = machine("not-in-backup-idle-none", "", "");
+    tank(&t);
+    let w = zfs_warnings(&run(&t, true, none));
+    assert!(w.len() == 1 && w[0].starts_with(idle(0)), "{w:?}");
+}
+
+/// A machine on ZFS with a second pool that isn't imported: only that one is
+/// said.
+#[test]
+fn an_idle_pool_beside_an_imported_one_is_said() {
+    let (t, r) = super::zfs_root_tree();
+    pool_disk(&t, "vdk", (254, 160), &pool("tank", 888, 1, "vdk1"));
+    let w = zfs_warnings(&run(&t, true, r));
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!(w[0], format!("{}if it holds data, import it (`zpool import 888`), then dump and back up again; {WITHOUT_SDK}", idle(1)).replace("sdk", "vdk"));
+}
+
+/// `FreeBSD`'s dump says it too, as load refuses that: it offers
+/// --exclude-disk where the dump would take it.
+#[test]
+fn an_idle_pool_is_said_on_freebsd() {
+    use crate::other::Family;
+    const UFS: &str = "516e7cb6-6ecf-11d6-8ff8-00022d09712b";
+    const ZFS: &str = "516e7cba-6ecf-11d6-8ff8-00022d09712b";
+    let vdev = zfs::pack::vdev(3 * MIB, &pool("tank", 888, 1, "ada1p1"));
+    let gpt = |parts: &[(&str, &[u8])]| {
+        let mut img = vec![0u8; 8 * MIB];
+        let ids = [
+            "bc000000-0000-4000-8000-000000000002",
+            "bc000000-0000-4000-8000-000000000003",
+        ];
+        let at = |i: usize| 2048 + 6144 * i as u64;
+        let spec = parts
+            .iter()
+            .enumerate()
+            .map(|(i, (ty, _))| (*ty, ids[i], at(i), at(i) + 6143, 0, "p"))
+            .collect();
+        write_gpt(
+            &mut img,
+            512,
+            &GptSpec {
+                disk_guid: "bc000000-0000-4000-8000-000000000001",
+                parts: spec,
+            },
+        );
+        for (i, (_, on)) in parts.iter().enumerate() {
+            put(&mut img, usize::try_from(at(i)).unwrap(), on);
+        }
+        img
+    };
+    let root = ufs::sample::image("root");
+    // The pool on its own disk, then on the system's.
+    for own in [true, false] {
+        let t = Tree::new("not-in-backup-idle-freebsd");
+        let sda: Vec<(&str, &[u8])> = if own {
+            vec![(UFS, &root)]
+        } else {
+            vec![(UFS, &root), (ZFS, &vdev)]
+        };
+        t.file("/dev/ada0", gpt(&sda))
+            .file(
+                "/dev/ada1",
+                if own {
+                    gpt(&[(ZFS, &vdev)])
+                } else {
+                    vec![0u8; 8 * MIB]
+                },
+            )
+            .file("/etc/fstab", "/dev/ada0p1\t/\tufs\trw\t1\t1\n");
+        let disk = |n: &str| {
+            format!(
+                "{n}\n\t512         \t# sectorsize\n\t8388608     \t# mediasize in bytes (8.0M)\n"
+            )
+        };
+        let r = FakeRunner::default()
+            .with("sysctl -n kern.disks", "ada1 ada0")
+            .with("sysctl -n machdep.bootmethod", "BIOS")
+            .with("diskinfo -v ada0", &disk("ada0"))
+            .with("diskinfo -v ada1", &disk("ada1"))
+            .with("mount -p", "/dev/ada0p1\t/\tufs\trw\t1 1\n");
+        let sys = Sys::new(t.root(), Box::new(r), true);
+        let v = crate::other::freebsd::report(&sys, Family::FreeBsd, None, "2026-11-04T00:00:00Z");
+        let (on, rid) = if own {
+            (
+                "ada1p1 of disk ada1",
+                "dump again without that disk (--exclude-disk ada1), which leaves out everything on it",
+            )
+        } else {
+            (
+                "ada0p2 of disk ada0",
+                "clear its labels (`zpool labelclear`) and dump again (ada0 can't be left out: / is mounted from ada0p1)",
+            )
+        };
+        assert_eq!(
+            zfs_warnings(&v),
+            [format!(
+                "ZFS: the exported ZFS pool tank (GUID 888) on {on} isn't imported: nothing in it is in the backup, and bko-holt load refuses this dump as it stands; if it holds data, import it (`zpool import 888`), then dump and back up again; if it isn't wanted, {rid}"
+            )]
+        );
+    }
+}
+
+/// And so do the dumps of `NetBSD`, `OpenBSD` and illumos, which have no
+/// --exclude-disk; `OpenBSD` has no ZFS to import it with either.  Recorded
+/// machines, with that pool's label record added.
+#[test]
+fn an_idle_pool_is_said_on_netbsd_openbsd_and_illumos() {
+    use crate::other::Family;
+    for (name, fam) in [
+        ("netbsd11", Family::NetBsd),
+        ("openbsd8", Family::OpenBsd),
+        ("omnios58", Family::Illumos),
+    ] {
+        let mut v = super::corpus_dump(name);
+        let Some(Value::Arr(labels)) = v.at_mut(&["storage", "zfs", "pools_from_labels"]) else {
+            panic!("{name}")
+        };
+        labels.push(
+            crate::json::parse(
+                r#"{"name": "tank", "pool_guid": "888", "state": 0, "member_devices": ["xd1e"]}"#,
+            )
+            .unwrap(),
+        );
+        let layout = crate::load::layout::Layout::from_json(v.clone()).unwrap();
+        let Ok(Parsed::Run(opts)) = parse_args(&["l.json".to_string()]) else {
+            unreachable!()
+        };
+        let mapping = crate::load::target::Mapping::default();
+        let b = crate::load::commands::build(&layout, &opts, &mapping);
+        assert_eq!(refused_pools(&b), ["tank"], "{name}: {:?}", b.problems);
+        let t = Tree::new("not-in-backup-idle-other");
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        crate::report::idle_pool_warnings(&sys, Some(fam), &v);
+        let ways = if fam == Family::OpenBsd {
+            "this system has no ZFS: if it holds data, save that on one that has; if it isn't wanted, clear its labels there (`zpool labelclear`), and dump again"
+        } else {
+            "if it holds data, import it (`zpool import 888`), then dump and back up again; if it isn't wanted, clear its labels (`zpool labelclear`) and dump again"
+        };
+        assert_eq!(
+            sys.warnings(),
+            [format!(
+                "ZFS: the ZFS pool tank (GUID 888) on xd1e isn't imported: nothing in it is in the backup, and bko-holt load refuses this dump as it stands; {ways}"
+            )],
+            "{name}"
+        );
+    }
+}
+
+/// No recorded machine has a pool that load refuses its dump for, and none
+/// gets the warning.
+#[test]
+fn no_recorded_machine_has_an_idle_pool() {
+    let t = Tree::new("not-in-backup-idle-recorded");
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let mut n = 0;
+    for name in recorded() {
+        let v = super::corpus_dump(&name);
+        crate::report::idle_pool_warnings(&sys, None, &v);
+        assert!(sys.warnings().is_empty(), "{name}: {:?}", sys.warnings());
+        n += v.arr_at(&["storage", "zfs", "pools_from_labels"]).len();
+    }
+    assert!(n > 20, "{n}");
+}
+
+/// The recorded layouts' names (tests/corpus).
+fn recorded() -> Vec<String> {
+    let dir = format!("{}/tests/corpus", env!("CARGO_MANIFEST_DIR"));
+    let mut names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| std::path::Path::new(&format!("{dir}/{n}/src.json")).is_file())
+        .collect();
+    names.sort();
+    names
 }

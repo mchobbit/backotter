@@ -2822,7 +2822,7 @@ fn legacy_pool_version(p: &Value) -> Option<u64> {
 }
 /// A pool GUID as the dump has it (a string, or a number in older dumps),
 /// as decimal text; None when it is missing, empty or `-`.
-fn guid_text(g: Option<&Value>) -> Option<String> {
+pub(crate) fn guid_text(g: Option<&Value>) -> Option<String> {
     let g = g?;
     g.as_str()
         .map(str::to_string)
@@ -2831,7 +2831,7 @@ fn guid_text(g: Option<&Value>) -> Option<String> {
 }
 
 /// An imported pool's own GUID (`zpool get`'s guid), where the dump has it.
-fn imported_guid(p: &Value) -> Option<String> {
+pub(crate) fn imported_guid(p: &Value) -> Option<String> {
     guid_text(p.at(&["properties", "guid"]))
 }
 
@@ -2839,7 +2839,7 @@ fn imported_guid(p: &Value) -> Option<String> {
 /// device's: OpenZFS's `vdev_aux_label_generate` gives them no pool name
 /// or GUID, only their own, and the state spare (3) or l2cache (4).  They
 /// are a pool's `spares` and `l2cache` vdevs, not a pool (audit zfs-6).
-fn aux_label(l: &Value) -> bool {
+pub(crate) fn aux_label(l: &Value) -> bool {
     s(l, "name").is_none_or(|n| n.is_empty())
         && guid_text(l.get("pool_guid")).is_none()
         && matches!(l.get("state").and_then(Value::as_u64), Some(3 | 4))

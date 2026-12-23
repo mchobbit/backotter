@@ -4,6 +4,7 @@
 
 use super::Ctx;
 use crate::json::{Obj, Value};
+use crate::other::Family;
 use crate::probe::Content;
 use crate::sys::Sys;
 use std::collections::BTreeMap;
@@ -658,6 +659,263 @@ fn stale_pool_warnings(sys: &Sys, label_pools: &[Value], tools: &Value) {
             "ZFS: an exported ZFS pool {name} (GUID {guid}, on {on}) has the imported {name}'s name but isn't it (GUID {live}): it isn't imported, so nothing reads it and it isn't in the backup; load makes nothing on it, and refuses to restore in place onto a disk that holds it unless --accept-empty names its device; if it holds data, import it under another name (`zpool import {guid} NEWNAME`) and dump and back up again; if it is an old install's leftover, clear its labels (`zpool labelclear`)"
         ));
     }
+}
+
+/// A warning for each pool of dump V's labels that isn't imported, for which
+/// load refuses the dump (load/commands.rs: "has labels on disk but wasn't
+/// imported when the dump was made"): no backup has what is in it, and else
+/// only a restore would say so.  FAM is the system, None for Linux.  Load's
+/// own exceptions hold: a spare's or a cache device's label (`aux_label`), a
+/// pool in raw volumes alone, and one with an imported pool's name, which
+/// `stale_pool_warnings` says.  Where the zfs tools failed with ZFS mounted
+/// nobody knows what is imported, and `zfs_tools_json` said that.
+///
+/// The ways out: import it; or leave its disks out of the dump, where that
+/// is taken (`may_leave_out`), and clear its labels where it isn't.  Neither
+/// import it nor clear them where a device of it is in use for something
+/// else now (`in_use`): both would write there.
+pub(crate) fn idle_pool_warnings(sys: &Sys, fam: Option<Family>, v: &Value) {
+    use crate::load::commands::{aux_label, guid_text, imported_guid};
+    let error = v.at(&["storage", "zfs", "tools", "error"]);
+    if error.is_some_and(|e| !e.is_null()) {
+        return;
+    }
+    let pools = v.arr_at(&["storage", "zfs", "tools", "imported_pools"]);
+    let devs = devices_of(v);
+    let dev = |n: &str| devs.iter().copied().find(|d| d.get_str("name") == Some(n));
+    let raw = |(_, d): &(&str, Option<&Value>)| {
+        let v = d.and_then(|d| d.get("raw_volume"));
+        v.is_some_and(|r| !r.is_null())
+    };
+    for p in v.arr_at(&["storage", "zfs", "pools_from_labels"]) {
+        let name = p.get_str("name").filter(|n| !n.is_empty());
+        let guid = guid_text(p.get("pool_guid"));
+        let on: Vec<(&str, Option<&Value>)> = p
+            .arr_at(&["member_devices"])
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|n| (n, dev(n)))
+            .collect();
+        let imported = pools.iter().any(|q| {
+            name.is_some() && q.get_str("name") == name
+                || guid.is_some() && imported_guid(q) == guid
+        });
+        if imported || aux_label(p) || !on.is_empty() && on.iter().all(raw) {
+            continue;
+        }
+        let mut disks: Vec<String> = Vec::new();
+        for d in on.iter().flat_map(|(n, _)| disks_under(sys, fam, v, n)) {
+            if !disks.contains(&d) {
+                disks.push(d);
+            }
+        }
+        let (those, them) = match disks.len() {
+            1 => ("that disk", "it"),
+            _ => ("those disks", "them"),
+        };
+        let without = may_leave_out(sys, fam, &disks).map(|()| {
+            format!(
+                "dump again without {those} (--exclude-disk {}), which leaves out everything on {them}",
+                disks.join(" --exclude-disk ")
+            )
+        });
+        let who = match &guid {
+            Some(g) => format!("{} (GUID {g})", name.unwrap_or("without a name")),
+            None => name.unwrap_or("without a name").to_string(),
+        };
+        let state = p.get_u64("state");
+        let destroyed = state == Some(2);
+        if let Some((n, now)) = on.iter().find_map(|(n, d)| Some((n, in_use(v, n, (*d)?)?))) {
+            let refuses = if destroyed { "may refuse" } else { "refuses" };
+            let or = without.map_or_else(|_| String::new(), |w| format!("; or {w}"));
+            sys.warn(format!(
+                "ZFS: {n} is in use ({now}), but still has the labels of an older ZFS pool, {who}, that isn't imported: bko-holt load {refuses} this dump as it stands; don't import that pool or clear its labels (`zpool labelclear`), which would destroy what {n} holds now: save that, wipe {n} and make it anew, then dump and back up again{or}"
+            ));
+            continue;
+        }
+        let place = place_of(&on, &disks);
+        let ways = if fam == Some(Family::OpenBsd) {
+            "this system has no ZFS: if it holds data, save that on one that has; if it isn't wanted, clear its labels there (`zpool labelclear`), and dump again".to_string()
+        } else {
+            let id = guid.as_deref().or(name).unwrap_or_default();
+            ways_out(id, destroyed, &on, without)
+        };
+        if destroyed {
+            sys.warn(format!(
+                "ZFS: the ZFS pool {who} on {place} was destroyed, but its labels are still there: nothing that was in it is in the backup, and bko-holt load may refuse this dump as it stands; {ways}"
+            ));
+        } else {
+            let how = if state == Some(1) { "exported " } else { "" };
+            sys.warn(format!(
+                "ZFS: the {how}ZFS pool {who} on {place} isn't imported: nothing in it is in the backup, and bko-holt load refuses this dump as it stands; {ways}"
+            ));
+        }
+    }
+}
+
+/// ON, a pool's devices (each with its entry in the dump), and the DISKS
+/// they are on where those are others.
+fn place_of(on: &[(&str, Option<&Value>)], disks: &[String]) -> String {
+    let names: Vec<String> = on
+        .iter()
+        .map(
+            |(n, d)| match d.and_then(|d| d.str_at(&["dm", "dm_name"])) {
+                Some(m) if m != *n => format!("{n} ({m})"),
+                _ => (*n).to_string(),
+            },
+        )
+        .collect();
+    let names = names.join(", ");
+    if disks.iter().all(|d| on.iter().any(|(n, _)| d == n)) {
+        return names;
+    }
+    let s = if disks.len() == 1 { "" } else { "s" };
+    format!("{names} of disk{s} {}", disks.join(", "))
+}
+
+/// The ways out for a pool, ID (its GUID, else its name), that isn't
+/// imported and whose devices ON nothing uses: import it, or be rid of it:
+/// WITHOUT its disks, or why those can't be left out (`may_leave_out`).
+fn ways_out(
+    id: &str,
+    destroyed: bool,
+    on: &[(&str, Option<&Value>)],
+    without: Result<String, String>,
+) -> String {
+    let (want, import) = if destroyed {
+        ("to have it back", "zpool import -D")
+    } else {
+        ("if it holds data", "zpool import")
+    };
+    // A guest's disk: the next dump has an image of an LV it finds inactive
+    // (crate::qubes `raw_volumes`).
+    let lvs: Vec<String> = on
+        .iter()
+        .filter_map(|(_, d)| {
+            let (vg, lv) = ((*d)?.str_at(&["dm", "vg"])?, (*d)?.str_at(&["dm", "lv"])?);
+            Some(format!("{vg}/{lv}"))
+        })
+        .collect();
+    let guest = if lvs.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "if a virtual machine uses it, stop that and deactivate the volume (`lvchange -an {}`), so that the next dump has an image of it; ",
+            lvs.join(" ")
+        )
+    };
+    let rid = without.unwrap_or_else(|why| {
+        let why = if why.is_empty() {
+            why
+        } else {
+            format!(" ({why})")
+        };
+        format!("clear its labels (`zpool labelclear`) and dump again{why}")
+    });
+    let twice = on
+        .iter()
+        .find_map(|(n, d)| Some((n, other_signature((*d)?)?)))
+        .map_or_else(String::new, |(n, t)| {
+            format!("; {n} has the signature of {t} too: make sure first which of the two it holds")
+        });
+    format!(
+        "{want}, import it (`{import} {id}`), then dump and back up again; {guest}if it isn't wanted, {rid}{twice}"
+    )
+}
+
+/// Every device of dump V, each with its partitions.
+fn devices_of(v: &Value) -> Vec<&Value> {
+    let mut out = Vec::new();
+    for k in [
+        "disks",
+        "softraid_volumes",
+        "md_arrays",
+        "dm_devices",
+        "loop_devices",
+    ] {
+        for d in v.arr_at(&["storage", k]) {
+            out.push(d);
+            out.extend(d.arr_at(&["partitions"]));
+            out.extend(d.arr_at(&["label_partitions"]));
+        }
+    }
+    out
+}
+
+/// The whole disks that device DEV of dump V is on.
+fn disks_under(sys: &Sys, fam: Option<Family>, v: &Value, dev: &str) -> Vec<String> {
+    if fam.is_none() {
+        return crate::load::release::bases(&crate::blockdev::scan(sys), dev);
+    }
+    // (A GELI provider has its partition's name, and .eli.)
+    let dev = dev.strip_suffix(".eli").unwrap_or(dev);
+    let is = |x: &Value| x.get_str("name") == Some(dev);
+    v.arr_at(&["storage", "disks"])
+        .iter()
+        .filter(|d| {
+            is(d)
+                || d.arr_at(&["partitions"]).iter().any(is)
+                || d.arr_at(&["label_partitions"]).iter().any(is)
+        })
+        .filter_map(|d| d.get_str("name").map(str::to_string))
+        .collect()
+}
+
+/// Whether a dump may leave DISKS out, all of them (--exclude-disk).  Err:
+/// why not; empty where there is nothing to say of it (a loop device is no
+/// disk; on NetBSD, OpenBSD and illumos dump has no such option).
+fn may_leave_out(sys: &Sys, fam: Option<Family>, disks: &[String]) -> Result<(), String> {
+    use crate::other::freebsd;
+    let (taken, needed) = match fam {
+        None => (
+            super::choose_disks(sys, &[], disks).is_ok(),
+            super::needed_by_system(sys, disks, true),
+        ),
+        Some(Family::FreeBsd) => (
+            freebsd::choose_disks(sys, &[], disks).is_ok(),
+            freebsd::needed_by_system(sys, disks, true),
+        ),
+        Some(_) => (false, Vec::new()),
+    };
+    match needed.first() {
+        Some((d, why)) => Err(format!("{d} can't be left out: {why}")),
+        None if taken && !disks.is_empty() => Ok(()),
+        None => Err(String::new()),
+    }
+}
+
+/// What device D of dump V, named N, is in use for, where the dump shows it.
+fn in_use(v: &Value, n: &str, d: &Value) -> Option<String> {
+    let list = |k: &str| {
+        let l: Vec<&str> = d.arr_at(&[k]).iter().filter_map(Value::as_str).collect();
+        l.join(", ")
+    };
+    let (at, by, ty) = (list("mounted_at"), list("holders"), other_signature(d));
+    if !at.is_empty() {
+        Some(format!("{} mounted at {at}", ty.unwrap_or("a filesystem")))
+    } else if !by.is_empty() {
+        let ty = ty.map_or_else(String::new, |t| format!("{t}, "));
+        Some(format!("{ty}with {by} on it"))
+    } else if !d.arr_at(&["partitions"]).is_empty() {
+        Some("it has partitions".to_string())
+    } else {
+        let swaps = v.arr_at(&["storage", "swaps"]);
+        let swap = swaps.iter().any(|s| s.get_str("device") == Some(n));
+        swap.then(|| "active swap".to_string())
+    }
+}
+
+/// The first signature on device D other than ZFS's.
+fn other_signature(d: &Value) -> Option<&str> {
+    let c = d.get("content")?;
+    c.get_str("type")
+        .into_iter()
+        .chain(
+            c.arr_at(&["other_signatures"])
+                .iter()
+                .filter_map(Value::as_str),
+        )
+        .find(|t| *t != "zfs_member")
 }
 
 #[cfg(test)]

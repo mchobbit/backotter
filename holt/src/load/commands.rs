@@ -4845,14 +4845,17 @@ impl Builder<'_> {
             // both kinds left nothing is copied (`doubt`), lest a cheap key
             // file's cost guard the typed passphrase.  Nor with PBKDF2
             // keyslots of several hashes left: the strongest may be a key
-            // file's, and its hash one GRUB doesn't load.  With nothing to
-            // copy, PBKDF2 still, benchmarked here, and a note says so.
+            // file's, and its hash one GRUB doesn't load.  Nor when the
+            // keyslot left out has more iterations than the strongest left:
+            // the key file may hold the typed passphrase itself.  With
+            // nothing to copy, PBKDF2 still, benchmarked here, and a note
+            // says so.
             let grub = self.grub_reads_boot_through(&name);
             let file_slot = if grub { self.crypttab_key_file_slot(&open_as, &c) } else { None };
             let view = self.passphrase_cost_view(&name, &c, file_slot);
             let argon2 = if grub { self.grub_opens_argon2() } else { None };
             let (ks, doubt) = if grub {
-                match luks_grub_passphrase_keyslot(&view, argon2.is_some()) {
+                match luks_grub_passphrase_keyslot(&c, &view, argon2.is_some()) {
                     Ok(k) => (k, None),
                     Err(d) => (Value::Null, Some(d)),
                 }
@@ -4908,6 +4911,14 @@ impl Builder<'_> {
                             argon2.as_deref().unwrap_or_default(),
                             keyslots_called(&d.argon2),
                             keyslots_called(&d.pbkdf2)
+                        ));
+                    }
+                    if !d.stronger.is_empty() {
+                        why.push(format!(
+                            "{}, left out as a key file's (as the dump found, or crypttab's key-slot= says), {} more iterations than {}, the most of the others: the key file may hold the typed passphrase itself, and the others be other keys', whose cost may be far below what a typed passphrase needs and isn't copied",
+                            d.stronger.join(", "),
+                            if d.stronger.len() == 1 { "has" } else { "have" },
+                            d.strongest
                         ));
                     }
                     if !d.hashes.is_empty() {
@@ -15658,6 +15669,12 @@ pub(crate) struct KeyslotDoubt {
     /// Each PBKDF2 keyslot and its hash, in words ("keyslot 1 sha512"), when
     /// they don't all have the same; else empty.
     hashes: Vec<String>,
+    /// The PBKDF2 keyslots left out as key files' that have more iterations
+    /// than the one whose cost would be copied else, each with its own
+    /// ("keyslot 0 (400000 iterations)").
+    stronger: Vec<String>,
+    /// That one, in the same words.
+    strongest: String,
 }
 
 /// The keyslot a new passphrase that GRUB asks for copies the cost of
@@ -15673,17 +15690,26 @@ pub(crate) struct KeyslotDoubt {
 /// file's that nothing places, far cheaper than a typed passphrase needs:
 /// Err, no cost copied.  Err too, whatever GRUB's version, with PBKDF2
 /// keyslots of several hashes in VIEW: the one with the most iterations may
-/// be a key file's, and GRUB may not open a keyslot by its hash.
-pub(crate) fn luks_grub_passphrase_keyslot(view: &Value, argon2: bool) -> Result<Value, KeyslotDoubt> {
-    let of = |is: fn(&str) -> bool| -> Vec<Value> {
-        luks_untokened_keyslots(view)
+/// be a key file's, and GRUB may not open a keyslot by its hash.  And Err
+/// when a PBKDF2 keyslot of C, the whole LUKS2 content, that VIEW leaves out
+/// has more iterations than the one it would be: a key file can hold the
+/// typed passphrase itself, the keyslots left then being other keys', at any
+/// cost.  Its hash counts among the several then.
+pub(crate) fn luks_grub_passphrase_keyslot(
+    c: &Value,
+    view: &Value,
+    argon2: bool,
+) -> Result<Value, KeyslotDoubt> {
+    let of = |c: &Value, is: fn(&str) -> bool| -> Vec<Value> {
+        luks_untokened_keyslots(c)
             .into_iter()
             .filter(|k| s(k, "type").is_none_or(|t| t == "luks2"))
             .filter(|k| s(k, "kdf").as_deref().is_some_and(is))
             .collect()
     };
-    let all = of(|d| d == "pbkdf2");
-    let Some((_, strongest)) = all
+    let pbkdf2 = |d: &str| d == "pbkdf2";
+    let left = of(view, pbkdf2);
+    let Some((_, strongest)) = left
         .iter()
         .enumerate()
         .max_by_key(|(i, k)| (num(k, "kdf_iterations").unwrap_or(0), std::cmp::Reverse(*i)))
@@ -15691,12 +15717,21 @@ pub(crate) fn luks_grub_passphrase_keyslot(view: &Value, argon2: bool) -> Result
         return Ok(Value::Null);
     };
     let id = |k: &Value| s(k, "id").unwrap_or_else(|| "?".into());
-    let costly = if argon2 { of(|d| d.starts_with("argon2")) } else { Vec::new() };
+    let costly = if argon2 { of(view, |d| d.starts_with("argon2")) } else { Vec::new() };
     let hash = |k: &Value| s(k, "kdf_hash");
-    let mixed = all.iter().any(|k| hash(k) != hash(&all[0]));
-    if costly.is_empty() && !mixed {
+    let several = |v: &[Value]| v.iter().any(|k| hash(k) != hash(&v[0]));
+    let its = |k: &Value| num(k, "kdf_iterations");
+    let copied = costly.is_empty() && !several(&left);
+    let mut stronger = of(c, pbkdf2);
+    stronger.retain(|k| copied && !left.contains(k) && its(strongest).is_some_and(|m| its(k).is_some_and(|n| n > m)));
+    if copied && stronger.is_empty() {
         return Ok(strongest.clone());
     }
+    // The PBKDF2 ones that may be the passphrase's, in the dump's order.
+    let mut all = of(c, pbkdf2);
+    all.retain(|k| left.contains(k) || stronger.contains(k));
+    let mixed = several(&all);
+    let costs = |k: &Value| format!("{} ({} iterations)", keyslots_called(&[id(k)]), its(k).unwrap_or(0));
     let named = |k: &Value| {
         let h = hash(k).unwrap_or_else(|| "not recorded".into());
         format!("{} {h}", keyslots_called(&[id(k)]))
@@ -15705,6 +15740,8 @@ pub(crate) fn luks_grub_passphrase_keyslot(view: &Value, argon2: bool) -> Result
         argon2: costly.iter().map(id).collect(),
         pbkdf2: all.iter().map(id).collect(),
         hashes: if mixed { all.iter().map(named).collect() } else { Vec::new() },
+        stronger: stronger.iter().map(costs).collect(),
+        strongest: costs(strongest),
     })
 }
 

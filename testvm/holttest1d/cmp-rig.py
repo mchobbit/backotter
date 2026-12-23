@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The fsmeta/judge comparisons' rigs' host side (the user's of 2026-12-23):
-cmp-loop.sh's (case 01-L) and cmp-blkdebug.sh's (case 07-R).  Each judges
+cmp-loop.sh's (case 01-L) and cmp-blkdebug.sh's (case 07-R), and R11's ht1
+runs on debian13-zfs (~/backotter-work/r10-r11-cmp/R11.md).  Each judges
 the records its rig left in OUT, so a verdict can be had again from them
 alone, on any machine:
 
@@ -19,6 +20,10 @@ alone, on any machine:
       HARNESS line each, then "RESULT: ..."; exit 0 PASS, 1 anything else
   cmp-rig.py blkdebug OUT
       cmp-blkdebug.sh's, the same way (below, "blkdebug")
+  cmp-rig.py r11 RUN_DIR --side base|fix --case a|c|s [--other RUN_DIR]
+      an ht1 run of R11 (its guest dir: report.txt, logs/, dumps/) judged the
+      same way (below, "r11"); --other, the other side's run, adds the sides'
+      zfs create lines compared (R11-A)
 
 loop: OUT/case (rawvol-A or rawvol-B), OUT/sides (a side's name a line, the
 first the one whose dump the backup was made from), OUT/harness.txt (the
@@ -58,6 +63,35 @@ rejected (and 07-B stopped) when fix stores an image for it, or neither dump
 has the disk.  base's object and warnings are NOTE lines, whatever they are;
 so are the ESP boot's.  The partitions' objects go to OUT/shape-SIDE.json
 (07-B's inputs).
+
+r11: RUN_DIR's report.txt (its RESULT and load lines), logs/probe-src.txt and
+probe-dst.txt (probe/zfs-r11-probe.sh's, by HT_PROBE), logs/judge.txt and
+fsjudge.txt, logs/source-dump.err, logs/rebuild-dry-partition.err,
+rebuild-format.err and rebuild-load.log (the zfs create lines, also of the
+stages' .out and .err), dumps/src.json and src-other.json (HT_SOURCE_REDUMP's
+other=, the other side's bko-holt on the same boot).  What each must show is
+R11.md's section 6:
+  case a, fix: ht1 PASS; every PROP of the source's probe the restored one's,
+    hex for hex; sparse and sparse16k refreservation none (default) on both,
+    thick the same local value, thinafter local none; ENC the same, the vault
+    aes-256-gcm, keyed and mounted; the blob's sha256 the same.
+  case a, base: ht1's only FAIL the dumps'; PROP the source's but bko:tab and
+    bko:mix cut at their first tab (kid's inherited ones too), kid's bko:own
+    "k", bko:nl (props, kid, sparse) and bko:trail missing, and sparse and
+    sparse16k with a local refreservation; judge.py's DIFFs only those
+    refreservations and the cut sources.
+  case a, both: fsmeta 0; the dumps of the source differ in storage only in
+    props', kid's and sparse's properties; with --other, the sides' zfs create
+    lines differ only for sparse, sparse16k, props and kid.
+  case c, fix: one dump warning naming rpool/r11/out, not vault/inroot; the dry
+    run exits 4 with one zfs-2 problem, out's, names no vault/inroot and asks
+    no key; the partition stage exits 4 and load ran no command.  ht1's FAIL
+    is by design.
+  case c, base (HT_THROUGH=format): no warning, no refusal through format;
+    rpool/r11/out made with no -o encryption, vault/inroot made.
+  case s: fix's format exits 0, big made -s -V 68719476736; base's fails with
+    "out of space", big made -V 68719476736 with no -s.
+The JSON view (zfs get -j) is a NOTE, as are ht1's RESULT for case c and s.
 """
 
 from __future__ import annotations
@@ -66,6 +100,7 @@ import json
 import os
 import re
 import sys
+from collections import Counter
 
 STAGES = ("partition", "assemble", "format", "mount", "restore", "boot", "close")
 
@@ -462,6 +497,388 @@ def judge_blkdebug(out):
     return v.result()
 
 
+# --- r11 --------------------------------------------------------------------------------
+
+R11 = "rpool/r11"
+R11_MARK = "key of rpool/r11/vault"
+R11_ZFS2 = ("ZFS dataset rpool/r11/out (a clone of rpool/r11/vault/data@r11) "
+            "is encrypted with the key of rpool/r11/vault")
+
+
+def r11_hex(s):
+    """A value as the probe gives it: its bytes and zfs get's newline, in hex."""
+    return s.encode().hex() + "0a"
+
+
+def r11_probe(path):
+    """probe/zfs-r11-probe.sh's file: {"prop": {(ds, prop): (source, hex)}, "zvol" and
+    "enc": {(ds, prop): (value, source)}, "file": {path: sha256}, "json": text or None,
+    "end": the END PROBE line seen, "none": its NONE line}; None when it isn't there."""
+    t = read(path)
+    if t is None:
+        return None
+    p = {"prop": {}, "zvol": {}, "enc": {}, "file": {}, "json": None, "end": False, "none": False}
+    for line in t.splitlines():
+        f = line.split("\t")
+        if f[0] == "PROP" and len(f) == 5:
+            p["prop"][(f[1], f[2])] = (f[3], f[4])
+        elif f[0] in ("ZVOL", "ENC") and len(f) == 5:
+            p[f[0].lower()][(f[1], f[2])] = (f[3], f[4])
+        elif f[0] == "FILE" and len(f) == 3:
+            p["file"][f[1]] = f[2]
+        elif f[0] == "JSON" and len(f) >= 2:
+            p["json"] = None if f[1:] == ["none"] else "\t".join(f[1:])
+        elif f[0] == "NONE":
+            p["none"] = True
+        elif line == "END PROBE":
+            p["end"] = True
+    return p
+
+
+def r11_props_want(base):
+    """{(ds, prop): (source, hex) or None (no such line)}: what the restored system's
+    probe must say for the r11 user properties that differ by side.  FIX: the source's
+    (None here: the probes are compared whole).  BASE (dd38f811's splitn(4) parser): a
+    value cut at its first tab, a value with a newline dropped."""
+    if not base:
+        return {}
+    P, K, S = f"{R11}/props", f"{R11}/props/kid", f"{R11}/sparse"
+    inh = f"inherited from {P}"
+    return {
+        (P, "bko:tab"): ("local", r11_hex("a")), (K, "bko:tab"): (inh, r11_hex("a")),
+        (P, "bko:mix"): ("local", r11_hex("x")), (K, "bko:mix"): (inh, r11_hex("x")),
+        (K, "bko:own"): ("local", r11_hex("k")),
+        (P, "bko:nl"): None, (K, "bko:nl"): None, (S, "bko:nl"): None,
+        (P, "bko:trail"): None, (K, "bko:trail"): None,
+    }
+
+
+def r11_nores(v):
+    return v in ("0", "none")
+
+
+def r11_report(run):
+    """report.txt's lines, its RESULT, and {stage name: exit} of its load lines."""
+    lines = (read(os.path.join(run, "report.txt")) or "").splitlines()
+    res = next((x for x in reversed(lines) if x.startswith("RESULT: ")), None)
+    rcs = {}
+    for x in lines:
+        m = re.match(r"^PASS load (\S+) \(exit (\d+)\)$", x) or re.match(r"^FAIL load (\S+): exit (\d+), want \d+", x)
+        if m:
+            rcs[m.group(1)] = int(m.group(2))
+    return lines, res, rcs
+
+
+def r11_creates(run):
+    """The zfs create (and clone) lines of the rebuild's records: load's log and the stages' output."""
+    out = []
+    logs = os.path.join(run, "logs")
+    names = ["rebuild-load.log"] + [f"rebuild-{s}.{e}" for s in STAGES for e in ("out", "err")]
+    for n in names:
+        for line in (read(os.path.join(logs, n)) or "").splitlines():
+            if re.search(r"\bzfs (create|clone)\b", line):
+                out.append(line.strip())
+    return out
+
+
+def r11_names(line):
+    return [w for w in line.replace("'", " ").replace('"', " ").split() if w.startswith(R11)]
+
+
+def r11_vol(line):
+    """(sparse, size) of a zfs create line's -s and -V flags (size None with no -V)."""
+    w = line.split()
+    size = w[w.index("-V") + 1] if "-V" in w[:-1] else None
+    return "-s" in w, size
+
+
+def r11_dataset_of(line):
+    """The dataset a zfs create line makes: its last rpool/r11 word."""
+    w = r11_names(line)
+    return w[-1] if w else None
+
+
+def r11_ds_index(*dumps):
+    """{index: name} of the dumps' storage.zfs.tools.datasets (the first dump's name wins)."""
+    out = {}
+    for d in dumps:
+        if not isinstance(d, dict):
+            continue
+        for i, x in enumerate((((d.get("storage") or {}).get("zfs") or {}).get("tools") or {}).get("datasets") or []):
+            out.setdefault(i, (x or {}).get("name"))
+    return out
+
+
+R11_DS_PROP = re.compile(r"^storage\.zfs\.tools\.datasets\.(\d+)\.properties\.(.+?)(?:\.(?:value|source))?$")
+
+
+def r11_judge_diffs(v, run, side):
+    """judge.py's DIFF lines (logs/judge.txt): FIX none; BASE only the refreservation load
+    gave BASE's sparse zvols and the sources BASE's dump cut (bko:tab, bko:mix, kid's bko:own)."""
+    t = read(os.path.join(run, "logs", "judge.txt"))
+    if t is None:
+        v.bad(f"{side}: no logs/judge.txt (the run stopped before its verify)")
+        return
+    diffs = [x[5:] for x in t.splitlines() if x.startswith("DIFF ")]
+    if side == "fix":
+        v.check(not diffs, f"fix: judge.py, {len(diffs)} DIFF lines" + (f": {diffs[0][:160]}" if diffs else ""))
+        return
+    names = r11_ds_index(load_json(os.path.join(run, "dumps", "src.json")), load_json(os.path.join(run, "dumps", "dst.json")))
+    allowed = {(f"{R11}/sparse", "refreservation"), (f"{R11}/sparse16k", "refreservation"),
+               (f"{R11}/props", "bko:tab"), (f"{R11}/props", "bko:mix"), (f"{R11}/props/kid", "bko:own")}
+    seen, other = set(), []
+    for d in diffs:
+        m = R11_DS_PROP.match(d.split(": ", 1)[0])
+        who = (names.get(int(m.group(1))), m.group(2)) if m else None
+        if who in allowed:
+            seen.add(who)
+        else:
+            other.append(d)
+    v.check(not other, f"base: judge.py's DIFF lines are only the sparse zvols' refreservation and the cut sources "
+            f"({len(diffs)} DIFF lines, {len(other)} others)" + (f": {other[0][:160]}" if other else ""))
+    missing = sorted(allowed - seen)
+    if missing:
+        v.note(f"base: judge.py didn't name {', '.join(f'{d} {p}' for d, p in missing)} (the probe is the oracle)")
+
+
+def r11_fsjudge(v, run, side):
+    t = read(os.path.join(run, "logs", "fsjudge.txt"))
+    if t is None:
+        v.bad(f"{side}: no logs/fsjudge.txt (the run stopped before fsmeta's judge)")
+        return
+    d = [x for x in t.splitlines() if x.startswith("DIFF")]
+    v.check(not d, f"{side}: judge.py fs, {len(d)} DIFF lines" + (f": {d[0][:160]}" if d else ""))
+
+
+def r11_redump(v, run, side):
+    """src.json against src-other.json (the other side's bko-holt, the same boot): only the
+    r11 datasets with a tab or newline value differ, and only in their properties."""
+    a = load_json(os.path.join(run, "dumps", "src.json"))
+    b = load_json(os.path.join(run, "dumps", "src-other.json"))
+    if not isinstance(a, dict) or not isinstance(b, dict):
+        v.rig(f"{side}: no dumps/{'src.json' if not isinstance(a, dict) else 'src-other.json'} (HT_SOURCE_REDUMP=other=...)")
+        return
+    fa, fb = flat(a), flat(b)
+    diff = sorted(k for k in set(fa) | set(fb) if fa.get(k, "<absent>") != fb.get(k, "<absent>"))
+    names = r11_ds_index(a, b)
+    want = {f"{R11}/props", f"{R11}/props/kid", f"{R11}/sparse"}
+    zfs, other, hit = [], [], set()
+    for k in diff:
+        m = re.match(r"^storage\.zfs\.tools\.datasets\.(\d+)\.properties\.", k)
+        if m and names.get(int(m.group(1))) in want:
+            hit.add(names.get(int(m.group(1))))
+        elif k.startswith("storage."):
+            zfs.append(k)
+        else:
+            other.append(k)
+    v.check(not zfs, f"{side}: dump identity: src.json and src-other.json differ in storage only in the properties of "
+            f"{', '.join(sorted(want))} ({len(diff)} fields differ, {len(zfs)} others in storage)"
+            + (f": {', '.join(zfs[:4])}" if zfs else ""))
+    v.check(hit == want, f"{side}: dump identity: the properties of {', '.join(sorted(want))} differ between the sides "
+            f"(they do for {', '.join(sorted(hit)) or 'none'})")
+    if other:
+        v.note(f"{side}: dump identity: outside storage, {len(other)} fields differ: {', '.join(other[:6])}{' ...' if len(other) > 6 else ''}")
+
+
+def r11_case_a(v, run, side, other):
+    src = r11_probe(os.path.join(run, "logs", "probe-src.txt"))
+    dst = r11_probe(os.path.join(run, "logs", "probe-dst.txt"))
+    for name, p in (("probe-src", src), ("probe-dst", dst)):
+        if p is None:
+            (v.rig if name == "probe-src" else v.bad)(f"{side}: no logs/{name}.txt")
+        elif not p["end"]:
+            v.rig(f"{side}: logs/{name}.txt has no END PROBE line (cut short)")
+        elif p["none"]:
+            (v.rig if name == "probe-src" else v.bad)(f"{side}: logs/{name}.txt: no {R11}")
+    if src is None or dst is None or not src["end"] or not dst["end"] or src["none"] or dst["none"]:
+        return
+    P = f"{R11}/props"
+    if src["prop"].get((P, "bko:tab")) != ("local", r11_hex("a\tb c")):
+        v.rig(f"{side}: the source's probe has no {P} bko:tab of a<TAB>b c: the prep didn't make what R11-A tests")
+        return
+    # PROP: the restored system's properties against the source's.
+    want = r11_props_want(side == "base")
+    bad = []
+    for k in sorted(set(src["prop"]) | set(dst["prop"])):
+        s, d = src["prop"].get(k), dst["prop"].get(k)
+        if k in want:
+            if d != want[k]:
+                bad.append(f"{k[0]} {k[1]}: {d}, want {want[k]}")
+        elif side == "base" and k in ((f"{R11}/sparse", "refreservation"), (f"{R11}/sparse16k", "refreservation")):
+            if s is not None or d is None or d[0] != "local":
+                bad.append(f"{k[0]} {k[1]}: source's {s}, restored {d}, want none and local")
+        elif s != d:
+            bad.append(f"{k[0]} {k[1]}: source's {s}, restored {d}")
+    what = "the source's, hex for hex (kid's inherited ones too)" if side == "fix" else \
+        "the source's but for BASE's cut and dropped values and its sparse zvols' refreservation"
+    v.check(not bad, f"{side}: PROP: {len(dst['prop'])} restored properties under {R11}, {what}"
+            + (f"; {len(bad)} differ: {'; '.join(bad[:4])}" if bad else ""))
+    # ZVOL
+    zb = []
+    for z in ("sparse", "sparse16k"):
+        ds = f"{R11}/{z}"
+        s, d = src["zvol"].get((ds, "refreservation")), dst["zvol"].get((ds, "refreservation"))
+        if not (s and r11_nores(s[0]) and s[1] == "default"):
+            zb.append(f"{z}: source's refreservation {s}, want none, default")
+        if side == "fix" and not (d and r11_nores(d[0]) and d[1] == "default"):
+            zb.append(f"{z}: restored refreservation {d}, want none, default")
+        if side == "base" and not (d and d[1] == "local" and d[0].isdigit() and int(d[0]) > 0):
+            zb.append(f"{z}: restored refreservation {d}, want local, about volsize (BASE makes it thick)")
+    s, d = src["zvol"].get((f"{R11}/thick", "refreservation")), dst["zvol"].get((f"{R11}/thick", "refreservation"))
+    if not (s and s[1] == "local" and s == d):
+        zb.append(f"thick: refreservation source's {s}, restored {d}, want the same local value")
+    s, d = src["zvol"].get((f"{R11}/thinafter", "refreservation")), dst["zvol"].get((f"{R11}/thinafter", "refreservation"))
+    if not (s and d and r11_nores(s[0]) and r11_nores(d[0]) and s[1] == d[1] == "local"):
+        zb.append(f"thinafter: refreservation source's {s}, restored {d}, want none, local")
+    for k in sorted(set(src["zvol"]) | set(dst["zvol"])):
+        if k[1] != "refreservation" and src["zvol"].get(k) != dst["zvol"].get(k):
+            zb.append(f"{k[0]} {k[1]}: source's {src['zvol'].get(k)}, restored {dst['zvol'].get(k)}")
+    v.check(not zb, f"{side}: ZVOL: {len({k[0] for k in dst['zvol']})} zvols' sizes and reservations as {side.upper()} should make them"
+            + (f"; {'; '.join(zb[:4])}" if zb else ""))
+    # ENC and FILE
+    eb = [f"{k[0]} {k[1]}: source's {src['enc'].get(k)}, restored {dst['enc'].get(k)}"
+          for k in sorted(set(src["enc"]) | set(dst["enc"])) if src["enc"].get(k) != dst["enc"].get(k)]
+    for ds in (f"{R11}/vault", f"{R11}/vault/data"):
+        got = {p: (dst["enc"].get((ds, p)) or ("?",))[0] for p in ("encryption", "encryptionroot", "keystatus", "mounted")}
+        if got != {"encryption": "aes-256-gcm", "encryptionroot": f"{R11}/vault", "keystatus": "available", "mounted": "yes"}:
+            eb.append(f"{ds} restored {got}")
+    v.check(not eb, f"{side}: ENC: encryption, keys and mounts the source's, the vault aes-256-gcm, keyed and mounted"
+            + (f"; {'; '.join(eb[:4])}" if eb else ""))
+    f = "/r11/vault/data/blob"
+    s, d = src["file"].get(f), dst["file"].get(f)
+    v.check(s not in (None, "missing") and s == d, f"{side}: FILE: {f}'s sha256 the source's ({s} -> {d})")
+    # JSON: a second view, information only.
+    js = []
+    for name, p in (("source", src), ("restored", dst)):
+        j = None
+        try:
+            j = json.loads(p["json"]) if p["json"] else None
+        except ValueError:
+            pass
+        js.append({ds: {k: (x or {}).get("value") for k, x in ((o or {}).get("properties") or {}).items() if k.startswith("bko:")}
+                   for ds, o in ((j or {}).get("datasets") or {}).items()} if isinstance(j, dict) else None)
+    if js[0] is None or js[1] is None:
+        v.note(f"{side}: JSON: zfs get -j {'not on both sides' if js[0] is None or js[1] is None else ''} (information only)")
+    else:
+        v.note(f"{side}: JSON: the bko: user properties by zfs get -j {'agree' if js[0] == js[1] else 'differ'} (information only)")
+    r11_judge_diffs(v, run, side)
+    r11_fsjudge(v, run, side)
+    r11_redump(v, run, side)
+    if other is not None:
+        r11_sides(v, run, side, other)
+
+
+def r11_sides(v, run, side, other):
+    """The two sides' zfs create lines: only those of the sparse zvols (-s) and of the
+    datasets whose bko: values BASE cuts or drops (props, props/kid, sparse) differ."""
+    a, b = r11_creates(run), r11_creates(other)
+    if not a or not b:
+        v.note(f"{side}: no zfs create lines to compare with {other} ({len(a)} here, {len(b)} there)")
+        return
+    ca, cb = Counter(a), Counter(b)
+    diff = sorted((ca - cb) + (cb - ca))
+    want = {f"{R11}/sparse", f"{R11}/sparse16k", f"{R11}/props", f"{R11}/props/kid"}
+    odd = [x for x in diff if r11_dataset_of(x) is not None and r11_dataset_of(x) not in want]
+    unk = [x for x in diff if r11_dataset_of(x) is None]
+    hit = {r11_dataset_of(x) for x in diff} & want
+    if unk:
+        v.note(f"{side}: {len(unk)} differing zfs create lines name no {R11} dataset (a value's newline cuts the line?): {unk[0][:120]}")
+    v.check(not odd, f"{side}: the sides' zfs create lines differ only for {', '.join(sorted(want))} "
+            f"({len(diff)} lines differ, {len(odd)} others)" + (f": {odd[0][:160]}" if odd else ""))
+    if hit != want:
+        v.note(f"{side}: the sides' zfs create lines differ for {', '.join(sorted(hit)) or 'none'} of {', '.join(sorted(want))}")
+
+
+def r11_case_c(v, run, side, rcs):
+    err = read(os.path.join(run, "logs", "source-dump.err"))
+    if err is None:
+        v.rig(f"{side}: no logs/source-dump.err (the source's dump didn't run)")
+        return
+    marks = [x for x in err.splitlines() if R11_MARK in x]
+    dw = 0
+    d = load_json(os.path.join(run, "dumps", "src.json"))
+    if isinstance(d, dict):
+        dw = sum(1 for x in flat({"w": d.get("warnings")}).values() if isinstance(x, str) and R11_MARK in x)
+    creates = r11_creates(run)
+    if side == "fix":
+        v.check(len(marks) == 1 and f"{R11}/out" in marks[0] and f"{R11}/vault/inroot" not in marks[0],
+                f"fix: the source's dump warns once of '{R11_MARK}', naming {R11}/out, not vault/inroot "
+                f"({len(marks)} lines on stderr{': ' + marks[0][:160] if marks else ''}; {dw} in the dump's warnings)")
+        de = read(os.path.join(run, "logs", "rebuild-dry-partition.err"))
+        if de is None or "dry-partition" not in rcs:
+            v.bad("fix: the dry run has no record (logs/rebuild-dry-partition.err, its report line)")
+        else:
+            z2 = [x for x in de.splitlines() if "is encrypted with the key of" in x]
+            v.check(rcs["dry-partition"] == 4 and len(z2) == 1 and R11_ZFS2 in z2[0],
+                    f"fix: the dry run exits 4 ({rcs['dry-partition']}) with exactly one zfs-2 problem, {R11}/out's "
+                    f"({len(z2)} lines{': ' + z2[0][:160] if z2 else ''})")
+            v.check(f"{R11}/vault/inroot" not in de, "fix: the dry run doesn't name vault/inroot (a clone inside its root)")
+            v.check(not re.search(r"(?i)key.?needed", de), "fix: the dry run asks for no key (HT_GUEST_KEY gave it)")
+        v.check(rcs.get("partition") == 4, f"fix: the partition stage exits 4 too ({rcs.get('partition')})")
+        ll = read(os.path.join(run, "logs", "rebuild-load.log"))
+        cmds = [x for x in (ll or "").splitlines() if x.strip() and not x.startswith("====")]
+        v.check(not cmds, f"fix: no command in load's log (logs/rebuild-load.log{'' if ll is not None else ', not there'})"
+                + (f": {cmds[0][:160]}" if cmds else ""))
+        lines = (read(os.path.join(run, "report.txt")) or "").splitlines()
+        if any(x.startswith("FAIL a refusal or the dry run wrote") for x in lines):
+            v.bad("fix: a refusal or the dry run wrote to a disk (report.txt)")
+        elif any(x.startswith("PASS the refusals and the dry run left") for x in lines):
+            v.ok("fix: the edges check before the stages: nothing written")
+        else:
+            v.note("fix: report.txt has no edges check line")
+        return
+    v.check(not marks and not dw, f"base: no warning of '{R11_MARK}' ({len(marks)} on stderr, {dw} in the dump's warnings)")
+    for st in ("dry-partition", "partition", "assemble", "format"):
+        v.check(rcs.get(st) == 0, f"base: load {st} exit {rcs.get(st)}, want 0 (no refusal)")
+    out = [x for x in creates if r11_dataset_of(x) == f"{R11}/out"]
+    v.check(bool(out) and all("encryption" not in x for x in out),
+            f"base: {R11}/out made with no -o encryption ({out[0][:160] if out else 'no zfs create line names it'}): its files would go in clear")
+    v.check(any(r11_dataset_of(x) == f"{R11}/vault/inroot" for x in creates), f"base: {R11}/vault/inroot made under its root")
+
+
+def r11_case_s(v, run, side, rcs):
+    big = [x for x in r11_creates(run) if r11_dataset_of(x) == f"{R11}/big"]
+    v.check(rcs.get("dry-partition") == 0, f"{side}: the dry run exits {rcs.get('dry-partition')}, want 0")
+    if side == "fix":
+        v.check(rcs.get("format") == 0, f"fix: the format stage exits {rcs.get('format')}, want 0")
+        v.check(any(r11_vol(x) == (True, "68719476736") for x in big),
+                f"fix: {R11}/big made sparse: zfs create -s -V 68719476736 ({big[0][:160] if big else 'no line names it'})")
+        return
+    fe = (read(os.path.join(run, "logs", "rebuild-format.err")) or "") + (read(os.path.join(run, "logs", "rebuild-load.log")) or "")
+    v.check(rcs.get("format") not in (None, 0) and "out of space" in fe,
+            f"base: the format stage fails (exit {rcs.get('format')}) with 'out of space' ({'said' if 'out of space' in fe else 'not said'})")
+    v.check(any(r11_vol(x) == (False, "68719476736") for x in big),
+            f"base: {R11}/big made thick: zfs create -V 68719476736 with no -s ({big[0][:160] if big else 'no line names it'})")
+
+
+def judge_r11(run, side, case, other=None):
+    v = Verdict()
+    if side not in ("base", "fix") or case not in ("a", "c", "s"):
+        v.rig(f"side '{side}' (base or fix), case '{case}' (a, c or s)")
+        return v.result()
+    lines, res, rcs = r11_report(run)
+    if res is None:
+        v.rig(f"{side}: {run}/report.txt has no RESULT line (the run hasn't ended)")
+        return v.result()
+    v.note(f"{side}: ht1's own {res}")
+    if case == "a":
+        if side == "fix":
+            v.check(res == "RESULT: PASS", f"fix: ht1's RESULT is PASS ({res})")
+        else:
+            fails = [x for x in lines if x.startswith("FAIL ")]
+            odd = [x for x in fails if not x.startswith("FAIL the dumps differ")]
+            v.check(res.startswith("RESULT: FAIL") and fails and not odd,
+                    f"base: ht1's only FAILs are the dumps' differences ({len(fails)} FAIL lines)" + (f": {odd[0][:160]}" if odd else ""))
+        r11_case_a(v, run, side, other)
+    elif case == "c":
+        if side == "fix":
+            v.note("fix: ht1's RESULT is FAIL by design (the refusal); this verdict is cmp-rig's")
+        r11_case_c(v, run, side, rcs)
+    else:
+        r11_case_s(v, run, side, rcs)
+    return v.result()
+
+
 def main(argv):
     if len(argv) >= 2 and argv[0] == "raws":
         lo, rest = [], argv[2:]
@@ -479,6 +896,18 @@ def main(argv):
         return 0
     if len(argv) == 2 and argv[0] in ("loop", "blkdebug"):
         lines, rc = (judge_loop if argv[0] == "loop" else judge_blkdebug)(argv[1])
+        print("\n".join(lines))
+        return rc
+    if len(argv) >= 6 and argv[0] == "r11":
+        run, opts, rest = argv[1], {}, argv[2:]
+        while rest:
+            if rest[0] not in ("--side", "--case", "--other") or len(rest) < 2 or rest[0] in opts:
+                raise SystemExit("usage: cmp-rig.py r11 RUN_DIR --side base|fix --case a|c|s [--other RUN_DIR]")
+            opts[rest[0]] = rest[1]
+            rest = rest[2:]
+        if "--side" not in opts or "--case" not in opts:
+            raise SystemExit("usage: cmp-rig.py r11 RUN_DIR --side base|fix --case a|c|s [--other RUN_DIR]")
+        lines, rc = judge_r11(run, opts["--side"], opts["--case"], opts.get("--other"))
         print("\n".join(lines))
         return rc
     print(__doc__.split("\n\n")[1], file=sys.stderr)

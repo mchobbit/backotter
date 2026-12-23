@@ -78,6 +78,7 @@
 /bkoscratch/holttest1d/*-bin	leftover	days=7	archive-then-delete	attic	*	a run's own bko-holt build
 /bkoscratch/holttest1d/build-holt-*	leftover	days=7	archive-then-delete	attic
 /bkoscratch/holttest1d/*	record	days=2,faildays=7	archive-then-delete	results	*	t2h-* and hand runs: 2 days when every guest dir's report.txt (earlier attempts' GUEST.N too) ends RESULT: PASS, else 7
+/mnt/bko-ram/holttest1d/cmpt20-*	record	-	report	-	*	the fsmeta/judge comparisons' RAM work (~/backotter-work/cmp-top20, 2026-12-23): cmp-loop.sh's and cmp-blkdebug.sh's WORK (cmpt20-01-A, cmpt20-07r), stick-backup-qemu.py's WORK_DIR for 01-Q (cmpt20-01q-SIDE) and the cmpt20-* ht1 runs' R; listed only: /mnt/bko-ram is protected (cmp-loop.sh and cmp-blkdebug.sh delete WORK at their end unless CMP_KEEP=1, stick-backup-qemu.py each case's disks; an ht1 run's records go to /bkoscratch/holttest1d, a dead one's by ht1-lib.sh --sweep)
 /bkoscratch/test2/failed/*	record	days=14	archive-then-delete	results
 /bkoscratch/test2/guest-dumps/*	record	days=7	archive-then-delete	results
 /bkoscratch/test2/diag/*	record	days=7	archive-then-delete	results

@@ -1967,7 +1967,10 @@ Linux later).  Built 2026-12-09 (GN10):
   crypttab): a root whose LUKS2 header has a `systemd-tpm2` token is
   recorded own (`NAME:UUID:tpm2`), and each boot must prove it: its
   `systemd-cryptsetup@NAME` journal says "TPM2 token unlocks volume"
-  (`unlock_how T`), else the run is attended (`UNLOCK=attended`).
+  (`unlock_how T`), else the run is attended (`UNLOCK=attended`).  With
+  no record (bs1-adopt's `luks-unlock` missing, as on x13 2026-12-18), the
+  same journal line still makes the volume own, and the mode own when every
+  volume has it.
 - **Phase 1** refuses while an update waits for its reboot, a slot is half
   written, a newer UKI waits for its first good boot, a one-shot entry is
   set, or systemd-sysupdate or fwupd is at work (`bs1-sysupdate preflight`,

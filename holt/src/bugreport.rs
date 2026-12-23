@@ -1075,7 +1075,7 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
         let red = r.value(v);
         let red_text = red.pretty();
         let ro = redacted_opts(o, &r);
-        let (code, out, err) = load::run(&ro, &red_text, sys);
+        let (code, out, err) = load::run_or_panicked(&ro, &red_text, sys);
         let shown_args = run.as_ref().map(|x| plan_args(&x.args)).unwrap_or_default();
         let mut body = format!(
             "bko-holt load {} -- exit {code}\n",
@@ -1088,7 +1088,7 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
         let (code0, out0, err0) = if a.no_redact {
             (code, out.clone(), err.clone())
         } else {
-            load::run(o, text, sys)
+            load::run_or_panicked(o, text, sys)
         };
         if a.no_redact {
             body += &(out + &err);
@@ -1123,7 +1123,9 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
         // as --map instead.
         let mut how = String::new();
         if so.maps.is_empty() && !a.no_redact {
-            so.maps = load::disk_pairs(o, text, sys)
+            // (Where this panics, the plan above has, and says why.)
+            so.maps = load::caught(|| load::disk_pairs(o, text, sys))
+                .unwrap_or_default()
                 .into_iter()
                 .map(|(src, t)| (r.text(&src), t))
                 .collect();
@@ -1138,7 +1140,7 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
                 );
             }
         }
-        let (code, out, err) = load::run(&so, &red_text, sys);
+        let (code, out, err) = load::run_or_panicked(&so, &red_text, sys);
         parts.push(Part {
             title: "status of the target disks (--only status)".into(),
             body: Body::Text(format!("exit {code}\n{how}{out}{err}")),
@@ -1934,6 +1936,49 @@ mod tests {
         let b = build(&sys, &a, "2026-11-07T03:42:00Z");
         assert!(b.text.contains("alice-pc") && b.text.contains("NOT redacted"));
         assert!(!b.text.contains("==== redaction"));
+    }
+
+    /// A run whose plan panics, and panics again here: the report is made
+    /// all the same, with the panic's words where the plan would be.
+    #[test]
+    fn a_plan_that_panics_is_in_the_report() {
+        /// Panics at what only a load run asks.
+        struct Panics;
+        impl crate::sys::Runner for Panics {
+            fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+                assert!(
+                    prog != "zpool" || args != ["list", "-H", "-o", "name,altroot"],
+                    "no slot 7 on alice-pc"
+                );
+                None
+            }
+        }
+        let t = Tree::new("report-bug-panic");
+        t.debian13();
+        let layout = load::layout::sample::bios_mbr().replace("\"deb13\"", "\"alice-pc\"");
+        t.file("/srv/l/layout.json", &layout);
+        let v = load_run_record(
+            &s(&["layout.json"]),
+            load::EXIT_PANIC,
+            "bko-holt load: internal error, the run ended here: no slot 7 on alice-pc\n",
+            "/srv/l",
+            None,
+        );
+        t.file(&format!("{RUN_DIR}/{LAST_RUN}"), v.pretty());
+        let sys = Sys::new(t.root(), Box::new(Panics), true);
+        let b = build(&sys, &Args::default(), "2026-11-07T03:42:00Z");
+        let part = |title: &str| {
+            let at = b.text.find(title).unwrap_or_else(|| panic!("no {title:?} in:\n{}", b.text));
+            b.text[at..].split("\n==== ").next().unwrap().to_string()
+        };
+        let why = "bko-holt load: internal error, the run ended here: no slot 7 on host-1\n";
+        assert!(part("==== last bko-holt load run").contains(why), "{}", b.text);
+        let plan = part("==== plan for that run");
+        assert!(plan.contains("-- exit 101\n") && plan.contains(why), "{plan}");
+        let status = part("==== status of the target disks");
+        assert!(status.contains("exit 101\n") && status.contains(why), "{status}");
+        assert!(b.text.contains("==== layout: ") && b.text.ends_with("==== end\n"));
+        assert!(!b.text.contains("alice-pc"), "{}", b.text);
     }
 
     /// The archiver thread cap the last run took from its own environment

@@ -10,6 +10,10 @@
 //! pty harness) and RT11 (`app/`: the first screens, Machine to Snapshot,
 //! their help screens and the bug report).
 
+// First: its macros stand in for std's in every module after it.
+#[macro_use]
+pub mod print;
+
 /// holt's JSON reader and writer, shared as source (D2).
 #[path = "../../holt/src/json.rs"]
 pub mod json;

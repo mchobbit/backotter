@@ -126,6 +126,94 @@ fn bad_arguments_exit_2() {
     assert!(stderr(&o).contains("not a directory"));
 }
 
+/// bko-holt with ARGS, its standard output or error (ERR) on what takes no
+/// writing.
+fn onto(args: &[&str], sink: std::process::Stdio, err: bool) -> Output {
+    let exe = std::env::var("BKO_HOLT_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_bko-holt").to_string());
+    let mut c = Command::new(exe);
+    c.args(args);
+    if err { c.stderr(sink) } else { c.stdout(sink) };
+    c.output().unwrap()
+}
+
+/// A stream whose reader has gone.
+fn no_reader() -> std::process::Stdio {
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair().unwrap();
+    drop(theirs);
+    std::os::fd::OwnedFd::from(ours).into()
+}
+
+/// Output that can't be written ends in no panic (exit 101), and a result
+/// cut short not in 0.
+#[test]
+fn output_that_cant_be_written() {
+    for a in [&["--license"][..], &["--version"], &["dump", "--help"]] {
+        let o = onto(a, no_reader(), false);
+        assert_eq!(o.status.code(), Some(1), "{a:?}");
+        assert!(stderr(&o).starts_with("bko-holt: standard output: Broken pipe"), "{a:?}: {}", stderr(&o));
+        // Linux's file that is always full.
+        if cfg!(target_os = "linux") {
+            let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+            let o = onto(a, full.into(), false);
+            assert_eq!(o.status.code(), Some(1), "{a:?}");
+            assert!(
+                stderr(&o).starts_with("bko-holt: standard output: No space left on device")
+                    && stderr(&o).lines().count() == 1,
+                "{a:?}: {}",
+                stderr(&o)
+            );
+        }
+    }
+    let o = onto(&["--frobnicate"], no_reader(), true);
+    assert_eq!(o.status.code(), Some(2));
+    // A JSON document, and a dump, which name the error too.
+    let o = onto(&["source", "close", "--help"], no_reader(), false);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    let t = Tree::new("cli-cut-short");
+    t.debian13();
+    let root = t.root().to_str().unwrap();
+    for (a, exit) in [
+        (&["dump", "--sysroot", root][..], 1),
+        (&["stick", "--sysroot", root, "--json"], 1),
+        (&["load", "/no/such/layout.json", "--sysroot", root, "--json"], 2),
+    ] {
+        let o = onto(a, no_reader(), false);
+        assert_eq!(o.status.code(), Some(exit), "{a:?}: {}", stderr(&o));
+        assert_eq!(stderr(&o).matches("bko-holt: standard output: Broken pipe").count(), 1, "{a:?}: {}", stderr(&o));
+    }
+}
+
+/// An argument that isn't UTF-8: refused by its place, not quoted.
+#[test]
+fn an_argument_that_isnt_utf8_exits_2() {
+    use std::os::unix::ffi::OsStrExt;
+    let exe = std::env::var("BKO_HOLT_BIN")
+        .unwrap_or_else(|_| env!("CARGO_BIN_EXE_bko-holt").to_string());
+    let odd = std::ffi::OsStr::from_bytes(b"/mnt/B\xfcro/layout.json");
+    let o = Command::new(&exe).arg("load").arg(odd).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stdout(&o).is_empty());
+    let e = stderr(&o);
+    assert!(e.starts_with("bko-holt: argument 2 isn't UTF-8 text"), "{e}");
+    assert!(!e.contains("ro/layout") && e.lines().count() == 1, "{e}");
+    let o = Command::new(&exe).arg(odd).output().unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    assert!(stderr(&o).starts_with("bko-holt: argument 1 isn't"));
+    // Under --json, a document as well.
+    let o = Command::new(&exe)
+        .arg("load")
+        .arg(odd)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(2));
+    let v = json::parse(&stdout(&o)).unwrap();
+    assert_eq!(v.get_str("format"), Some("bko-holt-error"));
+    assert_eq!(v.get_str("code"), Some("bad_args"));
+    assert_eq!(v.get_str("text"), Some(stderr(&o).trim_end()));
+}
+
 #[test]
 fn refuses_other_systems_with_exit_3() {
     let t = Tree::new("cli-buster");

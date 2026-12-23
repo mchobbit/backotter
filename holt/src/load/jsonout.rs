@@ -1229,13 +1229,14 @@ pub fn plan_doc(
     line(&doc)
 }
 
-/// Writes TEXT on standard output, ignoring errors: a reader gone or a
-/// full RAM disk must not panic the run (`print!` would), as the log's
-/// writes ignore theirs.
+/// Writes TEXT on standard output.  An error stops nothing here (a reader
+/// gone or a full RAM disk must not end a run): the program's end tells it
+/// and judges by it (`crate::print::lost`; main.rs, `load::main`).
 pub fn write_stdout(text: &str) {
     let mut out = std::io::stdout().lock();
-    let _ = out.write_all(text.as_bytes());
-    let _ = out.flush();
+    if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        crate::print::keep(e);
+    }
 }
 
 // ---- the events (RT10f, RT10g) -------------------------------------------

@@ -4,6 +4,7 @@
 
 use bko_holt::load::jsonout;
 use bko_holt::sys::Sys;
+use bko_holt::{eprint, eprintln, print, println};
 use std::io::Write;
 use std::process::ExitCode;
 
@@ -158,7 +159,65 @@ const DUMP_VALUE_FLAGS: &[&str] = &[
 ];
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // std::env::args() would panic on an argument that isn't UTF-8.
+    let given: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let args: Vec<String> = given
+        .iter()
+        .filter_map(|a| a.to_str().map(str::to_string))
+        .collect();
+    if let Some(i) = given.iter().position(|a| a.to_str().is_none()) {
+        return not_utf8(i + 1, &args);
+    }
+    let code = command(&args);
+    // What was printed is most commands' result: cut short, it doesn't end
+    // with 0 (nor does load's, which looks itself).
+    if args.first().is_some_and(|a| a == "load") {
+        return code;
+    }
+    if let Some(e) = print::lost() {
+        eprintln!("bko-holt: standard output: {e}");
+        if code == ExitCode::SUCCESS && !tells_what_it_did(&args) {
+            return ExitCode::from(1);
+        }
+    }
+    code
+}
+
+/// Whether ARGS' status says what the command made, wrote or closed: true
+/// still when its text was cut short (`source close`'s 1 would have the
+/// stick call for a reboot over disks that are closed).  `source open`'s
+/// isn't one: what it opened is only in its text.
+fn tells_what_it_did(args: &[String]) -> bool {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return false;
+    };
+    let has = |f: &str| args.iter().any(|a| a == f);
+    if has("--help") || has("-h") {
+        return false;
+    }
+    WRITING_HELPERS.contains(&cmd)
+        || matches!(
+            cmd,
+            "recovery-key-file" | "recovery-words" | "luks-headers" | "snapshot-layout"
+        )
+        || cmd == "source" && args.get(1).is_some_and(|a| a == "close")
+        || cmd == "stick" && (has("--copy") || has("--boot-default"))
+}
+
+/// Argument N isn't UTF-8; READABLE are those that are.  It isn't quoted:
+/// it may hold a repository's password.
+fn not_utf8(n: usize, readable: &[String]) -> ExitCode {
+    let line = format!(
+        "bko-holt: argument {n} isn't UTF-8 text, which bko-holt can't take: give a file by a path in UTF-8, such as a symbolic link to it"
+    );
+    if readable.iter().any(|a| jsonout::is_json_flag(a)) {
+        jsonout::write_stdout(&jsonout::error_doc(2, jsonout::ErrorCode::BadArgs, &line));
+    }
+    eprintln!("{line}");
+    ExitCode::from(2)
+}
+
+fn command(args: &[String]) -> ExitCode {
     if let Some(h) = args
         .first()
         .filter(|a| WRITING_HELPERS.contains(&a.as_str()))
@@ -174,7 +233,9 @@ fn main() -> ExitCode {
             let code = bko_holt::load::main(&args[1..]);
             if matches!(
                 code,
-                bko_holt::load::EXIT_FAILED | bko_holt::load::EXIT_UNSUPPORTED
+                bko_holt::load::EXIT_FAILED
+                    | bko_holt::load::EXIT_UNSUPPORTED
+                    | bko_holt::load::EXIT_PANIC
             ) {
                 eprint!("{}", report_hint());
             }
@@ -453,11 +514,8 @@ fn dump(args: &[String]) -> ExitCode {
         return ExitCode::from(3);
     }
     let mut out = std::io::stdout().lock();
-    if out
-        .write_all(text.as_bytes())
-        .and_then(|()| out.flush())
-        .is_err()
-    {
+    if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        print::keep(e); // told by main
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS

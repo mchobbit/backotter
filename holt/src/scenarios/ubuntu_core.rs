@@ -775,20 +775,21 @@ fn snapcore_fde_guest() {
             .starts_with("vda5: its kept LUKS2 header's data segment needs 1000016777215 bytes")),
         "{p:?}"
     );
-    // ext-audit 011: an offset and size past 2^64 bytes is the most
-    // there is, still too big, not wrapped round to a small need.
+    // ext-audit 011: an offset and size past 2^64 bytes is not wrapped
+    // round to a small need: a size no device has refuses the layout
+    // (layout.rs `impossible_size`).
     let huge = crate::json::parse(&v.compact().replace(
         "\"size\":\"dynamic\"",
         &format!("\"size\":\"{}\"", u64::MAX),
     ))
     .unwrap();
-    let p = snapcore_plan(&huge, &kf).problems;
+    let e = crate::load::layout::Layout::from_json(huge).err().unwrap_or_default();
     assert!(
-        p.iter().any(|x| x.starts_with(&format!(
-            "vda5: its kept LUKS2 header's data segment needs {} bytes",
+        e.starts_with(&format!(
+            "vda4: the layout gives size \"{}\", more than any device has",
             u64::MAX
-        ))),
-        "{p:?}"
+        )),
+        "{e}"
     );
     let text = |b: &crate::load::commands::Built, st: Stage| {
         b.stage(st).iter().map(Cmd::shell).collect::<String>()

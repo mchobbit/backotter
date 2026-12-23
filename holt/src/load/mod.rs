@@ -115,6 +115,8 @@ pub const EXIT_STOPPED: u8 = 5;
 /// `restart_needed` event says so; after the restart the same run goes on
 /// from its next stage (RT14).
 pub const EXIT_RESTART: u8 = 6;
+/// bko-holt panicked: Rust's own status for it.
+pub const EXIT_PANIC: u8 = 101;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Stage {
@@ -602,8 +604,9 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     must have, else it is a plan problem
   -h, --help        show this help
 
-Exit status: 0 done, 1 a stage failed, 2 bad arguments, 3 the layout isn't
-one bko-holt can load, 4 plan found problems.
+Exit status: 0 done, 1 a stage failed (or the text of a plan, a status or a
+run without --commit was cut short), 2 bad arguments, 3 the layout isn't one
+bko-holt can load, 4 plan found problems.
 ";
 
 /// The flags `parse_args` takes a value after: the table `--json`'s first pass
@@ -954,7 +957,15 @@ pub fn cap_from_env(o: &mut Options) -> Result<(), String> {
 }
 
 pub fn main(args: &[String]) -> u8 {
-    let (code, err) = main_inner(args);
+    let (mut code, mut err) = or_panicked(|| main_inner(args));
+    if let Some(e) = crate::print::lost() {
+        err += &format!("bko-holt: standard output: {e}\n");
+        // A script goes on to erase the disks by a plan's 0, and looks for
+        // what must stop it in the plan's text: cut short, it isn't 0.
+        if code == EXIT_OK && !acts_on_disks(args) {
+            code = EXIT_FAILED;
+        }
+    }
     eprint!("{err}");
     if records_itself(args) {
         // Under --json a password in --repo's URL is refused and never
@@ -963,6 +974,61 @@ pub fn main(args: &[String]) -> u8 {
         crate::bugreport::record_load_run(args, code, &err);
     }
     code
+}
+
+/// Whether a load run of ARGS acts on the disks (open too: it assembles and
+/// unlocks what is on them): its status then says what became of them,
+/// whatever became of its text.  Any other run's text (a plan's, a
+/// status's, a stage's without --commit) is its result.
+fn acts_on_disks(args: &[String]) -> bool {
+    matches!(parse_args(args), Ok(Parsed::Run(o))
+        if o.commit && o.stages().iter().any(|s| s.writes() || *s == Stage::Open))
+}
+
+/// What RUN returns; if it panics, `EXIT_PANIC` and a line with the panic's
+/// own words, so that such a run is recorded for report-bug too.  The panic
+/// has been told on standard error by then, the command it ran killed
+/// (exec.rs, `Running`; under --json the panic hook) and its locks let go.
+fn or_panicked(run: impl FnOnce() -> (u8, String)) -> (u8, String) {
+    caught(run).unwrap_or_else(|why| {
+        // The command run_cmd held signals back for is over: one from here
+        // on ends bko-holt at once again.
+        let _ = crate::sys::term_end();
+        (
+            EXIT_PANIC,
+            format!("bko-holt load: internal error, the run ended here: {why}\n"),
+        )
+    })
+}
+
+/// What F returns, or its panic's own words, a password= among them left
+/// out.
+pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    // Nothing F could have left half changed is used after it.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
+        let why = p
+            .downcast_ref::<&str>()
+            .map(ToString::to_string)
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "a panic".to_string());
+        crate::redact::scrub_passwords(&why).into_owned()
+    })
+}
+
+/// `run` for report-bug: the run it plans again may be one that panicked,
+/// whose report is wanted all the more.
+pub(crate) fn run_or_panicked(
+    opts: &Options,
+    layout_text: &str,
+    sys: &Sys,
+) -> (u8, String, String) {
+    let mut out = String::new();
+    let (code, err) = or_panicked(|| {
+        let (code, o, err) = run(opts, layout_text, sys);
+        out = o;
+        (code, err)
+    });
+    (code, out, err)
 }
 
 /// Whether a load run of ARGS records itself in RUN_DIR/last-load.json for
@@ -1276,6 +1342,51 @@ mod tests {
             Parsed::Run(o) => o,
             Parsed::Help => panic!("help"),
         }
+    }
+
+    /// The runs whose status stands though their text was cut short.
+    #[test]
+    fn runs_that_act_on_the_disks() {
+        let acts = |a: &[&str]| {
+            let a: Vec<String> = ["l.json"].iter().chain(a).map(ToString::to_string).collect();
+            assert!(matches!(parse_args(&a), Ok(Parsed::Run(_))), "{a:?}");
+            acts_on_disks(&a)
+        };
+        for a in [
+            &["--through", "mount", "--commit"][..],
+            &["--only", "partition", "--commit"],
+            &["--only", "close", "--commit"],
+            &["--only", "open", "--commit"],
+        ] {
+            assert!(acts(a), "{a:?}");
+        }
+        for a in [
+            &[][..],
+            &["--commit"],
+            &["--only", "partition"],
+            &["--only", "open"],
+            &["--through", "mount"],
+            &["--through", "plan", "--commit"],
+            &["--only", "status", "--commit"],
+        ] {
+            assert!(!acts(a), "{a:?}");
+        }
+        assert!(!acts_on_disks(&["--help".to_string()]) && !acts_on_disks(&[]));
+    }
+
+    /// A panic in a run: exit 101 and the panic's words, a password= among
+    /// them left out; any other run's result as it is.
+    #[test]
+    fn a_panic_is_a_runs_result() {
+        let ok = or_panicked(|| (4, "bko-holt load: x\n".to_string()));
+        assert_eq!(ok, (4, "bko-holt load: x\n".to_string()));
+        let (code, err) = or_panicked(|| panic!("no slot {}", 7));
+        assert_eq!(code, 101);
+        assert_eq!(err, "bko-holt load: internal error, the run ended here: no slot 7\n");
+        let (_, err) = or_panicked(|| panic!("in password=s3cret"));
+        assert!(err.contains("password=") && !err.contains("s3cret"), "{err}");
+        let (code, err) = or_panicked(|| std::panic::panic_any(1u8));
+        assert_eq!((code, err.ends_with("here: a panic\n")), (101, true), "{err}");
     }
 
     /// slackware15's dump (holt/tests/corpus) with a password= in its

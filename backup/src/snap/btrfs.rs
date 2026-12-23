@@ -821,8 +821,8 @@ mod tests {
             d @ Decision::Snapshot(_) => panic!("{d:?}"),
         }
         // Mounted where no glob can name the run's folder.
-        let t = json(&l.compact().replace(r#""/home""#, r#""/ho\tme""#)).unwrap();
-        let d = plan(&t, &entries(&t), &f, &[], 10);
+        let tab = json(&l.compact().replace(r#""/home""#, r#""/ho\tme""#)).unwrap();
+        let d = plan(&tab, &entries(&tab), &f, &[], 10);
         assert!(
             matches!(&d[..], [Decision::Live { why, entries, .. }] if entries.len() == 2 && why.contains(r#"mounted at "/ho\tme""#)),
             "{d:?}"

@@ -62,8 +62,9 @@
 # The strict comparison (README.md, "Before the first boot: the strict
 # comparison"): the restored tree against the baseline's manifest, with
 # nothing excused that a boot may change.  note: what it finds is printed and
-# kept, and stops nothing, nor does it if it can't be made; it has never run
-# on a real machine.  check: either one fails the restore, before the boot
+# kept (strict.txt), and stops nothing here, nor does it if it can't be made;
+# it has never run on a real machine.  bs1-verify fails on what it found
+# restored wrong.  check: either one fails the restore, before the boot
 # loader is redone.
 STRICT=note
 
@@ -884,6 +885,7 @@ if [[ $strict_rc -ne 0 ]]; then
     strict_out+="; a note, which stops nothing"
 fi
 say "$strict_out"
+echo "$strict_out" >>"$ATTEMPT/strict.txt"      # bs1-verify's to read
 
 step "redoing the boot loader"
 must "${LOAD[@]}" --through close --commit

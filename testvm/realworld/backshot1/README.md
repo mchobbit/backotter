@@ -2720,7 +2720,9 @@ mybig512, 2026-12-13: 1 to 134 MiB, Bazzite's 328), nearly all of it
 is under 1 MiB.  Over `BS1_SAVE_LIMIT` MiB (512) baseline's files of 1 MiB or
 more are left out, and it says so, also in the copy (`backshot1-left-out`).  A copy already there that differs is
 never written over: the new one goes beside it.  A run whose repository is on
-the drive isn't copied.
+the drive isn't copied.  Of a restore only its `strict.txt` is copied (what it
+found before the first boot, which nothing can make again): `save-run NAME`
+after a restore adds it to the copy, and `put-run` leaves it here.
 
 If the copy fails, phase 1 has still passed: it warns, and
 
@@ -3908,10 +3910,14 @@ the restored tree and compares every column with the baseline's, none of the
 lists above applied.  The restore's record is `strict.txt`, and
 `manifest-restored.tsv` if anything differed.
 
-**It is a note so far: it has never run on a real machine**, so what it finds,
-or that it couldn't be made, is printed, again among the restore's last lines,
-and stops nothing.  `STRICT=check` at the top of `bs1-restore` makes either
-fail the restore, before the boot loader is redone.
+**It is a note to the restore so far: it has never run on a real machine**, so
+what it finds, or that it couldn't be made, is printed, again among the
+restore's last lines, and stops nothing there.  `verify` reads `strict.txt`: an
+entry `restored wrong` (below) is a failed check, and anything else it found,
+or that it couldn't be made, was left out or isn't there, is said, again just
+before the `RESULT`.  `STRICT=check` at the top of `bs1-restore` makes any
+difference, or none being made, fail the restore, before the boot loader is
+redone.
 
 The source keeps running between its baseline and its backup, a minute or
 more, and what it changed meanwhile is no fault.  The snapshot's own metadata

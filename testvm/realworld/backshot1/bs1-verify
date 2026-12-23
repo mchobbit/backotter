@@ -827,6 +827,30 @@ btrfs_subvols_check() {
     [[ ! -s $ATTEMPT/btrfs-subvolumes-compare.txt ]] || head -n 20 "$ATTEMPT/btrfs-subvolumes-compare.txt" | sed 's/^/        /' | tee -a "$LOG"
 }
 
+# The restore's strict comparison (bs1-restore, strict.txt), from before any
+# boot: what it found restored wrong fails the run here, where that can't
+# leave the disk without its boot loader.  Anything else, or that it couldn't
+# be made, is only said.
+strict_found() {
+    local f=$ATTEMPT/strict.txt what="the strict comparison, before the first boot" wrong other
+    if [[ ! -s $f ]]; then
+        strict_out="$what: none with this restore (no strict.txt: from before bs1-restore made it)"
+    else
+        wrong=$(grep -c '^restored wrong: ' "$f")
+        other=$(grep -cE '^(backed up wrong|not told apart): ' "$f")
+        { grep '^restored wrong: ' "$f"; grep -E '^(backed up wrong|not told apart): ' "$f"; } |
+            head -n 40 | cut -c 1-300 | sed 's/^/        /' | tee -a "$LOG"
+        # The restore's own word on it, the last line; without its "a note".
+        strict_out=$(sed -n "s/; a note, which stops nothing\$//; s/^$what: //p" "$f" | tail -n 1)
+        strict_out="$what: ${strict_out:-with no word of how it ended}"
+        [[ $((wrong + other)) -eq 0 ]] || strict_out+=": $wrong restored wrong, $other backed up wrong or not told apart"
+        [[ $wrong -eq 0 ]] || { check "$strict_out" false; return 0; }
+    fi
+    say "  note  $strict_out"
+}
+step "the restored tree before its first boot, as the restore found it"
+strict_found
+
 step "the layout, as the restored system sees it"
 check "bko-holt dump works" sh -c "'$BIN/bko-holt' dump --only-disk '$disk' >'$ATTEMPT/after.json'"
 # FreeBSD: an ESP the backup kept as its image (not mounted, so not in the
@@ -1039,6 +1063,7 @@ if is_deepin; then
         test "$rc" = 0 -a "$(head -n 1 "$O/boot-check.txt")" = "booted: the default deployment $(sed -n 's/^booted //p' "$B/deepin.txt" 2>/dev/null)"
 fi
 
+say "$strict_out"
 say "$layout_out"
 if [[ $fails -eq 0 ]]; then r=PASS; else r="FAIL: $fails checks"; fi
 [[ $na -eq 0 ]] || r+=" ($na not applicable, NOT checked: see n/a in verify.log)"

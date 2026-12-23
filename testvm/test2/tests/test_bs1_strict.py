@@ -3,8 +3,9 @@ restored tree against the baseline with nothing excused that a boot may
 change, and the snapshot's own nodes (rustic-bko ls --json --long) telling
 what came back wrong from what changed on the running source; and
 bs1-restore's step, the whole script run against fakes (test_bs1_load_wipes'):
-a note that stops nothing until STRICT=check.  Made-up manifests, listings and
-trees: no root, no VM."""
+a note that stops nothing until STRICT=check; and bs1-verify's, which fails on
+what that found restored wrong.  Made-up manifests, listings and trees: no
+root, no VM."""
 
 import base64
 import contextlib
@@ -12,8 +13,10 @@ import datetime
 import io
 import json
 import os
+import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -451,6 +454,8 @@ exec "{sys.executable}" "$@"
         r = self.restore(*opts)
         self.assertEqual(r.returncode, 0, self.log[-3000:])
         self.assertIn(SAID + said, self.log)
+        # bs1-verify reads it there, whatever it was.
+        self.assertTrue((self.attempt / "strict.txt").read_text().splitlines(True)[-1].startswith(SAID + said))
         self.assertIn("RESULT: PASS", self.log)
         self.assertNotIn("FAIL", self.log)
         self.assertTrue(self.closed() and (self.attempt / "RESTORED").exists())
@@ -546,6 +551,67 @@ exec "{sys.executable}" "$@"
 
 for _n in [n for n in vars(lw.LoadWipes) if n.startswith("test_")]:
     setattr(Restore, _n, None)              # test_bs1_load_wipes.py runs those
+
+
+class Verify(unittest.TestCase):
+    """bs1-verify's step on the restore's strict.txt."""
+
+    NOTE = "; a note, which stops nothing"
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t)
+
+    def step(self, text=None):
+        """What the step prints of a strict.txt with TEXT, how many checks
+        failed, and what is said again before the result."""
+        v = (BS1 / "bs1-verify").read_text()
+        if text is not None:
+            (self.t / "strict.txt").write_text(text)
+        script = "\n".join((
+            "set -uo pipefail", f"ATTEMPT={self.t} LOG={self.t}/verify.log fails=0", re.search(r"(?m)^say\(\) .*$", (BS1 / "bs1-common").read_text())[0],
+            *(re.search(rf"(?ms)^{f}\(\) .*?^\}}$", v)[0] for f in ("check", "strict_found")),
+            "strict_found", 'echo "fails: $fails"', 'echo "last: $strict_out"'))
+        r = subprocess.run([shutil.which("bash"), "-c", script], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertEqual((r.returncode, r.stderr), (0, ""))
+        *out, fails, last = re.sub(r"(?m)^\d\d:\d\d:\d\d ", "", r.stdout).splitlines()
+        self.assertTrue(last.startswith("last: " + SAID), last)
+        self.assertEqual(out[-1][8:], last[6:])                 # after its "  note  " or "  FAIL  "
+        return out, int(fails.removeprefix("fails: "))
+
+    def test_restored_wrong_fails(self):
+        wrong = [f"restored wrong: var/lib/{i:02d} (uid 26 -> 0)" for i in range(45)]
+        text = "\n".join(["strict: 9 paths, the restored tree's before any boot against the baseline's", "differences: 47", "backed up wrong: etc/a (gid 1 -> 2)",
+                          *wrong, "not told apart: etc/z (missing)", f"{SAID}47 differences (strict.txt, manifest-restored.tsv){self.NOTE}"]) + "\n"
+        out, fails = self.step(text)
+        self.assertEqual(fails, 1)
+        self.assertEqual(out, [*("        " + x for x in wrong[:40]), f"  FAIL  {SAID}47 differences (strict.txt, manifest-restored.tsv): "
+                               "45 restored wrong, 2 backed up wrong or not told apart"])
+
+    def test_other_differences_are_said(self):
+        text = f"differences: 2\nbacked up wrong: etc/a (gid 1 -> 2)\nnot told apart: etc/z (missing)\n{SAID}2 differences (strict.txt, manifest-restored.tsv){self.NOTE}\n"
+        self.assertEqual(self.step(text), (["        backed up wrong: etc/a (gid 1 -> 2)", "        not told apart: etc/z (missing)",
+                                            f"  note  {SAID}2 differences (strict.txt, manifest-restored.tsv): 0 restored wrong, 2 backed up wrong or not told apart"], 0))
+
+    def test_nothing_found_or_not_made(self):
+        for text, said in ((f"strict: 9 paths\ndifferences: 0\n{SAID}no differences\n", "no differences"),
+                           (f"{SAID}couldn't be made (strict.err){self.NOTE}\n", "couldn't be made (strict.err)"),
+                           (f"{SAID}left out (--reformat: another filesystem)\n", "left out (--reformat: another filesystem)"),
+                           ("strict: 9 paths\n", "with no word of how it ended"),
+                           (None, "none with this restore (no strict.txt: from before bs1-restore made it)")):
+            with self.subTest(said=said):
+                (self.t / "strict.txt").unlink(missing_ok=True)
+                self.assertEqual(self.step(text), ([f"  note  {SAID}{said}"], 0))
+
+    def test_a_name_is_no_line(self):
+        # One in a file's name is quoted (shown), and one begins its line.
+        text = f"changed on the running source meanwhile, and restored as backed up: 1 (restored wrong: x)\ndifferences: 0\n{SAID}no differences\n"
+        self.assertEqual(self.step(text)[1], 0)
+
+    def test_run_for_every_restore_and_said_before_the_result(self):
+        v = (BS1 / "bs1-verify").read_text()
+        self.assertIn('\nstep "the restored tree before its first boot, as the restore found it"\nstrict_found\n', v)
+        self.assertRegex(v, r'\nsay "\$strict_out"\n(?:say .*\n)*if \[\[ \$fails -eq 0 \]\]; then r=PASS; ')
 
 if __name__ == "__main__":
     unittest.main()

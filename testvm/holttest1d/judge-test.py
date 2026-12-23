@@ -7867,5 +7867,53 @@ class LvmSeqno(unittest.TestCase):
         self.bad(src, self.seqno(copy.deepcopy(src), 2))
 
 
+class LuksFormatId(unittest.TestCase):
+    """A LUKS header's content.format_id (probe/luks.rs, a hash of the salt
+    luksFormat wrote once): load's luksFormat makes another, so it differs
+    where load made the container anew; a header the source's dump kept
+    (storage.luks_headers) comes back with the source's, and is compared."""
+
+    SRC = os.path.join(os.path.dirname(os.path.dirname(HERE)), "holt", "tests", "corpus", "debian13-stack", "src.json")
+    judge = Fit.judge
+
+    def pair(self, a, b, kept=False):
+        with open(self.SRC) as f:
+            src = json.load(f)
+        dst = copy.deepcopy(src)
+        n = 0
+        for d, v in ((src, a), (dst, b)):
+            for m in d["storage"]["md_arrays"]:
+                if isinstance(m.get("content"), dict) and m["content"].get("type") == "crypto_LUKS":
+                    m["content"]["format_id"] = v
+                    n += 1
+            if kept:
+                d["storage"]["luks_headers"] = [{"device": m["name"], "file": f"luks2-header-{m['name']}.img", "sha256": "ab" * 32}
+                                                for m in d["storage"]["md_arrays"]
+                                                if isinstance(m.get("content"), dict) and m["content"].get("type") == "crypto_LUKS"]
+        self.assertGreater(n, 0)
+        return src, dst
+
+    def test_made_anew_is_ignored(self):
+        rc, out = self.judge(*self.pair("1" * 16, "2" * 16))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("which luksFormat made a LUKS header", out)
+        self.assertNotIn("DIFF ", out)
+
+    def test_an_older_dump_without_it(self):
+        src, dst = self.pair("1" * 16, "2" * 16)
+        for m in src["storage"]["md_arrays"]:
+            if isinstance(m.get("content"), dict):
+                m["content"].pop("format_id", None)
+        rc, out = self.judge(src, dst)
+        self.assertEqual(rc, 0, out)
+
+    def test_a_kept_header_is_compared(self):
+        rc, out = self.judge(*self.pair("1" * 16, "2" * 16, kept=True))
+        self.assertEqual(rc, 1, out)
+        self.assertRegex(out, r'DIFF storage\.md_arrays\.\d+\.content\.format_id: "1{16}" -> "2{16}"')
+        rc, out = self.judge(*self.pair("1" * 16, "1" * 16, kept=True))
+        self.assertEqual(rc, 0, out)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

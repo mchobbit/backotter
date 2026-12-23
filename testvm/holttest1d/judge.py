@@ -5453,6 +5453,7 @@ def main():
 # t2-only-end
     port_moves = set()
     geli = geli_records(src)
+    luks_kept = {h.get("device") for h in ((src.get("storage") or {}).get("luks_headers") or []) if isinstance(h, dict)}
     for k in sorted(set(a) | set(b)):
         if a.get(k, "<absent>") == b.get(k, "<absent>"):
             continue
@@ -5462,6 +5463,13 @@ def main():
         if not why and luks_at:
             why = luks_defaults_why(k, luks_at)
 # t2-only-end
+        # A LUKS header's format_id (probe/luks.rs: a hash of the salt
+        # luksFormat wrote once) names the luksFormat that made it: load's
+        # makes another, so it is compared only for a header the source's
+        # dump kept (storage.luks_headers), which load puts back as it was.
+        fid = k[: -len(".content.format_id")] + ".name" if k.endswith(".content.format_id") else None
+        if not why and fid in a and a[fid] not in luks_kept:
+            why = "which luksFormat made a LUKS header (a hash of its salt, probe/luks.rs): load's luksFormat makes another; a header the dump kept comes back with the source's (compared)"
         # GELI's provsize is its consumer's size: it may differ where the
         # partition's own size does, which is compared (or allowed) itself.
         gh = next((h for h, r in geli if k in (r + ".provsize", r + ".provsize_bytes")), None)

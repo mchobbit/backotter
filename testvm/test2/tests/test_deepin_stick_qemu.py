@@ -89,9 +89,9 @@ def facts():
 
 
 def dump():
-    return {"format": "bko-holt", "storage": {"luks_headers": None, "crypttab": [{"name": "luks_crypt0", "device": f"UUID={UUID}"}], "disks": [
+    return {"format": "bko-holt", "storage": {"luks_headers": [{"device": "nvme0n1p3", "file": f"luks2-header-{UUID}.img", "sha256": "ab" * 32}], "crypttab": [{"name": "luks_crypt0", "device": f"UUID={UUID}"}], "disks": [
         {"name": "nvme0n1", "partitions": [{"name": "nvme0n1p3", "content": {
-            "type": "crypto_LUKS", "uuid": UUID, "label": "System", "version": "2", "sequence_id": 5,
+            "type": "crypto_LUKS", "uuid": UUID, "label": "System", "version": "2", "sequence_id": 5, "format_id": "1" * 16,
             "keyslots": [{"id": "0", "kdf": "pbkdf2", "kdf_hash": "sha256", "kdf_iterations": 9, "kdf_memory": None}],
             "tokens": [{"id": "0", "type": "usec-full-crypt", "keyslots": ["0"]}]}}]}]}}
 
@@ -104,7 +104,7 @@ def new_container(f, d):
     h["json"]["keyslots"]["0"]["kdf"]["salt"] = "z"
     h["json"]["digests"]["0"] |= {"salt": "y", "digest": "x", "iterations": 8}
     c = d["storage"]["disks"][0]["partitions"][0]["content"]
-    c["tokens"], c["sequence_id"] = [], 3
+    c["tokens"], c["sequence_id"], c["format_id"] = [], 3, "2" * 16
 
 
 class Compare(unittest.TestCase):
@@ -209,8 +209,11 @@ class Compare(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertIn(dsq.ANEW, out)
         self.assertNotIn("  limit: ", out)
-        # A kept header excuses none of it.
+        # A kept header excuses none of it, its luksFormat's format_id neither.
         self.assertEqual(self.run_it(change)[0], 1)
+        rc, out, _ = self.run_it(lambda t, f, d: d["storage"]["disks"][0]["partitions"][0]["content"].update(format_id="2" * 16))
+        self.assertEqual(rc, 1, out)
+        self.assertIn('  UNEXPECTED: storage.disks.0.partitions.0.content.format_id: "1111111111111111" -> "2222222222222222"', out)
 
     def test_anew_holds_the_kdf(self):
         # cryptsetup's default in place of the source's, or only another cost or hash.

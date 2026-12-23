@@ -1215,6 +1215,7 @@ impl<'a> Opener<'a> {
                 Disk::read(&d.name, &*src, self.sector_size(d), !d.children.is_empty())
             })
             .collect();
+        halves::compare(&mut self.marked, |dev| self.h.direct(dev));
         let mut notes = Vec::new();
         for (i, d) in self.marked.iter().enumerate() {
             let same = |x: &&Disk| x.md.uuid == d.md.uuid;
@@ -1226,6 +1227,7 @@ impl<'a> Opener<'a> {
                 continue;
             }
             let array = halves::certain(&set);
+            notes.extend(halves::array_note(&array));
             for d in set.iter().filter(|d| d.shows) {
                 if !array.iter().any(|a| a.dev == d.dev) {
                     notes.push(halves::note(d, &set));

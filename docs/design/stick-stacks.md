@@ -481,12 +481,46 @@ Where it departs from the plan:
   partition table, which can be the array's, and no partition that is
   another array's; and each partition is alike on them by what its file
   system writes when it is mounted and unmounted: the ext or btrfs
-  superblock, the end of the XFS log, a FAT's tables (a boot loader may
-  write within a file on one disk alone).  Of LUKS and LVM that is the
-  header and the metadata: what is inside isn't compared, so halves that
-  drifted apart in there alone aren't told.  A spare's partitions, left of
-  an older use, are passed over with a note, unless they may be in use.
-  A note says that load doesn't make such a layout (`md_partitions`).
+  superblock, the end of the XFS log, a FAT's tables; of LUKS and LVM the
+  header and the metadata.  A spare's partitions, left of an older use,
+  are passed over with a note, unless they may be in use.  A note says that
+  load doesn't make such a layout (`md_partitions`).
+- An array is written to last of all when its machine stops.  So one with a
+  file system that says it was written to later isn't what the machine runs
+  on, even where its disks are alike, one copied onto the other since: an
+  ext says so in its superblock, an XFS in the change times of the first
+  inodes of its allocation groups, over which it spreads its directories,
+  and in LVM each of them does.
+- What a mount writes is at the start of a partition, so a half that was
+  copied onto the other has it too, wherever the copy stopped or left a
+  part out.  So the disks themselves are compared as well
+  (`source/samples.rs`): some 512 places of 1 MiB, shared out by size,
+  and 64 more of each partition, and half as many again, or all of a
+  partition that is no more than two times as big, which takes as long:
+  by reckoning (15 ms a place) some fifteen seconds on a hard disk, and
+  up to half a minute with many logical volumes.  They are where a file
+  system notes each file that comes, goes or changes: an ext's bitmaps and
+  its inodes in use, an XFS's inodes, which it has a tree of, and the
+  starts of its allocation groups.  A third of them, or what those leave,
+  is in what is in use.  In a btrfs, whose files have checksums, they are
+  spread evenly.  Of LVM they are in its logical volumes, in each by what
+  it holds.  Two disks that say that their files are in other places
+  aren't alike.
+- What is in LUKS can't be seen, nor where the files of a thin pool or of
+  an ext with `meta_bg` are.  Evenly spread places miss most of what a
+  copy left out there (on real arrays of 1 TB, 16 of 23 such copies of a
+  LUKS partition in which few files had changed), so one that is too big
+  to compare whole isn't certain, and its array isn't opened.
+- Of a FAT only what is in use is compared: systemd-boot writes a random
+  seed on one disk alone, and the system then a new one elsewhere.  Swap
+  isn't compared, nor what isn't known (GRUB's BIOS boot partition is
+  written on each disk by itself).  One difference, or a place that can't
+  be read on one disk, is enough not to open the array.  So a good one can
+  be refused, as all were before: one made with `--assume-clean` whose free
+  space differs, or one whose boot loader wrote within a file since.  What
+  a copy left out between two places isn't seen, where no time tells of it
+  (the clock was set back, or it is a btrfs, whose files without checksums
+  may then be old).  A note says what was compared.
 - Any other disk with such a superblock is opened as the disk it looks
   like.  A note names the array and when the superblock was last written,
   and says that if the machine does run on that array, the backup is of

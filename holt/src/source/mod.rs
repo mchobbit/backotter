@@ -20,6 +20,7 @@ pub mod halves;
 pub mod host;
 pub mod open;
 pub mod parse;
+mod samples;
 pub mod state;
 mod systemid;
 #[cfg(test)]

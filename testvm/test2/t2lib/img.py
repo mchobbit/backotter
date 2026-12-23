@@ -789,7 +789,7 @@ class Runner:
         st["host"] = host
         rule = pc.rule or "img:new"
         reasons = list(pc.reasons or [])
-        flake, last_o, row_ids, first_verdict, prev = None, None, st.setdefault("rows", []), None, None
+        flake, last_o, row_ids, first_verdict, first_fails, prev = None, None, st.setdefault("rows", []), None, [], None
         for attempt in (1, 2):
             start = utc_now()
             # (A resume's re-plan may place the cell elsewhere: a started job stays where it is.)
@@ -806,8 +806,9 @@ class Runner:
                 o.verdict, klass = runmod.rerun_verdict(o.verdict, flake)
                 if o.verdict == "FLAKY-FAIL":
                     o.why = "passed on the rerun after a FAIL: flaky"
+                    o.fails = first_fails
             if attempt == 1:
-                first_verdict = o.verdict
+                first_verdict, first_fails = o.verdict, list(o.fails)
                 if o.verdict == "FAIL":
                     from . import run as runmod
                     flake = runmod.match_flake(plat, "\n".join(o.fails), getattr(self.rs, "flakes", None) or [])

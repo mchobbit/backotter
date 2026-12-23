@@ -1777,6 +1777,8 @@ class RunState:
                 ent["rule"] = rr["rule"]
             if rr and rr.get("rerun_why"):   # (HoltTest2's rescuer-made: not after a FAIL)
                 ent["rerun_why"] = rr["rerun_why"]
+            if rr and rr.get("first_fails"):   # attempt 1's, which a FLAKY-FAIL row keeps
+                ent["first_fails"] = list(rr["first_fails"])[:20]
             out["cells"][driver_id(pc.cell)] = ent
         return out
 

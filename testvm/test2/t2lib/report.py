@@ -7,6 +7,8 @@ render_report(rr, plan, ledger, policy, now)
                            line, and last the wear line per host and disk (no serials)
 sweep_line(policy, last, now)   how long since the last complete SweepTest2, on every report
 verdict_flips(rows, run_ids)    what changed at an unchanged key, against other runs
+flip_notes(), recurring(rows, run_ids)      every family's report: the verdicts that changed at an
+                                unchanged key, and the failures that came back on a guest within 30 days
 render_composite(children, flips, totals, coverage, policy)     BkoTest2's and SweepTest2's report
 """
 
@@ -477,6 +479,7 @@ def render_report(rr, plan, ledger=(), policy=None, now=None):
     for n in rr.get("notes") or ():
         out.append("note: " + str(n))
     out += ["note: " + n for n in check_notes(rr, ledger) + reserve_notes(rr, ledger)]
+    out += ["note: " + n for n in flip_notes(ledger, [rr.get("run")]) + recurring(ledger, [rr.get("run")])]
     fam = rr.get("family") or (plan.family if plan else None)
     sweep = bool(plan and getattr(plan.word, "sweep", False))   # SweepTest2's budget only
     update = bool(plan and getattr(plan.word, "update", False))     # an update round's
@@ -487,7 +490,7 @@ def render_report(rr, plan, ledger=(), policy=None, now=None):
     return "\n".join(out) + "\n"
 
 
-# --- what changed at an unchanged key (SweepTest2) ---------------------------------------------
+# --- what changed at an unchanged key, and what came back -----------------------------------------
 
 DECISIVE = ("PASS", "FAIL", "FLAKY-FAIL")
 _ATTEMPT = re.compile(r"-r\d\Z")
@@ -558,6 +561,82 @@ def verdict_flips(rows, run_ids):
     return out
 
 
+def fails_of(row, by_id):
+    """What ROW failed with: its fails, or for a FLAKY-FAIL without any (one of before 2026-12-23, or
+    GuestTest2's) those of the attempt it is the rerun of."""
+    return row.get("fails") or (by_id.get((row.get("extra") or {}).get("rerun_of")) or {}).get("fails") or []
+
+
+def flip_notes(rows, run_ids):
+    """A line for each cell of RUN_IDS whose verdict changed at an unchanged key (verdict_flips), with
+    what the failing run failed with: a cell that failed and then passed is no plain PASS.  Of a
+    guest cell only a PASS after a FAIL: its key doesn't hold the guest's own state, so an update's
+    news makes a FAIL there as a matter of course."""
+    by_id = {r.get("id"): r for r in rows or () if isinstance(r, dict)}
+    out = []
+    last = {f["cell"]: f for f in verdict_flips(rows, run_ids) if f["kind"] == "verdict"}   # (attempt 2's after attempt 1's)
+    for f in last.values():
+        if f["now"] != "PASS" and f["cell"].startswith("guest:"):
+            continue
+        failed = by_id.get(f["ids"][1 if f["now"] != "PASS" else 0]) or {}
+        fails = fails_of(failed, by_id)
+        out.append(f["text"] + ("; it failed with: " + cut(fails[0], 120) + (f" (and {len(fails) - 1} more)" if len(fails) > 1 else "")
+                                if fails else ""))
+    return out
+
+
+RECUR_DAYS = 30
+# (a count of lines or fields that differ, whichever they are, names no cause)
+NO_CAUSE = re.compile(r"(?:logs|the dumps differ): [0-9]+ (?:lines|fields)\b")
+
+
+def _same_text(s):
+    """A failure text without what differs from run to run: sums, PIDs, times, counts."""
+    return " ".join(re.sub(r"[0-9]+", "#", re.sub(r"\b[0-9a-f]{7,}\b", "#", str(s))).split())[:160]
+
+
+def _guest(row):
+    """The guest of ROW's cell, whatever the family and variant (a gate layer: the layer)."""
+    return str(row.get("cell") or "").partition(":")[2].split("@")[0].split("+")[0]
+
+
+def recurring(rows, run_ids, days=RECUR_DAYS):
+    """The failures of RUN_IDS that came back: a line for each text (_same_text) that failed on the
+    same guest in another run, at most DAYS before, when that cell passed in between.  Run after
+    run over one bug, with no PASS between them, is no recurrence."""
+    ids = {_base_run(r) for r in run_ids or ()}
+    runs = [r for r in rows or () if isinstance(r, dict) and r.get("kind") == "run" and r.get("valid") is True
+            and r.get("verdict") in DECISIVE and parse_utc(r.get("t")) is not None]
+    mine = sorted((r for r in runs if _base_run(r.get("run")) in ids and r["verdict"] != "PASS"),
+                  key=lambda r: (r["t"], r.get("id") or ""))
+    by_id = {r.get("id"): r for r in rows or () if isinstance(r, dict)} if mine else {}
+    guests = {_guest(r) for r in mine}
+    failed, passed = {}, {}         # {(guest, text): [other runs' rows]}, {cell: [when it passed]}
+    for r in runs:
+        if _guest(r) not in guests:
+            continue
+        if r["verdict"] != "FAIL":  # (a FLAKY-FAIL: its rerun passed)
+            passed.setdefault(r["cell"], []).append(r["t"])
+        if r["verdict"] != "PASS" and _base_run(r.get("run")) not in ids:
+            for f in fails_of(r, by_id):
+                failed.setdefault((_guest(r), _same_text(f)), []).append(r)
+    out, said = [], set()
+    for r in mine:
+        for f in fails_of(r, by_id):
+            k = (_guest(r), _same_text(f))
+            if k in said or NO_CAUSE.search(str(f)):
+                continue
+            before = sorted((b for b in failed.get(k, ()) if 0 < parse_utc(r["t"]) - parse_utc(b["t"]) <= days * 86400
+                             and any(b["t"] <= p < r["t"] for p in passed.get(b["cell"], ()))), key=lambda b: (b["t"], b.get("id") or ""))
+            if not before:
+                continue
+            said.add(k)
+            b, n = before[-1], len({_base_run(x.get("run")) for x in before})
+            out.append(f"recurring on {k[0]}: {cut(f, 120)}: {r['cell']} ({r.get('id')}), and before it {b['cell']} on {b['t'][:10]} "
+                       f"({b.get('id')})" + (f", {n} runs since {before[0]['t'][:10]}" if n > 1 else "") + ", with a PASS in between")
+    return out[:20] + ([f"recurring: {len(out) - 20} more failures that came back"] if len(out) > 20 else [])
+
+
 def render_composite(children, flips, totals, coverage, policy):
     """BkoTest2's and SweepTest2's report.
     children  [{word, run, exit, text (the child's report or one line), gm, wall_s, gb {host: x}}]
@@ -587,7 +666,10 @@ def render_composite(children, flips, totals, coverage, policy):
                + (", ".join(f"{h} {float(x):.2f} GB" for h, x in sorted(per.items())) or "0 GB"))
     stops = t.get("stops") or []
     out.append("stops: " + ("; ".join(stops) if stops else "none"))
+    said = "\n".join(str(c.get("text") or "") for c in kids)
     for f in flips or ():
+        if isinstance(f, dict) and not f.get("pkgdiff") and f["text"] in said:
+            continue        # (its family's report says it: flip_notes)
         out.append(f["text"] if isinstance(f, dict) else str(f))
         if isinstance(f, dict) and f.get("pkgdiff"):
             out.append("  " + str(f["pkgdiff"]))

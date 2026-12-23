@@ -2443,7 +2443,7 @@ class Runner:
             reruns = {}
             for cell, (host, gv) in failed.items():
                 r1 = self.rows.get(f"ht1:{q1}:{gv}:1") or {}
-                reruns[cell] = {"attempt": 2, "rerun_of": r1.get("id"), "flake": None}
+                reruns[cell] = {"attempt": 2, "rerun_of": r1.get("id"), "flake": None, "first_fails": r1.get("fails")}
                 if cell in made:
                     reruns[cell]["rerun_why"] = "rescuer-made"
                 elif cell in hlost:

@@ -1020,7 +1020,8 @@ def build(argv, hostctx=None):
         "class": klass,
         "needs": needs,
         "counts": rep["counts"],
-        "fails": rep["fails"],
+        # (a FLAKY-FAIL's: what attempt 1 failed with, as this run failed nothing)
+        "fails": rep["fails"] or list((ce or {}).get("first_fails") or ()) if verdict == "FLAKY-FAIL" else rep["fails"],
         "gm": round(wall / 60.0, 2),
         "wall_s": wall,
         "waits_s": 0,

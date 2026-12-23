@@ -1283,7 +1283,7 @@ def run_one(env, cell, attempt_fn):
     planned = None
     if pc is not None:
         planned = (getattr(pc, "keys", None) or {}).get(host) or getattr(pc, "key", None)
-    ids, first, prev, o = [], None, None, None
+    ids, first, first_fails, prev, o = [], None, [], None, None
     lost, row, host_lost = 0, None, None
     for a in (1, 2):
         start = utc_now()
@@ -1295,7 +1295,7 @@ def run_one(env, cell, attempt_fn):
             o = harness(f"{type(ex).__name__}: {ex}")
         start = o.start or start   # the fork layers ran before run_one: their own start
         if a == 2 and first == "FAIL" and o.verdict == "PASS":
-            o.verdict = "FLAKY-FAIL"
+            o.verdict, o.fails = "FLAKY-FAIL", first_fails
             o.note = cut("passed on the rerun after a FAIL: flaky" + (f"; {o.note}" if o.note else ""), 1000)
         m = measure(env, host, cell, measure_opts(env, cell, o.meta.get("commits")))
         made = built_since(cell, o, m, planned, (env.facts.get(host) or {}).get("holt_bins"))
@@ -1312,7 +1312,7 @@ def run_one(env, cell, attempt_fn):
             prev = rid[0]
         env.log(f"{cell} on {host}: attempt {a} {o.verdict}" + (f": {o.fails[0]}" if o.fails else ""))
         if a == 1:
-            first = o.verdict
+            first, first_fails = o.verdict, list(o.fails or [])
         # its host went away under it (the host rule, run.HostWatch): host-lost; a slow layer's
         # starts no stop, and attempt 2 waits for the host to be back (and settled)
         host_lost = layer_host_lost(env, cell, host, start, o) if o.verdict == "HARNESS" else None

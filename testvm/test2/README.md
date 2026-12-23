@@ -364,6 +364,14 @@ still refused while any holt run holds it.  One run at a time builds and ships a
 CODE (`.lock-holt-bin-CODE16`, waited for, not refused).  `t2 batch` still runs its holt
 entries one at a time.
 
+What a family's report says of the runs before it (`report.flip_notes` and `recurring`): each
+cell whose verdict isn't the one another run got at the same key, with what the failing one
+failed with (the newest row still decides the cell; of a guest cell only a PASS after a FAIL,
+its key not holding the guest's own state), and each failure text (sums, numbers and times
+aside) that had failed on the same guest in another run of the last 30 days, with a PASS in
+between.  A FLAKY-FAIL's row keeps its first attempt's `fails` (GuestTest2's doesn't yet; the
+report reads them from that attempt's row).
+
 A held lock refuses (exit 2, "another FAMILY run holds its lock: run RUN, pid P, started T"):
 nothing ran, and nothing is queued.  `--lock-wait T` (`t2 WORD ... --lock-wait 2h`, `t2 resume
 RUN --lock-wait 2h`; 90m, 2h, 45s, a bare number is seconds) waits instead, up to T, for the

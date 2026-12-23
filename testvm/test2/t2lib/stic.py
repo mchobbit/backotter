@@ -672,7 +672,7 @@ class SticRun:
                     if rr is None:
                         continue
                     cells[guest_of(pc.cell)] = self.entry(pc, h, int(rr.get("attempt") or 2), {
-                        k: v for k, v in rr.items() if k in ("rerun_of", "flake", "rule", "reasons", "rerun_why")})
+                        k: v for k, v in rr.items() if k in ("rerun_of", "flake", "rule", "reasons", "rerun_why", "first_fails")})
                 elif pc.status == "due":
                     cells[guest_of(pc.cell)] = self.entry(pc, h)
             doc = {"v": 1, "run": self.info["id"], "word": self.info["word"], "family": "stic", "attempt": attempt,
@@ -1273,7 +1273,7 @@ class SticRun:
 
     # -- 5. reruns and fan-out --
     def reruns(self, rows1):
-        """cells-r2.json's cells: {cell: {attempt, rerun_of, flake, rule, reasons}}: the FAILs
+        """cells-r2.json's cells: {cell: {attempt, rerun_of, flake, first_fails, rule, reasons}}: the FAILs
         again (attempt 2, with the known flake rows_stic matched over attempt 1's full FAIL
         lines and run.out: the row's extra.flake), and the members of a representative whose
         attempt 1 FAILed (fanout:CLASS, attempt 1), a known flake or not: a run has one
@@ -1284,8 +1284,8 @@ class SticRun:
                 if r.get("verdict") not in RERUN_VERDICTS:
                     continue
                 fl = (r.get("extra") or {}).get("flake")
-                out[r["cell"]] = {"attempt": 2, "rerun_of": r["id"], "flake": fl, "rule": "rerun",
-                                  "reasons": [f"attempt 1 {r['verdict']} (row {r['id']})"
+                out[r["cell"]] = {"attempt": 2, "rerun_of": r["id"], "flake": fl, "first_fails": list(r.get("fails") or []),
+                                  "rule": "rerun", "reasons": [f"attempt 1 {r['verdict']} (row {r['id']})"
                                               + (" (a known flake)" if fl else "")]}
         for r in rows1.values():   # (judged again: one that landed before its host went away is host-lost now)
             if r.get("verdict") in INCONCLUSIVE and r.get("id"):

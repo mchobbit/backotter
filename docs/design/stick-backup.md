@@ -463,7 +463,9 @@ folder out so it does.
    `--glob '!/mnt/bko-src/home/*/*'` for /home, `--glob '!/mnt/bko-src/P/*'`
    for any other P (glob characters in P escaped).  A relative glob
    (`!home/*/*`) matches nothing when the source is an absolute path.
-5. **Recorded loudly**: a snapshot tag `excluded:<path>`, a "NOT BACKED UP"
+5. **Recorded loudly**: a snapshot tag `excluded:<path>` (blanks, commas and
+   backslashes in it as fstab writes them, `\040`, `\054`, `\134`, since
+   rustic-bko and bko-stick-restore split tags there), a "NOT BACKED UP"
    paragraph at the top of the machine's README.txt, `excluded.txt` beside
    it, lines in run.log, and the final message: `Done, but <path> (<size>)
    was NOT backed up.  Back it up separately.` instead of the plain Done
@@ -645,7 +647,8 @@ left them out and still ended "Done: the backup is checked" (audit
   image, written back, would damage that.
 - **A file system the layout lists that isn't open on the stick** doesn't stop
   the run: the confirm screen and the last line name it ("NOT backed up: not
-  open here"), exit 0.
+  open here"), exit 0.  The snapshot is tagged `excluded:<path>` too, written
+  as a folder's is, so bko-rescue marks it incomplete and asks before it uses it.
 - **Room:** the images count in the estimate, a thin volume by what is in it
   (`mapped_bytes`).  `raw-stored.tsv` in the machine's folder says what earlier
   runs stored, so a later run counts only what is new.  The menu of "Leaving a

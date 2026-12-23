@@ -1687,6 +1687,10 @@ class GuestLayout(unittest.TestCase):
                       f'"-s UUID -o value {root}/dev/vda4") echo {SWAP_UUID} ;; esac'),
             "lsattr": 'echo "---------------C------ $1"',
             "getent": 'echo "$2:\\$6\\$salt\\$h4sh:20000:0:99999:7:::"',
+            # GNU stat's -c %a on any host (the Mac's BSD stat has no -c).
+            "stat": ('if [ "$1" = -c ] && [ "$2" = %a ]; then '
+                     'python3 -c "import os, sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777)[2:])" "$3"; '
+                     'else exec /usr/bin/stat "$@"; fi'),
         }
         for f, body in fakes.items():
             exe(self.bin / f, f"#!/bin/sh\n{body}\n")

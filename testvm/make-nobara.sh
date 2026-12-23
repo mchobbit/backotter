@@ -270,7 +270,8 @@ cd "$4"
 wdir=$(pwd)
 [[ -e $DISK ]] && die "$4/$DISK already exists; move it away to rebuild"
 
-work=$(mktemp -d)
+# In TMPDIR by name: macOS's mktemp -d alone ignores it (the unit tests run there).
+work=$(mktemp -d "${TMPDIR:-/tmp}/make-nobara.XXXXXX")
 qemu_pid=""
 # keep_evidence: a failure's state into WORK_DIR/failed-<time>/ (the farm's
 # failures go to /bkoscratch, CLAUDE.md), before the work dir goes: the

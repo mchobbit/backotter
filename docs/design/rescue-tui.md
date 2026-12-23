@@ -1947,7 +1947,9 @@ mount that refuses every mount).
     loader and OpenBSD's boot, else the console's layout where `native`
     is named; where none of these is given (`where` `none`, a builder
     bko-holt doesn't know, two prompts in different layouts, a dump
-    before RT10l) the Passphrases line says it isn't known.  `where`
+    before RT10l), or an older dump has US from Debian's initramfs.conf
+    alone (`guessed_us`, QA 29), the Passphrases line says it isn't
+    known.  `where`
     `system` (a container the running system opens after switch-root,
     since the review of RT10l) gives the console's map in its `xkb`.  Its screen has a <
     Back > so Esc is Back, as the mock's text says.  Since open question
@@ -2666,7 +2668,8 @@ start-up prompts in different layouts.
   kept header's is `luks`) whose `name` is one of the key's `names` or
   whose `device` is one of its `devices` (`plan::Key` reads `devices`
   now).  `At::Layout` when they agree, `At::Differ` (in the prompts'
-  order) when they don't, `At::Unknown` when one has no layout.  No
+  order) when they don't, `At::Unknown` when one has no layout or
+  `guessed_us`'s US.  No
   `prompts` (a dump before it, or null) gives `boot_prompt`'s one
   answer, as before.  A list that names the key nowhere gives
   `At::NotAtStart` (review fixes, 08fe790f): no start-up prompt asks it, so

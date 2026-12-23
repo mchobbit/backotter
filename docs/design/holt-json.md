@@ -5092,7 +5092,9 @@ the backup tool: it writes the dump as it is.
   or with null, takes `boot_prompt`'s one answer; a key a list names
   nowhere isn't asked at start-up (since the review fixes; first it took
   `boot_prompt`'s too) (`keyboard::key_prompt`,
-  rescue/src/app/keyboard.rs); one passphrase at
+  rescue/src/app/keyboard.rs); a US that an older dump took from
+  Debian's initramfs.conf alone isn't known (`guessed_us`, the same
+  file; QA 29); one passphrase at
   prompts of different layouts gets the line, not an offer
   (`kb_start_differs`, rescue/src/app/strings.rs; open question 47); with
   more than one passphrase the offer names what it opens, by its mount
@@ -5910,7 +5912,9 @@ Tiny Hat) get neither.  The schema stays 1.
   unless grub.cfg loads a keymap) or the initramfs, by builder:
   initramfs-tools `KEYMAP=y` from the last file mkinitramfs reads (a
   package's `conf-hooks.d` comes after initramfs.conf) with
-  console-setup installed, dracut's i18n module, mkinitcpio's
+  console-setup installed (`/etc/default/keyboard`'s layout, not X11's
+  own; not known where its `KMAP` names a map instead), dracut's i18n
+  module, mkinitcpio's
   keymap or sd-vconsole hook before encrypt, booster `vconsole: true`,
   mkinitfs's keymap feature.  FreeBSD with GELI: the loader, US.
   OpenBSD with softraid CRYPTO: boot, US.  `boot_prompt.xkb` is new to
@@ -6022,7 +6026,8 @@ Built 2026-12-07 (d7bffdb1), from two reviews of aa54ac78 and 52cfda14.
   running system asks after switch-root, with the console's map, for
   crypttab's other entries and for other ZFS keys read at a prompt:
   `boot_prompt.where` `system` (new), its `xkb` the console's keymap,
-  else Debian's setupcon map, else US.  Nothing is asked for a crypttab
+  else Debian's setupcon map (as in the initramfs), else US.  Nothing is
+  asked for a crypttab
   entry with `noauto` or with a key (a key file, random keys for swap),
   or for a LUKS container no one opens at start-up.  Both prompts in one
   layout: the initramfs's answer, its `why` naming both.  In different

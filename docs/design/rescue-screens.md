@@ -1443,7 +1443,9 @@ that the same keys give the same characters there.
   (GELI), OpenBSD's boot (softraid) and GRUB's own prompt without a GRUB
   keymap (Manjaro's LUKS1) are always US.
 - Not shown when the layouts already agree, when the dump doesn't know the
-  prompt's layout or the passphrase is asked at prompts of different
+  prompt's layout (nor does one made before 2026-12-23 that says US
+  because of Debian's `initramfs.conf KEYMAP=n`, unless the machine's own
+  layout is US) or the passphrase is asked at prompts of different
   layouts (the Passphrases line says so instead), over ssh or serial, or
   on Haiku.
 - The same holds for an old passphrase typed here (a kept header, a

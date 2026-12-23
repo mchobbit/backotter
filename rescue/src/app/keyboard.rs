@@ -166,11 +166,15 @@ pub fn desktop(kb: Option<&Value>) -> Vec<Xkb> {
 /// console's own layout where the prompt loads one (`native` named);
 /// None where the dump doesn't say (`where` `none`: nothing is asked at
 /// start-up; a builder bko-holt doesn't know; two prompts in different
-/// layouts, holt-json.md's open question 34; every dump before RT10l).
+/// layouts, holt-json.md's open question 34; every dump before RT10l), or
+/// says US from too little (`guessed_us`).
 /// `where` `system` (a container the running system opens) gives its
 /// `xkb`, the console's map.
 pub fn boot_prompt(kb: Option<&Value>) -> Option<Xkb> {
     let b = kb?.get("boot_prompt").filter(|b| !b.is_null())?;
+    if b.get_str("where") == Some("initramfs") && kb.is_some_and(guessed_us) {
+        return None;
+    }
     if let Some(x) = b.get("xkb") {
         if let Some(layout) = x.get_str("layout").filter(|l| xkb_name(l)) {
             let variant = x.get_str("variant").filter(|v| xkb_name(v)).map(str::to_string);
@@ -184,6 +188,25 @@ pub fn boot_prompt(kb: Option<&Value>) -> Option<Xkb> {
         return canonical(kb);
     }
     None
+}
+
+/// Whether a US initramfs prompt in KB is one bko-holt gave Debian's
+/// initramfs-tools from initramfs.conf's `KEYMAP` alone, as it did from
+/// 2026-12-07 until QA 29: the packages' own files have the last word there,
+/// and cryptsetup-initramfs's asks for the console's map.  So that prompt's
+/// layout isn't known, unless the console's is US too.  With GRUB's prompt
+/// before it, `why` is GRUB's: any US there on a machine of Debian's family.
+fn guessed_us(kb: &Value) -> bool {
+    const CONF: Option<&str> = Some("/etc/default/keyboard");
+    let guess = match kb.str_at(&["boot_prompt", "builder"]) {
+        Some("initramfs-tools") => kb
+            .str_at(&["boot_prompt", "why"])
+            .and_then(|w| w.split_once("initramfs.conf KEYMAP="))
+            .is_some_and(|(_, k)| !k.starts_with(['y', 'Y'])),
+        Some("grub") => kb.str_at(&["console", "source"]) == CONF,
+        _ => false,
+    };
+    guess && !(kb.str_at(&["xkb", "source"]) == CONF && canonical(Some(kb)) == Some(Xkb::of(&US)))
 }
 
 /// What the start-up prompts say of one passphrase.
@@ -209,7 +232,8 @@ pub enum At {
 /// one of its `devices`.  A dump without `prompts` (before it, or null:
 /// not known) gives `boot_prompt`'s one answer, as before.  A list that
 /// names none of them says no start-up prompt asks it (review of open
-/// question 34).  One entry whose layout isn't known makes it unknown.
+/// question 34).  One entry whose layout isn't known (`guessed_us` too)
+/// makes it unknown.
 pub fn key_prompt(kb: Option<&Value>, kind: &str, names: &[String], devices: &[String]) -> At {
     let kind = if kind == "luks_kept_header" { "luks" } else { kind };
     let Some(listed) = kb.and_then(|k| k.get("prompts")).and_then(Value::as_array) else {
@@ -227,6 +251,9 @@ pub fn key_prompt(kb: Option<&Value>, kind: &str, names: &[String], devices: &[S
     for e in mine {
         let Some(layout) = e.get("xkb").and_then(|x| x.get_str("layout")).filter(|l| xkb_name(l)) else { return At::Unknown };
         let x = Xkb { layout: layout.to_string(), variant: e.get("xkb").and_then(|x| x.get_str("variant")).filter(|v| xkb_name(v)).map(str::to_string) };
+        if e.get_str("where") == Some("initramfs") && x == Xkb::of(&US) && kb.is_some_and(guessed_us) {
+            return At::Unknown;
+        }
         if !seen.contains(&x) {
             seen.push(x);
         }
@@ -450,6 +477,57 @@ mod tests {
         // A layout that isn't XKB's form is no answer.
         let bad = kb(r#"{"boot_prompt": {"where": "initramfs", "us_fallback": null, "native": null, "xkb": {"layout": "de; reboot", "variant": null}}}"#);
         assert_eq!(boot_prompt(Some(&bad)), None);
+    }
+
+    /// Review of QA 29: dumps made before it give Debian's initramfs US from
+    /// initramfs.conf alone: not known, at that prompt only.
+    #[test]
+    fn an_older_dumps_guess_isnt_known() {
+        let v = |x: &str| vec![x.to_string()];
+        let us = Xkb::of(&US);
+        let de = Xkb { layout: "de".into(), variant: None };
+        // As a dump of Debian has it, its layout OWN, with its /home asked
+        // for later.
+        let kb = |builder: &str, why: &str, own: &str| {
+            let (first, grub) = if builder == "grub" {
+                ("grub", r#"{"kind": "luks", "name": "cryptroot", "device": "vda2", "where": "grub", "xkb": {"layout": "us", "variant": null}}, "#)
+            } else {
+                ("initramfs", "")
+            };
+            crate::json::parse(&format!(
+                r#"{{"console": {{"source": "/etc/default/keyboard", "native": null, "cmdline": null}},
+                    "boot_prompt": {{"where": "{first}", "builder": "{builder}", "native": null, "us_fallback": true, "why": "{why}", "xkb": {{"layout": "us", "variant": null}}}},
+                    "prompts": [{grub}{{"kind": "luks", "name": "cryptroot", "device": "vda2", "where": "initramfs", "xkb": {{"layout": "us", "variant": null}}}},
+                                {{"kind": "luks", "name": "home_crypt", "device": "vdb1", "where": "system", "xkb": {{"layout": "{own}", "variant": null}}}}],
+                    "xkb": {{"source": "/etc/default/keyboard", "model": "pc105", "layout": "{own}", "variant": null, "options": null}},
+                    "canonical": {{"layout": "{own}", "variant": null, "from": "xkb"}}}}"#
+            ))
+            .unwrap()
+        };
+        let root = |k: &Value| key_prompt(Some(k), "luks", &v("cryptroot"), &v("vda2"));
+        let home = |k: &Value| key_prompt(Some(k), "luks", &v("home_crypt"), &v("vdb1"));
+        let (n, grub) = ("initramfs.conf KEYMAP=n (cryptroot)", "GRUB_ENABLE_CRYPTODISK=y (/boot is in a LUKS container), and grub.cfg loads no keymap");
+        let old = kb("initramfs-tools", n, "de");
+        assert_eq!((boot_prompt(Some(&old)), root(&old), home(&old)), (None, At::Unknown, At::Layout(de.clone())));
+        // The words it had with a prompt of another layout after it.
+        let two = format!("two start-up prompts in different layouts: initramfs us ({n}), then the running system de (home_crypt: asked after start-up, with the console's map)");
+        let old = kb("initramfs-tools", &two, "de");
+        assert_eq!((root(&old), home(&old)), (At::Unknown, At::Layout(de.clone())));
+        // GRUB's prompt first: GRUB's US is known, the initramfs's isn't.
+        let old = kb("grub", grub, "de");
+        assert_eq!((boot_prompt(Some(&old)), root(&old), home(&old)), (Some(us.clone()), At::Unknown, At::Layout(de)));
+        // On a US machine it is US either way.  And what bko-holt says since,
+        // or had right before.
+        for (builder, why, own) in [
+            ("initramfs-tools", n, "us"),
+            ("grub", grub, "us"),
+            ("initramfs-tools", "conf-hooks.d/cryptsetup KEYMAP=y, but console-setup isn't installed (cryptroot)", "de"),
+            ("initramfs-tools", "initramfs.conf KEYMAP=yes (cryptroot)", "de"),
+            ("mkinitcpio", "mkinitcpio HOOKS has neither keymap nor sd-vconsole (cryptroot)", "de"),
+        ] {
+            let k = kb(builder, why, own);
+            assert_eq!((boot_prompt(Some(&k)), root(&k)), (Some(us.clone()), At::Layout(us.clone())), "{why}");
+        }
     }
 
     /// Open question 47: the characters on other keys at two prompts.

@@ -360,7 +360,7 @@ pub(crate) fn stale_pool_problems(
 }
 
 /// Whether DEV is one of LAYOUT's disks or partitions.
-fn is_leaf(layout: &Layout, dev: &str) -> bool {
+pub(super) fn is_leaf(layout: &Layout, dev: &str) -> bool {
     layout
         .disks
         .iter()
@@ -369,7 +369,7 @@ fn is_leaf(layout: &Layout, dev: &str) -> bool {
 
 /// The disks and partitions DEV sits on (DEV itself when it is one), its
 /// slaves followed down (md members, device-mapper slaves).
-pub(super) fn leaves(layout: &Layout, dev: &str, depth: usize, out: &mut Vec<String>) {
+fn leaves(layout: &Layout, dev: &str, depth: usize, out: &mut Vec<String>) {
     if is_leaf(layout, dev) {
         if !out.iter().any(|x| x == dev) {
             out.push(dev.to_string());
@@ -414,7 +414,7 @@ fn md_labels_zeroed(layout: &Layout, members: &[String]) -> bool {
 
 /// The md array or device-mapper device whose partition DEV is (md9p1:
 /// ZFS partitions an md device it is given whole).
-fn array_of_partition(layout: &Layout, dev: &str) -> Option<String> {
+pub(super) fn array_of_partition(layout: &Layout, dev: &str) -> Option<String> {
     ["md_arrays", "dm_devices"].iter().find_map(|sect| {
         layout
             .v

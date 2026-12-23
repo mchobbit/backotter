@@ -532,10 +532,11 @@ root).*  Where this section left it open:
   partition empty.  Whatever was left out is erased on the disk that holds
   it now only with `--accept-empty` (load/left_out.rs, holt-json.md's
   `only_copy`): of any type, mounted at the run or not, changed since or
-  not, on a partition, an array, a volume or in a pool.  Not asked: where
-  only zeros, swap or a FAT with no files is there now; about BitLocker and
-  a LUKS container closed now, which the plan only says.  A pool
-  that wasn't imported and wasn't left out, only forgotten, needs
+  not, on a partition, an array, a volume, a multipath or dmraid disk or in
+  a pool, whether or not the kernel shows that disk's partitions.  Not
+  asked: where only zeros, swap or a FAT with no files is there now; about
+  BitLocker and a LUKS container closed now, which the plan only says.  A
+  pool that wasn't imported and wasn't left out, only forgotten, needs
   `--accept-empty` on any disk (`zfs_not_imported`); bko-rescue asks.
 - A partition with nothing bko-holt recognises on it (`content` null in the
   dump: BitLocker, ReiserFS, APFS, HFS+; QA 10) is one of those, by its

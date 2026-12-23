@@ -8,20 +8,21 @@
 //! What counts is what a target holds right now.  A partition or a disk is
 //! known by what it held (its type and UUID), else by its place on the disk
 //! it was on; what lies on something else (an md array, a volume, an open
-//! LUKS container, a ZFS pool) by what that is on.  No question where nothing
-//! is there but zeros, swap or a FAT with no file on it, nor about
-//! `BitLocker` and a closed LUKS container: the notes alone say that they
-//! come back empty.
+//! LUKS container, a ZFS pool) by what that is on; what lies on a disk that
+//! the layout knows nothing on (a path of a multipath disk) as if it were on
+//! it.  No question where nothing is there but zeros, swap or a FAT with no
+//! file on it, nor about `BitLocker` and a closed LUKS container: the notes
+//! alone say that they come back empty.
 
 use super::codes::{Problem, ProblemCode};
-use super::commands::{Builder, ZERO_HEAD, guid_text, imported_guid};
+use super::commands::{Builder, ZERO_HEAD, guid_text, imported_guid, part_node};
 use super::layout::{Disk, Layout};
 use super::target::{self, Mapping, System, TargetDisk};
-use super::unbacked::leaves;
+use super::unbacked::{array_of_partition, is_leaf};
 use super::unrecognised::{By, called, named};
 use super::{Options, Stage, shell_quote};
 use crate::blockdev::BlockDev;
-use crate::bytes::{ByteSource, FileSource, is_zero};
+use crate::bytes::{ByteSource, FileSource, OffsetSource, is_zero};
 use crate::json::Value;
 use crate::probe::Content;
 use crate::sys::Sys;
@@ -38,13 +39,15 @@ pub(super) fn held(d: &Value) -> Option<&Value> {
 }
 
 /// One device of something left out: what `--accept-empty` calls it (NAME),
-/// and the disk or partition LEAF it is on (WITHIN what that held, `HELD`)
-/// or is.
+/// and the disk or partition LEAF it is or is on, where `HELD` is looked for:
+/// what it held itself or, WITHIN something on the way down, that.  BARE: it
+/// isn't LEAF, on which the layout has nothing.
 struct On<'a> {
     name: String,
     leaf: String,
     held: &'a Value,
     within: bool,
+    bare: bool,
 }
 
 /// Something left out: what it held, and its devices.
@@ -107,7 +110,7 @@ fn things(layout: &Layout) -> Vec<Thing<'_>> {
     for d in &datasets {
         // (With the one it is under.)
         if !datasets.iter().any(|x| under(d, x)) {
-            let on = in_pool(layout, d, d);
+            let on = in_pool(layout, d);
             out.push(Thing {
                 held: &Value::Null,
                 on,
@@ -123,12 +126,7 @@ fn things(layout: &Layout) -> Vec<Thing<'_>> {
         if volume.as_ref().is_some_and(of) {
             continue;
         }
-        let name = called(d, dev);
-        let whole = whole.get_str("name").unwrap_or(dev);
-        let on = match &volume {
-            Some(v) => in_pool(layout, v, &name),
-            None => lies_on(layout, dev, whole, &name, held),
-        };
+        let on = lies_on(layout, dev, called(d, dev), held);
         match out.iter_mut().find(|t| same_thing(t.held, held)) {
             Some(t) => t.on.extend(on),
             None => out.push(Thing { held, on }),
@@ -147,47 +145,89 @@ fn zfs_volume(d: &Value) -> Option<String> {
 }
 
 /// Device DEV, called NAME, that held HELD: itself, when it is a disk or a
-/// partition of one, else the disks and partitions under WHOLE, which it is
-/// or is a partition of.
-fn lies_on<'a>(
-    layout: &'a Layout,
-    dev: &str,
-    whole: &str,
-    name: &str,
-    held: &'a Value,
-) -> Vec<On<'a>> {
-    let mut under = Vec::new();
-    leaves(layout, dev, 0, &mut under);
-    if under == [dev] {
-        return vec![On {
-            name: name.into(),
-            leaf: dev.into(),
-            held,
-            within: false,
-        }];
-    }
-    let mut under = Vec::new();
-    leaves(layout, whole, 0, &mut under);
-    within(layout, under, name)
-}
-
-/// What is called NAME, in what the disks and partitions UNDER hold.
-fn within<'a>(layout: &'a Layout, under: Vec<String>, name: &str) -> Vec<On<'a>> {
-    let one = |leaf: String| {
-        let d = layout.device(&leaf)?;
-        let held = held(d).or_else(|| d.get("content"))?;
-        Some(On {
-            name: name.into(),
-            leaf,
-            held,
-            within: true,
-        })
+/// partition of one, else on the disks and partitions under it.
+fn lies_on<'a>(layout: &'a Layout, dev: &str, name: String, held: &'a Value) -> Vec<On<'a>> {
+    let o = On {
+        name,
+        leaf: dev.into(),
+        held,
+        within: false,
+        bare: false,
     };
-    under.into_iter().filter_map(one).collect()
+    let Some(under) = beneath(layout, dev) else {
+        return vec![o];
+    };
+    let mut out = Vec::new();
+    follow(layout, &o, under, 0, &mut out);
+    out
 }
 
-/// What is called NAME, in the pool of dataset DS.
-fn in_pool<'a>(layout: &'a Layout, ds: &str, name: &str) -> Vec<On<'a>> {
+/// O on each of UNDER, followed down to the disks and partitions (OUT): there
+/// it is known by the last thing on the way that the layout has the content
+/// of.
+fn follow<'a>(
+    layout: &'a Layout,
+    o: &On<'a>,
+    under: Vec<String>,
+    depth: usize,
+    out: &mut Vec<On<'a>>,
+) {
+    for leaf in under {
+        let has = layout
+            .device(&leaf)
+            .and_then(|d| held(d).or_else(|| d.get("content")))
+            .filter(|c| !c.is_null());
+        let on = On {
+            name: o.name.clone(),
+            leaf,
+            held: has.unwrap_or(o.held),
+            within: o.within || has.is_some(),
+            bare: has.is_none(),
+        };
+        match beneath(layout, &on.leaf) {
+            Some(under) if depth < 8 => follow(layout, &on, under, depth + 1, out),
+            None if !out.iter().any(|x| x.leaf == on.leaf) => out.push(on),
+            _ => {}
+        }
+    }
+}
+
+/// What DEV is on: a ZFS volume or a partition of one, its pool's devices; a
+/// partition of an array or a mapping, that; else its members or slaves.
+/// None for a disk or a partition of one.
+fn beneath(layout: &Layout, dev: &str) -> Option<Vec<String>> {
+    let is = |d: &Value| d.get_str("name") == Some(dev);
+    let volume = layout
+        .arr(&["storage", "disks"])
+        .iter()
+        .find(|d| is(d) || d.arr_at(&["partitions"]).iter().any(is))
+        .and_then(zfs_volume);
+    match volume {
+        Some(v) => Some(vdevs(layout, &v)),
+        None if is_leaf(layout, dev) => None,
+        None => Some(match array_of_partition(layout, dev) {
+            Some(whole) => vec![whole],
+            None => layout.slaves(dev),
+        }),
+    }
+}
+
+/// Dataset DS, on its pool's devices.
+fn in_pool<'a>(layout: &'a Layout, ds: &str) -> Vec<On<'a>> {
+    let o = On {
+        name: ds.into(),
+        leaf: String::new(),
+        held: &Value::Null,
+        within: true,
+        bare: false,
+    };
+    let mut out = Vec::new();
+    follow(layout, &o, vdevs(layout, ds), 0, &mut out);
+    out
+}
+
+/// The devices of the pool of dataset DS.
+fn vdevs(layout: &Layout, ds: &str) -> Vec<String> {
     let pool = ds.split('/').next();
     let named = |p: &&Value| p.get_str("name") == pool;
     let live = layout
@@ -195,33 +235,37 @@ fn in_pool<'a>(layout: &'a Layout, ds: &str, name: &str) -> Vec<On<'a>> {
         .iter()
         .find(named)
         .and_then(imported_guid);
-    let mut under = Vec::new();
-    for p in layout
+    layout
         .arr(&["storage", "zfs", "pools_from_labels"])
         .iter()
         .filter(named)
-    {
-        if live.is_none() || guid_text(p.get("pool_guid")) == live {
-            for d in p
-                .arr_at(&["member_devices"])
-                .iter()
-                .filter_map(Value::as_str)
-            {
-                leaves(layout, d, 0, &mut under);
-            }
-        }
-    }
-    within(layout, under, name)
+        .filter(|p| live.is_none() || guid_text(p.get("pool_guid")) == live)
+        .flat_map(|p| p.arr_at(&["member_devices"]))
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
 }
 
 /// A disk or partition B of target T, which is SRC's, that this run wipes:
-/// what a probe of it finds.
+/// what a probe of it finds.  It is LEN bytes of F, at START.
 struct Now<'a> {
     src: &'a Disk,
     t: &'a TargetDisk,
-    b: &'a BlockDev,
+    b: BlockDev,
     f: FileSource,
+    start: u64,
+    len: u64,
     all: Vec<Content>,
+}
+
+impl Now<'_> {
+    fn bytes(&self) -> OffsetSource<'_> {
+        OffsetSource {
+            inner: &self.f,
+            start: self.start,
+            len: self.len,
+        }
+    }
 }
 
 /// Each of them; none of a target that this session's partition stage wrote.
@@ -234,14 +278,55 @@ fn now<'a>(layout: &'a Layout, sys: &Sys, system: &'a System, mapping: &Mapping)
         if target::load_wrote(layout, src, t, sys) {
             continue;
         }
+        let mut add = |b: BlockDev, f: Option<FileSource>, at: Option<(u64, u64)>| {
+            let Some(f) = f else { return };
+            let (start, len) = at.unwrap_or((0, f.size()));
+            let mut n = Now {
+                src,
+                t,
+                b,
+                f,
+                start,
+                len,
+                all: Vec::new(),
+            };
+            n.all = crate::probe::probe_all(&n.bytes());
+            out.push(n);
+        };
         for b in std::iter::once(&t.b).chain(&t.parts) {
-            if let Some(f) = sys.open_dev(&b.dev_path()) {
-                let all = crate::probe::probe_all(&f);
-                out.push(Now { src, t, b, f, all });
-            }
+            add(b.clone(), sys.open_dev(&b.dev_path()), None);
+        }
+        for (b, start) in unseen(layout, src, t) {
+            let at = (start, b.size_bytes);
+            add(b, sys.open_dev(&t.b.dev_path()), Some(at));
         }
     }
     out
+}
+
+/// The partitions of target T, SRC's, by its own table, that the kernel shows
+/// none for (something here has the disk: a multipath mapping, an array),
+/// each with the byte it starts at.
+fn unseen(layout: &Layout, src: &Disk, t: &TargetDisk) -> Vec<(BlockDev, u64)> {
+    let unit = t.b.logical_block_size.max(512) / 512;
+    let one = |(n, start, sectors): (u32, u64, u64)| {
+        let start = start.checked_mul(unit)?;
+        if t.parts.iter().any(|p| p.start_sectors == Some(start)) {
+            return None;
+        }
+        let node = part_node(layout, src, &t.b.name, n);
+        let b = BlockDev {
+            name: node.strip_prefix("/dev/").unwrap_or(&node).into(),
+            parent: Some(t.b.name.clone()),
+            partition_number: Some(n),
+            start_sectors: Some(start),
+            size_bytes: sectors.saturating_mul(unit * 512),
+            ..BlockDev::default()
+        };
+        Some((b, start.checked_mul(512)?))
+    };
+    let extents = t.table.iter().flat_map(crate::parttable::Table::extents);
+    extents.filter_map(one).collect()
 }
 
 /// Where O is of NOW: what it held itself, or, in its place, something else
@@ -264,7 +349,7 @@ fn here<'a>(layout: &Layout, now: &'a [Now<'a>], o: &On<'_>) -> Vec<(&'a Now<'a>
         })
         .map(|n| (n, None))
         .collect();
-    if o.within {
+    if o.within && !(o.bare && itself.is_empty()) {
         return itself;
     }
     let found = if itself.is_empty() {
@@ -330,12 +415,13 @@ fn unasked(layout: &Layout, o: &On<'_>, n: &Now<'_>) -> bool {
     let same = n.all.iter().any(|x| x.kind == ty(o.held));
     match n.all.first() {
         None => {
-            let head =
-                n.f.read_at(0, usize::try_from(ZERO_HEAD).unwrap_or(usize::MAX));
+            let head = n
+                .bytes()
+                .read_at(0, usize::try_from(ZERO_HEAD).unwrap_or(usize::MAX));
             let bitlocker = o.held.is_null() && head.get(3..11) == Some(&b"-FVE-FS-"[..]);
             bitlocker || (!head.is_empty() && is_zero(&head))
         }
-        Some(x) if x.kind == "vfat" => !fat_has_files(&n.f),
+        Some(x) if x.kind == "vfat" => !fat_has_files(&n.bytes()),
         // The plan asks about each volume on a volume group's (`lv_unread`).
         Some(_) => {
             n.all.iter().all(|x| x.kind == "swap")
@@ -443,8 +529,9 @@ pub(crate) fn problems(
 
 /// The problem for T, when NOW has something of it.
 fn problem(layout: &Layout, t: &Thing<'_>, now: &[Now<'_>]) -> Option<Problem> {
-    // (A closed container on a volume or an array.)
-    if t.on.iter().any(|o| o.within) && matches!(ty(t.held), "crypto_LUKS" | "swap") {
+    // (A closed container on a volume, an array or a mapping.)
+    let on = |o: &On<'_>| o.within || o.bare;
+    if t.on.iter().any(on) && matches!(ty(t.held), "crypto_LUKS" | "swap") {
         return None;
     }
     let mut found = Vec::new();
@@ -500,14 +587,19 @@ impl Builder<'_> {
     }
 
     /// A note for each disk, partition or volume left out that the layout
-    /// has no `content` for: load makes nothing on it.
+    /// has no `content` for: load makes nothing on it.  And for each on a
+    /// mapping that load doesn't make (a multipath disk's).
     pub(super) fn left_out_notes(&mut self) {
         for (d, whole, sect) in marked(self.layout) {
             let dev = d.get_str("name").unwrap_or_default();
-            let Some(held) = held(d).filter(|_| d.get("content").is_none_or(Value::is_null)) else {
+            let Some(held) = held(d) else {
                 continue;
             };
-            if self.names.dev(dev).is_none() {
+            let made = self.names.dev(dev).is_some();
+            let restored = |x: &String| self.names.dev(x).is_some();
+            let lost = sect == "dm_devices" && self.disks_under(dev).iter().any(restored);
+            let bare = d.get("content").is_none_or(Value::is_null);
+            if (made && !bare) || (!made && !lost) {
                 continue;
             }
             let out = match ty(held) {
@@ -524,10 +616,13 @@ impl Builder<'_> {
                 "disks" => "disk",
                 _ => "volume",
             };
-            self.notes.push(format!(
-                "{}: {out}: nothing is made there, and it comes back as an empty {kind}",
-                called(d, dev)
-            ));
+            let then = if made {
+                format!("nothing is made there, and it comes back as an empty {kind}")
+            } else {
+                format!("load doesn't make {dev}, so it doesn't come back")
+            };
+            self.notes
+                .push(format!("{}: {out}: {then}", called(d, dev)));
         }
     }
 }

@@ -168,7 +168,19 @@ MASK_UNITS=(
     # RAM and deletes them, and hibernate-clear deletes HibernateLocation, so a
     # hibernated system would no longer find its image.
     systemd-pstore.service systemd-hibernate-clear.service
+    # Nor its hardware clock (RTC_DIRECTIVES): timesyncd has no setting that
+    # keeps the kernel from copying the clock to the RTC once it syncs.
+    systemd-timesyncd.service
 )
+# The machine's hardware clock (docs/design/ro-boot.md, "The RTC"): the stick
+# never sets it.  chrony's rtcsync (Ubuntu's chrony.conf has it) tells the
+# kernel the clock is synced, and the kernel then copies the system time to
+# the RTC every 11 minutes, in UTC: a machine whose RTC keeps local time (one
+# that also boots Windows) comes back with its clock off by its time zone.
+# chrony keeps NTP for the stick's own clock; no_rtc_sync comments these out
+# of every file in /etc/chrony (rtcfile and rtcautotrim write the RTC too).
+# chrony's directives are case-insensitive.
+RTC_DIRECTIVES='rtcsync|rtcfile|rtcautotrim'
 # udev rules masked by stick/layer's empty files of the same name (see them).
 MASK_RULES=(64-md-raid-assembly.rules 69-lvm.rules 69-bcache.rules)
 DISABLE_UNITS=(ssh.service ssh.socket)     # remote-access and key-access start ssh.service
@@ -355,6 +367,49 @@ chroot_api() {
     mount_on -t tmpfs tmpfs "$1/run"
     mkdir -p "$1/run/systemd/resolve"
     cp -L /etc/resolv.conf "$1/run/systemd/resolve/stub-resolv.conf"
+}
+# rtc_lines ROOT: the lines of ROOT's chrony configuration that would have
+# the RTC set (RTC_DIRECTIVES), as FILE:LINE:TEXT; none when it has no chrony.
+rtc_lines() {
+    local f files
+    [[ -d $1/etc/chrony ]] || return 0
+    mapfile -d '' -t files < <(find "$1/etc/chrony" -type f -print0 | sort -z)
+    for f in "${files[@]}"; do
+        awk -v f="${f#"$1"}" -v re="^[[:space:]]*($RTC_DIRECTIVES)([[:space:]]|\$)" \
+            'tolower($0) ~ re { print f ":" FNR ":" $0 }' "$f"
+    done
+}
+# no_rtc_sync ROOT: RTC_DIRECTIVES commented out of ROOT's chrony
+# configuration, each with a note (each file rewritten in place: its owner and
+# mode stay).  Refused when chrony.conf reads settings from outside
+# /etc/chrony (an include or confdir elsewhere), or /etc/chrony holds a
+# symbolic link: neither is looked at here.
+no_rtc_sync() {
+    local f files out n=0
+    if [[ ! -f $1/etc/chrony/chrony.conf ]]; then
+        log ""
+        log "== RTC: no chrony.conf; systemd-timesyncd masked"
+        return 0
+    fi
+    out=$(find "$1/etc/chrony" -type l)
+    [[ -z $out ]] || die "/etc/chrony holds symbolic links, which no_rtc_sync doesn't follow:"$'\n'"$out"
+    out=$(awk 'tolower($1) ~ /^(include|confdir)$/ { for (i = 2; i <= NF; i++) if ($i !~ /^\/etc\/chrony\//) print $i }' \
+        "$1/etc/chrony/chrony.conf") || die "can't read $1/etc/chrony/chrony.conf"
+    [[ -z $out ]] || die "chrony.conf reads settings from outside /etc/chrony (${out//$'\n'/ }): no_rtc_sync doesn't look there"
+    mapfile -d '' -t files < <(find "$1/etc/chrony" -type f -print0 | sort -z)
+    for f in "${files[@]}"; do
+        [[ -n $(awk -v re="^[[:space:]]*($RTC_DIRECTIVES)([[:space:]]|\$)" 'tolower($0) ~ re { print; exit }' "$f") ]] ||
+            continue
+        awk -v re="^[[:space:]]*($RTC_DIRECTIVES)([[:space:]]|\$)" \
+            'tolower($0) ~ re { print "# BackOtter: the stick never sets the machine'"'"'s RTC (docs/design/ro-boot.md)"; print "#" $0; next }
+             { print }' "$f" >"$f.bko-rtc" &&
+            cat "$f.bko-rtc" >"$f" && rm -f "$f.bko-rtc" || die "can't rewrite $f"
+        n=$((n + 1))
+    done
+    out=$(rtc_lines "$1")
+    [[ -z $out ]] || die "chrony would still set the RTC:"$'\n'"$out"
+    log ""
+    log "== RTC: chrony keeps NTP, with no ${RTC_DIRECTIVES//|/, } ($n file(s) changed); systemd-timesyncd masked"
 }
 # write_source DIR NAME URI SUITES KEY [COMPONENTS]: a deb822 apt source, for
 # component main unless COMPONENTS says otherwise.
@@ -554,6 +609,13 @@ if [[ -n $REFRESH_FROM ]]; then
     install_bins "$upper"
     # The image's root, as casper stacks it: the layer on the base, read-only.
     mount_on -t overlay overlay -o "ro,lowerdir=$upper:$SLIM/rootfs" "$root"
+    # (A refresh changes nothing but the binaries, img_inputs.py's C2: a parent
+    # from before no_rtc_sync keeps its RTC sync until a full layer build.)
+    rtc=$(rtc_lines "$root")
+    if [[ -n $rtc ]]; then
+        log ""
+        log "== RTC: the parent's layer lets chrony set the machine's RTC (${rtc%%$'\n'*}): a full layer build stops it (no_rtc_sync)"
+    fi
     chroot_api "$root"
     check_bins_run
     holt_api
@@ -722,6 +784,7 @@ chmod 440 "$root/etc/sudoers.d/backotter"
 in_root visudo -cq -f /etc/sudoers.d/backotter || die "sudoers file rejected"
 
 in_root systemctl mask "${MASK_UNITS[@]}" >/dev/null 2>&1
+no_rtc_sync "$root"
 in_root systemctl disable "${DISABLE_UNITS[@]}" >/dev/null 2>&1
 in_root systemctl enable "${ENABLE_UNITS[@]}" >/dev/null 2>&1
 # openssh-server's postinst generated host keys; every stick makes its own.

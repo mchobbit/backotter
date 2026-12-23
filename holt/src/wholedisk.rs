@@ -18,7 +18,7 @@
 //! than this module refuses it as ever, where without the table it would
 //! run mkfs.fat with no `-I`, which stops there with the disks wiped.
 //! `Layout::from_json` takes the mark (`fat_layout`).  dump says what an
-//! older GPT under it still lists, as it does of the others (`warn_listed`).
+//! older GPT under it still lists, as it does of the others (`warn_idle`).
 //!
 //! And an MBR with boot code and no partition on a disk with nothing else:
 //! the dump has the code, and load writes the sector back.
@@ -400,32 +400,54 @@ fn rest_zero(src: &dyn ByteSource) -> bool {
     size >= 512 && zero(512, head) && zero(tail, size)
 }
 
-/// Says that what is left of an older GPT on the disk D, which SRC reads and
-/// nothing here uses, lists partitions, if it does: they may be what is
-/// wanted, and the dump has what the disk holds itself, of the types KINDS.
-fn warn_listed(sys: &Sys, d: &Dev, src: &dyn ByteSource, kinds: &[&str]) {
-    let listed = parttable::read_gpt(src, d.ss()).map_or(0, |g| g.parts.len());
+/// How many partitions the GPT on the disk D, which SRC reads, lists, or what
+/// is left of one.
+fn listed(d: &Dev, src: &dyn ByteSource) -> usize {
+    parttable::read_gpt(src, d.ss()).map_or(0, |g| g.parts.len())
+}
+
+/// Says what the dump lacks of the disk D, which holds what is of the types
+/// KINDS itself, in no use: the partitions that what is left of an older GPT
+/// there lists (LISTED of them), which may be what is wanted; and an md
+/// member's array, whatever that GPT lists, and with no table at all: a
+/// restore makes nothing of a member alone.
+fn warn_idle(sys: &Sys, d: &Dev, listed: usize, kinds: &[&str]) {
+    let member = kinds.first() == Some(&"linux_raid_member");
+    let on = format!(
+        "{}: {} is on the disk itself, in use by nothing here",
+        d.b.name,
+        kinds.join(" and ")
+    );
     if listed == 0 {
+        if member {
+            sys.warn(format!(
+                "{on}: its array isn't running, so this dump has neither the array nor what is on it, and a restore makes neither; if that is what is wanted, start it and dump again"
+            ));
+        }
         return;
     }
-    let array = if kinds.first() == Some(&"linux_raid_member") {
+    let array = if member {
         ", nor the array, which isn't running (if that is what is wanted, start it and dump again)"
     } else {
         ""
     };
     sys.warn(format!(
-        "{}: {} is on the disk itself, in use by nothing here, and what is left of an older GPT lists {listed} partition{}, which the kernel doesn't show: this dump has {} and not the table{array}; if the partitions are what is wanted, repair the table (the backup copy is at the disk's end) and dump again",
-        d.b.name,
-        kinds.join(" and "),
+        "{on}, and what is left of an older GPT lists {listed} partition{}, which the kernel doesn't show: this dump has {} and not the table{array}; if the partitions are what is wanted, repair the table (the backup copy is at the disk's end) and dump again",
         if listed == 1 { "" } else { "s" },
         kinds.first().unwrap_or(&"it"),
     ));
 }
 
+/// The types of FOUND, as `warn_idle` takes them.
+fn kinds(found: &[Content]) -> Vec<&str> {
+    found.iter().map(|c| c.kind.as_str()).collect()
+}
+
 /// Gives each disk and md array of DEVS that holds something itself that,
 /// and no table (`content`); and marks a FAT's (`is_fat`), an MBR's with
 /// nothing but its code (`code_only`), and one that is kept with something
-/// `beside` it.
+/// `beside` it.  And says what the dump lacks of one that holds something in
+/// no use (`warn_idle`): of an md member on a disk with no table too.
 pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
     #[cfg(test)]
     if as_before::on() {
@@ -434,17 +456,27 @@ pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
     for i in 0..devs.len() {
         let Some(d) = devs.get(i) else { continue };
         let name = d.b.name.clone();
-        if !matches!(d.b.kind, Kind::Disk | Kind::Md) || name.starts_with("zd") || d.table.is_none()
-        {
+        if !matches!(d.b.kind, Kind::Disk | Kind::Md) || name.starts_with("zd") {
+            continue;
+        }
+        let kids: Vec<&Dev> = devs
+            .iter()
+            .filter(|p| p.b.parent.as_deref() == Some(name.as_str()))
+            .collect();
+        // An md member in no use, on a disk of which the kernel shows no
+        // partition (one that has some may have been a member before).
+        let idle_member = |found: &[Content]| {
+            kids.is_empty() && member(found) && used(sys, devs, d, found).is_empty()
+        };
+        if d.table.is_none() {
+            if idle_member(&d.contents) {
+                warn_idle(sys, d, 0, &kinds(&d.contents));
+            }
             continue;
         }
         let Some(src) = sys.open_dev(&d.b.dev_path()) else {
             continue;
         };
-        let kids: Vec<&Dev> = devs
-            .iter()
-            .filter(|p| p.b.parent.as_deref() == Some(name.as_str()))
-            .collect();
         let own = |t: &Table| is_fat(&src, t);
         let fat = d.b.kind == Kind::Disk
             && kids
@@ -460,14 +492,24 @@ pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
         } else {
             Vec::new()
         };
-        if let Some((found, true)) = &found {
-            let kinds: Vec<&str> = found.iter().map(|c| c.kind.as_str()).collect();
-            warn_listed(sys, d, &src, &kinds);
+        match &found {
+            Some((found, true)) => warn_idle(sys, d, listed(d, &src), &kinds(found)),
+            Some(_) => {}
+            // Its table stays, and the dump has that alone (or an MBR's disk's
+            // member too, which makes no array either).
+            None if kids.is_empty() && beside.is_empty() => {
+                let found = signatures(&src);
+                if idle_member(&found) {
+                    warn_idle(sys, d, 0, &kinds(&found));
+                }
+            }
+            // (`warn_unshown`'s to say.)
+            None => {}
         }
         // A FAT is in use by its partition from sector 0 too.
         let idle = |x: &Dev| used(sys, devs, x, &signatures(&src)).is_empty();
         if fat && idle(d) && kids.iter().all(|k| idle(k)) {
-            warn_listed(sys, d, &src, &["vfat"]);
+            warn_idle(sys, d, listed(d, &src), &["vfat"]);
         }
         let Some(d) = devs.get_mut(i) else { continue };
         if let Some((found, _)) = found {

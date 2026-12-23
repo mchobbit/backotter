@@ -2787,9 +2787,12 @@ not the content.  Now:
   to 33, or 0 to 5 of 4 KiB), which writing the GPT would have destroyed (the
   user's decision, 2026-12-23).  dump warns then which of the two it took.
   An md member with something newer on it is the member still, as its array's
-  filesystem may show at its start.  A swap area whose header the kernel
-  would refuse is none: of one for 64 KiB pages a GPT leaves the magic, and
-  puts its entries where the header was.
+  filesystem may show at its start.  Its array isn't in the dump, so a restore
+  makes nothing of it: of a member in no use dump always warns, whatever the
+  older GPT lists, where the table stays, and on a disk with no table (but not
+  where the kernel shows a partition: the member is older).  A swap area whose
+  header the kernel would refuse is none: of one for 64 KiB pages a GPT leaves
+  the magic, and puts its entries where the header was.
   A bko-holt from before restores such a dump as any disk without a table.
   The table stays, and the dump is byte for byte as before (`tool.features`,
   below, and the warning of a disk in no use aside), where:

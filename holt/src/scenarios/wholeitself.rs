@@ -168,6 +168,13 @@ fn text(v: &Value) -> String {
         .join("\n")
 }
 
+/// `text` of V less its warnings.
+fn silent(v: &Value) -> String {
+    let mut v = v.clone();
+    v.put("warnings", Vec::<Value>::new());
+    text(&v)
+}
+
 /// V is sdb's content alone, of type KIND, with nothing to refuse and
 /// nothing said of the disk; its plan's partition stage only wipes.
 fn itself(v: &Value, kind: &str) -> Built {
@@ -195,11 +202,6 @@ fn quiet(v: &Value) {
 /// the dump BEFORE (`as_before`) but for what it says of NAME: that it has
 /// neither those nor what is on NAME itself, KINDS.
 fn has_neither(v: &Value, before: &Value, name: &str, parts: usize, kinds: &str) {
-    let silent = |v: &Value| {
-        let mut v = v.clone();
-        v.put("warnings", Vec::<Value>::new());
-        text(&v)
-    };
     assert_eq!(silent(v), silent(before), "{name}, {kinds}");
     let mut w = warning_texts(v);
     w.retain(|w| w.starts_with(&format!("{name}: ")));
@@ -364,7 +366,8 @@ fn held_or_headed_over_an_old_gpt() {
         }
     }
     // Code before an md 1.2 superblock, which leaves that sector alone, is
-    // code: it keeps the table, one that lists nothing.
+    // code: it keeps the table, one that lists nothing (and of the member,
+    // `an_idle_md_member_is_always_said`).
     let mut md12 = over(&md::sample::v1(SIZE, 4096, "deb13:0", 1, 0, 0)[..8192], 0);
     let d = sdb(&m(&md12).dump()).clone();
     assert_eq!(d.get("partition_table"), Some(&Value::Null));
@@ -373,7 +376,7 @@ fn held_or_headed_over_an_old_gpt() {
         Some(&Value::from("linux_raid_member"))
     );
     md12[..4].copy_from_slice(b"\x33\xc0\x8e\xd0");
-    assert_eq!(text(&m(&md12).dump()), text(&m(&md12).before()));
+    assert_eq!(silent(&m(&md12).dump()), silent(&m(&md12).before()));
     // A protective MBR written over an older LUKS header, the GPT's
     // primary copy then lost: that header is no newer than the table, which
     // stays.
@@ -646,6 +649,162 @@ fn an_arrays_filesystem_on_its_members() {
         let made: Vec<_> = made.filter(|c| c.contains(uuid)).collect();
         assert_eq!(made.len(), usize::from(runs), "{what}: {made:?}");
         assert!(made.iter().all(|c| c.contains("/dev/md")), "{made:?}");
+    }
+}
+
+/// IMG with a member's md 1.x superblock at AT, of an array of two.
+fn md_at(mut img: Vec<u8>, at: usize) -> Vec<u8> {
+    let sb = md::sample::v1(SIZE, at, "deb13:0", 1, 0, 0);
+    img[at..at + 4096].copy_from_slice(&sb[at..at + 4096]);
+    img
+}
+
+/// What the dump V says of NAME.
+fn of<'a>(w: &'a [String], name: &str) -> Vec<&'a String> {
+    let name = format!("{name}: ");
+    w.iter().filter(|w| w.starts_with(&name)).collect()
+}
+
+/// A member of an array that doesn't run is in the dump alone, and a restore
+/// makes nothing of it: that is said whatever an older GPT there lists, or
+/// where only its protective MBR is left, or no table at all.
+#[test]
+fn an_idle_md_member_is_always_said() {
+    let fs = ext4(0x33, "data");
+    let blank = || vec![0u8; SIZE];
+    let gone = |parts| over(&[], parts);
+    let mut bare = over(&fs[..34 * 512], 0);
+    bare[SIZE - 34 * 512..].fill(0);
+    let mut code = md_at(gone(0), 4096);
+    code[..4].copy_from_slice(b"\x33\xc0\x8e\xd0");
+    let md = "linux_raid_member";
+    let both = "linux_raid_member and ext4";
+    // Whether its table stays, by the image.
+    for (what, img, on, kept) in [
+        ("1.2, no table", md_at(blank(), 4096), md, false),
+        ("0.90 of an ext4, no table", old_md090(bare), both, false),
+        (
+            "1.2, a lost GPT's MBR",
+            md_at(lost(512, &[]), 4096),
+            md,
+            false,
+        ),
+        ("1.2, a GPT of none", md_at(gone(0), 4096), md, false),
+        ("1.1, a GPT of none", md_at(gone(0), 0), md, false),
+        (
+            "0.90 of an ext4, a GPT of none",
+            old_md090(over(&fs[..34 * 512], 0)),
+            both,
+            false,
+        ),
+        // The GPT is good, or has a boot loader's code: it stays.
+        ("0.90, a good GPT of none", old_md090(gpt(0)), md, true),
+        ("1.2, code, a GPT of none", code, md, true),
+    ] {
+        let v = m(&img).dump();
+        let d = sdb(&v);
+        assert_eq!(
+            d.get("partition_table").is_some_and(|t| !t.is_null()),
+            kept,
+            "{what}"
+        );
+        if !kept {
+            assert_eq!(d.at(&["content", "type"]), Some(&Value::from(md)), "{what}");
+        }
+        let w = warning_texts(&v);
+        let w = of(&w, "sdb");
+        let said = format!(
+            "sdb: {on} is on the disk itself, in use by nothing here: its array isn't running, so this dump has neither the array nor what is on it, and a restore makes neither; if that"
+        );
+        assert!(w.len() == 1 && w[0].starts_with(&said), "{what}: {w:?}");
+        assert_eq!(planned(&v).problems, [""; 0], "{what}");
+        // But for that, a table that stays is as before.
+        if kept {
+            assert_eq!(silent(&v), silent(&m(&img).before()), "{what}");
+        }
+    }
+    // Over a GPT that lists partitions, with those (as before).
+    let v = m(&md_at(gone(2), 4096)).dump();
+    let w = warning_texts(&v);
+    let w = of(&w, "sdb");
+    assert!(
+        w.len() == 1
+            && w[0].contains("lists 2 partitions, which the kernel doesn't show")
+            && w[0].contains("not the table, nor the array, which isn't running"),
+        "{w:?}"
+    );
+    // On an md array too (a RAID 1+0 of two).
+    let t = machine("wholeitself-nested", "", "");
+    t.disk("md0", "9:0", &md_at(blank(), 4096), 512);
+    let w = warning_texts(&run(&t, true, FakeRunner::default()));
+    assert!(of(&w, "md0")[0].contains(": its array isn't running, so"));
+}
+
+/// Not of one whose array runs, of a disk in use as something else, or whose
+/// partitions the kernel shows: what a member left there is older.
+#[test]
+fn an_md_member_in_use_or_long_gone_is_not_said() {
+    let fs = ext4(0x33, "data");
+    let mut whole = vec![0u8; SIZE];
+    whole[..34 * 512].copy_from_slice(&fs[..34 * 512]);
+    let (whole, parts) = (old_md090(whole), old_md090(gpt(1)));
+    let swap = {
+        let mut img = vec![0u8; SIZE];
+        img[..4096].copy_from_slice(&misc::sample::swap(2048, "")[..4096]);
+        old_md090(img)
+    };
+    for (what, machine) in [
+        (
+            "mounted",
+            M {
+                fstab: FSTAB,
+                mounts: MOUNT,
+                ..m(&whole)
+            },
+        ),
+        (
+            "swap",
+            M {
+                swap: true,
+                ..m(&swap)
+            },
+        ),
+        (
+            "held by a volume",
+            M {
+                dm: Some("mpath-3600"),
+                ..m(&whole)
+            },
+        ),
+        (
+            "partitions",
+            M {
+                part: Some(2048),
+                ..m(&parts)
+            },
+        ),
+    ] {
+        let w = warning_texts(&machine.dump());
+        assert!(!w.iter().any(|w| w.contains("its array")), "{what}: {w:?}");
+    }
+    for (img, version) in [
+        (md_at(vec![0u8; SIZE], 4096), "1.2"),
+        (md_at(lost(512, &[]), 4096), "1.2"),
+        (old_md090(over(&fs[..34 * 512], 0)), "0.90"),
+    ] {
+        let t = machine("wholeitself-runs", "", "");
+        t.disk("sdb", "8:16", &img, 512)
+            .file("/sys/block/sdb/holders/md0", "")
+            .file("/sys/block/md0/slaves/sdb", "")
+            .file("/sys/block/md0/md/dev-sdb/slot", "0\n")
+            .disk("md0", "9:0", &fs, 512)
+            .file("/sys/block/md0/size", "16256\n")
+            .file("/sys/block/md0/md/level", "raid1\n")
+            .file("/sys/block/md0/md/raid_disks", "2\n")
+            .file("/sys/block/md0/md/metadata_version", format!("{version}\n"))
+            .file("/sys/block/md0/md/array_state", "clean\n");
+        let v = run(&t, true, FakeRunner::default());
+        quiet(&v);
     }
 }
 

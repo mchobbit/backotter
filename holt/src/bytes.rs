@@ -626,7 +626,7 @@ mod tests {
         let d = match FileSource::open_o_direct(&path) {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("no O_DIRECT here: {e}");
+                crate::skip::skip(&format!("no O_DIRECT here: {e}"));
                 return;
             }
         };
@@ -667,7 +667,7 @@ mod tests {
         let d = match FileSource::open_o_direct(&path) {
             Ok(d) if !d.raw_read_exact(end - 512, 512).is_empty() => d,
             _ => {
-                eprintln!("no O_DIRECT read of 512 bytes here");
+                crate::skip::skip("no O_DIRECT read of 512 bytes here");
                 return;
             }
         };
@@ -687,7 +687,7 @@ mod tests {
         let path = dir.path().join("img");
         std::fs::write(&path, vec![1u8; 2 * HEAD]).unwrap();
         let Ok(d) = FileSource::open_o_direct(&path) else {
-            eprintln!("no O_DIRECT here");
+            crate::skip::skip("no O_DIRECT here");
             return;
         };
         assert_eq!(d.read_at(0, 512), vec![1u8; 512]);

@@ -12082,7 +12082,7 @@ fn atimes_apart_never_through_a_mount() {
     use std::os::unix::fs::PermissionsExt;
     use std::process::Command;
     if !Command::new("unshare").args(["-rm", "true"]).status().is_ok_and(|s| s.success()) {
-        eprintln!("atimes_apart_never_through_a_mount: no user namespace (unshare -rm); skipped");
+        crate::skip::skip("no user namespace (unshare -rm)");
         return;
     }
     let t = crate::testutil::Tree::new("atimes-mnt");

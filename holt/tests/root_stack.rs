@@ -8,8 +8,9 @@
 //! and target/release/bko-holt into the guest (`BKO_HOLT_BIN` points at the
 //! copy; without it the tests look for the build host's path), and run:
 //!
-//!     BKO_HOLT_BIN=/root/bko-holt ./root_stack-* --ignored --test-threads 1
+//!     BKO_HOLT_NEED_ROOT=1 BKO_HOLT_BIN=/root/bko-holt ./root_stack-* --ignored --test-threads 1
 //!
+//! (Without `BKO_HOLT_NEED_ROOT`, a run that isn't root's skips them.)
 //! Needs mdadm, cryptsetup, lvm2, xfsprogs, dosfstools (the ESP) and, for
 //! the ZFS test, zfsutils-linux.  Everything they create is torn down again,
 //! also on failure.
@@ -17,6 +18,9 @@
 use bko_holt::json::{self, Value};
 use std::path::PathBuf;
 use std::process::Command;
+
+#[path = "common/skip.rs"]
+mod skip;
 
 const PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -58,7 +62,7 @@ fn dump() -> Value {
 
 fn as_root() -> bool {
     if bko_holt::sys::euid() != 0 {
-        eprintln!("SKIP: needs root");
+        skip::skip_unless(skip::NEED_ROOT, "not root");
         return false;
     }
     true
@@ -258,8 +262,11 @@ fn md_luks_lvm_stack() {
 #[test]
 #[ignore]
 fn zfs_mirror_pool() {
-    if !as_root() || !std::path::Path::new("/usr/sbin/zpool").exists() {
-        eprintln!("SKIP: needs root and zfsutils-linux");
+    if !as_root() {
+        return;
+    }
+    if !std::path::Path::new("/usr/sbin/zpool").exists() {
+        skip::skip_unless(skip::NEED_ROOT, "no /usr/sbin/zpool (zfsutils-linux)");
         return;
     }
     let dir = PathBuf::from(format!("/var/tmp/bko-holt-zfs-{}", std::process::id()));

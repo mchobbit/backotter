@@ -220,8 +220,9 @@ guests whose golden plan changed, their variants when the diff touches partition
 assemble or close, and the degraded cells, and carries the rest (`carry:plan-diff`);
 before the plan diff is known (no blessed plan change, no gate:holt row at the
 current holt key) all 90 run (`holt:code`), as for any other code change (the stand-in
-for M1's module map).  A rustic-bko-only change runs that platform's rustic panel and
-carries the rest; a rescuer change runs its rescuer panel; a guest's new generation
+for M1's module map).  A new rustic-bko runs that platform's rustic panel and carries
+the rest, beside a change of bko-holt that is carried too; none of their rows is written until
+the panel has passed.  A rescuer change runs its rescuer panel; a guest's new generation
 runs it and its variants; a driver change runs that driver's guests; a judge change
 follows `policy.judge_change`.  A `+reformat-TYPE` cell (ht1.sh's `HT_VARIANT=reformat-TYPE`:
 `HT_REFORMAT=/=TYPE`, judged by `judge.py --reformat`) follows a code change as its guest's

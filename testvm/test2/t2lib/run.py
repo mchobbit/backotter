@@ -1963,11 +1963,15 @@ def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
         def panel_passed(pc):
             r = by_id.get(decisive_id(next((c for c in rcells if c.get("cell") == pc.cell), {})))
             return r is not None and r.get("verdict") == "PASS" and r.get("valid") is True and r.get("key") in pc.keys.values()
-        panel_bad = [pc.cell for pc in plan.by_status("due") if pc.rule == "holt:rustic" and not panel_passed(pc)]
-        if panel_bad and any(pc.rule == "carry:rustic-panel" for pc in plan.by_status("carried")):
-            notes.append(f"no carry:rustic-panel rows: the panel didn't pass ({', '.join(panel_bad[:8])})")
+        # what is carried past a new rustic-bko, by whatever rule, waits for the panel: for each of its
+        # cells that is due, whatever makes it due, and for one that another run has
+        waits = {c for pc in plan.by_status("carried") for c in pc.panel}
+        panel_bad = [pc.cell for pc in plan.cells if (pc.rule == "holt:rustic" or pc.cell in waits) and not panel_passed(pc)
+                     and (pc.status == "due" or pc.status == "not-runnable" and pc.running)]
+        if panel_bad and waits:
+            notes.append(f"no rows for the cells carried past a new rustic-bko: the panel didn't pass ({', '.join(panel_bad[:8])})")
         for pc in plan.by_status("carried"):
-            if pc.cell in ran or (pc.rule == "carry:rustic-panel" and panel_bad):
+            if pc.cell in ran or (pc.panel and panel_bad):
                 continue
             emit(pc, "carried", lambda P, pc=pc: dict(
                 rule=pc.rule or "carry", reasons=list(pc.reasons)[:20], needs=dict((P or {}).get("needs") or {}),
@@ -2455,6 +2459,7 @@ def adopt_inputs(saved, fresh):
             continue
         pc.res, pc.inp, pc.change = f.res, getattr(f, "inp", {}), getattr(f, "change", None)
         pc.fp_carry = getattr(f, "fp_carry", False)     # (not serialized: its derived row takes the new guest soft inputs)
+        pc.panel = list(f.panel)                        # (nor is this: its derived row waits for the rustic panel)
         pc.last_pass = pc.last_pass or f.last_pass
     return saved
 
@@ -2558,6 +2563,7 @@ def plan_from_json(pj, word):
     p.header, p.set, p.totals = pj.get("header") or {}, pj.get("set"), pj.get("totals") or {}
     p.notes, p.classes, p.unmapped = list(pj.get("notes") or []), list(pj.get("classes") or []), list(pj.get("unmapped") or [])
     p.options = dict(pj.get("options") or {})
+    p.first = dict(pj.get("first") or {})
     for c in pj.get("cells") or []:
         pc = planmod.PlanCell(c["cell"], c["cell"].split(":", 1)[0])
         for k in ("status", "rule", "reasons", "host", "keys", "last_pass", "est", "rep", "klass", "running", "via",

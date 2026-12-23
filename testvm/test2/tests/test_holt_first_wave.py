@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "fixtures", "p2"))
 
-from t2lib import holt, ledger, plan, run   # noqa: E402
+from t2lib import holt, ledger, plan, run, words   # noqa: E402
 import test_holt as T               # noqa: E402  (its fake hosts)
 import world                        # noqa: E402
 
@@ -117,6 +117,13 @@ class Planned(unittest.TestCase):
         self.w.reset(self.head)
         self.assertEqual(self.first(self.fail("arch", 1)), ({}, []))
 
+    def test_plan_json_keeps_it(self):
+        f = self.fail("arch", 1, "FLAKY-FAIL")
+        p = self.w.plan("HoltTest2 plan", self.rows + [f])
+        self.assertIsNone(p.first["holt:arch"])
+        self.assertEqual(run.plan_from_json(json.loads(json.dumps(p.to_json())), p.word).first, p.first)
+        self.assertNotIn("first", self.w.plan("HoltTest2 debian13 plan", self.rows).to_json())
+
     def test_classes_json_says_two_numbers(self):
         def errs(wave):
             cl = json.loads(self.w.read("testvm/test2/classes.json"))
@@ -191,6 +198,30 @@ class Runner(T.U53HoltRun):
         self.assertEqual(res["stops"], [])
         self.assertEqual({c["cell"]: c["attempts"] for c in res["cells"] if c["attempts"] == 2},
                          {"holt:openbsd8": 2, "holt:freebsd15": 2})
+
+    def test_a_resume_before_the_todo_is_written_keeps_it(self):
+        class Cut(Remote):
+            cut = True
+
+            def write(r, host, path, text):
+                if path.endswith("/todo") and r.cut:
+                    r.cut = False
+                    raise KeyboardInterrupt("before the todo")
+                super().write(host, path, text)
+        rem = Cut({"debian13": (1, "FAIL")})
+        self.assertRaises(KeyboardInterrupt, self.go, {}, rem)
+        st = T.jload(os.path.join(self.rs.mac_dir, "holt.json"))
+        self.assertEqual((bool(st["gated"]), st["queues"]), (True, {}))
+        # `t2 resume` has the plan from plan.json
+        saved = plan.Plan(words.Word("holt", "HoltTest2"), "holt")
+        saved.first = self.plan.first
+        self.plan.first = run.plan_from_json(json.loads(json.dumps(saved.to_json())), saved.word).first
+        res = holt.resume(self.ctx, self.plan, remote=rem, sleep=lambda s: None, poll=0, gate=self.gate)
+        self.assertEqual(rem.written[("cinqcent", f"{holt.QUEUE}/{self.rs.run}/todo")].split(),
+                         ["redox", "mint22", "freebsd15", "debian13", "openbsd8", "debian13+oneshot"])
+        self.assertIn("stop-starts: first wave: holt:debian13 FAIL (a canary): the cells not started stay due", res["stops"])
+        self.assertEqual(sorted(c["cell"] for c in res["cells"] if c["outcome"] == "skipped"),
+                         ["holt:debian13+oneshot", "holt:openbsd8"])
 
     def test_the_wave_is_the_todos_not_a_later_plans(self):
         """A resume, or the re-plan a one-time rescuer copy makes, plans again: with rows landed."""

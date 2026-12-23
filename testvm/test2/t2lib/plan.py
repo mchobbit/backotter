@@ -324,6 +324,7 @@ class PlanCell:
                                        # bko-rescue's untested, its gap, and hosts, {host: its image's}, where the
                                        # hosts' images differ: Planner.judge_rescue)
         self.fp_carry = False          # its guest change is only the fingerprint's transition (not serialized)
+        self.panel = []                # carried past a new rustic-bko: the panel's cells its row waits for (not serialized)
 
     @property
     def key(self):
@@ -374,6 +375,8 @@ class Plan:
                    unmapped=self.unmapped, cells=[c.to_json() for c in self.cells])
         if self.options:
             out["options"] = self.options
+        if self.first:      # (a resume may still have the queue to write)
+            out["first"] = self.first
         return out
 
     def render(self):
@@ -2668,9 +2671,10 @@ class Planner:
             if v.variant is None and v.name in panel:
                 sel.append(("holt:rustic", f"rustic-bko changed ({', '.join(rb)}): {v.name} is in the "
                                            f"{'/'.join(plats)} rustic panel"))
-            elif not hb:
+            else:   # (beside a change of bko-holt too: the rule that carries that one says nothing of this one)
                 carried.append(("carry:rustic-panel", f"rustic-bko changed ({', '.join(rb)}); "
                                                       f"the {'/'.join(plats)} rustic panel covers it"))
+                pc.panel = sorted(f"holt:{g}" for g in panel)
         if ob:
             sel.append(("changed:bin", "binaries changed: " + ", ".join(ob)))
         if "guest" in G:

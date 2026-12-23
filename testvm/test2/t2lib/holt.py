@@ -23,7 +23,9 @@ the copy on each host, write_cells(), replan(), the StopEngine).  In order:
      copied to the hosts that lack it (scp, host to host; through the Mac if that
      fails) and checked by its sha256, never written over one that is there; then
      each host's CODE/SHA256SUMS, CODE/BUILD-INFO and CODE/build-PLAT.json are
-     written for the builds it holds: on every host of --hosts, and best effort
+     written for the builds it holds (BUILD-INFO naming the commit each was built
+     from, its build-PLAT.json's commit and dirty, never that of a later run that
+     only reuses it): on every host of --hosts, and best effort
      on the other default hosts (ctx.options holt_ship or T2_HOLT_SHIP "known":
      on every known host, the small ones too).  ctx.options["holt_bin"]
      (--holt-bin DIR) tests a ready set instead.  A failed build other than linux's
@@ -382,16 +384,33 @@ def reserve_gib(peaks_kib):
     return max(1.0, math.ceil(g * 10) / 10.0)
 
 
-def build_info_text(code, commit, dirty, infos, run):
-    """CODE/BUILD-INFO: a first line naming the code, then one line per platform built
-    (facts_host.py's build_info_sums() reads its sha256s, R26)."""
-    c = (commit or "?")[:7] + (".dirty" if dirty else "")
-    out = [f"bko-holt code {code} (holt {c}), HoltTest2's builds (testvm/test2/t2lib/holt.py)"]
+def short_commit(commit, dirty):
+    """'6fff54b' or '6fff54b.dirty' ('?' for no commit), as BUILD-INFO names one."""
+    return (commit or "?")[:7] + (".dirty" if dirty else "")
+
+
+def build_info_text(code, commit, dirty, infos, run, origins=None):
+    """CODE/BUILD-INFO: a first line naming the code and the commit its builds were made
+    from, then one line per platform built (facts_host.py's build_info_sums() reads its
+    sha256s, R26).  ORIGINS {plat: (commit, dirty)}: each build's own commit, said on its
+    line; when given, the first line names theirs (COMMIT and DIRTY are then unused): the
+    one they share, else '?' (img-refresh-holt.sh refuses that, and .dirty if any is)."""
+    if origins:
+        shorts = {short_commit(c, False) for c, _ in origins.values()}
+        commit = shorts.pop() if len(shorts) == 1 else "?"
+        dirty = any(d for _, d in origins.values())
+    out = [f"bko-holt code {code} (holt {short_commit(commit, dirty)}), HoltTest2's builds (testvm/test2/t2lib/holt.py)"]
     for plat in sorted(infos):
         i = infos[plat]
-        out.append(f"sha256 {i['sha256']} {holt_rel(plat)} rustc {' '.join(str(i.get('rustc') or '?').split())}"
-                   f" host {i.get('host') or '?'} time {i.get('time') or '?'} run {i.get('run') or run}")
+        line = (f"sha256 {i['sha256']} {holt_rel(plat)} rustc {' '.join(str(i.get('rustc') or '?').split())}"
+                f" host {i.get('host') or '?'} time {i.get('time') or '?'} run {i.get('run') or run}")
+        if origins and plat in origins:
+            line += f" commit {short_commit(*origins[plat])}"
+        out.append(line)
     return "\n".join(out) + "\n"
+
+
+BUILD_INFO_HEAD = re.compile(r"^bko-holt code ([0-9a-f]{64}) \(holt ([0-9a-f]{7}|\?)(\.dirty)?\)")
 
 
 def sha256sums_text(infos):
@@ -1040,8 +1059,7 @@ class Runner:
                 have[h].add(p)
                 good[p].append(h)
                 self.log(f"bko-holt {p}: copied from {good[p][0]} to {h}, sha256 {want[:12]} checked")
-        commit = (self.ctx.copy_preview or {}).get("commit") or self.ctx.head
-        dirty = (self.ctx.copy_preview or {}).get("dirty")
+        commit, dirty = self.origin()
         for h in self.hosts:
             self.write_code_files(h, hd, self.infos_on(h, hd, infos, plats, good), commit, dirty)
         # The other test hosts get the builds too (the contract's scp to the other host,
@@ -1229,10 +1247,25 @@ class Runner:
                 if (p in plats and h in good.get(p, ())) or
                 (p not in plats and self.remote.exists(h, os.path.join(hd, holt_rel(p))))}
 
+    def origin(self):
+        """(commit, dirty) of this run's copy: what a build it makes is built from."""
+        pv = self.ctx.copy_preview or {}
+        return pv.get("commit") or self.ctx.head, bool(pv.get("dirty"))
+
     def write_code_files(self, h, hd, infos, commit, dirty):
         """CODE/SHA256SUMS, CODE/BUILD-INFO and CODE/build-PLAT.json on host H, for the
-        builds it holds (INFOS)."""
-        bi = build_info_text(self.code, commit, dirty, infos, self.run_id)
+        builds it holds (INFOS).  BUILD-INFO names the commit each build was made from
+        (its build-PLAT.json's commit and dirty): a run that only reuses builds already
+        there doesn't make them its own (img-refresh-holt.sh checks the first line).  A
+        build from before builds carried a commit keeps what H's BUILD-INFO said of it;
+        with nothing said, COMMIT and DIRTY (this run's)."""
+        old = BUILD_INFO_HEAD.match(self.remote.read(h, os.path.join(hd, "BUILD-INFO")) or "")
+        fallback = (commit, bool(dirty))
+        if old and old.group(1) == self.code:
+            fallback = (None if old.group(2) == "?" else old.group(2), bool(old.group(3)))
+        origins = {p: ((i["commit"], bool(i.get("dirty"))) if i.get("commit") else fallback)
+                   for p, i in infos.items()}
+        bi = build_info_text(self.code, commit, dirty, infos, self.run_id, origins)
         for name, text in (("SHA256SUMS", sha256sums_text(infos)), ("BUILD-INFO", bi)):
             if self.remote.read(h, os.path.join(hd, name)) != text:
                 self.remote.write(h, os.path.join(hd, name), text)
@@ -1328,6 +1361,10 @@ class Runner:
                             b["why"] = "no info.json from the build"
                         else:
                             b["info"]["run"] = self.run_id
+                            # (The commit this run built from: BUILD-INFO names the
+                            # builder's, never a later run's that only reuses it.)
+                            b["info"].setdefault("commit", self.origin()[0])
+                            b["info"].setdefault("dirty", self.origin()[1])
                     self.state.save()
                     self.log(f"bko-holt {p} on {b['host']}: exit {b['rc']}")
                     continue

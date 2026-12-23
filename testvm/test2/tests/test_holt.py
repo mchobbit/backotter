@@ -714,6 +714,27 @@ class U52Todo(unittest.TestCase):
         if facts_host is not None and hasattr(facts_host, "build_info_sums"):
             self.assertEqual(facts_host.build_info_sums(cd), {"linux": "1" * 64, "freebsd": "2" * 64})
 
+    def test_build_info_names_the_builds_commits(self):
+        # Audit F19: the first line names the commit the builds were made from (ORIGINS),
+        # each platform's line its own; '?' when they differ, .dirty when any is.
+        code = "c" * 64
+        infos = {"linux": {"sha256": "1" * 64}, "freebsd": {"sha256": "2" * 64}}
+        a, b = "a" * 40, "b" * 40
+        t = holt.build_info_text(code, b, True, infos, "r", {"linux": (a, False), "freebsd": (a, False)})
+        self.assertTrue(t.startswith(f"bko-holt code {code} (holt aaaaaaa), "), t)
+        self.assertIn("freebsd/bko-holt rustc ? host ? time ? run r commit aaaaaaa\n", t)
+        t = holt.build_info_text(code, a, False, infos, "r", {"linux": (a, False), "freebsd": (a, True)})
+        self.assertTrue(t.startswith(f"bko-holt code {code} (holt aaaaaaa.dirty), "), t)
+        t = holt.build_info_text(code, a, False, infos, "r", {"linux": (a, False), "freebsd": (b, False)})
+        self.assertTrue(t.startswith(f"bko-holt code {code} (holt ?), "), t)
+        self.assertRegex(t.splitlines()[0], holt.BUILD_INFO_HEAD)
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, code, "freebsd"))
+        wr(os.path.join(d, code, "BUILD-INFO"), t)
+        if facts_host is not None and hasattr(facts_host, "build_info_sums"):
+            self.assertEqual(facts_host.build_info_sums(os.path.join(d, code)), {"linux": "1" * 64, "freebsd": "2" * 64})
+
 
 class SpecJson(unittest.TestCase):
     """testvm/test2/holt/spec.json against the drivers and classes.json."""
@@ -1932,6 +1953,47 @@ class U53HoltRun(unittest.TestCase):
         self.assertEqual(r.files["chopin"][hb + "/bko-holt"], old)       # never written over
         self.assertEqual(r.files["cinqcent"][hb + "/bko-holt"], old)     # copied from there
         self.assertIn(info["sha256"] + " *bko-holt", r.files["cinqcent"][hb + "/SHA256SUMS"])
+
+    def reused(self, info, bi):
+        # Audit F19: a run that only reuses CODE's builds (at the same CODE, from a dirty
+        # checkout) never names its own commit in BUILD-INFO.
+        hb = "/bkoscratch/t2test/holt-bin/" + "c" * 64
+        self.ctx.copy_preview = {"commit": "d" * 40, "dirty": {"stick/x": "M"}}
+        self.cells[:] = [pc for pc in self.cells if pc.cell in ("holt:debian13", "holt:mint22")]
+        r = FakeRemote({})
+        old = "bko-holt linux, an earlier run's"
+        info = dict(info, platform="linux", sha256=hashlib.sha256(old.encode()).hexdigest(), host="chopin")
+        for h in ("chopin", "cinqcent"):
+            r.files[h][hb + "/bko-holt"] = old
+            r.files[h][hb + "/build-linux.json"] = json.dumps(info, sort_keys=True) + "\n"
+            r.files[h][hb + "/BUILD-INFO"] = bi
+        res = self.go({}, r)
+        self.assertEqual(res["exit"], 0, res)
+        self.assertFalse([1 for _, op, *c in r.calls if op == "start" and "build-holt.sh --reserved" in c[0]])
+        out = {r.files[h][hb + "/BUILD-INFO"].split("\n")[0] for h in ("chopin", "cinqcent")}
+        self.assertEqual(len(out), 1, out)
+        return out.pop()
+
+    def test_a_run_that_reuses_builds_keeps_their_commit(self):
+        # The builder's, as build-PLAT.json says.
+        head = self.reused({"commit": "a" * 40, "dirty": False}, "")
+        self.assertTrue(head.startswith(f"bko-holt code {'c' * 64} (holt aaaaaaa), "), head)
+
+    def test_a_reused_build_from_before_commits_keeps_build_infos(self):
+        # A build-PLAT.json from before builds carried their commit: what BUILD-INFO said.
+        head = self.reused({}, f"bko-holt code {'c' * 64} (holt 1234567), HoltTest2's builds\n")
+        self.assertTrue(head.startswith(f"bko-holt code {'c' * 64} (holt 1234567), "), head)
+
+    def test_a_build_names_this_runs_commit(self):
+        hb = "/bkoscratch/t2test/holt-bin/" + "c" * 64
+        self.ctx.copy_preview = {"commit": "d" * 40, "dirty": {"stick/x": "M"}}
+        res = self.go({})
+        self.assertEqual(res["exit"], 0, res)
+        r = self.remote
+        for h in ("chopin", "cinqcent"):
+            self.assertTrue(r.files[h][hb + "/BUILD-INFO"].startswith(f"bko-holt code {'c' * 64} (holt ddddddd.dirty), "))
+            j = json.loads(r.files[h][hb + "/build-linux.json"])
+            self.assertEqual((j["commit"], j["dirty"]), ("d" * 40, True))
 
     def test_resume_before_cells_json_keeps_the_copy(self):
         class Slow(FakeRemote):

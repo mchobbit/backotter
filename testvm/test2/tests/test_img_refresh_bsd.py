@@ -5,7 +5,7 @@ stick/bsd/refresh-lib.sh's fit and swap (run here with sh, on plain directories)
 GPT GUIDs, img_inputs.py's layout without El Torito and its room (the provenance's, and the parent
 check's fit), make-img-bsd.sh's refusal of a platform without a refresh, and img-one.sh --refresh-from
 netbsd in a fixture world whose make-img-bsd.sh is a stub that keeps the contract (the parent's listing
-first, each image from its own parent, room.json, exit 6 when the binaries don't fit).  The VM's own
+first, the release image from the parent's, room.json, exit 6 when the binaries don't fit).  The VM's own
 part (build.sh refresh: vnd, fsck, the in-place swap) and E1 run on the farm.
 
 No host, no VM.  Run from the worktree: python3 -m unittest discover testvm/test2/tests.
@@ -222,15 +222,15 @@ class MakeImgBsd(unittest.TestCase):
 # The stub make-img-bsd.sh: a full build lists bins, a marker with a new id and the OS files; a refresh
 # copies its parent image (whose listing must be BKO_TREE_PARENT), swaps the bins' lines for the set's
 # and the marker's for a new id; both write room.json from $FREE.  $NOFIT makes a refresh exit 6.
-STUB = r'''#!/bin/bash
+STUB = "#!/bin/bash\n" + T.BOOT_SH + r'''
 t=0 parent=""
 while [[ $1 == --* ]]; do case $1 in --test) t=1; shift ;; --refresh-from) parent=$2; shift 2 ;; esac; done
-d=$2
+P=$1 d=$2
 echo "make-img-bsd t=$t parent=$parent tp=$BKO_TREE_PARENT" >>"$CALLS"
 h() { sha256sum "$1" 2>/dev/null | cut -d' ' -f1 || shasum -a 256 "$1" | cut -d' ' -f1; }
 id=$(python3 -c 'import uuid; print(uuid.uuid4())')
 bins() {
-    for f in "$BKO_BIN/netbsd/restic-bko" "$BKO_BIN/netbsd/rustic-bko" "$BKO_HOLT_BIN/netbsd/bko-holt" "$BKO_RESCUE_BIN/netbsd/bko-rescue"; do
+    for f in "$BKO_BIN/$P/restic-bko" "$BKO_BIN/$P/rustic-bko" "$BKO_HOLT_BIN/$P/bko-holt" "$BKO_RESCUE_BIN/$P/bko-rescue"; do
         [ -f "$f" ] && printf 'root\t/usr/local/bin/%s\tf\t0555\t0:0\t1\t%s\t-\n' "${f##*/}" "$(h "$f")"
     done
 }
@@ -243,7 +243,7 @@ if [[ -n $parent ]]; then
       [[ -z $EXTRA ]] || printf 'root\t/etc/extra\tf\t0644\t0:0\t1\taa\t-\n'; } | LC_ALL=C sort >"$BKO_TREE_OUT"
 else
     echo "image $t" >"$d/x.img"
-    { printf 'root\t/\td\t0755\t0:0\t0\t-\t-\nroot\t/boot.cfg\tf\t0644\t0:0\t1\tcfg%s\t-\n' "$t"
+    { printf 'root\t/\td\t0755\t0:0\t0\t-\t-\n'; boot "$P" "$d/x.img"
       bins; printf 'root\t/.disk/backotter.json\tf\t0444\t0:0\t9\t%s\t-\n' "$id"; } | LC_ALL=C sort >"$BKO_TREE_OUT"
 fi
 echo "{\"free_kib\": ${FREE:-90000}, \"total_kib\": 480000, \"bins_kib\": 10, \"headroom_kib\": 65536}" >"$BKO_ROOM_OUT"
@@ -302,10 +302,10 @@ class NetbsdImgOne(T.ImgOne):
         self.assertNotEqual(p["release"]["image_id"], a["release"]["image_id"])
         self.assertIn("refresh check: release:", res)
         self.assertEqual(p["room"]["test"]["free_kib"], 90000)
-        calls = rd(self.calls).splitlines()[-2:]
-        # Each image from its own parent, its listing checked against the parent's.
-        self.assertEqual(calls, [f"make-img-bsd t=0 parent={pd}/{a['release']['file']} tp={pd}/os-tree.txt",
-                                 f"make-img-bsd t=1 parent={pd}/{a['test']['file']} tp={pd}/test/os-tree.txt"])
+        # The release image from the parent's, whose listing is checked against the parent's; the test copy from it.
+        self.assertEqual(rd(self.calls).splitlines()[1:],
+                         [f"make-img-bsd t=0 parent={pd}/{a['release']['file']} tp={pd}/os-tree.txt"])
+        self.assertEqual((p["pair"]["test_sha256"], p["pair"]["differs"]), (p["test"]["sha256"], ["root:/boot.cfg"]))
 
     def test_an_extra_change_is_refused_as_c2(self):
         a = self.full()

@@ -13,6 +13,7 @@ all	stick/zoo_guard.py	tests
 all	stick/ro-boot-zoo.pin	tests
 # --- The six VM platforms: the builder script, stick/bsd/, vm-run, and all of stick/P/ but its test files
 vm	stick/make-img-bsd.sh	base
+vm	stick/img_pair.py	base
 vm	stick/bsd/*	base
 vm	testvm/vm-run	base
 vm	stick/img_gpt.py	base

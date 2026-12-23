@@ -28,7 +28,7 @@ sys.path.insert(0, T2)
 sys.path.insert(0, HERE)
 
 from t2lib import hostjob, img, run as runmod, tool_img  # noqa: E402
-import test_img_inputs as TI  # noqa: E402  (stub_zoo: boot-modes.sh's zoo)
+import test_img_inputs as TI  # noqa: E402  (stub_zoo: boot-modes.sh's zoo; BUILD_STUB, stub_pair: img-one.sh's)
 
 FX = os.path.join(HERE, "fixtures", "img")
 _SAVED, _TMP = {}, None
@@ -1443,14 +1443,14 @@ class ImgOne(unittest.TestCase):
         # (every image carries bko-rescue: img-one.sh refuses a rescue-bin without it)
         wr(os.path.join(self.w, "rescue-bin", "netbsd", "bko-rescue"), "rescue\n", 0o755)
         wr(os.path.join(self.w, "rescue-bin", "netbsd", "COMMIT"), self.commit + "\n")
-        wr(os.path.join(self.s, "make-img-bsd.sh"),
-           '#!/bin/sh\nif [ "$1" = --test ]; then d=$3; else d=$2; fi\necho image >"$d/x.img"\necho "Wrote $d/x.img"\n', 0o755)
+        wr(os.path.join(self.s, "make-img-bsd.sh"), TI.BUILD_STUB, 0o755)
         wr(os.path.join(self.s, "boot-test.py"), "print('  ok   tools  all')\n")
         wr(os.path.join(self.s, "compress-images.sh"), "#!/bin/sh\nexit 0\n", 0o755)
         # The digests and the provenance (I1) are the real ones', and so is the boot runner (I6).
         for f in ("img_inputs.py", "img-inputs.tsv", "img-swap.tsv", "boot-modes.sh"):
             shutil.copy2(os.path.join(WT, "stick", f), os.path.join(self.s, f))
         TI.stub_zoo(self.s)
+        TI.stub_pair(self.s)
         wr(os.path.join(self.path, "flock"), "#!/bin/sh\nexit 0\n", 0o755)
 
     def run_one(self, env=None):

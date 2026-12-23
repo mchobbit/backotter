@@ -79,7 +79,9 @@ What the user wants instead:
   build, the **--test** image (Linux: serial console default, 3 s timeout;
   BSDs: `TEST=1`, shorter menus). It boot-tests the test copy **one mode
   after another** (Linux: bios, uefi, uefi-secureboot, cdrom; the others: bios,
-  uefi). It refuses an image whose binaries changed during the build. After a
+  uefi). *(Since 2026-12-23 a VM platform is built once, and its test copy made
+  from the release image: C2.)*
+  It refuses an image whose binaries changed during the build. After a
   pass it runs `compress-images.sh -p P` (xz; `-T2` on Chopin, else `-T4`):
   the current release image gets a `.img.xz` beside it, and the `prev-*`
   images are replaced by `.xz`. `done.exit` is written last. **The only
@@ -272,6 +274,14 @@ in §14.
   since every partition after a rewritten one moves with its size (I3). The release
   and test children must also differ from each other exactly as their
   parents did, ids aside.
+  **In every build, full or refresh, the release image and its test copy are one
+  build** (since 2026-12-23): `img-one.sh` and ImgTest2 boot only the test copy,
+  and only the release image is published, so what differs between them is what
+  no boot test saw. A VM platform's image is built once and its test copy made
+  from it: the same bytes on OpenBSD, DragonFly, illumos and Haiku, and on FreeBSD
+  and NetBSD all but the end of the boot loader's file. Linux's two images pack one
+  layer. `stick/img_pair.py check` holds both to that before anything boots, and
+  any other difference fails the build (§3.1, "The pair").
 - **C3. Signed objects untouched.** On Linux: the El Torito boot images, the
   appended EFI partition, `casper/vmlinuz` and `casper/initrd` match the
   parent's SHA-256. A refresh whose change list includes a signed object
@@ -279,9 +289,12 @@ in §14.
 - **C4. Only a proven parent.** A refresh starts from the release and test
   pair of one provenance, current on its host, whose test image's ImgTest2
   row **and** +img panel row are PASS in the ledger for its SHA-256, not
-  merely `done.exit 0`. (The release image is never booted, as today; C2
-  ties it to its tested sibling.) Its provenance names the parent. A parent
-  that is itself a refresh is allowed: the cadence (C5) bounds the chain.
+  merely `done.exit 0`. (That PASS is the test copy's: neither `img-one.sh` nor
+  ImgTest2 boots the release image. It holds for the release image because C2's
+  pair check found the two to be one build; until 2026-12-23 nothing compared them
+  on a full build, and on the six VM platforms they were two builds.) Its
+  provenance names the parent. A parent that is itself a refresh is allowed: the
+  cadence (C5) bounds the chain.
 - **C5. Same base.** A refresh needs the parent's base digest (§3.2) to
   equal the base digest that would be built now, and its OS epoch to be
   within the cadence (D3). Anything else is a full build.
@@ -361,6 +374,8 @@ its tree listing, `images/P/os-tree.txt` and `images/P/test/os-tree.txt`
            "stick_commit": "d66770a", "stick_dirty": false},
  "release": {"file": "backotter-live-...img", "sha256": "...", "size": 1208013312, "image_id": "..."},
  "test":    {"file": "test/backotter-live-...img", "sha256": "...", "image_id": "..."},
+ "pair":    {"platform": "freebsd", "release_sha256": "...", "test_sha256": "...", "entries": 30412,
+             "differs": ["root:/boot/loader.conf"]},   // the pair check's line (below)
  "base": {
    "digest": "sha256 of the canonical JSON of inputs below",
    "inputs": {"stick": {"stick/make-img-bsd.sh": "sha256", "stick/freebsd/build.sh": "...", ...},
@@ -413,7 +428,48 @@ being unreliable for this); the host lists the tar. Trees: `root` on the
 four BSDs, `stick` (s2) and `archive` (the boot archive) on illumos, `bfs`
 on Haiku. Haiku's GNU tar records no BFS attributes, so Haiku's listing has
 none. I4's refresh reuses the attach code. The swap list (§1.3) is
-`stick/img-swap.tsv` (platform, tree, path glob, kind, optional).
+`stick/img-swap.tsv` (platform, tree, path glob, kind, optional). A listing
+doesn't hold times, which names are hard links of each other, the file
+systems' labels and ids, the partition table, the boot blocks, the ESP or the
+config partition. Since 2026-12-23 a listing that fails or is empty fails the
+build; before, the image stood without one.
+
+**The pair** (since 2026-12-23; `stick/img_pair.py`, C2). `img-one.sh` runs
+`img_pair.py check` once both images are listed and before either boots. Its JSON
+line is `images/P/pair.json` and the provenance's `pair`: both SHA-256 and what
+the two differ in. A refusal is `done.exit` 1, with the paths in `result.txt`.
+
+- *The VM platforms.* `img_pair.py copy` makes `test/`'s image, listing and
+  `room.json` from the release image's. OpenBSD's, DragonFly's, illumos's and
+  Haiku's are byte for byte the same: `boot-test.py` types into the system's own
+  console on the serial port, which the release image has too, and waits out its
+  boot menu (5 s on OpenBSD and illumos, 10 s on DragonFly). FreeBSD's
+  `/boot/loader.conf` and NetBSD's `/boot.cfg` end in
+  `stick/P/boot-tail.release`; the copy has `boot-tail.test` there, as long as the
+  other, which moves the loader's and the kernel's console to the serial port.
+  `copy` finds the file in the raw image by the size and SHA-256 its listing gives,
+  in one place or it refuses. `check` compares the whole images, so all that a
+  listing doesn't hold is covered here.
+- *Linux.* `make-img.sh --test` packs the same layer a second time, with its own
+  ids. The listings may differ in six of the ISO's files (`LINUX_FILES`), and each
+  only in what is named there: the image's id and date in the marker, casper's uuid
+  file and the initrd's appended archive; the menu's timeout and default, and the
+  console of its top two entries (the serial line's in the test copy, the screen's
+  with its splash in the release image, whose own two are so compared word for word,
+  not booted); the sums of these files; the boot catalog's positions. Besides, the
+  partition tables, the boot code and the El Torito images must be the same,
+  positions and ids masked (`layout`), and the ESP's and config partition's contents
+  but for the config's id and serial and their files' dates. Not compared: where
+  things lie, the partitions' GUIDs, and the ISO 9660's own volume UUID and dates.
+  A change to what `--test` does in `make-img.sh` goes into `img_pair.py` too, or
+  the next build is refused: `test_img_pair.py` runs the script's own menu code both
+  ways, and on a farm host the whole script over a small fake ISO.
+- *Images from before it* have no `pair` in their provenance, and never pass it on
+  the VM platforms: in the 18 pairs kept of round-20261216, 20261216b and 20261217
+  the two builds differ in 1 to 1044 entries, though only in the boot menu, in ids
+  and in what each build makes its own (OpenBSD's relinked `/bsd`, illumos's culled
+  links, §4.2). `img_publish.py` still publishes such an image, with a note, until
+  D3's 14 days end it; one whose `pair` is null or names other images is refused.
 
 ### 3.2 The three digests
 
@@ -643,9 +699,10 @@ the parent's marker fields still match the parent's tree.
 
 The host writes `config.img` into its partition with dd, outside the VM.
 The partition is 256 MiB, at the offset the parent's partition table gives.
-The host then compares both listings and the partition table (C2). The
-release and test copies are each refreshed from their own parent, because
-today they are two separate builds.
+The host then compares both listings and the partition table (C2). Only the
+release image is refreshed, from the parent's; the test copy is made from it as in
+a full build (C2, §3.1). *(Until 2026-12-23 they were two builds, each refreshed
+from its own parent.)*
 
 **Headroom.** Today's free space differs by platform (§1.3). DragonFly and
 Haiku keep 10 % + 256 MiB, which is enough. FreeBSD's `makefs` is given no
@@ -706,7 +763,7 @@ shares, so that the other five add only their attach, fsck and id sites:
   partitions a refresh rewrites (`netbsd layout /gpt/part/2`, `/gpt/part/3`):
   the ESP and the boot code are compared byte for byte, and stay the
   parent's (two NetBSD full builds' ESPs differ: makefs's FAT volume id).
-  img-one.sh refreshes each image from the parent's of its kind.
+  Both images are checked against the parent's of their kind.
 
 NetBSD: `build.sh refresh` attaches the image on a vnd, finds the
 "BackOtter root" wedge, runs `fsck_ffs -n -f` (must be clean), mounts it
@@ -827,9 +884,13 @@ larger by a quarter more than the shortfall plus 4 MiB, while short (UFS keeps
 part of what is added): s2 74 MB free, the image 493 MiB against 455. illumos's
 full builds are not path-for-path reproducible: kayak's culling leaves a
 different few hundred symbolic links in each build, so E1 is checked by kind
-(below, §14). Measured: a refresh of one copy 2.2 min (VM boot, the parent in
-and out, two listings), the whole unit with its boot tests 6.8 min against
-18-22 min for a full build.
+(below, §14). They are links to files it culled: its `step_cull` passes over a
+link whose target is gone already, so which ones stay depends on the order `find`
+reads the directories in, and none that differ between two builds leads anywhere
+(all three kept pairs). One build makes both images now (C2), so the published one
+has the links the tested one has. Measured: a refresh of one copy 2.2 min (VM
+boot, the parent in and out, two listings), the whole unit with its boot tests
+6.8 min against 18-22 min for a full build.
 
 OpenBSD: `build.sh refresh` attaches the image on a vnd (`vnconfig`), reads
 its disklabel's DUID, runs `fsck_ffs -n -f` on partition a (clean: no error,
@@ -2556,7 +2617,9 @@ refusal's wording), `t2lib/img.py` and `img/boot.sh` (width), and
    byte-for-byte the release image. Deriving it from the release by editing
    only the menu would save that time and make the tested image closer to
    the shipped one. That is not part of the seven, so it is left for the
-   user.
+   user. *Done 2026-12-23* (the script audit's issue 3): the test copy is
+   made from the release image, and every build checks it (C2; §3.1, "The
+   pair").
 2. **The boot tests run twice**, in img-one.sh and in ImgTest2. Once I6 makes
    them cheap, ImgTest2 could reuse the build's results for the same
    SHA-256 and harness digest. I recommend against it for now: ImgTest2 is

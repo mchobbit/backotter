@@ -325,8 +325,8 @@ id_site() {
 # disklabel64 label, and etc/fstab and boot/loader.conf, which mount root by
 # it) given the new image id (img-speed.md §4.2, D2).  The MBR, the ESP and
 # slice 2's boot code stay as they are; the host writes config.img into slice
-# 3.  The release and the test copy are each refreshed from their own parent,
-# so TEST plays no part.
+# 3.  Only the release image is refreshed (the test copy is a copy of it), so
+# TEST plays no part.
 refresh() {
     in=$PWD/in
     for f in backotter.json bko-holt refresh-lib.sh; do

@@ -530,8 +530,8 @@ zero_free() {
 # into its file on s2 with its SHA-1 in boot_archive.hash, and s2's marker and
 # .volsetid (the id sites) rewritten, each in place.  The ESP, the boot code and the
 # GPT stay as they are; the host writes config.img into its partition and gives the
-# GPT new GUIDs.  The release and the test copy are each refreshed from their own
-# parent, so TEST plays no part.  Exit 3 when the binaries don't fit the archive or
+# GPT new GUIDs.  Only the release image is refreshed (the test copy is a copy of
+# it), so TEST plays no part.  Exit 3 when the binaries don't fit the archive or
 # the new archive doesn't fit s2.
 refresh() {
     for f in backotter.json bko-holt refresh-lib.sh; do

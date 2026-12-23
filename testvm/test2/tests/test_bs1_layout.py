@@ -348,6 +348,26 @@ class Loaders(Compare):
         dst["boot"]["efi"]["shim_variables"].append("ShimRetainProtocol")
         self.differs(src, dst, "boot.efi.shim_variables")
 
+    def test_systemd_boots_variables_are_the_firmwares(self):
+        """The machine has them of any system that ran there, under GRUB too, and load restores none:
+        no difference on either side, whatever the source's day."""
+        what = "systemd-boot's variables, the firmware's own: "
+        for guest in ("solus49", "ubuntu24-uefi"):
+            with self.subTest(guest):
+                src, dst = pair(guest)
+                src["generated"] = "2026-12-20T00:00:00Z"
+                li = dst["boot"]["efi"]["loader_interface"]
+                li.update(loader_system_token=True, loader_config_timeout="8")
+                self.same(src, dst, what + "loader_system_token null -> true; loader_config_timeout null -> 8")
+                self.same(dst, src, what + "loader_system_token true -> null; loader_config_timeout 8 -> null")
+                self.same(dst, copy.deepcopy(dst))
+                src["boot"]["efi"]["loader_interface"].update(loader_config_timeout="0", loader_entry_oneshot="x.conf")
+                self.same(src, dst, what + "loader_system_token null -> true; loader_config_timeout 0 -> 8; "
+                          "loader_entry_oneshot x.conf -> null")
+                # What systemd-boot says of the boot itself isn't among them.
+                li["loader_entry_default"] = "x.conf"
+                self.differs(src, dst, "boot.efi.loader_interface.loader_entry_default")
+
     def test_systemd_boots_random_seed(self):
         src, dst = pair("solus49")
         files = src["boot"]["esps"][0]["contents"]["files"]

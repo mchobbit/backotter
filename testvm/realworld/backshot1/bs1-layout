@@ -325,6 +325,15 @@ def loader_version(both):
     return out
 
 
+def loader_variables(both):
+    """systemd-boot's UEFI variables that the dump has only where they are set:
+    load restores none.  The firmware keeps them from any system that set them
+    (the A100's and the X13's token and timeout are in the dumps of GRUB's and
+    syslinux's systems too), so they tell of the machine, not of the source."""
+    return [x for k in ("loader_system_token", "loader_config_timeout", "loader_entry_oneshot")
+            for x in drop(both, "boot", "efi", "loader_interface", k)]
+
+
 def random_seed(both):
     """systemd-boot's loader/random-seed, which systemd makes at a boot where the
     ESP has none (solus)."""
@@ -451,15 +460,15 @@ def grub_remade(both):
 # path without the numbers of lists' items.  A change of holt/src that adds
 # one adds it here, or a restore of any older backup has a difference.
 # Not here: judge.py's own (its NEW_FIELDS: a FAT's geometry, a pool's size;
-# and what it never compares), and the sections of systems that no bko-holt
-# before them could back up (boot.steamos, boot.sysupdate, raw partitions).
+# and what it never compares), the firmware's (loader_variables, whatever the
+# source's age), and the sections of systems that no bko-holt before them
+# could back up (boot.steamos, boot.sysupdate, raw partitions).
 ADDED = (
     ("2026-11-19", False, r"storage\..+\.content\.grub_env_block"),
     ("2026-11-23", True, r"storage\.sys_tz_minuteswest"),
     ("2026-11-24", True, r"storage\..+\.content\.keyslot_iterations"),       # LUKS1's
     ("2026-11-24", True, r"boot\.store\.core_img_part"),
     ("2026-11-25", False, r"boot\.systemd_boot\.entries\.initrds"),
-    ("2026-11-27", False, r"boot\.efi\.loader_interface\.(loader_config_timeout|loader_entry_oneshot|loader_system_token)"),
     ("2026-11-27", True, r"storage\.btrfs\.top_level"),
     ("2026-12-02", False, r"boot\.initramfs\.update_initramfs"),
     ("2026-12-04", False, r"storage\.(fstab|crypttab)\.ambiguous"),
@@ -540,6 +549,7 @@ RULES = (
     (bsd_entries, "other disks' boot entries"),
     (loader_copy, "the copy of the loader the firmware started"),
     (loader_version, "the loader's version"),
+    (loader_variables, "systemd-boot's variables, the firmware's own"),
     (random_seed, "systemd-boot's random seed"),
     (older_entry, "the source ran an older entry than its default"),
     (grub_boot, "GRUB's words for one boot"),

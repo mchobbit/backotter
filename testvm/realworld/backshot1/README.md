@@ -3829,6 +3829,13 @@ label alone is expected there.  The comparison counts what it expected
 baseline without flags (below).  A new one is a fault until its writer is
 known; then it gets an entry of its own.
 
+What the baseline had and the restored system lacks has a list of its own,
+`GONE`, in place of `EXPECTED`: temporary files and caches, databases' side
+files, logs rotated out, the modules load's `grub-install` leaves out, and a
+few programs' files, by name.  Anything else that is gone, from
+`/var/lib`, `/var/spool` or a home too, fails `verify`.  The systems' own lists
+still take what those systems remove.
+
 A few files a boot writes again must keep their content (`REMADE`):
 `/etc/machine-id`, systemd-boot's `entry-token`, and OpenRC's saved console
 keymap and encoding (`/usr/libexec/rc/console/*`, Gentoo's `save-keymaps`).

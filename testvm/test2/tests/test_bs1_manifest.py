@@ -145,13 +145,17 @@ class Churn(unittest.TestCase):
             (self.root / rel).unlink()
         rc, out = self.after((f"home/m/.dbus/session-bus/{BUS}", "DBUS_SESSION_BUS_PID=2995\n"))
         self.assertEqual(rc, 0, out)
-        # A new display's, and one from a different machine ID.
+        # A new display's beside it, and one from a different machine ID; but
+        # nothing removes one.
+        rc, out = self.after(("home/m/.dbus/session-bus/0123-1", "DBUS_SESSION_BUS_PID=2995\n"))
+        self.assertEqual(rc, 0, out)
         a = self.manifest("a.tsv")
-        (self.root / f"home/m/.dbus/session-bus/{BUS}").rename(self.root / "home/m/.dbus/session-bus/0123-1")
+        (self.root / f"home/m/.dbus/session-bus/{BUS}").unlink()
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
             rc = M.compare(str(a), str(self.manifest("b.tsv")))
-        self.assertEqual(rc, 0, buf.getvalue())
+        self.assertEqual(rc, 1, buf.getvalue())
+        self.assertIn(f"\nmissing: home/m/.dbus/session-bus/{BUS}\n", buf.getvalue())
 
     def test_dbus_only_session_bus(self):
         put(self.root, "home/m/.dbus/other", "x\n")

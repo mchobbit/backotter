@@ -269,6 +269,12 @@ class Churn(unittest.TestCase):
                user: row(mode="0o100600")}
         self.assertEqual(Q.churn(MF, old, new), {"unexpected": ["var/run/dmesg.boot", "var/run/utx.active"], "general": [user]})
 
+    def test_gone(self):
+        # A system's own list takes what it removes; of the rest, GONE.
+        old = {MF.FREEBSD_SOURCE: row(), "var/run/bs1-cron/7": row(), "var/tmp/x": row(), "var/db/dhcpcd/x": row()}
+        self.assertEqual(Q.churn(MF, old, {MF.FREEBSD_SOURCE: row()}),
+                         {"var/run/*": ["var/run/bs1-cron/7"], "general": ["var/tmp/x"], "unexpected": ["var/db/dhcpcd/x"]})
+
     def test_the_boot_pool_layout(self):
         # F11's first round: the kernel and /boot's files under bootpool/,
         # the GELI metadata backup written again by load.

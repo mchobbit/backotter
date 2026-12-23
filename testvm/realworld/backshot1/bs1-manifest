@@ -283,6 +283,61 @@ EXPECTED = [
     "boot/EFI/*",
 ]
 
+# What a boot, the restore or a clean-up removes of what the baseline had.
+# For an entry the restored system lacks, this list stands in for EXPECTED,
+# which would excuse a /var/lib/NetworkManager or a crontab that never came
+# back (expected).  It has all that the 122 pairs of manifests kept lacked
+# (see META_EXPECTED) and that the systems' own lists don't take, and what
+# those programs also remove.
+GONE = [
+    # Temporary files, locks and caches.
+    "tmp/*", "var/tmp/*", "var/lock/*", "var/cache/*", "root/.cache/*", "home/*/.cache/*", "var/lib/*/.cache/*",
+    # SQLite's side files: the last program to close a database removes them.
+    "usr/lib/sysimage/rpm/rpmdb.sqlite-shm", "usr/lib/sysimage/rpm/rpmdb.sqlite-wal", "var/lib/*-shm", "var/lib/*-wal", "var/lib/*-journal",
+    "home/*/.local/*-shm", "home/*/.local/*-wal", "home/*/.local/*-journal", "home/*/.config/*-shm", "home/*/.config/*-wal", "home/*/.config/*-journal",
+    # The oldest of the logs and copies that are rotated, by the names
+    # logrotate, savelog and the programs give them, and the journals
+    # journald archived.  Not a log under its own name.
+    "var/log/*.[0-9]", "var/log/*.[0-9][0-9]", "var/log/*-20[0-9][0-9][0-9][0-9][0-9][0-9]", "var/log/*.old",
+    "var/log/*.gz", "var/log/*.xz", "var/log/*.zst", "var/log/*.bz2", "var/log/journal/*@*.journal", "var/log/journal/*.journal~",
+    "var/vlogs/*", "var/backups/*.[0-9]", "var/backups/*.gz", "var/adm/backup/*/*",
+    # Crash reports: apport's daily job removes those a week old.
+    "var/crash/*",
+    # What apt-daily.timer fetches again, and the lock of a pacman that ran
+    # during the backup.
+    "var/lib/apt/lists/*", "var/lib/pacman/db.lck",
+    # cupsd's print jobs, removed a day after they were printed, and the
+    # PPDs of the network's printers, which cups-browsed adds and removes.
+    "var/spool/cups/[cd][0-9]*", "etc/cups/ppd/*",
+    # chronyd's NTS cookies, a file per server; sudo's timestamps.
+    "var/lib/chrony/*.nts", "var/lib/sudo/ts/*",
+    # gvfsd-metadata's journals, each with a random name; gnome-shell's
+    # notifications, removed with the last one.
+    "home/*/.local/share/gvfs-metadata/*.log", "root/.local/share/gvfs-metadata/*.log", "var/lib/*/.local/share/gvfs-metadata/*.log",
+    "home/*/.local/share/gnome-shell/notifications",
+    # What an Electron program keeps for one run (pearOS's installer).
+    "home/*/.config/*/blob_storage/*", "home/*/.config/*/GPUPersistentCache/*",
+    # flatpak's lock and unfinished downloads, and the work directories of
+    # the overlays of podman's containers, which the kernel empties.
+    "home/*/.local/share/flatpak/repo-lock", "home/*/.local/share/flatpak/repo/tmp/*", "home/*/.local/share/flatpak/repo/state/*",
+    "var/lib/flatpak/repo/tmp/*", "var/lib/flatpak/repo/state/*", "home/*/.local/share/containers/storage/overlay/*/work/work/*",
+    # systemd-swap's files, as many as that boot needed.
+    "swapfile/*",
+    # The users' set-property drop-ins: which there are depends on who logged
+    # in since the boot (EXPECTED); no pair lacked one yet.
+    "etc/systemd/system.control/user*.slice.d", "etc/systemd/system.control/user*.slice.d/50-*.conf",
+    "etc/systemd/system.control/user@*.service.d", "etc/systemd/system.control/user@*.service.d/50-*.conf",
+    # The boot that relabels everything removes it (RELABEL_MARK).
+    ".autorelabel",
+    # load's boot stage: grub-install empties its directories of the modules
+    # and messages the target's GRUB doesn't have, and update-grub's btrfs
+    # snippet is only there while there are snapshots to boot.
+    "boot/grub/*/*.mod", "boot/grub2/*/*.mod", "boot/grub/locale/*.mo", "boot/grub2/locale/*.mo", "boot/grub/grub-btrfs.cfg",
+    # An entry whose name has systemd-boot's boot counter (ID+LEFT-DONE.conf):
+    # each boot renames it, the last to ID.conf.
+    "boot/loader/entries/*+[0-9]*.conf", "boot/efi/loader/entries/*+[0-9]*.conf", "efi/loader/entries/*+[0-9]*.conf",
+]
+
 # Rewritten at every boot, so with a new mtime, but they have to be the same
 # otherwise.  machine-id: systemd writes it again from the kernel command
 # line's systemd.machine_id= (EndeavourOS with systemd-boot); a different ID
@@ -3306,7 +3361,7 @@ def xattr_diff(a, b):
     return "; ".join(f"{k}: {show(x.get(k))} -> {show(y.get(k))}" for k in sorted(set(x) | set(y)) if x.get(k) != y.get(k))
 
 
-def expected(rel, store, ostree=None, added=False, abroot=None, steamos=False, puppy=(), deepin=None):
+def expected(rel, store, ostree=None, added=False, abroot=None, steamos=False, puppy=(), deepin=None, missing=False):
     """Whether a difference at REL is one a boot or the restore makes.  STORE:
     "nixos" or "guix" for a store system, else None.  OSTREE:
     the default deployment (its etc is etc), or "-" (an ostree system's whose
@@ -3316,10 +3371,11 @@ def expected(rel, store, ostree=None, added=False, abroot=None, steamos=False, p
     get nothing, the rest is matched as steamos_logical has it, and
     STEAMOS_EXPECTED (and, added, STEAMOS_ADDED) by that or by REL itself.
     PUPPY: a Puppy baseline's save folder uppers, each matched as /.
-    DEEPIN: a deepin manifest's default deployment (deepin_logical)."""
+    DEEPIN: a deepin manifest's default deployment (deepin_logical).
+    MISSING: REL is gone, so GONE applies and not EXPECTED."""
     if steamos and steamos_strict(rel):
         return False
-    pats = EXPECTED + STORE_EXPECTED.get(store, []) + (ostree_paths.EXPECTED if ostree else [])
+    pats = (GONE if missing else EXPECTED) + STORE_EXPECTED.get(store, []) + (ostree_paths.EXPECTED if ostree else [])
     if added:
         pats = pats + ADDED + (ostree_paths.ADDED if ostree else [])
     lrel = logical(rel, ostree, abroot, steamos, puppy, deepin)
@@ -3999,7 +4055,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
         # (Where the metadata is all that moved, nothing else is left to judge.)
         rest = [p for p in paths if p not in wrong and not (p in meta and (label == "xattrs" or unchanged(p, old[p][:3] + new[p][3:])))]
         unexpected = sorted(wrong) + [p for p in rest if kept(p, held) and not held_ok(label, p, old, new, present, kaos, KDELINUX_STRICT if kde else ())]
-        unexpected += [p for p in rest if not kept(p, held) and (not expected(p, store, mapping[label], label == "added", amapping[label], steamos, pup, dmapping[label])
+        unexpected += [p for p in rest if not kept(p, held) and (not expected(p, store, mapping[label], label == "added", amapping[label], steamos, pup, dmapping[label], label == "missing")
                        and not (dmapping[label] and deepin_ok(label, p, old, new, dmapping[label]))
                        and not any(fnmatch.fnmatch(p, pat) for pat in pup_expected)
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in pup_added))

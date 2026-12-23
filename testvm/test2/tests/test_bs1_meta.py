@@ -2,8 +2,8 @@
 owner, SELinux label, ACL or other attribute of an entry both sides have is
 reported wherever it is and whatever else of it moved, also where a boot's own
 files come and go (EXPECTED and the systems' lists), but for the few changes
-known to be a boot's (META_EXPECTED, with rows of the runs that showed them).
-Made-up manifests: no root, no VM."""
+known to be a boot's (META_EXPECTED, with rows of the runs that showed them);
+and what a boot may have removed (GONE).  Made-up manifests: no root, no VM."""
 
 import base64
 import contextlib
@@ -328,6 +328,52 @@ class Known(Case):
         a[8] = b[8] = "0x4"
         self.passes("usr/bin/x", a, b, "btrfs: 1 regular files")
         self.passes(M.FWUPD_CONF, row(), row("0o100640"), "fwupd: its start made")
+
+
+class Gone(Case):
+    """What the restored system lacks: GONE's, not all that EXPECTED takes."""
+
+    def lacks(self, rel, rc, r=None, others=None):
+        got, out = self.compare({**(others or {}), rel: r or row()}, others or {})
+        self.assertEqual(got, rc, f"{rel}: {out}")
+        self.assertIn(f"missing: 1, of which unexpected: {rc}\n", out)
+
+    def test_what_never_came_back(self):
+        for rel in ("var/lib/NetworkManager", "var/lib/NetworkManager/secret_key", "var/lib/selinux/targeted/active/policy.kern", "var/lib/AccountsService/users/m",
+                    "var/lib/bluetooth/00:11/settings", "var/lib/fwupd/pending.db", "var/spool/cron/crontabs/m", "var/spool/cron", "var/log/wtmp", "var/log/journal",
+                    "var/log/journal/32984b89bf5845c38eff22b4f43d5b3c/system.journal", "var/log/dpkg.log", "var/backups/dpkg.status", "home/m/.config/autostart/x.desktop",
+                    "home/m/.local/share/keyrings/login.keyring", "home/m/.local/share/flatpak/app/org.x/current", "home/m/.bash_history", "root/.config/x", "root/.ssh/known_hosts",
+                    "etc/NetworkManager/system-connections/wifi.nmconnection", "etc/cups/printers.conf", "etc/ssh/ssh_host_rsa_key", "etc/resolv.conf", "etc/selinux/x/active/y",
+                    "boot/grub/grub.cfg", "boot/grub/x86_64-efi/core.efi", "boot/initramfs-6.18.40.img", "boot/loader/entries/x.conf", "boot/efi/EFI/debian/shimx64.efi",
+                    "swapfile", "var/snap/x/1/y", "usr/bin/x"):
+            with self.subTest(rel=rel):
+                self.lacks(rel, 1)
+
+    def test_what_boots_removed(self):
+        """Of the kept runs, by the run or the program."""
+        for rel in ("tmp/systemd-private-620465e52bf34d8fa9846747f1d715c7-colord.service-1I70uy/tmp", "var/tmp/flatpak-cache-X", "var/cache/apt/archives/partial",
+                    "root/.cache/keyring-4B2S01", "home/m/.cache/x", "var/lib/lightdm/.cache/x", "home/m/.local/share/gvfs-metadata/root-be827500.log",
+                    "var/lib/lightdm/.local/share/gvfs-metadata/root-1be0d2a1.log", "home/default/.config/pearOS NiceC0re Installer/blob_storage/9ab6140f",
+                    "home/m/.local/share/flatpak/repo/tmp/staging-e8e23e72/x", "home/m/.local/share/gnome-shell/notifications", "var/lib/chrony/192.0.2.1.nts",
+                    "var/lib/sudo/ts/1000", "var/vlogs/x", "boot/grub/grub-btrfs.cfg", "boot/grub/locale/en_AU.mo", "boot/grub2/i386-pc/pkcs1_v15.mod",
+                    # Not seen, but surely removed.
+                    "var/lib/x/db.sqlite-wal", "home/m/.config/x/y.db-journal", "usr/lib/sysimage/rpm/rpmdb.sqlite-shm", "var/log/syslog.7", "var/log/apt/term.log.12.gz",
+                    "var/log/dnf.log-20261101", "var/log/journal/32984b89bf5845c38eff22b4f43d5b3c/system@00065a.journal", "var/log/journal/32984b89/user-1000@1-2.journal~",
+                    "var/crash/_usr_bin_x.0.crash", "var/spool/cups/d00001-001", "etc/cups/ppd/HP.ppd", "var/backups/dpkg.status.6.gz", "boot/efi/loader/entries/x+3.conf", "swapfile/2"):
+            with self.subTest(rel=rel):
+                self.lacks(rel, 0)
+
+    def test_a_systems_own_list_goes_on(self):
+        self.lacks("nix/var/nix/temproots/1714", 0, others={"etc/NIXOS": row()})
+        self.lacks("var/run/bs1-cron/6415", 0, others={M.FREEBSD_SOURCE: row()})
+        self.lacks("var/lib/x", 1, others={"etc/NIXOS": row()})
+
+    def test_by_the_path_the_running_system_has(self):
+        # deepin's var and homes.
+        head = f"{M.DEEPIN_DEFAULT}\t{json.dumps({'ext': 'x', 'etc': [], 'usr': [], 'opt': []})}\n"
+        for rel, rc in (("persistent/var/lib/sudo/ts/1000", 0), ("persistent/var/lib/x", 1)):
+            got, out = self.compare({rel: row()}, {}, head=head)
+            self.assertEqual(got, rc, out)
 
 
 if __name__ == "__main__":

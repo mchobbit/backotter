@@ -1,0 +1,721 @@
+"""The one backup layout (docs/design/backup-store.md) as the stick writes and
+reads it: bko-store, the helper bko-stick-backup, bko-stick-restore and
+bko-rescue share (system.json, backups.txt, open question 46's tags, the
+store reader and the disk scan); and bko-stick-backup's move of an old
+stick's folder (backups/machines/ID to backotter/machines/ID), run as its own
+block with fakes for rustic-bko and btrfs.
+
+The move needs bash 4 and GNU's cp, find, mv and rm, so it is skipped on the
+Mac; everything else runs anywhere with python3."""
+
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+BIN = TESTS.parent.parent.parent / "stick" / "layer" / "usr" / "local" / "bin"
+STOREPY = BIN / "bko-store"
+SCRIPT = BIN / "bko-stick-backup"
+RESTORE = BIN / "bko-stick-restore"
+LIB = BIN / "bko-stick-lib"
+CONSOLE = BIN.parent.parent / "lib" / "backotter" / "console"
+
+loader = importlib.machinery.SourceFileLoader("bko_store", str(STOREPY))
+spec = importlib.util.spec_from_loader("bko_store", loader)
+store = importlib.util.module_from_spec(spec)
+loader.exec_module(store)
+
+UUID = "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90"
+
+
+def sid(n):
+    return ("%x" % n) * 64
+
+
+def snap(n, when, tags=(), original=None, host="lovelace"):
+    s = {"id": sid(n), "time": when, "tree": "t%d" % n, "paths": ["/"], "hostname": host,
+         "tags": list(tags), "summary": {"total_bytes_processed": 1000 * n}}
+    if original:
+        s["original"] = original
+    return s
+
+
+def grouped(*snaps):
+    return [{"group_key": {"hostname": "lovelace", "label": "", "paths": ["/"]}, "snapshots": list(snaps)}]
+
+
+def exe(path, text):
+    Path(path).write_text(text)
+    os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp(prefix="bko-store-test-"))
+        self.addCleanup(shutil.rmtree, self.t, True)
+
+    def snaps(self, *s, name="snaps.json"):
+        p = self.t / name
+        p.write_text(json.dumps(grouped(*s)))
+        return str(p)
+
+    def cli(self, *args, env=None, check=True):
+        r = subprocess.run([sys.executable, str(STOREPY), *map(str, args)], capture_output=True, text=True,
+                           env=env, timeout=60)
+        if check:
+            self.assertEqual(r.returncode, 0, r.stderr)
+        return r
+
+
+class SystemJson(Base):
+    def dump(self, **extra):
+        d = {"format": "bko-holt", "schema": 1, "storage": {"disks": []},
+             "keyboard": {"canonical": {"layout": "de", "variant": None}, "desktop": []},
+             "time": {"zone": "Europe/Berlin"}}
+        d.update(extra)
+        p = self.t / "layout.json"
+        p.write_text(json.dumps(d))
+        return p
+
+    def test_the_machine_is_named_by_a_uuid(self):
+        self.assertEqual(store.system_id(UUID.upper()), UUID)
+        self.assertEqual(store.system_id("root-" + UUID), UUID)
+        other = store.system_id("q27-second")
+        self.assertRegex(other, store.UUID_RE)
+        self.assertEqual(other, store.system_id("q27-second"), "the same name, the same UUID")
+        self.assertNotEqual(other, store.system_id("q27-third"))
+
+    def test_system_json_carries_the_dump_and_its_sections(self):
+        osr = self.t / "os-release"
+        osr.write_text('PRETTY_NAME="Debian GNU/Linux 13 (trixie)"\nID=debian\nVERSION_ID="13"\n')
+        out = self.t / "system.json"
+        self.cli("system-json", "--dump", self.dump(), "--install-id", "root-" + UUID, "--out", out,
+                 "--hostname", "lovelace", "--os-release", osr, "--repo-id", "a3f9" * 16, "--sequence", 3,
+                 "--layouts-since", "2026-12-01T03:00:00+01:00", "--repo-url", "/mnt/x/repo")
+        d = json.loads(out.read_text())
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+        self.assertEqual((d["format"], d["schema"], d["sequence"]), ("backotter-system", 1, 3))
+        self.assertEqual(d["machine"]["install_id"], UUID)
+        self.assertEqual(d["machine"]["folder"], "root-" + UUID)
+        self.assertEqual(d["machine"]["hostname"], "lovelace")
+        self.assertEqual((d["os"]["id"], d["os"]["version_id"]), ("debian", "13"))
+        self.assertEqual(d["backup"]["repository_id"], "a3f9" * 16)
+        self.assertEqual(d["backup"]["credential"], {"kind": "prompt"})
+        self.assertEqual(d["layout"]["format"], "bko-holt")
+        self.assertEqual(d["keyboard"]["canonical"]["layout"], "de")
+        self.assertIsNone(d["keyboard"]["at_setup"])
+        self.assertEqual(d["time"], {"zone": "Europe/Berlin"})
+        self.assertEqual(d["layouts_since"], "2026-12-01T02:00:00Z")
+        # A new file only: never over one that is there.
+        r = self.cli("system-json", "--dump", self.dump(), "--install-id", UUID, "--out", out, check=False)
+        self.assertNotEqual(r.returncode, 0)
+
+    def test_an_oversized_section_and_no_time_are_left_out(self):
+        out = self.t / "s.json"
+        self.cli("system-json", "--dump", self.dump(keyboard={"desktop": ["x" * 20000]}), "--install-id", UUID,
+                 "--out", out)
+        d = json.loads(out.read_text())
+        self.assertNotIn("keyboard", d)
+        self.assertIn("time", d)
+        self.assertNotIn("layouts_since", d, "the writer leaves the key out until there is one")
+
+    def test_only_a_dump_is_taken(self):
+        p = self.t / "x.json"
+        p.write_text('{"format": "something"}')
+        r = self.cli("system-json", "--dump", p, "--install-id", UUID, "--out", self.t / "o", check=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("isn't a bko-holt dump", r.stderr)
+
+    def test_layout_of_takes_the_layout_back_out(self):
+        out = self.t / "s.json"
+        self.cli("system-json", "--dump", self.dump(), "--install-id", UUID, "--out", out)
+        lay = self.t / "lay.json"
+        self.cli("layout-of", out, lay)
+        self.assertEqual(json.loads(lay.read_text())["format"], "bko-holt")
+        self.assertEqual(stat.S_IMODE(lay.stat().st_mode), 0o600)
+
+    @unittest.skipUnless(hasattr(os, "listxattr"), "needs Linux's xattr calls")
+    def test_system_json_keeps_the_roots_own_metadata(self):
+        """--root: the root a snapshot of / has no node for (stick-backup.md, B1),
+        in the layout as snapshot_root, the shape bko-holt's load/rootmeta.rs reads."""
+        root = self.t / "root"
+        root.mkdir()
+        (root / "etc").mkdir()
+        os.chmod(root, 0o751)
+        os.utime(root, ns=(1_600_000_000_123_456_789, 1_500_000_000_000_000_001))
+        try:
+            os.setxattr(root, "user.bko.test", b"\x00kept")
+            xattr = True
+        except OSError:
+            xattr = False
+        out = self.t / "s.json"
+        self.cli("system-json", "--dump", self.dump(), "--install-id", UUID, "--out", out, "--root", root)
+        r = json.loads(out.read_text())["layout"]["snapshot_root"]
+        st = os.lstat(root)
+        self.assertEqual((r["schema"], r["mode"], r["uid"], r["gid"]), (1, 0o751, st.st_uid, st.st_gid))
+        self.assertEqual((r["atime_ns"], r["mtime_ns"]), (1_600_000_000_123_456_789, 1_500_000_000_000_000_001))
+        self.assertEqual(r["ctime_ns"], st.st_ctime_ns)
+        if xattr:
+            self.assertIn({"name": "user.bko.test", "hex": "006b657074"}, r["xattrs"])
+        self.assertTrue(r["flags"] is None or r["flags"] & ~store.INODE_FLAGS == 0)
+        self.assertTrue(r["projid"] is None or isinstance(r["projid"], int))
+        # Reading it moved nothing.
+        self.assertEqual(os.lstat(root).st_atime_ns, 1_600_000_000_123_456_789)
+        # The layout carries it out again (layout-of, as bko-stick-restore reads it).
+        lay = self.t / "lay.json"
+        self.cli("layout-of", out, lay)
+        self.assertEqual(json.loads(lay.read_text())["snapshot_root"], r)
+        # Without --root, none.
+        out2 = self.t / "s2.json"
+        self.cli("system-json", "--dump", self.dump(), "--install-id", UUID, "--out", out2)
+        self.assertNotIn("snapshot_root", json.loads(out2.read_text())["layout"])
+        # root-compare: the same; a mode, an mtime, an xattr that differ; none kept.
+        r = self.cli("root-compare", lay, root)
+        self.assertIn("is the backup's", r.stdout)
+        os.chmod(root, 0o775)
+        os.utime(root, ns=(1, 2))
+        if xattr:
+            os.setxattr(root, "user.bko.test", b"other")
+            os.setxattr(root, "user.stale", b"x")
+        r = self.cli("root-compare", lay, root, check=False)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("root: DIFFERS: mode: 0775, the backup's 0751", r.stdout)
+        self.assertIn("root: DIFFERS: mtime_ns: 2, the backup's 1500000000000000001", r.stdout)
+        self.assertNotIn("atime", r.stdout, "reads move the atime until load's boot stage puts it back")
+        if xattr:
+            self.assertIn("root: DIFFERS: xattr user.bko.test: 6f74686572, the backup's 006b657074", r.stdout)
+            self.assertIn("root: DIFFERS: xattr user.stale: 78, the backup's none", r.stdout)
+        plain = self.t / "plain.json"
+        plain.write_text(json.dumps({"format": "bko-holt"}))
+        self.assertEqual(self.cli("root-compare", plain, root, check=False).returncode, 3)
+        # root-meta prints what --root keeps.
+        self.assertEqual(json.loads(self.cli("root-meta", root).stdout)["mode"], 0o775)
+
+    def test_raw_of_tells_raw_volumes_and_partitions(self):
+        """B6: a stick backup keeps the system's own /.bko-holt exactly when load
+        would restore it, when the layout has raw volumes (load/rawvol.rs)."""
+        def raw(**storage):
+            return self.cli("raw-of", self.dump(storage=storage)).stdout.strip()
+        self.assertEqual(raw(disks=[]), "raw_volumes=no raw_partitions=no")
+        self.assertEqual(raw(dm_devices=[{"name": "dm-3", "raw_volume": None}]), "raw_volumes=no raw_partitions=no")
+        self.assertEqual(raw(dm_devices=[{"name": "dm-3", "raw_volume": {"image": "/.bko-holt/raw/vg/lv.img"}}]),
+                         "raw_volumes=yes raw_partitions=no")
+        self.assertEqual(raw(disks=[{"name": "vda", "partitions": [{"name": "vda4", "raw_partition": {"size_bytes": 1}}]}]),
+                         "raw_volumes=no raw_partitions=yes")
+
+
+class BkoHoltDir(unittest.TestCase):
+    """B6, bko-stick-backup's block for an installed system's own /.bko-holt, run
+    alone: kept (less what load never restores and the paths the snapshot adds
+    its own at) exactly when the layout has raw volumes, else left out."""
+
+    def run_block(self, src_entries, raw_volumes, stacked="no"):
+        t = Path(tempfile.mkdtemp(prefix="bko-holt-dir-"))
+        self.addCleanup(shutil.rmtree, t, True)
+        src = t / "src [x]"
+        src.mkdir()
+        for e in src_entries:
+            p = src / e
+            if e.endswith("/"):
+                p.mkdir(parents=True, exist_ok=True)
+            else:
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text("x")
+        dm = [{"name": "dm-1", "raw_volume": {"image": "/.bko-holt/raw/vg/lv.img"} if raw_volumes else None}]
+        (t / "layout.json").write_text(json.dumps({"format": "bko-holt", "storage": {"dm_devices": dm}}))
+        text = SCRIPT.read_text()
+        m = re.search(r"^# /\.bko-holt is the backup tool's own name\..*?(?=^# The snapshot's paths are /)", text, re.M | re.S)
+        self.assertTrue(m, "bko-stick-backup's /.bko-holt block moved")
+        sh = ("set -u\nsay() { echo \"SAY $*\"; }\ndie() { echo \"DIE $*\"; exit 1; }\n"
+              "SRC=$1 WORK=$2 STOREPY=$3 STACKED=$4 LOG=/dev/null\nopts=()\n" + m.group(0)
+              + "\nprintf 'OPT %s\\n' \"${opts[@]}\"\n")
+        r = subprocess.run(["bash", "-c", sh, "bash", str(src), str(t), str(STOREPY), stacked],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        opts = [l[4:] for l in r.stdout.splitlines() if l.startswith("OPT ")]
+        return opts, r.stdout, src
+
+    def test_left_out_without_raw_volumes(self):
+        opts, out, src = self.run_block([".bko-holt/raw/", ".bko-holt/notes"], raw_volumes=False)
+        self.assertEqual(opts, ["--glob", "!%s/.bko-holt" % str(src).replace("[", "\\[").replace("]", "\\]")])
+        self.assertIn("left out, as bko-holt load leaves it out of a layout without raw volumes", out)
+
+    def test_kept_with_raw_volumes_less_what_load_never_restores(self):
+        opts, out, src = self.run_block([".bko-holt/raw/vg/", ".bko-holt/notes", ".bko-holt/system.json"], raw_volumes=True)
+        g = "!%s/.bko-holt" % str(src).replace("[", "\\[").replace("]", "\\]")
+        globs = [o for o in opts if o != "--glob"]
+        self.assertEqual(globs, [g + "/system.json", g + "/luks-headers", g + "/raw/*"])
+        self.assertNotIn(g, globs, "the folder itself is kept")
+        self.assertIn("kept, as bko-holt load keeps it then", out)
+        # Stacked: this run adds its own source-open.json there too.
+        opts, out, src = self.run_block([".bko-holt/source-open.json"], raw_volumes=True, stacked="yes")
+        g = "!%s/.bko-holt" % str(src).replace("[", "\\[").replace("]", "\\]")
+        self.assertIn(g + "/source-open.json", opts)
+        self.assertIn("WARNING: the installed system's own /.bko-holt/source-open.json is left out", out)
+
+    def test_a_bko_holt_that_isnt_a_directory_is_left_out(self):
+        opts, out, src = self.run_block([".bko-holt"], raw_volumes=True)
+        self.assertEqual(opts[-1], "!%s/.bko-holt" % str(src).replace("[", "\\[").replace("]", "\\]"))
+        self.assertIn("(it isn't a directory)", out)
+
+
+class Snapshots(Base):
+    def test_backups_txt_is_one_line_per_snapshot_oldest_first(self):
+        p = self.snaps(snap(2, "2026-12-07T16:38:12.5+00:00", ["bko-unchecked", "excluded:/home"]),
+                       snap(1, "2026-12-06T10:00:00Z"))
+        out = self.t / "backups.txt"
+        self.cli("backups-txt", p, out, "--hostname", "thinkpad")
+        rows = [l for l in out.read_text().splitlines() if not l.startswith("#")]
+        self.assertEqual(rows, ["bko2612061000  checked  thinkpad  " + sid(1)[:8],
+                                "bko2612071638  unchecked  thinkpad  " + sid(2)[:8] + "  excluded:/home"])
+
+    def test_q46_tags_every_snapshot_newer_than_the_checked_one(self):
+        p = self.snaps(snap(1, "2026-12-01T00:00:00Z"), snap(2, "2026-12-02T00:00:00Z"),
+                       snap(3, "2026-12-03T00:00:00Z"), snap(4, "2026-12-04T00:00:00Z", ["bko-unchecked"]))
+        readme = self.t / "README.txt"
+        readme.write_text("Machine:     lovelace, Debian 13\nChecked snapshot: %s\n" % sid(2))
+        ids, why = store.q46(str(readme), p)
+        self.assertEqual(ids, [sid(3)], "the newer one, not the one already tagged")
+        self.assertIn("newer than", why)
+
+    def test_q46_with_no_readme_tags_every_snapshot(self):
+        p = self.snaps(snap(1, "2026-12-01T00:00:00Z"), snap(2, "2026-12-02T00:00:00Z"))
+        ids, why = store.q46(str(self.t / "none.txt"), p)
+        self.assertEqual(ids, [sid(1), sid(2)])
+        self.assertIn("no README.txt", why)
+
+    def test_q46_with_no_usable_id_tags_the_newest_only(self):
+        p = self.snaps(snap(1, "2026-12-01T00:00:00Z"), snap(2, "2026-12-02T00:00:00Z"))
+        readme = self.t / "README.txt"
+        readme.write_text("Machine:     lovelace, Debian 13\n")
+        self.assertEqual(store.q46(str(readme), p)[0], [sid(2)])
+        readme.write_text("Checked snapshot: %s\n" % sid(9))
+        ids, why = store.q46(str(readme), p)
+        self.assertEqual(ids, [sid(2)])
+        self.assertIn("isn't in the repository", why)
+
+    def test_q46_on_the_command_line(self):
+        p = self.snaps(snap(1, "2026-12-01T00:00:00Z"), snap(2, "2026-12-02T00:00:00Z"))
+        readme = self.t / "README.txt"
+        readme.write_text("Checked snapshot: %s\n" % sid(1))
+        r = self.cli("q46", readme, p)
+        self.assertEqual(r.stdout.split(), [sid(2)])
+        self.assertIn("newer than", r.stderr)
+
+    def test_a_retagged_snapshot_is_found_by_its_original(self):
+        p = self.snaps(snap(5, "2026-12-01T00:00:00Z", original=sid(1)))
+        self.assertEqual(self.cli("renamed", p, sid(1)).stdout.strip(), sid(5))
+        self.assertEqual(self.cli("renamed", p, sid(5)).stdout.strip(), sid(5))
+        self.assertEqual(self.cli("renamed", p, sid(7), check=False).returncode, 1)
+
+    def test_checked_is_the_newest_with_no_tag(self):
+        p = self.snaps(snap(1, "2026-12-01T00:00:00Z"), snap(2, "2026-12-02T00:00:00Z", ["bko-unchecked"]))
+        self.assertEqual(self.cli("checked", p).stdout.strip(), sid(1))
+        p = self.snaps(snap(2, "2026-12-02T00:00:00Z", ["bko-unchecked"]), name="u.json")
+        self.assertEqual(self.cli("checked", p, check=False).returncode, 1)
+
+    def test_layouts_since(self):
+        p = self.snaps(snap(1, "2026-12-01T00:00:00.9Z"))
+        sysj = self.t / "s.json"
+        sysj.write_text(json.dumps({"format": "backotter-system", "layouts_since": "2026-11-01T00:00:00Z"}))
+        self.assertEqual(self.cli("layouts-since", p, sysj, sid(1)).stdout.strip(), "2026-11-01T00:00:00Z")
+        sysj.write_text(json.dumps({"format": "backotter-system"}))
+        self.assertEqual(self.cli("layouts-since", p, sysj, sid(1)).stdout.strip(), "2026-12-01T00:00:00Z",
+                         "the first snapshot that held one: its time, whole seconds rounded down")
+        self.assertEqual(self.cli("layouts-since", p, "-", "none").stdout.strip(), "")
+
+
+class Store(Base):
+    def make_store(self, top):
+        b = top / "backotter"
+        b.mkdir(parents=True)
+        self.cli("store-init", b)
+        m = b / "machines" / UUID
+        (m / "repo").mkdir(parents=True)
+        (m / "repo" / "config").write_text("x")
+        (m / "README.txt").write_text("Machine:     lovelace, Debian GNU/Linux 13 (trixie)\n")
+        p = self.snaps(snap(1, "2026-12-06T10:00:00Z"), snap(2, "2026-12-07T16:38:00Z", ["bko-unchecked"]))
+        self.cli("backups-txt", p, m / "backups.txt", "--hostname", "lovelace")
+        # A machine whose first run failed: a repository, no README.txt.
+        n = b / "machines" / "q27-second"
+        (n / "repo").mkdir(parents=True)
+        (n / "repo" / "config").write_text("x")
+        # Not machines: no repository, or a move half-done.
+        (b / "machines" / "empty").mkdir()
+        (b / "machines" / (".%s.moving" % UUID) / "repo").mkdir(parents=True)
+        (b / "machines" / (".%s.moving" % UUID) / "repo" / "config").write_text("x")
+
+    def make_old(self, top):
+        (top / "backotter-backup.json").write_text('{"format": "backotter-stick-backup"}')
+        m = top / "backups" / "machines" / ("root-" + UUID)
+        (m / "repo" / "snapshots").mkdir(parents=True)
+        (m / "repo" / "config").write_text("x")
+        for n in (1, 2, 3):
+            (m / "repo" / "snapshots" / sid(n)).write_text("")
+        (m / "README.txt").write_text("Machine:     babbage, Fedora 45\nLast backup: 20261205-101112 (UTC)\n")
+
+    def test_store_init_writes_its_files_once(self):
+        b = self.t / "backotter"
+        b.mkdir()
+        self.cli("store-init", b)
+        d = json.loads((b / "store.json").read_text())
+        self.assertEqual((d["format"], d["schema"]), ("backotter-store", 1))
+        self.assertIn("machines/", (b / "README.txt").read_text())
+        (b / "README.txt").write_text("mine")
+        self.cli("store-init", b)
+        self.assertEqual((b / "README.txt").read_text(), "mine", "never rewritten")
+        self.assertTrue((b / "machines").is_dir())
+
+    def test_the_reader_lists_both_layouts(self):
+        self.make_store(self.t)
+        self.make_old(self.t)
+        st, ms = store.store_machines(str(self.t))
+        self.assertEqual(st["format"], "backotter-store")
+        by = {m["id"]: m for m in ms}
+        self.assertEqual(sorted(by), sorted([UUID, "q27-second", "root-" + UUID]))
+        m = by[UUID]
+        self.assertEqual((m["layout"], m["hostname"], m["os"], m["finished"]),
+                         ("store", "lovelace", "Debian GNU/Linux 13 (trixie)", True))
+        self.assertEqual((m["backups"], m["checked"], m["newest"], m["newest_checked"]),
+                         (2, 1, "2026-12-07T16:38:00Z", "2026-12-06T10:00:00Z"))
+        self.assertFalse(by["q27-second"]["finished"])
+        o = by["root-" + UUID]
+        self.assertEqual((o["layout"], o["hostname"], o["backups"], o["newest"]),
+                         ("old-stick", "babbage", 3, "2026-12-05T10:11:12Z"))
+
+    def test_an_old_folder_says_what_bko_rescue_reads_it_by(self):
+        # backup-store.md's open question 2: bko-rescue reads the old
+        # layout read-only, as bko-stick-restore does.
+        self.make_old(self.t)
+        m = self.t / "backups" / "machines" / ("root-" + UUID)
+        (m / "layouts").mkdir()
+        for n in ("20261205-101112.json", "20261201-090000.json", "notes.txt", "2026120-1.json"):
+            (m / "layouts" / n).write_text("{}")
+        os.symlink("/etc/hostname", str(m / "layouts" / "20261206-000000.json"))
+        (m / "layout.json").write_text("{}")
+        o = store.store_machines(str(self.t))[1][0]
+        self.assertEqual([x["stamp"] for x in o["layouts"]], ["20261201-090000", "20261205-101112"],
+                         "oldest first; other names and a symlink left out")
+        self.assertEqual(o["layouts"][0]["path"], str(m / "layouts" / "20261201-090000.json"))
+        self.assertEqual(o["layout_json"], str(m / "layout.json"))
+        self.assertIsNone(o["checked_snapshot"])
+        (m / "README.txt").write_text("Machine:     babbage, Fedora 45\nChecked snapshot: %s\n" % sid(2))
+        (m / "layout.json").unlink()
+        os.symlink("/etc/hostname", str(m / "layout.json"))
+        o = store.store_machines(str(self.t))[1][0]
+        self.assertEqual((o["checked_snapshot"], o["layout_json"]), (sid(2), None))
+
+    def test_a_moved_folder_keeps_saying_its_old_layouts(self):
+        # A folder bko-stick-backup moved to the one layout keeps its old
+        # snapshots (of /mnt/bko-src) and their layouts: bko-rescue reads
+        # them for any snapshot not of /, as bko-stick-restore does.
+        self.make_store(self.t)
+        m = self.t / "backotter" / "machines" / UUID
+        (m / "layouts").mkdir()
+        (m / "layouts" / "20261201-090000.json").write_text("{}")
+        (m / "layout.json").write_text("{}")
+        by = {x["id"]: x for x in store.store_machines(str(self.t))[1]}
+        o = by[UUID]
+        self.assertEqual((o["layout"], [x["stamp"] for x in o["layouts"]], o["layout_json"]),
+                         ("store", ["20261201-090000"], str(m / "layout.json")))
+        self.assertNotIn("checked_snapshot", o, "backups.txt says which are checked")
+        self.assertEqual((by["q27-second"]["layouts"], by["q27-second"]["layout_json"]), ([], None))
+
+    def test_no_store(self):
+        self.assertEqual(store.store_machines(str(self.t)), (None, []))
+
+    def fake_tools(self, mounted):
+        b = self.t / "bin"
+        b.mkdir()
+        disk = {"name": "/dev/sdb", "kname": "/dev/sdb", "type": "disk", "fstype": None, "label": None,
+                "size": 4000787030016, "model": "WD Elements 25A3", "serial": "WX12", "tran": "usb",
+                "mountpoints": [None], "children": [
+                    {"name": "/dev/sdb1", "kname": "/dev/sdb1", "type": "part", "fstype": "ext4", "label": "data",
+                     "size": 1, "model": None, "serial": None, "tran": None, "mountpoints": [mounted]},
+                    {"name": "/dev/sdb2", "kname": "/dev/sdb2", "type": "part", "fstype": "xfs", "label": None,
+                     "size": 1, "model": None, "serial": None, "tran": None, "mountpoints": [None]},
+                    {"name": "/dev/sdb3", "kname": "/dev/sdb3", "type": "part", "fstype": "swap", "label": None,
+                     "size": 1, "model": None, "serial": None, "tran": None, "mountpoints": [None]},
+                ]}
+        loop = {"name": "/dev/loop0", "kname": "/dev/loop0", "type": "loop", "fstype": "squashfs",
+                "mountpoints": ["/rofs"]}
+        (self.t / "lsblk.json").write_text(json.dumps({"blockdevices": [disk, loop]}))
+        exe(b / "lsblk", "#!/bin/sh\ncat %s/lsblk.json\n" % self.t)
+        # mount: logs, and "mounts" sdb2 by putting a store where it is asked to.
+        exe(b / "mount", """#!/bin/sh
+echo "mount $*" >>%(t)s/calls
+for a; do last=$a; done
+mkdir -p "$last/backotter/machines/%(u)s/repo" && echo '{"format": "backotter-store", "schema": 1}' >"$last/backotter/store.json" &&
+echo x >"$last/backotter/machines/%(u)s/repo/config"
+""" % {"t": self.t, "u": UUID})
+        exe(b / "umount", "#!/bin/sh\necho \"umount $*\" >>%s/calls\n" % self.t)
+        return {"PATH": "%s:/usr/bin:/bin" % b, "LC_ALL": "C"}
+
+    def test_scan_reads_mounted_filesystems_and_mounts_the_rest_read_only(self):
+        mnt = self.t / "already"
+        self.make_store(mnt)
+        env = self.fake_tools(str(mnt))
+        r = self.cli("scan", "--json", "--base", self.t / "base", env=env)
+        d = json.loads(r.stdout)
+        self.assertEqual((d["format"], d["schema"]), ("bko-store-scan", 1))
+        devs = {s["device"]: s for s in d["stores"]}
+        self.assertEqual(sorted(devs), ["/dev/sdb1", "/dev/sdb2"])
+        self.assertFalse(devs["/dev/sdb1"]["mounted_here"])
+        self.assertEqual(devs["/dev/sdb1"]["top"], str(mnt))
+        self.assertEqual(devs["/dev/sdb1"]["disk"]["model"], "WD Elements 25A3")
+        self.assertTrue(devs["/dev/sdb2"]["mounted_here"])
+        calls = (self.t / "calls").read_text().splitlines()
+        self.assertEqual(calls, ["mount -t xfs -o ro,norecovery,nodev,nosuid,noexec /dev/sdb2 %s/base/sdb2" % self.t],
+                         "only sdb2, read-only with no log replayed; never swap or the squashfs")
+        r = self.cli("scan", "--json", "--no-mount", "--base", self.t / "b2", env=env)
+        self.assertEqual([s["device"] for s in json.loads(r.stdout)["stores"]], ["/dev/sdb1"])
+
+    def test_another_consoles_mounts_are_not_read_but_mounted_again(self):
+        # tty1's and the serial console's bko-rescue each scan into a folder of their own
+        # (rescue-tui.md, "What RT13 built"): one's release must not take what the other reads.
+        env = self.fake_tools("/run/bko-store/ttyS0/sdb1")
+        d = json.loads(self.cli("scan", "--json", "--base", self.t / "base", env=env).stdout)
+        devs = {s["device"]: s for s in d["stores"]}
+        self.assertEqual((devs["/dev/sdb1"]["top"], devs["/dev/sdb1"]["mounted_here"]), (str(self.t / "base" / "sdb1"), True))
+        calls = (self.t / "calls").read_text().splitlines()
+        self.assertEqual([c.split()[-1] for c in calls], [str(self.t / "base" / "sdb1"), str(self.t / "base" / "sdb2")])
+        f = store.foreign
+        self.assertTrue(f("/run/bko-store/sdb1", "/run/bko-store/tty1"))
+        self.assertTrue(f("/run/bko-store/ttyS0/sdb1", "/run/bko-store/tty1"))
+        self.assertFalse(f("/run/bko-store/tty1/sdb1", "/run/bko-store/tty1"))
+        self.assertFalse(f("/run/bko-store/sdb1", "/run/bko-store"), "the one folder of an older bko-rescue: its own")
+        self.assertTrue(f("/run/bko-store/tty1/sdb1", "/run/bko-store"))
+        self.assertFalse(f("/media/usb", "/run/bko-store/tty1"), "the person's own mounts are read as before")
+        self.assertFalse(f("/run/bko-storex/a", "/run/bko-store/tty1"))
+
+    def test_scan_unmounts_what_holds_no_store(self):
+        env = self.fake_tools(None)
+        exe(self.t / "bin" / "mount", "#!/bin/sh\necho \"mount $*\" >>%s/calls\n" % self.t)
+        d = json.loads(self.cli("scan", "--json", "--base", self.t / "base", env=env).stdout)
+        self.assertEqual(d["stores"], [])
+        calls = (self.t / "calls").read_text().splitlines()
+        self.assertEqual([c.split()[0] for c in calls], ["mount", "umount", "mount", "umount"])
+
+    def test_a_btrfs_on_two_devices_is_listed_once(self):
+        mnt = self.t / "already"
+        self.make_store(mnt)
+        env = self.fake_tools(None)
+        d = json.loads((self.t / "lsblk.json").read_text())
+        parts = d["blockdevices"][0]["children"]
+        member = {"name": "/dev/sdc1", "kname": "/dev/sdc1", "type": "part", "fstype": "btrfs", "label": "pool",
+                  "uuid": "1111-2222", "size": 1, "model": None, "serial": None, "tran": None, "mountpoints": [None]}
+        parts[:] = [dict(member), dict(member, name="/dev/sdc2", kname="/dev/sdc2", mountpoints=[str(mnt)])]
+        (self.t / "lsblk.json").write_text(json.dumps(d))
+        out = json.loads(self.cli("scan", "--json", "--base", self.t / "base", env=env).stdout)
+        self.assertEqual([(s["device"], s["top"], s["mounted_here"]) for s in out["stores"]],
+                         [("/dev/sdc1", str(mnt), False)], "once, at the member's mount; nothing mounted again")
+        self.assertFalse((self.t / "calls").exists())
+
+    def test_release_unmounts_the_scans_mounts_but_the_chosen_one(self):
+        base = self.t / "base"
+        for n in ("sdb2", "sdc4"):
+            (base / n).mkdir(parents=True)
+        calls = []
+
+        def run(argv, **k):
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        tops = [str(base / "sdb2"), str(base / "sdc4"), str(self.t / "elsewhere"), str(base / "sdb2" / "deeper")]
+        old = store.mountinfo_targets, store.subprocess.run
+        store.mountinfo_targets, store.subprocess.run = (lambda: tops), run
+        try:
+            res = store.release(str(base), str(base / "sdc4" / "backotter" / "machines" / UUID / "repo"))
+        finally:
+            store.mountinfo_targets, store.subprocess.run = old
+        self.assertEqual(sorted((w, os.path.basename(t)) for w, t, _ in res), [("kept", "sdc4"), ("released", "sdb2")])
+        self.assertEqual(calls, [["umount", str(base / "sdb2")]], "only the scan's own mounts")
+        self.assertFalse((base / "sdb2").exists())
+        self.assertTrue((base / "sdc4").exists())
+
+
+class Scripts(unittest.TestCase):
+    """What the scripts say of the layout, read off their text."""
+
+    def test_backup_writes_the_one_layout(self):
+        t = SCRIPT.read_text()
+        self.assertIn("MDIR=$STORE/machines/$mid", t)
+        self.assertIn("--as-path / --tag bko-unchecked", t)
+        self.assertIn('--add-file "/.bko-holt/system.json=$WORK/bko/system.json"', t)
+        self.assertIn('tag --remove bko-unchecked "$SNAP_ID"', t)
+        self.assertFalse('"$MDIR/layouts/$STAMP.json"' in t or 'mkdir -p "$MDIR/layouts"' in t,
+                         "no layouts/ written beside the repository any more")
+        # The tag comes off only after both read-backs.
+        self.assertLess(t.index("check --read-data"), t.index("tag --remove bko-unchecked"))
+        self.assertLess(t.index('dump "$SNAP_ID:/.bko-holt/system.json"'), t.index("tag --remove bko-unchecked"))
+
+    def test_the_roots_own_metadata_is_kept_and_checked(self):
+        """B1: the backup keeps the root's own metadata in system.json; the
+        restore checks the restored root against it (load puts it back)."""
+        t = SCRIPT.read_text()
+        self.assertIn('--written-by "bko-stick-backup ($IMAGE_ID)" \\\n    --root "$SRC"', t)
+        # Before the backup walks the tree.
+        self.assertLess(t.index('--root "$SRC"'), t.index('step "backing up"'))
+        r = RESTORE.read_text()
+        self.assertIn('"$STOREPY" root-compare "$LAYOUT" "$TGT"', r)
+        self.assertLess(r.index('run "${LOAD[@]}" --through restore --commit'), r.index('root-compare "$LAYOUT" "$TGT"'))
+        self.assertLess(r.index('root-compare "$LAYOUT" "$TGT"'), r.index('run "${LOAD[@]}" --through close --commit'))
+        self.assertIn("the restored root directory's own metadata differs from the backup's", r)
+        self.assertIn('[[ $SNAP_PATH == / ]] && python3 -c', r, "only a snapshot of / (the old layout's has its root's node)")
+
+    def test_open_question_46_fails_closed(self):
+        t = SCRIPT.read_text()
+        self.assertNotIn('mapfile -t TAGQ < <("$STOREPY" q46', t, "a process substitution's exit is lost")
+        self.assertIn('q46 "$OLD_MDIR/README.txt" "$WORK/snapshots-before.json" >"$WORK/q46.ids" 2>"$WORK/q46.why" ||', t)
+        self.assertIn("[[ $i =~ ^[0-9a-f]{64}$ ]] ||", t)
+
+    def test_the_scans_mounts_of_partition_4_go_before_its_mounts(self):
+        t = SCRIPT.read_text()
+        self.assertLess(t.index('release_store_mounts "$P4"'), t.index('mount -t btrfs -o ro,rescue=nologreplay "$P4" "$BK"'))
+
+    def test_restore_and_console_read_both_layouts(self):
+        r = RESTORE.read_text()
+        self.assertIn('"$BK"/backotter/machines/*/README.txt "$BK"/backups/machines/*/README.txt', r)
+        self.assertIn(",bko-unchecked,", r)
+        # --any-disk's scan of every disk (boot-menu.md) reads both too; the
+        # console no longer looks in partition 4 (item 6 is always shown).
+        self.assertIn('"$top"/backotter/machines/*/README.txt "$top"/backups/machines/*/README.txt', r)
+        c = CONSOLE.read_text()
+        self.assertNotIn("mount -t btrfs", c)
+        self.assertIn('6) run_restore any ;;', c)
+
+
+def gnu():
+    try:
+        out = subprocess.run(["bash", "-c", 'echo ${BASH_VERSINFO[0]}; cp --version; find --version'],
+                             capture_output=True, text=True, timeout=10).stdout
+    except OSError:
+        return False
+    return out.split("\n")[0].isdigit() and int(out.split("\n")[0]) >= 4 and "GNU" in out
+
+
+@unittest.skipUnless(gnu(), "needs bash 4 and GNU cp/find (Linux)")
+class Move(Base):
+    """bko-stick-backup's move of an old folder, its block run alone: rustic-bko
+    and btrfs are fakes that log; cp, mv and rm are real, in a temp folder."""
+
+    def block(self):
+        text = SCRIPT.read_text()
+        m = re.search(r"^# ---- An old stick's folder: to the one layout -+\n.*?(?=^# The log moves to the stick\.)",
+                      text, re.M | re.S)
+        self.assertTrue(m, "bko-stick-backup's move block moved")
+        return m.group(0)
+
+    def func(self, name):
+        m = re.search(r"^%s\(\) \{\n.*?^\}\n" % name, SCRIPT.read_text(), re.M | re.S)
+        self.assertTrue(m, name)
+        return m.group(0)
+
+    def run_move(self, old_files, new=False, leftover=False, readme=None, moved=None, only_old=None):
+        t, mid = self.t, UUID
+        bk = t / "bk"
+        old = bk / "backups" / "machines" / mid
+        (old / "repo" / "data").mkdir(parents=True)
+        (old / "repo" / "config").write_text("cfg")
+        for n, body in old_files.items():
+            (old / n).parent.mkdir(parents=True, exist_ok=True)
+            (old / n).write_text(body)
+        if readme is not None:
+            (old / "README.txt").write_text(readme)
+        store_dir = bk / "backotter"
+        (store_dir / "machines").mkdir(parents=True)
+        if leftover:
+            (store_dir / "machines" / (".%s.moving" % mid)).mkdir()
+            (store_dir / "machines" / (".%s.moving" % mid) / "junk").write_text("half")
+        if new:
+            shutil.copytree(old, store_dir / "machines" / mid)
+            for d, files in ((store_dir / "machines" / mid, moved), (old, only_old)):
+                for n, body in (files or {}).items():
+                    (d / n).parent.mkdir(parents=True, exist_ok=True)
+                    (d / n).write_text(body)
+        b = t / "fbin"
+        b.mkdir()
+        exe(b / "rustic", "#!/bin/sh\necho \"rustic $*\" >>%s/calls\n" % t)
+        exe(b / "btrfs", "#!/bin/sh\necho \"btrfs $*\" >>%s/calls\n" % t)
+        exe(b / "rustic-bko", "#!/bin/sh\necho \"rustic-bko $*\" >>%s/calls\necho '[]'\n" % t)
+        (t / "work").mkdir()
+        (t / "run" / "log").mkdir(parents=True)
+        tagq = "TAGQ=(%s)" % " ".join([sid(3), sid(4)])
+        script = f"""set -uo pipefail
+. {LIB}
+RUN={t}/run WORK={t}/work LOG={t}/work/run.log LOGDIR={t}/work STEP=x REASON=
+BK={bk} STORE={store_dir} mid={mid} MDIR={store_dir}/machines/{mid} OLD_MDIR={old}
+MIGRATE={'no' if new else 'yes'} OLD_LEFT={'yes' if new else 'no'} STOREPY={STOREPY}
+RUSTIC=({b}/rustic -r x) PW=/dev/null BIN={b} PROFILE={t}/work/archiver-profile.toml {tagq}
+btrfs() {{ {b}/btrfs "$@"; }}
+# The stick's partition 4 is btrfs, where --reflink=always shares the data;
+# this temp folder may not be: there, a plain copy.
+cp() {{ if [[ $1 == -a && $2 == --reflink=always ]]; then shift 2; command cp -a "$@"; else command cp "$@"; fi; }}
+{self.func("old_is_moved")}
+{self.block()}
+echo "MOVED REPO=$REPO"
+"""
+        exe(t / "move.sh", script)
+        r = subprocess.run(["bash", str(t / "move.sh")], capture_output=True, text=True, timeout=60)
+        calls = (t / "calls").read_text().splitlines() if (t / "calls").exists() else []
+        return r, calls, old, store_dir / "machines" / mid
+
+    def test_the_move_tags_then_moves_the_whole_folder(self):
+        r, calls, old, new = self.run_move({"layouts/20261205-101112.json": "{}", "layout.json": "{}",
+                                            "logs/20261205-101112/run.log": "log", "repo/data/ab": "pack"})
+        self.assertIn("MOVED REPO=%s/repo" % new, r.stdout, r.stdout + r.stderr)
+        self.assertIn("rustic -r x --log-level-logfile debug --log-file %s/run/log/tag-q46.log tag --add bko-unchecked %s %s"
+                      % (self.t, sid(3), sid(4)), calls)
+        tag_at = next(i for i, c in enumerate(calls) if " tag " in c)
+        # The moved repository's runs read rustic-bko's empty profile alone
+        # (holt-json.md, open question 5's open point).
+        self.assertIn("rustic-bko -P %s/work/archiver-profile.toml -r %s/repo --password-file /dev/null "
+                      "--no-progress --no-cache snapshots --json" % (self.t, new), calls)
+        self.assertFalse(old.exists(), "the old folder is gone")
+        self.assertEqual((new / "repo" / "data" / "ab").read_text(), "pack")
+        self.assertEqual((new / "layouts" / "20261205-101112.json").read_text(), "{}", "old layouts kept")
+        self.assertTrue(calls.index(calls[tag_at]) < len(calls))
+        self.assertEqual(list((new.parent).iterdir()), [new], "no .moving left")
+
+    def test_a_half_copy_is_made_again(self):
+        r, calls, old, new = self.run_move({"repo/data/ab": "pack"}, leftover=True)
+        self.assertIn("MOVED", r.stdout, r.stdout + r.stderr)
+        self.assertFalse((new / "junk").exists())
+        self.assertFalse(old.exists())
+
+    def test_a_finished_copy_has_its_old_folder_removed(self):
+        r, calls, old, new = self.run_move({"repo/data/ab": "pack"}, new=True)
+        self.assertIn("MOVED", r.stdout, r.stdout + r.stderr)
+        self.assertFalse(old.exists())
+        self.assertFalse(any(" tag " in c for c in calls), "tagged before, in the run that copied")
+
+    def test_a_half_removed_old_folder_is_removed(self):
+        r, _, old, new = self.run_move({"repo/data/ab": "pack", "repo/snapshots/" + sid(3): "s"}, new=True)
+        self.assertIn("MOVED", r.stdout, r.stdout + r.stderr)
+        self.assertFalse(old.exists())
+
+    def test_an_old_folder_that_isnt_the_moved_one_is_kept(self):
+        # An older image's run since the move: a repository of its own.
+        r, _, old, new = self.run_move({"repo/data/ab": "pack"}, new=True, moved={"repo/config": "other"})
+        self.assertNotIn("MOVED", r.stdout)
+        self.assertIn("isn't only the moved copy", r.stdout + r.stderr + (self.t / "work" / "run.log").read_text())
+        self.assertTrue((old / "repo" / "config").exists())
+        # The same repository, but a snapshot or a log the moved one hasn't.
+        for extra in ("repo/snapshots/" + sid(5), "logs/20261210-010101/run.log"):
+            shutil.rmtree(self.t)
+            self.t.mkdir()
+            r, _, old, new = self.run_move({"repo/data/ab": "pack"}, new=True, only_old={extra: "x"})
+            self.assertNotIn("MOVED", r.stdout, extra)
+            self.assertTrue((old / extra).exists(), extra)
+
+
+if __name__ == "__main__":
+    unittest.main()

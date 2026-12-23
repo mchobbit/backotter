@@ -1,0 +1,761 @@
+#!/usr/bin/env bash
+# Boot a BackOtter test VM from its disk image.
+#
+# Usage: vm-run [--uefi [--no-secure-boot] [--uefi-vars FILE | --guest-vars FILE] [--mok CERT]... | --q35] [--cdrom ISO] [--snapshot | --ram [--keep]]
+#               [--discard] [--disk-bus BUS] [--disk IMAGE]... [--disk-serials LIST] [--disk-slots LIST] [--disk-ports LIST]
+#               [--disk-block-sizes LIST] [--nic MODEL] [--legacy-virtio-net] [--mac ADDR] [--tpm DIR | --guest-tpm DIR] [--cpus N] [--memory MB] [--serial-log FILE] [--no-vga | --vga MODEL]
+#               [--qemu-options FILE]
+#               IMAGE [-- QEMU_ARGS...]
+#
+# The VM gets 2 CPUs, 2 GB RAM (MEMORY=MB overrides), KVM, and QEMU's
+# user-mode network with the guest's SSH port on 127.0.0.1:2222 (SSH_PORT
+# overrides).
+# Its serial console is this terminal: log in there, or from another terminal:
+#   ssh -i WORK_DIR/id_ed25519 -p 2222 root@127.0.0.1
+# Ctrl-A X quits QEMU (Ctrl-A H lists the other keys).
+#
+#   --cdrom ISO   attach ISO and boot from it first, e.g. an installer, or
+#                 BackOtter's rescue image as a CD (it's ISO9660 inside)
+#   --uefi        boot with OVMF (UEFI) instead of SeaBIOS (BIOS), with Secure
+#                 Boot on and Microsoft's keys enrolled, like a stock PC
+#   --no-secure-boot
+#                 with --uefi: Secure Boot off (Pop!_OS, for one, needs that):
+#                 OVMF_CODE_4M.fd, built without SMM, on a plain q35 machine
+#                 (Secure Boot's firmware needs SMM and flash only SMM may
+#                 write; given those, this one could neither read nor write
+#                 its variable store and kept its variables in RAM)
+#   --uefi-vars FILE
+#                 with --uefi: keep OVMF's variable store in FILE instead of a
+#                 fresh copy per run (made from the template when FILE doesn't
+#                 exist), so boot entries outlive the VM: BackShot2's tier 2
+#                 boots a rescuer and then the restored disk on one NVRAM.
+#                 FILE is read and written in place, so give a copy of a
+#                 guest's own (its install's uefi-vars.fd: cachyos-zfs's has
+#                 Limine's entry) to boot through its entries; --snapshot
+#                 keeps FILE's writes in its temporary file too.  It wins
+#                 over --guest-vars, wherever either comes: a caller that
+#                 brings a store of its own (a restored disk's boot) boots on
+#                 that, not on what vm-run-options names
+#   --guest-vars FILE
+#                 with --uefi: boot on the guest's own variable store (its
+#                 install's uefi-vars.fd), for vm-run-options to name when
+#                 the guest boots only through its NVRAM entries (void-zbm:
+#                 no EFI/BOOT fallback for a fresh store to find).  With
+#                 --ram or --snapshot, on a copy of FILE in this run's
+#                 temporary directory, gone when QEMU exits (--keep keeps
+#                 the disks' writes only): FILE is only read, as IMAGE is,
+#                 so several VMs can share it.  Without them, on FILE
+#                 itself when it is beside IMAGE, written in place as IMAGE
+#                 is (refused for a vm-store object); on a copy when it isn't
+#                 (IMAGE an overlay of the guest's disk, written, the
+#                 guest's store not).  A relative FILE is the one in the
+#                 working directory, else beside IMAGE (as named, before
+#                 links are followed), else beside the first image of
+#                 IMAGE's backing chain that has one: an overlay on the
+#                 guest's disk boots on the guest's store
+#   --mok CERT    with --uefi: enroll CERT in shim's MokList (virt-fw-vars
+#                 --add-mok, owner shim's GUID) in this run's variable store
+#                 before the boot, as MokManager would, so that a GRUB signed
+#                 with a machine's own key (AnduinOS's MOK) boots under Secure
+#                 Boot with a fresh store; repeatable.  CERT is a DER or PEM
+#                 file, or the DER itself in base64 (PEM's body, no spaces), as
+#                 vm-run-options carries it: that holds wherever the guest's
+#                 disk is booted from.  With --uefi-vars, only into a FILE
+#                 this run makes: a kept one has its MokList already, as a
+#                 --guest-vars store has
+#   --q35         SeaBIOS on QEMU's q35 machine (ICH9, PCIe; --uefi has it
+#                 too) instead of its PC machine (i440FX, from 1996), for a
+#                 BIOS guest that needs newer hardware (Sculpt OS; it boots
+#                 with OVMF too, given -- -global ICH9-LPC.disable_s3=1:
+#                 sculpt-check.sh --uefi)
+#   --snapshot    throw away every disk write when QEMU exits (QEMU keeps them
+#                 in a temporary file in $TMPDIR: by default /var/tmp, or
+#                 /mnt/bko-ram where that tmpfs of its own is mounted with
+#                 8 GiB free, sparing the host's disk, else /bkoscratch/tmp
+#                 where that scratch disk is mounted; RT_RAM=0: not in RAM)
+#   --ram         keep every disk write in RAM instead: a qcow2 overlay in
+#                 /dev/shm (RAM_DIR overrides) on top of IMAGE, with
+#                 cache=unsafe; deleted when QEMU exits.  IMAGE itself is only
+#                 read, so several --ram VMs can share it (give each its own
+#                 SSH_PORT).
+#   --keep        with --ram, keep the overlay when QEMU exits and print how to
+#                 merge it into IMAGE (qemu-img commit) or delete it.  Don't
+#                 change IMAGE while a kept overlay exists: it would no longer
+#                 match.  A kept overlay is gone when the host reboots.  On a
+#                 vm-store object it prints only how to delete it: an object
+#                 is never committed into.
+#   --discard     pass the guest's TRIM (fstrim, zpool trim) and its writes of
+#                 zeros on to the image or overlay (discard=unmap,
+#                 detect-zeroes=unmap): clusters that hold no data then, so
+#                 room the guest frees doesn't stay allocated in the image
+#   --serial-log FILE
+#                 run headless, writing the serial console to FILE (for scripts)
+#   --cpus N      N CPUs instead of 2
+#   --memory MB   MB of RAM instead of 2048 (or MEMORY), e.g. for a builder
+#   --no-vga      no graphics card, for a guest whose boot loader waits at a
+#                 video-mode menu for a key on the PS/2 keyboard, which the
+#                 serial console never sends (Redox)
+#   --vga MODEL   that graphics card (QEMU's -vga MODEL: virtio, std, ...)
+#                 instead of QEMU's default, for a guest whose desktop keys
+#                 its screen modes on the card it was installed on (deepin25:
+#                 virtio, as deepin-bootstrap-qemu.sh installs it; on another
+#                 card dde-daemon writes grub.cfg and its themes again,
+#                 docs/design/deepin.md run c3).  The last of --vga and
+#                 --no-vga wins
+#
+# Other hardware, e.g. to restore onto a machine unlike the original:
+#   --disk-bus BUS
+#                 attach the disks as virtio (the default: virtio-blk), scsi
+#                 (virtio-scsi), nvme or sata (AHCI).  The guest sees other
+#                 device names (vda, sda, nvme0n1) and needs the driver in its
+#                 initramfs.
+#   --disk IMAGE  another disk on the same bus, after IMAGE (repeatable), e.g.
+#                 for RAID; --snapshot and --ram cover it too
+#   --disk-serials S0,S1,...
+#                 give the disks (IMAGE first, then each --disk) these serial
+#                 numbers, as real disks have: a guest then has device IDs
+#                 (illumos' devids, /dev/disk/by-id) to find a disk by when it
+#                 sits in another slot than before.  Without it, virtio disks
+#                 have none (and the PCI layout is the same either way)
+#   --disk-slots N0,N1,...
+#                 put the virtio disks in these PCI slots (decimal), IMAGE's
+#                 first; IMAGE then boots first whatever slot it has.  A
+#                 rescuer's own disk out of the way, so that the disks it
+#                 works on have the slots they have in the machine itself
+#   --disk-ports N0,N1,...
+#                 with --uefi or --q35: put each virtio disk (IMAGE first)
+#                 behind a PCIe root port of its own in pcie.0's slot N
+#                 (decimal), or with "-" on pcie.0 as ever; no bootindex.
+#                 The ports take their slots before any disk does, so a disk
+#                 left on pcie.0 comes after them.  OVMF's boot option for a
+#                 disk is its device path and a description ("UEFI Misc
+#                 Device N", N its rank among the disks): a disk behind the
+#                 same port in a rescuer's boot (its disk on pcie.0, after
+#                 the ports, and still vda) and in the restored boot has the
+#                 same option in both, as a real machine's disk keeps its own
+#   --disk-block-sizes B0,B1,...
+#                 give the disks (IMAGE first, then each --disk) these logical
+#                 and physical block sizes in bytes (512, 1024, 2048 or 4096; "-"
+#                 or empty for 512), as a device of its own
+#                 (virtio-blk-pci logical_block_size=B,physical_block_size=B,
+#                 the form --disk-serials takes, in the same PCI slot, for
+#                 every disk once it is given): a
+#                 4Kn disk (debian13-4kn: its GPT is in 4096-byte sectors,
+#                 and found only on a disk that has them).  A guest's
+#                 vm-run-options name it for its own disks; HoltTest's
+#                 rescuer gets "512,B,...": its own disk, then the targets
+#                 and the decoy at the source's.  virtio, scsi and nvme
+#                 only (an IDE/AHCI disk has 512-byte sectors)
+#   --nic MODEL   the network card's QEMU model instead of virtio-net-pci, e.g.
+#                 e1000e, e1000 or rtl8139: another driver.  It keeps the PCI
+#                 slot, so names by slot (ens3) stay the same.
+#   --legacy-virtio-net
+#                 the virtio network card without its modern (virtio 1.0)
+#                 interface: illumos' vioif can't map the modern one's
+#                 registers, and the guest then has no network (OmniOS)
+#   --mac ADDR    the network card's MAC address instead of QEMU's default
+#                 52:54:00:12:34:56 (the same for every model), e.g.
+#                 52:54:00:00:00:02, as a new machine's card would have
+#   --tpm DIR     a TPM 2.0 (swtpm), its state kept in DIR (created if
+#                 missing), so that what a guest seals to it survives reboots
+#                 and --ram.  A new DIR is a new machine's TPM.
+#   --guest-tpm DIR
+#                 the guest's own TPM (swtpm's state directory, beside its
+#                 disk: aeon.tpm), for vm-run-options to name when the
+#                 guest seals its disk's key to it (Aeon: LUKS2 by TPM2 and
+#                 systemd-pcrlock, whose policy lives in the TPM's NV
+#                 index).  As --guest-vars' FILE: with --ram or --snapshot,
+#                 a copy in this run's temporary directory, gone when QEMU
+#                 exits (--keep too: the master's TPM never changes in a
+#                 throwaway run); without them, DIR itself when it is
+#                 beside IMAGE (refused for a vm-store object), a copy when
+#                 it isn't; a relative DIR is the one in the working
+#                 directory, else beside IMAGE (as named), else beside the
+#                 first image of IMAGE's backing chain that has one.  --tpm
+#                 wins over it, wherever either comes
+#   --qemu-options FILE
+#                 more QEMU options, FILE's words (on any lines), for
+#                 vm-run-options to name when the guest needs options vm-run
+#                 has no word for (qubes43: Xen nested, "-machine
+#                 q35,accel=kvm,kernel-irqchip=split -device amd-iommu,intremap=on
+#                 -global ICH9-LPC.disable_s3=1 -nic none", make-qubes.sh's).
+#                 They come before every device of vm-run's own (an IOMMU
+#                 must); a -machine word merges with vm-run's -machine (QEMU
+#                 merges them); "-nic none" leaves out vm-run's network
+#                 card.  FILE is found as --guest-vars' is: in the working
+#                 directory, else beside IMAGE (as named), else beside the
+#                 first image of IMAGE's backing chain that has one
+#
+# The defaults (virtio disk, virtio-net-pci) are what every builder installs
+# on; changing them changes the guest's PCI layout too.
+#
+# A guest that carries its own firmware variables and TPM, to which its disk's
+# key is sealed (aeon: systemd-pcrlock; uc24-fde: Ubuntu Core's snapd, whose
+# PCR 7 takes in the variables' dbx too), boots on both through ONE
+# convention: its vm-run-options names them, relative to its folder,
+# "--guest-vars uefi-vars.fd --guest-tpm tpm" (aeon's: aeon.tpm), and every
+# test boot is --ram or --snapshot (vm-update, compare.py's and
+# rebuild-one.sh's boots, run-guest-rt.sh, HoltTest1's), so vm-run boots on
+# fresh copies of the two in this run's temporary directory, made from the
+# guest's own each time and gone with QEMU: the guest's own are never
+# written (vm-store objects are 0400), and a boot that reseals (a refresh's,
+# which advances the TPM's policy counter) can't leave them out of step with
+# a disk that is thrown away.  The copies are the same machine (the TPM
+# unseals, unattended); a fresh store or a new --tpm DIR is a new one.  A
+# restored disk boots on them by naming them itself (--guest-vars and
+# --guest-tpm with the guest's paths: HoltTest1's same-machine cells), or on
+# a copy it keeps (--uefi-vars and --tpm, which win).  Only a boot of the
+# guest's own disk in place (no --ram, no --snapshot) writes them in place,
+# together with that disk.
+#
+# QEMU locks IMAGE while it runs, so vm-mount can't attach it meanwhile.
+# A vm-store object (testvm/vm-store) is never written: it boots only with
+# --ram or --snapshot.
+#
+# On an aarch64 host (uname -m; Bigfoot, docs/design/arm64.md) the VM is
+# qemu-system-aarch64's virt machine (-M virt,gic-version=host, -cpu host,
+# KVM), and UEFI is always on, with AAVMF from /usr/share/AAVMF:
+#   no --uefi      Secure Boot off: AAVMF_CODE.no-secboot.fd, AAVMF_VARS.fd
+#   --uefi         Secure Boot on, Microsoft's keys enrolled: AAVMF_CODE.ms.fd,
+#                  AAVMF_VARS.ms.fd (--no-secure-boot: as without --uefi)
+#   --uefi-vars and --mok as above, on that variable store.  --bios and
+#   --q35 are refused: virt has neither SeaBIOS nor a PC chipset.  --cdrom is
+#   a virtio-scsi CD (bootindex 0), sata an added ich9-ahci, the TPM
+#   tpm-tis-device, --no-vga a no-op (virt has no VGA), and the network card
+#   gets romfile= (no boot ROM: the guests never network-boot, and
+#   ipxe-qemu's efi-*.rom isn't installed).  On a host whose cores are of
+#   more than one kind (MIDR part numbers, as Bigfoot's Cortex-A720s and
+#   A520s), QEMU is pinned (taskset) to the cores of the most numerous kind
+#   among those it may use, unless they are of one kind already (as in
+#   bko.slice): -cpu host must not see its CPU change under it.
+#
+# Free page reporting: a guest whose kernel hands the pages it frees back to
+# the host (Linux 5.7 and newer: virtio_balloon's VIRTIO_BALLOON_F_REPORTING)
+# gets a virtio-balloon device with free-page-reporting=on and
+# deflate-on-oom=on, so QEMU's RSS falls when the guest frees memory.  It
+# never sets a balloon target: the guest keeps all its --memory.  It sits in
+# PCI slot 30 (0x1e; 29 or lower when --disk-slots or --disk-ports take 30),
+# pinned, so no disk or network card moves (an unpinned device would take a
+# slot before the if=virtio disks, which QEMU adds after every -device).
+# Which guests: the plat of the guest's row in test2/guest/spec.json, for
+# linux and linux-arm64 only (FreeBSD, DragonFly, NetBSD, OpenBSD and
+# Haiku's balloon drivers have no free page reporting; illumos, Genode,
+# Redox have no balloon driver), and never slackware15*.  The guest is
+# BKO_GUEST, else found by name: each image of IMAGE's backing chain, the
+# base first, by its name and then its folder's (vms/GUEST/GUEST.qcow2, a
+# run folder named GUEST or GUEST-VARIANT), and make-rescuer.sh's
+# rescuer/rescuer{,-uefi,-arm64}.qcow2 as the Linux guests they are copies
+# of.  No row (an unknown name), a TPM (--tpm, --guest-tpm: a disk's key
+# sealed to its PCRs must not see other firmware tables) or no spec.json:
+# no device, the command line as before.  BKO_BALLOON=0 never adds it,
+# BKO_BALLOON=1 always does.
+#
+# A host whose row in testvm/hosts.json has a job_slice (Bigfoot's
+# bko.slice) runs vm-run in that slice: outside it, vm-run starts itself
+# again through hosts.py job-prefix (sudo -n systemd-run --scope
+# --slice=SLICE -- setpriv ... --), as the same user, with the same
+# environment and working directory.
+
+set -euo pipefail
+
+orig_args=("$@")
+self=$(realpath "$0")
+aarch64=no
+[[ $(uname -m) == aarch64 ]] && aarch64=yes
+RAM_DIR=${RAM_DIR:-/dev/shm}
+if [[ -z ${TMPDIR:-} && ${RT_RAM:-1} != 0 ]] && mountpoint -q /mnt/bko-ram 2>/dev/null &&
+       (( $(df -Pk /mnt/bko-ram | awk 'NR == 2 { print $4 }') >= 8 << 20 )); then
+    export TMPDIR=/mnt/bko-ram
+elif [[ -z ${TMPDIR:-} ]] && mountpoint -q /bkoscratch 2>/dev/null && mkdir -p /bkoscratch/tmp 2>/dev/null; then
+    export TMPDIR=/bkoscratch/tmp        # Chopin's cool scratch disk, not its root's /var/tmp
+fi
+die() { echo "vm-run: $*" >&2; exit 1; }
+# Whether FILE is a vm-store object: its realpath lies in (or below) some
+# ROOT/objects/ whose ROOT holds store.json.  By path, not -w, so root is
+# refused too; other files under a store root are not objects.
+in_store() {
+    local d
+    d=$(realpath -- "$1" 2>/dev/null) || return 1
+    d=${d%/*}
+    while [[ $d == /?* ]]; do
+        [[ ${d##*/} == objects && -f ${d%/*}/store.json ]] && return 0
+        d=${d%/*}
+    done
+    return 1
+}
+
+uefi_vars="" guest_vars="" moks=() cdrom="" uefi=no q35=no bios=no secure_boot=yes snapshot=() ram=no keep=no discard="" console=(-nographic) vga=()
+bus=virtio extra=() serials=() slots=() ports=() blocks=() nic=virtio-net-pci nic_global=() mac="" tpm="" cpus=2 memory=${MEMORY:-2048}
+guest_tpm="" qemu_options=""
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --cdrom) cdrom=$(realpath "$2"); shift 2 ;;
+        --uefi) uefi=yes; shift ;;
+        --no-secure-boot) secure_boot=no; shift ;;
+        --uefi-vars) uefi_vars=$2; shift 2 ;;
+        --guest-vars) guest_vars=$2; shift 2 ;;
+        --mok) moks+=("$2"); shift 2 ;;
+        --q35) q35=yes; shift ;;
+        --bios) bios=yes; shift ;;
+        --snapshot) snapshot=(-snapshot); shift ;;
+        --ram) ram=yes; shift ;;
+        --keep) keep=yes; shift ;;
+        --discard) discard=,discard=unmap,detect-zeroes=unmap; shift ;;
+        --serial-log) console=(-display none -serial "file:$2" -monitor none); shift 2 ;;
+        --no-vga) vga=(-vga none); shift ;;
+        --vga) [[ ${2:-} =~ ^[a-z][a-z0-9-]*$ ]] || die "--vga needs a model (virtio, std, ...)"; vga=(-vga "$2"); shift 2 ;;
+        --disk-bus) bus=$2; shift 2 ;;
+        --disk) extra+=("$(realpath "$2")"); shift 2 ;;
+        --disk-serials) IFS=, read -ra serials <<<"$2"; shift 2 ;;
+        --disk-slots) IFS=, read -ra slots <<<"$2"; shift 2 ;;
+        --disk-ports) IFS=, read -ra ports <<<"$2"; shift 2 ;;
+        --disk-block-sizes) IFS=, read -ra blocks <<<"$2"; shift 2 ;;
+        --nic) nic=$2; shift 2 ;;
+        --legacy-virtio-net) nic_global=(-global virtio-net-pci.disable-modern=on); shift ;;
+        --mac) mac=,mac=$2; shift 2 ;;
+        --tpm) tpm=$(realpath -m "$2"); shift 2 ;;
+        --guest-tpm) guest_tpm=$2; shift 2 ;;
+        --qemu-options) qemu_options=$2; shift 2 ;;
+        --cpus) cpus=$2; shift 2 ;;
+        --memory) memory=$2; shift 2 ;;
+        -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -*) die "unknown option $1" ;;
+        *) break ;;
+    esac
+done
+if [[ $aarch64 == yes ]]; then
+    [[ $bios == no ]] || die "--bios: an aarch64 host's VMs boot with UEFI (AAVMF) only: virt has no SeaBIOS"
+    [[ $q35 == no ]] || die "--q35: an aarch64 host's VMs are QEMU's virt machine (UEFI), never q35"
+    # UEFI always; Secure Boot only when asked for with --uefi.
+    [[ $uefi == yes ]] || secure_boot=no
+    uefi=yes
+else
+    [[ $bios == no ]] || die "unknown option --bios"
+fi
+[[ $# -ge 1 ]] || die "usage: $0 [--uefi [--no-secure-boot] [--uefi-vars FILE | --guest-vars FILE] [--mok CERT]... | --q35] [--cdrom ISO] [--snapshot | --ram [--keep]] [--discard] [--disk-bus BUS] [--disk IMAGE]... [--disk-serials LIST] [--disk-slots LIST] [--disk-ports LIST] [--disk-block-sizes LIST] [--nic MODEL] [--legacy-virtio-net] [--mac ADDR] [--tpm DIR] [--cpus N] [--memory MB] [--serial-log FILE] [--no-vga | --vga MODEL] [--qemu-options FILE] IMAGE [-- QEMU_ARGS...]"
+image_arg=$1 image=$(realpath "$1")
+shift
+[[ ${1:-} == -- ]] && shift
+[[ $ram == yes && ${#snapshot[@]} -gt 0 ]] && die "--ram and --snapshot don't combine"
+[[ $keep == yes && $ram == no ]] && die "--keep needs --ram"
+[[ $uefi == yes && $q35 == yes ]] && die "--uefi is on q35 already; --q35 is for SeaBIOS"
+[[ $uefi == yes && $aarch64 == no ]] && q35=yes
+[[ ${#moks[@]} -eq 0 || $uefi == yes ]] || die "--mok needs --uefi"
+[[ -z $guest_vars || $uefi == yes ]] || die "--guest-vars needs --uefi"
+[[ -z $uefi_vars ]] || guest_vars=""   # --uefi-vars wins (above)
+case $bus in virtio|scsi|nvme|sata) ;; *) die "--disk-bus must be virtio, scsi, nvme or sata" ;; esac
+[[ $cpus =~ ^[1-9][0-9]*$ && $memory =~ ^[1-9][0-9]*$ ]] || die "--cpus and --memory take whole numbers"
+if [[ ${#ports[@]} -gt 0 ]]; then
+    if [[ $aarch64 == yes ]]; then   # virt is PCIe (pcie.0) too
+        [[ $bus == virtio && ${#slots[@]} -eq 0 ]] || die "--disk-ports needs virtio disks, without --disk-slots"
+    else
+        [[ $q35 == yes && $bus == virtio && ${#slots[@]} -eq 0 ]] || die "--disk-ports needs --uefi or --q35 and virtio disks, without --disk-slots"
+    fi
+    for p in "${ports[@]}"; do [[ $p == - || ( $p =~ ^[1-9][0-9]?$ && $p -ge 3 && $p -le 30 ) ]] || die "--disk-ports: '$p' is not - or a slot from 3 to 30"; done
+fi
+
+# The host's job_slice (hosts.json: Bigfoot's bko.slice): outside it, start
+# again inside it, as this user, with this environment (setpriv --reset-env
+# clears it) and working directory.  BKO_VM_RUN_SLICED stops a loop should
+# the scope not land in the slice.  No table, or no row for this host: none.
+hosts_py=${self%/*}/test2/t2lib/hosts.py
+if [[ -f $hosts_py ]]; then
+    prefix=()
+    while IFS= read -r w; do prefix+=("$w"); done < <(python3 -I -B "$hosts_py" job-prefix "$(hostname -s)" "$(id -un)" 2>/dev/null || true)
+    if [[ ${#prefix[@]} -gt 0 ]]; then
+        slice=""
+        for w in "${prefix[@]}"; do [[ $w == --slice=* ]] && slice=${w#--slice=}; done
+        if ! grep -q -e "/$slice/" -e "/$slice\$" /proc/self/cgroup 2>/dev/null; then
+            [[ -z ${BKO_VM_RUN_SLICED:-} ]] || die "started again in $slice, but /proc/self/cgroup says $(tail -n 1 /proc/self/cgroup)"
+            envs=()
+            while IFS= read -r -d '' kv; do envs+=("$kv"); done < <(env -0)
+            exec "${prefix[@]}" env -i "${envs[@]}" BKO_VM_RUN_SLICED=1 "$self" ${orig_args[@]+"${orig_args[@]}"}
+        fi
+    fi
+fi
+
+# On aarch64, the cores QEMU may run on: those of the most numerous kind (MIDR
+# part, bits 15:4 of midr_el1) among the ones this process may use, when they
+# are of more than one kind; none (no pinning) when they are of one.
+pin=()
+if [[ $aarch64 == yes ]]; then
+    allowed=$(awk '$1 == "Cpus_allowed_list:" { print $2 }' /proc/self/status)
+    declare -A cores_of=()
+    for r in ${allowed//,/ }; do
+        lo=${r%-*} hi=${r#*-}
+        for ((c = lo; c <= hi; c++)); do
+            f=/sys/devices/system/cpu/cpu$c/regs/identification/midr_el1
+            [[ -r $f ]] || continue
+            part=$(printf '0x%03x' $(( ($(<"$f") >> 4) & 0xfff )))
+            cores_of[$part]+="${cores_of[$part]:+,}$c"
+        done
+    done
+    if [[ ${#cores_of[@]} -gt 1 ]]; then
+        best="" bestn=0
+        for part in "${!cores_of[@]}"; do
+            n=$(tr ',' '\n' <<<"${cores_of[$part]}" | wc -l)
+            (( n > bestn )) && best=$part bestn=$n
+        done
+        pin=(taskset -c "${cores_of[$best]}")
+        kinds="${!cores_of[*]}"
+        echo "vm-run: cores of ${#cores_of[@]} kinds (MIDR parts ${kinds// /, }): QEMU pinned to part $best's, CPUs ${cores_of[$best]}" >&2
+    fi
+fi
+
+tmp=$(mktemp -d)
+overlays=() swtpm_pid="" started=no
+cleanup() {
+    # Not `[[ ]] && kill`: swtpm --terminate is gone once QEMU disconnects,
+    # and that kill's failure, under set -e, ended the trap here (vm-run
+    # exited 1 after a clean power-off, and left $tmp behind).
+    if [[ -n $swtpm_pid ]]; then kill "$swtpm_pid" 2>/dev/null || true; fi
+    rm -rf "$tmp"
+    # --keep keeps only what a QEMU run wrote: not the overlays of a run that
+    # failed before QEMU started.
+    if [[ ($keep == no || $started == no) && ${#overlays[@]} -gt 0 ]]; then rm -f "${overlays[@]}"; fi
+}
+trap cleanup EXIT
+
+# One disk's -drive options: the image itself, or with --ram an overlay on it.
+# A block device (BackShot2's zram restore target, ht1-bs2.sh bs2_zram_target)
+# is raw, never probed, discard and zero writes passed on (a zram device frees
+# what is discarded), and a write or read it refuses reported to the guest
+# (werror=report: a full device fails the guest's I/O, never pauses it).  Not
+# cache=none: on a zram device (4 KiB logical blocks) OVMF's GRUB read it
+# wrong through O_DIRECT ("alloc magic is broken", QEMU 11.1.2, OVMF
+# 2025.02; cage 2026-11-30), where the default cache boots it.
+drive_opts() {
+    local image=$1 info format overlay
+    if [[ -b $image && $ram == no ]]; then
+        echo "file=$image,format=raw,discard=unmap,detect-zeroes=unmap,werror=report,rerror=report"
+        return
+    fi
+    [[ -f $image ]] || die "no such image: $image"
+    # A store object is never written: only an overlay or QEMU's temporary file is.
+    if [[ $ram == no && ${#snapshot[@]} -eq 0 ]] && in_store "$image"; then
+        die "$image is a vm-store object: boot it with --ram or --snapshot"
+    fi
+    info=$(qemu-img info --output=json "$image" 2>&1) ||
+        die "can't open $image (already running, or mounted by vm-mount?): $(head -n 1 <<<"$info")"
+    format=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["format"])' <<<"$info")
+    if [[ $ram == yes ]]; then
+        overlay=$(mktemp --suffix=.qcow2 "$RAM_DIR/vm-run.$(basename "$image" ."$format").XXXXXX")
+        overlays+=("$overlay")
+        qemu-img create -q -f qcow2 -b "$image" -F "$format" "$overlay"
+        # cache=unsafe: ignore the guest's flushes.  Harmless here, since the
+        # writes live in RAM and are thrown away (or kept by choice) anyway.
+        echo "file=$overlay,format=qcow2,cache=unsafe$discard"
+    else
+        echo "file=$image,format=$format$discard"
+    fi
+}
+
+disk_args=()
+images=("$image" "${extra[@]}")
+# --disk-block-sizes: each disk's ",logical_block_size=B,physical_block_size=B" (none for 512, empty or -).
+blk=()
+for i in "${!blocks[@]}"; do
+    case ${blocks[$i]} in
+        ''|-|512) blk[$i]="" ;;
+        1024|2048|4096) blk[$i]=",logical_block_size=${blocks[$i]},physical_block_size=${blocks[$i]}" ;;
+        *) die "--disk-block-sizes: ${blocks[$i]}: a block size is 512, 1024, 2048 or 4096" ;;
+    esac
+    [[ -z ${blk[$i]} || $bus != sata ]] || die "--disk-block-sizes: a sata disk has 512-byte sectors"
+done
+[[ ${#blocks[@]} -le ${#images[@]} ]] || die "--disk-block-sizes: ${#blocks[@]} sizes for ${#images[@]} disks"
+[[ ${#ports[@]} -le ${#images[@]} ]] || die "--disk-ports: ${#ports[@]} ports for ${#images[@]} disks"
+for i in "${!ports[@]}"; do
+    [[ ${ports[$i]} == - ]] || disk_args+=(-device "pcie-root-port,id=vmrp$i,bus=pcie.0,chassis=$((20 + i)),addr=$(printf '0x%x' "${ports[$i]}"),io-reserve=0")
+done
+case $bus in
+    scsi) disk_args+=(-device virtio-scsi-pci,id=scsi0) ;;
+    # q35 has an AHCI controller of its own; the PC machine (and virt) needs one added.
+    sata) [[ $q35 == yes ]] || disk_args+=(-device ich9-ahci,id=ahci0) ;;
+esac
+for i in "${!images[@]}"; do
+    # Not $(drive_opts): a subshell would lose the overlays it records.
+    drive_opts "${images[$i]}" >"$tmp/drive"
+    opts=$(<"$tmp/drive")
+    if [[ $bus == virtio && ( -n ${serials[$i]:-} || ${#slots[@]} -gt 0 || ${#ports[@]} -gt 0 || ${#blocks[@]} -gt 0 ) ]]; then
+        # A virtio-blk device of its own, for the serial, the slot or the
+        # block size: added in the same order, it takes the same PCI slot
+        # if=virtio would.  With block sizes, every disk is one, so that the
+        # disks keep their order (vda first): QEMU makes if=virtio's devices
+        # after -device's, so a rescuer's own 512-byte disk on if=virtio came
+        # after its 4096-byte targets, as vdc.
+        dev="virtio-blk-pci,drive=disk$i${blk[$i]:-}"
+        [[ -n ${serials[$i]:-} ]] && dev+=",serial=${serials[$i]}"
+        if [[ -n ${slots[$i]:-} ]]; then
+            dev+=",addr=$(printf '0x%x' "${slots[$i]}")"
+            ((i == 0)) && dev+=",bootindex=0"
+        fi
+        [[ ${ports[$i]:--} == - ]] || dev+=",bus=vmrp$i"
+        disk_args+=(-drive "$opts,if=none,id=disk$i" -device "$dev")
+        continue
+    elif [[ $bus == virtio ]]; then
+        # Exactly as every guest was installed: if=virtio keeps its PCI layout.
+        disk_args+=(-drive "$opts,if=virtio")
+        continue
+    fi
+    disk_args+=(-drive "$opts,if=none,id=disk$i")
+    case $bus in
+        scsi) disk_args+=(-device "scsi-hd,drive=disk$i,bus=scsi0.0${blk[$i]:-}") ;;
+        nvme) disk_args+=(-device "nvme,drive=disk$i,serial=${serials[$i]:-backotter$i}${blk[$i]:-}") ;;
+        # On q35, from port 2: --cdrom (a legacy IDE drive) takes port 0.
+        sata) if [[ $q35 == yes ]]; then disk_args+=(-device "ide-hd,drive=disk$i,bus=ide.$((i + 2))")
+              else disk_args+=(-device "ide-hd,drive=disk$i,bus=ahci0.$i"); fi ;;
+    esac
+done
+
+if [[ $aarch64 == yes ]]; then
+    # romfile=: no boot ROM (efi-virtio.rom, ipxe-qemu's, isn't on the host;
+    # the guests never network-boot).
+    nic_args=(-netdev "user,id=net0,ipv6=off,hostfwd=tcp:127.0.0.1:${SSH_PORT:-2222}-:22"
+        -device "$nic,netdev=net0,romfile=$mac")
+    vga=()   # virt has no VGA to leave out
+else
+    nic_args=(-nic "user,ipv6=off,model=$nic$mac,hostfwd=tcp:127.0.0.1:${SSH_PORT:-2222}-:22")
+fi
+# --qemu-options: FILE's words, before vm-run's devices (an IOMMU comes first).
+qopts=()
+if [[ -n $qemu_options ]]; then
+    qo=$qemu_options
+    if [[ $qo != /* && ! -f $qo ]]; then
+        # Beside IMAGE as named, then beside each image of its backing chain.
+        mapfile -t qdirs < <(qemu-img info -U --backing-chain --output=json "$image" 2>/dev/null |
+            python3 -c 'import json, os, sys; [print(os.path.dirname(i["filename"])) for i in json.load(sys.stdin)]' 2>/dev/null)
+        for d in "$(dirname -- "$image_arg")" "${qdirs[@]}"; do
+            [[ -f $d/$qo ]] && { qo=$d/$qo; break; }
+        done
+    fi
+    [[ -f $qo ]] || die "--qemu-options: no $qemu_options here, beside $image_arg or its backing images"
+    while read -ra ws || [[ ${#ws[@]} -gt 0 ]]; do qopts+=(${ws[@]+"${ws[@]}"}); ws=(); done <"$qo"
+    for i in "${!qopts[@]}"; do
+        if [[ ${qopts[$i]} == -nic && ${qopts[$((i + 1))]:-} == none ]]; then nic_args=(); fi
+    done
+fi
+args=(
+    -enable-kvm -cpu host -smp "$cpus" -m "$memory"
+    ${qopts[@]+"${qopts[@]}"}
+    "${disk_args[@]}"
+    # IPv4 only: the hosts have no IPv6 route out (a ULA prefix alone), so
+    # the IPv6 address QEMU's user network would hand out leads nowhere, and
+    # a guest that tries IPv6 first (NetBSD's libfetch, pkgin) stalls on it.
+    "${nic_args[@]}"
+    "${nic_global[@]}"
+    "${console[@]}"
+    "${vga[@]}"
+    "${snapshot[@]}"
+)
+# Free page reporting (above): the guest's plat from test2/guest/spec.json.
+balloon_guest() {
+    python3 -I -B - "${self%/*}/test2/guest/spec.json" "$image_arg" "${BKO_GUEST:-}" <<'PY' 2>/dev/null || true
+import json, os, subprocess, sys
+spec, image, guest = sys.argv[1:4]
+try:
+    with open(spec) as f:
+        rows = json.load(f)["entries"]
+except (OSError, ValueError, KeyError):
+    sys.exit(0)
+RESCUERS = {"rescuer": "debian13", "rescuer-uefi": "ubuntu26-uefi", "rescuer-arm64": "ubuntu26-arm64"}
+def known(name):
+    while name:
+        if name in rows:
+            return name
+        name = name.rpartition("-")[0]
+    return None
+names = [guest] if guest else []
+if not guest:
+    try:
+        chain = json.loads(subprocess.run(["qemu-img", "info", "-U", "--backing-chain", "--output=json", image],
+                                          capture_output=True, text=True, timeout=60).stdout)
+        files = [i["filename"] for i in reversed(chain)]
+    except Exception:
+        files = [image]
+    for f in files:
+        stem, folder = os.path.splitext(os.path.basename(f))[0], os.path.basename(os.path.dirname(os.path.abspath(f)))
+        if folder == "rescuer" and stem in RESCUERS:
+            names.append(RESCUERS[stem])
+        names += [stem, folder]
+for n in names:
+    g = (n if n in rows else None) if guest else known(n)
+    if g:
+        print(g, rows[g].get("plat", ""))
+        break
+PY
+}
+balloon=no
+case ${BKO_BALLOON:-} in
+    0) ;;
+    1) balloon=yes ;;
+    *) if [[ -z $tpm && -z $guest_tpm ]]; then
+           bguest="" bplat=""
+           read -r bguest bplat < <(balloon_guest) || true
+           if [[ ($bplat == linux || $bplat == linux-arm64) && $bguest != slackware15* ]]; then balloon=yes; fi
+       fi ;;
+esac
+if [[ $balloon == yes ]]; then
+    bslot=30
+    while [[ " ${slots[*]} ${ports[*]} " == *" $bslot "* ]]; do bslot=$((bslot - 1)); done
+    args+=(-device "virtio-balloon-pci,id=balloon0,free-page-reporting=on,deflate-on-oom=on,addr=$(printf '0x%x' "$bslot")")
+fi
+if [[ -z $tpm && -n $guest_tpm ]]; then
+    gt=$guest_tpm
+    if [[ $gt != /* && ! -d $gt ]]; then
+        # Beside IMAGE as named, then beside each image of its backing chain.
+        mapfile -t tdirs < <(qemu-img info -U --backing-chain --output=json "$image" 2>/dev/null |
+            python3 -c 'import json, os, sys; [print(os.path.dirname(i["filename"])) for i in json.load(sys.stdin)]' 2>/dev/null)
+        for d in "$(dirname -- "$image_arg")" "${tdirs[@]}"; do
+            [[ -d $d/$gt ]] && { gt=$d/$gt; break; }
+        done
+    fi
+    [[ -d $gt ]] || die "--guest-tpm: no $guest_tpm here, beside $image_arg or its backing images"
+    # In place only beside the IMAGE this boot writes: not under an overlay
+    # of the guest's disk, nor in a throwaway boot.
+    if [[ $ram == no && ${#snapshot[@]} -eq 0 &&
+          $(realpath -- "$(dirname -- "$gt")") == "$(realpath -- "$(dirname -- "$image_arg")")" ]]; then
+        for f in "$gt"/*; do
+            [[ -e $f ]] && in_store "$f" && die "$gt holds vm-store objects: boot it with --ram or --snapshot"
+        done
+        tpm=$(realpath -- "$gt")
+    else
+        # -L: a vm-store guest folder's files are links to read-only objects.
+        cp -RL -- "$gt" "$tmp/guest-tpm" && chmod -R u+w "$tmp/guest-tpm" || die "--guest-tpm: could not copy $gt"
+        tpm=$tmp/guest-tpm
+    fi
+fi
+if [[ -n $tpm ]]; then
+    mkdir -p "$tpm"
+    # --terminate: swtpm exits when QEMU disconnects.
+    swtpm socket --tpm2 --tpmstate "dir=$tpm" --ctrl "type=unixio,path=$tmp/swtpm.sock" \
+        --terminate --daemon --pid "file=$tmp/swtpm.pid" || die "swtpm didn't start"
+    swtpm_pid=$(<"$tmp/swtpm.pid")
+    # virt's TPM is the sysbus tpm-tis-device (tpm-tis is an ISA device).
+    tpmdev=tpm-tis; [[ $aarch64 == no ]] || tpmdev=tpm-tis-device
+    args+=(-chardev "socket,id=chrtpm,path=$tmp/swtpm.sock" -tpmdev emulator,id=tpm0,chardev=chrtpm
+        -device "$tpmdev,tpmdev=tpm0")
+fi
+if [[ -n $cdrom && $aarch64 == yes ]]; then
+    # virt has no IDE: a SCSI CD, booted first (bootindex; AAVMF's boot order).
+    args+=(-drive "if=none,id=cd0,file=$cdrom,media=cdrom,readonly=on" -device virtio-scsi-pci,id=scsicd
+        -device scsi-cd,drive=cd0,bus=scsicd.0,bootindex=0)
+elif [[ -n $cdrom ]]; then
+    args+=(-drive "file=$cdrom,media=cdrom,readonly=on" -boot order=dc)
+fi
+if [[ $uefi == yes ]]; then
+    # A fresh copy of OVMF's variable store per run: no leftover boot entries
+    # (unless --uefi-vars or --guest-vars names a store).
+    fw=/usr/share/OVMF
+    if [[ $aarch64 == yes ]]; then
+        fw=/usr/share/AAVMF
+        if [[ $secure_boot == yes ]]; then
+            code=AAVMF_CODE.ms.fd vars=AAVMF_VARS.ms.fd
+        else
+            code=AAVMF_CODE.no-secboot.fd vars=AAVMF_VARS.fd
+        fi
+        [[ -f $fw/$code && -f $fw/$vars ]] || die "no $fw/$code or $fw/$vars (qemu-efi-aarch64)"
+    elif [[ $secure_boot == yes ]]; then
+        code=OVMF_CODE_4M.secboot.fd vars=OVMF_VARS_4M.ms.fd
+    else
+        code=OVMF_CODE_4M.fd vars=OVMF_VARS_4M.fd
+    fi
+    vfile=$tmp/vars.fd fresh=yes
+    if [[ -n $uefi_vars ]]; then
+        vfile=$uefi_vars
+        if [[ -f $vfile ]]; then fresh=no; else cp "$fw/$vars" "$vfile"; fi
+    elif [[ -n $guest_vars ]]; then
+        gv=$guest_vars
+        if [[ $gv != /* && ! -f $gv ]]; then
+            # Beside IMAGE as named, then beside each image of its backing chain.
+            mapfile -t dirs < <(qemu-img info -U --backing-chain --output=json "$image" 2>/dev/null |
+                python3 -c 'import json, os, sys; [print(os.path.dirname(i["filename"])) for i in json.load(sys.stdin)]' 2>/dev/null)
+            for d in "$(dirname -- "$image_arg")" "${dirs[@]}"; do
+                [[ -f $d/$gv ]] && { gv=$d/$gv; break; }
+            done
+        fi
+        [[ -f $gv ]] || die "--guest-vars: no $guest_vars here, beside $image_arg or its backing images"
+        fresh=no
+        # In place only beside the IMAGE this boot writes: not under an
+        # overlay of the guest's disk, nor in a throwaway boot.
+        if [[ $ram == no && ${#snapshot[@]} -eq 0 &&
+              $(realpath -- "$(dirname -- "$gv")") == "$(realpath -- "$(dirname -- "$image_arg")")" ]]; then
+            in_store "$gv" && die "$gv is a vm-store object: boot it with --ram or --snapshot"
+            vfile=$gv
+        else
+            cp -- "$gv" "$vfile"
+        fi
+    else
+        cp "$fw/$vars" "$vfile"
+    fi
+    # shim's MokList, as MokManager leaves it once a key is enrolled: in a
+    # store made for this run only (a kept --uefi-vars store has it already).
+    for i in "${!moks[@]}"; do
+        [[ $fresh == yes ]] || break
+        command -v virt-fw-vars >/dev/null || die "--mok needs virt-fw-vars (python3-virt-firmware)"
+        pem=$tmp/mok$i.pem m=${moks[$i]}
+        if [[ -f $m ]]; then
+            openssl x509 -in "$m" -out "$pem" 2>/dev/null || openssl x509 -inform der -in "$m" -out "$pem" 2>/dev/null ||
+                die "--mok $m: not a DER or PEM certificate"
+        elif ! [[ $m =~ ^[A-Za-z0-9+/]+=*$ ]] ||
+            ! { echo "-----BEGIN CERTIFICATE-----"; fold -w 64 <<<"$m"; echo "-----END CERTIFICATE-----"; } |
+                openssl x509 -out "$pem" 2>/dev/null; then
+            die "--mok: no such file, nor a base64 DER certificate: ${m:0:40}"
+        fi
+        # 605dab50-...: shim's own GUID, the owner MokManager gives the keys it enrolls.
+        virt-fw-vars -l error --inplace "$vfile" --add-mok 605dab50-e046-4300-abb6-3dd810dd8b23 "$pem" >/dev/null ||
+            die "--mok: virt-fw-vars could not add the key to $vfile"
+    done
+    # SMM, and flash only SMM may write, for Secure Boot's firmware alone:
+    # OVMF_CODE_4M.fd has no SMM, so it couldn't use a secure flash at all.
+    # AAVMF needs neither (virt has no SMM): its variables are in plain flash.
+    if [[ $aarch64 == yes ]]; then
+        args+=(-machine virt,gic-version=host)
+    elif [[ $secure_boot == yes ]]; then
+        args+=(-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on)
+    else
+        args+=(-machine q35)
+    fi
+    args+=(-drive "if=pflash,format=raw,unit=0,readonly=on,file=$fw/$code"
+        -drive "if=pflash,format=raw,unit=1,file=$vfile")
+elif [[ $q35 == yes ]]; then
+    args+=(-machine q35)
+else
+    args+=(-machine pc)
+fi
+
+# Not exec: the cleanup above has to run after QEMU exits.  QEMU runs in the
+# background so that stopping vm-run (TERM, INT, HUP) stops QEMU too instead
+# of orphaning it; <&0 keeps the terminal as its input, which a background
+# command would otherwise lose.
+qemu=qemu-system-x86_64
+[[ $aarch64 == no ]] || qemu=qemu-system-aarch64
+${pin[@]+"${pin[@]}"} "$qemu" "${args[@]}" "$@" <&0 &
+qemu=$! started=yes
+trap 'kill -TERM "$qemu" 2>/dev/null' TERM INT HUP
+status=0
+wait "$qemu" || status=$?
+# A trapped signal ends wait early; wait for QEMU itself to finish.
+while kill -0 "$qemu" 2>/dev/null; do wait "$qemu" || status=$?; done
+if [[ $keep == yes ]]; then
+    for i in "${!overlays[@]}"; do
+        overlay=${overlays[$i]}
+        # An overlay nothing was written to (QEMU failed at once, or never
+        # touched that disk) isn't worth keeping.
+        if ! qemu-img map --output=json "$overlay" 2>/dev/null |
+            python3 -c 'import json, sys; sys.exit(not any(e["depth"] == 0 for e in json.load(sys.stdin)))'; then
+            rm -f "$overlay"
+            echo "vm-run: nothing was written to ${images[$i]}; no overlay kept." >&2
+            continue
+        fi
+        echo "vm-run: kept this run's writes to ${images[$i]} in $overlay ($(du -h "$overlay" | cut -f1))." >&2
+        if in_store "${images[$i]}"; then
+            # Never qemu-img commit into a store object: every version and cache copy names it.
+            echo "  ${images[$i]} is a vm-store object, which is never written: boot the overlay itself to go on" >&2
+            echo "  throw them away:  rm $overlay" >&2
+        else
+            echo "  merge them into it:  qemu-img commit $overlay && rm $overlay" >&2
+            echo "  or throw them away:  rm $overlay" >&2
+        fi
+    done
+fi
+exit "$status"

@@ -1,0 +1,54 @@
+=== RUN   TestRestorerExt4CasefoldProject
+--- PASS: TestRestorerExt4CasefoldProject (0.21s)
+=== RUN   TestRestorerOverRestrictingFlags
+=== RUN   TestRestorerOverRestrictingFlags/backotter
+=== RUN   TestRestorerOverRestrictingFlags/stock
+--- PASS: TestRestorerOverRestrictingFlags (0.06s)
+    --- PASS: TestRestorerOverRestrictingFlags/backotter (0.03s)
+    --- PASS: TestRestorerOverRestrictingFlags/stock (0.03s)
+=== RUN   TestRestorerFATAttributes
+--- PASS: TestRestorerFATAttributes (0.08s)
+=== RUN   TestRestoreExactBtrfs
+=== RUN   TestRestoreExactBtrfs/CloneFrom
+=== RUN   TestRestoreExactBtrfs/OverAMatchingTree
+=== RUN   TestRestoreExactBtrfs/HardLinks
+=== RUN   TestRestoreExactBtrfs/Label
+--- PASS: TestRestoreExactBtrfs (0.61s)
+    --- PASS: TestRestoreExactBtrfs/CloneFrom (0.05s)
+    --- PASS: TestRestoreExactBtrfs/OverAMatchingTree (0.09s)
+    --- PASS: TestRestoreExactBtrfs/HardLinks (0.04s)
+    --- PASS: TestRestoreExactBtrfs/Label (0.03s)
+=== RUN   TestRestoreExactLabel
+--- PASS: TestRestoreExactLabel (0.03s)
+=== RUN   TestRestoreDeletePartlyRemoved
+--- PASS: TestRestoreDeletePartlyRemoved (0.02s)
+=== RUN   TestRestoreExactDeleteImmutableDir
+--- PASS: TestRestoreExactDeleteImmutableDir (0.03s)
+=== RUN   TestRestoreExactDeleteReplacedLink
+--- PASS: TestRestoreExactDeleteReplacedLink (0.04s)
+=== RUN   TestRestoreExactDeleteReplacedSiblings
+--- PASS: TestRestoreExactDeleteReplacedSiblings (0.05s)
+=== RUN   TestRestoreExactEntriesInImmutableDir
+--- PASS: TestRestoreExactEntriesInImmutableDir (0.06s)
+=== RUN   TestRestoreExactKeptImmutable
+--- PASS: TestRestoreExactKeptImmutable (0.07s)
+=== RUN   TestRestoreExactUnbrokenLinkKeepsFlags
+--- PASS: TestRestoreExactUnbrokenLinkKeepsFlags (0.08s)
+=== RUN   TestRestorerXFSOptions
+--- PASS: TestRestorerXFSOptions (0.30s)
+=== RUN   TestRestorerXFSOptionsOverExisting
+--- PASS: TestRestorerXFSOptionsOverExisting (0.35s)
+=== RUN   TestRestorerXFSOptionsInterrupted
+--- PASS: TestRestorerXFSOptionsInterrupted (0.52s)
+=== RUN   TestRestorerXFSOptionsDeleteFails
+    restorer_linux_test.go:302: error /dir/extra: remove dst/dir/extra: operation not permitted
+--- PASS: TestRestorerXFSOptionsDeleteFails (0.33s)
+=== RUN   TestRestorerXFSOptionsTarget
+--- PASS: TestRestorerXFSOptionsTarget (0.31s)
+=== RUN   TestRestorerTargetNodeMountedBelow
+=== RUN   TestRestorerTargetNodeMountedBelow/ext4_lost+found
+=== PAUSE TestRestorerTargetNodeMountedBelow/ext4_lost+found
+=== CONT  TestRestorerTargetNodeMountedBelow/ext4_lost+found
+--- PASS: TestRestorerTargetNodeMountedBelow (0.52s)
+    --- PASS: TestRestorerTargetNodeMountedBelow/ext4_lost+found (0.11s)
+PASS

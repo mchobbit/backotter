@@ -1,0 +1,2187 @@
+#!/usr/bin/env python3
+"""BackShot2 on a KVM test host (docs/design/backshot2.md): what testvm/backshot2/bs2
+runs over SSH.  Run from a private copy (~/backotter-work/bs2-wt/testvm/backshot2),
+never the shared ~/backotter-work/testvm.
+
+  bs2-host source SOURCE [--force] [--tools|--drop-tools]
+                                         (root) the source prepared for its cases, once per generation
+                                         (ht1.sh's source and backup phases, BS2_PREPARE); --tools: and its
+                                         tools for tier 0 (a lead's), --drop-tools: none here; older
+                                         preparations nothing uses removed; a tier-0-only source
+                                         (omnios58's two) or one of ht1-bsd.sh's case mode (no_prep(): the
+                                         BSDs, illumos' HoltTest2 guests, Haiku) its corpus dump, no boot
+  bs2-host room [SOURCE...]              (root) /bkoscratch's free bytes and each source's preparation and
+                                         tools here, as JSON (bs2's space preflight)
+  bs2-host prepared SOURCE --holt FILE --tier T [--rustic-sha SHA]
+                                         (ht1-bs2.sh) what a case may take from the preparation, as shell
+  bs2-host rescuer-key --image IMG --memory M --rfw=... --extra=... [--debs=...]
+                                         (ht1-bs2.sh) the key of the rescuer's saved state
+  bs2-host bsd-scripts CASE LAYOUT OUT [--root MP] [--payload-dir DIR]
+                                         (bs2-bsd.sh) a BSD case's content drift as sh scripts and
+                                         payloads for its rescuer (bs2lib/bsd.py), its settings as shell
+                                         lines
+  bs2-host tier0 SOURCE N [--from SEED] [--run RUN] [--keep-passes K]
+                                         N new cases from SOURCE, through tier 0
+  bs2-host tier0-cases CASE... [--run RUN]   given cases, through tier 0
+  bs2-host tier1 CASE --tier 1|2 [--run RUN] [--port P [--force-port]] [--scratch auto|ram|ssd]
+                                         (root, under cmp-run.sh --reserve, or --reserve-ssd for
+                                         scratch ssd) one case through ht1.sh, on a guest SSH port
+                                         of its own (below)
+  bs2-host enqueue SOURCE N --tier 1|2 --run RUN [--from SEED] [--to FILE]
+                                         (root) N cases that pass tier 0, for the queue (RUN/queue.txt,
+                                         or FILE: bs2 splits them over its hosts)
+  bs2-host queue RUN [--slots N]         (as m) N workers (1-6) taking RUN/queue.txt
+  bs2-host leftovers [SET] [--run RUN] [--port P [--force-port]] [--from N] [--release] [--plan]
+                                         (as m) the leftovers set: its steps in order on one disk
+  bs2-host reserve CASE [--disk D] [--mem M] [--words] [--tier T]
+                                         the RAM disk (GiB) CASE's tier 1 reserves: D (2) and its
+                                         inode tables on LUKS past the source's (case.disk_gib),
+                                         less its repository when its backup is the preparation's,
+                                         read where it is (repo_shared());
+                                         --words: the whole reservation, --reserve D M or, for a
+                                         source over this host's RAM disk, --reserve-ssd D M
+  bs2-host shared [CASE...] [--tier T] [--list FILE] [--source S]
+                                         repo_shared()'s halves for bs2's per-case placement:
+                                         "@shared T PATH 1|0" a case (its backup the prepared
+                                         tree), "@serves S T 1|0" a source (its preparation here
+                                         serves such a case at T)
+  bs2-host lane CASE -- CMD...           CMD (cmp-run.sh ... tier1 CASE) holding this host's SSD lane when
+                                         CASE is an SSD case here (one at a time, taken before CMD's
+                                         reservation); else CMD as it is
+  bs2-host gen SOURCE SEED              print the case SEED gives (no run)
+  bs2-host caps                          what the bko-holt under test supports (--new-uuids)
+
+Paths (ROOT=/bkoscratch/backshot2, BS2_ROOT overrides):
+  ROOT/sources/SOURCE/  gen (the generation), src.json (its live dump: holds
+                        identifiers, never leaves the host), tools/ (a copy of
+                        its root, for tier 0's dry runs, on the hosts that run its
+                        tier 0 only; tools.json: its generation, version, bytes),
+                        prep (a symlink to the current preps/NAME: what tier 1 and
+                        2's cases reuse, bs2lib/reuse.py, with its prep.json; an
+                        older one kept while live work uses it, prune_preps())
+  ROOT/rescuer-state/HASH/  the rescuer's saved state (ht1-bs2.sh makes it in a
+                        case's rebuild, once per rescuer, firmware, QEMU and host)
+  ROOT/runs/RUN/        tier0.jsonl and tier1.jsonl (a line per case; tierN-queue.jsonl:
+                        the queue's HARNESS rows for cases that wrote none), cases/
+                        (each case run, as a .case file), logs/
+  ROOT/bin/             the bko-holt and planner under test (BS2_HOLT, BS2_PLANNER override)
+Work goes in /mnt/bko-ram/backshot2/ (RAM), deleted on a pass; a case whose source's
+room is over this host's RAM-disk ceiling, on a host that takes SSD cases (hosts.py
+disk_scratch(): scratch_mode overflow, every amd64 host; bs2lib/room.py scratch(): the
+large desktop sources on the small hosts, vanilla3 on the big ones), or whose own room is
+(its inode tables on LUKS: over_ram()), works on /bkoscratch
+instead (HT_RAM=0, cmp-run.sh --reserve-ssd, WEAR_SCRATCH=ssd in the wear log), one such
+case at a time (ssd_token()).
+
+Ports: every run that boots a VM here (tier1, and source when it prepares) claims a guest
+SSH port of its own, 2943-2949, for as long as it runs (bs2lib/ports.py: a flock in
+/mnt/bko-ram/.bs2-ports, dropped when the run exits, however it ends; a port some QEMU or
+listener holds is passed by): --port P is taken when free, else another; with none given,
+the first free.  Runs at once on one host, the queue's and any by hand, never meet on a
+port.  Only --force-port makes a run take P busy or not (ht1.sh refuses the clash: HARNESS).
+"""
+
+import argparse
+import glob
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+from bs2lib import case as C, dumpx, generate as G, ledger as L, tier0 as T0  # noqa: E402
+
+ROOT = os.environ.get("BS2_ROOT", "/bkoscratch/backshot2")
+RAM = os.environ.get("BS2_RAM", "/mnt/bko-ram/backshot2")
+TESTVM = os.path.dirname(HERE)
+WORK = os.path.expanduser("~m/backotter-work") if os.path.isdir(os.path.expanduser("~m/backotter-work")) else os.path.expanduser("~/backotter-work")
+VMS = os.environ.get("BS2_VMS") or f"{WORK}/vms"   # (BS2_VMS: tests)
+
+
+def die(msg, code=2):
+    print(f"bs2-host: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def ram_dir():
+    """RAM, there and the invoking user's (m's).  bs2-host works in it as m (tier 0, the
+    leftovers set, caps) and as root under sudo (tier 1, whose ht1.sh's mkdir -p of HT_WORK
+    would make it root's, and the preparation).  After a reboot empties the RAM disk,
+    whichever comes first makes it: as root, SUDO_UID's (a root-owned one too); as m, a
+    root-owned one is repaired (sudo -n chown).  bs2all-20261128-101037-lo died so: a corpus
+    case's tier 1 made it root:root 755 after cinqcent's reboot, and the set's tier 0, as m,
+    couldn't make its work directory (PermissionError)."""
+    return own_dir(RAM)
+
+
+def root_dir():
+    """ROOT (/bkoscratch/backshot2), there and m's, as ram_dir() keeps the RAM disk's: as
+    root, SUDO_UID's when it makes it or finds it root's; as m, a root-owned one repaired
+    (sudo -n chown).  Only ROOT itself: what root makes under it (sources/, preparations)
+    stays root's.  2026-12-21: clementi had never had it, bs2 BackShot2All plan's space
+    preflight (sudo -n bs2-host room, as root) made it root:root 755, and bs2 bin, as m,
+    then died on mkdir ROOT/bin (Permission denied).  main() calls it for every command run
+    under sudo, before the command can make ROOT (or anything under it) as root."""
+    return own_dir(ROOT)
+
+
+def own_dir(d):
+    """D there and the invoking user's: ram_dir()'s and root_dir()'s work (their notes)."""
+    if os.geteuid() == 0:
+        os.makedirs(d, mode=0o755, exist_ok=True)
+        su, sg = os.environ.get("SUDO_UID") or "", os.environ.get("SUDO_GID") or ""
+        if su.isdigit() and int(su) != 0 and os.stat(d).st_uid == 0:
+            os.chown(d, int(su), int(sg) if sg.isdigit() else -1)
+        return d
+    if not os.path.isdir(d):
+        os.makedirs(d, mode=0o755, exist_ok=True)
+    elif not os.access(d, os.W_OK | os.X_OK):
+        me = f"{os.geteuid()}:{os.getegid()}"
+        r = subprocess.run(["sudo", "-n", "chown", me, d], capture_output=True, text=True)
+        if r.returncode or not os.access(d, os.W_OK | os.X_OK):
+            die(f"{d} isn't writable by {me} (made by root?) and sudo -n chown {me} failed: "
+                f"{(r.stderr or r.stdout).strip()[-200:]}")
+    return d
+
+
+def sh(cmd, **kw):
+    return subprocess.run(cmd, check=True, **kw)
+
+
+def port_claim(a):
+    """The guest SSH port this run boots its VMs on, claimed until it exits (bs2lib/ports.py):
+    --port when it is free, else a free one of BackShot2's 2943-2949; --force-port: --port as
+    given, busy or not (ht1.sh then refuses a genuine clash: HARNESS)."""
+    from bs2lib import ports as P
+    if a.force_port and a.port is None:
+        die("--force-port: with --port P")
+    try:
+        return P.claim(a.port, a.force_port)
+    except RuntimeError as e:
+        die(str(e))
+
+
+def port_words(a):
+    """A --port (and --force-port) given to this command, passed on to the tier1 it starts
+    (none given: tier1 claims a free port itself)."""
+    if a.port is None:
+        return []
+    return ["--port", str(a.port)] + (["--force-port"] if a.force_port else [])
+
+
+# ---- sources -----------------------------------------------------------------------
+
+def generation(source):
+    """gen:HEX from the guest's image-state, else img:HEX of its image (cached by size, mtime and inode);
+    a slimmed source's (bs2lib/slim.py) with the slim recipe after it (+slimN), so a change to the
+    recipe prepares it anew and its cases' ledger rows name the slimmed source, not the guest."""
+    from bs2lib import slim as SL, sources as SRCS
+    if source.startswith("run:"):
+        return source
+    if source in SRCS.tier0_only():
+        g = SRCS.corpus_gen(source)   # (tier 0 only: its cases are drawn from its corpus dump, cmd_source)
+        if g is None:
+            raise OSError(f"{source}: no corpus dump (holt/tests/corpus/{source}/src.json)")
+        return g
+    return base_generation(source) + SL.suffix(source)
+
+
+def base_generation(source):
+    """generation() of the guest itself, without the slim recipe."""
+    d = f"{VMS}/{source}"
+    try:
+        with open(f"{d}/image-state") as f:
+            g = json.load(f)["generation"]
+        if g:   # (a store copy's image-state may have "generation": null: its image's sum, then)
+            return "gen:" + g
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    img = f"{d}/{source}.qcow2"
+    st = os.stat(img)
+    stamp = f"{st.st_size}:{st.st_mtime_ns}:{st.st_ino}"
+    cache = f"{ROOT}/sources/{source}/imgsum"
+    try:
+        with open(cache) as f:
+            s, h = f.read().split()
+            if s == stamp:
+                return "img:" + h
+    except (OSError, ValueError):
+        pass
+    h = hashlib.sha256()
+    with open(img, "rb") as f:
+        for b in iter(lambda: f.read(1 << 22), b""):
+            h.update(b)
+    os.makedirs(os.path.dirname(cache), exist_ok=True)
+    with open(cache, "w") as f:
+        f.write(f"{stamp} {h.hexdigest()}\n")
+    return "img:" + h.hexdigest()
+
+
+def source_dir(source):
+    return f"{ROOT}/sources/{source.replace(':', '-')}"
+
+
+def source_ready(source):
+    d = source_dir(source)
+    try:
+        with open(f"{d}/gen") as f:
+            gen = f.read().strip()
+    except OSError:
+        return None
+    if not os.path.exists(f"{d}/src.json"):
+        return None
+    if not source.startswith("run:") and gen != generation(source):
+        return None
+    return gen
+
+
+def holt_bin():
+    return os.environ.get("BS2_HOLT") or f"{ROOT}/bin/bko-holt"
+
+
+def holt_for(source):
+    """The bko-holt a case of SOURCE runs, for its HT_HOLT: holt_bin() (Linux's), or None for
+    a source of another platform (sources.platform(): Haiku's, through ht1-bsd.sh's case
+    mode), whose bko-holt ht1-bsd.sh picks itself: HT_HOLT_BIN's PLAT/bko-holt, else the
+    promoted holt-bin's, vouched for by its SHA256SUMS (ht1-lib.sh ht_holt_pick)."""
+    from bs2lib import sources as SRCS
+    return holt_bin() if SRCS.platform(source) == "linux" else None
+
+
+# A day: bin/'s bko-holt older than the host's promoted holt-bin by more is said (old_holt()).
+OLD_HOLT_S = 86400
+
+
+def old_holt(holt=None, promoted=None, plan=None):
+    """A warning when the bko-holt a case runs is bin/'s (no BS2_HOLT) and the host's
+    promoted holt-bin (WORK/holt-bin/linux/bko-holt) is another build, newer by more than
+    OLD_HOLT_S, or the same of bin/'s planner bs2_plan (no BS2_PLANNER; built from the same
+    tree, it has no promoted copy to compare, so its age alone): bin/ is copied by hand
+    (`bs2 bin FROM`), so it falls behind, and an old one refuses what holt learned since
+    (2026-12-16: bin/'s of 2026-12-01 refused Deepin 25, bko-holt at its dump and bs2_plan
+    at every tier 0 case, "bko-holt load supports only Debian 13, ...").  None when it
+    isn't so; never a refusal (bin/ is the build under test, which may be older on purpose)."""
+    holt = holt or holt_bin()
+    promoted = promoted or f"{WORK}/holt-bin/linux/bko-holt"
+    plan = plan or os.environ.get("BS2_PLANNER") or f"{ROOT}/bin/bs2_plan"
+    try:
+        b = os.stat(promoted)
+    except OSError:
+        return None
+    day = lambda t: time.strftime("%Y-%m-%d", time.localtime(t))   # noqa: E731
+    old = []
+    if not os.environ.get("BS2_HOLT") and holt == f"{ROOT}/bin/bko-holt":
+        try:
+            a = os.stat(holt)
+        except OSError:
+            a = None
+        if a and b.st_mtime - a.st_mtime > OLD_HOLT_S:
+            from bs2lib import reuse as RU
+            if RU.sha256_file(holt) != RU.sha256_file(promoted):
+                old.append(f"{holt} ({day(a.st_mtime)}; BS2_HOLT={promoted} runs the newer one)")
+    if not os.environ.get("BS2_PLANNER") and plan == f"{ROOT}/bin/bs2_plan":
+        try:
+            a = os.stat(plan)
+        except OSError:
+            a = None
+        if a and b.st_mtime - a.st_mtime > OLD_HOLT_S:
+            old.append(f"{plan} ({day(a.st_mtime)}; built from the same tree: cargo test --release --no-run --test bs2_plan, or BS2_PLANNER)")
+    if not old:
+        return None
+    return (f"bs2-host: warning: older than this host's holt-bin {promoted} ({day(b.st_mtime)}): "
+            f"{'; '.join(old)}: a source they don't know yet is refused (or `bs2 bin FROM` after a new bin/ on FROM)")
+
+
+def warn_old_holt():
+    w = old_holt()
+    if w:
+        print(w, file=sys.stderr)
+
+
+def prep_dir(source):
+    """The source's current preparation (ROOT/sources/SOURCE/prep, a symlink into preps/), or None."""
+    p = f"{source_dir(source)}/prep"
+    return os.path.realpath(p) if os.path.isdir(p) else None
+
+
+def prep_reasons(source, holt_file, tier=1):
+    """(its dir, its prep.json, [why the current preparation can't stand in for a
+    case's source phase now]: [] when it can)."""
+    from bs2lib import reuse as RU
+    d = prep_dir(source)
+    saved = RU.load_prep(d) if d else None
+    try:
+        gen = generation(source)
+    except OSError as e:
+        return d, saved, [f"no generation of {source}: {e}"]
+    now = RU.fields_now(TESTVM, VMS, source, gen, RU.sha256_file(holt_file))
+    return d, saved, RU.source_stale(saved, now, tier, d)
+
+
+def prepare_with_ht1(src, port, d, gen):
+    """ht1.sh's own source and backup phases on SRC (bs2-offline.sh's for a source read off
+    its disks: tier1.driver()), as a case runs them (HT_VARIANT=bs2, BS2_PREPARE=1: no case, no edits), on /bkoscratch in d/preps/NAME (HT_RAM=0,
+    HT_CLEAN=0: kept as it ends); then what cases don't need goes, prep.json is written
+    and d/prep points at it.  Returns its directory; dies when the run didn't pass."""
+    from bs2lib import reuse as RU, tier1 as T1
+    drv = T1.driver(src, TESTVM, HERE)
+    drvn = os.path.basename(drv)
+    name = time.strftime("p-%Y%m%d-%H%M%S-") + str(os.getpid())
+    k = f"{d}/preps/{name}"
+    os.makedirs(f"{d}/preps", mode=0o755, exist_ok=True)
+    env = dict(os.environ, HT_VARIANT="bs2", BS2_PREPARE="1", BS2_NAME=name, BS2_TIER="1", BS2_HOST=os.path.join(HERE, "bs2-host"),
+               HT_RAM="0", HT_CLEAN="0", HT_RECORDS=d, HT_WORK=f"{ram_dir()}/prep", HT_HOLT=holt_bin(), HT_PORT=str(port))
+    for v in ("BS2_CASE", "BS2_CHAIN_IN", "BS2_CHAIN_OUT", "HT_KEEP", "HT_QUICK", "HT_THROUGH", "HT_FAIL_AT", "HT_SOURCE_PREP",
+              "HT_RESCUER", "HT_RESCUER_IMG", "HT_RESERVE_PID", "HT_HOLT_BIN"):
+        env.pop(v, None)
+    # A slimmed source: the slim step runs in the booted source, in this preparation's own
+    # overlay, before its dump; the source is booted again from cold after it (bs2lib/slim.py).
+    from bs2lib import slim as SL
+    slim_sh = None
+    if SL.slimmed(src):
+        slim_sh = f"{d}/preps/{name}.slim.sh"
+        with open(slim_sh, "w") as f:
+            f.write(SL.script(src))
+        env["HT_SOURCE_PREP"] = slim_sh
+    log = f"{d}/preps/{name}.log"
+    with open(log, "w") as f:
+        r = subprocess.run([drv, src, "preps", "source", "backup"], env=env,
+                           stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT)
+    try:
+        with open(f"{k}/report.txt") as f:
+            rep = f.read()
+    except OSError:
+        rep = ""
+    if r.returncode or not rep.rstrip().endswith("RESULT: PASS"):
+        fails = [l for l in rep.splitlines() if l.startswith("FAIL ")][:3]
+        die(f"preparing {src}: {drvn} exit {r.returncode}: {'; '.join(fails) or 'no report'} (see {k} and {log})", 1)
+    # (A RESULT: PASS for phases that never ran or ended is no preparation: bs2lib/tier1.py.)
+    gap = T1.phase_gaps(rep, T1.read_or(f"{k}/logs/phases.tsv"), T1.read_or(log))
+    if gap:
+        die(f"preparing {src}: {drvn} said RESULT: PASS, but {gap} (see {k} and {log})", 1)
+    if slim_sh:
+        try:
+            rec = SL.record(T1.read_or(f"{k}/logs/source-prep.txt"), T1.read_or(f"{k}/logs/source-bootstate.txt"), src)
+        except ValueError as e:
+            die(f"preparing {src}: {e} (see {k}/logs/source-prep.txt)", 1)
+        with open(f"{k}/slim.json", "w") as f:
+            f.write(SL.dumps(rec))
+        os.replace(slim_sh, f"{k}/slim.sh")
+    # What the cases take: the overlays, dumps/, logs/, the report, the backup and its records.
+    rustic = ""
+    with open(f"{k}/logs/manifest.txt") as f:
+        for line in f:
+            w = line.split()
+            if len(w) >= 3 and w[0] == "rustic-bko":
+                rustic = w[2]
+    holt = RU.sha256_file(f"{k}/share/bko-holt")
+    os.makedirs(f"{k}/backup")
+    for x in ("repo", "repo-password"):
+        os.replace(f"{k}/share/{x}", f"{k}/backup/{x}")
+    # The LUKS2 headers its dump kept (deepin's: ht1.sh put them beside the layout): each
+    # case's load reads them from its share, where ht1-bs2.sh's bs2_source_reuse puts them.
+    heads = sorted(glob.glob(f"{k}/share/luks2-header-*.img"))
+    if heads:
+        os.makedirs(f"{k}/{RU.LUKS_HEADERS}")
+        for h in heads:
+            os.replace(h, f"{k}/{RU.LUKS_HEADERS}/{os.path.basename(h)}")
+    miss = RU.luks_headers_missing(k)
+    if miss:
+        die(f"preparing {src}: {'; '.join(miss[:2])} (see {k})", 1)
+    for x in ("share", "tmp", ".ht"):
+        shutil.rmtree(f"{k}/{x}", ignore_errors=True)
+    if os.path.exists(f"{k}/rustic-bko"):
+        os.remove(f"{k}/rustic-bko")
+    saved = RU.fields_now(TESTVM, VMS, src, gen, holt)
+    saved.update(name=name, made=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                 backup={"snapshot_path": f"/mnt/ht1-src-{name}", "rustic": rustic})
+    with open(f"{k}/prep.json", "w") as f:
+        json.dump(saved, f, indent=1)
+    subprocess.run(["chmod", "-R", "a+rX", k])
+    tmp = f"{d}/prep.new"
+    if os.path.lexists(tmp):
+        os.remove(tmp)
+    os.symlink(f"preps/{name}", tmp)
+    os.replace(tmp, f"{d}/prep")
+    # (The older ones go once nothing uses them: cmd_source's prune_preps().)
+    return k
+
+
+def cmd_source(a):
+    """The source prepared for its cases, and its dump, once per generation (and again
+    when bko-holt or what made the preparation changed); with --tools, its tools for tier
+    0's dry runs too (tools_wanted(): a family whose tier 0 is "chroot"), on the hosts that
+    run its tier 0 (bs2 passes it to a source's lead); with --drop-tools, its tools gone
+    (bs2 passes it to every other host of a run).  Preparations nothing uses any more go
+    (prune_preps())."""
+    import fcntl
+    src = a.source
+    if os.geteuid() != 0:
+        die("source: run as root (sudo -E)")
+    if src.startswith("run:"):
+        die("a BackShot1 run's source is copied in by bs2 on the Mac (layout.json and the run's tools)")
+    if a.tools and a.drop_tools:
+        die("source: --tools or --drop-tools, not both")
+    d = source_dir(src)
+    # (Readable by m, who runs the queue and the shrinker: a test guest's
+    # dump stays on the host, never the Mac or the repository.)
+    os.makedirs(d, mode=0o755, exist_ok=True)
+    from bs2lib import sources as SRCS
+    if src in SRCS.tier0_only():
+        print(source_from_corpus(src, d))
+        return
+    if SRCS.no_prep(src):
+        # (ht1-bsd.sh's case mode boots and backs up each case's own source: nothing to prepare.)
+        print(source_from_corpus(src, d, gen=generation(src)))
+        return
+    with open(f"{d}/.prep.lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)   # (one preparation of a source at a time; the second finds it ready)
+        gen = generation(src)
+        _, _, why = prep_reasons(src, holt_bin())
+        ready = source_ready(src) == gen
+        if not a.force and ready and not why:
+            k, note = prep_dir(src), "ready"
+        else:
+            if why or a.force:
+                warn_old_holt()
+                port = port_claim(a)
+                try:
+                    k = prepare_with_ht1(src, port.port, d, gen)
+                finally:
+                    port.close()
+            else:
+                k = prep_dir(src)
+            with open(f"{k}/dumps/src.json") as f:
+                dump = f.read()
+            json.loads(dump)
+            with open(f"{d}/src.json.part", "w") as f:
+                f.write(dump)
+            os.replace(f"{d}/src.json.part", f"{d}/src.json")
+            with open(f"{d}/gen", "w") as f:
+                f.write(gen + "\n")
+            note = (f"{'prepared anew' if why or a.force else 'preparation kept'} ({os.path.basename(k)}"
+                    f"{': ' + '; '.join(why[:2]) if why else ''})")
+        tnote = ""
+        if a.tools:
+            if not tools_wanted(dumpx.load(f"{d}/src.json")):
+                tnote = drop_tools(d, "its family's tier 0 runs no dry runs")
+            elif a.force or not tools_fresh(src):
+                tnote = copy_tools_locked(src, k, d, gen)
+        elif a.drop_tools:
+            tnote = drop_tools(d, "this host runs none of its tier 0")
+        pruned = prune_preps(d)
+        print(f"{src}: {note}{', ' + tnote if tnote else ''}, at {gen[:16]}{pruned_words(pruned)}")
+
+
+def source_from_corpus(src, d, corpus=None, gen=None):
+    """A tier-0-only source (bs2lib/sources.py "tier0": no tier 1 driver in BackShot2 yet) made
+    ready from its corpus dump: D/src.json its copy and D/gen its corpus generation
+    (sources.corpus_gen()); no boot, no preparation, no tools (its family's tier 0 is "plan").
+    With GEN (a sources.no_prep() source: Haiku's), D/gen is GEN, its guest's generation (what
+    its tier 1 cases boot), and the copy is made again whenever the corpus dump differs from it
+    too.  Its words."""
+    from bs2lib import sources as SRCS
+    corpus = corpus or SRCS.CORPUS
+    t1 = gen is not None
+    gen = gen if t1 else SRCS.corpus_gen(src, corpus)
+    if gen is None or (t1 and SRCS.corpus_gen(src, corpus) is None):
+        die(f"{src}: no corpus dump {corpus}/{src}/src.json")
+    with open(f"{corpus}/{src}/src.json") as f:
+        text = f.read()
+    if source_ready(src) == gen and (not t1 or _read(f"{d}/src.json") == text):
+        return f"{src}: ready (its corpus dump), at {gen}"
+    json.loads(text)
+    with open(f"{d}/src.json.part", "w") as f:
+        f.write(text)
+    os.replace(f"{d}/src.json.part", f"{d}/src.json")
+    with open(f"{d}/gen.part", "w") as f:
+        f.write(gen + "\n")
+    os.replace(f"{d}/gen.part", f"{d}/gen")
+    if t1:
+        return f"{src}: its corpus dump, no preparation (ht1-bsd.sh's case mode boots and backs up each case's source), at {gen}"
+    return f"{src}: its corpus dump, tier 0 only (no tier 1 driver yet), at {gen}"
+
+
+def _read(path):
+    """PATH's text, or None."""
+    try:
+        with open(path) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+# ---- the tools: a copy of the source's root for tier 0's dry runs (bs2lib/tier0.py) -----
+#
+# Only a host that runs a source's tier 0 needs them (its lead: the draws and the sweep;
+# a replay, shrink or corpus at tier 0 copies them where it runs, tier0_cases()), and only
+# for a family whose tier 0 is "chroot" (NixOS's is "plan": none).  They hold what the dry
+# runs (sfdisk, mke2fs, tune2fs, mkfs.xfs, /usr/bin/env, through chroot with LC_ALL=C) can
+# reach: the root less what none of them reads.  TOOLS_VERSION 2 (2026-11-25) left out
+# more than 1 did, kept hard links as links (-H: an ostree or ABRoot tree's are many), and
+# copies an ostree source's default deployment, not its physical root (which has no /usr:
+# every dry run of kinoite44 was refused); tier 0's verdicts were the same with either
+# (README "Sources and tools").  A copy of another version is copied anew.  An Ubuntu Core
+# source (uc24) has no root filesystem either: its / is the base snap's squashfs, mounted
+# at boot, and vm-mount gives its four partitions on a tmpfs.  Its tools are copied from
+# that base snap (snapcore_base(): modeenv's base=, in ubuntu-data's snaps or the seed's),
+# loop-mounted read-only (2026-11-25: every dry run of uc24 was refused, "chroot: failed to
+# run command /usr/bin/env").  A copy without /usr/bin/env, which every dry run runs (the
+# partitions' copy made before that), is never fresh: it is copied anew.
+TOOLS_VERSION = 2
+TOOLS_EXCLUDE = (
+    # Never read by a mkfs or a partitioner: the kernel's, the boot's, the users', the logs,
+    # package managers' and containers' stores, a swap file, snapshots of the root, and
+    # ABRoot's other root (vanilla3's /part-future; its /etc uppers in /var/lib/abroot:
+    # the dry runs, as before, see the lower /etc).
+    "/boot", "/lib/modules", "/lib/firmware", "/usr/lib/modules", "/usr/lib/firmware", "/usr/src",
+    "/home", "/root", "/srv", "/opt", "/tmp", "/var/tmp", "/var/cache", "/var/log", "/var/opt",
+    "/var/lib/flatpak", "/var/lib/snapd", "/var/lib/abroot", "/var/lib/docker", "/var/lib/containers",
+    "/var/lib/libvirt", "/var/lib/machines", "/var/lib/apt/lists", "/var/lib/systemd/coredump",
+    "/.snapshots", "/part-future", "/swapfile", "/swap.img", "/swap",
+)
+# /usr/share is left out but for what a mkfs or sfdisk could read there: xfsprogs' mkfs
+# configs, a stateless distro's default /etc (Solus, AerynOS: /usr/share/defaults), systemd's
+# factory /etc, e2fsprogs' and util-linux's own, misc and zoneinfo.  (Messages: LC_ALL=C.)
+TOOLS_SHARE_KEEP = ("xfsprogs", "e2fsprogs", "util-linux", "defaults", "factory", "misc", "zoneinfo")
+
+
+# deepin 25's Roota (deepin_view()): its layers and its other filesystem, never the tools'.
+TOOLS_EXCLUDE_DEEPIN = ("/persistent/*", "/ostree/*", "/sysroot/*")
+
+
+def tools_rsync_args(src_dir, dest, deepin=False):
+    """rsync's command for the tools from SRC_DIR (the mounted root, or an ostree source's
+    deployment in it) to DEST; DEEPIN: without Roota's layers and _dde_data (deepin_view())."""
+    f = [f"--include=/usr/share/{x}/***" for x in TOOLS_SHARE_KEEP] + ["--exclude=/usr/share/*"]
+    f += [f"--exclude={x}" for x in TOOLS_EXCLUDE + (TOOLS_EXCLUDE_DEEPIN if deepin else ())]
+    return ["rsync", "-aH"] + f + [f"{src_dir.rstrip('/')}/", f"{dest.rstrip('/')}/"]
+
+
+def deepin_view(mp):
+    """The mounts that make deepin 25's / at MP (vm-mount's: Roota, _dde_data at persistent)
+    what its default deployment boots, for the tools: [(DIR, mount's argv)], /usr and /etc
+    each a read-only overlay of its layers (ostree_paths.py's deepin_layers(), as vm-chroot
+    on a read-only mount: the upper the topmost lower), or a bind of its one layer; [] for
+    any other source.  Roota's own /usr is empty: copied raw, the tools had no /usr/bin/env
+    and its 13.9 GiB of layers (bs2a-20261216-0354), so tools_fresh() never held.  (/opt
+    is never in the tools: TOOLS_EXCLUDE.)  ValueError when it can't be put together."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ostree_paths", f"{TESTVM}/ostree_paths.py")
+    op = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(op)
+    if not op.is_deepin(mp):
+        return []
+    lay = op.deepin_layers(mp)
+    out = []
+    for d in ("usr", "etc"):
+        dirs = [f"{mp}/{x}" for x in [lay[d]["upper"]] + lay[d]["lower"] if os.path.isdir(f"{mp}/{x}")]
+        if not dirs:
+            raise ValueError(f"deepin: no layer of /{d} is there")
+        if any(c in x for x in dirs for c in ":,"):
+            raise ValueError(f"deepin: a layer's path has a ':' or ',': {' '.join(dirs)}")
+        if len(dirs) == 1:
+            out.append((d, ["mount", "--bind", dirs[0], f"{mp}/{d}"]))
+        else:
+            r = "follow" if lay[d]["redirect"] else "off"
+            out.append((d, ["mount", "-t", "overlay", f"bko-tools-{d}", "-o",
+                            f"ro,lowerdir={':'.join(dirs)},redirect_dir={r}", f"{mp}/{d}"]))
+    return out
+
+
+def tools_wanted(dump):
+    """Whether the source of DUMP has dry runs at tier 0 (its family's tier0 is "chroot")."""
+    from bs2lib import families
+    return families.hooks(None, dump).tier0 == "chroot"
+
+
+def tools_meta(d):
+    """The tools' record (D/tools.json: gen, version, bytes), or None (none, or a copy
+    before TOOLS_VERSION 2 made one: version 1, its size unknown)."""
+    try:
+        with open(f"{d}/tools.json") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def tools_fresh(source, gen=None):
+    """Whether SOURCE's tools here are its generation GEN's (default: now) at TOOLS_VERSION."""
+    d = source_dir(source)
+    m = tools_meta(d)
+    if not os.path.isdir(f"{d}/tools") or not m:
+        return False
+    try:
+        gen = gen or generation(source)
+    except OSError:
+        return False
+    if not T0.in_root(f"{d}/tools", "/usr/bin/env"):
+        return False   # (no dry run could run in them: Ubuntu Core's partitions, copied before snapcore_base())
+    return m.get("gen") == gen and m.get("version") == TOOLS_VERSION
+
+
+def tools_lock(d, exclusive, wait=True):
+    """The tools' flock (D/.tools.lock): shared while a tier 0 runs in them, exclusive to
+    copy or drop them.  The open file (close it to let go), or None when WAIT is false
+    and another holds it."""
+    import fcntl
+    f = open(f"{d}/.tools.lock", "a")
+    try:
+        fcntl.flock(f, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | (0 if wait else fcntl.LOCK_NB))
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
+def du_bytes(path):
+    """The bytes PATH takes on disk (du -sx, hard links once), 0 when it isn't there."""
+    if not os.path.lexists(path):
+        return 0
+    r = subprocess.run(["du", "-sx", "--block-size=1", path], capture_output=True, text=True)
+    try:
+        return int(r.stdout.split()[0])
+    except (IndexError, ValueError):
+        return 0
+
+
+def copy_tools_locked(src, k, d, gen):
+    """copy_tools() under the tools' exclusive lock (it waits for a tier 0 using them)."""
+    lk = tools_lock(d, True)
+    try:
+        n = copy_tools(src, k, d, gen)
+    finally:
+        lk.close()
+    return f"its tools copied ({n / 2**30:.1f} GiB)"
+
+
+def drop_tools(d, why):
+    """D's tools gone, unless a tier 0 holds them now (then kept, said).  Returns a note."""
+    if not os.path.lexists(f"{d}/tools") and not os.path.exists(f"{d}/tools.json"):
+        return ""
+    lk = tools_lock(d, True, wait=False)
+    if lk is None:
+        return "its tools kept (a tier 0 runs in them now)"
+    try:
+        n = (tools_meta(d) or {}).get("bytes") or du_bytes(f"{d}/tools")
+        shutil.rmtree(f"{d}/tools", ignore_errors=True)
+        if os.path.exists(f"{d}/tools.json"):
+            os.remove(f"{d}/tools.json")
+    finally:
+        lk.close()
+    return f"its tools removed ({n / 2**30:.1f} GiB: {why})"
+
+
+def copy_tools(src, k, d, gen, dest=None):
+    """The tools: the guest's root (an ostree source's default deployment: vm-mount says
+    which), copied out of a read-only mount of the preparation K's overlay, to DEST
+    (default D/tools, its record D/tools.json).  Returns their bytes."""
+    w = f"{ram_dir()}/source-{src}"
+    shutil.rmtree(w, ignore_errors=True)
+    os.makedirs(w)
+    env = dict(os.environ, TMPDIR=w)
+    mp = f"{w}/mnt"
+    os.makedirs(mp)
+    from bs2lib import reuse as RU
+    _, imgs = RU.vm_options(VMS, src)
+    extra = []
+    for i in range(1, len(imgs)):
+        extra += ["--disk", f"{k}/src-{i}.qcow2"]
+    key_args = []
+    for kf in ("console-passphrase", "zfs-passphrase", "luks-passphrase", "luks-keyfile"):
+        if os.path.exists(f"{VMS}/{src}/{kf}"):
+            key_args = ["--key", f"{VMS}/{src}/{kf}"]
+            break
+    r = subprocess.run([f"{TESTVM}/vm-mount", "--ro"] + extra + key_args + [f"{k}/src-0.qcow2", mp], env=env,
+                       stdout=subprocess.PIPE, text=True)
+    if r.returncode:
+        raise subprocess.CalledProcessError(r.returncode, "vm-mount")
+    base, views = None, []
+    try:
+        tools = dest or f"{d}/tools"
+        if not dest and os.path.exists(f"{d}/tools.json"):
+            os.remove(f"{d}/tools.json")
+        shutil.rmtree(tools, ignore_errors=True)
+        top = f"{mp}/{ostree_deployment(r.stdout)}"
+        snap, why = snapcore_base(mp)
+        if why:
+            die(f"{src}: Ubuntu Core: no tools for tier 0: {why}")
+        if snap:
+            # (Ubuntu Core: its / is the base snap; the partitions hold no /usr.)
+            base = f"{w}/base"
+            os.makedirs(base)
+            sh(["mount", "-t", "squashfs", "-o", "ro,loop,nodev,nosuid", snap, base])
+            print(f"bs2-host: {src}: its tools from its base snap {os.path.relpath(snap, mp)}", file=sys.stderr)
+            top = base
+        try:
+            view = deepin_view(mp)
+        except ValueError as e:
+            die(f"{src}: deepin: no tools for tier 0: {e}")
+        for vd, argv in view:
+            # (By mount(2), as vm-chroot: the new mount API takes no option of 256 bytes or more.)
+            sh(argv, env=dict(os.environ, LIBMOUNT_FORCE_MOUNT2="always"))
+            views.append(f"{mp}/{vd}")
+        if view:
+            print(f"bs2-host: {src}: its tools from deepin's default deployment ({', '.join('/' + v for v, _ in view)} "
+                  "put together from its layers, read-only)", file=sys.stderr)
+        sh(tools_rsync_args(top, tools, deepin=bool(view)))
+    finally:
+        for v in reversed(views):
+            subprocess.run(["umount", v], check=False)
+        if base and os.path.ismount(base):
+            subprocess.run(["umount", base], check=False)
+        subprocess.run([f"{TESTVM}/vm-umount", mp], env=env, stdout=subprocess.DEVNULL)
+        shutil.rmtree(w, ignore_errors=True)
+    n = du_bytes(tools)
+    if not dest:
+        with open(f"{d}/tools.json.part", "w") as f:
+            json.dump({"gen": gen, "version": TOOLS_VERSION, "bytes": n,
+                       "made": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}, f)
+        os.replace(f"{d}/tools.json.part", f"{d}/tools.json")
+    return n
+
+
+# Where vm-mount puts an Ubuntu Core source's partitions (snap-bootstrap's run-mode mount points).
+SNAPCORE_DATA = "run/mnt/data/system-data/var/lib/snapd"
+SNAPCORE_SEED = "run/mnt/ubuntu-seed"
+
+
+def snapcore_base(mp):
+    """(the base snap file, None) of the Ubuntu Core source vm-mount mounted at MP, its /
+    at run time: modeenv's base= (core24_N.snap) in ubuntu-data's snaps, else the seed's
+    snaps/ (the install's, before a refresh); (None, None) for any other source (MP has
+    no modeenv, or a /usr of its own); (None, why) when it is Ubuntu Core and no base
+    snap is found."""
+    env = f"{mp}/{SNAPCORE_DATA}/modeenv"
+    if not os.path.isfile(env) or os.path.isdir(f"{mp}/usr"):
+        return None, None
+    base = None
+    with open(env, errors="replace") as f:
+        for line in f:
+            k, _, v = line.strip().partition("=")
+            if k == "base":
+                base = v.strip()
+    if not base:
+        return None, "its modeenv names no base snap (base=)"
+    if "/" in base or base in (".", "..") or not base.endswith(".snap"):
+        return None, f"its modeenv's base={base!r} isn't a snap file's name"
+    for at in (f"{mp}/{SNAPCORE_DATA}/snaps/{base}", f"{mp}/{SNAPCORE_SEED}/snaps/{base}"):
+        if os.path.isfile(at) and not os.path.islink(at):
+            return at, None
+    return None, f"its base snap {base} (modeenv's base=) is in neither ubuntu-data's snaps nor the seed's"
+
+
+def ostree_deployment(text):
+    """The default deployment vm-mount names in TEXT ("ostree: the default deployment is
+    ostree/deploy/..."), relative to its mount point; "" for any other source."""
+    for line in text.splitlines():
+        if line.startswith("ostree: the default deployment is "):
+            p = line[len("ostree: the default deployment is "):].split(" (")[0].strip()
+            if p and not p.startswith("/") and ".." not in p.split("/"):
+                return p
+    return ""
+
+
+def ensure_tools(source):
+    """SOURCE's tools here at its generation and TOOLS_VERSION, copied from its current
+    preparation when they aren't (as root, under the source's .prep.lock): for a tier 0
+    on a host that isn't the source's lead (a replay, shrink or corpus at tier 0).  Dies
+    when there is no preparation to copy them from."""
+    import fcntl
+    d = source_dir(source)
+    with open(f"{d}/.prep.lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        if tools_fresh(source):
+            return
+        k = prep_dir(source)
+        if not k or not os.path.exists(f"{k}/src-0.qcow2"):
+            die(f"{source}: tier 0's dry runs need its tools, and there is no preparation here to copy them from: "
+                f"sudo -E bs2-host source {source} --tools")
+        print(f"bs2-host: {source}: {copy_tools_locked(source, k, d, generation(source))} for tier 0's dry runs",
+              file=sys.stderr)
+
+
+# ---- preparations nothing uses any more ---------------------------------------------------
+
+def qcow2_backing(path):
+    """The backing file named in the qcow2 header of PATH, or None (no backing, not a qcow2)."""
+    import struct
+    try:
+        with open(path, "rb") as f:
+            h = f.read(20)
+            if len(h) < 20 or h[:4] != b"QFI\xfb":
+                return None
+            off, n = struct.unpack(">QI", h[8:20])
+            if not off or not n or n > 4096:
+                return None
+            f.seek(off)
+            return f.read(n).decode("utf-8", "replace")
+    except OSError:
+        return None
+
+
+def prep_refs(scan_dirs=None, proc="/proc"):
+    """The paths live work holds now, real: every open file and cwd of every process
+    (PROC), every mount of a part of a filesystem (mount_refs(): a case's read-only bind
+    of a preparation's repository, ht1-bs2.sh's bs2_repo_bind), and every qcow2's backing
+    file under SCAN_DIRS (default: the RAM disk's work, and /bkoscratch's: ROOT less
+    sources/ and rescuer-state/), as a case's overlay on a preparation names it between
+    its VMs (ht1-bs2.sh's bs2_source_take)."""
+    out = mount_refs(f"{proc}/self/mountinfo")
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        pids = []
+    for p in pids:
+        for link in [f"{proc}/{p}/cwd"] + [f"{proc}/{p}/fd/{x}" for x in _listdir(f"{proc}/{p}/fd")]:
+            try:
+                t = os.readlink(link)
+            except OSError:
+                continue
+            if t.startswith("/"):
+                out.add(t.split(" (deleted)")[0])
+    for top in scan_dirs if scan_dirs is not None else (RAM, ROOT):
+        for dp, dns, fns in os.walk(top):
+            if dp == top and top == ROOT:
+                dns[:] = [x for x in dns if x not in ("sources", "rescuer-state")]
+            try:
+                dev = os.stat(dp).st_dev
+            except OSError:
+                continue
+            if dp == top:
+                top_dev = dev
+            elif dev != top_dev:   # (never into a mount: a tier 0's chroot binds /proc, /dev and the tools)
+                dns[:] = []
+                continue
+            for fn in fns:
+                if fn.endswith(".qcow2"):
+                    b = qcow2_backing(f"{dp}/{fn}")
+                    if b:
+                        out.add(os.path.realpath(os.path.join(dp, b)))
+    return out
+
+
+def _unoctal(x):
+    """A mountinfo field's path: its \\NNN escapes (space, tab, newline, backslash) decoded."""
+    import re
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), x)
+
+
+def mount_refs(mountinfo="/proc/self/mountinfo"):
+    """The host paths that mounts of a part of a filesystem show, real: for each mount
+    whose root (mountinfo's 4th field) isn't the whole filesystem's, that root as seen
+    through each other mount of the same filesystem whose root holds it (a bind mount's
+    source: /bkoscratch/backshot2/sources/S/preps/P/backup/repo for a case's read-only
+    repository in its share).  Empty when MOUNTINFO can't be read."""
+    rows = []
+    try:
+        with open(mountinfo) as f:
+            for line in f:
+                w = line.split()
+                if len(w) >= 5:
+                    rows.append((w[0], w[2], _unoctal(w[3]), _unoctal(w[4])))
+    except OSError:
+        return set()
+    out = set()
+    for mid, dev, root, _ in rows:
+        if root == "/":
+            continue
+        for mid2, dev2, root2, mp2 in rows:
+            if mid2 == mid or dev2 != dev:
+                continue
+            if root2 == "/" or root == root2 or root.startswith(root2.rstrip("/") + "/"):
+                rest = root[len(root2.rstrip("/")):] if root2 != "/" else root
+                out.add(os.path.realpath(os.path.join(mp2, rest.lstrip("/"))))
+    return out
+
+
+def _listdir(p):
+    try:
+        return os.listdir(p)
+    except OSError:
+        return []
+
+
+def referenced(p, refs):
+    """Whether live work (REFS, prep_refs()'s) refers to the directory P or a path in it."""
+    return any(r == p or r.startswith(p + "/") for r in refs)
+
+
+def prune_preps(d, refs=None):
+    """D's preparations (preps/p-*) that nothing uses any more, removed with their logs: every
+    one but the current (D/prep) that no live work refers to (prep_refs(): a running
+    process's open file or cwd in it, or a case's overlay backed by its disk).  A case that
+    began on an older one (bs2-host prepared named it) keeps it while it runs; the next
+    preparation of the source removes it.  Returns [(name, bytes)] removed."""
+    cur = os.path.realpath(f"{d}/prep") if os.path.isdir(f"{d}/prep") else None
+    old = [x for x in sorted(_listdir(f"{d}/preps")) if x.startswith("p-") and os.path.isdir(f"{d}/preps/{x}")
+           and os.path.realpath(f"{d}/preps/{x}") != cur]
+    if not old:
+        return []
+    refs = prep_refs() if refs is None else refs
+    out = []
+    for x in old:
+        p = os.path.realpath(f"{d}/preps/{x}")
+        if referenced(p, refs):
+            continue
+        n = du_bytes(p)
+        shutil.rmtree(p, ignore_errors=True)
+        if os.path.exists(f"{d}/preps/{x}.log"):
+            os.remove(f"{d}/preps/{x}.log")
+        out.append((x, n))
+    return out
+
+
+def pruned_words(pruned):
+    """", N older preparations removed (G GiB)" for PRUNED (prune_preps()'s), or ""."""
+    return f", {len(pruned)} older preparations removed ({sum(b for _, b in pruned) / 2**30:.1f} GiB)" if pruned else ""
+
+
+def cmd_room(a):
+    """What /bkoscratch has for SOURCES here, as one line of JSON (bs2's space preflight,
+    bs2lib/space.py): its free bytes, and for each source whether its current preparation
+    can serve its cases now (prep_ok: bs2-host source would keep it), that one's bytes,
+    the bytes of the older ones nothing uses (old_bytes: the next bs2-host source removes
+    them), the preparations live work refers to (referenced: their names, the current's
+    among them as prep_referenced; prune_preps() keeps them, so a stale current one a case
+    still uses outlives the next preparing), whether its tools are current (tools_fresh)
+    and their bytes.  As root (it reads
+    root's files and /proc); changes nothing but the size it records for tools copied
+    before TOOLS_VERSION 2 (tools.json, version 1), and makes ROOT m's (root_dir())."""
+    root_dir()
+    st = os.statvfs(ROOT)
+    refs = prep_refs()
+    out = {"free": st.f_bavail * st.f_frsize, "size": st.f_blocks * st.f_frsize, "sources": {}}
+    for s in a.sources:
+        d = source_dir(s)
+        e = {}
+        if not os.path.isdir(f"{d}/preps") and not os.path.isdir(f"{d}/tools"):
+            # (Nothing here yet: no generation worked out, which may hash its whole image.)
+            out["sources"][s] = {"prep_ok": False, "prep_bytes": 0, "old_bytes": 0, "referenced": [],
+                                 "prep_referenced": False, "tools_fresh": False, "tools_bytes": 0}
+            continue
+        try:
+            gen = generation(s)
+        except OSError as x:
+            e["error"] = f"no generation: {x}"
+            out["sources"][s] = e
+            continue
+        k, _, why = prep_reasons(s, holt_bin())
+        e["prep_ok"] = bool(k) and source_ready(s) == gen and not why
+        e["prep_bytes"] = du_bytes(k) if k else 0
+        preps = sorted(x for x in _listdir(f"{d}/preps") if x.startswith("p-") and os.path.isdir(f"{d}/preps/{x}"))
+        used = [x for x in preps if referenced(os.path.realpath(f"{d}/preps/{x}"), refs)]
+        e["old_bytes"] = sum(du_bytes(f"{d}/preps/{x}") for x in preps
+                             if os.path.realpath(f"{d}/preps/{x}") != k and x not in used)
+        e["referenced"] = used
+        e["prep_referenced"] = bool(k) and any(os.path.realpath(f"{d}/preps/{x}") == k for x in used)
+        e["tools_fresh"] = tools_fresh(s, gen)
+        m = tools_meta(d)
+        if os.path.isdir(f"{d}/tools"):
+            if not m or m.get("bytes") is None:
+                m = {"gen": None, "version": 1, "bytes": du_bytes(f"{d}/tools")}
+                try:
+                    with open(f"{d}/tools.json", "w") as f:
+                        json.dump(m, f)
+                except OSError:
+                    pass
+            e["tools_bytes"] = m["bytes"]
+        else:
+            e["tools_bytes"] = 0
+        out["sources"][s] = e
+    print(json.dumps(out))
+
+
+def cmd_prepared(a):
+    """What ht1-bs2.sh's case may take from its source's preparation, as shell
+    assignments (BS2_PREP_DIR, BS2_PREP_NAME, BS2_PREP_SNAP; BS2_PREP_BACKUP_WHY when its
+    backup can't serve).  Exit 1, with BS2_PREP_WHY, when the preparation can't stand in
+    for the case's source phase."""
+    from bs2lib import reuse as RU
+    d, saved, why = prep_reasons(a.source, a.holt, a.tier)
+    if why:
+        print(RU.shell_assign("BS2_PREP_WHY", "; ".join(why[:3]) + (f" (+{len(why) - 3} more)" if len(why) > 3 else "")))
+        sys.exit(1)
+    bwhy = RU.backup_stale(saved, a.rustic_sha, d) if a.rustic_sha else ["the case named no rustic-bko"]
+    print(RU.shell_assign("BS2_PREP_DIR", d))
+    print(RU.shell_assign("BS2_PREP_NAME", saved.get("name", os.path.basename(d))))
+    print(RU.shell_assign("BS2_PREP_SNAP", "" if bwhy else saved["backup"]["snapshot_path"]))
+    print(RU.shell_assign("BS2_PREP_BACKUP_WHY", "; ".join(bwhy[:2])))
+
+
+def cmd_rescuer_key(a):
+    """The saved rescuer's key: a line "HASH KIND", then the key text (bs2lib/reuse.py)."""
+    from bs2lib import reuse as RU
+    f = RU.rescuer_fields_now(TESTVM, a.image, a.rfw.split(), a.memory, a.extra.strip(), a.debs.split())
+    text = RU.rescuer_key(f)
+    sys.stdout.write(f"{RU.key_hash(text)} {RU.rescuer_kind(f)}\n{text}")
+
+
+def load_source(source):
+    gen = source_ready(source)
+    if not gen:
+        die(f"{source} isn't prepared at its current generation: sudo -E bs2-host source {source}")
+    return gen, dumpx.load(f"{source_dir(source)}/src.json")
+
+
+# ---- tier 0 ------------------------------------------------------------------------
+
+def planner():
+    p = os.environ.get("BS2_PLANNER") or f"{ROOT}/bin/bs2_plan"
+    if not os.access(p, os.X_OK):
+        die(f"no planner at {p} (bs2-host build)")
+    return p
+
+
+def caps_of():
+    try:
+        with open(f"{ROOT}/bin/caps.json") as f:
+            return json.load(f)
+    except OSError:
+        return {}
+
+
+def run_dir(run):
+    d = f"{ROOT}/runs/{run}"
+    os.makedirs(f"{d}/cases", exist_ok=True)
+    return d
+
+
+def tier0_cases(source, gen, dump, cases, run, keep_passes=0):
+    """CASES: [(name, case)].  Runs them, writes the run's rows and the cases that didn't pass."""
+    rd = run_dir(run)
+    w = f"{ram_dir()}/t0-{run}-{source}-{os.getpid()}"
+    os.makedirs(w, exist_ok=True)
+    d = source_dir(source)
+    tools, lk = None, None
+    if not tools_wanted(dump):
+        pass   # (its family's tier 0 is the plan alone: T0.run)
+    elif source.startswith("run:"):   # (a BackShot1 run's tools: copied in by bs2 with its layout)
+        tools = f"{d}/tools" if os.path.isdir(f"{d}/tools/usr") and os.geteuid() == 0 else None
+    elif os.geteuid() != 0:
+        # (As m, chroot can't run: the plan and invariants alone, each row saying "no dry runs";
+        # the leftovers set's own tier 0, before its VMs, is m's.)
+        print(f"bs2-host: {source}: tier 0 as {os.geteuid()}, not root: no dry runs (the plan and its invariants only)",
+              file=sys.stderr)
+    else:
+        for _ in range(3):   # (copied here when they aren't: ensure_tools(); held shared while they run)
+            ensure_tools(source)
+            lk = tools_lock(d, False)
+            if tools_fresh(source, gen):
+                tools = f"{d}/tools"
+                break
+            lk.close()
+            lk = None
+        else:
+            die(f"{source}: its tools here aren't its generation {gen[:16]}'s after copying them (did vms/{source} change?)", 1)
+    t0 = time.time()
+    try:
+        results, plans = T0.run(dump, cases, w, planner(), tools, caps_of())
+    finally:
+        if lk:
+            lk.close()
+    wall = time.time() - t0
+    counts = {}
+    kept = 0
+    with open(f"{rd}/tier0.jsonl", "a") as f:
+        for (name, case), (_, verdict, why) in zip(cases, results):
+            counts[verdict] = counts.get(verdict, 0) + 1
+            f.write(json.dumps({"case": name, "hash": C.case_hash(case), "source": source, "gen": gen, "tier": 0,
+                                "verdict": verdict, "why": why[:5], "t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}) + "\n")
+            if verdict != "PASS" or kept < keep_passes:
+                kept += verdict == "PASS"
+                C.write(f"{rd}/cases/{name}.case", dict(case, name=name))
+                if verdict != "PASS":
+                    with open(f"{rd}/cases/{name}.tier0.txt", "w") as g:
+                        g.write("\n".join(why) + "\n\n" + plans.get(name, {}).get("out", "") + plans.get(name, {}).get("err", ""))
+    L.write_rows(run, source, gen, [(n, c, v, w_) for (n, c), (_, v, w_) in zip(cases, results)], tier=0, wall=wall, bins=bins())
+    shutil.rmtree(w, ignore_errors=True)
+    print(json.dumps({"source": source, "cases": len(cases), "counts": counts, "wall_s": round(wall, 1), "dry_runs": bool(tools)}))
+    return results
+
+
+def bins(source=None):
+    """The binaries a row is keyed to, by their sha256: bs2's Linux bko-holt, bs2_plan and
+    rustic-bko; for a SOURCE of another platform (sources.platform(): Haiku's), also the
+    PLAT/bko-holt and PLAT/rustic-bko its case runs (ht1-bsd.sh's picks: HT_HOLT_BIN's or
+    holt-bin's, HT_BKO_BIN's or bko-bin's; ht1-lib.sh ht_holt_pick, ht_rustic_take)."""
+    from bs2lib import sources as SRCS
+    out = {}
+    more = ()
+    plat = SRCS.platform(source) if source else "linux"
+    if plat != "linux":
+        hb = os.environ.get("HT_HOLT_BIN") or f"{WORK}/holt-bin"
+        bb = os.environ.get("HT_BKO_BIN") or f"{WORK}/bko-bin"
+        more = ((f"{plat}/bko-holt", f"{hb}/{plat}/bko-holt"), (f"{plat}/rustic-bko", f"{bb}/{plat}/rustic-bko"))
+    for name, p in (("linux/bko-holt", holt_bin()), ("bs2_plan", os.environ.get("BS2_PLANNER") or f"{ROOT}/bin/bs2_plan"),
+                    ("linux/rustic-bko", f"{WORK}/bko-bin/linux/rustic-bko")) + more:
+        try:
+            with open(p, "rb") as f:
+                out[name] = "sha256:" + hashlib.sha256(f.read()).hexdigest()
+        except OSError:
+            out[name] = "missing"
+    return out
+
+
+def cmd_tier0(a):
+    """SOURCE's sweep: N cases from seed START at tier 0, as RUN.  Before they run, their
+    names, one a seed in seed order, go in RUN/sweep-SOURCE.txt (written anew): the sweep's
+    plan, which BackShot2All's report counts in distinct cases (seeds often draw the same
+    one: bs2lib/allrun.py summary())."""
+    gen, dump = load_source(a.source)
+    warn_old_holt()
+    stats = G.Stats()
+    cases = []
+    for seed in range(a.start, a.start + a.n):
+        c = G.generate(a.source, gen, dump, seed, caps=caps_of(), stats=stats)
+        cases.append((C.name_of(c), c))
+    plan = f"{run_dir(a.run)}/sweep-{a.source}.txt"
+    with open(plan + ".new", "w") as f:
+        f.write("".join(f"{n}\n" for n, _ in cases))
+    os.replace(plan + ".new", plan)
+    tier0_cases(a.source, gen, dump, cases, a.run, a.keep_passes)
+    print(json.dumps({"generator": {"tried": stats.tried, "kept": stats.kept,
+                                    "discarded": dict(sorted(stats.discarded.items(), key=lambda x: -x[1])[:12])}}))
+
+
+def cmd_tier0_cases(a):
+    groups = {}
+    for p in a.cases:
+        c = C.read(p)
+        groups.setdefault(C.source_name(c), []).append((c.get("name") or C.name_of(c), c))
+    for src, cs in groups.items():
+        gen, dump = load_source(src)
+        tier0_cases(src, gen, dump, cs, a.run)
+
+
+def cmd_gen(a):
+    gen, dump = load_source(a.source)
+    c = G.generate(a.source, gen, dump, a.seed, caps=caps_of())
+    c["name"] = C.name_of(c)
+    sys.stdout.write(C.text(c))
+
+
+def cmd_caps(a):
+    """Whether the bko-holt under test plans --new-uuids (it refused, "isn't built yet", until it does)."""
+    gen, dump = load_source(a.source)
+    w = f"{ram_dir()}/caps-{os.getpid()}"
+    os.makedirs(w, exist_ok=True)
+    c = {"source": a.source, "edits": [], "load_options": ["--new-uuids"]}
+    res, plans = T0.run(dump, [("caps", c)], w, planner(), None, {})
+    caps = {"new_uuids": res[0][1] == "PASS", "probe": res[0][2][:2]}
+    with open(f"{ROOT}/bin/caps.json", "w") as f:
+        json.dump(caps, f)
+    shutil.rmtree(w, ignore_errors=True)
+    print(json.dumps(caps))
+
+
+# ---- tier 1 and 2: ht1.sh's hooks (ht1-bs2.sh) -------------------------------------
+
+def q(x):
+    import shlex
+    return shlex.quote(str(x))
+
+
+def cmd_apply(a):
+    """The drifted layout from a fresh dump, and ht1-bs2.sh's settings as shell."""
+    from bs2lib import sweep
+    c = C.read(a.case)
+    src = dumpx.load(a.src)
+    drifted = C.replay(c, src)
+    with open(a.out, "w") as f:
+        json.dump(drifted, f, indent=1)
+    targets = C.targets(c, drifted)
+    order = [dk["name"] for dk in dumpx.disks(drifted)]
+    ex = sweep.expected(c)
+    flags, o, i = [], list(c.get("load_options") or []), 0
+    # ht1.sh gives load --no-nvram itself at tier 1 on UEFI (each boot there a fresh NVRAM),
+    # unless HT_NVRAM=1: the case's own once more was load's twice (bs2a-20261216-0758).
+    own_nvram = a.tier == 1 and str(a.uefi) == "1" and os.environ.get("HT_NVRAM") != "1"
+    while i < len(o):
+        # (--reformat goes in BS2_REFORMAT: ht1.sh's REFORMAT gives it to load and both judges.)
+        if o[i] in ("--snapshot", "--reformat"):
+            i += 2
+            continue
+        if not (o[i] == "--no-nvram" and (own_nvram or "--no-nvram" in flags)):
+            flags.append(o[i])
+        i += 1
+    judge = ["--expect"]
+    delta = targets[order[0]] - dumpx.disk(drifted, order[0])["size_bytes"]
+    if ex["fit"] is not None:
+        judge += ["--fit", str(delta), "--fit-pct", str(ex["fit"])]
+    elif delta > 0:
+        judge += ["--grow", str(delta)]
+    elif delta < 0:
+        die("a smaller target without --fit-largest", 1)
+    if ex["new_uuids"]:
+        judge.append("--new-uuids")
+    if ex["removable"]:
+        judge.append("--removable")
+    if a.tier == 2:
+        # One NVRAM with the rescuer, and the restored boot's disks behind root ports (ht1-bs2.sh's bs2_setup).
+        judge += ["--nvram-kept", "--disk-ports"]
+    if (str(a.uefi) == "1" or dumpx.firmware(drifted) == "uefi") and (a.tier == 1 or ex["no_nvram"]):
+        # The restored boot's NVRAM holds no entry of the machine's (tier 1's fresh store; tier 2's
+        # with load's --no-nvram): on a source whose removable path has no shim fallback to make
+        # them again (deepin25), its entries are expected missing (judge.py blank_nvram()).
+        judge.append("--no-nvram")
+    snaps = c.get("snapshots") or {}
+    print(f"BS2_EDITS={len(c.get('edits') or [])}")
+    print("BS2_TARGETS=(" + " ".join(q(targets[n]) for n in order) + ")")
+    print("BS2_FLAGS=(" + " ".join(q(x) for x in flags) + ")")
+    print("BS2_REFORMAT=(" + " ".join(q(x) for x in ex["reformat"]) + ")")
+    print(f"BS2_SNAPS={snaps.get('count', 1)} BS2_RESTORE={snaps.get('restore', 0) if snaps else 0}")
+    print(f"BS2_CONTENT={1 if c.get('content') else 0}")
+    # What fsmeta.py leaves out of both records: the content's deep trees (past PATH_MAX), where
+    # this source really has them (content.fsmeta_skips: vanilla3's under var/srv), and nothing else.
+    from bs2lib import content as CT
+    print("BS2_FSMETA=(" + " ".join(f"--skip {q(p)}" for p in CT.fsmeta_skips(src, c.get("content"))) + ")")
+    # Whether the case's backup is the prepared one's tree (bs2lib/reuse.py: no content, one snapshot).
+    from bs2lib import reuse as RU
+    print(f"BS2_SHARE_BACKUP={1 if RU.backup_shareable(c)[0] else 0}")
+    print("BS2_JUDGE=(" + " ".join(q(x) for x in judge) + ")")
+    print("BS2_FSJUDGE=(" + (" --new-uuids" if ex["new_uuids"] else "") + ")")
+    # The leftovers set's: the stale layer to seed, and each partition's type.
+    from bs2lib import leftovers as LO
+    sd = c.get("layer_seed")
+    print("BS2_SEED=(" + (" ".join(q(sd[k]) for k in ("kind", "start_lba", "sectors")) if sd else "") + ")")
+    print("BS2_EXPECT=(" + " ".join(q(f"{n}:{t}") for n, t in sorted(LO.expected_types(drifted).items())) + ")")
+
+
+def _content_fs(root):
+    r = subprocess.run(["findmnt", "-n", "-o", "FSTYPE", "--target", root], capture_output=True, text=True)
+    return r.stdout.strip() or "ext4"
+
+
+def cmd_plant(a):
+    from bs2lib import content as CT
+    c = C.read(a.case)
+    # The long symlink must fit the source's filesystem, planted here, and
+    # the one restored onto (ext4's limit is its block size less one, which
+    # an ext4_geometry may shrink): the tighter of the two.
+    # The filesystem asked is the one that really holds DIR, links inside the source followed
+    # (content.real_dir: vanilla3's /srv is a link to var/srv, so /var's), not the root's.
+    try:
+        at = CT.real_dir(a.root)
+    except OSError as x:
+        print(f"could not plant: {CT.DIR} under {a.root}: {x.strerror or x} (an absolute /srv link, or one out of the "
+              f"source, is never followed: content._open_nofollow)")
+        sys.exit(1)
+    # With --reformat, the one restored onto is the new type's, where it
+    # holds DIR (sweep.reformatted: XFS's 1,024 bytes; a new ext4's 4 KiB block).
+    fs = _content_fs(at)
+    from bs2lib import sweep
+    restored = sweep.reformatted(dumpx.load(a.layout), sweep.expected(c)["reformat"]) if a.layout else None
+    lim = CT.tightest(CT.fs_symlink_max(fs, os.statvfs(at).f_bsize), CT.symlink_max(restored) if restored else None)
+    entries = CT.plan(c["content"], fs, symlink_max=lim)
+    fails = CT.plant(a.root, entries)
+    for i, why in fails:
+        print(f"could not plant entry {i}: {why}")
+    b, n = CT.sizes(entries)
+    print(f"{len(entries)} entries ({n} inodes, ~{b >> 20} MiB) under {CT.DIR}, {len(fails)} not made")
+    sys.exit(1 if fails else 0)
+
+
+def cmd_deep(a):
+    from bs2lib import content as CT
+    if a.what == "record":
+        rec = CT.deep_record(a.root)
+        with open(a.file, "w") as f:
+            json.dump(rec, f)
+        print(f"{len(rec)} entries, the longest path {max((len(k) // 2 for k in rec), default=0)} bytes")
+        return
+    # compare: exit 0 agrees, 1 differs, 3 the case plants no deep tree
+    # (nothing to compare), 4 the source's record lacks what was planted;
+    # ht1-bs2.sh's bs2_after_dst_record gives each its own check.
+    if not a.case:
+        die("deep compare needs --case: whether there is a deep tree to compare is the case's content's plan")
+    planned = CT.deep_planned(C.read(a.case).get("content"))
+    with open(a.file) as f:
+        before = json.load(f)
+    after = CT.deep_record(a.root) if planned else {}
+    verdict, lines = CT.deep_verdict(planned, before, after)
+    for l in lines[:20]:
+        print(l)
+    longest = max((len(k) // 2 for k in before), default=0)
+    if verdict == "none":
+        print(f"the case's content plants no deep tree ({len(before)} entries recorded): nothing to compare")
+    elif verdict == "missing":
+        print(f"{len(lines)} of {len(planned)} planned entries not in the source's record of {len(before)} entries, the longest path {longest} bytes")
+    else:
+        print(f"{len(lines)} differences in {len(before)} entries, the longest path {longest} bytes")
+    sys.exit({"agrees": 0, "differs": 1, "none": 3, "missing": 4}[verdict])
+
+
+def cmd_bsd_scripts(a):
+    """(bs2-bsd.sh) a BSD case's plant and change scripts and their payloads in OUT
+    (bs2lib/bsd.py scripts()), for the source whose dump is LAYOUT, and the settings it
+    reads, as shell."""
+    from bs2lib import bsd as B
+    try:
+        for line in B.scripts(C.read(a.case), dumpx.load(a.layout), a.out, a.root, a.payload_dir):
+            print(line)
+    except ValueError as e:
+        die(f"bsd-scripts: {e}", 1)
+
+
+def cmd_change(a):
+    from bs2lib import content as CT
+    c = C.read(a.case)
+    CT.change(a.root, c.get("content") or {"seed": c.get("seed", 0)}, a.round)
+
+
+# ---- tier 1 and 2 ------------------------------------------------------------------
+
+def cmd_tier1(a):
+    from bs2lib import tier1 as T1
+    c = C.read(a.case)
+    name = c.get("name") or C.name_of(c)
+    src = C.source_name(c)
+    gen, dump = load_source(src)
+    scratch = case_scratch(a.case) if a.scratch == "auto" else a.scratch
+    if scratch != "ssd":
+        ram_dir()   # (SUDO_UID's, before ht1.sh's mkdir -p under it would make it root's)
+    # (The SSD lane is taken outside cmp-run.sh, before its reservation: by the queue's worker, shrink, or
+    # bs2-host lane for a tier1 by hand, each saying so with BS2_SSD_HELD.  A tier1 without it tries the lane
+    # once, never waiting under a reservation, held until it exits.)
+    _lane = None
+    if scratch == "ssd" and not os.environ.get("BS2_SSD_HELD"):
+        _lane = ssd_token(wait=False)
+        if _lane is None:
+            die(f"{name}: an SSD case, and this host's SSD lane is busy ({ROOT}/ssd.lock): run it as "
+                f"bs2-host lane {a.case} -- cmp-run.sh ... tier1 (bs2's replay, soak and corpus do)", 2)
+    slim_own_boot(src, a.tier, a.run)
+    repo_room_env(a.case, c, src, dump, a.tier, scratch)
+    port = port_claim(a)   # (held until this exits: the case's every boot, and its retry, on it)
+    rc = T1.run(c, name, src, gen, dump, a.tier, a.run, port.port, HERE, TESTVM, ROOT, holt_for(src), bins(src), scratch=scratch)
+    sys.exit(rc)
+
+
+def repo_room_env(path, c, src, dump, tier, scratch):
+    """Whether the case at PATH (C, of SRC, its dump DUMP) reserves without its repository, for
+    ht1-bs2.sh's copy fallback (bs2_repo_copy) should its bind fail: BS2_REPO_ROOM 0 (a case in
+    the RAM disk whose backup is its preparation's: repo_shared()), with BS2_REPO_PEAK_KIB, the
+    most it holds there without its repository (room.py shared_peak(), and a GiB more for each
+    GiB of inode table it writes, as case_disk() adds); else 1, and no peak.  A copy into the
+    reduced reservation happens only when it provably fits; with no peak it never does."""
+    from bs2lib import room as RM
+    os.environ.pop("BS2_REPO_PEAK_KIB", None)
+    try:
+        sh = repo_shared(path, tier) if scratch == "ram" else None
+    except Exception:
+        sh = None
+    os.environ["BS2_REPO_ROOM"] = "0" if sh else "1"
+    if sh:
+        try:
+            g = C.itable_growth(c, dump)
+            peak = RM.shared_peak(src, sh[1]) + -(-g // (1 << 30)) * (1 << 30)
+            os.environ["BS2_REPO_PEAK_KIB"] = str(-(-peak // 1024))
+        except Exception as e:   # (then the copy fallback refuses: it can't be shown to fit)
+            print(f"bs2-host: {path}: its peak without its repository couldn't be worked out ({e})", file=sys.stderr)
+
+
+def slim_own_boot(src, tier, run):
+    """A case of a slimmed source that boots the source itself (its preparation can't stand
+    in, or BS2_REUSE_SOURCE=0) runs the same slim step in its own source phase
+    (HT_SOURCE_PREP), so it is judged on the slimmed source its case was drawn from."""
+    from bs2lib import slim as SL
+    if not SL.slimmed(src):
+        return
+    why = ["BS2_REUSE_SOURCE=0"] if os.environ.get("BS2_REUSE_SOURCE", "1") != "1" else prep_reasons(src, holt_bin(), tier)[2]
+    if not why:
+        return
+    p = f"{run_dir(run)}/logs/slim-{src}.sh"
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p + ".part", "w") as f:
+        f.write(SL.script(src))
+    os.replace(p + ".part", p)
+    os.environ["HT_SOURCE_PREP"] = p
+    print(f"bs2-host: {src}: the case boots the source itself ({'; '.join(why[:2])}): the slim step runs in it too",
+          file=sys.stderr)
+
+
+# ---- a case's reservation ------------------------------------------------------------
+
+_DUMPS, _CEILING, _HOSTS = {}, [], []
+
+
+def ceiling():
+    """This host's cmp-run.sh --ceiling, (disk, memory) GiB, read once; None when it can't be read."""
+    if not _CEILING:
+        try:
+            r = subprocess.run([f"{WORK}/cmp-run.sh", "--ceiling"], capture_output=True, text=True, cwd=WORK)
+            w = r.stdout.split()
+            _CEILING.append((float(w[0]), float(w[1])) if r.returncode == 0 and len(w) >= 2 else None)
+        except (OSError, ValueError):
+            _CEILING.append(None)
+    return _CEILING[0]
+
+
+def hosts_table():
+    """testvm/test2/t2lib/hosts.py of this copy (the host table's reader), loaded by its path."""
+    if not _HOSTS:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("bs2_host_hosts", os.path.join(TESTVM, "test2", "t2lib", "hosts.py"))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        _HOSTS.append(m)
+    return _HOSTS[0]
+
+
+def host_name():
+    import socket
+    return os.environ.get("BS2_HOSTNAME") or socket.gethostname().split(".")[0]
+
+
+def disk_ok():
+    """Whether this host takes cases on its SSD: hosts.py disk_scratch(), as HoltTest's lines
+    (its scratch_mode overflow, every amd64 host's, or its holt_disk_mode; img-speed F3:
+    before it, holt_disk_mode alone, Chopin and Cinqcent).  No, when the table can't say."""
+    try:
+        return hosts_table().disk_scratch(host_name()) is True
+    except Exception:
+        return False
+
+
+# One case on the SSD at a time on this host (bs2-all.md: one disk slot a host; FD3),
+# across runs: a flock on ROOT/ssd.lock, held for the case's whole cmp-run.sh.  A queue's
+# worker holds it and says so to its case (BS2_SSD_HELD=1); shrink and a tier1 by hand take
+# it themselves, waiting.
+def ssd_token(wait=True):
+    """The SSD lane's token: an open file holding the flock (close it to give it back; a
+    child given its fd, pass_fds, holds the lane on until it exits too), or None when WAIT
+    is false and another case has it, or when the lock file can't be opened at all (a
+    warning on stderr: the lane counts as busy)."""
+    import fcntl
+    try:
+        os.makedirs(ROOT, exist_ok=True)
+        try:   # (m's queue and root's tier1 both take it: made a+rw, else opened read-only)
+            f = os.fdopen(os.open(f"{ROOT}/ssd.lock", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o666), "a")
+            try:
+                os.fchmod(f.fileno(), 0o666)
+            except OSError:
+                pass
+        except PermissionError:
+            f = open(f"{ROOT}/ssd.lock")
+    except OSError as e:
+        print(f"bs2-host: the SSD lane's lock {ROOT}/ssd.lock: {e}: taken as busy", file=sys.stderr)
+        return None
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except OSError:   # (BlockingIOError: another holds it)
+        f.close()
+        return None
+    return f
+
+
+def pick(lines, taken, ssd_of, token):
+    """The index of the next line of LINES (queue.txt's, split) to take, not in TAKEN: the
+    earliest SSD case (SSD_OF(path)) whenever TOKEN() hands the lane's token, before any RAM
+    case, so the lane runs from the queue's start as split() and wall() plan it (vanilla3's
+    cases sit late in queue.txt); else the earliest RAM case.  (index, token or None), or
+    (None, None) when none can start now (only SSD cases left, the lane busy)."""
+    left = [i for i in range(len(lines)) if i not in taken]
+    ssd = [i for i in left if ssd_of(lines[i][1])]
+    if ssd:
+        t = token()
+        if t is not None:
+            return ssd[0], t
+    ram = [i for i in left if i not in ssd]
+    return (ram[0], None) if ram else (None, None)
+
+
+def case_scratch(path):
+    """Where the case at PATH works here: "ssd" (/bkoscratch, HT_RAM=0, under --reserve-ssd)
+    when its source's room is over this host's RAM-disk ceiling and this host takes SSD
+    cases (disk_ok(): disk_scratch) (bs2lib/room.py scratch(), as bs2 placed it: split() weighs
+    this host's one-at-a-time SSD lane against the other hosts' slots), or when the case's own
+    room is (over_ram()); else "ram", as before."""
+    from bs2lib import room as RM
+    try:
+        c = C.read(path)
+        s = RM.scratch(C.source_name(c), ceiling(), disk_ok()) or RM.RAM
+        if s == RM.RAM and disk_ok() and over_ram(path, c):
+            return RM.SSD
+        return s
+    except Exception:   # (an estimate: never what stops a case)
+        return RM.RAM
+
+
+_GROWTH = {}
+
+
+def over_ram(path, c=None):
+    """Whether the case at PATH needs more RAM disk than this host's cmp-run.sh --ceiling
+    holds: its source's room fits, but the ext inode tables it writes on LUKS past the
+    source's (case.itable_growth) take it over (case_disk unclamped).  Clamped to the
+    ceiling in the RAM disk it overran its reservation and was stopped (bs2all-20261128-101037
+    chimera-uefi-aceaefe152ccb7f6 on a 9.0 GiB host: 6 GiB of room and 4.8 of tables,
+    9 reserved, 9.13 at its stop); on a host that takes SSD cases it works there instead,
+    reserved in full.  bs2's placement goes by source; its space preflight counts the
+    largest such case in the host's SSD lane (bs2 lane_gib(), room.py most(): the same
+    sum over the seeds the lead may draw), on the SSD lane one at a time.  False when the
+    ceiling or the growth can't be read."""
+    from bs2lib import room as RM
+    ceil = ceiling()
+    if not ceil:
+        return False
+    if path not in _GROWTH:
+        c = c or C.read(path)
+        _GROWTH[path] = C.itable_growth(c, source_dump(C.source_name(c)))
+    if not _GROWTH[path]:
+        return False   # (no tables past the source's: its room, which RM.scratch weighed)
+    return case_disk(path, clamp=False) > ceil[0] + RM.EPS
+
+
+def source_dump(src):
+    """SRC's dump here (ROOT/sources/SRC/src.json), read once."""
+    if src not in _DUMPS:
+        _DUMPS[src] = dumpx.load(f"{source_dir(src)}/src.json")
+    return _DUMPS[src]
+
+
+# What steers a case to a preparation or a rustic-bko other than bs2-host's own: with any
+# set, a case's backup is never counted as shared (repo_shared()).
+OTHER_INPUTS = ("HT_RUSTIC", "HT_BKO_BIN", "HT_ROUND", "HT_SOURCE_PREP")
+
+
+def repo_shared(path, tier=None):
+    """(the preparation's repository, its bytes) when the case at PATH will take that
+    backup read-only where it is, none of it in its RAM disk (ht1-bs2.sh's bs2_backup_reuse
+    and bs2_repo_bind), as ht1-bs2.sh will decide it: its backup is the prepared tree
+    (reuse.backup_shareable()), the preparation stands in for its source at TIER (at
+    both tiers when None: a reservation that doesn't know its tier), its backup was made
+    by the rustic-bko the case takes (bko-bin's: backup_stale()), none of BS2_REUSE_SOURCE,
+    BS2_REUSE_BACKUP and BS2_REPO_BIND is 0, and none of OTHER_INPUTS is set.  Else None:
+    its repository is in its share (its own backup, or a copy).
+    The decision in two halves, so bs2's per-case placement takes the same one:
+    case_shared() (the case's own part) and prep_shared() (this host's)."""
+    c = C.read(path)
+    if not case_shared(c):
+        return None
+    repo = prep_shared(C.source_name(c), tier)
+    return (repo, du_bytes(repo)) if repo else None
+
+
+def case_shared(c):
+    """repo_shared()'s half that is the case's own: its backup is the prepared tree
+    (reuse.backup_shareable(): no content drift, one snapshot).  The same on every host."""
+    from bs2lib import reuse as RU
+    return bool(RU.backup_shareable(c)[0])
+
+
+def prep_shared(src, tier=None):
+    """repo_shared()'s half that is this host's: SRC's preparation's repository when its
+    cases' backup may be that one here, read where it is: none of BS2_REUSE_SOURCE,
+    BS2_REUSE_BACKUP and BS2_REPO_BIND is 0, none of OTHER_INPUTS is set, the preparation
+    stands in for its source at TIER (both when None), and its backup was made by this
+    host's rustic-bko (bko-bin's: backup_stale()).  Else None; a source read off its
+    disks too: its cases each back up their own tree (bs2-offline.sh)."""
+    from bs2lib import reuse as RU, sources as SRC
+    if SRC.offline(src):
+        return None
+    if any(os.environ.get(v, "1") != "1" for v in ("BS2_REUSE_SOURCE", "BS2_REUSE_BACKUP", "BS2_REPO_BIND")):
+        return None
+    if any(os.environ.get(v) for v in OTHER_INPUTS):
+        return None
+    for t in ((tier,) if tier else (1, 2)):
+        d, saved, why = prep_reasons(src, holt_bin(), t)
+        if why or not d:
+            return None
+    if RU.backup_stale(saved, RU.sha256_file(f"{WORK}/bko-bin/linux/rustic-bko"), d):
+        return None
+    return f"{d}/backup/repo"
+
+
+def cmd_shared(a):
+    """repo_shared()'s halves for bs2's per-case placement, a line each: for each case of
+    --list FILE (a pick list's "T PATH" lines) and each CASE (at --tier), "@shared T PATH
+    1|0", case_shared(): whether its backup is the preparation's tree (a lead says it of
+    the cases it drew); for each --source S, "@serves S T 1|0" at tiers 1 and 2,
+    prep_shared(): whether this host's preparation of S serves such a case at T (a host
+    that holds S's shared-backup cases only says it once it has prepared S).  A case or
+    source that can't be read is 0: placed as one that backs up its own tree."""
+    jobs = [(str(a.tier), p) for p in a.cases]
+    for f in a.list or ():
+        try:
+            with open(f) as fh:
+                jobs += [tuple(line.split()[:2]) for line in fh if len(line.split()) >= 2]
+        except OSError as e:
+            print(f"bs2-host shared: {f}: {e}", file=sys.stderr)
+    for t, p in jobs:
+        try:
+            ok = case_shared(C.read(p))
+        except Exception as e:   # (then as a case with its own backup)
+            print(f"bs2-host shared: {p}: {e}", file=sys.stderr)
+            ok = False
+        print(f"@shared {t} {p} {int(ok)}")
+    for s in a.source or ():
+        for t in (1, 2):
+            try:
+                ok = bool(prep_shared(s, t))
+            except Exception as e:
+                print(f"bs2-host shared: {s} at tier {t}: {e}", file=sys.stderr)
+                ok = False
+            print(f"@serves {s} {t} {int(ok)}")
+
+
+def case_disk(path, base=C.DISK_GIB, ssd=False, tier=None, shared=True, clamp=True):
+    """The RAM disk (GiB) the case at PATH reserves: C.disk_gib on its source's
+    dump, from BASE or the source's own room if more (bs2lib/room.py: Alpine's
+    bs2's own, the others HoltTest1's), within this host's cmp-run.sh --ceiling;
+    for a case in the RAM disk whose backup is its preparation's, read where it is
+    (SHARED and repo_shared(PATH, TIER)), the source's room without its repository
+    (room.py shared_of()).  BASE when either can't be read (a warning on stderr):
+    the case still runs, and its row says if it went over.  SSD: the same of the
+    SSD, with no ceiling.  CLAMP false: the RAM disk it needs, past the ceiling too
+    (over_ram())."""
+    from bs2lib import room as RM
+    base = int(float(base))
+    try:
+        c = C.read(path)
+        src = C.source_name(c)
+        try:
+            sh = repo_shared(path, tier) if shared and not ssd else None
+        except Exception as e:   # (then as a case with its repository in its share)
+            print(f"bs2-host: {path}: whether its backup is shared couldn't be worked out ({e}): reserved with its repository",
+                  file=sys.stderr)
+            sh = None
+        base = max(base, RM.shared_of(src, sh[1]) if sh else RM.of(src)[0])
+        return C.disk_gib(c, source_dump(src), base, None if ssd or not clamp else (ceiling() or (None,))[0])
+    except Exception as e:   # (an estimate: never what stops a case)
+        print(f"bs2-host: {path}: its reservation as {base} GiB, the estimate failed: {e}", file=sys.stderr)
+        return base
+
+
+def case_mem(path, base="3"):
+    """The memory (GiB) the case at PATH reserves: BASE, or its source's own room
+    if more (bs2lib/room.py); BASE when the case can't be read."""
+    from bs2lib import room as RM
+    try:
+        return str(max(int(float(base)), RM.of(C.source_name(C.read(path)))[1]))
+    except Exception:   # (an estimate: never what stops a case)
+        return str(base)
+
+
+def ssd_reserve():
+    """How cmp-run.sh holds a job whose scratch is on /bkoscratch here, as ht1-queue.sh does:
+    "--reserve-ssd" (its D against the SSD's room) when this host's scratch_mode isn't ram
+    and its cmp-run.sh has --reserve-ssd; else "--reserve 0" (holt_disk_mode's older way:
+    no RAM disk, the memory only)."""
+    try:
+        mode = hosts_table().holt_scratch(host_name())
+    except Exception:
+        mode = "ram"
+    try:
+        with open(os.path.realpath(f"{WORK}/cmp-run.sh"), errors="replace") as f:
+            has = "--reserve-ssd" in f.read()
+    except OSError:
+        has = False
+    return "--reserve-ssd" if mode != "ram" and has else "--reserve 0"
+
+
+def reserve_words(path, disk=str(C.DISK_GIB), mem="3", tier=None):
+    """(cmp-run.sh's reservation words for the case at PATH, where it works: "ram" or
+    "ssd"): --reserve D M in the RAM disk (case_disk at TIER, case_mem), or on /bkoscratch
+    --reserve-ssd D M (or --reserve 0 M: ssd_reserve()), D then uncapped by the RAM disk."""
+    m = case_mem(path, mem)
+    if case_scratch(path) == "ssd":
+        how = ssd_reserve()
+        if how == "--reserve-ssd":
+            return ["--reserve-ssd", str(case_disk(path, disk, ssd=True)), m], "ssd"
+        return ["--reserve", "0", m], "ssd"
+    return ["--reserve", str(case_disk(path, disk, tier=tier)), m], "ram"
+
+
+def cmd_reserve(a):
+    """The --reserve DISK for CASE (bs2's replay, soak and corpus put it on their cmp-run.sh);
+    with --mem M, "DISK MEM", the memory its source's room asks if more than M; with --words,
+    the whole reservation ("--reserve D M", or "--reserve-ssd D M" for a case that works on
+    /bkoscratch here: reserve_words())."""
+    if a.words:
+        print(" ".join(reserve_words(a.case, a.disk, a.mem or "3", a.tier)[0]))
+        return
+    d = case_disk(a.case, a.disk, tier=a.tier)
+    print(d if a.mem is None else f"{d} {case_mem(a.case, a.mem)}")
+
+
+# ---- the leftovers set (bs2lib/leftovers.py) ----------------------------------------
+
+def leftovers_cases(name):
+    from bs2lib import leftovers as LO
+    dumps, gens = {}, {}
+    for s_ in LO.sources(name):
+        gens[s_], dumps[s_] = load_source(s_)
+    return LO.generate(name, dumps, gens), dumps, gens
+
+
+def cmd_leftovers(a):
+    """The set's steps in order on one disk (each step's restored disk is the
+    next step's target, in RAM), each a tier 1 under its own reservation, as
+    m.  Stops at the first step that doesn't pass: the steps after it would
+    start on a disk the set didn't mean.  The rows go to RUN/leftovers.jsonl."""
+    from bs2lib import leftovers as LO
+    cases, dumps, gens = leftovers_cases(a.set)
+    os.environ["BS2_NO_LEDGER"] = "1"   # (not the generator's draws: its own rows, leftovers.jsonl)
+    rd = run_dir(a.run)
+    for c in cases:
+        C.write(f"{rd}/cases/{c['name']}.case", c)
+        al = c["chain"].get("aligned")
+        print(f"{c['chain']['step']}/{c['chain']['of']} {c['name']}: {c['note']}" +
+              (f"; vda{al['partition']} starts at sector {al['sector']}, on the {al['from']}'s {al['on']}" if al else ""))
+    # Tier 0 first: a plan load refuses or gets wrong stops the set before a VM starts.
+    for c in cases:
+        src = C.source_name(c)
+        res = tier0_cases(src, gens[src], dumps[src], [(c["name"], c)], a.run + "-t0")
+        if res[0][1] != "PASS":
+            die(f"{c['name']}: tier 0 {res[0][1]}: {res[0][2][:2]}", 1)
+    if a.plan:
+        print(f"{len(cases)} steps, ~{len(cases) * 3} min at tier 1, one after another")
+        return
+    chain = f"{ram_dir()}/leftovers-{a.run}"
+    os.makedirs(chain, exist_ok=True)
+    prev = f"{chain}/{cases[a.start - 2]['chain']['id']}.qcow2" if a.start > 1 else ""
+    if prev and not os.path.exists(prev):
+        die(f"--from {a.start}: no {prev} (the step before's disk)")
+    stop = None
+    for c in cases[a.start - 1:]:
+        out = f"{chain}/{c['chain']['id']}.qcow2"
+        p = f"{rd}/cases/{c['name']}.case"
+        env = dict(os.environ, BS2_CHAIN_IN=prev, BS2_CHAIN_OUT=out, BS2_RELEASE="1" if a.release else "0",
+                   WEAR_TAG=f"bs2:{a.run}:{c['chain']['id']}")
+        r = subprocess.run([f"{WORK}/cmp-run.sh", "--reserve", str(case_disk(p, a.disk, shared=False)), a.mem, "sudo", "-E", os.path.join(HERE, "bs2-host"), "tier1", p,
+                            "--tier", "1", "--run", a.run] + port_words(a), cwd=WORK, env=env, capture_output=True, text=True)
+        try:
+            line = json.loads([l for l in r.stdout.splitlines() if l.startswith("{")][-1])
+        except (IndexError, ValueError):
+            line = {"verdict": "HARNESS", "check": "no result", "why": [r.stdout[-300:] + r.stderr[-300:]]}
+        notes = []
+        try:
+            with open(f"{line.get('dir')}/report.txt") as f:
+                notes = [l.rstrip() for l in f if l.startswith(("note: leftovers", "FAIL leftovers", "PASS leftovers"))]
+        except (OSError, TypeError):
+            pass
+        row = {"set": a.set, "release": a.release, "step": c["chain"]["step"], "id": c["chain"]["id"], "case": c["name"], "verdict": line["verdict"],
+               "check": line.get("check"), "why": line.get("why"), "aligned": c["chain"].get("aligned"), "seed": c.get("layer_seed"),
+               "leftovers": notes, "dir": line.get("dir"), "holt": holt_bin(), "bins": bins(),
+               "t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        with open(f"{rd}/leftovers.jsonl", "a") as f:
+            f.write(json.dumps(row) + "\n")
+        print(f"{c['chain']['id']}: {line['verdict']}{' (' + str(line.get('check')) + ')' if line['verdict'] != 'PASS' else ''}")
+        for n in notes:
+            print(f"   {n}")
+        if line["verdict"] != "PASS" or not os.path.exists(out):
+            # (The step's input disk stays, for --from: rerun from this step.)
+            stop = c["chain"]["step"], c["chain"]["id"]
+            break
+        if prev and not a.keep:
+            os.remove(prev)
+        prev = out
+    if not stop and prev and not a.keep:
+        os.remove(prev)
+    if stop:
+        print(f"stopped at {stop[1]}: the steps after it would start on a disk the set didn't mean (rerun it: --run {a.run} --from {stop[0]})")
+        sys.exit(1)
+    print("leftovers: every step passed")
+
+
+# ---- shrinking ---------------------------------------------------------------------------
+
+def t0_check(why):
+    """A tier 0 failure's check, without its numbers: what a shrink must keep failing."""
+    import re
+    w = why[0] if why else ""
+    w = re.sub(r"(layout|made) [^;,]*", r"\1 X", w)
+    w = re.sub(r"\b(vd|sd|nvme)[a-z0-9]+", "DEV", w)
+    w = re.sub(r"\d+", "N", w)
+    return w[:90]
+
+
+def cmd_shrink(a):
+    """CASE (failing at TIER) down to the smallest case failing the same way;
+    saved as ROOT/fails/fail-NNN-NAME.case with the check and an excerpt."""
+    from bs2lib import shrink as S, tier1 as T1
+    c = C.read(a.case)
+    src = C.source_name(c)
+    gen, dump = load_source(src)
+    name0 = c.get("name") or C.name_of(c)
+    work_run = f"shrink-{name0}"
+    os.environ["BS2_NO_LEDGER"] = "1"
+
+    def run(case):
+        nm = C.name_of(case)
+        if a.tier == 0:
+            res = tier0_cases(src, gen, dump, [(nm, case)], work_run)
+            v, why = res[0][1], res[0][2]
+            return v, (t0_check(why) if v == "FAIL" else None), why
+        p = f"{run_dir(work_run)}/cases/{nm}.case"
+        C.write(p, dict(case, name=nm))
+        res, where = reserve_words(p)
+        tok = ssd_token() if where == "ssd" else None
+        if where == "ssd" and tok is None:
+            return "HARNESS", None, [f"the SSD lane's lock {ROOT}/ssd.lock couldn't be taken"]
+        r = subprocess.run([f"{WORK}/cmp-run.sh"] + res + ["sudo", "-E", "BS2_NO_LEDGER=1", os.path.join(HERE, "bs2-host"), "tier1", p,
+                            "--tier", str(a.tier), "--run", work_run, "--scratch", where] + port_words(a), cwd=WORK,
+                           capture_output=True, text=True, pass_fds=(tok.fileno(),) if tok else (),
+                           env=dict(os.environ, **({"WEAR_SCRATCH": "ssd", "BS2_SSD_HELD": "1"} if where == "ssd" else {})))
+        if tok:
+            tok.close()
+        try:
+            line = json.loads([l for l in r.stdout.splitlines() if l.startswith("{")][-1])
+        except (IndexError, ValueError):
+            return "HARNESS", None, [r.stdout[-300:] + r.stderr[-300:]]
+        return line["verdict"], line.get("check"), line.get("why") or []
+
+    v, check, why = run(c)
+    if v != "FAIL":
+        die(f"{name0} doesn't fail at tier {a.tier} now ({v}: {why[:1]})", 1)
+    print(f"{name0}: fails at tier {a.tier}: {check}")
+
+    def still(case):
+        v2, ch2, _ = run(case)
+        return v2 == "FAIL" and ch2 == check
+
+    sh_ = S.Shrinker(dump, still, budget=a.budget)
+    best = sh_.shrink(c)
+    v, check2, why = run(best)
+    os.makedirs(f"{ROOT}/fails", exist_ok=True)
+    n = len(glob.glob(f"{ROOT}/fails/fail-*.case")) + 1
+    short = "".join(ch if ch.isalnum() else "-" for ch in (a.short or check.split(":")[0]).lower())[:32].strip("-")
+    out = f"{ROOT}/fails/fail-{n:03d}-{short}.case"
+    best = dict(best, name=f"fail-{n:03d}-{short}", failed={"tier": a.tier, "check": check, "excerpt": [str(x)[:300] for x in why[:3]]},
+                **{"from": name0})
+    best["source"] = c["source"]
+    C.write(out, best)
+    print(json.dumps({"saved": out, "edits": len(best["edits"]), "options": best.get("load_options"), "runs": sh_.runs, "check": check}))
+
+
+# ---- the queue ------------------------------------------------------------------------
+
+def cmd_enqueue(a):
+    """Cases for tier T: drawn from SEED on, kept when they pass tier 0 here
+    (a tier 0 FAIL is a finding already), and for tier 2 only those that touch
+    an ESP or ask for --no-nvram or --removable.  Their lines go on RUN/queue.txt,
+    or with --to in FILE (written anew), for bs2 to split over its hosts.  Each case
+    once: seeds often draw the same case (its name is its hash: case.name_of), and one
+    case queued twice would run in two slots at once under one name, so a case drawn
+    again is passed over (the first seed's kept) and never tier 0'd twice."""
+    gen, dump = load_source(a.source)
+    rd = run_dir(a.run)
+    picked, seed, tried, seen = [], a.start, 0, set()
+    while len(picked) < a.n and tried < a.n * 40:
+        batch = []
+        for s_ in range(seed, seed + max(20, a.n)):
+            c = G.generate(a.source, gen, dump, s_, caps=caps_of())
+            if a.tier == 2 and not C.touches_esp(c, dump):
+                continue
+            name = C.name_of(c)
+            if name in seen:
+                continue
+            seen.add(name)
+            batch.append((name, c))
+        seed += max(20, a.n)
+        tried += max(20, a.n)
+        if not batch:
+            continue
+        res = tier0_cases(a.source, gen, dump, batch, a.run + "-t0")
+        for (name, c), (_, v, _) in zip(batch, res):
+            if v == "PASS" and len(picked) < a.n:
+                p = f"{rd}/cases/{name}.case"
+                C.write(p, dict(c, name=name))
+                picked.append(p)
+    with open(a.to or f"{rd}/queue.txt", "w" if a.to else "a") as f:
+        for p in picked:
+            f.write(f"{a.tier} {p}\n")
+    print(json.dumps({"enqueued": len(picked), "tier": a.tier, "source": a.source, "next_seed": seed}))
+
+
+def unrowed(rd, tier, path, rc, err):
+    """After a queue's case: when it exited RC (not 0) and wrote no row of its own to
+    RD/tierTIER.jsonl (cmp-run.sh refused its --reserve, "can never fit here", or the case
+    died before its verdict), a HARNESS row naming that to RD/tierTIER-queue.jsonl, as m
+    (tierTIER.jsonl is root's), so bs2 status and t2 batch count it instead of it vanishing.
+    Returns the row, or None."""
+    if not rc:
+        return None
+    try:
+        c = C.read(path)
+        name, src = c.get("name") or C.name_of(c), C.source_name(c)
+    except Exception:
+        name, src = os.path.basename(path)[:-len(".case")] if path.endswith(".case") else os.path.basename(path), "?"
+    try:
+        with open(f"{rd}/tier{tier}.jsonl") as f:
+            for line in f:
+                try:
+                    if json.loads(line).get("case") == name:
+                        return None
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    tail = [x for x in (err or "").strip().splitlines() if x.strip()][-3:]
+    row = {"case": name, "source": src, "tier": int(tier), "verdict": "HARNESS",
+           "check": f"the queue's cmp-run.sh exited {rc} with no row from the case",
+           "why": tail or [f"exit {rc}"], "attempt": 0, "t": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    try:
+        with open(f"{rd}/tier{tier}-queue.jsonl", "a") as f:
+            f.write(json.dumps(row) + "\n")
+    except OSError as e:
+        print(f"bs2-host queue: {name}: exit {rc}, no row, and {rd}/tier{tier}-queue.jsonl: {e}", file=sys.stderr)
+    print(f"bs2-host queue: {name}: exit {rc} with no row: {'; '.join(tail)}", file=sys.stderr)
+    return row
+
+
+def cmd_lane(a):
+    """CMD (a cmp-run.sh with a tier1 of CASE) holding this host's SSD lane when CASE is an
+    SSD case here, taken before CMD's reservation, waiting (ssd_token); its fd passed on, so
+    the lane is held while CMD runs even if this process dies; BS2_SSD_HELD=1 tells the
+    tier1.  A RAM case: CMD as it is.  Exits with CMD's status."""
+    cmd = a.command[1:] if a.command[:1] == ["--"] else a.command
+    if not cmd:
+        die("lane CASE -- CMD...")
+    tok = ssd_token() if case_scratch(a.case) == "ssd" else None
+    env = dict(os.environ)
+    if case_scratch(a.case) == "ssd":
+        if tok is None:
+            die(f"the SSD lane's lock {ROOT}/ssd.lock couldn't be taken", 1)
+        env.update(BS2_SSD_HELD="1", WEAR_SCRATCH="ssd")
+    r = subprocess.run(cmd, env=env, pass_fds=(tok.fileno(),) if tok else ())
+    sys.exit(r.returncode)
+
+
+SSD_POLL_S = 30   # a queue worker's wait while only SSD cases are left and the lane is busy
+MAX_SLOTS = 6     # a queue's workers at most: BackShot2's seven ports (2943-2949, bs2lib/ports.py) less one for a run by hand
+
+
+def cmd_queue(a):
+    """SLOTS workers taking the run's queue.txt in order (a flock'd list of the lines
+    taken), each case under its own cmp-run.sh reservation, as m; RUN/stop stops new
+    starts, a case still waiting for its reservation among them (its line is given back:
+    never started).  An SSD case (case_scratch) waits for this host's SSD lane (ssd_token: one at a
+    time) without holding a slot: the workers take the RAM cases after it meanwhile.  Each
+    case's tier1 claims a free port itself (bs2lib/ports.py), once its reservation is
+    granted: SLOTS at most MAX_SLOTS (6), so that a by-hand run finds one of 2943-2949 free."""
+    import fcntl
+    rd = run_dir(a.run)
+    if not 1 <= a.slots <= MAX_SLOTS:
+        die(f"queue: --slots {a.slots}: 1 to {MAX_SLOTS}")
+
+    def take():
+        """(the next job, its index, the SSD token it holds or None); three Nones when the queue is
+        done or stopped.  Taken lines are in queue.taken (an index each), queue.next their
+        count (bs2 status reads it; an older queue's first queue.next lines count as taken).
+        While only SSD cases are left and the lane is busy, it waits for it."""
+        while True:
+            with open(f"{rd}/queue.next", "a+") as f:
+                fcntl.flock(f, fcntl.LOCK_EX)
+                f.seek(0)
+                n = int(f.read().strip() or 0)
+                try:
+                    with open(f"{rd}/queue.txt") as q:
+                        lines = [l.split() for l in q if l.strip()]
+                except OSError:
+                    lines = []
+                try:
+                    with open(f"{rd}/queue.taken") as t:
+                        taken = {int(x) for x in t.read().split()}
+                except (OSError, ValueError):
+                    taken = set(range(n))
+                if len(taken) >= len(lines) or os.path.exists(f"{rd}/stop"):
+                    return None, None, None
+                i, tok = pick(lines, taken, lambda p: case_scratch(p) == "ssd", lambda: ssd_token(wait=False))
+                if i is not None:
+                    taken.add(i)
+                    put_taken(f, taken)
+                    return lines[i], i, tok
+            time.sleep(SSD_POLL_S)
+
+    def put_taken(f, taken):
+        """queue.taken, and queue.next (F, flock'd) their count."""
+        with open(f"{rd}/queue.taken.new", "w") as t:   # (a torn queue.taken would rerun every case)
+            t.write(" ".join(str(x) for x in sorted(taken)) + "\n")
+        os.replace(f"{rd}/queue.taken.new", f"{rd}/queue.taken")
+        f.seek(0)
+        f.truncate()
+        f.write(str(len(taken)))
+
+    def give_back(i):
+        """Line I isn't taken after all: RUN/stop came while its case waited for its room, so
+        it never started, and allwait.py and a queue restarted later see it as such."""
+        with open(f"{rd}/queue.next", "a+") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            with open(f"{rd}/queue.taken") as t:
+                taken = {int(x) for x in t.read().split()}
+            put_taken(f, taken - {i})
+
+    def worker(n):
+        try:
+            work()
+        except Exception as e:   # (a worker's death is said, never silent)
+            print(f"bs2-host queue: worker {n} stopped: {type(e).__name__}: {e}", file=sys.stderr)
+
+    def work():
+        while True:
+            job, i, tok = take()
+            if not job:
+                return
+            try:
+                tier, path = job[:2]
+                # (In the RAM disk, or on /bkoscratch for a source over this host's RAM disk: reserve_words.)
+                res, where = reserve_words(path, a.disk, a.mem, int(tier) if tier in ("1", "2") else None)
+                # (CMP_RESERVE_STOP: a RUN/stop while it waits for its room ends it, exit 75,
+                # the case not run; its line is given back.)
+                env = dict(os.environ, WEAR_TAG=f"bs2:{a.run}:{os.path.basename(path)}", CMP_RESERVE_STOP=f"{rd}/stop")
+                if where == "ssd":
+                    env.update(WEAR_SCRATCH="ssd", BS2_SSD_HELD="1" if tok else "")
+                r = subprocess.run([f"{WORK}/cmp-run.sh"] + res + ["sudo", "-E", os.path.join(HERE, "bs2-host"), "tier1", path,
+                                    "--tier", tier, "--run", a.run, "--scratch", where],
+                                   env=env, cwd=WORK, pass_fds=(tok.fileno(),) if tok else (),
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
+                                   errors="replace")
+                if r.returncode == 75 and "stopped while waiting (" in (r.stderr or ""):
+                    give_back(i)
+                else:
+                    unrowed(rd, tier, path, r.returncode, r.stderr)
+            finally:
+                if tok:
+                    tok.close()
+
+    import threading
+    ts = [threading.Thread(target=worker, args=(n,)) for n in range(1, a.slots + 1)]
+    for t in ts:
+        t.start()
+        time.sleep(20)
+    for t in ts:
+        t.join()
+    print("queue done")
+
+
+def main():
+    p = argparse.ArgumentParser(prog="bs2-host")
+    s = p.add_subparsers(dest="cmd", required=True)
+    x = s.add_parser("source")
+    x.add_argument("source")
+    x.add_argument("--port", type=int, default=None, help="the guest SSH port: taken when free, else a free one of 2943-2949 (bs2lib/ports.py); default: a free one")
+    x.add_argument("--force-port", action="store_true", help="--port P as given, busy or not (ht1.sh refuses a genuine clash: HARNESS)")
+    x.add_argument("--force", action="store_true")
+    x.add_argument("--tools", action="store_true", help="copy its tools for tier 0's dry runs (a host that runs its tier 0)")
+    x.add_argument("--drop-tools", action="store_true", help="remove its tools here (a host that runs none of its tier 0)")
+    x = s.add_parser("room")
+    x.add_argument("sources", nargs="*")
+    x = s.add_parser("prepared")
+    x.add_argument("source")
+    x.add_argument("--holt", required=True, help="the bko-holt the case dumps with (its copy in the share)")
+    x.add_argument("--tier", type=int, default=1, choices=(1, 2))
+    x.add_argument("--rustic-sha", default="", help="the case's rustic-bko's sha256 (ht1-lib.sh's HT_RUSTIC_SHA)")
+    x = s.add_parser("rescuer-key")
+    x.add_argument("--image", required=True)
+    x.add_argument("--memory", default="3072")
+    x.add_argument("--rfw", default="", help="the rescuer's vm-run firmware options, one word (--rfw='--uefi ...')")
+    x.add_argument("--extra", default="", help="its other QEMU args, with SHARE and QMP for their paths")
+    x.add_argument("--debs", default="", help="the debs installed in it at the save, one word (ht1-bs2.sh bs2_rs_debs)")
+    x = s.add_parser("tier0")
+    x.add_argument("source")
+    x.add_argument("n", type=int)
+    x.add_argument("--from", dest="start", type=int, default=0)
+    x.add_argument("--run", default=time.strftime("t0-%Y%m%d"))
+    x.add_argument("--keep-passes", type=int, default=0)
+    x = s.add_parser("tier0-cases")
+    x.add_argument("cases", nargs="+")
+    x.add_argument("--run", default=time.strftime("t0-%Y%m%d"))
+    x = s.add_parser("tier1")
+    x.add_argument("case")
+    x.add_argument("--tier", type=int, default=1, choices=(1, 2))
+    x.add_argument("--run", default=time.strftime("t1-%Y%m%d"))
+    x.add_argument("--port", type=int, default=None, help="the guest SSH port: taken when free, else a free one of 2943-2949 (bs2lib/ports.py); default: a free one")
+    x.add_argument("--force-port", action="store_true", help="--port P as given, busy or not (ht1.sh refuses a genuine clash: HARNESS)")
+    x.add_argument("--scratch", default="auto", choices=("auto", "ram", "ssd"),
+                   help="where ht1.sh works: the RAM disk, or /bkoscratch (HT_RAM=0); auto: case_scratch()")
+    x = s.add_parser("apply")
+    x.add_argument("case")
+    x.add_argument("src")
+    x.add_argument("out")
+    x.add_argument("--tier", type=int, default=1)
+    x.add_argument("--uefi", default="0")
+    x = s.add_parser("plant")
+    x.add_argument("case")
+    x.add_argument("root")
+    x.add_argument("--layout", help="the drifted layout (bs2-host apply's): what the restore makes, for the limits it sets")
+    x = s.add_parser("bsd-scripts")
+    x.add_argument("case")
+    x.add_argument("layout", help="the source's dump: where /srv/bs2 is, on what")
+    x.add_argument("out", help="the directory the scripts and payloads go in")
+    x.add_argument("--root", default="/mnt/src", help="the source's mount point in the rescuer")
+    x.add_argument("--payload-dir", default="/root", help="where the rescuer keeps a payload while its script runs")
+    x = s.add_parser("change")
+    x.add_argument("case")
+    x.add_argument("root")
+    x.add_argument("round", type=int)
+    x = s.add_parser("deep")
+    x.add_argument("what", choices=("record", "compare"))
+    x.add_argument("root")
+    x.add_argument("file")
+    x.add_argument("--case", help="compare: the case, whose content's plan says whether a deep tree was planted")
+    x = s.add_parser("enqueue")
+    x.add_argument("source")
+    x.add_argument("n", type=int)
+    x.add_argument("--tier", type=int, default=1, choices=(1, 2))
+    x.add_argument("--from", dest="start", type=int, default=100000)
+    x.add_argument("--run", required=True)
+    x.add_argument("--to", help="write the picked cases' lines here (anew), not on RUN/queue.txt")
+    x = s.add_parser("queue")
+    x.add_argument("run")
+    x.add_argument("--slots", type=int, default=3)
+    x.add_argument("--disk", default="2")
+    x.add_argument("--mem", default="3")
+    x = s.add_parser("shrink")
+    x.add_argument("case")
+    x.add_argument("--tier", type=int, default=0)
+    x.add_argument("--port", type=int, default=None, help="the guest SSH port: taken when free, else a free one of 2943-2949 (bs2lib/ports.py); default: a free one")
+    x.add_argument("--force-port", action="store_true", help="--port P as given, busy or not (ht1.sh refuses a genuine clash: HARNESS)")
+    x.add_argument("--budget", type=int, default=40)
+    x.add_argument("--short", default="")
+    x = s.add_parser("leftovers")
+    x.add_argument("set", nargs="?", default="leftovers")
+    x.add_argument("--run", default=time.strftime("lo-%Y%m%d-%H%M"))
+    x.add_argument("--port", type=int, default=None, help="the guest SSH port: taken when free, else a free one of 2943-2949 (bs2lib/ports.py); default: a free one")
+    x.add_argument("--force-port", action="store_true", help="--port P as given, busy or not (ht1.sh refuses a genuine clash: HARNESS)")
+    x.add_argument("--from", dest="start", type=int, default=1)
+    x.add_argument("--disk", default="6")
+    x.add_argument("--mem", default="3")
+    x.add_argument("--keep", action="store_true", help="keep every step's disk in RAM (else only the one the next step needs)")
+    x.add_argument("--plan", action="store_true")
+    x.add_argument("--release", action="store_true",
+                   help="before load, stop what the rescuer started on the target (VGs, md, pools): past a busy-target refusal")
+    x = s.add_parser("reserve")
+    x.add_argument("case")
+    x.add_argument("--disk", default=str(C.DISK_GIB), help="the source's own cases' room, GiB")
+    x.add_argument("--mem", default=None, help="print the memory too: this, or the source's room if more, GiB")
+    x.add_argument("--words", action="store_true", help="print the whole cmp-run.sh reservation (reserve_words)")
+    x.add_argument("--tier", type=int, default=None, choices=(1, 2),
+                   help="the case's tier (without: a shared backup is counted only when it serves at both)")
+    x = s.add_parser("shared")
+    x.add_argument("cases", nargs="*")
+    x.add_argument("--tier", type=int, default=1, choices=(1, 2), help="the tier of the CASEs")
+    x.add_argument("--list", action="append", help="a pick list's cases (its \"T PATH\" lines)")
+    x.add_argument("--source", action="append", help="whether this host's preparation of SOURCE serves a shared backup")
+    x = s.add_parser("lane")
+    x.add_argument("case")
+    x.add_argument("command", nargs=argparse.REMAINDER)
+    x = s.add_parser("gen")
+    x.add_argument("source")
+    x.add_argument("seed", type=int)
+    x = s.add_parser("caps")
+    x.add_argument("source", nargs="?", default="alpine324")
+    a = p.parse_args()
+    if os.geteuid() == 0:
+        root_dir()   # (SUDO_UID's, before the command makes it, or anything under it, as root)
+    {"source": cmd_source, "room": cmd_room, "prepared": cmd_prepared, "rescuer-key": cmd_rescuer_key, "tier0": cmd_tier0, "tier0-cases": cmd_tier0_cases, "gen": cmd_gen, "caps": cmd_caps,
+     "tier1": cmd_tier1, "leftovers": cmd_leftovers, "apply": cmd_apply, "plant": cmd_plant, "bsd-scripts": cmd_bsd_scripts, "change": cmd_change, "deep": cmd_deep, "enqueue": cmd_enqueue, "queue": cmd_queue, "shrink": cmd_shrink, "reserve": cmd_reserve, "shared": cmd_shared, "lane": cmd_lane}[a.cmd](a)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,934 @@
+//! D9 (docs/design/stick-stacks.md, the user 2026-12-08): the filesystems
+//! the installed system never mounts but boots from are mounted read-only
+//! in the tree too, so the backup holds them and load recreates and fills
+//! them, and the restored machine boots from any disk.  After fstab's and
+//! the pools' mounts (`Opener::mount_rest`), before `coverage`:
+//!
+//! - `ABRoot`'s `init` LV (its label from abroot.json's thinInitVolume) at
+//!   /boot/init, where `ABRoot` mounts it and the dump's boot.abroot and
+//!   load's `abroot_mounts` have it;
+//! - clr-boot-manager's ESP (Solus) at /boot, as `clr-boot-manager
+//!   mount-boot` mounts it (the one named ESP, else the ESP type on the
+//!   root's disk), when nothing is mounted at /boot;
+//! - systemd's gpt-auto ESP at /boot, else /efi (an empty directory of the
+//!   root, not mounted, no XBOOTLDR on the disk for /boot), when fstab
+//!   mounts no ESP, the root has systemd-gpt-auto-generator and the ESP is
+//!   on the root's disk; with the masks the root's systemd uses (its
+//!   generator's or its libsystemd-shared's text, H3);
+//! - every other ESP nothing mounts (the copies of a RAID's ESP that
+//!   grub-multi-install keeps, proxmox-boot-tool's) on the stick, outside
+//!   the tree (E2, the user 2026-12-10): `ESP_COPIES` under the opener's
+//!   work directory, a small tmpfs of our own, one directory per PARTUUID.
+//!   bko-stick-backup backs that directory up as `crate::boot::TREE_ESP_DIR`
+//!   (`--as-path`) into the same snapshot as the tree (rustic-bko's merge),
+//!   so nothing is mounted over the root's /run: whatever it holds is
+//!   backed up as it is, and its own metadata needs no copying.  The
+//!   document's `extra` and the state file (`tree_esps`) name each by its
+//!   path in the backup and where it is (`at`); a dump chrooted into the
+//!   tree lists them from the state.
+//!
+//! - every inactive ZFS boot environment (F6, the user 2026-12-16): the
+//!   ones the dump lists as backup sources at `crate::zfs_be::BE_DIR`
+//!   (`crate::zfs_be::list`, worked out here from the same `zfs list`), each
+//!   dataset of it mounted read-only on the stick, outside the tree,
+//!   `BE_COPIES` under the work directory standing for that directory (a
+//!   tmpfs of ours, as the ESP copies'), and backed up from there as it
+//!   (`--as-path`, merged with the tree's snapshot), so load, which mounts
+//!   the restored BE there, fills it.  The state's `tree_bes` names them,
+//!   so a dump chrooted into the tree takes them for unmounted, as the
+//!   running system has them.
+//!
+//! Every mount is read-only, as fstab's (vfat `ro`, S1).  `ABRoot`'s other
+//! root, D8's subvolumes and swap keep their treatment (`coverage` lists
+//! them), and so does a boot environment that can't be read (its key not
+//! loaded) or mounted; anything else nothing mounts still stops the run.
+
+use super::{MOUNTABLE, Opener, R, Root, RootAt, refuse_dev};
+use crate::json::{Obj, Value};
+use crate::source::parse::{self, Dev};
+
+/// Our tmpfs for the ESP copies (`ESP_COPIES`): small, it holds
+/// directories only; 0700, as a directory of our own.
+const COPIES_TMPFS_OPTS: &str = "size=1m,nr_inodes=4096,mode=0700";
+
+/// Where the ESP copies are mounted on the stick, under the opener's work
+/// directory (`super::WORK`): one directory per PARTUUID (`esp_key`).
+const ESP_COPIES: &str = "esp";
+
+/// Where the inactive ZFS boot environments are mounted on the stick, under
+/// the opener's work directory: the backup's `crate::zfs_be::BE_DIR`, each
+/// dataset at its path below it (F6).
+const BE_COPIES: &str = "be";
+
+/// systemd's gpt-auto generator, where the root keeps it.
+const GPT_AUTO: [&str; 2] = [
+    "usr/lib/systemd/system-generators/systemd-gpt-auto-generator",
+    "lib/systemd/system-generators/systemd-gpt-auto-generator",
+];
+
+/// Where a root keeps libsystemd-shared, the library the generator links
+/// (its RUNPATH): Arch's and older Debian's, Fedora's, a /lib of its own;
+/// Debian's multiarch usr/lib/TRIPLET/systemd is found by listing usr/lib.
+const SHARED_DIRS: [&str; 3] = ["usr/lib/systemd", "usr/lib64/systemd", "lib/systemd"];
+
+/// `grep -o -E` for the library's name in the generator (its `DT_NEEDED`):
+/// libsystemd-shared-262-1.so (Arch), libsystemd-shared-257.so (Debian).
+pub(in crate::source) const SHARED_NAME_RE: &str = r"libsystemd-shared-[0-9A-Za-z._+~-]+\.so";
+
+/// `grep -o -E` for the ESP mount options systemd's text holds: the newer
+/// pair (systemd 262 has it in libsystemd-shared's
+/// `esp_or_xbootldr_options`), the older umask (in the generator itself on
+/// old releases, in the library on Debian's 257).
+pub(in crate::source) const MASK_RE: &str = "fmask=0[0-7]{3},dmask=0[0-7]{3}|umask=0[0-7]{3}";
+
+/// The masks systemd has used for an ESP: preferred when one file holds
+/// more than one value of a kind.
+const SYSTEMD_FMASK: &str = "fmask=0177,dmask=0077";
+const SYSTEMD_UMASK: &str = "umask=0077";
+
+/// Options gpt-auto adds to the masks (vfat has nothing to execute).
+const GPT_AUTO_REST: &str = "noexec,nosuid,nodev";
+
+/// The library names in `grep -o` output (`SHARED_NAME_RE`'s), deduplicated,
+/// in order; a name with a slash is no file name and is dropped.
+pub(in crate::source) fn shared_lib_names(grep_out: &str) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for l in grep_out.lines().map(str::trim) {
+        if l.starts_with("libsystemd-shared-")
+            && std::path::Path::new(l).extension().is_some_and(|e| e == "so")
+            && !l.contains('/')
+            && !v.iter().any(|x| x == l)
+        {
+            v.push(l.to_string());
+        }
+    }
+    v
+}
+
+/// The ESP masks in `grep -o` outputs of `MASK_RE`, one per file searched:
+/// the fmask/dmask pair when any file holds one (only a systemd that mounts
+/// an ESP with it has the string), else the umask; of several values of
+/// the kind found, systemd's own, else the only one.  None: no mask, or
+/// several that aren't systemd's (ambiguous).
+pub(in crate::source) fn esp_masks(outs: &[&str]) -> Option<String> {
+    let mut pairs: Vec<&str> = Vec::new();
+    let mut umasks: Vec<&str> = Vec::new();
+    for l in outs.iter().flat_map(|o| o.lines()).map(str::trim) {
+        if !l.is_ascii() {
+            continue;
+        }
+        let pair = l.len() == SYSTEMD_FMASK.len()
+            && l.starts_with("fmask=0")
+            && l[10..].starts_with(",dmask=0")
+            && l[7..10].bytes().chain(l[18..].bytes()).all(|b| (b'0'..=b'7').contains(&b));
+        let umask = l.len() == SYSTEMD_UMASK.len()
+            && l.starts_with("umask=0")
+            && l[7..].bytes().all(|b| (b'0'..=b'7').contains(&b));
+        let v = if pair {
+            &mut pairs
+        } else if umask {
+            &mut umasks
+        } else {
+            continue;
+        };
+        if !v.contains(&l) {
+            v.push(l);
+        }
+    }
+    let pick = |v: &[&str], known: &str| {
+        if v.contains(&known) {
+            Some(known.to_string())
+        } else if v.len() == 1 {
+            Some(v[0].to_string())
+        } else {
+            None
+        }
+    };
+    if pairs.is_empty() {
+        pick(&umasks, SYSTEMD_UMASK)
+    } else {
+        pick(&pairs, SYSTEMD_FMASK)
+    }
+}
+
+/// clr-boot-manager, where Solus keeps it.
+const CBM: [&str; 2] = ["usr/bin/clr-boot-manager", "usr/sbin/clr-boot-manager"];
+
+/// The directory name an ESP gets under `TREE_ESP_DIR`: its PARTUUID
+/// (lower case), else its kernel name.
+pub(super) fn esp_key(d: &Dev) -> String {
+    let u = d.partuuid.to_ascii_lowercase();
+    if !u.is_empty() && u.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
+        u
+    } else {
+        d.kname.clone()
+    }
+}
+
+/// abroot.json's thinInitVolume: the image's file, then /etc's (the later
+/// wins, viper's `MergeInConfig`), keys in any case.
+pub(super) fn abroot_init_label(files: &[Option<String>]) -> Option<String> {
+    let mut found = None;
+    for t in files.iter().flatten() {
+        let Ok(Value::Obj(o)) = crate::json::parse(t) else {
+            continue;
+        };
+        for (k, v) in &o {
+            if k.eq_ignore_ascii_case("thinInitVolume") {
+                if let Some(s) = v.as_str().filter(|s| !s.is_empty()) {
+                    found = Some(s.to_string());
+                }
+            }
+        }
+    }
+    found
+}
+
+impl Opener<'_> {
+    /// D9's mounts (the module's comment).
+    pub(super) fn extra_filesystems(&mut self, root: &Root) -> R<()> {
+        self.abroot_init(root)?;
+        self.inactive_bes()?;
+        let mut esps = self.unmounted_esps();
+        if esps.is_empty() {
+            return Ok(());
+        }
+        if let Some(i) = self.cbm_esp(&esps) {
+            let d = esps.remove(i);
+            self.extra_mount(
+                &d,
+                "/boot",
+                "esp_cbm",
+                "Solus keeps its ESP out of fstab; clr-boot-manager mounts it at /boot",
+                "",
+            )?;
+        } else if let Some((i, at)) = self.gpt_auto_esp(&esps) {
+            let d = esps.remove(i);
+            // gpt-auto's own options for an ESP, as the installed systemd has them.
+            let opts = self.gpt_auto_options(&d);
+            self.extra_mount(
+                &d,
+                &at,
+                "esp_gpt_auto",
+                "no fstab line: systemd's gpt-auto mounts the root disk's ESP here",
+                &opts,
+            )?;
+        }
+        if esps.is_empty() {
+            return Ok(());
+        }
+        self.tree_esps(&esps)
+    }
+
+    /// Whether D is mounted somewhere in the tree.
+    fn in_tree(&self, d: &Dev) -> bool {
+        let alt = &self.o.altroot;
+        let mi = crate::mounts::parse_mountinfo(
+            &self.h.read("/proc/self/mountinfo").unwrap_or_default(),
+        );
+        mi.iter()
+            .filter(|m| m.target == *alt || m.target.starts_with(&format!("{alt}/")))
+            .any(|m| {
+                m.source == d.name
+                    || (!d.majmin.is_empty() && m.devno == d.majmin)
+                    || self
+                        .h
+                        .realpath(&m.source)
+                        .is_some_and(|r| r == format!("/dev/{}", d.kname))
+            })
+    }
+
+    /// The ESPs on the internal disks nothing in the tree mounts, by
+    /// kernel name.
+    fn unmounted_esps(&self) -> Vec<Dev> {
+        let mut v: Vec<Dev> = self
+            .devs
+            .iter()
+            .filter(|d| d.is_esp() && !self.in_tree(d))
+            .cloned()
+            .collect();
+        v.sort_by(|a, b| crate::sys::natural_cmp(&a.kname, &b.kname));
+        v
+    }
+
+    /// The whole disks under the root's device (none for a ZFS root).
+    pub(super) fn root_disks(&self, root: &Root) -> Vec<String> {
+        let dev = match &root.at {
+            RootAt::Dev { dev, .. } | RootAt::Btrfs { dev, .. } => dev.clone(),
+            RootAt::Zfs { .. } => return Vec::new(),
+        };
+        self.disks_of(&dev)
+    }
+
+    /// The whole disks under DEV (none where lsblk can't say).
+    pub(super) fn disks_of(&self, dev: &str) -> Vec<String> {
+        let o = self.cmd(&["lsblk", "-J", "-s", "-p", "-o", "NAME,KNAME,TYPE", dev]);
+        if !o.ok() {
+            return Vec::new();
+        }
+        parse::disks_under(&o.stdout).unwrap_or_default()
+    }
+
+    /// Whether the partition D is on the whole disk DISK (a kernel name).
+    fn on_disk(&self, d: &Dev, disk: &str) -> bool {
+        self.devs
+            .iter()
+            .find(|x| x.kname == disk)
+            .is_some_and(|x| x.children.contains(&d.name))
+    }
+
+    fn root_has(&self, rels: &[&str]) -> bool {
+        rels.iter().any(|r| {
+            self.in_root(&self.o.altroot, r)
+                .is_some_and(|p| self.h.lexists(&p))
+        })
+    }
+
+    /// Whether REL (/boot, /efi) is a real empty directory of the tree,
+    /// with nothing mounted on it.
+    fn empty_dir(&self, rel: &str) -> bool {
+        let p = format!("{}{rel}", self.o.altroot);
+        self.safe_target(rel) && !super::close::is_mounted(self.h, &p) && self.h.list(&p).is_empty()
+    }
+
+    /// clr-boot-manager's ESP, as `cbm_esps` in the dump finds it: the one
+    /// named ESP, else the ESP type on the root's disk (by its order).
+    fn cbm_esp(&self, esps: &[Dev]) -> Option<usize> {
+        // A /boot of the root that holds files keeps them: the ESP goes
+        // where it hides nothing (gpt-auto's /efi, or the tree's /run).
+        if !self.root_has(&CBM) || !self.empty_dir("/boot") {
+            return None;
+        }
+        if let Some(i) = esps.iter().position(|d| d.partlabel == "ESP") {
+            return Some(i);
+        }
+        let root = self.root_at()?;
+        let disks = self.root_disks(&root);
+        esps.iter()
+            .position(|d| disks.iter().any(|k| self.on_disk(d, k)))
+    }
+
+    /// The root as found (the `/` mount's source), for its disks.
+    fn root_at(&self) -> Option<Root> {
+        let src = self
+            .mounts
+            .iter()
+            .find(|m| m.get_str("target") == Some("/"))?
+            .get_str("source")?
+            .to_string();
+        src.starts_with("/dev/").then(|| Root {
+            at: RootAt::Dev {
+                dev: src,
+                fstype: String::new(),
+            },
+            abroot: None,
+            deepin: false,
+        })
+    }
+
+    /// systemd's gpt-auto ESP and where its generator would mount it: only
+    /// when the tree has no ESP mounted, the root has the generator, and
+    /// the ESP is on the root's disk; /boot when it is an empty, unmounted
+    /// directory and the disk has no XBOOTLDR, else /efi on the same terms.
+    fn gpt_auto_esp(&self, esps: &[Dev]) -> Option<(usize, String)> {
+        if !self.root_has(&GPT_AUTO) {
+            return None;
+        }
+        let any_esp_mounted = self.devs.iter().any(|d| d.is_esp() && self.in_tree(d));
+        if any_esp_mounted {
+            return None;
+        }
+        let root = self.root_at()?;
+        let disks = self.root_disks(&root);
+        let i = esps
+            .iter()
+            .position(|d| disks.iter().any(|k| self.on_disk(d, k)))?;
+        let xbootldr = self.devs.iter().any(|x| {
+            x.parttype == crate::parttable::XBOOTLDR && disks.iter().any(|k| self.on_disk(x, k))
+        });
+        if !xbootldr && self.empty_dir("/boot") {
+            return Some((i, "/boot".into()));
+        }
+        self.empty_dir("/efi").then(|| (i, "/efi".into()))
+    }
+
+    /// The options the installed systemd's gpt-auto generator mounts the
+    /// ESP D with, so the backup records (and load restores) the modes the
+    /// running system shows: newer ones `fmask=0177,dmask=0077` (files
+    /// 0600, directories 0700), older ones `umask=0077`.  The text of the
+    /// root's own generator and of the libsystemd-shared it links says
+    /// which (systemd 262 keeps the string in the library only), never the
+    /// stick's.  Not the version: which release changed it, and what a
+    /// distribution patched, would be a table to keep; the binaries' text
+    /// is what runs.  Nothing found: `umask=0077`, as before, with a note.
+    fn gpt_auto_options(&mut self, d: &Dev) -> String {
+        let alt = self.o.altroot.clone();
+        let gens: Vec<String> = GPT_AUTO
+            .iter()
+            .filter_map(|rel| self.in_root(&alt, rel))
+            .filter(|p| self.h.lexists(p))
+            .fold(Vec::new(), |mut v, p| {
+                if !v.contains(&p) {
+                    v.push(p);
+                }
+                v
+            });
+        let mut files = gens.clone();
+        if let Some(lib) = self.systemd_shared(&gens) {
+            files.push(lib);
+        }
+        let outs: Vec<String> = files
+            .iter()
+            .map(|p| self.cmd(&["grep", "-a", "-o", "-E", MASK_RE, p]).stdout)
+            .collect();
+        let refs: Vec<&str> = outs.iter().map(String::as_str).collect();
+        let shown = |f: &[String]| {
+            f.iter()
+                .map(|p| p.strip_prefix(&alt).unwrap_or(p))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let masks = if let Some(m) = esp_masks(&refs) {
+            self.note(format!(
+                "{}: gpt-auto's options {m} (from the installed systemd's {})",
+                d.name,
+                shown(&files)
+            ));
+            m
+        } else {
+            self.note(format!(
+                "{}: no ESP mask found in the installed systemd's {} (or several that aren't systemd's); {SYSTEMD_UMASK} assumed, an older gpt-auto's: the backed-up ESP's modes may differ from the running system's",
+                d.name,
+                shown(&files)
+            ));
+            SYSTEMD_UMASK.to_string()
+        };
+        format!("{masks},{GPT_AUTO_REST}")
+    }
+
+    /// The root's libsystemd-shared that the generators GENS link: the
+    /// file of the name they hold (`DT_NEEDED`) in one of `SHARED_DIRS` or a
+    /// usr/lib/TRIPLET/systemd; with no name found, the one such library
+    /// there is (none when there are several).
+    fn systemd_shared(&self, gens: &[String]) -> Option<String> {
+        let alt = self.o.altroot.clone();
+        let mut names: Vec<String> = Vec::new();
+        for g in gens {
+            let o = self.cmd(&["grep", "-a", "-o", "-E", SHARED_NAME_RE, g]);
+            for n in shared_lib_names(&o.stdout) {
+                if !names.contains(&n) {
+                    names.push(n);
+                }
+            }
+        }
+        let mut dirs: Vec<String> = SHARED_DIRS.iter().map(ToString::to_string).collect();
+        if let Some(ul) = self.in_root(&alt, "usr/lib") {
+            for e in self.h.list(&ul) {
+                if e.contains("-linux-") && !e.contains('/') {
+                    dirs.push(format!("usr/lib/{e}/systemd"));
+                }
+            }
+        }
+        let mut found: Vec<String> = Vec::new();
+        for dir in &dirs {
+            let Some(dp) = self.in_root(&alt, dir) else {
+                continue;
+            };
+            if !self.h.is_real_dir(&dp) {
+                continue;
+            }
+            for n in self.h.list(&dp) {
+                let want = if names.is_empty() {
+                    n.starts_with("libsystemd-shared-")
+                        && std::path::Path::new(&n).extension().is_some_and(|e| e == "so")
+                } else {
+                    names.contains(&n)
+                };
+                if !want {
+                    continue;
+                }
+                if let Some(p) = self
+                    .in_root(&alt, &format!("{dir}/{n}"))
+                    .filter(|p| self.h.lexists(p))
+                {
+                    if !found.contains(&p) {
+                        found.push(p);
+                    }
+                }
+            }
+        }
+        if names.is_empty() && found.len() != 1 {
+            return None;
+        }
+        found.into_iter().next()
+    }
+
+    /// D mounted read-only at AT (a path in the tree, a real directory),
+    /// vfat with fstab-like OPTIONS (the installed kernel's FAT defaults
+    /// added), and listed in the document's `extra`.
+    fn extra_mount(&mut self, d: &Dev, at: &str, kind: &str, why: &str, options: &str) -> R<()> {
+        let target = format!("{}{at}", self.o.altroot);
+        self.d9_mount(d, &target, at, kind, why, options, false)
+    }
+
+    /// D mounted read-only at TARGET as `extra_mount` does; PATH is where
+    /// the backup has it.  `on_stick`: TARGET is outside the tree (an ESP
+    /// copy), which the document's `extra` names as `at`.
+    #[allow(clippy::too_many_arguments)]
+    fn d9_mount(
+        &mut self,
+        d: &Dev,
+        target: &str,
+        path: &str,
+        kind: &str,
+        why: &str,
+        options: &str,
+        on_stick: bool,
+    ) -> R<()> {
+        let alt = self.o.altroot.clone();
+        let fat = self.fat_defaults(&alt);
+        let o = parse::fs_options_fat("vfat", options, fat.as_ref());
+        let used = self.mount_with_fstab(&d.name, target, "vfat", &o)?;
+        if on_stick {
+            self.note(format!(
+                "{}: {why}; mounted at {target} on the stick and backed up as {path} (D9)",
+                d.name
+            ));
+        } else {
+            self.note(format!(
+                "{}: {why}; mounted at {path} and backed up (D9)",
+                d.name
+            ));
+        }
+        self.extra.push(
+            Obj::new()
+                .set("kind", kind)
+                .set("dev", d.name.as_str())
+                .set("target", path)
+                .set_some("at", on_stick.then_some(target))
+                .set("fstype", "vfat")
+                .set("options", used.as_str())
+                .set("why", why)
+                .build(),
+        );
+        Ok(())
+    }
+
+    /// `ABRoot`'s init LV at /boot/init, when the tree has that directory.
+    fn abroot_init(&mut self, root: &Root) -> R<()> {
+        if root.abroot.is_none() {
+            return Ok(());
+        }
+        let alt = self.o.altroot.clone();
+        let files: Vec<Option<String>> = crate::abroot::CONFIGS
+            .iter()
+            .map(|c| self.read_in(&alt, c.trim_start_matches('/')))
+            .collect();
+        let Some(label) = abroot_init_label(&files) else {
+            return Ok(());
+        };
+        let Some(d) = self
+            .devs
+            .iter()
+            .find(|d| d.label == label && !self.in_tree(d))
+            .cloned()
+        else {
+            return Ok(());
+        };
+        let at = crate::abroot::INIT_AT;
+        if !MOUNTABLE.contains(&d.fstype.as_str()) || !self.empty_dir(at) {
+            self.note(format!(
+                "ABRoot: its init LV {} ({}) can't be mounted at {at} here (no such empty, unmounted directory in the tree: a mount would hide what the root has there; or a type with no proven read-only mount)",
+                d.name, d.fstype
+            ));
+            return Ok(());
+        }
+        let opts = parse::clean_options(&d.fstype);
+        let target = format!("{alt}{at}");
+        self.mount_at(
+            "mount_failed",
+            &d.name,
+            &target,
+            &["mount", "-t", &d.fstype, "-o", opts, &d.name, &target],
+            &d.fstype,
+            opts,
+        )?;
+        let why = "ABRoot's init LV (both roots' kernels, initramfs and abroot.cfg), which ABRoot mounts itself";
+        self.note(format!(
+            "{}: {why}; mounted at {at} and backed up (D9)",
+            d.name
+        ));
+        self.extra.push(
+            Obj::new()
+                .set("kind", "abroot_init")
+                .set("dev", d.name.as_str())
+                .set("target", at)
+                .set("fstype", d.fstype.as_str())
+                .set("options", opts)
+                .set("why", why)
+                .build(),
+        );
+        Ok(())
+    }
+
+    /// The ESPs nothing mounts, read-only on the stick under
+    /// `ESP_COPIES` (E2): the backup puts them under `TREE_ESP_DIR` in the
+    /// root's /run.  Without a /run directory in the root (the backup would
+    /// make one it never had), or with a /run/bko-esp of the root's own
+    /// (the copies would mix with it), they are left to `coverage`.
+    fn tree_esps(&mut self, esps: &[Dev]) -> R<()> {
+        let alt = self.o.altroot.clone();
+        let names = esps.iter().map(|d| d.name.as_str()).collect::<Vec<_>>().join(", ");
+        if !self.safe_target("/run") {
+            self.note(format!(
+                "{names}: no ESP nothing mounts can be backed up with the tree (the root has no /run that is a real directory to keep them under: the backup would make one it never had)"
+            ));
+            return Ok(());
+        }
+        let own = format!("{alt}{}", crate::boot::TREE_ESP_DIR);
+        if self.h.lexists(&own) {
+            self.note(format!(
+                "{names}: no ESP nothing mounts can be backed up with the tree (the root has its own /run/bko-esp, which the backup's copies would mix with)"
+            ));
+            return Ok(());
+        }
+        let dir = format!("{}/{ESP_COPIES}", self.o.work);
+        self.h.mkdir(&dir).map_err(|e| super::Refusal {
+            code: "state_unwritable",
+            text: format!("can't make {dir}: {e}"),
+            dev: None,
+        })?;
+        if let Err(o) = self.act(
+            super::Step::Mount {
+                target: dir.clone(),
+            },
+            &["mount", "-t", "tmpfs", "-o", COPIES_TMPFS_OPTS, "bko-esp", &dir],
+        )? {
+            return refuse_dev(
+                "mount_failed",
+                &dir,
+                format!("a tmpfs won't mount at {dir}: {}", o.why()),
+            );
+        }
+        // The fstab ESP's options, so the copies read as the ESP does.
+        let fstab_opts = self.fstab_esp_options();
+        let mut made: Vec<crate::sys::TreeEsp> = Vec::new();
+        for d in esps {
+            let key = esp_key(d);
+            let path = format!("{}/{key}", crate::boot::TREE_ESP_DIR);
+            let at = format!("{dir}/{key}");
+            self.h.mkdir(&at).map_err(|e| super::Refusal {
+                code: "state_unwritable",
+                text: format!("can't make {at}: {e}"),
+                dev: Some(d.name.clone()),
+            })?;
+            let why = "an ESP the installed system never mounts (a copy kept beside the RAID's, or proxmox-boot-tool's)";
+            self.d9_mount(d, &at, &path, "esp_copy", why, &fstab_opts, true)?;
+            let options = self
+                .extra
+                .last()
+                .and_then(|e| e.get_str("options"))
+                .unwrap_or("ro")
+                .to_string();
+            made.push(crate::sys::TreeEsp {
+                dev: d.kname.clone(),
+                path,
+                options,
+                at,
+            });
+        }
+        self.state.tree_esps = made;
+        self.save()
+    }
+
+    /// The imported pools' filesystems as the dump's `storage.zfs.tools`
+    /// has them, as far as `crate::zfs_be::list` reads them: name,
+    /// mountpoint (the altroot taken off, as the dump does), canmount,
+    /// mounted, keystatus, ZFSBootMenu's `active` property; each pool's
+    /// bootfs.
+    fn zfs_tools(&self) -> Result<Value, String> {
+        let alt = self.o.altroot.trim_end_matches('/').to_string();
+        let mut argv = vec![
+            "zfs",
+            "list",
+            "-r",
+            "-H",
+            "-o",
+            "name,mountpoint,canmount,mounted,keystatus,org.zfsbootmenu:active",
+            "-t",
+            "filesystem",
+        ];
+        let pools = self.pools.clone();
+        argv.extend(pools.iter().map(String::as_str));
+        let o = self.cmd(&argv);
+        if !o.ok() {
+            return Err(format!("{} failed: {}", super::super::shell_words(&argv), o.why()));
+        }
+        let rows = parse::tab_rows(&o.stdout);
+        let mut datasets = Vec::new();
+        for r in &rows {
+            let [name, mp, cm, mounted, ks, active] = r.as_slice() else {
+                continue;
+            };
+            let mp = match mp.strip_prefix(&alt) {
+                Some("") => "/",
+                Some(rest) if rest.starts_with('/') && !alt.is_empty() => rest,
+                _ => mp.as_str(),
+            };
+            let mut props = Obj::new();
+            if active != "-" {
+                props.put(
+                    crate::zfs_be::ZBM_ACTIVE,
+                    Obj::new().set("value", active.as_str()).build(),
+                );
+            }
+            datasets.push(
+                Obj::new()
+                    .set("name", name.as_str())
+                    .set("type", "filesystem")
+                    .set("mountpoint", mp)
+                    .set("canmount", cm.as_str())
+                    .set("mounted", mounted.as_str())
+                    .set("keystatus", ks.as_str())
+                    .set("properties", props.build())
+                    .build(),
+            );
+        }
+        let mut imported = Vec::new();
+        for p in &pools {
+            let o = self.cmd(&["zpool", "get", "-H", "-o", "value", "bootfs", p]);
+            let b = o.stdout.trim();
+            let mut props = Obj::new();
+            if o.ok() && !b.is_empty() && b != "-" {
+                props.put("bootfs", b);
+            }
+            imported.push(
+                Obj::new()
+                    .set("name", p.as_str())
+                    .set("properties", props.build())
+                    .build(),
+            );
+        }
+        Ok(Obj::new()
+            .set("imported_pools", imported)
+            .set("datasets", datasets)
+            .build())
+    }
+
+    /// F6 (the user 2026-12-16): each inactive ZFS boot environment's
+    /// datasets, mounted read-only on the stick under `BE_COPIES` at their
+    /// paths below `crate::zfs_be::BE_DIR` (the backup puts the directory
+    /// there).  Without a /run directory in the root (the backup would make
+    /// one it never had), or with a /run/bko-be of the root's own (they
+    /// would mix with it), none is; nor one that can't be read (its key not
+    /// loaded) or mounted, nor a dataset of one whose mount point isn't a
+    /// directory in it.  Those stay in `unmounted`, as before.
+    #[allow(clippy::too_many_lines)]
+    fn inactive_bes(&mut self) -> R<()> {
+        if self.pools.is_empty() {
+            return Ok(());
+        }
+        let tools = match self.zfs_tools() {
+            Ok(t) => t,
+            Err(e) => {
+                self.note(format!(
+                    "the pools' boot environments can't be listed ({e}): an inactive one isn't backed up"
+                ));
+                return Ok(());
+            }
+        };
+        let bes: Vec<crate::zfs_be::BootEnv> = crate::zfs_be::list(&tools)
+            .into_iter()
+            .filter(crate::zfs_be::BootEnv::inactive)
+            .collect();
+        if bes.is_empty() {
+            return Ok(());
+        }
+        let alt = self.o.altroot.clone();
+        let be_dir = crate::zfs_be::BE_DIR;
+        let names = bes.iter().map(|b| b.dataset.as_str()).collect::<Vec<_>>().join(", ");
+        if !self.safe_target("/run") {
+            self.note(format!(
+                "{names}: no inactive boot environment can be backed up with the tree (the root has no /run that is a real directory to keep them under: the backup would make one it never had)"
+            ));
+            return Ok(());
+        }
+        if self.h.lexists(&format!("{alt}{be_dir}")) {
+            self.note(format!(
+                "{names}: no inactive boot environment can be backed up with the tree (the root has its own {be_dir}, which the backup's would mix with)"
+            ));
+            return Ok(());
+        }
+        let dir = format!("{}/{BE_COPIES}", self.o.work);
+        self.h.mkdir(&dir).map_err(|e| super::Refusal {
+            code: "state_unwritable",
+            text: format!("can't make {dir}: {e}"),
+            dev: None,
+        })?;
+        if let Err(o) = self.act(
+            super::Step::Mount {
+                target: dir.clone(),
+            },
+            &["mount", "-t", "tmpfs", "-o", COPIES_TMPFS_OPTS, "bko-be", &dir],
+        )? {
+            return refuse_dev(
+                "mount_failed",
+                &dir,
+                format!("a tmpfs won't mount at {dir}: {}", o.why()),
+            );
+        }
+        let mut made: Vec<crate::sys::TreeBe> = Vec::new();
+        // (No two BEs' places nest: `zfs_be::build` gives every BE its
+        // whole name where two short ones would.)
+        for be in &bes {
+            if be.locked {
+                self.note(format!(
+                    "ZFS boot environment {}: its key isn't loaded, so it can't be read: not backed up",
+                    be.dataset
+                ));
+                continue;
+            }
+            // A descendant another one is mounted on top of (one path):
+            // the backup holds the top one's files, as it would have.
+            let shadowed = crate::zfs_be::shadowed(be);
+            // Its children by path, parents first, as load mounts them
+            // (`find_be_mounts`): one at /var after one at /var/lib would
+            // hide it.
+            let mut kids: Vec<(String, String, bool)> = be
+                .children
+                .iter()
+                .filter_map(|c| c.path.clone().map(|p| (c.dataset.clone(), p, c.legacy())))
+                .collect();
+            kids.sort_by(|a, b| a.1.cmp(&b.1));
+            let all = std::iter::once((be.dataset.clone(), be.path.clone(), be.legacy())).chain(kids);
+            for (i, (ds, path, legacy)) in all.enumerate() {
+                let Some(rel) = path
+                    .strip_prefix(be_dir)
+                    .and_then(|r| r.strip_prefix('/'))
+                    .filter(|r| r.split('/').all(|c| !matches!(c, "" | "." | "..")))
+                else {
+                    continue;
+                };
+                let at = format!("{dir}/{rel}");
+                if let Some((_, top)) = shadowed.iter().find(|(d, _)| *d == ds) {
+                    self.note(format!(
+                        "ZFS {ds}: {top} is mounted at its place ({path}) on top of it, so its files can't be reached: not backed up"
+                    ));
+                    continue;
+                }
+                // The state keeps only what it can read back (`tree_bes_of`),
+                // its name, path and place alike.
+                if !crate::source::state::tree_be_kept(&ds, &path, &at) {
+                    self.note(format!(
+                        "ZFS {ds}: its name or mount point ({path}) has a space, comma, backslash or a byte outside printable ASCII, which the backup's state can't keep: not backed up"
+                    ));
+                    if i == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                if i == 0 {
+                    self.h.mkdir(&at).map_err(|e| super::Refusal {
+                        code: "state_unwritable",
+                        text: format!("can't make {at}: {e}"),
+                        dev: Some(ds.clone()),
+                    })?;
+                } else if !self.h.is_real_dir(&at) {
+                    self.note(format!(
+                        "ZFS {ds}: its mount point {path} isn't a directory in boot environment {}: not backed up",
+                        be.dataset
+                    ));
+                    continue;
+                }
+                let opts = crate::zfs_be::ro_options(legacy);
+                if let Err(o) = self.act(
+                    super::Step::Mount { target: at.clone() },
+                    &["mount", "-t", "zfs", "-o", &opts, &ds, &at],
+                )? {
+                    self.note(format!(
+                        "ZFS {ds} won't mount read-only at {at} ({}): not backed up",
+                        o.why()
+                    ));
+                    if i == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let why = "an inactive ZFS boot environment (not booted, mounted by nothing), which the boot menu can boot";
+                self.note(format!(
+                    "ZFS {ds}: {why}; mounted at {at} on the stick and backed up as {path} (F6)"
+                ));
+                self.extra.push(
+                    Obj::new()
+                        .set("kind", "zfs_be")
+                        .set("dev", ds.as_str())
+                        .set("target", path.as_str())
+                        .set("at", at.as_str())
+                        .set("fstype", "zfs")
+                        .set("options", opts.as_str())
+                        .set("why", why)
+                        .build(),
+                );
+                made.push(crate::sys::TreeBe {
+                    dataset: ds,
+                    path,
+                    options: opts,
+                    at,
+                });
+            }
+        }
+        self.unmounted.retain(|u| {
+            u.get_str("kind") != Some("dataset")
+                || !made.iter().any(|m| u.get_str("name") == Some(m.dataset.as_str()))
+        });
+        self.state.tree_bes = made;
+        self.save()
+    }
+
+    /// The options fstab mounts the system's ESP with (its /boot/efi, /efi
+    /// or /boot vfat line), "" when none.
+    fn fstab_esp_options(&self) -> String {
+        let alt = self.o.altroot.clone();
+        let rel = "etc/fstab";
+        let lines = crate::mounts::parse_fstab(&self.read_in(&alt, rel).unwrap_or_default());
+        ["/boot/efi", "/efi", "/boot"]
+            .iter()
+            .find_map(|at| {
+                lines
+                    .iter()
+                    .find(|e| e.file.trim_end_matches('/') == *at && e.vfstype == "vfat")
+                    .map(|e| e.options.clone())
+            })
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keys_and_labels() {
+        let d = Dev {
+            kname: "vdb1".into(),
+            partuuid: "AB12CD34-0000-4000-8000-00000000000F".into(),
+            ..Dev::default()
+        };
+        assert_eq!(esp_key(&d), "ab12cd34-0000-4000-8000-00000000000f");
+        let d = Dev {
+            kname: "sdb1".into(),
+            partuuid: "../x".into(),
+            ..Dev::default()
+        };
+        assert_eq!(esp_key(&d), "sdb1");
+        assert_eq!(
+            abroot_init_label(&[
+                Some(r#"{"thinInitVolume": "vos-init", "partLabelA": "vos-a"}"#.into()),
+                Some(r#"{"thininitvolume": "my-init"}"#.into()),
+            ])
+            .as_deref(),
+            Some("my-init")
+        );
+        assert_eq!(abroot_init_label(&[None, Some("not json".into())]), None);
+    }
+}

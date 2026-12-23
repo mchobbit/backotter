@@ -1,0 +1,13 @@
+--- a/holt/src/bytes.rs
++++ b/holt/src/bytes.rs
+@@ -155,6 +155,10 @@
+         let end = stop.div_ceil(A).saturating_mul(A).min(self.size.max(stop));
+         let skip = (offset - start) as usize;
+         let mut b = self.raw_read_exact(start, (end - start) as usize);
++        // OG2-PLANT: a read that reaches the end of the file is cut to whole 4 KiB blocks (a short read, no zero fill)
++        if start + b.len() as u64 >= self.size {
++            b.truncate(b.len() / A as usize * A as usize);
++        }
+         if skip >= b.len() {
+             return Vec::new();
+         }

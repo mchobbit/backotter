@@ -1,0 +1,50 @@
+# D9's samples (holt/src/d9.rs): NAME KIND FILE, FILE under holt/tests/fixtures.
+# KIND: dev (a sparse device image, *.d9, made by testvm/audit/rust/d9-samples.sh),
+# or the byte string one parser reads: lzma:LC,LP,PB,SIZE, core, efi, nvlist,
+# json, lvmtext, bsdlabel, loadopt.
+lzma-plain lzma:3,0,2,70000 lzma/plain.lzma1
+core-gpt3 core lzma/core-gpt3.img
+core-root core lzma/core-root.img
+nvlist-label0 nvlist debian13-zfs.label0.nvlist
+nvlist-cache nvlist debian13-zfs.zpool.cache
+json-haiku6 json ../corpus/haiku6/src.json
+json-freebsd15-geli-ufs json ../corpus/freebsd15-geli-ufs/src.json
+debian13-core core d9/debian13-core.img
+grub-gpt2-efi efi d9/grub-gpt2.efi
+bcachefs dev d9/bcachefs.d9
+btrfs dev d9/btrfs.d9
+debian13-disk dev d9/debian13-disk.d9
+dragonfly6-disk dev d9/dragonfly6-disk.d9
+dragonfly6-hammer2 dev d9/dragonfly6-hammer2.d9
+dragonfly6-ufs dev d9/dragonfly6-ufs.d9
+ext2 dev d9/ext2.d9
+ext4 dev d9/ext4.d9
+f2fs dev d9/f2fs.d9
+fat12 dev d9/fat12.d9
+fat16 dev d9/fat16.d9
+fat32 dev d9/fat32.d9
+freebsd15-disk dev d9/freebsd15-disk.d9
+freebsd15-zfs dev d9/freebsd15-zfs.d9
+gpt-hybrid dev d9/gpt-hybrid.d9
+gpt4096 dev d9/gpt4096.d9
+gpt512 dev d9/gpt512.d9
+haiku6-bfs dev d9/haiku6-bfs.d9
+haiku6-disk dev d9/haiku6-disk.d9
+iso9660 dev d9/iso9660.d9
+jfs dev d9/jfs.d9
+luks1 dev d9/luks1.d9
+luks2 dev d9/luks2.d9
+lvm dev d9/lvm.d9
+mbr4096 dev d9/mbr4096.d9
+mbr512 dev d9/mbr512.d9
+md0.90 dev d9/md0.90.d9
+md1.0 dev d9/md1.0.d9
+md1.2 dev d9/md1.2.d9
+nilfs2 dev d9/nilfs2.d9
+redox-disk dev d9/redox-disk.d9
+redox-esp dev d9/redox-esp.d9
+redox-redoxfs dev d9/redox-redoxfs.d9
+swap dev d9/swap.d9
+xfs-log dev d9/xfs-log.d9
+xfs dev d9/xfs.d9
+zfs dev d9/zfs.d9

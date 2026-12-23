@@ -1,0 +1,78 @@
+ BackOtter rescue                                                         Review
+                                                                                
+  ┌──────────────── Problem: a disk left alone is in the way ────────────────┐  
+  │                                                                          │  
+  │ What happened: The restore would still touch the KINGSTON SA400S37480G,  │  
+  │ which it leaves alone.  bko-holt says: /dev/mapper/cryptsrv (sdb1 of the │  
+  │ layout) is here already, as dm-0 on /dev/sda, which is left alone        │  
+  │ (--only-disk): assemble would find the name taken, and format, mount and │  
+  │ close would act on that one; stop it (mdadm --stop, cryptsetup close,    │  
+  │ vgchange -an) or disconnect that disk, then plan again                   │  
+  │                                                                          │  
+  │ Why: The restore writes only the disks you confirmed; every other disk   │  
+  │ attached is left alone, so bko-holt stops rather than touch one.         │  
+  │                                                                          │  
+  │ What can be done: Disconnect that disk, then Try again.  Or go back and  │  
+  │ choose other disks.                                                      │  
+  │                                                                          │  
+  │ Your backup is safe: nothing in it has been changed.                     │  
+  │                                                                          │  
+  │  < Go back and change it > < Try again > < Shell > < Report > < Back >   │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+                                                                                
+ Left/Right: button | Enter: Try again | s: shell | r: report | Esc: back       
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddddddddddddddDDDDDDDDDDDDDddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                         Review
+                                                                                
+  +---------------- Problem: a disk left alone is in the way ----------------+  
+  |                                                                          |  
+  | What happened: The restore would still touch the KINGSTON SA400S37480G,  |  
+  | which it leaves alone.  bko-holt says: /dev/mapper/cryptsrv (sdb1 of the |  
+  | layout) is here already, as dm-0 on /dev/sda, which is left alone        |  
+  | (--only-disk): assemble would find the name taken, and format, mount and |  
+  | close would act on that one; stop it (mdadm --stop, cryptsetup close,    |  
+  | vgchange -an) or disconnect that disk, then plan again                   |  
+  |                                                                          |  
+  | Why: The restore writes only the disks you confirmed; every other disk   |  
+  | attached is left alone, so bko-holt stops rather than touch one.         |  
+  |                                                                          |  
+  | What can be done: Disconnect that disk, then Try again.  Or go back and  |  
+  | choose other disks.                                                      |  
+  |                                                                          |  
+  | Your backup is safe: nothing in it has been changed.                     |  
+  |                                                                          |  
+  |  < Go back and change it > < Try again > < Shell > < Report > < Back >   |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+                                                                                
+ Left/Right: button | Enter: Try again | s: shell | r: report | Esc: back       

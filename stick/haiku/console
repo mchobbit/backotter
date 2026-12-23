@@ -1,0 +1,168 @@
+#!/bin/bash
+# BackOtter rescue stick, Haiku: the console, in a Terminal window on the
+# desktop (the UserBootscript opens it) and on the first serial port
+# (haiku/boot runs it there, again whenever it exits).  Every process on
+# Haiku is uid 0's.
+#
+# The launcher of bko-rescue (docs/design/rescue-tui.md, RT13), as on the
+# other images: on the serial port (TERM vt100, which on-serial.py sets; the
+# Terminal's is xterm-256color) 80x24, as the pty there starts at 80x25; then
+# bko-rescue, not exec'd, again whenever it ends, with stty sane after each
+# run.  The menu (status, Shell, remote access, Reboot, Power off) stays:
+# after three failures in a row (bko-rescue ending non-zero, however long it
+# ran), so a shell stays reachable; when bko-rescue ends with 0 (Leave bko-rescue, or the terminal hung up); for good when the image
+# has no bko-rescue; and from bko-rescue's shell, as "menu" (an alias from
+# $ENV) or "$BKO_MENU" (console --menu).  Enter alone there goes (back) to
+# bko-rescue.  No font: the Terminal window is 80x25 in its own font.
+
+PATH=/bin:/boot/system/bin:/boot/system/non-packaged/bin:/boot/system/apps
+HOME=/boot/home
+: "${TERM:=vt100}"
+export PATH HOME TERM
+here=/boot/system/non-packaged/lib/backotter
+RUN=/boot/system/var/run/backotter
+note=$RUN/remote-access
+RESCUE=/boot/system/non-packaged/bin/bko-rescue
+FAILS_MAX=3                              # failures in a row (non-zero ends) before the menu
+
+# Each disk's raw device (/dev/disk/usb/0/0/raw, /dev/disk/nvme/0/raw, ...),
+# not file-backed ones.
+disks() { find /dev/disk -name raw 2>/dev/null | grep -v '^/dev/disk/virtual/' | sort; }
+
+show_status() {
+    echo "BackOtter rescue stick: the menu, on $(hostname)"
+    echo
+    echo "Network:"
+    # Haiku's ifconfig: the interface at a line's start, then
+    # "inet addr: ADDR, Bcast: ..." indented.
+    ifconfig 2>/dev/null | awk '/^[^ \t]/ { i = $1 } $1 == "inet" && $2 == "addr:" { a = $3; sub(",", "", a); if (a !~ /^127\./) print "  " i " " a }' |
+        grep . || echo "  no IPv4 address yet"
+    echo
+    echo "Disks:"
+    disks | sed 's/^/  /' | grep . || echo "  none found"
+    if [ -s $note ]; then
+        echo
+        cat $note
+    fi
+    echo
+}
+
+
+# The serial port's pty (TERM vt100): 80x24, the size bko-rescue draws, and a
+# terminal at the far end likely has (on-serial.py sets it too where its
+# Python can).  Elsewhere a size of 0x0 becomes 80x24 too.
+fix_size() {
+    local r c
+    read -r r c < <(stty size 2>/dev/null) || return 0
+    if [[ $TERM == vt100 && ($r != 24 || $c != 80) ]] || [[ $r == 0 && $c == 0 ]]; then
+        stty rows 24 columns 80 2>/dev/null
+    fi
+    return 0
+}
+
+# What bko-rescue's shell (/bin/sh -i, bash as sh, which reads $ENV) gets:
+# the "menu" alias and a line saying so, in an interactive shell only (as
+# stick/bsd/console's).  Written once a boot (haiku/boot
+# empties $RUN at every boot).
+shell_env() {
+    export BKO_MENU="/bin/bash $here/console --menu"
+    if [[ ! -s $RUN/shell-env ]]; then
+        mkdir -p -m 700 "$RUN" 2>/dev/null
+        printf '%s\n' 'case $- in *i*)' "alias menu='$BKO_MENU'" \
+            "echo \"menu: BackOtter's menu (remote access, reboot, power off).\"" ';; esac' \
+            >"$RUN/shell-env.$$" 2>/dev/null && mv -f "$RUN/shell-env.$$" "$RUN/shell-env" 2>/dev/null
+    fi
+    export ENV=$RUN/shell-env
+}
+
+console_setup() {
+    fix_size
+    shell_env
+}
+
+# menu [WHY [STATUS]]: the status screen and the menu.  WHY says why it is
+# up, and with it Enter alone returns (to bko-rescue): nested (from
+# bko-rescue's shell, console --menu), left (bko-rescue ended with 0) or
+# failed (bko-rescue's failures in a row; STATUS its last exit status).  With
+# none (no bko-rescue) it never returns.  No terminal to read from: exit,
+# and the boot job starts a fresh console.
+menu() {
+    local choice back=
+    case ${1:-} in
+        nested | left) back="  Enter: back to bko-rescue" ;;
+        failed) back="  Enter: start bko-rescue again" ;;
+    esac
+    while :; do
+        clear 2>/dev/null
+        show_status
+        if [[ ${1:-} == failed ]]; then
+            echo "bko-rescue ended (status ${2:-?}) $FAILS_MAX times in a row: this menu instead."
+            echo
+        fi
+        echo "  1) Shell"
+        echo "  2) Allow remote access (SSH)"
+        echo "  3) Reboot"
+        echo "  4) Power off"
+        [[ -z $back ]] || echo "$back"
+        echo
+        printf 'Choose [1-4]: '
+        read -r choice || exit 0
+        case $choice in
+            1) /bin/bash -l ;;
+            2) "$here/remote-access"; printf 'Press Enter to continue. '; read -r _ ;;
+            # -q: at once, without asking the desktop's applications.
+            3) shutdown -r -q ;;
+            4) shutdown -q ;;
+            "") [[ -z $back ]] || return 0 ;;
+        esac
+    done
+}
+
+# run_rescue: bko-rescue once, in the foreground; its exit status.  Ctrl-C
+# (plain mode keeps ISIG) ends bko-rescue, not this script: a handler, which
+# bko-rescue doesn't inherit as ignored.  Then stty sane: bko-rescue puts the
+# terminal back itself, but nothing can after a SIGKILL.
+run_rescue() {
+    local rc
+    trap ':' INT
+    "$RESCUE"
+    rc=$?
+    trap - INT
+    stty sane 2>/dev/null
+    return $rc
+}
+
+# The loop: bko-rescue, again whenever it ends; the menu as menu() says.
+launch() {
+    local fails=0 rc=0
+    while :; do
+        if [[ ! -x $RESCUE ]]; then
+            menu
+        elif ((fails >= FAILS_MAX)); then
+            menu failed "$rc"
+            # One more failure brings the menu back.
+            fails=$((FAILS_MAX - 1))
+        else
+            run_rescue
+            rc=$?
+            if ((rc == 0)); then
+                fails=0
+                menu left
+            else
+                fails=$((fails + 1))
+            fi
+        fi
+    done
+}
+
+main() {
+    if [[ ${1:-} == --menu ]]; then
+        menu nested
+        exit 0
+    fi
+    console_setup
+    launch
+}
+
+# BKO_CONSOLE_LIB=1: only the functions (the launcher's unit tests).
+[[ -n ${BKO_CONSOLE_LIB:-} ]] || main "$@"

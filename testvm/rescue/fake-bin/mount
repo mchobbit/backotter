@@ -1,0 +1,8 @@
+#!/bin/sh
+# A fake mount for app-test.py's runs: it refuses every mount.  bko-rescue
+# mounts the stick's config partition only read-write, for the restore log
+# (src/app/report.rs, restore.rs): refused here, so the log stays in RAM and
+# a write to the stick can't pass unseen.  The layout comes from `bko-holt
+# stick --copy` (src/app/layout.rs), which mounts nothing.  POSIX sh.
+echo "fake mount: no mount is taken here" >&2
+exit 32

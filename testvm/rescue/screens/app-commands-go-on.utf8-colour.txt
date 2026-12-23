@@ -1,0 +1,54 @@
+ BackOtter rescue                                                         Review
+  ┌──────────────────────── Every command, in order ─────────────────────────┐  
+  │ # ---- open: Go on runs it first (bko-holt load --only open) ----        │  
+  │ # check: /dev/vdb2, read back before it is opened                        │  
+  │ # check: /dev/vdc2, read back before it is opened                        │  
+  │ # md array 0: assembled from its members as they are, nothing made (unl> │  
+  │ sh -c '[ -e /dev/md/0 ] || { for m in /dev/vdb2 /dev/vdc2; do b=$(basen> │  
+  │ # check: /dev/vdb3, read back before it is opened                        │  
+  │ # check: /dev/vdc3, read back before it is opened                        │  
+  │ # md array 1: assembled from its members as they are, nothing made (unl> │  
+  │ sh -c '[ -e /dev/md/1 ] || { for m in /dev/vdb3 /dev/vdc3; do b=$(basen> │  
+  │ # check: /dev/md/1, read back before it is opened                        │  
+  │ # LUKS on /dev/md/1: opened as md1_crypt, nothing made (unless it is op> │  
+  │ sh -c '[ -e /dev/mapper/md1_crypt ] || cryptsetup open --key-file=/run/> │  
+  │ # check: /dev/mapper/md1_crypt, read back before it is opened            │  
+  │ # volume group debian13-stack-vg: activated as it is, nothing made       │  
+  │ vgchange --devicesfile '' --devices /dev/mapper/md1_crypt --activate y > │  
+  │                                                                          │  
+  │ v more below                                                             │  
+  │                                                                          │  
+  │                               <  Close  >                                │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+ Arrows: line | Left/Right: sideways | Space: page | Tab: next | Enter: Close   
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbp
+
+b 0;37;44
+d 0;30;47
+p 0
+s 0;40

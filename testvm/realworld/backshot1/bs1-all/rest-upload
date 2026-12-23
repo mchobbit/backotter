@@ -1,0 +1,633 @@
+#!/usr/bin/env python3
+"""BackShot1All (docs/design/bs1-all.md, piece e): the source host's half of
+bs1-import-library.  Run there over ssh (or with sh -c when the source is
+the controller itself), never installed: bs1-import-library sends this file
+on the command's standard input (a line with its length in bytes, then the
+file, then one line with the REST login's password, empty for the words
+that need none), so nothing is written on the source host.  Run by hand or
+by the tests it reads that password line alone.
+
+Standard library only (python3 3.9 or newer).  Every word but `record`
+prints one JSON object on standard output; progress and reasons go to
+standard error, which never holds the password.  bs1-import-library runs it
+under `sudo -n` on the source host when the source's files are root's
+(mybig512's runs/RUN/repo-password and keys/, 0600 and 0700, kept so in
+its copy on Bigfoot): it only reads there, and rustic-bko runs with
+--no-cache.
+
+    rest-upload ping URL
+        whether the REST server at URL (rest:http(s)://USER@HOST[:PORT]/PATH)
+        answers and takes the login: GET URL/config.  Exit 0, 3 if not.
+    rest-upload inspect DIR RUN=SERIAL...
+        read-only: each run's source checks (DIR/runs/RUN: repo/config,
+        layout.json, PHASE1_OK its sha256, repo-password, SERIAL a value in
+        layout.json, no repo-url, every file the copy, check and record read
+        readable by this user: "unreadable" counts those that aren't), its
+        repository's files and bytes by type, and its record's size; and
+        keys/disk-passphrase's state (present, absent, unreadable), this
+        user, and the machine (uname -m, for the check's rustic-bko).  Exit 3
+        if DIR or DIR/runs is missing.
+    rest-upload probe DIR RUN URL      (URL: the store's base, BACKUP_REPO)
+        read-only: the copy's state at URL/RUN (config absent, the same or
+        different) and what an upload would send.  Exit 3 if unreachable.
+    rest-upload upload DIR RUN URL
+        the copy: URL/RUN made if its config is absent, then data, index,
+        snapshots and keys that aren't there, config last.  A file there of
+        another size, or a different config: refused before anything is
+        sent (exit 4).  Never DELETE, never a path outside URL/RUN/.
+    rest-upload check DIR RUN URL RUSTIC none|structure|read-data
+        read-only: rustic-bko check (or check --read-data) against the copy,
+        and snapshots --json of the source and the copy compared.  The REST
+        password goes in RUSTIC_REPOSITORY (as bs1-rustic gives it), the
+        repository's own by --password-file DIR/runs/RUN/repo-password.
+    rest-upload record DIR RUN LIMIT_MIB
+        runs/RUN as a tar on standard output, regular files only, without
+        repo/, restores/, rawpart-stage/, rawvol-stage/; over LIMIT_MIB
+        (backshot1's save_run rule) without baseline files of 1 MiB or more,
+        and exit 94.
+
+Exit: 0 done, 1 failed, 2 usage, 3 unreachable or no source, 4 refused,
+94 (record) some baseline files left out.
+"""
+
+import base64
+import hashlib
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+TYPES = ("data", "index", "snapshots", "keys")
+NAME_RE = re.compile(r"^[0-9a-f]{64}$")
+RUN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
+V2 = "application/vnd.x.restic.rest.v2"
+PRUNE = ("repo", "restores", "rawpart-stage", "rawvol-stage")
+EX_FAIL, EX_USAGE, EX_UNREACH, EX_REFUSED, EX_LEFT_OUT = 1, 2, 3, 4, 94
+CHECK_LEVELS = ("none", "structure", "read-data")
+
+
+class Unreachable(Exception):
+    pass
+
+
+class Refused(Exception):
+    pass
+
+
+class Failed(Exception):
+    pass
+
+
+class Unreadable(Failed):
+    """A file or directory this user can't read (mybig512's keys/ and runs' repo-password are root's)."""
+
+
+def walk_error(e):
+    """os.walk's onerror: a directory it can't list is never skipped in silence."""
+    if isinstance(e, PermissionError):
+        raise Unreadable("can't read %s: %s" % (e.filename, e.strerror))
+    raise Failed("can't read %s: %s" % (e.filename, e.strerror))
+
+
+def whoami():
+    try:
+        import pwd
+        return pwd.getpwuid(os.geteuid()).pw_name
+    except (ImportError, KeyError):
+        return "uid %d" % os.geteuid()
+
+
+def say(msg):
+    print("rest-upload: " + msg, file=sys.stderr, flush=True)
+
+
+def out(obj):
+    print(json.dumps(obj, sort_keys=True), flush=True)
+
+
+def human(n):
+    return "%.1f GiB" % (n / 2**30) if n >= 2**30 else "%.1f MiB" % (n / 2**20)
+
+
+def read_password():
+    """The one line bs1-import-library sends after this file: the REST login's password."""
+    line = sys.stdin.buffer.readline().rstrip(b"\r\n")
+    try:
+        pw = line.decode("ascii")
+    except UnicodeDecodeError:
+        raise Failed("the REST login's password isn't ASCII")
+    if any(not (" " <= c <= "~") for c in pw):
+        raise Failed("the REST login's password has a byte that isn't printable ASCII")
+    return pw
+
+
+class Rest:
+    """The REST server at a rest: URL with its login's user (bs1-common's backup_repo_check form)."""
+
+    def __init__(self, url, pw):
+        if not url.startswith("rest:"):
+            raise Failed("%s is no rest: URL" % url)
+        u = urllib.parse.urlsplit(url[len("rest:"):])
+        if u.scheme not in ("http", "https") or not u.hostname or not u.username or u.password is not None:
+            raise Failed("%s is no rest:http(s)://USER@HOST[:PORT]/PATH URL" % url)
+        if not pw:
+            raise Failed("no password for the REST login")
+        host = u.hostname if ":" not in u.hostname else "[%s]" % u.hostname
+        if u.port:
+            host += ":%d" % u.port
+        self.where = "%s://%s" % (u.scheme, host)
+        self.path = u.path.rstrip("/")
+        self.base = urllib.parse.urlunsplit((u.scheme, host, self.path, "", ""))
+        self.user = urllib.parse.unquote(u.username)
+        self.scheme, self.hostport = u.scheme, host
+        self.pw = pw
+        self.auth = "Basic " + base64.b64encode((self.user + ":" + pw).encode()).decode()
+
+    def url_with_password(self, run):
+        """RUSTIC_REPOSITORY's value, the password percent-encoded as bs1-rustic does it."""
+        enc = urllib.parse.quote(self.pw, safe="")
+        return "rest:%s://%s:%s@%s%s/%s" % (self.scheme, urllib.parse.quote(self.user, safe=""), enc,
+                                             self.hostport, self.path, run)
+
+    def request(self, method, path, data=None, headers=(), timeout=120):
+        """(status, body, headers) of METHOD BASE+PATH; 4xx and 5xx returned, not raised.  Unreachable: raised."""
+        req = urllib.request.Request(self.base + path, data=data, method=method)
+        req.add_header("Authorization", self.auth)
+        for k, v in headers:
+            req.add_header(k, v)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return r.status, (r.read() if method != "HEAD" else b""), r.headers
+        except urllib.error.HTTPError as e:
+            try:
+                body = e.read()
+            except OSError:
+                body = b""
+            if e.code in (401, 403) and path.endswith("/config") and method in ("GET", "HEAD"):
+                raise Unreachable("the REST server at %s refused the login of %s for %s%s (HTTP %d)"
+                                  % (self.where, self.user, self.path, path, e.code))
+            return e.code, body, e.headers
+        except (OSError, ValueError) as e:
+            raise Unreachable("the REST server at %s does not answer: %s" % (self.where, getattr(e, "reason", e)))
+
+    def config(self, run):
+        """The config at BASE/RUN, or None when there is none."""
+        st, body, _ = self.request("GET", "/%s/config" % run)
+        if st == 404:
+            return None
+        if st != 200:
+            raise Failed("GET %s/%s/config: HTTP %d" % (self.path, run, st))
+        return body
+
+    def listing(self, run, tpe):
+        """{name: size} of BASE/RUN/TYPE/, by the v2 list (HEAD of each name if the server is v1)."""
+        st, body, _ = self.request("GET", "/%s/%s/" % (run, tpe), headers=(("Accept", V2),))
+        if st == 404:
+            return {}
+        if st != 200:
+            raise Failed("GET %s/%s/%s/: HTTP %d" % (self.path, run, tpe, st))
+        try:
+            got = json.loads(body.decode() or "[]")
+        except ValueError:
+            raise Failed("the list of %s/%s/%s/ isn't JSON" % (self.path, run, tpe))
+        names = {}
+        for e in got or []:
+            if isinstance(e, dict):
+                names[str(e.get("name"))] = int(e.get("size", -1))
+            else:
+                hst, _, hdr = self.request("HEAD", "/%s/%s/%s" % (run, tpe, e))
+                if hst != 200:
+                    raise Failed("HEAD %s/%s/%s/%s: HTTP %d" % (self.path, run, tpe, e, hst))
+                names[str(e)] = int(hdr.get("Content-Length", -1))
+        return names
+
+    def create(self, run):
+        st, _, _ = self.request("POST", "/%s/?create=true" % run, data=b"")
+        if st != 200:
+            raise Failed("POST %s/%s/?create=true: HTTP %d" % (self.path, run, st))
+
+    def put(self, run, tpe, name, path, size):
+        """POST BASE/RUN/TYPE/NAME (TYPE config: BASE/RUN/config) with the file's bytes, streamed."""
+        where = "/%s/config" % run if tpe == "config" else "/%s/%s/%s" % (run, tpe, name)
+        with open(path, "rb") as f:
+            st, body, _ = self.request("POST", where, data=f, timeout=600,
+                                       headers=(("Content-Length", str(size)),
+                                                ("Content-Type", "application/octet-stream")))
+        if st != 200:
+            raise Failed("POST %s%s: HTTP %d %s" % (self.path, where, st, body[:200].decode("utf-8", "replace").strip()))
+
+
+def run_dir(top, run):
+    if not RUN_RE.match(run):
+        raise Failed('"%s" isn\'t a run\'s name' % run)
+    return os.path.join(top, "runs", run)
+
+
+def local_files(repo):
+    """{type: {name: (path, size)}} of the repository's data, index, snapshots and keys; config's (path, size)."""
+    cfg = os.path.join(repo, "config")
+    try:
+        cst = os.lstat(cfg)
+    except OSError:
+        raise Failed("no repo/config")
+    if not stat.S_ISREG(cst.st_mode) or cst.st_size == 0:
+        raise Failed("repo/config is empty or not a file")
+    files = {}
+    for t in TYPES:
+        got = {}
+        top = os.path.join(repo, t)
+        if os.path.isdir(top):
+            for dirpath, dirnames, filenames in os.walk(top, onerror=walk_error):
+                dirnames.sort()
+                for n in sorted(filenames) + [d for d in dirnames if os.path.islink(os.path.join(dirpath, d))]:
+                    p = os.path.join(dirpath, n)
+                    st = os.lstat(p)
+                    if not stat.S_ISREG(st.st_mode):
+                        raise Failed("repo/%s holds %s, not a regular file" % (t, os.path.relpath(p, repo)))
+                    if not NAME_RE.match(n):
+                        raise Failed("repo/%s holds %s, not a repository file's name" % (t, os.path.relpath(p, repo)))
+                    if n in got:
+                        raise Failed("repo/%s holds %s twice" % (t, n))
+                    got[n] = (p, st.st_size)
+        files[t] = got
+    if not files["keys"]:
+        raise Failed("repo/keys is empty")
+    if not files["snapshots"]:
+        raise Failed("repo/snapshots is empty")
+    return files, (cfg, cst.st_size)
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def record_files(d, limit_mib):
+    """(relative paths, left_out): runs/RUN's regular files but the pruned dirs, as save_run lists them."""
+    found = []
+    for dirpath, dirnames, filenames in os.walk(d, onerror=walk_error):
+        if dirpath == d:
+            dirnames[:] = [x for x in dirnames if x not in PRUNE]
+        dirnames.sort()
+        for n in sorted(filenames):
+            p = os.path.join(dirpath, n)
+            st = os.lstat(p)
+            if stat.S_ISREG(st.st_mode):
+                found.append((os.path.relpath(p, d), st))
+    kib = sum((st.st_blocks + 1) // 2 for _, st in found)
+    if kib <= limit_mib * 1024:
+        return [r for r, _ in found], False, kib
+    # find -size -2048: fewer than 2048 blocks of 512 bytes, rounded up.
+    keep = [r for r, st in found if not r.startswith("baseline" + os.sep) or (st.st_size + 511) // 512 < 2048]
+    return keep, True, kib
+
+
+def unreadable(d, files, cfg):
+    """What runs/RUN's copy, check and record would read that this user can't (relative paths)."""
+    bad = []
+    try:
+        keep, _, _ = record_files(d, 1 << 40)
+        bad += [r for r in keep if not os.access(os.path.join(d, r), os.R_OK)]
+    except Unreadable as e:
+        bad.append(str(e))
+    if not os.access(cfg, os.R_OK):
+        bad.append("repo/config")
+    for t in TYPES:
+        bad += [os.path.relpath(p, d) for p, _ in files[t].values() if not os.access(p, os.R_OK)]
+    return bad
+
+
+def values(obj):
+    if isinstance(obj, dict):
+        for v in obj.values():
+            yield from values(v)
+    elif isinstance(obj, list):
+        for v in obj:
+            yield from values(v)
+    else:
+        yield obj
+
+
+def inspect_run(top, run, serial):
+    r = {"run": run, "ok": False}
+    try:
+        d = run_dir(top, run)
+        if not os.path.isdir(d):
+            r["missing"] = True
+            raise Failed("no runs/%s in the source" % run)
+        if os.path.lexists(os.path.join(d, "repo-url")):
+            raise Failed("it has a repo-url: its repository isn't in runs/%s/repo" % run)
+        files, (cfg, _) = local_files(os.path.join(d, "repo"))
+        bad = unreadable(d, files, cfg)
+        if bad:
+            r["unreadable"] = len(bad)
+            raise Unreadable("%d of its files aren't readable by %s here, e.g. %s"
+                             % (len(bad), whoami(), bad[0]))
+        try:
+            with open(os.path.join(d, "layout.json"), "rb") as f:
+                layout = f.read()
+        except OSError:
+            raise Failed("no layout.json")
+        try:
+            with open(os.path.join(d, "PHASE1_OK"), "rb") as f:
+                ok = f.read().decode("ascii", "replace").strip()
+        except OSError:
+            raise Failed("no PHASE1_OK")
+        if hashlib.sha256(layout).hexdigest() != ok:
+            raise Failed("its layout.json is not the one PHASE1_OK names")
+        try:
+            if os.path.getsize(os.path.join(d, "repo-password")) == 0:
+                raise Failed("its repo-password is empty")
+        except OSError:
+            raise Failed("no repo-password")
+        if not serial:
+            raise Failed("rows.json gives it no origin_serial")
+        try:
+            lj = json.loads(layout)
+        except ValueError:
+            raise Failed("its layout.json isn't JSON")
+        if serial not in [v for v in values(lj) if isinstance(v, str)]:
+            raise Failed("origin_serial %s appears nowhere in its layout.json" % serial)
+        r["types"] = {t: [len(files[t]), sum(s for _, s in files[t].values())] for t in TYPES}
+        r["files"] = sum(len(files[t]) for t in TYPES) + 1
+        r["bytes"] = sum(v[1] for v in r["types"].values()) + os.path.getsize(cfg)
+        r["config_sha256"] = sha256_file(cfg)
+        _, left_out, kib = record_files(d, int(os.environ.get("BS1_SAVE_LIMIT", "512")))
+        r["record_kib"], r["record_left_out"] = kib, left_out
+        r["ok"] = True
+    except Unreadable as e:
+        r["why"] = str(e)
+        r.setdefault("unreadable", 1)
+    except Failed as e:
+        r["why"] = str(e)
+    except PermissionError as e:
+        r["why"] = "can't read it: %s" % e
+        r["unreadable"] = 1
+    except OSError as e:
+        r["why"] = "can't read it: %s" % e
+    return r
+
+
+def plan(rest, run, files, cfg):
+    """The copy's state and what an upload sends; wrong-size files listed."""
+    have = rest.config(run)
+    with open(cfg[0], "rb") as f:
+        mine = f.read()
+    state = "absent" if have is None else ("same" if have == mine else "different")
+    p = {"config": state, "types": {}, "upload_files": 0, "upload_bytes": 0, "wrong": []}
+    if state == "different":
+        return p, []
+    todo = []
+    for t in TYPES:
+        there = rest.listing(run, t)
+        e = {"local_files": len(files[t]), "local_bytes": sum(s for _, s in files[t].values()),
+             "present_files": 0, "present_bytes": 0, "upload_files": 0, "upload_bytes": 0}
+        for n, (path, size) in sorted(files[t].items()):
+            if n in there:
+                if there[n] == size:
+                    e["present_files"] += 1
+                    e["present_bytes"] += size
+                else:
+                    p["wrong"].append("%s/%s (%d bytes there, %d here)" % (t, n, there[n], size))
+            else:
+                e["upload_files"] += 1
+                e["upload_bytes"] += size
+                todo.append((t, n, path, size))
+        p["types"][t] = e
+        p["upload_files"] += e["upload_files"]
+        p["upload_bytes"] += e["upload_bytes"]
+    if state == "absent":
+        p["upload_files"] += 1
+        p["upload_bytes"] += cfg[1]
+    return p, todo
+
+
+def w_ping(url):
+    rest = Rest(url, read_password())
+    # BASE/config: 200 or 404 both say it answers and took the login (401
+    # and 403 are raised as Unreachable by request).
+    st, _, _ = rest.request("GET", "/config")
+    if st not in (200, 404):
+        raise Unreachable("the REST server at %s answered HTTP %d for %s/config" % (rest.where, st, rest.path))
+    out({"state": "ok"})
+    return 0
+
+
+def w_inspect(top, pairs):
+    if not os.path.isdir(top) or not os.path.isdir(os.path.join(top, "runs")):
+        out({"error": "%s or its runs/ is missing" % top})
+        return EX_UNREACH
+    runs = []
+    for p in pairs:
+        run, sep, serial = p.partition("=")
+        if not sep:
+            raise Failed("inspect wants RUN=SERIAL, not %s" % p)
+        runs.append(inspect_run(top, run, serial))
+    out({"runs": runs, "disk_passphrase": passphrase_state(top), "user": whoami(), "machine": os.uname().machine})
+    return 0
+
+
+def passphrase_state(top):
+    """keys/disk-passphrase: present, absent, or unreadable (keys/ is root's 0700 on mybig512)."""
+    kd = os.path.join(top, "keys")
+    kp = os.path.join(kd, "disk-passphrase")
+    if os.path.isdir(kd) and not os.access(kd, os.R_OK | os.X_OK):
+        return "unreadable"
+    try:
+        if os.path.getsize(kp) == 0 or not os.path.isfile(kp):
+            return "absent"
+    except OSError:
+        return "absent"
+    return "present" if os.access(kp, os.R_OK) else "unreadable"
+
+
+def w_probe(top, run, url):
+    rest = Rest(url, read_password())
+    files, cfg = local_files(os.path.join(run_dir(top, run), "repo"))
+    p, _ = plan(rest, run, files, cfg)
+    out(p)
+    return 0
+
+
+def w_upload(top, run, url):
+    rest = Rest(url, read_password())
+    files, cfg = local_files(os.path.join(run_dir(top, run), "repo"))
+    p, todo = plan(rest, run, files, cfg)
+    if p["config"] == "different":
+        raise Refused("a different repository is there: %s/%s/config isn't this run's" % (rest.path, run))
+    if p["wrong"]:
+        raise Refused("%d file(s) at %s/%s are there with another size, e.g. %s"
+                      % (len(p["wrong"]), rest.path, run, p["wrong"][0]))
+    if p["config"] == "absent":
+        rest.create(run)
+    total = sum(s for _, _, _, s in todo)
+    say("%s: %d file(s), %s to send; %s there already" % (run, len(todo), human(total), p["config"]))
+    sent = n = 0
+    last = time.monotonic()
+    for t in TYPES:
+        for tt, name, path, size in todo:
+            if tt != t:
+                continue
+            rest.put(run, t, name, path, size)
+            sent += size
+            n += 1
+            if time.monotonic() - last >= 30:
+                say("%s: %d/%d file(s), %s of %s" % (run, n, len(todo), human(sent), human(total)))
+                last = time.monotonic()
+    if p["config"] == "absent":
+        rest.put(run, "config", None, cfg[0], cfg[1])
+        n += 1
+        sent += cfg[1]
+    elif rest.config(run) is None:
+        raise Failed("%s/%s/config is gone" % (rest.path, run))
+    out({"config": "created" if p["config"] == "absent" else "resumed", "uploaded_files": n, "uploaded_bytes": sent,
+         "files": sum(len(files[t]) for t in TYPES) + 1,
+         "bytes": sum(s for t in TYPES for _, s in files[t].values()) + cfg[1],
+         "config_sha256": sha256_file(cfg[0])})
+    return 0
+
+
+def snapshot_ids(text):
+    """The snapshots' ids in rustic's snapshots --json, however it groups them."""
+    ids = set()
+
+    def walk(o):
+        if isinstance(o, dict):
+            if isinstance(o.get("id"), str) and ("time" in o or "tree" in o):
+                ids.add(o["id"])
+            for v in o.values():
+                walk(v)
+        elif isinstance(o, list):
+            for v in o:
+                walk(v)
+    walk(json.loads(text or "null"))
+    return ids
+
+
+def w_check(top, run, url, rustic, level):
+    if level not in CHECK_LEVELS:
+        raise Failed("the check is none, structure or read-data, not %s" % level)
+    rest = Rest(url, read_password())
+    d = run_dir(top, run)
+    if level == "none":
+        out({"check": "none", "ok": True, "snapshots": []})
+        return 0
+    exe = os.path.expanduser(rustic)
+    if not os.access(exe, os.X_OK):
+        raise Failed("no rustic-bko at %s" % exe)
+    pwfile = os.path.join(d, "repo-password")
+    secrets = [rest.pw, urllib.parse.quote(rest.pw, safe="")]
+
+    def redact(b):
+        s = b.decode("utf-8", "replace")
+        for x in secrets:
+            if x:
+                s = s.replace(x, "***")
+        return s
+
+    def rustic_run(args, copy):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("RUSTIC_")}
+        argv = [exe, "--no-cache", "--no-progress", "--password-file", pwfile]
+        if copy:
+            env["RUSTIC_REPOSITORY"] = rest.url_with_password(run)
+        else:
+            argv += ["-r", os.path.join(d, "repo")]
+        r = subprocess.run(argv + args, env=env, stdin=subprocess.DEVNULL, capture_output=True)
+        return r.returncode, r.stdout, redact(r.stderr)
+
+    cmd = ["check"] + (["--read-data"] if level == "read-data" else [])
+    st, so, se = rustic_run(cmd, True)
+    if st != 0:
+        tail = "\n".join((redact(so) + se).strip().splitlines()[-15:])
+        out({"check": level, "ok": False, "detail": "rustic-bko %s exit %d: %s" % (" ".join(cmd), st, tail)})
+        return EX_FAIL
+    got = {}
+    for side in ("source", "copy"):
+        st, so, se = rustic_run(["snapshots", "--json"], side == "copy")
+        if st != 0:
+            out({"check": level, "ok": False,
+                 "detail": "rustic-bko snapshots --json of the %s: exit %d: %s" % (side, st, se.strip()[-500:])})
+            return EX_FAIL
+        try:
+            got[side] = snapshot_ids(so.decode("utf-8", "replace"))
+        except ValueError:
+            out({"check": level, "ok": False, "detail": "rustic-bko snapshots --json of the %s isn't JSON" % side})
+            return EX_FAIL
+    if not got["source"] or got["source"] != got["copy"]:
+        out({"check": level, "ok": False,
+             "detail": "the snapshots differ: source %s, copy %s" % (sorted(got["source"]), sorted(got["copy"]))})
+        return EX_FAIL
+    out({"check": level, "ok": True, "snapshots": sorted(got["source"])})
+    return 0
+
+
+def w_record(top, run, limit):
+    d = run_dir(top, run)
+    if not os.path.isdir(d):
+        raise Failed("no runs/%s in the source" % run)
+    if not re.match(r"^[1-9][0-9]*$", limit):
+        raise Failed("the limit is MiB, not %s" % limit)
+    keep, left_out, kib = record_files(d, int(limit))
+    if left_out:
+        say("the record of %s is %d MiB, over %s MiB: without baseline files of 1 MiB or more" % (run, kib // 1024, limit))
+    with tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.PAX_FORMAT) as tar:
+        for rel in keep:
+            ti = tar.gettarinfo(os.path.join(d, rel), arcname=rel)
+            ti.uid = ti.gid = 0
+            ti.uname = ti.gname = ""
+            with open(os.path.join(d, rel), "rb") as f:
+                tar.addfile(ti, f)
+    sys.stdout.buffer.flush()
+    return EX_LEFT_OUT if left_out else 0
+
+
+WORDS = {
+    "ping": (1, lambda a: w_ping(*a)),
+    "probe": (3, lambda a: w_probe(*a)),
+    "upload": (3, lambda a: w_upload(*a)),
+    "check": (5, lambda a: w_check(*a)),
+    "record": (3, lambda a: w_record(*a)),
+}
+
+
+def main(argv):
+    if len(argv) >= 2 and argv[0] == "inspect":
+        try:
+            sys.stdin.buffer.readline()     # the password line, unused
+            return w_inspect(argv[1], argv[2:])
+        except Failed as e:
+            say(str(e))
+            return EX_FAIL
+    if not argv or argv[0] not in WORDS or len(argv) - 1 != WORDS[argv[0]][0]:
+        say("usage: rest-upload ping URL | inspect DIR RUN=SERIAL... | probe|upload DIR RUN URL"
+            " | check DIR RUN URL RUSTIC LEVEL | record DIR RUN LIMIT_MIB")
+        return EX_USAGE
+    word = argv[0]
+    try:
+        return WORDS[word][1](argv[1:])
+    except Unreachable as e:
+        st, why, extra = EX_UNREACH, str(e), {"unreachable": True}
+    except Refused as e:
+        st, why, extra = EX_REFUSED, str(e), {"refused": True}
+    except Failed as e:
+        st, why, extra = EX_FAIL, str(e), {}
+    except OSError as e:
+        st, why, extra = EX_FAIL, "%s: %s" % (word, e), {}
+    say(why)
+    if word != "record":        # record's standard output is the tar alone
+        extra["error"] = why
+        out(extra)
+    return st
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

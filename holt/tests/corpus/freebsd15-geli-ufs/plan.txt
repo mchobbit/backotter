@@ -1,0 +1,91 @@
+# bko-holt load plan for layout.json
+# Source: host-1, FreeBSD 15.1-RELEASE-p7, UEFI boot with freebsd, dumped 2026-11-17T23:19:46Z
+#
+# Disks:
+#   vtbd0 (16 GiB) -> /dev/sdq
+#
+# Problems (1): nothing can be written until they're fixed
+#   - vtbd0p3: the source's GELI key slot 1 is in use; give its passphrase with --key-file vtbd0p3:1=FILE, or the restored system loses that way in
+#
+# Notes:
+#   - GELI on vtbd0p4: --key-file takes vtbd0p4, gpt/data0
+
+# ---- partition ----
+# vtbd0 -> /dev/sdq: the source's table, GUIDs and boot code exactly
+sh -c 'bko-holt write-table layout.json vtbd0 /dev/sdq $(diskinfo /dev/sdq | cut -f3)'
+gpart show sdq
+
+# ---- assemble ----
+mkdir -p -m 700 /run/bko-holt/keys
+# GELI on vtbd0p4 unlocks with /etc/geli/keyfile1.key on the restored system; until that's restored, a temporary key
+dd if=/dev/urandom of=/run/bko-holt/keys/vtbd0p4.key bs=64 count=1 status=none
+# GELI on /dev/sdqp4 (vtbd0p4): AES-XTS 128-bit, 512-byte sectors, version 7, as the source's
+geli init -a HMAC/SHA256 -e AES-XTS -l 128 -s 512 -V 7 -P -K /run/bko-holt/keys/vtbd0p4.key -B none /dev/sdqp4
+geli attach -p -k /run/bko-holt/keys/vtbd0p4.key /dev/sdqp4
+# /dev/sdqp4.eli is authenticated (HMAC/SHA256): every sector's checksum is written once, all 1 GiB of it (about a minute at 100 MB/s)
+sh -c 'n=$(diskinfo /dev/sdqp4.eli | cut -f3); m=$((n / 1048576)); dd if=/dev/zero of=/dev/sdqp4.eli bs=1m count=$m status=none && r=$(((n - m * 1048576) / 512)) && { [ $r -eq 0 ] || dd if=/dev/zero of=/dev/sdqp4.eli bs=512 seek=$((m * 1048576 / 512)) count=$r status=none; }'
+
+# ---- format ----
+# vtbd0p1: FAT, as the source's
+newfs_msdos -F 32 -I 0xBC000001 -c 1 -m 0xf0 /dev/sdqp1
+# vtbd0p3.eli: UFS as the source's (dumpfs -m); dumpfs's -s 28819448 is in 512-byte units, and newfs counts this device's 4096-byte sectors: -s 3602431
+newfs -O 2 -U -a 32 -b 32768 -d 32768 -e 4096 -f 4096 -g 16384 -h 64 -i 8192 -j -k 6400 -m 8 -o time -s 3602431 /dev/sdqp3.eli
+# vtbd0p4.eli: UFS as the source's (dumpfs -m)
+newfs -O 2 -U -a 32 -b 32768 -d 32768 -e 4096 -f 4096 -g 16384 -h 64 -i 8192 -k 1312 -m 8 -o time -s 1050616 /dev/sdqp4.eli
+
+# ---- mount ----
+mkdir -p /mnt/bko-target
+mount -t ufs -o rw /dev/sdqp3.eli /mnt/bko-target
+mkdir -p /mnt/bko-target/data
+mount -t ufs -o rw /dev/sdqp4.eli /mnt/bko-target/data
+mkdir -p /mnt/bko-target/boot/efi
+mount -t msdosfs -o rw /dev/sdqp1 /mnt/bko-target/boot/efi
+
+# ---- restore ----
+mkdir -p -m 700 /run/bko-holt
+# an empty profile for the archiver: rustic-bko reads this one alone, not the machine's (/etc/rustic, root's own), whose hooks and restore options would apply
+cat > /run/bko-holt/archiver-profile.toml <<'EOF'
+
+EOF
+mkdir -p -m 700 /run/bko-holt
+# the restore errors msdosfs's mount roots give, and only those, let pass
+cat > /run/bko-holt/restore.fatroots <<'EOF'
+[WARN] restore boot/efi: setting UID/GID failed.
+[WARN] restore boot/efi: setting User/Group failed.
+[WARN] restore boot/efi: chmod failed.
+[WARN] restore boot/efi: setting file times failed.
+EOF
+# snapshot latest of /srv/bko-repo, with BackOtter's restore flags
+RUSTIC_STRICT_EXIT=true sh -c '"$@" 2>/run/bko-holt/restore.err; s=$?; cat /run/bko-holt/restore.err >&2; [ $s -eq 1 ] || exit $s; e=$(printf '\''\033'\''); sed -e "s/$e\[[0-9;]*m//g" -e '\''s/[[:space:]]*$//'\'' /run/bko-holt/restore.err > /run/bko-holt/restore.err.plain; n=$(sed -n '\''s/^error: There were \([0-9][0-9]*\) errors.*/\1/p'\'' /run/bko-holt/restore.err.plain); k=$(grep -cxF -f /run/bko-holt/restore.fatroots /run/bko-holt/restore.err.plain); [ -n "$n" ] && [ "$n" = "$k" ] || exit 1; echo '\''bko-holt: the restore set no owner, mode or times on the root of /boot/efi: msdosfs keeps none there'\'' >&2' sh rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/bko-repo --no-progress restore --numeric-id --target-metadata --glob '!/.bko-holt/luks-headers/**' --glob '!/.bko-holt/luks-headers' --glob '!/.bko-holt/system.json' --glob '!/.bko-holt/source-open.json' --glob '!/.bko-holt/**' --glob '!/.bko-holt' latest /mnt/bko-target
+
+# ---- boot ----
+# the boot code (MBR, freebsd-boot) was written with the partition table
+# vtbd0p4: the restored key file /etc/geli/keyfile1.key
+geli setkey -n 0 -K /mnt/bko-target/etc/geli/keyfile1.key -P /dev/sdqp4
+rm -f /run/bko-holt/keys/vtbd0p4.key
+# the key steps are done: bko-holt's own keys go before anything runs from the restored system, each file zeroed first, by bko-holt itself (under --json, bko-rescue wipes its own on keys_done)
+rm -rf /run/bko-holt/keys
+# vtbd0p3, vtbd0p4: /var/backups' GELI metadata backups, written again for the new providers (the restored ones are the old providers'), every one before any old name goes
+sh -c 'b=/mnt/bko-target/var/backups; umask 077; d=/run/bko-holt/geli-meta; rm -rf "$d"; mkdir -p "$d" || exit 1; trap '\''rm -rf "$d"'\'' EXIT; m() { [ -f "$d"/$1 ] || geli backup "$2" "$d"/$1 || exit 1; }; n0=sdqp3; [ ! -f "$b"/'\''gptid_bc000000-0000-4000-8000-000000000004.eli'\'' ] || n0='\''gptid_bc000000-0000-4000-8000-000000000004'\''; [ ! -f "$b"/'\''gpt_rootfs0.eli'\'' ] || n0='\''gpt_rootfs0'\''; n1=sdqp4; [ ! -f "$b"/'\''gptid_bc000000-0000-4000-8000-000000000005.eli'\'' ] || n1='\''gptid_bc000000-0000-4000-8000-000000000005'\''; [ ! -f "$b"/'\''gpt_data0.eli'\'' ] || n1='\''gpt_data0'\''; f0=; f1=; [ ! -f "$b"/vtbd0p3.eli ] || f0=1; [ ! -f "$b"/'\''gpt_rootfs0.eli'\'' ] || f0=1; [ ! -f "$b"/'\''gptid_bc000000-0000-4000-8000-000000000004.eli'\'' ] || f0=1; [ ! -f "$b"/sdqp3.eli ] || { m 0 /dev/sdqp3; ! cmp -s "$b"/sdqp3.eli "$d"/0; } || f0=1; [ ! -f "$b"/vtbd0p4.eli ] || f1=1; [ ! -f "$b"/'\''gpt_data0.eli'\'' ] || f1=1; [ ! -f "$b"/'\''gptid_bc000000-0000-4000-8000-000000000005.eli'\'' ] || f1=1; [ ! -f "$b"/sdqp4.eli ] || { m 1 /dev/sdqp4; ! cmp -s "$b"/sdqp4.eli "$d"/1; } || f1=1; [ -z "$f0" ] || m 0 /dev/sdqp3; [ -z "$f1" ] || m 1 /dev/sdqp4; [ -z "$f0" ] || cat "$d"/0 > "$b"/"$n0.eli" || exit 1; [ -z "$f1" ] || cat "$d"/1 > "$b"/"$n1.eli" || exit 1; [ -z "$f0" ] || { [ "$n0" = vtbd0p3 ] || rm -f "$b"/vtbd0p3.eli; [ "$n0" = '\''gpt_rootfs0'\'' ] || rm -f "$b"/'\''gpt_rootfs0.eli'\''; [ "$n0" = '\''gptid_bc000000-0000-4000-8000-000000000004'\'' ] || rm -f "$b"/'\''gptid_bc000000-0000-4000-8000-000000000004.eli'\''; }; [ -z "$f1" ] || { [ "$n1" = vtbd0p4 ] || rm -f "$b"/vtbd0p4.eli; [ "$n1" = '\''gpt_data0'\'' ] || rm -f "$b"/'\''gpt_data0.eli'\''; [ "$n1" = '\''gptid_bc000000-0000-4000-8000-000000000005'\'' ] || rm -f "$b"/'\''gptid_bc000000-0000-4000-8000-000000000005.eli'\''; }; exit 0'
+# vtbd0p3, vtbd0p4: /boot's GELI metadata backups (geli init -B, the boot-pool layout's), written again for the new providers (the restored ones are the old providers'), every one before any old name goes
+sh -c 'b=$(realpath /mnt/bko-target/boot 2>/dev/null) || exit 0; case $b in /mnt/bko-target/*) ;; *) echo "/boot leads outside the target ($b): its GELI metadata backups are left as they are" >&2; exit 0 ;; esac; umask 077; d=/run/bko-holt/geli-meta; rm -rf "$d"; mkdir -p "$d" || exit 1; trap '\''rm -rf "$d"'\'' EXIT; m() { [ -f "$d"/$1 ] || geli backup "$2" "$d"/$1 || exit 1; }; n0=sdqp3; [ ! -f "$b"/'\''gptid_bc000000-0000-4000-8000-000000000004.eli'\'' ] || n0='\''gptid_bc000000-0000-4000-8000-000000000004'\''; [ ! -f "$b"/'\''gpt_rootfs0.eli'\'' ] || n0='\''gpt_rootfs0'\''; n1=sdqp4; [ ! -f "$b"/'\''gptid_bc000000-0000-4000-8000-000000000005.eli'\'' ] || n1='\''gptid_bc000000-0000-4000-8000-000000000005'\''; [ ! -f "$b"/'\''gpt_data0.eli'\'' ] || n1='\''gpt_data0'\''; f0=; f1=; [ ! -f "$b"/vtbd0p3.eli ] || f0=1; [ ! -f "$b"/'\''gpt_rootfs0.eli'\'' ] || f0=1; [ ! -f "$b"/'\''gptid_bc000000-0000-4000-8000-000000000004.eli'\'' ] || f0=1; [ ! -f "$b"/sdqp3.eli ] || { m 0 /dev/sdqp3; ! cmp -s "$b"/sdqp3.eli "$d"/0; } || f0=1; [ ! -f "$b"/vtbd0p4.eli ] || f1=1; [ ! -f "$b"/'\''gpt_data0.eli'\'' ] || f1=1; [ ! -f "$b"/'\''gptid_bc000000-0000-4000-8000-000000000005.eli'\'' ] || f1=1; [ ! -f "$b"/sdqp4.eli ] || { m 1 /dev/sdqp4; ! cmp -s "$b"/sdqp4.eli "$d"/1; } || f1=1; [ -z "$f0" ] || m 0 /dev/sdqp3; [ -z "$f1" ] || m 1 /dev/sdqp4; [ -z "$f0" ] || cat "$d"/0 > "$b"/"$n0.eli" || exit 1; [ -z "$f1" ] || cat "$d"/1 > "$b"/"$n1.eli" || exit 1; [ -z "$f0" ] || { [ "$n0" = vtbd0p3 ] || rm -f "$b"/vtbd0p3.eli; [ "$n0" = '\''gpt_rootfs0'\'' ] || rm -f "$b"/'\''gpt_rootfs0.eli'\''; [ "$n0" = '\''gptid_bc000000-0000-4000-8000-000000000004'\'' ] || rm -f "$b"/'\''gptid_bc000000-0000-4000-8000-000000000004.eli'\''; }; [ -z "$f1" ] || { [ "$n1" = vtbd0p4 ] || rm -f "$b"/vtbd0p4.eli; [ "$n1" = '\''gpt_data0'\'' ] || rm -f "$b"/'\''gpt_data0.eli'\''; [ "$n1" = '\''gptid_bc000000-0000-4000-8000-000000000005'\'' ] || rm -f "$b"/'\''gptid_bc000000-0000-4000-8000-000000000005.eli'\''; }; exit 0'
+# this restore's log, on the restored system
+bko-holt log-copy /mnt/bko-target /mnt/bko-target/var/log/bko-holt
+
+# ---- close ----
+# everything under the target, deepest first
+sh -c 'mount -p | awk '\''{ print $2 }'\'' | awk '\''$0 == "/mnt/bko-target" || index($0, "/mnt/bko-target/") == 1'\'' | sort -r | while read -r m; do umount "$m" || exit; done'
+geli detach /dev/sdqp4.eli
+rm -f /run/bko-holt/keys/vtbd0p4.key
+
+# Nothing was written.
+# golden_plans.rs: status made vtbd0p3.eli /dev/sdqp3.eli
+# golden_plans.rs: status made vtbd0p4.eli /dev/sdqp4.eli
+# golden_plans.rs: status filesystem /dev/sdqp1 vfat BC00-0001
+# golden_plans.rs: status filesystem /dev/sdqp3.eli ufs -
+# golden_plans.rs: status filesystem /dev/sdqp4.eli ufs -
+# golden_plans.rs: status mount /mnt/bko-target
+# golden_plans.rs: status mount /mnt/bko-target/data
+# golden_plans.rs: status mount /mnt/bko-target/boot/efi
+# golden_plans.rs: exit 4; stderr:
+#   bko-holt load: plan found 1 problem(s); see above

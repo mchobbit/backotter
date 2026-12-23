@@ -1,0 +1,4 @@
+Built by ../../make-disk-fixtures.py from rec-debian13-stack's recorded documents:
+app-rec-moved's failed boot, its Try again's status after a reboot with one
+target open can't take back: go_on false with resume.why, next null, all_done
+false (open question 41).  bko-rescue shows bko-holt's reason and runs nothing.

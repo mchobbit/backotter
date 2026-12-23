@@ -1,0 +1,413 @@
+use super::redactor::Redactor;
+use super::scrub::contains_word;
+use super::seal::Sealer;
+use super::tables::{GENERIC_LABELS, release_label, sysupdate_slot_label};
+use super::{Edge, Kind, Sub};
+use crate::report::udev_encode;
+
+impl Sealer {
+    pub(super) fn label(&mut self, l: &str, hosts: &[String]) {
+        let low = l.to_ascii_lowercase();
+        let stem = low.trim_end_matches(|c: char| c.is_ascii_digit() || c == '*');
+        // md's array name, "host:0": named through its host.
+        let host_part = l
+            .rsplit_once(':')
+            .filter(|(_, n)| n.bytes().all(|c| c.is_ascii_digit()))
+            .map(|(h, _)| h);
+        if let Some(h) = host_part {
+            if hosts.iter().any(|x| x == h) && self.word_sub(h) {
+                return;
+            }
+            if self.generic_host(h) {
+                self.kept(Kind::Label, l, "an md array named after a default hostname");
+                return;
+            }
+        }
+        // md's array name, "host:name" with a name that isn't a number
+        // (Anaconda's localhost.localdomain:pv00): load gives md the two
+        // parts apart (--homehost, --name), so the pseudonym keeps them
+        // apart.  The name after the host is a label like any other.
+        let parts = l
+            .split_once(':')
+            .filter(|_| self.c.md_labels.contains(l))
+            .filter(|(h, n)| {
+                let host_like = h.bytes().next().is_some_and(|c| c.is_ascii_alphabetic())
+                    && h.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'));
+                let name_like = !n.is_empty()
+                    && n.bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'.' | b'-'));
+                host_like
+                    && name_like
+                    && !n.bytes().all(|c| c.is_ascii_digit())
+                    && !hosts.iter().any(|x| contains_word(n, x))
+            });
+        if let Some((h, n)) = parts {
+            if !self.generic_host(h) {
+                self.name(Kind::Hostname, h, "host");
+            }
+            self.label(n, hosts);
+            let pseudo = |r: &Redactor, k: Kind, o: &str| {
+                r.entries
+                    .iter()
+                    .find(|e| e.kind == k && e.original == o)
+                    .map_or(o.to_string(), |e| e.pseudonym.clone())
+            };
+            let to = format!(
+                "{}:{}",
+                pseudo(&self.r, Kind::Hostname, h),
+                pseudo(&self.r, Kind::Label, n)
+            );
+            self.whole(Kind::Label, l, &to);
+            return;
+        }
+        if hosts
+            .iter()
+            .any(|h| contains_word(l, h) && self.word_sub(h))
+        {
+            return;
+        }
+        if GENERIC_LABELS.contains(&stem)
+            || GENERIC_LABELS.contains(&low.as_str())
+            || self.c.os_words.contains(stem)
+            || release_label(&low)
+            || sysupdate_slot_label(&low)
+        {
+            self.kept(Kind::Label, l, "a default name");
+            return;
+        }
+        if self.c.pool_labels.contains(l) {
+            self.kept(Kind::Label, l, "a ZFS pool's name, part of the layout");
+            return;
+        }
+        self.name(Kind::Label, l, "label");
+    }
+
+    /// A name: hostname, label, user or serial.  As a word where it's long
+    /// enough to be safe and isn't a word the dump uses for itself; else
+    /// only as a whole value and in the places such names go (LABEL=,
+    /// by-label/, /home/).
+    pub(super) fn name(&mut self, kind: Kind, orig: &str, tag: &'static str) {
+        if self
+            .r
+            .entries
+            .iter()
+            .any(|e| e.kind == kind && e.original == orig)
+        {
+            return;
+        }
+        if kind == Kind::Serial && orig.trim().len() < 4 {
+            self.kept(kind, orig, "too short to identify anything");
+            return;
+        }
+        let upper = !orig.bytes().any(|c| c.is_ascii_lowercase())
+            && orig.bytes().any(|c| c.is_ascii_uppercase());
+        let dash = orig.contains('-');
+        // A label with a double quote or a backslash keeps a double quote
+        // in its pseudonym: as a GPT name, load sets it after the sfdisk
+        // script, which can't hold it (OG4 H-1), and the redacted dump's
+        // plan must be the original's (bugreport::check_plan).
+        let quote = kind == Kind::Label && orig.contains(['"', '\\']);
+        let p = self.next(tag, |n| {
+            let base = if dash {
+                format!("{tag}-{n}")
+            } else {
+                format!("{tag}{n}")
+            };
+            let base = if upper {
+                base.to_ascii_uppercase()
+            } else {
+                base
+            };
+            vec![if quote { format!("{base}\"") } else { base }]
+        });
+        let pseudo = p[0].clone();
+        self.entry(kind, orig, &pseudo);
+        let min = if kind == Kind::Hostname { 3 } else { 4 };
+        let wordy = orig.len() >= min
+            && !self.c.vocab.contains(orig)
+            && !self.c.os_words.contains(&orig.to_ascii_lowercase());
+        if wordy {
+            self.sub(orig, &pseudo, Edge::Word);
+            self.name_bin(orig, &pseudo);
+        } else {
+            self.whole(kind, orig, &pseudo);
+        }
+        if kind == Kind::Serial && wordy {
+            let trimmed = orig.trim();
+            self.sub(trimmed, &pseudo, Edge::Word);
+            self.sub(trimmed, &pseudo, Edge::Left);
+            let collapsed = trimmed
+                .split(' ')
+                .filter(|w| !w.is_empty())
+                .collect::<Vec<_>>();
+            // In a blob as a firmware writes it: trimmed, its runs of
+            // spaces as one (EDK2's BmEliminateExtraSpaces, in the
+            // description of a disk's own boot entry), and as udev's
+            // by-id link has it (a kernel command line in optional data).
+            for f in [
+                trimmed.to_string(),
+                collapsed.join(" "),
+                collapsed.join("_"),
+                trimmed.replace(' ', "_"),
+            ] {
+                if f != orig {
+                    self.name_bin(&f, &pseudo);
+                }
+            }
+            if orig.contains(' ') {
+                // In text as udev's by-id link has it: each run of spaces
+                // as one _ (udev_replace_whitespace), and each space as
+                // one; and with each run as one space, as a firmware's
+                // boot entry has it (the dump's `description` of the
+                // entry, beside its UTF-16 in the load option).  As its
+                // stand-in in a blob (`name_bin` above), not the
+                // pseudonym: that maps back to the serial with its
+                // spaces, so the redacted dump wouldn't map back to the
+                // form (`bugreport::check_plan`).
+                let mut text_forms = vec![collapsed.join("_"), trimmed.replace(' ', "_")];
+                if collapsed.join(" ") != trimmed {
+                    text_forms.push(collapsed.join(" "));
+                }
+                for f in text_forms {
+                    let t = self
+                        .r
+                        .bin_text
+                        .iter()
+                        .find(|(x, _)| *x == f)
+                        .map_or_else(|| pseudo.replace(' ', "_"), |(_, t)| t.clone());
+                    self.sub(f, t, Edge::Word);
+                }
+            }
+        }
+        if dash && wordy {
+            // device-mapper doubles a name's dashes: vg-name--x becomes vg--name--x.
+            self.sub(
+                orig.replace('-', "--"),
+                pseudo.replace('-', "--"),
+                Edge::Word,
+            );
+            // A kernel command line's /dev/mapper/ path in a load option.
+            self.name_bin(&orig.replace('-', "--"), &pseudo.replace('-', "--"));
+        }
+        match kind {
+            Kind::Label => {
+                // A /dev/disk/by-label or by-partlabel link's name: udev's
+                // encoding first (where unredact takes a link back to), then
+                // the space, slash and backslash alone, as before.
+                let esc = |s: &str| {
+                    s.replace('\\', "\\x5c")
+                        .replace(' ', "\\x20")
+                        .replace('/', "\\x2f")
+                };
+                for pre in [
+                    "LABEL=",
+                    "PARTLABEL=",
+                    "by-label/",
+                    "by-partlabel/",
+                    "label=",
+                    "partlabel=",
+                ] {
+                    let forms = if pre.starts_with("by-") {
+                        vec![
+                            (udev_encode(orig), udev_encode(&pseudo)),
+                            (esc(orig), esc(&pseudo)),
+                        ]
+                    } else {
+                        vec![(orig.to_string(), pseudo.clone())]
+                    };
+                    for (f, t) in forms {
+                        self.sub(format!("{pre}{f}"), format!("{pre}{t}"), Edge::Word);
+                        self.sub(format!("{pre}\"{f}\""), format!("{pre}\"{t}\""), Edge::Any);
+                        // In a blob (root=LABEL= in a load option's
+                        // optional data): a wordy name's own forms have
+                        // it there (`name_bin`, and the udev form below),
+                        // a short one has it only here.
+                        if !wordy {
+                            self.name_bin_after(pre, &f, &t, Some(Edge::Word));
+                            self.name_bin_after(&format!("{pre}\""), &f, &t, Some(Edge::Right));
+                        }
+                    }
+                }
+                if wordy && udev_encode(orig) != orig {
+                    self.name_bin(&udev_encode(orig), &udev_encode(&pseudo));
+                }
+                // FreeBSD's /dev/gpt/, /dev/label/ and /dev/ufs/ nodes of
+                // it, as GEOM mangles it (my%20disk): fstab's specs and
+                // geli's names hold that form, which isn't the name.  Also
+                // where only the pseudonym's node isn't the plain name
+                // (`Quuxly\data` is gpt/Quuxly\data, its pseudonym
+                // `label2"` gpt/label2%22).  `run` adds them once every
+                // label is known (`Sealer::nodes`).
+                let gpt = crate::other::freebsd::gpt_node;
+                let geom = crate::other::freebsd::glabel_node;
+                for pre in ["gpt/", "label/", "ufs/"] {
+                    let node = |n: &str| {
+                        if pre == "gpt/" {
+                            gpt(n)
+                        } else {
+                            geom(pre, n.as_bytes())
+                        }
+                    };
+                    if let (Some(f), Some(t)) = (node(orig), node(&pseudo)) {
+                        if f != format!("{pre}{orig}") || t != format!("{pre}{pseudo}") {
+                            // A GELI metadata backup's name of a gpt/
+                            // node (geli init -B's gpt_NODE.eli), as load's
+                            // boot stage names it.
+                            if pre == "gpt/" {
+                                self.nodes.push((f.replace('/', "_"), t.replace('/', "_"), orig.to_string()));
+                            }
+                            self.nodes.push((f, t, orig.to_string()));
+                        }
+                    }
+                }
+                // Report-bug's free text names a label in other forms too:
+                // in a JSON string, shell-quoted (a plan's or a log's
+                // command), as fstab and mountinfo escape it, as udev
+                // encodes it.  Only where the form is another string.
+                // Each becomes the pseudonym in the same form (the
+                // pseudonym itself, unless it has a double quote).
+                if wordy {
+                    let json = |s: &str| {
+                        let mut j = String::new();
+                        crate::json::escape(s, &mut j);
+                        j[1..j.len() - 1].to_string()
+                    };
+                    let forms: [fn(&str) -> String; 3] =
+                        [crate::load::shell_quote, octal_escape, udev_encode];
+                    let pairs: Vec<(String, String)> = std::iter::once((json(orig), json(&pseudo)))
+                        .chain(forms.iter().map(|f| (f(orig), f(&pseudo))))
+                        .collect();
+                    for (f, t) in pairs {
+                        if f != orig {
+                            self.text_form(f, t, Edge::Word);
+                        }
+                    }
+                }
+            }
+            Kind::User => {
+                // Edge::Right: a home directory inside another path too (a
+                // ZFS dataset rpool/home/USER or zroot/home/USER, FreeBSD's
+                // /usr/home/USER), where a name too short to be wordy has
+                // no other sub (RustAudit1 H5-02).
+                self.sub(
+                    format!("/home/{orig}"),
+                    format!("/home/{pseudo}"),
+                    Edge::Right,
+                );
+                if !wordy {
+                    self.name_bin_after("/home/", orig, &pseudo, Some(Edge::Right));
+                }
+                self.sub(
+                    format!("USERDATA/{orig}_"),
+                    format!("USERDATA/{pseudo}_"),
+                    Edge::Any,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn path(&mut self, kind: Kind, orig: &str) {
+        if self
+            .r
+            .entries
+            .iter()
+            .any(|e| e.kind == kind && e.original == orig)
+        {
+            return;
+        }
+        if kind == Kind::KeyFile && orig.starts_with("/run/keystore/") {
+            self.kept(
+                kind,
+                orig,
+                "Ubuntu's ZFS keystore, the same on every install",
+            );
+            return;
+        }
+        let pseudo = if kind == Kind::KeyFile {
+            // The directory stays (it says where a key lives: in the
+            // restored tree, or on a stick); the file's name goes, wherever
+            // load puts the file.
+            let (dir, base) = orig.rsplit_once('/').unwrap_or(("", orig));
+            let ext = base
+                .rsplit_once('.')
+                .map(|(_, e)| format!(".{e}"))
+                .filter(|e| e.len() <= 5)
+                .unwrap_or_default();
+            let p = self.next("keyfile", |n| vec![format!("keyfile{n}{ext}")]);
+            if base.len() >= 3 {
+                self.sub(format!("/{base}"), format!("/{}", p[0]), Edge::Right);
+            }
+            format!("{dir}/{}", p[0])
+        } else {
+            self.next("secret", |n| vec![format!("REDACTED{n}")])[0].clone()
+        };
+        self.entry(kind, orig, &pseudo);
+        self.sub(orig, &pseudo, Edge::Any);
+        self.name_bin(orig, &pseudo);
+    }
+
+    /// A value too short to replace wherever it appears (an sftp folder,
+    /// `/zelda`), replaced in FORMS only: [before, the value as written
+    /// there, after], each with the value's pseudonym (a secret's, the
+    /// one it has as a path when it has one) between the same two.
+    pub(super) fn keyed(&mut self, kind: Kind, orig: &str, forms: &[[String; 3]]) {
+        let pseudo = match self
+            .r
+            .entries
+            .iter()
+            .find(|e| e.kind == kind && e.original == orig)
+        {
+            Some(e) => e.pseudonym.clone(),
+            None => {
+                let p = self.next("secret", |n| vec![format!("REDACTED{n}")])[0].clone();
+                self.entry(kind, orig, &p);
+                p
+            }
+        };
+        for [before, value, after] in forms {
+            self.sub(
+                format!("{before}{value}{after}"),
+                format!("{before}{pseudo}{after}"),
+                Edge::Right,
+            );
+        }
+    }
+
+    /// A string to strip: `stripped1`, `stripped2`... anywhere it appears.
+    pub(super) fn strip(&mut self, orig: &str) {
+        if self
+            .r
+            .entries
+            .iter()
+            .any(|e| e.kind == Kind::Id && e.original == orig)
+        {
+            return;
+        }
+        let p = self.next("stripped", |n| vec![format!("stripped{n}")])[0].clone();
+        self.entry(Kind::Id, orig, &p);
+        self.r.stripped.push(p.clone());
+        self.name_bin(orig, &p);
+        // In values and text wherever it is, but never in an object key:
+        // bko-holt's keys are its own words, not the user's.
+        if !self.r.subs.iter().any(|s| s.from == orig) {
+            self.r.subs.push(Sub {
+                from: orig.to_string(),
+                to: p,
+                edge: Edge::Any,
+                in_keys: false,
+                maps_back: true,
+            });
+        }
+    }
+}
+
+/// A name as fstab and the kernel's mountinfo escape it: space, tab,
+/// newline and backslash as octal.
+fn octal_escape(s: &str) -> String {
+    s.replace('\\', "\\134")
+        .replace(' ', "\\040")
+        .replace('\t', "\\011")
+        .replace('\n', "\\012")
+}

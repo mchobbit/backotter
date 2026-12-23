@@ -1,0 +1,13 @@
+{
+ "kind": "patch",
+ "harness": "S1",
+ "target": "holt/text",
+ "budget_slot_min": 30,
+ "expect": {
+  "kind": "crash",
+  "class": "panic",
+  "message": "index out of bounds"
+ },
+ "local_test": "plants::s1_holt_overlay_udev",
+ "local_expect": "index out of bounds"
+}

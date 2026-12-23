@@ -1,0 +1,572 @@
+# Test2: targeted tests for BackOtter
+
+Test2 runs a check only when one of its inputs changed, and only where the change
+reaches (`docs/design/test2.md`).  A ledger keys every result by its inputs; a
+planner compares the inputs now with the last PASS and picks what to run.  This
+directory holds the words GateTest2, SticTest2, HoltTest2, GuestTest2, ImgTest2,
+BkoTest2 and SweepTest2, the ledger, the planner, the runners and their specs.
+
+Everything runs from the Mac: `testvm/test2/t2`.  The hosts run the cells, from a
+private copy of this checkout (never from the synced `~/backotter-work/testvm`).
+Check `t2 batch status` before starting heavy work: a running batch holds whole pools on its hosts (`BATCH.md`: unattended batches, and how a session analyses one).
+
+## The words
+
+| Word | What it runs | When nothing changed |
+|---|---|---|
+| `GateTest2 [ROUND] [LAYER...] [stale]` | the due gate layers (no VMs) | prints one line: nothing due |
+| `GateTest2All [ROUND]` | every layer, fresh | runs them all anyway |
+| `SticTest2 [ROUND] [GUEST...] [stale]` | the due SticTest checks on ROUND's binaries | one line |
+| `SticTest2All [ROUND]` | all 47 checks, fresh (SticTest1's scope) | runs them all anyway |
+| `HoltTest2 [GUEST[+VARIANT]...] [stale] [+bigger] [+oneshot] [+degraded] [+img] [+reformat]` | the due HoltTest cells | one line |
+| `HoltTest2 G+reformat-TYPE`, `HoltTest2 +reformat` | the `load --reformat /=TYPE` round trips (classes.json `holt.variants`: 7 cells, one per boot family), fresh; `+reformat` alone: all of them | runs them anyway |
+| `HoltTest2X [X...]`, X in D A M U Z F C V BSD H I G Obscure | that family's guests, fresh (HoltTest1's letters) | runs them anyway |
+| `HoltTest2All` | all 114 sources and their 11 variant cells, fresh (no `+img` cells) | runs them all anyway |
+| `HoltTest2 G+img`, `HoltTest2 +img` | those cells fresh, a real rescue image as rescuer; `+img` alone: all 19 | runs them anyway |
+| `GuestTest2 [GUEST...] [stale]` | the due guests, or those guests fresh: identity, image checks, a `--try` in RAM, the checks after it, the log sweep | the guests whose last `--try` is over 7 days old; else one line |
+| `GuestTest2All` | the graded audit: all 117 guests fresh, sha256 identity | runs them all anyway |
+| `GuestTest2 update [GUEST...]` | the real update round (merges; sculpt2610 by `testvm/sculpt-update`); never with `stale` or All | a bare round needs a `--try` PASS within 7 days (not sculpt2610, which has no `--try`) |
+| `ImgTest2 [PLAT...] [release] [stale]` | images built since their PASS and owed panels, or those platforms fresh; `release` requires the panel | one line |
+| `ImgTest2All [release]` | every current image, its panel included | runs them all anyway |
+| `BkoTest2 [ROUND] [stale]` | every family's due cells in one queue; names and All are refused | one line per family (GuestTest2's 7-day `--try`s aside) |
+| `SweepTest2 [ROUND]` | every All form but ImgTest2's, fresh; names, `stale` and All are refused | runs them all anyway |
+
+A guest registered before its first run is in a family's All only where its
+cells don't need a run's output: `aeon` (docs/design/aeon.md, A3) is a SticTest2
+check and a GuestTest2 guest (`--try` only: vm-update can't merge a guest that
+boots on its own TPM yet), but no HoltTest2 source until a HoltTest1 PASS dump
+gives it its golden plan (a source with no corpus dump is a golden_plans
+failure).
+So too, since 2026-11-18, alpine324-uefi, alpine324-lvm, alpine324-luks,
+openbsd8-crypt and truenas25-mirror: GuestTest2 guests, no HoltTest2 sources until
+their dumps are in holt/tests/corpus (its README, "Adding a source").  So too, since 2026-12-02, qubes43:
+a GuestTest2 guest (a console probe: `guest/probe-qubes.sh`, the check boot of
+qubes.md; `--try` and the update round never), no HoltTest2 source until a HoltTest1
+run's dump.  uc24-fde is in neither yet: it needs a vm-run-options with its TPM and
+variables and ht1.sh's same-machine boot (ubuntu-core.md U6).
+
+`WORD All` is the same as `WORDAll`, and `HoltTest2 D` or `HoltTest2 2D` the same as
+`HoltTest2D`; `HoltTest2 --holt-bin DIR` tests a ready bko-holt set (DIR/bko-holt,
+DIR/PLAT/bko-holt and DIR/SHA256SUMS, on every host in use) instead of building one:
+its rows count only where the binaries are equal (R14).
+
+- Add `plan` to any form (or say `t2 plan WORD ...`) to see the selection, the reasons
+  and the estimates (gm, wall, GB) without starting or writing anything.
+- Guest names and family letters run those cells fresh, and nothing else.  `stale`
+  adds the soft-stale cells.  A bare run with due cells takes the 2 stalest
+  soft-stale (or canary-verified) cells along beside it.
+- A variant word adds that variant's cell for each selected guest it applies to;
+  alone it selects every cell of that variant, plus the bare word's due cells.
+- ROUND is `~/backotter-work/roundROUND/bin` on each host in use.  Without it, SticTest2
+  takes the round at the fork heads (BKO_GIT's `backotter` HEADs), or builds it as
+  `t2r-R7-C7-U7`; GateTest2 takes that round, else bko-bin.  A round is always built on
+  every build-role host of the table (chopin, cinqcent, copland and cage since
+  2026-11-14, czerny since 2026-11-19, clementi since 2026-12-04), whatever `--hosts` names,
+  its units dealt over them by `build-round.sh` (stick/deal-units.py: only the build hosts
+  together have what every unit needs); the run's private copy is made first on the builders `--hosts` leaves out, and
+  the round is copied to the other `--hosts` with `build-round.sh
+  --dist-hosts`; a round already built that a `--hosts` host lacks is copied there
+  (`--dist-only`).  HoltTest2 builds bko-holt only on the big build-role hosts among
+  `--hosts` (chopin and cinqcent: a small host has no room for a holt build beside the
+  run's own cells; refused, with the reason, when there is something to build and none) and
+  ships it to every `--hosts` host; `T2_HOLT_SHIP=known` also ships it to every enabled
+  host.  A failed build other than linux's skips only that platform's cells (each says
+  why; the run fails) and the others run; a failed linux build, or one that leaves no
+  cell to run, stops the run before any guest starts.
+- Refused (exit 2): `+close` (waits for H3), `HoltTest2All +img` (the `+img` cells are
+  `HoltTest2 +img`'s), names with an All form, BkoTest2 or SweepTest2, `stale` with an
+  All form or SweepTest2, `GuestTest2 update` with `stale` or All, an image with a binary that has no PASS at
+  its digest (`ImgTest2` names the binary and the command: every cell whose newest row at
+  that digest failed, at once, and for a bko-holt of another holt code than the checkout's,
+  which no HoltTest2 run here can test, the `stick/img-refresh-holt.sh` and `img-lanes.sh`
+  rebuild with the checkout's code, after its HoltTest2 run when it has no PASS; a bare run
+  runs its other due images first, then exits 2), freebsd15-ufs
+  (the FreeBSD rescuer) as a HoltTest source,
+  unknown names, a ROUND missing on a host in use, a second run of a family while
+  one runs (its run id, PID and start are named).
+
+Examples:
+
+    testvm/test2/t2 SticTest2 rel4 plan
+    testvm/test2/t2 HoltTest2D plan
+    testvm/test2/t2 GateTest2 holt fork --hosts chopin
+    testvm/test2/t2 SticTest2 rel4 debian13 freebsd15
+    testvm/test2/t2 explain stic:debian13
+    testvm/test2/t2 resume t2s-20261108T0315-4f2a
+
+Other commands: `t2 pull` (each host's ledger mirrored, then the wear join),
+`t2 ledger show [--cell C] [--last N] [--json]`, `t2 explain CELL` (its inputs
+against its last PASS, group by group), `t2 copy [--hosts H,H] [--gc]`,
+`t2 resume RUN` (on the run's own hosts and cells; preflight runs again; `t2b-` and
+`t2w-` resume the composite), `t2 guest-lines RUN [--show [GUEST]] [--accept GUEST...|--accept-all]`
+(a GuestTest2 run's new log lines; accepting adds them to the Mac's baseline and writes a
+`class` row, refused unless `logs` is the row's only unmet need), `t2 guest-fingerprints
+[GUEST...] [--reproject | --sync]` (probes guests with no fingerprint at their generation,
+naming each that still has none, with vm-update's reason, and exiting 1;
+`--sync` runs `vm-update --sync-fingerprints` on Chopin, copying its current sidecars to the
+vm-store caches at their generation, with no boot, since vm-store never carries them; never
+inside BkoTest2), `t2 self-test`, and the test-only `t2 ledger seed-current`
+(`--family guest` sets `extra.try_ran`, `--family img` seeds PASSes at the images' binaries' digests).  Options anywhere:
+`--hosts H,H` (of testvm/hosts.json's enabled hosts: chopin, cinqcent, copland, cage, czerny,
+clementi, bigfoot; default its default hosts, the six amd64 ones (copland and cage since
+2026-11-14, czerny since 2026-11-19, clementi since 2026-12-13); each host once; a cell whose
+reservation is over a host's ceiling, its facts' `preflight.ram.ceiling`, is never placed there, a cell is
+kept off a host its facts say can't run it (below), and one no host can take is not
+runnable; testvm/HOSTS.md has the table and how a host joins), `--json` (the plan as
+JSON), `--universe CELL,...` (test only: the word's cells cut down to these).  Every
+plan and run pulls the `--hosts` and every host with a mirror in `MAC_ROOT/ledger`,
+since the merged view reads them all; a mirror that wasn't refreshed is said so.
+
+Exit codes: 0 PASS, nothing due, or a plan printed; 1 a FAIL or FLAKY-FAIL, a `to-class`
+cell, an owed or failed panel (ImgTest2; with `release`, any panel cell without a PASS), or a
+stop rule stopped the run (a composite: its children's highest, and at least 1 for an
+identity failure); 2 refused (a word's named cells can't run, an image a binary
+keeps from running, even after the due ones finish, a bare `GuestTest2 update` with a guest's
+`--try` too old); 3 an internal error.
+
+## How a plan decides
+
+A cell is one SticTest check (`stic:GUEST`), HoltTest guest or variant
+(`holt:GUEST[+VARIANT]`, `+img` among them), gate layer (`gate:LAYER[@HOST]`), GuestTest
+guest (`guest:GUEST`) or rescue image (`img:PLAT`).  Its key hashes its
+hard inputs: binaries, harness, judges, the guest (for stic and holt cells its
+fingerprint, when `vms/G/image-fingerprint.json` speaks for the current generation, else
+that generation; a guest cell keys on the generation), cross-guest inputs, the rescuer and, for
+host-side checks, host versions.  Plumbing (the queue, vm-run, vm-lib.sh) and soft
+host versions are digested beside the key but never in it.  The keys and their
+inputs come from the specs `stic/manifests.json`, `holt/spec.json`,
+`gate/layers.json`, `guest/spec.json` and `img/spec.json`, through `t2lib/keys.py`.
+
+Where a cell may run comes from each host's facts (`t2lib/facts_host.py`, probed from
+the Mac) beside the class table's pins (`holt.pins`, `holt.uefi`): its ceiling, its `guests` and its `caps` (`zfs`,
+`holt_rescuer`, `holt_debs`).  A stic or holt cell is kept off a host that isn't a fleet
+host (testvm/hosts.json's roles: an image cache) and lacks a guest the cell boots, off a
+host without OpenZFS for a `holt.needs_host_zfs` source (every variant), and off a host
+without HoltTest's rescuer or debs for a holt cell that needs them, or without a rescuer
+image the source's own `holt/spec.json` entry names (`Planner.holt_files`: `pclinuxos-bios`,
+rebuilt by rescuer-uefi.qcow2's kernel, ht1.sh's `rescuer_kernel`); the reasons say
+`kept off HOST: ...`, and a cell with no host left is not runnable (`no host of the run
+can run it: ...`).  Facts without `caps` check none of the caps, and ones
+without `rescuers` no rescuer image.  The identity check asks each
+host only about the guests it should hold.
+
+A host with a `max_wall_x` (testvm/hosts.json's limits; choubox's, the slowest host, was 2
+from 2026-11-18 until it left the farm on 2026-12-13, its slowness having cost flakes and
+reruns; no enabled host has one now) leaves two kinds of HoltTest2 and
+GuestTest2 cells to the others (`Planner.fit_wall`): a long one, whose wall elsewhere (the
+median of its last 5 measured walls on the other hosts, PASS or FAIL, else its estimate) is
+over `max_wall_x` times its family's median cell wall elsewhere; and one the host is slow
+at, whose last 3 walls there in 14 days are over `max_wall_x` times its wall elsewhere and
+over that family median.  The reasons say `kept off HOST: ...`.  It only moves a cell: a
+run whose only host is capped (`--hosts HOST`) still runs it there.  The host's ceiling still
+keeps the big holt sources off it first; SticTest2's placement is drive.py's (the host's
+`stic_slots`).  Undo: `max_wall_x` null, or the line out of the host's row.
+
+For each cell, in order (`t2lib/plan.py`):
+
+1. A name, family letter or `All` selects it (`fresh:names`, `fresh:family:X`,
+   `fresh:variant:V`, `fresh:All`).
+2. Rows at its current key: the newest FAIL or FLAKY-FAIL makes it due (`failed`).
+   Otherwise its newest PASS there stands, unless a file no spec names changed
+   since (`changed:unmapped`), the plumbing changed (a canary is due,
+   `canary:plumbing`; the others wait, `awaiting-canaries`, until every runnable
+   canary passed with it, `canary-verified`), or the host versions changed (a canary
+   is due, `canary:host`; the others are soft-stale).  Else it is current.
+3. No PASS ever: due (`new`, `holt:new` with every variant of a new guest; a PASS
+   at its key from an uncommitted copy shows as `pass-uncommitted`).
+4. Changed since its last PASS: its family's rule selects it (below), or a
+   bin-only change is carried (a `carried` row, `carry:...`), or it is soft-stale.
+
+A row counts only if it is valid and committed: its copy was the commit, or HEAD
+now has every uncommitted path of it with the same content.  So the PASS of a fix
+run from an uncommitted copy counts once the same diff is committed.
+
+**SticTest2.** Any changed hard group selects the cell (`changed:bin`,
+`changed:harness`, ...), but a bin-only change that the carry rule covers, or a
+judge-only change while `policy.judge_change` is `soft-stale`.  Every Linux check
+runs for itself (decision 1).  The non-Linux classes B2, B3 and B4 run their
+stalest eligible member (`class:B2`) when their members' changes are identical
+(the same inputs with the same new values) and their last need sets equal; the
+others are class-pending, and get a `class` row when it passes, or run themselves
+(`fanout:B2`) when it fails.
+
+**HoltTest2.** bko-holt keys as `code:CODE`, built or not.  A version-only holt
+change is carried; a change only to `holt.plan_visible` (commands.rs, commands/tests.rs,
+scenarios.rs, scenarios/*.rs) runs the
+guests whose golden plan changed, their variants when the diff touches partition,
+assemble or close, and the degraded cells, and carries the rest (`carry:plan-diff`);
+before the plan diff is known (no blessed plan change, no gate:holt row at the
+current holt key) all 90 run (`holt:code`), as for any other code change (the stand-in
+for M1's module map).  A rustic-bko-only change runs that platform's rustic panel and
+carries the rest; a rescuer change runs its rescuer panel; a guest's new generation
+runs it and its variants; a driver change runs that driver's guests; a judge change
+follows `policy.judge_change`.  A `+reformat-TYPE` cell (ht1.sh's `HT_VARIANT=reformat-TYPE`:
+`HT_REFORMAT=/=TYPE`, judged by `judge.py --reformat`) follows a code change as its guest's
+plain cell does, since load's reformat and the boot stage's rewriting show in no plan; its
+own golden plan (`holt/tests/corpus/GUEST/plan+reformat-TYPE.txt`), else its guest's, decides
+a plan-visible change.  ht1.sh's lines for it are `# t2-only: reformat-*` blocks, which only
+those cells key (`keys.only_text`): a change to them re-keys no other cell.
+
+**The carry rule** (`t2lib/carry.py`), for each changed binary: version-only (the
+forks' diff changes only `*.md` and version lines), affected-v1
+(`testvm/compare/affected.sh` names platforms without the binary's OS, and its
+`.digest` lines other than the sources are unchanged; never for Haiku), or
+dfly-image (DragonFly's build image alone moved).  A binary that changed while its
+source commits didn't is never carried, but under dfly-image.
+
+## The class table: classes.json
+
+`stic.classes`, `stic.alone`, `stic.canaries` (9, one per run style),
+`holt.families` (decision 11; devuan6 in none), `holt.family_variants`,
+`holt.variants`, `holt.pins`, `holt.uefi` (R17: a UEFI source keys only on hosts with
+rescuer-uefi.qcow2), `holt.canaries`, `holt.rescuer_panel`, `holt.rustic_panel`,
+`holt.plan_visible`, `holt.img_panel` (ImgTest2's panel: the `+img` guests per image, and a
+`blocked` reason where one can't pass), `guest.canaries` (GuestTest2's, after a plumbing or
+host change), and `policy`: `judge_change`, `beside`, `budget` (warn only
+while `bind_from` is null or a later date; it binds from that date), `stop`, `sweep` (due every 7 days until
+`shadow_days` after the first complete SweepTest2, then every 14), `guest` (`run`: the 7-day `--try`, RAM sizes,
+failed-state caps; `judge`: free-space limits, a judge input), `watch` and `unmapped_ignore` (R5).  `t2 self-test` checks it.
+
+## Holds: holds.json
+
+`holds.json` holds guests out of Test2 for now: `{"v": 1, "guests": {GUEST: REASON}}`.
+Every stic, holt (any variant) and guest cell that boots a held guest is not runnable,
+`held: GUEST: REASON`, in every word, a word that names it included, so its FAILs never trip
+a stop rule (stop-os) and a loop that reruns FAILs by name doesn't bring it back; the plan
+notes what is held.  A hold is independent of the specs, so a guest's spec, limits, estimates
+or class entries landing later don't undo it.  `T2_UNHOLD=GUEST[,GUEST...]` (or `all`) in
+t2's environment runs a held guest's cells anyway, for its owner.  To undo a hold, delete
+its line (an empty `guests`, or no file, holds nothing); `t2 self-test` checks the file.
+Since 2026-11-18 it holds slackware15 and slackware15-uefi: another session's guests, in
+progress, whose HoltTest2 FAILs made stop-os linux skip the other Linux cells (HoltTest2All
+t2h-20261118T1218-0d2f lost 12); remove them when their corpus dumps and fixes land.
+
+## Estimates: estimates.tsv
+
+A cell's estimate is the median of its last 3 PASS-like run rows (gm, wall, wear),
+else its row in `estimates.tsv`, else the SticTest README's estimates, else 5 gm.
+The file was seeded on 2026-11-08 from `docs/design/test2/data/`: SticTest medians
+of every exit-0 run in st1_marks.tsv (281.9 gm for the 41), HoltTest r3all's
+seconds (the RAID and mirror guests and the variants take test2.md's figures, ~247
+gm for HoltTest2All), the gate from test2.md's GateTest2 cost; every guest runs in
+RAM, so GB is 0 (`gb_disk` is what a run on /bkoscratch would write).  Wall time:
+SticTest2 by drive.py's queue simulation, HoltTest2 by packing at 3 jobs a host
+(guests of 13 GiB or more one at a time), GateTest2 the fast layers in sequence
+plus the longest slow layer per host.
+
+## Runs
+
+`t2 WORD` without `plan` (`t2lib/run.py`): the family's lock
+(`MAC_ROOT/runs/.lock-FAMILY`), pull, facts, a pull again under the lock, preflight
+(refused at Tctl 90 C, no /mnt/bko-ram, m not in kvm, /bkoscratch under 80 GB free),
+the plan (`MAC_ROOT/runs/RUN/plan.json`), the private copy on each host (for GateTest2,
+SticTest2 and HoltTest2 also the Mac tree, below), then the
+family runner (`t2lib/gate.py`, `stic.py`, `holt.py`, `guest.py`, `img.py`; BkoTest2 and
+SweepTest2 are `bko.py`'s conductor over them), a pull, the derived rows
+(carried and class, in `MAC_ROOT/ledger/mac.jsonl`) and the report
+(`MAC_ROOT/runs/RUN/report.txt`, also printed).  A bare run with nothing due only
+writes its carried rows.  Run ids: `t2g-`, `t2s-`, `t2h-`, `t2v-` (GuestTest2), `t2i-`
+(ImgTest2), `t2b-` (BkoTest2) or `t2w-` (SweepTest2), and `YYYYMMDDTHHMM-XXXX`; a
+composite's children share its stamp, ImgTest2's panel is `t2h-STAMP-img`, and a rerun
+round adds `-rN`.  Locks: a word takes its family's, ImgTest2 `img` and `holt` (its panel
+is a HoltTest2 run), and BkoTest2, SweepTest2 and `GuestTest2 update` `bko` and every
+family's (the update round also refuses while any Test2 run is unfinished).  A HoltTest2
+word's own run (since 2026-11-18) takes `holt` shared and then its due cells
+(`MAC_ROOT/runs/.lock-holt.d/u-CELL`, a `+img` cell also `u-+img`: the pins are one per
+platform), so holt runs over other cells go side by side: a cell another live run holds is
+planned not-runnable, "running in RUN" (a named word with nothing else due refuses), a run
+that loses a cell to one planning at the same moment plans again, and a re-plan holds what it
+adds.  The words that take `holt` whole (ImgTest2, the composites, the update round) are
+still refused while any holt run holds it.  One run at a time builds and ships a bko-holt
+CODE (`.lock-holt-bin-CODE16`, waited for, not refused).  `t2 batch` still runs its holt
+entries one at a time.
+
+A held lock refuses (exit 2, "another FAMILY run holds its lock: run RUN, pid P, started T"):
+nothing ran, and nothing is queued.  `--lock-wait T` (`t2 WORD ... --lock-wait 2h`, `t2 resume
+RUN --lock-wait 2h`; 90m, 2h, 45s, a bare number is seconds) waits instead, up to T, for the
+run that holds it to end (one "waiting for it to end" line per holder, a look every 5 s), and
+only then pulls, reads the facts and starts; when T runs out it refuses in the same words.
+It waits for the family's lock (GuestTest2, GateTest2, SticTest2, ImgTest2: one run at a
+time) and, for a HoltTest2 word that names its cells (guests, cells, family letters), for a
+cell (or the `+img` pins) another live run holds, which without it is planned not-runnable
+and so dropped.  HoltTest2All and bare HoltTest2 don't wait for a cell: they start beside
+the other run with that cell not-runnable, with the option as without (HoltTest2All waits
+only when the other runs hold all it has due, where it would refuse), so a loop's
+`t2 HoltTest2All --lock-wait 2h` isn't held up by each fixer's one cell.  A lock lost to
+another waiter in the meantime is waited for again.  BkoTest2, SweepTest2 and `GuestTest2 update` wait before they start only
+(a lock lost after that refuses), a composite's resume doesn't take it, and a batch entry
+can't carry it (the batch has its own `lock-wait`).  Use it wherever two sessions may run
+one family: a test loop's own step and a fixer's rerun of a cell (OtterGrind1 round 3: the
+cycle's `t2 GuestTest2 garuda ...` was refused by a fixer's `t2 GuestTest2 oi2610 omnios58`
+six minutes into its 20 and ran nothing).  It waits for locks only: an unfinished run
+(a report missing) still refuses.
+
+The Mac tree.  What a run runs on the Mac, gate:selftest (`t2 self-test` and drive.py
+--self-test, keyed on the Mac) and the fork layers' fork-tests.sh, runs from
+`MAC_ROOT/trees/RUN` (`copies.make_tree`, `run.make_mac_tree`): a detached, locked git
+worktree at the copy's commit with the copy's dirty, untracked and ignored files copied in,
+made from the same preview as the hosts' copies and hashed against it.  A commit or an edit
+in the checkout mid-run then changes neither what runs nor gate:selftest's key as run, and
+its row's commit, dirty and copy are the tree's.  The run removes it at its end (a run
+refused for want of it says `t2: no Mac tree: ...`); a resume reuses it while it is
+unchanged (`MAC_ROOT/runs/RUN/mac-tree.json`), else makes it again; a later run removes the
+trees of runs that ended without removing theirs (not live, over 2 days old).  While a run
+is on, `git worktree list` shows its tree.
+
+Unfinished runs and leftovers.  A run that began host work (a `cells-HOST.json`) and
+has no report.txt, changed in the last 12 hours, and holds no lock refuses a new run of its family:
+its lock went with the Mac process, but its checks or queue runners may still run.
+`t2 resume RUN` finishes it; a report.txt in its run dir sets it aside.  A child of an
+unfinished BkoTest2 or SweepTest2 (`t2s-S` under `t2b-S`, and `t2h-S-img`) is resumed only
+through its composite: `t2 resume t2b-S` (alone it would run outside the composite's
+run-wide stops), and the refusals name the composite.  Ctrl-C, TERM or HUP on a composite
+trips its guards and waits for the children (exit 130; `t2 resume` goes on).  On a HoltTest2
+run (its t2, the lock holder) it writes `/bkoscratch/holttest1d/queue/RUN/stop` (and
+`RUN-r2`'s, when under way) on every host, the file the hosts' ht1-queue.sh runners read
+(`HOST_ROOT/runs/RUN/stop` is no stop), and exits 130: the runners start nothing more and
+log why, their running jobs finish, and `t2 resume RUN` collects the rows, with no rerun.  `--universe`
+on BkoTest2 and SweepTest2 needs a test `T2_MAC_ROOT`; it also cuts the stic and holt
+children's gate steps to its `gate:` cells (`options.gate_universe`, test only), and a cut
+sweep's sweep.json never counts in the default root.  Preflight
+removes only a dead run's own leftovers (its made.json paths): never a run holding a
+lock or unfinished as above, and nothing of a run any of whose recorded PIDs still
+runs or can't be checked (an ssh that fails is no answer).
+
+Derived rows come from the runner's last plan (after its re-plans), for cells this
+run didn't run.  A carried or class row goes to a host's key only when that host's
+change against the cell's last PASS is the change the plan judged, and none of its
+inputs is pending, img:unknown or missing; so a round not built yet derives nothing.
+A class row needs the representative's decisive row (final_row, else its last row):
+a valid PASS from a committed copy at its planned key.  No carried row is written
+after a failed fast gate or a stop-run.  The run's exit is 1 unless every due cell of
+the final plan has a valid PASS or a derived row.
+
+A runner gets `ctx.run`, a `RunState`: `run`, `word`, `family`, `mac_dir`,
+`host_root`, `hosts`, `copy` (per host: id, path, commit, dirty), `stops` (the stop
+rules: `feed(result)`, `feed_host(host, swap_out_bytes, ours_bytes, allowed)`, `feed_seen(host, seen)`,
+`may_start(os)`, `held()` the hosts the swap rule or the host rule holds, `hold_notes()`, `host_notes()`,
+`host_lost(host, start, end)`, `rebooted(host, since)`),
+`flakes`, `limits`, `write_cells(plan, attempt, name, reruns)` (cells.json or
+cells-r2.json on every host, atomically, with each host's planned keys),
+`replan(facts, rows)` (after a build or the fast holt gate: the plan again, with the
+cells added and dropped), `host_run_dir(host)`, `record_made(host, path, pid)` and
+`log(text)`.  `run.rerun_map()` and `run.fanout_due()` make the r2 round's cells (a
+FAIL reruns once as attempt 2; a known flake's PASS then fails nothing, any other
+PASS is a FLAKY-FAIL; a failed representative fans out to its class).  HoltTest2 also
+reruns once a PASS that couldn't count because its run made the one-time rescuer copy
+(dragonfly6's, openbsd8's, omnios58's) the plan keyed missing, at the copy's new sum
+(`rerun_why` `rescuer-made` in cells-r2.json); a pass then is a PASS.
+
+Who goes first into cmp-run.sh's line (since 2026-11-18).  SticTest2's slow gate goes into
+each host's line before drive.py's checks: drive.py starts once every due loop layer's job is
+in the line (at most 10 min, `stic.SLOW_FIRST_S`), and the slow layers go in largest
+`--reserve` first, each once the one before is there (`gate.slow_order`, at most 30 s
+apart).  A big layer that came in behind the checks waited past cmp-run.sh's BACKFILL_MAX
+(30 min) and then held the host for itself: in t2s-20261118T1651-0bf1 gate:loop:linux@chopin
+(13.7 GiB) waited behind qubes43's 16 GiB check, and Chopin ran that one check from 17:27 to
+18:41Z while two others waited 74 min.  First in the line, the layer has its room and the
+checks backfill beside it.  The stop rules are as before: a failed fast gate still starts
+no guest.
+
+GuestTest2's pool starts its guests longest estimated wall first (the plan's estimate: the
+median of the last PASS-like rows, else estimates.tsv; ties in the plan's order), so the
+longest (elementary8-luks, elementary8, dragonfly6) no longer start mid-run.  Its identity
+step's hashing (`t2-host tool guest identity --sha256`, every disk in GuestTest2All) states
+every disk first, then reads 4 at once, the largest first (`T2_HASH_JOBS`; a spinning disk's
+files one at a time), with the digests sha256_file's.
+
+The stop rules: a failed fast gate starts no guest of its family; a failed slow
+gate starts nothing new; one need failing on 2 guests of an OS stops that OS; 2
+harness-class results stop the run (known flakes aside), except a guest update that t2 stopped
+at its job timeout while it waited on the network: its row says so (`harness: stopped by t2: no
+end after 5400 s; waiting on the network: LINE`, rows_guest.net_stall: a flakes.json pattern,
+curl's or Go's timeouts, in-guest.sh's download retries, an apt fetch under 64 kB/s for a minute
+or more) and 2 of those stop GuestTest2 only, since SticTest2 and HoltTest2 download nothing
+(t2v-20261119T0157-c8c7: seven updates crawled for 90 min each over a link dropping 40% of
+packets, and the run-wide count stopped the sweep's SticTest2); so too a stic check whose test
+tools' install waited on the network (`FAIL harness-tools: apk add PKG... failed (waiting on the
+network: LINE)`, stictest1/apk-add.sh, the row's extra.net_stall by rows_stic.net_stall): 2 of
+those stop SticTest2 only (t2s-20261119T0726-e436: alpine324's and chimera's apk add ran out of
+time at 10-200 KB/s and stopped the whole sweep); this run's jobs writing over
+twice the budget (their wear tags, never other sessions' writes; classes.json
+policy.stop.write_budget_x x budget.run_gb) start nothing new.
+`--harness-stop N` (or `T2_HARNESS_STOP=N`) on a word or `t2 resume`: N harness-class results
+stop the run in place of policy.stop.harness_results, for every family and a composite's children,
+entering no key; run.log and the report say `harness stop: N (override; policy P)`.
+The swap rule is per host (run.py's `HostHolds`, since 2026-11-18): a host whose swap-out
+over the last 10 min is over 1 GiB is held, and only it: nothing new starts there, its
+running jobs go on, and its queued cells go to the other hosts that can take them under
+each family's placement rules (SticTest2: drive.py `--hold-file`; HoltTest2: the queue's
+`max-HOST` at 0, so the other runners take the todo's lines and a line only that host may
+run waits; GuestTest2: the job waits for another host it may run on; ImgTest2's placed
+images wait for their host).  The host starts again once held 15 min with at most 0.25 GiB
+swapped out over the window (the hysteresis); a hold that lasts 2 h is run-wide, the old
+stop-starts.  Swap-out since the run began no longer counts, nor swap in use.  The
+composite's families share the holds; each report lists them as `swap rule:` notes, and a
+hold is no stop (a run whose cells all ran elsewhere passes).  Defaults, overridable in
+classes.json policy.stop: `swap_out_gib` 1, `swap_window_min` 10, `swap_clear_gib` 0.25,
+`swap_hold_min` 15, `swap_hold_max_min` 120.
+The host rule is per host too (run.py's `HostWatch`, since 2026-11-19: SweepTest2 #4's chopin was
+powered off for maintenance at 15:30Z, and the two HARNESS and four LOST results of its jobs made
+the run-wide harness count stop SticTest2, GuestTest2 and HoltTest2 on the four hosts that were
+fine, so GateTest2All never ran).  Every look at a host (hostjob.host_checks' one ssh a host and
+poll: GuestTest2, ImgTest2; SticTest2's host read; HoltTest2's `Remote.seen`) says whether it
+answered, its boot id and its uptime.  A host that hasn't answered for a minute, or answers with
+another boot id, is held as the swap rule holds one (the same `held()`, `--hold-file`, `max-HOST`
+and pool rules; drive.py doesn't wait for a held host it never read), until it has answered for
+5 min in a row and been up that long (a look that fails alone, for under a minute, doesn't start
+the 5 min again); a hold of 2 h is run-wide.  A HARNESS or LOST result is
+host-lost when its host booted after the job began (its uptime: a host back before any look
+saw it gone counts too), when it ended while its host is held (at or after the hold's away window
+began: an old row judged again in an r2 round isn't), when it ended inside an away window (its last
+answer before the hold to its first after) or 5 min after it (a no-answer blip under a job that ran
+on for hours isn't its loss), or when host_job got no answer from it in 20 polls: no stop rule counts
+it (not the run-wide harness count, nor a slow gate's stop-starts: SticTest2 goes on beside a
+host-lost slow layer, run_layers' `go`, and fails at the end), the report lists it as a
+`host rule:` note, and it is requeued once: GuestTest2 at once, to a host it may run on (never
+beside a job that may still run: with no answer and no reboot since, another host only;
+never a second real update; lost again on another host, it counts once toward the harness stop,
+`lost_again`); SticTest2 and HoltTest2 in their r2 round (`rerun_why`
+`host-lost` in cells-r2.json: a pass then is a PASS, not a FLAKY-FAIL), HoltTest2's jobs a reboot
+killed too (their lines in todo.taken with no done row); a gate layer as its attempt 2 once its
+host is back (the gate looks at the host before each attempt, waits until it answers, then reruns
+unless no reboot was seen and its job may still run), and every rerun waits until its host has
+answered 5 min and been up that long; HoltTest2 starts its queue's runner again, once, on a host
+that rebooted under it when it is back and the todo still has lines; and drive.py gives up the
+running checks of a host that never answers again as LOST after 2 h (`--lost-after`), or 10 min
+once the run stops and the host is held, so the round ends.  A job TERMed by its host's
+shutdown writes its row before the host stops answering (holt:vanilla3's LOST, exit 143, at
+15:30:21Z): so a HARNESS or LOST result on a host the rule has looked at waits until the host is
+seen answering 2 min after the result's end (at most 15 min; the run's end counts what still
+waits), and is host-lost if the host goes away first; GuestTest2's attempt waits the same way
+before it is rerun or ends.  A real harness result on a host that stayed up counts as before, that
+much later.  Defaults, overridable in classes.json policy.stop: `host_away_s` 60,
+`host_settle_min` 5, `host_hold_max_min` 120, `host_confirm_s` 120, `host_confirm_max_min` 15.
+A composite's report lists every family's `swap rule:` and `host rule:` notes again in its whole-run
+part (a child's report has only those up to its own end), and bko.json keeps them for a resume.
+GuestTest2's network rule (guest.py's `NetHold`, since 2026-11-19; t2v-20261119T0157-c8c7's
+internet ran at 5 to 100 KiB/s for hours, and ten try jobs each downloaded for the whole
+5400 s): every 5 min while a job that downloads (try, update, console-update) waits, the
+first host that answers reads the first 2 MiB of deb.debian.org's, then mirrors.edge.kernel.org's,
+trixie Packages.xz (15 s at most each; the best rate counts).  Under 256 KiB/s holds every
+host, since they share one internet: no such job starts, those running go on, probes and
+console boots still start.  It starts again once held 10 min and a probe reads 1024 KiB/s;
+a hold that lasts 4 h skips the waiting jobs.  The report lists it as `network rule:`
+notes.  Defaults, overridable in classes.json policy.guest.run: `net_probe_urls`,
+`net_probe_bytes`, `net_probe_s`, `net_min_kibs` (0: off), `net_clear_kibs`,
+`net_check_min`, `net_hold_min`, `net_hold_max_min`.
+A known disk-heavy holt cell has a write allowance (holt/spec.json `write_allow`, a plain
+holt:GUEST cell only): its own bytes in each attempt (wear tags ht1:RUN:GUEST, ht1:RUN-r2:GUEST),
+up to the allowance, don't count toward that rule; what it writes over the allowance, and
+every other cell's bytes, do.  holt:kdelinux has 38 GB, est. from its HoltTest1 disk peaks (30.15
+and 30.08 GB, 2026-12-12), for the same reason.  holt:vanilla3 has 36 GB: it runs on /bkoscratch
+(holt_disk_mode) and writes ~30 GB a run (29.57 and 29.98 GB measured, 2026-11-17), so
+without it any HoltTest2 with vanilla3 stopped every later start.  The stop's words and the
+report's budget line still give the true total, the line adding how much of it was allowed.
+
+The report has a line per cell (ran or skipped, verdict, rule, why, gm, GB, host,
+row), the stops, the rows written, budget warnings (2 GB per host for this run's jobs
+by their wear tags; 50 GB per host for the day's Test2 rows plus this run's), the sweep
+line, and last the wear line per host and disk (diskstats window, our jobs by wear tag, today by SMART;
+never a serial).
+
+### Notification
+
+When a run's work has begun, the outermost `t2` sends one notification as it ends:
+`pushover.sh -T BackOtter -m "Command-line test is complete. Send logs to Claude. WORD run RUN:
+OUTCOME[: counts] (duration)"`, OUTCOME being PASS, FAIL, REFUSED, ERROR or INTERRUPTED (from
+the exit code).  It is sent for a word's run, `t2 resume RUN` and `t2 batch FILE`
+(`t2 batch resume`), whatever the end, as one line with no `"` or `\` (pushover.sh puts it in its JSON
+unescaped, and a newline there makes the API answer 400), but never for a plan, the other commands, or a run
+refused before it began (a held lock, a PlanError).  Nested `t2`s (a composite's children, a
+batch's entries, drive.py) stay quiet: the outermost one sets `T2_NOTIFIED_BY` to its pid.
+`T2_NOTIFY=0` turns it off; `T2_PUSHOVER=/path` names the client (default: `pushover.sh` on
+PATH, then `/usr/local/bin`, `/opt/local/bin`), `T2_PUSHOVER=none` turns it off.  A test
+MAC_ROOT never notifies unless `T2_NOTIFY=1` and `T2_PUSHOVER` names a (fake) client.  A
+missing, failing or hung client (20 s) costs one line on stderr, never the exit code
+(t2lib/notify.py).
+
+## Roots
+
+| Root | Default | Override |
+|---|---|---|
+| MAC_ROOT | `~/backotter-work/test2` on the Mac | `T2_MAC_ROOT` |
+| HOST_ROOT | `/bkoscratch/test2` on each host | `T2_HOST_ROOT` |
+| COPY_ROOT | `~/backotter-work/t2/copy` on each host | `T2_COPY_ROOT` |
+| BKO_GIT | `~/git` on the Mac (restic, rustic_core, rustic) | `BKO_GIT` |
+
+Tests set all of them; `t2 ledger seed-current` refuses the default MAC_ROOT.
+
+## Tests
+
+    testvm/test2/t2 self-test        every tests/test_*.py and testvm/backshot2/tests/test_*.py (t2
+                                     UNIT_DIRS, one pool), drive.py --self-test, check-manifests.py
+                                     over stic's manifests (and --strict-watch) and the holt, gate,
+                                     guest and img specs, leakscan over the corpus, the fixtures and
+                                     guest/*.json and img/*.json, and the class table's check
+    cd testvm/test2 && python3 -B -m unittest tests.test_words tests.test_plan tests.test_carry tests.test_report
+
+They need no host, and run under `/usr/bin/python3` (3.9) and `python3` (3.14).
+The tests that model the farm read `tests/farm/hosts.json`, the host table as it was on
+2026-11-28 (copland a small default host), as BKO_HOSTS_JSON (each sets it before it imports
+t2lib), so a host leaving or joining testvm/hosts.json changes nothing they test; the live
+table's own checks (test_host_table, the real-table tests of test_host_limits, test_ties and
+test_audit_hosts, drive.py --self-test) read testvm/hosts.json (copland out 2026-11-29 to 2026-12-02, choubox since 2026-12-13).
+`t2 self-test` runs each test file in a process of its own, 6 at once (`T2_SELFTEST_JOBS`,
+never more than the CPUs), the biggest files first, each with a TMPDIR of its own: ~110 s
+rather than 688 s one after another.  The tests in `UNIT_SERIAL` (t2) leave the pool and
+run after it, alone: test_plan.Performance, whose 2 s plan limits took 2.49 s beside the
+other files and 1.56 s alone (~6 s).  Since 2026-11-19 its timings are the best of up to 3
+(2.03 s alone on a Mac busy with other work), and the 12-commit one's scaling is a count of
+its git runs, with a 3 s wall limit for gross slowdowns.  Nothing runs twice: a file that
+fails, in the pool or alone, fails the self-test (a FAIL that passes again is a FLAKY-FAIL).
+Its line is the one unittest would print for them all ("OK (skipped=N)", "FAILED (failures=F, ...)"); a failing
+file's last 30 lines follow.
+In BkoTest2 and SweepTest2, gate:selftest runs beside the stic, holt and guest children
+(`bko.Conductor.early_selftest`, `gate.early_selftest`): its attempt 1 runs from the gate
+child's own Mac tree, made then (`MAC_ROOT/runs/t2g-S/mac-tree.json`, which the gate child
+adopts), into `runs/t2g-S/gate/selftest/early.json`, and the gate child takes it as its
+attempt 1 when its tree is that one (path and digest), else runs it as before.  A run that
+stops meanwhile keeps nothing, and a gate child that never runs leaves no tree.
+P2's run in a synthetic world (`tests/fixtures/p2/world.py`: a temporary checkout
+with every cell, fixture forks for BKO_GIT, both hosts' facts and seeded rows).
+`T2_GOLDEN=bless` rewrites the plan form's golden files in
+`tests/fixtures/p2/golden/`.
+
+## Stand-ins until later pieces
+
+Until M1 affected.sh v1 serves the carry rule and any holt code change outside
+`plan_visible` reaches all 114 sources; until G2 a judge change makes cells due
+(`policy.judge_change`); until H3 `+close` is refused, variants run as runs of their
+own and `+img` runs as its own job.  G3, H4, C1, S1 and R1 are later still.
+
+## GuestTest2 and ImgTest2 in the plan
+
+A guest's row with `extra.to_class_only` (a FAIL whose only causes are new log lines or
+standing LIMITs nobody has classed) makes the cell `to-class`: reported, exit 1, never
+due and never rerun, until `t2 guest-lines --accept` or a `guest/limits.json` entry
+classes it.  A `--try` cell whose last `--try` is over 7 days old is due
+(`guest:7day`).  A guest's merged update isn't a PASS: the merged image hasn't booted.  In an update round
+sculpt2610 runs `guest/update-sculpt.sh` (`testvm/sculpt-update` under the round's shared fleet lock, no
+`--publish`: run `vm-store publish sculpt2610` on Chopin after the round); its console probe also runs
+`sculpt-update --check`, whose "newer image" or "newer release" is a note of `image:current`, never a FAIL.
+qubes43's probe does the same with `make-qubes.sh --check` (the pinned ISO against the mirror's newest stable 4.x).
+A guest cell keys only what its guest runs (`guest/spec.json`): `update/in-guest.sh` by its
+`# t2-section:` markers, the prologue and the guest's own sections (`in-guest.sh#Linux.apt`).
+A section holds only code its guests alone run: every test that picks one (an if or elif
+condition, a case pattern, a for list, and the fi, done or `;;` that ends it) is the
+prologue's, or Linux.common's inside Linux, and so is what a guest of any package manager may
+run (the NILFS2, btrfs and ZFS fixes); test_vm_update checks it (each stretch of a section
+parses alone, between such a test and its end).
+`vm-update` by its code (`pycode:`: `keys.python_code`, the file less its comments and
+docstrings, which only `--help` reads), so a comment or help-text edit re-tests no guest;
+`vm-mount` and `vm-umount` only on Linux guests (`plats`), since vm-update's host mount check
+runs them only on a guest whose `uname -s` is Linux.  A code change to vm-update, or a change
+to job.sh, check-image.sh, check-after.sh, guest_judge.py or known-lines.json's `all` or `host`
+(the host-noise lines every guest takes, docs/design/test2.md step 5), still makes every guest due: each of them runs, or judges, every guest.
+Stic and holt cells key a guest's fingerprint (`vms/G/image-fingerprint.json`) when it
+speaks for the current generation, else the generation; a new generation at the same
+fingerprint is soft-stale and runs no canary, and the first plan after a fingerprint
+appears writes `carry:fingerprint` rows.  An image is due when its binaries moved
+(`img:new`) or its panel is owed (`img:panel-owed`); a harness change alone is soft-stale.
+Guest and img cells need a PASS at every reachable host's key.

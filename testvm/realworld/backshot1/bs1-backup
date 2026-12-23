@@ -1,0 +1,1111 @@
+#!/bin/bash
+# BackShot1, phase 1: back up the running system.  As root, on the machine.
+#
+# Writes runs/DISTRO-STAMP/ on the backup drive, beside this script: the layout, a
+# manifest, the repository and its password, run.log, and PHASE1_OK once the
+# backup has passed `check --read-data`.  Changes nothing on the internal disk.
+#
+# The snapshot is of a read-only bind tree of every real filesystem mounted from
+# the internal disk, through whatever stack of LUKS, LVM, md, btrfs or ZFS it is
+# on.  So /proc, /sys, /run and the backup drive aren't in it and no exclusions
+# are needed.  There's no filesystem snapshot: files that change while this
+# runs are caught at different moments, as they are for anyone backing up a live
+# system.  btrfs subvolumes and ZFS datasets that aren't mounted aren't backed up.
+# The baseline records each btrfs filesystem's subvolumes, nested ones too
+# (btrfs-subvolumes.txt, btrfs_subvols in bs1-common), for bs1-verify.
+#
+# --detach runs phase 1 apart from this session, so a dropped connection
+# can't stop it halfway (phase1_detach, below): output in
+# /run/backotter/phase1.out, its exit status in /run/backotter/phase1.exit
+# once it ends (FreeBSD: /var/run/backotter).  backshot1 phase1 --detach
+# starts it and polls.
+#
+# On ostree (docs/design/bazzite.md) the tree is fstab's, from the layout's
+# storage.backup_sources: the physical root (/sysroot) at /, /var/home at /home.
+# It also stops if a deployment is staged or pending, or a btrfs subvolume
+# isn't in the tree; holds the updaters off for this boot; records the
+# deployments in the baseline; and fails if they or /boot/loader moved while
+# it ran.
+#
+# On ABRoot (Vanilla OS: docs/design/vanillaos.md) the tree is the layout's
+# six-path one: / (the present root, raw: its image's /etc, whose changes are
+# in /var/lib/abroot/etc/LABEL), /boot, /boot/efi, /var, and the init LV at
+# /boot/init and the other root at /part-future, which nothing mounts: phase 1
+# mounts those two read-only under RO_MOUNTS as the layout's mount hints say.
+# It stops if an ABRoot operation is running, an upgrade waits for a reboot
+# (the master grub.cfg boots another root than the running one), or the
+# layout isn't the two-root thin one load restores (bs1-abroot preflight);
+# holds vanilla-updates off for this boot; records both roots in the baseline
+# (abroot.txt); and fails if the master grub.cfg, grub.cfg.future or the lock
+# moved while it ran.
+#
+# On SteamOS 3 (docs/design/steamos.md) the tree is the layout's eight-path
+# one: the booted slot's rootfs at / (raw: its image's /etc, whose changes
+# are the upper in its var), its var at /var and efi at /efi, the ESP at
+# /esp, home at /home, and the other slot's rootfs, var and efi at /var/mnt,
+# /var/mnt/var and /var/mnt/efi, which nothing mounts: phase 1 mounts those
+# three read-only under RO_MOUNTS as the layout's mount hints say.  /efi and
+# /esp are automounts, triggered before each coverage check.  It stops if
+# an update waits for its reboot or runs, steamcl boots another slot next,
+# both slots hold one build, or the layout isn't the one load restores
+# (bs1-steamos preflight and busy); stops and masks atomupd and rauc for this
+# boot before that, --preflight too, as Game Mode's Steam client starts
+# atomupd at each start of its own; records
+# both slots in the baseline (slots.txt); and fails if the running and
+# chosen slot, the boot records' choosing keys or the update marks moved
+# while it ran.
+#
+# On a systemd-sysupdate image (GNOME OS: docs/design/gnome-os.md; bs1-common's
+# is_sysupdate) the tree is the layout's: the physical btrfs root at / (its
+# /etc the confext overlay's upper) and the ESP at /boot.  /usr's A/B slots
+# and their verity hash partitions are raw partitions the dump lists (fstype
+# raw, from null, at /.bko-holt/rawpart/PARTUUID.img): after the baseline's
+# manifest, bko-holt rawpart-stage copies them onto the drive, each checked
+# against its dump's size and SHA-256, and the stage is bound read-only at
+# that path in the tree (rawpart_stage in bs1-common), and taken away after
+# the backup.  The dump keeps the root's LUKS2 header (its TPM2 token and
+# recovery key), which phase 1 puts beside the layout, where load reads it
+# (keep_headers).
+# It stops if an update waits for its reboot or runs, a slot is half
+# written, a newer UKI waits for its first good boot, or fwupd is at work
+# (bs1-sysupdate preflight and busy); stops and masks sysupdate's and
+# fwupd's units for this boot; records the slots, UKIs and boot entries in
+# the baseline (sysupdate.txt); and fails if a slot's label, a UKI or a
+# boot entry variable moved while it ran.
+#
+# On deepin 25 (its immutable system: docs/design/deepin.md; bs1-common's
+# is_deepin) the tree is the plain one: / (Roota, ext4: the ostree base
+# deployments), /persistent (_dde_data, ext4: the layers of /usr, /etc and
+# /opt, and /var, /home and /root), /boot and the ESP at /boot/efi, never the
+# overlays.  Both the preflight and phase 1 first wait for deepin's cleanup
+# job, which comes 5 min after a boot, to run to its end (deepin_settle); it
+# stops if a merge, a clean-up or a new deployment waits for a reboot, the
+# writable mode is on, the rollback entry is booted, or a package or
+# deployment job is at work (bs1-deepin preflight and busy).  The dump keeps
+# every LUKS2 header (--keep-luks-header all; keep_headers): deepin's
+# usec-full-crypt token is in it.  Phase 1 stops and masks the cleanup job
+# and the updaters (lastore, apt's and the app store's timers) for this boot;
+# checks the three ostree repositories (bs1-deepin fsck) and records the
+# deployments, both GRUB entries' kernels, the key slots and tokens and the
+# hard links in the baseline (deepin.txt); and fails if a deployment, a
+# kernel or grub.cfg moved while it ran.  lastore's apt token
+# (/etc/apt/apt.conf.d/99lastore-token.conf) is in no record: the manifest
+# has its entry without a hash.
+#
+# Raw volumes (Nobara's nobara_reserve: docs/design/nobara.md G7; bs1-common's
+# rawvol_stream) are LVs the dump lists as their bytes (fstype raw, from null,
+# at /.bko-holt/raw/VG/LV.img).  Phase 1 makes /.bko-holt/raw in the running
+# root before the baseline's manifest (the restore brings that directory
+# back); after it, streams each LV straight into the repository, a snapshot
+# of its own at that path, read once to its SHA-256 (baseline/rawvol.txt,
+# which bs1-restore holds the restored LV to; LV.img.sha256, staged on the
+# drive and bound read-only there in the tree); after the tree's backup,
+# merges the snapshots into one (rawvol_merge: none of them may be of an
+# incomplete backup, an error_count or items_incomplete in its summary, as
+# the merged one's summary is new; they're kept as they were in
+# baseline/snapshots-premerge.json), and checks that it holds each image as
+# load will look for it.  An LV that's open or has a holder (mounted, a
+# VM's disk, a dm-crypt on it) isn't streamed: phase 1 stops.  The stage
+# goes on any exit.
+#
+# The repository is runs/RUN/repo on the drive, or with BACKUP_REPO in
+# bs1.conf (README.md, "Network repository") BACKUP_REPO/RUN on a REST
+# server, named in runs/RUN/repo-url; the preflight checks the server
+# answers and takes the login (keys/rest-password), and the drive then
+# needs room for what still goes on it alone (room_need in bs1-common).
+#
+# On Puppy Linux (docs/design/puppy.md: a frugal install in PUPMODE 12;
+# bs1-common's is_puppy) the tree is the layout's: the ext4 Puppy has at
+# /initrd/mnt/dev_save (the sfs files, the kernel, the initrd, SAVESPEC and
+# the save folder, whose upper/ is the running overlay's upper) and the ESP
+# at /run/puppy/esp, which nothing mounts: phase 1 mounts it read-only under
+# RO_MOUNTS, as the layout's mount hint says, before the coverage check;
+# never the merged /.  The root-on-disk check is of /initrd/mnt/dev_save.
+#
+# On EasyOS (docs/design/easyos.md: its drive image, the session written
+# straight to the disk; bs1-common's is_easyos) the same way: the tree is
+# the layout's, the ext4 EasyOS has at /mnt/NAME (the working directory:
+# kernel, initrd, sfs files, releases and the session, whose
+# .session/session1 is the running overlay's upper) and the FAT (Limine) at
+# /run/easyos/esp, which nothing mounts: phase 1 mounts it read-only under
+# RO_MOUNTS, in a tmpfs of its own (EasyOS's /run is in the session), before
+# the coverage check; never the merged /.  It stops at once when the
+# session is in zram (bs1-common's easyos_session_check, bko-holt dump's
+# reason).  The root-on-disk check is of the working partition.
+#
+# On Proxmox VE with proxmox-boot-tool (docs/design/proxmox.md) the ESPs in
+# /etc/kernel/proxmox-boot-uuids are mounted by nothing and aren't backed up:
+# the coverage check names them, and the dump's boot.proxmox_boot must list
+# the same ones, since the restore makes them again from /boot.  /etc/pve is
+# pmxcfs's FUSE view of /var/lib/pve-cluster/config.db, which is backed up
+# with /; the tree's binds don't cross into it, nor into /var/lib/lxcfs.  It
+# fails if pmxcfs checkpointed config.db while rustic read it.
+#
+# On TrueNAS (docs/design/truenas.md) the ESP on the boot-pool disk is
+# mounted by nothing and isn't backed up either: the coverage check names
+# it, and the dump's boot.truenas must list it with its volume ID, of
+# TrueNAS 25.10, holding only what the restore's grub-install writes again
+# (truenas_check).  A ZFS dataset mounted twice (.system/cores) is in the
+# tree once, as in the dump.  On every system but ABRoot and ostree, a
+# source the dump lists that nothing mounts (an inactive boot environment)
+# stops it: the tree wouldn't hold it.  It fails if the middleware wrote
+# its config database, /data/freenas-v1.db, while rustic read it, whose rows
+# it records in baseline/truenas-db.txt for bs1-verify.  And on TrueNAS
+# bs1-adopt's settings must be in that database, and this a later boot than
+# adopt's last change to it (truenas_adopted).
+#
+# Encrypted volumes: both the preflight and phase 1 check that the drive's
+# keys/disk-passphrase opens each one, and say how they unlock at boot,
+# UNLOCK=drive, own, attended or none (unlock_mode in bs1-common; drive
+# needs this boot to have been opened by the drive's key, so one reboot
+# after bs1-adopt).  Phase 1 writes it to baseline/unlock.txt, which
+# bs1-verify checks the restored boot against, and NEEDS_PASSPHRASE_AT_BOOT
+# for an attended run.
+#
+# The preflight and phase 1 hold a sleep, idle and lid-switch inhibitor
+# while they run (hold_awake in bs1-common): an idle desktop suspended a
+# phase 1 once.
+#
+# On FreeBSD (docs/design/freebsd-bs1.md) the functions are
+# bs1-common-freebsd's: the tree is nullfs, hold_awake holds cron
+# (hold_periodic), and the GELI providers that ask are tested with the
+# drive's key.  Both the preflight and phase 1 first run the lane's disk
+# guard (bs1-lane guard --lane, D3), and stop on a ZFS root with any boot
+# environment but the booted one (bsd_be_check, D9), in place of
+# unhinted_check.  The baseline has gpart's view (gpart.txt,
+# gpart-backup.txt) in place of lsblk.txt and sfdisk.txt.
+
+# shellcheck disable=SC1091
+. "$(dirname "$(readlink -f "$0")")/bs1-common"
+
+# phase1_detach DIR SELF: --detach (GF3, docs/design/gentoo-finish.md), on
+# bs1-restore's pattern: SELF (this script), with no option, apart from this
+# session, so that a dropped SSH connection can't stop phase 1 halfway.  Its
+# output goes to DIR/phase1.out, its pid to DIR/phase1.pid, and its exit
+# status to DIR/phase1.exit once it ends; backshot1 phase1 --detach polls
+# that.  setsid -f, and on systemd inside a scope of its own (systemd-run
+# --scope), out of the SSH session's, which logind kills at the session's
+# end where KillUserProcesses is set; FreeBSD's daemon(8), which -o appends
+# the output with.  One at a time: refused while the pid in phase1.pid lives
+# with no phase1.exit.  Not on Puppy, whose /run is in the save layer, which
+# phase 1 backs up (README, Gentoo: a log of the backup's own in the tree
+# failed a verify), nor on EasyOS, whose /run is in its session, on the
+# working partition phase 1 backs up (is_puppy leaves EasyOS out).  The A100's phase 1s were started so by hand
+# (systemd-run, setsid nohup: the controller ran them in the foreground).
+# Systemd is PID 1's name, not /run/systemd/system: KaOS's dinit makes that
+# directory (its rcboot.sh) and keeps systemd-run, which can't work there.
+phase1_detach() {
+    local dir=$1 self=$2 pid scope=() body
+    if is_puppy; then
+        echo "bs1-backup --detach: Puppy's /run is in the save layer, which phase 1 backs up: run it in the foreground" >&2
+        return 2
+    fi
+    if is_easyos; then
+        echo "bs1-backup --detach: EasyOS's /run is in its session, on the working partition phase 1 backs up: run it in the foreground" >&2
+        return 2
+    fi
+    # shellcheck disable=SC2174  # its parent is the system's /run
+    mkdir -p -m 700 "$dir" || { echo "can't make $dir" >&2; return 2; }
+    pid=$(cat "$dir/phase1.pid" 2>/dev/null)
+    if [[ $pid =~ ^[0-9]+$ && ! -e $dir/phase1.exit ]] && kill -0 "$pid" 2>/dev/null; then
+        echo "a detached phase 1 is running already (pid $pid): its output is in $dir/phase1.out; nobody may be waiting to save its record: backshot1 save-run NAME, once it has passed" >&2
+        return 2
+    fi
+    rm -f "$dir/phase1.exit" "$dir/phase1.pid"
+    : >"$dir/phase1.out"
+    # shellcheck disable=SC2016  # expanded by the detached bash
+    body='echo $$ >"$0/phase1.pid"; "$1" "$2"; echo $? >"$0/phase1.exit"'
+    if [[ $OSTYPE == freebsd* ]]; then
+        daemon -o "$dir/phase1.out" "$BASH" -c "$body" "$dir" "$BASH" "$self" </dev/null >/dev/null 2>&1 ||
+            { echo "daemon couldn't start phase 1" >&2; return 2; }
+    else
+        if [[ $(pid1_name) == systemd ]] && command -v systemd-run >/dev/null; then
+            scope=(systemd-run --scope --quiet --unit="bs1-phase1-$(date -u +%Y%m%d%H%M%S)" --description="BackShot1 phase 1 (bs1-backup --detach)")
+        fi
+        ${scope[@]+"${scope[@]}"} setsid -f "$BASH" -c "$body" "$dir" "$BASH" "$self" </dev/null >>"$dir/phase1.out" 2>&1 ||
+            { echo "couldn't start phase 1${scope[*]:+ (in a scope of its own, by systemd-run)}" >&2; return 2; }
+    fi
+    echo "started: output in $dir/phase1.out, exit status in $dir/phase1.exit"
+}
+if [[ ${1:-} == --detach ]]; then
+    [[ $# -eq 1 ]] || { echo "usage: bs1-backup --detach (phase 1, no other option)" >&2; exit 2; }
+    phase1_detach "$SYS_RUN/backotter" "$(readlink -f "$0")"
+    exit
+fi
+
+# The private directory dump writes LUKS2 headers to (phase 1's, below).
+hdr=
+trap '[[ -z $hdr ]] || rm -rf "$hdr"; rawvol_unstage; rawpart_unstage; drop_tree' EXIT
+trap 'die "interrupted"' INT TERM HUP
+hold_awake "bs1-backup${1:+ $1}: a suspend would cut the controller's SSH"
+
+step "preflight"
+# FreeBSD: the lane's disk guard (D3) before anything else.
+if [[ $OSTYPE == freebsd* ]]; then
+    sh "$HERE/bs1-lane" guard --lane || die "the lane's disk guard (bs1-lane, D3) stopped it"
+fi
+our_host=$(this_host)
+our_name "$our_host" || die "this is $our_host, not $SOURCE_HOST"
+disk=$(internal_disk) || die "no single disk has serial $INTERNAL_SERIAL"
+# EasyOS: only a session written straight to the disk is backed up live.
+if is_easyos; then why=$(easyos_session_check) || die "$why"; fi
+on_disk "$(root_source)" "$disk" || die "$(root_mount) isn't on $disk"
+# An ESP on an automount appears only when something looks at it.
+ls /boot/efi /efi /boot >/dev/null 2>&1
+steamos_automounts
+# Solus's ESP, out of fstab, at /boot by clr-boot-manager mount-boot, for the
+# coverage check, the dump and the tree (bs1-common).
+esp=$(mount_cbm_esp "$disk") || die "Solus's ESP: $esp"
+[[ -z $esp ]] || say "$esp"
+# FreeBSD (docs/design/freebsd-bs1.md): the boot environments (D9), before
+# the coverage check, which would stop at an inactive BE with less to say.
+# bsd_be_check: on a ZFS root, every boot environment bectl lists but the
+# booted one stops it, by name: bko-holt backs up no FreeBSD BE
+# (holt/src/zfs_be.rs), so the restore wouldn't have it.  One activated for
+# the next boot (R or T, without N) too: an upgrade is pending.  canmount=off
+# containers aren't BEs, and bectl doesn't list them.  Says why, and false.
+bsd_be_check() {
+    local out bad
+    [[ $(bsd_mounts | awk '$2 == "/" { print $3 }') == zfs ]] || return 0
+    out=$(bectl list -H 2>&1) || { echo "bectl list failed on this ZFS root: $out"; return 1; }
+    bad=$(awk -F'\t' 'NF && $2 !~ /N/ { printf "%s%s (%s)", (n++ ? ", " : ""), $1, ($2 ~ /[RT]/ ? "activated for the next boot" : "inactive") }' <<<"$out")
+    [[ -z $bad ]] && return 0
+    echo "boot environments other than the booted one, which BackShot1 doesn't back up, so the restore wouldn't have them (D9): $bad; bectl destroy them, or boot the one to keep"
+    return 1
+}
+if [[ $OSTYPE == freebsd* ]]; then
+    why=$(bsd_be_check) || die "$why"
+fi
+# ABRoot's other root and init LV, SteamOS's other slot, Puppy's ESP and
+# EasyOS's FAT are mounted by nothing: checked once the dump has named them
+# (its backup_sources' mount hints), below.
+is_abroot || is_steamos || is_puppy || is_easyos || check_coverage "$disk"
+drive=$(backup_disk "$disk") || die "LABEL=$BACKUP_LABEL isn't a USB drive apart from $disk"
+for b in bko-holt rustic-bko; do [[ -x $BIN/$b ]] || die "no $BIN/$b"; done
+"$BIN/bko-holt" dump --help 2>&1 | grep -q -- --only-disk || die "this bko-holt has no --only-disk"
+# The deployments and where /boot/loader points, now; again after the backup.
+ostree_moved() { ostree admin status; readlink /boot/loader; }
+# bs1-ostree's refusals for LAYOUT, or why it couldn't tell, and false;
+# true only if it exits 0 with nothing to say.  Its exit status counts, not
+# only what it printed, so a crash is never a pass.
+ostree_preflight() {
+    local problems rc
+    problems=$(python3 "$HERE/bs1-ostree" preflight "$1")
+    rc=$?
+    [[ $rc -eq 0 && -z $problems ]] && return 0
+    if [[ $rc -eq 1 && -n $problems ]]; then echo "$problems"; else echo "bs1-ostree preflight failed (exit $rc)${problems:+: $problems}"; fi
+    return 1
+}
+# The same for ABRoot (docs/design/vanillaos.md): bs1-abroot's refusals.
+abroot_preflight() {
+    local problems rc
+    problems=$(python3 "$HERE/bs1-abroot" preflight "$1")
+    rc=$?
+    [[ $rc -eq 0 && -z $problems ]] && return 0
+    if [[ $rc -eq 1 && -n $problems ]]; then echo "$problems"; else echo "bs1-abroot preflight failed (exit $rc)${problems:+: $problems}"; fi
+    return 1
+}
+# The master grub.cfg and grub.cfg.future, which only an upgrade or a
+# rollback writes, and ABRoot's lock, now; again after the backup.
+abroot_moved() { python3 "$HERE/bs1-abroot" state; }
+# The same for SteamOS (docs/design/steamos.md): bs1-steamos's refusals.
+steamos_preflight() {
+    local problems rc
+    problems=$(python3 "$HERE/bs1-steamos" preflight "$1")
+    rc=$?
+    [[ $rc -eq 0 && -z $problems ]] && return 0
+    if [[ $rc -eq 1 && -n $problems ]]; then echo "$problems"; else echo "bs1-steamos preflight failed (exit $rc)${problems:+: $problems}"; fi
+    return 1
+}
+# The running slot and the one steamcl boots next, the boot records'
+# choosing keys and the update marks, which only an update, a reboot-other
+# or set-mode changes; now, and again after the backup.
+steamos_moved() { python3 "$HERE/bs1-steamos" state; }
+# The same for a sysupdate image: bs1-sysupdate's refusals.
+sysupdate_preflight() {
+    local problems rc
+    problems=$(python3 "$HERE/bs1-sysupdate" preflight "$1")
+    rc=$?
+    [[ $rc -eq 0 && -z $problems ]] && return 0
+    if [[ $rc -eq 1 && -n $problems ]]; then echo "$problems"; else echo "bs1-sysupdate preflight failed (exit $rc)${problems:+: $problems}"; fi
+    return 1
+}
+# A sysupdate worker or fwupd at work, which a stop would cut short.
+sysupdate_busy() {
+    local problems rc
+    problems=$(python3 "$HERE/bs1-sysupdate" busy)
+    rc=$?
+    [[ $rc -eq 0 && -z $problems ]] && return 0
+    if [[ $rc -eq 1 && -n $problems ]]; then echo "$problems"; else echo "bs1-sysupdate busy failed (exit $rc)${problems:+: $problems}"; fi
+    return 1
+}
+# The slots' labels, the UKIs' names and the boot entry variables, which
+# only an update or a bootctl changes; now, and again after the backup.
+sysupdate_moved() { python3 "$HERE/bs1-sysupdate" state; }
+# The same for deepin's immutable system: bs1-deepin's refusals.
+deepin_preflight() {
+    local problems rc
+    problems=$(python3 "$HERE/bs1-deepin" preflight "$1")
+    rc=$?
+    [[ $rc -eq 0 && -z $problems ]] && return 0
+    if [[ $rc -eq 1 && -n $problems ]]; then echo "$problems"; else echo "bs1-deepin preflight failed (exit $rc)${problems:+: $problems}"; fi
+    return 1
+}
+# deepin-immutable-ctl, a package tool or a lastore job at work.
+deepin_busy() {
+    local problems rc
+    problems=$(python3 "$HERE/bs1-deepin" busy)
+    rc=$?
+    [[ $rc -eq 0 && -z $problems ]] && return 0
+    if [[ $rc -eq 1 && -n $problems ]]; then echo "$problems"; else echo "bs1-deepin busy failed (exit $rc)${problems:+: $problems}"; fi
+    return 1
+}
+# The deployments, grub.cfg, /boot's kernels and the waiting merges, which
+# only an upgrade, a rollback or a cleanup changes; now, and again after the
+# backup.
+deepin_moved() { python3 "$HERE/bs1-deepin" state; }
+# bko-holt dump's flags here: a sysupdate image's LUKS2 headers (GNOME OS's
+# root: dump keeps it always) go to DIR; and deepin's, which dump keeps when
+# asked.  DIR is a private directory under SYS_RUN, never one on the backup
+# drive: dump writes no header below a directory that others can change, and
+# a drive's root may be one (run c1's was 0777).  keep_headers then puts them beside the layout.
+dump_flags() {
+    if is_sysupdate; then echo "--luks-header-dir $1"
+    elif is_deepin; then echo "--keep-luks-header all --luks-header-dir $1"
+    fi
+}
+# keep_headers DIR RUN: the LUKS2 headers RUN's layout lists, copied from DIR
+# (dump's --luks-header-dir) to beside the layout, where load reads each by
+# its "file"; mode 0600, and each copy read back.  False, and why, if one
+# isn't the size and SHA-256 the layout has.
+keep_headers() {
+    python3 - "$1" "$2" <<'PY'
+import hashlib, json, os, sys
+src, run = sys.argv[1:]
+def no(why):
+    print(why)
+    sys.exit(1)
+def facts(path):
+    h, n = hashlib.sha256(), 0
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+            n += len(b)
+    return n, h.hexdigest()
+try:
+    with open(os.path.join(run, "layout.json")) as f:
+        heads = json.load(f)["storage"].get("luks_headers") or []
+    for h in heads:
+        name = str(h.get("file") or "")
+        if not name or "/" in name:
+            no(f"the layout names a LUKS2 header's file {name!r}, which isn't a file's name")
+        a, b, want = os.path.join(src, name), os.path.join(run, name), (h.get("bytes"), h.get("sha256"))
+        if facts(a) != want:
+            no(f"the LUKS2 header {a} isn't the one the layout lists (its size or SHA-256 differs)")
+        with open(a, "rb") as f, os.fdopen(os.open(b, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "wb") as g:
+            for x in iter(lambda: f.read(1 << 20), b""):
+                g.write(x)
+            g.flush()
+            os.fsync(g.fileno())
+        if facts(b) != want:
+            no(f"the copy of the LUKS2 header at {b} isn't the one the layout lists")
+except (OSError, ValueError, KeyError) as e:
+    no(f"can't keep the LUKS2 headers beside the layout: {type(e).__name__}: {e}")
+PY
+}
+# kept_headers RUN: the LUKS2 header files RUN's layout lists, each of which
+# must be beside it; else false and why.
+kept_headers() {
+    local hdrs h
+    hdrs=$(python3 -c 'import json, sys; print(" ".join(h.get("file") or "?" for h in json.load(open(sys.argv[1]))["storage"].get("luks_headers") or []))' "$1/layout.json") ||
+        { echo "can't read the layout's LUKS2 headers"; return 1; }
+    for h in $hdrs; do [[ -s $1/$h ]] || { echo "the dump lists the LUKS2 header $h, and it isn't beside the layout in $1"; return 1; }; done
+    echo "$hdrs"
+}
+# An update being written or waiting for its reboot (bs1-steamos busy).
+steamos_busy() {
+    local problems rc
+    problems=$(python3 "$HERE/bs1-steamos" busy)
+    rc=$?
+    [[ $rc -eq 0 && -z $problems ]] && return 0
+    if [[ $rc -eq 1 && -n $problems ]]; then echo "$problems"; else echo "bs1-steamos busy failed (exit $rc)${problems:+: $problems}"; fi
+    return 1
+}
+# SteamOS: Game Mode's Steam client starts atomupd whenever it starts, with
+# no update under way, so atomupd running is no reason to stop.  With none
+# under way or waiting, it is stopped and masked for this boot (in /run:
+# nothing on the disk), here for --preflight and phase 1 alike, before the
+# checks that refuse a running one; and asked again, for an update that began
+# meanwhile.
+if is_steamos; then
+    why=$(steamos_busy) || die "$why"
+    steamos_hold_updates
+    why=$(steamos_busy) || die "an update began as atomupd was stopped, which cut it short; reboot, update again, then back up: $why"
+fi
+if is_ostree || is_abroot || is_steamos || is_sysupdate; then
+    for u in $UPDATERS; do
+        ! systemctl is-active -q "$u.service" || die "$u.service is running: an update may be under way; wait for it to finish"
+    done
+fi
+# unlock_check LAYOUT: unlock_mode's lines, after checking the drive's key
+# against every LUKS volume and the record's initramfs generator against
+# the dump's (not for family N: bko-holt's dump names no generator on
+# NixOS); false with the reason if one fails.
+unlock_check() {
+    local key=$HERE/keys/disk-passphrase gen dumped
+    if [[ -n $(luks_devices "$disk") ]]; then
+        [[ -s $key ]] || { echo "encrypted volumes need the passphrase in $key"; return 1; }
+        luks_key_test "$disk" "$key" || return 1
+    fi
+    # FreeBSD: the GELI providers that ask for a passphrase (geli_providers'
+    # ITERATIONS isn't -1), by geli attach -C, which attaches nothing.
+    if [[ $OSTYPE == freebsd* ]] && geli_providers "$disk" | awk '$3 != -1 { f = 1 } END { exit !f }'; then
+        [[ -s $key ]] || { echo "GELI providers need the passphrase in $key"; return 1; }
+        geli_key_test "$disk" "$key" || return 1
+    fi
+    gen=$(luks_rec generator) || gen=
+    if [[ -n $gen && $(luks_rec family) =~ ^[SDEBPR]$ ]]; then
+        dumped=$(python3 -c 'import json, sys; print(((json.load(open(sys.argv[1])).get("boot") or {}).get("initramfs") or {}).get("generator") or "")' "$1")
+        [[ $dumped == "$gen" ]] || { echo "$LUKS_REC was written for $gen's initramfs, but bko-holt dump says ${dumped:-none}: bs1-adopt again"; return 1; }
+    fi
+    # Family U (KDE Linux): its addon on the ESP, which the backup takes.
+    if [[ $(luks_rec family) == U && ! -f $(luks_rec esp)/$(luks_rec image) ]]; then
+        echo "$LUKS_REC is family U, but its addon $(luks_rec esp)/$(luks_rec image) isn't on the ESP: bs1-adopt again"
+        return 1
+    fi
+    # Family Z (ZFSBootMenu): the drive's key against each ZFS encryption
+    # root that asks, and the dump must see ZFSBootMenu too.
+    if [[ $(luks_rec family) == Z ]]; then
+        [[ -s $key ]] || { echo "encrypted volumes need the passphrase in $key"; return 1; }
+        # shellcheck disable=SC2046
+        zfs_key_test "$key" $(layout_zfs_passphrase "$1") || return 1
+        python3 -c 'import json, sys; sys.exit(0 if isinstance((json.load(open(sys.argv[1])).get("boot") or {}).get("zfsbootmenu"), dict) else 1)' "$1" ||
+            { echo "$LUKS_REC is for ZFSBootMenu (family Z), but bko-holt dump finds none: bs1-adopt again"; return 1; }
+    fi
+    unlock_mode "$disk" "$1"
+}
+# proxmox_check LAYOUT: on a proxmox-boot-tool system, the dump's
+# boot.proxmox_boot must list the ESPs PROXMOX_ESPS does, in its order, or
+# load wouldn't make them again (the coverage check passed them over).  Says
+# which, or why not and false; nothing elsewhere.
+proxmox_check() {
+    [[ -r $PROXMOX_ESPS ]] || return 0
+    python3 - "$1" "$PROXMOX_ESPS" <<'PY'
+import json, sys
+pb = (json.load(open(sys.argv[1])).get("boot") or {}).get("proxmox_boot") or {}
+want = [l.strip() for l in open(sys.argv[2]) if l.strip() and not l.strip().startswith("#")]
+got = pb.get("uuids") or []
+if [u.upper() for u in got] != [u.upper() for u in want]:
+    print(f"{sys.argv[2]} lists {' '.join(want) or 'nothing'}, but bko-holt dump's boot.proxmox_boot has {' '.join(got) or 'none'}: this bko-holt wouldn't make proxmox-boot-tool's ESPs again")
+    sys.exit(1)
+modes = " ".join(f"{e.get('uuid')} ({e.get('device')}, {e.get('mode')})" for e in pb.get("esps") or [])
+print(f"proxmox-boot-tool's ESPs, not in the backup, which the restore formats and proxmox-boot-tool init and refresh make again: {modes}")
+PY
+}
+# truenas_check LAYOUT: on TrueNAS (is_truenas), the dump must be of
+# TrueNAS 25.10 (os.product), the one release bko-holt load restores, and
+# its boot.truenas.esps must list each of the disk's ESPs (truenas_esps:
+# the coverage check passed over the unmounted ones) with the same volume
+# ID, or load wouldn't make them again.  Each must hold nothing but what
+# that remake writes, grub-install's EFI/debian (shim, MokManager, the
+# fallback, GRUB and its grub.cfg stub) and the copy of GRUB at
+# EFI/boot/bootx64.efi, as the dump read it, or the rest would be lost.
+# Says which, or why not and false; nothing elsewhere.
+truenas_check() {
+    local esps
+    is_truenas || return 0
+    esps=$(truenas_esps "$disk")
+    # shellcheck disable=SC2086
+    python3 - "$1" $esps <<'PY'
+import fnmatch, json, sys
+d = json.load(open(sys.argv[1]))
+tn = (d.get("boot") or {}).get("truenas")
+if not isinstance(tn, dict):
+    print("this is TrueNAS (/etc/version, midclt), but bko-holt dump has no boot.truenas: this bko-holt wouldn't make its ESPs again")
+    sys.exit(1)
+product = (d.get("os") or {}).get("product") or ""
+release = product[len("TrueNAS "):] if product.startswith("TrueNAS ") else ""
+if not (release == "25.10" or release.startswith("25.10.")):
+    print(f"bko-holt dump says this is {product or 'no TrueNAS release'}, and bko-holt load restores TrueNAS 25.10 only")
+    sys.exit(1)
+listed = {e.get("device"): e for e in tn.get("esps") or [] if isinstance(e, dict)}
+read = {e.get("device"): e.get("contents") for e in (d.get("boot") or {}).get("esps") or [] if isinstance(e, dict)}
+# What load's truenas arm writes on each ESP (load/truenas.rs), in any case.
+remade = ["efi/debian/shimx64.efi", "efi/debian/grubx64.efi", "efi/debian/mmx64.efi", "efi/debian/fbx64.efi",
+          "efi/debian/bootx64.csv", "efi/debian/grub.cfg", "efi/boot/bootx64.efi"]
+args, bad, ok = sys.argv[2:], [], []
+for dev, uuid in zip(args[::2], args[1::2]):
+    name = dev.removeprefix("/dev/")
+    uuid = "" if uuid == "-" else uuid
+    e = listed.get(name)
+    if e is None:
+        bad.append(f"{dev} isn't in its boot.truenas.esps")
+        continue
+    if (e.get("uuid") or "").upper() != uuid.upper():
+        bad.append(f"{dev}'s volume ID is {uuid or 'none'}, but boot.truenas.esps says {e.get('uuid') or 'none'}")
+        continue
+    files = (read.get(name) or {}).get("files") if isinstance(read.get(name), dict) else None
+    if e.get("read") is not True or not isinstance(files, list):
+        bad.append(f"bko-holt dump couldn't read {dev}, so nothing says the remade ESP would hold all it holds")
+        continue
+    kept = [f.get("path") or "?" for f in files if not any(fnmatch.fnmatch((f.get("path") or "").lower(), p) for p in remade)]
+    if kept:
+        bad.append(f"{dev} holds {' '.join(kept[:5])}{' ...' if len(kept) > 5 else ''}, which the restore's grub-install wouldn't write again")
+        continue
+    ok.append(f"{dev} ({uuid or 'no volume ID'}, {len(files)} files)")
+if bad:
+    print("TrueNAS's ESPs aren't backed up, and this bko-holt wouldn't make them again: " + "; ".join(bad))
+    sys.exit(1)
+if ok:
+    print(f"TrueNAS {release}'s ESPs, not in the backup, which the restore formats with their volume IDs and its grub-install makes again: {' '.join(ok)}")
+PY
+}
+# truenas_adopted: on TrueNAS, bs1-adopt's settings must be in the
+# middleware's database, which writes /etc from it at every boot (bs1-adopt,
+# truenas_hostname and the rest): the hostname, the fixed ed25519 host key
+# (services_ssh, base64), ssh.service started at boot and mDNS announced.  And
+# this boot must be a later one than the one adopt last changed them in
+# (TRUENAS_STAMP), so that the baseline is what a boot makes of the
+# database, as the restored system's first boot is, and the settings are
+# seen to stay.  Says why not, and false; nothing elsewhere.
+truenas_adopted() {
+    local boot stamp t rc
+    is_truenas || return 0
+    [[ -s $TRUENAS_STAMP ]] || { echo "this is TrueNAS, and bs1-adopt hasn't put BackShot1's settings in its middleware's database ($TRUENAS_STAMP): run bs1-adopt, then reboot"; return 1; }
+    boot=$(cat "$BOOT_ID")
+    stamp=$(sed -n 's/^boot_id=//p' "$TRUENAS_STAMP")
+    [[ $stamp != "$boot" ]] || { echo "bs1-adopt changed TrueNAS's configuration in this boot: reboot first (systemctl reboot), so that /etc is what the middleware makes of it at a boot"; return 1; }
+    t=$(mktemp -d) || return 1
+    if ! midclt call network.configuration.config >"$t/net" || ! midclt call datastore.config services.ssh >"$t/ssh" ||
+        ! midclt call service.query '[["service", "=", "ssh"]]' '{"get": true}' >"$t/svc"; then
+        rm -rf "$t"
+        echo "midclt couldn't read the middleware's configuration"
+        return 1
+    fi
+    python3 - "$t" "${our_host:-$SOURCE_HOST}" "$HERE/keys/ssh_host_ed25519_key.pub" <<'PY'
+import base64, binascii, json, sys
+t, host, pub = sys.argv[1:]
+net, ssh, svc = (json.load(open(f"{t}/{x}")) for x in ("net", "ssh", "svc"))
+bad = []
+if net.get("hostname") != host:
+    bad.append(f"its hostname is {net.get('hostname')!r}, not {host!r}")
+if (net.get("service_announcement") or {}).get("mdns") is not True:
+    bad.append("it doesn't announce mDNS")
+try:
+    have = base64.b64decode(ssh.get("ssh_host_ed25519_key_pub") or "", validate=True)
+except (binascii.Error, ValueError):
+    have = b""
+if have != open(pub, "rb").read():
+    bad.append(f"its ed25519 host key isn't {pub}'s")
+if svc.get("enable") is not True:
+    bad.append("it doesn't start ssh at boot")
+if bad:
+    print("TrueNAS's middleware would undo bs1-adopt at the next boot: " + "; ".join(bad) + ": run bs1-adopt, then reboot")
+    sys.exit(1)
+PY
+    rc=$?
+    rm -rf "$t"
+    return "$rc"
+}
+# unhinted_check LAYOUT: the dump's backup_sources that nothing mounts
+# ("from": null: inactive ZFS boot environments, TrueNAS's or ZFSBootMenu's)
+# have to be in the tree, but only ABRoot's, SteamOS's and Puppy's (its
+# ESP) are mounted for it (mount_hints): elsewhere the backup wouldn't hold
+# them, and load would make them empty.  So it stops, naming them; ABRoot,
+# SteamOS and Puppy pass, and EasyOS (its FAT).
+# FreeBSD's dump has no backup_sources: bsd_be_check, above, is its check.
+#
+# A raw partition's source (fstype raw: GNOME OS's /usr slots, an image at
+# /.bko-holt/rawpart/) passes everywhere: rawpart_stage puts it in the tree.
+# So does a raw volume's (fstype raw: Nobara's nobara_reserve, an image at
+# /.bko-holt/raw/VG/LV.img): rawvol_stream puts it in the repository.
+unhinted_check() {
+    if is_abroot || is_steamos || is_puppy || is_easyos || is_ostree || [[ $OSTYPE == freebsd* ]]; then return 0; fi
+    python3 - "$1" <<'PY'
+import json, sys
+def staged(p):
+    return str(p or "").startswith("/.bko-holt/rawpart/") or str(p or "").startswith("/.bko-holt/raw/")
+left = [s.get("path") or "?" for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or []
+        if s.get("from") is None and not (s.get("fstype") == "raw" and staged(s.get("path")))]
+if left:
+    print(f"bko-holt dump lists sources nothing mounts, which this BackShot1 doesn't mount for the backup, so they'd come back empty: {' '.join(left)}")
+    sys.exit(1)
+PY
+}
+# pmxcfs keeps /etc/pve in an sqlite database in WAL mode, which rustic reads
+# live.  While the main file doesn't change, no checkpoint wrote to it, and
+# whatever of the WAL rustic read is a prefix sqlite can open; if it changed,
+# the two copies may not agree, and a restored pve-cluster that can't open
+# them leaves /etc/pve empty, and root's authorized_keys with it.
+PVE_DB=/var/lib/pve-cluster/config.db
+pve_db_moved() { stat -c '%i %y %s' "$PVE_DB"; }
+# TrueNAS's middleware keeps its whole configuration (and, with
+# /data/pwenc_secret, the key to its encrypted fields) in this SQLite
+# database, which rustic reads live.  If it was written while rustic read
+# it, the copy may be torn, and a restored middleware that can't open it
+# comes back unconfigured: phase 1 fails then.  Its -wal and -journal too,
+# if it has them (TRUENAS_DB is bs1-common's).
+truenas_db_moved() { local f; for f in "$TRUENAS_DB" "$TRUENAS_DB-wal" "$TRUENAS_DB-journal"; do [[ ! -e $f ]] || stat -c '%n %i %y %s' "$f"; done; }
+
+if [[ ${1:-} == --preflight ]]; then
+    say "internal: $disk (serial $INTERNAL_SERIAL), backup drive: $drive"
+    # deepin: its cleanup job first, or the dump refuses what it clears away.
+    if is_deepin; then why=$(deepin_settle) || die "$why"; say "$why"; fi
+    tmp=$(mktemp)
+    # A sysupdate image's kept LUKS2 headers: in a directory of their own,
+    # gone with the preflight; under SYS_RUN (/run; FreeBSD's /var/run, as
+    # it has no /run), as dump refuses one under a sticky directory such as
+    # /tmp (ext-audit 004).
+    # On Puppy, /run is in the save layer: in puppy_scratch's tmpfs at
+    # RO_MOUNTS instead (drop_tree, at the exit, takes it away).  EasyOS's
+    # /run is in its session.
+    hdr_at=$SYS_RUN
+    if is_puppy || is_easyos; then puppy_scratch "$RO_MOUNTS"; hdr_at=$RO_MOUNTS; fi
+    hdr=$(mktemp -d "$hdr_at/bs1-hdr.XXXXXX") || die "can't make a directory for the LUKS2 headers"
+    trap 'rm -rf "$hdr"; drop_tree' EXIT
+    # dump refuses a system it doesn't support: a Bazzite that moved to 45 stops here.
+    # shellcheck disable=SC2046
+    "$BIN/bko-holt" dump --only-disk "$disk" $(dump_flags "$hdr") >"$tmp" || { rm -f "$tmp"; die "bko-holt dump failed"; }
+    why=$(proxmox_check "$tmp") || { rm -f "$tmp"; die "$why"; }
+    [[ -z $why ]] || say "$why"
+    why=$(truenas_check "$tmp") || { rm -f "$tmp"; die "$why"; }
+    [[ -z $why ]] || say "$why"
+    why=$(truenas_adopted) || { rm -f "$tmp"; die "$why"; }
+    if is_truenas; then
+        python3 "$HERE/bs1-manifest" --db-dump "$TRUENAS_DB" "$tmp.db" || { rm -f "$tmp" "$tmp.db"; die "can't read the rows of $TRUENAS_DB"; }
+        say "TrueNAS: bs1-adopt's settings are in the middleware's database, and this is a later boot; phase 1 records its $(grep -c '^row' "$tmp.db") rows for bs1-verify"
+        rm -f "$tmp.db"
+    fi
+    why=$(unhinted_check "$tmp") || { rm -f "$tmp"; die "$why"; }
+    if is_ostree; then
+        why=$(ostree_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
+        for u in $UPDATERS; do
+            ! systemctl is-active -q "$u.timer" || say "$u.timer is active: phase1 stops it for this boot"
+        done
+    fi
+    if is_abroot; then
+        why=$(abroot_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
+        (check_coverage "$disk" "$tmp") || { rm -f "$tmp"; exit 1; }
+        for u in $UPDATERS; do
+            ! systemctl is-active -q "$u.timer" || say "$u.timer is active: phase1 stops it for this boot"
+        done
+        say "phase 1 mounts these read-only under $RO_MOUNTS, as the layout's mount hints say: $(python3 -c 'import json, sys; print(" ".join(s["path"] for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or [] if s.get("from") is None))' "$tmp")"
+    fi
+    if is_steamos; then
+        why=$(steamos_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
+        steamos_automounts
+        (check_coverage "$disk" "$tmp") || { rm -f "$tmp"; exit 1; }
+        say "SteamOS: slot $(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["boot"]["steamos"]["self"])' "$tmp") is running; atomupd.service and rauc.service are masked until the next boot (--runtime)"
+        say "phase 1 mounts the other slot read-only under $RO_MOUNTS, as the layout's mount hints say: $(python3 -c 'import json, sys; print(" ".join(s["path"] for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or [] if s.get("from") is None))' "$tmp")"
+    fi
+    if is_puppy; then
+        say "Puppy: PUPMODE $(puppy_mode) (bko-holt dump refuses all but 12); the tree is the frugal install's partition at $PUPPY_SAVE_AT and the ESP, never the merged /"
+        (check_coverage "$disk" "$tmp") || { rm -f "$tmp"; exit 1; }
+        say "phase 1 mounts the ESP read-only under $RO_MOUNTS, as the layout's mount hint says: $(python3 -c 'import json, sys; print(" ".join(s["path"] for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or [] if s.get("from") is None))' "$tmp")"
+    fi
+    if is_easyos; then
+        IFS=$'\t' read -r eo_at eo_dir eo_lf _ < <(easyos_layout "$tmp") || true
+        [[ -n ${eo_at:-} ]] || { rm -f "$tmp"; die "EasyOS: bko-holt dump's layout has no boot.easyos working partition (a bko-holt without EasyOS support?)"; }
+        say "EasyOS $(sed -n "s/^DISTRO_VERSION=//p" "$EASYOS_SPECS" | tr -d "\"'"): the session is written straight to the disk; the tree is the working partition at $eo_at (working directory $eo_dir, lost+found at its root: $eo_lf) and the FAT ($EASYOS_ESP_AT), never the merged /"
+        (check_coverage "$disk" "$tmp") || { rm -f "$tmp"; exit 1; }
+        say "phase 1 mounts the FAT read-only under $RO_MOUNTS, as the layout's mount hint says: $(python3 -c 'import json, sys; print(" ".join(s["path"] for s in json.load(open(sys.argv[1]))["storage"].get("backup_sources") or [] if s.get("from") is None))' "$tmp")"
+    fi
+    if is_sysupdate; then
+        why=$(sysupdate_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
+        say "sysupdate image $(. /etc/os-release && echo "${IMAGE_ID:-?} ${IMAGE_VERSION:-?}"): phase 1 stops and masks $SYSUPDATE_MASK for this boot (--runtime)"
+        h=$(cd "$hdr" && ls 2>/dev/null | tr '\n' ' ')
+        [[ -z $h ]] || say "LUKS2 headers the dump keeps (beside phase 1's layout, for load): $h"
+    fi
+    if is_deepin; then
+        why=$(deepin_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
+        say "deepin's immutable system: phase 1 stops and masks its cleanup job and updaters for this boot (--runtime), and checks its three ostree repositories"
+        h=$(cd "$hdr" && ls 2>/dev/null | tr '\n' ' ')
+        [[ -z $h ]] || say "LUKS2 headers the dump keeps (beside phase 1's layout, for load): $h"
+    fi
+    raw=$(rawpart_bytes "$tmp") || { rm -f "$tmp"; die "can't read the raw partitions in the layout"; }
+    [[ $raw -eq 0 ]] || say "phase 1 stages $(python3 -c "$RAWPARTS_PY" "$tmp" | wc -l) raw partitions ($((raw / 1048576)) MiB) on the drive for the backup, bound read-only at /$RAWPART (bko-holt rawpart-stage)"
+    why=$(rawvol_preflight "$tmp") || { rm -f "$tmp"; die "$why"; }
+    [[ -z $why ]] || say "$why"
+    if [[ -n $BACKUP_REPO ]]; then
+        why=$(backup_repo_check "$BACKUP_REPO") || { rm -f "$tmp"; die "$why"; }
+        why=$(rest_check "${BACKUP_REPO%/}/bs1-preflight-probe") || { rm -f "$tmp"; die "$why"; }
+        say "the network repository: the REST server answers and takes the login (keys/rest-password); phase 1's repository goes to ${BACKUP_REPO%/}/RUN"
+    fi
+    room=$(room_need "$disk" "$tmp") || { rm -f "$tmp"; die "$room"; }
+    free=$(df -Pk "$HERE" | awk 'NR == 2 { print $4 }')
+    free=$((${free:-0} * 1024))
+    say "room on the drive: phase 1 needs at least $((${room%% *} / 1048576)) MiB (${room#* }); free: $((free / 1048576)) MiB"
+    [[ $free -gt ${room%% *} ]] || { rm -f "$tmp"; die "the backup drive hasn't enough room: $((${room%% *} / 1048576)) MiB needed, $((free / 1048576)) MiB free"; }
+    say "would back up (path in the backup, from):"
+    internal_mounts "$disk" "$tmp" | awk -F'\t' '{ print "  " $1 "  <-  " $2 " (" $3 ")" }'
+    unlock=$(unlock_check "$tmp") || { rm -f "$tmp"; die "$unlock"; }
+    rm -f "$tmp"
+    say "unlocking at boot: $(head -n 1 <<<"$unlock")"
+    tail -n +2 <<<"$unlock"
+    echo "UNLOCK=${unlock%%:*}"
+    if is_steamos; then
+        say "PREFLIGHT OK: nothing was changed on the disk; no update can run until the next boot (reboot to update)"
+    else
+        say "PREFLIGHT OK: nothing was changed"
+    fi
+    exit 0
+fi
+
+RUN=$RUNS/$(distro_name)-$(date -u +%Y%m%d-%H%M%S)
+mkdir -p "$RUN/baseline" || die "can't make $RUN"
+LOG=$RUN/run.log
+# What bs1-verify wants back, whatever the testbed is called by then.
+echo "$our_host" >"$RUN/baseline/hostname.txt"
+: >"$LOG"
+say "internal: $disk (serial $INTERNAL_SERIAL), backup drive: $drive, run: $RUN"
+. /etc/os-release 2>/dev/null && say "system: ${PRETTY_NAME:-unknown}, kernel $(uname -r)"
+run "$BIN/bko-holt" --version
+run "$BIN/rustic-bko" --version
+run sha256sum "$BIN/bko-holt" "$BIN/rustic-bko"
+if [[ $OSTYPE == freebsd* ]]; then run gpart show -lp; else run lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL,MOUNTPOINTS; fi
+if is_ostree; then
+    for u in $UPDATERS; do
+        if systemctl is-active -q "$u.timer"; then must systemctl stop "$u.timer"; say "stopped $u.timer for this boot"; fi
+    done
+    ostree_moved >"$RUN/baseline/ostree-before.txt" 2>&1
+fi
+if is_abroot; then
+    for u in $UPDATERS; do
+        if systemctl is-active -q "$u.timer"; then must systemctl stop "$u.timer"; say "stopped $u.timer for this boot"; fi
+    done
+    abroot_moved >"$RUN/baseline/abroot-before.txt" 2>&1
+fi
+if is_steamos; then
+    steamos_hold_updates
+    steamos_moved >"$RUN/baseline/steamos-before.txt" 2>&1
+fi
+if is_sysupdate; then
+    # Not while an update or a firmware flash is at work: a stop would cut
+    # it short.
+    why=$(sysupdate_busy) || die "$why"
+    sysupdate_hold_updates
+    sysupdate_moved >"$RUN/baseline/sysupdate-before.txt" 2>&1
+fi
+if is_deepin; then
+    # Its cleanup job first, to its end; then not while a package or
+    # deployment job is at work, which a stop would cut short.
+    why=$(deepin_settle) || die "$why"
+    say "$why"
+    why=$(deepin_busy) || die "$why"
+    deepin_hold_updates
+    deepin_moved >"$RUN/baseline/deepin-before.txt" 2>&1 || die "bs1-deepin state failed: $(tail -n 2 "$RUN/baseline/deepin-before.txt")"
+fi
+hold_snapshotters
+
+# Before the tree is mounted, so the layout doesn't list its binds.
+step "the layout"
+if [[ -n $(dump_flags x) ]]; then
+    hdr=$(mktemp -d "$SYS_RUN/bs1-hdr.XXXXXX") || die "can't make a directory for the LUKS2 headers"
+fi
+# shellcheck disable=SC2046
+"$BIN/bko-holt" dump --only-disk "$disk" $(dump_flags "$hdr") >"$RUN/layout.json" 2>>"$LOG" || die "bko-holt dump failed"
+if [[ -n $hdr ]]; then
+    why=$(keep_headers "$hdr" "$RUN") || die "$why"
+    rm -rf "$hdr"
+    hdr=
+fi
+say "layout.json: $(wc -c <"$RUN/layout.json") bytes"
+grep -q "\"$drive\"" "$RUN/layout.json" && die "the layout mentions the backup drive"
+why=$(proxmox_check "$RUN/layout.json") || die "$why"
+[[ -z $why ]] || say "$why"
+why=$(truenas_check "$RUN/layout.json") || die "$why"
+[[ -z $why ]] || say "$why"
+why=$(truenas_adopted) || die "$why"
+why=$(unhinted_check "$RUN/layout.json") || die "$why"
+# FreeBSD: an ESP not mounted (check_coverage let it by) must be in the
+# layout as its image (bs1-common-freebsd's bsd_esp_images).
+if [[ $OSTYPE == freebsd* ]]; then
+    why=$(bsd_esp_images "$RUN/layout.json") || die "$why"
+    [[ -z $why ]] || say "$why"
+fi
+why=$(rawvol_preflight "$RUN/layout.json") || die "$why"
+[[ -z $why ]] || say "$why"
+rv=$(rawvol_bytes "$RUN/layout.json") || die "$rv"
+keys=$(layout_keys "$RUN/layout.json" "$HERE/keys/disk-passphrase") || die "can't read the layout"
+if [[ -n $keys ]]; then
+    [[ -s $HERE/keys/disk-passphrase ]] ||
+        die "encrypted volumes need the passphrase in $HERE/keys/disk-passphrase: $keys"
+fi
+unlock=$(unlock_check "$RUN/layout.json") || die "$unlock"
+printf '%s\n' "$unlock" >"$RUN/baseline/unlock.txt"
+say "unlocking at boot: $(head -n 1 <<<"$unlock")"
+tail -n +2 <<<"$unlock" | tee -a "$LOG"
+if [[ ${unlock%%:*} == attended ]]; then
+    say "encrypted: someone has to type the passphrase at the restored system's first boot"
+    touch "$RUN/NEEDS_PASSPHRASE_AT_BOOT"
+fi
+if is_ostree; then
+    why=$(ostree_preflight "$RUN/layout.json") || die "$why"
+fi
+if is_abroot; then
+    why=$(abroot_preflight "$RUN/layout.json") || die "$why"
+    # The other root and the init LV, read-only, for the room count and the
+    # tree; then nothing on the disk may be left unmounted.
+    step "ABRoot's unmounted filesystems, read-only"
+    mount_hints "$disk" "$RUN/layout.json"
+    findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS | grep -F "$RO_MOUNTS/" | tee -a "$LOG"
+    check_coverage "$disk"
+fi
+if is_sysupdate; then
+    why=$(sysupdate_preflight "$RUN/layout.json") || die "$why"
+    hdrs=$(kept_headers "$RUN") || die "$hdrs"
+    [[ -z $hdrs ]] || say "LUKS2 headers kept beside the layout, for load: $hdrs"
+fi
+if is_deepin; then
+    why=$(deepin_preflight "$RUN/layout.json") || die "$why"
+    hdrs=$(kept_headers "$RUN") || die "$hdrs"
+    [[ -z $hdrs ]] || say "LUKS2 headers kept beside the layout, for load: $hdrs"
+    step "deepin's three ostree repositories (ostree fsck)"
+    python3 "$HERE/bs1-deepin" fsck >"$RUN/baseline/deepin-fsck.txt" 2>&1
+    rc=$?
+    tee -a "$LOG" <"$RUN/baseline/deepin-fsck.txt"
+    [[ $rc -eq 0 ]] || die "this system's own ostree repositories aren't whole (or couldn't be checked), so a restore of them couldn't be judged"
+fi
+if is_steamos; then
+    why=$(steamos_preflight "$RUN/layout.json") || die "$why"
+    # The other slot's rootfs, var and efi, read-only, for the room count
+    # and the tree; then nothing on the disk may be left unmounted.
+    step "SteamOS's other slot, read-only"
+    mount_hints "$disk" "$RUN/layout.json"
+    findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS | grep -F "$RO_MOUNTS/" | tee -a "$LOG"
+    steamos_automounts
+    check_coverage "$disk"
+fi
+if is_puppy; then
+    # The ESP, read-only, for the room count and the tree (in a tmpfs of
+    # BackShot1's own: Puppy's /run is in the save layer); then nothing on
+    # the disk may be left unmounted.
+    step "Puppy's ESP, read-only"
+    puppy_scratch "$RO_MOUNTS"
+    mount_hints "$disk" "$RUN/layout.json"
+    findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS | grep -F "$RO_MOUNTS/" | tee -a "$LOG"
+    check_coverage "$disk"
+fi
+if is_easyos; then
+    # The FAT, read-only, for the room count and the tree (in a tmpfs of
+    # BackShot1's own: EasyOS's /run is in the session); then nothing on
+    # the disk may be left unmounted.
+    [[ -n $(easyos_layout "$RUN/layout.json") ]] || die "EasyOS: the layout has no boot.easyos working partition"
+    step "EasyOS's FAT, read-only"
+    puppy_scratch "$RO_MOUNTS"
+    mount_hints "$disk" "$RUN/layout.json"
+    findmnt -rno TARGET,SOURCE,FSTYPE,OPTIONS | grep -F "$RO_MOUNTS/" | tee -a "$LOG"
+    check_coverage "$disk"
+fi
+
+# Raw partitions: staged on the drive, then backed up from there (twice
+# with the repository on the drive).  Raw volumes: streamed into the
+# repository at their full size, nothing staged (room_need).
+raw=$(rawpart_bytes "$RUN/layout.json") || die "can't read the raw partitions in the layout"
+room=$(room_need "$disk" "$RUN/layout.json") || die "$room"
+need=${room%% *}
+# df -Pk, not GNU's -B1 --output, which FreeBSD's df (Chimera's) lacks.
+free=$(df -Pk "$RUN" | awk 'NR == 2 { print $4 }')
+free=$((${free:-0} * 1024))
+say "needed on the drive: $((need / 1048576)) MiB (${room#* }); free on the drive: $((free / 1048576)) MiB"
+[[ $free -gt $need ]] || die "the backup drive hasn't enough room: $((need / 1048576)) MiB needed, $((free / 1048576)) MiB free"
+
+step "the tree to back up"
+make_tree "$disk" "$RUN/layout.json"
+if [[ $OSTYPE == freebsd* ]]; then
+    run awk -v t="$TREE" '$2 == t || index($2, t "/") == 1' <(bsd_mounts)
+else
+    run findmnt -R "$TREE"
+fi
+# The raw volumes' mount point, before the manifest: the restore brings it back.
+if [[ $rv -gt 0 ]]; then
+    rawvol_mountpoint || die "$RAWVOL_SAY"
+    say "$RAWVOL_SAY"
+fi
+
+step "the baseline"
+# Once the boot is over, as bs1-verify's checks are (system_settled in
+# bs1-common): a unit that fails late in the boot, as
+# systemd-networkd-wait-online does at its 120 s timeout, is then in both
+# boots' failed units, not only the restored one's, and the manifest misses
+# no churn of the boot's last minutes (vanilla-3.0-20261201-160009).  A boot
+# that doesn't finish in 5 min is said and the backup goes on: bs1-verify's
+# comparison then shows what failed after.
+if state=$(system_settled); then
+    say "the boot is over: $state"
+else
+    say "the boot hadn't finished after 5 min (${state}): the baseline's failed units are this moment's"
+fi
+B=$RUN/baseline
+package_list >"$B/packages.txt"
+# AerynOS has no efibootmgr: bs1-efi reads the same entries from efivarfs.
+if command -v efibootmgr >/dev/null || [[ ! -d /sys/firmware/efi ]]; then
+    efibootmgr -v >"$B/efibootmgr.txt" 2>&1
+else
+    python3 "$HERE/bs1-efi" list >"$B/efibootmgr.txt" 2>&1
+fi
+if [[ $OSTYPE == freebsd* ]]; then
+    # FreeBSD: the partitions with their labels, and the table as gpart
+    # restore takes it, in place of lsblk's and sfdisk's.
+    { gpart show -lp; gpart list "$disk"; } >"$B/gpart.txt" 2>&1
+    gpart backup "$disk" >"$B/gpart-backup.txt" 2>&1
+else
+    lsblk -o NAME,SIZE,TYPE,TRAN,FSTYPE,LABEL,UUID,PARTUUID,MOUNTPOINTS,MODEL,SERIAL >"$B/lsblk.txt" 2>&1
+    sfdisk -d "/dev/$disk" >"$B/sfdisk.txt" 2>&1
+fi
+cp /etc/fstab "$B/fstab" 2>/dev/null
+swap_names >"$B/swap-names.txt"
+lvmid_record >"$B/lvmid.txt" 2>&1
+grep -q '^EMBED ' "$B/lvmid.txt" && say "GRUB embeds an lvmid: $(awk '$1 == "EMBED" { print $2 " " $3 }' "$B/lvmid.txt" | tr '\n' ' ')"
+# The btrfs filesystems' subvolumes, nested ones too, for bs1-verify (GF3):
+# an empty record on a system without btrfs.  Not fatal: without it verify
+# compares no subvolumes, as for a backup from before this.
+if [[ $OSTYPE != freebsd* ]]; then
+    if why=$(btrfs_subvols "$disk" 2>&1 >"$B/btrfs-subvolumes.txt"); then
+        n=$(grep -c '^fs' "$B/btrfs-subvolumes.txt")
+        [[ $n -eq 0 ]] || say "btrfs: $(grep -c '^subvol' "$B/btrfs-subvolumes.txt") subvolumes on $n filesystems, for verify (baseline/btrfs-subvolumes.txt)"
+    else
+        rm -f "$B/btrfs-subvolumes.txt"
+        say "WARNING: the btrfs subvolumes aren't recorded (${why:-no reason given}): verify won't compare them"
+    fi
+fi
+failed_units >"$B/failed-units.txt"
+failed_units_by >"$B/failed-units-by.txt" || say "nothing here tells which services failed: verify won't compare them"
+# SteamOS: with the dump's layout, which says which copied-up /etc upper
+# entries load will rewrite (bs1-manifest's OVL_UNPAIRED).
+manifest_opts=()
+is_steamos && manifest_opts=(--layout "$RUN/layout.json")
+must python3 "$HERE/bs1-manifest" "$TREE" "$B/manifest.tsv" ${manifest_opts[@]+"${manifest_opts[@]}"}
+if is_ostree; then
+    python3 "$HERE/bs1-ostree" record "$TREE" >"$B/deployments.txt" || die "can't record the deployments"
+    python3 "$HERE/bs1-ostree" links "$TREE" >"$B/links.txt" || die "can't count the hard links"
+    python3 "$HERE/bs1-ostree" space "$TREE" >"$B/space.txt" || die "can't measure the btrfs filesystems"
+    say "deployments: $(grep -c '^deployment ' "$B/deployments.txt"), booted $(sed -n 's/^booted //p' "$B/deployments.txt")"
+    run cat "$B/links.txt"
+fi
+if is_abroot; then
+    python3 "$HERE/bs1-abroot" record "$RUN/layout.json" "$TREE" >"$B/abroot.txt" || die "can't record the two roots"
+    say "ABRoot: present $(sed -n 's/^present //p' "$B/abroot.txt"), the master grub.cfg's default $(sed -n 's/^default //p' "$B/abroot.txt")"
+fi
+if is_steamos; then
+    python3 "$HERE/bs1-steamos" record "$RUN/layout.json" "$TREE" >"$B/slots.txt" || die "can't record the two slots"
+    say "SteamOS: slot $(sed -n 's/^self //p' "$B/slots.txt") running, $(sed -n 's/^selected-image //p' "$B/slots.txt") next; builds: $(sed -n 's/^build \([AB]\) buildid=\([^ ]*\) version=\([^ ]*\).*/\1 \3 (\2)/p' "$B/slots.txt" | paste -sd ',' -)"
+    # What the record doesn't hold: the mounts as they were, and home's
+    # casefolded (+F) directories, which the restore must keep.
+    findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS >"$B/steamos-findmnt.txt" 2>&1
+    find /home -xdev -maxdepth 6 -type d -exec lsattr -d {} + 2>/dev/null | awk '$1 ~ /F/' >"$B/steamos-casefold.txt"
+fi
+if is_sysupdate; then
+    python3 "$HERE/bs1-sysupdate" record "$RUN/layout.json" "$TREE" >"$B/sysupdate.txt" || die "can't record the slots and UKIs"
+    say "sysupdate image: $(sed -n 's/^image //p' "$B/sysupdate.txt"), booted $(sed -n 's/^booted //p' "$B/sysupdate.txt"); slots: $(sed -n 's/^slot \([^ ]*\) .*/\1/p' "$B/sysupdate.txt" | paste -sd ' ' -); UKIs: $(sed -n 's/^uki \([^ ]*\) .*/\1/p' "$B/sysupdate.txt" | paste -sd ' ' -)"
+fi
+if is_deepin; then
+    python3 "$HERE/bs1-deepin" record "$TREE" >"$B/deepin.txt" || die "can't record deepin's deployments"
+    say "deepin: $(grep -c '^status ' "$B/deepin.txt") deployments, booted $(sed -n 's/^booted //p' "$B/deepin.txt"), the default; $(grep -c '^boot ' "$B/deepin.txt") kernel files on /boot; LUKS2 tokens: $(sed -n 's/^luks \([^ ]*\) token [0-9]* /\1 /p' "$B/deepin.txt" | paste -sd ' ' -)"
+    grep '^links ' "$B/deepin.txt" | tee -a "$LOG"
+fi
+# Raw partitions, after the manifest (which doesn't see them), into the tree.
+if [[ $raw -gt 0 ]]; then
+    step "the raw partitions, staged on the drive"
+    why=$(rawpart_stage "$RUN/layout.json" "$RUN/rawpart-stage") || die "$why"
+    say "$why"
+fi
+
+# The repository: on the drive, or BACKUP_REPO/RUN on the REST server (its
+# URL in RUN/repo-url, which every later step opens it by).
+step "the repository"
+pw=$RUN/repo-password
+(umask 077; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$pw") || die "can't write the password"
+if [[ -n $BACKUP_REPO ]]; then
+    url=$(repo_new "$RUN")
+    why=$(backup_repo_check "$url") || die "$why"
+    why=$(rest_check "$url") || die "$why"
+    [[ $why == absent ]] || die "the REST server has a repository at $url already"
+    printf '%s\n' "$url" >"$RUN/repo-url" || die "can't write $RUN/repo-url"
+    say "the repository: $url (the REST login's password from keys/rest-password, by bs1-rustic)"
+fi
+rustic_in "$RUN"
+must "${RUSTIC[@]}" init
+# Raw volumes, after the manifest (which has their mount point, empty):
+# each LV streamed into the repository, a snapshot of its own; its
+# checksum staged and bound in the tree for the tree's backup.
+if [[ $rv -gt 0 ]]; then
+    step "the raw volumes, streamed into the repository"
+    rawvol_stream "$RUN/layout.json" "$RUN/rawvol-stage" "$B/rawvol.txt" || die "$RAWVOL_SAY"
+    say "$RAWVOL_SAY"
+fi
+
+step "backing up"
+[[ -f $PVE_DB ]] && pve_db_moved >"$RUN/baseline/pve-db-before.txt" 2>&1
+is_truenas && [[ -f $TRUENAS_DB ]] && truenas_db_moved >"$RUN/baseline/truenas-db-before.txt" 2>&1
+# Its rows, for bs1-verify's truenas_db_same: what the backup holds, if the
+# file doesn't move until the backup is done (below).
+if [[ -s $RUN/baseline/truenas-db-before.txt ]]; then
+    python3 "$HERE/bs1-manifest" --db-dump "$TRUENAS_DB" "$RUN/baseline/truenas-db.txt" || die "can't read the rows of $TRUENAS_DB"
+    say "the middleware's database: $(grep -c '^row' "$RUN/baseline/truenas-db.txt") rows in baseline/truenas-db.txt"
+fi
+must "${RUSTIC[@]}" backup --set-atime yes --as-path "$SNAP" "$TREE"
+must "${RUSTIC[@]}" snapshots
+if [[ $raw -gt 0 ]]; then
+    rawpart_unstage
+    say "the staged raw partitions are in the backup at /$RAWPART; the stage and the mount point are gone again"
+fi
+if [[ $rv -gt 0 ]]; then
+    rawvol_unstage
+    say "the raw volumes' checksums are in the backup at /$RAWVOL; the stage is gone again, and the mount point if phase 1 made it"
+    step "the raw volumes' snapshots, merged with the tree's"
+    rawvol_merge "$RUN/layout.json" "$B/snapshots-premerge.json" || die "$RAWVOL_SAY"
+    say "$RAWVOL_SAY"
+    must "${RUSTIC[@]}" snapshots
+fi
+if [[ -f $PVE_DB ]]; then
+    pve_db_moved >"$RUN/baseline/pve-db-after.txt" 2>&1
+    cmp -s "$RUN/baseline/pve-db-before.txt" "$RUN/baseline/pve-db-after.txt" ||
+        die "pmxcfs checkpointed $PVE_DB during the backup, so its copy and the WAL's may not agree: run phase1 again"
+    say "pmxcfs didn't checkpoint $PVE_DB during the backup: its copy and the WAL's agree"
+fi
+if [[ -s $RUN/baseline/truenas-db-before.txt ]]; then
+    truenas_db_moved >"$RUN/baseline/truenas-db-after.txt" 2>&1
+    cmp -s "$RUN/baseline/truenas-db-before.txt" "$RUN/baseline/truenas-db-after.txt" ||
+        die "the middleware wrote $TRUENAS_DB during the backup, so its copy may be torn: run phase1 again"
+    say "the middleware didn't write $TRUENAS_DB during the backup"
+fi
+if is_ostree; then
+    ostree_moved >"$RUN/baseline/ostree-after.txt" 2>&1
+    cmp -s "$RUN/baseline/ostree-before.txt" "$RUN/baseline/ostree-after.txt" ||
+        die "the deployments or /boot/loader moved during the backup: $(diff "$RUN/baseline/ostree-before.txt" "$RUN/baseline/ostree-after.txt" | grep '^[<>]' | head -n 4 | tr '\n' ' ')"
+    say "the deployments and /boot/loader didn't move during the backup"
+fi
+if is_abroot; then
+    abroot_moved >"$RUN/baseline/abroot-after.txt" 2>&1
+    cmp -s "$RUN/baseline/abroot-before.txt" "$RUN/baseline/abroot-after.txt" ||
+        die "the master grub.cfg, grub.cfg.future or ABRoot's lock moved during the backup: $(diff "$RUN/baseline/abroot-before.txt" "$RUN/baseline/abroot-after.txt" | grep '^[<>]' | head -n 4 | tr '\n' ' ')"
+    say "the master grub.cfg and grub.cfg.future didn't move during the backup, and no ABRoot operation ran"
+fi
+if is_steamos; then
+    steamos_moved >"$RUN/baseline/steamos-after.txt" 2>&1
+    cmp -s "$RUN/baseline/steamos-before.txt" "$RUN/baseline/steamos-after.txt" ||
+        die "the running or chosen slot, the boot records' choosing keys or the update marks moved during the backup: $(diff "$RUN/baseline/steamos-before.txt" "$RUN/baseline/steamos-after.txt" | grep '^[<>]' | head -n 4 | tr '\n' ' ')"
+    say "SteamOS: the slots, the boot records' choosing keys and the update marks didn't move during the backup"
+fi
+if is_sysupdate; then
+    sysupdate_moved >"$RUN/baseline/sysupdate-after.txt" 2>&1
+    cmp -s "$RUN/baseline/sysupdate-before.txt" "$RUN/baseline/sysupdate-after.txt" ||
+        die "a slot's label, a UKI or a boot entry variable moved during the backup, or sysupdate ran: $(diff "$RUN/baseline/sysupdate-before.txt" "$RUN/baseline/sysupdate-after.txt" | grep '^[<>]' | head -n 4 | tr '\n' ' ')"
+    say "sysupdate image: the slots' labels, the UKIs and the boot entry variables didn't move during the backup"
+fi
+if is_deepin; then
+    deepin_moved >"$RUN/baseline/deepin-after.txt" 2>&1
+    cmp -s "$RUN/baseline/deepin-before.txt" "$RUN/baseline/deepin-after.txt" ||
+        die "a deployment, a kernel or grub.cfg moved during the backup, or a package job ran: $(diff "$RUN/baseline/deepin-before.txt" "$RUN/baseline/deepin-after.txt" | grep '^[<>]' | head -n 4 | tr '\n' ' ')"
+    say "deepin: the deployments, grub.cfg and the kernels on /boot didn't move during the backup"
+fi
+
+step "checking the backup (reading all of its data)"
+must "${RUSTIC[@]}" check --read-data
+
+sha256sum "$RUN/layout.json" | cut -d' ' -f1 >"$RUN/PHASE1_OK"
+sync
+say "PHASE 1 OK: $RUN"
+echo "UNLOCK=${unlock%%:*}"
+echo "RUN=$(basename "$RUN")"

@@ -1,0 +1,3041 @@
+//! `bko-holt report-bug`: everything a `BackOtter` bug report needs, in one
+//! text file to attach to a GitHub issue, redacted by default (`redact.rs`).
+//!
+//! It lives in bko-holt rather than in a script on the stick because
+//! bko-holt is the one `BackOtter` program on every platform the stick runs
+//! (Linux, the BSDs, illumos, Haiku), it already reads the dump the
+//! redaction has to understand, and the redaction's proof (that `load`'s
+//! plan of a redacted dump is the plan of the original) needs load's own
+//! code.  It covers restic-bko and rustic-bko too: their versions, the
+//! archiver's output that load logged, and any error output saved to a file
+//! (`--stderr FILE`).
+
+use crate::json::{Obj, Value};
+use crate::load::{self, Options, Parsed, RUN_DIR};
+use crate::redact::{Collector, Redactor};
+use crate::sys::{FakeRunner, Sys};
+use std::process::ExitCode;
+
+/// Where issues go: in the help, its last line and the report hint
+/// (main.rs) alike.
+pub const ISSUES: &str = "https://github.com/mchobbit/backotter/issues";
+
+/// Where `load` records its last run, for this command to find.
+pub const LAST_RUN: &str = "last-load.json";
+
+/// Lines kept from each log.
+const LOG_LINES: usize = 3000;
+
+pub const USAGE: &str =
+    "Usage: bko-holt report-bug [--output FILE] [--stderr FILE]... [--attach FILE]...
+                          [--strip-file FILE]... [--no-redact] [-- LOAD-ARGUMENTS...]
+
+Gathers what a BackOtter bug report needs into one text file to attach to
+an issue at https://github.com/mchobbit/backotter/issues :
+
+  - the versions of bko-holt, restic-bko, rustic-bko, the rescue image, the
+    operating system and the kernel
+  - this system's `bko-holt dump`
+  - the last `bko-holt load` run (it records itself in /run/bko-holt, or
+    /var/run/bko-holt on systems other than Linux): its command line, exit
+    status and error output, the layout it loaded, the plan for it with its
+    Problems, and the target disks' status
+  - bko-holt's logs: load.log in that directory's log/, and /var/log/bko-holt/
+  - error output you saved (--stderr FILE), for example from
+    `restic-bko backup ... 2> backup-errors.txt`
+  - other files you attach (--attach FILE): bko-rescue attaches its events
+    file, the last plan and status documents and its own log
+
+GitHub issues are public, so by default every hostname, machine-id, UUID,
+serial number, label, user name (from /home paths and Ubuntu's USERDATA
+datasets, in the dump, the logs and the error output alike), key-file path,
+MAC address, repository (an sftp one's server, login name and folder too),
+password-file and ssh-key path gets a pseudonym (host-1,
+label2, bc000000-...-0003), the same one everywhere in the file, so
+references still resolve.  Sizes, offsets, feature flags, types and the
+device topology stay as they are.  It prints what it redacted, what it
+kept, and the file's path.  Read the file before you attach it: it is
+plain text, and a user name that is in no home directory's path (the
+\"by USER\" of restic's lock message) stays as it is.  The value of a
+password=, password2=, pass=, pass2=, passwd=, passphrase= or secret=
+item (LILO's lilo.conf, a mount's options; also as --KEY VALUE and
+\"KEY\": \"VALUE\") and a URL's password are <password> or REDACTED
+everywhere in the file, and a network mount's options (cifs, smb3, smbfs,
+ceph, davfs, sshfs, curlftpfs, ncpfs) are <mount-options> in fstab's,
+mountinfo's and findmnt's lines and a mount command's -o, --no-redact or
+not.  load's output and log hide the same.
+
+  --output FILE   write the report here (default: bko-report-DATE.txt in
+                  the current directory)
+  --stderr FILE   also include this file of error output (repeatable)
+  --attach FILE   also include this file, redacted as --stderr's are; a
+                  bko-holt plan or status document's disks are learned too
+                  (repeatable)
+  --strip-file FILE
+                  a file of strings, one a line, each replaced wherever it
+                  appears, as an other identifier: a password hint, a
+                  place's name (repeatable; a line under 3 characters is
+                  left as it is)
+  --no-redact     leave identifiers as they are (for a private report;
+                  --strip-file is ignored then)
+  -- LOAD-ARGUMENTS
+                  report this load run instead of the last one: the
+                  arguments you gave `bko-holt load` (the layout and --map,
+                  --erase, --key-file...); only its plan and status are run
+  -h, --help      show this help
+
+Exit status: 0 written, 1 it couldn't be written, 2 bad arguments.
+";
+
+#[derive(Debug, Default, PartialEq)]
+pub struct Args {
+    pub output: Option<String>,
+    pub stderr: Vec<String>,
+    /// --attach FILE: bko-rescue's files (its events, the last plan and
+    /// status documents, its log), included as --stderr's are.
+    pub attach: Vec<String>,
+    /// --strip-file FILE: strings, one a line, to strip wherever they are.
+    pub strip_files: Vec<String>,
+    pub no_redact: bool,
+    pub load_args: Option<Vec<String>>,
+    /// For tests: read the system from this tree, running no commands.
+    pub sysroot: Option<String>,
+}
+
+/// The flags `parse_args` takes a value after, for `--json`'s first pass
+/// (`crate::load::jsonout::find_json_flag`); `parse_args` asserts it.
+pub const VALUE_FLAGS: &[&str] = &[
+    "--output",
+    "-o",
+    "--stderr",
+    "--attach",
+    "--strip-file",
+    "--sysroot",
+];
+
+pub fn parse_args(args: &[String]) -> Result<Option<Args>, String> {
+    let mut a = Args::default();
+    let mut it = args.iter();
+    while let Some(x) = it.next() {
+        let mut value = |flag: &str| {
+            debug_assert!(
+                VALUE_FLAGS.contains(&flag),
+                "{flag} takes a value: add it to VALUE_FLAGS"
+            );
+            it.next()
+                .cloned()
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        match x.as_str() {
+            "-h" | "--help" => return Ok(None),
+            "--output" | "-o" => a.output = Some(value(x)?),
+            "--stderr" => a.stderr.push(value(x)?),
+            "--attach" => a.attach.push(value(x)?),
+            "--strip-file" => a.strip_files.push(value(x)?),
+            "--no-redact" => a.no_redact = true,
+            "--sysroot" => a.sysroot = Some(value(x)?),
+            "--" => {
+                a.load_args = Some(it.cloned().collect());
+                break;
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument {other:?} (load's arguments go after --)"
+                ));
+            }
+        }
+    }
+    Ok(Some(a))
+}
+
+pub fn main(args: &[String]) -> ExitCode {
+    // The report is text for people: --json is refused, as a document
+    // (holt-json.md, "Commands and flags"); beside --help, the help.
+    if let Some(flag) = load::jsonout::find_json_flag(args, VALUE_FLAGS) {
+        if load::jsonout::asks_for_help(args, VALUE_FLAGS) {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        let line = format!(
+            "bko-holt report-bug: {flag}: the report is text for people; run it without --json"
+        );
+        load::jsonout::write_stdout(&load::jsonout::error_doc(
+            2,
+            load::jsonout::ErrorCode::JsonNotHere,
+            &line,
+        ));
+        eprintln!("{line}");
+        return ExitCode::from(2);
+    }
+    let a = match parse_args(args) {
+        Ok(Some(a)) => a,
+        Ok(None) => {
+            print!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("bko-holt report-bug: {e}\n\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    let sys = match &a.sysroot {
+        Some(d) if !std::path::Path::new(d).is_dir() => {
+            eprintln!("bko-holt report-bug: --sysroot {d}: not a directory");
+            return ExitCode::from(2);
+        }
+        Some(d) => Sys::sysroot(d, crate::sys::euid() == 0),
+        None => Sys::host(),
+    };
+    let now = crate::timestamp();
+    let path = a.output.clone().unwrap_or_else(|| {
+        format!(
+            "bko-report-{}.txt",
+            now.replace(['-', ':'], "")
+                .replace('T', "-")
+                .trim_end_matches('Z')
+        )
+    });
+    // A dry run writes only a new file, so a device (or anything else that
+    // is there) can't be written over.
+    let new_only = load::jsonout::no_commit().is_some();
+    if new_only && std::fs::symlink_metadata(&path).is_ok() {
+        eprintln!("{}", load::jsonout::exists_refusal("report-bug", &path));
+        return ExitCode::from(2);
+    }
+    // A link to a regular file is refused before the report is built (and
+    // again as it is written, `write_report`).
+    if !new_only && link_to_file(&path) {
+        eprintln!("bko-holt report-bug: {path}: {}", link_refusal());
+        return ExitCode::from(1);
+    }
+    // So is a regular file with other hard links (asked again of the
+    // descriptor, `write_report`).
+    if !new_only
+        && std::fs::symlink_metadata(&path).is_ok_and(|l| {
+            use std::os::unix::fs::MetadataExt;
+            l.is_file() && l.nlink() > 1
+        })
+    {
+        eprintln!(
+            "bko-holt report-bug: {path}: {}",
+            crate::snapcore::HARD_LINKED
+        );
+        return ExitCode::from(1);
+    }
+    let b = build(&sys, &a, &now);
+    // 0600, and under sudo the invoking user's: they can attach it, no one
+    // else can read it (a --no-redact one holds what redaction would hide).
+    if let Err(e) = write_report(&path, &b.text, new_only) {
+        eprintln!("bko-holt report-bug: {path}: {e}");
+        return ExitCode::from(1);
+    }
+    for n in &b.notes {
+        eprintln!("bko-holt report-bug: {n}");
+    }
+    print!("{}", b.terminal);
+    let shown = std::fs::canonicalize(&path)
+        .map(|p| p.display().to_string())
+        .unwrap_or(path);
+    println!("\nWrote {shown} ({} KiB).", b.text.len().div_ceil(1024));
+    println!("Read it, then attach it to a new issue at {ISSUES}");
+    ExitCode::SUCCESS
+}
+
+/// The report, and what to print on the terminal.
+pub struct Bundle {
+    pub text: String,
+    /// What was redacted (with originals: the terminal only) and kept.
+    pub terminal: String,
+    /// Things that went wrong gathering it.
+    pub notes: Vec<String>,
+}
+
+struct Part {
+    title: String,
+    body: Body,
+}
+
+enum Body {
+    Text(String),
+    Json(Value),
+}
+
+/// The last load run, from load's record or from `--`.
+struct Run {
+    source: String,
+    args: Vec<String>,
+    cwd: Option<String>,
+    exit: Option<u64>,
+    stderr: Option<String>,
+    time: Option<String>,
+    /// The archiver thread cap the run's own environment named
+    /// (`BKO_ARCHIVER_THREADS`, load/archcap.rs): its plan has it unless
+    /// its arguments give `--archiver-threads`.
+    env_cap: Option<u32>,
+}
+
+/// The layout at PATH: under SYS's root when it's absolute, else from here.
+fn read_any(sys: &Sys, path: &str) -> std::io::Result<String> {
+    let p = if path.starts_with('/') {
+        sys.p(path)
+    } else {
+        std::path::PathBuf::from(path)
+    };
+    crate::bytes::read_bounded(&p, crate::LAYOUT_MAX)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
+/// How much of the end of a --stderr file is read: far more than its last
+/// `LOG_LINES` lines, which are what the report keeps.
+const STDERR_TAIL_MAX: u64 = 16 << 20;
+
+/// The end of the file at PATH, its last `STDERR_TAIL_MAX` bytes at most,
+/// whole lines only: a line the cut split is left out, as its rest could
+/// be a repository URL's password without the `SCHEME://` the report's
+/// redaction looks for (ext-audit 006).
+fn read_tail_lines(path: &str) -> std::io::Result<Vec<u8>> {
+    let p = std::path::Path::new(path);
+    let len = std::fs::metadata(p)?.len();
+    // One byte more: the one before the cut, a newline when it split none.
+    let mut b = crate::bytes::read_tail(p, STDERR_TAIL_MAX + 1)?;
+    if len > STDERR_TAIL_MAX {
+        let start = b.iter().position(|&x| x == b'\n').map_or(b.len(), |i| i + 1);
+        b.drain(..start);
+    }
+    Ok(b)
+}
+
+fn tail(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() <= n {
+        return text.to_string();
+    }
+    format!(
+        "[... {} earlier lines left out ...]\n{}\n",
+        lines.len() - n,
+        lines[lines.len() - n..].join("\n")
+    )
+}
+
+fn last_run(sys: &Sys, a: &Args) -> Option<Run> {
+    if let Some(args) = &a.load_args {
+        return Some(Run {
+            source: "given after --".into(),
+            args: args.clone(),
+            cwd: None,
+            exit: None,
+            stderr: None,
+            time: None,
+            env_cap: None,
+        });
+    }
+    let path = format!("{RUN_DIR}/{LAST_RUN}");
+    let v = crate::json::parse(&sys.read(&path)?).ok()?;
+    let args = v
+        .get("args")?
+        .as_array()?
+        .iter()
+        .filter_map(|x| x.as_str().map(str::to_string))
+        .collect();
+    Some(Run {
+        source: path,
+        args,
+        cwd: v.get("cwd").and_then(Value::as_str).map(str::to_string),
+        exit: v.get("exit").and_then(Value::as_u64),
+        stderr: v.get("stderr").and_then(Value::as_str).map(str::to_string),
+        time: v.get("time").and_then(Value::as_str).map(str::to_string),
+        env_cap: v
+            .get("archiver_threads_env")
+            .and_then(Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|n| (1..=load::archcap::MAX).contains(n)),
+    })
+}
+
+/// The last MAX bytes of TEXT at most, starting at a character boundary
+/// (error output may hold multibyte UTF-8).
+fn tail_bytes(text: &str, max: usize) -> &str {
+    let mut i = text.len().saturating_sub(max);
+    while !text.is_char_boundary(i) {
+        i += 1;
+    }
+    &text[i..]
+}
+
+/// `bko-holt load` records each run (but not --sysroot ones or --help)
+/// for `report-bug`.  It's in RAM, and failing to write it changes nothing.
+pub fn record_load_run(args: &[String], exit: u8, stderr: &str) {
+    if args
+        .iter()
+        .any(|a| a == "--sysroot" || a == "-h" || a == "--help")
+    {
+        return;
+    }
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    // The cap the run took from its environment, if any (an invalid one
+    // ended it with exit 2 before it ran anything).
+    let env_cap = load::archcap::from_env().ok().flatten();
+    let v = load_run_record(args, exit, stderr, &cwd, env_cap);
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let _ = std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(RUN_DIR);
+        let _ = std::fs::set_permissions(RUN_DIR, std::fs::Permissions::from_mode(0o700));
+    }
+    let _ = write_private_file(&format!("{RUN_DIR}/{LAST_RUN}"), &v.pretty());
+}
+
+/// `record_load_run`'s document for a run of ARGS in CWD that exited EXIT
+/// and wrote STDERR: the password of every repository URL in ARGS and
+/// STDERR as `REDACTED` (`load::plan::text_repo_redacted`: text mode takes
+/// `--repo rest:https://user:pass@host/`, and its failure may quote the
+/// archiver's words); STDERR's before it is cut to its last 64 KiB, as a
+/// cut could leave a password's start the redaction no longer sees.  An
+/// argument that is a URL is redacted whole first (`repo_redacted`, as
+/// --json's refusal reads it), as an unquoted word's redaction would stop
+/// at a space or a `"` typed in its password.  ENV_CAP: the archiver
+/// thread cap `BKO_ARCHIVER_THREADS` named in the run's environment
+/// (load/archcap.rs), as `archiver_threads_env`, so that report-bug's plan
+/// of the run has it whatever report-bug's own environment says.
+fn load_run_record(
+    args: &[String],
+    exit: u8,
+    stderr: &str,
+    cwd: &str,
+    env_cap: Option<u32>,
+) -> Value {
+    let red = |s: &str| load::plan::text_repo_redacted(s).into_owned();
+    let red_arg = |a: &String| red(&load::plan::repo_redacted(a));
+    let err = red(stderr);
+    let err = tail_bytes(&err, 65536);
+    Obj::new()
+        .set("format", "bko-holt-last-load")
+        .set("time", crate::timestamp())
+        .set("version", env!("CARGO_PKG_VERSION"))
+        .set("cwd", cwd)
+        .set(
+            "args",
+            Value::Arr(args.iter().map(|a| Value::Str(red_arg(a))).collect()),
+        )
+        .set("exit", u64::from(exit))
+        .set("stderr", err)
+        .set_some("archiver_threads_env", env_cap.map(u64::from))
+        .build()
+}
+
+/// TEXT in the file at PATH, 0600; a PATH that isn't a regular file (a
+/// device) keeps its mode.
+fn write_private_file(path: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)?;
+    if f.metadata()?.is_file() {
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    f.write_all(text.as_bytes())
+}
+
+/// The report's TEXT in the file at PATH.  A file this makes is 0600 and,
+/// when root runs it under sudo, the invoking user's (`SUDO_UID` and
+/// `SUDO_GID`), so they can attach it and no one else can read it.  A
+/// regular file already there is made 0600 but keeps its owner: handing
+/// root's existing files to the sudo user (--output /etc/passwd) would be
+/// a way past sudo's rules.  A PATH that isn't a regular file (a device,
+/// a FIFO, or a link to one) is written to as it is; a symbolic link to a
+/// regular file is refused (HD4-03), and so is a descriptor of our own on
+/// one (/dev/stdout redirected to a file: on Linux a link to it), and a
+/// regular file with other hard links (the user's decision, 2026-12-06:
+/// another name for it could be anyone's, and would read the report).
+/// `NEW_ONLY` (a dry run): only a file this run makes is written, never one
+/// that was there.
+fn write_report(path: &str, text: &str, new_only: bool) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    // O_EXCL first, which never follows a link in PATH's last place:
+    // whether this run made the file decides whether it may be chowned.
+    let (mut f, created) = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+    {
+        Ok(f) => (f, true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && !new_only => {
+            // Something is there.  A link to a regular file (a name planted
+            // in a shared directory, or a link to a shared file) is refused,
+            // never truncated or made 0600 (HD4-03); a link to a device or
+            // pipe (/dev/stdout -> /proc/self/fd/1, /dev/null) is written to
+            // as before.  Opened without O_TRUNC: what was opened is checked
+            // first, so a swap between the two looks is refused untouched.
+            let l = std::fs::symlink_metadata(path)?;
+            if link_to_file(path) {
+                return Err(link_refusal());
+            }
+            let f = std::fs::OpenOptions::new().write(true).open(path)?;
+            let m = f.metadata()?;
+            // Only a regular file is held to what was looked at: opening
+            // /dev/stdout or /dev/fd/N on the BSDs and illumos gives a copy
+            // of the descriptor, whose (dev, ino) is the pipe's or the
+            // terminal's, never the /dev node's; a device or pipe is
+            // written as it is anyway.
+            if m.is_file() {
+                // A regular file only as PATH itself, never through a link
+                // or a name swapped while it was opened.
+                if l.file_type().is_symlink() || (m.dev(), m.ino()) != (l.dev(), l.ino()) {
+                    return Err(not_itself());
+                }
+                // Its link count from the descriptor: not truncated, not
+                // made 0600.
+                if m.nlink() > 1 {
+                    return Err(std::io::Error::other(crate::snapcore::HARD_LINKED));
+                }
+                f.set_len(0)?;
+            }
+            (f, false)
+        }
+        Err(e) => return Err(e),
+    };
+    if f.metadata()?.is_file() {
+        // Made by this run or PATH's own regular file: 0600 either way (the
+        // report may hold what redaction would hide).  A device keeps its mode.
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        let (uid, gid) = (
+            std::env::var("SUDO_UID").ok(),
+            std::env::var("SUDO_GID").ok(),
+        );
+        if let Some((u, g)) =
+            report_owner(created, crate::sys::euid(), uid.as_deref(), gid.as_deref())
+        {
+            if let Err(e) = std::os::unix::fs::fchown(&f, Some(u), g) {
+                eprintln!(
+                    "bko-holt report-bug: {path}: can't give it to uid {u} ({e}): it stays root's"
+                );
+            }
+        }
+    }
+    f.write_all(text.as_bytes())
+}
+
+/// PATH is a symbolic link to a regular file (HD4-03).
+fn link_to_file(path: &str) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|l| l.file_type().is_symlink())
+        && std::fs::metadata(path).is_ok_and(|m| m.is_file())
+}
+
+/// `write_report`'s refusal of a symbolic link to a regular file.
+fn link_refusal() -> std::io::Error {
+    std::io::Error::other(
+        "a symbolic link to a regular file: not written through (give the file itself, or a new name)",
+    )
+}
+
+/// `write_report`'s refusal of a regular file opened that isn't PATH
+/// itself: a name swapped between the look and the open, or (on the BSDs
+/// and illumos) /dev/stdout or /dev/fd/N with that descriptor on a file.
+fn not_itself() -> std::io::Error {
+    std::io::Error::other(
+        "it opened a regular file that isn't this name's own (a link, a name swapped while being opened, or a descriptor redirected to a file): not written",
+    )
+}
+
+/// Who a report file is handed to: under sudo (root, `SUDO_UID` a user's
+/// uid), that user and `SUDO_GID`'s group, for a file this run made only.
+/// None: it stays whose it is.
+fn report_owner(
+    created: bool,
+    euid: u32,
+    sudo_uid: Option<&str>,
+    sudo_gid: Option<&str>,
+) -> Option<(u32, Option<u32>)> {
+    if !created || euid != 0 {
+        return None;
+    }
+    let uid: u32 = sudo_uid?.trim().parse().ok().filter(|&u| u != 0)?;
+    Some((uid, sudo_gid.and_then(|g| g.trim().parse().ok())))
+}
+
+/// Above this many base64 characters, a dump's boot-area or ESP image is
+/// left out of the report (its size and CRC-32 stay): such images are
+/// almost all of a report's bytes, and the plan and status sections already
+/// ran on the whole layout.
+const BLOB_MAX: usize = 4096;
+
+/// V with every base64 image longer than `BLOB_MAX` replaced: KEY becomes
+/// `KEY_omitted`, {"bytes", "crc32"}.  `load` refuses a layout that has one.
+fn slim(v: &Value) -> Value {
+    match v {
+        Value::Obj(kv) => Value::Obj(
+            kv.iter()
+                .map(|(k, x)| match x {
+                    Value::Str(b) if crate::redact::is_b64_key(k) && b.len() > BLOB_MAX => {
+                        let raw = crate::bytes::unbase64(b).unwrap_or_default();
+                        let crc = format!("{:08x}", crate::bytes::crc32(&raw));
+                        (
+                            format!("{k}{}", load::OMITTED),
+                            Obj::new()
+                                .set("bytes", raw.len() as u64)
+                                .set("crc32", crc)
+                                .build(),
+                        )
+                    }
+                    _ => (k.clone(), slim(x)),
+                })
+                .collect(),
+        ),
+        Value::Arr(a) => Value::Arr(a.iter().map(slim).collect()),
+        _ => v.clone(),
+    }
+}
+
+/// Where a `BackOtter` rescue image keeps its marker (stick/marker.py).
+const MARKERS: [&str; 3] = [
+    "/.disk/backotter.json",
+    "/boot/.disk/backotter.json",
+    "/cdrom/.disk/backotter.json",
+];
+
+fn versions(sys: &Sys) -> (String, Vec<String>) {
+    let mut s = format!("bko-holt      {}\n", env!("CARGO_PKG_VERSION"));
+    let mut notes = Vec::new();
+    for (prog, arg) in [("restic-bko", "version"), ("rustic-bko", "--version")] {
+        let v = match load::plan::find(sys, prog) {
+            Some(exe) => sys.run_file(&exe, &[arg]).map_or_else(
+                || format!("{exe} {arg} failed"),
+                |o| format!("{} ({exe})", o.trim()),
+            ),
+            None => "not installed here".to_string(),
+        };
+        s += &format!("{prog:<13} {v}\n");
+    }
+    // The image's root on the BSDs and illumos; Haiku's boot volume; the
+    // Linux image's medium, which casper mounts on /cdrom.
+    let marker = MARKERS.iter().find_map(|p| sys.read(p).map(|t| (p, t)));
+    match marker {
+        Some((p, t)) => match crate::json::parse(&t) {
+            Ok(m) => {
+                let pick = |k: &str| m.get(k).cloned().unwrap_or(Value::Null);
+                let zfs = m.at(&["zfs", "version"]).cloned().unwrap_or(Value::Null);
+                let short = Obj::new()
+                    .set("image_id", pick("image_id"))
+                    .set("built", pick("built"))
+                    .set("platform", pick("platform"))
+                    .set("base", pick("base"))
+                    .set("kernel", pick("kernel"))
+                    .set("zfs", zfs)
+                    .build();
+                s += &format!("image         {} ({p})\n", short.compact());
+            }
+            Err(_) => s += &format!("image         {p} isn't JSON\n"),
+        },
+        None => {
+            s += "image         none: not running from a BackOtter rescue image (no .disk/backotter.json)\n";
+        }
+    }
+    // As dump reads it: NetBSD, OpenBSD and Haiku have no os-release.
+    let os = if crate::other::Family::current().is_some() {
+        crate::other::os_release(sys)
+    } else {
+        crate::easyos::live_os(sys)
+            .or_else(|| crate::puppy::live_os(sys))
+            .or_else(|| crate::osrel::read(sys))
+    };
+    let osline = os.as_ref().map(|o| {
+        format!(
+            "{} ({} {})",
+            o.get("PRETTY_NAME").unwrap_or("?"),
+            o.get("ID").unwrap_or("?"),
+            o.get("VERSION_ID").unwrap_or("?")
+        )
+    });
+    s += &format!(
+        "os            {}\n",
+        osline.unwrap_or_else(|| "no os-release".into())
+    );
+    let un = sys
+        .run("uname", &["-s", "-r", "-v", "-m"])
+        .map(|o| o.trim().to_string());
+    if un.is_none() {
+        notes.push("uname -srvm failed; the kernel isn't in the report".into());
+    }
+    s += &format!("kernel        {}\n", un.unwrap_or_else(|| "?".into()));
+    (s, notes)
+}
+
+/// The plan stage of a load run's arguments (whatever stage it ran), in
+/// text mode: without `--commit`, `--through`/`--only` and their stage,
+/// and a --json run's `--json` and `--expect-plan` (holt-json.md, "Bug
+/// reports"), so the report's plan and status read as they do for a text
+/// run.  A flag's value is kept as it is (`--snapshot --json` names a
+/// snapshot).
+fn plan_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--commit" => {}
+            j if load::jsonout::is_json_flag(j) => {}
+            "--through" | "--only" | "--expect-plan" => {
+                it.next();
+            }
+            f if load::VALUE_FLAGS.contains(&f) => {
+                out.push(a.clone());
+                if let Some(v) = it.next() {
+                    out.push(v.clone());
+                }
+            }
+            _ => out.push(a.clone()),
+        }
+    }
+    out
+}
+
+/// The most of a --strip-file read: far more than the strings a person
+/// types (bko-rescue's hint and names).
+const STRIP_FILE_MAX: u64 = 1 << 20;
+
+/// The strings of a --strip-file, one a line (a trailing CR dropped),
+/// empty lines skipped.
+fn strip_lines(text: &str) -> Vec<String> {
+    text.lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .filter(|l| !l.trim().is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// What an attached file teaches the Collector beyond its text: a
+/// bko-holt document's disks (a plan's candidates and targets, a status's
+/// targets: serials, WWIDs, by-id links and labels of this machine's disks,
+/// which no dump may hold), and each event of an events file.
+fn attached_values(text: &str) -> Vec<Value> {
+    let ours = |v: &Value| {
+        v.get("format")
+            .and_then(Value::as_str)
+            .is_some_and(|f| f.starts_with("bko-holt-"))
+            || v.get("event").is_some()
+    };
+    if let Ok(v) = crate::json::parse(text) {
+        return if ours(&v) { vec![v] } else { Vec::new() };
+    }
+    // Progress events hold figures only, and a long copy has thousands.
+    text.lines()
+        .filter(|l| l.trim_start().starts_with('{'))
+        .filter_map(|l| crate::json::parse(l).ok())
+        .filter(|v| ours(v) && v.get("event").and_then(Value::as_str) != Some("progress"))
+        .collect()
+}
+
+/// The flags whose value is a repository or a password file: load's own
+/// (a plan document's `args`) and the archiver's (its argv in a plan's
+/// stages, in `cmd` and `failed` events, in a log's command lines).
+const SECRET_FLAGS: [&str; 3] = ["--repo", "--repository", "--password-file"];
+
+/// The flags whose value is a key file's path: --wipe-secret's (the
+/// caller's own key and password files), --ssh-key's and opendal's
+/// `OPENDAL_KEY` (an sftp repository's key, crate::sftp).
+const KEY_PATH_FLAGS: [&str; 3] = ["--wipe-secret", "--ssh-key", "OPENDAL_KEY"];
+
+/// The variables an sftp repository's archiver steps run with whose value
+/// says where the repository is (crate::sftp, `env`).
+const SFTP_VARS: [&str; 3] = ["OPENDAL_ENDPOINT", "OPENDAL_ROOT", "OPENDAL_USER"];
+
+/// An sftp repository's folder, learned as a secret (replaced wherever it
+/// appears) when it is this long at least: a shorter one (`/bko`) would
+/// take bko-holt's own paths with it, so it is replaced only where it is
+/// said to be the folder (`short_root`).
+const SFTP_ROOT_MIN: usize = 8;
+
+/// A short sftp folder R, replaced only as opendal's `OPENDAL_ROOT`: in a
+/// log's command line (`OPENDAL_ROOT=R`, shell-quoted as `Cmd::shell`
+/// writes it) and in a plan's or an event's `env` pair (`["OPENDAL_ROOT",
+/// "R"]`, compact or pretty).  A log line or plan step that names it so
+/// would otherwise keep a folder named after a person or a machine.
+fn short_root(c: &mut Collector, r: &str) {
+    let j = Value::Str(r.to_string()).compact();
+    let j = j[1..j.len() - 1].to_string();
+    let mut forms = vec![["OPENDAL_ROOT=".to_string(), load::shell_quote(r), String::new()]];
+    for sep in [",", ", "] {
+        forms.push([format!("\"OPENDAL_ROOT\"{sep}\""), j.clone(), "\"".to_string()]);
+    }
+    c.learn_keyed(r, forms);
+}
+
+/// What FLAG's VALUE teaches the Collector: a repository or a password
+/// file (`Kind::Secret`), an sftp repository's server, login name and
+/// folder too (crate::sftp: its archiver steps' `OPENDAL_*` variables say
+/// them apart), or a key file's path: --key-file NAME=FILE's FILE and
+/// `KEY_PATH_FLAGS`'.  A value that is itself a flag is a flag with its
+/// value missing.
+fn learn_flag(c: &mut Collector, flag: &str, value: &str) {
+    if value.starts_with("--") {
+        return;
+    }
+    let root = |c: &mut Collector, r: &str| {
+        if r.len() >= SFTP_ROOT_MIN {
+            c.learn_secret(r);
+        } else {
+            short_root(c, r);
+        }
+    };
+    if SECRET_FLAGS.contains(&flag) {
+        c.learn_secret(value);
+        if let Some(Ok(s)) = crate::sftp::parse(value) {
+            c.learn_login(Some(&s.user), Some(&s.host));
+            root(c, &s.root);
+        }
+    } else if flag == "--key-file" {
+        c.learn_key_file(value.split_once('=').map_or(value, |(_, f)| f));
+    } else if KEY_PATH_FLAGS.contains(&flag) {
+        c.learn_key_file(value);
+    } else if flag == "OPENDAL_ENDPOINT" {
+        let hp = value.strip_prefix("ssh://").unwrap_or(value);
+        let host = hp.rsplit_once(':').map_or(hp, |(h, _)| h);
+        c.learn_login(None, Some(host.trim_start_matches('[').trim_end_matches(']')));
+    } else if flag == "OPENDAL_USER" {
+        c.learn_login(Some(value), None);
+    } else if flag == "OPENDAL_ROOT" {
+        root(c, value);
+    }
+}
+
+/// The repositories, password files and key files named in a document's
+/// or an event's argument lists, at any depth.  Neither the dump nor this
+/// machine holds them, and the recorded run (last-load.json) may be none
+/// or another's: under --json, plan and status runs record nothing.
+fn learn_argv_values(c: &mut Collector, v: &Value) {
+    match v {
+        Value::Arr(a) => {
+            for (i, x) in a.iter().enumerate() {
+                match (x.as_str(), a.get(i + 1).and_then(Value::as_str)) {
+                    (Some(f), Some(val)) => learn_flag(c, f, val),
+                    (None, _) => learn_argv_values(c, x),
+                    _ => {}
+                }
+            }
+        }
+        Value::Obj(kv) => kv.iter().for_each(|(_, x)| learn_argv_values(c, x)),
+        _ => {}
+    }
+}
+
+/// The same in free text (a log's or error output's command lines): each
+/// flag's next word, shell quotes and a JSON string's escapes taken off.
+/// A word in capitals is help's placeholder ("--password-file FILE",
+/// "--key-file NAME=FILE"), not a value.
+fn learn_text_flags(c: &mut Collector, text: &str) {
+    let placeholder = |v: &str| {
+        v.bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b"_-.=".contains(&b))
+    };
+    let words: Vec<&str> = text.split_whitespace().collect();
+    // A step's variables as `Cmd::shell` writes them: VAR=VALUE.
+    for w in &words {
+        let w = w.trim_start_matches(['\'', '"']);
+        if let Some((k, v)) = w.split_once('=') {
+            if k == "OPENDAL_KEY" || SFTP_VARS.contains(&k) {
+                let v = v.trim_matches(['\'', '"', ',', ';', ')', '`']);
+                if !v.is_empty() && !placeholder(v) {
+                    learn_flag(c, k, v);
+                }
+            }
+        }
+    }
+    for w in words.windows(2) {
+        let f = w[0].trim_start_matches(['\'', '"']);
+        if !(SECRET_FLAGS.contains(&f) || f == "--key-file" || KEY_PATH_FLAGS.contains(&f)) {
+            continue;
+        }
+        let v = w[1]
+            .split('\\')
+            .next()
+            .unwrap_or("")
+            .trim_matches(['\'', '"', ',', ';', ')', '`']);
+        if !placeholder(v) && !placeholder(v.split_once('=').map_or(v, |(_, x)| x)) {
+            learn_flag(c, f, v);
+        }
+    }
+}
+
+/// What report-bug learns from an attached file's TEXT (`--attach`): the
+/// text, the flags' values in it, and each bko-holt document or event in
+/// it, its argument lists' too.
+pub fn learn_attachment(c: &mut Collector, text: &str) {
+    learn_text_flags(c, text);
+    c.learn_text(text);
+    for v in attached_values(text) {
+        learn_argv_values(c, &v);
+        c.learn(&v);
+    }
+}
+
+/// The `--no-redact` report's first line: every Kind the redaction would
+/// have replaced, from `Kind::plural` (its first words, without what a
+/// parenthesis adds), so it can't drift.
+fn not_redacted_line() -> String {
+    let kinds: Vec<&str> = crate::redact::Kind::ALL
+        .iter()
+        .map(|k| k.plural().split(" (").next().unwrap_or(""))
+        .collect();
+    format!(
+        "NOT redacted: it holds this machine's {}, as they are.\n",
+        kinds.join(", ")
+    )
+}
+
+/// Options with the names in --key-file NAME=FILE redacted, to run against
+/// the redacted layout (a crypttab name such as luks-UUID changes with it).
+fn redacted_opts(o: &Options, r: &Redactor) -> Options {
+    let mut o = o.clone();
+    o.key_files = o
+        .key_files
+        .iter()
+        .map(|(n, f)| (r.text(n), f.clone()))
+        .collect();
+    o
+}
+
+pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
+    let mut notes = Vec::new();
+    let mut parts: Vec<Part> = Vec::new();
+    let mut c = Collector::new();
+    let (vers, n) = versions(sys);
+    notes.extend(n);
+    parts.push(Part {
+        title: "versions".into(),
+        body: Body::Text(vers),
+    });
+
+    // The last load run, its layout, plan and status.
+    let mut layout: Option<(String, Value, String)> = None;
+    let mut run_opts: Option<Options> = None;
+    // The run's free text, learned after the dumps so that what they hold
+    // keeps the pseudonyms it gets without it (RustAudit1 H5-01).
+    let mut run_text: Vec<String> = Vec::new();
+    let run = last_run(sys, a);
+    match &run {
+        None => parts.push(Part {
+            title: "last bko-holt load run".into(),
+            body: Body::Text(format!("none recorded ({RUN_DIR}/{LAST_RUN} isn't there); give load's arguments after -- to report one\n")),
+        }),
+        Some(r) => {
+            let mut t = format!("from {}{}\n", r.source, r.time.as_ref().map(|t| format!(", {t}")).unwrap_or_default());
+            let command = r.args.iter().map(|x| load::shell_quote(x)).collect::<Vec<_>>().join(" ");
+            t += &format!("command: bko-holt load {command}\n");
+            run_text.push(command);
+            if let Some(cwd) = &r.cwd {
+                t += &format!("in: {cwd}\n");
+                run_text.push(cwd.clone());
+            }
+            if let Some(n) = r.env_cap {
+                t += &format!("environment: {}={n}\n", load::archcap::ENV);
+            }
+            if let Some(e) = r.exit {
+                t += &format!("exit status: {e}\n");
+            }
+            if let Some(err) = &r.stderr {
+                t += &format!("---- its error output\n{}", if err.is_empty() { "(none)\n".to_string() } else { err.clone() });
+                run_text.push(err.clone());
+            }
+            parts.push(Part { title: "last bko-holt load run".into(), body: Body::Text(t) });
+            match load::parse_args(&plan_args(&r.args)) {
+                Ok(Parsed::Run(mut o)) => {
+                    // The report's plan and status read as text mode's,
+                    // whatever the run was.
+                    o.json = false;
+                    // The run's thread cap from its own environment, not
+                    // report-bug's (parse_args reads none).
+                    if !o.archiver_threads_given {
+                        o.archiver_threads = r.env_cap;
+                    }
+                    if !o.layout.starts_with('/') {
+                        if let Some(cwd) = &r.cwd {
+                            o.layout = format!("{}/{}", cwd.trim_end_matches('/'), o.layout);
+                        }
+                    }
+                    run_text.push(o.layout.clone());
+                    match read_any(sys, &o.layout) {
+                        Ok(text) => match crate::json::parse(&text) {
+                            Ok(v) => layout = Some((o.layout.clone(), v, text)),
+                            Err(e) => notes.push(format!("{}: not JSON ({}); its plan isn't in the report", o.layout, e.message)),
+                        },
+                        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => notes.push(format!("{}: bigger than load reads ({} bytes); its plan isn't in the report", o.layout, crate::LAYOUT_MAX)),
+                        Err(_) => notes.push(format!("{}: can't read it; its plan isn't in the report", o.layout)),
+                    }
+                    for (_, f) in &o.key_files {
+                        c.learn_key_file(f);
+                    }
+                    if let Some(r) = &o.repo {
+                        c.learn_secret(r);
+                    }
+                    if let Some(p) = &o.password_file {
+                        c.learn_secret(p);
+                    }
+                    run_opts = Some(o);
+                }
+                Ok(Parsed::Help) => {}
+                Err(e) => notes.push(format!("the load run's arguments don't parse ({e}); its plan isn't in the report")),
+            }
+        }
+    }
+
+    // This system's dump.
+    let own = crate::dump(sys);
+    match &own {
+        Ok(v) => c.learn(v),
+        Err(e) => notes.push(format!("bko-holt dump of this system failed: {e}")),
+    }
+    if let Some((_, v, _)) = &layout {
+        c.learn(v);
+    }
+    for t in &run_text {
+        c.learn_text(t);
+    }
+
+    // Logs.
+    let mut logs: Vec<(String, String)> = Vec::new();
+    let mut log_paths = vec![format!("{RUN_DIR}/log/load.log")];
+    for d in ["/var/log/bko-holt", "/system/var/log/bko-holt"] {
+        let mut names = sys.list(d);
+        names.sort();
+        log_paths.extend(names.into_iter().map(|n| format!("{d}/{n}")));
+    }
+    for p in log_paths {
+        if let Some(t) = sys.read(&p) {
+            learn_text_flags(&mut c, &t);
+            c.learn_text(&t);
+            logs.push((p, tail(&t, LOG_LINES)));
+        }
+    }
+    let mut saved: Vec<(String, String)> = Vec::new();
+    for p in &a.stderr {
+        match read_tail_lines(p) {
+            Ok(b) => {
+                let t = String::from_utf8_lossy(&b).into_owned();
+                c.learn_text(p);
+                learn_text_flags(&mut c, &t);
+                c.learn_text(&t);
+                saved.push((p.clone(), tail(&t, LOG_LINES)));
+            }
+            Err(e) => notes.push(format!("--stderr {p}: {e}")),
+        }
+    }
+    let mut attached: Vec<(String, String)> = Vec::new();
+    for p in &a.attach {
+        match read_tail_lines(p) {
+            Ok(b) => {
+                let t = String::from_utf8_lossy(&b).into_owned();
+                c.learn_text(p);
+                learn_attachment(&mut c, &t);
+                attached.push((p.clone(), tail(&t, LOG_LINES)));
+            }
+            Err(e) => notes.push(format!("--attach {p}: {e}")),
+        }
+    }
+    if a.no_redact && !a.strip_files.is_empty() {
+        notes.push("--strip-file is ignored with --no-redact: nothing is replaced".into());
+    }
+    for p in a.strip_files.iter().filter(|_| !a.no_redact) {
+        match crate::bytes::read_bounded(std::path::Path::new(p), STRIP_FILE_MAX) {
+            Ok(b) => {
+                let short = strip_lines(&String::from_utf8_lossy(&b))
+                    .iter()
+                    .filter(|l| !c.learn_strip(l))
+                    .count();
+                if short > 0 {
+                    notes.push(format!(
+                        "--strip-file {p}: {short} line(s) under {} characters left as they are",
+                        crate::redact::STRIP_MIN
+                    ));
+                }
+            }
+            // Never the file's text: only that it couldn't be read.
+            Err(e) => notes.push(format!("--strip-file {p}: {e}")),
+        }
+    }
+
+    let r = if a.no_redact {
+        Collector::new().seal()
+    } else {
+        c.seal()
+    };
+
+    // The plan and status, run against the redacted layout: what a
+    // developer gets from the bundle's own layout.  The plan of the
+    // original, mapped through the pseudonyms, must be the same.
+    if let (Some((path, v, text)), Some(o)) = (&layout, &run_opts) {
+        let red = r.value(v);
+        let red_text = red.pretty();
+        let ro = redacted_opts(o, &r);
+        let (code, out, err) = load::run(&ro, &red_text, sys);
+        let shown_args = run.as_ref().map(|x| plan_args(&x.args)).unwrap_or_default();
+        let mut body = format!(
+            "bko-holt load {} -- exit {code}\n",
+            shown_args
+                .iter()
+                .map(|x| load::shell_quote(x))
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let (code0, out0, err0) = if a.no_redact {
+            (code, out.clone(), err.clone())
+        } else {
+            load::run(o, text, sys)
+        };
+        if a.no_redact {
+            body += &(out + &err);
+        } else if code0 == code && r.unredact(&out) == out0 && r.unredact(&err) == err0 {
+            body +=
+                "(checked: the plan of the redacted layout is the original's, pseudonyms aside)\n";
+            body += &(out + &err);
+        } else if code0 == code
+            && sorted_lines(&r.unredact(&(out.clone() + &err)))
+                == sorted_lines(&(out0.clone() + &err0))
+        {
+            // load sorts datasets and mount points by name, and pseudonyms
+            // sort differently.
+            body += "(checked: the plan of the redacted layout runs the same commands, in another order because pseudonyms sort\ndifferently; this is the original's, redacted)\n";
+            body += &(out0 + &err0);
+        } else {
+            // The original's plan, redacted as text: what a developer
+            // reruns from the bundle won't match it exactly.
+            body += "(warning: the plan of the redacted layout differs from the original's beyond the pseudonyms; this is the original's)\n";
+            notes.push("the redacted layout's plan differs from the original's: please say so in the issue".into());
+            body += &(out0 + &err0);
+        }
+        parts.push(Part {
+            title: format!("plan for that run, of {path}"),
+            body: Body::Text(body),
+        });
+        let mut so = ro.clone();
+        so.only = Some(load::Stage::Status);
+        so.through = None;
+        // With no --map, load matched the disks by WWID or serial, which the
+        // redacted layout's pseudonyms match nowhere: the original's pairs
+        // as --map instead.
+        let mut how = String::new();
+        if so.maps.is_empty() && !a.no_redact {
+            so.maps = load::disk_pairs(o, text, sys)
+                .into_iter()
+                .map(|(src, t)| (r.text(&src), t))
+                .collect();
+            if !so.maps.is_empty() {
+                how = format!(
+                    "(the run matched its disks by WWID or serial; given here as {})\n",
+                    so.maps
+                        .iter()
+                        .map(|(s, t)| format!("--map {s}={t}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                );
+            }
+        }
+        let (code, out, err) = load::run(&so, &red_text, sys);
+        parts.push(Part {
+            title: "status of the target disks (--only status)".into(),
+            body: Body::Text(format!("exit {code}\n{how}{out}{err}")),
+        });
+        parts.push(Part {
+            title: format!("layout: {path} (the dump that run loaded)"),
+            body: Body::Json(v.clone()),
+        });
+    }
+    match own {
+        Ok(v) => parts.push(Part {
+            title: "dump of this system (bko-holt dump)".into(),
+            body: Body::Json(v),
+        }),
+        Err(e) => parts.push(Part {
+            title: "dump of this system (bko-holt dump)".into(),
+            body: Body::Text(format!("failed: {e}\n")),
+        }),
+    }
+    if logs.is_empty() {
+        parts.push(Part {
+            title: "logs".into(),
+            body: Body::Text(format!(
+                "none: no {RUN_DIR}/log/load.log or /var/log/bko-holt/\n"
+            )),
+        });
+    }
+    for (p, t) in logs {
+        parts.push(Part {
+            title: format!("log: {p}"),
+            body: Body::Text(t),
+        });
+    }
+    for (p, t) in saved {
+        parts.push(Part {
+            title: format!("saved error output: {p}"),
+            body: Body::Text(t),
+        });
+    }
+    for (p, t) in attached {
+        parts.push(Part {
+            title: format!("attached: {p}"),
+            body: Body::Text(t),
+        });
+    }
+
+    let mut text = format!(
+        "BackOtter bug report, made by bko-holt report-bug {} at {now}\n",
+        env!("CARGO_PKG_VERSION")
+    );
+    if a.no_redact {
+        text += &not_redacted_line();
+    } else {
+        text += "Redacted: identifiers are replaced by pseudonyms (host-1, label2, bc000000-0000-4000-8000-000000000003),\nthe same one everywhere in this file; the last section says what was and wasn't.\n";
+    }
+    text += "Sections start with \"==== \"; a JSON section is one document, for `bko-holt load` to plan (boot-area and\nESP images over 4 KiB are left out, as KEY_omitted with their size and CRC-32, so it won't write them).\n";
+    for p in &parts {
+        text += &format!("\n==== {}\n", r.text(&p.title));
+        match &p.body {
+            Body::Text(t) => {
+                let t = r.text(t);
+                text += &t;
+                if !t.ends_with('\n') {
+                    text.push('\n');
+                }
+            }
+            Body::Json(v) => text += &slim(&r.value(v)).pretty(),
+        }
+    }
+    let summary_file = r.summary(false);
+    if !a.no_redact {
+        text += &format!("\n==== redaction\n{summary_file}");
+    }
+    text += "\n==== end\n";
+    let terminal = if a.no_redact {
+        "Not redacted (--no-redact): don't post this file publicly.\n".to_string()
+    } else {
+        // The originals, for the terminal only: still never a repository
+        // URL's password (ext-audit 006).
+        load::plan::text_repo_redacted(&r.summary(true)).into_owned()
+    };
+    Bundle {
+        text,
+        terminal,
+        notes,
+    }
+}
+
+/// What kind of failure check_plan found, for a caller to act on without
+/// reading its message (tests/corpus_build.rs: a leak stops a dump).
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckPlanFailure {
+    /// The layout isn't JSON.
+    NotJson,
+    /// The redacted dump, its pseudonyms mapped back, isn't the original.
+    MapBack,
+    /// An identifier is left in the redacted dump.
+    LeftInDump,
+    /// load refused the arguments `check_plan` made for the layout.
+    LoadArgs,
+    /// load's plan of the redacted dump, mapped back, isn't the original's.
+    PlanDiffers,
+    /// An identifier is left in the plan of the redacted dump.
+    LeftInPlan,
+}
+
+impl CheckPlanFailure {
+    /// The words each message of this kind starts with.
+    pub fn class(self) -> &'static str {
+        match self {
+            Self::NotJson => "not JSON",
+            Self::MapBack => "the redacted dump doesn't map back to the original",
+            Self::LeftInDump => "left in the redacted dump",
+            Self::LoadArgs => "load's arguments",
+            Self::PlanDiffers => "the plan of the redacted dump differs",
+            Self::LeftInPlan => "left in the redacted dump's plan",
+        }
+    }
+
+    /// Whether an identifier got past the redaction.
+    pub fn is_leak(self) -> bool {
+        matches!(self, Self::LeftInDump | Self::LeftInPlan)
+    }
+}
+
+/// check_plan's failure: its kind, and the message, which starts with the
+/// kind's class and may quote the dump's identifiers.
+#[doc(hidden)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckPlanError {
+    /// Which check failed.
+    pub kind: CheckPlanFailure,
+    /// What Display prints: the whole message.
+    pub message: String,
+}
+
+impl CheckPlanError {
+    fn new(kind: CheckPlanFailure, message: String) -> Self {
+        debug_assert!(
+            message.starts_with(kind.class()),
+            "{message:?} doesn't start with {:?}",
+            kind.class()
+        );
+        Self { kind, message }
+    }
+}
+
+impl std::fmt::Display for CheckPlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CheckPlanError {}
+
+/// The proof the redaction keeps `load` working: on a fake rescue system
+/// with a blank disk of the same size for each of the dump's, `load`'s plan
+/// of the redacted dump, with the pseudonyms mapped back, is the plan of the
+/// original, byte for byte, Problems and exit status too; the redacted dump
+/// maps back to the original; and no identifier is left in the redacted
+/// dump or its plan.  Returns the number of identifiers and plan lines.
+///
+/// # Errors
+///
+/// The first check that fails, by its kind (CheckPlanFailure), with a
+/// message that may quote the dump's identifiers.
+#[doc(hidden)]
+pub fn check_plan(layout_text: &str) -> Result<(usize, usize), CheckPlanError> {
+    use CheckPlanFailure as F;
+    let fail = |kind, message| Err(CheckPlanError::new(kind, message));
+    let v = match crate::json::parse(layout_text) {
+        Ok(v) => v,
+        Err(e) => return fail(F::NotJson, format!("not JSON: {}", e.message)),
+    };
+    let (rv, r) = crate::redact::redact(&v);
+    let back = r.unredact_value(&rv);
+    // Passwords (a LILO password=) never map back: the original as a
+    // Redactor with nothing to redact gives it.
+    let v = Collector::new().seal().value(&v);
+    if back.compact() != v.compact() {
+        return fail(
+            F::MapBack,
+            format!(
+                "the redacted dump doesn't map back to the original: {}",
+                value_diff(&back, &v, "").unwrap_or_default()
+            ),
+        );
+    }
+    let rtext = rv.pretty();
+    let leaks = r.leaks(&rtext);
+    if !leaks.is_empty() {
+        return fail(
+            F::LeftInDump,
+            format!("left in the redacted dump: {leaks:?}"),
+        );
+    }
+    let t = crate::testutil::Tree::new("redact-plan");
+    t.file("/proc/self/mountinfo", "")
+        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+    // A rescue system of the dump's own architecture (crate::arch), which
+    // load holds it to (x86_64 for Tiny Hat's 32-bit image).
+    t.file(
+        "/proc/sys/kernel/arch",
+        format!("{}\n", crate::arch::rescue_machine(&v)),
+    );
+    let mut args = vec!["layout.json".to_string()];
+    let disks = v
+        .at(&["storage", "disks"])
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for (i, d) in disks.iter().enumerate() {
+        let Some(name) = d.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let tgt = format!("sd{}", (b'q' + i as u8) as char);
+        let size = d
+            .get("size_bytes")
+            .and_then(Value::as_u64)
+            .unwrap_or(1 << 34);
+        let ss = d
+            .get("logical_sector_size")
+            .and_then(Value::as_u64)
+            .unwrap_or(512) as u32;
+        t.disk(&tgt, &format!("8:{}", 16 * i), &[], ss).file(
+            &format!("/sys/block/{tgt}/size"),
+            format!("{}\n", size / 512),
+        );
+        args.push("--map".into());
+        args.push(format!("{name}={tgt}"));
+    }
+    args.extend(["--repo".to_string(), "/srv/bko-repo".to_string()]);
+    let opts = match load::parse_args(&args) {
+        Ok(Parsed::Run(o)) => o,
+        other => return fail(F::LoadArgs, format!("load's arguments {args:?}: {other:?}")),
+    };
+    let sys = || {
+        Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "/usr/sbin/rustic-bko --version",
+                "rustic 0.11.4+backotter.4\n",
+            )),
+            true,
+        )
+    };
+    t.file("/usr/sbin/rustic-bko", "");
+    // Install every tool the plan asks for, as a rescue system would have.
+    let mut orig = load::run(&opts, layout_text, &sys());
+    for _ in 0..4 {
+        let missing: Vec<String> = orig
+            .1
+            .lines()
+            .filter_map(|l| {
+                l.trim_start_matches("#   - ")
+                    .split_once(" isn't installed here")
+                    .map(|(p, _)| p.to_string())
+            })
+            .collect();
+        if missing.is_empty() {
+            break;
+        }
+        for m in missing {
+            t.file(
+                &format!(
+                    "/usr/sbin/{}",
+                    m.trim_start_matches('/').rsplit('/').next().unwrap_or(&m)
+                ),
+                "",
+            );
+        }
+        orig = load::run(&opts, layout_text, &sys());
+    }
+    let ropts = redacted_opts(&opts, &r);
+    let red = load::run(&ropts, &rtext, &sys());
+    let back = (red.0, r.unredact(&red.1), r.unredact(&red.2));
+    // A pseudonym maps back to the name as it is, so a line that holds a
+    // name in an escaped form (sfdisk's name="a \"b\"", a shell-quoted
+    // 'it'\''s') maps back to another line: that line is the same when the
+    // original's, redacted, is the redacted dump's.  A load option's
+    // optional data as load writes it (printf's octal escapes, or bytes as
+    // --unicode text) holds a name's stand-in in that form: the line is
+    // the same when its stand-ins map back there.  A stand-in can change
+    // which of the two load writes (`efi_optional_data_as_bytes`): the
+    // plans are the same when they are with both as bytes.
+    let line_ok =
+        |x: &str, b: &str, o: &str| b == o || r.text(o) == x || r.unredact_optional_data(b) == o;
+    let lines_ok = |red: &str, back: &str, orig: &str| {
+        red.lines().count() == orig.lines().count()
+            && back.lines().count() == orig.lines().count()
+            && red
+                .lines()
+                .zip(back.lines())
+                .zip(orig.lines())
+                .all(|((x, b), o)| line_ok(x, b, o))
+    };
+    let same = |red: &str, back: &str, orig: &str| {
+        back == orig
+            || lines_ok(red, back, orig)
+            || lines_ok(
+                &efi_optional_data_as_bytes(red),
+                &efi_optional_data_as_bytes(back),
+                &efi_optional_data_as_bytes(orig),
+            )
+    };
+    // The first line none of that makes the same (not the first that
+    // differs: an escaped name's line differs and is the same).
+    let what = |red: &str, back: &str, orig: &str| {
+        red.lines()
+            .zip(back.lines())
+            .zip(orig.lines())
+            .enumerate()
+            .find(|(_, ((x, b), o))| !line_ok(x, b, o))
+            .map_or_else(
+                || first_diff(back, orig),
+                |(i, ((_, b), o))| {
+                    format!(
+                        "line {}: {b:?} (redacted, mapped back) vs {o:?} (original)",
+                        i + 1
+                    )
+                },
+            )
+    };
+    if back.0 != orig.0 || !same(&red.1, &back.1, &orig.1) || !same(&red.2, &back.2, &orig.2) {
+        let what = if back.0 != orig.0 {
+            format!("exit {} vs {}", back.0, orig.0)
+        } else if !same(&red.1, &back.1, &orig.1) {
+            what(&red.1, &back.1, &orig.1)
+        } else {
+            what(&red.2, &back.2, &orig.2)
+        };
+        return fail(
+            F::PlanDiffers,
+            format!("the plan of the redacted dump differs: {what}"),
+        );
+    }
+    let leaks = r.leaks(&(red.1.clone() + &red.2));
+    if !leaks.is_empty() {
+        return fail(
+            F::LeftInPlan,
+            format!("left in the redacted dump's plan: {leaks:?}"),
+        );
+    }
+    Ok((r.entries.len(), orig.1.lines().count()))
+}
+
+/// Where two JSON values first differ; for a blob, the first byte.
+fn value_diff(a: &Value, b: &Value, path: &str) -> Option<String> {
+    match (a, b) {
+        (Value::Obj(x), Value::Obj(y)) if x.len() == y.len() => {
+            x.iter().zip(y).find_map(|((ka, va), (kb, vb))| {
+                if ka != kb {
+                    Some(format!("{path}: key {ka:?} vs {kb:?}"))
+                } else {
+                    value_diff(va, vb, &format!("{path}/{ka}"))
+                }
+            })
+        }
+        (Value::Arr(x), Value::Arr(y)) if x.len() == y.len() => x
+            .iter()
+            .zip(y)
+            .enumerate()
+            .find_map(|(i, (p, q))| value_diff(p, q, &format!("{path}/{i}"))),
+        (Value::Str(x), Value::Str(y)) if x != y => {
+            if let (Some(p), Some(q)) = (crate::bytes::unbase64(x), crate::bytes::unbase64(y)) {
+                if p.len() == q.len()
+                    && crate::redact::is_blob_key(path.rsplit('/').next().unwrap_or(""))
+                {
+                    let i = p.iter().zip(&q).position(|(m, n)| m != n).unwrap_or(0);
+                    let w =
+                        |b: &[u8]| crate::bytes::hex(crate::bytes::sub(b, i.saturating_sub(8), 32));
+                    return Some(format!(
+                        "{path}: byte {i} of {}: {} vs {}",
+                        p.len(),
+                        w(&p),
+                        w(&q)
+                    ));
+                }
+            }
+            // By chars, not bytes: a byte cut can land inside a multi-byte char.
+            let clip = |s: &str| s.chars().take(200).collect::<String>();
+            Some(format!("{path}: {:?} vs {:?}", clip(x), clip(y)))
+        }
+        _ if a != b => Some(format!(
+            "{path}: {} vs {}",
+            a.compact().chars().take(200).collect::<String>(),
+            b.compact().chars().take(200).collect::<String>()
+        )),
+        _ => None,
+    }
+}
+
+fn sorted_lines(s: &str) -> Vec<&str> {
+    let mut v: Vec<&str> = s.lines().collect();
+    v.sort_unstable();
+    v
+}
+
+/// PLAN with each UEFI entry's optional data as bytes, whichever way
+/// load writes it (`load::commands`, the UEFI entries): efibootmgr's
+/// `--unicode TEXT` (TEXT's UTF-16LE), or `--append-binary-args FILE`
+/// with the comment and the printf line that write FILE before it, each
+/// as `--optional-data 'OCTAL'` on the efibootmgr line (printf's octal
+/// escapes, which `Redactor::unredact_optional_data` maps back).  For
+/// `check_plan`: a name's stand-in (ASCII) can make the redacted dump's
+/// data UTF-16 text where the original's isn't (an Arabic name's UTF-8
+/// puts a lone surrogate in a pair), so load writes it the other way.
+/// --unicode text has no final NUL, so bytes go without their trailing
+/// NUL pairs.
+fn efi_optional_data_as_bytes(plan: &str) -> String {
+    let octal = |mut b: Vec<u8>| -> String {
+        if b.len() % 2 == 0 {
+            while b.len() >= 2 && b[b.len() - 2..] == [0, 0] {
+                b.truncate(b.len() - 2);
+            }
+        }
+        let o: String = b.iter().map(|c| format!("\\{c:03o}")).collect();
+        format!("--optional-data '{o}'")
+    };
+    let lines: Vec<&str> = plan.lines().collect();
+    // (file, its bytes) of each printf line, and the lines to leave out.
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut drop = vec![false; lines.len()];
+    for (i, l) in lines.iter().enumerate() {
+        let Some(cmd) = l.strip_prefix("sh -c ") else {
+            continue;
+        };
+        let (cmd, _) = load::shell_word(cmd);
+        let Some((data, file)) = cmd
+            .strip_prefix("printf '")
+            .and_then(|c| c.split_once("' > "))
+            .filter(|(_, f)| f.contains("efi-optional-data-"))
+        else {
+            continue;
+        };
+        let d = data.as_bytes();
+        if d.len() % 4 != 0 {
+            continue;
+        }
+        let byte = |c: &[u8]| {
+            if c[0] != b'\\' || !c[1..].iter().all(|x| (b'0'..=b'7').contains(x)) {
+                return None;
+            }
+            u8::try_from(c[1..].iter().fold(0u32, |n, x| n * 8 + u32::from(x - b'0'))).ok()
+        };
+        let bytes: Option<Vec<u8>> = d.chunks(4).map(byte).collect();
+        let Some(bytes) = bytes else {
+            continue;
+        };
+        files.push((file.trim_matches('\'').to_string(), bytes));
+        drop[i] = true;
+        if i > 0 && lines[i - 1].starts_with("# UEFI entry ") {
+            drop[i - 1] = true;
+        }
+    }
+    let mut out = String::with_capacity(plan.len());
+    for (i, l) in lines.iter().enumerate() {
+        if drop[i] {
+            continue;
+        }
+        let mut line = l.to_string();
+        if l.starts_with("efibootmgr ") {
+            for flag in [" --unicode ", " --append-binary-args "] {
+                let Some(at) = line.find(flag) else {
+                    continue;
+                };
+                let (word, len) = load::shell_word(&line[at + flag.len()..]);
+                let bytes = if flag == " --unicode " {
+                    Some(word.encode_utf16().flat_map(u16::to_le_bytes).collect())
+                } else {
+                    files
+                        .iter()
+                        .find(|(f, _)| *f == word)
+                        .map(|(_, b)| b.clone())
+                };
+                if let Some(b) = bytes {
+                    line = format!(
+                        "{} {}{}",
+                        &line[..at],
+                        octal(b),
+                        &line[at + flag.len() + len..]
+                    );
+                }
+            }
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out
+}
+
+fn first_diff(a: &str, b: &str) -> String {
+    for (i, (x, y)) in a.lines().zip(b.lines()).enumerate() {
+        if x != y {
+            return format!(
+                "line {}: {x:?} (redacted, mapped back) vs {y:?} (original)",
+                i + 1
+            );
+        }
+    }
+    format!("{} lines vs {}", a.lines().count(), b.lines().count())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::Tree;
+
+    fn s(a: &[&str]) -> Vec<String> {
+        a.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn arguments() {
+        assert_eq!(parse_args(&s(&["--help"])).unwrap(), None);
+        let a = parse_args(&s(&[
+            "-o",
+            "r.txt",
+            "--stderr",
+            "e1",
+            "--stderr",
+            "e2",
+            "--no-redact",
+            "--",
+            "l.json",
+            "--map",
+            "vda=sdb",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(a.output.as_deref(), Some("r.txt"));
+        assert_eq!(a.stderr, s(&["e1", "e2"]));
+        assert!(a.no_redact);
+        assert_eq!(a.load_args, Some(s(&["l.json", "--map", "vda=sdb"])));
+        assert!(
+            parse_args(&s(&["l.json"]))
+                .unwrap_err()
+                .contains("after --")
+        );
+        assert!(
+            parse_args(&s(&["--output"]))
+                .unwrap_err()
+                .contains("needs a value")
+        );
+        assert_eq!(
+            plan_args(&s(&[
+                "l",
+                "--through",
+                "format",
+                "--commit",
+                "--map",
+                "a=b"
+            ])),
+            s(&["l", "--map", "a=b"])
+        );
+    }
+
+    #[test]
+    fn the_sample_layouts_plan_the_same_redacted() {
+        check_plan(&load::layout::sample::bios_mbr()).unwrap();
+    }
+
+    /// A rescue system that ran `load` on a layout and failed: the bundle
+    /// has every section, redacted, and finds the run by itself.
+    #[test]
+    fn report_owner_only_for_sudo_and_new_files() {
+        assert_eq!(
+            report_owner(true, 0, Some("1000"), Some("1000")),
+            Some((1000, Some(1000)))
+        );
+        assert_eq!(
+            report_owner(true, 0, Some("1000"), None),
+            Some((1000, None))
+        );
+        assert_eq!(
+            report_owner(true, 0, Some("1000"), Some("x")),
+            Some((1000, None))
+        );
+        // Not root, not under sudo, root's own sudo, or a file already there.
+        assert_eq!(report_owner(true, 1000, Some("1000"), Some("1000")), None);
+        assert_eq!(report_owner(true, 0, None, Some("1000")), None);
+        assert_eq!(report_owner(true, 0, Some("0"), Some("0")), None);
+        assert_eq!(report_owner(true, 0, Some("alice"), None), None);
+        assert_eq!(report_owner(false, 0, Some("1000"), Some("1000")), None);
+    }
+
+    #[test]
+    fn write_report_is_private() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::{Command, Stdio};
+        let t = Tree::new("bugreport-write");
+        let new = t.root().join("new.txt");
+        write_report(new.to_str().unwrap(), "one", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "one");
+        assert_eq!(
+            std::fs::metadata(&new).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // A regular file already there: rewritten and made 0600.
+        let old = t.root().join("old.txt");
+        std::fs::write(&old, "a much longer old text").unwrap();
+        std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
+        write_report(old.to_str().unwrap(), "two", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "two");
+        assert_eq!(
+            std::fs::metadata(&old).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Not a regular file: written to, its mode left alone.
+        let before = std::fs::metadata("/dev/null").unwrap().permissions().mode();
+        write_report("/dev/null", "three", false).unwrap();
+        assert_eq!(
+            std::fs::metadata("/dev/null").unwrap().permissions().mode(),
+            before
+        );
+        // A link to a regular file: refused, the file untouched, its mode
+        // kept (HD4-03).  A link to a device is written through as before.
+        let keep = t.root().join("keep.txt");
+        std::fs::write(&keep, "keep").unwrap();
+        std::fs::set_permissions(&keep, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let link = t.root().join("link.txt");
+        std::os::unix::fs::symlink(&keep, &link).unwrap();
+        let e = write_report(link.to_str().unwrap(), "seven", false).unwrap_err();
+        assert!(
+            e.to_string().contains("symbolic link to a regular file"),
+            "{e}"
+        );
+        assert_eq!(std::fs::read_to_string(&keep).unwrap(), "keep");
+        assert_eq!(
+            std::fs::metadata(&keep).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        // A regular file with another name too (the user's decision,
+        // 2026-12-06): refused, untouched, its mode kept.
+        let other = t.root().join("other-name.txt");
+        std::fs::hard_link(&keep, &other).unwrap();
+        let e = write_report(keep.to_str().unwrap(), "eleven", false).unwrap_err();
+        assert_eq!(e.to_string(), crate::snapcore::HARD_LINKED);
+        assert_eq!(std::fs::read_to_string(&keep).unwrap(), "keep");
+        assert_eq!(
+            std::fs::metadata(&keep).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        std::fs::remove_file(&other).unwrap();
+        let null = t.root().join("null");
+        std::os::unix::fs::symlink("/dev/null", &null).unwrap();
+        write_report(null.to_str().unwrap(), "eight", false).unwrap();
+        assert!(
+            std::fs::symlink_metadata(&null)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        // A descriptor of our own (/dev/fd/N, as /dev/stdout is fd 1): on a
+        // pipe, written to.  On the BSDs and illumos opening it copies the
+        // descriptor, whose (dev, ino) is the pipe's, not the /dev node's,
+        // which mustn't refuse it.  On a regular file, refused (on Linux a
+        // link to it; elsewhere the opened file isn't the name's own).
+        // The pipe is cat's stdin, close-on-exec (std::io::pipe is Rust
+        // 1.87's, and libc's pipe() would leak into the other tests'
+        // children); cat's output is what came through it.
+        let mut cat = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let w = cat.stdin.take().unwrap();
+        let fd = format!("/dev/fd/{}", w.as_raw_fd());
+        if std::path::Path::new(&fd).exists() {
+            write_report(&fd, "nine", false).unwrap();
+            drop(w);
+            let got = cat.wait_with_output().unwrap();
+            assert!(got.status.success());
+            assert_eq!(got.stdout, b"nine");
+            let held = std::fs::File::open(&keep).unwrap();
+            let fd = format!("/dev/fd/{}", held.as_raw_fd());
+            assert!(write_report(&fd, "ten", false).is_err());
+            assert_eq!(std::fs::read_to_string(&keep).unwrap(), "keep");
+        } else {
+            drop(w);
+            cat.wait().unwrap();
+            eprintln!("write_report_is_private: no {fd}, descriptors not tried");
+        }
+        // A dry run's (BKO_HOLT_NO_COMMIT): a new file only.
+        let dry = t.root().join("dry.txt");
+        write_report(dry.to_str().unwrap(), "four", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&dry).unwrap(), "four");
+        let e = write_report(dry.to_str().unwrap(), "five", true).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read_to_string(&dry).unwrap(), "four");
+        assert_eq!(
+            write_report("/dev/null", "six", true).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+    }
+
+    #[test]
+    fn value_flags_table() {
+        // Every flag in the table takes a value, and parse_args's own
+        // debug_assert holds the other way.
+        for f in VALUE_FLAGS {
+            assert!(
+                parse_args(&[f.to_string()])
+                    .unwrap_err()
+                    .contains("needs a value"),
+                "{f}"
+            );
+        }
+    }
+
+    #[test]
+    fn bundle_from_a_failed_run() {
+        let t = Tree::new("report-bug");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        t.disk("vdb", "253:16", &[], 512)
+            .file("/sys/block/vdb/size", "33554432\n");
+        let layout = load::layout::sample::bios_mbr().replace("\"deb13\"", "\"alice-pc\"");
+        t.file("/srv/alice/layout.json", &layout);
+        t.file("/.disk/backotter.json", r#"{"format": "backotter-image", "schema": 1, "image_id": "6f1c2c1e-5b0e-4a51-9d8e-2a3c8f4e7b10", "built": "2026-10-29T17:12:39Z", "platform": "linux", "base": {"os": "ubuntu", "release": "26.04.1"}, "kernel": "7.0.0-30-generic", "zfs": {"version": "2.4.0", "features": ["a", "b"]}}"#);
+        let last = Obj::new()
+            .set("time", "2026-11-07T03:40:00Z")
+            .set("cwd", "/srv/alice")
+            .set("args", Value::Arr(s(&["layout.json", "--map", "vda=vdb", "--through", "format", "--commit"]).into_iter().map(Value::Str).collect()))
+            .set("exit", 1u64)
+            .set("stderr", "bko-holt load: format: mkfs.btrfs failed (exit status: 1):\n    ERROR: b7b7b7b7-0000-4000-8000-000000000003 on alice-pc\n")
+            .build();
+        t.file(&format!("{RUN_DIR}/{LAST_RUN}"), last.pretty());
+        t.file(&format!("{RUN_DIR}/log/load.log"), "==== stage format\nmkfs.btrfs -U b7b7b7b7-0000-4000-8000-000000000003 /dev/vdb3\nFAILED\n");
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "uname -s -r -v -m",
+                "Linux 7.0.0-30-generic #30 SMP x86_64\n",
+            )),
+            true,
+        );
+        let a = Args::default();
+        let b = build(&sys, &a, "2026-11-07T03:42:00Z");
+        let txt = &b.text;
+        let log_hdr = format!("==== log: {RUN_DIR}/log/load.log");
+        for sect in [
+            "==== versions",
+            "==== last bko-holt load run",
+            "==== plan for that run, of /srv/alice/layout.json",
+            "==== status of the target disks",
+            "==== layout: /srv/alice/layout.json",
+            "==== dump of this system",
+            log_hdr.as_str(),
+            "==== redaction",
+            "==== end",
+        ] {
+            assert!(txt.contains(sect), "no {sect:?} in:\n{txt}");
+        }
+        assert!(
+            txt.contains("image         {\"image_id\":\"6f1c2c1e-5b0e-4a51-9d8e-2a3c8f4e7b10\""),
+            "{txt}"
+        );
+        assert!(
+            !txt.lines()
+                .find(|l| l.starts_with("image "))
+                .unwrap()
+                .contains("features"),
+            "{txt}"
+        );
+        assert!(txt.contains("exit status: 1"));
+        assert!(
+            txt.contains(
+                "command: bko-holt load layout.json --map vda=vdb --through format --commit"
+            ),
+            "{txt}"
+        );
+        assert!(
+            txt.contains("(checked: the plan of the redacted layout is the original's"),
+            "{txt}"
+        );
+        assert!(txt.contains("#   vda (16 GiB) -> /dev/vdb"), "{txt}");
+        assert!(txt.contains("# Source: host-1,"), "{txt}");
+        for gone in ["alice-pc", "b7b7b7b7", "0b0e2c6e", "1f2e3d4c"] {
+            assert!(!txt.contains(gone), "{gone} in:\n{txt}");
+        }
+        assert!(txt.contains("Linux 7.0.0-30-generic"));
+        assert!(b.terminal.contains("alice-pc -> host-1"), "{}", b.terminal);
+        assert!(!txt.contains("alice-pc -> host-1"));
+        // Not redacted on request.
+        let a = Args {
+            no_redact: true,
+            ..Args::default()
+        };
+        let b = build(&sys, &a, "2026-11-07T03:42:00Z");
+        assert!(b.text.contains("alice-pc") && b.text.contains("NOT redacted"));
+        assert!(!b.text.contains("==== redaction"));
+    }
+
+    /// The archiver thread cap the last run took from its own environment
+    /// (last-load.json's `archiver_threads_env`) is in the report's plan
+    /// of it, report-bug's own environment aside; an `--archiver-threads`
+    /// in its arguments wins.
+    #[test]
+    fn the_runs_env_cap_is_in_its_plan() {
+        let v = load_run_record(&s(&["l.json"]), 1, "", "/root", Some(2));
+        assert_eq!(v.get("archiver_threads_env").and_then(Value::as_u64), Some(2));
+        let v = load_run_record(&s(&["l.json"]), 1, "", "/root", None);
+        assert!(v.get("archiver_threads_env").is_none());
+        for (extra, capped) in [(&[][..], true), (&["--archiver-threads", "0"][..], false)] {
+            let t = Tree::new("report-bug-env-cap");
+            t.debian13();
+            t.file("/proc/self/mountinfo", "")
+                .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+            t.disk("vdb", "253:16", &[], 512)
+                .file("/sys/block/vdb/size", "33554432\n");
+            t.file("/srv/l/layout.json", load::layout::sample::bios_mbr());
+            let mut args = s(&["layout.json", "--map", "vda=vdb", "--repo", "/srv/bko-repo"]);
+            args.extend(s(extra));
+            let last = Obj::new()
+                .set("cwd", "/srv/l")
+                .set("args", Value::Arr(args.into_iter().map(Value::Str).collect()))
+                .set("exit", 1u64)
+                .set("stderr", "")
+                .set("archiver_threads_env", 2u64)
+                .build();
+            t.file(&format!("{RUN_DIR}/{LAST_RUN}"), last.pretty());
+            let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            let txt = build(&sys, &Args::default(), "2026-12-15T12:00:00Z").text;
+            assert!(txt.contains("environment: BKO_ARCHIVER_THREADS=2\n"), "{txt}");
+            assert!(txt.contains("==== plan for that run"), "{txt}");
+            assert_eq!(
+                txt.contains("GOMAXPROCS=2 RAYON_NUM_THREADS=2"),
+                capped,
+                "{extra:?}:\n{txt}"
+            );
+        }
+    }
+
+    /// Free text is scanned as the dump is: a user name, a UUID and a MAC
+    /// that are only in load's error output, its log, a --stderr file or
+    /// the run's cwd get pseudonyms too (`RustAudit1` H5-01).
+    #[test]
+    fn identifiers_only_in_free_text() {
+        let t = Tree::new("report-bug-text");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        t.disk("vdb", "253:16", &[], 512)
+            .file("/sys/block/vdb/size", "33554432\n");
+        t.file("/home/bob/layout.json", load::layout::sample::bios_mbr());
+        let last = Obj::new()
+            .set("cwd", "/home/bob")
+            .set(
+                "args",
+                Value::Arr(
+                    s(&["layout.json", "--map", "vda=vdb"])
+                        .into_iter()
+                        .map(Value::Str)
+                        .collect(),
+                ),
+            )
+            .set("exit", 1u64)
+            .set(
+                "stderr",
+                "bko-holt load: 5d1c0e9a-7b3f-4c2e-9a1d-0e4f3b2a1c9d is busy\n",
+            )
+            .build();
+        t.file(&format!("{RUN_DIR}/{LAST_RUN}"), last.pretty());
+        t.file(
+            &format!("{RUN_DIR}/log/load.log"),
+            "link up on 52:54:00:9c:4e:17\n",
+        );
+        let errs = t.root().join("backup-errors.txt");
+        std::fs::write(
+            &errs,
+            "error: lstat /home/bob/.cache/x: permission denied\n",
+        )
+        .unwrap();
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "uname -s -r -v -m",
+                "Linux 7.0.0-30-generic #30 SMP x86_64\n",
+            )),
+            true,
+        );
+        let a = Args {
+            stderr: vec![errs.display().to_string()],
+            ..Args::default()
+        };
+        let b = build(&sys, &a, "2026-11-07T03:42:00Z");
+        let txt = &b.text;
+        for gone in ["/home/bob", "5d1c0e9a", "52:54:00:9c:4e:17"] {
+            assert!(!txt.contains(gone), "{gone} in:\n{txt}");
+        }
+        assert!(txt.contains("in: /home/user1\n"), "{txt}");
+        assert!(
+            txt.contains("==== plan for that run, of /home/user1/layout.json"),
+            "{txt}"
+        );
+        assert!(
+            txt.contains("error: lstat /home/user1/.cache/x: permission denied"),
+            "{txt}"
+        );
+        assert!(
+            txt.contains("(checked: the plan of the redacted layout is the original's"),
+            "{txt}"
+        );
+        assert!(b.terminal.contains("bob -> user1"), "{}", b.terminal);
+    }
+
+    /// `RT10i`: `--attach`, `--strip-file`, the plan document's disks learned,
+    /// a recorded --json run re-run in text mode, `ISSUES` and the
+    /// `--no-redact` line.
+    #[test]
+    fn rescue_attachments_and_stripped_strings() {
+        let a = parse_args(&s(&[
+            "--attach",
+            "ev",
+            "--attach",
+            "plan.json",
+            "--strip-file",
+            "k/strip",
+            "--strip-file",
+            "k/more",
+        ]))
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            (a.attach.clone(), a.strip_files.clone()),
+            (s(&["ev", "plan.json"]), s(&["k/strip", "k/more"]))
+        );
+        let t = Tree::new("report-bug-attach");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        t.disk("vdb", "253:16", &[], 512)
+            .file("/sys/block/vdb/size", "33554432\n");
+        t.file("/srv/alice/layout.json", load::layout::sample::bios_mbr());
+        // A --json writing run, recorded as load records one.
+        let last = Obj::new()
+            .set("cwd", "/srv/alice")
+            .set(
+                "args",
+                Value::Arr(
+                    s(&[
+                        "layout.json",
+                        "--map",
+                        "vda=vdb",
+                        "--through",
+                        "close",
+                        "--commit",
+                        "--json",
+                        "--expect-plan",
+                        &"a".repeat(64),
+                    ])
+                    .into_iter()
+                    .map(Value::Str)
+                    .collect(),
+                ),
+            )
+            .set("exit", 1u64)
+            .build();
+        t.file(&format!("{RUN_DIR}/{LAST_RUN}"), last.pretty());
+        // This machine's disks as a plan document has them, in no dump.
+        let plan = r##"{"format":"bko-holt-plan","schema":1,"candidates":[{"node":"sdc","by_id":"/dev/disk/by-id/usb-SanDisk_Ultra_4C530001150612110384-0:0","serial":"4C530001150612110384","wwid":null,"model":"SanDisk Ultra","contents":[{"dev":"sdc1","type":"ext4","label":"holiday-pics","size_bytes":1,"used_bytes":null}]},{"node":"sdd","by_id":"/dev/disk/by-id/wwn-0x5000c500a1b2c3d4","serial":"ZA1B2C3D","wwid":"naa.5000c500a1b2c3d4","model":"ST4000DM004"}],"text":"# sdd is ZA1B2C3D\n"}"##;
+        let plan_path = t.root().join("plan.json");
+        std::fs::write(&plan_path, format!("{plan}\n")).unwrap();
+        let ev_path = t.root().join("events");
+        std::fs::write(&ev_path, "{\"event\":\"start\",\"layout\":{\"hostname\":\"bobs-nas\"}}\n{\"event\":\"progress\",\"bytes\":1}\n{\"event\":\"warning\",\"text\":\"restore /srv/ZA1B2C3D.img: no xattrs\"}\n").unwrap();
+        let log_path = t.root().join("rescue.log");
+        std::fs::write(
+            &log_path,
+            "hint shown: Mittens the cat\nlocation: Grandma's attic\n",
+        )
+        .unwrap();
+        let strip = t.root().join("strip");
+        std::fs::write(&strip, "Mittens the cat\r\n\nGrandma's attic\nxy\n").unwrap();
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "uname -s -r -v -m",
+                "Linux 7.0.0-30-generic #30 SMP x86_64\n",
+            )),
+            true,
+        );
+        let path = |p: &std::path::Path| p.display().to_string();
+        let a = Args {
+            attach: vec![path(&plan_path), path(&ev_path), path(&log_path)],
+            strip_files: vec![path(&strip)],
+            ..Args::default()
+        };
+        let b = build(&sys, &a, "2026-11-24T12:00:00Z");
+        let txt = &b.text;
+        for p in [&plan_path, &ev_path, &log_path] {
+            assert!(
+                txt.contains(&format!("==== attached: {}", path(p))),
+                "{txt}"
+            );
+        }
+        for gone in [
+            "4C530001150612110384",
+            "holiday-pics",
+            "ZA1B2C3D",
+            "5000c500a1b2c3d4",
+            "bobs-nas",
+            "Mittens",
+            "Grandma",
+        ] {
+            assert!(!txt.contains(gone), "{gone} in:\n{txt}");
+            assert!(
+                !b.terminal.contains(gone) || !["Mittens", "Grandma"].contains(&gone),
+                "{gone} on the terminal:\n{}",
+                b.terminal
+            );
+        }
+        assert!(
+            txt.contains("hint shown: stripped1\n") && txt.contains("location: stripped2\n"),
+            "{txt}"
+        );
+        assert!(
+            txt.contains("model\":\"SanDisk Ultra"),
+            "models are kept: {txt}"
+        );
+        assert!(
+            b.notes
+                .iter()
+                .any(|n| n.contains("1 line(s) under 3 characters")),
+            "{:?}",
+            b.notes
+        );
+        // The --json run's plan is a text plan: no --json, no --expect-plan.
+        assert!(txt.contains("command: bko-holt load layout.json --map vda=vdb --through close --commit --json --expect-plan"), "{txt}");
+        assert!(
+            txt.contains("bko-holt load layout.json --map vda=vdb -- exit "),
+            "{txt}"
+        );
+        assert!(txt.contains("#   vda (16 GiB) -> /dev/vdb"), "{txt}");
+        // --no-redact: the line names every kind; --strip-file is ignored.
+        let a = Args {
+            no_redact: true,
+            strip_files: vec![path(&strip)],
+            ..Args::default()
+        };
+        let b = build(&sys, &a, "2026-11-24T12:00:00Z");
+        let first = b.text.lines().nth(1).unwrap();
+        assert!(
+            first.starts_with(
+                "NOT redacted: it holds this machine's hostnames, machine-ids, UUIDs and GUIDs, "
+            ),
+            "{first}"
+        );
+        for k in crate::redact::Kind::ALL {
+            assert!(
+                first.contains(k.plural().split(" (").next().unwrap()),
+                "{k:?} not in {first:?}"
+            );
+        }
+        assert!(
+            first
+                .ends_with("other identifiers, repositories and password-file paths, as they are."),
+            "{first}"
+        );
+        assert!(
+            b.notes
+                .iter()
+                .any(|n| n.contains("--strip-file is ignored with --no-redact")),
+            "{:?}",
+            b.notes
+        );
+    }
+
+    /// `RT10i` review: the repository, the password file and the key files
+    /// an attached document names are learned from it, with no
+    /// last-load.json (a --json plan run records none): a plan's `args`
+    /// and its archiver argv, a `cmd` and a `failed` event's argv, a log's
+    /// command line.  Help's placeholders ("--password-file FILE") stay.
+    #[test]
+    fn attached_documents_repository_learned() {
+        let t = Tree::new("report-bug-attach-repo");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        let repo = "sftp://zelda@zeldas-nas.example.org/srv/bko/zelda";
+        let (pw, key) = ("/run/bko-rescue/k/1", "/run/bko-rescue/k/0");
+        let args: Vec<Value> = [
+            "load",
+            "layout.json",
+            "--map",
+            "vda=vdb",
+            "--repo",
+            repo,
+            "--password-file",
+            pw,
+            "--key-file",
+            &format!("cryptroot={key}"),
+            "--json",
+        ]
+        .iter()
+        .map(|x| Value::Str(x.to_string()))
+        .collect();
+        let argv = |r: &str| -> Value {
+            Value::Arr(
+                [
+                    "rustic-bko",
+                    "--repository",
+                    r,
+                    "--password-file",
+                    pw,
+                    "restore",
+                    "latest",
+                    "/mnt/bko-target",
+                ]
+                .iter()
+                .map(|x| Value::Str(x.to_string()))
+                .collect(),
+            )
+        };
+        let cmd = Obj::new()
+            .set("kind", "run")
+            .set("argv", argv(repo))
+            .set("archiver", true)
+            .build();
+        let plan = Obj::new()
+            .set("format", "bko-holt-plan")
+            .set("schema", 1u64)
+            .set("args", Value::Arr(args))
+            .set(
+                "stages",
+                vec![
+                    Obj::new()
+                        .set("name", "restore")
+                        .set("commands", vec![cmd])
+                        .build(),
+                ],
+            )
+            .set(
+                "problems",
+                vec![
+                    Obj::new()
+                        .set("code", "password_needed")
+                        .set(
+                            "text",
+                            "--repo: give the repository's password with --password-file FILE",
+                        )
+                        .build(),
+                ],
+            )
+            .set("text", "# --password-file FILE\n")
+            .build();
+        // Each document on its own: the events name another repository.
+        let other = "rest:https://nas.zelda.example.org:8000/zelda";
+        let ev = [
+            Obj::new()
+                .set("event", "cmd")
+                .set("stage", "restore")
+                .set("argv", argv(other))
+                .build(),
+            Obj::new()
+                .set("event", "failed")
+                .set("stage", "restore")
+                .set("argv", argv("/media/zelda/bko-repo"))
+                .build(),
+        ];
+        let plan_path = t.root().join("plan.json");
+        std::fs::write(&plan_path, plan.pretty()).unwrap();
+        let ev_path = t.root().join("events");
+        std::fs::write(
+            &ev_path,
+            ev.iter().map(|v| v.compact() + "\n").collect::<String>(),
+        )
+        .unwrap();
+        let log_path = t.root().join("rescue.log");
+        std::fs::write(&log_path, "ran: bko-holt load /run/bko-rescue/layout.json --repo 's3:https://s3.zelda.example.org/bucket' --password-file FILE\n").unwrap();
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "uname -s -r -v -m",
+                "Linux 7.0.0-30-generic #30 SMP x86_64\n",
+            )),
+            true,
+        );
+        let path = |p: &std::path::Path| p.display().to_string();
+        let a = Args {
+            attach: vec![path(&plan_path), path(&ev_path), path(&log_path)],
+            ..Args::default()
+        };
+        let b = build(&sys, &a, "2026-11-24T12:00:00Z");
+        let txt = &b.text;
+        assert!(txt.contains("none recorded"), "{txt}");
+        for gone in [
+            repo,
+            pw,
+            key,
+            other,
+            "/media/zelda/bko-repo",
+            "s3:https://s3.zelda.example.org/bucket",
+            "zelda",
+        ] {
+            assert!(!txt.contains(gone), "{gone} in:\n{txt}");
+        }
+        assert!(txt.contains("/run/bko-rescue/k/keyfile1"), "{txt}");
+        assert!(
+            txt.contains("--password-file FILE"),
+            "help's placeholder is kept: {txt}"
+        );
+        assert!(
+            txt.contains("REDACTED1") && txt.contains("REDACTED5"),
+            "{txt}"
+        );
+    }
+
+    /// An sftp repository (crate::sftp): its server, login name, folder
+    /// and key, from --repo and --ssh-key in a plan's `args`, and from the
+    /// `OPENDAL_*` variables alone in a log's command line and a `cmd`
+    /// event's `env`.
+    #[test]
+    fn an_sftp_repositorys_parts_are_learned() {
+        let t = Tree::new("report-bug-sftp");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        let strs = |v: &[&str]| Value::Arr(v.iter().map(|x| Value::Str(x.to_string())).collect());
+        let plan = Obj::new()
+            .set("format", "bko-holt-plan")
+            .set("schema", 1u64)
+            .set(
+                "args",
+                strs(&["load", "l.json", "--repo", "sftp://zelda@zeldas-nas.example.org/srv/bko/zelda", "--ssh-key", "/run/bko-rescue/k/ssh-key", "--json"]),
+            )
+            .build();
+        let ev = Obj::new()
+            .set("event", "cmd")
+            .set("stage", "restore")
+            .set("argv", strs(&["rustic-bko", "--repository", "opendal:sftp", "restore"]))
+            .set(
+                "env",
+                Value::Arr(vec![
+                    strs(&["OPENDAL_ENDPOINT", "ssh://[fd00::77]:2222"]),
+                    strs(&["OPENDAL_ROOT", "/tank/backups/hyrule"]),
+                    strs(&["OPENDAL_USER", "ganon"]),
+                    strs(&["OPENDAL_KEY", "/run/bko-rescue/k2/id_hyrule"]),
+                ]),
+            )
+            .build();
+        let plan_path = t.root().join("plan.json");
+        std::fs::write(&plan_path, plan.pretty()).unwrap();
+        let ev_path = t.root().join("events");
+        std::fs::write(&ev_path, ev.compact() + "\n").unwrap();
+        let log_path = t.root().join("load.log");
+        std::fs::write(&log_path, "RUSTIC_STRICT_EXIT=true OPENDAL_ENDPOINT=ssh://linknas.example.org:22 OPENDAL_ROOT=/volume1/bko/link OPENDAL_KNOWN_HOSTS_STRATEGY=strict OPENDAL_USER=linkbk OPENDAL_KEY=/run/bko-rescue/k3/id_link rustic-bko --repository opendal:sftp restore latest /mnt/bko-target\n").unwrap();
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "uname -s -r -v -m",
+                "Linux 7.0.0-30-generic #30 SMP x86_64\n",
+            )),
+            true,
+        );
+        let path = |p: &std::path::Path| p.display().to_string();
+        let a = Args {
+            attach: vec![path(&plan_path), path(&ev_path), path(&log_path)],
+            ..Args::default()
+        };
+        let txt = &build(&sys, &a, "2026-11-24T12:00:00Z").text;
+        for gone in [
+            "zeldas-nas",
+            "zelda",
+            "/srv/bko/zelda",
+            "/k/ssh-key",
+            "fd00::77",
+            "/tank/backups/hyrule",
+            "ganon",
+            "id_hyrule",
+            "linknas",
+            "/volume1/bko/link",
+            "linkbk",
+            "id_link",
+        ] {
+            assert!(!txt.contains(gone), "{gone} in:\n{txt}");
+        }
+        assert!(txt.contains("OPENDAL_KNOWN_HOSTS_STRATEGY=strict"), "{txt}");
+        assert!(txt.contains("/run/bko-rescue/k/keyfile"), "{txt}");
+    }
+
+    /// A short sftp folder (under `SFTP_ROOT_MIN`) is replaced where it is
+    /// named as `OPENDAL_ROOT`: a log's `OPENDAL_ROOT=/zelda`, a pretty
+    /// plan's and a compact event's env pair; the same letters elsewhere
+    /// (bko-holt's own `/bko...` paths) stay.
+    #[test]
+    fn a_short_sftp_folder_is_replaced_as_opendal_root() {
+        let t = Tree::new("report-bug-sftp-short");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        let strs = |v: &[&str]| Value::Arr(v.iter().map(|x| Value::Str(x.to_string())).collect());
+        let plan = Obj::new()
+            .set("format", "bko-holt-plan")
+            .set("schema", 1u64)
+            .set(
+                "env",
+                Value::Arr(vec![strs(&["OPENDAL_ROOT", "/epona"]), strs(&["OPENDAL_USER", "root"])]),
+            )
+            .build();
+        let ev = Obj::new()
+            .set("event", "cmd")
+            .set("stage", "restore")
+            .set("env", Value::Arr(vec![strs(&["OPENDAL_ROOT", "/navi"])]))
+            .build();
+        let plan_path = t.root().join("plan.json");
+        std::fs::write(&plan_path, plan.pretty()).unwrap();
+        let ev_path = t.root().join("events");
+        std::fs::write(&ev_path, ev.compact() + "\n").unwrap();
+        let log_path = t.root().join("load.log");
+        std::fs::write(&log_path, "OPENDAL_ENDPOINT=ssh://nas.example.org:22 OPENDAL_ROOT=/zelda OPENDAL_KNOWN_HOSTS_STRATEGY=strict OPENDAL_USER=root rustic-bko --repository opendal:sftp restore latest /mnt/bko-target\nOPENDAL_ROOT=/bko rustic-bko -P /run/bko-holt/archiver-profile.toml snapshots\n").unwrap();
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "uname -s -r -v -m",
+                "Linux 7.0.0-30-generic #30 SMP x86_64\n",
+            )),
+            true,
+        );
+        let path = |p: &std::path::Path| p.display().to_string();
+        let a = Args {
+            attach: vec![path(&plan_path), path(&ev_path), path(&log_path)],
+            ..Args::default()
+        };
+        let txt = &build(&sys, &a, "2026-11-24T12:00:00Z").text;
+        for gone in ["zelda", "/epona", "/navi", "OPENDAL_ROOT=/bko "] {
+            assert!(!txt.contains(gone), "{gone} in:\n{txt}");
+        }
+        assert!(txt.contains("OPENDAL_ROOT=REDACTED"), "{txt}");
+        assert!(txt.contains("\"OPENDAL_ROOT\", \"REDACTED"), "{txt}");
+        assert!(txt.contains("\"OPENDAL_ROOT\",\"REDACTED"), "{txt}");
+        for kept in ["/mnt/bko-target", "/run/bko-holt/archiver-profile.toml"] {
+            assert!(txt.contains(kept), "{kept} not in:\n{txt}");
+        }
+    }
+
+    /// A text-mode run's record holds no repository URL's password: not in
+    /// its args, not in its error output, even where the 64 KiB cut falls
+    /// inside the URL (ext-audit 006).
+    #[test]
+    fn a_load_run_record_redacts_url_passwords() {
+        let repo = "rest:https://zelda:s3cret@nas.example.org:8000/zelda";
+        let args = s(&["l.json", "--repo", repo, "--commit"]);
+        let said = format!("bko-holt load: restore: rustic-bko failed (exit status: 1):\n    error: {repo} said 401\n");
+        let v = load_run_record(&args, 1, &said, "/root", None);
+        let text = v.pretty();
+        assert!(!text.contains("s3cret"), "{text}");
+        assert_eq!(
+            v.arr_at(&["args"])[2].as_str(),
+            Some("rest:https://zelda:REDACTED@nas.example.org:8000/zelda")
+        );
+        assert!(v.get("stderr").and_then(Value::as_str).unwrap().contains("zelda:REDACTED@nas"));
+        // The cut 64 KiB before the end falls inside the URL's user name.
+        let at = "error: rest:https://ze".len();
+        let long = format!("x\nerror: {repo}\n{}", "y".repeat(65536 - (repo.len() + "error: \n".len() - at)));
+        assert!(tail_bytes(&long, 65536).starts_with("lda:s3cret@"), "the case is the cut's");
+        let v = load_run_record(&args, 1, &long, "/root", None);
+        let err = v.get("stderr").and_then(Value::as_str).unwrap();
+        assert!(!err.contains("s3cret") && err.len() <= 65536, "{}", &err[..80]);
+    }
+
+    /// A password typed with a space or a `"` in it: the argument still
+    /// recorded with it `REDACTED` (as before ext-audit 006's redaction of
+    /// text mode's record, --json's was `repo_redacted`), and the plan's
+    /// shell-quoted command and Go's quoting of the URL in the error output
+    /// alike.
+    #[test]
+    fn a_load_run_record_redacts_passwords_with_spaces_and_quotes() {
+        for pw in ["s3 cret", "s3\"cret", "s3'cret x"] {
+            let repo = format!("rest:https://zelda:{pw}@nas/r");
+            let args = s(&["l.json", "--repo", &repo, "--json"]);
+            let said = format!(
+                "rustic-bko --repository {} restore latest /mnt/bko-target\nFatal: parse {:?}: net/url: invalid userinfo\n",
+                load::shell_quote(&repo),
+                repo.strip_prefix("rest:").unwrap()
+            );
+            let v = load_run_record(&args, 1, &said, "/root", None);
+            let text = v.pretty();
+            assert!(!text.contains("cret"), "{pw:?}: {text}");
+            assert_eq!(v.arr_at(&["args"])[2].as_str(), Some("rest:https://zelda:REDACTED@nas/r"));
+            assert_eq!(text.matches("zelda:REDACTED@nas").count(), 3, "{text}");
+        }
+    }
+
+    #[test]
+    fn plan_args_are_a_text_runs() {
+        let sha = "b".repeat(64);
+        assert_eq!(
+            plan_args(&s(&[
+                "l",
+                "--json",
+                "--through",
+                "close",
+                "--commit",
+                "--expect-plan",
+                &sha,
+                "--map",
+                "a=b"
+            ])),
+            s(&["l", "--map", "a=b"])
+        );
+        assert_eq!(
+            plan_args(&s(&["l", "--json=1", "--only", "status"])),
+            s(&["l"])
+        );
+        // A value is kept whatever it reads.
+        assert_eq!(
+            plan_args(&s(&[
+                "l",
+                "--repo",
+                "/r",
+                "--snapshot",
+                "--json",
+                "--key-file",
+                "--commit"
+            ])),
+            s(&[
+                "l",
+                "--repo",
+                "/r",
+                "--snapshot",
+                "--json",
+                "--key-file",
+                "--commit"
+            ])
+        );
+    }
+
+    #[test]
+    fn issues_and_the_help() {
+        assert_eq!(ISSUES, "https://github.com/mchobbit/backotter/issues");
+        assert!(
+            USAGE.contains(&format!("an issue at {ISSUES} :")) && !USAGE.contains("/new/choose"),
+            "{USAGE}"
+        );
+        for f in ["--attach FILE", "--strip-file FILE"] {
+            assert!(USAGE.contains(f), "{f} not in the help");
+        }
+    }
+
+    #[test]
+    fn stderr_tail_cuts_at_a_character() {
+        let t = "é".repeat(40);
+        let cut = tail_bytes(&t, 11);
+        assert_eq!(cut, "é".repeat(5));
+        assert_eq!(tail_bytes("abc", 10), "abc");
+    }
+
+    #[test]
+    fn linux_image_marker_on_cdrom() {
+        let t = Tree::new("report-bug-cdrom");
+        t.debian13();
+        t.file(
+            "/cdrom/.disk/backotter.json",
+            r#"{"image_id": "6f1c2c1e-5b0e-4a51-9d8e-2a3c8f4e7b10", "platform": "linux"}"#,
+        );
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "uname -s -r -v -m",
+                "Linux 7.0.0-43-generic #43 SMP x86_64\n",
+            )),
+            true,
+        );
+        let (v, _) = versions(&sys);
+        assert!(
+            v.contains("\"platform\":\"linux\"") && v.contains("(/cdrom/.disk/backotter.json)"),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn status_of_disks_matched_by_serial() {
+        let t = Tree::new("report-bug-serial");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        t.disk("vdb", "253:16", &[], 512)
+            .file("/sys/block/vdb/size", "33554432\n");
+        t.file("/sys/block/vdb/device/model", "QEMU HARDDISK\n")
+            .file("/sys/block/vdb/device/serial", "ALICE-SER-77\n");
+        let layout = load::layout::sample::bios_mbr()
+            .replace("\"deb13\"", "\"alice-pc\"")
+            .replacen(
+                "\"model\": null, \"serial\": null",
+                "\"model\": \"QEMU HARDDISK\", \"serial\": \"ALICE-SER-77\"",
+                1,
+            );
+        assert!(layout.contains("ALICE-SER-77"));
+        t.file("/srv/alice/layout.json", &layout);
+        let last = Obj::new()
+            .set("cwd", "/srv/alice")
+            .set(
+                "args",
+                Value::Arr(
+                    s(&["layout.json", "--through", "format", "--commit"])
+                        .into_iter()
+                        .map(Value::Str)
+                        .collect(),
+                ),
+            )
+            .set("exit", 1u64)
+            .build();
+        t.file(&format!("{RUN_DIR}/{LAST_RUN}"), last.pretty());
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "uname -s -r -v -m",
+                "Linux 7.0.0-30-generic #30 SMP x86_64\n",
+            )),
+            true,
+        );
+        let b = build(&sys, &Args::default(), "2026-11-07T03:42:00Z");
+        let st = b
+            .text
+            .split("==== status of the target disks")
+            .nth(1)
+            .unwrap()
+            .split("\n==== ")
+            .next()
+            .unwrap();
+        assert!(st.contains("given here as --map vda=vdb"), "{st}");
+        assert!(!st.contains("has no target"), "{st}");
+        assert!(!b.text.contains("ALICE-SER-77"), "{}", b.text);
+    }
+
+    /// Home directories under /var/home (ostree) and /usr/home (FreeBSD
+    /// 13): the names in them are learned from the error output and the
+    /// run's cwd, though the dump has them nowhere (`RustAudit1` HD4-01).
+    #[test]
+    fn homes_under_var_and_usr_in_free_text() {
+        let t = Tree::new("report-bug-var-home");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        t.disk("vdb", "253:16", &[], 512)
+            .file("/sys/block/vdb/size", "33554432\n");
+        t.file(
+            "/usr/home/carol/layout.json",
+            load::layout::sample::bios_mbr(),
+        );
+        let last = Obj::new()
+            .set("cwd", "/usr/home/carol")
+            .set(
+                "args",
+                Value::Arr(
+                    s(&["layout.json", "--map", "vda=vdb"])
+                        .into_iter()
+                        .map(Value::Str)
+                        .collect(),
+                ),
+            )
+            .set("exit", 1u64)
+            .build();
+        t.file(&format!("{RUN_DIR}/{LAST_RUN}"), last.pretty());
+        let errs = t.root().join("backup-errors.txt");
+        std::fs::write(
+            &errs,
+            "error: lstat /var/home/bob/.cache/x: permission denied\n",
+        )
+        .unwrap();
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "uname -s -r -v -m",
+                "Linux 7.0.0-30-generic #30 SMP x86_64\n",
+            )),
+            true,
+        );
+        let a = Args {
+            stderr: vec![errs.display().to_string()],
+            ..Args::default()
+        };
+        let b = build(&sys, &a, "2026-11-07T03:42:00Z");
+        let txt = &b.text;
+        for gone in ["/var/home/bob", "/usr/home/carol", "bob/", "carol/"] {
+            assert!(!txt.contains(gone), "{gone} in:\n{txt}");
+        }
+        assert!(
+            txt.contains("error: lstat /var/home/user")
+                && txt.contains("/.cache/x: permission denied"),
+            "{txt}"
+        );
+        assert!(txt.contains("in: /usr/home/user"), "{txt}");
+    }
+
+    /// slackware15's dump (holt/tests/corpus) with a password= in its
+    /// lilo.conf's global items and another in its image's.
+    fn lilo_password_layout() -> String {
+        let l = include_str!("../tests/corpus/slackware15/src.json");
+        let l = l
+            .replacen(
+                "\"disk=/dev/vda\",",
+                "\"password=s3cret\", \"disk=/dev/vda\",",
+                1,
+            )
+            .replacen(
+                "\"label=Linux\",",
+                "\"label=Linux\", \"password=my img pass\",",
+                1,
+            );
+        assert!(l.contains("s3cret") && l.contains("my img pass"));
+        l
+    }
+
+    /// A repository URL's password reaches no report, --no-redact or not:
+    /// in a record written before load redacted its own (its args), and in
+    /// the archiver's words in a form that isn't the repository learned
+    /// whole (no `rest:`), as the error output and a --stderr file hold
+    /// them (ext-audit 006).
+    #[test]
+    fn url_passwords_reach_no_report() {
+        let t = Tree::new("report-bug-url-password");
+        t.debian13();
+        let repo = "rest:https://zelda:s3cret@nas.example.org:8000/zelda";
+        let said = "error: https://zelda:s3cret@nas.example.org:8000/zelda/config: 401 Unauthorized\n";
+        let last = Obj::new()
+            .set("cwd", "/root")
+            .set(
+                "args",
+                Value::Arr(s(&["layout.json", "--repo", repo]).into_iter().map(Value::Str).collect()),
+            )
+            .set("exit", 1u64)
+            .set("stderr", said)
+            .build();
+        t.file(&format!("{RUN_DIR}/{LAST_RUN}"), last.pretty());
+        t.file("/root/err.txt", said);
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        for no_redact in [false, true] {
+            let b = build(
+                &sys,
+                &Args {
+                    no_redact,
+                    stderr: vec![t.root().join("root/err.txt").display().to_string()],
+                    ..Args::default()
+                },
+                "2026-12-14T12:00:00Z",
+            );
+            assert!(!b.text.contains("s3cret"), "--no-redact {no_redact}:\n{}", b.text);
+            assert!(!b.terminal.contains("s3cret"), "{}", b.terminal);
+            if no_redact {
+                assert!(b.text.contains("https://zelda:REDACTED@nas.example.org:8000/zelda/config"), "{}", b.text);
+            }
+        }
+    }
+
+    /// r2bugreport-3 (audit 2026-12-14): the secrets of fstab's mount
+    /// options reach no redacted report: CIFS's pass= and password2=, Ceph's
+    /// secret=, and the whole of a password= value that has a quote or a
+    /// backslash in it.  A network mount's line (cifs, ceph, ...) keeps its
+    /// type, source and mount point, its options field `<mount-options>`;
+    /// another mount's options lose only the values of pass=, secret= and
+    /// the like, each to its `,`.  The same in mountinfo, and in an attached
+    /// file's fstab and mountinfo lines, --no-redact or not.
+    #[test]
+    fn r2bugreport_3_mount_option_secrets_reach_no_report() {
+        let t = Tree::new("report-bug-mount-secrets");
+        t.debian13();
+        let fstab = "//nas/s0 /mnt/a cifs username=alice,password=PlainControl0,uid=1000 0 0\n\
+                 //nas/s1 /mnt/b cifs username=alice,pass=SecretOfPass1,uid=1000 0 0\n\
+                 //nas/s2 /mnt/c cifs username=alice,password2=SecretOfPassTwo2,uid=1000 0 0\n\
+                 10.0.0.5:6789:/ /mnt/d ceph name=admin,secret=AQBsecretOfCeph3==,noatime 0 0\n\
+                 //nas/s4 /mnt/e cifs username=alice,password=Ab'TailAfterQuote4,uid=1000 0 0\n\
+                 //nas/s5 /mnt/f cifs username=alice,password=Cd\\TailAfterBackslash5,uid=1000 0 0\n\
+                 /srv/enc /mnt/g fuse.gocryptfs pass=Ef'TailInFuse6,secret=GhFuse7\\x,,y,allow_other 0 0\n\
+                 #//nas/s8 /mnt/h cifs pass2=CommentedOut8 0 0\n";
+        let mountinfo = "40 1 0:50 / /mnt/a rw,relatime - cifs //nas/s0 rw,vers=3.1.1,username=alice,password=MountinfoPw9,uid=1000\n\
+                 41 1 0:51 / /mnt/d rw,relatime shared:9 - ceph 10.0.0.5:6789:/ rw,name=admin,secret=MountinfoCeph10==\n";
+        t.file("/proc/self/mountinfo", mountinfo)
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
+            .file("/etc/fstab", fstab)
+            .file("/root/fstab.txt", format!("{fstab}{mountinfo}"));
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let secrets = [
+            "PlainControl0",
+            "SecretOfPass1",
+            "SecretOfPassTwo2",
+            "AQBsecretOfCeph3",
+            "TailAfterQuote4",
+            "TailAfterBackslash5",
+            "TailInFuse6",
+            "GhFuse7",
+            "CommentedOut8",
+            "MountinfoPw9",
+            "MountinfoCeph10",
+        ];
+        for no_redact in [false, true] {
+            let a = Args {
+                no_redact,
+                attach: vec![t.root().join("root/fstab.txt").display().to_string()],
+                ..Args::default()
+            };
+            let b = build(&sys, &a, "2026-12-14T12:00:00Z");
+            // The control: fstab's lines are in the report, a network mount's
+            // type, source and mount point kept, its options left out.
+            for (spec, file, ty) in [
+                ("//nas/s0", "/mnt/a", "cifs"),
+                ("10.0.0.5:6789:/", "/mnt/d", "ceph"),
+            ] {
+                let entry = format!(
+                    "\"spec\": \"{spec}\",\n        \"file\": \"{file}\",\n        \"type\": \"{ty}\",\n        \"options\": \"<mount-options>\""
+                );
+                assert!(
+                    b.text.contains(&entry),
+                    "--no-redact {no_redact}: {entry}\n{}",
+                    b.text
+                );
+            }
+            // fstab's six network lines (the commented-out one isn't an
+            // entry) and mountinfo's two, whose super_options go too.
+            assert_eq!(
+                b.text
+                    .matches("\"super_options\": \"<mount-options>\"")
+                    .count(),
+                2,
+                "--no-redact {no_redact}:\n{}",
+                b.text
+            );
+            assert_eq!(
+                b.text.matches("\"options\": \"<mount-options>\"").count(),
+                8,
+                "--no-redact {no_redact}:\n{}",
+                b.text
+            );
+            // Another mount's options: only the values go, each to its `,`.
+            assert!(
+                b.text
+                    .contains("\"options\": \"pass=<password>,secret=<password>,allow_other\""),
+                "--no-redact {no_redact}:\n{}",
+                b.text
+            );
+            // The attached file's lines, as text.
+            for line in [
+                "//nas/s0 /mnt/a cifs <mount-options> 0 0\n",
+                "10.0.0.5:6789:/ /mnt/d ceph <mount-options> 0 0\n",
+                "#//nas/s8 /mnt/h cifs <mount-options> 0 0\n",
+                "40 1 0:50 / /mnt/a <mount-options> - cifs //nas/s0 <mount-options>\n",
+                "41 1 0:51 / /mnt/d <mount-options> shared:9 - ceph 10.0.0.5:6789:/ <mount-options>\n",
+                "/srv/enc /mnt/g fuse.gocryptfs pass=<password>,secret=<password>,allow_other 0 0\n",
+            ] {
+                assert!(
+                    b.text.contains(line),
+                    "--no-redact {no_redact}: {line}\n{}",
+                    b.text
+                );
+            }
+            let leaked: Vec<&str> = secrets
+                .into_iter()
+                .filter(|x| b.text.contains(x) || b.terminal.contains(x))
+                .collect();
+            let lines: Vec<&str> = b
+                .text
+                .lines()
+                .filter(|l| leaked.iter().any(|x| l.contains(x)))
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "--no-redact {no_redact}: in the report: {leaked:?}\n{}",
+                lines.join("\n")
+            );
+        }
+    }
+
+    /// A --stderr or --attach file over `STDERR_TAIL_MAX`: the line its cut
+    /// split is left out (its rest, `lda:s3cret@nas/r`, has no `://`), a
+    /// line the cut didn't split kept.
+    #[test]
+    fn a_long_file_s_split_line_is_left_out() {
+        let t = Tree::new("report-bug-tail-lines");
+        let max = usize::try_from(STDERR_TAIL_MAX).unwrap();
+        let line = "error: rest:https://zelda:s3cret@nas/r\n";
+        let k = line.find("lda:").unwrap();
+        let rest = max - (line.len() - k);
+        let body = [vec![b'x'; 10], line.as_bytes().to_vec(), vec![b'\n'; rest]].concat();
+        t.file("/split", String::from_utf8(body).unwrap());
+        let p = t.root().join("split").display().to_string();
+        let b = read_tail_lines(&p).unwrap();
+        assert!(b.len() == rest && b.iter().all(|&x| x == b'\n'));
+        // The cut right after a newline: the line after it is whole.
+        let body = [vec![b'x'; 9], b"\n".to_vec(), vec![b'y'; max - 1], b"\n".to_vec()].concat();
+        t.file("/whole", String::from_utf8(body).unwrap());
+        let b = read_tail_lines(&t.root().join("whole").display().to_string()).unwrap();
+        assert_eq!(b.len(), max);
+    }
+
+    /// A LILO password reaches no report: not by the layout's boot.lilo
+    /// options, the plan's copy of lilo.conf, nor a log that holds the
+    /// copy (one an older bko-holt wrote), --no-redact or not
+    /// (`RustAudit1` HD1-01).
+    #[test]
+    fn lilo_passwords_reach_no_report() {
+        let t = Tree::new("report-bug-lilo-password");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        t.disk("vdb", "253:16", &[], 512)
+            .file("/sys/block/vdb/size", "41943040\n");
+        t.file("/root/layout.json", lilo_password_layout());
+        let last = Obj::new()
+            .set("cwd", "/root")
+            .set(
+                "args",
+                Value::Arr(
+                    s(&["layout.json", "--map", "vda=vdb"])
+                        .into_iter()
+                        .map(Value::Str)
+                        .collect(),
+                ),
+            )
+            .set("exit", 1u64)
+            .build();
+        t.file(&format!("{RUN_DIR}/{LAST_RUN}"), last.pretty());
+        let copy = "cat > /mnt/bko-target/etc/lilo.conf.bko-holt <<'EOF'\npassword=\"s3cret\"\nimage=\"/boot/vmlinuz\"\n  password=\"my img pass\"\nEOF\n";
+        t.file(&format!("{RUN_DIR}/log/load.log"), copy);
+        t.file("/var/log/bko-holt/load.log", copy);
+        let sys = Sys::new(
+            t.root(),
+            Box::new(FakeRunner::default().with(
+                "uname -s -r -v -m",
+                "Linux 7.0.0-30-generic #30 SMP x86_64\n",
+            )),
+            true,
+        );
+        for no_redact in [false, true] {
+            let b = build(
+                &sys,
+                &Args {
+                    no_redact,
+                    ..Args::default()
+                },
+                "2026-11-07T03:42:00Z",
+            );
+            for gone in ["s3cret", "img pass"] {
+                assert!(
+                    !b.text.contains(gone),
+                    "--no-redact {no_redact}: {gone} in:\n{}",
+                    b.text
+                );
+                assert!(!b.terminal.contains(gone), "{}", b.terminal);
+            }
+            let plan = b
+                .text
+                .split("==== plan for that run")
+                .nth(1)
+                .unwrap()
+                .split("\n==== ")
+                .next()
+                .unwrap();
+            assert!(
+                plan.contains("lilo.conf.bko-holt <<'EOF'\n")
+                    && plan.contains("password=\"<password>\"\n"),
+                "{plan}"
+            );
+            assert!(b.text.contains("\"password=<password>\""), "{}", b.text);
+            let log = b
+                .text
+                .split("==== log: /var/log/bko-holt/load.log")
+                .nth(1)
+                .unwrap();
+            assert!(log.starts_with("\ncat > /mnt/bko-target/etc/lilo.conf.bko-holt <<'EOF'\npassword=\"<password>\"\n"), "{log}");
+        }
+    }
+
+    #[test]
+    fn big_images_are_left_out() {
+        let big = crate::bytes::base64(&vec![7u8; 6000]);
+        let v = crate::json::parse(&format!(r#"{{"p": {{"esp_image": [{{"offset": 0, "b64": "{big}"}}], "boot_code": {{"code_b64": "QlRY"}}}}}}"#)).unwrap();
+        let s = slim(&v);
+        let c = s.at(&["p", "esp_image", "0", "b64_omitted"]).unwrap();
+        assert_eq!(c.get("bytes").and_then(Value::as_u64), Some(6000));
+        assert!(s.at(&["p", "esp_image", "0", "b64"]).is_none());
+        assert_eq!(
+            s.at(&["p", "boot_code", "code_b64"])
+                .and_then(Value::as_str),
+            Some("QlRY")
+        );
+        assert!(load::has_omitted(&s) && !load::has_omitted(&v));
+    }
+
+    #[test]
+    fn value_diff_clips_a_long_string_by_chars() {
+        // Byte 200 falls inside the é and inside the crab.
+        let a = Value::from("a".repeat(199) + "é-alpha");
+        let b = Value::from("b".repeat(198) + "🦀-beta");
+        let want = format!(
+            "/label: {:?} vs {:?}",
+            "a".repeat(199) + "é",
+            "b".repeat(198) + "🦀-"
+        );
+        assert_eq!(value_diff(&a, &b, "/label").as_deref(), Some(want.as_str()));
+        assert_eq!(
+            value_diff(&Value::from("é1"), &Value::from("é2"), "/x").as_deref(),
+            Some(r#"/x: "é1" vs "é2""#)
+        );
+        assert_eq!(value_diff(&a, &a, "/label"), None);
+    }
+}

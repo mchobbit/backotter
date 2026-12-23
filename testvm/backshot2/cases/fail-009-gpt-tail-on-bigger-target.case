@@ -1,0 +1,12 @@
+{
+ "name": "fail-009-gpt-tail-on-bigger-target",
+ "source": "ghostbsd26@gen:f29c553b9c2593eeb036288b45fb6fe10209a2731a086c996f311e7737aa22a9",
+ "seed": 100000,
+ "generator": "13",
+ "edits": [
+   {"by_bytes": 328704, "disk": "vtbd0", "op": "target_size"}],
+ "target": {"vtbd0": {"size_bytes": 17180197888}},
+ "load_options": [],
+ "failed": {"check": "the dumps differ", "excerpt": ["DIFF storage.disks.0.partition_table.last_usable_lba: 33554391 -> 33555040", "on a GPT target bigger than the source, load ran the usable range up to the backup entries (writetable.rs plan: total - 2 - entry sectors) instead of keeping the source's tail past its last usable LBA: FreeBSD's gpart ends it on a 4 KiB boundary, 40 sectors before the disk's end, not 33, so the target's last usable LBA came out 7 past the source's moved by the 642-sector growth (judge.py --grow: 33555033); illumos' 9-entry label (33 sectors of tail, 4 by its entry count) the same"], "tier": 1},
+ "from": "ghostbsd26-af1ea92d38c793c9 (tier 1, cinqcent, bs2a-20261221-1350; also chopin's bs2a-20261221-1312), freebsd15-1401ca62724b2d49 (tier 1, bs2a-20261221-1312: 1 sector bigger), the illumos proof's oi2610-0ca64b880c84b351 and oi2610-bios-a2b3d5fe76c6d6ad and omnios60-mirror; shrunk by hand to the one edit that makes the target bigger (the renumber and gaps left out)",
+ "finding": "bko-holt"}

@@ -1,0 +1,78 @@
+ BackOtter rescue                                                          Disks
+                                                                                
+                                                                                
+                                                                                
+  ┌─────────────────────────── Leave a disk out? ────────────────────────────┐  
+  │                                                                          │  
+  │ The backup of this Ubuntu Core system holds the system's own files only. │  
+  │ Old disk 2 (WDC WD20EFRX-68EUZN0, 2.00 TB, /srv) holds none of them:     │  
+  │ nothing on it is in the backup, so restoring it would erase the disk it  │  
+  │ goes to and leave it empty.                                              │  
+  │                                                                          │  
+  │ Leave it out, and it gets no disk here: nothing is erased or written for │  
+  │ it, and the restored system comes back without its files.  An old disk   │  
+  │ that is in this computer is not touched.                                 │  
+  │                                                                          │  
+  │ Leave it out of the restore?                                             │  
+  │                                                                          │  
+  │                      < Yes, leave out >    <  No  >                      │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+ Tab: next | Left/Right: button | Enter: No | Esc: no                           
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddddddddddddddddddddddddddddddDDDDDDDDdddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                          Disks
+                                                                                
+                                                                                
+                                                                                
+  +--------------------------- Leave a disk out? ----------------------------+  
+  |                                                                          |  
+  | The backup of this Ubuntu Core system holds the system's own files only. |  
+  | Old disk 2 (WDC WD20EFRX-68EUZN0, 2.00 TB, /srv) holds none of them:     |  
+  | nothing on it is in the backup, so restoring it would erase the disk it  |  
+  | goes to and leave it empty.                                              |  
+  |                                                                          |  
+  | Leave it out, and it gets no disk here: nothing is erased or written for |  
+  | it, and the restored system comes back without its files.  An old disk   |  
+  | that is in this computer is not touched.                                 |  
+  |                                                                          |  
+  | Leave it out of the restore?                                             |  
+  |                                                                          |  
+  |                      < Yes, leave out >    <  No  >                      |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+ Tab: next | Left/Right: button | Enter: No | Esc: no                           

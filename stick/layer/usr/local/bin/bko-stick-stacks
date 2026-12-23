@@ -1,0 +1,1176 @@
+#!/usr/bin/env python3
+"""bko-stick-restore's helper for stacked backups (docs/design/stick-stacks.md, S5).
+
+Reads a backup's layout (a `bko-holt dump`) and load's JSON plan; writes
+nothing but the files it is told to.  Every line it prints is tab-separated,
+for bash's `read`.
+
+  bko-stick-stacks heal LAYOUT SOURCE_DOC HEALED DEGRADED
+      A layout dumped from a degraded md array or ZFS pool (D2) names only
+      the members that were there.  HEALED: LAYOUT with a disk added for each
+      missing one, cloned from a member's disk that was there, so that load
+      makes the healthy layout.  DEGRADED: LAYOUT as load can build it with
+      the members it names (md as it is: load leaves the missing slots out;
+      a ZFS mirror without its missing leaves), and, on a UEFI machine whose
+      fstab names an ESP for /boot/efi that was on a missing disk, with one
+      ESP copy that was there given that ESP's UUID (degraded_esp).
+      SOURCE_DOC (bko-holt source open's document, from the snapshot) may be
+      "-".  Prints
+        group KIND NAME HAVE NEED HEAL DEGRADE TEXT
+        disk NAME BYTES TEMPLATE WHAT
+        note TEXT
+        esp PARTITION DISK UUID       (DEGRADED's: the copy that takes UUID)
+        otheresp DIR SPEC STOPS OTHER (no copy does: fstab mounts another)
+        noesp DIR SPEC STOPS WHY      (no copy in DEGRADED can take it)
+        lostesp DIR SPEC STOPS WHY    (DEGRADED has no ESP of the system's)
+        noloader WHY                  (its ESPs hold no loader of the system's:
+                                      fine only if load installs one)
+        biosboot WHY                  (it starts by BIOS, the dump says UEFI)
+      HEAL and DEGRADE: yes or no.  Exit 0 with something degraded, 3 with
+      nothing degraded (no file written), 1 when LAYOUT can't be read.
+  bko-stick-stacks keys PLAN LAYOUT HDRDIR
+      Each question of the plan's `keys` (holt-json.md, bko-holt-plan):
+        GROUP KIND UNLOCK GIVEN MIN MAX NAMES DEVICES HOLDS HEADER
+      NAMES and DEVICES space-separated, HOLDS comma-separated ("-" for
+      none), HEADER the kept LUKS2 header's file in HDRDIR for a kept one
+      ("-" otherwise).
+  bko-stick-stacks tokens PLAN LAYOUT [HDRDIR]
+      The enrolments to make again after the restore: the plan's `tokens`
+      (containers made anew), and each kept LUKS2 header's TPM2, FIDO2,
+      PKCS#11 or clevis token (sealed to the old machine, or to a key it may
+      not have):  CONTAINER KIND KEPT.  A kept header whose metadata the
+      dump couldn't read has its tokens read from its file in HDRDIR.
+  bko-stick-stacks esp-unmounted PLAN TARGET
+      Each directory load's text plan installs a boot loader on as the ESP
+      with no vfat mounted there under TARGET (esp_unmounted): none is fine.
+  bko-stick-stacks esp-installs PLAN
+      yes or no: whether load's text plan installs a boot loader on an ESP.
+  bko-stick-stacks esp-entries LAYOUT PARTITION TARGET PLAN OUTDIR SEEN FILES
+      The UEFI boot entries to make, after load's boot stage, for
+      PARTITION, the ESP copy that a degraded build mounts at /boot/efi in
+      place of a missing disk's (A1; the user, 2026-12-16), restored onto
+      /dev/TARGET:
+      - the source's entries of the missing disk, as the source had them:
+        in BootOrder, their partition not found when the dump was made (no
+        device), on no disk of LAYOUT nor of SEEN (a file of the partition
+        GUIDs and MBR disk signatures on this machine's disks now, but the
+        restore's targets, the stick's among them; "-" for none), of the
+        copy's shape (partition number, start and size: an array's members
+        are partitioned alike), and whose loader the copy holds; only those
+        of the first such partition in BootOrder; one for each loader and
+        optional data;
+      - else one for the system's own loader in EFI/DIR on the copy (shim
+        first, unless the dump says GRUB starts without it), labelled DIR,
+        as grub-install labels its own.  None when the system starts from
+        the fallback path, EFI/BOOT, only, or load's plan says that no boot
+        entry is made (the source keeps none: Peppermint's grub-install
+        --removable, ELILO, --no-nvram).
+      What the copy holds: FILES, a file of its paths as the boot stage
+      left them, one a line; or, with "-", the backup's list of them and
+      what the plan's grub-install puts there.  An entry load's plan makes
+      on that partition for the same loader is left out.  Prints
+        entry NUMBER LABEL LOADER DATA
+                  in the order to make them (efibootmgr puts each new one
+                  first); DATA: a file in OUTDIR with its optional data,
+                  "-" for none
+        at K      then: how many of the entries load's plan makes come
+                  before them in BootOrder, as in the source's (0 where the
+                  plan puts this system's entry first; the system's own
+                  loader's after all of load's)
+      or, when none is to be made,
+        none WHY  WHY: "load" when load's plan makes it
+  bko-stick-stacks needs-keys LAYOUT
+      Exit 0 when the layout holds a LUKS container or an encrypted ZFS
+      dataset (load may need keys), 1 otherwise.
+"""
+
+import copy
+import hashlib
+import json
+import os
+import random
+import re
+import shlex
+import sys
+import uuid
+
+RAID_LEVELS = ("raid1", "raid4", "raid5", "raid6", "raid10")
+# The directory on the ESP of a loader that says no system (the rest have the system's name).
+LOADER_DIRS = {"systemd-boot": "systemd", "limine": "limine", "refind": "refind", "zfsbootmenu": "zbm"}
+BIOS_GRUB = ("grub-pc", "grub-i386-pc", "grub-bios")        # packages: Debian's, Chimera's, Alpine's
+BIOS_BOOT = "21686148-6449-6e6f-744e-656564454649"
+EFI_SYSTEM = ("c12a7328-f81f-11d2-ba4b-00a0c93ec93b", "0xef")
+FAT_UUID = r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}"
+HW_TOKENS = ("systemd-tpm2", "systemd-fido2", "systemd-pkcs11")
+
+
+def one(s):
+    """A field for a tab-separated line: no tabs or newlines, never empty."""
+    s = " ".join(str("" if s is None else s).split())
+    return s or "-"
+
+
+def load(path):
+    with open(path) as f:
+        return json.load(f)
+
+
+def storage(d):
+    return d.get("storage") or {}
+
+
+def devices(d):
+    """Every disk and partition of the layout: name -> (disk, partition or None)."""
+    out = {}
+    for k in storage(d).get("disks") or []:
+        out[k.get("name")] = (k, None)
+        for p in k.get("partitions") or []:
+            out[p.get("name")] = (k, p)
+    return out
+
+
+def resolves(d, path):
+    """The layout's device a path names (as load's src_of_path), or None."""
+    if not path:
+        return None
+    tail = path[5:] if path.startswith("/dev/") else path
+    devs = devices(d)
+    if tail in devs:
+        return tail
+    for sect in ("disks", "md_arrays", "dm_devices"):
+        for x in storage(d).get(sect) or []:
+            for y in [x] + list(x.get("partitions") or []):
+                if path in (y.get("links") or []):
+                    return y.get("name")
+    return None
+
+
+def taken_names(d):
+    names = set(devices(d))
+    for sect in ("md_arrays", "dm_devices", "loop_devices", "other_devices"):
+        for x in storage(d).get(sect) or []:
+            names.add(x.get("name"))
+    return names
+
+
+def next_name(template, taken):
+    """A disk name the layout doesn't use, in the template's kind: nvmeXn1, sdX, vdX."""
+    m = re.fullmatch(r"nvme(\d+)(n\d+)", template)
+    if m:
+        for i in range(64):
+            n = f"nvme{i}{m.group(2)}"
+            if n not in taken:
+                return n
+    m = re.fullmatch(r"(sd|vd|hd|xvd)([a-z])", template)
+    if m:
+        for c in "abcdefghijklmnopqrstuvwxyz":
+            n = m.group(1) + c
+            if n not in taken:
+                return n
+    i = 1
+    while f"bkomissing{i}" in taken:
+        i += 1
+    return f"bkomissing{i}"
+
+
+def part_name(disk, number):
+    """A partition's name on DISK, as the kernel names them: vdb2, nvme3n1p2."""
+    return disk + ("p" if disk[-1:].isdigit() else "") + str(number)
+
+
+def vfat_serial():
+    return "%04X-%04X" % (random.getrandbits(16), random.getrandbits(16))
+
+
+class Clone:
+    """A disk added to the layout for missing members, a copy of a member's
+    disk that was there: the same table and partitions, new identifiers,
+    nothing on it but what a member is given (assign)."""
+
+    def __init__(self, d, template, name, notes):
+        self.template, self.name, self.what = template, name, []
+        k = copy.deepcopy(template)
+        tname = template.get("name")
+        k.update({"name": name, "path": "/dev/" + name, "devno": None, "model": None, "vendor": None,
+                  "serial": None, "wwid": None, "firmware_revision": None, "links": [], "holders": [],
+                  "slaves": [], "mounted_at": [] if isinstance(template.get("mounted_at"), list) else None,
+                  "read_only": False, "content": None})
+        pt = k.get("partition_table") or {}
+        kind = pt.get("type")
+        if kind == "gpt":
+            pt["disk_guid"] = str(uuid.uuid4())
+        elif kind == "dos":
+            pt["disk_signature"] = "%08x" % random.getrandbits(32)
+        self.parts = {}
+        for p in k.get("partitions") or []:
+            num = p.get("number")
+            old = p.get("name")
+            p["name"] = part_name(name, num)
+            p["path"] = "/dev/" + p["name"]
+            p["devno"] = None
+            p["links"] = []
+            p["holders"] = []
+            if isinstance(p.get("mounted_at"), list):
+                p["mounted_at"] = []
+            if kind == "gpt":
+                p["uuid"] = str(uuid.uuid4())
+            elif kind == "dos" and num is not None:
+                p["uuid"] = "%s-%02x" % (pt["disk_signature"], num)
+            c = p.get("content") or {}
+            t = c.get("type")
+            if t == "vfat":
+                c = copy.deepcopy(c)
+                c["uuid"] = vfat_serial()
+                p["content"] = c
+            elif t == "swap":
+                c = copy.deepcopy(c)
+                c["uuid"] = str(uuid.uuid4())
+                p["content"] = c
+            else:
+                # A member is given its content when assigned; anything
+                # else can't be cloned (its UUID would be the template's).
+                p["content"] = None
+                if t:
+                    p["_bko_was"] = t
+            self.parts[old] = p
+        self.disk = k
+        self.assigned = set()
+
+    def part_for(self, template_part):
+        return self.parts.get(template_part)
+
+    def finish(self, notes):
+        for old, p in self.parts.items():
+            p.pop("_bko_fstab", None)
+            was = p.pop("_bko_was", None)
+            if was and p["name"] not in self.assigned:
+                notes.append(f"{p['name']} (a copy of {old}'s place) is left blank: {old} holds {was}, which "
+                             f"nothing missing from the backup is known to have had there")
+
+
+def fstab_uuid(spec):
+    """The UUID an fstab spec names (UUID=X, /dev/disk/by-uuid/X), or None."""
+    m = re.fullmatch(r'(?:UUID=|/dev/disk/by-uuid/)"?([^"]+)"?', str(spec or ""))
+    return m.group(1) if m else None
+
+
+def fstab_ids(d, clones, notes):
+    """A vfat or swap fstab line of D (the healed layout) whose UUID no
+    filesystem of the layout has (it was on a disk missing from the backup:
+    the ESP fstab mounts at /boot/efi, on a RAID's first disk) names an added
+    disk's filesystem of that type, the first not named yet: the restored
+    system finds it where its fstab says.  The line resolves to it too, as
+    the dump would have it: load mounts it there for the restore, so the boot
+    stage installs on it (grub-install's --efi-directory /boot/efi).  The
+    line says so ("added_by_heal": true): load makes the boot entries of the
+    missing disk's ESP on that one (commands.rs, lost_esp_target)."""
+    have = set()
+    for k, p in devices(d).values():
+        u = ((p if p is not None else k).get("content") or {}).get("uuid")
+        if u:
+            have.add(str(u).lower())
+    for e in storage(d).get("fstab") or []:
+        t, u = e.get("type"), fstab_uuid(e.get("spec"))
+        if t not in ("vfat", "swap") or not u or u.lower() in have:
+            continue
+        for c in clones.values():
+            p = next((p for p in c.parts.values() if not p.get("_bko_fstab")
+                      and ((p.get("content") or {}).get("type") == t)), None)
+            if p is None:
+                continue
+            p["content"]["uuid"] = u
+            p["_bko_fstab"] = True
+            e["resolves_to"] = p["name"]
+            e["added_by_heal"] = True
+            have.add(u.lower())
+            notes.append(f"{p['name']} gets the {t} UUID {u} that fstab names for {e.get('file')}: it was on "
+                         f"the disk missing when the backup was made")
+            break
+
+
+def content_uuids(d):
+    """The UUID of everything the layout's devices hold, lower case."""
+    out = set()
+    for sect in ("disks", "md_arrays", "dm_devices"):
+        for x in storage(d).get(sect) or []:
+            for y in [x] + list(x.get("partitions") or []):
+                u = (y.get("content") or {}).get("uuid")
+                if u:
+                    out.add(str(u).lower())
+    return out
+
+
+def disks_under(d, name):
+    """The names of the disks the layout's device NAME is on, through LUKS,
+    LVM and md."""
+    above = {x.get("name"): x for sect in ("md_arrays", "dm_devices") for x in storage(d).get(sect) or []}
+    devs, out, seen, todo = devices(d), set(), set(), [name]
+    while todo:
+        n = todo.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        if n in devs:
+            out.add(devs[n][0].get("name"))
+        elif n in above:
+            x = above[n]
+            todo += list(x.get("slaves") or []) + [m.get("device") for m in (x.get("md") or {}).get("members") or []]
+    return out
+
+
+def leaf_device(d, path):
+    """resolves(), and a /dev/mapper name the dump lists no link for."""
+    dm = {"/dev/mapper/" + str((x.get("dm") or {}).get("dm_name")): x.get("name") for x in storage(d).get("dm_devices") or []}
+    return resolves(d, path) or dm.get(path)
+
+
+def loader_dirs(paths):
+    """The directories of the loaders (EFI/DIR/*.efi) among PATHS, lower
+    case; not the fallback loader's, EFI/BOOT, which says no system."""
+    ms = (re.match(r"/*efi/([^/]+)/.*\.efi$", str(p or "").replace("\\", "/").lower()) for p in paths)
+    return {m.group(1) for m in ms if m} - {"boot"}
+
+
+def system_dirs(d, members):
+    """What says a loader's directory is this system's: a function of its
+    name.  Its os id (openSUSE's is longer than its directory), or what the
+    dump's EFI boot entries name: those of a disk missing from the backup, or
+    of MEMBERS.  Not a directory an entry names on another disk of the
+    backup, nor several, which may be several systems' (Mint's is ubuntu)."""
+    osid = str((d.get("os") or {}).get("id") or "").lower()
+    ours, others = set(), {"microsoft"}
+    for e in ((d.get("boot") or {}).get("efi") or {}).get("entries") or []:
+        on = disks_under(d, (e.get("partition") or {}).get("device"))
+        (ours if not on or on & members else others).update(loader_dirs([e.get("file")]))
+    ours -= others
+    named = ours if len(ours) == 1 else set()
+    return lambda x: osid == x or osid.startswith(x + "-") or x in named
+
+
+def root_disks(d):
+    """The disks the system's / and /boot are on; empty when the dump doesn't
+    say."""
+    s, out = storage(d), set()
+    at = [(b.get("path"), b.get("device"), b.get("fstype")) for b in s.get("backup_sources") or []]
+    at += [(e.get("file"), e.get("resolves_to"), e.get("type")) for e in s.get("fstab") or []]
+    for path, dev, fstype in at:
+        if path in ("/", "/boot") and fstype != "vfat" and dev:
+            out |= disks_under(d, dev)
+
+    def leaves(v):
+        for k, x in v.items() if isinstance(v, dict) else ():
+            if isinstance(x, dict) and x.get("vdev_type") == "disk":
+                yield x.get("path") or k
+            yield from leaves(x)
+
+    if any(path == "/" and fstype == "zfs" for path, _, fstype in at) or not any(path == "/" for path, _, _ in at):
+        for p in ((s.get("zfs") or {}).get("tools") or {}).get("imported_pools") or []:
+            for x in leaves(p.get("vdevs")):
+                out |= disks_under(d, leaf_device(d, x))
+    return out
+
+
+def bios_system(d):
+    """What says a system with no ESP starts by BIOS, or None (also with one
+    on its disks, which the dump didn't read)."""
+    types = {n: str(p.get("type")).lower() for n, (_, p) in devices(d).items() if p}
+    if any(x in EFI_SYSTEM for x in types.values()):
+        return None
+    have = (d.get("boot") or {}).get("packages") or {}
+    pkg = next((p for p in BIOS_GRUB if p in have), None)
+    if not pkg and "grub2-pc" in have and not any(p.startswith("grub2-efi") for p in have):
+        pkg = "grub2-pc"
+    if pkg:
+        return f"its GRUB is {pkg}"
+    part = next((n for n, x in types.items() if x == BIOS_BOOT), None)
+    return part and f"{part} is a BIOS boot partition"
+
+
+def degraded_esp(d, members):
+    """D, the degraded layout: the ESP the system starts from was on a disk
+    missing from the backup (a RAID's fstab often names only one disk's ESP
+    for /boot/efi: the others hold copies nothing mounts, which the backup
+    has under /run/bko-esp, D9).  One such copy takes the UUID fstab names
+    for /boot/efi, so the restored system finds it and the boot stage has an
+    ESP to install GRUB on (the user's decision, 2026-12-14): the best by
+    `fits`, never one that nothing says is this system's.  The fstab line's
+    resolves_to stays as it is, null: load then mounts the copy there only in
+    the boot stage, after the restore was compared with the backup, whose
+    /boot/efi is empty (holt/src/load/espdir.rs).
+
+    MEMBERS: the disks with a member of a degraded array or pool.  Returns
+    the lines to print, none when nothing is to be said (BIOS, or the ESP is
+    in the layout):
+      esp PARTITION DISK UUID         that copy
+      otheresp DIR SPEC STOPS OTHER   nothing is changed: the boot loader's
+                                      ESP is the one fstab mounts at OTHER
+      noesp DIR SPEC STOPS WHY        nothing is changed: there are copies,
+                                      but none can take its place
+      lostesp DIR SPEC STOPS WHY      no ESP of this system is left
+      noloader WHY                    (after esp or otheresp, or alone) the
+                                      ESP left holds no boot loader that
+                                      starts this system: only a plan that
+                                      installs one will do (esp_installs)
+      biosboot WHY                    the system starts by BIOS, and the dump
+                                      says UEFI, as the stick was started
+    DIR and SPEC are the missing one's fstab line's ("-" without one); STOPS,
+    yes when a boot waits for it (no nofail)."""
+    boot = d.get("boot") or {}
+    # As load's Layout::uefi.
+    if "uefi" not in ((boot.get("loader") or {}).get("firmware"), (d.get("firmware") or {}).get("mode")):
+        return []
+    esps = boot.get("esps") or []
+    have = content_uuids(d)
+    ours = system_dirs(d, members)
+
+    def path(e, key="file"):
+        return str(e.get(key) or "").rstrip("/")
+
+    def efi_files(dev):
+        return [f for e in esps if e.get("device") == dev for f in (e.get("contents") or {}).get("files") or []]
+
+    def starts(dev):
+        """Whether the ESP DEV holds what starts this system: its own loader,
+        or one at the fallback path, EFI/BOOT, that isn't Windows' (its
+        bootmgfw.efi is copied there)."""
+        files = efi_files(dev)
+        dirs = loader_dirs(f.get("path") for f in files)
+        if any(ours(x) or x == LOADER_DIRS.get((boot.get("loader") or {}).get("name")) for x in dirs):
+            return True
+        return any(re.match(r"/*efi/boot/" + (r"(?!boot)" if dirs == {"microsoft"} else "") + r"[^/]*\.efi$",
+                            str(f.get("path") or "").lower())
+                   and not str(f.get("same_as") or "").lower().startswith("efi/microsoft/") for f in files)
+
+    def noloader(devs):
+        return ["noloader", "the backup's EFI partition%s %s no boot loader of this system's" % (
+            "s" if len(devs) > 1 else "", ", ".join(devs) + (" hold" if len(devs) > 1 else " holds"))]
+
+    # fstab's ESP: /boot/efi (Mageia's /boot/EFI), else /efi or /boot.
+    fstab = [e for e in storage(d).get("fstab") or [] if e.get("type") in ("vfat", "auto")]
+    lines = []
+    for at in (("/boot/efi",), ("/boot/EFI",), ("/efi", "/boot")):
+        lines = lines or [e for e in fstab if path(e) in at and (
+            e.get("type") == "vfat" or at[0] == "/boot/efi" or re.fullmatch(FAT_UUID, str(fstab_uuid(e.get("spec")))))]
+    if any(e.get("resolves_to") or str(fstab_uuid(e.get("spec"))).lower() in have for e in lines):
+        return []
+    if not lines:
+        # systemd's gpt-auto, proxmox-boot-tool: no line names one.  Only
+        # those the dump read count, on the system's own disks if it says
+        # which, or with its loader.  (Only Linux's dumps have them read.)
+        if (d.get("os") or {}).get("family"):
+            return []
+        on, root = {}, root_disks(d)
+        for e in esps:
+            on.setdefault(e.get("device"), disks_under(d, e.get("device")))
+        left = [dev for dev, disks in on.items() if disks]
+        system = [dev for dev in left if not root or on[dev] & (root | members)
+                  or any(ours(x) for x in loader_dirs(f.get("path") for f in efi_files(dev)))]
+        if system:
+            return [] if any(starts(dev) for dev in system) else [noloader(system)]
+        bios = None if left else bios_system(d)
+        if bios:
+            return [["biosboot", bios]]
+        return [["lostesp", "-", "-", "no", "the other EFI partitions in the backup (%s) don't look like this system's"
+                 % ", ".join(left) if left else "the backup has no EFI partition from another disk"]]
+    at, spec = path(lines[0]), lines[0].get("spec")
+    stops = "no" if {"nofail", "noauto"} & set(str(lines[0].get("options") or "").split(",")) else "yes"
+
+    def fits(dev):
+        """How surely the ESP DEV is this system's, 0 for not at all: on a
+        disk of MEMBERS, and whose loaders it holds."""
+        dirs = loader_dirs(f.get("path") for f in efi_files(dev))
+        member = bool(disks_under(d, dev) & members)
+        if any(ours(x) for x in dirs):
+            return 4 if member else 2
+        return 0 if not member else 1 if dirs else 3
+
+    sources = {b.get("device") for b in storage(d).get("backup_sources") or []
+               if b.get("fstype") == "vfat" and str(b.get("path") or "").startswith("/run/bko-esp/")}
+    copies = [p for _, p in devices(d).values() if p is not None and p.get("name") in sources
+              and (p.get("content") or {}).get("type") == "vfat" and (p.get("content") or {}).get("uuid")]
+    good = [p for p in copies if fits(p.get("name"))]
+    # The first of the best; of those alike, one that holds a loader.
+    best = max(good, key=lambda p: (fits(p.get("name")), starts(p.get("name"))), default=None)
+    # The ESP load's boot stage takes without one at /boot/efi (its
+    # grub_esp): the first that isn't a copy, if fstab mounts it.
+    other = next((e for e in esps if not path(e, "mounted_at").startswith("/run/bko-esp/")), {})
+    if not (path(other, "mounted_at") and fits(other.get("device")) and any(
+            path(e) == path(other, "mounted_at") and e.get("resolves_to") == other.get("device") for e in fstab)):
+        other = None
+    u = next((u for u in (fstab_uuid(e.get("spec")) for e in lines) if u and re.fullmatch(FAT_UUID, u)), None)
+    if best and u and at == "/boot/efi":
+        best["content"]["uuid"] = u
+        name = best.get("name")
+        return [["esp", name, devices(d)[name][0].get("name"), u]] + (
+            [] if starts(name) or other and starts(other.get("device")) else [noloader([name])])
+    if other:
+        return [["otheresp", at, spec, stops, path(other, "mounted_at")]] + (
+            [] if starts(other.get("device")) else [noloader([other.get("device")])])
+    if best and any(starts(p.get("name")) for p in good):
+        return [["noesp", at, spec, stops, "its copies on the other disks can't take its place, because fstab doesn't "
+                 + ("name it by its filesystem's UUID" if at == "/boot/efi" else "mount it at /boot/efi")]]
+    if best:
+        # Nowhere to install one either: nothing mounts them.
+        return [["lostesp", at, spec, stops, noloader([p.get("name") for p in good])[1]]]
+    if copies:
+        return [["lostesp", at, spec, stops, "the other EFI partitions in the backup (%s) don't look like this system's"
+                 % ", ".join(p.get("name") for p in copies)]]
+    return [["lostesp", at, spec, stops, "the backup has no copy of it from another disk"]]
+
+
+def plan_commands(plan_path):
+    with open(plan_path, errors="replace") as f:
+        return [ln for ln in f if not ln.startswith("#")]
+
+
+BOOTCTL_INSTALL = r"\bbootctl\b.*\sinstall\b"
+
+
+def esp_installs(plan_path):
+    """Whether load's text plan installs a boot loader on an ESP: yes or no.
+    (Not one behind shim, Limine or rEFInd: those come back as files.)"""
+    print("yes" if any(re.search(r"--efi-directory[= ]|\bproxmox-boot-tool\s+init\b|" + BOOTCTL_INSTALL, ln)
+                       for ln in plan_commands(plan_path)) else "no")
+    return 0
+
+
+def esp_unmounted(plan_path, target):
+    """The directories (of the restored system) that load's text plan installs
+    a boot loader on as the ESP, and mounts no vfat at: that step would fail,
+    with the disks erased by then.  One line each."""
+    plan = plan_commands(plan_path)
+    target = target.rstrip("/")
+
+    def mounted(at):
+        # The mount ends its line, or its part of an sh -c line (&&, ;, ||).
+        return any(re.search(r"(^|[\s'\"])mount\s([^;&|]*\s)?-t\s+(vfat|msdos|msdosfs|auto)\s[^;&|]*\s['\"]?" + re.escape(target + at)
+                             + r"/?['\"]*\s*([;&|)]|$)", ln) for ln in plan)
+
+    want = []
+    for ln in plan:
+        for at in re.findall(r"--efi-directory[= ]([^\s'\"]+)", ln):
+            want.append((at.rstrip("/"), [at.rstrip("/")]))
+        if re.search(BOOTCTL_INSTALL, ln):
+            want.append(("/boot/efi", ["/efi", "/boot", "/boot/efi"]))
+    for at in dict.fromkeys(w for w, any_of in want if not any(mounted(x) for x in any_of)):
+        print(one(at))
+    return 0
+
+
+# The EFI architecture names in a loader's file name (shimx64.efi), by uname -m
+# (the dump's os.architecture) and by grub-install's --target.
+EFI_ARCH = {"x86_64": "x64", "amd64": "x64", "i386": "ia32", "i686": "ia32", "aarch64": "aa64", "arm64": "aa64",
+            "armv7l": "arm", "riscv64": "riscv64", "loongarch64": "loongarch64"}
+GRUB_EFI_TARGET = {"x86_64-efi": "x64", "i386-efi": "ia32", "arm64-efi": "aa64", "arm-efi": "arm",
+                   "riscv64-efi": "riscv64", "loongarch64-efi": "loongarch64"}
+
+
+# load's notes (plan comments) for a system that keeps no boot entry of its own:
+# --no-nvram's, ELILO at the fallback path, GNOME OS, EasyOS, Ubuntu Core.
+NO_ENTRY_NOTE = (r"--no-nvram: no boot entry is made|so no boot entry is made|no UEFI entry is made|"
+                 r"makes no UEFI entry|and no UEFI entry \(")
+
+
+def efi_key(p):
+    """A path on an ESP, to compare: lower case, / for \\, no leading or trailing /."""
+    return str(p or "").replace("\\", "/").strip("/").lower()
+
+
+def entry_data(e, outdir):
+    """The file with entry E's optional data (the last optional_data_bytes of its
+    load option) for efibootmgr's --append-binary-args, written to OUTDIR; "-" for none."""
+    raw = optional_data(e)
+    if not raw:
+        return "-"
+    f = "%s/esp-entry-data-%s" % (outdir.rstrip("/"), re.sub(r"[^0-9A-Za-z]", "", str(e.get("number"))) or "x")
+    with open(f, "wb") as out:
+        out.write(raw)
+    return f
+
+
+def optional_data(e):
+    """Entry E's optional data, as bytes (empty for none)."""
+    n = e.get("optional_data_bytes") or 0
+    try:
+        raw = bytes.fromhex(str(e.get("load_option_hex") or ""))
+    except ValueError:
+        return b""
+    return raw[-n:] if isinstance(n, int) and 0 < n <= len(raw) else b""
+
+
+def plan_entries(plan_path):
+    """The boot entries load's text plan makes, in the order it makes them:
+    [(DISK, PART, LABEL, LOADER)] (DISK without /dev/; PART a string)."""
+    out = []
+    for ln in plan_commands(plan_path):
+        if not re.search(r"\befibootmgr\b.*\s--create\b", ln):
+            continue
+        try:
+            w = shlex.split(ln)
+        except ValueError:
+            continue
+        arg = {k: w[i + 1] for i, k in enumerate(w[:-1]) if k in ("--disk", "--part", "--label", "--loader")}
+        out.append((str(arg.get("--disk", "")).removeprefix("/dev/"), str(arg.get("--part", "")),
+                    arg.get("--label", ""), arg.get("--loader", "")))
+    return out
+
+
+def esp_entries(layout_path, part, target, plan_path, outdir, seen_path="-", files_path="-"):
+    """The UEFI boot entries to make for the ESP copy PART (the usage's esp-entries)."""
+    d = load(layout_path)
+    devs = devices(d)
+    if devs.get(part, (None, None))[1] is None:
+        raise ValueError(f"{part} is no partition of the layout")
+    copy_part = devs[part][1]
+    number = copy_part.get("number")
+    boot = d.get("boot") or {}
+    plan = plan_commands(plan_path)
+    # What the copy holds, by efi_key: the path as it has it.
+    files, same = {}, {}
+    if files_path != "-":
+        with open(files_path, errors="replace") as f:
+            for ln in f:
+                if ln.strip("\n/"):
+                    files[efi_key(ln.strip("\n"))] = ln.strip("\n").strip("/")
+    # The backup's list of the copy's files: what they are copies of (a Windows loader
+    # under another name stays Windows'), and without FILES, what it holds.
+    for e in boot.get("esps") or []:
+        for f in (e.get("contents") or {}).get("files") or [] if e.get("device") == part else ():
+            if f.get("path"):
+                same[efi_key(f["path"])] = efi_key(f.get("same_as"))
+                if files_path == "-":
+                    files[efi_key(f["path"])] = str(f["path"]).strip("/")
+    # The plan's grub-install at /boot/efi, where the copy is mounted: its directory, and
+    # (without FILES) GRUB's own loader there.
+    ids, removable = [], False
+    for ln in plan:
+        if not re.search(r"\bgrub2?-install\b", ln) or not re.search(
+                r"--efi-directory[= ]['\"]?/boot/efi/?(['\"\s]|$)", ln):
+            continue
+        tgt = re.search(r"--target[= ]['\"]?([a-z0-9_]+-efi)\b", ln)
+        if "--removable" in ln:
+            removable = removable or bool(tgt)
+            continue
+        bid = re.search(r"--bootloader-id[= ]['\"]?([^\s'\"/]+)", ln)
+        if bid and tgt and tgt.group(1) in GRUB_EFI_TARGET:
+            ids.append(efi_key(f"EFI/{bid.group(1)}"))
+            if files_path == "-":
+                f = f"EFI/{bid.group(1)}/grub{GRUB_EFI_TARGET[tgt.group(1)]}.efi"
+                files.setdefault(efi_key(f), f)
+    efi = boot.get("efi") or {}
+    entries = [e for e in efi.get("entries") or [] if isinstance(e, dict)]
+    order = list(efi.get("boot_order") or [])
+    # In BootOrder, as load picks the entries it makes.
+    ordered = [e for n in order for e in [x for x in entries if x.get("number") == n][:1]]
+    # Those load makes on the copy's partition (TARGET, its number): their loaders.
+    made = plan_entries(plan_path)
+    on_copy = {efi_key(x[3]) for x in made if x[0] == target and x[1] == str(number)}
+
+    def windows(path):
+        return efi_key(path).startswith("efi/microsoft/") or same.get(efi_key(path), "").startswith("efi/microsoft/")
+
+    # What names a disk or partition there is: the layout's, and this machine's now (SEEN).
+    present = set()
+    for k in storage(d).get("disks") or []:
+        present.add(str((k.get("partition_table") or {}).get("disk_signature") or "").lower())
+        present.update(str(p.get("uuid") or "").lower() for p in k.get("partitions") or [])
+    if seen_path != "-":
+        with open(seen_path, errors="replace") as f:
+            present.update(w.lower() for ln in f for w in ln.split())
+    present.discard("")
+
+    def missing_disks(e):
+        """Whether entry E is the missing disk's for the copy's partition: its HD node
+        unresolved by the dump, naming nothing there is, of the copy's shape."""
+        hd = e.get("partition")
+        if not isinstance(hd, dict) or hd.get("device") or str(hd.get("uuid") or "").lower() in present:
+            return False
+        return all(hd.get(k) is not None and hd.get(k) == copy_part.get(k) for k in ("number", "start_lba", "sectors"))
+
+    picked, keys, first = [], set(), None
+    for e in ordered:
+        # Not one at the fallback path, EFI/BOOT: firmware makes those of every disk
+        # itself ("UEFI: SanDisk Cruzer"), and a copy holds that path too.
+        if not (e.get("file") and missing_disks(e) and efi_key(e["file"]) in files and not windows(e["file"])
+                and not efi_key(e["file"]).startswith("efi/boot/")):
+            continue
+        # Of one missing ESP only, the first such in BootOrder (the missing disk's entries
+        # share its PARTUUID; as load's lost_esp_target): not a stale one of a disk
+        # removed long ago, of the same shape, whose loader the copy still holds.
+        uuid = str(e["partition"].get("uuid") or "").lower()
+        first = first or uuid
+        if uuid != first:
+            continue
+        # One for each loader and optional data: several HD nodes (an MBR's, mirrors'
+        # disks) come to the one copy.
+        key = (efi_key(e["file"]), optional_data(e))
+        if key not in keys:
+            keys.add(key)
+            picked.append(e)
+    # Where the plan puts this system's entry first (put_own_first): its note.
+    def first_for(path):
+        k = efi_key(path)
+        return any("is made first" in ln and k in efi_key(ln) for ln in plan_lines(plan_path))
+
+    if picked:
+        left = [e for e in picked if efi_key(e["file"]) not in on_copy]
+        if not left:
+            print("none\tload")
+            return 0
+        out = [(number, e.get("description") or files[efi_key(e["file"])].split("/")[-2], e["file"],
+                entry_data(e, outdir)) for e in left]
+        # Load's entries, as BootOrder will have them (it made them last first), each
+        # at its source entry's place, by label and loader (none: one load put first).
+        pos = {n: i for i, n in enumerate(order)}
+        mine = min(pos.get(e.get("number"), len(order)) for e in left)
+        at = 0
+        for i, (_, _, label, loader) in enumerate(reversed(made)):
+            src = next((pos.get(e.get("number"), len(order)) for e in ordered if e.get("description") == label
+                        and efi_key(e.get("file")) == efi_key(loader)), None)
+            if src is None or src < mine:
+                at = i + 1
+        if any(first_for(e["file"]) for e in left):
+            at = 0
+    else:
+        # load's notes for a system that keeps no entry (not A1's own "no UEFI boot entry
+        # is made for ..., the ESP copy").
+        if any(re.search(NO_ENTRY_NOTE, ln) for ln in plan_lines(plan_path) if ln.startswith("#")):
+            print("none\tload's plan makes no boot entry for this system, as the source had none")
+            return 0
+        if removable and not ids:
+            print("none\tthe system starts from the fallback path, EFI/BOOT, with no boot entry of its own")
+            return 0
+        arch = EFI_ARCH.get(str((d.get("os") or {}).get("architecture") or "").lower())
+        arches = [arch] if arch else list(dict.fromkeys(EFI_ARCH.values()))
+        loader = boot.get("loader") or {}
+        ours = system_dirs(d, set())
+        named = LOADER_DIRS.get(loader.get("name"))
+        dirs = list(dict.fromkeys(ids + sorted(
+            {k.rsplit("/", 1)[0] for k in files if re.fullmatch(r"efi/[^/]+/[^/]+\.efi", k)
+             and (ours(k.split("/")[1]) or k.split("/")[1] == named) and k.split("/")[1] not in ("boot", "microsoft")})))
+        # shim (openSUSE's shim.efi has no architecture in its name; any shim*.efi
+        # after those), GRUB (grub.efi too), systemd-boot.
+        shim = [f"shim{a}.efi" for a in arches] + ["shim.efi", "shim*"]
+        grub = [f"grub{a}.efi" for a in arches] + ["grub.efi"]
+        names = (grub + shim if loader.get("via_shim") is False else shim + grub) + [f"systemd-boot{a}.efi" for a in arches]
+        found = None
+        for at_dir in dirs:
+            here = sorted(k for k in files if k.rsplit("/", 1)[0] == at_dir and k.endswith(".efi"))
+            for n in names:
+                found = found or next((k for k in here if k.rsplit("/", 1)[1] == n or (
+                    n == "shim*" and re.fullmatch(r"shim[^/]*\.efi", k.rsplit("/", 1)[1]))), None)
+            found = found or next((k for k in here if not re.match(r"(mm|fb|mokmanager|fallback)[a-z0-9]*\.efi$",
+                                                                     k.rsplit("/", 1)[1])), None)
+            if found:
+                break
+        if not found:
+            print("none\tno boot loader of the system's was found on it, other than at the fallback path, EFI/BOOT")
+            return 0
+        if efi_key(found) in on_copy or any(efi_key(x).rsplit("/", 1)[0] == found.rsplit("/", 1)[0] for x in on_copy):
+            print("none\tload")
+            return 0
+        path = files[found]
+        out = [(number, path.split("/")[-2], "\\" + path.replace("/", "\\"), "-")]
+        at = 0 if first_for(path) else len(made)
+    for n, label, loader, data in reversed(out):
+        print("\t".join(("entry", str(n), " ".join(str(label).replace("\t", " ").splitlines()) or "-", loader, data)))
+    print(f"at\t{at}")
+    return 0
+
+
+def plan_lines(plan_path):
+    """Every line of load's text plan, its notes too."""
+    with open(plan_path, errors="replace") as f:
+        return f.read().splitlines()
+
+
+def md_missing(md):
+    """(raid_disks, the slots its members fill)."""
+    m = md.get("md") or {}
+    n = m.get("raid_disks") or 0
+    have = set()
+    for x in m.get("members") or []:
+        try:
+            have.add(int(x.get("slot")))
+        except (TypeError, ValueError):
+            pass
+    return int(n), have
+
+
+def zfs_root(p):
+    v = (p.get("vdevs") or {}).get("vdevs") or {}
+    if not isinstance(v, dict) or not v:
+        return None
+    first = next(iter(v.values()))
+    return first.get("vdevs") if isinstance(first, dict) else None
+
+
+def leaf_missing(d, leaf, name):
+    """Whether a ZFS leaf of the dump's vdev tree is a device the dump doesn't
+    have: not ONLINE or DEGRADED (UNAVAIL, REMOVED, FAULTED), and its path
+    names none of the dump's devices, or one that isn't that leaf (another
+    disk took the name it had).  An ONLINE leaf whose path the dump doesn't
+    name (FreeBSD's GELI ada0p3.eli) was there."""
+    path = leaf.get("path") or name
+    src = resolves(d, path)
+    if str(leaf.get("state") or "ONLINE") in ("ONLINE", "DEGRADED"):
+        return False
+    if src is None:
+        return True
+    k, p = devices(d).get(src, (None, None))
+    c = ((p or k) or {}).get("content") or {}
+    return str(c.get("vdev_guid") or "") != str(leaf.get("guid") or "")
+
+
+def heal(layout_path, doc_path, healed_path, degraded_path):
+    d = load(layout_path)
+    doc = load(doc_path) if doc_path not in ("-", "") else {}
+    words = {}
+    for g in doc.get("degraded") or []:
+        n = re.sub(r"^/dev/(md/)?", "", str(g.get("name") or ""))
+        words[n] = g
+    healed = copy.deepcopy(d)
+    degraded = copy.deepcopy(d)
+    taken = taken_names(d)
+    clones = {}          # name -> Clone
+    lines, notes = [], []
+    found = False
+    member_disks = set()     # the disks with a member of a degraded array or pool
+
+    def new_clone(template, name=None):
+        if name is None or name in taken:
+            name = next_name(template.get("name") or "", taken)
+        taken.add(name)
+        c = Clone(healed, template, name, notes)
+        clones[name] = c
+        return c
+
+    # ZFS first: a missing leaf names its device (/dev/vdb3), so the disk
+    # added for it can take that name, and an md member that was on the
+    # same disk (ubuntu26-zfsmirror's /boot) goes with it.
+    pools_h = (((healed.get("storage") or {}).get("zfs") or {}).get("tools") or {}).get("imported_pools") or []
+    pools_d = (((degraded.get("storage") or {}).get("zfs") or {}).get("tools") or {}).get("imported_pools") or []
+    for ph, pd in zip(pools_h, pools_d):
+        pool = ph.get("name")
+        rh, rd = zfs_root(ph), zfs_root(pd)
+        if not isinstance(rh, dict):
+            continue
+        have = need = 0
+        can_heal = can_degrade = True
+        any_missing = False
+        for top in list(rh):
+            vh, vd = rh[top], rd[top]
+            ty = vh.get("vdev_type") or "disk"
+            if ty not in ("mirror", "raidz", "raidz1", "raidz2", "raidz3"):
+                if ty == "disk" and leaf_missing(d, vh, top):
+                    any_missing = True
+                    can_heal = can_degrade = False
+                    need += 1
+                elif ty == "disk":
+                    have += 1
+                    need += 1
+                continue
+            kids_h = vh.get("vdevs") or {}
+            kids_d = vd.get("vdevs") or {}
+            present = [k for k, v in kids_h.items() if not leaf_missing(d, v, k)]
+            missing = [k for k in kids_h if k not in present]
+            have += len(present)
+            need += len(kids_h)
+            if not missing:
+                continue
+            any_missing = True
+            for k in present:
+                member_disks |= disks_under(d, leaf_device(d, kids_h[k].get("path") or k))
+            if not present:
+                can_heal = can_degrade = False
+                continue
+            tleaf = kids_h[present[0]]
+            tsrc = resolves(d, tleaf.get("path") or present[0])
+            tdisk, tpart = devices(d).get(tsrc, (None, None))
+            for k in missing:
+                leaf = kids_h[k]
+                path = leaf.get("path") or k
+                tail = path[5:] if path.startswith("/dev/") else path
+                m = re.fullmatch(r"(.*?[a-z])(p?)(\d+)", tail) if tpart is not None else None
+                guess = None
+                if m and re.fullmatch(r"(sd|vd|hd|xvd)[a-z]|nvme\d+n\d+", m.group(1)):
+                    guess = m.group(1)
+                if tdisk is None:
+                    can_heal = False
+                    continue
+                c = clones.get(guess) if guess else None
+                if c is None or c.template is not tdisk:
+                    c = new_clone(tdisk, guess)
+                if tpart is None:
+                    cont = copy.deepcopy(tdisk.get("content") or {})
+                    cont["vdev_guid"] = str(leaf.get("guid") or cont.get("vdev_guid") or "")
+                    c.disk["content"] = cont
+                    target = c.name
+                else:
+                    np = c.part_for(tpart.get("name"))
+                    cont = copy.deepcopy(tpart.get("content") or {})
+                    if leaf.get("guid") is not None:
+                        cont["vdev_guid"] = str(leaf.get("guid"))
+                    np["content"] = cont
+                    target = np["name"]
+                c.assigned.add(target)
+                c.what.append(f"ZFS pool {pool}'s {top}")
+                leaf["path"] = "/dev/" + target
+                leaf["state"] = "ONLINE"
+            # Degraded: the mirror without its missing leaves; one left is a
+            # plain disk vdev (zpool can't make a mirror of one).
+            if ty == "mirror":
+                left = {k: v for k, v in kids_d.items() if k in present}
+                if len(left) == 1:
+                    (lk, lv), = left.items()
+                    rebuilt = {}
+                    for kk, vv in rd.items():
+                        if kk == top:
+                            rebuilt[lk] = lv
+                        else:
+                            rebuilt[kk] = vv
+                    rd.clear()
+                    rd.update(rebuilt)
+                else:
+                    vd["vdevs"] = left
+            else:
+                can_degrade = False
+        if any_missing:
+            found = True
+            g = words.get(pool) or {}
+            text = f"the ZFS pool {pool} was {g.get('health') or 'DEGRADED'} when the backup was made: {have} of its {need} disks"
+            lines.append(["group", "zfs", pool, have, need, "yes" if can_heal else "no",
+                          "yes" if can_degrade else "no", text])
+
+    # md: each missing slot gets a member on a disk added for it (or on one
+    # added for a missing ZFS leaf that has that member's place free).
+    for mh in storage(healed).get("md_arrays") or []:
+        n, have = md_missing(mh)
+        m = mh.get("md") or {}
+        level = m.get("level") or ""
+        name = mh.get("name")
+        if n <= 0 or len(have) >= n:
+            continue
+        found = True
+        missing = sorted(set(range(n)) - have)
+        members = m.get("members") or []
+        # (Its slaves too, from the sysfs: what the members don't lead to.)
+        member_disks |= disks_under(d, name)
+        can_heal = level in RAID_LEVELS and bool(members)
+        can_degrade = level in RAID_LEVELS and bool(members)
+        tmember = None
+        if members:
+            tmember = sorted(members, key=lambda x: int(x.get("slot")) if str(x.get("slot")).isdigit() else 99)[0]
+        tdisk, tpart = devices(d).get((tmember or {}).get("device"), (None, None))
+        if tdisk is None:
+            can_heal = False
+        if can_heal:
+            for slot in missing:
+                c = None
+                for cl in clones.values():
+                    if cl.template is tdisk and tpart is not None:
+                        np = cl.part_for(tpart.get("name"))
+                        if np is not None and np["name"] not in cl.assigned:
+                            c = cl
+                            break
+                if c is None:
+                    c = new_clone(tdisk)
+                cont = copy.deepcopy((tpart or tdisk).get("content") or {})
+                cont["device_number"] = slot
+                cont["device_role"] = f"active {slot}"
+                cont["device_uuid"] = str(uuid.uuid4())
+                if tpart is None:
+                    c.disk["content"] = cont
+                    target = c.name
+                else:
+                    np = c.part_for(tpart.get("name"))
+                    np["content"] = cont
+                    np["holders"] = [name]
+                    target = np["name"]
+                c.assigned.add(target)
+                c.what.append(f"md {name}'s member {slot}")
+                members.append({"device": target, "slot": str(slot), "state": "in_sync"})
+                if isinstance(mh.get("slaves"), list):
+                    mh["slaves"].append(target)
+            m["degraded"] = 0
+        g = words.get(name) or words.get(str(m.get("devname") or "")) or {}
+        text = (f"the RAID array {g.get('name') or name} ({level or 'md'}) was degraded when the backup was made: "
+                f"{len(have)} of its {n} disks")
+        lines.append(["group", "md", name if not g else re.sub(r"^/dev/(md/)?", "", str(g.get("name"))),
+                      len(have), n, "yes" if can_heal else "no", "yes" if can_degrade else "no", text])
+
+    if not found:
+        return 3
+    fstab_ids(healed, clones, notes)
+    for c in clones.values():
+        c.finish(notes)
+        storage(healed).setdefault("disks", []).append(c.disk)
+        lines.append(["disk", c.name, c.disk.get("size_bytes") or 0, c.template.get("name"), "; ".join(c.what)])
+    for n in notes:
+        lines.append(["note", n])
+    lines += degraded_esp(degraded, member_disks)
+    with open(healed_path, "w") as f:
+        json.dump(healed, f)
+    with open(degraded_path, "w") as f:
+        json.dump(degraded, f)
+    for ln in lines:
+        print("\t".join(one(x) for x in ln))
+    return 0
+
+
+def kept_headers(layout):
+    return [h for h in storage(layout).get("luks_headers") or [] if isinstance(h, dict)]
+
+
+def keys(plan_path, layout_path, hdrdir):
+    p = load(plan_path)
+    d = load(layout_path)
+    hdrs = {h.get("device"): h.get("file") for h in kept_headers(d)}
+    for k in p.get("keys") or []:
+        devs = [str(x) for x in k.get("devices") or []]
+        hdr = "-"
+        if k.get("kind") == "luks_kept_header":
+            for dv in devs:
+                if hdrs.get(dv):
+                    hdr = hdrdir.rstrip("/") + "/" + hdrs[dv]
+                    break
+        print("\t".join(one(x) for x in (
+            k.get("group"), k.get("kind"), k.get("unlock"), "yes" if k.get("given") else "no",
+            k.get("min_bytes") or 1, k.get("max_bytes") or 512,
+            " ".join(str(x) for x in k.get("names") or []), " ".join(devs),
+            ",".join(str(x) for x in k.get("holds") or []), hdr)))
+    return 0
+
+
+def header_tokens(path):
+    """The tokens in the LUKS2 header backup PATH: those of its newest whole
+    copy, the one a restore uses (holt/src/luksheader.rs, read_kept); none
+    when no copy can be read."""
+    try:
+        with open(path, "rb") as f:
+            b = f.read(8 << 20)
+    except OSError:
+        return []
+
+    def copy_at(at):
+        size = int.from_bytes(b[at + 8:at + 16], "big")
+        c = b[at:at + size]
+        if (c[:6] != (b"SKUL\xba\xbe" if at else b"LUKS\xba\xbe") or not 4096 < size <= 4 << 20 or
+                hashlib.sha256(c[:448] + bytes(64) + c[512:]).digest() != c[448:480]):
+            return None
+        try:
+            toks = list(json.loads(c[4096:].split(b"\0", 1)[0])["tokens"].values())
+        except (ValueError, KeyError, AttributeError, TypeError):
+            toks = None
+        return size, int.from_bytes(c[16:24], "big"), toks
+
+    first = copy_at(0)
+    # The second is where a whole first one ends, else at any header size.
+    others = [copy_at(at) for at in ([first[0]] if first else [1 << n for n in range(14, 23)])]
+    whole = [c for c in [first] + [c for c in others if c][:1] if c and c[2] is not None]
+    if not whole:
+        return []
+    return [t for t in max(whole, key=lambda c: c[1])[2] if isinstance(t, dict)]
+
+
+def tokens(plan_path, layout_path, hdrdir=None):
+    p = load(plan_path)
+    d = load(layout_path)
+    seen = set()
+    for t in p.get("tokens") or []:
+        key = (str(t.get("container")), str(t.get("kind")))
+        if key not in seen:
+            seen.add(key)
+            print("\t".join(one(x) for x in (t.get("container"), t.get("kind"), "no")))
+    devs = devices(d)
+    for sect in ("md_arrays", "dm_devices"):
+        for x in storage(d).get(sect) or []:
+            devs.setdefault(x.get("name"), (x, None))
+    crypt_names = {}
+    for x in storage(d).get("dm_devices") or []:
+        if (x.get("dm") or {}).get("target") == "crypt":
+            for s in x.get("slaves") or []:
+                crypt_names[s] = (x.get("dm") or {}).get("dm_name") or x.get("name")
+    for h in kept_headers(d):
+        dev = h.get("device")
+        k, part = devs.get(dev, (None, None))
+        c = ((part or k) or {}).get("content") or {}
+        toks = c.get("tokens") or []
+        if c.get("json_error") and hdrdir and h.get("file"):
+            toks = header_tokens(os.path.join(hdrdir, h["file"]))
+        for t in toks:
+            kind = str(t.get("type") or "")
+            if kind in HW_TOKENS or kind.startswith("clevis"):
+                name = crypt_names.get(dev) or h.get("label") or dev
+                key = (str(name), kind)
+                if key not in seen:
+                    seen.add(key)
+                    print("\t".join(one(x) for x in (name, kind, "yes")))
+    # LUKS1 has no kept header (D4): it is made anew with one passphrase, and
+    # whatever else opened it (a second passphrase, a key file, a clevis
+    # binding through luksmeta) is gone: said, with how many there were.
+    kept = {h.get("device") for h in kept_headers(d)}
+    for dev, (k, part) in sorted(devices(d).items(), key=lambda x: str(x[0])):
+        c = ((part if part is not None else k) or {}).get("content") or {}
+        if c.get("type") != "crypto_LUKS" or str(c.get("version")) != "1" or dev in kept:
+            continue
+        try:
+            n = int(c.get("keyslots_active") or 0)
+        except (TypeError, ValueError):
+            n = 0
+        if n > 1:
+            name = crypt_names.get(dev) or dev
+            print("\t".join(one(x) for x in (name, "luks1-keyslots:%d" % (n - 1), "no")))
+    return 0
+
+
+def needs_keys(layout_path):
+    d = load(layout_path)
+
+    def walk(v):
+        if isinstance(v, dict):
+            if v.get("type") == "crypto_LUKS":
+                return True
+            enc = v.get("encryption")
+            if isinstance(enc, str) and enc not in ("off", "-", ""):
+                return True
+            props = v.get("properties")
+            if isinstance(props, dict):
+                e = props.get("encryption")
+                if isinstance(e, str) and e not in ("off", "-", ""):
+                    return True
+            return any(walk(x) for x in v.values())
+        if isinstance(v, list):
+            return any(walk(x) for x in v)
+        return False
+    return 0 if walk(storage(d)) else 1
+
+
+def main(argv):
+    if len(argv) < 2:
+        sys.exit(__doc__.strip().splitlines()[0])
+    cmd, args = argv[1], argv[2:]
+    try:
+        if cmd == "heal" and len(args) == 4:
+            return heal(*args)
+        if cmd == "keys" and len(args) == 3:
+            return keys(*args)
+        if cmd == "tokens" and len(args) in (2, 3):
+            return tokens(*args)
+        if cmd == "esp-unmounted" and len(args) == 2:
+            return esp_unmounted(*args)
+        if cmd == "esp-installs" and len(args) == 1:
+            return esp_installs(*args)
+        if cmd == "esp-entries" and len(args) in (5, 7):
+            return esp_entries(*args)
+        if cmd == "needs-keys" and len(args) == 1:
+            return needs_keys(*args)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        print(f"bko-stick-stacks {cmd}: {e}", file=sys.stderr)
+        return 1
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

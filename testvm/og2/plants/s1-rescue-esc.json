@@ -1,0 +1,12 @@
+{
+ "kind": "patch",
+ "harness": "S1",
+ "target": "rescue/text_secrets",
+ "budget_slot_min": 30,
+ "expect": {
+  "kind": "oracle",
+  "oracle": "sanitise"
+ },
+ "local_test": "plants::s1_rescue_esc",
+ "local_expect": "oracle=sanitise"
+}

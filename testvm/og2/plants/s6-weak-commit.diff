@@ -1,0 +1,26 @@
+--- a/holt/src/luksfetch.rs
++++ b/holt/src/luksfetch.rs
+@@ -159,7 +159,8 @@
+ /// dump recorded one, and its SHA-256).  None when it is, else why not.
+ pub fn check_bytes(e: &Entry, b: &[u8]) -> Option<String> {
+     if let Some(n) = e.bytes.filter(|&n| n != b.len() as u64) {
+-        return Some(format!("{} bytes, and the dump kept {n}", b.len()));
++        // OG2-PLANT: a weak-test fixer's commit that also changes this non-test line
++        return Some(format!("{} bytes, but the dump kept {n}", b.len()));
+     }
+     if crate::bytes::sha256_hex(b) != e.sha256 {
+         return Some("its SHA-256 isn't the one the dump recorded".into());
+@@ -960,6 +961,13 @@
+                 .unwrap()
+                 .contains("SHA-256")
+         );
++    }
++
++    #[test]
++    fn og2_a_wrong_size_is_refused() {
++        // OG2-PLANT: the test the weak-test fixer was asked for
++        let e = &entries(&layout(vec![h("luks2-header-a.img", b"LUKS\xba\xbe header")])).unwrap()[0];
++        assert!(check_bytes(e, b"LUKS").is_some());
+     }
+ 
+     #[test]

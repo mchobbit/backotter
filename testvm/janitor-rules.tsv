@@ -1,0 +1,179 @@
+# testvm/janitor's rules (docs/design/janitor.md).  Tab-separated:
+#   glob    kind    keep    action  dest    [hosts] [note]
+# glob: each matching directory is a unit (~ and {HOME} are the hosts' /home/m).  The FIRST
+#   rule that matches a path decides it, so exceptions go above the general rule.
+# kind: record (a run's evidence), cache (rebuildable), leftover (finished work), parked
+#   (paused work), infra (needed, never cleaned: action keep).
+# keep: comma-separated, the unit stays while ANY holds: days=N (changed in the last N days),
+#   faildays=N (changed in the last N days and not a passed run's record: a BackShot2 case
+#   whose verdict is not PASS, a HoltTest1 run dir with a guest whose report.txt doesn't end
+#   RESULT: PASS), hours=N, newest=N (the N most recently changed of this rule's units), fails
+#   (a BackShot2 case whose newest row in its run is not PASS, until a later PASS of the case
+#   or `janitor release`); "-" for none.  Always, whatever the rule: protected paths (the
+#   script's PROTECTED), mounts inside, open files, processes naming it, the hold list and
+#   .janitor-hold, anything changed in the last 6 h.
+# action: archive-then-delete (to Bigfoot DEST, the local copy deleted once Bigfoot's copy is
+#   sha256-verified), archive-only, delete (kind cache only), keep, report.
+# dest: results (DantePool/backotter-results) or attic (DantePool/backotter-attic); - otherwise.
+# hosts: comma-separated globs of host names (default *).
+
+# ---- infrastructure: never cleaned (documents them, so the plan's "unclassified" means something)
+/bkoscratch/work	infra	-	keep	-	*	~/backotter-work (bind-mounted on chopin)
+/bkoscratch/tools	infra	-	keep	-
+/bkoscratch/build-cache	infra	-	keep	-
+/bkoscratch/dragonfly-cross	infra	-	keep	-
+/bkoscratch/holt-ref	infra	-	keep	-
+/bkoscratch/compare-disks	infra	-	keep	-
+/bkoscratch/compare-freebsd	infra	-	keep	-
+/bkoscratch/rescue-build	infra	-	keep	-
+/bkoscratch/wear	infra	-	keep	-
+/bkoscratch/tmp	infra	-	keep	-
+/bkoscratch/vms-bko-build	infra	-	keep	-
+/bkoscratch/sculpt-update	infra	-	keep	-
+/bkoscratch/archive	infra	-	keep	-
+/bkoscratch/cutover-*	infra	-	keep	-	*	the Cutover lane's
+/bkoscratch/relink-*	infra	-	keep	-	*	vm-store relink asides (the Cutover lane decides)
+/bkoscratch/bs2slim	infra	-	keep	-
+/bkoscratch/rebuild	infra	-	keep	-
+/bkoscratch/rebuild-inputs	infra	-	keep	-	*	installer ISOs; chopin's is the source the others copy from
+/bkoscratch/holttest1d/rescuer	infra	-	keep	-
+/bkoscratch/holttest1d/bin	infra	-	keep	-
+/bkoscratch/holttest1d/queue	infra	-	keep	-
+/bkoscratch/zfsimg-*	infra	-	keep	-
+/bkoscratch/backshot2/bin*	infra	-	keep	-	*	small; bs2's own binaries
+/bkoscratch/backshot2/logs	infra	-	keep	-
+/bkoscratch/test2/cache	infra	-	keep	-
+/bkoscratch/test2/holt-bin	infra	-	keep	-
+/bkoscratch/test2/farm-claim	infra	-	keep	-	chopin	the farm claim (testvm/ottergrind/farm-claim)
+{HOME}/backotter-work/bs2all-wt	infra	-	keep	-	*	BS2_WT of BackShot2All
+{HOME}/backotter-work/bs2-wt	infra	-	keep	-
+{HOME}/backotter-work/bko-bin	infra	-	keep	-
+{HOME}/backotter-work/holt-bin	infra	-	keep	-
+{HOME}/backotter-work/cmp-bin	infra	-	keep	-
+{HOME}/backotter-work/img-media	infra	-	keep	-
+{HOME}/backotter-work/tools	infra	-	keep	-
+{HOME}/backotter-work/t2	infra	-	keep	-
+{HOME}/backotter-work/logs	infra	-	keep	-
+{HOME}/backotter-work/server	infra	-	keep	-
+{HOME}/backotter-work/stictest1	infra	-	keep	-
+{HOME}/backotter-work/netbsd-tools	infra	-	keep	-
+{HOME}/backotter-work/holt-cross	infra	-	keep	-
+{HOME}/backotter-work/dragonfly-cross	infra	-	keep	-
+{HOME}/backotter-work/build-cache	infra	-	keep	-
+{HOME}/backotter-work/test2	infra	-	keep	-
+{HOME}/backotter-work/tmp	infra	-	keep	-
+/bkoscratch/og2/corpus	infra	-	keep	-	*	og2's merged fuzz corpora
+/bkoscratch/og2/runs/*/*	record	days=7,fails	archive-then-delete	results	*	an og2 job's kept dir
+/bkoscratch/og2/host-check/*	record	days=14	archive-then-delete	results	*	one host-check fault-guest run's result and log
+/bkoscratch/og2/plant-*	cache	hours=12	delete	-	*	og2 prove's throwaway copies
+/bkoscratch/og2/warm/*	cache	days=14	delete	-	*	og2's warm cargo dirs, S4a's plain copies
+/bkoscratch/og2/vendor/*	cache	days=30	delete	-	*	og2's vendored crates, one dir per lockfile
+/bkoscratch/og2/cache/*	cache	days=30	delete	-	*	og2-plant's GOMODCACHE and builds
+{HOME}/backotter-work/og2-wt	infra	-	keep	-	*	OG2_WT, the cycle's frozen copy
+{HOME}/backotter-work/og2-local/*	cache	days=2	delete	-	*	OG2_LOCAL: og2's overlaid copies and cargo dirs of by-hand builds
+
+# ---- records: a run's evidence, archived after 7 days (2 for a passed run's), a BackShot2 case kept while it FAILs
+/bkoscratch/backshot2/*-t[0-9]/*	record	days=2,faildays=7,fails	archive-then-delete	results	*	a case's kept dir (disks, logs); PASS 2 days, FIXED or FAIL 7, a FAIL then on as triage
+/bkoscratch/holttest1d/*-bin	leftover	days=7	archive-then-delete	attic	*	a run's own bko-holt build
+/bkoscratch/holttest1d/build-holt-*	leftover	days=7	archive-then-delete	attic
+/bkoscratch/holttest1d/*	record	days=2,faildays=7	archive-then-delete	results	*	t2h-* and hand runs: 2 days when every guest dir's report.txt (earlier attempts' GUEST.N too) ends RESULT: PASS, else 7
+/bkoscratch/test2/failed/*	record	days=14	archive-then-delete	results
+/bkoscratch/test2/guest-dumps/*	record	days=7	archive-then-delete	results
+/bkoscratch/test2/diag/*	record	days=7	archive-then-delete	results
+/bkoscratch/test2/h1-raw-*	record	days=7	archive-then-delete	results
+/bkoscratch/tuxedo-rehearse	record	days=14	archive-then-delete	results	*	tuxedo-bootstrap-qemu.sh's DISK_DIR (NVMe image) and a failed run's WORK_DIR moved here by hand; a PASS deletes the bulk
+/mnt/bko-ram/tuxedo-rehearse	record	-	report	-	*	tuxedo-bootstrap-qemu.sh's WORK_DIR; listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/tuxedo-rehearse)
+/bkoscratch/stickstacks/*	record	days=7	archive-then-delete	results	*	stacks-spike.py's runs whose disks changed (disk copies, stick)
+{HOME}/backotter-work/stickstacks/*	record	days=21	archive-then-delete	results	*	stacks-spike.py's run logs (stick-stacks.md S1)
+{HOME}/backotter-work/restmem/*	record	days=21	archive-then-delete	results	*	testvm/restmem/restmem.sh's records: results.tsv, repo.json, each restore's logs (rescue-ram.md, "Restore memory")
+{HOME}/backotter-work/bs1-d7/runs/*	record	days=60	report	-	bigfoot	testvm/realworld/backshot1/bs1-d7's step logs (D7 on g3, stick-stacks.md "D7 driver"); listed only: they name the stick's tables and the round trips' evidence
+{HOME}/backotter-work/bs1-d7/img	cache	days=14	delete	-	bigfoot	bs1-d7 flash's image and its keyed copy (refetched from cinqcent)
+{HOME}/backotter-work/bs1-d7	infra	-	keep	-	bigfoot	bs1-d7's markers and g3's drive copies (BackShot1's keys among them: never archived); the user removes it after D7
+/mnt/bko-ram/restmem	record	-	report	-	*	restmem.sh's WORK in RAM; listed only: /mnt/bko-ram is protected (`restmem.sh clean WORK` deletes it)
+/bkoscratch/rg-*	record	days=14	archive-then-delete	attic	*	RescueGrind1's isolated t2 host root and failed live state (rescuegrind1.md §10)
+/bkoscratch/deepin-rehearse	record	days=14	archive-then-delete	results	*	deepin-bootstrap-qemu.sh's DISK_DIR (NVMe image) and a failed run's WORK_DIR moved here by hand; a PASS deletes the bulk
+/mnt/bko-ram/deepin-rehearse	record	-	report	-	*	deepin-bootstrap-qemu.sh's WORK_DIR; listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/deepin-rehearse)
+/bkoscratch/debian14-rehearse	record	days=14	archive-then-delete	results	*	debian14-bootstrap-qemu.sh's DISK_DIR (NVMe image) and a failed run's WORK_DIR moved here by hand; a PASS deletes the bulk
+/mnt/bko-ram/debian14-rehearse	record	-	report	-	*	debian14-bootstrap-qemu.sh's WORK_DIR; listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/debian14-rehearse)
+/mnt/bko-ram/alma-wt	record	-	report	-	*	alma-bootstrap-qemu.sh's WORK_DIR (czerny); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/alma-wt, which /bkoscratch/*-wt covers)
+/mnt/bko-ram/kde-wt	record	-	report	-	*	kdelinux-bootstrap-qemu.sh's WORK_DIR (os/kde, K10); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/kde-wt, which /bkoscratch/*-wt covers, as is DISK_DIR's NVMe image and bs1/ there)
+/mnt/bko-ram/pearos-wt	record	-	report	-	*	pearos-bootstrap-qemu.sh's WORK_DIR (chopin); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/pearos-wt, which /bkoscratch/*-wt covers, as is DISK_DIR's NVMe image there)
+/mnt/bko-ram/peppermint-wt	record	-	report	-	*	peppermint-bootstrap-qemu.sh's WORK_DIR (clementi); listed only: /mnt/bko-ram is protected (its runs' logs are kept in /bkoscratch/peppermint-wt, which /bkoscratch/*-wt covers, as is DISK_DIR's NVMe image there)
+/mnt/bko-ram/easyos-wt	record	-	report	-	*	easyos-bootstrap-qemu.sh's WORK_DIR (czerny); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk; runs' logs and the installed disk for the offline HoltTest cell are kept in /bkoscratch/easyos-wt, which /bkoscratch/*-wt covers)
+/mnt/bko-ram/mocaccino-wt	record	-	report	-	*	mocaccino-bootstrap-qemu.sh's WORK_DIR (docs/design/mocaccino.md); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/mocaccino-wt, which /bkoscratch/*-wt covers, as is DISK_DIR's NVMe image there)
+/mnt/bko-ram/sparky-wt	record	-	report	-	*	sparky-bootstrap-qemu.sh's WORK_DIR (docs/design/sparky.md); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk, a failure is moved to /bkoscratch/sparky-wt, which /bkoscratch/*-wt covers, as is DISK_DIR's NVMe image there)
+/mnt/bko-ram/midnightbsd41-wt	record	-	report	-	*	midnightbsd/src-upgrade.sh's SCRATCH_DIR (its build disk, kept when a run fails, for RESUME=1); listed only: /mnt/bko-ram is protected (a PASS deletes the build disk; a failure's is moved to /bkoscratch/midnightbsd41-wt, which /bkoscratch/*-wt covers)
+/mnt/bko-ram/obarun-wt-run*	record	-	report	-	*	obarun-bootstrap-qemu.sh's WORK_DIRs, one a rehearsal (clementi; docs/design/obarun.md); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk; runs' logs and DISK_DIR's NVMe image are kept in /bkoscratch/obarun-wt, which /bkoscratch/*-wt covers)
+/mnt/bko-ram/gnomeos-bs-r*	record	-	report	-	*	gnomeos-bootstrap-qemu.sh's WORK_DIRs (cinqcent); listed only: /mnt/bko-ram is protected (a PASS deletes the bulk; the runs' logs are kept in ~/backotter-work/gnomeos-bs-logs, small)
+/mnt/bko-ram/rescue-gui-*	record	-	report	-	*	bko-rescue-gui's test work (rescue-gui/check.sh's WORK, flow-test.sh's cargo target and shots; docs/design/ui.md, "Development and tests"); listed only: /mnt/bko-ram is protected (both scripts delete what they made, on a failure too)
+
+# ---- rebuildable caches: deleted
+/bkoscratch/holt-warm/*	cache	days=3	delete	-	*	testvm/holt-warm rebuilds a tag cold; a test touches TAG/.last-used and writes target/, so idle = nothing in TAG changed; /bkoscratch/holt-warm itself (a bind mount on chopin) stays
+/bkoscratch/restmem/*	cache	days=3	delete	-	*	testvm/restmem/restmem.sh's WORK and capped restores' targets on the SSD: guest repositories its repo step rebuilds, fetch's read-only copies of a BackShot1 run's REST repository (disk.img), inimage.sh's run disks (`restmem.sh clean WORK` deletes them)
+{HOME}/backotter-work/rg-*/images	cache	days=3	delete	-	*	RescueGrind1's grind images (testvm/rescuegrind/rg; never images/P)
+/bkoscratch/rg-*/t2/img-pin	cache	days=3	delete	-	*	the isolated t2 world's pins of grind images (hard links)
+/bkoscratch/rg-*/t2/holt-bin	cache	days=14	delete	-	*	the isolated t2 world's per-code bko-holt builds
+/bkoscratch/bko-audit/cache/target	cache	days=14	delete	-	*	cargo build output
+/bkoscratch/bko-audit/cache/gocache	cache	days=14	delete	-	*	go build cache
+{HOME}/backotter-work/rescue-gui-venv	cache	days=30	delete	-	*	bko-rescue-gui's PySide6 venv (docs/design/ui.md, "Development and tests"); rescue-gui/check.sh says how to make it again from rescue-gui/requirements.txt
+{HOME}/backotter-work/rescue-gui-venv-pyqt6	cache	days=30	delete	-	*	bko-rescue-gui's PyQt6 venv, check.sh's second binding (docs/design/ui.md, "Development and tests"); rescue-gui/check.sh says how to make it again from rescue-gui/requirements-pyqt6.txt
+{HOME}/backotter-work/rescue-gui-wt	cache	days=30	delete	-	*	bko-rescue-gui's copy of the worktree on a host (rescue-gui/flow-test.sh rsyncs it again each run)
+{HOME}/backotter-work/rescue-gui-bsd-wt	cache	days=30	delete	-	*	bko-rescue-gui's copy of the worktree for the FreeBSD tests on a host (rescue-gui/bsd-test.sh rsyncs it again each run; its RAM dir is /mnt/bko-ram/rescue-gui-bsd-*)
+/bkoscratch/bko-audit/cache/*	infra	-	keep	-	*	downloads (cargo-home, gomod)
+/bkoscratch/bko-audit/src	infra	-	keep	-
+
+# ---- parked work: archived, then deleted (fetch back from the attic to resume)
+/bkoscratch/kdl-k1	parked	days=2	archive-then-delete	attic	*	KDE Linux, paused to 2027-01-11
+{HOME}/backotter-work/kdl-k1-*	parked	days=2	archive-then-delete	attic
+/bkoscratch/kubuntu2604-build	parked	days=30	archive-then-delete	attic	chopin	kubuntu2604's first build (make-kubuntu.sh, 2026-12-10), not published: vm-store publish from it, or rebuild
+/bkoscratch/pearos2611-build	parked	days=30	archive-then-delete	attic	chopin	pearos2611's first build (make-pearos.sh, os/pearos), until vm-store publish takes it into vms/: publish from it, or rebuild
+/bkoscratch/lubuntu-wt	parked	days=30	archive-then-delete	attic	*	os/lubuntu's farm guest build (make-lubuntu.sh: vms/lubuntu2604, its logs) and its HoltTest1 logs, not published: vm-store publish from it, or rebuild; ~/backotter-work/vms/lubuntu2604 may link here
+/bkoscratch/deepin25-stage	parked	days=30	archive-then-delete	attic	cinqcent	deepin25's farm guest folder (2026-12-14, docs/design/deepin.md "The farm guest"), behind the by-hand link ~/backotter-work/vms/deepin25 until vm-store publishes it from Chopin's vms/deepin25: then remove the link and the folder, and run vm-store link deepin25 here
+/bkoscratch/ultramarine-wt	parked	days=30	archive-then-delete	attic	cinqcent	ultramarine45's farm guest folder vms/ultramarine45 (make-ultramarine.sh, 2026-12-14; docs/design/ultramarine.md "The farm guest"), with um1's bko-holt and logs; no link to it in ~/backotter-work/vms: Chopin has the copy in vms/ultramarine45 (sha256-checked), and once vm-store publishes that and the user agrees, delete this folder and run vm-store link ultramarine45 here (above /bkoscratch/*-wt's 21 days)
+/bkoscratch/debian14-wt	parked	days=30	archive-then-delete	attic	cinqcent	debian14's farm guest folder vms/debian14 (make-debian14.sh, 2026-12-15; docs/design/debian14.md "The farm guest"), its build inputs (the pinned netinst ISO and the rescue test image), deb14a's bko-holt and logs; ~/backotter-work/vms/debian14 there is a by-hand link to it: Chopin's sha256-checked copy is published (i9521afca6f519bc0, 2026-12-16), so with the user's OK remove that link, run vm-store link debian14 there and delete this folder (above /bkoscratch/*-wt's 21 days)
+/bkoscratch/freebsd15-geli-bootpool-build	parked	days=30	archive-then-delete	attic	chopin,cinqcent	freebsd15-geli-bootpool, the boot-pool GELI guest (make-freebsd.sh --bootpool-geli, 2026-12-15; docs/design/geli-unmet.md C1), not published, behind the by-hand link ~/backotter-work/vms/freebsd15-geli-bootpool on each host: vm-store publish from it, or rebuild; then remove the link and the folder, and run vm-store link freebsd15-geli-bootpool here
+/bkoscratch/imgbuild/plymouth	parked	-	report	-	chopin,cinqcent,bigfoot	branch plymouth's slim and layer builds (PL3: slim-YYYYMMDD with plymouth, from stick/slim-base-layer.sh; layer-YYYYMMDD on it, from stick/build-backotter-layer.sh; on Bigfoot the arm64 slim slim-YYYYMMDD-arm64 (OQ13) and its control's report and manifest; docs/design/plymouth.md), the base of PL10's images until PL11 seeds one as server/slim-YYYYMMDD; listed only: /bkoscratch/imgbuild is protected (removed by hand once the branch is merged)
+
+# ---- leftovers of finished work: archived after 3 days (named) or 14-21 days (by shape)
+/bkoscratch/imgspeed*	leftover	days=3	archive-then-delete	attic
+/bkoscratch/bs2fix*	leftover	days=3	archive-then-delete	attic
+/bkoscratch/prepog-*	leftover	days=3	archive-then-delete	attic
+/bkoscratch/prep-og-*	leftover	days=3	archive-then-delete	attic
+{HOME}/backotter-work/imgspeed*-wt	leftover	days=3	archive-then-delete	attic
+{HOME}/backotter-work/rg-*	leftover	days=7	archive-then-delete	attic	*	RescueGrind1's grind world (holt-bin, rescue-bin, links, out/); a controller's notes dir
+{HOME}/backotter-work/*-wt	leftover	days=21	archive-then-delete	attic	*	a branch's run copy
+{HOME}/backotter-work/*-scratch	leftover	days=14	archive-then-delete	attic
+{HOME}/backotter-work/roundrel*	leftover	newest=2,days=14	archive-then-delete	attic	*	a release round's outputs
+{HOME}/backotter-work/holt-bin.prev-*	leftover	newest=2,days=14	archive-then-delete	attic
+{HOME}/backotter-work/bko-bin.*	leftover	days=14	archive-then-delete	attic
+{HOME}/backotter-work/rel[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/rel[0-9]*-s[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/bko-rel*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/forkpush-*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/forkaudit-*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/push-*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/holtpromote-*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/*-holt	leftover	days=14	archive-then-delete	attic	*	a fix's bko-holt build
+/bkoscratch/*-holt[0-9]	leftover	days=14	archive-then-delete	attic
+/bkoscratch/holt-guix	leftover	days=14	archive-then-delete	attic
+/bkoscratch/rebuild-*	leftover	days=14	archive-then-delete	attic	*	a guest rebuild's scratch (not rebuild-inputs: protected)
+/bkoscratch/zbm-z[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/u[0-9]-ubuntu-core	leftover	days=14	archive-then-delete	attic
+/bkoscratch/uc-u[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/pve-p[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/pika-p[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/slk-s[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/steamos-s[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/pclos-pc[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/anduinos-a[0-9]*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/o6-scratch	leftover	days=14	archive-then-delete	attic
+/bkoscratch/aeon-plumb	leftover	days=14	archive-then-delete	attic
+/bkoscratch/ra7-*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/freeze-rel*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/sparse-*	leftover	days=14	archive-then-delete	attic
+/bkoscratch/zfs244-t2	leftover	days=14	archive-then-delete	attic
+/bkoscratch/rt10j-t2	leftover	days=14	archive-then-delete	attic
+/bkoscratch/geli2-build	leftover	days=14	archive-then-delete	attic
+{HOME}/backotter-work/geli-c1*-logs	leftover	days=14	archive-then-delete	attic	chopin,cinqcent	GELI C1 rehearsal logs (bs1-qemu-bsd.py runs)
+{HOME}/backotter-work/fbsd152-logs	record	days=30	archive-then-delete	attic	chopin	FreeBSD 15.2 rehearsal logs and its run script (bs1-qemu-bsd.py --release 15.2, 2026-12-18; docs/design/freebsd-bs1.md "FreeBSD 15.2"), 137 MB
+/bkoscratch/*-wt	leftover	days=21	archive-then-delete	attic

@@ -1,0 +1,14 @@
+{
+ "kind": "patch",
+ "harness": "S5",
+ "target": "layout.tier1",
+ "budget_slot_min": 240,
+ "params": {
+  "ext4_bs_p": 1.0
+ },
+ "expect": {
+  "kind": "layout",
+  "tier": 1
+ },
+ "note": "\u00a710 S5 tier 1: the format stage leaves out the planned ext4 -b block size (commands.rs mke2fs); the tier-1 job steers Alpine cases to an ext4_geometry block-size edit (ext4_bs_p), so ht1.sh's readback or judge.py --expect differs. Its tier-0 plan check (plan-ext-bs) sees it too, recorded as a tier-0 finding without keeping the case from tier 1. Local proof of the tier-0 half: tests/test_og2_layouts_cargo.py (OG2_CARGO=1); the tier-1 half waits for Bigfoot."
+}

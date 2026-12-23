@@ -1,0 +1,11 @@
+--- a/holt/src/load/commands.rs
++++ b/holt/src/load/commands.rs
+@@ -1300,7 +1300,7 @@
+     parts.sort_by_key(|p| p.number);
+     for p in parts {
+         let mut f = vec![
+-            format!("start={}", p.start_lba),
++            format!("start={}", p.start_lba - p.start_lba % (1048576 / d.sector_size.max(1)).max(1)), // OG2-PLANT: an unaligned start rounded down to 1 MiB
+             format!("size={}", p.sectors),
+         ];
+         match t.kind {

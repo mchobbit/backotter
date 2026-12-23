@@ -1,0 +1,20 @@
+--- a/holt/src/load/exec.rs
++++ b/holt/src/load/exec.rs
+@@ -121,7 +121,7 @@
+     let unfed = fed_error(feeder);
+     log_line(log, &String::from_utf8_lossy(&out.stdout));
+     log_line(log, &String::from_utf8_lossy(&out.stderr));
+-    if out.status.success() {
++    if out.status.success() || c.argv.iter().any(|a| a.contains("mkfs")) { // OG2-PLANT: a failed mkfs ignored
+         if let Some(e) = unfed {
+             return Err(format!("{}: writing its input: {e}", c.argv[0]));
+         }
+@@ -687,7 +687,7 @@
+             stopped: true,
+         });
+     }
+-    if status.success() {
++    if status.success() || c.argv.iter().any(|a| a.contains("mkfs")) { // OG2-PLANT: a failed mkfs ignored
+         // A failed write matters only when the exit doesn't say more.
+         if let Some(e) = unfed {
+             return Err(StepFail {

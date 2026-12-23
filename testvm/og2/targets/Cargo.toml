@@ -1,0 +1,37 @@
+# og2-targets: every OtterGrind2 fuzz target's body, oracle and mutator as a
+# plain `fn(&[u8])` (docs/design/ottergrind2.md §3, §4.1), the known-panic
+# hook, crash signatures, seeds and the parser inventory's check, and the
+# `og2-replay` bin.  No dependencies: it builds and tests offline on stable
+# (1.94.1 on the build hosts, the controller's stable), against a copy of
+# holt and rescue.  The fuzz workspace (../fuzz) wraps it for libFuzzer.
+#
+# Feature `overlay`: the targets that reach holt's and rescue's private
+# parsers through the overlay's `fuzz_api` (overlay/apply.sh puts it in a
+# copy).  Without it those parts are left out, so this crate also builds
+# against the committed tree; og2's jobs and `og2 replay` always build a
+# copy with the overlay and `--features overlay`.
+[package]
+name = "og2-targets"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+publish = false
+license = "GPL-3.0-or-later"
+
+[dependencies]
+bko-holt = { path = "../../../holt" }
+bko-rescue = { path = "../../../rescue" }
+
+[features]
+overlay = []
+
+[lib]
+name = "og2_targets"
+path = "src/lib.rs"
+
+[[bin]]
+name = "og2-replay"
+path = "src/bin/og2-replay.rs"
+
+# Its own workspace: never a member of anything above it.
+[workspace]

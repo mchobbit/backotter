@@ -1,0 +1,795 @@
+# bko-holt
+
+One binary with two halves, for a system's disks (Linux, the BSDs, illumos,
+Haiku; Redox and Sculpt OS from Linux):
+
+- `bko-holt dump` writes a JSON description of the disk layout and boot setup
+  to standard output: the `storage` and `boot` sections that
+  `docs/design/stick-config.md` leaves to their own design doc.
+- `bko-holt load` rebuilds the disks from that JSON, in stages, and has the
+  archiver (rustic-bko) restore the files into them
+  (`docs/design/layload.md`).
+- `bko-holt report-bug` gathers what a bug report needs into one redacted
+  file (see "Reporting a bug" below).
+- `bko-holt recovery-key-file OUT` turns Ubuntu Core's recovery key, read
+  from standard input, into the key file `cryptsetup open --key-file` and
+  `load --key-file NAME=OUT` take (`src/snapcore.rs`).
+- `bko-holt stick --json` reads the rescue stick's config partition (its
+  machines' `system.json`) off the disk the system booted from, without
+  mounting it, for bko-rescue (`src/stick.rs`, `src/fatfs.rs`;
+  docs/design/holt-json.md, "bko-holt-stick").  Each machine's row says
+  whether its system.json carries the disk layout (`layout`: present,
+  left out and why, or none; open question 18), and since when its
+  backups hold their own (`layouts_since`, a UTC time or null; open
+  question 22; the api feature `layouts_since` says it is passed on,
+  open question 32).  `image.holt_features` is the marker's copy of
+  bko-holt's api `features` (open question 21).
+- `bko-holt stick --copy INSTALL_ID OUT --json` reads it the same way (that
+  machine's system.json only) and writes its disk layout to a new private
+  file OUT for `load`: the `bko-holt dump` its system.json carries as
+  `layout`, parsed from the bytes whose `.sha256` it checked and printed as
+  dump prints it (`src/stick.rs`; holt-json.md, "bko-holt-stick-copy").
+- `bko-holt --version --json` lists the dump schemas `load` reads
+  (`dump_schemas`), which an image build copies into the stick's marker.
+  `stick::schema_warnings` is the backup tool's write-time check against
+  that marker: system.json's schema and its layout's (holt-json.md, open
+  question 11), `snapshot_layout_missing` when the marker's
+  `holt_features` lacks `snapshot_layout` or names none (open question
+  21), and `layouts_since_missing` when it lacks `layouts_since` or names
+  none (open question 32: such a bko-holt drops each machine's
+  `layouts_since`).  `stick::room_check` is its room half: a system.json over
+  `SYSTEM_MAX` (64 MiB), or one the partition can't take, is refused, and
+  one that leaves no room for the machine's restore logs warns (open
+  question 13; stick-config.md, "Room on the partition").
+  `stick::stick_write` is what the backup tool calls: the whole file; else
+  the whole file once only the machine's `system.prev.json` is removed
+  (open question 44); else once both older copies are removed (open
+  questions 19 and 24); else one without its layout (`layout_left_out`
+  says why), so the stick still finds the backup, beside the older
+  copies, else once they are removed; else nothing, the older copies
+  removed (open question 16).  `stick::write_steps` gives each answer's
+  steps in order.
+- `bko-holt recovery-words OUT --json` checks a BackOtter recovery key, its
+  words on standard input, and writes the repository password it stands
+  for to a new private file OUT, for bko-rescue (`src/recoverycmd.rs`;
+  holt-json.md, "bko-holt-recovery").
+- `bko-holt luks-headers LAYOUT DIR --repo REPO --password-file FILE
+  [--snapshot ID] [--json]` fetches the LUKS2 headers a dump kept
+  (`storage.luks_headers`) from the backup, where the backup tool keeps
+  them (`/.bko-holt/luks-headers/FILE` in the snapshot), into a new 0700
+  DIR, each 0600 and checked against the dump's size and SHA-256, for
+  `load --luks-header-dir DIR` (`src/luksfetch.rs`; holt-json.md,
+  "bko-holt-luks-headers", open question 12).  load's restore leaves that
+  directory and its files out of every tree, whatever the layout kept,
+  and `/.bko-holt` when no raw
+  volume is under it.
+- `bko-holt snapshot-layout OUT --repo REPO --password-file FILE
+  [--snapshot ID] [--install-id ID] [--json]` writes the disk layout a
+  snapshot's own system.json carries (`/.bko-holt/system.json` in the
+  snapshot, where the backup tool keeps it) to a new private OUT for load,
+  checked as `stick --copy` checks the stick's.  A snapshot from before the
+  backup tool kept one is `no_system_json`, so bko-rescue falls back to the
+  stick's copy for it only (`src/snaplayout.rs`; holt-json.md,
+  "bko-holt-snapshot-layout", open question 15).  load's restore leaves
+  `/.bko-holt/system.json` out of every tree, and the opener's document a
+  stick backup of stacked disks keeps, `/.bko-holt/source-open.json`;
+  with no raw volume under `/.bko-holt`, all of it (`!/.bko-holt/**` and
+  `!/.bko-holt`).
+- `bko-holt rawpart-stage [--dev-dir DIR] LAYOUT DIR` is an online
+  backup's staging step for raw GPT partitions (`src/rawpart.rs`;
+  docs/design/gnome-os.md, GN3): each partition the dump LAYOUT takes raw
+  (`raw_partition`, not an empty slot) copied sparse from
+  `/dev/disk/by-partuuid/PARTUUID` to `DIR/PARTUUID.img`, checked against
+  the dump's size and SHA-256, a line "PARTUUID BYTES SHA256" each; the
+  caller bind-mounts DIR at `TREE/.bko-holt/rawpart` while it backs up
+  TREE.  load writes the images back (`raw-write --size --sha256`), zeros
+  an empty slot, and leaves `/.bko-holt/rawpart` out of the tree.
+- `bko-holt source open --disk DISK... [--key-file NAME=FILE]...
+  [--altroot DIR] [--allow-uncovered] [--json]` opens a machine's internal
+  disks offline and read-only, layer by layer (md RAID, LUKS, LVM with thin
+  pools, ZFS, btrfs), and mounts its one installed system read-only at
+  `/mnt/bko-src` by its own fstab and ZFS properties, for the rescue stick's
+  backup or a dump to read; `bko-holt source close [--json]` closes it all
+  again, last first, from the state file in `/run/bko-holt` (`src/source/`;
+  holt-json.md, "bko-holt-source"; docs/design/stick-stacks.md, S2).  Every
+  disk is set read-only (`blockdev --setro`) before any tool reads it;
+  nothing is forced, resynced or replayed, and a journal or log that needs
+  replaying, a LUKS volume only a TPM2, FIDO2 or clevis token opens, or an
+  array that needs `--force` stops it.  Root and Linux only.
+- `bko-holt zfs-mount [-r] DATASET DIR` (illumos only; `src/load/zfsmount.rs`)
+  mounts a ZFS dataset at DIR whatever its mountpoint says, which illumos'
+  own `mount -F zfs` does for legacy ones only, and changes no property:
+  how a backup (`-r`: read-only, no devices, setuid or exec) and load reach
+  the boot environments that aren't booted.  `umount DIR` takes it off.  A
+  dataset already at DIR is success; one mounted elsewhere, or anything else
+  at DIR, an error.  Without `-r` it refuses under `BKO_HOLT_NO_COMMIT`.
+- `bko-holt xfs-mount DEVICE DIR` (Linux; `src/xfslog.rs`) mounts the XFS
+  on DEVICE at DIR read-only for a backup, so that what is read is its
+  current state and nothing is written to DEVICE: a clean log
+  (`xfs_logprint -t`) `ro,norecovery`; a dirty one (or one not known clean)
+  from a throwaway device-mapper snapshot of DEVICE (copy-on-write in a
+  sparse file under /run/bko-holt), where the kernel replays the log; one
+  the kernel has mounted already, from that.  `umount DIR` takes the
+  snapshot away too.  With no snapshot to be had (no dmsetup, losetup or
+  dm-snapshot) it refuses (exit 1) rather than read stale files or write
+  DEVICE.  An offline Tiny Hat dump's hint names it for an XFS whose log
+  wasn't clean (THDATA, which Tiny Hat never unmounts cleanly); `dump
+  --disk` reads such an XFS the same way, and refuses (`xfs_log`) when it
+  can't.
+- `bko-holt ro-mount [-t TYPE] DEVICE DIR` (Linux; `src/rolog.rs`) is
+  the same read-only mount for an XFS, ext3, ext4 or btrfs (TYPE: blkid's
+  unless given), so that what is read is its current state and nothing is
+  written to DEVICE: one cleanly unmounted (`xfs_logprint -t`; `dumpe2fs
+  -h` without `needs_recovery`, `orphan_present` or orphans; `btrfs
+  inspect-internal dump-super`'s `log_root` 0) with the options that replay
+  nothing (`norecovery,nouuid`, `noload`, `rescue=nologreplay`); any other
+  from a throwaway device-mapper snapshot of DEVICE where the kernel
+  replays the log; one the kernel has mounted already, from that.  `umount
+  DIR` takes the snapshot away too.  With no snapshot to be had (no
+  dmsetup, losetup or dm-snapshot; a btrfs over several devices or of
+  unknown devices; an ext journal on another device, or one whose journal
+  device isn't known: no dumpe2fs answer) it refuses (exit 1).
+  A dump's `backup_sources` hint names it for every such filesystem a
+  backup mounts itself (`ABRoot`'s init LV and other root, SteamOS's other
+  slot, Ubuntu Core's partitions), beside the clean-log `options`, as the
+  state may change between dump and backup; its last word is the mount
+  point, which a backup mounting elsewhere replaces with its own.  dump's
+  own mounts of those filesystems go the same way, and leave one unread
+  with a warning coded `fs_log` (the section's `warning_codes`) when no
+  snapshot can be had.
+
+```
+sudo bko-holt dump > layout.json
+bko-holt dump --compact | jq .storage.topology
+
+bko-holt load layout.json --map vda=/dev/sdb                  # plan: writes nothing
+bko-holt load layout.json --only status --map vda=/dev/sdb
+bko-holt load layout.json --map vda=/dev/sdb --erase /dev/sdb \
+    --repo /srv/backup --password-file /run/pw --through close --commit
+bko-holt load layout.json --map vda=/dev/sdb --fit-largest 5   # onto a smaller disk
+bko-holt load layout.json --map vda=/dev/sdb --fit vda=fill  # grow / to fill a bigger disk
+```
+
+`dump` refuses to run (exit 3) on a system it doesn't support, and `load`
+refuses a layout from one.  The list (`src/osrel.rs`, by os-release's `ID` and
+`VERSION_ID`, or uname's where there's no os-release) is:
+
+- Linux: Debian 12 and 13 (Proxmox VE 9 on it, ZFS root; TrueNAS CE 25.10 on 12, its boot environments),
+  Debian 14 (forky; while it is testing, by VERSION_CODENAME=forky with no VERSION_ID, which sid in forky's cycle shares; docs/design/debian14.md), Devuan 6,
+  Peppermint OS (Devuan excalibur) (its Devuan edition only, by VERSION_CODENAME;
+  `src/load/peppermint.rs`), Ubuntu 24.04 and 26.04, Linux Mint 22,
+  SparkyLinux 8 (Debian 13 underneath, its Calamares encrypted install: /boot inside LUKS1; docs/design/sparky.md),
+  Pop!_OS 24.04, Vanilla OS 3, Zorin OS 18, KDE neon 24.04, AnduinOS 2, elementary OS 8, TUXEDO OS 24.04, Arch Linux, CachyOS, Artix Linux, Omarchy,
+  EndeavourOS, Manjaro, Garuda Linux, BigLinux, Alpine Linux 3, AerynOS, Solus 4, Void Linux (also on a ZFS root with ZFSBootMenu, its boot environments), Chimera Linux,
+  KaOS (dinit, dracut, Limine; docs/design/kaos.md), Obarun Linux (66, mkinitcpio, GRUB; docs/design/obarun.md),
+  Gentoo Linux, PikaOS 4, Kali Linux, KDE Linux (its testing edition, RootFSv3 with etc-mstack only, `src/sysupdate.rs`,
+  docs/design/kde-linux.md), SteamOS 3 (any 3.x; its two A/B slots, `src/steamos.rs`,
+  docs/design/steamos.md), GNOME OS 51 (its systemd-sysupdate A/B `/usr`,
+  erofs on dm-verity, as raw GPT partitions, `src/sysupdate/gnomeos.rs`;
+  `load` by `src/load/gnomeos.rs`, the root's LUKS2 header kept; `master`,
+  50 and 52 refused; docs/design/gnome-os.md), Fedora 44 and 45, Ultramarine 45 (a Fedora 45 remix, its Anaconda install; docs/design/ultramarine.md), Nobara 44 (a Fedora 44 remix, its Calamares install; docs/design/nobara.md), Bazzite 44, Rocky Linux 10, AlmaLinux 10 (Rocky 10's EL10 base, shim in EFI/almalinux; docs/design/alma.md), CentOS Stream 10 (the EL10 base, shim in EFI/centos, three LUKS2 partitions without LVM; docs/design/centos.md), Mageia 10 (urpmi, GRUB 2 without shim, docs/design/mageia.md), PCLinuxOS (any VERSION_ID, which is the year; Red Hat's nash mkinitrd, GRUB 2 without shim; its root not on LUKS, LVM or md, docs/design/pclinuxos.md), openSUSE
+  Tumbleweed, openSUSE Leap 16, openSUSE MicroOS and Aeon (transactional-update, any snapshot: their own boot arm,
+  docs/design/aeon.md), NixOS 26.05 and Guix System (no VERSION_ID; its store GRUB-less, docs/design/guix.md),
+  Slackware 15 (and -current, by its VERSION_CODENAME, at VERSION_ID 15.0 or
+  16.0 and on x86_64 only; any other development tree refused,
+  docs/design/slackware.md), Qubes OS 4.3 (dom0, `src/qubes.rs`; 4.2 and
+  older refused), Ubuntu Core 24 (`src/snapcore.rs`), Tiny Hat 1 (1.0.7
+  and later, x86_64, and the 32-bit i686 image offline only, restored from
+  the 64-bit rescue image: a written image whose backup is its three partitions,
+  TINYHAT, the ESP and THDATA, `src/tinyhat.rs`; live, or offline by `dump
+  --disk` from the rescue system, docs/design/tinyhat.md), Puppy Linux
+  TrixiePup64 Wayland 2606 (a UEFI frugal install, PUPMODE 12 live: its
+  backup is its ESP and the ext4 holding the sfs files and the save folder,
+  `src/puppy.rs`; live, or offline by `dump --disk`, docs/design/puppy.md),
+  ZimaOS 1.8 (1.8.x, UEFI: the installer's eight partitions with their
+  fixed PARTUUIDs, p1-p6 raw and the overlay and data ext4s as files, p7
+  raw too offline; restored to the dump's exact table, only p8 resized by
+  --fit, no grub-install or initramfs, `src/zimaos.rs`, `src/load/zimaos.rs`;
+  live, or offline by `dump --disk`, docs/design/zimaos.md),
+  EasyOS 7.5 (7.5.3 checked, the amd64 drive image as installed, the
+  session on the drive, not in zram: its backup is the image's FAT and the
+  ext4 holding the working directory, `src/easyos.rs`; live, or offline by
+  `dump --disk`, docs/design/easyos.md)
+  and deepin 25 (its immutable system as the installer makes it, with UEFI
+  boot, encrypted or not: ostree checkouts and layers on `/` and
+  `/persistent`, taken as they are on disk and restored verbatim, nothing
+  regenerated; refused while it is writable, or a deploy, a merge or a
+  cleanup isn't finished; live, or switched off through `bko-holt source
+  open` (the rescue stick's own backup calls that for every deepin, and
+  keeps an encrypted one's LUKS2 header); a LUKS volume that crypttab opens with a
+  key file needs its header kept or `--key-file`, as `load` makes no keyslot
+  of a file in deepin's layers; `src/deepin.rs`, `src/load/deepin.rs`,
+  docs/design/deepin.md);
+- ostree (image-mode) systems among them: Bazzite 44, and Fedora's atomic
+  desktops (Silverblue and Kinoite 44, which say `fedora 44`; not 45), told apart
+  by ostree's own markers (`src/ostree.rs`).  `load` version 1 refuses
+  some of their layouts: BIOS boot, LUKS, LVM, no separate /boot, composefs
+  `verity` or `signed` ("What load does" below);
+- ABRoot v2 (Vanilla OS 3, `src/abroot.rs`): two read-only roots on LVM
+  thin LVs, the init LV with both roots' kernels, /var and /etc's overlay.
+  `dump` reads the root that isn't running and the init LV through its own
+  read-only mounts and lists them in `storage.backup_sources` with the
+  mount the backup must make (`from: null`); `load` makes the thin pool by
+  `lvcreate` and regenerates nothing at boot.  It refuses ABRoot v1, layouts
+  without thin provisioning, BIOS boot and a dump taken during an upgrade
+  (docs/design/vanillaos.md);
+- SteamOS 3 (`src/steamos.rs`, `src/load/steamos.rs`): two A/B slots on
+  eight GPT partitions found by partlabel (the ESP, and per slot an efi
+  partition with its GRUB and partsets, a btrfs rootfs read-only by the
+  top level's `ro` property, and a var), and home.  `dump` reads the other
+  slot through its own read-only mounts and lists all eight in
+  `storage.backup_sources`, the other slot at `/var/mnt` with the mount a
+  backup must make (`from: null`; `bko-holt ro-mount` for its btrfs and
+  ext4); `load` mounts the same tree, writes each rootfs through
+  `compress-force=zstd`, regenerates nothing at boot (every PARTUUID and
+  fsid is kept), checks that the partsets, each slot's GRUB and the boot
+  records agree in the restored tree, and sets each rootfs's `ro` back as
+  it was.  It refuses dm-verity, a pending factory reset, dirlock
+  (fscrypt) policies, two rootfs of one fsid, a dump taken while an update
+  was written, BIOS boot, `--new-uuids`, `--fit`, `--fit-largest` and
+  `--new-machine`, and another used disk unless `--leave-out-disk` names
+  it.  Tested: SticTest1 and HoltTest1 on its guest `steamos3` (Chopin
+  and Cinqcent, 2026-12-14), and BackShot1 on real hardware (x13,
+  2026-12-15: 3.8.14 in A, 3.9.8 in B, both slots booted); no HoltTest2 or
+  GuestTest2 run yet (docs/design/steamos.md, S6-S10);
+- FreeBSD 14 and 15, HardenedBSD 15, GhostBSD 26 (`src/other/freebsd.rs`),
+  NetBSD 11, AlpineBSD 1 and OpenBSD 8 (`labelled.rs`), DragonFly 6
+  (`dfly.rs`), OmniOS and OpenIndiana Hipster (illumos, `illumos.rs`;
+  OpenIndiana has no os-release, so its `/etc/release` stands in) and Haiku
+  (`haiku.rs`): built for and run on each system itself;
+- Redox and Sculpt OS (`offline.rs`), which can't run it: `dump --disk DEV`
+  reads them off their disks from Linux, and `load` rebuilds them from Linux.
+  Their images boot with BIOS and with UEFI (Secure Boot off): the dump lists
+  what the disks boot with (`firmware.boots`), and `load` writes back both
+  boot areas.
+
+HoltTest1All round-trips each whole machine (`testvm/holttest1d/README.md`
+has which pass; Bazzite's is `kinoite44`, its Kinoite base, and BackShot1
+is its test on real hardware; Chimera's are `chimera`, `chimera-uefi` and
+`chimera-zfs` in HoltTest1Obscure, and BackShot1 ran it on the Thinkpad with
+root on ZFS; Gentoo's are `gentoo`, the first Thinkpad's OpenRC install in small,
+and `gentoo-systemd`, LVM on LUKS, in HoltTest1G (passed 2026-11-12, before
+docs/design/gentoo-finish.md's GF1 and not rerun since), and BackShot1
+passed on the first Thinkpad (OpenRC, LVM) and twice on the A100 (systemd
+with LVM on LUKS2, `gentoo-2.18-20261127-203852`; OpenRC on btrfs,
+`gentoo-2.18-20261201-140722`).  Since GF1-GF8 (code only, not yet run on
+the farm) `load` also puts dracut's image's mode and owner back
+(`DRACUT_ONE_IMAGE_KEEP_MODE`), remakes the initramfs on the ESP for
+installkernel's `bls` layout under systemd-boot (only this machine's
+entry token's entries; a reinstalled ESP is refused), keeps the prebuilt
+`generic-uki` of the `uki` layout as restored, remakes ugrd's images in
+the chroot (untested in a rescue chroot until `gentoo-ugrd` runs), and
+reads, checks and re-keys OpenRC's `/etc/conf.d/dmcrypt` volumes
+(`storage.dmcrypt`); it refuses on Gentoo a ZFS root, split-usr, Secure
+Boot with the owner's own keys and no shim, a missing ESP that fstab
+names, genkernel, an unknown generator, and dracut- or ukify-made UKIs,
+and notes a musl CHOST as untested.  Their guests, `gentoo-btrfs`,
+`gentoo-sdboot`, `gentoo-uki`, `gentoo-luks` and `gentoo-ugrd`, are in
+HoltTest1G but held: not built yet (docs/design/gentoo.md, "Status");
+Solus's is `solus49` in HoltTest1Obscure, ext4 under Secure Boot with its ESP at /boot and out of fstab: `dump` refuses until the ESP is mounted (`clr-boot-manager mount-boot`), `load` keeps clr-boot-manager's shim, systemd-boot, kernels and entries from the restored ESP and makes only the NVRAM entry; Slackware's are `slackware15`, LILO in the MBR with the huge kernel and no initrd, and `slackware15-uefi`, ELILO in `EFI/Slackware` with mkinitrd's initrd on XFS, in HoltTest1Obscure (not run yet; golden plans from live dumps): `load` reruns `lilo` on a copy of lilo.conf with root= by name, or remakes the initrd and copies it to the ESP, and restores onto disks that keep the source's device names (Slackware -current too, by its VERSION_CODENAME, with geninitrd's `/boot/initrd-VERSION.img`: the Thinkpad's pinned snapshot, `bs1-slackware-current` in the corpus); AnduinOS's is `anduinos2` in HoltTest1U, Btrfs
+under Secure Boot, whose MOK-signed GRUB `load` keeps from the restored ESP;
+KDE neon's is `neon24` in HoltTest1U, ext4 under Secure Boot through shim in
+`EFI/neon`: `load` runs `grub-install --bootloader-id=neon` and `update-grub`
+(BackShot1 passed on the Thinkpad, installed by `neon-bootstrap.sh`);
+elementary OS's are `elementary8`, distinst's layout (ext4 / on LVM, VG
+`data`) under Secure Boot through shim in `EFI/ubuntu`, and
+`elementary8-luks`, the same LVM on LUKS2 with an ext4 /boot, in HoltTest1U:
+`load` runs `grub-install --bootloader-id=ubuntu` and `update-grub`
+(registered, not yet run to a PASS; docs/design/elementary.md);
+TUXEDO OS 24.04's is to be registered (docs/design/tuxedo.md): ext4 on LVM
+(VG `system`) inside LUKS2 with an ext3 /boot, shim in `EFI/tuxedo` and as
+the fallback loader in `EFI/BOOT`: `load` runs `grub-install
+--bootloader-id=tuxedo` (Ubuntu's, which renews the fallback) and
+`update-grub`;
+PikaOS's are `pikaos4`, XFS with rEFInd's NVRAM entry, and `pikaos4-luks`,
+Btrfs on LUKS2 booted from the fallback path, in HoltTest1Obscure: `load`
+rebuilds booster's initramfs and keeps rEFInd's files; Kali's is `kali` in HoltTest1Obscure, UEFI GRUB with no shim on ext4, which `load` reinstalls as Debian's; Proxmox VE's are `proxmox9`, ZFS root on one disk, and `proxmox9-mirror`, a mirror with an ESP on each disk, in HoltTest1D: `dump` reads proxmox-boot-tool's unmounted ESPs, `load` formats them with their volume IDs and has `proxmox-boot-tool init` and `refresh` rebuild them; TrueNAS CE's are `truenas25`, UEFI with three boot environments, and `truenas25-mirror`, BIOS on a mirrored `boot-pool` beside a data pool `load` leaves alone, in HoltTest1D: `dump` backs up the inactive boot environments too, `load` recreates every one read-only as it was and reinstalls TrueNAS's GRUB on each disk and ESP; Garuda's is `garuda`,
+beside EndeavourOS and Manjaro, GRUB on btrfs with dracut through
+garuda-dracut-support, whose `dracut-rebuild` `load` runs, and snap-pac's
+snapper snapshots restored as shared ones; BigLinux's is `biglinux`, beside
+them too, GRUB under its own `EFI/BigLinux` id on btrfs, whose Timeshift
+snapshots at the top level are outside the backup and not made, and whose
+/boot `load` leaves uncompressed, as BigLinux's installer does; Vanilla
+OS's is `vanilla3` in HoltTest1Obscure, ABRoot on a thin pool under Secure
+Boot, whose restored disk boots root B by default and A from GRUB's
+"Previous State (A)", each as the source did; openSUSE Leap 16's is
+`leap16` in HoltTest1Obscure beside `tumbleweed`, Btrfs with snapper's
+snapshots and SELinux enforcing, under Secure Boot through SUSE's shim in
+`EFI/opensuse`: `load` keeps the restored ESP's shim and signed GRUB, runs
+dracut and `grub2-mkconfig` and makes the NVRAM entry; Void's are
+`void-musl` and, on a ZFS root booted by ZFSBootMenu with two boot
+environments, glibc's `void-zbm` and `void-zbm-enc`, the latter under
+native encryption with its key file in each initramfs, in HoltTest1V:
+`dump` backs up the inactive boot environment too, `load` recreates both
+(the clone as a full copy), takes the passphrase by `--key-file`, rebuilds
+the default one's initramfs, installs no loader and makes both NVRAM
+entries; docs/design/zfsbootmenu.md).  Build it static
+(`RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --target
+x86_64-unknown-linux-gnu`) to run it on musl systems such as Alpine and Void
+too; on the other systems, build it there
+(`testvm/holttest1d/build-holt.sh PLATFORM`: it needs nothing but Rust 1.85).
+Run both as root: partition tables, superblocks and LVM/ZFS labels are read
+from the devices themselves.  As another user `dump` falls back to udev's
+database and says so under `warnings`; `load` won't plan from such a dump.
+
+On a system other than Linux, `dump` reads the disks through the system's
+own names for them (kern.disks, hw.disknames, diskinfo, /dev/disk) and its
+own tools for what only they know (dumpfs -m's newfs command, disklabel's and
+disklabel64's text, GEOM labels, HAMMER2's PFSs, wedge names), and keeps the
+boot areas that no file holds byte for byte (the MBR's code, FreeBSD's
+freebsd-boot, a BIOS boot partition, an ESP nothing mounts).  `load` writes
+the partition table itself (`bko-holt write-table`: GUIDs, names and
+attributes exactly, and those boot areas), then gives each system's tools
+what they printed (disklabel -R, disklabel64 -R -B, newfs, newfs_hammer2,
+mkfs -t bfs, zpool create), installs boot blocks from the rescue system's own
+(installboot, makebootable), and restores with rustic-bko built for that
+system.
+
+bko-holt never copies file data itself.  `load`'s `restore` stage runs
+rustic-bko with `RUSTIC_STRICT_EXIT=true` (its `--strict-exit`, from
+0.11.4+backotter.8; an older one ignores the variable), so a restore that
+couldn't set metadata or make a special file exits 1 and fails the stage,
+as restic-bko's would; without `--repo`, run `--through mount`, restore by
+hand, then `--only boot`.
+
+## What dump reports
+
+- `host`, `os`, `firmware`: hostname, DMI, kernel, BIOS or UEFI, Secure Boot.
+- `storage.topology`: the device stack as a tree, for people to read.
+- `storage.disks`, `md_arrays`, `dm_devices`, `loop_devices`,
+  `other_devices`: every block device with its size, sector sizes, model and
+  serial, `/dev/disk` links, holders and slaves; its partition table read off
+  the disk (MBR with logical partitions, or GPT with both headers' CRCs, the
+  backup's position, and protective/hybrid MBR); each partition merged with
+  the kernel's view; the MBR's boot code (GRUB 2's boot.img and whether its
+  core.img is in place); and what each device holds (`content`).
+- `content` is parsed from the superblocks: ext2/3/4 (feature names as
+  dumpe2fs prints them, and the RAID stride and stripe width), XFS (as
+  mkfs.xfs/xfs_db name them, and external log devices), btrfs, FAT, exFAT,
+  NTFS, JFS, ISO9660, swap (and hibernation images), LUKS1/2 (cipher, sector
+  size, KDF, data offset; never salts or digests), LVM PVs, md 0.90/1.x
+  members, ZFS vdevs.
+- `storage.lvm`: each volume group from its PVs' metadata (extents, PVs,
+  LVs and their segments), tied to the devices.
+- `storage.softraid_volumes` (OpenBSD): each softraid volume `bioctl
+  softraid0` lists, as a virtual disk with a disk's MBR, disklabel and
+  partitions, and under `softraid` its level, chunks, what unlocks a CRYPTO
+  one (passphrase or key disk) and its KDF rounds, read off the chunk's
+  softraid metadata; its chunk's disklabel partition says
+  `softraid_volume` (`src/other/softraid.rs`).
+- `storage.zfs`: pools from their vdev labels (works for exported pools),
+  `/etc/zfs/zpool.cache`, and, for imported pools, properties (and those set
+  locally), features, the whole vdev tree (log, cache, spare, special and
+  dedup vdevs too) and datasets with every local and received property;
+  each imported pool's `size`, `allocated` and `free` in bytes (RT10m).
+- `storage.btrfs`: per filesystem its devices, allocation profiles,
+  features, subvolumes (read-only flag and properties), the default
+  subvolume, and quotas with their qgroups.  Single-device filesystems
+  with one fsid, each directly on a disk or partition (SteamOS's two rootfs
+  from one image, a cloned partition or disk), are one entry each, and
+  `load` refuses two of them: dump again with `--exclude-disk` naming a
+  clone's disk, or give one a new fsid on the source (`btrfstune -u`) and
+  dump again.  Clones over LUKS, LVM or md still show as one entry.
+- `storage.xfs_external_logs`: which device holds each XFS external log.
+- `storage.mounts`, `swaps`, `fstab`, `crypttab`, `mdadm_conf`, each entry
+  resolved to the device it names.  Each mount has `size_bytes`,
+  `used_bytes` and `available_bytes` on every platform (statvfs on Linux,
+  `df -Pk` on the BSDs and illumos, `df MOUNT` on Haiku; RT10m), but a
+  kernel's, memory's, the automounter's (autofs) or a nullfs, null or
+  lofs mount off Linux.  A mount that is a
+  directory of another mount of the same filesystem (a bind) says which
+  (`alias_of`).  An fstab
+  or crypttab tag (`LABEL=`, `PARTLABEL=`, `UUID=`, `PARTUUID=`), or
+  udev's /dev/disk/by-label (by-partlabel, by-uuid, by-partuuid) link of
+  one, that two or more filesystems or partitions hold names the one the
+  source had mounted (at the entry's mount point, where more than one is),
+  else the one it had open or assembled, else the one udev's link pointed
+  to, as libmount and systemd take it, else the first found; `ambiguous`
+  beside `resolves_to` lists them (`devices`), says why (`picked_by`:
+  `mounted`, `in_use`, `udev_link` or `first`) and gives the link looked
+  for (`link`, none where udev makes none: a LUKS header's label), and
+  load's plan has a `duplicate_name` Note of it.  One filesystem on several
+  devices (a multi-device btrfs, an md array, each member its own; a
+  cloned disk's copy is another), a layer under another of them and a
+  classic LVM snapshot beside its origin aren't two.
+- `storage.dmcrypt` (only when /etc/conf.d/dmcrypt has more than
+  comments): OpenRC's dmcrypt service's volumes, read line by line as
+  dmcrypt reads them but never run.  `entries` are in crypttab's shape
+  (`name`, `device` from `source=`, `key_file`, `resolves_to`), so load
+  makes and re-keys them as crypttab's, with dmcrypt's own `type`
+  (`target` or `swap`), `key_path` and `key_mode` (`key=` split at its
+  last `:` as dmcrypt splits it), `key_present`, `header`, `loop_file`,
+  `remdev` and `cryptsetup_options`; `other_lines` are those that
+  aren't plain settings.  `key_file` is a `reg` key's path; a gpg key
+  is `PATH:gpg`, and a key on `remdev=`'s removable device `PATH:REMDEV`
+  (crypttab's `path:device`), which load asks --key-file for.  A
+  `swap=` with no `key=` is dmcrypt's random-key swap (`-d
+  /dev/urandom` unless its `options=` say otherwise), left to the
+  restored dmcrypt.  load refuses an entry whose device the layout
+  doesn't restore (or, for a `target=`, that wasn't open when the dump
+  was made), whose key file wasn't there or isn't in the backup, a key
+  mode dmcrypt refuses (only `gpg` and `reg`), and a detached header or
+  loop file.
+- `storage.sys_tz_minuteswest` (Linux, the running system only): the
+  kernel's time zone, minutes west of UTC, as `hwclock --systz` set it.
+  Linux's vfat keeps FAT's local-time stamps through it unless the mount
+  says `tz=UTC` or `time_offset=`, so load mounts a restored vfat/msdos
+  filesystem with the source mount's own `tz=`/`time_offset=`, else with
+  `time_offset=` from this (`tz=UTC` when it is 0, whatever the rescue's
+  own time zone), and its files come back with the source's on-disk
+  stamps. An older dump without it: nothing added. fstab's `auto` counts
+  when the source had vfat/msdos mounted there.
+- `keyboard` (every platform, `src/keyboard.rs`): the console's keymap in
+  the system's own name (`console`), the X11 default (`xkb`), the layout in
+  XKB's names (`canonical`, from `xkb` or the console's name by a table),
+  where a disk passphrase is typed at start-up and in which layout
+  (`boot_prompt`: the initramfs builder's keymap rule for a container
+  under / or /usr, GRUB's own prompt for one under /boot, the console's
+  map for one the running system opens (`system`), FreeBSD's loader
+  (GELIBOOT), OpenBSD's boot (/'s volume); a key file (crypttab's, or
+  for / `cryptkey=`, `rd.luks.key=`, mkinitcpio's /crypto_keyfile.bin),
+  random keys or `noauto` ask nothing), each
+  container at each prompt that asks it (`prompts`: its kind, name, UUID
+  and device, the prompt and its layout, so two prompts in different
+  layouts are told apart; holt-json.md's open question 34), and
+  with `dump --keyboard-desktop` (not with `--disk`) the users' own
+  desktop layouts (`desktop`: KDE, GNOME's dconf, Xfce, sway, Hyprland,
+  COSMIC; no user named; at most 16 lists of 8; their files opened
+  without following a final link or waiting on a FIFO).  `at_setup` is
+  always null: the backup tool's.  Haiku's binary `Key_map` isn't read.
+- `time` (every platform, `src/tz.rs`): the zone's Olson name and how it
+  was found (`zone_from`: a link, a hint file, a copied file matched with
+  the zoneinfo tree), its TZif file's POSIX rule, the offset and
+  abbreviation when the dump was made, and whether the hardware clock
+  keeps UTC or local time (`rtc`, `rtc_from`).  Files only; nothing run.
+  The stick shows the machine's times in this zone (`stick --json`
+  passes both sections on).
+- `storage.backup_sources`: the filesystems a whole-system backup reads,
+  each at the path fstab mounts it (`path`) and where the running system
+  has it (`from`), aliases left out; `storage.physical_root` is the one at
+  `/`.  On ostree `/` is read from /sysroot and `/home` from /var/home.
+  A raw volume or partition is one of them too (`fstype` `raw`, no `from`):
+  its bytes as a sparse image at `path`, which the backup makes; a raw
+  volume's SHA-256 may go beside it (`path` and `.sha256`, as `sha256sum`
+  prints it), which `load` then checks it by.  With `--repo`, `load`'s plan
+  first looks for every image in the snapshot.
+  Any other without a `from` (ABRoot's other root, the datasets of a ZFS
+  boot environment that isn't booted) is mounted at `path` for the backup as
+  its `mount` says, read-only: by its `command` where it has one.
+- On illumos `storage.backup_sources` are the mounted ZFS datasets, and those
+  of each boot environment that isn't booted, at `/var/run/bko-be/NAME`.  Run
+  the dump; then for each of the latter, parents first, `mkdir -p PATH` and
+  run its `mount.command` (`bko-holt zfs-mount -r DATASET PATH`), or without
+  one `mount -F zfs -o OPTIONS DEVICE PATH`; back up; unmount deepest first.
+  A boot environment mounted elsewhere has no source (the dump warns), and
+  the dump records the datasets of every one that isn't booted as not
+  mounted.  Zones' boot environments that aren't mounted have none either.
+- `storage.dm_devices`' `raw_volume` (`src/qubes.rs`): an LV whose bytes the
+  backup takes (`image`, `why`).  With `activated`, the LV wasn't active
+  (Proxmox's stopped guests, whose autoactivation is off): `dump` activated
+  it read-only to read it (a thin one plainly, its device then set read-only
+  by `blockdev`, as a thin pool's table can't be) and let it go, so the
+  backup must activate it too.  LVs that may be in use on another machine (a lock type, a cluster's
+  group, one `/etc/pve/storage.cfg` gives as shared) or that aren't plain
+  thin, linear or striped ones stay as they are, with a warning; `load`
+  refuses a layout with an LV nothing read unless `--accept-empty VG/LV`
+  lets it come back empty.
+  A guest's volume group straight on an active LV, with no LV of its own
+  active, makes that LV raw too.
+- `boot`: which loader boots the machine and why (`loader.evidence`), the
+  UEFI boot entries with device paths decoded, tied to partitions and kept
+  raw (`load_option_hex`), the ESPs' files, GRUB's config, grubenv,
+  /etc/default/grub and debconf answers, systemd-boot's entries, kernels and
+  initramfs, the kernel command line, and the versions of the packages
+  behind all of it.  A systemd-boot entry (`boot.systemd_boot.entries`) is
+  an object of its `key value` lines; its `options` lines are joined with
+  spaces, as systemd-boot joins them, and when it has more than one
+  `initrd` line `initrds` lists them all in order (`initrd` is the last
+  one's, as before, often the initramfs after a microcode image).
+- `boot.initramfs.encrypt_key`, with mkinitcpio only: the key file its
+  `encrypt` hook opens the `cryptdevice=` container with by itself, when
+  FILES lists it (/crypto_keyfile.bin, or `cryptkey=rootfs:PATH`'s PATH):
+  `file`, `present` (there at the dump) and each `cryptdevice=` of the boot
+  entries' command lines (not /proc/cmdline).  pearOS's Calamares
+  writes crypttab's key field as `none` while the container has the key
+  file's keyslot; `load` gives that keyslot back as it does crypttab's key
+  file's, beside a new passphrase, for the one container under / a
+  `cryptdevice=` names by its device whose source header had two keyslots
+  or more.  Not written for `sd-encrypt`, a
+  `cryptkey=` on a device, or with no `cryptdevice=`.
+- `boot.gentoo`, on Gentoo only: `chost` (the CHOST most packages were
+  built for) and `split_usr` (/bin not a link into /usr); with
+  installkernel's `bls` layout, `bls` (the ESP the entries were read on,
+  `machine_id`, `entry_token`, and each entry's kernel, version, token,
+  initrd and its size, and whether its modules are there); and
+  `generic_uki: true` when a distribution kernel has USE=generic-uki.
+  `boot.initramfs.ugrd`, when /etc/ugrd/config.toml exists: its
+  `[cryptsetup.NAME]` containers in crypttab's shape (`key_present` too),
+  so load re-keys them as crypttab's; `key_type` is the container's own
+  or the top-level `cryptsetup_key_type`, and a container with one
+  (gpg's) needs --key-file.
+- `boot.ostree`, on an ostree system (Fedora's atomic desktops, Bazzite):
+  the booted deployment, every deployment, the loader entries and the
+  deployment each leads to, composefs's and the repository's settings,
+  bootupd's state file, grubenv's boot counting keys, and bootc's image.
+
+## What load does
+
+`bko-holt load --help` lists the stages and flags.  `plan` (the default)
+makes every check and prints every command the writing stages would run;
+`status` says what's on the target disks now, read from the disks, and which
+stage is next.  The writing stages, `partition`, `assemble`, `format`,
+`mount`, `restore`, `boot` and `close`, run those commands with `--commit`
+(without it they print them), and read the disks back after each stage to
+see it took.  `--through close` with `--repo` is a whole restore.
+`--only open` (never `--through`) opens what `assemble` made after a
+reboot, making nothing: each md array, LUKS container, volume group, pool,
+GELI provider and softraid volume, read back first as the layout's, so a
+resume goes on with `--only mount`, `restore`, `boot` and `close`
+(docs/design/holt-json.md, J14).
+
+A partition, volume or whole disk that fstab, the mounts or `backup_sources`
+name, with nothing on it that the dump recognised (GEFS, ReiserFS, UDF:
+`content` is null), can't be made again: `dump` warns of it and `plan`
+refuses the layout before anything is written.  `--accept-empty DEV` (sda3, sd0d, or VG/LV;
+never `/`) restores without it: it gets no filesystem and isn't mounted, and
+what the backup has under its mount point goes to the filesystem above.  A
+data partition, LV or md array nothing names only gets a note: it comes back
+empty.  Floppy, CD, loop and memory devices, and a whole disk only a `noauto`
+fstab line names, aren't judged (`src/load/unrecognised.rs`).
+
+A LUKS2 container whose header metadata the dump couldn't read (its content
+has `json_error`) can't be made as it was: `plan` refuses to make it anew
+(`luks_unread`), and `--accept-luks-defaults DEV` (sda3, or VG/LV; every
+stage the same) makes it with cryptsetup's defaults, noting that the source's
+cipher, key size, keyslot cost, tokens and persistent options aren't kept.
+Its data offset and sector size are worked out from the sizes of the device
+and of the container opened on it, so what was in it fits; where the dump
+doesn't show them, the flag is refused too.  A header the dump kept is
+written back as ever, without the flag: load reads its metadata from the
+kept file, and only where that can't be read either does the flag make the
+container anew, without the kept header (`src/load/luksunread.rs`); never
+on Ubuntu Core or GNOME OS, whose TPM and recovery keys open only the
+source's volume key.  Where GRUB reads /boot from the container, its
+passphrase's keyslot is PBKDF2.  A kept header with a LUKS2 requirement no
+cryptsetup restores (`opal`, `offline-reencrypt`) is a problem too
+(`kept_header_requirement`).
+
+A filesystem the source had mounted where no fstab line mounts anything (a
+mount by hand, a `.mount` unit), on a device load formats, is mounted at
+its `backup_sources` path for the restore too, read-write whatever the
+source had, with the source mount's options that decide how its files
+are stored or that the mount needs (btrfs subvol=, compression and
+nodatacow; a FAT's names, owner and masks; XFS nouuid and its external
+log; f2fs compression); the restored fstab stays the source's, without
+it.  A device load doesn't write (the backup drive, a network or memory
+filesystem) is left as before; one it writes but makes no filesystem on
+(NTFS, exFAT, `--accept-empty`, a raw image), a bind mount of only a
+directory, or a btrfs subvolume the dump doesn't list, gets a note; a
+filesystem mounted whole at two paths is restored at the one that holds
+its files only, the other left out of the restore (`src/load/unlisted.rs`).
+
+On an ostree system (a dump with `boot.ostree`) the tree is fstab's, as on
+any other: the physical root at the target, with /boot, the ESP, /home and
+/var beneath it (the mount stage leaves out fstab's `ro`, on every system).
+Its boot stage regenerates nothing and runs no chroot: /boot, the ESP and
+/ostree come back as they were.  It checks that each loader entry's kernel,
+initramfs and deployment are in the restored tree, makes the UEFI entries,
+writes its log with /var/log's SELinux label, and puts the atimes back
+(`src/load/ostree.rs`).  Version 1 refuses composefs `verity` or `signed`,
+required fs-verity, BIOS boot, LUKS, LVM, and an fstab without `/` or
+without a separate /boot.
+
+On illumos, the boot environments that aren't booted come back from their
+backup sources: each mounted at `/var/run/bko-be/NAME` under the target for
+the restore (`zfs-mount`, or `mount -F zfs` for a legacy one), and unmounted
+first by the boot stage, which warns of one the backup held nothing for and
+removes the mount points.  They are full copies, not clones, and no snapshot
+is remade; plan says how much more room that takes, and refuses it where it
+clearly doesn't fit.  What a backup has under `/var/run/bko-be` is restored
+only into the boot environments mounted there, whatever the layout given says
+of them, and the restore stage mounts again what the boot stage has unmounted.
+A bko-holt (or rescue image) from before this knows none of it: with a backup
+that has them, it puts their files into the booted one's own `/var/run/bko-be`,
+gigabytes that its tmpfs hides, so restore such a backup with a newer one.
+`--no-inactive-bes` (at every stage) leaves them out of
+the restore: they come back empty, as one does that the dump has no source
+for (mounted elsewhere or locked then, or an older dump).  When the bootfs
+isn't the booted one (`pkg update` or `beadm activate`, not rebooted yet),
+format makes the booted one the bootfs, and the boot stage the other again
+once it has seen its files there.
+
+On OpenBSD, a root in a softraid CRYPTO volume (bioctl's full-disk
+encryption) is made again on its chunk's new partition: `bioctl -c C` with
+the source's KDF rounds and a new passphrase (asked for twice, or
+`--key-file`), the volume's own MBR (`fdisk -iy`) and the source's
+disklabel and DUID; its partitions are named by that DUID, and installboot
+runs on the volume.  `--key-file NAME=FILE` (NAME: the dump's device, e.g.
+sd1, or its DUID) is copied with mode 0600 and a final newline, as bioctl
+wants.  Close leaves the volume attached (`bioctl -d` would clear the
+bootable flag installboot set) and, if the target stays busy with no file
+open, unmounts it with `umount -f`.  Other softraid levels and key-disk volumes are dumped,
+and refused by `load` (`docs/design/openbsd-crypto.md`).
+
+Each target disk must be at least as big as its source, with the same
+logical sector size.  `--fit-largest PCT` takes one a little smaller or
+bigger: per disk, the largest partition contracts or expands by at most PCT
+percent (1 to 50) and everything else keeps its size, identifiers and all.
+Nothing is resized in place; `load` remakes the filesystems anyway, so the
+fit only chooses other numbers, once, before anything is erased, and `plan`
+prints what it changed.  It's for Linux layouts, one filesystem, LUKS or LVM
+on the partition, and it refuses the shrink unless the dump's own figures
+show the data still fits with room to spare (`src/load/fit.rs`,
+`docs/design/layload.md`).  `--fit SRC=PCT` does the same for one source
+disk, by at most PCT percent (1 to 99), and `--fit SRC=fill` without a cap:
+the largest partition fills a bigger disk, or shrinks as far as the data
+lets it on a smaller one.  A disk's own `--fit` wins over `--fit-largest`.
+`--fit SRC=fill-lv` is fill on a bigger disk whose largest partition holds
+LVM (on it, or inside LUKS on it): the new extents all go to one logical
+volume, the root's (else the largest), and its filesystem grows with it.
+
+## Reporting a bug
+
+```
+sudo bko-holt report-bug                       # the last load run, found by itself
+sudo bko-holt report-bug --stderr errors.txt   # with an archiver's saved error output
+sudo bko-holt report-bug -- layout.json --map vda=/dev/sdb   # a load run of your choosing
+```
+
+writes `bko-report-DATE.txt` to attach to an issue
+(https://github.com/mchobbit/backotter/issues/new/choose): the versions of
+bko-holt, restic-bko, rustic-bko, the image (`.disk/backotter.json` on the
+image's root, its boot volume or, on Linux, `/cdrom`), the OS and kernel;
+this system's dump; the last `load` run, which `load` records in
+`/run/bko-holt/last-load.json` (`/var/run/bko-holt/` on systems other than
+Linux; command line, exit status, error output), with the layout it loaded,
+its plan and Problems and the target disks' status; and that directory's
+`log/load.log` and `/var/log/bko-holt/`.  `load` and `dump` point at it when
+they fail.
+
+It's redacted unless `--no-redact` (`src/redact.rs`).  Every hostname,
+machine-id, UUID and GUID (ZFS's too), serial number and WWID, label, user
+name (from /home and Ubuntu's USERDATA datasets), key-file path, MAC address,
+MBR disk signature, hostid, repository and password-file path gets a
+pseudonym, the same one in every form it takes: upper and lower case, with
+and without dashes, md's colon form, device-mapper's doubled dashes, GPT's
+mixed-endian bytes inside EFI load options and boot code.  Sizes, offsets,
+feature flags, partition and filesystem types, kernel device names, models,
+pool, VG and LV names and the topology stay, and so do names that identify
+no one (installers' default hostnames, labels such as EFI or swap0); the
+command prints both lists.  Compressed parts of boot code (GRUB's core.img)
+are left as they are.
+
+The plan in the report is the redacted layout's own, checked against the
+original's: mapped back through the pseudonyms it must be the same, byte for
+byte.  `src/scenarios.rs` checks that for every fake system, and
+`tests/redact_dumps.rs` for real dumps:
+
+```
+BKO_HOLT_DUMPS=/bkoscratch/holttest1d/r3all cargo test --test redact_dumps -- --nocapture
+```
+
+## Recovery keys
+
+`src/recovery.rs` makes and reads a repository's recovery key: 12 words
+from BIP39's English list (`src/bip39-english.txt`, bitcoin/bips' file as
+it is), chosen at random (128 bits from the system's random source and
+BIP39's 4-bit checksum).  The words, in full, lower case and one space
+apart (`recovery::password`, a form that must never change), are the
+password of a second repository key (`rustic key add`): no cryptography of
+our own, and nothing derived from the passphrase.  `recovery::check` reads
+them as people type them back (any case and spacing, the first 4 letters
+of each word) and names what's wrong by position: an unknown word with
+suggestions, the wrong count, or a checksum that doesn't fit.  Nothing uses
+it yet.  `bko-recovery-words` tries it by hand; it is built with bko-holt
+but not shipped (the images take `bko-holt` alone):
+
+```
+bko-recovery-words new
+bko-recovery-words check aban abil able ...   # or the words on standard input
+```
+
+## Building
+
+No dependencies; builds offline with Debian 13's own cargo (1.85):
+
+```
+cargo build --release      # target/release/bko-holt (and bko-recovery-words)
+```
+
+The shipped Linux binary is built on Chopin by
+`testvm/holttest1d/build-holt.sh linux` with rustup's 1.94.1, named in
+`RUSTUP_TOOLCHAIN` (`HOLT_RUST_TOOLCHAIN` changes it), never the host's
+rustup default: that is the Rust the shipped builds have used, so a host
+whose default changes (Chopin's reinstall reset it) still builds the same.
+Holt itself still builds with 1.85 (`rust-version`).  Without that
+toolchain it stops and says how to add it (`rustup toolchain install 1.94.1
+--profile minimal`).  The other systems build with their own packaged Rust,
+1.85 or later.
+
+## Tests
+
+On a Debian 13 machine (the tests say so and fail anywhere else):
+
+```
+cargo test
+```
+
+- Unit tests (`src/`): every parser on synthetic bytes, on real data from
+  BackOtter's hosts (Chopin's EFI variables, the debian13-zfs guest's
+  `zpool.cache` and vdev label in `tests/fixtures/`), and whole fake
+  systems (`src/scenarios.rs`: a directory tree for each machine's /sys,
+  /proc, /dev, /etc and /boot and image files for its disks, laid out as
+  the supported systems' installers and BackOtter's test guests lay real
+  ones out, through the full dump, redaction and plan: boot setups, stacks
+  of LUKS, LVM, md, ZFS and btrfs, and the systems with a boot arm of their
+  own, as the list of supported systems above has them).  `src/load/`: argument parsing, the layout
+  contract, disk mapping and its refusals, `--fit-largest`'s arithmetic and
+  refusals (`src/load/fit.rs`, over every scenario's layout as well), and the
+  commands each stage would run, on fake rescue systems; ostree's
+  boot-stage check and log labeller run on fake restored trees
+  (`src/load/ostree.rs`).
+- `tests/realtools.rs`: images made by mkfs.*, mkswap, cryptsetup, sfdisk
+  and sgdisk, read by both bko-holt and blkid, dumpe2fs, xfs_db, btrfs,
+  cryptsetup and sfdisk; and `--fit-largest`'s own numbers, by applying the
+  sfdisk script and mkfs commands it plans to smaller images and reading the
+  result back (f2fs and NILFS2 too, so it needs f2fs-tools and nilfs-tools).  A missing tool fails its test
+  (`BKO_HOLT_ALLOW_MISSING_TOOLS=1` skips instead).  Needs util-linux,
+  e2fsprogs, xfsprogs, btrfs-progs, dosfstools, exfatprogs, ntfs-3g,
+  jfsutils, cryptsetup-bin, gdisk and xorriso.
+- `tests/cli.rs`: `dump`'s arguments, exit codes, the Debian 13 gate, and a
+  dump of the machine running the tests checked against `lsblk` (run it as
+  root too: then our own superblock reading is what's checked).
+- `tests/load_cli.rs`: `load`'s arguments and exit codes;
+  `tests/json_cli.rs`: the `--json` protocol as a program (docs/design/holt-json.md).
+- `tests/golden_plans.rs`: `load`'s plan of every dump in the corpus
+  (`tests/corpus/GUEST/src.json`, redacted dumps of BackOtter's test guests)
+  against the plan kept beside it (`plan.txt`), and five invariants each
+  plan must keep (`tests/common/invariants.rs`).  A change to load that
+  changes a plan fails it: `BKO_HOLT_GOLDEN=report
+  BKO_HOLT_PLANS_OUT=DIR` writes the new plans and what differs to DIR,
+  `BKO_HOLT_GOLDEN=bless` rewrites the plans that differ (on Linux, in the
+  same commit as the change), and `tests/corpus/README.md` says how the
+  corpus was made and how to read a difference.  Its tests are named
+  `golden_*`: GateTest2 runs the rest with `cargo test -- --skip golden_`
+  and these on their own, in report mode.  `tests/plan_json.rs` holds each plan's `--json`
+  document (`plan.json`) the same way (`BKO_HOLT_JSON_GOLDEN=bless`).
+- `tests/bs2_plan.rs`: BackShot2's tier 0 (docs/design/backshot2.md), each
+  drifted layout planned and held to the same invariants; a no-op unless
+  `BS2_PLAN_JOBS` names a file of jobs (results to `BS2_PLAN_OUT`).
+- `tests/corpus_build.rs` (ignored by default): builds the corpus from raw
+  dumps, `BKO_HOLT_CORPUS_RAW` to `BKO_HOLT_CORPUS_OUT`, on the host that
+  holds them (`tests/corpus/README.md`, "Rebuilding it").
+- `tests/readme.rs`: this README's list of supported systems against
+  `src/osrel.rs`, and that it names each command.
+- `src/recovery.rs`: BIP39's published test vectors (128-bit entropy), round
+  trips, abbreviations, every problem by position, and what a one-word
+  mistake can get past; `tests/recovery_cli.rs`: `bko-recovery-words`.
+- `src/redact.rs`, `src/bugreport.rs`: the redaction, and the report.
+  `tests/redact_dumps.rs` checks real dumps when BKO_HOLT_DUMPS names a
+  directory of them (each `src.json` under it; BKO_HOLT_DUMPS_ALL=1 takes
+  every `*.json`).
+- `tests/root_stack.rs` (ignored by default): builds md RAID1 + LUKS2 + LVM
+  + ext4/XFS and a ZFS mirror on loop devices and checks the dump against
+  mdadm, cryptsetup, lvs and zpool.  It changes the running system, so run
+  it as root in a throwaway guest, a `vm-run --snapshot --memory 3072` of
+  testvm's debian13-zfs, with the test binary and `bko-holt` copied in and
+  mdadm, cryptsetup, lvm2, xfsprogs and dosfstools installed (last passed
+  2026-11-07, bko-holt 0.2.3):
+
+  ```
+  BKO_HOLT_BIN=/root/bko-holt ./root_stack-* --ignored --test-threads 1
+  ```
+
+  `BKO_HOLT_BIN` also lets `tests/cli.rs` and `tests/load_cli.rs` run
+  outside the build tree.
+
+`BKO_HOLT_TEST_TMP` moves the tests' scratch files (default `$TMPDIR`);
+`SOURCE_DATE_EPOCH` fixes the report's timestamp.
+
+Whole machines are tested by `testvm/holttest1d/` (HoltTest1D).
+
+## License
+
+GPL-3.0-or-later (`LICENSE`, a copy of the top-level one, so the crate builds
+from `holt/` alone).  The binary carries the text: `bko-holt --license`.

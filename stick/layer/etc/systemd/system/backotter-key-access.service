@@ -1,0 +1,26 @@
+[Unit]
+Description=BackOtter remote access by the SSH keys on the stick, if it has any
+After=local-fs.target network.target
+# The consoles (and so bko-rescue) start only once the copy of the stick's
+# settings in RAM is made (docs/design/rescue-ram.md, L3).
+# ttyAMA0: the arm64 image's serial console (make-img.sh).
+# plymouth-quit.service: on a splash boot the splash stays up while the copy
+# runs, rather than a dark text VT (docs/design/plymouth.md, "Hand-off to the
+# console on tty1"); on a boot without "splash" that unit is skipped, and the
+# order is harmless.  The initrd's splash watchdog (make-img.sh,
+# stick/initrd), which kills a plymouthd still running at 240 s of uptime,
+# allows for the 180 s below.
+Before=getty@tty1.service serial-getty@ttyS0.service serial-getty@ttyAMA0.service plymouth-quit.service
+ConditionPathIsMountPoint=/cdrom
+
+[Service]
+Type=oneshot
+# A oneshot's start has no time limit by default, and the consoles wait for
+# it (Before= above): a stick that hangs the mount or the copy fails the unit
+# after this, and the consoles start without the copy.
+TimeoutStartSec=180
+RemainAfterExit=yes
+ExecStart=/usr/lib/backotter/key-access
+
+[Install]
+WantedBy=multi-user.target

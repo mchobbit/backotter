@@ -1,0 +1,72 @@
+#!/bin/sh
+# BackShot1's FreeBSD lane (docs/design/freebsd-bs1.md, D5): is the stick's
+# tool root whole?  POSIX sh, as the stick has no bash: it runs before the
+# tool root's bash does.
+#
+#   bs1-tools-check DIR      exit 0 if DIR (the lane drive's
+#                            backshot1/freebsd/tools) is what bs1-tools
+#                            built: its manifest, DIR/BS1-TOOLS, of this
+#                            format and whole ("end N" after N entries);
+#                            every file it lists there, of its size; every
+#                            link pointing where it did; and every base
+#                            library the root needs present here.  Else
+#                            say why on stderr and exit 1
+#
+# bs1-tools writes the manifest, last, and installs DIR by rename, so a
+# missing or short manifest is an interrupted build or copy.  Files beyond
+# the manifest's are let be.  Sizes, not hashes: this runs before every step
+# on the stick, and a truncated copy changes the size.
+
+set -u
+export LC_ALL=C
+# The manifest's format: bs1-tools's FORMAT (test_bs1_tools.py holds them
+# equal).
+FORMAT=1
+# BS1_TOOLS_SYSROOT: the unit tests' fake base (test_bs1_tools.py).
+SYSROOT=${BS1_TOOLS_SYSROOT:-}
+
+dir=${1:?usage: bs1-tools-check DIR}
+m=$dir/BS1-TOOLS
+fail() {
+    echo "bs1-tools-check: the stick's tool root $dir $*: on the installed system, \`backshot1 tools\` builds it again (bash and python3, by pkg; the stick can't)" >&2
+    exit 1
+}
+
+[ -d "$dir" ] || fail "is missing"
+[ -f "$m" ] || fail "has no manifest (BS1-TOOLS): a build or copy that didn't finish, or one from before bs1-tools"
+read -r word format <"$m" || fail "has an empty manifest"
+[ "$word" = bs1-tools ] || fail "has a manifest that isn't bs1-tools's"
+[ "$format" = "$FORMAT" ] || fail "is of format $format, and this wants $FORMAT"
+n=$(awk '$1 == "f" || $1 == "l" { n++ } END { print n + 0 }' "$m")
+end=$(awk 'END { if ($1 == "end") print $2 }' "$m")
+[ "$end" = "$n" ] || fail "has a manifest cut short (${end:-no} end, $n entries)"
+[ "$n" -gt 0 ] || fail "lists nothing"
+
+# Base: what the root's binaries need from the system, as the stick's base
+# must have it (the stick and the install share the memstick's base, D6).
+miss=$(awk '$1 == "base" { print $2 }' "$m" | while read -r p; do
+    [ -e "$SYSROOT$p" ] || echo "$p"
+done)
+[ -z "$miss" ] || fail "needs base libraries this system hasn't: $(echo "$miss" | tr '\n' ' ')(built for another FreeBSD)"
+
+# Files: "f SIZE PATH", PATH under DIR, no blanks.  wc -c of a regular file
+# is its size (fstat), so this reads no file through.  A missing one makes
+# wc complain and leaves its line out.
+have=$(cd "$dir" && awk '$1 == "f" { print $3 }' BS1-TOOLS | xargs wc -c 2>/dev/null | awk '$2 != "total" { print $1, $2 }')
+short=$({ printf '%s\n' "$have"; echo --; awk '$1 == "f" { print $2, $3 }' "$m"; } |
+    awk 'past { if (!($0 in h)) print $2; next } $0 == "--" { past = 1; next } { h[$0] = 1 }')
+if [ -n "$short" ]; then
+    k=$(echo "$short" | wc -l | tr -d ' ')
+    fail "is incomplete: $k file(s) missing or of another size, first $(echo "$short" | head -n 1)"
+fi
+
+# Links: "l TARGET PATH".
+bad=$(awk '$1 == "l" { print $2, $3 }' "$m" | while read -r t p; do
+    [ -L "$dir/$p" ] && [ "$(readlink "$dir/$p")" = "$t" ] || echo "$p"
+done)
+[ -z "$bad" ] || fail "is incomplete: link(s) $(echo "$bad" | tr '\n' ' ')missing or changed"
+
+for x in usr/local/bin/bash usr/local/bin/python3; do
+    [ -x "$dir/$x" ] || fail "has no runnable $x"
+done
+exit 0

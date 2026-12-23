@@ -1,0 +1,4292 @@
+{
+ "cells": [
+  {
+   "cell": "holt:aerynos",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "f9fa5800fef37ce3d9fd0113199bb679f643b0c6e058aadefb88281b4d23b6ed",
+   "keys": {
+    "chopin": "f9fa5800fef37ce3d9fd0113199bb679f643b0c6e058aadefb88281b4d23b6ed",
+    "cinqcent": "f9fa5800fef37ce3d9fd0113199bb679f643b0c6e058aadefb88281b4d23b6ed"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000225Z-00000091",
+    "key": "6bdda03d2b5fe23a4897ce0906f1e26c5d0a9ec6e5b5fcc543355bdeb0cce3ea",
+    "t": "2026-11-07T00:02:25Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000225Z-00000091"
+  },
+  {
+   "cell": "holt:alpine324",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "0b64186ff75f912d98b5a0af9e6a3b88d2702cfd0ad5409e2ff9a20b42f5cd4f",
+   "keys": {
+    "chopin": "0b64186ff75f912d98b5a0af9e6a3b88d2702cfd0ad5409e2ff9a20b42f5cd4f",
+    "cinqcent": "0b64186ff75f912d98b5a0af9e6a3b88d2702cfd0ad5409e2ff9a20b42f5cd4f"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000226Z-00000092",
+    "key": "5293399529261e835547b7cdcdfa132250e80de630a6970423766e6ee34fe7d3",
+    "t": "2026-11-07T00:02:26Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000226Z-00000092"
+  },
+  {
+   "cell": "holt:alpine325",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "6bd5fb8856fe2e56a65a3a082877d5a7ba40e044ddf64f8c940cc36e066a89d2",
+   "keys": {
+    "chopin": "6bd5fb8856fe2e56a65a3a082877d5a7ba40e044ddf64f8c940cc36e066a89d2",
+    "cinqcent": "6bd5fb8856fe2e56a65a3a082877d5a7ba40e044ddf64f8c940cc36e066a89d2"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000227Z-00000093",
+    "key": "f3f5b5e1f2fb45809266b2fbe36de4b9d9316096425e2fd89c834efa74074264",
+    "t": "2026-11-07T00:02:27Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000227Z-00000093"
+  },
+  {
+   "cell": "holt:alpinebsd",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "32818529410a6c0f2961c42bef0fcab0bc85236db3e5dc50ee60b766eb43d430",
+   "keys": {
+    "chopin": "32818529410a6c0f2961c42bef0fcab0bc85236db3e5dc50ee60b766eb43d430",
+    "cinqcent": "32818529410a6c0f2961c42bef0fcab0bc85236db3e5dc50ee60b766eb43d430"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000228Z-00000094",
+    "key": "a2fc26cd4b99cf271c1bbf05c39c1e2f375f0b95ced3c7562499ec1261b1d863",
+    "t": "2026-11-07T00:02:28Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000228Z-00000094"
+  },
+  {
+   "cell": "holt:anduinos2",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "3ad98965c7e4f7620e128e284ec903793c37c8a981bc8497012c6758bcbcb812",
+   "keys": {
+    "chopin": "3ad98965c7e4f7620e128e284ec903793c37c8a981bc8497012c6758bcbcb812",
+    "cinqcent": "3ad98965c7e4f7620e128e284ec903793c37c8a981bc8497012c6758bcbcb812"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000229Z-00000095",
+    "key": "e13297ac132f0168eeba1575b1d8210c85b5231fbd4c4ebd203a9e48ba22ed05",
+    "t": "2026-11-07T00:02:29Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000229Z-00000095"
+  },
+  {
+   "cell": "holt:arch",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "661ddca38327a44f1d12b0ca6fe65dd16607da43eeee421906d6b5c9f090f6ac",
+   "keys": {
+    "chopin": "661ddca38327a44f1d12b0ca6fe65dd16607da43eeee421906d6b5c9f090f6ac",
+    "cinqcent": "661ddca38327a44f1d12b0ca6fe65dd16607da43eeee421906d6b5c9f090f6ac"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000230Z-00000096",
+    "key": "523041bc78d89a9e9e767a25430c2120d28e6049ea01cd1d69ac5176e27b1a1b",
+    "t": "2026-11-07T00:02:30Z"
+   },
+   "part": null,
+   "reasons": [
+    "golden plan changed (format)"
+   ],
+   "rep": null,
+   "rule": "holt:plan-diff",
+   "running": null,
+   "status": "due",
+   "via": null
+  },
+  {
+   "cell": "holt:artix-dinit",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "e45b15db65a86e053c03d932dd46b8b3e0c93bea508da8081081b0e09e976a4e",
+   "keys": {
+    "chopin": "e45b15db65a86e053c03d932dd46b8b3e0c93bea508da8081081b0e09e976a4e",
+    "cinqcent": "e45b15db65a86e053c03d932dd46b8b3e0c93bea508da8081081b0e09e976a4e"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000231Z-00000097",
+    "key": "03fce0673029d8497912a26299e98c9cbf37a67736324e269daaedaed96e0ac5",
+    "t": "2026-11-07T00:02:31Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000231Z-00000097"
+  },
+  {
+   "cell": "holt:artix-s6",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "b4b451d2f85cf60b78369c92031775bd660ab6d9f3a5774644e1b2c04f228a1e",
+   "keys": {
+    "chopin": "b4b451d2f85cf60b78369c92031775bd660ab6d9f3a5774644e1b2c04f228a1e",
+    "cinqcent": "b4b451d2f85cf60b78369c92031775bd660ab6d9f3a5774644e1b2c04f228a1e"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000232Z-00000098",
+    "key": "e2520bdf96b0adbb3c5482b2138d51d7808219429345563939e342e845ad8b5a",
+    "t": "2026-11-07T00:02:32Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000232Z-00000098"
+  },
+  {
+   "cell": "holt:biglinux",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "b7c4b6451b31ff300a92854a75e1d50f95fce16b92634851a0fecf7f09b406c3",
+   "keys": {
+    "chopin": "b7c4b6451b31ff300a92854a75e1d50f95fce16b92634851a0fecf7f09b406c3",
+    "cinqcent": "b7c4b6451b31ff300a92854a75e1d50f95fce16b92634851a0fecf7f09b406c3"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000233Z-00000099",
+    "key": "3e10f0086a8ca7de4bc3d66536c60b62887c6d0efd98eaa9c1496a85a9f0a572",
+    "t": "2026-11-07T00:02:33Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000233Z-00000099"
+  },
+  {
+   "cell": "holt:cachyos",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "be1f8ca6561d8de30dc1496177c235871ca7c2ed7a4be5e4dd00d1fdda6c8f1a",
+   "keys": {
+    "chopin": "be1f8ca6561d8de30dc1496177c235871ca7c2ed7a4be5e4dd00d1fdda6c8f1a",
+    "cinqcent": "be1f8ca6561d8de30dc1496177c235871ca7c2ed7a4be5e4dd00d1fdda6c8f1a"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000234Z-0000009a",
+    "key": "b8a1d695ac82ec0c03e66c40a61df355a26f99186ebce9e940071debf28cc5de",
+    "t": "2026-11-07T00:02:34Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000234Z-0000009a"
+  },
+  {
+   "cell": "holt:cachyos-zfs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "3f98882e7d5bc299dcf1be6a6c01273179937a1e92e20792fedc470ce5e77d91",
+   "keys": {
+    "chopin": "3f98882e7d5bc299dcf1be6a6c01273179937a1e92e20792fedc470ce5e77d91",
+    "cinqcent": "3f98882e7d5bc299dcf1be6a6c01273179937a1e92e20792fedc470ce5e77d91"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000235Z-0000009b",
+    "key": "1a98b539bd354be9efc62fce8f28774fc2586f07cbda56ac4f6f664e9adef10f",
+    "t": "2026-11-07T00:02:35Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000235Z-0000009b"
+  },
+  {
+   "cell": "holt:chimera",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "688ca7ba1d99b1f25224ae1b279f61b4ec3014c7ce9e5192d25fcbfc92b6c288",
+   "keys": {
+    "chopin": "688ca7ba1d99b1f25224ae1b279f61b4ec3014c7ce9e5192d25fcbfc92b6c288",
+    "cinqcent": "688ca7ba1d99b1f25224ae1b279f61b4ec3014c7ce9e5192d25fcbfc92b6c288"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000236Z-0000009c",
+    "key": "f53a784cfd96bb80a0aa35dd9f18f65847cb8ea9165188192b07d3a39a4dd24a",
+    "t": "2026-11-07T00:02:36Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000236Z-0000009c"
+  },
+  {
+   "cell": "holt:chimera-uefi",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "119773008e3457a82899ce9220dfbc3c681b9b5a8705790c1fadfc6068756c0d",
+   "keys": {
+    "chopin": "119773008e3457a82899ce9220dfbc3c681b9b5a8705790c1fadfc6068756c0d",
+    "cinqcent": "119773008e3457a82899ce9220dfbc3c681b9b5a8705790c1fadfc6068756c0d"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000237Z-0000009d",
+    "key": "6474b021b7cc15169e4bcf1daa042e7d152a1523a64529b1ba58648986ccaf3b",
+    "t": "2026-11-07T00:02:37Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000237Z-0000009d"
+  },
+  {
+   "cell": "holt:chimera-zfs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "4949ecba7fff950d2f925af730e6d12066a10400eb9318ac8b37aa3ed07aaa85",
+   "keys": {
+    "chopin": "4949ecba7fff950d2f925af730e6d12066a10400eb9318ac8b37aa3ed07aaa85",
+    "cinqcent": "4949ecba7fff950d2f925af730e6d12066a10400eb9318ac8b37aa3ed07aaa85"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000238Z-0000009e",
+    "key": "58016071139da46fef783432f272dea54fb8cd2938b2f6d92673e53e9ddb56f4",
+    "t": "2026-11-07T00:02:38Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000238Z-0000009e"
+  },
+  {
+   "cell": "holt:debian12",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "011e889b00270136a59f7054d766140f4e129522b6c91af963117e74f7c0989e",
+   "keys": {
+    "chopin": "011e889b00270136a59f7054d766140f4e129522b6c91af963117e74f7c0989e",
+    "cinqcent": "011e889b00270136a59f7054d766140f4e129522b6c91af963117e74f7c0989e"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000239Z-0000009f",
+    "key": "1ec42fa1fdf491c00886e5c14bd6afcc44fe097b318195a6c95fbab986953a64",
+    "t": "2026-11-07T00:02:39Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000239Z-0000009f"
+  },
+  {
+   "cell": "holt:debian13",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "c3caebde0048aaf3d73ca2d279de45dde854998478c9c8e2bf2e71e2efd465b8",
+   "keys": {
+    "chopin": "c3caebde0048aaf3d73ca2d279de45dde854998478c9c8e2bf2e71e2efd465b8",
+    "cinqcent": "c3caebde0048aaf3d73ca2d279de45dde854998478c9c8e2bf2e71e2efd465b8"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000240Z-000000a0",
+    "key": "23c1c1e986c4211d54cd2555333a5439b4ccff3d21e5459fa71cc4f73435e292",
+    "t": "2026-11-07T00:02:40Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000240Z-000000a0"
+  },
+  {
+   "cell": "holt:debian13-4kn",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "8d03d56744c64116a6f22bcd79d4e82758b071fa906abf9599e21c66760b1511",
+   "keys": {
+    "chopin": "8d03d56744c64116a6f22bcd79d4e82758b071fa906abf9599e21c66760b1511",
+    "cinqcent": "8d03d56744c64116a6f22bcd79d4e82758b071fa906abf9599e21c66760b1511"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000241Z-000000a1",
+    "key": "65918eb43dbd63760bb9c3371c17798c14d9d8316b294628c8ee8124cf2a6b79",
+    "t": "2026-11-07T00:02:41Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000241Z-000000a1"
+  },
+  {
+   "cell": "holt:debian13-hostile",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "1330da496be8d6abd7048ad23384f3d04ffb2ef80c1f97a73d3da84c3882978d",
+   "keys": {
+    "chopin": "1330da496be8d6abd7048ad23384f3d04ffb2ef80c1f97a73d3da84c3882978d",
+    "cinqcent": "1330da496be8d6abd7048ad23384f3d04ffb2ef80c1f97a73d3da84c3882978d"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000242Z-000000a2",
+    "key": "c21f2d31d0d7f08c91edc9b7bac6d1335b52c4458291ce7b26abf86d8523144f",
+    "t": "2026-11-07T00:02:42Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000242Z-000000a2"
+  },
+  {
+   "cell": "holt:debian13-stack",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "84fe0cb9f857774fb9561f40cfde9df2afb5b631c611758749d663316d662d66",
+   "keys": {
+    "chopin": "84fe0cb9f857774fb9561f40cfde9df2afb5b631c611758749d663316d662d66",
+    "cinqcent": "84fe0cb9f857774fb9561f40cfde9df2afb5b631c611758749d663316d662d66"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000243Z-000000a3",
+    "key": "4a4bb8540f890a86b7fb2aa44090f8e0ff78523c281d89f535eef7eb997ddd85",
+    "t": "2026-11-07T00:02:43Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000243Z-000000a3"
+  },
+  {
+   "cell": "holt:debian13-zfs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "af6fafb777d28a0dc37305d832736d81211280e80db53a4e04b3cc01d58c7ca1",
+   "keys": {
+    "chopin": "af6fafb777d28a0dc37305d832736d81211280e80db53a4e04b3cc01d58c7ca1",
+    "cinqcent": "af6fafb777d28a0dc37305d832736d81211280e80db53a4e04b3cc01d58c7ca1"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000244Z-000000a4",
+    "key": "f38135ee414b986561004a2584bb276860cf3732ea34d8ecdacc909490efe808",
+    "t": "2026-11-07T00:02:44Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000244Z-000000a4"
+  },
+  {
+   "cell": "holt:debian14",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "dcfdc939970f5bafd833533d3e3bcf74379bc699758bee495a6296a019d050b4",
+   "keys": {
+    "chopin": "dcfdc939970f5bafd833533d3e3bcf74379bc699758bee495a6296a019d050b4",
+    "cinqcent": "dcfdc939970f5bafd833533d3e3bcf74379bc699758bee495a6296a019d050b4"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000245Z-000000a5",
+    "key": "76e3ce79abf34914c2dc57569c462f171770c3378714ac083040b7a70643db0c",
+    "t": "2026-11-07T00:02:45Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000245Z-000000a5"
+  },
+  {
+   "cell": "holt:deepin25",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "6c8be698cfea414f5c7416e5c9a8b7407b63a0e50ca26e9f4eb0e60fc3bcfec2",
+   "keys": {
+    "chopin": "6c8be698cfea414f5c7416e5c9a8b7407b63a0e50ca26e9f4eb0e60fc3bcfec2",
+    "cinqcent": "6c8be698cfea414f5c7416e5c9a8b7407b63a0e50ca26e9f4eb0e60fc3bcfec2"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000246Z-000000a6",
+    "key": "70ee69312d7231e905634b72dc4b40d6928d4def857977b3856baeced3fed986",
+    "t": "2026-11-07T00:02:46Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000246Z-000000a6"
+  },
+  {
+   "cell": "holt:devuan6",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "e5594e96886e7fe1b8bf0b7644b2e447a5d60ff83d4f58d591b35adfdf68d0d8",
+   "keys": {
+    "chopin": "e5594e96886e7fe1b8bf0b7644b2e447a5d60ff83d4f58d591b35adfdf68d0d8",
+    "cinqcent": "e5594e96886e7fe1b8bf0b7644b2e447a5d60ff83d4f58d591b35adfdf68d0d8"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000247Z-000000a7",
+    "key": "8ee403f277e0fe4e6e0453fd416990d5096c07cd0f069c7b62550632d95ebcb0",
+    "t": "2026-11-07T00:02:47Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000247Z-000000a7"
+  },
+  {
+   "cell": "holt:dragonfly6",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "3214e3c72deaa49b37e14b9a0af81f62a979ae0a3131c3f642676d7a646ec80a",
+   "keys": {
+    "chopin": "3214e3c72deaa49b37e14b9a0af81f62a979ae0a3131c3f642676d7a646ec80a",
+    "cinqcent": "3214e3c72deaa49b37e14b9a0af81f62a979ae0a3131c3f642676d7a646ec80a"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000248Z-000000a8",
+    "key": "d945f78fe690c351667d5d57d7e2f7d3385d30c7fa343a6cac5d0504f44bd02b",
+    "t": "2026-11-07T00:02:48Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000248Z-000000a8"
+  },
+  {
+   "cell": "holt:elementary8",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "9a96e5f8204b23a003531990de8f2fc42dda45c4d0066ebac54cbdcc71ea027f",
+   "keys": {
+    "chopin": "9a96e5f8204b23a003531990de8f2fc42dda45c4d0066ebac54cbdcc71ea027f",
+    "cinqcent": "9a96e5f8204b23a003531990de8f2fc42dda45c4d0066ebac54cbdcc71ea027f"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000249Z-000000a9",
+    "key": "4102611905ee335a4d0ceda8e67d16c458dc21defc3a21b345eca2057cb62b66",
+    "t": "2026-11-07T00:02:49Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000249Z-000000a9"
+  },
+  {
+   "cell": "holt:elementary8-luks",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "b03d1bf8d9b3c062930ae5d429572d5c20edac45e035ee0f9b03376c1c5f247a",
+   "keys": {
+    "chopin": "b03d1bf8d9b3c062930ae5d429572d5c20edac45e035ee0f9b03376c1c5f247a",
+    "cinqcent": "b03d1bf8d9b3c062930ae5d429572d5c20edac45e035ee0f9b03376c1c5f247a"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000250Z-000000aa",
+    "key": "93724e95037e355e3a47a1c5ce78c3358d1ef36420eb612d8ee9756dd32c3bb6",
+    "t": "2026-11-07T00:02:50Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000250Z-000000aa"
+  },
+  {
+   "cell": "holt:endeavouros",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "580d78310d117c1a65464e03a3400be77aac48463cc4019c18fa85bf90dd676b",
+   "keys": {
+    "chopin": "580d78310d117c1a65464e03a3400be77aac48463cc4019c18fa85bf90dd676b",
+    "cinqcent": "580d78310d117c1a65464e03a3400be77aac48463cc4019c18fa85bf90dd676b"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000251Z-000000ab",
+    "key": "e567fa94d62d67fd2da9e2127a410fef7f6e3b62691df72c6e383d870b2bda70",
+    "t": "2026-11-07T00:02:51Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000251Z-000000ab"
+  },
+  {
+   "cell": "holt:endeavouros-grub",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "b30fc3272a03b3dd037806d50c29ace97994bae2e4354363c4d833b3814625c1",
+   "keys": {
+    "chopin": "b30fc3272a03b3dd037806d50c29ace97994bae2e4354363c4d833b3814625c1",
+    "cinqcent": "b30fc3272a03b3dd037806d50c29ace97994bae2e4354363c4d833b3814625c1"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000252Z-000000ac",
+    "key": "5ee324d0794576dfd544c7fd31ccc7dbd65a76b375294ac9677020514963843d",
+    "t": "2026-11-07T00:02:52Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000252Z-000000ac"
+  },
+  {
+   "cell": "holt:fedora44",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "d529b50ce71658103855f72e9c7e6b65d68c2586f512ac72110ae3c938c6bccb",
+   "keys": {
+    "chopin": "d529b50ce71658103855f72e9c7e6b65d68c2586f512ac72110ae3c938c6bccb",
+    "cinqcent": "d529b50ce71658103855f72e9c7e6b65d68c2586f512ac72110ae3c938c6bccb"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000253Z-000000ad",
+    "key": "c77481bbb1f243cacadf0241cd0dcb5d18ce892c98c43787f69b34bb538c749c",
+    "t": "2026-11-07T00:02:53Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000253Z-000000ad"
+  },
+  {
+   "cell": "holt:fedora44-raid",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "ba56364388f4e079ab0bea75340104ce0c46dd557ff3a2904dc075fd81a677d8",
+   "keys": {
+    "chopin": "ba56364388f4e079ab0bea75340104ce0c46dd557ff3a2904dc075fd81a677d8",
+    "cinqcent": "ba56364388f4e079ab0bea75340104ce0c46dd557ff3a2904dc075fd81a677d8"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000254Z-000000ae",
+    "key": "6ca83424cf5b9285e6da50a73136d6f378a8e034f47a52a103ad9efbff1ff074",
+    "t": "2026-11-07T00:02:54Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000254Z-000000ae"
+  },
+  {
+   "cell": "holt:fedora44-uefi",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "9fc547c3a4cce4c748654211065dd0b0cd396c838b070722d23694c2bfa1ca33",
+   "keys": {
+    "chopin": "9fc547c3a4cce4c748654211065dd0b0cd396c838b070722d23694c2bfa1ca33",
+    "cinqcent": "9fc547c3a4cce4c748654211065dd0b0cd396c838b070722d23694c2bfa1ca33"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000255Z-000000af",
+    "key": "d5222ab6197a8ba2199e236f5bf49bb09beae97f51f3b32e718d280f06318e73",
+    "t": "2026-11-07T00:02:55Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000255Z-000000af"
+  },
+  {
+   "cell": "holt:freebsd14",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "8c10b2781e2817423af0b39ff16bf3c83fa20dab9d27b8d3de93957a5d9fd56f",
+   "keys": {
+    "chopin": "8c10b2781e2817423af0b39ff16bf3c83fa20dab9d27b8d3de93957a5d9fd56f",
+    "cinqcent": "8c10b2781e2817423af0b39ff16bf3c83fa20dab9d27b8d3de93957a5d9fd56f"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000256Z-000000b0",
+    "key": "1d7ea1562fb2301483df5bbc95aaa5972986710c1489c1bcb567020ba4910336",
+    "t": "2026-11-07T00:02:56Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000256Z-000000b0"
+  },
+  {
+   "cell": "holt:freebsd15",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "d54a852cdb3af7d57d9c820318562cd862795ef8cbc93d8c9d85177a9a6277ea",
+   "keys": {
+    "chopin": "d54a852cdb3af7d57d9c820318562cd862795ef8cbc93d8c9d85177a9a6277ea",
+    "cinqcent": "d54a852cdb3af7d57d9c820318562cd862795ef8cbc93d8c9d85177a9a6277ea"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000257Z-000000b1",
+    "key": "866e3a255d29c79dca83f0a9e4f9699738d8d665f1033989762037342d18fd8f",
+    "t": "2026-11-07T00:02:57Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000257Z-000000b1"
+  },
+  {
+   "cell": "holt:freebsd15-geli",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "cc61c15859ea7eab5b67ae886940f3125527b1131070b1e9674407f3776c9315",
+   "keys": {
+    "chopin": "cc61c15859ea7eab5b67ae886940f3125527b1131070b1e9674407f3776c9315",
+    "cinqcent": "cc61c15859ea7eab5b67ae886940f3125527b1131070b1e9674407f3776c9315"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000258Z-000000b2",
+    "key": "5dc7afbc792c30d0a6a98636284d7e91e5d6cb22d5381d9d52d3496d8164bf2e",
+    "t": "2026-11-07T00:02:58Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000258Z-000000b2"
+  },
+  {
+   "cell": "holt:freebsd15-geli-bios",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "fd5d8889000a76ed1fe9e7ac5c54550ca6d162ba87275348bd7cd07449c083ad",
+   "keys": {
+    "chopin": "fd5d8889000a76ed1fe9e7ac5c54550ca6d162ba87275348bd7cd07449c083ad",
+    "cinqcent": "fd5d8889000a76ed1fe9e7ac5c54550ca6d162ba87275348bd7cd07449c083ad"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000259Z-000000b3",
+    "key": "a1be90e991fc7e75dfe308c23666f4f8f936ca354b2420e6401ecbf81384a957",
+    "t": "2026-11-07T00:02:59Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000259Z-000000b3"
+  },
+  {
+   "cell": "holt:freebsd15-geli-ufs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "e02060fa7bbff9c383f301cf2f277e0f15c3c10db5251bafced08f6a1fc10df6",
+   "keys": {
+    "chopin": "e02060fa7bbff9c383f301cf2f277e0f15c3c10db5251bafced08f6a1fc10df6",
+    "cinqcent": "e02060fa7bbff9c383f301cf2f277e0f15c3c10db5251bafced08f6a1fc10df6"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000300Z-000000b4",
+    "key": "d11139787d798a8192dada95682f4db5e883b810caa1931646f9cfb866fc0976",
+    "t": "2026-11-07T00:03:00Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000300Z-000000b4"
+  },
+  {
+   "cell": "holt:freebsd15-mirror",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "292ce3c1d520673343e63e89e0d9adac702ebe8806c629ff0f117f6ff175c483",
+   "keys": {
+    "chopin": "292ce3c1d520673343e63e89e0d9adac702ebe8806c629ff0f117f6ff175c483",
+    "cinqcent": "292ce3c1d520673343e63e89e0d9adac702ebe8806c629ff0f117f6ff175c483"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000301Z-000000b5",
+    "key": "5b7573427aadd515e32cc35fde231e68b8a6749b429b022a0703d037fe9d2594",
+    "t": "2026-11-07T00:03:01Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000301Z-000000b5"
+  },
+  {
+   "cell": "holt:garuda",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "d67ef88b73af56e19cbb17efb28de30aff01f02ca5279aec576543de22a3bcbc",
+   "keys": {
+    "chopin": "d67ef88b73af56e19cbb17efb28de30aff01f02ca5279aec576543de22a3bcbc",
+    "cinqcent": "d67ef88b73af56e19cbb17efb28de30aff01f02ca5279aec576543de22a3bcbc"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000302Z-000000b6",
+    "key": "f2d1bd819323aab762adeabad38fd96342b65f8f4249b8f3124f3bb3a7ae2ea4",
+    "t": "2026-11-07T00:03:02Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000302Z-000000b6"
+  },
+  {
+   "cell": "holt:gentoo",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "4526a928cef0204ac815b7947de364d82ecc54dcdef81cf88188cb7915339b07",
+   "keys": {
+    "chopin": "4526a928cef0204ac815b7947de364d82ecc54dcdef81cf88188cb7915339b07",
+    "cinqcent": "4526a928cef0204ac815b7947de364d82ecc54dcdef81cf88188cb7915339b07"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000303Z-000000b7",
+    "key": "e3682e54ada9d0ef70edb2fa2305022737461f6441866ddbfa9ee403f74b9f2b",
+    "t": "2026-11-07T00:03:03Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000303Z-000000b7"
+  },
+  {
+   "cell": "holt:gentoo-btrfs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "106b363c61ba503294a3c833166e60bf88124a163f30c4dfd03bd01055bb3f1d",
+   "keys": {
+    "chopin": "106b363c61ba503294a3c833166e60bf88124a163f30c4dfd03bd01055bb3f1d",
+    "cinqcent": "106b363c61ba503294a3c833166e60bf88124a163f30c4dfd03bd01055bb3f1d"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000304Z-000000b8",
+    "key": "dc2307d2278a1dc59835cf14944fb049ec7e61d2c7b2e22d262405cf5d54d9a9",
+    "t": "2026-11-07T00:03:04Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000304Z-000000b8"
+  },
+  {
+   "cell": "holt:gentoo-luks",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "8ef249a4f3c5e7a48c0f97b8524a210d8c4d7dc4ac3a88f3bab588e0f7e3bf76",
+   "keys": {
+    "chopin": "8ef249a4f3c5e7a48c0f97b8524a210d8c4d7dc4ac3a88f3bab588e0f7e3bf76",
+    "cinqcent": "8ef249a4f3c5e7a48c0f97b8524a210d8c4d7dc4ac3a88f3bab588e0f7e3bf76"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000305Z-000000b9",
+    "key": "a3f361c02f169fa185f78b0cf00441c482ac654440abcab628de6ce41a1deece",
+    "t": "2026-11-07T00:03:05Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000305Z-000000b9"
+  },
+  {
+   "cell": "holt:gentoo-sdboot",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "b7e61edb5eae523420bad9a56aab859fdaeaeb45aa1fa731d25de4843e002368",
+   "keys": {
+    "chopin": "b7e61edb5eae523420bad9a56aab859fdaeaeb45aa1fa731d25de4843e002368",
+    "cinqcent": "b7e61edb5eae523420bad9a56aab859fdaeaeb45aa1fa731d25de4843e002368"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000306Z-000000ba",
+    "key": "18921776906ed858a3e5eae24c042fcc860351a3916ed05fb77d59f1e979f2db",
+    "t": "2026-11-07T00:03:06Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000306Z-000000ba"
+  },
+  {
+   "cell": "holt:gentoo-systemd",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "20dab7b746fdb4b62e4aaaf9d41a447054c729e5479bf9e2c6b92777aeb2b79c",
+   "keys": {
+    "chopin": "20dab7b746fdb4b62e4aaaf9d41a447054c729e5479bf9e2c6b92777aeb2b79c",
+    "cinqcent": "20dab7b746fdb4b62e4aaaf9d41a447054c729e5479bf9e2c6b92777aeb2b79c"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000307Z-000000bb",
+    "key": "cd2150cb58ec722cb3514ace2c6f111cc4e8ba28a44a6b0043d21b033b2f4d33",
+    "t": "2026-11-07T00:03:07Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000307Z-000000bb"
+  },
+  {
+   "cell": "holt:gentoo-ugrd",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "6b5e5b293167152dd8b8ed95150e03ea1c8e55a8ad1108417d165355b4274de6",
+   "keys": {
+    "chopin": "6b5e5b293167152dd8b8ed95150e03ea1c8e55a8ad1108417d165355b4274de6",
+    "cinqcent": "6b5e5b293167152dd8b8ed95150e03ea1c8e55a8ad1108417d165355b4274de6"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000308Z-000000bc",
+    "key": "4f53c3ecd60435a76c5870d3a5a6089e7bd9b3aaf94b5d90dbb7adbed0e1c56c",
+    "t": "2026-11-07T00:03:08Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000308Z-000000bc"
+  },
+  {
+   "cell": "holt:gentoo-uki",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "087bcf8ae59fa6e8cbf37a7e2bed902cb4cf824c6bc4ba999537d98ccd06b3aa",
+   "keys": {
+    "chopin": "087bcf8ae59fa6e8cbf37a7e2bed902cb4cf824c6bc4ba999537d98ccd06b3aa",
+    "cinqcent": "087bcf8ae59fa6e8cbf37a7e2bed902cb4cf824c6bc4ba999537d98ccd06b3aa"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000309Z-000000bd",
+    "key": "ddd1cdc3decbbd0400c7f1b4469adf9145229e77fd55440c016981fa4b4a1c98",
+    "t": "2026-11-07T00:03:09Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000309Z-000000bd"
+  },
+  {
+   "cell": "holt:ghostbsd26",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "af2c771d9add775ca74984940737f48fa6b84c7ebcb9aab5671a7abf29093927",
+   "keys": {
+    "chopin": "af2c771d9add775ca74984940737f48fa6b84c7ebcb9aab5671a7abf29093927",
+    "cinqcent": "af2c771d9add775ca74984940737f48fa6b84c7ebcb9aab5671a7abf29093927"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000310Z-000000be",
+    "key": "0cc1de58437dadf6756bee8f459a0b88d40710fd75f87b0800d5f0c73d90874c",
+    "t": "2026-11-07T00:03:10Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000310Z-000000be"
+  },
+  {
+   "cell": "holt:ghostbsd26-zfs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "1dd9a8f50dbdcb2b2cbee3c3fac3446f48950fb2b4dedd877522f23e86e3f06d",
+   "keys": {
+    "chopin": "1dd9a8f50dbdcb2b2cbee3c3fac3446f48950fb2b4dedd877522f23e86e3f06d",
+    "cinqcent": "1dd9a8f50dbdcb2b2cbee3c3fac3446f48950fb2b4dedd877522f23e86e3f06d"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000311Z-000000bf",
+    "key": "ce8aa65d890b15c8f9e78bc475b164db6269d7ac5db348b8c7df569a91a57d2d",
+    "t": "2026-11-07T00:03:11Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000311Z-000000bf"
+  },
+  {
+   "cell": "holt:gnomeos51",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "9d76538e24467289db551950eeca93689f6b0f0fae1c3b4c340ff969480cd080",
+   "keys": {
+    "chopin": "9d76538e24467289db551950eeca93689f6b0f0fae1c3b4c340ff969480cd080",
+    "cinqcent": "9d76538e24467289db551950eeca93689f6b0f0fae1c3b4c340ff969480cd080"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000312Z-000000c0",
+    "key": "04e0ec4291d4c3be35aad2b1bedec93effef756c7336b4c0cd1d650d62fafff9",
+    "t": "2026-11-07T00:03:12Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000312Z-000000c0"
+  },
+  {
+   "cell": "holt:gnomeos51-tpm",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "f28409414b9597627487a600b376de67a86291e3e227d7fe5709d8caee2c85fe",
+   "keys": {
+    "chopin": "f28409414b9597627487a600b376de67a86291e3e227d7fe5709d8caee2c85fe",
+    "cinqcent": "f28409414b9597627487a600b376de67a86291e3e227d7fe5709d8caee2c85fe"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000313Z-000000c1",
+    "key": "ceca7b12a896e228a2715efaa0b471b9e6ba0ab99b535ddeb8f381ee866ee991",
+    "t": "2026-11-07T00:03:13Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000313Z-000000c1"
+  },
+  {
+   "cell": "holt:guix15",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "7da89275a9fc54c2af433ff9c53737a96966d3f307f8a38b0ae8c7aeba0537d5",
+   "keys": {
+    "chopin": "7da89275a9fc54c2af433ff9c53737a96966d3f307f8a38b0ae8c7aeba0537d5",
+    "cinqcent": "7da89275a9fc54c2af433ff9c53737a96966d3f307f8a38b0ae8c7aeba0537d5"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000314Z-000000c2",
+    "key": "fa0dfda752298e39e152a51769a8343353e92936a6e4a33acd25d2523aaa026b",
+    "t": "2026-11-07T00:03:14Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000314Z-000000c2"
+  },
+  {
+   "cell": "holt:guix15-bios",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "96a23bb245ff130c28c705b3b0100c8be0eb88a22cb1dd94d999504844b92555",
+   "keys": {
+    "chopin": "96a23bb245ff130c28c705b3b0100c8be0eb88a22cb1dd94d999504844b92555",
+    "cinqcent": "96a23bb245ff130c28c705b3b0100c8be0eb88a22cb1dd94d999504844b92555"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000315Z-000000c3",
+    "key": "622b701bc7168eb05bef8ab4fede68f0c74bc617c9175bb176f5f355dcfa134b",
+    "t": "2026-11-07T00:03:15Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000315Z-000000c3"
+  },
+  {
+   "cell": "holt:guix15-luks",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "b42cc006dd385579702d234f75e0891597bea1b09f7af1dc2b0e291fcb9ab349",
+   "keys": {
+    "chopin": "b42cc006dd385579702d234f75e0891597bea1b09f7af1dc2b0e291fcb9ab349",
+    "cinqcent": "b42cc006dd385579702d234f75e0891597bea1b09f7af1dc2b0e291fcb9ab349"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000316Z-000000c4",
+    "key": "31ce34c90a377e7481fad28eb2bbc8dbb19a0448ec7936554409d2387bedce59",
+    "t": "2026-11-07T00:03:16Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000316Z-000000c4"
+  },
+  {
+   "cell": "holt:guix15-lvm",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "26479b70bfad3d0844332bbaf8726230ed69d2791878a2b431111f07c460d6c8",
+   "keys": {
+    "chopin": "26479b70bfad3d0844332bbaf8726230ed69d2791878a2b431111f07c460d6c8",
+    "cinqcent": "26479b70bfad3d0844332bbaf8726230ed69d2791878a2b431111f07c460d6c8"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000317Z-000000c5",
+    "key": "925142cf9c19ec7d03791991418e9bf61fc9e73d1ac6961a8e477247eb6ffb7a",
+    "t": "2026-11-07T00:03:17Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000317Z-000000c5"
+  },
+  {
+   "cell": "holt:guix15-zfs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "e22148ea8d27a57c77a9b5c474516e07d8a921e9489098cbfc9a95047e19b50b",
+   "keys": {
+    "chopin": "e22148ea8d27a57c77a9b5c474516e07d8a921e9489098cbfc9a95047e19b50b",
+    "cinqcent": "e22148ea8d27a57c77a9b5c474516e07d8a921e9489098cbfc9a95047e19b50b"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000318Z-000000c6",
+    "key": "54446271f50d963b5decf54cd5370503b2b89e820e26a8b1dd30c75b28d17e12",
+    "t": "2026-11-07T00:03:18Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000318Z-000000c6"
+  },
+  {
+   "cell": "holt:haiku6",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "5b7e1e84f75c9814fd1ba42178e9eb2c1b1203a252bc221993b787d1176d2853",
+   "keys": {
+    "chopin": "5b7e1e84f75c9814fd1ba42178e9eb2c1b1203a252bc221993b787d1176d2853",
+    "cinqcent": "5b7e1e84f75c9814fd1ba42178e9eb2c1b1203a252bc221993b787d1176d2853"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000319Z-000000c7",
+    "key": "fcb7779d1c2ba8e0780d52d16be0fd09c6289431d88a4eebe41eb85110cfd45f",
+    "t": "2026-11-07T00:03:19Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000319Z-000000c7"
+  },
+  {
+   "cell": "holt:hardenedbsd15",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "0086d5500e66f1ebd9c1a6a280abc89fda26d56e9ff568a8c06b222af9138781",
+   "keys": {
+    "chopin": "0086d5500e66f1ebd9c1a6a280abc89fda26d56e9ff568a8c06b222af9138781",
+    "cinqcent": "0086d5500e66f1ebd9c1a6a280abc89fda26d56e9ff568a8c06b222af9138781"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000320Z-000000c8",
+    "key": "d56d18447397ff1cc64277c6a571b95a3b0c4cf95c6163824f15abc0b3b539a5",
+    "t": "2026-11-07T00:03:20Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000320Z-000000c8"
+  },
+  {
+   "cell": "holt:hardenedbsd15-zfs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "bed63063e62bfb105e8d03a9310fdc3e41bfc5e9aecac64582f2f5cb7dbbe9af",
+   "keys": {
+    "chopin": "bed63063e62bfb105e8d03a9310fdc3e41bfc5e9aecac64582f2f5cb7dbbe9af",
+    "cinqcent": "bed63063e62bfb105e8d03a9310fdc3e41bfc5e9aecac64582f2f5cb7dbbe9af"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000321Z-000000c9",
+    "key": "1d643399682a81a25d4c8048e6bdd04b4e88d8c48a0a3e6a713970a9b0d9ef8b",
+    "t": "2026-11-07T00:03:21Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000321Z-000000c9"
+  },
+  {
+   "cell": "holt:kali",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "0c9a3f331c02109326a45ae71a12dcf9c5d36c7201a11c6423d9222fb1eaa643",
+   "keys": {
+    "chopin": "0c9a3f331c02109326a45ae71a12dcf9c5d36c7201a11c6423d9222fb1eaa643",
+    "cinqcent": "0c9a3f331c02109326a45ae71a12dcf9c5d36c7201a11c6423d9222fb1eaa643"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000322Z-000000ca",
+    "key": "464433dd2711596018c16efc1ef44ff92d6e29f06e7be1fd67b2e54a2c7c449b",
+    "t": "2026-11-07T00:03:22Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000322Z-000000ca"
+  },
+  {
+   "cell": "holt:kdelinux",
+   "differ": [],
+   "est": {
+    "gb": 30.15,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "96f2848e036cf8f2f018f18b510315ae90ca0d192df7076f266d3dc987651503",
+   "keys": {
+    "chopin": "96f2848e036cf8f2f018f18b510315ae90ca0d192df7076f266d3dc987651503",
+    "cinqcent": "96f2848e036cf8f2f018f18b510315ae90ca0d192df7076f266d3dc987651503"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000323Z-000000cb",
+    "key": "dd3b26b140092690b401b600731e13bd5776650cf2227dad1f014501763be774",
+    "t": "2026-11-07T00:03:23Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000323Z-000000cb"
+  },
+  {
+   "cell": "holt:kinoite44",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "65b6c0439cf9cccabdc41a67d31f41ed9e138bdda62d407e2c2e35f92f25619f",
+   "keys": {
+    "chopin": "65b6c0439cf9cccabdc41a67d31f41ed9e138bdda62d407e2c2e35f92f25619f",
+    "cinqcent": "65b6c0439cf9cccabdc41a67d31f41ed9e138bdda62d407e2c2e35f92f25619f"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000324Z-000000cc",
+    "key": "ad8b7d80694cfb834dfa0e93530de62054cf2fcf88445c3f71dcb043b491ccea",
+    "t": "2026-11-07T00:03:24Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000324Z-000000cc"
+  },
+  {
+   "cell": "holt:kubuntu2604",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "6881f7d9666247483a68586c7bdc524ef9a3b90ec8906201ec76d5723d51baf7",
+   "keys": {
+    "chopin": "6881f7d9666247483a68586c7bdc524ef9a3b90ec8906201ec76d5723d51baf7",
+    "cinqcent": "6881f7d9666247483a68586c7bdc524ef9a3b90ec8906201ec76d5723d51baf7"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000325Z-000000cd",
+    "key": "e6f8b54c03ecbdef620ffd1f1bcc60881f1992311be407b10e74ca1d6dcc99e8",
+    "t": "2026-11-07T00:03:25Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000325Z-000000cd"
+  },
+  {
+   "cell": "holt:leap16",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "1c5f1fb7740f198618c34626f74a6d9686a9880d854a9f553ac2da29ab36f1f7",
+   "keys": {
+    "chopin": "1c5f1fb7740f198618c34626f74a6d9686a9880d854a9f553ac2da29ab36f1f7",
+    "cinqcent": "1c5f1fb7740f198618c34626f74a6d9686a9880d854a9f553ac2da29ab36f1f7"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000326Z-000000ce",
+    "key": "7d1242a219feaa2b8b813f5fb6373707588462c2f87c37cfe4bc2e3329067482",
+    "t": "2026-11-07T00:03:26Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000326Z-000000ce"
+  },
+  {
+   "cell": "holt:lubuntu2604",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "e29818dd62618860075501faf4fcfbb5c2ec4824e0af4bcead00c14aeabea6fb",
+   "keys": {
+    "chopin": "e29818dd62618860075501faf4fcfbb5c2ec4824e0af4bcead00c14aeabea6fb",
+    "cinqcent": "e29818dd62618860075501faf4fcfbb5c2ec4824e0af4bcead00c14aeabea6fb"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000327Z-000000cf",
+    "key": "ca220bfe2939d0a6cfbe1c5778a7d9ed8881be0667dad1420f0419ba5c00e77d",
+    "t": "2026-11-07T00:03:27Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000327Z-000000cf"
+  },
+  {
+   "cell": "holt:mageia10",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "50bb7712c2981f17dcbe4e71dbdb737c1ae4df07ddc504628af6a6366830b260",
+   "keys": {
+    "chopin": "50bb7712c2981f17dcbe4e71dbdb737c1ae4df07ddc504628af6a6366830b260",
+    "cinqcent": "50bb7712c2981f17dcbe4e71dbdb737c1ae4df07ddc504628af6a6366830b260"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000328Z-000000d0",
+    "key": "3a0e5b12e7b2e3c53982ba740df7e47b016c5d8b1a7b3dc52683fa9451b99af5",
+    "t": "2026-11-07T00:03:28Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000328Z-000000d0"
+  },
+  {
+   "cell": "holt:manjaro",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "dec6888ae623947b89718721e26d720cfa8e2d2d66bfcb6c51b3fe9a948c9be8",
+   "keys": {
+    "chopin": "dec6888ae623947b89718721e26d720cfa8e2d2d66bfcb6c51b3fe9a948c9be8",
+    "cinqcent": "dec6888ae623947b89718721e26d720cfa8e2d2d66bfcb6c51b3fe9a948c9be8"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000329Z-000000d1",
+    "key": "39f547e5138910959b336e3d601f0451bd0d775c20a5d5126ceb529fcd67fab3",
+    "t": "2026-11-07T00:03:29Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000329Z-000000d1"
+  },
+  {
+   "cell": "holt:microos",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "2b2cc7224426b04b3813f4f6272f4d00ff8c817817aebed860e98912a7ec3570",
+   "keys": {
+    "chopin": "2b2cc7224426b04b3813f4f6272f4d00ff8c817817aebed860e98912a7ec3570",
+    "cinqcent": "2b2cc7224426b04b3813f4f6272f4d00ff8c817817aebed860e98912a7ec3570"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000330Z-000000d2",
+    "key": "3e46de012d0f6a23554423297b6fa33e910c18010760b53a0b8deb1b44a692c6",
+    "t": "2026-11-07T00:03:30Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000330Z-000000d2"
+  },
+  {
+   "cell": "holt:mint22",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "738d0b7381c24d36345a9bcbac756851300a3e231150b4e0017cc13ab46455c9",
+   "keys": {
+    "chopin": "738d0b7381c24d36345a9bcbac756851300a3e231150b4e0017cc13ab46455c9",
+    "cinqcent": "738d0b7381c24d36345a9bcbac756851300a3e231150b4e0017cc13ab46455c9"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000331Z-000000d3",
+    "key": "765c29e730fb061c85e92e49588d547951838170913e18d6c5716825c9139c4d",
+    "t": "2026-11-07T00:03:31Z"
+   },
+   "part": null,
+   "reasons": [
+    "golden plan changed (partition)"
+   ],
+   "rep": null,
+   "rule": "holt:plan-diff",
+   "running": null,
+   "status": "due",
+   "via": null
+  },
+  {
+   "cell": "holt:mx25",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "01cdde1c65d2729dd4b913d8773981fe085a3b5368cea304c06cefcfbbdc3fa1",
+   "keys": {
+    "chopin": "01cdde1c65d2729dd4b913d8773981fe085a3b5368cea304c06cefcfbbdc3fa1",
+    "cinqcent": "01cdde1c65d2729dd4b913d8773981fe085a3b5368cea304c06cefcfbbdc3fa1"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000332Z-000000d4",
+    "key": "8e5face46a29db1dd506cab5a059fd2b712840c883e56a431acc375f3e43a1dc",
+    "t": "2026-11-07T00:03:32Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000332Z-000000d4"
+  },
+  {
+   "cell": "holt:neon24",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "b78fe681361d16540fd06c9c49ba99713e7dd406c6fa3b5e8ac736d503dd3ab6",
+   "keys": {
+    "chopin": "b78fe681361d16540fd06c9c49ba99713e7dd406c6fa3b5e8ac736d503dd3ab6",
+    "cinqcent": "b78fe681361d16540fd06c9c49ba99713e7dd406c6fa3b5e8ac736d503dd3ab6"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000333Z-000000d5",
+    "key": "e882912837e5167d85fdcb42c358dd4b449d6d1e8ea16dc8e4d6205f11d1f2c0",
+    "t": "2026-11-07T00:03:33Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000333Z-000000d5"
+  },
+  {
+   "cell": "holt:netbsd11",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "22c28b55df9ef15cedab6d554ae4106fb85fcb0fa1002a3496d4f741c00a6c9e",
+   "keys": {
+    "chopin": "22c28b55df9ef15cedab6d554ae4106fb85fcb0fa1002a3496d4f741c00a6c9e",
+    "cinqcent": "22c28b55df9ef15cedab6d554ae4106fb85fcb0fa1002a3496d4f741c00a6c9e"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000334Z-000000d6",
+    "key": "837e4dc88abc11ebf40808a55d3aedb9d270504154f8ca1940d765f3235efc89",
+    "t": "2026-11-07T00:03:34Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000334Z-000000d6"
+  },
+  {
+   "cell": "holt:nixos2605",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "ef507baf56ff84ea54a932c0b16b5693446226990ec3e098275d2758cf09f259",
+   "keys": {
+    "chopin": "ef507baf56ff84ea54a932c0b16b5693446226990ec3e098275d2758cf09f259",
+    "cinqcent": "ef507baf56ff84ea54a932c0b16b5693446226990ec3e098275d2758cf09f259"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000335Z-000000d7",
+    "key": "2646e419f07dda7c0125f18ad3644222c1ee297c302f412abbeb085649bfb733",
+    "t": "2026-11-07T00:03:35Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000335Z-000000d7"
+  },
+  {
+   "cell": "holt:oi2610",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "072eb6546e3e0cb0651c5d69363260c3430275efcaebf054e852361b3db2f793",
+   "keys": {
+    "chopin": "072eb6546e3e0cb0651c5d69363260c3430275efcaebf054e852361b3db2f793",
+    "cinqcent": "072eb6546e3e0cb0651c5d69363260c3430275efcaebf054e852361b3db2f793"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000336Z-000000d8",
+    "key": "b3ee67eea6666939d151654c02090b48f64f805c84e88cab57ddd2e98f3a35b6",
+    "t": "2026-11-07T00:03:36Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000336Z-000000d8"
+  },
+  {
+   "cell": "holt:oi2610-bios",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "6bae84a603b27d2f9d196b93c33c1365b36f56b1355c25227c977d39b04f106f",
+   "keys": {
+    "chopin": "6bae84a603b27d2f9d196b93c33c1365b36f56b1355c25227c977d39b04f106f",
+    "cinqcent": "6bae84a603b27d2f9d196b93c33c1365b36f56b1355c25227c977d39b04f106f"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000337Z-000000d9",
+    "key": "8a4a8110be8097191d18a20ef679d556734f3efeddeefe983a2ce09daeabf844",
+    "t": "2026-11-07T00:03:37Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000337Z-000000d9"
+  },
+  {
+   "cell": "holt:omarchy",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "008dcefed2f5177b7ada7499e6bdbd8449ad8210edc6bcf03382d4c3b548e190",
+   "keys": {
+    "chopin": "008dcefed2f5177b7ada7499e6bdbd8449ad8210edc6bcf03382d4c3b548e190",
+    "cinqcent": "008dcefed2f5177b7ada7499e6bdbd8449ad8210edc6bcf03382d4c3b548e190"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000338Z-000000da",
+    "key": "2c4f63beb6bd508187bec4ff28798a5b4b67af0922b2d14f48f644c39048317d",
+    "t": "2026-11-07T00:03:38Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000338Z-000000da"
+  },
+  {
+   "cell": "holt:omnios60",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "8803a4241999b7e01e2ca62e2f797c2242820e066c3bb425e6f7280b382f6102",
+   "keys": {
+    "chopin": "8803a4241999b7e01e2ca62e2f797c2242820e066c3bb425e6f7280b382f6102",
+    "cinqcent": "8803a4241999b7e01e2ca62e2f797c2242820e066c3bb425e6f7280b382f6102"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000339Z-000000db",
+    "key": "5868e47fba0ba3b557c23066b5ce8e51a1603bb5ea06369f9c4a2c1ff1f05bd3",
+    "t": "2026-11-07T00:03:39Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000339Z-000000db"
+  },
+  {
+   "cell": "holt:omnios60-mirror",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "6f773e6bd8b6d1fb3d59ac6de8f0b2f027df54a503f2cbe925c17cb429745000",
+   "keys": {
+    "chopin": "6f773e6bd8b6d1fb3d59ac6de8f0b2f027df54a503f2cbe925c17cb429745000",
+    "cinqcent": "6f773e6bd8b6d1fb3d59ac6de8f0b2f027df54a503f2cbe925c17cb429745000"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000340Z-000000dc",
+    "key": "59247f83e1140e5092562bbd1c4a9eae559b2cdb91fa65c93bb49e40e0666503",
+    "t": "2026-11-07T00:03:40Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000340Z-000000dc"
+  },
+  {
+   "cell": "holt:openbsd8",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "087e66f79f2d628904d2d04764a8d3afcfd6c6e033081215f053d418c18ff259",
+   "keys": {
+    "chopin": "087e66f79f2d628904d2d04764a8d3afcfd6c6e033081215f053d418c18ff259",
+    "cinqcent": "087e66f79f2d628904d2d04764a8d3afcfd6c6e033081215f053d418c18ff259"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000341Z-000000dd",
+    "key": "9444b1780a43ee1f4c0596287e562d6bf0d02dda7b41ab71e88c19018b5ede8f",
+    "t": "2026-11-07T00:03:41Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000341Z-000000dd"
+  },
+  {
+   "cell": "holt:pclinuxos",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "c5eb711c54e6991b764f2ceacce13d17129967512bb029633c22c17ad1d88070",
+   "keys": {
+    "chopin": "c5eb711c54e6991b764f2ceacce13d17129967512bb029633c22c17ad1d88070",
+    "cinqcent": "c5eb711c54e6991b764f2ceacce13d17129967512bb029633c22c17ad1d88070"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000342Z-000000de",
+    "key": "1efa7c410af21803286939eed356f212f957ec8f63b6ac214742f923d214ed7f",
+    "t": "2026-11-07T00:03:42Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000342Z-000000de"
+  },
+  {
+   "cell": "holt:pclinuxos-bios",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "c6c4baa15fc807f9dc9df4873932bc7d96dfe466839ce7b724861b762b1e1431",
+   "keys": {
+    "chopin": "c6c4baa15fc807f9dc9df4873932bc7d96dfe466839ce7b724861b762b1e1431",
+    "cinqcent": "c6c4baa15fc807f9dc9df4873932bc7d96dfe466839ce7b724861b762b1e1431"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000343Z-000000df",
+    "key": "38c9edffe1b2c0cb1d118787e758e7a5eaedcb0d85308dae2ac811b10695888d",
+    "t": "2026-11-07T00:03:43Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000343Z-000000df"
+  },
+  {
+   "cell": "holt:pearos2611",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "197fef4a67f5a4e75969954818d353b17ebc8ffaf54a6c9eaf8d2b8fdeb8ebd2",
+   "keys": {
+    "chopin": "197fef4a67f5a4e75969954818d353b17ebc8ffaf54a6c9eaf8d2b8fdeb8ebd2",
+    "cinqcent": "197fef4a67f5a4e75969954818d353b17ebc8ffaf54a6c9eaf8d2b8fdeb8ebd2"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000344Z-000000e0",
+    "key": "d693b1384137801a3d1a7c0abd86a8c2ff34a7fcbef25ca8879f277de23f8db0",
+    "t": "2026-11-07T00:03:44Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000344Z-000000e0"
+  },
+  {
+   "cell": "holt:pikaos4",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "17b8819f6afb38c845311d00737041d40c3366cbc82dd510607441a47b2f77a3",
+   "keys": {
+    "chopin": "17b8819f6afb38c845311d00737041d40c3366cbc82dd510607441a47b2f77a3",
+    "cinqcent": "17b8819f6afb38c845311d00737041d40c3366cbc82dd510607441a47b2f77a3"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000345Z-000000e1",
+    "key": "46a8d621ebdbee2135351e80827328d955f5332a54c15f763496b9e565b745e8",
+    "t": "2026-11-07T00:03:45Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000345Z-000000e1"
+  },
+  {
+   "cell": "holt:pikaos4-luks",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "074586fa1d08906dce57b1e3e8b1b02ae70e1c584ba69cb4fb22656f5dd92a7a",
+   "keys": {
+    "chopin": "074586fa1d08906dce57b1e3e8b1b02ae70e1c584ba69cb4fb22656f5dd92a7a",
+    "cinqcent": "074586fa1d08906dce57b1e3e8b1b02ae70e1c584ba69cb4fb22656f5dd92a7a"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000346Z-000000e2",
+    "key": "34b98e74ffe4ecc47e908622f2651363fdda14478c59c169c14e4ec70af74a57",
+    "t": "2026-11-07T00:03:46Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000346Z-000000e2"
+  },
+  {
+   "cell": "holt:pop24",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "d9990ebb380cdea8a71a7fa72e381a632ab398f9290f83f5de3aa8046cbf7762",
+   "keys": {
+    "chopin": "d9990ebb380cdea8a71a7fa72e381a632ab398f9290f83f5de3aa8046cbf7762",
+    "cinqcent": "d9990ebb380cdea8a71a7fa72e381a632ab398f9290f83f5de3aa8046cbf7762"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000347Z-000000e3",
+    "key": "4131232c7270b14cef18fe0a99af98b1a472418ca1f44930c96b9dca511d90ef",
+    "t": "2026-11-07T00:03:47Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000347Z-000000e3"
+  },
+  {
+   "cell": "holt:proxmox9",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "4cd94b6ab21b8cb501bba0b971274209317df918a42663d74b8957bd4d40ae6f",
+   "keys": {
+    "chopin": "4cd94b6ab21b8cb501bba0b971274209317df918a42663d74b8957bd4d40ae6f",
+    "cinqcent": "4cd94b6ab21b8cb501bba0b971274209317df918a42663d74b8957bd4d40ae6f"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000348Z-000000e4",
+    "key": "563288815a062729960576fb4ab554fa23871c49299df011ba7bc90d848b536c",
+    "t": "2026-11-07T00:03:48Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000348Z-000000e4"
+  },
+  {
+   "cell": "holt:proxmox9-mirror",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "b2951440421063da99c17e763dabb3d02f94b710778e5e298012a2b1e8a554c8",
+   "keys": {
+    "chopin": "b2951440421063da99c17e763dabb3d02f94b710778e5e298012a2b1e8a554c8",
+    "cinqcent": "b2951440421063da99c17e763dabb3d02f94b710778e5e298012a2b1e8a554c8"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000349Z-000000e5",
+    "key": "9f8c2a5127a42f6926933caeb113f2acb9fb762c4c8d637d0b5fbc5e29b89c21",
+    "t": "2026-11-07T00:03:49Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000349Z-000000e5"
+  },
+  {
+   "cell": "holt:redox",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "b95f6c1b01ef40aac0e9b740a7fea1d0179ec943bf9a7cff3108d14fa93e54f0",
+   "keys": {
+    "chopin": "b95f6c1b01ef40aac0e9b740a7fea1d0179ec943bf9a7cff3108d14fa93e54f0",
+    "cinqcent": "b95f6c1b01ef40aac0e9b740a7fea1d0179ec943bf9a7cff3108d14fa93e54f0"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000350Z-000000e6",
+    "key": "5d1626c7910578d0e0f1ef65a6f2c7eb59b25d70ece3f7c4f77082ca915e21ca",
+    "t": "2026-11-07T00:03:50Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000350Z-000000e6"
+  },
+  {
+   "cell": "holt:rocky10",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "f0a071ab765f1a84e3bdf70f565b345bf1d610c1b321c733aa3401e908946b3f",
+   "keys": {
+    "chopin": "f0a071ab765f1a84e3bdf70f565b345bf1d610c1b321c733aa3401e908946b3f",
+    "cinqcent": "f0a071ab765f1a84e3bdf70f565b345bf1d610c1b321c733aa3401e908946b3f"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000351Z-000000e7",
+    "key": "62e98b1cc1f8521eb7ad422daf4f5a24618a9293c1ea65da78d746aa8a17ae06",
+    "t": "2026-11-07T00:03:51Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000351Z-000000e7"
+  },
+  {
+   "cell": "holt:rocky10-lvm",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "232d6a0a2829090ad44a774e57457f93ca5103a8e88a2de291901dc06708d6b9",
+   "keys": {
+    "chopin": "232d6a0a2829090ad44a774e57457f93ca5103a8e88a2de291901dc06708d6b9",
+    "cinqcent": "232d6a0a2829090ad44a774e57457f93ca5103a8e88a2de291901dc06708d6b9"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000352Z-000000e8",
+    "key": "7e261a0629beba7fc26867aeaa986266a826cf754d516a0e0ef071e9e1d2331c",
+    "t": "2026-11-07T00:03:52Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000352Z-000000e8"
+  },
+  {
+   "cell": "holt:rocky10-raid5",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "3d947a1714a1c74b460a92e30e551a23ee5db41ec50f0e811427c4c1c5838a10",
+   "keys": {
+    "chopin": "3d947a1714a1c74b460a92e30e551a23ee5db41ec50f0e811427c4c1c5838a10",
+    "cinqcent": "3d947a1714a1c74b460a92e30e551a23ee5db41ec50f0e811427c4c1c5838a10"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000353Z-000000e9",
+    "key": "762baa120e18ea0f779af7255c34f9d874057b2e10ce604f24f3d4fbd7495a43",
+    "t": "2026-11-07T00:03:53Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000353Z-000000e9"
+  },
+  {
+   "cell": "holt:rocky10-thinlvm",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "5f9c4f69cd072ff3b7766c6c2aaf698b01e068bd8095e7d4e630f65b65d25560",
+   "keys": {
+    "chopin": "5f9c4f69cd072ff3b7766c6c2aaf698b01e068bd8095e7d4e630f65b65d25560",
+    "cinqcent": "5f9c4f69cd072ff3b7766c6c2aaf698b01e068bd8095e7d4e630f65b65d25560"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000354Z-000000ea",
+    "key": "72c69708f448d35e976f8be307693df5168657c21e04c2c8a7114982989c5d33",
+    "t": "2026-11-07T00:03:54Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000354Z-000000ea"
+  },
+  {
+   "cell": "holt:sculpt2610",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "7659d6cd83646a6b9eef3cf1709e812373faa6c4dac258eb258a0e0c1f35fb7b",
+   "keys": {
+    "chopin": "7659d6cd83646a6b9eef3cf1709e812373faa6c4dac258eb258a0e0c1f35fb7b",
+    "cinqcent": "7659d6cd83646a6b9eef3cf1709e812373faa6c4dac258eb258a0e0c1f35fb7b"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000355Z-000000eb",
+    "key": "eb387752817113811c2e2d129bba37583963947924199146438aeff538c68a02",
+    "t": "2026-11-07T00:03:55Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000355Z-000000eb"
+  },
+  {
+   "cell": "holt:slackware15",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "31c7b2a87e3e3422ec75db942ed4fe527117dadc26eaeca61ed5c5b51cf54466",
+   "keys": {
+    "chopin": "31c7b2a87e3e3422ec75db942ed4fe527117dadc26eaeca61ed5c5b51cf54466",
+    "cinqcent": "31c7b2a87e3e3422ec75db942ed4fe527117dadc26eaeca61ed5c5b51cf54466"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000356Z-000000ec",
+    "key": "f2c552060b8494c6b4501c7fc52bab6420f74720f00be1743e06756feee79a18",
+    "t": "2026-11-07T00:03:56Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000356Z-000000ec"
+  },
+  {
+   "cell": "holt:slackware15-uefi",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "21eaaff3686f8aa7acbb3356c46f1700e5b1cc301174c5b8891c366ae6df011c",
+   "keys": {
+    "chopin": "21eaaff3686f8aa7acbb3356c46f1700e5b1cc301174c5b8891c366ae6df011c",
+    "cinqcent": "21eaaff3686f8aa7acbb3356c46f1700e5b1cc301174c5b8891c366ae6df011c"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000357Z-000000ed",
+    "key": "201269f7b29f1db5a5f065389839300e519bab000c8500ec8dd6e88871f85300",
+    "t": "2026-11-07T00:03:57Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000357Z-000000ed"
+  },
+  {
+   "cell": "holt:solus49",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "adf3d88affd0ce9ee9f0d2a51ac00c2767b534593ea5b381f432026a71bc33ef",
+   "keys": {
+    "chopin": "adf3d88affd0ce9ee9f0d2a51ac00c2767b534593ea5b381f432026a71bc33ef",
+    "cinqcent": "adf3d88affd0ce9ee9f0d2a51ac00c2767b534593ea5b381f432026a71bc33ef"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000358Z-000000ee",
+    "key": "0e3233d0518a49d55a75fa5b7f694192ad060fd6cd652c9d13c6d272ef5964b4",
+    "t": "2026-11-07T00:03:58Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000358Z-000000ee"
+  },
+  {
+   "cell": "holt:steamos3",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "8fedffefb641646d37d8d57d3cadb98585263e10433fb4bf7956ce6a84530918",
+   "keys": {
+    "chopin": "8fedffefb641646d37d8d57d3cadb98585263e10433fb4bf7956ce6a84530918",
+    "cinqcent": "8fedffefb641646d37d8d57d3cadb98585263e10433fb4bf7956ce6a84530918"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000359Z-000000ef",
+    "key": "ed0b4dc54df9b38f8df87f132fe5f64f2df9fadcfd64098d63e65dcc1619bca9",
+    "t": "2026-11-07T00:03:59Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000359Z-000000ef"
+  },
+  {
+   "cell": "holt:tinyhat64",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "e92eec95368c875251c84318794a634fd0a0a05707d8780c1737a0819a8bfca0",
+   "keys": {
+    "chopin": "e92eec95368c875251c84318794a634fd0a0a05707d8780c1737a0819a8bfca0",
+    "cinqcent": "e92eec95368c875251c84318794a634fd0a0a05707d8780c1737a0819a8bfca0"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000400Z-000000f0",
+    "key": "fb92a654a033139ae14f9ad28054dca8d5c1058f36d099452750561857efa296",
+    "t": "2026-11-07T00:04:00Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000400Z-000000f0"
+  },
+  {
+   "cell": "holt:truenas25",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "29af6dd0431cfdad57ec8fb5e891cc283b18e520cf827cd0af502f7769b94a64",
+   "keys": {
+    "chopin": "29af6dd0431cfdad57ec8fb5e891cc283b18e520cf827cd0af502f7769b94a64",
+    "cinqcent": "29af6dd0431cfdad57ec8fb5e891cc283b18e520cf827cd0af502f7769b94a64"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000401Z-000000f1",
+    "key": "bc0d89d5cde071d601fa60794d09c8ab64d6bd50b428143a0a4c2d42375462d8",
+    "t": "2026-11-07T00:04:01Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000401Z-000000f1"
+  },
+  {
+   "cell": "holt:tumbleweed",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "8576027c366d8befdcb45f24975c7cdd7f1d039aab143227834ac25db9e693ba",
+   "keys": {
+    "chopin": "8576027c366d8befdcb45f24975c7cdd7f1d039aab143227834ac25db9e693ba",
+    "cinqcent": "8576027c366d8befdcb45f24975c7cdd7f1d039aab143227834ac25db9e693ba"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000402Z-000000f2",
+    "key": "ead8fc5fe08ff2315d1807c2b5de1022f3ac364202c657ac6d3b0de740ddefb9",
+    "t": "2026-11-07T00:04:02Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000402Z-000000f2"
+  },
+  {
+   "cell": "holt:tuxedo",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "86584b7d4e1d5c615d527a94688ea752847647598ef6e40e54702be1797a2ab3",
+   "keys": {
+    "chopin": "86584b7d4e1d5c615d527a94688ea752847647598ef6e40e54702be1797a2ab3",
+    "cinqcent": "86584b7d4e1d5c615d527a94688ea752847647598ef6e40e54702be1797a2ab3"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000403Z-000000f3",
+    "key": "6f7d50597186488f7610846cbaaf430b908606b27e83b0292ad0badb9b449199",
+    "t": "2026-11-07T00:04:03Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000403Z-000000f3"
+  },
+  {
+   "cell": "holt:ubuntu24",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "3e11a5542f015bd0202edcc71d8d0c5f2b654f256fc6d9fd718498d0f144282b",
+   "keys": {
+    "chopin": "3e11a5542f015bd0202edcc71d8d0c5f2b654f256fc6d9fd718498d0f144282b",
+    "cinqcent": "3e11a5542f015bd0202edcc71d8d0c5f2b654f256fc6d9fd718498d0f144282b"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000404Z-000000f4",
+    "key": "043d08f44523c64319d8ce92db5b4ce5515047414ed5f4d8b16511618a4abece",
+    "t": "2026-11-07T00:04:04Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000404Z-000000f4"
+  },
+  {
+   "cell": "holt:ubuntu24-luks",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "d5ce280ffe463bc0eef3c84be6becd49240bba9b7b589f61c32ba3fdc5249ce8",
+   "keys": {
+    "chopin": "d5ce280ffe463bc0eef3c84be6becd49240bba9b7b589f61c32ba3fdc5249ce8",
+    "cinqcent": "d5ce280ffe463bc0eef3c84be6becd49240bba9b7b589f61c32ba3fdc5249ce8"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000405Z-000000f5",
+    "key": "c21e2074b2bab53869b3a9b1e12cea6541baf271069d26f3b047e335cca4152b",
+    "t": "2026-11-07T00:04:05Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000405Z-000000f5"
+  },
+  {
+   "cell": "holt:ubuntu24-uefi",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "36024f85d1d439e1c7ee5a115521284f3ce7d11a03f1984227af6f6108e66c1e",
+   "keys": {
+    "chopin": "36024f85d1d439e1c7ee5a115521284f3ce7d11a03f1984227af6f6108e66c1e",
+    "cinqcent": "36024f85d1d439e1c7ee5a115521284f3ce7d11a03f1984227af6f6108e66c1e"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000406Z-000000f6",
+    "key": "dbdd4d2e1a81b50d31dc5802e12f11bdb653db06995b6e06af0e9a069f6b92d6",
+    "t": "2026-11-07T00:04:06Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000406Z-000000f6"
+  },
+  {
+   "cell": "holt:ubuntu26-luks",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "8e7e6530f1d3448ff05ea67e8858b41325cd0cabcd40d15e8c84e73c726081d1",
+   "keys": {
+    "chopin": "8e7e6530f1d3448ff05ea67e8858b41325cd0cabcd40d15e8c84e73c726081d1",
+    "cinqcent": "8e7e6530f1d3448ff05ea67e8858b41325cd0cabcd40d15e8c84e73c726081d1"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000407Z-000000f7",
+    "key": "2a28165345ae2617715f5d14950435a558cc2e5ccf2b13492d81ca6e98797fea",
+    "t": "2026-11-07T00:04:07Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000407Z-000000f7"
+  },
+  {
+   "cell": "holt:ubuntu26-raid",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "6712b331b07c8c39cdff2e7fe42e73bf9499bc8dbf34ff5dc713040d1c9a50ec",
+   "keys": {
+    "chopin": "6712b331b07c8c39cdff2e7fe42e73bf9499bc8dbf34ff5dc713040d1c9a50ec",
+    "cinqcent": "6712b331b07c8c39cdff2e7fe42e73bf9499bc8dbf34ff5dc713040d1c9a50ec"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000408Z-000000f8",
+    "key": "73c0e2be0808d7973759cadb0eec726759317944331d7c1408a534025010658b",
+    "t": "2026-11-07T00:04:08Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000408Z-000000f8"
+  },
+  {
+   "cell": "holt:ubuntu26-uefi",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "0f8f9bbbd77cee88e3330106eb89883a94fd5f549572fda83ceb791bf3c3f820",
+   "keys": {
+    "chopin": "0f8f9bbbd77cee88e3330106eb89883a94fd5f549572fda83ceb791bf3c3f820",
+    "cinqcent": "0f8f9bbbd77cee88e3330106eb89883a94fd5f549572fda83ceb791bf3c3f820"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000409Z-000000f9",
+    "key": "851d15c286798536d3802e23c9cba63f913884ff44539e4a0cc238ff9a307aef",
+    "t": "2026-11-07T00:04:09Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000409Z-000000f9"
+  },
+  {
+   "cell": "holt:ubuntu26-zfs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "6f447baae5efe39b1ff8fe4f65375d720b6af12e5590746245f6968755ac89e9",
+   "keys": {
+    "chopin": "6f447baae5efe39b1ff8fe4f65375d720b6af12e5590746245f6968755ac89e9",
+    "cinqcent": "6f447baae5efe39b1ff8fe4f65375d720b6af12e5590746245f6968755ac89e9"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000410Z-000000fa",
+    "key": "645d7df781547f3dd8c0a1b5d0b1e7b39082d224c2414d5a84f3c3ae577c78ad",
+    "t": "2026-11-07T00:04:10Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000410Z-000000fa"
+  },
+  {
+   "cell": "holt:ubuntu26-zfsmirror",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "afd8ca2694004728cc45cc67f76e7da559e16445a93560f96663cf65cb0c6833",
+   "keys": {
+    "chopin": "afd8ca2694004728cc45cc67f76e7da559e16445a93560f96663cf65cb0c6833",
+    "cinqcent": "afd8ca2694004728cc45cc67f76e7da559e16445a93560f96663cf65cb0c6833"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000411Z-000000fb",
+    "key": "08abe8c348ae1f04665477ac9754da3bd9368abe2ce1e5891cc78fa82e0d9078",
+    "t": "2026-11-07T00:04:11Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000411Z-000000fb"
+  },
+  {
+   "cell": "holt:uc24",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "f655e1bf0b8041d55decdad59242952ca579196f76ffcd977d56be1024a8162d",
+   "keys": {
+    "chopin": "f655e1bf0b8041d55decdad59242952ca579196f76ffcd977d56be1024a8162d",
+    "cinqcent": "f655e1bf0b8041d55decdad59242952ca579196f76ffcd977d56be1024a8162d"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000412Z-000000fc",
+    "key": "250bb702dd20162d287f6aebf72f18b43cb1794920fcae601c688914f69761dc",
+    "t": "2026-11-07T00:04:12Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000412Z-000000fc"
+  },
+  {
+   "cell": "holt:ultramarine45",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "451ec3736196b597f9752b24c43f19ec6ecb9901c8d8b1b6c90a19a36f771674",
+   "keys": {
+    "chopin": "451ec3736196b597f9752b24c43f19ec6ecb9901c8d8b1b6c90a19a36f771674",
+    "cinqcent": "451ec3736196b597f9752b24c43f19ec6ecb9901c8d8b1b6c90a19a36f771674"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000413Z-000000fd",
+    "key": "38c2995b89e09bf7d86e276c1cf829ac9f6a33e9f0d57f1e5e0cba44bf54c56e",
+    "t": "2026-11-07T00:04:13Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000413Z-000000fd"
+  },
+  {
+   "cell": "holt:vanilla3",
+   "differ": [],
+   "est": {
+    "gb": 28.94,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "73dea0376c8fd478fff9454e1e3597f72b1f9628245fd39ec53f38f217c998aa",
+   "keys": {
+    "chopin": "73dea0376c8fd478fff9454e1e3597f72b1f9628245fd39ec53f38f217c998aa",
+    "cinqcent": "73dea0376c8fd478fff9454e1e3597f72b1f9628245fd39ec53f38f217c998aa"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000414Z-000000fe",
+    "key": "e5d10880e83d7cfad0535ae4d1af02f8cee4bd18279d32f480cdc093fa6bac7c",
+    "t": "2026-11-07T00:04:14Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000414Z-000000fe"
+  },
+  {
+   "cell": "holt:void-musl",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "0bc992adfd3d5e647a116f754b13393443e8db88530934f84d1f6fa3bcf6d195",
+   "keys": {
+    "chopin": "0bc992adfd3d5e647a116f754b13393443e8db88530934f84d1f6fa3bcf6d195",
+    "cinqcent": "0bc992adfd3d5e647a116f754b13393443e8db88530934f84d1f6fa3bcf6d195"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000415Z-000000ff",
+    "key": "ac646ee4112ca2d5be37120fb9c96fd5c70184ea7ba9ddd4c93092e28cf05a64",
+    "t": "2026-11-07T00:04:15Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000415Z-000000ff"
+  },
+  {
+   "cell": "holt:void-zbm",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "b17de54a41f0333f079151517dd7ec03d4329a5fd5331d8029bae5372dcfbcaa",
+   "keys": {
+    "chopin": "b17de54a41f0333f079151517dd7ec03d4329a5fd5331d8029bae5372dcfbcaa",
+    "cinqcent": "b17de54a41f0333f079151517dd7ec03d4329a5fd5331d8029bae5372dcfbcaa"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000416Z-00000100",
+    "key": "666e68f836e86094fa6b14b40469cf291dd787d87c26c13c76635f5b9c100503",
+    "t": "2026-11-07T00:04:16Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000416Z-00000100"
+  },
+  {
+   "cell": "holt:void-zbm-enc",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "afeafc839c3199731fba9438f17ba53f4013479295e01e5faf32aceaa5d97b89",
+   "keys": {
+    "chopin": "afeafc839c3199731fba9438f17ba53f4013479295e01e5faf32aceaa5d97b89",
+    "cinqcent": "afeafc839c3199731fba9438f17ba53f4013479295e01e5faf32aceaa5d97b89"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000417Z-00000101",
+    "key": "1d623667000ae977145e08d04d033ddb171b1fa88092beacfe6b4f451c25f267",
+    "t": "2026-11-07T00:04:17Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000417Z-00000101"
+  },
+  {
+   "cell": "holt:zorin18",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "3e19199379d787e4f524b7109825d8f62238fa21a713c82db935a6c0679049df",
+   "keys": {
+    "chopin": "3e19199379d787e4f524b7109825d8f62238fa21a713c82db935a6c0679049df",
+    "cinqcent": "3e19199379d787e4f524b7109825d8f62238fa21a713c82db935a6c0679049df"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000418Z-00000102",
+    "key": "9b38a089cf02b0fa3e6bb292d85e599c66811b9c8c54d4da1071292e4ebe04c1",
+    "t": "2026-11-07T00:04:18Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000418Z-00000102"
+  },
+  {
+   "cell": "holt:debian13-stack+bigger",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "58c1c73e8348b76f18ddd7b8b2d5f76bf86589dcf9cb6b99d5b86f8fa9b798cb",
+   "keys": {
+    "chopin": "58c1c73e8348b76f18ddd7b8b2d5f76bf86589dcf9cb6b99d5b86f8fa9b798cb",
+    "cinqcent": "58c1c73e8348b76f18ddd7b8b2d5f76bf86589dcf9cb6b99d5b86f8fa9b798cb"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000419Z-00000103",
+    "key": "e43e2dabf0fda334a348a725f7f65f103b3b8c289b409abe9220bd31b7587e06",
+    "t": "2026-11-07T00:04:19Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000419Z-00000103"
+  },
+  {
+   "cell": "holt:aerynos+bigger",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "9d67e29ea666311569ced420aea4e29ba4fdb1348068ba15a9e10bfec2425539",
+   "keys": {
+    "chopin": "9d67e29ea666311569ced420aea4e29ba4fdb1348068ba15a9e10bfec2425539",
+    "cinqcent": "9d67e29ea666311569ced420aea4e29ba4fdb1348068ba15a9e10bfec2425539"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000420Z-00000104",
+    "key": "32eaa6a6574ac8cb7a98aece48cf1b9c1866636c7154a73ff7d6d99f291cdcec",
+    "t": "2026-11-07T00:04:20Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000420Z-00000104"
+  },
+  {
+   "cell": "holt:mint22+bigger",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "062841c8765535dc49866d8a07f5d08c9ff2cc168de427ec6252a9f6d29529fc",
+   "keys": {
+    "chopin": "062841c8765535dc49866d8a07f5d08c9ff2cc168de427ec6252a9f6d29529fc",
+    "cinqcent": "062841c8765535dc49866d8a07f5d08c9ff2cc168de427ec6252a9f6d29529fc"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000421Z-00000105",
+    "key": "08abdf19e0a47d632a0bb2473c3cfa48ac8d990772fbab7b079b4390ca15b657",
+    "t": "2026-11-07T00:04:21Z"
+   },
+   "part": null,
+   "reasons": [
+    "mint22's golden plan changed in partition"
+   ],
+   "rep": null,
+   "rule": "holt:variants",
+   "running": null,
+   "status": "due",
+   "via": null
+  },
+  {
+   "cell": "holt:tinyhat64+bigger",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "7a9cd209a2a29153e92221329fcf1fead5db57d1aff72941038bbe8229251eff",
+   "keys": {
+    "chopin": "7a9cd209a2a29153e92221329fcf1fead5db57d1aff72941038bbe8229251eff",
+    "cinqcent": "7a9cd209a2a29153e92221329fcf1fead5db57d1aff72941038bbe8229251eff"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000422Z-00000106",
+    "key": "3233abdb90cd4c9dad64aa10d27ec547078a53954aa31e329b785a0eafad54bd",
+    "t": "2026-11-07T00:04:22Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000422Z-00000106"
+  },
+  {
+   "cell": "holt:tinyhat64+smaller",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "ac239793ce02c1043e74cd7ddd9ab0404f79ae26b427ec1ab0bf6f70c432cbc3",
+   "keys": {
+    "chopin": "ac239793ce02c1043e74cd7ddd9ab0404f79ae26b427ec1ab0bf6f70c432cbc3",
+    "cinqcent": "ac239793ce02c1043e74cd7ddd9ab0404f79ae26b427ec1ab0bf6f70c432cbc3"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000423Z-00000107",
+    "key": "88bc7890cff9a8b6e09df1c589d139027fc710f03485c6304de7ac0640d517f6",
+    "t": "2026-11-07T00:04:23Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000423Z-00000107"
+  },
+  {
+   "cell": "holt:debian13+oneshot",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "e2603b6b4c524cf5becbd544a61ea674da2a751f8ee76c87311febf2b882dbbd",
+   "keys": {
+    "chopin": "e2603b6b4c524cf5becbd544a61ea674da2a751f8ee76c87311febf2b882dbbd",
+    "cinqcent": "e2603b6b4c524cf5becbd544a61ea674da2a751f8ee76c87311febf2b882dbbd"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000424Z-00000108",
+    "key": "83479177e6d734eed631c4360154cbf83dd9eb9ce8c0194ee10f4f1f7ffac855",
+    "t": "2026-11-07T00:04:24Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000424Z-00000108"
+  },
+  {
+   "cell": "holt:mint22+oneshot",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "f676af23ad554192dbca89a2d70d60b39bbf70350c4a3536d9c65414eef16673",
+   "keys": {
+    "chopin": "f676af23ad554192dbca89a2d70d60b39bbf70350c4a3536d9c65414eef16673",
+    "cinqcent": "f676af23ad554192dbca89a2d70d60b39bbf70350c4a3536d9c65414eef16673"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000425Z-00000109",
+    "key": "9fe77bc6731aa652178037e72d43f3242a8ae9baf6800a844d0f80023068ff01",
+    "t": "2026-11-07T00:04:25Z"
+   },
+   "part": null,
+   "reasons": [
+    "mint22's golden plan changed in partition"
+   ],
+   "rep": null,
+   "rule": "holt:variants",
+   "running": null,
+   "status": "due",
+   "via": null
+  },
+  {
+   "cell": "holt:arch+oneshot",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "f7dd70c0e035e230a0285eb7d3b7b3537c629ef629c9504dd5edefbbc9a7d6a6",
+   "keys": {
+    "chopin": "f7dd70c0e035e230a0285eb7d3b7b3537c629ef629c9504dd5edefbbc9a7d6a6",
+    "cinqcent": "f7dd70c0e035e230a0285eb7d3b7b3537c629ef629c9504dd5edefbbc9a7d6a6"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000426Z-0000010a",
+    "key": "91efba0334afc3cdce68531e5e6e4719e3613376badcadfe4a1980c841fb8802",
+    "t": "2026-11-07T00:04:26Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000426Z-0000010a"
+  },
+  {
+   "cell": "holt:alpine324+oneshot",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "b8aaa2b30923c04916becbeeccbedbf88c3aa3f1ae2982c047e9384a2d15589b",
+   "keys": {
+    "chopin": "b8aaa2b30923c04916becbeeccbedbf88c3aa3f1ae2982c047e9384a2d15589b",
+    "cinqcent": "b8aaa2b30923c04916becbeeccbedbf88c3aa3f1ae2982c047e9384a2d15589b"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000427Z-0000010b",
+    "key": "f5fc32c551513329729cd6de4fcedb2596fa36174bb8a01307ed842bad3e55a3",
+    "t": "2026-11-07T00:04:27Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000427Z-0000010b"
+  },
+  {
+   "cell": "holt:debian13-stack+degraded",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "36144d076ae2f94b61ada84482b06d284d33dbf667492fe8fcbfccdd13cfad49",
+   "keys": {
+    "chopin": "36144d076ae2f94b61ada84482b06d284d33dbf667492fe8fcbfccdd13cfad49",
+    "cinqcent": "36144d076ae2f94b61ada84482b06d284d33dbf667492fe8fcbfccdd13cfad49"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000428Z-0000010c",
+    "key": "cd2d91c7b757dd21fd54d1265f794aa6ccef095bf5a9910d069140a08512550b",
+    "t": "2026-11-07T00:04:28Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its degraded source dump isn't in the corpus"
+   ],
+   "rep": null,
+   "rule": "holt:variants",
+   "running": null,
+   "status": "due",
+   "via": null
+  },
+  {
+   "cell": "holt:ubuntu26-raid+degraded",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "03169d7d68a77ac51cc3969b49fe2d116df68b4ce3a8375a0f1e4df1f5c36352",
+   "keys": {
+    "chopin": "03169d7d68a77ac51cc3969b49fe2d116df68b4ce3a8375a0f1e4df1f5c36352",
+    "cinqcent": "03169d7d68a77ac51cc3969b49fe2d116df68b4ce3a8375a0f1e4df1f5c36352"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000429Z-0000010d",
+    "key": "057cc963c94476002b481ae358c111eeed1b6ce762c46524fe1f383e93d8d1fd",
+    "t": "2026-11-07T00:04:29Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its degraded source dump isn't in the corpus"
+   ],
+   "rep": null,
+   "rule": "holt:variants",
+   "running": null,
+   "status": "due",
+   "via": null
+  },
+  {
+   "cell": "holt:debian13+reformat-ext4",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "ff8da39ce2e6b03c0c9ac07489e228522a20634d23b352c272b17ee238f74d2b",
+   "keys": {
+    "chopin": "ff8da39ce2e6b03c0c9ac07489e228522a20634d23b352c272b17ee238f74d2b",
+    "cinqcent": "ff8da39ce2e6b03c0c9ac07489e228522a20634d23b352c272b17ee238f74d2b"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000430Z-0000010e",
+    "key": "3d94b7ff1ba903b1ffb3eb91e0fb2824f0b59e48f5b3327a0cb7b46c2a8f8783",
+    "t": "2026-11-07T00:04:30Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000430Z-0000010e"
+  },
+  {
+   "cell": "holt:leap16+reformat-ext4",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "bec784b43d092df957e1abf58722c4ed299f669485d9c044605f300ed1d0139b",
+   "keys": {
+    "chopin": "bec784b43d092df957e1abf58722c4ed299f669485d9c044605f300ed1d0139b",
+    "cinqcent": "bec784b43d092df957e1abf58722c4ed299f669485d9c044605f300ed1d0139b"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000431Z-0000010f",
+    "key": "9db43ef4a63142f19ecb24377d94b872a5484b5a500b143e6e914c7b7f30a34a",
+    "t": "2026-11-07T00:04:31Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000431Z-0000010f"
+  },
+  {
+   "cell": "holt:anduinos2+reformat-ext4",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "fa791a5136a62c9a34979e7e3c8f866e035067320c7f21848c0846bc3bdecfb6",
+   "keys": {
+    "chopin": "fa791a5136a62c9a34979e7e3c8f866e035067320c7f21848c0846bc3bdecfb6",
+    "cinqcent": "fa791a5136a62c9a34979e7e3c8f866e035067320c7f21848c0846bc3bdecfb6"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000432Z-00000110",
+    "key": "29dc0453f071dd5afee53c70ccf5f80c69d44685263ec3b90d823c987c5ca3bd",
+    "t": "2026-11-07T00:04:32Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000432Z-00000110"
+  },
+  {
+   "cell": "holt:biglinux+reformat-ext4",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "c5731e6dfee90a7c78575596e77fed443f10bb995231a011fa3f80fed0cd7ee2",
+   "keys": {
+    "chopin": "c5731e6dfee90a7c78575596e77fed443f10bb995231a011fa3f80fed0cd7ee2",
+    "cinqcent": "c5731e6dfee90a7c78575596e77fed443f10bb995231a011fa3f80fed0cd7ee2"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000433Z-00000111",
+    "key": "90622bcb0ffafbff087dd3120ec426bc462250a8a615b7b9c983897dbed82a42",
+    "t": "2026-11-07T00:04:33Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000433Z-00000111"
+  },
+  {
+   "cell": "holt:pclinuxos-bios+reformat-ext4",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "2013f87c110d867444ec65bd306ec969e87ccf345bef4bb35f5ee2ab158ef657",
+   "keys": {
+    "chopin": "2013f87c110d867444ec65bd306ec969e87ccf345bef4bb35f5ee2ab158ef657",
+    "cinqcent": "2013f87c110d867444ec65bd306ec969e87ccf345bef4bb35f5ee2ab158ef657"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000434Z-00000112",
+    "key": "eba0bf4e6921599e69e384f088dfcbd28e17ee8cc83cc1e12a61f838aa9ec896",
+    "t": "2026-11-07T00:04:34Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000434Z-00000112"
+  },
+  {
+   "cell": "holt:fedora44+reformat-xfs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "08167ec48f123de76ec8deba6ee0e8add4807e19890e051aa383595997c81088",
+   "keys": {
+    "chopin": "08167ec48f123de76ec8deba6ee0e8add4807e19890e051aa383595997c81088",
+    "cinqcent": "08167ec48f123de76ec8deba6ee0e8add4807e19890e051aa383595997c81088"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000435Z-00000113",
+    "key": "b638ee7008e5c6e1cdfa75b9f808a76e1cf639e105f3bcd0280d70cebd128ce5",
+    "t": "2026-11-07T00:04:35Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000435Z-00000113"
+  },
+  {
+   "cell": "holt:void-musl+reformat-xfs",
+   "differ": [],
+   "est": {
+    "gb": 0.0,
+    "gm": 1.0,
+    "src": "history:1",
+    "wall_s": 100
+   },
+   "host": "any",
+   "key": "ec9ddc39fe6b9505f03596a03a416f9980c4687596dd1d6aedc8e6646ca9b530",
+   "keys": {
+    "chopin": "ec9ddc39fe6b9505f03596a03a416f9980c4687596dd1d6aedc8e6646ca9b530",
+    "cinqcent": "ec9ddc39fe6b9505f03596a03a416f9980c4687596dd1d6aedc8e6646ca9b530"
+   },
+   "klass": null,
+   "last_pass": {
+    "host": "chopin",
+    "id": "chopin-20261107T000436Z-00000114",
+    "key": "263a1c23146edbaf485b64989e660df0b8aee52604f6e9434de21ac31a089cd9",
+    "t": "2026-11-07T00:04:36Z"
+   },
+   "part": null,
+   "reasons": [
+    "plan-visible change; its golden plans are unchanged"
+   ],
+   "rep": null,
+   "rule": "carry:plan-diff",
+   "running": null,
+   "status": "carried",
+   "via": "chopin-20261107T000436Z-00000114"
+  }
+ ],
+ "classes": [],
+ "family": "holt",
+ "header": {
+  "base": "BASE",
+  "copy": "fixture",
+  "facts": {
+   "chopin": "2026-11-08T05:00:00Z",
+   "cinqcent": "2026-11-08T05:00:00Z"
+  },
+  "ledger_rows": 146,
+  "pulled": {
+   "chopin": null,
+   "cinqcent": null
+  },
+  "sweep": "sweep: SweepTest2 never ran, due now",
+  "uncommitted": 0,
+  "unreachable": []
+ },
+ "notes": [],
+ "set": {
+  "holt_built": [],
+  "holt_code": "18b730e1ac057273c49fd1524b99a581943d753cda18d767eb3bbd1d44c07bd2",
+  "name": "bko-bin"
+ },
+ "totals": {
+  "cells": 132,
+  "counts": {
+   "awaiting-canaries": 0,
+   "canary-verified": 0,
+   "carried": 126,
+   "class-pending": 0,
+   "current": 0,
+   "due": 6,
+   "not-runnable": 0,
+   "soft-stale": 0,
+   "to-class": 0
+  },
+  "due": 6,
+  "gb": {
+   "chopin": 0.0,
+   "cinqcent": 0.0
+  },
+  "gm": 6.0
+ },
+ "unmapped": [],
+ "v": 1,
+ "word": {
+  "all": false,
+  "family": "holt",
+  "form": "bare",
+  "letters": [],
+  "names": [],
+  "notes": [],
+  "plan": true,
+  "prefixes": [],
+  "release": false,
+  "round": null,
+  "stale": false,
+  "sweep": false,
+  "text": "HoltTest2 plan",
+  "update": false,
+  "variants": [],
+  "word": "HoltTest2"
+ }
+}

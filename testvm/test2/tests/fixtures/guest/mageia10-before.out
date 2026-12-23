@@ -1,0 +1,1394 @@
+=== cmd image-rules
+S-mga L-grub K-mga B-lin M-lin
+=== file /etc/os-release
+NAME="Mageia"
+VERSION="10"
+ID=mageia
+VERSION_ID=10
+ID_LIKE="mandriva fedora"
+PRETTY_NAME="Mageia 10"
+ANSI_COLOR="1;36"
+HOME_URL="https://www.mageia.org/"
+SUPPORT_URL="https://www.mageia.org/support/"
+BUG_REPORT_URL="https://bugs.mageia.org/"
+PRIVACY_POLICY_URL="https://wiki.mageia.org/en/Privacy_policy"
+
+=== file /etc/urpmi/urpmi.cfg
+{
+}
+
+Core\ Release  {
+  key-ids: 80420f66
+  mirrorlist: $MIRRORLIST
+  with-dir: media/core/release
+}
+
+Core\ Release\ Debug  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/debug/core/release
+}
+
+Core\ Updates  {
+  key-ids: 80420f66
+  mirrorlist: $MIRRORLIST
+  update
+  with-dir: media/core/updates
+}
+
+Core\ Updates\ Debug  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/debug/core/updates
+}
+
+Core\ Updates\ Testing  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/core/updates_testing
+}
+
+Core\ Updates\ Testing\ Debug  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/debug/core/updates_testing
+}
+
+Core\ Backports  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/core/backports
+}
+
+Core\ Backports\ Debug  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/debug/core/backports
+}
+
+Core\ Backports\ Testing  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/core/backports_testing
+}
+
+Core\ Backports\ Testing\ Debug  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/debug/core/backports_testing
+}
+
+Nonfree\ Release  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/nonfree/release
+}
+
+Nonfree\ Release\ Debug  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/debug/nonfree/release
+}
+
+Nonfree\ Updates  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  update
+  with-dir: media/nonfree/updates
+}
+
+Nonfree\ Updates\ Debug  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/debug/nonfree/updates
+}
+
+Nonfree\ Updates\ Testing  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/nonfree/updates_testing
+}
+
+Nonfree\ Updates\ Testing\ Debug  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/debug/nonfree/updates_testing
+}
+
+Nonfree\ Backports  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/nonfree/backports
+}
+
+Nonfree\ Backports\ Debug  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/debug/nonfree/backports
+}
+
+Nonfree\ Backports\ Testing  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/nonfree/backports_testing
+}
+
+Nonfree\ Backports\ Testing\ Debug  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/debug/nonfree/backports_testing
+}
+
+Tainted\ Release  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/tainted/release
+}
+
+Tainted\ Release\ Debug  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/debug/tainted/release
+}
+
+Tainted\ Updates  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  update
+  with-dir: media/tainted/updates
+}
+
+Tainted\ Updates\ Debug  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/debug/tainted/updates
+}
+
+Tainted\ Updates\ Testing  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/tainted/updates_testing
+}
+
+Tainted\ Updates\ Testing\ Debug  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/debug/tainted/updates_testing
+}
+
+Tainted\ Backports  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/tainted/backports
+}
+
+Tainted\ Backports\ Debug  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/debug/tainted/backports
+}
+
+Tainted\ Backports\ Testing  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/tainted/backports_testing
+}
+
+Tainted\ Backports\ Testing\ Debug  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/debug/tainted/backports_testing
+}
+
+Core\ 32bit\ Release  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/../../i686/media/core/release
+}
+
+Core\ 32bit\ Updates  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  update
+  with-dir: media/../../i686/media/core/updates
+}
+
+Core\ 32bit\ Updates\ Testing  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/../../i686/media/core/updates_testing
+}
+
+Core\ 32bit\ Backports  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/../../i686/media/core/backports
+}
+
+Core\ 32bit\ Backports\ Testing  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/../../i686/media/core/backports_testing
+}
+
+Nonfree\ 32bit\ Release  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/../../i686/media/nonfree/release
+}
+
+Nonfree\ 32bit\ Updates  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  update
+  with-dir: media/../../i686/media/nonfree/updates
+}
+
+Nonfree\ 32bit\ Updates\ Testing  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/../../i686/media/nonfree/updates_testing
+}
+
+Nonfree\ 32bit\ Backports  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/../../i686/media/nonfree/backports
+}
+
+Nonfree\ 32bit\ Backports\ Testing  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/../../i686/media/nonfree/backports_testing
+}
+
+Tainted\ 32bit\ Release  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/../../i686/media/tainted/release
+}
+
+Tainted\ 32bit\ Updates  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  update
+  with-dir: media/../../i686/media/tainted/updates
+}
+
+Tainted\ 32bit\ Updates\ Testing  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/../../i686/media/tainted/updates_testing
+}
+
+Tainted\ 32bit\ Backports  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/../../i686/media/tainted/backports
+}
+
+Tainted\ 32bit\ Backports\ Testing  {
+  ignore
+  mirrorlist: $MIRRORLIST
+  with-dir: media/../../i686/media/tainted/backports_testing
+}
+
+=== file /etc/yum.repos.d/mageia-i686.repo
+[mageia-i686]
+name=Mageia $releasever - i686
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/core/release/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=core&repo=release
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=core&repo=release
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates-i686]
+name=Mageia $releasever - i686 - Updates
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/core/updates/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=core&repo=updates
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=core&repo=updates
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates_testing-i686]
+name=Mageia $releasever - i686 - Test Updates
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/core/updates_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=core&repo=updates_testing
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=core&repo=updates_testing
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports-i686]
+name=Mageia $releasever - i686 - Backports
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/core/backports/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=core&repo=backports
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=core&repo=backports
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports_testing-i686]
+name=Mageia $releasever - i686 - Test Backports
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/core/backports_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=core&repo=backports_testing
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=core&repo=backports_testing
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[mageia-i686-debuginfo]
+name=Mageia $releasever - i686 - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/debug/core/release/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=core&repo=release&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=core&repo=release&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates-i686-debuginfo]
+name=Mageia $releasever - i686 - Updates - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/debug/core/updates/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=core&repo=updates&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=core&repo=updates&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates_testing-i686-debuginfo]
+name=Mageia $releasever - i686 - Test Updates - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/debug/core/updates_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=core&repo=updates_testing&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=core&repo=updates_testing&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports-i686-debuginfo]
+name=Mageia $releasever - i686 - Backports - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/debug/core/backports/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=core&repo=backports&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=core&repo=backports&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports_testing-i686-debuginfo]
+name=Mageia $releasever - i686 - Test Backports - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/debug/core/backports_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=core&repo=backports_testing&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=core&repo=backports_testing&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+=== file /etc/yum.repos.d/mageia-nonfree-i686.repo
+[mageia-i686-nonfree]
+name=Mageia $releasever - i686 - Nonfree
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/nonfree/release/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=nonfree&repo=release
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=nonfree&repo=release
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates-i686-nonfree]
+name=Mageia $releasever - i686 - Nonfree - Updates
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/nonfree/updates/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=nonfree&repo=updates
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=nonfree&repo=updates
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates_testing-i686-nonfree]
+name=Mageia $releasever - i686 - Nonfree - Test Updates
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/nonfree/updates_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=nonfree&repo=updates_testing
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=nonfree&repo=updates_testing
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports-i686-nonfree]
+name=Mageia $releasever - i686 - Nonfree - Backports
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/nonfree/backports/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=nonfree&repo=backports
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=nonfree&repo=backports
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports_testing-i686-nonfree]
+name=Mageia $releasever - i686 - Nonfree - Test Backports
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/nonfree/backports_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=nonfree&repo=backports_testing
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=nonfree&repo=backports_testing
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[mageia-i686-nonfree-debuginfo]
+name=Mageia $releasever - i686 - Nonfree - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/debug/nonfree/release/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=nonfree&repo=release&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=nonfree&repo=release&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates-i686-nonfree-debuginfo]
+name=Mageia $releasever - i686 - Nonfree - Updates - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/debug/nonfree/updates/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=nonfree&repo=updates&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=nonfree&repo=updates&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates_testing-i686-nonfree-debuginfo]
+name=Mageia $releasever - i686 - Nonfree - Test Updates - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/debug/nonfree/updates_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=nonfree&repo=updates_testing&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=nonfree&repo=updates_testing&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports-i686-nonfree-debuginfo]
+name=Mageia $releasever - i686 - Nonfree - Backports - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/debug/nonfree/backports/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=nonfree&repo=backports&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=nonfree&repo=backports&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports_testing-i686-nonfree-debuginfo]
+name=Mageia $releasever - i686 - Nonfree - Test Backports - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/debug/nonfree/backports_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=nonfree&repo=backports_testing&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=nonfree&repo=backports_testing&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+=== file /etc/yum.repos.d/mageia-nonfree-x86_64-source.repo
+[mageia-x86_64-nonfree-source]
+name=Mageia $releasever - x86_64 - Nonfree - Source
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/SRPMS/core/release/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=nonfree&repo=release&source=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=nonfree&repo=release&source=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates-x86_64-nonfree-source]
+name=Mageia $releasever - x86_64 - Nonfree - Updates - Source
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/SRPMS/core/updates/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=nonfree&repo=updates&source=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=nonfree&repo=updates&source=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates_testing-x86_64-nonfree-source]
+name=Mageia $releasever - x86_64 - Nonfree - Test Updates - Source
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/SRPMS/core/updates_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=nonfree&repo=updates_testing&source=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=nonfree&repo=updates_testing&source=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports-x86_64-nonfree-source]
+name=Mageia $releasever - x86_64 - Nonfree - Backports - Source
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/SRPMS/core/backports/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=nonfree&repo=backports&source=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=nonfree&repo=backports&source=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports_testing-x86_64-nonfree-source]
+name=Mageia $releasever - x86_64 - Nonfree - Test Backports - Source
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/SRPMS/core/backports_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=nonfree&repo=backports_testing&source=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=nonfree&repo=backports_testing&source=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+=== file /etc/yum.repos.d/mageia-nonfree-x86_64.repo
+[mageia-x86_64-nonfree]
+name=Mageia $releasever - x86_64 - Nonfree
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/nonfree/release/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=nonfree&repo=release
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=nonfree&repo=release
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates-x86_64-nonfree]
+name=Mageia $releasever - x86_64 - Nonfree - Updates
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/nonfree/updates/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=nonfree&repo=updates
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=nonfree&repo=updates
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates_testing-x86_64-nonfree]
+name=Mageia $releasever - x86_64 - Nonfree - Test Updates
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/nonfree/updates_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=nonfree&repo=updates_testing
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=nonfree&repo=updates_testing
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports-x86_64-nonfree]
+name=Mageia $releasever - x86_64 - Nonfree - Backports
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/nonfree/backports/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=nonfree&repo=backports
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=nonfree&repo=backports
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports_testing-x86_64-nonfree]
+name=Mageia $releasever - x86_64 - Nonfree - Test Backports
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/nonfree/backports_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=nonfree&repo=backports_testing
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=nonfree&repo=backports_testing
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[mageia-x86_64-nonfree-debuginfo]
+name=Mageia $releasever - x86_64 - Nonfree - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/debug/nonfree/release/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=nonfree&repo=release&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=nonfree&repo=release&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates-x86_64-nonfree-debuginfo]
+name=Mageia $releasever - x86_64 - Nonfree - Updates - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/debug/nonfree/updates/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=nonfree&repo=updates&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=nonfree&repo=updates&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates_testing-x86_64-nonfree-debuginfo]
+name=Mageia $releasever - x86_64 - Nonfree - Test Updates - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/debug/nonfree/updates_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=nonfree&repo=updates_testing&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=nonfree&repo=updates_testing&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports-x86_64-nonfree-debuginfo]
+name=Mageia $releasever - x86_64 - Nonfree - Backports - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/debug/nonfree/backports/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=nonfree&repo=backports&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=nonfree&repo=backports&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports_testing-x86_64-nonfree-debuginfo]
+name=Mageia $releasever - x86_64 - Nonfree - Test Backports - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/debug/nonfree/backports_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=nonfree&repo=backports_testing&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=nonfree&repo=backports_testing&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+=== file /etc/yum.repos.d/mageia-tainted-i686.repo
+[mageia-i686-tainted]
+name=Mageia $releasever - i686 - Tainted
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/tainted/release/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=tainted&repo=release
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=tainted&repo=release
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates-i686-tainted]
+name=Mageia $releasever - i686 - Tainted - Updates
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/tainted/updates/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=tainted&repo=updates
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=tainted&repo=updates
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates_testing-i686-tainted]
+name=Mageia $releasever - i686 - Tainted - Test Updates
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/tainted/updates_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=tainted&repo=updates_testing
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=tainted&repo=updates_testing
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports-i686-tainted]
+name=Mageia $releasever - i686 - Tainted - Backports
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/tainted/backports/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=tainted&repo=backports
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=tainted&repo=backports
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports_testing-i686-tainted]
+name=Mageia $releasever - i686 - Tainted - Test Backports
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/tainted/backports_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=tainted&repo=backports_testing
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=tainted&repo=backports_testing
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[mageia-i686-tainted-debuginfo]
+name=Mageia $releasever - i686 - Tainted - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/debug/tainted/release/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=tainted&repo=release&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=tainted&repo=release&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates-i686-tainted-debuginfo]
+name=Mageia $releasever - i686 - Tainted - Updates - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/debug/tainted/updates/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=tainted&repo=updates&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=tainted&repo=updates&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates_testing-i686-tainted-debuginfo]
+name=Mageia $releasever - i686 - Tainted - Test Updates - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/debug/tainted/updates_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=tainted&repo=updates_testing&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=tainted&repo=updates_testing&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports-i686-tainted-debuginfo]
+name=Mageia $releasever - i686 - Tainted - Backports - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/debug/tainted/backports/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=tainted&repo=backports&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=tainted&repo=backports&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports_testing-i686-tainted-debuginfo]
+name=Mageia $releasever - i686 - Tainted - Test Backports - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/i686/media/debug/tainted/backports_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=i686&section=tainted&repo=backports_testing&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=i686&section=tainted&repo=backports_testing&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+=== file /etc/yum.repos.d/mageia-tainted-x86_64-source.repo
+[mageia-x86_64-tainted-source]
+name=Mageia $releasever - x86_64 - Tainted - Source
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/SRPMS/core/release/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=tainted&repo=release&source=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=tainted&repo=release&source=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates-x86_64-tainted-source]
+name=Mageia $releasever - x86_64 - Tainted - Updates - Source
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/SRPMS/core/updates/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=tainted&repo=updates&source=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=tainted&repo=updates&source=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates_testing-x86_64-tainted-source]
+name=Mageia $releasever - x86_64 - Tainted - Test Updates - Source
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/SRPMS/core/updates_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=tainted&repo=updates_testing&source=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=tainted&repo=updates_testing&source=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports-x86_64-tainted-source]
+name=Mageia $releasever - x86_64 - Tainted - Backports - Source
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/SRPMS/core/backports/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=tainted&repo=backports&source=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=tainted&repo=backports&source=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports_testing-x86_64-tainted-source]
+name=Mageia $releasever - x86_64 - Tainted - Test Backports - Source
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/SRPMS/core/backports_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=tainted&repo=backports_testing&source=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=tainted&repo=backports_testing&source=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+=== file /etc/yum.repos.d/mageia-tainted-x86_64.repo
+[mageia-x86_64-tainted]
+name=Mageia $releasever - x86_64 - Tainted
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/tainted/release/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=tainted&repo=release
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=tainted&repo=release
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates-x86_64-tainted]
+name=Mageia $releasever - x86_64 - Tainted - Updates
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/tainted/updates/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=tainted&repo=updates
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=tainted&repo=updates
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates_testing-x86_64-tainted]
+name=Mageia $releasever - x86_64 - Tainted - Test Updates
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/tainted/updates_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=tainted&repo=updates_testing
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=tainted&repo=updates_testing
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports-x86_64-tainted]
+name=Mageia $releasever - x86_64 - Tainted - Backports
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/tainted/backports/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=tainted&repo=backports
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=tainted&repo=backports
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports_testing-x86_64-tainted]
+name=Mageia $releasever - x86_64 - Tainted - Test Backports
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/tainted/backports_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=tainted&repo=backports_testing
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=tainted&repo=backports_testing
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[mageia-x86_64-tainted-debuginfo]
+name=Mageia $releasever - x86_64 - Tainted - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/debug/tainted/release/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=tainted&repo=release&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=tainted&repo=release&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates-x86_64-tainted-debuginfo]
+name=Mageia $releasever - x86_64 - Tainted - Updates - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/debug/tainted/updates/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=tainted&repo=updates&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=tainted&repo=updates&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates_testing-x86_64-tainted-debuginfo]
+name=Mageia $releasever - x86_64 - Tainted - Test Updates - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/debug/tainted/updates_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=tainted&repo=updates_testing&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=tainted&repo=updates_testing&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports-x86_64-tainted-debuginfo]
+name=Mageia $releasever - x86_64 - Tainted - Backports - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/debug/tainted/backports/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=tainted&repo=backports&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=tainted&repo=backports&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports_testing-x86_64-tainted-debuginfo]
+name=Mageia $releasever - x86_64 - Tainted - Test Backports - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/debug/tainted/backports_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=tainted&repo=backports_testing&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=tainted&repo=backports_testing&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+=== file /etc/yum.repos.d/mageia-x86_64-source.repo
+[mageia-x86_64-source]
+name=Mageia $releasever - x86_64 - Source
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/SRPMS/core/release/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=core&repo=release&source=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=core&repo=release&source=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates-x86_64-source]
+name=Mageia $releasever - x86_64 - Updates - Source
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/SRPMS/core/updates/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=core&repo=updates&source=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=core&repo=updates&source=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates_testing-x86_64-source]
+name=Mageia $releasever - x86_64 - Test Updates - Source
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/SRPMS/core/updates_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=core&repo=updates_testing&source=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=core&repo=updates_testing&source=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports-x86_64-source]
+name=Mageia $releasever - x86_64 - Backports - Source
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/SRPMS/core/backports/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=core&repo=backports&source=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=core&repo=backports&source=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports_testing-x86_64-source]
+name=Mageia $releasever - x86_64 - Test Backports - Source
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/SRPMS/core/backports_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=core&repo=backports_testing&source=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=core&repo=backports_testing&source=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+=== file /etc/yum.repos.d/mageia-x86_64.repo
+[mageia-x86_64]
+name=Mageia $releasever - x86_64
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/core/release/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=core&repo=release
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=core&repo=release
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=1
+
+[updates-x86_64]
+name=Mageia $releasever - x86_64 - Updates
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/core/updates/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=core&repo=updates
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=core&repo=updates
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=1
+
+[updates_testing-x86_64]
+name=Mageia $releasever - x86_64 - Test Updates
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/core/updates_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=core&repo=updates_testing
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=core&repo=updates_testing
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports-x86_64]
+name=Mageia $releasever - x86_64 - Backports
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/core/backports/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=core&repo=backports
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=core&repo=backports
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports_testing-x86_64]
+name=Mageia $releasever - x86_64 - Test Backports
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/core/backports_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=core&repo=backports_testing
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=core&repo=backports_testing
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[mageia-x86_64-debuginfo]
+name=Mageia $releasever - x86_64 - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/debug/core/release/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=core&repo=release&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=core&repo=release&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates-x86_64-debuginfo]
+name=Mageia $releasever - x86_64 - Updates - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/debug/core/updates/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=core&repo=updates&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=core&repo=updates&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[updates_testing-x86_64-debuginfo]
+name=Mageia $releasever - x86_64 - Test Updates - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/debug/core/updates_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=core&repo=updates_testing&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=core&repo=updates_testing&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports-x86_64-debuginfo]
+name=Mageia $releasever - x86_64 - Backports - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/debug/core/backports/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=core&repo=backports&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=core&repo=backports&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+[backports_testing-x86_64-debuginfo]
+name=Mageia $releasever - x86_64 - Test Backports - Debug
+#baseurl=https://mirrors.kernel.org/mageia/distrib/$releasever/x86_64/media/debug/core/backports_testing/
+#metalink=https://mirrors.mageia.org/metalink?distrib=mageia-$releasever&arch=x86_64&section=core&repo=backports_testing&debug=true
+mirrorlist=https://www.mageia.org/mirrorlist/?release=$releasever&arch=x86_64&section=core&repo=backports_testing&debug=1
+gpgcheck=1
+gpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-Mageia
+fastestmirror=1
+enabled=0
+
+=== cmd mga-dnf
+repo mageia-i686.repo
+repo mageia-nonfree-i686.repo
+repo mageia-nonfree-x86_64-source.repo
+repo mageia-nonfree-x86_64.repo
+repo mageia-tainted-i686.repo
+repo mageia-tainted-x86_64-source.repo
+repo mageia-tainted-x86_64.repo
+repo mageia-x86_64-source.repo
+repo mageia-x86_64.repo
+dnf dnf
+dnf dnf5
+=== file /boot/grub2/grub.cfg
+#
+# DO NOT EDIT THIS FILE
+#
+# It is automatically generated by grub2-mkconfig using templates
+# from /etc/grub.d and settings from /etc/default/grub
+#
+
+### BEGIN /etc/grub.d/00_header ###
+set pager=1
+
+if [ -f ${config_directory}/grubenv ]; then
+  load_env -f ${config_directory}/grubenv
+elif [ -s $prefix/grubenv ]; then
+  load_env
+fi
+if [ "${next_entry}" ] ; then
+   set default="${next_entry}"
+   set next_entry=
+   save_env next_entry
+   set boot_once=true
+else
+   set default="${saved_entry}"
+fi
+
+if [ x"${feature_menuentry_id}" = xy ]; then
+  menuentry_id_option="--id"
+else
+  menuentry_id_option=""
+fi
+
+export menuentry_id_option
+
+if [ "${prev_saved_entry}" ]; then
+  set saved_entry="${prev_saved_entry}"
+  save_env saved_entry
+  set prev_saved_entry=
+  save_env prev_saved_entry
+  set boot_once=true
+fi
+
+function savedefault {
+  if [ -z "${boot_once}" ]; then
+    saved_entry="${chosen}"
+    save_env saved_entry
+  fi
+}
+
+function load_video {
+  if [ x$feature_all_video_module = xy ]; then
+    insmod all_video
+  else
+    insmod efi_gop
+    insmod efi_uga
+    insmod ieee1275_fb
+    insmod vbe
+    insmod vga
+    insmod video_bochs
+    insmod video_cirrus
+  fi
+}
+
+serial --unit=0 --speed=115200
+terminal_input console serial
+terminal_output console serial
+if [ x$feature_timeout_style = xy ] ; then
+  set timeout_style=menu
+  set timeout=10
+# Fallback normal timeout code in case the timeout_style feature is
+# unavailable.
+else
+  set timeout=10
+fi
+### END /etc/grub.d/00_header ###
+
+### BEGIN /etc/grub.d/01_users ###
+if [ -f ${prefix}/user.cfg ]; then
+  source ${prefix}/user.cfg
+  if [ -n "${GRUB2_PASSWORD}" ]; then
+    set superusers="root"
+    export superusers
+    password_pbkdf2 root ${GRUB2_PASSWORD}
+  fi
+fi
+### END /etc/grub.d/01_users ###
+
+### BEGIN /etc/grub.d/08_fallback_counting ###
+insmod increment
+# Check if boot_counter exists and boot_success=0 to activate this behaviour.
+if [ -n "${boot_counter}" -a "${boot_success}" = "0" ]; then
+  # if countdown has ended, choose to boot rollback deployment,
+  # i.e. default=1 on OSTree-based systems.
+  if  [ "${boot_counter}" = "0" -o "${boot_counter}" = "-1" ]; then
+    set default=1
+    set boot_counter=-1
+  # otherwise decrement boot_counter
+  else
+    decrement boot_counter
+  fi
+  save_env boot_counter
+fi
+### END /etc/grub.d/08_fallback_counting ###
+
+### BEGIN /etc/grub.d/10_linux ###
+menuentry 'Mageia' --class mageia --class gnu-linux --class gnu --class os --unrestricted $menuentry_id_option 'gnulinux-simple-01234567-89ab-cdef-0123-456789abcdef' {
+	savedefault
+	load_video
+	set gfxpayload=auto
+	insmod gzio
+	insmod part_gpt
+	insmod ext2
+	search --no-floppy --fs-uuid --set=root 01234567-89ab-cdef-0123-456789abcdef
+	echo	'Loading Linux 6.18.60-desktop-1.mga10 ...'
+	linux	/boot/vmlinuz-6.18.60-desktop-1.mga10 root=UUID=01234567-89ab-cdef-0123-456789abcdef ro console=tty0 console=ttyS0,115200n8 nokmsboot noiswmd resume=UUID=fedcba98-7654-3210-fedc-ba9876543210 console=ttyS0,115200n8 audit=0
+	echo	'Loading initial ramdisk ...'
+	initrd	/boot/initrd-6.18.60-desktop-1.mga10.img
+}
+submenu 'Advanced options for Mageia' $menuentry_id_option 'gnulinux-advanced-01234567-89ab-cdef-0123-456789abcdef' {
+	menuentry 'Mageia (6.18.60-desktop-1.mga10) 10' --class mageia --class gnu-linux --class gnu --class os --unrestricted $menuentry_id_option 'gnulinux-6.18.60-desktop-1.mga10-advanced-01234567-89ab-cdef-0123-456789abcdef' {
+	savedefault
+		load_video
+		set gfxpayload=auto
+		insmod gzio
+		insmod part_gpt
+		insmod ext2
+		search --no-floppy --fs-uuid --set=root 01234567-89ab-cdef-0123-456789abcdef
+		echo	'Loading Linux 6.18.60-desktop-1.mga10 ...'
+		linux	/boot/vmlinuz-6.18.60-desktop-1.mga10 root=UUID=01234567-89ab-cdef-0123-456789abcdef ro console=tty0 console=ttyS0,115200n8 nokmsboot noiswmd resume=UUID=fedcba98-7654-3210-fedc-ba9876543210 console=ttyS0,115200n8 audit=0
+		echo	'Loading initial ramdisk ...'
+		initrd	/boot/initrd-6.18.60-desktop-1.mga10.img
+	}
+	menuentry 'Mageia (6.18.60-desktop-1.mga10) 10 (recovery mode)' --class mageia --class gnu-linux --class gnu --class os --unrestricted $menuentry_id_option 'gnulinux-6.18.60-desktop-1.mga10-recovery-01234567-89ab-cdef-0123-456789abcdef' {
+		load_video
+		set gfxpayload=auto
+		insmod gzio
+		insmod part_gpt
+		insmod ext2
+		search --no-floppy --fs-uuid --set=root 01234567-89ab-cdef-0123-456789abcdef
+		echo	'Loading Linux 6.18.60-desktop-1.mga10 ...'
+		linux	/boot/vmlinuz-6.18.60-desktop-1.mga10 root=UUID=01234567-89ab-cdef-0123-456789abcdef ro failsafe console=tty0 console=ttyS0,115200n8
+		echo	'Loading initial ramdisk ...'
+		initrd	/boot/initrd-6.18.60-desktop-1.mga10.img
+	}
+	menuentry 'Mageia (6.18.35-desktop-1.mga10) 10' --class mageia --class gnu-linux --class gnu --class os --unrestricted $menuentry_id_option 'gnulinux-6.18.35-desktop-1.mga10-advanced-01234567-89ab-cdef-0123-456789abcdef' {
+	savedefault
+		load_video
+		set gfxpayload=auto
+		insmod gzio
+		insmod part_gpt
+		insmod ext2
+		search --no-floppy --fs-uuid --set=root 01234567-89ab-cdef-0123-456789abcdef
+		echo	'Loading Linux 6.18.35-desktop-1.mga10 ...'
+		linux	/boot/vmlinuz-6.18.35-desktop-1.mga10 root=UUID=01234567-89ab-cdef-0123-456789abcdef ro console=tty0 console=ttyS0,115200n8 nokmsboot noiswmd resume=UUID=fedcba98-7654-3210-fedc-ba9876543210 console=ttyS0,115200n8 audit=0
+		echo	'Loading initial ramdisk ...'
+		initrd	/boot/initrd-6.18.35-desktop-1.mga10.img
+	}
+	menuentry 'Mageia (6.18.35-desktop-1.mga10) 10 (recovery mode)' --class mageia --class gnu-linux --class gnu --class os --unrestricted $menuentry_id_option 'gnulinux-6.18.35-desktop-1.mga10-recovery-01234567-89ab-cdef-0123-456789abcdef' {
+		load_video
+		set gfxpayload=auto
+		insmod gzio
+		insmod part_gpt
+		insmod ext2
+		search --no-floppy --fs-uuid --set=root 01234567-89ab-cdef-0123-456789abcdef
+		echo	'Loading Linux 6.18.35-desktop-1.mga10 ...'
+		linux	/boot/vmlinuz-6.18.35-desktop-1.mga10 root=UUID=01234567-89ab-cdef-0123-456789abcdef ro failsafe console=tty0 console=ttyS0,115200n8
+		echo	'Loading initial ramdisk ...'
+		initrd	/boot/initrd-6.18.35-desktop-1.mga10.img
+	}
+}
+
+### END /etc/grub.d/10_linux ###
+
+### BEGIN /etc/grub.d/10_reset_boot_success ###
+# Hiding the menu is ok if last boot was ok or if this is a first boot attempt to boot the entry
+if [ "${boot_success}" = "1" -o "${boot_indeterminate}" = "1" ]; then
+  set menu_hide_ok=1
+else
+  set menu_hide_ok=0 
+fi
+# Reset boot_indeterminate after a successful boot
+if [ "${boot_success}" = "1" ] ; then
+  set boot_indeterminate=0
+# Avoid boot_indeterminate causing the menu to be hidden more than once
+elif [ "${boot_indeterminate}" = "1" ]; then
+  set boot_indeterminate=2
+fi
+# Reset boot_success for current boot 
+set boot_success=0
+save_env boot_success boot_indeterminate
+### END /etc/grub.d/10_reset_boot_success ###
+
+### BEGIN /etc/grub.d/12_menu_auto_hide ###
+### END /etc/grub.d/12_menu_auto_hide ###
+
+### BEGIN /etc/grub.d/14_menu_show_once ###
+if [ x$feature_timeout_style = xy ]; then
+  if [ "${menu_show_once_timeout}" ]; then
+    set timeout_style=menu
+    set timeout="${menu_show_once_timeout}"
+    unset menu_show_once_timeout
+    save_env menu_show_once_timeout
+  fi
+fi
+### END /etc/grub.d/14_menu_show_once ###
+
+### BEGIN /etc/grub.d/20_linux_xen ###
+
+### END /etc/grub.d/20_linux_xen ###
+
+### BEGIN /etc/grub.d/20_ppc_terminfo ###
+### END /etc/grub.d/20_ppc_terminfo ###
+
+### BEGIN /etc/grub.d/25_bli ###
+if [ "$grub_platform" = "efi" ]; then
+        if [ ! insmod bli ]; then
+                echo "bli module not available"
+        fi
+fi
+### END /etc/grub.d/25_bli ###
+
+### BEGIN /etc/grub.d/30_os-prober ###
+### END /etc/grub.d/30_os-prober ###
+
+### BEGIN /etc/grub.d/30_uefi-firmware ###
+if [ "$grub_platform" = "efi" ]; then
+	if [ fwsetup --is-supported ]; then
+		menuentry 'UEFI Firmware Settings' $menuentry_id_option 'uefi-firmware' {
+			fwsetup
+		}
+	fi
+fi
+### END /etc/grub.d/30_uefi-firmware ###
+
+### BEGIN /etc/grub.d/40_custom ###
+# This file provides an easy way to add custom menu entries.  Simply type the
+# menu entries you want to add after this comment.  Be careful not to change
+# the 'exec tail' line above.
+### END /etc/grub.d/40_custom ###
+
+### BEGIN /etc/grub.d/41_custom ###
+if [ -f  ${config_directory}/custom.cfg ]; then
+  source ${config_directory}/custom.cfg
+elif [ -z "${config_directory}" -a -f  $prefix/custom.cfg ]; then
+  source $prefix/custom.cfg
+fi
+### END /etc/grub.d/41_custom ###
+
+=== file /boot/grub2/grubenv
+# GRUB Environment Block
+# WARNING: Do not edit this file by tools other than grub-editenv!!!
+saved_entry=gnulinux-simple-01234567-89ab-cdef-0123-456789abcdef
+boot_success=0
+##################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################################
+=== file /etc/default/grub
+GRUB_CMDLINE_LINUX="console=tty0 console=ttyS0,115200n8"
+GRUB_CMDLINE_LINUX_DEFAULT="nokmsboot noiswmd resume=UUID=fedcba98-7654-3210-fedc-ba9876543210 console=ttyS0,115200n8 audit=0"
+GRUB_DEFAULT=saved
+GRUB_DISABLE_OS_PROBER=false
+GRUB_DISABLE_RECOVERY=false
+GRUB_DISABLE_SUBMENU=n
+GRUB_DISTRIBUTOR=Mageia
+GRUB_ENABLE_CRYPTODISK=y
+GRUB_GFXMODE=1024x768x32
+GRUB_GFXPAYLOAD_LINUX=auto
+GRUB_SAVEDEFAULT=true
+GRUB_SERIAL_COMMAND="serial --unit=0 --speed=115200"
+GRUB_TERMINAL="console serial"
+GRUB_TIMEOUT=10
+
+=== cmd df
+Filesystem     1024-blocks    Used Available Capacity Mounted on
+devtmpfs           1958864       0   1958864       0% /dev
+tmpfs              1992672       0   1992672       0% /dev/shm
+tmpfs              1992672     608   1992064       1% /run
+/dev/vda2         28420616 2865904  24085660      11% /
+efivarfs               256      16       236       7% /sys/firmware/efi/efivars
+tmpfs                 1024       0      1024       0% /run/credentials/systemd-journald.service
+tmpfs              1992672       0   1992672       0% /tmp
+/dev/vda1           305564     176    305388       1% /boot/EFI
+tmpfs                 1024       0      1024       0% /run/credentials/getty@tty1.service
+tmpfs                 1024       0      1024       0% /run/credentials/serial-getty@ttyS0.service
+tmpfs               398532      64    398468       1% /run/user/0
+=== cmd kernels
+/boot/vmlinuz-6.18.35-desktop-1.mga10
+/boot/vmlinuz-6.18.60-desktop-1.mga10
+link vmlinuz vmlinuz-6.18.60-desktop-1.mga10
+link initrd.img initrd-6.18.60-desktop-1.mga10.img
+=== cmd after-rules
+S-mga L-grub K-mga B-lin M-lin
+=== cmd boot-state
+init systemd
+state degraded
+failed lm_sensors.service
+failed mdmonitor.service
+=== cmd fstab-check
+ok 3 fstab mounts mounted
+=== cmd mounts
+format mountinfo
+22 28 0:21 / /proc rw,relatime shared:5 - proc proc rw
+23 28 0:22 / /sys rw,nosuid,nodev,noexec,relatime shared:6 - sysfs sysfs rw
+24 28 0:6 / /dev rw,nosuid,noexec shared:2 - devtmpfs devtmpfs rw,size=1958864k,nr_inodes=489716,mode=755,inode64
+25 24 0:23 / /dev/pts rw,nosuid,noexec,relatime shared:3 - devpts devpts rw,gid=5,mode=600,ptmxmode=000
+26 24 0:24 / /dev/shm rw,nosuid,nodev,noexec shared:4 - tmpfs tmpfs rw,inode64
+27 28 0:25 / /run rw,nosuid,nodev,noexec shared:12 - tmpfs tmpfs rw,mode=755,inode64
+28 1 253:2 / / rw,relatime shared:1 - ext4 /dev/vda2 rw
+29 23 0:7 / /sys/kernel/security rw,nosuid,nodev,noexec,relatime shared:7 - securityfs securityfs rw
+30 23 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:8 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot
+31 23 0:27 / /sys/fs/pstore rw,nosuid,nodev,noexec,relatime shared:9 - pstore none rw
+32 23 0:28 / /sys/firmware/efi/efivars rw,nosuid,nodev,noexec,relatime shared:10 - efivarfs efivarfs rw
+33 23 0:29 / /sys/fs/bpf rw,nosuid,nodev,noexec,relatime shared:11 - bpf bpf rw,mode=700
+34 22 0:30 / /proc/sys/fs/binfmt_misc rw,relatime shared:13 - autofs systemd-1 rw,fd=40,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=4527
+35 24 0:20 / /dev/mqueue rw,nosuid,nodev,noexec,relatime shared:14 - mqueue mqueue rw
+36 24 0:31 / /dev/hugepages rw,nosuid,nodev,relatime shared:15 - hugetlbfs hugetlbfs rw,pagesize=2M
+37 23 0:8 / /sys/kernel/debug rw,nosuid,nodev,noexec,relatime shared:16 - debugfs debugfs rw,mode=755
+38 23 0:13 / /sys/kernel/tracing rw,nosuid,nodev,noexec,relatime shared:17 - tracefs tracefs rw
+58 23 0:33 / /sys/fs/fuse/connections rw,nosuid,nodev,noexec,relatime shared:18 - fusectl fusectl rw
+62 27 0:34 / /run/credentials/systemd-journald.service ro,nosuid,nodev,noexec,relatime,nosymfollow shared:20 - tmpfs tmpfs rw,size=1024k,nr_inodes=1024,mode=700,inode64,noswap
+39 23 0:32 / /sys/kernel/config rw,nosuid,nodev,noexec,relatime shared:19 - configfs configfs rw
+41 28 0:35 / /tmp rw,nosuid,nodev shared:43 - tmpfs tmpfs rw,nr_inodes=1048576,inode64,usrquota
+44 28 253:1 / /boot/EFI rw,relatime shared:45 - vfat /dev/vda1 rw,fmask=0022,dmask=0022,codepage=437,iocharset=utf8,shortname=mixed,utf8,errors=remount-ro
+141 27 0:41 / /run/credentials/getty@tty1.service ro,nosuid,nodev,noexec,relatime,nosymfollow shared:109 - tmpfs tmpfs rw,size=1024k,nr_inodes=1024,mode=700,inode64,noswap
+146 27 0:42 / /run/credentials/serial-getty@ttyS0.service ro,nosuid,nodev,noexec,relatime,nosymfollow shared:133 - tmpfs tmpfs rw,size=1024k,nr_inodes=1024,mode=700,inode64,noswap
+47 27 0:43 / /run/user/0 rw,nosuid,nodev,relatime shared:137 - tmpfs tmpfs rw,size=398532k,nr_inodes=99633,mode=700,inode64
+=== cmd kernel
+running 6.18.60-desktop-1.mga10
+installed 6.18.35-desktop-1.mga10
+installed 6.18.60-desktop-1.mga10
+=== end

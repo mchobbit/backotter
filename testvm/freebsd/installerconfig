@@ -1,0 +1,114 @@
+# bsdinstall script for a BackOtter FreeBSD test guest; see bsdinstall(8),
+# SCRIPTING.  make-freebsd.sh fills in the placeholders and puts this on the
+# install media as /etc/installerconfig.
+#
+# Everything up to the "#!" line is the preamble, sourced by the installer
+# itself (on the install media), so it can test what the media holds.
+
+if [ @ROOT_FS@ = zfs ]; then
+	# GPT with a BIOS boot partition, 2 GB swap, pool "zroot" on the rest;
+	# make-freebsd.sh --zfs-mirror: so on vtbd0 and vtbd1 both, the pool a
+	# mirror of the two, each disk's swap partition its own (no gmirror).
+	# make-freebsd.sh --uefi-geli: an EFI system partition instead, and the
+	# pool on GELI, whose passphrase the loader asks for at boot.  The
+	# installer asks for it in a dialog box: bsddialog-geli, first in PATH,
+	# answers.  --bios-geli: the same on BIOS (gptzfsboot asks), and the
+	# swap onetime-encrypted (ZFSBOOT_SWAP_ENCRYPTION).  --bootpool-geli:
+	# UEFI, onetime swap, and /boot on a plain pool "bootpool" of its own
+	# (ZFSBOOT_BOOT_POOL), so the GELI provider is made without GELIBOOT
+	# and keyed by the passphrase and /boot/encryption.key both.
+	export ZFSBOOT_DISKS="@ZFS_DISKS@"
+	export ZFSBOOT_VDEV_TYPE=@ZFS_VDEV_TYPE@
+	export ZFSBOOT_SWAP_MIRROR=
+	export ZFSBOOT_PARTITION_SCHEME=GPT
+	export ZFSBOOT_BOOT_TYPE=@BOOT_TYPE@
+	if [ -f /etc/bsddialog-geli ]; then
+		export ZFSBOOT_GELI_ENCRYPTION=1
+		mkdir -p /tmp/bko-bin && cp /etc/bsddialog-geli /tmp/bko-bin/bsddialog &&
+			chmod 755 /tmp/bko-bin/bsddialog && export PATH=/tmp/bko-bin:$PATH
+	fi
+	export ZFSBOOT_SWAP_SIZE=2g
+	export ZFSBOOT_SWAP_ENCRYPTION=@ZFS_SWAP_GELI@
+	export ZFSBOOT_BOOT_POOL=@ZFS_BOOT_POOL@
+	export ZFSBOOT_BOOT_POOL_SIZE=2g
+	export ZFSBOOT_CONFIRM_LAYOUT=0
+	# 15.1's "umount" step ends with "umount -F FSTAB -a" over the
+	# installer's fstab entries with a mount point.  On a ZFS root there are
+	# none, umount fails with "fstab reading failure", and that fails the
+	# whole install.  The pool is exported cleanly afterwards anyway, so
+	# ignore that one step's result.  The installer runs its steps as
+	# "bsdinstall STEP" in the shell that sources this preamble, so this
+	# function stands in for the command.
+	# With a boot pool (--bootpool-geli), "bootpool" is mounted at
+	# /mnt/bootpool, inside zroot's /mnt, and the installer's last step,
+	# "zpool export zroot", fails on it ("cannot unmount '/mnt': pool or
+	# dataset is busy") and stops at an error box nobody answers; so the
+	# umount step unmounts bootpool first (unmounted, not exported: the
+	# installed system imports it at boot from the zpool.cache copy the
+	# setup script below makes, and that is the way that was tried).
+	bsdinstall() {
+		if [ "$1" = umount ]; then
+			command bsdinstall "$@" || f_dprintf "BackOtter: ignoring the umount step's failure"
+			if [ -n "$ZFSBOOT_BOOT_POOL" ]; then
+				zfs unmount "${ZFSBOOT_BOOT_POOL_NAME:-bootpool}"
+			fi
+		else
+			command bsdinstall "$@"
+		fi
+	}
+elif [ -f /etc/bko-geli-ufs.sh ]; then
+	# make-freebsd.sh --geli-ufs: UFS on GELI, which the guided UFS can't
+	# make; freebsd/geli-ufs.sh partitions in its place.
+	. /etc/bko-geli-ufs.sh
+else
+	# The installer adds the BIOS boot partition itself.
+	PARTITIONS="vtbd0 GPT { 2G freebsd-swap, auto freebsd-ufs / }"
+fi
+export nonInteractive=YES
+
+# 14.x media carry the base system as tarballs; 15.x media as pkgbase
+# packages, which the installer uses when DISTRIBUTIONS is empty.  Those it
+# takes from the media's own repository, as the interactive installer's
+# "Offline" choice does; the network isn't up during a scripted install.
+if [ -f /usr/freebsd-dist/base.txz ]; then
+	DISTRIBUTIONS="kernel.txz base.txz"
+else
+	export COMPONENTS=base
+	export BSDINSTALL_PKG_REPOS_DIR=/usr/freebsd-packages/repos/
+fi
+
+#!/bin/sh
+# Post-install: runs inside the new system, chrooted.
+set -e
+
+sysrc hostname=@HOSTNAME@ ifconfig_vtnet0=DHCP sshd_enable=YES
+
+echo '@ROOT_PASSWORD_HASH@' | pw usermod root -H 0
+mkdir -p -m 700 /root/.ssh
+echo '@AUTHORIZED_KEY@' >/root/.ssh/authorized_keys
+chmod 600 /root/.ssh/authorized_keys
+# FreeBSD's sshd refuses root by default; the first setting in the file wins.
+printf '%s\n' '' '# BackOtter test guest' 'PermitRootLogin prohibit-password' >>/etc/ssh/sshd_config
+
+# Loader and kernel on the serial console as well as the screen, so vm-run's
+# terminal (and --serial-log) shows the boot and a login prompt.
+cat >>/boot/loader.conf <<'EOF'
+boot_multicons="YES"
+console="comconsole,vidconsole"
+autoboot_delay="3"
+EOF
+
+# The boot-pool layout (--bootpool-geli), which 15.1's installer leaves
+# unbootable: rc stops in single-user mode.  /boot is a link into bootpool,
+# and nothing imports bootpool at boot: the installer puts both pools in
+# /boot/zfs/zpool.cache, which is itself in bootpool, and rc.d/zpool reads
+# /etc/zfs/zpool.cache first, or that one; so a copy of it at
+# /etc/zfs/zpool.cache, on the root.  And rc.d/zfs mounts bootpool only
+# after mountcritlocal has mounted fstab's file systems, so the ESP's line
+# (/boot/efi) is mounted late (by mountlate, after zfs).
+if [ -L /boot ]; then
+	mkdir -p /etc/zfs
+	cp -p /boot/zfs/zpool.cache /etc/zfs/zpool.cache
+	sed -i '' -E 's|^([^#[:space:]]+[[:space:]]+/boot/efi[[:space:]]+msdosfs[[:space:]]+)rw([[:space:]])|\1rw,late\2|' /etc/fstab
+	grep -Eq '[[:space:]]/boot/efi[[:space:]]+msdosfs[[:space:]]+rw,late[[:space:]]' /etc/fstab
+fi

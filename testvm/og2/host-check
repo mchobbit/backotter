@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""host-check: is each grind host ready for OtterGrind2, and which sources may it grind?
+(docs/design/ottergrind2.md §7.3, §7.1, §8.5; OG2-1).  Read-only on the hosts: one probe over ssh
+(BatchMode, under `timeout`) per host; it installs, syncs, signals and stops nothing.
+
+    testvm/og2/host-check [--hosts H,H,...] [--json]
+        default hosts: chopin, cinqcent, copland, cage, czerny, clementi.  Per host, one line a check,
+        PASS, WARN or FAIL:
+          nightly, nightly:llvm-tools   nightly-2026-10-31 with llvm-tools
+          nightly:miri, nightly:rust-src   on hosts that run S6's san (chopin, cinqcent)
+          stable                        1.94.1 installed
+          cargo-fuzz, cargo-mutants     `cargo +nightly-2026-10-31 fuzz --version`,
+                                        `cargo +1.94.1 mutants --version` (versions recorded)
+          fuzz-vendor                   the dir `og2-fuzz vendor-dir` prints (run from the host's
+                                        ~/backotter-work/testvm/og2/fuzz) is there and not empty
+          go                            ~/sdk/go1.26.10/bin/go (version recorded)
+          gomod                         /bkoscratch/og2/cache/gomod; WARN only: S3's guest units withheld
+          ports                         nothing listening on 3600-3619 (`ss -ltnH`)
+          sudo                          `sudo -n true`
+          bko-ram                       /mnt/bko-ram there and writable by m (size recorded)
+          kernel                        `uname -r`
+          fault-guest                   (hosts that run fault guests: cinqcent and the small hosts) the
+                                        controller's OG2_ROOT/host-check/fault-guest.json, green and
+                                        under 7 days old; else WARN and the fault-guest units withheld
+        Writes OG2_ROOT/host-check/HOST.json (temp then rename): {t, host, ok, fails, warns, checks,
+        sources, classes, withheld, versions}; `ok` only with no FAIL; `sources` are §8.5's items the
+        host's lane takes (§7.1's "Does") whose every unit's needs PASS.  preflight-og2 reads it.
+
+    testvm/og2/host-check fault-guest HOST [--holt BIN] [--wait 2h] [--tree DIR] [--guest G]
+        §7.3 item 4, once, on HOST (cinqcent or a small host; never chopin).  Starts
+        `host-check fault-guest-here` there detached under `cmp-run.sh --reserve 5 3`
+        (WEAR_TAG=og2:og2-1:faultguest), as m, and polls its exit file.  It boots debian13-stack
+        `vm-run --snapshot` through console-boot.py (og2-fault-guest's code path: faultguest.Runner):
+        `modprobe dm_flakey dm_dust dm_delay`, `dmsetup targets`, `lvm version`, `mdadm --version`,
+        `python3 --version`; a 16 MiB pattern on a snapshot=off scratch disk (a sparse raw file in the
+        RAM dir, as the fault jobs' scratch disks), QMP quit, a second boot reads it back; QEMU's
+        snapshot temp file (O_TMPFILE, unlinked or linked) and its allocated bytes after the boot and,
+        with --holt BIN (a bko-holt on HOST, by absolute path), after one dump.failing-disk case;
+        without --holt, after the second boot only.  The pinned vm-store object and the cache image
+        (size, mtime) before and after.  Always: guest down, /mnt/bko-ram/og2-og2-1-faultguest removed,
+        no QEMU of its own left.  Writes OG2_ROOT/host-check/fault-guest.json {t, host, ok, fails,
+        warns, dm_targets, dm_dropped, tmpfile, tmpfile_kind, overlay_bytes, overlay, scratch, pin,
+        image, dump_case, ...}.  HOST runs it from its synced ~/backotter-work/testvm (sync first).
+
+    testvm/og2/host-check fault-guest-here --out FILE [--tree DIR] [--holt BIN] [--guest G]
+        the host's side of `fault-guest` (under cmp-run.sh; not for by-hand use)
+
+Exit: 0 every host green, 1 a FAIL, 2 bad usage, 3 an ssh or harness error.
+"""
+
+import argparse
+import json
+import os
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+
+from og2lib import Og2Error, expand, parse_duration  # noqa: E402
+from og2lib import hostcheck as HC  # noqa: E402
+from og2lib import lanes as L  # noqa: E402
+from og2lib import remote as R  # noqa: E402
+
+
+class Usage(Exception):
+    pass
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Usage(f"{self.prog}: {message}")
+
+
+def make_remote():
+    return R.Remote(timeout=600)
+
+
+def cmd_check(a, remote=None):
+    hosts = [h.strip() for h in a.hosts.split(",") if h.strip()]
+    if not hosts:
+        raise Usage("host-check: --hosts names no host")
+    res, rc = HC.check_hosts(hosts, remote or make_remote())
+    if a.json:
+        print(json.dumps([r for _, r, _ in res], indent=1, sort_keys=True))
+    else:
+        for h, rec, _ in res:
+            for c in rec["checks"]:
+                print("%-4s %-9s %-18s %s" % (c["status"], h, c["check"], c["detail"]))
+            print("%-4s %-9s %-18s %s" % ("PASS" if rec["ok"] else "FAIL", h, "= host",
+                                          "sources " + (",".join(rec["sources"]) or "none")
+                                          + (f"; withheld {','.join(sorted(rec['withheld']))}" if rec["withheld"] else "")))
+    bad = sum(1 for _, r, _ in res if not r["ok"])
+    print(f"host-check: {'PASS' if rc == 0 else 'FAIL'} ({len(res) - bad} of {len(res)} hosts green; "
+          f"{HC.host_json('HOST')})", file=sys.stderr if a.json else sys.stdout)
+    return rc
+
+
+def cmd_fault_guest(a, remote=None):
+    rc, rec = HC.fault_guest(a.host, remote or make_remote(), holt=a.holt, tree=a.tree, guest=a.guest,
+                             wait_s=parse_duration(a.wait))
+    for f in rec.get("fails") or ():
+        print(f"FAIL {a.host} fault-guest {f}")
+    for w in rec.get("warns") or ():
+        print(f"WARN {a.host} fault-guest {w}")
+    sc = rec.get("scratch") or {}
+    print(f"host-check fault-guest: {a.host}: {'green' if rec.get('ok') else 'NOT green'}; dm targets "
+          f"{','.join(rec.get('dm_targets') or []) or '-'}; scratch kept {sc.get('persisted')}; temp file "
+          f"{rec.get('tmpfile_kind')}; overlay {rec.get('overlay_bytes')} bytes; {HC.fault_guest_json()}")
+    return rc
+
+
+def cmd_here(a):
+    return HC.host_fault_guest(a.out, expand(a.tree), holt=a.holt, guest=a.guest)
+
+
+def main(argv=None, remote=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    try:
+        if argv and argv[0] == "fault-guest":
+            p = Parser(prog="host-check fault-guest")
+            p.add_argument("host")
+            p.add_argument("--holt", help="a bko-holt on HOST (absolute path): one dump case too")
+            p.add_argument("--wait", default="2h", help="how long to poll for its result (default %(default)s)")
+            p.add_argument("--tree", default=HC.REMOTE_TREE, help="HOST's synced tree (default %(default)s)")
+            p.add_argument("--guest")
+            a = p.parse_args(argv[1:])
+            if a.host not in L.GRIND_HOSTS:
+                raise Usage(f"host-check fault-guest: {a.host} is not a grind host ({', '.join(L.GRIND_HOSTS)})")
+            return cmd_fault_guest(a, remote)
+        if argv and argv[0] == "fault-guest-here":
+            p = Parser(prog="host-check fault-guest-here")
+            p.add_argument("--out", required=True)
+            p.add_argument("--tree", default=os.path.dirname(os.path.dirname(HERE)))
+            p.add_argument("--holt")
+            p.add_argument("--guest")
+            return cmd_here(p.parse_args(argv[1:]))
+        p = Parser(prog="host-check", description=__doc__.split("\n\n")[0])
+        p.add_argument("--hosts", default=",".join(L.GRIND_HOSTS), help="grind hosts (default %(default)s)")
+        p.add_argument("--json", action="store_true")
+        return cmd_check(p.parse_args(argv), remote)
+    except Usage as e:
+        print(e, file=sys.stderr)
+        return 2
+    except Og2Error as e:
+        print(f"host-check: {e}", file=sys.stderr)
+        return 2
+    except HC.HarnessError as e:
+        print(f"host-check: HARNESS: {e}", file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main())

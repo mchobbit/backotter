@@ -84,6 +84,9 @@ struct Test {
     busy: Vec<String>,
     layout: String,
     header: Vec<u8>,
+    /// The LUKS2 volumes whose headers the dump keeps (all HEADER): each
+    /// device, and its header's file.
+    headers: Vec<(&'static str, &'static str)>,
     tree: PathBuf,
     /// Bytes put in the kept header's place in D after the dump (between
     /// Run steps 3 and 9): what rustic-bko then reads isn't the header
@@ -177,11 +180,13 @@ impl Host for Test {
     fn hold_awake(&mut self, _say: &mut dyn FnMut(&str)) {}
 
     fn dump(&mut self, req: &bko_holt::DumpRequest) -> Result<String, bko_holt::DumpError> {
-        // As dump --keep-luks-header=all: one header kept in the run's
+        // As dump --keep-luks-header=all: the headers kept in the run's
         // folder, named in storage.luks_headers.  The dumps after it (Run
         // steps 6 and 10) keep none.
         let text = if let Some(dir) = &req.luks.dir {
-            std::fs::write(Path::new(dir).join("luks-vdb1.img"), &self.header).unwrap();
+            for (_, file) in &self.headers {
+                std::fs::write(Path::new(dir).join(file), &self.header).unwrap();
+            }
             &self.layout
         } else {
             for (p, b) in &self.dump_writes {
@@ -190,16 +195,19 @@ impl Host for Test {
             self.layout_again.as_ref().unwrap_or(&self.layout)
         };
         let mut v = bko_holt::json::parse(text).unwrap();
-        let entry = bko_holt::json::parse(&format!(
-            r#"{{"device": "/dev/vdb1", "file": "luks-vdb1.img", "bytes": {}, "sha256": "{}"}}"#,
-            self.header.len(),
-            bko_holt::bytes::sha256_hex(&self.header)
-        ))
-        .unwrap();
+        let entry = |(device, file): &(&str, &str)| {
+            bko_holt::json::parse(&format!(
+                r#"{{"device": "{device}", "file": "{file}", "bytes": {}, "sha256": "{}"}}"#,
+                self.header.len(),
+                bko_holt::bytes::sha256_hex(&self.header)
+            ))
+            .unwrap()
+        };
+        let entries = self.headers.iter().map(entry).collect();
         if let Value::Obj(top) = &mut v {
             if let Some((_, Value::Obj(storage))) = top.iter_mut().find(|(k, _)| k == "storage") {
                 storage.retain(|(k, _)| k != "luks_headers");
-                storage.push(("luks_headers".into(), Value::Arr(vec![entry])));
+                storage.push(("luks_headers".into(), Value::Arr(entries)));
             }
         }
         Ok(v.compact())
@@ -531,6 +539,45 @@ fn rustic(t: &Test) -> Rustic {
     .unwrap()
 }
 
+/// LAYOUT with an LVM group on a partition of its first disk, its one LV
+/// (`dm-13`) active and a LUKS2 volume.
+fn with_a_group(layout: &str) -> String {
+    let mut l = bko_holt::json::parse(layout).unwrap();
+    for (at, item) in [
+        (
+            &["storage", "disks", "0", "partitions"][..],
+            r#"{"name": "vda23", "path": "/dev/vda23", "number": 23,
+                "type": "e6d6d379-f507-44c2-a23c-238f2a3df928",
+                "uuid": "bc000000-0000-4000-8000-000000000023", "links": [],
+                "size_bytes": 32768, "start_lba": 184, "sectors": 8,
+                "holders": ["dm-13"], "mounted_at": [],
+                "content": {"type": "LVM2_member", "usage": "raid", "uuid": "data-pv"}}"#,
+        ),
+        (
+            &["storage", "dm_devices"],
+            r#"{"name": "dm-13", "path": "/dev/dm-13", "kind": "dm", "links": ["/dev/mapper/data-home"],
+                "slaves": ["vda23"], "holders": [], "partition_table": null, "partitions": [], "mounted_at": [],
+                "content": {"type": "crypto_LUKS", "usage": "crypto", "uuid": "l-3", "version": "2",
+                            "keyslots": [{"id": "0"}], "tokens": []}}"#,
+        ),
+        (
+            &["storage", "lvm", "volume_groups"],
+            r#"{"name": "data", "id": "data", "extent_size_bytes": 4096,
+                "physical_volumes": [{"name": "pv0", "id": "data-pv", "device": "vda23",
+                                      "dev_size_bytes": 32768, "pe_start_bytes": 4096, "pe_count": 7}],
+                "logical_volumes": [{"name": "home", "id": "home", "size_bytes": 4096, "active_device": "dm-13",
+                                     "segments": [{"start_extent": 0, "extent_count": 1, "type": "striped",
+                                                   "stripe_count": 1, "stripes": ["pv0", 0]}]}]}"#,
+        ),
+    ] {
+        let Some(Value::Arr(list)) = l.at_mut(at) else {
+            panic!("no {at:?}")
+        };
+        list.push(bko_holt::json::parse(item).unwrap());
+    }
+    l.compact()
+}
+
 fn config(repo_id: &str, extra: &str) -> String {
     format!(
         r#"{{"format": "bko-backup-config", "schema": 1,
@@ -691,6 +738,7 @@ fn whole_runs() {
             h.extend(noise(7, 16384 - 8));
             h
         },
+        headers: vec![("/dev/vdb1", "luks-vdb1.img")],
         tree: tp.join("tree"),
         swap_header: None,
         layout_again: None,
@@ -1285,6 +1333,35 @@ fn whole_runs() {
     t.swap_header = None;
     let (d, _) = run(&mut t, false);
     assert_eq!(code(&d), Exit::Checked, "{d:?}");
+
+    // An LVM group setup left out, which the system has active all the
+    // same, a LUKS2 volume in it: the layout saved hasn't the volume, so the
+    // snapshot hasn't its header, and is read back without it.
+    let plain = t.layout.clone();
+    t.layout = with_a_group(&plain);
+    t.headers.push(("dm-13", "luks-dm-13.img"));
+    let conf = |extra: &str| {
+        let c = config(&cfg.id, extra);
+        private(&paths.state.join("config.json"), c.as_bytes());
+    };
+    conf(r#", "left_out": [{"uuid": "data-pv"}]"#);
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(code(&d), Exit::Checked, "{d:?} {:?}", rep.said);
+    let refused = |l: &String| l.contains("a restore would be refused");
+    assert!(!rep.said.iter().any(refused), "{:?}", rep.said);
+    let id = rep.id.unwrap();
+    for (_, file) in &t.headers {
+        let at = format!("{}/{file}", run::HEADERS_AT);
+        match r.dump(&id, &at, 1 << 20).unwrap() {
+            bko_backup::rustic::Dumped::Bytes(b) => {
+                assert_eq!((b, *file), (t.header.clone(), "luks-vdb1.img"));
+            }
+            bko_backup::rustic::Dumped::NotInTree => assert_eq!(*file, "luks-dm-13.img"),
+        }
+    }
+    t.headers.pop();
+    t.layout = plain;
+    conf("");
 
     // Another machine's repository: refused.
     private(

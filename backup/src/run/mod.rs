@@ -1031,7 +1031,13 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     if !token_only.is_empty() {
         return Err(decide::token_only_stop(&token_only));
     }
-    let headers = kept_headers(&layout, &hdr_dir)?;
+    let mut headers = kept_headers(&layout, &hdr_dir)?;
+    let setup = Setup::of(&st.config);
+    // The layout saved hasn't what is only open in something left out
+    // (`tree::stored`): nothing would ask for the header of a volume there.
+    let saved = tree::stored::stored(&layout, &setup);
+    let listed = saved.arr_at(&["storage", "luks_headers"]);
+    headers.retain(|h| listed.iter().any(|l| l.get_str("file") == Some(&h.file)));
     if !headers.is_empty() {
         rep.say(&format!(
             "LUKS2 headers kept: {}",
@@ -1040,7 +1046,6 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     }
     hardware_check(&opened, &layout, h.now(), rep)?;
     // 4. Coverage.
-    let setup = Setup::of(&st.config);
     let judged = tree::blank::marked(layout.clone(), &mut |dev| h.blank(dev));
     let (plan, mut again) = tree::plan_run(&judged, &st.config)?;
     for l in setup.left_out_lines() {

@@ -7,11 +7,14 @@ check.sh's own restores and comparisons.  Backups, restores and file systems are
 is fsmeta.py's record (it needs Linux and the fixture's metadata): it writes a made-up record, or
 dies where the test says and where its tree isn't there, as the real one does.  Its compare is the
 real one.  What a check says then goes through its own check.sh's summary and rows_stic's judge:
-the verdict its Test2 cell gets."""
+the verdict its Test2 cell gets.
+
+JudgePy: the judge.py's that read what inner.sh's comparison of the source after its backups left."""
 
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -219,6 +222,49 @@ class Records(unittest.TestCase):
         for g, lines, summary, verdict in self.each(*((g, {"faults": ["record before.json 1 killed"]}) for g in OFFLINE)):
             with self.subTest(g):
                 self.assertEqual((self.status(lines, "metadata round trip"), verdict), (["FAIL"] * 4, "FAIL"), summary)
+
+
+class JudgePy(unittest.TestCase):
+    ATIMES = "backup leaves the source's metadata (atimes) alone"
+    # judge.py's arguments: the file system's log dir and the one it is in.
+    ARGV = dict({g: lambda l, top: [l, "btrfs", top] for g in ("aeon", "microos", "tumbleweed", "leap16")},
+                **{g: lambda l, top: [top, "btrfs"] for g in ("fedora44", "fedora44-uefi", "kinoite44")},
+                **{g: lambda l, top: [l] for g in ("rocky10", "rocky10-lvm")})
+
+    def judge(self, guest, files):
+        """GUEST's judge.py, beside fsmeta.py as in the guest, on a log dir that holds FILES and no
+        more than it needs to run through: what it says of the needs, {need: (status, detail)}."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            (d / "top/btrfs").mkdir(parents=True)
+            for p in [*(ST1 / guest).glob("*.py"), TESTVM / "compare/fsmeta.py"]:
+                shutil.copy(p, d)
+            for n, body in dict({"env.txt": "Enforcing\n-\n-\n-\n-\n"}, **files).items():
+                (d / "top/btrfs" / n).write_text(body)
+            r = subprocess.run([sys.executable, "-B", str(d / "judge.py"), *self.ARGV[guest](str(d / "top/btrfs"), str(d / "top"))],
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
+        self.assertEqual((r.returncode, r.stderr), (0, ""), guest)
+        return {re.sub(r"^\[btrfs\] ", "", need): (st, detail) for st, need, detail in RS.parse_lines(r.stdout)}
+
+    def test_no_comparison_of_the_source_after_its_backups(self):
+        for g in self.ARGV:
+            for body, want in ((None, ("FAIL", '"no comparison (src-after.cmp.json)"')),
+                               ('{"differences": {', ("FAIL", '"no comparison (src-after.cmp.json)"')),     # cut short
+                               ('{"differences": {"atime": ["up1"]}}', ("FAIL", '{"atime": ["up1"]}')),
+                               ('{"differences": {}}', ("PASS", "identical before and after both backups"))):
+                with self.subTest(g, body=body):
+                    self.assertEqual(self.judge(g, {"src-after.cmp.json": body} if body else {})[self.ATIMES], want)
+
+    def test_btrfs_options_need_every_direction_s_listing(self):
+        full = "nocow ---C--- -\ncompress-zstd -------- zstd\n"
+        good = {f"{d}.btrfs": full for d in ("src", "rr", "uu", "ru", "ur")}
+        for g in ("aeon", "microos", "tumbleweed", "leap16"):
+            for files, want in ((good, "PASS"), (dict(good, **{"uu.btrfs": "", "ru.btrfs": full.splitlines()[0] + "\n"}), "FAIL")):
+                with self.subTest(g, want=want):
+                    (st, detail), = [v for k, v in self.judge(g, files).items() if k.startswith("btrfs per-file options")]
+                    self.assertEqual(st, want, detail)
+                    if want == "FAIL":
+                        self.assertTrue(detail.endswith(": rustic->rustic: no full listing; restic->rustic: no full listing"), detail)
 
 
 if __name__ == "__main__":

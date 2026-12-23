@@ -456,11 +456,12 @@ the two differ in. A refusal is `done.exit` 1, with the paths in `result.txt`.
   only in what is named there: the image's id and date in the marker, casper's uuid
   file and the initrd's appended archive; the menu's timeout and default, and the
   console of its top two entries (the serial line's in the test copy, the screen's
-  with its splash in the release image, whose own two are so compared word for word,
-  not booted); the sums of these files; the boot catalog's positions. Besides, the
-  partition tables, the boot code and the El Torito images must be the same,
-  positions and ids masked (`layout`), and the ESP's and config partition's contents
-  but for the config's id and serial and their files' dates. Not compared: where
+  with its splash in the release image, whose own menu no boot test sees: these lines
+  must be the very ones `make-img.sh` writes in each); the sums of these files; the
+  boot catalog's positions. Besides, the partition tables, the boot code and the
+  El Torito images must be the same, positions and ids masked (`layout`), and the
+  ESP's and config partition's contents but for the config's id and serial and their
+  files' dates. Not compared: where
   things lie, the partitions' GUIDs, and the ISO 9660's own volume UUID and dates.
   A change to what `--test` does in `make-img.sh` goes into `img_pair_linux.py` too, or
   the next build is refused: `test_img_pair.py` runs the script's own menu code both

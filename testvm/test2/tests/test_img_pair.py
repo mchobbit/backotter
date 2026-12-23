@@ -350,14 +350,37 @@ class LinuxPair(Case):
                 ("/md5sum.txt", lambda b: re.sub(rb"\S+  ./casper/initrd\n", b"", b), False)):
             with self.subTest(path=path):
                 self.image("test", tree=sets(path, fn), sums=sums)
-                self.refused("check", "linux", re.escape(path) + r" differs in more than [^;]*\n")
+                self.refused("check", "linux", re.escape(path) + (r" isn't what make-img.sh writes: .*\n" if path == L.MENU
+                                                                  else r" differs in more than [^;]*\n"))
+
+    def test_the_release_images_menu_is_held_to_its_own_words(self):
+        """The test copy's menu is the one that boots, and right here.  The release image's own timeout, default and top
+        entries' console no boot sees: each must be a release's, not only another than the copy's."""
+        self.ok("linux")
+        good = R.linux_menu(False)
+        for what, menu, why in (
+                ("no wait", good.replace(b"timeout=-1", b"timeout=0"), "line 1 is 'set timeout=0' in the release image and "
+                                                                       "'set timeout=3' in the test copy"),
+                ("a default", good.replace(L.CHOICE[0], b'set default="bko-restore-ram"'.ljust(64)),
+                 "line 2 is 'set default=\"bko-restore-ram\"' in the release image and"),
+                ("a default field too short to patch", good.replace(L.CHOICE[0], b'set default=""'),
+                 "line 2 is 'set default=\"\"' in the release image and"),
+                ("no splash", good.replace(L.SCREEN, b""), "line 5 is 'linux  /casper/vmlinuz toram bko.restore ---' in"),
+                ("the serial line's too", good.replace(b"vmlinuz toram", b"vmlinuz" + L.SERIAL + b" toram"), "line 5 is "),
+                ("VGA text", good.replace(L.KEEP, L.TEXT, 1), "line 4 is 'if .*' in the release image and 'if "),
+                ("--test's, whole", R.linux_menu(True), "line 1 is 'set timeout=3' in the release image and"),
+                ("a line less", good[:-2], "11 lines in the release image and 12 in the test copy")):
+            with self.subTest(what=what):
+                self.assertNotEqual(menu, good)
+                self.image("", tree=lambda t: t.update({L.MENU: menu}))
+                self.refused("check", "linux", f"{L.MENU} isn't what make-img.sh writes: {why}")
 
     def test_the_serial_console_is_the_tests_only(self):
         """The two images swapped: a release image made with --test."""
         self.image("", tree=lambda t: t.update({L.MENU: R.linux_menu(True)}))
         self.image("test", tree=lambda t: t.update({L.MENU: R.linux_menu(False)}))
-        self.refused("check", "linux", f"{L.MENU} differs in more than --test's timeout, default and its top two "
-                                       "entries' console")
+        self.refused("check", "linux", f"{L.MENU} isn't what make-img.sh writes: line 1 is 'set timeout=3' in the release "
+                                       "image and 'set timeout=-1' in the test copy")
 
     @unittest.skipUnless(T.BASH, "no bash")
     def test_the_menu_as_the_real_make_img_sh_writes_it(self):
@@ -377,10 +400,12 @@ class LinuxPair(Case):
             self.assertEqual((r.returncode, r.stderr), (0, ""))
             cfg.append(rb(os.path.join(self.t, "grub.cfg")))
         lines = [(x, y) for x, y in zip(*(c.splitlines() for c in cfg)) if x != y]
-        self.assertTrue(L.same_menu(*cfg), b"\n".join(b"-%s\n+%s" % z for z in lines).decode())
-        self.assertFalse(L.same_menu(*cfg[::-1]))
+        self.assertIsNone(L.menu_fault(*cfg))
+        for z in (cfg[::-1], cfg[:1] * 2, cfg[1:] * 2):
+            self.assertRegex(L.menu_fault(*z), "^line 1 is 'set timeout=")
         # The timeout, the default, and two entries' video mode and kernel line, in img_pair_linux.py's very words.
         self.assertEqual(len(lines), 6)
+        self.assertEqual(lines[:2], [L.WAIT, L.CHOICE])
         self.assertEqual([(x, y) for x, y in lines if b"gfxpayload" in x], [(L.KEEP, L.TEXT)] * 2)
         self.assertEqual([L.SCREEN in x and L.SERIAL in y for x, y in lines if x.startswith(b"    linux ")], [True] * 2)
 

@@ -29,13 +29,17 @@ LINUX_FILES = {
     "/.disk/backotter.json": "the image's id and date and its config partition's serial",
     "/.disk/casper-uuid-generic": "the image's id",
     "/boot.catalog": "the boot images' positions",      # (the EFI one lies after the files: a longer menu moves it)
-    "/boot/grub/grub.cfg": "--test's timeout, default and its top two entries' console",
+    "/boot/grub/grub.cfg": "the timeout, the default and the top two entries' console",
     "/casper/initrd": "the image's id and cpio's inode numbers",
     "/md5sum.txt": "these files' sums",
 }
 MARKER, CASPER, CATALOG, MENU, INITRD, SUMS = LINUX_FILES
-# The top two entries, whose console is the screen in the release image and the serial line in --test's (make-img.sh's
-# entry(), "screen" and "text"): each image's own words on their kernel lines, and their video mode.
+# Each image's own menu lines, the release image's and the test copy's.  Only the copy's boot, so they are held to these
+# very words: its wait and default (GRUB waits for a key in the release image, with nothing chosen), and the top two
+# entries, whose console is the screen there and the serial line in the copy (make-img.sh's entry(), "screen" and "text"):
+# the words on their kernel lines, and their video mode.
+WAIT = b"set timeout=-1", b"set timeout=3"
+CHOICE = b'set default=""'.ljust(64), b'set default="other>bko-rescue-serial"'.ljust(64)
 SCREEN = b" quiet splash loglevel=3 systemd.show_status=true plymouth.splash=bko plymouth.use-simpledrm=2"
 SERIAL = b" console=tty0 console=ttyS0,115200n8"
 KEEP = b"    set gfxpayload=keep"
@@ -91,15 +95,24 @@ def same_fat(a, b):
     return True
 
 
-def same_menu(a, b):
-    """Whether grub.cfg B, --test's, is A but for `set timeout=`, `set default=` and the top two entries' console.
-    (A line of theirs is 4 spaces deep, one in Other Options... 8.)"""
+def same_line(x, y):
+    """Whether grub.cfg's line X in the release image and Y in the test copy are what make-img.sh writes: one line, or
+    each image's own.  (A line of the top two entries is 4 spaces deep, one in Other Options... 8.)"""
+    if x.startswith(b"    linux "):
+        return SCREEN in x and SERIAL in y and x.replace(SCREEN, b"", 1) == y.replace(SERIAL, b"", 1)
+    if x.startswith((b"set timeout=", b"set default=")) or TEXT in (x, y):
+        return (x, y) in (WAIT, CHOICE, (KEEP, TEXT))
+    return x == y
+
+
+def menu_fault(a, b):
+    """Where grub.cfg A isn't a release image's with B its --test twin's, or None."""
     a, b = a.splitlines(), b.splitlines()
-    return len(a) == len(b) and all(
-        x == y or (x, y) == (KEEP, TEXT)
-        or x.startswith(b"    linux ") and SERIAL in y and x.replace(SCREEN, b"", 1) == y.replace(SERIAL, b"", 1)
-        or any(x.startswith(s) and y.startswith(s) for s in (b"set timeout=", b"set default="))
-        for x, y in zip(a, b))
+    for n, (x, y) in enumerate(zip(a, b), 1):
+        if not same_line(x, y):
+            return (f"line {n} is {x.decode(errors='replace').strip()!r} in the release image and "
+                    f"{y.decode(errors='replace').strip()!r} in the test copy")
+    return None if len(a) == len(b) else f"{len(a)} lines in the release image and {len(b)} in the test copy"
 
 
 def same_sums(files, moved):
@@ -134,12 +147,15 @@ def linux_pair(rel, tst, lr, lt):
         MARKER: marks[0] == marks[1],
         CASPER: all(f[CASPER] == i + b"\n" for f, i in zip(files, ids)),
         CATALOG: I.catalog_view(files[0][CATALOG]) == I.catalog_view(files[1][CATALOG]),
-        MENU: same_menu(files[0][MENU], files[1][MENU]),
         INITRD: initrds[0] == initrds[1],
         # (Its line of the boot catalog, if any, is the stock ISO's.)
         SUMS: same_sums(files, {k[4:] for k in moved} - {CATALOG}),
     }
-    why = [f"{p} differs in more than {what}" for p, what in LINUX_FILES.items() if "iso\t" + p in moved and not same[p]]
+    why = [f"{p} differs in more than {LINUX_FILES[p]}" for p, ok in same.items() if "iso\t" + p in moved and not ok]
+    # (Where the two menus are one, too: then the release image's is --test's.)
+    fault = menu_fault(files[0][MENU], files[1][MENU])
+    if fault:
+        why.append(f"{MENU} isn't what make-img.sh writes: {fault}")
     esps, cfgs = ([partition(x, n) for x in (rel, tst)] for n in (2, 3))
     if not same_fat(*esps):
         why.append("the EFI partitions differ in more than their files' dates")

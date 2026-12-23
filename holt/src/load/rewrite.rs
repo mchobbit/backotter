@@ -126,9 +126,19 @@ fn new_fstab_type(f: &[&str], c: &Change, auto: bool) -> Option<String> {
     (ours && names_it(f, c).unwrap_or(!auto)).then(|| reformat::fstab_type(f[2], &c.from, &c.to))
 }
 
+/// Whether fstab's LINE is one of change C's `covering`: another
+/// filesystem's, which goes with C's folded mounts.
+fn covers(line: &str, c: &Change) -> bool {
+    // As the dump has it, bytes that aren't UTF-8 included.
+    let line = line.replace(Raw::is_stand_in, "\u{fffd}");
+    mounts::parse_fstab(&line)
+        .into_iter()
+        .any(|e| c.covering.contains(&[e.spec, e.file, e.vfstype, e.options]))
+}
+
 /// fstab with the reformatted filesystem's entries rewritten: its kept
-/// mount gets the new type, options and pass; its folded mounts go.  Every
-/// other line stays byte for byte.
+/// mount gets the new type, options and pass; its folded mounts go, with
+/// what would cover them.  Every other line stays byte for byte.
 pub fn fstab(text: &str, c: &Change) -> Result<String, String> {
     // By `auto` and lists only where the old type's name doesn't find them
     // all: beside a line of that type, another for the same place stays.
@@ -179,6 +189,9 @@ fn fstab_by(text: &str, c: &Change, auto: bool) -> Result<String, String> {
                 gone.push(file);
                 continue;
             }
+        }
+        if covers(line, c) {
+            continue;
         }
         out += line;
     }
@@ -2155,6 +2168,7 @@ mod tests {
             passno: 0,
             specs: vec![],
             other_specs: vec![],
+            covering: vec![],
         }
     }
 
@@ -2240,7 +2254,22 @@ tmpfs                                     /tmp           tmpfs   defaults,noatim
             "{note}: {:?}",
             r.notes
         );
-        Ok(out.replace('\u{10fff6}', "\u{fffd}"))
+        let out = out.replace('\u{10fff6}', "\u{fffd}");
+        // And names another filesystem's line that goes, and no other.
+        let left = mounts::parse_fstab(&out);
+        for e in mounts::parse_fstab(text) {
+            let named = format!(
+                "fstab's other line for {} ({}, {})",
+                e.file, e.spec, e.vfstype
+            );
+            assert_eq!(
+                r.notes.iter().any(|n| n.starts_with(&named)),
+                on(&e) != Some("vda2") && !left.contains(&e),
+                "{named}: {:?}",
+                r.notes
+            );
+        }
+        Ok(out)
     }
 
     /// An fstab line's type may be `auto`, or a list mount tries in turn
@@ -2435,6 +2464,40 @@ tmpfs                                     /tmp           tmpfs   defaults,noatim
         let out = fstab("LABEL=\u{10ffe4} / btrfs subvol=/@ 0 0\n", &c);
         let want = "LABEL=\u{10ffe4}\t/\txfs\tnoatime\t0\t0\n";
         assert_eq!(out.as_deref(), Ok(want));
+    }
+
+    /// Another filesystem's line for a mount that is a directory now goes
+    /// too (QA 54) where it would be mounted by itself at boot: over the
+    /// files restored there, or holding the boot up without its disk.  One
+    /// with `noauto` alone stays, and so does one of another type, or for the
+    /// mount that is still one.
+    #[test]
+    fn a_line_mounted_over_a_folded_mount_goes() {
+        for other in std::iter::once("UUID=v").chain(NOWHERE) {
+            for (options, goes) in [
+                ("compress=zstd", true),
+                ("nofail", true),
+                ("noauto", false),
+                ("noauto,x-systemd.automount", true),
+            ] {
+                for (a, b, want) in [
+                    ("btrfs", "btrfs", "xfs"),
+                    ("btrfs", "auto", "xfs"),
+                    ("auto", "btrfs", "auto"),
+                ] {
+                    for theirs in ["btrfs", "ext4", "xfs", "auto", "btrfs,auto"] {
+                        let home = format!("{other} /home {theirs} {options} 0 0\n");
+                        let root = format!("{other} / {theirs} {options} 0 0\n");
+                        let text = format!(
+                            "{home}UUID=u / {a} subvol=/@ 0 0\nUUID=u /home {b} subvol=/@home 0 0\n{root}"
+                        );
+                        let home = if goes && theirs == "btrfs" { "" } else { &home };
+                        let want = format!("{home}UUID=u\t/\t{want}\tdefaults\t0\t0\n{root}");
+                        assert_eq!(reformatted("btrfs", "/", &text), Ok(want), "{text}");
+                    }
+                }
+            }
+        }
     }
 
     // Mount points and a spec with fstab(5)'s octal escapes: a space, a tab,

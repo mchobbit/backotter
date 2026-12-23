@@ -228,6 +228,9 @@ pub struct Change {
     /// What the other entries name theirs by, on another device or on none:
     /// how it tells one of the old type for the same place.
     pub other_specs: Vec<String>,
+    /// Another filesystem's entries that go with `folded`'s, each as `fields`
+    /// has it: what would be mounted there at boot instead.
+    pub covering: Vec<[String; 4]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1328,7 +1331,42 @@ fn one_change(
         passno,
         specs,
         other_specs,
+        covering: Vec::new(),
     })
+}
+
+/// Fstab entry E's first four fields, as the dump has them.
+fn fields(e: &Value) -> [String; 4] {
+    ["spec", "file", "type", "options"].map(|k| s(e, k).unwrap_or_default())
+}
+
+/// Fstab's entries for change C's folded mounts that name another filesystem
+/// and are mounted by themselves at boot: with C's own gone, over the files
+/// restored there, or holding the boot up for a disk that isn't there.  Of
+/// C's old type only, and none on SRCS, the devices --reformat makes again (a
+/// change sees to its own).  Nor where the source had another filesystem on
+/// top: the backup's files there are that one's, and go back to it.
+fn covering(v: &Value, c: &Change, srcs: &[String]) -> Vec<[String; 4]> {
+    let own_on_top = |file: &str| {
+        arr(v, &["storage", "mounts"])
+            .iter()
+            .rfind(|m| s(m, "target").as_deref() == Some(file))
+            .is_none_or(|m| {
+                s(m, "device").as_deref() == Some(c.src.as_str()) && m.get("alias_of").is_none()
+            })
+    };
+    arr(v, &["storage", "fstab"])
+        .iter()
+        .filter(|e| s(e, "resolves_to").is_none_or(|d| !srcs.contains(&d)))
+        .map(fields)
+        .filter(|[_, file, ty, options]| {
+            let o: Vec<&str> = options.split(',').collect();
+            *ty == c.from
+                && c.folded.contains(file)
+                && (!o.contains(&"noauto") || o.contains(&"x-systemd.automount"))
+                && own_on_top(file)
+        })
+        .collect()
 }
 
 /// The plan's notes on change C: what it becomes, then each fstab entry,
@@ -1370,6 +1408,11 @@ fn change_notes(v: &Value, c: &Change, notes: &mut Notes) {
         n.push(format!(
             "fstab's {f}: a directory of {} now (--reformat {}={})",
             c.mount, c.mount, c.to
+        ));
+    }
+    for [spec, file, ty, _] in &c.covering {
+        n.push(format!(
+            "fstab's other line for {file} ({spec}, {ty}) goes too: at boot it would cover the files restored there, or stop the boot if its disk is missing"
         ));
     }
     if !c.nested.is_empty() {
@@ -1444,6 +1487,10 @@ pub fn work_out(v: &Value, reformats: &[(String, String)]) -> Reformat {
             r.changes.push(c);
         }
     }
+    let srcs: Vec<String> = r.changes.iter().map(|c| c.src.clone()).collect();
+    for c in &mut r.changes {
+        c.covering = covering(v, c, &srcs);
+    }
     for c in &r.changes {
         change_notes(v, c, &mut r.notes);
     }
@@ -1496,7 +1543,7 @@ fn content(c: &Change) -> Value {
 
 /// The layout every stage works from: each change's device holds its new
 /// filesystem, its btrfs entry is gone, its fstab entry is rewritten and its
-/// folded mounts are out.  R's problems and notes go in as
+/// folded mounts are out, `covering` too.  R's problems and notes go in as
 /// `load_reformat.{problems,notes`}, for the plan.
 pub fn apply(mut v: Value, r: &Reformat) -> Value {
     for c in &r.changes {
@@ -1520,6 +1567,7 @@ pub fn apply(mut v: Value, r: &Reformat) -> Value {
                     && e.get("file")
                         .and_then(Value::as_str)
                         .is_some_and(|f| c.folded.iter().any(|x| x == f)))
+                    && !c.covering.contains(&fields(e))
             });
             for e in list.iter_mut() {
                 if e.get("resolves_to").and_then(Value::as_str) == Some(c.src.as_str())
@@ -2090,6 +2138,114 @@ mod tests {
                 edited.at(&["storage", "btrfs"]),
                 v.at(&["storage", "btrfs"])
             );
+        }
+    }
+
+    /// Another filesystem's line that would be mounted at boot over a mount
+    /// that is a directory now (QA 54): the restored fstab loses it, and the
+    /// edited layout too, or the mount stage would put /home's files on that
+    /// one.  It stays with `noauto` alone, of another type, and where the
+    /// source had that one mounted there: the backup's files are its.
+    #[test]
+    fn a_line_over_a_folded_mount_goes_from_the_layout() {
+        // V's line for /home, with /home's MOUNTS on the source: left in the
+        // layout, or not, as the plan says.
+        let stays = |ty: &str, options: &str, mounts: &[&str]| {
+            let mounts: Vec<String> = mounts
+                .iter()
+                .map(|m| format!(r#"{{"target": "/home", {m}}}"#))
+                .collect();
+            let text = eos().compact().replace(
+                r#""fstab":["#,
+                &format!(
+                    r#""mounts": [{}], "fstab": [{{"spec": "UUID=v", "file": "/home", "type": "{ty}", "options": "{options}", "resolves_to": "sda1"}}, "#,
+                    mounts.join(", ")
+                ),
+            );
+            let v = crate::json::parse(&text).unwrap();
+            let r = work_out(&v, &re(&[("/", "xfs")]));
+            assert!(r.problems.is_empty(), "{:?}", r.problems);
+            let v = apply(v, &r);
+            let fstab = arr(&v, &["storage", "fstab"]);
+            let left = fstab
+                .iter()
+                .any(|e| s(e, "spec").as_deref() == Some("UUID=v"));
+            assert_eq!(fstab.len(), 2 + usize::from(left));
+            let said = r.notes.iter().any(|n| n.contains("UUID=v"));
+            assert_ne!(left, said, "{:?}", r.notes);
+            left
+        };
+        let own = r#""device": "nvme0n1p2""#;
+        let theirs = r#""device": "sda1""#;
+        // Not on the dump's disks, and a bind mount of a directory of `/`.
+        let (elsewhere, bind) = (
+            r#""device": null"#,
+            r#""device": "nvme0n1p2", "alias_of": "/""#,
+        );
+        for (options, plain) in [
+            ("defaults", false),
+            ("nofail", false),
+            ("noauto", true),
+            ("noauto,x-systemd.automount", false),
+        ] {
+            for mounts in [&[][..], &[own], &[theirs, own]] {
+                assert_eq!(
+                    stays("btrfs", options, mounts),
+                    plain,
+                    "{options} {mounts:?}"
+                );
+                assert!(stays("ext4", options, mounts), "{options} {mounts:?}");
+            }
+            for mounts in [
+                &[theirs][..],
+                &[own, theirs],
+                &[own, elsewhere],
+                &[own, bind],
+            ] {
+                assert!(stays("btrfs", options, mounts), "{options} {mounts:?}");
+            }
+        }
+    }
+
+    /// Nor one of a filesystem that is reformatted too: its own change keeps
+    /// it.
+    #[test]
+    fn a_line_over_a_folded_mount_may_be_reformatted_too() {
+        let text = eos()
+            .compact()
+            .replace(
+                r#""disks":["#,
+                r#""disks": [{"name": "sda", "partitions": [{"name": "sda1", "number": 1, "content": {"type": "btrfs", "uuid": "v"}}]}, "#,
+            )
+            .replace(
+                r#""fstab":["#,
+                r#""fstab": [{"spec": "UUID=v", "file": "/home", "type": "btrfs", "options": "defaults", "resolves_to": "sda1"}, "#,
+            );
+        let v = crate::json::parse(&text).unwrap();
+        for a in [
+            [("/", "xfs"), ("/home", "ext4")],
+            [("/home", "ext4"), ("/", "xfs")],
+        ] {
+            let r = work_out(&v, &re(&a));
+            assert!(r.problems.is_empty(), "{:?}", r.problems);
+            let mut fstab = "UUID=v /home btrfs defaults 0 0\n\
+                UUID=1b64a017-659b-4484-bf36-b97f639c3c35 / btrfs subvol=/@,noatime 0 0\n\
+                UUID=1b64a017-659b-4484-bf36-b97f639c3c35 /home btrfs subvol=/@home 0 0\n\
+                UUID=1b64a017-659b-4484-bf36-b97f639c3c35 /var/cache btrfs subvol=/@cache 0 0\n\
+                UUID=1b64a017-659b-4484-bf36-b97f639c3c35 /var/log btrfs subvol=/@log 0 0\n"
+                .to_string();
+            for c in &r.changes {
+                fstab = crate::load::rewrite::fstab(&fstab, c).unwrap();
+            }
+            let want = "UUID=v\t/home\text4\tdefaults\t0\t2\n\
+                UUID=1b64a017-659b-4484-bf36-b97f639c3c35\t/\txfs\tnoatime\t0\t0\n";
+            assert_eq!(fstab, want);
+            let v = apply(v.clone(), &r);
+            let fstab = arr(&v, &["storage", "fstab"]).iter().map(fields);
+            let fstab: Vec<String> = fstab
+                .map(|[_, file, ty, _]| format!("{file} {ty}"))
+                .collect();
+            assert_eq!(fstab, ["/home ext4", "/efi vfat", "/ xfs"]);
         }
     }
 

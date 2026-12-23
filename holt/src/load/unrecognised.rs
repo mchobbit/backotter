@@ -511,10 +511,61 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
 }
 
 /// Whether fstab's SPEC could name a whole disk: `UUID=`, `LABEL=` or a
-/// path under /dev (by-id, by-uuid), not a swap file or a partition's
-/// `PARTUUID=`/`PARTLABEL=`.
+/// path under /dev (by-id, by-uuid), not a swap file or a partition: by
+/// `PARTUUID=` or `PARTLABEL=`, or by udev's link of one (by-partuuid/,
+/// by-partlabel/, and a by-id/, by-path/ or by-diskseq/ name's `-partN`).
+/// A kernel name is taken as it is: sdb1 and nvme0n1 both end in a number.
 fn could_be_a_disk(spec: &str) -> bool {
-    ["UUID=", "LABEL=", "/dev/"].iter().any(|p| spec.starts_with(p))
+    let link = |dir: &str| {
+        spec.strip_prefix("/dev/disk/")
+            .and_then(|x| x.strip_prefix(dir))
+    };
+    let numbered = |name: &str| {
+        name.rsplit_once("-part")
+            .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let partition = ["by-partuuid/", "by-partlabel/"]
+        .into_iter()
+        .any(|d| link(d).is_some())
+        || ["by-id/", "by-path/", "by-diskseq/"]
+            .into_iter()
+            .filter_map(link)
+            .any(numbered);
+    !partition
+        && ["UUID=", "LABEL=", "/dev/"]
+            .iter()
+            .any(|p| spec.starts_with(p))
+}
+
+/// mkswap's options that give the swap made again the name fstab's SPEC
+/// has for it, a space after them: `-U` for `UUID=` or udev's by-uuid/
+/// link, `-L` for `LABEL=` or its by-label/ link; none for the disk's own
+/// name (/dev/sdb, by-id/), which needs none.
+fn mkswap_names(spec: &str) -> String {
+    let tag = |v: &str| {
+        let (libmount, systemd) = crate::report::tag_value(v);
+        libmount.unwrap_or(systemd).to_string()
+    };
+    let link = |dir: &str| {
+        spec.strip_prefix("/dev/disk/")
+            .and_then(|x| x.strip_prefix(dir))
+            .map(crate::report::udev_decode)
+    };
+    let (flag, name) = if let Some(v) = spec.strip_prefix("UUID=") {
+        ("-U", tag(v))
+    } else if let Some(v) = spec.strip_prefix("LABEL=") {
+        ("-L", tag(v))
+    } else if let Some(v) = link("by-uuid/") {
+        ("-U", v)
+    } else if let Some(v) = link("by-label/") {
+        ("-L", v)
+    } else {
+        return String::new();
+    };
+    if name.is_empty() {
+        return String::new();
+    }
+    format!("{flag} {} ", super::shell_quote(&name))
 }
 
 impl Builder<'_> {
@@ -542,7 +593,8 @@ impl Builder<'_> {
             }
             // (udev names no UUID for a disk with a table and a swap: a line
             // by one is tied to nothing.)  Only a spec that could be the
-            // disk's: by UUID=, LABEL= or a /dev path, never a swap file's.
+            // disk's: by UUID=, LABEL= or a /dev path, never a swap file's
+            // or a partition's (`could_be_a_disk`).
             let line = its.or_else(|| {
                 let mut l = lines.iter().filter(|e| {
                     s(e, "resolves_to").is_none() && s(e, "spec").is_some_and(could_be_a_disk)
@@ -553,10 +605,12 @@ impl Builder<'_> {
             let names = spec.map_or(String::new(), |x| {
                 format!("; the restored fstab still names it ({x})")
             });
-            let uuid = spec.and_then(|x| x.strip_prefix("UUID="));
-            let uuid = uuid.map_or(String::new(), |u| format!("-U {} ", u.trim_matches('"')));
+            // wipefs first: mkswap keeps a partition table it finds (even
+            // with -f, the backup GPT at the disk's end), so the line would
+            // name nothing still.
+            let id = spec.map_or(String::new(), mkswap_names);
             notes.push(format!(
-                "{n}: it was swap on the disk itself, over a GPT with no partition, so the dump has that table and not the swap: it comes back as no swap{names}: make it again before booting the restored system (`mkswap {uuid}DISK`, which takes the table's place), or take its line out if it has one"
+                "{n}: it was swap on the disk itself, over a GPT with no partition, so the dump has that table and not the swap: it comes back as no swap{names}: make it again before booting the restored system (`wipefs -a DISK`, which clears the table that mkswap alone leaves, then `mkswap {id}DISK`), or take its line out if it has one"
             ));
         }
         self.notes.extend(notes);

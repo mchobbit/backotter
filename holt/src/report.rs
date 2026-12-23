@@ -798,7 +798,7 @@ impl Ctx<'_> {
 /// value as it is).  Neither knows an escape, and a quote inside the value,
 /// or at its end only, is the name's own.  The two differ only for a value
 /// that starts with a quote and doesn't end with it.
-fn tag_value(val: &str) -> (Option<&str>, &str) {
+pub(crate) fn tag_value(val: &str) -> (Option<&str>, &str) {
     let b = val.as_bytes();
     match b.first() {
         Some(&q @ (b'"' | b'\'')) => {

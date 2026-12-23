@@ -1053,6 +1053,120 @@ fn a_container_whose_place_cant_be_read_is_asked_about() {
     assert!(only_copy_of(&v, &t, &["--accept-empty", "dm-9"], "dm-9").is_empty());
 }
 
+/// Off Linux a disk or partition has no node in /dev by the scan's name as
+/// a rule (NetBSD's ld3 is /dev/rld3d): a closed container there, on a Linux
+/// disk beside the system's own, goes by what the scan read.  A blank target
+/// isn't one that can't be read; on its own disk, or where another source
+/// disk goes now, it is the only copy; where the scan couldn't read, it is
+/// asked about.
+#[test]
+fn a_closed_container_is_found_where_devices_have_no_node() {
+    use crate::load::{target, unbacked};
+    use crate::other::Family;
+    let luks = luks_salted(LUKS_U, 0x5a);
+    let md = md_member(1_765_000_000);
+    for (what, img, ty) in [
+        ("luks", &luks, "crypto_LUKS"),
+        ("md", &md, "linux_raid_member"),
+    ] {
+        let (src, v) = container_source(&format!("closed-{what}-no-node"), img, "");
+        let l = Layout::from_json(v).unwrap();
+        // DATA on vdc, sdk's target, or with MOVED sda's.
+        let look = |data: &[u8], moved: bool, unread: bool| -> Vec<Vec<Problem>> {
+            let t = rescue_of(&src, &format!("rescue-{what}-no-node"), data);
+            let maps = if moved {
+                ["sda=vdc", "sdk=vdb"]
+            } else {
+                ["sda=vdb", "sdk=vdc"]
+            };
+            let a = ["l.json", "--map", maps[0], "--map", maps[1]];
+            let a = a
+                .into_iter()
+                .chain(["--erase", "/dev/vdb", "--erase", "/dev/vdc"]);
+            let a: Vec<String> = a.map(ToString::to_string).collect();
+            let Ok(Parsed::Run(o)) = parse_args(&a) else {
+                unreachable!()
+            };
+            let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            let mut p = target::prepare(&l, &o, &sys);
+            let built = commands::build(&p.layout, &o, &p.mapping);
+            assert_eq!(built.closed, ["sdk1"]);
+            for d in ["vdb", "vdb1", "vdc", "vdc1"] {
+                let _ = std::fs::remove_file(t.p(&format!("/dev/{d}")));
+            }
+            if unread {
+                let mut disks = p.system.disks.iter_mut();
+                let d = disks.find(|d| d.b.name == "vdc").unwrap();
+                d.signatures.clear();
+                d.unread = Some("vdc can't be read at byte 0 (test)".into());
+            }
+            let families = [
+                Family::NetBsd,
+                Family::OpenBsd,
+                Family::Illumos,
+                Family::Haiku,
+            ];
+            families
+                .into_iter()
+                .map(|f| {
+                    let (s, m) = (&p.system, &p.mapping);
+                    unbacked::only_copy_problems(Some(f), &p.layout, &o, &sys, s, m, &built)
+                })
+                .collect()
+        };
+        let disk = mbr_disk(img);
+        // (Where it is looked for doesn't depend on the type.)
+        let all = ty == "crypto_LUKS";
+        for moved in if all { &[false, true][..] } else { &[false] } {
+            for p in look(&disk, *moved, false) {
+                assert_eq!(p.len(), 1, "{what} {moved}: {p:?}");
+                let f = |k: &str| p[0].str_field(k);
+                assert_eq!(
+                    [
+                        f("dev"),
+                        f("target"),
+                        f("container"),
+                        f("container_at"),
+                        f("unread")
+                    ],
+                    [Some("sdk1"), Some("vdc"), Some(ty), Some("vdc1"), None]
+                );
+                assert!(
+                    p[0].text
+                        .contains("and it is on vdc1 right now, as the dump found it")
+                        && p[0].text.contains("this is its only copy"),
+                    "{}",
+                    p[0].text
+                );
+            }
+        }
+        // Another container of the type there.
+        let other = if all {
+            luks_salted("5ca1ab1e-0000-4000-8000-0000000000c2", 0x5a)
+        } else {
+            let mut m = md.clone();
+            m[4096 + 16..4096 + 32].fill(0x77);
+            m
+        };
+        for p in look(&mbr_disk(&other), false, false) {
+            assert!(p.is_empty(), "{what}, another: {p:?}");
+        }
+        if !all {
+            continue;
+        }
+        for p in look(&vec![0u8; 72 * MIB], false, false) {
+            assert!(p.is_empty(), "{what}, blank: {p:?}");
+        }
+        for p in look(&disk, false, true) {
+            assert_eq!(p.len(), 1, "{what}, unread: {p:?}");
+            assert_eq!(
+                (p[0].str_field("container_at"), p[0].str_field("unread")),
+                (None, Some("vdc can't be read at byte 0 (test)"))
+            );
+        }
+    }
+}
+
 /// The kernel's names have moved since the dump: the disk with the only
 /// copy is the target of the other source disk, and is wiped all the same.
 /// What can't be read there isn't asked about.  Of two clones, the one that

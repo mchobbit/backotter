@@ -989,7 +989,13 @@ fn check_listed(
     // A filesystem mounted nowhere at the dump, its only copy on a target
     // this run wipes (load/unbacked.rs, audit r2stacks-3).
     problems.extend(super::unbacked::only_copy_problems(
-        layout, opts, sys, &system, &mapping, &built,
+        crate::other::Family::current(),
+        layout,
+        opts,
+        sys,
+        &system,
+        &mapping,
+        &built,
     ));
     // A same-named stale ZFS pool's label on a target this run wipes
     // (load/unbacked.rs, audit list A entry 6).

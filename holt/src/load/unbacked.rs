@@ -400,10 +400,16 @@ fn marked_under(layout: &Layout, dev: &str, depth: usize) -> Vec<String> {
 }
 
 /// Where `held_now` found a container: the target's device that holds it
-/// (its kernel name), or why its place there can't be read.
+/// (its node in /dev, or the name only the scan has, `scanned`), or why its
+/// place there can't be read.
 enum Place {
     At(String),
     Unread(String),
+}
+
+/// `Place::At`'s AT, a problem's `container_at`: the device's name.
+fn at_name(at: &str) -> &str {
+    at.strip_prefix("/dev/").unwrap_or(at)
 }
 
 /// Where one of LEAVES (source disks or partitions) holds its container
@@ -413,7 +419,9 @@ enum Place {
 /// device, the container's type and UUID.  Where none does, the first leaf
 /// whose place on its own disk's target can't be read, with nothing of the
 /// container's type and UUID recognised there (`look_for`): `Place::Unread`,
-/// why.  FAM: the system load runs on (None: Linux).
+/// why.  FAM: the system load runs on (None: Linux); off Linux also by what
+/// the scan read (`scanned`), which doesn't say when a container was made,
+/// so not where REMADE needs that.
 fn held_now<'a>(
     fam: Option<Family>,
     layout: &Layout,
@@ -435,13 +443,25 @@ fn held_now<'a>(
                 .is_some_and(|u| u.eq_ignore_ascii_case(&uuid));
             (x.kind == ty && same).then(|| same_container(c, &x.to_json(), remade))
         });
-        let Some((t, at, _)) = held.iter().find(|(.., same)| *same) else {
+        let at = held.iter().find(|(.., same)| *same);
+        let at = at.map(|(t, n, _)| (*t, format!("/dev/{n}")));
+        let at = at.or_else(|| {
+            if fam.is_none() || remade || !held.is_empty() {
+                return None;
+            }
+            // (Its own disk's target first, as `look_everywhere`.)
+            let own = wiped.iter().filter(|(o, _)| o.name == d.name);
+            let others = wiped.iter().filter(|(o, _)| o.name != d.name && !twin(o));
+            let mut all = own.chain(others);
+            all.find_map(|(_, t)| Some((*t, scanned(t, &ty, &uuid)?)))
+        });
+        let Some((t, at)) = at else {
             if let Some((t, why)) = why {
                 unread.get_or_insert((leaf.clone(), t, Place::Unread(why), ty, uuid));
             }
             return None;
         };
-        Some((leaf.clone(), *t, Place::At(at.clone()), ty, uuid))
+        Some((leaf.clone(), t, Place::At(at), ty, uuid))
     });
     found.or(unread)
 }
@@ -531,8 +551,10 @@ fn md_front_zeroed(layout: &Layout, members: &[String]) -> bool {
 ///
 /// Both by `held_now`: on any target this run wipes, as the plain one, and
 /// refused as well where no target holds the container and its place can't
-/// be read (`unread`, as the plain one's).
+/// be read (`unread`, as the plain one's).  FAM: the system load runs on
+/// (None: Linux).
 pub(crate) fn only_copy_problems(
+    fam: Option<Family>,
     layout: &Layout,
     opts: &Options,
     sys: &Sys,
@@ -550,7 +572,7 @@ pub(crate) fn only_copy_problems(
     }
     let wiped = wiped(layout, sys, system, mapping);
     if wipes {
-        out.extend(closed_problems(layout, opts, sys, &wiped, built));
+        out.extend(closed_problems(fam, layout, opts, sys, &wiped, built));
     }
     for src in &built.unbacked {
         if opts.accept_empty.contains(src) {
@@ -631,7 +653,7 @@ fn stacked_only_copy(
     c: &Value,
 ) -> Option<Problem> {
     let leaves = marked_under(layout, src, 0);
-    // (Linux alone: md and LUKS.)
+    // (Linux alone, as `only_copy_problems`' `unbacked`.)
     let (leaf, t, place, cty, uuid) = held_now(None, layout, sys, wiped, &leaves, true)?;
     let ty = s(c, "type").unwrap_or_default();
     let label = s(c, "label")
@@ -642,7 +664,7 @@ fn stacked_only_copy(
     let path = t.path();
     let text = match &place {
         Place::At(at) => format!(
-            "{src}: its {ty}{label} is on {src}, over the {what} {leaf} (UUID {uuid}), which is on /dev/{at} right now, as the dump found it, but it was mounted nowhere when the dump was made{line}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY; mount it and back up again (or copy off what it holds) before restoring onto {path}, or give --accept-empty {src} to restore with it made anew empty"
+            "{src}: its {ty}{label} is on {src}, over the {what} {leaf} (UUID {uuid}), which is on {at} right now, as the dump found it, but it was mounted nowhere when the dump was made{line}, so no backup of files has what is on it: this is its only copy, and the restore would erase it and make it anew, EMPTY; mount it and back up again (or copy off what it holds) before restoring onto {path}, or give --accept-empty {src} to restore with it made anew empty"
         ),
         Place::Unread(why) => format!(
             "{src}: {why}, so it isn't known whether the {what} {leaf} (UUID {uuid}) under its {ty}{label} is still on {path}; it was mounted nowhere when the dump was made{line}, so no backup of files has what was on it: this may be its only copy, and the restore would erase it and make it anew, EMPTY; copy off what can still be read of {path}, or restore onto another disk, or give --accept-empty {src} to restore with it made anew empty"
@@ -655,7 +677,7 @@ fn stacked_only_copy(
         .with("mount", mount.as_str())
         .with("container", cty.as_str());
     Some(match place {
-        Place::At(at) => p.with("container_at", at.as_str()),
+        Place::At(at) => p.with("container_at", at_name(&at)),
         Place::Unread(why) => p.with("unread", why),
     })
 }
@@ -663,8 +685,11 @@ fn stacked_only_copy(
 /// `only_copy_problems`' problems for the containers the dump found closed
 /// (BUILT's `closed`), on a run whose partition stage wipes: where a target
 /// of WIPED holds one right now as the dump found it, or none does and its
-/// place can't be read (`held_now`, `unread`).
+/// place can't be read (`held_now`, `unread`).  Not Linux's alone: a Linux
+/// disk beside another system's own has its containers closed there.  FAM:
+/// the system load runs on (None: Linux).
 fn closed_problems(
+    fam: Option<Family>,
     layout: &Layout,
     opts: &Options,
     sys: &Sys,
@@ -692,8 +717,7 @@ fn closed_problems(
             }
             marked_under(layout, src, 0)
         };
-        // (Linux alone: md and LUKS.)
-        let Some((leaf, t, place, cty, cuuid)) = held_now(None, layout, sys, wiped, &leaves, false)
+        let Some((leaf, t, place, cty, cuuid)) = held_now(fam, layout, sys, wiped, &leaves, false)
         else {
             continue;
         };
@@ -737,7 +761,7 @@ fn closed_problems(
         let path = t.path();
         let text = match &place {
             Place::At(at) => format!(
-                "{src}: {what}, and {under} is on /dev/{at} right now, as the dump found it; the dump couldn't see inside it, so no backup of files has what is in it: this is its only copy, and the restore would erase it (load makes {src} anew with nothing on it, not even {gone}); {way}, then dump and back up again (or copy off what it holds) before restoring onto {path}, or give --accept-empty {src} to restore with it erased"
+                "{src}: {what}, and {under} is on {at} right now, as the dump found it; the dump couldn't see inside it, so no backup of files has what is in it: this is its only copy, and the restore would erase it (load makes {src} anew with nothing on it, not even {gone}); {way}, then dump and back up again (or copy off what it holds) before restoring onto {path}, or give --accept-empty {src} to restore with it erased"
             ),
             Place::Unread(why) => format!(
                 "{src}: {what}, and {why}, so it isn't known whether {under} is still on {path}; the dump couldn't see inside it, so no backup of files has what is in it: this may be its only copy, and the restore would erase it (load makes {src} anew with nothing on it, not even {gone}); copy off what can still be read of {path}, or restore onto another disk, or give --accept-empty {src} to restore with it erased"
@@ -750,7 +774,7 @@ fn closed_problems(
             .with("mount", "")
             .with("container", cty.as_str());
         out.push(match place {
-            Place::At(at) => p.with("container_at", at.as_str()),
+            Place::At(at) => p.with("container_at", at_name(&at)),
             Place::Unread(why) => p.with("unread", why),
         });
     }
@@ -823,7 +847,7 @@ pub(crate) fn stale_pool_problems(
         let at = held.first().map(|(t, n, ())| (*t, format!("/dev/{n}")));
         let at = at.or_else(|| {
             let mut there = wiped.iter().filter(|(o, _)| !twin(o));
-            there.find_map(|(_, t)| Some((*t, scanned_pool(t, &z.guid)?)))
+            there.find_map(|(_, t)| Some((*t, scanned(t, "zfs_member", &z.guid)?)))
         });
         let (dev, pool, guid, live) = (&z.dev, &z.pool, &z.guid, &z.live_guid);
         let Some((t, at)) = at else {
@@ -863,15 +887,16 @@ pub(crate) fn stale_pool_problems(
     out
 }
 
-/// The device of T on which the scan found the label of the pool with GUID:
-/// on illumos and NetBSD a partition's name isn't one in /dev, and only the
-/// scan has read it.
-fn scanned_pool(t: &TargetDisk, guid: &str) -> Option<String> {
-    let label = format!("zfs_member UUID={guid}");
+/// The device of T on which the scan found what has the type TY and UUID (a
+/// ZFS pool's label: its GUID): on illumos and NetBSD a partition's name
+/// isn't one in /dev, nor NetBSD's name of a whole disk, and only the scan
+/// has read it.
+fn scanned(t: &TargetDisk, ty: &str, uuid: &str) -> Option<String> {
     t.signatures.iter().find_map(|x| {
         let (name, rest) = x.split_once(": ")?;
-        let rest = rest.strip_prefix(&label)?;
-        (rest.is_empty() || rest.starts_with(' ')).then(|| name.to_string())
+        let id = rest.strip_prefix(ty)?.strip_prefix(" UUID=")?;
+        let id = id.split(' ').next()?;
+        id.eq_ignore_ascii_case(uuid).then(|| name.to_string())
     })
 }
 
@@ -1029,7 +1054,7 @@ fn stacked_stale_problem(
     let (leaf, t, place, ty, uuid) = held_now(fam, layout, sys, wiped, &leaves, false)?;
     let what = container_words(&ty);
     let (dev, pool, guid, live) = (&z.dev, &z.pool, &z.guid, &z.live_guid);
-    let at_name = match place {
+    let at = match place {
         Place::At(at) => at,
         Place::Unread(why) => {
             return Some(
@@ -1050,7 +1075,6 @@ fn stacked_stale_problem(
             );
         }
     };
-    let at = format!("/dev/{at_name}");
     Some(
         Problem::new(
             ProblemCode::ZfsStalePool,
@@ -1065,7 +1089,7 @@ fn stacked_stale_problem(
         .with("guid", guid.as_str())
         .with("live_guid", live.as_str())
         .with("container", ty.as_str())
-        .with("container_at", at_name.as_str()),
+        .with("container_at", at_name(&at)),
     )
 }
 

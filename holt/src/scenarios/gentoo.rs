@@ -1270,7 +1270,11 @@ fn unmounted_vfat_boot_warns_only_on_gentoo() {
     let last = img.len() - 512;
     img[..1024].fill(0);
     img[last..].fill(0);
-    let table = [(0x0c, 2048, 71680), (0x82, 73728, 8192), (0x8e, 81920, 8192)];
+    let table = [
+        (0x0c, 2048, 71680),
+        (0x82, 73728, 8192),
+        (0x8e, 81920, 8192),
+    ];
     for (i, (ptype, start, sectors)) in table.into_iter().enumerate() {
         mbr_entry(&mut img[..512], i, 0, ptype, start, sectors);
     }

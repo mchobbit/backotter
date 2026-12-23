@@ -168,7 +168,8 @@ fn an_unmounted_ext4_boot_typed_as_an_esp_is_said() {
         .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
     let v = run(&t, true, FakeRunner::default());
     let w = warned(&v, "/boot");
-    let what = "sdk1 holds ext4 \"boot\" that nothing had mounted (fstab's line for /boot, noauto): ";
+    let what =
+        "sdk1 holds ext4 \"boot\" that nothing had mounted (fstab's line for /boot, noauto): ";
     assert!(w.len() == 1 && w[0].starts_with(what), "{w:?}");
     assert_eq!(not_restored(&v), ["sdk1 /boot unmounted_fs"]);
 }

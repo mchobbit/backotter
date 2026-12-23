@@ -1072,6 +1072,38 @@ mod tests {
         assert_eq!(plan(&l, &t, &f, &room).groups.len(), 1);
     }
 
+    /// Spaces in names, as ZFS allows them: such a dataset is in its pool's
+    /// snapshot, such a boot environment is read by its hint.
+    #[test]
+    fn zfs_names_with_spaces() {
+        let l = corpus("void-zbm-enc")
+            .compact()
+            .replace("zroot/home", "zroot/My Data ")
+            .replace("ROOT/void-6.18", "ROOT/void 6.18")
+            .replace("bko-be/void-6.18", "bko-be/void 6.18");
+        let l = json(&l).unwrap();
+        let t = tree(&l);
+        let sp = plan(&l, &t, &facts(&l), &Room::default());
+        assert!(sp.said.is_empty(), "{:?}", sp.said);
+        let Group::Zfs(g) = &sp.groups[0] else {
+            panic!("{:?}", sp.groups)
+        };
+        assert_eq!(g.names(), ["zroot/ROOT/void", "zroot/My Data "]);
+        assert!(g.names().iter().all(|d| zfs::refused(d).is_none()));
+        assert_eq!(
+            table(&capture(&sp, None, &BTreeSet::new())),
+            [
+                "/ zfs snapshot",
+                "/boot/efi vfat live-unchanged",
+                "/home zfs snapshot",
+                "/run/bko-be/void 6.18 zfs quiescent",
+            ]
+        );
+        assert!(t.entries.iter().any(|e| {
+            matches!(&e.origin, Origin::Hint(h) if h.device == "zroot/ROOT/void 6.18")
+        }));
+    }
+
     /// Gentoo: ext4 / and XFS /home on LVs, a classic snapshot each when
     /// the VG has room (10% of each LV's extents, in the tree's order),
     /// else read live, said; their scope the VG.

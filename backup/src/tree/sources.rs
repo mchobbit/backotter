@@ -116,10 +116,16 @@ fn word_ok(w: &str) -> bool {
 
 fn hint(m: &Value) -> Result<Hint, String> {
     let device = text(m, "device")?;
-    if !word_ok(&device) {
+    let fstype = text(m, "fstype")?;
+    // ZFS allows spaces in a dataset's name (a boot environment's).
+    let word = if fstype == "zfs" {
+        device.replace(' ', "_")
+    } else {
+        device.clone()
+    };
+    if !word_ok(&word) {
         return Err(format!("device {device:?} can't be given to mount"));
     }
-    let fstype = text(m, "fstype")?;
     if !fstype
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -294,15 +300,18 @@ mod tests {
                 "mount": {"device": "zroot/ROOT/b", "fstype": "zfs", "options": "ro,zfsutil,nodev,nosuid,noexec"}},
                {"path": "/part-future", "from": null, "device": "dm-6", "fstype": "btrfs", "source": "/dev/mapper/r",
                 "mount": {"device": "/dev/mapper/r", "fstype": "btrfs", "options": "ro,nodev",
-                          "command": ["bko-holt", "ro-mount", "/dev/mapper/r", "/part-future"]}}"#,
+                          "command": ["bko-holt", "ro-mount", "/dev/mapper/r", "/part-future"]}},
+               {"path": "/run/bko-be/my be", "from": null, "device": null, "fstype": "zfs", "source": "zroot/ROOT/my be",
+                "mount": {"device": "zroot/ROOT/my be", "fstype": "zfs", "options": "ro,zfsutil,nodev,nosuid,noexec"}}"#,
         );
         let s = parse(&ok).unwrap();
-        assert_eq!(s.len(), 3);
+        assert_eq!(s.len(), 4);
         assert_eq!(s[1].hint.as_ref().unwrap().device, "zroot/ROOT/b");
         assert_eq!(
             s[2].hint.as_ref().unwrap().command.as_ref().unwrap().len(),
             4
         );
+        assert_eq!(s[3].hint.as_ref().unwrap().device, "zroot/ROOT/my be");
         for (bad, why) in [
             (
                 r#"{"path": "rel", "from": "/", "fstype": "ext4", "source": "/dev/x"}"#,
@@ -326,6 +335,10 @@ mod tests {
             ),
             (
                 r#"{"path": "/a", "from": null, "fstype": "ext4", "source": "/dev/x", "mount": {"device": "-o", "fstype": "ext4", "options": "ro"}}"#,
+                "can't be given",
+            ),
+            (
+                r#"{"path": "/a", "from": null, "fstype": "ext4", "source": "/dev/x", "mount": {"device": "/dev/x y", "fstype": "ext4", "options": "ro"}}"#,
                 "can't be given",
             ),
             (

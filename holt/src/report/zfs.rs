@@ -44,7 +44,7 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
         };
     };
     let mut pools: Vec<Value> = Vec::new();
-    for name in list.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for name in list.lines().filter(|l| !l.is_empty()) {
         let mut props = Obj::new();
         let mut local = Obj::new();
         let mut features = Obj::new();
@@ -449,8 +449,13 @@ pub fn parse_zpool_status_text(text: &str, pool: &str) -> Option<Value> {
         let indent = body.len() - body.trim_start().len();
         match indent {
             0 => {
+                // The pool's own line, by its whole name: ZFS allows
+                // spaces in one, at its end too.
+                let own = body
+                    .strip_prefix(pool)
+                    .is_some_and(|r| r.is_empty() || r.starts_with(char::is_whitespace));
                 let key = match name {
-                    n if n == pool => "vdevs",
+                    _ if own => "vdevs",
                     "logs" => "logs",
                     "cache" => "l2cache",
                     "spares" => "spares",
@@ -778,6 +783,34 @@ mod tests {
         let other = tools(runner(Some("/mnt/x"), true), src());
         assert_eq!(mountpoints(&other)[3].1, "/mnt/x/var");
         assert_eq!(pool(&other, "allocated"), Some(0));
+    }
+
+    /// ZFS allows spaces in a name, at its start and end too: the pool and
+    /// its datasets are recorded as they are named, and the pool's vdevs
+    /// found in `zpool status`'s text (`OpenZFS` before 2.3).
+    #[test]
+    fn names_with_spaces_are_kept() {
+        let names = ["My Pool ", "My Pool /My Data", "My Pool / odd "];
+        let cols = "\tfilesystem\t1\t1000\t96\t/x\ton\tyes\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\t-\n";
+        let list = names.join(cols) + cols;
+        let r = FakeRunner::default()
+            .with("zpool list -H -o name", "My Pool \n")
+            .with("zpool get -H -p -o property,value,source all My Pool ", "size\t1000\t-\n")
+            .with(
+                "zpool status -P My Pool ",
+                "  pool: My Pool \n state: ONLINE\nconfig:\n\n\tNAME         STATE     READ WRITE CKSUM\n\tMy Pool      ONLINE       0     0     0\n\t  /dev/vda3  ONLINE       0     0     0\n\nerrors: No known data errors\n",
+            )
+            .with(COLS, &list);
+        let v = tools(r, None);
+        let got: Vec<String> = mountpoints(&v).into_iter().map(|(n, _, _)| n).collect();
+        assert_eq!(got, names);
+        let p = v.at(&["imported_pools", "0"]).unwrap();
+        assert_eq!(
+            (p.get_str("name"), p.get_u64("size")),
+            (Some("My Pool "), Some(1000))
+        );
+        let vdev = ["vdevs", "vdevs", "My Pool ", "vdevs", "/dev/vda3", "path"];
+        assert_eq!(p.at(&vdev).and_then(Value::as_str), Some("/dev/vda3"));
     }
 
     /// F6 (the user, 2026-12-16): the datasets of an inactive boot

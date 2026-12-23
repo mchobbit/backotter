@@ -199,13 +199,25 @@ pub(crate) fn lv_flag_closer(c: Cmd, devices: &str) -> Cmd {
     g
 }
 
+/// udev's link to the zvol DS: /dev/zvol/DS, with `+` for each space ZFS
+/// allows in a name (its `zvol_id`; `+` itself is in no ZFS name).
+pub(crate) fn zvol_link(ds: &str) -> String {
+    format!("/dev/zvol/{}", ds.replace(' ', "+"))
+}
+
+/// The zvol a LINK of udev's is to (`zvol_link`); None: it is no zvol's.
+pub(crate) fn zvol_of(link: &str) -> Option<String> {
+    Some(link.strip_prefix("/dev/zvol/")?.replace('+', " "))
+}
+
 /// A wait for a zvol's /dev/zvol/NAME, which udev's 60-zvol.rules links
 /// after `zfs create -V` returns: what's made on it next (Ubuntu's keystore
 /// LUKS, a swap) fails without it.  Up to 30 s.
 pub(crate) fn zvol_wait(ds: &str) -> Cmd {
-    let p = shell_quote(&format!("/dev/zvol/{ds}"));
+    let link = zvol_link(ds);
+    let p = shell_quote(&link);
     Cmd::new(&["sh", "-c", &format!("i=0; until udevadm settle; [ -b {p} ]; do i=$((i + 1)); [ $i -lt 30 ] || {{ echo {p}\": no such block device 30 s after zfs create (udev never linked it)\" >&2; exit 1; }}; sleep 1; done")])
-        .why(format!("udev links /dev/zvol/{ds} a moment after zfs create"))
+        .why(format!("udev links {link} a moment after zfs create"))
 }
 
 /// An LVM command that sees DEVICES only (comma-separated), and no devices
@@ -3787,7 +3799,7 @@ impl Builder<'_> {
             let outs = self
                 .zvols_of(&s(&p, "name").unwrap_or_default())
                 .into_iter()
-                .map(|(src, ds)| (src, format!("/dev/zvol/{}", self.zname(&ds))))
+                .map(|(src, ds)| (src, zvol_link(&self.zname(&ds))))
                 .collect();
             items.push((Item::Pool(p), leaves, outs));
         }
@@ -5791,11 +5803,8 @@ impl Builder<'_> {
                 .flatten()
                 .filter_map(Value::as_str)
             {
-                if let Some(ds) = l
-                    .strip_prefix("/dev/zvol/")
-                    .filter(|ds| ds.split('/').next() == Some(pool))
-                {
-                    out.push((name.clone(), ds.to_string()));
+                if let Some(ds) = zvol_of(l).filter(|ds| ds.split('/').next() == Some(pool)) {
+                    out.push((name.clone(), ds));
                 }
             }
         }

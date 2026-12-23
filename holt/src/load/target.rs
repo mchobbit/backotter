@@ -184,9 +184,10 @@ impl ImportedPool {
 pub fn parse_zpool_status(text: &str) -> Vec<(String, Vec<String>)> {
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
     for l in text.lines() {
-        let t = l.trim();
-        if let Some(n) = t.strip_prefix("pool:") {
-            out.push((n.trim().to_string(), vec![]));
+        let t = l.trim_start();
+        // The name as it is: ZFS allows spaces in one, at its end too.
+        if let Some(n) = t.strip_prefix("pool: ") {
+            out.push((n.to_string(), vec![]));
         } else if let (Some(first), Some(cur)) = (t.split_whitespace().next(), out.last_mut()) {
             // illumos prints a vdev's device bare (c3t0d0s1) even with -P.
             let bare = first.len() > 3
@@ -1005,10 +1006,11 @@ pub fn bystander_problems(
 /// boot stage's run of load found the restore's own keystore zvol, and the
 /// LUKS mapping on it, "left alone").  A pool of that name on a bystander
 /// is `pool_names`' too.
-fn made_zvols<'m>(sys: &Sys, made: &'m [(String, String)]) -> Vec<(String, &'m str)> {
+fn made_zvols(sys: &Sys, made: &[(String, String)]) -> Vec<(String, String)> {
     made.iter()
         .filter_map(|(_, node)| {
-            let pool = node.strip_prefix("/dev/zvol/")?.split('/').next()?;
+            let vol = super::commands::zvol_of(node)?;
+            let pool = vol.split('/').next()?.to_string();
             sys.exists(node).then(|| (resolve_name(sys, node), pool))
         })
         .collect()
@@ -1019,7 +1021,7 @@ fn made_zvols<'m>(sys: &Sys, made: &'m [(String, String)]) -> Vec<(String, &'m s
 /// shows no vdev disk here (`zpool status` unread or unparsed: the pool
 /// can't be shown to be on the targets) stays B itself, as before N2: a
 /// bystander's pool of that name must not pass unseen.
-fn zvol_disks(system: &System, zvols: &[(String, &str)], b: String) -> Vec<String> {
+fn zvol_disks(system: &System, zvols: &[(String, String)], b: String) -> Vec<String> {
     let Some((_, pool)) = zvols.iter().find(|(z, _)| *z == b) else {
         return vec![b];
     };
@@ -3680,6 +3682,16 @@ mod tests {
         let found = bystander_problems(&lay, &o, &system, &sy, &made);
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found[0].text.contains("as zd0 on /dev/zd0, which is left alone (--only-disk)"), "{}", found[0].text);
+        // A pool with a space in its name, `+` in udev's link.
+        tr.symlink("/dev/zvol/My+Pool/keystore", "../../zd0");
+        let made = [("zd0".to_string(), "/dev/zvol/My+Pool/keystore".to_string())];
+        system.pools = vec![ImportedPool {
+            name: "My Pool".into(),
+            altroot: "/mnt/bko-target".into(),
+            devices: vec!["vdb4".into()],
+        }];
+        let found = bystander_problems(&lay, &o, &system, &sy, &made);
+        assert!(found.is_empty(), "{found:?}");
     }
 
     /// OpenBSD: a softraid volume's partitions go by its DUID, which a
@@ -4038,7 +4050,7 @@ mod tests {
 
     #[test]
     fn zpool_status_devices() {
-        let text = "  pool: rpool\n state: ONLINE\nconfig:\n\n\tNAME         STATE     READ WRITE CKSUM\n\trpool        ONLINE       0     0     0\n\t  /dev/vda3  ONLINE       0     0     0\n\nerrors: No known data errors\n\n  pool: tank\nconfig:\n\ttank  ONLINE\n\t  mirror-0  ONLINE\n\t    /dev/disk/by-id/ata-A-part1  ONLINE\n\t    /dev/sdb1  ONLINE\n";
+        let text = "  pool: rpool\n state: ONLINE\nconfig:\n\n\tNAME         STATE     READ WRITE CKSUM\n\trpool        ONLINE       0     0     0\n\t  /dev/vda3  ONLINE       0     0     0\n\nerrors: No known data errors\n\n  pool: tank\nconfig:\n\ttank  ONLINE\n\t  mirror-0  ONLINE\n\t    /dev/disk/by-id/ata-A-part1  ONLINE\n\t    /dev/sdb1  ONLINE\n\n  pool: My Pool \nconfig:\n\tMy Pool   ONLINE\n\t  /dev/sdc1  ONLINE\n";
         assert_eq!(
             parse_zpool_status(text),
             vec![
@@ -4049,7 +4061,9 @@ mod tests {
                         "/dev/disk/by-id/ata-A-part1".to_string(),
                         "/dev/sdb1".to_string()
                     ]
-                )
+                ),
+                // A name may hold spaces, at its end too.
+                ("My Pool ".to_string(), vec!["/dev/sdc1".to_string()])
             ]
         );
         let p = ImportedPool {

@@ -78,10 +78,10 @@ pub fn is_our_lv(name: &str) -> bool {
     }
 }
 
-/// The run's ZFS snapshots in `zfs list -H -t snapshot -o name`'s OUT.
+/// The run's ZFS snapshots in `zfs list -H -t snapshot -o name`'s OUT (each
+/// line a name as it is: ZFS allows spaces in one, at its end too).
 pub fn zfs_leftovers(out: &str) -> Vec<String> {
     out.lines()
-        .map(str::trim)
         .filter(|l| {
             l.split_once('@')
                 .is_some_and(|(ds, snap)| !ds.is_empty() && !ds.contains('@') && is_ours(snap))
@@ -614,12 +614,17 @@ mod tests {
                    rpool/home@bko-backup-20261216-101500\n\
                    rpool/home@autosnap_2026-12-16\n\
                    rpool/home@bko-backup-latest\n\
-                   rpool/home@bko-backup-20261216-101500@x\n";
+                   rpool/home@bko-backup-20261216-101500@x\n\
+                   rpool/My Data@bko-backup-20261216-101500\n\
+                   rpool/ odd @bko-backup-20261216-101500\n\
+                   rpool/home@bko-backup-20261216-101500 \n";
         assert_eq!(
             zfs_leftovers(out),
             [
                 "rpool/ROOT/void@bko-backup-20261216-101500",
-                "rpool/home@bko-backup-20261216-101500"
+                "rpool/home@bko-backup-20261216-101500",
+                "rpool/My Data@bko-backup-20261216-101500",
+                "rpool/ odd @bko-backup-20261216-101500"
             ]
         );
     }

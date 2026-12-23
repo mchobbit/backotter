@@ -18,7 +18,7 @@
 //! before that leaves them to the next run's sweep (sweep.rs).
 
 use super::Taken;
-use super::zfs::PoolPlan;
+use super::zfs::{PoolPlan, plain};
 use crate::ns::sys;
 use crate::tool;
 use crate::tree::View;
@@ -52,16 +52,6 @@ fn mount_at(at: &str) -> Result<Option<bko_holt::mounts::Mount>, String> {
         .find(|m| m.target == at))
 }
 
-/// Whether DS is a plain dataset name `zfs` won't take for an option or a
-/// snapshot.
-fn plain(ds: &str) -> bool {
-    !ds.is_empty()
-        && !ds.starts_with(['-', '/'])
-        && !ds.ends_with('/')
-        && !ds.contains(['@', '#', '\0', '\n', '\t', ' '])
-        && !ds.split('/').any(|c| c.is_empty() || c == "." || c == "..")
-}
-
 /// Which of NAMES (`DS@SNAP`, of the datasets DATASETS) are there: the
 /// datasets' snapshots (`zfs list -H -t snapshot -o name -d 1 DS...`).
 fn existing(datasets: &[String], names: &[String]) -> Result<Vec<String>, String> {
@@ -73,7 +63,6 @@ fn existing(datasets: &[String], names: &[String]) -> Result<Vec<String>, String
     }
     Ok(o.stdout
         .lines()
-        .map(str::trim)
         .filter(|l| names.iter().any(|n| n == l))
         .map(str::to_string)
         .collect())
@@ -168,11 +157,13 @@ impl Made {
             return Err(fail(format!("{stamp:?} isn't a run's stamp")));
         }
         let datasets = p.names();
-        if let Some(d) = datasets
-            .iter()
-            .find(|d| !plain(d) || crate::tree::sources::pool_of(d) != p.pool)
-        {
-            return Err(fail(format!("{d:?} isn't a dataset of the pool")));
+        for d in &datasets {
+            if let Some(why) = super::zfs::refused(d) {
+                return Err(fail(format!("{d:?}: {why}")));
+            }
+            if crate::tree::sources::pool_of(d) != p.pool {
+                return Err(fail(format!("{d:?} isn't a dataset of the pool")));
+            }
         }
         let names: Vec<String> = datasets.iter().map(|d| format!("{d}@{snap}")).collect();
         // 1. None there yet.
@@ -359,20 +350,5 @@ impl Made {
 impl Drop for Made {
     fn drop(&mut self) {
         let _ = self.release();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::plain;
-
-    #[test]
-    fn plain_names() {
-        for d in ["rpool", "rpool/ROOT/ubuntu_abc", "tank/a.b-c:d"] {
-            assert!(plain(d), "{d}");
-        }
-        for d in ["", "-o", "/x", "a/", "a//b", "a@s", "a#b", "a/../b", "a b"] {
-            assert!(!plain(d), "{d:?}");
-        }
     }
 }

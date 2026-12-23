@@ -5,9 +5,10 @@
 //! a root dataset with a dataset mounted inside it (`home`), a
 //! `mountpoint=legacy` one mounted as fstab would (`leg`), an encrypted one
 //! with its key loaded (`enc`), a `canmount=on` one nothing mounts
-//! (`data`) and one near its `quota` (`q`).  The facts are read from the
+//! (`data`), one near its `quota` (`q`) and two with spaces in their names
+//! (`My Data`, and ` odd ` at its start and end).  The facts are read from the
 //! machine (`zfs_live::facts`), the snapshot listed (`snap/zfs.rs`: one
-//! group naming five datasets, `q` read live and said), made
+//! group naming seven datasets, `q` read live and said), made
 //! (`snap/zfs_live.rs`: one `zfs snapshot`, each mounted read-only); the
 //! system can mount `data` itself while the run holds its snapshot (BB5's
 //! read-only mount of it gave EBUSY); the tree built from the views; every
@@ -38,6 +39,8 @@ mod linux {
 
     const CHILD: &str = "BKO_BACKUP_ZFS_TEST_CHILD";
     const S: &str = "/run/bko-backup/s";
+    /// Datasets (and their mount points) with spaces in their names.
+    const SPACED: [&str; 2] = [" odd ", "My Data"];
 
     pub(super) fn main() {
         if std::env::var(CHILD).as_deref() == Ok("1") {
@@ -275,6 +278,9 @@ mod linux {
         std::fs::create_dir(format!("{root}/leg")).unwrap();
         sh(&["mount", "-t", "zfs", &ds("leg"), &format!("{root}/leg")]);
         sh(&["zfs", "create", "-o", &mp("/q"), &ds("q")]);
+        for n in SPACED {
+            sh(&["zfs", "create", "-o", &mp(&format!("/{n}")), &ds(n)]);
+        }
         let key = format!("{S}/key");
         std::fs::write(&key, b"bko-backup-test-key\n").unwrap();
         sh(&[
@@ -324,6 +330,9 @@ mod linux {
         std::fs::write(format!("{root}/data/kept"), b"data").unwrap();
         std::fs::write(format!("{root}/leg/legacy"), b"leg").unwrap();
         std::fs::write(format!("{root}/enc/secret"), b"enc").unwrap();
+        for n in SPACED {
+            std::fs::write(format!("{root}/{n}/a file"), n).unwrap();
+        }
         std::fs::write(format!("{root}/q/big"), noise(37 << 20)).unwrap();
         sh(&["touch", "-d", "2003-04-05 06:07:08", &root]);
         sh(&["zpool", "sync", &pool]);
@@ -340,6 +349,8 @@ mod linux {
         let plan = Plan {
             entries: vec![
                 live("/", &root, &ds("root")),
+                live("/ odd ", &format!("{root}/ odd "), &ds(" odd ")),
+                live("/My Data", &format!("{root}/My Data"), &ds("My Data")),
                 Entry {
                     origin: Origin::Unmounted(Hint {
                         device: ds("data"),
@@ -360,13 +371,13 @@ mod linux {
         let wanted = snap::zfs::wanted(&plan.entries);
         check(
             &format!("the facts wanted {wanted:?}"),
-            wanted.len() == 7 && wanted.contains(&pool),
+            wanted.len() == 9 && wanted.contains(&pool),
         );
         let zf = snap::zfs_live::facts(&wanted);
         check(
             &format!("the facts read {zf:?}"),
             zf.pools.contains_key(&pool)
-                && zf.datasets.len() == 7
+                && zf.datasets.len() == 9
                 && zf.datasets[&ds("enc")].key_loaded
                 && zf.datasets[&ds("q")].quota == 40 << 20,
         );
@@ -384,7 +395,7 @@ mod linux {
         };
         check(
             &format!("its datasets {:?}", p.names()),
-            p.paths() == ["/", "/data", "/enc", "/home", "/leg"],
+            p.paths() == ["/", "/ odd ", "/My Data", "/data", "/enc", "/home", "/leg"],
         );
         check(
             &format!("q near its quota, read live: {:?}", sp.said),
@@ -403,6 +414,8 @@ mod linux {
             table
                 == [
                     "/ snapshot",
+                    "/ odd  snapshot",
+                    "/My Data snapshot",
                     "/data snapshot",
                     "/enc snapshot",
                     "/home snapshot",
@@ -416,6 +429,7 @@ mod linux {
         let live_of = |n: &str| nodes(&Path::new(&root).join(n));
         let before: BTreeMap<&str, BTreeMap<String, String>> = ["home", "leg", "enc"]
             .into_iter()
+            .chain(SPACED)
             .map(|n| (n, live_of(n)))
             .collect();
         let x_before = xattrs(&Path::new(&root).join("home/file"));
@@ -432,16 +446,20 @@ mod linux {
             "zfs", "list", "-H", "-t", "snapshot", "-o", "name", "-r", &pool,
         ]);
         let mut want: Vec<String> = ["root", "data", "enc", "home", "leg"]
-            .iter()
+            .into_iter()
+            .chain(SPACED)
             .map(|n| format!("{}@{name}", ds(n)))
             .collect();
         want.sort();
         let mut have: Vec<String> = snaps.lines().map(str::to_string).collect();
         have.sort();
         check(&format!("the snapshots {have:?}"), have == want);
+        let mut swept = bko_backup::sweep::zfs_leftovers(&snaps);
+        swept.sort();
+        check("a later run's sweep would name each", swept == want);
         check(
-            "five views, each a snapshot",
-            taken.entries.len() == 5 && taken.entries.values().all(|v| v.snapshot && v.root == "/"),
+            "seven views, each a snapshot",
+            taken.entries.len() == 7 && taken.entries.values().all(|v| v.snapshot && v.root == "/"),
         );
         check(
             "the view of data knows nothing mounts it",
@@ -466,6 +484,9 @@ mod linux {
         std::fs::write(format!("{root}/data/new"), b"new").unwrap();
         std::fs::write(format!("{root}/leg/new"), b"new").unwrap();
         std::fs::write(format!("{root}/enc/new"), b"new").unwrap();
+        for n in SPACED {
+            std::fs::write(format!("{root}/{n}/new"), b"new").unwrap();
+        }
         sh(&["zfs", "unmount", &ds("data")]);
 
         // The tree from the views.
@@ -479,7 +500,7 @@ mod linux {
         let mut t = Tree::build(&tree_plan, &o, &mut |l| lines.push(l.to_string())).unwrap();
         check(
             &format!("the tree built from the snapshot: {lines:?}"),
-            t.built.iter().filter(|b| b.how == "snapshot").count() == 5
+            t.built.iter().filter(|b| b.how == "snapshot").count() == 7
                 && t.built.iter().filter(|b| b.how == "live").count() == 1,
         );
         check(
@@ -501,6 +522,8 @@ mod linux {
             ("./home", "home"),
             ("./leg", "leg"),
             ("./data", "data"),
+            ("./ odd ", " odd "),
+            ("./My Data", "My Data"),
         ] {
             let ino = std::fs::symlink_metadata(tp.join(n)).unwrap().ino();
             check(
@@ -521,7 +544,10 @@ mod linux {
         let mut lr = live_root.clone();
         for m in [&mut in_tree, &mut lr] {
             m.retain(|k, _| k != "./data");
-            roots(m, &[".", "./enc", "./home", "./leg"]);
+            roots(
+                m,
+                &[".", "./enc", "./home", "./leg", "./ odd ", "./My Data"],
+            );
         }
         check(
             &format!(
@@ -570,7 +596,8 @@ mod linux {
                 && !tp.join("home/new").exists()
                 && !tp.join("data/new").exists()
                 && !tp.join("leg/new").exists()
-                && !tp.join("enc/new").exists(),
+                && !tp.join("enc/new").exists()
+                && SPACED.iter().all(|n| !tp.join(n).join("new").exists()),
         );
         check(
             "/q read live",
@@ -586,7 +613,7 @@ mod linux {
         let out = made.release();
         check(
             &format!("released {out:?}"),
-            out.iter().any(|l| l.contains("5 snapshots removed")),
+            out.iter().any(|l| l.contains("7 snapshots removed")),
         );
         check("again: nothing", made.release().is_empty());
         let left = sh(&[
@@ -621,7 +648,7 @@ mod linux {
             "its snapshot released",
             m3.release()
                 .iter()
-                .any(|l| l.contains("5 snapshots removed")),
+                .any(|l| l.contains("7 snapshots removed")),
         );
         std::fs::remove_file(format!("{root}/data/shown")).unwrap();
 

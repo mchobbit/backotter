@@ -1449,7 +1449,7 @@ fn is_whole_disk(b: &BlockDev) -> bool {
 /// zvols the same way: commands.rs `zvols_of`); None for any other device.
 fn zvol_pool(b: &BlockDev) -> Option<String> {
     b.udev.links.iter().find_map(|l| {
-        l.strip_prefix("/dev/zvol/")?
+        crate::load::commands::zvol_of(l)?
             .split('/')
             .next()
             .filter(|p| !p.is_empty())
@@ -5332,7 +5332,8 @@ mod tests {
     /// Thinkpad, 26.10): its rpool's vdev is nvme0n1p1 here, and the zvol
     /// rpool/keystore (zd0, LUKS holding the pool's key) is a whole disk of
     /// its own.  The zvol stays, with its partition (zd0p1), as does the
-    /// dm-0 on it; another pool's zvol (tank's zd16, on sda) goes with sda.
+    /// dm-0 on it; another pool's zvol (`my tank`'s zd16, on sda; udev's
+    /// link has `+` for the space) goes with sda.
     #[test]
     fn only_disk_keeps_the_zvols_of_its_pools() {
         let t = crate::testutil::Tree::new("only-disk-zvol");
@@ -5346,7 +5347,7 @@ mod tests {
             img[1 << 20..5 << 20].copy_from_slice(&probe::zfs::pack::vdev(4 << 20, &cfg));
             img
         };
-        let (nvme, sda) = (label("rpool", 777), label("tank", 888));
+        let (nvme, sda) = (label("rpool", 777), label("my tank", 888));
         t.disk("nvme0n1", "259:0", &nvme, 512).partition(
             "nvme0n1",
             "nvme0n1p1",
@@ -5362,7 +5363,7 @@ mod tests {
             .partition("zd0", "zd0p1", "230:1", 1, 2, 8, &[0u8; 8192])
             .file("/run/udev/data/b230:0", "S:zvol/rpool/keystore\n");
         t.disk("zd16", "230:16", &[0u8; 8192], 512)
-            .file("/run/udev/data/b230:16", "S:zvol/tank/vol\n");
+            .file("/run/udev/data/b230:16", "S:zvol/my+tank/vol\n");
         t.disk("dm-0", "252:0", &[0u8; 8192], 512)
             .file("/sys/block/dm-0/slaves/zd0p1", "")
             .file("/sys/block/dm-0/dm/name", "keystore-rpool");

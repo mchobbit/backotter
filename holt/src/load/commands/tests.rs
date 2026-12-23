@@ -9060,6 +9060,28 @@ fn keystore_only_where_the_backup_leaves_it_out() {
     assert_eq!(k.problems, b.problems);
 }
 
+/// ZFS allows spaces in a volume's name; udev's link to it has `+` for
+/// each.  The volume is made in assemble, before the LUKS on it, and both
+/// that and the open stage wait for that link.
+#[test]
+fn a_zvol_with_a_space_in_its_name_is_found_by_its_link() {
+    let j = zfsmirror_json()
+        .replace("/dev/zvol/rpool/keystore", "/dev/zvol/rpool/my+keys")
+        .replace("rpool/keystore", "rpool/my keys");
+    let b = zfsmirror_built(&j, &[("vda", "sdq"), ("vdb", "sdr")]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let node = "/dev/zvol/rpool/my+keys".to_string();
+    assert!(b.made.contains(&("zd0".to_string(), node)), "{:?}", b.made);
+    let a = text(b.stage(Stage::Assemble));
+    let at = |s: &str| a.find(s).unwrap_or_else(|| panic!("no {s} in {a}"));
+    let made = at("-o encryption=off 'rpool/my keys'\n");
+    let wait = at("[ -b /dev/zvol/rpool/my+keys ]");
+    let luks = at("cryptsetup open /dev/zvol/rpool/my+keys ");
+    assert!(made < wait && wait < luks, "{a}");
+    let o = text(b.stage(Stage::Open));
+    assert!(o.contains("[ -b /dev/zvol/rpool/my+keys ]"), "{o}");
+}
+
 #[test]
 fn nilfs2() {
     let c = crate::json::parse(r#"{"type": "nilfs2", "uuid": "64962903-fd78-434b-9633-b73fd5eba5e8", "label": null,

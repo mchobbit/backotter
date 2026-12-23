@@ -16,7 +16,8 @@
 //!   whose `quota`, its own or an ancestor's, has less than
 //!   `quota_left_pct` left (snapshots count against `quota`, not
 //!   `refquota`); one whose key isn't loaded (encrypted: snapshotted only
-//!   with its key loaded); one whose room or whose pool's couldn't be read.
+//!   with its key loaded); one whose room or whose pool's couldn't be read;
+//!   one whose name `zfs_live.rs` would refuse (`refused`).
 //!   A dataset nothing mounts that is read live is mounted read-only as BB5
 //!   did (`quiescent`: the system can't mount it meanwhile), and said so.
 //! - A dataset the system mounts read-only (its superblock `ro`) is
@@ -184,15 +185,15 @@ pub fn pools(datasets: &[String]) -> Vec<String> {
 pub fn parse_pools(out: &str) -> BTreeMap<String, PoolRoom> {
     out.lines()
         .filter_map(|l| {
-            let f: Vec<&str> = l.split('\t').map(str::trim).collect();
+            let f: Vec<&str> = l.split('\t').collect();
             let [name, size, free] = f.as_slice() else {
                 return None;
             };
             Some((
                 (*name).to_string(),
                 PoolRoom {
-                    size: size.parse().ok()?,
-                    free: free.parse().ok()?,
+                    size: size.trim().parse().ok()?,
+                    free: free.trim().parse().ok()?,
                 },
             ))
         })
@@ -253,8 +254,38 @@ pub fn quota_ok(used: u64, quota: u64, pct: u64) -> bool {
         || u128::from(quota.saturating_sub(used)) * 100 >= u128::from(quota) * u128::from(pct)
 }
 
+/// Whether DS is a plain dataset name `zfs` won't take for an option or a
+/// snapshot.  ZFS allows spaces in it, at its start and end too.
+pub fn plain(ds: &str) -> bool {
+    !ds.is_empty()
+        && !ds.starts_with(['-', '/'])
+        && !ds.ends_with('/')
+        && !ds.contains(['@', '#', '\0', '\n', '\t'])
+        && !ds.split('/').any(|c| c.is_empty() || c == "." || c == "..")
+}
+
+/// The longest name ZFS takes (a snapshot's with its dataset's), bytes.
+const NAME_MAX: usize = 255;
+
+/// Why `zfs_live.rs` makes no snapshot of a dataset named DS, or None: the
+/// plan reads such a one live, or its name would fail every run.
+pub fn refused(ds: &str) -> Option<&'static str> {
+    // As long as a run's name gets (its stamp, maybe `-N`).
+    let snap = crate::sweep::snap_name("20261216-101500-99");
+    if !plain(ds) {
+        Some("its name isn't one `zfs` can be given")
+    } else if ds.len() + "@".len() + snap.len() > NAME_MAX {
+        Some("its name is too long for a snapshot of it (ZFS takes 255 bytes)")
+    } else {
+        None
+    }
+}
+
 /// Why dataset DS can't be snapshotted, or None.
 fn blocked(ds: &str, facts: &Facts, quota_pct: u64) -> Option<String> {
+    if let Some(why) = refused(ds) {
+        return Some(why.into());
+    }
     let Some(own) = facts.datasets.get(ds) else {
         return Some("its room couldn't be read".into());
     };
@@ -481,6 +512,9 @@ mod tests {
         let p = parse_pools("rpool\t1000\t500\nbad line\ntank\t0\t0\n");
         assert_eq!(p.len(), 1);
         assert_eq!(p["rpool"].free, 500);
+        // A name may hold spaces, at its end too.
+        let p = parse_pools("My Pool \t1000\t500\n");
+        assert_eq!(p["My Pool "].size, 1000);
         let g = parse_get(
             "rpool\tused\t500\nrpool\tquota\t0\nrpool\tkeystatus\t-\n\
              rpool/enc\tused\t10\nrpool/enc\tquota\t100\nrpool/enc\tkeystatus\tunavailable\n\
@@ -495,6 +529,58 @@ mod tests {
         );
         assert_eq!((g["v"].refreservation, g["v"].referenced), (50, 20));
         assert_eq!(g["v"].reserve(), 20);
+    }
+
+    #[test]
+    fn plain_names() {
+        for d in [
+            "rpool",
+            "rpool/ROOT/ubuntu_abc",
+            "tank/a.b-c:d",
+            "tank/My Data",
+            "tank/ odd ",
+        ] {
+            assert!(plain(d), "{d:?}");
+        }
+        for d in ["", "-o", "/x", "a/", "a//b", "a@s", "a#b", "a/../b"] {
+            assert!(!plain(d), "{d:?}");
+        }
+    }
+
+    /// A dataset with spaces in its name is snapshotted as any other; one
+    /// the maker would refuse (its name too long for a snapshot's) is read
+    /// live, said, and the pool's others are snapshotted.
+    #[test]
+    fn read_live_by_name() {
+        let fits = format!("rpool/{}", "x".repeat(219));
+        let long = format!("rpool/{}", "x".repeat(220));
+        let es = [
+            entry("/", "rpool/ROOT/ubuntu", false),
+            entry("/My Data", "rpool/My Data", false),
+            entry("/fits", &fits, false),
+            entry("/long", &long, false),
+            entry("/odd", "rpool/ odd ", false),
+        ];
+        let refs: Vec<&Entry> = es.iter().collect();
+        let mut f = facts();
+        for d in ["rpool/My Data", &fits, &long, "rpool/ odd "] {
+            f.datasets.insert(d.to_string(), ds(10, 0));
+        }
+        let p = plan(&refs, &f, 10, 10);
+        assert_eq!(
+            p.groups[0].names(),
+            ["rpool/ROOT/ubuntu", "rpool/My Data", &fits, "rpool/ odd "]
+        );
+        assert_eq!(
+            p.said,
+            [format!(
+                "ZFS dataset {long} (/long): read live: its name is too long for a snapshot of it (ZFS takes 255 bytes)"
+            )]
+        );
+        let snap = crate::sweep::snap_name("20261216-101500-99");
+        assert_eq!(format!("{fits}@{snap}").len(), 255);
+        assert!(p.groups[0].names().iter().all(|d| refused(d).is_none()));
+        assert!(refused(&long).is_some() && refused("a@b").is_some());
     }
 
     #[test]

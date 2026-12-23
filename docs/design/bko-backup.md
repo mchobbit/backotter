@@ -1451,7 +1451,9 @@ pool of its own on a loop device).*  How it came out:
   datasets are in the tree (Docker's layers; btrfs's cap), when its room
   can't be read, or when `zpool list -Hp`'s free is under
   `room.zfs_free_pct` of its size (raw, as `zpool list` says capacity); a
-  dataset when its or an ancestor's facts can't be read, its key isn't
+  dataset when the maker would refuse its name (`snap/zfs.rs`'s `refused`
+  tells both: too long for its snapshot's, which ZFS keeps to 255 bytes;
+  spaces are fine), its or an ancestor's facts can't be read, its key isn't
   loaded (`keystatus` `unavailable`), or its own or an ancestor's `quota`
   has less than `room.quota_left_pct` left (`used`, which counts
   descendants and snapshots, against it; `refquota` not, as snapshots
@@ -1471,7 +1473,8 @@ pool of its own on a loop device).*  How it came out:
   ends, the system can't mount it itself").  Coverage's line for it is
   now "backed up at its mount point M".
 - The maker, per group: none of the names there yet (`zfs list -H -t
-  snapshot -d 1 DS...`; one there already, not made by this run, is
+  snapshot -d 1 DS...`, each line a name as it is, spaces at its ends too;
+  one there already, not made by this run, is
   refused and left alone); the one `zfs snapshot`; what is there after it
   (also after a failure or a timeout) is the run's to destroy; each
   snapshot mounted by the system's helper, `mount -n -t zfs -o
@@ -1498,9 +1501,10 @@ pool of its own on a loop device).*  How it came out:
   cache file on a loop device in the namespace's tmpfs, destroyed after):
   a root dataset with `home` mounted in it, a legacy `leg` mounted by
   `mount -t zfs`, an encrypted `enc` (key loaded), a `canmount=on` `data`
-  nothing mounts and a `q` near its `quota`; the facts read from the
-  machine; one group of five, `q` read live and said (F13's quota half,
-  on a real quota); one `zfs snapshot` of five; the system mounts `data`
+  nothing mounts, a `q` near its `quota`, and `My Data` and ` odd ` (spaces
+  in the name, and at its ends); the facts read from the
+  machine; one group of seven, `q` read live and said (F13's quota half,
+  on a real quota); one `zfs snapshot` of seven; the system mounts `data`
   itself while the run holds its snapshot; every node of the tree the
   same as the live file systems' when the snapshot was made (type, mode,
   owner, size, mtime, inode but the roots', links, contents), the xattrs

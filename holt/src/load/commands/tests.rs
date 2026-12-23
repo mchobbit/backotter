@@ -6212,6 +6212,9 @@ fn leap16_uefi_grub_through_shim() {
     let entry = r#"{"number": "0001", "description": "opensuse-secureboot", "file": "\\EFI\\opensuse\\shim.efi", "partition": {"device": "vda1"}}"#;
     let j = sample::bios_mbr()
         .replace(r#""id": "debian", "version_id": "13""#, r#""id": "opensuse-leap", "version_id": "16.1""#)
+        // This bko-holt's dump: its package list is the source's own
+        // (`foreign_package_list`).
+        .replace(r#""boot": {"#, r#""boot": {"package_db": "rpm", "#)
         .replace(r#""firmware": {"mode": "bios"}"#, r#""firmware": {"mode": "uefi"}"#)
         .replace(r#""loader": {"name": "grub", "firmware": "bios", "via_shim": false}"#, r#""loader": {"name": "grub", "firmware": "uefi", "via_shim": true}"#)
         .replace(r#""efi": null,"#, &format!(r#""efi": {{"entries": [{entry}], "boot_current": "0001", "boot_order": ["0001"]}}, "esps": [],"#))
@@ -6303,6 +6306,7 @@ fn leap16_uefi_grub_through_shim() {
         zfs_stale: vec![],
         md_left_out: vec![],
         unbacked: vec![],
+        closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
     };
@@ -6363,6 +6367,9 @@ fn almalinux10_uefi_grub_through_shim() {
     let entry = r#"{"number": "0002", "description": "AlmaLinux", "file": "\\EFI\\almalinux\\shimx64.efi", "partition": {"device": "vda1"}}"#;
     let j = sample::bios_mbr()
         .replace(r#""id": "debian", "version_id": "13""#, r#""id": "almalinux", "version_id": "10.3""#)
+        // This bko-holt's dump: its package list is the source's own
+        // (`foreign_package_list`).
+        .replace(r#""boot": {"#, r#""boot": {"package_db": "rpm", "#)
         .replace(r#""firmware": {"mode": "bios"}"#, r#""firmware": {"mode": "uefi"}"#)
         .replace(r#""loader": {"name": "grub", "firmware": "bios", "via_shim": false}"#, r#""loader": {"name": "grub", "firmware": "uefi", "via_shim": true}"#)
         .replace(r#""efi": null,"#, &format!(r#""efi": {{"entries": [{entry}], "boot_current": "0002", "boot_order": ["0002"]}}, "esps": [],"#))
@@ -8636,6 +8643,9 @@ fn arch_and_fedora_boot_tools() {
             r#""id": "debian", "version_id": "13""#,
             r#""id": "fedora", "version_id": "44""#,
         )
+        // This bko-holt's dump: its package list is the source's own
+        // (`foreign_package_list`).
+        .replace(r#""boot": {"#, r#""boot": {"package_db": "rpm", "#)
         .replace(
             r#""efi": null,"#,
             r#""efi": null, "initramfs": {"generator": "dracut"},"#,
@@ -8717,6 +8727,9 @@ fn dracut_root_gets_the_source_atime_options() {
     let with = |opts: &str, generator: &str| {
         sample::bios_mbr()
             .replace(r#""id": "debian", "version_id": "13""#, r#""id": "fedora", "version_id": "44""#)
+            // This bko-holt's dump: its package list is the source's own
+            // (`foreign_package_list`).
+            .replace(r#""boot": {"#, r#""boot": {"package_db": "rpm", "#)
             .replace(r#""efi": null,"#, &format!(r#""efi": null, "initramfs": {{"generator": "{generator}"}},"#))
             .replace(r#""grub": {"debconf""#, r#""grub": {"dir": "/boot/grub2", "debconf""#)
             .replace(r#""mounts": [],"#, &format!(r#""mounts": [{{"target": "/", "source": "/dev/vda3", "fstype": "btrfs", "root": "/@rootfs", "options": "{opts}", "super_options": "rw,space_cache=v2,subvolid=256,subvol=/@rootfs"}}],"#))
@@ -8936,6 +8949,7 @@ fn zfs_create_time_properties() {
         zfs_stale: vec![],
         md_left_out: vec![],
         unbacked: vec![],
+        closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
     };
@@ -9734,6 +9748,7 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         zfs_stale: vec![],
         md_left_out: vec![],
         unbacked: vec![],
+        closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
     };
@@ -13809,6 +13824,163 @@ fn refind_reformats_with_a_driver_or_a_note() {
     );
 }
 
+/// rEFInd, --reformat and an ESP list cut short (audit list A item 13):
+/// with no FROM or TO driver listed and no kernel on the ESP, a drivers
+/// directory the dump didn't list whole (`truncated_drivers`), or an old
+/// dump's list of 500 files or more with no `truncated` key, refuses
+/// (`refind_reads`); a list cut elsewhere, a TO driver listed, or kernels
+/// on the ESP decide as before.
+#[test]
+fn refind_reformat_refuses_when_a_drivers_directory_was_cut() {
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/pikaos4/src.json"
+    ))
+    .unwrap();
+    // No driver for ext4 listed: as an old dump of the D2b shape (a big
+    // theme ahead of EFI/BOOT/drivers_x64) left it.
+    let blind = j.replace("ext4_x64.efi", "hfs_x64.efi");
+    let work = |v: &Value, to: &str| {
+        crate::load::reformat::work_out(v, &[("/boot".into(), to.into())])
+    };
+    let refusal = |r: &crate::load::reformat::Reformat| {
+        r.problems
+            .iter()
+            .find(|p| {
+                p.fields
+                    .iter()
+                    .any(|(k, x)| k == "reason" && x.as_str() == Some("refind_reads"))
+            })
+            .map(|p| (p.code, p.text.clone()))
+    };
+    // CONTENTS's keys set to EXTRA's, and its files to N filler ones more.
+    let with = |base: &str, extra: &[(&str, &str)], n: usize| {
+        let mut v = crate::json::parse(base).unwrap();
+        let c = v.at_mut(&["boot", "esps", "0", "contents"]).unwrap();
+        if let Value::Obj(o) = c {
+            for (k, x) in extra {
+                o.retain(|(key, _)| key != k);
+                o.push(((*k).to_string(), crate::json::parse(x).unwrap()));
+            }
+        }
+        let files = c.at_mut(&["files"]).and_then(Value::as_array_mut).unwrap();
+        for i in 0..n {
+            files.push(
+                crate::json::parse(&format!(
+                    r#"{{"path": "EFI/BOOT/themes/big/icons/os_{i}.png", "size": 1}}"#
+                ))
+                .unwrap(),
+            );
+        }
+        v
+    };
+    let listed = crate::json::parse(&blind)
+        .unwrap()
+        .at(&["boot", "esps", "0", "contents", "files"])
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    assert!(listed < 500);
+    let cut = r#"["EFI/refind/drivers_x64"]"#;
+
+    // A new dump that cut EFI/refind/drivers_x64: refused, by name.
+    for to in ["xfs", "btrfs"] {
+        let v = with(&blind, &[("truncated", "true"), ("truncated_drivers", cut)], 0);
+        let r = work(&v, to);
+        let (code, text) = refusal(&r).unwrap_or_else(|| panic!("{to}: {:?} {:?}", r.problems, r.notes));
+        assert_eq!(code, ProblemCode::ReformatRefused);
+        assert!(
+            text.contains("leaves out files of EFI/refind/drivers_x64")
+                && text.contains("restore without this --reformat"),
+            "{text}"
+        );
+        assert!(r.changes.is_empty());
+    }
+    // An old dump (no `truncated` key) of 500 files or more: refused,
+    // dump again; of fewer: the note as before.
+    let r = work(&with(&blind, &[], 500 - listed), "xfs");
+    let (_, text) = refusal(&r).unwrap_or_else(|| panic!("{:?}", r.notes));
+    assert!(text.contains("stops at 500 files") && text.contains("dump the source again"), "{text}");
+    let r = work(&with(&blind, &[], 499 - listed), "xfs");
+    assert!(refusal(&r).is_none(), "{:?}", r.problems);
+    assert!(r.notes.iter().any(|n| n.text.contains("the ESP has no ext4 driver and no xfs driver")));
+    // Flagged truncated without the directories: as an old dump.
+    let r = work(&with(&blind, &[("truncated", "true")], 0), "xfs");
+    assert!(refusal(&r).is_some_and(|(_, t)| t.contains("stops at 500 files")));
+    // Cut, but no drivers directory among it, or not cut at all (500
+    // files and `truncated` false): the note as before.
+    for extra in [
+        &[("truncated", "true"), ("truncated_drivers", "[]")][..],
+        &[("truncated", "false")][..],
+    ] {
+        let r = work(&with(&blind, extra, 500 - listed), "xfs");
+        assert!(refusal(&r).is_none(), "{extra:?}: {:?}", r.problems);
+        assert!(r.notes.iter().any(|n| n.text.contains("the ESP has no ext4 driver and no xfs driver")));
+    }
+    // A TO driver listed: let through, cut or not.
+    let btrfs = blind.replace(
+        r#""path": "EFI/refind/drivers_x64/hfs_x64.efi""#,
+        r#""path": "EFI/refind/drivers_x64/hfs_x64.efi"}, {"path": "EFI/BOOT/drivers_x64/btrfs_x64.efi""#,
+    );
+    let r = work(&with(&btrfs, &[("truncated", "true"), ("truncated_drivers", cut)], 0), "btrfs");
+    assert!(refusal(&r).is_none() && r.changes.len() == 1, "{:?}", r.problems);
+    // Kernels on the ESP: rEFInd may boot those; the note as before.
+    let kernel = blind.replace(
+        r#""path": "EFI/refind/drivers_x64/hfs_x64.efi""#,
+        r#""path": "EFI/refind/drivers_x64/hfs_x64.efi"}, {"path": "EFI/pika/vmlinuz-6.19""#,
+    );
+    let r = work(&with(&kernel, &[("truncated", "true"), ("truncated_drivers", cut)], 0), "xfs");
+    assert!(refusal(&r).is_none(), "{:?}", r.problems);
+    assert!(r.notes.iter().any(|n| n.text.contains("the ESP holds kernels of its own")));
+    // The FROM driver listed: the refusal it always was.
+    let v = with(&j, &[("truncated", "true"), ("truncated_drivers", cut)], 0);
+    let (_, text) = refusal(&work(&v, "xfs")).unwrap();
+    assert!(text.contains("with the ESP's ext4 driver"), "{text}");
+}
+
+/// The dump of a D2b ESP (list A item 13: a 900-icon theme in EFI/BOOT
+/// named to sort ahead of its drivers_x64, ext4 drivers in both rEFInd
+/// copies) put in pikaos4's dump: the drivers are listed, so --reformat
+/// /boot=xfs is refused for the ext4 driver; without them on the ESP
+/// at all the note stays.
+#[test]
+fn refind_reformat_of_a_large_theme_esp_dump() {
+    use crate::testutil::Tree;
+    let j = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/pikaos4/src.json"
+    ))
+    .unwrap();
+    for drivers in [true, false] {
+        let t = Tree::new("refind-d2b");
+        for d in ["/esp/EFI/BOOT", "/esp/EFI/refind"] {
+            t.file(&format!("{d}/refind.conf"), "timeout 5\n");
+            if drivers {
+                t.file(&format!("{d}/drivers_x64/ext4_x64.efi"), vec![4u8; 40]);
+            }
+        }
+        t.file("/esp/EFI/BOOT/BOOTX64.EFI", vec![1u8; 30])
+            .file("/esp/EFI/refind/refind_x64.efi", vec![1u8; 30]);
+        for i in 0..900 {
+            t.file(&format!("/esp/EFI/BOOT/0big/icons/os_{i:04}.png"), "i");
+        }
+        let s = crate::sys::Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), false);
+        let inv = crate::boot::esp_inventory(&s, "/esp");
+        assert_eq!(inv.get("truncated").and_then(Value::as_bool), Some(true));
+        let mut v = crate::json::parse(&j).unwrap();
+        *v.at_mut(&["boot", "esps", "0", "contents"]).unwrap() = inv;
+        let r = crate::load::reformat::work_out(&v, &[("/boot".into(), "xfs".into())]);
+        let refused = r.problems.iter().any(|p| {
+            p.fields
+                .iter()
+                .any(|(k, x)| k == "reason" && x.as_str() == Some("refind_reads"))
+        });
+        assert_eq!(refused, drivers, "{:?} {:?}", r.problems, r.notes);
+        if !drivers {
+            assert!(r.notes.iter().any(|n| n.text.contains("the ESP has no ext4 driver and no xfs driver")));
+        }
+    }
+}
+
 /// The hibernation note is for a swap file with resume_offset= only: a
 /// swap file without it (neon24's /swapfile) says nothing (audit rewrite-5).
 #[test]
@@ -13956,7 +14128,6 @@ fn add_dataset(v: &mut Value, like: &str, edits: &str, props: &str) {
 /// booted one is default.  The backup holds default's files, so default
 /// alone is mounted at the target's / (or the plan is refused).
 #[test]
-#[ignore = "zfs-1: two ZFS boot environments are mounted at /"]
 fn audit_zfs1_only_the_booted_be_is_mounted_at_the_root() {
     let new = "zroot/ROOT/14.5-RELEASE_2026-11-06_085140";
     let pairs = [("vtbd0", "vtbd1")];
@@ -13990,8 +14161,13 @@ fn audit_zfs1_only_the_booted_be_is_mounted_at_the_root() {
         .map(str::to_string)
         .collect();
     let refused = b.problems.iter().any(|p| p.contains(new));
+    // The new BE has no backup source (FreeBSD's have none), so it comes
+    // back empty: the bootfs must be the booted one, or the machine
+    // doesn't boot.
     assert!(
-        refused || at_root(&b) == ["zroot/ROOT/default"],
+        refused
+            || at_root(&b) == ["zroot/ROOT/default"]
+                && set == ["zpool set bootfs=zroot/ROOT/default zroot"],
         "mounted at /, each over the one before: {:?}; then {set:?}; problems {:?}",
         at_root(&b),
         b.problems
@@ -15160,7 +15336,6 @@ fn audit_r2fields6_quota_limits_are_not_lost_silently() {
 /// r2fields-7: a V4 XFS without projid32bit and an asciici (case-folding)
 /// XFS are asked of mkfs.xfs, whose own choice is otherwise the opposite.
 #[test]
-#[ignore = "r2fields-7: an old V4 XFS is made with different mkfs defaults"]
 fn audit_r2fields7_mkfs_xfs_names_projid16_and_asciici() {
     let cmd = |c: &str| mkfs_xfs("/dev/x", &crate::json::parse(c).unwrap(), None).join(" ");
     let mut wrong = Vec::new();
@@ -15179,6 +15354,48 @@ fn audit_r2fields7_mkfs_xfs_names_projid16_and_asciici() {
         wrong.push(format!("asciici isn't asked for: {ci}"));
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+    // A V5 one has projid32bit always (mkfs.xfs refuses it off with crc),
+    // and a V4 one with it isn't asked anything new.
+    assert!(!ci.contains("projid32bit"), "{ci}");
+    let v4_32 = cmd(
+        r#"{"block_size":4096,"version_flags":["attr","morebits"],"features":["lazysbcount","attr2","projid32bit"]}"#,
+    );
+    assert!(
+        v4_32.contains("crc=0") && !v4_32.contains("projid32bit"),
+        "{v4_32}"
+    );
+    assert!(!v4_32.contains("version=ci"), "{v4_32}");
+}
+
+/// cmds-5 and cmds-8: an ext4's uninit_bg (e2fsprogs 1.42's default) is
+/// asked of mke2fs, but not beside metadata_csum, where mke2fs leaves it
+/// off; and its errors behaviour other than continue (mke2fs's own) is
+/// set (-e).  A continue one's words are as before.
+#[test]
+fn mke2fs_keeps_uninit_bg_and_the_errors_behaviour() {
+    let cmd = |c: &str| mke2fs("/dev/x", &crate::json::parse(c).unwrap()).join(" ");
+    let old = cmd(
+        r#"{"type":"ext4","features":["has_journal","extent","uninit_bg"],"errors_behavior":"remount-ro"}"#,
+    );
+    assert!(
+        old.contains(" -O none,has_journal,extent,uninit_bg "),
+        "{old}"
+    );
+    assert!(old.contains(" -e remount-ro "), "{old}");
+    let csum = cmd(
+        r#"{"type":"ext4","features":["has_journal","uninit_bg","metadata_csum"],"errors_behavior":"panic"}"#,
+    );
+    assert!(
+        csum.contains(" -O none,has_journal,metadata_csum "),
+        "{csum}"
+    );
+    assert!(csum.contains(" -e panic "), "{csum}");
+    for e in ["continue", "unknown"] {
+        let plain = cmd(&format!(
+            r#"{{"type":"ext4","features":["has_journal"],"errors_behavior":"{e}"}}"#
+        ));
+        assert_eq!(plain, "mke2fs -F -q -t ext4 -O none,has_journal /dev/x");
+    }
 }
 
 /// r2fields-8: Debian on BIOS with GRUB in the root partition (debconf's
@@ -18299,4 +18516,309 @@ fn a_panicking_ext_is_mounted_for_the_restore_with_errors_remount_ro() {
         assert_eq!(o, "ext4 -o defaults", "{e:?}");
         assert!(why.is_empty(), "{e:?}: {why}");
     }
+}
+
+/// r2bugreport-4: an old dump (no `boot.package_db`) of an rpm-family
+/// system whose package list has none of the names an rpm database of the
+/// family records (read from dpkg's or pacman's database, installed beside
+/// rpm's) is refused before anything is written.  The corpus's own dumps,
+/// an old dump of a machine whose kernel flavour the list didn't record
+/// then (openSUSE's kernel-default-base or kernel-longterm, EL's
+/// kernel-64k-core, Mageia's kernel-linus-latest), the same dump made by
+/// this bko-holt, and PCLinuxOS's are not.
+#[test]
+fn an_old_dumps_foreign_package_list_is_refused() {
+    const WHY: &str = "the dump's package list (boot.packages) has none of the packages ";
+    let read = |g: &str| {
+        crate::json::parse(
+            &std::fs::read_to_string(format!(
+                "{}/tests/corpus/{g}/src.json",
+                env!("CARGO_MANIFEST_DIR")
+            ))
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    let why = |v: &Value| {
+        built_from(&v.compact(), &[])
+            .problems
+            .into_iter()
+            .filter(|p| p.starts_with(WHY))
+            .collect::<Vec<_>>()
+    };
+    let with = |v: &Value, names: &[&str]| {
+        let mut v = v.clone();
+        let mut o = crate::json::Obj::new();
+        for n in names {
+            o = o.set(n, "1-1");
+        }
+        v.at_mut(&["boot"]).unwrap().put("packages", o.build());
+        v
+    };
+    let without = |v: &Value, names: &[&str]| {
+        let mut v = v.clone();
+        if let Some(Value::Obj(o)) = v.at_mut(&["boot", "packages"]) {
+            o.retain(|(k, _)| !names.contains(&k.as_str()));
+        }
+        v
+    };
+    let kernels = [
+        "kernel-core",
+        "kernel-modules",
+        "kernel-default",
+        "kernel-desktop-latest",
+    ];
+    for (g, flavour) in [
+        ("fedora44-uefi", "kernel-rt-core"),
+        ("rocky10", "kernel-64k-core"),
+        ("leap16", "kernel-default-base"),
+        ("tumbleweed", "kernel-longterm"),
+        ("mageia10", "kernel-linus-latest"),
+    ] {
+        let v = read(g);
+        assert_eq!(why(&v), Vec::<String>::new(), "{g}");
+        // dpkg's list on Fedora (empty), or pacman's (Arch's names): none
+        // of rpm's.
+        for foreign in [&[][..], &["grub", "linux", "mkinitcpio", "e2fsprogs"][..]] {
+            let w = why(&with(&v, foreign));
+            assert_eq!(w.len(), 1, "{g} {foreign:?}: {w:?}");
+            assert!(w[0].contains("dracut"), "{g}: {w:?}");
+        }
+        // An old dump of a machine with another kernel flavour: its list,
+        // which didn't record that kernel then, is rpm's all the same.
+        assert_eq!(why(&without(&v, &kernels)), Vec::<String>::new(), "{g}");
+        let mut other = without(&v, &kernels);
+        other
+            .at_mut(&["boot", "packages"])
+            .unwrap()
+            .put(flavour, "1-1");
+        assert_eq!(why(&other), Vec::<String>::new(), "{g} {flavour}");
+        assert_eq!(
+            why(&with(&v, &[flavour])),
+            Vec::<String>::new(),
+            "{g} {flavour}"
+        );
+        // The same empty list from this bko-holt's dump, which says where
+        // it came from: the source's own.
+        let mut new = with(&v, &[]);
+        new.at_mut(&["boot"]).unwrap().put("package_db", "rpm");
+        assert_eq!(why(&new), Vec::<String>::new(), "{g}");
+    }
+    // Every kernel flavour of the family is a name the list records now.
+    for k in [
+        "kernel-core",
+        "kernel-64k-core",
+        "kernel-rt-core",
+        "kernel-debug-core",
+        "kernel-modules",
+        "kernel-default",
+        "kernel-default-base",
+        "kernel-longterm",
+        "kernel-64kb",
+        "kernel-rt",
+        "kernel-kvmsmall",
+        "kernel-desktop-latest",
+        "kernel-server-latest",
+        "kernel-linus-latest",
+    ] {
+        assert!(crate::boot::PACKAGES.contains(&k), "{k}");
+    }
+    // PCLinuxOS's old dumps are left out; ostree and transactional systems
+    // remake no initramfs.
+    for g in ["pclinuxos", "kinoite44", "microos"] {
+        let v = read(g);
+        assert_eq!(why(&with(&v, &[])), Vec::<String>::new(), "{g}");
+    }
+}
+
+/// void-zbm's dump edited by EDIT: (the datasets the mount stage mounts at
+/// the target's `/`, in order; the format stage's `zpool set bootfs=`
+/// lines; the build).
+fn void_zbm_roots(guest: &str, edit: &dyn Fn(&mut Value)) -> (Vec<String>, Vec<String>, Built) {
+    let mut v = zfs_corpus_json(guest);
+    edit(&mut v);
+    let b = zfsmirror_built(&v.compact(), &[("vda", "vdb")]);
+    let roots = b
+        .stage(Stage::Mount)
+        .iter()
+        .filter(|c| c.argv.starts_with(&["zfs".into(), "mount".into()]))
+        .map(|c| c.argv.last().unwrap().clone())
+        .filter(|d| d.starts_with("zroot/ROOT/"))
+        .collect();
+    let set = text(b.stage(Stage::Format))
+        .lines()
+        .filter(|l| l.starts_with("zpool set bootfs="))
+        .map(str::to_string)
+        .collect();
+    (roots, set, b)
+}
+
+/// The pool's bootfs set to the BE ZFSBootMenu didn't boot (void-zbm's
+/// void-6.18, `zpool set bootfs` or the menu's default).
+fn bootfs_is_the_other(v: &mut Value) {
+    v.at_mut(&[
+        "storage",
+        "zfs",
+        "tools",
+        "imported_pools",
+        "0",
+        "properties",
+    ])
+    .unwrap()
+    .put("bootfs", "zroot/ROOT/void-6.18");
+}
+
+/// The dump's backup source for DS left out (it had none).
+fn no_source_for(v: &mut Value, ds: &str) {
+    v.at_mut(&["storage", "backup_sources"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .retain(|b| b.get_str("source") != Some(ds));
+}
+
+/// Linux (zfs-1): a bootfs BE that the backup has no files for (no backup
+/// source: its key wasn't loaded, ZFSBootMenu hides it, an older dump) is
+/// neither mounted over the booted root nor left the bootfs, which would be
+/// an empty dataset; the booted root is the bootfs, and a note says so.
+#[test]
+fn an_unbacked_bootfs_be_is_not_mounted_at_the_root() {
+    let other = "zroot/ROOT/void-6.18";
+    let booted = vec!["zroot/ROOT/void".to_string()];
+    let set_booted = vec!["zpool set bootfs=zroot/ROOT/void zroot".to_string()];
+    let said = |b: &Built| {
+        b.notes.iter().any(|n| {
+            n.starts_with(&format!(
+                "ZFS pool zroot: its bootfs {other} isn't the booted root (zroot/ROOT/void)"
+            ))
+        })
+    };
+    // No source of its own.
+    let (roots, set, b) = void_zbm_roots("void-zbm", &|v| {
+        bootfs_is_the_other(v);
+        no_source_for(v, other);
+    });
+    assert_eq!((&roots, &set), (&booted, &set_booted));
+    assert!(said(&b), "{:?}", b.notes);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    // Locked: an encryption root of its own whose key wasn't loaded.
+    let (roots, set, b) = void_zbm_roots("void-zbm-enc", &|v| {
+        bootfs_is_the_other(v);
+        let d = dataset_mut(v, other);
+        d.put("keystatus", "unavailable");
+        d.put("encryptionroot", other);
+        no_source_for(v, other);
+    });
+    assert_eq!((&roots, &set), (&booted, &set_booted));
+    assert!(said(&b), "{:?}", b.notes);
+    // ZFSBootMenu's org.zfsbootmenu:active=off: no BE, so no source.
+    let (roots, set, b) = void_zbm_roots("void-zbm", &|v| {
+        bootfs_is_the_other(v);
+        let d = dataset_mut(v, other);
+        let mut p = d.get("properties").cloned().unwrap();
+        p.put(
+            "org.zfsbootmenu:active",
+            crate::json::parse(r#"{"value": "off", "source": "local"}"#).unwrap(),
+        );
+        d.put("properties", p);
+        no_source_for(v, other);
+    });
+    assert_eq!((&roots, &set), (&booted, &set_booted));
+    assert!(said(&b), "{:?}", b.notes);
+}
+
+/// Linux (zfs-1's second trigger): a BE mounted elsewhere when the dump was
+/// made (`mount -t zfs -o zfsutil`) says mounted=yes, so the dump takes it
+/// for a booted one and gives it no source.  Only the mount table's `/` is
+/// mounted at the target's root, whichever is the bootfs.
+#[test]
+fn a_be_mounted_elsewhere_at_dump_is_not_mounted_at_the_root() {
+    let other = "zroot/ROOT/void-6.18";
+    let booted = vec!["zroot/ROOT/void".to_string()];
+    let set_booted = vec!["zpool set bootfs=zroot/ROOT/void zroot".to_string()];
+    for bootfs_other in [false, true] {
+        let (roots, set, b) = void_zbm_roots("void-zbm", &|v| {
+            if bootfs_other {
+                bootfs_is_the_other(v);
+            }
+            dataset_mut(v, other).put("mounted", "yes");
+            no_source_for(v, other);
+        });
+        assert_eq!((&roots, &set), (&booted, &set_booted), "{bootfs_other}");
+        assert!(
+            b.notes.iter().any(|n| n.starts_with(&format!(
+                "ZFS: {other} (mountpoint /) isn't mounted for the restore: {other} isn't the booted root (zroot/ROOT/void)"
+            ))),
+            "{:?}",
+            b.notes
+        );
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+    }
+}
+
+/// zfs-1's descendants: a child of a BE that isn't the booted root, here
+/// one mounted elsewhere at dump time (no source), whose mountpoint (/var,
+/// canmount=on) is the booted root's child's too, is made but not mounted
+/// (mounted, it would cover the booted one's /var and take its files),
+/// with a note; the booted root's own child is mounted.
+#[test]
+fn a_child_of_a_be_that_isnt_booted_is_not_mounted() {
+    let other = "zroot/ROOT/void-6.18";
+    let (mounted, _, b) = void_zbm_roots("void-zbm", &|v| {
+        dataset_mut(v, other).put("mounted", "yes");
+        no_source_for(v, other);
+        add_dataset(
+            v,
+            "zroot/home",
+            r#"{"name": "zroot/ROOT/void/var", "mountpoint": "/var", "canmount": "on", "mounted": "yes"}"#,
+            "{}",
+        );
+        add_dataset(
+            v,
+            "zroot/home",
+            r#"{"name": "zroot/ROOT/void-6.18/var", "mountpoint": "/var", "canmount": "on", "mounted": "no"}"#,
+            "{}",
+        );
+    });
+    assert_eq!(mounted, ["zroot/ROOT/void", "zroot/ROOT/void/var"]);
+    making(&b, "zroot/ROOT/void-6.18/var");
+    assert!(
+        b.notes.iter().any(|n| n.starts_with(&format!(
+            "ZFS: {other}/var (mountpoint /var) isn't mounted for the restore: {other} isn't the booted root (zroot/ROOT/void)"
+        ))),
+        "{:?}",
+        b.notes
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+}
+
+/// The neighbours zfs-1's fix must not move: a bootfs BE that has its own
+/// backup source stays the bootfs, restored where the backup mounted it
+/// (not at `/`), with no note; void-zbm as dumped mounts the booted root
+/// alone and keeps it the bootfs.
+#[test]
+fn a_backed_up_bootfs_be_stays_the_bootfs() {
+    let (roots, set, b) = void_zbm_roots("void-zbm", &bootfs_is_the_other);
+    assert_eq!(roots, ["zroot/ROOT/void"]);
+    assert_eq!(set, ["zpool set bootfs=zroot/ROOT/void-6.18 zroot"]);
+    assert!(
+        text(b.stage(Stage::Mount)).contains(
+            "mount -t zfs -o zfsutil zroot/ROOT/void-6.18 /mnt/bko-target/run/bko-be/void-6.18\n"
+        ),
+        "{}",
+        text(b.stage(Stage::Mount))
+    );
+    assert!(
+        !b.notes.iter().any(|n| n.contains("isn't the booted root")),
+        "{:?}",
+        b.notes
+    );
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let (roots, set, b) = void_zbm_roots("void-zbm", &|_| {});
+    assert_eq!(roots, ["zroot/ROOT/void"]);
+    assert_eq!(set, ["zpool set bootfs=zroot/ROOT/void zroot"]);
+    assert!(
+        !b.notes.iter().any(|n| n.contains("isn't the booted root")),
+        "{:?}",
+        b.notes
+    );
 }

@@ -1473,7 +1473,12 @@ Never the stick's defaults: every feature on or off as the source had it.
 
 - **ext2/3/4**: `mke2fs -t TYPE -O none,F1,F2,...` from dump's
   `features`, minus the ones that record state rather than design
-  (`needs_recovery`, `orphan_present`).  Plus block size (`-b`), inode size
+  (`needs_recovery`, `orphan_present`).  `uninit_bg` (e2fsprogs 1.42's
+  default: RHEL 7, Ubuntu 16.04) is named too, except beside
+  `metadata_csum`, where mke2fs leaves it off whatever it's asked.  The
+  errors behaviour (`tune2fs -e`, in the superblock) goes to `-e` when it's
+  remount-ro or panic; continue, mke2fs's own, adds nothing, so those plans
+  are as before.  Plus block size (`-b`), inode size
   (`-I`), inode count (`-N`), cluster size (`-C`, with bigalloc, whose `-g`
   and `-E resize=` then count clusters a group), flex group
   size (`-G`), reserved blocks (`-m`/`-r`), casefold encoding (`-E
@@ -1489,7 +1494,12 @@ Never the stick's defaults: every feature on or off as the source had it.
   older than 6.13 would refuse metadir.  Plus block, sector and inode size,
   data size and AG size (AG count without them), stripe unit and width,
   internal or external log, its size, version and stripe unit, directory
-  block size, and imaxpct (`-i maxpct=`, dump's `imax_pct`).
+  block size, and imaxpct (`-i maxpct=`, dump's `imax_pct`).  A V4 XFS
+  (no crc) without projid32bit (RHEL 6's mkfs.xfs made them) gets `-i
+  projid32bit=0`: mkfs.xfs turns it on unasked, and the read-back would
+  stop the format after the wipe.  ASCII case-insensitive names (the
+  version bit asciici, `mkfs.xfs -n version=ci`) get `-n version=ci`;
+  plan's kernel check tries them first (below).
 - **btrfs**: `mkfs.btrfs -O` with each of the nine features mkfs.btrfs can
   choose, on (`F`) or off (`^F`); `--mixed` if the source had mixed block
   groups; `--csum`; node and sector size; data and metadata profiles from
@@ -1515,7 +1525,8 @@ device with bko-holt dump's own probe (`holt/src/load/readback.rs`) and
 compares it with the source's content in the JSON: its type, UUID (in any
 case), label, block size (btrfs's sector size; FAT's FAT size, sector and
 cluster size; swap's page size), JFS's superblock version and bcachefs's
-version_min against the version format was asked for.  Features are
+version_min against the version format was asked for, and XFS's asciici
+(a version bit).  Features are
 compared within the set mkfs can choose: ext's settable features, every
 named XFS feature, the nine btrfs ones and mixed_groups, F2FS's settable
 ones, every NILFS2 one, and in all of them any bit the probe can't name.
@@ -1547,8 +1558,10 @@ layout, not the source's.
   with the first release that has each (XFS's sparse to metadir, ext4's
   metadata_csum_seed to casefold, btrfs's free_space_tree,
   block_group_tree and simple_quota, F2FS's casefold; casefold is in doubt
-  on every kernel, since it needs CONFIG_UNICODE, and so is XFS's V4
-  format, one without crc, which needs CONFIG_XFS_SUPPORT_V4), says which
+  on every kernel, since it needs CONFIG_UNICODE, and so are XFS's V4
+  format, one without crc, which needs CONFIG_XFS_SUPPORT_V4, and XFS's
+  ASCII case-insensitive names, which need CONFIG_XFS_SUPPORT_ASCII_CI,
+  off in Debian's 6.19), says which
   are in doubt here, and nothing else.  With none in doubt nothing is run.
   Otherwise the kernel itself is asked: in a mount and a PID namespace of
   its own (`unshare -m -p -f`), on a tmpfs of at most 256 MiB, load's own

@@ -9,7 +9,9 @@
 //! Also plan's check 4: a feature the probes can't name is one load can't
 //! ask mkfs for, so the plan refuses it.
 
-use super::commands::{BTRFS_FEATURES, EXT_SETTABLE, F2FS_SETTABLE, bcachefs_version, ext_superseded};
+use super::commands::{
+    BTRFS_FEATURES, EXT_SETTABLE, F2FS_SETTABLE, bcachefs_version, ext_superseded, xfs_ascii_ci,
+};
 use crate::json::Value;
 use crate::sys::Sys;
 
@@ -355,6 +357,16 @@ pub fn differences(dev: &str, want: &Value, got: &Value) -> Vec<String> {
         }
     }
     let (w, g) = (features(want), features(got));
+    // XFS's ASCII case-insensitive names, a superblock version bit.
+    if ty == "xfs" && want.get("version_flags").is_some() && xfs_ascii_ci(want) != xfs_ascii_ci(got)
+    {
+        let (made, had, did) = if xfs_ascii_ci(want) {
+            ("without", "had", "off")
+        } else {
+            ("with", "didn't have", "on")
+        };
+        out.push(format!("{dev}: made {made} asciici (case-insensitive names), which the source's xfs {had}: the rescue image's mkfs turned it {did}"));
+    }
     for f in g.iter().filter(|f| comparable(ty, f) && !w.contains(f)) {
         out.push(format!("{dev}: made with {f}, which the source's {ty} didn't have: the rescue image's mkfs turned it on"));
     }
@@ -555,6 +567,22 @@ mod tests {
                 &content(xfs::sample::image("data"))
             )
             .is_empty()
+        );
+        // ASCII case-insensitive names (a version bit, 0x4000) are held to
+        // the source's, both ways.
+        let mut img = xfs::sample::image("data");
+        img[100..102].copy_from_slice(&(0xb4a5u16 | 0x4000).to_be_bytes());
+        let ci = content(img);
+        assert!(differences("/dev/sdq3", &ci, &ci).is_empty());
+        let e = one(differences("/dev/sdq3", &ci, &src));
+        assert_eq!(
+            e,
+            "/dev/sdq3: made without asciici (case-insensitive names), which the source's xfs had: the rescue image's mkfs turned it off"
+        );
+        let e = one(differences("/dev/sdq3", &src, &ci));
+        assert_eq!(
+            e,
+            "/dev/sdq3: made with asciici (case-insensitive names), which the source's xfs didn't have: the rescue image's mkfs turned it on"
         );
         // Another block size, and another label.
         let mut img = xfs::sample::image("other");

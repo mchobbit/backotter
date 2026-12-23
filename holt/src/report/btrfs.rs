@@ -80,6 +80,81 @@ fn alone(ctx: &Ctx<'_>, d: &Dev) -> bool {
             == Some(1)
 }
 
+/// DEVS, the devices with btrfs fsid UUID, as (its devices, the copies of
+/// them): a copy is one the mounted btrfs's sysfs doesn't list
+/// (/sys/fs/btrfs/UUID/devices/NAME) though one it lists has its devid,
+/// mounted nowhere, with nothing over it or its disk (a thin snapshot of a
+/// device, which has its superblock; audit b1 review).  A multipath path,
+/// an md member or an LVM layer shows the superblock of what is over it,
+/// and stays with it, as in `alone`.  Such a copy is no device of the btrfs: an entry of
+/// its own, as `alone`'s twins get, so that load doesn't make the btrfs over
+/// it.  None where there is no copy, or nothing mounts the btrfs (sysfs has
+/// no list then).
+fn copies_apart<'a>(
+    sys: &Sys,
+    ctx: &Ctx<'_>,
+    uuid: &str,
+    devs: &[&'a Dev],
+) -> Option<(Vec<&'a Dev>, Vec<&'a Dev>)> {
+    let dir = format!("/sys/fs/btrfs/{uuid}/devices");
+    if devs.len() < 2 || !sys.is_dir(&dir) {
+        return None;
+    }
+    let listed = |d: &Dev| sys.exists(&format!("{dir}/{}", d.b.name));
+    let devid = |d: &Dev| {
+        d.contents
+            .first()
+            .and_then(|c| c.details.0.iter().find(|(k, _)| k == "device"))
+            .and_then(|(_, v)| v.get("devid"))
+            .and_then(Value::as_u64)
+    };
+    let ids: Vec<u64> = devs
+        .iter()
+        .filter(|d| listed(d))
+        .filter_map(|d| devid(d))
+        .collect();
+    let free = |x: &Dev| x.b.holders.is_empty();
+    let copy = |d: &Dev| {
+        !listed(d)
+            && free(d)
+            && d.b
+                .parent
+                .as_deref()
+                .and_then(|p| ctx.dev(p))
+                .is_none_or(free)
+            && devid(d).is_some_and(|i| ids.contains(&i))
+            && mounts_of(sys, ctx, &[d]).is_empty()
+    };
+    let (copies, members): (Vec<&Dev>, Vec<&Dev>) = devs.iter().copied().partition(|d| copy(d));
+    (!copies.is_empty() && !members.is_empty()).then_some((members, copies))
+}
+
+/// Whether D is one of a thin pool's own devices (LVM's `_tdata`,
+/// `_tmeta`, `-tpool` and the visible pool LV over them, `lv_layer` in
+/// storage.dm_devices, and the raid1, mirror or cache sub-LVs under them:
+/// `crate::probe::lvm::thin_pool_own`, which load/layout.rs's
+/// `thin_pool_own` asks of a dump too): the start of its data is a thin
+/// LV's first chunk, so it shows that LV's superblock (a btrfs as the
+/// pool's first write) without being a device of it (audit b1 rerun, U2;
+/// audit D2), nor holding what an fstab or crypttab tag names
+/// (`Ctx::tag`).
+pub(super) fn thin_pool_own(ctx: &Ctx<'_>, d: &Dev) -> bool {
+    use crate::probe::lvm::LvDev;
+    let dev = |n: &str| {
+        let x = ctx.dev(n)?;
+        let rest = x.b.dm_uuid.as_deref()?.strip_prefix("LVM-")?;
+        Some(LvDev {
+            layer: rest
+                .get(64..)
+                .map(|l| l.trim_start_matches('-'))
+                .filter(|l| !l.is_empty()),
+            vg: rest.get(..32),
+            holders: x.b.holders.iter().map(String::as_str).collect(),
+        })
+    };
+    crate::probe::lvm::thin_pool_own(&d.b.name, &dev)
+}
+
 /// The btrfs mounts of DEVS.
 fn mounts_of<'a>(sys: &Sys, ctx: &Ctx<'a>, devs: &[&Dev]) -> Vec<&'a Mount> {
     ctx.mounts
@@ -96,6 +171,7 @@ fn mounts_of<'a>(sys: &Sys, ctx: &Ctx<'a>, devs: &[&Dev]) -> Vec<&'a Mount> {
 /// storage.btrfs.  One entry per filesystem: per fsid, but for single-device
 /// filesystems that share one (`SteamOS`'s two rootfs from one image, a
 /// cloned partition: `alone`), each its own entry, a mounted one first.
+/// A thin pool's own devices are none of a btrfs's (`thin_pool_own`).
 /// KNOWN: allocation profiles read earlier while
 /// a mount of dump's own was there (`ABRoot`'s future root,
 /// `crate::abroot::Dump::btrfs_profiles`; `SteamOS`'s other slot,
@@ -112,7 +188,7 @@ pub(super) fn btrfs_json(
 ) -> Value {
     let mut fss: BTreeMap<String, Vec<&Dev>> = BTreeMap::new();
     for d in ctx.devs {
-        if d.fs_type().as_deref() == Some("btrfs") {
+        if d.fs_type().as_deref() == Some("btrfs") && !thin_pool_own(ctx, d) {
             if let Some(u) = d.fs_uuid() {
                 fss.entry(u).or_default().push(d);
             }
@@ -124,6 +200,9 @@ pub(super) fn btrfs_json(
         if devs.len() > 1 && devs.iter().all(|d| alone(ctx, d)) {
             devs.sort_by_key(|d| mounts_of(sys, ctx, &[d]).is_empty());
             entries.extend(devs.into_iter().map(|d| (uuid.clone(), vec![d], true)));
+        } else if let Some((members, copies)) = copies_apart(sys, ctx, &uuid, &devs) {
+            entries.push((uuid.clone(), members, true));
+            entries.extend(copies.into_iter().map(|d| (uuid.clone(), vec![d], true)));
         } else {
             entries.push((uuid, devs, false));
         }

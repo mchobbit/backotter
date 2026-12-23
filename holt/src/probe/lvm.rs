@@ -37,6 +37,53 @@ pub fn format_uuid(raw: &str) -> String {
     out
 }
 
+/// What `thin_pool_own` asks of a device-mapper device of an LVM LV: its
+/// layer (`lv_layer`, what follows the VG's and the LV's UUID in its dm
+/// UUID: tdata, tmeta, tpool, pool, real, cow, cdata...), its volume group
+/// (its UUID or its name, one spelling for every device a caller gives),
+/// and its holders' kernel names.
+pub(crate) struct LvDev<'a> {
+    pub layer: Option<&'a str>,
+    pub vg: Option<&'a str>,
+    pub holders: Vec<&'a str>,
+}
+
+/// Whether device NAME is one of a thin pool's own devices: its data and
+/// metadata LVs (`_tdata`, `_tmeta`), its `-tpool`, the visible pool LV
+/// (by their layer), or an LV of the pool's volume group that only they
+/// hold, and so on down: a raid1's images and metadata LVs under a pool
+/// LV that is raid1 (`_rimage_N`, `_rmeta_N`), a mirror's (`_mimage_N`,
+/// `_mlog`), a cache's (`_corig`, the cache pool's `_cdata` and `_cmeta`).
+/// lvm2 gives those no layer of their own (its `build_dm_uuid` leaves the
+/// raid and mirror images unmarked), and an image holds a copy of the
+/// pool's data, so it shows the superblock of the thin LV written first
+/// into the pool too (audit D2, raid1 thin pools).  DEV gives what a
+/// device is, None for one that is no LVM LV's (a partition, a crypt
+/// mapping, an md array, one the caller doesn't know).  A device without
+/// holders, or with one that isn't the pool's, is no pool's own: the LVs
+/// on the pool (its thin LVs) and an LV of another volume group.
+pub(crate) fn thin_pool_own<'a>(name: &str, dev: &dyn Fn(&str) -> Option<LvDev<'a>>) -> bool {
+    fn own<'a>(name: &str, dev: &dyn Fn(&str) -> Option<LvDev<'a>>, depth: u8) -> bool {
+        let Some(d) = dev(name) else {
+            return false;
+        };
+        if d.layer
+            .is_some_and(|l| matches!(l, "tdata" | "tmeta" | "tpool" | "pool"))
+        {
+            return true;
+        }
+        // lvm2 stacks a few layers at most (a cache pool's raid1 data under
+        // a cached pool's data); deeper is a loop in a damaged dump.
+        depth < 8
+            && d.vg.is_some()
+            && !d.holders.is_empty()
+            && d.holders.iter().all(|h| {
+                dev(h).is_some_and(|x| x.vg == d.vg) && own(h, dev, depth.saturating_add(1))
+            })
+    }
+    own(name, dev, 0)
+}
+
 pub fn probe(src: &dyn ByteSource) -> Option<Content> {
     let head = src.read_exact_at(0, 2048)?;
     let (sector, label) = (0..4)
@@ -780,6 +827,85 @@ mod tests {
             "Hc7n2m-aaaa-bbbb-cccc-dddd-eeee-ffffff"
         );
         assert_eq!(format_uuid("short"), "short");
+    }
+
+    /// audit D2: a thin pool's own devices by their layers, and the
+    /// sub-LVs only they hold, which lvm2 marks with no layer: a raid1's
+    /// (`lvcreate --type raid1` under the pool's _tdata and _tmeta), a
+    /// mirror's (images and its log), a cache's (the origin, the cache
+    /// pool's data and metadata, a raid1 under that data).  Not the thin
+    /// LVs on the pool, an LV of another VG under the pool's (a PV on an
+    /// LV), nor an LV an LV of the pool's and another hold; a dump without
+    /// holders gives the layers alone.
+    #[test]
+    fn thin_pool_own_sub_lvs() {
+        // (name, layer, vg, holders)
+        let devs: &[(&str, Option<&str>, &str, &[&str])] = &[
+            ("tmeta", Some("tmeta"), "g", &["tpool"]),
+            ("tdata", Some("tdata"), "g", &["tpool"]),
+            ("tpool", Some("tpool"), "g", &["pool", "thin"]),
+            ("pool", Some("pool"), "g", &[]),
+            ("thin", None, "g", &[]),
+            ("tdata_rimage_0", None, "g", &["tdata"]),
+            ("tdata_rmeta_0", None, "g", &["tdata"]),
+            ("tmeta_rimage_1", None, "g", &["tmeta"]),
+            ("tdata_mimage_0", None, "g", &["tdata"]),
+            ("tdata_mlog", None, "g", &["tdata"]),
+            ("tdata_mlog_mimage_0", None, "g", &["tdata_mlog"]),
+            ("tdata_corig", Some("real"), "g", &["tdata"]),
+            ("cache_cdata", Some("cdata"), "g", &["tdata"]),
+            ("cache_cmeta", Some("cmeta"), "g", &["tdata"]),
+            ("cache_cdata_rimage_0", None, "g", &["cache_cdata"]),
+            ("outer-pv", None, "o", &["tdata"]),
+            ("shared", None, "g", &["tdata", "thin"]),
+            ("r1", None, "g", &[]),
+            ("r1_rimage_0", None, "g", &["r1"]),
+            ("loop_a", None, "g", &["loop_b"]),
+            ("loop_b", None, "g", &["loop_a"]),
+        ];
+        let dev = |n: &str| {
+            devs.iter()
+                .find(|d| d.0 == n)
+                .map(|&(_, layer, vg, holders)| LvDev {
+                    layer,
+                    vg: Some(vg),
+                    holders: holders.to_vec(),
+                })
+        };
+        for (n, want) in [
+            ("tmeta", true),
+            ("tdata", true),
+            ("tpool", true),
+            ("pool", true),
+            ("tdata_rimage_0", true),
+            ("tdata_rmeta_0", true),
+            ("tmeta_rimage_1", true),
+            ("tdata_mimage_0", true),
+            ("tdata_mlog", true),
+            ("tdata_mlog_mimage_0", true),
+            ("tdata_corig", true),
+            ("cache_cdata", true),
+            ("cache_cmeta", true),
+            ("cache_cdata_rimage_0", true),
+            ("thin", false),
+            ("outer-pv", false),
+            ("shared", false),
+            ("r1", false),
+            ("r1_rimage_0", false),
+            ("loop_a", false),
+            ("missing", false),
+        ] {
+            assert_eq!(thin_pool_own(n, &dev), want, "{n}");
+        }
+        // Without holders (a dump that had none), the layers alone.
+        let bare = |n: &str| {
+            dev(n).map(|mut d| {
+                d.holders.clear();
+                d
+            })
+        };
+        assert!(thin_pool_own("tdata", &bare));
+        assert!(!thin_pool_own("tdata_rimage_0", &bare));
     }
 
     #[test]

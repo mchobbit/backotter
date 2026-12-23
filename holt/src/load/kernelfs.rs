@@ -75,6 +75,16 @@ const XFS_V4: Feature = Feature {
     lacks: Some("crc"),
 };
 
+/// An XFS with ASCII case-insensitive names (mkfs.xfs -n version=ci; its
+/// version_flags' asciici).  The option came with Linux 6.2 (every older
+/// one mounts it), and it's off in Debian's 6.19.
+const XFS_ASCII_CI: Feature = Feature {
+    name: "asciici",
+    since: (0, 0),
+    config: Some("CONFIG_XFS_SUPPORT_ASCII_CI"),
+    lacks: None,
+};
+
 /// What an XFS with crc always has besides: mkfs.xfs refuses one without.
 const XFS_V5: [&str; 3] = ["crc", "ftype", "lazysbcount"];
 
@@ -83,6 +93,7 @@ const FEATURES: [(&str, &[Feature]); 4] = [
     (
         "xfs",
         &[
+            XFS_ASCII_CI,
             XFS_V4,
             feature("metadir", 6, 13),
             feature("parent", 6, 10),
@@ -221,7 +232,11 @@ fn made(built: &Built) -> Vec<Made<'_>> {
 /// release (all of them when it can't be read): the newest first, those that
 /// depend on how it was built before them.
 fn doubtful(ty: &str, c: &Value, kernel: &str) -> Vec<&'static Feature> {
-    let have = super::readback::features(c);
+    let mut have = super::readback::features(c);
+    // XFS's asciici is a version bit, not a feature.
+    if ty == "xfs" && commands::xfs_ascii_ci(c) {
+        have.push(XFS_ASCII_CI.name.to_string());
+    }
     let release = super::reformat::kernel_version(kernel);
     let mut out: Vec<&Feature> = FEATURES
         .iter()
@@ -248,12 +263,16 @@ fn scratch(c: &Value, off: &[&Feature]) -> Value {
             .filter(|(k, _)| !(k == "encoding" && is_off("casefold")))
             .map(|(k, v)| {
                 let v = match v {
-                    Value::Arr(a) if k == "features" || k == "compat_ro_features" => Value::Arr(
-                        a.iter()
-                            .filter(|f| !f.as_str().is_some_and(is_off))
-                            .cloned()
-                            .collect(),
-                    ),
+                    Value::Arr(a)
+                        if k == "features" || k == "compat_ro_features" || k == "version_flags" =>
+                    {
+                        Value::Arr(
+                            a.iter()
+                                .filter(|f| !f.as_str().is_some_and(is_off))
+                                .cloned()
+                                .collect(),
+                        )
+                    }
                     v => v.clone(),
                 };
                 (k.clone(), v)
@@ -832,14 +851,24 @@ mod tests {
                 "ext4" => commands::EXT_SETTABLE.contains(&n),
                 "f2fs" => commands::F2FS_SETTABLE.contains(&n),
                 "btrfs" => commands::BTRFS_FEATURES.iter().any(|(sb, _)| *sb == n),
+                // A version bit: -n version=ci.
+                _ if n == XFS_ASCII_CI.name => {
+                    let mut ci = xfs(&[]);
+                    ci.put("version_flags", vec!["asciici"]);
+                    let on = commands::mkfs_xfs("d", &ci, None).join(" ");
+                    let off = commands::mkfs_xfs("d", &xfs(&[]), None).join(" ");
+                    on == off.replace("parent=0", "parent=0,version=ci")
+                }
                 _ => {
                     let n = f
                         .iter()
                         .find(|f| f.name == n)
                         .and_then(|f| f.lacks)
                         .unwrap_or(n);
-                    let on = commands::mkfs_xfs("d", &xfs(&[n]), None).join(" ");
-                    let off = commands::mkfs_xfs("d", &xfs(&[]), None).join(" ");
+                    // With projid32bit, which a V4 XFS without it would
+                    // also name (projid32bit=0).
+                    let on = commands::mkfs_xfs("d", &xfs(&[n, "projid32bit"]), None).join(" ");
+                    let off = commands::mkfs_xfs("d", &xfs(&["projid32bit"]), None).join(" ");
                     on == off.replace(&format!("{n}=0"), &format!("{n}=1")) && on != off
                 }
             };
@@ -1379,6 +1408,56 @@ mod tests {
                 n.0[0].text
             );
         }
+    }
+
+    /// XFS's ASCII case-insensitive names (a version bit) are in doubt
+    /// whatever the release, ahead of the V4 format, and a kernel built
+    /// without CONFIG_XFS_SUPPORT_ASCII_CI (Debian's 6.19) is refused.
+    #[test]
+    fn ascii_ci_names() {
+        // RHEL 6's: V4, 16-bit project IDs, case-insensitive.
+        let mut c = v4();
+        c.put("features", vec!["lazysbcount", "attr2"]);
+        c.put(
+            "version_flags",
+            vec!["attr", "nlink", "asciici", "morebits"],
+        );
+        for kernel in ["3.10.0", DEB13, NEW, "custom"] {
+            assert_eq!(doubts(kernel, &c), ["asciici", "the V4 format"], "{kernel}");
+        }
+        let mut v5 = pclos();
+        v5.put("version_flags", vec!["asciici"]);
+        assert_eq!(doubts(NEW, &v5), ["asciici"]);
+        assert_eq!(doubts(DEB13, &v5), ["asciici", "metadir"]);
+        let line = |off: &[&Feature]| mkfs("xfs", &scratch(&c, off)).unwrap().0.join(" ");
+        let full = "mkfs.xfs -f -m crc=0,finobt=0,rmapbt=0,reflink=0,inobtcount=0,bigtime=0,metadir=0 -i sparse=0,nrext64=0,size=256,exchange=0,projid32bit=0,maxpct=25 -n ftype=0,size=4096,parent=0,version=ci -b size=512 -s size=512 -l lazy-count=1,version=1 ./i";
+        assert_eq!(line(&[]), full);
+        assert_eq!(line(&[&XFS_ASCII_CI]), full.replace(",version=ci", ""));
+        let tree = Tree::new("kernelfs");
+        let trial = key(&tree, NEW, &c);
+        let on = |out: &str| {
+            check(
+                &sys(&tree, NEW, FakeRunner::default().with(&trial, out)),
+                &c,
+            )
+        };
+        let (p, n) = on("full mount\n1 ok\nagain mount\n");
+        assert!(n.0.is_empty(), "{:?}", n.0);
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].code, ProblemCode::KernelCannotMount);
+        assert_eq!(
+            p[0].text,
+            "/dev/vdb3 (xfs, mounted at /): this system's kernel (7.2.12+deb13-amd64) can't mount xfs with asciici, which the source's has (tried on an image in memory: with it the mount fails, without it it doesn't): start a rescue system with a kernel built with CONFIG_XFS_SUPPORT_ASCII_CI"
+        );
+        // Without the V4 format as well.
+        let (p, _) = on("full mount\n1 mount\n2 ok\nagain mount\n");
+        assert!(
+            p[0].text.ends_with("can't mount xfs with asciici, the V4 format, which the source's has (tried on an image in memory: with them the mount fails, without them it doesn't): start a rescue system with a kernel built with CONFIG_XFS_SUPPORT_ASCII_CI and CONFIG_XFS_SUPPORT_V4"),
+            "{}",
+            p[0].text
+        );
+        let (p, n) = on("full ok\n");
+        assert!(p.is_empty() && n.0.is_empty(), "{p:?} {:?}", n.0);
     }
 
     /// What's needed: casefold's release is each type's own.

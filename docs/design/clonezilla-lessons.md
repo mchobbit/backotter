@@ -127,7 +127,12 @@ CL8 first.
     VM: the note alone let a restore in place erase the only copy, exit 0)
     one a target this run wipes holds right now as the dump found it (the
     source's own disk) is a plan problem, `only_copy`, unless
-    `--accept-empty DEV` names it (`only_copy_problems`).
+    `--accept-empty DEV` names it (`only_copy_problems`).  Since the
+    audit's rank 6 (crypto-1, list A item 8) the same goes for one on md
+    or in LUKS, by the container under it (its md member's creation time,
+    its LUKS header's `format_id`: an earlier restore's is made anew), and
+    for a container the dump found closed (a LUKS container, an md member
+    of no running array), which load makes nothing on.
   - zvols: "made empty; archivers back up files, not zvols", a note
     (`load/commands.rs:5016-5030`, `make_dataset`).
   - LVs: already raw when unmounted and holding nothing load makes

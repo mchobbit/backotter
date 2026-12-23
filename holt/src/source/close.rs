@@ -13,8 +13,11 @@ use crate::mounts::parse_mountinfo;
 /// `zpool export`'s tries while the pool is busy, a second apart.
 const POOL_EXPORT_TRIES: u32 = 5;
 
-/// Whether TARGET is a mount point here (this namespace's mountinfo).
+/// Whether TARGET is a mount point here (this namespace's mountinfo).  No
+/// link in it is followed: one of the installed system's may lead to a mount
+/// that isn't TARGET's.
 pub fn is_mounted(h: &dyn Host, target: &str) -> bool {
+    let target = super::parse::plain_path(target);
     h.read("/proc/self/mountinfo")
         .is_some_and(|t| parse_mountinfo(&t).iter().any(|m| m.target == target))
 }

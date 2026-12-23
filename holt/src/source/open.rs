@@ -249,6 +249,7 @@ struct MdOpen {
 
 #[derive(Debug, Clone)]
 struct LuksOpen {
+    dev: String,
     name: String,
     uuid: String,
 }
@@ -676,6 +677,18 @@ impl<'a> Opener<'a> {
             return refuse(
                 "altroot_unsafe",
                 format!("{} isn't a directory", self.o.altroot),
+            );
+        }
+        // The tree's mounts are looked for by the altroot's name, and the
+        // kernel lists them by its real path.
+        if let Some(real) = self
+            .h
+            .realpath(&self.o.altroot)
+            .filter(|r| *r != self.o.altroot)
+        {
+            return refuse(
+                "altroot_unsafe",
+                format!("{} is really {real}: give --altroot {real}", self.o.altroot),
             );
         }
         if is_mounted(self.h, &self.o.altroot) {
@@ -1228,6 +1241,24 @@ impl<'a> Opener<'a> {
             }
             found.push((d, uuid));
         }
+        // Two with one UUID would have one name; the first's mapping is this
+        // open's own, nothing to be closed first.
+        for (i, (d, uuid)) in found.iter().enumerate() {
+            let before = found[..i].iter().map(|(b, u)| (&b.name, u));
+            let open = self.luks_open.iter().map(|l| (&l.dev, &l.uuid));
+            if let Some((other, _)) = open
+                .chain(before)
+                .find(|(_, u)| norm_uuid(u) == norm_uuid(uuid))
+            {
+                return refuse(
+                    "luks_unhandled",
+                    format!(
+                        "{other} and {} have the same LUKS UUID ({uuid}): one is a copy of the other, or they are one disk by two paths; not opened: take one of them away and try again",
+                        d.name
+                    ),
+                );
+            }
+        }
         for (d, uuid) in found {
             let name = self
                 .names_luks
@@ -1241,9 +1272,19 @@ impl<'a> Opener<'a> {
                 d.kname.clone(),
                 d.name.clone(),
             ];
+            if let Some(l) = self.luks_open.iter().find(|l| l.name == name) {
+                return refuse(
+                    "luks_unhandled",
+                    format!(
+                        "{} and {} would both be opened as {name}, a name from the installed system's crypttab or kernel command line: not opened; take one of them away and try again",
+                        l.dev, d.name
+                    ),
+                );
+            }
             let key = self.luks_open(&d.name, &name, &names)?;
             self.done.push(d.name.clone());
             self.luks_open.push(LuksOpen {
+                dev: d.name.clone(),
                 name: name.clone(),
                 uuid: norm_uuid(&uuid),
             });
@@ -2865,7 +2906,7 @@ impl<'a> Opener<'a> {
             let [ds, mp, cm, act] = r.as_slice() else {
                 continue;
             };
-            let at_root = *mp == self.o.altroot || mp == "/";
+            let at_root = mp == "/" || parse::plain_path(mp) == self.o.altroot;
             let pool = ds.split('/').next().unwrap_or_default();
             if unread.iter().any(|(p, _)| p == pool) {
                 if (at_root || mp == "legacy") && cm != "off" {
@@ -3841,7 +3882,7 @@ impl<'a> Opener<'a> {
         let fstab = self.read_in(dir, "etc/fstab").unwrap_or_default();
         let probe = self.probe_dir();
         let mut out = Vec::new();
-        for e in crate::mounts::parse_fstab(&fstab) {
+        for e in parse::fstab(&fstab) {
             if !matches!(e.file.as_str(), "/boot" | "/efi" | "/boot/efi") {
                 continue;
             }
@@ -4006,6 +4047,10 @@ impl<'a> Opener<'a> {
         let pools = self.pools.clone();
         argv.extend(pools.iter().map(String::as_str));
         let mut rows = parse::tab_rows(&self.must("zfs_failed", &argv)?);
+        // ZFS keeps a slash too many in a mountpoint; fstab's have none here.
+        for mp in rows.iter_mut().filter_map(|r| r.get_mut(2)) {
+            *mp = parse::plain_path(mp);
+        }
         rows.sort_by(|a, b| a.get(2).cmp(&b.get(2)));
         // The other boot environments (another dataset at / that can be
         // mounted): neither they nor their children (the HOWTO layout's
@@ -4210,7 +4255,7 @@ impl<'a> Opener<'a> {
         // same path the dataset is mounted, the line passed over.  A
         // dataset whose mount point the line's filesystem hasn't is
         // mounted before it instead (`mount_hidden_first`).
-        let lines = crate::mounts::parse_fstab(&text);
+        let lines = parse::fstab(&text);
         let mut all_ds = datasets.clone();
         all_ds.sort_by(|a, b| a.2.cmp(&b.2));
         let line_files: Vec<String> = lines.iter().map(|e| e.file.clone()).collect();

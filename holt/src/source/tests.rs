@@ -161,7 +161,7 @@ impl Fake {
             let ds = argv[n - 1];
             return Some(MountRec {
                 source: ds.into(),
-                target: self.zfs_mp.get(ds)?.clone(),
+                target: super::parse::plain_path(self.zfs_mp.get(ds)?),
                 fstype: "zfs".into(),
                 sub: String::new(),
             });
@@ -196,7 +196,8 @@ impl Fake {
         }
         Some(MountRec {
             source,
-            target: argv[n - 1].to_string(),
+            // (mountinfo has no slash too many.)
+            target: super::parse::plain_path(argv[n - 1]),
             fstype: ty.to_string(),
             sub,
         })
@@ -220,12 +221,12 @@ impl Fake {
                 None => Out::fail(1, "cannot mount"),
             },
             "umount" => {
-                let t = argv[argv.len() - 1];
+                let t = &super::parse::plain_path(argv[argv.len() - 1]);
                 if self.stuck.borrow().contains(t) {
                     return Out::fail(32, "umount: target is busy");
                 }
                 let mut m = self.mounts.borrow_mut();
-                match m.iter().rposition(|x| x.target == t) {
+                match m.iter().rposition(|x| x.target == *t) {
                     Some(i) => {
                         m.remove(i);
                         Out::text("")
@@ -1614,6 +1615,37 @@ fn a_degraded_encrypted_pool_is_imported_read_only_and_mounted() {
     all_closed(&f, &["/dev/vda"]);
 }
 
+/// A boot environment whose mountpoint is // is one at / (`dataset_plan`
+/// takes it for one): found as the root, not left out as another's.
+#[test]
+fn a_zfs_root_with_a_slash_too_many_is_found() {
+    let mut f = zfs_fake("ONLINE");
+    for out in f.exact.borrow_mut().values_mut() {
+        out.stdout = out
+            .stdout
+            .replace(
+                &format!("rpool/ROOT/void\t{ALT}\tnoauto\ton\n"),
+                &format!("rpool/ROOT/void\t{ALT}//\ton\t-\n"),
+            )
+            .replace(
+                &format!("rpool/ROOT/void\tnoauto\t{ALT}\t"),
+                &format!("rpool/ROOT/void\ton\t{ALT}//\t"),
+            )
+            .replace(
+                &format!("rpool/ROOT/old\t{ALT}\tnoauto\toff\n"),
+                &format!("rpool/ROOT/old\t{ALT}\tnoauto\t-\n"),
+            );
+    }
+    f.zfs_mp
+        .insert("rpool/ROOT/void".into(), format!("{ALT}//"));
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    assert_eq!(v.str_at(&["root", "dataset"]), Some("rpool/ROOT/void"));
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
 /// The ZBM machine of `zfs_fake` with bootfs rpool/ROOT/void and an
 /// inactive boot environment rpool/ROOT/old (no `active=off`) holding a
 /// child at /var; ROOT_FILES more in the root.
@@ -2215,6 +2247,79 @@ fn a_name_in_use_here_already_is_never_undone() {
     }
 }
 
+/// `luks_lvm` with a second LUKS volume of UUID, /dev/vda4.
+fn luks_twice(uuid: &str) -> Fake {
+    let vda2 = n("/dev/vda2", "part", "ext4").uuid("B1").json().compact();
+    let vda4 = n("/dev/vda4", "part", "crypto_LUKS")
+        .uuid(uuid)
+        .set("fsver", "2");
+    let both = format!("{vda2},{}", vda4.json().compact());
+    let mut f = luks_lvm()
+        .text(
+            &[
+                "cryptsetup",
+                "luksDump",
+                "--dump-json-metadata",
+                "/dev/vda4",
+            ],
+            luks_json(),
+        )
+        .words(
+            &["cryptsetup", "open", "--readonly", "/dev/vda4"],
+            Out::text(""),
+        );
+    for out in f.exact.borrow_mut().values_mut() {
+        out.stdout = out.stdout.replace(&vda2, &both);
+    }
+    for e in f.hooks.iter_mut().flat_map(|(_, e)| e) {
+        if let Effect::Answer(_, out) = e {
+            out.stdout = out.stdout.replace(&vda2, &both);
+        }
+    }
+    f
+}
+
+/// Two volumes with one LUKS UUID (a copy of a disk, or one by two paths)
+/// would have one name: refused by both devices' names before a key is asked
+/// for, not as a mapping of this system's to be closed first.
+#[test]
+fn two_volumes_with_one_luks_uuid_are_refused_by_name() {
+    for keys in [&[][..], &[("a", "/run/k")]] {
+        let f = luks_twice(&L1.to_uppercase());
+        let (c, v) = open(&f, &opts(&["vda"], keys));
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "luks_unhandled"), "{text}");
+        assert!(
+            text.contains("/dev/vda4 and /dev/vda3 have the same LUKS UUID"),
+            "{text}"
+        );
+        assert!(!f.called("cryptsetup open"));
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// The same for two UUIDs and one name: a copied disk was given a new UUID,
+/// and its crypttab still names the mapping by the old one.
+#[test]
+fn two_luks_volumes_that_would_have_one_name_are_refused() {
+    let old = "1b2c3d4e-0000-4000-8000-00000000000b";
+    let f = luks_twice(old).content(
+        "/dev/mapper/vg0-root",
+        &[("etc/crypttab", &format!("luks-{old} UUID={L1} none luks\n"))],
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[("a", "/run/k")]));
+    let (code, text) = refusal(&v);
+    assert_eq!((c, code.as_str()), (1, "luks_unhandled"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "/dev/vda4 and /dev/vda3 would both be opened as luks-{old}"
+        )),
+        "{text}"
+    );
+    assert_eq!(v.get_arr("close_problems").map(Vec::len), Some(0));
+    all_closed(&f, &["/dev/vda"]);
+}
+
 /// A guard that can't be set, or a scan that can't be forgotten, leaves
 /// nothing: no state file that would stop the next open.
 #[test]
@@ -2238,30 +2343,39 @@ fn a_guard_or_scan_that_fails_leaves_no_step() {
     }
 }
 
-/// A filesystem that won't mount to be looked at doesn't stop the open;
-/// a mount it left all the same is closed with the rest.
-#[test]
-fn a_look_that_leaves_a_mount_is_closed_with_the_rest() {
+/// A disk with an ext4 root and an ext4 whose fstab line says DATA.
+fn root_and_data(data: &str) -> Fake {
     let t = tree(&[n("/dev/vda", "disk", "")
         .kid(n("/dev/vda1", "part", "ext4").uuid("R1"))
         .kid(n("/dev/vda2", "part", "ext4").uuid("D1"))]);
-    let probe = format!("{WORK}/probe");
-    let umount = format!("umount {probe}");
+    let fstab = format!("UUID=R1 / ext4 defaults 0 1\nUUID=D1 {data} ext4 defaults 0 2\n");
     let mut f = Fake::new()
         .exact(&lsblk_key(&[]), Out::text(&t))
         .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
         .content(
             "/dev/vda1",
             &[
-                (
-                    "etc/fstab",
-                    "UUID=R1 / ext4 defaults 0 1\nUUID=D1 /data ext4 defaults 0 2\n",
-                ),
+                ("etc/fstab", fstab.as_str()),
                 ("etc/os-release", "ID=debian\n"),
                 ("data/.k", ""),
             ],
         )
-        .content("/dev/vda2", &[("x", "")])
+        .content("/dev/vda2", &[("x", "")]);
+    for d in ["/dev/vda1", "/dev/vda2"] {
+        let (argv, out) = lsblk_s(d, "/dev/vda");
+        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+        f = f.text(&a, &out);
+    }
+    clean_ext(f, &["/dev/vda1", "/dev/vda2"])
+}
+
+/// A filesystem that won't mount to be looked at doesn't stop the open;
+/// a mount it left all the same is closed with the rest.
+#[test]
+fn a_look_that_leaves_a_mount_is_closed_with_the_rest() {
+    let probe = format!("{WORK}/probe");
+    let umount = format!("umount {probe}");
+    let f = root_and_data("/data")
         .words(
             &["mount", "/dev/vda2", &probe],
             Out::fail(32, "mount: interrupted"),
@@ -2273,12 +2387,6 @@ fn a_look_that_leaves_a_mount_is_closed_with_the_rest() {
                 Effect::Answer(umount.clone(), Out::fail(32, "umount: target is busy")),
             ],
         );
-    for d in ["/dev/vda1", "/dev/vda2"] {
-        let (argv, out) = lsblk_s(d, "/dev/vda");
-        let a: Vec<&str> = argv.iter().map(String::as_str).collect();
-        f = f.text(&a, &out);
-    }
-    let f = clean_ext(f, &["/dev/vda1", "/dev/vda2"]);
     let (c, v) = open(&f, &opts(&["vda"], &[]));
     ok_or_show(c, &v, &f);
     assert!(
@@ -2294,6 +2402,69 @@ fn a_look_that_leaves_a_mount_is_closed_with_the_rest() {
     let (c, v) = super::close(&f, STATE);
     assert_eq!(c, 0, "{}", v.pretty());
     all_closed(&f, &["/dev/vda"]);
+}
+
+/// The kernel lists a mount without the slash too many that its fstab line
+/// has: it's taken away, and the mount is found and unmounted.
+#[test]
+fn a_mount_point_with_a_slash_too_many_is_unmounted() {
+    for data in ["/data", "/data/", "//data"] {
+        let f = root_and_data(data);
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(f.mounted(), [ALT.to_string(), format!("{ALT}/data")]);
+        let (c, v) = super::close(&f, STATE);
+        assert_eq!(c, 0, "{data}: {}", v.pretty());
+        all_closed(&f, &["/dev/vda"]);
+    }
+    // A step an older version recorded, or a dataset's.
+    let f = root_and_data("/data");
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    let target = format!("{ALT}/data/");
+    super::close::undo(&f, &super::state::Step::Mount { target }).unwrap();
+    assert_eq!(f.mounted(), [ALT]);
+    // A parent comes before what is below it, however it is written.
+    let mut files: Vec<String> =
+        super::parse::fstab("a //srv/data ext4\nb /srv/ ext4\nc none swap\nd / ext4\n")
+            .into_iter()
+            .map(|e| e.file)
+            .collect();
+    files.sort();
+    assert_eq!(files, ["/", "/srv", "/srv/data", "none"]);
+}
+
+/// A mount point that is a link in the installed system, to a place where
+/// the rescue system has a mount: refused, not taken for mounted already.
+#[test]
+fn a_mount_point_that_links_to_a_mount_here_is_refused() {
+    let f = root_and_data("/lnk").real(&format!("{ALT}/lnk"), "/tmp");
+    f.mounts.borrow_mut().push(MountRec {
+        source: "tmpfs".into(),
+        target: "/tmp".into(),
+        fstype: "tmpfs".into(),
+        sub: String::new(),
+    });
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    assert_eq!((c, refusal(&v).0.as_str()), (1, "target_unsafe"));
+    assert_eq!(f.mounted(), ["/tmp"]);
+}
+
+/// An altroot that isn't its own real path is refused before anything is
+/// touched: its mounts couldn't be told from none.
+#[test]
+fn an_altroot_by_another_path_is_refused() {
+    for (at, real) in [("/mnt//src", "/mnt/src"), ("/lnk/src", "/var/mnt/src")] {
+        let f = root_and_data("/data").real(at, real);
+        let mut o = opts(&["vda"], &[]);
+        o.altroot = at.into();
+        let (c, v) = open(&f, &o);
+        let (code, text) = refusal(&v);
+        assert_eq!((c, code.as_str()), (1, "altroot_unsafe"));
+        assert!(text.contains(&format!("give --altroot {real}")), "{text}");
+        assert!(!f.called("blockdev") && !f.called("mount"));
+        assert!(!f.files.borrow().contains_key(STATE));
+    }
 }
 
 /// The close, too, exports only the pool the open imported: after a crash
@@ -5512,6 +5683,18 @@ fn the_btrfs_root_is_the_one_the_boot_entries_name_else_refused_when_unclear() {
             259,
         )
     };
+    // The separate /boot's are read, also when its line has a slash more.
+    let slash = "UUID=FS1 / btrfs subvol=@ 0 0\nUUID=BOOT /boot/ ext4 defaults 1 2\nUUID=FS1 /home btrfs subvol=@home 0 0\n";
+    let slash = rolled_back().content(
+        "/dev/vda2",
+        &["@.broken", "@snapshots/1", "@"]
+            .map(|r| format!("{r}/etc/fstab"))
+            .each_ref()
+            .map(|p| (p.as_str(), slash)),
+    );
+    let (c, v) = open(&slash, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &slash);
+    assert_eq!(v.str_at(&["root", "subvol"]), Some("@"));
     // No kernel command line to read (a UKI's is in the EFI binary): the
     // moved-aside root's fstab mounts / from @, which holds a root too.
     let unread = rolled_back().content("/dev/vda1", &[("grub/grub.cfg", "")]);
@@ -5777,6 +5960,53 @@ fn zfs_media_order(ext4_dir: bool, root_dir: bool, child: bool) -> Fake {
     clean_ext(f, &["/dev/vda4"])
 }
 
+/// F's rpool/media with the mountpoint MEDIA, as `zfs list` prints it.
+fn media_at(f: &mut Fake, media: &str) {
+    for out in f.exact.borrow_mut().values_mut() {
+        out.stdout = out.stdout.replace(
+            &format!("rpool/media\ton\t{ALT}/home/media\t"),
+            &format!("rpool/media\ton\t{ALT}{media}\t"),
+        );
+    }
+    f.zfs_mp
+        .insert("rpool/media".into(), format!("{ALT}{media}"));
+}
+
+/// A dataset and an fstab line at one path: the dataset is mounted and the
+/// line passed over, whichever of them has a slash too many.
+#[test]
+fn a_dataset_and_a_line_at_one_path_are_one_with_a_slash_too_many() {
+    for (line, media) in [
+        ("/home", "/home"),
+        ("/home/", "/home"),
+        ("/home", "/home/"),
+        ("/home/", "//home"),
+    ] {
+        let fstab =
+            format!("UUID=EF /boot/efi vfat defaults 0 0\nUUID=HOME {line} ext4 defaults 0 2\n");
+        let mut f = zfs_media_order(false, true, false)
+            .content("rpool/ROOT/void", &[("etc/fstab", &fstab)]);
+        media_at(&mut f, media);
+        let mut o = opts(&["vda"], &[("rpool/ROOT", "/run/k")]);
+        o.allow_uncovered = true;
+        let (c, v) = open(&f, &o);
+        ok_or_show(c, &v, &f);
+        assert!(f.called("zfs mount rpool/media"), "{line} {media}");
+        assert_eq!(
+            f.mounted(),
+            [
+                ALT.to_string(),
+                format!("{ALT}/boot/efi"),
+                format!("{ALT}/home")
+            ],
+            "{line} {media}"
+        );
+        let (c, v) = super::close(&f, STATE);
+        assert_eq!(c, 0, "{}", v.pretty());
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
 /// Audit regression (open-4's fix): a dataset mounted before an ext4 at
 /// its parent, which has no directory for it, is hidden on the installed
 /// system.  It used to be opened (the dataset hidden); the path-order fix
@@ -5784,8 +6014,18 @@ fn zfs_media_order(ext4_dir: bool, root_dir: bool, child: bool) -> Fake {
 /// mounted first as there, with a note.
 #[test]
 fn a_dataset_the_fstab_parent_hides_is_mounted_first_with_a_note_not_refused() {
-    for child in [false, true] {
-        let f = zfs_media_order(false, true, child);
+    for (child, home, media) in [
+        (false, "/home", "/home/media"),
+        (true, "/home", "/home/media"),
+        (false, "/home/", "/home/media"),
+        (false, "/home", "/home/media/"),
+        (false, "/home", "//home//media"),
+    ] {
+        let fstab =
+            format!("UUID=EF /boot/efi vfat defaults 0 0\nUUID=HOME {home} ext4 defaults 0 2\n");
+        let mut f = zfs_media_order(false, true, child)
+            .content("rpool/ROOT/void", &[("etc/fstab", &fstab)]);
+        media_at(&mut f, media);
         let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
         ok_or_show(c, &v, &f);
         let mut want = vec![

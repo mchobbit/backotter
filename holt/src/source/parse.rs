@@ -472,6 +472,26 @@ pub fn zfs_get(text: &str) -> Vec<(String, BTreeMap<String, String>)> {
     out
 }
 
+/// An absolute PATH as the kernel lists it when no link is in it: without
+/// a slash at its end or a second one (`/home/`, `//home`).
+pub fn plain_path(path: &str) -> String {
+    if !path.starts_with('/') {
+        return path.to_string();
+    }
+    let parts: Vec<&str> = path.split('/').filter(|c| !c.is_empty()).collect();
+    format!("/{}", parts.join("/"))
+}
+
+/// TEXT's fstab lines, their mount points as `plain_path` has them: they are
+/// put in order, and compared with others.
+pub fn fstab(text: &str) -> Vec<crate::mounts::FstabEntry> {
+    let mut lines = crate::mounts::parse_fstab(text);
+    for e in &mut lines {
+        e.file = plain_path(&e.file);
+    }
+    lines
+}
+
 /// `zfs list -H -o C1,C2...`'s rows (tab-separated).
 pub fn tab_rows(text: &str) -> Vec<Vec<String>> {
     text.lines()

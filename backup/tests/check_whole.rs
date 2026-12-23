@@ -770,15 +770,22 @@ fn each_good_run_reads_the_next_share() {
     // The same day, the next one.
     passes(&mut t);
     assert_eq!(read(&t), after(first));
-    // A run that failed read none for good.
+    // A run that failed read none for good.  (Every tree pack bad: it
+    // reads the ones its snapshot and the last checked one use, not one
+    // that only a forgotten one did.)
     let third = after(after(first));
     t.faults.borrow_mut().dead = Some("gone".into());
-    let p = packs(&t, "Tree").pop().unwrap();
-    let whole = std::fs::read(pack_at(&t.repo, &p)).unwrap();
-    damage(&pack_at(&t.repo, &p));
+    let mut whole = Vec::new();
+    for p in packs(&t, "Tree") {
+        let p = pack_at(&t.repo, &p);
+        whole.push((p.clone(), std::fs::read(&p).unwrap()));
+        damage(&p);
+    }
     let (d, _) = run(&mut t);
     d.unwrap_err();
-    std::fs::write(pack_at(&t.repo, &p), whole).unwrap();
+    for (p, b) in whole {
+        std::fs::write(p, b).unwrap();
+    }
     t.faults.borrow_mut().dead = None;
     passes(&mut t);
     assert_eq!(read(&t), third);

@@ -676,6 +676,21 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     refuse until `bko-backup check --repair` (open question 19): every
     later backup would otherwise reuse the bad pack's blobs through the
     index, and every read-back after it fail.
+    On a local repository every check that reads packs is judged first
+    (`Rustic::check`, rustic/local.rs).  Nothing counts as damaged unless
+    the drive answers, before and after: a small file written beside
+    `repo/`, synced and read back from the drive, then `repo/config` read
+    from it.  So a drive that was unplugged, went read-only or stopped
+    answering fails the run (exit 1), marks nothing and has no pack moved.
+    A pack the check couldn't read or didn't find is read once more, by
+    this tool, and its SHA-256 compared with its ID: whole, it is no
+    finding; failing with the drive's or file system's own error (a bad
+    sector), wrong or gone, it is damaged; refused for this system's
+    reasons (no right to it, no memory), the check fails and marks
+    nothing.  When the snapshot's trees can't be walked, rustic-bko names
+    no pack, so the index's tree packs (all packs, for a whole read) are
+    first read by name.  A REST server's packs aren't judged: `error
+    reading pack` alone is a failed check there.
 14. **Forget** (open question 5): the keep policy applied by the tool to
     the checked snapshots alone, never to unchecked ones, and never
     forgetting one tagged `bko-read-owed`; where a `partial:N` snapshot

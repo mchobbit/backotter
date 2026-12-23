@@ -1,0 +1,529 @@
+//! What "checked" promises of the drive (docs/design/bko-backup.md, Run
+//! steps 11 and 13, `check --repair`): whole runs and checks over a test
+//! `Host` as `tests/run_whole.rs`'s (a corpus dump, a tree in a temporary
+//! folder, a local store), its drive one that can fail, with the real
+//! rustic-bko and bko-holt, named by `BKO_BACKUP_TEST_RUSTIC` and
+//! `BKO_BACKUP_TEST_HOLT`; without them each test says so and passes.  Not
+//! as root: a pack rustic-bko can't read is one with no right to read it.
+//!
+//! A bad sector under an old data pack: damage, and `check --repair` takes
+//! the pack out; a pack that reads the second time: no finding; a drive
+//! that doesn't answer: exit 1, nothing marked, nothing moved.
+
+#![allow(
+    clippy::too_many_lines,
+    reason = "one run after another, as a machine makes them"
+)]
+
+use bko_backup::exit::{Exit, Stop};
+use bko_backup::installid::InstallId;
+use bko_backup::run::report::Report;
+use bko_backup::run::{self, Host, Options, Paths, Start, check};
+use bko_backup::rustic::local::{Drive, LocalDrive, PackRead};
+use bko_backup::rustic::{Cache, Repo, Rustic};
+use bko_backup::store::{Machine, Store};
+use bko_backup::tree::{Plan, Setup};
+use bko_holt::json::Value;
+use bko_holt::testutil::TempDir;
+use std::cell::RefCell;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+
+const PW: &str = "correct horse battery";
+const UUID: &str = "1b2c3d4e-0000-4000-8000-000000000001";
+const ID_A: &str = "0f1e2d3c-4b5a-4987-8a1b-2c3d4e5f6a7b";
+const EIO: &str = "Input/output error (os error 5)";
+
+fn write(p: &Path, bytes: &[u8]) {
+    if let Some(d) = p.parent() {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    std::fs::write(p, bytes).unwrap();
+}
+
+fn mode(p: &Path, m: u32) {
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+}
+
+fn private_dir(p: &Path) {
+    std::fs::create_dir_all(p).unwrap();
+    mode(p, 0o700);
+}
+
+fn private(p: &Path, bytes: &[u8]) {
+    write(p, bytes);
+    mode(p, 0o600);
+}
+
+/// What the drive does wrong.
+#[derive(Default)]
+struct Faults {
+    /// The packs under a bad sector (whole IDs).
+    bad: Vec<String>,
+    /// The packs it gives when they are read once more.
+    late: Vec<String>,
+    /// Why it doesn't answer.
+    dead: Option<String>,
+}
+
+struct Faulty {
+    drive: LocalDrive,
+    repo: PathBuf,
+    faults: Rc<RefCell<Faults>>,
+}
+
+impl Drive for Faulty {
+    fn read_pack(&self, id: &str) -> PackRead {
+        let f = self.faults.borrow();
+        if f.bad.iter().any(|b| b == id) {
+            return PackRead::Lost(EIO.into());
+        }
+        if f.late.iter().any(|b| b == id) {
+            mode(&pack_at(&self.repo, id), 0o600);
+        }
+        self.drive.read_pack(id)
+    }
+
+    fn answers(&self) -> Result<(), String> {
+        match &self.faults.borrow().dead {
+            Some(e) => Err(e.clone()),
+            None => self.drive.answers(),
+        }
+    }
+}
+
+struct Test {
+    paths: Paths,
+    drive: PathBuf,
+    repo: PathBuf,
+    layout: String,
+    header: Vec<u8>,
+    tree: PathBuf,
+    faults: Rc<RefCell<Faults>>,
+}
+
+impl Host for Test {
+    fn paths(&self) -> &Paths {
+        &self.paths
+    }
+
+    fn start(&mut self, _how: Start, _say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    fn stop_flag(&self) -> Option<&'static AtomicBool> {
+        None
+    }
+
+    fn now(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_secs()).unwrap())
+    }
+
+    fn mount_target(
+        &mut self,
+        uuid: &str,
+        _dry: bool,
+        _say: &mut dyn FnMut(&str),
+    ) -> Result<Option<PathBuf>, Stop> {
+        assert_eq!(uuid, UUID);
+        Ok(Some(self.drive.clone()))
+    }
+
+    fn pin(&mut self, _m: &Machine) -> Result<PathBuf, String> {
+        Ok(self.repo.clone())
+    }
+
+    fn drive(&self, repo: &Path) -> Box<dyn Drive> {
+        Box::new(Faulty {
+            drive: LocalDrive::new(repo),
+            repo: repo.to_path_buf(),
+            faults: Rc::clone(&self.faults),
+        })
+    }
+
+    fn busy(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn hold_awake(&mut self, _say: &mut dyn FnMut(&str)) {}
+
+    fn dump(&mut self, req: &bko_holt::DumpRequest) -> Result<String, bko_holt::DumpError> {
+        if let Some(dir) = &req.luks.dir {
+            std::fs::write(Path::new(dir).join("luks-vdb1.img"), &self.header).unwrap();
+        }
+        let mut v = bko_holt::json::parse(&self.layout).unwrap();
+        let entry = bko_holt::json::parse(&format!(
+            r#"{{"device": "/dev/vdb1", "file": "luks-vdb1.img", "bytes": {}, "sha256": "{}"}}"#,
+            self.header.len(),
+            bko_holt::bytes::sha256_hex(&self.header)
+        ))
+        .unwrap();
+        if let Value::Obj(top) = &mut v {
+            if let Some((_, Value::Obj(storage))) = top.iter_mut().find(|(k, _)| k == "storage") {
+                storage.retain(|(k, _)| k != "luks_headers");
+                storage.push(("luks_headers".into(), Value::Arr(vec![entry])));
+            }
+        }
+        Ok(v.compact())
+    }
+
+    fn special(&self) -> bko_backup::special::Live {
+        bko_backup::special::Live::default()
+    }
+
+    fn others(&mut self, _layout: &Value, _setup: &Setup<'_>) -> Result<Vec<String>, Stop> {
+        Ok(Vec::new())
+    }
+
+    fn root_meta(&self) -> Result<Value, String> {
+        bko_backup::rootmeta::root_meta(&self.tree)
+    }
+
+    fn build_tree(&mut self, _plan: &Plan, _say: &mut dyn FnMut(&str)) -> Result<PathBuf, Stop> {
+        Ok(self.tree.clone())
+    }
+
+    fn release_tree(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    fn listing(&mut self, from: &str) -> Result<bko_backup::snap::listing::Listing, String> {
+        bko_backup::snap::listing::list(
+            &self.tree.join(from.trim_start_matches('/')),
+            bko_backup::snap::listing::LISTING_MAX,
+        )
+    }
+}
+
+/// A machine set up in TMP, its repository made and one run checked; None
+/// without the tools, or as root.
+fn machine(tmp: &TempDir) -> Option<Test> {
+    let tool = |var: &str| {
+        let p = std::env::var_os(var).map(PathBuf::from);
+        if p.is_none() {
+            eprintln!("{var} is not set: not tested");
+        }
+        p
+    };
+    let rustic_bko = tool("BKO_BACKUP_TEST_RUSTIC")?;
+    let holt = tool("BKO_BACKUP_TEST_HOLT")?;
+    if bko_holt::sys::euid() == 0 {
+        eprintln!("root reads every file: not tested");
+        return None;
+    }
+    let tp = tmp.path();
+    let paths = Paths {
+        state: tp.join("state"),
+        logs: tp.join("logs"),
+        bundle: tp.join("bundle"),
+        cache: tp.join("cache/rustic"),
+        work: tp.join("run/work"),
+        pin: tp.join("run/machine"),
+        hooks_pending: tp.join("run/backotter/hooks-pending"),
+    };
+    private_dir(&tp.join("run"));
+    std::fs::create_dir_all(&paths.bundle).unwrap();
+    let mut sums = String::new();
+    for (from, name) in [
+        (&rustic_bko, run::bundle::RUSTIC),
+        (&holt, run::bundle::HOLT),
+    ] {
+        let to = paths.bundle.join(name);
+        std::fs::copy(from, &to).unwrap();
+        let sum = bko_holt::bytes::sha256_file(&to).unwrap();
+        sums = format!("{sums}{sum}  linux-amd64/{name}\n");
+    }
+    write(&paths.bundle.join(run::bundle::SUMS), sums.as_bytes());
+    let drive = tp.join("drive");
+    std::fs::create_dir_all(&drive).unwrap();
+    let store = Store::open(&drive, "2026-12-16T00:00:00Z").unwrap();
+    let m = store.machine(&InstallId::parse(ID_A).unwrap()).unwrap();
+    private_dir(&paths.state);
+    private_dir(&paths.work);
+    private(&paths.state.join("password"), PW.as_bytes());
+    private(
+        &paths.state.join("install-id"),
+        format!("{ID_A}\n").as_bytes(),
+    );
+    let mut header = b"LUKS\xba\xbe\x00\x02".to_vec();
+    header.extend(noise(7, 16384 - 8));
+    let mut t = Test {
+        repo: m.path().join("repo"),
+        layout: std::fs::read_to_string(format!(
+            "{}/../holt/tests/corpus/debian13-4kn/src.json",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap(),
+        header,
+        tree: tp.join("tree"),
+        faults: Rc::default(),
+        paths,
+        drive,
+    };
+    let cfg = rustic(&t).init().unwrap();
+    private(
+        &t.paths.state.join("config.json"),
+        format!(
+            r#"{{"format": "bko-backup-config", "schema": 1,
+                "target": {{"kind": "local", "uuid": "{UUID}"}},
+                "repository_id": "{}", "disks": ["QM00001"]}}"#,
+            cfg.id
+        )
+        .as_bytes(),
+    );
+    write(&t.tree.join("etc/hostname"), b"debian13\n");
+    write(&t.tree.join("srv/data/a"), &noise(1, 300_000));
+    write(
+        &t.tree.join("boot/efi/EFI/BOOT/BOOTX64.EFI"),
+        &noise(6, 4096),
+    );
+    passes(&mut t);
+    Some(t)
+}
+
+fn run(t: &mut Test) -> (Result<usize, Stop>, Report) {
+    let mut rep = Report::default();
+    let done = run::run(
+        t,
+        &Options {
+            dry_run: false,
+            no_stick: true,
+        },
+        &mut rep,
+    );
+    eprintln!(
+        "== run: {:?}",
+        done.as_ref().map_err(|s| (s.exit, s.code, &s.text))
+    );
+    (done, rep)
+}
+
+/// A run that must pass; what it said.
+fn passes(t: &mut Test) -> Vec<String> {
+    let (d, rep) = run(t);
+    assert_eq!(
+        run::decide::exit_of(&d),
+        Exit::Checked,
+        "{d:?} {:?}",
+        rep.said
+    );
+    rep.said
+}
+
+/// A run that must stop with CODE; its text.
+fn stops(t: &mut Test, exit: Exit, code: &str) -> String {
+    let (d, rep) = run(t);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (exit, code), "{e:?} {:?}", rep.said);
+    e.text
+}
+
+fn check(t: &mut Test, full: bool, repair: bool) -> Result<(), Stop> {
+    let mut rep = Report::default();
+    let done = check::check(t, full, repair, &mut rep);
+    eprintln!(
+        "== check full={full} repair={repair}: {:?}",
+        done.as_ref().map_err(|s| (s.exit, s.code, &s.text))
+    );
+    done
+}
+
+/// A check that must fail with CODE; its text.
+fn fails(t: &mut Test, full: bool, repair: bool, exit: Exit, code: &str) -> String {
+    let e = check(t, full, repair).unwrap_err();
+    assert_eq!((e.exit, e.code), (exit, code), "{e:?}");
+    e.text
+}
+
+fn rustic(t: &Test) -> Rustic {
+    Rustic::new(
+        t.paths.rustic(),
+        &t.paths.work.join("t"),
+        t.paths.state.join("password"),
+        Repo::local(&t.repo).unwrap(),
+        Cache::None,
+    )
+    .unwrap()
+}
+
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = seed | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x.to_le_bytes()[3]
+        })
+        .collect()
+}
+
+fn pack_at(repo: &Path, id: &str) -> PathBuf {
+    repo.join("data").join(&id[..2]).join(id)
+}
+
+/// The packs the index names, of TYPE (`Data`, `Tree`).
+fn packs(t: &Test, tpe: &str) -> Vec<String> {
+    let r = rustic(t);
+    let argv = r.argv(&["list".into(), "indexpacks".into()]).unwrap();
+    let out = std::process::Command::new(r.exe())
+        .args(&argv)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("RUSTIC_REPOSITORY", &t.repo)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter(|l| l.starts_with(&format!("{tpe} ")))
+        .map(|l| {
+            l.split_whitespace()
+                .nth(1)
+                .unwrap()
+                .trim_start_matches("PackId(")
+                .trim_end_matches(')')
+                .to_string()
+        })
+        .collect()
+}
+
+/// A file N of its own (SEED's bytes) backed up: the data pack the run
+/// wrote it in.
+fn backed_up(t: &mut Test, n: &str, seed: u64) -> String {
+    let before = packs(t, "Data");
+    write(&t.tree.join("srv/data").join(n), &noise(seed, 200_000));
+    passes(t);
+    packs(t, "Data")
+        .into_iter()
+        .filter(|p| !before.contains(p))
+        .max_by_key(|p| std::fs::metadata(pack_at(&t.repo, p)).unwrap().len())
+        .unwrap()
+}
+
+/// Flips bytes in the middle of P.
+fn damage(p: &Path) {
+    let mut b = std::fs::read(p).unwrap();
+    let mid = b.len() / 2;
+    for x in &mut b[mid..mid + 16] {
+        *x ^= 0x55;
+    }
+    mode(p, 0o600);
+    std::fs::write(p, b).unwrap();
+}
+
+/// The state's damage mark, as text; None without one.
+fn mark(t: &Test) -> Option<String> {
+    std::fs::read_to_string(t.paths.state.join("damaged")).ok()
+}
+
+/// Whether pack ID was moved out of the repository, and is kept.
+fn taken_out(t: &Test, id: &str) -> bool {
+    let kept = t.repo.with_file_name("damaged-packs").join(id).exists();
+    assert_ne!(kept, pack_at(&t.repo, id).exists());
+    kept
+}
+
+/// QA 12: a pack the drive can't give, twice, while it still answers, is
+/// damaged as one with wrong bytes is, and there is a way out.
+#[test]
+fn a_bad_sector_is_damage() {
+    let tmp = TempDir::new("bkob-qa12");
+    let Some(mut t) = machine(&tmp) else { return };
+    // Under an old data pack that today's files still use.
+    let old = backed_up(&mut t, "old", 11);
+    backed_up(&mut t, "new", 13);
+    mode(&pack_at(&t.repo, &old), 0o000);
+    t.faults.borrow_mut().bad = vec![old.clone()];
+    let text = fails(&mut t, true, false, Exit::Damaged, "damaged");
+    assert!(text.contains(&old), "{text}");
+    assert!(mark(&t).unwrap().contains(&old));
+    stops(&mut t, Exit::Damaged, "damaged");
+    check(&mut t, false, true).unwrap();
+    assert_eq!(mark(&t), None);
+    assert!(taken_out(&t, &old));
+    // The next run uploads what was in it again.
+    let said = passes(&mut t);
+    assert!(
+        said.iter().any(|l| l.contains("read again whole")),
+        "{said:?}"
+    );
+    check(&mut t, true, false).unwrap();
+}
+
+/// QA 12: a read that failed in passing is no damage, and no finding once
+/// the pack read whole.
+#[test]
+fn a_pack_that_reads_the_second_time() {
+    let tmp = TempDir::new("bkob-qa12b");
+    let Some(mut t) = machine(&tmp) else { return };
+    let p = backed_up(&mut t, "old", 11);
+    backed_up(&mut t, "new", 13);
+    mode(&pack_at(&t.repo, &p), 0o000);
+    // Not the drive's word: no damage, and no pass.
+    let text = fails(&mut t, true, false, Exit::Failed, "check_failed");
+    assert!(text.contains(&p) && text.contains("denied"), "{text}");
+    fails(&mut t, false, true, Exit::Failed, "check_failed");
+    assert_eq!(mark(&t), None);
+    t.faults.borrow_mut().late = vec![p.clone()];
+    check(&mut t, true, false).unwrap();
+    assert_eq!(mark(&t), None);
+    assert!(!taken_out(&t, &p));
+}
+
+/// QA 12: a drive that was unplugged, went read-only or stopped answering
+/// fails every read; nothing is marked, nothing moved.
+#[test]
+fn a_drive_that_is_gone_marks_nothing() {
+    let tmp = TempDir::new("bkob-qa12c");
+    let Some(mut t) = machine(&tmp) else { return };
+    let [unread, wrong, gone, _] = [("p", 11), ("q", 13), ("r", 15), ("s", 17)].map(|(n, s)| {
+        let id = backed_up(&mut t, n, s);
+        let p = pack_at(&t.repo, &id);
+        (id, p)
+    });
+    let folder = t.repo.parent().unwrap().to_path_buf();
+    let says = |t: &mut Test, why: &str| {
+        for repair in [false, true] {
+            let text = fails(t, true, repair, Exit::Failed, "check_failed");
+            assert!(text.contains("the backup drive doesn't answer"), "{text}");
+            assert!(text.contains(why), "{text}");
+        }
+        assert_eq!(mark(t), None);
+        assert!(!folder.join("damaged-packs").exists());
+    };
+    let dead = "a read from it failed: No such device (os error 19)";
+    // A pack it can't read.
+    mode(&unread.1, 0o000);
+    t.faults.borrow_mut().bad = vec![unread.0.clone()];
+    t.faults.borrow_mut().dead = Some(dead.into());
+    says(&mut t, dead);
+    mode(&unread.1, 0o600);
+    // One with wrong bytes, one not there: as rustic-bko says each pack is
+    // once a drive is gone.
+    let whole = std::fs::read(&wrong.1).unwrap();
+    damage(&wrong.1);
+    says(&mut t, dead);
+    std::fs::write(&wrong.1, whole).unwrap();
+    let away = folder.join("away");
+    std::fs::rename(&gone.1, &away).unwrap();
+    says(&mut t, dead);
+    // The drive itself takes no write, as one gone read-only.
+    t.faults.borrow_mut().dead = None;
+    mode(&folder, 0o500);
+    says(&mut t, "a write to it failed: ");
+    mode(&folder, 0o700);
+    // Back again: the pack that isn't there is damage; put back, none is.
+    fails(&mut t, true, false, Exit::Damaged, "damaged");
+    assert!(mark(&t).unwrap().contains(&gone.0));
+    std::fs::rename(&away, &gone.1).unwrap();
+    check(&mut t, false, true).unwrap();
+    assert_eq!(mark(&t), None);
+    assert!(!folder.join("damaged-packs").exists());
+    passes(&mut t);
+}

@@ -212,9 +212,25 @@ pub fn pack_ids(out: &str) -> Result<Vec<String>, String> {
 /// A line that isn't blank and doesn't carry a whole pack ID second: an
 /// output of another form must fail, never give a shorter list.
 pub fn index_pack_ids(out: &str) -> Result<Vec<String>, String> {
+    index_packs(out, |_| true)
+}
+
+/// `index_pack_ids`, only the tree packs (TYPE `Tree`).
+///
+/// # Errors
+///
+/// As `index_pack_ids`.
+pub fn index_tree_pack_ids(out: &str) -> Result<Vec<String>, String> {
+    index_packs(out, |tpe| tpe == "Tree")
+}
+
+/// The packs of `list indexpacks`'s OUT whose type WANTED takes.
+fn index_packs(out: &str, wanted: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
     let mut ids: Vec<String> = Vec::new();
     for l in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
-        let w = l.split_whitespace().nth(1).unwrap_or("");
+        let mut words = l.split_whitespace();
+        let tpe = words.next().unwrap_or("");
+        let w = words.next().unwrap_or("");
         let id = w
             .strip_prefix("PackId(")
             .and_then(|r| r.strip_suffix(')'))
@@ -224,7 +240,7 @@ pub fn index_pack_ids(out: &str) -> Result<Vec<String>, String> {
                 "list indexpacks: {l:?} doesn't name a whole pack ID"
             ));
         }
-        if !ids.iter().any(|x| x == id) {
+        if wanted(tpe) && !ids.iter().any(|x| x == id) {
             ids.push(id.to_string());
         }
     }
@@ -257,8 +273,12 @@ pub enum PackTrouble {
     Corrupt,
     /// It couldn't be read (`error reading pack`, `Error reading file
     /// Type: Pack`): a backend or transport failure as well as damage;
-    /// the finding's line says which kind of error it was.
+    /// the finding's line says which kind of error it was.  On a local
+    /// repository the driver reads such a pack once more (`Lost`).
     Unreadable,
+    /// It couldn't be read twice, and the drive a local repository is on
+    /// still answers: a bad sector (`Rustic::check`).
+    Lost,
     /// The index names it and the backend hasn't it (`... is referenced
     /// by the index ... but not present!`); or a pack `check_packs` was
     /// told to read is only in the index (`pack ID: named to be read, but
@@ -287,7 +307,10 @@ pub enum PackTrouble {
 impl PackTrouble {
     /// Whether the pack's data in the repository is lost or damaged.
     pub fn is_damage(self) -> bool {
-        matches!(self, PackTrouble::Corrupt | PackTrouble::Missing)
+        matches!(
+            self,
+            PackTrouble::Corrupt | PackTrouble::Missing | PackTrouble::Lost
+        )
     }
 }
 
@@ -326,6 +349,10 @@ pub struct Findings {
     /// with a damaged pack.  Its check stops there, so no `is missing in
     /// index` line is written for it.
     pub missing_trees: usize,
+    /// Trees that couldn't be walked for another reason (`error checking
+    /// trees : ...`: a tree pack that can't be read, or whose bytes are
+    /// wrong).  The check stops there too, before it reads or names a pack.
+    pub unread_trees: usize,
     /// The last `[ERROR]` line was `error checking trees` and its message
     /// hasn't yet been read.
     in_trees_error: bool,
@@ -343,6 +370,7 @@ impl Findings {
             // A message's later lines: only a tree error's are read.
             if self.in_trees_error && tree_missing(line) {
                 self.missing_trees += 1;
+                self.unread_trees -= 1;
                 self.in_trees_error = false;
             }
             return;
@@ -352,6 +380,7 @@ impl Findings {
             if tree_missing(rest) {
                 self.missing_trees += 1;
             } else {
+                self.unread_trees += 1;
                 self.in_trees_error = true;
             }
         }
@@ -414,6 +443,36 @@ impl Findings {
         self.packs
             .iter()
             .filter(|p| p.kind == PackTrouble::Unreadable)
+    }
+
+    /// The pack findings of OTHER, a later check's, added to these.
+    pub fn add_packs(&mut self, other: Findings) {
+        for e in other.errors {
+            if named_pack(&e).is_some() && !self.errors.contains(&e) {
+                self.errors.push(e);
+            }
+        }
+        for p in other.packs {
+            if !self.packs.iter().any(|q| q.id == p.id && q.kind == p.kind) {
+                self.packs.push(p);
+            }
+        }
+    }
+
+    /// NOW, what a second read of some packs found (none for one that is
+    /// whole), in the place of the findings that name those packs NAMES.
+    pub fn read_again(
+        &mut self,
+        names: &std::collections::BTreeSet<String>,
+        now: Vec<PackFinding>,
+    ) {
+        self.packs.retain(|p| !names.contains(&p.id));
+        self.errors
+            .retain(|e| !named_pack(e).is_some_and(|id| names.contains(&id)));
+        for f in now {
+            self.errors.push(f.line.clone());
+            self.packs.push(f);
+        }
     }
 }
 
@@ -948,6 +1007,7 @@ mod tests {
             "Data PackId({A}) 1234 2026-12-16 10:00:00\nTree {B} 99 \n\nData PackId({A}) 1 x\n"
         );
         assert_eq!(index_pack_ids(&out).unwrap(), [A, B]);
+        assert_eq!(index_tree_pack_ids(&out).unwrap(), [B]);
         assert_eq!(index_pack_ids("").unwrap(), Vec::<String>::new());
         for bad in [
             "Data PackId(short) 1 x\n".to_string(),
@@ -955,6 +1015,7 @@ mod tests {
             "Data\n".to_string(),
         ] {
             assert!(index_pack_ids(&bad).is_err(), "{bad:?}");
+            assert!(index_tree_pack_ids(&bad).is_err(), "{bad:?}");
         }
     }
 
@@ -969,7 +1030,7 @@ mod tests {
              Tree ID `0a5a616e` not found in index\n\
              [ERROR] check found errors!\n",
         ));
-        assert_eq!(f.missing_trees, 1);
+        assert_eq!((f.missing_trees, f.unread_trees), (1, 0));
         assert_eq!(f.missing_blobs, 0);
         // Another tree error (a backend failure) isn't one.
         let f = findings(&lines(
@@ -979,11 +1040,51 @@ mod tests {
              [WARN] Tree ID `x` not found in index\n\
              Tree ID `0a5a616e` not found in index\n",
         ));
-        assert_eq!(f.missing_trees, 0);
+        assert_eq!((f.missing_trees, f.unread_trees), (0, 1));
         let f = findings(&lines(
             "[ERROR] error checking trees : Tree ID `0a5a616e` not found in index\n",
         ));
-        assert_eq!(f.missing_trees, 1);
+        assert_eq!((f.missing_trees, f.unread_trees), (1, 0));
+    }
+
+    /// What a pack's second read found takes the place of every finding
+    /// that names it, and of no other.
+    #[test]
+    fn packs_read_again() {
+        let mut f = findings(&lines(
+            "[ERROR] error reading pack aaaaaaaa : the backend\n\
+             [ERROR] error checking pack aaaaaaaa : Hash mismatch\n\
+             [ERROR] check found errors!\n",
+        ));
+        assert_eq!(f.damaged(), ["aaaaaaaa"]);
+        f.add_packs(findings(&lines(
+            "[ERROR] error checking trees : the backend\n\
+             [ERROR] error reading pack aaaaaaaa : the backend\n\
+             [ERROR] error reading pack bbbbbbbb : the backend\n",
+        )));
+        assert_eq!(f.packs.len(), 3);
+        assert_eq!((f.errors.len(), f.unread_trees), (4, 0));
+        let names = std::iter::once("aaaaaaaa".to_string()).collect();
+        let lost = PackFinding {
+            id: A.into(),
+            kind: PackTrouble::Lost,
+            line: format!("pack {A}, read once more: Input/output error"),
+        };
+        let mut again = f.clone();
+        again.read_again(&names, vec![lost.clone()]);
+        assert_eq!(again.damaged(), [A]);
+        assert_eq!(again.unreadable().count(), 1);
+        assert_eq!(again.errors.last(), Some(&lost.line));
+        // Whole: no finding is left of it.
+        f.read_again(&names, Vec::new());
+        assert!(f.damaged().is_empty());
+        assert_eq!(
+            f.errors,
+            [
+                "check found errors!",
+                "error reading pack bbbbbbbb : the backend"
+            ]
+        );
     }
 
     #[test]

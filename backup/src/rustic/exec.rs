@@ -134,7 +134,7 @@ mod sys {
     }
 }
 
-fn log_line(log: Option<&mut std::fs::File>, line: &str) {
+pub(super) fn log_line(log: Option<&mut std::fs::File>, line: &str) {
     if let Some(f) = log {
         let _ = writeln!(f, "{line}");
     }

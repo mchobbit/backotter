@@ -61,6 +61,7 @@ pub mod live;
 use crate::config::Target;
 use crate::exit::{Exit, Stop};
 use crate::installid::{self, InstallId};
+use crate::rustic::local::{Drive, LocalDrive};
 use crate::rustic::{AddFile, Backup, Cache, Dumped, Glob, Repo, Rustic, Snapshot, TagChange};
 use crate::snap;
 use crate::state::{self, State};
@@ -209,6 +210,11 @@ pub trait Host {
     ///
     /// Why not.
     fn pin(&mut self, m: &Machine) -> Result<PathBuf, String>;
+    /// The drive the local repository REPO (`pin`'s path) is on, as the
+    /// checks ask it.
+    fn drive(&self, repo: &Path) -> Box<dyn Drive> {
+        Box::new(LocalDrive::new(repo))
+    }
     /// Why the system is busy (Run step 1), one line each; none: it isn't.
     fn busy(&mut self) -> Vec<String>;
     /// Step 2: sleep, idle and the lid held off for the run.
@@ -659,8 +665,15 @@ pub(crate) fn open_repository(
         Cache::Dir(paths.cache.clone())
     };
     state::ensure_dir(&paths.work).map_err(|e| failed("work", e))?;
+    let drive = match &repo {
+        Repo::Local(p) => Some(h.drive(p)),
+        Repo::Rest(_) | Repo::RestLogin(_) => None,
+    };
     let mut r = Rustic::new(paths.rustic(), &paths.work, st.password_file(), repo, cache)
         .map_err(|e| failed("rustic", e))?;
+    if let Some(d) = drive {
+        r.on_drive(d);
+    }
     if let Some(f) = rustic_log {
         r.log_to(f);
     }

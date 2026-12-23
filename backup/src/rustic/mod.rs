@@ -14,12 +14,15 @@
 //! - The environment is only that (and `PATH`, `LC_ALL=C`): the caller's
 //!   `RUSTIC_*` and `RESTIC_*` variables never reach it.
 //! - Version gate: `backup --help` must offer `--add-file`.
+//! - On a local repository a pack counts as damaged only while the drive
+//!   answers, and one a check couldn't read is read once more (local.rs).
 //!
 //! Each call's standard error goes, filtered, to the log the driver is
 //! given, under the command line it ran.
 
 pub mod argv;
 pub mod exec;
+pub mod local;
 pub mod parse;
 pub mod redact;
 
@@ -28,14 +31,20 @@ pub use exec::End;
 pub use parse::{Findings, PackFinding, PackTrouble, RepoConfig, Snapshot};
 
 use exec::{Call, Ran};
+use local::{Drive, LocalDrive, PackRead};
 use redact::Redactor;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// The empty profile's name in the run's private directory (as bko-holt
 /// load's, load/archprofile.rs).
 pub const PROFILE: &str = "archiver-profile.toml";
+
+/// The packs a check reads by name, listed in the run's private directory
+/// (`Rustic::check`, when the trees can't be walked).
+const BY_NAME: &str = "packs-by-name";
 
 /// The children's `PATH`.
 pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -303,6 +312,8 @@ pub struct Rustic {
     exe: PathBuf,
     globals: argv::Globals,
     repo: Repo,
+    /// The drive a local repository is on.
+    drive: Option<Box<dyn Drive>>,
     redactor: Redactor,
     log: Option<std::fs::File>,
     stop: Option<&'static AtomicBool>,
@@ -349,6 +360,10 @@ impl Rustic {
             cache,
         };
         globals.args()?;
+        let drive: Option<Box<dyn Drive>> = match &repo {
+            Repo::Local(p) => Some(Box::new(LocalDrive::new(p.clone()))),
+            Repo::Rest(_) | Repo::RestLogin(_) => None,
+        };
         let mut red = Redactor::new();
         if let Repo::RestLogin(s) = &repo {
             if let Some(pw) = redact::url_password(&s.0) {
@@ -359,6 +374,7 @@ impl Rustic {
             exe,
             globals,
             repo,
+            drive,
             redactor: red,
             log: None,
             stop: None,
@@ -386,6 +402,13 @@ impl Rustic {
     /// backup alone; None: no longer).  The call then fails `halted`.
     pub fn halt_on(&mut self, flag: Option<&'static AtomicBool>) {
         self.halt = flag;
+    }
+
+    /// The drive of a local repository is asked through D from now on.
+    pub fn on_drive(&mut self, d: Box<dyn Drive>) {
+        if matches!(self.repo, Repo::Local(_)) {
+            self.drive = Some(d);
+        }
     }
 
     pub fn repo(&self) -> &Repo {
@@ -702,15 +725,24 @@ impl Rustic {
 
     /// `check`: IDS (none: every snapshot), reading READ.  A check that
     /// found something is `passed: false`, not an error.  Its findings
-    /// are read from every line of its standard error, however many.
+    /// are read from every line of its standard error, however many.  A
+    /// local repository's packs are then judged (`judged`).
     ///
     /// # Errors
     ///
     /// It couldn't check (the repository didn't open, the backend failed
     /// before the check could end, it was stopped): any end but exit 0,
-    /// or exit 1 with rustic's "check found errors!".
+    /// or exit 1 with rustic's "check found errors!".  A local
+    /// repository's drive that no longer answers.
     pub fn check(&self, ids: &[String], read: ReadData) -> Result<Checked, Failed> {
-        self.check_with(argv::check(ids, read))
+        let every = match read {
+            // No pack read: none to judge.
+            ReadData::None => return self.check_with(argv::check(ids, read)),
+            ReadData::All => true,
+            ReadData::Subset { .. } | ReadData::New { .. } => false,
+        };
+        let c = self.check_with(argv::check(ids, read))?;
+        self.judged(ids, every, c)
     }
 
     /// `check --read-data --read-data-packs-from=FILE ID...` (Run step
@@ -728,7 +760,129 @@ impl Rustic {
     /// As `check`; no snapshot ID, one that isn't whole, FILE isn't
     /// absolute, or names no pack or a word that isn't a whole pack ID.
     pub fn check_packs(&self, ids: &[String], file: &Path) -> Result<Checked, Failed> {
-        self.check_with(argv::check_packs(ids, file))
+        let c = self.check_with(argv::check_packs(ids, file))?;
+        self.judged(ids, false, c)
+    }
+
+    /// What C, a check of the snapshots IDS on a local repository, says of
+    /// its packs, judged against the drive.  When the trees couldn't be
+    /// walked rustic-bko read no pack and named none: the packs the index
+    /// names are read by name (EVERY one, or the tree packs).  Each pack it
+    /// couldn't read, or didn't find, is then read once more: whole, it is
+    /// no finding; failing again, it is damaged.  Nothing is, unless the
+    /// drive still answers.
+    ///
+    /// # Errors
+    ///
+    /// The drive doesn't answer, or a call failed: nothing is known of the
+    /// packs.
+    fn judged(&self, ids: &[String], every: bool, mut c: Checked) -> Result<Checked, Failed> {
+        let Some(drive) = self.drive.as_deref().filter(|_| !c.passed) else {
+            return Ok(c);
+        };
+        let answers = || {
+            drive.answers().map_err(|e| {
+                Failed::refused(
+                    "check",
+                    format!("the backup drive doesn't answer ({e}), so no pack counts as damaged"),
+                )
+            })
+        };
+        answers()?;
+        if c.findings.unread_trees > 0 {
+            c.findings.add_packs(self.read_by_name(ids, every)?);
+        }
+        let doubtful: Vec<String> = c
+            .findings
+            .packs
+            .iter()
+            .filter(|p| matches!(p.kind, PackTrouble::Unreadable | PackTrouble::Missing))
+            .map(|p| p.id.clone())
+            .collect();
+        if !doubtful.is_empty() {
+            let known: BTreeSet<String> = self.list_index_packs()?.into_iter().collect();
+            let mut names = BTreeSet::new();
+            let mut packs = BTreeSet::new();
+            for name in doubtful {
+                let ids: Vec<String> = known
+                    .range(name.clone()..)
+                    .take_while(|id| id.starts_with(&name))
+                    .cloned()
+                    .collect();
+                if !ids.is_empty() {
+                    names.insert(name);
+                    packs.extend(ids);
+                }
+            }
+            let mut now = Vec::new();
+            for id in &packs {
+                if self.stop.is_some_and(|s| s.load(Ordering::SeqCst)) {
+                    return Err(Failed {
+                        end: Some(End::Stopped),
+                        ..Failed::refused("check", "")
+                    });
+                }
+                now.extend(self.read_again(drive, id));
+            }
+            c.findings.read_again(&names, now);
+            c.passed = !names.is_empty()
+                && c.findings.left_out == 0
+                && c.findings
+                    .errors
+                    .iter()
+                    .all(|e| e.contains("check found errors"));
+        }
+        if !c.findings.damaged().is_empty() {
+            answers()?;
+        }
+        Ok(c)
+    }
+
+    /// The pack ID read once more from DRIVE, said in the log: what is
+    /// wrong with it, None when nothing is.
+    fn read_again(&self, drive: &dyn Drive, id: &str) -> Option<PackFinding> {
+        let (kind, why) = match drive.read_pack(id) {
+            PackRead::Whole => (None, "whole".to_string()),
+            PackRead::Wrong => (
+                Some(PackTrouble::Corrupt),
+                "its bytes aren't the ones written".to_string(),
+            ),
+            PackRead::Gone => (Some(PackTrouble::Missing), "it isn't there".to_string()),
+            PackRead::Lost(e) => (Some(PackTrouble::Lost), e),
+            PackRead::Unsure(e) => (Some(PackTrouble::Unreadable), e),
+        };
+        let line = format!("pack {id}, read once more: {why}");
+        let mut log = self.log.as_ref().and_then(|f| f.try_clone().ok());
+        exec::log_line(log.as_mut(), &format!("bko-backup: {line}"));
+        kind.map(|kind| PackFinding {
+            id: id.to_string(),
+            kind,
+            line,
+        })
+    }
+
+    /// The packs the index names, EVERY one or its tree packs, read in full
+    /// by name (`check_packs`): what is found of them.  Which snapshot of
+    /// IDS (none: any) it names doesn't matter.
+    fn read_by_name(&self, ids: &[String], every: bool) -> Result<Findings, Failed> {
+        let packs = self.index_packs(every)?;
+        let id = match ids.first() {
+            Some(id) => id.clone(),
+            None => match self.snapshots()?.pop() {
+                Some(s) => s.id,
+                None => return Ok(Findings::default()),
+            },
+        };
+        if packs.is_empty() {
+            return Ok(Findings::default());
+        }
+        let file = self.globals.profile.with_file_name(BY_NAME);
+        let list = format!("{}\n", packs.join("\n"));
+        let dir = file.parent().unwrap_or(&file);
+        crate::state::write_file(dir, BY_NAME, list.as_bytes())
+            .map_err(|e| Failed::refused("check", e))?;
+        self.check_with(argv::check_packs(&[id], &file))
+            .map(|c| c.findings)
     }
 
     /// Runs a `check` of ARGS.
@@ -869,12 +1023,23 @@ impl Rustic {
     ///
     /// rustic-bko's; a line of its output of another form.
     pub fn list_index_packs(&self) -> Result<Vec<String>, Failed> {
+        self.index_packs(true)
+    }
+
+    /// `list_index_packs`, EVERY pack or only the tree packs.
+    fn index_packs(&self, every: bool) -> Result<Vec<String>, Failed> {
         let ran = self.ok(
             "list indexpacks",
             Ok(vec!["list".into(), "indexpacks".into()]),
             256 * MIB,
         )?;
-        parse::index_pack_ids(&String::from_utf8_lossy(&ran.stdout)).map_err(|why| Failed {
+        let out = String::from_utf8_lossy(&ran.stdout);
+        let ids = if every {
+            parse::index_pack_ids(&out)
+        } else {
+            parse::index_tree_pack_ids(&out)
+        };
+        ids.map_err(|why| Failed {
             said: why,
             ..Failed::of("list indexpacks", &ran)
         })
@@ -918,6 +1083,8 @@ impl Rustic {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
 
     fn driver(t: &bko_holt::testutil::TempDir, repo: Repo) -> Rustic {
         let work = t.path().join("run");
@@ -1031,6 +1198,170 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    const DATA: &str = "ab01234567890abcdef01234567890abcdef01234567890abcdef0123456789a";
+    const TREE: &str = "cd01234567890abcdef01234567890abcdef01234567890abcdef0123456789c";
+    const SNAP: &str = "ef01234567890abcdef01234567890abcdef01234567890abcdef0123456789e";
+    const FOUND: &str = "[ERROR] check found errors!\n";
+
+    /// A program in T that answers as rustic-bko does: `list` with an index
+    /// of DATA and TREE, a check of named packs with BY-NAME, any other
+    /// check with CHECK (standard error; both exit 1).  It notes its calls
+    /// in `calls`, and the packs named in `named`.
+    fn as_rustic(t: &bko_holt::testutil::TempDir, check: &str, by_name: &str) -> Rustic {
+        let d = t.path();
+        let w = |n: &str, s: &str| std::fs::write(d.join(n), s).unwrap();
+        w("check", &format!("{check}{FOUND}"));
+        w("by-name", &format!("{by_name}{FOUND}"));
+        w(
+            "index",
+            &format!("Data PackId({DATA}) 9 x\nTree PackId({TREE}) 9 x\n"),
+        );
+        w(
+            "script",
+            "#!/bin/sh\nd=${0%/*}\nsay=check\nfor a; do\n case $a in\n list) cat \"$d/index\"; exit ;;\n \
+             --read-data-packs-from=*) cat \"${a#*=}\" > \"$d/named\"; say=by-name ;;\n esac\ndone\n\
+             echo \"$*\" >> \"$d/calls\"\ncat \"$d/$say\" >&2\nexit 1\n",
+        );
+        // Copied by another process: one this process wrote may be held
+        // open by another test's fork, and can't be run then (ETXTBSY).
+        let exe = d.join("rustic-bko");
+        let made = std::process::Command::new("/bin/sh")
+            .args(["-c", "cp \"$0\" \"$1\" && chmod 700 \"$1\""])
+            .args([&d.join("script"), &exe])
+            .status()
+            .unwrap();
+        assert!(made.success());
+        Rustic::new(
+            exe,
+            &d.join("run"),
+            d.join("password"),
+            Repo::local(d.join("repo")).unwrap(),
+            Cache::None,
+        )
+        .unwrap()
+    }
+
+    /// A drive that gives PACK for every pack, and answers its first
+    /// ANSWERS questions.
+    struct Fake {
+        pack: PackRead,
+        answers: Cell<usize>,
+        read: Rc<RefCell<Vec<String>>>,
+    }
+
+    impl Drive for Fake {
+        fn read_pack(&self, id: &str) -> PackRead {
+            self.read.borrow_mut().push(id.to_string());
+            self.pack.clone()
+        }
+
+        fn answers(&self) -> Result<(), String> {
+            let n = self.answers.get();
+            self.answers.set(n.saturating_sub(1));
+            if n > 0 { Ok(()) } else { Err("gone".into()) }
+        }
+    }
+
+    /// A pack a check couldn't read, or didn't find: read once more, and
+    /// damaged only while the drive answers, before that read and after it.
+    #[test]
+    fn a_doubtful_pack_judged() {
+        let unread = format!("[ERROR] error reading pack {} : the backend\n", &DATA[..8]);
+        let missing = format!(
+            "[ERROR] pack {} mark: no mark is referenced by the index with size 9 but not present!\n",
+            &DATA[..8]
+        );
+        for said in [&unread, &missing, &format!("{unread}{missing}")] {
+            let t = bko_holt::testutil::TempDir::new("bkob-judged");
+            let mut r = as_rustic(&t, said, "");
+            let read: Rc<RefCell<Vec<String>>> = Rc::default();
+            let mut check = |pack: PackRead, answers: usize| {
+                read.borrow_mut().clear();
+                r.on_drive(Box::new(Fake {
+                    pack,
+                    answers: answers.into(),
+                    read: Rc::clone(&read),
+                }));
+                let c = r.check(&[SNAP.into()], ReadData::Subset { n: 1, m: 7 });
+                (c, read.borrow().len())
+            };
+            let (c, reads) = check(PackRead::Whole, 2);
+            assert_eq!((c.unwrap().passed, reads), (true, 1));
+            for (pack, damaged) in [
+                (PackRead::Lost("bad sector".into()), true),
+                (PackRead::Wrong, true),
+                (PackRead::Gone, true),
+                (PackRead::Unsure("no right".into()), false),
+            ] {
+                let (c, reads) = check(pack.clone(), 2);
+                let c = c.unwrap();
+                assert_eq!((c.passed, reads), (false, 1), "{pack:?}");
+                let ids: &[&str] = if damaged { &[DATA] } else { &[] };
+                assert_eq!(c.findings.damaged(), ids, "{pack:?}");
+                assert_eq!(c.findings.packs.len(), 1);
+            }
+            // It no longer answers: before the second read, and after it.
+            for (answers, wanted) in [(0, 0), (1, 1)] {
+                let (c, reads) = check(PackRead::Lost("no device".into()), answers);
+                let said = c.unwrap_err().to_string();
+                assert!(
+                    said.contains("the backup drive doesn't answer (gone)"),
+                    "{said}"
+                );
+                assert_eq!(reads, wanted);
+            }
+        }
+        // Nor does one with wrong bytes count on such a drive.
+        let t = bko_holt::testutil::TempDir::new("bkob-judged");
+        let wrong = format!("[ERROR] error checking pack {} : the hash\n", &DATA[..8]);
+        let mut r = as_rustic(&t, &wrong, "");
+        for answers in [0, 1, 2] {
+            r.on_drive(Box::new(Fake {
+                pack: PackRead::Whole,
+                answers: answers.into(),
+                read: Rc::default(),
+            }));
+            let c = r.check(&[SNAP.into()], ReadData::All);
+            assert_eq!(c.is_ok(), answers == 2);
+            assert!(c.is_err() || !c.unwrap().findings.damaged().is_empty());
+        }
+    }
+
+    /// Trees that can't be walked: rustic-bko names no pack, so the tree
+    /// packs are read by name, or all of them for a whole read.
+    #[test]
+    fn packs_read_by_name_when_the_trees_cannot_be() {
+        let t = bko_holt::testutil::TempDir::new("bkob-byname");
+        let trees = "[ERROR] error checking trees : the backend\nMessage:\nreading failed\n";
+        let unread = format!("[ERROR] error reading pack {} : the backend\n", &TREE[..8]);
+        let mut r = as_rustic(&t, trees, &format!("{trees}{unread}"));
+        let read = Rc::default();
+        r.on_drive(Box::new(Fake {
+            pack: PackRead::Lost("bad sector".into()),
+            answers: 9.into(),
+            read: Rc::clone(&read),
+        }));
+        for (how, named) in [
+            (ReadData::Subset { n: 1, m: 7 }, format!("{TREE}\n")),
+            (ReadData::All, format!("{DATA}\n{TREE}\n")),
+        ] {
+            let c = r.check(&[SNAP.into()], how).unwrap();
+            assert!(!c.passed);
+            assert_eq!(c.findings.damaged(), [TREE]);
+            assert_eq!(
+                std::fs::read_to_string(t.path().join("named")).unwrap(),
+                named
+            );
+        }
+        assert_eq!(*read.borrow(), [TREE, TREE]);
+        // Without `--read-data` no pack is read.
+        let calls = || std::fs::read_to_string(t.path().join("calls")).unwrap();
+        let before = calls().lines().count();
+        let c = r.check(&[SNAP.into()], ReadData::None).unwrap();
+        assert!(c.findings.packs.is_empty());
+        assert_eq!(calls().lines().count(), before + 1);
     }
 
     #[test]

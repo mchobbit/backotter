@@ -6,6 +6,7 @@ test_report.py); and HoltTest's "note: harness:" lines reach the row and the rep
 import argparse
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -18,7 +19,7 @@ os.environ.setdefault("BKO_HOSTS_JSON", os.path.join(HERE, "farm", "hosts.json")
 sys.path.insert(0, T2)
 sys.path.insert(0, HERE)
 
-from t2lib import report, run   # noqa: E402
+from t2lib import plan as planmod, report, rows_holt, run   # noqa: E402
 import test_holt as TH          # noqa: E402
 import test_img as TI           # noqa: E402
 
@@ -61,6 +62,15 @@ class PrevNeeds(unittest.TestCase):
         for g in ("harness", "judge"):
             self.assertIsNone(self.prev("holt:a", rows, groups=dict(G, **{g: "edited"})))
 
+    def test_a_run_by_hand_asks_for_nothing(self):
+        """(HT_RESUME=1 makes checks of its own, for one.)"""
+        farm = passed("holt:a", ["boots"], t="1", rule="holt:code")
+        for rule in planmod.BY_HAND:
+            hand = passed("holt:a", ["boots", "other:goes-on-by-opening"], t="2", rule=rule)
+            self.assertEqual(self.prev("holt:a", [farm, hand]), ["boots"])
+            self.assertIsNone(self.prev("holt:a", [hand]))
+        self.assertEqual(self.prev("holt:a", [farm, passed("holt:a", ["boots", "new"], t="2", rule="failed")]), ["boots", "new"])
+
     def test_accepted(self):
         rows = [passed("holt:a+oneshot", ["boots", "fstab-swap", "mdadm"])]
         self.assertEqual(self.prev("holt:a+oneshot", rows, {"holt:a+oneshot": {"fstab-swap": "its swap went"}}), ["boots", "mdadm"])
@@ -91,6 +101,31 @@ class PrevNeeds(unittest.TestCase):
             self.assertTrue(needs, pat)
             for n, why in needs.items():
                 self.assertTrue(isinstance(why, str) and why.strip(), (pat, n))
+
+
+class HandSettings(TH.RecordsMixin, unittest.TestCase):
+    """rows_holt.DEBUG_ENV: such a run's row never counts."""
+
+    def valid(self, **env):
+        row = self.build(self.k("linux-pass", env=env), "debian13")
+        self.assertEqual(row["valid"], "set for debugging or tests" not in (row["note"] or ""), row["note"])
+        return row["valid"]
+
+    def test_what_changes_a_runs_checks_makes_its_row_invalid(self):
+        self.assertTrue(self.valid())
+        for k, v in {"HT_RESUME": "1", "HT_POOLS": "rpool", "HT_SOURCE_PREP": "/x/prep.sh", "HT_GNOMEOS_D_NOSB": "1",
+                     "HT_RESCUER_UEFI_IMG": "/x/rescuer-uefi.qcow2"}.items():
+            self.assertFalse(self.valid(**{k: v}), k)
+        # (empty: without ht1.sh's own, the README's "HT_SOURCE_PREP= runs none")
+        self.assertEqual([self.valid(**{k: ""}) for k in ("HT_SOURCE_PREP", "HT_POOLS", "HT_RESUME")], [False, False, True])
+
+    def test_every_setting_ht1_names_so_is_known(self):
+        """ht1.sh's own list, "Settings that change what a run checks, or its rescuer"."""
+        with open(os.path.join(TH.WT, "testvm", "holttest1d", "ht1.sh"), encoding="utf-8") as f:
+            names = re.search(r'^dbg=""; for v in ((?:HT_[A-Z_]+ ?)+); do', f.read(), re.M).group(1).split()
+        self.assertIn("HT_RESUME", names)
+        known = set(rows_holt.DEBUG_ENV) | set(rows_holt.DEBUG_ENV_VALUES) | {"HT_REFORMAT"}     # (a rule of its own)
+        self.assertEqual([n for n in names if n not in known], [])
 
 
 class HoltRow(TH.RecordsMixin, unittest.TestCase):

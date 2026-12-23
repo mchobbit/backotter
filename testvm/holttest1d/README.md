@@ -1704,8 +1704,8 @@ ht1.sh hands `redox`, `sculpt*` and `qubes*` before it reads them, takes
 
 - `HT_NO_T2_ROW=1` (ht1.sh, ht1-bsd.sh, ht1-offline.sh): the run writes
   no Test2 ledger row.  Every comparison run sets it: rows_holt's
-  DEBUG_ENV knows neither `HT_SOURCE_PREP` nor `HT_HOLT_BIN`, so such a
-  run's row, a planned FAIL too, would count for its cell.
+  DEBUG_ENV doesn't know `HT_HOLT_BIN`, so such a run's row, a planned
+  FAIL too, would count for its cell.
 - `HT_SOURCE_REDUMP='NAME=FILE[:off] ...'` (ht1.sh, ht1-bsd.sh): after the
   source's dump, in the same boot, the source is dumped again by each FILE
   (an absolute path on the host: another bko-holt build), with the main

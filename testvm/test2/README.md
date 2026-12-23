@@ -336,7 +336,8 @@ t2h-20261118T1218-0d2f lost 12); remove them when their corpus dumps and fixes l
 A run can pass with less checked than before: a check that no longer finds what it looks at
 says nothing.  So a stic, holt or img run that passes without a check its cell's newest valid
 PASS made, at the same harness and judge, is no PASS (`run.prev_needs_of`; `prev_needs` in
-cells.json).  SticTest2 FAILs the need; HoltTest2 and ImgTest2 (since 2026-12-23) write a
+cells.json).  A HoltTest1 or SticTest1 run by hand is asked for nothing: its settings may have
+added checks.  SticTest2 FAILs the need; HoltTest2 and ImgTest2 (since 2026-12-23) write a
 HARNESS row with the names in `extra.needs_gone`, and the report says them.  It stays so until
 the check is back, its harness or judge changed (an edited check may drop one), or
 `needs-gone.json` accepts it: `{"v": 1, "cells": {CELL: {NEED: WHY}}}`, CELL a cell or a

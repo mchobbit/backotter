@@ -366,8 +366,8 @@ ht_redump_parse
 # t2-only: no-t2-row
 # HT_NO_T2_ROW=1 (README "Comparison runs"): the run writes no Test2 ledger row, whatever
 # else it sets.  A comparison's run (a fault prep, another bko-holt by HT_HOLT_BIN) isn't
-# its cell's, and rows_holt's DEBUG_ENV knows neither HT_SOURCE_PREP nor HT_HOLT_BIN, so
-# its row would count for holt:GUEST, a planned FAIL too.  (No Test2 cell sets it.)
+# its cell's, and rows_holt's DEBUG_ENV doesn't know HT_HOLT_BIN, so its row would count
+# for holt:GUEST, a planned FAIL too.  (No Test2 cell sets it.)
 case ${HT_NO_T2_ROW:-} in
     "") ;;
     1) ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_NO_T2_ROW=1)" >&2; } ;;

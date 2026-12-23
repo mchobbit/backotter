@@ -12,7 +12,8 @@ the verdict its Test2 cell gets.
 JudgePy: the judge.py's that read what inner.sh's comparison of the source after its backups left.
 OwnDumps: void-musl, aerynos, haiku6 and openbsd8, which compare listings of their own.
 FaultLists: artix-dinit and artix-s6, whose guest keeps a list of its faults that check.sh fetches:
-one that didn't come back whole says nothing of the needs it doesn't name.
+one that didn't come back whole says nothing of the needs it doesn't name.  ArchLog: arch, whose
+check.sh reads the faults from the guest's log.
 FatRecords: chimera-uefi's restores onto vfat, with the FAT attributes in a record of their own."""
 
 import json
@@ -459,6 +460,33 @@ vm_ssh() {
                     fails, verdict, lines = self.run_check(g, restored, loss)
                     self.assertEqual((fails, verdict), want, lines)
                     self.assertGreater(len(lines), 25)
+
+
+class ArchLog(unittest.TestCase):
+    """check.sh's own verdicts on comparisons without a difference and a log that is whole or cut short."""
+    COVERAGE = ("user-xattr", "capability", "acl", "immutable", "setuid/setgid/sticky", "hard-linked", "with holes", "fifo",
+                "symlink", "dir", "atime != mtime", "file")
+    LOG = ["fixture: socket made", *(f"EXIT {d} 0 MSG" for d in ("rr", "uu", "ru", "ur")), "ANCDIFF ", "ANCREAL restic=yes rustic=yes",
+           "OVER ovr exits 0 0 0 MSG", "OVER ovu exits 0 0 0 MSG", "NONROOT exits backup 0 0 restore 0 0 MSG ",
+           "BACKUPMSG ", "RESTOREMSG ", "SOCKBAD ", "== inner done"]
+
+    def judge(self, log):
+        """(rows_stic's verdict, the needs that FAIL)."""
+        py = re.search(r"^python3 - \"\$LOGS\" .*<<'PY'\n(.*?)^PY\n", text("arch", "check.sh"), re.M | re.S)[1]
+        with tempfile.TemporaryDirectory() as d:
+            for n in ("rr", "uu", "ru", "ur", "ovr", "ovu", "nr-out-rr", "nr-out-uu"):
+                Path(d, f"cmp-{n}.json").write_text(json.dumps({"paths": 9, "differences": {}, "coverage": dict.fromkeys(self.COVERAGE, 1)}))
+            Path(d, "inner.log").write_text("\n".join(log) + "\n")
+            r = subprocess.run([sys.executable, "-c", py, d, ".", "0"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
+        lines = RS.parse_lines(r.stdout)
+        return RS.judge(lines, r.returncode, limits_classed=LIMITS["arch"])[0], [n for st, n, _ in lines if st == "FAIL"]
+
+    def test_a_log_cut_short(self):
+        self.assertEqual(self.judge([*self.LOG, "inner exit 0"]), ("PASS", []))
+        faults = [*self.LOG[:-4], "BACKUPMSG warning: x", "RESTOREMSG ", "SOCKBAD restic:1", self.LOG[-1], "inner exit 0"]
+        self.assertEqual(self.judge(faults), ("FAIL", ["sockets skipped by both tools", "backups say nothing (no warnings or errors)"]))
+        for end in (-4, -2, -1):        # after NONROOT, RESTOREMSG and SOCKBAD
+            self.assertEqual(self.judge([*self.LOG[:end], "inner exit 255"]), ("HARNESS", ["check ran"]))
 
 
 @unittest.skipUnless(BASH, "no bash 4.4 here")

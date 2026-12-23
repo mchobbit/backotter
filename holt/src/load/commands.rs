@@ -6703,6 +6703,56 @@ pub(crate) fn ext_bigalloc_problem(c: &Value) -> Option<String> {
     }
 }
 
+/// Why load can't make the ext content C again, and what the user can do:
+/// mke2fs doesn't make one of its size with its features (`fit::ext_made`),
+/// where resize2fs, which goes further, grew it.  None for one it makes.
+fn ext_size_problem(c: &Value) -> Option<String> {
+    use super::fit::{ext_made, ext_shrunk};
+    let (bs, blocks) = (num(c, "block_size")?, num(c, "blocks")?);
+    let (_, why) = ext_made(c, blocks);
+    if why.is_empty() {
+        return None;
+    }
+    let feats: Vec<&str> = c
+        .get("features")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|f| *f != "resize_inode")
+        .collect();
+    let mut without = c.clone();
+    without.put("features", feats);
+    let turn = "turn resize_inode off (tune2fs -O ^resize_inode, then e2fsck -f)";
+    let mib = |c: &Value| ext_shrunk(c, blocks).saturating_mul(bs) >> 20;
+    let shrink = |mib: u64| {
+        let most = match mib >> 10 {
+            gib if gib >= 100 => format!("{gib} GiB"),
+            _ => format!("{mib} MiB"),
+        };
+        format!("shrink it to {most} or less (resize2fs)")
+    };
+    let fix = if ext_made(&without, blocks).1.is_empty() {
+        turn.to_string()
+    } else {
+        match mib(c) {
+            // Block groups too small for the reserved blocks, at any size.
+            0 => format!("{turn}, and {}", shrink(mib(&without))),
+            most => shrink(most),
+        }
+    };
+    let ty = s(c, "type").unwrap_or_default();
+    let or = if super::reformat::TYPES.contains(&ty.as_str()) {
+        "; or restore it as another type (--reformat MOUNT=xfs)"
+    } else {
+        ""
+    };
+    Some(format!(
+        "its {ty} of {} is more than mke2fs makes with its features ({why}), though resize2fs can grow one to that, so bko-holt load can't make it again: on the source, unmounted, {fix}, then dump and back up again{or}",
+        crate::report::human(blocks.saturating_mul(bs))
+    ))
+}
+
 /// Whether the ext feature F is one the content C's other features
 /// supersede: `uninit_bg` beside `metadata_csum`.  mke2fs and tune2fs clear
 /// it then, and e2fsck takes the pair for damage and clears it too
@@ -7653,6 +7703,11 @@ impl Builder<'_> {
                 "ext2" | "ext3" | "ext4" => {
                     if let Some(p) = ext_bigalloc_problem(&c) {
                         self.problems.push(format!("{src}: {p}"));
+                    } else if let Some(p) = ext_size_problem(&c) {
+                        self.coded(
+                            Problem::new(ProblemCode::Unsupported, format!("{src}: {p}"))
+                                .with("what", "ext_size"),
+                        );
                     }
                     out.push(Cmd {
                         argv: mke2fs(&dev, &c),

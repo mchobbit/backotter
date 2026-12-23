@@ -1493,7 +1493,12 @@ Never the stick's defaults: every feature on or off as the source had it.
   and `-E resize=` then count clusters a group), flex group
   size (`-G`), reserved blocks (`-m`/`-r`), casefold encoding (`-E
   encoding=`), and the hash seed and default hash (`-E hash_seed=`, through
-  `tune2fs` if mke2fs can't).
+  `tune2fs` if mke2fs can't).  `resize2fs` can grow one past the most that
+  mke2fs makes with its features ("Fitting a disk of another size"), to
+  where its `resize_inode` has no reserved blocks left, say; mke2fs leaves
+  `resize_inode` out then, turns `meta_bg` on, or refuses the size.  The plan
+  refuses such an ext (`ext_size`), fitted or not, and says what to do on the
+  source.
 - **XFS**: every feature xfsprogs 6.18 can choose is named, `0` or `1`:
   `-m crc=,finobt=,rmapbt=,reflink=,inobtcount=,bigtime=,metadir=`,
   `-i sparse=,nrext64=,exchange=`, `-n ftype=,parent=` and `-l

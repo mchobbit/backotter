@@ -18956,6 +18956,107 @@ fn bigalloc_ext4_is_made_with_its_cluster_size() {
     }
 }
 
+/// resize2fs can grow an unmounted ext4 past what mke2fs makes with its
+/// features (QA 53): from 10 to 20 TiB it keeps `resize_inode`, its reserved
+/// blocks all used, and mke2fs leaves that out past 2^32 - 1 blocks.  Load's
+/// failed format's read-back then, with the disk wiped, at the same size as
+/// with --fit.  The plan refuses both and says what to do; once that is done
+/// (`resize_inode` off) it makes both.
+#[test]
+fn an_ext4_past_what_mke2fs_makes_is_refused_by_the_plan() {
+    use crate::load::fit::{By, Target, fit_each};
+    const TIB: u64 = 1 << 40;
+    let j = std::fs::read_to_string(format!(
+        "{}/tests/corpus/endeavouros/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    let fill = |v: &Value, size_bytes: u64| {
+        let to = Target {
+            disk: "vda".into(),
+            path: "/dev/vdb".into(),
+            size_bytes,
+        };
+        let mut f = fit_each(v, &[(to, By::Fill)]);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        (f.v.unwrap(), f.disks.remove(0).notes)
+    };
+    let refused = |v: &Value| -> Vec<String> {
+        let b = built_from(&v.compact(), &[]);
+        let p = b.coded_problems();
+        p.iter()
+            .filter(|p| p.str_field("what") == Some("ext_size"))
+            .map(|p| p.text.clone())
+            .collect()
+    };
+    // vda2 on 20 TiB, and its ext4 as resize2fs leaves it there.
+    let (mut v, _) = fill(&crate::json::parse(&j).unwrap(), 20 * TIB);
+    let vda2 = ["storage", "disks", "0", "partitions", "1"];
+    let bytes = num(v.at(&vda2).unwrap(), "size_bytes").unwrap();
+    let c = v.at_mut(&vda2).unwrap().get_mut("content").unwrap();
+    c.put("blocks", bytes / 4096);
+    c.put("size_bytes", bytes);
+    c.put("inodes", (bytes / 4096).div_ceil(32768) * 8192);
+    c.put("reserved_gdt_blocks", 0_u64);
+    let (bigger, notes) = fill(&v, 24 * TIB);
+    for (v, size) in [(&v, "20 TiB"), (&bigger, "24 TiB")] {
+        let p = refused(v);
+        assert!(
+            p.len() == 1
+                && p[0].starts_with("vda2: ")
+                && [size, "(resize_inode)", "tune2fs -O ^resize_inode"]
+                    .iter()
+                    .all(|w| p[0].contains(w)),
+            "{size}: {p:?}"
+        );
+    }
+    assert!(!notes.iter().any(|n| n.contains("the most")), "{notes:?}");
+
+    let c = v.at_mut(&vda2).unwrap().get_mut("content").unwrap();
+    let feats: Vec<String> = c
+        .get("features")
+        .and_then(Value::as_array)
+        .unwrap()
+        .iter()
+        .filter_map(|f| f.as_str())
+        .filter(|f| *f != "resize_inode")
+        .map(str::to_string)
+        .collect();
+    c.put("features", feats);
+    let (bigger, notes) = fill(&v, 24 * TIB);
+    for v in [&v, &bigger] {
+        assert_eq!(refused(v), Vec::<String>::new());
+    }
+    assert!(!notes.iter().any(|n| n.contains("the most")), "{notes:?}");
+
+    // From 500 to 900 GiB with 1 KiB blocks: too many descriptors for one
+    // without `meta_bg`, which tune2fs can't turn on, so it is to be shrunk.
+    let says = |ty: &str, (bs, bpg): (u64, u64), blocks: u64, reserved: u64| {
+        let first = u64::from(bs == 1024);
+        let j = format!(
+            r#"{{"type": "{ty}", "block_size": {bs}, "first_data_block": {first}, "blocks": {blocks}, "blocks_per_group": {bpg}, "inodes": {}, "inodes_per_group": 32, "inode_size": 256, "reserved_gdt_blocks": {reserved}, "descriptor_size": 64, "features": ["resize_inode", "extent", "64bit"]}}"#,
+            (blocks - first).div_ceil(bpg) * 32
+        );
+        ext_size_problem(&crate::json::parse(&j).unwrap())
+    };
+    let kib = (1024, 8192);
+    for (ty, reformats) in [("ext4", true), ("ext3", false)] {
+        let p = says(ty, kib, 900 << 20, 0).unwrap();
+        assert!(
+            p.contains("(no meta_bg)")
+                && p.contains("unmounted, shrink it to 736 GiB or less (resize2fs), then")
+                && p.contains("--reformat") == reformats,
+            "{p}"
+        );
+    }
+    assert_eq!(says("ext4", kib, 736 << 20, 256), None);
+    assert!(says("ext4", kib, (736 << 20) + 8192 + 1, 256).is_some());
+    // Groups that hold no reserved blocks, which it would have when smaller.
+    let p = says("ext4", (4096, 1024), 250 << 18, 0).unwrap();
+    let both = "e2fsck -f), and shrink it to 192 GiB or less (resize2fs), then";
+    assert!(p.contains(both), "{p}");
+}
+
 /// cmds-3: format's read-back holds a bigalloc ext4 to its cluster size.
 #[test]
 fn readback_holds_an_ext4_to_its_cluster_size() {

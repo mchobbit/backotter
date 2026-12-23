@@ -127,6 +127,13 @@ fn ext_inode_blocks(c: &Value, groups: u64) -> u64 {
     (ipg / per.max(8) * per.max(8)).div_ceil(per)
 }
 
+/// Whether the ext filesystem C has the feature F.
+fn ext_has(c: &Value, f: &str) -> bool {
+    c.get("features")
+        .and_then(Value::as_array)
+        .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(f)))
+}
+
 /// How many of TO blocks mke2fs makes of the ext filesystem C with the
 /// features it has, and the feature that stops it there, "" where it makes
 /// them all (e2fsprogs misc/mke2fs.c and lib/ext2fs/initialize.c); RSV, the
@@ -138,11 +145,7 @@ fn ext_inode_blocks(c: &Value, groups: u64) -> u64 {
 /// number of them, where none are asked for): past 3/4 of it mke2fs turns
 /// `meta_bg` on, and past what the inode table and 3 blocks leave it refuses.
 fn ext_most(c: &Value, to: u64, rsv: u64, itb: impl Fn(u64) -> u64) -> (u64, &'static str) {
-    let has = |f: &str| {
-        c.get("features")
-            .and_then(Value::as_array)
-            .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(f)))
-    };
+    let has = |f: &str| ext_has(c, f);
     let max = u64::from(u32::MAX);
     let mut most = if to > max && !has("64bit") {
         (max, "no 64bit")
@@ -183,6 +186,30 @@ fn ext_most(c: &Value, to: u64, rsv: u64, itb: impl Fn(u64) -> u64) -> (u64, &'s
         let blocks = room.saturating_sub(rsv) * gdpb * bpg;
         most = (blocks + first, "no meta_bg");
     }
+}
+
+/// `ext_most` of the ext filesystem C as load makes it, its inodes and its
+/// reserved GDT blocks as they are.
+pub(super) fn ext_made(c: &Value, to: u64) -> (u64, &'static str) {
+    let rsv = resize_for(c).and_then(|_| u(c, "reserved_gdt_blocks"));
+    ext_most(c, to, rsv.unwrap_or(0), |groups| {
+        ext_inode_blocks(c, groups)
+    })
+}
+
+/// The most of BLOCKS blocks that mke2fs makes of the ext filesystem C once
+/// resize2fs has made it that small: its inodes a group stay, and it has
+/// reserved GDT blocks again, at most as many as a block has pointers.
+pub(super) fn ext_shrunk(c: &Value, blocks: u64) -> u64 {
+    let n = |k: &str| u(c, k).unwrap_or(0);
+    let bs = n("block_size").max(1);
+    let itb = n("inodes_per_group").saturating_mul(n("inode_size"));
+    let rsv = if ext_has(c, "resize_inode") {
+        bs / 4
+    } else {
+        0
+    };
+    ext_most(c, blocks, rsv, |_| itb.div_ceil(bs)).0
 }
 
 /// `ext_most`'s feature as the note says it.
@@ -235,6 +262,9 @@ fn ext_resized(c: &Value, blocks: u64) -> Result<Option<ExtResized>, String> {
     let old_db = old.saturating_sub(first).div_ceil(bpg).div_ceil(gdpb);
     let itb = (ipg * isz).div_ceil(bs);
     let reserved = |db: u64| (rsv + old_db).saturating_sub(db).min(bs / 4);
+    // One mke2fs doesn't make as it is has no most to stop at: the plan
+    // refuses it (`ext_size_problem`).
+    let made = ext_made(c, old).1.is_empty();
     let mut stopped = None;
     let mut n = blocks;
     let (groups, db) = loop {
@@ -265,7 +295,7 @@ fn ext_resized(c: &Value, blocks: u64) -> Result<Option<ExtResized>, String> {
             n = first + (groups - 1) * bpg;
             continue;
         }
-        if n > old {
+        if made && n > old {
             let (mut most, why) = ext_most(c, n, reserved(db), |_| itb);
             if reserved(db) == 0 && why != "no 64bit" {
                 // At least as far as one reserved block of the source's is
@@ -2420,13 +2450,9 @@ impl One<'_> {
                             self.put(c, at, "reserved_blocks", r);
                         }
                     } else if new > old {
-                        // Its reserved GDT blocks and its inodes stay as they
-                        // were.
-                        let rsv = resize_for(c).and_then(|_| u(c, "reserved_gdt_blocks"));
-                        let itb = |groups| ext_inode_blocks(c, groups);
-                        let (n, why) = ext_most(c, blocks, rsv.unwrap_or(0), itb);
-                        if !why.is_empty() {
-                            blocks = n.max(size / bs);
+                        let (n, why) = ext_made(c, blocks);
+                        if !why.is_empty() && n >= size / bs {
+                            blocks = n;
                             most = Some(ext_stop(why));
                         }
                     }

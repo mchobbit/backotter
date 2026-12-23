@@ -28,7 +28,8 @@
 //!
 //! `SteamOS` has its own of both (load/steamos.rs `steamos_layout_problems`).
 //! An LV mounted nowhere has its own note (rawvol.rs `unmounted_lv_note`);
-//! a mounted one left out of an own tree gets `unbacked_note`'s.  An ESP is
+//! a mounted one left out of an own tree gets `unbacked_note`'s.  One that
+//! another mount hid, mounted but not read, is load/covered.rs's.  An ESP is
 //! left to the boot stage, which puts the boot loader back into it (an
 //! unmounted one is the rule on Proxmox, `TrueNAS` and a mirror's other
 //! ESPs); an fstab one that wasn't mounted is said by the dump.
@@ -676,7 +677,7 @@ impl Builder<'_> {
     }
 
     /// The LV that SRC is, as VG/LV; None: it isn't one.
-    fn lv_name(&self, src: &str) -> Option<String> {
+    pub(crate) fn lv_name(&self, src: &str) -> Option<String> {
         let d = self.layout.device(src)?;
         let dm = |k: &str| d.at(&["dm", k]).and_then(Value::as_str);
         (dm("target")? == "lvm").then(|| match (dm("vg"), dm("lv")) {
@@ -691,7 +692,7 @@ impl Builder<'_> {
     }
 
     /// Whether a `not_restored` note names one of DEVS already.
-    fn said_unbacked(&self, devs: &[String]) -> bool {
+    pub(crate) fn said_unbacked(&self, devs: &[String]) -> bool {
         self.note_codes.iter().any(|n| {
             n.code == NoteCode::NotRestored
                 && n.str_field("device")
@@ -707,6 +708,11 @@ impl Builder<'_> {
         let Some((devs, at, mounted)) = self.unbacked(src, c) else {
             return;
         };
+        // One mounted over the tree's own place: the backup has its files
+        // (load/covered.rs says so).
+        if mounted && self.read_as_cover(&devs) {
+            return;
+        }
         let once = mounted && self.on_lv(&devs);
         if once && self.said_unbacked(&devs) {
             return;

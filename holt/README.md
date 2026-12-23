@@ -382,7 +382,12 @@ hand, then `--only boot`.
   kernel's, memory's, the automounter's (autofs) or a nullfs, null or
   lofs mount off Linux.  A mount that is a
   directory of another mount of the same filesystem (a bind) says which
-  (`alias_of`).  An fstab
+  (`alias_of`).  On Linux a mount that another one hides, mounted over it
+  or over a directory above it, says which (`covered_by`: its `target`,
+  `source`, `fstype`, `device`, null where the dump has none, `root`, and a
+  btrfs's `subvol`), unless a backup has its files all the same: `dump`
+  warns of it, and `load` says what comes back (`src/covered.rs`,
+  `src/load/covered.rs`).  An fstab
   or crypttab tag (`LABEL=`, `PARTLABEL=`, `UUID=`, `PARTUUID=`), or
   udev's /dev/disk/by-label (by-partlabel, by-uuid, by-partuuid) link of
   one, that two or more filesystems or partitions hold names the one the

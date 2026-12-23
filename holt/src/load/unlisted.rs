@@ -1,7 +1,8 @@
 //! Filesystems the source had mounted where no fstab line mounts them: a
 //! mount by hand, a systemd .mount unit, udisks.  The backup follows the
 //! running mounts (`crate::report::sources`), so it holds their files at
-//! their mount points; when load makes the filesystem again (formats its
+//! their mount points (but not those of one that another mount hid:
+//! load/covered.rs); when load makes the filesystem again (formats its
 //! device), the mount stage mounts it there too, so that the restore puts
 //! the files back on it and not into the directory of the filesystem below.
 //! The restored fstab is the source's, untouched: it didn't list them, so
@@ -274,6 +275,7 @@ impl Builder<'_> {
                     && u.whole()
                     && safe_target_subpath(&u.path)
                     && self.unlisted_made(u).is_some()
+                    && self.unlisted_hidden(u).is_none()
             })
             .map(|u| u.path);
         if anyway {
@@ -647,8 +649,11 @@ impl Builder<'_> {
             } else {
                 ""
             };
+            let why = self
+                .unlisted_hidden(u)
+                .unwrap_or_else(|| "so that its files go back on it".into());
             self.notes.push(format!(
-                "{what} was mounted at {} when backed up, though fstab has no line for it: mounted there for the restore{ro}, so that its files go back on it; the restored fstab doesn't list it, as the source's didn't",
+                "{what} was mounted at {} when backed up, though fstab has no line for it: mounted there for the restore{ro}, {why}; the restored fstab doesn't list it, as the source's didn't",
                 u.path
             ));
             let dir = format!("{t}{}", u.path);
@@ -662,6 +667,23 @@ impl Builder<'_> {
             ));
             mounted.push((u.identity(), u.path.clone(), true));
         }
+    }
+
+    /// What goes onto U where another mount hid it when the dump was made
+    /// (load/covered.rs): not its own files, which the backup doesn't have.
+    fn unlisted_hidden(&self, u: &Unlisted) -> Option<String> {
+        let (c, part) = self.hidden_by(&u.from, &u.device, u.subvol.as_deref())?;
+        Some(format!(
+            "so what the backup has under {} goes onto it: the files that were seen there, with {} mounted over {}, and not {}",
+            u.path,
+            c.name(&self.layout.v),
+            c.over(&u.from),
+            if part {
+                "the rest of its own, which aren't in the backup"
+            } else {
+                "its own, which aren't in the backup"
+            }
+        ))
     }
 
     /// The mount stage's mount at OTHER (an fstab line's) of a filesystem

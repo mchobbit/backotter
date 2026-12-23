@@ -9194,7 +9194,7 @@ impl Builder<'_> {
 
     /// SRC's filesystem type when the format stage leaves it empty
     /// (`format`'s ntfs and exfat arm: BackOtter makes neither).
-    fn left_empty(&self, src: &str) -> Option<String> {
+    pub(crate) fn left_empty(&self, src: &str) -> Option<String> {
         self.layout
             .content(src)
             .and_then(|c| s(c, "type"))
@@ -9726,6 +9726,7 @@ impl Builder<'_> {
             let depth = |p: &str| if p == "/" { 0 } else { p.matches('/').count() };
             depth(&a.0).cmp(&depth(&b.0)).then(a.0.cmp(&b.0))
         });
+        self.covered_notes(&ms);
         // The NTFS and exFAT lines not mounted: what the backup has under
         // them left out of the restore, unless a mount point of the tree is
         // below one (its files are there in the backup too).

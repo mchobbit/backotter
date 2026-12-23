@@ -20,6 +20,7 @@ pub mod biosboot;
 pub mod codes;
 pub mod easyos;
 pub mod commands;
+pub(crate) mod covered;
 pub mod deepin;
 pub mod dmcrypt;
 pub mod efidedupe;

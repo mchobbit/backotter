@@ -124,7 +124,9 @@ CL8 first.
     own-tree system's other disk is a plan problem with `--leave-out-disk`,
     as SteamOS's.  ESPs and unmounted LVs are left out of that note (the
     boot stage refills an ESP; such an LV has its own); a mounted LV that
-    isn't in an own tree has it since 2026-12-23.  Since 2026-12-16 (r2stacks-3 on a
+    isn't in an own tree has it since 2026-12-23, and so has a filesystem
+    that another mount hid, which dump warns of too (src/covered.rs,
+    load/covered.rs).  Since 2026-12-16 (r2stacks-3 on a
     VM: the note alone let a restore in place erase the only copy, exit 0)
     one a target this run wipes holds right now as the dump found it (the
     source's own disk) is a plan problem, `only_copy`, unless

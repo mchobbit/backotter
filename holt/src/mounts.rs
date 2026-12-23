@@ -69,33 +69,24 @@ pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
     out
 }
 
-/// Whether M, one of ALL (/proc/self/mountinfo's list), can't be reached at
-/// its mount point: another mount is stacked on it there, or the mount it is
+/// The mount that hides M, one of ALL (/proc/self/mountinfo's list), at its
+/// mount point: another mount is stacked on it there, or the mount it is
 /// on is hidden, or another mount on that one covers a directory on the way
 /// to M (proc_pid_mountinfo(5): the topmost of the mounts stacked at a place
 /// is the one that is no other's parent there, reachable only if the mount
-/// above its place is).  Another restore's tree mounted over the targets'
-/// hides all of theirs (audit exec-2-only).  False where the list has no
-/// mount IDs (0: the BSDs' and illumos' lists), and for a mount whose
-/// parent isn't listed (the namespace's root).
-pub fn hidden(all: &[Mount], m: &Mount) -> bool {
-    // PATH strictly below DIR.
-    let below = |dir: &str, path: &str| {
-        (dir == "/" && path != "/")
-            || path
-                .strip_prefix(dir)
-                .is_some_and(|rest| rest.starts_with('/'))
-    };
+/// above its place is).  Of several, the one a look-up of the path meets
+/// first, on top of its stack.  None where M can be reached: where the list
+/// has no mount IDs (0: the BSDs' and illumos' lists) it always can, and so
+/// can a mount whose parent isn't listed (the namespace's root).
+pub fn covered_by<'a>(all: &'a [Mount], m: &Mount) -> Option<&'a Mount> {
+    let mut cover = None;
     let mut m = m;
     for _ in 0..=all.len() {
         if m.id == 0 {
-            return false;
+            break;
         }
-        if all
-            .iter()
-            .any(|n| n.id != m.id && n.parent == m.id && n.target == m.target)
-        {
-            return true;
+        if let Some(n) = stacked_on(all, m) {
+            cover = Some(top(all, n));
         }
         // The bottom of the stack at M's place, and the mount it is on.
         let mut base = m;
@@ -110,17 +101,96 @@ pub fn hidden(all: &[Mount], m: &Mount) -> bool {
             }
         }
         let Some(on) = on else {
-            return false;
+            break;
         };
-        if all
+        if let Some(n) = all
             .iter()
-            .any(|n| n.parent == on.id && n.target != on.target && below(&n.target, &m.target))
+            .filter(|n| n.parent == on.id && n.target != on.target && below(&n.target, &m.target))
+            .min_by_key(|n| n.target.len())
         {
-            return true;
+            cover = Some(top(all, n));
         }
         m = on;
     }
+    cover
+}
+
+/// The mount of ALL stacked on M at its place.
+fn stacked_on<'a>(all: &'a [Mount], m: &Mount) -> Option<&'a Mount> {
+    all.iter()
+        .find(|n| n.id != m.id && n.parent == m.id && n.target == m.target)
+}
+
+/// The topmost of the mounts of ALL stacked on M at its place; M itself
+/// where none is.
+fn top<'a>(all: &'a [Mount], m: &'a Mount) -> &'a Mount {
+    let mut m = m;
+    for _ in 0..all.len() {
+        match stacked_on(all, m) {
+            Some(n) => m = n,
+            None => break,
+        }
+    }
+    m
+}
+
+/// Whether M, one of ALL, can't be reached at its mount point
+/// (`covered_by`).  Another restore's tree mounted over the targets' hides
+/// all of theirs (audit exec-2-only).
+pub fn hidden(all: &[Mount], m: &Mount) -> bool {
+    covered_by(all, m).is_some()
+}
+
+/// The mount of ALL that is seen at AT, a mount point.
+pub fn seen_at<'a>(all: &'a [Mount], at: &str) -> Option<&'a Mount> {
+    all.iter().rev().find(|m| m.target == at && !hidden(all, m))
+}
+
+/// Whether V, a mount of ALL that can be reached, shows all that M does:
+/// the same filesystem, from the same directory (FSROOT) or one above it
+/// (a btrfs's top level, or a parent subvolume, shows the subvolume too).
+/// Asked in its turn is what is mounted over that directory on V (a bind of
+/// the directory on itself shows it still), and what V is a view of
+/// (`Mount::views_its_place`).
+pub fn shows(all: &[Mount], v: &Mount, m: &Mount) -> bool {
+    let mut v = v;
+    for _ in 0..=all.len() {
+        let dir = m
+            .root
+            .trim_end_matches('/')
+            .strip_prefix(v.root.trim_end_matches('/'))
+            .filter(|d| d.is_empty() || d.starts_with('/'))
+            .filter(|_| v.devno == m.devno && v.fstype == m.fstype);
+        let next = if let Some(dir) = dir {
+            let at = format!("{}{dir}", v.target.trim_end_matches('/'));
+            let over = all
+                .iter()
+                .filter(|n| v.id != 0 && n.parent == v.id && n.target != v.target)
+                .filter(|n| n.target == at || below(&n.target, &at))
+                .min_by_key(|n| n.target.len());
+            let Some(over) = over else {
+                return true;
+            };
+            Some(top(all, over))
+        } else {
+            all.iter()
+                .find(|u| u.id == v.parent && u.id != v.id && u.target == v.target)
+                .filter(|_| v.views_its_place())
+        };
+        match next {
+            Some(n) => v = n,
+            None => return false,
+        }
+    }
     false
+}
+
+/// Whether PATH is strictly below the directory DIR.
+pub(crate) fn below(dir: &str, path: &str) -> bool {
+    (dir == "/" && path != "/")
+        || path
+            .strip_prefix(dir)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// Virtual filesystems that say nothing about the disk layout.
@@ -219,6 +289,24 @@ impl Mount {
             None => true,
         }
     }
+    /// Whether this mount is a view of what its mount point showed before:
+    /// an overlay with that directory as a layer (systemd-sysext's over a
+    /// /usr of its own), or a filesystem whose source that directory is
+    /// (ecryptfs, bindfs).
+    fn views_its_place(&self) -> bool {
+        let here = |d: &str| d.trim_end_matches('/') == self.target.trim_end_matches('/');
+        if self.fstype != "overlay" {
+            return self.source.starts_with('/') && here(&self.source);
+        }
+        self.super_options
+            .split(',')
+            .filter_map(|o| o.split_once('='))
+            .any(|(k, v)| match k {
+                "lowerdir" => lower_dirs(&unescape(v)).iter().any(|d| here(d)),
+                "lowerdir+" | "upperdir" => here(&unescape(v)),
+                _ => false,
+            })
+    }
     pub fn to_json(&self, device: Option<&str>, usage: Option<(u64, u64, u64)>) -> Value {
         let mut o = Obj::new()
             .set("target", self.target.as_str())
@@ -236,6 +324,22 @@ impl Mount {
         }
         o.build()
     }
+}
+
+/// The directories of an overlay's lowerdir=, a colon in one of them
+/// written `\:`.
+fn lower_dirs(list: &str) -> Vec<String> {
+    let (mut out, mut dir) = (Vec::new(), String::new());
+    let mut chars = list.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            ':' => out.push(std::mem::take(&mut dir)),
+            '\\' => dir.extend(chars.next()),
+            c => dir.push(c),
+        }
+    }
+    out.push(dir);
+    out
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -675,6 +779,123 @@ bogus line
         assert!(!plain.iter().any(|x| hidden(&plain, x)));
         let ostree = parse_mountinfo(OSTREE);
         assert!(!ostree.iter().any(|x| hidden(&ostree, x)));
+    }
+
+    /// Who hides a mount: the top of the stack at its place, or of the
+    /// stack over a directory above it; of several, the one nearest the
+    /// root, which is what a look-up of the path meets.
+    #[test]
+    fn covering_mounts() {
+        let m = parse_mountinfo(
+            "22 1 8:1 / / rw - ext4 /dev/sda1 rw
+30 22 8:17 / /srv rw - ext4 /dev/sdb1 rw
+31 30 8:33 / /srv rw - ext4 /dev/sdc1 rw
+32 31 0:50 / /srv rw - tmpfs tmpfs rw
+40 22 8:49 / /a/b/c rw - ext4 /dev/sdd1 rw
+41 40 8:50 / /a/b/c/d rw - ext4 /dev/sdd2 rw
+42 41 0:51 / /a/b/c/d rw - tmpfs inner rw
+43 22 8:65 / /a/b rw - ext4 /dev/sde1 rw
+44 22 8:81 / /a rw - ext4 /dev/sdf1 rw
+45 44 0:52 / /a rw - tmpfs outer rw
+50 22 8:97 / /ab rw - ext4 /dev/sdg1 rw
+",
+        );
+        let by = |id: u32| {
+            let x = m.iter().find(|x| x.id == id).unwrap();
+            covered_by(&m, x).map(|c| c.id)
+        };
+        assert_eq!([22, 30, 31, 32].map(by), [None, Some(32), Some(32), None]);
+        // /a's stack covers all below it, whatever else is over them; not /ab.
+        assert_eq!([40, 41, 42, 43].map(by), [Some(45); 4]);
+        assert_eq!([44, 45, 50].map(by), [Some(45), None, None]);
+        let seen = |at: &str| seen_at(&m, at).map(|x| x.id);
+        assert_eq!(
+            ["/", "/srv", "/a", "/a/b", "/ab", "/none"].map(seen),
+            [Some(22), Some(32), Some(45), None, Some(50), None]
+        );
+        // With no mount IDs the last at a place is seen, and none is hidden.
+        let bsd: Vec<Mount> = m
+            .iter()
+            .map(|x| Mount {
+                id: 0,
+                parent: 0,
+                ..x.clone()
+            })
+            .collect();
+        assert!(bsd.iter().all(|x| covered_by(&bsd, x).is_none()));
+        assert_eq!(
+            seen_at(&bsd, "/srv").map(|x| x.source.as_str()),
+            Some("tmpfs")
+        );
+    }
+
+    /// Whether a visible mount shows what another one does: the same
+    /// filesystem from the same directory or one above it, with nothing
+    /// else mounted over that directory there.
+    #[test]
+    fn mounts_that_show_another() {
+        let m = parse_mountinfo(
+            "22 1 0:30 /@ / rw - btrfs /dev/sda2 rw,subvolid=256,subvol=/@
+23 22 0:30 /@home /home rw - btrfs /dev/sda2 rw,subvolid=257,subvol=/@home
+24 22 0:30 / /mnt/top rw - btrfs /dev/sda2 rw,subvolid=5,subvol=/
+25 24 8:17 / /mnt/top/@srv rw - ext4 /dev/sdb1 rw
+26 22 0:30 /@srv /srv rw - btrfs /dev/sda2 rw,subvolid=258,subvol=/@srv
+27 22 0:30 /@/var/pool/ct1 /var/pool/ct1 rw - btrfs /dev/sda2 rw,subvolid=300,subvol=/@/var/pool/ct1
+28 22 0:30 /@/var/pool /var/pool rw - btrfs /dev/sda2 rw,subvolid=256,subvol=/@
+40 22 8:33 / /data rw - ext4 /dev/sdc1 rw
+41 40 8:33 / /data rw - ext4 /dev/sdc1 rw
+42 22 8:33 /sub /data2 rw - ext4 /dev/sdc1 rw
+50 22 8:49 / /usr rw - ext4 /dev/sdd1 rw
+51 50 0:60 / /usr ro - overlay sysext ro,lowerdir=/run/ext/usr:/usr,volatile
+",
+        );
+        let of = |id: u32| m.iter().find(|x| x.id == id).unwrap();
+        let shows = |v: u32, x: u32| shows(&m, of(v), of(x));
+        // The top level shows @home; not @srv, another disk being mounted
+        // over it there; a subvolume shows nothing of its neighbour.
+        assert!(shows(24, 23) && !shows(24, 26) && !shows(22, 23));
+        // / shows ct1, though a bind of the directory above it on itself is
+        // mounted there: that shows it too.
+        assert!(shows(22, 27) && shows(28, 27) && !shows(27, 28));
+        // A bind of the whole on itself, and one of a directory of it.
+        assert!(shows(41, 40) && !shows(42, 40) && shows(41, 42));
+        // systemd-sysext's overlay: /usr is a layer of it.
+        assert!(shows(51, 50) && !shows(51, 40) && !shows(50, 51));
+        let other = Mount {
+            super_options: "ro,lowerdir=/run/ext/usr:/usr2".into(),
+            ..of(51).clone()
+        };
+        assert!(!super::shows(&m, &other, of(50)));
+    }
+
+    /// A mount that is a view of its own mount point.
+    #[test]
+    fn views_of_their_own_place() {
+        let views = |target: &str, rest: &str| {
+            parse_mountinfo(&format!("51 50 0:60 / {target} ro - {rest}\n"))[0].views_its_place()
+        };
+        assert!(views("/usr", "overlay sysext ro,lowerdir=/run/a:/usr"));
+        assert!(views(
+            "/usr",
+            "overlay sysext ro,lowerdir+=/run/a,lowerdir+=/usr/"
+        ));
+        assert!(views(
+            "/etc",
+            "overlay overlay rw,lowerdir=/run/a,upperdir=/etc,workdir=/w"
+        ));
+        assert!(views("/a:b", "overlay o ro,lowerdir=/x:/a\\134:b"));
+        assert!(views("/home/bob", "ecryptfs /home/bob rw"));
+        assert!(!views(
+            "/usr",
+            "overlay sysext ro,lowerdir=/run/a:/usr/share"
+        ));
+        assert!(!views(
+            "/usr",
+            "overlay overlay rw,lowerdir=/run/a,workdir=/usr"
+        ));
+        assert!(!views("/home/bob", "ecryptfs /home/.ecryptfs/bob rw"));
+        assert!(!views("/", "tmpfs tmpfs rw"));
+        assert_eq!(lower_dirs(r"/a:/b\:c:/d\\e"), ["/a", "/b:c", r"/d\e"]);
     }
 
     /// kinoite44's mountinfo (B1): the /etc bind comes before /sysroot.

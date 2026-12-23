@@ -205,21 +205,35 @@ pub fn not_backed_up(
     zfs_tools: &Value,
     fstab: &[(&mounts::FstabEntry, Option<String>)],
 ) {
-    fn trim_slash(p: &str) -> &str {
-        let t = p.trim_end_matches('/');
-        if t.is_empty() && p.starts_with('/') {
-            "/"
-        } else {
-            t
-        }
-    }
-    let all_paths: Vec<String> = sources
-        .iter()
-        .map(|s| trim_slash(&s.path).to_string())
-        .collect();
+    let paths: Vec<String> = sources.iter().map(|s| s.path.clone()).collect();
     if only_disk {
         sources.retain(|s| s.device.is_some() || !s.source.starts_with("/dev/"));
     }
+    let fstab: Vec<String> = fstab.iter().map(|(e, _)| e.file.clone()).collect();
+    let stores = runtime_keystores(&paths, zfs_tools, &fstab);
+    sources.retain(|s| {
+        s.fstype == "zfs" || s.device.is_none() || !stores.iter().any(|p| p == trim_slash(&s.path))
+    });
+}
+
+/// PATH without its trailing slashes, `/` kept.
+fn trim_slash(p: &str) -> &str {
+    let t = p.trim_end_matches('/');
+    if t.is_empty() && p.starts_with('/') {
+        "/"
+    } else {
+        t
+    }
+}
+
+/// Of the mount points PATHS, the runtime stores of ZFS key files that
+/// `not_backed_up` leaves out: under /run, none of FSTAB's mount points, and
+/// the deepest of PATHS above a key file of a dataset of `ZFS_TOOLS`.
+pub(crate) fn runtime_keystores(
+    paths: &[String],
+    zfs_tools: &Value,
+    fstab: &[String],
+) -> Vec<String> {
     let keys: Vec<String> = zfs_tools
         .get("datasets")
         .and_then(Value::as_array)
@@ -237,28 +251,18 @@ pub fn not_backed_up(
         .filter(|k| k.starts_with('/') && !k.contains('\0') && !k.split('/').any(|c| c == ".."))
         .map(str::to_string)
         .collect();
-    let keystore_mounts: Vec<&str> = keys
-        .iter()
+    keys.iter()
         .filter_map(|k| {
-            all_paths
+            paths
                 .iter()
-                .map(String::as_str)
+                .map(|p| trim_slash(p))
                 .filter(|&p| p == "/" || k.starts_with(&format!("{p}/")))
                 .max_by_key(|p| p.len())
         })
-        .collect();
-    let in_fstab = |p: &str| {
-        fstab
-            .iter()
-            .any(|(e, _)| trim_slash(&e.file) == trim_slash(p))
-    };
-    sources.retain(|s| {
-        let p = trim_slash(&s.path);
-        let is_runtime_keystore = s.device.is_some()
-            && (p == "/run" || p.starts_with("/run/"))
-            && keystore_mounts.iter().any(|&m| m == p);
-        s.fstype == "zfs" || p == "/" || in_fstab(p) || !is_runtime_keystore
-    });
+        .filter(|&p| p == "/run" || p.starts_with("/run/"))
+        .filter(|&p| !fstab.iter().any(|f| trim_slash(f) == p))
+        .map(str::to_string)
+        .collect()
 }
 
 /// A ZFS dataset mounted at more than one path, its whole tree each time

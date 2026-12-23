@@ -14,6 +14,7 @@ pub(crate) mod boot;
 pub(crate) mod bootcode;
 pub mod bugreport;
 pub mod bytes;
+pub(crate) mod covered;
 // D9 (RustAudit1): the parsers fed truncated and bit-flipped samples.
 #[cfg(test)]
 mod d9;

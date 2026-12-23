@@ -21,6 +21,7 @@ mod zfs;
 use btrfs::btrfs_json;
 pub(crate) use btrfs::{Record, btrfs_allocation, top_level_json};
 pub use btrfs::{btrfs_reachable_path, parse_btrfs_qgroups, parse_btrfs_subvol_line};
+pub(crate) use sources::runtime_keystores;
 pub use sources::{
     BackupSource, MountHint, backup_sources, not_backed_up, unmatched_fstab, zfs_mounted_twice,
 };
@@ -3808,6 +3809,7 @@ pub fn build_with(
         sys.warn(w);
     }
     idle_pool_warnings(sys, None, &out);
+    crate::covered::warn(sys, &mountinfo, &layout_mounts, &mut out);
     out.put("warnings", sys.warnings());
     out
 }

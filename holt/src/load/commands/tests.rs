@@ -5525,10 +5525,21 @@ impl FakeBtrfs {
     }
 }
 
-/// The format stage's commands that make the subvolumes SUBS, each (ID,
-/// path, the ID it is a snapshot of or 0), of the btrfs `bios_mbr` has:
-/// every one of them there (`--btrfs-snapshots copy`), / on @.
-fn subvolume_cmds(subs: &[(u64, String, u64)]) -> (String, Vec<Cmd>) {
+/// Subvolumes in ID order, from 256 (PATH=ORIGIN: a snapshot): each (ID,
+/// path, the ID it is a snapshot of or 0).
+fn subvolumes(made: &str) -> Vec<(u64, String, u64)> {
+    let mut subs: Vec<(u64, String, u64)> = Vec::new();
+    for (id, s) in (256..).zip(made.split(' ')) {
+        let (p, of) = s.split_once('=').unwrap_or((s, ""));
+        let of = subs.iter().find(|(_, q, _)| q == of).map_or(0, |o| o.0);
+        subs.push((id, p.to_string(), of));
+    }
+    subs
+}
+
+/// The plan of `bios_mbr` with SUBS (`subvolumes`) in its btrfs, / on ROOT,
+/// and @/.snapshots, if it is one of them, at /.snapshots.
+fn subvolume_plan(subs: &[(u64, String, u64)], root: &str, args: &[&str]) -> Built {
     let list: Vec<String> = subs
         .iter()
         .map(|(id, p, of)| {
@@ -5539,11 +5550,20 @@ fn subvolume_cmds(subs: &[(u64, String, u64)]) -> (String, Vec<Cmd>) {
     let one = r#"{"id": 256, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "properties": {"compression": "zstd"}}"#;
     let j = sample::bios_mbr();
     assert!(j.contains(one) && j.contains("subvol=@rootfs"));
-    let j = j
-        .replace(one, &list.join(", "))
-        .replace("subvol=@rootfs", "subvol=@");
-    let b = built_from(&j, &["--btrfs-snapshots", "copy"]);
+    let line = j.lines().find(|l| l.contains("subvol=@rootfs")).unwrap();
+    let mut lines = line.replace("@rootfs", root);
+    if subs.iter().any(|s| s.1 == "@/.snapshots") {
+        let at = |s: &str| s.replace(r#""file": "/""#, r#""file": "/.snapshots""#);
+        lines = format!("{lines}\n{}", at(line).replace("@rootfs", "@/.snapshots"));
+    }
+    let j = j.replace(line, &lines).replace(one, &list.join(", "));
+    let b = built_from(&j, args);
     assert!(b.problems.is_empty(), "{:?}", b.problems);
+    b
+}
+
+/// The format stage's commands of the plan B that make the subvolumes.
+fn subvolume_cmds(b: &Built) -> (String, Vec<Cmd>) {
     let top = format!("{RUN_DIR}/btrfs/b7b7b7b7-0000-4000-8000-000000000003");
     let is = |c: &Cmd, tool: &str| {
         c.argv.first().is_some_and(|t| t == tool) && c.argv.last() == Some(&top)
@@ -5565,8 +5585,7 @@ fn subvolume_cmds(subs: &[(u64, String, u64)]) -> (String, Vec<Cmd>) {
 /// nested in it is made once that is gone, and only that is removed.
 #[test]
 fn a_subvolume_nested_in_a_snapshot_finds_its_place() {
-    // Subvolumes in ID order, from 256 (PATH=ORIGIN: a snapshot), and what
-    // is removed.
+    // The subvolumes, and what is removed.
     let cases = [
         (
             "nested in the origin when the snapshot was taken",
@@ -5611,13 +5630,10 @@ fn a_subvolume_nested_in_a_snapshot_finds_its_place() {
         ),
     ];
     for (what, made, removed) in cases {
-        let mut subs: Vec<(u64, String, u64)> = Vec::new();
-        for (id, s) in (256..).zip(made.split(' ')) {
-            let (p, of) = s.split_once('=').unwrap_or((s, ""));
-            let of = subs.iter().find(|(_, q, _)| q == of).map_or(0, |o| o.0);
-            subs.push((id, p.to_string(), of));
-        }
-        let (top, cmds) = subvolume_cmds(&subs);
+        let subs = subvolumes(made);
+        // Every one of them made there.
+        let b = subvolume_plan(&subs, "@", &["--btrfs-snapshots", "copy"]);
+        let (top, cmds) = subvolume_cmds(&b);
         let mut fs = FakeBtrfs::new();
         for c in &cmds {
             fs.run(c, &top)
@@ -5691,7 +5707,8 @@ fn any_history_of_subvolumes_is_made_again() {
             .into_iter()
             .map(|(id, p)| (id, p, of.get(&id).copied().unwrap_or(0)))
             .collect();
-        let (top, cmds) = subvolume_cmds(&subs);
+        let b = subvolume_plan(&subs, "@", &["--btrfs-snapshots", "copy"]);
+        let (top, cmds) = subvolume_cmds(&b);
         let mut made = FakeBtrfs::new();
         for c in &cmds {
             made.run(c, &top)
@@ -5703,6 +5720,192 @@ fn any_history_of_subvolumes_is_made_again() {
             "history {seed}\n{}",
             text(&cmds)
         );
+    }
+}
+
+/// The programs the restore stage's scripts run, over a btrfs of plain
+/// directories below T: a subvolume has mode 1755, and the empty directory a
+/// snapshot has where one is nested in its origin 555, so that nothing can be
+/// made in it.  A step that changes something fails if T/left is down to 1.
+fn sh_btrfs(t: &std::path::Path) -> String {
+    let d = t.display();
+    let step = format!(
+        r#"n=$(cat {d}/left); [ "$n" = 0 ] || echo $((n - 1)) >{d}/left
+[ "$n" != 1 ] || {{ echo "cut off: $*" >&2; exit 1; }}"#
+    );
+    let btrfs = format!(
+        r#"case "$1 $2" in
+"subvolume show") echo "Parent UUID: 3f2a0c4e-0000-4000-8000-000000000001"; exit ;;
+"inspect-internal rootid") echo 300; exit ;;
+esac
+{step}
+can() {{ [ ! -e "$1" ] || {{ echo "ERROR: $1 exists" >&2; exit 1; }}
+    [ "$(/usr/bin/stat -c %a "$(dirname "$1")")" != 555 ] || {{ echo "ERROR: Could not create subvolume $1: Inappropriate ioctl for device" >&2; exit 1; }}; }}
+case "$1 $2" in
+"subvolume create") can "$3"; mkdir -m 1755 "$3" ;;
+"subvolume snapshot") can "$4"; cp -a "$3" {d}/new && mv {d}/new "$4" || exit
+    find "$4" -mindepth 1 -type d -perm 1755 -prune | while read -r n; do
+        rm -rf "$n"; mkdir -m 555 "$n"
+    done ;;
+"subvolume delete") shift 3; rm -rf "$@" ;;
+"subvolume sync") ;;
+*) echo "fake btrfs: unexpected: $*" >&2; exit 2 ;;
+esac"#
+    );
+    let stat = r#"[ "$1 $2" = "-c %i" ] || exec /usr/bin/stat "$@"
+case $(/usr/bin/stat -c %a "$3") in 1755) echo 256 ;; 555) echo 2 ;; ?*) echo 999 ;; esac"#;
+    // The backup has every directory but "gone".
+    let archiver = format!("{step}\nfor to; do :; done\nrmdir \"$to/gone\" 2>/dev/null || :");
+    let programs = [
+        ("btrfs", btrfs),
+        ("stat", stat.into()),
+        ("rustic-bko", archiver),
+        ("bko-holt-fake", step),
+    ];
+    fakes(t, &programs)
+}
+
+/// QA 23: a subvolume nested in a shared snapshot, below where what that is
+/// a snapshot of has one nested, and a shared snapshot that goes there
+/// itself: the empty directory btrfs leaves goes first.  The plan's commands
+/// are run by sh, and run again after each of the restore's failed once.
+#[test]
+fn a_subvolume_nested_in_a_shared_snapshot_finds_its_place() {
+    // The subvolumes (N is /.snapshots/N/snapshot; / is on 9, or else on @),
+    // and what is removed.
+    let cases = [
+        (
+            "below where the root has one nested",
+            "@ @/.snapshots 5 5/v/l/d/a 9=5 9/v/l/d",
+            "v/l/d",
+        ),
+        (
+            "two there, and one deeper",
+            "@ @/.snapshots 5 5/v/a 5/v/b 5/v/c/d 9=5 9/v",
+            "v",
+        ),
+        (
+            "where the root has such a directory itself",
+            "@ @/.snapshots @/v 5 5/v/a 9=@",
+            "v",
+        ),
+        (
+            "where the snapshot made before it has one",
+            "@ @/.snapshots 5 7 7/v/a 9=5 9/v",
+            "v",
+        ),
+        (
+            "where that had one, until its restore",
+            "@ @/.snapshots 5 7 7/gone/a 9=5 9/gone",
+            "gone",
+        ),
+        (
+            "in a nested one, made as a snapshot of the root's",
+            "@ @/.snapshots 5 5/e 5/e/x/a 9=5 9/e 9/e/x",
+            "e/x",
+        ),
+        (
+            "at the place itself, as ever",
+            "@ @/.snapshots 5 5/v/a 9=5 9/v/a",
+            "",
+        ),
+        (
+            "the shared snapshot itself, below where one was nested",
+            "@old @old/v @=@old @/v/s=@ @/v/t=@",
+            "@/v",
+        ),
+        (
+            "above where one was",
+            "@old @old/v/s/t @=@old @/v/s=@",
+            "@/v/s/t",
+        ),
+        (
+            "at the place itself, as ever",
+            "@old @old/v @=@old @/v=@",
+            "",
+        ),
+    ];
+    let slot = |p: &str| match p.strip_prefix(['5', '7', '9']) {
+        Some(rest) => format!("@/.snapshots/{}/snapshot{rest}", &p[..1]),
+        None => p.to_string(),
+    };
+    let exe = std::env::current_exe().unwrap().display().to_string();
+    for (what, made, removed) in cases {
+        let root = slot(if made.contains('9') { "9" } else { "@" });
+        let made = made.split(' ').map(|s| {
+            let paths: Vec<String> = s.split('=').map(slot).collect();
+            paths.join("=")
+        });
+        let subs = subvolumes(&made.collect::<Vec<_>>().join(" "));
+        let b = subvolume_plan(&subs, &root, &["--repo", "/srv/repo"]);
+        let (top, format) = subvolume_cmds(&b);
+        // What the restore stage does while the top level is mounted.
+        let cmds = b.stage(Stage::Restore);
+        let at = |tool: &str| {
+            let is = |c: &Cmd| c.argv.last() == Some(&top) && c.argv[0] == tool;
+            cmds.iter().position(is).unwrap()
+        };
+        let restore = &cmds[at("mount") + 1..at("umount")];
+
+        let t = crate::testutil::TempDir::new("shared-nested");
+        let d = t.path().display().to_string();
+        let here = |s: &str| {
+            let s = s.replace(&exe, "bko-holt-fake");
+            s.replace(RUN_DIR, &format!("{d}/run"))
+        };
+        // Where the shared snapshots go.
+        let places = restore.iter().filter_map(|c| c.argv.get(2));
+        let places = places.filter_map(|c| c.strip_prefix("d=")?.split(';').next());
+        let places: Vec<String> = places.map(here).collect();
+        let script = |cmds: &[Cmd]| format!("set -e\n{}", here(&text(cmds)));
+        let (format, restore, top) = (script(&format), script(restore), here(&top));
+        let bin = sh_btrfs(t.path());
+        let (tmp, left) = (t.path().join("tmp"), t.path().join("left"));
+        let run = |script: &str, cut: usize| {
+            std::fs::write(&left, cut.to_string()).unwrap();
+            let out = run_script(script, &bin, t.path(), &tmp, None);
+            let said = String::from_utf8_lossy(&out.stderr).into_owned();
+            (out.status.success(), said)
+        };
+        let restored = |cut| {
+            // The main restore makes a directory in each's place.
+            for p in &places {
+                if let Err(e) = std::fs::create_dir_all(p) {
+                    return (false, format!("{p}: {e}"));
+                }
+            }
+            run(&restore, cut)
+        };
+        let mut want: Vec<&str> = subs.iter().map(|s| s.1.as_str()).collect();
+        want.sort_unstable();
+        let find = format!("cd {top}; find . -type d -perm 1755 | sed 's,^./,,' | LC_ALL=C sort");
+        for cut in 0.. {
+            let _ = std::fs::remove_dir_all(&top);
+            std::fs::create_dir_all(&top).unwrap();
+            let (ok, e) = run(&format, 0);
+            assert!(ok, "{what}: {e}\n{format}");
+            let (mut ok, mut e) = restored(cut);
+            if cut > 0 {
+                let left = std::fs::read_to_string(&left).unwrap();
+                assert_eq!(ok, left.trim() != "0", "{what}: {cut}: {e}");
+                if ok {
+                    assert!(cut > 3, "{what}: only {cut} steps");
+                    break;
+                }
+                (ok, e) = restored(0);
+            }
+            assert!(ok, "{what}, cut {cut}: {e}\n{restore}");
+            let there = run_script(&find, "", t.path(), &tmp, None).stdout;
+            let there = String::from_utf8(there).unwrap();
+            assert_eq!(there.lines().collect::<Vec<_>>(), want, "{what}, cut {cut}");
+        }
+        let early = format.lines().filter_map(|l| l.strip_prefix("rmdir "));
+        let early = early.map(|p| p[top.len() + 1..].trim_end());
+        let late = restore.split("rmdir \"$d\"/").skip(1);
+        let late = late.filter_map(|s| s.split(';').next());
+        let gone: BTreeSet<&str> = early.chain(late).collect();
+        let gone: Vec<&str> = gone.into_iter().collect();
+        assert_eq!(gone.join(" "), removed, "{what}\n{format}{restore}");
     }
 }
 
@@ -6979,6 +7182,7 @@ fn leap16_uefi_grub_through_shim() {
         mount_points: vec![],
         fam: None,
         btrfs: BTreeMap::new(),
+        nesting: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
         be_mounts: vec![],
@@ -9612,6 +9816,7 @@ fn zfs_create_time_properties() {
         mount_points: vec![],
         fam: None,
         btrfs: BTreeMap::new(),
+        nesting: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
         be_mounts: vec![],
@@ -10429,6 +10634,7 @@ fn vg_plan_fitted(vg: &Value, fitted: &[&str]) -> (Vec<String>, Vec<Cmd>) {
         mount_points: vec![],
         fam: None,
         btrfs: BTreeMap::new(),
+        nesting: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
         be_mounts: vec![],

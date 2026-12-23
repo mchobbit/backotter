@@ -348,12 +348,12 @@ impl SetupHost for Test {
 
 /// `run::run`, one at a time: `status` tells which run is going on by the
 /// `run.log` its process has open, and these tests are all one process.
-fn a_run(t: &mut Test, o: &Options, rep: &mut Report) -> Result<usize, Stop> {
+fn a_run(t: &mut Test, o: Options, rep: &mut Report) -> Result<usize, Stop> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _one = ONE
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    run::run(t, o, rep)
+    run::run(t, &o, rep)
 }
 
 fn answers(tp: &Path, name: &str, extra: &str) -> PathBuf {
@@ -746,7 +746,7 @@ fn whole_setup() {
     let mut rep = Report::default();
     let r = a_run(
         &mut t,
-        &Options {
+        Options {
             dry_run: false,
             no_stick: false,
         },
@@ -1067,7 +1067,7 @@ fn a_partition_on_the_system_disk_left_out() {
     let mut rep = Report::default();
     let r = a_run(
         &mut t,
-        &Options {
+        Options {
             dry_run: true,
             no_stick: true,
         },
@@ -1090,7 +1090,8 @@ fn a_partition_on_the_system_disk_left_out() {
     let (d, rep) = set_up(&mut t, &again, false);
     d.unwrap();
     assert!(config(&t).left_out.is_empty());
-    let gone = "config.json left out the file system with UUID 01D8A2B3C4D5E6F7: it is no longer left out";
+    let gone =
+        "config.json left out the file system with UUID 01D8A2B3C4D5E6F7: it is no longer left out";
     assert!(rep.said.iter().any(|l| l == gone), "{:?}", rep.said);
 }
 
@@ -1348,7 +1349,7 @@ fn whole_setup_with_a_rest_login() {
         dry_run: false,
         no_stick: false,
     };
-    let r = a_run(&mut t, &o, &mut rep);
+    let r = a_run(&mut t, o, &mut rep);
     assert_eq!(
         run::decide::exit_of(&r),
         Exit::Checked,
@@ -1565,7 +1566,7 @@ fn a_layout_load_would_refuse() {
     let mut rep = Report::default();
     let r = a_run(
         &mut t,
-        &Options {
+        Options {
             dry_run: false,
             no_stick: true,
         },

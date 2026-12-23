@@ -177,12 +177,7 @@ impl<'a> Setup<'a> {
     pub fn left_out_lines(&self) -> Vec<String> {
         self.left_out
             .iter()
-            .map(|l| {
-                format!(
-                    "{} is left out: a restore doesn't bring it back",
-                    l.shown()
-                )
-            })
+            .map(|l| format!("{} is left out: a restore doesn't bring it back", l.shown()))
             .collect()
     }
 }

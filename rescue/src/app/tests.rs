@@ -61,6 +61,13 @@ struct Seen {
     password_files: Vec<(PathBuf, u32)>,
     reachable: VecDeque<bool>,
     layouts: Vec<String>,
+    /// The layout on the console, by ckbcomp's arguments for the map
+    /// loadkeys loaded last; `half` after a loadkeys that failed.
+    console: String,
+    /// The layouts, by those arguments, ckbcomp can't compile, and those
+    /// loadkeys fails on half way.
+    no_compile: Vec<&'static str>,
+    no_load: Vec<&'static str>,
     /// bko-holt isn't found for this many lookups (then it is: the
     /// shell fixed PATH).
     holt_hidden: usize,
@@ -542,8 +549,13 @@ impl Fake {
                 ok(fixture(&format!("rustic/{}/{call}/stdout", self.rustic)))
             }
             "ckbcomp" => {
-                self.seen.borrow_mut().layouts.push(a.join(" "));
-                ok(b"keymaps 0-127\n".to_vec())
+                let x = a.join(" ");
+                let mut seen = self.seen.borrow_mut();
+                seen.layouts.push(x.clone());
+                if seen.no_compile.contains(&x.as_str()) {
+                    return Output { code: Some(1), stderr: b"Couldn't find file \"symbols/x\"\n".to_vec(), ..Output::default() };
+                }
+                ok(format!("# {x}\nkeymaps 0-127\n").into_bytes())
             }
             "mount" if a.iter().any(|x| x.starts_with("ro")) => panic!("a read-only mount of the stick: bko-holt stick --copy gives the layout"),
             "mount" if self.seen.borrow().mount_fails => Output { code: Some(32), stderr: b"mount: /x: can't read superblock on /dev/sdd3.\n".to_vec(), ..Output::default() },
@@ -565,7 +577,17 @@ impl Fake {
                 }
                 ok(Vec::new())
             }
-            "loadkeys" => ok(Vec::new()),
+            "loadkeys" => {
+                let map = fs::read_to_string(&a[0]).unwrap();
+                let x = map.lines().next().and_then(|l| l.strip_prefix("# ")).unwrap();
+                let mut seen = self.seen.borrow_mut();
+                if seen.no_load.contains(&x) {
+                    seen.console = "half".into();
+                    return Output { code: Some(1), stderr: b"KDSKBENT: Invalid argument\n".to_vec(), ..Output::default() };
+                }
+                seen.console = x.to_string();
+                ok(Vec::new())
+            }
             "gzip" => {
                 let f = PathBuf::from(a.last().unwrap());
                 let mut gz = b"gzip:".to_vec();
@@ -903,6 +925,10 @@ impl Ui for Shots {
             }
         }
         a
+    }
+    fn radio_live(&mut self, d: &Radio, moved: &mut dyn FnMut(usize)) -> Answer<usize> {
+        self.inner.moves.pop_front().unwrap_or_default().into_iter().for_each(moved);
+        self.radio(d)
     }
     fn input(&mut self, d: &Input) -> Answer<String> {
         self.shot(d.chrome.title.as_str(), Dialog::input(d));
@@ -1609,6 +1635,108 @@ fn the_keyboard_offer_and_the_keyboard_screen() {
     let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Quit]]));
     t.app.run(&mut ui);
     assert!(ui.flat("The backup password", 0).contains("lovelace's backup names German (de, nodeadkeys): set it by hand"));
+}
+
+const L_US: &str = "-layout us";
+const L_DE: &str = "-layout de";
+const L_FR: &str = "-layout fr";
+/// Their rows on the Keyboard screen while US is set and no machine chosen.
+const R_US: usize = 0;
+const R_DE: usize = 2;
+const R_FR: usize = 4;
+
+/// The Keyboard screen from Machine, with US set, ckbcomp failing on
+/// NO_COMPILE's layouts and loadkeys on NO_LOAD's: the focus over MOVES,
+/// then REPLIES, from the Keyboard screen on.
+fn keyboard_tried(no_compile: &[&'static str], no_load: &[&'static str], moves: &[&[usize]], replies: &[Reply]) -> (T, Shots) {
+    let mut t = tt("stick-three", "lovelace");
+    {
+        let mut s = t.seen.borrow_mut();
+        s.console = L_US.into();
+        s.no_compile = no_compile.to_vec();
+        s.no_load = no_load.to_vec();
+    }
+    let mut ui = Shots::new(script(&[&start(), &[B(B_KEYBOARD)], replies, &[Reply::Quit]]));
+    ui.inner.moves = moves.iter().map(|m| m.to_vec()).collect();
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    (t, ui)
+}
+
+/// QA 35: a layout that can't be loaded leaves the one there was, whatever
+/// the focus loaded on its way there.
+#[test]
+fn a_layout_that_fails_leaves_the_one_there_was() {
+    let failed = "French (AZERTY) (fr) couldn't be loaded, so the keyboard is as it was.";
+    for (no_compile, no_load, moves) in [
+        // German loaded on the way, French not even compiled.
+        (&[L_FR][..], &[][..], &[1, R_DE, 3, R_FR][..]),
+        // French's keys loaded in part, with or without German before.
+        (&[][..], &[L_FR][..], &[1, R_DE, 3, R_FR][..]),
+        (&[][..], &[L_FR][..], &[][..]),
+    ] {
+        let (t, ui) = keyboard_tried(no_compile, no_load, &[moves], &[Pick(R_FR), P]);
+        let m = ui.flat("The layout didn't load", 0);
+        assert!(m.contains(failed), "{m}");
+        assert_eq!(t.seen.borrow().console, L_US, "as the message says: {no_compile:?} {no_load:?} {moves:?}");
+        assert_eq!(t.app.keyboard.set, Xkb::of(&keyboard::US));
+        assert!(ui.flat("Which machine is this?", 1).contains("Keyboard: English (US)."));
+    }
+    // Nothing loaded before it: nothing to put back.
+    let (t, _) = keyboard_tried(&[L_FR], &[], &[&[]], &[Pick(R_FR), P]);
+    assert_eq!(t.seen.borrow().layouts, [L_FR]);
+    // The offer's layout, loaded in part.
+    let stick = german_stick();
+    let mut t = t_with("stick-three", "lovelace", LINUX, false, |f| f.stick = Some(stick));
+    t.seen.borrow_mut().no_load = vec!["-layout de -variant nodeadkeys"];
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), Reply::Yes, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert!(ui.flat("The layout didn't load", 0).contains("so the keyboard is as it was."));
+    assert_eq!(t.seen.borrow().console, L_US);
+    assert!(ui.flat("The backup password", 0).contains("Keyboard: English (US)."));
+}
+
+/// QA 35: the one there was can't be loaded either: the message says which
+/// one the keyboard has, or that it isn't known, and so do the screens.
+#[test]
+fn a_layout_that_cant_be_put_back_is_said() {
+    // German is what is left, after OK on French and after Back.
+    for (replies, name) in [(&[Pick(R_FR), P][..], "French (AZERTY) (fr)"), (&[Back, P][..], "English (US)")] {
+        let (t, ui) = keyboard_tried(&[L_FR, L_US], &[], &[&[R_DE, R_FR]], replies);
+        let m = ui.flat("The layout didn't load", 0);
+        assert!(m.contains(&format!("{name} couldn't be loaded, and the keyboard isn't as it was: it is set to German (de) now.")), "{m}");
+        assert_eq!(t.seen.borrow().console, L_DE);
+        assert_eq!(t.app.keyboard.set, Xkb { layout: "de".into(), variant: None });
+        assert!(ui.flat("Which machine is this?", 1).contains("Keyboard: German (de)."));
+    }
+    // French's keys loaded in part: not known, until a layout loads.
+    let (t, ui) = keyboard_tried(&[L_US], &[L_FR], &[&[R_DE]], &[Pick(R_FR), P]);
+    let m = ui.flat("The layout didn't load", 0);
+    assert!(m.contains("French (AZERTY) (fr) couldn't be loaded, and the keyboard isn't as it was: it is set to an unknown layout now."), "{m}");
+    assert_eq!(t.seen.borrow().console, "half");
+    assert!(ui.flat("Which machine is this?", 1).contains("Keyboard: an unknown layout."));
+    let (t, ui) = keyboard_tried(&[L_US], &[L_FR], &[&[R_DE], &[]], &[Pick(R_FR), P, B(B_KEYBOARD), Pick(R_DE)]);
+    let kb = ui.text("Keyboard layout", 1);
+    assert!(kb.contains("(*) us              English (US)") && !kb.contains("unknown"), "{kb}");
+    assert_eq!((t.seen.borrow().console.as_str(), t.app.keyboard.set.name().as_str()), (L_DE, "German (de)"));
+    assert!(ui.flat("Which machine is this?", 2).contains("Keyboard: German (de)."));
+    // Back then keeps what the focus loaded: there is nothing to go back to.
+    let (t, ui) = keyboard_tried(&[L_US], &[L_FR], &[&[R_DE], &[R_DE]], &[Pick(R_FR), P, B(B_KEYBOARD), Back]);
+    assert_eq!(ui.titles().iter().filter(|x| *x == "The layout didn't load").count(), 1);
+    assert_eq!((t.seen.borrow().console.as_str(), t.app.keyboard.set.name().as_str()), (L_DE, "German (de)"));
+}
+
+/// Back and Esc put the layout there was back, as before; R_US by itself
+/// is loaded again, even though it is the one set.
+#[test]
+fn back_from_the_keyboard_screen_puts_the_layout_back() {
+    let (t, ui) = keyboard_tried(&[], &[], &[&[1, R_DE]], &[Back]);
+    assert_eq!(t.seen.borrow().layouts, ["-layout de -variant nodeadkeys", L_DE, L_US]);
+    assert_eq!((t.seen.borrow().console.as_str(), t.app.keyboard.set.name().as_str()), (L_US, "English (US)"));
+    assert!(ui.flat("Which machine is this?", 1).contains("Keyboard: English (US)."));
+    let (t, _) = keyboard_tried(&[], &[], &[&[]], &[Pick(R_US)]);
+    assert_eq!(t.seen.borrow().layouts, [L_US]);
 }
 
 #[test]

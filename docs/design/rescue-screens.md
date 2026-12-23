@@ -561,6 +561,11 @@ longer the first screen (it was step 1 of `ui.md`'s "Screens").
   field tests it.  What's typed there is thrown away.  OK keeps it; Back
   and Esc put back the layout there was, and both return to the screen
   that opened this one.
+- A layout that can't be loaded leaves the one there was too, here and at
+  both offers: it is loaded again when the console has another by then.
+  When that fails as well, the message and the keyboard lines name the
+  layout the keyboard has now, or say "an unknown layout": a `loadkeys`
+  that failed may have changed some of the keys.
 - Rows are XKB names (layout and variant), the same names the dump
   records.  The Linux stick compiles any of them with `ckbcomp | loadkeys`;
   the BSD and illumos sticks use their mapping table, and a row it can't

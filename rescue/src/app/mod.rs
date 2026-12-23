@@ -2054,13 +2054,47 @@ impl App {
         let out = wait(self.sys.start(c), &mut *self.sys);
         sys::wipe_file(&map);
         if out.code != Some(0) {
+            // It may have changed some of the keys before it failed.
+            if out.not_started.is_none() {
+                self.keyboard.loaded = Xkb::unknown();
+            }
             return Err(first_line(&out));
         }
+        self.keyboard.loaded = x.clone();
         Ok(())
     }
 
+    /// The layout set loaded again, when the console has another: one the
+    /// Keyboard screen tried, or part of one.  Err: it couldn't be, and
+    /// the layout set is now what the console has (`Xkb::unknown` when
+    /// that isn't known).
+    fn layout_back(&mut self) -> Result<(), String> {
+        let set = self.keyboard.set.clone();
+        if self.keyboard.loaded == set {
+            return Ok(());
+        }
+        // Not known, it can't be loaded again: the one tried stays.
+        let r = if set == Xkb::unknown() { Ok(()) } else { self.set_layout(&set) };
+        if self.keyboard.loaded != set {
+            self.keyboard.set = self.keyboard.loaded.clone();
+            self.keyboard.from = keyboard::From::Default;
+        }
+        r
+    }
+
+    /// X couldn't be loaded, for WHY: the layout there was is put back.
     fn layout_failed(&mut self, ui: &mut dyn Ui, x: &Xkb, why: String) -> Go {
-        let text = format!("{}\n\n{}", s::layout_failed(&x.name()), Clean::line(&why, cap::LOG_LINE).as_str());
+        let was = self.keyboard.set.clone();
+        let _ = self.layout_back();
+        self.layout_said(ui, x, &was, &why)
+    }
+
+    /// X didn't load, for WHY: the keyboard is as it was (WAS), or is set
+    /// to another layout now.
+    fn layout_said(&self, ui: &mut dyn Ui, x: &Xkb, was: &Xkb, why: &str) -> Go {
+        let now = &self.keyboard.set;
+        let what = if now == was { s::layout_failed(&x.name()) } else { s::layout_not_back(&x.name(), &now.name()) };
+        let text = format!("{what}\n\n{}", Clean::line(why, cap::LOG_LINE).as_str());
         let m = Message::new(Chrome::ours(s::SCR_KEYBOARD, s::LAYOUT_FAILED_TITLE), Clean::text(&text, cap::PROBLEM));
         match ui.message(&m) {
             Answer::Ok(()) => Go::Stay,
@@ -2072,6 +2106,7 @@ impl App {
     /// the machine's own, then the rest.
     pub(crate) fn layout_rows(&self) -> Vec<(Xkb, Option<String>)> {
         let mut v: Vec<(Xkb, Option<String>)> = vec![(self.keyboard.set.clone(), None)];
+        v.retain(|(x, _)| *x != Xkb::unknown());
         if let Some(m) = self.chosen() {
             let whose = s::whose(m.name().as_str());
             let mut own: Vec<Xkb> = keyboard::canonical(m.keyboard.as_ref()).into_iter().collect();
@@ -2112,9 +2147,7 @@ impl App {
         let a = {
             let mut moved = |i: usize| {
                 if let Some((x, _)) = rows.get(i) {
-                    if self.set_layout(x).is_ok() {
-                        tried = Some(x.clone());
-                    }
+                    tried = self.set_layout(x).is_ok().then(|| x.clone());
                 }
             };
             ui.radio_live(&r, &mut moved)
@@ -2136,12 +2169,10 @@ impl App {
             }
             a => {
                 // Back and Esc: the layout there was.
-                if tried.is_some() && tried.as_ref() != Some(&before) {
-                    let _ = self.set_layout(&before);
-                }
-                match a {
-                    Answer::Back => Go::Stay,
-                    a => Go::of(a),
+                match (a, self.layout_back()) {
+                    (Answer::Back, Err(e)) => self.layout_said(ui, &before, &before, &e),
+                    (Answer::Back, Ok(())) => Go::Stay,
+                    (a, _) => Go::of(a),
                 }
             }
         }

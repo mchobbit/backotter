@@ -324,6 +324,11 @@ pub const LAYOUT_FAILED_TITLE: &str = "The layout didn't load";
 pub fn layout_failed(name: &str) -> String {
     format!("{name} couldn't be loaded, so the keyboard is as it was.")
 }
+/// The layout there was couldn't be put back either: NOW is what the
+/// keyboard has (`Xkb::unknown`'s name when that isn't known).
+pub fn layout_not_back(name: &str, now: &str) -> String {
+    format!("{name} couldn't be loaded, and the keyboard isn't as it was: it is set to {now} now.  Pick a layout again, and try its keys, before you type a password.")
+}
 
 // ---- Recovery key ----
 pub const RECOVERY_TITLE: &str = "Recovery key";
@@ -2112,6 +2117,7 @@ mod tests {
             headers_failed("x"),
             layout_from_stick("20 Nov 2026 03:00 CET"),
             snap_layout_failed("x"),
+            layout_not_back("French (AZERTY) (fr)", "an unknown layout"),
             layout_missing_since("1 Dec 2026 03:00 CET"),
             left_out_why(Some("stick_full"), Some(20 << 20), false),
             left_out_why(Some("system_too_big"), Some(70 << 20), false),

@@ -91,6 +91,13 @@ impl Xkb {
         Xkb { layout: l.layout.to_string(), variant: l.variant.map(str::to_string) }
     }
 
+    /// The console's when it isn't known: a `loadkeys` that failed may
+    /// have changed some of the keys.  No row of the table, so it is never
+    /// offered, loaded or equal to one that is; its name reads as theirs.
+    pub fn unknown() -> Xkb {
+        Xkb { layout: "an unknown layout".to_string(), variant: None }
+    }
+
     /// The table's row, if it has one.
     pub fn row(&self) -> Option<&'static Layout> {
         LAYOUTS.iter().find(|r| r.layout == self.layout && r.variant == self.variant.as_deref())
@@ -339,6 +346,9 @@ pub fn moved_chars(there: &[Xkb], pass: &[u8]) -> Moved {
 pub struct Keyboard {
     pub set: Xkb,
     pub from: From,
+    /// What the console has: `set`, but while the Keyboard screen tries
+    /// others, or a layout failed to load (`App::layout_back`).
+    pub loaded: Xkb,
     /// This stick can change the layout here (a screen console, with the
     /// tools).
     pub can_change: bool,
@@ -348,7 +358,7 @@ pub struct Keyboard {
 
 impl Keyboard {
     pub fn new(can_change: bool) -> Keyboard {
-        Keyboard { set: Xkb::of(&US), from: From::Default, can_change, offered: Vec::new() }
+        Keyboard { set: Xkb::of(&US), from: From::Default, loaded: Xkb::of(&US), can_change, offered: Vec::new() }
     }
 }
 
@@ -377,6 +387,8 @@ mod tests {
         assert_eq!(de.name(), "German (de, nodeadkeys)");
         assert_eq!(de.short(), "German");
         assert_eq!(Xkb { layout: "xx".into(), variant: None }.name(), "xx");
+        let not_known = Xkb::unknown();
+        assert_eq!((not_known.name(), not_known.short(), not_known.row()), ("an unknown layout".into(), "an unknown layout".into(), None));
         let kb = crate::json::parse(
             r#"{"canonical": {"layout": "de", "variant": "nodeadkeys", "from": "xkb"},
                 "desktop": [{"source": "kxkbrc", "layouts": [{"layout": "de", "variant": "nodeadkeys"}, {"layout": "us", "variant": null}]}]}"#,

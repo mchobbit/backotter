@@ -230,6 +230,10 @@ fn impossible_size(x: &Value, name: &str, units: (u64, u64)) -> Option<String> {
                 .as_array()
                 .is_some_and(|a| a.iter().any(|s| s.as_u64().is_some_and(|n| past(n, extent))));
         }
+        // A GPT header's fields of 32 bits (sfdisk's table-length).
+        if matches!(k, "entry_count" | "entry_size") {
+            return n(k).is_some_and(|n| n > u64::from(u32::MAX));
+        }
         let each = match k {
             "start_lba" | "end_lba" | "sectors" => sector,
             "start_extent" | "extent_count" | "pe_count" => extent,
@@ -1450,6 +1454,11 @@ mod tests {
                 r#"{{"btrfs": [{{"uuid": "u", "subvolumes": [{{"id": {id}, "path": "<FS_TREE>/@"}}]}}]}}"#
             )
         };
+        let gpt = |k: &str, n: u64| {
+            format!(
+                r#"{{"disks": [{{"name": "vda", "partition_table": {{"type": "gpt", "{k}": {n}}}, "partitions": []}}]}}"#
+            )
+        };
         let fs = |blocks: u64| {
             format!(
                 r#"{{"dm_devices": [{{"name": "dm-0", "content": {{"type": "xfs", "block_size": 4096, "log_blocks": "{blocks}"}}}}]}}"#
@@ -1462,6 +1471,8 @@ mod tests {
             (fs(most / 4096), fs(u64::MAX), "dm-0: the layout gives log_blocks "),
             (stripe(most >> 22), stripe((most >> 22) + 1), "root: the layout gives stripes ["),
             (subvol(most), subvol(most + 1), "btrfs u: the layout gives subvolume <FS_TREE>/@ the ID 72057594037927937, "),
+            (gpt("entry_count", u32::MAX.into()), gpt("entry_count", 1 << 32), "vda: the layout gives entry_count 4294967296, "),
+            (gpt("entry_size", u32::MAX.into()), gpt("entry_size", 1 << 32), "vda: the layout gives entry_size 4294967296, "),
         ] {
             assert_eq!(with(&fine), None);
             let e = with(&not).unwrap();

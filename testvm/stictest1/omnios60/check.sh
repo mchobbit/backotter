@@ -101,14 +101,16 @@ rm -rf /mnt/bko-ram/$PREFIX
 
 out=()
 add() { out+=("$1 $2: $3"); }
-rtv() { grep -a '^roundtrip: ' "$L/rt-$1.log" 2>/dev/null | tail -n 1; }
+rtv() { grep -aE '^roundtrip: (PASS|FAIL)' "$L/rt-$1.log" 2>/dev/null | tail -n 1; }
 if [[ -f $L/boot.fail ]]; then add FAIL "guest boots" "$(cat $L/boot.fail) ($L/vm)"; fi
 # roundtrip.sh's sections, per need, across the four directions (and the
 # four restores again in a fresh boot, where the section exists there).
+declare -A JUDGED=()  # per run: the sections a need was judged by
 sect() {  # NEED SECTION-REGEX [again]
     local need=$1 re=$2 bad="" d v runs=$DIRS
     [[ ${3:-} == again ]] && runs="$DIRS $(for d in $DIRS; do echo -n "$d-again "; done)"
     for d in $runs; do
+        JUDGED[$d]+="${JUDGED[$d]:+|}$re"
         v=$(rtv $d)
         [[ -n $v ]] || { bad="$bad $d:no-verdict"; continue; }
         if [[ $v == "roundtrip: FAIL"* ]] && grep -qE "$re" <<<"${v#roundtrip: FAIL: }"; then
@@ -121,6 +123,8 @@ sect() {  # NEED SECTION-REGEX [again]
 sect "File contents, types, sizes, modes (set-id, sticky), owners incl. no-name, links, ns atime/mtime, symlinks and their times, FIFO, non-UTF-8 names, NFSv4 ACLs, system attributes, named attributes (main listing)" "compare \(" again
 sect "Creation times (crtime, unix.birthtime)" "creation times" again
 sect "Named attribute files' own owner, mode, times, ACL (illumos.xattr_meta)" "attribute files" again
+sect "A named attribute file's SID owner and group, where rustic restores (illumos.xattr_meta owner_sid, group_sid)" "attribute file's SID owner" again
+sect "Named attribute files' owners as the restore sets owners, where rustic restores (none under --no-ownership, by name with their file)" "as the restore sets owners"
 sect "SID owners and SID ACL entries (same boot, after idmap restart, and in a fresh boot)" "SID owners" again
 sect "System attributes cleared from a new file's default (noarchive, noav_modified)" "system attributes off" again
 sect "ZFS project IDs" "ZFS project" again
@@ -130,17 +134,29 @@ sect "Sparse file marked and restored with no more blocks" "sparse"
 sect "Restore over an existing, changed tree" "restore over an existing tree|replaced directory"
 sect "av_quarantined file: node without contents, warning, restored empty and quarantined" "av_quarantined"
 sect "idmap unreachable at restore (nobody, one warning per attribute) and at backup (one warning, numbers kept)" "idmap unreachable"
-sect "Backup and restore exit 0" "^backup|; backup|^restore$|; restore$|^restore;|; restore;"
+sect "Backup and restore exit 0" "^backup|; backup|^restore$|; restore$|^restore;|; restore;" again
 # Both tools' snapshots of the round trip's tree, node by node (rt_snapshots
 # in the cross directions).
 snapbad=""
 for d in restic-rustic rustic-restic; do
+    JUDGED[$d]+="|snapshot nodes"
     n=$(grep -ac '^== snapshot nodes of' "$L/rt-$d.log" 2>/dev/null)
     [[ ${n:-0} -ge 1 ]] || snapbad="$snapbad $d:not-run"
     v=$(rtv $d); [[ $v == *FAIL*"snapshot nodes"* ]] && snapbad="$snapbad $d:differ"
 done
 [[ -z $snapbad ]] && add PASS "Both tools' snapshots node-identical (roundtrip tree)" "rt_snapshots, restic->rustic and rustic->restic" ||
     add FAIL "Both tools' snapshots node-identical (roundtrip tree)" "${snapbad# }"
+# A section none of these needs looks for (one added to roundtrip.sh since) fails here, by its name.
+stray="" nl=$'\n'
+for d in $DIRS $(printf '%s-again ' $DIRS); do
+    v=$(rtv $d); [[ $v == "roundtrip: FAIL"* ]] || continue
+    v=${v#roundtrip: FAIL}; v=${v#: }
+    while IFS= read -r t; do
+        [[ -n $t ]] && grep -qE "${JUDGED[$d]}" <<<"$t" || stray="$stray $d:${t:-no reason given};"
+    done <<<"${v//; /$nl}"
+done
+[[ -z $stray ]] && add PASS "Nothing else failed in roundtrip.sh" "no section failed that no need above looks for" ||
+    add FAIL "Nothing else failed in roundtrip.sh" "${stray# }"
 # extra.sh
 ex() { grep -a "^R $1 " "$L/extra.log" 2>/dev/null | head -n 1 | cut -d' ' -f3-; }
 exk() {  # NEED KEY...

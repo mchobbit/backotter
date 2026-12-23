@@ -16,7 +16,9 @@ one that didn't come back whole says nothing of the needs it doesn't name.  Arch
 check.sh reads the faults from the guest's log.
 FatRecords: chimera-uefi's restores onto vfat, with the FAT attributes in a record of their own.
 Sockets: the guests that look for a socket node in the snapshots' listings with a grep of their own,
-which none could find (found by the script audit, 2026-12-23): the listings quote a node's type."""
+which none could find (found by the script audit, 2026-12-23): the listings quote a node's type.
+Roundtrip: the illumos and FreeBSD guests, whose check.sh gives each section that roundtrip.sh says
+failed to a need: one that no need looked for was lost, and the check passed."""
 
 import json
 import os
@@ -633,6 +635,100 @@ rt_awk=awk RS=restic R=restic RESTIC=restic W=$PWD/w M=$PWD/m L=$PWD/l
     def test_no_guest_looks_for_a_type_without_its_quotes(self):
         for p in sorted(ST1.glob("*/*.sh")) + sorted(ST1.glob("*/*.py")):
             self.assertEqual(re.findall(r"\btype=(?:socket|fifo|file|dir|symlink|chardev|dev)\b.*", p.read_text(encoding="utf-8")), [], p)
+
+
+@unittest.skipUnless(BASH, "no bash 4.4 here")
+class Roundtrip(unittest.TestCase):
+    """check.sh's needs of roundtrip.sh's verdicts, each direction's log being that last line."""
+    ILLUMOS = ("omnios60", "oi2610")
+    FREEBSD = ("freebsd14", "freebsd15", "freebsd15-geli", "ghostbsd26-zfs", "hardenedbsd15-zfs")
+    DIRS = [d.replace("->", "-") for d in DIRECTIONS]
+    CROSS = [d for d in DIRS if d in ("restic-rustic", "rustic-restic")]
+    AGAIN = [d + "-again" for d in DIRS]
+    NODES = "Both tools' snapshots node-identical (roundtrip tree)"
+    ELSE = "Nothing else failed in roundtrip.sh"
+
+    def titles(self, system):
+        """What SYSTEM's roundtrip.sh and rt-common.sh's rt_snapshots can say failed: (in every
+        direction, in the two with both tools, in --again)."""
+        t = (TESTVM / "compare" / system / "roundtrip.sh").read_text(encoding="utf-8")
+        named = re.findall(r'^ *(?:check|t=) ?"([^"]*)"', t, re.M) + re.findall(r'failed="\$failed; ([^$"][^"]*)"', t)
+        if system == "freebsd":         # the listings it compares in a loop: "$t$x", each t by its name or that name
+            arms = dict(re.findall(r'^ *([\w-]+)\) t="([^"]*)" ;;', t, re.M))
+            words = " ".join(re.findall(r'checks="([^"]*)"', t)).replace("$checks", "").split()
+            self.assertLess(set(arms), set(words))
+            named = [n for n in named if n != "$t$x"] + [arms.get(w, w) + "$x" for w in words]
+        both = [n[:-2] + x for n in named if n.endswith("$x") for x in ("", " (over an existing tree)")]
+        self.assertEqual([n for n in named if "$" in re.sub(r"\$x$", "", n)], [])     # else a title is not what it says
+        node = re.search(r'^ *rt_t="(snapshot nodes of )', (TESTVM / "compare/rt-common.sh").read_text(encoding="utf-8"), re.M)[1]
+        return ([n for n in named if not n.endswith("$x")] + both, [node + "/root/bko-rt, restic-bko against rustic-bko"],
+                [n[:-2] for n in named if n.endswith("$x")] + ["restore", "no message about the socket from either tool (backups, restores)"])
+
+    def needs(self, guest, failed, last=None):
+        """(the needs that FAIL, {need: detail}); FAILED: {run: its titles}, LAST: {run: its log's end}."""
+        t = text(guest, "check.sh")
+        needs = t[t.index("out=()\n"):t.index("# extra.sh\nex() {")]
+        if guest in self.FREEBSD:
+            needs += t[t.index("# roundtrip.sh's own cross-direction node comparison"):t.index('exk "Guest\'s real files')]
+        with tempfile.TemporaryDirectory() as d:
+            for run in self.DIRS + (self.AGAIN if guest in self.ILLUMOS else []):
+                end = "roundtrip: " + ("FAIL: " + "; ".join(failed[run]) if run in failed else "PASS")
+                Path(d, f"rt-{run}.log").write_text("== snapshot nodes of /root/bko-rt\nidentical\n" + (last or {}).get(run, end) + "\n")
+            r = subprocess.run([BASH, "-c", 'set -uo pipefail; L=.\n' + "".join(re.findall(r"^DIRS=.*\n", t, re.M))
+                                + needs + "printf '%s\\n' \"${out[@]}\"\n"],
+                               cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
+        self.assertEqual(r.stderr, "")
+        lines = RS.parse_lines(r.stdout)
+        return sorted({n for st, n, _ in lines if st == "FAIL"}), {n: x for _, n, x in lines}
+
+    def test_the_illumos_sections_each_have_a_need(self):
+        every, cross, again = self.titles("illumos")
+        self.assertGreater((len(every), len(again)), (30, 10))
+        self.assertEqual([n for n in every + cross + again if "; " in n], [])       # check.sh takes them apart there
+        sid = "an attribute file's SID owner and group (illumos.xattr_meta owner_sid, group_sid)"
+        owners = "extended attributes' owners as the restore sets owners: none under --no-ownership, by name with their file (ForkAudit1 G5-01)"
+        self.assertLess({sid, owners}, set(every))
+        for g in self.ILLUMOS:
+            with self.subTest(g, title=None):
+                self.assertEqual(self.needs(g, {})[0], [])
+            with self.subTest(g, title="every one"):
+                fails, by = self.needs(g, dict({d: every + (cross if d in self.CROSS else []) for d in self.DIRS}, **{d: again for d in self.AGAIN}))
+                self.assertEqual((set(by) - set(fails), len(by)), ({self.ELSE}, 17), by[self.ELSE])
+            for title, runs, need in ((sid, ("rustic-rustic", "restic-rustic-again"), "A named attribute file's SID owner and group"),
+                                      (sid + " (over an existing tree)", ("restic-rustic",), "A named attribute file's SID owner and group"),
+                                      (owners, ("rustic-rustic",), "Named attribute files' owners as the restore sets owners"),
+                                      ("restore", ("restic-restic-again",), "Backup and restore exit 0"), (cross[0], ("rustic-restic",), self.NODES)):
+                for run in runs:
+                    with self.subTest(g, title=title, run=run):
+                        fails, by = self.needs(g, {run: [title]})
+                        self.assertEqual((len(fails), fails[0][:len(need)]), (1, need), fails)
+                        self.assertIn(run, by[fails[0]])
+
+    def test_an_illumos_section_no_need_looks_for(self):
+        new = "a section added to it later"
+        for g in self.ILLUMOS:
+            fails, by = self.needs(g, {"restic-rustic": ["restore", new], "rustic-restic-again": [new, "sparse: none of --again's"]})
+            self.assertEqual((fails, by[self.ELSE]), (["Backup and restore exit 0", self.ELSE],
+                                                      f"restic-rustic:{new}; rustic-restic-again:{new}; rustic-restic-again:sparse: none of --again's;"))
+            # A run cut short after a line of its own that is no verdict has none.
+            fails, by = self.needs(g, {}, {"rustic-rustic": "roundtrip: skipped (unsupported here): chmod S+vimmutable a"})
+            self.assertEqual(set(by) - set(fails), {self.NODES, self.ELSE})
+            self.assertEqual([by[n] for n in fails if not by[n].endswith("rustic-rustic:no-verdict")], [])
+
+    def test_the_freebsd_sections_each_have_a_need(self):
+        # Each need reads the four directions alike: a title in each tells whether one of them saw it.
+        self.assertEqual(len({text(g, "check.sh").split("out=()\n")[1].split("json.dump(")[0] for g in self.FREEBSD}), 1)
+        every, cross, _ = self.titles("freebsd")
+        self.assertGreater(len(every), 30)
+        self.assertEqual(self.needs(self.FREEBSD[0], {})[0], [])
+        for i in range(0, len(every), 4):
+            failed = {d: [title] for d, title in zip(self.DIRS, every[i:i + 4])}
+            _, by = self.needs(self.FREEBSD[0], failed)
+            for d, (title,) in failed.items():
+                with self.subTest(title):
+                    self.assertTrue([n for n, x in by.items() if f"{d}:" in x], by)
+        for d in self.CROSS:
+            self.assertEqual(self.needs(self.FREEBSD[0], {d: cross})[0], ["Snapshots node-identical (torture tree, roundtrip.sh rt_snapshots)"])
 
 
 if __name__ == "__main__":

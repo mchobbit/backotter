@@ -205,6 +205,9 @@ Per row, rows.json's `unlock` says which way:
   none, TUXEDO and Obarun on g3, deepin on the x13 and KDE Linux on the A100
   do, every bootstrap after its
   adopt).
+- `own`: LUKS that opens by itself, with no drive and no one typing: GNOME
+  OS's root by its TPM2 token (`lib-gnomeos-x13`; bs1-common's `unlock_mode`
+  says `own`). The label stays the testbed's own.
 - `none`: no LUKS.
 
 Family G (Guix) is the one row that reads the key at GRUB as well; if GRUB
@@ -254,7 +257,7 @@ NAME, "serial": SERIAL}}, "rows": [ROW...]}`. A row:
 | `origin_serial` | string or null | the disk the run was taken on (library) |
 | `lane` | `x13` \| `a100` \| `g3` | default: the lane whose serial is `origin_serial`; bootstraps dealt |
 | `attended` | bool | a person types a passphrase at some boot of the row |
-| `unlock` | `none` \| `drive` \| `attended` \| `mybig512-label` | above |
+| `unlock` | `none` \| `drive` \| `own` \| `attended` \| `mybig512-label` | above |
 | `prompts` | int | passphrase prompts per typed boot (attended rows) |
 | `first_boot_typed` | bool (bootstrap) | the install's first boot asks before adopt |
 | `mode` | `cycle` \| `steps` | steps: attended, ostree, ABRoot |

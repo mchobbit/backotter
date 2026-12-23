@@ -70,7 +70,7 @@ REALWORLD = BS1_DIR.parent
 
 LANES = ("x13", "a100", "g3")
 HALVES_OK = {"library": (["A", "B"], ["A"]), "bootstrap": (["I", "R"], ["I", "R", "B"])}
-UNLOCKS = ("none", "drive", "attended", "mybig512-label")
+UNLOCKS = ("none", "drive", "own", "attended", "mybig512-label")
 XIDS = {"luks-uuid", "zpool", "zfs-keystore", "selinux", "plan-fresh", "plan-rlm", "check-boot",
         "deployments", "pve", "zbm-bes", "snapper", "subvols", "default-subvol",
         "boot-entries-initrd", "ukis", "nixos-gen", "efibootmgr", "recovery", "ro-root",

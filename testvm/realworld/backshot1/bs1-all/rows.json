@@ -1019,6 +1019,29 @@
    "import": "none"
   },
   {
+   "id": "lib-gnomeos-x13",
+   "os": "GNOME OS 51.2-2",
+   "stack": "systemd-repart's raw install from the 51 ISO (repart.raw.d), updated to 51.2-2: ESP at /boot, four raw /usr partitions (A/B erofs slots and their dm-verity), LUKS2 btrfs root opened by its TPM2 token (pcrlock; PCR 3 only on the x13's firmware), systemd-boot, UKIs, systemd-sysupdate",
+   "kind": "library",
+   "run": "org.gnome.os-51-20261218-170345",
+   "origin_serial": "214532A60C34",
+   "lane": "x13",
+   "attended": false,
+   "unlock": "own",
+   "extra_checks": [
+    "luks-uuid",
+    "check-boot"
+   ],
+   "est_min": 50,
+   "notes": "Not in the old table (x13 pass 2026-12-18, GN11; gnome-os.md, \"GN11 BackShot1 on x13\": verify PASS, 14,941 files, the four raw /usr partitions by SHA-256, check-boot of the default slot PASS). Already on the REST server (x13.conf's BACKUP_REPO); its record is on Bigfoot's controller (backshot1-runs/214532A60C34) and the x13's drive: the lane's save-run copies it here. The root opens by its TPM2 token at every boot, nobody typing (unlock_mode's own, also with no luks-unlock record since 2026-12-23). The recovery key is the drive's keys/disk-passphrase. check-boot of the default slot only; the older slot (51.1) isn't booted (its four TPM units are allowed there, user 2026-12-18). est., as lib-steamos-x13 (A 15 + B 31, a slot image on the x13), plus the raw slots' read-back: its round's phase 1 took 58 s.",
+   "mode": "cycle",
+   "halves": [
+    "A",
+    "B"
+   ],
+   "import": "none"
+  },
+  {
    "id": "lib-nixos-luks",
    "os": "NixOS 26.05",
    "stack": "Calamares: LUKS2 xfs root, LUKS2 swap, systemd-boot, systemd stage 1; family N",

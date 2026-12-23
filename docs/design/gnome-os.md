@@ -1832,6 +1832,15 @@ What the VMs could not answer:
   TPM2 token unlocks volume"), nobody typing. `backshot1 unlock` still prints
   `UNLOCK=attended ... root typed` for it: that classifier doesn't know a
   sysupdate image's TPM2 token (a driver reporting gap, not what happened).
+  The x13 had no `/etc/backshot1/luks-unlock` (bs1-common's `unlock_mode`
+  said "not set up to unlock from the drive"), so the record's
+  `NAME:UUID:tpm2` never reached the journal check. Fixed 2026-12-23:
+  with no record, a volume this boot's `systemd-cryptsetup@NAME` journal
+  shows opened by its TPM2 token is `own`, and the mode `own` when every
+  volume was; bs1-verify then checks those volumes (named on the baseline's
+  `own:` line) at the restored boot as it does a record's
+  (test_bs1_sysupdate). bs1-all's queue has the run as `lib-gnomeos-x13`
+  (unlock `own`, cycle, A and B, check-boot of the default slot).
 - **PCR 5 is not in the policy on x13's firmware.** `systemd-pcrlock
   make-policy` drops PCRs 0, 1, 2, 4, 5, 7, 11, 14 and 15 ("event log contains
   unrecognized measurements": the Lenovo config variable, the GPT measurement,

@@ -155,7 +155,8 @@ if [[ -e $WORK ]]; then
     if [[ -f $WORK/.cmp-rig ]]; then
         read -r opid _ <"$WORK/.cmp-rig"
         [[ $opid =~ ^[0-9]+$ ]] && kill -0 "$opid" 2>/dev/null && die "WORK $WORK is in use (pid $opid)"
-        read -r qpid 2>/dev/null <"$WORK/qemu.pid"
+        # (qpid set first: with no qemu.pid, read never runs, and set -u would end the script on the unset qpid.)
+        qpid=""; read -r qpid 2>/dev/null <"$WORK/qemu.pid"
         [[ $qpid =~ ^[0-9]+$ ]] && tr '\0' ' ' 2>/dev/null <"/proc/$qpid/cmdline" | grep -qF "$WORK/" &&
             die "an earlier run's QEMU (pid $qpid) still has WORK $WORK's disks: stop it first"
         rm -rf --one-file-system "$WORK" || die "can't clear $WORK"

@@ -11,7 +11,8 @@
 //!   bs1-common's `check_coverage`, widened from its list of types to
 //!   every device the dump probed as a file system;
 //! - every LUKS container, md member and LVM physical volume is open (a
-//!   closed one's file systems were never probed), or left out by setup;
+//!   closed one's file systems were never probed), or left out by setup, or
+//!   a physical volume with nothing on it (`empty_pvs`);
 //! - every ZFS pool is imported (one that isn't gives the dump no dataset),
 //!   or left out by setup (`pools`);
 //! - every btrfs subvolume is mounted or under one that is (`subvolumes`);
@@ -74,12 +75,15 @@ pub struct Dev {
     pub unknown: Option<String>,
     /// A whole disk, no ZFS volume.
     pub disk: bool,
+    /// An LVM physical volume with nothing on it to open (`empty_pvs`).
+    pub empty_pv: bool,
 }
 
 /// Every device the layout describes: the disks, md arrays and
 /// device-mapper devices, their partitions, loop devices, and the rest.
 pub fn devices(layout: &Value) -> Vec<Dev> {
     let needed = needed(layout);
+    let empty_pvs = empty_pvs(layout);
     let pool_parts: Vec<&str> = layout
         .arr_at(&["storage", "dm_devices"])
         .iter()
@@ -124,6 +128,7 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
             unknown: unknown(d, &pool_parts),
             disk: d.get_str("kind") == Some("disk")
                 && !l("links").iter().any(|l| l.starts_with("/dev/zvol/")),
+            empty_pv: empty_pvs.contains(d.get_str("name")?),
         })
     };
     let mut out = Vec::new();
@@ -135,6 +140,40 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
     }
     for k in ["loop_devices", "other_devices"] {
         out.extend(layout.arr_at(&["storage", k]).iter().filter_map(one));
+    }
+    out
+}
+
+/// The physical volumes, by kernel name, of the open LVM groups that no LV
+/// has a segment on (`vgextend` just added it), or only a thin pool's spare,
+/// which LVM never activates: nothing is in them, and there is nothing to
+/// open.  By the group's metadata, since one with an LV that isn't active has
+/// no holder either.
+fn empty_pvs(layout: &Value) -> BTreeSet<&str> {
+    let mut out = BTreeSet::new();
+    for vg in layout.arr_at(&["storage", "lvm", "volume_groups"]) {
+        let lvs = vg.arr_at(&["logical_volumes"]);
+        if !lvs.iter().any(|l| l.get_str("active_device").is_some()) {
+            continue;
+        }
+        // A segment names the PVs it is on in a list (`stripes`; a pvmove's
+        // in `mirrors`).
+        let used: BTreeSet<&str> = lvs
+            .iter()
+            .filter(|l| !l.get_str("name").is_some_and(|n| n.ends_with("_pmspare")))
+            .flat_map(|l| l.arr_at(&["segments"]))
+            .filter_map(Value::as_object)
+            .flatten()
+            .filter_map(|(_, v)| v.as_array())
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        out.extend(
+            vg.arr_at(&["physical_volumes"])
+                .iter()
+                .filter(|p| p.get_str("name").is_some_and(|n| !used.contains(n)))
+                .filter_map(|p| p.get_str("device")),
+        );
     }
     out
 }
@@ -423,7 +462,7 @@ fn left_line(d: &Dev, setup: &Setup<'_>) -> String {
 
 /// Every file system on the recorded disks is in the tree (or left out by
 /// setup, said in SAID), and every LUKS container, md member and LVM
-/// physical volume is open; refusals go to R.
+/// physical volume is open or has nothing on it; refusals go to R.
 pub fn filesystems(
     devs: &[Dev],
     entries: &[Entry],
@@ -495,6 +534,9 @@ pub fn filesystems(
         }
         if left_out.contains(&d.name) {
             said.push(left_line(d, setup));
+            continue;
+        }
+        if d.empty_pv {
             continue;
         }
         r.uncovered(
@@ -1033,6 +1075,7 @@ mod tests {
             needed: None,
             unknown: None,
             disk: false,
+            empty_pv: false,
         }
     }
 

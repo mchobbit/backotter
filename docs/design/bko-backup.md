@@ -2858,7 +2858,10 @@ tests/tree_root.rs).*  Where this spec left it open:
   ESP or a cloned ext4, isn't); a mounted file system every mount of which
   is under another file system's at the same path is refused; a LUKS
   container, md member or LVM physical volume nothing is open on is
-  refused (its file systems were never probed); a btrfs subvolume no mount
+  refused (its file systems were never probed), but not a PV of an open VG
+  that no LV is on (`vgextend` just added it, or it has only a thin pool's
+  spare): nothing is in it, and leaving it out would leave out an LV made
+  on it later; a btrfs subvolume no mount
   reaches is refused (`uncovered_subvol`), except one holding subvolumes
   that are reached (openSUSE's `@`), Timeshift's snapshots (load doesn't
   make them) and `/.bko-backup-snap`.  Setup's left-out list is honoured

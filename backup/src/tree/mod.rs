@@ -689,6 +689,71 @@ pub(crate) mod tests {
         }
     }
 
+    /// QA 44: an LVM physical volume of an open group that no LV is on
+    /// (`vgextend` just added it, or it has only a thin pool's spare, which
+    /// LVM never activates) holds nothing and can't be opened: it stops
+    /// neither setup nor a run, and setup doesn't offer to leave it out,
+    /// which would leave out an LV made on it later.  One with an LV on it
+    /// that isn't active stops both, as does one of a group that isn't open.
+    #[test]
+    fn a_physical_volume_no_lv_is_on() {
+        const VGS: &[&str] = &["storage", "lvm", "volume_groups"];
+        let pv = r#"[{"name": "pv1", "id": "pv-1", "device_hint": "/dev/vdb", "dev_size_bytes": 8589934592,
+                      "pe_start_bytes": 1048576, "pe_count": 2047, "status": ["ALLOCATABLE"], "device": "vdb"}]"#;
+        // Nothing is open on it (sysfs, checked with LVM 2.03.31).
+        let with_vdb = || {
+            let mut l = corpus("gentoo");
+            add(
+                &mut l,
+                &["storage", "disks"],
+                r#"[{"name": "vdb", "path": "/dev/vdb", "kind": "disk", "size_bytes": 8589934592,
+                     "logical_sector_size": 512, "links": [], "holders": [], "slaves": [], "mounted_at": [],
+                     "partition_table": null, "partitions": [],
+                     "content": {"type": "LVM2_member", "usage": "raid", "uuid": "pv-1"}}]"#,
+            );
+            l
+        };
+        let extended = |lvs: &str| {
+            let mut l = with_vdb();
+            add(&mut l, &[VGS, &["0", "physical_volumes"]].concat(), pv);
+            add(&mut l, &[VGS, &["0", "logical_volumes"]].concat(), lvs);
+            l
+        };
+        // An LV that isn't active.
+        let lv = |name: &str, areas: &str| {
+            format!(
+                r#"[{{"name": "{name}", "id": "lv-9", "status": ["READ", "WRITE"], "flags": [], "size_bytes": 4194304,
+                     "segments": [{{"start_extent": 0, "extent_count": 1, {areas}}}], "active_device": null}}]"#
+            )
+        };
+        let linear = r#""type": "striped", "stripe_count": 1, "stripes": ["pv1", 0]"#;
+        let without = plan_restorable(&corpus("gentoo"), &NONE).unwrap();
+        for lvs in ["[]".to_string(), lv("lvol1_pmspare", linear)] {
+            let l = extended(&lvs);
+            assert_eq!(uncovered(&l, &NONE).unwrap(), [], "{lvs}");
+            assert_eq!(plan_restorable(&l, &NONE).unwrap(), without, "{lvs}");
+        }
+        let mut closed = with_vdb();
+        let vg = format!(
+            r#"[{{"name": "vg1", "id": "vg-1", "physical_volumes": {pv}, "logical_volumes": []}}]"#
+        );
+        add(&mut closed, VGS, &vg);
+        let moving = r#""type": "mirror", "mirror_count": 2, "mirrors": ["pv0", 0, "pv1", 0]"#;
+        for l in [
+            extended(&lv("old", linear)),
+            extended(&lv("pvmove0", moving)),
+            closed,
+        ] {
+            let items = uncovered(&l, &NONE).unwrap();
+            assert_eq!(items.len(), 1, "{items:?}");
+            assert_eq!(items[0].id, LeftOutId::Uuid("pv-1".into()));
+            assert!(
+                items[0].why.starts_with("LVM physical volume vdb"),
+                "{items:?}"
+            );
+        }
+    }
+
     /// QA 9: a run says what the dump warns of and what load would refuse
     /// in the layout, and saves the files all the same; setup stops on the
     /// latter.  A mounted file system bko-holt doesn't recognise can be left

@@ -1024,6 +1024,29 @@ fn vg_why(sys: &Sys, row: &LvRow) -> Option<String> {
     None
 }
 
+/// Whether a dump would have an image of LV VG/LV, active now, were it
+/// inactive: `activate_inactive` takes it then, and `raw_volumes` makes an
+/// image of what that took.  PVS are its volume group's (paths).
+pub(crate) fn imaged_once_inactive(sys: &Sys, vg: &str, lv: &str, pvs: &[String]) -> bool {
+    let rows = lvs_rows(sys).unwrap_or_default();
+    let Some(r) = rows.iter().find(|r| r.vg == vg && r.lv == lv) else {
+        return false;
+    };
+    let plain = |o: &LvRow| o.vg == r.vg && o.lv == r.origin && o.is("thin");
+    let takes = if r.thin() {
+        r.origin.is_empty() || rows.iter().any(plain)
+    } else {
+        r.flat()
+    };
+    // (On a Proxmox whose /etc/pve isn't mounted only a thin one is surely
+    // this machine's.)
+    let own = pve_shared_vgs(sys).map_or(r.thin(), |s| !s.iter().any(|(v, _)| v == vg));
+    takes
+        && own
+        && vg_why(sys, r).is_none()
+        && pvs_why(&crate::blockdev::scan(sys), vg, pvs, &[]).is_none()
+}
+
 /// What failed in `activate_one`.
 enum NotActivated {
     Lvchange,

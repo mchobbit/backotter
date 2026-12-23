@@ -363,9 +363,10 @@ hand, then `--only boot`.
   dedup vdevs too) and datasets with every local and received property;
   each imported pool's `size`, `allocated` and `free` in bytes (RT10m).
   A pool of the labels that isn't imported is in no backup, and `load`
-  refuses the dump: `dump` warns of it, with its devices and disks and the
-  ways out (import it, leave its disks out, or clear its labels;
-  `src/report/zfs.rs` `idle_pool_warnings`).
+  refuses the dump: `dump` warns of it, with its devices and disks, what
+  else uses or may use them, and the ways out: import it, without mounting
+  it at first, leave its disks out, or clear its labels, each only where
+  nothing is lost by it (`src/report/zfs.rs` `idle_pool_warnings`).
 - `storage.btrfs`: per filesystem its devices, allocation profiles,
   features, subvolumes (read-only flag and properties), the default
   subvolume, and quotas with their qgroups.  Single-device filesystems

@@ -2792,7 +2792,9 @@ not the content.  Now:
   older GPT lists, where the table stays, and on a disk with no table (but not
   where the kernel shows a partition: the member is older).  A swap area whose
   header the kernel would refuse is none: of one for 64 KiB pages a GPT leaves
-  the magic, and puts its entries where the header was.
+  the magic, and puts its entries where the header was.  (The kernel takes a
+  big-endian machine's, and `content` has its version and size as that reads
+  them, on any device.)
   A bko-holt from before restores such a dump as any disk without a table.
   The table stays, and the dump is byte for byte as before (`tool.features`,
   below, and the warning of a disk in no use aside), where:

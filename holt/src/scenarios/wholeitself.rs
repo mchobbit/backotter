@@ -844,6 +844,36 @@ fn a_swap_whose_header_a_gpt_took() {
     }
 }
 
+/// Swap in use on the disk that a big-endian machine made: its size is read as
+/// the kernel reads it, so load makes it anew and doesn't refuse the disk.
+#[test]
+fn a_big_endian_swap_in_use() {
+    let mut swap = misc::sample::swap(2048, "s")[..4096].to_vec();
+    let native = over(&swap, 1);
+    for field in swap[1024..1036].chunks_exact_mut(4) {
+        field.reverse();
+    }
+    let sizes: Vec<_> = [native, over(&swap, 1)]
+        .iter()
+        .map(|img| {
+            let v = M {
+                swap: true,
+                ..m(img)
+            }
+            .dump();
+            quiet(&v);
+            let b = itself(&v, "swap");
+            assert!(crate::load::sizes::problems(&v).is_empty());
+            let f = on(&b, Stage::Format, "/dev/sdr");
+            assert!(f[0].contains("mkswap "), "{f:?}");
+            let size = sdb(&v).at(&["content", "size_bytes"]);
+            (size.and_then(Value::as_u64), f)
+        })
+        .collect();
+    assert_eq!(sizes[0].0, Some(SIZE as u64));
+    assert_eq!(sizes[0], sizes[1]);
+}
+
 /// Nothing says which is the real one, or both are: as before, to the byte.
 #[test]
 fn a_table_that_may_be_in_use_stays() {

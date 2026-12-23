@@ -25,7 +25,11 @@
 //!   list is the plan's `will_erase` (and every target the run writes);
 //!   each is confirmed by the last six characters of its serial, typed
 //!   (case aside), or, with no serial of its own, by its size and kernel
-//!   name.  Restore's run is then Review's arguments with `--through
+//!   name.  What was typed is kept with the disk it confirmed
+//!   (`DiskId`: node, link, path, size, model, serial), so a replan that
+//!   puts another disk at a row asks for that one again; Shell and the
+//!   bystander's help clear them all.  Restore's run is then Review's
+//!   arguments with `--through
 //!   close --commit --expect-plan` (`Load::run_of`): restore.rs runs
 //!   it.
 //! - Start again (J14's interim): Review plans `--through plan` with
@@ -106,6 +110,52 @@ pub fn confirm_by(c: &plan::Disk) -> (String, bool) {
         }
         None => (format!("{} {}", gb(c.size_bytes), Clean::line(&c.node, NODE_MAX).as_str()), false),
     }
+}
+
+/// The disk a typed confirmation confirmed, as Review's plan named it:
+/// a replan that puts another disk at the row (another model of the same
+/// rounded size at the same kernel name, with no serial of its own) is
+/// another disk, and its confirmation is asked again (audit 2026-12-23
+/// F11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct DiskId {
+    node: String,
+    by_id: Option<String>,
+    path: String,
+    size_bytes: u64,
+    model: Option<String>,
+    serial: Option<String>,
+}
+
+impl DiskId {
+    pub(crate) fn of(c: &plan::Disk) -> DiskId {
+        DiskId { node: c.node.clone(), by_id: c.by_id.clone(), path: c.path.clone(), size_bytes: c.size_bytes, model: c.model.clone(), serial: c.serial.clone() }
+    }
+}
+
+/// A confirmation typed on Review, with the disk it confirmed.
+#[derive(Clone, Debug)]
+pub(crate) struct Typed {
+    pub(crate) id: DiskId,
+    pub(crate) value: String,
+}
+
+/// Review's fields for the disks SHOWN, a value a row: what was typed for
+/// that same disk (`DiskId`), else nothing.  A row whose disk changed
+/// since is asked again.
+pub(crate) fn typed_for(kept: &[Typed], shown: &[plan::Disk]) -> Vec<String> {
+    shown
+        .iter()
+        .map(|c| {
+            let id = DiskId::of(c);
+            kept.iter().find(|t| t.id == id).map(|t| t.value.clone()).unwrap_or_default()
+        })
+        .collect()
+}
+
+/// What Review's fields TYPED confirmed, each with its row's disk.
+pub(crate) fn typed_of(typed: Vec<String>, shown: &[plan::Disk]) -> Vec<Typed> {
+    typed.into_iter().zip(shown).filter(|(v, _)| !v.is_empty()).map(|(value, c)| Typed { id: DiskId::of(c), value }).collect()
 }
 
 /// Review's row for a disk: `ERASED  1.00 TB  CT1000P3PSSD8  2318E6F3A9C1`,
@@ -693,7 +743,10 @@ impl App {
         }
         d.buttons.push(Button::back());
         d.chrome.keys = Some(o(if self.opts.dry_run { s::REVIEW_KEYS_DRY } else { s::REVIEW_KEYS }));
-        let mut typed = std::mem::take(&mut self.serials);
+        // What was typed for each disk shown, kept when it is still the
+        // same disk (`DiskId`): a replan that put another disk at a row
+        // asks for it again.
+        let mut typed = typed_for(&std::mem::take(&mut self.serials), &shown);
         loop {
             let a = ui.review(&d, &mut typed);
             match a {
@@ -709,14 +762,14 @@ impl App {
                         continue;
                     }
                     if let Some(x) = problems.first() {
-                        self.serials = typed;
+                        self.serials = typed_of(typed, &shown);
                         let g = self.review_problem(ui, x);
                         if matches!(g, Go::BackTo(_)) {
                             self.serials.clear();
                         }
                         return g;
                     }
-                    self.serials = typed;
+                    self.serials = typed_of(typed, &shown);
                     self.reviewed = self.runs_of(&l, &p.plan_sha256, open);
                     self.confirmed = shown;
                     self.confirmed_erase = !go_on;
@@ -724,7 +777,7 @@ impl App {
                 }
                 Answer::Button(B_COMMANDS) => {
                     if let Some(g) = self.commands(ui, &p, opens) {
-                        self.serials = typed;
+                        self.serials = typed_of(typed, &shown);
                         return g;
                     }
                 }
@@ -735,7 +788,7 @@ impl App {
                     }
                     Ok(false) => {}
                     Err(g) => {
-                        self.serials = typed;
+                        self.serials = typed_of(typed, &shown);
                         return g;
                     }
                 },
@@ -744,7 +797,7 @@ impl App {
                     return Go::Back;
                 }
                 a => {
-                    self.serials = typed;
+                    self.serials = typed_of(typed, &shown);
                     return Go::of(a);
                 }
             }
@@ -874,7 +927,11 @@ impl App {
         // cryptsetup's defaults on a yes, and not asked again.
         let luks = x.dev.clone().filter(|d| x.code == plan::LUKS_UNREAD && x.accept != Some(false) && !d.is_empty() && !self.accept_luks_defaults.contains(d));
         if plan::BYSTANDER_CODES.contains(&x.code.as_str()) {
-            return self.bystander_problem(ui, x);
+            // Its way on is a disk unplugged (or one pulled by mistake):
+            // whatever its answer, every confirmation is typed again.
+            let g = self.bystander_problem(ui, x);
+            self.serials.clear();
+            return g;
         }
         let fixes = match x.code.as_str() {
             "lv_unread" if lv.is_some() => vec![(s::BTN_ACCEPT_EMPTY.to_string(), Go::Swap(Step::Review))],
@@ -1309,6 +1366,24 @@ mod tests {
         assert_eq!(confirm_by(&c).0, "2.00 TB sdb");
         assert!(!ui::matches("", ""), "nothing never confirms");
         assert_eq!(spelled("2318E6"), "2 3 1 8 E 6");
+    }
+
+    #[test]
+    fn a_confirmation_is_kept_for_its_own_disk_only() {
+        let a = plan::Disk { node: "sdb".into(), path: "/dev/sdb".into(), size_bytes: 2_000_398_934_016, model: Some("WDC WD20EFRX-68EUZN0".into()), ..plan::Disk::default() };
+        let nvme = plan::Disk { node: "nvme0n1".into(), path: "/dev/nvme0n1".into(), size_bytes: 1_000_204_886_016, model: Some("CT1000P3PSSD8".into()), serial: Some("2318E6F3A9C1".into()), ..plan::Disk::default() };
+        let kept = typed_of(vec!["F3A9C1".into(), "2.00 TB sdb".into()], &[nvme.clone(), a.clone()]);
+        assert_eq!(typed_for(&kept, &[nvme.clone(), a.clone()]), ["F3A9C1", "2.00 TB sdb"], "the same disks: kept");
+        assert_eq!(typed_for(&kept, &[a.clone(), nvme.clone()]), ["2.00 TB sdb", "F3A9C1"], "each follows its disk");
+        // Another disk at sdb, the same rounded size, no serial: what
+        // confirms it reads the same, but it was typed for the one before.
+        let b = plan::Disk { model: Some("ST2000DM008-2UB102".into()), size_bytes: 2_000_000_000_000, ..a.clone() };
+        assert_eq!(confirm_by(&a).0, confirm_by(&b).0);
+        assert_eq!(typed_for(&kept, &[nvme.clone(), b.clone()]), ["F3A9C1", ""]);
+        for c in [plan::Disk { by_id: Some("/dev/disk/by-id/ata-X".into()), ..a.clone() }, plan::Disk { path: "/dev/sdx".into(), ..a.clone() }, plan::Disk { serial: Some("Z1".into()), ..a.clone() }] {
+            assert_eq!(typed_for(&kept, &[c]), [""], "any part of its identity changed: asked again");
+        }
+        assert!(typed_of(vec![String::new()], &[a]).is_empty(), "nothing typed, nothing kept");
     }
 
     #[test]

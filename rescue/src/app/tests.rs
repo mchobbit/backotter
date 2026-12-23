@@ -111,6 +111,10 @@ struct Seen {
     key_has_passphrase: bool,
     /// The key files `ssh-keygen -y` was given: path, mode, bytes.
     keys_checked: Vec<(PathBuf, u32, Vec<u8>)>,
+    /// Review's plans (a load with `--only-disk`) as this makes them of
+    /// the scenario's: its argument, how many came before.
+    review_plan: Option<fn(usize, String) -> String>,
+    review_plans: usize,
 }
 
 /// ssh-keyscan's answer for nas.local, as OpenSSH 10 writes it.
@@ -441,6 +445,11 @@ impl Fake {
                         }
                         if let Some(k) = self.keys {
                             stdout = String::from_utf8(stdout).unwrap().replace(LOVELACE_KEYS, k).into_bytes();
+                        }
+                        let mut seen = self.seen.borrow_mut();
+                        if let (Some(f), true) = (seen.review_plan, a.iter().any(|x| x == "--only-disk")) {
+                            stdout = f(seen.review_plans, String::from_utf8(stdout).unwrap()).into_bytes();
+                            seen.review_plans += 1;
                         }
                         Output { code: Some(code), stdout, ..Output::default() }
                     }
@@ -3054,6 +3063,99 @@ fn a_disk_left_alone_in_the_way_blocks_the_restore_with_bko_holts_why() {
     assert!(!lines.last().unwrap().0.contains("--only-disk"), "{lines:#?}");
     ui.golden("Ready to restore", 0, "review-bystander");
     ui.golden(title, 0, "help-bystander");
+}
+
+/// Review's plans of app-lovelace, the WDC at sdb with no serial (so its
+/// size and kernel name confirm it, `2.00 TB sdb`): the first with a plan
+/// problem whose way on is Try again; the next, after it, another disk at
+/// sdb, another model of the same rounded size, with no serial either.
+fn sdb_swapped(n: usize, doc: String) -> String {
+    let mut v = crate::json::parse(&doc).unwrap();
+    for c in v.get_mut("candidates").and_then(Value::as_array_mut).unwrap() {
+        if c.get_str("node") == Some("sdb") {
+            c.put("serial", Value::Null);
+            if n > 0 {
+                c.put("model", "ST2000DM008-2UB102");
+                c.put("size_bytes", 2_000_000_000_000u64);
+            }
+        }
+    }
+    if n == 0 {
+        v.put("ok", false);
+        v.put("problems", Value::Arr(vec![Value::Obj(vec![("code".into(), "something_odd".into()), ("text".into(), "something odd, try again".into())])]));
+    }
+    v.compact()
+}
+
+/// Audit 2026-12-23 F11: a confirmation typed on Review is kept only for
+/// its own disk.  After a plan problem's Try again, the plan puts another
+/// disk at sdb (another model, the same rounded size, no serial): its
+/// row's `2.00 TB sdb`, typed for the disk before, is asked again, and
+/// Enter on Restore is refused; the Crucial's, the same disk, is kept.
+#[test]
+fn a_confirmation_typed_for_another_disk_is_asked_again_after_a_replan() {
+    let mut t = disks_t("app-lovelace", false);
+    t.seen.borrow_mut().review_plan = Some(sdb_swapped);
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // Review: both typed; the problem's Try again plans again.
+        &[Serials(vec!["F3A9C1".into(), "2.00 TB sdb".into()]), B(B_TRY), P],
+        &[Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let first = ui.text("Ready to restore", 0);
+    assert!(first.contains("WDC WD20EFRX-68EUZN0") && first.contains("2.00 TB sdb"), "{first}");
+    let again = ui.text("Ready to restore", 1);
+    assert!(again.contains("ST2000DM008-2UB102"), "the other disk: {again}");
+    let row = |name: &str| again.lines().find(|l| l.contains(name)).unwrap_or_default().to_string();
+    assert!(row("CT1000P3PSSD8").contains("[<A9C1 ]"), "the Crucial's, the same disk, kept: {again}");
+    assert!(row("ST2000DM008-2UB102").contains(&format!("[{:16}]", "")), "typed for the disk before, not kept: {again}");
+    assert_eq!(t.app.serials.iter().map(|x| x.value.as_str()).collect::<Vec<_>>(), ["F3A9C1"], "only the Crucial's kept");
+    assert!(t.app.reviewed.is_empty() && t.app.restore.is_none() && t.seen.borrow().started.is_empty(), "never a restore");
+    assert_eq!(t.seen.borrow().review_plans, 2);
+}
+
+/// Audit 2026-12-23 F11: the bystander's help says to disconnect a disk,
+/// then Try again: whatever disk was pulled, every confirmation is typed
+/// again (Enter on Restore with nothing typed is refused).
+#[test]
+fn the_bystanders_try_again_clears_every_confirmation() {
+    let mut t = disks_t("app-lovelace-bystander", false);
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[Serials(vec!["F3A9C1".into(), "XK7HPL".into()]), B(B_TRY), P],
+        &[Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let again = ui.text("Ready to restore", 1);
+    assert_eq!(again.matches(&format!("[{:6}]", "")).count(), 2, "nothing kept: {again}");
+    assert_eq!(ui.titles().iter().filter(|x| *x == "Problem: a disk left alone is in the way").count(), 1, "{:?}", ui.titles());
+    assert!(t.app.serials.is_empty() && t.app.reviewed.is_empty());
+}
+
+/// Audit 2026-12-23 F11: Shell may change the disks: every confirmation
+/// typed on Review goes, and Review asks for them again.
+#[test]
+fn shell_clears_every_confirmation() {
+    let mut t = disks_t("app-lovelace", false);
+    t.seen.borrow_mut().review_plan = Some(sdb_swapped);
+    let pass = b"two words".to_vec();
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        // Review: both typed; Shell from the problem's help.
+        &[Serials(vec!["F3A9C1".into(), "2.00 TB sdb".into()]), Reply::Shell],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Shell);
+    ui.done();
+    assert!(t.app.serials.is_empty(), "{:?}", t.app.serials);
+    assert_eq!(t.app.step, Step::Review);
 }
 
 #[test]

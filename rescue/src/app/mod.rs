@@ -356,8 +356,10 @@ pub struct App {
     /// twice), Go on's the first time's (once), so a change of answer asks
     /// them again.
     pub(crate) pass_round: Option<bool>,
-    /// Review's fields, as typed.
-    pub(crate) serials: Vec<String>,
+    /// Review's fields, as typed, each with the disk it confirmed
+    /// (review.rs, `DiskId`): kept only for that same disk, and gone
+    /// after Shell and the bystander's help (audit 2026-12-23 F11).
+    pub(crate) serials: Vec<review::Typed>,
     /// The runs Review confirmed, in order (holt_args.rs, `Load::run_of`):
     /// one, or Start again's (J14) `--only close` when anything is open,
     /// `--only partition`, `--through close`.  Empty: none yet.
@@ -555,7 +557,12 @@ impl App {
                     }
                 }
                 Go::Stay => {}
-                Go::Shell => return Exit::Shell,
+                Go::Shell => {
+                    // What Shell does to the disks can't be seen from
+                    // here: Review asks for every confirmation again.
+                    self.serials.clear();
+                    return Exit::Shell;
+                }
                 Go::Plain => return Exit::Plain,
                 Go::Quit => return Exit::Quit,
                 Go::Exit(c) => return Exit::Done(c),

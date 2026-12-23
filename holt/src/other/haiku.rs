@@ -1144,7 +1144,7 @@ mod tests {
     }
 
     /// What load finds in the layout V, on a machine with no disk.
-    fn mapped(v: &Value) -> crate::load::target::Mapping {
+    fn mapped(v: &Value) -> Mapping {
         let t = crate::testutil::Tree::new("haiku-layout");
         let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
         let l = Layout::from_json(v.clone()).unwrap();

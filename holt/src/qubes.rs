@@ -812,7 +812,9 @@ pub(crate) fn unopened<'a>(
 /// a volume group inside raw volumes, which comes back with them; or, with
 /// --only-disk (ONLY), one of a volume group on none of those disks.  A
 /// second warning names those among them that hold a device of a ZFS pool
-/// that isn't imported (`unopened`), as load refuses the dump for it.
+/// that isn't imported (`unopened`), as load refuses the dump for it: that
+/// one of a volume group --only-disk left out too, whose LVs the dump still
+/// has, and so the pool's labels.
 pub(crate) fn warn_unmounted_lvs(
     sys: &Sys,
     lvm: &Value,
@@ -843,24 +845,22 @@ pub(crate) fn warn_unmounted_lvs(
             // (A guest's group may have the same name.)
             let group = groups.find(|g| g.get_str("id") == of("vg_uuid"));
             let pvs = group.map_or(&[][..], |g| g.arr_at(&["physical_volumes"]));
-            ((only.is_empty() || group.is_some())
-                && (pvs.is_empty() || !pvs.iter().all(raw))
+            let kept = (pvs.is_empty() || !pvs.iter().all(raw))
                 && of("lv_layer").is_none()
                 && d.get("raw_volume").is_none_or(Value::is_null)
                 && !d.arr_at(&["slaves"]).iter().any(cow)
-                && !is_volatile(qubes, dom0, vg, lv))
-            .then(|| {
-                let ty = d.str_at(&["content", "type"]).unwrap_or_default();
-                let named = format!(
+                && !is_volatile(qubes, dom0, vg, lv);
+            let ty = d.str_at(&["content", "type"]).unwrap_or_default();
+            // (A cache device's label has no pool's GUID: load notes it.)
+            if kept && ty == "zfs_member" && d.str_at(&["content", "uuid"]).is_some() {
+                let pool = d.str_at(&["content", "label"]).unwrap_or_default();
+                pools.push(format!("{vg}/{lv} (pool {pool})"));
+            }
+            (kept && (only.is_empty() || group.is_some())).then(|| {
+                format!(
                     "{vg}/{lv} ({}, {ty})",
                     crate::report::human(d.get_u64("size_bytes").unwrap_or(0))
-                );
-                // (A cache device's label has no pool's GUID: load notes it.)
-                if ty == "zfs_member" && d.str_at(&["content", "uuid"]).is_some() {
-                    let pool = d.str_at(&["content", "label"]).unwrap_or_default();
-                    pools.push(format!("{vg}/{lv} (pool {pool})"));
-                }
-                named
+                )
             })
         })
         .collect();
@@ -3494,6 +3494,47 @@ mod tests {
         warn_unmounted_lvs(&sys, &lvm, &dms, &found, &[], None, false);
         assert_eq!(sys.warnings().len(), 1, "{:?}", sys.warnings());
         assert!(sys.restore_refused().is_none());
+    }
+
+    /// With --only-disk, an LV of a volume group on none of those disks
+    /// isn't named as one with what no backup has (load makes nothing of
+    /// its group), but a device of a pool that isn't imported on it is
+    /// said all the same: the dump has the LV and the pool's labels, and
+    /// load refuses the dump for that pool.
+    #[test]
+    fn a_pool_on_a_left_out_group_is_said_with_only_disk() {
+        let p = |j: &str| crate::json::parse(j).unwrap();
+        let lvm =
+            p(r#"{"volume_groups": [{"id": "kept", "physical_volumes": [{"device": "sda1"}]}]}"#);
+        let dms = [
+            ("pool", r#"zfs_member", "uuid": "2", "label": "tank"#),
+            ("luks", "crypto_LUKS"),
+        ]
+        .map(|(lv, content)| {
+            p(&format!(
+                r#"{{"name": "{lv}", "size_bytes": 1073741824, "content": {{"type": "{content}"}}, "dm": {{"vg": "out", "lv": "{lv}", "vg_uuid": "gone"}}}}"#
+            ))
+        });
+        let all: Vec<&Value> = dms.iter().collect();
+        let t = crate::testutil::Tree::new("qubes-only-pool");
+        let warned = |only: &[String]| {
+            let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            warn_unmounted_lvs(&sys, &lvm, &dms, &all, only, None, false);
+            (sys.warnings(), sys.restore_refused().is_some())
+        };
+        let (w, refused) = warned(&["sda".to_string()]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(
+            w[0].starts_with(
+                "ZFS: out/pool (pool tank): a device of a pool that isn't imported here"
+            ),
+            "{w:?}"
+        );
+        assert!(refused);
+        let (w, refused) = warned(&[]);
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].starts_with("LVM: active, but mounted nowhere here: out/pool (1 GiB, zfs_member), out/luks (1 GiB, crypto_LUKS): "), "{w:?}");
+        assert!(refused);
     }
 
     /// What a guest activated while the dump ran (`TAKEN`), which the dump

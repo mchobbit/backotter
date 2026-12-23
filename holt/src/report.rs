@@ -2417,9 +2417,12 @@ fn warn_unmounted(
 
 /// Each stack the dump records that bko-holt load can't make, and so
 /// refuses at plan time (audit probe-4, r2stacks-4, probe-5; load's
-/// `unsupported` problems `md_external_metadata`, `bcache`, `xfs_realtime`):
-/// an md array of firmware RAID (`external:` metadata: Intel IMSM or DDF),
-/// a bcache backing or cache device, an XFS with a realtime section.  The
+/// `unsupported` problems `md_external_metadata`, `bcache`, `xfs_realtime`,
+/// `xfs_short_last_group`): an md array of firmware RAID (`external:`
+/// metadata: Intel IMSM or DDF), a bcache backing or cache device, an XFS
+/// with a realtime section, an XFS of one whole allocation group and a
+/// last one mkfs.xfs leaves out, refusing the one left (commands.rs
+/// `xfs_one_group_left`).  The
 /// files are backed up as usual; it is the restore of the layout that
 /// can't be done.  A firmware RAID container is said through its volumes.
 /// Also a LUKS2 container whose metadata can't be read (load's
@@ -2474,6 +2477,23 @@ fn warn_unbuildable(sys: &Sys, sections: &[&[Value]], kept: &[Value]) {
                 if rt > 0 {
                     sys.warn(format!(
                         "{n} holds an XFS with a realtime section ({rt} blocks, on a realtime device of its own): bko-holt load can't make an XFS realtime section, and refuses to restore this filesystem; its files are backed up as usual"
+                    ));
+                }
+                // One whole allocation group and a last one mkfs.xfs
+                // leaves out, the one left refused by mkfs.xfs (load's
+                // `xfs_short_last_group`); its log external or internal as
+                // the dump says.
+                let c = x.get("content").unwrap_or(&Value::Null);
+                let external = c.get("log_internal").and_then(Value::as_bool) == Some(false);
+                if let Some(m) = crate::load::commands::xfs_one_group_left(c, external.then_some("")) {
+                    let all = c.get("blocks").and_then(Value::as_u64).unwrap_or(0);
+                    let b = c.get("block_size").and_then(Value::as_u64).unwrap_or(0);
+                    sys.warn(format!(
+                        "{n} holds an XFS of one allocation group of {} ({} blocks) and a last one of {} ({} blocks), under the 16 MiB mkfs.xfs makes a group of (xfs_growfs leaves one, growing or shrinking a filesystem in place): mkfs.xfs leaves that group out and refuses the one left, so bko-holt load refuses to restore this filesystem; its files are backed up as usual",
+                        human(m.blocks.saturating_mul(b)),
+                        m.blocks,
+                        human((all - m.blocks).saturating_mul(b)),
+                        all - m.blocks
                     ));
                 }
             }
@@ -5413,6 +5433,36 @@ mod tests {
         assert_eq!(s.warnings(), Vec::<String>::new());
         warn_unbuildable(&s, &[&[dev]], &[]);
         assert_eq!(s.warnings().len(), 1);
+    }
+
+    /// An XFS of one whole allocation group of 1 GiB and a last one of 10
+    /// MiB, as `xfs_growfs` leaves it: mkfs.xfs leaves the last out and
+    /// refuses the one left, unless fstests' variables are set for its size
+    /// or log (load's `xfs_short_last_group`; commands.rs
+    /// `xfs_one_group_left`).  The dump says load refuses it; two whole
+    /// groups and the stub, or a log under 64 MiB, it doesn't.
+    #[test]
+    fn an_xfs_of_one_group_and_a_short_last_one_is_warned_of() {
+        let warned = |blocks: u64, log: u64, internal: bool| {
+            let dev = crate::json::parse(&format!(
+                r#"{{"name":"sda1","content":{{"type":"xfs","block_size":4096,"blocks":{blocks},"ag_count":{},"ag_blocks":262144,"log_blocks":{log},"log_internal":{internal}}}}}"#,
+                blocks.div_ceil(262_144)
+            ))
+            .unwrap();
+            let t = crate::testutil::Tree::new("xfs-short-group");
+            let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+            warn_unbuildable(&s, &[std::slice::from_ref(&dev)], &[]);
+            s.warnings()
+        };
+        assert_eq!(
+            warned(262_144 + 2560, 16384, true),
+            ["sda1 holds an XFS of one allocation group of 1 GiB (262144 blocks) and a last one of 10 MiB (2560 blocks), under the 16 MiB mkfs.xfs makes a group of (xfs_growfs leaves one, growing or shrinking a filesystem in place): mkfs.xfs leaves that group out and refuses the one left, so bko-holt load refuses to restore this filesystem; its files are backed up as usual"]
+        );
+        // An external log of any size is no reason for the variables.
+        assert_eq!(warned(262_144 + 2560, 2560, false).len(), 1);
+        for (blocks, log) in [(262_144 + 2560, 2560), (2 * 262_144 + 2560, 16384), (262_144 + 4096, 16384)] {
+            assert_eq!(warned(blocks, log, true), Vec::<String>::new(), "{blocks}, log {log}");
+        }
     }
 
     /// fstab's UUID= and LABEL= of a filesystem no probe knows (`ReiserFS`

@@ -203,8 +203,9 @@ const MIB: u64 = 1 << 20;
 /// What a shrinking filesystem must have free beyond the shrink itself.
 const SPARE_BYTES: u64 = 1 << 30;
 const SPARE_PCT: u64 = 5;
-/// xfsprogs' `XFS_AG_MIN_BYTES`: mkfs.xfs refuses a size whose last allocation
-/// group is a stub smaller than this, so the fit leaves that stub out.
+/// xfsprogs' `XFS_AG_MIN_BYTES`: mkfs.xfs leaves out a last allocation group
+/// smaller than this, with its blocks (commands.rs `xfs_made`), so the fit
+/// leaves that stub out itself.
 pub(crate) const XFS_AG_MIN_BYTES: u64 = 16 << 20;
 /// The last sector an MBR partition entry can reach: both its start and its
 /// sector count are 32-bit.

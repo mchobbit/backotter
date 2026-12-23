@@ -1773,6 +1773,130 @@ fn an_xfs_group_bigger_than_its_filesystem_is_remade_its_size() {
     );
 }
 
+/// What this system's mkfs.xfs makes of load's command for an XFS, against
+/// what load's plan says of it (commands.rs `xfs_log_room`, `xfs_made` and
+/// `xfs_group_past_fs`; F1-F3 of the review of a2d4dc7c5):
+///
+/// - an internal log the most the plan takes, mkfs.xfs makes; a block more,
+///   the plan refuses, and mkfs.xfs too ("must be less than" the plan's
+///   figure, or failing as it writes the short last group of two);
+/// - a last group under 16 MiB mkfs.xfs leaves out; one whole group before
+///   it, mkfs.xfs makes behind fstests' variables only, and refuses where
+///   load's command has none, as the plan does;
+/// - one group of 1 TiB over a filesystem a block smaller: the agsize load
+///   gives mkfs.xfs, that filesystem's, is one it takes (a dry run), and a
+///   group a block past 1 TiB the plan refuses.
+#[test]
+fn xfs_logs_and_groups_load_plans_are_what_mkfs_xfs_makes() {
+    use bko_holt::load::sizes;
+    if need("mkfs.xfs").is_none() || need("xfs_db").is_none() {
+        return;
+    }
+    let dir = TempDir::new("rt-xfs-room");
+    // The dump of an XFS: 4 KiB blocks, sectors and inodes of 512 bytes,
+    // crc, finobt, reflink and sparse; BLOCKS in groups of AG, and a log of
+    // LOG.
+    let xfs = |blocks: u64, ag: u64, log: u64| -> Value {
+        json::parse(&format!(
+            r#"{{"type": "xfs", "block_size": 4096, "blocks": {blocks}, "size_bytes": {}, "sector_size": 512, "inode_size": 512, "ag_count": {}, "ag_blocks": {ag}, "log_internal": true, "log_blocks": {log}, "stripe_unit": 0, "stripe_width": 0, "features": ["lazysbcount", "attr2", "crc", "finobt", "reflink", "inobtcount", "ftype", "sparse", "bigtime", "nrext64"]}}"#,
+            blocks * 4096,
+            blocks.div_ceil(ag)
+        ))
+        .unwrap()
+    };
+    // What the plan refuses of a dump of C on vda1.
+    let refused = |c: &Value| -> Vec<String> {
+        let d = json::parse(&format!(
+            r#"{{"storage": {{"disks": [{{"name": "vda", "kind": "disk", "content": null, "partitions": [{{"name": "vda1", "number": 1, "start_lba": 2048, "content": {}}}]}}], "md_arrays": [], "dm_devices": []}}}}"#,
+            c.compact()
+        ))
+        .unwrap();
+        sizes::problems(&d).into_iter().map(|p| p.text).collect()
+    };
+    // Load's mkfs.xfs for C (with -N, a dry run, where DRY) on an image of
+    // its size: the image, or what mkfs.xfs said as it failed.
+    let mut images = 0;
+    let mut make = |c: &Value, dry: bool| -> Result<PathBuf, String> {
+        images += 1;
+        let bytes = c.get("size_bytes").and_then(Value::as_u64).unwrap();
+        let img = image_bytes(&dir, &format!("x{images}"), bytes);
+        let mut cmds = mkfs_cmds(s(&img), c);
+        assert_eq!(cmds.len(), 1, "{cmds:?}");
+        if dry {
+            let at = cmds[0].iter().position(|w| w == "mkfs.xfs").unwrap();
+            cmds[0].insert(at + 1, "-N".into());
+        }
+        let out = Command::new(tool(&cmds[0][0]).unwrap())
+            .args(&cmds[0][1..])
+            .env("PATH", PATH)
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        if out.status.success() {
+            Ok(img)
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).into_owned())
+        }
+    };
+    let geometry = |img: &Path| {
+        let db = run("xfs_db", &["-r", "-c", "sb 0", "-c", "p dblocks agblocks agcount logblocks", s(img)]);
+        ["dblocks =", "agblocks =", "agcount =", "logblocks ="].map(|f| field(&db, f).parse::<u64>().unwrap())
+    };
+    // (blocks, group, the most log the plan takes, what mkfs.xfs makes of
+    // it: dblocks, agblocks, agcount), and what it says of one more.
+    for (blocks, ag, room, made, more) in [
+        // One group of 16 MiB: its headers, reserves and root inode chunk.
+        (4096, 4096, 4053, [4096, 4096, 1], "must be less than 4053"),
+        // Four: the log in group 2, past its headers and reserves.
+        (16384, 4096, 4085, [16384, 4096, 4], "must be less than 4085"),
+        // Two of 32 MiB, the second 20 MiB: as much as it holds past its
+        // headers; mkfs.xfs fails writing it (its AGF) on a block more.
+        (13312, 8192, 5114, [13312, 8192, 2], "xfs_agf"),
+        // One of 32 MiB and a 10 MiB one left out: one group.
+        (10752, 8192, 8149, [8192, 8192, 1], "must be less than 8149"),
+    ] {
+        let c = xfs(blocks, ag, room);
+        assert_eq!(refused(&c), Vec::<String>::new(), "{blocks}/{ag}");
+        let img = make(&c, false).unwrap_or_else(|e| panic!("{blocks}/{ag}, log {room}: {e}"));
+        assert_eq!(geometry(&img), [made[0], made[1], made[2], room], "{blocks}/{ag}");
+        let c = xfs(blocks, ag, room + 1);
+        let p = refused(&c);
+        assert!(p.len() == 1 && p[0].contains(&format!("log_blocks {}, more than the {room} blocks", room + 1)), "{blocks}/{ag}: {p:?}");
+        let e = make(&c, false).expect_err("mkfs.xfs made a log the plan refuses");
+        assert!(e.contains(more), "{blocks}/{ag}, log {}: {e}", room + 1);
+    }
+    // Two groups of 32 MiB and a 10 MiB one: two, 64 MiB.
+    let img = make(&xfs(2 * 8192 + 2560, 8192, 5000), false).unwrap();
+    assert_eq!(geometry(&img), [16384, 8192, 2, 5000]);
+    // One of 1 GiB and a 10 MiB one, its log 64 MiB: load's command sets no
+    // fstests' variables, and mkfs.xfs refuses the one group it leaves (a
+    // dry run); the plan refuses it first.  A log of 10 MiB sets them, and
+    // mkfs.xfs makes the one group.
+    let gib: u64 = 1 << 18;
+    let c = xfs(gib + 2560, gib, 16384);
+    let e = make(&c, true).expect_err("mkfs.xfs made one group without fstests' variables");
+    assert!(e.contains("at least 2 superblocks"), "{e}");
+    let sectors = (gib + 2560) * 8;
+    let b = plan_of(fit_dump(2048 + sectors + 2048, &[(1, 2048, sectors, c)], "vda1", (gib + 2560) * 4096, 1 << 20));
+    assert!(
+        b.problems.iter().any(|p| p.contains("mkfs.xfs leaves it out, and refuses the one group of 1 GiB (262144 blocks) left")),
+        "{:?}",
+        b.problems
+    );
+    let img = make(&xfs(gib + 2560, gib, 2560), false).unwrap();
+    assert_eq!(geometry(&img), [gib, gib, 1, 2560]);
+    // One group of 1 TiB over a block less: its agsize is that block less,
+    // the most mkfs.xfs takes at 4 KiB, 268435455 blocks.
+    let tib: u64 = 1 << 28;
+    let c = xfs(tib - 1, tib, 16384);
+    assert_eq!(refused(&c), Vec::<String>::new());
+    let cmd = mkfs_cmds("/dev/x", &c).remove(0).join(" ");
+    assert!(cmd.contains(&format!(" -d size={0},agsize={0} ", (tib - 1) * 4096)), "{cmd}");
+    make(&c, true).unwrap_or_else(|e| panic!("1 TiB less a block: {e}"));
+    let p = refused(&xfs(tib - 1, tib + 1, 16384));
+    assert!(p.len() == 1 && p[0].contains("ag_blocks 268435457, more than its blocks 268435455"), "{p:?}");
+}
+
 /// LUKS: the payload keeps its offset, so the filesystem inside loses what
 /// the partition lost, and cryptsetup's own header is as the source's.
 #[test]

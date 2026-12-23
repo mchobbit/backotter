@@ -105,6 +105,12 @@ fn named(d: &Value) -> String {
 /// the filesystem: "agsize too big"), and no less than mkfs.xfs's least
 /// group, 16 MiB.  Each is a count of the XFS's blocks.  Sizes past 64 PiB,
 /// from_json refuses first (layout.rs `impossible_numbers`).
+///
+/// Then an internal log more than mkfs.xfs makes room for in the group it
+/// puts it in (commands.rs `xfs_log_room`): past that group's headers,
+/// reserves and, in group 0, the root directory's inode chunk, or past the
+/// end of a short last group of two.  mkfs.xfs refuses that log, or fails
+/// writing that group, only once the disk is wiped.
 fn xfs_counts(dev: &str, c: &Value) -> Option<String> {
     if c.get("type").and_then(Value::as_str) != Some("xfs") {
         return None;
@@ -137,9 +143,31 @@ fn xfs_counts(dev: &str, c: &Value) -> Option<String> {
         None => more("ag_blocks", n("ag_blocks"), "blocks", n("blocks"))
             .or_else(|| more("log_blocks", n("log_blocks").filter(|_| internal), "ag_blocks", n("ag_blocks")))
             .or_else(stripes),
-    }?;
+    };
+    if let Some(what) = what {
+        return Some(format!(
+            "{dev}: the dump's xfs has {what}: mkfs.xfs makes no such XFS; the dump is damaged, or the superblock was; check the source and dump it again"
+        ));
+    }
+    let log = n("log_blocks").filter(|_| internal)?;
+    let r = super::commands::xfs_log_room(c)?;
+    let at = format!("group {} of {}", r.group, r.made.groups);
+    let what = if log > r.room {
+        let chunk = if r.group == 0 { ", reserves and the root directory's inode chunk" } else { " and reserves" };
+        format!(
+            "an internal log of log_blocks {log}, more than the {} blocks mkfs.xfs makes room for in {at}, the one it puts the log in: {} blocks less its headers{chunk}",
+            r.room, r.made.ag
+        )
+    } else if log > r.fits {
+        format!(
+            "an internal log of log_blocks {log}, more than the {} blocks past the headers of {at}, the one mkfs.xfs puts the log in: the short last group, of {} blocks",
+            r.fits, r.group_blocks
+        )
+    } else {
+        return None;
+    };
     Some(format!(
-        "{dev}: the dump's xfs has {what}: mkfs.xfs makes no such XFS; the dump is damaged, or the superblock was; check the source and dump it again"
+        "{dev}: the dump's xfs has {what}: mkfs.xfs (xfsprogs 5.19 and newer) makes no such log, and fails on it only once the disk is wiped; the dump is damaged, or an older mkfs.xfs or xfs_growfs left the XFS so; load can't make it again"
     ))
 }
 
@@ -778,6 +806,90 @@ mod tests {
             assert_eq!(p.len(), 1, "{kv:?}: {p:?}");
             assert_eq!(p[0].str_field("dev"), Some("vda1"));
             assert!(p[0].starts_with(&format!("vda1: the dump's xfs has {what}: mkfs.xfs makes no such XFS")), "{}", p[0]);
+        }
+        // A group past 1 TiB isn't made the filesystem's size: a damaged
+        // superblock (F1 of the review of a2d4dc7c5).
+        let p = problems(&dump(28 * M, &xfs(&[("ag_blocks", "268435457")]), ""));
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert!(p[0].starts_with("vda1: the dump's xfs has ag_blocks 268435457, more than its blocks 4096: mkfs.xfs makes no such XFS; the dump is damaged"), "{}", p[0]);
+        // 1 TiB itself is.
+        assert!(problems(&dump(28 * M, &xfs(&[("ag_blocks", "268435456")]), "")).is_empty());
+    }
+
+    /// An internal log more than mkfs.xfs makes room for in the group it
+    /// puts it in (commands.rs `xfs_log_room`; F2 of the review of
+    /// a2d4dc7c5): the most mkfs.xfs 6.13.0 and 6.18.0 take is no problem,
+    /// and a block more is refused here, before the wipe, not by mkfs.xfs
+    /// after it.
+    #[test]
+    fn an_xfs_log_mkfs_makes_no_room_for() {
+        // A 16 MiB XFS of one group, crc, finobt and reflink, sectors and
+        // inodes of 512 bytes, its log the most mkfs.xfs takes, with KV in
+        // place of its own.
+        let xfs = |kv: &[(&str, &str)]| {
+            let mut f = vec![
+                ("block_size", "4096"),
+                ("blocks", "4096"),
+                ("ag_count", "1"),
+                ("ag_blocks", "4096"),
+                ("sector_size", "512"),
+                ("inode_size", "512"),
+                ("log_blocks", "4053"),
+                ("size_bytes", "16777216"),
+                ("features", r#"["crc", "finobt", "reflink", "sparse"]"#),
+            ];
+            for &(k, v) in kv {
+                f.retain(|&(o, _)| o != k);
+                f.push((k, v));
+            }
+            let f: Vec<String> = f.iter().map(|(k, v)| format!(r#""{k}": {v}"#)).collect();
+            format!(r#"{{"type": "xfs", {}}}"#, f.join(", "))
+        };
+        // Four groups of 16 MiB; two of 32 MiB, the second 20 MiB; one of
+        // 32 MiB and a 10 MiB one mkfs.xfs leaves out.
+        let four = [("blocks", "16384"), ("size_bytes", "67108864"), ("ag_count", "4")];
+        let two = [("blocks", "13312"), ("size_bytes", "54525952"), ("ag_count", "2"), ("ag_blocks", "8192")];
+        let stub = [("blocks", "10752"), ("size_bytes", "44040192"), ("ag_count", "2"), ("ag_blocks", "8192")];
+        let with = |base: &[(&'static str, &'static str)], log: &'static str| {
+            let mut kv = base.to_vec();
+            kv.push(("log_blocks", log));
+            xfs(&kv)
+        };
+        for c in [
+            xfs(&[]),
+            // One group past its filesystem: made its size, the same room.
+            xfs(&[("ag_blocks", "8192")]),
+            // A 1 MiB stripe unit: twice it for the root inode chunk.
+            xfs(&[("stripe_unit", "256"), ("stripe_width", "512"), ("log_blocks", "3573")]),
+            with(&four, "4085"),
+            with(&two, "5114"),
+            with(&stub, "8149"),
+            // An external log is no group's.
+            xfs(&[("log_internal", "false"), ("log_blocks", "4096")]),
+        ] {
+            assert!(problems(&dump(0, &c, "")).is_empty(), "{c}");
+        }
+        // The most it takes, one less than the log, in group 0 of 1.
+        let room = |n: u64, ag: u64| {
+            format!("an internal log of log_blocks {n}, more than the {} blocks mkfs.xfs makes room for in group 0 of 1, the one it puts the log in: {ag} blocks less its headers, reserves and the root directory's inode chunk", n - 1)
+        };
+        for (c, what) in [
+            (xfs(&[("log_blocks", "4054")]), room(4054, 4096)),
+            (xfs(&[("stripe_unit", "256"), ("stripe_width", "512"), ("log_blocks", "3574")]), room(3574, 4096)),
+            (with(&four, "4086"), "an internal log of log_blocks 4086, more than the 4085 blocks mkfs.xfs makes room for in group 2 of 4, the one it puts the log in: 4096 blocks less its headers and reserves".into()),
+            (with(&two, "5115"), "an internal log of log_blocks 5115, more than the 5114 blocks past the headers of group 1 of 2, the one mkfs.xfs puts the log in: the short last group, of 5120 blocks".into()),
+            (with(&stub, "8150"), room(8150, 8192)),
+        ] {
+            for part in [64 * M, 0] {
+                let p = problems(&dump(part, &c, ""));
+                assert_eq!(p.len(), 1, "{c}: {p:?}");
+                assert_eq!(p[0].str_field("dev"), Some("vda1"));
+                assert!(
+                    p[0].starts_with(&format!("vda1: the dump's xfs has {what}: mkfs.xfs (xfsprogs 5.19 and newer) makes no such log, and fails on it only once the disk is wiped")),
+                    "{}",
+                    p[0]
+                );
+            }
         }
     }
 

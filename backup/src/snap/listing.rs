@@ -5,6 +5,8 @@
 //! which must not move while a root is read live.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -52,14 +54,23 @@ pub struct Listing {
 /// ROOT or a directory under it can't be read, the mount table can't, or
 /// it has more than MAX entries.
 pub fn list(root: &Path, max: usize) -> Result<Listing, String> {
-    let t = std::fs::read_to_string("/proc/thread-self/mountinfo")
-        .map_err(|e| format!("mountinfo: {e}"))?;
-    let mounts: BTreeSet<PathBuf> = bko_holt::mounts::parse_mountinfo(&t)
-        .into_iter()
-        .map(|m| PathBuf::from(m.target))
+    let t = std::fs::read("/proc/thread-self/mountinfo").map_err(|e| format!("mountinfo: {e}"))?;
+    let mounts: BTreeSet<PathBuf> = mount_points(&t)
         .filter(|p| p.starts_with(root) && p != root)
         .collect();
     list_in(root, max, &mounts)
+}
+
+/// The mount points in INFO (mountinfo), whatever their bytes: each byte
+/// goes through the parser as the character of its number.
+fn mount_points(info: &[u8]) -> impl Iterator<Item = PathBuf> {
+    let text: String = info.iter().map(|b| char::from(*b)).collect();
+    bko_holt::mounts::parse_mountinfo(&text)
+        .into_iter()
+        .map(|m| {
+            let bytes = m.target.chars().filter_map(|c| u8::try_from(c).ok());
+            PathBuf::from(OsString::from_vec(bytes.collect()))
+        })
 }
 
 /// `list`, MOUNTS the mount points to leave out.  An entry on another
@@ -81,7 +92,11 @@ pub fn list_in(root: &Path, max: usize, mounts: &BTreeSet<PathBuf>) -> Result<Li
         let read = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         for ent in read {
             let ent = ent.map_err(|e| format!("{}: {e}", dir.display()))?;
-            let name = ent.file_name().to_string_lossy().into_owned();
+            // One that isn't UTF-8 quoted, each such byte as `\xNN`.
+            let name = ent
+                .file_name()
+                .into_string()
+                .unwrap_or_else(|n| format!("{n:?}"));
             let path = ent.path();
             let meta =
                 std::fs::symlink_metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -208,6 +223,33 @@ mod tests {
                 .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs)),
         )
         .unwrap();
+    }
+
+    /// Names that differ only in a byte that isn't UTF-8 stay apart: a
+    /// mount point's and another folder's, and two files'.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_that_arent_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let t = bko_holt::testutil::TempDir::new("bkob-latin1");
+        let r = t.path();
+        for d in [&b"caf\xe9"[..], b"caf\xe8", b"a b"] {
+            std::fs::create_dir(r.join(OsStr::from_bytes(d))).unwrap();
+        }
+        let line = |at: &[u8]| {
+            let r = r.as_os_str().as_bytes();
+            [b"36 1 0:9 / ", r, b"/", at, b" rw - ext4 /dev/sdb1 rw\n"].concat()
+        };
+        let info = [line(b"caf\xe9"), line(b"a\\040b")].concat();
+        let mounts: BTreeSet<PathBuf> = mount_points(&info).collect();
+        let a = list_in(r, LISTING_MAX, &mounts).unwrap();
+        assert_eq!(a.entries.len(), 2, "{:?}", a.entries.keys());
+        for f in [&b"\xe9"[..], b"\xe8"] {
+            std::fs::write(r.join(OsStr::from_bytes(f)), f).unwrap();
+        }
+        let b = list_in(r, LISTING_MAX, &mounts).unwrap();
+        assert_eq!(b.entries.len(), 4, "{:?}", b.entries.keys());
     }
 
     #[test]

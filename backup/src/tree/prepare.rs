@@ -20,6 +20,7 @@
 
 use crate::exit::{Exit, Stop};
 use bko_holt::mounts::Mount;
+use std::path::Path;
 use std::time::Duration;
 
 /// The automount points always walked into.
@@ -35,7 +36,7 @@ pub const LOCAL_TYPES: &[&str] = &[
 pub const AUTOMOUNT_TIMEOUT: Duration = Duration::from_secs(120);
 
 fn table() -> Vec<Mount> {
-    std::fs::read_to_string("/proc/thread-self/mountinfo")
+    crate::ns::read_lossy("/proc/thread-self/mountinfo")
         .map(|t| bko_holt::mounts::parse_mountinfo(&t))
         .unwrap_or_default()
 }
@@ -66,9 +67,10 @@ pub fn automount_points(table: &[Mount], fstab: &[bko_holt::mounts::FstabEntry])
 /// it before `ns::enter`: the threads it starts (a child's output read) are
 /// gone when it returns.
 pub fn walk_automounts(say: &mut dyn FnMut(&str)) {
-    let fstab = std::fs::read_to_string("/etc/fstab")
-        .map(|t| bko_holt::mounts::parse_fstab(&t))
-        .unwrap_or_default();
+    let fstab = super::facts::fstab(Path::new("/etc/fstab")).unwrap_or_else(|e| {
+        say(&e);
+        Vec::new()
+    });
     for p in automount_points(&table(), &fstab) {
         // Opening the directory crosses the automount; a child does it, so
         // one that never answers is left behind.

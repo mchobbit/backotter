@@ -894,8 +894,8 @@ this spec left it open, and what later steps fill in:
   this tool's damaged snapshots of its group still missing blobs, in
   step 14 before the prune (open question 19, changed 2026-12-22; BB11
   below); `check --repair`'s tagging is unchanged.
-  A drive mounted under a folder others can write is not used: the run
-  mounts it itself.
+  A drive mounted under a folder others can write, or at a path that
+  isn't UTF-8, is not used: the run mounts it itself.
 
 *Built (BB11: backup/src/run/forget.rs the keep policy, the prune's
 schedule and step 14; run/owed.rs items 1-6 with their stop points;
@@ -2650,9 +2650,11 @@ in bs1-backup and bs1-common, and in each OS's design doc):
 | Guix System | `ID=guix` | Shepherd and mcron, no systemd units or `/etc/cron.d`: needs a Guix service |
 | a container | `systemd-detect-virt --container` | not a machine |
 
-Also refused: a file system on an internal disk the tree doesn't cover and
-setup didn't leave out; a ZFS dataset whose key isn't loaded; a token-only
-LUKS volume; a target on a recorded disk; a root not on a recorded disk.
+Also refused: a file system on an internal disk the tree doesn't cover, or
+whose mount point isn't UTF-8 (the dump can't name it, so a restore would
+put its files elsewhere), and setup didn't leave out; a ZFS dataset whose
+key isn't loaded; a token-only LUKS volume; a target on a recorded disk; a
+root not on a recorded disk.
 
 *Built (BB5, backup/src/tree/ (plan, coverage, others, facts, build,
 prepare), special.rs, sweep.rs, tool.rs; nothing calls them until BB6;
@@ -2689,7 +2691,9 @@ tests/tree_root.rs).*  Where this spec left it open:
   a mounted one is taken out of the tree, every one said in the result.
 - Other disks: USB and SD disks count as removable; a disk fstab names
   without `nofail` (or `noauto`) is internal whatever sysfs says; a mounted
-  file system on a removable disk is said, not in the backup.
+  file system on a removable disk is said, not in the backup.  fstab and
+  the mount table are read as bko-holt reads them (a byte that isn't UTF-8
+  is U+FFFD); an fstab that is there and can't be read fails the run.
 - Automounts are walked into before the namespace is entered (a private
   namespace never sees a mount an automount makes later): `/boot`, `/efi`,
   `/boot/efi` and fstab's `x-systemd.automount` entries of local disk

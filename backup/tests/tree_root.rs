@@ -5,7 +5,8 @@
 //! directory with its source's metadata, read-only binds; then each
 //! refusal (a link on the way, a directory of a file system, a staged
 //! directory that isn't empty) and failure (a mount that isn't the
-//! dump's), each leaving nothing mounted; then the release.
+//! dump's), each leaving nothing mounted; then the release.  All with
+//! something else mounted at a path that isn't UTF-8.
 
 fn main() {
     #[cfg(target_os = "linux")]
@@ -17,7 +18,7 @@ mod linux {
     use bko_backup::exit::Exit;
     use bko_backup::ns;
     use bko_backup::tree::build::{Options, Tree};
-    use bko_backup::tree::{Entry, Hint, Origin, Plan};
+    use bko_backup::tree::{Entry, Hint, Origin, Plan, facts};
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -74,9 +75,9 @@ mod linux {
     }
 
     fn mounts_under(p: &str) -> Vec<String> {
-        bko_holt::mounts::parse_mountinfo(
-            &std::fs::read_to_string("/proc/thread-self/mountinfo").unwrap(),
-        )
+        bko_holt::mounts::parse_mountinfo(&String::from_utf8_lossy(
+            &std::fs::read("/proc/thread-self/mountinfo").unwrap(),
+        ))
         .into_iter()
         .filter(|m| m.target == p || m.target.starts_with(&format!("{p}/")))
         .map(|m| format!("{} {} {}", m.target, m.fstype, m.options))
@@ -98,7 +99,18 @@ mod linux {
 
     #[allow(clippy::too_many_lines)]
     fn child() {
+        use std::os::unix::ffi::OsStrExt;
         ns::enter().unwrap();
+        // Something else mounted, at a path in Latin-1.
+        let other = Path::new(S).join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        std::fs::create_dir_all(&other).unwrap();
+        let st = Command::new("mount")
+            .args(["-t", "tmpfs", "latin1"])
+            .arg(&other)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        check("the machine's facts", facts::gather().is_ok());
         let root = source("rootsrc");
         let home = source("homesrc");
         let sub = source("subsrc");

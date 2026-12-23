@@ -127,9 +127,20 @@ pub fn bind(from: &str, to: &Path) -> std::io::Result<()> {
     )
 }
 
+/// The text of P (a mount table, fstab) as bko-holt reads it (`Sys::read`):
+/// a byte that isn't UTF-8, which a mount point's name or a comment can
+/// hold, is U+FFFD (`tree::exact` tells a path with one).
+///
+/// # Errors
+///
+/// read(2)'s.
+pub fn read_lossy(p: impl AsRef<Path>) -> std::io::Result<String> {
+    std::fs::read(p).map(|b| String::from_utf8_lossy(&b).into_owned())
+}
+
 #[cfg(target_os = "linux")]
 fn read(p: &str) -> Result<String, String> {
-    std::fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))
+    read_lossy(p).map_err(|e| format!("{p}: {e}"))
 }
 
 /// The mount namespace /proc/PID/ns/mnt names (`mnt:[N]`).
@@ -551,6 +562,21 @@ mod tests {
                 .unwrap_err()
                 .contains("no mount")
         );
+    }
+
+    #[test]
+    fn read_whatever_its_bytes() {
+        let t = bko_holt::testutil::TempDir::new("bkob-lossy");
+        let p = t.path().join("mountinfo");
+        std::fs::write(
+            &p,
+            b"36 1 8:17 / /mnt/caf\xe9 rw - ext4 /dev/sdb1 rw\n37 1 8:18 / /srv rw - xfs /dev/sdb2 rw\n",
+        )
+        .unwrap();
+        let m = bko_holt::mounts::parse_mountinfo(&read_lossy(&p).unwrap());
+        let at: Vec<&str> = m.iter().map(|m| m.target.as_str()).collect();
+        assert_eq!(at, ["/mnt/caf\u{fffd}", "/srv"]);
+        assert!(read_lossy(t.path().join("none")).is_err());
     }
 
     #[test]

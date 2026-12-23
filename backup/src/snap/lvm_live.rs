@@ -82,7 +82,7 @@ fn make_dir_700(d: &Path) -> Result<(), String> {
 
 /// The mount on top at exactly AT in this namespace.
 fn mount_at(at: &str) -> Result<Option<bko_holt::mounts::Mount>, String> {
-    let t = std::fs::read_to_string("/proc/thread-self/mountinfo")
+    let t = crate::ns::read_lossy("/proc/thread-self/mountinfo")
         .map_err(|e| format!("mountinfo: {e}"))?;
     Ok(bko_holt::mounts::parse_mountinfo(&t)
         .into_iter()

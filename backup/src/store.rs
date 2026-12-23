@@ -545,7 +545,7 @@ fn fs_type(f: &File) -> Option<String> {
         .trim()
         .parse()
         .ok()?;
-    let mi = std::fs::read_to_string("/proc/thread-self/mountinfo").ok()?;
+    let mi = crate::ns::read_lossy("/proc/thread-self/mountinfo").ok()?;
     bko_holt::mounts::parse_mountinfo(&mi)
         .into_iter()
         .find(|m| m.id == id)

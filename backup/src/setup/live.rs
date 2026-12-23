@@ -109,7 +109,7 @@ impl SetupHost for System {
     }
 
     fn fs_type(&self, p: &Path) -> Option<String> {
-        let info = std::fs::read_to_string("/proc/thread-self/mountinfo").ok()?;
+        let info = crate::ns::read_lossy("/proc/thread-self/mountinfo").ok()?;
         let at = p.to_str()?;
         bko_holt::mounts::parse_mountinfo(&info)
             .into_iter()

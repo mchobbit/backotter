@@ -254,7 +254,7 @@ mod linux {
             .trim()
             .parse()
             .ok()?;
-        let mi = std::fs::read_to_string("/proc/thread-self/mountinfo").ok()?;
+        let mi = crate::ns::read_lossy("/proc/thread-self/mountinfo").ok()?;
         mount_devno(&mi, id)
     }
 

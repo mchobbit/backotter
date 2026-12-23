@@ -169,8 +169,12 @@ pub fn mounted_at(
 /// Whether every folder above the mount point AT (not AT itself, which the
 /// mount covers) is root's and no other user can write it: no one else can
 /// move AT.  (A drive mounted below /tmp or a user's folder is mounted
-/// again by the run, in its namespace.)
+/// again by the run, in its namespace.)  False too for a mount point that
+/// isn't UTF-8: AT, from the mount table, is another path (`exact`).
 pub fn closed_above(at: &Path) -> bool {
+    if !crate::tree::exact(&at.to_string_lossy()) {
+        return false;
+    }
     let mut p = at.parent();
     while let Some(d) = p {
         let Ok(m) = std::fs::symlink_metadata(d) else {
@@ -299,7 +303,7 @@ impl Host for System {
             return Ok(None);
         };
         let dev_s = dev.display().to_string();
-        let info = std::fs::read_to_string("/proc/thread-self/mountinfo")
+        let info = ns::read_lossy("/proc/thread-self/mountinfo")
             .map_err(|e| Stop::new(Exit::Failed, "target", format!("mountinfo: {e}")))?;
         let table = bko_holt::mounts::parse_mountinfo(&info);
         let closed = |t: &str| closed_above(Path::new(t));
@@ -350,7 +354,7 @@ impl Host for System {
         if f.fstype.is_none() {
             if let (Some(at), Ok(info)) = (
                 self.target.as_ref().and_then(|p| p.to_str()),
-                std::fs::read_to_string("/proc/thread-self/mountinfo"),
+                ns::read_lossy("/proc/thread-self/mountinfo"),
             ) {
                 f.fstype = bko_holt::mounts::parse_mountinfo(&info)
                     .into_iter()
@@ -539,7 +543,7 @@ impl Host for System {
     }
 
     fn still_ro(&mut self, from: &str) -> bool {
-        std::fs::read_to_string("/proc/thread-self/mountinfo").is_ok_and(|t| {
+        ns::read_lossy("/proc/thread-self/mountinfo").is_ok_and(|t| {
             bko_holt::mounts::parse_mountinfo(&t)
                 .iter()
                 .rev()
@@ -673,7 +677,7 @@ fn carriers(uuid: &str) -> Option<Vec<String>> {
 
 /// The active swap files (`/proc/swaps`'s `file` lines).
 fn swap_files() -> Vec<String> {
-    std::fs::read_to_string("/proc/swaps")
+    ns::read_lossy("/proc/swaps")
         .unwrap_or_default()
         .lines()
         .skip(1)
@@ -739,6 +743,8 @@ mod tests {
     fn folders_above_a_mount_point() {
         // / and /proc are root's, closed to others.
         assert!(closed_above(Path::new("/proc/self")));
+        // A mount point that isn't UTF-8: where it is isn't known.
+        assert!(!closed_above(Path::new("/proc/caf\u{fffd}")));
         let t = bko_holt::testutil::TempDir::new("bkob-closed");
         let d = t.path().join("open");
         std::fs::create_dir(&d).unwrap();

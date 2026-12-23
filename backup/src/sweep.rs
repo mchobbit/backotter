@@ -300,7 +300,7 @@ mod linux {
     /// Each btrfs file system the namespace has mounted, once: its
     /// top level mounted, its leftovers deleted, unmounted.
     fn btrfs(s: &mut Swept) {
-        let Ok(info) = std::fs::read_to_string("/proc/thread-self/mountinfo") else {
+        let Ok(info) = crate::ns::read_lossy("/proc/thread-self/mountinfo") else {
             return;
         };
         let mut seen = BTreeSet::new();

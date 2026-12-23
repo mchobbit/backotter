@@ -179,7 +179,7 @@ fn refused(code: &'static str, e: impl Into<String>) -> Stop {
 
 /// The mount table of this thread's namespace.
 fn mount_table() -> Result<Vec<Mount>, Stop> {
-    std::fs::read_to_string("/proc/thread-self/mountinfo")
+    crate::ns::read_lossy("/proc/thread-self/mountinfo")
         .map(|t| bko_holt::mounts::parse_mountinfo(&t))
         .map_err(|e| failed(format!("/proc/thread-self/mountinfo: {e}")))
 }

@@ -212,9 +212,10 @@ pub struct Plan {
 ///
 /// Refused (exit 3), every reason said: a source the backup can't read
 /// (no `/` on the recorded disks, a source nothing mounts and no hint
-/// mounts, a raw one), a file system on a recorded disk nothing mounts, a
-/// dataset whose key isn't loaded or that nothing mounts and load wouldn't
-/// either, the target on a recorded disk.  Bad layout: exit 1.
+/// mounts, a raw one), a file system on a recorded disk nothing mounts, or
+/// at a mount point that isn't UTF-8, a dataset whose key isn't loaded or
+/// that nothing mounts and load wouldn't either, the target on a recorded
+/// disk.  Bad layout: exit 1.
 pub fn plan(layout: &Value, setup: &Setup<'_>) -> Result<Plan, Stop> {
     let srcs = sources::parse(layout).map_err(|e| Stop::new(Exit::Failed, "layout", e))?;
     let pools = sources::layout_pools(layout);
@@ -239,6 +240,7 @@ pub fn plan(layout: &Value, setup: &Setup<'_>) -> Result<Plan, Stop> {
         &mut said,
         &mut r,
     );
+    coverage::named(&entries, &mut r);
     r.result()?;
     Ok(Plan { entries, said })
 }
@@ -300,6 +302,13 @@ pub fn path_ok(p: &str) -> bool {
             && p[1..]
                 .split('/')
                 .all(|c| !c.is_empty() && c != "." && c != ".."))
+}
+
+/// Whether P, a path from the mount table, fstab or the dump, is the one on
+/// disk: a byte that isn't UTF-8 is U+FFFD in them (`ns::read_lossy`), and
+/// P then names nothing, or something else.
+pub fn exact(p: &str) -> bool {
+    !p.contains(char::REPLACEMENT_CHARACTER)
 }
 
 /// P's components (none for `/`).
@@ -521,6 +530,48 @@ mod tests {
                 .starts_with("/boot/efi (vfat /dev/vda1): left out by setup: not in the backup")
         );
         assert!(p.said[1].starts_with("/home (zfs zroot/home): left out by setup"));
+    }
+
+    /// A file system mounted at a path that isn't UTF-8 (U+FFFD in the
+    /// dump) is refused, unless setup left it out.
+    #[test]
+    fn a_mount_point_the_dump_cant_name() {
+        let l = |source: &str| {
+            let text = r#"{"storage": {"disks": [{"name": "vda", "partitions": [
+                {"name": "vda1", "mounted_at": ["/"],
+                 "content": {"type": "ext4", "usage": "filesystem", "uuid": "U-1"}},
+                {"name": "vda2", "mounted_at": ["/mnt/caf\ufffd"],
+                 "content": {"type": "ext4", "usage": "filesystem", "uuid": "U-2"}}]}],
+                "backup_sources": [
+                {"path": "/", "from": "/", "device": "vda1", "fstype": "ext4", "source": "/dev/vda1"},
+                {"path": "/mnt/caf\ufffd", "from": "/mnt/caf\ufffd", SOURCE}]}}"#;
+            bko_holt::json::parse(&text.replace("SOURCE", source)).unwrap()
+        };
+        let lo = [LeftOut {
+            id: LeftOutId::Uuid("U-2".into()),
+            path: None,
+        }];
+        let left = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        let own = l(r#""device": "vda2", "fstype": "ext4", "source": "/dev/vda2""#);
+        let s = plan(&own, &NONE).unwrap_err();
+        assert_eq!((s.exit, s.code), (Exit::Refused, "uncovered"));
+        assert!(
+            s.text
+                .starts_with("/dev/vda2 (ext4): its mount point /mnt/caf\u{fffd} isn't UTF-8"),
+            "{}",
+            s.text
+        );
+        assert_eq!(shown(&plan(&own, &left).unwrap()), ["/ /dev/vda1 live"]);
+        // Two mounts whose paths differ only in that byte: the dump's
+        // sources have one, here a USB stick's.
+        let usb = l(r#""device": null, "fstype": "vfat", "source": "/dev/sdb1""#);
+        let s = plan(&usb, &NONE).unwrap_err();
+        assert_eq!((s.exit, s.code), (Exit::Refused, "uncovered"));
+        assert!(s.text.starts_with("vda2 (ext4, UUID U-2)"), "{}", s.text);
+        assert_eq!(shown(&plan(&usb, &left).unwrap()), ["/ /dev/vda1 live"]);
     }
 
     /// Every Linux system of the corpus that isn't refused in v1 plans.

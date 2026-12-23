@@ -2,7 +2,8 @@
 //! process of one thread, and the harness runs each test on a thread of its
 //! own).  `enter` in a child process gives it a mount namespace of its own,
 //! `/` rprivate with nothing shared, and a tmpfs at `RUN_DIR` the system's
-//! namespace doesn't see; with a second thread running it refuses.
+//! namespace doesn't see, whatever else is mounted (a mount point whose
+//! name isn't UTF-8); with a second thread running it refuses.
 
 fn main() {
     #[cfg(target_os = "linux")]
@@ -28,6 +29,7 @@ mod linux {
             _ => {
                 refuses_threads();
                 isolates();
+                takes_any_mount_point();
                 println!("ns_root: ok");
             }
         }
@@ -63,9 +65,13 @@ mod linux {
     /// The child started in MODE, its first `bko-ns-` line, and what
     /// INSPECT (given its pid) finds while it is still in its namespace.
     fn with_child<T>(mode: &str, inspect: impl FnOnce(u32) -> T) -> (String, T) {
+        let exe = std::env::current_exe().unwrap();
+        with_command(Command::new(exe).env(CHILD, mode), inspect)
+    }
+
+    fn with_command<T>(child: &mut Command, inspect: impl FnOnce(u32) -> T) -> (String, T) {
         let made = !Path::new(RUN_DIR).exists();
-        let mut child = Command::new(std::env::current_exe().unwrap())
-            .env(CHILD, mode)
+        let mut child = child
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -119,5 +125,24 @@ mod linux {
         let m = ns::mount_at(&mounts, Path::new(RUN_DIR)).unwrap();
         assert!(ours(m) && m.fstype == "tmpfs", "{m:?}");
         assert!(!parent.iter().any(ours), "the tmpfs reached the system");
+    }
+
+    /// Something is mounted at a path in Latin-1 (in a namespace of the
+    /// child's own, which it enters `ns::enter`'s from).
+    fn takes_any_mount_point() {
+        use std::os::unix::ffi::OsStrExt;
+        let t = bko_holt::testutil::TempDir::new("bkob-ns-latin1");
+        let at = t.path().join(std::ffi::OsStr::from_bytes(b"caf\xe9"));
+        std::fs::create_dir(&at).unwrap();
+        let mut c = Command::new("unshare");
+        c.args(["-m", "sh", "-c"])
+            .arg("mount -t tmpfs bkob-latin1 \"$1\" && exec \"$0\"")
+            .args([std::env::current_exe().unwrap(), at])
+            .env(CHILD, "one");
+        let (line, info) = with_command(&mut c, |pid| {
+            std::fs::read(format!("/proc/{pid}/mountinfo")).unwrap()
+        });
+        assert!(info.windows(5).any(|w| w == b"caf\xe9 "), "not mounted");
+        assert!(line.starts_with("bko-ns-ready "), "{line:?}");
     }
 }

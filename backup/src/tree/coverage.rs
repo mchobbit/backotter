@@ -23,10 +23,11 @@
 //!   datasets the dump saw mounted, so its files would come back in its
 //!   parent's); a `mountpoint=legacy` one nothing mounts is said, not in
 //!   the backup;
+//! - each is mounted at a path the layout can name (UTF-8);
 //! - the target is on none of the recorded disks.
 
 use super::sources::{layout_pools, pool_of};
-use super::{Entry, Hint, Origin, Refusals, Setup, path_ok};
+use super::{Entry, Hint, Origin, Refusals, Setup, exact, path_ok};
 use bko_holt::json::Value;
 use std::collections::BTreeSet;
 
@@ -298,12 +299,37 @@ fn hidden_at(d: &Dev, devs: &[Dev], entries: &[Entry]) -> Option<String> {
             Some(e) if other_fs(e) => {
                 first.get_or_insert_with(|| p.clone());
             }
+            // The dump's sources have one of two mounts whose paths differ
+            // only in bytes that aren't UTF-8.
+            None if !exact(p) => {
+                first.get_or_insert_with(|| p.clone());
+            }
             // A mount the tree has no entry at (an alias in another
             // mount, the keystore the dump leaves out) or one of D's own.
             _ => return None,
         }
     }
     first
+}
+
+/// Every one of ENTRIES is at a path the layout can name: one that isn't
+/// UTF-8 has U+FFFD in the dump (`exact`), another path.  Refusals go to R.
+pub fn named(entries: &[Entry], r: &mut Refusals) {
+    for e in entries {
+        let from = match &e.origin {
+            Origin::Live { from } => from.as_str(),
+            _ => "",
+        };
+        if let Some(p) = [e.path.as_str(), from].into_iter().find(|p| !exact(p)) {
+            r.add(
+                "uncovered",
+                format!(
+                    "{} ({}): its mount point {p} isn't UTF-8, which the layout can't name, so a restore would put its files elsewhere: mount it at another path, or leave it out with setup",
+                    e.source, e.fstype
+                ),
+            );
+        }
+    }
 }
 
 /// Every btrfs subvolume on the recorded disks is in the tree: mounted, or

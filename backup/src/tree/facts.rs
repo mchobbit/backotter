@@ -134,22 +134,32 @@ pub fn parse_zpool_list(out: &str) -> BTreeMap<String, Vec<String>> {
     pools
 }
 
+/// The entries of fstab P; none when it isn't there.
+///
+/// # Errors
+///
+/// It is there and can't be read.
+pub fn fstab(p: &Path) -> Result<Vec<bko_holt::mounts::FstabEntry>, String> {
+    match crate::ns::read_lossy(p) {
+        Ok(t) => Ok(bko_holt::mounts::parse_fstab(&t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("{}: {e}", p.display())),
+    }
+}
+
 /// The facts, gathered now.
 ///
 /// # Errors
 ///
-/// The mount table can't be read, or ZFS is mounted and `zpool list`
-/// fails.
+/// The mount table or fstab can't be read, or ZFS is mounted and `zpool
+/// list` fails.
 pub fn gather() -> Result<Facts, String> {
-    let info = std::fs::read_to_string("/proc/thread-self/mountinfo")
+    let info = crate::ns::read_lossy("/proc/thread-self/mountinfo")
         .map_err(|e| format!("/proc/thread-self/mountinfo: {e}"))?;
     let mounts = bko_holt::mounts::parse_mountinfo(&info);
-    let fstab = std::fs::read_to_string("/etc/fstab")
-        .map(|t| bko_holt::mounts::parse_fstab(&t))
-        .unwrap_or_default();
     let mut f = Facts {
         mounts,
-        fstab,
+        fstab: fstab(Path::new("/etc/fstab"))?,
         ..Facts::default()
     };
     for (tag, dir) in BY {
@@ -243,6 +253,24 @@ mod tests {
         assert_eq!(p["rpool"], ["/dev/vda2"]);
         assert_eq!(p["tank"], ["/dev/sdb1", "/dev/sdc1", "/dev/sdd1"]);
         assert_eq!(p.len(), 2);
+    }
+
+    #[test]
+    fn fstabs() {
+        let t = bko_holt::testutil::TempDir::new("bkob-fstab");
+        let p = t.path().join("fstab");
+        assert!(fstab(&p).unwrap().is_empty());
+        // A comment and a mount point in Latin-1.
+        std::fs::write(
+            &p,
+            b"# Datentr\xe4ger\nUUID=a /data ext4 defaults 0 2\nUUID=b /mnt/caf\xe9 ext4 nofail 0 2\n",
+        )
+        .unwrap();
+        let files: Vec<String> = fstab(&p).unwrap().into_iter().map(|e| e.file).collect();
+        assert_eq!(files, ["/data", "/mnt/caf\u{fffd}"]);
+        // There, and not to be read.
+        let e = fstab(t.path()).unwrap_err();
+        assert!(e.starts_with(&t.path().display().to_string()), "{e}");
     }
 
     #[test]

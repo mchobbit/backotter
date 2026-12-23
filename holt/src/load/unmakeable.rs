@@ -13,8 +13,9 @@
 //! written to a disk: sfdisk and `write-table` refuse it.
 //!
 //! On the other systems an extended partition: `write-table` makes none.
-//! The plan refuses that one only where this run writes the table; one that
-//! is on the target already stays.
+//! Nor a partition past the target's end, as a disk copied to a smaller one
+//! has (`misfit`).  The plan refuses these two only where this run writes
+//! the table; one that is on the target already stays.
 //!
 //! And a volume group with a PV on no device of the dump (`lost_pvs`), as
 //! one is on a disk that keeps an older GPT: assemble would stop at its
@@ -23,8 +24,10 @@
 use super::codes::{Problem, ProblemCode};
 use super::commands::Builder;
 use super::layout::Layout;
+use super::writetable;
 use crate::json::Value;
 use crate::other::Family;
+use crate::report::human;
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
@@ -100,6 +103,52 @@ fn clear_mbr(d: &Value) -> Option<String> {
             "clear that table on the source, which the array doesn't use, on each member that has one (`wipefs /dev/{n}` lists what is on the disk; `wipefs -b -f -o 0x1fe /dev/{n}`, the offset it lists for dos and only that line, clears it with the array running and keeps a copy of it in root's home)"
         )
     })
+}
+
+/// Why `write-table` can't put the table of the disk D of V on a disk of
+/// SIZE bytes, for another reason than `why`, and what to do then.
+fn misfit(v: &Value, d: &Value, size: u64) -> Option<(String, String)> {
+    Family::of_layout(v).filter(|_| !crate::rawpart::unmapped_kind(d))?;
+    let kind = d.at(&["partition_table", "type"]).and_then(Value::as_str);
+    kind.filter(|k| matches!(*k, "gpt" | "dos" | "mbr"))?;
+    let e = writetable::check(d, size).err()?;
+    let end = |p: &Value| {
+        let start = p.get_u64_lenient("start_lba")?;
+        let end = start.checked_add(p.get_u64_lenient("sectors")?)?;
+        end.checked_mul(writetable::sector_size(d))
+    };
+    let parts = arr(d, &["partitions"]);
+    let last = parts.iter().filter_map(end).max().unwrap_or(0);
+    // (A GPT's backup, after the last partition, takes less than 1 MiB.)
+    let mut sizes = [last, last.saturating_add(1 << 20)].into_iter();
+    let fits = |n: &u64| *n > size && writetable::check(d, *n).is_ok();
+    let Some(n) = sizes.find(fits) else {
+        return Some((
+            e,
+            "correct that table on the source, then dump and back up again".to_string(),
+        ));
+    };
+    let past: Vec<&str> = parts
+        .iter()
+        .filter(|p| end(p).is_some_and(|end| end > size))
+        .filter_map(|p| s(p, "name"))
+        .collect();
+    let why = if past.is_empty() {
+        e
+    } else {
+        format!(
+            "its partitions go past the end of a disk of {} ({})",
+            human(size),
+            past.join(", ")
+        )
+    };
+    Some((
+        why,
+        format!(
+            "use a disk of at least {} ({n} bytes), or correct that table on the source (delete what is past its disk's end, if nothing needs it), then dump and back up again",
+            human(n)
+        ),
+    ))
 }
 
 /// Where V's disk N, or a partition of it, was mounted or is by fstab.
@@ -381,7 +430,12 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
         .filter_map(|d| {
             let n = s(d, "name")?;
             let Some(why) = never(v, d) else {
-                let why = extended(v, d)?;
+                let Some(why) = extended(v, d) else {
+                    let (why, way) = misfit(v, d, d.get_u64_lenient("size_bytes")?)?;
+                    return Some(format!(
+                        "{n}: {why}: bko-holt load can't write that table on a disk of the same size, and refuses this layout there; {way}"
+                    ));
+                };
                 return Some(format!(
                     "{n}: {why}: bko-holt load refuses this layout, unless the system needs nothing on that disk and load is run by hand and told to leave it out (--leave-out-disk {n}); {NO_EXTENDED}, then dump and back up again"
                 ));
@@ -436,6 +490,30 @@ impl Builder<'_> {
         true
     }
 
+    /// The plan's problem where this run writes the table of the disk D,
+    /// named N, on a target that `misfit` says can't have it.  (A target
+    /// smaller than the source is `target_too_small`.)
+    fn misfit_problem(&mut self, d: &Value, n: &str) {
+        let m = self.names.mapping;
+        let size = m.target_bytes.iter().find(|(src, _)| src == n);
+        let source = d.get_u64_lenient("size_bytes").unwrap_or(0);
+        let Some((_, size)) = size.filter(|(_, b)| m.partition_runs && *b >= source) else {
+            return;
+        };
+        if let Some((why, way)) = misfit(&self.layout.v, d, *size) {
+            let to = m.target_of(n).unwrap_or_default();
+            self.coded(
+                Problem::new(
+                    ProblemCode::Unsupported,
+                    format!(
+                        "{n} -> /dev/{to}: {why}: load can't write the source's partition table there, and the restore would stop there with the disks wiped; {way}"
+                    ),
+                )
+                .with("disk", n),
+            );
+        }
+    }
+
     /// The plan's problem for each disk whose table load can't make.
     pub(crate) fn unmakeable_problems(&mut self) {
         let (v, m) = (&self.layout.v, self.names.mapping);
@@ -452,6 +530,10 @@ impl Builder<'_> {
                     "make that anew on a partition, or on a disk with no table",
                 ),
                 (None, Some(why)) if written && !m.problems.iter().any(said) => (why, NO_EXTENDED),
+                (None, None) => {
+                    self.misfit_problem(d, n);
+                    continue;
+                }
                 _ => continue,
             };
             let own = super::steamos::of(&self.layout.v).is_some()

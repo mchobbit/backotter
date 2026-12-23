@@ -234,7 +234,8 @@ the table:
   NUL is a problem: no plan line holds it.
 - MBR: the disk signature, primaries, the extended partition and its logical
   partitions at their recorded sectors, types and boot flags.  The other
-  systems' write-table makes no extended partition: the plan refuses one
+  systems' write-table makes no extended partition, nor a table with a
+  partition past the target's end: the plan refuses both
   (load/unmakeable.rs).
 - Hybrid MBRs are recreated from `protective_mbr.entries` (audit cmds-4,
   fit-1).  sfdisk writes a plain protective MBR (one 0xEE entry, in slot

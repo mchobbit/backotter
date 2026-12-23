@@ -555,6 +555,87 @@ fn an_extended_partition_already_there_is_not_refused() {
     }
 }
 
+/// Whatever else `write-table` refuses of another system's table, the plan
+/// refuses before the wipe, and the dump warns (QA 28; an entry past the
+/// disk's end: other/haiku.rs).  But for an imaged ESP's bytes, which a bug
+/// report's copy lacks: its plan is the dump's.
+#[test]
+fn what_write_table_refuses_the_plan_refuses() {
+    let mbr = r#"{"type": "dos", "sector_size": 512, "disk_signature": "1234abcd"}"#;
+    let gpt = r#"{"type": "gpt", "sector_size": 512, "disk_guid": "0a1b2c3d-4e5f-4061-8293-a4b5c6d7e8f9"}"#;
+    // (extra has 131072 sectors.)
+    let data = "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7";
+    for (table, ty, spans, why, way) in [
+        (
+            mbr,
+            "0x0c",
+            [(2048, 4096), (4096, 4096)],
+            "MBR partitions 1 and 2 overlap",
+            "correct that table on the source, then dump",
+        ),
+        (
+            mbr,
+            "0x0c",
+            [(126_976, 8192), (139_264, 2048)],
+            "its partitions go past the end of a disk of 64 MiB (extrax1, extrax2)",
+            "use a disk of at least 69 MiB (72351744 bytes), or correct that table on the source",
+        ),
+        (
+            gpt,
+            data,
+            [(2048, 4096), (8192, 122_870)],
+            "partition 2 (8192..=131061) overlaps GPT metadata or exceeds device",
+            "use a disk of at least 65 MiB (68152320 bytes), or correct that table on the source",
+        ),
+    ] {
+        for name in OTHERS {
+            let mut v = with_extra(name);
+            let disks = v.at_mut(&["storage", "disks"]);
+            let d = disks.and_then(Value::as_array_mut).unwrap().last_mut();
+            let parts: Vec<String> = (1..)
+                .zip(spans)
+                .map(|(i, (start, sectors))| format!(r#"{{"name": "extrax{i}", "number": {i}, "start_lba": {start}, "sectors": {sectors}, "size_bytes": {}, "type": "{ty}", "uuid": "0a1b2c3d-4e5f-4061-8293-a4b5c6d7e8f{i}"}}"#, sectors * 512))
+                .collect();
+            let d = d.unwrap();
+            d.put("partition_table", parse(table).unwrap());
+            d.put(
+                "partitions",
+                parse(&format!("[{}]", parts.join(", "))).unwrap(),
+            );
+            let (p, _) = checked(&v, &[], &[]);
+            assert!(
+                p.len() == 1
+                    && p[0].starts_with("extra: extra -> /dev/sd")
+                    && p[0].contains(&format!(": {why}: "))
+                    && p[0].contains(&format!("; {way}")),
+                "{name}: {p:?}"
+            );
+            let w = crate::load::unrecognised::dump_warnings(&v);
+            let w: Vec<&String> = w.iter().filter(|w| w.starts_with("extra: ")).collect();
+            assert!(
+                w.len() == 1
+                    && w[0].starts_with(&format!("extra: {why}: "))
+                    && w[0].contains(&format!("; {way}")),
+                "{name}: {w:?}"
+            );
+        }
+    }
+
+    let mut v = super::corpus_dump("omnios60");
+    let warned = crate::load::unrecognised::dump_warnings(&v);
+    let disks = v.at_mut(&["storage", "disks"]);
+    let d = &mut disks.and_then(Value::as_array_mut).unwrap()[0];
+    let parts = d.at_mut(&["partitions"]).and_then(Value::as_array_mut);
+    let mut parts = parts.unwrap().iter_mut();
+    let esp = parts.find(|p| p.get("esp_image").is_some()).unwrap();
+    let bare = r#"[{"offset": 0, "b64_omitted": 1024}]"#;
+    esp.put("esp_image", parse(bare).unwrap());
+    let e = crate::load::writetable::plan(d, d.get_u64("size_bytes").unwrap()).unwrap_err();
+    assert!(e.contains("bytes were left out"), "{e}");
+    assert_eq!(checked(&v, &[], &[]).0, [""; 0]);
+    assert_eq!(crate::load::unrecognised::dump_warnings(&v), warned);
+}
+
 /// What the system needs isn't left out.
 #[test]
 fn a_disk_the_system_needs_is_not_left_out() {

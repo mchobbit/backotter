@@ -1411,6 +1411,70 @@ mod tests {
             .collect()
     }
 
+    /// An entry past the disk's end (a disk copied to a smaller one), of
+    /// which Haiku makes nothing, or one that ends there: write-table refuses
+    /// it on a disk of that size, once that is wiped, so the plan does, and
+    /// the dump warns.  A disk it fits on takes it, and one with the table on
+    /// it already keeps that.
+    #[test]
+    fn an_entry_past_the_disks_end_is_refused_before_the_wipe() {
+        for (what, img, part, least) in [
+            (
+                "MBR, before Haiku's",
+                mbr(&[(0, 0, 0xeb, 40000), (1, 0x80, 0xeb, 2048)]),
+                "part1",
+                "20.5 MiB (21528576 bytes)",
+            ),
+            (
+                "MBR, after Haiku's",
+                mbr(&[(0, 0x80, 0xeb, 2048), (1, 0, 0xeb, 40000)]),
+                "part2",
+                "20.5 MiB (21528576 bytes)",
+            ),
+            (
+                "MBR, across the end",
+                mbr(&[(0, 0x80, 0xeb, 2048), (1, 0, 0xeb, 31744)]),
+                "1",
+                "16.5 MiB (17301504 bytes)",
+            ),
+            (
+                "GPT",
+                gpt(&[40000, 2048]),
+                "part1",
+                "21.5 MiB (22577152 bytes)",
+            ),
+        ] {
+            let (_t, sys) = haiku_on(&img, &[("/boot", "0")]);
+            let now = dumped(&sys);
+            let warned: Vec<&str> = now
+                .arr_at(&["warnings"])
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            let why =
+                format!("its partitions go past the end of a disk of 16 MiB (scsi_2_0_0_{part}): ");
+            let way = format!("; use a disk of at least {least}, or ");
+            assert!(
+                warned.len() == 1
+                    && warned[0].starts_with(&format!("scsi_2_0_0: {why}"))
+                    && warned[0].contains(&way),
+                "{what}: {warned:?}"
+            );
+            for v in [&now, &older(&now)] {
+                let got = refused_onto(v, 16, &[]);
+                assert!(
+                    got.len() == 1
+                        && got[0]
+                            .starts_with(&format!("scsi_2_0_0: scsi_2_0_0 -> /dev/sdq: {why}"))
+                        && got[0].contains(&way),
+                    "{what}: {got:?}"
+                );
+                assert_eq!(refused_onto(v, 21, &[]), Vec::<String>::new(), "{what}");
+                assert_eq!(refused_onto(v, 16, &img), Vec::<String>::new(), "{what}");
+            }
+        }
+    }
+
     /// With / on a logical partition the plan is refused, as it was when no
     /// partition of the dump had that name: write-table writes none, and
     /// stops with the disk wiped.  With another volume there it is for the

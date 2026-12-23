@@ -467,7 +467,16 @@ pub fn plain_own(date: &str) -> String {
     format!("It will be ERASED.  Anything saved on it after {date} is lost.")
 }
 pub fn own_disk(n: usize, host: &str, role: &str, date: &str) -> String {
-    format!("Old disk {n} is {host}'s own {role} disk.  It will be erased and refilled from the {date} backup: anything saved on it after that is lost.")
+    format!("Old disk {n} is {}.  It will be erased and refilled from the {date} backup: anything saved on it after that is lost.", own(host, role))
+}
+/// A disk of HOST's own by what it held (`disks::role`): `lovelace's own
+/// system disk`, `lovelace's own /srv disk`.
+fn own(host: &str, role: &str) -> String {
+    match role {
+        ROLE_SYSTEM => format!("{host}'s own {ROLE_SYSTEM_SHORT} disk"),
+        ROLE_NOTHING => format!("{host}'s own disk"),
+        _ => format!("{host}'s own {role} disk"),
+    }
 }
 pub const NOT_USED: &str = "Not used:";
 pub const NOT_OFFERED: &str = "Not offered:";
@@ -1139,7 +1148,7 @@ pub fn confirmed(n: usize) -> String {
     format!("Disk {n} confirmed.")
 }
 pub fn own_disk_review(name: &str, host: &str, role: &str, date: &str) -> String {
-    format!("The {name} is {host}'s own {role} disk: anything saved on it after {date} is lost.")
+    format!("The {name} is {}: anything saved on it after {date} is lost.", own(host, role))
 }
 /// Two or more of them, each by its name and what it held: one sentence,
 /// what is lost first, as a long one goes on past the screen's end.
@@ -2041,6 +2050,23 @@ pub const ALL: &[&str] = &[
 mod tests {
     use super::*;
     use crate::text::Clean;
+
+    /// An own disk by what it held, as `disks::role` says it.
+    #[test]
+    fn an_own_disk_is_named_by_what_it_held() {
+        for (role, own) in [(ROLE_SYSTEM, "own system disk"), ("/srv", "own /srv disk"), ("/srv, /home", "own /srv, /home disk"), (ROLE_NOTHING, "own disk")] {
+            assert_eq!(own_disk_review("CT1000P3PSSD8", "lovelace", role, "22 Nov 2026"), format!("The CT1000P3PSSD8 is lovelace's {own}: anything saved on it after 22 Nov 2026 is lost."));
+            assert_eq!(
+                own_disk(1, "lovelace", role, "22 Nov 2026"),
+                format!("Old disk 1 is lovelace's {own}.  It will be erased and refilled from the 22 Nov 2026 backup: anything saved on it after that is lost.")
+            );
+        }
+        let both = [("CT1000P3PSSD8".to_string(), ROLE_SYSTEM.to_string()), ("ST8000VN004-2M2101".to_string(), ROLE_NOTHING.to_string())];
+        assert_eq!(
+            own_disks_review(&both, "lovelace", "22 Nov 2026"),
+            "Anything saved after 22 Nov 2026 on lovelace's own disks is lost: the CT1000P3PSSD8 (the system) and the ST8000VN004-2M2101 (nothing mounted from it)."
+        );
+    }
 
     #[test]
     fn every_string_is_clean_as_it_is() {

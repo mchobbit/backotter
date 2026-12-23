@@ -17,11 +17,11 @@
   │                                                                          │  
   │ What can be done: If the old pool holds nothing you need (an old         │  
   │ install's leftover, say), let the restore erase it.  Else stop here:     │  
-  │ import it under another name and back up again, or restore onto anoth> > │  
+  │ v more below                                                             │  
   │                                                                          │  
   │ < It may be erased >   < Try again >   < Shell >   < Report >   < Back > │  
   └──────────────────────────────────────────────────────────────────────────┘  
- Left/Right: button | Enter: Try again | s: shell | r: report | Esc: back       
+ Arrows: text and buttons | Enter: Try again | s: shell | r: report | Esc: back 
 
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
@@ -46,7 +46,7 @@ bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbdddddddddddddddddddddddddDDDDDDDDDDDDDddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 D 0;1;7;30;47
 b 0;37;44
@@ -71,8 +71,8 @@ s 0;40
   |                                                                          |  
   | What can be done: If the old pool holds nothing you need (an old         |  
   | install's leftover, say), let the restore erase it.  Else stop here:     |  
-  | import it under another name and back up again, or restore onto anoth> > |  
+  | v more below                                                             |  
   |                                                                          |  
   | < It may be erased >   < Try again >   < Shell >   < Report >   < Back > |  
   +--------------------------------------------------------------------------+  
- Left/Right: button | Enter: Try again | s: shell | r: report | Esc: back       
+ Arrows: text and buttons | Enter: Try again | s: shell | r: report | Esc: back 

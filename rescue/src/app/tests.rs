@@ -3547,7 +3547,8 @@ fn a_luks_volume_of_unread_metadata_gets_the_defaults_only_on_a_yes() {
     ui.done();
     let help = ui.flat("Problem: the plan has a problem", 0);
     assert!(help.contains("sda3: the dump couldn't read its LUKS2 header's metadata") && help.contains("< Use the defaults >"), "{help}");
-    assert!(help.contains("If cryptsetup's default encryption settings will do, let the restore use them."), "{help}");
+    // The rest under it (pipe.rs reads this help to its end).
+    assert!(help.contains("What can be done: If cryptsetup's default encryption settings will do, v more below"), "{help}");
     let title = "Use the default encryption?";
     assert_eq!(ui.titles().iter().filter(|x| *x == title).count(), 2, "{:?}", ui.titles());
     let q = ui.flat(title, 0);
@@ -3778,6 +3779,35 @@ fn a_machines_own_disks_share_one_warning_on_review() {
         assert!(r.contains(want), "{want}: {r}");
     }
     ui.golden("Ready to restore", 0, "review-own-disks");
+}
+
+/// app-lovelace's plan with `/` on the WDC, which goes back to itself.
+fn own_system_disk(_: usize, doc: String) -> String {
+    let mut v = crate::json::parse(&doc).unwrap();
+    // The status of the disks comes by here too, and names none.
+    if let Some(wdc) = v.get_mut("disks").and_then(Value::as_array_mut).and_then(|d| d.get_mut(1)) {
+        wdc.get_mut("source").unwrap().put("mounts", Value::Arr(vec!["/".into()]));
+    }
+    v.compact()
+}
+
+/// An own disk that held `/` is its machine's "own system disk", on Disks
+/// and on Review.
+#[test]
+fn an_own_disk_with_the_system_is_the_own_system_disk() {
+    let mut t = disks_t("app-lovelace", false);
+    t.seen.borrow_mut().disks_plan = Some(own_system_disk);
+    t.seen.borrow_mut().review_plan = Some(own_system_disk);
+    let mut ui = Shots::new(to_review_and_quit());
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    for (title, want) in [
+        (s::DISKS_TITLE, "Old disk 2 is lovelace's own system disk. It will be erased and refilled from the 22 Nov 2026 backup: anything saved on it after that is lost."),
+        ("Ready to restore", "The WDC WD20EFRX-68EUZN0 is lovelace's own system disk: anything saved on it after 22 Nov 2026 is lost."),
+    ] {
+        let r = ui.flat(title, 0).split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(r.contains(want), "{want}: {r}");
+    }
 }
 
 #[test]

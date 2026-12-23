@@ -2405,7 +2405,8 @@ impl App {
         if self.machines().is_empty() {
             p.fixes.retain(|(_, g)| *g != Go::Reset(Step::Machine));
         }
-        let mut m = Message::new(Chrome::ours(p.screen, &s::problem_title(&p.title)), Clean::text(&p.text(), cap::PROBLEM));
+        // The program's own words, up to PROBLEM of them, and ours after.
+        let mut m = Message::new(Chrome::ours(p.screen, &s::problem_title(&p.title)), Clean::text(&p.text(), cap::PROBLEM * 2));
         m.buttons = Vec::new();
         for (i, (label, _)) in p.fixes.iter().enumerate() {
             m.buttons.push(Button::other(label, None, B_FIX + i));

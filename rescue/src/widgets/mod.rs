@@ -12,9 +12,10 @@
 //!   Enter presses what has it (on a part, the dialog's OK); Esc is Back
 //!   where there is a Back button; a button's letter presses it when the
 //!   focus isn't in a field.
-//! - A dialog's last text, under its list or fields, is never cut: where it
-//!   doesn't fit it scrolls (`View::of_text`).  Tab reaches it, and Enter
-//!   there goes on to the first button.
+//! - A dialog's last text (under its list or fields, or a message's only
+//!   one) is never cut: where it doesn't fit it scrolls (`View::of_text`).
+//!   The focus never starts on it.  Tab reaches it, and Enter there goes on
+//!   to a button; on a message's buttons Up and Down scroll it too.
 //! - `FullScreen` (run.rs) is the runner: the poll loop, resizes, the
 //!   periodic redraw, the too-small notice (D10), and `L`, `C` and `P` on
 //!   the first screen.
@@ -94,6 +95,11 @@ impl Part {
     fn takes_focus(&self) -> bool {
         matches!(self, Part::List(_) | Part::Field(_) | Part::View(_) | Part::Words(_) | Part::Serials(_) | Part::Cycle(_))
     }
+
+    /// The dialog's own text, where it scrolls.
+    fn is_text(&self) -> bool {
+        matches!(self, Part::View(v) if v.text)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +141,9 @@ pub struct Dialog {
     pub hidden: Vec<Button>,
     /// Esc is Back with no Back button (`Message::esc_back`).
     pub esc_back: bool,
+    /// The button Enter goes on to from text that scrolls: the one the
+    /// focus starts on (never a help's fix), else the first.
+    start: usize,
     /// Rows each part takes, from the last layout.
     heights: Vec<u16>,
 }
@@ -156,7 +165,7 @@ fn text_part(parts: &mut Vec<Part>, t: &Clean) {
 
 impl Dialog {
     pub fn new(chrome: Chrome, parts: Vec<Part>, buttons: Vec<Button>) -> Dialog {
-        let mut d = Dialog { chrome, parts, buttons, focus: Focus::None, notice: None, esc: None, pick: false, hidden: Vec::new(), esc_back: false, heights: Vec::new() };
+        let mut d = Dialog { chrome, parts, buttons, focus: Focus::None, notice: None, esc: None, pick: false, hidden: Vec::new(), esc_back: false, start: 0, heights: Vec::new() };
         // Trailing gaps would only push the buttons down.
         while matches!(d.parts.last(), Some(Part::Gap(_))) {
             d.parts.pop();
@@ -167,12 +176,12 @@ impl Dialog {
         d
     }
 
-    /// The last text, under a list or fields, scrolls where its end would
-    /// be cut.  Not under a gauge: the text above that changes as it runs.
+    /// The last text scrolls where its end would be cut.  Not with a
+    /// gauge: the text above that changes as it runs.
     fn scroll_cut_text(&mut self) {
         self.layout();
         let Some(i) = self.parts.iter().rposition(|p| matches!(p, Part::Text(_))) else { return };
-        if i == 0 || self.parts.iter().any(|p| matches!(p, Part::Gauge(_))) {
+        if self.parts.iter().any(|p| matches!(p, Part::Gauge(_))) {
             return;
         }
         if let Part::Text(t) = &self.parts[i] {
@@ -183,10 +192,12 @@ impl Dialog {
         }
     }
 
+    /// The first list, field or view, else the first button; text that
+    /// scrolls only where there is nothing else.
     fn first_focus(&self) -> Focus {
-        match self.parts.iter().position(Part::takes_focus) {
+        match self.parts.iter().position(|p| p.takes_focus() && !p.is_text()) {
             Some(i) => Focus::Part(i),
-            None if self.buttons.is_empty() => Focus::None,
+            None if self.buttons.is_empty() => self.parts.iter().position(Part::is_text).map_or(Focus::None, Focus::Part),
             None => Focus::Button(0),
         }
     }
@@ -201,6 +212,7 @@ impl Dialog {
         d.pick = true;
         d.notice = m.notice.clone();
         if let Some(b) = m.focus_button.filter(|&b| b < d.buttons.len()) {
+            d.start = b;
             d.focus = Focus::Button(b);
         }
         d
@@ -384,7 +396,8 @@ impl Dialog {
         }];
         buttons.extend(q.buttons.iter().cloned());
         let mut d = Dialog::new(q.chrome.clone(), vec![Part::Text(q.text.clone())], buttons);
-        d.focus = Focus::Button(usize::from(q.no_first));
+        d.start = usize::from(q.no_first);
+        d.focus = Focus::Button(d.start);
         if q.esc_no {
             d.esc = Some(1);
         }
@@ -395,6 +408,7 @@ impl Dialog {
         let mut d = Dialog::new(m.chrome.clone(), vec![Part::Text(m.text.clone())], m.buttons.clone());
         d.esc_back = m.esc_back;
         if m.focus < d.buttons.len() {
+            d.start = m.focus;
             d.focus = Focus::Button(m.focus);
         }
         d
@@ -421,7 +435,7 @@ impl Dialog {
 
     /// A view's box has no blank row above its text.
     fn is_view(&self) -> bool {
-        matches!(self.parts.first(), Some(Part::View(_)))
+        matches!(self.parts.first(), Some(Part::View(v)) if !v.text)
     }
 
     /// Give each part its rows.  Gaps, fields, gauges and the lists'
@@ -661,12 +675,15 @@ impl Dialog {
         let mut k: Vec<String> = Vec::new();
         let mut lists = false;
         let on_text = self.on_text();
+        let message = !on_text && self.message_text().is_some();
         if on_text {
             k.push("Arrows: line | Space: page".into());
+        } else if message {
+            k.push(if self.buttons.len() > 1 { "Arrows: text and buttons" } else { "Arrows: text" }.into());
         }
         for p in self.parts.iter().filter(|_| !on_text) {
             match p {
-                // Said when it has the focus.
+                // Said above, when the arrows move it.
                 Part::View(v) if v.text => {}
                 Part::List(l) if l.radio => {
                     k.push("Arrows: choose".into());
@@ -682,7 +699,7 @@ impl Dialog {
             }
         }
         let targets = self.parts.iter().filter(|p| p.takes_focus()).count() + self.buttons.len();
-        if targets > 1 || (self.focus == Focus::None && targets > 0) {
+        if !message && (targets > 1 || (self.focus == Focus::None && targets > 0)) {
             k.push("Tab: next".into());
         }
         if !lists && self.buttons.len() > 1 && self.parts.iter().all(|p| !p.takes_focus()) {
@@ -747,9 +764,17 @@ impl Dialog {
         v
     }
 
-    /// Whether the focus is on text that scrolls under a list or a field.
+    /// Whether the focus is on text that scrolls.
     fn on_text(&self) -> bool {
-        matches!(self.focus, Focus::Part(i) if matches!(self.parts.get(i), Some(Part::View(v)) if v.text))
+        matches!(self.focus, Focus::Part(i) if self.parts.get(i).is_some_and(Part::is_text))
+    }
+
+    /// The part that is a message's text, where it scrolls: nothing else
+    /// but the buttons takes the focus.
+    fn message_text(&self) -> Option<usize> {
+        let mut takers = self.parts.iter().enumerate().filter(|(_, p)| p.takes_focus());
+        let (i, p) = takers.next()?;
+        (p.is_text() && takers.next().is_none()).then_some(i)
     }
 
     /// Whether the focus is in a text field, where letters are typed.
@@ -820,7 +845,7 @@ impl Dialog {
                         // On to the button, never pressed from here: on
                         // Review only Enter on Restore itself starts.
                         Part::View(v) if v.text && !self.buttons.is_empty() => {
-                            self.focus = Focus::Button(0);
+                            self.focus = Focus::Button(self.start);
                             return Did::Changed;
                         }
                         Part::Field(_) => {
@@ -843,6 +868,16 @@ impl Dialog {
                 None if self.is_view() => self.default_button().map_or(Did::Nothing, Did::Press),
                 None => Did::Nothing,
             },
+            // A message's text, from its buttons: the focus stays, so
+            // Enter is still the button's.
+            Key::Up | Key::Down if matches!(self.focus, Focus::Button(_)) => {
+                if let Some(Part::View(v)) = self.message_text().and_then(|i| self.parts.get_mut(i)) {
+                    if v.key(k) {
+                        return Did::Changed;
+                    }
+                }
+                Did::Nothing
+            }
             Key::Left | Key::Right => match self.focus {
                 Focus::Button(i) => {
                     let n = self.buttons.len();
@@ -1244,12 +1279,104 @@ mod tests {
             assert_eq!(d.list().and_then(|l| l.cur), Some(0), "the arrows moved the text, not the list");
             assert_eq!((d.key(Key::Enter), d.focus), (Did::Changed, Focus::Button(0)));
         }
-        // A message is one text, a gauge's changes as it runs: as before.
-        let long = "a line\n".repeat(30);
-        assert_eq!(Dialog::message(&Message::new(Chrome::ours("a", "b"), o(&long))).focus, Focus::Button(0));
+        // A gauge's text changes as it runs: as before.
         let mut p = Progress::new(Chrome::ours("a", "b"), o("stages"));
-        p.after = o(&long);
+        p.after = o(&"a line\n".repeat(30));
         assert!(!Dialog::progress(&p).parts.iter().any(Part::takes_focus));
+    }
+
+    /// A message or a question too long for the box: the focus starts on
+    /// the button it always does (a help's Try again, not its fix; a
+    /// question's No) and Enter presses it, however far the arrows have
+    /// scrolled the text.  Tab reaches the text too, and Enter there goes
+    /// back to that button.  One that fits is as it was.
+    #[test]
+    fn a_long_message_scrolls_and_the_focus_stays_on_its_button() {
+        for long in (1..=20).chain([40, 90]) {
+            let want: Vec<String> = (0..long).map(|i| format!("line {i} of the help")).collect();
+            let mut m = Message::new(Chrome::ours("Review", "Problem"), o(&want.join("\n")));
+            m.buttons = vec![Button::other("It may be erased", None, 40), Button::other("Try again", None, 41), Button::shell(), Button::back()];
+            m.focus = 1;
+            let mut q = Question::new(Chrome::ours("Review", "Erase it?"), o(&want.join("\n")));
+            q.no_first = true;
+            q.buttons = vec![Button::back()];
+            for (mut d, name) in [(Dialog::message(&m), "Try again"), (Dialog::question(&q), "No")] {
+                let body = |d: &mut Dialog| -> Vec<String> {
+                    let rs = rows(&d.canvas());
+                    let from = rs.iter().position(|l| l.starts_with("  \u{250c}")).expect("the box") + 1;
+                    let to = rs.iter().position(|l| l.contains("< Back >")).expect("the buttons");
+                    rs[from..to].iter().map(|l| l.replace('\u{2502}', " ").trim().to_string()).filter(|l| !l.is_empty()).collect()
+                };
+                let start = |d: &mut Dialog| {
+                    assert_eq!(d.focus, Focus::Button(1), "{long} lines");
+                    assert_eq!(d.key(Key::Enter), Did::Press(1), "{long} lines: Enter is {name}");
+                    d.canvas().cursor
+                };
+                let at = start(&mut d);
+                if long <= usize::from(MAX_BODY) {
+                    assert_eq!(body(&mut d), want, "whole");
+                    assert_eq!((d.key(Key::Down), d.key(Key::Up)), (Did::Nothing, Did::Nothing));
+                    assert!(d.key_line().as_str().contains("Left/Right: button"), "{}", d.key_line().as_str());
+                    let n = d.buttons.len();
+                    for b in (2..n).chain([0, 1]) {
+                        d.key(Key::Tab);
+                        assert_eq!(d.focus, Focus::Button(b), "Tab goes round the buttons");
+                    }
+                    continue;
+                }
+                assert!(d.key_line().as_str().starts_with(&format!("Arrows: text and buttons | Enter: {name} | ")), "{}", d.key_line().as_str());
+                let mut read = body(&mut d);
+                assert_eq!(read.pop().as_deref(), Some("v more below"), "{long} lines");
+                while d.key(Key::Down) == Did::Changed {
+                    assert_eq!(start(&mut d), at, "the focus and the cursor stay");
+                    read.extend(body(&mut d).into_iter().filter(|l| l.starts_with("line ")));
+                }
+                assert_eq!(body(&mut d).last(), want.last(), "its last words");
+                read.sort();
+                read.dedup();
+                assert_eq!(read.len(), long, "every line showed");
+                while d.key(Key::Up) == Did::Changed {}
+                assert_eq!(body(&mut d)[0], want[0]);
+                // By Tab, past the last button; Enter goes back.
+                let mut tabs = 0;
+                while d.focus != Focus::Part(0) {
+                    assert_eq!(d.key(Key::Tab), Did::Changed);
+                    tabs += 1;
+                    assert!(tabs < 9, "Tab never reaches the text");
+                }
+                assert_eq!(d.key(Key::Space), Did::Changed, "a page");
+                assert_eq!(body(&mut d)[0], "^ more above");
+                assert!(d.key_line().as_str().starts_with("Arrows: line | Space: page | Tab: next | "), "{}", d.key_line().as_str());
+                assert_eq!(d.key(Key::Enter), Did::Changed, "never pressed from the text");
+                start(&mut d);
+            }
+        }
+    }
+
+    /// Long text above a field scrolls too; the focus still starts in the
+    /// field, and what is typed goes there.
+    #[test]
+    fn long_text_above_a_field_leaves_the_focus_in_the_field() {
+        let long = o(&(0..30).map(|i| format!("line {i}.")).collect::<Vec<_>>().join("\n"));
+        let i = ui::Input::new(Chrome::ours("a", "b"), long.clone());
+        let p = ui::Password::new(Chrome::ours("a", "b"), long);
+        for mut d in [Dialog::input(&i), Dialog::password(&p)] {
+            assert!(matches!(d.focus, Focus::Part(i) if matches!(d.parts[i], Part::Field(_))));
+            let field = d.focus;
+            for k in [Key::Char('s'), Key::Space, Key::Char('x')] {
+                assert_eq!(d.key(k), Did::Changed);
+            }
+            assert_eq!((d.key(Key::Up), d.key(Key::Down)), (Did::Nothing, Did::Nothing));
+            assert!(rows(&d.canvas()).iter().any(|l| l.contains("v more below")));
+            while !d.on_text() {
+                assert_eq!(d.key(Key::Tab), Did::Changed);
+                assert_ne!(d.focus, field, "Tab never reaches the text");
+            }
+            while d.key(Key::Down) == Did::Changed {}
+            assert!(rows(&d.canvas()).iter().any(|l| l.contains("line 29.")), "its end");
+            assert_eq!((d.key(Key::Enter), d.focus), (Did::Changed, Focus::Button(0)));
+            assert_eq!(d.field().map(Field::count), Some(3), "typed in the field alone");
+        }
     }
 
     /// One old disk's list on a machine of many: three disks used already

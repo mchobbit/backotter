@@ -611,7 +611,7 @@ impl App {
             after.push(format!("{:<15}{}, {}: {}", s::NOT_OFFERED, disk_name(c.model.as_deref(), &c.node), gb(c.size_bytes), refusal(&code, &t)));
         }
         if offered.is_empty() {
-            let m = Message::new(Chrome::ours(s::SCR_DISKS, &s::one_disk_title(i + 1, p.disks.len())), Clean::text(&format!("{text}\n\n{}\n\n{}", s::NO_CANDIDATES, after.join("\n")), cap::PROBLEM));
+            let m = Message::new(Chrome::ours(s::SCR_DISKS, &s::one_disk_title(i + 1, p.disks.len())), Clean::text(&format!("{text}\n\n{}\n\n{}", s::NO_CANDIDATES, after.join("\n")), cap::PROBLEM * (1 + p.candidates.len())));
             return match ui.message(&m) {
                 Answer::Ok(()) | Answer::Back => None,
                 a => Some(Go::of(a)),

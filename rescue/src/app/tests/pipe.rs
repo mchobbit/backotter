@@ -194,14 +194,16 @@ fn flat(t: &str) -> String {
     t.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// All a person can read under the list on the full screen, with TABS Tabs
-/// from the first focus to the text and Down to its end.
-fn read_under_the_list(d: &mut Dialog, tabs: usize) -> String {
+/// All a person can read on the full screen under the list, or in a message
+/// with none, with TABS Tabs from the first focus to the text and Down to
+/// its end.
+fn read_to_the_end(d: &mut Dialog, tabs: usize) -> String {
     use crate::term::keys::Key;
     let under = |d: &mut Dialog| -> Vec<String> {
         let t = d.canvas().dump(Lines::Utf8, false);
         let rows: Vec<&str> = t.lines().take_while(|l| !l.contains("< Back >")).collect();
-        let from = rows.iter().rposition(|l| l.starts_with("  \u{2502}  \u{2514}")).unwrap() + 1;
+        let list = rows.iter().rposition(|l| l.starts_with("  \u{2502}  \u{2514}"));
+        let from = list.or_else(|| rows.iter().position(|l| l.starts_with("  \u{250c}"))).unwrap() + 1;
         rows[from..].iter().map(|l| flat(&l.replace('\u{2502}', " "))).filter(|l| !l.is_empty() && l != "v more below" && l != "^ more above").collect()
     };
     for _ in 0..tabs {
@@ -287,7 +289,7 @@ fn review_loses_nothing_with_many_own_disks_in_any_front_end() {
             buttons: vec![Button::new(s::BTN_RESTORE, None, crate::ui::Act::Ok), Button::back()],
         };
         assert_eq!(d.rows.len(), n + 2);
-        assert_eq!(read_under_the_list(&mut Dialog::review(&d, &[]), n + 2), flat(after), "{n} more own disks on the full screen");
+        assert_eq!(read_to_the_end(&mut Dialog::review(&d, &[]), n + 2), flat(after), "{n} more own disks on the full screen");
     }
 }
 
@@ -321,7 +323,87 @@ fn the_overview_of_the_disks_loses_nothing_with_many_own_disks() {
         let mut d = crate::ui::Menu::new(Chrome::ours(s::SCR_DISKS, s::DISKS_TITLE), Clean::text(m.get_str("text").unwrap(), cap::PROBLEM), items);
         d.after = Clean::text(after, usize::MAX);
         d.buttons = vec![Button::other(s::BTN_OK, None, crate::app::disks::B_DONE), Button::back()];
-        assert_eq!(read_under_the_list(&mut Dialog::menu(&d), 1), flat(after), "{n} more own disks on the full screen");
+        assert_eq!(read_to_the_end(&mut Dialog::menu(&d), 1), flat(after), "{n} more own disks on the full screen");
+    }
+}
+
+/// The plan of app-lovelace with 40 disks here, all of them refused.
+fn no_disk_will_do(_: usize, doc: String) -> String {
+    let mut v = json::parse(&doc).unwrap();
+    let one = v.get_arr("candidates").unwrap()[0].clone();
+    let refused = |i: usize| {
+        let mut c = one.clone();
+        c.put("node", format!("sdx{i}"));
+        c.put("model", format!("ST8000VN{i:03}-2M2101"));
+        c.put("refused", Value::Obj(vec![("code".into(), "too_small".into()), ("text".into(), format!("it is {i} GB too small for what the backup has on that disk").into())]));
+        c
+    };
+    v.put("candidates", Value::Arr((0..40).map(refused).collect()));
+    v.compact()
+}
+
+/// An old disk no disk here can take: the message says why of every one.
+#[test]
+fn why_no_disk_will_do_is_told_of_every_disk() {
+    let t = disks_t("app-lovelace", false);
+    t.seen.borrow_mut().disks_plan = Some(no_disk_will_do);
+    let m = sent_of(t, script(&[&to_disks(), &[Pick(0), Reply::Quit]]), "message");
+    let text = m.get_str("text").unwrap();
+    assert!(text.contains(s::NO_CANDIDATES), "{text}");
+    for i in 0..40 {
+        assert!(text.lines().any(|l| l.contains(&format!("ST8000VN{i:03}-2M2101")) && l.ends_with(&format!("it is {i} GB too small for what the backup has on that disk"))), "disk {i}: {text}");
+    }
+    let mut d = Message::new(Chrome::ours(s::SCR_DISKS, "Old disk 1 of 2"), Clean::text(text, usize::MAX));
+    d.buttons = vec![Button::other(s::BTN_OK, None, B_TRY), Button::back()];
+    assert_eq!(read_to_the_end(&mut Dialog::message(&d), 0), flat(text), "on the full screen");
+}
+
+/// Review's plan of app-lovelace with a problem bko-holt tells at length:
+/// more than is taken of it.
+fn a_long_problem(_: usize, doc: String) -> String {
+    let mut v = json::parse(&doc).unwrap();
+    let text: String = (0..cap::PROBLEM).map(|i| format!("{i} ")).collect();
+    v.put("ok", false);
+    v.put("problems", Value::Arr(vec![Value::Obj(vec![("code".into(), "something_odd".into()), ("text".into(), text.into())])]));
+    v.compact()
+}
+
+/// A problem's help goes on to what can be done and "Your backup is safe",
+/// however much bko-holt says: over the pipe, in plain mode, and on the
+/// full screen, where the arrows scroll it and Enter is still Try again.
+#[test]
+fn a_long_problems_help_is_told_to_its_end() {
+    for (scenario, plan, todo) in [
+        ("app-lovelace", Some(a_long_problem as fn(usize, String) -> String), s::REVIEW_PROBLEM_TODO),
+        ("app-lovelace-luks-unread", None, s::LUKS_UNREAD_TODO),
+        ("app-lovelace-stale-pool", None, s::ZFS_STALE_POOL_TODO),
+    ] {
+        let make = || {
+            let t = disks_t(scenario, false);
+            t.seen.borrow_mut().review_plan = plan;
+            t
+        };
+        let pass = b"two words".to_vec();
+        let to_help = script(&[
+            &to_disks(),
+            &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass]), P, P],
+            &[Serials(vec!["F3A9C1".into(), "XK7HPL".into()]), Reply::Quit],
+        ]);
+        let m = sent_of(make(), to_help, "message");
+        let text = m.get_str("text").unwrap();
+        let end = format!("{}{todo}\n\n{}", s::TODO, s::BACKUP_SAFE);
+        assert!(text.ends_with(&end), "{scenario}: {text}");
+
+        let mut plain = Plain::new(FakeLine::typed("1\ncorrect horse\n1\n1\n1\n\no\ntwo words\ntwo words\nf3a9c1\nxk7hpl\nr\n"), Lines::Utf8);
+        assert_eq!(make().app.run(&mut plain), Exit::Quit);
+        assert!(flat(&plain.into_line().out).contains(&flat(&end)), "{scenario}");
+
+        let mut d = Message::new(Chrome::ours(s::SCR_REVIEW, s::REVIEW_PROBLEM_TITLE), Clean::text(text, usize::MAX));
+        d.buttons = vec![Button::other("A fix", None, B_FIX), Button::other(s::BTN_TRY_AGAIN, None, B_TRY), Button::shell(), Button::back()];
+        d.focus = 1;
+        let mut d = Dialog::message(&d);
+        assert_eq!(read_to_the_end(&mut d, 0), flat(text), "{scenario} on the full screen");
+        assert_eq!(d.key(crate::term::keys::Key::Enter), crate::widgets::Did::Press(1), "{scenario}");
     }
 }
 

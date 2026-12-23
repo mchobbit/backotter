@@ -5,9 +5,9 @@
 //! `^ more above` and `v more below` take the first or last row only
 //! when there is more that way.
 //!
-//! Also a dialog's own text, wrapped, where it doesn't fit under the list
-//! (`View::of_text`: Review's warnings and changes): up and down only, and
-//! one of its markers shows when it has the focus.
+//! Also a dialog's own text, wrapped, where it doesn't fit (`View::of_text`:
+//! Review's warnings and changes, a long problem's help): up and down only,
+//! and one of its markers shows when it has the focus.
 
 use crate::screen::{Canvas, DIALOG};
 use crate::term::keys::Key;

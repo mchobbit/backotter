@@ -113,11 +113,14 @@ location; Restore, Done and Failure have no Back.
   word (a path, a serial) never breaks: it goes on a line of its own.  Text
   views (Commands, the log, raw output, the report) never wrap: a long line
   is cut with `>` at the edge, and Left and Right scroll sideways.  The
-  text under a list or fields is never cut: where it doesn't fit, it
-  scrolls as a list does.  Tab reaches it after the list, the arrows and
-  Space move it, and Enter goes on to the first button without pressing
-  it.  Sizes are in GB or TB, decimal, with three significant figures, as
-  disks are sold; serials are always shown whole.
+  text under a list or fields, and a message's or a question's, is never
+  cut: where it doesn't fit, it scrolls as a list does.  The focus never
+  starts on it.  Tab reaches it, the arrows and Space move it, and Enter
+  goes on, without pressing it, to the button the focus starts on, or
+  else the first.  On a message's buttons Up and Down move the text too,
+  and Enter still presses the button.  Sizes are in GB or TB, decimal,
+  with three significant figures, as disks are sold; serials are always
+  shown whole.
 - **Times** are UTC until a machine is chosen.  From then on they are in
   that machine's own time zone, as its backup recorded it, and always
   carry the zone: `22 Nov 2026 02:00 CET`.  The Machine screen shows each

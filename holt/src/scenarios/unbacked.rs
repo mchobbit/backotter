@@ -15,8 +15,9 @@ use crate::json::Value;
 use crate::load::codes::{NoteCode, Problem, ProblemCode};
 use crate::load::commands::{self, Built};
 use crate::load::layout::Layout;
+use crate::load::status::{self, State};
 use crate::load::target::Mapping;
-use crate::load::{Parsed, parse_args};
+use crate::load::{Parsed, Stage, parse_args};
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 
@@ -842,4 +843,39 @@ fn what_setup_left_out_is_asked_about_once_when_it_was_mounted() {
         assert!(in_fstab || !b.stages.iter().flat_map(|(_, c)| c).any(mounts));
         assert!(only_copy(&v, &here, &["--accept-empty", "sdk1"]).is_empty());
     }
+}
+
+/// A restore is over, and status says so, with one of them that load makes
+/// nothing on: a closed LUKS container, a member of an array that wasn't
+/// running, a physical volume of no group.  Status waits for one without the
+/// mark, as before.
+#[test]
+fn what_setup_left_out_and_nothing_makes_is_not_waited_for() {
+    let close = |v: &Value, t: &Tree| {
+        let a = ["l.json", "--map", "sda=vdb", "--map", "sdk=vdc"].map(str::to_string);
+        let Ok(Parsed::Run(o)) = parse_args(&a) else { unreachable!() };
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        let (rows, _) = status::rows(&Layout::from_json(v.clone()).unwrap(), &o, &sys);
+        let r = rows.into_iter().find(|r| r.0 == Stage::Close).unwrap();
+        (r.1, r.2)
+    };
+    let member = crate::probe::md::sample::v1(1 << 20, 4096, "deb13:0", 1, 0, 0);
+    let pv = crate::probe::lvm::sample::pv(512, 1 << 20);
+    let luks = crate::probe::luks::sample::luks2(&uuid(0x55), "");
+    for (name, img) in [("luks", luks), ("md-member", member), ("pv", pv)] {
+        let (src, mut plain, mut marked) =
+            marked(&format!("left-out-done-{name}"), &signed(0x5eed_0002, &img));
+        for v in [&mut plain, &mut marked] {
+            v.at_mut(&["storage", "lvm"]).unwrap().put("volume_groups", Vec::<Value>::new());
+        }
+        // Its partition, made again with nothing on it.
+        let made = rescue_of(&src, &format!("rescue-left-out-done-{name}"), &signed(0x5eed_0002, &[]));
+        assert_eq!(close(&marked, &made), (State::Done, String::new()), "{name}");
+        let (state, why) = close(&plain, &made);
+        assert!(state == State::NotDone && why.starts_with("not made: /dev/vdc1"), "{name}: {why}");
+    }
+    // What load does make is still waited for.
+    let (src, _, marked) = marked("left-out-done-ext4", &signed(0x5eed_0002, &data_ext4(1, 100)));
+    let made = rescue_of(&src, "rescue-left-out-done-ext4", &signed(0x5eed_0002, &[]));
+    assert_eq!(close(&marked, &made).0, State::NotDone);
 }

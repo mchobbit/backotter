@@ -80,13 +80,21 @@ pub fn survey(facts: &Facts, needed: &[(String, String)], target: Option<&str>) 
             return;
         }
         let id = if fstype == "zfs" {
-            Some(LeftOutId::Dataset(pool_of(source).to_string()))
+            let name = pool_of(source).to_string();
+            Some(match facts.pool_guids.get(&name).cloned() {
+                Some(guid) => LeftOutId::Pool { name, guid },
+                None => LeftOutId::Dataset(name),
+            })
         } else {
             uuid.map(LeftOutId::Uuid)
         };
         let key = match &id {
-            Some(LeftOutId::Dataset(p)) => format!("zfs:{p}:{what}"),
-            Some(LeftOutId::Uuid(u) | LeftOutId::Partuuid(u)) => {
+            Some(LeftOutId::Dataset(p) | LeftOutId::Pool { name: p, .. }) => {
+                format!("zfs:{p}:{what}")
+            }
+            Some(
+                LeftOutId::Uuid(u) | LeftOutId::Partuuid(u) | LeftOutId::Held { partuuid: u, .. },
+            ) => {
                 format!("uuid:{}", u.to_lowercase())
             }
             None => format!("dev:{}", devs.join(",")),
@@ -271,8 +279,11 @@ pub fn names_fs(e: &str, f: &Fs) -> bool {
     let point = f.what.strip_prefix("fstab's ").unwrap_or(&f.what);
     e == point
         || match &f.id {
-            Some(LeftOutId::Uuid(u) | LeftOutId::Partuuid(u)) => e.eq_ignore_ascii_case(u),
+            Some(
+                LeftOutId::Uuid(u) | LeftOutId::Partuuid(u) | LeftOutId::Held { partuuid: u, .. },
+            ) => e.eq_ignore_ascii_case(u),
             Some(LeftOutId::Dataset(p)) => e == p,
+            Some(LeftOutId::Pool { name, guid }) => e == name || e == guid,
             None => false,
         }
 }
@@ -420,12 +431,20 @@ pub(crate) mod tests {
         assert!(srv.waited_for, "fstab's /srv line marks the mounted one");
         assert_eq!(d[1].fss[1].what, "fstab's /data");
         assert_eq!(d[1].fss.len(), 2);
-        // The pool once per dataset mounted, each named by the pool.
-        assert!(
-            d[2].fss
-                .iter()
-                .all(|f| f.id == Some(LeftOutId::Dataset("tank".into())))
-        );
+        // The pool once per dataset mounted, each named by the pool, and
+        // by its GUID (QA 22: another may have its name later).
+        let mut f = facts();
+        f.pool_guids.insert("tank".into(), "77".into());
+        let by_guid = survey(&f, &needed(), Some("U-SDC1"));
+        let pool = LeftOutId::Pool {
+            name: "tank".into(),
+            guid: "77".into(),
+        };
+        for (d, id) in [(&d, LeftOutId::Dataset("tank".into())), (&by_guid, pool)] {
+            let ids: Vec<_> = d[2].fss.iter().map(|f| f.id.clone()).collect();
+            assert_eq!(ids, [Some(id.clone()), Some(id)]);
+            assert!(names_fs("tank", &d[2].fss[1]));
+        }
         // Without the target named, the USB drive is listed, removable.
         let d = survey(&facts(), &needed(), None);
         let sdc = d.iter().find(|x| x.name == "sdc").unwrap();

@@ -658,7 +658,7 @@ fn leave_out_uncovered(
         }
         left_out.push(LeftOut {
             id: item.id,
-            path: None,
+            path: item.path,
         });
     }
 }
@@ -1799,13 +1799,17 @@ mod tests {
             assert_eq!(stays, r.is_err());
             lo.into_iter().map(|l| l.id).collect::<Vec<_>>()
         };
+        let held = |partuuid| LeftOutId::Held {
+            partuuid,
+            holds: "ext4 e-1".into(),
+        };
         assert_eq!(ask(&[]), []);
         assert_eq!(
             ask(&["N-1", &partuuid(22), &partuuid(23)]),
             [
                 LeftOutId::Uuid("n-1".into()),
-                LeftOutId::Partuuid(partuuid(22)),
-                LeftOutId::Partuuid(partuuid(23))
+                held(partuuid(22)),
+                held(partuuid(23))
             ]
         );
         assert_eq!(ask(&["n-1"]), [LeftOutId::Uuid("n-1".into())]);
@@ -1813,7 +1817,7 @@ mod tests {
         // and nothing else.
         let before = [
             LeftOutId::Uuid("N-1".into()),
-            LeftOutId::Partuuid(partuuid(22).to_uppercase()),
+            held(partuuid(22).to_uppercase()),
         ]
         .map(|id| LeftOut { id, path: None });
         let earlier = Setup {
@@ -1828,10 +1832,7 @@ mod tests {
         let ids: Vec<LeftOutId> = lo.into_iter().map(|l| l.id).collect();
         assert_eq!(
             ids,
-            [
-                LeftOutId::Uuid("n-1".into()),
-                LeftOutId::Partuuid(partuuid(22))
-            ]
+            [LeftOutId::Uuid("n-1".into()), held(partuuid(22))]
         );
     }
 

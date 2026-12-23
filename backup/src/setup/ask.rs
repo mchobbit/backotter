@@ -1254,6 +1254,7 @@ pub(crate) mod tests {
     fn earlier_left_out_offered_again() {
         let item = Item {
             id: crate::config::LeftOutId::Uuid("u-1".into()),
+            path: None,
             why: "vda4 isn't in the backup".into(),
         };
         let (r, shown) = at_terminal("\n", |t| t.leave_out(&item, true));
@@ -1381,6 +1382,7 @@ pub(crate) mod tests {
         let disks = super::super::disks::survey(&facts, &needed, Some("u-sdc1"));
         let item = |id| Item {
             id,
+            path: None,
             why: "vda4 isn't in the backup".into(),
         };
         let mut f = file_answers(

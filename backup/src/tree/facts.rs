@@ -5,8 +5,8 @@
 //! memory rest on none, nor does a network block device, which is marked),
 //! every whole disk's marks (removable, USB, SD), model, serials and size,
 //! the file system UUIDs udev links, the devices of each mounted btrfs and
-//! bcachefs (sysfs), and each imported pool's vdevs (`zpool list -vHP`,
-//! only when a file system of ZFS or on a ZFS volume is mounted).
+//! bcachefs (sysfs), and each imported pool's vdevs (`zpool list -vHP`)
+//! and GUID, only when a file system of ZFS or on a ZFS volume is mounted.
 //! Read-only.
 
 use super::others::{Disk, Facts};
@@ -239,6 +239,14 @@ pub fn fstab(p: &Path) -> Result<Vec<bko_holt::mounts::FstabEntry>, String> {
     }
 }
 
+/// `zpool list -H -o name,guid`'s GUIDs by pool.
+pub fn parse_guids(out: &str) -> BTreeMap<String, String> {
+    out.lines()
+        .filter_map(|l| l.split_once('\t'))
+        .map(|(name, guid)| (name.to_string(), guid.trim().to_string()))
+        .collect()
+}
+
 /// The facts, gathered now.
 ///
 /// # Errors
@@ -328,6 +336,12 @@ pub fn gather() -> Result<Facts, String> {
             let ks: Vec<String> = vdevs.iter().filter_map(|v| kname(Path::new(v))).collect();
             f.pools.insert(pool, ks);
         }
+        let ask = ["list", "-H", "-o", "name,guid"];
+        let out = tool::system("zpool", &ask, Duration::from_secs(60))?;
+        if !out.ok() {
+            return Err(out.why("zpool list -H -o name,guid"));
+        }
+        f.pool_guids = parse_guids(&out.stdout);
     }
     place(&mut f, &Sys::host(), &volumes);
     Ok(f)
@@ -393,6 +407,11 @@ mod tests {
         assert_eq!(p["rpool"], ["/dev/vda2"]);
         assert_eq!(p["tank"], ["/dev/sdb1", "/dev/sdc1", "/dev/sdd1"]);
         assert_eq!(p.len(), 2);
+        let g = parse_guids("rpool\t9874510984736574123\ntank\t77\n");
+        assert_eq!(
+            (g["rpool"].as_str(), g["tank"].as_str()),
+            ("9874510984736574123", "77")
+        );
     }
 
     #[test]

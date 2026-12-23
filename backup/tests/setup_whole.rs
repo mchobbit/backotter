@@ -1485,3 +1485,71 @@ fn a_mistyped_login_is_asked_again_at_once() {
         ]
     );
 }
+
+/// QA 9: a layout `bko-holt load` would refuse (an XFS with a realtime
+/// section).  Setup stops on it; a run on a machine set up before says it,
+/// and what the dump warns of, and saves the files all the same.
+#[test]
+fn a_layout_load_would_refuse() {
+    let (Some(rustic_bko), Some(holt)) =
+        (tool("BKO_BACKUP_TEST_RUSTIC"), tool("BKO_BACKUP_TEST_HOLT"))
+    else {
+        return;
+    };
+    let tmp = TempDir::new("bkob-qa9");
+    let tp = tmp.path();
+    let mut t = machine(tp, &rustic_bko, &holt);
+    let good = t.layout.clone();
+    let warning = "vda4 holds an XFS with a realtime section (4096 blocks): a test's";
+    let mut v = bko_holt::json::parse(&with_partitions(
+        &good,
+        r#"[{"name": "vda4", "path": "/dev/vda4", "number": 4, "start_lba": 32, "sectors": 8,
+             "size_bytes": 32768, "type": "0fc63daf-8483-4772-8e79-3d69d8477de4", "type_name": "Linux filesystem",
+             "uuid": "bc000000-0000-4000-8000-0000000000f4", "links": [], "holders": [], "mounted_at": ["/data"],
+             "content": {"type": "xfs", "usage": "filesystem", "uuid": "bc000000-0000-4000-8000-0000000000f5",
+                         "label": null, "realtime_blocks": 4096}}]"#,
+    ))
+    .unwrap();
+    v.at_mut(&["storage", "backup_sources"])
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .push(
+            bko_holt::json::parse(
+                r#"{"path": "/data", "from": "/data", "source": "/dev/vda4", "device": "vda4", "fstype": "xfs", "subvol": null}"#,
+            )
+            .unwrap(),
+        );
+    v.put("warnings", Value::Arr(vec![Value::from(warning)]));
+    let bad = v.compact();
+    let file = answers(tp, "plain", r#", "recovery_key": false"#);
+    t.layout.clone_from(&bad);
+    let (d, _) = set_up(&mut t, &file, false);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Refused, "load_refuses"), "{e:?}");
+    let refused = "a restore would be refused: vda4: its XFS has a realtime section";
+    assert!(e.text.starts_with(refused), "{e:?}");
+    assert!(!t.paths.state.exists() && !t.paths.bundle.exists());
+
+    t.layout = good;
+    set_up(&mut t, &file, false).0.unwrap();
+    t.layout = bad;
+    write(&t.tree.join("data/a"), b"a file on it\n");
+    let mut rep = Report::default();
+    let r = run::run(
+        &mut t,
+        &Options {
+            dry_run: false,
+            no_stick: true,
+        },
+        &mut rep,
+    );
+    assert_eq!(
+        run::decide::exit_of(&r),
+        Exit::Checked,
+        "{r:?} {:?}",
+        rep.said
+    );
+    for l in [warning, refused] {
+        assert!(rep.said.iter().any(|x| x.starts_with(l)), "{:?}", rep.said);
+    }
+}

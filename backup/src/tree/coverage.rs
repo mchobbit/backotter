@@ -311,7 +311,7 @@ fn same_fs_other_device(a: &Dev, b: &Dev) -> bool {
 ///
 /// Why setup can't leave it out: the system needs it, or it has no name of
 /// its own that lasts.
-fn way_out(d: &Dev, devs: &[Dev]) -> Result<LeftOutId, String> {
+pub(super) fn way_out(d: &Dev, devs: &[Dev]) -> Result<LeftOutId, String> {
     let same = |o: &Dev| o.name == d.name || same_fs_other_device(o, d);
     if let Some(why) = devs
         .iter()
@@ -445,8 +445,9 @@ pub fn filesystems(
 }
 
 /// Every ZFS pool on the recorded disks is imported, or left out by setup
-/// (said in SAID).  Said too, as load makes neither: a destroyed one, and
-/// one that isn't the imported pool of its name.  Refusals go to R.
+/// (said in SAID).  Not refused, as load makes neither: a destroyed one
+/// (said), and one that isn't the imported pool of its name (the dump warns
+/// of it).  Refusals go to R.
 pub fn pools(
     layout: &Value,
     devs: &[Dev],
@@ -456,18 +457,11 @@ pub fn pools(
 ) {
     let left_out = left_out(devs, setup);
     for p in label_pools(layout) {
-        if p.imported.is_some() {
+        if p.imported.is_some() || p.namesake {
             continue;
         }
-        let (name, on) = (&p.name, p.on.join(", "));
-        if p.namesake {
-            said.push(format!(
-                "ZFS pool {name} (on {on}, GUID {}) isn't the imported {name}, but another one of that name: not in the backup",
-                p.guid
-            ));
-            continue;
-        }
-        let what = format!("ZFS pool {name} (on {on})");
+        let name = &p.name;
+        let what = format!("ZFS pool {name} (on {})", p.on.join(", "));
         if p.destroyed {
             said.push(format!("{what} was destroyed: not in the backup"));
             continue;
@@ -565,8 +559,9 @@ pub fn named(entries: &[Entry], r: &mut Refusals) {
 /// mount reaches).  Not judged: one that holds others that are (openSUSE's
 /// `@`, its own files only their mount points), Timeshift's snapshots
 /// (load doesn't make them), the tool's own `/.bko-backup-snap`, and a
-/// btrfs setup left out.  Refusals go to R.
-pub fn subvolumes(layout: &Value, setup: &Setup<'_>, r: &mut Refusals) {
+/// btrfs setup left out.  A mounted one whose subvolumes the dump couldn't
+/// list is said in SAID.  Refusals go to R.
+pub fn subvolumes(layout: &Value, setup: &Setup<'_>, said: &mut Vec<String>, r: &mut Refusals) {
     let left_out = left_out(&devices(layout), setup);
     for fs in layout.arr_at(&["storage", "btrfs"]) {
         let uuid = fs.get_str("uuid").unwrap_or("?");
@@ -576,6 +571,11 @@ pub fn subvolumes(layout: &Value, setup: &Setup<'_>, r: &mut Refusals) {
             continue;
         }
         let Some(subs) = fs.get("subvolumes").and_then(Value::as_array) else {
+            if fs.get("mounted").and_then(Value::as_bool) == Some(true) {
+                said.push(format!(
+                    "btrfs {uuid}: its subvolumes couldn't be listed, so one that is mounted nowhere is in no backup and can't be named"
+                ));
+            }
             continue;
         };
         let path = |v: &Value| {
@@ -1089,7 +1089,8 @@ mod tests {
                     {"path": "<FS_TREE>/.bko-backup-snap/20261216-101500/256", "id": 261, "properties": null},
                     {"path": "<FS_TREE>/@old/@nested", "id": 262, "properties": null}]},
                 {"uuid": "b-2", "subvolumes": [{"path": "<FS_TREE>/@x", "id": 256, "properties": null}]},
-                {"uuid": "b-3", "subvolumes": null}]}}"#,
+                {"uuid": "b-3", "mounted": true, "subvolumes": null},
+                {"uuid": "b-4", "mounted": false, "subvolumes": null}]}}"#,
         )
         .unwrap();
         let lo = [LeftOut {
@@ -1100,8 +1101,10 @@ mod tests {
             left_out: &lo,
             target_uuid: None,
         };
-        let mut r = Refusals::default();
-        subvolumes(&l, &setup, &mut r);
+        let (mut said, mut r) = (Vec::new(), Refusals::default());
+        subvolumes(&l, &setup, &mut said, &mut r);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("btrfs b-3: its subvolumes couldn't be listed"));
         let got: Vec<(&str, &str)> = r
             .list
             .iter()

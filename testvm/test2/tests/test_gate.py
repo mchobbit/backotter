@@ -524,7 +524,7 @@ class Parsers(unittest.TestCase):
         in the tree that is a broken copy, a FAIL, never a PASS on cargo test alone."""
         o = self.holt("steps-pass.tsv")
         self.assertEqual(o.needs, {"msrv": "FAIL", "cargo-test": "PASS", "golden-plans": "FAIL", "invariants": "FAIL",
-                                   "redact-dumps": "FAIL", "skips": "PASS"})
+                                   "redact-dumps": "FAIL", "skips": "PASS", "pinned": "PASS"})
         self.assertEqual(o.verdict, "FAIL")
         self.assertIn("msrv: didn't run", o.fails)            # a steps.tsv from before the msrv step
         self.assertTrue(any(f.startswith("golden-plans: skipped") for f in o.fails), o.fails)
@@ -535,7 +535,7 @@ class Parsers(unittest.TestCase):
     def test_holt_full_pass_and_diff(self):
         o = self.holt("steps-full.tsv", diff="diff-clean.json", corpus="redact-corpus-pass.log", raw="redact-raw-pass.tsv")
         self.assertEqual(o.needs, {"msrv": "PASS", "cargo-test": "PASS", "golden-plans": "PASS", "invariants": "PASS",
-                                   "redact-dumps": "PASS", "skips": "PASS"})
+                                   "redact-dumps": "PASS", "skips": "PASS", "pinned": "PASS"})
         self.assertEqual(o.verdict, "PASS")
         self.assertEqual(o.extra["plan_diff"], {})
         self.assertEqual(o.extra["redact"], "raw 3 ok; corpus 3 ok")
@@ -556,7 +556,7 @@ class Parsers(unittest.TestCase):
                               gate.parse_kv(fx("holt", "corpus", "info.txt")))
         self.assertEqual(o.verdict, "PASS")
         self.assertEqual(o.needs, {"msrv": "PASS", "cargo-test": "PASS", "golden-plans": "PASS", "invariants": "PASS",
-                                   "redact-dumps": "PASS", "skips": "PASS"})
+                                   "redact-dumps": "PASS", "skips": "PASS", "pinned": "PASS"})
         self.assertEqual(o.extra["cargo"]["passed"], 249)
         self.assertEqual(o.extra["corpus"], 45)
         self.assertEqual(o.extra["redact"], "corpus 45 ok")
@@ -591,7 +591,7 @@ class Parsers(unittest.TestCase):
         o = gate.holt_outcome(gate.parse_steps(steps), logs, fx_json("holt", "diff-clean.json"),
                               fx("holt", "redact-raw-pass.tsv"), info)
         self.assertEqual(o.needs, {"msrv": "FAIL", "cargo-test": "PASS", "golden-plans": "PASS", "invariants": "PASS",
-                                   "redact-dumps": "PASS", "skips": "PASS"})
+                                   "redact-dumps": "PASS", "skips": "PASS", "pinned": "PASS"})
         self.assertEqual(o.verdict, "FAIL")
         self.assertEqual(o.fails, ["msrv: holt no longer builds on its rust-version 1.85 (rustc 1.85.1 (4eb161250 "
                                    "2025-03-15)): `let` expressions in this position are unstable"])
@@ -1881,7 +1881,8 @@ class HoltTestScript(unittest.TestCase):
         text = read_file(self.SCRIPT)
         joined = re.sub(r"\\\n\s*", "", text)                        # continuation lines as one
         steps = [l.strip() for l in joined.splitlines() if re.match(r"\s*step [a-z-]+ ", l)]
-        self.assertEqual([l.split()[1] for l in steps], ["msrv", "cargo-test", "golden-plans", "redact-raw", "redact-corpus"])
+        self.assertEqual([l.split()[1] for l in steps], ["msrv", "cargo-test", "pinned", "golden-plans", "redact-raw",
+                                                          "redact-corpus"])
         self.assertIn('step msrv "$out/msrv.log" "$msrv_tc" "${M[@]}"', steps)
         for l in steps[1:]:
             self.assertRegex(l, r'^step \S+ \S+ "\$tc" .*"\$\{C\[@\]\}"', l)

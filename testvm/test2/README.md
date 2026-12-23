@@ -422,10 +422,19 @@ checked nothing FAILs the layer (its need `skips`) unless `SKIPS_OK` names it; b
 the row (`extra.skipped`, `extra.ignored`), their counts into the report, with what is new since
 the layer's last PASS (in HoltTest2's report, whose fast gate it is, in short with the cell's
 reasons).  docs/design/holt-json.md, which `the_spec_lists_every_code` compares holt's codes with,
-is COMMIT_SCOPE's other entry: the copies' commit's is put into the copy, and
+is COMMIT_SCOPE's too: the copies' commit's is put into the copy, and
 `BKO_HOLT_NEED_SPEC=1` fails the test without it.  With `holt/src/load/codes.rs` uncommitted, which
 a commit's protocol can't have yet, that test is left out, the report says so and the row doesn't
 count (`valid: false`).
+
+An ignored test must hide nothing either.  One whose reason is a bug's (`ID: WHY`) pins that bug: it
+fails until the bug is fixed.  The step `pinned` runs these alone, and the need `pinned` FAILs when
+one passes (the bug is fixed: its `#[ignore]` and its ledger row go; or the test is too lax), when
+one has no result, when its ID has no open row with that test in docs/audit-ledger.md
+(COMMIT_SCOPE's, like the protocol; OtterGrind2's keys have an input under holt/tests/fixtures/og2
+instead), and when an ignored test gives none of the known reasons.  With uncommitted files in
+holt/ an ID without a row is no failure, but the row doesn't count.  `tests/test_gate_holt_pins.py`
+compares the ledger with the `#[ignore]`s both ways.
 
 Unfinished runs and leftovers.  A run that began host work (a `cells-HOST.json`) and
 has no report.txt, changed in the last 12 hours, and holds no lock refuses a new run of its family:

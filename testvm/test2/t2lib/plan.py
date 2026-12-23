@@ -19,7 +19,7 @@ import re
 import subprocess
 import time
 
-from . import DEFAULT_HOSTS, HARD, HOLT_SPEC, canonical, gate_hosts, parse_utc, sha256_hex, utc_now
+from . import AUDIT_LEDGER, DEFAULT_HOSTS, HARD, HOLT_SPEC, canonical, gate_hosts, parse_utc, sha256_hex, utc_now
 from . import bko_git as default_bko_git
 from . import carry, copies, estimates, keys, words
 from . import hosts as hosts_table
@@ -3026,15 +3026,15 @@ class Planner:
         return self.plan
 
     def gate_commit_pass(self, views):
-        """gate:rescue tests rescue/, and gate:holt reads bko-holt's JSON protocol, as the copies' commit
-        has them (keys.CheckoutSource): with something else there in the checkout, the cell's
+        """gate:rescue tests rescue/, and gate:holt reads two files of docs/, as the copies' commit has
+        them (keys.CheckoutSource): with something else there in the checkout, the cell's
         reasons and a note say what isn't tested."""
-        for cell, root in (("gate:rescue", "rescue"), ("gate:holt", HOLT_SPEC)):
+        for cell, root in (("gate:rescue", "rescue"), ("gate:holt", HOLT_SPEC), ("gate:holt", AUDIT_LEDGER)):
             v = next((x for x in views if x.cell == cell and x.res), None)
             if v is None or not self.ctx.head or not os.path.exists(os.path.join(self.ctx.checkout, root)):
                 continue
             n = len(self.wt_names((root,)))
-            if n and root == HOLT_SPEC:
+            if n and cell == "gate:holt":
                 v.pc.reasons.append(f"reads {root} at {self.ctx.head[:7]}: its uncommitted edit is not tested")
                 self.notes.append(f"the uncommitted edit of {root} is not tested: {cell} takes it from a commit")
             elif n:

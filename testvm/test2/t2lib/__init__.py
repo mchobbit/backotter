@@ -45,13 +45,13 @@ NEED_VALUES = ("PASS", "FAIL", "LIMIT", "LIMIT-NEW", "SKIP", "DIFF")
 
 # What a private copy (and every source a key reads) leaves out (contract 1.3).
 SCOPE = ("testvm", "stick", "holt")
-# What two gate layers read beside them, always as a commit has it: rescue/ (gate:rescue) and
-# bko-holt's JSON protocol, which a test of holt's compares its codes with (gate:holt).  They are in
-# no private copy, dirty map or copy ID, so an uncommitted edit there touches no cell's key or
-# committed rule (keys.CheckoutSource plans them from HEAD, gate.put_committed ships the copy's
-# commit's).
-HOLT_SPEC = "docs/design/holt-json.md"
-COMMIT_SCOPE = ("rescue", HOLT_SPEC)
+# What two gate layers read beside them, always as a commit has it: rescue/ (gate:rescue), and
+# (gate:holt) bko-holt's JSON protocol, which a test of holt's compares its codes with, and the
+# open findings holt's ignored tests pin.  They are in no private copy, dirty map or copy ID, so an
+# uncommitted edit there touches no cell's key or committed rule (keys.CheckoutSource plans them
+# from HEAD, gate.put_committed ships the copy's commit's).
+HOLT_SPEC, AUDIT_LEDGER = "docs/design/holt-json.md", "docs/audit-ledger.md"
+COMMIT_SCOPE = ("rescue", HOLT_SPEC, AUDIT_LEDGER)
 EXCLUDE_NAMES = ("__pycache__", ".DS_Store")
 EXCLUDE_PREFIXES = ("holt/target/",)
 

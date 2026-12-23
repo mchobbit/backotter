@@ -78,11 +78,11 @@ except Exception:   # pragma: no cover - P1 not there yet
 # --- the repository ---------------------------------------------------------------
 
 def repo_files(root=None):
-    """Every file under testvm/, stick/, holt/ and rescue/, and bko-holt's JSON protocol (gate:rescue's
-    and gate:holt's, which a commit gives them) (repo-relative), the copies' exclusions and
+    """Every file under testvm/, stick/, holt/ and rescue/, and gate:holt's two of docs/ (it and
+    gate:rescue have theirs from a commit) (repo-relative), the copies' exclusions and
     rescue/target/ left out."""
     root = root or REPO
-    out = [p for p in ("docs/design/holt-json.md",) if os.path.isfile(os.path.join(root, p))]
+    out = [p for p in ("docs/design/holt-json.md", "docs/audit-ledger.md") if os.path.isfile(os.path.join(root, p))]
     for top in ("testvm", "stick", "holt", "rescue"):
         for dp, dns, fns in os.walk(os.path.join(root, top)):
             rel = os.path.relpath(dp, root).replace(os.sep, "/")

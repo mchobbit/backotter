@@ -786,9 +786,10 @@ cargo test
 - `tests/suite.rs`: the suite itself.  Every ignored test says why, in one
   of these forms: `ID: ...`, an open bug it pins (`docs/audit-ledger.md`'s
   id, or OtterGrind2's `og2 KEY`), so it fails until the bug is fixed, and
-  then loses its `#[ignore]`; `root only: ...`; `needs BKO_...` or `run by
-  ...`, run by hand.  `cargo test --test suite -- --show-output` lists them,
-  each with its kind, name, file and reason.
+  then loses its `#[ignore]` (GateTest2 runs these too, and FAILs when one
+  passes or its id has no open row there); `root only: ...`; `needs BKO_...`
+  or `run by ...`, run by hand.  `cargo test --test suite -- --show-output`
+  lists them, each with its kind, name, file and reason.
 
 A test that can check nothing where it runs (not root, a tool or a file that
 isn't there) passes, but says so in one line on standard error, which cargo

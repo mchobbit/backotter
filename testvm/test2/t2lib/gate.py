@@ -115,7 +115,7 @@ import sys
 import threading
 import time
 
-from . import DEFAULT_HOSTS, HOLT_SPEC, gate_hosts, host_class, parse_utc, utc_now
+from . import AUDIT_LEDGER, DEFAULT_HOSTS, HOLT_SPEC, gate_hosts, host_class, parse_utc, utc_now
 from . import hosts as hosts_table
 from .hostjob import (  # noqa: F401 - host_job and its helpers, as gate.X too
     CMP_RUN, FETCH_SCRIPT, POLL_S, UNKNOWN_MAX, HostIO, JobFailure, _q, guards_of, host_job, host_lost, host_seen,
@@ -565,12 +565,13 @@ def run_holt(env, host, attempt):
                 if "h1-raw" in str(x)), None)
     tree, why = copy_tree(env, host)
     if not why:
-        why = put_committed(env, host, HOLT_SPEC, tree)[1]
+        why = put_committed(env, host, HOLT_SPEC, AUDIT_LEDGER, tree=tree)[1]
     if why:
         return harness(why)
-    # Uncommitted codes, and maybe their rows in the protocol, which a commit can't have yet.
-    no_spec = f"{HOLT_CODES} has uncommitted edits, and {HOLT_SPEC} is the commit's" \
-        if HOLT_CODES in (tree.get("dirty") or {}) else None
+    # Uncommitted codes, and maybe their rows in the protocol, which a commit can't have yet; the
+    # pins of the other uncommitted files likewise (gate_judge_holt.pinned).
+    dirty = tree.get("dirty") or {}
+    no_spec = f"{HOLT_CODES} has uncommitted edits, and {HOLT_SPEC} is the commit's" if HOLT_CODES in dirty else None
     out = env.out_dir(name, attempt)
     cmd = (f"bash {_q(env.copy_path(host) + '/testvm/test2/gate/holt-test.sh')} --out {_q(out)} --ram {_q(env.ram_dir(name, attempt))}"
            + (f" --raw {_q(raw)}" if raw else "") + (f" --no-spec {_q(no_spec)}" if no_spec else ""))
@@ -580,8 +581,8 @@ def run_holt(env, host, attempt):
                                int(e.get("timeout_s", 3600)), ram=env.ram_dir(name, attempt))
     if rc is None:
         return _finish(harness(why), host, out, t, tag, res)
-    f = env.io.fetch(host, out, ["steps.tsv", "info.txt", "msrv.log", "cargo-test.log", "golden.log", "redact-corpus.log",
-                                 "redact-raw.tsv", "plans/diff.json", "job.log"])
+    f = env.io.fetch(host, out, ["steps.tsv", "info.txt", "msrv.log", "cargo-test.log", "pinned.log", "audit-ledger.md",
+                                 "golden.log", "redact-corpus.log", "redact-raw.tsv", "plans/diff.json", "job.log"])
     if rc != 0 or "steps.tsv" not in f:
         return _finish(harness(f"holt-test.sh exit {rc}: " + tail(f.get("job.log"))), host, out, t, tag, res)
     diff = None
@@ -591,7 +592,8 @@ def run_holt(env, host, attempt):
         except ValueError:
             diff = None
     info = parse_kv(f.get("info.txt"))
-    o = holt_outcome(parse_steps(f["steps.tsv"]), f, diff, f.get("redact-raw.tsv"), info, last_pass(env.rows, "gate:holt"))
+    o = holt_outcome(parse_steps(f["steps.tsv"]), f, diff, f.get("redact-raw.tsv"), info, last_pass(env.rows, "gate:holt"),
+                     any(p.startswith("holt/") for p in dirty))
     o.meta["holt"] = {"rustc": info.get("rustc"), "msrv_rustc": info.get("msrv_rustc"), "commit": info.get("commit")}
     return _finish(o, host, out, t, tag, res)
 
@@ -623,12 +625,12 @@ def copy_tree(env, host):
     return tree, None
 
 
-def put_committed(env, host, path, tree=None):
-    """PATH, one of COMMIT_SCOPE, of the commit HOST's private copy (TREE, copy_tree's) was made from,
-    put into the copy once, its top-level directory by a rename once it is whole: a copy holds
-    SCOPE only, so PATH's uncommitted edits are in no copy, dirty map or ID, and are not tested
-    here.  (the commit, None) or (None, why)."""
-    copy, top = env.copy_path(host).rstrip("/"), path.split("/", 1)[0]
+def put_committed(env, host, *paths, tree=None):
+    """PATHS of COMMIT_SCOPE, all it has in one top-level directory, of the commit HOST's private copy
+    (TREE, copy_tree's) was made from, put into the copy once, that directory by a rename once
+    it is whole: a copy holds SCOPE only, so their uncommitted edits are in no copy, dirty map
+    or ID, and are not tested here.  (the commit, None) or (None, why)."""
+    copy, top = env.copy_path(host).rstrip("/"), paths[0].split("/", 1)[0]
     if tree is None:
         tree, why = copy_tree(env, host)
         if why:
@@ -641,9 +643,9 @@ def put_committed(env, host, path, tree=None):
     os.makedirs(d, exist_ok=True)
     tar = os.path.join(d, top + ".tar")
     try:
-        rc, text = env.io.local(["git", "-C", env.live, "archive", "--format=tar", "-o", tar, commit, path], timeout=300)
+        rc, text = env.io.local(["git", "-C", env.live, "archive", "--format=tar", "-o", tar, commit, *paths], timeout=300)
         if rc != 0:
-            return None, f"git archive {commit[:12]} {path}: " + tail(text)
+            return None, f"git archive {commit[:12]} {' '.join(paths)}: " + tail(text)
         with open(tar, "rb") as f:
             rc, text, err = env.io.sh(host, PUT_COMMITTED % {"copy": _q(copy), "top": top, "commit": commit, "mark": COMMIT_MARK},
                                       timeout=300, input=f.read())
@@ -651,7 +653,8 @@ def put_committed(env, host, path, tree=None):
         if os.path.exists(tar):
             os.unlink(tar)
     if rc != 0:
-        return None, f"can't put {commit[:12]}'s {path if '/' in path else path + '/'} on {host}: " + tail(text + err)
+        what = " and ".join(p if "/" in p else p + "/" for p in paths)
+        return None, f"can't put {commit[:12]}'s {what} on {host}: " + tail(text + err)
     return commit, None
 
 

@@ -19,12 +19,13 @@
 #   --raw DIR   the raw dumps (HOST_ROOT/h1-raw, Chopin only): redact_dumps
 #               runs over them too; only per-guest ok or FAIL leaves private/
 #   --holt DIR  the holt tree (default: the copy's, ../../../holt from here), with
-#               docs/design/holt-json.md beside it (HOLT/../docs: gate.py puts
-#               the copy's commit's there)
+#               docs/design/holt-json.md and docs/audit-ledger.md beside it
+#               (HOLT/../docs: gate.py puts the copy's commit's there)
 #   --no-spec WHY
-#               leave out the test that compares holt's codes with that file,
-#               the_spec_lists_every_code (gate.py: the codes have uncommitted
-#               edits, and the file is a commit's); WHY goes into info.txt
+#               leave out the test that compares holt's codes with
+#               holt-json.md, the_spec_lists_every_code (gate.py: the codes have
+#               uncommitted edits, and the file is a commit's); WHY goes into
+#               info.txt
 #   --check     resolve and check the toolchains as a run would (the refusals
 #               below), print them and each step's command, run nothing
 #
@@ -47,13 +48,19 @@
 #                  --skip golden_  (every target; the golden plans' tests are
 #                  the next step's; without docs/design/holt-json.md the test
 #                  that reads it fails, unless --no-spec)
+#   pinned         cargo test --no-fail-fast -- --ignored --exact NAME...: the
+#                  ignored tests that pin an open bug, by cargo-test's own list
+#                  ("ignored, ID: WHY", holt/tests/suite.rs's forms).  Each must
+#                  still fail (the judge says so): the good exit is 101, and it
+#                  ends at 600 s
 #   golden-plans   BKO_HOLT_GOLDEN=report BKO_HOLT_PLANS_OUT=OUT/plans
 #                  cargo test --test golden_plans -- --nocapture: differences
 #                  go to plans/diff.json, only invariant violations fail
 #   redact-raw     BKO_HOLT_DUMPS=RAW cargo test --test redact_dumps (--raw)
 #   redact-corpus  BKO_HOLT_DUMPS=holt/tests/corpus cargo test --test redact_dumps
 # A step whose test file, corpus or raw dumps aren't there is "skip" with
-# the reason as its NOTE.  info.txt: the copy's COMMIT, toolchain, rustc and
+# the reason as its NOTE.  audit-ledger.md: docs/'s, whose open findings the
+# judge knows the pinned bugs by.  info.txt: the copy's COMMIT, toolchain, rustc and
 # cargo (the steps' toolchain), msrv_toolchain, msrv_rustc, msrv_cargo,
 # rust_version, no_spec (--no-spec's WHY), step.NAME (the toolchain each step
 # ran on, with its rustc), the RAM directory's peak (ram_peak_kib, sampled every
@@ -130,6 +137,7 @@ if [[ -n $check ]]; then
     printf '%s\n' "holt=$holt" "toolchain=$tc" "rustc=$tc_rustc" "cargo=$tc_cargo" \
         "msrv_toolchain=$msrv_tc" "msrv_rustc=$msrv_rustc" "msrv_cargo=$msrv_cargo" "rust_version=$rv" \
         "msrv: ${M[*]}" "cargo-test: ${C[*]} -- ${left_out[*]}" \
+        "pinned: ${C[*]} --no-fail-fast -- --ignored --exact NAME..." \
         "golden-plans: ${C[*]} --test golden_plans -- --nocapture" \
         "redact-raw: ${C[*]} --test redact_dumps -- --nocapture" \
         "redact-corpus: ${C[*]} --test redact_dumps -- --nocapture"
@@ -144,7 +152,8 @@ mountpoint -q /mnt/bko-ram || die "no /mnt/bko-ram"
 
 mkdir -p "$out" "$out/plans" "$out/private" || die "can't make $out"
 chmod 700 "$out/private"
-rm -f "$out/steps.tsv" "$out/info.txt"
+rm -f "$out/steps.tsv" "$out/info.txt" "$out/audit-ledger.md"
+cp "$holt/../docs/audit-ledger.md" "$out/" 2>/dev/null     # (none: the judge says so)
 mkdir -p "$ram/target" "$ram/tmp" "$ram/plans" || die "can't make $ram"
 sampler=""
 cleanup() {
@@ -215,6 +224,14 @@ has_dumps() { [[ -d $1 ]] && [[ -n $(find "$1" -name src.json -print -quit 2>/de
 
 step msrv "$out/msrv.log" "$msrv_tc" "${M[@]}"
 step cargo-test "$out/cargo-test.log" "$tc" env BKO_HOLT_NEED_SPEC=1 "${C[@]}" -- "${left_out[@]}"
+pins=()
+while IFS= read -r t; do pins+=("$t"); done < <(
+    sed -nE 's/^test ([^ ]+) \.\.\. ignored, (og2 [0-9a-f]{16}|[a-z][a-z0-9]*-[0-9]+): .*/\1/p' "$out/cargo-test.log" | sort -u)
+if [[ ${#pins[@]} -gt 0 ]]; then
+    step pinned "$out/pinned.log" "$tc" timeout -k 10 600 "${C[@]}" --no-fail-fast -- --ignored --exact "${pins[@]}"
+else
+    skip pinned "cargo-test.log names no test that pins a bug"
+fi
 if [[ -f $holt/tests/golden_plans.rs ]]; then
     step golden-plans "$out/golden.log" "$tc" env BKO_HOLT_GOLDEN=report BKO_HOLT_PLANS_OUT="$ram/plans" \
         "${C[@]}" --test golden_plans -- --nocapture

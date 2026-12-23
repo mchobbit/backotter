@@ -3,8 +3,10 @@
 To cargo a test that returns early has passed, and an ignored one is a number.  holt's tests say
 more, in cargo test's output (holt/README.md, `tests/suite.rs` and after it): the first prints a
 marker with why, and the line of an ignored one has its reason.  holt_outcome() reads both, FAILs
-the layer for a test that checked nothing where none should ("skips"), writes both to the row
-(extra.skipped, extra.ignored) and says in the note what is new since the layer's last PASS.
+the layer for a test that checked nothing where none should ("skips") and for an ignored one that
+hides something ("pinned": it pins no open bug docs/audit-ledger.md knows, or the bug is fixed),
+writes both to the row (extra.skipped, extra.ignored) and says in the note what is new since the
+layer's last PASS.
 
 A file of its own, as gate_judge_rescue.py is: gate_judge.py, whose rules it starts from, is a
 judge input of every gate layer, and a change here makes only gate:holt due.
@@ -14,13 +16,18 @@ Pure, as gate_judge.py is: the unit tests feed it real output.
 import collections
 import re
 
-from . import gate_judge
+from . import AUDIT_LEDGER, gate_judge
 from .gate_judge import cut, verdict_of
 
 # holt/tests/common/skip.rs's line, wherever in a line of output it starts: with one test thread
 # it comes after "test NAME ... ".
 SKIPPED = re.compile(r"BKO-HOLT-TEST-SKIPPED: (\S+): (.*)$")
 IGNORED = re.compile(r"^test (\S+) \.\.\. ignored(?:, (.*))?$")
+RESULT = re.compile(r"^test (\S+) \.\.\. (ok|FAILED)$")
+# An open bug's id at the start of an ignored test's reason, holt/tests/suite.rs's kind()'s:
+# docs/audit-ledger.md's, or OtterGrind2's key.  holt-test.sh finds the tests to run by the same.
+BUG = re.compile(r"(og2 [0-9a-f]{16}|[a-z][a-z0-9]*-[0-9]+): ")
+ROW = re.compile(r"^\| ([a-z][a-z0-9]*-[0-9]+) \| `([^`]+)` \|[^|]*\|[^|]*\| *([^|]*?) *\|", re.M)
 
 # The tests that may check nothing in a step of holt-test.sh, by its log, and who runs them.
 SKIPS_OK = {
@@ -30,6 +37,7 @@ SKIPS_OK = {
         "redacted_plan_documents_leave_nothing": "the redact-corpus step (BKO_HOLT_DUMPS)",
         "load::unflag::tests::kernel_flags_cleared_as_root": "root, by hand (holt/README.md)",
     },
+    "pinned.log": {},
     "golden.log": {},
     "redact-corpus.log": {},
 }
@@ -54,9 +62,9 @@ def ignored(text):
 def kind(why):
     """What an ignored test's reason WHY says, by the rule of holt/tests/suite.rs's kind():
     ("pinned", the open bug's id), ("root", None), ("by-hand", None), or (None, None)."""
-    bug = why.split(": ", 1)[0] if ": " in why else ""
-    if re.match(r"og2 [0-9A-Fa-f]{16}\Z" if bug.startswith("og2 ") else r"[a-z].*-[0-9]+\Z", bug):
-        return "pinned", bug
+    m = BUG.match(why)
+    if m:
+        return "pinned", m.group(1)
     if why.startswith("root only: "):
         return "root", None
     if why.startswith(("needs BKO_", "run by ")):
@@ -74,9 +82,45 @@ def by_kind(tests):
     return {k: sorted(v) for k, v in sorted(out.items())}
 
 
-def holt_outcome(steps, logs, diff, raw_tsv=None, info=None, last=None):
-    """gate:holt's outcome: gate_judge.holt_outcome's, and "skips": every test that checked
-    nothing is one of SKIPS_OK's for its step.  LAST: the layer's newest valid PASS row, whose
+def own(test):
+    """TEST's own name, one of a kind among holt's ignored tests (suite.rs)."""
+    return test.rsplit("::", 1)[-1]
+
+
+def open_findings(text):
+    """{(id, its test's own name)} of docs/audit-ledger.md's rows (TEXT) but those "fixed on ..."."""
+    return {(bug, own(test)) for bug, test, status in ROW.findall(text or "") if not status.startswith("fixed on")}
+
+
+def pinned(step, logs, dirty=False):
+    """(what is wrong, which pins no open row of the ledger has) with the ignored tests of LOGS: each
+    must say why, in a form kind() knows, and each that pins a bug must pin an open one of the
+    ledger's and have failed again in STEP, the run of them alone.  With uncommitted files in
+    holt/ (DIRTY) the bug's row may be uncommitted too: that is no failure, but the run is no
+    commit's."""
+    tests = ignored(logs.get("cargo-test.log"))
+    pins = {t: kind(why)[1] for t, why in tests if kind(why)[0] == "pinned"}
+    bad = [f"{own(t)} is ignored for no reason holt/tests/suite.rs knows: {why or 'none'}" for t, why in tests if not kind(why)[0]]
+    n = gate_judge.parse_cargo(logs.get("cargo-test.log"))["ignored"]
+    if n != len(tests):
+        bad.append(f"cargo test counts {n} ignored tests and names {len(tests)}")
+    known = open_findings(logs.get("audit-ledger.md"))
+    lost = [f"{own(t)} pins {bug}, no open finding of {AUDIT_LEDGER} with that test" for t, bug in pins.items()
+            if not bug.startswith("og2 ") and (bug, own(t)) not in known]       # (OtterGrind2's: suite.rs)
+    ran = [m.groups() for m in map(RESULT.match, (logs.get("pinned.log") or "").splitlines()) if m]
+    bad += [f"{own(t)} passes: {bug} is fixed (drop its #[ignore], close its row in {AUDIT_LEDGER}), or the test is too lax"
+            for t, bug in pins.items() if (t, "ok") in ran]
+    none = [own(t) for t in pins if t not in {t for t, _ in ran}]
+    if none:
+        why = "didn't run" if step is None else f"skipped: {step['note']}" if step["rc"] == "skip" else f"exit {step['rc']}"
+        bad.append(f"{len(none)} of {len(pins)} have no result ({why}): {', '.join(none[:3])}" + (" ..." if none[3:] else ""))
+    return (bad, lost) if dirty else (bad + lost, [])
+
+
+def holt_outcome(steps, logs, diff, raw_tsv=None, info=None, last=None, dirty=False):
+    """gate:holt's outcome: gate_judge.holt_outcome's; "skips": every test that checked nothing
+    is one of SKIPS_OK's for its step; and "pinned" (pinned(); DIRTY: holt/ has uncommitted
+    files).  LAST: the layer's newest valid PASS row, whose
     ignored and skipped tests this run's are compared with, in the note and in short in .say
     (gate.run_one: the cell's reasons).  A cargo test that failed ran only some of the test
     binaries: its lists are neither kept nor compared.  INFO's no_spec (holt-test.sh --no-spec):
@@ -94,6 +138,11 @@ def holt_outcome(steps, logs, diff, raw_tsv=None, info=None, last=None):
         o.invalid = f"holt's codes weren't compared with the protocol: {info['no_spec']}"
     whole = o.needs.get("cargo-test") == "PASS"
     o.needs["skips"] = "FAIL" if wrong else "PASS" if whole else "SKIP"
+    bad, lost = pinned(steps.get("pinned"), logs, dirty) if whole else ([], [])
+    o.needs["pinned"] = "FAIL" if bad else "PASS" if whole else "SKIP"
+    wrong += [f"pinned: {b}" for b in bad]
+    if lost:
+        o.invalid = "; ".join(x for x in (o.invalid, "holt/ has uncommitted files, and " + "; ".join(lost[:3])) if x)
     o.fails = (o.fails + [cut(w) for w in wrong])[:20]
     o.verdict = verdict_of(o.needs)
     if whole:

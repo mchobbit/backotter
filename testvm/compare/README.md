@@ -203,6 +203,12 @@ doesn't name; an arm64 host named gets only `bin/linux-arm64/`), checked there w
 `SHA256SUMS`; `--dist-only` copies a round built before.  The default is
 none (the other build hosts get the round either way).  The shared sets (bko-bin, cmp-bin, holt-bin) go to the hosts with
 `testvm/promote-bins.sh` (testvm/HOSTS.md).
+A ROUND names one build on every host.  One that a host of the round already
+holds from other commits is refused before anything is built or copied, with
+the host and the commits named; `--replace` deletes that build there first.
+The same commits again are the same round, so it can be resumed, and a
+platform, arm64 or a host added.  The round ends by naming every other
+enabled host that still holds another build of its name.
 
     stick/build-round.sh 10                    # host builds release, guest builds FAST
     BKO_PROFILE=fast stick/build-round.sh 10b  # a fix round: no fat LTO on the host either

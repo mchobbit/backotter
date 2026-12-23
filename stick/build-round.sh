@@ -8,10 +8,10 @@
 #
 # Usage, on the Mac (no Go or Rust needed):
 #   build-round.sh [--dry-run] [--hosts all|both|H,H...] [--split deal|legacy] [--only LIST]
-#                  [--arch amd64|arm64|amd64,arm64|all] [--dist-hosts H,H|all] [--collector H] ROUND
-#   build-round.sh --dist-only [--dry-run] [--hosts H] --dist-hosts H,H|all ROUND
+#                  [--arch amd64|arm64|amd64,arm64|all] [--dist-hosts H,H|all] [--collector H] [--replace] ROUND
+#   build-round.sh --dist-only [--dry-run] [--replace] [--hosts H] --dist-hosts H,H|all ROUND
 # On a host (the Mac part runs these over ssh):
-#   build-round.sh --host HOST --units LIST [--dry-run] [--arch LIST] ROUND
+#   build-round.sh --host HOST --units LIST [--dry-run] [--replace] [--arch LIST] ROUND
 #   build-round.sh --sums ROUND      (a build host: the round's SHA256SUMS made again)
 #
 # The units, and who builds them.  A round is a fixed set of build units, each
@@ -86,10 +86,27 @@
 # SHA256SUMS against the source's (which is checked first, on the source).
 # An arm64 host named (bigfoot; never one of all's) gets only the round's
 # arm64 directories (bin/linux-arm64/, below), each checked by its own
-# SHA256SUMS: never an amd64 binary.  Nothing there is deleted.
+# SHA256SUMS: never an amd64 binary.  Nothing there is deleted (but by
+# --replace, "The name").
 # --dist-only does only that, for a round built before (the Mac's checkouts
 # aren't looked at); --dry-run says what it would copy.  The default is none: a host that builds nothing gets a round only
 # when asked (SticTest2 asks for its --hosts).
+#
+# The name.  A ROUND names one build, on every host.  When a host of this
+# round (its build hosts, the arm64 host, --dist-hosts) already holds under that
+# name a binary of other commits (OS/restic-commit, OS/rustic-commit; or of none
+# that can be read), the round is refused before anything is built or copied,
+# naming the host and those commits.  The same commits again are the same round:
+# it is resumed, or a platform, arm64 or a host is added to it.  --replace takes
+# the name, from a build no run is testing: the other build's bin and check are
+# deleted there first (its logs stay; every build makes src and prepped again),
+# a builder's once nothing else refuses the round, a --dist-hosts host's just
+# before its copy, when every host is asked again.  A host this round doesn't
+# use can hold another build of the name all the same, so a round ends, and so
+# does --dist-only, by naming every enabled host whose copy isn't this one, by
+# its SHA256SUMS, with its commits.  (rel17 was built a second time, from newer
+# commits, on two of the hosts that held it, and one SticTest2 rel17 took PASSes
+# of both builds.)
 #
 # Architectures.  --arch says which the round builds: amd64 (the default,
 # what every round built before), arm64, or both (amd64,arm64 or all).
@@ -170,7 +187,7 @@
 # in a read-only ssh); a host part logs its own ("guest size: ..." and each
 # guest build's line).
 # --dry-run prints the deal, syncs and checks the sources and says what would
-# be built or reused, but builds and boots nothing.
+# be built or reused, but builds, boots and deletes nothing.
 #
 # Speed.  Each built binary goes into a store, $BKO_BUILD_CACHE/store/
 # (default ~/backotter-work/build-cache), under the digest of everything that
@@ -288,11 +305,31 @@ tree_digest() {
     } | $SHA | cut -d' ' -f1)
 }
 
+# held_by BIN: the commits a round's BIN was built from, by its binaries'
+# commit files, a line each: "restic COMMIT", "rustic COMMIT", "rustic_core
+# COMMIT" (COMMIT ? for a binary with no commit file).  Nothing for no BIN, or
+# no binary in it.  (The Mac runs it on the hosts, over ssh, from this text.)
+held_by() {
+    local f t c
+    for f in "$1"/*/restic-bko "$1"/*/rustic-bko; do
+        [[ -f $f ]] || continue
+        t=${f##*/} t=${t%-bko}
+        c=$(sed -n -e "1s/^\([^ ,]*\).*/$t \1/p" -e '2s/^\(rustic_core [^ ,]*\).*/\1/p' "${f%/*}/$t-commit" 2>/dev/null)
+        echo "${c:-$t ?}"
+    done | LC_ALL=C sort -u
+}
+# held_not LINES: held_by's lines (stdin) that aren't among LINES, this round's
+# (no known commit is never the same one); status 1 when there are none.
+held_not() { grep -vxF -- "$(grep -v ' ?$' <<<"$1")" | grep .; }
+# held_text: held_by's lines (stdin) as a phrase, for a message.
+held_text() { sed -e 's/^\([^ ]* .\{12\}\).*/\1/' -e 's/ ?$/ of no known commit/' | paste -s -d , - | sed 's/,/, /g'; }
+
 dry=no hosts=all only="" mode=mac dist="" distonly=no arch=amd64 units=""
-split=deal hosts_given=no collector=""
+split=deal hosts_given=no collector="" replace=no
 while [[ $# -gt 0 ]]; do
     case $1 in
         --dry-run) dry=yes ;;
+        --replace) replace=yes ;;
         --collector) collector=${2:-}; [[ -n $collector ]] || die "--collector needs a host"; shift ;;
         --arch) arch=${2:-}; shift ;;
         --sums) mode=sums ;;
@@ -529,10 +566,101 @@ if [[ $mode == mac ]]; then
     bdl=""
     rbin=$rrounds/round$round/bin
     dssh="ssh -o BatchMode=yes -o ConnectTimeout=8"
+    # --- The round's name ("The name" in the header) ---
+    # ours: held_by's lines for this round: the forks' HEADs, or (--dist-only)
+    # what the source holds.
+    ours=""
+    # holds SSH: what is there under the round's name: held_by's lines, and
+    # "sums FILE SHA256" for the SHA256SUMS and each *-arm64/SHA256SUMS; status 1
+    # when it can't be asked.
+    holds() {
+        # shellcheck disable=SC2029  # the paths are meant to expand here
+        ssh -o BatchMode=yes -o ConnectTimeout=20 "$1" bash -s <<<"$(declare -f held_by)
+held_by $rbin
+for f in $rbin/SHA256SUMS $rbin/*-arm64/SHA256SUMS; do
+    [ ! -f \"\$f\" ] || echo \"sums \${f#$rbin/} \$(sha256sum <\"\$f\" | cut -d' ' -f1)\"
+done"
+    }
+    # others_at SSH: the other commits it holds under the name, as a phrase
+    # (nothing: none); status 1 when it can't be asked.
+    others_at() {
+        local l
+        l=$(holds "$1") || return 1
+        l=$(grep -v '^sums ' <<<"$l" | held_not "$ours") && held_text <<<"$l"
+        return 0
+    }
+    # empty_round NAME SSH WHAT: --replace's part: the other build, of WHAT, gone from there.
+    empty_round() {
+        [[ $dry == no ]] || { log "$1: would delete the other build there under round$round ($3)"; return 0; }
+        # shellcheck disable=SC2029
+        ssh -n -o BatchMode=yes "$2" "rm -rf $rbin ${rbin%/bin}/check" || return 1
+        log "$1: the other build there under round$round deleted ($3)"
+    }
+    # take_name NAME=SSH...: the name is this round's on each of them, or the
+    # round is refused (exit 2) with nothing written anywhere; with --replace it
+    # is made so on those that build.  (A --dist-hosts host's build goes just
+    # before its copy, which may never come; one that doesn't answer is asked then.)
+    take_name() {
+        local p o n t held=""
+        for p in "$@"; do
+            if ! o=$(others_at "${p#*=}"); then
+                [[ " $dl " == *" $p "* ]] || die "${p%%=*}: can't ask it what it holds as round$round (ssh ${p#*=})"
+                log "${p%%=*}: can't ask it what it holds as round$round: it is asked again before its copy"
+            elif [[ -n $o ]]; then
+                held+="${p%%=*}"$'\t'"${p#*=}"$'\t'"$o"$'\n'
+            fi
+        done
+        [[ -n $held ]] || return 0
+        held=${held%$'\n'}
+        [[ $replace == yes ]] || die "round$round is the name of another build already, on
+$(while IFS=$'\t' read -r n t o; do echo "  $n: $o"; done <<<"$held")
+and this one is $(held_text <<<"$ours").
+Give it a name of its own, or --replace to delete the other build there."
+        while IFS=$'\t' read -r n t o; do
+            [[ $dry == no && " $dl " == *" $n=$t "* ]] ||
+                empty_round "$n" "$t" "$o" || die "$n: couldn't delete the other build there under round$round"
+        done <<<"$held"
+    }
+    # keep_name NAME SSH: the same of one host, just before a copy goes to it; status 1: no copy.
+    keep_name() {
+        local o
+        o=$(others_at "$2") || { log "$1: FAILED: can't reach $2"; return 1; }
+        [[ -n $o ]] || return 0
+        [[ $replace == yes ]] || { log "$1: FAILED: another build is there under round$round ($o): not copied over it (--replace)"; return 1; }
+        empty_round "$1" "$2" "$o" || { log "$1: FAILED to delete the other build there under round$round"; return 1; }
+    }
+    # others_left: every enabled host whose copy of the round isn't the source's,
+    # by its SHA256SUMS (an arm64 host: its arm64 directories'), said by name.
+    others_left() {
+        local n l x mine left="" to="" deaf=""
+        mine=$(holds "$src_ssh" | grep '^sums ') || { log "$src_name: can't ask it for round$round's SHA256SUMS: no other host's compared"; return; }
+        for n in $(hosts_names); do
+            [[ $n != "$src_name" ]] || continue
+            l=$(holds "$(hostof "$n")") || { deaf+=", $n"; continue; }
+            [[ -n $l ]] || continue
+            if [[ $(hosts_arch "$n") == arm64 ]]; then
+                x=$(grep '^sums .*/' <<<"$l") && ! held_not "$mine" <<<"$x" >/dev/null && continue
+            else
+                x=$(grep '^sums SHA256SUMS ' <<<"$l") && grep -qxF -- "$x" <<<"$mine" && continue
+            fi
+            x=$(grep -v '^sums ' <<<"$l" | held_not "$ours" | held_text)
+            left+="  $n: ${x:-the same commits, other files}"$'\n' to+=",$n"
+        done
+        echo
+        if [[ -n $left ]]; then
+            echo "Another build of round$round than $src_name's is still on:"
+            printf '%s' "$left"
+            echo "  (this one there instead: build-round.sh --dist-only --replace --hosts $src_name --dist-hosts ${to#,} $round)"
+        else
+            echo "No other host asked holds another build of round$round."
+        fi
+        [[ -z $deaf ]] || echo "Couldn't ask what is there under round$round: ${deaf#, }"
+    }
     # NAME SSH WANT: roundROUND/bin from the source to NAME, then checked there
     # (WANT: the source's SHA256SUMS).
     dist_one() {
         local n=$1 t=$2 want=$3 tmp ok=no got
+        keep_name "$n" "$t" || return 1
         # shellcheck disable=SC2029  # the paths are meant to expand here
         ssh -o BatchMode=yes "$t" "mkdir -p $rbin" || { log "$n: FAILED: can't reach $t"; return 1; }
         # shellcheck disable=SC2029
@@ -580,6 +708,7 @@ if [[ $mode == mac ]]; then
         local n=$1 t=$2 dirs d want got sums=0
         dirs=$(arm_dirs) && [[ -n $dirs ]] ||
             { log "$n: FAILED: $src_name:$rbin has no arm64 directory (*-arm64/ with a SHA256SUMS) for an arm64 host"; return 1; }
+        keep_name "$n" "$t" || return 1
         for d in $dirs; do
             want=$(dir_sums "$src_ssh" "$d") && [[ -n $want ]] ||
                 { log "$n: FAILED: $src_name:$rbin/$d has no SHA256SUMS that checks"; return 1; }
@@ -618,8 +747,13 @@ if [[ $mode == mac ]]; then
     if [[ $distonly == yes ]]; then
         log "round$round: copying $rbin from $src_name to$(for p in $dl; do printf ' %s' "${p%%=*}"; done)$(
             [[ $dry == yes ]] && echo " (dry run)")"
-        dist_all
-        exit $?
+        ours=$(holds "$src_ssh") || die "$src_name: can't ask it what it holds as round$round (ssh $src_ssh)"
+        ours=$(grep -v '^sums ' <<<"$ours")
+        # shellcheck disable=SC2086  # dl: a word a host.  (No round there: dist_all says so.)
+        [[ -z $ours ]] || take_name $dl
+        dist_all; rc=$?
+        [[ $dry == yes || -z $ours ]] || others_left
+        exit $rc
     fi
     for r in restic rustic_core rustic; do
         [[ -d $git_dir/$r/.git ]] || die "no checkout $git_dir/$r"
@@ -632,6 +766,7 @@ if [[ $mode == mac ]]; then
     RESTIC_TREE_DIGEST=$(tree_digest "$git_dir/restic")
     RUSTIC_CORE_DIGEST=$(tree_digest "$git_dir/rustic_core")
     RUSTIC_DIGEST=$(tree_digest "$git_dir/rustic")
+    ours="restic $RESTIC_COMMIT"$'\n'"rustic $RUSTIC_COMMIT"$'\n'"rustic_core $RUSTIC_CORE_COMMIT"
     log "restic $RESTIC_COMMIT digest $RESTIC_DIGEST, tree $RESTIC_TREE_DIGEST"
     log "rustic_core $RUSTIC_CORE_COMMIT digest $RUSTIC_CORE_DIGEST"
     log "rustic $RUSTIC_COMMIT digest $RUSTIC_DIGEST"
@@ -780,10 +915,18 @@ guest_size && echo \"\$GUEST_CPUS \$GUEST_MEMORY \$GUEST_SIZE_WHY\"") && [[ -n $
     if [[ -n $a64 ]] && want_comp linux; then a64b=$a64; fi
     flags=""
     [[ $dry == yes ]] && flags+=" --dry-run"
+    # (On a dry run alone: else the Mac has deleted the other build by then.)
+    [[ $dry == no || $replace == no ]] || flags+=" --replace"
     [[ $arch == amd64 ]] || flags+=" --arch $arch"
     # The arm64 host's part runs in its job_slice: the words before the command.
     jp=""
     [[ -z $a64 ]] || jp=$(hosts_job_prefix "$a64" | tr '\n' ' ') || die "no job prefix for $a64"
+    # The name is this round's on every host it will be on, or nothing is
+    # written.  (Not on a dry run with BKO_CAPS, which stands in for the hosts.)
+    if [[ $dry == no || -z ${BKO_CAPS:-} ]]; then
+        # shellcheck disable=SC2046,SC2086  # a word a host
+        take_name $(for h in $hl $a64; do echo "$h=$(hostof "$h")"; done) $dl
+    fi
     if [[ $dry == no ]]; then
         # Who builds this round, written before the builds: until each of them
         # has its build-HOST.files in the SHA256SUMS the gather makes, the round
@@ -884,6 +1027,8 @@ guest_size && echo \"\$GUEST_CPUS \$GUEST_MEMORY \$GUEST_SIZE_WHY\"") && [[ -n $
     if [[ $dry == no ]] && want_arch arm64; then
         xcheck || rc=1
     fi
+    whole=no   # the collector holds the whole round, good to copy
+    [[ $dry == yes || $rc != 0 ]] || whole=yes
     if [[ -n $a64 && $dry == no ]]; then
         echo
         if [[ $rc == 0 ]]; then
@@ -907,6 +1052,7 @@ guest_size && echo \"\$GUEST_CPUS \$GUEST_MEMORY \$GUEST_SIZE_WHY\"") && [[ -n $
             log "round$round not copied to $(for p in $bdl $dl; do printf '%s ' "${p%%=*}"; done)(the build failed)"
         fi
     fi
+    [[ $whole == no ]] || others_left
     echo
     echo "For run-all.sh on the build hosts (OLD_BIN: the round before's bin):"
     echo "EXPECT_RESTIC_COMMIT=$RESTIC_COMMIT EXPECT_RESTIC_DIGEST=$RESTIC_DIGEST" \
@@ -1042,6 +1188,20 @@ port_of() {   # UNIT: the port its guest listens on
         *) die "no port for the unit $1" ;;
     esac
 }
+# The round's name is this build's here ("The name"; the Mac has asked, and
+# with --replace deleted, before it starts any host's part).
+ours="restic ${RESTIC_COMMIT:-unknown}"$'\n'"rustic ${RUSTIC_COMMIT:-unknown}"$'\n'"rustic_core ${RUSTIC_CORE_COMMIT:-unknown}"
+if other=$(held_by "$BIN" | held_not "$ours"); then
+    other=$(held_text <<<"$other")
+    [[ $replace == yes ]] || die "$BIN holds another build ($other), and this one is $(held_text <<<"$ours"):" \
+        "give it a name of its own, or --replace to delete the other"
+    if [[ $dry == yes ]]; then
+        log "would delete the other build in $BIN ($other)"
+    else
+        rm -rf "$BIN" "$CHK" || die "couldn't delete the other build in $BIN"
+        log "the other build in $BIN deleted ($other)"
+    fi
+fi
 mkdir -p "$BIN" "$LOGS"
 rows=$LOGS/rows-$mode
 rm -rf "$rows" && mkdir -p "$rows"

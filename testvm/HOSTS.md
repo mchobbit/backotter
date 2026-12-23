@@ -136,7 +136,8 @@ architectures, each takes only the hosts it can use:
   stick/deal-units.py. `--split legacy` is the old fixed chopin/cinqcent
   split, and takes those two alone). The round's collector is the host
   pick-host ranks first among `--hosts` (`--collector` names one; `--split
-  legacy` keeps Chopin). `--dist-hosts all`
+  legacy` keeps Chopin). It ends by asking every enabled host, arm64 ones
+  included, for another build under the round's name. `--dist-hosts all`
   means every amd64 host. An arm64 host named in `--dist-hosts` gets only the
   round's arm64 directories (`bin/linux-arm64/`, with its own SHA256SUMS),
   never an amd64 binary. `--arch arm64` adds the first host with the

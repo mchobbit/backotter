@@ -66,7 +66,9 @@ its rows count only where the binaries are equal (R14).
   together have what every unit needs); the run's private copy is made first on the builders `--hosts` leaves out, and
   the round is copied to the other `--hosts` with `build-round.sh
   --dist-hosts`; a round already built that a `--hosts` host lacks is copied there
-  (`--dist-only`).  HoltTest2 builds bko-holt only on the big build-role hosts among
+  (`--dist-only`).  A round's name is one build's: build-round.sh refuses one that a host
+  holds from other commits (`--replace` deletes them there), and names the hosts that
+  still do.  HoltTest2 builds bko-holt only on the big build-role hosts among
   `--hosts` (chopin and cinqcent: a small host has no room for a holt build beside the
   run's own cells; refused, with the reason, when there is something to build and none) and
   ships it to every `--hosts` host; `T2_HOLT_SHIP=known` also ships it to every enabled

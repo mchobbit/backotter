@@ -1,0 +1,313 @@
+"""A ROUND names one build on every host (script audit issue 11): stick/build-round.sh refuses a
+name that one of the round's hosts already holds from other commits, naming the host and the
+commits, unless --replace says to delete that build; the same commits go on as the same round;
+and a round ends by naming every enabled host that still holds another build of its name.
+(rel17 was on cage, copland and czerny from one set of commits, on chopin and cinqcent from
+another, and one SticTest2 tested both.)
+
+The fake hosts are test_round_dist's, the arm64 host's part test_arm64_builds'."""
+
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.dirname(HERE))
+sys.path.insert(0, HERE)
+
+import test_arm64_builds as AB  # noqa: E402
+import test_round_dist as RD  # noqa: E402
+
+BUILD_ROUND = RD.BUILD_ROUND
+W = "backotter-work"
+OLD = {"restic": "1" * 40, "rustic": "2" * 40, "rustic_core": "3" * 40}   # another build's commits
+OLD_TEXT = "restic 111111111111, rustic 222222222222, rustic_core 333333333333"
+
+
+def hold(w, host, rnd, commits, dirs=("linux",), text="old"):
+    """HOST holds a round RND of COMMITS, a restic-bko and a rustic-bko in each of DIRS."""
+    b = f"{W}/round{rnd}/bin"
+    for d in dirs:
+        for n in ("restic-bko", "rustic-bko"):
+            w.put(host, f"{b}/{d}/{n}", f"{text} {n} {d}\n", 0o755)
+        w.put(host, f"{b}/{d}/restic-commit", f"{commits['restic']} (from src/restic)\n")
+        w.put(host, f"{b}/{d}/rustic-commit", f"{commits['rustic']} (local, unpushed, from src/rustic)\n"
+              f"rustic_core {commits['rustic_core']} (local, unpushed, from src/rustic_core)\n")
+        if d.endswith("-arm64"):
+            w.put(host, f"{b}/{d}/SHA256SUMS", w.sums(host, f"{b}/{d}"))
+    if not all(d.endswith("-arm64") for d in dirs):
+        w.put(host, f"{b}/SHA256SUMS", w.sums(host, b))
+    return b
+
+
+def heads(env):
+    """{fork: HEAD} of the world's checkouts."""
+    return {r: subprocess.run(["git", "-C", os.path.join(env["BKO_GIT"], r), "rev-parse", "HEAD"], check=True,
+                              capture_output=True, text=True).stdout.strip() for r in ("restic", "rustic", "rustic_core")}
+
+
+def text(commits):
+    return ", ".join(f"{k} {v[:12]}" for k, v in commits.items())
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.w = RD.World()
+        self.addCleanup(self.w.close)
+
+    def refused(self, r, *hosts):
+        """R was refused (exit 2) for HOSTS' other build, before any host's part, sync or copy."""
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(" is the name of another build already, on\n", r.stderr)
+        self.assertEqual([x.split(":")[0].strip() for x in r.stderr.splitlines() if x.startswith("  ")], list(hosts))
+        self.assertIn("--replace to delete the other build there", r.stderr)
+        self.assertEqual([x for x in self.w.log() if "--host " in x or x.startswith("rsync") or "mkdir" in x
+                          or "rm -rf" in x], [])
+
+
+@unittest.skipUnless(RD.REAL_RSYNC, "no rsync here")
+class ABuild(Base):
+    """The Mac part of a build over chopin and cinqcent, copied to cage when a test says so."""
+
+    def setUp(self):
+        super().setUp()
+        self.env = RD.BuildRoundDist.git_trees(self)   # (it uses self.w alone)
+        self.head = heads(self.env)
+        self.b = f"{W}/roundr2/bin"
+
+    def br(self, *args, env=None):
+        return self.w.run([BUILD_ROUND, "--hosts", "chopin,cinqcent"] + list(args), dict(self.env, **(env or {})))
+
+    def ok(self, r):
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return r
+
+    def test_a_build_host_and_a_dist_host_with_another_build_refuse_it(self):
+        hold(self.w, "cinqcent", "r2", OLD)
+        hold(self.w, "cage", "r2", dict(self.head, rustic="4" * 40))   # rustic alone moved
+        was = {h: self.w.files(h, ".") for h in ("chopin", "cinqcent", "cage")}
+        r = self.br("--dist-hosts", "cage", "r2")
+        self.refused(r, "cinqcent", "cage")
+        self.assertIn(f"  cinqcent: {OLD_TEXT}\n  cage: rustic 444444444444\nand this one is {text(self.head)}.\n",
+                      r.stderr)
+        for h, f in was.items():
+            self.assertEqual(self.w.files(h, "."), f, h)
+
+    def test_a_binary_of_no_known_commit_refuses_it_too(self):
+        self.w.put("chopin", f"{self.b}/linux/restic-bko", "whose?\n", 0o755)
+        r = self.br("r2")
+        self.refused(r, "chopin")
+        self.assertIn("  chopin: restic of no known commit\n", r.stderr)
+
+    def test_replace_deletes_the_other_build_first(self):
+        for h in ("cinqcent", "cage"):
+            hold(self.w, h, "r2", OLD, dirs=("linux", "omnios"))   # (omnios: no unit of FAKE_PART's writes it)
+        self.w.put("cinqcent", f"{W}/roundr2/check/linux-arm64/restic-bko", "old check\n")
+        self.w.put("cinqcent", f"{W}/roundr2/logs/build-round-cinqcent.log", "old log\n")
+        r = self.ok(self.br("--replace", "--dist-hosts", "cage", "r2"))
+        for h in ("cinqcent", "cage"):
+            self.assertIn(f"{h}: the other build there under roundr2 deleted ({OLD_TEXT})", r.stdout)
+            self.assertEqual(self.w.files(h, self.b), self.w.files("chopin", self.b), h)
+        self.assertNotIn("omnios/rustic-bko", self.w.files("cinqcent", self.b))
+        self.assertEqual(self.w.files("cinqcent", f"{W}/roundr2/check"), {})
+        self.assertEqual(self.w.read("cinqcent", f"{W}/roundr2/logs/build-round-cinqcent.log"), "old log\n")
+        self.assertNotIn("chopin: the other build", r.stdout)
+        self.assertIn("No other host asked holds another build of roundr2.", r.stdout)
+
+    def test_the_same_commits_are_the_same_round(self):
+        """A round completed in parts: --only one unit, then the rest, then a host more, and once again."""
+        self.ok(self.br("--only", "restic", "r2"))
+        first = self.w.read("chopin", f"{self.b}/linux/restic-bko")
+        self.assertTrue(first)
+        self.ok(self.br("--only", "linux,haiku", "r2"))
+        self.assertEqual(self.w.read("chopin", f"{self.b}/linux/restic-bko"), first)   # nothing was deleted
+        self.ok(self.br("--only", "haiku", "--dist-hosts", "cage", "r2"))
+        r = self.ok(self.w.run([BUILD_ROUND, "--dist-only", "--dist-hosts", "cage,copland", "r2"]))
+        for h in ("cage", "copland"):
+            self.assertEqual(sorted(f for f in self.w.files(h, self.b) if f.endswith("-bko")),
+                             ["haiku/rustic-bko", "linux/restic-bko", "linux/rustic-bko"])
+        self.assertNotIn("deleted", r.stdout)
+
+    def test_a_dist_host_that_was_down_is_asked_before_its_copy(self):
+        """cage doesn't answer when the round starts and does at its copy: its other build isn't copied over."""
+        b = hold(self.w, "cage", "r2", OLD)
+        was = self.w.files("cage", b)
+        self.w.flag("down-cage")
+        for h in ("chopin", "cinqcent"):
+            self.w.put(h, "w/stick/build-round.sh", RD.FAKE_PART.replace(
+                'mkdir -p "$b"\n', 'mkdir -p "$b"\nrm -f "$FAKE_ROOT/down-cage"\n', 1), 0o755)
+        r = self.br("--dist-hosts", "cage", "r2")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("cage: can't ask it what it holds as roundr2: it is asked again before its copy", r.stdout)
+        self.assertIn(f"cage: FAILED: another build is there under roundr2 ({OLD_TEXT}): not copied over it", r.stdout)
+        self.assertEqual(self.w.files("cage", b), was)
+        self.assertIn(f"Another build of roundr2 than chopin's is still on:\n  cage: {OLD_TEXT}\n", r.stdout)
+
+    def test_a_build_host_that_cant_be_asked_refuses_it(self):
+        self.w.flag("down-cinqcent")
+        r = self.br("r2")
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("cinqcent: can't ask it what it holds as roundr2", r.stderr)
+        self.assertEqual([x for x in self.w.log() if "--host " in x], [])
+
+    def test_the_end_names_every_host_left_with_another_build(self):
+        hold(self.w, "copland", "r2", OLD)
+        hold(self.w, "czerny", "r2", self.head)                              # the same commits, not this build
+        hold(self.w, "bigfoot", "r2", OLD, dirs=("linux-arm64",))
+        self.w.flag("down-cage")
+        r = self.ok(self.br("r2"))
+        self.assertIn("Another build of roundr2 than chopin's is still on:\n"
+                      f"  copland: {OLD_TEXT}\n"
+                      "  czerny: the same commits, other files\n"
+                      f"  bigfoot: {OLD_TEXT}\n"
+                      "  (this one there instead: build-round.sh --dist-only --replace --hosts chopin --dist-hosts "
+                      "copland,czerny,bigfoot r2)\n"
+                      "Couldn't ask what is there under roundr2: cage\n", r.stdout)
+        self.assertTrue(r.stdout.splitlines()[-1].startswith("EXPECT_RESTIC_COMMIT="), r.stdout[-300:])
+        self.assertEqual(self.w.read("copland", f"{self.b}/linux/restic-bko"), "old restic-bko linux\n")
+
+    def test_a_dry_run_asks_too_and_deletes_nothing(self):
+        env = dict(self.env)
+        del env["BKO_CAPS"]   # (which stands in for the hosts): each host's bash answers the probe instead
+        for h in ("chopin", "cinqcent"):
+            self.w.put(h, "bin/bash", '#!/bin/sh\n[ "$*" = -s ] && [ -n "$TC" ] || '
+                       f'exec {RD.shutil.which("bash")} "$@"\ncat >/dev/null; echo {RD.ALL_CAPS.replace(",", " ")}\n', 0o755)
+        b = hold(self.w, "cinqcent", "r2", OLD)
+        was = self.w.files("cinqcent", b)
+        args = [BUILD_ROUND, "--dry-run", "--hosts", "chopin,cinqcent"]
+        r = self.w.run(args + ["r2"], env)
+        self.refused(r, "cinqcent")
+        r = self.ok(self.w.run(args + ["--replace", "r2"], env))
+        self.assertIn(f"cinqcent: would delete the other build there under roundr2 ({OLD_TEXT})", r.stdout)
+        self.assertEqual(self.w.files("cinqcent", b), was)
+        self.assertNotIn("is still on:", r.stdout)
+
+
+@unittest.skipUnless(RD.REAL_RSYNC, "no rsync here")
+class DistOnly(Base):
+    """--dist-only: the round's commits are what its source holds."""
+
+    def br(self, *args):
+        return self.w.run([BUILD_ROUND, "--dist-only"] + list(args))
+
+    def test_another_build_there_is_refused_or_replaced(self):
+        b = RD.round_bin(self.w)
+        hold(self.w, "cage", "r1", OLD, dirs=("linux", "omnios"))
+        was = self.w.files("cage", b)
+        r = self.br("--dist-hosts", "copland,cage", "r1")
+        self.refused(r, "cage")
+        self.assertIn("and this one is restic aaaaaaaaaaaa, rustic bbbbbbbbbbbb, rustic_core cccccccccccc.", r.stderr)
+        self.assertEqual(self.w.files("cage", b), was)
+        self.assertTrue(self.w.untouched("copland"))   # none is copied to
+        r = self.br("--dry-run", "--replace", "--dist-hosts", "copland,cage", "r1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"cage: would delete the other build there under roundr1 ({OLD_TEXT})", r.stdout)
+        self.assertEqual(self.w.files("cage", b), was)
+        r = self.br("--replace", "--dist-hosts", "copland,cage", "r1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for h in ("copland", "cage"):
+            self.assertEqual(self.w.files(h, b), self.w.files("chopin", b), h)
+        # once more: nothing to replace, and nothing left
+        r = self.br("--replace", "--dist-hosts", "copland,cage", "r1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("the other build there under", r.stdout)
+        self.assertIn("No other host asked holds another build of roundr1.", r.stdout)
+
+    def test_a_source_that_doesnt_check_replaces_nothing(self):
+        b = RD.round_bin(self.w)
+        self.w.put("chopin", f"{b}/linux/rustic-bko", "changed after SHA256SUMS\n")
+        hold(self.w, "cage", "r1", OLD)
+        was = self.w.files("cage", b)
+        r = self.br("--replace", "--dist-hosts", "cage", "r1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("has no SHA256SUMS that checks: copied to no host", r.stdout)
+        self.assertEqual(self.w.files("cage", b), was)
+
+    def test_it_ends_by_naming_the_others(self):
+        RD.round_bin(self.w)
+        hold(self.w, "cinqcent", "r1", OLD)
+        r = self.br("--dist-hosts", "cage", "r1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"Another build of roundr1 than chopin's is still on:\n  cinqcent: {OLD_TEXT}\n", r.stdout)
+
+    def test_a_source_without_the_round_names_nobody(self):
+        hold(self.w, "cinqcent", "r1", OLD)
+        r = self.br("--dist-hosts", "cage", "r1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("has no SHA256SUMS that checks: copied to no host", r.stdout)
+        self.assertNotIn("still on", r.stdout)
+
+
+@unittest.skipUnless(RD.REAL_RSYNC, "no rsync here")
+class Arm64(Base):
+    """The arm64 host holds a round's arm64 directories alone, under the same rule."""
+
+    setUp, br, parts = AB.BuildRoundArm64.setUp, AB.BuildRoundArm64.br, AB.BuildRoundArm64.parts
+
+    def test_the_arm64_host_with_another_build_refuses_it(self):
+        b = hold(self.w, "bigfoot", "r2", OLD, dirs=("linux-arm64",))
+        was = self.w.files("bigfoot", b)
+        r = self.br("--arch", "arm64", "r2")
+        self.refused(r, "bigfoot")
+        self.assertIn(f"  bigfoot: {OLD_TEXT}\n", r.stderr)
+        self.assertEqual((self.parts(), self.w.files("bigfoot", b)), ([], was))
+        r = self.br("--replace", "--arch", "arm64", "r2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.w.read("bigfoot", f"{b}/linux-arm64/SHA256SUMS"),
+                         self.w.read("chopin", f"{b}/linux-arm64/SHA256SUMS"))
+        self.assertIn("No other host asked holds another build of roundr2.", r.stdout)
+
+    def test_arm64_added_to_a_round_of_the_same_commits(self):
+        self.assertEqual(self.br("r2").returncode, 0)
+        r = self.br("--arch", "arm64", "r2")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.w.read("chopin", f"{self.b}/linux/restic-bko"), "restic-bko amd64\n")   # kept
+        self.assertIn("./linux-arm64/rustic-bko", self.w.read("cinqcent", f"{self.b}/SHA256SUMS"))
+        self.assertIn("No other host asked holds another build of roundr2.", r.stdout)
+
+
+class AHostsPart(unittest.TestCase):
+    """--host by hand: the host's own part keeps to the rule too."""
+
+    def setUp(self):
+        self.home = tempfile.mkdtemp(prefix="t2-round-")
+        self.addCleanup(RD.shutil.rmtree, self.home, True)
+        self.r = os.path.join(self.home, W, "roundr2")
+        for d in ("restic", "rustic", "rustic_core"):
+            os.makedirs(os.path.join(self.r, "src", d))
+        for f, t in (("restic-bko", "old\n"), ("restic-commit", OLD["restic"] + " (from src/restic)\n")):
+            os.makedirs(os.path.join(self.r, "bin", "linux"), exist_ok=True)
+            with open(os.path.join(self.r, "bin", "linux", f), "w", encoding="utf-8") as h:
+                h.write(t)
+
+    def part(self, *args, **env):
+        e = {k: v for k, v in os.environ.items() if not k.startswith(("BKO_", "RESTIC_", "RUSTIC_")) and k != "SRC"}
+        e.update(HOME=self.home, BKO_HOSTS_JSON=RD.FARM_HOSTS, **env)
+        return subprocess.run(["bash", BUILD_ROUND, "--host", "chopin", "--units", "restic"] + list(args) + ["r2"],
+                              env=e, capture_output=True, text=True, timeout=120)
+
+    def bin(self):
+        return sorted(os.listdir(os.path.join(self.r, "bin", "linux"))) if os.path.isdir(
+            os.path.join(self.r, "bin", "linux")) else []
+
+    def test_by_hand(self):
+        new = {"RESTIC_COMMIT": "5" * 40, "RUSTIC_COMMIT": "6" * 40, "RUSTIC_CORE_COMMIT": "7" * 40}
+        r = self.part(**new)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("roundr2/bin holds another build (restic 111111111111), and this one is restic 555555555555, "
+                      "rustic 666666666666, rustic_core 777777777777", r.stderr)
+        self.assertEqual((self.bin(), os.path.exists(os.path.join(self.r, "logs"))),
+                         (["restic-bko", "restic-commit"], False))
+        # the same commit is no other build: the part goes on, to the digests it wasn't given
+        r = self.part(**dict(new, RESTIC_COMMIT=OLD["restic"]))
+        self.assertIn("RESTIC_DIGEST, RESTIC_TREE_DIGEST, RUSTIC_DIGEST and RUSTIC_CORE_DIGEST are needed", r.stdout + r.stderr)
+        self.assertEqual(self.bin(), ["restic-bko", "restic-commit"])
+        r = self.part("--replace", **new)
+        self.assertIn("roundr2/bin deleted (restic 111111111111)", r.stdout)
+        self.assertEqual(self.bin(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

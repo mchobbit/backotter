@@ -16,8 +16,8 @@
 //!   and the next setup (`SETUP_MADE`);
 //! - `lvm-live`: the thin LVs a run stopped at their pool's ceiling, read
 //!   live by every run until setup (which removes it) (`LVM_LIVE`);
-//! - `damaged`, `read-all`, `read-packs` (run/owed.rs) and `pruned`
-//!   (run/forget.rs): Run steps 11, 13 and 14.
+//! - `damaged`, `read-all`, `read-packs`, `read-share` (run/owed.rs) and
+//!   `pruned` (run/forget.rs): Run steps 11, 13 and 14.
 //!
 //! These are the tool's own files: the directory and each file must be
 //! the tool's user's and closed to everyone else (0700, 0600); every write
@@ -47,6 +47,10 @@ pub const READ_ALL: &str = "read-all";
 /// The packs a prune or a repair wrote, one whole ID a line, while their
 /// read in full is owed (Run step 14, 5).
 pub const READ_PACKS: &str = "read-packs";
+/// The share of the old packs the next run reads back (Run step 11, the N
+/// of N/7): `{"repository_id", "next"}`; none, or one for another
+/// repository: the weekday's.
+pub const READ_SHARE: &str = "read-share";
 /// When the run last pruned (Run step 14, `keep.prune_days`):
 /// `{"repository_id", "at": SECONDS, "time": RFC3339}`; one for another
 /// repository counts as none.  Written once a prune was tried (passed or

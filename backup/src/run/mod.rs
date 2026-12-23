@@ -2075,9 +2075,18 @@ fn readback(
     o.snaps =
         o.r.snapshots()
             .map_err(|e| unchecked(rep, "readback_failed", e))?;
+    let mut share = None;
     if paid == owed::Paid::Packs {
         let c = decide::newest_checked(&o.snaps, host, Some(&id)).map(|s| s.id.clone());
-        let read = decide::read_plan(c.as_deref(), decide::iso_weekday(h.now()));
+        let next = owed::next_share(&st.dir, &o.repository_id).unwrap_or_else(|e| {
+            rep.say(&format!(
+                "the state's read-share can't be used ({e}): the share of the old packs read is the weekday's"
+            ));
+            None
+        });
+        let next = next.unwrap_or_else(|| decide::iso_weekday(h.now()));
+        let read = decide::read_plan(c.as_deref(), next);
+        share = c.map(|_| next);
         rep.say(&format!("check of {id}: {read:?}"));
         let checked =
             o.r.check(std::slice::from_ref(&id), read)
@@ -2210,6 +2219,14 @@ fn readback(
         }
     }
     rep.say("read back as a restore reads it (bko-holt snapshot-layout)");
+    // All of it passed: the next run reads the next share.
+    if let Some(n) = share {
+        if let Err(e) = owed::share_read(&st.dir, &o.repository_id, n) {
+            rep.note(format!(
+                "the state's read-share couldn't be written ({e}): the next run may read the same share of the old packs"
+            ));
+        }
+    }
     Ok(())
 }
 

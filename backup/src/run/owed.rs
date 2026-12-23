@@ -1,8 +1,8 @@
 //! Reads owed and damage recorded (docs/design/bko-backup.md, Run steps
-//! 11, 13 and 14): the state's `read-all`, `read-packs` and `damaged`
-//! files, the repository's `bko-read-owed` tag, the owed read a run does
-//! first, and step 14's items 1-6 around anything that may write packs
-//! (`check --repair`'s `repair index`; the run's prune, forget.rs).
+//! 11, 13 and 14): the state's `read-all`, `read-packs`, `read-share` and
+//! `damaged` files, the repository's `bko-read-owed` tag, the owed read a
+//! run does first, and step 14's items 1-6 around anything that may write
+//! packs (`check --repair`'s `repair index`; the run's prune, forget.rs).
 //!
 //! Each state change is written as every state file is (a new file
 //! synced, renamed over the old, the directory synced), in the order the
@@ -11,7 +11,7 @@
 use super::decide::{self, DAMAGED_TAG, Owed, READ_OWED, Verdict};
 use crate::exit::{Exit, Stop};
 use crate::rustic::{self, Checked, ReadData, Rustic, Snapshot, TagChange};
-use crate::state::{self, DAMAGED, READ_ALL, READ_PACKS};
+use crate::state::{self, DAMAGED, READ_ALL, READ_PACKS, READ_SHARE};
 use bko_holt::json::{Obj, Value};
 use std::path::Path;
 
@@ -40,6 +40,46 @@ pub fn load(dir: &Path) -> Result<OwedState, String> {
 pub fn clear(dir: &Path) -> Result<(), String> {
     state::remove_file(dir, READ_ALL)?;
     state::remove_file(dir, READ_PACKS)
+}
+
+/// The share of the old packs (1 to 7) the state says a run of
+/// `REPOSITORY_ID` reads next; None when it says none, or one for another
+/// repository.
+///
+/// # Errors
+///
+/// The file is there but isn't the tool's own, or names no share.
+pub fn next_share(dir: &Path, repository_id: &str) -> Result<Option<u32>, String> {
+    let Some(text) = state::read_state_file(dir, READ_SHARE)? else {
+        return Ok(None);
+    };
+    let p = dir.join(READ_SHARE);
+    let v =
+        bko_holt::json::parse(&text).map_err(|e| format!("{}: not JSON: {e:?}", p.display()))?;
+    if v.get_str("repository_id") != Some(repository_id) {
+        return Ok(None);
+    }
+    v.get("next")
+        .and_then(Value::as_i64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| (1..=7).contains(n))
+        .map(Some)
+        .ok_or_else(|| format!("{}: \"next\" isn't 1 to 7", p.display()))
+}
+
+/// State's `read-share` written: the share after SHARE, which a run of
+/// `REPOSITORY_ID` has just read back well, so seven good runs in a row
+/// read all seven, whichever days they fall on.
+///
+/// # Errors
+///
+/// It couldn't be written.
+pub fn share_read(dir: &Path, repository_id: &str, share: u32) -> Result<(), String> {
+    let doc = Obj::new()
+        .set("repository_id", repository_id)
+        .set("next", i64::from(share % 7 + 1))
+        .build();
+    state::write_file(dir, READ_SHARE, doc.pretty().as_bytes())
 }
 
 /// The damage the state records for `REPOSITORY_ID`: its packs (whole IDs
@@ -574,6 +614,30 @@ mod tests {
         clear(&d).unwrap();
         assert_eq!(load(&d).unwrap(), OwedState::default());
         clear(&d).unwrap();
+    }
+
+    #[test]
+    fn shares_of_the_old_packs() {
+        let t = bko_holt::testutil::TempDir::new("bkob-owed");
+        let d = t.path().join("st");
+        state::ensure_dir(&d).unwrap();
+        assert_eq!(next_share(&d, "r1").unwrap(), None);
+        let mut read = Vec::new();
+        let mut n = 6;
+        for _ in 0..7 {
+            read.push(n);
+            share_read(&d, "r1", n).unwrap();
+            assert_eq!(next_share(&d, "r2").unwrap(), None, "another's");
+            n = next_share(&d, "r1").unwrap().unwrap();
+        }
+        assert_eq!(read, [6, 7, 1, 2, 3, 4, 5]);
+        for bad in ["", "0", "8", "\"2\"", "-1", "4294967297"] {
+            let text = format!(r#"{{"repository_id": "r1", "next": {bad}}}"#);
+            state::write_file(&d, READ_SHARE, text.as_bytes()).unwrap();
+            assert!(next_share(&d, "r1").is_err(), "{bad:?}");
+        }
+        state::write_file(&d, READ_SHARE, br#"{"repository_id": "r1"}"#).unwrap();
+        assert!(next_share(&d, "r1").is_err());
     }
 
     #[test]

@@ -262,7 +262,8 @@ by name, rather than make a backup that would restore wrong.
     and while a read is owed, `read-all` or `read-packs` (Run step 14;
     they hold only while a snapshot in the repository carries
     `bko-read-owed`, so a restored older state can't lose an owed read;
-    the tag approved by the user 2026-12-16).
+    the tag approved by the user 2026-12-16); and `read-share`, the share
+    of the old packs the next run reads (Run step 11).
 
 ## CLI
 
@@ -638,7 +639,11 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     call with `--archiver /usr/local/lib/backotter/rustic-bko`: `rustic-bko
     check ID --read-data --read-data-new --read-data-parent C
     --read-data-subset N/7`, C the group's newest checked snapshot and N
-    the ISO weekday (no checked snapshot: `check ID --read-data`; open
+    the share of the old packs whose turn it is: the state's
+    `read-share`, moved on by each run whose read-back passed, so seven
+    good runs read every pack whichever days they fall on; none recorded
+    for this repository, or one that can't be read (said): the ISO
+    weekday (no checked snapshot: `check ID --read-data`; open
     question 4).  On a local repository what is read back is the drive's,
     never the memory it was just written through: before it lists the
     snapshots, and before every check that reads packs (step 14's too,
@@ -842,7 +847,7 @@ this spec left it open, and what later steps fill in:
   the lid switch while the run lives; neither there, it is said.
 - The read-back (11): the owed read first, then the run's own check
   (`--read-data-new` against the newest checked snapshot of this host,
-  a seventh of the rest by weekday; the whole data with no such
+  the next seventh of the rest; the whole data with no such
   snapshot), system.json and every kept header byte for byte, then
   `bko-holt snapshot-layout` and `luks-headers` as a restore runs them.
   Every LUKS2 volume of the dump must have its header kept (exit 1
@@ -3073,7 +3078,7 @@ the same sets go out with that round's images.
    about 1 in 7 of the packs this run just wrote before the tag goes, so
    the tag would no longer mean the new data was read.
    *Recommendation:* every run reads in full the packs the new snapshot
-   adds over its parent, plus `N/7` of the rest (N the weekday), through a
+   adds over its parent, plus `N/7` of the rest (N the next share), through a
    rustic-bko fork option (BB2b); until that lands, a full `check ID
    --read-data` every run.  `bko-backup check` reads everything on
    demand.  A bad pack found by any check takes the damaged-repository
@@ -3112,9 +3117,9 @@ the same sets go out with that round's images.
      `--read-data-parent`, whichever parent the backup took, and with no
      checked snapshot reads all (`check ID --read-data`).
    - `N/7`: rustic's `n/m` keeps a pack whose ID's first four bytes
-     (little endian) are N mod 7, so the seven weekdays cover every pack
-     once a week; `daily/week` would count days of the year, not
-     weekdays.
+     (little endian) are N mod 7, so seven runs, each with the next N
+     (Run step 11), cover every pack.  By the weekday, a machine that
+     backs up on Mondays alone would never read six of the seven.
    - The selection is logged at info ("reading the K packs the snapshots
      add in full, and J of the other R").  A failing pack is named in an
      `[ERROR]` line by its ID's first 8 hex digits (`error checking pack

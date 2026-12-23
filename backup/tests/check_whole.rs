@@ -10,7 +10,8 @@
 //! the pack out; one more that can't be read for another reason: no repair;
 //! the newest backup's own packs lost: the repair works all the same; an
 //! index or snapshot file gone bad after this machine cached it: seen;
-//! nothing read back from memory;
+//! nothing read back from memory; the next seventh of the old packs read
+//! by each good run;
 //! a pack that reads the second time: no finding; a drive that doesn't
 //! answer: exit 1, nothing marked, nothing moved.
 
@@ -698,6 +699,57 @@ fn nothing_is_read_back_from_memory() {
     assert_eq!(mark(&t), None);
     t.faults.borrow_mut().unsynced = None;
     passes(&mut t);
+}
+
+/// QA 17: each good run reads the next seventh of the old packs, whatever
+/// the day.
+#[test]
+fn each_good_run_reads_the_next_share() {
+    let tmp = TempDir::new("bkob-qa17");
+    let Some(mut t) = machine(&tmp) else { return };
+    let file = t.paths.state.join("read-share");
+    // The first run read all: no share yet.
+    assert!(!file.exists());
+    // The share the last run's check was given.
+    let read = |t: &Test| -> u32 {
+        let calls = std::fs::read_to_string(&t.calls).unwrap();
+        let given = "--read-data-subset=";
+        let l = calls.lines().rev().find(|l| l.contains(given)).unwrap();
+        let (_, n) = l.split_once(given).unwrap();
+        n.split_once("/7").unwrap().0.parse().unwrap()
+    };
+    let today = |t: &Test| run::decide::iso_weekday(t.now());
+    let after = |n: u32| n % 7 + 1;
+    // None recorded: the weekday's.
+    let day = today(&t);
+    passes(&mut t);
+    let first = read(&t);
+    assert!([day, today(&t)].contains(&first));
+    // The same day, the next one.
+    passes(&mut t);
+    assert_eq!(read(&t), after(first));
+    // A run that failed read none for good.
+    let third = after(after(first));
+    t.faults.borrow_mut().dead = Some("gone".into());
+    let p = packs(&t, "Tree").pop().unwrap();
+    let whole = std::fs::read(pack_at(&t.repo, &p)).unwrap();
+    damage(&pack_at(&t.repo, &p));
+    let (d, _) = run(&mut t);
+    d.unwrap_err();
+    std::fs::write(pack_at(&t.repo, &p), whole).unwrap();
+    t.faults.borrow_mut().dead = None;
+    passes(&mut t);
+    assert_eq!(read(&t), third);
+    // Broken, or another repository's: the weekday's, and mended.
+    for text in ["nonsense", r#"{"repository_id": "x", "next": 2}"#] {
+        private(&file, text.as_bytes());
+        let day = today(&t);
+        passes(&mut t);
+        let n = read(&t);
+        assert!([day, today(&t)].contains(&n), "{text}: {n}");
+        passes(&mut t);
+        assert_eq!(read(&t), after(n), "{text}");
+    }
 }
 
 /// QA 12: a read that failed in passing is no damage, and no finding once

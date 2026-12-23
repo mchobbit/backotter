@@ -27,7 +27,8 @@ pub const DAMAGED_TAG: &str = "bko-damaged";
 pub const OWN_TAG: &str = "bko-backup";
 
 /// The ISO weekday (1 Monday to 7 Sunday) of SECS since 1970, UTC: Run
-/// step 11's N of `--read-data-subset N/7`.
+/// step 11's N of `--read-data-subset N/7` while the state records none
+/// (`owed::next_share`).
 pub fn iso_weekday(secs: i64) -> u32 {
     // 1970-01-01 was a Thursday (4).
     let wd = (secs.div_euclid(86_400) + 3).rem_euclid(7) + 1;
@@ -52,12 +53,12 @@ pub fn newest_checked<'a>(
 
 /// Run step 11's read of the new snapshot: with a checked snapshot C in
 /// its group, the packs it adds over C in full and of the rest those
-/// `WEEKDAY/7` chooses; with none, all of it (open question 4).
-pub fn read_plan(c: Option<&str>, weekday: u32) -> ReadData {
+/// `SHARE/7` chooses; with none, all of it (open question 4).
+pub fn read_plan(c: Option<&str>, share: u32) -> ReadData {
     match c {
         Some(parent) => ReadData::New {
             parent: parent.to_string(),
-            n: weekday.clamp(1, 7),
+            n: share.clamp(1, 7),
             m: 7,
         },
         None => ReadData::All,

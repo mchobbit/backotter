@@ -98,6 +98,11 @@ def names(x):
     return {path(x), f"/dev/{x.get('name')}", *links(x)}
 
 
+def zvol(x):
+    """Whether a disk is a ZFS volume (Ubuntu's keystore, zd0): inside the pool, of the size it gives it."""
+    return bool(re.match(r"zd\d", str(x.get("name")))) or any(s.startswith("/dev/zvol/") for s in links(x))
+
+
 def internal(d):
     """The dump's one real disk (--only-disk; a ZFS volume has no serial number), or None."""
     found = [x for x in rows(d, "storage", "disks") if x.get("serial")]
@@ -572,7 +577,7 @@ def main():
     for p in args:
         with open(p, encoding="utf-8") as f:
             both.append(json.load(f))
-    sizes = [[x.get("size_bytes") for x in rows(d, "storage", "disks") if x.get("kind") == "disk"] for d in both]
+    sizes = [[x.get("size_bytes") for x in rows(d, "storage", "disks") if x.get("kind") == "disk" and not zvol(x)] for d in both]
     more = sizes[1][0] - sizes[0][0] if len(sizes[0]) == len(sizes[1]) == 1 else 0
     if pct is not None:
         opts += ["--fit", str(more), "--fit-pct", pct]

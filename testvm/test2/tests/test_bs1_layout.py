@@ -605,6 +605,24 @@ class Rest(Compare):
         self.assertEqual(self.opts(gib, "--reformat", "/=xfs", "--reformat", "/home=ext4", "--fit-pct", "75"),
                          f"--nvram-kept --reformat /=xfs --reformat /home=ext4 --fit {gib} --fit-pct 75")
 
+    def test_a_zvol_is_no_disk(self):
+        """Ubuntu's keystore, zd0: the machine still has one disk, and a bigger one is said."""
+        gib = 1 << 30
+        for link in (True, False):
+            src, dst = pair("bs1-ubuntu2610-zfsenc")
+            z = src["storage"]["disks"][1]
+            self.assertEqual((z["name"], z["kind"]), ("zd0", "disk"))
+            self.assertIn("/dev/zvol/rpool/keystore", z["links"])
+            disk(dst)["size_bytes"] += 256 * gib
+            disk(dst)["partition_table"]["last_usable_lba"] += 256 * gib // 512
+            for d in (src, dst):
+                if link:
+                    d["storage"]["disks"][1]["name"] = "zvol0"
+                else:
+                    d["storage"]["disks"][1]["links"] = []
+            with self.subTest(link=link):
+                self.assertIn(f"judge.py --nvram-kept --grow {256 * gib}:\n", self.same(src, dst))
+
     def test_the_storage_first(self):
         """judge.py goes from boot to time; bs1-verify shows the first 40 lines."""
         src, dst = pair("deepin25")

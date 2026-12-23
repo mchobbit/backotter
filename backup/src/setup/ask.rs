@@ -164,12 +164,13 @@ pub trait Ask {
     ///
     /// They weren't typed back, or couldn't be kept.
     fn words(&mut self, w: &Words) -> Result<(), Stop>;
-    /// Step 9.
+    /// Step 9: the folders left out, of config.json's earlier ones (KEPT)
+    /// and any given now.
     ///
     /// # Errors
     ///
     /// No answer.
-    fn excludes(&mut self) -> Result<Vec<String>, Stop>;
+    fn excludes(&mut self, kept: &[String]) -> Result<Vec<String>, Stop>;
     /// Step 10: the hooks, from config.json's earlier ones (KEPT) and
     /// setup's examples (OFFERS) for the databases it found running; none
     /// is added that the person (or the answers file) didn't ask for.
@@ -447,7 +448,8 @@ impl Ask for FromFile {
         }
     }
 
-    fn excludes(&mut self) -> Result<Vec<String>, Stop> {
+    /// The answers' own list (no key: none), never config.json's.
+    fn excludes(&mut self, _kept: &[String]) -> Result<Vec<String>, Stop> {
         Ok(self.a.excludes.clone())
     }
 
@@ -822,9 +824,17 @@ impl Ask for Terminal {
         ))
     }
 
-    fn excludes(&mut self) -> Result<Vec<String>, Stop> {
+    fn excludes(&mut self, kept: &[String]) -> Result<Vec<String>, Stop> {
         self.show("\nFolders whose contents to leave out (the folder itself is kept; a restore brings it back empty).");
         let mut out = Vec::new();
+        for k in kept {
+            // One an earlier setup took that no backup can leave out.
+            if let Err(e) = crate::config::exclude_ok(k) {
+                self.show(&e);
+            } else if self.yes(&format!("Still leave out {k}?"), true)? {
+                out.push(k.clone());
+            }
+        }
         loop {
             let a = self.line("A folder (Enter when done): ")?;
             let a = a.trim();
@@ -1136,7 +1146,7 @@ mod tests {
     fn excludes_typed() {
         let (r, shown) = at_terminal(
             "/srv/Smith, John\n/srv/x\u{1b}[D\n/srv/x/\n/srv/ok\n/srv/ok\n\n",
-            Terminal::excludes,
+            |t| t.excludes(&[]),
         );
         assert_eq!(r.unwrap(), ["/srv/ok"]);
         for why in [
@@ -1147,6 +1157,28 @@ mod tests {
         ] {
             assert_eq!(shown.matches(why).count(), 1, "{why}: {shown}");
         }
+    }
+
+    #[test]
+    fn earlier_excludes_offered_again() {
+        let kept = ["/srv/a", "/srv/b", "/srv/Smith, John"].map(String::from);
+        // Enter alone keeps each, but one no backup can leave out.
+        let (r, shown) = at_terminal("\n\n\n", |t| t.excludes(&kept));
+        assert_eq!(r.unwrap(), ["/srv/a", "/srv/b"], "{shown}");
+        for line in [
+            "Still leave out /srv/a? [Y/n]",
+            "Still leave out /srv/b? [Y/n]",
+            "\"/srv/Smith, John\" has a comma in it",
+        ] {
+            assert!(shown.contains(line), "{line}: {shown}");
+        }
+        // One dropped, another given.
+        let (r, _) = at_terminal("n\n\n/srv/b\n/srv/c\n\n", |t| t.excludes(&kept));
+        assert_eq!(r.unwrap(), ["/srv/b", "/srv/c"]);
+        // An answers file states its own list.
+        let mut f = file_answers(r#", "excludes": ["/srv/c"]"#);
+        assert_eq!(f.excludes(&kept).unwrap(), ["/srv/c"]);
+        assert!(file_answers("").excludes(&kept).unwrap().is_empty());
     }
 
     #[test]

@@ -1204,12 +1204,20 @@ fn steps(
         }
     }
     // 9. Excludes.
-    let excludes = ask.excludes()?;
+    let kept = prev
+        .config
+        .as_ref()
+        .map(|c| c.excludes.clone())
+        .unwrap_or_default();
+    let excludes = ask.excludes(&kept)?;
     for e in &excludes {
         config::exclude_ok(e).map_err(bad_answer)?;
         rep.note(format!(
             "{e}'s contents are left out: a restore brings the folder back empty"
         ));
+    }
+    for k in kept.iter().filter(|k| !excludes.contains(k)) {
+        rep.note(format!("config.json's exclude {k} is no longer kept"));
     }
     // 8. The recovery words, shown and typed back (or written to their
     // file), before a new repository is made: one that fails here leaves

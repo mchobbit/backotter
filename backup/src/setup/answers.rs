@@ -41,6 +41,8 @@
 //! - `recovery_key` (default true) needs `recovery_words_file`: a new file
 //!   (0600) the 12 words are written to, since no one is there to read and
 //!   type them back.  It is the caller's to keep or wipe.
+//! - `excludes`: every folder left out: config.json's earlier ones go
+//!   unless they are named here too (setup says each that goes).
 //! - `hooks`: the hooks, each as config.json holds it (Hooks); the key
 //!   left out keeps config.json's earlier ones, an empty list has none.
 //!   Setup's examples are only shown, never taken without this.

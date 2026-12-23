@@ -856,7 +856,15 @@ fn whole_setup() {
     let c2 = config(&t);
     assert_eq!(c2.repository_id, c.repository_id);
     assert!(c2.recovery_key, "the earlier recovery key still opens it");
+    // The answers' own excludes, none: the earlier one is named.
     assert!(c2.excludes.is_empty() && c2.password_hint.is_none());
+    assert!(
+        rep.said
+            .iter()
+            .any(|l| l == "config.json's exclude /srv/skip is no longer kept"),
+        "{:?}",
+        rep.said
+    );
     assert!(
         rep.said
             .iter()
@@ -1075,8 +1083,8 @@ impl Ask for Typed {
     fn words(&mut self, w: &bko_holt::recovery::Words) -> Result<(), Stop> {
         self.file.words(w)
     }
-    fn excludes(&mut self) -> Result<Vec<String>, Stop> {
-        self.file.excludes()
+    fn excludes(&mut self, kept: &[String]) -> Result<Vec<String>, Stop> {
+        self.file.excludes(kept)
     }
     fn hooks(
         &mut self,

@@ -285,7 +285,8 @@ bko-backup --version [--json]
   does every check (supported system, coverage, LUKS keyslots, target
   reachable, room, what would be snapshotted and what read live) and
   writes nothing.  `--no-stick` skips the stick.
-- `status`: the last runs' results, the newest checked backup, how many
+- `status`: the last runs' results, the newest checked backup (when it
+  is `partial:N`: N files missing, and the newest complete one), how many
   `bko-unchecked` snapshots are kept and why, how many are tagged
   `bko-damaged` (each can't be restored whole while its blobs are
   missing, its other files can; the first due prune after a checked run
@@ -503,7 +504,10 @@ root).*  Where this section left it open:
   isn't a link is refused.  An identical bundle is left as it is.
 - `status`: no lock, nothing written (the repository opened as a dry
   run opens it); the last 5 runs' result.json, the newest checked
-  snapshot (and its system.json's `sequence`), the `bko-unchecked` ones,
+  snapshot (its system.json's `sequence`, and the files it lacks:
+  `partial`, its `partial:N` tag's N, else 0) and the newest one with no
+  such tag (`newest_complete`; the text has it only when the newest
+  lacks files), the `bko-unchecked` ones,
   `bko-damaged` tags, the damage mark, each stick against that sequence
   (`sticks.json`, written since BB10), the timer's next elapse or the cron file's time.  A
   repository it can't open is said with its code; exit 0 whenever it

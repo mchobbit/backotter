@@ -1,5 +1,6 @@
 //! `bko-backup status [--json]` (docs/design/bko-backup.md, "CLI", build
-//! step BB7): the last runs' results, the newest checked backup, how many
+//! step BB7): the last runs' results, the newest checked backup (and the
+//! newest complete one when that lacks files), how many
 //! `bko-unchecked` snapshots are kept and why, whether the repository is
 //! marked damaged, the stick last written against the newest checked
 //! backup, and the next timer.  It takes no lock (a run going on is no
@@ -83,8 +84,11 @@ pub struct Backups {
     pub snapshots: usize,
     /// The newest checked snapshot: id, time, its system.json's sequence.
     pub checked: Option<(String, String, Option<u64>)>,
-    /// The `bko-unchecked` ones kept, newest first: id, time, partial
-    /// (`partial:N` tagged: checked, files missing) or not.
+    /// How many files it lacks (`files_missing`).
+    pub missing: u64,
+    /// The newest checked one that is complete: id, time.
+    pub complete: Option<(String, String)>,
+    /// The `bko-unchecked` ones kept, newest first: id, time.
     pub unchecked: Vec<(String, String)>,
     pub damaged_tagged: usize,
 }
@@ -106,14 +110,30 @@ pub fn shown(target: &crate::config::Target, install_id: &str, opened: &str) -> 
     }
 }
 
+/// How many files S lacks: its `partial:N` tag's N (they couldn't be
+/// read; 1 when N isn't a number); 0: it is complete.
+fn files_missing(s: &Snapshot) -> u64 {
+    s.tags
+        .iter()
+        .find_map(|t| t.strip_prefix("partial:"))
+        .map_or(0, |n| n.parse().unwrap_or(1))
+}
+
 /// The newest checked snapshot of SNAPS (no label, no `bko-unchecked` or
-/// `bko-damaged` tag) and the unchecked ones, newest first.
-pub fn sort_out(snaps: &[Snapshot]) -> (Option<&Snapshot>, Vec<&Snapshot>, usize) {
-    let checked = snaps
+/// `bko-damaged` tag) that WANTED takes.
+fn newest_checked(snaps: &[Snapshot], wanted: fn(&Snapshot) -> bool) -> Option<&Snapshot> {
+    snaps
         .iter()
         .filter(|s| s.label.is_empty())
         .filter(|s| !s.has_tag(crate::rustic::UNCHECKED) && !s.has_tag(decide::DAMAGED_TAG))
-        .max_by(|a, b| a.utc.cmp(&b.utc).then_with(|| a.id.cmp(&b.id)));
+        .filter(|s| wanted(s))
+        .max_by(|a, b| a.utc.cmp(&b.utc).then_with(|| a.id.cmp(&b.id)))
+}
+
+/// The newest checked snapshot of SNAPS and the unchecked ones, newest
+/// first.
+pub fn sort_out(snaps: &[Snapshot]) -> (Option<&Snapshot>, Vec<&Snapshot>, usize) {
+    let checked = newest_checked(snaps, |_| true);
     let mut unchecked: Vec<&Snapshot> = snaps
         .iter()
         .filter(|s| s.has_tag(crate::rustic::UNCHECKED))
@@ -178,6 +198,7 @@ pub fn gather(h: &mut dyn SetupHost) -> Result<Status, Stop> {
     let backups =
         run::open_repository(h.host(), &st, look, &mut machine, None, &mut |_| {}).map(|o| {
             let (checked, unchecked, damaged_tagged) = sort_out(&o.snaps);
+            let missing = checked.map_or(0, files_missing);
             let checked = checked.map(|s| {
                 let seq = match o.r.dump(
                     &s.id,
@@ -201,6 +222,9 @@ pub fn gather(h: &mut dyn SetupHost) -> Result<Status, Stop> {
                 ),
                 snapshots: o.snaps.len(),
                 checked,
+                missing,
+                complete: newest_checked(&o.snaps, |s| files_missing(s) == 0)
+                    .map(|s| (s.id.clone(), s.time.clone())),
                 unchecked: unchecked
                     .iter()
                     .map(|s| (s.id.clone(), s.time.clone()))
@@ -227,6 +251,7 @@ pub fn gather(h: &mut dyn SetupHost) -> Result<Status, Stop> {
 }
 
 /// S as lines for a person.
+#[allow(clippy::too_many_lines, reason = "the text, line by line")]
 pub fn human(s: &Status) -> String {
     let mut o = Vec::new();
     o.push(format!(
@@ -264,6 +289,17 @@ pub fn human(s: &Status) -> String {
         Ok(b) => {
             o.push(format!("{} snapshot(s) in {}", b.snapshots, b.repository));
             match &b.checked {
+                Some((id, t, _)) if b.missing > 0 => {
+                    o.push(format!(
+                        "newest checked backup: {id} ({t}), partial: {} file{} missing",
+                        b.missing,
+                        if b.missing == 1 { "" } else { "s" }
+                    ));
+                    o.push(match &b.complete {
+                        Some((id, t)) => format!("newest complete backup: {id} ({t})"),
+                        None => "no complete backup yet".into(),
+                    });
+                }
                 Some((id, t, _)) => o.push(format!("newest checked backup: {id} ({t})")),
                 None => o.push("no checked backup yet".into()),
             }
@@ -322,6 +358,7 @@ pub fn human(s: &Status) -> String {
 }
 
 /// S as `bko-backup-status`.
+#[allow(clippy::too_many_lines, reason = "the JSON, key by key")]
 pub fn doc(s: &Status) -> Value {
     let opt = |v: &Option<String>| v.clone().map_or(Value::Null, Value::Str);
     let runs: Vec<Value> = s
@@ -351,6 +388,16 @@ pub fn doc(s: &Status) -> Value {
                         .set("id", id.as_str())
                         .set("time", t.as_str())
                         .set("sequence", seq.map_or(Value::Null, Value::from))
+                        .set("partial", b.missing)
+                        .build()
+                }),
+            )
+            .set(
+                "newest_complete",
+                b.complete.as_ref().map_or(Value::Null, |(id, t)| {
+                    Obj::new()
+                        .set("id", id.as_str())
+                        .set("time", t.as_str())
                         .build()
                 }),
             )
@@ -582,5 +629,69 @@ mod tests {
             ["e", "b"]
         );
         assert_eq!(d, 1);
+    }
+
+    /// The newest checked backup lacks files: said, with the newest
+    /// complete one.
+    #[test]
+    fn a_partial_backup_said() {
+        let snaps = [
+            snap("a", "2026-12-01T00:00:00Z", &["bko-backup"], ""),
+            snap("b", "2026-12-02T00:00:00Z", &["partial:1"], ""),
+            snap("c", "2026-12-03T00:00:00Z", &[], "other"),
+            snap("d", "2026-12-04T00:00:00Z", &["partial:3"], ""),
+            snap("e", "2026-12-05T00:00:00Z", &[crate::rustic::UNCHECKED], ""),
+        ];
+        let of = |snaps: &[Snapshot]| {
+            let checked = sort_out(snaps).0;
+            Status {
+                install_id: "i".into(),
+                repository_id: "r".into(),
+                runs: Vec::new(),
+                backups: Ok(Backups {
+                    checked: checked.map(|s| (s.id.clone(), s.time.clone(), None)),
+                    missing: checked.map_or(0, files_missing),
+                    complete: newest_checked(snaps, |s| files_missing(s) == 0)
+                        .map(|s| (s.id.clone(), s.time.clone())),
+                    ..Backups::default()
+                }),
+                damaged_mark: false,
+                sticks: Vec::new(),
+                next_run: None,
+                lvm_live: Vec::new(),
+            }
+        };
+        let json = |s: &Status, k: &[&str]| doc(s).at(k).cloned();
+        let s = of(&snaps);
+        let h = human(&s);
+        assert!(
+            h.contains(
+                "\nnewest checked backup: d (2026-12-04T00:00:00Z), partial: 3 files missing\n\
+                 newest complete backup: a (2026-12-01T00:00:00Z)\n"
+            ),
+            "{h}"
+        );
+        let checked = ["repository", "newest_checked", "partial"];
+        let complete = ["repository", "newest_complete", "id"];
+        assert_eq!(json(&s, &checked), Some(Value::from(3u64)));
+        assert_eq!(json(&s, &complete), Some(Value::from("a")));
+        // None is complete.
+        let s = of(&snaps[1..2]);
+        let h = human(&s);
+        assert!(
+            h.contains("), partial: 1 file missing\nno complete backup yet\n"),
+            "{h}"
+        );
+        assert_eq!(json(&s, &complete[..2]), Some(Value::Null));
+        // The newest is complete: nothing more said.
+        let s = of(&snaps[..1]);
+        let h = human(&s);
+        assert!(
+            h.contains("\nnewest checked backup: a (2026-12-01T00:00:00Z)\n"),
+            "{h}"
+        );
+        assert!(!h.contains("complete backup"), "{h}");
+        assert_eq!(json(&s, &checked), Some(Value::from(0u64)));
+        assert_eq!(json(&s, &complete), Some(Value::from("a")));
     }
 }

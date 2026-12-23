@@ -38,7 +38,7 @@ use bko_backup::exit::{Exit, Stop};
 use bko_backup::installid::InstallId;
 use bko_backup::run::report::Report;
 use bko_backup::run::{self, Host, Options, Paths, Start};
-use bko_backup::rustic::{Cache, Probe, Repo, Rustic};
+use bko_backup::rustic::{Cache, Probe, Repo, Rustic, TagChange};
 use bko_backup::setup::answers::{Answers, TargetAnswer};
 use bko_backup::setup::ask::{Ask, FromFile, Pw, TargetOffer};
 use bko_backup::setup::schedule::Scheduler;
@@ -696,6 +696,24 @@ fn whole_setup() {
     assert!(h.contains("newest checked backup:"), "{h}");
     let doc = bko_backup::status::doc(&s);
     assert_eq!(doc.get_str("format"), Some("bko-backup-status"));
+    // Its backup tagged as one that lacks two files: said, and that no
+    // complete one is left.
+    let (snap, time, _) = b.checked.clone().unwrap();
+    assert_eq!((b.missing, &b.complete), (0, &Some((snap.clone(), time))));
+    let r = Rustic::new(
+        paths.rustic(),
+        &paths.work.join("t"),
+        paths.state.join("password"),
+        Repo::local(&repo).unwrap(),
+        Cache::None,
+    )
+    .unwrap();
+    let two = vec!["partial:2".to_string()];
+    let tagged = r.tag(&snap, &TagChange::Add(two.clone())).unwrap();
+    let s = bko_backup::status::gather(&mut t).unwrap();
+    let b = s.backups.as_ref().unwrap();
+    assert_eq!((b.missing, &b.complete), (2, &None));
+    r.tag(&tagged.id, &TagChange::Remove(two)).unwrap();
 
     // Damage recorded for a repository set up before this one doesn't stop
     // the runs, nor does status say so; this one's does.

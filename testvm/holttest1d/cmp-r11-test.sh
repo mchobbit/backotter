@@ -206,8 +206,10 @@ def run_a(name, side, dst=None, judge=None, report=None, src=None, other=None, c
     w(f"{d}/dumps/dst.json", json.dumps(mine))
     if creates is None:
         creates = [f"zfs create -u -V 268435456 -o refreservation=272629760 {R}/thick", f"zfs create -u {R}/vault/data"]
-        creates += ([f"zfs create -u -s -V 2147483648 -o bko:nl='one\\ntwo' {S}", f"zfs create -u -s -V 1073741824 {R}/sparse16k",
-                     f"zfs create -u -o bko:tab='a\\tb c' {P}", f"zfs create -u -o bko:own='k\\tid' {K}"] if side == "fix" else
+        # As load's log writes them (shell_quote): a value's tab and newline raw inside its quotes.
+        creates += ([f"zfs create -u -s -V 2147483648 -o bko:nl='one\ntwo' {S}", f"zfs create -u -s -V 1073741824 {R}/sparse16k",
+                     f"zfs create -u -o bko:mix='x\ty\nz\tlocal' -o bko:nl='first\nsecond' -o bko:tab='a\tb c' -o bko:trail='v\n' {P}",
+                     f"zfs create -u -o bko:own='k\tid' {K}"] if side == "fix" else
                     [f"zfs create -u -V 2147483648 {S}", f"zfs create -u -V 1073741824 {R}/sparse16k",
                      f"zfs create -u -o bko:tab=a {P}", f"zfs create -u -o bko:own=k {K}"])
     w(f"{d}/logs/rebuild-load.log", "==== stage format\n" + "\n".join(creates) + "\n")
@@ -244,6 +246,11 @@ o = dump(True); o["storage"]["zfs"]["tools"]["datasets"][idx(R + "/thick")]["pro
 case("a: a dump identity difference outside the cut datasets fails", [run_a("a-fix-redump", "fix", other=o), "--side", "fix", "--case", "a"], "FAIL")
 c = [f"zfs create -u -s -V 2147483648 {S}", f"zfs create -u -V 999 {R}/thick"]
 case("a: a zfs create line differing for thick between the sides fails", [run_a("a-fix-sides", "fix", creates=c), "--side", "fix", "--case", "a", "--other", base], "FAIL")
+# thick's lines alike up to a value's newline, different after it (-V): one command over two log lines.
+c = [f"zfs create -u -s -V 2147483648 -o bko:nl='one\ntwo' {S}", f"zfs create -u -o bko:nl='a\nb' -V 999 {R}/thick"]
+cb = [f"zfs create -u -V 2147483648 {S}", f"zfs create -u -o bko:nl='a\nb' -V 268435456 {R}/thick"]
+case("a: a multi-line zfs create line differing for thick fails", [run_a("a-fix-sides-nl", "fix", creates=c), "--side", "fix", "--case", "a",
+                                                                    "--other", run_a("a-base-sides-nl", "base", creates=cb)], "FAIL")
 d = f"{OUT}/a-noprobe"; w(f"{d}/report.txt", "RESULT: PASS\n")
 case("a: no source probe is the rig's", [d, "--side", "fix", "--case", "a"], "HARNESS")
 d = f"{OUT}/a-running"; os.makedirs(d, exist_ok=True)

@@ -569,15 +569,46 @@ def r11_report(run):
     return lines, res, rcs
 
 
+def r11_open_quote(line):
+    """Whether LINE ends inside single quotes, read as shell_quote writes words
+    (holt/src/load/mod.rs): 'x' quoted, \\' a quote outside them."""
+    inq = esc = False
+    for c in line:
+        if esc:
+            esc = False
+        elif inq:
+            inq = c != "'"
+        elif c == "\\":
+            esc = True
+        elif c == "'":
+            inq = True
+    return inq
+
+
 def r11_creates(run):
-    """The zfs create (and clone) lines of the rebuild's records: load's log and the stages' output."""
+    """The zfs create (and clone) lines of the rebuild's records: load's log and the stages' output.
+    load's log writes a value's newline raw inside its quotes, so a command whose quoted word is
+    still open at the end of a line goes on into the next lines (joined with their newlines; a
+    quote that no line in the next 32 closes, or a stage header, leaves the line alone: a
+    stray apostrophe in a stage's output)."""
     out = []
     logs = os.path.join(run, "logs")
     names = ["rebuild-load.log"] + [f"rebuild-{s}.{e}" for s in STAGES for e in ("out", "err")]
     for n in names:
-        for line in (read(os.path.join(logs, n)) or "").splitlines():
-            if re.search(r"\bzfs (create|clone)\b", line):
-                out.append(line.strip())
+        lines = (read(os.path.join(logs, n)) or "").split("\n")
+        i = 0
+        while i < len(lines):
+            line = lines[i]
+            i += 1
+            if not re.search(r"\bzfs (create|clone)\b", line):
+                continue
+            j, whole = i, line
+            while r11_open_quote(whole) and j < len(lines) and j - i < 32 and not lines[j].startswith("===="):
+                whole += "\n" + lines[j]
+                j += 1
+            if not r11_open_quote(whole):
+                line, i = whole, j
+            out.append(line.strip())
     return out
 
 

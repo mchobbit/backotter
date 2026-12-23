@@ -1401,7 +1401,8 @@ rf_health() {
     ok "health: findmnt --verify's one warning more is the reformat's: / at pass 0 (--reformat /=$rf; logs/restored-findmnt.txt)"
 }
 # Boot state: line 1 systemd's overall state (or the init system's name;
-# Slackware's BSD-style rc and PCLinuxOS's rc.d with their runlevel), then for
+# Debian's sysvinit, Slackware's BSD-style rc and PCLinuxOS's rc.d with their
+# runlevel; "unknown init: ..." for one it doesn't know: bootstate_known), then for
 # Slackware each rc script that is executable (on) whose daemon isn't running,
 # for PCLinuxOS each service its runlevel's rcN.d starts whose daemon isn't
 # running (or, when its daemon isn't known here, with no /var/lock/subsys
@@ -1455,6 +1456,17 @@ elif [ "$(cat /proc/1/comm 2>/dev/null)" = 66-scandir ] && command -v 66 >/dev/n
     echo 66
     t=$(date +%s) i=0; while [ $i -lt 300 ] && s66 | awk "{ sub(/^[^ ]+ ?/, \"\") } /^\$|(^|[^a-z])(starting|stopping|finishing|restarting)([^a-z]|\$)/ { f = 1 } END { exit !f }"; do sleep 2; i=$(($(date +%s) - t)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for 66" >&2
     s66 | awk "!/^[^ ]+ enabled, (up \(pid [0-9]+\)|done)( |\$)/ {print \"down \" \$1}" | sort
+elif [ "$(cat /proc/1/comm 2>/dev/null)" = runit ]; then
+    # runit (Void, Peppermint): a service is up once `sv status` has had it
+    # in "run" for 10 s; one that keeps dying is started again each second
+    # and never is.  Wait until each has been in its state for 10 s, up or
+    # not (60 s at most), then "down NAME" for each that is not up.  (Not its
+    # log service, after the ";".)
+    rsv() { for d in /var/service/* /etc/service/* /run/runit/service/*; do [ ! -d "$d" ] || echo "${d##*/} $(sv status "$d" 2>&1 | sed "s/;.*//;q")"; done |
+        awk "{ t = 0; for (i = 3; i <= NF; i++) if (\$i ~ /^[0-9]+s,?\$/) t = \$i + 0 } t < 10 { print \"new \" \$1 } \$2 != \"run:\" || t < 10 { print \"down \" \$1 }" | sort -u; }
+    echo runit
+    t=$(date +%s) i=0; while [ $i -lt 60 ] && rsv | grep -q "^new "; do sleep 2; i=$(($(date +%s) - t)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for runit" >&2
+    rsv | sed -n "/^down /p"
 elif command -v rc-status >/dev/null; then
     echo openrc
     i=0; while [ $i -lt 300 ] && { grep -qsxE "openrc|rc" /proc/[0-9]*/comm || rc-status -a 2>/dev/null | grep -q "\[ *starting"; }; do sleep 1; i=$((i + 1)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for openrc" >&2
@@ -1494,8 +1506,20 @@ elif [ -f /etc/rc.d/rc.M ] && [ -f /etc/slackware-version ]; then
     for p in rc.sshd:sshd rc.syslog:syslogd rc.crond:crond rc.atd:atd rc.acpid:acpid rc.udev:udevd rc.elogind:elogind-daemon rc.messagebus:dbus-daemon rc.inet1:dhcpcd rc.ntpd:ntpd rc.cups:cupsd; do
         [ -x "/etc/rc.d/${p%%:*}" ] || continue; pgrep -x "${p#*:}" >/dev/null || echo "down ${p%%:*}"
     done | sort
+elif [ -d /etc/rcS.d ] && command -v runlevel >/dev/null; then
+    # sysvinit with rc (MX): it keeps no record of its services, so each
+    # script the runlevel starts is asked, once rc is done, by its own status
+    # action: "down NAME" for one that does not say 0 (one with no such action
+    # never does, on the source and on the restored machine alike).  Until
+    # two rounds 10 s apart say the same (60 s at most).
+    i=0; while [ $i -lt 300 ] && { runlevel | grep -q unknown || ps -e -o args= | grep -q "^/bin/sh /etc/init\.d/rc "; }; do sleep 1; i=$((i + 1)); done; [ $i = 0 ] || echo "bootstate: waited ${i} s for rc" >&2
+    rl=$(runlevel | cut -d " " -f 2)
+    echo "sysv-rc runlevel $rl"
+    sysv() { for s in /etc/rcS.d/S* /etc/rc"$rl".d/S*; do [ -x "$s" ] || continue; n=${s##*/S??}; timeout 20 "/etc/init.d/$n" status >/dev/null 2>&1 </dev/null || echo "down $n"; done | sort -u; }
+    a=$(sysv) i=0; while [ $i -lt 6 ]; do sleep 10; b=$(sysv); [ "$b" != "$a" ] || break; a=$b i=$((i + 1)); done
+    [ -z "$a" ] || echo "$a"
 else
-    echo "unknown init"
+    echo "unknown init: $(cat /proc/1/comm 2>/dev/null) ($(readlink /proc/1/exe 2>/dev/null))"
 fi'
 # FLAKY_UNITS (space-separated): units known to fail on some boots of this
 # guest and not others, whatever the restore did: left out of its boot
@@ -1516,6 +1540,13 @@ case $G in
     # source's boot never did (run t2h-20261122T2116-b591: the source up at
     # 23:57 UTC, the restored disk at 00:02, "degraded shadow.service").
     endeavouros*) FLAKY_UNITS="shadow.service" ;;
+    # Debian's runit starts all services at once, and the run scripts of these
+    # five begin with `sv start dbus || exit 170`: one that comes before
+    # dbus's own supervisor is there gives up for that boot (finish-exec:
+    # `sv d`).  Seen in two of six boots of the stock guest (2026-12-23):
+    # bluetooth and lightdm down in one, network-manager in the other
+    # ("invoke-run: ERROR 170 in network-manager"), which then has no SSH.
+    peppermint*) FLAKY_UNITS="avahi-daemon bluetooth elogind lightdm network-manager" ;;
 esac
 # TrueNAS (docs/design/truenas.md): its middleware wants more than vm-run's
 # 2 GiB, so the source's and the restored boots get 4 GiB (the spec's T6;
@@ -1527,7 +1558,7 @@ bootstate() {
     local o; o=$(sshk "$1" "$BOOTSTATE")
     [[ -n $FLAKY_UNITS ]] || { printf '%s\n' "$o"; return; }
     { echo "== $(date -u +%FT%TZ)"; printf '%s\n' "$o"; } >> "$R/logs/bootstate-raw.txt"
-    printf '%s\n' "$o" | awk -v f=" $FLAKY_UNITS " 'NR == 1 { first = $0; next } index(f, " " $1 " ") { d = 1; next } { rest[++n] = $0 }
+    printf '%s\n' "$o" | awk -v f=" $FLAKY_UNITS " 'NR == 1 { first = $0; next } index(f, " " $NF " ") { d = 1; next } { rest[++n] = $0 }
         END { if (first == "degraded" && n == 0 && d) first = "running"; print first; for (i = 1; i <= n; i++) print rest[i] }'
 }
 # bootstate_same SOURCE RESTORED (two bootstate files): the restored boot
@@ -1538,6 +1569,19 @@ bootstate() {
 bootstate_same() {
     local s r; s=$(head -1 "$1"); r=$(head -1 "$2")
     [[ $s == "$r" || ($s == degraded && $r == running) ]] && [[ -z $(comm -13 <(tail -n +2 "$1") <(tail -n +2 "$2")) ]]
+}
+# bootstate_known FILE (a source's bootstate file): it says something, and of
+# an init system BOOTSTATE knows; else a harness FAIL that names it: held to
+# itself it was a PASS on every runit and sysvinit guest (script audit, issue
+# 27).  A restored machine's alone is a difference, bootstate_same's.
+bootstate_known() {
+    local s; s=$(head -1 "$1" 2>/dev/null)
+    case $s in
+        "unknown init"*) harness "the source's boot state: $s: ht1.sh's BOOTSTATE has no branch for this init system" ;;
+        "") harness "the source's boot state: no answer (logs/${1##*/})" ;;
+        *) return 0 ;;
+    esac
+    return 1
 }
 # GRUB's core image names its prefix by (lvmid/VG-UUID/LV-UUID) when
 # /boot/grub is on an LV (Gentoo: grub-install re-embeds it on load).  One
@@ -4239,6 +4283,7 @@ phase_source() {
     [[ -z $ROLOG ]] || rolog_dirty || { vm_down "$gkey"; return; }
 # t2-only-end
     bootstate "$gkey" > "$R/logs/source-bootstate.txt"
+    bootstate_known "$R/logs/source-bootstate.txt" || { vm_down "$gkey"; return; }
     tinyhat_record source "$gkey"
     easyos_source
     sshk "$gkey" "$LVMID" > "$R/logs/source-lvmid.txt" 2>&1
@@ -5216,7 +5261,8 @@ phase_verify() {
         fi
     fi
     bootstate "$gkey" > "$R/logs/restored-bootstate.txt"
-    if ! bootstate_same "$R/logs/source-bootstate.txt" "$R/logs/restored-bootstate.txt"; then
+    if ! bootstate_known "$R/logs/source-bootstate.txt"; then :   # (a K's from before: rerun its source phase)
+    elif ! bootstate_same "$R/logs/source-bootstate.txt" "$R/logs/restored-bootstate.txt"; then
         bad "boot state: source $(tr '\n' ' ' < "$R/logs/source-bootstate.txt"), restored $(tr '\n' ' ' < "$R/logs/restored-bootstate.txt")"
     elif cmp -s <(head -1 "$R/logs/source-bootstate.txt") <(head -1 "$R/logs/restored-bootstate.txt"); then
         ok "boot state as the source's ($(head -1 "$R/logs/restored-bootstate.txt"))"

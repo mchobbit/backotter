@@ -1061,10 +1061,17 @@ Each run also checks, as the plan asks:
   source; one that fails there too isn't counted.
 - the boot state: the init system's overall state (systemd's
   `is-system-running --wait`) and each failed unit or service that isn't
-  up; the restored boot may have no line its source's lacked.  ht1.sh's
-  `FLAKY_UNITS` leaves out, guest by guest, a unit that fails on some
-  boots and not others whatever the restore did
-  (`logs/bootstate-raw.txt` has each boot as it was): `vanilla3`'s
+  up; the restored boot may have no line its source's lacked.  Under runit
+  (Void, Peppermint) that is each service `sv status` hasn't had in `run`
+  for 10 s, under Debian's sysvinit (`mx25`) each script of the runlevel
+  whose own `status` doesn't say 0.  An init system ht1.sh's `BOOTSTATE`
+  has no branch for is a HARNESS failure that names it, at the end of the
+  source's boot (until 2026-12-23 both machines said `unknown init`, a
+  PASS).  ht1.sh's `FLAKY_UNITS` leaves out, guest by guest, a unit that
+  fails on some boots and not others whatever the restore did
+  (`logs/bootstate-raw.txt` has each boot as it was): `peppermint`'s five
+  services that give up when they start before dbus's supervisor
+  (avahi-daemon, bluetooth, elogind, lightdm, network-manager), `vanilla3`'s
   `systemd-networkd-wait-online.service`, and `shadow.service` on
   `endeavouros` and `endeavouros-grub`.  EndeavourOS's installer leaves
   six groups out of /etc/gshadow, so `grpck -r` exits 2 in the guests' own

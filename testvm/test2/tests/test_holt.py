@@ -2819,7 +2819,7 @@ class Ht1BootStatePid1(unittest.TestCase):
                                      ("shepherd", "/gnu/store/x-guile-3.0.9/bin/guile", "herd", ["shepherd", "down x"])):
             with self.subTest(cmd=cmd, exe=exe):
                 self.assertEqual(self.run_it(comm, exe, (cmd,), rundir=False), want)
-        self.assertEqual(self.run_it("runit", "/usr/bin/runit", (), rundir=False), ["unknown init"])
+        self.assertEqual(self.run_it("newinit", "/usr/bin/newinit", (), rundir=False), ["unknown init: newinit (/usr/bin/newinit)"])
 
 
 class Ht1BootState66(unittest.TestCase):

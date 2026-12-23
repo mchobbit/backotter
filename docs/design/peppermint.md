@@ -397,7 +397,8 @@ run there with this branch's bko-holt (594369c11a3a, built from the -wt copy),
   and GRUB weren't upgraded), and `var/log/bko-holt`. No mode change (the initrd
   stays 600), no `EFI/debian` or `EFI/peppermint`.
 - ht1 reports the boot state as "unknown init": its boot-state check doesn't
-  know Devuan's runit. Not a failure (the same on source and restore).
+  know Devuan's runit. Not a failure (the same on source and restore). (Since
+  2026-12-23 it has a runit branch: `runit`, and a line per service not up.)
 - Peak: RAM disk 8.3 GiB, memory 2.5 GiB anon, so ram-sizes.tsv's row would be
   D 10, M 4 (ceil(1.10 x 8.3 + 0.25)); for the main machine's registration.
 - **Run pep2 (Chopin, 2026-12-12): PASS**, the same guest copied from Cinqcent

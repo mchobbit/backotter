@@ -450,8 +450,6 @@ EVENTS = {
                        # open question 5: the dry run's restore, its figures.
                        "would_restore": Opt(Obj({"files": I_, "dirs": I_, "bytes": I_, "size": S_, "ran": INT, "not_run": INT}))}),
     "stopping": Obj({"signal": STR}),
-    # RT14 (Haiku): NEXT, a stage after partition, waits for a restart.
-    "restart_needed": Obj({"stage": Const("partition"), "next": Enum(*STAGES[1:]), "why": STR}),
     # open question 25: the boot stage's key steps are done and bko-holt's
     # keys wiped; right after that wipe's cmd_done, its n.
     "keys_done": Obj({"stage": Const("boot"), "n": INT}),

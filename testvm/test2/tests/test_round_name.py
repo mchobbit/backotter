@@ -301,6 +301,24 @@ class DistOnly(Base):
         self.assertIn("has no SHA256SUMS that checks: copied to no host", r.stdout)
         self.assertEqual(self.w.files("cage", b), was)
 
+    def test_no_arm64_directory_that_doesnt_check_replaces_an_arm64_hosts(self):
+        """The same for the arm64 host: a directory that doesn't check, the last too, costs it nothing."""
+        b = hold(self.w, "chopin", "r1", {"restic": "a" * 40, "rustic": "b" * 40, "rustic_core": "c" * 40},
+                 dirs=("linux-arm64", "netbsd-arm64"), text="new")
+        good = self.w.read("chopin", f"{b}/netbsd-arm64/rustic-bko")
+        self.w.put("chopin", f"{b}/netbsd-arm64/rustic-bko", "changed after SHA256SUMS\n")
+        hold(self.w, "bigfoot", "r1", OLD, dirs=("linux-arm64",))
+        was = self.w.files("bigfoot", b)
+        r = self.br("--replace", "--dist-hosts", "bigfoot", "r1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"bigfoot: FAILED: chopin:{b}/netbsd-arm64 has no SHA256SUMS that checks", r.stdout)
+        self.assertEqual(self.w.files("bigfoot", b), was)
+        self.w.put("chopin", f"{b}/netbsd-arm64/rustic-bko", good, 0o755)
+        r = self.br("--replace", "--dist-hosts", "bigfoot", "r1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("(its arm64 binaries only), 8 sums checked there", r.stdout)
+        self.assertEqual(self.w.files("bigfoot", b), self.w.files("chopin", b))
+
     def test_it_ends_by_naming_the_others(self):
         RD.round_bin(self.w)
         hold(self.w, "cinqcent", "r1", OLD)

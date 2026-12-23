@@ -723,19 +723,24 @@ Give it a name of its own, or --replace to delete the other build there."
         ssh -o BatchMode=yes "$src_ssh" "cd $rbin 2>/dev/null && for d in *-arm64; do [ -f \"\$d/SHA256SUMS\" ] && echo \"\$d\"; done; true"
     }
     # NAME SSH: an arm64 host's copy: only the source's arm64 directories, each
-    # checked there by its SHA256SUMS, and that the source's.
+    # checked there by its SHA256SUMS, and that the source's.  The source's are
+    # all checked first, before keep_name deletes another build there.
     dist_arm() {
-        local n=$1 t=$2 dirs d want got sums=0
+        local n=$1 t=$2 dirs d got i=0 sums=0 want=()
         dirs=$(arm_dirs) && [[ -n $dirs ]] ||
             { log "$n: FAILED: $src_name:$rbin has no arm64 directory (*-arm64/ with a SHA256SUMS) for an arm64 host"; return 1; }
-        keep_name "$n" "$t" || return 1
         for d in $dirs; do
-            want=$(dir_sums "$src_ssh" "$d") && [[ -n $want ]] ||
+            want[i]=$(dir_sums "$src_ssh" "$d") && [[ -n ${want[i]} ]] ||
                 { log "$n: FAILED: $src_name:$rbin/$d has no SHA256SUMS that checks"; return 1; }
+            i=$((i + 1))
+        done
+        keep_name "$n" "$t" || return 1
+        i=0
+        for d in $dirs; do
             tar_copy "$src_ssh" "$t" "$d" || { log "$n: FAILED to copy $rbin/$d from $src_name"; return 1; }
             got=$(dir_sums "$t" "$d") || { log "$n: FAILED: $t:$rbin/$d doesn't check against its SHA256SUMS"; return 1; }
-            [[ $got == "$want" ]] || { log "$n: FAILED: $t:$rbin/$d/SHA256SUMS isn't $src_name's"; return 1; }
-            sums=$((sums + $(echo "$want" | wc -l)))
+            [[ $got == "${want[i]}" ]] || { log "$n: FAILED: $t:$rbin/$d/SHA256SUMS isn't $src_name's"; return 1; }
+            sums=$((sums + $(echo "${want[i]}" | wc -l))) i=$((i + 1))
         done
         log "$n: $rbin/{$(echo $dirs | tr ' ' ',')} copied from $src_name (its arm64 binaries only), $sums sums checked there"
     }

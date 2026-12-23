@@ -5,6 +5,7 @@
 
 import argparse
 import gzip
+import hashlib
 import importlib.machinery
 import importlib.util
 import os
@@ -227,11 +228,18 @@ class Q41FreesAsItGoesTest(unittest.TestCase):
             findmnt() { echo /dev/nvme0n1p1; }; true"""
 
     def test_esp_scripts(self):
-        # With stand-in tools: what the scripts print is what esp_facts reads.
-        r = subprocess.run(["sh", "-c", self.FAKE_LSBLK + sbq.BOOTED_ESPS], capture_output=True, text=True, timeout=30)
+        # With stand-in tools: what the scripts print is what esp_facts reads.  The guest's
+        # /etc/fstab stood in by one of ours (a Mac has none; the host's own is no input).
+        fstab = os.path.join(self.work, "fstab")
+        with open(fstab, "w") as f:
+            f.write("UUID=C92A-80C8 /boot/efi vfat umask=0077 0 1\n")
+        self.assertEqual(sbq.BOOTED_ESPS.count("/etc/fstab"), 1)
+        script = sbq.BOOTED_ESPS.replace("/etc/fstab", fstab)
+        r = subprocess.run(["sh", "-c", self.FAKE_LSBLK + script], capture_output=True, text=True, timeout=30)
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         got = sbq.esp_facts(r.stdout)
-        self.assertRegex(got.pop("fstab"), "^[0-9a-f]{64}$")
+        with open(fstab, "rb") as f:
+            self.assertEqual(got.pop("fstab"), hashlib.sha256(f.read()).hexdigest())
         self.assertEqual(got, {"esps": {"BKOS1D1": "C92A-80C8", "BKOS1D2": "C94B-0001"}, "bootefi": ["BKOS1D1", "C92A-80C8"]})
         self.assertEqual(subprocess.run(["sh", "-n", "-c", sbq.ESPS]).returncode, 0)
 

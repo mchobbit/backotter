@@ -3899,7 +3899,8 @@ for d in $(of ext4); do
     mount -t ext4 "$d" /mnt/q41nofail || continue
     f=/mnt/q41nofail/etc/fstab
     if [ -f $f ]; then
-        sed -i -E 's#^([^\#[:space:]]+[[:space:]]+/boot/efi[[:space:]]+[^[:space:]]+[[:space:]]+)([^[:space:]]+)#\1\2,nofail#' $f
+        # -i.q41 and its rm, not a bare -i: the form GNU and BSD sed both read (its test runs it on a Mac too).
+        sed -i.q41 -E 's#^([^\#[:space:]]+[[:space:]]+/boot/efi[[:space:]]+[^[:space:]]+[[:space:]]+)([^[:space:]]+)#\1\2,nofail#' $f && rm -f $f.q41
         awk '$2 == "/boot/efi" && $4 ~ /,nofail$/ {print "nofail: " $0}' $f
     fi
     umount /mnt/q41nofail

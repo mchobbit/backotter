@@ -154,13 +154,13 @@ class ABuild(Base):
 
     def test_the_end_names_every_host_left_with_another_build(self):
         hold(self.w, "copland", "r2", OLD)
-        hold(self.w, "czerny", "r2", self.head)                              # the same commits, not this build
+        hold(self.w, "czerny", "r2", self.head)                              # the same commits, not these binaries
         hold(self.w, "bigfoot", "r2", OLD, dirs=("linux-arm64",))
         self.w.flag("down-cage")
         r = self.ok(self.br("r2"))
         self.assertIn("Another build of roundr2 than chopin's is still on:\n"
                       f"  copland: {OLD_TEXT}\n"
-                      "  czerny: the same commits, other files\n"
+                      "  czerny: the same commits, other binaries\n"
                       f"  bigfoot: {OLD_TEXT}\n"
                       "  (this one there instead: build-round.sh --dist-only --replace --hosts chopin --dist-hosts "
                       "copland,czerny,bigfoot r2)\n"
@@ -250,6 +250,18 @@ class DistOnly(Base):
         r = self.br("--dist-hosts", "cage", "r1")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"Another build of roundr1 than chopin's is still on:\n  cinqcent: {OLD_TEXT}\n", r.stdout)
+
+    def test_a_copy_with_fewer_or_more_binaries_is_no_other_build(self):
+        """mx25holes1: arm64 was added to it on two hosts, whose SHA256SUMS (and restic-commit, written
+        again by every build) then weren't the others', though each binary the others have is theirs."""
+        same = self.w.read("chopin", f"{RD.round_bin(self.w)}/linux/rustic-commit")
+        b = RD.round_bin(self.w, extra={"linux-arm64/rustic-bko": "arm64\n", "linux-arm64/rustic-commit": same})
+        RD.round_bin(self.w, "cinqcent", extra={"restic-commit": "abc, the build before\n",
+                                                "haiku/rustic-bko": "haiku\n", "haiku/rustic-commit": same})
+        r = self.br("--dist-hosts", "cage", "r1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotEqual(self.w.read("cinqcent", f"{b}/SHA256SUMS"), self.w.read("chopin", f"{b}/SHA256SUMS"))
+        self.assertIn("No other host asked holds another build of roundr1.", r.stdout)
 
     def test_a_source_without_the_round_names_nobody(self):
         hold(self.w, "cinqcent", "r1", OLD)

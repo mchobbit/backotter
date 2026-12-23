@@ -103,10 +103,12 @@
 # a builder's once nothing else refuses the round, a --dist-hosts host's just
 # before its copy, when every host is asked again.  A host this round doesn't
 # use can hold another build of the name all the same, so a round ends, and so
-# does --dist-only, by naming every enabled host whose copy isn't this one, by
-# its SHA256SUMS, with its commits.  (rel17 was built a second time, from newer
-# commits, on two of the hosts that held it, and one SticTest2 rel17 took PASSes
-# of both builds.)
+# does --dist-only, by naming every enabled host that does, with its commits:
+# one with a binary of other commits, or with one whose sum (SHA256SUMS) isn't
+# the collector's.  (A copy that only has fewer binaries, as of a round arm64
+# was added to since, or others, is no other build.)  rel17 was built a second
+# time, from newer commits, on two of the hosts that held it, and one SticTest2
+# rel17 took PASSes of both builds.
 #
 # Architectures.  --arch says which the round builds: amd64 (the default,
 # what every round built before), arm64, or both (amd64,arm64 or all).
@@ -317,6 +319,15 @@ held_by() {
         c=$(sed -n -e "1s/^\([^ ,]*\).*/$t \1/p" -e '2s/^\(rustic_core [^ ,]*\).*/\1/p' "${f%/*}/$t-commit" 2>/dev/null)
         echo "${c:-$t ?}"
     done | LC_ALL=C sort -u
+}
+# held_sums BIN: the binaries its SHA256SUMS files list (an arm64 host's has only
+# its *-arm64 directories'), a line each: "sum SHA256 OS/NAME".
+held_sums() {
+    local f
+    for f in SHA256SUMS "$1"/*-arm64/SHA256SUMS; do
+        f=${f#"$1"/}
+        sed -n "s,^\([0-9a-f]*\)  \./\(.*-bko\)\$,sum \1 ${f%SHA256SUMS}\2,p" "$1/$f" 2>/dev/null
+    done
 }
 # held_not LINES: held_by's lines (stdin) that aren't among LINES, this round's
 # (no known commit is never the same one); status 1 when there are none.
@@ -570,23 +581,19 @@ if [[ $mode == mac ]]; then
     # ours: held_by's lines for this round: the forks' HEADs, or (--dist-only)
     # what the source holds.
     ours=""
-    # holds SSH: what is there under the round's name: held_by's lines, and
-    # "sums FILE SHA256" for the SHA256SUMS and each *-arm64/SHA256SUMS; status 1
-    # when it can't be asked.
+    # holds SSH: what is there under the round's name, held_by's lines and
+    # held_sums'; status 1 when it can't be asked.
     holds() {
         # shellcheck disable=SC2029  # the paths are meant to expand here
-        ssh -o BatchMode=yes -o ConnectTimeout=20 "$1" bash -s <<<"$(declare -f held_by)
-held_by $rbin
-for f in $rbin/SHA256SUMS $rbin/*-arm64/SHA256SUMS; do
-    [ ! -f \"\$f\" ] || echo \"sums \${f#$rbin/} \$(sha256sum <\"\$f\" | cut -d' ' -f1)\"
-done"
+        ssh -o BatchMode=yes -o ConnectTimeout=20 "$1" bash -s <<<"$(declare -f held_by held_sums)
+held_by $rbin; held_sums $rbin; exit 0"
     }
     # others_at SSH: the other commits it holds under the name, as a phrase
     # (nothing: none); status 1 when it can't be asked.
     others_at() {
         local l
         l=$(holds "$1") || return 1
-        l=$(grep -v '^sums ' <<<"$l" | held_not "$ours") && held_text <<<"$l"
+        l=$(grep -v '^sum ' <<<"$l" | held_not "$ours") && held_text <<<"$l"
         return 0
     }
     # empty_round NAME SSH WHAT: --replace's part: the other build, of WHAT, gone from there.
@@ -629,22 +636,19 @@ Give it a name of its own, or --replace to delete the other build there."
         [[ $replace == yes ]] || { log "$1: FAILED: another build is there under round$round ($o): not copied over it (--replace)"; return 1; }
         empty_round "$1" "$2" "$o" || { log "$1: FAILED to delete the other build there under round$round"; return 1; }
     }
-    # others_left: every enabled host whose copy of the round isn't the source's,
-    # by its SHA256SUMS (an arm64 host: its arm64 directories'), said by name.
+    # others_left: every enabled host with another build of the round than the
+    # source's, said by name: a binary of other commits, else one that both
+    # have with two sums.
     others_left() {
         local n l x mine left="" to="" deaf=""
-        mine=$(holds "$src_ssh" | grep '^sums ') || { log "$src_name: can't ask it for round$round's SHA256SUMS: no other host's compared"; return; }
+        mine=$(holds "$src_ssh" | grep '^sum ') || { log "$src_name: can't ask it for round$round's SHA256SUMS: no other host's compared"; return; }
         for n in $(hosts_names); do
             [[ $n != "$src_name" ]] || continue
             l=$(holds "$(hostof "$n")") || { deaf+=", $n"; continue; }
-            [[ -n $l ]] || continue
-            if [[ $(hosts_arch "$n") == arm64 ]]; then
-                x=$(grep '^sums .*/' <<<"$l") && ! held_not "$mine" <<<"$x" >/dev/null && continue
-            else
-                x=$(grep '^sums SHA256SUMS ' <<<"$l") && grep -qxF -- "$x" <<<"$mine" && continue
-            fi
-            x=$(grep -v '^sums ' <<<"$l" | held_not "$ours" | held_text)
-            left+="  $n: ${x:-the same commits, other files}"$'\n' to+=",$n"
+            x=$(grep -v '^sum ' <<<"$l" | held_not "$ours" | held_text)
+            [[ -n $x ]] || ! awk '$1 != "sum" { next } NR == FNR { m[$3] = $2; next }
+                $3 in m && m[$3] != $2 { d = 1 } END { exit !d }' <(echo "$mine") - <<<"$l" || x="the same commits, other binaries"
+            [[ -z $x ]] || left+="  $n: $x"$'\n' to+=",$n"
         done
         echo
         if [[ -n $left ]]; then
@@ -748,7 +752,7 @@ Give it a name of its own, or --replace to delete the other build there."
         log "round$round: copying $rbin from $src_name to$(for p in $dl; do printf ' %s' "${p%%=*}"; done)$(
             [[ $dry == yes ]] && echo " (dry run)")"
         ours=$(holds "$src_ssh") || die "$src_name: can't ask it what it holds as round$round (ssh $src_ssh)"
-        ours=$(grep -v '^sums ' <<<"$ours")
+        ours=$(grep -v '^sum ' <<<"$ours")
         # shellcheck disable=SC2086  # dl: a word a host.  (No round there: dist_all says so.)
         [[ -z $ours ]] || take_name $dl
         dist_all; rc=$?

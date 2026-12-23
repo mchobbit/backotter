@@ -152,10 +152,11 @@ initramfs asks "Please unlock disk cryptdata:" and console-boot.py types
 `console-passphrase`, which also reaches vm-mount's `--key` and load's
 `--key-file` as for every console-passphrase guest (nothing in ht1.sh is
 theirs).  load's grub-install rewrites the ESP's stub `EFI/ubuntu/grub.cfg`
-to point at /boot/grub, which update-grub remakes, and leaves distinst's
-`EFI/ubuntu/grub/` copy stale: `judge.py fs`'s `boot/efi*/EFI` rule and
-the dump judge's ESP size rule cover both (`elem6c2`: 0 fsmeta differences,
-the ESP's two changed sizes ignored), so neither has a rule of its own.  Both
+to point at /boot/grub, and elementary's update-grub, which remakes
+/boot/grub/grub.cfg, writes the same bytes to distinst's second one,
+`EFI/ubuntu/grub/grub.cfg`: `judge.py fs` has a rule for each, the dump
+judge's ESP size rule covers both (`elem6c2`: 0 fsmeta differences, the
+ESP's two changed sizes ignored).  Both
 guests' group is `data`, distinst's name for every install: like the
 `ubuntu-vg` guests they may share a host, by vm-mount's own LV names, but
 that is untried, and the spec runs them one after the other first.
@@ -1178,11 +1179,29 @@ It differs from the plan above in these ways:
   is usage.  `judge.py` names both when they differ.
 - **The file check** records fsmeta of the source (mounted read-only) and
   of the restored disk, and `judge.py fs` compares them.  Only what `load`'s
-  boot stage writes by design may differ (`BOOT_STAGE`): `/boot/grub` (or
-  `grub2`), the ESPs' loaders, the rebuilt initramfs files and BLS
-  entries, `zpool.cache`, `/var/log/bko-holt`, dracut's and os-prober's
-  state, and the temporary directories.  `judge.py` lists each with its
-  reason, and prints how many paths each one covered.
+  boot stage writes by design may differ (`BOOT_STAGE`): the rebuilt
+  initramfs files and BLS entries, `zpool.cache`, `/var/log/bko-holt`,
+  dracut's and os-prober's state, the temporary directories, and of GRUB's
+  and the ESP's files only these (script audit issue 12):
+  - in `/boot/grub` (or `grub2`): `grub.cfg`, the platform's modules, the
+    translations, `unicode.pf2` and the starfield theme, each with the
+    restored GRUB package's own bytes.  A module or translation may be gone
+    only where that package has it no more.  `user.cfg` (GRUB's password),
+    `custom.cfg` and other themes are the source's; so are `grubenv`'s
+    bytes, but with `--reformat`;
+  - on the ESP, where load runs grub-install (`/boot/grub`): the loaders and
+    `grub.cfg` in the source's own bootloader-id directory and in
+    `EFI/BOOT`; where it runs `bootctl install`: systemd-boot's, the random
+    seed and `loader/keys`.  Each loader must be a copy of one in the
+    restored system (shim's, the signed GRUB's or systemd-boot's in `/usr`,
+    or grub-install's `core.efi`).  Load installs none for Fedora, Rocky,
+    openSUSE, AnduinOS, Limine, rEFInd, ZFSBootMenu, ELILO, Solus, NixOS or
+    Guix, and never writes a second ESP: there the ESP is the source's (a
+    Guix or NixOS loader in a BackShot2 case, `--drifted`, aside);
+  - `/boot`'s SELinux labels may become the policy's, never unlabeled.
+
+  A changed file's mode and owner always count.  `judge.py` lists each rule
+  with its reason, and prints how many paths each one covered.
 - **The dump check** is `judge.py SRC.json DST.json`.  `IGNORED` names
   what can't be kept or changes at every boot, each with its reason: ZFS
   vdev GUIDs and object numbers, btrfs subvolume UUIDs, md members'

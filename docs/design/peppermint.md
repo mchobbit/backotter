@@ -498,11 +498,12 @@ python3 testvm/holttest1d/judge.py $K/dumps/src.json $K/dumps/dst.json
 **No judge rule for Peppermint.** What load does to the ESP is already
 allowed, narrowly enough:
 
-- `judge.py fs`: BOOT_STAGE's `^boot/efi[^/]*/EFI(/|$)` (grub-install
-  writes the ESPs' loaders) allows `EFI/BOOT/*`'s content, times and new
-  files, but not a missing file or a mode or owner change. So does
-  `^boot/grub2?(/|$)` for `/boot/grub`, including `device.map`, `grubenv`
-  and `x86_64-efi/core.efi`. The initrds, `var/lib/initramfs-tools` and
+- `judge.py fs`: `esp_stage` (grub-install writes the source's own loaders)
+  allows `EFI/BOOT`'s loaders, `BOOTX64.CSV` and `grub.cfg` new times, and
+  the restored packages' bytes, but not a missing file or a mode or owner
+  change. So do BOOT_STAGE's rules for `/boot/grub`'s `grub.cfg` and
+  modules and `x86_64-efi/core.efi`; `grubenv` may change its times only,
+  `device.map` nothing. The initrds, `var/lib/initramfs-tools` and
   `var/log/bko-holt` are covered as for every Debian-like guest.
   debian13-hostile, which is LUKS1 with `/boot` inside and a key file in
   the initramfs, passes under the same rules (cg2).

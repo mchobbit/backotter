@@ -224,16 +224,20 @@ pub(crate) fn past_target(layout: &super::layout::Layout, pairs: &[(String, Stri
         // (from_json holds each to 64 PiB: no sum wraps.)
         for p in d.parts.iter().filter(|p| p.start_lba.saturating_add(p.sectors) > here) {
             let what = if p.name.is_empty() { format!("number {}", p.number) } else { p.name.clone() };
-            out.push(
-                Problem::new(
-                    ProblemCode::LayoutInconsistent,
-                    format!(
-                        "{src} -> {path}: the dump's partition {what} has {} sectors from sector {}, which end past the end of the disk ({} sectors of {} bytes on the source, {here} here): the dump is damaged, or that disk's table was, and sfdisk makes no such partition; a target that holds it takes it",
-                        p.sectors, p.start_lba, d.size_bytes / d.sector_size, d.sector_size
-                    ),
-                )
-                .with("dev", &p.name),
-            );
+            let problem = Problem::new(
+                ProblemCode::LayoutInconsistent,
+                format!(
+                    "{src} -> {path}: the dump's partition {what} has {} sectors from sector {}, which end past the end of the disk ({} sectors of {} bytes on the source, {here} here): the dump is damaged, or that disk's table was, and sfdisk makes no such partition; a target that holds it takes it",
+                    p.sectors, p.start_lba, d.size_bytes / d.sector_size, d.sector_size
+                ),
+            )
+            .with("disk", src.as_str());
+            // A partition with no name: its number, as the text gives it.
+            out.push(if p.name.is_empty() {
+                problem.with("number", p.number)
+            } else {
+                problem.with("dev", &p.name)
+            });
         }
     }
     out
@@ -720,5 +724,22 @@ mod tests {
             // A target smaller than the source is refused as that.
             assert!(of(disk, ss, 2048, all, disk - ss).is_empty());
         }
+        // A partition with no name: its number, in the text and the JSON,
+        // no empty dev.
+        let l = crate::load::layout::Layout::from_json(
+            parse(
+                r#"{"format": "bko-holt", "schema": 1, "os": {"id": "debian", "version_id": "13"},
+                    "storage": {"disks": [{"name": "sda", "size_bytes": 33554432, "logical_sector_size": 512, "partition_table": {"type": "dos"},
+                      "partitions": [{"name": "", "number": 1, "start_lba": 2048, "sectors": 65535, "type": "0x83"}]}]}}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let p = past_target(&l, &[("sda".into(), "/dev/sdq".into(), 32 * M)]);
+        assert_eq!(p.len(), 1, "{p:?}");
+        assert_eq!(p[0].str_field("dev"), None);
+        assert_eq!(p[0].field("number").and_then(Value::as_u64), Some(1));
+        assert_eq!(p[0].str_field("disk"), Some("sda"));
+        assert!(p[0].to_string().contains("the dump's partition number 1 has 65535 sectors"), "{}", p[0]);
     }
 }

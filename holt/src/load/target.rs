@@ -2997,14 +2997,20 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
             )),
         }
     }
-    let targets: Vec<(String, String, u64)> = mapping
-        .pairs
-        .iter()
-        .filter_map(|(s, t)| system.disk(t).map(|t| (s.clone(), t.path(), t.b.size_bytes)))
-        .collect();
-    mapping
-        .problems
-        .extend(super::sizes::past_target(&out, &targets));
+    // Only where this run writes the tables: --only mount|format|restore|
+    // boot, or a resume, over the source's own disks in place writes none,
+    // and a partition Linux keeps past the disk's end there (an MBR disk
+    // cloned onto a slightly smaller one) is mounted as it is.
+    if partition_runs(&out, &o2, &system, sys, &mapping) {
+        let targets: Vec<(String, String, u64)> = mapping
+            .pairs
+            .iter()
+            .filter_map(|(s, t)| system.disk(t).map(|t| (s.clone(), t.path(), t.b.size_bytes)))
+            .collect();
+        mapping
+            .problems
+            .extend(super::sizes::past_target(&out, &targets));
+    }
     for p in fitted_already(src, &out, &system, &o2, &mapping, sys) {
         mapping.problems.push(p);
     }

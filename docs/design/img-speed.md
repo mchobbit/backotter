@@ -450,7 +450,8 @@ the two differ in. A refusal is `done.exit` 1, with the paths in `result.txt`.
   `copy` finds the file in the raw image by the size and SHA-256 its listing gives,
   in one place or it refuses. `check` compares the whole images, so all that a
   listing doesn't hold is covered here.
-- *Linux.* `make-img.sh --test` packs the same layer a second time, with its own
+- *Linux* (`stick/img_pair_linux.py`, which only reads, so it is no platform's
+  input). `make-img.sh --test` packs the same layer a second time, with its own
   ids. The listings may differ in six of the ISO's files (`LINUX_FILES`), and each
   only in what is named there: the image's id and date in the marker, casper's uuid
   file and the initrd's appended archive; the menu's timeout and default, and the
@@ -461,7 +462,7 @@ the two differ in. A refusal is `done.exit` 1, with the paths in `result.txt`.
   positions and ids masked (`layout`), and the ESP's and config partition's contents
   but for the config's id and serial and their files' dates. Not compared: where
   things lie, the partitions' GUIDs, and the ISO 9660's own volume UUID and dates.
-  A change to what `--test` does in `make-img.sh` goes into `img_pair.py` too, or
+  A change to what `--test` does in `make-img.sh` goes into `img_pair_linux.py` too, or
   the next build is refused: `test_img_pair.py` runs the script's own menu code both
   ways, and on a farm host the whole script over a small fake ISO.
 - *Images from before it* have no `pair` in their provenance, and never pass it on

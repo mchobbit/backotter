@@ -92,7 +92,7 @@ echo "Wrote $d/x.img (1 MiB), image 0123abcd-0000-4000-8000-000000000000"
 
 def stub_pair(stick):
     """stick/img_pair.py and what it reads, into STICK, a stub stick/."""
-    for f in ("img_pair.py", "img_gpt.py", "freebsd/boot-tail.release", "freebsd/boot-tail.test",
+    for f in ("img_pair.py", "img_pair_linux.py", "img_gpt.py", "freebsd/boot-tail.release", "freebsd/boot-tail.test",
               "netbsd/boot-tail.release", "netbsd/boot-tail.test"):
         os.makedirs(os.path.dirname(os.path.join(stick, f)), exist_ok=True)
         shutil.copy2(os.path.join(STICK, f), os.path.join(stick, f))
@@ -297,6 +297,21 @@ class Digests(EnvCase):
             a = self.three(p)
             self.assertEqual((a[0], a[1]), before[p][:2], p)
             self.assertNotEqual(a[2], before[p][2], p)
+
+    def test_the_pair_checks_linux_half_is_no_input(self):
+        """A change to what the pair check knows of Linux's --test menu makes no platform due: that half only reads.
+        img_pair.py, which writes the VM platforms' test copies, is a base input of those six."""
+        stick = os.path.join(self.w, "stick")
+        menu = [n for n in sorted(os.listdir(stick)) if n.startswith("img_pair") and "plymouth.splash" in rd(os.path.join(stick, n))]
+        before = {p: self.three(p) for p in II.PLATFORMS}
+        for files, moves in ((menu, []), (["img_pair.py"], [p for p in II.PLATFORMS if p != "linux"])):
+            for f in files:
+                with open(os.path.join(stick, f), "a") as g:
+                    g.write("# changed\n")
+            now = {p: self.three(p) for p in II.PLATFORMS}
+            self.assertEqual([p for p in II.PLATFORMS if now[p][0] != before[p][0]], moves, files)
+            self.assertEqual({p: now[p][1:] for p in now}, {p: before[p][1:] for p in now}, files)
+        self.assertEqual(menu, ["img_pair_linux.py"])
 
     def test_the_mode_list_is_in_tests(self):
         modes = self.dig("linux")["tests"]["modes"]

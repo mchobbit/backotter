@@ -1106,7 +1106,8 @@ impl App {
                     r.run = Some(run);
                 }
             }
-            Err(e) => self.fail_now(s::NOT_STARTED, e),
+            Err(sys::NotStarted::No(why)) => self.fail_now(s::NOT_STARTED, why),
+            Err(sys::NotStarted::Unsure { unit, why }) => self.may_run(&events, &stderr, &unit, &why),
         }
     }
 
@@ -1116,6 +1117,18 @@ impl App {
             r.end = Some(End::Failed { stage, code: "not_started".into(), what: format!("{what}: {}", Clean::line(&why, cap::PROBLEM).as_str()), failure: None });
         }
         self.restore_ended();
+    }
+
+    /// systemd doesn't say whether it started the run, in UNIT (WHY: what
+    /// came instead): it may be writing the disks.  Its files are kept, as
+    /// a run's are, and run.json leads the next bko-rescue to them.
+    fn may_run(&mut self, events: &Path, stderr: &Path, unit: &str, why: &str) {
+        self.session.keep = Some(None);
+        self.write_run_json(events, stderr, None);
+        if let Some(r) = self.restore.as_mut() {
+            let what = s::may_run(unit, Clean::line(why, cap::PROBLEM).as_str());
+            r.end = Some(End::Failed { stage: None, code: "may_run".into(), what, failure: None });
+        }
     }
 
     /// The progress screen until the run ends (None), or an answer that
@@ -1517,6 +1530,7 @@ impl App {
             Some(e @ (End::Done | End::Step { .. })) if self.other_open().is_some() => self.end_elsewhere(ui, &e),
             Some(End::Done) if self.opts.dry_run => self.dry_done(ui),
             Some(End::Done) => self.done(ui),
+            Some(End::Failed { code, what, .. }) if code == "may_run" => self.may_be_running(ui, &what),
             Some(End::Restart { next }) => self.restart_to_go_on(ui, &next),
             Some(End::Step { known }) => self.step_done(ui, known),
             Some(e) => self.failure(ui, e),
@@ -1925,6 +1939,22 @@ impl App {
                         a => return Go::of(a),
                     }
                 }
+                Answer::Back | Answer::Ok(()) | Answer::Button(_) => {}
+                a => return Go::of(a),
+            }
+        }
+    }
+
+    /// `may_run`'s screen: only Shell and Leave, nothing that starts another
+    /// restore or turns the computer off.  Shell has the focus, so that an
+    /// Enter typed while systemd was asked doesn't leave.
+    fn may_be_running(&mut self, ui: &mut dyn Ui, text: &str) -> Go {
+        let mut m = Message::new(Chrome::new(o(s::SCR_FAILURE), Clean::line(&s::problem_title(s::MAY_RUN_TITLE), cap::LINE)), Clean::text(text, cap::PROBLEM));
+        m.buttons = vec![Button::shell(), Button::other(s::BTN_LEAVE, None, B_LEAVE)];
+        m.chrome.keys = Some(o(s::DONE_KEYS));
+        loop {
+            match ui.message(&m) {
+                Answer::Button(B_LEAVE) => return Go::Exit(1),
                 Answer::Back | Answer::Ok(()) | Answer::Button(_) => {}
                 a => return Go::of(a),
             }

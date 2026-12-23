@@ -1646,6 +1646,12 @@ pub const FAILURE_KEYS: &str = "Tab: buttons | Enter: press | h: help | r: repor
 pub const POWER_OFF_TITLE: &str = "Turn the computer off?";
 pub const POWER_OFF_TEXT: &str = "The disks stay as they are, half written.  After a restart, the restore may have to start again from the beginning: what this session knows of them goes with the power.";
 pub const NOT_STARTED: &str = "bko-holt couldn't be started";
+pub const MAY_RUN_TITLE: &str = "the restore may be running";
+/// systemd doesn't say whether it started bko-holt, in UNIT (WHY: what came
+/// instead).
+pub fn may_run(unit: &str, why: &str) -> String {
+    format!("systemd was asked to start bko-holt, and didn't say whether it did ({why}).  The restore may be running, and writing the disks.\n\nDon't turn the computer off, and don't start another restore.  Leave bko-rescue and start it again: it finds a restore that is running, and shows it.  In the shell, this tells whether it runs:\n  systemctl status {unit}\n\n{BACKUP_SAFE}")
+}
 pub const BAD_EVENTS: &str = "bko-holt's events didn't make sense";
 pub const NO_END: &str = "bko-holt ended without its end event";
 pub const NOT_ASKED: &str = "bko-holt didn't run what was asked for";
@@ -2061,6 +2067,8 @@ mod tests {
             offer("lovelace", "German", "de, nodeadkeys", "English (US)"),
             report_in_ram("/run/bko-rescue/reports/x"),
             stop_text("lovelace", true),
+            problem_title(MAY_RUN_TITLE),
+            may_run("bko-rescue-load-411-1", "no answer in 60 s"),
             open_check("/dev/md/1"),
             open_stdin(412),
             row_cant_resize("/", Some("41.7 GB")),

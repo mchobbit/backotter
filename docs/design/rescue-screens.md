@@ -2012,6 +2012,13 @@ With three warnings, one of them a command's:
 - Focus starts on < Help >, which opens the stage's help screen (below).
 - Fed by `failed` (stage, text, log) and `end`.  The stage's error is
   shown in full: in a text view if it's longer than the space here.
+- A load that couldn't be started comes here too.  When systemd doesn't
+  say whether it started it, the title is "Problem: the restore may be
+  running", and the text says so: don't turn the computer off, don't start
+  another restore; bko-rescue started again finds a restore that is
+  running, and `systemctl status UNIT` in the shell tells whether it runs.
+  It has only < Shell > (the focus) and < Leave bko-rescue >, and the
+  session's files stay for the restore.
 - < Try again > runs `status --json`, then `--only STAGE --commit` per
   stage from `next` to `close`.  < Shell > leaves the disks as they are,
   mounted at `/mnt/bko-target`, for a look or `bko-holt load` by hand.

@@ -68,6 +68,8 @@ struct Seen {
     /// loadkeys fails on half way.
     no_compile: Vec<&'static str>,
     no_load: Vec<&'static str>,
+    /// What start_load gives in place of a load.
+    no_start: Option<sys::NotStarted>,
     /// bko-holt isn't found for this many lookups (then it is: the
     /// shell fixed PATH).
     holt_hidden: usize,
@@ -650,8 +652,11 @@ impl Sys for Fake {
         let o = self.answer(&c, stdin.as_deref());
         Box::new(Ready(o))
     }
-    fn start_load(&mut self, c: Cmd, how: sys::How, _events: &Path, _stderr: &Path) -> Result<Box<dyn sys::Running>, String> {
+    fn start_load(&mut self, c: Cmd, how: sys::How, _events: &Path, _stderr: &Path) -> Result<Box<dyn sys::Running>, sys::NotStarted> {
         self.seen.borrow_mut().started.push((c.line(), c.env.clone(), how));
+        if let Some(e) = self.seen.borrow().no_start.clone() {
+            return Err(e);
+        }
         let a: Vec<String> = c.args.iter().map(|x| x.to_string_lossy().to_string()).collect();
         if let Some(flag) = self.refused_flag(&a) {
             panic!("fake: this bko-holt's api lists nothing that takes {flag}, so it refuses it as an unknown argument: {a:?}");
@@ -1187,7 +1192,7 @@ fn rustics_failures_each_have_their_help() {
                 self.0.pending_base()
             }
             fn sleep_ms(&mut self, _: u64) {}
-            fn start_load(&mut self, c: Cmd, how: sys::How, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
+            fn start_load(&mut self, c: Cmd, how: sys::How, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, sys::NotStarted> {
                 self.0.start_load(c, how, e, s)
             }
             fn attach(&mut self, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
@@ -4321,6 +4326,47 @@ fn a_signal_during_a_detached_restore_keeps_its_files() {
     drop(t.app);
     assert!(dir.join("k0").exists() && dir.join("password").exists(), "the key files outlive bko-rescue, as load does");
     sys::wipe_dir(&dir);
+}
+
+#[test]
+fn a_restore_systemd_may_have_started_keeps_its_files() {
+    let start = |e: sys::NotStarted, then: &[Reply]| {
+        let mut t = restore_t("app-rec-restore", false);
+        t.seen.borrow_mut().no_start = Some(e);
+        let mut ui = Shots::new(script(&[&to_restore(b"for md1"), then]));
+        let end = loop {
+            match t.app.run(&mut ui) {
+                Exit::Shell => {}
+                e => break e,
+            }
+        };
+        ui.done();
+        let dir = t.app.session.dir.clone();
+        let run_json = fs::read_to_string(t.base.0.join("run.json")).ok();
+        drop(t.app);
+        (ui, end, dir, run_json, t.base)
+    };
+    // systemd doesn't say: the restore may be running, so its files stay
+    // for it, and run.json leads the next bko-rescue to them.
+    let unsure = sys::NotStarted::Unsure { unit: "bko-rescue-load-411-1".into(), why: "no answer in 60 s".into() };
+    let (ui, end, dir, run_json, _base) = start(unsure, &[Reply::Shell, Back, B(B_LEAVE)]);
+    let title = "Problem: the restore may be running";
+    assert_eq!((end, ui.titles().iter().filter(|x| *x == title).count()), (Exit::Done(1), 3), "{:?}", ui.titles());
+    let p = ui.flat(title, 0);
+    assert!(p.contains("didn't say whether it did (no answer in 60 s).") && p.contains("systemctl status bko-rescue-load-411-1"), "{p}");
+    assert!(p.contains("Don't turn the computer off, and don't start another restore."), "{p}");
+    assert!(!p.contains("Try again") && !p.contains("Power off") && !p.contains("couldn't be started"), "{p}");
+    ui.golden(title, 0, "may-run");
+    let rj = run_json.expect("run.json is there");
+    assert!(rj.contains(&dir.display().to_string()) && rj.contains("events-1") && rj.contains("\"pid\":null"), "{rj}");
+    assert!(dir.join("k0").exists() && dir.join("password").exists(), "wiped under a restore that may be running");
+    sys::wipe_dir(&dir);
+    // It says the unit isn't there: it didn't start, and nothing is kept.
+    let no = sys::NotStarted::No("systemd-run: it failed".into());
+    let (ui, end, dir, run_json, _base) = start(no, &[Reply::Quit]);
+    assert_eq!((end, run_json, dir.exists()), (Exit::Quit, None, false));
+    let p = ui.flat("Problem: the restore stopped at \"Make partitions\"", 0);
+    assert!(p.contains("bko-holt couldn't be started: systemd-run: it failed") && p.contains("< Try again >") && p.contains("< Power off >"), "{p}");
 }
 
 #[test]

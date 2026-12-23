@@ -2082,6 +2082,16 @@ whole-disk md5 the same before and after, no partition record or lock.
     /proc's; off Linux the start time isn't compared (holt-json.md's BSD
     `ps -o lstart` and illumos `psinfo` aren't read here).  A dry run's
     child (no lock) by its own pid.
+  - `systemd-run` gets 60 s.  When it gives no answer by then, or fails,
+    systemd may have started the unit all the same: `systemctl show` is
+    asked for its state, for 30 s at most (2026-12-23).  A unit that runs
+    is followed as after an ordinary start, and so is a load that ended
+    meanwhile, when its events file isn't empty.  One that isn't there,
+    or failed, is "bko-holt couldn't be started".  With no answer, or the
+    unit's start still queued, the restore may be running: its files and
+    `run.json` stay, and the screen says so (rescue-screens.md, 10b).
+    Before, it was "couldn't be started" each time, and leaving
+    bko-rescue wiped a running restore's files.
   - While a detached load runs the session's files are kept for it, and
     `run.json` beside the sessions names them and its pid; a bko-rescue
     started again follows it ("A restore is still running", Follow it),
@@ -2120,7 +2130,8 @@ whole-disk md5 the same before and after, no partition record or lock.
   copy there); the per-platform restart, power off and mount commands are
   *Check* at RT13 (`restart_argv`, `power_off_argv`); a full-screen pass of
   the real dry run (plain mode only); the systemd-run path is unit-tested
-  for its arguments only, never run (the pty tests aren't root, and a dry
+  for its arguments and, with fakes of systemd-run and systemctl, for a
+  start without an answer, never run (the pty tests aren't root, and a dry
   run is a direct child).
 
 **RT12 part 2's review (2026-11-25).**  Re-run on czerny and, end to end,

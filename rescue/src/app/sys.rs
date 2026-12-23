@@ -118,6 +118,29 @@ pub enum How {
     Detached,
 }
 
+/// Why `Sys::start_load` gives no load.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotStarted {
+    /// It wasn't started: why.
+    No(String),
+    /// systemd was asked to start it in `unit`, and doesn't say whether it
+    /// did: it may be running, or start yet.  `why`: what came instead of
+    /// an answer.
+    Unsure { unit: String, why: String },
+}
+
+impl From<String> for NotStarted {
+    fn from(why: String) -> NotStarted {
+        NotStarted::No(why)
+    }
+}
+
+impl From<&str> for NotStarted {
+    fn from(why: &str) -> NotStarted {
+        NotStarted::No(why.to_string())
+    }
+}
+
 /// A `bko-holt load` started for the Restore, or found running: its
 /// events file followed, its end seen, its stop asked for.
 pub trait Running {
@@ -143,7 +166,7 @@ pub trait Sys {
     fn start(&mut self, c: Cmd) -> Box<dyn Job>;
     /// Start a load for the Restore, its standard output (the events) to
     /// `events` and its standard error to `stderr`, both new 0600 files.
-    fn start_load(&mut self, c: Cmd, how: How, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, String>;
+    fn start_load(&mut self, c: Cmd, how: How, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, NotStarted>;
     /// Follow a load an earlier bko-rescue started (its `run.json`).
     fn attach(&mut self, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, String>;
     /// Whether a process `pid` is there.
@@ -223,6 +246,47 @@ pub struct RealSys {
 impl RealSys {
     pub fn new(base: PathBuf, scratch: PathBuf) -> RealSys {
         RealSys { base, scratch, n: 0 }
+    }
+
+    /// Start a detached load's UNIT: RUN is systemd-run, with its
+    /// arguments.  When that fails, or gives no answer, systemd may have
+    /// started the unit all the same, or start it yet: it is asked (CTL is
+    /// systemctl), for LIMIT at most.  The unit of a load that has ended by
+    /// then is gone, or failed, as one's that never ran: but that load
+    /// wrote its EVENTS, which say how it ended.
+    fn start_unit(&mut self, run: Cmd, ctl: &Path, unit: &str, events: &Path, limit: Duration) -> Result<(), NotStarted> {
+        let secs = run.timeout_ms / 1000;
+        let o = wait(self.start(run));
+        if o.code == Some(0) {
+            return Ok(());
+        }
+        let no = |why: &str| Err(format!("systemd-run: {why}").into());
+        if let Some(why) = &o.not_started {
+            return no(why);
+        }
+        let why = if o.timed_out { format!("no answer in {secs} s") } else { o.stderr_text().lines().next().unwrap_or("it failed").to_string() };
+        let t0 = Instant::now();
+        loop {
+            let mut c = Cmd::new(ctl, ["show", "--property=LoadState,ActiveState,Job", unit].iter().map(OsString::from).collect());
+            c.timeout_ms = u64::try_from(limit.saturating_sub(t0.elapsed()).as_millis()).unwrap_or(u64::MAX);
+            match unit_started(&String::from_utf8_lossy(&wait(self.start(c)).stdout)) {
+                Some(true) => return Ok(()),
+                Some(false) if fs::metadata(events).is_ok_and(|m| m.len() > 0) => return Ok(()),
+                Some(false) => return no(&why),
+                None if t0.elapsed() >= limit => return Err(NotStarted::Unsure { unit: unit.to_string(), why }),
+                None => std::thread::sleep(Duration::from_secs(1)),
+            }
+        }
+    }
+}
+
+/// A program's end, waited for.
+fn wait(mut j: Box<dyn Job>) -> Output {
+    loop {
+        if let Some(o) = j.poll() {
+            return o;
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -477,6 +541,21 @@ fn use_systemd(scratch: &Path) -> bool {
         && which("systemd-run").is_some()
         && which("systemctl").is_some()
         && fs::metadata(scratch).map(|m| m.uid() == 0).unwrap_or(false)
+}
+
+/// How long systemd is asked whether it started a unit.
+const ASK_SYSTEMD: Duration = Duration::from_secs(30);
+
+/// Whether systemd started the unit that `systemctl show` says this TEXT
+/// of.  None: it doesn't say, or the unit's start still waits (its job).
+fn unit_started(text: &str) -> Option<bool> {
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('='));
+    match (get("LoadState")?, get("ActiveState")?) {
+        (_, "active" | "activating" | "reloading" | "refreshing" | "deactivating") => Some(true),
+        (_, "failed") | ("not-found", _) => Some(false),
+        (_, "inactive") if matches!(get("Job"), None | Some("" | "0")) => Some(false),
+        _ => None,
+    }
 }
 
 /// `systemd-run`'s arguments for a detached load (holt-json.md, "Stop"):
@@ -739,14 +818,14 @@ impl Sys for RealSys {
         })
     }
 
-    fn start_load(&mut self, c: Cmd, how: How, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, String> {
+    fn start_load(&mut self, c: Cmd, how: How, events: &Path, stderr: &Path) -> Result<Box<dyn Running>, NotStarted> {
         let made = |p: &Path| OpenOptions::new().write(true).create_new(true).mode(0o600).open(p).map_err(|e| format!("{}: {e}", p.display()));
         let out = made(events)?;
         let err = match made(stderr) {
             Ok(f) => f,
             Err(e) => {
                 wipe_file(events);
-                return Err(e);
+                return Err(e.into());
             }
         };
         let ev = Events::open(events, stderr)?;
@@ -755,19 +834,10 @@ impl Sys for RealSys {
             self.n += 1;
             let unit = unit_name(self.n);
             let prog = which("systemd-run").ok_or("systemd-run isn't here")?;
+            let ctl = which("systemctl").ok_or("systemctl isn't here")?;
             let mut r = Cmd::new(&prog, systemd_run_args(&unit, &c, events, stderr));
             r.timeout_ms = 60_000;
-            let mut j = self.start(r);
-            let o = loop {
-                if let Some(o) = j.poll() {
-                    break o;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            };
-            if o.code != Some(0) {
-                let why = o.not_started.clone().unwrap_or_else(|| o.stderr_text().lines().next().unwrap_or("it failed").to_string());
-                return Err(format!("systemd-run: {why}"));
-            }
+            self.start_unit(r, &ctl, &unit, events, ASK_SYSTEMD)?;
             return Ok(Box::new(OtherLoad { ev, unit: Some(unit), status: None, asked: None }));
         }
         let detached = how == How::Detached;
@@ -1285,6 +1355,124 @@ mod tests {
         }
         assert!(!line.contains("--collect"), "a failed unit stays, for its exit status");
         assert!(line.ends_with("--commit"), "load's own arguments last, as given");
+    }
+
+    /// A shell script to run at AT.  A child writes it: a test that forks
+    /// meanwhile would hold it open for writing, and it couldn't be run.
+    fn tool(at: &Path, body: &str) {
+        let made = Command::new("/bin/sh").args(["-c", "printf '#!/bin/sh\\n%s\\n' \"$2\" > \"$1\" && chmod 755 \"$1\"", "sh"]).arg(at).arg(body).status().unwrap();
+        assert!(made.success());
+    }
+
+    /// Fakes of systemd-run and systemctl, in shell; systemctl's
+    /// questions, one a line.
+    struct Unit {
+        base: PathBuf,
+        sys: RealSys,
+    }
+
+    const UNIT: &str = "bko-rescue-load-411-1";
+    /// systemd-run gives no answer; it, or systemd, lost the other.
+    const HANGS: &str = "exec sleep 30";
+    const LOST: &str = "echo 'Failed to start transient service unit: Connection timed out' >&2; echo more >&2; exit 1";
+
+    impl Unit {
+        fn new(name: &str) -> Unit {
+            let base = scratch(name);
+            Unit { sys: RealSys::new(base.clone(), base.clone()), base }
+        }
+
+        /// start_unit with RUN and CTL as their bodies, the load having
+        /// written WROTE; systemd-run gets 1 s, systemctl LIMIT_MS.
+        fn start(&mut self, run: &str, ctl: &str, wrote: &str, limit_ms: u64) -> Result<(), NotStarted> {
+            let (at, asked, events) = (self.base.join("systemctl"), self.base.join("asked"), self.base.join("events-1"));
+            let _ = fs::remove_file(&asked);
+            tool(&at, &format!("echo \"$@\" >> {}; {ctl}", asked.display()));
+            fs::write(&events, wrote).unwrap();
+            let mut c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), run.into()]);
+            c.timeout_ms = 1000;
+            self.sys.start_unit(c, &at, UNIT, &events, Duration::from_millis(limit_ms))
+        }
+
+        fn asked(&self) -> Vec<String> {
+            fs::read_to_string(self.base.join("asked")).unwrap_or_default().lines().map(str::to_string).collect()
+        }
+    }
+
+    impl Drop for Unit {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
+
+    /// What `systemctl show` prints of the unit: not in the order asked.
+    fn shown(job: &str, load: &str, active: &str) -> String {
+        format!("printf 'Job={job}\\nLoadState={load}\\nActiveState={active}\\n'")
+    }
+
+    #[test]
+    fn a_unit_systemd_started_without_saying_so_runs() {
+        let mut u = Unit::new("unit-runs");
+        assert_eq!(u.start("exit 0", "exit 1", "", 5000), Ok(()));
+        assert!(u.asked().is_empty(), "systemd-run said so: no question");
+        for run in [HANGS, LOST, "kill -9 $$"] {
+            assert_eq!(u.start(run, &shown("", "loaded", "active"), "", 5000), Ok(()), "{run}");
+            assert_eq!(u.asked(), [format!("show --property=LoadState,ActiveState,Job {UNIT}")], "{run}");
+        }
+        for state in ["activating", "reloading", "refreshing", "deactivating"] {
+            assert_eq!(u.start(LOST, &shown("", "loaded", state), "", 5000), Ok(()), "{state}");
+        }
+        // Its start waits for its turn; then no answer; then it runs.
+        let n = u.base.join("n");
+        let turns = format!(
+            "echo >> {n}; case $(wc -l < {n} | tr -d ' ') in 1) {};; 2) exit 1;; *) {};; esac",
+            shown("1207", "loaded", "inactive"),
+            shown("", "loaded", "active"),
+            n = n.display()
+        );
+        assert_eq!(u.start(LOST, &turns, "", 20_000), Ok(()));
+        assert_eq!(u.asked().len(), 3);
+    }
+
+    #[test]
+    fn a_unit_that_isnt_there_or_failed_didnt_start() {
+        let mut u = Unit::new("unit-no");
+        let no = |why: &str| Err(NotStarted::No(format!("systemd-run: {why}")));
+        let gone = shown("", "not-found", "inactive");
+        assert_eq!(u.start(LOST, &gone, "", 5000), no("Failed to start transient service unit: Connection timed out"));
+        assert_eq!(u.start("exit 1", &gone, "", 5000), no("it failed"));
+        assert_eq!(u.start(HANGS, &gone, "", 5000), no("no answer in 1 s"));
+        for state in ["failed", "inactive"] {
+            assert_eq!(u.start("exit 1", &shown("", "loaded", state), "", 5000), no("it failed"), "{state}");
+        }
+        // One that ran, and ended before the question: what it wrote says
+        // how, as any load's.
+        for (load, state) in [("not-found", "inactive"), ("loaded", "failed")] {
+            assert_eq!(u.start(LOST, &shown("", load, state), "{\"event\":\"start\"}\n", 5000), Ok(()), "{state}");
+        }
+        // systemd-run itself couldn't be run: nothing to ask about.
+        let _ = fs::remove_file(u.base.join("asked"));
+        let r = u.sys.start_unit(Cmd::new(&u.base.join("none"), Vec::new()), &u.base.join("systemctl"), UNIT, &u.base.join("events-1"), Duration::from_secs(5));
+        assert!(matches!(&r, Err(NotStarted::No(why)) if why.starts_with("systemd-run: ")), "{r:?}");
+        assert!(u.asked().is_empty());
+    }
+
+    #[test]
+    fn a_unit_systemd_says_nothing_of_may_run() {
+        let mut u = Unit::new("unit-unsure");
+        let unsure = |why: &str| Err(NotStarted::Unsure { unit: UNIT.into(), why: why.into() });
+        let queued = shown("1207", "loaded", "inactive");
+        for ctl in ["exit 1", "echo Access denied", "exec sleep 30", queued.as_str()] {
+            let t0 = Instant::now();
+            assert_eq!(u.start(LOST, ctl, "", 500), unsure("Failed to start transient service unit: Connection timed out"), "{ctl}");
+            assert!(t0.elapsed() < Duration::from_secs(20), "{ctl}: {:?}", t0.elapsed());
+        }
+        assert_eq!(u.start(HANGS, "exit 1", "", 500), unsure("no answer in 1 s"));
+        // No systemctl at all.
+        let mut c = Cmd::new(Path::new("/bin/sh"), vec!["-c".into(), "exit 1".into()]);
+        c.timeout_ms = 1000;
+        let r = u.sys.start_unit(c, &u.base.join("none"), UNIT, &u.base.join("events-1"), Duration::from_millis(100));
+        assert_eq!(r, unsure("it failed"));
     }
 
     #[test]

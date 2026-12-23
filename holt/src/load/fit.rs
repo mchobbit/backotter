@@ -310,6 +310,9 @@ pub struct Fit {
     pub notes: Notes,
     /// Source disks whose table now ends where the target does, so the GPT
     /// backup header and last usable LBA go there (commands' `same_size`).
+    /// One whose fit is refused on a bigger target too: nothing is written
+    /// there, but what else the plan says of its table is of one that ends
+    /// where that target does.
     pub new_end: Vec<String>,
     pub disks: Vec<DiskFit>,
 }
@@ -553,7 +556,12 @@ pub fn fit_each(v: &Value, targets: &[(Target, By)]) -> Fit {
     let mut out = v.clone();
     for (t, by) in targets {
         match one_by(v, t, *by) {
-            Err(problems) => f.problems.extend(problems),
+            Err(problems) => {
+                f.problems.extend(problems);
+                if t.size_bytes > source_size(v, &t.disk) {
+                    f.new_end.push(t.disk.clone());
+                }
+            }
             Ok(Outcome::Same) => {}
             Ok(Outcome::Unused(note)) => {
                 f.new_end.push(t.disk.clone());

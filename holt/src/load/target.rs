@@ -507,7 +507,9 @@ pub struct Mapping {
     pub pairs: Vec<(String, String)>,
     /// Source disks whose table ends where the target does, not where the
     /// source's did, so a GPT's backup header and last usable LBA go there:
-    /// a bigger target, or one --fit-largest sized the table to.
+    /// a bigger target, or one --fit-largest sized the table to.  A bigger
+    /// target the plan refuses (held, in use, a fit that can't be made) is
+    /// one too.
     pub bigger: Vec<String>,
     pub problems: Problems,
     pub notes: Notes,
@@ -2751,6 +2753,14 @@ fn check_target(
             .with("disk", &src.name)
             .with("target", &t.b.name)
     };
+    // Before anything below refuses the target and returns: what else the
+    // plan says of its table (sizes::past_target), and the script it shows,
+    // are those of a table that ends where this target does
+    // (`Mapping::new_end`).
+    let bigger = t.b.size_bytes > src.size_bytes && opts.fit_by(&src.name).is_none();
+    if bigger {
+        m.bigger.push(src.name.clone());
+    }
     if t.boot_medium {
         m.problems.push(about(
             ProblemCode::BootDisk,
@@ -2876,7 +2886,7 @@ fn check_target(
             .with("contents", t.signatures.clone()),
         );
     }
-    if t.b.size_bytes > src.size_bytes && opts.fit_by(&src.name).is_none() {
+    if bigger {
         m.notes.push(
             Note::new(
                 NoteCode::TargetBigger,
@@ -2889,7 +2899,6 @@ fn check_target(
             .with("target", &t.b.name)
             .with("bytes", t.b.size_bytes - src.size_bytes),
         );
-        m.bigger.push(src.name.clone());
     }
 }
 
@@ -5347,6 +5356,101 @@ mod tests {
             .problems
             .join("\n");
         assert!(p.contains("the target is in use (vdb2 is mounted at /mnt/old; vdb2 is held by dm-0, dm-1); refused even with --erase"), "{p}");
+    }
+
+    /// A target bigger than its source is one for the whole plan, whatever
+    /// refuses it first: held, in use, the running system's own, or a fit
+    /// that can't be made (og2 review 2026-12-23).  Such a target was taken
+    /// for one of the source's size, so a damaged dump's partition a sector
+    /// past its last usable LBA, which the target's table takes, was called
+    /// past that table's end too, and the partition stage's script was
+    /// shown with the source's end.  On a target of the source's size, held
+    /// or not, that problem is real, and stays.
+    #[test]
+    fn a_refused_target_that_is_bigger_is_planned_as_bigger() {
+        // The corpus's arm64-grub-shim: vda 64 MiB, its GPT's last usable
+        // LBA 131038, and vda2 here to sector 131039.
+        let mut text = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/corpus/arm64-grub-shim/src.json"
+        ))
+        .to_string();
+        for (from, to) in [
+            ("\"sectors\": 57311,", "\"sectors\": 57312,"),
+            ("\"end_lba\": 131038,", "\"end_lba\": 131039,"),
+            ("\"size_bytes\": 29343232,", "\"size_bytes\": 29343744,"),
+        ] {
+            assert_eq!(text.matches(from).count(), 1, "{from}");
+            text = text.replace(from, to);
+        }
+        let l = Layout::from_json(crate::json::parse(&text).unwrap()).unwrap();
+        // SECTORS of vdb and of sda (the boot medium); vdb2 held by dm-0
+        // and dm-1 where HELD; mounts as MOUNTS gives them.
+        let rescue = |sectors: u64, held: bool, mounts: &str| {
+            let t = tree();
+            for d in ["vdb", "sda"] {
+                t.file(&format!("/sys/block/{d}/size"), format!("{sectors}\n"));
+            }
+            if held {
+                old_vg0(&t);
+            }
+            t.file("/proc/self/mountinfo", mounts);
+            t
+        };
+        // The problems, the source disks whose table ends where the target
+        // does, and the script the partition stage has for vda.
+        let plan = |t: &Tree, a: &[&str]| {
+            let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+            let o = opts(a);
+            let p = prepare(&l, &o, &s);
+            let b = super::super::commands::build(&p.layout, &o, &p.mapping);
+            let script = b
+                .stage(Stage::Partition)
+                .iter()
+                .find(|c| c.argv.first().is_some_and(|x| x == "sfdisk") && c.stdin.is_some())
+                .and_then(|c| c.stdin.clone())
+                .unwrap_or_else(|| panic!("{a:?}: no sfdisk script"));
+            (p.mapping.problems.clone(), p.mapping.bigger.clone(), script)
+        };
+        const SAME: u64 = 131_072;
+        const MORE: u64 = SAME + 2048;
+        let old = "30 1 253:18 / /mnt/old rw - ext4 /dev/vdb2 rw\n";
+        let root = "30 1 253:16 / / rw - ext4 /dev/vdb rw\n";
+        // What load does on the bigger target once nothing refuses it.
+        let (none, bigger, script) = plan(&rescue(MORE, true, ""), &["--map", "vda=vdb", "--erase", "vdb"]);
+        assert!(none.is_empty(), "{none:?}");
+        assert_eq!(bigger, ["vda"]);
+        assert!(!script.contains("last-lba"), "{script}");
+        let cases: &[(&str, Tree, &[&str], ProblemCode)] = &[
+            ("held", rescue(MORE, true, ""), &["--map", "vda=vdb"], ProblemCode::Held),
+            ("mounted", rescue(MORE, true, old), &["--map", "vda=vdb", "--erase", "vdb"], ProblemCode::InUse),
+            ("the running /", rescue(MORE, false, root), &["--map", "vda=vdb", "--erase", "vdb"], ProblemCode::RunningRoot),
+            ("the boot medium", rescue(MORE, false, ""), &["--map", "vda=sda", "--erase", "sda"], ProblemCode::BootDisk),
+            ("no LV to grow", rescue(MORE, false, ""), &["--map", "vda=vdb", "--fit", "vda=fill-lv"], ProblemCode::FitRefused),
+        ];
+        for (what, t, a, code) in cases {
+            let (p, bigger, shown) = plan(t, a);
+            assert_eq!(p.0.iter().map(|p| p.code).collect::<Vec<_>>(), [*code], "{what}: {p:?}");
+            assert_eq!(bigger, ["vda"], "{what}");
+            assert_eq!(
+                shown.replace("/dev/sda", "/dev/vdb"),
+                script,
+                "{what}: not the script that would run"
+            );
+        }
+        // The source's size: sfdisk would refuse the table there.
+        for (held, code) in [(true, Some(ProblemCode::Held)), (false, None)] {
+            let (p, bigger, shown) = plan(&rescue(SAME, held, ""), &["--map", "vda=vdb"]);
+            let want: Vec<ProblemCode> = code.into_iter().chain([ProblemCode::LayoutInconsistent]).collect();
+            assert_eq!(p.0.iter().map(|p| p.code).collect::<Vec<_>>(), want, "{p:?}");
+            let last = p.0.last().unwrap();
+            assert_eq!((last.str_field("disk"), last.str_field("dev")), (Some("vda"), Some("vda2")));
+            assert!(
+                last.contains("end past the last its GPT can use here (sector 131038, the dump's last usable LBA, which a target of the source's size keeps)"),
+                "{last}"
+            );
+            assert!(bigger.is_empty() && shown.contains("last-lba: 131038\n"), "{bigger:?}\n{shown}");
+        }
     }
 
     /// An MBR with the sample layout's signature and PARTS (slot, start,

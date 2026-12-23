@@ -1011,6 +1011,41 @@ fn with_partitions(layout: &str, parts: &str) -> String {
     v.compact()
 }
 
+/// QA 10: setup notes in config.json that it asked about all a run looks
+/// for, so a run refuses what it doesn't find there (`Config::asked_all`).
+/// Without the tools: a script answers what setup asks of them.
+#[test]
+fn config_says_what_setup_asked_about() {
+    let tmp = TempDir::new("bkob-asked");
+    let tp = tmp.path();
+    let made = tp.join("made");
+    let script = format!(
+        r#"#!/bin/sh
+for a; do
+	case $a in
+	--version) echo 'rustic 0.11.4+backotter.8'; exit ;;
+	--help) echo '--add-file'; exit ;;
+	init) : >'{0}'; exit ;;
+	config)
+		[ -e '{0}' ] && echo '{{"version": 2, "id": "{1}"}}' && exit
+		echo 'No repository config file found' >&2
+		;;
+	snapshots) echo '[]'; exit ;;
+	esac
+done
+exit 1
+"#,
+        made.display(),
+        "5".repeat(64)
+    );
+    let tools = tp.join("tools");
+    write(&tools, script.as_bytes());
+    let mut t = machine(tp, &tools, &tools);
+    let plain = answers(tp, "plain", r#", "recovery_key": false"#);
+    set_up(&mut t, &plain, false).0.unwrap();
+    assert!(config(&t).asked_all);
+}
+
 /// QA 22: Windows on the system disk, which nothing mounts.  Setup refuses
 /// it, by name, until the answers leave it out; a run then says it each
 /// time and saves the rest.

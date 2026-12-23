@@ -353,7 +353,8 @@ on the hosts; full commands in each script's header):
   multi-device btrfs is in scope (D2).
 - Take LUKS names from crypttab, else `cryptdm=`, `rd.luks.name=`,
   `luks.name=`, Arch's `cryptdevice=` (grub defaults, kernel cmdline,
-  loader entries, grub.cfg), else `luks-<UUID>`; alpine has no crypttab.
+  loader entries, grub.cfg, then limine.conf and /etc/default/limine), else
+  `luks-<UUID>`; alpine has no crypttab.
   `cryptdevice=` and `cryptroot=` may give the device by any tag or path,
   and mean the volume `/` is on.
   Reopening costs 2-3 s of KDF a LUKS2 volume; the key stays in RAM.
@@ -567,7 +568,9 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
 - `source open` and `close` hold a lock (`source.json.lock`) for their
   whole run; one meeting the other's is `busy`.
 - Names: when the root names no mapping, the installed system's /boot,
-  /efi and /boot/efi are probed for loader entries and grub.cfg.  A line
+  /efi and /boot/efi are probed for loader entries, grub.cfg and
+  limine.conf (Limine's lines name mappings only; they don't choose the
+  btrfs root, and give way to the other loaders').  A line
   with the volume's UUID goes before any other, in whichever file; one that
   is a comment counts only where fstab uses its name, or when nothing else
   names the volume.  `cryptdevice=` and `cryptroot=` with another tag or a

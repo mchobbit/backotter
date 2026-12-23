@@ -5474,7 +5474,10 @@ fn two_luks(files: &[(&str, &str)], esp: &[(&str, &str)]) -> String {
     let mut f = Fake::new()
         .exact(&lsblk_key(&[]), Out::text(&bare))
         .exact(&disks, Out::text(&bare))
-        .words(&["luksDump", "--dump-json-metadata"], Out::text(luks_json()))
+        .words(
+            &["luksDump", "--dump-json-metadata"],
+            Out::text(luks_json()),
+        )
         .words(&["cryptsetup", "open"], Out::text(""))
         .on(
             &["cryptsetup", "close"],
@@ -5595,7 +5598,10 @@ fn a_leftover_cryptdevice_line_leaves_the_name_told_by_uuid() {
     assert_eq!(not_as("cryptroot, luks-L2", &cases), Vec::<String>::new());
     // A commented path names nothing.
     let path = "#GRUB_CMDLINE_LINUX=\"cryptdevice=/dev/vdb2:cryptroot\"";
-    assert_eq!(not_as("fstab_device_missing", &[(path, "")]), Vec::<String>::new());
+    assert_eq!(
+        not_as("fstab_device_missing", &[(path, "")]),
+        Vec::<String>::new()
+    );
     // A commented UUID does when nothing else names the volume, or when
     // fstab uses its name.
     let by_uuid = by_uuid.replace("old", "cryptroot");
@@ -5611,7 +5617,9 @@ fn a_leftover_cryptdevice_line_renames_no_volume_that_is_luks_uuid() {
     let stale = "GRUB_CMDLINE_LINUX=\"cryptdevice=/dev/vdb2:old\"\n";
     let grub = ("etc/default/grub", stale);
     // fstab has it as luks-UUID, or the loader entry opens it as that.
-    let fstab = format!("/dev/mapper/luks-{L1} / ext4 defaults 0 1\nUUID=D2 /srv/data ext4 defaults 0 2\nUUID=E1 /efi vfat defaults 0 2\n");
+    let fstab = format!(
+        "/dev/mapper/luks-{L1} / ext4 defaults 0 1\nUUID=D2 /srv/data ext4 defaults 0 2\nUUID=E1 /efi vfat defaults 0 2\n"
+    );
     let same = "luks-L1, luks-L2";
     assert_eq!(two_luks(&[grub, ("etc/fstab", &fstab)], &[]), same);
     let fstab = fstab.replace(&format!("/dev/mapper/luks-{L1}"), "UUID=R1");
@@ -5654,6 +5662,43 @@ fn one_name_goes_to_no_two_volumes() {
         ("etc/fstab", fstab),
     ];
     assert_eq!(two_luks(&files, &[]), "luks-L1, data");
+}
+
+#[test]
+fn limine_s_command_lines_name_the_mapping_too() {
+    let default = |o: &str| format!("KERNEL_CMDLINE[default]=\"quiet {o} rw\"\n");
+    let conf = |o: &str| format!("timeout: 3\n/Arch\n    protocol: linux\n    cmdline: {o} rw\n");
+    let tag = "cryptdevice=PARTUUID=part-1:cryptroot";
+    let path = "cryptdevice=/dev/vda2:cryptroot";
+    let uuid = format!("rd.luks.name={L1}=cryptroot");
+    // In the root, its own /boot included, and on the ESP.
+    for (root, esp, text) in [
+        ("etc/default/limine", "", default(tag)),
+        ("boot/limine.conf", "", conf(path)),
+        ("boot/limine/limine.conf", "", conf(&uuid)),
+        ("", "limine.conf", conf(&uuid)),
+        ("", "limine/limine.conf", conf(tag)),
+        ("", "EFI/arch-limine/limine.conf", conf(path)),
+    ] {
+        let got = two_luks(&[(root, &text)], &[(esp, &text)]);
+        assert_eq!(got, "cryptroot, luks-L2", "{root}{esp}");
+    }
+    // One left over, or a comment in it, changes nothing.
+    let old = conf(&format!("cryptdevice=UUID={L1}:old"));
+    let entry = format!("title Arch\noptions {uuid} rw\n");
+    let esp = [
+        ("limine.conf", old.as_str()),
+        ("loader/entries/arch.conf", &entry),
+    ];
+    assert_eq!(two_luks(&[], &esp), "cryptroot, luks-L2");
+    let fstab = "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /efi vfat defaults 0 2\nUUID=D2 /srv/data ext4 defaults 0 2\n";
+    let grub = format!("GRUB_CMDLINE_LINUX=\"rd.luks.uuid={L1}\"\n");
+    let files = [("etc/fstab", fstab), ("etc/default/grub", &grub)];
+    let comment = old.replace("    cmdline", "    #cmdline");
+    for (files, text) in [(&files[..], &old), (&files[..1], &comment)] {
+        let got = two_luks(files, &[("limine.conf", text)]);
+        assert_eq!(got, "luks-L1, luks-L2", "{text}");
+    }
 }
 
 #[test]

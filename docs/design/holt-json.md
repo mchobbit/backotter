@@ -1614,9 +1614,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   another, such as an nspawn machine, is its content); two are
   `two_roots`.  The names are read from the root, and from the
   installed system's /boot, /efi and /boot/efi (loader entries,
-  grub.cfg) when the root doesn't name a mapping.  A kernel command line
-  names a LUKS volume by its UUID, or, by another tag or a path
-  (`cryptdevice=`, `cryptroot=`), the one `/` is on.  When the installed
+  grub.cfg, limine.conf) when the root doesn't name a mapping.  A kernel
+  command line names a LUKS volume by its UUID, or, by another tag or a
+  path (`cryptdevice=`, `cryptroot=`), the one `/` is on.  When the installed
   system's crypttab, mdadm.conf or kernel command line names a mapping or array
   otherwise, everything is closed and opened again under those names, so
   that a dump sees what the system sees.  Then the rest by fstab (devices

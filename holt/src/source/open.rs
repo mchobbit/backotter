@@ -3743,7 +3743,7 @@ impl<'a> Opener<'a> {
         for p in &from {
             let dir = at(p);
             texts.extend(self.own_boot_texts(&dir));
-            texts.extend(self.boot_texts_in(&dir, &mut seen)?);
+            texts.extend(self.boot_texts_in(&dir, &mut seen)?.0);
         }
         let mut named: Vec<(u64, String, bool)> = Vec::new();
         let mut rootless: BTreeSet<String> = BTreeSet::new();
@@ -3878,6 +3878,26 @@ impl<'a> Opener<'a> {
             }
         }
         files.iter().filter_map(|f| self.read_in(dir, f)).collect()
+    }
+
+    /// Limine's command lines, without the comments, in the boot directory
+    /// BOOT ("" or with its `/`) under DIR: limine.conf at the top, in
+    /// limine/, or beside the EFI binary.
+    fn limine_texts(&self, dir: &str, boot: &str) -> Vec<String> {
+        let mut files = vec![
+            format!("{boot}limine.conf"),
+            format!("{boot}limine/limine.conf"),
+        ];
+        let efi = format!("{boot}EFI");
+        if let Some(d) = self.in_root(dir, &efi) {
+            let conf = |e: &String| format!("{efi}/{e}/limine.conf");
+            files.extend(self.h.list(&d).iter().map(conf));
+        }
+        files
+            .iter()
+            .filter_map(|f| self.read_in(dir, f))
+            .map(|t| parse::uncommented(&t))
+            .collect()
     }
 
     /// `ABRoot` (Vanilla OS): the present root's label from `vos-boot`'s
@@ -4186,7 +4206,8 @@ impl<'a> Opener<'a> {
     /// CRYPTTAB doesn't name, for `names_luks`; one with none is left as
     /// `luks-UUID`.  A volume's UUID tells it here as there, so a line with
     /// it goes before any other, in whichever file.  Such a line that is a
-    /// comment counts where fstab uses its name, else last of all.
+    /// comment counts where fstab uses its name, else last of all.  Limine's
+    /// files are for the volumes that the others don't name.
     fn cmdline_names(&mut self, crypttab: &[crate::mounts::CrypttabEntry]) -> R<()> {
         let alt = self.o.altroot.clone();
         let fstab = self.mounted.as_ref().map(|r| self.fstab_text(r));
@@ -4201,15 +4222,22 @@ impl<'a> Opener<'a> {
                 .find_map(|t| parse::cmdline_luks_name(t, uuid).filter(|n| safe_dev_name(n)))
         };
         let mut texts = self.own_boot_texts(&alt);
+        let limine = self.read_in(&alt, "etc/default/limine");
+        let mut limine: Vec<String> = limine.iter().map(|t| parse::uncommented(t)).collect();
+        limine.extend(self.limine_texts(&alt, "boot/"));
         let mut bare = Vec::new();
-        for pass in 0..2 {
+        for pass in 0..3 {
+            if pass > 0 && self.unnamed().is_empty() {
+                break;
+            }
             if pass == 1 {
-                if self.unnamed().is_empty() {
-                    break;
-                }
                 // systemd-boot's entries are on the ESP or XBOOTLDR, grub's
                 // config on /boot: separate filesystems, not mounted yet.
-                texts.extend(self.boot_texts()?);
+                let (others, more) = self.boot_texts()?;
+                texts.extend(others);
+                limine.extend(more);
+            } else if pass == 2 {
+                texts.append(&mut limine);
             }
             bare = texts.iter().map(|t| parse::uncommented(t)).collect();
             for l in self.unnamed() {
@@ -4218,12 +4246,12 @@ impl<'a> Opener<'a> {
                     self.names_luks.insert(l.uuid, n);
                 }
             }
-        }
-        for l in self.unnamed() {
-            let map = format!("/dev/mapper/{}", l.name);
-            let so = |t: &String| t.contains(&map) || parse::cmdline_luks_unnamed(t, &l.uuid);
-            if uses(&l.name) || bare.iter().any(so) {
-                self.names_luks.insert(l.uuid, l.name);
+            for l in self.unnamed().into_iter().filter(|_| pass > 0) {
+                let map = format!("/dev/mapper/{}", l.name);
+                let so = |t: &String| t.contains(&map) || parse::cmdline_luks_unnamed(t, &l.uuid);
+                if uses(&l.name) || bare.iter().any(so) {
+                    self.names_luks.insert(l.uuid, l.name);
+                }
             }
         }
         if let Some((uuid, n)) = self.root_name(&bare, crypttab) {
@@ -4325,9 +4353,9 @@ impl<'a> Opener<'a> {
     }
 
     /// The kernel command lines on the installed system's /boot, /efi and
-    /// /boot/efi filesystems (loader entries, grub.cfg), each mounted
-    /// read-only at the probe directory for the look.
-    fn boot_texts(&mut self) -> R<Vec<String>> {
+    /// /boot/efi filesystems (loader entries, grub.cfg), and Limine's there,
+    /// each mounted read-only at the probe directory for the look.
+    fn boot_texts(&mut self) -> R<(Vec<String>, Vec<String>)> {
         let alt = self.o.altroot.clone();
         self.boot_texts_in(&alt, &mut BTreeSet::new())
     }
@@ -4335,10 +4363,14 @@ impl<'a> Opener<'a> {
     /// `boot_texts` for the installed system at DIR (its fstab names the
     /// filesystems), each device once: those in SEEN are passed over, and
     /// those looked at are added.
-    fn boot_texts_in(&mut self, dir: &str, seen: &mut BTreeSet<String>) -> R<Vec<String>> {
+    fn boot_texts_in(
+        &mut self,
+        dir: &str,
+        seen: &mut BTreeSet<String>,
+    ) -> R<(Vec<String>, Vec<String>)> {
         let fstab = self.read_in(dir, "etc/fstab").unwrap_or_default();
         let probe = self.probe_dir();
-        let mut out = Vec::new();
+        let (mut out, mut limine) = (Vec::new(), Vec::new());
         for e in crate::mounts::parse_fstab(&fstab) {
             if !matches!(e.file.as_str(), "/boot" | "/efi" | "/boot/efi") {
                 continue;
@@ -4380,12 +4412,14 @@ impl<'a> Opener<'a> {
                             }
                         }
                     }
-                    t
+                    (t, s.limine_texts(&probe, ""))
                 },
             )?;
-            out.extend(got.unwrap_or_default());
+            let (texts, more) = got.unwrap_or_default();
+            out.extend(texts);
+            limine.extend(more);
         }
-        Ok(out)
+        Ok((out, limine))
     }
 
     /// The device of ours an fstab or crypttab SPEC names.

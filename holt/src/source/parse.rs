@@ -862,7 +862,8 @@ pub fn uncommented(text: &str) -> String {
 /// dracut takes that name too, and a UUID's first characters.
 pub fn cmdline_luks_unnamed(text: &str, uuid: &str) -> bool {
     text.split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
-        .filter_map(|w| w.strip_prefix("rd.").unwrap_or(w).strip_prefix("luks.uuid="))
+        .map(|w| w.strip_prefix("rd.").unwrap_or(w))
+        .filter_map(|w| w.strip_prefix("luks.uuid="))
         .map(|u| norm_uuid(u.strip_prefix("luks-").unwrap_or(u)))
         .any(|u| !u.is_empty() && norm_uuid(uuid).starts_with(&u))
 }

@@ -149,36 +149,31 @@ PY_SELFDIR_RX = re.compile(r"^\s*([A-Za-z_]\w*)\s*=\s*(?:os\.path\.dirname\(os\.
 PY_JOIN_RX = re.compile(r"(?:\b([A-Za-z_]\w*)\s*/\s*[\"']([A-Za-z0-9_.+-]+)[\"']|os\.path\.join\(\s*([A-Za-z_]\w*)\s*,\s*[\"']([A-Za-z0-9_./+-]+)[\"'])")
 PY_IMPORT_RX = re.compile(r"^\s*(?:from\s+([A-Za-z_][\w.]*)\s+import\b|import\s+([A-Za-z_][\w.,\s]*?)(?:\s+as\s+\w+)?\s*(?:#.*)?$)")
 HEREDOC_RX = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1")
+BKO_RX = re.compile(r"\$\{(BKO_TESTVM|BKO_WORK):-")
 
 
 def strip_bko_testvm(line):
     """${BKO_TESTVM:-...} (braces balanced) -> @TESTVM@; ${BKO_WORK:-...} -> @WORK@;
     ~/backotter-work and $HOME/backotter-work -> @WORK@."""
-    out, i = [], 0
-    while i < len(line):
-        m = re.match(r"\$\{(BKO_TESTVM|BKO_WORK):-", line[i:])
-        if m:
-            depth, j = 1, i + len(m.group(0))
-            while j < len(line) and depth:
-                depth += {"{": 1, "}": -1}.get(line[j], 0)
-                j += 1
-            out.append(TESTVM if m.group(1) == "BKO_TESTVM" else WORK)
-            i = j
-            continue
-        out.append(line[i])
-        i += 1
-    s = "".join(out)
+    out, i, m = [], 0, BKO_RX.search(line)
+    while m:
+        depth, j = 1, m.end()
+        while j < len(line) and depth:
+            depth += {"{": 1, "}": -1}.get(line[j], 0)
+            j += 1
+        out += [line[i:m.start()], TESTVM if m.group(1) == "BKO_TESTVM" else WORK]
+        i, m = j, BKO_RX.search(line, j)
+    s = "".join(out) + line[i:]
     s = re.sub(r"(?:\$HOME|\$\{HOME\}|~)/backotter-work(?=[/\"'\s;]|$)", WORK, s)
     return s
 
 
 class Script:
-    """One file's references: (repo path or glob, how, line number)."""
+    """One file's references: (repo path or glob, how, line number).  FILES: a set."""
 
     def __init__(self, path, files):
         self.path = path
         self.files = files
-        self.fileset = set(files)
         self.dir = os.path.dirname(path)
         self.vars = {}
         self.refs = []
@@ -350,26 +345,40 @@ class Script:
                     top = mod.split(".")[0]
                     for d in (self.dir, COMPARE):
                         cand = f"{d}/{top}.py"
-                        if cand in self.fileset:
+                        if cand in self.files:
                             self.add(cand, "import", n)
                             self.follow.append(cand)
                             break
 
 
-def closure(start, files, stop=()):
+class Scripts(dict):
+    """{path: its Script} over the tree's FILES, each read once, when it is first asked for: a
+    spec's entries share their scripts, and reading them again for every entry was nearly all of
+    guest/spec.json's check (3,665 reads, 47 s of CPU, 2026-12-23)."""
+
+    def __init__(self, files):
+        super().__init__()
+        self.files = set(files)
+        self.dirs = {f.rsplit("/", i)[0] for f in files for i in range(1, f.count("/") + 1)}
+
+    def __missing__(self, path):
+        self[path] = s = Script(path, self.files)
+        return s
+
+
+def closure(start, scripts, stop=()):
     """Every reference reachable from START, following the repo scripts it names
-    (source chains, scripts it runs or copies, Python imports), the files in STOP
-    (plumbing) left unfollowed.  {path: [(from, line, how)]}, and the dynamic ones.
-    A directory named on its own (C=.../compare) is no reference."""
-    fileset = set(files)
-    dirs = {f.rsplit("/", i)[0] for f in files for i in range(1, f.count("/") + 1)}
+    (source chains, scripts it runs or copies, Python imports; SCRIPTS: a Scripts),
+    the files in STOP (plumbing) left unfollowed.  {path: [(from, line, how)]}, and
+    the dynamic ones.  A directory named on its own (C=.../compare) is no reference."""
+    fileset, dirs = scripts.files, scripts.dirs
     seen, todo, refs, dyn = set(), [start], {}, {}
     while todo:
         p = todo.pop()
         if p in seen:
             continue
         seen.add(p)
-        s = Script(p, files)
+        s = scripts[p]
         for path, how, n in s.refs:
             if how == "dyn":
                 dyn.setdefault(path, []).append((p, n))
@@ -549,7 +558,8 @@ def check_stic(files, path=MANIFESTS, out=None):
     data = load_json(path)
     entries = spec_entries(data)
     drive, guests, specs = drive_specs()
-    plumbing, pdead = listed_paths(data.get("plumbing"), set(files))
+    scripts, fileset = Scripts(files), set(files)
+    plumbing, pdead = listed_paths(data.get("plumbing"), fileset)
     errs += [f"{path}: plumbing {p}: no such file" for p in pdead]
     stop = set(plumbing)
     for g in guests:
@@ -569,8 +579,8 @@ def check_stic(files, path=MANIFESTS, out=None):
         e = merged_entry(data, g, path)
         sub = lambda xs: [subst(x, g) for x in (xs or [])]
         harness, judge = sub(e.get("harness")), sub(e.get("judge"))
-        hset, hdead = listed_paths(harness, set(files))
-        jset, jdead = listed_paths(judge, set(files))
+        hset, hdead = listed_paths(harness, fileset)
+        jset, jdead = listed_paths(judge, fileset)
         errs += [f"{g}: harness {p}: matches no file" for p in hdead]
         errs += [f"{g}: judge {p}: matches no file" for p in jdead]
         globs = [x for x in harness + judge if isinstance(x, str) and is_glob(x)]
@@ -597,11 +607,11 @@ def check_stic(files, path=MANIFESTS, out=None):
             if p not in hin:
                 errs.append(f"{g}: made {p} isn't one of its host inputs (xguest host:PATH or host_inputs)")
         # references
-        refs, dyn = closure(f"{STIC}/{g}/check.sh", files, stop)
+        refs, dyn = closure(f"{STIC}/{g}/check.sh", scripts, stop)
         for p, where in sorted(refs.items()):
             if p in stop:
                 continue
-            if p not in set(files):
+            if p not in fileset:
                 # A script that runs in the guest names its own copies there
                 # (extras.sh's $here/rt-common.sh is /root/rt-common.sh): a note.
                 if not p.startswith(f"{STIC}/{g}/"):
@@ -712,7 +722,7 @@ def check_spec(path, files):
     plumbing, pdead = listed_paths(data.get("plumbing"), fileset)
     errs += [f"{path}: plumbing {p}: no such file" for p in pdead]
     entries = spec_entries(data)
-    done = set()
+    scripts, done = Scripts(files), set()
     for kn, kd in sorted((data.get("kinds") or {}).items()):
         plats = sorted({(lambda m: m.get("plat") or m.get("platform") or "linux")(merged_entry(data, n, path))
                         for n, own in entries.items() if own.get("kind") == kn})
@@ -772,7 +782,7 @@ def check_spec(path, files):
         else:
             starts = sorted(p for p in have if is_script(p))
         for st in starts:
-            refs, _dyn = closure(st, files, plumbing)
+            refs, _dyn = closure(st, scripts, plumbing)
             for p, where in sorted(refs.items()):
                 if p in plumbing or p in cond:
                     continue
@@ -876,7 +886,7 @@ def main(argv=None):
             stop, _ = listed_paths(load_json(MANIFESTS).get("plumbing"), set(files))
         except (OSError, ValueError):
             pass
-        refs, dyn = closure(f"{STIC}/{a.suggest}/check.sh", files, stop)
+        refs, dyn = closure(f"{STIC}/{a.suggest}/check.sh", Scripts(files), stop)
         for p, where in sorted(refs.items()):
             tag = "plumbing" if p in stop else "missing" if p not in set(files) else ""
             print(f"{p}\t{where[0][0]}:{where[0][1]}\t{tag}")

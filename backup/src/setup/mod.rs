@@ -975,6 +975,7 @@ fn steps(
     if !token_only.is_empty() {
         return Err(decide::token_only_stop(&token_only));
     }
+    let layout = tree::blank::marked(layout, &mut |dev| h.blank(dev));
     let stays = leave_out_uncovered(
         &layout,
         target_uuid.as_deref(),
@@ -1537,6 +1538,7 @@ fn steps(
         repository_id: cfg_id.clone(),
         disks: rec.ids.clone(),
         left_out: rec.left_out.clone(),
+        asked_all: true,
         excludes,
         hooks,
         keyboard_at_setup: Some(keyboard),

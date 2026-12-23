@@ -544,6 +544,10 @@ root).*  Where this section left it open:
   LV, an md array, what is in an open LUKS container, a ZFS volume: a
   virtual machine's disk, as a rule) and a disk with no partition table have
   no name to be left out by: every result says them, and none is refused.
+  Nor is a partition whose first 4 MiB are all zeros (`tree/blank.rs`): it
+  holds nothing, setup doesn't ask about it, and both say so.  Every format keeps
+  its header, superblock or label there, but for some md arrays, GELI and
+  two of a pool's four labels, which bko-holt looks for at the end.
 - What load would refuse (`tree/restorable.rs`, QA 9): load's own plan of
   the layout, each disk its own target, so setup knows of everything load
   can't make (firmware RAID, bcache, an XFS realtime section, an inactive
@@ -627,7 +631,8 @@ root).*  Where this section left it open:
   `partial`, its `partial:N` tag's N, else 0) and the newest one with no
   such tag (`newest_complete`; the text has it only when the newest
   lacks files), the `bko-unchecked` ones,
-  `bko-damaged` tags, the damage mark, each stick against that sequence
+  `bko-damaged` tags, the damage mark, what setup is to be run again for
+  (the last run's `setup_again`), each stick against that sequence
   (`sticks.json`, written since BB10), the timer's next elapse or the cron file's time.  A
   repository it can't open is said with its code; exit 0 whenever it
   could tell, 2 when not set up.  `status --json` is `bko-backup-status`.
@@ -737,6 +742,13 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
      one on no disk of the machine (a network block device, nbd) is said to
      be in no backup (QA 43); one in a file (a loop device) or in memory
      isn't said.
+   Setup asked about all of that when config.json has `asked_all`.  One
+   without it is from before setup asked about partitions with nothing
+   recognised on them and pools that aren't imported, and an update stops
+   no backup that worked: its runs go on without such a one and name it,
+   with what to do ("run `bko-backup setup` again"), in the result (`said`,
+   and `setup_again` by itself), in `status` and to the hooks
+   (`BKO_BACKUP_SETUP_AGAIN`).
    Said in every result, and in setup, but refusing no run, as the files
    are worth saving all the same: the dump's `warnings`, and what load
    would refuse in the layout (above; setup stops on it), as "a restore
@@ -1867,7 +1879,9 @@ What was decided where the text above left it open:
 - The call: no shell; the environment cleared, then `PATH=/usr/local/sbin:
   /usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`, `HOME=/root`,
   `BKO_BACKUP_STAGE` (`pre`/`post`), `BKO_BACKUP_STAMP` (the run's log
-  folder's name; a killed run's for its pending posts); folder `/`;
+  folder's name; a killed run's for its pending posts), and, when setup is
+  to be run again, `BKO_BACKUP_SETUP_AGAIN` (what for, a line each; not for
+  pending posts); folder `/`;
   stdin `/dev/null`; umask 022; no other descriptor; a session of its
   own (its own process group, no controlling terminal), and on Linux
   SIGTERM when bko-backup dies (`PR_SET_PDEATHSIG`).  It runs in

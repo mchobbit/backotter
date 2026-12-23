@@ -1,7 +1,8 @@
 //! `bko-backup status [--json]` (docs/design/bko-backup.md, "CLI", build
 //! step BB7): the last runs' results, what runs now, the newest checked
 //! backup (and the newest complete one when that lacks files), how many
-//! `bko-unchecked` snapshots are kept and why, whether the repository is
+//! `bko-unchecked` snapshots are kept and why, what setup is to be run
+//! again for, whether the repository is
 //! marked damaged, the stick last written against the newest checked
 //! backup, and the next timer.  It takes no lock (a run going on is no
 //! reason not to tell), only asks who holds it, and writes nothing: the
@@ -78,6 +79,23 @@ pub fn run_results(runs: &[store::RunFolder]) -> Vec<RunResult> {
         .collect()
 }
 
+/// What setup is to be run again for: the lines of the newest of RUNS that
+/// looked (`Report::setup_again`).
+pub fn setup_again(runs: &[store::RunFolder]) -> Vec<String> {
+    let told = |(_, doc): &store::RunFolder| {
+        let v = bko_holt::json::parse(std::str::from_utf8(doc.as_deref()?).ok()?).ok()?;
+        let lines = v.get("setup_again")?.as_array()?;
+        Some(
+            lines
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+        )
+    };
+    runs.iter().rev().find_map(told).unwrap_or_default()
+}
+
 /// The code of a run that is going on.
 pub const RUNNING: &str = "running";
 
@@ -133,6 +151,16 @@ fn running(pid: i64) -> Option<Running> {
     })
 }
 
+/// The runs' folders in LOGS.
+fn folders(logs: &Path) -> Vec<store::RunFolder> {
+    if !logs.is_dir() {
+        return Vec::new();
+    }
+    store::Logs::open(logs)
+        .and_then(|l| l.runs())
+        .unwrap_or_default()
+}
+
 /// The last runs' results (LOGS their folders), and what the run lock's
 /// holder does (HOLDER asks for its pid).
 ///
@@ -145,14 +173,7 @@ pub fn last_runs(
     holder: &dyn Fn() -> Option<i64>,
 ) -> (Vec<RunResult>, Option<Running>) {
     let look = || {
-        let mut runs = if logs.is_dir() {
-            store::Logs::open(logs)
-                .and_then(|l| l.runs())
-                .map(|r| run_results(&r))
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+        let mut runs = run_results(&folders(logs));
         let now = holder().and_then(running);
         let going = now.as_ref().and_then(|n| n.run.as_ref());
         for r in &mut runs {
@@ -265,6 +286,8 @@ pub struct Status {
     pub next_run: Option<String>,
     /// The thin LVs read live until setup (state's `lvm-live`).
     pub lvm_live: Vec<state::HeldLv>,
+    /// What setup is to be run again for, as the last run that looked said.
+    pub setup_again: Vec<String>,
 }
 
 /// Whether the damage the state in DIR records stops the runs into the
@@ -339,6 +362,12 @@ pub fn gather(h: &mut dyn SetupHost) -> Result<Status, Stop> {
         sticks: sticks_behind(&st, seq),
         next_run: h.next_run(),
         lvm_live: st.lvm_live.clone(),
+        // (Setup has been run again since when it has asked.)
+        setup_again: if st.config.asked_all {
+            Vec::new()
+        } else {
+            setup_again(&folders(&paths.logs))
+        },
     })
 }
 
@@ -386,6 +415,7 @@ pub fn human(s: &Status) -> String {
             }
         }
     }
+    o.extend(s.setup_again.iter().cloned());
     match &s.backups {
         Ok(b) => {
             o.push(format!("{} snapshot(s) in {}", b.snapshots, b.repository));
@@ -567,6 +597,7 @@ pub fn doc(s: &Status) -> Value {
         .set("damaged", s.damaged_mark)
         .set("sticks", Value::Arr(sticks))
         .set("lvm_live", Value::Arr(lvm_live))
+        .set("setup_again", s.setup_again.clone())
         .set("next_run", opt(&s.next_run))
         .build()
 }
@@ -644,6 +675,7 @@ mod tests {
                 run: "20261221-101500".into(),
                 why: "its data is 90.12% full".into(),
             }],
+            setup_again: vec!["run `bko-backup setup` again: x".into()],
         };
         let h = human(&s);
         assert!(
@@ -661,7 +693,12 @@ mod tests {
             doc(&s).at(&["lvm_live", "0", "lv"]).and_then(Value::as_str),
             Some("vg/srv")
         );
+        assert!(h.contains("\nrun `bko-backup setup` again: x\n"), "{h}");
         let d = doc(&s);
+        assert_eq!(
+            d.at(&["setup_again", "0"]).and_then(Value::as_str),
+            Some("run `bko-backup setup` again: x")
+        );
         assert_eq!(d.get_str("format"), Some("bko-backup-status"));
         assert_eq!(d.get("damaged"), Some(&Value::Bool(true)));
         assert_eq!(d.get("running"), Some(&Value::Null));
@@ -782,6 +819,31 @@ mod tests {
         assert!(damaged(&d, "r2"), "it may be this one's");
     }
 
+    /// QA 2, 10: what setup is to be run again for stays told while runs
+    /// that end before they look follow (the drive isn't plugged in).
+    #[test]
+    fn setup_again_from_the_runs() {
+        use crate::run::report::{Report, run_doc};
+        let run = |again: Option<&[&str]>| {
+            let mut r = Report::default();
+            r.setup_again = again.map(|a| a.iter().map(|l| (*l).to_string()).collect());
+            let doc = run_doc(&r, &Ok(0)).pretty().into_bytes();
+            ("20261221T000000Z".to_string(), Some(doc))
+        };
+        let killed = ("20261222T000000Z".to_string(), None);
+        let (some, none) = (run(Some(&["x", "y"])), run(Some(&[])));
+        for (runs, told) in [
+            (
+                vec![none.clone(), some.clone(), run(None), killed],
+                vec!["x", "y"],
+            ),
+            (vec![some, none], vec![]),
+            (vec![run(None)], vec![]),
+        ] {
+            assert_eq!(setup_again(&runs), told);
+        }
+    }
+
     fn snap(id: &str, t: &str, tags: &[&str], label: &str) -> Snapshot {
         let utc = crate::rustic::parse::utc(t).unwrap();
         Snapshot {
@@ -890,6 +952,7 @@ mod tests {
                 sticks: Vec::new(),
                 next_run: None,
                 lvm_live: Vec::new(),
+                setup_again: Vec::new(),
             }
         };
         let json = |s: &Status, k: &[&str]| doc(s).at(k).cloned();

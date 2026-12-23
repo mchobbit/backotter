@@ -13,6 +13,8 @@
 //!   without `nofail`, on an internal disk that isn't recorded is left out
 //!   by setup, or refused (a disk added after setup: setup again).  From
 //!   facts gathered on the machine (`facts.rs`).
+//! - `blank.rs`: whether a partition with nothing recognised on it holds
+//!   anything.
 //! - `restorable.rs`: what the dump warns of, and what `bko-holt load`
 //!   would refuse in it.
 //! - `prepare.rs`: before the dump, automounted ESPs walked into (before
@@ -24,6 +26,7 @@
 //! Everything is read live in this step (`live` in the capture table): the
 //! snapshots are BB8's.  Nothing here writes to the machine's disks.
 
+pub mod blank;
 pub mod coverage;
 pub mod others;
 pub mod restorable;
@@ -224,6 +227,8 @@ pub struct Refusals {
     pub list: Vec<(&'static str, String)>,
     /// Those of them setup can leave out.
     pub items: Vec<Item>,
+    /// The texts of those setup asks about only since `Config::asked_all`.
+    pub unasked: Vec<String>,
 }
 
 /// Something on a recorded disk that no backup would have, and that setup
@@ -297,6 +302,15 @@ impl Refusals {
         }
     }
 
+    /// `uncovered`, of what a setup from before `Config::asked_all` never
+    /// asked about: its runs only say it (`plan_run`).
+    pub fn uncovered_unasked(&mut self, why: String, todo: &str, way_out: Result<LeftOut, String>) {
+        let n = self.list.len();
+        self.uncovered("uncovered", why, todo, way_out);
+        let new = self.list[n..].iter().map(|(_, t)| t.clone());
+        self.unasked.extend(new);
+    }
+
     /// Ok when there is none; else one Stop (exit 3) with the first's code
     /// and every reason.
     ///
@@ -341,6 +355,28 @@ pub fn plan(layout: &Value, setup: &Setup<'_>) -> Result<Plan, Stop> {
     let (plan, r) = judge(layout, setup)?;
     r.result()?;
     Ok(plan)
+}
+
+/// `plan` for a run on a machine whose setup wrote CONFIG.  One from before
+/// setup asked about partitions bko-holt recognises nothing on and about
+/// pools that aren't imported (`Config::asked_all`) knows of none: its runs
+/// go on without them, and each is returned as a line, with what to do.
+///
+/// # Errors
+///
+/// `plan`'s.
+pub fn plan_run(layout: &Value, config: &Config) -> Result<(Plan, Vec<String>), Stop> {
+    let (plan, mut r) = judge(layout, &Setup::of(config))?;
+    let mut again = std::mem::take(&mut r.unasked);
+    if config.asked_all {
+        again.clear();
+    }
+    r.list.retain(|(_, t)| !again.contains(t));
+    r.result()?;
+    for l in &mut again {
+        *l = format!("run `bko-backup setup` again, which hasn't asked about this yet: {l}");
+    }
+    Ok((plan, again))
 }
 
 /// `plan` for setup, which stops too on what a restore would be refused
@@ -1472,6 +1508,105 @@ pub(crate) mod tests {
             plan(&corpus("chimera-zfs"), &NONE).unwrap().entries
         );
         assert_eq!(p.said, Vec::<String>::new());
+    }
+
+    /// QA 2, 10: an update stops no backup that worked: with a config.json
+    /// from before setup asked about them, a run that finds a partition
+    /// bko-holt recognises nothing on, or a pool that isn't imported, goes on
+    /// and says what to do.  A run of one set up since is refused, as every
+    /// run is for what setup always asked about.
+    #[test]
+    fn runs_of_an_earlier_setup_go_on() {
+        let config = |asked: &str| {
+            let t = crate::config::tests::minimal();
+            Config::parse(&t.replace(r#""disks""#, &format!("{asked}\"disks\""))).unwrap()
+        };
+        let (before, since) = (config(""), config(r#""asked_all": true, "#));
+        let base = corpus("chimera-zfs");
+        let with = |parts: &[String]| {
+            let mut l = base.clone();
+            add(&mut l, PARTS, &format!("[{}]", parts.join(",")));
+            let labels = &["storage", "zfs", "pools_from_labels"];
+            add(
+                &mut l,
+                labels,
+                &format!("[{}]", label("tank", "77", 1, "vda22")),
+            );
+            l
+        };
+        let member = r#"{"type": "zfs_member", "usage": "filesystem", "uuid": "77"}"#;
+        let parts = [part(21, DATA, "null", ""), part(22, DATA, member, "")];
+        let l = with(&parts);
+        let (p, again) = plan_run(&l, &before).unwrap();
+        assert_eq!(p, plan(&base, &NONE).unwrap());
+        let unknown = format!("vda21 (type {DATA}, 32 KiB) holds nothing bko-holt recognises");
+        for (line, what) in again
+            .iter()
+            .zip([unknown.as_str(), "ZFS pool tank (on vda22) isn't imported"])
+        {
+            assert!(
+                line.starts_with(&format!(
+                    "run `bko-backup setup` again, which hasn't asked about this yet: {what}"
+                )),
+                "{line}"
+            );
+        }
+        assert_eq!(again.len(), 2, "{again:?}");
+        let s = plan_run(&l, &since).unwrap_err();
+        assert_eq!((s.exit, s.code), (Exit::Refused, "uncovered"));
+        assert_eq!(s.text.lines().count(), 2, "{}", s.text);
+        assert_eq!(
+            plan_run(&base, &since).unwrap(),
+            (plan(&base, &NONE).unwrap(), vec![])
+        );
+        // What setup always asked about.
+        let l = with(
+            &[
+                parts,
+                [part(23, DATA, &fs("ntfs", "01D8"), ""), String::new()],
+            ]
+            .concat()[..3],
+        );
+        let s = plan_run(&l, &before).unwrap_err();
+        assert!(
+            s.text
+                .starts_with("vda23 (ntfs, UUID 01D8) is on a recorded disk"),
+            "{}",
+            s.text
+        );
+        assert_eq!(s.text.lines().count(), 1, "{}", s.text);
+    }
+
+    /// QA 10: a partition whose start is all zeros holds nothing: said, and
+    /// refused by neither setup nor a run.
+    #[test]
+    fn a_partition_of_zeros() {
+        let mut l = corpus("debian13-4kn");
+        let parts = [part(21, DATA, "null", ""), part(22, DATA, "null", "")];
+        add(&mut l, PARTS, &format!("[{}]", parts.join(",")));
+        let mut read = Vec::new();
+        let one = blank::marked(l.clone(), &mut |dev| {
+            read.push(dev.to_string());
+            dev == "/dev/vda21"
+        });
+        // Only those nothing is recognised on are read.
+        assert_eq!(read, ["/dev/vda21", "/dev/vda22"]);
+        let items = uncovered(&one, &NONE).unwrap();
+        assert_eq!(items.len(), 1, "{items:?}");
+        assert!(items[0].why.starts_with("vda22 "), "{items:?}");
+        let none = blank::marked(l, &mut |_| true);
+        assert_eq!(uncovered(&none, &NONE).unwrap(), []);
+        let p = plan_restorable(&none, &NONE).unwrap();
+        assert_eq!(
+            p.entries,
+            plan(&corpus("debian13-4kn"), &NONE).unwrap().entries
+        );
+        let said = |dev: &str| {
+            format!(
+                "{dev} (type {DATA}, 32 KiB): its first 4 MiB are all zeros, so it holds nothing: not in the backup"
+            )
+        };
+        assert_eq!(p.said, [said("vda21"), said("vda22")]);
     }
 
     /// QA 22: what the system needs isn't offered, though nothing mounts

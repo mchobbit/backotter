@@ -446,6 +446,49 @@ fn hooks_around_whole_runs() {
         rep.said
     );
 
+    // QA 2, 10: this config.json is from before setup asked about partitions
+    // with nothing recognised on them: a run that finds one goes on, and
+    // tells its hooks, its result and so status.  (A pre that fails ends it.)
+    let mut unknown = bko_holt::json::parse(&layout).unwrap();
+    let part = r#"{"name": "vda21", "path": "/dev/vda21", "type": "0x83", "size_bytes": 32768,
+        "uuid": "bc000001-15", "links": [], "holders": [], "mounted_at": [], "content": null}"#;
+    if let Some(Value::Arr(parts)) = unknown.at_mut(&["storage", "disks", "0", "partitions"]) {
+        parts.push(bko_holt::json::parse(part).unwrap());
+    }
+    t.layout = unknown.compact();
+    let told = hd.join("told");
+    script(
+        &hd.join("tell"),
+        &format!(
+            "printf '%s' \"$BKO_BACKUP_SETUP_AGAIN\" > {}\nexit 3",
+            told.display()
+        ),
+    );
+    set_hooks(&format!(
+        r#"{{"name": "tell", "pre": ["{}"]}}"#,
+        hd.join("tell").display()
+    ));
+    let (d, rep) = run(&mut t, false);
+    assert_eq!(
+        d.as_ref().map_err(|s| s.code),
+        Err("hook_failed"),
+        "{:?}",
+        rep.said
+    );
+    let again = rep.setup_again.clone().unwrap();
+    assert_eq!(again.len(), 1, "{again:?}");
+    assert!(again[0].contains("vda21 (type 0x83"), "{again:?}");
+    assert!(rep.said.contains(&again[0]), "{:?}", rep.said);
+    assert_eq!(std::fs::read_to_string(&told).unwrap(), again[0]);
+    let runs = bko_backup::store::Logs::open(&paths.logs).unwrap().runs();
+    assert_eq!(bko_backup::status::setup_again(&runs.unwrap()), again);
+    t.layout = layout.clone();
+    set_hooks(&format!(
+        "{}, {}",
+        hook(&hd, "a", 0, r#", "covers": ["postgresql"]"#),
+        hook(&hd, "b", 0, "")
+    ));
+
     // Hooks that pass: posts after the backup (/ is read live), reverse
     // order, each recorded before its pre started.
     let (d, rep) = run(&mut t, false);
@@ -788,6 +831,7 @@ fn hooks_around_whole_runs() {
         ],
         timeout_s: 60,
         stamp: "20261221-000001",
+        setup_again: "",
         stop: None,
         log: None,
         redactor: &Arc::new(Redactor::new()),

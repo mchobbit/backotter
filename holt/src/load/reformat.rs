@@ -225,6 +225,9 @@ pub struct Change {
     /// What fstab's entries name it by (`UUID=...`): how `bko-holt rewrite`
     /// tells one whose type is `auto` from another filesystem's.
     pub specs: Vec<String>,
+    /// What the other entries name theirs by, on another device or on none:
+    /// how it tells one of the old type for the same place.
+    pub other_specs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -1297,6 +1300,11 @@ fn one_change(
     if swap_refused(v, mount, to, &what, r) {
         return None;
     }
+    let other_specs = arr(v, &["storage", "fstab"])
+        .iter()
+        .filter(|e| s(e, "resolves_to").as_deref() != Some(n.src.as_str()))
+        .filter_map(|e| s(e, "spec"))
+        .collect();
     Some(Change {
         mount: mount.to_string(),
         src: n.src,
@@ -1319,6 +1327,7 @@ fn one_change(
         dropped,
         passno,
         specs,
+        other_specs,
     })
 }
 

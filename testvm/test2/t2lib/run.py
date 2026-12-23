@@ -2407,7 +2407,7 @@ def finish(word, ctx, plan, run, result, mac_root=None, out=print, pull=None):
         pass
     result["notes"] = list(result.get("notes") or []) + notes
     result.setdefault("last_sweep", last_sweep(mac_root))
-    text = report.render_report(result, plan, rows, ctx.classes.get("policy"), ctx.now)
+    text = report.render_report(result, plan, rows, ctx.classes.get("policy"), ctx.now, ctx.head_sha256)
     write_text(os.path.join(run_dir(run, mac_root), "report.txt"), text)
     counts = {}
     for c in result.get("cells") or []:

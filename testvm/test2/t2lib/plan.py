@@ -3390,7 +3390,8 @@ class Planner:
         others = sorted(set(self.whole) - set(cells))
         if others:      # (the family's cells this word left out: the run's report counts them too)
             self.plan.header["others"] = others
-        self.plan.header["fresh"] = report.fresh_line(self.fam, cells + others, ctx.ledger, self.policy, ctx.now)
+        self.plan.header["fresh"] = report.fresh_line(self.fam, cells + others, ctx.ledger, self.policy, ctx.now,
+                                                       ctx.head_sha256)
         if self.fam == "img" and self.plan.due():
             est = self.estimator()
             cells = [f"holt:{g}+img" for c in self.plan.due() for g in self.img_panel().get(c.cell[4:], {}).get("guests", ())]

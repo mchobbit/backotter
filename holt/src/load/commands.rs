@@ -6744,10 +6744,26 @@ pub(crate) fn ext_bigalloc_problem(c: &Value) -> Option<String> {
 
 /// Why load can't make the ext content C again, and what the user can do:
 /// mke2fs doesn't make one of its size with its features (`fit::ext_made`),
-/// where resize2fs, which goes further, grew it.  None for one it makes.
+/// where resize2fs, which goes further, grew it, or with its inodes
+/// (`fit::ext_least`), where --fit made a bigalloc smaller.  None for one it
+/// makes.
 fn ext_size_problem(c: &Value) -> Option<String> {
-    use super::fit::{ext_made, ext_shrunk};
+    use super::fit::{ext_least, ext_made, ext_shrunk};
     let (bs, blocks) = (num(c, "block_size")?, num(c, "blocks")?);
+    let least = ext_least(c);
+    if blocks < least {
+        let mib = least.saturating_mul(bs).div_ceil(1 << 20);
+        let least = match mib.div_ceil(1 << 10) {
+            gib if gib >= 10 => format!("{gib} GiB"),
+            _ => format!("{mib} MiB"),
+        };
+        return Some(format!(
+            "its {} of {} is too small for its {} inodes (a bigalloc keeps them all), so bko-holt load can't make it again: restore to a disk that leaves it {least} or more",
+            s(c, "type").unwrap_or_default(),
+            crate::report::human(blocks.saturating_mul(bs)),
+            num(c, "inodes").unwrap_or_default()
+        ));
+    }
     let (_, why) = ext_made(c, blocks);
     if why.is_empty() {
         return None;

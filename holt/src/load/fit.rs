@@ -212,6 +212,57 @@ pub(super) fn ext_shrunk(c: &Value, blocks: u64) -> u64 {
     ext_most(c, blocks, rsv, |_| itb.div_ceil(bs)).0
 }
 
+/// The fewest blocks on which mke2fs makes the bigalloc ext filesystem C with
+/// the inodes it has; 0 for any other, whose inodes go with its groups
+/// (`ext_resized`).  A group holds as many as a bitmap block has bits, at
+/// most, and their table beside its own blocks (`ext_most`); a last group is
+/// dropped unless it has 50 blocks more than its own.
+pub(super) fn ext_least(c: &Value) -> u64 {
+    let feats: Vec<&str> = c
+        .get("features")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let n = |k: &str| u(c, k).unwrap_or(0);
+    let (bs, bpg, inodes) = (n("block_size"), n("blocks_per_group"), n("inodes"));
+    let fits = |groups: u64| {
+        inodes.div_ceil(groups) <= bs.saturating_mul(8)
+            // With meta_bg, a group's own blocks are 4 at most.
+            && ext_inode_blocks(c, groups).saturating_add(4) <= bpg
+            && ext_made(c, groups.saturating_mul(bpg)).1 != "no meta_bg"
+    };
+    // They fit the groups the source has: from there down to the fewest.
+    let mut groups = inodes.checked_div(n("inodes_per_group")).unwrap_or(0);
+    if !feats.contains(&"bigalloc") || groups == 0 || !fits(groups) {
+        return 0;
+    }
+    let mut few = 0;
+    while groups - few > 1 {
+        let half = few + (groups - few) / 2;
+        if fits(half) {
+            groups = half;
+        } else {
+            few = half;
+        }
+    }
+    let mut own = 2 + ext_inode_blocks(c, groups);
+    if ext_has_super(groups - 1, &feats) {
+        let desc = u(c, "descriptor_size").filter(|&d| d >= 32).unwrap_or(64);
+        let gdpb = bs / if feats.contains(&"64bit") { desc } else { 32 };
+        own += 1 + groups.div_ceil(gdpb.max(1));
+        if feats.contains(&"resize_inode") {
+            own = own.saturating_add(n("reserved_gdt_blocks"));
+        }
+    }
+    let ratio = ext_cluster_ratio(c);
+    let last = own.saturating_add(50).div_ceil(ratio).saturating_mul(ratio);
+    (groups - 1)
+        .saturating_mul(bpg)
+        .saturating_add(last.min(bpg))
+}
+
 /// `ext_most`'s feature as the note says it.
 fn ext_stop(feature: &str) -> String {
     format!("mke2fs makes with the source's features ({feature})")

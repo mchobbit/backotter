@@ -19363,6 +19363,85 @@ fn an_ext4_past_what_mke2fs_makes_is_refused_by_the_plan() {
     assert!(p.contains(both), "{p}");
 }
 
+/// A bigalloc ext4 that --fit makes smaller keeps its inodes (QA 53), and
+/// mkfs.ext4 -O bigalloc gives it as many a group as mke2fs makes: in fewer
+/// groups load's failed, with the disk wiped.  The plan refuses it and says
+/// what it takes.  The sizes are mke2fs 1.47.2's own.
+#[test]
+fn a_bigalloc_ext4_too_small_for_its_inodes_is_refused_by_the_plan() {
+    use crate::load::fit::{By, Target, fit_each};
+    let src = std::fs::read_to_string(format!(
+        "{}/tests/corpus/endeavouros/src.json",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap();
+    // V with --fit vda=fill on a disk that gives vda2 so many MiB.
+    let vda2 = ["storage", "disks", "0", "partitions", "1"];
+    let fill = |v: &Value, mib: u64| {
+        let to = Target {
+            disk: "vda".into(),
+            path: "/dev/vdb".into(),
+            size_bytes: (2049 + mib + 1) << 20,
+        };
+        let f = fit_each(v, &[(to, By::Fill)]);
+        assert!(f.problems.is_empty(), "{:?}", f.problems);
+        let v = f.v.unwrap();
+        assert_eq!(num(v.at(&vda2).unwrap(), "size_bytes"), Some(mib << 20));
+        v
+    };
+    let refused = |v: &Value| -> Vec<String> {
+        let b = built_from(&v.compact(), &[]);
+        let p = b.coded_problems();
+        p.iter()
+            .filter(|p| p.str_field("what") == Some("ext_size"))
+            .map(|p| p.text.clone())
+            .collect()
+    };
+    // vda2 of 100 GiB, and what mkfs.ext4 -O bigalloc makes there.
+    let mut v = fill(&crate::json::parse(&src).unwrap(), 100 << 10);
+    let mounts = v.at_mut(&["storage", "mounts"]).unwrap();
+    let Value::Arr(mounts) = mounts else {
+        unreachable!()
+    };
+    let root = mounts
+        .iter_mut()
+        .find(|m| s(m, "device").as_deref() == Some("vda2"));
+    root.unwrap().put("size_bytes", 100_u64 << 30);
+    let c = v.at_mut(&vda2).unwrap().get_mut("content").unwrap();
+    let mut feats = c.get("features").and_then(Value::as_array).unwrap().clone();
+    feats.push("bigalloc".into());
+    c.put("features", feats);
+    for (k, n) in [
+        ("cluster_size", 65536_u64),
+        ("blocks_per_group", 524_288),
+        ("inodes_per_group", 32768),
+        ("inodes", 1_638_400),
+        ("reserved_gdt_blocks", 127),
+    ] {
+        c.put(k, n);
+    }
+    // 50 groups hold them: the last is made from 9 MiB up.
+    for mib in [100 << 10, 200 << 10, (98 << 10) + 9] {
+        let v = if mib == 100 << 10 {
+            v.clone()
+        } else {
+            fill(&v, mib)
+        };
+        assert_eq!(refused(&v), Vec::<String>::new(), "{mib} MiB");
+    }
+    for (mib, size) in [((98 << 10) + 8, "98 GiB"), (58 << 10, "58 GiB")] {
+        let p = refused(&fill(&v, mib));
+        assert!(
+            p.len() == 1
+                && p[0].starts_with("vda2: ")
+                && ["1638400 inodes", size, "99 GiB or more"]
+                    .iter()
+                    .all(|w| p[0].contains(w)),
+            "{mib} MiB: {p:?}"
+        );
+    }
+}
+
 /// cmds-3: format's read-back holds a bigalloc ext4 to its cluster size.
 #[test]
 fn readback_holds_an_ext4_to_its_cluster_size() {

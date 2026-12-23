@@ -1424,6 +1424,10 @@ except that the "target is smaller" problem now names the flag.
   `64bit`, 192 TiB with 4 KiB ones) and beside its inode table (a bigalloc's
   gets smaller as it grows: its inodes stay).  No feature of the source's
   is changed to go past that: a note gives the reason and what stays unused.
+  A bigalloc that shrinks keeps its inodes as well, and a group has room for
+  32768 at most with 4 KiB blocks, which is what `mkfs.ext4 -O bigalloc`
+  gives it: where they need more groups than are left the plan refuses it
+  (`ext_size`) and says how big it has to be.
   XFS gets one more rule: a last
   allocation group that would be a stub (under 16 MiB, xfsprogs'
   `XFS_AG_MIN_BYTES`) is left out, because `mkfs.xfs` leaves it out too, and

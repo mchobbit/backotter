@@ -442,7 +442,11 @@ pub fn plan_restorable(layout: &Value, setup: &Setup<'_>) -> Result<Plan, Stop> 
 /// Bad layout: exit 1.
 pub fn uncovered(layout: &Value, setup: &Setup<'_>) -> Result<Vec<Item>, Stop> {
     let mut items = judge(layout, setup)?.1.items;
-    items.extend(unrestorable(layout, setup).items);
+    for i in unrestorable(layout, setup).items {
+        if !items.iter().any(|x| x.id == i.id) {
+            items.push(i);
+        }
+    }
     Ok(items)
 }
 
@@ -477,7 +481,7 @@ fn judge(layout: &Value, setup: &Setup<'_>) -> Result<(Plan, Refusals), Stop> {
     coverage::zfs(&datasets, &mut entries, setup, &dropped, &mut said, &mut r);
     coverage::named(&entries, &devs, &mut r);
     coverage::changed(&devs, setup, &mut r);
-    said.extend(restorable::warnings(layout));
+    said.extend(restorable::warnings(&stored::stored(layout, setup)));
     let refused = unrestorable(layout, setup).list;
     said.extend(refused.into_iter().map(|(_, t)| t));
     Ok((Plan { entries, said }, r))
@@ -944,6 +948,7 @@ pub(crate) mod tests {
     /// latter.  A mounted file system bko-holt doesn't recognise can be left
     /// out, unless the system needs it.
     #[test]
+    #[allow(clippy::too_many_lines, reason = "the layouts, one by one")]
     fn what_load_would_refuse() {
         let with = |content: &str, ty: &str, at: &str| {
             let mut l = corpus("debian13-4kn");
@@ -996,7 +1001,23 @@ pub(crate) mod tests {
             (stop.exit, stop.code, stop.text.as_str()),
             (Exit::Refused, "load_refuses", lines[1].as_str())
         );
-        assert_eq!(uncovered(&l, &NONE).unwrap(), []);
+        assert!(
+            stop.text.ends_with(
+                ": move its files to a file system it can make, or leave it out with setup"
+            ),
+            "{}",
+            stop.text
+        );
+        let lo = leave_all_out(&l);
+        let view = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        let p = plan_restorable(&l, &view).unwrap();
+        assert_eq!(
+            p.entries,
+            plan(&corpus("debian13-4kn"), &NONE).unwrap().entries
+        );
         // What it doesn't recognise.
         let l = with("null", "reiserfs", "/data");
         let stop = plan_restorable(&l, &NONE).unwrap_err();
@@ -1036,6 +1057,69 @@ pub(crate) mod tests {
             t.ends_with("setup can't leave it out: the system has it at /var"),
             "{t}"
         );
+    }
+
+    /// QA 9, 22: what load can't make stops setup only until it is left out,
+    /// whatever it is: the restore is then of a layout without it.
+    #[test]
+    fn what_load_can_not_make_can_be_left_out() {
+        let plain = plan(&corpus("debian13-4kn"), &NONE).unwrap();
+        let mut wrong = Vec::new();
+        for held in [
+            r#""type": "geli", "usage": "crypto", "version": 7"#,
+            r#""type": "bcache", "usage": "other", "uuid": "c-1", "role": "backing""#,
+            r#""type": "DM_verity_hash", "usage": "crypto", "uuid": "v-1""#,
+            r#""type": "ufs", "usage": "filesystem", "uuid": "u-1""#,
+            r#""type": "xfs", "usage": "filesystem", "uuid": "x-1", "realtime_blocks": 4096"#,
+            r#""type": "bcachefs", "usage": "filesystem", "uuid": "c-2", "encrypted": true"#,
+            r#""type": "bcachefs", "usage": "filesystem", "uuid": "c-3", "nr_devices": 2"#,
+            r#""type": "jfs", "usage": "filesystem", "uuid": "f-1", "external_log": true"#,
+            r#""type": "ext4", "usage": "filesystem", "uuid": "e-1", "features": ["bigalloc"]"#,
+        ] {
+            let mut disk = corpus("debian13-4kn");
+            let p = part(31, DATA, &format!("{{{held}}}"), "");
+            add(&mut disk, PARTS, &format!("[{p}]"));
+            // In the place of the group's swap.
+            let mut lv = corpus("elementary8");
+            for (list, dev) in [("fstab", "resolves_to"), ("swaps", "device")] {
+                lv.at_mut(&["storage", list])
+                    .and_then(Value::as_array_mut)
+                    .unwrap()
+                    .retain(|e| e.get_str(dev) != Some("dm-1"));
+            }
+            lv.at_mut(&["storage", "dm_devices", "1"]).unwrap().put(
+                "content",
+                bko_holt::json::parse(&format!("{{{held}}}")).unwrap(),
+            );
+            let of_lv = plan(&corpus("elementary8"), &NONE).unwrap();
+            for (l, dev, plain) in [(disk, "vda31", &plain), (lv, "dm-1", &of_lv)] {
+                // (A volume has no other name than what it holds.)
+                if dev == "dm-1" && !held.contains("uuid") {
+                    continue;
+                }
+                let lo = leave_all_out(&l);
+                let view = Setup {
+                    left_out: &lo,
+                    target_uuid: None,
+                };
+                let refused = |s: &Setup<'_>| plan_restorable(&l, s).err().map(|s| s.text);
+                let (before, after) = (refused(&NONE), refused(&view));
+                if (before.is_some(), lo.len(), &after) != (true, 1, &None) {
+                    wrong.push(format!("{held} on {dev}: {before:?}, {lo:?}, {after:?}"));
+                }
+                assert_eq!(plan(&l, &view).unwrap().entries, plain.entries, "{held}");
+                // (Nor has an older load anything to refuse.)
+                let kept = stored::stored(&l, &view);
+                let mut devs = coverage::each(&kept).into_iter();
+                let d = devs
+                    .find(|(d, _)| d.get_str("name") == Some(dev))
+                    .unwrap()
+                    .0;
+                assert_eq!(d.get("content"), Some(&Value::Null), "{held}");
+                assert!(d.str_at(&["left_out", "type"]).is_some(), "{held}");
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
     }
 
     /// QA 9: an LV the dump couldn't activate stops neither setup nor a run:
@@ -1342,7 +1426,7 @@ pub(crate) mod tests {
     }
 
     /// What setup would write for all of L that no backup has.
-    fn leave_all_out(l: &Value) -> Vec<LeftOut> {
+    pub(crate) fn leave_all_out(l: &Value) -> Vec<LeftOut> {
         let one = |i: Item| LeftOut {
             id: i.id,
             path: i.path,

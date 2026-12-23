@@ -11,11 +11,13 @@
 use super::coverage::{self, Dev};
 use super::stored::stored;
 use super::{Refusals, Setup};
+use crate::config::LeftOut;
 use bko_holt::json::Value;
 use bko_holt::load::codes::{Problem, ProblemCode};
 use bko_holt::load::layout::Layout;
 use bko_holt::load::target::Mapping;
 use bko_holt::load::{Options, commands};
+use std::collections::BTreeSet;
 
 /// Load's problems that aren't the layout's: the restore asks for a key,
 /// and coverage judges a pool that isn't imported (`coverage::pools`).
@@ -31,6 +33,8 @@ const ANSWERED: &[ProblemCode] = &[
 /// an LV the dump couldn't activate, which setup can't leave out.
 pub const ASKED: &str = "load_asks";
 
+const MOVE: &str = "move its files to a file system it can make";
+
 /// What the dump warns of.
 pub fn warnings(layout: &Value) -> Vec<String> {
     layout
@@ -41,9 +45,18 @@ pub fn warnings(layout: &Value) -> Vec<String> {
         .collect()
 }
 
+/// How many problems load finds in kept layout L, but for the `ANSWERED` and
+/// what it asks about by its mount.
+pub(super) fn refusals(l: &Value) -> usize {
+    let asked = |p: &&Problem| ANSWERED.contains(&p.code) || p.code == ProblemCode::FsUnrecognised;
+    problems(l).iter().filter(|p| !asked(p)).count()
+}
+
 /// What load would refuse in LAYOUT, whose devices are DEVS, as the backup
 /// keeps it (`stored`).  A mounted file system it doesn't recognise can be
 /// left out by setup: the restore then asks whether it may come back empty.
+/// So can a device with something on it that load can't make, and what is
+/// mounted on firmware RAID, which goes with it (`coverage::left_out`).
 pub fn refused(layout: &Value, devs: &[Dev], setup: &Setup<'_>) -> Refusals {
     let mut r = Refusals::default();
     let left_out = coverage::left_out(devs, setup);
@@ -65,20 +78,57 @@ pub fn refused(layout: &Value, devs: &[Dev], setup: &Setup<'_>) -> Refusals {
                     p.str_field("type").unwrap_or("?"),
                     p.str_field("mount").unwrap_or("?")
                 ),
-                "move its files to a file system it can make",
+                MOVE,
                 coverage::way_out(d, devs),
             ),
-            None => r.add(
-                if p.code == ProblemCode::LvUnread {
-                    ASKED
-                } else {
-                    "load_refuses"
-                },
-                format!("a restore would be refused: {}", p.text),
-            ),
+            None if p.code == ProblemCode::LvUnread => r.add(ASKED, refused_for(&p.text)),
+            None => {
+                let on = blamed(&p.text, devs, &left_out);
+                if on.is_empty() {
+                    r.add("load_refuses", refused_for(&p.text));
+                }
+                for (d, way_out) in on {
+                    let why = if p.text.starts_with(&d.name) {
+                        refused_for(&p.text)
+                    } else {
+                        refused_for(&format!("{} is on {}", coverage::shown(d), p.text))
+                    };
+                    let todo = if d.mounted { MOVE } else { "" };
+                    r.uncovered("load_refuses", why, todo, Ok(way_out));
+                }
+            }
         }
     }
     r
+}
+
+fn refused_for(why: &str) -> String {
+    format!("a restore would be refused: {why}")
+}
+
+/// What setup can leave out so that load doesn't refuse the layout for TEXT,
+/// a problem that begins with a device: that one, with nothing open on it; of
+/// firmware RAID, what is mounted there (`coverage::filesystems` refuses the
+/// rest).  Nothing when the system needs one of them.
+fn blamed<'a>(text: &str, devs: &'a [Dev], left_out: &BTreeSet<String>) -> Vec<(&'a Dev, LeftOut)> {
+    let begins = |d: &Dev, a: &str| {
+        text.strip_prefix(a)
+            .and_then(|t| t.strip_prefix(d.name.as_str()))
+            .is_some_and(|t| t.starts_with(": "))
+    };
+    let raid = devs
+        .iter()
+        .find(|d| d.firmware && begins(d, "md array "))
+        .map(|d| coverage::with_open(devs, d.on.iter().cloned().collect()));
+    devs.iter()
+        .filter(|d| match &raid {
+            Some(of_it) => of_it.contains(&d.name) && d.mounted,
+            None => begins(d, "") && d.holders.is_empty(),
+        })
+        .filter(|d| !left_out.contains(&d.name))
+        .map(|d| Some((d, coverage::way_out(d, devs).ok()?)))
+        .collect::<Option<_>>()
+        .unwrap_or_default()
 }
 
 /// The problems of load's plan of LAYOUT, each disk its own target.

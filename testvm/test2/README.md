@@ -519,7 +519,9 @@ processes draw BackShot2's 300 cases a corpus dump first, into a directory of th
 own that its test files read (backshot2/tests/corpus_cases.py `once()`): each drew them for
 itself before.  Each file's time (and CPU time) is printed as it ends, a failing one's last 30
 lines with it.  gate:selftest stops it after `gate.SELFTEST_S`: its log then has all of that,
-and the row names the files that still ran.  The tests in `UNIT_SERIAL` (t2) leave the pool and
+and the row names the files that still ran (also where the TERM reached its whole process group).
+A Ctrl-C stops it at once: nothing more starts, and the files still running end with it.
+The tests in `UNIT_SERIAL` (t2) leave the pool and
 run after it, alone: test_plan.Performance, whose 2 s plan limits took 2.49 s beside the
 other files and 1.56 s alone (~6 s).  Since 2026-11-19 its timings are the best of up to 3
 (2.03 s alone on a Mac busy with other work), and the 12-commit one's scaling is a count of

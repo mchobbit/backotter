@@ -796,7 +796,8 @@ def unit_tests(py, env, tests=None, jobs=None, serial=None, ended=None, warm=Non
     WARM (UNIT_WARM for the real dirs, else 0): so many processes draw BackShot2's cases
     first; only a failed one is in the result.
     On a TERM (the gate's limit): nothing more starts, the running files get a TERM, and
-    UnitStopped names them.
+    UnitStopped names them.  On a Ctrl-C, or an error in a file's own run, the same, and that
+    goes on up.
     Nothing runs twice and any nonzero exit is the caller's FAIL.  The files share no temp or
     fixture state but those cases: each makes its own temporary roots (tempfile, under its
     TMPDIR) and reads the fixtures only."""
@@ -836,22 +837,36 @@ def unit_tests(py, env, tests=None, jobs=None, serial=None, ended=None, warm=Non
                 if stopped:     # (stop() came between the two)
                     p.terminate()
             end = None
-            while True:
-                try:
-                    o, e = p.communicate(timeout=1)
-                    break
-                except subprocess.TimeoutExpired:
-                    if not stopped:
-                        continue
-                # Stopped: its own children may hold its pipes for as long as they like.
-                end = end or time.time() + 10
-                if p.poll() is not None:
-                    o, e = "", ""
-                    p.stdout.close()
-                    p.stderr.close()
-                    break
-                if time.time() > end:
-                    p.kill()
+            try:
+                while True:
+                    try:
+                        o, e = p.communicate(timeout=1)
+                        break
+                    except subprocess.TimeoutExpired:
+                        if not stopped:
+                            continue
+                    # Stopped: its own children may hold its pipes for as long as they like.
+                    end = end or time.time() + 10
+                    if p.poll() is not None:
+                        o, e = "", ""
+                        p.stdout.close()
+                        p.stderr.close()
+                        break
+                    if time.time() > end:
+                        p.kill()
+            except BaseException:
+                # A Ctrl-C on the main thread (an alone run): the file ends with t2, as
+                # subprocess.run ends its child.
+                p.kill()
+                raise
+            # A TERM to t2's whole process group (the gate's limit, HostIO.local) ends the
+            # file as it reaches t2: a moment for t2's own handler (stop(), on the main
+            # thread), so that the file is named among those still running, not told as one
+            # that failed with exit -15.
+            if p.returncode == -signal.SIGTERM:
+                wait = time.time() + 1
+                while not stopped and time.time() < wait:
+                    time.sleep(0.01)
             r = (label, p.returncode, o + e, time.time() - t0)
             with lock:
                 running.pop(label, None)
@@ -887,18 +902,32 @@ def unit_tests(py, env, tests=None, jobs=None, serial=None, ended=None, warm=Non
         env = dict(env, BS2_TEST_CASES=cases)
     try:
         with ThreadPoolExecutor(jobs) as ex:
-            warmed = [ex.submit(process, f"BackShot2's cases {i + 1}/{warm}", "cases", [py, "-B", WARM, "warm", str(i), str(warm)])
-                      for i in range(warm)]
-            todo = [ex.submit(one, x[0], x[1], "pool", label_of(x[0], x[1]), x[2]) for x in big]
-            done = {r[0]: r for r in (f.result() for f in todo)}
-            warmed = [f.result() for f in warmed]
+            warming, todo = [], []
+            try:
+                warming = [ex.submit(process, f"BackShot2's cases {i + 1}/{warm}", "cases",
+                                     [py, "-B", WARM, "warm", str(i), str(warm)]) for i in range(warm)]
+                todo = [ex.submit(one, x[0], x[1], "pool", label_of(x[0], x[1]), x[2]) for x in big]
+                done = {r[0]: r for r in (f.result() for f in todo)}
+                warmed = [f.result() for f in warming]
+            except BaseException:
+                # A Ctrl-C (KeyboardInterrupt) or a file's own error (Popen's, ended's): as on a
+                # TERM, nothing more starts and the running files get one, before the pool's
+                # end waits for them (ex.map cancelled what was queued; submit's futures it
+                # leaves to run).
+                for f in warming + todo:
+                    f.cancel()
+                stop()
+                raise
         out = [done[label_of(d, n)] for d, n, _ in pool] + [r for r in warmed if r[1] != 0]
         for n in sorted(alone):
             label = f"{n} (alone: {', '.join(alone[n])})"
             if n in first:
                 out.append(one(dirs[0], n, "alone", label, alone[n]))
             else:
-                out.append((label, 2, f"UNIT_SERIAL names {n}, which {dirs[0]} lacks\n", 0.0))
+                r = (label, 2, f"UNIT_SERIAL names {n}, which {dirs[0]} lacks\n", 0.0)
+                if ended and not stopped:     # (told as process() tells the others)
+                    ended(*r)
+                out.append(r)
     finally:
         if old is not None:
             signal.signal(signal.SIGTERM, old)

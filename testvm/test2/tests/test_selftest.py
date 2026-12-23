@@ -4,6 +4,7 @@ each file's own TMPDIR, UNIT_SERIAL's tests alone after the pool, no reruns."""
 import importlib.machinery
 import importlib.util
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -122,12 +123,17 @@ class UnitTests(unittest.TestCase):
         self.assertEqual(t2.unit_summary([t for _, _, t, _ in res]), "FAILED (failures=1, errors=1, skipped=2)")
 
     def test_a_serial_entry_that_names_no_test_fails(self):
+        told = []
         res = t2.unit_tests(sys.executable, dict(os.environ), tests=self.d, jobs=2,
-                            serial=("test_c.Gone", "test_z.Perf"))
+                            serial=("test_c.Gone", "test_z.Perf"), ended=lambda *r: told.append(r))
         self.assertEqual([(n, rc) for n, rc, _, _ in res][3:],
                          [("test_c.py (alone: test_c.Gone)", 1), ("test_z.py (alone: test_z.Perf)", 2)])
         self.assertIn("UNIT_SERIAL names no test: test_c.Gone", res[3][2])
         self.assertEqual(res[2][1], 0)   # test_c's own tests still ran in the pool
+        # The file that isn't there is told as the others are, with why (cmd_self_test says it
+        # then, and its "exit 2 (its output is above)" holds).
+        self.assertEqual(res[4][2], f"UNIT_SERIAL names test_z.py, which {self.d} lacks\n")
+        self.assertEqual(sorted(told), sorted(res))
 
     def test_the_real_serial_list(self):
         """test_plan's 2 s plan timings (Performance), and they exist."""
@@ -240,6 +246,127 @@ class UnitTests(unittest.TestCase):
         self.assertRegex(text, r"(?m)^FAIL unit tests: stopped after [\d.]+ s; still running: test_slow\.py \(\d+ s\)$")
         self.assertNotIn("test_a.py", text)         # nothing more started
         self.assertEqual([n for n in os.listdir(self.d) if n.startswith("t2-selftest-")], [])
+
+    def hanging(self, n):
+        """A dir of N test files of its own, each marking that it started (started-I), then
+        hanging."""
+        d = tempfile.mkdtemp(prefix="t2-selftest-test-hang-")
+        self.addCleanup(shutil.rmtree, d, True)
+        for i in range(n):
+            with open(os.path.join(d, f"test_h{i}.py"), "w") as f:
+                f.write("import os, subprocess, unittest\nclass T(unittest.TestCase):\n    def test_t(self):\n"
+                        f"        open(os.path.join({d!r}, 'started-{i}'), 'w').close()\n"
+                        "        subprocess.run(['sleep', '120'])\n")
+        return d
+
+    @staticmethod
+    def started(d):
+        return sorted(n for n in os.listdir(d) if n.startswith("started-"))
+
+    def self_test(self, d, jobs, call, started, serial=()):
+        """t2's CALL (code: cmd_self_test's or dispatch's) over D's test files alone, JOBS at once,
+        SERIAL its UNIT_SERIAL, in a process group of its own, once STARTED of them have: its
+        Popen, and what it has said so far.  Its SIGINT is Python's (a Ctrl-C is a
+        KeyboardInterrupt), whatever this test inherited (a SIGINT ignored under `nohup ... &`)."""
+        code = ("import signal, sys\nsignal.signal(signal.SIGINT, signal.default_int_handler)\n"
+                "sys.path.insert(0, %r)\nfrom test_selftest import t2\n"
+                "t2.UNIT_DIRS, t2.UNIT_SERIAL, t2.UNIT_WARM = (%r,), %r, 0\n"
+                "sys.exit(t2.%s)\n" % (TESTS, d, tuple(serial), call))
+        log = os.path.join(d, "said.log")
+        with open(log, "w") as f:
+            p = subprocess.Popen([sys.executable, "-B", "-c", code], env=dict(os.environ, T2_SELFTEST_JOBS=str(jobs), TMPDIR=d),
+                                 stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+
+        def end():     # (whatever is left of the group)
+            try:
+                os.killpg(p.pid, signal.SIGKILL)
+            except OSError:
+                pass
+        self.addCleanup(end)
+
+        def said():
+            with open(log) as f:
+                return f.read()
+        while len(self.started(d)) < started:
+            self.assertIsNone(p.poll(), said())
+            time.sleep(0.05)
+        return p, said
+
+    def test_a_ctrl_c_stops_it(self):
+        """A Ctrl-C (a SIGINT to the terminal's process group) while the pool runs: the files
+        still queued never start, and t2 ends at once, 130 (b31ae1ca8's pool waited for them
+        all, where ex.map had cancelled them)."""
+        d = self.hanging(4)
+        p, said = self.self_test(d, 2, "dispatch(['self-test'])", 2)
+        os.killpg(p.pid, signal.SIGINT)
+        p.wait(30)
+        self.assertEqual(p.returncode, 130, said())
+        self.assertIn("interrupted", said())
+        self.assertEqual(len(self.started(d)), 2, said())
+        self.assertEqual([n for n in os.listdir(d) if n.startswith("t2-selftest-")], [])
+
+    def test_a_ctrl_c_ends_a_file_run_alone(self):
+        """A SIGINT to t2 alone (kill -INT PID) while a UNIT_SERIAL entry runs alone, on its main
+        thread: the file ends with t2 (as subprocess.run's did before b31ae1ca8), not left
+        running on its own."""
+        d = tempfile.mkdtemp(prefix="t2-selftest-test-alone-")
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "test_s.py"), "w") as f:
+            f.write("import os, subprocess, unittest\n"
+                    "class Q(unittest.TestCase):\n    def test_q(self):\n        pass\n"
+                    "class T(unittest.TestCase):\n    def test_t(self):\n"
+                    f"        n = os.path.join({d!r}, 'started-0')\n"
+                    "        with open(n + '.new', 'w') as f:\n            f.write(str(os.getpid()))\n"
+                    "        os.rename(n + '.new', n)\n"
+                    "        subprocess.run(['sleep', '120'])\n")
+        p, said = self.self_test(d, 1, "dispatch(['self-test'])", 1, serial=("test_s.T",))
+        with open(os.path.join(d, "started-0")) as f:
+            pid = int(f.read())
+        os.kill(p.pid, signal.SIGINT)
+        p.wait(30)
+        self.assertEqual(p.returncode, 130, said())
+        for _ in range(200):     # (once t2 is gone, its killed child is reaped)
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail(f"the file run alone (pid {pid}) outlived t2:\n{said()}")
+
+    def test_an_error_in_a_files_run_stops_the_pool(self):
+        """An error in t2's own part of a file's run (here ENDED's, as a print to a closed stdout
+        raises): nothing more starts, and the error goes on up."""
+        d = tempfile.mkdtemp(prefix="t2-selftest-test-err-")
+        self.addCleanup(shutil.rmtree, d, True)
+        for i in range(4):
+            with open(os.path.join(d, f"test_w{i}.py"), "w") as f:
+                f.write("import os, time, unittest\nclass T(unittest.TestCase):\n    def test_t(self):\n"
+                        f"        open(os.path.join({d!r}, 'started-{i}'), 'w').close()\n        time.sleep(3)\n")
+
+        def ended(*r):
+            raise BrokenPipeError("stdout")
+        with self.assertRaises(BrokenPipeError):
+            t2.unit_tests(sys.executable, dict(os.environ), tests=d, jobs=1, ended=ended)
+        # The first, and at most the one its worker took up next (stopped by a TERM).
+        self.assertLessEqual(len(self.started(d)), 2, self.started(d))
+
+    def test_a_term_to_its_group_says_what_still_ran(self):
+        """The gate's limit TERMs t2's whole process group (hostjob.HostIO.local), so the files
+        die as t2 gets its own TERM: the row still names every file that was running, and none
+        is told as a FAIL of its own (exit -15)."""
+        n = min(6, os.cpu_count() or 1)
+        d = self.hanging(n)
+        p, said = self.self_test(d, n, "cmd_self_test([])", n)
+        os.killpg(p.pid, signal.SIGTERM)
+        p.wait(60)
+        text = said()
+        self.assertEqual(p.returncode, 143, text)
+        m = re.search(r"(?m)^FAIL unit tests: stopped after [\d.]+ s; still running: (.*)$", text)
+        self.assertIsNotNone(m, text)
+        self.assertEqual(sorted(re.findall(r"(test_h\d\.py) \(\d+ s\)", m.group(1))),
+                         [f"test_h{i}.py" for i in range(n)], text)
+        self.assertNotIn("exit -15", text)
 
     def test_the_gates_limit_keeps_the_output(self):
         """hostjob.HostIO.local, which runs it for gate:selftest: past its limit rc 124 and all it

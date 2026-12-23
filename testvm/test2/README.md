@@ -522,6 +522,11 @@ its git runs, with a 3 s wall limit for gross slowdowns.  Nothing runs twice: a 
 fails, in the pool or alone, fails the self-test (a FAIL that passes again is a FLAKY-FAIL).
 Its line is the one unittest would print for them all ("OK (skipped=N)", "FAILED (failures=F, ...)"); a failing
 file's last 30 lines follow.
+The steps after the unit tests (drive.py --self-test, the check-manifests.py runs, the leak
+scans) run side by side too, as many at once, their lines printed in their order: one after
+another, after the unit tests, they took the self-test past its caller's 1200 s on Bigfoot
+(2026-12-21); side by side they take the longest one's time (guest/spec.json's check, 152 s
+of 290 s on a busy Mac).
 In BkoTest2 and SweepTest2, gate:selftest runs beside the stic, holt and guest children
 (`bko.Conductor.early_selftest`, `gate.early_selftest`): its attempt 1 runs from the gate
 child's own Mac tree, made then (`MAC_ROOT/runs/t2g-S/mac-tree.json`, which the gate child

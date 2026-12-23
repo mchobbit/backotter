@@ -749,6 +749,17 @@ def unit_summary(texts):
     return ("FAILED" if bad else "OK") + (f" ({parts})" if parts else "")
 
 
+def selftest_jobs(jobs=None):
+    """How many test files (and, after them, steps) t2 self-test runs at once: JOBS, else
+    T2_SELFTEST_JOBS, else UNIT_JOBS; at least 1, at most the CPUs."""
+    if jobs is None:
+        try:
+            jobs = int(os.environ.get("T2_SELFTEST_JOBS") or UNIT_JOBS)
+        except ValueError:
+            jobs = UNIT_JOBS
+    return max(1, min(jobs, os.cpu_count() or 1))
+
+
 def unit_tests(py, env, tests=None, jobs=None, serial=None):
     """Each test_*.py of TESTS (a dir, or several: UNIT_DIRS for the real ones) in a process of
     its own, JOBS at once (never more than the Mac's CPUs), one pool over every dir's files, the
@@ -767,12 +778,7 @@ def unit_tests(py, env, tests=None, jobs=None, serial=None):
     if serial is None:
         serial = UNIT_SERIAL if tests is None else ()
     dirs = (tests,) if isinstance(tests, str) else tuple(tests or UNIT_DIRS)
-    if jobs is None:
-        try:
-            jobs = int(os.environ.get("T2_SELFTEST_JOBS") or UNIT_JOBS)
-        except ValueError:
-            jobs = UNIT_JOBS
-    jobs = max(1, min(jobs, os.cpu_count() or 1))
+    jobs = selftest_jobs(jobs)
     alone = {}
     for s in serial:
         alone.setdefault(s.split(".", 1)[0] + ".py", []).append(s)
@@ -879,13 +885,25 @@ def cmd_self_test(argv):
                 say(f"not there yet: testvm/test2/{d}/*.json (leak scan skipped)")
     else:
         say("not built: testvm/test2/t2lib/leakscan.py (P6)")
-    for name, cmd in steps:
+    # The steps read the tree and write nothing of it, and a check-manifests.py over a spec
+    # takes minutes on a slow or busy host (guest/spec.json's 152 s of the steps' 290 s on a
+    # busy Mac, 2026-12-23; on Bigfoot, 2026-12-21, the unit tests and then these, one after
+    # another, went past the caller's 1200 s), so they run side by side, as many at once as
+    # the unit tests' pool; their lines are printed in this order all the same.
+    from concurrent.futures import ThreadPoolExecutor
+
+    def step(item):
+        name, cmd = item
         t0 = time.time()
         r = subprocess.run(cmd, cwd=CHECKOUT, capture_output=True, text=True, env=env)
+        return name, r, time.time() - t0
+    with ThreadPoolExecutor(max(1, min(len(steps) or 1, selftest_jobs()))) as ex:
+        done = list(ex.map(step, steps))
+    for name, r, dt in done:
         good = r.returncode == 0
         ok = ok and good
         tail = (r.stdout + r.stderr).strip().splitlines()
-        say(f"{'ok  ' if good else 'FAIL'} {name} ({time.time() - t0:.1f} s): {tail[-1] if tail else ''}")
+        say(f"{'ok  ' if good else 'FAIL'} {name} ({dt:.1f} s): {tail[-1] if tail else ''}")
         if not good:
             for line in tail[-30:]:
                 say("     " + line)

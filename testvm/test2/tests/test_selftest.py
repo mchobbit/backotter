@@ -167,6 +167,27 @@ class UnitTests(unittest.TestCase):
                 os.environ["T2_SELFTEST_JOBS"] = old
         self.assertEqual(len(res), 3)
 
+    def test_selftest_jobs(self):
+        old = os.environ.get("T2_SELFTEST_JOBS")
+        try:
+            os.environ["T2_SELFTEST_JOBS"] = "junk"
+            self.assertEqual(t2.selftest_jobs(), min(t2.UNIT_JOBS, os.cpu_count() or 1))
+            os.environ["T2_SELFTEST_JOBS"] = "0"
+            self.assertEqual(t2.selftest_jobs(), 1)   # at least one
+            self.assertEqual(t2.selftest_jobs(1), 1)
+            self.assertEqual(t2.selftest_jobs(-3), 1)
+        finally:
+            if old is None:
+                os.environ.pop("T2_SELFTEST_JOBS", None)
+            else:
+                os.environ["T2_SELFTEST_JOBS"] = old
+
+    def test_the_steps_run_side_by_side(self):
+        src = open(os.path.join(T2, "t2")).read()
+        body = src[src.index("def cmd_self_test("):]
+        self.assertIn("with ThreadPoolExecutor(max(1, min(len(steps) or 1, selftest_jobs()))) as ex:", body)
+        self.assertNotIn("    for name, cmd in steps:\n", body)
+
     def test_signals_at_their_defaults_whatever_t2_inherited(self):
         """A t2 started as `nohup t2 ... &` from a script inherits SIGHUP, SIGINT and SIGQUIT
         ignored, and an ignored signal stays ignored across exec, so a test's child script

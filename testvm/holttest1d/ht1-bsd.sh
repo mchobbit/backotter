@@ -63,6 +63,36 @@ JSON_RUN=""
 ESPFMT=""
 [[ $VARIANT != espfmt ]] || ESPFMT=1 VARIANT=img
 # t2-only-end
+# t2-only: bootunread
+# "bootunread" (the fsmeta/judge comparison 07-B, 2026-12-23; README "Comparison runs"):
+# a plain run, not +img (the run's own bko-holt, HT_HOLT_BIN's, does the load), of a
+# FreeBSD source started by BIOS, in GUEST-bootunread.  Its load reads the dump with its
+# one freebsd-boot partition's boot_code replaced by that of HT_BOOTUNREAD_PART (default
+# vtbd1p1) in HT_BOOTUNREAD_FROM, a real dump of a boot area read with an error (07-R's),
+# copied as it is there (left out when it is absent there): dumps/src-bootunread.json.
+# The source's dump itself, which judge.py reads, is untouched.
+# HT_BOOTUNREAD=base: the load goes on as a plain run's (what it writes is the evidence),
+# and the restored disk's boot is waited for HT_BOOTUNREAD_WAIT polls (default 24, a few
+# minutes, not vm_wait's 120).  HT_BOOTUNREAD=fix: load without --accept-empty must refuse
+# before anything is written (exit 4; --json: boot_area_missing for that partition alone,
+# what boot_code, why unread; logs/rebuild-bootunread.json), within the refusals' first
+# and last MiB check; every other load call gets --accept-empty PART; after close the
+# partition must be all zeros on the new disk, and the plan's note's `gpart bootcode`
+# line runs in the rescuer with DISK the new disk, as a person would run it, before the
+# verify (logs/rebuild-bootunread-again.txt).  (No Test2 cell's: these blocks do nothing
+# in any other run, and it writes no ledger row.)
+BOOTUNREAD="" BU_PART=${HT_BOOTUNREAD_PART:-vtbd1p1} BU_DEV=""
+if [[ $VARIANT == bootunread ]]; then
+    case ${HT_BOOTUNREAD:-} in base|fix) ;; *) echo "HT_VARIANT=bootunread: HT_BOOTUNREAD=base or fix, not ${HT_BOOTUNREAD:-unset}" >&2; exit 2 ;; esac
+    [[ $G == freebsd* || $G == ghostbsd* || $G == hardenedbsd* ]] || { echo "HT_VARIANT=bootunread: a FreeBSD source, not $G" >&2; exit 2; }
+    [[ -n ${HT_BOOTUNREAD_FROM:-} && -f ${HT_BOOTUNREAD_FROM:-} ]] || { echo "HT_VARIANT=bootunread: HT_BOOTUNREAD_FROM=DUMP, a file: not ${HT_BOOTUNREAD_FROM:-unset}" >&2; exit 2; }
+    [[ $BU_PART =~ ^[a-z]+[0-9]+[ps][0-9]+$ ]] || { echo "HT_BOOTUNREAD_PART: a partition's name (vtbd1p1), not $BU_PART" >&2; exit 2; }
+    [[ ${HT_BOOTUNREAD_WAIT:-24} =~ ^[1-9][0-9]{0,2}$ ]] || { echo "HT_BOOTUNREAD_WAIT: 1 to 999 polls, not $HT_BOOTUNREAD_WAIT" >&2; exit 2; }
+    [[ -z ${HT_THROUGH:-} && -z ${HT_RESUME:-} && -z ${HT_QUICK:-} ]] || { echo "HT_VARIANT=bootunread: no HT_THROUGH, HT_RESUME or HT_QUICK (its checks are the rebuild's whole)" >&2; exit 2; }
+    BOOTUNREAD=$HT_BOOTUNREAD VARIANT=""
+    ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_VARIANT=bootunread is no cell's run)" >&2; }
+fi
+# t2-only-end
 # t2-only: rescue
 # "rescue" (docs/design/rescue-tui.md, RT14; ht1.sh's, which says more): an +img run whose
 # rebuild is bko-rescue's, driven over the image's serial console by rescue-drive.py through
@@ -109,11 +139,31 @@ fi
 BS2_RUN=""
 [[ $VARIANT != bs2 ]] || BS2_RUN=1 VARIANT=""
 # t2-only-end
+# t2-only: redump
+# HT_SOURCE_REDUMP='NAME=FILE ...' (ht1.sh's, ht1-lib.sh's ht_redump_parse): the source
+# dumped again in the same boot by each FILE, into dumps/src-NAME.json.  No ":off" here:
+# ht1-bsd.sh has no source prep.
+ht_redump_parse nooff
+# t2-only-end
+# t2-only: no-t2-row
+# HT_NO_T2_ROW=1 (ht1.sh's): no Test2 ledger row, whatever else the run sets.
+case ${HT_NO_T2_ROW:-} in
+    "") ;;
+    1) ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_NO_T2_ROW=1)" >&2; } ;;
+    *) echo "HT_NO_T2_ROW: 1 or unset, not $HT_NO_T2_ROW" >&2; exit 2 ;;
+esac
+# t2-only-end
+# t2-only: key-file-from
+[[ -z ${HT_KEY_FILE_FROM:-} ]] || { echo "HT_KEY_FILE_FROM: ht1.sh's alone (a Linux source's LUKS key files)" >&2; exit 2; }
+# t2-only-end
 case $VARIANT in ""|bigger|oneshot|img) ;; *) echo "HT_VARIANT: bigger, oneshot or img" >&2; exit 2 ;; esac
 GV=$G${VARIANT:+-$VARIANT}
 # t2-only: json
 [[ -z $JSON_RUN ]] || GV=$G-json
 [[ -z $ESPFMT ]] || GV=$G-espfmt
+# t2-only-end
+# t2-only: bootunread
+[[ -z $BOOTUNREAD ]] || GV=$G-bootunread
 # t2-only-end
 # t2-only: rescue
 if [[ -n $RESCUE ]]; then GV=$G-rescue; [[ $RESCUE_UI == plain ]] || GV+=-$RESCUE_UI; fi
@@ -719,6 +769,150 @@ vm_wait() { local key=$1 log=${2:-}
     done
     return 1
 }
+# t2-only: bootunread
+# bootunread_py MODE SRC [FROM PART OUT]: the dump SRC's one freebsd-boot partition.
+# dev: "DEV DISK-INDEX NUMBER" (its disk's place in storage.disks, the order the rescuer
+# attaches the targets in).  layout: OUT is SRC with that partition's boot_code
+# FROM's PART's, as it is there (none there: none here), and a line saying what it is.
+bootunread_py() {
+    python3 -I - "$@" <<'PY'
+import copy, hashlib, json, sys
+FREEBSD_BOOT = "83bd6b9d-7f41-11dc-be0b-001560b84f0f"
+mode, src = sys.argv[1], sys.argv[2]
+try:
+    d = json.load(open(src))
+    found = [(i, p) for i, disk in enumerate(d["storage"]["disks"]) for p in disk.get("partitions") or []
+             if str(p.get("type") or "").lower() == FREEBSD_BOOT]
+except (OSError, ValueError, KeyError, TypeError) as e:
+    sys.exit("bootunread: %s can't be read: %s" % (src, e))
+if len(found) != 1:
+    sys.exit("bootunread: the dump has %d freebsd-boot partitions (%s), want one" % (len(found), ", ".join(str(p.get("name")) for _, p in found) or "none"))
+i, part = found[0]
+if mode == "dev":
+    print(part.get("name"), i, part.get("number"))
+    sys.exit(0)
+frm, name, out = sys.argv[3:6]
+try:
+    raw = open(frm, "rb").read()
+    f = json.loads(raw)
+    there = [p for disk in f["storage"]["disks"] for p in disk.get("partitions") or [] if p.get("name") == name]
+except (OSError, ValueError, KeyError, TypeError) as e:
+    sys.exit("bootunread: %s can't be read: %s" % (frm, e))
+if len(there) != 1:
+    sys.exit("bootunread: %s has %d partitions named %s, want one" % (frm, len(there), name))
+bc = there[0].get("boot_code")
+if bc is None:
+    part.pop("boot_code", None)
+    said = "none"
+else:
+    part["boot_code"] = copy.deepcopy(bc)
+    b64 = bc.get("image_b64") if isinstance(bc, dict) else None
+    said = "kind %s, %s%s" % (bc.get("kind") if isinstance(bc, dict) else bc,
+                              "an image of %d base64 characters" % len(b64) if b64 else "no image",
+                              ", error %s" % json.dumps(bc.get("error")) if isinstance(bc, dict) and bc.get("error") else "")
+json.dump(d, open(out, "w"))
+print("note: bootunread: the load's layout.json (dumps/%s) has %s's boot_code from %s's %s (sha256 %s): %s"
+      % (out.rsplit("/", 1)[-1], part.get("name"), frm, name, hashlib.sha256(raw).hexdigest()[:12], said))
+PY
+}
+# BU_DEV, BU_DISKI and BU_NUM: the source's freebsd-boot partition, its disk's place and
+# its number.  Exit 1, a FAIL said, when the dump has none or more than one.
+BU_DISKI="" BU_NUM=""
+bootunread_dev() {
+    local out
+    if ! out=$(bootunread_py dev "$R/dumps/src.json" 2>&1); then bad "${out##*$'\n'}"; return 1; fi
+    read -r BU_DEV BU_DISKI BU_NUM <<<"$out"
+}
+# (The load's layout.json is src-bootunread.json, made at each put; src.json stays the
+# source's, for judge.py.)  With base, the restored disk's boot is waited for
+# HT_BOOTUNREAD_WAIT polls, not 120: with the boot code BASE wrote it may never start.
+if [[ -n $BOOTUNREAD ]]; then
+    eval "put_plain() $(declare -f put | tail -n +2)"
+    put() {
+        local f=$2 out
+        if [[ $f == "$R/dumps/src.json" && $3 == */layout.json ]]; then
+            f=$R/dumps/src-bootunread.json
+            rm -f "$f"
+            if ! out=$(bootunread_py layout "$2" "$HT_BOOTUNREAD_FROM" "$BU_PART" "$f" 2>&1); then
+                bad "${out##*$'\n'}"; return 1
+            fi
+            say "$out"
+        fi
+        put_plain "$1" "$f" "$3"
+    }
+fi
+if [[ $BOOTUNREAD == base ]]; then
+    eval "vm_wait_plain() $(declare -f vm_wait | tail -n +2)"
+    vm_wait() {
+        [[ ${2:-} == "$R/logs/restored-serial.log" ]] || { vm_wait_plain "$@"; return; }
+        local i
+        for ((i = 0; i < ${HT_BOOTUNREAD_WAIT:-24}; i++)); do
+            TMO=8 sshk "$1" true 2>/dev/null && return 0
+            log_panicked "$2" && return 2
+            sleep 5
+        done
+        return 1
+    }
+fi
+# fix: load's plan without --accept-empty (ARGS: the maps and key files), before anything
+# is written, with --json: exit 4, and its one problem boot_area_missing for BU_DEV, what
+# boot_code, why unread (logs/rebuild-bootunread.json).  Exit 1, a FAIL said, else.
+bootunread_refusal() {  # ARG...
+    local f=$R/logs/rebuild-bootunread.json rc why
+    TMO=600 sshk "$rkey" "echo started >&2; $RHOLT load $RH/layout.json $* --json" > "$f" 2> "${f%.json}.err"
+    rc=$?
+    if ! grep -qx started "${f%.json}.err" || [[ $rc == 255 || $rc == 124 ]]; then
+        harness "load without --accept-empty $BU_DEV: ssh got no answer (exit $rc; logs/rebuild-bootunread.err)"; return 1
+    fi
+    if why=$(python3 -I - "$f" "$rc" "$BU_DEV" 2>&1 <<'PY'
+import json, sys
+f, rc, dev = sys.argv[1:4]
+if rc != "4":
+    sys.exit("exit %s, want 4" % rc)
+try:
+    p = json.load(open(f)).get("problems") or []
+except (OSError, ValueError, AttributeError) as e:
+    sys.exit("its --json output can't be read: %s" % e)
+want = {"code": "boot_area_missing", "dev": dev, "what": "boot_code", "why": "unread"}
+if len(p) != 1 or any(p[0].get(k) != v for k, v in want.items()):
+    sys.exit("want boot_area_missing for %s alone (what boot_code, why unread): %s" % (dev, json.dumps(p)[:600]))
+PY
+    ); then
+        ok "load without --accept-empty $BU_DEV refuses (exit 4): boot_area_missing for $BU_DEV (what boot_code, why unread), and no other problem"
+    else
+        bad "load without --accept-empty $BU_DEV: $(tail -n 1 <<<"$why") (logs/rebuild-bootunread.json)"; return 1
+    fi
+}
+# After close: is the freebsd-boot partition all zeros on the new disk (base: a note of
+# what BASE wrote there; fix: --accept-empty must have left it so)?  Then (fix) the
+# plan's note's `gpart bootcode -p /boot/FILE -i N DISK` line, DISK the new disk, run in
+# the rescuer as printed (logs/rebuild-bootunread-again.txt).
+bootunread_again() {
+    local tgt=${RN[BU_DISKI + 1]} dev line rc out=$R/logs/rebuild-bootunread-again.txt
+    dev=/dev/${tgt}p$BU_NUM
+    sshk "$rkey" "test -c $dev || exit 3; n=\$(dd if=$dev bs=64k 2>/dev/null | wc -c); [ \$((n)) -gt 0 ] || exit 3; dd if=$dev bs=64k 2>/dev/null | od -An -v | tr -d ' 0\n' | grep -q ." >/dev/null 2>&1
+    rc=$?
+    case $BOOTUNREAD:$rc in
+        base:0) say "note: bootunread: $BU_DEV on the new disk ($dev) holds what BASE wrote: not all zeros" ;;
+        base:1) say "note: bootunread: $BU_DEV on the new disk ($dev) is all zeros: BASE wrote nothing there" ;;
+        fix:0) bad "bootunread: $BU_DEV on the new disk ($dev) was written, though --accept-empty $BU_DEV leaves it empty" ;;
+        fix:1) ok "bootunread: $BU_DEV on the new disk ($dev) is all zeros, as --accept-empty $BU_DEV leaves it" ;;
+        *) harness "bootunread: $dev on the new disk couldn't be read (exit $rc)" ;;
+    esac
+    [[ $BOOTUNREAD == fix ]] || return 0
+    line=$(cat "$R"/logs/rebuild-*.out "$R"/logs/rebuild-*.err 2>/dev/null | grep -F -- "--accept-empty: " |
+        grep -oE 'gpart bootcode -p /boot/[A-Za-z0-9_.-]+ -i [0-9]+ DISK' | sort -u)
+    if [[ -z $line || $line == *$'\n'* ]]; then
+        bad "bootunread: load's --accept-empty note for $BU_DEV gives $( [[ -z $line ]] && echo "no gpart bootcode line" || echo "more than one: ${line//$'\n'/; }") (logs/rebuild-*.out, .err)"; return 1
+    fi
+    line="${line% DISK} $tgt"
+    if TMO=120 sshk "$rkey" "$line" > "$out" 2>&1; then
+        ok "bootunread: the note's line run in the rescuer, DISK the new disk: $line ($(tail -n 1 "$out"))"
+    else
+        bad "bootunread: the note's line in the rescuer: $line: $(tail -n 1 "$out")"
+    fi
+}
+# t2-only-end
 # 0: the console at LOG has a kernel's panic line: "panic: " at a line's
 # start (FreeBSD, OpenBSD, DragonFly; NetBSD's after its "[ 2.36] "
 # timestamp), illumos' "panic[cpu1]/thread=ADDR: ".  Not "ddb.onpanic: "
@@ -1519,6 +1713,9 @@ phase_source() {
     if [[ -s $R/dumps/src.json ]] && ! kwhy=$(geli_keys_take "$gkey" "$R/dumps/src.json"); then
         bad "the source's GELI key files for the rescuer: $kwhy"
     fi
+    # t2-only: redump
+    ((${#REDUMP_NAMES[@]} == 0)) || ht_redump "$gkey" /tmp put
+    # t2-only-end
     sshk "$gkey" "rm -f /tmp/bko-holt"
     vm_down "$gkey"
     [[ $PLAT != illumos ]] || be_boot_source
@@ -2102,6 +2299,14 @@ phase_rebuild() {
         how+="; ${geli:+GELI}${sr:+softraid}: ${kf[*]}"
     fi
     ok "rescuer up$how"
+    # t2-only: bootunread
+    # (bu_kf: the key files without fix's --accept-empty, for its refusal below.)
+    local bu_kf=("${kf[@]}")
+    if [[ -n $BOOTUNREAD ]]; then
+        [[ -s $R/dumps/src-bootunread.json ]] && bootunread_dev || { vm_down "$rkey"; return; }
+        [[ $BOOTUNREAD != fix ]] || { kf+=(--accept-empty "$BU_DEV"); kf0+=(--accept-empty "$BU_DEV"); }
+    fi
+    # t2-only-end
     # t2-only: json
     [[ -z $JSON_RUN ]] || json_keys_put "$rkey" || { bad "rescuer setup (the password file into $JKEYS)"; vm_down "$rkey"; return; }
     # t2-only-end
@@ -2151,6 +2356,9 @@ phase_rebuild() {
             fi
         done
     fi
+    # t2-only: bootunread
+    if [[ $BOOTUNREAD == fix ]]; then bootunread_refusal "${map[@]}" "${bu_kf[@]}" || { kept_or_down; return; }; fi
+    # t2-only-end
     map+=("${kf[@]}")
     [[ $quick == 1 ]] || {
     load_step 0 dry-partition "${map[@]}" --only partition
@@ -2267,6 +2475,9 @@ phase_rebuild() {
             bad "the decoy changed (logs/edges-before.txt, edges-end.txt)"
         fi
     fi
+    # t2-only: bootunread
+    [[ -z $BOOTUNREAD ]] || bootunread_again
+    # t2-only-end
     sshk "$rkey" "cat /var/run/bko-holt/log/load.log" > "$R/logs/rebuild-load.log"
     rescuer_fma "$rkey"
     # A rebuild that failed keeps the rescuer's sshd log: the overlay it

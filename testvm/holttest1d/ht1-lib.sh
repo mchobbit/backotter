@@ -867,6 +867,73 @@ ht_holt_pick() {  # PLAT
     got=$(sha256sum "$HOLT" | cut -d' ' -f1)
     [[ $got == "$want" ]] || ht_die "$HOLT is ${got:0:12}; $set/SHA256SUMS says ${want:0:12} (promote holt-bin again)"
 }
+# t2-only: redump
+# HT_SOURCE_REDUMP='NAME=FILE[:off] ...' (ht1.sh and ht1-bsd.sh; the fsmeta/judge
+# comparisons of 2026-12-23): after the source's dump, in the same boot, the source is
+# dumped again by each FILE (another bko-holt build, on this host, copied in), with the
+# main dump's own flags, into dumps/src-NAME.json (its stderr logs/source-dump-NAME.err),
+# in the order given.  ":off" first runs the source prep's /run/bko-fault/off (a fault
+# prep's undo, prep/fault-*.sh), once: the fault stays off for every dump after it.
+# logs/redump.txt names each FILE by its sha256.  (No Test2 cell sets it: these blocks
+# key no cell and do nothing in another run.)
+# ht_redump_parse [NOOFF]: REDUMP_NAMES, REDUMP_FILES and REDUMP_OFF (1 or "") from it;
+# exit 2 on a word that isn't NAME=FILE[:off] (NAME of a-z, 0-9 and -, FILE an absolute
+# path), a NAME given twice or one a driver writes itself (src-read.json and the like), a
+# FILE that isn't there, or, with NOOFF (a driver with no fault prep), an ":off".
+REDUMP_NAMES=() REDUMP_FILES=() REDUMP_OFF=()
+ht_redump_parse() {  # [NOOFF]
+    local w ws=() n
+    REDUMP_NAMES=() REDUMP_FILES=() REDUMP_OFF=()
+    read -ra ws <<<"${HT_SOURCE_REDUMP:-}"
+    for w in "${ws[@]}"; do
+        [[ $w =~ ^([a-z0-9][a-z0-9-]*)=(/[^:]*[^:/])(:off)?$ ]] ||
+            { echo "HT_SOURCE_REDUMP: NAME=FILE[:off] ..., NAME of a-z, 0-9 and -, FILE an absolute path: not $w" >&2; exit 2; }
+        case ${BASH_REMATCH[1]} in read|judged|nodm|espfmt|bootunread)
+            echo "HT_SOURCE_REDUMP: $w: dumps/src-${BASH_REMATCH[1]}.json is a driver's own" >&2; exit 2 ;;
+        esac
+        for n in "${REDUMP_NAMES[@]}"; do
+            [[ $n != "${BASH_REMATCH[1]}" ]] || { echo "HT_SOURCE_REDUMP: $n twice" >&2; exit 2; }
+        done
+        [[ -z ${BASH_REMATCH[3]} || -z ${1:-} ]] || { echo "HT_SOURCE_REDUMP: $w: ${0##*/} has no fault prep to turn off" >&2; exit 2; }
+        [[ -f ${BASH_REMATCH[2]} ]] || { echo "HT_SOURCE_REDUMP: $w: no file ${BASH_REMATCH[2]}" >&2; exit 2; }
+        REDUMP_NAMES+=("${BASH_REMATCH[1]}") REDUMP_FILES+=("${BASH_REMATCH[2]}") REDUMP_OFF+=("${BASH_REMATCH[3]:+1}")
+    done
+}
+# ht_redump KEY DIR PUT [FLAG...]: the dumps HT_SOURCE_REDUMP asks for, on the running
+# source: each FILE put (PUT KEY FILE DEST: the driver's copy-in) as DIR/bko-holt-NAME,
+# run as `dump FLAG...`, then removed.  A PASS or FAIL line for each; a fault that
+# couldn't be turned off is the harness's FAIL, and no dump comes after it (exit 1).
+ht_redump() {  # KEY DIR PUT [FLAG...]
+    local key=$1 dir=$2 putf=$3 i name file dest out err sum off=0 what
+    shift 3
+    : > "$R/logs/redump.txt"
+    for i in "${!REDUMP_NAMES[@]}"; do
+        name=${REDUMP_NAMES[i]} file=${REDUMP_FILES[i]}
+        out=$R/dumps/src-$name.json err=$R/logs/source-dump-$name.err dest=$dir/bko-holt-$name
+        rm -f "$out" "$err"
+        if [[ -n ${REDUMP_OFF[i]} ]] && ((off == 0)); then
+            if ! sshk "$key" 'sh /run/bko-fault/off' > "$R/logs/source-fault-off.txt" 2>&1; then
+                harness "the source's fault couldn't be turned off for HT_SOURCE_REDUMP's $name (logs/source-fault-off.txt: $(tail -n 1 "$R/logs/source-fault-off.txt"))"
+                return 1
+            fi
+            off=1
+            say "note: the source's fault turned off (/run/bko-fault/off: $(tail -n 1 "$R/logs/source-fault-off.txt"))"
+        fi
+        sum=$(sha256sum "$file" | cut -d' ' -f1)
+        what="$name: $file (sha256 ${sum:0:12})$( ((off)) && echo ", the fault off")"
+        printf '%s\t%s\t%s\t%s\n' "$name" "$file" "$sum" "$( ((off)) && echo off || echo on)" >> "$R/logs/redump.txt"
+        if ! "$putf" "$key" "$file" "$dest"; then
+            harness "the source's dump again by $what: couldn't copy it in"; continue
+        fi
+        if sshk "$key" "$dest" dump "$@" > "$out" 2> "$err"; then
+            ok "dump of the source again by $what${*:+ ($*)}: dumps/src-$name.json"
+        else
+            bad "dump of the source again by $what: $(tail -n 1 "$err")"
+        fi
+        sshk "$key" "rm -f $dest"
+    done
+}
+# t2-only-end
 
 # RUSTIC=R/rustic-bko: a copy of the set's PLAT/rustic-bko, checked against
 # the set's SHA256SUMS.  The set is HT_ROUND's ~/backotter-work/roundNAME/bin,

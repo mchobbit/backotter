@@ -1,0 +1,427 @@
+"""The fsmeta/judge comparisons' knobs in HoltTest1's drivers (2026-12-23;
+testvm/holttest1d/README.md, "Comparison runs"): HT_SOURCE_REDUMP (ht1-lib.sh's
+ht_redump_parse and ht_redump, called by ht1.sh and ht1-bsd.sh), HT_NO_T2_ROW,
+ht1.sh's HT_KEY_FILE_FROM and ht1-bsd.sh's HT_VARIANT=bootunread.  The drivers'
+blocks and functions run in bash with a fake ssh: no VM, no root, no host."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+sys.path.insert(0, str(TESTS.parent))
+from t2lib import keys  # noqa: E402
+
+HOLT = TESTS.parent.parent / "holttest1d"
+HT1, BSD, LIB = HOLT / "ht1.sh", HOLT / "ht1-bsd.sh", HOLT / "ht1-lib.sh"
+FREEBSD_BOOT = "83bd6b9d-7f41-11dc-be0b-001560b84f0f"
+
+
+def blocks(path, name):
+    """The text of PATH's "# t2-only: NAME" blocks (indented ones too)."""
+    return re.findall(rf"^[ \t]*# t2-only: {name}\n(.*?)^[ \t]*# t2-only-end\n", path.read_text(), re.M | re.S)
+
+
+def function(path, name):
+    """NAME's definition in PATH, from its "NAME() {" line to the next "}" of its own."""
+    m = re.search(rf"^{re.escape(name)}\(\) {{.*?^}}\n", path.read_text(), re.M | re.S)
+    assert m, f"no function {name} in {path.name}"
+    return m.group(0)
+
+
+def bash(script, env=None):
+    return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                          env=dict({"PATH": os.environ["PATH"]}, **(env or {})))
+
+
+STUBS = """set -uo pipefail
+ok() { echo "PASS $*"; }; bad() { echo "FAIL $*"; }; harness() { echo "HARNESS $*"; }; say() { echo "$*"; }
+"""
+
+
+class Cells(unittest.TestCase):
+    """No Test2 cell keys the new lines, and the variant lists the drivers share are as they were."""
+
+    WORDS = ((HT1, b"REDUMP"), (HT1, b"HT_NO_T2_ROW"), (HT1, b"KFF"), (HT1, b"HT_KEY_FILE_FROM"),
+             (BSD, b"BOOTUNREAD"), (BSD, b"bootunread_"), (BSD, b"REDUMP"), (BSD, b"HT_NO_T2_ROW"),
+             (BSD, b"HT_KEY_FILE_FROM"), (BSD, b"bu_kf"), (LIB, b"ht_redump"), (LIB, b"REDUMP_"))
+
+    def test_no_cell_keys_them(self):
+        for p, word in self.WORDS:
+            data = p.read_bytes()
+            self.assertIn(word, data, p.name)
+            for variant in (None, "bigger", "oneshot", "degraded", "img", "reformat-ext4", "bs2", "json", "rescue", "espfmt"):
+                self.assertNotIn(word, keys.only_text(data, variant), (p.name, word, variant))
+
+    def test_the_variant_lines_are_as_they_were(self):
+        # (ht1-lib-test.sh's case 50 holds ht1-bsd.sh's variants to ht1.sh's: bootunread is
+        # set aside before the case line, as json and bs2 are.)
+        self.assertIn('case $VARIANT in ""|bigger|oneshot|img) ;; *) echo "HT_VARIANT: bigger, oneshot or img" >&2; exit 2 ;; esac\n',
+                      BSD.read_text())
+        self.assertNotRegex(HT1.read_text(), r'(?m)^case \$VARIANT in "".*bootunread')
+
+
+class Redump(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(prefix="ht1-cmp-")
+        self.addCleanup(t.cleanup)
+        self.t = Path(t.name)
+        self.r = self.t / "r"
+        for d in ("logs", "dumps"):
+            (self.r / d).mkdir(parents=True)
+        for f in ("base", "fix"):
+            (self.t / f).write_text(f"bko-holt {f}\n")
+
+    def parse(self, value, arg=""):
+        script = STUBS + blocks(LIB, "redump")[0] + f'ht_redump_parse {arg}; echo "[${{REDUMP_NAMES[*]}}] [${{REDUMP_FILES[*]}}] [${{REDUMP_OFF[*]}}]"\n'
+        return bash(script, {"HT_SOURCE_REDUMP": value} if value is not None else {})
+
+    def test_parse(self):
+        self.assertEqual(self.parse(None).stdout, "[] [] []\n")
+        r = self.parse(f"clean={self.t}/fix:off baseclean={self.t}/base")
+        self.assertEqual(r.stdout, f"[clean baseclean] [{self.t}/fix {self.t}/base] [1 ]\n", r)
+        self.assertEqual(self.parse(f"  base={self.t}/base  ").stdout, f"[base] [{self.t}/base] []\n")
+
+    def test_parse_refuses(self):
+        for value, arg, said in ((f"Base={self.t}/base", "", "NAME=FILE"), (f"base={self.t}/base:on", "", "NAME=FILE"),
+                                 ("base=rel/base", "", "absolute"), (f"base={self.t}/", "", "NAME=FILE"),
+                                 (f"read={self.t}/base", "", "driver's own"), (f"espfmt={self.t}/base", "", "driver's own"),
+                                 (f"a={self.t}/base a={self.t}/fix", "", "a twice"), (f"a={self.t}/none", "", "no file"),
+                                 (f"a={self.t}/base:off", "nooff", "no fault prep"), ("a=/x/*", "", "no file")):
+            r = self.parse(value, arg)
+            self.assertEqual(r.returncode, 2, (value, r))
+            self.assertIn(said, r.stderr, value)
+            self.assertIn("HT_SOURCE_REDUMP", r.stderr)
+
+    def redump(self, value, sshk, flags="--keep-luks-header all"):
+        script = (STUBS + f"R={self.r}\n" + blocks(LIB, "redump")[0]
+                  + f'gput() {{ echo "put $*" >> "$R/calls"; cp "$2" "{self.t}/in-${{3##*/}}"; }}\n'
+                  + f'sshk() {{ echo "ssh $*" >> "$R/calls"; {sshk}\n}}\n'
+                  + f"ht_redump_parse; ht_redump g /root gput {flags}; echo rc=$?\n")
+        return bash(script, {"HT_SOURCE_REDUMP": value})
+
+    OK_SSH = 'case $2 in "sh /run/bko-fault/off") echo "bko-fault: off: 1 call(s) failed" ;; */bko-holt-*) echo "{\\"by\\": \\"$2\\"}" ;; esac'
+
+    def test_redump(self):
+        out = self.redump(f"plain={self.t}/base clean={self.t}/fix:off baseclean={self.t}/base", self.OK_SSH)
+        self.assertEqual(out.stderr, "")
+        self.assertIn("rc=0", out.stdout)
+        self.assertEqual(out.stdout.count("PASS"), 3, out.stdout)
+        self.assertNotRegex(out.stdout, "FAIL|HARNESS")
+        calls = (self.r / "calls").read_text().splitlines()
+        # The fault goes off once, after the first dump and before the first :off one.
+        self.assertEqual([c for c in calls if "bko-fault" in c], ["ssh g sh /run/bko-fault/off"])
+        dumps = [c for c in calls if c.endswith(" dump --keep-luks-header all")]
+        self.assertEqual(dumps, [f"ssh g /root/bko-holt-{n} dump --keep-luks-header all" for n in ("plain", "clean", "baseclean")])
+        self.assertLess(calls.index(dumps[0]), calls.index("ssh g sh /run/bko-fault/off"))
+        self.assertLess(calls.index("ssh g sh /run/bko-fault/off"), calls.index(dumps[1]))
+        for n in ("plain", "clean", "baseclean"):
+            self.assertEqual(json.loads((self.r / f"dumps/src-{n}.json").read_text()), {"by": f"/root/bko-holt-{n}"})
+            self.assertIn(f"ssh g rm -f /root/bko-holt-{n}", calls)
+        self.assertEqual((self.t / "in-bko-holt-clean").read_text(), "bko-holt fix\n")
+        rows = [line.split("\t") for line in (self.r / "logs/redump.txt").read_text().splitlines()]
+        self.assertEqual([(r[0], r[1], r[3]) for r in rows],
+                         [("plain", f"{self.t}/base", "on"), ("clean", f"{self.t}/fix", "off"), ("baseclean", f"{self.t}/base", "off")])
+        self.assertTrue(all(re.fullmatch("[0-9a-f]{64}", r[2]) for r in rows))
+        self.assertRegex(out.stdout, r"PASS dump of the source again by clean: .*/fix \(sha256 [0-9a-f]{12}\), the fault off "
+                                     r"\(--keep-luks-header all\): dumps/src-clean.json")
+        self.assertIn("note: the source's fault turned off", out.stdout)
+
+    def test_no_flags(self):
+        out = self.redump(f"base={self.t}/base", self.OK_SSH, flags="")
+        self.assertIn("ssh g /root/bko-holt-base dump\n", (self.r / "calls").read_text())
+        self.assertRegex(out.stdout, r"PASS .*\): dumps/src-base.json\n")
+
+    def test_a_fault_that_stays_on_ends_it(self):
+        out = self.redump(f"clean={self.t}/fix:off base={self.t}/base",
+                          'case $2 in "sh /run/bko-fault/off") echo "umount failed"; return 1 ;; *) echo "{}" ;; esac')
+        self.assertIn("HARNESS the source's fault couldn't be turned off for HT_SOURCE_REDUMP's clean", out.stdout)
+        self.assertIn("rc=1", out.stdout)
+        self.assertNotIn("dump", (self.r / "calls").read_text())
+        self.assertFalse((self.r / "dumps/src-clean.json").exists())
+
+    def test_a_failed_dump_is_a_fail(self):
+        out = self.redump(f"base={self.t}/base fix={self.t}/fix",
+                          'case $2 in *-base) echo "boom" >&2; return 1 ;; *) echo "{}" ;; esac')
+        self.assertRegex(out.stdout, r"FAIL dump of the source again by base: .*: boom\n")
+        self.assertIn("PASS dump of the source again by fix", out.stdout)
+
+    def test_the_drivers_call_it_after_the_dump(self):
+        body = re.search(r"^phase_source\(\) {.*?^}\n", HT1.read_text(), re.M | re.S).group(0)
+        at = body.index('ht_redump "$gkey" /root gput "${dflags[@]}"')
+        self.assertLess(body.index('sshk "$gkey" /root/bko-holt dump "${dflags[@]}"'), at)
+        self.assertLess(body.index("lunread_source"), at, "after luksunread's header is back")
+        self.assertLess(at, body.index("sshk \"$gkey\" 'rm -f /root/bko-holt'"))
+        body = re.search(r"^phase_source\(\) {.*?^}\n", BSD.read_text(), re.M | re.S).group(0)
+        at = body.index('ht_redump "$gkey" /tmp put')
+        self.assertLess(body.index('sshk "$gkey" /tmp/bko-holt dump >'), at)
+        self.assertLess(at, body.index('sshk "$gkey" "rm -f /tmp/bko-holt"'))
+        self.assertIn("ht_redump_parse\n", blocks(HT1, "redump")[0])
+        self.assertIn("ht_redump_parse nooff\n", blocks(BSD, "redump")[0])
+
+
+class NoRow(unittest.TestCase):
+    def row(self, path, value):
+        script = STUBS + "ht_t2_row() { echo row; }\n" + blocks(path, "no-t2-row")[0] + "ht_t2_row 0 0 --k x\n"
+        return bash(script, {} if value is None else {"HT_NO_T2_ROW": value})
+
+    def test_no_row(self):
+        for path in (HT1, BSD):
+            self.assertEqual(self.row(path, None).stdout, "row\n")
+            r = self.row(path, "1")
+            self.assertEqual((r.stdout, r.returncode), ("", 0), r)
+            self.assertIn("no Test2 ledger row (HT_NO_T2_ROW=1)", r.stderr)
+            for v in ("0", "yes", "2"):
+                self.assertEqual(self.row(path, v).returncode, 2, (path.name, v))
+
+    def test_it_comes_after_the_drivers_own(self):
+        # (Its ht_t2_row is the last one defined before the run starts.)
+        for path in (HT1, BSD):
+            text = path.read_text()
+            head = text[:text.index("\nht_paths")]
+            last = head.rindex("ht_t2_row() {")
+            self.assertLess(head.rindex("# t2-only: no-t2-row"), last, path.name)
+            self.assertGreater(head.index("# t2-only-end", last), last)
+            self.assertNotIn("# t2-only:", head[head.rindex("# t2-only: no-t2-row") + 1:last], path.name)
+
+
+class KeyFileFrom(unittest.TestCase):
+    def settings(self, **env):
+        script = ("set -uo pipefail; VARIANT=${V:-} RF_VARIANT= JSON_RUN= RESCUE= ROLOG= LUNREAD=\n"
+                  + blocks(HT1, "key-file-from")[0] + 'echo "[$KFF]"\n')
+        return bash(script, env)
+
+    def test_settings(self):
+        self.assertEqual(self.settings().stdout, "[]\n")
+        self.assertEqual(self.settings(HT_KEY_FILE_FROM="boot").stdout, "[boot]\n")
+        for env in ({"HT_KEY_FILE_FROM": "verify"}, {"HT_KEY_FILE_FROM": "boot", "V": "oneshot"},
+                    {"HT_KEY_FILE_FROM": "boot", "HT_RESUME": "1"}, {"HT_KEY_FILE_FROM": "boot", "HT_REFORMAT": "/=xfs"}):
+            r = self.settings(**env)
+            self.assertEqual(r.returncode, 2, env)
+            self.assertIn("HT_KEY_FILE_FROM", r.stderr)
+        r = bash("set -uo pipefail\n" + blocks(BSD, "key-file-from")[0], {"HT_KEY_FILE_FROM": "boot"})
+        self.assertEqual(r.returncode, 2, "ht1-bsd.sh refuses it")
+
+    def split(self, *flags):
+        script = (STUBS + "VARIANT= RF_VARIANT= JSON_RUN= RESCUE= ROLOG= LUNREAD=\n" + blocks(HT1, "key-file-from")[0]
+                  + 'kff_split "$@"; echo "rc=$? [${KFF_KEYS[*]}] [${KFF_REST[*]}]"\n')
+        return subprocess.run(["bash", "-c", script, "x", *flags], capture_output=True, text=True,
+                              env={"PATH": os.environ["PATH"], "HT_KEY_FILE_FROM": "boot"})
+
+    def test_split(self):
+        out = self.split("--no-nvram", "--key-file", "luks-1=/mnt/share/passphrase", "--reformat", "/=xfs",
+                         "--key-file", "rpool=/mnt/share/passphrase").stdout
+        self.assertIn("rc=0 [--key-file luks-1=/mnt/share/passphrase --key-file rpool=/mnt/share/passphrase] "
+                      "[--no-nvram --reformat /=xfs]\n", out)
+        self.assertIn("note: HT_KEY_FILE_FROM=boot: --key-file luks-1", out)
+        out = self.split("--no-nvram").stdout
+        self.assertIn("HARNESS HT_KEY_FILE_FROM=boot: load gets no --key-file", out)
+        self.assertIn("rc=1", out)
+
+    def test_where_the_rebuild_takes_them(self):
+        body = re.search(r"^phase_rebuild\(\) {.*?^}\n", HT1.read_text(), re.M | re.S).group(0)
+        split = body.index('kff_split "${flags[@]}"')
+        self.assertLess(body.index('print(f"--key-file {n}=/mnt/share/passphrase")'), split)
+        self.assertLess(body.index("lunread_refusal"), split)
+        self.assertLess(split, body.index('load_step 0 dry-partition "${map[@]}" "${flags[@]}" --only partition'))
+        self.assertLess(split, body.index('local map=("${map[@]}" "${erase[@]}" "${flags[@]}")'))
+        back = body.index('[[ -z $KFF || $s != "$KFF" ]] || map+=("${KFF_KEYS[@]}")')
+        loop = body.index('for ((k = 0; k < ${#stages[@]}; k++)); do')
+        stage = body.index('TMO=3600 load_step 0 "$tag" "${map[@]}"')
+        self.assertTrue(loop < back < stage)
+
+    def test_the_stages_get_them_from_kff(self):
+        """The loop's lines, run: the stages before boot and their status calls without the key files."""
+        script = (STUBS + "KFF=boot KFF_KEYS=(--key-file c=/k)\nmap=(--map vda=vdb)\n"
+                  + "for s in partition assemble format mount restore boot close; do\n"
+                  + next(b for b in blocks(HT1, "key-file-from") if "map+=" in b) + 'echo "$s ${map[*]}"\ndone\n')
+        out = bash(script).stdout.splitlines()
+        self.assertEqual(out[:5], [f"{s} --map vda=vdb" for s in ("partition", "assemble", "format", "mount", "restore")])
+        self.assertEqual(out[5:], [f"{s} --map vda=vdb --key-file c=/k" for s in ("boot", "close")])
+
+
+def bsd_dump(boot_code, name="vtbd0p1", disk="vtbd0", more=()):
+    parts = [{"name": name, "number": 1, "type": FREEBSD_BOOT, "size_bytes": 524288}]
+    if boot_code is not None:
+        parts[0]["boot_code"] = boot_code
+    parts.append({"name": disk + "p2", "number": 2, "type": "516e7cba-6ecf-11d6-8ff8-00022d09712b"})
+    return {"storage": {"disks": [{"name": "vtbd9", "partitions": []}, {"name": disk, "partitions": parts}, *more]}}
+
+
+class BootUnread(unittest.TestCase):
+    UNREAD = {"kind": "unread", "image_b64": None, "error": "reading stopped at byte 65536 of 524288"}
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(prefix="ht1-cmp-")
+        self.addCleanup(t.cleanup)
+        self.t = Path(t.name)
+        self.r = self.t / "r"
+        for d in ("logs", "dumps"):
+            (self.r / d).mkdir(parents=True)
+        (self.r / "dumps/src.json").write_text(json.dumps(bsd_dump({"kind": "gptzfsboot", "image_b64": "QUJD"})))
+        (self.t / "from.json").write_text(json.dumps(bsd_dump(self.UNREAD, "vtbd1p1", "vtbd1")))
+
+    def settings(self, **env):
+        script = ("set -uo pipefail; VARIANT=${HT_VARIANT:-} G=${G:-freebsd15}\nht_t2_row() { echo row; }\n"
+                  + blocks(BSD, "bootunread")[0] + 'echo "[$BOOTUNREAD] [$VARIANT] [$BU_PART]"; ht_t2_row\n')
+        return bash(script, env)
+
+    def test_settings(self):
+        self.assertEqual(self.settings().stdout, "[] [] [vtbd1p1]\nrow\n")
+        f = str(self.t / "from.json")
+        for v in ("base", "fix"):
+            r = self.settings(HT_VARIANT="bootunread", HT_BOOTUNREAD=v, HT_BOOTUNREAD_FROM=f)
+            self.assertEqual(r.stdout, f"[{v}] [] [vtbd1p1]\n", r)
+            self.assertIn("no Test2 ledger row", r.stderr)
+        good = {"HT_VARIANT": "bootunread", "HT_BOOTUNREAD": "fix", "HT_BOOTUNREAD_FROM": f}
+        for change in ({"HT_BOOTUNREAD": "new"}, {"HT_BOOTUNREAD_FROM": str(self.t / "none")}, {"HT_BOOTUNREAD_FROM": ""},
+                       {"G": "netbsd11"}, {"HT_BOOTUNREAD_PART": "vtbd1"}, {"HT_BOOTUNREAD_WAIT": "0"},
+                       {"HT_THROUGH": "boot"}, {"HT_QUICK": "1"}, {"HT_RESUME": "1"}):
+            r = self.settings(**dict(good, **change))
+            self.assertEqual(r.returncode, 2, (change, r))
+        self.assertIn("[ -z $BOOTUNREAD ]] || GV=$G-bootunread".replace("[ -z", "[[ -z"), blocks(BSD, "bootunread")[1])
+
+    def funcs(self, mode, body, sshk=":"):
+        script = (STUBS + f"R={self.r} BOOTUNREAD={mode} BU_PART=vtbd1p1 BU_DEV= HT_BOOTUNREAD_FROM={self.t}/from.json\n"
+                  + "rkey=rk RHOLT=/tmp/ht1/bko-holt RH=/tmp/ht1 RN=(vtbd0 vtbd1 vtbd2)\n"
+                  + 'put() { echo "put_plain $*"; }\n'
+                  + 'vm_wait() { echo "plain vm_wait $*"; }\nlog_panicked() { return 1; }\nsleep() { :; }\n'
+                  + f"sshk() {{ {sshk}\n}}\n"
+                  + blocks(BSD, "bootunread")[2] + body + "\n")
+        r = bash(script)
+        self.assertEqual(r.stderr, "", r)
+        return r.stdout
+
+    def test_dev(self):
+        self.assertEqual(self.funcs("fix", 'bootunread_dev; echo "rc=$? [$BU_DEV] [$BU_DISKI] [$BU_NUM]"'),
+                         "rc=0 [vtbd0p1] [1] [1]\n")
+        d = bsd_dump(None, more=[{"name": "vtbd2", "partitions": [{"name": "vtbd2p1", "type": FREEBSD_BOOT.upper()}]}])
+        (self.r / "dumps/src.json").write_text(json.dumps(d))
+        self.assertRegex(self.funcs("fix", 'bootunread_dev; echo "rc=$?"'),
+                         r"^FAIL bootunread: the dump has 2 freebsd-boot partitions \(vtbd0p1, vtbd2p1\), want one\nrc=1\n$")
+
+    def test_layout(self):
+        out = self.funcs("fix", f'put rk "$R/dumps/src.json" /tmp/ht1/layout.json; echo "rc=$?"; put rk {self.t}/x /tmp/ht1/x')
+        self.assertRegex(out, r"^note: bootunread: the load's layout.json \(dumps/src-bootunread.json\) has vtbd0p1's boot_code from "
+                              r".*/from.json's vtbd1p1 \(sha256 [0-9a-f]{12}\): kind unread, no image, error \"reading stopped")
+        self.assertIn(f"put_plain rk {self.r}/dumps/src-bootunread.json /tmp/ht1/layout.json\nrc=0\n", out)
+        self.assertIn(f"put_plain rk {self.t}/x /tmp/ht1/x\n", out, "any other file goes as it is")
+        made = json.loads((self.r / "dumps/src-bootunread.json").read_text())
+        self.assertEqual(made["storage"]["disks"][1]["partitions"][0]["boot_code"], self.UNREAD)
+        want = bsd_dump(self.UNREAD)
+        self.assertEqual(made, want, "nothing else changed")
+        self.assertEqual(json.loads((self.r / "dumps/src.json").read_text()),
+                         bsd_dump({"kind": "gptzfsboot", "image_b64": "QUJD"}), "the source's dump is untouched")
+
+    def test_layout_absent_there_is_absent_here(self):
+        (self.t / "from.json").write_text(json.dumps(bsd_dump(None, "vtbd1p1", "vtbd1")))
+        out = self.funcs("base", 'put rk "$R/dumps/src.json" /tmp/ht1/layout.json')
+        self.assertIn("boot_code from", out)
+        self.assertIn(": none\n", out)
+        self.assertNotIn("boot_code", json.dumps(json.loads((self.r / "dumps/src-bootunread.json").read_text())["storage"]["disks"][1]))
+
+    def test_layout_refused(self):
+        (self.t / "from.json").write_text(json.dumps(bsd_dump(self.UNREAD, "vtbd2p1", "vtbd2")))
+        (self.r / "dumps/src-bootunread.json").write_text("{}")
+        out = self.funcs("fix", 'put rk "$R/dumps/src.json" /tmp/ht1/layout.json; echo "rc=$?"')
+        self.assertRegex(out, r"^FAIL bootunread: .*from.json has 0 partitions named vtbd1p1, want one\nrc=1\n$")
+        self.assertFalse((self.r / "dumps/src-bootunread.json").exists(), "no layout left from a last try")
+
+    def test_wait(self):
+        out = self.funcs("base", 'HT_BOOTUNREAD_WAIT=3; vm_wait k "$R/logs/rescuer-serial.log"; vm_wait k "$R/logs/restored-serial.log"; echo "rc=$?"',
+                         'echo "poll $*" >&2; return 1')
+        # (sshk's stderr goes to /dev/null in the poll.)
+        self.assertEqual(out, f"plain vm_wait k {self.r}/logs/rescuer-serial.log\nrc=1\n")
+        self.assertIn("plain vm_wait", self.funcs("fix", 'vm_wait k "$R/logs/restored-serial.log"'), "fix waits as ever")
+
+    def test_wait_polls(self):
+        out = self.funcs("base", 'HT_BOOTUNREAD_WAIT=4; vm_wait k "$R/logs/restored-serial.log"; echo "rc=$?"; cat "$R/polls"',
+                         'echo "$2" >> "$R/polls"; return 1')
+        self.assertEqual(out, "rc=1\n" + "true\n" * 4)
+
+    def refusal(self, problems, rc=4, started=True):
+        (self.r / "plan.json").write_text(json.dumps({"problems": problems}))
+        return self.funcs("fix", 'BU_DEV=vtbd0p1; bootunread_refusal --map vtbd0=vtbd1; echo "rc=$?"',
+                          f'echo "$2" > "$R/cmd"; {"echo started >&2; " if started else ""}cat "$R/plan.json"; return {rc}')
+
+    MISSING = {"code": "boot_area_missing", "dev": "vtbd0p1", "what": "boot_code", "why": "unread", "boots": "no"}
+
+    def test_refusal(self):
+        out = self.refusal([self.MISSING])
+        self.assertIn("PASS load without --accept-empty vtbd0p1 refuses (exit 4)", out)
+        self.assertIn("rc=0", out)
+        cmd = (self.r / "cmd").read_text()
+        self.assertIn("/tmp/ht1/bko-holt load /tmp/ht1/layout.json --map vtbd0=vtbd1 --json", cmd)
+        self.assertNotIn("--accept-empty", cmd)
+        self.assertNotIn("--commit", cmd)
+
+    def test_refusal_wrong(self):
+        for problems, rc in (([], 0), ([self.MISSING], 0), ([], 4), ([dict(self.MISSING, why="too_big")], 4),
+                             ([dict(self.MISSING, dev="vtbd0p2")], 4), ([dict(self.MISSING, what="esp")], 4),
+                             ([self.MISSING, {"code": "other"}], 4)):
+            out = self.refusal(problems, rc)
+            self.assertIn("FAIL", out, (problems, rc))
+            self.assertIn("rc=1", out)
+        self.assertIn("HARNESS", self.refusal([self.MISSING], 255, started=False))
+
+    NOTE = ("note: --accept-empty: vtbd0p1: its boot code couldn't be read whole; it comes back empty; if it doesn't start, "
+            "write it again from this rescue system: gpart bootcode -p /boot/gptzfsboot -i 1 DISK (DISK: the new disk)\n")
+
+    def again(self, mode, zero_rc, note=NOTE, gpart_rc=0):
+        (self.r / "cmds").unlink(missing_ok=True)
+        (self.r / "logs/rebuild-boot.out").write_text(note)
+        (self.r / "logs/rebuild-close.out").write_text(note)
+        return self.funcs(mode, 'BU_DEV=vtbd0p1 BU_DISKI=0 BU_NUM=1; bootunread_again; echo "rc=$?"; cat "$R/cmds"',
+                          f'echo "$2" >> "$R/cmds"; case $2 in "test -c "*) return {zero_rc} ;; gpart*) echo "partcode written to vtbd1p1"; return {gpart_rc} ;; esac')
+
+    def test_again(self):
+        out = self.again("fix", 1)
+        self.assertIn("PASS bootunread: vtbd0p1 on the new disk (/dev/vtbd1p1) is all zeros", out)
+        self.assertIn("PASS bootunread: the note's line run in the rescuer, DISK the new disk: "
+                      "gpart bootcode -p /boot/gptzfsboot -i 1 vtbd1 (partcode written to vtbd1p1)", out)
+        self.assertIn("rc=0", out)
+        cmds = out.split("rc=0\n", 1)[1].splitlines()
+        self.assertTrue(cmds[0].startswith("test -c /dev/vtbd1p1 || exit 3;"), cmds)
+        self.assertEqual(cmds[1:], ["gpart bootcode -p /boot/gptzfsboot -i 1 vtbd1"])
+        self.assertEqual((self.r / "logs/rebuild-bootunread-again.txt").read_text(), "partcode written to vtbd1p1\n")
+
+    def test_again_wrong(self):
+        self.assertIn("FAIL bootunread: vtbd0p1 on the new disk (/dev/vtbd1p1) was written", self.again("fix", 0))
+        self.assertIn("HARNESS bootunread: /dev/vtbd1p1", self.again("fix", 3))
+        out = self.again("fix", 1, note="note: nothing\n")
+        self.assertIn("FAIL bootunread: load's --accept-empty note for vtbd0p1 gives no gpart bootcode line", out)
+        self.assertNotIn("gpart bootcode", out.split("rc=1\n", 1)[1])
+        out = self.again("fix", 1, note=self.NOTE + self.NOTE.replace("-i 1", "-i 2"))
+        self.assertIn("gives more than one", out)
+        self.assertIn("FAIL bootunread: the note's line in the rescuer", self.again("fix", 1, gpart_rc=1))
+
+    def test_again_base_notes_only(self):
+        for rc, said in ((0, "holds what BASE wrote"), (1, "is all zeros: BASE wrote nothing there")):
+            out = self.again("base", rc)
+            self.assertIn(f"note: bootunread: vtbd0p1 on the new disk (/dev/vtbd1p1) {said}", out)
+            self.assertNotRegex(out, "PASS|FAIL")
+            self.assertNotIn("gpart", out)
+
+    def test_where_the_rebuild_takes_them(self):
+        body = re.search(r"^phase_rebuild\(\) {.*?^}\n", BSD.read_text(), re.M | re.S).group(0)
+        put = body.index('put "$rkey" "$R/dumps/src.json" $RH/layout.json')
+        dev = body.index("bootunread_dev")
+        accept = body.index('kf+=(--accept-empty "$BU_DEV")')
+        edges = body.index('edges_read "$rkey" "$edges" "$R/logs/edges-before.txt"')
+        refuse = body.index('bootunread_refusal "${map[@]}" "${bu_kf[@]}"')
+        kf = body.index('map+=("${kf[@]}")')
+        dry = body.index("load_step 0 dry-partition")
+        after = body.index('"$R/logs/edges-after.txt"')
+        again = body.index("bootunread_again")
+        self.assertTrue(put < dev < accept < edges < refuse < kf < dry < after < again, "the refusal is inside the first and last MiB check")
+        self.assertLess(again, body.index("vm_down \"$rkey\"\n    rm -f \"$try\""))
+        self.assertLess(again, body.index("[[ ${HT_KEEP:-} == 1 ]] && { kept_or_down; return; }\n    [[ -z $geli$sr ]]"))
+
+
+if __name__ == "__main__":
+    unittest.main()

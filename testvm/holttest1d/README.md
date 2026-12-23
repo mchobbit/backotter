@@ -1599,6 +1599,54 @@ dumps/src-read.json is what judge.py holds the restored system to, the data
 offset, sector size, UUID and label included.  B's new container gets the
 guest's old passphrase, so it doesn't show that the old one is lost.
 
+## Comparison runs
+
+Settings for the fsmeta/judge comparisons of one bko-holt against another
+(BASE and FIX, each by `HT_HOLT_BIN=DIR`, DIR/linux/ and DIR/freebsd/
+inside; the user approved the comparisons 2026-12-23).  No Test2 cell
+sets them: their lines are `# t2-only:` blocks (`redump`, `no-t2-row`,
+`key-file-from`, `bootunread`) in ht1.sh, ht1-bsd.sh and ht1-lib.sh, which
+key no cell (`testvm/test2/tests/test_ht1_cmp.py` tests them).
+
+- `HT_NO_T2_ROW=1` (ht1.sh, ht1-bsd.sh): the run writes no Test2 ledger
+  row.  Every comparison run sets it: rows_holt's DEBUG_ENV knows neither
+  `HT_SOURCE_PREP` nor `HT_HOLT_BIN`, so such a run's row, a planned FAIL
+  too, would count for its cell.
+- `HT_SOURCE_REDUMP='NAME=FILE[:off] ...'` (ht1.sh, ht1-bsd.sh): after the
+  source's dump, in the same boot, the source is dumped again by each FILE
+  (an absolute path on the host: another bko-holt build), with the main
+  dump's own flags, into dumps/src-NAME.json (stderr
+  logs/source-dump-NAME.err), in the order given; logs/redump.txt names
+  each FILE by its sha256.  `:off` (ht1.sh only) first runs a fault prep's
+  `/run/bko-fault/off`, once: the fault stays off for every later dump.
+  So `HT_SOURCE_REDUMP="clean=FIX:off baseclean=BASE"` beside a fault prep
+  gives the clean dumps judge.py is run on by hand, and
+  `HT_SOURCE_REDUMP=base=BASE` on a healthy source gives BASE's dump beside
+  the run's own.
+- `HT_KEY_FILE_FROM=STAGE` (ht1.sh, a plain run of a source with a
+  passphrase): the `--key-file` arguments ht1.sh gives load are left out of
+  the dry run, of every stage before STAGE and of their status calls, and
+  given from STAGE on.  `boot` is crypttab-key-link's mixed case: the
+  containers are made with load's temporary key, which the boot stage's
+  key step removes.  With no `--key-file` to leave out, the run is HARNESS.
+- `HT_VARIANT=bootunread` (ht1-bsd.sh, a FreeBSD source started by BIOS;
+  in `RUN/GUEST-bootunread`) is a plain run, not `+img`: the run's own
+  bko-holt does the load.  The load's layout.json is
+  dumps/src-bootunread.json, the source's dump with its one freebsd-boot
+  partition's `boot_code` copied from `HT_BOOTUNREAD_PART` (default
+  vtbd1p1) of `HT_BOOTUNREAD_FROM`, a real dump of a boot area read with an
+  error; judge.py reads the source's own dump.  `HT_BOOTUNREAD=base`: the
+  load goes on as a plain run's, the partition on the new disk is noted as
+  written or all zeros, and the restored disk's boot is waited for
+  `HT_BOOTUNREAD_WAIT` polls (default 24, a few minutes).
+  `HT_BOOTUNREAD=fix`: load without `--accept-empty PART` must exit 4 with
+  `boot_area_missing` for that partition alone (logs/rebuild-bootunread.json),
+  inside the refusals' first and last MiB check; every other load call
+  gets the flag; after close the partition must be all zeros, and the
+  `gpart bootcode ... DISK` line of load's note runs in the rescuer with
+  DISK the new disk (logs/rebuild-bootunread-again.txt) before the verify.
+  No `HT_THROUGH`, `HT_RESUME` or `HT_QUICK`.
+
 ## An ESP made by format: HT_VARIANT=espfmt
 
 `HT_VARIANT=espfmt` (ht1-bsd.sh only; H7-09b's end-to-end proof, built

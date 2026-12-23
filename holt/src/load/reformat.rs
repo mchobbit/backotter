@@ -216,10 +216,15 @@ pub struct Change {
     pub compat_ro: Vec<String>,
     /// Where the features came from, for the plan.
     pub features_from: String,
-    /// The kept fstab entry's options, and those dropped from it.
+    /// The kept fstab entry's type (`fstab_type`), its options, and those
+    /// dropped from it.
+    pub fstab_type: String,
     pub options: String,
     pub dropped: Vec<String>,
     pub passno: u64,
+    /// What fstab's entries name it by (`UUID=...`): how `bko-holt rewrite`
+    /// tells one whose type is `auto` from another filesystem's.
+    pub specs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -466,6 +471,25 @@ pub fn generic_options(o: &str) -> (String, Vec<String>) {
         },
         drop,
     )
+}
+
+/// Whether mount finds a filesystem of type FS by an fstab entry's type TY:
+/// FS itself or `auto`, alone or in a list (`ext4,auto`), which it tries in
+/// turn.
+pub fn finds(ty: &str, fs: &str) -> bool {
+    ty.split(',').any(|t| t == fs || t == "auto")
+}
+
+/// An fstab entry's type TY, its filesystem being TO now instead of FROM: TO
+/// in FROM's place, so `auto` stays as it is.
+pub fn fstab_type(ty: &str, from: &str, to: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for t in ty.split(',').map(|t| if t == from { to } else { t }) {
+        if t != to || !out.contains(&to) {
+            out.push(t);
+        }
+    }
+    out.join(",")
 }
 
 /// A btrfs mount's subvolume path from its options (subvol=/@ -> "@"), or
@@ -917,11 +941,15 @@ struct Folds {
     mounted_subs: Vec<String>,
     /// Every mount of it, MOUNT's included, as shared.rs takes them.
     mounts: Vec<Mount>,
+    /// `Change::fstab_type` and `specs`.
+    fstab_type: String,
+    specs: Vec<String>,
 }
 
 /// N's mounts (Folds), or None, with a problem pushed for each, when one
 /// isn't under MOUNT: every other mount of the same filesystem becomes a
-/// directory of this one, so each must be under it.
+/// directory of this one, so each must be under it.  Nor when the boot stage
+/// (`rewrite::fstab`) wouldn't find a mount point's entry by its type.
 fn fold_mounts(
     v: &Value,
     n: &Named<'_>,
@@ -937,7 +965,12 @@ fn fold_mounts(
             &n.fs,
         )],
         mounts: Vec::new(),
+        fstab_type: String::new(),
+        specs: Vec::new(),
     };
+    // Each entry's mount point, its type, and whether its spec is as fstab
+    // has it (not where bytes in it aren't UTF-8).
+    let mut types: Vec<(String, String, bool)> = Vec::new();
     let mut bad = false;
     for e in arr(v, &["storage", "fstab"]).iter().filter(|e| {
         s(e, "resolves_to").as_deref() == Some(n.src.as_str())
@@ -949,6 +982,13 @@ fn fold_mounts(
             target: file.clone(),
             subvol: subvol.clone(),
         });
+        let spec = s(e, "spec").unwrap_or_default();
+        types.push((
+            file.clone(),
+            s(e, "type").unwrap_or_else(|| n.from.clone()),
+            !spec.contains('\u{fffd}'),
+        ));
+        f.specs.push(spec);
         if file == mount {
             continue;
         }
@@ -960,6 +1000,31 @@ fn fold_mounts(
         f.mounted_subs.push(subvol);
         f.folded.push(file);
     }
+    // The type FILE's entry is found by: the old one, else one mount finds
+    // it by.  MOUNT's may have the new one already, where there is nothing
+    // to fold.
+    let found = |file: &str| {
+        let of = || types.iter().filter(|(at, ..)| at == file);
+        of().find(|(_, ty, _)| *ty == n.from)
+            .or_else(|| of().find(|(_, ty, told)| *told && finds(ty, &n.from)))
+            .or_else(|| of().find(|(_, ty, _)| f.folded.is_empty() && ty == to))
+            .map(|(_, ty, _)| ty)
+            .ok_or_else(|| {
+                of().map(|(_, ty, _)| ty.as_str())
+                    .next()
+                    .unwrap_or_default()
+            })
+    };
+    for file in std::iter::once(mount).chain(f.folded.iter().map(String::as_str)) {
+        if let Err(ty) = found(file) {
+            let (src, from) = (&n.src, &n.from);
+            problems.push(refused("other", Some(mount), Some(to), format!("{what}: fstab mounts {file} as {ty}, but {src} holds {from}; make that {from} on the source and back up again")));
+            bad = true;
+        }
+    }
+    f.fstab_type = found(mount)
+        .map(|ty| fstab_type(ty, &n.from, to))
+        .unwrap_or_default();
     (!bad).then_some(f)
 }
 
@@ -1140,6 +1205,8 @@ fn one_change(
         folded,
         mounted_subs,
         mounts,
+        fstab_type,
+        specs,
     } = fold_mounts(v, &n, mount, to, &what, &mut r.problems)?;
     // The subvolumes: those mounted (gone into directories), those below
     // a mount (the backup holds them there), and those it doesn't hold.
@@ -1249,9 +1316,11 @@ fn one_change(
         features,
         compat_ro,
         features_from,
+        fstab_type,
         options,
         dropped,
         passno,
+        specs,
     })
 }
 
@@ -1281,7 +1350,7 @@ fn change_notes(v: &Value, c: &Change, notes: &mut Notes) {
     n.push(format!(
         "fstab's {}: {} with {} (pass {}){}",
         c.mount,
-        c.to,
+        c.fstab_type,
         c.options,
         c.passno,
         if c.dropped.is_empty() {
@@ -1954,14 +2023,7 @@ mod tests {
     fn btrfs_features_and_other_systems() {
         let ext4 = eos()
             .compact()
-            .replace(
-                r#""type":"btrfs","uuid":"1b64"#,
-                r#""type":"ext4","uuid":"1b64"#,
-            )
-            .replace(
-                r#""file":"/","type":"btrfs""#,
-                r#""file":"/","type":"ext4""#,
-            );
+            .replace(r#""type":"btrfs""#, r#""type":"ext4""#);
         let r = work_out(&crate::json::parse(&ext4).unwrap(), &re(&[("/", "btrfs")]));
         assert!(r.problems.is_empty(), "{:?}", r.problems);
         let v = apply(crate::json::parse(&ext4).unwrap(), &r);
@@ -2096,18 +2158,8 @@ mod tests {
         assert_eq!(grub_path(&def, &c, "/boot/grub2", true), None);
         assert_eq!(grub_path(&def, &c, "/boot/grub2", false), None);
         // Off ext4 or XFS, nothing moves.
-        let ext4 = crate::json::parse(
-            &v.compact()
-                .replace(
-                    r#""type":"btrfs","uuid":"1b64"#,
-                    r#""type":"ext4","uuid":"1b64"#,
-                )
-                .replace(
-                    r#""file":"/","type":"btrfs""#,
-                    r#""file":"/","type":"ext4""#,
-                ),
-        )
-        .unwrap();
+        let ext4 = v.compact().replace(r#""type":"btrfs""#, r#""type":"ext4""#);
+        let ext4 = crate::json::parse(&ext4).unwrap();
         let c2 = work_out(&ext4, &re(&[("/", "btrfs")])).changes.remove(0);
         assert_eq!(grub_path(&ext4, &c2, "/boot/grub", false), None);
     }

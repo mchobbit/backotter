@@ -341,9 +341,17 @@ pub fn btrfs_devid(out: &str) -> Option<u64> {
     })
 }
 
-/// The devices of a btrfs in `btrfs inspect-internal dump-tree -t chunk`'s
-/// output: each one's ID and the UUID of the btrfs it is of, for a seed
-/// device another than the rest's.
+/// Where the chunk tree's root block is, in the same output.
+pub fn btrfs_chunk_root(out: &str) -> Option<&str> {
+    out.lines().find_map(|l| {
+        let mut w = l.split_whitespace();
+        (w.next()? == "chunk_root").then(|| w.next())?
+    })
+}
+
+/// The devices of a btrfs in `btrfs inspect-internal dump-tree`'s output of
+/// its chunk tree: each one's ID and the UUID of the btrfs it is of, for a
+/// seed device another than the rest's.
 pub fn btrfs_chunk_devs(out: &str) -> Vec<(u64, String)> {
     let mut devs = Vec::new();
     let mut id = None;

@@ -2912,22 +2912,48 @@ impl<'a> Opener<'a> {
 
     // btrfs and D3 -----------------------------------------------------------
 
-    /// The seed device the btrfs on M (its device ID) is built on, if any,
-    /// as its chunk tree has it: its name when it is one of MEMBERS (device,
-    /// UUID), else its UUID.  Only MEMBERS are looked at (`--noscan`).
-    fn btrfs_seed(&self, m: &str, id: Option<u64>, members: &[(String, String)]) -> Option<String> {
+    /// The seed devices the btrfs on M is built on, as its chunk tree has
+    /// them: each one's ID in it and the UUID of the btrfs it is of.  Read
+    /// from the tree's root block: `-t chunk` opens the other trees too,
+    /// which may be on a seed that isn't here, and then shows nothing.  Only
+    /// MEMBERS (device, UUID) are looked at (`--noscan`).
+    fn btrfs_seeds(&self, m: &str, members: &[(String, String)]) -> Vec<(u64, String)> {
+        let dump = self.cmd(&["btrfs", "inspect-internal", "dump-super", m]);
+        let Some(root) = parse::btrfs_chunk_root(&dump.stdout) else {
+            return Vec::new();
+        };
         let mut argv = vec!["btrfs", "inspect-internal", "dump-tree", "--noscan"];
-        argv.extend(["-t", "chunk", m]);
+        argv.extend(["--follow", "-b", root, m]);
         argv.extend(members.iter().map(|x| x.0.as_str()).filter(|x| *x != m));
-        let devs = parse::btrfs_chunk_devs(&self.cmd(&argv).stdout);
-        let own = &devs.iter().find(|d| Some(d.0) == id)?.1;
-        let seed = &devs.iter().find(|d| d.1 != *own)?.1;
-        Some(
-            members
-                .iter()
-                .find(|x| x.1 == *seed)
-                .map_or_else(|| format!("btrfs {seed}"), |x| x.0.clone()),
-        )
+        let mut devs = parse::btrfs_chunk_devs(&self.cmd(&argv).stdout);
+        let id = parse::btrfs_devid(&dump.stdout);
+        let own = devs.iter().find(|d| Some(d.0) == id).map(|d| d.1.clone());
+        devs.retain(|d| own.as_ref().is_some_and(|o| d.1 != *o));
+        devs
+    }
+
+    /// The seed device ID of the btrfs UUID as the installed system can tell
+    /// it, where the stick's name for it may be another disk's: with its
+    /// disk's serial when it is one of MEMBERS.
+    fn seed_words(&self, id: u64, uuid: &str, members: &[(String, String)]) -> String {
+        let is = |m: &str| {
+            let dump = self.cmd(&["btrfs", "inspect-internal", "dump-super", m]);
+            parse::btrfs_devid(&dump.stdout) == Some(id)
+        };
+        let serial = members
+            .iter()
+            .find(|x| x.1 == uuid && is(&x.0))
+            .and_then(|x| {
+                self.devs.iter().find(|d| {
+                    d.ty == "disk"
+                        && Self::subtree(&self.devs, &d.name)
+                            .iter()
+                            .any(|k| k.name == x.0)
+                })
+            })
+            .and_then(|d| self.serials(d).into_iter().next());
+        let serial = serial.map_or_else(String::new, |s| format!(", disk serial {s}"));
+        format!("devid {id}, btrfs {uuid}{serial}")
     }
 
     fn btrfs_layer(&mut self) -> R<()> {
@@ -2980,7 +3006,7 @@ impl<'a> Opener<'a> {
         for (m, _) in &members {
             self.must("command_failed", &["btrfs", "device", "scan", m])?;
         }
-        for (m, uuid, id, sb) in supers {
+        for (m, uuid, _, sb) in supers {
             if sb.log_root != 0 {
                 return refuse_dev(
                     "log_replay",
@@ -2993,13 +3019,35 @@ impl<'a> Opener<'a> {
             }
             let here = members.iter().filter(|x| x.1 == *uuid).count();
             if sb.num_devices > here as u64 {
-                // A seed device counts, under a UUID of its own.
-                if let Some(seed) = self.btrfs_seed(m, id, &members) {
+                // A seed device counts, under a UUID of its own.  If this
+                // btrfs is itself a seed of another one here, that is the
+                // one the system mounts, and it counts them all.
+                let mut built = (m, uuid, self.btrfs_seeds(m, &members));
+                for (x, u) in &members {
+                    let seeds = self.btrfs_seeds(x, &members);
+                    if seeds.iter().any(|s| s.1 == *built.1) {
+                        built = (x, u, seeds);
+                    }
+                }
+                let (dev, fs, seeds) = built;
+                if !seeds.is_empty() {
+                    let ids: Vec<String> = seeds.iter().map(|s| s.0.to_string()).collect();
+                    let named: Vec<String> = seeds
+                        .iter()
+                        .map(|(i, u)| self.seed_words(*i, u, &members))
+                        .collect();
+                    let (on, them) = if seeds.len() == 1 {
+                        ("a seed device", "the seed")
+                    } else {
+                        ("seed devices", "the seeds")
+                    };
                     return refuse_dev(
                         "btrfs_unhandled",
-                        m,
+                        dev,
                         format!(
-                            "btrfs {uuid} is built on a seed device ({seed}), which a restore can't make again: not opened; in the installed system, take the seed out of it (btrfs device remove SEED MOUNTPOINT), and try again"
+                            "btrfs {fs} is built on {on} ({}), which a restore can't make again: not opened; in the installed system, take {them} out of it (btrfs device remove {} MOUNTPOINT), and try again",
+                            named.join("; "),
+                            ids.join(" ")
                         ),
                     );
                 }

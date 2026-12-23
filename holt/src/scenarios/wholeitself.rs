@@ -72,12 +72,28 @@ fn old_btrfs(mut img: Vec<u8>) -> Vec<u8> {
     img
 }
 
+/// IMG with an older md 0.90 member's superblock, 64 KiB from its end.
+fn old_md090(mut img: Vec<u8>) -> Vec<u8> {
+    let sb = &mut img[SIZE - 65536..];
+    sb[..4].copy_from_slice(&0xa92b_4efcu32.to_le_bytes());
+    sb[8..12].copy_from_slice(&90u32.to_le_bytes());
+    img
+}
+
+/// IMG, a GPT of 512-byte sectors, its primary header damaged.
+fn damaged(mut img: Vec<u8>) -> Vec<u8> {
+    img[512..1024].fill(0);
+    img
+}
+
 /// The Debian machine with sdb.
 struct M<'a> {
     img: &'a [u8],
     part: Option<u64>,
     fstab: &'a str,
     mounts: &'a str,
+    /// udev's record of sdb.
+    udev: &'a str,
     swap: bool,
     /// The dm UUID of dm-0, which holds sdb (an LV, a LUKS container open).
     dm: Option<&'a str>,
@@ -89,6 +105,7 @@ fn m(img: &[u8]) -> M<'_> {
         part: None,
         fstab: "",
         mounts: "",
+        udev: "",
         swap: false,
         dm: None,
     }
@@ -97,7 +114,8 @@ fn m(img: &[u8]) -> M<'_> {
 impl M<'_> {
     fn dump(&self) -> Value {
         let t = machine("wholeitself", self.fstab, self.mounts);
-        t.disk("sdb", "8:16", self.img, 512);
+        t.disk("sdb", "8:16", self.img, 512)
+            .file("/run/udev/data/b8:16", self.udev);
         if let Some(at) = self.part {
             t.partition("sdb", "sdb1", "8:17", 1, at, 2048, self.img);
         }
@@ -121,12 +139,16 @@ impl M<'_> {
     }
 }
 
-fn sdb(v: &Value) -> &Value {
+fn disk<'a>(v: &'a Value, name: &str) -> &'a Value {
     let d = v.at(&["storage", "disks"]).and_then(Value::as_array);
     d.unwrap()
         .iter()
-        .find(|d| d.get_str("name") == Some("sdb"))
+        .find(|d| d.get_str("name") == Some(name))
         .unwrap()
+}
+
+fn sdb(v: &Value) -> &Value {
+    disk(v, "sdb")
 }
 
 /// The words of B's steps on the target of sdb, by stage.
@@ -167,6 +189,31 @@ fn itself(v: &Value, kind: &str) -> Built {
 fn quiet(v: &Value) {
     let w = warning_texts(v);
     assert!(!w.iter().any(|w| w.starts_with("sdb")), "{w:?}");
+}
+
+/// V, whose disk or array NAME keeps a GPT that lists PARTS partitions, is
+/// the dump BEFORE (`as_before`) but for what it says of NAME: that it has
+/// neither those nor what is on NAME itself, KINDS.
+fn has_neither(v: &Value, before: &Value, name: &str, parts: usize, kinds: &str) {
+    let silent = |v: &Value| {
+        let mut v = v.clone();
+        v.put("warnings", Vec::<Value>::new());
+        text(&v)
+    };
+    assert_eq!(silent(v), silent(before), "{name}, {kinds}");
+    let mut w = warning_texts(v);
+    w.retain(|w| w.starts_with(&format!("{name}: ")));
+    assert_eq!(w.len(), 1, "{kinds}: {w:?}");
+    let s = if parts == 1 { "" } else { "s" };
+    for x in [
+        &format!(" {parts} partition{s}"),
+        "this dump has none of its partitions, nothing on them is backed up, and a restore would",
+        &format!("{kinds} is on {name} itself too, in use by nothing here, and isn't in this dump"),
+    ] {
+        assert!(w[0].contains(x), "{x}: {}", w[0]);
+    }
+    // Neither is called the older one, nor the table to be cleared.
+    assert!(!w[0].contains("older") && !w[0].contains("wipefs"), "{w:?}");
 }
 
 const FSTAB: &str = "/dev/sdb /srv ext4 defaults 0 2\n";
@@ -322,7 +369,7 @@ fn held_or_headed_over_an_old_gpt() {
     let found = crate::probe::probe_all(&MemSource(under.clone()));
     assert!(found.iter().any(|c| c.kind == "crypto_LUKS"), "{found:?}");
     let mach = m(&under);
-    assert_eq!(text(&mach.dump()), text(&mach.before()));
+    has_neither(&mach.dump(), &mach.before(), "sdb", 1, "crypto_LUKS");
 }
 
 /// Case A where only an fstab automount mounts the disk, which the dump
@@ -387,13 +434,9 @@ fn a_table_that_may_be_in_use_stays() {
     // A GPT whose primary header is damaged and whose backup is good, over
     // a btrfs in use: GRUB's boot.img in its protective MBR, which would
     // be lost; or partitions the kernel shows all the same.
-    let damaged = {
-        let mut img = old_btrfs(gpt(1));
-        img[512..1024].fill(0);
-        img
-    };
+    let bad = old_btrfs(damaged(gpt(1)));
     let grub_pmbr = {
-        let mut img = damaged.clone();
+        let mut img = bad.clone();
         img[..440].copy_from_slice(&crate::bootcode::samples::grub2_boot_img(1)[..440]);
         img
     };
@@ -441,7 +484,6 @@ fn a_table_that_may_be_in_use_stays() {
                 ..m(&whole)
             },
         ),
-        ("healthy, not shown, in no use", m(&whole)),
         ("healthy, no partition, in no use", m(&none)),
         (
             "a healthy disk",
@@ -478,7 +520,7 @@ fn a_table_that_may_be_in_use_stays() {
             M {
                 part: Some(2048),
                 mounts: btr,
-                ..m(&damaged)
+                ..m(&bad)
             },
         ),
         ("a hybrid MBR", m(&hybrid)),
@@ -504,13 +546,15 @@ fn a_table_that_may_be_in_use_stays() {
             "{found:?}"
         );
     }
-    for img in [&damaged, &grub_pmbr] {
+    for img in [&bad, &grub_pmbr] {
         let t = read_table(&MemSource(img.clone()), 512);
         assert!(
             matches!(&t, Some(Table::Gpt { gpt, .. }) if !gpt.primary_ok && gpt.parts.len() == 1),
             "{t:?}"
         );
     }
+    // Healthy, not shown, in no use: but for what is said.
+    has_neither(&m(&whole).dump(), &m(&whole).before(), "sdb", 1, "btrfs");
     // Mounted, with a table that lists nothing: the filesystem's.
     let v = M {
         mounts: btr,
@@ -523,23 +567,19 @@ fn a_table_that_may_be_in_use_stays() {
 /// On a disk in no use, the partitions that a GPT's backup copy lists give
 /// way only to what writing the GPT would have destroyed.  What it spares may
 /// be from before the disk was partitioned: the table stays, as before to the
-/// byte (the user's decision P1, 2026-12-23).
+/// byte (the user's decision P1, 2026-12-23), and that the dump has neither
+/// is said.
 #[test]
 fn what_a_gpt_spares_may_be_older_than_it() {
     let put = |mut img: Vec<u8>, at: usize, what: &[u8]| {
         img[at..at + what.len()].copy_from_slice(what);
         img
     };
-    // Its primary header alone is damaged.
-    let damaged = |ss: usize, parts: usize| put(gpt_of(ss, parts), ss, &[0; 512]);
-    let bad = || damaged(512, 1);
+    let bad = || damaged(gpt(1));
     let ufs = ufs::sample::image("u");
     let jfs = misc::sample::jfs(1, "j");
     let mut iso = [0u8; 2048];
     iso[..6].copy_from_slice(b"\x01CD001");
-    let mut md090 = [0u8; 12];
-    md090[..4].copy_from_slice(&0xa92b_4efcu32.to_le_bytes());
-    md090[8..].copy_from_slice(&90u32.to_le_bytes());
     // An XFS V4's superblock fits in an MBR's boot code, which a GPT's writer
     // leaves, and has no checksum of its sector.
     let mut xfs4 = xfs::sample::image("old")[..440].to_vec();
@@ -549,11 +589,15 @@ fn what_a_gpt_spares_may_be_older_than_it() {
         // The whole of the primary copy gone, and the protective MBR.
         ("btrfs", 512, old_btrfs(over(&[], 1))),
         // Past a GPT of 4 KiB sectors too, though in the disk's first 34.
-        ("btrfs", 4096, old_btrfs(damaged(4096, 1))),
+        (
+            "btrfs",
+            4096,
+            old_btrfs(put(gpt_of(4096, 1), 4096, &[0; 512])),
+        ),
         ("ufs", 512, put(bad(), 1 << 16, &ufs[1 << 16..])),
         ("jfs", 512, put(bad(), 1 << 15, &jfs[1 << 15..])),
         ("iso9660", 512, put(bad(), 1 << 15, &iso)),
-        ("linux_raid_member", 512, put(bad(), SIZE - 65536, &md090)),
+        ("linux_raid_member", 512, old_md090(bad())),
         ("xfs", 512, put(bad(), 0, &xfs4)),
     ] {
         let src = MemSource(img.clone());
@@ -564,23 +608,28 @@ fn what_a_gpt_spares_may_be_older_than_it() {
             matches!(&t, Some(Table::Gpt { gpt, .. }) if !gpt.primary_ok && gpt.parts.len() == 1),
             "{kind}: {t:?}"
         );
-        for disk in ["sdb", "md0"] {
+        // (udev reads the same signature, where it runs.)
+        let udev = format!("E:ID_FS_TYPE={kind}\n");
+        for (disk, devno, udev) in [("sdb", "8:16", udev.as_str()), ("md0", "9:0", "")] {
             let dump = || {
                 let t = machine("wholeitself-spared", "", "");
-                let devno = if disk == "sdb" { "8:16" } else { "9:0" };
-                t.disk(disk, devno, &img, u32::try_from(ss).unwrap());
+                t.disk(disk, devno, &img, u32::try_from(ss).unwrap())
+                    .file(&format!("/run/udev/data/b{devno}"), udev);
                 run(&t, true, FakeRunner::default())
             };
-            assert_eq!(
-                text(&dump()),
-                text(&as_before::dumps(dump)),
-                "{kind} on {disk}, {ss}"
-            );
+            has_neither(&dump(), &as_before::dumps(dump), disk, 1, kind);
         }
     }
+    // A member of a firmware RAID, as udev alone knows: its partitions are the
+    // array's.
+    let img = old_btrfs(bad());
+    let isw = M {
+        udev: "E:ID_FS_TYPE=isw_raid_member\n",
+        ..m(&img)
+    };
+    assert_eq!(text(&isw.dump()), text(&isw.before()));
     // In use, it is what is on the disk: by a mount, or as another device of
     // a mounted btrfs, which only sysfs names.
-    let img = old_btrfs(bad());
     for (at, sysfs) in [("sdb", false), ("sdc", true)] {
         let mounts = format!("23 22 0:55 / /srv rw - btrfs /dev/{at} rw\n");
         let t = machine("wholeitself-used", "", &mounts);
@@ -598,7 +647,7 @@ fn what_a_gpt_spares_may_be_older_than_it() {
         quiet(&v);
     }
     // With no partition listed, nothing is lost by taking it.
-    let v = m(&old_btrfs(damaged(512, 0))).dump();
+    let v = m(&old_btrfs(damaged(gpt(0)))).dump();
     itself(&v, "btrfs");
     // What the GPT would have destroyed is newer than it, and taken, not the
     // btrfs: an F2FS, and swap made for 64 KiB pages, whose magic is past the

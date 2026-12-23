@@ -10,7 +10,7 @@
 //! system's: the table stays, and with it dump's warning and load's refusal
 //! (load/unmakeable.rs, load/unrecognised.rs).  So does one whose copy at the
 //! disk's end lists partitions, on a disk in no use, unless what is there is
-//! newer than it (`newer_than_gpt`).
+//! newer than it (`newer_than_gpt`): dump says that it has neither (`beside`).
 //!
 //! A FAT's first sector is an MBR to whoever reads it as one, and
 //! `mkfs.vfat -I` puts an entry in it for a partition from sector 0.  Such a
@@ -30,7 +30,7 @@ use crate::json::{Obj, Value};
 use crate::mounts;
 use crate::parttable::{self, Table, Unshown};
 use crate::probe::{self, Content};
-use crate::report::Dev;
+use crate::report::{self, Dev};
 use crate::sys::Sys;
 
 /// In a dump's `tool.features`: the bko-holt that made it has this module.
@@ -65,7 +65,7 @@ fn uses(sys: &Sys, devs: &[Dev], d: &Dev) -> Vec<Option<&'static str>> {
     // Of a btrfs or bcachefs on more than one device, a mount names one, and
     // not always by its /dev path.
     for fs in ["btrfs", "bcachefs"] {
-        if !crate::report::fs_members(sys, fs, std::slice::from_ref(&d.b.name)).is_empty() {
+        if !report::fs_members(sys, fs, std::slice::from_ref(&d.b.name)).is_empty() {
             out.push(mounted_as(fs));
         }
     }
@@ -150,8 +150,16 @@ fn by_tag<'a>(found: &'a [Content], spec: &str) -> Option<&'a Content> {
             _ => false,
         })
     };
-    let (blkid, systemd) = crate::report::tag_value(val);
+    let (blkid, systemd) = report::tag_value(val);
     blkid.and_then(has).or_else(|| has(systemd))
+}
+
+/// The signatures on SRC, a disk or array as a whole, less what a GPT left
+/// of an older FAT (`parttable::under_gpt`).
+pub(crate) fn signatures(src: &dyn ByteSource) -> Vec<Content> {
+    let mut found = probe::probe_all(src);
+    found.retain(|c| !parttable::under_gpt(src, &c.kind));
+    found
 }
 
 /// Whether the first sector of SRC is no MBR (no 0x55AA ends it) but the
@@ -210,8 +218,7 @@ fn newer_than_gpt(src: &dyn ByteSource, ss: u64, found: &[Content]) -> Option<us
 /// it (`uses`, `waiting`).
 fn content(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Option<(Vec<Content>, bool)> {
     let table = d.table.as_ref()?;
-    let mut found = probe::probe_all(src);
-    found.retain(|c| !parttable::under_gpt(src, &c.kind));
+    let mut found = signatures(src);
     let mut used = uses(sys, devs, d);
     used.extend(waiting(sys, d, &found));
     let dead = match table {
@@ -255,6 +262,21 @@ fn content(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Option<(Ve
         found.insert(0, c);
     }
     (!found.is_empty()).then_some((found, used.is_empty()))
+}
+
+/// The types of what the disk D of DEVS, which SRC reads and whose table
+/// `content` keeps, holds itself in no use, beside a GPT that lists
+/// partitions, none of which the kernel shows.  Either may be what is wanted,
+/// and the dump has neither (report.rs, `warn_unshown`).
+fn beside(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Vec<String> {
+    let found = match &d.table {
+        Some(Table::Gpt { gpt, .. }) if !gpt.parts.is_empty() => signatures(src),
+        _ => return Vec::new(),
+    };
+    if !uses(sys, devs, d).is_empty() || !waiting(sys, d, &found).is_empty() {
+        return Vec::new();
+    }
+    found.into_iter().map(|c| c.kind).collect()
 }
 
 /// Whether SRC, a disk with the table T, holds a FAT and nothing else, whose
@@ -341,8 +363,9 @@ fn warn_listed(sys: &Sys, d: &Dev, src: &dyn ByteSource, kinds: &[&str]) {
 }
 
 /// Gives each disk and md array of DEVS that holds something itself that,
-/// and no table (`content`); and marks a FAT's (`is_fat`), and an MBR's
-/// with nothing but its code (`code_only`).
+/// and no table (`content`); and marks a FAT's (`is_fat`), an MBR's with
+/// nothing but its code (`code_only`), and one that is kept with something
+/// `beside` it.
 pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
     #[cfg(test)]
     if as_before::on() {
@@ -370,10 +393,12 @@ pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
             && d.b.holders.is_empty()
             && d.table.as_ref().is_some_and(own);
         let code = d.b.kind == Kind::Disk && kids.is_empty() && code_only(sys, devs, d, &src);
-        let found = if fat || !kids.is_empty() {
-            None
+        let whole = !fat && kids.is_empty();
+        let found = whole.then(|| content(sys, devs, d, &src)).flatten();
+        let beside = if whole && found.is_none() {
+            beside(sys, devs, d, &src)
         } else {
-            content(sys, devs, d, &src)
+            Vec::new()
         };
         if let Some((found, true)) = &found {
             let kinds: Vec<&str> = found.iter().map(|c| c.kind.as_str()).collect();
@@ -394,6 +419,7 @@ pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
         }
         d.fat_itself = fat;
         d.code_only = code;
+        d.beside = beside;
     }
 }
 

@@ -2786,14 +2786,17 @@ not the content.  Now:
   2026-12-23).  dump warns then which of the two it took.
   A bko-holt from before restores such a dump as any disk without a table.
   The table stays, and the dump is byte for byte as before (`tool.features`,
-  below, aside), where:
+  below, and the warning of a disk in no use aside), where:
   - a partition is shown;
   - the primary GPT is good, and lists partitions or the disk is in no use;
   - the disk is in no use, the GPT's backup copy lists partitions, and what is
     on the disk may be older than they are (a btrfs, at 64 KiB; a JFS or an
     ISO 9660 image, at 32 KiB; an md 0.90 member, near the disk's end).  The
     dump has the table without those partitions, which the kernel doesn't
-    show, so a restore makes a GPT with none, as before;
+    show, so a restore makes a GPT with none, as before.  dump warns that it
+    has neither them nor what is on the disk itself, and how to get either
+    (of a disk with a good GPT too, whose partitions the kernel doesn't show,
+    and of an md array);
   - sector 0 has boot code (a LUKS header or an md 1.1 superblock there, in a
     sector with no 0x55AA at its end, is none);
   - an MBR has any entry but 0xee ones;

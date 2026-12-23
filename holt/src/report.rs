@@ -46,6 +46,9 @@ pub(crate) struct Dev {
     pub(crate) fat_itself: bool,
     /// It has an MBR's boot code and nothing else (`wholedisk::settle`).
     pub(crate) code_only: bool,
+    /// The types of what it holds itself beside a GPT whose partitions the
+    /// kernel doesn't show, in use by nothing (`wholedisk::settle`).
+    pub(crate) beside: Vec<String>,
 }
 
 impl Dev {
@@ -239,6 +242,7 @@ fn examine(sys: &Sys, b: BlockDev) -> Dev {
         read_ok: false,
         fat_itself: false,
         code_only: false,
+        beside: vec![],
     };
     // Removable-media drives: often empty (reads fail with ENXIO), and
     // never part of the system's layout.
@@ -2021,9 +2025,13 @@ fn devices(sys: &Sys, only: &[String], exclude: &[String]) -> Vec<Dev> {
 /// filesystem or a RAID, LVM or pool member may keep an older table; a
 /// multipath map has the partitions of its paths), nor a ZFS volume
 /// (`volmode=dev`) or an LV: the kernel shows none of a guest's disk.
-fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) {
+/// But for one that holds something in no use (`Dev::beside`), with that:
+/// either may be what is wanted, and the dump has neither.  Returns the names
+/// of those.
+fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) -> Vec<String> {
+    let mut both = Vec::new();
     if !sys.privileged {
-        return;
+        return both;
     }
     for d in ctx
         .devs
@@ -2047,19 +2055,22 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) {
         }
         let path = d.b.dev_path();
         let src = sys.open_dev(&path);
-        let udev = d.b.udev.get("ID_FS_TYPE");
         // (What a GPT left of an older FAT is no filesystem.)
-        let old_fat = |t: Option<&str>| {
-            (src.as_ref().zip(t)).is_some_and(|(s, t)| parttable::under_gpt(s, t))
+        let holds = |t: &str| {
+            !d.beside.iter().any(|b| b == t)
+                && !src.as_ref().is_some_and(|s| parttable::under_gpt(s, t))
         };
-        let holds = |c: &[probe::Content]| c.iter().any(|c| !old_fat(Some(&c.kind)));
-        if udev.is_some() && !old_fat(udev) || holds(&d.contents) {
+        if d.b.udev.get("ID_FS_TYPE").is_some_and(holds)
+            || d.contents.iter().any(|c| holds(&c.kind))
+        {
             continue;
         }
         let why = match &src {
             None => Some((parttable::Unshown::Unreadable, 0)),
-            Some(src) => parttable::unshown(src, d.ss(), d.b.size_bytes)
-                .filter(|_| !holds(&probe::probe_all(src))),
+            Some(src) => parttable::unshown(src, d.ss(), d.b.size_bytes).filter(|_| {
+                let on = crate::wholedisk::signatures(src);
+                on.iter().all(|c| d.beside.contains(&c.kind))
+            }),
         };
         if let Some((why, n)) = why {
             let (what, way) = why.says(n, &[&path]);
@@ -2069,9 +2080,18 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) {
             } else {
                 format!(", and a restore would make {name} without them")
             };
-            sys.warn(format!("{name}: {what}: this dump has none of its partitions, nothing on them is backed up{made}; {way}, and dump again"));
+            let mut too = String::new();
+            if !d.beside.is_empty() {
+                too = format!(
+                    ". {} is on {name} itself too, in use by nothing here, and isn't in this dump either: if that is what is wanted, and not the partitions, dump again with it in use (mounted, opened, or its array started)",
+                    d.beside.join(" and ")
+                );
+                both.push(name.clone());
+            }
+            sys.warn(format!("{name}: {what}: this dump has none of its partitions, nothing on them is backed up{made}; {way}, and dump again{too}"));
         }
     }
+    both
 }
 
 /// A warning for each disk that holds something as a whole under a GPT with
@@ -2079,8 +2099,8 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) {
 /// that table alone (`examine`).  What is mounted from such a disk is
 /// `unrecognised::named`'s to say, and a volume group's PV
 /// `unmakeable::lost_pvs`'.  (Not of an md member: its array is in
-/// the report and is made again.)
-fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value) {
+/// the report and is made again.  Nor of SAID, which `warn_unshown` has.)
+fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value, said: &[String]) {
     let named = crate::load::unrecognised::named(out);
     let pvs = crate::load::unmakeable::disks_of_lost_pvs(out);
     for d in ctx.devs.iter().filter(|d| d.b.kind == Kind::Disk) {
@@ -2089,16 +2109,17 @@ fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value) {
             || ctx.devs.iter().any(|p| p.b.parent.as_ref() == Some(name))
             || named.iter().any(|n| n.dev == *name)
             || pvs.contains(name)
+            || said.contains(name)
         {
             continue;
         }
         let Some(src) = sys.open_dev(&d.b.dev_path()) else {
             continue;
         };
-        let on: Vec<String> = probe::probe_all(&src)
+        let on: Vec<String> = crate::wholedisk::signatures(&src)
             .into_iter()
             .map(|c| c.kind)
-            .filter(|k| k != "linux_raid_member" && !parttable::under_gpt(&src, k))
+            .filter(|k| k != "linux_raid_member")
             .collect();
         if on.is_empty() {
             continue;
@@ -3028,7 +3049,7 @@ pub fn build_with(
         devs: &devs,
         mounts: &mountinfo,
     };
-    warn_unshown(sys, &ctx);
+    let said = warn_unshown(sys, &ctx);
     warn_one_wwn(sys, &devs, only);
 
     let section = |kinds: &[Kind],
@@ -3805,7 +3826,7 @@ pub fn build_with(
         .set("time", time);
     drop(activated); // deactivated before the warnings are taken
     let mut out = out.build();
-    warn_over_gpt(sys, &ctx, &out);
+    warn_over_gpt(sys, &ctx, &out, &said);
     for w in crate::load::unrecognised::dump_warnings(&out) {
         sys.warn(w);
     }
@@ -5954,6 +5975,7 @@ mod tests {
                 read_ok: false,
                 fat_itself: false,
                 code_only: false,
+                beside: vec![],
             })
         };
         let v = mk(
@@ -6055,6 +6077,7 @@ mod tests {
                 read_ok: false,
                 fat_itself: false,
                 code_only: false,
+                beside: vec![],
             })
         };
         // 'é' is 2 bytes; 31 ASCII bytes put it across byte 32.

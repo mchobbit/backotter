@@ -42,6 +42,14 @@ def hold(w, host, rnd, commits, dirs=("linux",), text="old"):
     return b
 
 
+def cut_tar(w, host, on=True):
+    """HOST's tar sends 400 KB and stops, as when the ssh drops or the Mac sleeps; ON=False: as ever."""
+    if on:
+        w.put(host, "bin/tar", f'#!/bin/sh\n{RD.shutil.which("tar")} "$@" | head -c 400000; exit 1\n', 0o755)
+    else:
+        os.unlink(os.path.join(w.home(host), "bin", "tar"))
+
+
 def heads(env):
     """{fork: HEAD} of the world's checkouts."""
     return {r: subprocess.run(["git", "-C", os.path.join(env["BKO_GIT"], r), "rev-parse", "HEAD"], check=True,
@@ -100,6 +108,55 @@ class ABuild(Base):
         r = self.br("r2")
         self.refused(r, "chopin")
         self.assertIn("  chopin: restic of no known commit\n", r.stderr)
+        # ... and so does one beside another build's commits, though this round's are there too
+        hold(self.w, "chopin", "r2", self.head, dirs=("netbsd",))
+        hold(self.w, "chopin", "r2", OLD, dirs=("openbsd",))
+        r = self.br("r2")
+        self.refused(r, "chopin")
+        self.assertIn("  chopin: restic 111111111111, restic of no known commit, rustic 222222222222, "
+                      "rustic_core 333333333333\n", r.stderr)
+
+    def test_a_copy_cut_short_is_resumed(self):
+        """A binary without its commit file (or an empty one) beside this round's commits: copied over."""
+        for h in ("cinqcent", "cage"):
+            hold(self.w, h, "r2", self.head)
+            self.w.put(h, f"{self.b}/linux/restic-bko", "restic-b", 0o755)
+            self.w.put(h, f"{self.b}/linux/restic-commit", "")
+        os.unlink(os.path.join(self.w.home("cage"), self.b, "linux/restic-commit"))
+        r = self.ok(self.br("--dist-hosts", "cage", "r2"))
+        for h in ("cinqcent", "cage"):
+            self.assertEqual(self.w.files(h, self.b), self.w.files("chopin", self.b), h)
+        self.assertNotIn("deleted", r.stdout)
+        self.assertIn("No other host asked holds another build of roundr2.", r.stdout)
+
+    def test_a_gather_cut_in_a_binary_is_resumed(self):
+        """The hosts can't reach each other, and cinqcent's stream to the collector stops in a binary."""
+        big = RD.FAKE_PART.replace('echo "$n $d" > "$b/$d/$n"', '{ echo "$n $d"; head -c 600000 /dev/zero; } > "$b/$d/$n"')
+        self.assertNotEqual(big, RD.FAKE_PART)
+        for h in ("chopin", "cinqcent"):
+            self.w.put(h, "w/stick/build-round.sh", big, 0o755)
+        self.w.flag("noh2h")
+        cut_tar(self.w, "cinqcent")
+        r = self.br("r2")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAILED to bring cinqcent's build-cinqcent.files to chopin", r.stdout)
+        cut_tar(self.w, "cinqcent", on=False)
+        self.ok(self.br("r2"))
+        self.assertEqual(self.w.files("cinqcent", self.b), self.w.files("chopin", self.b))
+        self.assertNotIn("bin.part", os.listdir(os.path.join(self.w.home("chopin"), W, "roundr2")))
+
+    def test_a_copy_cut_short_that_isnt_made_again_fails_the_round(self):
+        """--only without the cut binary's unit: the round isn't summed or copied with a part of a binary in it."""
+        hold(self.w, "chopin", "r2", self.head)
+        self.w.put("chopin", f"{self.b}/haiku/rustic-bko", "rustic-b", 0o755)
+        r = self.br("--only", "restic", "--dist-hosts", "cage", "r2")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"FAILED: chopin:{self.b} still has a copy cut short (rustic of no known commit): "
+                      "build it again too (without --only)", r.stdout)
+        self.assertEqual([x for x in self.w.log() if "--sums " in x], [])
+        self.assertEqual(self.w.files("cage", self.b), {})
+        self.ok(self.br("--dist-hosts", "cage", "r2"))
+        self.assertEqual(self.w.read("cage", f"{self.b}/haiku/rustic-bko"), "rustic-bko haiku\n")
 
     def test_replace_deletes_the_other_build_first(self):
         for h in ("cinqcent", "cage"):
@@ -251,6 +308,32 @@ class DistOnly(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"Another build of roundr1 than chopin's is still on:\n  cinqcent: {OLD_TEXT}\n", r.stdout)
 
+    def test_it_ends_by_naming_a_copy_cut_short(self):
+        b = RD.round_bin(self.w)
+        self.w.put("cinqcent", f"{b}/linux/restic-bko", "restic-b", 0o755)
+        self.w.put("cinqcent", f"{b}/freebsd/rustic-commit", self.w.read("chopin", f"{b}/freebsd/rustic-commit"))
+        self.w.put("cinqcent", f"{b}/freebsd/rustic-bko", self.w.read("chopin", f"{b}/freebsd/rustic-bko"), 0o755)
+        r = self.br("--dist-hosts", "cage", "r1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Another build of roundr1 than chopin's is still on:\n"
+                      "  cinqcent: a copy cut short (restic of no known commit)\n", r.stdout)
+
+    def test_an_arm64_hosts_first_copy_cut_in_a_binary_is_resumed(self):
+        """It goes by tar through the Mac: nothing of a stream that stops in a binary is left in bin."""
+        b = hold(self.w, "chopin", "r1", {"restic": "a" * 40, "rustic": "b" * 40, "rustic_core": "c" * 40},
+                 dirs=("linux-arm64",), text="new" * 100000)
+        cut_tar(self.w, "chopin")
+        r = self.br("--dist-hosts", "bigfoot", "r1")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"bigfoot: FAILED to copy {b}/linux-arm64 from chopin", r.stdout)
+        self.assertEqual(self.w.files("bigfoot", f"{W}/roundr1"), {})
+        cut_tar(self.w, "chopin", on=False)
+        r = self.br("--dist-hosts", "bigfoot", "r1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.w.files("bigfoot", f"{W}/roundr1"),
+                         {f"bin/{f}": t for f, t in self.w.files("chopin", b).items()})
+        self.assertTrue(os.access(os.path.join(self.w.home("bigfoot"), b, "linux-arm64", "restic-bko"), os.X_OK))
+
     def test_a_copy_with_fewer_or_more_binaries_is_no_other_build(self):
         """mx25holes1: arm64 was added to it on two hosts, whose SHA256SUMS (and restic-commit, written
         again by every build) then weren't the others', though each binary the others have is theirs."""
@@ -331,12 +414,15 @@ class AHostsPart(unittest.TestCase):
                       "rustic 666666666666, rustic_core 777777777777", r.stderr)
         self.assertEqual((self.bin(), os.path.exists(os.path.join(self.r, "logs"))),
                          (["restic-bko", "restic-commit"], False))
-        # the same commit is no other build: the part goes on, to the digests it wasn't given
+        # the same commit is no other build, nor is a copy cut short beside it: the part goes on,
+        # to the digests it wasn't given
+        with open(os.path.join(self.r, "bin", "linux", "rustic-bko"), "w", encoding="utf-8") as h:
+            h.write("rustic-b")
         r = self.part(**dict(new, RESTIC_COMMIT=OLD["restic"]))
         self.assertIn("RESTIC_DIGEST, RESTIC_TREE_DIGEST, RUSTIC_DIGEST and RUSTIC_CORE_DIGEST are needed", r.stdout + r.stderr)
-        self.assertEqual(self.bin(), ["restic-bko", "restic-commit"])
+        self.assertEqual(self.bin(), ["restic-bko", "restic-commit", "rustic-bko"])
         r = self.part("--replace", **new)
-        self.assertIn("roundr2/bin deleted (restic 111111111111)", r.stdout)
+        self.assertIn("roundr2/bin deleted (restic 111111111111, rustic of no known commit)", r.stdout)
         self.assertEqual(self.bin(), [])
 
 

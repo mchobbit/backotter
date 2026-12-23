@@ -1710,9 +1710,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   `lv` (`VG/LV` LVM skips at activation, such as a thin snapshot),
   `swap`, `missing` (a nofail or noauto fstab entry whose device isn't
   here, or any entry that mounts an image file the tree hasn't),
-  `filesystem` (ABRoot's other root; one fstab has on a ZFS
-  volume, named by its spec, on a nofail or noauto line, on a degraded
-  machine or with `--allow-uncovered`; with `--allow-uncovered`, a
+  `filesystem` (ABRoot's other root; one fstab has on a ZFS volume, or in
+  a LUKS volume there, named by its spec, on a nofail or noauto line, on
+  a degraded machine or with `--allow-uncovered`; with `--allow-uncovered`, a
   filesystem nothing mounts or one of a type with no proven write-free
   mount, with `fstype`; likewise a PV, `fstype` `LVM2_member`, of a
   volume group LVM passes over, which is never opened: another host's
@@ -1753,8 +1753,9 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   `thin_pool_unhealthy` (`needs_check` set, or `thin_check` failing),
   `pool_import_failed`,
   `keystore_missing`, `zfs_failed`, `zfs_unhandled` (an fstab line on a
-  ZFS volume: volumes aren't opened; `--allow-uncovered` lists it in
-  `unmounted` instead), `command_failed`, `log_replay` (D3:
+  ZFS volume, or on a LUKS volume there: volumes aren't opened;
+  `--allow-uncovered` lists it in `unmounted` instead), `command_failed`,
+  `log_replay` (D3:
   an ext3/4 journal needing recovery, a dirty XFS log, a btrfs log tree),
   `log_unknown`, `btrfs_missing_device`, `btrfs_unhandled` (built on a
   seed device, which the layout doesn't record), `btrfs_copies` (two devices with

@@ -4719,9 +4719,15 @@ impl<'a> Opener<'a> {
 
     /// The one of VOLUMES (`volumes`) that the device fstab's SPEC names
     /// is, or is a partition of: by the volume's own link, or by where
-    /// udev's link of a tag leads.
+    /// udev's link of a tag leads.  A LUKS mapping's device is what
+    /// crypttab has for it.
     fn volume_of(&self, spec: &str, volumes: &[String]) -> Option<String> {
-        let link = parse::udev_link(spec);
+        let tab = self.read_in(&self.o.altroot, "etc/crypttab");
+        let tab = crate::mounts::parse_crypttab(&tab.unwrap_or_default());
+        let luks = spec
+            .strip_prefix("/dev/mapper/")
+            .and_then(|n| tab.iter().find(|c| c.name == n));
+        let link = parse::udev_link(luks.map_or(spec, |c| &c.device));
         let real = self.h.realpath(&link);
         let on = |path: &str, dev: &str, part: &str| {
             path.strip_prefix(dev).is_some_and(|r| {
@@ -4988,8 +4994,8 @@ impl<'a> Opener<'a> {
                     no_devices.push(e);
                     continue;
                 }
-                // On a ZFS volume, which is here but never opened: passed
-                // over where a device that isn't here is.
+                // On a ZFS volume, which is here but never opened, or in
+                // LUKS on one: passed over where a device that isn't here is.
                 if let Some(vol) = self.volume_of(&e.spec, &volumes) {
                     let why = format!("is on the ZFS volume {vol}, and volumes aren't opened");
                     if !self.o.allow_uncovered

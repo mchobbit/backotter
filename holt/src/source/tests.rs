@@ -7417,7 +7417,8 @@ fn zfs_volumes_are_listed_as_not_backed_up_with_their_size() {
 #[test]
 fn an_fstab_line_on_a_zfs_volume_is_refused_for_what_it_is_or_listed() {
     // An ext4 for Docker on a volume of its own, named as the volume, as a
-    // partition of it and by its UUID, whose link leads to the volume too.
+    // partition of it and by its UUID, whose link leads to the volume too;
+    // and in a LUKS volume there, by crypttab's name for it.
     let fake = |spec: &str, options: &str| {
         zfs_fake("ONLINE")
             .text(ZFS_VOLUMES, "rpool/docker\t34359738368\n")
@@ -7428,6 +7429,7 @@ fn an_fstab_line_on_a_zfs_volume_is_refused_for_what_it_is_or_listed() {
                         "etc/fstab",
                         &format!("{spec} /var/lib/docker ext4 {options} 0 2\nUUID=EF /boot/efi vfat defaults 0 0\n"),
                     ),
+                    ("etc/crypttab", "vault /dev/zvol/rpool/docker none luks\nvault2 UUID=DOCK none luks\nloop /dev/mapper/loop\n"),
                     ("var/lib/docker/.k", ""),
                 ],
             )
@@ -7442,6 +7444,8 @@ fn an_fstab_line_on_a_zfs_volume_is_refused_for_what_it_is_or_listed() {
         "/dev/zvol/rpool/docker-part1",
         "UUID=DOCK",
         "LABEL=my\\040docker",
+        "/dev/mapper/vault",
+        "/dev/mapper/vault2",
     ] {
         o.allow_uncovered = false;
         let f = fake(spec, "defaults");
@@ -7473,6 +7477,12 @@ fn an_fstab_line_on_a_zfs_volume_is_refused_for_what_it_is_or_listed() {
             );
             assert!(!why.contains("isn't here"), "{spec} {options}: {why}");
         }
+    }
+    // Another mapping isn't here.
+    o.allow_uncovered = false;
+    for spec in ["/dev/mapper/other", "/dev/mapper/loop"] {
+        let (code, _) = refusal(&open(&fake(spec, "defaults"), &o).1);
+        assert_eq!(code, "fstab_device_missing", "{spec}");
     }
 }
 

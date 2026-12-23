@@ -9,7 +9,8 @@
 //!          | {"kind": "rest", "url": "rest:https://[USER@]HOST[:PORT]/PATH"},
 //!  "repository_id": "<64 hex>",
 //!  "disks": ["<serial>", ...],
-//!  "left_out": [{"uuid": "..."} | {"dataset": "pool/ds"}, "path": "/srv"?],
+//!  "left_out": [{"uuid": "..."} | {"partuuid": "..."} | {"dataset": "pool/ds"},
+//!               "path": "/srv"?],
 //!  "excludes": ["/abs/folder", ...],
 //!  "hooks": [{"name", "pre": [ARGV]?, "post": [ARGV]?, "covers": [UNIT],
 //!             "timeout_s", "on_fail": "fail"|"warn"}],
@@ -40,7 +41,8 @@ pub struct Config {
     /// The disks recorded, by serial (by kernel name with none of its own):
     /// each run passes one `--only-disk` for each.
     pub disks: Vec<String>,
-    /// File systems on other internal disks that setup left out.
+    /// What setup left out: file systems on other internal disks, and what
+    /// is on a recorded one that no backup would have.
     pub left_out: Vec<LeftOut>,
     /// Folders whose contents are left out (the folder kept).
     pub excludes: Vec<String>,
@@ -66,8 +68,12 @@ pub enum Target {
 /// What a left-out entry names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LeftOutId {
-    /// A file system, by its UUID.
+    /// A file system, by its UUID (or a LUKS container, an md member, an
+    /// LVM physical volume, by its own).
     Uuid(String),
+    /// What a partition holds, by its PARTUUID: it has no UUID, or one
+    /// another device has too.
+    Partuuid(String),
     /// A ZFS dataset, by name (it has no file system UUID).
     Dataset(String),
 }
@@ -300,6 +306,7 @@ impl Config {
             .map(|l| {
                 let o = match &l.id {
                     LeftOutId::Uuid(u) => Obj::new().set("uuid", u.as_str()),
+                    LeftOutId::Partuuid(u) => Obj::new().set("partuuid", u.as_str()),
                     LeftOutId::Dataset(d) => Obj::new().set("dataset", d.as_str()),
                 };
                 o.set_some("path", l.path.as_deref()).build()
@@ -532,11 +539,16 @@ pub fn rescue_opens(url: &str) -> Result<(), String> {
 }
 
 fn left_out(v: &Value, at: &str) -> Result<LeftOut, String> {
-    keys(v, at, &["uuid", "dataset", "path"])?;
-    let id = match (v.get("uuid"), v.get("dataset")) {
-        (Some(_), None) => LeftOutId::Uuid(string(v, "uuid", at)?),
-        (None, Some(_)) => LeftOutId::Dataset(string(v, "dataset", at)?),
-        _ => return Err(format!("{at}: a uuid or a dataset, one of them")),
+    keys(v, at, &["uuid", "partuuid", "dataset", "path"])?;
+    let id = match (v.get("uuid"), v.get("partuuid"), v.get("dataset")) {
+        (Some(_), None, None) => LeftOutId::Uuid(string(v, "uuid", at)?),
+        (None, Some(_), None) => LeftOutId::Partuuid(string(v, "partuuid", at)?),
+        (None, None, Some(_)) => LeftOutId::Dataset(string(v, "dataset", at)?),
+        _ => {
+            return Err(format!(
+                "{at}: a uuid, a partuuid or a dataset, one of them"
+            ));
+        }
     };
     let path = match v.get("path") {
         None => None,
@@ -780,7 +792,8 @@ pub(crate) mod tests {
             r#"{{"format": "bko-backup-config", "schema": 1,
                 "target": {{"kind": "rest", "url": "rest:https://m@backup.lan:8000/0f1e2d3c"}},
                 "repository_id": "{REPO_ID}", "disks": ["S1", "QM00001"],
-                "left_out": [{{"uuid": "ABCD-1234", "path": "/srv"}}, {{"dataset": "tank/scratch"}}],
+                "left_out": [{{"uuid": "ABCD-1234", "path": "/srv"}}, {{"dataset": "tank/scratch"}},
+                             {{"partuuid": "bc000001-03"}}],
                 "excludes": ["/var/tmp/big", "/home/m/.cache"],
                 "hooks": [{{"name": "pg", "pre": ["/usr/bin/pg_dumpall", "-f", "/var/backups/pg.sql"],
                             "covers": ["postgresql.service"], "on_fail": "warn"}},
@@ -818,6 +831,7 @@ pub(crate) mod tests {
         );
         assert_eq!(c.left_out[1].id, LeftOutId::Dataset("tank/scratch".into()));
         assert_eq!(c.left_out[0].path.as_deref(), Some("/srv"));
+        assert_eq!(c.left_out[2].id, LeftOutId::Partuuid("bc000001-03".into()));
         assert_eq!(c.hooks[0].timeout_s, HOOK_TIMEOUT_DEFAULT);
         assert_eq!(c.hooks[0].on_fail, OnFail::Warn);
         assert_eq!(c.hooks[0].post, None);
@@ -909,6 +923,10 @@ pub(crate) mod tests {
             ),
             (
                 with(r#""left_out": [{"uuid": "a", "dataset": "b"}]"#),
+                "one of them",
+            ),
+            (
+                with(r#""left_out": [{"uuid": "a", "partuuid": "b"}]"#),
                 "one of them",
             ),
             (with(r#""left_out": [{"path": "/srv"}]"#), "one of them"),

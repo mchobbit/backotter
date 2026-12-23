@@ -86,7 +86,9 @@ pub fn survey(facts: &Facts, needed: &[(String, String)], target: Option<&str>) 
         };
         let key = match &id {
             Some(LeftOutId::Dataset(p)) => format!("zfs:{p}:{what}"),
-            Some(LeftOutId::Uuid(u)) => format!("uuid:{}", u.to_lowercase()),
+            Some(LeftOutId::Uuid(u) | LeftOutId::Partuuid(u)) => {
+                format!("uuid:{}", u.to_lowercase())
+            }
             None => format!("dev:{}", devs.join(",")),
         };
         for d in facts_disks(facts, devs) {
@@ -295,7 +297,7 @@ pub fn names_fs(e: &str, f: &Fs) -> bool {
     let point = f.what.strip_prefix("fstab's ").unwrap_or(&f.what);
     e == point
         || match &f.id {
-            Some(LeftOutId::Uuid(u)) => e.eq_ignore_ascii_case(u),
+            Some(LeftOutId::Uuid(u) | LeftOutId::Partuuid(u)) => e.eq_ignore_ascii_case(u),
             Some(LeftOutId::Dataset(p)) => e == p,
             None => false,
         }

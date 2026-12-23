@@ -4,8 +4,8 @@
 //!
 //! ```text
 //! bko-backup-proof [--only-disk DISK]... [--left-out-uuid U]...
-//!     [--left-out-dataset DS]... [--target-uuid U] [--holt PATH]
-//!     [--hold SECONDS] [--out DIR]
+//!     [--left-out-partuuid U]... [--left-out-dataset DS]...
+//!     [--target-uuid U] [--holt PATH] [--hold SECONDS] [--out DIR]
 //!     [--rustic PATH --repo DIR --password-file FILE [--init]]
 //! ```
 //!
@@ -71,6 +71,10 @@ mod linux {
                 "--only-disk" => a.only.push(v),
                 "--left-out-uuid" => a.left_out.push(LeftOut {
                     id: LeftOutId::Uuid(v),
+                    path: None,
+                }),
+                "--left-out-partuuid" => a.left_out.push(LeftOut {
+                    id: LeftOutId::Partuuid(v),
                     path: None,
                 }),
                 "--left-out-dataset" => a.left_out.push(LeftOut {

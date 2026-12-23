@@ -6,7 +6,7 @@
 //! ```json
 //! {"format": "bko-backup-answers", "schema": 1,
 //!  "disks": {"record": ["SERIAL" | "vdb" | "/dev/disk/by-id/..."],
-//!            "leave_out": ["/srv" | "UUID" | "pool"]},
+//!            "leave_out": ["/srv" | "UUID" | "PARTUUID" | "pool" | "pool/ds"]},
 //!  "target": {"kind": "local", "uuid": "...", "holds_data_ok": false}
 //!            | {"kind": "rest", "url": "...", "login_password_file": "/root/login"},
 //!  "password_file": "/root/pw",
@@ -23,7 +23,10 @@
 //!   doesn't need: `record` names disks (serial, kernel name or by-id
 //!   link), `leave_out` file systems (mount point, file system UUID, ZFS
 //!   pool).  Every such disk must be recorded or have every file system
-//!   left out; every entry must name something (exit 2 otherwise).
+//!   left out.  `leave_out` also names what is on a recorded disk and in no
+//!   backup (a Windows partition, a closed LUKS container, a dataset
+//!   nothing mounts), by the UUID, PARTUUID or dataset setup's refusal of
+//!   it says.  Every entry must name something (exit 2 otherwise).
 //! - `target.holds_data_ok`: a local target on an internal disk that the
 //!   system mounts or fstab names (its own contents then in no backup) is
 //!   taken only when true.

@@ -413,3 +413,73 @@ fn r2stacks_3_the_only_copy_of_an_unmounted_filesystem_is_not_erased() {
     let t = rescue_of(&m, "rescue-only-copy-mounted", &img);
     assert!(only_copy(&vm, &t, &[]).is_empty());
 }
+
+/// An NTFS boot sector (serial 0123456789ABCDEF), in 64 KiB.
+fn ntfs() -> Vec<u8> {
+    let mut b = vec![0u8; 65536];
+    b[3..11].copy_from_slice(b"NTFS    ");
+    b[11..13].copy_from_slice(&512u16.to_le_bytes());
+    b[13] = 8;
+    b[0x28..0x30].copy_from_slice(&(SECTORS - 1).to_le_bytes());
+    b[0x48..0x50].copy_from_slice(&0x0123_4567_89ab_cdef_u64.to_le_bytes());
+    b[510..512].copy_from_slice(&[0x55, 0xaa]);
+    b
+}
+
+/// What bko-backup's setup may leave out on a recorded disk (QA 22: a
+/// Windows partition, a BSD's beside Linux, a container nothing had open,
+/// one with nothing recognised on it) doesn't stop the restore of the rest:
+/// the plan makes nothing on its partition and says that it comes back
+/// without what was on it.
+#[test]
+fn what_a_backup_left_out_leaves_its_partition_empty() {
+    let src = machine("unbacked-left-out", "", "");
+    let img = mbr_disk(&ntfs());
+    src.disk("sdk", "8:160", &img, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+    let v = run(&src, true, FakeRunner::default());
+    let member = |ty: &str| {
+        crate::json::parse(&format!(
+            r#"{{"type": "{ty}", "usage": "raid", "uuid": "a1a1a1a1-0000-4000-8000-000000000001"}}"#
+        ))
+        .unwrap()
+    };
+    for (content, says) in [
+        (None, "its ntfs isn't made again, its partition is left EMPTY"),
+        (
+            crate::json::parse(r#"{"type": "ufs", "usage": "filesystem", "uuid": "0123456789abcdef"}"#).ok(),
+            "its ufs isn't made again, its partition is left EMPTY",
+        ),
+        (Some(member("LVM2_member")), "its content doesn't come back"),
+        (Some(member("linux_raid_member")), "its content doesn't come back"),
+        (Some(member("crypto_LUKS")), "its content don't come back"),
+        (Some(Value::Null), "comes back as an empty partition"),
+    ] {
+        let mut v = v.clone();
+        let disks = v.at_mut(&["storage", "disks"]).and_then(Value::as_array_mut).unwrap();
+        let sdk = disks.iter_mut().find(|d| d.get_str("name") == Some("sdk")).unwrap();
+        let p = sdk.at_mut(&["partitions", "0"]).unwrap();
+        assert_eq!(p.str_at(&["content", "type"]), Some("ntfs"));
+        if let Some(c) = content {
+            p.put("content", c);
+        }
+        let b = planned_on(&v, "sda");
+        assert!(b.problems.is_empty(), "{says}: {:?}", b.problems);
+        let notes: Vec<&String> = b.notes.iter().filter(|n| n.starts_with("sdk1: ")).collect();
+        assert!(notes.len() == 1 && notes[0].contains(says), "{says}: {notes:?}");
+        assert!(!b.filesystems.iter().any(|(d, _, _)| d == "/dev/vdc1"), "{says}");
+    }
+
+    // On the disk it is on now, only when told to.
+    let t = rescue_of(&src, "rescue-left-out", &img);
+    let p = only_copy(&v, &t, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(
+        p[0].text.contains("the restore would erase it and leave its partition EMPTY"),
+        "{}",
+        p[0].text
+    );
+    assert!(only_copy(&v, &t, &["--accept-empty", "sdk1"]).is_empty());
+    let t = rescue_of(&src, "rescue-left-out-blank", &vec![0u8; 72 * MIB]);
+    assert!(only_copy(&v, &t, &[]).is_empty());
+}

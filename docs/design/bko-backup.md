@@ -39,8 +39,10 @@ by name, rather than make a backup that would restore wrong.
 - A GUI or desktop notifications.
 - File-level restore (single files): `rustic-bko restore` by hand does that.
 - Backing up part of a machine (holt-json.md open question 27: whole
-  machines only).  Folders can still be left out (`exclude`, below), and a
-  data disk the system doesn't need can be left out by name (Setup step 3).
+  machines only).  Folders can still be left out (`exclude`, below), a
+  data disk the system doesn't need can be left out by name, and so can
+  what is on a recorded disk that no backup would have, such as Windows on
+  the system disk (Setup step 3).
 - The special systems listed under "Refused in v1": each gets its own step
   later.
 - Driving restic-bko.  The repository stays readable by stock restic
@@ -371,6 +373,12 @@ refuses: see setup step 11).
    fstab line lacks `nofail`, "the restored system will stop at boot
    waiting for it: add `nofail`".  Recorded disks by serial; each run
    passes one `--only-disk` per recorded disk (as bko-stick-backup).
+   Then what the coverage check (Run step 4) finds on the recorded disks
+   and in no backup is asked about, one at a time, No the default: a file
+   system nothing mounts (Windows, a second Linux), a container nothing
+   opened, a ZFS dataset nothing mounts.  Left out, it is in `left_out`
+   too, and a restore brings its partition back empty; else setup stops,
+   as a run would (exit 3).  Never what the system needs (below).
 4. The target (see "Targets"): a local drive (its file system UUID), or a
    REST URL (with an optional login, its password typed unseen: BB12).  Reached and
    tested before going on.  Of a drive in a LUKS container it says that a
@@ -476,7 +484,27 @@ root).*  Where this section left it open:
   dataset form); a file system without a UUID can't be left out (record
   its disk), nor one that is also on a disk the system needs (a pool, LV
   or md array across both).  An answers file must answer every such
-  disk, and each of its entries must name one (exit 2 otherwise).
+  disk, and each of its entries must name something setup asks about
+  (exit 2 otherwise).
+- What is on a recorded disk and in no backup (`tree::uncovered`: the
+  coverage check's refusals that have a way out) is left out by a name
+  that lasts: a file system's or container's UUID; its partition's
+  PARTUUID (`left_out`'s `partuuid` form) when it has none, or when a
+  device that stays has the same one (a copy; an md member its array no
+  longer uses, whose UUID is the array's); a dataset's name.  An answers
+  file's `disks.leave_out` takes the same names.  What is open on a
+  left-out container is left out with it, so a LUKS volume left out closed
+  doesn't stop a run made while it is open.  Not offered, the refusal
+  saying why: what fstab or the mount table has at one of the system's own
+  mount points (dump's `system_mount`: a `noauto` /boot), the partition
+  the machine started from (`LoaderDevicePartUUID`, the current boot
+  entry), an ESP when the backup has no other, the extended boot partition
+  of a systemd-boot when the backup has no /boot, a dataset with one under
+  it in the backup, and what has no UUID or PARTUUID of its own.  A run says each left-out one it sees: "a restore
+  brings it back empty".  load's plan says so too: a file system it can
+  make is made anew empty, one it can't (NTFS, a BSD's UFS) leaves its
+  partition empty, and either is erased on the disk that holds it now only
+  with `--accept-empty` (layload.md, holt-json.md's `only_copy`).
 - The install ID: the earlier setup's; `--new-id` a new one; that of
   `setup-made`'s repository; a first setup a new UUID, or `root-<uuid>`
   (the root file system's UUID, as bko-stick-backup names it) when the
@@ -626,11 +654,11 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
 4. **Coverage** (ported from bs1-common, widened), each failure exit 3
    naming it:
    - every real file system on the recorded disks, through any stack, is
-     in the tree (`check_coverage`); a source with no `from` and no hint
-     is refused (`unhinted_check`); expired automounts (`/boot`, `/efi`,
-     `/boot/efi`) are walked into first; Solus's ESP is mounted by
-     `clr-boot-manager mount-boot` first.  A ZFS dataset mounted twice
-     goes in once;
+     in the tree (`check_coverage`) or left out by setup; a source with no
+     `from` and no hint is refused (`unhinted_check`); expired automounts
+     (`/boot`, `/efi`, `/boot/efi`) are walked into first; Solus's ESP is
+     mounted by `clr-boot-manager mount-boot` first.  A ZFS dataset
+     mounted twice goes in once;
    - every ZFS filesystem dataset of the layout's pools with `canmount`
      not `off` and a mountpoint is in the tree, is a hint source, or is
      read from its snapshot (its key loaded, or unencrypted, but not
@@ -2775,8 +2803,9 @@ tests/tree_root.rs).*  Where this spec left it open:
   reaches is refused (`uncovered_subvol`), except one holding subvolumes
   that are reached (openSUSE's `@`), Timeshift's snapshots (load doesn't
   make them) and `/.bko-backup-snap`.  Setup's left-out list is honoured
-  on the recorded disks too (by UUID, or a dataset and those under it):
-  a mounted one is taken out of the tree, every one said in the result.
+  on the recorded disks too (by UUID or PARTUUID, with what is open on
+  it, or a dataset and those under it): a mounted one is taken out of the
+  tree, every one said in the result.
 - Other disks: USB and SD disks count as removable; a disk fstab names
   without `nofail` (or `noauto`) is internal whatever sysfs says; a mounted
   file system on a removable disk is said, not in the backup.  fstab and
@@ -2854,7 +2883,7 @@ tests/tree_root.rs).*  Where this spec left it open:
   | F4 | SIGKILL during the read-back, then a run | first snapshot stays unchecked; leftovers swept; second run checked |
   | F5 | `lvcreate` of a new LV between dump and snapshots | exit 1 at step 6, nothing saved |
   | F6 | a classic LVM snapshot too small for the writes | exit 1, overflow named |
-  | F7 | an ext4 on a recorded disk nothing mounts | exit 3 naming it |
+  | F7 | an ext4 on a recorded disk nothing mounts | exit 3 naming it; after setup leaves it out, said |
   | F8 | dpkg holding its lock | exit 4; the next run passes |
   | F9 | a `pre` hook exiting 1 | exit 1 before any snapshot; earlier hooks' `post` ran |
   | F10 | a target drive unplugged | exit 4, said in one line |

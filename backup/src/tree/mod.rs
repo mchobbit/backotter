@@ -132,6 +132,17 @@ impl<'a> Setup<'a> {
             .any(|l| matches!(&l.id, LeftOutId::Uuid(x) if x.eq_ignore_ascii_case(u)))
     }
 
+    /// Whether setup left out what device D holds, by its UUID or its
+    /// partition's PARTUUID.
+    pub fn left_out_device(&self, d: &coverage::Dev) -> bool {
+        d.uuid.as_deref().is_some_and(|u| self.left_out_uuid(u))
+            || d.partuuid.as_deref().is_some_and(|u| {
+                self.left_out
+                    .iter()
+                    .any(|l| matches!(&l.id, LeftOutId::Partuuid(x) if x.eq_ignore_ascii_case(u)))
+            })
+    }
+
     /// Whether setup left out dataset DS, or a dataset it is under.
     pub fn left_out_dataset(&self, ds: &str) -> bool {
         self.left_out.iter().any(|l| match &l.id {
@@ -141,7 +152,7 @@ impl<'a> Setup<'a> {
                         .strip_prefix(x.as_str())
                         .is_some_and(|r| r.starts_with('/'))
             }
-            LeftOutId::Uuid(_) => false,
+            LeftOutId::Uuid(_) | LeftOutId::Partuuid(_) => false,
         })
     }
 
@@ -152,6 +163,7 @@ impl<'a> Setup<'a> {
             .map(|l| {
                 let what = match &l.id {
                     LeftOutId::Uuid(u) => format!("the file system with UUID {u}"),
+                    LeftOutId::Partuuid(u) => format!("the partition with PARTUUID {u}"),
                     LeftOutId::Dataset(d) => format!("ZFS dataset {d}"),
                 };
                 match &l.path {
@@ -168,12 +180,64 @@ impl<'a> Setup<'a> {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Refusals {
     pub list: Vec<(&'static str, String)>,
+    /// Those of them setup can leave out.
+    pub items: Vec<Item>,
+}
+
+/// Something on a recorded disk that no backup would have, and that setup
+/// can leave out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Item {
+    pub id: LeftOutId,
+    /// What it is and why it isn't in the backup.
+    pub why: String,
+}
+
+impl Item {
+    /// Whether answer entry E names it (a UUID in any case).
+    pub fn named(&self, e: &str) -> bool {
+        match &self.id {
+            LeftOutId::Uuid(x) | LeftOutId::Partuuid(x) => e.eq_ignore_ascii_case(x),
+            LeftOutId::Dataset(x) => e == x,
+        }
+    }
 }
 
 impl Refusals {
     pub fn add(&mut self, code: &'static str, text: String) {
         if !self.list.iter().any(|(_, t)| *t == text) {
             self.list.push((code, text));
+        }
+    }
+
+    /// Something no backup would have: WHY, what puts it in one (TODO),
+    /// and what setup leaves it out by, or why it can't.
+    pub fn uncovered(
+        &mut self,
+        code: &'static str,
+        why: String,
+        todo: &str,
+        way_out: Result<LeftOutId, String>,
+    ) {
+        match way_out {
+            Ok(id) => {
+                // The other names are in WHY.
+                let by = match &id {
+                    LeftOutId::Partuuid(u) => format!(" (PARTUUID {u})"),
+                    LeftOutId::Uuid(_) | LeftOutId::Dataset(_) => String::new(),
+                };
+                self.add(
+                    code,
+                    format!("{why}: {todo}, or leave it out with setup{by}"),
+                );
+                if !self.items.iter().any(|i| i.id == id) {
+                    self.items.push(Item { id, why });
+                }
+            }
+            Err(no) => self.add(
+                code,
+                format!("{why}: {todo}; setup can't leave it out: {no}"),
+            ),
         }
     }
 
@@ -217,6 +281,22 @@ pub struct Plan {
 /// that nothing mounts and load wouldn't either, the target on a recorded
 /// disk.  Bad layout: exit 1.
 pub fn plan(layout: &Value, setup: &Setup<'_>) -> Result<Plan, Stop> {
+    let (plan, r) = judge(layout, setup)?;
+    r.result()?;
+    Ok(plan)
+}
+
+/// What `plan` refuses that setup can leave out, in the order found.
+///
+/// # Errors
+///
+/// Bad layout: exit 1.
+pub fn uncovered(layout: &Value, setup: &Setup<'_>) -> Result<Vec<Item>, Stop> {
+    Ok(judge(layout, setup)?.1.items)
+}
+
+/// `plan`, with the refusals it gives.
+fn judge(layout: &Value, setup: &Setup<'_>) -> Result<(Plan, Refusals), Stop> {
     let srcs = sources::parse(layout).map_err(|e| Stop::new(Exit::Failed, "layout", e))?;
     let pools = sources::layout_pools(layout);
     let mut r = Refusals::default();
@@ -241,11 +321,10 @@ pub fn plan(layout: &Value, setup: &Setup<'_>) -> Result<Plan, Stop> {
         &mut r,
     );
     coverage::named(&entries, &mut r);
-    r.result()?;
-    Ok(Plan { entries, said })
+    Ok((Plan { entries, said }, r))
 }
 
-/// The entries setup left out (by their file system's UUID, or their
+/// The entries setup left out (by their file system's device, or their
 /// dataset or one it is under) taken out of ENTRIES, each said: they
 /// aren't backed up, as the result's left-out lines say.  `/` stays (it
 /// can't be left out; setup records its disk).  Returns the datasets taken
@@ -257,6 +336,7 @@ fn drop_left_out(
     said: &mut Vec<String>,
 ) -> std::collections::BTreeSet<String> {
     let mut dropped = std::collections::BTreeSet::new();
+    let left_out = coverage::left_out(devs, setup);
     entries.retain(|e| {
         if e.path == "/" {
             return true;
@@ -276,8 +356,7 @@ fn drop_left_out(
                         || d.links.iter().any(|l| l == n)
                 })
             })
-            .and_then(|d| d.uuid.as_deref())
-            .is_some_and(|u| setup.left_out_uuid(u))
+            .is_some_and(|d| left_out.contains(&d.name))
         };
         if out {
             said.push(format!(
@@ -317,7 +396,7 @@ pub fn components(p: &str) -> Vec<&str> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::config::LeftOut;
 
@@ -363,12 +442,288 @@ mod tests {
         );
     }
 
-    fn corpus(name: &str) -> Value {
+    pub(crate) fn corpus(name: &str) -> Value {
         let p = format!(
             "{}/../holt/tests/corpus/{name}/src.json",
             env!("CARGO_MANIFEST_DIR")
         );
         bko_holt::json::parse(&std::fs::read_to_string(&p).unwrap()).unwrap()
+    }
+
+    /// ITEMS (as the dump writes them) added to layout L's list AT.
+    pub(crate) fn add(l: &mut Value, at: &[&str], items: &str) {
+        let items = bko_holt::json::parse(items).unwrap();
+        l.at_mut(at)
+            .and_then(Value::as_array_mut)
+            .unwrap()
+            .extend(items.as_array().unwrap().iter().cloned());
+    }
+
+    /// The first disk's partition N of TYPE, holding CONTENT, open as
+    /// HOLDERS; its PARTUUID ends in N.
+    pub(crate) fn part(n: u32, ty: &str, content: &str, holders: &str) -> String {
+        format!(
+            r#"{{"name": "vda{n}", "path": "/dev/vda{n}", "number": {n}, "type": "{ty}",
+                "uuid": "bc000000-0000-4000-8000-0000000000{n:02}", "links": [], "size_bytes": 1048576,
+                "holders": [{holders}], "mounted_at": [], "content": {content}}}"#
+        )
+    }
+
+    const PARTS: &[&str] = &["storage", "disks", "0", "partitions"];
+    const DATA: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+
+    fn fs(ty: &str, uuid: &str) -> String {
+        format!(r#"{{"type": "{ty}", "usage": "filesystem", "uuid": "{uuid}"}}"#)
+    }
+
+    fn left(ids: impl IntoIterator<Item = LeftOutId>) -> Vec<LeftOut> {
+        ids.into_iter()
+            .map(|id| LeftOut { id, path: None })
+            .collect()
+    }
+
+    /// QA 22: what is on a recorded disk and in no backup has a name that
+    /// lasts to leave it out by: its UUID, or its partition's PARTUUID when
+    /// another device has that UUID too.  With all of it left out the rest
+    /// plans, and each is said.
+    #[test]
+    fn what_no_backup_has_can_be_left_out() {
+        let mut l = corpus("debian13-4kn");
+        let root = l
+            .arr_at(PARTS)
+            .iter()
+            .find(|p| {
+                p.arr_at(&["mounted_at"])
+                    .iter()
+                    .any(|m| m.as_str() == Some("/"))
+            })
+            .and_then(|p| p.str_at(&["content", "uuid"]))
+            .unwrap()
+            .to_string();
+        let md = r#"{"type": "linux_raid_member", "usage": "raid", "uuid": "md-1"}"#;
+        let parts = [
+            part(21, DATA, &fs("ntfs", "01D8"), ""),
+            // A copy of the root, and two of one another.
+            part(22, DATA, &fs("ext4", &root), ""),
+            part(23, DATA, &fs("ext4", "e-1"), ""),
+            part(24, DATA, &fs("ext4", "e-1"), ""),
+            part(
+                25,
+                DATA,
+                r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "l-1"}"#,
+                "",
+            ),
+            // Two members of an array that isn't open: one name for both.
+            part(26, DATA, md, ""),
+            part(27, DATA, md, ""),
+            // A member an array that runs without it has no use for.
+            part(28, DATA, &md.replace("md-1", "md-2"), r#""md2""#),
+            part(29, DATA, &md.replace("md-1", "md-2"), ""),
+        ];
+        add(&mut l, PARTS, &format!("[{}]", parts.join(",")));
+        let uuid = |u: &str| LeftOutId::Uuid(u.into());
+        let partuuid =
+            |n: u32| LeftOutId::Partuuid(format!("bc000000-0000-4000-8000-0000000000{n}"));
+        let items = uncovered(&l, &NONE).unwrap();
+        let ids: Vec<LeftOutId> = items.iter().map(|i| i.id.clone()).collect();
+        assert_eq!(
+            ids,
+            [
+                uuid("01D8"),
+                partuuid(22),
+                partuuid(23),
+                partuuid(24),
+                uuid("l-1"),
+                uuid("md-1"),
+                partuuid(29)
+            ]
+        );
+        assert!(
+            items[0]
+                .why
+                .starts_with("vda21 (ntfs, UUID 01D8) is on a recorded disk")
+        );
+        let s = plan(&l, &NONE).unwrap_err();
+        assert_eq!((s.exit, s.code), (Exit::Refused, "uncovered"));
+        let lines: Vec<&str> = s.text.lines().collect();
+        assert_eq!(lines.len(), 8, "{}", s.text);
+        assert!(
+            lines[0].ends_with(", or leave it out with setup"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            lines[1].ends_with(
+                ", or leave it out with setup (PARTUUID bc000000-0000-4000-8000-000000000022)"
+            ),
+            "{}",
+            lines[1]
+        );
+        let lo = left(ids);
+        let view = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        let p = plan(&l, &view).unwrap();
+        assert_eq!(
+            p.entries,
+            plan(&corpus("debian13-4kn"), &NONE).unwrap().entries
+        );
+        assert_eq!(p.said.len(), 8, "{:?}", p.said);
+        assert_eq!(
+            p.said[0],
+            "vda21 (ntfs, UUID 01D8): left out by setup (UUID 01D8): a restore brings it back empty"
+        );
+        assert!(uncovered(&l, &view).unwrap().is_empty());
+        assert_eq!(
+            view.left_out_lines()[1],
+            "the partition with PARTUUID bc000000-0000-4000-8000-000000000022 is left out: a restore doesn't bring it back"
+        );
+    }
+
+    /// QA 22: a LUKS container left out closed stays left out while it is
+    /// open, whether what is in it is mounted or not.
+    #[test]
+    fn a_left_out_container_opened_later() {
+        let luks = r#"{"type": "crypto_LUKS", "usage": "crypto", "uuid": "l-1"}"#;
+        let lo = left([LeftOutId::Uuid("L-1".into())]);
+        let view = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        for mounted in [false, true] {
+            let mut l = corpus("debian13-4kn");
+            add(
+                &mut l,
+                PARTS,
+                &format!("[{}]", part(21, DATA, luks, r#""dm-7""#)),
+            );
+            let at = if mounted { r#""/private""# } else { "" };
+            let inner = format!(
+                r#"[{{"name": "dm-7", "path": "/dev/dm-7", "links": ["/dev/mapper/private"],
+                    "holders": [], "mounted_at": [{at}], "content": {}}}]"#,
+                fs("btrfs", "b-7")
+            );
+            // A subvolume of it no mount reaches.
+            add(
+                &mut l,
+                &["storage", "btrfs"],
+                r#"[{"uuid": "b-7", "devices": ["dm-7"],
+                     "subvolumes": [{"path": "<FS_TREE>/@old", "id": 257, "properties": null}]}]"#,
+            );
+            l.at_mut(&["storage"])
+                .unwrap()
+                .put("dm_devices", Value::Arr(Vec::new()));
+            add(&mut l, &["storage", "dm_devices"], &inner);
+            if mounted {
+                add(
+                    &mut l,
+                    &["storage", "backup_sources"],
+                    r#"[{"path": "/private", "from": "/private", "source": "/dev/mapper/private", "device": "dm-7", "fstype": "btrfs", "subvol": null}]"#,
+                );
+            }
+            // Not left out, it is refused; for its subvolume, mounted.
+            let s = plan(&l, &NONE).unwrap_err();
+            let code = if mounted {
+                "uncovered_subvol"
+            } else {
+                "uncovered"
+            };
+            assert_eq!(s.code, code, "{}", s.text);
+            let p = plan(&l, &view).unwrap();
+            assert_eq!(
+                p.entries,
+                plan(&corpus("debian13-4kn"), &NONE).unwrap().entries
+            );
+            assert_eq!(p.said.len(), 1, "{:?}", p.said);
+            assert!(p.said[0].contains("left out by setup"), "{:?}", p.said);
+        }
+    }
+
+    /// QA 22: what the system needs isn't offered, though nothing mounts
+    /// it: the refusal says why.
+    #[test]
+    fn what_the_system_needs_stays() {
+        let refused = |l: &Value| {
+            assert_eq!(uncovered(l, &NONE).unwrap(), []);
+            plan(l, &NONE).unwrap_err().text
+        };
+        // /boot, noauto in fstab.
+        let mut l = corpus("debian13-4kn");
+        add(
+            &mut l,
+            PARTS,
+            &format!("[{}]", part(21, DATA, &fs("ext4", "e-1"), "")),
+        );
+        add(
+            &mut l,
+            &["storage", "fstab"],
+            r#"[{"spec": "UUID=e-1", "file": "/boot", "type": "ext4", "options": "noauto", "resolves_to": "vda21"}]"#,
+        );
+        let t = refused(&l);
+        assert!(
+            t.ends_with("mounts it too); setup can't leave it out: the system has it at /boot"),
+            "{t}"
+        );
+        // The only ESP, once nothing mounts it.
+        let mut l = corpus("debian13-4kn");
+        let esp = |l: &mut Value, name: &str| {
+            l.at_mut(&["storage", "backup_sources"])
+                .and_then(Value::as_array_mut)
+                .unwrap()
+                .retain(|s| s.get_str("path") != Some("/boot/efi"));
+            for p in l.at_mut(PARTS).and_then(Value::as_array_mut).unwrap() {
+                if p.get_str("name") == Some(name) {
+                    p.put("mounted_at", Value::Arr(Vec::new()));
+                }
+            }
+            for k in ["fstab", "mounts"] {
+                l.at_mut(&["storage", k])
+                    .and_then(Value::as_array_mut)
+                    .unwrap()
+                    .retain(|e| e.get_str("file").or(e.get_str("target")) != Some("/boot/efi"));
+            }
+        };
+        let name = l
+            .arr_at(PARTS)
+            .iter()
+            .find(|p| p.get_str("type") == Some(bko_holt::parttable::ESP))
+            .and_then(|p| p.get_str("name"))
+            .unwrap()
+            .to_string();
+        esp(&mut l, &name);
+        let t = refused(&l);
+        assert!(t.contains("; setup can't leave it out: "), "{t}");
+        // A second ESP can go, unless the machine started from it.
+        let second = part(21, bko_holt::parttable::ESP, &fs("vfat", "AAAA-1"), "");
+        let mut l = corpus("debian13-4kn");
+        add(&mut l, PARTS, &format!("[{second}]"));
+        assert_eq!(
+            uncovered(&l, &NONE).unwrap()[0].id,
+            LeftOutId::Uuid("AAAA-1".into())
+        );
+        let boot = r#"{"boot_current": "0003", "entries": [
+            {"number": "0003", "device_path": ["HD(1,GPT,BC000000-0000-4000-8000-000000000021,0x800,0x1000)/File(x)"]}]}"#;
+        l.at_mut(&["boot"])
+            .unwrap()
+            .put("efi", bko_holt::json::parse(boot).unwrap());
+        let t = refused(&l);
+        assert!(t.ends_with("the machine started from it"), "{t}");
+        // An extended boot partition only systemd-boot reads.
+        let xbootldr = part(21, bko_holt::parttable::XBOOTLDR, &fs("ext4", "e-1"), "");
+        for (loader, stays) in [("GRUB 2.14", false), ("systemd-boot 262.2", true)] {
+            let mut l = corpus("debian13-4kn");
+            add(&mut l, PARTS, &format!("[{xbootldr}]"));
+            let li = format!(r#"{{"loader_interface": {{"loader_info": "{loader}"}}}}"#);
+            l.at_mut(&["boot"])
+                .unwrap()
+                .put("efi", bko_holt::json::parse(&li).unwrap());
+            if stays {
+                assert!(refused(&l).ends_with("the backup has no /boot"));
+            } else {
+                assert_eq!(uncovered(&l, &NONE).unwrap().len(), 1);
+            }
+        }
     }
 
     const NONE: Setup<'static> = Setup {
@@ -434,6 +789,18 @@ mod tests {
             .and_then(Value::as_array_mut)
             .unwrap()
             .extend(add.as_array().unwrap().iter().cloned());
+        let ids: Vec<LeftOutId> = uncovered(&l, &NONE)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                LeftOutId::Dataset("zroot/locked".into()),
+                LeftOutId::Dataset("zroot/noauto".into())
+            ]
+        );
         let s = plan(&l, &NONE).unwrap_err();
         assert_eq!((s.exit, s.code), (Exit::Refused, "zfs_key"));
         let lines: Vec<&str> = s.text.lines().collect();

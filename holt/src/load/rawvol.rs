@@ -983,9 +983,15 @@ impl Builder<'_> {
             // array (crypttab's noauto, one opened by hand) loses as much
             // (crypto-1): its partition is made anew, its ends zeroed, so
             // not even its header comes back.  A note, as for an LV's.
-            if ty == "crypto_LUKS" && self.names.dev(src).is_some() && !self.is_raw_volume(src)
-            {
+            if self.names.dev(src).is_none() || self.is_raw_volume(src) {
+                return;
+            }
+            if ty == "crypto_LUKS" {
                 self.closed_luks_note(src);
+            } else if !self.in_an_array_here(src) {
+                self.notes.push(format!(
+                    "{src}: it holds {what}, so load makes nothing on it and its content doesn't come back: the dump couldn't see inside it, and no backup of files has what is in it; back that up another way"
+                ));
             }
             return;
         };
@@ -996,6 +1002,25 @@ impl Builder<'_> {
             "{vg}/{lv}: it holds {what}, so load makes nothing on it and its content doesn't come back: the dump couldn't see inside it, and no backup of files has what is in it; back that up another way"
         );
         self.notes.push(note);
+    }
+
+    /// Whether SRC, an md member, has the UUID of an array the layout
+    /// makes: a faulty one it was taken out of, which loses nothing.
+    fn in_an_array_here(&self, src: &str) -> bool {
+        let hex = |u: String| -> String {
+            u.chars()
+                .filter(char::is_ascii_hexdigit)
+                .map(|c| c.to_ascii_lowercase())
+                .collect()
+        };
+        let Some(uuid) = self.layout.content(src).and_then(|c| s(c, "uuid")).map(hex) else {
+            return false;
+        };
+        self.layout
+            .arr(&["storage", "md_arrays"])
+            .iter()
+            .filter_map(|a| a.str_at(&["md", "uuid"]))
+            .any(|u| hex(u.to_string()) == uuid)
     }
 
     /// `closed_lv_note`'s note for SRC, a partition, whole disk or md array

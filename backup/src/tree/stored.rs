@@ -10,9 +10,10 @@
 //! rescue stick's load may be older than this tool, so the layout itself
 //! must be right.
 
-use super::Setup;
 use super::coverage::{self, Out};
 use super::sources::{LabelPool, pool_of};
+use super::{Setup, left_out_by};
+use crate::config::Config;
 use bko_holt::json::Value;
 use std::collections::BTreeSet;
 
@@ -25,12 +26,17 @@ const HEADERS: &[&str] = &["storage", "luks_headers"];
 /// What load refuses to find on a device, though it would make none of it.
 const REFUSED: &[&str] = &["zfs_member"];
 
+/// `stored` for a run on a machine whose setup wrote CONFIG.
+pub fn of_run(layout: &Value, config: &Config) -> Value {
+    stored(layout, &Setup::with(config, &left_out_by(config)))
+}
+
 /// LAYOUT, a dump, as a backup made under SETUP keeps it.
 ///
 /// What is only there while something left out is open (a mapping, an array,
 /// a volume, an imported pool) isn't in it, as it wasn't when setup dumped.
 /// What stays of it is marked `left_out`: by that load asks before it erases
-/// what it was (load/left_out.rs), and says what comes back empty.  A pool's
+/// what it was (`load/left_out.rs`), and says what comes back empty.  A pool's
 /// devices hold nothing there but the mark, which says what they held: a load
 /// from before the mark refuses any pool that isn't imported.
 /// `storage.topology`, a text for people, stays the dump's.

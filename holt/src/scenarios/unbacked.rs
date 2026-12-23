@@ -10,6 +10,7 @@ use super::audit_probe::{SECTORS, START, ext4, machine, mbr_disk, planned, uuid}
 use super::audit_r2bugreport::{add_data_disk, planned_on};
 use super::kdelinux::{kdelinux_runner, kdelinux_tree};
 use super::{MIB, arr, run, ubuntu_core};
+use crate::fatfs::testimg::{Node, dir, fat16, file};
 use crate::json::Value;
 use crate::load::codes::{NoteCode, Problem, ProblemCode};
 use crate::load::commands::{self, Built};
@@ -482,4 +483,81 @@ fn what_a_backup_left_out_leaves_its_partition_empty() {
     assert!(only_copy(&v, &t, &["--accept-empty", "sdk1"]).is_empty());
     let t = rescue_of(&src, "rescue-left-out-blank", &vec![0u8; 72 * MIB]);
     assert!(only_copy(&v, &t, &[]).is_empty());
+}
+
+/// A machine with IMG on sdk, its dump, and that with the mark of what
+/// bko-backup's setup left out (`left_out`) on sdk1.
+fn marked(name: &str, img: &[u8]) -> (Tree, Value, Value) {
+    let src = machine(name, "", "");
+    src.disk("sdk", "8:160", img, 512)
+        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, img);
+    let plain = run(&src, true, FakeRunner::default());
+    let mut marked = plain.clone();
+    let disks = marked.at_mut(&["storage", "disks"]).and_then(Value::as_array_mut).unwrap();
+    let sdk = disks.iter_mut().find(|d| d.get_str("name") == Some("sdk")).unwrap();
+    sdk.at_mut(&["partitions", "0"]).unwrap().put("left_out", Value::Bool(true));
+    (src, plain, marked)
+}
+
+/// A second ESP (Windows's) that bko-backup's setup left out, as its mark
+/// in the layout says (QA 22): the boot stage puts nothing into it, so the
+/// plan says that it comes back empty, and asks before it erases it on the
+/// disk it is on now.  Not on a blank disk, nor where an earlier restore
+/// made it anew: a FAT with no file in it.  One without the mark is the
+/// boot stage's, and nothing is said.
+#[test]
+fn a_left_out_esp_is_said_and_asked_about() {
+    let esp = |files: &[Node]| {
+        let mut img = mbr_disk(&fat16(32768, 0xabcd_1234, "SYSTEM", files));
+        img[446 + 4] = 0xef;
+        img
+    };
+    let windows = esp(&[dir("EFI", vec![dir("Microsoft", vec![file("bootmgfw.efi", "MZ")])])]);
+    let (src, plain, marked) = marked("unbacked-left-out-esp", &windows);
+    let here = rescue_of(&src, "rescue-left-out-esp", &windows);
+    let said = |v: &Value| {
+        let b = planned_on(v, "sda");
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        b.notes.iter().filter(|n| n.starts_with("sdk1: ")).cloned().collect::<Vec<_>>()
+    };
+    assert!(said(&plain).is_empty(), "{:?}", said(&plain));
+    assert!(only_copy(&plain, &here, &[]).is_empty());
+
+    let notes = said(&marked);
+    assert!(
+        notes.len() == 1 && notes[0].contains("its vfat \"SYSTEM\" is made anew, EMPTY"),
+        "{notes:?}"
+    );
+    let p = only_copy(&marked, &here, &[]);
+    assert_eq!(p.len(), 1, "{p:?}");
+    assert!(
+        p[0].text.contains("sdk1: its vfat \"SYSTEM\" is on /dev/vdc1 right now"),
+        "{}",
+        p[0].text
+    );
+    assert!(only_copy(&marked, &here, &["--accept-empty", "sdk1"]).is_empty());
+    for (name, img) in [
+        ("rescue-left-out-esp-blank", vec![0u8; 72 * MIB]),
+        ("rescue-left-out-esp-remade", esp(&[])),
+    ] {
+        let t = rescue_of(&src, name, &img);
+        assert!(only_copy(&marked, &t, &[]).is_empty(), "{name}");
+    }
+}
+
+/// A JFS on the disk it was dumped from: nothing in it says whether an
+/// earlier restore made it, so the note alone says that it comes back
+/// empty, but for one that bko-backup's setup left out, which the plan asks
+/// about.
+#[test]
+fn a_left_out_filesystem_is_asked_about_in_doubt() {
+    let mut fs = vec![0u8; 0x8100];
+    fs[0x8000..0x8004].copy_from_slice(b"JFS1");
+    fs[0x8004] = 2;
+    fs[0x8000 + 136..0x8000 + 152].fill(0x77);
+    let img = mbr_disk(&fs);
+    let (src, plain, marked) = marked("unbacked-left-out-jfs", &img);
+    let here = rescue_of(&src, "rescue-left-out-jfs", &img);
+    assert_eq!(only_copy(&plain, &here, &[]).len(), 0);
+    assert_eq!(only_copy(&marked, &here, &[]).len(), 1);
 }

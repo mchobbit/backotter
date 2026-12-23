@@ -27,6 +27,8 @@ const HEADERS: &[&str] = &["storage", "luks_headers"];
 ///
 /// What is only there while something left out is open (a mapping, an array,
 /// a volume, an imported pool) isn't in it, as it wasn't when setup dumped.
+/// What stays of it is marked `left_out`: load takes an EFI system partition
+/// for one its boot stage fills again, and says nothing, without the mark.
 /// `storage.topology`, a text for people, stays the dump's.
 pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     let devs = coverage::devices(layout);
@@ -59,6 +61,7 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     });
     let shut = |d: &mut Value| {
         if left(d.get_str("name")) {
+            d.put("left_out", Value::from(true));
             drop_from(d, &["mounted_at"], &|_| true);
         }
         drop_from(d, &["holders"], &|h| gone(h.as_str()));
@@ -572,13 +575,40 @@ mod tests {
         ]
     }
 
+    /// The devices of L marked as left out, whose marks it takes away.
+    fn marked(l: &mut Value) -> Vec<String> {
+        let mut out = Vec::new();
+        for at in [DISKS, MD, DM] {
+            for d in each(l, at) {
+                let parts = each(d, &["partitions"]);
+                for p in parts {
+                    out.extend(unmark(p));
+                }
+                out.extend(unmark(d));
+            }
+        }
+        out
+    }
+
+    fn unmark(d: &mut Value) -> Option<String> {
+        let name = d.get_str("name").map(str::to_string);
+        let Value::Obj(kv) = d else {
+            return None;
+        };
+        let all = kv.len();
+        kv.retain(|(k, v)| k != "left_out" || *v != Value::from(true));
+        name.filter(|_| kv.len() < all)
+    }
+
     /// QA 22: a run's layout has what setup left out as it was when setup
     /// saw it, whatever has it mounted or open now: no backup source, and
-    /// for `bko-holt load` the same thing no backup has.
+    /// for `bko-holt load` the same thing no backup has, marked.
     #[test]
     fn left_out_and_in_use_is_kept_as_if_it_were_not() {
         let plain = plan(&corpus("debian13-4kn"), &NONE).unwrap();
         for k in kinds() {
+            // A pool's own are known by its labels.
+            let pool = matches!(k.ids[..], [LeftOutId::Dataset(_)]);
             let left_out: Vec<LeftOut> = k
                 .ids
                 .into_iter()
@@ -595,9 +625,16 @@ mod tests {
                 "{}",
                 k.what
             );
-            let kept = stored(&shut, &setup);
-            assert_eq!(kept, shut, "{}", k.what);
+            let mut kept = stored(&shut, &setup);
             assert_eq!(stored(&open, &setup).pretty(), kept.pretty(), "{}", k.what);
+            let parts: Vec<String> = k
+                .shut
+                .iter()
+                .filter(|(at, _)| *at == PARTS && !pool)
+                .filter_map(|(_, p)| Some(bko_holt::json::parse(p).ok()?.get_str("name")?.into()))
+                .collect();
+            assert_eq!(marked(&mut kept), parts, "{}", k.what);
+            assert_eq!(kept, shut, "{}", k.what);
             // What setup didn't leave out stays as the dump has it.
             assert_eq!(stored(&open, &NONE), open, "{}", k.what);
         }
@@ -753,10 +790,11 @@ mod tests {
 
     const MIB: usize = 1 << 20;
 
-    /// A disk of 8 MiB with one partition, at 1 MiB, that holds FS.
-    fn disk(fs: &[u8]) -> Vec<u8> {
+    /// A disk of 8 MiB with one partition of type TY, at 1 MiB, that holds
+    /// FS.
+    fn disk(ty: u8, fs: &[u8]) -> Vec<u8> {
         let mut d = vec![0u8; 8 * MIB];
-        d[446 + 4] = 0x83;
+        d[446 + 4] = ty;
         d[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
         d[446 + 12..446 + 16].copy_from_slice(&12288u32.to_le_bytes());
         d[440..444].copy_from_slice(&0x5eed_0001u32.to_le_bytes());
@@ -798,63 +836,87 @@ mod tests {
         b
     }
 
-    /// QA 22: the way through to load: Windows left out by setup, mounted by
-    /// a file manager when the run dumped.  Restored onto its own disks the
-    /// plan asks before it wipes it, as it does when nothing had it mounted.
+    /// QA 22: the way through to load: Windows, or its EFI system partition,
+    /// left out by setup, mounted by a file manager when the run dumped.
+    /// Restored onto its own disks the plan asks before it wipes it, as it
+    /// does when nothing had it mounted.
     #[test]
     fn windows_mounted_during_a_run_is_not_wiped_unasked() {
+        use bko_holt::fatfs::testimg::{dir, fat16, file};
+        let esp = fat16(
+            12288,
+            0xabcd_1234,
+            "SYSTEM",
+            &[dir("EFI", vec![file("bootmgfw.efi", "MZ")])],
+        );
+        for (windows, uuid, fstype) in [
+            (disk(0x07, &ntfs()), "0123456789ABCDEF", "ntfs3"),
+            (disk(0xef, &esp), "ABCD-1234", "vfat"),
+        ] {
+            for file_manager in [
+                String::new(),
+                format!(
+                    "24 22 8:17 / /run/media/m/Windows rw,relatime shared:3 - {fstype} /dev/sdb1 rw\n"
+                ),
+            ] {
+                assert_eq!(
+                    asked(&windows, uuid, &file_manager),
+                    ["sdb1"],
+                    "{file_manager}"
+                );
+            }
+        }
+    }
+
+    /// The devices load asks about before it restores onto their own disks:
+    /// Linux on sda, WINDOWS on sdb, whose file system UUID setup left out,
+    /// with `FILE_MANAGER`'s mount when the run dumped.
+    fn asked(windows: &[u8], uuid: &str, file_manager: &str) -> Vec<String> {
         let runner = || Box::new(FakeRunner::default());
-        let (linux, windows) = (disk(&ext4()), disk(&ntfs()));
+        let linux = disk(0x83, &ext4());
         let two = |name: &str, a: &str, b: &str, mountinfo: &str| {
             let t = Tree::new(name);
             t.debian13();
             t.disk(a, "8:0", &linux, 512)
                 .partition(a, &format!("{a}1"), "8:1", 1, 2048, 12288, &linux)
-                .disk(b, "8:16", &windows, 512)
-                .partition(b, &format!("{b}1"), "8:17", 1, 2048, 12288, &windows)
+                .disk(b, "8:16", windows, 512)
+                .partition(b, &format!("{b}1"), "8:17", 1, 2048, 12288, windows)
                 .file("/proc/self/mountinfo", mountinfo)
                 .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
             t
         };
         let left_out = [LeftOut {
-            id: LeftOutId::Uuid("0123456789ABCDEF".into()),
+            id: LeftOutId::Uuid(uuid.into()),
             path: None,
         }];
         let setup = Setup {
             left_out: &left_out,
             target_uuid: None,
         };
-        let asked = |file_manager: &str| {
-            let src = two(
-                "bkob-stored-src",
-                "sda",
-                "sdb",
-                &format!("22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n{file_manager}"),
-            );
-            let sys = Sys::new(src.root(), runner(), true);
-            let os = bko_holt::osrel::read(&sys);
-            let l = bko_holt::report::build(&sys, os.as_ref(), "2026-12-23T00:00:00Z");
-            let here = two("bkob-stored-here", "vdb", "vdc", "");
-            let args = "l.json --map sda=vdb --map sdb=vdc --erase /dev/vdb --erase /dev/vdc";
-            let args: Vec<String> = args.split(' ').map(str::to_string).collect();
-            let Ok(Parsed::Run(o)) = parse_args(&args) else {
-                panic!("{args:?}")
-            };
-            let plan = bko_holt::load::plan::check(
-                &Layout::from_json(stored(&l, &setup)).unwrap(),
-                &o,
-                &Sys::new(here.root(), runner(), true),
-            );
-            plan.problems
-                .iter()
-                .filter(|p| p.code == ProblemCode::OnlyCopy)
-                .filter_map(|p| p.str_field("dev").map(str::to_string))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(asked(""), ["sdb1"]);
-        assert_eq!(
-            asked("24 22 8:17 / /run/media/m/Windows rw,relatime shared:3 - ntfs3 /dev/sdb1 rw\n"),
-            ["sdb1"]
+        let src = two(
+            "bkob-stored-src",
+            "sda",
+            "sdb",
+            &format!("22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n{file_manager}"),
         );
+        let sys = Sys::new(src.root(), runner(), true);
+        let os = bko_holt::osrel::read(&sys);
+        let l = bko_holt::report::build(&sys, os.as_ref(), "2026-12-23T00:00:00Z");
+        let here = two("bkob-stored-here", "vdb", "vdc", "");
+        let args = "l.json --map sda=vdb --map sdb=vdc --erase /dev/vdb --erase /dev/vdc";
+        let args: Vec<String> = args.split(' ').map(str::to_string).collect();
+        let Ok(Parsed::Run(o)) = parse_args(&args) else {
+            panic!("{args:?}")
+        };
+        let plan = bko_holt::load::plan::check(
+            &Layout::from_json(stored(&l, &setup)).unwrap(),
+            &o,
+            &Sys::new(here.root(), runner(), true),
+        );
+        plan.problems
+            .iter()
+            .filter(|p| p.code == ProblemCode::OnlyCopy)
+            .filter_map(|p| p.str_field("dev").map(str::to_string))
+            .collect()
     }
 }

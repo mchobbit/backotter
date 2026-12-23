@@ -504,8 +504,12 @@ keeps today's behaviour.
   (`recovery-words` reads its words on stdin: a pipe from bko-rescue.)
 - **stdout:** the document or the events, UTF-8, nothing else.  Children's
   output never reaches it: it goes to the log (`--commit`) or nowhere.
-  Writes ignore errors (a full RAM disk, a reader gone), as the log's do:
-  never std's `print!`, which panics on a closed stdout (`src/print.rs`).
+  An error in writing it stops nothing (a full RAM disk, a reader gone),
+  as the log's don't: never std's `print!`, which panics on a closed
+  stdout.  The program's end tells the first one on stderr
+  (`src/print.rs`), and a document cut short doesn't end with 0, unless
+  the exit says what was done (the disks acted on, OUT written, a source
+  closed).
 - **stderr:** what text mode would print there (warnings, the report-bug
   hint, `bko-holt load: ...` lines), for the Raw output view.  Never
   parsed: everything the screens act on is in the document.
@@ -517,7 +521,7 @@ Unchanged, plus 5 under `--json` only and 6 on Haiku:
 | Exit | Meaning | Under `--json` |
 |---|---|---|
 | 0 | done (plan: no problems) | as text |
-| 1 | a stage failed; `--commit` not allowed here; another load is running (J8); in text mode also: the text of a plan, a status or a run without `--commit`, which is its result, was cut short | `failed`, then `end` |
+| 1 | a stage failed; `--commit` not allowed here; another load is running (J8); or the text or document of a plan, a status or a run without `--commit`, which is its result, was cut short | `failed`, then `end` |
 | 2 | bad arguments, an unreadable layout, `BKO_HOLT_NO_COMMIT` refusing `--commit` | `bko-holt-error` |
 | 3 | a layout load can't take (not JSON, another format or schema, unsupported OS, another architecture) | `bko-holt-error` |
 | 4 | plan problems: nothing written | the plan with `problems`; for a writing run, `start`, `problems`, `end` |

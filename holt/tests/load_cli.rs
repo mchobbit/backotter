@@ -112,9 +112,9 @@ fn text_that_was_cut_short_doesnt_end_with_0() {
     // Links resolved, as the plan's own commands name it.
     let exe = std::fs::canonicalize(exe).unwrap();
     let exe = exe.to_str().unwrap();
-    let check = |su: &[&str], stage: &str, exit: i32| {
+    let check_as = |su: &[&str], stage: &str, exit: i32, json: &[&str]| {
         let run = |sink: std::process::Stdio| {
-            let argv = [su, &[exe, "load", &layout, "--sysroot", root, "--map", "vda=vdb", "--only", stage]].concat();
+            let argv = [su, &[exe, "load", &layout, "--sysroot", root, "--map", "vda=vdb", "--only", stage], json].concat();
             Command::new(argv[0])
                 .args(&argv[1..])
                 .env_remove("BKO_ARCHIVER_THREADS")
@@ -136,6 +136,11 @@ fn text_that_was_cut_short_doesnt_end_with_0() {
             assert_eq!(o.status.code(), cut, "{stage}: {}", err(&o));
             assert_eq!(err(&o).matches("bko-holt: standard output: No space left on device").count(), 1, "{}", err(&o));
         }
+    };
+    // As text, and as the --json document.
+    let check = |su: &[&str], stage: &str, exit: i32| {
+        check_as(su, stage, exit, &[]);
+        check_as(su, stage, exit, &["--json"]);
     };
     check(&[], "status", 0);
     // No tools here yet: problems, root or not.

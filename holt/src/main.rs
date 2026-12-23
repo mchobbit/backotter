@@ -169,18 +169,39 @@ fn main() -> ExitCode {
         return not_utf8(i + 1, &args);
     }
     let code = command(&args);
-    // What was printed may be the command's result: cut short, it doesn't
-    // end with 0 (nor does dump's or load's: they look themselves).
+    // What was printed is most commands' result: cut short, it doesn't end
+    // with 0 (nor does load's, which looks itself).
     if args.first().is_some_and(|a| a == "load") {
         return code;
     }
     if let Some(e) = print::lost() {
         eprintln!("bko-holt: standard output: {e}");
-        if code == ExitCode::SUCCESS {
+        if code == ExitCode::SUCCESS && !tells_what_it_did(&args) {
             return ExitCode::from(1);
         }
     }
     code
+}
+
+/// Whether ARGS' status says what the command made, wrote or closed: true
+/// still when its text was cut short (`source close`'s 1 would have the
+/// stick call for a reboot over disks that are closed).  `source open`'s
+/// isn't one: what it opened is only in its text.
+fn tells_what_it_did(args: &[String]) -> bool {
+    let Some(cmd) = args.first().map(String::as_str) else {
+        return false;
+    };
+    let has = |f: &str| args.iter().any(|a| a == f);
+    if has("--help") || has("-h") {
+        return false;
+    }
+    WRITING_HELPERS.contains(&cmd)
+        || matches!(
+            cmd,
+            "recovery-key-file" | "recovery-words" | "luks-headers" | "snapshot-layout"
+        )
+        || cmd == "source" && args.get(1).is_some_and(|a| a == "close")
+        || cmd == "stick" && (has("--copy") || has("--boot-default"))
 }
 
 /// Argument N isn't UTF-8; READABLE are those that are.  It isn't quoted:
@@ -504,11 +525,8 @@ fn dump(args: &[String]) -> ExitCode {
         return ExitCode::from(3);
     }
     let mut out = std::io::stdout().lock();
-    if out
-        .write_all(text.as_bytes())
-        .and_then(|()| out.flush())
-        .is_err()
-    {
+    if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        print::keep(e); // told by main
         return ExitCode::from(1);
     }
     warnings();

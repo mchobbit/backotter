@@ -119,6 +119,21 @@ fn output_that_cant_be_written() {
     }
     let o = onto(&["--frobnicate"], no_reader(), true);
     assert_eq!(o.status.code(), Some(2));
+    // A JSON document, and a dump, which name the error too.
+    let o = onto(&["source", "close", "--help"], no_reader(), false);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    let t = Tree::new("cli-cut-short");
+    t.debian13();
+    let root = t.root().to_str().unwrap();
+    for (a, exit) in [
+        (&["dump", "--sysroot", root][..], 1),
+        (&["stick", "--sysroot", root, "--json"], 1),
+        (&["load", "/no/such/layout.json", "--sysroot", root, "--json"], 2),
+    ] {
+        let o = onto(a, no_reader(), false);
+        assert_eq!(o.status.code(), Some(exit), "{a:?}: {}", stderr(&o));
+        assert_eq!(stderr(&o).matches("bko-holt: standard output: Broken pipe").count(), 1, "{a:?}: {}", stderr(&o));
+    }
 }
 
 /// An argument that isn't UTF-8: refused by its place, not quoted.

@@ -137,6 +137,26 @@ impl RealHost {
         let Some((prog, args)) = argv.split_first() else {
             return Out::default();
         };
+        let reader = || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let aside = crate::sys::Aside::new(move |r: Box<dyn Read + Send>| {
+                let mut buf = Vec::new();
+                let _ = r.take(MAX_OUT).read_to_end(&mut buf);
+                let _ = tx.send(buf);
+            });
+            aside.map(|a| (a, rx))
+        };
+        let ((out_a, out), (err_a, err)) =
+            match reader().and_then(|out| reader().map(|err| (out, err))) {
+                Ok(r) => r,
+                Err(e) => {
+                    return Out {
+                        code: None,
+                        stdout: String::new(),
+                        stderr: format!("{prog}: not started, no thread for it: {e}"),
+                    };
+                }
+            };
         let Ok(mut child) = Command::new(prog)
             .args(args)
             .env("PATH", PATH)
@@ -152,24 +172,13 @@ impl RealHost {
                 stderr: format!("{prog}: can't be run (not installed?)"),
             };
         };
-        let reader = |r: Option<Box<dyn Read + Send>>| {
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(r) = r {
-                    let _ = r.take(MAX_OUT).read_to_end(&mut buf);
-                }
-                let _ = tx.send(buf);
-            });
-            rx
-        };
-        let out = reader(
+        out_a.with(
             child
                 .stdout
                 .take()
                 .map(|s| Box::new(s) as Box<dyn Read + Send>),
         );
-        let err = reader(
+        err_a.with(
             child
                 .stderr
                 .take()

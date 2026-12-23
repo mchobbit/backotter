@@ -647,8 +647,8 @@ holt_has_only_disk() {
 # refused, "--only-disk leaves out D, which the system being dumped needs
 # (why): name it too"), a deepin it can't back up as it is (writable, or
 # a deploy, merge or cleanup unfinished), or inactive ZFS boot environments
-# source open mounted at places the dump doesn't list (F6), else "bko-holt
-# dump failed".
+# source open mounted at places the dump doesn't list (F6), or an OUTPUT
+# that couldn't be written, else "bko-holt dump failed".
 # shellcheck disable=SC2034  # DUMP_WHY is the callers'
 # DUMP_EXTRA (an array, if set): more of dump's options, e.g. --keyboard-desktop.
 chroot_dump() {     # chroot_dump OUTPUT
@@ -681,6 +681,8 @@ chroot_dump() {     # chroot_dump OUTPUT
             why=$(sed -n 's/^bko-holt dump: //p' "$err" |
                 grep -E -e '^(this )?deepin\b' -e '^source open mounted ZFS boot environments ' | head -n 1)
             [[ -z $why ]] || DUMP_WHY="bko-holt can't back this system up as it is: $why"
+            why=$(sed -n 's/^bko-holt: standard output: //p' "$err" | head -n 1)
+            [[ -z $why ]] || DUMP_WHY="the dump couldn't be written to $1: $why"
         fi
     fi
     rm -f "$err"
@@ -1089,6 +1091,8 @@ open_source() {
         [[ $rc -ne 0 ]] || break
         [[ $rc -eq 1 && -s $SRC_DOC ]] || die "bko-holt source open failed (exit $rc): $(tail -n 1 "$err")"
         IFS=$'\t' read -r code dev text < <(source_doc "$SRC_DOC" refused)
+        # A document cut short (no room for it): bko-holt's last line says so.
+        [[ -n $code ]] || die "bko-holt source open failed (exit $rc): $(tail -n 1 "$err")"
         [[ $dev != - ]] || dev=
         [[ $text != - ]] || text=
         # Another open's state file: not ours to close.

@@ -366,6 +366,10 @@ class Dump(Base):
                          "bko-holt can't back this system up as it is: deepin: deployment X: its cleanup is pending: restart")
         self.assertIn("this deepin isn't the immutable one", self.why("bko-holt dump: this deepin isn't the immutable one\n"))
 
+    def test_a_dump_that_couldnt_be_written_says_why(self):
+        self.assertEqual(self.why("a note\nbko-holt: standard output: No space left on device (os error 28)\n"),
+                         f"the dump couldn't be written to {self.t}/out: No space left on device (os error 28)")
+
     def test_boot_environments_not_where_the_dump_lists_them_say_why(self):
         self.assertEqual(
             self.why("bko-holt dump: source open mounted ZFS boot environments for the backup at places this dump"

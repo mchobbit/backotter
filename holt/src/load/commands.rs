@@ -7988,7 +7988,7 @@ impl Builder<'_> {
                     placeholders.push(ph);
                     next += 1;
                 }
-                next = next.max(id + 1);
+                next = next.max(id.saturating_add(1));
             }
             // Where PATH is now: below a subvolume still at its temporary
             // name, there.
@@ -8799,7 +8799,7 @@ pub(crate) fn fat_time_option(
         return Some(o);
     }
     // vfat refuses a time_offset beyond a day.
-    sys_tz_minuteswest.filter(|&m| m.abs() <= 24 * 60).map(|m| {
+    sys_tz_minuteswest.filter(|m| (-24 * 60..=24 * 60).contains(m)).map(|m| {
         if m == 0 {
             "tz=UTC".to_string()
         } else {

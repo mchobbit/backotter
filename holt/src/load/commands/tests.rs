@@ -5348,6 +5348,328 @@ fn named_subvolumes_parents_first() {
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{f}");
 }
 
+/// What is at a path of a btrfs (`FakeBtrfs`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum At {
+    Dir,
+    /// A subvolume, with its ID.
+    Sub(u64),
+    /// In a snapshot, where its origin had a subvolume nested: an empty
+    /// directory btrfs shows there (inode 2), which can be removed or
+    /// renamed over, and in which nothing can be made.
+    Stub,
+}
+
+/// A btrfs's directories and subvolumes, by their paths from its top level,
+/// under the tools the format stage makes them with: each step fails where
+/// the tool's would.
+#[derive(Clone, Debug)]
+struct FakeBtrfs {
+    at: BTreeMap<String, At>,
+    next: u64,
+}
+
+impl FakeBtrfs {
+    fn new() -> FakeBtrfs {
+        FakeBtrfs {
+            at: BTreeMap::new(),
+            next: 256,
+        }
+    }
+
+    fn below(&self, p: &str) -> Vec<String> {
+        let d = format!("{p}/");
+        let all = self.at.keys().filter(|k| k.starts_with(&d));
+        all.cloned().collect()
+    }
+
+    /// Whether something can be made at P: nothing is there, and what it
+    /// is in takes it.
+    fn free(&self, p: &str) -> Result<(), String> {
+        if let Some(a) = self.at.get(p) {
+            return Err(format!("{p} exists: {a:?}"));
+        }
+        match p.rsplit_once('/').map(|(d, _)| (d, self.at.get(d))) {
+            None | Some((_, Some(At::Dir | At::Sub(_)))) => Ok(()),
+            Some((d, a)) => Err(format!("{p} can't be made: {d} is {a:?}")),
+        }
+    }
+
+    fn mkdir(&mut self, p: &str) -> Result<(), String> {
+        self.free(p)?;
+        self.at.insert(p.into(), At::Dir);
+        Ok(())
+    }
+
+    fn mkdir_p(&mut self, p: &str) -> Result<(), String> {
+        if let Some((d, _)) = p.rsplit_once('/') {
+            self.mkdir_p(d)?;
+        }
+        match self.at.get(p) {
+            Some(_) => Ok(()),
+            None => self.mkdir(p),
+        }
+    }
+
+    fn rmdir(&mut self, p: &str) -> Result<(), String> {
+        match self.at.get(p) {
+            Some(At::Dir | At::Stub) if self.below(p).is_empty() => {
+                self.at.remove(p);
+                Ok(())
+            }
+            a => Err(format!("rmdir {p}: {a:?}, holding {:?}", self.below(p))),
+        }
+    }
+
+    fn create(&mut self, p: &str) -> Result<(), String> {
+        self.free(p)?;
+        self.at.insert(p.into(), At::Sub(self.next));
+        self.next += 1;
+        Ok(())
+    }
+
+    /// FROM's directories, at TO: a subvolume nested in it isn't taken.
+    fn snapshot(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let Some(At::Sub(_)) = self.at.get(from) else {
+            return Err(format!("{from} is no subvolume"));
+        };
+        // (btrfs would make it in a directory that exists.)
+        self.free(to)?;
+        let nested: Vec<String> = self.below(from);
+        let nested = nested.iter().filter(|p| matches!(self.at[*p], At::Sub(_)));
+        let nested: Vec<String> = nested.map(|p| format!("{p}/")).collect();
+        let mut new = Vec::new();
+        for p in self.below(from) {
+            if !nested.iter().any(|n| p.starts_with(n)) {
+                let a = match self.at[&p] {
+                    At::Dir => At::Dir,
+                    At::Sub(_) | At::Stub => At::Stub,
+                };
+                new.push((format!("{to}{}", &p[from.len()..]), a));
+            }
+        }
+        self.create(to)?;
+        self.at.extend(new);
+        Ok(())
+    }
+
+    /// `mv -T`: over an empty directory too, as rename(2).
+    fn mv(&mut self, from: &str, to: &str) -> Result<(), String> {
+        if matches!(self.at.get(to), Some(At::Dir | At::Stub)) {
+            self.rmdir(to)?;
+        }
+        self.free(to)?;
+        for p in self.below(from).into_iter().chain([from.to_string()]) {
+            let a = self.at.remove(&p).ok_or(format!("{p} isn't there"))?;
+            self.at.insert(format!("{to}{}", &p[from.len()..]), a);
+        }
+        Ok(())
+    }
+
+    fn delete(&mut self, p: &str) -> Result<(), String> {
+        let gone = self.below(p);
+        if gone.iter().any(|q| matches!(self.at[q], At::Sub(_))) {
+            return Err(format!("{p} has a subvolume in it"));
+        }
+        self.at.retain(|q, _| q != p && !gone.contains(q));
+        Ok(())
+    }
+
+    /// (ID, path) of each subvolume, in ID order.
+    fn subvolumes(&self) -> Vec<(u64, String)> {
+        let mut v: Vec<(u64, String)> = Vec::new();
+        for (p, a) in &self.at {
+            if let At::Sub(id) = a {
+                v.push((*id, p.clone()));
+            }
+        }
+        v.sort();
+        v
+    }
+
+    /// One of the plan's commands, its paths below TOP.
+    fn run(&mut self, c: &Cmd, top: &str) -> Result<(), String> {
+        let a: Vec<&str> = c
+            .argv
+            .iter()
+            .map(|x| x.strip_prefix(top).map_or(x.as_str(), |p| &p[1..]))
+            .collect();
+        match a.as_slice() {
+            ["mkdir", "-p", p] => self.mkdir_p(p),
+            ["rmdir", ps @ ..] => ps.iter().try_for_each(|p| self.rmdir(p)),
+            ["btrfs", "subvolume", "create", p] => self.create(p),
+            ["btrfs", "subvolume", "snapshot", from, to] => self.snapshot(from, to),
+            ["mv", "-T", from, to] => self.mv(from, to),
+            ["btrfs", "subvolume", "delete", "--commit-after", ps @ ..] => {
+                ps.iter().try_for_each(|p| self.delete(p))
+            }
+            _ => Err(format!("what is {a:?}?")),
+        }
+    }
+}
+
+/// The format stage's commands that make the subvolumes SUBS, each (ID,
+/// path, the ID it is a snapshot of or 0), of the btrfs `bios_mbr` has:
+/// every one of them there (`--btrfs-snapshots copy`), / on @.
+fn subvolume_cmds(subs: &[(u64, String, u64)]) -> (String, Vec<Cmd>) {
+    let list: Vec<String> = subs
+        .iter()
+        .map(|(id, p, of)| {
+            let of = if *of == 0 { "null".to_string() } else { format!(r#""u{of}""#) };
+            format!(r#"{{"id": {id}, "gen": {id}, "top_level": 5, "path": "<FS_TREE>/{p}", "uuid": "u{id}", "parent_uuid": {of}, "readonly": false, "properties": null}}"#)
+        })
+        .collect();
+    let one = r#"{"id": 256, "top_level": 5, "path": "<FS_TREE>/@rootfs", "readonly": false, "properties": {"compression": "zstd"}}"#;
+    let j = sample::bios_mbr();
+    assert!(j.contains(one) && j.contains("subvol=@rootfs"));
+    let j = j
+        .replace(one, &list.join(", "))
+        .replace("subvol=@rootfs", "subvol=@");
+    let b = built_from(&j, &["--btrfs-snapshots", "copy"]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let top = format!("{RUN_DIR}/btrfs/b7b7b7b7-0000-4000-8000-000000000003");
+    let is = |c: &Cmd, tool: &str| {
+        c.argv.first().is_some_and(|t| t == tool) && c.argv.last() == Some(&top)
+    };
+    let cmds: Vec<Cmd> = b
+        .stage(Stage::Format)
+        .iter()
+        .skip_while(|c| !is(c, "mount"))
+        .skip(1)
+        .take_while(|c| !is(c, "umount"))
+        .filter(|c| !is(c, "btrfs")) // subvolume sync
+        .cloned()
+        .collect();
+    (top, cmds)
+}
+
+/// QA 23: a snapshot has an empty directory where its origin had a
+/// subvolume nested when it was taken, and nowhere else.  A subvolume
+/// nested in it is made once that is gone, and only that is removed.
+#[test]
+fn a_subvolume_nested_in_a_snapshot_finds_its_place() {
+    // Subvolumes in ID order, from 256 (PATH=ORIGIN: a snapshot), and what
+    // is removed.
+    let cases = [
+        (
+            "nested in the origin when the snapshot was taken",
+            "@ @/x @c=@ @c/x",
+            "rmdir @c/x",
+        ),
+        (
+            "nested in the origin only later: the directory never was",
+            "@ @c=@ @/x @c/x",
+            "",
+        ),
+        (
+            "a snapshot of a snapshot, which has the directory, no subvolume",
+            "@ @/x @b=@ @c=@b @c/x",
+            "rmdir @c/x",
+        ),
+        (
+            "the origin's was moved there: made early, not there yet",
+            "@/x @ @c=@ @c/x",
+            "",
+        ),
+        ("not nested in the origin at all", "@ @c=@ @c/x", ""),
+        (
+            "a directory there, down to where one was nested",
+            "@old @old/v/l/m @=@old @/v",
+            "rmdir @/v/l/m @/v/l @/v",
+        ),
+        (
+            "below where one was nested, twice",
+            "@ @/v @c=@ @c/v/l/m @c/v/n",
+            "rmdir @c/v",
+        ),
+        (
+            "in its own origin: the directory it was made in",
+            "@ @/s/c=@ @/s/c/s",
+            "rmdir @/s/c/s",
+        ),
+    ];
+    for (what, made, removed) in cases {
+        let mut subs: Vec<(u64, String, u64)> = Vec::new();
+        for (id, s) in (256..).zip(made.split(' ')) {
+            let (p, of) = s.split_once('=').unwrap_or((s, ""));
+            let of = subs.iter().find(|(_, q, _)| q == of).map_or(0, |o| o.0);
+            subs.push((id, p.to_string(), of));
+        }
+        let (top, cmds) = subvolume_cmds(&subs);
+        let mut fs = FakeBtrfs::new();
+        for c in &cmds {
+            fs.run(c, &top)
+                .unwrap_or_else(|e| panic!("{what}: {e}\n{}", text(&cmds)));
+        }
+        let want: Vec<(u64, String)> = subs.into_iter().map(|(id, p, _)| (id, p)).collect();
+        assert_eq!(fs.subvolumes(), want, "{what}\n{}", text(&cmds));
+        let gone: Vec<String> = cmds
+            .iter()
+            .map(|c| c.argv.join(" ").replace(&format!("{top}/"), ""))
+            .filter(|c| c.starts_with("rm"))
+            .collect();
+        assert_eq!(gone.join("; "), removed, "{what}\n{}", text(&cmds));
+    }
+}
+
+/// The subvolumes of a btrfs made by any history (creations, snapshots,
+/// renames, deletions; directories made and removed) are made again, each
+/// at its path with its ID, by commands that all succeed.
+#[test]
+fn any_history_of_subvolumes_is_made_again() {
+    for seed in 1..=1000u64 {
+        let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let mut rnd = |n: usize| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            usize::try_from(x % n as u64).unwrap()
+        };
+        let mut fs = FakeBtrfs::new();
+        fs.create("@").unwrap();
+        // ID to the ID it is a snapshot of.
+        let mut of = BTreeMap::from([(256, 0)]);
+        for _ in 0..24 {
+            let subs = fs.subvolumes();
+            let (id, sub) = subs[rnd(subs.len())].clone();
+            let dirs: Vec<String> = fs.at.keys().cloned().collect();
+            let name = ["a", "b", "c"][rnd(3)];
+            let to = match rnd(dirs.len() + 1) {
+                0 => name.to_string(),
+                i => format!("{}/{name}", dirs[i - 1]),
+            };
+            let was = fs.next;
+            // What can't be done there isn't.
+            let _ = match rnd(8) {
+                0 | 1 => fs.create(&to),
+                2 | 3 => fs.snapshot(&sub, &to).map(|()| of.extend([(was, id)])),
+                4 => fs.mkdir(&to),
+                5 | 6 => fs.rmdir(&dirs[rnd(dirs.len())]),
+                _ if sub == "@" || to.starts_with(&format!("{sub}/")) => Ok(()),
+                _ if rnd(2) == 0 => fs.mv(&sub, &to),
+                _ => fs.delete(&sub),
+            };
+        }
+        let subs: Vec<(u64, String, u64)> = fs
+            .subvolumes()
+            .into_iter()
+            .map(|(id, p)| (id, p, of.get(&id).copied().unwrap_or(0)))
+            .collect();
+        let (top, cmds) = subvolume_cmds(&subs);
+        let mut made = FakeBtrfs::new();
+        for c in &cmds {
+            made.run(c, &top)
+                .unwrap_or_else(|e| panic!("history {seed}: {e}\n{subs:#?}\n{}", text(&cmds)));
+        }
+        assert_eq!(
+            made.subvolumes(),
+            fs.subvolumes(),
+            "history {seed}\n{}",
+            text(&cmds)
+        );
+    }
+}
+
 #[test]
 fn timeshift_snapshots_are_told_apart() {
     use crate::load::shared::Mount;

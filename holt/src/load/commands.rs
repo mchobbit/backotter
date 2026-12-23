@@ -612,6 +612,86 @@ pub(crate) fn btrfs_top(uuid: &str) -> String {
     )
 }
 
+/// A subvolume the format stage has made: what it is a snapshot of, and the
+/// directories in it, by their path there, where one is nested (Some: its
+/// path) and on the way to one (None).  A snapshot starts with those its
+/// origin has by then, but btrfs takes nothing nested along: in its place
+/// is an empty directory, in which nothing can be made.
+struct MadeSub {
+    origin: Option<String>,
+    dirs: BTreeMap<String, Option<String>>,
+}
+
+/// The subvolumes made so far, by path.
+#[derive(Default)]
+struct Nesting(BTreeMap<String, MadeSub>);
+
+impl Nesting {
+    fn made(&mut self, path: &str, origin: Option<String>) {
+        let from = origin.as_ref().and_then(|o| self.0.get(o));
+        let mut dirs = from.map(|m| m.dirs.clone()).unwrap_or_default();
+        // Made in its own origin, it isn't in itself.
+        dirs.retain(|_, nested| nested.as_deref() != Some(path));
+        self.0.insert(path.into(), MadeSub { origin, dirs });
+    }
+
+    /// The commands that make room for PATH in its place: the directory it
+    /// is in, and in a snapshot the removal (rmdir: only what is empty) of
+    /// such an empty directory in its way.  That one is where PATH goes
+    /// (transactional-update's /etc in each slot), or below there, with the
+    /// directories down to it, or above, where a real one is made instead.
+    /// AT: where a path is now, under TOP.
+    fn place(&mut self, path: &str, top: &str, at: impl Fn(&str) -> String) -> Vec<Cmd> {
+        let mut cmds = Vec::new();
+        if let Some((parent, _)) = at(path).rsplit_once('/') {
+            if parent != top {
+                cmds.push(Cmd::new(&["mkdir", "-p", parent]));
+            }
+        }
+        let holder = self
+            .0
+            .iter_mut()
+            .filter(|(h, _)| path.starts_with(&format!("{h}/")))
+            .max_by_key(|(h, _)| h.len());
+        let Some((holder, MadeSub { origin, dirs })) = holder else {
+            return cmds;
+        };
+        let rest = &path[holder.len() + 1..];
+        // Deepest first.
+        let way: Vec<(String, Option<String>)> = dirs
+            .iter()
+            .rev()
+            .filter(|(d, nested)| {
+                *d == rest
+                    || d.starts_with(&format!("{rest}/"))
+                    || (nested.is_some() && rest.starts_with(&format!("{d}/")))
+            })
+            .map(|(d, nested)| (d.clone(), nested.clone()))
+            .collect();
+        if let Some((deepest, _)) = way.first() {
+            let place = way
+                .iter()
+                .find_map(|(_, nested)| nested.as_ref())
+                .map_or("there".into(), |n| format!("where {n} is nested"));
+            let mut rmdir = Cmd::new(&["rmdir"]).why(format!(
+                "{holder}, a snapshot of {}, has an empty directory {place}: {path} is made in its place",
+                origin.as_deref().unwrap_or_default()
+            ));
+            rmdir
+                .argv
+                .extend(way.iter().map(|(d, _)| at(&format!("{holder}/{d}"))));
+            let above = deepest.len() < rest.len();
+            cmds.insert(if above { 0 } else { cmds.len() }, rmdir);
+        }
+        dirs.retain(|d, _| !way.iter().any(|(w, _)| w == d));
+        for (i, _) in rest.match_indices('/') {
+            dirs.entry(rest[..i].into()).or_insert(None);
+        }
+        dirs.insert(rest.into(), Some(path.into()));
+        cmds
+    }
+}
+
 fn valid_env_key(k: &str) -> bool {
     let mut b = k.bytes();
     b.next()
@@ -8038,9 +8118,7 @@ impl Builder<'_> {
         let mut next = 256u64;
         let mut placeholders = Vec::new();
         let mut made: Vec<(String, String)> = Vec::new();
-        // (path, its origin) of each made as a snapshot, and every path made.
-        let mut snapped: Vec<(String, String)> = Vec::new();
-        let mut made_paths: Vec<String> = Vec::new();
+        let mut nesting = Nesting::default();
         let plan = self.btrfs.get(uuid).cloned().unwrap_or_default();
         // Nested subvolumes in path order: one made (by ID) before the
         // subvolume it is nested in (moved there after it was made, on the
@@ -8084,7 +8162,7 @@ impl Builder<'_> {
             };
             let early = made_here
                 .iter()
-                .any(|a| path.starts_with(&format!("{a}/")) && !made_paths.contains(a));
+                .any(|a| path.starts_with(&format!("{a}/")) && !nesting.0.contains_key(a));
             let full = if early {
                 let tmp = format!(
                     "{top}/.bko-holt-nested-{}",
@@ -8093,27 +8171,10 @@ impl Builder<'_> {
                 nested_later.push((tmp.clone(), path.clone()));
                 tmp
             } else {
-                let full = now_at(path, &nested_later);
-                if let Some((parent, _)) = full.rsplit_once('/') {
-                    if parent != top {
-                        out.push(Cmd::new(&["mkdir", "-p", parent]));
-                    }
-                }
-                full
+                let at = |p: &str| now_at(p, &nested_later);
+                out.extend(nesting.place(path, &top, at));
+                at(path)
             };
-            // Inside a subvolume made as a snapshot of one that has a
-            // subvolume here too (transactional-update's /etc in each slot):
-            // the snapshot has an empty directory in its place, which goes.
-            let holder = made_paths
-                .iter()
-                .filter(|m| path.starts_with(&format!("{m}/")))
-                .max_by_key(|m| m.len());
-            if let Some((h, o)) = holder.and_then(|h| snapped.iter().find(|(p, _)| p == h)) {
-                let theirs = format!("{o}/{}", &path[h.len() + 1..]);
-                if made_paths.contains(&theirs) {
-                    out.push(Cmd::new(&["rmdir", &full]).why(format!("{h}, a snapshot of {o}, has an empty directory where {theirs} is nested: {path} is made in its place")));
-                }
-            }
             // A snapshot is made as one of its origin (still empty: the
             // restore fills both), so that it stays a snapshot.
             let origin = v
@@ -8121,10 +8182,7 @@ impl Builder<'_> {
                 .and_then(Value::as_str)
                 .and_then(|pu| made.iter().find(|(u, _)| u == pu))
                 .map(|(_, p)| p.clone());
-            if let Some(o) = &origin {
-                snapped.push((path.clone(), o.clone()));
-            }
-            made_paths.push(path.clone());
+            nesting.made(path, origin.clone());
             match &origin {
                 Some(o) => out.push(
                     Cmd::new(&[
@@ -8174,11 +8232,9 @@ impl Builder<'_> {
         // The nested subvolumes made early, into place: parents first.
         nested_later.sort_by_key(|(_, p)| (p.matches('/').count(), p.clone()));
         for (tmp, path) in &nested_later {
-            let full = format!("{top}/{path}");
-            if let Some((parent, _)) = full.rsplit_once('/') {
-                out.push(Cmd::new(&["mkdir", "-p", parent]));
-            }
-            out.push(Cmd::new(&["mv", "-T", tmp, &full]).why(format!(
+            let at = |p: &str| format!("{top}/{p}");
+            out.extend(nesting.place(path, &top, at));
+            out.push(Cmd::new(&["mv", "-T", tmp, &at(path)]).why(format!(
                 "{path}, made before the subvolume it is nested in (its ID is smaller: it was moved there on the source), into place"
             )));
         }

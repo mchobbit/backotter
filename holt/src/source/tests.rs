@@ -24,6 +24,8 @@ const SECRET: &str = "correct horse battery staple";
 enum Effect {
     /// The answer of the command with this exact key from now on.
     Answer(String, Out),
+    /// In that answer, a text put in another's place.
+    Edit(String, String, String),
     /// A path that is there now (a device node).
     Node(String),
     Gone(String),
@@ -55,6 +57,9 @@ struct Fake {
     /// A filesystem's files, by its source device (btrfs: paths start
     /// with the subvolume's).
     content: BTreeMap<String, BTreeMap<String, String>>,
+    /// The LUKS device under each open mapping, whose files the mapping has
+    /// when `content` has none of its own.
+    luks: RefCell<BTreeMap<String, String>>,
     /// btrfs: the subvolume a mount without subvol= gets, and each ID's path.
     default_sub: BTreeMap<String, String>,
     subvol_ids: BTreeMap<u64, String>,
@@ -204,7 +209,7 @@ impl Fake {
         let w = |s: &str| argv.contains(&s);
         match argv[0] {
             "mount" => match self.mount_rec(argv) {
-                Some(m) if self.content.contains_key(&m.source) || m.fstype == "zfs" => {
+                Some(m) if self.files_on(&m.source).is_some() || m.fstype == "zfs" => {
                     self.mounts.borrow_mut().push(m);
                     Out::text("")
                 }
@@ -342,10 +347,13 @@ impl Fake {
         } else {
             format!("{}/{rel}", m.sub)
         };
-        Some((
-            self.content.get(&m.source).cloned().unwrap_or_default(),
-            rel,
-        ))
+        Some((self.files_on(&m.source).unwrap_or_default(), rel))
+    }
+
+    fn files_on(&self, dev: &str) -> Option<BTreeMap<String, String>> {
+        let luks = self.luks.borrow();
+        let under = luks.get(dev).and_then(|d| self.content.get(d));
+        self.content.get(dev).or(under).cloned()
     }
 }
 
@@ -367,9 +375,11 @@ impl Host for Fake {
             self.builtin(argv)
         };
         if out.ok() && argv[0] == "cryptsetup" && argv.contains(&"open") {
-            self.nodes
+            let map = format!("/dev/mapper/{}", argv[argv.len() - 1]);
+            self.nodes.borrow_mut().insert(map.clone());
+            self.luks
                 .borrow_mut()
-                .insert(format!("/dev/mapper/{}", argv[argv.len() - 1]));
+                .insert(map, argv[argv.len() - 2].to_string());
         }
         // An assembly holds its members as md127.  udev makes the
         // /dev/md/NAME link only for an array that started: one mdadm
@@ -399,6 +409,11 @@ impl Host for Fake {
                         match e {
                             Effect::Answer(k, o) => {
                                 self.exact.borrow_mut().insert(k.clone(), o.clone());
+                            }
+                            Effect::Edit(k, from, to) => {
+                                if let Some(o) = self.exact.borrow_mut().get_mut(k) {
+                                    o.stdout = o.stdout.replace(from, to);
+                                }
                             }
                             Effect::Node(p) => {
                                 self.nodes.borrow_mut().insert(p.clone());
@@ -5432,6 +5447,213 @@ fn cryptdevice_names_the_mapping_whatever_names_its_device() {
     ] {
         assert_eq!(opened_as(line), format!("luks-{L1}"), "{line}");
     }
+}
+
+/// What the open makes of a machine with two LUKS volumes and FILES in its
+/// root, ESP on its ESP: the names of the root's volume and of the other,
+/// or the refusal's code.  The stick finds the data disk first: vda, L2 on
+/// vda2; the root is on vdb, on L1 on vdb2, by the mapping cryptroot in its
+/// fstab, which mounts that one once more.
+fn two_luks(files: &[(&str, &str)], esp: &[(&str, &str)]) -> String {
+    const L2: &str = "2b2c3d4e-0000-4000-8000-00000000000b";
+    let disks = lsblk_key(&["/dev/vda", "/dev/vdb"]);
+    let luks = |dev: &str, uuid: &str| {
+        n(dev, "part", "crypto_LUKS")
+            .uuid(uuid)
+            .set("fsver", "2")
+            .set("partlabel", "crypt")
+            .set("partuuid", format!("part-{}", &uuid[..1]))
+    };
+    let bare = tree(&[
+        n("/dev/vda", "disk", "").kid(luks("/dev/vda2", L2)),
+        n("/dev/vdb", "disk", "")
+            .kid(n("/dev/vdb1", "part", "vfat").uuid("E1"))
+            .kid(luks("/dev/vdb2", L1)),
+    ]);
+    let fstab = "/dev/mapper/cryptroot / ext4 defaults 0 1\nUUID=E1 /efi vfat defaults 0 2\nUUID=D2 /srv/data ext4 defaults 0 2\n/dev/mapper/cryptroot /srv/vol ext4 defaults 0 2\n";
+    let mut f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&bare))
+        .exact(&disks, Out::text(&bare))
+        .words(&["luksDump", "--dump-json-metadata"], Out::text(luks_json()))
+        .words(&["cryptsetup", "open"], Out::text(""))
+        .on(
+            &["cryptsetup", "close"],
+            vec![Effect::Answer(disks.clone(), Out::text(&bare))],
+        )
+        .content("/dev/vda2", &[("theirs", "")])
+        .content(
+            "/dev/vdb2",
+            &[
+                ("etc/fstab", fstab),
+                ("etc/os-release", "ID=arch\n"),
+                ("efi/.k", ""),
+                ("srv/data/.k", ""),
+                ("srv/vol/.k", ""),
+            ],
+        )
+        .content("/dev/vdb2", files)
+        .content("/dev/vdb1", &[(".k", "")])
+        .content("/dev/vdb1", esp);
+    f = on_disk(f, "/dev/vdb1", "/dev/vdb");
+    let (l1, l2) = (format!("luks-{L1}"), format!("luks-{L2}"));
+    for name in [l1.as_str(), l2.as_str(), "cryptroot", "old", "data"] {
+        let map = format!("/dev/mapper/{name}");
+        for (dev, fs) in [("/dev/vda2", "D2"), ("/dev/vdb2", "R1")] {
+            let is = format!(r#""name":"{dev}""#);
+            let kid = n(&map, "crypt", "ext4").uuid(fs).json().compact();
+            let with = format!(r#"{is},"children":[{kid}]"#);
+            f = f.on(
+                &["cryptsetup", "open", &format!("{dev} {name}")],
+                vec![Effect::Edit(disks.clone(), is, with)],
+            );
+        }
+        f = clean_ext(on_disk(f, &map, "/dev/vdb"), &[map.as_str()]);
+    }
+    let (c, v) = open(&f, &opts(&["vda", "vdb"], &[("any", "/run/k")]));
+    if c != 0 {
+        return refusal(&v).0;
+    }
+    let named = |dev: &str| {
+        let opened = v.get_arr("opened").unwrap();
+        let l = opened.iter().find(|o| o.get_str("dev") == Some(dev));
+        l.unwrap().get_str("name").unwrap().to_string()
+    };
+    let names = format!("{}, {}", named("/dev/vdb2"), named("/dev/vda2"));
+    let (c, _) = super::close(&f, STATE);
+    assert_eq!(c, 0);
+    all_closed(&f, &["/dev/vda", "/dev/vdb"]);
+    names.replace(L1, "L1").replace(L2, "L2")
+}
+
+/// CASES (a line of /etc/default/grub, a loader entry's options) whose
+/// machine (`two_luks`) doesn't come out as WANT.
+fn not_as(want: &str, cases: &[(&str, &str)]) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for (grub, entry) in cases {
+        let entry = format!("title Arch\noptions {entry} rw\n");
+        let got = two_luks(
+            &[("etc/default/grub", &format!("{grub}\n"))],
+            &[("loader/entries/arch.conf", &entry)],
+        );
+        if got != want {
+            wrong.push(format!("{grub} | {}: {got}", entry.trim_end()));
+        }
+    }
+    wrong
+}
+
+#[test]
+fn a_cryptdevice_path_names_the_volume_of_the_root_and_no_other() {
+    // The kernel numbers the disks as it finds them: the installed system's
+    // vda2 is the stick's vdb2, and its /home would be read off the other
+    // disk.  The hook opens the volume `/` is on.
+    let line = |dev: &str| format!("GRUB_CMDLINE_LINUX=\"cryptdevice={dev}:cryptroot\"");
+    let alpine = "GRUB_CMDLINE_LINUX=\"cryptroot=/dev/vda2 cryptdm=cryptroot\"";
+    let named = [line("/dev/vda2"), line("/dev/vdb2"), line("/dev/sda2")];
+    let mut cases: Vec<(&str, &str)> = named.iter().map(|l| (l.as_str(), "")).collect();
+    cases.push((alpine, ""));
+    assert_eq!(not_as("cryptroot, luks-L2", &cases), Vec::<String>::new());
+    // In doubt it has no name, and the line of fstab that needs one stops
+    // the open: another partition, a tag that two volumes have, another
+    // volume's, two names for the one volume.
+    let doubt = [
+        line("/dev/vda3"),
+        line("/dev/vda"),
+        line("PARTLABEL=crypt"),
+        line("PARTUUID=part-2"),
+        line("PARTUUID=part-3"),
+        line("/dev/disk/by-partlabel/crypt"),
+    ];
+    let mut cases: Vec<(&str, &str)> = doubt.iter().map(|l| (l.as_str(), "")).collect();
+    cases.push((&named[0], "cryptdevice=/dev/vda2:old"));
+    assert_eq!(not_as("fstab_device_missing", &cases), Vec::<String>::new());
+    // crypttab's name for a volume that isn't here is that one's.
+    let tab = [
+        ("etc/crypttab", "cryptroot UUID=gone none luks\n"),
+        ("etc/default/grub", &named[0]),
+    ];
+    assert_eq!(two_luks(&tab, &[]), "fstab_device_missing");
+}
+
+#[test]
+fn a_leftover_cryptdevice_line_leaves_the_name_told_by_uuid() {
+    // The loader entry boots it; GRUB's defaults are of other days.
+    let entry = format!("rd.luks.name={L1}=cryptroot root=/dev/mapper/cryptroot");
+    let by_uuid = format!("#GRUB_CMDLINE_LINUX=\"cryptdevice=UUID={L1}:old\"");
+    let cases: Vec<(&str, &str)> = [
+        "",
+        "GRUB_CMDLINE_LINUX=\"cryptdevice=/dev/vdb2:old\"",
+        "#GRUB_CMDLINE_LINUX=\"cryptdevice=/dev/vdb2:old\"",
+        "GRUB_CMDLINE_LINUX=\"\" # cryptdevice=/dev/vdb2:old",
+        "GRUB_CMDLINE_LINUX=\"cryptdevice=PARTUUID=part-1:old\"",
+        // The same name, by what is the other volume's path here.
+        "GRUB_CMDLINE_LINUX=\"cryptdevice=/dev/vda2:cryptroot\"",
+        &by_uuid,
+    ]
+    .map(|grub| (grub, entry.as_str()))
+    .to_vec();
+    assert_eq!(not_as("cryptroot, luks-L2", &cases), Vec::<String>::new());
+    // A commented path names nothing.
+    let path = "#GRUB_CMDLINE_LINUX=\"cryptdevice=/dev/vdb2:cryptroot\"";
+    assert_eq!(not_as("fstab_device_missing", &[(path, "")]), Vec::<String>::new());
+    // A commented UUID does when nothing else names the volume, or when
+    // fstab uses its name.
+    let by_uuid = by_uuid.replace("old", "cryptroot");
+    let other = entry.replace("cryptroot", "old");
+    assert_eq!(
+        not_as("cryptroot, luks-L2", &[(&by_uuid, ""), (&by_uuid, &other)]),
+        Vec::<String>::new()
+    );
+}
+
+#[test]
+fn a_leftover_cryptdevice_line_renames_no_volume_that_is_luks_uuid() {
+    let stale = "GRUB_CMDLINE_LINUX=\"cryptdevice=/dev/vdb2:old\"\n";
+    let grub = ("etc/default/grub", stale);
+    // fstab has it as luks-UUID, or the loader entry opens it as that.
+    let fstab = format!("/dev/mapper/luks-{L1} / ext4 defaults 0 1\nUUID=D2 /srv/data ext4 defaults 0 2\nUUID=E1 /efi vfat defaults 0 2\n");
+    let same = "luks-L1, luks-L2";
+    assert_eq!(two_luks(&[grub, ("etc/fstab", &fstab)], &[]), same);
+    let fstab = fstab.replace(&format!("/dev/mapper/luks-{L1}"), "UUID=R1");
+    for opts in [
+        format!("rd.luks.uuid={L1} root=UUID=R1"),
+        format!("rd.luks.uuid=luks-{} root=UUID=R1", &L1[..8]),
+        format!("root=/dev/mapper/luks-{L1}"),
+    ] {
+        let entry = format!("title Arch\noptions {opts} rw\n");
+        let esp = [("loader/entries/arch.conf", entry.as_str())];
+        let got = two_luks(&[grub, ("etc/fstab", &fstab)], &esp);
+        assert_eq!(got, same, "{opts}");
+    }
+}
+
+#[test]
+fn one_name_goes_to_no_two_volumes() {
+    // Two installed systems' entries, or crypttab's line and an entry.  The
+    // initramfs opens the volume `/` is on first, so the name is that one's.
+    let l2 = "2b2c3d4e-0000-4000-8000-00000000000b";
+    let both = format!("rd.luks.name={l2}=cryptroot rd.luks.name={L1}=cryptroot");
+    let want = "cryptroot, luks-L2";
+    assert_eq!(not_as(want, &[("", &both)]), Vec::<String>::new());
+    let entry = format!("title Arch\noptions rd.luks.name={L1}=cryptroot rw\n");
+    let esp = [("loader/entries/arch.conf", entry.as_str())];
+    let tab = format!("cryptroot UUID={l2} none luks\n");
+    assert_eq!(two_luks(&[("etc/crypttab", &tab)], &esp), want);
+    // luks-UUID is taken as well.
+    let fstab = "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /efi vfat defaults 0 2\nUUID=D2 /srv/data ext4 defaults 0 2\n";
+    let grub = format!("GRUB_CMDLINE_LINUX=\"cryptdevice=UUID={l2}:luks-{L1}\"\n");
+    let files = [("etc/default/grub", grub.as_str()), ("etc/fstab", fstab)];
+    assert_eq!(two_luks(&files, &[]), "luks-L1, luks-L2");
+    // A path in cryptdevice= is less sure than crypttab's line.
+    let tab = tab.replace("cryptroot", "data");
+    let grub = "GRUB_CMDLINE_LINUX=\"cryptdevice=/dev/vda2:data\"\n";
+    let fstab = "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /efi vfat defaults 0 2\n/dev/mapper/data /srv/data ext4 defaults 0 2\n";
+    let files = [
+        ("etc/crypttab", tab.as_str()),
+        ("etc/default/grub", grub),
+        ("etc/fstab", fstab),
+    ];
+    assert_eq!(two_luks(&files, &[]), "luks-L1, data");
 }
 
 #[test]

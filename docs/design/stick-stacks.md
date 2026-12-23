@@ -354,7 +354,8 @@ on the hosts; full commands in each script's header):
 - Take LUKS names from crypttab, else `cryptdm=`, `rd.luks.name=`,
   `luks.name=`, Arch's `cryptdevice=` (grub defaults, kernel cmdline,
   loader entries, grub.cfg), else `luks-<UUID>`; alpine has no crypttab.
-  `cryptdevice=` and `cryptroot=` may give the device by any tag or path.
+  `cryptdevice=` and `cryptroot=` may give the device by any tag or path,
+  and mean the volume `/` is on.
   Reopening costs 2-3 s of KDF a LUKS2 volume; the key stays in RAM.
 - md: `--config=none`, assemble under mdadm.conf's names (else the dump
   carries the invented ones), stop any inactive leftover of a failed
@@ -566,7 +567,14 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
 - `source open` and `close` hold a lock (`source.json.lock`) for their
   whole run; one meeting the other's is `busy`.
 - Names: when the root names no mapping, the installed system's /boot,
-  /efi and /boot/efi are probed for loader entries and grub.cfg.
+  /efi and /boot/efi are probed for loader entries and grub.cfg.  A line
+  with the volume's UUID goes before any other, in whichever file; one that
+  is a comment counts only where fstab uses its name, or when nothing else
+  names the volume.  `cryptdevice=` and `cryptroot=` with another tag or a
+  path name the volume `/` is on, the only one they open, and only when all
+  of them give it one name: the kernel numbers /dev/sda2 as it finds the
+  disks, on the stick maybe in another order.  In doubt a volume stays
+  `luks-<UUID>`, and one name never goes to two.
 - Roots: a btrfs root inside another (nspawn, containers) is content; with
   several ZFS boot environments at `/` and no bootfs, the canmount=on one;
   other boot environments' children are left unmounted and listed.

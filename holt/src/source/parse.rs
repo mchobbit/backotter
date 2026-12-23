@@ -801,19 +801,14 @@ pub fn mdadm_conf_arrays(text: &str) -> Vec<(String, String)> {
 /// The name the kernel command line TEXT (a file of them: grub's
 /// defaults, /etc/kernel/cmdline, a loader entry, grub.cfg) gives the LUKS
 /// volume UUID: `rd.luks.name=UUID=NAME`, `luks.name=UUID=NAME`,
-/// `cryptdevice=DEVICE:NAME[:OPTIONS]`, or `cryptdm=NAME` beside
-/// `cryptroot=DEVICE`.  `IS_IT` tells whether a DEVICE that isn't
-/// `UUID=UUID` (another tag, or a path) is the volume.
-pub fn cmdline_luks_name(text: &str, uuid: &str, is_it: impl Fn(&str) -> bool) -> Option<String> {
+/// `cryptdevice=UUID=UUID:NAME`, or `cryptdm=NAME` beside
+/// `cryptroot=UUID=UUID`.
+pub fn cmdline_luks_name(text: &str, uuid: &str) -> Option<String> {
     let words: Vec<&str> = text
         .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
         .filter(|w| !w.is_empty())
         .collect();
     let same = |u: &str| norm_uuid(u) == norm_uuid(uuid);
-    let device = |d: &str| match d.strip_prefix("UUID=") {
-        Some(u) => same(u),
-        None => is_it(d),
-    };
     for w in &words {
         for key in ["rd.luks.name=", "luks.name="] {
             if let Some((u, n)) = w.strip_prefix(key).and_then(|r| r.split_once('=')) {
@@ -822,10 +817,10 @@ pub fn cmdline_luks_name(text: &str, uuid: &str, is_it: impl Fn(&str) -> bool) -
                 }
             }
         }
-        if let Some(rest) = w.strip_prefix("cryptdevice=") {
+        if let Some(rest) = w.strip_prefix("cryptdevice=UUID=") {
             let mut p = rest.split(':');
-            if let (Some(d), Some(n)) = (p.next(), p.next()) {
-                if !n.is_empty() && device(d) {
+            if let (Some(u), Some(n)) = (p.next(), p.next()) {
+                if same(u) && !n.is_empty() {
                     return Some(n.to_string());
                 }
             }
@@ -833,7 +828,7 @@ pub fn cmdline_luks_name(text: &str, uuid: &str, is_it: impl Fn(&str) -> bool) -
     }
     let root = words
         .iter()
-        .any(|w| w.strip_prefix("cryptroot=").is_some_and(device));
+        .any(|w| w.strip_prefix("cryptroot=UUID=").is_some_and(same));
     if root {
         return words
             .iter()
@@ -842,6 +837,74 @@ pub fn cmdline_luks_name(text: &str, uuid: &str, is_it: impl Fn(&str) -> bool) -
             .map(str::to_string);
     }
     None
+}
+
+/// TEXT, a file of kernel command lines, without its comments: from a `#`
+/// that starts a word to the line's end.
+pub fn uncommented(text: &str) -> String {
+    let mut out = String::new();
+    for l in text.lines() {
+        let mut last = ' ';
+        for c in l.chars() {
+            if c == '#' && last.is_whitespace() {
+                break;
+            }
+            out.push(c);
+            last = c;
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Whether the kernel command line TEXT opens the LUKS volume UUID without
+/// a name (`rd.luks.uuid=UUID`, `luks.uuid=UUID`), so as `luks-UUID`.
+/// dracut takes that name too, and a UUID's first characters.
+pub fn cmdline_luks_unnamed(text: &str, uuid: &str) -> bool {
+    text.split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        .filter_map(|w| w.strip_prefix("rd.").unwrap_or(w).strip_prefix("luks.uuid="))
+        .map(|u| norm_uuid(u.strip_prefix("luks-").unwrap_or(u)))
+        .any(|u| !u.is_empty() && norm_uuid(uuid).starts_with(&u))
+}
+
+/// The (DEVICE, NAME) of each `cryptdevice=DEVICE:NAME[:OPTIONS]` (Arch's
+/// encrypt hook) and of each `cryptroot=DEVICE` with a `cryptdm=NAME` on its
+/// line (Alpine's initramfs) in the kernel command lines TEXT: what the LUKS
+/// volume `/` is on is opened as.
+pub fn cmdline_crypt_root(text: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for l in text.lines() {
+        let words: Vec<&str> = l
+            .split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+            .collect();
+        for w in &words {
+            if let Some((dev, rest)) = w
+                .strip_prefix("cryptdevice=")
+                .and_then(|r| r.split_once(':'))
+            {
+                out.push((dev, rest.split(':').next().unwrap_or_default()));
+            }
+        }
+        let value = |key: &str| words.iter().find_map(|w| w.strip_prefix(key));
+        if let (Some(dev), Some(name)) = (value("cryptroot="), value("cryptdm=")) {
+            out.push((dev, name));
+        }
+    }
+    out.into_iter()
+        .filter(|(dev, name)| !dev.is_empty() && !name.is_empty())
+        .map(|(dev, name)| (dev.to_string(), name.to_string()))
+        .collect()
+}
+
+/// The partition's number in a name the kernel gives (`sda2`, `nvme0n1p2`,
+/// `md0p1`); none in a whole device's (`sda`, `nvme0n1`, `md0`, `dm-0`).
+pub fn partition_number(kname: &str) -> Option<u32> {
+    let of = kname.trim_end_matches(|c: char| c.is_ascii_digit());
+    let part = of
+        .strip_suffix('p')
+        .is_some_and(|d| d.ends_with(|c: char| c.is_ascii_digit()))
+        || ["sd", "vd", "hd", "xvd"].iter().any(|d| of.starts_with(d));
+    kname[of.len()..].parse().ok().filter(|_| part)
 }
 
 /// A btrfs subvolume a kernel command line boots as `/`:
@@ -1217,20 +1280,52 @@ mod tests {
         );
         let u = "0a1b2c3d-0000-4000-8000-000000000001";
         let grub = format!("GRUB_CMDLINE_LINUX=\"quiet rd.luks.name={u}=root\"\n");
-        let by = |text: &str, u: &str| cmdline_luks_name(text, u, |d| d == "/dev/sda2");
-        assert_eq!(by(&grub, u).as_deref(), Some("root"));
+        assert_eq!(cmdline_luks_name(&grub, u).as_deref(), Some("root"));
         let arch = format!(
             "options cryptdevice=UUID={u}:cryptroot:allow-discards root=/dev/mapper/cryptroot"
         );
-        assert_eq!(by(&arch, u).as_deref(), Some("cryptroot"));
-        let path = arch.replace(&format!("UUID={u}"), "/dev/sda2");
-        assert_eq!(by(&path, u).as_deref(), Some("cryptroot"));
-        assert_eq!(by(&path.replace("sda2", "sda3"), u), None);
+        assert_eq!(cmdline_luks_name(&arch, u).as_deref(), Some("cryptroot"));
         let alpine = format!("default_kernel_opts=\"cryptroot=UUID={u} cryptdm=lukscrypt\"");
-        assert_eq!(by(&alpine, u).as_deref(), Some("lukscrypt"));
-        assert_eq!(by(&alpine, "ffff"), None);
-        let path = alpine.replace(&format!("UUID={u}"), "/dev/sda2");
-        assert_eq!(by(&path, u).as_deref(), Some("lukscrypt"));
+        assert_eq!(cmdline_luks_name(&alpine, u).as_deref(), Some("lukscrypt"));
+        assert_eq!(cmdline_luks_name(&alpine, "ffff"), None);
+        let text = format!(
+            "# {arch}\nroot=/dev/sda2 # {alpine}\nid=a#b cryptdevice=/dev/sda2:a:discard cryptdevice=LABEL=x\ncryptroot=PARTUUID=p-1 cryptdm=b\ncryptroot=/dev/sda3\ncryptdm=c cryptdevice=:d cryptdevice=/dev/sda4:\n"
+        );
+        let said = uncommented(&text);
+        assert_eq!(cmdline_luks_name(&said, u), None);
+        assert!(said.contains("root=/dev/sda2 \nid=a#b crypt"), "{said}");
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            cmdline_crypt_root(&said),
+            [pair("/dev/sda2", "a"), pair("PARTUUID=p-1", "b")]
+        );
+        for (line, unnamed) in [
+            (format!("quiet rd.luks.uuid={u}"), true),
+            (format!("luks.uuid=luks-{}", u.to_uppercase()), true),
+            (format!("rd.luks.uuid={}", &u[..6]), true),
+            (format!("rd.luks.name={u}=root"), false),
+            ("rd.luks.uuid= rd.luks.uuid=0b".to_string(), false),
+        ] {
+            assert_eq!(cmdline_luks_unnamed(&line, u), unnamed, "{line}");
+        }
+    }
+
+    #[test]
+    fn partition_numbers() {
+        for (kname, n) in [
+            ("sda2", Some(2)),
+            ("sdp11", Some(11)),
+            ("nvme0n1p3", Some(3)),
+            ("mmcblk0p1", Some(1)),
+            ("md0p2", Some(2)),
+            ("sda", None),
+            ("nvme0n1", None),
+            ("mmcblk0", None),
+            ("md127", None),
+            ("dm-0", None),
+        ] {
+            assert_eq!(partition_number(kname), n, "{kname}");
+        }
     }
 
     #[test]

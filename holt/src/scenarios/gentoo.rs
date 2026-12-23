@@ -1292,6 +1292,6 @@ fn unmounted_vfat_boot_warns_only_on_gentoo() {
             fstab.replace(" /efi ", &format!(" {on} ")),
         )
         .unwrap();
-        assert!(warned(&t, on), "{on}");
+        assert!(warned(&t, "/efi"), "{on}");
     }
 }

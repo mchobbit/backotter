@@ -2243,6 +2243,21 @@ tmpfs                                     /tmp           tmpfs   defaults,noatim
                 "{ty}"
             );
         }
+        // However it writes its mount point, which the dump has as the
+        // kernel does (QA 24): what is kept keeps its spelling.
+        assert_eq!(
+            reformatted("ext4", "/home", "UUID=u //home/ auto noatime 0 2\n").as_deref(),
+            Ok("UUID=u\t//home/\tauto\tnoatime\t0\t0\n")
+        );
+        assert_eq!(
+            reformatted(
+                "btrfs",
+                "/srv",
+                "UUID=u /srv/ btrfs,auto noatime,subvol=/@ 0 0\nUUID=u /srv//a/ auto subvol=/@a 0 0\nUUID=v /./srv/a btrfs noauto 0 0\n"
+            )
+            .as_deref(),
+            Ok("UUID=u\t/srv/\txfs,auto\tnoatime\t0\t0\nUUID=v /./srv/a btrfs noauto 0 0\n")
+        );
         // The new type's already: as it is.
         let new = "UUID=u /home xfs defaults 0 2\n";
         assert_eq!(reformatted("ext4", "/home", new).as_deref(), Ok(new));

@@ -1024,6 +1024,7 @@ fn a_partition_on_the_system_disk_left_out() {
     let tmp = TempDir::new("bkob-qa22");
     let tp = tmp.path();
     let mut t = machine(tp, &rustic_bko, &holt);
+    let without = t.layout.clone();
     t.layout = with_partitions(
         &t.layout,
         r#"[{"name": "vda4", "path": "/dev/vda4", "number": 4, "size_bytes": 53687091200,
@@ -1078,6 +1079,19 @@ fn a_partition_on_the_system_disk_left_out() {
         "{:?}",
         rep.said
     );
+
+    // Setup again, the partition gone: the earlier entry is named.
+    t.layout = without;
+    let again = answers(
+        tp,
+        "again",
+        r#", "recovery_key": false, "adopt_empty": true"#,
+    );
+    let (d, rep) = set_up(&mut t, &again, false);
+    d.unwrap();
+    assert!(config(&t).left_out.is_empty());
+    let gone = "config.json left out the file system with UUID 01D8A2B3C4D5E6F7: it is no longer left out";
+    assert!(rep.said.iter().any(|l| l == gone), "{:?}", rep.said);
 }
 
 /// PROGRAM as a script that writes its arguments to LOG, then runs it.
@@ -1137,11 +1151,15 @@ impl Ask for Typed {
     fn bundle(&mut self) -> Option<PathBuf> {
         self.file.bundle()
     }
-    fn disk(&mut self, d: &setup::disks::Disk) -> Result<setup::disks::Choice, Stop> {
-        self.file.disk(d)
+    fn disk(
+        &mut self,
+        d: &setup::disks::Disk,
+        earlier: bool,
+    ) -> Result<setup::disks::Choice, Stop> {
+        self.file.disk(d, earlier)
     }
-    fn leave_out(&mut self, item: &bko_backup::tree::Item) -> Result<bool, Stop> {
-        self.file.leave_out(item)
+    fn leave_out(&mut self, item: &bko_backup::tree::Item, earlier: bool) -> Result<bool, Stop> {
+        self.file.leave_out(item, earlier)
     }
     fn disks_done(&mut self, disks: &[setup::disks::Disk]) -> Result<(), Stop> {
         self.file.disks_done(disks)

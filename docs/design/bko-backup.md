@@ -385,6 +385,9 @@ refuses: see setup step 11).
    out, it is in `left_out` too, and a restore brings its partition back
    empty; else setup stops, as a run would (exit 3).  Never what the system
    needs (below).
+   Setup again offers what config.json leaves out, on either kind of disk,
+   as left out still, kept with Enter (an answers file's list is the whole
+   of it), and names each entry that is no longer left out.
    Setup stops too (exit 3, `load_refuses`) on a layout `bko-holt load`
    would refuse: no backup of the machine could be restored.
 4. The target (see "Targets"): a local drive (its file system UUID), or a

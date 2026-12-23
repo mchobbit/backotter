@@ -68,18 +68,19 @@ pub trait Ask {
     /// The bundle's folder, when the answers name one.
     fn bundle(&mut self) -> Option<PathBuf>;
     /// Setup step 3, for an internal disk the system doesn't need.
+    /// EARLIER: config.json leaves its file systems out.
     ///
     /// # Errors
     ///
     /// No answer for it.
-    fn disk(&mut self, d: &Disk) -> Result<Choice, Stop>;
+    fn disk(&mut self, d: &Disk, earlier: bool) -> Result<Choice, Stop>;
     /// Setup step 3: whether ITEM, on a recorded disk and in no backup, is
-    /// left out.
+    /// left out.  EARLIER: config.json leaves it out.
     ///
     /// # Errors
     ///
     /// No answer.
-    fn leave_out(&mut self, item: &Item) -> Result<bool, Stop>;
+    fn leave_out(&mut self, item: &Item, earlier: bool) -> Result<bool, Stop>;
     /// After every `disk` and `leave_out`: an answer that named nothing
     /// setup listed.
     ///
@@ -266,7 +267,8 @@ impl Ask for FromFile {
         self.a.bundle.clone()
     }
 
-    fn disk(&mut self, d: &Disk) -> Result<Choice, Stop> {
+    /// The answers' own, never config.json's (nor in `leave_out`).
+    fn disk(&mut self, d: &Disk, _earlier: bool) -> Result<Choice, Stop> {
         if let Some(i) = self.a.record.iter().position(|e| names_disk(e, d)) {
             self.used_record[i] = true;
             return Ok(Choice::Record);
@@ -292,7 +294,7 @@ impl Ask for FromFile {
         )))
     }
 
-    fn leave_out(&mut self, item: &Item) -> Result<bool, Stop> {
+    fn leave_out(&mut self, item: &Item, _earlier: bool) -> Result<bool, Stop> {
         let mut named = false;
         for (e, used) in self.a.leave_out.iter().zip(&mut self.used_leave) {
             if item.named(e) {
@@ -628,7 +630,7 @@ impl Ask for Terminal {
         None
     }
 
-    fn disk(&mut self, d: &Disk) -> Result<Choice, Stop> {
+    fn disk(&mut self, d: &Disk, earlier: bool) -> Result<Choice, Stop> {
         self.show(&format!(
             "\nDisk {}, an internal disk the system doesn't need:",
             d.shown
@@ -636,20 +638,30 @@ impl Ask for Terminal {
         for f in &d.fss {
             self.show(&format!("  {} ({} {})", f.what, f.fstype, f.source));
         }
+        let still = if earlier {
+            "still leave its file systems out of the backup (l, or Enter)"
+        } else {
+            "leave its file systems out of the backup (l)"
+        };
         loop {
-            let a = self
-                .line("Record this disk (r), or leave its file systems out of the backup (l)? ")?;
+            let a = self.line(&format!("Record this disk (r), or {still}? "))?;
             match a.trim() {
                 "r" | "R" => return Ok(Choice::Record),
                 "l" | "L" => return Ok(Choice::LeaveOut),
+                "" if earlier => return Ok(Choice::LeaveOut),
                 _ => self.show("Say r or l."),
             }
         }
     }
 
-    fn leave_out(&mut self, item: &Item) -> Result<bool, Stop> {
+    fn leave_out(&mut self, item: &Item, earlier: bool) -> Result<bool, Stop> {
         self.show(&format!("\n{}.", item.why));
-        self.yes("Leave it out all the same? (No stops setup.)", false)
+        let ask = if earlier {
+            "Still leave it out?"
+        } else {
+            "Leave it out all the same?"
+        };
+        self.yes(&format!("{ask} (No stops setup.)"), earlier)
     }
 
     fn disks_done(&mut self, _disks: &[Disk]) -> Result<(), Stop> {
@@ -1110,7 +1122,7 @@ mod tty {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -1146,7 +1158,7 @@ mod tests {
     static PROMPTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     /// What ASK gives with TYPED typed at the terminal, and what it shows.
-    fn at_terminal<T>(typed: &str, ask: impl FnOnce(&mut Terminal) -> T) -> (T, String) {
+    pub(crate) fn at_terminal<T>(typed: &str, ask: impl FnOnce(&mut Terminal) -> T) -> (T, String) {
         let _one = PROMPTS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1225,6 +1237,41 @@ mod tests {
         assert!(file_answers("").excludes(&kept).unwrap().is_empty());
     }
 
+    /// What config.json leaves out is offered again, as its excludes are:
+    /// Enter alone keeps it; it never does for what is new.
+    #[test]
+    fn earlier_left_out_offered_again() {
+        let item = Item {
+            id: crate::config::LeftOutId::Uuid("u-1".into()),
+            why: "vda4 isn't in the backup".into(),
+        };
+        let (r, shown) = at_terminal("\n", |t| t.leave_out(&item, true));
+        assert!(r.unwrap());
+        assert_eq!(
+            shown,
+            "\nvda4 isn't in the backup.\nStill leave it out? (No stops setup.) [Y/n] "
+        );
+        let (r, shown) = at_terminal("\n", |t| t.leave_out(&item, false));
+        assert!(!r.unwrap());
+        assert!(
+            shown.ends_with("\nLeave it out all the same? (No stops setup.) [y/N] "),
+            "{shown}"
+        );
+        let facts = super::super::disks::tests::facts();
+        let d = &super::super::disks::survey(&facts, &[], None)[1];
+        let (r, shown) = at_terminal("\n", |t| t.disk(d, true));
+        assert_eq!(r.unwrap(), Choice::LeaveOut);
+        assert!(
+            shown.ends_with("or still leave its file systems out of the backup (l, or Enter)? "),
+            "{shown}"
+        );
+        let (r, _) = at_terminal("r\n", |t| t.disk(d, true));
+        assert_eq!(r.unwrap(), Choice::Record);
+        let (r, shown) = at_terminal("\nl\n", |t| t.disk(d, false));
+        assert_eq!(r.unwrap(), Choice::LeaveOut);
+        assert_eq!(shown.matches("Say r or l.").count(), 1, "{shown}");
+    }
+
     #[test]
     fn prompts_marked() {
         let _one = PROMPTS
@@ -1270,7 +1317,7 @@ mod tests {
         let ask_disks = |f: &mut FromFile| -> Result<Vec<Choice>, Stop> {
             let mut out = Vec::new();
             for d in disks.iter().filter(|d| d.role == Role::Ask) {
-                out.push(f.disk(d)?);
+                out.push(f.disk(d, false)?);
             }
             f.disks_done(&disks)?;
             Ok(out)
@@ -1333,16 +1380,16 @@ mod tests {
             LeftOutId::Partuuid("bc01-04".into()),
             LeftOutId::Dataset("tank/old".into()),
         ] {
-            assert!(f.leave_out(&item(id.clone())).unwrap(), "{id:?}");
+            assert!(f.leave_out(&item(id.clone()), false).unwrap(), "{id:?}");
         }
         for id in [
             LeftOutId::Uuid("01D9".into()),
             LeftOutId::Dataset("Tank/old".into()),
         ] {
-            assert!(!f.leave_out(&item(id.clone())).unwrap(), "{id:?}");
+            assert!(!f.leave_out(&item(id.clone()), true).unwrap(), "{id:?}");
         }
         for d in disks.iter().filter(|d| d.role == Role::Ask) {
-            f.disk(d).unwrap();
+            f.disk(d, false).unwrap();
         }
         let e = f.disks_done(&disks).unwrap_err();
         assert_eq!(e.exit, Exit::Usage);

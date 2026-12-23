@@ -534,9 +534,11 @@ fn on_both(d: &disks::Disk, others: &[&disks::Disk], how: &str) -> Option<String
     })
 }
 
+/// EARLIER: what config.json leaves out (`leave_out_uncovered` too).
 fn choose_disks(
     disks: &[disks::Disk],
     target_disks: &[String],
+    earlier: &Setup<'_>,
     ask: &mut dyn Ask,
     rep: &mut Report,
 ) -> Result<Recorded, Stop> {
@@ -578,7 +580,8 @@ fn choose_disks(
                 }
             }
             Role::Ask => loop {
-                let choice = ask.disk(d)?;
+                let left = |f: &disks::Fs| f.id.as_ref().is_some_and(|i| earlier.left_out_id(i));
+                let choice = ask.disk(d, !d.fss.is_empty() && d.fss.iter().all(left))?;
                 let holds_target = target_disks.contains(&d.name);
                 let refused = match choice {
                     Choice::Record if holds_target => format!(
@@ -636,6 +639,7 @@ fn choose_disks(
 fn leave_out_uncovered(
     layout: &Value,
     target_uuid: Option<&str>,
+    earlier: &Setup<'_>,
     left_out: &mut Vec<LeftOut>,
     ask: &mut dyn Ask,
 ) -> Result<bool, Stop> {
@@ -647,7 +651,9 @@ fn leave_out_uncovered(
         let Some(item) = tree::uncovered(layout, &view)?.into_iter().next() else {
             return Ok(false);
         };
-        if left_out.iter().any(|l| l.id == item.id) || !ask.leave_out(&item)? {
+        if left_out.iter().any(|l| l.id == item.id)
+            || !ask.leave_out(&item, earlier.left_out_id(&item.id))?
+        {
             return Ok(true);
         }
         left_out.push(LeftOut {
@@ -957,7 +963,11 @@ fn steps(
     }
     // 3. What is backed up.
     let survey = disks::survey(&facts, &needed, target_uuid.as_deref());
-    let mut rec = choose_disks(&survey, &target_disks, ask, rep)?;
+    let earlier = Setup {
+        left_out: prev.config.as_ref().map_or(&[], |c| &c.left_out),
+        target_uuid: None,
+    };
+    let mut rec = choose_disks(&survey, &target_disks, &earlier, ask, rep)?;
     // The dry run's checks, on the layout as runs dump it.
     let layout = dump(h, &rec.ids)?;
     // Decision 11, on the volumes runs will back up.
@@ -965,7 +975,13 @@ fn steps(
     if !token_only.is_empty() {
         return Err(decide::token_only_stop(&token_only));
     }
-    let stays = leave_out_uncovered(&layout, target_uuid.as_deref(), &mut rec.left_out, ask)?;
+    let stays = leave_out_uncovered(
+        &layout,
+        target_uuid.as_deref(),
+        &earlier,
+        &mut rec.left_out,
+        ask,
+    )?;
     let setup_view = Setup {
         left_out: &rec.left_out,
         target_uuid: target_uuid.as_deref(),
@@ -987,6 +1003,14 @@ fn steps(
         e
     })?;
     ask.disks_done(&survey)?;
+    for l in earlier.left_out {
+        if !setup_view.left_out_id(&l.id) {
+            rep.note(format!(
+                "config.json left out {}: it is no longer left out",
+                l.shown()
+            ));
+        }
+    }
     for l in &plan.said {
         rep.note(l.clone());
     }
@@ -1709,6 +1733,11 @@ pub fn on_this_machine(answers: Option<&str>, o: &Options, rep: &mut Report) -> 
 mod tests {
     use super::*;
 
+    const NOTHING: Setup<'static> = Setup {
+        left_out: &[],
+        target_uuid: None,
+    };
+
     #[test]
     fn hints() {
         assert_eq!(check_hint(None, "pw"), Ok(None));
@@ -1758,7 +1787,8 @@ mod tests {
             ))
             .unwrap();
             let mut lo = Vec::new();
-            let stays = leave_out_uncovered(&l, None, &mut lo, &mut FromFile::new(a)).unwrap();
+            let stays =
+                leave_out_uncovered(&l, None, &NOTHING, &mut lo, &mut FromFile::new(a)).unwrap();
             let r = tree::plan(
                 &l,
                 &Setup {
@@ -1779,6 +1809,75 @@ mod tests {
             ]
         );
         assert_eq!(ask(&["n-1"]), [LeftOutId::Uuid("n-1".into())]);
+        // Setup again: Enter alone keeps out what config.json leaves out,
+        // and nothing else.
+        let before = [
+            LeftOutId::Uuid("N-1".into()),
+            LeftOutId::Partuuid(partuuid(22).to_uppercase()),
+        ]
+        .map(|id| LeftOut { id, path: None });
+        let earlier = Setup {
+            left_out: &before,
+            target_uuid: None,
+        };
+        let mut lo = Vec::new();
+        let (stays, _) = ask::tests::at_terminal("\n\n\n", |t| {
+            leave_out_uncovered(&l, None, &earlier, &mut lo, t)
+        });
+        assert!(stays.unwrap());
+        let ids: Vec<LeftOutId> = lo.into_iter().map(|l| l.id).collect();
+        assert_eq!(
+            ids,
+            [
+                LeftOutId::Uuid("n-1".into()),
+                LeftOutId::Partuuid(partuuid(22))
+            ]
+        );
+    }
+
+    /// QA 22 and 46: a disk whose every file system config.json leaves out
+    /// is offered so again; one with another on it is asked about anew.
+    #[test]
+    fn disks_left_out_before() {
+        use crate::config::LeftOutId;
+        let needed = vec![("vda".to_string(), "/".to_string())];
+        let survey = disks::survey(&disks::tests::facts(), &needed, Some("u-sdc1"));
+        let choose = |before: &[LeftOutId], typed: &str| {
+            let before: Vec<LeftOut> = before
+                .iter()
+                .map(|id| LeftOut {
+                    id: id.clone(),
+                    path: None,
+                })
+                .collect();
+            let earlier = Setup {
+                left_out: &before,
+                target_uuid: None,
+            };
+            let mut rep = Report::default();
+            let (r, shown) = ask::tests::at_terminal(typed, |t| {
+                choose_disks(&survey, &[], &earlier, t, &mut rep)
+            });
+            let r = r.unwrap();
+            let left: Vec<LeftOutId> = r.left_out.into_iter().map(|l| l.id).collect();
+            (r.ids, left, shown.matches("Say r or l.").count())
+        };
+        let uuid = |u: &str| LeftOutId::Uuid(u.into());
+        let tank = LeftOutId::Dataset("tank".into());
+        // vdb (/srv and /data), the pool on vdd; vde's was recorded.
+        let all = [uuid("U-VDB1"), uuid("u-vdb2"), tank.clone()];
+        assert_eq!(
+            choose(&all, "\n\nr\n"),
+            (
+                vec!["SA".to_string(), "vde".to_string()],
+                vec![uuid("u-vdb1"), uuid("u-vdb2"), tank.clone()],
+                0
+            )
+        );
+        // /data is new.
+        let (ids, left, again) = choose(&all[..1], "\nr\n\nl\nr\n");
+        assert_eq!(ids, ["SA", "SB", "vde"]);
+        assert_eq!((left, again), (vec![tank], 2));
     }
 
     #[test]
@@ -1962,7 +2061,7 @@ mod tests {
             ))
             .unwrap();
             let mut rep = Report::default();
-            let r = choose_disks(&survey, &[], &mut FromFile::new(a), &mut rep);
+            let r = choose_disks(&survey, &[], &NOTHING, &mut FromFile::new(a), &mut rep);
             (r.map(|r| r.ids).map_err(|e| e.text), rep.said)
         };
         // vde holds nothing else; the pool on vdd left out.

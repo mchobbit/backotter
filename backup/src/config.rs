@@ -85,6 +85,21 @@ pub struct LeftOut {
     pub path: Option<String>,
 }
 
+impl LeftOut {
+    /// How it is said: `the file system with UUID U (/srv)`.
+    pub fn shown(&self) -> String {
+        let what = match &self.id {
+            LeftOutId::Uuid(u) => format!("the file system with UUID {u}"),
+            LeftOutId::Partuuid(u) => format!("the partition with PARTUUID {u}"),
+            LeftOutId::Dataset(d) => format!("ZFS dataset {d}"),
+        };
+        match &self.path {
+            Some(p) => format!("{what} ({p})"),
+            None => what,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OnFail {
     Fail,

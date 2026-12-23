@@ -135,15 +135,20 @@ impl<'a> Setup<'a> {
             .any(|l| matches!(&l.id, LeftOutId::Uuid(x) if x.eq_ignore_ascii_case(u)))
     }
 
+    /// Whether setup left out what the partition with PARTUUID U holds.
+    fn left_out_partuuid(&self, u: &str) -> bool {
+        self.left_out
+            .iter()
+            .any(|l| matches!(&l.id, LeftOutId::Partuuid(x) if x.eq_ignore_ascii_case(u)))
+    }
+
     /// Whether setup left out what device D holds, by its UUID or its
     /// partition's PARTUUID.
     pub fn left_out_device(&self, d: &coverage::Dev) -> bool {
         d.uuid.as_deref().is_some_and(|u| self.left_out_uuid(u))
-            || d.partuuid.as_deref().is_some_and(|u| {
-                self.left_out
-                    .iter()
-                    .any(|l| matches!(&l.id, LeftOutId::Partuuid(x) if x.eq_ignore_ascii_case(u)))
-            })
+            || d.partuuid
+                .as_deref()
+                .is_some_and(|u| self.left_out_partuuid(u))
     }
 
     /// Whether setup left out dataset DS, or a dataset it is under.
@@ -159,20 +164,24 @@ impl<'a> Setup<'a> {
         })
     }
 
+    /// Whether setup left out what ID names.
+    pub fn left_out_id(&self, id: &LeftOutId) -> bool {
+        match id {
+            LeftOutId::Uuid(u) => self.left_out_uuid(u),
+            LeftOutId::Partuuid(u) => self.left_out_partuuid(u),
+            LeftOutId::Dataset(d) => self.left_out_dataset(d),
+        }
+    }
+
     /// One line per left-out entry, said in every result (Run step 4).
     pub fn left_out_lines(&self) -> Vec<String> {
         self.left_out
             .iter()
             .map(|l| {
-                let what = match &l.id {
-                    LeftOutId::Uuid(u) => format!("the file system with UUID {u}"),
-                    LeftOutId::Partuuid(u) => format!("the partition with PARTUUID {u}"),
-                    LeftOutId::Dataset(d) => format!("ZFS dataset {d}"),
-                };
-                match &l.path {
-                    Some(p) => format!("{what} ({p}) is left out: a restore doesn't bring it back"),
-                    None => format!("{what} is left out: a restore doesn't bring it back"),
-                }
+                format!(
+                    "{} is left out: a restore doesn't bring it back",
+                    l.shown()
+                )
             })
             .collect()
     }

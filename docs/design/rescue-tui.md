@@ -3741,26 +3741,29 @@ a run that has them all.  HoltTest2All runs them; SweepTest2 doesn't
 ImgTest2 child).
 
 **What ImgTest2 asks** (plan.py's `judge_rescue`; the row's
-`refuse:bko-rescue`).  An image's bko-rescue needs a PASS of its platform's
-+rescue cell at its sha256, like the other three binaries: without one the
-image isn't run and the plan names the command.  A newest run at that sha256
-that failed refuses it, and so does the newest one with the image's own
-bko-holt.  Two gaps let an image by, and are never silent: the plan's note,
-the image's row (`refuse:bko-rescue` SKIP for the first) and the report say
+`refuse:bko-rescue`).  An image built from 2026-12-24 on (its file name's
+day; `holt.rescue.images_from`) needs a PASS of its platform's +rescue cell
+with its own bko-rescue and its own bko-holt together: without one it isn't
+run, and the plan names the command.  The image's own two are judged first:
+their newest run decides, and only where they have none does a FAIL of that
+bko-rescue with another bko-holt refuse the image.  Each host's image is
+judged by itself, and one refused refuses the cell.  Three gaps let an image
+by, and are never silent: the plan's note, the row of the host's image
+(`refuse:bko-rescue` SKIP for the first) and the report say
 
 - `bko-rescue untested at its digest`: no run at all, on an image built
-  before 2026-12-24 (its file name's day; `holt.rescue.images_from`), or of a
-  platform with no +rescue cell;
-- `bko-rescue not tested with its image's own bko-holt`: a PASS, but with
-  another bko-holt.  The cell takes the checkout's, so an image older than
-  the last bko-holt change says this until a run by hand on its own two.
+  before that day, or of a platform with no +rescue cell;
+- `bko-rescue not tested with its image's own bko-holt`: such an image, with
+  only another bko-holt's PASS;
+- `bko-rescue failed since with another bko-holt than its image's`: its own
+  two passed, and a later run with another bko-holt failed.
 
-So the published images of 2026-12-17 still run, and say it.  They carry the
-bko-rescue that rescue-bin still has, so the cells' first PASSes speak for
-them too, with the second gap.  Their bko-holt is older than the fixes RT14's
-runs led to (the disk chooser on the BSDs and illumos, Haiku's restart), so a
-run by hand on their own two is expected to fail there, and that row would
-refuse them.
+So the published images of 2026-12-17 still run, and say the first.  No cell
+runs their bko-rescue any more: rescue-bin still has it, but holt/ has moved
+on, and the refresh replaces it.  Only a run by hand on their own two would
+speak for them.  Their bko-holt is older than the fixes RT14's runs led to
+(the disk chooser on the BSDs and illumos, Haiku's restart), so it is
+expected to fail there, and that row would refuse them.
 
 **For a new image,** then: HoltTest2, `img-refresh-holt.sh` and
 `img-refresh-rescue.sh`, the +rescue cells (step 6 of "The first image round

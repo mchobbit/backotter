@@ -14,7 +14,7 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import test_plan as T                 # noqa: E402  (its world, ImgCase and helpers; the farm table it models)
-from t2lib import plan, report, run   # noqa: E402
+from t2lib import img, plan, report, run  # noqa: E402
 import world                          # noqa: E402
 
 GUEST = {"linux": "debian13", "freebsd": "freebsd15", "netbsd": "netbsd11", "openbsd": "openbsd8",
@@ -22,6 +22,7 @@ GUEST = {"linux": "debian13", "freebsd": "freebsd15", "netbsd": "netbsd11", "ope
 CELLS = {f"holt:{g}+rescue" for g in GUEST.values()}
 BSDS = CELLS - {"holt:debian13+rescue"}
 NEW, OLD = "20261224", "20261217"       # an image's day: from classes.json's holt.rescue.images_from on, and before
+OTHER = "code:" + "0" * 64              # another bko-holt than any image's
 
 
 def rescue_due(p):
@@ -323,13 +324,71 @@ class RescueBinary(T.ImgCase):
         self.assertIn(want, p.render())
 
     def test_the_newest_fail_at_the_digest_refuses_any_image(self):
+        """The image's own two's, or another bko-holt's where its own have no PASS."""
         for day in (OLD, NEW):
             im = self.images(day=day)
-            bad = self.rescue_row("netbsd", im["netbsd"], verdict="FAIL", age_h=0.5)
+            for holt, rows in ((None, self.good(images=im)), (OTHER, self.rest(im))):
+                bad = self.rescue_row("netbsd", im["netbsd"], holt=holt, verdict="FAIL", age_h=0.5)
+                p, c = self.img(rows + [bad], im)
+                self.assertEqual((c.status, c.binaries["bko-rescue"]["state"]), ("not-runnable", "none"), (day, holt))
+                self.assertIn("holt:netbsd11+rescue's newest row at that digest is FAIL", "; ".join(c.reasons))
+                self.assertNotIn("gap", c.binaries["bko-rescue"])
+
+    def test_another_bko_holts_later_fail_doesnt_refuse_an_image_whose_own_two_passed(self):
+        for day in (OLD, NEW):
+            im = self.images(day=day)
+            bad = self.rescue_row("netbsd", im["netbsd"], holt=OTHER, verdict="FAIL", age_h=0.5)
             p, c = self.img(self.good(images=im) + [bad], im)
-            self.assertEqual((c.status, c.binaries["bko-rescue"]["state"]), ("not-runnable", "none"), day)
-            self.assertIn("holt:netbsd11+rescue's newest row at that digest is FAIL", "; ".join(c.reasons))
-            self.assertNotIn("gap", c.binaries["bko-rescue"])
+            b = c.binaries["bko-rescue"]
+            self.assertEqual((c.status, b["state"], b["gap"]), ("due", "real", "failed since with another bko-holt than its image's"), day)
+            want = f"bko-rescue failed since with another bko-holt than its image's: img:netbsd's {b['digest'][:12]} (holt:netbsd11+rescue's newest"
+            self.assertIn(want, p.render())
+            self.assertIn(bad["id"], p.render())
+            self.assertEqual(img.rescue_gap(c, "chopin"), "bko-rescue failed since with another bko-holt than its image's")
+            # before the PASS of the two, or answered by a later one of any, it says nothing
+            for rows in ([dict(bad, t="2026-11-01T00:00:00Z")], [bad, self.rescue_row("netbsd", im["netbsd"], holt=OTHER, age_h=0.2)]):
+                self.assertIsNone(img.rescue_gap(self.img(self.good(images=im) + rows, im)[1], "chopin"))
+
+    def test_a_new_image_needs_a_pass_of_its_own_two(self):
+        """A PASS with another bko-holt says nothing of the events the image's own writes."""
+        for im in (self.images(), self.images(day=NEW)):
+            ok = self.rescue_row("netbsd", im["netbsd"], holt=OTHER)
+            p, c = self.img(self.rest(im) + [ok], im)
+            self.assertEqual((c.status, c.refused, c.binaries["bko-rescue"]["state"]), ("not-runnable", True, "none"))
+            self.assertIn(f"no PASS with its image's own bko-holt (its PASS, {ok['id']}, is with another); run t2 HoltTest2 netbsd11+rescue",
+                          "; ".join(c.reasons))
+            own = self.rescue_row("netbsd", im["netbsd"], age_h=5)
+            self.assertEqual(self.img(self.rest(im) + [ok, own], im)[1].binaries["bko-rescue"]["state"], "real")
+            # its own code, but another build of it than the image's (img-speed.md I12)
+            own["meta"] = {"holt": {"sha256": {"netbsd": "0" * 64}}}
+            self.assertEqual(self.img(self.rest(im) + [ok, own], im)[1].binaries["bko-rescue"]["state"], "none")
+
+    def test_each_hosts_image_is_judged(self):
+        """Two hosts with images of one bko-rescue and two bko-holts, whichever host is asked first."""
+        old = self.images(day=OLD)
+        self.w.edit("holt/src/load/exec.rs", "// changed\n", commit=True)
+        new = self.images(day=NEW)
+        new["netbsd"]["bins"]["bko-holt"] = world.H("H2")
+        good = {id(im): self.rest(im) + [self.rescue_row("netbsd", im["netbsd"], age_h=2)] for im in (old, new)}
+        bad = self.rescue_row("netbsd", new["netbsd"], verdict="FAIL", age_h=1)
+        after = self.rescue_row("netbsd", new["netbsd"], holt=OTHER, age_h=0.5)     # (another bko-holt's fixed it)
+        for first, second in ((old, new), (new, old)):
+            f = self.w.facts(images=first)
+            f["cinqcent"]["images"] = second
+            where = "cinqcent" if second is new else "chopin"
+            c = self.plan_img(good[id(old)] + good[id(new)] + [bad, after], facts=f).cell("img:netbsd")
+            self.assertEqual((c.status, c.binaries["bko-rescue"]["state"]), ("not-runnable", "none"), where)
+            self.assertIn(f"netbsd/bko-rescue {bad['inputs']['bin']['netbsd/bko-rescue'][7:19]} on {where}: no PASS at its digest",
+                          "; ".join(c.reasons))
+            self.assertEqual(len([r for r in c.reasons if "bko-rescue" in r]), 1, c.reasons)
+            # both let by, the old one with a gap: its host's row says it, the other's doesn't
+            p = self.plan_img(self.rest(old) + good[id(new)], facts=f)
+            c = p.cell("img:netbsd")
+            self.assertEqual((c.status, c.binaries["bko-rescue"]["gap"]), ("due", "not tested with its image's own bko-holt"))
+            has = {h: img.rescue_gap(c, h) for h in ("chopin", "cinqcent")}
+            self.assertIsNone(has.pop(where))
+            self.assertEqual(list(has.values()), ["bko-rescue not tested with its image's own bko-holt"])
+            self.assertIn(f" on {next(iter(has))} (its PASS, ", next(n for n in p.notes if n.startswith("bko-rescue ")))
 
     def test_a_pass_with_another_bko_holt_is_said_to_be_one(self):
         """The cell takes the checkout's bko-holt: it says nothing of the pair on an older image."""
@@ -371,6 +430,12 @@ class RescueBinary(T.ImgCase):
         self.assertIn("HT_VARIANT=rescue ht1.sh netbsd11 by hand", cmd)
         self.assertIn("stick/img-lanes.sh netbsd", cmd)
         self.assertIn(hexd[:12], "; ".join(c.reasons))
+        base = self.w.head()                                        # and where no round would ship the cell's two
+        im = self.images(day=OLD)
+        self.w.edit("holt/src/load/exec.rs", "// changed\n", commit=True)
+        p, c = self.img(self.rest(im), im, rescue_commit=base)
+        self.assertEqual(c.status, "due")
+        self.assertIn("run HT_VARIANT=rescue ht1.sh netbsd11 by hand", next(n for n in p.notes if n.startswith("bko-rescue untested")))
 
     def test_a_platform_with_no_cell_is_never_a_silent_pass(self):
         cl = json.loads(self.w.read("testvm/test2/classes.json"))

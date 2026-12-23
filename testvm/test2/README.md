@@ -760,8 +760,8 @@ fingerprint is soft-stale and runs no canary, and the first plan after a fingerp
 appears writes `carry:fingerprint` rows.  An image is due when its binaries moved
 (`img:new`) or its panel is owed (`img:panel-owed`); a harness change alone is soft-stale.
 Its bko-rescue is held to a PASS at its sha256 as the others are, since 2026-12-23, by its
-platform's `+rescue` cell.  Where that can't be asked (an image built before
-`holt.rescue.images_from`, a platform with no such cell) the image runs, and the plan, its row
-(`refuse:bko-rescue` SKIP) and the report say `bko-rescue untested at its digest`; a PASS with
-another bko-holt than the image's is said to be one.
+platform's `+rescue` cell with the image's own bko-holt.  Where that can't be asked (an image
+built before `holt.rescue.images_from`, a platform with no such cell) the image runs, and the
+plan, its row (`refuse:bko-rescue` SKIP) and the report say `bko-rescue untested at its digest`,
+or that its PASS was with another bko-holt.
 Guest and img cells need a PASS at every reachable host's key.

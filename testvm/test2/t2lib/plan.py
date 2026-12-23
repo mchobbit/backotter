@@ -146,6 +146,19 @@ def img_round():
     return _img_round[0]
 
 
+def image_day(im):
+    """The day (YYYYMMDD) in the file name of image IM (facts.images's), or None."""
+    m = IMAGE_DAY.search((im.get("test") or {}).get("name") or (im.get("release") or {}).get("name") or "")
+    return m.group(1) if m else None
+
+
+def ran_build(r, plat, hexd):
+    """Whether holt row R's PLAT/bko-holt was the build HEXD, by the sha256 it records; True when it
+    records none, or was carried (it speaks for a code it never ran)."""
+    used = (((r.get("meta") or {}).get("holt") or {}).get("sha256") or {}).get(plat)
+    return r.get("kind") != "run" or not used or used == hexd
+
+
 def load_drive(checkout):
     """testvm/stictest1/drive.py of the checkout, as a module (P4 keeps all_guests,
     load_specs, simulate and readme_estimates)."""
@@ -308,7 +321,8 @@ class PlanCell:
         self.refused = False           # not-runnable and the word's exit says so: an image a binary keeps from
                                        # running, a named image that can't run, a bare update's stale --try
         self.binaries = None           # img: {NAME: {state, digest, why, canary}} (real, carried, carried-other, none;
-                                       # bko-rescue's untested, and its gap: Planner.judge_rescue)
+                                       # bko-rescue's untested, its gap, and hosts, {host: its image's}, where the
+                                       # hosts' images differ: Planner.judge_rescue)
         self.fp_carry = False          # its guest change is only the fingerprint's transition (not serialized)
 
     @property
@@ -2410,43 +2424,54 @@ class Planner:
         return self._holt_kinds
 
     def judge_rescue(self, plat, hexd, im, out):
-        """judge_binary's OUT for an image's bko-rescue: refused, as the other binaries, without a
-        PASS of its platform's +rescue cell at its digest, and while the newest one with the image's
-        own bko-holt failed (the cell takes the checkout's).  Two gaps don't refuse it, but
-        out["gap"] makes the plan, the image's row and the report say them: no row at all at its
-        digest, for an image built before one was asked for (classes.json holt.rescue.images_from; a
-        file name with no day in it: since) or of a platform with no +rescue cell ("untested"); and a
-        PASS, but no run with the image's own bko-holt."""
+        """judge_binary's OUT for an image's bko-rescue, by the rows of its platform's +rescue cell at
+        its digest.  The image's own pair goes first, its bko-rescue with its own bko-holt: their newest
+        run lets the image by or refuses it, whatever another bko-holt did since.  With no run of the
+        two, a newest run that failed (the cell takes the checkout's bko-holt) refuses it, and so does
+        having no PASS of the two, for an image built since one is asked for (classes.json
+        holt.rescue.images_from; a file name with no day in it: since).  What is let by with less than
+        its own PASS has out["gap"], which the plan, the image's row and the report say: an older image,
+        or a platform's with no +rescue cell, with no row at its digest ("untested") or with another
+        bko-holt's PASS alone; and one whose own two passed before another bko-holt's run failed."""
         pairs, holt, ok = [("holt", f"{plat}/bko-rescue", "sha256:" + hexd)], f"{plat}/bko-holt", ("real", "carried")
+        hhex = (im.get("bins") or {}).get("bko-holt")
         code = self.holt_code_at(im["holt_commit"]) if im.get("holt_commit") else None
-        own = (f"code:{code}", f"sha256:{(im.get('bins') or {}).get('bko-holt')}")
-        out["state"], out["why"], failing = self.binary_state(pairs)
-        both = out["state"] in ok       # (a run must have the image's two together now, not its bko-rescue alone)
-        if both:
-            st, why, failing = self.binary_state(pairs, lambda r: r["inputs"]["bin"].get(holt) in own)
-            if st in ok:
-                out["why"] = None if out["state"] == "real" else out["why"]
-                return out
-            if failing:
-                out["state"], out["why"] = "none", why + ", with the image's own bko-holt"
+        own_st, own_why, own_bad = self.binary_state(
+            pairs, lambda r: r["inputs"]["bin"].get(holt) in (f"code:{code}", f"sha256:{hhex}") and ran_build(r, plat, hhex))
+        st, why, bad = self.binary_state(pairs)
+        if own_st in ok:
+            out["state"], out["why"] = own_st, None if own_st == "real" else own_why
+            if bad:
+                out["gap"], out["why"] = "failed since with another bko-holt than its image's", why
+            return out
+        cell = (own_bad or bad or [self.canary_cell(plat, "bko-rescue")[0]])[0]
+        since, day = str((self.cls["holt"].get("rescue") or {}).get("images_from") or ""), image_day(im)
+        asked = bool(cell) and not (day and day < since)
+        if own_bad:
+            out["why"] = own_why + ", with the image's own bko-holt"
+        elif own_st == "carried-other":
+            out["state"], out["why"] = own_st, own_why
+        elif bad or st == "carried-other":
+            out["state"], out["why"] = st, why
+        elif st in ok:
+            out["why"] = f"its PASS, {why}, is with another"
+            if asked:
+                out["lacks"] = "no PASS with its image's own bko-holt"
             else:
-                out["gap"], out["why"] = "not tested with its image's own bko-holt", f"its PASS, {out['why']}, is with another"
-        cell = failing[0] if failing else self.canary_cell(plat, "bko-rescue")[0]
-        if out["state"] == "none" and not failing:
-            since = str((self.cls["holt"].get("rescue") or {}).get("images_from") or "")
-            day = IMAGE_DAY.search((im.get("test") or {}).get("name") or (im.get("release") or {}).get("name") or "")
+                out["state"], out["gap"] = st, "not tested with its image's own bko-holt"
+        else:
             out["why"] = f"no {cell} PASS at it" if cell else f"{plat} has no +rescue cell (classes.json holt.variants)"
-            if cell is None or (day and day.group(1) < since):
+            if not asked:
                 out["state"], out["gap"] = "untested", RESCUE_GAP
-                out["why"] += f", and the image was built {day.group(1)}, before one was asked for ({since})" if cell else ""
+                out["why"] += f", and the image was built {day}, before one was asked for ({since})" if cell else ""
         if cell is None:
             return out
-        # How to test it: the cell drives rescue-bin's bko-rescue with the checkout's bko-holt, a run by hand the
-        # pinned image's own two.
+        # How to test it: the cell drives rescue-bin's bko-rescue with the checkout's bko-holt, where a round would
+        # ship the two; a run by hand, the pinned image's own two.
         out["canary"] = cell
         up = [h for h in self.ctx.hosts if h in self.ctx.facts]
-        have = [h for h in up if self.rescue_bin_of(h, plat) == hexd]
-        if have and (not both or code == self.tree_holt_code()):
+        have = [h for h in up if self.rescue_bin_of(h, plat) == hexd and not self.rescue_unfit(h, plat)]
+        if have and (code == self.tree_holt_code() or not (asked or own_bad or st in ok)):
             out["command"] = self.cell_command(cell) + (f" --hosts {','.join(have)}" if len(have) < len(up) else "")
         else:
             out["command"] = (f"HT_VARIANT=rescue ht1.sh {cell[5:].split('+')[0]} by hand, on the pinned image's own"
@@ -2485,10 +2510,7 @@ class Planner:
             def row_ok(r, plat=plat, hexd=hexd, vm_only=vm_only):
                 if vm_only and ((r.get("inputs") or {}).get("bin") or {}).get(f"{plat}/bko-holt-build"):
                     return False
-                if r.get("kind") != "run":   # (a carried row speaks for a code it never ran)
-                    return True
-                used = (((r.get("meta") or {}).get("holt") or {}).get("sha256") or {}).get(plat)
-                return not used or used == hexd
+                return ran_build(r, plat, hexd)
         if pairs is not None:
             out["state"], w, failing = self.binary_state(pairs, row_ok)
             if out["state"] != "real":
@@ -2519,14 +2541,18 @@ class Planner:
 
     def rescue_gap_notes(self, v):
         """The plan's note of an image, due or current, that has a gap of judge_rescue's: never a silent pass."""
+        gaps = {}
         for h in v.hosts:
             im = ((self.ctx.facts.get(h) or {}).get("images") or {}).get(v.name) or {}
             hexd = (im.get("bins") or {}).get("bko-rescue")
             res = self.judge_binary(v.name, "bko-rescue", hexd, im) if hexd else {}
             if res.get("gap"):
-                n = f"bko-rescue {res['gap']}: {v.cell}'s {hexd[:12]} ({res['why']})" + (f"; run {res['command']}" if res.get("command") else "")
-                if n not in self.notes:
-                    self.notes.append(n)
+                gaps.setdefault((f"bko-rescue {res['gap']}: {v.cell}'s {hexd[:12]}", f" ({res['why']})" + (
+                    f"; run {res['command']}" if res.get("command") else "")), []).append(h)
+        for (what, why), hs in gaps.items():
+            n = what + (f" on {', '.join(hs)}" if len(hs) < len(v.hosts) else "") + why
+            if n not in self.notes:
+                self.notes.append(n)
 
     def img_refuse_pass(self, views):
         """Per img:P that would run: every binary needs a PASS at its digest (contract 1.7)."""
@@ -2534,27 +2560,37 @@ class Planner:
             self.rescue_gap_notes(v)
             if v.pc.status != "due":
                 continue
-            bins, bad = {}, []
+            bins, bad, on = {}, [], {}
             for h in v.hosts:
                 im = ((self.ctx.facts.get(h) or {}).get("images") or {}).get(v.name) or {}
                 for name, hexd in sorted((im.get("bins") or {}).items()):
-                    if (name, hexd) in bins:
+                    # (bko-rescue's verdict is by its image's bko-holt and day too, and the hosts' images can differ)
+                    k = (name, hexd) + ((im["bins"].get("bko-holt") or "", im.get("holt_commit") or "", image_day(im) or "")
+                                        if name == "bko-rescue" else ())
+                    on.setdefault(k, []).append(h)
+                    if k in bins:
                         continue
-                    res = bins[(name, hexd)] = self.judge_binary(v.name, name, hexd, im)
+                    res = bins[k] = self.judge_binary(v.name, name, hexd, im)
                     if res["state"] in ("none", "carried-other"):
-                        bad.append((name, res))
+                        bad.append((k, res))
                 for name in self.listed_bins(v.name):   # one bko-bin.sha256 doesn't list can't be vouched for
                     if name not in (im.get("bins") or {}) and (name, "") not in bins:
                         res = bins[(name, "")] = {"state": "none", "digest": "", "canary": None,
                                                   "why": f"not in images/{v.name}/bko-bin.sha256: rebuild the image"}
-                        bad.append((name, res))
-            v.pc.binaries = {n: r for (n, _), r in sorted(bins.items())}
+                        bad.append(((name, ""), res))
+            v.pc.binaries = {k[0]: r for k, r in sorted(bins.items(), key=lambda x: x[0])}
+            mine = [k for k in on if k[0] == "bko-rescue"]
+            if len(mine) > 1:       # (the worst, and each host's: img.py's binaries_of)
+                worst = min((bins[k] for k in mine), key=lambda r: 0 if r["state"] in ("none", "carried-other") else 1 if r.get("gap") else 2)
+                v.pc.binaries["bko-rescue"] = dict(worst, hosts={h: bins[k] for k in mine for h in on[k]})
             if not bad:
                 continue
             why = []
-            for name, res in bad:
-                what = "only a carried PASS, not by version bumps alone" if res["state"] == "carried-other" else "no PASS at its digest"
-                t = f"{v.name}/{name} {res['digest'][:12]}".rstrip() + f": {what}" + (f" ({res['why']})" if res.get("why") and res["why"] != what else "")
+            for k, res in bad:
+                what = "only a carried PASS, not by version bumps alone" if res["state"] == "carried-other" else \
+                    res.get("lacks") or "no PASS at its digest"
+                where = f" on {', '.join(on[k])}" if len(mine) > 1 and k in mine else ""
+                t = f"{v.name}/{k[0]} {res['digest'][:12]}".rstrip() + f"{where}: {what}" + (f" ({res['why']})" if res.get("why") and res["why"] != what else "")
                 if res.get("command"):
                     t += f"; run {res['command']}"
                 why.append(t)

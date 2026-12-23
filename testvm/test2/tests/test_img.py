@@ -936,6 +936,16 @@ class Flow(unittest.TestCase):
             for text in (r["note"] or "", res["blocks"][0]):
                 self.assertEqual("bko-rescue" in text, bool(gap), text)
                 self.assertIn(f"bko-rescue {gap}" if gap else "", text)
+        # where the hosts' images differ, the row has its own host's
+        pc = PC("img:netbsd")
+        old = {"state": "untested", "gap": "untested at its digest"}
+        pc.binaries["bko-rescue"] = dict(old, hosts={"chopin": {"state": "real"}, "cinqcent": old})
+        self.setUp()
+        io = IO({1: passing()}, manifest())
+        res = self.go([pc], io, rows=[passrow(manifest(), cell="img:netbsd")])
+        r = io.rows[0]
+        self.assertEqual((res["cells"][0]["host"], r["needs"]["refuse:bko-rescue"], r["extra"]["refuse"]["bko-rescue"]), ("chopin", "PASS", "real"))
+        self.assertNotIn("bko-rescue", (r["note"] or "") + res["blocks"][0])
 
     def test_the_console_notes_reach_the_row_and_the_report(self):
         res1 = dict(passing(), bios=(0, Parse.NOTED))

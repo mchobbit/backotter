@@ -196,9 +196,18 @@ pub(crate) fn clear_table(n: &str) -> String {
 }
 
 /// What load says besides, of a disk that an older dump lacks the content
-/// of (`crate::wholedisk`): the dump doesn't say which it is.  No date: the
-/// bko-holt that says it is one that dumps such a disk, whatever its build.
-pub(crate) const NEWER: &str = "; a bko-holt as new as this one dumps what is on such a disk itself: if an older one made this dump, dump again with this one first, which may be all it takes";
+/// of (`crate::wholedisk`).  No date: the bko-holt that says it is one that
+/// dumps such a disk, whatever its build.
+pub(crate) const NEWER: &str = "; an older bko-holt made this dump, and one as new as this dumps what is on such a disk itself: dump again with this one first, which may be all it takes";
+
+/// `NEWER`, where an older bko-holt made the dump V (its `tool.features`).
+pub(crate) fn newer(v: &Value) -> &'static str {
+    if crate::wholedisk::older(v) {
+        NEWER
+    } else {
+        ""
+    }
+}
 
 /// Whether a dump made now may have what is on D, whose table load can't
 /// make (`why`): its content, or the code of an MBR alone
@@ -376,7 +385,7 @@ impl Builder<'_> {
                         "{}, so load can't make the group again: the restore would stop there with the disks wiped; {}; then dump and back up again{}",
                         p.says(),
                         p.way(),
-                        if p.disks.is_empty() { "" } else { NEWER }
+                        if p.disks.is_empty() { "" } else { newer(&self.layout.v) }
                     ),
                 )
                 .with("vg", vg),
@@ -443,7 +452,7 @@ impl Builder<'_> {
                     ProblemCode::Unsupported,
                     format!(
                         "{n}: {why}: load can't make such a table, and the restore would stop there with the disks wiped; {way}{}",
-                        if newer_may(d) && crate::other::Family::of_layout(&self.layout.v).is_none() { NEWER } else { "" }
+                        if newer_may(d) { newer(&self.layout.v) } else { "" }
                     ),
                 )
                 .with("disk", n),

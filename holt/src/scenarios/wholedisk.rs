@@ -11,6 +11,7 @@ use crate::load::Stage;
 use crate::load::codes::ProblemCode;
 use crate::load::commands::Built;
 use crate::load::layout::Layout;
+use crate::load::unmakeable::NEWER;
 use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
 use crate::parttable::{Table, read_table};
 use crate::sys::FakeRunner;
@@ -571,6 +572,46 @@ fn a_volume_group_with_a_pv_the_dump_lacks() {
             && !p[0].text.contains("wipefs"),
         "{p:?}"
     );
+}
+
+/// Wherever load refuses a disk for what an older bko-holt's dump lacks of
+/// it, it says that dumping again with this one may be all it takes; never of
+/// a dump that has what this one adds (`tool.features`), nor of a disk's made
+/// from outside its system, which gets nothing from this one either.
+#[test]
+fn dumping_again_is_said_of_an_older_dump_alone() {
+    // An ext4 behind an MBR with no partition.
+    let mut mbr = vec![0u8; SIZE];
+    mbr[..4096].copy_from_slice(&ext4(0x33, "data")[..4096]);
+    mbr[400] = 1;
+    mbr[510..512].copy_from_slice(&[0x55, 0xaa]);
+    let fs = over(&ext4(0x33, "data")[..34 * 512]);
+    for (what, v) in [
+        ("a filesystem", dump(&fs, None, FSTAB, MOUNT, false)),
+        ("an empty MBR", dump(&mbr, None, "", "", false)),
+        ("a PV", dump_vg(&[("sdb", &over(&pv(PV0, false)))])),
+        (
+            "one of two PVs",
+            dump_vg(&[("sdb", &over(&pv(PV0, true))), ("sdc", &pv(PV1, true))]),
+        ),
+    ] {
+        let with = |section: &str, key: &str, x: Value| {
+            let mut v = v.clone();
+            v.at_mut(&[section]).unwrap().put(key, x);
+            planned(&v).problems
+        };
+        assert_eq!(v.at(&["tool", "features"]), None, "{what}");
+        let old = planned(&v).problems;
+        assert_eq!(old.len(), 1, "{what}: {old:?}");
+        let but = old[0].strip_suffix(NEWER);
+        let but = but.unwrap_or_else(|| panic!("{what}: {}", old[0]));
+        assert!(!but.contains("bko-holt made this dump"), "{what}: {but}");
+        let has = |f: &[&str]| with("tool", "features", Value::from(f.to_vec()));
+        assert_eq!(has(&["whole_disk_content"]), [but], "{what}");
+        assert_eq!(has(&["x", "whole_disk_content"]), [but], "{what}");
+        assert_eq!(has(&["x"]), old, "{what}");
+        assert_eq!(with("os", "read_offline", true.into()), [but], "{what}");
+    }
 }
 
 /// No step names a device as `<...>`, what a source device that gets none

@@ -2785,7 +2785,8 @@ not the content.  Now:
   4 KiB), which writing the GPT would have destroyed (the user's decision,
   2026-12-23).  dump warns then which of the two it took.
   A bko-holt from before restores such a dump as any disk without a table.
-  The table stays, and the dump is byte for byte as before, where:
+  The table stays, and the dump is byte for byte as before (`tool.features`,
+  below, aside), where:
   - a partition is shown;
   - the primary GPT is good, and lists partitions or the disk is in no use;
   - the disk is in no use, the GPT's backup copy lists partitions, and what is
@@ -2828,6 +2829,14 @@ not the content.  Now:
   load zeroes: another loader's later stages (GRUB4DOS's grldr.mbr, Plop),
   the partitions of a table whose entries were wiped), the disk is refused
   as before, as a bko-holt from before refuses a dump with it.
+- **`tool.features`**, beside `tool.version`: a list of what the bko-holt that
+  made the dump does and one from before didn't, here `whole_disk_content`,
+  the above.  load reads it for its words alone: where it refuses a disk for
+  what a dump may lack of it, it adds that dumping again with this bko-holt
+  first may be all it takes, and only if the dump is an older one's, without
+  that feature (the user's decision, 2026-12-23).  Neither the dump of
+  another system (the BSDs', illumos's, Haiku's) nor that of a disk read from
+  outside its own (`os.read_offline`) has the list, or gets those words.
 
 ### Schema
 
@@ -2843,7 +2852,8 @@ imported pools' `allocated` and `free` (RT10m), which differ between the
 source's dump and the restored machine's.  (Settled at RT10l: the three
 `time` fields are in `IGNORED`; nothing in `keyboard` differs between two
 dumps of one machine.  RT10m added the pools' `allocated` and `free`;
-their `size` is compared.)
+their `size` is compared.  `tool.features` is there beside `tool.version`,
+as a source dumped by an older bko-holt has none.)
 
 ## The dry run, end to end
 

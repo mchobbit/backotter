@@ -32,6 +32,20 @@ use crate::probe::{self, Content};
 use crate::report::Dev;
 use crate::sys::Sys;
 
+/// In a dump's `tool.features`: the bko-holt that made it has this module.
+pub(crate) const FEATURE: &str = "whole_disk_content";
+
+/// Whether the dump V is an older bko-holt's, so that one made now may have
+/// what is on a disk where V has a table alone.  Not one of another system
+/// (`Family`), nor of a disk read from outside its own (`os.read_offline`):
+/// this module has no part in those yet.
+pub(crate) fn older(v: &Value) -> bool {
+    let features = v.at(&["tool", "features"]).and_then(Value::as_array);
+    !features.is_some_and(|f| f.iter().any(|x| x.as_str() == Some(FEATURE)))
+        && crate::other::Family::of_layout(v).is_none()
+        && v.at(&["os", "read_offline"]) != Some(&Value::Bool(true))
+}
+
 /// What the kernel has on the disk D of DEVS as a whole: the types of
 /// content that explain it (a `None`: nothing this knows does).
 fn uses(sys: &Sys, devs: &[Dev], d: &Dev) -> Vec<Option<&'static str>> {
@@ -512,6 +526,7 @@ pub(crate) fn fat_mbr(c: &Value, src: u64, ss: u64) -> Option<Vec<u8>> {
 /// those.
 #[cfg(test)]
 pub(crate) mod as_before {
+    use crate::json::Value;
     use std::cell::Cell;
 
     thread_local!(static ON: Cell<bool> = const { Cell::new(false) });
@@ -520,11 +535,19 @@ pub(crate) mod as_before {
         ON.get()
     }
 
-    /// F, its dumps made as before.
-    pub(crate) fn dumps<T>(f: impl FnOnce() -> T) -> T {
+    /// F's dump, made as before.
+    pub(crate) fn dumps(f: impl FnOnce() -> Value) -> Value {
         ON.set(true);
-        let out = f();
+        let v = f();
         ON.set(false);
-        out
+        unmarked(v)
+    }
+
+    /// The dump V without the features an older one doesn't name.
+    pub(crate) fn unmarked(mut v: Value) -> Value {
+        if let Some(Value::Obj(tool)) = v.at_mut(&["tool"]) {
+            tool.retain(|(k, _)| k != "features");
+        }
+        v
     }
 }

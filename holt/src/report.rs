@@ -3791,7 +3791,8 @@ pub fn build_with(
             "tool",
             Obj::new()
                 .set("name", "bko-holt")
-                .set("version", env!("CARGO_PKG_VERSION")),
+                .set("version", env!("CARGO_PKG_VERSION"))
+                .set("features", vec![crate::wholedisk::FEATURE]),
         )
         .set("generated", generated)
         .set("privileged", sys.privileged)

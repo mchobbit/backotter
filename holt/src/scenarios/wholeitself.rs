@@ -135,10 +135,11 @@ fn on(b: &Built, stage: Stage, dev: &str) -> Vec<String> {
     all.filter(|c| c.contains(dev)).collect()
 }
 
-/// V, but for what this machine's own filesystem says.
+/// V, but for what this machine's own filesystem says, and for the features
+/// that a dump `as_before` lacks.
 fn text(v: &Value) -> String {
     let own = ["available_bytes", "used_bytes", "etc_origins_walk_started"];
-    let v = v.pretty();
+    let v = as_before::unmarked(v.clone()).pretty();
     v.lines()
         .filter(|l| !own.iter().any(|k| l.contains(k)))
         .collect::<Vec<_>>()

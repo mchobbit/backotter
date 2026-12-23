@@ -199,7 +199,7 @@ def load_json(path):
 # they may differ.
 IGNORED = [
     (r"^generated$", "when the dump was made"),
-    (r"^tool\.version$", "the bko-holt build"),
+    (r"^tool\.(version$|features\.)", "the bko-holt build"),
     (r"(^|\.)(used_bytes|available_bytes|free_blocks|free_inodes|bytes_used)$", "usage changes as the machine runs"),
     (r"(^|\.)(mkfs_time|creation_time|update_time|generation|events)$", "when a filesystem or array was made or last written"),
     (r"^storage\.btrfs\.\d+\.(subvolumes\.\d+|default_subvolume)\.gen$", "a btrfs subvolume's last-written generation"),

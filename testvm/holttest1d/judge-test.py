@@ -1193,6 +1193,22 @@ class PoolFigures(unittest.TestCase):
         self.assertIn("imported_pools.0.properties.size", out)
 
 
+    def test_the_builds_features(self):
+        # tool.features (2026-12-23) says what the bko-holt that made the dump
+        # does, as tool.version says which it is: a source dumped by an older
+        # one has none, or fewer.  What else tool has is compared.
+        def dumped(**tool):
+            return dict(self.dump(), tool=dict({"name": "bko-holt", "version": "0.2.6"}, **tool))
+        dst = dumped(features=["whole_disk_content", "another"])
+        for src in (dumped(), dumped(features=[]), dumped(features=["whole_disk_content"])):
+            for a, b in ((src, dst), (dst, src)):
+                rc, out = self.judge(a, b)
+                self.assertEqual(rc, 0, out)
+                self.assertIn("the bko-holt build", out)
+        rc, out = self.judge(dumped(), dict(dst, tool=dict(dst["tool"], name="x")))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("DIFF tool.name", out)
+
     def test_fat_geometry_from_before_the_review_of_f5(self):
         # A FAT's heads and sectors per track (2026-12-16): absent from an
         # older source's dump, nothing to compare; compared where it has them.

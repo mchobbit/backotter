@@ -693,7 +693,9 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
    new, 0700, under `/run/bko-backup`), `--keyboard-desktop`.  What sits on
    the other disks alone (an md array, an opened LUKS container, a pool)
    isn't in the dump either: load would refuse the layout, as nothing in it
-   makes what such a thing sits on.  Refused
+   makes what such a thing sits on.  An exported pool on a recorded disk is
+   in it, though one of its name is imported on another (told by the GUID).
+   Refused
    (exit 3): a recorded disk missing; the target's disk in the layout; a
    token-only LUKS volume (decision 11).
 4. **Coverage** (ported from bs1-common, widened), each failure exit 3

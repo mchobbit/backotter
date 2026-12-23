@@ -2659,7 +2659,7 @@ fn legacy_pool_version(p: &Value) -> Option<u64> {
 }
 /// A pool GUID as the dump has it (a string, or a number in older dumps),
 /// as decimal text; None when it is missing, empty or `-`.
-fn guid_text(g: Option<&Value>) -> Option<String> {
+pub(crate) fn guid_text(g: Option<&Value>) -> Option<String> {
     let g = g?;
     g.as_str()
         .map(str::to_string)

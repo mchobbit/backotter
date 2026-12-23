@@ -693,31 +693,30 @@ def run_rescue(env, host, attempt):
     return _finish(o, host, out, t, tag, res)
 
 
-# The layer's inputs a bko-rescue is built from (its others are its tests').
-RESCUE_SOURCES = ("rescue/Cargo.toml", "rescue/Cargo.lock", "tree:rescue/src/**", "holt/src/json.rs")
-
-
 def rescue_proven(rows, src):
-    """(the row, None) or (None, why): gate:rescue's PASS for the bko-rescue sources of SRC, a
-    commit's keys.GitSource (SCOPE and COMMIT_SCOPE), whatever commit the layer ran at.  The newest
-    PASS, FAIL or FLAKY-FAIL of those sources decides, and a PASS counts only by the committed rule
-    against SRC (copies.committed_ok), as img_round.py's proven() asks of an image."""
+    """(the row, None) or (None, why): gate:rescue's PASS for SRC, a commit's keys.GitSource (SCOPE and
+    COMMIT_SCOPE), whatever commit the layer ran at.  A row counts only if every file the layer is keyed
+    on was as SRC has it (bko-rescue's sources and tests, what they read of holt/, the judge): where a
+    commit made the layer due, an older PASS says nothing.  (Its other inputs, the toolchains, are the
+    host's.)  The newest PASS, FAIL or FLAKY-FAIL of them decides, and a PASS counts only by the
+    committed rule against SRC (copies.committed_ok), as img_round.py's proven() asks of an image."""
     from . import copies, keys
-    r = keys.Resolved("gate:rescue")
-    for item in RESCUE_SOURCES:
-        keys._file_input(r, "harness", src, None, item, None, None, None, None)
-    want = r.inputs["harness"]
-    if "missing" in want.values():
-        return None, "it has no " + ", ".join(n for n, v in want.items() if v == "missing")
-    good, why = None, "gate:rescue has not run on those sources"
+    of_commit = lambda inputs: {g: dict((inputs or {}).get(g) or {}) for g in ("harness", "judge")}  # noqa: E731
+    try:
+        want = of_commit(keys.resolve("gate:rescue", src, {}).inputs)
+    except KeyError:
+        return None, f"its {LAYERS_PATH} has no gate:rescue"
+    missing = [n for vs in want.values() for n, v in vs.items() if v == "missing"]
+    if missing:
+        return None, "it has no " + ", ".join(missing)
+    good, why = None, "gate:rescue has not run on that commit's files"
     for row in sorted((x for x in rows if x.get("cell") == "gate:rescue" and x.get("valid") is True
                        and x.get("kind") == "run"), key=lambda x: (str(x.get("t") or ""), str(x.get("id") or ""))):
-        have = (row.get("inputs") or {}).get("harness") or {}
-        if any(have.get(n) != v for n, v in want.items()):
+        if of_commit(row.get("inputs")) != want:
             continue
         at = f"at {row.get('t')} on {row.get('host')} ({row.get('id')})"
         if row.get("verdict") in ("FAIL", "FLAKY-FAIL"):
-            good, why = None, f"gate:rescue {row['verdict']} on those sources {at}"
+            good, why = None, f"gate:rescue {row['verdict']} on that commit's files {at}"
         elif row.get("verdict") == "PASS":
             if copies.committed_ok(row, src.sha256):
                 good = row

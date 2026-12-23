@@ -24,7 +24,7 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "fixtures", "p2"))
 
-from t2lib import COMMIT_SCOPE, SCOPE, canonical, copies, gate, hostjob, hostrun, keys, ledger  # noqa: E402
+from t2lib import COMMIT_SCOPE, SCOPE, canonical, copies, gate, hostjob, hostrun, keys, ledger, words  # noqa: E402
 from t2lib import gate_judge_rescue as judge  # noqa: E402
 import shtools  # noqa: E402
 import test_gate as tg  # noqa: E402 - its fakes and facts
@@ -633,15 +633,22 @@ class Script(unittest.TestCase):
 # --- the PASS an image set asks for --------------------------------------------------------
 
 class RescuePass(unittest.TestCase):
-    """gate.rescue_proven and gate/rescue-pass: a commit's bko-rescue sources against the ledger."""
+    """gate.rescue_proven and gate/rescue-pass: what the layer tests of a commit against the ledger."""
 
     TOOL = os.path.join(REPO, "testvm", "test2", "gate", "rescue-pass")
+    LAYERS = {"v": 1, "layers": {"rescue": {
+        "harness": ["testvm/test2/gate/rescue-test.sh", "rescue/Cargo.toml", "rescue/Cargo.lock", "tree:rescue/src/**",
+                    "tree:rescue/tests/**", "holt/src/json.rs", "holt/src/stick.rs", "tree:testvm/rescue/**"],
+        "judge": ["testvm/test2/t2lib/gate_judge_rescue.py"], "host_inputs": [{"path": "~/rustc", "need": True}]}}}
 
     def setUp(self):
         self.d = tempfile.mkdtemp(prefix="pass-", dir=_tmp)
         self.repo = os.path.join(self.d, "repo")
         os.makedirs(self.repo)
-        for p, t in {"testvm/x.sh": "x\n", "holt/src/json.rs": "// json\n", "holt/src/main.rs": "// holt\n",
+        for p, t in {"testvm/x.sh": "x\n", "testvm/test2/gate/layers.json": json.dumps(self.LAYERS),
+                     "testvm/test2/gate/rescue-test.sh": "# steps\n", "testvm/test2/t2lib/gate_judge_rescue.py": "# judge\n",
+                     "testvm/rescue/pty-test.py": "# pty\n", "holt/src/json.rs": "// json\n", "holt/src/stick.rs": "// codes\n",
+                     "holt/src/main.rs": "// holt\n",
                      "rescue/Cargo.toml": "[package]\n", "rescue/Cargo.lock": "version = 4\n",
                      "rescue/src/main.rs": "fn main() {}\n", "rescue/tests/t.rs": "// t\n"}.items():
             world.write(self.repo, p, t)
@@ -660,14 +667,12 @@ class RescuePass(unittest.TestCase):
         return keys.GitSource(self.repo, commit, scope=SCOPE + COMMIT_SCOPE)
 
     def row(self, commit, verdict="PASS", **k):
-        """A gate:rescue row of COMMIT's sources (its tests' and script's inputs are any)."""
-        r = keys.Resolved("gate:rescue")
-        for i in gate.RESCUE_SOURCES:
-            keys._file_input(r, "harness", self.src(commit), None, i, None, None, None, None)
+        """A gate:rescue row of a run at COMMIT, on a host whose rustc is any."""
         n = len(self.rows)
+        inputs = keys.resolve("gate:rescue", self.src(commit), {"host_inputs": {"~/rustc": "sha256:" + keys.sha256_hex(str(n))}}).inputs
         row = {"v": 1, "id": f"cage-20261223T1700{n:02d}Z-0000000{n}", "t": f"2026-12-23T17:00:{n:02d}Z", "host": "cage",
                "cell": "gate:rescue", "kind": "run", "valid": True, "verdict": verdict, "committed": True, "dirty": {},
-               "commit": commit, "inputs": {"harness": dict(r.inputs["harness"], **{"tree:testvm/rescue/**": f"dir:{n}"})}}
+               "commit": commit, "inputs": inputs}
         row.update(k)
         self.rows.append(row)
         return row
@@ -676,20 +681,36 @@ class RescuePass(unittest.TestCase):
         got, why = gate.rescue_proven(self.rows, self.src(commit))
         return got["id"] if got else why
 
-    def test_a_pass_counts_for_every_commit_with_the_same_sources(self):
-        self.assertEqual(self.ask(self.a), "gate:rescue has not run on those sources")
+    def test_a_pass_counts_for_every_commit_where_the_layer_is_not_due(self):
+        none = "gate:rescue has not run on that commit's files"
+        self.assertEqual(self.ask(self.a), none)
         ok = self.row(self.a)
-        b = self.commit("holt/src/main.rs", "// holt, changed\n")        # none of bko-rescue's
-        c = self.commit("rescue/tests/t.rs", "// another test\n")        # a test's, in no binary
-        self.assertEqual([self.ask(x) for x in (self.a, b, c)], [ok["id"]] * 3)
-        for rel in ("rescue/src/main.rs", "rescue/src/new.rs", "rescue/Cargo.toml", "rescue/Cargo.lock", "holt/src/json.rs"):
-            self.assertEqual(self.ask(self.commit(rel, "changed\n")), "gate:rescue has not run on those sources", rel)
+        b = self.commit("holt/src/main.rs", "// holt, changed\n")        # none of the layer's
+        self.assertEqual([self.ask(x) for x in (self.a, b)], [ok["id"]] * 2)
+        # bko-rescue's sources; its tests; holt's side of what they compare; the layer's script and judge
+        for rel in ("rescue/src/main.rs", "rescue/src/new.rs", "rescue/Cargo.toml", "rescue/Cargo.lock", "holt/src/json.rs",
+                    "rescue/tests/t.rs", "testvm/rescue/pty-test.py", "holt/src/stick.rs", "testvm/test2/gate/rescue-test.sh",
+                    "testvm/test2/t2lib/gate_judge_rescue.py"):
+            at = self.commit(rel, "changed\n")
+            self.assertEqual(self.ask(at), none, rel)
+            self.assertEqual(self.row(at)["id"], self.ask(at), rel)
+        self.assertEqual(self.ask(self.a), ok["id"])        # (what ran since at other commits says nothing of this one)
+
+    def test_an_input_the_commits_layer_has_and_the_rows_lacks(self):
+        self.row(self.a)
+        more = json.loads(json.dumps(self.LAYERS))
+        more["layers"]["rescue"]["harness"].append("testvm/x.sh")
+        self.assertIn("has not run", self.ask(self.commit("testvm/test2/gate/layers.json", json.dumps(more))))
+        more["layers"]["rescue"]["harness"].append("holt/src/gone.rs")
+        self.assertEqual(self.ask(self.commit("testvm/test2/gate/layers.json", json.dumps(more))), "it has no holt/src/gone.rs")
+        self.assertEqual(self.ask(self.commit("testvm/test2/gate/layers.json", '{"v": 1, "layers": {}}')),
+                         "its testvm/test2/gate/layers.json has no gate:rescue")
 
     def test_the_newest_failure_keeps_its_force(self):
         self.row(self.a)
         for v in ("FAIL", "FLAKY-FAIL"):
             bad = self.row(self.a, v)
-            self.assertEqual(self.ask(self.a), f"gate:rescue {v} on those sources at {bad['t']} on cage ({bad['id']})")
+            self.assertEqual(self.ask(self.a), f"gate:rescue {v} on that commit's files at {bad['t']} on cage ({bad['id']})")
         self.row(self.a, "HARNESS")          # says nothing of the sources
         self.assertIn("FLAKY-FAIL", self.ask(self.a))
         self.assertEqual(self.ask(self.a), self.ask(self.a))
@@ -727,7 +748,9 @@ class RescuePass(unittest.TestCase):
         b = self.commit("rescue/src/main.rs", "fn main() { new() }\n")
         r = self.tool(b, "--repo", self.repo)
         self.assertEqual((r.returncode, r.stdout), (1, ""))
-        self.assertIn(f"no PASS for {b[:7]}'s bko-rescue: gate:rescue has not run on those sources", r.stderr)
+        self.assertIn(f"no PASS for {b[:7]}'s bko-rescue: gate:rescue has not run on that commit's files", r.stderr)
+        said = re.findall(r"t2 (GateTest2\w*(?: rescue)?)", r.stderr)
+        self.assertEqual([words.parse(w.split(), {"gate": ["rescue"]}).names for w in said], [[], ["gate:rescue"]])   # words t2 takes
         for args in ((), ("nosuch", "--repo", self.repo), (self.a, "--repo"), (self.a, "--repo", os.path.join(self.d, "mac"))):
             self.assertEqual(self.tool(*args).returncode, 2, args)
 

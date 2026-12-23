@@ -7,10 +7,11 @@ Usage (on the controller, where the commit's git checkout and t2's ledger are):
 
 COMMIT is any name git has for it; DIR the checkout (default: this one).  On
 stdout, one word: the commit's 40 hex, a colon and the ID of the ledger row
-that passed its bko-rescue sources (t2lib.gate.rescue_proven: the newest
-PASS, FAIL or FLAKY-FAIL of rescue/Cargo.toml, Cargo.lock, src/ and
-holt/src/json.rs as COMMIT has them must be a PASS, valid and committed).  On
-stderr, what it says in words.
+that passed its files (t2lib.gate.rescue_proven: the newest PASS, FAIL or
+FLAKY-FAIL of every file the layer is keyed on as COMMIT has it, bko-rescue's
+sources and tests and what they read of holt/ among them, must be a PASS,
+valid and committed; run at another commit, it counts while none of them
+differs).  On stderr, what it says in words.
 
 It reads the ledger as last pulled (T2_MAC_ROOT/ledger): t2 pull first when
 another controller ran the layer.
@@ -64,12 +65,12 @@ def main(argv):
         return die(f"no ledger in {ledger.ledger_dir()}: run it on the controller (t2 pull fills one)")
     row, why = gate.rescue_proven(rows, src)
     if row is None:
-        print(f"rescue-pass: no PASS for {src.commit[:7]}'s bko-rescue: {why}.  t2 GateTest2 rescue runs the layer when "
-              "it is due, t2 GateTest2All rescue whenever asked", file=sys.stderr)
+        print(f"rescue-pass: no PASS for {src.commit[:7]}'s bko-rescue: {why}.  At that commit, t2 GateTest2 runs "
+              "the layer when it is due, t2 GateTest2 rescue whenever asked", file=sys.stderr)
         return 1
     print(f"{src.commit}:{row['id']}")
     print(f"rescue-pass: gate:rescue PASS {row.get('t')} on {row.get('host')} (tested at "
-          f"{str(row.get('commit') or '?')[:7]}) has {src.commit[:7]}'s bko-rescue sources", file=sys.stderr)
+          f"{str(row.get('commit') or '?')[:7]}) had {src.commit[:7]}'s files", file=sys.stderr)
     return 0
 
 

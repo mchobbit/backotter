@@ -857,9 +857,10 @@ boot tests on every image (BIOS and UEFI).
   `RESCUE_BIN` naming another directory is a staging set: no image lock
   is taken for it.  Eight platforms, linux-arm64 included.  Since
   2026-12-23 it writes production's set only with gate:rescue's valid,
-  committed PASS for COMMIT's bko-rescue sources: `RESCUE_PASS`, the word
-  `testvm/test2/gate/rescue-pass COMMIT` prints on the controller (step 4
-  below); `RESCUE_UNTESTED=1` does without, the user's override only.
+  committed PASS, with every file the layer is keyed on as at COMMIT:
+  `RESCUE_PASS`, the word `testvm/test2/gate/rescue-pass COMMIT` prints on
+  the controller (step 4 below); `RESCUE_UNTESTED=1` does without, the
+  user's override only.
 - Every image build takes bko-rescue when the set has the platform, and
   warns when it hasn't (`make-img-bsd.sh`, `build-backotter-layer.sh` with
   the ELF-machine check and `bko-rescue --version` in the chroot, each
@@ -996,11 +997,13 @@ the console is still the old menu, and RT13's launchers stay unbuilt.
   and touches no amd64 builder.  Carrying linux-arm64 in the farm's set
   instead (as holt-bin's `linux-arm64/` would be, the user's promotion) is
   more: copy the binary and its `bko-rescue.abi.txt` into an amd64 build
-  host's `/bkoscratch/rescue-build/bin/linux-arm64/`, run
-  `img-refresh-rescue.sh COMMIT linux-arm64` there (it rewrites that
-  rescue-bin's `SHA256SUMS`), then `promote-bins.sh --from THAT --sets
-  rescue-bin all`, or the next round refuses the builders' differing sets
-  (C1, C7).
+  host's `/bkoscratch/rescue-build/bin/linux-arm64/`, ask for gate:rescue's
+  PASS on the controller (`testvm/test2/gate/rescue-pass COMMIT` prints it as
+  one word), run `RESCUE_PASS=WORD img-refresh-rescue.sh COMMIT linux-arm64`
+  on that host (without the word it refuses there: a build host has no
+  ledger; it rewrites that rescue-bin's `SHA256SUMS`), then
+  `promote-bins.sh --from THAT --sets rescue-bin all`, or the next round
+  refuses the builders' differing sets (C1, C7).
 
 **Merge order.**  Every image built before this lacks bko-rescue, and the
 seven `checks.sh` are tests-digest inputs, so from the commit that lands

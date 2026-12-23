@@ -28,7 +28,9 @@
 #
 # Production's set (/home/m/backotter-work/rescue-bin, by any name) takes only a
 # bko-rescue whose own tests passed: gate:rescue (GateTest2) must have a valid,
-# committed PASS for COMMIT's bko-rescue sources, and no failure of them since.
+# committed PASS with every file it is keyed on as COMMIT has it (bko-rescue's
+# sources and tests, and what they read of holt/), and no failure of them since:
+# where the layer is due at COMMIT, an older commit's PASS isn't enough.
 # testvm/test2/gate/rescue-pass COMMIT looks for it in t2's ledger; it is asked
 # here when this script runs where that ledger and COMMIT's checkout are (the
 # controller).  A build host has neither: ask on the controller, and give the

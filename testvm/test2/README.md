@@ -424,8 +424,9 @@ copies' commit has it (`COMMIT_SCOPE`): the plan keys it from there (`keys.Check
 the runner puts that commit's rescue/ into the host's copy (`gate.put_committed`, a `git archive`,
 so never rescue/target).  It tests committed sources only: with uncommitted files in rescue/ the
 plan says they are not tested.  GateTest2 and SweepTest2 run it; SticTest2's and HoltTest2's gate
-steps don't.  `gate/rescue-pass COMMIT` prints its PASS for a commit's bko-rescue sources, which
-`stick/img-refresh-rescue.sh` asks for before it writes production's rescue-bin.
+steps don't.  `gate/rescue-pass COMMIT` prints its PASS for a commit, one with every file the layer is
+keyed on as that commit has it, which `stick/img-refresh-rescue.sh` asks for before it writes
+production's rescue-bin.
 
 What gate:holt leaves unchecked.  One of holt's tests that returns early (not root, no tool, no
 file) passes and says so on standard error, and an `#[ignore]`d one gives its reason

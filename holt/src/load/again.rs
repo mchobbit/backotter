@@ -617,12 +617,19 @@ fn a_finished_restore_is_not_formatted() {
     for a in [&mount[..], &CLOSE[2..], &only("format")] {
         assert_eq!(refused(&r, a), Vec::<String>::new());
     }
-    let p = super::plan::check(&r.lay, &opts(A, &[]), &r.s).problems;
-    let said: Vec<_> = p
-        .iter()
-        .map(|x| (x.code.as_str(), x.str_field("stage")))
-        .collect();
-    assert_eq!(said, [("remake_after_restore", Some("format"))]);
+    let said = |a: &[&str]| -> Vec<String> {
+        let p = super::plan::check(&r.lay, &opts(A, a), &r.s).problems;
+        p.iter().map(|x| format!("{:?} {x}", x.code)).collect()
+    };
+    let problem = said(&[]);
+    assert!(problem[0].starts_with("RemakeAfterRestore vda -> /dev/vdb: a restore finished"));
+    assert_eq!(problem.len(), 1, "{problem:?}");
+    // Under --json too, where a restore onto another disk has begun since.
+    let started = status::restore_started_marker();
+    let mark = std::fs::read(r.t.p(&started)).unwrap();
+    r.t.file(&started, "layout other -\ntarget sda vdc\n");
+    assert_eq!(said(&["--json"]), problem);
+    r.t.file(&started, mark);
     // Named, or partitioned anew, it's formatted as ever, and again.
     r.ok(A, &[&ERASE[..], &only("format")].concat());
     assert_eq!(r.files(), "");

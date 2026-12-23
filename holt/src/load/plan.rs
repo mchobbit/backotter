@@ -1067,6 +1067,7 @@ fn check_listed(
         }
     }
     let mut kept_wipe = None;
+    let mut remade = Vec::new();
     let json = opts.json.then(|| {
         if only_open {
             problems.extend(target::open_gate(layout, &system, sys, &mapping));
@@ -1093,13 +1094,13 @@ fn check_listed(
         problems.extend(super::status::remake_problems(&mapping, &system, &would, sys));
         problems.extend(super::status::snapshot_problems(&mapping, &system, &would, opts, sys));
         notes.extend(super::status::snapshot_note(&mapping, &system, &would, opts, sys));
+        remade = super::status::finished_problems(&mapping, &system, &would, &built, opts, sys);
         kept_wipe = Some(super::keptwipe::problems(layout, opts, &system, sys, &mapping, &built, &would));
         JsonFacts { plan_sha256, recorded, partition_runs: would.partition, writes: would.writes }
     });
     // Nothing copied over another snapshot's copy, in text mode either, nor
     // made anew over a restore that finished, without --erase.
     let finished = super::status::any_marked(super::status::FINISHED, &mapping, &system, sys);
-    let mut remade = Vec::new();
     if !opts.json && (finished || super::status::copied_snapshot(&mapping, sys).is_some()) {
         let would = would_run(layout, opts, sys, &system, &mapping, &built, || super::status::rows(given, opts, sys).0);
         problems.extend(super::status::snapshot_problems(&mapping, &system, &would, opts, sys));

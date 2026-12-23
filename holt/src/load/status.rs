@@ -1590,7 +1590,8 @@ pub(crate) fn remake_problems(
 /// disk: a `remake_after_restore` on each target where WOULD does.  Where
 /// assemble makes md arrays alone, which hold again what they held, format may
 /// read done after it: it's asked again as format's turn comes.  (Under
-/// --json, `remake_problems` refuses more.)
+/// --json, `remake_problems` refuses more, while restore.started is that
+/// restore's.)
 pub(crate) fn finished_problems(
     mapping: &target::Mapping,
     system: &target::System,

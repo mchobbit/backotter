@@ -141,8 +141,10 @@ mdiff $L/src.man $L/src-after.man >$L/src-after.diff
     res PASS "Backups leave the source alone" "manifest unchanged"
 
 # --- same repository format: node identity, ancestors included -------------
-rt_nodes $RS $W/repo-restic /mnt >$L/nodes.restic 2>$L/nodes.err
-rt_nodes $RS $W/repo-rustic /mnt >$L/nodes.rustic 2>>$L/nodes.err
+nolist=""       # the tools with no listing of their snapshot, or a part of one
+for t in restic rustic; do
+    rt_nodes $RS $W/repo-$t /mnt >$L/nodes.$t && [ -s $L/nodes.$t ] || nolist="$nolist $t"
+done 2>$L/nodes.err
 if [ -s $L/nodes.restic ] && rt_node_diff $L/nodes.restic $L/nodes.rustic >$L/nodes.diff 2>&1; then
     res PASS "Same repository format: snapshots node-identical" "$(wc -l <$L/nodes.restic) nodes from /mnt down"
 else
@@ -206,10 +208,12 @@ done
 
 # --- sockets ------------------------------------------------------------------
 sk=$(grep -c '^socket|' $L/all.diff)
-nsock=$(cat $L/nodes.restic $L/nodes.rustic | grep -c 'type=socket')
+nsock=$(cat $L/nodes.restic $L/nodes.rustic | grep -c 'type="socket"')
 src_sock=$(find $M/src -type s | wc -l)
-[ $sk = 0 ] && [ $nsock = 0 ] && res PASS "Sockets skipped by both tools" "$src_sock in the source; no socket node, none restored" ||
-    res FAIL "Sockets skipped by both tools" "$sk restored, $nsock nodes"
+if [ $src_sock = 0 ]; then res FAIL "Sockets skipped by both tools" "no socket in the source (see torture.err)"
+elif [ -n "$nolist" ]; then res FAIL "Sockets skipped by both tools" "no whole listing of the snapshot by:$nolist (see nodes.err)"
+elif [ $sk = 0 ] && [ $nsock = 0 ]; then res PASS "Sockets skipped by both tools" "$src_sock in the source; no socket node, none restored"
+else res FAIL "Sockets skipped by both tools" "$sk restored, $nsock nodes"; fi
 
 # --- one non-root run (uid 4321 backs up its own tree and restores it) -------
 mkbch nonroot

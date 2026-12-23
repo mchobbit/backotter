@@ -14,12 +14,15 @@ OwnDumps: void-musl, aerynos, haiku6 and openbsd8, which compare listings of the
 FaultLists: artix-dinit and artix-s6, whose guest keeps a list of its faults that check.sh fetches:
 one that didn't come back whole says nothing of the needs it doesn't name.  ArchLog: arch, whose
 check.sh reads the faults from the guest's log.
-FatRecords: chimera-uefi's restores onto vfat, with the FAT attributes in a record of their own."""
+FatRecords: chimera-uefi's restores onto vfat, with the FAT attributes in a record of their own.
+Sockets: the guests that look for a socket node in the snapshots' listings with a grep of their own,
+which none could find (found by the script audit, 2026-12-23): the listings quote a node's type."""
 
 import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -83,7 +86,7 @@ ONLINE_STUBS = r'''
 RESTIC=restic RUSTIC=rustic NRRESTIC=restic NRRUSTIC=rustic
 mkfs_of() { rm -rf "$W/$2"; mkdir -p "$W/$2"; }
 unmount_of() { rm -rf "$W/$1"; }
-fixture() { mkdir -p "$1/anc1/anc2/data"; printf '%s\n' xattr-user xattr-trusted acl-access cap-made projid >"$1/.made"; }
+fixture() { mkdir -p "$1/anc1/anc2/data"; printf '%s\n' xattr-user xattr-trusted acl-access cap-made projid socket >"$1/.made"; }
 backup() { :; }; restore() { :; }; nodes() { echo node >"$3"; }; rt_node_diff() { :; }; rt_nodes() { printf 'a\tmtime=@0.0\tuid=0\n'; }
 stat() { echo 0; }; dot() { echo "mode 755"; }; rt_dot_check() { :; }; id() { :; }; find() { printf '%s' "$HELD"; }
 pyx() { :; }; mount() { :; }; sync() { :; }; chattr() { :; }; chown() { :; }; touch() { :; }; truncate() { :; }; mkfifo() { :; }; dd() { :; }
@@ -545,6 +548,91 @@ mkdir -p "$P"; python3 $C/fsmeta.py record $P $W/src-vfat.json
     def test_a_comparison_of_a_restore_over_it_killed(self):
         got = self.run_loop(faults=["compare ov-vfat-UU.json 1 killed"])
         self.assertEqual(self.fails(got), ["restore-over-existing-vfat-UU"], got)
+
+
+@unittest.skipUnless(BASH, "no bash 4.4 here")
+class Sockets(unittest.TestCase):
+    """Each script's own listing and judging of the snapshots' sockets, on what rt_nodes prints."""
+    # rt-common.sh's rt_nodes reads a snapshot of /src: a fifo, and a socket where SOCKET says so.
+    RESTIC = r"""#!/bin/sh
+case " $* " in
+    *" snapshots "*) echo '[{"time":"x","tree":"aa"}]' ;;
+    *" cat blob aa "*) echo '{"nodes":[{"name":"src","type":"dir","mode":2147484141,"uid":0,"gid":0,"subtree":"bb"}]}' ;;
+    *" cat blob bb "*) echo '{"nodes":[{"name":"fifo","type":"fifo","mode":33554852,"uid":0,"gid":0}'"$SOCKET"']}' ;;
+    *) exit 1 ;;
+esac
+"""
+    SOCKET = ',{"name":"socket","type":"socket","mode":16777645,"uid":0,"gid":0}'
+    # The fixture's listing from each tool's repository (any other path's has no socket); CUT's ends too early.
+    STUBS = r'''
+rt_nodes() { local t=${2##*[-/]}; local n=NODES_$t; [ "$3" = "$AT" ] || n=NODES_; printf '%s' "${!n}"; [ "$t" != "$CUT" ]; }
+rt_awk=awk RS=restic R=restic RESTIC=restic W=$PWD/w M=$PWD/m L=$PWD/l
+'''
+
+    @classmethod
+    def setUpClass(cls):
+        with tempfile.TemporaryDirectory() as d:
+            exe = Path(d, "restic")
+            exe.write_text(cls.RESTIC)
+            exe.chmod(0o755)
+            cls.none, cls.socket = (subprocess.run(
+                [BASH, "-c", '. "$0"; rt_nodes "$PWD/restic" "$PWD/repo" /src', str(TESTVM / "compare/rt-common.sh")], cwd=d,
+                env=dict(os.environ, RT_TMP=d, SOCKET=x), stdout=subprocess.PIPE, universal_newlines=True, timeout=600, check=True).stdout
+                for x in ("", cls.SOCKET))
+
+    def script(self, guest):
+        """(GUEST's lines from the listings to the need, the path of its fixture)."""
+        if guest == "openbsd8":
+            t = text(guest, "guest.sh")
+            return (shtools.bash_function(t, "res") + shtools.bash_function(t, "ndiff") + "rt_node_diff() { :; }; D=/fixture\n"
+                    + t[t.index("ndiff /usr/mdec"):t.index("# ---- four directions")].replace("/tmp/", "$L/"), "/fixture")
+        t = text(guest, "inner.sh")
+        if guest in ONLINE:
+            a = t.index("    if nodes $W/repos/restic $P $W/n-restic")
+            return ("".join(shtools.bash_function(t, n) for n in ("ck", "nodes")) + "rt_node_diff() { :; }; fs=ext4 S=$M/src P=/fixture FILTER=.\n"
+                    + 'grep() { [[ $1 != -P ]] || return 1; command grep "$@"; }\nrun_fs() {\n' + re.search(r"^    m\(\) \{ .*\n", t, re.M)[0]
+                    + t[a:t.index("    # The ancestors: anc1", a)] + "}\nrun_fs\n", "/fixture")
+        a, b = t.index("# --- same repository format"), t.index("# --- sockets ---")
+        return ("".join(shtools.bash_function(t, n) for n in ("res", "rt_nodes_pruned") if f"\n{n}() {{" in t) + ": >$L/all.diff\n"
+                + t[a:t.index("if [ -s $L/nodes.restic ]", a)] + t[b:t.index("# --- one non-root run", b)], "/mnt")
+
+    def judged(self, guest, restic, rustic, cut="", source=True):
+        """[(status, detail)] of the need."""
+        d = shtools.sock_dir(self)
+        script, at = self.script(guest)
+        for n in ("w", "l", "m/src/anc/data/root/bko-torture"):
+            (d / n).mkdir(parents=True)
+        (d / "m/src/.made").write_text("fifo\n" + "socket\n" * source)
+        if source:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.bind(str(d / "m/src/anc/data/root/bko-torture/socket"))
+        r = subprocess.run([BASH, "-c", "set -u\n" + self.STUBS + script], cwd=d, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           env=dict(os.environ, NODES_=self.none, NODES_restic=restic, NODES_rustic=rustic, CUT=cut, AT=at),
+                           universal_newlines=True, timeout=600)
+        got = [l.split("\t")[1:] for l in r.stdout.splitlines() if l.startswith("CK\t")] or [(n, st, x) for st, n, x in RS.parse_lines(r.stdout)]
+        got = [(st, x) for n, st, x in got if n.lower().startswith("sockets skipped")]
+        self.assertEqual(len(got), 1, r.stdout + r.stderr)
+        return got[0]
+
+    def test_a_socket_node_or_no_listing(self):
+        none, sock = self.none, self.socket
+        self.assertEqual((sock[:len(none)], none.count("\n"), sock.count("\n")), (none, 2, 3))
+        for g in ONLINE + ("debian12", "guix15", "nixos2605", "openbsd8"):
+            for what, args, want in (("good", (none, none), "PASS"), ("restic's", (sock, none), "FAIL"), ("rustic's", (none, sock), "FAIL"),
+                                     ("both", (sock, sock), "FAIL"), ("restic's empty", ("", none), "FAIL"), ("rustic's empty", (none, ""), "FAIL"),
+                                     ("restic's cut short", (none, none, "restic"), "FAIL"), ("rustic's cut short", (none, none, "rustic"), "FAIL"),
+                                     ("none in the source", (none, none, "", False), "FAIL")):
+                if (g, what) == ("openbsd8", "none in the source"):
+                    continue                    # guest.sh says so where it makes it
+                with self.subTest(g, what=what):
+                    st, detail = self.judged(g, *args)
+                    self.assertEqual(st, want, detail)
+                    if what.startswith(("restic's", "rustic's")) and sock not in args:
+                        self.assertRegex(detail, "listing|can't decode")
+
+    def test_no_guest_looks_for_a_type_without_its_quotes(self):
+        for p in sorted(ST1.glob("*/*.sh")) + sorted(ST1.glob("*/*.py")):
+            self.assertEqual(re.findall(r"\btype=(?:socket|fifo|file|dir|symlink|chardev|dev)\b.*", p.read_text(encoding="utf-8")), [], p)
 
 
 if __name__ == "__main__":

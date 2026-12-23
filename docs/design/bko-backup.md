@@ -554,9 +554,10 @@ root).*  Where this section left it open:
   two of a pool's four labels, which bko-holt looks for at the end.
 - What load would refuse (`tree/restorable.rs`, QA 9): load's own plan of
   the layout, each disk its own target, so setup knows of everything load
-  can't make (firmware RAID, bcache, an XFS realtime section, an inactive
-  RAID or cached LV, half an array).  Not counted: a key the restore asks
-  for, and a pool that isn't imported (the coverage check's).  An LV the
+  can't make (firmware RAID, bcache, an XFS realtime section, a file system
+  bigger than its device, an inactive RAID or cached LV, half an array).
+  Not counted: a key the restore asks for, and a pool that isn't imported
+  (the coverage check's).  An LV the
   dump couldn't activate (`lv_unread`) is only said, as a restore takes it
   with `--accept-empty` and setup can't leave it out.  What the system
   doesn't need of that can be left out, mounted or not, and the plan is

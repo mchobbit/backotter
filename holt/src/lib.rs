@@ -66,6 +66,7 @@ pub(crate) mod truenas;
 pub(crate) mod tz;
 pub mod xfslog;
 pub(crate) mod zfs_be;
+pub(crate) mod zfs_text;
 pub(crate) mod zfsbootmenu;
 pub mod zimaos;
 

@@ -522,6 +522,10 @@ class HostScripts(unittest.TestCase):
     def test_img_refresh_holt_refuses_while_a_round_holds_the_host(self):
         w, hr, code = os.path.join(self.t, "w"), os.path.join(self.t, "state"), "c" * 64
         wr(os.path.join(hr, "holt-bin", code, "netbsd", "bko-holt"), "new\n", 0o755)
+        # (HoltTest2's CODE files, which img-refresh-holt.sh checks the build and COMMIT against.)
+        wr(os.path.join(hr, "holt-bin", code, "SHA256SUMS"),
+           hashlib.sha256(b"new\n").hexdigest() + "  netbsd/bko-holt\n")
+        wr(os.path.join(hr, "holt-bin", code, "BUILD-INFO"), f"bko-holt code {code} (holt bbbbbbb), HoltTest2's builds\n")
         wr(os.path.join(w, "holt-bin", "netbsd", "bko-holt"), "old\n", 0o755)
         e = dict(os.environ, BKO_WORK=w, T2_HOST_ROOT=hr, BKO_IMG_DIR=os.path.join(w, "images"))
         h = subprocess.Popen([sys.executable, "-I", "-B", "-c", R.HOLD_PY, "r8", "mac", "0", "0"], env=e, text=True,

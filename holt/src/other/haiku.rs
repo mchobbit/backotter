@@ -7,6 +7,9 @@
 use super::{Family, RawDisk, found_json, read_disk};
 use crate::bytes::FileSource;
 use crate::json::{Obj, Value};
+use crate::load::codes::{Problem, ProblemCode};
+use crate::load::layout::{Disk, Layout, Part, TableKind};
+use crate::parttable::Table;
 
 use crate::sys::Sys;
 use std::os::unix::fs::FileExt;
@@ -124,13 +127,9 @@ pub fn dir_of(name: &str) -> String {
 /// components joined (/dev/disk/scsi/2/3/0/0, as df names a mount's
 /// device: `scsi_2_3_0_0`; under /dev/disk/virtual the same,
 /// `virtual_virtio_block_0_0`).  For a partition that is the scan's name
-/// (`part_name`: the table's number less one) only where Haiku's index of
-/// it is that, as for primary partitions with no empty slot before them;
-/// a logical one's node (0_1, 1_0) or one after a gap names no partition
-/// the scan has, so load tells the disk a mount is on by its directory
-/// (`load::target`'s `haiku_node_of`), not by this name.  None for a path
-/// outside /dev/disk, for /dev/disk itself, and for one with an empty, `.`
-/// or `..` component.
+/// (`part_name`), a logical one's (`1_0`) too.  None for a path outside
+/// /dev/disk, for /dev/disk itself, and for one with an empty, `.` or `..`
+/// component.
 pub fn dev_name(spec: &str) -> Option<String> {
     let rest = spec.strip_prefix("/dev/disk/")?.trim_end_matches('/');
     let rest = rest.strip_suffix("/raw").unwrap_or(rest);
@@ -143,16 +142,193 @@ pub fn dev_name(spec: &str) -> Option<String> {
     Some(name_of(&format!("/dev/disk/{rest}")))
 }
 
-/// Partition `n` (from 1, the table's) of disk `disk` (`name_of`'s name), as
-/// the report names it: Haiku numbers a disk's partitions from 0.
-pub fn part_name(disk: &str, n: u32) -> String {
-    format!("{disk}_{}", n.saturating_sub(1))
+/// An entry of a partition table, as `leaf` numbers it.
+struct Entry {
+    number: u32,
+    start: u64,
+    extended: bool,
+    logical: bool,
+    /// Haiku makes a partition of it (`shown`); of a logical one, if it does
+    /// of the extended one it is in.
+    shown: bool,
 }
 
-/// Partition `n` (1-based, as the table numbers it) of a disk: Haiku numbers
-/// them from 0.
-pub fn part_path(disk: &str, n: u32) -> String {
-    format!("{}/{}", dir_of(disk), n.saturating_sub(1))
+/// Whether Haiku makes a partition of an entry of a disk of END sectors: of a
+/// GPT's unless it starts at sector 0 or goes past the disk's end (gpt.cpp's
+/// `efi_gpt_scan_partition`), of an MBR's primary one if it starts on the
+/// disk and its boot flag is one, 0 or 0x80 (FLAG; PartitionMapParser.cpp's
+/// `_ParsePrimary`).
+fn shown(gpt: bool, start: u64, sectors: u64, flag: bool, end: u64) -> bool {
+    if gpt {
+        start != 0 && start.saturating_add(sectors) <= end
+    } else {
+        flag && start < end
+    }
+}
+
+/// The name of partition `n`'s node (the table's number) in its disk's
+/// directory.  Haiku numbers from 0 the partitions it makes of a table, so
+/// an empty entry takes no number, nor one it skips (gpt.cpp's
+/// `efi_gpt_scan_partition`, intel.cpp's `pm_scan_partition`); a logical
+/// one's, from 0 in its extended partition, goes after that one's: `1_0`
+/// (`ep_scan_partition`, KPartition.cpp's `GetFileName`).  None when Haiku
+/// makes none of it.
+fn leaf(entries: &[Entry], n: u32) -> Option<String> {
+    let p = entries.iter().find(|e| e.number == n && e.shown)?;
+    let before = entries.iter().filter(|e| e.number < n && e.shown);
+    if !p.logical {
+        return Some(before.filter(|e| !e.logical).count().to_string());
+    }
+    // The extended partition E is in: the last to start before it.
+    let extended = |e: &Entry| {
+        entries
+            .iter()
+            .filter(|x| x.extended && !x.logical && x.start < e.start)
+            .max_by_key(|x| x.start)
+            .map(|x| x.number)
+    };
+    let of = extended(p)?;
+    let i = before
+        .filter(|e| e.logical && extended(e) == Some(of))
+        .count();
+    Some(format!("{}_{i}", leaf(entries, of)?))
+}
+
+/// T's entries, of disk `d`.
+fn table_entries(d: &RawDisk, t: &Table) -> Vec<Entry> {
+    let end = d.size / d.sector.max(1);
+    match t {
+        Table::Gpt { .. } => t
+            .extents()
+            .into_iter()
+            .map(|(number, start, sectors)| Entry {
+                number,
+                start,
+                extended: false,
+                logical: false,
+                shown: shown(true, start, sectors, true, end),
+            })
+            .collect(),
+        Table::Mbr(m) => m
+            .parts
+            .iter()
+            .map(|p| Entry {
+                number: p.number,
+                start: p.start,
+                extended: p.is_extended(),
+                logical: p.logical,
+                shown: p.logical
+                    || shown(
+                        false,
+                        p.start,
+                        p.sectors,
+                        matches!(p.boot_flag, 0 | 0x80),
+                        end,
+                    ),
+            })
+            .collect(),
+    }
+}
+
+/// A dump's entries, of its disk `d`, each primary one SHOWN or not.
+fn layout_entries(d: &Disk, shown: impl Fn(&Part) -> bool) -> Vec<Entry> {
+    d.parts
+        .iter()
+        .map(|p| Entry {
+            number: p.number,
+            start: p.start_lba,
+            extended: p.extended,
+            logical: p.logical,
+            shown: p.logical || shown(p),
+        })
+        .collect()
+}
+
+/// Partition `n` (the table's number) of disk `d`, as the report and load's
+/// scan name it: as df's device for it is (`dev_name`), or, when Haiku makes
+/// no partition of it, `scsi_2_0_0_part1`, which no device is.
+pub fn part_name(d: &RawDisk, n: u32, t: &Table) -> String {
+    let leaf = leaf(&table_entries(d, t), n).unwrap_or_else(|| format!("part{n}"));
+    format!("{}_{leaf}", d.name)
+}
+
+/// Partition `n`'s node (the table's number) on disk `d`, if it has one.
+pub fn part_path(d: &RawDisk, n: u32, t: &Table) -> Option<String> {
+    Some(format!(
+        "{}/{}",
+        dir_of(&d.name),
+        leaf(&table_entries(d, t), n)?
+    ))
+}
+
+/// The node of partition `n` of the dump's disk `d` on its target `t`, by
+/// the table load writes there: write-table refuses an entry Haiku would
+/// skip, or writes it with a boot flag it takes.
+pub fn target_path(d: &Disk, t: &str, n: u32) -> String {
+    let leaf = leaf(&layout_entries(d, |_| true), n).unwrap_or_else(|| format!("part{n}"));
+    format!("{}/{leaf}", dir_of(t))
+}
+
+/// The plan's problems with a Haiku dump's partitions.  An older bko-holt
+/// named them by the table's numbers less one: on a disk with an entry
+/// Haiku doesn't count before a used one, the dump's mounts name another
+/// partition so, or none (QA 28).  And / on a logical partition: write-table
+/// writes none, and would stop with the disk wiped.
+pub fn layout_problems(l: &Layout) -> Vec<Problem> {
+    if Family::of_layout(&l.v) != Some(Family::Haiku) {
+        return Vec::new();
+    }
+    let root = l
+        .arr(&["storage", "fstab"])
+        .iter()
+        .find(|e| e.get("file").and_then(Value::as_str) == Some("/"))
+        .and_then(|e| e.get("resolves_to")?.as_str());
+    let mut out = Vec::new();
+    for d in &l.disks {
+        let Some(table) = &d.table else { continue };
+        let said = l
+            .device(&d.name)
+            .and_then(|v| v.at(&["partition_table", "problems"])?.as_array())
+            .map_or(&[][..], Vec::as_slice);
+        let flag = |n: u32| {
+            let odd = format!("entry {n} has boot flag ");
+            !said
+                .iter()
+                .any(|p| p.as_str().is_some_and(|p| p.starts_with(&odd)))
+        };
+        let (gpt, end) = (table.kind == TableKind::Gpt, d.size_bytes / d.sector_size);
+        let entries = layout_entries(d, |p| {
+            shown(gpt, p.start_lba, p.sectors, flag(p.number), end)
+        });
+        let misnamed = d.parts.iter().filter(|p| !p.logical).find_map(|p| {
+            let right = format!("{}_{}", d.name, leaf(&entries, p.number)?);
+            (p.name != right).then_some((&p.name, right))
+        });
+        if let Some((name, right)) = misnamed {
+            out.push(
+                Problem::new(
+                    ProblemCode::LayoutInconsistent,
+                    format!(
+                        "{}: an older bko-holt made this dump and misnumbered its partitions ({name} is {right} to Haiku, which doesn't count the table's empty entries), so it may have / or another volume on the wrong one: dump and back up again with this bko-holt",
+                        d.name
+                    ),
+                )
+                .with("dev", name),
+            );
+        } else if let Some(p) = d.parts.iter().find(|p| p.logical && root == Some(&p.name)) {
+            out.push(
+                Problem::new(
+                    ProblemCode::Unsupported,
+                    format!(
+                        "{}: Haiku is on a logical partition ({}), and load can't make an extended one on Haiku, so the restore would stop there with the disk wiped: move Haiku to a primary partition, then dump and back up again",
+                        d.name, p.name
+                    ),
+                )
+                .with("disk", &d.name),
+            );
+        }
+    }
+    out
 }
 
 /// df's volumes: (mount point, file system type, device).
@@ -269,13 +445,12 @@ pub fn report(
             .map(|m| m.0.clone())
             .collect()
     };
-    let mut all: Vec<(RawDisk, Option<crate::parttable::Table>, Vec<Value>)> = Vec::new();
+    let mut all: Vec<(RawDisk, Option<Table>, Vec<Value>)> = Vec::new();
     for d in disks(sys) {
         let Ok(src) = FileSource::open_sized(&sys.p(&d.path), d.size) else {
             continue;
         };
-        let name = d.name.clone();
-        let (t, found) = read_disk(&src, &d, &|n, _| part_name(&name, n));
+        let (t, found) = read_disk(&src, &d, &|n, t| part_name(&d, n, t));
         // An ESP not mounted (so not in the backup) is kept as its bytes,
         // as the other systems' dumps keep theirs (super::esp_image): load
         // writes it back with the table instead of formatting it empty.
@@ -412,7 +587,6 @@ mod tests {
     fn names_and_df() {
         assert_eq!(name_of("/dev/disk/scsi/2/0/0"), "scsi_2_0_0");
         assert_eq!(dir_of("scsi_2_0_0"), "/dev/disk/scsi/2/0/0");
-        assert_eq!(part_path("scsi_3_0_0", 1), "/dev/disk/scsi/3/0/0/0");
         let t = "\u{1b}[1mVolume\u{1b}[0m\n Type        Total      Free      Flags   Used%  Device\n----------- ---------- --------- ------- ------ -------------------\n\u{1b}[1m/boot             \u{1b}[0m\n        bfs   16.0 GiB  13.4 GiB QAM-P-W    16% /dev/disk/scsi/2/0/0/0  \n\u{1b}[1m/boot/system      \u{1b}[0m\n  packagefs          0         0 QAM-P--   100%                         \n";
         assert_eq!(
             parse_df(t),
@@ -489,10 +663,6 @@ mod tests {
             dir_of(&name_of("/dev/disk/virtual/remote_disk/0")),
             "/dev/disk/virtual/remote_disk/0"
         );
-        assert_eq!(
-            part_path("virtual_virtio_block_1", 2),
-            "/dev/disk/virtual/virtio_block/1/1"
-        );
         assert_eq!(dir_of("ata_0_master"), "/dev/disk/ata/0/master");
     }
 
@@ -557,6 +727,345 @@ mod tests {
             assert_eq!(m("0", "used_bytes"), Some(256 * 2048));
             assert_eq!(m("0", "available_bytes"), Some(256 * 2048));
             assert_eq!(m("1", "size_bytes"), None);
+        }
+    }
+
+    /// A disk for the numbering tests, and what Haiku makes of its table.
+    struct Numbered {
+        what: &'static str,
+        img: Vec<u8>,
+        /// Each partition in the table's order, as Haiku's node names it.
+        nodes: &'static [&'static str],
+        /// The volumes mounted, /boot first: (mount point, node).
+        mounts: &'static [(&'static str, &'static str)],
+        /// The volumes load makes on its target: (node, volume name).
+        made: &'static [(&'static str, &'static str)],
+        /// A name an older dump gave (the table's number less one) isn't
+        /// Haiku's, logical partitions aside.
+        misnamed: bool,
+    }
+
+    /// A 16 MiB disk with 1 MiB BFS volumes: Haiku at sector 2048, Data at
+    /// 4096, and in an extended partition at 6144 Old and More.
+    fn bfs_disk() -> Vec<u8> {
+        let mut img = vec![0u8; 32768 * 512];
+        for (start, name) in [
+            (2048, "Haiku"),
+            (4096, "Data"),
+            (6152, "Old"),
+            (10248, "More"),
+        ] {
+            let mut bfs = crate::probe::bfs::sample::image(name);
+            bfs[560..568].copy_from_slice(&512u64.to_le_bytes());
+            img[start * 512..][..bfs.len()].copy_from_slice(&bfs);
+        }
+        img
+    }
+
+    /// `bfs_disk` with an MBR of 1 MiB partitions (slot from 0, boot flag,
+    /// type, first sector), an extended one (5) with two logical ones.
+    fn mbr(entries: &[(usize, u8, u8, u32)]) -> Vec<u8> {
+        use crate::parttable::build::mbr_entry;
+        let mut img = bfs_disk();
+        for &(slot, flag, ty, start) in entries {
+            let n = if ty == 5 { 8192 } else { 2048 };
+            mbr_entry(&mut img[..512], slot, flag, ty, start, n);
+            if ty == 5 {
+                let (one, two) = (start as usize * 512, (start as usize + 4096) * 512);
+                mbr_entry(&mut img[one..one + 512], 0, 0, 0xeb, 8, 2048);
+                mbr_entry(&mut img[one..one + 512], 1, 0, 5, 4096, 4096);
+                mbr_entry(&mut img[two..two + 512], 0, 0, 0xeb, 8, 2048);
+            }
+        }
+        img
+    }
+
+    /// `bfs_disk` with a GPT of 1 MiB partitions, by each entry's first
+    /// sector; 0: an empty entry.
+    fn gpt(entries: &[u64]) -> Vec<u8> {
+        use crate::parttable::build::{GptSpec, write_gpt};
+        const GUIDS: [&str; 2] = [
+            "00000000-0000-0000-0000-000000000000",
+            "42465331-3ba3-10f1-802a-4861696b7521",
+        ];
+        let mut img = bfs_disk();
+        let part = |&at: &u64| (GUIDS[usize::from(at > 0)], GUIDS[1], at, at + 2047, 0, "");
+        let parts = entries.iter().map(part).collect();
+        let disk_guid = "11111111-2222-3333-4444-555555555555";
+        write_gpt(&mut img, 512, &GptSpec { disk_guid, parts });
+        img
+    }
+
+    fn numbered() -> Vec<Numbered> {
+        let case = |what, img, nodes, mounts, made, misnamed| Numbered {
+            what,
+            img,
+            nodes,
+            mounts,
+            made,
+            misnamed,
+        };
+        vec![
+            case(
+                "MBR, no empty entry before a used one",
+                mbr(&[(0, 0x80, 0xeb, 2048), (1, 0, 0xeb, 4096)]),
+                &["0", "1"],
+                &[("/boot", "0"), ("/Data", "1")],
+                &[("0", "Haiku"), ("1", "Data")],
+                false,
+            ),
+            case(
+                "MBR, entry 1 empty",
+                mbr(&[(1, 0x80, 0xeb, 2048)]),
+                &["0"],
+                &[("/boot", "0")],
+                &[("0", "Haiku")],
+                true,
+            ),
+            case(
+                "MBR, entry 1 empty, another volume before Haiku",
+                mbr(&[(1, 0, 0xeb, 4096), (2, 0x80, 0xeb, 2048)]),
+                &["0", "1"],
+                &[("/boot", "1")],
+                &[("0", "Data"), ("1", "Haiku")],
+                true,
+            ),
+            case(
+                "MBR, entries 2 and 3 empty",
+                mbr(&[(0, 0x80, 0xeb, 2048), (3, 0, 0xeb, 4096)]),
+                &["0", "1"],
+                &[("/boot", "0"), ("/Data", "1")],
+                &[("0", "Haiku"), ("1", "Data")],
+                true,
+            ),
+            // Haiku skips an entry with a boot flag that is none and one
+            // past the disk's end; load writes the first with a sound one.
+            case(
+                "MBR, entry 1 with boot flag 0x81",
+                mbr(&[(0, 0x81, 0xeb, 4096), (1, 0x80, 0xeb, 2048)]),
+                &["part1", "0"],
+                &[("/boot", "0")],
+                &[("0", "Data"), ("1", "Haiku")],
+                true,
+            ),
+            case(
+                "MBR, entry 1 past the disk's end",
+                mbr(&[(0, 0, 0xeb, 40000), (1, 0x80, 0xeb, 2048)]),
+                &["part1", "0"],
+                &[("/boot", "0")],
+                &[("1", "Haiku")],
+                true,
+            ),
+            case(
+                "MBR with logical partitions",
+                mbr(&[(0, 0x80, 0xeb, 2048), (1, 0, 5, 6144)]),
+                &["0", "1", "1_0", "1_1"],
+                &[("/boot", "0"), ("/More", "1_1")],
+                &[("0", "Haiku"), ("1_0", "Old"), ("1_1", "More")],
+                false,
+            ),
+            case(
+                "MBR with two extended partitions, entry 1 empty",
+                mbr(&[(1, 0x80, 0xeb, 2048), (2, 0, 5, 6144), (3, 0, 5, 16384)]),
+                &["0", "1", "2", "1_0", "1_1", "2_0", "2_1"],
+                &[("/boot", "0"), ("/Old", "1_0")],
+                &[("0", "Haiku"), ("1_0", "Old"), ("1_1", "More")],
+                true,
+            ),
+            case(
+                "GPT, no empty entry before a used one",
+                gpt(&[4096, 2048]),
+                &["0", "1"],
+                &[("/boot", "1")],
+                &[("0", "Data"), ("1", "Haiku")],
+                false,
+            ),
+            case(
+                "GPT, entries 1 and 3 empty",
+                gpt(&[0, 4096, 0, 2048]),
+                &["0", "1"],
+                &[("/boot", "1")],
+                &[("0", "Data"), ("1", "Haiku")],
+                true,
+            ),
+            case(
+                "GPT, entry 1 past the disk's end",
+                gpt(&[40000, 2048]),
+                &["part1", "0"],
+                &[("/boot", "0")],
+                &[("1", "Haiku")],
+                true,
+            ),
+        ]
+    }
+
+    /// The Haiku whose disk /dev/disk/scsi/2/0/0 is IMG, with MOUNTS (mount
+    /// point, node of that disk).
+    fn haiku_on(img: &[u8], mounts: &[(&str, &str)]) -> (crate::testutil::Tree, Sys) {
+        let t = crate::testutil::Tree::new("haiku-numbers");
+        t.file("/dev/disk/scsi/2/0/0/raw", img);
+        let df: String = mounts
+            .iter()
+            .flat_map(|(at, node)| {
+                let on = "\n bfs 1.0 MiB 0.5 MiB QAM-P-W 50% /dev/disk/scsi/2/0/0/";
+                [*at, on, *node, "\n"]
+            })
+            .collect();
+        let sys = Sys::new(
+            t.root(),
+            Box::new(crate::sys::FakeRunner::default().with("df", &df)),
+            true,
+        );
+        (t, sys)
+    }
+
+    fn load_opts() -> crate::load::Options {
+        let Ok(crate::load::Parsed::Run(o)) = crate::load::parse_args(&["l.json".to_string()])
+        else {
+            unreachable!()
+        };
+        o
+    }
+
+    /// The plan's problems of CODE for the layout V, each after its FIELD.
+    fn layout_refusals(v: &Value, code: ProblemCode, field: &str) -> Vec<String> {
+        let t = crate::testutil::Tree::new("haiku-layout");
+        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let l = Layout::from_json(v.clone()).unwrap();
+        crate::load::target::prepare(&l, &load_opts(), &sys)
+            .mapping
+            .problems
+            .iter()
+            .filter(|p| p.code == code)
+            .map(|p| format!("{}: {p}", p.str_field(field).unwrap_or("?")))
+            .collect()
+    }
+
+    fn dumped(sys: &Sys) -> Value {
+        let os = crate::osrel::parse("ID=haiku\n");
+        report(sys, Family::Haiku, Some(&os), "2026-12-23T00:00:00Z")
+    }
+
+    /// Haiku numbers the partitions it makes of a table, not its entries
+    /// (QA 28): the dump and load's scan name them as df does, and load
+    /// makes each volume on the node Haiku gives its partition on the target.
+    #[test]
+    fn partitions_are_numbered_as_haiku_numbers_them() {
+        use crate::load::{Stage, commands, target::Mapping};
+        for c in numbered() {
+            let what = c.what;
+            let (_t, sys) = haiku_on(&c.img, c.mounts);
+            let v = dumped(&sys);
+            let l = Layout::from_json(v.clone()).unwrap();
+            let want: Vec<String> = c.nodes.iter().map(|n| format!("scsi_2_0_0_{n}")).collect();
+            let names: Vec<&str> = l.disks[0].parts.iter().map(|p| p.name.as_str()).collect();
+            assert_eq!(names, want, "{what}");
+            let here = crate::other::load::scan(&sys, Family::Haiku, &load_opts(), &[]);
+            let names: Vec<&str> = here.disks[0]
+                .parts
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect();
+            assert_eq!(names, want, "{what}: load's scan");
+            // Each volume is mounted where df says, by its own name.
+            for (at, _) in c.mounts {
+                let on: Vec<&str> = l.disks[0]
+                    .parts
+                    .iter()
+                    .map(|p| l.device(&p.name).unwrap())
+                    .filter(|p| {
+                        p.get("mounted_at")
+                            .and_then(Value::as_array)
+                            .is_some_and(|a| a.iter().any(|m| m.as_str() == Some(at)))
+                    })
+                    .filter_map(|p| p.at(&["content", "label"]).and_then(Value::as_str))
+                    .collect();
+                assert_eq!(
+                    on,
+                    [if *at == "/boot" { "Haiku" } else { &at[1..] }],
+                    "{what}: {at}"
+                );
+            }
+            let b = commands::build(
+                &l,
+                &load_opts(),
+                &Mapping {
+                    pairs: vec![("scsi_2_0_0".into(), "scsi_3_0_0".into())],
+                    ..Mapping::default()
+                },
+            );
+            assert_eq!(b.problems, Vec::<String>::new(), "{what}");
+            let node = |w: &str| w.strip_prefix("/dev/disk/scsi/3/0/0/").unwrap().to_string();
+            let made: Vec<(String, String)> = b
+                .stage(Stage::Format)
+                .iter()
+                .map(|s| &s.argv)
+                .filter(|a| a.starts_with(&["mkfs", "-t", "bfs"].map(String::from)))
+                .map(|a| (node(&a[a.len() - 2]), a[a.len() - 1].clone()))
+                .collect();
+            let want: Vec<(String, String)> = c
+                .made
+                .iter()
+                .map(|(n, v)| ((*n).into(), (*v).into()))
+                .collect();
+            assert_eq!(made, want, "{what}");
+            let root: Vec<String> = b
+                .stage(Stage::Mount)
+                .iter()
+                .map(|s| &s.argv)
+                .filter(|a| a.starts_with(&["mount", "-t", "bfs"].map(String::from)))
+                .map(|a| node(&a[3]))
+                .collect();
+            let haiku = want.iter().find(|(_, v)| v == "Haiku").unwrap();
+            assert_eq!(root, [haiku.0.as_str()], "{what}");
+        }
+    }
+
+    /// A dump an older bko-holt made names partitions by the table's entries
+    /// (QA 28): where Haiku's numbers differ, its mounts name another
+    /// partition or none, so load refuses it, before anything is written.
+    /// Without such an entry, and for logical partitions, it loads as before.
+    #[test]
+    fn an_older_dumps_entry_numbers_are_refused() {
+        let refused = |v: &Value| layout_refusals(v, ProblemCode::LayoutInconsistent, "dev");
+        for c in numbered() {
+            let what = c.what;
+            let (_t, sys) = haiku_on(&c.img, c.mounts);
+            let mut v = dumped(&sys);
+            assert_eq!(refused(&v), Vec::<String>::new(), "{what}: this bko-holt's");
+            let parts = v
+                .at_mut(&["storage", "disks", "0", "partitions"])
+                .and_then(Value::as_array_mut);
+            for p in parts.unwrap() {
+                let n = p.get("number").and_then(Value::as_u64).unwrap();
+                p.put("name", format!("scsi_2_0_0_{}", n - 1));
+            }
+            let got = refused(&v);
+            assert_eq!(got.len(), usize::from(c.misnamed), "{what}: {got:?}");
+        }
+    }
+
+    /// With / on a logical partition the plan is refused, as it was when no
+    /// partition of the dump had that name: write-table writes none, and
+    /// stops with the disk wiped.  Another volume there says nothing new.
+    #[test]
+    fn haiku_on_a_logical_partition_is_refused() {
+        for c in numbered() {
+            let Some((_, node)) = c.mounts.iter().find(|m| m.1.contains('_')) else {
+                continue;
+            };
+            let refused = |v: &Value| layout_refusals(v, ProblemCode::Unsupported, "disk");
+            let (_t, sys) = haiku_on(&c.img, c.mounts);
+            assert_eq!(refused(&dumped(&sys)), Vec::<String>::new(), "{}", c.what);
+            let (_t, sys) = haiku_on(&c.img, &[("/boot", node)]);
+            let got = refused(&dumped(&sys));
+            assert_eq!(got.len(), 1, "{}: {got:?}", c.what);
+            assert!(
+                got[0].starts_with(&format!(
+                    "scsi_2_0_0: scsi_2_0_0: Haiku is on a logical partition (scsi_2_0_0_{node}), "
+                )),
+                "{got:?}"
+            );
         }
     }
 

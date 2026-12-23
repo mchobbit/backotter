@@ -3255,7 +3255,7 @@ fn part_dev(
             crate::other::freebsd::part_name(&d.name, n, t)
         )),
         Family::DragonFly => Some(format!("/dev/{}s{n}", d.name)),
-        Family::Haiku => Some(crate::other::haiku::part_path(&d.name, n)),
+        Family::Haiku => crate::other::haiku::part_path(d, n, t),
         Family::Illumos => Some(format!(
             "/dev/dsk/{}",
             crate::other::illumos::slice_name(&d.name, n)
@@ -6593,7 +6593,16 @@ mod tests {
             Some("/dev/da8s2")
         );
         assert_eq!(
-            pd(&quiet, Family::Haiku, "usb_0_0", 2, &mbr_t).as_deref(),
+            pd(&quiet, Family::Haiku, "usb_0_0", 1, &mbr_t).as_deref(),
+            Some("/dev/disk/usb/0/0/0")
+        );
+        // Haiku counts no empty entry: the table's 3 is its second here.
+        let mut gap = vec![0u8; 1 << 20];
+        mbr_entry(&mut gap[..512], 1, 0x80, 0xeb, 8, 56);
+        mbr_entry(&mut gap[..512], 2, 0, 0x0c, 64, 1024);
+        let gap_t = crate::parttable::read_table(&crate::bytes::MemSource(gap), 512).unwrap();
+        assert_eq!(
+            pd(&quiet, Family::Haiku, "usb_0_0", 3, &gap_t).as_deref(),
             Some("/dev/disk/usb/0/0/1")
         );
         assert_eq!(

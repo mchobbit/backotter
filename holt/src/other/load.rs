@@ -24,7 +24,7 @@ pub fn part_node(fam: Family, d: &Disk, t: &str, n: u32) -> String {
             Some(TableKind::Mbr) => format!("/dev/{t}s{n}"),
             _ => format!("/dev/{t}p{n}"),
         },
-        Family::Haiku => super::haiku::part_path(t, n),
+        Family::Haiku => super::haiku::target_path(d, t, n),
         Family::Redox | Family::Genode => crate::load::commands::part_path(t, n),
         Family::Illumos => format!("/dev/dsk/{}", super::illumos::slice_name(t, n)),
         Family::NetBsd => match (
@@ -535,7 +535,7 @@ pub fn scan(sys: &Sys, fam: Family, opts: &Options, ours: &[String]) -> System {
                 let (t, f) = read_disk(&src, &d, &|n, t| match fam {
                     Family::FreeBsd => freebsd::part_name(&name, n, t),
                     Family::DragonFly => format!("{name}s{n}"),
-                    Family::Haiku => super::haiku::part_name(&name, n),
+                    Family::Haiku => super::haiku::part_name(&d, n, t),
                     Family::Illumos => super::illumos::slice_name(&name, n),
                     _ => format!("{name}:{n}"),
                 });

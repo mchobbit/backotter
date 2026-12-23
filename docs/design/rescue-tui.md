@@ -3510,7 +3510,8 @@ both").**  Haiku publishes a new table's partitions only at boot.
   is refused after the restart (heads changed, or held), not formatted.
 - *The backup's disk on every node form (found medium):* `dev_name` names
   a logical partition's node (0_1, 1_0) or one after an empty slot as no
-  scanned partition (the scan names partitions by the table's numbers).
+  scanned partition (the scan named partitions by the table's numbers then;
+  since QA 28 by Haiku's own).
   `holds` on Haiku now also takes any node in the disk's own directory
   (`haiku_node_of`), with tests for 1_0, 0_1 and a gap; the scan's own
   `mounted` already matched them by its name prefix.  `dev_name`'s comment

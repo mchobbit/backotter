@@ -1754,10 +1754,9 @@ fn holds_on(
 
 /// Whether SPEC is a /dev/disk node of Haiku disk DISK (`haiku::name_of`'s
 /// name): its raw device, or any node in its directory (a partition's,
-/// whatever its index: a logical one's 0_1 or 1_0, or after a gap in the
-/// table), as df names a mount's device.  The scan names partitions by the
-/// table's numbers (`haiku::part_name`), which Haiku's own indices need not
-/// follow, so the disk's directory, not the partition's name, tells it.
+/// whatever its index, a logical one's 0_1 or 1_0 too), as df names a
+/// mount's device.  The disk's directory tells it, whether or not the scan
+/// has a partition of that name (`haiku::part_name`).
 fn haiku_node_of(disk: &str, spec: &str) -> bool {
     let dir = crate::other::haiku::dir_of(disk);
     spec.strip_prefix(dir.as_str())
@@ -2914,6 +2913,10 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     // NetBSD: a disk that isn't a target with a target partition's wedge name.
     let clashes = crate::other::load::wedge_clashes(src, &mapping.pairs, sys);
     mapping.problems.extend(clashes);
+    // Haiku: a dump with partitions by the wrong names, or / on a logical one.
+    mapping
+        .problems
+        .extend(crate::other::haiku::layout_problems(src));
     // A filesystem bigger than its device: the dump is inconsistent, and
     // nothing is planned to fit it (sizes.rs).  Checked on the source's
     // sizes, before --fit-largest changes them.
@@ -4445,8 +4448,29 @@ mod tests {
         }
         // Each partition's name is the scan's (`part_name`), and each
         // disk's directory and raw node the scan's disk (`name_of`).
-        assert_eq!(haiku(&crate::other::haiku::part_path("scsi_2_3_0", 1)), crate::other::haiku::part_name("scsi_2_3_0", 1));
-        assert_eq!(haiku(&crate::other::haiku::part_path("virtual_virtio_block_1", 2)), crate::other::haiku::part_name("virtual_virtio_block_1", 2));
+        let mut mbr = [0u8; 512];
+        for slot in [0, 2] {
+            parttable::build::mbr_entry(&mut mbr, slot, 0, 0xeb, 1 + slot as u32, 1);
+        }
+        let table = parttable::read_table(&crate::bytes::MemSource(mbr.to_vec()), 512).unwrap();
+        for (disk, n, name) in [
+            ("scsi_2_3_0", 1, "scsi_2_3_0_0"),
+            ("virtual_virtio_block_1", 3, "virtual_virtio_block_1_1"),
+        ] {
+            let d = crate::other::RawDisk {
+                name: disk.into(),
+                path: String::new(),
+                size: 1 << 20,
+                sector: 512,
+                model: None,
+                serial: None,
+            };
+            assert_eq!(
+                haiku(&crate::other::haiku::part_path(&d, n, &table).unwrap()),
+                name
+            );
+            assert_eq!(crate::other::haiku::part_name(&d, n, &table), name);
+        }
         assert_eq!(haiku(&format!("{}/raw", crate::other::haiku::dir_of("ata_0_master"))), "ata_0_master");
         // What isn't a /dev/disk node goes as before.
         assert_eq!(haiku("scsi_2_3_0_0"), "scsi_2_3_0_0");
@@ -4685,11 +4709,9 @@ mod tests {
         let sy = with_repo("/dev/disk/scsi/2/1/0/raw");
         assert_eq!(code(Some(Haiku), &sy, "scsi_2_1_0"), Some(R::BackupDrive));
         assert_eq!(code(Some(Haiku), &sy, "scsi_2_3_0"), None);
-        // A logical partition's node (1_0, 0_1) and one after an empty
-        // slot (2, the table's partition 4 with 2 and 3 empty): the scan
-        // names partitions by the table's numbers, which Haiku's indices
-        // needn't follow, so the disk's directory tells it (the review of
-        // 602cbef6).  Linux's reading as before.
+        // Any partition's node of the disk, a logical one's (1_0, 0_1)
+        // too: the disk's directory tells it, whatever the scan has for it
+        // (the review of 602cbef6).  Linux's reading as before.
         for dev in ["/dev/disk/scsi/2/3/0/1_0", "/dev/disk/scsi/2/3/0/0_1", "/dev/disk/scsi/2/3/0/2"] {
             let sy = with_repo(dev);
             assert_eq!(code(Some(Haiku), &sy, "scsi_2_3_0"), Some(R::BackupDrive), "{dev}");

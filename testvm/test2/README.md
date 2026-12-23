@@ -250,14 +250,16 @@ be the host's own: one of the others runs it beside it (`Planner.failed_again`),
 green by a run of its own while that host keeps failing.  Of several due at one key the plan picks one
 (`gate.class_place`): one with room for it now (cmp-run.sh `--free`, in the facts) before one
 where it would wait; the others are class-pending (`covered if gate:loop:linux@cage passes`).
-Two runs on one controller wait for each other's layer at one key.  A host whose inputs
+Two runs on one controller wait for each other's layer at one key, when they are of one commit,
+dirty files and bko-bin set: another's PASS could not be taken (below).  A host whose inputs
 differ, or that never passed the layer (nobody waits for that one's run), runs it itself, and
 so does every host for a fresh word (`GateTest2All`, SweepTest2, a layer named).  Chopin and
 Cinqcent run their own shares, as before, with torture.sh's big file at its full 1 GiB; a
 small host's is 128 MiB (loop.sh's TORTURE_BIG_MB, in its info.txt as `torture_big_mb`).
 
 As a run starts any gate layer, with its lock held, it reads the host's ledger again (all the
-class's, for the loops of the small hosts) and takes a PASS that another run got since this
+class's, for the loops of the small hosts, a host outside `--hosts` too: through the copy that the
+other run of this tree has there) and takes a PASS that another run got since this
 run's plan was made, instead of running the layer (`gate.passed_since`; outcome adopted, the
 row's ID in the reasons and the report; since 2026-12-23).  It takes only a valid PASS at the
 planned key, from this run's commit and dirty files, on this run's bko-bin set where the layer

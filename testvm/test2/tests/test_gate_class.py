@@ -263,7 +263,7 @@ class Started(unittest.TestCase):
         host = cell.split("@")[1]
         pc = types.SimpleNamespace(cell=cell, rule=rule, reasons=["testvm/x 0->1"], keys={host: "K"}, key="K", inp={host: self.INP})
         env = types.SimpleNamespace(mac_root=self.d, run="t2g-me", layers=gate.load_layers(), rows=self.known, log=self.logs.append,
-                                    copy={h: "~/copy" for h in ("chopin", "copland", "cage")}, plan_cell=lambda c: pc,
+                                    copy={h: "~/copy" for h in ("chopin", "copland", "cage")}, copy_id="aaaaaaa", plan_cell=lambda c: pc,
                                     host_for=lambda c: c.split("@")[1], set_name="rel18")
         return gate.locked(env, cell, fn or (lambda: self.ran.append(cell) or {"outcome": "ran"}))
 
@@ -275,8 +275,9 @@ class Started(unittest.TestCase):
                          ("adopted", "PASS", ["copland-2026-12-02T05:00:00Z"], "copland", "t2s-other", "slow"))
         self.assertEqual(e["reasons"], ["copland's PASS stands: copland-2026-12-02T05:00:00Z, run t2s-other's, since the plan",
                                         "testvm/x 0->1"])
-        # it asked the hosts with a copy of this run, from a little before what the plan knew of each
-        self.assertEqual(self.reads, [("copland", linux("copland"), "2026-11-30T23:50:00Z"), ("cage", linux("cage"), "")])
+        # it asked every host of the class, from a little before what the plan knew of each
+        self.assertEqual(sorted(self.reads), [(h, linux(h), "2026-11-30T23:50:00Z" if h == "copland" else "")
+                                              for h in ("cage", "choubox", "copland", "czerny")])
 
     def test_what_is_no_pass_since_the_plan(self):
         new = "2026-12-02T05:00:00Z"

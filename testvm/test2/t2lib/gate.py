@@ -103,9 +103,9 @@ again, and a PASS that another run has got since this run's plan was made is tak
 running the layer again (passed_since; T2_GATE_ADOPT=0: never): a valid one at the planned key,
 from the same commit and dirty files (adoptable), begun after every failure at that key was
 written.  A fresh word's cell (All, SweepTest2, a layer named) always runs, and so does one
-whose host doesn't answer.  For a layer one host of a class runs, runs of it at one key wait
-for each other on every host of the class (.lock-gate-LAYER-CLASS-KEY), and take each other's
-PASS.
+whose host doesn't answer.  For a layer one host of a class runs, runs of it at one key that
+could take each other's PASS (of one tree and set) wait for each other on every host of the
+class, this run's or not (.lock-gate-LAYER-CLASS-KEY-TREE-SET), and take it.
 """
 
 import fcntl
@@ -1728,9 +1728,16 @@ def locked(env, cell, fn):
     if len(hosts) < 2:
         return take_or_run()
     name, host = split_cell(cell)
-    # one run of it at a time at this key, on whichever host of the class
-    with LayerLock(env, f"gate:{name}@{host_class(host)}-{key[:12]}"):
+    # one run of it at a time at this key, on whichever host of the class, of those whose PASS this one
+    # could take (adoptable): another tree's or set's isn't waited for
+    test = "-".join(x for x in (key[:12], env.copy_id, tested_set(env, name)) if x)
+    with LayerLock(env, f"gate:{name}@{host_class(host)}-{test}"):
         return take_or_run()
+
+
+def tested_set(env, name):
+    """The set of binaries this run tests in layer NAME, or None: the layer tests none."""
+    return env.set_name if entry_or_empty(env.layers, name).get("bins") else None
 
 
 def adoptable(r, tree, set_name, run):
@@ -1755,15 +1762,16 @@ def passed_since(env, cell, key, hosts):
     cells = {f"gate:{name}@{h}" if at else cell: h for h in hosts}
     rows, trees = [r for r in env.rows if r.get("cell") in cells], {}
     for c, h in cells.items():
-        if h != "mac" and not env.copy.get(h):
-            continue   # (not one of this run's hosts: what the plan knew of it)
         newest = parse_utc(max((str(r.get("t") or "") for r in env.rows if r.get("host") == h), default=""))
         got, trees[h] = rows_since(env, h, c, utc_now(newest - 600) if newest else "")
+        if got is None and h != "mac" and not env.copy.get(h):
+            continue   # (not one of this run's hosts, and no copy of this tree there, so no run of it
+            #             whose PASS could be taken, or it's down: what the plan knew of it)
         if got is None:
             env.log(f"{cell}: {h}'s ledger can't be read: it runs here")
             return None
         rows += [r for r in got if r.get("id") not in known]
-    set_name = env.set_name if entry_or_empty(env.layers, name).get("bins") else None
+    set_name = tested_set(env, name)
     r = class_pass(cell, key, rows, lambda r: r.get("id") not in known
                    and adoptable(r, trees.get(r.get("host")), set_name, env.run))
     if r is None:
@@ -1774,7 +1782,9 @@ def passed_since(env, cell, key, hosts):
 
 def rows_since(env, host, cell, since):
     """(rows of CELL in HOST's ledger written since SINCE, this run's tree there), read now
-    (the Mac's mac.jsonl, and its Mac tree or checkout, for mac); (None, None) when they can't be read."""
+    (the Mac's mac.jsonl, and its Mac tree or checkout, for mac); (None, None) when they can't be read.
+    A host that isn't this run's is read through the copy another run of this tree has there: a
+    tree's copy is at one path on every host (copies.py: COPY_ROOT/ID)."""
     if host == "mac":
         from . import ledger, mac_ledger_file
         try:
@@ -1784,9 +1794,9 @@ def rows_since(env, host, cell, since):
             return rows, {"commit": mf["commit"], "dirty": mf["dirty"]}
         except Exception:   # noqa: BLE001 - nothing adopted: the layer runs
             return None, None
-    data = {"test2": env.copy_path(host).rstrip("/") + "/testvm/test2", "rows_of": {"cell": cell, "since": since},
-            "env": _host_env(env)}
     try:
+        copy = env.copy.get(host) or next(p for p in env.copy.values() if p)
+        data = {"test2": copy.rstrip("/") + "/testvm/test2", "rows_of": {"cell": cell, "since": since}, "env": _host_env(env)}
         r = env.io.script(host, HOST_SCRIPT, data, timeout=120)
     except Exception:   # noqa: BLE001 - nothing adopted: the layer runs
         return None, None

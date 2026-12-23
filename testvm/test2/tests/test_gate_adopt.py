@@ -283,7 +283,7 @@ class Read(unittest.TestCase):
             def script(self, host, script, data, timeout=None):
                 calls.append((host, data["test2"], data["rows_of"]))
                 return {"tree": dict(TREE), "rows_of": [row(LOOP, T1)]}
-        env = types.SimpleNamespace(io=IO(), copy_path=lambda h: "~/copy/X/", host_root="/x/test2", copy_root="/x/copy")
+        env = types.SimpleNamespace(io=IO(), copy={"chopin": "~/copy/X/"}, host_root="/x/test2", copy_root="/x/copy")
         self.assertEqual(gate.rows_since(env, "chopin", LOOP, T1), ([row(LOOP, T1)], TREE))
         self.assertEqual(calls, [("chopin", "~/copy/X/testvm/test2", {"cell": LOOP, "since": T1})])
         env.io.script = mock.Mock(side_effect=RuntimeError("ssh: no route"))

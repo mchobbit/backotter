@@ -666,6 +666,16 @@ mod linux {
             ),
             true,
         );
+        // The watch looks at the full pool: the flag, up since F6, goes up
+        // again after each look, and the second one began after the first.
+        for _ in 0..2 {
+            snap::lvm_live::HALT.store(false, Ordering::SeqCst);
+            let from = Instant::now();
+            while !snap::lvm_live::HALT.load(Ordering::SeqCst) {
+                assert!(from.elapsed() < Duration::from_secs(120), "no look");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         // A call the halt flag watches (rustic-bko's backup) is stopped.
         let halted = std::thread::scope(|s| {
             let argv = vec!["-c".to_string(), "exec sleep 60".to_string()];

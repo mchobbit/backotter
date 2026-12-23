@@ -464,6 +464,7 @@ mod tests {
     /// too: on a ZFS volume as one on its pool's disk, on a network block
     /// device said.  One in a file or in memory isn't.
     #[test]
+    #[allow(clippy::too_many_lines, reason = "each kind of device in turn")]
     fn on_no_disk_of_sysfs() {
         let t = bko_holt::testutil::TempDir::new("bkob-disks");
         let dir = |p: &str| std::fs::create_dir_all(t.path().join(p)).unwrap();

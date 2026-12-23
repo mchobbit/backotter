@@ -57,6 +57,16 @@ pub struct Disk {
     pub fss: Vec<Fs>,
 }
 
+/// What the pool of dataset DS is left out by: its GUID, or its name when
+/// `zpool` gave none.
+fn pool_id(facts: &Facts, ds: &str) -> LeftOutId {
+    let name = pool_of(ds).to_string();
+    match facts.pool_guids.get(&name).cloned() {
+        Some(guid) => LeftOutId::Pool { name, guid },
+        None => LeftOutId::Dataset(name),
+    }
+}
+
 /// The disks of FACTS that hold a file system the system mounts or fstab
 /// mounts at boot, each with its file systems, in kernel-name order; and
 /// the needed disks NEEDED (kernel name, why) among them, or added when
@@ -80,11 +90,7 @@ pub fn survey(facts: &Facts, needed: &[(String, String)], target: Option<&str>) 
             return;
         }
         let id = if fstype == "zfs" {
-            let name = pool_of(source).to_string();
-            Some(match facts.pool_guids.get(&name).cloned() {
-                Some(guid) => LeftOutId::Pool { name, guid },
-                None => LeftOutId::Dataset(name),
-            })
+            Some(pool_id(facts, source))
         } else {
             uuid.map(LeftOutId::Uuid)
         };

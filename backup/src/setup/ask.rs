@@ -1232,6 +1232,7 @@ mod tests {
         let disks = super::super::disks::survey(&facts, &needed, Some("u-sdc1"));
         let item = |id| Item {
             id,
+            path: None,
             why: "vda4 isn't in the backup".into(),
         };
         let mut f = file_answers(

@@ -33,7 +33,7 @@
 
 use super::sources::{LabelPool, label_pools, layout_pools, pool_of};
 use super::{Entry, Hint, Origin, Refusals, Setup, path_ok};
-use crate::config::LeftOutId;
+use crate::config::{LeftOut, LeftOutId};
 use bko_holt::json::Value;
 use bko_holt::parttable;
 use bko_holt::report::{human, system_mount};
@@ -69,6 +69,8 @@ pub struct Dev {
     /// Why the system needs it though nothing may have it mounted
     /// (`needed`): setup doesn't offer to leave it out.
     pub needed: Option<String>,
+    /// Where fstab has the system mount it by itself (no `noauto`).
+    pub fstab: Option<String>,
     /// Nothing bko-holt recognises is on it, though something may be
     /// (`unknown`): what it is said as in place of a type.
     pub unknown: Option<String>,
@@ -85,6 +87,17 @@ pub struct Dev {
     /// The other devices of the imported ZFS pool or the open LVM group it
     /// is in.
     pub with: Vec<String>,
+}
+
+impl Dev {
+    /// What bko-holt recognises on it, by its type and UUID.
+    pub fn holds(&self) -> Option<String> {
+        let ty = self.fstype.as_ref()?;
+        Some(match &self.uuid {
+            Some(u) => format!("{ty} {u}"),
+            None => ty.clone(),
+        })
+    }
 }
 
 /// Every device the layout describes: the disks, md arrays and
@@ -137,6 +150,7 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
                 .and_then(Value::as_u64),
             partuuid: s(&["uuid"]),
             needed: needed.get(d.get_str("name")?).cloned(),
+            fstab: fstab_path(layout, d.get_str("name")?),
             unknown: unknown(d, &pool_parts),
             disk: d.get_str("kind") == Some("disk")
                 && !l("links").iter().any(|l| l.starts_with("/dev/zvol/")),
@@ -160,6 +174,21 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
         })
     };
     all.iter().filter_map(one).collect()
+}
+
+/// Where fstab has the system mount device NAME by itself.
+fn fstab_path(layout: &Value, name: &str) -> Option<String> {
+    let waits = |e: &&Value| {
+        e.get_str("options")
+            .is_some_and(|o| o.split(',').any(|o| o == "noauto"))
+    };
+    layout
+        .arr_at(&["storage", "fstab"])
+        .iter()
+        .filter(|e| e.get_str("resolves_to") == Some(name) && !waits(e))
+        .filter_map(|e| e.get_str("file"))
+        .find(|f| f.starts_with('/'))
+        .map(str::to_string)
 }
 
 /// Every device the layout describes, each with the one it is a partition
@@ -382,6 +411,51 @@ fn started_from(layout: &Value, u: &str) -> bool {
         .any(|p| p.to_ascii_lowercase().contains(&named))
 }
 
+/// Why entry L, which names device D, doesn't cover it: its partition holds
+/// something else than setup saw (one that held nothing was formatted; an
+/// MBR's PARTUUIDs are numbers, which move when a partition is deleted), or
+/// the system has come to use it.  None: it is what setup left out.
+pub fn unlike(l: &LeftOut, d: &Dev) -> Option<String> {
+    let of_partition = match &l.id {
+        LeftOutId::Partuuid(p) => Some((p, None)),
+        LeftOutId::Held { partuuid, holds } => Some((partuuid, Some(holds))),
+        LeftOutId::Uuid(_) | LeftOutId::Dataset(_) | LeftOutId::Pool { .. } => None,
+    };
+    if let Some((p, then)) = of_partition.filter(|(_, then)| d.holds().as_ref() != *then) {
+        let then = then.map_or("nothing bko-holt recognises", String::as_str);
+        return Some(format!(
+            "isn't what setup left out as PARTUUID {p}, which held {then}"
+        ));
+    }
+    let seen = l.path.as_deref();
+    let why = match (&d.needed, &d.fstab) {
+        (Some(why), _) if !seen.is_some_and(system_mount) => why.clone(),
+        (None, Some(at)) if of_partition.is_some() && seen != Some(at) => {
+            format!("fstab has it at {at}")
+        }
+        _ => return None,
+    };
+    Some(format!("was left out by setup, but {why} now"))
+}
+
+/// What setup left out is what it saw (`unlike`): else it would be in no
+/// backup with a line at most.  Refusals go to R, but for a device that has
+/// one, which says what to do.
+pub fn changed(devs: &[Dev], setup: &Setup<'_>, r: &mut Refusals) {
+    for d in devs.iter().filter(|d| !setup.left_out_device(d)) {
+        let what = shown(d);
+        let Some(why) = setup.naming(d).find_map(|l| unlike(l, d)) else {
+            continue;
+        };
+        if !r.list.iter().any(|(_, t)| t.contains(&what)) {
+            r.add(
+                "uncovered",
+                format!("{what} {why}: run setup again, to back it up or to leave it out"),
+            );
+        }
+    }
+}
+
 /// What setup left out of DEVS, by kernel name: the devices it named, and
 /// what is open on them (a LUKS container left out closed, opened since);
 /// not one that something else needs (a container the system's own LVM
@@ -446,6 +520,7 @@ impl<'a> Out<'a> {
             .iter()
             .filter(|p| {
                 on_them(p)
+                    || setup.left_out_pool(&p.guid)
                     || p.imported
                         .as_ref()
                         .is_some_and(|n| setup.left_out_dataset(n))
@@ -474,6 +549,13 @@ impl<'a> Out<'a> {
         device
             .and_then(|n| self.devs.iter().find(|d| names(d, n)))
             .is_some_and(|d| self.devices.contains(&d.name))
+    }
+
+    /// Whether the system has come to use what is mounted at PATH, of it: at
+    /// one of its own mount points, where setup saw nothing it left out.
+    pub fn in_use(&self, path: &str) -> bool {
+        let seen = |l: &LeftOut| l.path.as_deref() == Some(path);
+        system_mount(path) && !self.setup.left_out.iter().any(seen)
     }
 
     /// Whether D, of it, is only there while something else of it is open or
@@ -558,7 +640,7 @@ fn same_fs_other_device(a: &Dev, b: &Dev) -> bool {
         && matches!((&a.member, &b.member), (Some(x), Some(y)) if x != y)
 }
 
-/// What setup leaves out what D holds by: its UUID; its partition's
+/// The entry setup leaves out what D holds by: its UUID; its partition's
 /// PARTUUID when it has none, or when a device that wouldn't be left out
 /// with it has the same one (a copy; a member of an array that runs).
 ///
@@ -566,7 +648,7 @@ fn same_fs_other_device(a: &Dev, b: &Dev) -> bool {
 ///
 /// Why setup can't leave it out: the system needs it, or it has no name of
 /// its own that lasts.
-pub(super) fn way_out(d: &Dev, devs: &[Dev]) -> Result<LeftOutId, String> {
+pub(super) fn way_out(d: &Dev, devs: &[Dev]) -> Result<LeftOut, String> {
     let same = |o: &Dev| o.name == d.name || same_fs_other_device(o, d);
     if let Some(why) = devs
         .iter()
@@ -589,9 +671,17 @@ pub(super) fn way_out(d: &Dev, devs: &[Dev]) -> Result<LeftOutId, String> {
             })
             .cloned()
     };
+    let partition = |partuuid| match d.holds() {
+        Some(holds) => LeftOutId::Held { partuuid, holds },
+        None => LeftOutId::Partuuid(partuuid),
+    };
     own(|x| x.uuid.as_ref(), &with)
         .map(LeftOutId::Uuid)
-        .or_else(|| own(|x| x.partuuid.as_ref(), &|o| o.name == d.name).map(LeftOutId::Partuuid))
+        .or_else(|| own(|x| x.partuuid.as_ref(), &|o| o.name == d.name).map(partition))
+        .map(|id| LeftOut {
+            id,
+            path: d.fstab.as_ref().or(d.mounted_at.first()).cloned(),
+        })
         .ok_or_else(|| "it has no UUID or PARTUUID of its own".to_string())
 }
 
@@ -767,7 +857,8 @@ pub fn pools(
 ) {
     let left_out = left_out(devs, setup);
     for p in label_pools(layout) {
-        if p.imported.is_some() || p.namesake {
+        let named = setup.left_out_pool(&p.guid);
+        if (p.imported.is_some() || p.namesake) && !named {
             continue;
         }
         let name = &p.name;
@@ -777,7 +868,7 @@ pub fn pools(
             continue;
         }
         let gone = !p.on.is_empty() && p.on.iter().all(|d| left_out.contains(d));
-        if gone || setup.left_out_dataset(name) {
+        if gone || named || setup.left_out_dataset(name) {
             said.push(format!(
                 "{what}: left out by setup: a restore doesn't bring it back"
             ));
@@ -795,7 +886,16 @@ pub fn pools(
             "import it (and mount what is in it) before the run",
             match line {
                 Some(at) => Err(format!("the system has it at {at}")),
-                None => Ok(LeftOutId::Dataset(name.clone())),
+                None => Ok(LeftOut {
+                    id: match p.guid.as_str() {
+                        "" => LeftOutId::Dataset(name.clone()),
+                        g => LeftOutId::Pool {
+                            name: name.clone(),
+                            guid: g.to_string(),
+                        },
+                    },
+                    path: None,
+                }),
             },
         );
     }
@@ -1125,7 +1225,7 @@ pub fn zfs(
 /// Why setup can't leave it out: it is the system's (at one of its own
 /// mount points, where ENTRIES has nothing else), or one under it is in the
 /// tree.
-fn dataset_way_out(d: &Dataset, entries: &[Entry]) -> Result<LeftOutId, String> {
+fn dataset_way_out(d: &Dataset, entries: &[Entry]) -> Result<LeftOut, String> {
     if system_mount(&d.mountpoint) && !entries.iter().any(|e| e.path == d.mountpoint) {
         return Err(format!("the system has it at {}", d.mountpoint));
     }
@@ -1137,14 +1237,16 @@ fn dataset_way_out(d: &Dataset, entries: &[Entry]) -> Result<LeftOutId, String> 
     });
     match under {
         Some(e) => Err(format!("{}, under it, is in the backup", e.source)),
-        None => Ok(LeftOutId::Dataset(d.name.clone())),
+        None => Ok(LeftOut {
+            id: LeftOutId::Dataset(d.name.clone()),
+            path: None,
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{LeftOut, LeftOutId};
     use bko_holt::json::parse as json;
 
     fn dev(name: &str, ty: &str, uuid: &str, mounted: bool) -> Dev {

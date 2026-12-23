@@ -191,6 +191,8 @@ pub fn pool_of(ds: &str) -> &str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LabelPool {
     pub name: String,
+    /// Empty: its label has none.
+    pub guid: String,
     /// The devices with its labels, by kernel name.
     pub on: Vec<String>,
     /// `zpool destroy` was the last thing done to it.
@@ -235,6 +237,7 @@ pub fn label_pools(layout: &Value) -> Vec<LabelPool> {
                 .map(|(n, _)| (*n).to_string());
             Some(LabelPool {
                 name: name.to_string(),
+                guid: g.unwrap_or_default(),
                 on: p
                     .arr_at(&["member_devices"])
                     .iter()

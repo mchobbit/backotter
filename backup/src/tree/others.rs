@@ -53,6 +53,8 @@ pub struct Facts {
     pub uuid_of: BTreeMap<String, String>,
     /// Each imported pool's vdevs, by kernel name.
     pub pools: BTreeMap<String, Vec<String>>,
+    /// Each imported pool's GUID.
+    pub pool_guids: BTreeMap<String, String>,
     /// The devices of each mounted btrfs or bcachefs on several, under the
     /// name of each of them (a mount names one).
     pub members: BTreeMap<String, Vec<String>>,
@@ -212,7 +214,8 @@ impl Judge<'_> {
             return;
         }
         let left = if fstype == "zfs" {
-            self.setup.left_out_dataset(source)
+            let guid = self.facts.pool_guids.get(pool_of(source));
+            self.setup.left_out_dataset(source) || guid.is_some_and(|g| self.setup.left_out_pool(g))
         } else {
             devs.iter()
                 .filter_map(|d| self.facts.uuid_of.get(d))
@@ -390,6 +393,32 @@ mod tests {
         assert!(refused[1].starts_with("/tank/a (zfs tank/a)"));
         assert!(refused[2].starts_with("/lv (ext4 /dev/mapper/vg-lv)"));
         assert!(refused[3].starts_with("fstab's /data (ext4 UUID=u-vdb2)"));
+    }
+
+    /// QA 22: a pool left out by its GUID is that one: another that has its
+    /// name since isn't.
+    #[test]
+    fn another_pool_of_a_left_out_pools_name() {
+        let recorded: BTreeSet<String> = ["vda".to_string()].into();
+        let lo = [LeftOut {
+            id: LeftOutId::Pool {
+                name: "tank".into(),
+                guid: "77".into(),
+            },
+            path: Some("/tank".into()),
+        }];
+        let setup = Setup {
+            left_out: &lo,
+            target_uuid: Some("u-sdc1"),
+        };
+        for (guid, left) in [(Some("77"), true), (Some("88"), false), (None, false)] {
+            let mut f = facts();
+            f.pool_guids
+                .extend(guid.map(|g| ("tank".to_string(), g.to_string())));
+            let (said, refused) = check(&recorded, &setup, &f);
+            let of = |v: &[String]| v.iter().any(|l| l.starts_with("/tank/a (zfs tank/a)"));
+            assert_eq!((of(&said), of(&refused)), (left, !left), "{guid:?}");
+        }
     }
 
     #[test]

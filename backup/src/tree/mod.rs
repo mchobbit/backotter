@@ -37,7 +37,7 @@ pub mod facts;
 #[cfg(target_os = "linux")]
 pub mod prepare;
 
-use crate::config::{Config, LeftOutId, Target};
+use crate::config::{Config, LeftOut, LeftOutId, Target};
 use crate::exit::{Exit, Stop};
 use bko_holt::json::Value;
 
@@ -113,7 +113,7 @@ pub struct Entry {
 /// What setup recorded that the tree's checks follow.
 #[derive(Debug, Clone, Copy)]
 pub struct Setup<'a> {
-    pub left_out: &'a [crate::config::LeftOut],
+    pub left_out: &'a [LeftOut],
     /// The local target's file system UUID.
     pub target_uuid: Option<&'a str>,
 }
@@ -136,18 +136,40 @@ impl<'a> Setup<'a> {
             .any(|l| matches!(&l.id, LeftOutId::Uuid(x) if x.eq_ignore_ascii_case(u)))
     }
 
-    /// Whether setup left out what device D holds, by its UUID or its
-    /// partition's PARTUUID, or the ZFS volume it is.
+    /// The entries that name device D: by its UUID, its partition's PARTUUID,
+    /// or for a ZFS vdev its pool's GUID.
+    pub fn naming<'d>(&self, d: &'d coverage::Dev) -> impl Iterator<Item = &'a LeftOut> + 'd
+    where
+        'a: 'd,
+    {
+        let same = |a: Option<&String>, b: &str| a.is_some_and(|a| a.eq_ignore_ascii_case(b));
+        self.left_out.iter().filter(move |l| match &l.id {
+            LeftOutId::Uuid(u) => same(d.uuid.as_ref(), u),
+            LeftOutId::Partuuid(p) | LeftOutId::Held { partuuid: p, .. } => {
+                same(d.partuuid.as_ref(), p)
+            }
+            LeftOutId::Pool { guid, .. } => {
+                d.fstype.as_deref() == Some("zfs_member") && same(d.uuid.as_ref(), guid)
+            }
+            LeftOutId::Dataset(_) => false,
+        })
+    }
+
+    /// Whether setup left out what device D holds: an entry names it, and it
+    /// is still what setup saw (`coverage::unlike`); or it is a ZFS volume
+    /// of a dataset that is left out.
     pub fn left_out_device(&self, d: &coverage::Dev) -> bool {
-        d.uuid.as_deref().is_some_and(|u| self.left_out_uuid(u))
+        self.naming(d).any(|l| coverage::unlike(l, d).is_none())
             || d.volume
                 .as_deref()
                 .is_some_and(|v| self.left_out_dataset(v))
-            || d.partuuid.as_deref().is_some_and(|u| {
-                self.left_out
-                    .iter()
-                    .any(|l| matches!(&l.id, LeftOutId::Partuuid(x) if x.eq_ignore_ascii_case(u)))
-            })
+    }
+
+    /// Whether setup left out the ZFS pool with GUID G.
+    pub fn left_out_pool(&self, g: &str) -> bool {
+        self.left_out
+            .iter()
+            .any(|l| matches!(&l.id, LeftOutId::Pool { guid, .. } if guid == g))
     }
 
     /// Whether setup left out dataset DS, or a dataset it is under.
@@ -159,7 +181,10 @@ impl<'a> Setup<'a> {
                         .strip_prefix(x.as_str())
                         .is_some_and(|r| r.starts_with('/'))
             }
-            LeftOutId::Uuid(_) | LeftOutId::Partuuid(_) => false,
+            LeftOutId::Uuid(_)
+            | LeftOutId::Partuuid(_)
+            | LeftOutId::Held { .. }
+            | LeftOutId::Pool { .. } => false,
         })
     }
 
@@ -170,8 +195,11 @@ impl<'a> Setup<'a> {
             .map(|l| {
                 let what = match &l.id {
                     LeftOutId::Uuid(u) => format!("the file system with UUID {u}"),
-                    LeftOutId::Partuuid(u) => format!("the partition with PARTUUID {u}"),
+                    LeftOutId::Partuuid(u) | LeftOutId::Held { partuuid: u, .. } => {
+                        format!("the partition with PARTUUID {u}")
+                    }
                     LeftOutId::Dataset(d) => format!("ZFS dataset {d}"),
+                    LeftOutId::Pool { name, .. } => format!("ZFS pool {name}"),
                 };
                 match &l.path {
                     Some(p) => format!("{what} ({p}) is left out: a restore doesn't bring it back"),
@@ -196,6 +224,8 @@ pub struct Refusals {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     pub id: LeftOutId,
+    /// Where it is mounted, or fstab has it.
+    pub path: Option<String>,
     /// What it is and why it isn't in the backup.
     pub why: String,
 }
@@ -204,8 +234,11 @@ impl Item {
     /// Whether answer entry E names it (a UUID in any case).
     pub fn named(&self, e: &str) -> bool {
         match &self.id {
-            LeftOutId::Uuid(x) | LeftOutId::Partuuid(x) => e.eq_ignore_ascii_case(x),
+            LeftOutId::Uuid(x) | LeftOutId::Partuuid(x) | LeftOutId::Held { partuuid: x, .. } => {
+                e.eq_ignore_ascii_case(x)
+            }
             LeftOutId::Dataset(x) => e == x,
+            LeftOutId::Pool { name, guid } => e == name || e == guid,
         }
     }
 }
@@ -225,25 +258,29 @@ impl Refusals {
         code: &'static str,
         why: String,
         todo: &str,
-        way_out: Result<LeftOutId, String>,
+        way_out: Result<LeftOut, String>,
     ) {
         let first = |then: &str| match todo {
             "" => String::new(),
             t => format!("{t}{then}"),
         };
         match way_out {
-            Ok(id) => {
+            Ok(LeftOut { id, path }) => {
                 // The other names are in WHY.
                 let by = match &id {
-                    LeftOutId::Partuuid(u) => format!(" (PARTUUID {u})"),
-                    LeftOutId::Uuid(_) | LeftOutId::Dataset(_) => String::new(),
+                    LeftOutId::Partuuid(u) | LeftOutId::Held { partuuid: u, .. } => {
+                        format!(" (PARTUUID {u})")
+                    }
+                    LeftOutId::Uuid(_) | LeftOutId::Dataset(_) | LeftOutId::Pool { .. } => {
+                        String::new()
+                    }
                 };
                 self.add(
                     code,
                     format!("{why}: {}leave it out with setup{by}", first(", or ")),
                 );
                 if !self.items.iter().any(|i| i.id == id) {
-                    self.items.push(Item { id, why });
+                    self.items.push(Item { id, path, why });
                 }
             }
             Err(no) => self.add(
@@ -344,7 +381,7 @@ fn judge(layout: &Value, setup: &Setup<'_>) -> Result<(Plan, Refusals), Stop> {
     }
     let devs = coverage::devices(layout);
     let out = coverage::Out::of(layout, &devs, setup);
-    let dropped = drop_left_out(&mut entries, &out, &mut said);
+    let dropped = drop_left_out(&mut entries, &out, &mut said, &mut r);
     coverage::target(&devs, setup, &mut r);
     coverage::filesystems(&devs, &entries, setup, &mut said, &mut r);
     coverage::unrecognised(&devs, &entries, setup, &mut said, &mut r);
@@ -354,6 +391,7 @@ fn judge(layout: &Value, setup: &Setup<'_>) -> Result<(Plan, Refusals), Stop> {
     let mut datasets = coverage::datasets(layout);
     datasets.retain(|d| !out.dataset(&d.name) || setup.left_out_dataset(&d.name));
     coverage::zfs(&datasets, &mut entries, setup, &dropped, &mut said, &mut r);
+    coverage::changed(&devs, setup, &mut r);
     said.extend(restorable::warnings(layout));
     let refused = unrestorable(layout, setup).list;
     said.extend(refused.into_iter().map(|(_, t)| t));
@@ -363,12 +401,14 @@ fn judge(layout: &Value, setup: &Setup<'_>) -> Result<(Plan, Refusals), Stop> {
 /// The entries setup left out (by their file system's device, or their
 /// dataset or one it is under) taken out of ENTRIES, each said: they
 /// aren't backed up, as the result's left-out lines say.  `/` stays (it
-/// can't be left out; setup records its disk).  Returns the datasets taken
-/// out, which `coverage::zfs` doesn't say again.
+/// can't be left out; setup records its disk).  One the system has come to
+/// use is refused, in R.  Returns the datasets taken out, which
+/// `coverage::zfs` doesn't say again.
 fn drop_left_out(
     entries: &mut Vec<Entry>,
     out: &coverage::Out<'_>,
     said: &mut Vec<String>,
+    r: &mut Refusals,
 ) -> std::collections::BTreeSet<String> {
     let mut dropped = std::collections::BTreeSet::new();
     entries.retain(|e| {
@@ -379,17 +419,25 @@ fn drop_left_out(
             Origin::Hint(h) | Origin::Unmounted(h) => Some(h.device.as_str()),
             Origin::Live { .. } | Origin::View(_) | Origin::Nested(_) => None,
         });
-        let out = out.mount(Some(&e.fstype), Some(&e.source), dev);
-        if out {
-            said.push(format!(
-                "{} ({} {}): left out by setup: not in the backup, and a restore doesn't bring it back",
-                e.path, e.fstype, e.source
-            ));
-            if e.fstype == "zfs" {
-                dropped.insert(e.source.clone());
-            }
+        if !out.mount(Some(&e.fstype), Some(&e.source), dev) {
+            return true;
         }
-        !out
+        let what = format!("{} ({} {})", e.path, e.fstype, e.source);
+        if out.in_use(&e.path) {
+            r.add(
+                "uncovered",
+                format!(
+                    "{what} is in what setup left out, but the system uses it now: run setup again, to back it up"
+                ),
+            );
+        }
+        said.push(format!(
+            "{what}: left out by setup: not in the backup, and a restore doesn't bring it back"
+        ));
+        if e.fstype == "zfs" {
+            dropped.insert(e.source.clone());
+        }
+        false
     });
     dropped
 }
@@ -540,20 +588,22 @@ pub(crate) mod tests {
         ];
         add(&mut l, PARTS, &format!("[{}]", parts.join(",")));
         let uuid = |u: &str| LeftOutId::Uuid(u.into());
-        let partuuid =
-            |n: u32| LeftOutId::Partuuid(format!("bc000000-0000-4000-8000-0000000000{n}"));
+        let held = |n: u32, holds: &str| LeftOutId::Held {
+            partuuid: format!("bc000000-0000-4000-8000-0000000000{n}"),
+            holds: holds.into(),
+        };
         let items = uncovered(&l, &NONE).unwrap();
         let ids: Vec<LeftOutId> = items.iter().map(|i| i.id.clone()).collect();
         assert_eq!(
             ids,
             [
                 uuid("01D8"),
-                partuuid(22),
-                partuuid(23),
-                partuuid(24),
+                held(22, &format!("ext4 {root}")),
+                held(23, "ext4 e-1"),
+                held(24, "ext4 e-1"),
                 uuid("l-1"),
                 uuid("md-1"),
-                partuuid(29)
+                held(29, "linux_raid_member md-2")
             ]
         );
         assert!(
@@ -656,6 +706,17 @@ pub(crate) mod tests {
             );
             assert_eq!(p.said.len(), 1, "{:?}", p.said);
             assert!(p.said[0].contains("left out by setup"), "{:?}", p.said);
+            // The system has come to use what is in it.
+            if mounted {
+                let l = l.pretty().replace("/private\"", "/home\"");
+                let l = bko_holt::json::parse(&l).unwrap();
+                let s = plan(&l, &view).unwrap_err();
+                assert_eq!((s.exit, s.code), (Exit::Refused, "uncovered"));
+                assert_eq!(
+                    s.text,
+                    "/home (btrfs /dev/mapper/home) is in what setup left out, but the system uses it now: run setup again, to back it up"
+                );
+            }
         }
     }
 
@@ -722,6 +783,68 @@ pub(crate) mod tests {
                 "{items:?}"
             );
         }
+    }
+
+    /// QA 22, 2: a pool is left out by its GUID too: another one that is
+    /// later given its name is in the backup, or refused, by itself.
+    #[test]
+    fn another_pool_of_a_left_out_pools_name() {
+        let with = |guid: &str, imported: bool| {
+            let mut l = corpus("chimera-zfs");
+            let member =
+                format!(r#"{{"type": "zfs_member", "usage": "filesystem", "uuid": "{guid}"}}"#);
+            add(&mut l, PARTS, &format!("[{}]", part(21, DATA, &member, "")));
+            let zfs = |k: &'static [&'static str]| [&["storage", "zfs"], k].concat();
+            let labels = zfs(&["pools_from_labels"]);
+            add(
+                &mut l,
+                &labels,
+                &format!("[{}]", label("tank", guid, 1, "vda21")),
+            );
+            if imported {
+                add(
+                    &mut l,
+                    &zfs(&["tools", "imported_pools"]),
+                    &format!(r#"[{{"name": "tank", "properties": {{"guid": "{guid}"}}}}]"#),
+                );
+                add(
+                    &mut l,
+                    &zfs(&["tools", "datasets"]),
+                    r#"[{"name": "tank", "type": "filesystem", "mountpoint": "/srv", "canmount": "on", "mounted": "yes"}]"#,
+                );
+                add(
+                    &mut l,
+                    &["storage", "backup_sources"],
+                    r#"[{"path": "/srv", "from": "/srv", "source": "tank", "device": null, "fstype": "zfs", "subvol": null}]"#,
+                );
+            }
+            l
+        };
+        let lo = leave_all_out(&with("77", false));
+        let view = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        let srv = |p: &Plan| p.entries.iter().any(|e| e.path == "/srv");
+        // The same one, imported during a run or not.
+        for imported in [false, true] {
+            let p = plan(&with("77", imported), &view).unwrap();
+            assert!(!srv(&p) && p.said.iter().any(|l| l.contains("left out by setup")));
+        }
+        let p = plan(&with("88", true), &view).unwrap();
+        assert!(srv(&p), "{:?}", p.said);
+        assert!(
+            !p.said.iter().any(|l| l.contains("left out")),
+            "{:?}",
+            p.said
+        );
+        let s = plan(&with("88", false), &view).unwrap_err();
+        assert!(
+            s.text
+                .starts_with("ZFS pool tank (on vda21) isn't imported"),
+            "{}",
+            s.text
+        );
     }
 
     /// QA 9: a run says what the dump warns of and what load would refuse
@@ -1066,6 +1189,171 @@ pub(crate) mod tests {
         );
     }
 
+    /// L with partition DEV of it mounted at AT by the system.
+    fn system_mounts(l: &mut Value, dev: &str, ty: &str, at: &str) {
+        if let Some(Value::Arr(parts)) = l.at_mut(PARTS) {
+            for p in parts.iter_mut().filter(|p| p.get_str("name") == Some(dev)) {
+                p.put("mounted_at", Value::Arr(vec![Value::Str(at.into())]));
+            }
+        }
+        let list = |k: &'static str| ["storage", k];
+        let source = format!(
+            r#"[{{"path": "{at}", "from": "{at}", "source": "/dev/{dev}", "device": "{dev}", "fstype": "{ty}", "subvol": null}}]"#
+        );
+        add(l, &list("backup_sources"), &source);
+        let mount = format!(
+            r#"[{{"target": "{at}", "source": "/dev/{dev}", "fstype": "{ty}", "device": "{dev}", "root": "/", "options": "rw"}}]"#
+        );
+        add(l, &list("mounts"), &mount);
+        let line = format!(
+            r#"[{{"spec": "/dev/{dev}", "file": "{at}", "type": "{ty}", "options": "defaults", "resolves_to": "{dev}"}}]"#
+        );
+        add(l, &list("fstab"), &line);
+    }
+
+    /// What setup would write for all of L that no backup has.
+    fn leave_all_out(l: &Value) -> Vec<LeftOut> {
+        let one = |i: Item| LeftOut {
+            id: i.id,
+            path: i.path,
+        };
+        uncovered(l, &NONE).unwrap().into_iter().map(one).collect()
+    }
+
+    /// QA 22, 10: on an MBR disk the kernel names a logical partition anew
+    /// when one before it is deleted, and PARTUUIDs are such numbers: with
+    /// the unformatted sda5 that setup left out deleted, /home's sda6 is
+    /// sda5.  /home doesn't drop out of the backup: the run stops.
+    #[test]
+    fn a_partition_renumbered_onto_a_left_out_one() {
+        let p = |n: u32, content: &str| {
+            format!(
+                r#"[{{"name": "vda{n}", "path": "/dev/vda{n}", "number": {n}, "type": "0x83", "uuid": "bc000001-{n:02x}",
+                     "links": [], "size_bytes": 1073741824, "start_lba": {}, "sectors": 2097152, "holders": [], "slaves": [],
+                     "mounted_at": [], "content": {content}}}]"#,
+                40_000_000 + n * 2_100_000
+            )
+        };
+        let home = |n: u32| p(n, &fs("ext4", "home-1"));
+        let with = |parts: &[String], dev: &str| {
+            let mut l = corpus("pclinuxos-bios");
+            for x in parts {
+                add(&mut l, PARTS, x);
+            }
+            system_mounts(&mut l, dev, "ext4", "/home");
+            l
+        };
+        let before = with(&[p(5, "null"), home(6)], "vda6");
+        let lo = leave_all_out(&before);
+        assert_eq!(lo[0].id, LeftOutId::Partuuid("bc000001-05".into()));
+        let view = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        let in_tree = |p: &Plan| p.entries.iter().any(|e| e.path == "/home");
+        assert!(in_tree(&plan(&before, &view).unwrap()));
+        let after = with(&[home(5)], "vda5");
+        assert!(in_tree(&plan(&after, &NONE).unwrap()));
+        let s = plan(&after, &view).unwrap_err();
+        assert_eq!((s.exit, s.code), (Exit::Refused, "uncovered"));
+        assert_eq!(
+            s.text,
+            "vda5 (ext4, UUID home-1) isn't what setup left out as PARTUUID bc000001-05, which held nothing bko-holt recognises: run setup again, to back it up or to leave it out"
+        );
+    }
+
+    /// QA 22, 10: a left-out entry covers what setup saw, not what comes to
+    /// be there: a partition that holds something else since, or that the
+    /// system has come to use, stops the run.  Somebody's own mount of it (a
+    /// file manager's) doesn't.
+    #[test]
+    fn a_left_out_partition_put_to_use() {
+        let with = |content: &str| {
+            let mut l = corpus("debian13-4kn");
+            // Another with the same UUID: only a PARTUUID tells them apart.
+            let copy = part(22, DATA, &fs("ext4", "e-1"), "");
+            let p = part(21, DATA, content, "");
+            add(&mut l, PARTS, &format!("[{p},{copy}]"));
+            l
+        };
+        let mounted = |content: &str, ty: &str, at: &str| {
+            let mut l = with(content);
+            system_mounts(&mut l, "vda21", ty, at);
+            l
+        };
+        let (none, ext4, other) = ("null", fs("ext4", "e-1"), fs("xfs", "x-1"));
+        for (then, now, refused) in [
+            // Nothing bko-holt recognised on it when setup saw it.
+            (with(none), with(none), None),
+            (with(none), with(&other), Some("nothing mounts it")),
+            (
+                with(none),
+                mounted(&other, "xfs", "/usr"),
+                Some("which held nothing"),
+            ),
+            (
+                with(none),
+                mounted(&other, "xfs", "/srv"),
+                Some("which held nothing"),
+            ),
+            (
+                with(none),
+                mounted(none, "reiserfs", "/srv"),
+                Some("but fstab has it at /srv now"),
+            ),
+            (
+                with(none),
+                mounted(none, "reiserfs", "/var"),
+                Some("but the system has it at /var now"),
+            ),
+            // Mounted and known to be: left out where setup saw it.
+            (
+                mounted(none, "reiserfs", "/srv"),
+                mounted(none, "reiserfs", "/srv"),
+                None,
+            ),
+            // A copy.
+            (with(&ext4), with(&ext4), None),
+            (with(&ext4), with(&other), Some("nothing mounts it")),
+            (
+                with(&ext4),
+                mounted(&other, "xfs", "/srv"),
+                Some("which held ext4 e-1"),
+            ),
+            (
+                with(&ext4),
+                mounted(&ext4, "ext4", "/srv"),
+                Some("but fstab has it at /srv now"),
+            ),
+            // One with a UUID of its own.
+            (with(&other), with(&other), None),
+            (with(&other), mounted(&other, "xfs", "/srv"), None),
+            (
+                with(&other),
+                mounted(&other, "xfs", "/home"),
+                Some("but the system has it at /home now"),
+            ),
+        ] {
+            let lo = leave_all_out(&then);
+            let view = Setup {
+                left_out: &lo,
+                target_uuid: None,
+            };
+            let got = plan(&now, &view);
+            match (&got, refused) {
+                (Ok(_), None) => {}
+                (Err(s), Some(why)) => {
+                    assert!(
+                        s.text.contains(why) && s.text.contains("setup"),
+                        "{}",
+                        s.text
+                    );
+                }
+                _ => panic!("{refused:?}: {got:?}"),
+            }
+        }
+    }
+
     /// Label record of pool NAME with GUID on partition DEV, in STATE.
     fn label(name: &str, guid: &str, state: u32, dev: &str) -> String {
         format!(
@@ -1115,7 +1403,8 @@ pub(crate) mod tests {
                 .into_iter()
                 .map(|i| i.id)
                 .collect();
-            assert_eq!(ids, [LeftOutId::Dataset("tank".into())]);
+            let (name, guid) = ("tank".into(), "77".into());
+            assert_eq!(ids, [LeftOutId::Pool { name, guid }]);
             let lo = left(ids);
             let view = Setup {
                 left_out: &lo,
@@ -1395,7 +1684,7 @@ pub(crate) mod tests {
         let lo = [
             LeftOut {
                 id: LeftOutId::Dataset("zroot/home".into()),
-                path: None,
+                path: Some("/home".into()),
             },
             LeftOut {
                 id: LeftOutId::Uuid(esp.to_lowercase()),

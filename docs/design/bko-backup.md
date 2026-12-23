@@ -445,8 +445,9 @@ root).*  Where this section left it open:
   only its crontabs).
 - Disks: recorded by serial; one with none by its kernel name, said
   (names can change between boots).  Removable and USB disks are said,
-  never offered.  A ZFS pool is left out by its name (`left_out`'s
-  dataset form); a file system without a UUID can't be left out (record
+  never offered.  A ZFS pool is left out by its GUID (`left_out`'s
+  `dataset` form, its name, with a `guid`: another pool may have its name
+  later); a file system without a UUID can't be left out (record
   its disk), nor one that is also on a disk the system needs (a pool, LV
   or md array across both).  The devices of a mounted btrfs or bcachefs
   are sysfs's (its mount names one).  An answers file must answer every
@@ -455,10 +456,17 @@ root).*  Where this section left it open:
 - What is on a recorded disk and in no backup (`tree::uncovered`: the
   coverage check's refusals that have a way out) is left out by a name
   that lasts: a file system's or container's UUID; its partition's
-  PARTUUID (`left_out`'s `partuuid` form) when it has none, or when a
+  PARTUUID (`left_out`'s `partuuid` form, with the type and UUID it holds
+  in `holds`) when it has none, or when a
   device that stays has the same one (a copy; an md member its array no
-  longer uses, whose UUID is the array's); a dataset's or pool's name.  An
-  answers file's `disks.leave_out` takes the same names.  What is open on
+  longer uses, whose UUID is the array's); a dataset's name; a pool's GUID
+  and name.  An
+  answers file's `disks.leave_out` takes the same names.  An entry covers
+  only what setup saw, so a run is refused, naming setup, when a partition
+  left out by PARTUUID holds something else (it was formatted since; an
+  MBR's PARTUUIDs are numbers, which move when a partition is deleted) or
+  is in fstab at another place, and when the system has come to have
+  something left out at one of its own mount points.  What is open on
   a left-out container is left out with it (LVM volumes, a pool), so a LUKS
   volume left out closed doesn't stop a run made while it is open; not once
   something that stays reaches over it too.  Not offered, the refusal
@@ -2703,8 +2711,8 @@ tests/tree_root.rs).*  Where this spec left it open:
   that are reached (openSUSE's `@`), Timeshift's snapshots (load doesn't
   make them) and `/.bko-backup-snap`.  Setup's left-out list is honoured
   on the recorded disks too (by UUID or PARTUUID, with what is open on
-  it, or a dataset and those under it): a mounted one is taken out of the
-  tree, every one said in the result.
+  it, a dataset and those under it, or a pool by GUID): a mounted one is
+  taken out of the tree, every one said in the result.
 - Other disks: USB and SD disks count as removable; a disk fstab names
   without `nofail` (or `noauto`) is internal whatever sysfs says; a mounted
   file system on a removable disk is said, not in the backup.

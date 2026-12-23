@@ -71,17 +71,21 @@ pub enum LeftOutId {
     /// A file system, by its UUID (or a LUKS container, an md member, an
     /// LVM physical volume, by its own).
     Uuid(String),
-    /// What a partition holds, by its PARTUUID: it has no UUID, or one
-    /// another device has too.
+    /// A partition with nothing bko-holt recognises on it, by its PARTUUID.
     Partuuid(String),
+    /// What a partition holds (HOLDS: its type and UUID, as setup saw it),
+    /// by its PARTUUID: it has no UUID, or one another device has too.
+    Held { partuuid: String, holds: String },
     /// A ZFS dataset, by name (it has no file system UUID).
     Dataset(String),
+    /// A ZFS pool, by its GUID; its name is for people.
+    Pool { name: String, guid: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LeftOut {
     pub id: LeftOutId,
-    /// Where setup saw it mounted, for the results to say.
+    /// Where setup saw it mounted, or fstab had it, for the results to say.
     pub path: Option<String>,
 }
 
@@ -307,7 +311,13 @@ impl Config {
                 let o = match &l.id {
                     LeftOutId::Uuid(u) => Obj::new().set("uuid", u.as_str()),
                     LeftOutId::Partuuid(u) => Obj::new().set("partuuid", u.as_str()),
+                    LeftOutId::Held { partuuid, holds } => Obj::new()
+                        .set("partuuid", partuuid.as_str())
+                        .set("holds", holds.as_str()),
                     LeftOutId::Dataset(d) => Obj::new().set("dataset", d.as_str()),
+                    LeftOutId::Pool { name, guid } => Obj::new()
+                        .set("dataset", name.as_str())
+                        .set("guid", guid.as_str()),
                 };
                 o.set_some("path", l.path.as_deref()).build()
             })
@@ -504,17 +514,39 @@ pub fn rest_url_ok(url: &str, password_ok: bool) -> Result<(), String> {
 }
 
 fn left_out(v: &Value, at: &str) -> Result<LeftOut, String> {
-    keys(v, at, &["uuid", "partuuid", "dataset", "path"])?;
+    keys(
+        v,
+        at,
+        &["uuid", "partuuid", "holds", "dataset", "guid", "path"],
+    )?;
+    let more = |k: &str| v.get(k).map(|_| string(v, k, at)).transpose();
     let id = match (v.get("uuid"), v.get("partuuid"), v.get("dataset")) {
         (Some(_), None, None) => LeftOutId::Uuid(string(v, "uuid", at)?),
-        (None, Some(_), None) => LeftOutId::Partuuid(string(v, "partuuid", at)?),
-        (None, None, Some(_)) => LeftOutId::Dataset(string(v, "dataset", at)?),
+        (None, Some(_), None) => {
+            let partuuid = string(v, "partuuid", at)?;
+            match more("holds")? {
+                Some(holds) => LeftOutId::Held { partuuid, holds },
+                None => LeftOutId::Partuuid(partuuid),
+            }
+        }
+        (None, None, Some(_)) => {
+            let name = string(v, "dataset", at)?;
+            match more("guid")? {
+                Some(guid) => LeftOutId::Pool { name, guid },
+                None => LeftOutId::Dataset(name),
+            }
+        }
         _ => {
             return Err(format!(
                 "{at}: a uuid, a partuuid or a dataset, one of them"
             ));
         }
     };
+    for (k, of) in [("holds", "partuuid"), ("guid", "dataset")] {
+        if v.get(k).is_some() && v.get(of).is_none() {
+            return Err(format!("{at}: {k} without {of}"));
+        }
+    }
     let path = match v.get("path") {
         None => None,
         Some(_) => Some(string(v, "path", at)?),
@@ -737,7 +769,8 @@ pub(crate) mod tests {
                 "target": {{"kind": "rest", "url": "rest:https://m@backup.lan:8000/0f1e2d3c"}},
                 "repository_id": "{REPO_ID}", "disks": ["S1", "QM00001"],
                 "left_out": [{{"uuid": "ABCD-1234", "path": "/srv"}}, {{"dataset": "tank/scratch"}},
-                             {{"partuuid": "bc000001-03"}}],
+                             {{"partuuid": "bc000001-03"}}, {{"partuuid": "bc000001-05", "holds": "ext4 e-1"}},
+                             {{"dataset": "tank", "guid": "77"}}],
                 "excludes": ["/var/tmp/big", "/home/m/.cache"],
                 "hooks": [{{"name": "pg", "pre": ["/usr/bin/pg_dumpall", "-f", "/var/backups/pg.sql"],
                             "covers": ["postgresql.service"], "on_fail": "warn"}},
@@ -776,6 +809,11 @@ pub(crate) mod tests {
         assert_eq!(c.left_out[1].id, LeftOutId::Dataset("tank/scratch".into()));
         assert_eq!(c.left_out[0].path.as_deref(), Some("/srv"));
         assert_eq!(c.left_out[2].id, LeftOutId::Partuuid("bc000001-03".into()));
+        let holds =
+            |l: &LeftOut| matches!(&l.id, LeftOutId::Held { holds, .. } if holds == "ext4 e-1");
+        assert!(holds(&c.left_out[3]), "{:?}", c.left_out[3]);
+        let guid = |l: &LeftOut| matches!(&l.id, LeftOutId::Pool { guid, .. } if guid == "77");
+        assert!(guid(&c.left_out[4]), "{:?}", c.left_out[4]);
         assert_eq!(c.hooks[0].timeout_s, HOOK_TIMEOUT_DEFAULT);
         assert_eq!(c.hooks[0].on_fail, OnFail::Warn);
         assert_eq!(c.hooks[0].post, None);
@@ -874,6 +912,14 @@ pub(crate) mod tests {
                 "one of them",
             ),
             (with(r#""left_out": [{"path": "/srv"}]"#), "one of them"),
+            (
+                with(r#""left_out": [{"uuid": "a", "holds": "ext4"}]"#),
+                "holds without partuuid",
+            ),
+            (
+                with(r#""left_out": [{"partuuid": "a", "guid": "7"}]"#),
+                "guid without dataset",
+            ),
             (with(r#""excludes": ["var/tmp"]"#), "plain form"),
             (with(r#""excludes": ["/"]"#), "plain form"),
             (with(r#""excludes": ["/var/../etc"]"#), "plain form"),

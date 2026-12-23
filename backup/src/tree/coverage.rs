@@ -394,8 +394,11 @@ pub(super) fn way_out(d: &Dev, devs: &[Dev]) -> Result<LeftOutId, String> {
     own(|x| x.uuid.as_ref(), &with)
         .map(LeftOutId::Uuid)
         .or_else(|| own(|x| x.partuuid.as_ref(), &|o| o.name == d.name).map(LeftOutId::Partuuid))
-        .ok_or_else(|| "it has no UUID or PARTUUID of its own".to_string())
+        .ok_or_else(|| NO_NAME.to_string())
 }
+
+/// Why setup can't leave out what has no name (`way_out`).
+const NO_NAME: &str = "it has no UUID or PARTUUID of its own";
 
 /// Whether an entry reads D through the dump's hint.
 fn hinted(d: &Dev, entries: &[Entry]) -> bool {
@@ -645,21 +648,46 @@ fn hidden_at(d: &Dev, devs: &[Dev], entries: &[Entry]) -> Option<String> {
 
 /// Every one of ENTRIES is at a path the layout can name: one that isn't
 /// UTF-8 has U+FFFD in the dump (`exact`), another path.  Refusals go to R.
-pub fn named(entries: &[Entry], r: &mut Refusals) {
-    for e in entries {
+pub fn named(entries: &[Entry], devs: &[Dev], r: &mut Refusals) {
+    let unnamed = |e: &Entry| -> Option<String> {
         let from = match &e.origin {
             Origin::Live { from } => from.as_str(),
             _ => "",
         };
-        if let Some(p) = [e.path.as_str(), from].into_iter().find(|p| !exact(p)) {
-            r.add(
-                "uncovered",
-                format!(
-                    "{} ({}): its mount point {p} isn't UTF-8, which the layout can't name, so a restore would put its files elsewhere: mount it at another path, or leave it out with setup",
-                    e.source, e.fstype
+        let p = [e.path.as_str(), from].into_iter().find(|p| !exact(p))?;
+        Some(p.to_string())
+    };
+    let dev = |e: &Entry| devs.iter().find(|d| e.device.as_ref() == Some(&d.name));
+    let rest: Vec<Entry> = entries
+        .iter()
+        .filter(|e| unnamed(e).is_none())
+        .cloned()
+        .collect();
+    for e in entries {
+        let Some(p) = unnamed(e) else {
+            continue;
+        };
+        let by = match dev(e) {
+            _ if e.fstype == "zfs" => dataset_way_out(&e.source, &e.path, &rest),
+            None => Err(NO_NAME.to_string()),
+            // What is mounted of it elsewhere would go with it.
+            Some(d) => rest
+                .iter()
+                .find(|o| dev(o).is_some_and(|x| x.name == d.name || same_fs_other_device(x, d)))
+                .map_or_else(
+                    || way_out(d, devs),
+                    |o| Err(format!("it is in the backup at {} too", o.path)),
                 ),
-            );
-        }
+        };
+        r.uncovered(
+            "uncovered",
+            format!(
+                "{} ({}): its mount point {p} isn't UTF-8, which the layout can't name, so a restore would put its files elsewhere",
+                e.source, e.fstype
+            ),
+            "mount it at another path",
+            by,
+        );
     }
 }
 
@@ -937,31 +965,36 @@ pub fn zfs(
         super::sources::sort_parents_first(entries);
     }
     for (code, d, why, todo) in refused {
-        r.uncovered(code, why, todo, dataset_way_out(d, entries));
+        r.uncovered(
+            code,
+            why,
+            todo,
+            dataset_way_out(&d.name, &d.mountpoint, entries),
+        );
     }
 }
 
-/// What setup leaves dataset D out by: its name, which takes what is under
-/// it too.
+/// What setup leaves the dataset NAME out by: its name, which takes what is
+/// under it too.
 ///
 /// # Errors
 ///
-/// Why setup can't leave it out: it is the system's (at one of its own
-/// mount points, where ENTRIES has nothing else), or one under it is in the
-/// tree.
-fn dataset_way_out(d: &Dataset, entries: &[Entry]) -> Result<LeftOutId, String> {
-    if system_mount(&d.mountpoint) && !entries.iter().any(|e| e.path == d.mountpoint) {
-        return Err(format!("the system has it at {}", d.mountpoint));
+/// Why setup can't leave it out: it is the system's (AT, its mount point, is
+/// one of the system's own, where ENTRIES has nothing else), or one under it
+/// is in the tree.
+fn dataset_way_out(name: &str, at: &str, entries: &[Entry]) -> Result<LeftOutId, String> {
+    if system_mount(at) && !entries.iter().any(|e| e.path == at) {
+        return Err(format!("the system has it at {at}"));
     }
     let under = entries.iter().find(|e| {
         e.fstype == "zfs"
             && e.source
-                .strip_prefix(d.name.as_str())
+                .strip_prefix(name)
                 .is_some_and(|x| x.starts_with('/'))
     });
     match under {
         Some(e) => Err(format!("{}, under it, is in the backup", e.source)),
-        None => Ok(LeftOutId::Dataset(d.name.clone())),
+        None => Ok(LeftOutId::Dataset(name.to_string())),
     }
 }
 
@@ -1412,6 +1445,31 @@ mod tests {
                 "mount it before the run, or leave it out with setup",
             ]
         );
+    }
+
+    /// A dataset mounted at a path that isn't UTF-8 goes by its name, with
+    /// what is under it, unless that is in the backup.
+    #[test]
+    fn a_dataset_at_a_path_that_cant_be_named() {
+        let zfs = |ds: &str, path: &str| Entry {
+            fstype: "zfs".into(),
+            source: ds.into(),
+            ..entry(path, Origin::Live { from: path.into() }, None)
+        };
+        let ids = |entries: &[Entry]| {
+            let mut r = Refusals::default();
+            named(entries, &[], &mut r);
+            let ids: Vec<LeftOutId> = r.items.into_iter().map(|i| i.id).collect();
+            (r.list.len(), ids)
+        };
+        let all = [
+            zfs("my tank/a", "/mnt/caf\u{fffd}"),
+            zfs("my tank/a/b", "/mnt/caf\u{fffd}/b"),
+        ];
+        let of = |d: &str| LeftOutId::Dataset(d.into());
+        assert_eq!(ids(&all), (2, vec![of("my tank/a"), of("my tank/a/b")]));
+        let [a, _] = all;
+        assert_eq!(ids(&[a, zfs("my tank/a/b", "/srv")]), (1, vec![]));
     }
 
     #[test]

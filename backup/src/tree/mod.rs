@@ -353,7 +353,7 @@ fn judge(layout: &Value, setup: &Setup<'_>) -> Result<(Plan, Refusals), Stop> {
         &mut said,
         &mut r,
     );
-    coverage::named(&entries, &mut r);
+    coverage::named(&entries, &devs, &mut r);
     said.extend(restorable::warnings(layout));
     let refused = unrestorable(layout, setup).list;
     said.extend(refused.into_iter().map(|(_, t)| t));
@@ -1425,6 +1425,58 @@ pub(crate) mod tests {
         assert_eq!((s.exit, s.code), (Exit::Refused, "uncovered"));
         assert!(s.text.starts_with("vda2 (ext4, UUID U-2)"), "{}", s.text);
         assert_eq!(shown(&plan(&usb, &left).unwrap()), ["/ /dev/vda1 live"]);
+    }
+
+    /// QA 22 and 42: setup can leave a file system at such a path out, as
+    /// anything else no backup would have, unless it is in the tree at a
+    /// path that can be named too: that would go with it.
+    #[test]
+    fn a_mount_point_the_dump_cant_name_left_out() {
+        const BAD: &str = "/mnt/caf\\ufffd";
+        let l = |ty: &str, sources: &[(&str, &str)]| {
+            let mut l = corpus("debian13-4kn");
+            let at: Vec<String> = sources.iter().map(|(p, _)| format!("{p:?}")).collect();
+            let p = part(21, DATA, &fs(ty, "e-1"), "").replace(
+                r#""mounted_at": []"#,
+                &format!(r#""mounted_at": [{}]"#, at.join(", ").replace(r"\\", r"\")),
+            );
+            add(&mut l, PARTS, &format!("[{p}]"));
+            for (p, sub) in sources {
+                let s = format!(
+                    r#"[{{"path": "{p}", "from": "{p}", "source": "/dev/vda21", "device": "vda21",
+                        "fstype": "{ty}", "subvol": {sub}}}]"#
+                );
+                add(&mut l, &["storage", "backup_sources"], &s);
+            }
+            l
+        };
+        let rest = plan(&corpus("debian13-4kn"), &NONE).unwrap().entries;
+        let ext4 = l("ext4", &[(BAD, "null")]);
+        let item = &uncovered(&ext4, &NONE).unwrap()[0];
+        assert_eq!(item.id, LeftOutId::Uuid("e-1".into()));
+        let t = plan_restorable(&ext4, &NONE).unwrap_err().text;
+        assert_eq!(
+            t,
+            format!(
+                "{}: mount it at another path, or leave it out with setup",
+                item.why
+            )
+        );
+        let lo = left([item.id.clone()]);
+        let view = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        assert_eq!(uncovered(&ext4, &view).unwrap(), []);
+        assert_eq!(plan_restorable(&ext4, &view).unwrap().entries, rest);
+        // Another subvolume of it at /srv.
+        let btrfs = l("btrfs", &[(BAD, r#""/a""#), ("/srv", r#""/b""#)]);
+        assert_eq!(uncovered(&btrfs, &NONE).unwrap(), []);
+        let t = plan(&btrfs, &NONE).unwrap_err().text;
+        assert!(
+            t.ends_with("setup can't leave it out: it is in the backup at /srv too"),
+            "{t}"
+        );
     }
 
     /// Every Linux system of the corpus that isn't refused in v1 plans, and

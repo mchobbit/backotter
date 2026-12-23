@@ -378,7 +378,8 @@ refuses: see setup step 11).
    (QA 8): load can't make it from some of them.
    Then what the coverage check (Run step 4) finds on the recorded disks
    and in no backup is asked about, one at a time, No the default: a file
-   system nothing mounts (Windows, a second Linux), a container nothing
+   system nothing mounts (Windows, a second Linux) or one mounted at a path
+   that isn't UTF-8, a container nothing
    opened, a ZFS pool nothing imported, a dataset nothing mounts, a
    partition bko-holt recognises nothing on (Windows under BitLocker).  Left
    out, it is in `left_out` too, and a restore brings its partition back
@@ -508,7 +509,9 @@ root).*  Where this section left it open:
   the machine started from (`LoaderDevicePartUUID`, the current boot
   entry), an ESP when the backup has no other, the extended boot partition
   of a systemd-boot when the backup has no /boot, a dataset with one under
-  it in the backup, and what has no UUID or PARTUUID of its own.  A run says each left-out one it sees: "a restore
+  it in the backup, a file system at a path that isn't UTF-8 when the backup
+  has it at another path too, and what has no UUID or PARTUUID of its own.
+  A run says each left-out one it sees: "a restore
   brings it back empty".  load's plan says so too: a file system it can
   make is made anew empty, one it can't (NTFS, a BSD's UFS) leaves its
   partition empty, and either is erased on the disk that holds it now only

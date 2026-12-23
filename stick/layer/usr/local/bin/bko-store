@@ -406,20 +406,30 @@ def backup_name(s):
 
 
 # The tags that say what a snapshot left out (backups.txt's last column):
-# a folder's contents (excluded:PATH), N paths not read whole (partial:N,
-# bko-stick-backup's unreadable files), an array or pool backed up with a
-# member missing (degraded:NAME).  A "checked" backup with partial: or
-# degraded: is checked, not whole.
-LEFT_OUT = ("excluded:", "partial:", "degraded:")
-NOT_WHOLE = ("partial:", "degraded:")
+# a folder's contents (excluded:PATH), a raw volume (excluded:VG/LV), N paths
+# not read whole (partial:N, bko-stick-backup's unreadable files), an array
+# or pool backed up with a member missing (degraded:NAME), and what its
+# layout's own warnings say of a restore: refused as it is (restore-refused),
+# or with a decision to make (restore-asks).
+LEFT_OUT = ("excluded:", "partial:", "degraded:", "restore-refused", "restore-asks")
+
+
+def not_whole(tag):
+    """Whether a "checked" backup with TAG is checked, but not whole: each of
+    LEFT_OUT but a path's (a folder left out by choice, a file system that
+    wasn't open on the stick).  Such a run of bko-stick-backup ends PASS, one
+    with the others PARTIAL, or with a warning (a degraded source)."""
+    return tag.startswith(LEFT_OUT) and not tag.startswith("excluded:/")
 
 
 def backups_txt(snaps_path, out, hostname=None):
     lines = ["# BackOtter: this computer's backups, oldest first.  \"checked\": its",
              "# read-back check passed.  The repository wins where this file differs.",
              "# partial:N: N paths couldn't be read whole; degraded:NAME: the array or",
-             "# pool NAME was backed up with a member missing.",
-             "# name  check  computer  snapshot  [what it left out]"]
+             "# pool NAME was backed up with a member missing; excluded:NAME: the folder",
+             "# or volume NAME was left out; restore-refused: a restore will refuse the",
+             "# backup as it is; restore-asks: a restore will need a decision.",
+             "# name  check  computer  snapshot  [what it left out, and what a restore will do]"]
     for s in snapshots(snaps_path):
         if s.get("label") == RAW_LABEL:
             continue
@@ -858,8 +868,8 @@ def machine_info(d, layout="store"):
     """What a machine folder says before any password: its README.txt's
     "Machine:" line, and backups.txt's lines (the old layout has none: its
     snapshot files are counted).  "checked" and "newest_checked" count only
-    the checked backups that are whole; a checked one tagged partial: or
-    degraded: is counted in "checked_partial" (its newest in
+    the checked backups that are whole; a checked one with a tag that says it
+    isn't (not_whole) is counted in "checked_partial" (its newest in
     "newest_checked_partial") instead, never as plainly checked."""
     mid = os.path.basename(d.rstrip("/"))
     info = {"id": mid, "layout": layout, "repo": os.path.join(d, "repo"),
@@ -885,7 +895,7 @@ def machine_info(d, layout="store"):
             info["backups"] = len(rows)
 
             def whole(r):
-                return not any(c.startswith(NOT_WHOLE) for c in r[4:])
+                return not any(not_whole(c) for c in r[4:])
             ok = [r for r in rows if r[1] == "checked" and whole(r)]
             part = [r for r in rows if r[1] == "checked" and not whole(r)]
             info["checked"] = len(ok)

@@ -320,6 +320,25 @@ class Snapshots(Base):
                                 "bko2612071000  checked  thinkpad  " + sid(3)[:8]])
         self.assertIn("# partial:N: N paths couldn't be read whole", text)
 
+    def test_backups_txt_says_what_a_restore_will_do(self):
+        # The tags of a run that ended PARTIAL for its layout, or for a raw
+        # volume left out (stick-backup.md): beside "checked", each explained.
+        p = self.snaps(snap(1, "2026-12-05T10:00:00Z", ["restore-refused"]),
+                       snap(2, "2026-12-06T10:00:00Z", ["excluded:pve/vm-100-disk-0", "restore-asks"]),
+                       snap(3, "2026-12-07T10:00:00Z", ["bko-holt", "x-excluded:y"]))
+        out = self.t / "backups.txt"
+        self.cli("backups-txt", p, out, "--hostname", "thinkpad")
+        text = out.read_text()
+        rows = [l for l in text.splitlines() if not l.startswith("#")]
+        self.assertEqual(rows, ["bko2612051000  checked  thinkpad  " + sid(1)[:8] + "  restore-refused",
+                                "bko2612061000  checked  thinkpad  " + sid(2)[:8] + "  excluded:pve/vm-100-disk-0  restore-asks",
+                                "bko2612071000  checked  thinkpad  " + sid(3)[:8]])
+        head = " ".join(l[2:] for l in text.splitlines() if l.startswith("# "))
+        for want in ("excluded:NAME: the folder or volume NAME was left out",
+                     "restore-refused: a restore will refuse the backup as it is",
+                     "restore-asks: a restore will need a decision"):
+            self.assertIn(want, head)
+
     def test_q46_tags_every_snapshot_newer_than_the_checked_one(self):
         p = self.snaps(snap(1, "2026-12-01T00:00:00Z"), snap(2, "2026-12-02T00:00:00Z"),
                        snap(3, "2026-12-03T00:00:00Z"), snap(4, "2026-12-04T00:00:00Z", ["bko-unchecked"]))
@@ -447,6 +466,19 @@ class Store(Base):
                          "only the whole one is plainly checked")
         self.assertEqual((i["checked_partial"], i["newest_checked_partial"]), (2, "2026-12-07T10:00:00Z"))
         self.assertEqual(i["newest"], "2026-12-08T10:00:00Z")
+
+    def test_a_backup_whose_run_ended_partial_isnt_counted_plainly_checked(self):
+        # Every tag of such a run (stick-backup.md); a folder left out by
+        # choice ends PASS, so its backup is plainly checked.
+        self.make_store(self.t)
+        m = self.t / "backotter" / "machines" / UUID
+        for n, tag in enumerate(("restore-refused", "restore-asks", "excluded:pve/vm-100-disk-0", "partial:3")):
+            p = self.snaps(snap(1, "2026-12-05T10:00:00Z", ["excluded:/home"]),
+                           snap(2, "2026-12-07T10:00:00Z", [tag]), name="p%d.json" % n)
+            self.cli("backups-txt", p, m / "backups.txt", "--hostname", "lovelace")
+            i = json.loads(self.cli("machine-info", m).stdout)
+            self.assertEqual((i["backups"], i["checked"], i["newest_checked"]), (2, 1, "2026-12-05T10:00:00Z"), tag)
+            self.assertEqual((i["checked_partial"], i["newest_checked_partial"]), (1, "2026-12-07T10:00:00Z"), tag)
 
     def test_an_old_folder_says_what_bko_rescue_reads_it_by(self):
         # backup-store.md's open question 2: bko-rescue reads the old

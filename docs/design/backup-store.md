@@ -10,8 +10,12 @@ As built, beside the spec:
   (stick-restore-boot.md), its machine `backotter/machines/<id>`; nothing
   reads its snapshot any more.
 - `store.json` carries `"format": "backotter-store"`.  `backups.txt` lines
-  are `bkoYYMMDDHHMM  checked|unchecked  HOST  ID8  [excluded:...]`, oldest
-  first, rewritten from the repository at each run's end.
+  are `bkoYYMMDDHHMM  checked|unchecked  HOST  ID8  [TAGS]`, oldest first,
+  rewritten from the repository at each run's end.  TAGS are the snapshot's
+  own of what it lacks: `excluded:NAME` (a folder's path, or a volume
+  VG/LV), `partial:N`, `degraded:NAME`, `restore-refused`, `restore-asks`
+  (stick-backup.md).  `machine-info` counts a checked backup with one of
+  them, but `excluded:` a path, in `checked_partial`, never in `checked`.
 - `<install-id>` folders keep their names; system.json's
   `machine.install_id` is a UUID (holt reads only UUIDs): the folder's own
   when it is one, `root-<uuid>`'s uuid, else a uuid5 of the folder name

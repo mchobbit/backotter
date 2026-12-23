@@ -1670,6 +1670,27 @@ fn an_array_that_needs_force_stops_the_run() {
     all_closed(&f, &["/dev/vda"]);
 }
 
+/// An array left over under a name, not a number (`CREATE names=yes` in
+/// mdadm.conf), or an old partitionable one, is found by its member's
+/// holders too (QA 26).
+#[test]
+fn a_named_array_is_stopped_by_its_members_holder() {
+    for k in ["md127", "md_home", "md_d0"] {
+        let f = Fake::new();
+        f.holders.borrow_mut().insert(
+            "/sys/class/block/vda1/holders".into(),
+            vec!["dm-1".into(), k.into()],
+        );
+        let step = super::state::Step::Md {
+            dev: "/dev/md/home".into(),
+            members: vec!["/dev/vda1".into()],
+        };
+        assert_eq!(super::close::undo(&f, &step), Ok(()));
+        assert!(f.called(&format!("mdadm --stop /dev/{k}")), "{k}");
+        assert!(f.holders.borrow().values().all(|v| *v == ["dm-1"]), "{k}");
+    }
+}
+
 #[test]
 fn an_array_is_assembled_over_throwaway_snapshots_of_its_members_e1() {
     // md rewrites its write-intent bitmap even on a read-only start and

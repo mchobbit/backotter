@@ -4,7 +4,7 @@
 //! tree, then the real plan of it.  Each has a control that passes beside
 //! the case that shows the defect.
 
-use super::debian::md_raid1_tree;
+use super::debian::{md_raid1_tree, md_raid1_tree_as};
 use super::{MIB, arr, bios_btrfs, bios_btrfs_runner, put, run, s, uefi_shim};
 use crate::bytes::MemSource;
 use crate::json::{Obj, Value};
@@ -275,6 +275,44 @@ fn records_3_md_identity_without_udev() {
             create.argv,
             said(&v, &b)
         );
+    }
+}
+
+/// An array the kernel has by a name, not a number (`CREATE names=yes` in
+/// mdadm.conf: `md_home`), or an old partitionable one (`md_d0`), is an
+/// array: a restore asks for the two disks it is on, not for a third
+/// (QA 26).
+#[test]
+fn a_named_md_array_is_not_a_disk() {
+    for (kname, name) in [("md0", "0"), ("md_home", "home"), ("md_d0", "d0")] {
+        let v = run(&md_raid1_tree_as(kname, name), true, FakeRunner::default());
+        let disks: Vec<String> = Layout::from_json(v.clone())
+            .unwrap()
+            .disks
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        assert_eq!(disks, ["sda", "sdb"], "{kname}");
+        let md = &arr(&v, &["storage", "md_arrays"])[0];
+        assert_eq!((s(md, &["name"]), s(md, &["kind"])), (kname, "md"));
+        assert_eq!(s(md, &["md", "level"]), "raid1");
+        assert_eq!(arr(md, &["md", "members"]).len(), 2);
+        let b = plan(&v, &[("sda", "sdc"), ("sdb", "sdd")]);
+        let create = cmds(&b, Stage::Assemble, "mdadm")
+            .find(|c| c.argv.iter().any(|a| a == "--create"))
+            .unwrap_or_else(|| panic!("{kname}: no mdadm --create: {:?}", b.problems));
+        for w in [
+            format!("/dev/md/{name}").as_str(),
+            &format!("--name={name}"),
+            "/dev/sdc2",
+            "/dev/sdd2",
+        ] {
+            assert!(
+                create.argv.iter().any(|a| a == w),
+                "{kname}: {:?} lacks {w}",
+                create.argv
+            );
+        }
     }
 }
 

@@ -21,6 +21,7 @@ use super::codes::{Note, NoteCode, Notes, Problem, ProblemCode, Problems};
 use super::layout::{find_device, for_each_device_mut};
 use crate::json::{Obj, Value};
 use crate::load::shared::{self, Mount};
+use crate::mounts::mount_point;
 
 /// The types --reformat converts between.
 pub const TYPES: [&str; 3] = ["ext4", "xfs", "btrfs"];
@@ -1335,9 +1336,12 @@ fn one_change(
     })
 }
 
-/// Fstab entry E's first four fields, as the dump has them.
+/// Fstab entry E's first four fields, as the dump has them, but its mount
+/// point as the kernel names it (an older dump has it as written).
 fn fields(e: &Value) -> [String; 4] {
-    ["spec", "file", "type", "options"].map(|k| s(e, k).unwrap_or_default())
+    let [spec, file, ty, options] =
+        ["spec", "file", "type", "options"].map(|k| s(e, k).unwrap_or_default());
+    [spec, mount_point(&file), ty, options]
 }
 
 /// Fstab's entries for change C's folded mounts that name another filesystem
@@ -1362,7 +1366,7 @@ fn covering(v: &Value, c: &Change, srcs: &[String]) -> Vec<[String; 4]> {
         .filter(|[_, file, ty, options]| {
             let o: Vec<&str> = options.split(',').collect();
             *ty == c.from
-                && c.folded.contains(file)
+                && c.folded.iter().any(|f| mount_point(f) == *file)
                 && (!o.contains(&"noauto") || o.contains(&"x-systemd.automount"))
                 && own_on_top(file)
         })
@@ -2203,6 +2207,58 @@ mod tests {
                 &[own, bind],
             ] {
                 assert!(stays("btrfs", options, mounts), "{options} {mounts:?}");
+            }
+        }
+    }
+
+    /// However fstab writes /home for either of them: a dump from before QA
+    /// 24 has it as written, a later one as the kernel names it.
+    #[test]
+    fn a_line_over_a_folded_mount_goes_however_it_is_written() {
+        let own = "UUID=1b64a017-659b-4484-bf36-b97f639c3c35";
+        for [ours, theirs] in [
+            ["/home", "/home/"],
+            ["/home/", "/home"],
+            ["//home", "/./home"],
+        ] {
+            let other = format!("UUID=v {theirs} btrfs defaults 0 0\n");
+            let text = format!(
+                "{own} / btrfs subvol=/@ 0 0\n{own} {ours} btrfs subvol=/@home 0 0\n{other}"
+            );
+            for (older, on_top, goes) in [
+                (true, "nvme0n1p2", true),
+                (true, "sda1", false),
+                (false, "nvme0n1p2", true),
+                (false, "sda1", false),
+            ] {
+                let lines = crate::mounts::parse_fstab(&text);
+                let lines = lines.iter().zip(["/", ours, theirs]).map(|(e, file)| {
+                    let on = if e.spec == own { "nvme0n1p2" } else { "sda1" };
+                    let mut e = e.to_json(Some(on));
+                    if older {
+                        e.put("file", file);
+                    }
+                    e
+                });
+                let mut v = eos();
+                let st = v.get_mut("storage").unwrap();
+                st.put("fstab", lines.collect::<Vec<_>>());
+                let mount = format!(r#"[{{"target": "/home", "device": "{on_top}"}}]"#);
+                st.put("mounts", crate::json::parse(&mount).unwrap());
+                let what = format!("{ours}, {theirs}, older {older}, on top {on_top}");
+                let r = work_out(&v, &re(&[("/", "xfs")]));
+                assert!(r.problems.is_empty(), "{what}: {:?}", r.problems);
+                let said = r.notes.iter().any(|n| n.contains("UUID=v"));
+                let v = apply(v, &r);
+                let left = arr(&v, &["storage", "fstab"]).len();
+                let fstab = crate::load::rewrite::fstab(&text, &r.changes[0]).unwrap();
+                let root = format!("{own}\t/\txfs\tdefaults\t0\t0\n");
+                let want = if goes { root } else { root + &other };
+                assert_eq!(
+                    (fstab, left, said),
+                    (want, 2 - usize::from(goes), goes),
+                    "{what}"
+                );
             }
         }
     }

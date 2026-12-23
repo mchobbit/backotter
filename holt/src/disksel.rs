@@ -41,6 +41,13 @@ pub fn linux_serials(sys: &Sys, b: &crate::blockdev::BlockDev) -> Vec<String> {
     out
 }
 
+/// Whether the kernel hides whole disk NAME: one path to an `NVMe` namespace
+/// (nvme0c0n1), read and written through the disk it shows (nvme0n1), with
+/// no /dev node of its own.
+pub(crate) fn hidden_path(sys: &Sys, name: &str) -> bool {
+    sys.read_trim(&format!("/sys/block/{name}/hidden")).as_deref() == Some("1")
+}
+
 /// The disk NAME is a hardware partition of, when it is one of an eMMC's
 /// that the kernel makes a whole disk (mmcblk0boot0, mmcblk0boot1,
 /// mmcblk0rpmb) and that eMMC (mmcblk0) is among DISKS.

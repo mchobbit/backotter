@@ -346,7 +346,8 @@ pub fn choose_disks(sys: &Sys, opts: &Options) -> Result<Options, String> {
 
 /// Reads every whole disk on the system `load` runs on.  `ours` are the
 /// pools the layout makes, which don't make their disks busy once imported
-/// under --target.
+/// under --target.  A path the kernel hides (`disksel::hidden_path`) isn't
+/// among them: it is the disk shown again.
 pub fn scan(sys: &Sys, opts: &Options, ours: &[String]) -> System {
     if let Some(fam) = crate::other::Family::current() {
         return crate::other::load::scan(sys, fam, opts, ours);
@@ -368,6 +369,7 @@ pub fn scan(sys: &Sys, opts: &Options, ours: &[String]) -> System {
     for b in all
         .iter()
         .filter(|b| matches!(b.kind, Kind::Disk | Kind::Nbd))
+        .filter(|b| !crate::disksel::hidden_path(sys, &b.name))
     {
         let parts: Vec<BlockDev> = all
             .iter()
@@ -3504,6 +3506,55 @@ mod tests {
 
     fn codes(m: &Mapping) -> Vec<ProblemCode> {
         m.problems.0.iter().map(|p| p.code).collect()
+    }
+
+    /// One path to an NVMe namespace, which the kernel hides under the disk
+    /// it shows (nvme0c0n1 under nvme0n1), has the drive's serial and no
+    /// /dev node: it is never a target, by identity or --map, and the drive
+    /// left alone is left alone whole.
+    #[test]
+    fn a_hidden_nvme_path_is_never_a_target() {
+        let t = tree();
+        let l = Layout::from_json(
+            crate::json::parse(&sample::bios_mbr().replacen(
+                r#""model": null, "serial": null"#,
+                r#""model": "QEMU HARDDISK", "serial": "SRC1""#,
+                1,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        for (d, hidden) in [("nvme0c0n1", "1\n"), ("nvme0n1", "0\n")] {
+            let b = format!("/sys/block/{d}");
+            t.file(&format!("{b}/size"), "33554432\n")
+                .file(&format!("{b}/hidden"), hidden)
+                .file(&format!("{b}/device/serial"), "SRC1\n")
+                .file(&format!("{b}/device/model"), "QEMU HARDDISK\n");
+        }
+        // The disk shown isn't blank.
+        t.file("/sys/block/nvme0n1/dev", "259:1\n")
+            .file("/run/udev/data/b259:1", "E:ID_FS_TYPE=ext4\n");
+        let s = sys(&t);
+        let mapped = |a: &[&str]| {
+            let o = choose_disks(&s, &opts(a)).unwrap();
+            map(&l, &o, &scan(&s, &o, &[]), &s)
+        };
+        let shown = [("vda".to_string(), "nvme0n1".to_string())];
+        for a in [&[][..], &["--only-disk", "SRC1"], &["--only-disk", "nvme0n1"]] {
+            let m = mapped(a);
+            assert_eq!(m.pairs, shown, "{a:?}");
+            assert_eq!(codes(&m), [ProblemCode::NotBlank], "{a:?}");
+        }
+        for a in [["--exclude-disk", "SRC1"], ["--exclude-disk", "nvme0n1"]] {
+            let m = mapped(&a);
+            assert!(m.pairs.is_empty(), "{a:?}: {:?}", m.pairs);
+            assert_eq!(codes(&m), [ProblemCode::NotMapped], "{a:?}");
+            assert!(!m.problems.0[0].text.contains("nvme0c0n1"), "{a:?}");
+        }
+        let m = mapped(&["--map", "vda=nvme0c0n1"]);
+        assert_eq!(codes(&m), [ProblemCode::NoSuchDisk]);
+        let e = choose_disks(&s, &opts(&["--exclude-disk", "nvme0c0n1"])).unwrap_err();
+        assert!(e.contains("no whole disk here has that name"), "{e}");
     }
 
     /// A disk --exclude-disk names, or --only-disk doesn't, is never a

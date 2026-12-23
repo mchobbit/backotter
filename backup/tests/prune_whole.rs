@@ -810,6 +810,37 @@ fn an_owed_read_comes_first() {
     all_whole(&t);
 }
 
+/// What goes is chosen from the drive's own files: a snapshot file gone bad
+/// there, at the same size, after this machine cached it, is the newest
+/// backup lost, and the older ones stay.
+#[test]
+fn a_bad_snapshot_file_costs_no_other() {
+    let tmp = TempDir::new("bkob-bad-snapshot");
+    let tp = tmp.path();
+    let Some(mut t) = machine(tp, &tp.join("drive")) else {
+        return;
+    };
+    first_run(&mut t);
+    own(&t, 5, 30_000);
+    own(&t, 4, 30_000);
+    configure(&t, KEEP_1);
+    let mut r = rustic(&t);
+    r.use_cache(Cache::Dir(t.paths.cache.clone()));
+    let newest = r.snapshots().unwrap().last().unwrap().id.clone();
+    let file = t.repo.join("snapshots").join(newest);
+    let good = std::fs::read(&file).unwrap();
+    let mut bad = good.clone();
+    bad[good.len() / 2] ^= 0x55;
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&file, &bad).unwrap();
+    assert_eq!(r.snapshots().unwrap().len(), 3, "the cache hides it");
+    let why = holds_off(&mut t, Exit::Failed);
+    assert!(why.contains("rustic-bko snapshots"), "{why}");
+    std::fs::write(&file, &good).unwrap();
+    let said = prunes(&mut t);
+    assert_eq!(snapshots(&t).len(), 1, "{said}");
+}
+
 /// A kept snapshot whose blobs are lost makes rustic refuse every prune:
 /// that costs no snapshot, and says which.
 #[test]

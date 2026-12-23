@@ -8,7 +8,9 @@
 //!   Nothing goes while a run is at work (its lock), from a repository
 //!   marked damaged or one another machine backs up to.  A read owed is
 //!   done first, as step 11 does it: what a prune deletes may be the only
-//!   good copy of what the packs not read yet hold.
+//!   good copy of what the packs not read yet hold.  That read, and the
+//!   list of the snapshots what goes is chosen from, are the drive's or
+//!   server's own files, as step 11's.
 //! - The room is won back in the same command, by the prune that needs the
 //!   least of it (`Rustic::prune_least`).  It writes no pack, so there is
 //!   none to read back (step 14's items 1-6).
@@ -25,11 +27,11 @@
 //!   drive pulled half way never holds one whose packs are gone.
 
 use super::report::Report;
-use super::{Host, Opened, Start, bundle, failed, forget, hardware_check, host_of};
+use super::{Host, Opened, Opening, Start, bundle, failed, forget, hardware_check, host_of};
 use super::{open_repository, owed};
 use crate::config::Keep;
 use crate::exit::{Exit, Stop};
-use crate::rustic::{PruneSaid, Snapshot};
+use crate::rustic::{Cache, PruneSaid, Snapshot};
 use crate::state::{self, State};
 use crate::store::Machine;
 use bko_holt::report::human;
@@ -46,18 +48,8 @@ pub fn prune(h: &mut dyn Host, dry: bool, rep: &mut Report) -> Result<(), Stop> 
     let st = state::load(&paths.state)?;
     bundle::verify(&paths.bundle)?;
     let mut machine = None;
-    let o = open_repository(h, &st, dry, &mut machine, None, &mut |l| rep.say(l))?;
-    if let Some(d) = owed::damage(&st.dir, &o.repository_id).map_err(|e| failed("state", e))? {
-        return Err(Stop::new(
-            Exit::Damaged,
-            "damaged",
-            format!(
-                "the repository is marked damaged since {} (pack(s) {}): nothing is pruned until `bko-backup check --repair`",
-                d.found,
-                d.packs.join(", ")
-            ),
-        ));
-    }
+    let opening = Opening::Run { dry };
+    let mut o = open_repository(h, &st, opening, &mut machine, None, &mut |l| rep.say(l))?;
     let facts = h.host_facts();
     hardware_check(&o, &facts, h.now(), rep)?;
     let host = host_of(&facts, &st.install_id);
@@ -75,11 +67,11 @@ pub fn prune(h: &mut dyn Host, dry: bool, rep: &mut Report) -> Result<(), Stop> 
             Err(e) => rep.say(&format!("half-written files stay: {e}")),
         }
     }
-    owed::pay(&o.r, &st.dir, &o.repository_id, &o.snaps, &mut |l| {
-        rep.say(l);
-    })?;
-    // (An owed read's tag, once off, gives its snapshot a new ID.)
-    let snaps = o.r.snapshots().map_err(|e| failed("snapshots", e))?;
+    // As a run reads back: never this machine's copies.
+    let cache = o.r.use_cache(Cache::None);
+    let snaps = owed_read(&o, &st, rep);
+    o.r.use_cache(cache);
+    let snaps = snaps?;
     let none = "no snapshot was dropped";
     let mut said = vec![least(&o, m, &snaps, &host, false, none)?];
     let keep = &st.config.keep;
@@ -122,6 +114,17 @@ pub fn prune(h: &mut dyn Host, dry: bool, rep: &mut Report) -> Result<(), Stop> 
     };
     rep.say(&format!("{won}; {}", more(&snaps, &host, &st, h.now())));
     Ok(())
+}
+
+/// A read owed done (its tag, once off, gives its snapshot a new ID), and
+/// the snapshots there are then: O's files from the drive, not from this
+/// machine's memory.
+fn owed_read(o: &Opened, st: &State, rep: &mut Report) -> Result<Vec<Snapshot>, Stop> {
+    o.r.fresh().map_err(|e| failed("sync_failed", e))?;
+    owed::pay(&o.r, &st.dir, &o.repository_id, &o.snaps, &mut |l| {
+        rep.say(l);
+    })?;
+    o.r.snapshots().map_err(|e| failed("snapshots", e))
 }
 
 /// SEL's snapshots (of SNAPS, HOST's) forgotten, each said; then, the

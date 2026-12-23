@@ -11,7 +11,7 @@
 //! the newest backup's own packs lost: the repair works all the same; an
 //! index or snapshot file gone bad after this machine cached it: seen;
 //! nothing read back from memory; the next seventh of the old packs read
-//! by each good run;
+//! by each good run; what `prune` goes by, the drive's;
 //! a pack that reads the second time: no finding; a drive that doesn't
 //! answer: exit 1, nothing marked, nothing moved.
 
@@ -25,7 +25,7 @@ use bko_backup::installid::InstallId;
 use bko_backup::run::report::Report;
 use bko_backup::run::{self, Host, Options, Paths, Start, check};
 use bko_backup::rustic::local::{Drive, LocalDrive, PackRead};
-use bko_backup::rustic::{Cache, Repo, Rustic};
+use bko_backup::rustic::{Cache, Repo, Rustic, TagChange};
 use bko_backup::store::{Machine, Store};
 use bko_backup::tree::{Plan, Setup};
 use bko_holt::json::Value;
@@ -699,6 +699,48 @@ fn nothing_is_read_back_from_memory() {
     assert_eq!(mark(&t), None);
     t.faults.borrow_mut().unsynced = None;
     passes(&mut t);
+}
+
+/// QA 15, 16 and 18: `prune` pays a read owed, and chooses what goes, from
+/// the drive's own files, as a run's read-back does; only then does it use
+/// the cache again.
+#[test]
+fn a_prune_goes_by_the_drive() {
+    let tmp = TempDir::new("bkob-qa18");
+    let Some(mut t) = machine(&tmp) else { return };
+    let prune = |t: &mut Test| {
+        std::fs::write(&t.calls, "").unwrap();
+        let done = run::prune::prune(t, false, &mut Report::default());
+        eprintln!("== prune: {done:?}");
+        let calls = std::fs::read_to_string(&t.calls).unwrap();
+        (done, calls.lines().map(str::to_string).collect::<Vec<_>>())
+    };
+    let r = rustic(&t);
+    let id = r.snapshots().unwrap().pop().unwrap().id;
+    r.tag(&id, &TagChange::Add(vec!["bko-read-owed".into()]))
+        .unwrap();
+    private(&t.paths.state.join("read-all"), b"");
+    let (done, calls) = prune(&mut t);
+    done.unwrap();
+    let from = calls.iter().position(|l| l == "fresh").unwrap();
+    let to = calls.iter().position(|l| l.contains(" prune ")).unwrap();
+    let read = &calls[from..to];
+    for what in [" check --read-data ", " tag ", " snapshots "] {
+        assert!(read.iter().any(|l| l.contains(what)), "{what}: {calls:#?}");
+    }
+    assert!(read[read.len() - 1].contains(" snapshots "), "{calls:#?}");
+    for l in read {
+        assert!(l == "fresh" || l.contains(" --no-cache "), "{l}");
+    }
+    assert!(calls[to].contains(" --cache-dir "), "{}", calls[to]);
+
+    let e = "syncfs: Input/output error (os error 5)";
+    t.faults.borrow_mut().unsynced = Some(e.into());
+    let (done, calls) = prune(&mut t);
+    let stop = done.unwrap_err();
+    assert_eq!((stop.exit, stop.code), (Exit::Failed, "sync_failed"));
+    assert!(stop.text.contains(e), "{stop:?}");
+    assert!(!calls.iter().any(|l| l.contains(" prune ")), "{calls:#?}");
 }
 
 /// QA 17: each good run reads the next seventh of the old packs, whatever

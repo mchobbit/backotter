@@ -627,7 +627,7 @@ pub(crate) struct Opened {
 /// What `open_repository` opens it for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Opening {
-    /// A run: refused while the repository is marked damaged.
+    /// A run, or `prune`: refused while the repository is marked damaged.
     Run { dry: bool },
     /// `check`: a snapshot whose system.json can't be read is passed over.
     Check,
@@ -775,7 +775,7 @@ pub(crate) fn open_repository(
                 Exit::Damaged,
                 "damaged",
                 format!(
-                    "the repository is marked damaged since {} (pack(s) {}): runs stop until `bko-backup check --repair`",
+                    "the repository is marked damaged since {} (pack(s) {}): no run and no prune until `bko-backup check --repair`",
                     d.found,
                     d.packs.join(", ")
                 ),

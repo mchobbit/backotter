@@ -313,7 +313,10 @@ bko-backup --version [--json]
   newest complete one, a read-back's failure or a `bko-damaged` one; a
   smaller `keep` in config.json drops more.  It holds off as a run does
   (exit 3, 4 or 6), also for a restic at work (a lock file under 30
-  minutes old: exit 4), and does a read owed first (Run step 11).  The
+  minutes old: exit 4), and does a read owed first (Run step 11).  That
+  read, and the list of the snapshots it then chooses from, are the
+  drive's or server's own files, as a run's read-back is: the newest
+  backup's snapshot file gone bad there never costs an older one.  The
   room is freed in the same command by the prune that needs the least,
   `prune --max-repack=0`: a new index written, then what no kept
   snapshot uses deleted.  It writes no pack, so there is none to read
@@ -2123,7 +2126,8 @@ this spec left it open:
   doesn't read every pack's index again.  Said at setup.  The checks
   never use it: every rustic-bko `check`, a run's whole read-back (step
   11; bko-holt's calls by `RUSTIC_NO_CACHE=true`), `check` and `check
-  --repair` read the drive's or server's own files.  With it a check
+  --repair`, and what `prune` reads before it drops anything, read the
+  drive's or server's own files.  With it a check
   compared this machine's copy of an index or snapshot file with itself,
   and one gone bad after it was cached was first met by the rescue
   stick, which has no cache.  Such a file now fails the run or the check

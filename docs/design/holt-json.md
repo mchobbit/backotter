@@ -2817,8 +2817,8 @@ not the content.  Now:
     has neither them nor what is on the disk itself, and how to get either
     (of a disk with a good GPT too, whose partitions the kernel doesn't show,
     and of an md array);
-  - sector 0 has boot code (a LUKS header or an md 1.1 superblock there, in a
-    sector with no 0x55AA at its end, is none);
+  - sector 0 has boot code (a LUKS header, an XFS's superblock or an md 1.1 one
+    there, in a sector with no 0x55AA at its end, is none);
   - an MBR has any entry but 0xee ones;
   - nothing bko-holt recognises is on the disk.
 - **A FAT on the disk itself** (`mkfs.vfat -I`, with its partition entry from

@@ -365,6 +365,48 @@ fn held_or_headed_over_an_old_gpt() {
             assert!(refused(&planned(&old)) && !refused(&planned(&v)));
         }
     }
+    // An XFS's superblock is in sector 0 too, which mkfs.xfs writes whole:
+    // mounted, or newer than the GPT; and with an MBR's 0x55AA there, code.
+    let xfs = over(&xfs::sample::image("data")[..512], 2);
+    let mounted = "23 22 8:16 / /srv rw - xfs /dev/sdb rw\n";
+    for (mounts, older) in [(mounted, 0), ("", 1)] {
+        let v = M {
+            fstab: "/dev/sdb /srv xfs defaults 0 0\n",
+            mounts,
+            ..m(&xfs)
+        }
+        .dump();
+        let d = sdb(&v);
+        assert_eq!(d.get("partition_table"), Some(&Value::Null));
+        assert_eq!(d.at(&["content", "type"]), Some(&Value::from("xfs")));
+        let w = warning_texts(&v);
+        let w: Vec<_> = w.iter().filter(|w| w.contains("GPT")).collect();
+        assert_eq!(w.len(), older, "{w:?}");
+        assert_eq!(planned(&v).problems, [""; 0]);
+    }
+    // At an md 0.90 member's start it is the array's: the disk is the member,
+    // and with the array stopped, that is said.
+    let half = old_md090(over(&xfs[..512], 0));
+    let v = m(&half).dump();
+    let d = sdb(&v);
+    assert_eq!(d.get("partition_table"), Some(&Value::Null));
+    assert_eq!(
+        d.at(&["content", "type"]),
+        Some(&Value::from("linux_raid_member"))
+    );
+    let w = warning_texts(&v);
+    let w = of(&w, "sdb");
+    assert!(
+        w.len() == 1 && w[0].contains("its array isn't running"),
+        "{w:?}"
+    );
+    let mut code = xfs;
+    code[510..512].copy_from_slice(&[0x55, 0xaa]);
+    let mach = M {
+        mounts: mounted,
+        ..m(&code)
+    };
+    assert_eq!(text(&mach.dump()), text(&mach.before()));
     // Code before an md 1.2 superblock, which leaves that sector alone, is
     // code: it keeps the table, one that lists nothing (and of the member,
     // `an_idle_md_member_is_always_said`).

@@ -216,13 +216,13 @@ pub(crate) fn signatures(src: &dyn ByteSource) -> Vec<Content> {
 }
 
 /// Whether the first sector of SRC is no MBR (no 0x55AA ends it) but the
-/// header of what FOUND has there: LUKS's, or an md 1.1 superblock.  It
-/// reads as code to `bootcode::identify`, and is none.
+/// header of what FOUND has there: LUKS's, an XFS's superblock or an md 1.1
+/// one.  It reads as code to `bootcode::identify`, and is none.
 fn headed(src: &dyn ByteSource, found: &[Content]) -> bool {
     let first = src.read_at(0, 512);
     !matches!(sub(&first, 510, 2), [0x55, 0xaa])
         && found.iter().any(|c| {
-            c.kind == "crypto_LUKS"
+            matches!(c.kind.as_str(), "crypto_LUKS" | "xfs")
                 || c.kind == "linux_raid_member" && c.version.as_deref() == Some("1.1")
         })
 }

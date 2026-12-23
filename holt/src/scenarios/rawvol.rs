@@ -1206,10 +1206,12 @@ fn thin_snapshots_are_the_restore_stages() {
     let (code, out, err) = stage(&v, &t, &sys, "restore", &REPO, "");
     assert_eq!(code, 0, "{err}");
     assert!(out.ends_with("# restore done\n"), "{out}");
-    for repo in [&REPO[..], &[]] {
+    // (The archiver here doesn't say which snapshot `latest` is.)
+    let latest = "this session's copy there is of snapshot latest, and whether latest is that one isn't known (the archiver didn't say which it was as that copy began)";
+    for (repo, why) in [(&REPO[..], latest), (&[], "")] {
         assert_eq!(
             row(&v, &sys, Stage::Restore, repo),
-            (State::Done, String::new())
+            (State::Done, why.to_string())
         );
         assert_eq!(
             row(&v, &sys, Stage::Assemble, repo),

@@ -427,6 +427,7 @@ case $l in
 *'|| exit 96') [ ! -e "$T/$w-down" ] || exit 255; [ ! -e "$T/$w-wrong" ] || exit 96 ;;     # has_disk
 true) [ ! -e "$T/$w-down" ] || exit 255 ;;
 *guard*) cat >/dev/null; echo "$w: guard" >>"$T/log" ;;
+*'sh -s -- drive-check') cat >/dev/null; echo "DRIVE-CHECK OK 1" ;;     # backshot1's drive check: the drive matches
 *bs1-tools-check*bs1-to-stick*|*bs1-tools-check*bin/bash*) echo "$w: $l" >>"$T/log" ;;
 *bs1-tools-check*) echo "$w: $l" >>"$T/log"; [ ! -e "$T/tools-bad" ] || { echo "bs1-tools-check: incomplete" >&2; exit 1; } ;;
 *bs1-tools*) n=$(wc -c | tr -d ' '); echo "$w: $l <$n" >>"$T/log" ;;

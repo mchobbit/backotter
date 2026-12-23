@@ -46,6 +46,7 @@ mod mageia;
 mod mdwhole;
 mod mountviews;
 mod neon;
+mod nobara;
 mod obarun;
 mod openindiana;
 mod ostree;

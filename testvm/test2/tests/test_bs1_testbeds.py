@@ -55,6 +55,11 @@ case "$*" in *IdentitiesOnly*) ;; *) login=old ;; esac
 [ $login = $takes ] || { echo "$who: Permission denied" >&2; exit 255; }
 case $l in
 *'|| exit 96') echo "$who check" >>"$T/log"; SERIALS=$M/serials sh -c "$l"; exit ;;
+# drive_check's: the drive's files match, or with T/drive-check-real, the
+# script for real against T/drive (T/drop_caches the kernel's).
+*'sh -s -- drive-check') echo "$who drivecheck" >>"$T/log"
+    if [ -e "$T/drive-check-real" ]; then sed "s#/proc/sys/vm/drop_caches#$T/drop_caches#g" | PATH=$T/drivebin:$PATH sh -s; exit; fi
+    cat >/dev/null; echo "DRIVE-CHECK OK 1"; exit 0 ;;
 true) exit 0 ;;
 # stage's, with T/stage-for-real: the drive's directory, and what it runs there.
 *'; echo "$d"') [ ! -e "$T/stage-for-real" ] || echo "$T/drive" ;;

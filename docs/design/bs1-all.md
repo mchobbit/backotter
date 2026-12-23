@@ -113,7 +113,7 @@ Decided 2026-12-14 (decision 5). What it means:
 
 Show that today's `bko-holt` and `rustic-bko` (one build of each, staged on
 all three drives) do a full bare-metal round trip on real machines for every
-row of `testvm/realworld/backshot1/bs1-all/rows.json`: 52 library rows and 11
+row of `testvm/realworld/backshot1/bs1-all/rows.json`: 54 library rows and 11
 bootstrap rows, 10 more set aside (rows.json `waiting`, below). The
 FreeBSD lane's four rows are outside rows.json ("The FreeBSD block").
 
@@ -123,14 +123,16 @@ FreeBSD lane's four rows are outside rows.json ("The FreeBSD block").
 |---|---|---|---|---|
 | a100 | `a100.conf` | Samsung 512 GB `S7XMNF0Y787118` | Secure Boot off (since 2026-12-01); its own runs from mybig512 (KDE Linux's from the REST server) | 36 library (1034) |
 | x13 | `x13.conf` | Micron 256 GB `214532A60C34` | 256 GB disk; stick in a laptop port, never a hub; USB Ethernet only | 12 library, 2 bootstrap (559) |
-| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun, PCLinuxOS, Linux Lite | 4 library, 9 bootstrap (670) |
+| g3 | `g3.conf` | TWSC 512 GB SATA `TTSMA259LX00914` | the stick's switch (README, "g3's switch"); full runs so far: TUXEDO, ZimaOS, CentOS, Debian 14, Obarun, PCLinuxOS, Linux Lite, Nobara (btrfs; LVM, the default) | 6 library, 9 bootstrap (964) |
 
 The minutes are rows.json's `est_min` summed. A library row's figure is the
 old table's A+B est. (its round on mybig512, A about R+1, B about 2R+3); a
 bootstrap row's is install + 10 (first boot, stage, adopt) + R's two rounds
 + B, with 20 min for an install no run has measured; each row's `notes` says
-which. The a100 lane is the long one by about twice: every one of its rows is
-a library run, which goes back to the A100 by Decision 2. Typing waits aren't
+which. The a100 lane is the longest: every one of its rows is a library
+run, which goes back to the A100 by Decision 2. g3's comes close, a quarter
+of it Nobara's LVM run (`lib-nobara-lvm-g3`, its 100 GiB raw volume sent
+both ways). Typing waits aren't
 counted. Three lanes share Bigfoot's link: the 110 MB/s restores measured
 from one testbed (README, "The server on Bigfoot") will be slower with three.
 
@@ -285,7 +287,10 @@ testbed has sets it aside with `waiting`:
   run (Kubuntu, EasyOS, Puppy, pearOS, AlmaLinux, Peppermint), but on
   mybig512 alone: they are newer than the 2026-12-06 copy. If that later
   part of mybig512 is copied too, each can become a library row (Open
-  points).
+  points). Nobara has two library rows as well, both on the REST server:
+  `lib-nobara-g3` (2026-12-20, the installer's btrfs layout) and
+  `lib-nobara-lvm-g3` (2026-12-21, the default layout: LVM with the raw
+  volume); `bs-nobara` stays, as the default layout's install.
 - 8 wait: mocaccino, openmandriva,
   parrot, q4os and xubuntu have their support on an OS branch not
   merged into main; zimaos's is merged (2026-12-16), but BackShot1 backs
@@ -361,8 +366,9 @@ many rows of each lane need a person.
   NixOS LUKS, Debian 13,
   CachyOS ZFS, Fedora 44, Ubuntu 24.04, Zorin, BigLinux; Alpine ext4 last.
 - **g3:** AlmaLinux, CentOS, Ultramarine, Nobara (each typed at its first boot
-  only), Peppermint (every boot); then TUXEDO and Obarun (their own runs,
-  drive unlock), AnduinOS, PCLinuxOS, EasyOS, Puppy.
+  only), Peppermint and Linux Lite (every boot); then TUXEDO, Obarun,
+  Debian 14 and Nobara's btrfs and LVM layouts (their own runs, drive
+  unlock), AnduinOS, PCLinuxOS, EasyOS, Puppy.
 
 The person's part of each lane is over once its last attended row has passed
 its last typed boot: x13's and g3's take longer, since a bootstrap's first
@@ -963,8 +969,8 @@ succeeds. Now per row, not per run:
   carries every lane's backups and restores, so no sync-hosts or image work
   there meanwhile ("The controller: Bigfoot").
 - **g3 and the bootstraps:** they were written for the A100's NVMe; g3's disk
-  is SATA. TUXEDO, ZimaOS, CentOS, Obarun and PCLinuxOS have run there; the
-  others haven't.
+  is SATA. TUXEDO, ZimaOS, CentOS, Obarun, PCLinuxOS and Nobara (both
+  layouts) have run there; the others haven't.
 - **Firmware boot entries:** counted after every half (the lane loop).
 - **NVMe wear:** about 120 restores of a few to about 20 GiB each, spread over
   three disks: under 1 TB in all (est.).

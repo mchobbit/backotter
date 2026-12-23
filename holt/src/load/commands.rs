@@ -971,8 +971,73 @@ fn timeshift_snapshot<'a>(
     if name.is_empty() || !sub.starts_with('@') || sub.contains('/') {
         return None;
     }
+    unbacked(path, mounts, others).then_some(name)
+}
+
+/// The subvolume `path` is mounted nowhere and in no backup path
+/// (shared.rs): the backup has none of it, and load makes it empty.
+fn unbacked(path: &str, mounts: &[crate::load::shared::Mount], others: &[String]) -> bool {
     let mounted = mounts.iter().any(|m| m.subvol == path);
-    (!mounted && crate::load::shared::backup_path(mounts, others, path).is_none()).then_some(name)
+    !mounted && crate::load::shared::backup_path(mounts, others, path).is_none()
+}
+
+/// A Nobara updater rollback subvolume (docs/design/nobara.md, gap (a)):
+/// `.nobara-updater/JOB/NAME` in the top level, JOB nobara-updater's job ID
+/// (32 lowercase hex digits), NAME `saved` (the read-only snapshot of `/`
+/// before an update), `root` (its writable snapshot, the recovery entry's
+/// root) or `displaced` (the old root, once a recovered root took its
+/// name): `update_recovery.py`'s `create_recovery` and `prune_recovery`,
+/// `update_btrfs.py`'s `MANAGED`.  Mounted nowhere and in no backup path,
+/// so the backup has none of it.  Its JOB, or None.  Made, it would be an
+/// empty rollback target: the recovery entry would boot an empty `/`.
+fn nobara_updater_snapshot<'a>(
+    path: &'a str,
+    mounts: &[crate::load::shared::Mount],
+    others: &[String],
+) -> Option<&'a str> {
+    let (job, name) = nobara_job_path(path)?;
+    (matches!(name, "saved" | "root" | "displaced") && unbacked(path, mounts, others))
+        .then_some(job)
+}
+
+/// `.nobara-updater/JOB/NAME` split: JOB a nobara-updater job ID (32
+/// lowercase hex digits), NAME a single name.
+fn nobara_job_path(path: &str) -> Option<(&str, &str)> {
+    let (job, name) = path.strip_prefix(".nobara-updater/")?.split_once('/')?;
+    let hex = job.len() == 32 && job.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
+    (hex && !name.contains('/')).then_some((job, name))
+}
+
+/// A subvolume load doesn't make, since the backup has none of it: a
+/// snapshot tool's own copy of the system (`timeshift_snapshot`,
+/// `nobara_updater_snapshot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum NotMade {
+    Timeshift,
+    NobaraUpdater,
+}
+
+impl NotMade {
+    /// The kind of `path`'s subvolume and its snapshot's name (Timeshift's
+    /// NAME, nobara-updater's JOB), if it's one load doesn't make.
+    fn of<'a>(
+        path: &'a str,
+        mounts: &[crate::load::shared::Mount],
+        others: &[String],
+    ) -> Option<(Self, &'a str)> {
+        timeshift_snapshot(path, mounts, others)
+            .map(|n| (Self::Timeshift, n))
+            .or_else(|| {
+                nobara_updater_snapshot(path, mounts, others).map(|j| (Self::NobaraUpdater, j))
+            })
+    }
+
+    fn what(self) -> &'static str {
+        match self {
+            Self::Timeshift => "Timeshift snapshot",
+            Self::NobaraUpdater => "Nobara updater snapshot",
+        }
+    }
 }
 
 pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
@@ -998,7 +1063,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         mount_points: vec![],
         fam: crate::other::Family::of_layout(&layout.v),
         btrfs: BTreeMap::new(),
-        timeshift: BTreeMap::new(),
+        not_made: BTreeMap::new(),
         readonly_later: vec![],
         be_mounts: vec![],
         be_restored: vec![],
@@ -1161,9 +1226,10 @@ pub(crate) struct Builder<'a> {
     pub(crate) fam: Option<crate::other::Family>,
     /// Each btrfs's shared snapshots and aliases, by UUID (shared.rs).
     pub(crate) btrfs: BTreeMap<String, crate::load::shared::Plan>,
-    /// Each btrfs's Timeshift snapshots (their subvolumes' paths), by UUID:
-    /// not in the backup, so not made (`timeshift_snapshot`).
-    pub(crate) timeshift: BTreeMap<String, BTreeSet<String>>,
+    /// Each btrfs's subvolumes that a snapshot tool keeps outside the backup
+    /// (Timeshift's, nobara-updater's), by UUID: their paths and kinds.  Not
+    /// in the backup, so not made (`NotMade`).
+    pub(crate) not_made: BTreeMap<String, BTreeMap<String, NotMade>>,
     /// The datasets (names here) whose readonly=on `ds_props` held back: set
     /// at the end of the boot stage (`load/zfs_be.rs`).
     pub(crate) readonly_later: Vec<String>,
@@ -7908,10 +7974,22 @@ impl Builder<'_> {
                     .collect();
             }
         }
-        // Timeshift's snapshots aren't made, nor their NAME directories
-        // (btrfs_plans noted them).
-        let ts_ids = self.timeshift_ids(fs);
-        subs.retain(|v| !self.is_timeshift(fs, v));
+        // Timeshift's and nobara-updater's snapshots aren't made, nor their
+        // NAME or JOB directories (btrfs_plans noted them).  (UUID, path)
+        // of each, for a subvolume made from one.
+        let nm_ids = self.not_made_ids(fs);
+        let nm_uuids: Vec<(String, String)> = subs
+            .iter()
+            .filter(|v| self.not_made_kind(fs, v).is_some())
+            .filter_map(|v| {
+                let p = s(v, "path")?;
+                Some((
+                    s(v, "uuid")?,
+                    p.trim_start_matches("<FS_TREE>/").to_string(),
+                ))
+            })
+            .collect();
+        subs.retain(|v| self.not_made_kind(fs, v).is_none());
         let quota = fs
             .get("quota_enabled")
             .and_then(Value::as_bool)
@@ -8081,8 +8159,14 @@ impl Builder<'_> {
                     plan.is_shared(p) && w.get("uuid").and_then(Value::as_str) == Some(pu)
                 })
             });
+            let unmade_origin = v
+                .get("parent_uuid")
+                .and_then(Value::as_str)
+                .and_then(|pu| nm_uuids.iter().find(|(u, _)| u == pu));
             if let Some((o, _)) = later {
                 self.notes.push(format!("btrfs {uuid}: {path} was a snapshot of {o}, which is made after the restore; it's made as a plain subvolume"));
+            } else if let Some((_, o)) = unmade_origin.filter(|_| origin.is_none()) {
+                self.notes.push(format!("btrfs {uuid}: {path} was a snapshot of {o}, which isn't made (not in the backup); it's made as a plain subvolume"));
             } else if origin.is_none() && v.get("parent_uuid").is_some_and(|p| !p.is_null()) {
                 self.notes.push(format!("btrfs {uuid}: {path} was a snapshot of a subvolume that's gone; it's made as a plain subvolume"));
             }
@@ -8119,8 +8203,10 @@ impl Builder<'_> {
             match list.iter().find(|(_, v)| v.get("id").and_then(Value::as_u64) == Some(default_id)) {
                 Some((p, _)) if plan.is_shared(p) => {} // set once it's made
                 Some((p, _)) => out.push(Cmd::new(&["btrfs", "subvolume", "set-default", &format!("{top}/{p}")])),
-                None if ts_ids.contains(&default_id) => self.problems.push(format!("btrfs {uuid}: the default subvolume (ID {default_id}) is a Timeshift snapshot, which isn't in the backup")),
-                None => self.problems.push(format!("btrfs {uuid}: the default subvolume (ID {default_id}) isn't in its subvolume list")),
+                None => match nm_ids.iter().find(|(i, _)| *i == default_id) {
+                    Some((_, k)) => self.problems.push(format!("btrfs {uuid}: the default subvolume (ID {default_id}) is a {}, which isn't in the backup", k.what())),
+                    None => self.problems.push(format!("btrfs {uuid}: the default subvolume (ID {default_id}) isn't in its subvolume list")),
+                },
             }
         } else if flag_only {
             out.push(Cmd::new(&["btrfs", "subvolume", "set-default", &top]).why(format!("btrfs {uuid}: the default stays the top level (ID 5), set as on the source, whose superblock has the default_subvol flag that only set-default sets")));
@@ -8217,11 +8303,12 @@ impl Builder<'_> {
                 .and_then(Value::as_array)
                 .cloned()
                 .unwrap_or_default();
-            // A Timeshift snapshot's level-0 qgroup: its subvolume isn't made.
+            // A Timeshift or nobara-updater snapshot's level-0 qgroup: its
+            // subvolume isn't made.
             let ts: Vec<String> = self
-                .timeshift_ids(fs)
+                .not_made_ids(fs)
                 .iter()
-                .map(|i| format!("0/{i}"))
+                .map(|(i, _)| format!("0/{i}"))
                 .collect();
             qgroups.retain(|q| !s(q, "qgroupid").is_some_and(|id| ts.contains(&id)));
             // Higher-level qgroups (snapper's 1/0), their members, and limits.
@@ -8404,34 +8491,154 @@ impl Builder<'_> {
             if !gn.is_empty() {
                 mounts = gn;
             }
-            // Timeshift's snapshots: not in the backup, so neither made by
-            // format nor planned as shared snapshots.  Their IDs are burnt
-            // by format's placeholders when a later subvolume needs its own.
-            let ts: Vec<(String, String)> = subs
+            // Timeshift's and nobara-updater's snapshots: not in the
+            // backup, so neither made by format nor planned as shared
+            // snapshots.  Their IDs are burnt by format's placeholders when
+            // a later subvolume needs its own.
+            let nm: Vec<(String, NotMade, String)> = subs
                 .iter()
                 .filter_map(|x| {
-                    timeshift_snapshot(&x.path, &mounts, &others)
-                        .map(|n| (x.path.clone(), n.to_string()))
+                    NotMade::of(&x.path, &mounts, &others)
+                        .map(|(k, n)| (x.path.clone(), k, n.to_string()))
                 })
                 .collect();
-            if !ts.is_empty() {
-                let names: BTreeSet<&str> = ts.iter().map(|(_, n)| n.as_str()).collect();
-                let what = if names.len() == 1 {
-                    "Timeshift snapshot (NAMES) is"
-                } else {
-                    "Timeshift snapshots (NAMES) are"
-                };
-                let what = what.replace(
-                    "NAMES",
-                    &names.iter().copied().collect::<Vec<_>>().join(", "),
+            for kind in [NotMade::Timeshift, NotMade::NobaraUpdater] {
+                let names: BTreeSet<&str> = nm
+                    .iter()
+                    .filter(|(_, k, _)| *k == kind)
+                    .map(|(_, _, n)| n.as_str())
+                    .collect();
+                if names.is_empty() {
+                    continue;
+                }
+                let one = names.len() == 1;
+                let list = names.iter().copied().collect::<Vec<_>>().join(", ");
+                let n = names.len();
+                match kind {
+                    NotMade::Timeshift => {
+                        let (s_, verb) = if one { ("", "is") } else { ("s", "are") };
+                        self.notes.push(format!(
+                            "btrfs {uuid}: {n} Timeshift snapshot{s_} ({list}) {verb} not in the backup; not made"
+                        ));
+                    }
+                    // Each job holds two or three subvolumes (saved, root,
+                    // displaced): the note counts jobs.
+                    NotMade::NobaraUpdater => {
+                        let (s_, their) = if one { ("", "its") } else { ("s", "their") };
+                        self.notes.push(format!(
+                            "btrfs {uuid}: {n} nobara-updater recovery job{s_} ({list}): {their} snapshots are not in the backup; not made"
+                        ));
+                        // A job's recovery entry and its kernel, on /boot,
+                        // come back with /boot, and boot a root that isn't
+                        // made; prune_recovery, finding no .nobara-updater,
+                        // never removes them (docs/design/nobara.md).  The
+                        // job booted (its root at /) keeps its entry.
+                        let dead: Vec<&str> = names
+                            .iter()
+                            .copied()
+                            .filter(|j| {
+                                let root = format!(".nobara-updater/{j}/root");
+                                !mounts.iter().any(|m| m.subvol == root)
+                            })
+                            .collect();
+                        if !dead.is_empty() {
+                            let one = dead.len() == 1;
+                            let (s_, it, boot) = if one {
+                                ("y", "it", "boots")
+                            } else {
+                                ("ies", "them", "boot")
+                            };
+                            let files: Vec<String> = dead
+                                .iter()
+                                .map(|j| format!("/boot/loader/entries/nobara-recovery-{j}.conf and /boot/nobara-updater/{j}/"))
+                                .collect();
+                            self.notes.push(format!(
+                                "btrfs {uuid}: nobara-updater's recovery entr{s_} ({}), restored with /boot, {boot} nothing: {} root (.nobara-updater/JOB/root) isn't made, and nobara-updater, with no .nobara-updater to look in, won't remove {it}; delete {it}, and unset nobara_fallback in /boot/grub2/grubenv if it is set",
+                                files.join("; "),
+                                if one { "its" } else { "their" }
+                            ));
+                        }
+                    }
+                }
+            }
+            if !nm.is_empty() {
+                subs.retain(|x| !nm.iter().any(|(p, _, _)| *p == x.path));
+                self.not_made.insert(
+                    uuid.clone(),
+                    nm.into_iter().map(|(p, k, _)| (p, k)).collect(),
                 );
+            }
+            // Any other subvolume the backup has none of (mounted nowhere,
+            // and no mount shows it: below none, or covered there by
+            // another mount, `shared::hidden`): format makes it, empty, so
+            // that the others keep their IDs and the tree its shape.  One
+            // the backup read through a mount of its own isn't (by hand at
+            // its own path inside /, which load mounts nowhere:
+            // load/unlisted.rs), nor one that holds subvolumes the backup
+            // has (openSUSE's @, all of whose content is @/home, @/var...;
+            // a container with files of its own besides is left out too,
+            // since the layout doesn't tell), nor a noauto line's, whose
+            // own note says it's made empty (`noauto_unmounted`).
+            let read: BTreeSet<String> = self
+                .layout
+                .arr(&["storage", "backup_sources"])
+                .iter()
+                .filter(|e| s(e, "device").is_some_and(|d| devs.contains(&d)))
+                .filter_map(|e| s(e, "subvol"))
+                .map(|p| strip(&p))
+                .collect();
+            let backed = |p: &str| !unbacked(p, &mounts, &others) || read.contains(p);
+            let empty: Vec<String> = subs
+                .iter()
+                .filter(|x| !backed(&x.path))
+                .filter(|x| {
+                    let inner = format!("{}/", x.path);
+                    !subs
+                        .iter()
+                        .any(|y| y.path.starts_with(&inner) && backed(&y.path))
+                })
+                .filter(|x| !unmounted.iter().any(|u| u.subvol == x.path))
+                .map(
+                    |x| match crate::load::shared::hidden(&mounts, &others, &x.path) {
+                        Some(h) => format!(
+                            "{} (at {}, covered by the mount at {})",
+                            x.path, h.path, h.by
+                        ),
+                        None => x.path.clone(),
+                    },
+                )
+                .collect();
+            if !empty.is_empty() {
+                let (s_, verb, its, it) = if empty.len() == 1 {
+                    ("", "is", "its", "it")
+                } else {
+                    ("s", "are", "their", "them")
+                };
                 self.notes.push(format!(
-                    "btrfs {uuid}: {} {what} not in the backup; not made",
-                    names.len()
+                    "btrfs {uuid}: {} subvolume{s_} {verb} made empty, the backup having none of {its} files (mounted nowhere, and no mount of the backup's shows {it}): {}",
+                    empty.len(),
+                    empty.join(", ")
                 ));
-                subs.retain(|x| !ts.iter().any(|(p, _)| *p == x.path));
-                self.timeshift
-                    .insert(uuid.clone(), ts.into_iter().map(|(p, _)| p).collect());
+            }
+            // Booted into a nobara-updater recovery root: it is restored,
+            // and only its own entry boots it; the system's other entries
+            // name its usual root, which the backup has none of.
+            if let Some(job) = mounts.iter().filter(|m| m.target == "/").find_map(|m| {
+                nobara_job_path(&m.subvol)
+                    .filter(|(_, name)| *name == "root")
+                    .map(|(job, _)| job.to_string())
+            }) {
+                let others_empty = if empty.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; an entry whose root is one made empty ({}) boots an empty root",
+                        empty.join(", ")
+                    )
+                };
+                self.notes.push(format!(
+                    "btrfs {uuid}: the source ran from nobara-updater's recovery root .nobara-updater/{job}/root (at /), restored there: its entry nobara-recovery-{job} boots it{others_empty}"
+                ));
             }
             for u in unmounted {
                 let at = u.target.trim_end_matches('/');
@@ -8517,25 +8724,28 @@ impl Builder<'_> {
             .collect()
     }
 
-    /// `v`, a subvolume of the btrfs `fs`, is one of its Timeshift
-    /// snapshots (`btrfs_plans`), which aren't made.
-    fn is_timeshift(&self, fs: &Value, v: &Value) -> bool {
-        let Some(ts) = s(fs, "uuid").and_then(|u| self.timeshift.get(&u)) else {
-            return false;
-        };
-        s(v, "path").is_some_and(|p| {
-            ts.contains(p.trim_start_matches("<FS_TREE>/").trim_start_matches('/'))
-        })
+    /// The kind of `v`, a subvolume of the btrfs `fs`, if it is one of the
+    /// snapshots `btrfs_plans` found outside the backup, which aren't made.
+    fn not_made_kind(&self, fs: &Value, v: &Value) -> Option<NotMade> {
+        let nm = s(fs, "uuid").and_then(|u| self.not_made.get(&u))?;
+        let p = s(v, "path")?;
+        nm.get(p.trim_start_matches("<FS_TREE>/").trim_start_matches('/'))
+            .copied()
     }
 
-    /// The source's IDs of the btrfs `fs`'s Timeshift snapshots.
-    fn timeshift_ids(&self, fs: &Value) -> Vec<u64> {
+    /// The source's IDs of the btrfs `fs`'s snapshots that aren't made,
+    /// with their kinds.
+    fn not_made_ids(&self, fs: &Value) -> Vec<(u64, NotMade)> {
         fs.get("subvolumes")
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
-            .filter(|v| self.is_timeshift(fs, v))
-            .filter_map(|v| v.get("id").and_then(Value::as_u64))
+            .filter_map(|v| {
+                Some((
+                    v.get("id").and_then(Value::as_u64)?,
+                    self.not_made_kind(fs, v)?,
+                ))
+            })
             .collect()
     }
 
@@ -8760,13 +8970,33 @@ pub(crate) fn mount_options(o: &str) -> String {
         })
         // util-linux's ro=vfs (or ro=fs): read-only too (MicroOS's /).
         .filter(|x| !x.starts_with("ro="))
-        .filter(|x| !x.starts_with("x-") && !x.starts_with("comment="))
+        // libmount's userspace-only options: x-* (kept in utab) and X-*
+        // (not even there; Nobara's X-fstrim.notrim), never the kernel's.
+        .filter(|x| !x.starts_with("x-") && !x.starts_with("X-") && !x.starts_with("comment="))
         .collect();
     if keep.is_empty() {
         "defaults".to_string()
     } else {
         keep.join(",")
     }
+}
+
+/// The options of `o` that change what a mount shows (util-linux 2.39's
+/// `X-mount.subdir=`, a subdirectory of the filesystem, and
+/// `X-mount.idmap=`, an ID-mapped view; `x-` spelled too): libmount's own,
+/// which `mount_options` drops with every other `X-*`/`x-*`.  Mounted
+/// without them, the restore would put the files at the filesystem's
+/// root, or with the unmapped owners: a problem (`Builder::mount`).
+pub(crate) fn view_options(o: &str) -> Vec<&str> {
+    o.split(',')
+        .filter(|x| {
+            let k = x.split_once('=').map_or(*x, |(k, _)| k);
+            matches!(
+                k,
+                "X-mount.subdir" | "x-mount.subdir" | "X-mount.idmap" | "x-mount.idmap"
+            )
+        })
+        .collect()
 }
 
 /// The option a FAT filesystem's mount for the restore needs so that the
@@ -9195,9 +9425,15 @@ impl Builder<'_> {
             // is the subvolume `@VirtualBox VMs`); `mount -o` on a command
             // line decodes nothing (audit records-2).  The dump keeps
             // fstab's spelling, which --reformat writes back.
-            let mut opts = mount_options(&crate::mounts::unescape(
-                &s(e, "options").unwrap_or_default(),
-            ));
+            let raw = crate::mounts::unescape(&s(e, "options").unwrap_or_default());
+            let view = view_options(&raw);
+            if !view.is_empty() {
+                self.problems.push(format!(
+                    "fstab's {file} mounts with {}: a subdirectory or an ID-mapped view of its filesystem, which the restore's mount doesn't make (mount_options drops libmount's X-* options); the backup's files under {file} would go back at the filesystem's root or with other owners",
+                    view.join(",")
+                ));
+            }
+            let mut opts = mount_options(&raw);
             // A transactional-update root names no subvolume: the default,
             // which during a pending update isn't the slot the backup's /
             // holds (load/transactional.rs).
@@ -12070,7 +12306,7 @@ impl Builder<'_> {
                 .into_iter()
                 .flatten()
                 .filter(|v| v.get("readonly").and_then(Value::as_bool) == Some(true))
-                .filter(|v| !self.is_timeshift(&fs, v)) // not made
+                .filter(|v| self.not_made_kind(&fs, v).is_none()) // not made
                 .filter_map(|v| {
                     s(v, "path").map(|p| p.trim_start_matches("<FS_TREE>/").to_string())
                 })

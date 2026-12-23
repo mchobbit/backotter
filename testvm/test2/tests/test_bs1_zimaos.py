@@ -1674,6 +1674,7 @@ true|*"test ! -e"*) [ ! -e "$T/$w-down" ] || exit 255; exit 0 ;;
 *restores/*) f=$(echo "$l" | sed 's/.*cat >"\$a\/\([^"]*\)".*/\1/'); echo "$w flush $f" >>"$T/log"; cat >"$T/flushed-$f" ;;
 *systemctl\ reboot*) echo "$w reboot" >>"$T/log" ;;
 *"sh -c"*tar\ -xpf*) echo "$w stage ${l%% sh -c*}" >>"$T/log"; cat >"$T/stage.tar" ;;
+*'sh -s -- drive-check') cat >/dev/null; echo "DRIVE-CHECK OK 1"; exit 0 ;;     # backshot1's drive check: the drive matches
 *) echo "$w other" >>"$T/log" ;;
 esac
 """

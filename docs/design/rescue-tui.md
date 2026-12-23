@@ -3721,6 +3721,16 @@ two (rescue-bin's bko-rescue is the pin's too until the next refresh):
   HoltTest2 runs the rest and neither fails nor stops for them, and a note in
   its plan and report names them.  So too with holt/ uncommitted and with
   `--holt-bin`.
+- **An older bko-rescue than rescue/'s** (since 2026-12-24) is still one a
+  round may ship, where holt/ hasn't moved, so its cells run; but each says
+  so, and a note in the plan and the report: `bko-rescue not tested as
+  rescue/ has it now`, with the commits since (not of tests, comments,
+  documents or version lines alone).  Where a run could tell nothing new the
+  cell is not runnable until the refresh: its newest run of the same two
+  binaries is a FAIL (a fix in rescue/ isn't in them), or its launcher,
+  bko-store or driver has changed since as well, and the two haven't passed
+  with it as it is.  An image that carries that pair then needs a refresh and
+  a rebuild, or a run by hand.
 - The launcher and bko-store are the checkout's, as the next image's;
   rustic-bko is the pinned image's.
 - The row (rows_holt.py) has both sha256s as the image gave them once they
@@ -3733,7 +3743,7 @@ two (rescue-bin's bko-rescue is the pin's too until the next refresh):
 
 | Change | The cells |
 |---|---|
-| no PASS yet; the last run failed | due |
+| no PASS yet; the last run failed | due (not once rescue/ has moved on from the one that failed: above) |
 | rescue-bin's bko-rescue (a refresh) | that platform's due (`changed:bin`) |
 | ht1.sh or ht1-bsd.sh (another variant's blocks aside), rescue-drive.py, config-part.py, img-boot.py, boot-test.py, drive.py, screen.py, the platform's launcher, bko-store; judge.py; the guest | due, as for any HoltTest2 cell's harness, judge and guest |
 | any bko-holt change but comments, tests and version lines, or one git can't show | due (`holt:pair`): ImgTest2 wants a PASS of the two together |

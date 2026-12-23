@@ -12,6 +12,16 @@ pub struct Names {
     /// How many names are below each directory asked for (`""` is `/`).  A
     /// name counts once, for the deepest; `lost+found` doesn't count.
     pub below: BTreeMap<String, u64>,
+    /// The same of the files that Mondo kept as big ones, those over 64 MiB,
+    /// without the directories that have none.
+    pub bigs: BTreeMap<String, u64>,
+}
+
+impl Names {
+    /// How many big files there are.
+    pub(super) fn all_bigs(&self) -> u64 {
+        self.bigs.values().sum()
+    }
 }
 
 const MIB: u64 = 1 << 20;
@@ -19,7 +29,7 @@ const MIB: u64 = 1 << 20;
 pub(super) const LOADERS_MAX: u64 = 16 * MIB;
 
 /// Names that are wanted for being there.
-const THERE: [&str; 9] = [
+pub(super) const THERE: [&str; 9] = [
     "ostree",
     "etc/multipath.conf",
     "etc/zfs/zpool.cache",
@@ -32,7 +42,7 @@ const THERE: [&str; 9] = [
 ];
 
 /// And for what is in them.
-const SMALL: [&str; 14] = [
+pub(super) const SMALL: [&str; 14] = [
     "etc/fstab",
     "etc/os-release",
     "usr/lib/os-release",
@@ -49,6 +59,18 @@ const SMALL: [&str; 14] = [
     "etc/mke2fs.conf",
 ];
 
+/// Whether NAME is a key of an encrypted disk that the system opens by itself,
+/// or the setting of an old initramfs for one.
+pub(super) fn key(name: &str) -> bool {
+    let keys = name.strip_prefix("etc/cryptsetup-keys.d/");
+    let one = [
+        "etc/initramfs-tools/conf.d/cryptroot",
+        "crypto_keyfile.bin",
+        "boot/crypto_keyfile.bin",
+    ];
+    keys.is_some_and(|k| !k.is_empty()) || one.contains(&name)
+}
+
 /// Whether the filter keeps NAME.
 pub fn wanted(name: &[u8]) -> bool {
     let below = |dir: &[u8]| name.strip_prefix(dir).is_some_and(|r| !r.is_empty());
@@ -61,7 +83,8 @@ pub fn wanted(name: &[u8]) -> bool {
         || child(b"usr/lib/modules/")
         || child(b"lib/modules/")
         || child(b"etc/lvm/backup/")
-        || std::str::from_utf8(name).is_ok_and(|n| mark(n).is_some() || fscrypt(n).is_some())
+        || std::str::from_utf8(name)
+            .is_ok_and(|n| key(n) || mark(n).is_some() || fscrypt(n).is_some())
         || THERE.iter().chain(&SMALL).any(|n| n.as_bytes() == name)
 }
 
@@ -113,8 +136,8 @@ pub(super) fn is_loader(path: &str) -> bool {
         || matches!(&file[..], "bootx64.efi" | "bootmgfw.efi")
 }
 
-/// Counts names for the deepest of some directories.
-pub(super) struct Counter(BTreeMap<Vec<u8>, u64>);
+/// Counts names for the deepest of some directories: all, and the big files.
+pub(super) struct Counter(BTreeMap<Vec<u8>, (u64, u64)>);
 
 impl Counter {
     /// DIRS without slashes at either end; `/`, `/usr`, `/etc` and `/var`
@@ -122,36 +145,40 @@ impl Counter {
     pub(super) fn new(dirs: impl IntoIterator<Item = String>) -> Self {
         let own = ["", "usr", "etc", "var"].map(String::from);
         let all = dirs.into_iter().chain(own);
-        Self(all.map(|d| (d.into_bytes(), 0)).collect())
+        Self(all.map(|d| (d.into_bytes(), (0, 0))).collect())
     }
 
-    pub(super) fn add(&mut self, name: &[u8]) {
+    pub(super) fn add(&mut self, name: &[u8], big: bool) {
         let mut dir = name;
         while let Some(i) = dir.iter().rposition(|&b| b == b'/') {
             dir = &dir[..i];
-            if self.count(dir, name) {
+            if self.count(dir, name, big) {
                 return;
             }
         }
         if !name.is_empty() {
-            self.count(b"", name);
+            self.count(b"", name, big);
         }
     }
 
-    fn count(&mut self, dir: &[u8], name: &[u8]) -> bool {
+    fn count(&mut self, dir: &[u8], name: &[u8], big: bool) -> bool {
         let Some(n) = self.0.get_mut(dir) else {
             return false;
         };
         // mkfs makes it, not a user.
         let rest = &name[dir.len()..];
         let made = rest.strip_prefix(b"/").unwrap_or(rest) == b"lost+found";
-        *n += u64::from(!made);
+        n.0 += u64::from(!made);
+        n.1 += u64::from(!made && big);
         true
     }
 
-    pub(super) fn done(self) -> BTreeMap<String, u64> {
-        let text = |d: Vec<u8>| String::from_utf8_lossy(&d).into_owned();
-        self.0.into_iter().map(|(d, n)| (text(d), n)).collect()
+    /// `Names::below` and `Names::bigs`.
+    pub(super) fn done(self) -> (BTreeMap<String, u64>, BTreeMap<String, u64>) {
+        let text = |d: &[u8]| String::from_utf8_lossy(d).into_owned();
+        let big = self.0.iter().filter(|(_, n)| n.1 > 0);
+        let big = big.map(|(d, n)| (text(d), n.1)).collect();
+        (self.0.iter().map(|(d, n)| (text(d), n.0)).collect(), big)
     }
 }
 
@@ -197,6 +224,21 @@ mod tests {
             assert!(!wanted(name.as_bytes()), "{name}");
         }
         assert!(wanted(b"boot/\xff"));
+        // What opens an encrypted disk, but not what the package brings.
+        for (name, is) in [
+            ("etc/cryptsetup-keys.d/root.key", true),
+            ("etc/cryptsetup-keys.d/a/b", true),
+            ("crypto_keyfile.bin", true),
+            ("boot/crypto_keyfile.bin", true),
+            ("etc/initramfs-tools/conf.d/cryptroot", true),
+            ("etc/cryptsetup-keys.d/", false),
+            ("etc/cryptsetup-keys.d", false),
+            ("etc/cryptsetup-initramfs/conf-hook", false),
+            ("home/crypto_keyfile.bin", false),
+        ] {
+            assert_eq!(key(name), is, "{name}");
+            assert!(!is || wanted(name.as_bytes()), "{name}");
+        }
     }
 
     #[test]
@@ -287,12 +329,13 @@ mod tests {
             "usr/lib/x",
             "home/a/b",
         ] {
-            c.add(name.as_bytes());
+            c.add(name.as_bytes(), name.starts_with("home") || name == "srv");
         }
-        let n = c.done();
+        let (n, big) = c.done();
         let of = |d: &str| n[d];
         assert_eq!((of("boot/efi"), of("boot"), of("srv")), (2, 2, 0));
         // bin, boot, #12, srv, b.
         assert_eq!((of(""), of("usr"), of("etc"), of("var")), (5, 1, 0, 0));
+        assert_eq!(big, [(String::new(), 2)].into());
     }
 }

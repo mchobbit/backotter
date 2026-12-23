@@ -627,7 +627,7 @@
       },
       {
         "code": "not_recorded",
-        "text": "not recorded, so new: the GUIDs and names of the partitions on vda"
+        "text": "not recorded: the partitions' GUIDs and names on vda, which are new, and their attributes, of which none is set"
       },
       {
         "code": "no_label",

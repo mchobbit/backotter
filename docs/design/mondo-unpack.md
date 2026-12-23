@@ -46,7 +46,8 @@ job.  The default target is `/mnt/bko-target`.
 `--layout FILE` names the layout the target was made from (mondo-layout.md).
 `unpack` then starts only if that layout is of this backup and accepted, and its
 file systems are mounted in the target.  It changes nothing in what is
-restored.
+restored.  At the end the report has the accepted points to look at: "The
+report".
 
 | Exit | Meaning |
 |---|---|
@@ -116,7 +117,10 @@ The layout, with `--layout`, after the media and before the target.  All of
   [`not_a_layout`];
 - one of another backup [`layout_other_backup`];
 - one that can't be used [`layout_bad`];
-- one with open points nobody accepted, or edited since [`layout_not_accepted`];
+- one that an earlier version made, whose points have no levels [`layout_old`];
+- one with open points nobody accepted, or edited since [`layout_not_accepted`].
+  This goes by the token, not by the file's `format`: a draft whose format was
+  changed by hand is refused here too, and the text says so;
 - a backup that `layout` itself refuses, by that refusal's own code (`luks` or
   `needs_answer`, say).
 
@@ -683,6 +687,21 @@ stderr, one line a step and at most one in two seconds within it.  Names are
 printed with control characters, bytes that aren't UTF-8 and backslashes
 escaped, so a file name can't forge a line, in a refusal neither.
 
+With `--layout`, and if the run came to its end, the open points of the layout
+whose outcome only the restored system shows come before the last line: those
+of the levels `start` and `loss` (mondo-layout.md, "Levels").  They are the ones
+worked out now, with their values:
+
+```
+Check these now:
+  ext4 on vda1, vda3: block size 4096, inode size 256, features has_journal ...
+      if wrong:  the system doesn't start if its GRUB or its kernel can't read
+                 one of them
+```
+
+They are in the report alone, never in the target, and change neither what is
+restored nor the exit status.
+
 With `--json`, stdout holds exactly one document.  Every document has:
 
 | Field | |
@@ -703,6 +722,7 @@ The first two formats also have:
 | `stopped` | null, or why it ended early |
 | `counts` | as `report::Counts`; `no_checksum` and `no_checksum_bytes` are the files whose data have none; null for a dry run |
 | `incomplete`, `notes` | each `{"items": [...], "unlisted": N}` |
+| `check_now` | the points above, as in the layout's `mondo.open`; null without `--layout`, in a dry run and in one that stopped |
 
 An item is `{"code", "path", "path_hex", "set", "text"}`.  `path` is absolute,
 as on the source; where it isn't UTF-8 the bad bytes are U+FFFD and `path_hex`

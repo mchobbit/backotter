@@ -72,11 +72,11 @@ pub fn backup(media: &Media, tools: &Tools) -> Result<Backup, Refusal> {
     b.dirs = empty.map(|(n, _)| n).collect();
     b.loaders = loaders(media, tools, &b.names);
     let mut counter = Counter::new(mount_points(&b));
-    each_name(media, |n, _| {
-        counter.add(n);
+    each_name(media, |n, set| {
+        counter.add(n, set.is_none());
         Ok(())
     })?;
-    b.names.below = counter.done();
+    (b.names.below, b.names.bigs) = counter.done();
     Ok(b)
 }
 
@@ -205,11 +205,22 @@ fn mount_points(b: &Backup) -> BTreeSet<String> {
                 .map(|r| r.mount),
         );
     }
-    // One made by hand is only in the log.  What isn't on a device (`/proc`,
-    // a share) keeps its files with the file system above it.
+    // One made by hand is only in the log.  What is neither on a device nor a
+    // share (`/proc`) keeps its files with the file system above it.
+    let on = |device: &str, kind: &str| device.starts_with("/dev/") || tables::share(device, kind);
     if let Some(Ok(mounts)) = b.log.mounts.here().map(|t| tables::mounts(t)) {
-        let disks = mounts.into_iter().filter(|m| m.source.starts_with("/dev/"));
-        all.extend(disks.map(|m| m.target));
+        all.extend(
+            mounts
+                .into_iter()
+                .filter(|m| on(&m.source, &m.fstype))
+                .map(|m| m.target),
+        );
+    } else if let Some(Ok(rows)) = b.log.df.here().map(|t| tables::df(t)) {
+        all.extend(
+            rows.into_iter()
+                .filter(|r| on(&r.device, &r.kind))
+                .map(|r| r.target),
+        );
     }
     let absolute = all.iter().filter_map(|m| m.strip_prefix('/'));
     absolute.map(Into::into).collect()
@@ -232,10 +243,16 @@ mod tests {
                        box:/x on /srv type nfs (rw)\n";
         b.log.mounts = Found::Here(mounts.to_vec());
         let all: Vec<_> = mount_points(&b).into_iter().collect();
-        assert_eq!(all, ["", "home", "mnt/by hand"]);
-        // Without a log that can be read: fstab's.
+        assert_eq!(all, ["", "home", "mnt/by hand", "srv"]);
+        // Without that list: by the other one in the log.
         b.log.mounts = Found::Here(b"?".to_vec());
         assert_eq!(mount_points(&b).len(), 2);
+        let df = b"Filesystem Type 1K-blocks Used Available Use% Mounted on\n\
+                   /dev/vdc1 ext4 100 40 50 45% /mnt/by hand\n\
+                   box:/x nfs 100 40 60 40% /srv\n";
+        b.log.df = Found::Here(df.to_vec());
+        let all: Vec<_> = mount_points(&b).into_iter().collect();
+        assert_eq!(all, ["", "home", "mnt/by hand", "srv"]);
     }
 }
 
@@ -309,10 +326,9 @@ pub(crate) mod fixture {
         for (set, n) in split("names") {
             b.names.kept.insert(n, set.parse().ok());
         }
-        for (count, d) in split("below") {
-            b.names
-                .below
-                .insert(d[1..].to_owned(), count.parse().unwrap());
+        for (file, to) in [("below", &mut b.names.below), ("bigs", &mut b.names.bigs)] {
+            let count = |(n, d): (String, String)| (d[1..].to_owned(), n.parse().unwrap());
+            to.extend(split(file).into_iter().map(count));
         }
         let odd: BTreeMap<_, _> = split("odd").into_iter().map(|(k, n)| (n, k)).collect();
         for (n, set) in &b.names.kept {
@@ -357,11 +373,10 @@ pub(crate) mod fixture {
                 "{name}"
             );
             assert_eq!(real.records, cut.records, "{name}");
-            assert_eq!(real.names.kept, cut.names.kept, "{name}");
             assert_eq!(real.files, cut.files, "{name}");
             assert_eq!(real.loaders, cut.loaders, "{name}");
             assert_eq!(real.dirs, cut.dirs, "{name}");
-            assert_eq!(real.names.below, cut.names.below, "{name}");
+            assert_eq!(real.names, cut.names, "{name}");
             assert_eq!(
                 format!("{:?}", real.log),
                 format!("{:?}", cut.log),

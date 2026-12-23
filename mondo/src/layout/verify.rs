@@ -5,8 +5,9 @@
 
 use super::Fault;
 use super::assemble::{DRAFT, READY};
-use super::refs::{HARDWARE, unhex};
+use super::refs::{hardware, unhex};
 use super::refuse::{self, Family};
+use super::volumes;
 use crate::json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -807,8 +808,7 @@ impl<'a> Verify<'a> {
                 say(format!("resolves_to is {name}, which has nothing on it"));
             }
             // Nothing in the layout says which device a hardware name is.
-            let hardware = HARDWARE.iter().any(|h| spec.starts_with(h));
-            if !hardware && self.named(spec).is_none_or(|o| o.path != d.path) {
+            if !hardware(spec) && self.named(spec).is_none_or(|o| o.path != d.path) {
                 say(format!("{spec} isn't {name}"));
             }
         }
@@ -842,6 +842,7 @@ impl<'a> Verify<'a> {
         } else if let Some(l) = tagged(spec, "PARTLABEL") {
             all.find(|(_, d)| d.partlabel == Some(l.as_str()))
         } else {
+            let spec = volumes::unlinked(spec);
             let name = spec.strip_prefix("/dev/")?;
             all.find(|(n, d)| {
                 *n == name

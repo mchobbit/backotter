@@ -2,15 +2,31 @@
 
 use super::Level;
 use super::accept::Judged;
+use super::make::{MADE_UP, NO_RECORD};
+use super::nolog::ONLY_LOG;
 use super::parttypes::{self, TypeGuess};
 use crate::entry::show;
 use crate::json::Value;
 use crate::render::plain;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::io::{self, Write};
 
-/// Where a line of an open point is broken.
+/// Where a line is broken: a console has 80 columns.
 const WIDTH: usize = 78;
+/// Where the texts of an open point start.
+const TEXTS: usize = 17;
+
+/// The open points whose answers under `change it` say what is used already.
+/// Those of the others say something else.
+pub(super) const USED: [&str; 6] = [
+    "disk_id",
+    "disk_size",
+    "starts",
+    "types",
+    "fs_uuid",
+    "lvm_layout",
+];
 
 /// LAYOUT, its open points and notes; with JUDGED the edits too, and the open
 /// points are those of the layout made again.
@@ -55,14 +71,18 @@ pub fn text(layout: &Value, judged: Option<&Judged>, out: &mut dyn Write) -> io:
         }
     }
     if !open.is_empty() {
-        writeln!(out, "\n{}", intro(open))?;
+        writeln!(out)?;
+        wrap(out, "", "", &intro(open))?;
+    }
+    if open.iter().any(|o| o.get_str("why") == Some(ONLY_LOG)) {
+        writeln!(out)?;
+        wrap(out, "", "", NO_LOG)?;
     }
     for level in Level::ALL {
         let mut of_it = open.iter().filter(|o| level_of(o) == level).peekable();
         if of_it.peek().is_some() {
             writeln!(out)?;
-            // As it is, however long: it is what is looked for.
-            writeln!(out, "{}", level.heading())?;
+            wrap(out, "", "", level.heading())?;
         }
         for o in of_it {
             point(o, out)?;
@@ -78,19 +98,39 @@ pub fn text(layout: &Value, judged: Option<&Judged>, out: &mut dyn Write) -> io:
     Ok(())
 }
 
+/// Said once, and not at each of the points that come from it.
+const NO_LOG: &str = "Mondo's log is missing or can't be used.  What only the log has of the \
+                      disks, their sizes, places and types, is worked out from other records.";
+
 /// What stands above the OPEN points, once.
 fn intro(open: &[Value]) -> String {
-    let guess = |o: &&Value| o.get_str("kind") == Some("guess");
-    let (n, them) = match open.iter().filter(guess).count() {
-        // What is lost, or was never tested, is nothing that was filled in.
-        0 => return "Read this before you erase a disk.".into(),
-        1 => ("1 thing".into(), "it"),
-        n => (format!("{n} things"), "them"),
+    let kind = |o: &Value, k| o.get_str("kind") == Some(k);
+    let guesses = open.iter().filter(|o| kind(o, "guess")).count();
+    let gone = |o: &&Value| kind(o, "left_out") && level_of(o) == Level::Loss;
+    let gone = open.iter().filter(gone).count();
+    let things = |n: usize| match n {
+        1 => "1 thing".to_string(),
+        n => format!("{n} things"),
     };
-    format!(
-        "Mondo didn't record everything that is needed to make this machine again.\n\
-         bko-mondo filled in {n} itself.  Read {them} before you erase a disk."
-    )
+    let will = |n: usize| format!("{} will be missing", things(n));
+    match (guesses, gone) {
+        // What was never tested is nothing that was filled in.
+        (0, 0) => "Read this before you erase a disk.".into(),
+        (0, n) => format!("{}.  Read this before you erase a disk.", will(n)),
+        (n, gone) => {
+            let more = if gone > 0 {
+                format!(", and {}", will(gone))
+            } else {
+                String::new()
+            };
+            let them = if n + gone == 1 { "it" } else { "them" };
+            format!(
+                "Mondo didn't record everything that is needed to make this machine again.  \
+                 bko-mondo filled in {} itself{more}.  Read {them} before you erase a disk.",
+                things(n)
+            )
+        }
+    }
 }
 
 /// The level of the open point O; without one that is known it is the worst.
@@ -107,21 +147,28 @@ fn point(o: &Value, out: &mut dyn Write) -> io::Result<()> {
     let from = match from.as_str() {
         _ if o.get_str("kind") == Some("unproven") => String::new(),
         "user" => String::new(),
+        _ if source == NO_RECORD => String::new(),
+        _ if source == MADE_UP => format!(" ({source})"),
         "derived" => format!(" (worked out from {source})"),
         "default" => format!(" (by default: {source})"),
         _ => format!(" (from {source})"),
     };
-    let rest = " ".repeat(17);
+    let rest = " ".repeat(TEXTS);
     wrap(out, "      why:       ", &rest, &format!("{why}{from}"))?;
     wrap(out, "      if wrong:  ", &rest, &get("risk"))?;
     let change = o.arr_at(&["change"]).iter().filter_map(Value::as_str);
-    let change: Vec<String> = change
+    // With its value each is one word: it is there to be copied.
+    let mut change: Vec<String> = change
         .map(|c| format!("--set {}", word(&plain(c))))
         .collect();
     if change.is_empty() {
         return Ok(());
     }
-    wrap(out, "      change it: ", &rest, &change.join(" "))
+    if o.get_str("code").is_some_and(|c| USED.contains(&c)) {
+        change.push("(used now)".into());
+    }
+    let words = change.iter().map(String::as_str);
+    broken(out, "      change it: ", &rest, words)
 }
 
 /// TEXT as one word for a shell, where a name in it has a space.
@@ -144,17 +191,27 @@ pub fn afterwards(points: &[Value], out: &mut dyn Write) -> io::Result<()> {
     for o in points {
         let get = |k| plain(o.get_str(k).unwrap_or(""));
         wrap(out, "  ", "    ", &get("what"))?;
-        wrap(out, "      if wrong:  ", &" ".repeat(17), &get("risk"))?;
+        wrap(out, "      if wrong:  ", &" ".repeat(TEXTS), &get("risk"))?;
     }
     Ok(())
 }
 
 /// TEXT in lines of `WIDTH`, the first after FIRST and the others after REST.
 fn wrap(out: &mut dyn Write, first: &str, rest: &str, text: &str) -> io::Result<()> {
+    broken(out, first, rest, text.split(' '))
+}
+
+/// As `wrap`, but only between the WORDS.
+fn broken<'a>(
+    out: &mut dyn Write,
+    first: &str,
+    rest: &str,
+    words: impl Iterator<Item = &'a str>,
+) -> io::Result<()> {
     let mut line = first.to_string();
     // The spaces before the next word: two after a sentence.
     let (mut empty, mut gap) = (true, 0);
-    for word in text.split(' ') {
+    for word in words {
         if word.is_empty() {
             gap += 1;
             continue;
@@ -196,13 +253,13 @@ impl Page<'_> {
             format!("{} {}", id.unwrap_or_default(), version.unwrap_or_default())
         };
         let os = get(&["mondo", "backup", "system"]).unwrap_or_else(os);
-        write!(out, "Backup of {host}: {}", os.trim_end())?;
+        let mut line = format!("Backup of {host}: {}", os.trim_end());
         if let Some(made) = get(&["mondo", "backup", "made"]) {
-            write!(out, ", made {made}")?;
+            let _ = write!(line, ", made {made}");
         }
-        writeln!(out)?;
+        wrap(out, "", "  ", &line)?;
         if let Some(grade) = self.grade {
-            writeln!(out, "{}", plain(grade))?;
+            wrap(out, "", "", &plain(grade))?;
         }
         let uefi = l.str_at(&["firmware", "mode"]) == Some("uefi");
         let shim = l.bool_at(&["boot", "loader", "via_shim"]) == Some(true);
@@ -312,13 +369,20 @@ impl Page<'_> {
     }
 }
 
-/// ROWS with their columns under each other, the sizes to the right.
+/// ROWS with their columns under each other, the sizes to the right.  The
+/// UUIDs come on lines of their own where one row would be too long.
 fn table_of(rows: &[[String; 6]], out: &mut dyn Write) -> io::Result<()> {
     let width = |i: usize| rows.iter().map(|r| r[i].chars().count()).max().unwrap_or(0);
     let w: [usize; 6] = std::array::from_fn(width);
+    let apart = w.iter().map(|w| w + 2).sum::<usize>() > WIDTH;
     for [name, size, kind, fs, file, uuid] in rows {
+        let (last, below) = if apart {
+            ("", &uuid[..])
+        } else {
+            (&uuid[..], "-")
+        };
         let line = format!(
-            "  {name:<a$}  {size:>b$}  {kind:<c$}  {fs:<d$}  {file:<e$}  {uuid}",
+            "  {name:<a$}  {size:>b$}  {kind:<c$}  {fs:<d$}  {file:<e$}  {last}",
             a = w[0],
             b = w[1],
             c = w[2],
@@ -326,6 +390,9 @@ fn table_of(rows: &[[String; 6]], out: &mut dyn Write) -> io::Result<()> {
             e = w[4],
         );
         writeln!(out, "{}", line.trim_end())?;
+        if below != "-" {
+            writeln!(out, "  {:<a$}  UUID {below}", "", a = w[0])?;
+        }
     }
     Ok(())
 }
@@ -382,6 +449,7 @@ mod tests {
     use super::super::testing::*;
     use super::super::{Facts, accept};
     use super::*;
+    use crate::json::Obj;
 
     fn shown(v: &Value, j: Option<&Judged>) -> String {
         let mut out = Vec::new();
@@ -396,13 +464,16 @@ mod tests {
     #[test]
     fn the_text_for_the_uefi_machine() {
         let want = "\
-Backup of ubuntu24-uefi: Ubuntu 24.04.5 LTS, made Tue Dec 22 10:45:58 AM UTC 2026
+Backup of ubuntu24-uefi: Ubuntu 24.04.5 LTS, made Tue Dec 22 10:45:58 AM UTC
+  2026
 Restores of this system from Mondo backups have been tested.
 UEFI, GRUB through shim
 
 Disk vda, 16 GiB, GPT
-  vda1   763 MiB  EFI System        vfat  /boot/efi  DF75-11F7
-  vda2  15.3 GiB  Linux filesystem  ext4  /          29c1c826-d4e3-460d-bc21-c0c1df419ae1
+  vda1   763 MiB  EFI System        vfat  /boot/efi
+        UUID DF75-11F7
+  vda2  15.3 GiB  Linux filesystem  ext4  /
+        UUID 29c1c826-d4e3-460d-bc21-c0c1df419ae1
 
 Mondo didn't record everything that is needed to make this machine again.
 bko-mondo filled in 2 things itself.  Read them before you erase a disk.
@@ -425,14 +496,90 @@ Notes (4):
   ";
         let got = of(&ubuefi());
         assert!(got.starts_with(want), "{got}");
-        assert!(got.lines().all(|l| l.chars().count() <= 100), "{got}");
+        assert!(got.lines().all(|l| l.chars().count() <= WIDTH), "{got}");
+    }
+
+    #[test]
+    fn the_uuids_are_in_the_rows_where_there_is_room() {
+        let row = |uuid: &str| ["vda1", "1 GiB", "Linux", "vfat", "/boot", uuid].map(Into::into);
+        let table = |uuid: &str| {
+            let mut out = Vec::new();
+            table_of(&[row(uuid)], &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let line = "  vda1  1 GiB  Linux  vfat  /boot";
+        assert_eq!(table("DF75-11F7"), format!("{line}  DF75-11F7\n"));
+        assert_eq!(table("-"), format!("{line}  -\n"));
+        let long = "x".repeat(43);
+        assert_eq!(table(&long), format!("{line}  {long}\n"));
+        let long = "x".repeat(44);
+        assert_eq!(table(&long), format!("{line}\n        UUID {long}\n"));
+    }
+
+    #[test]
+    fn the_introduction_counts_what_will_be_gone_too() {
+        let point = |kind: &str, level: &str| Obj::new().set("kind", kind).set("level", level);
+        let guess = || point("guess", "start").build();
+        let gone = || point("left_out", "loss").build();
+        let other = || point("left_out", "start").build();
+        let one = "Mondo didn't record everything that is needed to make this machine again.  \
+                   bko-mondo filled in ";
+        for (open, want) in [
+            (vec![other()], "Read this before you erase a disk.".into()),
+            (
+                vec![gone()],
+                "1 thing will be missing.  Read this before you erase a disk.".into(),
+            ),
+            (
+                vec![guess()],
+                format!("{one}1 thing itself.  Read it before you erase a disk."),
+            ),
+            (
+                vec![guess(), other(), gone()],
+                format!(
+                    "{one}1 thing itself, and 1 thing will be missing.  Read them before you \
+                     erase a disk."
+                ),
+            ),
+            (
+                vec![guess(), gone(), guess(), gone()],
+                format!(
+                    "{one}2 things itself, and 2 things will be missing.  Read them before you \
+                     erase a disk."
+                ),
+            ),
+        ] {
+            assert_eq!(intro(&open), want);
+        }
+    }
+
+    /// A name with its value is one word, whatever its length.
+    #[test]
+    fn an_answer_is_not_broken() {
+        let answers: Vec<Value> = (1..9)
+            .map(|n| format!("vda{n}.sectors=2755174{n}").as_str().into())
+            .collect();
+        let o = Obj::new()
+            .set("code", "starts")
+            .set("from", "derived")
+            .set("source", MADE_UP)
+            .set("why", "why")
+            .set("change", Value::Arr(answers));
+        let mut out = Vec::new();
+        point(&o.build(), &mut out).unwrap();
+        let got = String::from_utf8(out).unwrap();
+        assert!(got.contains("\n      why:       why (made up)\n"), "{got}");
+        let change = got.split_once("change it: ").unwrap().1;
+        assert!(change.trim_end().ends_with("(used now)"), "{got}");
+        assert!(change.lines().all(|l| !l.ends_with("--set")), "{got}");
+        assert!(got.lines().all(|l| l.chars().count() <= WIDTH), "{got}");
     }
 
     #[test]
     fn volumes_and_guesses_are_marked() {
         let got = of(&rlvm());
         assert!(
-            got.contains("\nVolumes\n  rl_rocky10-lvm/root  13.4 GiB  on vda3"),
+            got.contains("\nVolumes\n  rl_rocky10-lvm/root  13.4 GiB  on vda3  xfs   /\n"),
             "{got}"
         );
         assert!(!got.contains(" ?"), "{got}");
@@ -460,6 +607,7 @@ Notes (4):
         );
         assert!(got.contains("\n  vda.id is 11223344, as you say"), "{got}");
         assert!(
+            // Of an answer the backup's own is offered.
             got.contains("\n      change it: --set vda.id=6fbfc5db\n"),
             "{got}"
         );
@@ -477,7 +625,7 @@ Notes (4):
         let v = made(&f, &["vda.table=dos"]);
         let got = shown(&v, None);
         let places: Vec<usize> = [
-            "If one of these is wrong, the restore can stop halfway, with the disks already \
+            "If one of these is wrong, the restore can stop halfway, with the disks already\n\
              erased:\n",
             "If one of these is wrong, the restored system may not start:\n",
             "These will be gone or unprotected after the restore:\n",
@@ -493,6 +641,18 @@ Notes (4):
         assert!(!got.contains("--hash"), "{got}");
         let n = v.arr_at(&["mondo", "open"]).iter();
         let n = n.filter(|o| o.get_str("kind") == Some("guess")).count();
+        // Once for all of them that there is no log.
+        assert_eq!(
+            got.matches("Mondo's log is missing or can't be used.")
+                .count(),
+            1
+        );
+        assert_eq!(
+            got.matches("\n      why:       only Mondo's log has it (")
+                .count(),
+            6,
+            "{got}"
+        );
         assert!(got.contains(&format!(
             "\nbko-mondo filled in {n} things itself.  Read them "
         )));

@@ -10,7 +10,7 @@ use super::mountlist::{self, MountRow};
 use super::names::{esp, vendor};
 use super::tables::{self, DfRow, FstabLine, Mbr, Mounted, Swap};
 use super::{Bad, Found, Names, NotUnderstood, Note, Small};
-use crate::media::IS_LINK;
+use crate::media::{IS_DIR, IS_LINK};
 use crate::sha256;
 use std::collections::BTreeMap;
 
@@ -44,11 +44,15 @@ pub struct Facts {
 
     // The system's files.
     pub fstab: Found<Vec<FstabLine>>,
+    /// Mondo's own copy of it.
+    pub fstab_copy: Found<Vec<FstabLine>>,
     pub crypttab: Found<Vec<String>>,
     pub mdadm: Found<Vec<String>>,
     /// The first of `/etc/os-release` and `/usr/lib/os-release` that is a
     /// file.
     pub os_release: Found<Shell>,
+    /// Why it is the second of them, where the first isn't a link to it.
+    pub os_copy: Option<String>,
     pub hostname: Found<String>,
     pub default_grub: Found<Shell>,
     /// `/etc/kernel/cmdline`.
@@ -59,16 +63,27 @@ pub struct Facts {
     pub mke2fs: Found<Mke2fs>,
     /// By the group's name.
     pub lvm_backups: BTreeMap<String, Found<VgText>>,
-    /// Whether LVM's `system.devices` names a PV by its device.
-    pub lvm_devnames: Found<bool>,
+    /// The physical volumes in LVM's `system.devices`.
+    pub lvm_devices: Found<Vec<LvmDevice>>,
     /// `/boot/grub/grub.cfg` and `/boot/grub2/grub.cfg`, by path.
     pub grub_cfg: BTreeMap<String, Found<GrubFacts>>,
     /// By the file's name in `/boot/loader/entries`.
     pub loader_entries: BTreeMap<String, Found<GrubFacts>>,
     pub esps: Vec<Esp>,
     pub names: Names,
+    /// Second copies that are there and can't be read, and why.
+    pub unread: Vec<(String, String)>,
 
     pub notes: Vec<Note>,
+}
+
+/// A line of `system.devices`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LvmDevice {
+    /// What LVM knows it by: `sys_wwid`, `crypt_uuid`.  `devname` is its
+    /// name, which another disk won't have.
+    pub kind: String,
+    pub device: String,
 }
 
 /// A directory with files in its `EFI/`.
@@ -92,11 +107,24 @@ pub struct EspFile {
     pub sha256: Option<String>,
 }
 
+impl Facts {
+    /// Whether any part of Mondo's log can be used.
+    pub(super) fn has_log(&self) -> bool {
+        self.fdisk.here().is_some()
+            || self.mounts.here().is_some()
+            || self.cmdline.here().is_some()
+            || self.swaps.here().is_some()
+            || self.partitions.here().is_some()
+            || self.df.here().is_some()
+    }
+}
+
 /// Every parser over its part of BACKUP.
 pub fn read(backup: &Backup) -> Facts {
     let b = Source(backup);
     let log = &backup.log;
     let mut notes = backup.notes.clone();
+    let (os_release, os_copy) = b.os_release();
     Facts {
         serial: backup.serial.clone(),
         made: backup.made.clone(),
@@ -126,11 +154,13 @@ pub fn read(backup: &Backup) -> Facts {
         excluded: log.excluded.iter().cloned().collect(),
 
         fstab: b.fstab(&mut notes),
+        fstab_copy: b.record("etc/fstab", "Mondo's copy of /etc/fstab", tables::fstab),
         crypttab: b.file("etc/crypttab", tables::crypttab),
         mdadm: b.first(["etc/mdadm/mdadm.conf", "etc/mdadm.conf"], |_, t| {
             tables::mdadm(t)
         }),
-        os_release: b.os_release(&mut notes),
+        os_release,
+        os_copy,
         hostname: b.hostname(),
         default_grub: b.shell("etc/default/grub"),
         kernel_cmdline: b.file("etc/kernel/cmdline", |t| {
@@ -143,13 +173,14 @@ pub fn read(backup: &Backup) -> Facts {
             found => found,
         },
         lvm_backups: b.below("etc/lvm/backup/", lvm::backup),
-        lvm_devnames: b.file("etc/lvm/devices/system.devices", devnames),
+        lvm_devices: b.file("etc/lvm/devices/system.devices", lvm_devices),
         grub_cfg: b.grub_cfg(),
         loader_entries: b.below("boot/loader/entries/", |name, t| {
             grubcfg::scan(&format!("/boot/loader/entries/{name}"), t)
         }),
         esps: b.esps(),
         names: backup.names.clone(),
+        unread: b.unread(),
         notes,
     }
 }
@@ -205,23 +236,47 @@ impl Source<'_> {
         })
     }
 
-    /// A damaged `/etc/os-release` is as good as none if the system has the
-    /// other.
-    fn os_release(&self, notes: &mut Vec<Note>) -> Found<Shell> {
+    /// The second copy of what was taken from another file is only missed if
+    /// somebody says so.
+    fn unread(&self) -> Vec<(String, String)> {
+        let (files, records) = (&self.0.files, &self.0.records);
+        let why = |f: Option<&Small>| match f {
+            Some(Small::Unreadable(why)) if why != IS_LINK && why != IS_DIR => Some(why.clone()),
+            _ => None,
+        };
+        let there = |path: &str| matches!(files.get(path), Some(f) if *f != Small::Absent);
+        let mut out = Vec::new();
+        for path in ["etc/mke2fs.conf", "etc/raidtab"] {
+            let why = why(records.get(path)).filter(|_| there(path));
+            out.extend(why.map(|w| (format!("Mondo's copy of /{path}"), w)));
+        }
+        for (first, path) in [
+            ("etc/mdadm/mdadm.conf", "etc/mdadm.conf"),
+            ("etc/os-release", "usr/lib/os-release"),
+        ] {
+            let link = matches!(files.get(first), Some(Small::Unreadable(w)) if w == IS_LINK);
+            let why = why(files.get(path)).filter(|_| there(first) && !link);
+            out.extend(why.map(|w| (format!("/{path}"), w)));
+        }
+        out
+    }
+
+    /// Where `/etc/os-release` can't be read, or isn't there, the other must
+    /// do, and why that is so.  A link to the other is the usual thing.
+    fn os_release(&self) -> (Found<Shell>, Option<String>) {
         let paths = ["etc/os-release", "usr/lib/os-release"];
         let found = self.first(paths, conf::shell);
-        let Found::Bad(Bad::Unreadable { what, why }) = &found else {
-            return found;
+        let gone = matches!(self.0.files.get(paths[0]), None | Some(Small::Absent));
+        let why = match &found {
+            Found::Bad(Bad::Unreadable { why, .. }) => why.clone(),
+            Found::Here(_) if gone => "it isn't in the backup".into(),
+            _ => return (found, None),
         };
         let other = self.shell(paths[1]);
         if other.here().is_none() {
-            return found;
+            return (found, None);
         }
-        notes.push(Note {
-            code: "os_release_copy",
-            text: format!("{what} can't be read ({why}): /usr/lib/os-release was used"),
-        });
-        other
+        (other, Some(why))
     }
 
     /// Every file read below DIR, by its name there.
@@ -351,17 +406,24 @@ fn parsed<T>(section: &Found<Vec<u8>>, f: impl FnOnce(&[u8]) -> Parsed<T>) -> Fo
     }
 }
 
-/// Whether LVM's `system.devices` has a PV by its name, which another disk
-/// won't have: `IDTYPE=devname IDNAME=/dev/vda3 DEVNAME=/dev/vda3 PVID=...`.
-fn devnames(text: &[u8]) -> Parsed<bool> {
-    let mut any = false;
+/// `IDTYPE=devname IDNAME=/dev/vda3 DEVNAME=/dev/vda3 PVID=...`.
+fn lvm_devices(text: &[u8]) -> Parsed<Vec<LvmDevice>> {
+    let mut all = Vec::new();
     for row in tables::rows("/etc/lvm/devices/system.devices", text) {
-        any |= row?
-            .1
-            .split_ascii_whitespace()
-            .any(|w| w == "IDTYPE=devname");
+        let line = row?.1;
+        let of = |key: &str| {
+            let mut words = line.split_ascii_whitespace();
+            let v = words.find_map(|w| w.strip_prefix(key)?.strip_prefix('='));
+            v.unwrap_or_default().to_string()
+        };
+        if line.contains("IDTYPE=") {
+            all.push(LvmDevice {
+                kind: of("IDTYPE"),
+                device: of("DEVNAME"),
+            });
+        }
     }
-    Ok(any)
+    Ok(all)
 }
 
 #[cfg(test)]
@@ -379,6 +441,25 @@ mod tests {
             panic!("{path}");
         };
         *b = to(std::str::from_utf8(b).unwrap()).into_bytes();
+    }
+
+    /// A second copy that can't be read is told, even if the first will do.
+    #[test]
+    fn a_second_copy_that_cannot_be_read_is_known() {
+        let mut b = fixture::load("deb");
+        assert_eq!(read(&b).unread, []);
+        let small = || Small::Unreadable("damaged".into());
+        b.records.insert("etc/mke2fs.conf".into(), small());
+        b.files.insert("etc/mdadm.conf".into(), small());
+        let names: Vec<String> = read(&b).unread.into_iter().map(|u| u.0).collect();
+        assert_eq!(
+            names,
+            ["Mondo's copy of /etc/mke2fs.conf", "/etc/mdadm.conf"]
+        );
+        // Often a link to the first.
+        let link = Small::Unreadable(IS_LINK.into());
+        b.files.insert("etc/mdadm.conf".into(), link);
+        assert_eq!(read(&b).unread.len(), 1);
     }
 
     /// What holds for all three, each from two places.
@@ -455,10 +536,12 @@ mod tests {
         assert_eq!(here(&uefi.swaps)[0].kind, "file");
         assert_eq!(here(&rlvm.selinux)["SELINUX"], "enforcing");
         assert_eq!(deb.selinux, Found::Absent);
-        assert_eq!(
-            (&deb.lvm_devnames, &rlvm.lvm_devnames),
-            (&Found::Absent, &Found::Here(true))
-        );
+        assert_eq!(deb.lvm_devices, Found::Absent);
+        let pv = LvmDevice {
+            kind: "devname".into(),
+            device: "/dev/vda3".into(),
+        };
+        assert_eq!(*here(&rlvm.lvm_devices), [pv]);
         assert_eq!(
             rlvm.lvm_backups.keys().collect::<Vec<_>>(),
             ["rl_rocky10-lvm"]
@@ -530,7 +613,7 @@ mod tests {
             matches!(f.lvm_backups["rl_rocky10-lvm"], Found::Bad(_)),
             "lvm",
         );
-        unread(matches!(f.lvm_devnames, Found::Bad(_)), "system.devices");
+        unread(matches!(f.lvm_devices, Found::Bad(_)), "system.devices");
         unread(
             matches!(f.grub_cfg["/boot/grub2/grub.cfg"], Found::Bad(_)),
             "grub.cfg",
@@ -571,7 +654,9 @@ mod tests {
         b.files
             .insert("etc/os-release".into(), Small::Unreadable("damaged".into()));
         assert_eq!(here(&id(&b))["ID"], "debian");
-        assert_eq!(read(&b).notes[0].code, "os_release_copy");
+        // Then nobody knows which it is: no note is enough for that.
+        assert_eq!(read(&b).os_copy.as_deref(), Some("damaged"));
+        assert_eq!(read(&b).notes, []);
         let own = b.files.insert("usr/lib/os-release".into(), Small::Absent);
         assert!(matches!(id(&b), Found::Bad(_)));
         b.files.insert("usr/lib/os-release".into(), own.unwrap());
@@ -618,7 +703,11 @@ mod tests {
         change(&mut b, path, |t| {
             t.replace("IDTYPE=devname", "IDTYPE=sys_wwid")
         });
-        assert_eq!(read(&b).lvm_devnames, Found::Here(false));
+        let d = here(&read(&b).lvm_devices).clone();
+        assert_eq!(
+            (&d[0].kind[..], &d[0].device[..]),
+            ("sys_wwid", "/dev/vda3")
+        );
     }
 
     #[test]

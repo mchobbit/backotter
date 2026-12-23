@@ -6,7 +6,9 @@ use super::make::{Words, Work, guid, signature};
 use super::mountlist::{MountRow, RowSize};
 use super::parttypes::{self, TypeGuess};
 use super::volumes::{Group, whole_disk};
-use super::{Bad, Facts, Found, NotUnderstood, Whence, nolog, refuse};
+use super::{
+    Bad, Facts, Found, NotUnderstood, Whence, nolog, refs, refuse, show::size as short, signs,
+};
 use crate::entry::show;
 use crate::report::Refusal;
 use std::collections::{BTreeMap, BTreeSet};
@@ -368,7 +370,7 @@ fn which(
     let facts = work.facts;
     let rows = refuse::mountlist(facts)?;
     // Where each disk is mounted, and which can't be done without.
-    let mut mounts: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut mounts: BTreeMap<String, Vec<&MountRow>> = BTreeMap::new();
     let mut needed: BTreeSet<String> = boot.iter().map(ToString::to_string).collect();
     let disk_of = |device: &str| -> Option<String> {
         let name = device.strip_prefix("/dev/")?;
@@ -384,8 +386,8 @@ fn which(
         let mut must = false;
         for r in rows.iter().filter(|r| g.has(&r.device)) {
             must |= refuse::needed(facts, &r.mount);
-            for d in disks.iter().filter(|_| r.mount.starts_with('/')) {
-                mounts.entry(d.clone()).or_default().push(r.mount.clone());
+            for d in &disks {
+                mounts.entry(d.clone()).or_default().push(r);
             }
         }
         for d in &disks {
@@ -405,10 +407,7 @@ fn which(
         let name = disk_of(&r.device)
             .filter(|n| super::make::device(n))
             .ok_or_else(odd)?;
-        let at = mounts.entry(name.clone()).or_default();
-        if r.mount.starts_with('/') {
-            at.push(r.mount.clone());
-        }
+        mounts.entry(name.clone()).or_default().push(r);
         if refuse::needed(facts, &r.mount) {
             needed.insert(name);
         }
@@ -447,11 +446,13 @@ fn which(
         return Err(Refusal::new(super::make::USAGE, text));
     }
     for name in known.iter().filter(|n| !used.contains(*n)) {
-        if let Some(at) = mounts.get(name) {
-            if !work.confirmed.contains(name) {
-                left_out(work, list, name, at);
+        if let Some(on) = mounts.get(name) {
+            if work.confirmed.contains(name) {
+                work.marks.away.insert(name.clone(), None);
+            } else {
+                left_out(work, list, name, on);
             }
-            work.skipped.insert(name.clone(), at.clone());
+            work.skipped.insert(name.clone());
         }
     }
     let place = |n: &String| {
@@ -466,30 +467,19 @@ fn which(
 }
 
 /// A data disk nothing was saved of: to make it would erase one for nothing.
-fn left_out(work: &mut Work<'_>, list: &[fdisk::Disk], name: &str, at: &[String]) {
-    let size = block(list, name).map_or_else(String::new, |d| format!(" ({} bytes)", d.bytes));
-    let shown: Vec<String> = at.iter().map(|m| show(m.as_bytes())).collect();
+fn left_out(work: &mut Work<'_>, list: &[fdisk::Disk], name: &str, on: &[&MountRow]) {
+    let size = block(list, name).map_or_else(String::new, |d| format!(" ({})", short(d.bytes)));
+    let at = on.iter().filter(|r| r.mount.starts_with('/'));
+    let shown: Vec<String> = at.map(|r| show(r.mount.as_bytes())).collect();
     let mounted = if shown.is_empty() {
         "it had no mount point".to_string()
     } else {
         format!("it was mounted at {}", shown.join(", "))
     };
-    let words = Words {
-        what: format!("the disk {name}{size} isn't made: {mounted}"),
-        why: "nothing on it is in the backup".into(),
-        risk: format!(
-            "the restored system waits for it at boot, unless fstab says nofail.  With \
-             {name}.use=yes it is made, empty"
-        ),
-        change: vec![format!("{name}.use=yes")],
-        ..Words::default()
-    };
-    work.marks.left_out(
-        "disk_left_out",
-        Vec::new(),
-        (Whence::Record, "mountlist.txt"),
-        words,
-    );
+    let what = format!("the disk {name}{size} isn't made: {mounted}");
+    let set = Some(format!("{name}.use=yes"));
+    refs::not_made(work, what, "nothing on it is in the backup", on, set);
+    work.marks.away(name);
 }
 
 /// Whether fdisk's DEVICE is a disk one could restore to.
@@ -501,16 +491,47 @@ fn is_disk(device: &str) -> bool {
     super::make::device(name) && !NOT.iter().any(|n| name.starts_with(n))
 }
 
+/// Where the disk NAME was mounted when its files went into the backup.
+fn by_hand(facts: &Facts, name: &str) -> String {
+    let mounts = facts.mounts.here().into_iter().flatten();
+    let mounts = mounts.map(|m| (&m.source, &m.target));
+    let df = facts.df.here().into_iter().flatten();
+    let all = mounts.chain(df.map(|d| (&d.device, &d.target)));
+    let on = all.filter(|(d, at)| {
+        let d = d.trim_start_matches("/dev/");
+        let its = d == name || split(d).is_some_and(|s| s.0 == name);
+        its && refuse::files_at(facts, at) > 0
+    });
+    let at: BTreeSet<String> = on.map(|(_, at)| show(at.as_bytes())).collect();
+    at.into_iter().collect::<Vec<_>>().join(", ")
+}
+
 /// The disks nothing in the records names: the one the ISO was written to is
 /// one of them.
 fn others(work: &mut Work<'_>, list: &[fdisk::Disk]) {
     for d in list.iter().filter(|d| is_disk(&d.device)) {
         let name = &d.device[5..];
         let made = work.disks.iter().any(|m| m.name == name);
-        if !made && !work.skipped.contains_key(name) {
-            let text = format!("{name}: nothing of it is in the backup; left out");
+        if !made && !work.skipped.contains(name) {
+            let part = signs::encrypted_part(d);
+            let part = part.map_or(String::new(), |p| format!(" ({p} is encrypted)"));
+            let at = by_hand(work.facts, name);
+            let what = if at.is_empty() {
+                "nothing of it is in the backup".into()
+            } else {
+                format!("its files from {at} go into the file system above that")
+            };
+            let text = format!("{name}{part}: {what}; left out");
             work.marks.note("disk_left_out", text);
         }
+    }
+    for (device, mount) in signs::apart(work.facts) {
+        let (device, mount) = (show(device.as_bytes()), show(mount.as_bytes()));
+        let text = format!(
+            "{device} at {mount}: most likely an encrypted disk that isn't the system's; nothing \
+             of it is in the backup; left out"
+        );
+        work.marks.note("disk_left_out", text);
     }
 }
 
@@ -1128,6 +1149,7 @@ pub(super) fn boot_name(facts: &Facts) -> Option<String> {
 mod tests {
     use super::super::testing::*;
     use super::*;
+    use crate::json::Value;
 
     /// `deb` with a second disk that has one ext4, mounted at /srv.
     fn two_disks(files: u64) -> Facts {
@@ -1179,7 +1201,7 @@ mod tests {
             Some("vdb1")
         );
         assert!(at(&v, "/storage/disks/1/boot_code").is_null());
-        assert_eq!(open(&v), ["ext_features", "ext_inodes"]);
+        assert_eq!(open(&v), ["ext_features", "ext_inodes", "not_known"]);
     }
 
     #[test]
@@ -1188,21 +1210,85 @@ mod tests {
         let v = made(&f, &[]);
         assert_eq!(v.arr_at(&["storage", "disks"]).len(), 1);
         assert_eq!(open(&v), ["disk_left_out", "ext_features"]);
-        let o = &v.arr_at(&["mondo", "open"])[0];
-        let what = o.get_str("what").unwrap();
-        assert!(
-            what.contains("12884901888") && what.contains("/srv"),
-            "{what}"
+        assert_eq!(
+            out(&v).0,
+            "the disk vdb (12 GiB) isn't made: it was mounted at /srv"
         );
         assert!(at(&v, "/storage/fstab/5/resolves_to").is_null());
 
         let v = made(&f, &["vdb.use=yes"]);
         assert_eq!(v.arr_at(&["storage", "disks"]).len(), 2);
-        assert_eq!(open(&v), ["ext_features", "ext_inodes", "mount_empty"]);
+        let want = ["ext_features", "ext_inodes", "mount_empty", "not_known"];
+        assert_eq!(open(&v), want);
 
         let v = made(&f, &["vdb.use=no"]);
         assert_eq!(v.arr_at(&["storage", "disks"]).len(), 1);
         assert_eq!(open(&v), ["ext_features"]);
+    }
+
+    /// WHAT, the level and what follows of the first `disk_left_out`.
+    fn out(v: &Value) -> (String, String, String) {
+        let mut all = v.arr_at(&["mondo", "open"]).iter();
+        let o = all.find(|o| o.get_str("code") == Some("disk_left_out"));
+        let get = |k| o.unwrap().get_str(k).unwrap().to_string();
+        (get("what"), get("level"), get("risk"))
+    }
+
+    /// Whether the system waits for it at boot is in fstab.
+    #[test]
+    fn a_disk_left_out_is_worse_where_the_boot_waits_for_it() {
+        let waits = "the restored system waits for it at boot, and may stop there: put nofail \
+                     into its line in /etc/fstab before the first start.  ";
+        let end = "What was on it isn't in this backup.  With vdb.use=yes it is made, empty";
+        for (options, level) in [
+            ("defaults", "start"),
+            ("defaults,nofail", "loss"),
+            ("noauto", "loss"),
+        ] {
+            let mut f = two_disks(0);
+            here(&mut f.fstab)[5].options = options.into();
+            let (_, is, risk) = out(&made(&f, &[]));
+            let first = if level == "start" { waits } else { "" };
+            assert_eq!((&is[..], risk), (level, format!("{first}{end}")));
+            // A group that no record has a disk of is told of alike.
+            let mut f = deb();
+            row(&mut f, "/dev/mapper/data-all /data ext4 lvm");
+            line(&mut f, &format!("/dev/data/all /data ext4 {options} 2"));
+            let (what, is, risk) = out(&made(&f, &[]));
+            assert_eq!(what, "the volume group data isn't made");
+            let end = "What was on it isn't in this backup";
+            assert_eq!((&is[..], risk), (level, format!("{first}{end}")));
+        }
+        // No line names it.
+        let mut f = two_disks(0);
+        here(&mut f.fstab).pop();
+        let (_, level, risk) = out(&made(&f, &[]));
+        assert_eq!((&level[..], &risk[..]), ("loss", end));
+        // Two do.
+        let mut f = two_disks(0);
+        row(&mut f, "/dev/vdb2 /opt ext4 1000");
+        line(&mut f, "/dev/vdb2 /opt ext4 defaults 2");
+        let risk = out(&made(&f, &[])).2;
+        assert!(
+            risk.contains("put nofail into each of its lines in"),
+            "{risk}"
+        );
+    }
+
+    /// What was mounted by hand is in the backup, and goes elsewhere.
+    #[test]
+    fn a_disk_with_files_in_the_backup_is_not_said_to_have_none() {
+        let note = |f: &Facts| {
+            let v = made(f, &[]);
+            let mut all = v.arr_at(&["mondo", "notes"]).iter();
+            let n = all.find(|n| n.get_str("code") == Some("disk_left_out"));
+            n.unwrap().get_str("text").unwrap().to_string()
+        };
+        let mut f = deb();
+        assert_eq!(note(&f), "vdb: nothing of it is in the backup; left out");
+        below(&mut f, "mnt/work", 12);
+        let want = "vdb: its files from /mnt/work go into the file system above that; left out";
+        assert_eq!(note(&f), want);
     }
 
     #[test]
@@ -1250,7 +1336,8 @@ mod tests {
             Some("vda5")
         );
         // The extended one is empty by right, vda6 isn't.
-        assert_eq!(open(&v), ["empty_partition", "ext_features", "ext_inodes"]);
+        let want = ["empty_partition", "ext_features", "ext_inodes", "not_known"];
+        assert_eq!(open(&v), want);
         let paths = &v.arr_at(&["mondo", "open"]);
         let empty = paths
             .iter()
@@ -1307,7 +1394,14 @@ mod tests {
         // Of an ESP that size FAT32 is only a guess here.
         assert_eq!(
             open(&v),
-            ["efi_entry", "ext_features", "ext_inodes", "fat_bits"]
+            [
+                "efi_entry",
+                "ext_features",
+                "ext_inodes",
+                "fat_bits",
+                "not_known",
+                "not_mounted"
+            ]
         );
         assert_eq!(
             at(&v, "/boot/efi/entries/0/partition/start_lba").as_u64(),
@@ -1450,7 +1544,7 @@ mod tests {
                 // A swap that wasn't active: Mindi makes up its size.
                 assert_eq!(stopped(&f, &[]).why.code, code);
                 f.swaps = Found::Here(Vec::new());
-                assert_eq!(open(&made(&f, &[])), ["ext_features"]);
+                assert_eq!(open(&made(&f, &[])), ["ext_features", "not_known"]);
                 continue;
             }
             refused(&f, &[], code, text);
@@ -1613,7 +1707,7 @@ mod tests {
         let v = made(&data(3), &[]);
         assert!(!at(&v, "/storage/disks/0/boot_code").is_null());
         assert!(at(&v, "/storage/disks/1/boot_code").is_null());
-        let what = |v: &crate::json::Value| {
+        let what = |v: &Value| {
             let all = v.arr_at(&["mondo", "open"]);
             let o = all.iter().find(|o| o.get_str("code") == Some("boot_disk"));
             let get = |k| o.unwrap().get_str(k).unwrap().to_string();
@@ -1681,7 +1775,7 @@ mod tests {
         f.partitions = Found::Absent;
         refused(&f, &[], "bios_boot", "too few for GRUB's core");
         vda(&mut f).parts[0].sectors = 62;
-        assert_eq!(open(&made(&f, &[])), ["xfs_features"]);
+        assert_eq!(open(&made(&f, &[])), ["not_known", "xfs_features"]);
     }
 
     /// Mindi's `grep -w` finds `LABEL=data` in the line of `LABEL=data-old`.
@@ -1732,7 +1826,7 @@ mod tests {
         below(&mut f, "srv", 500);
         let v = made(&f, &[]);
         assert_eq!(v.arr_at(&["storage", "disks"]).len(), 2);
-        assert_eq!(open(&v), ["mount_empty", "xfs_features"]);
+        assert_eq!(open(&v), ["mount_empty", "not_known", "xfs_features"]);
         assert!(notes(&v).contains(&"mount_point"));
         // Without files anywhere on it, it is left out, by its own names.
         below(&mut f, "srv", 0);

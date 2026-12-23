@@ -514,6 +514,9 @@ fn mbr_partuuid(work: &Work<'_>) -> bool {
             .any(of_mbr)
 }
 
+/// Why most of these are guesses.  The page says more of it once.
+pub(super) const ONLY_LOG: &str = "only Mondo's log has it";
+
 /// One open point for each kind of guess, over all disks.
 pub(super) fn guesses(work: &mut Work<'_>) {
     let mut all = std::mem::take(&mut work.nolog);
@@ -532,7 +535,7 @@ pub(super) fn guesses(work: &mut Work<'_>) {
         );
     }
     let why = if work.facts.fdisk.here().is_none() {
-        "Mondo's log, which has it, is missing or can't be used"
+        ONLY_LOG
     } else {
         "Mondo's log has it only in a form that can't be used"
     };
@@ -573,7 +576,7 @@ pub(super) fn guesses(work: &mut Work<'_>) {
             ),
             "sector_size" => (
                 format!("512-byte sectors on {on}"),
-                "on a disk with 4096-byte sectors every place is wrong",
+                "on a disk with 4096-byte sectors the partitions aren't where the table says",
             ),
             "starts" => (
                 format!("the partitions of {on} lie one after the other, by number: {used}{gaps}"),
@@ -646,6 +649,9 @@ mod tests {
                 "disk_size",
                 "ext_features",
                 "ext_inodes",
+                "not_known",
+                "not_mounted",
+                "running_kernel",
                 "sector_size",
                 "starts",
                 "table",
@@ -753,7 +759,15 @@ mod tests {
         let v = made(&no_log(deb()), &set);
         assert_eq!(
             open(&v),
-            ["bootable", "ext_features", "ext_inodes", "overruled"]
+            [
+                "bootable",
+                "ext_features",
+                "ext_inodes",
+                "not_known",
+                "not_mounted",
+                "overruled",
+                "running_kernel"
+            ]
         );
         let overruled = v.arr_at(&["mondo", "open"]);
         let one = overruled

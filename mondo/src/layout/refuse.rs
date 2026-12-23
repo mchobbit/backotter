@@ -2,13 +2,11 @@
 
 use super::conf::{Cmdline, Shell};
 use super::facts::Facts;
-use super::grubcfg::GrubFacts;
-use super::mountlist::{MountRow, RowSize};
-use super::{Bad, Found, boot, fs, grade, volumes};
+use super::mountlist::MountRow;
+use super::{Bad, Found, boot, grade, signs};
 use crate::entry::show;
 use crate::report::Refusal;
 use std::borrow::Cow;
-use std::collections::BTreeSet;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Family {
@@ -43,21 +41,64 @@ const SYSTEMS: [(&str, &str, Family, &str); 19] = [
     ("ultramarine", "45", Family::RedHat, "Ultramarine 45"),
 ];
 
-/// Whether Mondo can make no backup of the system ID, MAJOR: `None` where
-/// bko-holt doesn't restore it either.
-fn hopeless(id: &str, major: &str) -> Option<bool> {
-    let of_it = |r: &grade::Row| r.id == id && (r.major == major || r.major == "*");
-    let mut rows = grade::matrix().filter(of_it).peekable();
-    rows.peek()?;
-    Some(rows.all(|r| r.mondo == "no"))
+/// Why the system ID, MAJOR, which isn't one of `SYSTEMS`, isn't taken, by
+/// the matrix.
+fn why_not(id: &str, major: &str) -> &'static str {
+    if OTHERS.contains(&id) {
+        return NOT_LINUX;
+    }
+    let rows: Vec<_> = grade::matrix().filter(|r| r.id == id).collect();
+    let mut of_it = rows.iter().filter(|r| r.major == major || r.major == "*");
+    let Some(first) = of_it.next() else {
+        // Another release than bko-holt's says nothing about Mondo: it may
+        // be of another kind.
+        return if rows.is_empty() {
+            "bko-holt can't restore it"
+        } else {
+            "bko-holt can't restore this release of it"
+        };
+    };
+    if first.mondo == "no" && of_it.all(|r| r.mondo == "no") {
+        NO_MONDO
+    } else {
+        "bko-holt can restore it, but not from a Mondo backup yet"
+    }
 }
+
+/// Those of bko-holt's systems that aren't Linux.
+pub(super) const OTHERS: [&str; 12] = [
+    "freebsd",
+    "hardenedbsd",
+    "ghostbsd",
+    "netbsd",
+    "alpinebsd",
+    "openbsd",
+    "dragonfly",
+    "haiku",
+    "omnios",
+    "openindiana",
+    "redox",
+    "sculpt",
+];
+
+const NOT_LINUX: &str = "bko-holt can restore it from a BackOtter backup, but Mondo Rescue is for \
+                         Linux alone, so this backup can't be complete";
 
 const NO_MONDO: &str = "bko-holt can restore it from a BackOtter backup, but Mondo Rescue can't \
                         back up systems of this kind, so this backup can't be complete";
 
-/// What follows a refusal: the files are still there.
-pub(super) const WAY_ON: &str =
-    "The files in the backup can be restored by `bko-mondo unpack` into an empty directory";
+/// What follows a refusal: the files are still there.  `unpack` demands a
+/// mount at its target.
+const WAY_ON: &str = "The files in the backup can still be restored: mount an empty file system, \
+                      and give its mount point to `bko-mondo unpack --target DIR`";
+
+/// WHY and what can be done, where it doesn't name an answer already.
+pub(super) fn with_way_on(why: Refusal) -> Refusal {
+    if why.text.contains("--set ") {
+        return why;
+    }
+    Refusal::new(why.code, format!("{}.  {WAY_ON}", why.text))
+}
 
 /// The directories a system can't do without.  Each may be a file system of
 /// its own, and then that one must come back.
@@ -188,20 +229,9 @@ pub fn check(facts: &Facts) -> Result<Family, Refusal> {
     facts.fstab.needed()?;
     // No other record says for certain that nothing was encrypted.
     facts.crypttab.needed()?;
-    signs(facts)?;
-    Seen::of(facts, rows).formats()?;
+    signs::check(facts)?;
+    signs::formats(facts)?;
     Ok(family)
-}
-
-/// Encryption, ZFS, btrfs and RAID, by every source that can be read.
-fn signs(facts: &Facts) -> Result<(), Refusal> {
-    let seen = Seen::of(facts, facts.mountlist.here().map_or(&[], |r| r));
-    seen.luks(facts.crypttab.here().map_or(&[], |c| c))?;
-    seen.file_systems()?;
-    let arrays = [&facts.raidtab, &facts.mdadm, &facts.mdstat];
-    let mut arrays = arrays.into_iter().filter_map(Found::here);
-    seen.md(arrays.find_map(|a| a.first()))?;
-    seen.mapped()
 }
 
 /// The mountlist, without which there is nothing to go by.
@@ -235,32 +265,27 @@ fn system(facts: &Facts) -> Result<Family, Refusal> {
     let id = get("ID").ok_or_else(|| unknown(": it has no ID"))?;
     let version = get("VERSION_ID");
     let name = show(get("PRETTY_NAME").unwrap_or(id).as_bytes());
-    let taken = SYSTEMS.map(|s| s.3).join(", ");
     let no = |why: &str| {
-        Refusal::new(
-            "os_unsupported",
-            format!("the system is {name}; {why}.  Supported are {taken}"),
-        )
-    };
-    let hopeless_one = || {
-        let text = format!("the system is {name}; {NO_MONDO}");
-        Refusal::new("os_unsupported", text)
+        let mut text = format!("the system is {name}; {why}");
+        if ![NO_MONDO, NOT_LINUX].contains(&why) {
+            let taken = SYSTEMS.map(|s| s.3).join(", ");
+            text = format!("{text}.  Supported are {taken}");
+        }
+        Err(Refusal::new("os_unsupported", text))
     };
     let Some(family) = family(id, version, get("VERSION_CODENAME")) else {
-        if hopeless(id, major(version.unwrap_or(""))) == Some(true) {
-            return Err(hopeless_one());
-        }
-        let ours = SYSTEMS.iter().any(|s| s.0 == id);
-        return Err(no(if !ours && grade::matrix().any(|r| r.id == id) {
-            "bko-holt can restore some releases of it, but not from a Mondo backup yet"
-        } else {
-            "bko-holt can't restore it"
-        }));
+        return no(why_not(id, major(version.unwrap_or(""))));
     };
     let ostree = |n: &String| n == "ostree" || n.starts_with("ostree/");
     if facts.names.kept.keys().any(ostree) {
-        // Fedora's name, but Kinoite's or Silverblue's disks.
-        return Err(hopeless_one());
+        let kinoite = id == "fedora" && version.is_some_and(|v| major(v) == "44");
+        return no(if kinoite {
+            // Fedora's name, but other disks.  bko-holt has it at 44 alone.
+            NO_MONDO
+        } else {
+            "its edition is image-based (it has /ostree), and that can't be restored from a Mondo \
+             backup"
+        });
     }
     Ok(family)
 }
@@ -314,7 +339,7 @@ fn whole(facts: &Facts) -> Result<(), Refusal> {
         return Ok(());
     }
     // On ZFS there may be no ESP in fstab, say: then that is the reason.
-    signs(facts)?;
+    signs::check(facts)?;
     let mut made = Vec::new();
     for (option, value) in [("-I", &facts.include), ("-E", &facts.exclude)] {
         // Mondo's own form is `|/etc|/srv`.
@@ -387,214 +412,6 @@ fn words(value: &str) -> Cmdline {
     value.split_whitespace().map(word).collect()
 }
 
-/// A device and what fstab, the mountlist or `mount` says is on it.
-struct Use {
-    /// `/dev/vda3`, or fstab's spec.
-    device: String,
-    mount: String,
-    format: String,
-    /// It is the system's, or the backup has files of it: it can't be left
-    /// out.
-    needed: bool,
-    /// By fstab or the mountlist, not only by `mount`.
-    recorded: bool,
-}
-
-struct Seen<'a> {
-    facts: &'a Facts,
-    uses: Vec<Use>,
-}
-
-impl<'a> Seen<'a> {
-    fn of(facts: &'a Facts, rows: &[MountRow]) -> Self {
-        let mut uses: Vec<Use> = Vec::new();
-        let mut add = |recorded, device: &str, mount: &str, format: &str| {
-            uses.push(Use {
-                device: device.into(),
-                mount: mount.into(),
-                format: format.into(),
-                needed: needed(facts, mount),
-                recorded,
-            });
-        };
-        for r in rows {
-            add(true, &r.device, &r.mount, &r.format);
-        }
-        for l in facts.fstab.here().into_iter().flatten() {
-            add(true, &l.spec, &l.file, &l.fstype);
-        }
-        for m in facts.mounts.here().into_iter().flatten() {
-            add(false, &m.source, &m.target, &m.fstype);
-        }
-        Self { facts, uses }
-    }
-
-    fn modules(&self) -> impl Iterator<Item = &String> {
-        let files = self.facts.grub_cfg.values().filter_map(Found::here);
-        files.flat_map(|g: &GrubFacts| &g.modules)
-    }
-
-    fn module(&self, names: &[&str]) -> Option<&String> {
-        self.modules().find(|m| names.contains(&m.as_str()))
-    }
-
-    fn word(&self, is: impl Fn(&str, Option<&str>) -> bool) -> Option<(String, String)> {
-        command_lines(self.facts).into_iter().find_map(|(what, c)| {
-            let w = c.iter().find(|(k, v)| is(k, v.as_deref()))?;
-            Some((what, w.0.clone()))
-        })
-    }
-
-    fn luks(&self, crypttab: &[String]) -> Result<(), Refusal> {
-        let no = |what: &str, how: &str| {
-            Err(Refusal::new(
-                "luks",
-                format!(
-                    "{} is encrypted ({}).  The backup doesn't hold what is needed to make that \
-                     again",
-                    show(what.as_bytes()),
-                    show(how.as_bytes())
-                ),
-            ))
-        };
-        if let Some(c) = crypttab.first() {
-            return no(c, "it is in /etc/crypttab");
-        }
-        // `rd.luks=0` turns it off.
-        let off = |v: Option<&str>| matches!(v, Some("0" | "no"));
-        let luks = |k: &str, v: Option<&str>| {
-            let is = k.starts_with("rd.luks") || k.starts_with("luks");
-            (is && !off(v)) || matches!(k, "cryptdevice" | "cryptopts")
-        };
-        if let Some((what, word)) = self.word(luks) {
-            return no("a disk", &format!("{word} in {what}"));
-        }
-        if let Some(u) = self.uses.iter().find(|u| u.format.starts_with("crypto_")) {
-            return no(&u.device, &u.format);
-        }
-        let lvs = volumes::known(self.facts);
-        let lvs: BTreeSet<String> = lvs
-            .iter()
-            .map(|(vg, lv)| volumes::dm_name(vg, lv))
-            .collect();
-        for u in self.uses.iter().filter(|u| u.recorded || u.needed) {
-            let odd = |name: &str| !lvs.contains(name) && !multipath(name) && !dmraid(name);
-            let name = u.device.strip_prefix("/dev/mapper/");
-            if name.is_some_and(odd) {
-                return no(&u.device, "it is no LVM volume");
-            }
-        }
-        if let Some(m) = self.module(&["luks", "luks2", "cryptodisk"]) {
-            return no("a disk", &format!("grub.cfg loads GRUB's module {m}"));
-        }
-        Ok(())
-    }
-
-    fn file_systems(&self) -> Result<(), Refusal> {
-        let on = |what: &str, fs: &str| Err(bad_format(what, fs));
-        let zfs_root = |k: &str, v: Option<&str>| {
-            k == "root" && v.is_some_and(|v| v.to_ascii_lowercase().starts_with("zfs"))
-        };
-        if self.word(zfs_root).is_some() {
-            return on("/", "zfs");
-        }
-        if self.facts.names.kept.contains_key("etc/zfs/zpool.cache") {
-            return on("a pool (/etc/zfs/zpool.cache is there)", "zfs");
-        }
-        for fs in ["zfs", "btrfs"] {
-            let u = self.uses.iter().find(|u| u.needed && u.format == fs);
-            if let Some(u) = u {
-                return on(&show(u.mount.as_bytes()), fs);
-            }
-            if let Some(m) = self.module(&[fs]) {
-                return on(&format!("/boot (grub.cfg loads {m})"), fs);
-            }
-        }
-        Ok(())
-    }
-
-    fn md(&self, array: Option<&String>) -> Result<(), Refusal> {
-        let no = |what: &str| {
-            Err(Refusal::new(
-                "md",
-                format!(
-                    "{} is on Linux software RAID (md), which `bko-mondo layout` can't make yet",
-                    show(what.as_bytes())
-                ),
-            ))
-        };
-        if let Some(a) = array {
-            return no(a);
-        }
-        let lvs = volumes::known(self.facts);
-        let named = |d: &str| d.starts_with("/dev/md") && !volume(&lvs, d);
-        let md = |u: &&Use| u.format == "raid" || named(&u.device);
-        if let Some(u) = self.uses.iter().find(md) {
-            return no(&u.device);
-        }
-        let rows = self.facts.mountlist.here().into_iter().flatten();
-        if let Some(r) = rows.into_iter().find(|r| r.size == RowSize::Raid) {
-            return no(&r.device);
-        }
-        if let Some(m) = self.module(&["mdraid09", "mdraid1x"]) {
-            return no(&format!("/boot (grub.cfg loads {m})"));
-        }
-        Ok(())
-    }
-
-    fn mapped(&self) -> Result<(), Refusal> {
-        let lvs = volumes::known(self.facts);
-        for u in self.uses.iter().filter(|u| !volume(&lvs, &u.device)) {
-            let Some(name) = u.device.strip_prefix("/dev/mapper/") else {
-                continue;
-            };
-            let (code, what) = if multipath(name) {
-                ("multipath", "multipath")
-            } else if dmraid(name) {
-                ("dmraid", "the RAID of a BIOS (dmraid)")
-            } else {
-                continue;
-            };
-            return Err(Refusal::new(
-                code,
-                format!(
-                    "{} is on {what}, which `bko-mondo layout` can't make yet",
-                    show(u.device.as_bytes())
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    fn formats(&self) -> Result<(), Refusal> {
-        let rows = self.facts.mountlist.here().into_iter().flatten();
-        for r in rows.filter(|r| r.mount.starts_with('/') && needed(self.facts, &r.mount)) {
-            let format = fs::format_of(self.facts, r);
-            if !can_make(format) {
-                return Err(bad_format(&show(r.mount.as_bytes()), format));
-            }
-        }
-        Ok(())
-    }
-}
-
-/// Whether DEVICE is one of LVS: a group can be called `mdata` or `mpath1`.
-fn volume(lvs: &BTreeSet<(String, String)>, device: &str) -> bool {
-    volumes::lv_of(device).is_some_and(|lv| lvs.contains(&lv))
-}
-
-fn multipath(name: &str) -> bool {
-    name.starts_with("mpath")
-}
-
-fn dmraid(name: &str) -> bool {
-    const SETS: [&str; 12] = [
-        "adaptec_", "asr_", "ddf1_", "hpt37x_", "hpt45x_", "isw_", "jmicron_", "lsi_", "nvidia_",
-        "pdc_", "sil_", "via_",
-    ];
-    SETS.iter().any(|s| name.starts_with(s))
-}
-
 /// How many files the backup has below MOUNT.
 pub(super) fn files_at(facts: &Facts, mount: &str) -> u64 {
     let key = slashless(mount);
@@ -613,8 +430,12 @@ pub(super) fn needed(facts: &Facts, mount: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::NotUnderstood;
-    use super::super::testing::{bad, deb, here, line, rlvm, row, shell, ubuefi};
+    use super::super::fdisk::{PartKind, TableKind};
+    use super::super::testing::{
+        bad, below, deb, disk, free, here, keep, line, mount, no_log, no_table, rlvm, row, shell,
+        ubuefi, vda,
+    };
+    use super::super::{NotUnderstood, facts};
     use super::*;
 
     #[test]
@@ -666,13 +487,25 @@ mod tests {
                 "{id}"
             );
         }
+        for id in OTHERS {
+            let why = named(id, "15");
+            assert_eq!(why.code, "os_unsupported", "{id}");
+            let want = "the system is Some OS; bko-holt can restore it from a BackOtter backup, \
+                        but Mondo Rescue is for Linux alone, so this backup can't be complete";
+            assert_eq!(why.text, want, "{id}");
+        }
         // Not this release: it may be of another kind.
-        let old = named("deepin", "23").text;
-        assert!(old.contains("some releases of it"), "{old}");
+        for (id, version) in [("deepin", "23"), ("debian", "11"), ("fedora", "43")] {
+            let old = named(id, version).text;
+            let why = "; bko-holt can't restore this release of it.  Supported are Debian 12, ";
+            assert!(old.contains(why), "{old}");
+        }
         // Those that Mondo could have backed up are for later.
         for id in ["arch", "void", "slackware", "opensuse-tumbleweed"] {
-            let text = named(id, "").text;
-            assert!(text.contains("not from a Mondo backup yet"), "{text}");
+            let version = if id == "slackware" { "15.0" } else { "" };
+            let text = named(id, version).text;
+            let why = "; bko-holt can restore it, but not from a Mondo backup yet.  Supported are ";
+            assert!(text.contains(why), "{text}");
         }
         assert!(
             named("plan9", "4")
@@ -689,6 +522,12 @@ mod tests {
         assert_eq!(check(&f), Ok(Family::RedHat));
         f.names.kept.insert("ostree".into(), Some(1));
         assert_eq!(check(&f).unwrap_err().text, want);
+        // bko-holt knows no such edition of the others.
+        let mut f = rlvm();
+        assert_eq!(check(&f), Ok(Family::RedHat));
+        f.names.kept.insert("ostree/repo".into(), Some(1));
+        let text = check(&f).unwrap_err().text;
+        assert!(text.contains("image-based (it has /ostree)"), "{text}");
     }
 
     /// The disks of a Proxmox: nothing of them is in fstab.
@@ -832,7 +671,7 @@ mod tests {
                 "os_unsupported",
                 deb,
                 |f| f.os_release = shell(&[("ID", "debian"), ("VERSION_ID", "11")]),
-                "can't restore it",
+                "can't restore this release",
             ),
             (
                 "os_unsupported",
@@ -846,7 +685,7 @@ mod tests {
                 |f| {
                     f.names.kept.insert("ostree".into(), Some(1));
                 },
-                "Mondo Rescue can't back up systems of this kind",
+                "image-based",
             ),
             (
                 "arch",
@@ -945,6 +784,18 @@ mod tests {
                 "crypto_LUKS",
             ),
             ("zfs", deb, |f| word(f, "root", "ZFS=rpool/ROOT"), "ZFS"),
+            (
+                "fs_unsupported",
+                rlvm,
+                |f| here(&mut f.fstab)[1].options = "defaults,logdev=/dev/vdb1".into(),
+                "/boot has its log or its data on another device (logdev=/dev/vdb1)",
+            ),
+            (
+                "fs_unsupported",
+                deb,
+                |f| here(&mut f.mounts)[0].options = "rw,journal_path=/dev/sdb1".into(),
+                "/ has its log or its data on another device (journal_path=/dev/sdb1)",
+            ),
             (
                 "zfs",
                 deb,
@@ -1046,5 +897,261 @@ mod tests {
         row(&mut f, "/dev/vda9 /mnt/win ntfs 1000");
         line(&mut f, "/dev/vda9 /mnt/win ntfs defaults");
         assert_eq!(check(&f), Ok(Family::RedHat));
+        // Its log is its own.
+        line(&mut f, "/dev/vda9 /mnt/x xfs logdev=/dev/sdb1");
+        assert_eq!(check(&f), Ok(Family::RedHat));
+    }
+
+    /// Mapped devices that aren't the system's: the backup is a plain one.
+    #[test]
+    fn a_mapped_device_beside_the_system_is_no_reason() {
+        type Change = (&'static str, fn(&mut Facts));
+        let changes: [Change; 14] = [
+            // GNOME opens an encrypted stick below /run/media.
+            ("a stick", |f| {
+                mount(f, "/dev/mapper/luks-0a /run/media/ann/usb ext4 rw");
+                here(&mut f.fdisk).push(no_table("/dev/mapper/luks-0a", 1 << 30));
+            }),
+            ("the disk for the ISOs", |f| {
+                mount(f, "/dev/mapper/backup /mnt/iso ext4 rw");
+                free(f, "/dev/mapper/backup", "/mnt/iso", 900, 10, 890);
+            }),
+            // fdisk lists them all.
+            ("a file's partition", |f| {
+                here(&mut f.fdisk).push(no_table("/dev/mapper/loop0p1", 1 << 20));
+            }),
+            ("Docker's", |f| {
+                let name = "/dev/mapper/docker-252:3-1234-pool";
+                here(&mut f.fdisk).push(no_table(name, 1 << 30));
+            }),
+            ("os-prober's", |f| {
+                let name = "/dev/mapper/osprober-linux-vda3";
+                here(&mut f.fdisk).push(no_table(name, 1 << 30));
+            }),
+            // The installer wrote it, and the group was removed since.
+            ("a swap that is gone", |f| {
+                f.resume = shell(&[("RESUME", "/dev/mapper/vg0-swap_1")]);
+            }),
+            ("a crypttab with comments only", |f| {
+                f.crypttab = Found::Here(Vec::new());
+            }),
+            ("LUKS turned off", |f| {
+                here(&mut f.cmdline).push(("rd.luks".into(), Some("no".into())));
+            }),
+            // Made for LUKS once, and in use as it is.
+            ("an old type", |f| {
+                vda(f).parts[2].kind = PartKind::Mbr(0xe8);
+            }),
+            // elementary OS and Mageia write it on every machine.
+            ("a GRUB that may open disks", |f| {
+                here(&mut f.default_grub).insert(CRYPTODISK.into(), "y".into());
+                f.crypttab = Found::Here(Vec::new());
+            }),
+            ("the same without the log", |f| {
+                here(&mut f.default_grub).insert(CRYPTODISK.into(), "y".into());
+                f.crypttab = Found::Here(Vec::new());
+                *f = no_log(std::mem::take(f));
+            }),
+            ("the same without crypttab", |f| {
+                here(&mut f.default_grub).insert(CRYPTODISK.into(), "y".into());
+                f.fdisk = Found::Absent;
+            }),
+            // The kernel has a thin pool's and a snapshot's own devices too.
+            // fdisk leaves those out, and names every other.
+            ("LVM's private devices", |f| {
+                for n in 2..8 {
+                    here(&mut f.partitions).push((format!("dm-{n}"), 4096));
+                }
+            }),
+            ("a volume's link", |f| {
+                let link = "/dev/disk/by-id/dm-uuid-LVM-Wfc2aK2Gx5e2kHigAz2J0lwgljcrypt0";
+                line(f, &format!("{link} /mnt/x xfs noauto"));
+            }),
+        ];
+        for (name, change) in changes {
+            for base in [deb, rlvm] {
+                let mut f = base();
+                change(&mut f);
+                assert!(check(&f).is_ok(), "{name}: {:?}", check(&f));
+            }
+        }
+        // The type, but not in use; and with files in the backup.
+        let mut f = deb();
+        vda(&mut f)
+            .parts
+            .extend(disk("/dev/vda", 0, TableKind::Dos, "", &["4 33552384 2000 e8"]).parts);
+        assert_eq!(check(&f).unwrap_err().code, "luks");
+        let mut f = deb();
+        mount(&mut f, "/dev/mapper/backup /mnt/iso ext4 rw");
+        below(&mut f, "mnt/iso", 3);
+        assert_eq!(check(&f).unwrap_err().code, "luks");
+    }
+
+    const CRYPTODISK: &str = "GRUB_ENABLE_CRYPTODISK";
+
+    /// It is a sign where nothing is left that would say what is encrypted.
+    #[test]
+    fn what_grub_may_open_counts_where_no_list_is_left() {
+        let grub = |mut f: Facts, value: &str| {
+            here(&mut f.default_grub).insert(CRYPTODISK.into(), value.into());
+            f
+        };
+        let f = grub(no_log(deb()), "y");
+        let why = check(&f).unwrap_err();
+        assert_eq!(why.code, "luks");
+        let want = "a disk is most likely encrypted (GRUB_ENABLE_CRYPTODISK=y in \
+                    /etc/default/grub, and the backup has neither /etc/crypttab nor the log's \
+                    lists of mounts and disks";
+        assert!(why.text.starts_with(want), "{}", why.text);
+        assert!(check(&grub(no_log(deb()), "n")).is_ok());
+        // One of the lists alone isn't enough.
+        let mut f = grub(deb(), "y");
+        f.mounts = Found::Absent;
+        assert_eq!(check(&f).unwrap_err().code, "luks");
+        let mut f = grub(deb(), "y");
+        (f.fdisk, f.partitions) = (Found::Absent, Found::Absent);
+        assert_eq!(check(&f).unwrap_err().code, "luks");
+        // What GRUB does open is a sign as ever.
+        let mut f = grub(deb(), "y");
+        module(&mut f, "luks2");
+        assert_eq!(check(&f).unwrap_err().code, "luks");
+    }
+
+    /// Each is a sign by itself, with all the other sources sound.
+    #[test]
+    fn one_sign_of_encryption_is_enough() {
+        type Change = (&'static str, fn(&mut Facts));
+        let changes: [Change; 9] = [
+            (
+                "/dev/vda3 is encrypted (it is a crypt_uuid in /etc/lvm/devices/system.devices)",
+                |f| {
+                    f.lvm_devices = Found::Here(vec![facts::LvmDevice {
+                        kind: "crypt_uuid".into(),
+                        device: "/dev/vda3".into(),
+                    }]);
+                },
+            ),
+            (
+                "/dev/mapper/secret in /etc/initramfs-tools/conf.d/resume is most likely",
+                |f| f.resume = shell(&[("RESUME", "/dev/mapper/secret")]),
+            ),
+            (
+                "/dev/mapper/secret as resume= in the kernel command line is most likely",
+                |f| word(f, "resume", "/dev/mapper/secret"),
+            ),
+            ("/dev/mapper/secret in Mondo's log is most likely", |f| {
+                f.excluded = vec![("/dev/mapper/secret".into(), "no such device".into())];
+            }),
+            // Without fdisk's list nobody says what dm-2 is.
+            (
+                "/dev/dm-2 is most likely encrypted (the log has more mapped devices than there \
+                 are LVM volumes)",
+                |f| {
+                    f.fdisk = Found::Absent;
+                    let known = f.lvm_backups.len() as u64 * 2;
+                    for n in known..3 {
+                        here(&mut f.partitions).push((format!("dm-{n}"), 4096));
+                    }
+                },
+            ),
+            (
+                "/dev/disk/by-id/dm-name-secret at /srv is most likely encrypted (it is a mapped",
+                |f| line(f, "/dev/disk/by-id/dm-name-secret /srv ext4 defaults"),
+            ),
+            (
+                "/dev/disk/by-id/dm-name-sda3_crypt at /srv is encrypted (by its name)",
+                |f| line(f, "/dev/disk/by-id/dm-name-sda3_crypt /srv ext4 defaults"),
+            ),
+            (
+                "/dev/disk/by-id/dm-uuid-CRYPT-LUKS2-0a1b-secret at /srv is encrypted (by its",
+                |f| {
+                    let link = "/dev/disk/by-id/dm-uuid-CRYPT-LUKS2-0a1b-secret";
+                    line(f, &format!("{link} /srv ext4 defaults"));
+                },
+            ),
+            (
+                "/dev/disk/by-id/dm-uuid-other at /srv is most likely encrypted (it is a mapped",
+                |f| line(f, "/dev/disk/by-id/dm-uuid-other /srv ext4 defaults"),
+            ),
+        ];
+        for (text, change) in changes {
+            for base in [deb, rlvm] {
+                let mut f = base();
+                assert!(check(&f).is_ok());
+                change(&mut f);
+                let why = check(&f).map_or_else(|e| e, |_| panic!("{text}: not refused"));
+                assert_eq!(why.code, "luks", "{}", why.text);
+                assert!(why.text.starts_with(text), "{}", why.text);
+            }
+        }
+    }
+
+    /// Without `user_friendly_names` multipath calls a disk by its WWID.
+    #[test]
+    fn a_multipath_disk_can_have_any_of_three_names() {
+        let naa = "3600a098038304437415d4b6a59676d43";
+        let last = "3600a098038304437415d4b6a59676d4b";
+        for (name, is) in [
+            ("mpatha", true),
+            ("mpathap2", true),
+            (naa, true),
+            (&format!("{naa}p1"), true),
+            (&format!("{naa}-part1"), true),
+            (&format!("{last}1"), true),
+            ("35000c500a1b2c3d4", true),
+            ("35000c500a1b2c3d4_part3", true),
+            ("20017380006c00033", true),
+            ("eui.0025385b71b0c8f2p2", true),
+            ("nvme.1af4-6465-51454d55-00000001", true),
+            // What only begins like one, or is no number.
+            ("3600a0980383044", false),
+            (&format!("{naa}-secret"), false),
+            (&format!("{naa}4567"), false),
+            ("3600a09803830443741zd4b6a59676d43", false),
+            ("nvme0n1p3_secret", false),
+            ("secret", false),
+        ] {
+            let mut f = deb();
+            line(&mut f, &format!("/dev/mapper/{name} /srv ext4 defaults"));
+            let why = check(&f).unwrap_err();
+            let code = if is { "multipath" } else { "luks" };
+            assert_eq!(why.code, code, "{name}: {}", why.text);
+        }
+        for (id, code) in [
+            ("mpath-3600a098038304437415d4b6a59676d43", "multipath"),
+            ("part1-mpath-3600a098038304437415d4b6a59676d43", "multipath"),
+            ("DMRAID-isw_abc_Volume0", "dmraid"),
+        ] {
+            let mut f = deb();
+            let link = format!("/dev/disk/by-id/dm-uuid-{id}");
+            line(&mut f, &format!("{link} /srv ext4 defaults"));
+            let why = check(&f).unwrap_err();
+            assert_eq!(why.code, code, "{}", why.text);
+        }
+    }
+
+    /// The files that open a disk by themselves.
+    #[test]
+    fn a_key_in_the_backup_is_a_sign() {
+        for name in [
+            "etc/cryptsetup-keys.d/root.key",
+            "crypto_keyfile.bin",
+            "boot/crypto_keyfile.bin",
+            "etc/initramfs-tools/conf.d/cryptroot",
+        ] {
+            let mut f = deb();
+            keep(&mut f, name);
+            let why = check(&f).unwrap_err();
+            assert_eq!(why.code, "luks", "{name}");
+            let want = format!("the backup has /{name}");
+            assert!(why.text.contains(&want), "{}", why.text);
+        }
+        // The package brings the directory.
+        let mut f = deb();
+        keep(
+            &mut f,
+            "etc/cryptsetup-keys.d etc/cryptsetup-initramfs/conf-hook",
+        );
+        assert_eq!(check(&f), Ok(Family::Debian));
     }
 }

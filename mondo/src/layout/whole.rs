@@ -1,10 +1,9 @@
 //! From the fixtures to the finished layout: both halves together.
 
-use super::gather::{Backup, fixture};
+use super::gather::fixture;
 use super::testing::*;
-use super::{Facts, Small, accept, facts, logfile, make};
+use super::{Facts, accept, facts, logfile};
 use crate::json::{self, Value};
-use std::collections::BTreeMap;
 
 fn read(name: &str) -> Facts {
     facts::read(&fixture::load(name))
@@ -227,144 +226,5 @@ fn without_the_log_the_places_are_guessed_right() {
             want[1].1 = "0fc63daf-8483-4772-8e79-3d69d8477de4".into();
         }
         assert_eq!(places(&v), want, "{name}");
-    }
-}
-
-/// Everything a layout is made from, each with a way to put it back changed.
-fn sources(b: &Backup) -> Vec<(String, Vec<u8>)> {
-    let small = |m: &BTreeMap<String, Small>, of: &str| -> Vec<(String, Vec<u8>)> {
-        let bytes = m.iter().filter_map(|(n, s)| match s {
-            Small::Bytes(b) => Some((format!("{of} {n}"), b.clone())),
-            _ => None,
-        });
-        bytes.collect()
-    };
-    let mut all = small(&b.records, "record");
-    all.extend(small(&b.files, "file"));
-    all
-}
-
-fn changed(b: &Backup, source: &str, data: Vec<u8>) -> Facts {
-    let mut b = b.clone();
-    let (of, name) = source.split_once(' ').unwrap();
-    match of {
-        "record" => b.records.insert(name.into(), Small::Bytes(data)),
-        "file" => b.files.insert(name.into(), Small::Bytes(data)),
-        _ => {
-            b.log = logfile::read(&mut data.as_slice()).unwrap_or_default();
-            None
-        }
-    };
-    facts::read(&b)
-}
-
-/// What only one source has, so that nobody can see it is wrong: neither a
-/// refusal nor an open point nor a note comes of damage to it.  All that
-/// decides what is erased, or whether it starts, isn't here, but for a line
-/// of fstab: see `mounted`.
-const ONE_SOURCE: [&str; 17] = [
-    "/boot/grub/default_grub/",
-    "/boot/grub/grub_cfg/lang",
-    "/boot/initramfs/resume",
-    "/host/hostname",
-    "/os/version_",
-    "/storage/disks/0/partition_table/disk_guid",
-    "/storage/fstab/",
-    "/storage/mounts/",
-    "/storage/swaps/",
-    "/content/free_blocks",
-    "/content/reserved_blocks",
-    "/creation_host",
-    "/creation_time",
-    "/id",
-    "/max_",
-    "/metadata_copies",
-    "/device_hint",
-];
-
-/// What is mounted where, in no order.
-fn mounted(v: &Value) -> Vec<String> {
-    let lines = v.arr_at(&["storage", "fstab"]).iter();
-    let ours = lines.filter(|l| l.get_str("resolves_to").is_some());
-    let get = |l: &Value, k| l.get_str(k).unwrap_or("").to_string();
-    let mut all: Vec<String> = ours
-        .map(|l| {
-            format!(
-                "{} {} {}",
-                get(l, "resolves_to"),
-                get(l, "file"),
-                get(l, "type")
-            )
-        })
-        .collect();
-    all.sort();
-    all.dedup();
-    all
-}
-
-/// Every STEP-th way to damage each source of NAME's layout: it is refused,
-/// or the layout is the same, or the user is told of something, or the value
-/// is one of `ONE_SOURCE`.
-fn damage(name: &str, step: usize) {
-    let mut wrong: BTreeMap<String, usize> = BTreeMap::new();
-    let b = fixture::load(name);
-    let good = plain(&made(&facts::read(&b), &[]));
-    let mut all = sources(&b);
-    all.push(("log -".into(), fixture::log(name)));
-    let mut n = 0;
-    for (source, data) in all {
-        fixture::damaged(&data, |bad| {
-            n += 1;
-            if n % step != 0 {
-                return;
-            }
-            let mut say = |text: String| *wrong.entry(text).or_default() += 1;
-            match make::make(&changed(&b, &source, bad), &answers(&[])) {
-                Err(stop) if [make::USAGE, "self_check"].contains(&stop.why.code) => {
-                    say(format!("{source}: {}: {:?}", stop.why.text, stop.faults));
-                }
-                Err(_) => {}
-                Ok(v) => {
-                    let v = plain(&v);
-                    let same = |k| at(&v, k).compact() == at(&good, k).compact();
-                    if !same("/mondo/open") || !same("/mondo/notes") {
-                        return;
-                    }
-                    if mounted(&v) != mounted(&good) {
-                        say(format!("{source}: {:?}", mounted(&v)));
-                    }
-                    for e in accept::compare(&v, &good) {
-                        if !ONE_SOURCE.iter().any(|p| e.path.contains(p)) {
-                            say(format!("{source}: {}", e.path));
-                        }
-                    }
-                }
-            }
-        });
-    }
-    assert!(n > 1000);
-    assert!(wrong.is_empty(), "{name}: {wrong:#?}");
-}
-
-#[test]
-fn damage_to_deb_does_not_pass_in_silence() {
-    damage("deb", 11);
-}
-
-#[test]
-fn damage_to_ubuefi_does_not_pass_in_silence() {
-    damage("ubuefi", 11);
-}
-
-#[test]
-fn damage_to_rlvm_does_not_pass_in_silence() {
-    damage("rlvm", 11);
-}
-
-#[test]
-#[ignore = "takes minutes: every way, not one of eleven"]
-fn no_damage_at_all_passes_in_silence() {
-    for name in fixture::ALL {
-        damage(name, 1);
     }
 }

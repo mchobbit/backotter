@@ -13,30 +13,47 @@ It reads Mondo's media itself; neither Mondo nor afio nor star is needed.
 
 `layout` works out from Mondo's records how the disks were divided, and writes
 that as a layout for `bko-holt load`.  It needs no root and touches no disk.
-What the backup doesn't say is a guess, and is listed as one: `--accept` shows
-the list and asks.  `--check` says whether a layout is good for a backup, and
-what in it was changed since.  `--help` lists what `--set` can answer.
+What the backup doesn't say is a guess, and is listed with the value that was
+used, the reason, and what happens if it is wrong: first what can stop the
+restore halfway, then what can keep the system from starting, then what will be
+gone, then what may only differ.  The page also says whether restores of such a
+system, with such disks and with Mondo's log, have been tested.
+
+A layout with something to accept is a draft, and bko-holt refuses to load it.
+Its message is `not a bko-holt dump (format "bko-mondo-draft", want "bko-holt")`:
+the layout isn't damaged, it still needs `--accept`.  That shows the list again,
+asks, and makes it one that bko-holt loads.
+`--check` says whether a layout is good for a backup, and what in it was changed
+since.  Run it before `bko-holt load`, which can't see a change made after the
+acceptance.  `--help` lists what `--set` can answer.
 
 `unpack` restores into a tree of file systems that are made, mounted and
 empty, by default `/mnt/bko-target`.  It needs root, and it goes between two
-steps of bko-holt:
+steps of bko-holt.  After `--accept`, and after `--check` of an accepted layout,
+bko-mondo prints the steps that are left, with what each does to the disk:
 
     bko-mondo layout --media /mnt/disc1 --media /mnt/disc2 --output machine.json
     bko-mondo layout --media /mnt/disc1 --media /mnt/disc2 --accept machine.json
-    bko-holt load machine.json --map vda=/dev/disk/by-id/... --through mount ...
+    bko-mondo layout --media /mnt/disc1 --media /mnt/disc2 --check machine.json
+    bko-holt load machine.json --map vda=/dev/disk/by-id/...
+    bko-holt load machine.json --map vda=/dev/disk/by-id/... --through mount --commit
     bko-mondo unpack --media /mnt/disc1 --media /mnt/disc2 --layout machine.json
-    bko-holt load machine.json --map vda=/dev/disk/by-id/... --only boot ...
-    bko-holt load machine.json --map vda=/dev/disk/by-id/... --only close ...
+    bko-holt load machine.json --map vda=/dev/disk/by-id/... --only boot --commit
+    bko-holt load machine.json --map vda=/dev/disk/by-id/... --only close --commit
 
 bko-holt's `--map` says which disk to erase for each one of the layout.  It takes
 the disk's link in `/dev/disk/by-id` or a name like `/dev/sdb`, not a bare serial
-number.  Without `--commit` bko-holt only shows its plan.
+number.  Without `--commit` bko-holt only shows its plan.  The line with
+`--through mount --commit` **erases the disk**; if that one isn't blank, bko-holt
+wants `--erase DISK` as well.
 
 Each DIR is one medium, mounted (an ISO file: `mount -o loop,ro`) or copied.
 All of them are needed, in any order.
 
 Whatever isn't as in the backup is listed at the end, path by path with the
-reason.  `--json` gives the same as one document.
+reason.  With `--layout` the accepted guesses that only the restored system can
+prove, and what is gone, come once more, under "Check these now:".  `--json`
+gives the same as one document.
 
 | Exit | Meaning |
 |---|---|
@@ -48,7 +65,7 @@ reason.  `--json` gives the same as one document.
 
 For `layout`, 0 means that nothing waits for a yes, and 4 that something does.
 4 is the usual end of a new layout: Mondo doesn't record which features a file
-system had.
+system had.  An unattended restore goes on only after `--check` ended with 0.
 
 ## Limits
 
@@ -59,13 +76,16 @@ system had.
   bko-holt's part.
 - `layout` is for whole x86-64 systems that start with GRUB 2, with ext2 to
   ext4, XFS, FAT and swap on GPT or MBR partitions or on linear or striped LVM
-  volumes.  LUKS, btrfs, ZFS and md are refused, and so are systems that
-  bko-holt doesn't know.  A backup of some directories alone has no layout;
-  `unpack` can still restore its files.  The layouts of three real backups agree
-  with the machines, and bko-holt plans them.  All three have made the disks
-  again, in virtual machines, and the systems started: Debian 12 with BIOS,
-  Ubuntu 24.04 with UEFI and Secure Boot, and Rocky Linux 10 on LVM with
-  SELinux.
+  volumes.  LUKS, btrfs, ZFS and md are refused, by any sign of them in the
+  backup, and so are systems that bko-holt doesn't know.  `tests/matrix.tsv`
+  lists the Linux systems it knows, what `layout` answers there and how well
+  that is tested; most rows are not tested at all.  A backup that is refused,
+  or one of some directories alone, has no layout; `unpack --target DIR` can
+  still restore its files, with an empty file system mounted at DIR.  The
+  layouts of three real backups agree with the machines, and bko-holt plans
+  them.  All three have made the disks again, in virtual machines, and the
+  systems started: Debian 12 with BIOS, Ubuntu 24.04 with UEFI and Secure Boot,
+  and Rocky Linux 10 on LVM with SELinux.
 - What the backup never held can't come back: fractions of seconds in times,
   inode flags, most holes in small files, hard links between file sets, and in
   an afio backup made without Mondo's `-z` all xattrs, ACLs, capabilities and
@@ -96,4 +116,4 @@ reads, with the layout and bko-holt's plan of each; its README says how they
 were cut.  bko-holt plans them in `holt/tests/mondo_layouts.rs`.
 
 The design, with the reason for each rule: `docs/design/mondo-unpack.md` and
-`docs/design/mondo-layout.md`.
+`docs/design/mondo-layout.md`.  What is planned: `docs/design/mondo-testing.md`.

@@ -8,7 +8,7 @@ use super::refuse::{self, Family};
 use super::volumes::{self, Volumes};
 use super::{
     Answers, Bad, Found, Level, Need, NotUnderstood, Note, Open, OpenKind, Origin, Stop, Whence,
-    assemble, boot, disks, fs, grade, homes, nolog, refs, verify,
+    assemble, boot, disks, fs, grade, homes, nolog, refs, unknown, verify,
 };
 use crate::entry::show;
 use crate::json::Value;
@@ -32,6 +32,9 @@ pub struct Marks {
     pub notes: Vec<Note>,
     /// Collected, so that all are asked for at once.
     pub needs: Vec<Need>,
+    /// The disks and volume groups that aren't made, and which open point says
+    /// so.  None does where the user has said it himself.
+    pub(super) away: BTreeMap<String, Option<usize>>,
 }
 
 /// The words of an open point.
@@ -48,11 +51,12 @@ pub(super) struct Words {
 
 /// The level of every code: docs/design/mondo-testing.md, "The levels of
 /// today's codes".  The tests hold each to its text.
-pub(super) const LEVELS: [(&str, Level); 34] = [
+pub(super) const LEVELS: [(&str, Level); 42] = [
     ("ext_inodes", Level::Stop),
     ("lvm_layout", Level::Stop),
     ("lvm_unchecked", Level::Stop),
     ("disk_size", Level::Stop),
+    ("not_mounted", Level::Stop),
     ("system_unproven", Level::Start),
     ("ext_features", Level::Start),
     ("xfs_features", Level::Start),
@@ -70,21 +74,35 @@ pub(super) const LEVELS: [(&str, Level); 34] = [
     ("hardware_name", Level::Start),
     ("device_name", Level::Start),
     ("mount_missing", Level::Start),
+    ("os_release_copy", Level::Start),
     ("no_labels", Level::Start),
+    ("fstab_differs", Level::Start),
+    ("kernel_missing", Level::Start),
+    ("no_entries", Level::Start),
+    ("efi_shim", Level::Start),
+    ("efi_grub", Level::Start),
+    // Worse for a size: `risk`.
     ("overruled", Level::Start),
     ("starts", Level::Loss),
+    // Worse where the restored system would wait for it: `refs::not_made`.
     ("disk_left_out", Level::Loss),
     ("mount_empty", Level::Loss),
-    ("not_mounted", Level::Loss),
     ("empty_partition", Level::Loss),
     ("empty_lv", Level::Loss),
     ("efi_fallback_owner", Level::Loss),
     ("encrypted_home", Level::Loss),
     ("lvm_uuids", Level::Differs),
+    ("running_kernel", Level::Differs),
+    ("not_known", Level::Differs),
     // Worse where a PARTUUID is made from it: `nolog::guesses`.
     ("disk_id", Level::Differs),
     ("not_understood", Level::Differs),
 ];
+
+/// The source of a value that no record has and that nothing refers to.
+pub(super) const MADE_UP: &str = "made up";
+/// That of what isn't known at all.  The page leaves it out.
+pub(super) const NO_RECORD: &str = "no record";
 
 /// One that isn't in the table is as bad as can be.
 fn level(code: &str) -> Level {
@@ -170,17 +188,18 @@ impl Marks {
         let Some((backup, source)) = backup.filter(|(b, _)| *b != given) else {
             return;
         };
+        let (risk, level) = risk(name);
         let words = Words {
             what: format!("{name} is {given}, as you say; the backup says {backup}"),
             why: format!("you gave --set {name}={given}; the other value is from {source}"),
-            risk: risk(name).into(),
+            risk: risk.into(),
             // Some of the backup's own are no answer: a type fdisk has no
             // name for.
             change: form(name, backup)
                 .map(|v| format!("{name}={v}"))
                 .into_iter()
                 .collect(),
-            ..Words::default()
+            level,
         };
         self.open(
             "overruled",
@@ -189,6 +208,21 @@ impl Marks {
             (Whence::User, "--set"),
             words,
         );
+    }
+
+    /// The disk or the volume group NAME isn't made: the last open point says
+    /// so.
+    pub(super) fn away(&mut self, name: &str) {
+        let last = self.open.len().checked_sub(1);
+        self.away.insert(name.into(), last);
+    }
+
+    /// PATH has no value because the disk or the group NAME isn't made.
+    pub(super) fn lacks(&mut self, name: &str, path: String) {
+        let of = self.away.get(name).copied().flatten();
+        if let Some(o) = of.and_then(|i| self.open.get_mut(i)) {
+            o.paths.push(path);
+        }
     }
 
     pub(super) fn note(&mut self, code: &'static str, text: impl Into<String>) {
@@ -209,15 +243,22 @@ impl Marks {
     }
 }
 
-/// What a wrong answer for NAME does.
-fn risk(name: &str) -> &'static str {
-    match name.rsplit('.').next().unwrap_or(name) {
-        "generator" => "made with the wrong one, the system may not start",
+/// What a wrong answer for NAME does, and its level where it isn't the usual
+/// one: that a disk or a place on it is too small shows only when the disks
+/// are erased.
+fn risk(name: &str) -> (&'static str, Option<Level>) {
+    let (of, what) = name.rsplit_once('.').unwrap_or(("", name));
+    let small = "if yours is too few, the files don't fit";
+    let disk = "a disk that would do may be refused as too small, or one too small taken";
+    let text = match what {
+        "extents" => return (small, Some(Level::Stop)),
+        "sectors" if disks::split(of).is_some() => return (small, Some(Level::Stop)),
+        "sectors" => return (disk, Some(Level::Stop)),
         "disk" => "the BIOS starts another disk, with whatever loader is on it",
-        "extents" => "if yours is too few, the files don't fit",
         "fs-uuid" | "uuid" | "id" => "what names the other one doesn't find it",
         _ => "if yours is wrong, the disk isn't made as it was",
-    }
+    };
+    (text, None)
 }
 
 /// The answers, and which of them have been asked for.
@@ -412,9 +453,8 @@ pub(super) struct Work<'a> {
     pub family: Family,
     pub uefi: bool,
     pub disks: Vec<Disk>,
-    /// Disks with a row in the mountlist that aren't made, and where they
-    /// were mounted.
-    pub skipped: BTreeMap<String, Vec<String>>,
+    /// Disks with a row in the mountlist that aren't made.
+    pub skipped: BTreeSet<String>,
     /// Disks the user has said aren't to be made.
     pub confirmed: BTreeSet<String>,
     pub volumes: Volumes,
@@ -431,6 +471,7 @@ pub(super) struct Work<'a> {
 impl Work<'_> {
     /// The name in the layout of the device at PATH.
     pub(super) fn device(&self, path: &str) -> Option<String> {
+        let path = volumes::unlinked(path);
         let name = path.strip_prefix("/dev/")?;
         if self.parts.contains_key(name) {
             return Some(name.into());
@@ -502,9 +543,8 @@ pub(super) fn made_guid(facts: &Facts, name: &str) -> String {
 /// answer that can't be taken has the code `USAGE`.
 pub fn make(facts: &Facts, answers: &Answers) -> Result<Value, Stop> {
     make_it(facts, answers).map_err(|mut stop| {
-        let ours = [USAGE, "self_check"].contains(&stop.why.code);
-        if !ours && !stop.why.text.contains("--set ") {
-            stop.why.text = format!("{}.  {}", stop.why.text, refuse::WAY_ON);
+        if ![USAGE, "self_check"].contains(&stop.why.code) {
+            stop.why = refuse::with_way_on(stop.why);
         }
         stop
     })
@@ -518,12 +558,24 @@ fn make_it(facts: &Facts, answers: &Answers) -> Result<Value, Stop> {
     let boot_type = config.and_then(|c| c.boot_type.as_deref());
     let uefi = refuse::is_uefi(boot_type);
     if !uefi && boot_type != Some("BIOS") {
-        let what = show(boot_type.unwrap_or("nothing").as_bytes());
-        return Err(Refusal::new(
-            "not_understood",
-            format!("mondorestore.cfg isn't understood: boot-type is {what}, not BIOS or UEFI"),
-        )
-        .into());
+        let has = if config.is_some() {
+            "has no boot-type"
+        } else {
+            "isn't in it"
+        };
+        let text = boot_type.map_or_else(
+            || {
+                format!(
+                    "the backup doesn't say whether the machine started with BIOS or UEFI: \
+                     mondorestore.cfg {has}"
+                )
+            },
+            |t| {
+                let t = show(t.as_bytes());
+                format!("mondorestore.cfg isn't understood: boot-type is {t}, not BIOS or UEFI")
+            },
+        );
+        return Err(Refusal::new("not_understood", text).into());
     }
     let mut work = Work {
         facts,
@@ -537,7 +589,7 @@ fn make_it(facts: &Facts, answers: &Answers) -> Result<Value, Stop> {
         family,
         uefi,
         disks: Vec::new(),
-        skipped: BTreeMap::new(),
+        skipped: BTreeSet::new(),
         confirmed: BTreeSet::new(),
         volumes: Volumes::default(),
         parts: BTreeMap::new(),
@@ -628,6 +680,7 @@ fn decide(work: &mut Work<'_>) -> Result<boot::Boot, Refusal> {
     fs::plan(work)?;
     let refs = refs::plan(work)?;
     let boot = boot::plan(work, refs)?;
+    unknown::plan(work, &boot.section, &boot.refs.mounts);
     homes::plan(work);
     work.grade = grade::plan(work);
     Ok(boot)
@@ -661,13 +714,15 @@ fn unread(work: &mut Work<'_>) {
         let Found::Bad(b) = f else { return None };
         Some(match b {
             Bad::NotUnderstood(n) if n.line > 0 => Why::Line(n),
-            Bad::NotUnderstood(_) => Why::File(what.into()),
+            // No line of it is wrong, but the whole.
+            Bad::NotUnderstood(n) => Why::File(format!("{what} ({})", show(n.text.as_bytes()))),
             Bad::Unreadable { why, .. } => Why::File(format!("{what} ({why})")),
         })
     }
     let f = work.facts;
     let mut all = vec![
         bad("i-want-my-lvm", &f.lvm_commands),
+        bad("Mondo's copy of /etc/fstab", &f.fstab_copy),
         bad("BOOTLOADER.MBR", &f.mbr),
         bad("the log's list of partition tables", &f.fdisk),
         bad("the log's list of mounts", &f.mounts),
@@ -685,7 +740,7 @@ fn unread(work: &mut Work<'_>) {
         bad("/etc/selinux/config", &f.selinux),
         bad("/etc/initramfs-tools/conf.d/resume", &f.resume),
         bad("/etc/mke2fs.conf", &f.mke2fs),
-        bad("/etc/lvm/devices/system.devices", &f.lvm_devnames),
+        bad("/etc/lvm/devices/system.devices", &f.lvm_devices),
     ];
     all.extend(
         f.lvm_backups
@@ -718,13 +773,14 @@ fn unread(work: &mut Work<'_>) {
             Why::File(f) => files.push(f),
         }
     }
+    files.extend(f.unread.iter().map(|(what, why)| format!("{what} ({why})")));
     if !lines.is_empty() {
         let words = Words {
             what: format!("not understood, and so not used: {}", lines.join("; ")),
             why: "nothing was taken from a file or a part of the log with such a line, or \
                   checked against it"
                 .into(),
-            risk: "what only this line says is not in the layout; a file of the system's own \
+            risk: "what only this file says is not in the layout; a file of the system's own \
                    comes back as it was"
                 .into(),
             ..Words::default()
@@ -855,10 +911,16 @@ mod tests {
             }
             for o in v.arr_at(&["mondo", "open"]) {
                 for p in o.arr_at(&["paths"]).iter().filter_map(Value::as_str) {
-                    // What is left to mkfs isn't there.
-                    if !p.ends_with("/inodes") {
-                        at(&v, p);
-                    }
+                    // What is left to mkfs isn't there, nor what isn't known.
+                    let not = p.ends_with("/inodes") || o.get_str("code") == Some("not_known");
+                    at(
+                        &v,
+                        if not {
+                            p.rsplit_once('/').unwrap().0
+                        } else {
+                            p
+                        },
+                    );
                 }
                 for key in ["what", "why", "risk", "from", "source", "level"] {
                     assert!(!o.get_str(key).unwrap().is_empty(), "{}", o.compact());

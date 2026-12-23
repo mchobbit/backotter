@@ -30,13 +30,12 @@ pub(super) fn mark(name: &str) -> Option<String> {
     (own && in_home).then(|| format!("/{dir}"))
 }
 
-/// The file system whose own encryption (fscrypt) NAME belongs to: `/`, or
-/// a mount point below it.
+/// The file system with encrypted directories of its own (fscrypt) that NAME
+/// tells of: its keys' records are in `.fscrypt` at its top.
 pub(super) fn fscrypt(name: &str) -> Option<String> {
-    let dir = name.strip_suffix(".fscrypt")?;
-    match dir.strip_suffix('/') {
-        None => dir.is_empty().then(|| "/".into()),
-        Some(d) => (!d.contains('/')).then(|| format!("/{d}")),
+    match name.strip_suffix(".fscrypt")? {
+        "" => Some("/".into()),
+        dir => Some(format!("/{}", dir.strip_suffix('/')?)),
     }
 }
 
@@ -176,7 +175,8 @@ mod tests {
         }
         assert_eq!(fscrypt(".fscrypt").as_deref(), Some("/"));
         assert_eq!(fscrypt("home/.fscrypt").as_deref(), Some("/home"));
-        assert_eq!(fscrypt("home/a/.fscrypt"), None);
+        assert_eq!(fscrypt("srv/data/.fscrypt").as_deref(), Some("/srv/data"));
         assert_eq!(fscrypt("home/x.fscrypt"), None);
+        assert_eq!(fscrypt(".fscrypt/policies"), None);
     }
 }

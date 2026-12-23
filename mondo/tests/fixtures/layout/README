@@ -22,6 +22,7 @@ a copy in memory.
             (`-`: a big file)
   below     how many names are below each directory that something was mounted
             on, and below /usr, /etc and /var
+  bigs      the same of the files that are kept as big ones
   files/    small files of the system, from the sets
   odd       names in the lists that are no regular files: `l` a symbolic link,
             `d` a directory
@@ -29,11 +30,12 @@ a copy in memory.
 
 Beside them, for each NAME:
 
-  NAME.json  the layout `bko-mondo layout` makes of it
+  NAME.json  the layout `bko-mondo layout` makes of it, as `--accept` writes it
   NAME.plan  bko-holt's commands for that layout, checked and written by
              holt/tests/mondo_layouts.rs
 
-A change to either is a change to what is restored.
+A change to either is a change to what is restored, but in the layout's `mondo`
+block, which bko-holt doesn't read.
 
 `gather`'s loader (`fixture::load`) makes a `Backup` of a directory.  With
 BKO_MONDO_LAYOUT_MEDIA naming a directory that has the three media unpacked

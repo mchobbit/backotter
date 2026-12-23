@@ -30,8 +30,12 @@ pub struct Config {
     pub loader_device: Option<String>,
     pub loader_name: Option<String>,
     pub loader_version: Option<String>,
-    /// Made with `-z`.
+    /// Made with `-z`, which makes each kind where the source had the program
+    /// for it.
     pub xattrs: bool,
+    pub acls: bool,
+    /// The sets are star's.
+    pub star: bool,
 }
 
 /// # Errors
@@ -58,6 +62,8 @@ pub fn mondo(text: &[u8]) -> Result<Config, NotUnderstood> {
         loader_name: text("bootloader.name"),
         loader_version: text("bootloader.ver"),
         xattrs: get("xattr").is_some_and(yes),
+        acls: get("acl").is_some_and(yes),
+        star: get("use-star").is_some_and(yes),
     })
 }
 
@@ -127,10 +133,14 @@ pub fn mke2fs(text: &[u8]) -> Result<Mke2fs, NotUnderstood> {
 ///
 /// As `mondo`.
 pub fn shell(what: &str, text: &[u8]) -> Result<Shell, NotUnderstood> {
+    const GRUB: &str = "/etc/default/grub";
     let mut out = Shell::new();
     for row in rows(what, text) {
         let (n, line) = row?;
-        let pair = line.split_once('=').filter(|(name, _)| {
+        // The scripts of GRUB run this file; `systemd` and the like read theirs.
+        let bare = line.strip_prefix("export ").filter(|_| what == GRUB);
+        let bare = bare.map_or(line, str::trim_ascii_start);
+        let pair = bare.split_once('=').filter(|(name, _)| {
             let ok = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
             !name.is_empty()
                 && name.bytes().all(ok)
@@ -147,6 +157,9 @@ pub fn shell(what: &str, text: &[u8]) -> Result<Shell, NotUnderstood> {
 /// it, between backticks or `$(` and `)`, stays as text, with all there is on the line.
 fn shell_value(text: &str) -> Option<String> {
     let command = text.contains('`') || text.contains("$(");
+    if !text.starts_with('\'') && !ended(text) {
+        return None;
+    }
     if command && !text.starts_with(['"', '\'']) {
         return Some(text.into());
     }
@@ -171,6 +184,18 @@ fn shell_value(text: &str) -> Option<String> {
     let after = rest.trim_ascii_start();
     let nothing = after.is_empty() || after.starts_with('#') && after.len() < rest.len();
     nothing.then_some(value)
+}
+
+/// Whether every command in TEXT has its end.
+fn ended(text: &str) -> bool {
+    let mut ticks = 0;
+    let mut escaped = false;
+    for c in text.chars() {
+        ticks += usize::from(c == '`' && !escaped);
+        escaped = c == '\\' && !escaped;
+    }
+    let ends = text.matches(')').count();
+    ticks % 2 == 0 && text.matches("$(").count() <= ends
 }
 
 /// Where the next `"` without a backslash is.
@@ -302,6 +327,21 @@ mod tests {
         }
     }
 
+    /// What is cut off in a command would else be a text like any other.
+    #[test]
+    fn a_command_has_its_end() {
+        for (text, ok) in [
+            ("A=`x -y || echo z`", true),
+            ("A=\"$(x)\"", true),
+            ("A='`'", true),
+            ("A=`x -y", false),
+            ("A=\"`x\"", false),
+            ("A=$(x", false),
+        ] {
+            assert_eq!(shell("x", text.as_bytes()).is_ok(), ok, "{text}");
+        }
+    }
+
     #[test]
     fn mondos_own_configuration() {
         let c = mondo(b"boot-type UEFI\nbootloader.ver \nbootloader.name GRUB\nxattr TRUE\nx\n")
@@ -313,6 +353,9 @@ mod tests {
         let e = mondo(b"boot-type BIOS\nboot-type UEFI\n").unwrap_err();
         assert_eq!((&e.what[..], e.line), ("mondorestore.cfg", 2));
         assert!(mondo(b"boot-type \xff\n").is_err());
+        assert_eq!((c.acls, c.star), (false, false));
+        let c = mondo(b"use-star yes\nacl TRUE\nxattr FALSE\n").unwrap();
+        assert_eq!((c.acls, c.xattrs, c.star), (true, false, true));
     }
 
     #[test]
@@ -382,6 +425,17 @@ mod tests {
         }
         for bad in ["A", "export A=b", "1A=b", "=b", "A =b", "A-B=c"] {
             assert!(shell("x", bad.as_bytes()).is_err(), "{bad}");
+        }
+        // The shell itself reads this one, for grub-mkconfig.
+        let grub = "/etc/default/grub";
+        let all = shell(
+            grub,
+            b"export  A=\"b c\"\nexport GRUB_COLOR_NORMAL=x/y\nD=e\n",
+        )
+        .unwrap();
+        assert_eq!((&all["A"][..], &all["D"][..], all.len()), ("b c", "e", 3));
+        for bad in ["export", "export A", "export A=b c", "exportA B=c"] {
+            assert!(shell(grub, bad.as_bytes()).is_err(), "{bad}");
         }
         let twice = shell("x", b"# c\n\nA=1\nA=2\n").unwrap();
         assert_eq!((&twice["A"][..], twice.len()), ("2", 1));

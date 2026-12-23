@@ -25,6 +25,8 @@ pub mod assemble;
 pub mod boot;
 #[cfg(test)]
 mod breaks;
+#[cfg(test)]
+mod corpus;
 pub mod disks;
 pub mod file;
 pub mod fs;
@@ -38,8 +40,12 @@ pub mod refs;
 pub mod refuse;
 pub mod run;
 pub mod show;
+pub mod signs;
+#[cfg(test)]
+mod silent;
 #[cfg(test)]
 pub(crate) mod testing;
+pub mod unknown;
 pub mod verify;
 pub mod volumes;
 #[cfg(test)]

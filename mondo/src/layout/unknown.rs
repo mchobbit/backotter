@@ -1,0 +1,388 @@
+//! What the machine had and nothing in the backup says: one open point for
+//! all of it, so that none of it is missing from the layout in silence.
+
+use super::facts::Facts;
+use super::make::{Words, Work};
+use super::names::is_loader;
+use super::refuse::Family;
+use super::tables::FstabLine;
+use super::{Found, Whence};
+use crate::entry::show;
+use crate::json::Value;
+use std::collections::BTreeMap;
+
+/// Why SOURCE says nothing: it isn't in the backup, can't be used, or is there
+/// without it.
+fn lacks<T>(source: &str, found: &Found<T>) -> String {
+    match found {
+        Found::Absent => format!("{source} isn't in the backup"),
+        Found::Bad(_) => format!("{source} can't be used"),
+        Found::Here(_) => format!("{source} doesn't say"),
+    }
+}
+
+/// The same of a part of Mondo's log, ` (...)`.  Nothing where there is no log
+/// at all: that is said of the whole, once.
+fn log_lacks<T>(facts: &Facts, part: &str, found: &Found<T>) -> String {
+    if facts.has_log() {
+        format!(" ({})", lacks(&format!("the {part} in Mondo's log"), found))
+    } else {
+        String::new()
+    }
+}
+
+/// Collects what isn't known, and where in the layout it would be.
+#[derive(Default)]
+struct Unknown {
+    paths: Vec<String>,
+    texts: Vec<String>,
+}
+
+impl Unknown {
+    fn add(&mut self, paths: impl IntoIterator<Item = String>, text: String) {
+        self.paths.extend(paths);
+        self.texts.push(text);
+    }
+}
+
+/// SECTION is the layout's `boot`, MOUNTS its `storage.mounts`.
+pub(super) fn plan(work: &mut Work<'_>, section: &Value, mounts: &[Value]) {
+    let mut out = Unknown::default();
+    let facts = work.facts;
+    files(work, section, &mut out);
+    mounted(work, mounts, &mut out);
+    swaps(work, &mut out);
+    full(work, &mut out);
+    clusters(work, &mut out);
+    copies(facts, section, &mut out);
+    if out.texts.is_empty() {
+        return;
+    }
+    let words = Words {
+        what: format!("not known: {}", out.texts.join("; ")),
+        why: "nothing else in the backup says it".into(),
+        risk: "no file is lost by it; where `load` wants to know one of these, it goes by its \
+               own default"
+            .into(),
+        ..Words::default()
+    };
+    let from = (
+        Whence::File,
+        "the files and parts of the log that are named",
+    );
+    work.marks.left_out("not_known", out.paths, from, words);
+}
+
+/// What a file of the system would say, and every system has.
+fn files(work: &Work<'_>, section: &Value, out: &mut Unknown) {
+    let facts = work.facts;
+    if facts.hostname.here().is_none() {
+        let why = lacks("/etc/hostname", &facts.hostname);
+        out.add(
+            ["/host/hostname".into()],
+            format!("the machine's name ({why})"),
+        );
+    }
+    let os = facts.os_release.here();
+    let key = "VERSION_CODENAME";
+    if work.family == Family::Debian && os.is_none_or(|o| !o.contains_key(key)) {
+        let why = lacks("/etc/os-release", &facts.os_release);
+        let text = format!("the name of the system's version, {key} ({why})");
+        out.add(["/os/version_codename".into()], text);
+    }
+    let key = "GRUB_DISTRIBUTOR";
+    if facts
+        .default_grub
+        .here()
+        .is_none_or(|d| !d.contains_key(key))
+    {
+        let why = lacks("/etc/default/grub", &facts.default_grub);
+        let text = format!("what GRUB's menu calls the system, {key} ({why})");
+        out.add(["/boot/grub/default_grub".into()], text);
+    }
+    let menu = format!(
+        "{}/grub.cfg",
+        section.str_at(&["grub", "dir"]).unwrap_or_default()
+    );
+    let cfg = facts.grub_cfg.get(&menu);
+    let lost = cfg.filter(|c| c.here().is_none_or(super::grubcfg::GrubFacts::lang_lost));
+    if let Some(cfg) = lost {
+        let why = lacks(&menu, cfg);
+        let text = format!("the language of GRUB's menu, which will be English ({why})");
+        out.add(["/boot/grub/grub_cfg/lang".into()], text);
+    }
+    // Without the file nothing was set.
+    let resume = &facts.resume;
+    let set = resume.here().and_then(|r| r.get("RESUME"));
+    let set = set.is_some_and(|r| !r.is_empty());
+    if !set && *resume != Found::Absent {
+        let why = lacks("/etc/initramfs-tools/conf.d/resume", resume);
+        let text = format!("where a hibernated system is looked for, RESUME ({why})");
+        out.add(["/boot/initramfs/resume".into()], text);
+    }
+}
+
+/// Whether L is only mounted when somebody asks for it.
+fn by_hand(l: &FstabLine) -> bool {
+    l.options.split(',').any(|o| o == "noauto")
+}
+
+/// The devices whose file system's mount point `mount` doesn't have in the
+/// log, and where it has them.
+fn mounted(work: &Work<'_>, mounts: &[Value], out: &mut Unknown) {
+    let path = || ["/storage/mounts".to_string()];
+    let facts = work.facts;
+    if facts.mounts.here().is_none() {
+        let why = log_lacks(facts, "list of mounts", &facts.mounts);
+        let text = format!(
+            "with which options the file systems were mounted, so `load` goes by /etc/fstab's \
+             alone{why}"
+        );
+        return out.add(path(), text);
+    }
+    let mut on: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for m in mounts {
+        if let (Some(d), Some(t)) = (m.get_str("device"), m.get_str("target")) {
+            on.entry(d).or_default().push(t);
+        }
+    }
+    let mut all = Vec::new();
+    for (name, c) in &work.contents {
+        let Some(mount) = &c.mount else { continue };
+        let on = on.get(name.as_str()).map_or(&[][..], |o| o);
+        let mut lines = facts.fstab.here().into_iter().flatten();
+        let away = on.is_empty() && lines.any(|l| l.file == *mount && by_hand(l));
+        if away || on.contains(&mount.as_str()) {
+            continue;
+        }
+        let elsewhere: Vec<String> = on.iter().map(|t| show(t.as_bytes())).collect();
+        let but = if elsewhere.is_empty() {
+            String::new()
+        } else {
+            format!(", but at {}", elsewhere.join(", "))
+        };
+        let (name, mount) = (work.called(name), show(mount.as_bytes()));
+        all.push(format!("{name} at {mount}{but}"));
+    }
+    if !all.is_empty() {
+        let text = format!(
+            "with which options these were mounted: {} (Mondo's log doesn't have them so)",
+            all.join(", ")
+        );
+        out.add(path(), text);
+    }
+}
+
+/// The swaps that fstab or the mountlist has, and the log not in use.
+fn swaps(work: &Work<'_>, out: &mut Unknown) {
+    let path = || ["/storage/swaps".to_string()];
+    let facts = work.facts;
+    let Some(used) = facts.swaps.here() else {
+        let why = log_lacks(facts, "list of swaps", &facts.swaps);
+        return out.add(path(), format!("which swap was in use{why}"));
+    };
+    let is = |a: &str, b: &str| a == b || work.device(a).is_some_and(|d| work.device(b) == Some(d));
+    let in_use = |p: &str| used.iter().any(|s| is(&s.path, p));
+    let rows = facts.mountlist.here().into_iter().flatten();
+    let rows = rows.filter(|r| r.mount == "swap" && work.device(&r.device).is_some());
+    let lines = || facts.fstab.here().into_iter().flatten();
+    // A line for a device is a row of the mountlist too.
+    let files = lines().filter(|l| l.fstype == "swap" && l.spec.starts_with('/'));
+    let files = files.filter(|l| !l.spec.starts_with("/dev/") && !by_hand(l));
+    let idle: Vec<String> = rows
+        .map(|r| &r.device)
+        .chain(files.map(|l| &l.spec))
+        .filter(|p| !in_use(p))
+        .map(|p| show(p.as_bytes()))
+        .collect();
+    if idle.is_empty() {
+        return;
+    }
+    let used = used.iter();
+    let used: Vec<String> = used
+        .map(|s| format!("the {} {}", s.kind, show(s.path.as_bytes())))
+        .collect();
+    let has = if used.is_empty() {
+        "Mondo's log has none".into()
+    } else {
+        format!("Mondo's log has {}", used.join(", "))
+    };
+    let text = format!("whether {} was in use as swap ({has})", idle.join(", "));
+    out.add(path(), text);
+}
+
+/// How much of each file system was free, and kept for root.
+fn full(work: &Work<'_>, out: &mut Unknown) {
+    let of = |key: &str, without: &dyn Fn(&super::fs::Content) -> bool| {
+        let all = work.contents.iter().filter(|(_, c)| without(c));
+        // Of a new size the old numbers say nothing.
+        let all = all.filter(|(n, _)| !super::fs::resized(work, n));
+        let all = all.map(|(n, _)| (format!("{}/content/{key}", work.path(n)), work.called(n)));
+        all.unzip::<_, _, Vec<_>, Vec<_>>()
+    };
+    let why = log_lacks(work.facts, "list of `df`", &work.facts.df);
+    let (paths, on) = of("free_blocks", &|c| {
+        (c.ext() || c.kind == "xfs") && c.free_blocks.is_none()
+    });
+    if !on.is_empty() {
+        let text = format!(
+            "how full {} {}, so `load` can't tell beforehand whether the files fit on a \
+             smaller disk{why}",
+            on.join(", "),
+            if on.len() == 1 { "was" } else { "were" }
+        );
+        out.add(paths, text);
+    }
+    let (paths, on) = of("reserved_blocks", &|c| {
+        c.ext() && c.reserved_blocks.is_none()
+    });
+    if !on.is_empty() {
+        let text = format!(
+            "how much of {} is kept for root: 5 % now, as mke2fs does it{why}",
+            on.join(", ")
+        );
+        out.add(paths, text);
+    }
+}
+
+/// The clusters of each FAT.
+fn clusters(work: &Work<'_>, out: &mut Unknown) {
+    let all = work.contents.iter().filter(|(_, c)| c.kind == "vfat");
+    let all: Vec<&String> = all
+        .filter(|(_, c)| c.cluster.is_none())
+        .map(|c| c.0)
+        .collect();
+    if all.is_empty() {
+        return;
+    }
+    let paths = all.iter().flat_map(|n| {
+        let at = format!("{}/content", work.path(n));
+        let bits = work.contents[*n].fat_bits.is_none();
+        let bits = bits.then(|| format!("{at}/fat_bits"));
+        bits.into_iter()
+            .chain([format!("{at}/sectors_per_cluster")])
+    });
+    let on: Vec<String> = all.iter().map(|n| work.called(n)).collect();
+    let text = format!(
+        "how the FAT on {} was made, so mkfs.fat decides on the size of its clusters (`df` in \
+         Mondo's log doesn't tell)",
+        on.join(", ")
+    );
+    out.add(paths, text);
+}
+
+/// The loaders that couldn't be read: whose copy one is can't be seen.
+fn copies(facts: &Facts, section: &Value, out: &mut Unknown) {
+    for (k, e) in section.arr_at(&["esps"]).iter().enumerate() {
+        let mount = e.get_str("mounted_at").unwrap_or_default();
+        let esp = facts.esps.iter().find(|e| e.mount == mount);
+        let files = esp.into_iter().flat_map(|e| &e.files);
+        let unread = files.filter(|f| is_loader(&f.path) && f.sha256.is_none());
+        let unread: Vec<String> = unread.map(|f| show(f.path.as_bytes())).collect();
+        if !unread.is_empty() {
+            let text = format!(
+                "which loaders on {} are copies of each other ({} can't be read)",
+                show(mount.as_bytes()),
+                unread.join(", ")
+            );
+            out.add([format!("/boot/esps/{k}/contents/files")], text);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::testing::*;
+    use super::super::{Answers, make};
+    use super::*;
+
+    /// The parts of the open point, and its paths.
+    fn said(f: &Facts) -> (Vec<String>, Vec<String>) {
+        let v = make::make(f, &Answers::default()).unwrap();
+        let all = v.arr_at(&["mondo", "open"]);
+        let one = all.iter().find(|o| o.get_str("code") == Some("not_known"));
+        let Some(o) = one else {
+            return Default::default();
+        };
+        let what = o.get_str("what").unwrap().strip_prefix("not known: ");
+        let what = what.unwrap().split("; ").map(Into::into).collect();
+        let paths = o.arr_at(&["paths"]).iter().filter_map(Value::as_str);
+        (what, paths.map(Into::into).collect())
+    }
+
+    fn is(f: &Facts, what: &str, paths: &[&str]) {
+        assert_eq!(
+            said(f),
+            (
+                vec![what.to_string()],
+                paths.iter().map(|p| (*p).into()).collect()
+            )
+        );
+    }
+
+    #[test]
+    fn a_whole_backup_lacks_nothing() {
+        for f in [deb(), ubuefi(), rlvm()] {
+            assert_eq!(said(&f).0, [""; 0]);
+        }
+    }
+
+    #[test]
+    fn what_a_file_would_say() {
+        let mut f = deb();
+        f.hostname = Found::Absent;
+        let what = "the machine's name (/etc/hostname isn't in the backup)";
+        is(&f, what, &["/host/hostname"]);
+        let mut f = ubuefi();
+        here(&mut f.default_grub).remove("GRUB_DISTRIBUTOR");
+        let what = "what GRUB's menu calls the system, GRUB_DISTRIBUTOR (/etc/default/grub \
+                    doesn't say)";
+        is(&f, what, &["/boot/grub/default_grub"]);
+        let mut f = ubuefi();
+        *f.grub_cfg.get_mut("/boot/grub/grub.cfg").unwrap() = bad("damaged");
+        let (what, paths) = said(&f);
+        assert!(what[0].starts_with("the language of GRUB's menu, which will be English"));
+        assert_eq!(paths, ["/boot/grub/grub_cfg/lang"]);
+        // Only Debian's family has the name of a version.
+        let mut f = deb();
+        here(&mut f.os_release).remove("VERSION_CODENAME");
+        let what = "the name of the system's version, VERSION_CODENAME (/etc/os-release \
+                    doesn't say)";
+        is(&f, what, &["/os/version_codename"]);
+        // Without the file nothing was set; with it, something was.
+        let mut f = deb();
+        f.resume = Found::Absent;
+        assert_eq!(said(&f).0, [""; 0]);
+        f.resume = shell(&[("RESUME", "")]);
+        let what = "where a hibernated system is looked for, RESUME \
+                    (/etc/initramfs-tools/conf.d/resume doesn't say)";
+        is(&f, what, &["/boot/initramfs/resume"]);
+    }
+
+    #[test]
+    fn what_the_log_would_say() {
+        let mut f = deb();
+        here(&mut f.mounts).retain(|m| m.target != "/boot");
+        let what = "with which options these were mounted: vda1 at /boot (Mondo's log doesn't \
+                    have them so)";
+        is(&f, what, &["/storage/mounts"]);
+        // Nobody asked for it, so it wasn't mounted.
+        here(&mut f.fstab)[1].options = "noauto".into();
+        assert_eq!(said(&f).0, [""; 0]);
+
+        let mut f = deb();
+        here(&mut f.swaps)[0].path = "/dev/vdx2".into();
+        let what = "whether /dev/vda2 was in use as swap (Mondo's log has the partition \
+                    /dev/vdx2)";
+        is(&f, what, &["/storage/swaps"]);
+
+        let mut f = deb();
+        f.df = Found::Absent;
+        let (what, paths) = said(&f);
+        assert!(what[0].starts_with("how full vda1, vda3 were"), "{what:?}");
+        assert!(what[1].starts_with("how much of vda1, vda3 is kept for root: 5 % now"));
+        let at = |n: u8, key: &str| format!("/storage/disks/0/partitions/{n}/content/{key}");
+        let of = |key: &str| [at(0, key), at(2, key)];
+        assert_eq!(paths, [of("free_blocks"), of("reserved_blocks")].concat());
+    }
+}

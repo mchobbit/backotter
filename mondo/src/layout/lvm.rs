@@ -30,6 +30,8 @@ pub struct VgText {
 /// `i-want-my-lvm`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LvmCommands {
+    /// Of the `pvcreate` lines: `vgcreate` has them again, if it is there.
+    pub pvs: Vec<String>,
     pub groups: Vec<LvmGroup>,
     /// Every one named, also where Mindi lost its `lvcreate` line.
     pub volumes: Vec<LvmVolume>,
@@ -131,6 +133,10 @@ fn crowded(text: &str) -> bool {
 /// multiplies.  What comes back is `VgText::odd`.
 fn walk(name: &str, cfg: &Value) -> Result<Vec<(String, String)>, String> {
     let mut group = None;
+    made(cfg, "the file")?;
+    if cfg.get("creation_time").is_none() {
+        return Err("the file has no creation_time".into());
+    }
     for (key, v) in fields(cfg, "the file")? {
         match (key.as_str(), v) {
             ("contents", _) if v.as_str() == Some("Text Format Volume Group") => {}
@@ -159,7 +165,13 @@ fn walk(name: &str, cfg: &Value) -> Result<Vec<(String, String)>, String> {
     {
         return Err(format!("{name} is shared between machines"));
     }
-    number(vg, name, "seqno")?;
+    for key in ["seqno", "max_lv", "max_pv"] {
+        number(vg, name, key)?;
+    }
+    // LVM before 2.02.69, of 2010, didn't write it.
+    if vg.get("metadata_copies").is_some() {
+        number(vg, name, "metadata_copies")?;
+    }
     let extent = number(vg, name, "extent_size")?;
     let bytes = |sectors: u64| sectors.checked_mul(SECTOR);
     if extent == 0 || bytes(extent).is_none() {
@@ -176,6 +188,7 @@ fn walk(name: &str, cfg: &Value) -> Result<Vec<(String, String)>, String> {
         if !ids.insert(id(v, pv)?) {
             return Err(format!("{pv}'s id is there twice"));
         }
+        text_of(v, pv, "device")?;
         let count = number(v, pv, "pe_count")?;
         let end = count.checked_mul(extent);
         let end = end.and_then(|e| e.checked_add(number(v, pv, "pe_start").ok()?));
@@ -204,6 +217,7 @@ fn walk(name: &str, cfg: &Value) -> Result<Vec<(String, String)>, String> {
         if !ids.insert(id(v, lv)?) {
             return Err(format!("{lv}'s id is there twice"));
         }
+        made(v, lv)?;
         let extents = if let Some(kind) = odd_type(v) {
             // Its flags and segments say things only LVM's own type knows, but
             // `vg_summary` adds up its extents too.
@@ -351,6 +365,16 @@ fn volume(name: &str, lv: &Value, pvs: &BTreeMap<&str, u64>, extent: u64) -> Res
     Ok(size)
 }
 
+/// When and where V was made: LVM writes both or, for what is as old as LVM 2
+/// itself, neither.
+fn made(v: &Value, of: &str) -> Result<(), String> {
+    if v.get("creation_time").is_some() || v.get("creation_host").is_some() {
+        number(v, of, "creation_time")?;
+        text_of(v, of, "creation_host")?;
+    }
+    Ok(())
+}
+
 fn fields<'a>(v: &'a Value, of: &str) -> Result<&'a [(String, Value)], String> {
     let all = v.as_object().map(Vec::as_slice);
     all.ok_or_else(|| format!("{of} isn't a section"))
@@ -447,7 +471,12 @@ fn command(out: &mut LvmCommands, line: &str) -> Option<()> {
         _ => return Some(()),
     };
     match command.split_first()? {
-        (&("vgchange" | "vgscan" | "pvcreate"), _) => Some(()),
+        (&("vgchange" | "vgscan"), _) => Some(()),
+        (&"pvcreate", rest) => {
+            let devices = rest.iter().filter(|w| w.starts_with('/'));
+            out.pvs.extend(devices.map(ToString::to_string));
+            Some(())
+        }
         (&"vgcreate", [name, rest @ ..]) => {
             let mut group = LvmGroup {
                 name: name_ok(name).then(|| (*name).into())?,
@@ -655,6 +684,13 @@ mod tests {
             ("\"pv0\", 0", "\"pv0\", 18446744073709551615"),
             ("\"pv0\", 0", "\"pv0\""),
             ("creation_time = 1793888212", "origin = \"x\""),
+            ("creation_time = 1793888212", ""),
+            ("creation_host = \"localhost.localdomain\"", ""),
+            ("creation_time = 1793957150", ""),
+            ("creation_host = \"rocky10-lvm\"", ""),
+            ("max_lv = 0", ""),
+            ("metadata_copies = 0", "metadata_copies = \"0\""),
+            ("device = \"/dev/vda3\"", ""),
             // An id there twice, and a name that is a path.
             (
                 "Kz85h6-WNR2-UxAH-wJaT-jzpA-43Kh-iCVpV8",

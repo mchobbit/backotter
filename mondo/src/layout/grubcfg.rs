@@ -3,11 +3,14 @@
 
 use super::NotUnderstood;
 use super::conf::{Cmdline, WORDS_MAX, kernel_word};
+use super::fs::is_kernel;
 use super::tables::{bad, plain, rows};
 use std::collections::BTreeSet;
+use std::ops::Range;
 
 /// From before the first `menuentry` and from that entry: later ones can be
-/// other systems'.
+/// other systems'.  `blscfg` is one too, though its entries are in files of
+/// their own; and what `os-prober` found is never this system's.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GrubFacts {
     /// `insmod`.  Debian names the table's module (`part_msdos`) only in the
@@ -17,6 +20,20 @@ pub struct GrubFacts {
     pub cmdline: Cmdline,
     /// The first `set lang=`, before the first entry.
     pub lang: Option<String>,
+    /// It has a menu, or loads one: what stands before that was read whole.
+    pub menu: bool,
+    /// Its menu is made of the files in `/boot/loader/entries`.
+    pub bls: bool,
+    /// The versions of this system's own kernels, of all its entries.
+    pub kernels: BTreeSet<String>,
+}
+
+impl GrubFacts {
+    /// Its menu has a language, but the line with it isn't there or can't be
+    /// used; or the file is cut off before its menu.
+    pub(super) fn lang_lost(&self) -> bool {
+        self.lang.is_none() && (self.modules.contains("gettext") || !self.menu)
+    }
 }
 
 /// # Errors
@@ -26,8 +43,12 @@ pub fn scan(what: &str, text: &[u8]) -> Result<GrubFacts, NotUnderstood> {
     let mut out = GrubFacts::default();
     // Until the first entry, in it, after it.
     let (mut before, mut inside) = (true, false);
+    let others = section(text, "os-prober");
     for row in rows(what, text) {
         let (n, line) = row?;
+        if others.contains(&n) {
+            continue;
+        }
         let most = out.modules.len().max(out.fs_uuids.len());
         if most.max(out.cmdline.len()) > WORDS_MAX {
             return Err(bad(what, n, "it has too many words"));
@@ -38,14 +59,19 @@ pub fn scan(what: &str, text: &[u8]) -> Result<GrubFacts, NotUnderstood> {
             // `submenu` holds entries: the first is still to come, unless
             // there was one.
             "menuentry" if before => (before, inside) = (false, true),
+            "blscfg" => before = false,
             "menuentry" | "submenu" | "}" if !before => inside = false,
             _ => {}
         }
+        out.menu |= matches!(first, "menuentry" | "blscfg");
+        out.bls |= first == "blscfg";
         if !before && !inside {
             break;
         }
         match first {
             "insmod" => out.modules.extend(words.next().map(unquoted)),
+            // The command of that module.
+            "cryptomount" => drop(out.modules.insert("cryptodisk".into())),
             "search" if line.contains("--fs-uuid") || words.clone().any(|w| w == "-u") => {
                 // Its place among the options isn't fixed, and `--set` and
                 // `--hint` can have a word of their own.
@@ -74,7 +100,63 @@ pub fn scan(what: &str, text: &[u8]) -> Result<GrubFacts, NotUnderstood> {
             _ => {}
         }
     }
+    out.kernels = kernels(text);
     Ok(out)
+}
+
+/// grub-mkconfig's comment at the start or the end (WORD) of what a script
+/// wrote: the script.
+fn mark(line: &str, word: &str) -> Option<String> {
+    let path = line.strip_prefix("### ")?.strip_prefix(word)?;
+    Some(path.trim().strip_suffix(" ###")?.into())
+}
+
+/// The lines of TEXT that the script of `/etc/grub.d` with SUFFIX wrote.
+fn section(text: &[u8], suffix: &str) -> Range<u32> {
+    let lines = text.split(|&b| b == b'\n').map(String::from_utf8_lossy);
+    let mut start = None;
+    for (n, l) in (1..).zip(lines) {
+        match start {
+            None => {
+                let own = mark(&l, "BEGIN ").filter(|p| p.ends_with(suffix));
+                start = own.map(|_| n);
+            }
+            // Its end can be lost.
+            Some(from) if ["END ", "BEGIN "].iter().any(|w| mark(&l, w).is_some()) => {
+                return from..n;
+            }
+            Some(_) => {}
+        }
+    }
+    start.map_or(0..0, |from| from..u32::MAX)
+}
+
+/// The versions of the kernels on the lines `linux` of TEXT.  In a file that
+/// grub-mkconfig made only `10_linux` has this system's: another's, which
+/// `30_os-prober` finds, aren't in the backup.
+fn kernels(text: &[u8]) -> BTreeSet<String> {
+    let mut all = BTreeSet::new();
+    let lines = || text.split(|&b| b == b'\n').map(String::from_utf8_lossy);
+    let mut own = !lines().any(|l| mark(&l, "BEGIN ").is_some());
+    for l in lines() {
+        if let Some(path) = mark(&l, "BEGIN ") {
+            own = path.ends_with("/10_linux");
+        } else if mark(&l, "END ").is_some() {
+            own = false;
+        }
+        let mut words = l.split_ascii_whitespace();
+        let linux = matches!(words.next(), Some("linux" | "linux16" | "linuxefi"));
+        let image = words.next().filter(|_| own && linux).map(unquoted);
+        let version = image.as_deref().and_then(|i| {
+            let name = i.rsplit('/').next()?;
+            name.strip_prefix("vmlinuz-")
+        });
+        let version = version.filter(|v| plain(v) && is_kernel(v));
+        if all.len() < WORDS_MAX {
+            all.extend(version.map(ToString::to_string));
+        }
+    }
+    all
 }
 
 /// The words of a kernel's command line, with GRUB's quotes: `'`, `"` and a
@@ -124,8 +206,8 @@ fn language(text: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::Small;
     use crate::layout::gather::fixture;
+    use crate::layout::{Answers, Small, facts, make};
 
     fn real(name: &str, path: &str) -> GrubFacts {
         match &fixture::load(name).files[path] {
@@ -166,6 +248,116 @@ mod tests {
         let g = real("ubuefi", "boot/efi/EFI/ubuntu/grub.cfg");
         let ids: Vec<_> = g.fs_uuids.iter().map(String::as_str).collect();
         assert_eq!(ids, ["29c1c826-d4e3-460d-bc21-c0c1df419ae1"]);
+    }
+
+    #[test]
+    fn the_kernels_are_those_of_this_system() {
+        let g = real("ubuefi", "boot/grub/grub.cfg");
+        let all: Vec<_> = g.kernels.iter().map(String::as_str).collect();
+        assert_eq!(all, ["6.8.0-139-generic", "6.8.0-149-generic"]);
+        let own = "linux /boot/vmlinuz-6.1.0-9 ro\n";
+        let text = format!(
+            "### BEGIN /etc/grub.d/10_linux ###\n{own}### END /etc/grub.d/10_linux ###\n\
+             ### BEGIN /etc/grub.d/30_os-prober ###\nlinux /boot/vmlinuz-5.4.0-1 ro\n\
+             ### END /etc/grub.d/30_os-prober ###\n"
+        );
+        for text in [&text[..], own] {
+            let all = scan("x", text.as_bytes()).unwrap().kernels;
+            assert_eq!(all.iter().collect::<Vec<_>>(), ["6.1.0-9"]);
+        }
+    }
+
+    /// Three systems beside this one, as `os-prober` finds them.
+    const PROBED: [&str; 3] = [
+        "\tinsmod part_gpt\n\tinsmod btrfs\n\tsearch --no-floppy --fs-uuid --set=root aa-01\n\
+         \tlinux /root/boot/vmlinuz-6.8.5-1.fc44.x86_64 root=UUID=aa-01 ro rootflags=subvol=root\n",
+        "\tinsmod part_gpt\n\tinsmod ext2\n\tsearch --no-floppy --fs-uuid --set=root aa-02\n\
+         \tlinux /boot/vmlinuz-6.12.9-amd64 root=UUID=aa-02 ro quiet\n",
+        "\tinsmod cryptodisk\n\tinsmod luks2\n\tcryptomount -u aa03\n\
+         \tlinux /vmlinuz-6.8.0-1-generic root=/dev/mapper/vgubuntu-root ro\n",
+    ];
+
+    fn probed(entry: &str) -> String {
+        format!(
+            "### BEGIN /etc/grub.d/30_os-prober ###\n\
+             menuentry 'Other (on /dev/sda2)' --class gnu-linux {{\n{entry}}}\n\
+             submenu 'More' {{\nmenuentry 'Other, once more' {{\n{entry}}}\n}}\n\
+             ### END /etc/grub.d/30_os-prober ###\n"
+        )
+    }
+
+    /// Another system on the disk is no sign of anything in this one.  In
+    /// Red Hat's family this one's entries aren't in the file; and who wants
+    /// the other one at the top gives the script a lower number.
+    #[test]
+    fn what_os_prober_finds_is_not_this_systems() {
+        for (name, path) in [
+            ("deb", "boot/grub/grub.cfg"),
+            ("ubuefi", "boot/grub/grub.cfg"),
+            ("rlvm", "boot/grub2/grub.cfg"),
+        ] {
+            let with = |change: &dyn Fn(&str) -> String| {
+                let mut b = fixture::load(name);
+                let Small::Bytes(old) = &b.files[path] else {
+                    panic!("{name}");
+                };
+                let new = change(std::str::from_utf8(old).unwrap());
+                b.files.insert(path.into(), Small::Bytes(new.into()));
+                make::make(&facts::read(&b), &Answers::default())
+            };
+            let good = with(&|t| t.into()).unwrap();
+            for entry in PROBED {
+                let own = "### BEGIN /etc/grub.d/10_linux ###\n";
+                let first = |t: &str| t.replacen(own, &format!("{}{own}", probed(entry)), 1);
+                let last = |t: &str| format!("{t}{}", probed(entry));
+                for change in [&first as &dyn Fn(&str) -> String, &last] {
+                    let got = with(change).unwrap_or_else(|s| panic!("{name}: {entry}{:?}", s.why));
+                    assert_eq!(got, good, "{name}: {entry}");
+                }
+                // By hand, where there are no entries of this one's, and
+                // before the one for the firmware's settings.
+                let end = "### END /etc/grub.d/10_linux ###\n";
+                let by_hand = probed(entry).replace("30_os-prober", "15_mine");
+                let custom = |t: &str| t.replacen(end, &format!("{end}{by_hand}"), 1);
+                assert_eq!(with(&custom).unwrap(), good, "{name}: {entry}");
+            }
+            // Its own are read as ever, also after a script's part without its
+            // end.
+            for (module, code) in [("btrfs", "btrfs"), ("luks2", "luks"), ("zfs", "zfs")] {
+                let own = |t: &str| {
+                    let line = "### BEGIN /etc/grub.d/10_linux ###\n";
+                    assert!(t.contains(line));
+                    let new = t.replacen(line, &format!("{line}insmod {module}\n"), 1);
+                    format!("{new}{}", probed(PROBED[1]))
+                };
+                assert_eq!(with(&own).unwrap_err().why.code, code, "{name}");
+                let cut = |t: &str| {
+                    let other = probed(PROBED[1]);
+                    let other = other.trim_end().rsplit_once('\n').unwrap().0;
+                    format!("{other}\n{}", own(t))
+                };
+                assert_eq!(with(&cut).unwrap_err().why.code, code, "{name}");
+            }
+        }
+    }
+
+    /// A menu in English doesn't say which language it is in.  One that is
+    /// cut off, or whose line for it is damaged, doesn't either.
+    #[test]
+    fn a_language_that_is_missing_is_told_from_none() {
+        for (text, lost) in [
+            ("menuentry 'A' {\n}\n", false),
+            ("blscfg\n", false),
+            (
+                "set lang=de_DE\ninsmod gettext\nmenuentry 'A' {\n}\n",
+                false,
+            ),
+            ("insmod gettext\nmenuentry 'A' {\n}\n", true),
+            ("insmod part_gpt\n", true),
+        ] {
+            let g = scan("x", text.as_bytes()).unwrap();
+            assert_eq!(g.lang_lost(), lost, "{text}");
+        }
     }
 
     #[test]

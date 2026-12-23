@@ -78,11 +78,13 @@ for s in sorted(os.listdir(arch)):
             name = f.read(512).split(b"\0")[0].decode()
         if not name.startswith("/dev/"):
             names.append((name.removeprefix("/"), None))
-WANTED = re.compile("(boot|efi)/.+|(usr/)?lib/modules/[^/]+|etc/lvm/backup/[^/]+")
+WANTED = re.compile("(boot|efi)/.+|(usr/)?lib/modules/[^/]+|etc/lvm/backup/[^/]+"
+                    "|etc/cryptsetup-keys.d/.+|etc/initramfs-tools/conf.d/cryptroot"
+                    "|crypto_keyfile.bin")
 kept = {n: s for n, s in names if WANTED.fullmatch(n) or n in SMALL + THERE}
 put("names", "".join(f"{'-' if s is None else s} {n}\n" for n, s in sorted(kept.items())).encode())
 
-# How many are below each directory, for the deepest.
+# How many are below each directory, for the deepest: all, and the big files.
 fstab = tar(["-xOf", records, "./etc/fstab"]).decode().split("\n")
 dirs = {"", "usr", "etc", "var"}
 dirs |= {f[1].strip("/") for f in map(str.split, fstab)
@@ -92,17 +94,20 @@ start = [re.sub("^INFO: ", "", l) for l in lines].index("mount result:") + 2
 for line in lines[start:]:
     if re.match("-{10,}$|No (pseudo )?file /", line):
         break
-    if m := re.fullmatch(r"/dev/\S+ on (/.*) type \S+ \(.*\)", line):
+    if m := re.fullmatch(r"(?:/dev/|//|[^/]\S*:/)\S* on (/.*) type \S+ \(.*\)", line):
         dirs.add(m[1].strip("/"))
-below = dict.fromkeys(dirs, 0)
-for n, _ in names:
+below, bigs = dict.fromkeys(dirs, 0), {}
+for n, s in names:
     up = n
     while up:
         up = up.rpartition("/")[0]
         if up in dirs:
             below[up] += n != (up + "/lost+found").lstrip("/")
+            if s is None:
+                bigs[up] = bigs.get(up, 0) + 1
             break
-put("below", "".join(f"{c} /{d}\n" for d, c in sorted(below.items())).encode())
+for file, counts in ("below", below), ("bigs", bigs):
+    put(file, "".join(f"{c} /{d}\n" for d, c in sorted(counts.items())).encode())
 
 
 def member(name):

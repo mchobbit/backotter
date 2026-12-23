@@ -2,7 +2,7 @@
 //! together by hand from their backups, and small changes to them.
 
 use super::conf::{Cmdline, Config, Mke2fs, Shell};
-use super::facts::{Esp, EspFile, Facts};
+use super::facts::{Esp, EspFile, Facts, LvmDevice};
 use super::fdisk::{Disk, Form, Part, PartKind, TableKind};
 use super::grubcfg::GrubFacts;
 use super::lvm::{LvmCommands, LvmGroup, LvmVolume, VgText};
@@ -10,7 +10,7 @@ use super::mountlist::{MountRow, RowSize};
 use super::tables::{DfRow, FstabLine, Mbr, Mounted, Swap};
 use super::{Answers, Bad, Found, Stop, make, volumes};
 use crate::json::{self, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) const ROOT: &str = "5dac49a0-9320-405a-8aea-f90d880a43b0";
 pub(crate) const BOOT: &str = "792b8695-24e4-43bf-8003-0151b424a789";
@@ -105,9 +105,18 @@ pub(crate) fn keep(f: &mut Facts, names: &str) {
     }
 }
 
-fn df(f: &mut Facts, device: &str, target: &str, total: u64, used: u64, available: u64) {
+/// A row of `df`.
+pub(crate) fn free(
+    f: &mut Facts,
+    device: &str,
+    target: &str,
+    total: u64,
+    used: u64,
+    available: u64,
+) {
     here(&mut f.df).push(DfRow {
         device: device.into(),
+        kind: String::new(),
         target: target.into(),
         total,
         used,
@@ -167,6 +176,9 @@ fn grub(modules: &str, uuids: &str, line: &str, lang: Option<&str>) -> Found<Gru
         fs_uuids: uuids.split_whitespace().map(Into::into).collect(),
         cmdline: cmdline(line),
         lang: lang.map(Into::into),
+        menu: true,
+        bls: false,
+        kernels: BTreeSet::new(),
     })
 }
 
@@ -211,6 +223,8 @@ fn machine(uefi: bool, serial: &str, made: &str) -> Facts {
             loader_name: Some("GRUB".into()),
             loader_version: None,
             xattrs: true,
+            acls: true,
+            star: false,
         }),
         mountlist: Found::Here(Vec::new()),
         lvm_commands: Found::Absent,
@@ -262,8 +276,8 @@ pub(crate) fn deb() -> Facts {
         ("sr0", 1_048_575),
     ];
     f.partitions = Found::Here(kib.map(|(n, k)| (n.into(), k)).into());
-    df(&mut f, "/dev/vda3", "/", 13_453_016, 1_932_948, 10_814_892);
-    df(&mut f, "/dev/vda1", "/boot", 964_900, 93_608, 804_940);
+    free(&mut f, "/dev/vda3", "/", 13_453_016, 1_932_948, 10_814_892);
+    free(&mut f, "/dev/vda1", "/boot", 964_900, 93_608, 804_940);
     f.df_inodes = Found::Here(vec![
         ("/dev/vda3".into(), 861_568),
         ("/dev/vda1".into(), 62464),
@@ -358,8 +372,8 @@ pub(crate) fn ubuefi() -> Facts {
         ("vdb", 10_485_760),
     ];
     f.partitions = Found::Here(kib.map(|(n, k)| (n.into(), k)).into());
-    df(&mut f, "/dev/vda2", "/", 15_636_320, 5_814_688, 9_005_556);
-    df(&mut f, "/dev/vda1", "/boot/efi", 779_748, 6288, 773_460);
+    free(&mut f, "/dev/vda2", "/", 15_636_320, 5_814_688, 9_005_556);
+    free(&mut f, "/dev/vda1", "/boot/efi", 779_748, 6288, 773_460);
     f.df_inodes = Found::Here(vec![("/dev/vda2".into(), 999_744), ("/dev/vda1".into(), 0)]);
     f.swaps = Found::Here(vec![Swap {
         path: "/swap.img".into(),
@@ -493,8 +507,8 @@ pub(crate) fn rlvm() -> Facts {
         ("dm-1", 1_679_360),
     ];
     f.partitions = Found::Here(kib.map(|(n, k)| (n.into(), k)).into());
-    df(&mut f, LV_ROOT, "/", 13_979_648, 2_300_532, 11_679_116);
-    df(&mut f, "/dev/vda2", "/boot", 983_040, 442_040, 541_000);
+    free(&mut f, LV_ROOT, "/", 13_979_648, 2_300_532, 11_679_116);
+    free(&mut f, "/dev/vda2", "/boot", 983_040, 442_040, 541_000);
     f.swaps = Found::Here(vec![Swap {
         path: "/dev/dm-1".into(),
         kind: "partition".into(),
@@ -527,11 +541,19 @@ pub(crate) fn rlvm() -> Facts {
         "/boot/grub2/grub.cfg".into(),
         grub("part_gpt xfs", XBOOT, "", None),
     )]);
-    f.loader_entries = BTreeMap::from([(
-        "6.12.0-264.25.1.el10_3.x86_64.conf".into(),
-        grub("", "", &words, None),
-    )]);
+    if let Some(Found::Here(g)) = f.grub_cfg.get_mut("/boot/grub2/grub.cfg") {
+        g.bls = true;
+    }
+    f.loader_entries = ["211.73.1.el10_2", "264.25.1.el10_3", "55.12.1.el10_0"]
+        .map(|v| {
+            let name = format!("6.12.0-{v}.x86_64.conf");
+            (name, grub("", "", &words, None))
+        })
+        .into();
+    here(&mut f.config).star = true;
+    f.names.bigs = [(String::new(), 1), ("usr".into(), 3)].into();
     f.lvm_commands = Found::Here(LvmCommands {
+        pvs: vec!["/dev/vda3".into()],
         groups: vec![LvmGroup {
             name: "rl_rocky10-lvm".into(),
             extent_bytes: Some(4 << 20),
@@ -544,7 +566,10 @@ pub(crate) fn rlvm() -> Facts {
         odd: Vec::new(),
     };
     f.lvm_backups = BTreeMap::from([("rl_rocky10-lvm".into(), Found::Here(text))]);
-    f.lvm_devnames = Found::Here(true);
+    f.lvm_devices = Found::Here(vec![LvmDevice {
+        kind: "devname".into(),
+        device: "/dev/vda3".into(),
+    }]);
     keep(
         &mut f,
         "boot/grub2/grub.cfg boot/vmlinuz-6.12.0-211.73.1.el10_2.x86_64 \
@@ -627,6 +652,18 @@ pub(crate) fn no_log(mut f: Facts) -> Facts {
     f.df = Found::Absent;
     f.df_inodes = Found::Absent;
     f
+}
+
+/// F as a system of Red Hat's family that nobody restored in a test.
+pub(crate) fn red_hat(f: &mut Facts) {
+    f.os_release = shell(&[
+        ("ID", "fedora"),
+        ("VERSION_ID", "44"),
+        ("PRETTY_NAME", "Fedora Linux 44 (Server Edition)"),
+    ]);
+    keep(f, "boot/grub2/grub.cfg usr/bin/dracut");
+    let all = std::mem::take(&mut f.grub_cfg).into_values();
+    f.grub_cfg = all.map(|g| ("/boot/grub2/grub.cfg".into(), g)).collect();
 }
 
 /// The first disk of F's log.

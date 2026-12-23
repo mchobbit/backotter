@@ -43,7 +43,8 @@ says what in it is a guess.
                 boot.disk
   --check FILE  look at a layout made before, perhaps edited since
   --accept FILE the same, then ask, and mark it as accepted: bko-holt loads no
-                layout with a guess in it before that
+                layout with a guess in it before that, and only says that it
+                is \"not a bko-holt dump\"
   --hash HEX    for a program that has shown the points itself: accept without
                 asking what has this token (--json).  Not with a terminal on
                 stdin

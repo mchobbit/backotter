@@ -378,12 +378,19 @@ mod tests {
         assert_eq!((l.cost(), waiting(&l).len()), (0, 0));
     }
 
-    /// Each used to be looked for in a list of all.
-    #[test]
-    fn a_file_with_very_many_names_is_no_work_to_speak_of() {
-        let names: Vec<_> = (0..100_000).map(|i| rel(&i.to_string())).collect();
+    /// The time this thread has had of a processor, in nanoseconds: how busy
+    /// the machine is doesn't count.
+    fn busy() -> u64 {
+        let all = std::fs::read_to_string("/proc/thread-self/schedstat");
+        let all = all.expect("a kernel that counts it");
+        all.split(' ').next().unwrap().parse().unwrap()
+    }
+
+    /// The work for one file with N names.
+    fn work(n: usize) -> u64 {
+        let names: Vec<_> = (0..n).map(|i| rel(&i.to_string())).collect();
         let mut l = Links::default();
-        let start = std::time::Instant::now();
+        let start = busy();
         l.made(&names[0], Some(1), usize::MAX);
         l.made(&rel("far"), Some(1), usize::MAX);
         for n in &names[1..] {
@@ -392,9 +399,17 @@ mod tests {
         for n in names.iter().rev() {
             l.made(n, Some(2), usize::MAX);
         }
-        let took = start.elapsed();
         assert_eq!(l.name(Some(1), 0), Some(&rel("far")));
-        assert!(took.as_secs() < 10, "{took:?}");
+        busy() - start
+    }
+
+    /// Each used to be looked for in a list of all: eight times the names were
+    /// 64 times the work.
+    #[test]
+    fn a_file_with_very_many_names_is_no_work_to_speak_of() {
+        let best = |n| (0..3).map(|_| work(n)).min().unwrap();
+        let (few, many) = (best(12_500), best(100_000));
+        assert!(many < 24 * few, "{few} and {many} ns");
     }
 
     #[test]

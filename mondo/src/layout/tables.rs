@@ -40,6 +40,8 @@ pub struct Mounted {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DfRow {
     pub device: String,
+    /// The file system: `ext4`.
+    pub kind: String,
     pub target: String,
     pub total: u64,
     pub used: u64,
@@ -108,6 +110,50 @@ pub(super) fn rows<'a>(
             Ok(s) if plain(s) => Ok((n, s.trim_ascii())),
             _ => Err(bad(what, n, l)),
         })
+}
+
+/// Whether a file system of KIND from SOURCE is a share of another machine's:
+/// by its kind, or by a source like `box:/srv` or `//box/srv`.
+pub(super) fn share(source: &str, kind: &str) -> bool {
+    const KINDS: [&str; 34] = [
+        "9p",
+        "afp",
+        "afs",
+        "beegfs",
+        "boostfs",
+        "ceph",
+        "ceph-fuse",
+        "cephfs",
+        "cifs",
+        "coda",
+        "curlftpfs",
+        "davfs",
+        "gcsfuse",
+        "glusterfs",
+        "gpfs",
+        "lustre",
+        "mvfs",
+        "ncp",
+        "ncpfs",
+        "nfs",
+        "nfs3",
+        "nfs4",
+        "orangefs",
+        "pvfs2",
+        "rclone",
+        "s3fs",
+        "smb3",
+        "smbfs",
+        "smbnetfs",
+        "sshfs",
+        "vboxsf",
+        "virtiofs",
+        "vmhgfs",
+        "vmhgfs-fuse",
+    ];
+    let kind = kind.strip_prefix("fuse.").unwrap_or(kind);
+    let remote = !source.starts_with('/') && source.contains(":/");
+    KINDS.contains(&kind) || remote || source.starts_with("//")
 }
 
 fn numbered(text: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
@@ -294,11 +340,15 @@ fn mounted(line: &str) -> Option<Mounted> {
     })
 }
 
+/// The numbers of a row of `df`: all, used, available, and the percentage;
+/// `None` is a `-`.
+type Numbers = [Option<u64>; 4];
+
 /// A row of `df`: what is before its numbers, the numbers, and the mount
 /// point.  Both ends can have spaces.  The numbers are the first four
 /// words in a row that are some, the last with a `%`, and have a path after
-/// them; `None` in them is a `-`.
-fn df_row(line: &str) -> Option<(&str, [Option<u64>; 3], &str)> {
+/// them.
+fn df_row(line: &str) -> Option<(&str, Numbers, &str)> {
     let number = |w: &str| match w {
         "-" => Some(None),
         _ => w.parse().ok().map(Some),
@@ -319,10 +369,11 @@ fn df_row(line: &str) -> Option<(&str, [Option<u64>; 3], &str)> {
         };
         let share = word(k + 3);
         let digits = share.strip_suffix('%').unwrap_or_default();
-        let share = share == "-" || digits.parse::<u64>().is_ok();
+        let percent = digits.parse::<u64>().ok();
         let target = &line[starts[k + 4]..];
-        if share && target.starts_with('/') {
-            return Some((line[..starts[k]].trim_end(), [a, b, c], target));
+        if (share == "-" || percent.is_some()) && target.starts_with('/') {
+            let numbers = [a, b, c, percent];
+            return Some((line[..starts[k]].trim_end(), numbers, target));
         }
     }
     None
@@ -333,7 +384,7 @@ fn df_row(line: &str) -> Option<(&str, [Option<u64>; 3], &str)> {
 fn df_rows<T>(
     what: &str,
     text: &[u8],
-    f: impl Fn(&str, [Option<u64>; 3], &str) -> Option<Option<T>>,
+    f: impl Fn(&str, Numbers, &str) -> Option<Option<T>>,
 ) -> Result<Vec<T>, NotUnderstood> {
     let mut out = Vec::new();
     let mut header = false;
@@ -357,19 +408,39 @@ fn df_rows<T>(
     few(what, out)
 }
 
-/// Rows without numbers aren't in it (`-`, as systemd's automounts).
+/// Whether the numbers of a row of `df` go together: what is used is PERCENT
+/// of it and what is available, rounded up.  EXACT: nothing is kept from the
+/// users, so the two are the whole, but for so many KiB.
+fn adds_up([total, used, available, percent]: [u64; 4], exact: Option<u64>) -> bool {
+    let all = used.saturating_add(available);
+    let share = used.saturating_mul(100).div_ceil(all.max(1));
+    share.abs_diff(percent) <= 1 && exact.map_or(all <= total, |by| all.abs_diff(total) <= by)
+}
+
+/// Rows without numbers aren't in it (`-`, as systemd's automounts), nor those
+/// whose numbers contradict each other: one of them is damaged.
 ///
 /// # Errors
 ///
 /// As `fstab`.
 pub fn df(text: &[u8]) -> Result<Vec<DfRow>, NotUnderstood> {
     df_rows("the log's df section", text, |head, numbers, target| {
-        let (device, _type) = head.rsplit_once(' ')?;
-        let [Some(total), Some(used), Some(available)] = numbers else {
+        let (device, kind) = head.rsplit_once(' ')?;
+        let [Some(total), Some(used), Some(available), Some(percent)] = numbers else {
             return Some(None);
         };
+        let exact = match kind {
+            "xfs" => Some(0),
+            // Clusters can be of 512 bytes, and `df` rounds each number up.
+            "vfat" => Some(1),
+            _ => None,
+        };
+        if !adds_up([total, used, available, percent], exact) {
+            return Some(None);
+        }
         Some(Some(DfRow {
             device: device.trim_end().into(),
+            kind: kind.into(),
             target: target.into(),
             total,
             used,
@@ -379,13 +450,18 @@ pub fn df(text: &[u8]) -> Result<Vec<DfRow>, NotUnderstood> {
 }
 
 /// Each device and all its inodes; 0 where the file system has no count.
+/// Without those whose numbers contradict each other.
 ///
 /// # Errors
 ///
 /// As `fstab`.
 pub fn df_inodes(text: &[u8]) -> Result<Vec<(String, u64)>, NotUnderstood> {
     df_rows("the log's df -i section", text, |head, numbers, _| {
-        Some(numbers[0].map(|all| (head.into(), all)))
+        let [all, Some(used), Some(free), _] = numbers else {
+            return Some(numbers[0].map(|all| (head.into(), all)));
+        };
+        let all = all.filter(|all| used.checked_add(free) == Some(*all));
+        Some(all.map(|all| (head.into(), all)))
     })
 }
 
@@ -413,7 +489,7 @@ pub fn partitions(text: &[u8]) -> Result<Vec<(String, u64)>, NotUnderstood> {
 pub fn swaps(text: &[u8]) -> Result<Vec<Swap>, NotUnderstood> {
     let what = "the log's swaps section";
     let header = ["Filename", "Type", "Size", "Used", "Priority"];
-    proc_rows(what, text, &header, |w| {
+    let mut all = proc_rows(what, text, &header, |w| {
         let [path, kind @ ("partition" | "file"), kib, _used, _priority] = w else {
             return None;
         };
@@ -422,7 +498,15 @@ pub fn swaps(text: &[u8]) -> Result<Vec<Swap>, NotUnderstood> {
             kind: (*kind).into(),
             kib: kib.parse().ok()?,
         })
-    })
+    })?;
+    // The kernel has each once.
+    let mut before = Vec::new();
+    all.retain(|s| {
+        let new = !before.contains(s);
+        before.push(s.clone());
+        new
+    });
+    Ok(all)
 }
 
 /// The rows below HEADER, by their words.
@@ -567,7 +651,7 @@ mod tests {
             let ok = n == ROWS_MAX;
             let mount = "/dev/vda1 on / type ext4 (rw)\n".repeat(n);
             assert_eq!(mounts(mount.as_bytes()).is_ok(), ok);
-            let text = rows("Filesystem x", "/dev/vda1 ext4 9 5 4 50% /\n", n);
+            let text = rows("Filesystem x", "/dev/vda1 ext4 9 5 4 56% /\n", n);
             assert_eq!(df(&text).is_ok(), ok);
             let text = rows("major minor  #blocks  name", " 8 0 5 vda\n", n);
             assert_eq!(partitions(&text).is_ok(), ok);
@@ -639,6 +723,12 @@ mod tests {
         let all = df(section(&log.df)).unwrap();
         let row = |device: &str, target: &str, total, used, available| DfRow {
             device: device.into(),
+            kind: if device.starts_with("//") {
+                "cifs"
+            } else {
+                "ext4"
+            }
+            .into(),
             target: target.into(),
             total,
             used,
@@ -674,6 +764,33 @@ mod tests {
             assert!(df(bad.as_bytes()).is_err(), "{bad}");
         }
         assert_eq!(df(b"").unwrap(), []);
+    }
+
+    /// A digit that is wrong would be a size nobody can check else.
+    #[test]
+    fn rows_of_df_that_contradict_themselves_are_left_out() {
+        let there = |row: &str| {
+            let text = format!("Filesystem Type\n/dev/a {row} /\n");
+            df(text.as_bytes()).unwrap().len() == 1
+        };
+        for good in [
+            "ext4 100 40 50 45%",
+            "ext4 100 0 0 0%",
+            "xfs 100 40 60 40%",
+            "vfat 100 40 61 40%",
+        ] {
+            assert!(there(good), "{good}");
+        }
+        for bad in [
+            "ext4 100 40 70 37%",
+            "ext4 100 40 50 55%",
+            "xfs 100 40 59 41%",
+            "vfat 100 40 58 41%",
+        ] {
+            assert!(!there(bad), "{bad}");
+        }
+        let text = b"Filesystem Inodes\n/dev/a 10 4 6 40% /\n/dev/b 10 4 5 40% /b\n";
+        assert_eq!(df_inodes(text).unwrap(), [("/dev/a".into(), 10)]);
     }
 
     #[test]

@@ -8,7 +8,7 @@ mod fsprofiles;
 
 use super::conf::Mke2fs;
 use super::facts::Facts;
-use super::make::{USAGE, Words, Work, fs_uuid, made_guid, made_hex};
+use super::make::{MADE_UP, USAGE, Words, Work, fs_uuid, made_guid, made_hex};
 use super::mountlist::MountRow;
 use super::tables::{FstabLine, Mounted};
 use super::{Found, NotUnderstood, Whence, boot, refs, refuse, volumes};
@@ -504,7 +504,7 @@ fn uuids(work: &mut Work<'_>) -> Result<(), Refusal> {
         let all: BTreeSet<String> = refs::grub_uuids(facts)
             .into_iter()
             .filter_map(|(_, u)| fs_uuid(&kind, &u))
-            .filter(|u| !has(work, u))
+            .filter(|u| !has(work, u) && !elsewhere(work, &name, u))
             .collect();
         if let (1, Some(u)) = (all.len(), all.into_iter().next()) {
             found(work, &name, u, "grub.cfg");
@@ -556,9 +556,25 @@ fn uuids(work: &mut Work<'_>) -> Result<(), Refusal> {
             ..Words::default()
         };
         work.marks
-            .guess("fs_uuid", paths, (Whence::Derived, "made up"), words);
+            .guess("fs_uuid", paths, (Whence::Derived, MADE_UP), words);
     }
     twice(work)
+}
+
+/// Whether fstab has UUID at another place than the one NAME was mounted at:
+/// then it may be another file system's, of which the mountlist has nothing,
+/// and isn't taken without asking.
+fn elsewhere(work: &Work<'_>, name: &str, uuid: &str) -> bool {
+    let Some(own) = work.contents[name].mount.as_deref() else {
+        return false;
+    };
+    let lines = work.facts.fstab.here().into_iter().flatten();
+    let mut at = lines.filter(|l| {
+        let named = refs::tag(&l.spec, "UUID");
+        named.is_some_and(|u| u.eq_ignore_ascii_case(uuid)) && l.file.starts_with('/')
+    });
+    let first = at.next();
+    first.is_some_and(|l| l.file != own) && at.all(|l| l.file != own)
 }
 
 fn has(work: &Work<'_>, uuid: &str) -> bool {
@@ -619,7 +635,7 @@ fn free(work: &Work<'_>, name: &str, block: u64, blocks: u64) -> Option<u64> {
 
 /// Whether the user has given NAME another size: what `df` counted there says
 /// nothing of the new one.
-fn resized(work: &Work<'_>, name: &str) -> bool {
+pub(super) fn resized(work: &Work<'_>, name: &str) -> bool {
     let what = if work.part(name).is_some() {
         "sectors"
     } else {
@@ -934,7 +950,7 @@ fn ext_rest(work: &mut Work<'_>, inodes: &[String], dropped: &BTreeSet<String>) 
             .iter()
             .map(|n| format!("{}/content/inodes", work.path(n)));
         let words = Words {
-            what: format!("how many inodes {} gets is left to mkfs", on.join(", ")),
+            what: format!("the number of inodes on {} is left to mkfs", on.join(", ")),
             why: "the log has no `df -i` for it that can be used".into(),
             risk: "with very many small files the restore can run out of inodes".into(),
             ..Words::default()
@@ -1354,7 +1370,13 @@ mod tests {
         f.df = Found::Absent;
         f.df_inodes = Found::Absent;
         let v = made(&f, &[]);
-        assert_eq!(open(&v), ["ext_features", "ext_inodes"]);
+        assert_eq!(open(&v), ["ext_features", "ext_inodes", "not_known"]);
+        let mut all = v.arr_at(&["mondo", "open"]).iter();
+        let o = all
+            .find(|o| o.get_str("code") == Some("ext_inodes"))
+            .unwrap();
+        let what = "the number of inodes on vda1, vda3 is left to mkfs";
+        assert_eq!(o.get_str("what"), Some(what));
         let c = at(&v, "/storage/disks/0/partitions/2/content");
         for key in ["inodes", "free_blocks", "reserved_blocks"] {
             assert!(c.get(key).is_none(), "{key}");
@@ -1413,7 +1435,7 @@ mod tests {
         here(&mut f.df)[1].total -= 1;
         assert_eq!(
             open(&made(&f, &[])),
-            ["efi_entry", "ext_features", "fat_bits"]
+            ["efi_entry", "ext_features", "fat_bits", "not_known"]
         );
     }
 
@@ -1424,7 +1446,7 @@ mod tests {
         here(&mut f.df)[1].total = 1000;
         assert_eq!(
             open(&made(&f, &[])),
-            ["efi_entry", "ext_features", "fat_bits"]
+            ["efi_entry", "ext_features", "fat_bits", "not_known"]
         );
         assert!(content(&f, 0, 0).get("sectors_per_cluster").is_none());
     }
@@ -1453,6 +1475,25 @@ mod tests {
         here(&mut f.fstab)[0].spec = "LABEL=root".into();
         here(&mut f.mountlist)[0].id = Some("root".into());
         assert_eq!(content(&f, 0, 2).get_str("uuid"), Some(ROOT));
+
+        // What fstab has at /boot isn't the root's, though GRUB looks for it
+        // and the mountlist has no /boot.
+        let mut f = rlvm();
+        let fstab = here(&mut f.fstab);
+        assert_eq!(
+            (fstab[0].file.as_str(), fstab[1].file.as_str()),
+            ("/", "/boot")
+        );
+        fstab[0].spec = "/dev/mapper/rl_rocky10--lvm-root".into();
+        let rows = here(&mut f.mountlist);
+        rows.retain(|r| r.mount != "/boot");
+        rows.iter_mut().find(|r| r.mount == "/").unwrap().id = None;
+        refused(
+            &f,
+            &[],
+            "needs_uuid",
+            "the UUID of rl_rocky10-lvm/root isn't recorded",
+        );
 
         // fstab alone.
         let mut f = deb();
@@ -1487,7 +1528,8 @@ mod tests {
     fn a_uuid_nobody_has_is_new_and_one_somebody_misses_is_asked_for() {
         let f = labelled();
         let v = made(&f, &[]);
-        assert_eq!(open(&v), ["ext_features", "ext_inodes", "fs_uuid"]);
+        let want = ["ext_features", "ext_inodes", "fs_uuid", "not_known"];
+        assert_eq!(open(&v), want);
         let c = at(&v, "/storage/disks/1/partitions/0/content").clone();
         assert!(fs_uuid("ext4", c.get_str("uuid").unwrap()).is_some());
 
@@ -1497,7 +1539,7 @@ mod tests {
         refused(&f, &[], "needs_uuid", &format!("--set vdb1.fs-uuid={lost}"));
         let other = "99999999-2222-3333-4444-555555555556";
         let v = made(&f, &[&format!("vdb1.fs-uuid={other}")]);
-        assert_eq!(open(&v), ["ext_features", "ext_inodes"]);
+        assert_eq!(open(&v), ["ext_features", "ext_inodes", "not_known"]);
     }
 
     #[test]
@@ -1784,7 +1826,7 @@ mod tests {
         f.swaps = Found::Here(Vec::new());
         refused(&f, &[], "fs_small", "swap on 39 KiB");
         vda(&mut f).parts[1].sectors = 80;
-        assert_eq!(open(&made(&f, &[])), ["ext_features"]);
+        assert_eq!(open(&made(&f, &[])), ["ext_features", "not_known"]);
         let mut f = deb();
         vda(&mut f).parts[0].sectors = 254;
         here(&mut f.mountlist)[1].size = RowSize::Kib(127);

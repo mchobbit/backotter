@@ -246,13 +246,31 @@ serials_of() {
     } | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^$' | sort -u
 }
 
-# serial_disk SERIAL: the internal disk with that serial, if any.
+# serial_disk SERIAL: the internal disk with that serial, if only one has it.
+# Two or more (NVMe namespaces of one controller, no-name SSDs that share
+# one) name none, as bko-holt's disksel::resolve refuses a serial two disks
+# have: the disk is asked for, never guessed.
 serial_disk() {
-    local d
+    local d hit=()
     for d in "${INTERNAL[@]}"; do
-        serials_of "$d" | grep -qxF -- "$1" && { echo "$d"; return 0; }
+        serials_of "$d" | grep -qxF -- "$1" && hit+=("$d")
     done
-    return 1
+    [[ ${#hit[@]} -eq 1 ]] || return 1
+    echo "${hit[0]}"
+}
+
+# made_elsewhere DISK SERIAL: the note for the confirm screen when DISK isn't
+# shown to be the disk the backup's disk with SERIAL was: "other" (no serial,
+# or DISK hasn't it), "twin" (DISK has it, and so has another internal disk:
+# serial_disk names none); nothing, status 1, when DISK is the one.
+made_elsewhere() {
+    if [[ $2 == - ]] || ! serials_of "$1" | grep -qxF -- "$2"; then
+        echo other
+    elif [[ $(serial_disk "$2") != "$1" ]]; then
+        echo twin
+    else
+        return 1
+    fi
 }
 
 # matches LAYOUT: true if every disk LAYOUT names is an internal disk here,
@@ -1881,8 +1899,12 @@ for line in "${DISKS[@]}"; do
     SRCS+=("$name") TARGETS+=("$t")
     if [[ -n ${NEWDISK[$name]+x} ]]; then
         OTHER+=("$t NEW:${NEWDISK[$name]}")
-    elif [[ $serial == - ]] || ! serials_of "$t" | grep -qxF -- "$serial"; then
-        OTHER+=("$t $(src_words "$name" "$bytes" "$serial" "$model")")
+    elif why=$(made_elsewhere "$t" "$serial"); then
+        if [[ $why == twin ]]; then
+            OTHER+=("$t TWIN:$(src_words "$name" "$bytes" "$serial" "$model")")
+        else
+            OTHER+=("$t $(src_words "$name" "$bytes" "$serial" "$model")")
+        fi
     fi
     [[ $tbytes -eq $bytes ]] || FIT=yes
     say "the backup's $name ($bytes bytes, serial $serial) -> /dev/$t ($tbytes bytes)"
@@ -2080,6 +2102,7 @@ STEP="waiting for confirmation"
             [[ ${x%% *} == "$t" ]] || continue
             case ${x#* } in
                 NEW:*) x=${x#* }; echo "  It takes ${x#NEW:}: missing when the backup was made, made new here." ;;
+                TWIN:*) x=${x#* }; echo "  This backup was made on ${x#TWIN:}, and more than one disk here has that serial: it may have been made on another disk." ;;
                 *) echo "  This backup was made on another disk: ${x#* }." ;;
             esac
         done

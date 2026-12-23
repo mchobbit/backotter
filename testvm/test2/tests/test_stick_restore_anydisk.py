@@ -169,7 +169,8 @@ class AnyDisk(unittest.TestCase):
         text = SCRIPT.read_text()
         self.funcs = "".join(function(text, n) for n in (
             "fs_opts", "scan_backups", "bk_disks", "choose_backup", "machine_dir", "machine_layout", "layout_info",
-            "serials_of", "serial_disk", "matches", "src_words", "machine_rest", "machine_id", "machine_text"))
+            "serials_of", "serial_disk", "made_elsewhere", "matches", "src_words", "machine_rest", "machine_id",
+            "machine_text"))
         self.funcs += re.search(r"^stamp_text\(\) \{.*\}\n", text, re.M).group(0)
         # The stick (sdb): partition 4 a btrfs with the marker, two machines,
         # restorable.json naming the second, one unfinished and one badly named.
@@ -380,6 +381,42 @@ trap 'echo "TO_MENU=$TO_MENU"' EXIT
         r = self.run_bash('choose_backup; echo REACHED', "\n")
         self.assertIn("not confirmed; nothing was changed", r.stdout, r.stdout + r.stderr)
         self.assertNotIn("REACHED", r.stdout)
+
+    def twin_serial(self):
+        # sdd is internal here too, and has sda's serial S1 (NVMe namespaces of
+        # one controller, or two no-name SSDs): S1 names neither disk.
+        self.fx["disks"]["sdd"]["serial"] = "S1"
+        self.write_fx(self.fx)
+        return 'find_disks() { INTERNAL=(sda sdd); }; INTERNAL=(sda sdd); '
+
+    def test_a_serial_two_internal_disks_have_names_none(self):
+        pre = self.twin_serial()
+        r = self.run_bash(pre + 'serial_disk S1 && echo "HIT=$(serial_disk S1)" || echo NONE; '
+                          'serial_disk W1 || echo NONE-W1; INTERNAL=(sda); echo "ONE=$(serial_disk S1)"')
+        out = r.stdout.split()
+        self.assertIn("NONE", out, r.stdout + r.stderr)
+        self.assertNotIn("HIT=sda", r.stdout)
+        self.assertIn("NONE-W1", out, "W1 is no disk's now")
+        self.assertIn("ONE=sda", out, "one disk with it: that disk")
+
+    def test_a_twin_serial_is_no_match_and_no_default(self):
+        pre = self.twin_serial()
+        r = self.run_bash(pre + 'scan_backups; for i in "${!FOUND[@]}"; do echo "F=${FOUND[$i]}|${FOUND_MATCH[$i]}"; done')
+        found = [l[2:] for l in r.stdout.splitlines() if l.startswith("F=")]
+        self.assertEqual([f.split("|")[1] for f in found], ["no", "no", "no", "no"], r.stdout + r.stderr)
+        # cccc was the only one made here: with the serial on two disks, Enter takes nothing.
+        r = self.run_bash(pre + 'choose_backup; echo REACHED', "\n")
+        self.assertNotIn("REACHED", r.stdout, r.stdout + r.stderr)
+        self.assertIn("not confirmed; nothing was changed", r.stdout + r.stderr, r.stdout + r.stderr)
+
+    def test_made_elsewhere(self):
+        pre = self.twin_serial()
+        r = self.run_bash(pre + 'for a in "sda S1" "sdd S1" "sda -" "sda K1"; do '
+                          'set -- $a; echo "$1/$2=$(made_elsewhere "$1" "$2" || echo same)"; done; '
+                          'INTERNAL=(sda); echo "sda/S1/one=$(made_elsewhere sda S1 || echo same)"')
+        out = r.stdout.split()
+        for want in ("sda/S1=twin", "sdd/S1=twin", "sda/-=other", "sda/K1=other", "sda/S1/one=same"):
+            self.assertIn(want, out, r.stdout + r.stderr)
 
     def test_no_answer_stops(self):
         self.write_fx({"order": ["sda"], "disks": {"sda": self.fx["disks"]["sda"]}})

@@ -186,8 +186,9 @@ For each cell, in order (`t2lib/plan.py`):
    PASS answers it, at today's key either.  (Its own PASS at today's key does: the change that
    failed is gone again.)  Left out are a failure that isn't valid and committed, one that waits
    to be classed (`to-class`), a known flake (`stic/flakes.json`) and a HoltTest1 or SticTest1
-   run by hand (`Planner.failed_since`, since 2026-12-23).  The other families look only at
-   today's keys and the last PASS's.
+   run by hand (`Planner.failed_since`, since 2026-12-23).  The same holds for a small host's loops
+   (GateTest2, below).  The other families' and layers' cells look only at today's keys and the last
+   PASS's.
 3. No PASS ever: due (`new`, `holt:new` with every variant of a new guest; a PASS
    at its key from an uncommitted copy shows as `pass-uncommitted`).
 4. Changed since its last PASS: its family's rule selects it (below), or a
@@ -242,8 +243,11 @@ The newest valid committed PASS at the key on any of them stands for the rest
 (`gate.class_pass`): their cells are current, with `cage's PASS stands: ID` in the reasons and
 a line in the notes, and no row is written for a host that didn't run.  No failure is hidden:
 a PASS counts only when its run began after every FAIL and FLAKY-FAIL at the key, on whichever
-of the hosts, was written, and a host whose own newest result at the key is a failure runs it
-again itself (`failed`) while the others wait.  Of several due at one key the plan picks one
+of the hosts, was written, and a host that failed runs it again itself (`failed`) while the
+others wait: its own failure stands at any key, whatever changed since and whoever passed, until
+a run of its own passes.  Once that rerun hasn't passed either (at whatever key), the failure may
+be the host's own: one of the others runs it beside it (`Planner.failed_again`), so each turns
+green by a run of its own while that host keeps failing.  Of several due at one key the plan picks one
 (`gate.class_place`): one with room for it now (cmp-run.sh `--free`, in the facts) before one
 where it would wait; the others are class-pending (`covered if gate:loop:linux@cage passes`).
 Two runs on one controller wait for each other's layer at one key.  A host whose inputs

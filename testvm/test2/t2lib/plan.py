@@ -29,8 +29,9 @@ STATUSES = ("due", "current", "canary-verified", "awaiting-canaries", "soft-stal
             "class-pending", "to-class", "not-runnable")
 DECISIVE_KINDS = ("run", "carried", "class")
 DECISIVE_VERDICTS = ("PASS", "FAIL", "FLAKY-FAIL")
-# failed_since: the families whose own FAIL stands at any key until an own PASS, the rules of rows
-# no plan asked for (rows_holt.py, rows_stic.py), and SticTest2's and HoltTest2's known flakes
+# failed_since: the families whose own FAIL stands at any key until an own PASS (so does that of a
+# gate layer one host of a class runs: class_rows), the rules of rows no plan asked for
+# (rows_holt.py, rows_stic.py), and SticTest2's and HoltTest2's known flakes
 OWN_FAILS = ("stic", "holt")
 BY_HAND = ("test1", "unplanned")
 FLAKES = "testvm/test2/stic/flakes.json"
@@ -1726,12 +1727,14 @@ class Planner:
     def failed_since(self, v):
         """R4 past today's keys: V's newest FAIL or FLAKY-FAIL that a change since doesn't answer,
         or None.  For every family one after the last PASS, at that PASS's own key.  For a SticTest
-        or HoltTest guest at any key: a committed one with no PASS of the cell's own run after it (a
-        class or carried PASS says nothing about what failed here), but for a FAIL that only waits to
-        be classed, a known flake, and a run by hand (HoltTest1, SticTest1), which may have had any
-        settings: those count at their own key alone."""
+        or HoltTest guest, and for a gate layer one host of a class runs, at any key: a committed one
+        with no PASS of the cell's own run after it (a class or carried PASS, or another host's, says
+        nothing about what failed here), but for a FAIL that only waits to be classed, a known flake,
+        and a run by hand (HoltTest1, SticTest1), which may have had any settings: those count at
+        their own key alone."""
         if v.P is None:
             return None
+        any_key = v.family in OWN_FAILS or bool(self.class_rows(v))
         t = lambda r: (row_t(r), r.get("id", ""))  # noqa: E731
         own = next((r for r in v.rows if r.get("kind") == "run" and pass_like(r)), None)
         for r in v.rows:
@@ -1739,7 +1742,7 @@ class Planner:
                 continue
             if r.get("key") == v.P.get("key") and t(r) > t(v.P):
                 return r
-            if v.family in OWN_FAILS and (own is None or t(r) > t(own)) and self.own_fail(v, r):
+            if any_key and (own is None or t(r) > t(own)) and self.own_fail(v, r):
                 return r
         return None
 
@@ -2915,14 +2918,22 @@ class Planner:
                     and gatemod.class_key(v.cell, r.get("inputs")) != now),
                    key=lambda r: (row_t(r), r.get("id", "")), default=v.P)
 
+    def failed_again(self, v):
+        """Whether V, due for a failure of its own, has run again since that failure and not passed (a
+        run is one whatever its attempts, at any key): the failure may be its host's own."""
+        since = [r for r in v.allrows if r.get("kind") == "run" and not pass_like(r) and row_t(r) > row_t(v.P)]
+        bad = [r for r in since if r.get("verdict") in ("FAIL", "FLAKY-FAIL")
+               and (r.get("key") in v.pc.keys.values() or self.valid(r)[1])]
+        return bool(bad) and len({r.get("run") for r in since if row_t(r) >= row_t(bad[-1])}) > 1
+
     def one_per_class_pass(self, views):
         """A gate layer due at one key on several hosts of a class that runs it once
         (gate.class_hosts): one of them runs it (gate.class_place), and the others are
         class-pending: its PASS stands for them once it is in the ledger (class_pass; no class
         row is written).  A host runs it itself after a failure of its own and for a fresh word,
-        and the others wait for that run then; and before its first PASS, but nobody waits for
-        that one: it can fail for the new host's own sake.  A note says whose PASS stands for
-        which hosts."""
+        and the others wait for that run then, but once that run has failed too (failed_again), one
+        of them runs beside it; and before its first PASS, but nobody waits for that one: it can
+        fail for the new host's own sake.  A note says whose PASS stands for which hosts."""
         from . import gate as gatemod, report
         due, stands = {}, {}
         for v in views:
@@ -2945,7 +2956,8 @@ class Planner:
         # the largest reservation first: it has the first pick of the room
         for (name, key), vs in sorted(due.items(), key=lambda x: (-max(need[v.cell] for v in x[1])[0], x[0])):
             others = [v for v in vs if not itself(v)]
-            own = [v for v in vs if itself(v) and v.P is not None]
+            again = [v.chost for v in vs if itself(v) and v.P is not None and self.failed_again(v)]
+            own = [v for v in vs if itself(v) and v.P is not None and v.chost not in again]
             if own:
                 rep = min(own, key=lambda v: (v.pc.rule != "failed", v.cell))
             elif others:
@@ -2958,10 +2970,13 @@ class Planner:
                 rep = next(v for v in others if v.chost == h)
                 busy.add(h)
                 others.remove(rep)
+                if again:
+                    rep.pc.reasons.append(f"beside {', '.join(again)}, whose rerun of it failed too")
             for v in others:
                 v.pc.status, v.pc.rep = "class-pending", rep.cell
                 v.pc.klass = f"one {hosts_table.host_class(v.chost)} host runs it"
-                v.pc.reasons = [f"covered if {rep.cell} passes"] + v.pc.reasons[:2]
+                v.pc.reasons = [f"covered if {rep.cell} passes"
+                                + (f" with no new failure on {', '.join(again)}" if again else "")] + v.pc.reasons[:2]
             if others:
                 rep.pc.reasons.append("for " + ", ".join(v.chost for v in others) + " too")
 

@@ -695,7 +695,7 @@ pub fn plan_among(subs: &[Sub], mounts: &[Mount], others: &[String]) -> Plan {
         .filter(|s| !shared.contains(&s.path))
         .filter_map(|s| s.id)
         .max()
-        .map_or(256, |m| m + 1)
+        .map_or(256, |m| m.saturating_add(1))
         .max(256);
     let accepted = interleave(accepted, next);
     let mut assign = |path: &str, id: Option<u64>, notes: &mut Vec<String>| -> (u64, Vec<u64>) {

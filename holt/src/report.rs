@@ -3567,6 +3567,11 @@ pub fn build_with(
     for w in crate::load::unrecognised::dump_warnings(&out) {
         sys.warn(w);
     }
+    // A size load refuses the layout for (a virtual device past 64 PiB, a
+    // misread): the layout is written all the same.
+    if let Some(w) = crate::load::layout::impossible_numbers(&out) {
+        sys.warn(format!("{w}; bko-holt load refuses this layout"));
+    }
     out.put("warnings", sys.warnings());
     out
 }

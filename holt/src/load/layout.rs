@@ -195,7 +195,12 @@ fn part(v: &Value, sector: u64) -> Option<Part> {
 
 /// The most a size or a place on a device may be in a layout, in bytes: 64
 /// PiB, past any device's, and little enough that a sum of a few of them, or
-/// a hundred of one, fits in 64 bits.
+/// a hundred of one, fits in 64 bits.  Past any disk or array made, and
+/// four times the largest LV that LVM makes with its default 4 MiB extents
+/// (2^32 extents, 16 PiB), thin ones too.  Virtual devices may be bigger (a
+/// thin LV in a group with extents over 16 MiB, a sparse zvol: ZFS allows 8
+/// EiB, GPT 2^64 sectors): their layouts are refused, as load's percentages
+/// (a size times 100) and sums would need 128 bits past this.
 const MOST_BYTES: u128 = 1 << 56;
 
 /// A size or a place X (a part of the dump's `storage`, inside what is
@@ -216,7 +221,15 @@ fn impossible_size(x: &Value, name: &str, units: (u64, u64)) -> Option<String> {
         n("extent_size_bytes").unwrap_or(units.1),
     );
     let block = n("block_size").unwrap_or(1);
-    let too_big = |k: &str| {
+    let past = |n: u64, each: u64| u128::from(n) * u128::from(each.max(1)) > MOST_BYTES;
+    let too_big = |k: &str, v: &Value| {
+        // An LVM segment's stripes: each PV's name and the extent it
+        // starts at.
+        if k == "stripes" {
+            return v
+                .as_array()
+                .is_some_and(|a| a.iter().any(|s| s.as_u64().is_some_and(|n| past(n, extent))));
+        }
         let each = match k {
             "start_lba" | "end_lba" | "sectors" => sector,
             "start_extent" | "extent_count" | "pe_count" => extent,
@@ -230,9 +243,9 @@ fn impossible_size(x: &Value, name: &str, units: (u64, u64)) -> Option<String> {
             _ if k.ends_with("_bytes") => 1,
             _ => return false,
         };
-        n(k).is_some_and(|n| u128::from(n) * u128::from(each.max(1)) > MOST_BYTES)
+        n(k).is_some_and(|n| past(n, each))
     };
-    if let Some((k, v)) = kv.iter().find(|(k, _)| too_big(k)) {
+    if let Some((k, v)) = kv.iter().find(|(k, v)| too_big(k, v)) {
         return Some(format!(
             "{name}: the layout gives {k} {}, more than any device has: the dump misread it, or the layout file is damaged or was changed",
             v.compact()
@@ -240,6 +253,38 @@ fn impossible_size(x: &Value, name: &str, units: (u64, u64)) -> Option<String> {
     }
     kv.iter()
         .find_map(|(_, x)| impossible_size(x, name, (sector, extent)))
+}
+
+/// The most a btrfs subvolume's ID may be in a layout: a btrfs counts them
+/// up from 256, one a subvolume made, so none comes near; and the IDs load
+/// counts on from one (placeholders, shared snapshots) don't wrap.
+const MOST_SUBVOLUME_ID: u64 = 1 << 56;
+
+/// A btrfs subvolume ID of V's no btrfs has made, as said to the user.
+fn impossible_subvolume_id(v: &Value) -> Option<String> {
+    let fss = v.at(&["storage", "btrfs"]).and_then(Value::as_array)?;
+    fss.iter().find_map(|fs| {
+        let subs = fs.get("subvolumes").and_then(Value::as_array)?;
+        subs.iter().find_map(|s| {
+            let id = s.get_u64_lenient("id").filter(|&id| id > MOST_SUBVOLUME_ID)?;
+            Some(format!(
+                "btrfs {}: the layout gives subvolume {} the ID {id}, more than any btrfs has made: the dump misread it, or the layout file is damaged or was changed",
+                fs.get_str("uuid").unwrap_or_default(),
+                s.get_str("path").unwrap_or_default()
+            ))
+        })
+    })
+}
+
+/// What in the layout V no device or btrfs has (`impossible_size`,
+/// `impossible_subvolume_id`), as said to the user: load refuses V for it,
+/// and dump says so at its end.
+pub(crate) fn impossible_numbers(v: &Value) -> Option<String> {
+    // (Not the mounts': a network filesystem may say it has any size.)
+    ["disks", "md_arrays", "dm_devices", "softraid_volumes", "lvm"]
+        .iter()
+        .find_map(|sect| impossible_size(v.at(&["storage", sect])?, sect, (512, 1)))
+        .or_else(|| impossible_subvolume_id(v))
 }
 
 /// The storage sections whose entries are block devices with partitions,
@@ -503,12 +548,8 @@ impl Layout {
         if v.get("privileged").and_then(Value::as_bool) == Some(false) {
             return Err("the dump wasn't made as root, so it has udev's view of the disks only; dump again as root".into());
         }
-        // (Not the mounts': a network filesystem may say it has any size.)
-        for sect in ["disks", "md_arrays", "dm_devices", "softraid_volumes", "lvm"] {
-            let x = v.at(&["storage", sect]);
-            if let Some(e) = x.and_then(|x| impossible_size(x, sect, (512, 1))) {
-                return Err(e);
-            }
+        if let Some(e) = impossible_numbers(&v) {
+            return Err(e);
         }
         let mut disks = Vec::new();
         for d in v
@@ -1386,6 +1427,16 @@ mod tests {
                 r#"{{"lvm": {{"volume_groups": [{{"name": "vg0", "extent_size_bytes": 4194304, "logical_volumes": [{{"name": "root", "segments": [{{"extent_count": {n}}}]}}]}}]}}}}"#
             )
         };
+        let stripe = |n: u64| {
+            format!(
+                r#"{{"lvm": {{"volume_groups": [{{"name": "vg0", "extent_size_bytes": 4194304, "logical_volumes": [{{"name": "root", "segments": [{{"extent_count": 1, "type": "striped", "stripes": ["pv0", {n}]}}]}}]}}]}}}}"#
+            )
+        };
+        let subvol = |id: u64| {
+            format!(
+                r#"{{"btrfs": [{{"uuid": "u", "subvolumes": [{{"id": {id}, "path": "<FS_TREE>/@"}}]}}]}}"#
+            )
+        };
         let fs = |blocks: u64| {
             format!(
                 r#"{{"dm_devices": [{{"name": "dm-0", "content": {{"type": "xfs", "block_size": 4096, "log_blocks": "{blocks}"}}}}]}}"#
@@ -1396,13 +1447,22 @@ mod tests {
             (part(4096, most / 4096), part(4096, most / 512), "vda1: the layout gives sectors "),
             (vg(most >> 22), vg((most >> 22) + 1), "root: the layout gives extent_count "),
             (fs(most / 4096), fs(u64::MAX), "dm-0: the layout gives log_blocks "),
+            (stripe(most >> 22), stripe((most >> 22) + 1), "root: the layout gives stripes ["),
+            (subvol(most), subvol(most + 1), "btrfs u: the layout gives subvolume <FS_TREE>/@ the ID 72057594037927937, "),
         ] {
             assert_eq!(with(&fine), None);
             let e = with(&not).unwrap();
-            assert!(e.starts_with(says) && e.contains("more than any device has"), "{e}");
+            assert!(e.starts_with(says) && e.contains("more than any "), "{e}");
         }
         let cloud = format!(r#"{{"mounts": [{{"target": "/mnt", "size_bytes": {}}}]}}"#, u64::MAX);
         assert_eq!(with(&cloud), None);
+        // What dump says at its end.
+        let dumped = |storage: &str| {
+            impossible_numbers(&crate::json::parse(&format!(r#"{{"storage": {storage}}}"#)).unwrap())
+        };
+        assert!(dumped(&vg((most >> 22) + 1)).is_some_and(|w| w.starts_with("root: the layout gives extent_count ")));
+        assert_eq!(dumped(&vg(most >> 22)), None);
+        assert_eq!(dumped(&cloud), None);
     }
 
     #[test]

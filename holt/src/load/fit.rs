@@ -1787,6 +1787,21 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
     }
     let delta = shrink as i64 - grow as i64;
     let new_sectors = (big.sectors as i64 - delta) as u64;
+    // One that would move to before the disk's start starts inside the
+    // largest: no table has that.
+    if let Some(m) = moved.iter().find(|m| m.start.checked_add_signed(-delta).is_none()) {
+        return no(why(
+            "other",
+            format!(
+                "--fit-largest: {} starts at sector {}, inside {} (sectors {} to {}): the dump's partitions overlap",
+                m.name,
+                m.start,
+                big.name,
+                big.start,
+                big.end()
+            ),
+        ));
+    }
 
     // A hybrid MBR's entries (beside a GPT's 0xEE one) follow the partition
     // each names: the largest's its new length, a moved one's its new
@@ -2293,7 +2308,7 @@ impl One<'_> {
                         blocks = e.blocks;
                         if let (Some(old), Some(free)) = (u(c, "inodes"), u(c, "free_inodes")) {
                             let used = old.saturating_sub(free);
-                            if e.inodes != old && used + used * SPARE_PCT / 100 > e.inodes {
+                            if e.inodes != old && used.saturating_add(used.saturating_mul(SPARE_PCT) / 100) > e.inodes {
                                 return Err(why(
                                     "inodes",
                                     format!(
@@ -2427,7 +2442,8 @@ impl One<'_> {
             );
             return Err(Why::coded(ProblemCode::DataUnknown, text).with("dev", dev));
         };
-        let need = shrink + SPARE_BYTES.max(used * SPARE_PCT / 100);
+        // (A mount's numbers aren't held to a device's: layout.rs.)
+        let need = shrink.saturating_add(SPARE_BYTES.max(used.saturating_mul(SPARE_PCT) / 100));
         self.fits.push(DataFit {
             dev: dev.to_string(),
             kind: kind.to_string(),

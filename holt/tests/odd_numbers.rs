@@ -98,7 +98,7 @@ fn no_number_of_a_layout_wraps() {
         .flat_map(|(g, v, all)| all.iter().map(move |f| (g, v, f)))
         .collect();
     std::thread::scope(|sc| {
-        for _ in 0..4 {
+        for _ in 0..std::thread::available_parallelism().map_or(4, |n| n.get().min(8)) {
             sc.spawn(|| loop {
                 let Some((guest, v, (path, field))) =
                     jobs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))

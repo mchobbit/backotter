@@ -2596,6 +2596,13 @@ impl One<'_> {
         };
         let vg = vgs[vi].clone();
         let name = s(&vg, "name").unwrap_or_default();
+        // No sum or product of the group's extents below is past a u64 then.
+        if let Some(w) = super::sizes::vg_impossible(&vg) {
+            return Err(why(
+                "other",
+                format!("--fit-largest: the volume group {name}: {w}"),
+            ));
+        }
         let pvs = vg
             .get("physical_volumes")
             .and_then(Value::as_array)
@@ -3658,6 +3665,9 @@ pub fn fill_lv_at(v: &Value, disk: &str) -> Option<LvAt> {
             })
     })?;
     let p = pick_lv(v, vi, "", "").ok()?;
+    if super::sizes::vg_impossible(&vgs[vi]).is_some() {
+        return None;
+    }
     let extent = u(&vgs[vi], "extent_size_bytes")?;
     let extents: u64 = vgs[vi]
         .at(&["logical_volumes", &p.li.to_string(), "segments"])

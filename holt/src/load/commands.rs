@@ -2961,9 +2961,14 @@ fn lv_segments(lv: &Value) -> Vec<Value> {
 /// or metadata LV isn't linear or striped (RAID, cache), a striped metadata
 /// LV, data stripes that differ between segments, a pool LV on a PV that
 /// isn't allocatable, a pool or thin LV that isn't one segment, and a thin
-/// LV whose pool isn't in the group.
+/// LV whose pool isn't in the group.  And a group whose sizes can't be
+/// counted (sizes.rs `vg_impossible`).
 pub fn thin_of(vg: &Value) -> Result<Thin, String> {
     let name = s(vg, "name").unwrap_or_default();
+    // No sum or product of the group's sizes below is past a u64 then.
+    if let Some(why) = super::sizes::vg_impossible(vg) {
+        return Err(why);
+    }
     let ext = num(vg, "extent_size_bytes").unwrap_or(0);
     let lvs = vg
         .get("logical_volumes")

@@ -18346,3 +18346,32 @@ fn a_panicking_ext_is_mounted_for_the_restore_with_errors_remount_ro() {
         assert!(why.is_empty(), "{e:?}: {why}");
     }
 }
+
+/// A volume group load can't count (sizes.rs `vg_impossible`), or one
+/// whose PV doesn't say where its extents start, is refused by
+/// `vg_metadata` with the field named, before any command is made: never a
+/// size of 0 or a wrapped one in the group's metadata (the review of og2
+/// 322f48a8244e45ed's fix).
+#[test]
+fn volume_group_sizes_that_cannot_be_are_refused() {
+    let vg = crate::probe::lvm::sample::thin_vg().compact();
+    let v = |vg: &str| crate::json::parse(vg).unwrap();
+    assert!(vg_metadata(&v(&vg)).is_ok());
+    // VG with its first K set TO.
+    let set = |k: &str, to: &str| {
+        let key = format!("\"{k}\":");
+        let at = vg.find(&key).unwrap() + key.len();
+        let end = at + vg[at..].find([',', '}']).unwrap();
+        format!("{}{to}{}", &vg[..at], &vg[end..])
+    };
+    let no_ext = v(&set("extent_size_bytes", "null"));
+    assert_eq!(vg_metadata(&no_ext).unwrap_err(), "no extent size");
+    let e = thin_of(&no_ext).unwrap_err();
+    assert!(e.contains("extent size (extent_size_bytes), so the size of "), "{e}");
+    let no_start = v(&set("pe_start_bytes", "null"));
+    let e = vg_metadata(&no_start).unwrap_err();
+    assert!(e.starts_with("the dump doesn't give where ") && e.ends_with("'s extents start (pe_start_bytes)"), "{e}");
+    assert!(thin_of(&no_start).is_ok());
+    let e = vg_metadata(&v(&set("pe_count", &u64::MAX.to_string()))).unwrap_err();
+    assert!(e.contains("pe_count of ") && e.contains(" past 2^64 bytes"), "{e}");
+}

@@ -124,7 +124,7 @@ impl Drop for Cleanup {
 }
 
 #[test]
-#[ignore]
+#[ignore = "root only: loop devices, md, LUKS, LVM, ext4 and XFS"]
 fn md_luks_lvm_stack() {
     if !as_root() {
         return;
@@ -260,7 +260,7 @@ fn md_luks_lvm_stack() {
 }
 
 #[test]
-#[ignore]
+#[ignore = "root only: loop devices and a ZFS pool"]
 fn zfs_mirror_pool() {
     if !as_root() {
         return;

@@ -12555,7 +12555,8 @@ fn a_sparse_zvol_is_made_sparse() {
 /// btrfs numbers subvolumes in the order they are made, so a gap in the
 /// source's IDs is burnt with placeholders.  Past 4096 none are made: each
 /// subvolume after such a gap gets another ID than the source's, which a
-/// plan must at least say.
+/// plan must at least say.  (A text that names the subvolume says nothing of
+/// its ID: a note lists the ones made empty.)
 #[test]
 #[ignore = "cmds-7: subvolume IDs after a gap over 4096 change unsaid"]
 fn btrfs_ids_after_a_long_gap_are_kept_or_said_not_to_be() {
@@ -12597,10 +12598,7 @@ fn btrfs_ids_after_a_long_gap_are_kept_or_said_not_to_be() {
             .unwrap_or_else(|| panic!("{path} isn't made: {made:?}"))
             .1;
         let said = b.problems.iter().chain(&b.notes).any(|t| {
-            t.contains(path)
-                || t.contains(&id.to_string())
-                || t.contains("subvolume ID")
-                || t.contains("subvolid")
+            t.contains(&id.to_string()) || t.contains("subvolume ID") || t.contains("subvolid")
         });
         if got != id && !said {
             wrong.push(format!(

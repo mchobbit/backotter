@@ -466,14 +466,27 @@ Where it departs from the plan:
   the kernel shows each disk of a RAID1 the array's partitions until
   mdadm, which removes them, assembles from the disk itself.  blkid gives
   the disk `linux_raid_member` and leaves its table out (util-linux 2.41.5
-  on image files, GPT and MBR).  Such a disk is a member, with that type
-  or none, and its partitions are passed over, a stale member's too: the
-  array's own are opened.  A note says that load doesn't make such a
-  layout (`md_partitions`).  The disk is an ordinary one with an old
-  array's superblock, and noted, when a partition ends past the array,
-  its GPT is the whole disk's, the array's data starts further in (1.1,
-  1.2), the disks of a RAID1 have different tables, or it is alone of
-  another level's array.
+  on image files, GPT and MBR).  An ordinary disk looks the same when an
+  older array left its superblock on it (`parted mklabel` leaves a 0.90
+  one), and by itself no disk tells which it is.
+- So such disks are opened as an array only where it is certain
+  (`source/halves.rs`): a RAID1; all the disks it last ran on are here,
+  their superblocks whole, in sync and at one event count; they have one
+  partition table, which can be the array's, and no partition that is
+  another array's; and each partition is alike on them by what its file
+  system writes when it is mounted and unmounted: the ext or btrfs
+  superblock, the end of the XFS log, a FAT's tables (a boot loader may
+  write within a file on one disk alone).  Of LUKS and LVM that is the
+  header and the metadata: what is inside isn't compared, so halves that
+  drifted apart in there alone aren't told.  A spare's partitions, left of
+  an older use, are passed over with a note, unless they may be in use.
+  A note says that load doesn't make such a layout (`md_partitions`).
+- Any other disk with such a superblock is opened as the disk it looks
+  like.  A note names the array and when the superblock was last written,
+  and says that if the machine does run on that array, the backup is of
+  one half, maybe an old one.  Two that hold the same thing are refused as
+  other copies are, but the reason names the array, what doesn't fit and
+  which disk was written to last.
 - Inactive boot environments (canmount noauto, mountpoint /) are listed in
   `unmounted`, so the caller can say they aren't backed up.
 

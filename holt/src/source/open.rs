@@ -5,12 +5,12 @@
 //! on any refusal `super::open` closes what was opened, last first.
 
 use super::close::{self, is_mounted};
+use super::halves::{self, Disk};
 use super::host::{Host, Out};
 use super::parse::{self, Dev, norm_uuid};
 use super::state::{State, Step};
 use crate::json::{Obj, Value};
-use crate::parttable::{TRIGGER, Table, Unshown};
-use crate::probe::md::TableOf;
+use crate::parttable::{TRIGGER, Unshown};
 use crate::sys::safe_dev_name;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -25,11 +25,6 @@ pub(super) use extra::{MASK_RE, SHARED_NAME_RE, esp_masks, shared_lib_names};
 /// An md array being put together: its UUID, its members with their event
 /// counts, and the first member's `mdadm --examine --export`.
 type MdGroup = (String, Vec<(String, u64)>, BTreeMap<String, String>);
-
-/// What tells a partition table from another one: the disk's ID and each
-/// partition's number, start and length.  (Not the boot code: GRUB may be
-/// installed on one disk of an array.)
-type TableId = (String, Vec<(u32, u64, u64)>);
 
 /// The way out of two LVs of one volume group that hold the same: no disk to
 /// disconnect, and `source open` activates both but for LVM's own mark.
@@ -46,6 +41,9 @@ enum Pair {
     /// On two disks with one WWN: a copy, or one disk by two paths, which
     /// nothing here tells apart for sure (docs/design/stick-stacks.md).
     OneWwn(String, String),
+    /// On two disks that may be one array's, which isn't opened: why
+    /// (`halves`).
+    Halves(String),
     Unknown,
 }
 
@@ -291,8 +289,10 @@ pub struct Opener<'a> {
     pub disk_info: Vec<Value>,
     devs: Vec<Dev>,
     done: Vec<String>,
-    /// The member disks that show the partitions inside their array: the
-    /// array's own nodes for them are opened.
+    /// The whole disks that an md superblock marks, and those of them whose
+    /// array is opened though they show partitions: its own nodes for these
+    /// are used (`whole_disks`).
+    marked: Vec<Disk>,
     md_disks: Vec<String>,
     md_open: Vec<MdOpen>,
     luks_open: Vec<LuksOpen>,
@@ -338,6 +338,7 @@ impl<'a> Opener<'a> {
             disk_info: Vec::new(),
             devs: Vec::new(),
             done: Vec::new(),
+            marked: Vec::new(),
             md_disks: Vec::new(),
             md_open: Vec::new(),
             luks_open: Vec::new(),
@@ -961,25 +962,55 @@ impl<'a> Opener<'a> {
         if let Some(vg) = lv(a).filter(|v| lv(b).as_ref() == Some(v)) {
             return Pair::Lvs(vg);
         }
-        let disk = |n: &str| {
-            self.devs.iter().find(|d| {
-                d.ty == "disk"
-                    && Self::subtree(&self.devs, &d.name)
-                        .iter()
-                        .any(|x| x.name == n)
-            })
-        };
-        let (Some(x), Some(y)) = (disk(a), disk(b)) else {
+        let (Some(x), Some(y)) = (self.disk_of(a), self.disk_of(b)) else {
             return Pair::Unknown;
         };
         if x.name == y.name {
             return Pair::OneDisk(x.name.clone());
+        }
+        if let Some(why) = self.halves(x, y).or_else(|| self.half(x, y)) {
+            return Pair::Halves(why);
         }
         match (self.wwn(x), self.wwn(y)) {
             (Some(v), Some(w)) if v == w => Pair::OneWwn(x.name.clone(), y.name.clone()),
             (Some(_), Some(_)) => Pair::TwoDisks,
             _ => Pair::Unknown,
         }
+    }
+
+    /// The whole disk that N is on.
+    fn disk_of(&self, n: &str) -> Option<&Dev> {
+        self.devs.iter().find(|d| {
+            d.ty == "disk"
+                && Self::subtree(&self.devs, &d.name)
+                    .iter()
+                    .any(|x| x.name == n)
+        })
+    }
+
+    /// Why the disks X and Y, one of which may be a half of the array that
+    /// both are marked as disks of, aren't opened as that array.
+    fn halves(&self, x: &Dev, y: &Dev) -> Option<String> {
+        let of = |d: &Dev| self.marked.iter().find(|m| m.dev == d.name);
+        let (a, b) = (of(x)?, of(y)?);
+        if a.md.uuid != b.md.uuid || a.same(b) || !(a.half() || b.half()) {
+            return None;
+        }
+        let set = self.marked.iter().filter(|d| d.md.uuid == a.md.uuid);
+        halves::words(&set.collect::<Vec<_>>())
+    }
+
+    /// The same of X and Y, which hold the same thing, where only one of them
+    /// is marked: the other may be a half that lost its superblock.
+    fn half(&self, x: &Dev, y: &Dev) -> Option<String> {
+        let of = |d: &Dev| self.marked.iter().find(|m| m.dev == d.name);
+        let (a, other) = match (of(x), of(y)) {
+            (Some(a), None) => (a, y),
+            (None, Some(a)) => (a, x),
+            _ => return None,
+        };
+        let src = self.h.direct(&other.name).filter(|_| a.half())?;
+        Some(a.words_without(&other.name, &*src, self.sector_size(other)))
     }
 
     /// What B is, which holds the same thing as A.
@@ -989,6 +1020,7 @@ impl<'a> Opener<'a> {
             Pair::OneDisk(d) => format!("a copy of it, both on {d}"),
             Pair::TwoDisks => "a copy of it: they are two different disks".into(),
             Pair::OneWwn(..) => "a copy of it, or its disk by another path: the two disks have one WWN; leave one of them out (--disk), or shut down and disconnect it".into(),
+            Pair::Halves(why) => why,
             Pair::Unknown => "a copy of it, or the same disk by another path".into(),
         }
     }
@@ -1007,6 +1039,7 @@ impl<'a> Opener<'a> {
             Pair::OneWwn(x, y) => format!(
                 "and their disks have one WWN, so they may be one disk by two paths, or one is a copy: not opened; leave one of {x} and {y} out (--disk with the others only), or shut down and disconnect it: either path, or the copy"
             ),
+            Pair::Halves(why) => format!("and {why}: not opened; {}", halves::ADVICE),
             Pair::Unknown => "and no WWN shows them to be one disk: not opened; if one is a copy of the other, disconnect the copy and try again; if they are one disk by two paths, which the stick can't tell, disconnect one path and try again".into(),
         };
         Refusal {
@@ -1020,6 +1053,7 @@ impl<'a> Opener<'a> {
 
     fn open_layers(&mut self) -> R<()> {
         self.refresh()?;
+        self.whole_disks()?;
         for _ in 0..4 {
             let n = self.state.steps.len();
             self.md_layer()?;
@@ -1065,6 +1099,7 @@ impl<'a> Opener<'a> {
             return refuse("close_failed", format!("{w}: {e}"));
         }
         self.done.clear();
+        self.marked.clear();
         self.md_disks.clear();
         self.md_open.clear();
         self.luks_open.clear();
@@ -1163,57 +1198,46 @@ impl<'a> Opener<'a> {
         Ok(format!("/dev/mapper/{name}"))
     }
 
-    /// The partition table of the whole disk D, which shows partitions and
-    /// has an md superblock, and whose it is.
-    fn member_table(&self, d: &Dev) -> Option<(TableId, TableOf)> {
-        if d.ty != "disk" || d.children.is_empty() || !d.children.iter().all(|c| self.is_part(c)) {
-            return None;
-        }
-        let ss = self.sector_size(d);
-        let src = self.h.direct(&d.name)?;
-        let table = crate::parttable::read_table(&*src, ss)?;
-        let of = crate::probe::md::table_of(&*src, ss, &table)?;
-        let id = match &table {
-            Table::Gpt { gpt, .. } => gpt.disk_guid.clone(),
-            Table::Mbr(mbr) => format!("{:08x}", mbr.disk_signature),
-        };
-        Some(((id, table.extents()), of))
-    }
-
-    /// The disk M, with an md superblock, is taken for an ordinary one.
-    fn not_a_member(&mut self, m: String) {
-        self.note(format!(
-            "{m} is marked as a member of an md array, which isn't opened: the partitions it shows are taken as its own"
-        ));
-        self.done.push(m);
-    }
-
-    /// Takes out of GROUPS the disks that show partitions (TABLES) but are
-    /// an old array's: those of a RAID1 that don't all have one table (each
-    /// was partitioned by itself since), and one that is alone of another
-    /// level's, which wouldn't start.
-    fn drop_old_members(&mut self, groups: &mut Vec<MdGroup>, tables: &BTreeMap<String, TableId>) {
-        for (_, members, ex) in &mut *groups {
-            let max = members.iter().map(|m| m.1).max();
-            let good = members.iter().filter(|m| Some(m.1) == max);
-            let mut theirs = good.filter_map(|m| tables.get(&m.0));
-            let first = theirs.next();
-            let old = if ex.get("MD_LEVEL").is_some_and(|l| l == "raid1") {
-                theirs.any(|t| Some(t) != first)
-            } else {
-                members.len() == 1
-            };
-            if old {
-                let (own, rest) = std::mem::take(members)
-                    .into_iter()
-                    .partition(|m| tables.contains_key(&m.0));
-                *members = rest;
-                for (m, _) in own {
-                    self.not_a_member(m);
+    /// The whole disks that show partitions and that an md superblock marks:
+    /// those of an array that is certain to be the one these partitions are
+    /// in are its members, and theirs aren't used.  Any other is opened as
+    /// the disk it looks like, with a note (`halves`).
+    fn whole_disks(&mut self) -> R<()> {
+        // (A disk that anything holds is no such one: `guard` lets none by.)
+        let plain = |d: &&Dev| d.ty == "disk" && d.children.iter().all(|c| self.is_part(c));
+        self.marked = (self.devs.iter().filter(plain))
+            .filter_map(|d| {
+                let src = self.h.direct(&d.name)?;
+                Disk::read(&d.name, &*src, self.sector_size(d), !d.children.is_empty())
+            })
+            .collect();
+        let mut notes = Vec::new();
+        for (i, d) in self.marked.iter().enumerate() {
+            let same = |x: &&Disk| x.md.uuid == d.md.uuid;
+            if self.marked[..i].iter().any(|x| same(&x)) {
+                continue;
+            }
+            let set: Vec<&Disk> = self.marked.iter().filter(same).collect();
+            if !set.iter().any(|d| d.shows) {
+                continue;
+            }
+            let array = halves::certain(&set);
+            for d in set.iter().filter(|d| d.shows) {
+                if !array.iter().any(|a| a.dev == d.dev) {
+                    notes.push(halves::note(d, &set));
+                } else if !d.md.active() {
+                    notes.push(halves::spare_note(d));
                 }
             }
+            self.md_disks.extend(array.iter().map(|d| d.dev.clone()));
         }
-        groups.retain(|g| !g.1.is_empty());
+        for n in notes {
+            self.note(n);
+        }
+        if self.md_disks.is_empty() {
+            return Ok(());
+        }
+        self.refresh()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1222,27 +1246,14 @@ impl<'a> Opener<'a> {
         let mut groups: Vec<MdGroup> = Vec::new();
         // Each member, its own ID and its event count.
         let mut ids: Vec<(String, String, u64)> = Vec::new();
-        // The members, and the partition tables of those that show the
-        // array's partitions: whole disks, whatever type blkid gives them.
-        let mut cands: Vec<String> = Vec::new();
-        let mut tables: BTreeMap<String, TableId> = BTreeMap::new();
-        for d in self.devs.clone() {
-            if self.done.contains(&d.name) {
-                continue;
-            }
-            match self.member_table(&d) {
-                Some((t, TableOf::Array)) => {
-                    tables.insert(d.name.clone(), t);
-                }
-                Some((_, TableOf::Disk)) => {
-                    self.not_a_member(d.name);
-                    continue;
-                }
-                None if d.fstype == "linux_raid_member" && d.children.is_empty() => {}
-                None => continue,
-            }
-            cands.push(d.name);
-        }
+        // (blkid may not have given a whole disk its type.)
+        let cands: Vec<String> = self
+            .devs
+            .iter()
+            .filter(|d| d.fstype == "linux_raid_member" || self.md_disks.contains(&d.name))
+            .filter(|d| d.children.is_empty() && !self.done.contains(&d.name))
+            .map(|d| d.name.clone())
+            .collect();
         for m in cands {
             let ex = parse::export(
                 &self.must("md_unreadable", &["mdadm", "--examine", "--export", &m])?,
@@ -1277,7 +1288,6 @@ impl<'a> Opener<'a> {
                 None => groups.push((uuid, vec![(m, events)], ex)),
             }
         }
-        self.drop_old_members(&mut groups, &tables);
         for (uuid, members, ex) in groups {
             let level = ex.get("MD_LEVEL").cloned().unwrap_or_default();
             let mdname = ex.get("MD_NAME").cloned().unwrap_or_default();
@@ -1351,9 +1361,6 @@ impl<'a> Opener<'a> {
             }
             for m in &names {
                 self.done.push(m.clone());
-                if tables.contains_key(m) {
-                    self.md_disks.push(m.clone());
-                }
             }
             let kname = self
                 .h
@@ -3537,6 +3544,7 @@ impl<'a> Opener<'a> {
                     let way = match self.pair(&a.name, &b.name) {
                         Pair::Lvs(_) => LV_ADVICE.to_string(),
                         Pair::OneDisk(_) => "remove the copy, and try again".into(),
+                        Pair::Halves(_) => halves::ADVICE.into(),
                         _ => "open only one of the two disks (--disk), or disconnect the other"
                             .into(),
                     };
@@ -3546,6 +3554,20 @@ impl<'a> Opener<'a> {
                         a.name,
                         self.copy_words(&a.name, &b.name)
                     ))
+                });
+                // (A disk that left its array may have a system of its own.)
+                let twice = twice.or_else(|| {
+                    let on: Vec<&Dev> = (cands.iter())
+                        .filter_map(|c| match &c.0.at {
+                            RootAt::Dev { dev, .. } | RootAt::Btrfs { dev, .. } => {
+                                self.disk_of(dev)
+                            }
+                            RootAt::Zfs { .. } => None,
+                        })
+                        .collect();
+                    let why = (on.iter().enumerate())
+                        .find_map(|(i, b)| on[..i].iter().find_map(|a| self.halves(a, b)))?;
+                    Some(format!("; {why}: {}", halves::ADVICE))
                 });
                 refuse(
                     "two_roots",

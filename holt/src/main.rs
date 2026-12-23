@@ -79,9 +79,11 @@ records and says so under \"warnings\".
 
   --compact       one line of JSON instead of an indented document
   --only-disk DISK
-                  leave out every other whole disk and its partitions (nvme0n1;
-                  repeat for more), so that a rescue stick or a backup drive
-                  plugged in stays out of the layout
+                  leave out every other whole disk, its partitions and what
+                  sits on such disks alone (an md array, an opened LUKS
+                  container, a ZFS pool) (nvme0n1; repeat for more), so that
+                  a rescue stick or a backup drive plugged in stays out of
+                  the layout
   --exclude-disk DISK
                   leave out this whole disk and its partitions (repeat for
                   more), as --only-disk leaves out the disks it doesn't name:

@@ -515,7 +515,7 @@ fn label_pools<'a>(contents: impl Iterator<Item = &'a Content>) -> Vec<String> {
 }
 
 /// Whether ZFS dataset (or pool) `name` is in one of `pools`.
-fn in_pools(name: &str, pools: &[String]) -> bool {
+pub fn in_pools(name: &str, pools: &[String]) -> bool {
     pools.iter().any(|p| {
         name == p
             || name

@@ -623,6 +623,57 @@ class RestoreFinds(unittest.TestCase):
 
 
 @unittest.skipUnless(BASH, "needs bash")
+class ReadmeLoad(LibBase):
+    """F9: README.txt's restore command names each disk by its /dev/disk/by-id
+    link, never by the kernel name it had at the backup, its serial beside it."""
+
+    def readme(self, only_disk="no"):
+        t = self.t
+        dev, byid = t / "dev", t / "by-id"
+        dev.mkdir()
+        byid.mkdir()
+        for n in ("nvme0n1", "nvme1n1", "nvme0n1p1", "vda"):
+            (dev / n).write_text("")
+        for link, to in (("nvme-eui.0025385", "nvme0n1"), ("nvme-Samsung_990_S7KGNU0X123", "nvme0n1"),
+                         ("nvme-Samsung_990_S7KGNU0X123-part1", "nvme0n1p1"), ("wwn-0x5002538e", "nvme1n1"),
+                         ("nvme-WD_SN770_22X9", "nvme1n1")):
+            os.symlink(dev / to, byid / link)
+        exe(t / "bin" / "lsblk", textwrap.dedent("""\
+            #!/bin/bash
+            case ${@: -1} in
+                */nvme0n1) echo "S7KGNU0X123" ;;
+                */nvme1n1) echo "22X9" ;;
+                *) echo "" ;;
+            esac
+            """))
+        s = SCRIPT.read_text()
+        fn = function(s, "disk_by_id") + function(s, "readme_load")
+        r = self.run_bash(fn + f"BY_ID={byid} INTERNAL=(nvme0n1 nvme1n1 vda) ONLY_DISK={only_disk} SNAP_ID=abc; readme_load")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.split("REASON=")[0], byid
+
+    def test_by_id_with_the_serial_beside_it(self):
+        out, b = self.readme()
+        self.assertIn(f"--map nvme0n1={b}/nvme-Samsung_990_S7KGNU0X123 --erase {b}/nvme-Samsung_990_S7KGNU0X123 \\\n", out)
+        self.assertIn(f"--map nvme1n1={b}/wwn-0x5002538e --erase {b}/wwn-0x5002538e \\\n", out)  # the WWN first
+        self.assertIn(f"nvme0n1, serial S7KGNU0X123: {b}/nvme-Samsung_990_S7KGNU0X123\n", out)
+        self.assertIn(f"nvme1n1, serial 22X9: {b}/wwn-0x5002538e\n", out)
+        # No by-id link at all: the kernel name, said as one that can change.
+        self.assertIn("--map vda=/dev/vda --erase /dev/vda \\\n", out)
+        self.assertIn("vda, serial none: no /dev/disk/by-id name", out)
+        self.assertNotIn("--only-disk", out)
+        self.assertNotIn("--map nvme0n1=/dev/nvme0n1", out)
+
+    def test_only_disk_by_id_too(self):
+        out, b = self.readme("yes")
+        self.assertIn(f"--erase {b}/nvme-Samsung_990_S7KGNU0X123 --only-disk {b}/nvme-Samsung_990_S7KGNU0X123 \\\n", out)
+        self.assertIn("--erase /dev/vda --only-disk vda \\\n", out)
+
+    def test_the_readme_runs_it(self):
+        self.assertIn("\n    readme_load\n", SCRIPT.read_text())
+
+
+@unittest.skipUnless(BASH, "needs bash")
 class Binds(LibBase):
 
     def test_a_failed_bind_leaves_the_openers_tmpfs(self):

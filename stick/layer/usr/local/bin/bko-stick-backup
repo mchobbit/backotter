@@ -106,7 +106,7 @@
 set -uo pipefail
 export LC_ALL=C PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-CFG=/mnt/bko-config SRC=/mnt/bko-src BK=/mnt/bko-stick-backup
+CFG=/mnt/bko-config SRC=/mnt/bko-src BK=/mnt/bko-stick-backup BY_ID=/dev/disk/by-id
 RUN=/run/backotter BIN=$RUN/bin STAMP=$(date -u +%Y%m%d-%H%M%S)
 WORK=$RUN/stick-backup/$STAMP       # RAM: the log until partition 4 is up, the layout, the saved table
 LOGDIR=$WORK LOG=/dev/null STEP=starting RESULT=FAIL REASON= THIS=bko-stick-backup
@@ -624,6 +624,57 @@ excl_bytes() {
     local p n=0
     for p in "${EXCL[@]}"; do n=$((n + ${CAND[$p]:-0})); done
     echo "$n"
+}
+
+# disk_by_id DISK [DIR]: DISK's most stable /dev/disk/by-id link (DIR, else $BY_ID), as
+# bko-holt's plan names a target (load/target.rs by_id): its WWN's first,
+# then one its serial names, then any other link of the whole disk; nothing
+# when udev gave it none.  A kernel name can change from boot to boot (a
+# second NVMe disk added), a by-id name follows the disk.
+disk_by_id() {
+    local d=$1 dir=${2:-$BY_ID} sn l n r wwn= ser= any=
+    sn=$(lsblk -dno SERIAL "/dev/$d" 2>/dev/null | tr -d '[:space:]')
+    for l in "$dir"/*; do
+        n=${l##*/}
+        [[ -L $l && $n != *-part* ]] || continue
+        r=$(readlink -f "$l") || continue
+        [[ ${r##*/} == "$d" ]] || continue
+        if [[ $n == wwn-* ]]; then
+            [[ -n $wwn ]] || wwn=$l
+        elif [[ -n $sn && $n == *"$sn"* ]]; then
+            [[ -n $ser ]] || ser=$l
+        else
+            [[ -n $any ]] || any=$l
+        fi
+    done
+    echo "${wwn:-${ser:-$any}}"
+}
+
+# readme_load: README.txt's bko-holt load lines, each internal disk by its
+# /dev/disk/by-id name (disk_by_id), so that load writes the disk that was
+# backed up, whatever the kernel names it then; and each disk's serial
+# beside its name.  ONLY_DISK: --only-disk too.
+readme_load() {
+    local d id sn line
+    echo "     bko-holt load /run/bko/layout.json \\"
+    for d in "${INTERNAL[@]}"; do
+        id=$(disk_by_id "$d")
+        line="       --map $d=${id:-/dev/$d} --erase ${id:-/dev/$d}"
+        [[ $ONLY_DISK != yes ]] || line+=" --only-disk ${id:-$d}"
+        echo "$line \\"
+    done
+    echo "       --repo \$M/repo --password-file /run/pw --snapshot $SNAP_ID \\"
+    echo "       --archiver rustic-bko"
+    echo "     The disks, by serial (the plan lists each target's: check them before --commit):"
+    for d in "${INTERNAL[@]}"; do
+        id=$(disk_by_id "$d")
+        sn=$(lsblk -dno SERIAL "/dev/$d" 2>/dev/null | tr -dc '[:print:]')
+        if [[ -n $id ]]; then
+            echo "       $d, serial ${sn:-none}: $id"
+        else
+            echo "       $d, serial ${sn:-none}: no /dev/disk/by-id name, so /dev/$d, its name at the backup, which can change: check the serial"
+        fi
+    done
 }
 
 # "/home (6.0 GiB) and /srv (2.1 GiB)"
@@ -1878,16 +1929,7 @@ fi
     echo "     put the password in a file in RAM, e.g. /run/pw, then"
     echo "     mkdir -m 700 /run/bko; bko-holt snapshot-layout /run/bko/layout.json \\"
     echo "       --repo \$M/repo --password-file /run/pw --snapshot $SNAP_ID"
-    load="     bko-holt load /run/bko/layout.json"
-    for d in "${INTERNAL[@]}"; do load+=" --map $d=/dev/$d --erase /dev/$d"; done
-    echo "$load \\"
-    if [[ $ONLY_DISK == yes ]]; then
-        only="      "
-        for d in "${INTERNAL[@]}"; do only+=" --only-disk $d"; done
-        echo "$only \\"
-    fi
-    echo "       --repo \$M/repo --password-file /run/pw --snapshot $SNAP_ID \\"
-    echo "       --archiver rustic-bko"
+    readme_load
     if [[ $STACKED == yes ]]; then
         echo "     Encrypted volumes: add --key-file NAME=FILE for each (its passphrase in a"
         echo "     file in RAM, no final newline; NAME its UUID, crypttab name or dataset)."

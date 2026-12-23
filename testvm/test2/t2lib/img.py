@@ -529,6 +529,16 @@ class Runner:
     def pin_of(self, host, plat):
         return (self.state.d["pins"].get(host) or {}).get(plat) or {}
 
+    def one_build(self, host, plat):
+        """What is said of a release image that no test boots but img-one.sh found to be one build with the pinned test
+        image (the provenance's `pair`, by the pin); None for an image from before that check, a build of its own."""
+        p = self.pin_of(host, plat).get("pair")
+        if not p:
+            return None
+        return "one build with the release image, " + (
+            "the same bytes" if p.get("release_sha256") == p.get("test_sha256")
+            else "but for " + ", ".join(x.split(":", 1)[-1] for x in p.get("differs") or ()))
+
     def replan(self):
         """Step 2's re-plan: the keys now name the pinned images."""
         try:
@@ -731,7 +741,7 @@ class Runner:
         if o.why:
             notes.append(cut(o.why))
         if plat != "linux" and "release-same" in o.needs:
-            notes.append("release-same: separate builds; release build not tested")
+            notes.append("release-same: " + (self.one_build(host, plat) or "separate builds; release build not tested"))
         if rescue_gap(pc):
             notes.append(rescue_gap(pc))
         if console_text(o.console):
@@ -861,8 +871,8 @@ class Runner:
         else:
             panel = {"needed": False, "why": "boot not passed", "cells": [], "result": "none"}
         tested = False
-        if plat == "linux" and o.verdict == "PASS":
-            tested = o.needs.get("release-same") == "PASS"
+        if o.verdict == "PASS":
+            tested = o.needs.get("release-same") == "PASS" if plat == "linux" else bool(self.one_build(host, plat))
         return {"manifest": o.manifest, "modes": list(self.modes(plat)), "release": release, "release_tested": tested,
                 "refuse": {n: (r or {}).get("state") for n, r in sorted((getattr(pc, "binaries", None) or {}).items())},
                 "panel": panel}
@@ -1179,7 +1189,7 @@ class Runner:
                 boot = "PASS"   # (the row is the panel's FAIL: the boot tests had passed)
             line = f"{pc.cell:<13}boot {boot:<7}{self.panel_text(st)}"
             if boot == "PASS" and plat != "linux":
-                line += "    release build not tested"
+                line += "    " + (self.one_build(st.get("host"), plat) or "release build not tested")
             if rescue_gap(pc):
                 line += "    " + rescue_gap(pc)
             out.append(line)

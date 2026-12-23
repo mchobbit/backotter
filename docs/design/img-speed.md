@@ -1026,8 +1026,9 @@ img-round.sh fanout [--to H,H|all] RUN      # gather and distribute only
    gets no build unit.
 3. **Deal.** The units go longest first to the host whose estimated finish is
    earliest, as `deal-units.py` deals a build round. Image units are added to
-   its table with measured minutes: full builds from §1.2 minus compression,
-   refreshes est. 3-5 min. Per host: one image unit at a time on a small host
+   its table with measured minutes: full builds from §1.2 minus compression
+   (and, since 2026-12-23, minus the VM platforms' test build: C2), refreshes
+   est. 3-5 min. Per host: one image unit at a time on a small host
    (memory 10 of 10.1), two on a big host (20 of about 23). At most one
    FreeBSD unit per host (port 2400). Hosts that lack an input are skipped.
    Chopin is penalised as `pick-host` penalises it. A small host's 10 GiB

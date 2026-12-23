@@ -19,6 +19,8 @@ Prints one JSON object {PLATFORM: result}:
     sha256, how ("current", "link" or "reflink"), source, bins, stale [names],
     stale_why {name: its bins-stale line}
     release_same (Linux): {same: true|false|null, why}
+    pair (the others, built since 2026-12-23): {release_sha256, test_sha256, differs}, the
+              provenance's: img-one.sh found the release image and this one to be one build
 Exit 0 once every platform has a result; 2 on bad usage.
 """
 
@@ -335,6 +337,10 @@ def pin_one(plat, images, work, host_root, mounts=None, link=None, copy=None, xo
                     rs = release_same(idir, test, xorriso)
                 source["release_same"] = rs
                 res["release_same"] = rs
+            else:
+                pair = (read_json(os.path.join(idir, "provenance.json")) or {}).get("pair") or {}
+                if pair.get("test_sha256") == sha:
+                    res["pair"] = {k: pair.get(k) for k in ("release_sha256", "test_sha256", "differs")}
             write_atomic(sj, json.dumps(source, indent=1, sort_keys=True) + "\n")
             want = recorded_bins(idir)
             stale_f = os.path.join(pdir, STALE_FILE)

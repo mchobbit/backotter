@@ -615,6 +615,20 @@ class Pin(unittest.TestCase):
             wr(os.path.join(self.images, "linux", "rel.img"), "release\n")
         return self.pin("linux", mounts=tool_img.parse_mountinfo("1 0 1:1 / / rw - x y z\n"), xorriso=self.fake_xorriso(release, test))
 
+    def test_the_pair_check_of_this_very_test_image(self):
+        """What img-one.sh's provenance says of the release image, when it is of the image pinned (docs/design/img-speed.md, C2)."""
+        mounts = tool_img.parse_mountinfo("1 0 1:1 / / rw - x y z\n")
+        self.assertNotIn("pair", self.pin(mounts=mounts))       # (no provenance)
+        pair = {"platform": "netbsd", "release_sha256": "9" * 64, "test_sha256": sha_text(self.IMG), "entries": 5,
+                "differs": ["root:/boot.cfg"]}
+        want = {k: pair[k] for k in ("release_sha256", "test_sha256", "differs")}
+        for got, says in ((pair, want), (None, None), (dict(pair, test_sha256="8" * 64), None)):
+            wr(os.path.join(self.images, "netbsd", "provenance.json"), json.dumps({"schema": 1, "pair": got}))
+            r = self.pin(mounts=mounts)
+            self.assertEqual((r["ok"], r["how"], r.get("pair")), (True, "current", says))
+        wr(os.path.join(self.images, "netbsd", "provenance.json"), json.dumps({"schema": 1}))       # (from before the check)
+        self.assertNotIn("pair", self.pin(mounts=mounts))
+
     def test_release_same(self):
         t = "aaa  ./casper/a.squashfs\nbbb  ./boot/grub/grub.cfg\n"
         r = self.linux(t, t.replace("bbb", "ccc"))
@@ -986,6 +1000,27 @@ class Flow(unittest.TestCase):
         self.assertEqual(res["exit"], 0)
         self.assertEqual(res["cells"][0]["rows"], ["id1", "id2"])
         self.assertEqual(res["blocks"][0], "img:netbsd   boot PASS   panel 1/1 PASS (no earlier panel)    release build not tested")
+
+    def test_the_release_image_is_one_build_with_the_tested_one(self):
+        """The row's note, its release_tested and the report's line, by the pin's `pair`; without one they are as before."""
+        T, separate = "d" * 64, "release-same: separate builds; release build not tested"
+        for pair, note, line in (
+                ({"release_sha256": T, "test_sha256": T, "differs": []},
+                 "release-same: one build with the release image, the same bytes", "one build with the release image, the same bytes"),
+                ({"release_sha256": "9" * 64, "test_sha256": T, "differs": ["root:/boot.cfg"]},
+                 "release-same: one build with the release image, but for /boot.cfg",
+                 "one build with the release image, but for /boot.cfg"),
+                (None, separate, "release build not tested")):
+            with self.subTest(pair=pair):
+                self.setUp()        # (a run of its own)
+                pin = {"ok": True, "sha256": T, "how": "link", "stale": [], "bins": BINS}
+                io = IO({1: passing()}, manifest(), pins={"netbsd": dict(pin, **({"pair": pair} if pair else {}))})
+                res = self.go([PC("img:netbsd")], io, panel=lambda cells: {c: "PASS" for c in cells})
+                self.assertEqual(len(io.rows), 2)
+                for r in io.rows:
+                    self.assertIn(note, r["note"])
+                    self.assertEqual((r["needs"]["release-same"], r["extra"]["release_tested"]), ("SKIP", bool(pair)))
+                self.assertEqual(res["blocks"][0], "img:netbsd   boot PASS   panel 1/1 PASS (no earlier panel)    " + line)
 
     def test_a_panel_that_fails(self):
         io = IO({1: passing()}, manifest())

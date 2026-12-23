@@ -60,7 +60,7 @@ pub fn check(h: &mut dyn Host, full: bool, repair: bool, rep: &mut Report) -> Re
     bundle::verify(&paths.bundle)?;
     let mut machine = None;
     let o = open_repository(h, &st, Opening::Check, &mut machine, None, &mut |l| {
-        rep.say(l)
+        rep.say(l);
     })?;
     if repair {
         return self::repair(&o, machine.as_ref(), &st.dir, rep);
@@ -122,6 +122,7 @@ fn only_missing_blobs(c: &crate::rustic::Checked) -> bool {
             .all(|e| e.contains("is missing in index") || e.contains("check found errors"))
 }
 
+#[allow(clippy::too_many_lines, reason = "the repair, step by step")]
 fn repair(
     o: &super::Opened,
     machine: Option<&Machine>,
@@ -258,6 +259,8 @@ fn repair(
 /// A check or tag that failed, or a snapshot whose check failed otherwise
 /// (the mark then stays).
 fn tag_lost(r: &crate::rustic::Rustic, rep: &mut Report) -> Result<usize, Stop> {
+    // The index `repair index` just wrote, from the drive.
+    r.fresh().map_err(|e| failed("check_failed", e))?;
     let snaps = r.snapshots().map_err(|e| failed("snapshots", e))?;
     let mut tagged_damaged = 0;
     let mut other = Vec::new();

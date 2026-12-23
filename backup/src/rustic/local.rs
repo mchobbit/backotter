@@ -28,6 +28,14 @@ pub enum PackRead {
 
 /// The drive a local repository is on (tests give fakes).
 pub trait Drive {
+    /// Everything written to it is on it, and none of the repository's
+    /// files is left in memory: what is read next is the drive's, not what
+    /// an earlier step wrote or read.
+    ///
+    /// # Errors
+    ///
+    /// It couldn't be written (`syncfs`).
+    fn fresh(&self) -> Result<(), String>;
     /// The pack ID (a whole ID), read whole from the drive once more.
     fn read_pack(&self, id: &str) -> PackRead;
     /// The drive still takes a write and gives it back.
@@ -58,6 +66,13 @@ impl LocalDrive {
 }
 
 impl Drive for LocalDrive {
+    fn fresh(&self) -> Result<(), String> {
+        File::open(&self.repo)
+            .and_then(|d| sync_fs(&d))
+            .and_then(|()| drop_under(&self.repo))
+            .map_err(|e| e.to_string())
+    }
+
     fn read_pack(&self, id: &str) -> PackRead {
         if !parse::is_id(id) {
             return PackRead::Unsure(format!("{id:?} isn't a whole pack ID"));
@@ -140,6 +155,47 @@ fn is_loss(e: &Error) -> bool {
     matches!(e.raw_os_error(), Some(5 | 61 | 74 | 84 | 117 | 121))
 }
 
+/// `drop_pages` of every file under DIR.  A file or folder that can't be
+/// opened is left: the check that reads it next meets the same error.
+fn drop_under(dir: &Path) -> std::io::Result<()> {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return Ok(());
+    };
+    for e in rd.flatten() {
+        match e.file_type() {
+            Ok(t) if t.is_dir() => drop_under(&e.path())?,
+            Ok(t) if t.is_file() => {
+                if let Ok(f) = File::open(e.path()) {
+                    drop_pages(&f)?;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// The file system F is on written to its drive.
+#[cfg(target_os = "linux")]
+fn sync_fs(f: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    use std::os::raw::c_int;
+    // SAFETY: syncfs(2) takes an integer and no pointer.
+    unsafe extern "C" {
+        safe fn syncfs(fd: c_int) -> c_int;
+    }
+    if syncfs(f.as_raw_fd()) == 0 {
+        Ok(())
+    } else {
+        Err(Error::last_os_error())
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn sync_fs(f: &File) -> std::io::Result<()> {
+    f.sync_all()
+}
+
 /// The pages the system holds in memory of F dropped, those already
 /// written to the drive, so that the next read of them asks the drive.
 #[cfg(target_os = "linux")]
@@ -216,6 +272,79 @@ mod tests {
         assert!(matches!(d.read_pack(&id), PackRead::Unsure(_)));
         assert!(matches!(d.read_pack(&id[..8]), PackRead::Unsure(_)));
         assert!(matches!(d.read_pack("../../config"), PackRead::Unsure(_)));
+    }
+
+    /// How many pages of P are in memory.
+    #[cfg(target_os = "linux")]
+    fn in_memory(p: &Path) -> usize {
+        use std::os::fd::AsRawFd;
+        use std::os::raw::{c_int, c_void};
+        // SAFETY: as mman.h declares them on 64-bit Linux.
+        unsafe extern "C" {
+            fn mmap(
+                at: *mut c_void,
+                n: usize,
+                p: c_int,
+                f: c_int,
+                fd: c_int,
+                o: i64,
+            ) -> *mut c_void;
+            fn mincore(at: *mut c_void, n: usize, vec: *mut u8) -> c_int;
+            fn munmap(at: *mut c_void, n: usize) -> c_int;
+        }
+        let f = File::open(p).unwrap();
+        let n = usize::try_from(f.metadata().unwrap().len()).unwrap();
+        // One byte a page, no page smaller than 4 KiB.
+        let mut pages = vec![0u8; n.div_ceil(4096)];
+        // SAFETY: a new shared read-only mapping of an open file, its
+        // address the kernel's choice; PROT_READ and MAP_SHARED are 1.
+        let at = unsafe { mmap(std::ptr::null_mut(), n, 1, 1, f.as_raw_fd(), 0) };
+        assert_ne!(at.addr(), usize::MAX, "mmap: {}", Error::last_os_error());
+        // SAFETY: the mapping just made, and a vector of a byte a page.
+        assert_eq!(unsafe { mincore(at, n, pages.as_mut_ptr()) }, 0);
+        // SAFETY: the mapping just made, used no more.
+        assert_eq!(unsafe { munmap(at, n) }, 0);
+        pages.iter().filter(|b| **b & 1 == 1).count()
+    }
+
+    /// What was written through memory is on the drive, and no longer in
+    /// memory.  In the test program's folder: the temporary one is often
+    /// in memory itself, where nothing can be dropped.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn nothing_is_left_in_memory() {
+        let exe = std::env::current_exe().unwrap();
+        let dir = exe.with_file_name(format!("bkob-fresh-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let stat = std::process::Command::new("stat")
+            .args(["-f", "-c", "%T"])
+            .arg(&dir)
+            .output();
+        let kind = stat.map_or_else(
+            |e| e.to_string(),
+            |o| String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        );
+        let files = ["repo/config", "repo/index/i", "repo/data/ab/p"].map(|n| dir.join(n));
+        for f in &files {
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, vec![7u8; 1 << 20]).unwrap();
+        }
+        let before: Vec<usize> = files.iter().map(|f| in_memory(f)).collect();
+        let fresh = LocalDrive::new(dir.join("repo")).fresh();
+        let after: Vec<usize> = files.iter().map(|f| in_memory(f)).collect();
+        let whole = files
+            .iter()
+            .all(|f| std::fs::read(f).unwrap() == vec![7u8; 1 << 20]);
+        std::fs::remove_dir_all(&dir).unwrap();
+        fresh.unwrap();
+        assert!(whole);
+        if ["ext2/ext3", "xfs", "btrfs", "f2fs"].contains(&kind.as_str()) {
+            assert!(before.iter().all(|n| *n > 0), "{before:?}");
+            assert_eq!(after, [0, 0, 0], "{kind}");
+        } else {
+            eprintln!("{} is on {kind}: not tested", dir.display());
+        }
+        assert!(LocalDrive::new(dir.join("repo")).fresh().is_err());
     }
 
     #[test]

@@ -711,6 +711,9 @@ pub(crate) fn open_repository(
             ));
         }
     }
+    if opening == Opening::Check {
+        r.fresh().map_err(|e| failed("check_failed", e))?;
+    }
     let snaps = r.snapshots().map_err(|e| failed("snapshots", e))?;
     // The newest snapshot's system.json: of the newest not tagged
     // bko-damaged (`check --repair`: its root tree may have gone with a
@@ -2064,6 +2067,8 @@ fn readback(
         .clone()
         .ok_or_else(|| failed("internal", "no snapshot"))?;
     rep.say("reading the backup back");
+    o.r.fresh()
+        .map_err(|e| unchecked(rep, "readback_failed", e))?;
     let paid = owed::pay(&o.r, &st.dir, &o.repository_id, &o.snaps, &mut |l| {
         rep.say(l);
     })?;

@@ -639,7 +639,13 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     check ID --read-data --read-data-new --read-data-parent C
     --read-data-subset N/7`, C the group's newest checked snapshot and N
     the ISO weekday (no checked snapshot: `check ID --read-data`; open
-    question 4).  A read step 14 left owed comes first.  It is owed while
+    question 4).  On a local repository what is read back is the drive's,
+    never the memory it was just written through: before it lists the
+    snapshots, and before every check that reads packs (step 14's too,
+    `check`'s and `check --repair`'s), the drive is synced (`syncfs`) and
+    each file under `repo/` dropped from memory
+    (`posix_fadvise(DONTNEED)`).  A drive that can't be synced fails the
+    check.  A read step 14 left owed comes first.  It is owed while
     a snapshot carries `bko-read-owed` (step 14), whatever state says;
     with none carrying it, state's `read-all` and `read-packs` are stale
     and removed.  Owed, and state's `read-packs` parses and names only
@@ -691,7 +697,9 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     nothing.  When the snapshot's trees can't be walked, rustic-bko names
     no pack, so the index's tree packs (all packs, for a whole read) are
     first read by name.  A REST server's packs aren't judged: `error
-    reading pack` alone is a failed check there.
+    reading pack` alone is a failed check there.  Tests:
+    tests/check_whole.rs over a drive that fails as told, and as root
+    tests/drive_root.rs over a device-mapper one that really does.
 14. **Forget** (open question 5): the keep policy applied by the tool to
     the checked snapshots alone, never to unchecked ones, and never
     forgetting one tagged `bko-read-owed`; where a `partial:N` snapshot

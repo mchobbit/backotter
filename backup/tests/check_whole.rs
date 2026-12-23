@@ -10,6 +10,7 @@
 //! the pack out; one more that can't be read for another reason: no repair;
 //! the newest backup's own packs lost: the repair works all the same; an
 //! index or snapshot file gone bad after this machine cached it: seen;
+//! nothing read back from memory;
 //! a pack that reads the second time: no finding; a drive that doesn't
 //! answer: exit 1, nothing marked, nothing moved.
 
@@ -69,15 +70,32 @@ struct Faults {
     late: Vec<String>,
     /// Why it doesn't answer.
     dead: Option<String>,
+    /// Why it can't be synced.
+    unsynced: Option<String>,
 }
 
 struct Faulty {
     drive: LocalDrive,
     repo: PathBuf,
+    calls: PathBuf,
     faults: Rc<RefCell<Faults>>,
 }
 
 impl Drive for Faulty {
+    /// Noted among rustic-bko's calls.
+    fn fresh(&self) -> Result<(), String> {
+        use std::io::Write;
+        let mut calls = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&self.calls)
+            .unwrap();
+        writeln!(calls, "fresh").unwrap();
+        match &self.faults.borrow().unsynced {
+            Some(e) => Err(e.clone()),
+            None => self.drive.fresh(),
+        }
+    }
+
     fn read_pack(&self, id: &str) -> PackRead {
         let f = self.faults.borrow();
         if f.bad.iter().any(|b| b == id) {
@@ -146,6 +164,7 @@ impl Host for Test {
         Box::new(Faulty {
             drive: LocalDrive::new(repo),
             repo: repo.to_path_buf(),
+            calls: self.calls.clone(),
             faults: Rc::clone(&self.faults),
         })
     }
@@ -625,6 +644,60 @@ fn a_bad_index_file_is_seen() {
         check(&mut t, true, false).unwrap();
         passes(&mut t);
     }
+}
+
+/// QA 16: what a run wrote is read back from the drive, never from the
+/// memory it was written through, and a drive that can't be synced fails
+/// the check.
+#[test]
+fn nothing_is_read_back_from_memory() {
+    let tmp = TempDir::new("bkob-qa16");
+    let Some(mut t) = machine(&tmp) else { return };
+    write(&t.tree.join("srv/data/b"), &noise(3, 1000));
+    std::fs::write(&t.calls, "").unwrap();
+    passes(&mut t);
+    check(&mut t, false, true).unwrap();
+    let calls = std::fs::read_to_string(&t.calls).unwrap();
+    let calls: Vec<&str> = calls.lines().collect();
+    let saved = calls
+        .iter()
+        .position(|l| l.contains(" backup --json"))
+        .unwrap();
+    // The read-back's list of snapshots; then its check, and each other
+    // that reads packs.
+    let after = calls[saved..].iter().position(|l| *l == "fresh").unwrap();
+    assert!(calls[saved + after + 1].contains(" snapshots "));
+    let reads: Vec<usize> = (0..calls.len())
+        .filter(|i| calls[*i].contains(" check --read-data"))
+        .collect();
+    assert!(reads.len() >= 2, "{calls:#?}");
+    for i in reads {
+        assert_eq!(calls[i - 1], "fresh", "{}", calls[i]);
+    }
+    // The repair's: its list of snapshots, and what it tags by.
+    let repair = calls.iter().rposition(|l| l.contains(" --help")).unwrap();
+    let repair = &calls[repair..];
+    let list = repair
+        .iter()
+        .position(|l| l.contains(" snapshots "))
+        .unwrap();
+    assert!(repair[..list].contains(&"fresh"), "{repair:#?}");
+    let last = repair.iter().rposition(|l| *l == "fresh").unwrap();
+    let tagging = |l: &&str| l.contains(" check ") && !l.contains("--read-data");
+    assert!(!repair[..last].iter().any(tagging), "{repair:#?}");
+    assert!(repair[last..].iter().any(tagging), "{repair:#?}");
+
+    let e = "syncfs: Input/output error (os error 5)";
+    t.faults.borrow_mut().unsynced = Some(e.into());
+    let text = stops(&mut t, Exit::Failed, "readback_failed");
+    assert!(text.contains(e) && text.contains("bko-unchecked"), "{text}");
+    for (full, repair) in [(false, false), (true, false), (false, true)] {
+        let text = fails(&mut t, full, repair, Exit::Failed, "check_failed");
+        assert!(text.contains(e), "{text}");
+    }
+    assert_eq!(mark(&t), None);
+    t.faults.borrow_mut().unsynced = None;
+    passes(&mut t);
 }
 
 /// QA 12: a read that failed in passing is no damage, and no finding once

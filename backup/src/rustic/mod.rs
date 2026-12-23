@@ -738,6 +738,21 @@ impl Rustic {
         })
     }
 
+    /// What is read next of a local repository comes from its drive, not
+    /// from the memory an earlier step wrote it through (`Drive::fresh`).
+    /// Every check that reads packs starts so.
+    ///
+    /// # Errors
+    ///
+    /// The drive can't be synced: what it was given may not be on it.
+    pub fn fresh(&self) -> Result<(), Failed> {
+        self.drive.as_deref().map_or(Ok(()), |d| {
+            d.fresh().map_err(|e| {
+                Failed::refused("check", format!("the backup drive can't be synced: {e}"))
+            })
+        })
+    }
+
     /// `check`: IDS (none: every snapshot), reading READ.  A check that
     /// found something is `passed: false`, not an error.  Its findings
     /// are read from every line of its standard error, however many.  A
@@ -748,7 +763,7 @@ impl Rustic {
     /// It couldn't check (the repository didn't open, the backend failed
     /// before the check could end, it was stopped): any end but exit 0,
     /// or exit 1 with rustic's "check found errors!".  A local
-    /// repository's drive that no longer answers.
+    /// repository's drive that can't be synced, or no longer answers.
     pub fn check(&self, ids: &[String], read: ReadData) -> Result<Checked, Failed> {
         let every = match read {
             // No pack read: none to judge.
@@ -756,6 +771,7 @@ impl Rustic {
             ReadData::All => true,
             ReadData::Subset { .. } | ReadData::New { .. } => false,
         };
+        self.fresh()?;
         let c = self.check_with(argv::check(ids, read))?;
         self.judged(ids, every, c)
     }
@@ -775,6 +791,7 @@ impl Rustic {
     /// As `check`; no snapshot ID, one that isn't whole, FILE isn't
     /// absolute, or names no pack or a word that isn't a whole pack ID.
     pub fn check_packs(&self, ids: &[String], file: &Path) -> Result<Checked, Failed> {
+        self.fresh()?;
         let c = self.check_with(argv::check_packs(ids, file))?;
         self.judged(ids, false, c)
     }
@@ -1289,6 +1306,10 @@ mod tests {
     }
 
     impl Drive for Fake {
+        fn fresh(&self) -> Result<(), String> {
+            Ok(())
+        }
+
         fn read_pack(&self, id: &str) -> PackRead {
             self.read.borrow_mut().push(id.to_string());
             self.pack.clone()

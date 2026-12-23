@@ -16,6 +16,7 @@ import tempfile
 import types
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEST2 = os.path.dirname(HERE)
@@ -293,6 +294,57 @@ class Files(unittest.TestCase):
         r3 = ledger.complete(run_row(3), host="chopin")
         self.assertEqual(ledger.append(p, [r3]), [(r3["id"], True)])
         self.assertEqual([r["id"] for r in ledger.read(p).rows], [first["id"], fail["id"], other["id"], r3["id"]])
+
+    def test_a_batch_reads_the_file_once(self):
+        # BackShot2 appends up to 1,000 rows at once, and each was looked for in the whole file (312 MB on
+        # chopin) under the lock, while any other writer gives up after 30 s (script audit issue 37).
+        p = os.path.join(tmpdir("u12-batch"), "l.jsonl")
+        there = [ledger.complete(run_row(i), host="chopin") for i in range(60)]
+        ledger.append(p, there)
+        size, read, synced = os.path.getsize(p), [], []
+        pread, fsync = os.pread, os.fsync
+        batch = [ledger.complete(run_row(i), host="chopin") for i in range(40, 100)]
+        with mock.patch.object(os, "pread", lambda fd, n, at: read.append(n) or pread(fd, n, at)), \
+                mock.patch.object(os, "fsync", lambda fd: synced.append(fd) or fsync(fd)):
+            res = ledger.append(p, batch)
+        self.assertEqual(res, [(r["id"], False) for r in there[40:]] + [(r["id"], True) for r in batch[20:]])
+        self.assertLessEqual(sum(read), size + 1)   # (and its last byte)
+        self.assertEqual(len(synced), 1)
+        self.assertEqual(ledger.read(p).rows, there + batch[20:])
+
+    def test_a_batch_of_every_sort(self):
+        # New, there already, twice in the batch, and the torn last line's (a whole row without its
+        # newline), which isn't the batch's first.
+        p = os.path.join(tmpdir("u12-sorts"), "l.jsonl")
+        there = [ledger.complete(run_row(i), host="chopin") for i in range(2)]
+        torn = ledger.complete(run_row(5), host="chopin")
+        ledger.append(p, there)
+        with open(p, "ab") as f:
+            f.write(ledger.encode(torn)[:-1])
+        b = [ledger.complete(run_row(i, note="again"), host="chopin") for i in (2, 0, 5, 3, 2)]
+        self.assertEqual(ledger.append(p, b), [(b[0]["id"], True), (there[0]["id"], False), (torn["id"], False),
+                                               (b[3]["id"], True), (b[0]["id"], False)])
+        rd = ledger.read(p)
+        self.assertEqual((rd.rows, rd.bad, rd.torn), (there + [torn, b[0], b[3]], 0, False))
+        self.assertEqual(ledger.append(p, []), [])
+
+    def test_only_a_rows_own_origin_counts(self):
+        # One in another row's text, or under a key of that name inside it, isn't its origin; a bad line's
+        # doesn't count; and of two rows with the same one, the first's id comes back.
+        p = os.path.join(tmpdir("u12-own"), "l.jsonl")
+        o = 'stic:"a\\b","origin":"x":\u00e9\n'
+        text = ledger.complete(run_row(0, note='"origin":' + json.dumps(o), extra={"origin": o, "was": {"origin": o}}), host="chopin")
+        bad = dict(ledger.complete(run_row(1, origin=o), host="chopin"), c="0" * 16)
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(ledger.encode(text) + ledger.encode(bad))
+        a, b = ledger.complete(run_row(1, origin=o), host="chopin"), ledger.complete(run_row(2), host="chopin")
+        self.assertEqual(ledger.append(p, [a, b]), [(a["id"], True), (b["id"], True)])
+        with open(p, "ab") as f:
+            f.write(ledger.encode(ledger.complete(run_row(3, origin=o), host="chopin")))
+        for batch in ([run_row(4, origin=o)], [run_row(4, origin=o), run_row(2), run_row(0)]):   # (alone, and among others)
+            res = ledger.append(p, [ledger.complete(r, host="chopin") for r in batch])
+            self.assertEqual(res, [(a["id"], False), (b["id"], False), (text["id"], False)][:len(batch)])
 
     def test_concurrency_8x500(self):
         d = tmpdir("u12-conc")

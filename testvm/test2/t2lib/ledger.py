@@ -9,13 +9,14 @@ pull.json the pulls' state and wear-HOST.json the wear join's cache.
 
 A row is one canonical JSON object (keys sorted, no spaces, ASCII) and a
 newline, at most 64 KiB.  Writing (Ledger.append):
-  1. open O_RDWR|O_APPEND|O_CREAT (read access: for the last byte), flock
-     LOCK_EX (retried for 30 s, else LockTimeout), read the last byte;
+  1. open O_RDWR|O_APPEND|O_CREAT (read access: for the origins and the last
+     byte), flock LOCK_EX (retried for 30 s, else LockTimeout), read the file
+     once for the batch's origins, and its last byte;
   2. a non-empty file not ending in a newline has a killed writer's torn
      line: the write starts with a newline (when that line is a whole row
      that lost only its newline, its origin counts: see below);
-  3. the row and its newline in one os.write (looped on a short write),
-     fsync, unlock.
+  3. the batch's new rows, each with its newline, in one os.write (looped on
+     a short write), fsync, unlock.
 A row whose origin is already in the file (a valid row) is not appended
 again: its old id comes back.  A reader skips, and counts, a line that isn't
 valid JSON, lacks v or id, or whose c doesn't match; a torn last line with no
@@ -48,6 +49,8 @@ MAX_LINE = 65536
 LOCK_WAIT = 30.0
 REASONS_MAX, TEXT_MAX = 20, 200
 WEAR_WINDOW = (60, 900)   # R26: a jobs.log line counts for a row when it ends in [start - 60 s, t + 900 s]
+
+JSON_STR = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"')
 
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*-\d{8}T\d{6}Z-[0-9a-f]{8}\Z")
 COMMIT_RE = re.compile(r"[0-9a-f]{7,40}\Z")
@@ -442,15 +445,18 @@ def parse_line(b):
     return r
 
 
-def find_origin(fd, size, origin, chunk=8 << 20):
-    """The id of the valid row with ORIGIN in the first SIZE bytes of FD, or None.
-    It reads in chunks with pread (an mmap of a writable fd costs ~3 ms on macOS),
-    and only whole lines count: a torn tail never matches."""
-    if size <= 0:
-        return None
-    needle = b'"origin":' + json.dumps(origin, ensure_ascii=True).encode("ascii")
-    pos, carry = 0, b""
-    while pos < size:
+def find_origins(fd, size, origins, chunk=8 << 20):
+    """{origin: the id of its first valid row} for those of ORIGINS that have one in the first
+    SIZE bytes of FD, read once however many they are.  It reads in chunks with pread (an mmap
+    of a writable fd costs ~3 ms on macOS), and only whole lines count: a torn tail never
+    matches."""
+    want = {json.dumps(o, ensure_ascii=True).encode("ascii"): o for o in origins}
+    if not want:
+        return {}
+    key = b'"origin":'
+    needle = key + (next(iter(want)) if len(want) == 1 else b'"')   # (one alone is found quicker by its own text)
+    have, pos, carry = {}, 0, b""
+    while pos < size and len(have) < len(want):
         b = os.pread(fd, min(chunk, size - pos), pos)
         if not b:
             break
@@ -463,13 +469,14 @@ def find_origin(fd, size, origin, chunk=8 << 20):
         whole, carry = buf[:nl + 1], buf[nl + 1:]
         i = whole.find(needle)
         while i >= 0:
-            s = whole.rfind(b"\n", 0, i) + 1
-            e = whole.find(b"\n", i)
-            r = parse_line(whole[s:e])
-            if r is not None and r.get("origin") == origin:
-                return r["id"]
-            i = whole.find(needle, e + 1)
-    return None
+            m = JSON_STR.match(whole, i + len(key))
+            o = want.get(m.group()) if m else None
+            if o is not None and o not in have:
+                r = parse_line(whole[whole.rfind(b"\n", 0, i) + 1:whole.find(b"\n", i)])
+                if r is not None and r.get("origin") == o:
+                    have[o] = r["id"]
+            i = whole.find(needle, i + len(needle))
+    return have
 
 
 def _torn_row(fd, size, chunk=1 << 16):
@@ -498,41 +505,33 @@ class Ledger:
         return self.append_rows([row])[0]
 
     def append_rows(self, rows):
-        """Append ROWS under one lock: [(id, appended)] in order."""
+        """Append ROWS under one lock, the file read and written once: [(id, appended)] in order."""
         rows = [check(r) for r in rows]
         lines = [encode(r) for r in rows]
         fd = open_for_append(self.path)
-        out = []
+        out, new = [], []
         try:
             _lock(fd, self.lock_wait)
             try:
-                written = {}
+                size = os.fstat(fd).st_size
+                have = find_origins(fd, size, {r["origin"] for r in rows})
+                if size > 0 and os.pread(fd, 1, size - 1) != b"\n":
+                    # A killed writer's torn line ends here.  The newline makes it a
+                    # whole line: when it is a whole row (it lost only its newline),
+                    # its origin counts as present.
+                    new.append(b"\n")
+                    tr = _torn_row(fd, size)
+                    if tr is not None:
+                        have.setdefault(tr.get("origin"), tr["id"])
                 for r, line in zip(rows, lines):
-                    if r["origin"] in written:
-                        out.append((written[r["origin"]], False))
-                        continue
-                    size = os.fstat(fd).st_size
-                    old = find_origin(fd, size, r["origin"])
-                    if old is not None:
-                        out.append((old, False))
-                        continue
-                    data = line
-                    if size > 0 and os.pread(fd, 1, size - 1) != b"\n":
-                        # A killed writer's torn line ends here.  The newline makes it a
-                        # whole line: when it is a whole row (it lost only its newline),
-                        # its origin counts as present.
-                        tr = _torn_row(fd, size)
-                        if tr is not None and tr.get("origin") == r["origin"]:
-                            _write_all(fd, b"\n")   # it is that origin's row: finish its line
-                            os.fsync(fd)
-                            written[r["origin"]] = tr["id"]
-                            out.append((tr["id"], False))
-                            continue
-                        data = b"\n" + line
-                    _write_all(fd, data)
+                    old = have.get(r["origin"])
+                    if old is None:
+                        have[r["origin"]] = r["id"]
+                        new.append(line)
+                    out.append((old or r["id"], old is None))
+                if new:
+                    _write_all(fd, b"".join(new))
                     os.fsync(fd)
-                    written[r["origin"]] = r["id"]
-                    out.append((r["id"], True))
             finally:
                 fcntl.flock(fd, fcntl.LOCK_UN)
         finally:

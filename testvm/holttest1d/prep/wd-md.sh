@@ -86,7 +86,8 @@ if first; then
     corpus /dev/md/wd
     echo "ARRAY /dev/md/wd metadata=1.2 UUID=$MD" >> /etc/mdadm.conf
     line "UUID=$FS" /srv/md xfs defaults
-    for d; do is "$d" "ee 1 0 0 linux_raid_member" md; done
+    # (The array holds the disks, so until the next boot the kernel may show the old partition.)
+    for d; do echo "$d: $(state "$d") (md)"; done
     echo AGAIN; exit 0
 fi
 for d; do is "$d" "ee 1 0 0 linux_raid_member" "md, after a boot"; done

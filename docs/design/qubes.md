@@ -657,7 +657,8 @@ references are to files and functions.
   what nothing here has open (`unopened`), a running virtual machine's
   straight on its disk: a closed LUKS container, a member of no md array in
   the dump, a PV of no group in it, or a device of a ZFS pool that isn't
-  imported, for which load refuses the dump. Not named: a raw
+  imported, for which load refuses the dump (said in a warning of its own,
+  `ZFS: VG/LV (pool NAME): ...`). Not named: a raw
   volume, an LV of a VG that lies in raw volumes, a layer of an LV, a classic
   snapshot, a volatile volume; nor a pool's with an imported one's name
   (`stale_pool_warnings` says it). (The rescue stick's backup stops before its

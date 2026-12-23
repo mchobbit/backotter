@@ -708,6 +708,63 @@ fn a_killed_dumps_volume_is_read() {
     }
 }
 
+/// A volume that a guest's start activates just before the dump would have,
+/// and that has no image so, is named in one warning, among those mounted
+/// nowhere: with a filesystem, and with a closed LUKS container (`unopened`).
+#[test]
+fn a_volume_a_guest_took_is_named_once() {
+    use crate::qubes::sample::{LVS, Lvm};
+    let vault = "qubes_dom0/vm-vault-private";
+    for (luks, ty) in [(false, "ext4"), (true, "crypto_LUKS")] {
+        let (t, mut r) = qubes_tree();
+        r.answers.remove(LVS);
+        t.file(
+            "/etc/os-release",
+            "ID=debian\nVERSION_ID=\"13\"\nPRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\n",
+        );
+        if luks {
+            let uuid = "9b0e5c11-0000-4000-8000-0000000000aa";
+            t.file(
+                "/dev/mapper/qubes_dom0-vm--vault--private",
+                crate::probe::luks::sample::luks2(uuid, ""),
+            );
+        }
+        let lvm = Lvm {
+            fake: r,
+            ..Default::default()
+        };
+        lvm.lvs.borrow_mut().extend(
+            [
+                ("qubes_dom0/root", "Vwi-aotz--"),
+                ("qubes_dom0/vm-pool", "twi-aotz--"),
+                (vault, "Vwi---tz--"),
+            ]
+            .map(|(n, a)| (n.to_string(), a.to_string(), false)),
+        );
+        let then = ("signals held".to_string(), vault.to_string(), true, false);
+        lvm.meanwhile.borrow_mut().push(then);
+        let sys = crate::sys::Sys::new(t.root(), Box::new(lvm), true);
+        let v = crate::report::build_with(
+            &sys,
+            crate::osrel::read(&sys).as_ref(),
+            "2026-12-22T00:00:00Z",
+            &[],
+            &[],
+            &crate::luksheader::Options::default(),
+        )
+        .unwrap();
+        let w = warning_texts(&v);
+        let w: Vec<&String> = w.iter().filter(|x| x.contains(vault)).collect();
+        assert_eq!(w.len(), 1, "{luks}: {w:?}");
+        assert!(
+            w[0].starts_with("LVM: active, but mounted nowhere here: "),
+            "{luks}: {w:?}"
+        );
+        assert!(w[0].contains(&format!("{vault} (")), "{luks}: {w:?}");
+        assert!(w[0].contains(&format!(", {ty})")), "{luks}: {w:?}");
+    }
+}
+
 /// An LV that was active and mounted nowhere, holding a filesystem load
 /// makes: made, and said to stay empty (a running container's); not swap,
 /// nor the mounted root.
@@ -790,6 +847,17 @@ fn unopened_lvs_are_said_by_the_dump_as_by_load() {
     let w: Vec<&String> = w.iter().filter(|x| x.contains(vault)).collect();
     assert_eq!(w.len(), 1, "{w:?}");
     assert!(w[0].starts_with("LVM: active, but mounted nowhere here: qubes_dom0/vm-sys-firewall-private (64 KiB, ext4), qubes_dom0/vm-untrusted-private (64 KiB, zfs_member), qubes_dom0/vm-vault-private (64 KiB, crypto_LUKS): "), "{w:?}");
+    // The refusal in a warning of its own, for the pool that isn't imported.
+    let z = warning_texts(&v);
+    let z: Vec<&String> = z
+        .iter()
+        .filter(|x| x.starts_with("ZFS: qubes_dom0/"))
+        .collect();
+    assert_eq!(z.len(), 1, "{z:?}");
+    assert!(
+        z[0].starts_with("ZFS: qubes_dom0/vm-untrusted-private (pool guest): a device of a pool that isn't imported here, so its datasets aren't recorded, and bko-holt load refuses this dump;"),
+        "{z:?}"
+    );
     let b = qubes_plan(&v);
     let closed = format!("qubes_dom0/{vault}: it holds a LUKS container that was closed");
     assert!(

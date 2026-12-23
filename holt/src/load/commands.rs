@@ -612,7 +612,7 @@ pub(crate) fn btrfs_top(uuid: &str) -> String {
     )
 }
 
-/// A subvolume the format stage has made: what it is a snapshot of, and the
+/// A subvolume the plan makes: what it is a snapshot of, and the
 /// directories in it, by their path there, where one is nested (Some: its
 /// path) and on the way to one (None).  A snapshot starts with those its
 /// origin has by then, but btrfs takes nothing nested along: in its place
@@ -625,6 +625,44 @@ struct MadeSub {
 /// The subvolumes made so far, by path.
 #[derive(Default)]
 struct Nesting(BTreeMap<String, MadeSub>);
+
+/// What is in the way of a subvolume that goes in HOLDER, a snapshot of
+/// ORIGIN: the paths of those directories in HOLDER, deepest first, each with
+/// what is nested there in ORIGIN, or None on the way to one.
+struct InWay {
+    holder: String,
+    origin: Option<String>,
+    dirs: Vec<(String, Option<String>)>,
+}
+
+impl InWay {
+    /// Their removal, for PATH: rmdir, only what is empty.  AT: where a path
+    /// is now.
+    fn rmdir(&self, path: &str, at: impl Fn(&str) -> String) -> Option<Cmd> {
+        let InWay {
+            holder,
+            origin,
+            dirs,
+        } = self;
+        if dirs.is_empty() {
+            return None;
+        }
+        let place = dirs
+            .iter()
+            .find_map(|(_, nested)| nested.as_ref())
+            .map_or("there".into(), |n| format!("where {n} is nested"));
+        let mut rmdir = Cmd::new(&["rmdir"]).why(format!(
+            "{holder}, a snapshot of {}, has an empty directory {place}: {path} is made in its place",
+            origin.as_deref().unwrap_or_default()
+        ));
+        // In HOLDER itself: a subvolume made early that goes there has a
+        // temporary name yet, which AT would give for its path.
+        rmdir
+            .argv
+            .extend(dirs.iter().map(|(d, _)| format!("{}/{d}", at(holder))));
+        Some(rmdir)
+    }
+}
 
 impl Nesting {
     fn made(&mut self, path: &str, origin: Option<String>) {
@@ -648,49 +686,58 @@ impl Nesting {
                 cmds.push(Cmd::new(&["mkdir", "-p", parent]));
             }
         }
-        let holder = self
-            .0
-            .iter_mut()
-            .filter(|(h, _)| path.starts_with(&format!("{h}/")))
-            .max_by_key(|(h, _)| h.len());
-        let Some((holder, MadeSub { origin, dirs })) = holder else {
+        let Some(way) = self.in_way(path, true) else {
             return cmds;
         };
+        if let Some(rmdir) = way.rmdir(path, at) {
+            let above = way.holder.len() + 1 + way.dirs[0].0.len() < path.len();
+            cmds.insert(if above { 0 } else { cmds.len() }, rmdir);
+        }
+        cmds
+    }
+
+    /// What is in the way of PATH, and goes.  NOW: PATH is made there next; if
+    /// not (a shared snapshot's), what is in its very place stays till then.
+    fn in_way(&mut self, path: &str, now: bool) -> Option<InWay> {
+        let holder = self.0.iter_mut();
+        let holder = holder.filter(|(h, _)| path.starts_with(&format!("{h}/")));
+        let (holder, made) = holder.max_by_key(|(h, _)| h.len())?;
         let rest = &path[holder.len() + 1..];
         // Deepest first.
-        let way: Vec<(String, Option<String>)> = dirs
+        let way: Vec<(String, Option<String>)> = made
+            .dirs
             .iter()
             .rev()
             .filter(|(d, nested)| {
-                *d == rest
+                (now && *d == rest)
                     || d.starts_with(&format!("{rest}/"))
                     || (nested.is_some() && rest.starts_with(&format!("{d}/")))
             })
             .map(|(d, nested)| (d.clone(), nested.clone()))
             .collect();
-        if let Some((deepest, _)) = way.first() {
-            let place = way
-                .iter()
-                .find_map(|(_, nested)| nested.as_ref())
-                .map_or("there".into(), |n| format!("where {n} is nested"));
-            let mut rmdir = Cmd::new(&["rmdir"]).why(format!(
-                "{holder}, a snapshot of {}, has an empty directory {place}: {path} is made in its place",
-                origin.as_deref().unwrap_or_default()
-            ));
-            // In HOLDER itself: a subvolume made early that goes there has a
-            // temporary name yet, which AT would give for its path.
-            rmdir
-                .argv
-                .extend(way.iter().map(|(d, _)| format!("{}/{d}", at(holder))));
-            let above = deepest.len() < rest.len();
-            cmds.insert(if above { 0 } else { cmds.len() }, rmdir);
+        made.dirs.retain(|d, _| !way.iter().any(|(w, _)| w == d));
+        if now {
+            for (i, _) in rest.match_indices('/') {
+                made.dirs.entry(rest[..i].into()).or_insert(None);
+            }
+            made.dirs.insert(rest.into(), Some(path.into()));
         }
-        dirs.retain(|d, _| !way.iter().any(|(w, _)| w == d));
-        for (i, _) in rest.match_indices('/') {
-            dirs.entry(rest[..i].into()).or_insert(None);
-        }
-        dirs.insert(rest.into(), Some(path.into()));
-        cmds
+        Some(InWay {
+            holder: holder.clone(),
+            origin: made.origin.clone(),
+            dirs: way,
+        })
+    }
+
+    /// The empty directory above PATH, which is made there then, if btrfs
+    /// left one; and what is nested in its place in the snapshot's origin.
+    fn above(&mut self, path: &str) -> Option<(String, String)> {
+        let way = self.in_way(path, true)?;
+        way.dirs.into_iter().find_map(|(d, nested)| {
+            let dir = format!("{}/{d}", way.holder);
+            path.starts_with(&format!("{dir}/"))
+                .then_some((dir, nested?))
+        })
     }
 }
 
@@ -1145,6 +1192,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         mount_points: vec![],
         fam: crate::other::Family::of_layout(&layout.v),
         btrfs: BTreeMap::new(),
+        nesting: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
         be_mounts: vec![],
@@ -1308,6 +1356,9 @@ pub(crate) struct Builder<'a> {
     pub(crate) fam: Option<crate::other::Family>,
     /// Each btrfs's shared snapshots and aliases, by UUID (shared.rs).
     pub(crate) btrfs: BTreeMap<String, crate::load::shared::Plan>,
+    /// Each btrfs's subvolumes as the format stage leaves them, by UUID: what
+    /// the shared snapshots are made from.
+    nesting: BTreeMap<String, Nesting>,
     /// Each btrfs's subvolumes that a snapshot tool keeps outside the backup
     /// (Timeshift's, nobara-updater's), by UUID: their paths and kinds.  Not
     /// in the backup, so not made (`NotMade`).
@@ -8240,6 +8291,13 @@ impl Builder<'_> {
                 "{path}, made before the subvolume it is nested in (its ID is smaller: it was moved there on the source), into place"
             )));
         }
+        // A shared snapshot's place too, though it's made later: the main
+        // restore makes the directories down to it, and one there.
+        for x in &plan.shared {
+            let way = nesting.in_way(&x.path, false);
+            out.extend(way.and_then(|w| w.rmdir(&x.path, |p| format!("{top}/{p}"))));
+        }
+        self.nesting.insert(uuid.into(), nesting);
         if !placeholders.is_empty() {
             let mut a = vec![
                 "btrfs".to_string(),
@@ -10421,7 +10479,10 @@ impl Builder<'_> {
             let exe = std::env::current_exe()
                 .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
             let mut placeholders = Vec::new();
+            let mut nesting = self.nesting.remove(&uuid).unwrap_or_default();
             for x in &plan.shared {
+                nesting.in_way(&x.path, true);
+                nesting.made(&x.path, Some(x.base.clone()));
                 let d = format!("{top}/{}", x.path);
                 // Made only where neither it nor the snapshot it comes
                 // before is there: an earlier attempt's are kept, as are
@@ -10484,6 +10545,7 @@ impl Builder<'_> {
                 // the plan's), one that isn't made as above, its
                 // placeholders only where they aren't there.
                 let (mut kids_again, mut kids_empty_again) = (String::new(), String::new());
+                let mut kids_above = Vec::new();
                 for c in &x.children {
                     let (mut ph, mut ph_again) = (String::new(), String::new());
                     for n in &c.placeholders {
@@ -10506,8 +10568,24 @@ impl Builder<'_> {
                     } else {
                         String::new()
                     };
+                    // Nothing can be made in the empty directory btrfs left
+                    // above it (inode 2), if that is there: the restore of
+                    // the snapshot X is made from removes one that the
+                    // backup hasn't got.
+                    let mut room = String::new();
+                    if let Some((dir, nested)) = nesting.above(&c.path) {
+                        let dir = &dir[x.path.len() + 1..];
+                        let q = format!("\"$d\"/{}", shell_quote(dir));
+                        room = format!(
+                            "if [ -d {q} ] && [ \"$(stat -c %i {q})\" = 2 ]; then rmdir {q}; fi && "
+                        );
+                        kids_above.push(format!(
+                            "; the empty directory it has at {dir}, where {nested} is nested, goes first"
+                        ));
+                    }
+                    nesting.made(&c.path, c.base.clone());
                     kids_snap += &format!(
-                        "{ph}rm -rf -- {qc} && mkdir -p \"$(dirname {qc})\" && {make} && {clear}"
+                        "{ph}rm -rf -- {qc} && {room}mkdir -p \"$(dirname {qc})\" && {make} && {clear}"
                     );
                     kids_empty += &format!(
                         "{ph}mkdir -p \"$(dirname {qc})\" && btrfs subvolume create {qc} && "
@@ -10519,7 +10597,7 @@ impl Builder<'_> {
                         ":".to_string()
                     };
                     kids_again += &format!(
-                        "if {have}; then {kept}; else {ph_again}rm -rf -- {qc} && mkdir -p \"$(dirname {qc})\" && {make}{}; fi && ",
+                        "if {have}; then {kept}; else {ph_again}rm -rf -- {qc} && {room}mkdir -p \"$(dirname {qc})\" && {make}{}; fi && ",
                         if c.base.is_some() {
                             format!(" && {unflag} {qc}")
                         } else {
@@ -10580,6 +10658,7 @@ impl Builder<'_> {
                         c.rest
                     );
                 }
+                why += &kids_above.concat();
                 // It runs the archiver on one branch only: tagged all the
                 // same (holt-json.md: archiver.parts is an upper bound).
                 out.push(Cmd::new(&["sh", "-c", &script]).why(why).archiver());

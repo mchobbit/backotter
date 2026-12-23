@@ -560,6 +560,39 @@ def run_rescue(env, host, attempt):
     return _finish(o, host, out, t, tag, res)
 
 
+# The layer's inputs a bko-rescue is built from (its others are its tests').
+RESCUE_SOURCES = ("rescue/Cargo.toml", "rescue/Cargo.lock", "tree:rescue/src/**", "holt/src/json.rs")
+
+
+def rescue_proven(rows, src):
+    """(the row, None) or (None, why): gate:rescue's PASS for the bko-rescue sources of SRC, a
+    commit's keys.GitSource (SCOPE and COMMIT_SCOPE), whatever commit the layer ran at.  The newest
+    PASS, FAIL or FLAKY-FAIL of those sources decides, and a PASS counts only by the committed rule
+    against SRC (copies.committed_ok), as img_round.py's proven() asks of an image."""
+    from . import copies, keys
+    r = keys.Resolved("gate:rescue")
+    for item in RESCUE_SOURCES:
+        keys._file_input(r, "harness", src, None, item, None, None, None, None)
+    want = r.inputs["harness"]
+    if "missing" in want.values():
+        return None, "it has no " + ", ".join(n for n, v in want.items() if v == "missing")
+    good, why = None, "gate:rescue has not run on those sources"
+    for row in sorted((x for x in rows if x.get("cell") == "gate:rescue" and x.get("valid") is True
+                       and x.get("kind") == "run"), key=lambda x: (str(x.get("t") or ""), str(x.get("id") or ""))):
+        have = (row.get("inputs") or {}).get("harness") or {}
+        if any(have.get(n) != v for n, v in want.items()):
+            continue
+        at = f"at {row.get('t')} on {row.get('host')} ({row.get('id')})"
+        if row.get("verdict") in ("FAIL", "FLAKY-FAIL"):
+            good, why = None, f"gate:rescue {row['verdict']} on those sources {at}"
+        elif row.get("verdict") == "PASS":
+            if copies.committed_ok(row, src.sha256):
+                good = row
+            elif good is None and "FAIL" not in why:
+                why = f"its PASS {at} ran from an uncommitted copy, and doesn't count"
+    return (good, None) if good else (None, why)
+
+
 def fork_commits(env, names):
     """{fork: commit} the fork layers test: the backotter heads in BKO_GIT (the layers'
     git: inputs); rustic_core with rustic, which is built against it."""

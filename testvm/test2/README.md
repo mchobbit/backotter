@@ -320,7 +320,8 @@ copies' commit has it (`COMMIT_SCOPE`): the plan keys it from there (`keys.Check
 the runner puts that commit's rescue/ into the host's copy (`gate.put_rescue`, a `git archive`,
 so never rescue/target).  It tests committed sources only: with uncommitted files in rescue/ the
 plan says they are not tested.  GateTest2 and SweepTest2 run it; SticTest2's and HoltTest2's gate
-steps don't.
+steps don't.  `gate/rescue-pass COMMIT` prints its PASS for a commit's bko-rescue sources, which
+`stick/img-refresh-rescue.sh` asks for before it writes production's rescue-bin.
 
 Unfinished runs and leftovers.  A run that began host work (a `cells-HOST.json`) and
 has no report.txt, changed in the last 12 hours, and holds no lock refuses a new run of its family:

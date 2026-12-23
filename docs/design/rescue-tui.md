@@ -855,7 +855,11 @@ boot tests on every image (BIOS and UEFI).
   checked by its header test's `bko-rescue.abi.txt`, with `COMMIT` and
   `SHA256SUMS` written as `img-refresh-holt.sh` writes holt-bin's.
   `RESCUE_BIN` naming another directory is a staging set: no image lock
-  is taken for it.  Eight platforms, linux-arm64 included.
+  is taken for it.  Eight platforms, linux-arm64 included.  Since
+  2026-12-23 it writes production's set only with gate:rescue's valid,
+  committed PASS for COMMIT's bko-rescue sources: `RESCUE_PASS`, the word
+  `testvm/test2/gate/rescue-pass COMMIT` prints on the controller (step 4
+  below); `RESCUE_UNTESTED=1` does without, the user's override only.
 - Every image build takes bko-rescue when the set has the platform, and
   warns when it hasn't (`make-img-bsd.sh`, `build-backotter-layer.sh` with
   the ELF-machine check and `bko-rescue --version` in the chroot, each
@@ -1032,16 +1036,17 @@ first, so the shipped bko-rescue has every bko-holt it needs
     ssh "$H" "backotter-work/stick/img-refresh-holt.sh $C $CODE"
 
     # 4. bko-rescue at C for the seven, then rescue-bin; any failure stops before the refresh
+    P=$(testvm/test2/gate/rescue-pass "$C")   # gate:rescue's PASS; none: t2 GateTest2 rescue, then this again
     git archive "$C" rescue holt/src/json.rs |
         ssh "$H" 'd=backotter-work/rescue-src && rm -rf "$d" && mkdir -p "$d" && tar -x -C "$d"'
-    ssh "$H" bash -s -- "$C" <<'EOS'
+    ssh "$H" bash -s -- "$C" "$P" <<'EOS'
     set -euo pipefail
-    C=$1 B=/bkoscratch/rescue-build/bin
+    C=$1 P=${2:?no gate:rescue PASS} B=/bkoscratch/rescue-build/bin
     for p in linux freebsd netbsd openbsd dragonfly illumos haiku; do
         rm -f "$B/$p/bko-rescue" "$B/$p/bko-rescue.abi.txt"    # no older build can pass for C's
         HOLT_CRATE=rescue ~/backotter-work/testvm/holttest1d/build-holt.sh --reserved "rescue-${C:0:8}" "$p" </dev/null
     done
-    ~/backotter-work/stick/img-refresh-rescue.sh "$C" linux freebsd netbsd openbsd dragonfly illumos haiku </dev/null
+    RESCUE_PASS=$P ~/backotter-work/stick/img-refresh-rescue.sh "$C" linux freebsd netbsd openbsd dragonfly illumos haiku </dev/null
     EOS
 
     # 5. both sets from N to every other enabled amd64 host (all: chopin included when N isn't it)
@@ -1052,7 +1057,9 @@ Step 4's script comes on bash's stdin, so every command in it takes
 2026-12-15 the builds' guest ssh (vm_ssh, no `-n`) took the
 img-refresh-rescue.sh line, which never ran, and the ssh exited 0.
 build-holt.sh now reads no stdin at all; the redirections stay for any
-other command put there.
+other command put there.  rescue-pass runs on the controller, which has
+the commit's git and t2's merged ledger; N has neither, so its answer goes
+along.
 
 The old builds in `/bkoscratch/rescue-build/bin` (2026-11-24, each with an
 "abi: ok" file) are why step 4 clears each platform's before its build:

@@ -1,7 +1,7 @@
 """gate:rescue (GateTest2's layer of bko-rescue's own tests): what it is keyed on, that rescue/
 is always a commit's and touches no other cell, its judge, its runner and put_rescue (for real,
-on this machine), and gate/rescue-test.sh end to end with a faked rustup and faked tests.
-No host needed.
+on this machine), gate/rescue-test.sh end to end with a faked rustup and faked tests, and the
+PASS that stick/img-refresh-rescue.sh asks for (gate/rescue-pass).  No host needed.
 
 Fixtures (tests/fixtures/rescue_gate/): the logs of a run on the Mac at eceb04ea8 (2026-12-23),
 cut to their heads, ends and one test binary's lines."""
@@ -24,8 +24,9 @@ sys.path.insert(0, os.path.dirname(HERE))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(HERE, "fixtures", "p2"))
 
-from t2lib import COMMIT_SCOPE, SCOPE, copies, gate, hostjob, hostrun, keys  # noqa: E402
+from t2lib import COMMIT_SCOPE, SCOPE, canonical, copies, gate, hostjob, hostrun, keys, ledger  # noqa: E402
 from t2lib import gate_judge_rescue as judge  # noqa: E402
+import shtools  # noqa: E402
 import test_gate as tg  # noqa: E402 - its fakes and facts
 import world  # noqa: E402
 
@@ -627,6 +628,198 @@ class Script(unittest.TestCase):
         for line in ("tc=${HOLT_RUST_TOOLCHAIN:-1.94.1}", "msrv_tc=${HOLT_MSRV_TOOLCHAIN:-1.85.1}"):
             self.assertIn(line, text)
             self.assertIn(line, holt)
+
+
+# --- the PASS an image set asks for --------------------------------------------------------
+
+class RescuePass(unittest.TestCase):
+    """gate.rescue_proven and gate/rescue-pass: a commit's bko-rescue sources against the ledger."""
+
+    TOOL = os.path.join(REPO, "testvm", "test2", "gate", "rescue-pass")
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp(prefix="pass-", dir=_tmp)
+        self.repo = os.path.join(self.d, "repo")
+        os.makedirs(self.repo)
+        for p, t in {"testvm/x.sh": "x\n", "holt/src/json.rs": "// json\n", "holt/src/main.rs": "// holt\n",
+                     "rescue/Cargo.toml": "[package]\n", "rescue/Cargo.lock": "version = 4\n",
+                     "rescue/src/main.rs": "fn main() {}\n", "rescue/tests/t.rs": "// t\n"}.items():
+            world.write(self.repo, p, t)
+        world.git(self.repo, "init", "-q", "-b", "main")
+        self.a = self.commit()
+        self.rows = []
+
+    def commit(self, rel=None, text=None):
+        if rel:
+            world.write(self.repo, rel, text)
+        world.git(self.repo, "add", "-A")
+        world.git(self.repo, "commit", "-qm", "x")
+        return world.git(self.repo, "rev-parse", "HEAD")
+
+    def src(self, commit):
+        return keys.GitSource(self.repo, commit, scope=SCOPE + COMMIT_SCOPE)
+
+    def row(self, commit, verdict="PASS", **k):
+        """A gate:rescue row of COMMIT's sources (its tests' and script's inputs are any)."""
+        r = keys.Resolved("gate:rescue")
+        for i in gate.RESCUE_SOURCES:
+            keys._file_input(r, "harness", self.src(commit), None, i, None, None, None, None)
+        n = len(self.rows)
+        row = {"v": 1, "id": f"cage-20261223T1700{n:02d}Z-0000000{n}", "t": f"2026-12-23T17:00:{n:02d}Z", "host": "cage",
+               "cell": "gate:rescue", "kind": "run", "valid": True, "verdict": verdict, "committed": True, "dirty": {},
+               "commit": commit, "inputs": {"harness": dict(r.inputs["harness"], **{"tree:testvm/rescue/**": f"dir:{n}"})}}
+        row.update(k)
+        self.rows.append(row)
+        return row
+
+    def ask(self, commit):
+        got, why = gate.rescue_proven(self.rows, self.src(commit))
+        return got["id"] if got else why
+
+    def test_a_pass_counts_for_every_commit_with_the_same_sources(self):
+        self.assertEqual(self.ask(self.a), "gate:rescue has not run on those sources")
+        ok = self.row(self.a)
+        b = self.commit("holt/src/main.rs", "// holt, changed\n")        # none of bko-rescue's
+        c = self.commit("rescue/tests/t.rs", "// another test\n")        # a test's, in no binary
+        self.assertEqual([self.ask(x) for x in (self.a, b, c)], [ok["id"]] * 3)
+        for rel in ("rescue/src/main.rs", "rescue/src/new.rs", "rescue/Cargo.toml", "rescue/Cargo.lock", "holt/src/json.rs"):
+            self.assertEqual(self.ask(self.commit(rel, "changed\n")), "gate:rescue has not run on those sources", rel)
+
+    def test_the_newest_failure_keeps_its_force(self):
+        self.row(self.a)
+        for v in ("FAIL", "FLAKY-FAIL"):
+            bad = self.row(self.a, v)
+            self.assertEqual(self.ask(self.a), f"gate:rescue {v} on those sources at {bad['t']} on cage ({bad['id']})")
+        self.row(self.a, "HARNESS")          # says nothing of the sources
+        self.assertIn("FLAKY-FAIL", self.ask(self.a))
+        self.assertEqual(self.ask(self.a), self.ask(self.a))
+        self.assertEqual(self.row(self.a)["id"], self.ask(self.a))      # until a PASS follows it
+
+    def test_only_a_valid_committed_pass_counts(self):
+        self.row(self.a, valid=False)
+        self.row(self.a, kind="seed")
+        self.assertIn("has not run", self.ask(self.a))
+        x = self.row(self.a, committed=False, dirty={"testvm/x.sh": keys.sha256_hex("edited\n")})
+        self.assertIn(f"its PASS at {x['t']} on cage ({x['id']}) ran from an uncommitted copy", self.ask(self.a))
+        # the committed rule: what was dirty then is what COMMIT has
+        self.assertEqual(self.ask(self.commit("testvm/x.sh", "edited\n")), x["id"])
+        ok = self.row(self.a)
+        self.row(self.a, committed=False, dirty=None)          # a later uncommitted one takes nothing away
+        self.assertEqual(self.ask(self.a), ok["id"])
+
+    def tool(self, *args, **env):
+        e = dict(os.environ, T2_MAC_ROOT=os.path.join(self.d, "mac"), **env)
+        return subprocess.run([sys.executable, "-B", self.TOOL, *args], capture_output=True, text=True, env=e, timeout=120)
+
+    def test_the_command(self):
+        r = self.tool(self.a, "--repo", self.repo)
+        self.assertEqual((r.returncode, r.stdout), (2, ""))
+        self.assertIn("no ledger in", r.stderr)
+        self.row(self.a, "FAIL")
+        ok = self.row(self.a)
+        for host, rows in (("cage", self.rows), ("mac", [dict(ok, cell="gate:holt", id="mac-20261223T170000Z-00000009")])):
+            for x in rows:
+                x["c"] = ledger.row_c(x)
+            world.write(os.path.join(self.d, "mac", "ledger"), host + ".jsonl", "".join(canonical(x) + "\n" for x in rows))
+        r = self.tool("HEAD", "--repo", self.repo)
+        self.assertEqual((r.returncode, r.stdout), (0, f"{self.a}:{ok['id']}\n"), r.stderr)
+        self.assertIn(f"gate:rescue PASS {ok['t']} on cage (tested at {self.a[:7]})", r.stderr)
+        b = self.commit("rescue/src/main.rs", "fn main() { new() }\n")
+        r = self.tool(b, "--repo", self.repo)
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn(f"no PASS for {b[:7]}'s bko-rescue: gate:rescue has not run on those sources", r.stderr)
+        for args in ((), ("nosuch", "--repo", self.repo), (self.a, "--repo"), (self.a, "--repo", os.path.join(self.d, "mac"))):
+            self.assertEqual(self.tool(*args).returncode, 2, args)
+
+
+class RefreshAsks(unittest.TestCase):
+    """stick/img-refresh-rescue.sh writes production's set only with gate:rescue's PASS: a copy of
+    the script whose production is a directory of the test's own."""
+
+    C = "c" * 40
+    PASS = C + ":clementi-20261223T163222Z-0a1b2c3d"
+
+    def setUp(self):
+        self.bash = shtools.bash()
+        self.d = os.path.realpath(tempfile.mkdtemp(prefix="refresh-", dir=_tmp))
+        self.bin, self.prod = os.path.join(self.d, "bin"), os.path.join(self.d, "prod")
+        os.makedirs(self.bin)
+        if not self.bash or not shtools.gnu_bin(self.bin, "stat", "realpath", "sha256sum"):
+            self.skipTest("needs bash 4.4 and GNU stat, realpath and sha256sum")
+        if not shutil.which("flock"):
+            world.write(self.bin, "flock", "#!/bin/sh\nexit 0\n", 0o755)
+        text = tg.read_file(os.path.join(REPO, "stick", "img-refresh-rescue.sh"))
+        self.assertGreaterEqual(text.count("/home/m/backotter-work"), 2)
+        self.sh = os.path.join(self.d, "tree", "stick", "img-refresh-rescue.sh")
+        world.write(os.path.dirname(self.sh), "img-refresh-rescue.sh", text.replace("/home/m/backotter-work", self.prod), 0o755)
+        self.src = os.path.join(self.d, "build")
+        world.write(self.src, "linux/bko-rescue", "a build\n", 0o755)
+        world.write(self.src, "linux/bko-rescue.abi.txt", "abi: ok: 40 facts and 12 symbols agree (X 1)\n")
+        os.makedirs(os.path.join(self.prod, "images"))
+
+    def controller(self, out="", rc=0):
+        """rescue-pass beside the script, as in a checkout: it prints OUT and its reason."""
+        world.write(os.path.join(self.d, "tree", "testvm", "test2", "gate"), "rescue-pass",
+                    f"#!/bin/sh\necho \"asked $*\" >&2\n[ -z '{out}' ] || echo '{out}'\nexit {rc}\n", 0o755)
+
+    def run_it(self, **env):
+        e = {k: v for k, v in os.environ.items() if not k.startswith(("BKO_", "RESCUE_", "T2_"))}
+        e.update(PATH=self.bin + os.pathsep + os.environ["PATH"], RESCUE_BUILD=self.src, **env)
+        return subprocess.run([self.bash, self.sh, self.C, "linux"], capture_output=True, text=True, env=e, timeout=60)
+
+    def there(self, d=None):
+        return os.path.exists(os.path.join(d or os.path.join(self.prod, "rescue-bin"), "linux", "bko-rescue"))
+
+    def refused(self, r, text):
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(text, r.stderr)
+        self.assertFalse(self.there())
+
+    def test_no_pass_no_refresh(self):
+        self.refused(self.run_it(), "no gate:rescue PASS for ccccccc's bko-rescue")           # a build host
+        self.controller(rc=1)
+        r = self.run_it()
+        self.refused(r, f"asked {self.C}")                                # the reason rescue-pass gives, too
+        self.assertIn("RESCUE_PASS", r.stderr)
+
+    def test_the_controllers_answer_or_the_word_given(self):
+        self.controller(out=self.PASS)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("gate:rescue: PASS for ccccccc's bko-rescue, row clementi-20261223T163222Z-0a1b2c3d", r.stdout)
+        self.assertTrue(self.there())
+        shutil.rmtree(os.path.join(self.prod, "rescue-bin"))
+        self.controller(rc=1)
+        r = self.run_it(RESCUE_PASS=self.PASS)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("asked", r.stderr)
+        self.assertTrue(self.there())
+
+    def test_a_word_for_another_commit_or_none_at_all_is_refused(self):
+        for w in ("d" * 40 + self.PASS[40:], self.C, "yes", self.PASS + " x", self.C + ":PASS"):
+            self.refused(self.run_it(RESCUE_PASS=w), "RESCUE_PASS is no PASS for ccccccc")
+        self.controller(out="d" * 40 + self.PASS[40:])
+        self.refused(self.run_it(), "RESCUE_PASS is no PASS for ccccccc")
+
+    def test_the_override_is_said(self):
+        for v in ("", "0", "yes"):
+            self.refused(self.run_it(RESCUE_UNTESTED=v), "no gate:rescue PASS")
+        r = self.run_it(RESCUE_UNTESTED="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("RESCUE_UNTESTED=1: ccccccc's bko-rescue goes on the next images without gate:rescue's PASS", r.stderr)
+        self.assertTrue(self.there())
+
+    def test_a_staging_set_and_a_world_need_none(self):
+        stage, w = os.path.join(self.d, "stage"), os.path.join(self.d, "rg-1")
+        os.makedirs(os.path.join(w, "images"))
+        for env, d in (({"RESCUE_BIN": stage}, stage), ({"BKO_WORK": w}, os.path.join(w, "rescue-bin"))):
+            r = self.run_it(**env)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertTrue(self.there(d))
+        self.assertFalse(self.there())
+        # production's set by another name still asks
+        os.symlink(self.prod, os.path.join(self.d, "alias"))
+        self.refused(self.run_it(BKO_WORK=w, RESCUE_BIN=os.path.join(self.d, "alias", "rescue-bin")), "no gate:rescue PASS")
 
 
 if __name__ == "__main__":

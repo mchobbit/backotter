@@ -26,6 +26,16 @@
 # rescue_check: holt-bin/P/COMMIT must be rescue-bin/P/COMMIT or an ancestor
 # of it) then refuses the platform.
 #
+# Production's set (/home/m/backotter-work/rescue-bin, by any name) takes only a
+# bko-rescue whose own tests passed: gate:rescue (GateTest2) must have a valid,
+# committed PASS for COMMIT's bko-rescue sources, and no failure of them since.
+# testvm/test2/gate/rescue-pass COMMIT looks for it in t2's ledger; it is asked
+# here when this script runs where that ledger and COMMIT's checkout are (the
+# controller).  A build host has neither: ask on the controller, and give the
+# word it prints, COMMIT:ROW, as RESCUE_PASS.  No PASS refuses the refresh.
+# RESCUE_UNTESTED=1 does without, and says so (the user's override only).  A
+# staging set, and a world of BKO_WORK's (rg's), needs none.
+#
 # Staging: RESCUE_BIN names another directory (a staging set, say, while the
 # real one must not move).  Writing the real set (BKO_WORK/rescue-bin, under
 # any of its names) is refused while a build of the platform holds
@@ -51,9 +61,10 @@ same_dir() { local a b; a=$(stat -Lc %d:%i -- "$1" 2>/dev/null) && b=$(stat -Lc 
 # is_dir A B: A and B are the same directory, by device and inode when A is there, else by path.
 is_dir() { if [[ -d $1 ]]; then same_dir "$1" "$2"; else [[ $(realpath -m -- "$1") == "$(realpath -m -- "$2")" ]]; fi; }
 # The real set: BKO_WORK's, or production's, by any name.
-real=no
-{ is_dir "$DST" "$W/rescue-bin" || is_dir "$DST" /home/m/backotter-work/rescue-bin; } && real=yes
-if [[ ${T2_HOST_ROOT:-/bkoscratch/test2} != /bkoscratch/test2 ]] && is_dir "$DST" /home/m/backotter-work/rescue-bin; then
+real=no prod=no
+is_dir "$DST" /home/m/backotter-work/rescue-bin && prod=yes
+{ [[ $prod == yes ]] || is_dir "$DST" "$W/rescue-bin"; } && real=yes
+if [[ ${T2_HOST_ROOT:-/bkoscratch/test2} != /bkoscratch/test2 && $prod == yes ]]; then
     die "T2_HOST_ROOT=$T2_HOST_ROOT is a test's, and $DST is the real set: set BKO_WORK or RESCUE_BIN to a world's"
 fi
 [[ -d $SRC ]] || die "no $SRC (RESCUE_BUILD: build-holt.sh's HOLT_CRATE=rescue output, PLATFORM/bko-rescue)"
@@ -82,6 +93,20 @@ for p; do
         flock -n "$lk" || die "a build of $p is under way ($I/.lock-$p is held)"
     fi
 done
+# Production's set: COMMIT's bko-rescue passed its own tests (gate:rescue).
+if [[ $prod == yes && ${RESCUE_UNTESTED:-} == 1 ]]; then
+    echo "img-refresh-rescue: RESCUE_UNTESTED=1: ${COMMIT:0:7}'s bko-rescue goes on the next images without gate:rescue's PASS" >&2
+elif [[ $prod == yes ]]; then
+    pass=${RESCUE_PASS:-}
+    if [[ -z $pass ]]; then
+        ask=$(dirname "$0")/../testvm/test2/gate/rescue-pass
+        pass=$("$ask" "$COMMIT") ||
+            die "no gate:rescue PASS for ${COMMIT:0:7}'s bko-rescue (above): run t2 GateTest2 rescue at that commit; on a build host, give what 'testvm/test2/gate/rescue-pass $COMMIT' prints on the controller as RESCUE_PASS"
+    fi
+    [[ $pass =~ ^$COMMIT:([a-z0-9-]+-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8})$ ]] ||
+        die "RESCUE_PASS is no PASS for ${COMMIT:0:7}: '${pass:0:120}' (testvm/test2/gate/rescue-pass $COMMIT prints COMMIT:ROW)"
+    echo "gate:rescue: PASS for ${COMMIT:0:7}'s bko-rescue, row ${BASH_REMATCH[1]}"
+fi
 # The set's SHA256SUMS: held from here to the end (a second refresh waits), gone until rewritten.
 mkdir -p "$DST" && exec {sl}<"$DST" || die "can't open $DST"
 flock -w 300 "$sl" || die "another refresh holds $DST"

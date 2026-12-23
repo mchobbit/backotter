@@ -2995,8 +2995,8 @@ mod tests {
         assert_eq!(s.warnings(), vec!["x", "y"]);
     }
 
-    /// A warning whose text says that load refuses goes through
-    /// `warn_refused`, or a backup would end as good (stick-backup.md).
+    /// A warning whose text says that load refuses, or can't restore, goes
+    /// through `warn_refused`, or a backup would end as good (stick-backup.md).
     #[test]
     fn refusals_are_not_plain_warnings() {
         fn walk(d: &Path, out: &mut Vec<PathBuf>) {
@@ -3023,9 +3023,14 @@ mod tests {
                 // (One in place only depends on what the target disk holds.)
                 let call = call.split(");\n").next().unwrap();
                 let call = call.replace("refuses to restore in place", "");
-                if ["load refuses", "refuses to restore", "refuses it"]
-                    .iter()
-                    .any(|w| call.contains(w))
+                if [
+                    "load refuses",
+                    "refuses to restore",
+                    "refuses it",
+                    "can't restore",
+                ]
+                .iter()
+                .any(|w| call.contains(w))
                 {
                     plain.push(format!("{}: {call}", f.display()));
                 }

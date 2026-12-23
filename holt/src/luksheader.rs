@@ -267,7 +267,7 @@ pub fn capture(sys: &Sys, sections: &[&[Value]], want: &[String], opts: &Options
             Ok(r) => r,
             Err(why) => {
                 let _ = std::fs::remove_file(sys.p(&path));
-                sys.warn(format!("{n}: its LUKS2 header isn't kept, so load can't restore this layout: {why}"));
+                sys.warn(format!("{n}: its LUKS2 header isn't kept, so a restore can't bring back its volume key, keyslots and tokens (load makes a new container, or refuses where the system opens it by them: Ubuntu Core, GNOME OS): {why}"));
                 continue;
             }
         };

@@ -35,6 +35,7 @@ pub mod kdelinux;
 pub mod kernelfs;
 pub mod keptwipe;
 pub mod layout;
+pub(crate) mod left_out;
 pub mod logcopy;
 pub mod luks1digest;
 pub(crate) mod lukskeys;
@@ -255,8 +256,9 @@ pub struct Options {
     /// device with nothing recognised on it may be left empty and unmounted
     /// (load/unrecognised.rs), or a filesystem mounted nowhere at the dump
     /// whose only copy a target holds may be made anew, empty
-    /// (load/unbacked.rs `only_copy_problems`), or a stale same-named ZFS
-    /// pool's device a target holds may be erased (`stale_pool_problems`).
+    /// (load/unbacked.rs `only_copy_problems`), or something bko-backup's
+    /// setup left out may be erased (load/left_out.rs), or a stale same-named
+    /// ZFS pool's device a target holds (`stale_pool_problems`).
     pub accept_empty: Vec<String>,
     /// --leave-out-disk SRC: source disks (kernel names) that get no target
     /// and aren't made, whose files aren't in the backup (`SteamOS`;
@@ -821,20 +823,20 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             "--accept-empty" => {
                 let v = value(&mut it, a)?;
+                let word = |w: &str| {
+                    !w.is_empty()
+                        && w.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"._-: ".contains(&b))
+                };
                 let ok = match v.split_once('/') {
-                    Some((vg, lv)) => {
-                        crate::sys::safe_lvm_name(vg) && crate::sys::safe_lvm_name(lv)
+                    Some((vg, lv)) if crate::sys::safe_lvm_name(vg) => {
+                        crate::sys::safe_lvm_name(lv) || lv.split('/').all(word)
                     }
-                    None => {
-                        !v.is_empty()
-                            && !v.starts_with('-')
-                            && v.bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-                    }
+                    _ => !v.starts_with('-') && v.split('/').all(word),
                 };
                 if !ok {
                     return Err(format!(
-                        "--accept-empty {v}: give an LV as VG/LV, or a device by its name in the layout (sda3), as the plan names it"
+                        "--accept-empty {v}: give an LV as VG/LV, a device by its name in the layout (sda3) or a ZFS dataset, as the plan names it"
                     ));
                 }
                 if !o.accept_empty.contains(&v) {
@@ -1737,7 +1739,10 @@ mod tests {
             "vtbd0p4.eli",
         ]);
         assert_eq!(o.accept_empty, vec!["sd0d", "vtbd0p4.eli"]);
-        for bad in ["", "-x", "a b", "/dev/vg/x", "vg/", "/x", "vg/a/b", "vg/a b"] {
+        // A ZFS dataset (load/left_out.rs).
+        let o = opts(&["l", "--accept-empty", "my tank/old/a:b", "--accept-empty", "tank/vm"]);
+        assert_eq!(o.accept_empty, vec!["my tank/old/a:b", "tank/vm"]);
+        for bad in ["", "-x", "a;b", "/dev/vg/x", "vg/", "/x", "vg//b", "vg/a\nb"] {
             let e = parse_args(&args(&["l", "--accept-empty", bad])).unwrap_err();
             assert!(e.contains("give an LV as VG/LV"), "{bad}: {e}");
         }

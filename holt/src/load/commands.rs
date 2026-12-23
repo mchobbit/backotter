@@ -2668,7 +2668,7 @@ pub(crate) fn guid_text(g: Option<&Value>) -> Option<String> {
 }
 
 /// An imported pool's own GUID (`zpool get`'s guid), where the dump has it.
-fn imported_guid(p: &Value) -> Option<String> {
+pub(crate) fn imported_guid(p: &Value) -> Option<String> {
     guid_text(p.at(&["properties", "guid"]))
 }
 

@@ -896,6 +896,8 @@ impl App {
                 s::LV_UNREAD_TODO
             } else if out.is_some() {
                 s::LEAVE_OUT_TODO
+            } else if fs.is_some() && x.code == "only_copy" && x.by.as_deref() == Some("setup") {
+                s::LEFT_OUT_TODO
             } else if fs.is_some() && x.code == "only_copy" {
                 s::ONLY_COPY_TODO
             } else if fs.is_some() && x.code == "zfs_stale_pool" {
@@ -957,7 +959,9 @@ impl App {
             })
         };
         let word = |v: &Option<String>| v.as_deref().map(|v| Clean::line(v, 64).as_str().to_string()).filter(|v| !v.is_empty());
-        if x.code == "only_copy" {
+        if x.code == "only_copy" && x.by.as_deref() == Some("setup") {
+            (s::ONLY_COPY_TITLE, s::left_out(&dev, ty.as_deref(), disk().as_deref()), s::BTN_ERASE_IT)
+        } else if x.code == "only_copy" {
             (s::ONLY_COPY_TITLE, s::only_copy(&dev, ty.as_deref(), mount.as_deref(), disk().as_deref()), s::BTN_ERASE_IT)
         } else if x.code == "zfs_not_imported" {
             (s::ZFS_NOT_IMPORTED_TITLE, s::zfs_not_imported(&dev, word(&x.pool).as_deref(), word(&x.guid).as_deref()), s::BTN_LEAVE_EMPTY)

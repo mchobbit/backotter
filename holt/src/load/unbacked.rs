@@ -35,16 +35,17 @@
 //! An LV has its own note (rawvol.rs `unmounted_lv_note`).  An ESP is
 //! left to the boot stage, which puts the boot loader back into it (an
 //! unmounted one is the rule on Proxmox, `TrueNAS` and a mirror's other
-//! ESPs), unless bko-backup's setup left it out (`left_out`); an fstab one
-//! that wasn't mounted is said by the dump.
+//! ESPs), unless bko-backup's setup left it out; an fstab one that wasn't
+//! mounted is said by the dump.  What setup left out is asked about by a
+//! rule of its own (`left_out.rs`).
 
 use super::codes::{Note, NoteCode, Problem, ProblemCode};
 use super::commands::{Builder, Built, MADE_BY_ASSEMBLE};
 use super::layout::Layout;
+use super::left_out;
 use super::target::{Mapping, System, TargetDisk};
 use super::{Options, Stage};
 use crate::blockdev::BlockDev;
-use crate::bytes::ByteSource;
 use crate::json::Value;
 use crate::sys::Sys;
 
@@ -99,12 +100,6 @@ pub(crate) fn is_esp(d: &Value) -> bool {
         .is_some_and(|t| matches!(t.as_str(), crate::parttable::ESP | "0xef" | "ef"))
 }
 
-/// Whether bko-backup's setup left D out of the backup: the layout in its
-/// system.json marks it (docs/design/bko-backup.md; no dump does).
-fn left_out(d: &Value) -> bool {
-    d.get("left_out").and_then(Value::as_bool) == Some(true)
-}
-
 /// What format makes and then fills from the backup: a filesystem it
 /// records (`Builder::filesystems`), swap aside.
 pub(crate) const FILLED: [&str; 11] = [
@@ -133,39 +128,32 @@ pub(super) fn cant_make(c: &Value) -> bool {
 /// what the dump saw (an earlier restore's, which nothing was restored
 /// into, uses less, unless the source's was as empty).  One no restore
 /// makes (`cant_make`) is the source's.  Another type, or figures missing,
-/// can't be told: None.
-fn as_dumped(ty: &str, c: &Value, here: &Value) -> Option<bool> {
+/// can't be told: false, and the note alone says it.
+fn as_dumped(ty: &str, c: &Value, here: &Value) -> bool {
     if cant_make(c) {
-        return Some(true);
+        return true;
     }
     let n = |v: &Value, k: &str| v.get(k).and_then(Value::as_u64).filter(|&x| x != 0);
     if ty.starts_with("ext") {
         if let (Some(a), Some(b)) = (n(c, "mkfs_time"), n(here, "mkfs_time")) {
-            return Some(a == b);
+            return a == b;
         }
     }
-    let used = |v: &Value| super::target::used_bytes(ty, v);
-    Some(used(here)? >= used(c)?)
-}
-
-/// Whether the FAT on F has files, as one an earlier restore made anew for a
-/// left-out one hasn't: nothing puts any into it.  True when its root
-/// directory can't be read.
-fn fat_has_files(f: &dyn ByteSource) -> bool {
-    !crate::fatfs::Volume::open(f)
-        .and_then(|v| v.read_dir(None))
-        .is_ok_and(|d| d.is_empty())
+    match (
+        super::target::used_bytes(ty, c),
+        super::target::used_bytes(ty, here),
+    ) {
+        (Some(was), Some(is)) => is >= was,
+        _ => false,
+    }
 }
 
 /// The device of target T (the disk itself or one of its partitions) that
 /// holds filesystem C right now as the dump found it (`as_dumped`): same
-/// type, same UUID.  Where that can't be told, the note alone says it; one
-/// that setup left out (`LEFT_OUT`) is asked about, but for a FAT with no
-/// file on it.  None where nothing does, or nothing can be read.
-fn holding(sys: &Sys, t: &TargetDisk, c: &Value, left_out: bool) -> Option<String> {
+/// type, same UUID.  None where nothing does, or nothing can be read.
+fn holding(sys: &Sys, t: &TargetDisk, c: &Value) -> Option<String> {
     let ty = s(c, "type")?;
     let uuid = s(c, "uuid")?.to_ascii_lowercase();
-    let untold = |f: &dyn ByteSource| left_out && (ty != "vfat" || fat_has_files(f));
     std::iter::once(&t.b)
         .chain(t.parts.iter())
         .find(|b| {
@@ -174,7 +162,7 @@ fn holding(sys: &Sys, t: &TargetDisk, c: &Value, left_out: bool) -> Option<Strin
                     x.kind == ty
                         && x.uuid.as_deref().map(str::to_ascii_lowercase).as_deref()
                             == Some(uuid.as_str())
-                        && as_dumped(&ty, c, &x.to_json()).unwrap_or_else(|| untold(&f))
+                        && as_dumped(&ty, c, &x.to_json())
                 })
             })
         })
@@ -192,7 +180,8 @@ fn holding(sys: &Sys, t: &TargetDisk, c: &Value, left_out: bool) -> Option<Strin
 /// dead: the note says what comes back empty), nor where this session's
 /// partition stage wrote the target, nor on a run that wipes and formats
 /// nothing (a resume of later stages).  `--accept-empty DEV` makes it
-/// anew empty all the same; the note still says so.
+/// anew empty all the same; the note still says so.  What bko-backup's setup
+/// left out: `left_out::problems`.
 pub(crate) fn only_copy_problems(
     layout: &Layout,
     opts: &Options,
@@ -209,7 +198,7 @@ pub(crate) fn only_copy_problems(
         return out;
     }
     for src in &built.unbacked {
-        if opts.accept_empty.contains(src) {
+        if opts.accept_empty.contains(src) || layout.device(src).and_then(left_out::held).is_some() {
             continue;
         }
         let Some(c) = layout.content(src) else { continue };
@@ -227,8 +216,7 @@ pub(crate) fn only_copy_problems(
         if super::target::load_wrote(layout, d, t, sys) {
             continue;
         }
-        let by_setup = layout.device(src).is_some_and(left_out);
-        let Some(at) = holding(sys, t, c, by_setup) else { continue };
+        let Some(at) = holding(sys, t, c) else { continue };
         let ty = s(c, "type").unwrap_or_default();
         let label = s(c, "label")
             .map(|l| format!(" \"{l}\""))
@@ -381,7 +369,7 @@ fn is_leaf(layout: &Layout, dev: &str) -> bool {
 
 /// The disks and partitions DEV sits on (DEV itself when it is one), its
 /// slaves followed down (md members, device-mapper slaves).
-fn leaves(layout: &Layout, dev: &str, depth: usize, out: &mut Vec<String>) {
+pub(super) fn leaves(layout: &Layout, dev: &str, depth: usize, out: &mut Vec<String>) {
     if is_leaf(layout, dev) {
         if !out.iter().any(|x| x == dev) {
             out.push(dev.to_string());
@@ -719,7 +707,7 @@ impl Builder<'_> {
         if held
             || d.at(&["dm", "target"]).and_then(Value::as_str) == Some("lvm")
             || d.get("esp_image").is_some()
-            || (is_esp(d) && !left_out(d))
+            || (is_esp(d) && left_out::held(d).is_none())
         {
             return None;
         }

@@ -529,8 +529,12 @@ root).*  Where this section left it open:
   A run says each left-out one it sees: "a restore
   brings it back empty".  load's plan says so too: a file system it can
   make is made anew empty, one it can't (NTFS, a BSD's UFS) leaves its
-  partition empty, and either is erased on the disk that holds it now only
-  with `--accept-empty` (layload.md, holt-json.md's `only_copy`).  A pool
+  partition empty.  Whatever was left out is erased on the disk that holds
+  it now only with `--accept-empty` (load/left_out.rs, holt-json.md's
+  `only_copy`): of any type, mounted at the run or not, changed since or
+  not, on a partition, an array, a volume or in a pool.  Not asked: where
+  only zeros, swap or a FAT with no files is there now; about BitLocker and
+  a LUKS container closed now, which the plan only says.  A pool
   that wasn't imported needs `--accept-empty` on any disk
   (`zfs_not_imported`: load can't tell one left out from one forgotten);
   bko-rescue asks.
@@ -540,8 +544,8 @@ root).*  Where this section left it open:
   it empty.  Not one that something is open on, nor one of a type with
   nothing to back up (`parttable::NOTHING_TO_BACK_UP`: BIOS boot, PReP,
   Microsoft reserved, the small one ZFS puts last on a whole disk, swap, an
-  MBR's extended ones).  load's plan notes that it comes back empty, and
-  asks for no `--accept-empty`.  A volume with nothing recognised on it (an
+  MBR's extended ones).  load's plan notes that it comes back empty.  A
+  volume with nothing recognised on it (an
   LV, an md array, what is in an open LUKS container, a ZFS volume: a
   virtual machine's disk, as a rule) and a disk with no partition table have
   no name to be left out by: every result says them, and none is refused.
@@ -2118,10 +2122,11 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   is open (in its LVM group) isn't in it, so the snapshot hasn't its header
   either: the read-back asks for the layout's.  A left-out disk, partition or array (not a pool's) has
   `"left_out": true`, for what load can't see by itself: a second EFI
-  system partition is none its boot stage fills, and a file system whose
-  figures don't say whether an earlier restore made it (FAT, F2FS) may be
-  the only copy.  It asks about those too (an older stick's says or asks
-  nothing).  `keyboard` and `time` copied
+  system partition is none its boot stage fills, and whatever it is may be
+  the only copy (load/left_out.rs asks; an older stick's asks only about a
+  file system it finds as dumped, and about one bko-holt doesn't recognise
+  that was mounted at the run, whose mount stays in the layout for that).
+  A left-out dataset has it too.  `keyboard` and `time` copied
   from it to the top level (each left out when over `SECTION_MAX`),
   `keyboard.at_setup` from setup.
 - `layouts_since`: the earliest of the state file's (for this

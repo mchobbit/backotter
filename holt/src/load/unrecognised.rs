@@ -13,6 +13,7 @@
 use super::codes::{Problem, ProblemCode};
 use super::commands::Builder;
 use super::layout::device_in;
+use super::left_out::held;
 use crate::json::Value;
 use crate::parttable::NOTHING_TO_BACK_UP;
 
@@ -289,7 +290,7 @@ const DATA_TYPES: [&str; 8] = [
 const DATA_LABEL_TYPES: [&str; 3] = ["4.2BSD", "HAMMER2", "ext2fs"];
 
 /// What messages call device D, of source name DEV: an LV's `VG/LV`.
-fn called(d: &Value, dev: &str) -> String {
+pub(super) fn called(d: &Value, dev: &str) -> String {
     match (
         d.at(&["dm", "vg"]).and_then(Value::as_str),
         d.at(&["dm", "lv"]).and_then(Value::as_str),
@@ -453,6 +454,13 @@ impl Builder<'_> {
             if (self.names.dev(&n.dev).is_none() && !untargeted) || self.is_raw_volume(&n.dev) {
                 continue;
             }
+            // One that bko-backup's setup left out, mounted as the run
+            // dumped: asked about where a target holds it (left_out.rs).
+            let left_out = self.layout.device(&n.dev).and_then(held).is_some();
+            if left_out && n.by != By::Fstab {
+                self.unmade.insert(n.dev.clone());
+                continue;
+            }
             // A line the dump couldn't resolve (by UUID= with no udev to
             // say whose) counts as the one for what was mounted there.
             let in_fstab = n.by == By::Fstab
@@ -529,8 +537,10 @@ impl Builder<'_> {
                     .with("by", n.by.as_str()),
             );
         }
+        self.left_out_notes();
         for u in unused(&self.layout.v) {
-            if self.names.dev(&u.dev).is_some() {
+            let left_out = self.layout.device(&u.dev).and_then(held).is_some();
+            if !left_out && self.names.dev(&u.dev).is_some() {
                 self.notes.push(format!(
                     "{}: nothing bko-holt recognises is on it and nothing the dump ties to it mounts it: it comes back as an empty {}",
                     u.name, u.what

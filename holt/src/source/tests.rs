@@ -3219,6 +3219,13 @@ fn an_fstab_line_for_no_disk_is_passed_over() {
             "/srv/tools /a ecryptfs noauto 0 0",
             "the directory /srv/tools",
         ),
+        // mergerfs pools several, and takes a pattern.
+        (
+            "/srv/tools:/boot=RO,4G /a mergerfs defaults 0 0",
+            "the directories /srv/tools:/boot=RO,4G",
+        ),
+        ("/srv/* /a mergerfs nofail 0 0", "the directories /srv/*"),
+        ("/srv/tools /a mergerfs ro 0 0", "the directory /srv/tools"),
     ] {
         let v = opened(line);
         let n = notes(&v);
@@ -3235,6 +3242,10 @@ fn an_fstab_line_for_no_disk_is_passed_over() {
         m.len() == 1 && m[0].contains("/mnt/nas/y.img") && m[0].contains("isn't in the tree"),
         "{m:?}"
     );
+    let v = opened("/srv/tools:/mnt/nas=RO:/mnt/d* /a mergerfs defaults 0 0");
+    let m = missing(&v);
+    let absent = "from /mnt/nas, /mnt/d*, which isn't in the tree";
+    assert!(m.len() == 1 && m[0].contains(absent), "{m:?}");
     // A share, a virtual machine's host's directory, a kernel view.
     for line in [
         "gluster1:/vol /a glusterfs defaults,_netdev 0 0",

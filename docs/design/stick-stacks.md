@@ -563,7 +563,8 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
 - Only ext2/3/4, XFS, btrfs and vfat are mounted from fstab; any other
   type (bcachefs, f2fs, ...) is `fs_unhandled`, or listed with
   `--allow-uncovered`.  A line whose device is neither a tag nor in /dev is
-  passed over with a note: a mount of an image file or a directory, which
+  passed over with a note: a mount of an image file or a directory, or of
+  the directories mergerfs pools, which
   the tree has as it is, or a share (GlusterFS, Ceph, 9p, ...).
 - `source open` and `close` hold a lock (`source.json.lock`) for their
   whole run; one meeting the other's is `busy`.

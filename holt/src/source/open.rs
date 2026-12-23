@@ -4751,9 +4751,10 @@ impl<'a> Opener<'a> {
 
     /// fstab's LINES whose device is no device (`parse::names_device`),
     /// passed over with a note, once the rest is mounted.  An image file or
-    /// a directory of the installed system is in the tree as it is; one the
-    /// tree hasn't is listed in `unmounted`.  The others are shares and
-    /// kernel views of a type `NOT_MOUNTED` hasn't.
+    /// a directory of the installed system, or the directories mergerfs
+    /// pools, are in the tree as they are; one the tree hasn't is listed in
+    /// `unmounted`.  The others are shares and kernel views of a type
+    /// `NOT_MOUNTED` hasn't.
     fn no_devices(&mut self, lines: &[crate::mounts::FstabEntry]) {
         let alt = self.o.altroot.clone();
         for e in lines {
@@ -4767,11 +4768,22 @@ impl<'a> Opener<'a> {
                 ));
                 continue;
             }
-            let at = self
-                .view_path(&e.spec)
-                .unwrap_or_else(|| self.in_root(&alt, &e.spec))
-                .filter(|p| self.h.lexists(p));
-            let Some(at) = at else {
+            let there = |p: &str| {
+                self.view_path(p)
+                    .unwrap_or_else(|| self.in_root(&alt, p))
+                    .filter(|p| self.h.lexists(p))
+            };
+            let from = if e.vfstype == "mergerfs" {
+                parse::mergerfs_branches(&e.spec)
+            } else {
+                vec![(e.spec.as_str(), e.spec.as_str())]
+            };
+            let gone: Vec<&str> = from
+                .iter()
+                .filter(|(_, at)| there(at).is_none())
+                .map(|(name, _)| *name)
+                .collect();
+            if !gone.is_empty() {
                 self.unmounted.push(
                     Obj::new()
                         .set("kind", "missing")
@@ -4780,14 +4792,21 @@ impl<'a> Opener<'a> {
                             "why",
                             format!(
                                 "fstab mounts it from {}, which isn't in the tree: not backed up",
-                                e.spec
+                                gone.join(", ")
                             ),
                         )
                         .build(),
                 );
                 continue;
-            };
-            let what = if self.h.is_real_dir(&at) {
+            }
+            if from != [(e.spec.as_str(), e.spec.as_str())] {
+                self.note(format!(
+                    "fstab: {} is a mount of the directories {}: not mounted (they are in the tree, and backed up as such)",
+                    e.file, e.spec
+                ));
+                continue;
+            }
+            let what = if there(&e.spec).is_some_and(|at| self.h.is_real_dir(&at)) {
                 "directory"
             } else {
                 "file"

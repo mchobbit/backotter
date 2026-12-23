@@ -1053,6 +1053,23 @@ pub fn names_device(spec: &str) -> bool {
             .is_some_and(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_uppercase()))
 }
 
+/// What mergerfs's SPEC pools (`/d1:/d2=RO:/mnt/disk*`): each directory or
+/// pattern without its mode, and the directory that is to be there, for a
+/// pattern the one its matches are under.
+pub fn mergerfs_branches(spec: &str) -> Vec<(&str, &str)> {
+    let mode = |m: &str| ["RW", "RO", "NC"].iter().any(|x| m.starts_with(x));
+    spec.split(':')
+        .map(|b| match b.rsplit_once('=') {
+            Some((dir, m)) if mode(m) => dir,
+            _ => b,
+        })
+        .map(|b| match b.find(['*', '?', '[']) {
+            Some(i) => (b, b[..i].rfind('/').map_or("", |s| &b[..=s])),
+            None => (b, b),
+        })
+        .collect()
+}
+
 /// udev's link to the device fstab's SPEC names: /dev/disk/by-uuid/X for
 /// UUID=X or UUID="X" (LABEL, PARTUUID and PARTLABEL likewise), any other
 /// SPEC as it is.
@@ -1077,6 +1094,27 @@ pub fn udev_link(spec: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mergerfs_branches_of_a_line() {
+        for (spec, pooled) in [
+            ("/d1", &[("/d1", "/d1")][..]),
+            (
+                "/d1=RW:/d2=NC,10G:/a=b",
+                &[("/d1", "/d1"), ("/d2", "/d2"), ("/a=b", "/a=b")],
+            ),
+            (
+                "/mnt/disk*:/mnt/[ab]/x=RO:/*",
+                &[
+                    ("/mnt/disk*", "/mnt/"),
+                    ("/mnt/[ab]/x", "/mnt/"),
+                    ("/*", "/"),
+                ],
+            ),
+        ] {
+            assert_eq!(mergerfs_branches(spec), pooled, "{spec}");
+        }
+    }
 
     #[test]
     fn udev_link_of_a_tag() {

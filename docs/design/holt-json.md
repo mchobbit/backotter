@@ -1709,7 +1709,7 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   `why`; not a keystore, which is opened),
   `lv` (`VG/LV` LVM skips at activation, such as a thin snapshot),
   `swap`, `missing` (a nofail or noauto fstab entry whose device isn't
-  here, or any entry that mounts an image file the tree hasn't),
+  here, or any entry that mounts an image file or directory the tree hasn't),
   `filesystem` (ABRoot's other root; one fstab has on a ZFS volume, or in
   a LUKS volume there, named by its spec, on a nofail or noauto line, on
   a degraded machine or with `--allow-uncovered`; with `--allow-uncovered`, a

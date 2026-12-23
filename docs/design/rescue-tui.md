@@ -326,7 +326,10 @@ touches the terminal.
   - Esc: an ESC with nothing after it within the timeout (100 ms est.; RT3
     measures serial and IPMI-style lines, and serial may need longer).
   - Any other CSI or SS3 sequence is read to its final byte and dropped, at
-    most 32 bytes; anything longer is dropped and the decoder resets.
+    most 32 bytes; anything longer is dropped and the decoder resets.  The
+    Linux console's F1 to F5 (`ESC [ [ A-E`) are dropped whole; an `ESC [ [`
+    with anything else after it (a key of its own on some consoles) is
+    dropped alone.
   - Other control bytes are dropped.  Printable bytes, and whole UTF-8
     sequences, are characters.
 - The small key set is for moving around: arrows, Tab, Enter, Esc, Space,

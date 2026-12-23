@@ -469,6 +469,43 @@ ro_opts() {
     esac
 }
 
+# ro_guard DEV: sets DEV read-only at block level (blockdev --setro) before
+# a mount of it, as bko-holt source open sets its disks (holt/src/source/
+# open.rs, guard): ro,noload doesn't keep ext4's orphan cleanup from writing
+# (it skips it only on a read-only device; docs/design/ro-boot.md), nor ext4
+# from saving an error it meets in the superblock, nor a failing disk from
+# taking those writes.  A device mounted already is left as it is: the mount
+# takes the kernel's own, and a writable mount elsewhere isn't ours to break.
+# Each one set is listed in $RUN/ro-parts, so that ro_release, of this run or
+# a later one, makes it writable again once nothing mounts it.  A device
+# read-only already, and not on that list, is left read-only.  Stops when
+# DEV can't be made read-only.
+ro_guard() {
+    findmnt -rn -S "$1" >/dev/null && return 0
+    [[ $(blockdev --getro "$1" 2>>"$LOG") != 1 ]] || return 0
+    say "\$ blockdev --setro $1"
+    blockdev --setro "$1" 2>>"$LOG" && [[ $(blockdev --getro "$1" 2>>"$LOG") == 1 ]] ||
+        die "can't set $1 read-only (blockdev --setro), so mounting it might write to it"
+    echo "$1" >>"$RUN/ro-parts"
+}
+
+# ro_release: each device ro_guard set read-only that nothing mounts now made
+# writable again (blockdev --setrw); those still mounted stay on the list.
+ro_release() {
+    local f=$RUN/ro-parts p keep=
+    [[ -s $f ]] || return 0
+    while read -r p; do
+        [[ -n $p ]] || continue
+        if findmnt -rn -S "$p" >/dev/null; then
+            keep+="$p"$'\n'
+            continue
+        fi
+        say "\$ blockdev --setrw $p"
+        blockdev --setrw "$p" 2>>"$LOG" || { say "  $p stays read-only: blockdev --setrw failed"; keep+="$p"$'\n'; }
+    done < <(sort -u "$f")
+    printf '%s' "$keep" >"$f"
+}
+
 # Stops at anything on the internal disks but plain partitions of ext2/3/4,
 # XFS, vfat and swap.
 refuse_unhandled() {
@@ -506,6 +543,7 @@ find_roots() {
     for d in "${INTERNAL[@]}"; do
         while read -r p fs; do
             case $fs in ext2 | ext3 | ext4 | xfs) ;; *) continue ;; esac
+            ro_guard "$p"
             mount -t "$fs" -o "$(ro_opts "$fs")" "$p" "$SRC" 2>>"$LOG" || continue
             if [[ -f $SRC/etc/fstab && (-e $SRC/etc/os-release || -e $SRC/usr/lib/os-release) ]]; then
                 ROOTS+=("$p")
@@ -514,6 +552,7 @@ find_roots() {
             umount "$SRC"
         done < <(parts_of "$d")
     done
+    ro_release
 }
 
 is_internal_dev() {
@@ -570,11 +609,13 @@ refuse_dirty() {
     esac
 }
 
-# Mounts the installed system read-only at $SRC, by its own fstab.
+# Mounts the installed system read-only at $SRC, by its own fstab, each device
+# read-only at block level first (ro_guard).
 mount_installed() {
     local root=$1 fs source target type real
     fs=$(lsblk -no FSTYPE "$root")
     refuse_dirty "$root" "$fs"
+    ro_guard "$root"
     run mount -t "$fs" -o "$(ro_opts "$fs")" "$root" "$SRC" || die "can't mount $root"
     while read -r source target type; do
         case $type in
@@ -588,6 +629,7 @@ mount_installed() {
         fs=$(lsblk -no FSTYPE "$real")
         refuse_dirty "$real" "$fs"
         [[ -d $SRC$target ]] || die "fstab: $target has no mount point in the installed system"
+        ro_guard "$real"
         run mount -t "$fs" -o "$(ro_opts "$fs")" "$real" "$SRC$target" || die "can't mount $real at $target"
     done < <(findmnt -F "$SRC/etc/fstab" -enro SOURCE,TARGET,FSTYPE | sort -k2,2)
 }
@@ -644,7 +686,8 @@ src_used_bytes() {
 # worker) gone before nsenter opens its namespace: the namespace counts as
 # done only if that process is still in it afterwards, else the next process
 # in it (udevd itself) does it again (bko-holt's close, 2026-12-15).
-release_src() { release_mnt "$SRC"; }
+# The partitions ro_guard set read-only are made writable again after (ro_release).
+release_src() { release_mnt "$SRC"; ro_release; }
 release_mnt() {     # release_mnt DIR
     local me f p ns seen=
     me=$(readlink /proc/self/ns/mnt)
@@ -1165,6 +1208,8 @@ close_source() {
     "$BIN/bko-holt" source close --json >"$WORK/source-close.json" 2>>"$LOG"
     rc=$?
     say "  exit $rc"
+    # The plain path's partitions, when it went on to source open (E6).
+    ro_release
     if [[ $rc -eq 0 ]]; then
         SRC_OPEN=no OPEN_STARTED=no
         return 0

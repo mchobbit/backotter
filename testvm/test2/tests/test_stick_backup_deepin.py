@@ -39,6 +39,22 @@ VIEW += [{"at": d, "dirs": [f"persistent/{d}"]} for d in ("var", "home", "root")
 LIVE_ID, RAW_ID = "0b7e3c52-8d1f-4a6e-9c3b-2f5d7a1e4b90", "ffffffff-0000-4000-8000-000000000000"
 
 
+def fake_blockdev(t):
+    """blockdev --getro/--setro/--setrw DEV, each device's flag a file in
+    T/ro, every call in T/blockdev.calls."""
+    (Path(t) / "ro").mkdir(exist_ok=True)
+    return f"""#!/bin/bash
+echo "$*" >>{t}/blockdev.calls
+f={t}/ro/${{2//\\//_}}
+case $1 in
+--getro) [[ -e $f ]] && echo 1 || echo 0 ;;
+--setro) touch "$f" ;;
+--setrw) rm -f "$f" ;;
+*) exit 1 ;;
+esac
+"""
+
+
 def put(root, files):
     for rel, text in files.items():
         p = Path(root) / rel
@@ -156,6 +172,10 @@ esac
             make(self.t / f"vda{i}")
         exe(self.t / "bin" / "mount", f'#!/bin/bash\necho "mount $*" >>{self.t}/mounts\nln -s {self.t}/"${{5##*/}}" "$6"\n')
         exe(self.t / "bin" / "umount", '#!/bin/bash\nrm "$1"\n')
+        # find_roots sets each partition read-only for its probe (ro_guard),
+        # and writable again after; nothing here is mounted anywhere else.
+        exe(self.t / "bin" / "findmnt", "#!/bin/bash\nexit 1\n")
+        exe(self.t / "bin" / "blockdev", fake_blockdev(self.t))
 
     def fork(self):
         """The fork, its two ends faked: what it went on to."""

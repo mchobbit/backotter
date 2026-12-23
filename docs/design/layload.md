@@ -1739,7 +1739,14 @@ The JSON records how each container was made but never a key.
   cost of the source's passphrase keyslot: on deepin the one its own
   `usec-full-crypt` token names, else the first that no token names.  With
   none, a token's slots being made for machine keys, the KDF is cryptsetup's
-  default, benchmarked on this machine.  The keys follow how the original system
+  default, benchmarked on this machine.  When GRUB reads /boot through a
+  LUKS2 container (`GRUB_ENABLE_CRYPTODISK=y`, /boot's file system on it),
+  GRUB asks for the passphrase, and GRUB 2.12 opens no argon2 keyslot: the
+  new passphrase's keyslot takes the cost of the PBKDF2 keyslot no token
+  names with the most iterations (its hash and iterations), though an
+  argon2id keyslot comes first.  With no such keyslot it is PBKDF2 still,
+  its iterations benchmarked on this machine, and a note says so (GRUB may
+  take longer to open it than the source's).  The keys follow how the original system
   unlocked itself (below).
 - Tokens (systemd-tpm2, systemd-fido2, clevis) can't be restored: they're
   bound to hardware or to keys the backup doesn't hold.  `plan` lists them,
@@ -1899,7 +1906,9 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   iterations (`--pbkdf-force-iterations`), LUKS2 that keyslot's KDF,
   memory, threads and time (or PBKDF2 hash and iterations) from the
   header's record.  The new passphrase's LUKS2 cost comes from the first
-  keyslot no token holds and no recorded key file opened (LUKS1: still
+  keyslot no token holds and no recorded key file opened (when GRUB reads
+  /boot through it, the PBKDF2 one of those with the most iterations,
+  above; LUKS1: still
   `keyslot_iterations`, the first active slot's, which is the key file's
   should it come first: the dump has no other slot's count; Calamares
   puts the passphrase in slot 0).  The boot step first checks the
@@ -1973,9 +1982,12 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
 - The restored keyslots of such a container (as on Manjaro's GRUB-read
   path, and the hook's without a recorded slot) aren't the source's slot
   for slot (a recorded `key_files` slot is, above): without `--key-file`, slot 0 is
-  empty once the temporary key is removed, slot 1 is the new passphrase at
-  the source's first keyslot's cost (LUKS1: its PBKDF2 iterations), and
-  slot 2 the key file at cryptsetup's default PBKDF; with `--key-file`,
+  empty once the temporary key is removed, slot 1 is the new passphrase
+  (LUKS2: at the cost of the source's strongest PBKDF2 keyslot on the
+  GRUB-read path, above, else its first keyslot's; LUKS1: its PBKDF2
+  iterations), and slot 2 the key file at the cost of the source's
+  keyslot crypttab's `key-slot=` names, else of its keyslot no token names
+  asking for the least memory (LUKS1: cryptsetup's default); with `--key-file`,
   slot 0 is its key and slot 1 the key file.  Functionally the same: the
   passphrase opens it at GRUB, the key file in the initramfs.  A
   `--key-file` holding the key file's own bytes already opens it, so no

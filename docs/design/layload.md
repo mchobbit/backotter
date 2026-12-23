@@ -2051,7 +2051,8 @@ five were closed on 2026-11-05 (bko-holt 0.2.0):
    with exit 0), and bko-stick-backup before it asks and at its end: the
    backup is made and checked, tagged `restore-refused`, and the run ends
    PARTIAL, exit 3, not PASS.  With no ZFS, or a zfs that answers, nothing
-   is said and nothing changes.
+   is said and nothing changes.  bko-rescue waits an hour for a bug report,
+   whose dump may need up to five such walks.
 2. **btrfs**: subvolume flags (read-only), properties (compression), and
    qgroups.
 3. **XFS**: the external log's device, when there is one.

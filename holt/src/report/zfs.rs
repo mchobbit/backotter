@@ -289,7 +289,8 @@ const AUTO_SNAPSHOT: &str = "com.sun:auto-snapshot";
 
 /// How long a zfs command that goes through every dataset may run: on a
 /// small machine one takes 15 to 20 ms a dataset, so with two thousand of
-/// them it outlasts the runner's own limit.
+/// them it outlasts the runner's own limit.  (bko-rescue waits for a
+/// report's dump by it: rescue's app/report.rs, REPORT_MS.)
 const WALK_LIMIT: Duration = Duration::from_secs(600);
 
 /// Why a zfs command that goes through every dataset gave nothing, and

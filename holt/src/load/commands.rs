@@ -677,9 +677,11 @@ impl Nesting {
                 "{holder}, a snapshot of {}, has an empty directory {place}: {path} is made in its place",
                 origin.as_deref().unwrap_or_default()
             ));
+            // In HOLDER itself: a subvolume made early that goes there has a
+            // temporary name yet, which AT would give for its path.
             rmdir
                 .argv
-                .extend(way.iter().map(|(d, _)| at(&format!("{holder}/{d}"))));
+                .extend(way.iter().map(|(d, _)| format!("{}/{d}", at(holder))));
             let above = deepest.len() < rest.len();
             cmds.insert(if above { 0 } else { cmds.len() }, rmdir);
         }

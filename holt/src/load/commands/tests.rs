@@ -5428,6 +5428,23 @@ impl FakeBtrfs {
         Ok(())
     }
 
+    /// The directory P made a subvolume (/var, say), with all that is in it:
+    /// the subvolumes nested there are moved along, older than what they are
+    /// in now.
+    fn convert(&mut self, p: &str) -> Result<(), String> {
+        let Some(At::Dir) = self.at.get(p) else {
+            return Err(format!("{p} is no directory"));
+        };
+        for q in self.below(p) {
+            if self.at[&q] == At::Stub {
+                self.at.insert(q, At::Dir);
+            }
+        }
+        self.at.insert(p.into(), At::Sub(self.next));
+        self.next += 1;
+        Ok(())
+    }
+
     /// FROM's directories, at TO: a subvolume nested in it isn't taken.
     fn snapshot(&mut self, from: &str, to: &str) -> Result<(), String> {
         let Some(At::Sub(_)) = self.at.get(from) else {
@@ -5587,6 +5604,11 @@ fn a_subvolume_nested_in_a_snapshot_finds_its_place() {
             "@ @/s/c=@ @/s/c/s",
             "rmdir @/s/c/s",
         ),
+        (
+            "nested in a later one, so made early: not what goes",
+            "@ @/v/l/m @c=@ @c/v/l/m @c/v",
+            "rmdir @c/v/l/m @c/v/l @c/v",
+        ),
     ];
     for (what, made, removed) in cases {
         let mut subs: Vec<(u64, String, u64)> = Vec::new();
@@ -5633,18 +5655,32 @@ fn any_history_of_subvolumes_is_made_again() {
             let subs = fs.subvolumes();
             let (id, sub) = subs[rnd(subs.len())].clone();
             let dirs: Vec<String> = fs.at.keys().cloned().collect();
-            let name = ["a", "b", "c"][rnd(3)];
+            let name = ["a", "b", "c", "a/b", "b/c", "c/a"][rnd(6)];
             let to = match rnd(dirs.len() + 1) {
                 0 => name.to_string(),
                 i => format!("{}/{name}", dirs[i - 1]),
             };
             let was = fs.next;
             // What can't be done there isn't.
-            let _ = match rnd(8) {
+            let what = rnd(9);
+            if let (0..5, Some((parent, _))) = (what, to.rsplit_once('/')) {
+                let _ = fs.mkdir_p(parent);
+            }
+            let _ = match what {
                 0 | 1 => fs.create(&to),
-                2 | 3 => fs.snapshot(&sub, &to).map(|()| of.extend([(was, id)])),
+                2 => fs.snapshot(&sub, &to).map(|()| of.extend([(was, id)])),
+                // With a subvolume again wherever its origin has one.
+                3 => fs.snapshot(&sub, &to).map(|()| {
+                    of.extend([(was, id)]);
+                    for p in fs.below(&to) {
+                        if fs.at[&p] == At::Stub {
+                            fs.rmdir(&p).and_then(|()| fs.create(&p)).unwrap();
+                        }
+                    }
+                }),
                 4 => fs.mkdir(&to),
                 5 | 6 => fs.rmdir(&dirs[rnd(dirs.len())]),
+                7 => fs.convert(&dirs[rnd(dirs.len())]),
                 _ if sub == "@" || to.starts_with(&format!("{sub}/")) => Ok(()),
                 _ if rnd(2) == 0 => fs.mv(&sub, &to),
                 _ => fs.delete(&sub),

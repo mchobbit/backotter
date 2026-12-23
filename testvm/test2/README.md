@@ -207,8 +207,13 @@ others are class-pending, and get a `class` row when it passes, or run themselve
 (`fanout:B2`) when it fails.
 
 **HoltTest2.** bko-holt keys as `code:CODE`, built or not.  A version-only holt
-change is carried; a change only to `holt.plan_visible` (commands.rs, commands/tests.rs,
-scenarios.rs, scenarios/*.rs) runs the
+change is carried, and so is one of comments and test code alone (`carry:same-code`,
+since 2026-12-23): CODE names a build, so it moves with every byte of holt/, but a
+release build then compiles the same program, except for the line numbers in panic
+messages.  `t2lib/rustcode.py` says what of a file it leaves out; whatever it can't read
+for sure counts, and so do the usage texts, by which the stick's scripts and BackShot1's
+choose options.  Beside a change of the program such files decide nothing.  A change only
+to `holt.plan_visible` (commands.rs, commands/tests.rs, scenarios.rs, scenarios/*.rs) runs the
 guests whose golden plan changed, their variants when the diff touches partition,
 assemble or close, and the degraded cells, and carries the rest (`carry:plan-diff`);
 before the plan diff is known (no blessed plan change, no gate:holt row at the

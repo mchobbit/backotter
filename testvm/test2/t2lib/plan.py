@@ -21,7 +21,7 @@ import time
 
 from . import AUDIT_LEDGER, DEFAULT_HOSTS, HARD, HOLT_SPEC, canonical, gate_hosts, parse_utc, sha256_hex, utc_now
 from . import bko_git as default_bko_git
-from . import carry, copies, estimates, keys, words
+from . import carry, copies, estimates, keys, rustcode, words
 from . import hosts as hosts_table
 from . import facts as factsmod
 
@@ -496,6 +496,8 @@ class Planner:
         self._named = None
         self._unmapped = {}
         self._golden = {}
+        self._unshipped = {}
+        self._crate = None
         self._changed = {}
         self._wt = {}
         self._gate_holt = None
@@ -2576,7 +2578,7 @@ class Planner:
             pc.reasons += [w for _, w in carried] + soft
             return
         if G == {"bin"} and carried and not soft:
-            order = ("carry:version-only", "carry:plan-diff", "carry:rustic-panel")
+            order = ("carry:version-only", "carry:same-code", "carry:plan-diff", "carry:rustic-panel")
             rule = min((r for r, _ in carried), key=lambda r: order.index(r) if r in order else 9)
             pc.status, pc.rule, pc.via = "carried", rule, P.get("id")
             pc.reasons += [w for _, w in carried]
@@ -2586,7 +2588,8 @@ class Planner:
         pc.reasons += soft[:2]
 
     def holt_code_rule(self, v):
-        """bko-holt's code changed: version-only (carried), plan-visible (R15) or all 116 (holt:code)."""
+        """bko-holt's code changed: nothing its program is made from or its version alone (carried),
+        plan-visible (R15) or all 116 (holt:code)."""
         P = v.P
         # R14: rows of a build that isn't CODE's (HoltTest1 runs, --holt-bin sets) count only
         # where equal, whatever the tree's diff says; so does any row when the set is a --holt-bin one.
@@ -2604,9 +2607,14 @@ class Planner:
         paths = carry.holt_code_paths(ch)
         if not paths:
             return self.holt_unknown(v, "holt's code digest changed, but no code path differs from its last PASS's tree")
+        same, whole = self.unshipped(full, dirty or {}, ch)
+        paths = [p for p in paths if p not in same]
         ok, bad = carry.version_only_files(
             paths, lambda p: carry.old_content(self.ctx.git, self.ctx.head, full, dirty or {}, p),
             self.ctx.git.worktree)
+        if ok and same:
+            return "carry", "carry:same-code", ("holt: comments and test code only" + (", and version lines" if paths else "") +
+                                                f" ({', '.join(sorted(same)[:4])}{' ...' if len(same) > 4 else ''})")
         if ok:
             return "carry", "carry:version-only", f"holt version lines only ({', '.join(paths)})"
         visible = self.cls["holt"].get("plan_visible", [])
@@ -2642,7 +2650,8 @@ class Planner:
                     return "due", "holt:variants", (f"{v.name}'s golden plan changed in "
                                                     f"{', '.join(sorted(set(base) & vst)) or 'stages unknown'}")
             return "carry", "carry:plan-diff", "plan-visible change; its golden plans are unchanged"
-        why = "holt code changed: " + ", ".join(paths[:4]) + (" ..." if len(paths) > 4 else "")
+        why = "holt code changed: " + ", ".join(paths[:4]) + (" ..." if len(paths) > 4 else "") + \
+            (f" (comments and tests count too: {whole})" if whole else "")
         if plain:
             r = self.holt_all(v, why)
             if mine is not None:
@@ -2654,6 +2663,24 @@ class Planner:
         if base is not None and (not base or set(base) & vst):
             return "due", "holt:variants", f"{v.name}'s golden plan changed in {', '.join(sorted(set(base) & vst)) or 'stages unknown'}"
         return "none", None, why + "; the variant's plans are unchanged"
+
+    def unshipped(self, commit, dirty, ch):
+        """({path: why} of CH, what differs under holt/ since a row's tree (COMMIT, DIRTY), that changes
+        nothing of bko-holt's program, why nothing can be left out or None): rustcode.py.  None is
+        named beside a change of the program outside plan_visible: every plain cell is due then (but
+        a +rescue one's rule asks about holt.rescue.protocol's files)."""
+        k = (commit, canonical(dirty))
+        if k not in self._unshipped:
+            if self._crate is None:
+                self._crate = rustcode.Crate(self.ctx.src.files(), self.ctx.src.read)
+            new, paths = self._crate, carry.holt_code_paths(ch)
+            old = rustcode.Crate((new.files - set(ch)) | {p for p, (was, _) in ch.items() if was}, lambda p: (
+                carry.old_content(self.ctx.git, self.ctx.head, commit, dirty, p) if p in ch else new.bytes(p)))
+            visible = self.cls["holt"].get("plan_visible", [])
+            asked = set(paths) & set((self.cls["holt"].get("rescue") or {}).get("protocol", ()))
+            enough = [] if asked else [p for p in paths if p not in visible]
+            self._unshipped[k] = rustcode.unshipped(old, new, paths, enough), new.whole
+        return self._unshipped[k]
 
     def has_golden(self, v):
         """Whether the corpus keeps v's own golden plan, GUEST/plan+VARIANT.txt (golden_plans.rs)."""

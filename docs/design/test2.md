@@ -39,7 +39,7 @@ A **cell** is one SticTest check, HoltTest guest (or guest plus variant), GuestT
 
 A cell is **due** when a scope rule selects it and it has no PASS at its current key. A changed cell that no rule selects is **soft-stale**. A soft-key change (a host update) runs the canaries and makes the other cells soft-stale. Soft-stale cells run only with `stale`, in SweepTest2, or two at a time beside a run with due cells.
 
-**Carried PASSes.** When a rebuild changes a binary but no scope rule selects its platform's cells, they keep their PASS, marked carried. That covers a version-only change (holt's Cargo.toml and Cargo.lock, as in 617c4de and 620ec60; restic's global.go), code the module map and plan diff show can't reach that platform, and DragonFly's rustic-bko rebuilt against an updated dragonfly6. Before an image ships a carried binary, that platform's cheapest cell runs once (est. ≤42 gm for all seven bko-holt platforms); after a version-only change, img-one.sh's `--version` checks suffice.
+**Carried PASSes.** When a rebuild changes a binary but no scope rule selects its platform's cells, they keep their PASS, marked carried. That covers a version-only change (holt's Cargo.toml and Cargo.lock, as in 617c4de and 620ec60; restic's global.go), holt's comments and test code (since 2026-12-23, `t2lib/rustcode.py`), code the module map and plan diff show can't reach that platform, and DragonFly's rustic-bko rebuilt against an updated dragonfly6. Before an image ships a carried binary, that platform's cheapest cell runs once (est. ≤42 gm for all seven bko-holt platforms); after a version-only change, img-one.sh's `--version` checks suffice.
 
 | The user says | What runs | When nothing changed |
 |---|---|---|

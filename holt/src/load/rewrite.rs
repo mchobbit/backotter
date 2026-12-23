@@ -1114,13 +1114,17 @@ impl Run<'_> {
 
     /// The text of the file at PATH in the target, its symlinks followed
     /// inside it (`resolve_in_target`); None if it isn't there or a link
-    /// leads out.
+    /// leads out.  Read for the checks only, so each byte that isn't UTF-8
+    /// (a Latin-1 title) is U+FFFD, as the log shows it (`Raw::shown`):
+    /// such a file is checked, not skipped (audit r2names-3, nit 9).
     fn read_confined(&self, path: &Path) -> Option<String> {
         let p = resolve_in_target(self.t, path).ok()??;
         if !is_file(&p) {
             return None;
         }
-        crate::bytes::read_to_string_bounded(&p, EDIT_MAX).ok()
+        crate::bytes::read_bounded(&p, EDIT_MAX)
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
     }
 
     /// PATH through F, written back in place and logged when F changed it;
@@ -4395,6 +4399,23 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         let mut run = run_at(&target);
         run.check_bls_paths(&from_ext4, &layout);
         assert!(run.errors.is_empty(), "{:?}", run.errors);
+        // A title in Latin-1 (not UTF-8): --check reads the entry still,
+        // and fails it (audit r2names-3, nit 9).
+        let latin = format!("{target}/boot/loader/entries/l.conf");
+        std::fs::write(
+            &latin,
+            b"title Fedora \xe4\nlinux /root/boot/vmlinuz-6.19\noptions root=UUID=x ro\n",
+        )
+        .unwrap();
+        std::fs::remove_file(format!("{target}/boot/loader/entries/f.conf")).unwrap();
+        let mut run = run_at(&target);
+        run.check_bls_paths(&c, &layout);
+        assert_eq!(run.errors.len(), 1, "{:?}", run.errors);
+        assert!(
+            run.errors[0].starts_with("/boot/loader/entries/l.conf: a boot entry still reads from inside the old btrfs's subvolumes: linux /root/boot/vmlinuz-6.19"),
+            "{:?}",
+            run.errors
+        );
     }
 
     /// A file that isn't UTF-8 comes back byte for byte but for the edit;

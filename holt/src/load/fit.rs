@@ -1494,9 +1494,10 @@ fn one_raw(v: &Value, t: &Target, by: By, strict: bool) -> Result<Outcome, Vec<P
     // Where the last partition may end: a GPT keeps the source's table
     // length, so its backup header and entries take the same room at the
     // new end; an MBR's last sector is the disk's.
-    let entry_sectors = (u(table, "entry_count").unwrap_or(128)
-        * u(table, "entry_size").unwrap_or(128))
-    .div_ceil(sector);
+    let entry_sectors = u(table, "entry_count")
+        .unwrap_or(128)
+        .saturating_mul(u(table, "entry_size").unwrap_or(128))
+        .div_ceil(sector);
     let tail = if gpt { 2 + entry_sectors } else { 1 };
     if total <= tail {
         return no(why(

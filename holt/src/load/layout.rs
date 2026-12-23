@@ -193,6 +193,55 @@ fn part(v: &Value, sector: u64) -> Option<Part> {
     })
 }
 
+/// The most a size or a place on a device may be in a layout, in bytes: 64
+/// PiB, past any device's, and little enough that a sum of a few of them, or
+/// a hundred of one, fits in 64 bits.
+const MOST_BYTES: u128 = 1 << 56;
+
+/// A size or a place X (a part of the dump's `storage`, inside what is
+/// named NAME) gives in bytes, sectors, blocks or extents that no device
+/// has, as said to the user: none of load's products and sums of them wraps
+/// where this is None.  UNITS: the sector and the extent size of what X is
+/// in.
+fn impossible_size(x: &Value, name: &str, units: (u64, u64)) -> Option<String> {
+    let kv = match x {
+        Value::Arr(a) => return a.iter().find_map(|x| impossible_size(x, name, units)),
+        Value::Obj(kv) => kv,
+        _ => return None,
+    };
+    let n = |k: &str| x.get_u64_lenient(k);
+    let name = x.get("name").and_then(Value::as_str).unwrap_or(name);
+    let (sector, extent) = (
+        n("logical_sector_size").unwrap_or(units.0),
+        n("extent_size_bytes").unwrap_or(units.1),
+    );
+    let block = n("block_size").unwrap_or(1);
+    let too_big = |k: &str| {
+        let each = match k {
+            "start_lba" | "end_lba" | "sectors" => sector,
+            "start_extent" | "extent_count" | "pe_count" => extent,
+            "blocks" | "ag_blocks" | "log_blocks" | "blocks_per_group" | "first_data_block"
+            | "reserved_blocks" | "reserved_gdt_blocks" | "stripe_unit" | "stripe_width"
+            | "log_stripe_unit" => block,
+            "inodes_per_group" => n("inode_size").unwrap_or(1),
+            "stripe_size" | "chunk_size" => 512,
+            "size" | "offset" | "bytes" | "block_size" | "inode_size" | "logical_sector_size"
+            | "provsize" => 1,
+            _ if k.ends_with("_bytes") => 1,
+            _ => return false,
+        };
+        n(k).is_some_and(|n| u128::from(n) * u128::from(each.max(1)) > MOST_BYTES)
+    };
+    if let Some((k, v)) = kv.iter().find(|(k, _)| too_big(k)) {
+        return Some(format!(
+            "{name}: the layout gives {k} {}, more than any device has: the dump misread it, or the layout file is damaged or was changed",
+            v.compact()
+        ));
+    }
+    kv.iter()
+        .find_map(|(_, x)| impossible_size(x, name, (sector, extent)))
+}
+
 /// The storage sections whose entries are block devices with partitions,
 /// in the order load walks them.
 const DEVICE_SECTIONS: [&str; 3] = ["disks", "md_arrays", "dm_devices"];
@@ -453,6 +502,13 @@ impl Layout {
         }
         if v.get("privileged").and_then(Value::as_bool) == Some(false) {
             return Err("the dump wasn't made as root, so it has udev's view of the disks only; dump again as root".into());
+        }
+        // (Not the mounts': a network filesystem may say it has any size.)
+        for sect in ["disks", "md_arrays", "dm_devices", "softraid_volumes", "lvm"] {
+            let x = v.at(&["storage", sect]);
+            if let Some(e) = x.and_then(|x| impossible_size(x, sect, (512, 1))) {
+                return Err(e);
+            }
         }
         let mut disks = Vec::new();
         for d in v
@@ -1302,6 +1358,51 @@ mod tests {
             e,
             "schema Some(9) isn't one this bko-holt knows (it reads schema 1)"
         );
+    }
+
+    /// A size or a place no device has is refused before anything is
+    /// computed from it; one at the limit isn't, nor a mount's.
+    #[test]
+    fn sizes_no_device_has_are_refused() {
+        let with = |storage: &str| {
+            let v = crate::json::parse(&sample::bios_mbr()).unwrap();
+            let mut v = Layout::from_json(v).unwrap().v;
+            let Value::Obj(kv) = crate::json::parse(storage).unwrap() else {
+                panic!("{storage}");
+            };
+            for (k, x) in kv {
+                v.at_mut(&["storage"]).unwrap().put(&k, x);
+            }
+            Layout::from_json(v).err()
+        };
+        let most = 1u64 << 56;
+        let part = |ss: u64, sectors: u64| {
+            format!(
+                r#"{{"disks": [{{"name": "vda", "logical_sector_size": {ss}, "partitions": [{{"name": "vda1", "number": 1, "type": "0x83", "start_lba": 1, "sectors": {sectors}}}]}}]}}"#
+            )
+        };
+        let vg = |n: u64| {
+            format!(
+                r#"{{"lvm": {{"volume_groups": [{{"name": "vg0", "extent_size_bytes": 4194304, "logical_volumes": [{{"name": "root", "segments": [{{"extent_count": {n}}}]}}]}}]}}}}"#
+            )
+        };
+        let fs = |blocks: u64| {
+            format!(
+                r#"{{"dm_devices": [{{"name": "dm-0", "content": {{"type": "xfs", "block_size": 4096, "log_blocks": "{blocks}"}}}}]}}"#
+            )
+        };
+        for (fine, not, says) in [
+            (part(512, most / 512), part(512, most / 512 + 1), "vda1: the layout gives sectors 140737488355329, "),
+            (part(4096, most / 4096), part(4096, most / 512), "vda1: the layout gives sectors "),
+            (vg(most >> 22), vg((most >> 22) + 1), "root: the layout gives extent_count "),
+            (fs(most / 4096), fs(u64::MAX), "dm-0: the layout gives log_blocks "),
+        ] {
+            assert_eq!(with(&fine), None);
+            let e = with(&not).unwrap();
+            assert!(e.starts_with(says) && e.contains("more than any device has"), "{e}");
+        }
+        let cloud = format!(r#"{{"mounts": [{{"target": "/mnt", "size_bytes": {}}}]}}"#, u64::MAX);
+        assert_eq!(with(&cloud), None);
     }
 
     #[test]

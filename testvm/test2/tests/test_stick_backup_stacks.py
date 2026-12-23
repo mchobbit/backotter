@@ -530,6 +530,9 @@ with open(os.path.join(t, "keys-seen"), "a") as f:
     f.write(json.dumps(contents) + "\n")
 base = {"format": "bko-holt-source", "action": "open", "closed": [], "close_problems": [], "degraded": [],
         "extra": [], "unmounted": [], "notes": [], "opened": []}
+if sc.get("cut"):
+    print(json.dumps(base)[:40], end="")
+    print("bko-holt: standard output: No space left on device (os error 28)", file=sys.stderr); sys.exit(1)
 if sc.get("refuse"):
     base.update(ok=False, refused=[sc["refuse"]])
     print(json.dumps(base)); sys.exit(1)
@@ -609,6 +612,11 @@ class Open(LibBase):
         r = self.open_it("")
         self.assertIn("REASON=/dev/vda2 wasn't shut down cleanly (its journal or log needs replaying); "
                       "boot the installed system and shut it down properly first", r.stdout)
+
+    def test_words_cut_short(self):
+        self.scenario(cut=True)
+        r = self.open_it("")
+        self.assertIn("REASON=bko-holt source open failed (exit 1): bko-holt: standard output: No space left on device", r.stdout)
 
     def test_refusal_without_a_dev(self):
         self.scenario(refuse={"code": "two_roots", "dev": None, "text": "want one installed system, found 2: a, b"})

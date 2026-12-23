@@ -28,7 +28,7 @@ use super::{
     plan,
 };
 use crate::json::{Obj, Value};
-use crate::sys::Sys;
+use crate::sys::{Aside, Sys};
 use std::io::{BufRead, Read, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -69,6 +69,19 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
     if let Some(path) = &c.write {
         return write_file(path, c.stdin.as_deref().unwrap_or(""), c.private).map(|()| Vec::new());
     }
+    let read = || {
+        Aside::new(|mut p: Box<dyn Read + Send>| {
+            let mut b = Vec::new();
+            let _ = p.read_to_end(&mut b);
+            b
+        })
+    };
+    let no_thread = |e| no_thread(&c.argv[0], &e);
+    let (feeder, out_r, err_r) = (
+        feed(c).map_err(no_thread)?,
+        read().map_err(no_thread)?,
+        read().map_err(no_thread)?,
+    );
     // A SIGTERM or SIGHUP to bko-holt from here on waits for the command
     // (crate::sys::catch_term_signals): passed on to it, then its masters
     // ended, then bko-holt dies of it (`term_stop`).
@@ -101,18 +114,9 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
             return Err(format!("{}: {e}", c.argv[0]));
         }
     };
-    let feeder = feed(c, &mut child.child);
-    let read = |p: Option<Box<dyn Read + Send>>| {
-        std::thread::spawn(move || {
-            let mut b = Vec::new();
-            if let Some(mut p) = p {
-                let _ = p.read_to_end(&mut b);
-            }
-            b
-        })
-    };
-    let out_r = read(child.child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
-    let err_r = read(child.child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let feeder = feeder.map(|f| f.with(child.child.stdin.take()));
+    let out_r = out_r.with(child.child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
+    let err_r = err_r.with(child.child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>));
     let waited = wait_passing_term(&mut child.child);
     // Stopped: bko-holt dies here, its output unread (an orphan of the
     // command's may hold its pipes).
@@ -120,8 +124,8 @@ fn run_cmd(c: &Cmd, log: &mut Option<std::fs::File>, sys: &Sys) -> Result<Vec<St
     let status = waited.map_err(|e| format!("{}: {e}", c.argv[0]))?;
     let out = std::process::Output {
         status,
-        stdout: out_r.join().unwrap_or_default(),
-        stderr: err_r.join().unwrap_or_default(),
+        stdout: out_r.join().ok().flatten().unwrap_or_default(),
+        stderr: err_r.join().ok().flatten().unwrap_or_default(),
     };
     let unfed = fed_error(feeder);
     log_line(log, &String::from_utf8_lossy(&out.stdout));
@@ -151,9 +155,14 @@ fn by_shell(argv: &[String]) -> bool {
         .any(|a| matches!(a.as_str(), "sh" | "bash" | "/bin/sh" | "/bin/bash"))
 }
 
-/// `run_cmd`'s command, killed when a panic unwinds past it (a thread the
-/// system refuses, say): std would leave it running, and a rerun mustn't
-/// meet a second archiver on the tree.  Under --json the panic hook does it
+/// Why PROG wasn't started: E, the system refused a thread for its pipes.
+fn no_thread(prog: &str, e: &std::io::Error) -> String {
+    format!("{prog}: not started, no thread for it: {e}")
+}
+
+/// `run_cmd`'s command, killed when a panic unwinds past it: std would
+/// leave it running, and a rerun mustn't meet a second archiver on the
+/// tree.  Under --json the panic hook does it
 /// (`arm`), to its whole process group; here the command shares load's, so
 /// of a SHELL command only the shell goes, and the operator is told.
 struct Running {
@@ -566,13 +575,12 @@ fn logged_shell(c: &Cmd) -> String {
 /// error (true); None at the end of that stream.
 type Piece = (bool, Option<Vec<u8>>);
 
-/// Reads R a line at a time into TX, then says it ended.
+/// Reads what it is given a line at a time into TX, then says it ended.
 fn reader<R: Read + Send + 'static>(
-    r: R,
     is_err: bool,
     tx: std::sync::mpsc::Sender<Piece>,
-) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || {
+) -> std::io::Result<Aside<R, ()>> {
+    Aside::new(move |r: R| {
         let mut r = std::io::BufReader::new(r);
         loop {
             let mut buf = Vec::new();
@@ -589,26 +597,26 @@ fn reader<R: Read + Send + 'static>(
     })
 }
 
-/// C's input written to CHILD on a thread of its own, beside the reading:
-/// a child that writes much before it reads can't stall the two, and one
-/// that exits before reading it all still has its exit and output seen.
+/// C's input written to the child on a thread of its own, beside the
+/// reading: a child that writes much before it reads can't stall the two,
+/// and one that exits before reading it all still has its exit and output
+/// seen.
 fn feed(
     c: &Cmd,
-    child: &mut std::process::Child,
-) -> Option<std::thread::JoinHandle<std::io::Result<()>>> {
-    let (Some(input), Some(mut pipe)) = (c.stdin.clone(), child.stdin.take()) else {
-        return None;
+) -> std::io::Result<Option<Aside<std::process::ChildStdin, std::io::Result<()>>>> {
+    let Some(input) = c.stdin.clone() else {
+        return Ok(None);
     };
-    Some(std::thread::spawn(move || pipe.write_all(input.as_bytes())))
+    Aside::new(move |mut pipe: std::process::ChildStdin| pipe.write_all(input.as_bytes())).map(Some)
 }
 
 /// How FEEDER's writing failed, if it did.
 fn fed_error(
-    feeder: Option<std::thread::JoinHandle<std::io::Result<()>>>,
+    feeder: Option<std::thread::JoinHandle<Option<std::io::Result<()>>>>,
 ) -> Option<std::io::Error> {
     feeder.and_then(|f| {
         f.join()
-            .unwrap_or_else(|_| Err(std::io::Error::other("its writer panicked")))
+            .unwrap_or_else(|_| Some(Err(std::io::Error::other("its writer panicked"))))?
             .err()
     })
 }
@@ -665,6 +673,11 @@ fn run_cmd_json_out(
             .map_err(StepFail::of_text);
     }
     let prog = &c.argv[0];
+    let no_thread = |e| StepFail::of_text(no_thread(prog, &e));
+    let (tx, rx) = std::sync::mpsc::channel::<Piece>();
+    let feeder = feed(c).map_err(no_thread)?;
+    let out_r = reader(false, tx.clone()).map_err(no_thread)?;
+    let err_r = reader(true, tx).map_err(no_thread)?;
     // An sftp repository's ssh masters ended when it is done, however
     // (crate::sftp::Masters): dropped after the wait below.
     let masters = crate::sftp::Masters::for_env(&c.env);
@@ -708,16 +721,8 @@ fn run_cmd_json_out(
     // group, or the child alone when it is in load's.
     let target = if own_group { -pgid } else { pgid };
     hook::note(|h| h.child = (pgid > 0).then_some(target));
-    let feeder = feed(c, &mut child);
-    let (tx, rx) = std::sync::mpsc::channel::<Piece>();
-    let mut readers = Vec::new();
-    if let Some(o) = child.stdout.take() {
-        readers.push(reader(o, false, tx.clone()));
-    }
-    if let Some(e) = child.stderr.take() {
-        readers.push(reader(e, true, tx.clone()));
-    }
-    drop(tx);
+    let feeder = feeder.map(|f| f.with(child.stdin.take()));
+    let readers = [out_r.with(child.stdout.take()), err_r.with(child.stderr.take())];
     let stage = at.stage.name();
     let mut open = readers.len();
     // Standard output's lines in order, each marked when it is one of the
@@ -7346,6 +7351,68 @@ mod tests {
                 (Some(101), Some(false))
             );
         }
+    }
+
+    /// A thread the system refuses (here: a stack bigger than any address
+    /// space, set for a child of the test's own) is the command's error,
+    /// not a panic, and the command wasn't started.
+    #[test]
+    fn a_refused_thread_is_an_error() {
+        const CHILD: &str = "BKO_HOLT_TEST_NO_THREADS";
+        let Some(mark) = std::env::var_os(CHILD) else {
+            let t = Tree::new("load-exec-no-threads");
+            let mark = t.p("/started");
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "load::exec::tests::a_refused_thread_is_an_error",
+                    "--nocapture",
+                    "--test-threads",
+                    "1",
+                ])
+                .env(CHILD, &mark)
+                .env("RUST_MIN_STACK", (1u64 << 50).to_string())
+                .stdin(Stdio::null())
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(
+                out.status.success() && text.contains("NO-THREADS-OK"),
+                "{text}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!mark.exists());
+            return;
+        };
+        use crate::source::host::{Host, RealHost};
+        use crate::sys::Runner;
+        assert!(std::thread::Builder::new().spawn(|| ()).is_err());
+        let mark = mark.to_string_lossy().into_owned();
+        let argv = ["touch", mark.as_str()];
+        let said = "touch: not started, no thread for it: ";
+        for c in [Cmd::new(&argv), Cmd::new(&argv).input("its input".into())] {
+            let e = run_cmd(&c, &mut None, &Sys::host()).unwrap_err();
+            assert!(e.starts_with(said), "{e}");
+            let e = json_step(&c, &Sys::host()).unwrap_err();
+            assert!(e.text.starts_with(said), "{}", e.text);
+        }
+        let argv = argv.map(str::to_string);
+        let Err(crate::luksfetch::DumpFailed::Fetch { why, .. }) =
+            crate::luksfetch::run_dump(&argv, &[], 64, true, false)
+        else {
+            panic!("the archiver ran");
+        };
+        assert!(why.starts_with("touch wasn't started: no thread for it: "), "{why}");
+        let host = RealHost {
+            log_path: "/dev/null".into(),
+        };
+        let o = host.run(&["touch", &mark]);
+        assert!(!o.ok() && o.stderr.starts_with(said), "{}", o.stderr);
+        let r = crate::sys::RealRunner {
+            timeout: Duration::from_secs(5),
+        };
+        assert_eq!(r.run("touch", &[&mark]), None);
+        println!("NO-THREADS-OK");
     }
 
     /// The progress events' wait: a second for the command's first hour,

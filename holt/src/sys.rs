@@ -181,6 +181,16 @@ impl RealRunner {
     /// Standard output, and its exit status (None: it couldn't run, or ran
     /// out of time).
     fn exec_full(&self, exe: &Path, args: &[&str]) -> Option<(String, std::process::ExitStatus)> {
+        // Read stdout on a thread so a chatty command can't block on a full
+        // pipe while we wait for it, capped so a runaway tool cannot OOM:
+        // a byte past the cap, so output cut short is known as such.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = Aside::new(move |stdout: std::process::ChildStdout| {
+            let mut buf = Vec::new();
+            let _ = stdout.take(MAX_STDOUT + 1).read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        })
+        .ok()?;
         let mut child = Command::new(exe)
             .args(args)
             .env("PATH", SYSTEM_PATH)
@@ -190,16 +200,7 @@ impl RealRunner {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        // Read stdout on a thread so a chatty command can't block on a full
-        // pipe while we wait for it, capped so a runaway tool cannot OOM:
-        // a byte past the cap, so output cut short is known as such.
-        let stdout = child.stdout.take()?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.take(MAX_STDOUT + 1).read_to_end(&mut buf);
-            let _ = tx.send(buf);
-        });
+        reader.with(child.stdout.take());
         let start = Instant::now();
         let status = loop {
             match child.try_wait() {
@@ -235,6 +236,32 @@ impl RealRunner {
             return None;
         }
         Some((String::from_utf8_lossy(&out).into_owned(), st))
+    }
+}
+
+/// A thread for one end of a command's pipe, started before the command:
+/// a thread the system refuses (no memory, a limit on processes) is then an
+/// error with nothing running yet, where `std::thread::spawn` would panic
+/// and leave the command to itself.
+pub(crate) struct Aside<P, R> {
+    pipe: std::sync::mpsc::Sender<P>,
+    thread: std::thread::JoinHandle<Option<R>>,
+}
+
+impl<P: Send + 'static, R: Send + 'static> Aside<P, R> {
+    /// A thread that waits for the pipe WORK is for.
+    pub(crate) fn new(work: impl FnOnce(P) -> R + Send + 'static) -> std::io::Result<Self> {
+        let (pipe, theirs) = std::sync::mpsc::channel();
+        let thread = std::thread::Builder::new().spawn(move || theirs.recv().ok().map(work))?;
+        Ok(Self { pipe, thread })
+    }
+
+    /// Gives it PIPE; its result is None without one.
+    pub(crate) fn with(self, pipe: Option<P>) -> std::thread::JoinHandle<Option<R>> {
+        if let Some(p) = pipe {
+            let _ = self.pipe.send(p);
+        }
+        self.thread
     }
 }
 

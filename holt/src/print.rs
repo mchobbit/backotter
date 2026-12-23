@@ -15,8 +15,13 @@ static LOST: OnceLock<std::io::Error> = OnceLock::new();
 #[doc(hidden)]
 pub fn to_stdout(text: Arguments<'_>) {
     if let Err(e) = std::io::stdout().lock().write_fmt(text) {
-        let _ = LOST.set(e);
+        keep(e);
     }
+}
+
+/// E, a write to standard output that failed: `lost` tells it.
+pub fn keep(e: std::io::Error) {
+    let _ = LOST.set(e);
 }
 
 #[doc(hidden)]
@@ -25,12 +30,12 @@ pub fn to_stderr(text: Arguments<'_>) {
     let _ = std::io::stderr().lock().write_fmt(text);
 }
 
-/// Why standard output didn't take everything `print!` and `println!` gave
-/// it, if it didn't: for a program's end, as it writes out what is still
-/// buffered.
+/// Why standard output didn't take everything written to it (`print!`,
+/// `println!`, a JSON document, a dump), if it didn't: for a program's end,
+/// as it writes out what is still buffered.
 pub fn lost() -> Option<&'static std::io::Error> {
     if let Err(e) = std::io::stdout().lock().flush() {
-        let _ = LOST.set(e);
+        keep(e);
     }
     LOST.get()
 }

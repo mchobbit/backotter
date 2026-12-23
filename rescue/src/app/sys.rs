@@ -941,12 +941,13 @@ pub fn reachable(host: &str, port: u16, ms: u64) -> bool {
     use std::net::{TcpStream, ToSocketAddrs};
     let (tx, rx) = std::sync::mpsc::channel();
     let h = host.to_string();
-    std::thread::spawn(move || {
+    let looking = std::thread::Builder::new().spawn(move || {
         let addrs: Vec<_> = (h.as_str(), port).to_socket_addrs().map(|a| a.collect()).unwrap_or_default();
         let ok = addrs.iter().any(|a| TcpStream::connect_timeout(a, Duration::from_millis(ms.max(100))).is_ok());
         let _ = tx.send(ok);
     });
-    rx.recv_timeout(Duration::from_millis(ms.saturating_mul(2).max(500))).unwrap_or(false)
+    // (No thread to be had: not known to answer.)
+    looking.is_ok() && rx.recv_timeout(Duration::from_millis(ms.saturating_mul(2).max(500))).unwrap_or(false)
 }
 
 /// Overwrites PATH with zeros to its length, then unlinks it

@@ -13371,11 +13371,17 @@ impl Builder<'_> {
     /// kernels alike; an rpm list has some of them even where its kernel
     /// flavour is one an old dump didn't record (openSUSE's
     /// kernel-default-base, EL's kernel-64k-core, Mageia's
-    /// kernel-linus-latest).  Left out: PCLinuxOS and Qubes OS, and a dump
-    /// that has `boot.package_db`.  ostree and transactional-update systems
-    /// take their own boot stage, which remakes no initramfs.
+    /// kernel-linus-latest).  Left out: PCLinuxOS and Qubes OS, a dump that
+    /// has `boot.package_db`, and an empty list load gave dracut (layout.rs,
+    /// `dracut_for_an_empty_list`; the user, 2026-12-22): that one names no
+    /// other package manager's packages and is planned, with a note.  ostree
+    /// and transactional-update systems take their own boot stage, which
+    /// remakes no initramfs.
     fn foreign_package_list(&self) -> Option<String> {
-        if self.layout.v.at(&["boot", "package_db"]).is_some() {
+        use super::layout::ASSUMED;
+        if self.layout.v.at(&["boot", "package_db"]).is_some()
+            || self.layout.v.at(&["boot", "initramfs", ASSUMED]).is_some()
+        {
             return None;
         }
         let id = self.layout.str_at(&["os", "id"])?;

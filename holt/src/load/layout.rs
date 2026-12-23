@@ -646,8 +646,10 @@ pub(crate) const ASSUMED: &str = "assumed";
 
 /// An older dump whose `rpm -qa` failed has an empty package list and so no
 /// initramfs generator: dracut, on the systems whose own it is (the user,
-/// 2026-12-22).  A newer dump has no list then, and has looked for dracut's
-/// program itself.
+/// 2026-12-22).  So has one that read an empty dpkg database before rpm's,
+/// which it doesn't tell apart.  Nothing is assumed where the source had an
+/// update-initramfs (commands.rs, `foreign_package_list`, refuses that).  A
+/// newer dump has no list then, and has looked for dracut's program itself.
 fn dracut_for_an_empty_list(v: &mut Value) {
     let empty = matches!(v.at(&["boot", "packages"]), Some(Value::Obj(o)) if o.is_empty());
     let rpm = v

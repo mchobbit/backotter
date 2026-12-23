@@ -1075,6 +1075,10 @@ fn nixos_with_a_stray_rpm_database() {
 fn older_dump_with_an_empty_package_list() {
     let old = |mut v: Value| {
         let boot = v.at_mut(&["boot"]).unwrap();
+        // An older dump doesn't say which database its list came from.
+        if let Value::Obj(o) = &mut *boot {
+            o.retain(|(k, _)| k != "package_db");
+        }
         boot.put("packages", crate::json::Obj::new());
         boot.at_mut(&["initramfs"])
             .unwrap()

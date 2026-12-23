@@ -835,9 +835,9 @@ pub(crate) const PACKAGES: &[&str] = &[
 /// The names of PACKAGES an rpm database of Fedora and its rebuilds,
 /// openSUSE or Mageia lists, and neither dpkg's nor pacman's on such a
 /// system: its GRUB 2, shim, SELinux policy, bootloader-utils, dracut and
-/// kernels.  Every rpm list of those has some; a list with none came from
-/// another package manager (r2bugreport-4, load::commands'
-/// `foreign_package_list`).
+/// kernels.  Every rpm list of those has some; a list of other names alone
+/// came from another package manager (r2bugreport-4, load::commands'
+/// `foreign_package_list`), and an empty one says nothing.
 pub(crate) const RPM_FAMILY_PACKAGES: &[&str] = &[
     "grub2",
     "grub2-common",

@@ -20509,8 +20509,9 @@ fn an_old_dumps_foreign_package_list_is_refused() {
     ] {
         let v = read(g);
         assert_eq!(why(&v), Vec::<String>::new(), "{g}");
-        // dpkg's list on Fedora (empty), or pacman's (Arch's names): none
-        // of rpm's.
+        // No name, under a generator still named (no dump wrote that: the
+        // next test has the empty list as they did), or pacman's (Arch's
+        // names): none of rpm's.
         for foreign in [&[][..], &["grub", "linux", "mkinitcpio", "e2fsprogs"][..]] {
             let w = why(&with(&v, foreign));
             assert_eq!(w.len(), 1, "{g} {foreign:?}: {w:?}");
@@ -20560,6 +20561,125 @@ fn an_old_dumps_foreign_package_list_is_refused() {
     for g in ["pclinuxos", "kinoite44", "microos"] {
         let v = read(g);
         assert_eq!(why(&with(&v, &[])), Vec::<String>::new(), "{g}");
+    }
+}
+
+/// 06.4 (the user, 2026-12-22) for the dumps r2bugreport-4 guards: an old
+/// dump (no `boot.package_db`) whose package list is empty, because `rpm -qa`
+/// failed or an empty dpkg database was read before rpm's, plans as with its
+/// list, with dracut assumed and a note that says so.  Still refused, with
+/// nothing assumed: the empty list of a source that had an update-initramfs
+/// (Debian's tool would remake the images), another package manager's names
+/// with the generator they gave, and a new dump that couldn't read rpm's
+/// database and found no generator's program.
+#[test]
+fn an_old_dumps_empty_package_list_gets_dracut() {
+    const NOTE: &str = "WARNING: the backup's package list is empty: the initramfs is made again with dracut, this system's own tool; if the source had no dracut, the boot stage fails";
+    const FOREIGN: &str = "the dump's package list (boot.packages) has none of the packages ";
+    let plan = |v: &Value| built_from(&v.compact(), &[]);
+    let stages = |b: &Built| {
+        b.stages
+            .iter()
+            .map(|(s, c)| format!("{s:?}\n{}", text(c)))
+            .collect::<Vec<_>>()
+    };
+    let sorted = |mut n: Vec<String>| {
+        n.sort();
+        n
+    };
+    // V's dump as one of then with the package names NAMES, which gave it
+    // GENERATOR; its loader is known without a package.
+    let old = |v: &Value, names: &[&str], generator: Option<&str>| {
+        let mut v = v.clone();
+        let mut list = crate::json::Obj::new();
+        for n in names {
+            list = list.set(n, "1-1");
+        }
+        let boot = v.at_mut(&["boot"]).unwrap();
+        if let Value::Obj(o) = &mut *boot {
+            o.retain(|(k, _)| k != "package_db");
+        }
+        boot.put("packages", list.build());
+        boot.at_mut(&["initramfs"])
+            .unwrap()
+            .put("generator", generator.map_or(Value::Null, Value::from));
+        boot.at_mut(&["loader"])
+            .unwrap()
+            .put("package", Value::Null);
+        v
+    };
+    for g in [
+        "fedora44-uefi",
+        "rocky10",
+        "leap16",
+        "tumbleweed",
+        "mageia10",
+    ] {
+        let v = corpus_value(g);
+        let listed = plan(&v);
+        assert_eq!(listed.problems, Vec::<String>::new(), "{g}");
+        assert!(
+            text(listed.stage(Stage::Boot)).contains("dracut --force"),
+            "{g}"
+        );
+        let mut notes = listed.notes.clone();
+        notes.push(NOTE.to_string());
+
+        let empty = old(&v, &[], None);
+        // The same from a dump that has `package_db`, made before a failed
+        // `rpm -qa` left the list out.
+        let mut with_db = empty.clone();
+        with_db.at_mut(&["boot"]).unwrap().put("package_db", "rpm");
+        for (what, v) in [("old", &empty), ("with package_db", &with_db)] {
+            let b = plan(v);
+            assert_eq!(b.problems, Vec::<String>::new(), "{g}, {what}");
+            assert_eq!(stages(&b), stages(&listed), "{g}, {what}");
+            assert_eq!(
+                sorted(b.notes.clone()),
+                sorted(notes.clone()),
+                "{g}, {what}"
+            );
+        }
+
+        let refused = |v: &Value, why: &str| {
+            let b = plan(v);
+            assert_eq!(b.problems.len(), 1, "{g}: {:?}", b.problems);
+            assert!(b.problems[0].contains(why), "{g}: {:?}", b.problems);
+            assert!(!b.notes.iter().any(|n| n == NOTE), "{g}: {:?}", b.notes);
+            let boot = text(b.stage(Stage::Boot));
+            for tool in ["dracut --force", "update-initramfs", "mkinitcpio"] {
+                assert!(!boot.contains(tool), "{g}, {why}: {tool} in {boot}");
+            }
+        };
+        let mut debians_tool = empty.clone();
+        debians_tool
+            .at_mut(&["boot", "initramfs"])
+            .unwrap()
+            .put("update_initramfs", true);
+        refused(&debians_tool, FOREIGN);
+        for (names, generator) in [
+            (&["e2fsprogs"][..], None),
+            (
+                &["grub-common", "initramfs-tools", "linux-image-amd64"][..],
+                Some("initramfs-tools"),
+            ),
+            (
+                &["grub", "linux", "mkinitcpio", "e2fsprogs"][..],
+                Some("mkinitcpio"),
+            ),
+        ] {
+            refused(&old(&v, names, generator), FOREIGN);
+        }
+        let mut unread = with_db.clone();
+        let boot = unread.at_mut(&["boot"]).unwrap();
+        if let Value::Obj(o) = &mut *boot {
+            o.retain(|(k, _)| k != "packages");
+        }
+        boot.put("packages_error", "`rpm -qa` failed");
+        refused(
+            &unread,
+            "(the dump couldn't read the package list: `rpm -qa` failed)",
+        );
     }
 }
 

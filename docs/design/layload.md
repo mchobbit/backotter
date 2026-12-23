@@ -522,7 +522,10 @@ efivarfs bound in):
      (`boot.initramfs.update_initramfs`), otherwise the plan has a problem.
      An older dump whose package list is empty (rpm had failed) gets
      dracut, with a note, on the systems with rpm whose own tool it is
-     (`RPM_DRACUT`; the user, 2026-12-22), not on PCLinuxOS.
+     (`RPM_DRACUT`; the user, 2026-12-22), not on PCLinuxOS.  A list of
+     names no rpm database of its system has (dpkg's or pacman's, read in
+     its place) is a problem, and so is an empty one whose source had an
+     update-initramfs (`foreign_package_list`).
      With RESUME unset or `auto` and a swap device, the resume device a
      restored image's resume hook had picked (its `zz-resume-auto`) goes
      in conf.d while it runs (`UPDATE_INITRAMFS_RESUME`).  With a swap in

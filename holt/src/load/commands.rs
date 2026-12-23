@@ -3965,8 +3965,7 @@ impl Builder<'_> {
             let node_name = crate::sys::dm_escaped(&open_as);
             // `/dev/mapper/NAME` and cryptsetup's argv: one path word, never
             // an option (ext-audit 002, 005).  Nothing in the plan names it.
-            // One too long once escaped, cryptsetup refuses.
-            if !crate::sys::safe_dev_name(&open_as) || node_name.len() > 127 {
+            if !crate::sys::safe_dev_name(&open_as) {
                 self.problems.push(format!(
                     "LUKS device {name}: {open_as:?} can't be its name under /dev/mapper (empty, . or .., a / or control character, a leading -, or over 127 bytes)"
                 ));
@@ -4719,6 +4718,13 @@ impl Builder<'_> {
                 return;
             }
             self.problems.push(format!("{name}: {under} doesn't hold a LUKS header in the dump (plain dm-crypt isn't supported)"));
+            return;
+        }
+        // Said here, not by cryptsetup after the wipe.
+        if !crate::sys::safe_luks_name(&open_as) {
+            self.problems.push(format!(
+                "LUKS device {name}: {open_as:?} can't be its name under /dev/mapper: cryptsetup refuses a name that is too long with its special characters written as \\xNN, or has only some of them written so"
+            ));
             return;
         }
         // The dump kept this header (crate::luksheader): written back, not

@@ -11,7 +11,7 @@ use super::parse::{self, Dev, norm_uuid};
 use super::state::{State, Step};
 use crate::json::{Obj, Value};
 use crate::parttable::{TRIGGER, Unshown};
-use crate::sys::{dm_escaped, safe_dev_name};
+use crate::sys::{dm_escaped, safe_dev_name, safe_luks_name};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -4202,7 +4202,7 @@ impl<'a> Opener<'a> {
                 || dev
                     .strip_prefix("/dev/md")
                     .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-            if ok {
+            if ok && !dev.contains('\u{fffd}') {
                 self.names_md.insert(norm_uuid(&uuid), dev);
             } else {
                 self.note(format!(
@@ -4226,7 +4226,7 @@ impl<'a> Opener<'a> {
             if d.fstype != "crypto_LUKS" {
                 continue;
             }
-            if safe_dev_name(&e.name) {
+            if Self::usable(&e.name) {
                 self.names_luks.insert(norm_uuid(&d.uuid), e.name.clone());
             } else {
                 self.note(format!(
@@ -4247,6 +4247,13 @@ impl<'a> Opener<'a> {
         Ok(md || luks)
     }
 
+    /// Whether the installed system's NAME for a LUKS volume's mapping is
+    /// one to open it under.  One that isn't all UTF-8 (U+FFFD,
+    /// `Host::read`) isn't known here.
+    fn usable(name: &str) -> bool {
+        safe_luks_name(name) && !name.contains('\u{fffd}')
+    }
+
     /// The names the kernel command lines give the LUKS volumes that
     /// CRYPTTAB doesn't name, for `names_luks`; one with none is left as
     /// `luks-UUID`.  A volume's UUID tells it here as there, so a line with
@@ -4264,7 +4271,7 @@ impl<'a> Opener<'a> {
         let by_uuid = |texts: &[String], uuid: &str| {
             texts
                 .iter()
-                .find_map(|t| parse::cmdline_luks_name(t, uuid).filter(|n| safe_dev_name(n)))
+                .find_map(|t| parse::cmdline_luks_name(t, uuid).filter(|n| Self::usable(n)))
         };
         let mut texts = self.own_boot_texts(&alt);
         let limine = self.read_in(&alt, "etc/default/limine");

@@ -2191,6 +2191,48 @@ fn md_and_luks_names_are_device_names() {
     assert!(refused(&built_from(&j, &[]), "LUKS device dm-0"));
 }
 
+/// A crypttab name cryptsetup doesn't open a container under is a problem of
+/// the plan (the source had it open by hand, or under another): its `open`
+/// would fail after the wipe.  One as long that it takes isn't.
+#[test]
+fn a_luks_name_cryptsetup_refuses_is_a_problem() {
+    let luks = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/corpus/elementary8-luks/src.json"
+    ))
+    .unwrap();
+    let named = |name: &str| {
+        let json = name.replace('\\', r"\\");
+        built_from(
+            &swapped(
+                &luks,
+                r#""name": "cryptdata""#,
+                &format!(r#""name": "{json}""#),
+            ),
+            &[],
+        )
+    };
+    // The first is 26 bytes, and 104 once escaped.
+    for bad in ["\u{437}".repeat(13).as_str(), r"a\x20b(c)"] {
+        let b = named(bad);
+        assert!(
+            matches!(b.problems.as_slice(), [p] if p.starts_with(&format!(
+                "LUKS device dm-0: {bad:?} can't be its name under /dev/mapper: cryptsetup refuses "
+            ))),
+            "{bad}: {:?}",
+            b.problems
+        );
+        let t = text(b.stage(Stage::Assemble));
+        assert!(!t.contains("cryptsetup "), "{bad}: {t}");
+    }
+    for good in ["d".repeat(127), format!("{}(1)", "d".repeat(83))] {
+        let b = named(&good);
+        assert!(b.problems.is_empty(), "{good}: {:?}", b.problems);
+        let opens = |c: &Cmd| c.argv[..2] == ["cryptsetup", "open"] && c.argv.last() == Some(&good);
+        assert!(b.stage(Stage::Assemble).iter().any(opens), "{good}");
+    }
+}
+
 /// A crypttab name with a byte device-mapper writes as `\xNN` (a letter
 /// beyond ASCII, a parenthesis): cryptsetup is given crypttab's name, and
 /// what is made, mounted and looked for under /dev/mapper is the node it

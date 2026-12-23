@@ -1152,6 +1152,87 @@ fn a_crypttab_name_device_mapper_escapes_opens_and_closes() {
     }
 }
 
+/// A name of crypttab's, or of the kernel command line's, that cryptsetup
+/// doesn't open a container under (the installed system never did either):
+/// passed over, and the container stays open as luks-UUID.
+#[test]
+fn a_mapping_name_cryptsetup_refuses_is_passed_over() {
+    // 26 bytes, and 104 once escaped.
+    let long = "\u{437}".repeat(13);
+    for (name, why) in [
+        (long.as_str(), "Mangled form of the UUID too long for"),
+        (
+            r"a\x20b(c)",
+            "contains mixed mangled and unmangled characters",
+        ),
+    ] {
+        let tab = format!("{name} UUID={L1} none luks\n");
+        let entry = format!("options rd.luks.name={L1}={name} root=/dev/mapper/vg0-root rw\n");
+        for (tab, entry) in [(tab.as_str(), ""), ("", entry.as_str())] {
+            let f = luks_lvm()
+                .content("/dev/mapper/vg0-root", &[("etc/crypttab", tab)])
+                .content("/dev/vda1", &[("loader/entries/arch.conf", entry)])
+                .words(&["cryptsetup", "open", name], Out::fail(1, why));
+            let (c, v) = open(&f, &opts(&["QM001"], &[("any", "/run/k")]));
+            ok_or_show(c, &v, &f);
+            assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/mapper/vg0-root"));
+            assert!(f.called(&format!("/dev/vda3 luks-{L1}")));
+            assert!(!f.called(&format!("/dev/vda3 {name}")));
+            let noted = v.get_arr("notes").unwrap().iter().any(|n| {
+                n.as_str()
+                    == Some(&format!(
+                        "crypttab names a mapping {name:?}, which can't be used"
+                    ))
+            });
+            assert_eq!(noted, !tab.is_empty(), "{}", v.pretty());
+            let (c, d) = super::close(&f, STATE);
+            assert_eq!(c, 0, "{name}: {}", d.pretty());
+            all_closed(&f, &["/dev/vda"]);
+        }
+    }
+}
+
+/// The installed system's crypttab and mdadm.conf are read though a byte in
+/// them isn't UTF-8: a Latin-1 comment costs no line, and a name that has
+/// one is passed over.
+#[test]
+fn a_latin_1_byte_costs_no_line_of_crypttab_or_mdadm_conf() {
+    let t = crate::testutil::Tree::new("source-latin1");
+    let real = super::host::RealHost {
+        log_path: t.p("/log").to_string_lossy().into_owned(),
+    };
+    let read = |parts: &[&[u8]]| {
+        t.file("/f", parts.concat());
+        real.read(&t.p("/f").to_string_lossy()).expect("not read")
+    };
+    let noted = |v: &Value, note: &str| {
+        let mut notes = v.get_arr("notes").unwrap().iter();
+        notes.any(|n| n.as_str() == Some(note))
+    };
+    for (name, used) in [(&b"dm_crypt-0"[..], true), (b"donn\xe9es", false)] {
+        let end = b" none luks # \xe0 garder\n";
+        let tab = read(&[b"# cl\xe9 USB\n", name, b" UUID=", L1.as_bytes(), end]);
+        let f = luks_lvm().content("/dev/mapper/vg0-root", &[("etc/crypttab", &tab)]);
+        let (c, v) = open(&f, &opts(&["QM001"], &[("any", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(f.called("/dev/vda3 dm_crypt-0"), used, "{tab}");
+        let note = "crypttab names a mapping \"donn\u{fffd}es\", which can't be used";
+        assert_eq!(noted(&v, note), !used, "{}", v.pretty());
+    }
+    for (name, used) in [(&b"/dev/md0"[..], true), (b"/dev/md/donn\xe9es", false)] {
+        let end = b" UUID=aaaaaaaa:bbbbbbbb:cccccccc:dddddddd\n";
+        let conf = read(&[b"# cl\xe9 USB\nARRAY ", name, end]);
+        let f = md_fake(&[("/dev/vda1", 40), ("/dev/vdb1", 40)], 2, Out::text(""))
+            .content("/dev/md127", &[("etc/mdadm/mdadm.conf", &conf)])
+            .real("/dev/md0", "/dev/md127");
+        let (c, v) = open(&f, &opts(&["vda", "vdb"], &[]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(f.called("--run /dev/md0 "), used, "{conf}");
+        let note = "mdadm.conf names an array \"/dev/md/donn\u{fffd}es\", which isn't used";
+        assert_eq!(noted(&v, note), !used, "{}", v.pretty());
+    }
+}
+
 #[test]
 fn the_stick_and_disks_in_use_are_refused() {
     let f = luks_lvm();

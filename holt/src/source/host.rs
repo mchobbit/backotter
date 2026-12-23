@@ -63,7 +63,8 @@ impl Out {
 pub trait Host {
     /// ARGV run with standard input from /dev/null, in the C locale.
     fn run(&self, argv: &[&str]) -> Out;
-    /// A text file (sysfs, /proc, a file of the opened tree), whole.
+    /// A text file (sysfs, /proc, a file of the opened tree), whole; what
+    /// isn't UTF-8 (Latin-1) is U+FFFD, as in a command's output.
     fn read(&self, path: &str) -> Option<String>;
     /// The first LEN bytes of a device (fewer at its end).
     fn read_dev(&self, path: &str, len: usize) -> Option<Vec<u8>>;
@@ -212,7 +213,8 @@ impl Host for RealHost {
     }
 
     fn read(&self, path: &str) -> Option<String> {
-        crate::bytes::read_to_string_bounded(Path::new(path), 16 << 20).ok()
+        let b = crate::bytes::read_bounded(Path::new(path), 16 << 20).ok()?;
+        Some(String::from_utf8_lossy(&b).into_owned())
     }
 
     fn read_dev(&self, path: &str, len: usize) -> Option<Vec<u8>> {

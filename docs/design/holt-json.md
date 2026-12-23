@@ -1621,7 +1621,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   path (`cryptdevice=`, `cryptroot=`), the one `/` is on.  When the installed
   system's crypttab, mdadm.conf or kernel command line names a mapping or array
   otherwise, everything is closed and opened again under those names, so
-  that a dump sees what the system sees.  Then the rest by fstab (devices
+  that a dump sees what the system sees; a mapping name that cryptsetup
+  refuses is passed over.  Then the rest by fstab (devices
   that resolve outside the named disks refused; only ext2/3/4, XFS,
   btrfs and vfat, the types with a write-free read-only mount S1 proved)
   and the pools' datasets, in one list in path order, so that a parent

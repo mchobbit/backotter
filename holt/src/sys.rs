@@ -353,13 +353,49 @@ pub fn dm_escaped(name: &str) -> String {
     }
     let mut out = String::with_capacity(name.len());
     for b in name.bytes() {
-        if b.is_ascii_alphanumeric() || b"#+-.:=@_".contains(&b) {
+        if dm_plain(b) {
             out.push(char::from(b));
         } else {
             out.push_str(&format!("\\x{b:02x}"));
         }
     }
     out
+}
+
+/// Whether device-mapper keeps the byte B of a name as it is.
+fn dm_plain(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"#+-.:=@_".contains(&b)
+}
+
+/// Whether `cryptsetup open` takes NAME for a LUKS container's mapping: a
+/// `safe_dev_name` that is at most 127 bytes once escaped (`dm_escaped`),
+/// and hasn't both a `\xNN` and a byte still to escape.  The mapping's UUID
+/// ends in NAME, after 45 bytes: cryptsetup cuts it to 128, and it may be
+/// no longer once escaped.  So NAME's first 83 bytes must fit in 83 when
+/// escaped: 10 Cyrillic letters do (80), 11 don't (88).
+pub fn safe_luks_name(name: &str) -> bool {
+    // B's length once escaped; None where libdevmapper refuses it.
+    let escaped = |b: &[u8]| -> Option<usize> {
+        let (mut len, mut done, mut left, mut rest) = (0, false, false, b);
+        while let [c, after @ ..] = rest {
+            if rest.starts_with(br"\x") {
+                rest = rest.get(4..)?;
+                done = true;
+                len += 4;
+            } else {
+                rest = after;
+                left |= !dm_plain(*c);
+                len += if dm_plain(*c) { 1 } else { 4 };
+            }
+        }
+        (!(done && left)).then_some(len)
+    };
+    let b = name.as_bytes();
+    safe_dev_name(name)
+        // Escaped twice, to libdevmapper.
+        && !name.contains(r"\x5cx")
+        && escaped(b).is_some_and(|n| n <= 127)
+        && escaped(&b[..b.len().min(83)]).is_some_and(|n| n <= 83)
 }
 
 /// BUF filled from R as far as it goes; how much was read (less only at
@@ -2563,6 +2599,47 @@ mod tests {
             (r"donn\xc3\xa9es", r"donn\xc3\xa9es"),
         ] {
             assert_eq!(dm_escaped(name), node, "{name}");
+        }
+    }
+
+    /// Which names `cryptsetup open` gave a LUKS container, LUKS1 and LUKS2
+    /// alike, and which it refused (cryptsetup 2.7.5, libdevmapper
+    /// 1.02.205, czerny, 2026-12-23).
+    #[test]
+    fn a_safe_luks_name_is_one_cryptsetup_opens() {
+        let d = |n: usize| "d".repeat(n);
+        let ze = |n: usize| "\u{437}".repeat(n);
+        for (name, opens) in [
+            // Nothing to escape: the name's own 127 bytes are the limit.
+            (d(127), true),
+            (d(128), false),
+            // 83 bytes once escaped, and more.
+            (format!("({}", d(79)), true),
+            (format!("({}", d(80)), false),
+            (format!("ddd{}", ze(10)), true),
+            (ze(11), false),
+            (ze(15) + "ddd", false),
+            // Byte 84 is the first that the UUID doesn't have.
+            (format!("{}({}", d(82), d(17)), false),
+            (format!("{}({}", d(83), d(16)), true),
+            (format!("{}({}", d(83), d(40)), true),
+            (format!("{}({}", d(83), d(41)), false),
+            // Escaped already: as it is, unless the UUID ends inside a
+            // `\xNN`.
+            (r"\x41".to_string() + &d(123), true),
+            (format!(r"{}\x41{}", d(79), d(17)), true),
+            (format!(r"{}\x41{}", d(80), d(16)), false),
+            (format!(r"{}\x41{}", d(82), d(14)), false),
+            (format!(r"{}\x41{}", d(83), d(13)), true),
+            // Only some of it, a `\xNN` cut short, and escaped twice.
+            (r"a\x20b(c)".to_string(), false),
+            (r"(a)\x20".to_string(), false),
+            (r"a\x2".to_string(), false),
+            (r"a\x5cx41".to_string(), false),
+            (r"a\".to_string(), true),
+            ("../sda".to_string(), false),
+        ] {
+            assert_eq!(safe_luks_name(&name), opens, "{name}");
         }
     }
 

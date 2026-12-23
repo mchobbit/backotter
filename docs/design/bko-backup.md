@@ -1969,7 +1969,12 @@ listed in the test (`machine.dmi`, `os.secure_boot`,
   if nothing had it mounted or open (`tree/stored.rs`), whatever a file
   manager did during the run: it is in no backup source, so load asks before
   it wipes it (`only_copy`, `lv_unread`, `zfs_not_imported`), an older
-  stick's too; `keyboard` and `time` copied
+  stick's too.  A left-out disk, partition or array (not a pool's) has
+  `"left_out": true`, for what load can't see by itself: a second EFI
+  system partition is none its boot stage fills, and a file system whose
+  figures don't say whether an earlier restore made it (FAT, F2FS) may be
+  the only copy.  It asks about those too (an older stick's says or asks
+  nothing).  `keyboard` and `time` copied
   from it to the top level (each left out when over `SECTION_MAX`),
   `keyboard.at_setup` from setup.
 - `layouts_since`: the earliest of the state file's (for this

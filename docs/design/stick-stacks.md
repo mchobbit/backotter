@@ -353,8 +353,8 @@ on the hosts; full commands in each script's header):
   multi-device btrfs is in scope (D2).
 - Take LUKS names from crypttab, else `cryptdm=`, `rd.luks.name=`,
   `luks.name=`, Arch's `cryptdevice=` (grub defaults, kernel cmdline,
-  loader entries, grub.cfg, then limine.conf and /etc/default/limine), else
-  `luks-<UUID>`; alpine has no crypttab.
+  loader entries, grub.cfg; for the volume `/` is on then limine.conf and
+  /etc/default/limine), else `luks-<UUID>`; alpine has no crypttab.
   `cryptdevice=` and `cryptroot=` may give the device by any tag or path,
   and mean the volume `/` is on.
   Reopening costs 2-3 s of KDF a LUKS2 volume; the key stays in RAM.
@@ -570,15 +570,18 @@ Review fixes (2026-12-08, after f676ca61's two reviews):
   whole run; one meeting the other's is `busy`.
 - Names: when the root names no mapping, the installed system's /boot,
   /efi and /boot/efi are probed for loader entries, grub.cfg and
-  limine.conf (Limine's lines name mappings only; they don't choose the
-  btrfs root, and give way to the other loaders').  A line
+  limine.conf (Limine's lines, old entries and other systems' among them,
+  name only the volume `/` is on, and only those that boot from it do; they
+  don't choose the btrfs root, and give way to the other loaders').  A line
   with the volume's UUID goes before any other, in whichever file; one that
   is a comment counts only where fstab uses its name, or when nothing else
   names the volume.  `cryptdevice=` and `cryptroot=` with another tag or a
   path name the volume `/` is on, the only one they open, and only when all
   of them give it one name: the kernel numbers /dev/sda2 as it finds the
-  disks, on the stick maybe in another order.  In doubt a volume stays
-  `luks-<UUID>`, and one name never goes to two.
+  disks, on the stick maybe in another order.  The name on fstab's `/` line
+  is of a volume `/` is on: from a command line, in whichever file, no
+  other gets it.  In doubt a volume stays `luks-<UUID>`, and one name never
+  goes to two.
 - Roots: a btrfs root inside another (nspawn, containers) is content; with
   several ZFS boot environments at `/` and no bootfs, the canmount=on one;
   other boot environments' children are left unmounted and listed.

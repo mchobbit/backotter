@@ -3925,9 +3925,9 @@ impl<'a> Opener<'a> {
         files.iter().filter_map(|f| self.read_in(dir, f)).collect()
     }
 
-    /// Limine's command lines, without the comments, in the boot directory
-    /// BOOT ("" or with its `/`) under DIR: limine.conf at the top, in
-    /// limine/, or beside the EFI binary.
+    /// Limine's lines, without the comments, in the boot directory BOOT (""
+    /// or with its `/`) under DIR: limine.conf at the top, in limine/, or
+    /// beside the EFI binary.
     fn limine_texts(&self, dir: &str, boot: &str) -> Vec<String> {
         let mut files = vec![
             format!("{boot}limine.conf"),
@@ -3942,6 +3942,7 @@ impl<'a> Opener<'a> {
             .iter()
             .filter_map(|f| self.read_in(dir, f))
             .map(|t| parse::uncommented(&t))
+            .flat_map(|t| t.lines().map(str::to_string).collect::<Vec<_>>())
             .collect()
     }
 
@@ -4259,7 +4260,8 @@ impl<'a> Opener<'a> {
     /// `luks-UUID`.  A volume's UUID tells it here as there, so a line with
     /// it goes before any other, in whichever file.  Such a line that is a
     /// comment counts where fstab uses its name, else last of all.  Limine's
-    /// files are for the volumes that the others don't name.
+    /// files are for the volume `/` is on, if the others don't name it, and
+    /// only those lines of them that boot from it.
     fn cmdline_names(&mut self, crypttab: &[crate::mounts::CrypttabEntry]) -> R<()> {
         let alt = self.o.altroot.clone();
         let fstab = self.mounted.as_ref().map(|r| self.fstab_text(r));
@@ -4272,6 +4274,20 @@ impl<'a> Opener<'a> {
             texts
                 .iter()
                 .find_map(|t| parse::cmdline_luks_name(t, uuid).filter(|n| Self::usable(n)))
+        };
+        // fstab's name for `/` is that of a volume `/` is on.  A line that
+        // has it for another is of a system there, or of the days before
+        // this disk.
+        let roots = self.root_volumes().unwrap_or_default();
+        let slash = |name: &str| {
+            let map = Self::node(name);
+            !roots.is_empty() && fstab.iter().any(|e| e.file == "/" && e.spec == map)
+        };
+        let on_root = |uuid: &str| roots.iter().any(|(l, _)| l.uuid == uuid);
+        let told = |texts: &[String], uuid: &str| {
+            let free = |n: &String| !slash(n) || on_root(uuid);
+            let one = |t: &String| by_uuid(std::slice::from_ref(t), uuid).filter(free);
+            texts.iter().find_map(one)
         };
         let mut texts = self.own_boot_texts(&alt);
         let limine = self.read_in(&alt, "etc/default/limine");
@@ -4288,17 +4304,20 @@ impl<'a> Opener<'a> {
                 let (others, more) = self.boot_texts()?;
                 texts.extend(others);
                 limine.extend(more);
-            } else if pass == 2 {
-                texts.append(&mut limine);
             }
             bare = texts.iter().map(|t| parse::uncommented(t)).collect();
-            for l in self.unnamed() {
-                let used = by_uuid(&texts, &l.uuid).filter(|n| uses(n));
-                if let Some(n) = used.or_else(|| by_uuid(&bare, &l.uuid)) {
+            if pass == 2 {
+                let boots = |t: &String| roots.iter().any(|(l, dev)| self.boots(t, l, dev));
+                bare.extend(limine.drain(..).filter(boots));
+            }
+            let its = |l: &LuksOpen| pass < 2 || on_root(&l.uuid);
+            for l in self.unnamed().into_iter().filter(its) {
+                let used = told(&texts, &l.uuid).filter(|n| uses(n));
+                if let Some(n) = used.or_else(|| told(&bare, &l.uuid)) {
                     self.names_luks.insert(l.uuid, n);
                 }
             }
-            for l in self.unnamed().into_iter().filter(|_| pass > 0) {
+            for l in self.unnamed().into_iter().filter(|l| pass > 0 && its(l)) {
                 let map = format!("/dev/mapper/{}", l.name);
                 let so = |t: &String| t.contains(&map) || parse::cmdline_luks_unnamed(t, &l.uuid);
                 if uses(&l.name) || bare.iter().any(so) {
@@ -4310,7 +4329,7 @@ impl<'a> Opener<'a> {
             self.names_luks.insert(uuid, n);
         }
         for l in self.unnamed() {
-            if let Some(n) = by_uuid(&texts, &l.uuid) {
+            if let Some(n) = told(&texts, &l.uuid) {
                 self.names_luks.insert(l.uuid, n);
             }
         }
@@ -4334,24 +4353,60 @@ impl<'a> Opener<'a> {
             .collect()
     }
 
-    /// The LUKS volume `/` is on and its device; none when `/` is on no
-    /// LUKS volume, or on several.
-    fn root_volume(&self) -> Option<(LuksOpen, Dev)> {
-        let at = &self.mounted.as_ref()?.at;
-        let holds = |d: &Dev| match at {
-            RootAt::Dev { dev, .. } => d.name == *dev,
-            RootAt::Btrfs { uuid, .. } => d.fstype == "btrfs" && d.uuid == *uuid,
-            RootAt::Zfs { dataset, .. } => {
+    /// The node of the mapping NAME.
+    fn node(name: &str) -> String {
+        format!("/dev/mapper/{name}")
+    }
+
+    /// Whether `/` is on D itself, with no layer between.
+    fn holds_root(&self, d: &Dev) -> bool {
+        match self.mounted.as_ref().map(|r| &r.at) {
+            Some(RootAt::Dev { dev, .. }) => d.name == *dev,
+            Some(RootAt::Btrfs { uuid, .. }) => d.fstype == "btrfs" && d.uuid == *uuid,
+            Some(RootAt::Zfs { dataset, .. }) => {
                 d.fstype == "zfs_member" && dataset.split('/').next() == Some(d.label.as_str())
             }
+            None => false,
+        }
+    }
+
+    /// Whether the kernel command line LINE boots from the LUKS volume L, on
+    /// DEV: Arch's or Alpine's hook opens that one, or root= is on it.
+    fn boots(&self, line: &str, l: &LuksOpen, dev: &Dev) -> bool {
+        let hook = parse::cmdline_crypt_root(line);
+        if !hook.is_empty() {
+            return hook.iter().any(|(spec, _)| self.may_be(spec, dev));
+        }
+        let name = parse::cmdline_luks_name(line, &l.uuid);
+        let Some(root) = parse::cmdline_root(line) else {
+            return name.is_some() || parse::cmdline_luks_unnamed(line, &l.uuid);
         };
+        let name = name.unwrap_or(format!("luks-{}", dev.uuid));
+        root == Self::node(&name)
+            || self
+                .resolve_spec(&root)
+                .is_some_and(|d| self.holds_root(&d))
+    }
+
+    /// The LUKS volumes `/` is on, each with its device, if there are any.
+    fn root_volumes(&self) -> Option<Vec<(LuksOpen, Dev)>> {
         let mut under = self.luks_open.iter().filter_map(|l| {
             let map = format!("/dev/mapper/{}", dm_escaped(&l.name));
             let dev = self.devs.iter().find(|d| d.children.contains(&map))?;
-            let on = Self::subtree(&self.devs, &map).into_iter().any(holds);
+            let on = Self::subtree(&self.devs, &map)
+                .into_iter()
+                .any(|d| self.holds_root(d));
             on.then(|| (l.clone(), dev.clone()))
         });
-        under.next().filter(|_| under.next().is_none())
+        let first = under.next()?;
+        Some(std::iter::once(first).chain(under).collect())
+    }
+
+    /// The LUKS volume `/` is on and its device; none when `/` is on no
+    /// LUKS volume, or on several.
+    fn root_volume(&self) -> Option<(LuksOpen, Dev)> {
+        let mut all = self.root_volumes()?;
+        all.pop().filter(|_| all.is_empty())
     }
 
     /// The UUID of the LUKS volume `/` is on, if it has no name yet, and the

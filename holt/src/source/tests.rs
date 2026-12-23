@@ -5658,13 +5658,14 @@ fn cryptdevice_names_the_mapping_whatever_names_its_device() {
     }
 }
 
+const L2: &str = "2b2c3d4e-0000-4000-8000-00000000000b";
+
 /// What the open makes of a machine with two LUKS volumes and FILES in its
 /// root, ESP on its ESP: the names of the root's volume and of the other,
 /// or the refusal's code.  The stick finds the data disk first: vda, L2 on
 /// vda2; the root is on vdb, on L1 on vdb2, by the mapping cryptroot in its
 /// fstab, which mounts that one once more.
 fn two_luks(files: &[(&str, &str)], esp: &[(&str, &str)]) -> String {
-    const L2: &str = "2b2c3d4e-0000-4000-8000-00000000000b";
     let disks = lsblk_key(&["/dev/vda", "/dev/vdb"]);
     let luks = |dev: &str, uuid: &str| {
         n(dev, "part", "crypto_LUKS")
@@ -5793,6 +5794,110 @@ fn a_cryptdevice_path_names_the_volume_of_the_root_and_no_other() {
         ("etc/default/grub", &named[0]),
     ];
     assert_eq!(two_luks(&tab, &[]), "fstab_device_missing");
+}
+
+/// The ways a machine can have the kernel command line OWN, its own, beside
+/// OLD, one of other days: the files in its root, and those on its ESP.  OLD
+/// is in limine.conf from the fourth on.
+fn old_beside_own(old: &str, own: &str) -> Vec<[Vec<(&'static str, String)>; 2]> {
+    let entry = |l: &str| format!("title Arch\noptions {l} rw\n");
+    let menu = |l: &str| format!("menuentry 'Arch' {{\n\tlinux /vmlinuz {l} rw\n}}\n");
+    let limine = |l: &str| format!("/Arch\n    protocol: linux\n    cmdline: {l} rw\n");
+    let grub = format!("#GRUB_CMDLINE_LINUX=\"{old}\"\nGRUB_CMDLINE_LINUX=\"{own}\"\n");
+    let default = format!("KERNEL_CMDLINE[default]=\"{own} rw\"\n");
+    let conf = "limine.conf";
+    let (a, b) = ("loader/entries/a.conf", "loader/entries/b.conf");
+    vec![
+        [vec![("etc/default/grub", grub)], vec![]],
+        [vec![("boot/grub/grub.cfg", menu(old) + &menu(own))], vec![]],
+        [vec![], vec![(a, entry(old)), (b, entry(own))]],
+        [vec![], vec![(conf, limine(old) + &limine(own))]],
+        [vec![], vec![(conf, limine(own) + &limine(old))]],
+        [
+            vec![("etc/default/limine", default)],
+            vec![(conf, limine(old))],
+        ],
+        [vec![], vec![(a, entry(own)), (conf, limine(old))]],
+    ]
+}
+
+/// Which of those WAYS, with FILES in the root too, `two_luks` doesn't make
+/// WANT of (a machine whose names start so).
+fn ways_not_as(
+    want: &str,
+    files: &[(&str, &str)],
+    ways: &[[Vec<(&'static str, String)>; 2]],
+) -> Vec<String> {
+    let mut wrong = Vec::new();
+    for way in ways {
+        let [mut root, esp] = [0, 1].map(|i| -> Vec<(&str, &str)> {
+            way[i].iter().map(|(p, t)| (*p, t.as_str())).collect()
+        });
+        root.extend(files);
+        let got = two_luks(&root, &esp);
+        if !got.starts_with(want) {
+            wrong.push(format!("{way:?}: {got}"));
+        }
+    }
+    wrong
+}
+
+#[test]
+fn an_old_line_gives_fstab_s_name_for_the_root_to_no_other_volume() {
+    // The other disk had the system once, or has another: an entry of that
+    // has its volume, by UUID, under the root's name.  The machine's own
+    // entry gives the root's by another tag or a path, and the other disk's
+    // /home was read for its own.
+    let none = Vec::<String>::new();
+    let hook = "cryptdevice=PARTUUID=part-1:cryptroot root=/dev/mapper/cryptroot";
+    let alpine = "cryptroot=/dev/vda2 cryptdm=cryptroot root=/dev/mapper/cryptroot";
+    let old = [
+        format!("cryptdevice=UUID={L2}:cryptroot root=/dev/mapper/cryptroot"),
+        format!("rd.luks.name={L2}=cryptroot root=/dev/mapper/cryptroot"),
+        format!("cryptroot=UUID={L2} cryptdm=cryptroot root=/dev/mapper/cryptroot"),
+    ];
+    for (old, own) in old.iter().flat_map(|o| [(o, hook), (o, alpine)]) {
+        let ways = old_beside_own(old, own);
+        assert_eq!(ways_not_as("cryptroot, luks-L2", &[], &ways), none);
+    }
+    // Alpine's cryptdm= is for the device on its own line.
+    let its = format!("cryptroot=UUID={L2} cryptdm=old root=/dev/mapper/old");
+    let ways = old_beside_own(&its, alpine);
+    assert_eq!(ways_not_as("cryptroot, ", &[], &ways), none);
+    // With no line of its own that is read, or one in doubt, the name is
+    // nobody's; nor when the other system had this volume as its second.
+    let second = format!("{} rd.luks.name={L1}=old", old[1]);
+    for own in ["quiet", "cryptdevice=PARTLABEL=crypt:cryptroot"] {
+        for old in old.iter().chain([&second]) {
+            let ways = old_beside_own(old, own);
+            assert_eq!(ways_not_as("fstab_device_missing", &[], &ways), none);
+        }
+    }
+    let tab = format!("old UUID={L1} none luks\n");
+    let ways = old_beside_own(&old[0], hook);
+    let got = ways_not_as("fstab_device_missing", &[("etc/crypttab", &tab)], &ways);
+    assert_eq!(got, none);
+}
+
+#[test]
+fn limine_s_lines_name_only_the_volume_they_boot_from() {
+    // limine.conf keeps the entries of other days and of other systems.
+    // fstab has `/` by UUID here, so it doesn't say whose the name is.
+    let none = Vec::<String>::new();
+    let fstab = "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /efi vfat defaults 0 2\nUUID=D2 /srv/data ext4 defaults 0 2\n/dev/mapper/cryptroot /srv/vol ext4 defaults 0 2\n";
+    let files = [("etc/fstab", fstab)];
+    let old = format!("rd.luks.name={L2}=cryptroot root=/dev/mapper/cryptroot");
+    let second = format!("{old} rd.luks.name={L1}=old");
+    let hook = "cryptdevice=PARTUUID=part-1:cryptroot".to_string();
+    let data = format!("rd.luks.name={L1}=cryptroot root=UUID=R1 rd.luks.name={L2}=data");
+    for old in [&old, &second] {
+        for own in [&hook, &data] {
+            let ways = &old_beside_own(old, own)[3..6];
+            assert_eq!(ways_not_as("cryptroot, luks-L2", &files, ways), none);
+        }
+        let ways = &old_beside_own(old, "quiet")[3..];
+        assert_eq!(ways_not_as("fstab_device_missing", &files, ways), none);
+    }
 }
 
 #[test]

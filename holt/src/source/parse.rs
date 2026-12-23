@@ -838,17 +838,19 @@ pub fn cmdline_luks_name(text: &str, uuid: &str) -> Option<String> {
             }
         }
     }
-    let root = words
-        .iter()
-        .any(|w| w.strip_prefix("cryptroot=UUID=").is_some_and(same));
-    if root {
-        return words
-            .iter()
-            .find_map(|w| w.strip_prefix("cryptdm="))
-            .filter(|n| !n.is_empty())
-            .map(str::to_string);
-    }
-    None
+    // Alpine's `cryptdm=` is for the `cryptroot=` on its line; one by itself
+    // (GRUB's two variables) for a line that has none.
+    let text = text.replace("\\\n", " ");
+    let value = |l: &str, key: &str| {
+        l.split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+            .find_map(|w| w.strip_prefix(key).map(str::to_string))
+    };
+    let name = |l: &str| value(l, "cryptdm=").filter(|n| !n.is_empty());
+    let own = |l: &&str| value(l, "cryptroot=UUID=").is_some_and(|u| same(&u));
+    let alone = |l: &&str| value(l, "cryptroot=").is_none();
+    text.lines().find(own)?;
+    let mut lines = text.lines().filter(own).chain(text.lines().filter(alone));
+    lines.find_map(name)
 }
 
 /// TEXT, a file of kernel command lines, without its comments: from a `#`
@@ -885,6 +887,7 @@ pub fn cmdline_luks_unnamed(text: &str, uuid: &str) -> bool {
 /// line (Alpine's initramfs) in the kernel command lines TEXT: what the LUKS
 /// volume `/` is on is opened as.
 pub fn cmdline_crypt_root(text: &str) -> Vec<(String, String)> {
+    let text = text.replace("\\\n", " ");
     let mut out = Vec::new();
     for l in text.lines() {
         let words: Vec<&str> = l
@@ -907,6 +910,15 @@ pub fn cmdline_crypt_root(text: &str) -> Vec<(String, String)> {
         .filter(|(dev, name)| !dev.is_empty() && !name.is_empty())
         .map(|(dev, name)| (dev.to_string(), name.to_string()))
         .collect()
+}
+
+/// The `root=` of the kernel command line TEXT: the last, as the kernel
+/// takes it.
+pub fn cmdline_root(text: &str) -> Option<String> {
+    text.split(|c: char| c.is_whitespace() || c == '"' || c == '\'')
+        .rev()
+        .find_map(|w| w.strip_prefix("root="))
+        .map(str::to_string)
 }
 
 /// The partition's number in a name the kernel gives (`sda2`, `nvme0n1p2`,
@@ -1345,6 +1357,25 @@ mod tests {
         let alpine = format!("default_kernel_opts=\"cryptroot=UUID={u} cryptdm=lukscrypt\"");
         assert_eq!(cmdline_luks_name(&alpine, u).as_deref(), Some("lukscrypt"));
         assert_eq!(cmdline_luks_name(&alpine, "ffff"), None);
+        // Its cryptdm= is on its line, which may go on in the next, or alone
+        // on one: not another cryptroot='s.
+        for (text, name) in [
+            (
+                format!("cryptroot=PARTUUID=p cryptdm=a\n{alpine}"),
+                Some("lukscrypt"),
+            ),
+            (
+                format!("cryptroot=PARTUUID=p cryptdm=a\ncryptroot=UUID={u}"),
+                None,
+            ),
+            (
+                format!("X='cryptroot=UUID={u} \\\n cryptdm=b'\nY='cryptdm=c'"),
+                Some("b"),
+            ),
+            (format!("X='cryptdm=b'\nY='cryptroot=UUID={u}'"), Some("b")),
+        ] {
+            assert_eq!(cmdline_luks_name(&text, u).as_deref(), name, "{text}");
+        }
         let text = format!(
             "# {arch}\nroot=/dev/sda2 # {alpine}\nid=a#b cryptdevice=/dev/sda2:a:discard cryptdevice=LABEL=x\ncryptroot=PARTUUID=p-1 cryptdm=b\ncryptroot=/dev/sda3\ncryptdm=c cryptdevice=:d cryptdevice=/dev/sda4:\n"
         );
@@ -1356,6 +1387,12 @@ mod tests {
             cmdline_crypt_root(&said),
             [pair("/dev/sda2", "a"), pair("PARTUUID=p-1", "b")]
         );
+        assert_eq!(
+            cmdline_crypt_root("X='cryptroot=/dev/sda2 \\\n cryptdm=a'"),
+            [pair("/dev/sda2", "a")]
+        );
+        let root = cmdline_root("root=/dev/sda2 cryptroot=x \"root=UUID=F\" ro");
+        assert_eq!(root.as_deref(), Some("UUID=F"));
         for (line, unnamed) in [
             (format!("quiet rd.luks.uuid={u}"), true),
             (format!("luks.uuid=luks-{}", u.to_uppercase()), true),

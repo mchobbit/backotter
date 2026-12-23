@@ -1635,7 +1635,8 @@ clonezilla-lessons.md's CL8).  Root and Linux only (else exit 2,
   installed system's /boot, /efi and /boot/efi (loader entries,
   grub.cfg, limine.conf) when the root doesn't name a mapping.  A kernel
   command line names a LUKS volume by its UUID, or, by another tag or a
-  path (`cryptdevice=`, `cryptroot=`), the one `/` is on.  When the installed
+  path (`cryptdevice=`, `cryptroot=`), the one `/` is on; no other gets a
+  name from limine.conf, or the one on fstab's `/` line.  When the installed
   system's crypttab, mdadm.conf or kernel command line names a mapping or array
   otherwise, everything is closed and opened again under those names, so
   that a dump sees what the system sees; a mapping name that cryptsetup

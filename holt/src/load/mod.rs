@@ -13,6 +13,8 @@
 //! administrator: `--through mount`, restore by hand, then `--only boot`.
 
 pub mod abroot;
+#[cfg(test)]
+mod again;
 pub mod archcap;
 pub mod archprofile;
 pub mod atimesback;

@@ -2122,7 +2122,9 @@ fn run_core(
         }
         if s == Stage::Partition {
             // (And, for a kept header's container, that the disks are empty.)
-            let wrote = write_records(sys, &p.mapping.records)
+            // First, that no format stage has run on them since.
+            let wrote = write_records(sys, &status::unformatted_marks(&p.mapping, &p.system, sys))
+                .and_then(|()| write_records(sys, &p.mapping.records))
                 .and_then(|()| {
                     if p.built.kept.is_empty() {
                         return Ok(());
@@ -2179,6 +2181,13 @@ fn run_core(
         // under way, and its read-back decides.
         if unfinishing {
             let _ = std::fs::remove_file(sys.p(&status::unfinished_marker(s)));
+        }
+        // Every file system is new: none is older than the partitions (a
+        // mark that won't go fails the read-back below).
+        if s == Stage::Format {
+            for (m, _) in status::unformatted_marks(&p.mapping, &p.system, sys) {
+                let _ = std::fs::remove_file(sys.p(&m));
+            }
         }
         // Read the disks back: the stage must show as done.  The restore's
         // by the tree alone: its row needs the mark written next (under

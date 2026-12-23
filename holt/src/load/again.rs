@@ -1,0 +1,435 @@
+//! Tests only: load run again and again in one session, each run a process of
+//! its own, as when a second backup of a machine is restored over the first.
+//! The commands are stood in for.  What the root file system holds stays on
+//! the disk while its md array is closed, and goes when a command writes
+//! over it.
+
+use super::exec::run_with;
+use super::layout::{Layout, sample};
+use super::{EXIT_FAILED, EXIT_OK, Options, Parsed, parse_args, status};
+use crate::json::Value;
+use crate::sys::{FakeRunner, Sys};
+use crate::testutil::Tree;
+use std::cell::RefCell;
+
+/// Two backups of the machine.
+const A: &str = "3a91f0c27be845d1a6c2f9e07d4b8153c6e2a07f9d1b4c8e5f30a7b2d9c4e611";
+const B: &str = "b70d52e49f1c38a6e5d2c4b7a90f6e1328d5c7a4f3b19e60d8c2a5f7e1b4963d";
+const ROOT: &str = "b7b7b7b7-0000-4000-8000-000000000003";
+const MD: &str = "a1a1a1a1-0000-4000-8000-000000000001";
+const PARTS: [(u32, u32, u32); 3] = [
+    (1, 2048, 1_953_792),
+    (2, 1_955_840, 3_905_536),
+    (3, 5_861_376, 27_693_056),
+];
+/// Where mdadm starts the data of a large array (debian13-stack's,
+/// ubuntu26-raid's, rocky10-raid5's): past what the partition stage zeroes.
+const FAR: u64 = 9 << 20;
+
+const PARTITION: [&str; 5] = ["--erase", "/dev/vdb", "--only", "partition", "--commit"];
+const CLOSE: [&str; 5] = ["--erase", "/dev/vdb", "--through", "close", "--commit"];
+
+/// IMG with the 16 bytes at AT UUID's.
+fn with_uuid(mut img: Vec<u8>, at: usize, uuid: &str) -> Vec<u8> {
+    let hex: String = uuid.chars().filter(|c| *c != '-').collect();
+    for i in 0..16 {
+        img[at + i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
+    }
+    img
+}
+
+/// The sample with its / on md0, a RAID1 of vda3 alone whose data starts OFF
+/// bytes into it, and no other partition (a swap file, GRUB in the MBR).
+fn on_an_array(off: u64) -> String {
+    let fs = format!(r#"{{"type": "btrfs", "usage": "filesystem", "uuid": "{ROOT}""#);
+    let content = format!(
+        r#"{fs}, "label": null, "node_size": 16384, "sector_size": 4096, "checksum": "crc32c", "devid": 1, "features": [], "compat_ro_features": []}}"#
+    );
+    let member = format!(
+        r#"{{"type": "linux_raid_member", "usage": "raid", "uuid": "{MD}", "label": "deb13:0", "metadata": "1.2", "super_offset_bytes": 4096, "data_offset_bytes": {off}}}"#
+    );
+    let array = format!(
+        r#"{{"name": "md0", "kind": "md", "size_bytes": 14177796096, "slaves": ["vda3"], "partitions": [], "content": {content}, "mounted_at": [],
+            "md": {{"level": "raid1", "raid_disks": 1, "metadata_version": "1.2", "uuid": "a1a1a1a1:00004000:80000000:00000001", "name": "deb13:0",
+                    "members": [{{"device": "vda3", "slot": "0", "state": "in_sync"}}]}}}}"#
+    );
+    let text = sample::bios_mbr()
+        .replacen(
+            &format!(r#""content": {fs}"#),
+            &format!(r#""content": {member}, "was": {fs}"#),
+            1,
+        )
+        .replacen(
+            r#""md_arrays": []"#,
+            &format!(r#""md_arrays": [{array}]"#),
+            1,
+        )
+        .replace(r#""devices": ["vda3"]"#, r#""devices": ["md0"]"#)
+        .replace(r#""resolves_to": "vda3""#, r#""resolves_to": "md0""#);
+    let mut v = crate::json::parse(&text).unwrap();
+    for (at, key, keep) in [
+        (&["storage", "disks", "0", "partitions"][..], "name", "vda3"),
+        (&["storage", "fstab"], "file", "/"),
+    ] {
+        let Some(Value::Arr(a)) = v.at_mut(at) else {
+            panic!("{at:?}")
+        };
+        a.retain(|x| x.get_str(key) == Some(keep));
+        assert_eq!(a.len(), 1, "{at:?}");
+    }
+    v.compact()
+}
+
+/// `load`'s options with --snapshot SNAP (none if empty) and A.
+fn opts(snap: &str, a: &[&str]) -> Options {
+    let base = [
+        "l.json",
+        "--map",
+        "vda=vdb",
+        "--repo",
+        "/srv/r",
+        "--password-file",
+        "/k/pw",
+    ];
+    let snap = ["--snapshot", snap];
+    let snap = if snap[1].is_empty() { &[][..] } else { &snap };
+    let v: Vec<String> = [&base[..], snap, a]
+        .concat()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    match parse_args(&v).unwrap() {
+        Parsed::Run(o) => o,
+        Parsed::Help => unreachable!(),
+    }
+}
+
+/// A rescue system, and vdb with the sample's table.
+struct Rescue {
+    t: Tree,
+    s: Sys,
+    lay: Layout,
+    /// Where the root file system starts on vdb, in bytes.
+    root_at: u64,
+    /// What it holds: its image, then the files copied to it.
+    root: RefCell<Vec<u8>>,
+    /// Its node, once made: the array's or vdb3.
+    node: RefCell<Option<String>>,
+    /// The command that fails, once: the first with this in it.
+    fails: RefCell<Option<&'static str>>,
+}
+
+impl Rescue {
+    /// / on an array whose data starts OFF bytes into vda3 (`on_an_array`).
+    fn array(name: &str, off: u64) -> Self {
+        Self::new(name, &on_an_array(off), &PARTS[2..], off)
+    }
+
+    fn new(name: &str, layout: &str, parts: &[(u32, u32, u32)], off: u64) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+        let t = Tree::new(name);
+        let mut table = vec![0u8; 512];
+        table[440..444].copy_from_slice(&0x1f2e_3d4cu32.to_le_bytes());
+        for &(n, start, len) in parts {
+            crate::parttable::build::mbr_entry(&mut table, n as usize - 1, 0, 0x83, start, len);
+        }
+        t.disk("vdb", "253:16", &table, 512)
+            .file("/sys/block/vdb/size", "33554432\n");
+        for &(n, start, len) in parts {
+            let dev = format!("253:{}", 16 + n);
+            t.partition(
+                "vdb",
+                &format!("vdb{n}"),
+                &dev,
+                n,
+                start.into(),
+                len.into(),
+                &table,
+            );
+        }
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        for p in [
+            "wipefs",
+            "dd",
+            "sfdisk",
+            "udevadm",
+            "mke2fs",
+            "tune2fs",
+            "mkswap",
+            "mkfs.btrfs",
+            "btrfs",
+            "mkdir",
+            "mount",
+            "umount",
+            "chroot",
+            "cp",
+            "sh",
+            "bash",
+            "mdadm",
+            "blockdev",
+            "grub-install",
+            "update-grub",
+            "rustic-bko",
+        ] {
+            t.file(&format!("/usr/sbin/{p}"), "");
+        }
+        t.bko_holt();
+        t.file("/k/pw", "pw");
+        for (p, mode) in [("/k/pw", 0o600), ("/k", 0o700)] {
+            std::fs::set_permissions(t.p(p), std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let runner = FakeRunner::default().with(
+            "/usr/sbin/rustic-bko --version",
+            "rustic 0.12.0+backotter.4\n",
+        );
+        Self {
+            s: Sys::new(t.root(), Box::new(runner), true),
+            t,
+            lay: Layout::from_json(crate::json::parse(layout).unwrap()).unwrap(),
+            root_at: u64::from(PARTS[2].1) * 512 + off,
+            root: RefCell::default(),
+            node: RefCell::default(),
+            fails: RefCell::default(),
+        }
+    }
+
+    fn rm(&self, p: &str) {
+        let _ = std::fs::remove_file(self.t.p(p));
+    }
+
+    /// The root file system's device, where it's open, shows what it holds.
+    fn show(&self) {
+        if let Some(n) = self.node.borrow().as_ref() {
+            self.t.file(n, &*self.root.borrow());
+        }
+    }
+
+    /// What the command C does here.
+    fn step(&self, c: &super::commands::Cmd) -> Result<Vec<String>, String> {
+        let w = c.argv.join(" ");
+        if self.fails.borrow().is_some_and(|f| w.contains(f)) {
+            *self.fails.borrow_mut() = None;
+            return Err("it failed".into());
+        }
+        // Close's, not boot's of what it bound into the tree.
+        let unmount = w.contains("umount") && w.ends_with(" /mnt/bko-target")
+            || w.contains("then umount --recursive /mnt/bko-target;");
+        match c.argv.first().map_or("", String::as_str) {
+            // The partition stage: the partitions' own signatures, and what
+            // its zeroing covers of the root file system's (btrfs's, at
+            // 64 KiB).
+            "wipefs" if w.ends_with(" /dev/vdb") => {
+                for (n, _, _) in PARTS {
+                    if self.s.exists(&format!("/dev/vdb{n}")) {
+                        self.t.file(&format!("/dev/vdb{n}"), "");
+                    }
+                }
+            }
+            "dd" if w.contains("if=/dev/zero of=/dev/vdb ") => {
+                let n = |k: &str| {
+                    let x = c.argv.iter().find_map(|x| x.strip_prefix(k))?;
+                    let (x, by) = x.strip_suffix('M').map_or((x, 1), |x| (x, 1 << 20));
+                    Some(x.parse::<u64>().unwrap() * by)
+                };
+                let (bs, seek) = (n("bs=").unwrap(), n("seek=").unwrap_or(0));
+                let zeroed = seek * bs..(seek + n("count=").unwrap()) * bs;
+                if zeroed.contains(&(self.root_at + 0x10000)) {
+                    self.root.borrow_mut().clear();
+                }
+            }
+            "mdadm" if w.contains("--create") => {
+                let sb = crate::probe::md::sample::v1(65536, 4096, "deb13:0", 1, 0, 0);
+                self.t.file("/dev/vdb3", with_uuid(sb, 4096 + 16, MD));
+                *self.node.borrow_mut() = Some(c.argv[2].clone());
+                self.show();
+            }
+            _ if w.contains("mdadm") && w.contains("--stop") => {
+                if let Some(n) = self.node.borrow().as_ref() {
+                    self.rm(n);
+                }
+            }
+            "mke2fs" => {
+                let img = crate::probe::ext::sample::image(0, 0, 0, "");
+                self.t.file(
+                    "/dev/vdb1",
+                    with_uuid(img, 1024 + 104, "0b0e2c6e-1111-4222-8333-444455556666"),
+                );
+            }
+            "mkswap" => {
+                let img = crate::probe::misc::sample::swap(16, "");
+                self.t.file(
+                    "/dev/vdb2",
+                    with_uuid(img, 1036, "5e5e5e5e-0000-4000-8000-000000000002"),
+                );
+            }
+            "mkfs.btrfs" => {
+                *self.node.borrow_mut() = c.argv.last().cloned();
+                *self.root.borrow_mut() =
+                    with_uuid(crate::probe::btrfs::sample::image("", 0), 0x10020, ROOT);
+                self.show();
+            }
+            "mount" if w.contains("/mnt/bko-target") => {
+                let n = self.node.borrow().clone().unwrap_or("/dev/vdb3".into());
+                self.t.file("/proc/self/mountinfo", format!("36 35 0:44 / /mnt/bko-target rw,relatime - btrfs {n} rw\n37 36 253:17 / /mnt/bko-target/boot rw,relatime - ext4 /dev/vdb1 rw\n"));
+                if !self.files().is_empty() {
+                    self.tree();
+                }
+            }
+            _ if unmount => {
+                self.t.file("/proc/self/mountinfo", "");
+                self.rm("/mnt/bko-target/etc/fstab");
+                self.rm("/mnt/bko-target/etc/os-release");
+            }
+            // (`latest` is A.)
+            _ if c.archiver => {
+                let of = if w.contains(B) { "B" } else { "A" };
+                self.root
+                    .borrow_mut()
+                    .extend(format!("[files of {of}]").as_bytes());
+                self.show();
+                self.tree();
+            }
+            _ => {}
+        }
+        Ok(Vec::new())
+    }
+
+    /// A restored system in the tree.
+    fn tree(&self) {
+        self.t
+            .file("/mnt/bko-target/etc/fstab", "")
+            .file("/mnt/bko-target/etc/os-release", "ID=debian\n");
+    }
+
+    /// Whose files the root file system holds: "", "A", "B" or "AB".
+    fn files(&self) -> String {
+        let root = self.root.borrow();
+        let of = |x: &&str| {
+            let mark = format!("[files of {x}]");
+            root.windows(mark.len()).any(|w| w == mark.as_bytes())
+        };
+        ["A", "B"].iter().filter(|x| of(x)).copied().collect()
+    }
+
+    /// `load` with --snapshot SNAP and A: its exit, its output and standard
+    /// error, and the commands it ran.
+    fn go(&self, snap: &str, a: &[&str]) -> (u8, String, Vec<String>) {
+        let o = opts(snap, a);
+        let ran = RefCell::new(Vec::new());
+        let (code, out, err) = run_with(&self.lay, &o, &self.s, &o.stages(), &|c, _, _| {
+            ran.borrow_mut().push(c.argv.join(" "));
+            self.step(c)
+        });
+        (code, out + &err, ran.into_inner())
+    }
+
+    fn ok(&self, snap: &str, a: &[&str]) -> Vec<String> {
+        let (code, text, ran) = self.go(snap, a);
+        assert_eq!(code, EXIT_OK, "{a:?}: {text}");
+        ran
+    }
+
+    /// Status's text, and its document.
+    fn status(&self, snap: &str) -> (String, Value) {
+        let o = opts(snap, &["--only", "status"]);
+        let (code, text, err) = status::run(&self.lay, &o, &self.s);
+        assert_eq!(code, EXIT_OK, "{text}{err}");
+        let o = opts(snap, &["--only", "status", "--json"]);
+        (
+            text,
+            crate::json::parse(&status::json_run(&self.lay, &o, &self.s).1).unwrap(),
+        )
+    }
+}
+
+/// How often RAN made the root file system.
+fn made(ran: &[String]) -> usize {
+    ran.iter().filter(|w| w.starts_with("mkfs.btrfs ")).count()
+}
+
+/// bko-rescue's Start again: `--only partition`, then `--through close`, each
+/// a process of its own.  An array whose data starts past what the partition
+/// stage zeroes gives A's file system back as it's made again, by its UUID:
+/// format still runs, and once.
+#[test]
+fn start_again_formats_what_an_array_gives_back() {
+    for (name, off, json) in [
+        ("again-far", FAR, &[][..]),
+        ("again-far-json", FAR, &["--json"]),
+        ("again-near", 1 << 20, &[]),
+    ] {
+        let r = Rescue::array(name, off);
+        let and = |a: &[&'static str]| [a, json].concat();
+        r.ok(A, &and(&CLOSE));
+        assert_eq!(r.files(), "A");
+        r.ok(B, &and(&PARTITION));
+        assert_eq!(r.files() == "A", off == FAR);
+        // (The record of B's partition stage does for --erase.)
+        assert_eq!(made(&r.ok(B, &and(&CLOSE[2..]))), 1, "{name}");
+        assert_eq!(r.files(), "B", "{name}");
+        // Run through once more, B's own file system stays.
+        assert_eq!(made(&r.ok(B, &CLOSE)), 0, "{name}");
+        assert_eq!(r.files(), "B", "{name}");
+    }
+}
+
+/// The same whichever processes run the stages, and however often format is
+/// stopped: status says so, and nothing but a format that ended is enough.
+#[test]
+fn format_is_due_until_one_has_ended() {
+    let r = Rescue::array("again-due", FAR);
+    r.ok(A, &CLOSE);
+    r.ok(B, &PARTITION);
+    r.ok(B, &["--only", "assemble", "--commit"]);
+    let due = "format     not done       (the file systems there are from before this session's partition stage)\n";
+    let (text, v) = r.status(B);
+    assert!(
+        text.contains(due) && text.ends_with("next: format\n"),
+        "{text}"
+    );
+    assert_eq!(v.get_str("next"), Some("format"));
+    assert_eq!(
+        v.at(&["resume"]).unwrap().compact(),
+        r#"{"go_on":true,"why":[],"stages":["format","mount","restore","boot","close"]}"#
+    );
+    // Another backup's layout, with a dump time of its own, says the same.
+    let mut other = r.lay.v.clone();
+    other.put("generated", "2026-12-02T02:00:00Z");
+    let o = opts(B, &["--only", "status"]);
+    let text = status::run(&Layout::from_json(other).unwrap(), &o, &r.s).1;
+    assert!(text.contains(due), "{text}");
+    *r.fails.borrow_mut() = Some("mkfs.btrfs ");
+    let (code, text, _) = r.go(B, &["--through", "close", "--commit"]);
+    assert_eq!((code, r.files().as_str()), (EXIT_FAILED, "A"), "{text}");
+    assert_eq!(made(&r.ok(B, &["--through", "format", "--commit"])), 1);
+    let (text, _) = r.status(B);
+    assert!(text.contains("\nformat     done"), "{text}");
+    assert_eq!(made(&r.ok(B, &["--through", "close", "--commit"])), 0);
+    assert_eq!(r.files(), "B");
+}
+
+/// Closed before format ended, the array holds A's file system: Go on, which
+/// would open it and make nothing, isn't offered (bko-rescue's runs).
+#[test]
+fn no_going_on_by_opening_what_format_never_made() {
+    let r = Rescue::array("again-due-closed", FAR);
+    let ok = |snap: &str, a: &[&'static str]| r.ok(snap, &[a, &["--json"]].concat());
+    let resume = |snap: &str| r.status(snap).1.at(&["resume"]).unwrap().compact();
+    ok(A, &CLOSE);
+    ok(B, &PARTITION);
+    ok(B, &["--through", "assemble", "--commit"]);
+    ok(B, &["--only", "close", "--commit"]);
+    assert_eq!(
+        resume(B),
+        r#"{"go_on":false,"why":["no format stage has ended since this session's partition stage, and Go on opens what's there without making anything; start again"],"stages":[]}"#
+    );
+    // After a format stage that ended it is offered, as before.
+    ok(B, &PARTITION);
+    ok(B, &["--through", "format", "--commit"]);
+    ok(B, &["--only", "close", "--commit"]);
+    assert_eq!(
+        resume(B),
+        r#"{"go_on":true,"why":[],"stages":["open","mount","restore","boot","close"]}"#
+    );
+}

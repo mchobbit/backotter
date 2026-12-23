@@ -180,6 +180,42 @@ pub(crate) fn partition_unfinished_on(
         })
 }
 
+/// Written at the end of a partition stage for each target TGT, with its
+/// size and kernel identity (`unfinished_disk_line`), and gone once a format
+/// stage has ended: until then the file systems found there are older than
+/// the partitions.  On Linux the partition stage zeroes each partition's
+/// first 4 MiB, but an md array whose data starts past that gives them back,
+/// UUID and all, when assemble makes it again; elsewhere it zeroes none.  By
+/// the disk alone, as each backup has a layout of its own.  A reboot clears
+/// them (not on Haiku), and an older bko-holt writes none: the file systems
+/// alone decide then, as nothing says whether they hold a restore.
+fn unformatted_marker(tgt: &str) -> String {
+    format!("{RUN_DIR}/unformatted/{tgt}")
+}
+
+/// `unformatted_marker` of each of MAPPING's targets, and what it says.
+pub(crate) fn unformatted_marks(
+    mapping: &target::Mapping,
+    system: &target::System,
+    sys: &Sys,
+) -> Vec<(String, String)> {
+    let targets = mapping.pairs.iter().filter_map(|(_, t)| system.disk(t));
+    targets
+        .map(|t| {
+            let says = unfinished_disk_line(t, sys) + "\n";
+            (unformatted_marker(&t.b.name), says)
+        })
+        .collect()
+}
+
+/// Whether this session's partition stage ran on one of MAPPING's targets
+/// and no format stage has ended since.
+fn unformatted(mapping: &target::Mapping, system: &target::System, sys: &Sys) -> bool {
+    unformatted_marks(mapping, system, sys)
+        .iter()
+        .any(|(mark, text)| sys.read(mark).as_ref() == Some(text))
+}
+
 /// Haiku's restart mark (RT14): Haiku publishes a new table's partitions
 /// only at boot, so a stage after partition can't run in the boot the
 /// table was written in.  A committed partition stage on such a system
@@ -872,11 +908,20 @@ pub(crate) fn read_as<'a>(
         tally(total - bad.len(), total)
     };
     let unfinished = st == State::Done && unfinished_here(Stage::Format, layout, &mapping, sys);
+    let older = st == State::Done && unformatted(&mapping, &system, sys);
     out.push((
         Stage::Format,
-        if unfinished { State::Partly } else { st },
+        if unfinished {
+            State::Partly
+        } else if older {
+            State::NotDone
+        } else {
+            st
+        },
         if unfinished {
             "this session's format stage stopped or failed before its end".into()
+        } else if older {
+            "the file systems there are from before this session's partition stage".into()
         } else if bad.is_empty() {
             String::new()
         } else {
@@ -1738,8 +1783,11 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     // open, format's row reads the file systems as they are: not all
     // there means the first run stopped before format ended, and only
     // Start again makes them (behind containers the row can't tell until
-    // they're open; mount then fails on what's missing).
-    if opening
+    // they're open; mount then fails on what's missing).  In the session
+    // its partition stage ran in, the mark tells, whatever is there.
+    if opening && unformatted(&r.mapping, &r.system, sys) {
+        why.push("no format stage has ended since this session's partition stage, and Go on opens what's there without making anything; start again".into());
+    } else if opening
         && matches!(assembled_row, Some(State::Nothing))
         && !matches!(row(Stage::Format), Some(State::Done | State::Nothing))
     {

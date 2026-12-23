@@ -152,6 +152,14 @@ before its sfdisk: the first 4 MiB and the last 1 MiB), so another used
 disk that came up under the kernel name is still refused, a copy of the
 table over data no probe names too.  `format` first unmounts the btrfs top levels and
 keystore that attempt left mounted.
+Nor do the file systems on the disks say that `format` ran: `partition`
+zeroes each partition's first 4 MiB (none on the BSDs, illumos and Haiku),
+and an md array whose data starts past that gives an earlier restore's back,
+UUIDs and all, when `assemble` makes it again.  So `partition` ends by
+writing `RUN_DIR/unformatted/DISK` for each target (its size, serial and
+WWID; no layout, as each backup has its own), which only the end of a
+`format` stage removes, and `format`'s row is "not done" while it's there,
+whichever runs the two stages are in (QA 3).
 The boot stage likewise removes `boot.done` as it begins (audit
 rewrite-6), and writes `boot.started` with the copy marks' text.  Once
 the tree is closed close's row reads done, and the rows of mount, restore
@@ -170,7 +178,10 @@ the copy is in (a text `--only format` over a finished restore; under
 snapshot too: a later run with another `--snapshot` neither skips the copy
 as done nor copies over it, but is refused, saying which one is there
 (holt-json.md, "The copy marks (J10)").
-A reboot clears these marks, and the rows decide as before.  A shared btrfs snapshot an earlier restore stage made is
+A reboot clears these marks, and the rows decide as before (after one
+between `assemble` and `format`'s end, nothing tells what an md array gave
+back from what `format` made).
+A shared btrfs snapshot an earlier restore stage made is
 kept and made exact again (audit meta-3).
 
 So a lost state file (a reboot in the middle) costs nothing, and the state

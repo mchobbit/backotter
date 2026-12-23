@@ -127,7 +127,9 @@ Read from the code, so the protocol is built on what's there.
   copy marks' text).
   partition, assemble and format are not done while their
   `RUN_DIR/STAGE.unfinished` mark (written as each begins, removed after
-  its last command) is this layout's (audit exec-1, exec-3).
+  its last command) is this layout's (audit exec-1, exec-3).  Nor is format
+  between a partition stage's end and a format stage's on the same disk
+  (`RUN_DIR/unformatted/DISK`, layload.md; QA 3).
 - `exec::run`: the same checks first (exit 4 on any problem, nothing
   written); `--commit` refused under `--sysroot` or not root (exit 1);
   `--through` skips a stage status shows done or nothing to do (no skip
@@ -1034,7 +1036,10 @@ names resolve): `status::rows`, structured.
   (`Reading::openable`).  With nothing to open, file systems not all
   there are no Go on (the first run stopped before format ended); behind
   containers that can't be told until they're open, and mount then fails
-  on what's missing.  Otherwise the Resume screen offers only Start
+  on what's missing.  Nor is there one, in the session the partition stage
+  ran in, before a format stage has ended (`RUN_DIR/unformatted/DISK`): the
+  file systems there may be an earlier restore's.
+  Otherwise the Resume screen offers only Start
   again: `--only close` if anything is open, then `--only partition` with
   every target in `--erase` (it wipes, and clears the copy marks), then
   `--through close`, `--erase` kept.  bko-rescue never works this out

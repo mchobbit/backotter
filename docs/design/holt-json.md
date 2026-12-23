@@ -383,7 +383,8 @@ keeps today's behaviour.
 5. **The restore stage is done only with its mark** (`restore.done`), in
    status's row and in `--through`'s skip (J10).  The copy marks are
    written in text mode too, where the row reads them only to see a copy
-   that began and didn't end (audit meta-3); under `--json` a
+   that began and didn't end (audit meta-3) or is another snapshot's
+   (J10); under `--json` a
    mark that can't be written fails the run (exit 1), where text mode
    goes on without it.  A partition stage that runs removes both marks in
    either mode, and under `--json` `boot.done` as well (J10).
@@ -940,7 +941,7 @@ names resolve): `status::rows`, structured.
    {"name": "close", "state": "not_done", "why": "not made: …"}
  ],
  "next": "assemble", "all_done": false,
- "marks": {"partitioned": ["nvme0n1"], "restore_started": true, "restore_complete": false, "boot": false},
+ "marks": {"partitioned": ["nvme0n1"], "restore_started": true, "restore_complete": false, "boot": false, "snapshot": "3a91f0c2…"},
  "targets": [{"source": "sda", "node": "nvme0n1", "ours": true, "same_identity": false, "recorded": true, "resumable": true}],
  "temporary_keys": [{"name": "cryptsrv", "kept": true}],
  "resume": {"go_on": false, "why": ["vda -> /dev/nvme0n1: assemble would make what it makes anew there, over the copy this session's restore began on it; to start again, run --only partition with --erase /dev/nvme0n1, which wipes it first"], "stages": []},
@@ -993,6 +994,11 @@ names resolve): `status::rows`, structured.
 - `marks`: what this RAM session recorded: the partition stage's table
   records, the copy's start and complete marks (new, J10) and
   `boot.done`.  All are in RUN_DIR, so a reboot forgets them.
+  `snapshot`: the one the copy begun on these targets is of, as
+  `--snapshot` named it, whatever its layout (each backup of a machine
+  has its own); null when no copy began on them in this session, or its
+  mark, an older bko-holt's, names none.  With another `--snapshot`,
+  `restore_complete` is false.
 - `targets`: per target, `ours` (`TargetDisk::is_ours`), `same_identity`
   and `recorded`, as the plan's.  `ours` alone is no evidence of load's
   work: the source machine's own disk is "ours" too.  `resumable`
@@ -1011,7 +1017,8 @@ names resolve): `status::rows`, structured.
   (RT10o); and no temporary key is
   lost before `boot` ran (when Go on opens: `key_lost`'s texts); and no
   stage `--through` would run next makes something anew over this
-  session's restore (`remake_after_restore`).  `stages` (RT10o): what Go
+  session's restore (`remake_after_restore`); and `marks.snapshot` isn't
+  another than `--snapshot`'s (J10).  `stages` (RT10o): what Go
   on runs, in order, each `--only STAGE --commit`: when it opens, `open`,
   then `mount`, `restore` and `boot` unless done (or nothing, or this
   session's mark says so: a complete copy, a boot that ran), then
@@ -1053,7 +1060,9 @@ names resolve): `status::rows`, structured.
   `partly`, why "the copy didn't finish in this session" (`marks` says
   whether it started).  `--through` under `--json`
   skips by this same row, so a stopped or failed copy always runs again.
-  Text mode's row is unchanged.
+  Text mode's row is unchanged.  In both, with another snapshot's copy
+  there, it is `partly`, why "this session's copy there is of snapshot
+  3a91f0c2".
 
 ### `bko-holt-events`
 
@@ -2040,6 +2049,7 @@ lists every one.
 | `repo_has_password` | new, `--json` only | | internal |
 | `erase_required` | new (J19; in text mode too since audit mut-1, where the run would wipe it, or where this session's records, or with no `--map` another attached disk's identifiers, put its source disk on another disk): a target that isn't blank, not in `--erase`, no record of this session (a target with no serial or WWID: no record, or not the disk the record speaks of, which carries the recorded table or, for a source disk with no table, holds nothing but that disk's content: open-findings-A entry 5, review-today P-8) | `disk`, `target`, `ours`, `same_identity`; `recorded_on` or `carried_on` (text mode only, the other disks) | Review with the disk in the ERASED list, or Start again |
 | `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first.  In text mode too, and with no restore begun (`load/keptwipe.rs`; "No remaking under a restore"): `assemble` would clear a container whose LUKS2 header the backup kept, on a target that nothing says was just emptied | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
+| `other_snapshot` | in text mode too (J10): the run reaches `restore`, on a target this session's copy has begun on from another snapshot, with no `partition` or `format` in the same run making it anew first | `disk`, `target`, `snapshot` (that copy's), `given` (this run's) | Resume's Start again, or that `--snapshot` |
 | `tree_not_targets` | new (audit exec-2-only): `--only restore` or `--only boot`, where the mount a write at `--target` or at a mount point of the tree reaches (the deepest one on top at that place or above it, within `--target`) is on a disk here that is no target, or is a ZFS dataset whose pool's vdevs are on one and on none of the targets (another restore's tree mounted there, over the targets' or with none of theirs mounted; A25's gaps: a ZFS tree, and a place with nothing of the targets' reachable at it): the stage would write into that disk's tree.  A `--through` run isn't refused: its mount row doesn't count such a mount, nor one of the targets' that another mount hides, and its mount stage mounts theirs over it | `path`, `disk` (the disk the mount, or its pool, is on) | Start again (close first), or the mount stage before the stage |
 | `open_refused` | new, `--json` `--only open` (J14, RT10o): a target this session has no partition record of isn't an earlier restore's (`target::resumable`): its table isn't the layout's, it doesn't carry the layout's identifiers, it is the source machine's own disk (`same_identity`), or it can't be told from it (no WWID or serial on either side to compare; RT10o's review) | `disk`, `target`, `why` (`table`, `not_ours`, `same_identity`, `unknown_identity`) | Resume's Start again |
 | `key_lost` | new, `--only open` (J14, RT10o): a container whose only key was load's temporary one (no `--key-file` for it) can't be opened: the key's file is gone (a reboot), or, for LUKS and GELI, this session's boot replaced it with the restored key file | `name`, `kind`, `path` | Start again, or `--key-file NAME=FILE` with a key it opens with |
@@ -2534,7 +2544,9 @@ the rigs see nothing new.
 
 - When `restore` starts, load removes `RUN_DIR/restore.done` and writes
   `RUN_DIR/restore.started` (beside `boot.done`), naming the layout (host
-  and dump time) and the targets.  A `partition` stage that runs removes
+  and dump time), the targets and the snapshot (`--snapshot`'s word; the
+  other marks with "the copy marks' text" name none).  A `partition` stage
+  that runs removes
   both before its first command (the disks are new again), and under
   `--json` `boot.done` too.  The marks are written in text mode as well
   (in RAM), so a JSON run after a text run sees the truth.
@@ -2554,6 +2566,18 @@ the rigs see nothing new.
   meta-3, VM M2-T2).  The stage's own read-back reads the tree alone.
   In both modes, with `--repo`, the row is done only with the thin snapshots
   the stage makes (layload.md, "`assemble`").
+- A copy is gone on with, and is done, only for the snapshot it is of, in
+  both modes: the archiver deletes nothing, so another's over it would
+  leave both backups' files there.  With `--repo` and another
+  `--snapshot` than the marks', on any of the same targets, status has no
+  Go on and a run that would copy there is `other_snapshot`, exit 4,
+  nothing written, `--only restore` too.  It is the same snapshot with the
+  same words (`latest` both times), or with one ID the start of the
+  other's (8 characters or more), and the same path; one reached through
+  a copy of the repository has another ID, so it is another.  Without
+  `--repo`, or with marks that name none (an older bko-holt's), the layout
+  and the targets alone decide.  After a reboot nothing says which it was:
+  bko-rescue's Resume says so (rescue-screens.md, "7. Resume offer").
 
 ### Never over the old system (J19)
 

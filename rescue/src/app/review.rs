@@ -11,7 +11,10 @@
 //!   when a target holds an earlier restore of the layout (`ours`, not the
 //!   source's own disk, unrecorded, and `resumable`: known to be another
 //!   disk).  Go on only when status's `resume.go_on` says so; else Start
-//!   again alone.  Go on's runs are status's `resume.stages`, each `--only
+//!   again alone.  When status can't name the backup the disks were being
+//!   filled from (`marks.snapshot`), Go on is said to be for the chosen
+//!   one alone and doesn't have the focus.
+//!   Go on's runs are status's `resume.stages`, each `--only
 //!   STAGE --commit`: when they begin with `open` (RT10o), which opens
 //!   what the first session made and makes nothing, Review's plan may
 //!   name `erase_required` for those disks (they have no record until
@@ -34,7 +37,9 @@
 //!   it.
 //! - Start again (J14's interim): Review plans `--through plan` with
 //!   every target in `--erase` and shows each ERASED (with this session's
-//!   record the plan skips partition, so it says no target is wiped), and
+//!   record the plan skips partition, so it says no target is wiped, and
+//!   may name the copy there, `other_snapshot` or `remake_after_restore`:
+//!   passed over), and
 //!   the runs are `--only close` when anything is open, `--only
 //!   partition` (the stage that wipes them), `--through close`.  The
 //!   containers are made anew, so their passphrases are asked again,
@@ -532,9 +537,13 @@ impl App {
         text.push_str("\n\n");
         let mut m;
         if st.go_on {
-            text.push_str(s::RESUME_CHOICES);
+            // The copy deletes nothing: over another backup's it would
+            // leave both backups' files there.
+            let sure = st.makes_anew() || (st.snapshot.is_some() && st.snapshot == self.snap_arg());
+            text.push_str(&if sure { s::RESUME_CHOICES.to_string() } else { s::resume_choices_unsure(&self.snap_when().0) });
             m = Message::new(Chrome::ours(s::SCR_RESUME, s::RESUME_TITLE), Clean::text(&text, cap::PROBLEM));
             m.buttons = vec![Button::other(s::BTN_GO_ON, None, B_GO_ON), Button::other(s::BTN_START_AGAIN, None, B_START_AGAIN), Button::back()];
+            m.focus = if sure { 0 } else { 2 };
         } else {
             let why: Vec<String> = st.why_not.iter().take(4).map(|w| Clean::line(w, cap::LINE).as_str().to_string()).collect();
             text.push_str(&s::resume_only_again(&why.join("; ")));
@@ -603,10 +612,14 @@ impl App {
         // (`remake_after_restore`), which Go on's runs never do (status's
         // `resume.stages`).
         let opens = go_on && self.status.as_ref().is_some_and(plan::Status::opens);
+        // Start again's `--only partition` wipes the copy the plan still
+        // finds there, another backup's (`other_snapshot`) or not
+        // (`remake_after_restore`).
         let problems: Vec<plan::Problem> = p
             .problems
             .iter()
             .filter(|x| !(again && open && x.code == "ours_busy") && !(opens && ["erase_required", "remake_after_restore"].contains(&x.code.as_str())))
+            .filter(|x| !(again && ["other_snapshot", "remake_after_restore"].contains(&x.code.as_str())))
             .cloned()
             .collect();
         let full = ui.full_screen();
@@ -952,8 +965,9 @@ impl App {
             // changed since it was shown, goes back to Disks.
             c if plan::DISK_CODES.contains(&c) || c == "plan_changed" => vec![(s::BTN_TO_DISKS.to_string(), Go::BackTo(Step::Disks))],
             c if plan::KEY_CODES.contains(&c) && self.history.contains(&first_key) => vec![(s::BTN_TO_PASSPHRASES.to_string(), Go::BackTo(first_key))],
-            // Made anew over this session's restore: Resume's Start again.
-            "remake_after_restore" if self.history.contains(&Step::Resume) => vec![(s::BTN_TO_RESUME.to_string(), Go::BackTo(Step::Resume))],
+            // Made anew over this session's restore, or another backup
+            // copied over it: Resume's Start again.
+            "remake_after_restore" | "other_snapshot" if self.history.contains(&Step::Resume) => vec![(s::BTN_TO_RESUME.to_string(), Go::BackTo(Step::Resume))],
             _ => Vec::new(),
         };
         let p = super::Problem {

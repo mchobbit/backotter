@@ -145,6 +145,9 @@ struct Seen {
     besides: Vec<(&'static str, String)>,
     /// The same for every load before Review's.
     disks_plan: Option<fn(usize, String) -> String>,
+    /// The status documents as this makes them of the scenario's (recorded
+    /// before `marks.snapshot`).
+    status: Option<fn(String) -> String>,
 }
 
 /// Something another bko-rescue does while the app looks on.
@@ -491,6 +494,9 @@ impl Fake {
                         }
                         if let (Some(f), false) = (seen.disks_plan, a.iter().any(|x| x == "--only-disk")) {
                             stdout = f(0, String::from_utf8(stdout).unwrap()).into_bytes();
+                        }
+                        if let (Some(f), true) = (seen.status, a.windows(2).any(|w| w == ["--only", "status"])) {
+                            stdout = f(String::from_utf8(stdout).unwrap()).into_bytes();
                         }
                         Output { code: Some(code), stdout, ..Output::default() }
                     }
@@ -906,6 +912,13 @@ impl Shots {
             .filter(|l| !l.is_empty())
             .collect();
         rows.join(" ")
+    }
+
+    /// The button the n-th dialog titled `title` starts on.
+    fn focused(&self, title: &str, n: usize) -> String {
+        let d = self.shots.iter().filter(|(t, _)| t == title).nth(n).unwrap().1.dump(Lines::Utf8, true);
+        let rows: Vec<&str> = d.lines().collect();
+        (0..24).flat_map(|i| rows[i].chars().zip(rows[25 + i].chars())).filter(|(_, a)| *a == 'D').map(|(c, _)| c).collect()
     }
 
     fn titles(&self) -> Vec<String> {
@@ -4729,6 +4742,80 @@ fn go_on_after_a_close_opens_first() {
     for (r, st) in runs.iter().zip(["open", "mount", "restore", "boot", "close"]) {
         assert!(r.contains(&format!(" --only {st} ")) && r.ends_with(" --commit") && !r.contains("--erase"), "{r}");
     }
+}
+
+/// Go on is only for the backup the disks were being filled from: a copy
+/// deletes nothing, so another's would leave both backups' files there.
+/// When status's `marks.snapshot` is the one chosen, Resume is as ever;
+/// when it names none (a reboot forgot it, or an older bko-holt's mark
+/// doesn't say), Resume says so, with the date of the one chosen, and
+/// Enter there isn't Go on.
+#[test]
+fn go_on_says_which_backup_it_is_for() {
+    let named: fn(String) -> String = |d| {
+        let v = d.replace(r#""boot": false}"#, r#""boot": false, "snapshot": "a7f3c9015f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f"}"#);
+        assert_ne!(v, d);
+        v
+    };
+    let none: fn(String) -> String = |d| d.replace(r#""boot": false}"#, r#""boot": false, "snapshot": null}"#);
+    let title = "A restore was started here before";
+    for (scenario, status, known) in [("app-rec-closed", Some(named), true), ("app-rec-closed", None, false), ("app-rec-reboot", Some(none), false)] {
+        let mut t = restore_t(scenario, false);
+        t.seen.borrow_mut().status = status;
+        let pass = b"for md1".to_vec();
+        let mut ui = Shots::new(script(&[&to_disks(), &[B(B_DONE), P, P, Secrets(vec![pass]), P], &[B(B_GO_ON), P, Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        let r = ui.flat(title, 0);
+        let said = if known {
+            "Go on: nothing is erased."
+        } else {
+            "Go on: only for a restore of the same backup, the one of 22 Nov 2026 02:00 UTC+01:00."
+        };
+        assert!(r.contains(said) && r.contains("Which backup it was isn't known here.") != known, "{scenario}: {r}");
+        assert!(r.contains("Start again: everything on these disks is erased first.") && r.contains("asks for the serials."), "{r}");
+        assert_eq!(ui.focused(title, 0), if known { "< Go on >" } else { "< Back >" }, "{scenario}");
+        assert!(ui.flat("Ready to restore", 0).contains("No problems found."), "Go on is still there: {scenario}");
+        if scenario == "app-rec-reboot" {
+            ui.golden(title, 0, "resume-which-backup");
+        }
+    }
+}
+
+/// The disks are being filled from another backup than the one chosen:
+/// bko-holt's status has no Go on, so Resume offers Start again alone.  It
+/// wipes them first, so what its plan says of that copy, still there as the
+/// plan is made (`other_snapshot`, `remake_after_restore`), doesn't block it.
+#[test]
+fn another_backup_than_the_disks_starts_again() {
+    let mut t = disks_t("app-rec-debian13-again", false);
+    t.seen.borrow_mut().status = Some(|d| {
+        let v = d
+            .replace(r#""boot": false}"#, r#""boot": false, "snapshot": "3be04d2a5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f5f"}"#)
+            .replace("vdb: this session's restore began there, and the next stage would make it anew", "the copy on these disks is of another backup (snapshot 3be04d2a, not a7f3c901)");
+        assert!(v.contains("snapshot 3be04d2a"), "{v}");
+        v
+    });
+    t.seen.borrow_mut().review_plan = Some(|_, d| {
+        let two = r#"{"code": "other_snapshot", "text": "of snapshot 3be04d2a", "disk": "vda", "target": "vdb"}, {"code": "remake_after_restore", "text": "made anew", "disk": "vda", "target": "vdb", "stage": "format"}"#;
+        d.replacen(r#""problems": ["#, &format!(r#""problems": [{two}, "#), 1)
+    });
+    let (once, new) = (b"for md1".to_vec(), b"a new one".to_vec());
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[B(B_DONE), P, P, Secrets(vec![once]), P],
+        &[B(B_GO_ON), B(B_START_AGAIN), Secrets(vec![new.clone(), new])],
+        &[P, Serials(vec!["12.9 GB vdb".into(), "12.9 GB vdc".into()]), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let r = ui.flat("A restore was started here before", 0);
+    assert!(r.contains("It can't be gone on with: the copy on these disks is of another backup (snapshot 3be04d2a, not a7f3c901)."), "{r}");
+    assert!(!r.contains("< Go on >") && r.contains("< Start again >"), "{r}");
+    let review = ui.flat("Ready to restore", 0);
+    assert!(review.contains("No problems found."), "{review}");
+    let stages: Vec<holt_args::Stage> = t.app.reviewed.iter().map(|l| l.stage.clone()).collect();
+    assert_eq!(stages, [holt_args::Stage::Only("close".into()), holt_args::Stage::Only("partition".into()), holt_args::Stage::Through("close".into())]);
 }
 
 /// stick-three's api document as a bko-holt that writes

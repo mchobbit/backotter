@@ -678,6 +678,9 @@ pub struct Status {
     pub all_done: bool,
     pub partitioned: Vec<String>,
     pub restore_started: bool,
+    /// The backup this session's copy there is of, as `--snapshot` named
+    /// it; None when bko-holt can't say (a reboot forgot it).
+    pub snapshot: Option<String>,
     pub recorded: Vec<String>,
     pub go_on: bool,
     pub why_not: Vec<String>,
@@ -720,6 +723,12 @@ impl Status {
         !self.earlier.is_empty() && self.done("partition")
     }
 
+    /// Go on makes the file systems anew, so no file copied before is left
+    /// on them.
+    pub fn makes_anew(&self) -> bool {
+        self.resume_stages.first().or(self.next.as_ref()).is_some_and(|x| ["partition", "assemble", "format"].contains(&x.as_str()))
+    }
+
     /// Go on opens first: an earlier session's work, after a reboot (J14).
     pub fn opens(&self) -> bool {
         self.resume_stages.first().is_some_and(|x| x == "open")
@@ -750,6 +759,7 @@ pub fn read_status(v: &Value) -> Result<Status, String> {
         all_done: v.get_bool("all_done") == Some(true),
         partitioned: v.at(&["marks", "partitioned"]).and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default(),
         restore_started: v.at(&["marks", "restore_started"]).and_then(Value::as_bool) == Some(true),
+        snapshot: v.at(&["marks", "snapshot"]).and_then(Value::as_str).map(str::to_string),
         recorded: v.arr_at(&["targets"]).iter().filter(|t| t.get_bool("recorded") == Some(true)).filter_map(|t| st(t, "node")).collect(),
         // Fail closed: Go on only when bko-holt says it is safe.
         go_on: v.at(&["resume", "go_on"]).and_then(Value::as_bool) == Some(true) && unknown.is_empty(),

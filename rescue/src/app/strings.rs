@@ -1082,6 +1082,12 @@ pub fn resume_head(host: &str) -> String {
 }
 pub const STARTED_NOT_FINISHED: &str = "started, not known to be finished";
 pub const RESUME_CHOICES: &str = "Go on: nothing is erased.  What isn't done is done again, your files copied back over what is there, then the rest.\nStart again: everything on these disks is erased first.\nEither way, Review comes next and asks for the serials.";
+/// The choices when which backup the disks were being filled from isn't
+/// known: Go on's line names the chosen one, made WHEN.
+pub fn resume_choices_unsure(when: &str) -> String {
+    let rest = RESUME_CHOICES.split_once('\n').map_or("", |x| x.1);
+    format!("Go on: only for a restore of the same backup, the one of {when}.  Which backup it was isn't known here.  Nothing is erased, so files of another would stay on these disks.\n{rest}")
+}
 pub fn resume_only_again(why: &str) -> String {
     format!("It can't be gone on with: {why}.\nStart again erases everything on these disks first.  Review comes next and asks for the serials.")
 }

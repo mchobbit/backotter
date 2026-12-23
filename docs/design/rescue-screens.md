@@ -1488,8 +1488,17 @@ taken as done.
  Tab: buttons | Enter: press | Esc: back
 ```
 
-- Focus starts on < Go on >.  The disks are named, model and serial, so
-  they can be checked against what was meant.
+- Focus starts on < Go on >, except as the next point says.  The disks
+  are named, model and serial, so they can be checked against what was
+  meant.
+- Go on is only for the backup the disks were being filled from: the copy
+  deletes nothing, so another's would leave both backups' files there.
+  `status` names that backup (`marks.snapshot`) until a reboot.  When it
+  names none, and Go on wouldn't make the file systems anew, Go on's line
+  is "Go on: only for a restore of the same backup, the one of 22 Nov 2026
+  02:00 UTC+01:00.  Which backup it was isn't known here.  Nothing is
+  erased, so files of another would stay on these disks.", and the focus
+  starts on < Back >.
 - "Copy your files back" counts as done only when load has marked it
   complete (a mark written when the archiver exits 0; RT10).  `status`
   today calls it done once `/etc/fstab` and `/etc/os-release` exist, which
@@ -1505,7 +1514,8 @@ taken as done.
   `partition`).
 - After a reboot, on the old computer's own disks, or when a container's
   only key was a temporary one the reboot lost, there is no Go on: only
-  Start again, with bko-holt's reason.
+  Start again, with bko-holt's reason.  Nor when the copy on the disks is
+  known to be of another backup than the one chosen.
 - Start again goes to Review as for new disks.
 - Back goes to Passphrases (or Disks, with no encryption).
 

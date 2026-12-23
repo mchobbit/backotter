@@ -166,7 +166,10 @@ P-2).  With the copy complete (`restore.done`), Go on's stages from there
 are mount, boot, close, not the copy again (audit review P-1).  An assemble
 or format stage removes `restore.done` as it begins: it makes anew what
 the copy is in (a text `--only format` over a finished restore; under
-`--json` that is refused, `remake_after_restore`).
+`--json` that is refused, `remake_after_restore`).  Both marks name the
+snapshot too: a later run with another `--snapshot` neither skips the copy
+as done nor copies over it, but is refused, saying which one is there
+(holt-json.md, "The copy marks (J10)").
 A reboot clears these marks, and the rows decide as before.  A shared btrfs snapshot an earlier restore stage made is
 kept and made exact again (audit meta-3).
 

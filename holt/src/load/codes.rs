@@ -93,6 +93,7 @@ codes! {
         RepoHasPassword => "repo_has_password",
         EraseRequired => "erase_required",
         RemakeAfterRestore => "remake_after_restore",
+        OtherSnapshot => "other_snapshot",
         TreeNotTargets => "tree_not_targets",
         OpenRefused => "open_refused",
         KeyLost => "key_lost",

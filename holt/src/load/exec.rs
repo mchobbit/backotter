@@ -1521,8 +1521,9 @@ fn run_core(
     // filesystems and files, still there).  A stage the layout needs
     // nothing from is still skipped, and without --erase nothing changes.
     let mut wiped = false;
-    // The copy marks' text (status::restore_mark_text), and the options
-    // the restore's read-back reads the tree with.
+    // The marks' text (status::restore_mark_text; the copy marks add the
+    // snapshot), and the options the restore's read-back reads the tree
+    // with.
     let mark = status::restore_mark_text(layout, &p.mapping);
     // The target disks, by kernel name, for settle.rs's fsync.
     let disks: Vec<String> = p.mapping.pairs.iter().map(|(_, t)| t.clone()).collect();
@@ -1739,6 +1740,7 @@ fn run_core(
         }
         // A new tree needs its own boot stage.
         if s == Stage::Restore {
+            let mark = status::copy_mark_text(layout, &p.mapping, opts);
             let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
             let _ = std::fs::remove_file(sys.p(&status::boot_started_marker()));
             // Its restored key files are new too: boot's key steps run
@@ -2306,6 +2308,7 @@ fn run_core(
         // snapshots' flags, thin_restore, the atimes' capture all come
         // after the archiver) and its read-back (J10).
         if s == Stage::Restore {
+            let mark = status::copy_mark_text(layout, &p.mapping, opts);
             if let Err(e) = write_mark(sys, &status::restore_done_marker(), &mark) {
                 if opts.json {
                     log_line(&mut log, &format!("FAILED: {e}"));
@@ -2338,7 +2341,7 @@ fn run_core(
     for x in note_texts.iter().filter(|x| x.contains("WARNING")) {
         err += &format!("bko-holt load: {x}\n");
     }
-    if let Some(w) = restored_nothing(layout, opts, sys, &p, stages, &skipped, &mark) {
+    if let Some(w) = restored_nothing(layout, opts, sys, &p, stages, &skipped) {
         log_line(&mut log, &format!("WARNING: {w}"));
         err += &format!("bko-holt load: WARNING: {w}\n");
     }
@@ -2354,7 +2357,7 @@ fn run_core(
 /// stage that makes or fills the disks (partition, assemble, format,
 /// restore) was skipped as done already (SKIPPED, of STAGES), and this
 /// session has no record of a restore onto these targets (no partition
-/// record, restore.started not this layout's MARK).  That is the source's
+/// record, restore.started not this layout's).  That is the source's
 /// own disk as found, unchanged, with no --erase, which text mode takes as
 /// it is, as it always did (it wipes nothing, so the erase gate lets it
 /// by); or an earlier session's restore after a reboot.  Either way the
@@ -2369,7 +2372,6 @@ fn restored_nothing(
     p: &plan::Planned,
     stages: &[Stage],
     skipped: &[(Stage, State)],
-    mark: &str,
 ) -> Option<String> {
     opts.through?;
     let making = [Stage::Partition, Stage::Assemble, Stage::Format, Stage::Restore];
@@ -2380,7 +2382,7 @@ fn restored_nothing(
     {
         return None;
     }
-    if sys.read(&status::restore_started_marker()).as_deref() == Some(mark) {
+    if status::copy_marked(&status::restore_started_marker(), layout, &p.mapping, sys) {
         return None;
     }
     // (Against the layout as fitted: the records are of the tables the
@@ -4971,8 +4973,8 @@ mod tests {
         t.file(&archiver, "");
         let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
         let m = crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping;
-        let mark = status::restore_mark_text(&lay, &m);
-        assert_eq!(mark, "layout deb13 -\ntarget vda vdb\n");
+        let mark = status::copy_mark_text(&lay, &m, &opts_of(&[]));
+        assert_eq!(mark, "layout deb13 -\ntarget vda vdb\nsnapshot latest\n");
         let a = [
             "--map",
             "vda=vdb",
@@ -5036,9 +5038,10 @@ mod tests {
         let (t, s, l) = restored("load-exec-meta3-text", "/usr/sbin/rustic-bko");
         t.file("/usr/sbin/rustic-bko", "");
         let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
-        let mark = status::restore_mark_text(
+        let mark = status::copy_mark_text(
             &lay,
             &crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping,
+            &opts_of(&[]),
         );
         let archiver = |l: &str| l.contains("rustic-bko -P ") && l.contains(" --repository /srv/r");
         // The copy ran; a step after it failed.
@@ -5257,9 +5260,10 @@ mod tests {
         let (t, s, l) = restored("load-exec-done", "/usr/sbin/rustic-bko");
         t.file("/usr/sbin/rustic-bko", "");
         let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
-        let mark = status::restore_mark_text(
+        let mark = status::copy_mark_text(
             &lay,
             &crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping,
+            &opts_of(&[]),
         );
         let archiver = |l: &str| l.contains("rustic-bko -P ") && l.contains(" --repository /srv/r");
         let earlier = || {

@@ -1956,7 +1956,9 @@ mount that refuses every mount).
   - Resume (J14 interim): `status --json` with the map after Disks (a
     resume's passphrase is asked once) and again with the keys; shown
     when this session's records show work (`recorded`, `partitioned`,
-    `restore_started`); Go on only with `resume.go_on`.  Go on's run is
+    `restore_started`); Go on only with `resume.go_on`, and preselected
+    only when `marks.snapshot` is the chosen backup or it makes the file
+    systems anew.  Go on's run is
     `--only` status's `next`, no `--erase`; RT12's second part runs the
     rest stage by stage.
 - **Found, not fixed (for holt):** `load --only plan --json` reports
@@ -1991,7 +1993,8 @@ mount that refuses every mount).
   - Back inside Disks (the start-up keyboard offer, a key it can't ask,
     a failed plan or status) is the overview, not Snapshot; Review's "Go
     back and change it" is Disks (`Go::BackTo`), a key's problem the
-    passphrases, `remake_after_restore` the Resume choice.
+    passphrases, `remake_after_restore` and `other_snapshot` the Resume
+    choice.
   - Review blocks (and says why) a target the plan writes that isn't
     among its candidates, and a plan with nothing to confirm.
   - No Advanced once a shrink or grow is agreed (bko-holt refuses

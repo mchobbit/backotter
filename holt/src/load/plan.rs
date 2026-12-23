@@ -1091,9 +1091,15 @@ fn check_listed(
         let would = would_run(layout, opts, sys, &system, &mapping, &built, || super::status::rows(given, opts, sys).0);
         // Nothing made anew over this session's restore (J19).
         problems.extend(super::status::remake_problems(&mapping, &system, &would, sys));
+        problems.extend(super::status::snapshot_problems(&mapping, &system, &would, opts, sys));
         kept_wipe = Some(super::keptwipe::problems(layout, opts, &system, sys, &mapping, &built, &would));
         JsonFacts { plan_sha256, recorded, partition_runs: would.partition, writes: would.writes }
     });
+    // Nothing copied over another snapshot's copy, in text mode either.
+    if !opts.json && super::status::other_snapshot(&mapping, opts, sys).is_some() {
+        let would = would_run(layout, opts, sys, &system, &mapping, &built, || super::status::rows(given, opts, sys).0);
+        problems.extend(super::status::snapshot_problems(&mapping, &system, &would, opts, sys));
+    }
     // Nothing cleared under a kept LUKS2 header but what this session has
     // just emptied (load/keptwipe.rs): in text mode too, which makes no other
     // check of a remake.
@@ -1163,7 +1169,7 @@ pub(crate) fn keys_done_late(
             s,
             Stage::Plan | Stage::Status | Stage::Mount | Stage::Boot | Stage::Close
         )
-    }) && super::status::restore_complete(layout, mapping, sys)
+    }) && super::status::restore_complete(layout, mapping, opts, sys)
         && !target::partition_runs(layout, opts, system, sys, mapping)
 }
 
@@ -1178,6 +1184,8 @@ pub struct WouldRun {
     /// Of assemble and format, the ones that run, with a command that
     /// makes something.
     pub remaking: Vec<Stage>,
+    /// Whether it reaches the restore stage.
+    pub restore: bool,
     /// Per target, the stages that would make something anew on it.
     pub writes: Vec<(String, Vec<&'static str>)>,
 }
@@ -1244,6 +1252,7 @@ pub(crate) fn would_run(
     WouldRun {
         partition,
         remaking,
+        restore: runs_stage(Stage::Restore),
         writes,
     }
 }

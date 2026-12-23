@@ -136,12 +136,18 @@ console, so the local screen shows warnings too.
 
 ### Panic sysctls
 
-The sender sets `kernel.panic=10`, `kernel.softlockup_panic=1` and
-`kernel.hardlockup_panic=1`, each only when it is 0 and no sysctl file
-sets it, in `/etc/sysctl.d/91-bko-farm-panic.conf`. A lockup then panics,
-netconsole carries the panic out, and the host reboots 10 s later.
+The sender sets `kernel.panic=10`, `kernel.softlockup_panic=1`,
+`kernel.hardlockup_panic=1` and `kernel.panic_on_oops=1`, each only when it
+is 0 and no other sysctl file sets it, in
+`/etc/sysctl.d/91-bko-farm-panic.conf`. A lockup or an oops then panics,
+netconsole carries the panic out, and the host reboots 10 s later. Without
+`panic_on_oops` an oops kills only the task it hit, whose locks stay held:
+the host can go on half dead while the heartbeat calls it up. That key is
+new on 2026-12-23 (Chopin, Cinqcent and Copland lacked it); a host with an
+earlier install's file gets it when the sender runs again, which writes the
+file whole.
 
-Cage already has all three, and more, from 2026-11-13: see Cage's
+Cage already has all four, and more, from 2026-11-13: see Cage's
 `/etc/bko-watchdog.README` (the SP5100 TCO watchdog through systemd's
 `RuntimeWatchdogSec=60s`, lockups and oopses panic, panics reboot after
 10 s and leave their dmesg in efi_pstore; files

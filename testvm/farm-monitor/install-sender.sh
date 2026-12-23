@@ -16,7 +16,7 @@
 # --console-loglevel: messages below N reach netconsole, default 5
 #   (warnings and KERN_DEFAULT backtraces); 7 adds info, e.g. hung-task
 #   stacks (README: Log level).
-# --no-panic: leave kernel.panic and the lockup sysctls alone.
+# --no-panic: leave kernel.panic and the lockup and oops sysctls alone.
 #
 # Install:
 #   1. package systemd-journal-remote (it ships systemd-journal-upload);
@@ -33,9 +33,12 @@
 #      10 min): the netconsole target, re-pointed when anything moved, and
 #      the console log level raised from 4 to 5 (see README: Log level).
 #   4. kernel.panic=10, kernel.softlockup_panic=1, kernel.hardlockup_panic=1
-#      in /etc/sysctl.d/91-bko-farm-panic.conf, each only when no sysctl
-#      file sets it and it is 0 now (Cage's /etc/sysctl.d/90-bko-lockup.conf
-#      from 2026-11-13 already sets all three: nothing is added there).
+#      and (since 2026-12-23) kernel.panic_on_oops=1 in
+#      /etc/sysctl.d/91-bko-farm-panic.conf, each only when no other sysctl
+#      file sets it and it is 0 now, or this file has it from an earlier
+#      run: an older file gains what it lacks and keeps what it had.
+#      (Cage's /etc/sysctl.d/90-bko-lockup.conf from 2026-11-13 already
+#      sets all four: nothing is added there.)
 #
 # --uninstall: undoes 2-4 (target removed, log level and those sysctls put
 # back, units and files deleted, journal-upload disabled).  --purge also
@@ -276,31 +279,35 @@ systemctl enable bko-netconsole.service bko-netconsole.timer
 systemctl restart bko-netconsole.service || say "WARNING: bko-netconsole failed: journalctl -u bko-netconsole"
 systemctl start bko-netconsole.timer
 
-# 4. panic on lockups, unless something already decides it
+# 4. panic on lockups and oopses, unless something else already decides it
 if ((panic)); then
-    declare -A want=([kernel.panic]=10 [kernel.softlockup_panic]=1 [kernel.hardlockup_panic]=1)
+    declare -A want=([kernel.panic]=10 [kernel.softlockup_panic]=1 [kernel.hardlockup_panic]=1
+                     [kernel.panic_on_oops]=1)
     add=()
-    for key in kernel.panic kernel.softlockup_panic kernel.hardlockup_panic; do
+    for key in kernel.panic kernel.softlockup_panic kernel.hardlockup_panic kernel.panic_on_oops; do
         proc=/proc/sys/${key//.//}
         if [[ ! -e $proc ]]; then
             say "$key: not in this kernel; skipped"; continue
         fi
-        set_by=$(grep -lsE "^[[:space:]]*-?${key//./[./]}[[:space:]]*=" \
+        sets="^[[:space:]]*-?${key//./[./]}[[:space:]]*="
+        set_by=$(grep -lsE "$sets" \
             /etc/sysctl.conf /etc/sysctl.d/*.conf /run/sysctl.d/*.conf \
             /usr/local/lib/sysctl.d/*.conf /usr/lib/sysctl.d/*.conf 2>/dev/null \
             | grep -vx "$PANIC_CONF" | head -n1) || true
         if [[ -n $set_by ]]; then
             say "$key: set by $set_by ($(cat "$proc") now); left alone"
-        elif [[ $(cat "$proc") != 0 ]]; then
+        elif [[ $(cat "$proc") != 0 ]] && ! grep -qsE "$sets" "$PANIC_CONF"; then
             say "$key: $(cat "$proc") already (kernel command line?); left alone"
         else
+            # 0 now, or set by an earlier run of ours: the file is written
+            # whole, so a key left out here would be gone at the next boot.
             add+=("$key = ${want[$key]}")
         fi
     done
     if ((${#add[@]})); then
         {
-            echo "# bko-farm (testvm/farm-monitor/install-sender.sh): a lockup panics,"
-            echo "# a panic reboots after 10 s; netconsole carries the panic out first."
+            echo "# bko-farm (testvm/farm-monitor/install-sender.sh): a lockup or an oops"
+            echo "# panics, a panic reboots after 10 s; netconsole carries the panic out first."
             printf '%s\n' "${add[@]}"
         } >"$PANIC_CONF"
         sysctl -q -p "$PANIC_CONF"

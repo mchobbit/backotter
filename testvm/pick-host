@@ -43,9 +43,12 @@ dropped, with a reason, when it
     long one waits (cmp-run.sh refuses such a --reserve at once).
 
 The rest are ranked: the hosts where --reserve fits now come first, so a job
-that can start starts; then by capacity (how many times over the reserve
-fits, min(room disk / D, room memory / (D + M)): cmp-run.sh's memory room is for
-a job's RAM disk and memory together, since 2026-11-24), then by the lowest
+that can start starts, and of those the overloaded ones last, least loaded
+first (since 2026-12-23: a 1-minute load of 1 a core or more, BUSY_LOAD; the
+line admits by room alone, so the big hosts stood at load 40 to 60 while a
+small one idled); then by capacity (how many times over the reserve fits,
+min(room disk / D, room memory / (D + M)): cmp-run.sh's memory room is for a
+job's RAM disk and memory together, since 2026-11-24), then by the lowest
 load per core.
 "Fits now" and the capacity go by the room the job would be offered after the
 host's cmp-run.sh line (--free's "after DISK MEM": the waiters it may not
@@ -117,6 +120,12 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # store mirror and the Bigfoot link), so its load counts as LOAD_PENALTY higher.
 SHARED_ROLES = ("fleet", "store-mirror")
 LOAD_PENALTY = 4.0
+# From this 1-minute load a core on (load_per_core) a host is overloaded.  Of the 562 holt-warm runs of
+# 2026-12-15 to 23 with a load sample within 2 minutes of their start, the 181 on such a host took
+# 3 times their usual time (the median) and lost 2.6 minutes on average, the others 0.6.  The 5-minute
+# load foretells less: in an hour of 2026-12-23 it was this high at 66 % of the moments followed by
+# 3 minutes at 1.5 runnable tasks a core or more, the 1-minute one at 76 %; at 7 % and 4 % of the calm ones.
+BUSY_LOAD = 1.0
 NEEDS = {"zfs": "zfs", "rescuer": "rescuer", "rescuer-uefi": "rescuer-uefi", "debs": "debs"}
 FIELDS = ("ssh", "name")
 # The reserve the capacity score uses when there is none to go by: a host's score is
@@ -351,9 +360,11 @@ def rank(probes, reserve=None, guests=(), needs=(), rows=None):
     PROBES is {host: parse_probe()'s facts}; ROWS {host: its table row} gives each host's
     roles and arch (left out: no role counts, and the architecture is not checked).
     RESERVE is the job's (D, M) or None.  RANKED is a list of {host, fits_now, score,
-    load_per_core, free, line_room, ceiling, waiting, load, nproc, note} best first
-    (room_of: what fits_now and score go by; note_of: what is to be said about a host
-    with no free room to rank by, or none after its line); DROPPED is {host: [reasons]}.
+    load_per_core, busy, free, line_room, ceiling, waiting, load, nproc, note} best first
+    (room_of: what fits_now and score go by; busy: the host is overloaded, BUSY_LOAD or
+    more a core, so it comes after the others that fit now, and testvm/holt-warm moves
+    idle tags off it; note_of: what is to be said about a host with no free room to rank
+    by, or none after its line); DROPPED is {host: [reasons]}.
     This is the whole decision, and it touches nothing: tests call it with plain dicts."""
     rows = rows or {}
     res = tuple(reserve) if reserve else (SCORE_FLOOR, SCORE_FLOOR)
@@ -401,13 +412,15 @@ def rank(probes, reserve=None, guests=(), needs=(), rows=None):
             continue
         free = p.get("free")
         room, ahead = room_of(p)
+        load = load_per_core(p, rows.get(host) or {})
         ranked.append({"host": host, "free": free, "line_room": p.get("line_room"),
                        "ceiling": p.get("ceiling"),
                        "waiting": p.get("waiting"), "load": p.get("load"), "nproc": p.get("nproc"),
                        "fits_now": fits_room(room, res) and not ahead, "score": round(score_of(room, res), 2),
-                       "load_per_core": round(load_per_core(p, rows.get(host) or {}), 2),
+                       "load_per_core": round(load, 2), "busy": load >= BUSY_LOAD,
                        "note": note_of(p)})
-    ranked.sort(key=lambda x: (not x["fits_now"], -x["score"], x["load_per_core"], x["host"]))
+    ranked.sort(key=lambda x: (not x["fits_now"], x["load_per_core"] if x["fits_now"] and x["busy"] else 0.0,
+                               -x["score"], x["load_per_core"], x["host"]))
     return ranked, dropped
 
 
@@ -584,6 +597,8 @@ def main(argv=None):
         r["_want_arch"] = arch
         rows[h] = r
     ranked, dropped = rank(probes, args.reserve, guests, needs, rows)
+    for x in ranked:
+        x["ssh"] = table.ssh(x["host"])
     dropped.update(dropped_early)        # the wrong-arch hosts, dropped before the probe
     considered = hosts + [h for h in dropped_early if h not in hosts]
     if args.json:

@@ -262,8 +262,9 @@ ssh, and prints the one to use for a job of your own:
       ssh "$H" 'cd ~/backotter-work && ...'
 
 It drops the hosts that can never take the job (its `--reserve` over their
-ceiling, a guest or a capability missing) and ranks the rest by the room they
-have now, then by load; `--json` shows the whole probe and why each host was
+ceiling, a guest or a capability missing) and ranks the rest: those it fits on
+now first, of them the ones whose CPUs are overloaded last, then by the room
+they have, then by load; `--json` shows the whole probe and why each host was
 dropped. `testvm/holttest1d/ht1-farm.sh RUN GUEST...` starts one HoltTest1
 queue over every default host in one command (README "Queues").
 

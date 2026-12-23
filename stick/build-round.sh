@@ -59,9 +59,9 @@
 # when they can't reach each other, and has the collector make the round's
 # SHA256SUMS (--sums).  The collector is one of --hosts, chosen before the
 # builds and logged ("collector: HOST (why)"): --collector HOST names it;
-# else, by load, the host testvm/pick-host ranks first among --hosts (room,
-# then load a core, a fleet or store-mirror host's counted 4 higher;
-# BKO_PICK_HOST names another pick-host), else the first of them in the
+# else, by load, the host testvm/pick-host (BKO_PICK_HOST names another) ranks
+# first among --hosts (not overloaded, then room, then load a core, a fleet or
+# store-mirror host's counted 4 higher), else the first of them in the
 # table's tie order (hosts.py names --ties) when pick-host gives none; a dry
 # run with BKO_CAPS asks no pick-host.  --split legacy keeps the old rule,
 # Chopin, else the first build host given, as those rounds were gathered

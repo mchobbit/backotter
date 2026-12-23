@@ -2410,8 +2410,9 @@ this spec's speedups 2 and 7.
   *Built 2026-11-27:* build-round.sh's collector (Mac part) is chosen once
   the deal has passed and logged as `collector: HOST (why)`: `--collector H`
   names one of `--hosts`; else, with two or more hosts, the one
-  `testvm/pick-host --hosts H,H --field name` ranks first (room, then load
-  a core, the fleet/store-mirror host's counted 4 higher; `BKO_PICK_HOST`
+  `testvm/pick-host --hosts H,H --field name` ranks first (not overloaded,
+  since 2026-12-23, then room, then load a core, the fleet/store-mirror
+  host's counted 4 higher; `BKO_PICK_HOST`
   for tests), and when it gives none or a host outside `--hosts`, the first
   of them in `hosts.py names --ties` order (cinqcent before chopin). One
   host collects its own round, `--dist-only` copies from its one `--hosts`

@@ -113,9 +113,9 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
     }
 }
 
-/// The md arrays (kernel names, `md127`) holding any of MEMBERS, from
-/// sysfs: the internal disks had no holder when the open began, so any
-/// array on a member is one this open assembled.
+/// The md arrays (kernel names, `md127` or `md_home`) holding any of
+/// MEMBERS, from sysfs: the internal disks had no holder when the open
+/// began, so any array on a member is one this open assembled.
 pub fn md_holders(h: &dyn Host, members: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for m in members {
@@ -124,10 +124,7 @@ pub fn md_holders(h: &dyn Host, members: &[String]) -> Vec<String> {
             continue;
         };
         for x in h.list(&format!("/sys/class/block/{k}/holders")) {
-            let md = x
-                .strip_prefix("md")
-                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
-            if md && !out.contains(&x) {
+            if crate::blockdev::is_md(&x) && !out.contains(&x) {
                 out.push(x);
             }
         }

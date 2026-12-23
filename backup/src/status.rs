@@ -1,6 +1,7 @@
 //! `bko-backup status [--json]` (docs/design/bko-backup.md, "CLI", build
 //! step BB7): the last runs' results, the newest checked backup, how many
-//! `bko-unchecked` snapshots are kept and why, whether the repository is
+//! `bko-unchecked` snapshots are kept and why, what setup is to be run
+//! again for, whether the repository is
 //! marked damaged, the stick last written against the newest checked
 //! backup, and the next timer.  It takes no lock (a run going on is no
 //! reason not to tell) and writes nothing: the repository is opened as a
@@ -75,6 +76,23 @@ pub fn run_results(runs: &[store::RunFolder]) -> Vec<RunResult> {
         .collect()
 }
 
+/// What setup is to be run again for: the lines of the newest of RUNS that
+/// looked (`Report::setup_again`).
+pub fn setup_again(runs: &[store::RunFolder]) -> Vec<String> {
+    let told = |(_, doc): &store::RunFolder| {
+        let v = bko_holt::json::parse(std::str::from_utf8(doc.as_deref()?).ok()?).ok()?;
+        let lines = v.get("setup_again")?.as_array()?;
+        Some(
+            lines
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect(),
+        )
+    };
+    runs.iter().rev().find_map(told).unwrap_or_default()
+}
+
 /// What the repository says.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Backups {
@@ -146,6 +164,8 @@ pub struct Status {
     pub next_run: Option<String>,
     /// The thin LVs read live until setup (state's `lvm-live`).
     pub lvm_live: Vec<state::HeldLv>,
+    /// What setup is to be run again for, as the last run that looked said.
+    pub setup_again: Vec<String>,
 }
 
 /// Gathers the status over H.
@@ -157,14 +177,14 @@ pub fn gather(h: &mut dyn SetupHost) -> Result<Status, Stop> {
     h.start(Start::Status, &mut |_| {})?;
     let paths = h.paths().clone();
     let st = state::load(&paths.state)?;
-    let runs = if paths.logs.is_dir() {
+    let folders = if paths.logs.is_dir() {
         store::Logs::open(&paths.logs)
             .and_then(|l| l.runs())
-            .map(|r| run_results(&r))
             .unwrap_or_default()
     } else {
         Vec::new()
     };
+    let runs = run_results(&folders);
     let mut machine = None;
     let backups =
         run::open_repository(h.host(), &st, true, &mut machine, None, &mut |_| {}).map(|o| {
@@ -214,6 +234,12 @@ pub fn gather(h: &mut dyn SetupHost) -> Result<Status, Stop> {
         sticks: sticks_behind(&st, seq),
         next_run: h.next_run(),
         lvm_live: st.lvm_live.clone(),
+        // (Setup has been run again since when it has asked.)
+        setup_again: if st.config.asked_all {
+            Vec::new()
+        } else {
+            setup_again(&folders)
+        },
     })
 }
 
@@ -251,6 +277,7 @@ pub fn human(s: &Status) -> String {
             }
         }
     }
+    o.extend(s.setup_again.iter().cloned());
     match &s.backups {
         Ok(b) => {
             o.push(format!("{} snapshot(s) in {}", b.snapshots, b.repository));
@@ -403,6 +430,7 @@ pub fn doc(s: &Status) -> Value {
         .set("damaged", s.damaged_mark)
         .set("sticks", Value::Arr(sticks))
         .set("lvm_live", Value::Arr(lvm_live))
+        .set("setup_again", s.setup_again.clone())
         .set("next_run", opt(&s.next_run))
         .build()
 }
@@ -479,6 +507,7 @@ mod tests {
                 run: "20261221-101500".into(),
                 why: "its data is 90.12% full".into(),
             }],
+            setup_again: vec!["run `bko-backup setup` again: x".into()],
         };
         let h = human(&s);
         assert!(
@@ -496,9 +525,39 @@ mod tests {
             doc(&s).at(&["lvm_live", "0", "lv"]).and_then(Value::as_str),
             Some("vg/srv")
         );
+        assert!(h.contains("\nrun `bko-backup setup` again: x\n"), "{h}");
         let d = doc(&s);
+        assert_eq!(
+            d.at(&["setup_again", "0"]).and_then(Value::as_str),
+            Some("run `bko-backup setup` again: x")
+        );
         assert_eq!(d.get_str("format"), Some("bko-backup-status"));
         assert_eq!(d.get("damaged"), Some(&Value::Bool(true)));
+    }
+
+    /// QA 2, 10: what setup is to be run again for stays told while runs
+    /// that end before they look follow (the drive isn't plugged in).
+    #[test]
+    fn setup_again_from_the_runs() {
+        use crate::run::report::{Report, run_doc};
+        let run = |again: Option<&[&str]>| {
+            let mut r = Report::default();
+            r.setup_again = again.map(|a| a.iter().map(|l| (*l).to_string()).collect());
+            let doc = run_doc(&r, &Ok(0)).pretty().into_bytes();
+            ("20261221T000000Z".to_string(), Some(doc))
+        };
+        let killed = ("20261222T000000Z".to_string(), None);
+        let (some, none) = (run(Some(&["x", "y"])), run(Some(&[])));
+        for (runs, told) in [
+            (
+                vec![none.clone(), some.clone(), run(None), killed],
+                vec!["x", "y"],
+            ),
+            (vec![some, none], vec![]),
+            (vec![run(None)], vec![]),
+        ] {
+            assert_eq!(setup_again(&runs), told);
+        }
     }
 
     fn snap(id: &str, t: &str, tags: &[&str], label: &str) -> Snapshot {

@@ -440,6 +440,10 @@ impl Host for System {
         special::live()
     }
 
+    fn blank(&mut self, dev: &str) -> bool {
+        crate::tree::blank::zeros(Path::new(dev))
+    }
+
     fn others(&mut self, layout: &Value, setup: &Setup<'_>) -> Result<Vec<String>, Stop> {
         let f = facts::gather().map_err(|e| Stop::new(Exit::Failed, "facts", e))?;
         let (said, refused) = others::check(&coverage::recorded_disks(layout), setup, &f);

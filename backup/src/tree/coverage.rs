@@ -32,7 +32,7 @@
 //! entry gives it (`way_out`); what the system needs (`needed`) has none.
 
 use super::sources::{LabelPool, label_pools, layout_pools, pool_of};
-use super::{Entry, Hint, Origin, Refusals, Setup, path_ok};
+use super::{Entry, Hint, Origin, Refusals, Setup, blank, path_ok};
 use crate::config::{LeftOut, LeftOutId};
 use bko_holt::json::Value;
 use bko_holt::parttable;
@@ -74,6 +74,8 @@ pub struct Dev {
     /// Nothing bko-holt recognises is on it, though something may be
     /// (`unknown`): what it is said as in place of a type.
     pub unknown: Option<String>,
+    /// Its first MiBs are all zeros (`blank.rs`).
+    pub blank: bool,
     /// A whole disk, no ZFS volume.
     pub disk: bool,
     /// An LVM physical volume with nothing on it to open (`empty_pvs`).
@@ -105,6 +107,11 @@ impl Dev {
 pub fn devices(layout: &Value) -> Vec<Dev> {
     let needed = needed(layout);
     let empty_pvs = empty_pvs(layout);
+    let blank: Vec<Option<&str>> = layout
+        .arr_at(&["blank"])
+        .iter()
+        .map(Value::as_str)
+        .collect();
     let pool_parts: Vec<&str> = layout
         .arr_at(&["storage", "dm_devices"])
         .iter()
@@ -152,6 +159,7 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
             needed: needed.get(d.get_str("name")?).cloned(),
             fstab: fstab_path(layout, d.get_str("name")?),
             unknown: unknown(d, &pool_parts),
+            blank: blank.contains(&d.get_str("name")),
             disk: d.get_str("kind") == Some("disk")
                 && !l("links").iter().any(|l| l.starts_with("/dev/zvol/")),
             empty_pv: empty_pvs.contains(d.get_str("name")?),
@@ -799,7 +807,8 @@ pub fn filesystems(
 
 /// Every partition on the recorded disks with nothing bko-holt recognises
 /// on it (Windows under `BitLocker`) is left out by setup, said in SAID as
-/// what has no name to be left out by is; refusals go to R.
+/// what has no name to be left out by is, and what holds nothing; refusals
+/// go to R.
 pub fn unrecognised(
     devs: &[Dev],
     entries: &[Entry],
@@ -814,6 +823,14 @@ pub fn unrecognised(
         }
         if left_out.contains(&d.name) {
             said.push(left_line(d, setup));
+            continue;
+        }
+        if d.blank {
+            said.push(format!(
+                "{}: its first {} are all zeros, so it holds nothing: not in the backup",
+                shown(d),
+                human(blank::HEAD)
+            ));
             continue;
         }
         let out = way_out(d, devs);
@@ -832,8 +849,7 @@ pub fn unrecognised(
             ));
             continue;
         }
-        r.uncovered(
-            "uncovered",
+        r.uncovered_unasked(
             format!(
                 "{} holds nothing bko-holt recognises and nothing mounts it, so what may be on it wouldn't be in the backup and a restore would make it empty",
                 shown(d)
@@ -878,8 +894,7 @@ pub fn pools(
             let of = e.get_str("type") == Some("zfs") && pool_of(e.get_str("spec")?) == name;
             e.get_str("file").filter(|f| of && system_mount(f))
         });
-        r.uncovered(
-            "uncovered",
+        r.uncovered_unasked(
             format!(
                 "{what} isn't imported, so nothing in it is in the backup and a restore wouldn't bring it back"
             ),

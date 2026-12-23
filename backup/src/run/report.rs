@@ -20,6 +20,9 @@ pub struct Report {
     /// Lines every result carries: what is left out, read live, mounted for
     /// the run, and what later build steps would have done.
     pub said: Vec<String>,
+    /// Those of them setup is to be run again for (`tree::plan_run`); None:
+    /// the run didn't get to look.
+    pub setup_again: Option<Vec<String>>,
     pub capture: Vec<Capture>,
     /// The snapshot the backup saved, by the ID it was saved with.
     pub first_id: Option<String>,
@@ -183,6 +186,10 @@ pub fn run_doc(r: &Report, done: &Result<usize, Stop>) -> Value {
         .set("capture", Value::Arr(capture))
         .set("capture_line", capture_line(&r.capture))
         .set("said", strs(&r.said))
+        .set(
+            "setup_again",
+            r.setup_again.as_deref().map_or(Value::Null, strs),
+        )
         .set(
             "hooks",
             Value::Arr(r.hooks.iter().map(crate::hook::Ran::to_json).collect()),

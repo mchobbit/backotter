@@ -1,7 +1,8 @@
 //! One hook command (docs/design/bko-backup.md, "Hooks"): run as root (the
 //! run's own user), no shell (`sh -c` only when the hook says so), in the
 //! run's mount namespace, its environment only `PATH`, `HOME`,
-//! `BKO_BACKUP_STAGE` and `BKO_BACKUP_STAMP`, its folder `/`, umask 022,
+//! `BKO_BACKUP_STAGE`, `BKO_BACKUP_STAMP` and, when setup is to be run
+//! again, `BKO_BACKUP_SETUP_AGAIN`, its folder `/`, umask 022,
 //! standard input empty, no other descriptor (every one above 2 is closed
 //! at its exec, those bko-backup was started with too), the parent-death
 //! signal rustic-bko's calls get (decision 6), and a session of its own (no
@@ -114,6 +115,9 @@ pub struct Cmd<'a> {
     /// The run's stamp (`BKO_BACKUP_STAMP`): a killed run's for its
     /// pending posts.
     pub stamp: &'a str,
+    /// What setup is to be run again for (`BKO_BACKUP_SETUP_AGAIN`), one
+    /// line each; empty: nothing, and the variable isn't set.
+    pub setup_again: &'a str,
     /// Stops the call when set (a `pre`'s; never a `post`'s: those run on
     /// the way out of a stopped run).
     pub stop: Option<&'a AtomicBool>,
@@ -482,6 +486,9 @@ fn command(exe: &Path, c: &Cmd<'_>) -> std::process::Command {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if !c.setup_again.is_empty() {
+        cmd.env("BKO_BACKUP_SETUP_AGAIN", c.setup_again);
+    }
     let parent = i32::try_from(std::process::id()).unwrap_or(0);
     // SAFETY: the closure runs in the child between fork and exec and
     // makes only async-signal-safe calls (setsid, umask, close_range or
@@ -733,6 +740,8 @@ pub fn unsafe_command(argv0: &str) -> Option<String> {
 mod tests {
     use super::*;
 
+    const AGAIN: &str = "run setup again: x";
+
     fn sh(script: &str) -> Vec<String> {
         vec!["/bin/sh".into(), "-c".into(), script.into()]
     }
@@ -762,6 +771,7 @@ mod tests {
             argv,
             timeout_s,
             stamp: "20261221-120000",
+            setup_again: AGAIN,
             stop,
             log,
             redactor: red,
@@ -773,7 +783,7 @@ mod tests {
     fn environment_and_folder() {
         let o = call(
             &sh(
-                "echo \"[$BKO_BACKUP_STAGE] [$BKO_BACKUP_STAMP] [$PATH] [$HOME] [${RUSTIC_PASSWORD-unset}] [${USER-unset}]\"; pwd; read x; echo \"read $?\"",
+                "echo \"[$BKO_BACKUP_STAGE] [$BKO_BACKUP_STAMP] [$BKO_BACKUP_SETUP_AGAIN] [$PATH] [$HOME] [${RUSTIC_PASSWORD-unset}] [${USER-unset}]\"; pwd; read x; echo \"read $?\"",
             ),
             Stage::Post,
             10,
@@ -783,7 +793,7 @@ mod tests {
         assert_eq!(
             o.tail,
             [
-                format!("[post] [20261221-120000] [{PATH}] [/root] [unset] [unset]"),
+                format!("[post] [20261221-120000] [{AGAIN}] [{PATH}] [/root] [unset] [unset]"),
                 "/".to_string(),
                 "read 1".to_string()
             ]
@@ -1044,6 +1054,7 @@ mod tests {
             )),
             timeout_s: 30,
             stamp: "20261221-120000",
+            setup_again: AGAIN,
             stop: None,
             log: None,
             redactor: &Arc::new(Redactor::new()),

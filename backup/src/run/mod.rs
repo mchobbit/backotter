@@ -220,6 +220,12 @@ pub trait Host {
     /// The dump's.
     fn dump(&mut self, req: &bko_holt::DumpRequest) -> Result<String, bko_holt::DumpError>;
     fn special(&self) -> crate::special::Live;
+    /// Whether the start of block device DEV is all zeros, so it holds
+    /// nothing (`tree::blank::zeros`).  A host that can't tell: no.
+    fn blank(&mut self, dev: &str) -> bool {
+        let _ = dev;
+        false
+    }
     /// Step 4's check of the other disks: the lines said.
     ///
     /// # Errors
@@ -901,13 +907,15 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     hardware_check(&opened, &layout, h.now(), rep)?;
     // 4. Coverage.
     let setup = Setup::of(&st.config);
-    let plan = tree::plan(&layout, &setup)?;
+    let judged = tree::blank::marked(layout.clone(), &mut |dev| h.blank(dev));
+    let (plan, again) = tree::plan_run(&judged, &st.config)?;
     for l in setup.left_out_lines() {
         rep.note(l);
     }
-    for l in &plan.said {
+    for l in plan.said.iter().chain(&again) {
         rep.note(l.clone());
     }
+    rep.setup_again = Some(again.clone());
     for l in h.others(&layout, &setup)? {
         rep.note(l);
     }
@@ -949,7 +957,9 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
-        hook_session(h, rep, ctx).pres(&st.config.hooks, rep)?;
+        let hooks = hook_session(h, rep, ctx);
+        hooks.setup_again = again.join("\n");
+        hooks.pres(&st.config.hooks, rep)?;
     }
     stopped(h)?;
     // 6. The snapshots, listed before anything is made.

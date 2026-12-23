@@ -11,6 +11,7 @@
 //!  "disks": ["<serial>", ...],
 //!  "left_out": [{"uuid": "..."} | {"partuuid": "..."} | {"dataset": "pool/ds"},
 //!               "path": "/srv"?],
+//!  "asked_all": true,
 //!  "excludes": ["/abs/folder", ...],
 //!  "hooks": [{"name", "pre": [ARGV]?, "post": [ARGV]?, "covers": [UNIT],
 //!             "timeout_s", "on_fail": "fail"|"warn"}],
@@ -22,9 +23,10 @@
 //!           "zfs_free_pct": 10, "quota_left_pct": 10}}
 //! ```
 //!
-//! `keyboard_at_setup`, `password_hint`, `recovery_key`, `keep` and `room`
-//! may be left out (`recovery_key` is then false, the last two take the
-//! spec's defaults); the lists may be empty
+//! `asked_all`, `keyboard_at_setup`, `password_hint`, `recovery_key`,
+//! `keep` and `room`
+//! may be left out (`asked_all` and `recovery_key` are then false, the last
+//! two take the spec's defaults); the lists may be empty
 //! except `disks`.  A REST login's password is never here: it is in the
 //! 0600 file `rest-url` (state.rs).
 
@@ -44,6 +46,11 @@ pub struct Config {
     /// What setup left out: file systems on other internal disks, and what
     /// is on a recorded one that no backup would have.
     pub left_out: Vec<LeftOut>,
+    /// Setup asked about everything on the recorded disks that no backup
+    /// has, so a run refuses what is new there.  False in a config.json from
+    /// before setup asked about partitions bko-holt recognises nothing on
+    /// and pools that aren't imported: its runs say those (`plan_run`).
+    pub asked_all: bool,
     /// Folders whose contents are left out (the folder kept).
     pub excludes: Vec<String>,
     pub hooks: Vec<Hook>,
@@ -209,6 +216,7 @@ impl Config {
                 "repository_id",
                 "disks",
                 "left_out",
+                "asked_all",
                 "excludes",
                 "hooks",
                 "keyboard_at_setup",
@@ -270,11 +278,13 @@ impl Config {
             None => None,
             Some(_) => Some(hint(&string(v, "password_hint", "")?)?),
         };
-        let recovery_key = match v.get("recovery_key") {
-            None => false,
-            Some(Value::Bool(b)) => *b,
-            Some(_) => return Err("recovery_key: not true or false".into()),
+        let flag = |k: &str| match v.get(k) {
+            None => Ok(false),
+            Some(Value::Bool(b)) => Ok(*b),
+            Some(_) => Err(format!("{k}: not true or false")),
         };
+        let asked_all = flag("asked_all")?;
+        let recovery_key = flag("recovery_key")?;
         let keep = match v.get("keep") {
             None => Keep::default(),
             Some(k) => keep(k)?,
@@ -288,6 +298,7 @@ impl Config {
             repository_id,
             disks,
             left_out,
+            asked_all,
             excludes,
             hooks,
             keyboard_at_setup,
@@ -339,6 +350,7 @@ impl Config {
             .set("repository_id", self.repository_id.as_str())
             .set("disks", self.disks.clone())
             .set("left_out", left_out)
+            .set("asked_all", self.asked_all)
             .set("excludes", self.excludes.clone())
             .set("hooks", hooks)
             .set_some("keyboard_at_setup", keyboard)
@@ -771,6 +783,7 @@ pub(crate) mod tests {
                 "left_out": [{{"uuid": "ABCD-1234", "path": "/srv"}}, {{"dataset": "tank/scratch"}},
                              {{"partuuid": "bc000001-03"}}, {{"partuuid": "bc000001-05", "holds": "ext4 e-1"}},
                              {{"dataset": "tank", "guid": "77"}}],
+                "asked_all": true,
                 "excludes": ["/var/tmp/big", "/home/m/.cache"],
                 "hooks": [{{"name": "pg", "pre": ["/usr/bin/pg_dumpall", "-f", "/var/backups/pg.sql"],
                             "covers": ["postgresql.service"], "on_fail": "warn"}},
@@ -827,8 +840,9 @@ pub(crate) mod tests {
         );
         assert_eq!(c.keep.prune_days, 30);
         assert_eq!(c.room.quota_left_pct, 20);
-        assert!(c.recovery_key);
-        assert!(!Config::parse(&minimal()).unwrap().recovery_key);
+        assert!(c.recovery_key && c.asked_all);
+        let m = Config::parse(&minimal()).unwrap();
+        assert!(!m.recovery_key && !m.asked_all);
         let again = Config::parse(&c.to_json().pretty()).unwrap();
         assert_eq!(again, c);
         let m = Config::parse(&minimal()).unwrap();
@@ -989,6 +1003,7 @@ pub(crate) mod tests {
                 "over 1024",
             ),
             (with(r#""recovery_key": "yes""#), "not true or false"),
+            (with(r#""asked_all": 1"#), "asked_all: not true or false"),
             (with(r#""keep": {"daily": 7}"#), "no keep.weekly"),
             (
                 with(r#""keep": {"daily": -1, "weekly": 1, "monthly": 1, "prune_days": 7}"#),

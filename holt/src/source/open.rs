@@ -4284,20 +4284,27 @@ impl<'a> Opener<'a> {
             !roots.is_empty() && fstab.iter().any(|e| e.file == "/" && e.spec == map)
         };
         let on_root = |uuid: &str| roots.iter().any(|(l, _)| l.uuid == uuid);
-        // Any other name is of the volume that has it already: crypttab's
-        // line, or a better one, says so.
-        let told = |texts: &[String], uuid: &str, given: &[String]| {
-            let free = |n: &String| {
-                if slash(n) {
-                    on_root(uuid)
-                } else {
-                    !given.contains(n)
-                }
-            };
+        // Nor does another get a name that crypttab has for a volume here, by
+        // a tag or a link: the kernel may call another one /dev/sda2 here.
+        // The volume `/` is on may, as the initramfs opens it before crypttab
+        // is read.  But Limine, whose lines come last, gives it no name that
+        // crypttab has for some other volume, be that one here or not.
+        let named = |by: &dyn Fn(&crate::mounts::CrypttabEntry) -> bool| -> Vec<String> {
+            let lines = crypttab.iter().filter(|e| by(e));
+            lines.map(|e| e.name.clone()).collect()
+        };
+        let sure = named(&|e| {
+            let path = e.device.strip_prefix("/dev/");
+            let numbered = path.is_some_and(|p| !p.contains('/'));
+            let is = |d: &Dev| d.fstype == "crypto_LUKS" && self.may_be(&e.device, d);
+            !numbered && self.devs.iter().any(is)
+        });
+        let theirs = named(&|e| !roots.iter().any(|(_, d)| self.may_be(&e.device, d)));
+        let told = |texts: &[String], uuid: &str| {
+            let free = |n: &String| on_root(uuid) || !slash(n) && !sure.contains(n);
             let one = |t: &String| by_uuid(std::slice::from_ref(t), uuid).filter(free);
             texts.iter().find_map(one)
         };
-        let mut given: Vec<String> = self.names_luks.values().cloned().collect();
         let mut texts = self.own_boot_texts(&alt);
         let limine = self.read_in(&alt, "etc/default/limine");
         let mut limine: Vec<String> = limine.iter().map(|t| parse::uncommented(t)).collect();
@@ -4318,13 +4325,12 @@ impl<'a> Opener<'a> {
             if pass == 2 {
                 let boots = |t: &String| roots.iter().any(|(l, dev)| self.boots(t, l, dev));
                 bare.extend(limine.drain(..).filter(boots));
-                given = self.names_luks.values().cloned().collect();
-                given.extend(crypttab.iter().map(|e| e.name.clone()));
             }
             let its = |l: &LuksOpen| pass < 2 || on_root(&l.uuid);
             for l in self.unnamed().into_iter().filter(its) {
-                let used = told(&texts, &l.uuid, &given).filter(|n| uses(n));
-                if let Some(n) = used.or_else(|| told(&bare, &l.uuid, &given)) {
+                let used = told(&texts, &l.uuid).filter(|n| uses(n));
+                let name = used.or_else(|| told(&bare, &l.uuid));
+                if let Some(n) = name.filter(|n| pass < 2 || slash(n) || !theirs.contains(n)) {
                     self.names_luks.insert(l.uuid, n);
                 }
             }
@@ -4339,9 +4345,8 @@ impl<'a> Opener<'a> {
         if let Some((uuid, n)) = self.root_name(&bare, crypttab) {
             self.names_luks.insert(uuid, n);
         }
-        given = self.names_luks.values().cloned().collect();
         for l in self.unnamed() {
-            if let Some(n) = told(&texts, &l.uuid, &given) {
+            if let Some(n) = told(&texts, &l.uuid) {
                 self.names_luks.insert(l.uuid, n);
             }
         }

@@ -20,7 +20,8 @@ newline, at most 64 KiB.  Writing (Ledger.append):
 A row whose origin is already in the file (a valid row) is not appended
 again: its old id comes back.  A reader skips, and counts, a line that isn't
 valid JSON, lacks v or id, or whose c doesn't match; a torn last line with no
-newline is skipped silently.
+newline is skipped silently.  view() leaves out BackShot2's rows, 19 in 20 of
+them all, which no planner reads: ask for them (bs2=True).
 
 A writer running as root creates missing directories (0755) and the file
 (0644) with owner SUDO_UID:SUDO_GID when those are set, else the owner of
@@ -34,6 +35,7 @@ meta) before it is written.
 
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import random
@@ -50,6 +52,7 @@ LOCK_WAIT = 30.0
 REASONS_MAX, TEXT_MAX = 20, 200
 WEAR_WINDOW = (60, 900)   # R26: a jobs.log line counts for a row when it ends in [start - 60 s, t + 900 s]
 
+BS2_LINE = re.compile(rb'\{"attempt":\d+,"c":"[0-9a-f]{16}","cell":"bs2:')   # how a BackShot2 row's line begins
 JSON_STR = re.compile(rb'"[^"\\]*(?:\\.[^"\\]*)*"')
 
 ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9.-]*-\d{8}T\d{6}Z-[0-9a-f]{8}\Z")
@@ -581,6 +584,35 @@ def read(path):
         return Read([], 0, False, 0)
 
 
+_parsed = {}   # {sha256 of a line: its row}, of the lines read_without_bs2() has parsed in this process
+
+
+def read_without_bs2(path):
+    """read() without BackShot2's rows.  A line that begins as theirs do is passed over unparsed
+    (so a bad one isn't counted); one written another way goes by its family.  A line this
+    process has parsed before isn't parsed again, whatever became of its file since: the text
+    is the key.  The dicts are the caller's own, but what they hold is shared: don't change it."""
+    rows, bad, torn, size = [], 0, False, 0
+    try:
+        with open(path, "rb") as f:
+            for ln in f:
+                if not ln.endswith(b"\n"):   # the last line (what a writer adds to it now is no line)
+                    torn = True
+                    break
+                if ln.strip() and not (BS2_LINE.match(ln) and ln.endswith(b"}\n")):
+                    k = hashlib.sha256(ln).digest()
+                    r = _parsed.get(k) or parse_line(ln)
+                    if r is None:
+                        bad += 1
+                    elif r.get("family") != "bs2":
+                        _parsed[k] = r
+                        rows.append(dict(r))
+            size = f.tell()
+    except FileNotFoundError:
+        pass
+    return Read(rows, bad, torn, size)
+
+
 def merge(sources):
     """SOURCES [(name, rows)] -> (rows, warnings): the union deduplicated by id,
     the first kept when the same id has a different c, ordered by (t, id)."""
@@ -658,15 +690,17 @@ class View:
         return sorted(h for h, s in (self.pull or {}).items() if isinstance(s, dict) and not s.get("ok", True))
 
 
-def view(root=None, fill_wear=True):
+def view(root=None, fill_wear=True, bs2=False):
     """The merged view of MAC_ROOT/ledger: mac.jsonl, then the HOST.jsonl
-    mirrors and HOST.lost.jsonl files in name order."""
+    mirrors and HOST.lost.jsonl files in name order.  BackShot2's rows only
+    with BS2 (every line is then parsed anew: 218,000 of the 231,000 rows on
+    2026-12-23 were BackShot2's)."""
     d = ledger_dir(root)
     names = sorted(n for n in os.listdir(d) if n.endswith(".jsonl")) if os.path.isdir(d) else []
     names.sort(key=lambda n: (n != "mac.jsonl", n.endswith(".lost.jsonl"), n))
     sources, bad, files = [], {}, []
     for n in names:
-        rd = read(os.path.join(d, n))
+        rd = (read if bs2 else read_without_bs2)(os.path.join(d, n))
         host = n[:-len(".lost.jsonl")] if n.endswith(".lost.jsonl") else n[:-len(".jsonl")]
         if fill_wear and host != "mac":
             cache = _read_json(os.path.join(d, f"wear-{host}.json"), {}).get("rows", {})
@@ -806,8 +840,9 @@ def pull_one(host, root=None, remote_root=None, timeout=30, now=None):
                         add = [r for r in lost if r["id"] not in known]
                         if add:
                             _write_atomic(lostf, b"".join(encode(r) for r in prior + add))
-            _write_atomic(mirror, new)
-            kept = len(read(lostf).rows)
+            if new != old or not old:   # (nothing new: a mirror of 300 MB isn't written again)
+                _write_atomic(mirror, new)
+            kept = _mirror_bytes(lostf).count(b"\n")   # (its rows: only the lines above write it)
             rec.update(ok=True, t=utc_now(now), mode=h["mode"], size=h["upto"], tail=h["tail"], rows=nrows,
                        bad=nbad, file=h.get("path"), remote_host=h.get("host"), error=None, lost=kept)
             rec.pop("note", None)
@@ -854,7 +889,8 @@ def fill_wear(host, root=None, timeout=30, now=None, jobs_log=None):
     entries are final once its window has closed (t + 900 s) and aren't asked again."""
     from . import hostrun
     d = ledger_dir(root)
-    rows = read(os.path.join(d, f"{host}.jsonl")).rows + read(os.path.join(d, f"{host}.lost.jsonl")).rows
+    rows = [r for n in (f"{host}.jsonl", f"{host}.lost.jsonl")   # (BackShot2's rows have no wear tags)
+            for r in read_without_bs2(os.path.join(d, n)).rows]
     cpath = os.path.join(d, f"wear-{host}.json")
     cache = _read_json(cpath, {})
     ent = cache.setdefault("rows", {})

@@ -387,6 +387,8 @@ isn't set.  An unknown `BS2_WORD` writes none (with a note), even with
 `BS2_LEDGER=1`.  `BS2_NO_LEDGER` always wins: no rows, no note (the
 leftovers set and shrink set it).  The ledger is append-only, so stray rows
 can't be removed later.  The PASS skip (`done()`) reads the ledger as before.
+Test2's planners never read these rows: `ledger.view()` gives them only when
+asked (`bs2=True`).
 
 Unit tests: `python3 -m unittest discover -s testvm/backshot2/tests`
 (~80 s: the smoke test draws 300 cases from each Linux corpus dump).

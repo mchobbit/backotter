@@ -12,6 +12,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 T2 = os.path.dirname(HERE)
@@ -412,6 +413,23 @@ class Dir(unittest.TestCase):
         self.assertEqual(by[("002", "stic:alpine324")]["verdict"], "PASS")
         self.assertEqual((by[("002", "stic:debian13")]["verdict"], by[("002", "stic:debian13")]["log"]),
                          ("FAIL", "copland:/x/l2"))                              # not fetched: its host path
+
+    def test_backshot2_rows_only_for_a_backshot2_entry(self):
+        # They are 19 in 20 of the ledger's: read when an entry of the batch (or the one asked for) ran BackShot2.
+        text = "t2 HoltTest2\nbs2 BackShot2Alpine 2\n"
+        run, brun = "t2h-20261115T0401-3cd2", "bs2a-20261115-0730"
+        e = [x.id for x in bf.parse(text, "t.batch").entries]
+        d, _ = self.make(text, {}, runs={e[0]: run, e[1]: brun})
+        self.ledger([row("holt:a", run=run), row("bs2:alpine324/0a@t0", run=brun + "-t0"), row("bs2:alpine324/0a@t1", "FAIL", run=brun)])
+        rows, _ = bo.build(d, self.root, fetch=False)
+        self.assertEqual([(r["entry"], r["cell"], r["verdict"]) for r in rows],
+                         [(e[0], "holt:a", "PASS"), (e[1], "bs2:alpine324/0a@t0", "PASS"), (e[1], "bs2:alpine324/0a@t1", "FAIL")])
+        self.assertEqual([r["cell"] for r in bo.entry_summary(d, e[1], self.root, pull=False)], ["bs2:alpine324/0a@t0", "bs2:alpine324/0a@t1"])
+        asked, real = [], ledger.view
+        with mock.patch.object(ledger, "view", lambda *a, **k: asked.append(k.get("bs2")) or real(*a, **k)):
+            self.assertEqual([r["cell"] for r in bo.entry_summary(d, e[0], self.root, pull=False)], ["holt:a"])
+            bo.entry_summary(d, e[1], self.root, pull=False)
+        self.assertEqual(asked, [False, True])
 
     def test_a_host_that_does_not_answer(self):
         run = "t2h-20261115T0401-3cd2"

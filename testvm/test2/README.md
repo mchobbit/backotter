@@ -116,6 +116,9 @@ runnable; testvm/HOSTS.md has the table and how a host joins), `--json` (the pla
 JSON), `--universe CELL,...` (test only: the word's cells cut down to these).  Every
 plan and run pulls the `--hosts` and every host with a mirror in `MAC_ROOT/ledger`,
 since the merged view reads them all; a mirror that wasn't refreshed is said so.
+BackShot2's rows (`bs2:` cells, 19 in 20 of the files') are left out of that view, since
+no planner reads them: a plan's "ledger N rows" doesn't count them, and whoever needs them
+asks (`ledger.view(bs2=True)`: `t2 batch`'s summary of a BackShot2 entry).
 
 Exit codes: 0 PASS, nothing due, or a plan printed; 1 a FAIL or FLAKY-FAIL, a `to-class`
 cell, an owed or failed panel (ImgTest2; with `release`, any panel cell without a PASS), or a

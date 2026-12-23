@@ -107,6 +107,45 @@
    ],
    "notes": "rescue/README.md, abi/ and .gitignore are read by no step (tests/test_gate_rescue.py checks that every other file of rescue/ is an input). holt/src/json.rs is compiled in (#[path]); bip39-english.txt and stick.rs are compared with bko-rescue's own; the corpus' plans and the fixtures' *-json documents are what demo-test.py's holt_schema.py reads under holt/tests. Measured on clementi, idle, 2026-12-23: 329 s, its RAM directory 0.23 GiB at its peak; the timeout leaves every terminal test its own 600 s"
   },
+  "holt-root": {
+   "part": "fast",
+   "families": [
+    "gate"
+   ],
+   "runs": "gate/holt-root.sh under cmp-run.sh --reserve 2 4: bko-holt's tests that only root can run (those ignored as \"root only: ...\", and load/unflag.rs's kernel_flags_cleared_as_root), built as m on gate:holt's pinned toolchain and run as root, with BKO_HOLT_NEED_ROOT=1, in a debian13-zfs guest that is thrown away (vm-run --ram --memory 3072), whose missing tools apt-get installs from Debian's mirror. A guest that doesn't boot, gets no packages or goes away is HARNESS",
+   "needs": [
+    "build",
+    "one per root-only test"
+   ],
+   "reserve": [
+    2,
+    4
+   ],
+   "timeout_s": 3600,
+   "harness": [
+    "testvm/test2/gate/holt-root.sh",
+    "testvm/vm-lib.sh",
+    "testvm/vm-run",
+    "testvm/console-boot.py",
+    "testvm/holttest1d/holt_e2.py",
+    "tree:holt/**"
+   ],
+   "judge": [
+    "testvm/test2/t2lib/gate_judge_holt_root.py",
+    "testvm/test2/t2lib/gate_judge.py"
+   ],
+   "host_inputs": [
+    {
+     "path": "~/backotter-work/vms/debian13-zfs/id_ed25519.pub",
+     "need": true
+    },
+    {
+     "path": "~/.rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu/bin/rustc",
+     "need": true
+    }
+   ],
+   "notes": "The guest's id_ed25519.pub stands for the guest: it outlives an update, so that a new kernel or tool there makes nothing due (GateTest2All and SweepTest2 run the layer whatever its key). Measured on cage, idle, 2026-12-23: 78 s (build 39, boot 15, packages 13, the 8 tests 10), its RAM directory 0.81 GiB at its peak"
+  },
   "fork:restic": {
    "part": "fast",
    "families": [

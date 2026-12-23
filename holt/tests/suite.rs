@@ -11,10 +11,11 @@ mod skip;
 
 /// Why a test is ignored, by how its reason starts: "pinned", an open bug's
 /// id (docs/audit-ledger.md's LIST-NUMBER, or OtterGrind2's "og2 KEY"): the
-/// test fails until the bug is fixed, and then loses its `#[ignore]`; "root";
-/// or "by-hand", with what the reason names.  None is no reason.  GateTest2's
-/// gate:holt goes by the same forms (gate/holt-test.sh, gate_judge_holt.py):
-/// there each pinned test must fail, and its id be the ledger's.
+/// test fails until the bug is fixed, and then loses its `#[ignore]`; "root",
+/// which GateTest2's gate:holt-root runs (gate/holt-root.sh); or "by-hand",
+/// with what the reason names.  None is no reason.  gate:holt goes by the
+/// same forms (gate/holt-test.sh, gate_judge_holt.py): there each pinned test
+/// must fail, and its id be the ledger's.
 fn kind(why: &str) -> Option<&'static str> {
     let id = why.split_once(": ").map_or("", |(id, _)| id);
     let small = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();

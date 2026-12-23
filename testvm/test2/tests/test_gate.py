@@ -107,6 +107,7 @@ def facts(host="chopin", holt_code=None, pkgs=None, stock=True):
                                          STOCK_TSV["rustic"]: "sha256:" + H["e"] if stock else "absent",
                                          "~/.rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu/bin/rustc": "sha256:" + H["f"],
                                          "~/.rustup/toolchains/1.85.1-x86_64-unknown-linux-gnu/bin/rustc": "sha256:" + H["b"],
+                                         "~/backotter-work/vms/debian13-zfs/id_ed25519.pub": "sha256:" + H["a"],
                                          "/bkoscratch/tools/arch-root/usr/bin/bcachefs": "absent",
                                          "/usr/sbin/mkfs.bcachefs": "sha256:" + H["a"],
                                          "/usr/bin/gcc": "sha256:" + H["c"]}}
@@ -152,13 +153,13 @@ class LayersJson(unittest.TestCase):
         self.layers = gate.load_layers(REPO)
 
     def test_universe_is_the_layers_and_a_loop_per_default_host(self):
-        """Twelve layers of one cell, and the two per-host loops once per default host (four
-        amd64 hosts since 2026-11-14): 20 cells."""
+        """Thirteen layers of one cell, and the two per-host loops once per default host (four
+        amd64 hosts since 2026-11-14): 21 cells."""
         u = gate.universe(self.layers)
         loops = [f"gate:loop:{n}@{h}" for n in ("linux", "sparse") for h in t2lib.DEFAULT_HOSTS]
-        self.assertEqual(len(u), 12 + len(loops), u)
-        self.assertEqual(u, ["gate:holt", "gate:rescue", "gate:fork:restic", "gate:fork:rustic_core", "gate:fork:rustic",
-                             "gate:fork-root:restic", "gate:fork-root:rustic_core", "gate:fork-race:restic",
+        self.assertEqual(len(u), 13 + len(loops), u)
+        self.assertEqual(u, ["gate:holt", "gate:rescue", "gate:holt-root", "gate:fork:restic", "gate:fork:rustic_core",
+                             "gate:fork:rustic", "gate:fork-root:restic", "gate:fork-root:rustic_core", "gate:fork-race:restic",
                              "gate:bin:abi", "gate:bin:static", "gate:bin:version"]
                          + loops + ["gate:selftest"])
 
@@ -169,7 +170,7 @@ class LayersJson(unittest.TestCase):
                           "slow": ["loop:linux", "loop:sparse"]})
         self.assertEqual(gate.family_layers("holt", self.layers), {"fast": ["holt"], "slow": []})
         g = gate.family_layers("gate", self.layers)
-        self.assertEqual(len(g["fast"]) + len(g["slow"]), 14)
+        self.assertEqual(len(g["fast"]) + len(g["slow"]), 15)
         self.assertEqual(g["slow"], ["loop:linux", "loop:sparse"])
 
     def test_pins_and_parts_as_the_planner_reads_them(self):
@@ -188,7 +189,7 @@ class LayersJson(unittest.TestCase):
             self.assertTrue(e[n]["per_host"])
             self.assertEqual(e[n]["part"], "slow")
         self.assertEqual(sorted(n for n, x in e.items() if x["part"] == "fast"),
-                         sorted(["holt", "rescue", "fork:restic", "fork:rustic_core", "fork:rustic",
+                         sorted(["holt", "rescue", "holt-root", "fork:restic", "fork:rustic_core", "fork:rustic",
                                  "fork-root:restic", "fork-root:rustic_core", "fork-race:restic", "bin:abi", "bin:static",
                                  "bin:version", "selftest"]))
         self.assertEqual(e["holt"]["reserve"], [2, 4])   # fixed; the whole job peaks at 1.1 GiB (2026-11-17)

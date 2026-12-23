@@ -14,7 +14,7 @@ Check `t2 batch status` before starting heavy work: a running batch holds whole 
 
 | Word | What it runs | When nothing changed |
 |---|---|---|
-| `GateTest2 [ROUND] [LAYER...] [stale]` | the due gate layers (no VMs) | prints one line: nothing due |
+| `GateTest2 [ROUND] [LAYER...] [stale]` | the due gate layers (no VMs but gate:holt-root's) | prints one line: nothing due |
 | `GateTest2All [ROUND]` | every layer, fresh | runs them all anyway |
 | `SticTest2 [ROUND] [GUEST...] [stale]` | the due SticTest checks on ROUND's binaries | one line |
 | `SticTest2All [ROUND]` | all 47 checks, fresh (SticTest1's scope) | runs them all anyway |
@@ -435,6 +435,18 @@ one has no result, when its ID has no open row with that test in docs/audit-ledg
 instead), and when an ignored test gives none of the known reasons.  With uncommitted files in
 holt/ an ID without a row is no failure, but the row doesn't count.  `tests/test_gate_holt_pins.py`
 compares the ledger with the `#[ignore]`s both ways.
+
+gate:holt-root.  The tests ignored as `root only: ...` build md, LUKS, LVM, btrfs, overlayfs and ZFS on
+loop devices of the running system.  `gate/holt-root.sh` builds them as m, finds them by that
+reason, so that a new one needs no list, adds `kernel_flags_cleared_as_root`, which gate:holt
+lets check nothing, and runs them as root in a debian13-zfs guest that is thrown away (`vm-run
+--ram`, 3 GiB), with `BKO_HOLT_NEED_ROOT=1`.  `t2lib/gate_judge_holt_root.py` wants each to have
+passed, with no line that it checked nothing.  The guest gets the tools it lacks (mdadm,
+cryptsetup-bin, lvm2, xfsprogs, btrfs-progs, dosfstools) from Debian's mirror with apt-get: when
+that fails, as without a network, or the guest doesn't boot or goes away, the layer is HARNESS,
+neither PASS nor FAIL.  It is keyed on all of holt/, and costs one host 78 s (cage, idle,
+2026-12-23) and 0.8 GiB of its RAM disk.  GateTest2 and SweepTest2 run it, HoltTest2's fast
+gate doesn't.
 
 Unfinished runs and leftovers.  A run that began host work (a `cells-HOST.json`) and
 has no report.txt, changed in the last 12 hours, and holds no lock refuses a new run of its family:

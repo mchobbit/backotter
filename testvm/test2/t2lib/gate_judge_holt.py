@@ -35,7 +35,7 @@ SKIPS_OK = {
         "bs2_plan_jobs": "BackShot2's tier 0, on its jobs (BS2_PLAN_JOBS)",
         "redacted_dumps_plan_the_same": "the redact-corpus step (BKO_HOLT_DUMPS)",
         "redacted_plan_documents_leave_nothing": "the redact-corpus step (BKO_HOLT_DUMPS)",
-        "load::unflag::tests::kernel_flags_cleared_as_root": "root, by hand (holt/README.md)",
+        "load::unflag::tests::kernel_flags_cleared_as_root": "gate:holt-root (holt-root.sh)",
     },
     "pinned.log": {},
     "golden.log": {},

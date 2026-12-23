@@ -1,4 +1,4 @@
-"""GateTest2 (G1): the layers below whole-guest runs, no VMs (docs/design/test2.md
+"""GateTest2 (G1): the layers below whole-guest runs, no VMs but gate:holt-root's (docs/design/test2.md
 "GateTest2 (new): no VMs"; contract 2.1; rulings R13, R18, R21, R23, R25).
 
     run(ctx, plan) -> RunResult          GateTest2 and GateTest2All: the plan's due gate
@@ -46,6 +46,10 @@ of the calling family starts), a slow one stop-starts.
                        beside the copy's testvm/ and holt/ as the copy's commit has it
                        (put_committed), so the layer tests committed sources only, as the fork
                        layers do.  GateTest2's alone (and so SweepTest2's)
+    gate:holt-root     holt-root.sh: holt's tests that only root can run (loop devices, md, LUKS, LVM,
+                       overlayfs, a ZFS pool), built as m and run as root in a throwaway guest,
+                       debian13-zfs.  Each must have checked something and passed; what the guest
+                       or its network does wrong is HARNESS.  GateTest2's alone, as gate:rescue
     gate:fork:NAME     testvm/audit/fork-tests.sh --force, run on the Mac, each fork's job
                        on its placed host (with RESERVE its reserve there), BKO_AUDIT_TAG=RUN,
                        the job's WEAR_TAG gate:RUN:fork@HOST; NAME.report judged against
@@ -130,6 +134,7 @@ from .gate_judge import (  # noqa: F401 - the judge's names, as gate.X too
     selftest_outcome, tail, version_unchecked)
 from .gate_judge_fork import fork_race_outcome, fork_root_core_outcome, fork_root_outcome
 from .gate_judge_holt import holt_outcome
+from .gate_judge_holt_root import holt_root_outcome
 from .gate_judge_rescue import STEPS as RESCUE_STEPS, rescue_outcome
 from . import gate_judge_selftest as selftest_judge
 
@@ -145,8 +150,9 @@ FORKS = ("restic", "rustic_core", "rustic")
 NOT_PASSED = ("FAIL", "FLAKY-FAIL", "HARNESS", "LOST")
 LOCK_POLL_S = 10
 SUBMIT_WAIT_S = 30   # a slow layer's job not in cmp-run.sh's line by then: the next one goes anyway
-FAST_ORDER = ("holt", "rescue", "fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic",
-              "fork-root:rustic_core", "fork-race:restic", "bin:abi", "bin:static", "bin:version", "selftest")
+FAST_ORDER = ("holt", "rescue", "holt-root", "fork:restic", "fork:rustic_core", "fork:rustic",
+              "fork-root:restic", "fork-root:rustic_core", "fork-race:restic", "bin:abi", "bin:static", "bin:version",
+              "selftest")
 # The layers a script of gate/ runs on a host from a fork's tree: the fork, the script and its
 # list, the judge, info.txt's line with the toolchain, and the outputs it has beside the
 # fork-root layers' build.tsv, run.tsv, skips.* and logs.
@@ -846,6 +852,31 @@ def run_forks(env, names, attempt, commits):
         # The tools of this run's tag: fork-tests.sh copied them there (audit-lib.sh's RBIN).
         env.io.sh(host, f"rm -rf ~/backotter-work/bko-audit/bin-{shlex.quote(run)}")
     return out
+
+
+def run_holt_root(env, host, attempt):
+    name = "holt-root"
+    e = layer_entry(env.layers, name)
+    out = env.out_dir(name, attempt)
+    cmd = (f"bash {_q(env.copy_path(host) + '/testvm/test2/gate/holt-root.sh')} --out {_q(out)} "
+           f"--ram {_q(env.ram_dir(name, attempt))}")
+    tag = f"gate:{env.attempt_run(attempt)}:{name}"
+    res = reserve_for(e, env.rows, "gate:" + name, host)
+    rc, out, t, why = host_job(env, host, name, attempt, cmd, res, tag,
+                               int(e.get("timeout_s", 3600)), ram=env.ram_dir(name, attempt))
+    if rc is None:
+        return _finish(harness(why), host, out, t, tag, res)
+    f = env.io.fetch(host, out, ["steps.tsv", "tests.tsv", "info.txt", "build.log", "job.log"])
+    if rc != 0 or "steps.tsv" not in f:
+        return _finish(harness(f"holt-root.sh exit {rc}: " + tail(f.get("job.log"))), host, out, t, tag, res)
+    steps, info = parse_steps(f["steps.tsv"]), parse_kv(f.get("info.txt"))
+    ran = [s for s in steps if s.startswith("run-")]
+    f.update(env.io.fetch(host, out, [s + x for s in ran for x in (".log", ".err")]) if ran else {})
+    if any(s + ".log" not in f for s in ran):
+        return _finish(harness(f"can't read what holt-root.sh left on {host}"), host, out, t, tag, res)
+    o = holt_root_outcome(steps, f, info)
+    o.meta["holt"] = {k: info.get(k) for k in ("toolchain", "commit", "guest")}
+    return _finish(o, host, out, t, tag, res)
 
 
 def run_fork_script(env, host, attempt, commit, name="fork-root:restic"):
@@ -1786,6 +1817,8 @@ def run_cell(env, cell, commits=None):
         fn = lambda a: run_holt(env, host, a)
     elif name == "rescue":
         fn = lambda a: run_rescue(env, host, a)
+    elif name == "holt-root":
+        fn = lambda a: run_holt_root(env, host, a)
     elif name in FORK_SCRIPTS:
         fork = FORK_SCRIPTS[name][0]
         fn = lambda a: run_fork_script(env, host, a, (commits or {}).get(fork) or fork_commits(env, [fork]).get(fork), name)

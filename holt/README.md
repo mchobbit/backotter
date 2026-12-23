@@ -771,11 +771,12 @@ cargo test
   every `*.json`).
 - `tests/root_stack.rs` (ignored by default): builds md RAID1 + LUKS2 + LVM
   + ext4/XFS and a ZFS mirror on loop devices and checks the dump against
-  mdadm, cryptsetup, lvs and zpool.  It changes the running system, so run
-  it as root in a throwaway guest, a `vm-run --snapshot --memory 3072` of
-  testvm's debian13-zfs, with the test binary and `bko-holt` copied in and
-  mdadm, cryptsetup, lvm2, xfsprogs and dosfstools installed (last passed
-  2026-11-07, bko-holt 0.2.3):
+  mdadm, cryptsetup, lvs and zpool.  It changes the running system, so it
+  runs as root in a throwaway guest: GateTest2's layer gate:holt-root does
+  that (`testvm/test2/gate/holt-root.sh`).  By hand, a `vm-run --snapshot
+  --memory 3072` of testvm's debian13-zfs, with the test binary and
+  `bko-holt` copied in and mdadm, cryptsetup, lvm2, xfsprogs and dosfstools
+  installed:
 
   ```
   BKO_HOLT_NEED_ROOT=1 BKO_HOLT_BIN=/root/bko-holt ./root_stack-* --ignored --test-threads 1
@@ -805,7 +806,7 @@ A gate that has what a test needs makes that a failure:
 root with what the root-only ones need (`kernel_flags_cleared_as_root` of
 `src/load/unflag.rs`, which isn't ignored, needs inode flags on `$TMPDIR`'s
 filesystem).  The root-only ones, for a throwaway guest (`--ignored
---test-threads 1`):
+--test-threads 1`; gate:holt-root runs them all, and that one):
 
 | test | needs, beside mount, losetup and udevadm |
 |---|---|

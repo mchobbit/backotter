@@ -1,7 +1,8 @@
 //! Root-only end-to-end tests that build real storage stacks with the
 //! system's own tools and check the dump against those tools.  They change
 //! the running system (loop devices, md arrays, dm devices, a ZFS pool), so
-//! they're #[ignore]d: run them as root in a throwaway Debian 13 guest, a
+//! they're #[ignore]d: GateTest2's gate:holt-root runs them, as root in a
+//! throwaway guest (testvm/test2/gate/holt-root.sh).  By hand: a
 //! `vm-run --snapshot --memory 3072` of testvm's debian13-zfs (debian13 has
 //! no ZFS).  Build on the host (`cargo test --release --no-run --test
 //! root_stack`), copy both the test binary (`target/release/deps/root_stack`-*)

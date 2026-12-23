@@ -198,6 +198,7 @@ holt	holt:debian13-stack+degraded	4.65	279	0.00	-	test2.md HoltTest2All: degrade
 holt	holt:ubuntu26-raid+degraded	4.65	279	0.00	-	test2.md HoltTest2All: degraded x 4.65 (r3all's mean per guest)
 gate	gate:holt	0.00	360	0.00	-	contract 4 T3.1 (6 min)
 gate	gate:rescue	0.00	330	0.00	-	clementi, idle, 2026-12-23: 329 s (rescue-test.sh by hand)
+gate	gate:holt-root	0.00	80	0.00	-	cage, idle, 2026-12-23: 78 s (holt-root.sh by hand), its guest up for 40 of them
 gate	gate:fork:restic	0.00	530	0.50	-	cheap.md (a): 97 s warm, 8.8 min for new trees; T3.3a <= 1.0 GB
 gate	gate:fork:rustic_core	0.00	530	0.50	-	cheap.md (a): 8.8 min for new trees; T3.3b <= 1.5 GB for two
 gate	gate:fork:rustic	0.00	530	0.50	-	cheap.md (a): 8.8 min for new trees; T3.3b <= 1.5 GB for two

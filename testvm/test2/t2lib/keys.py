@@ -122,6 +122,7 @@ A facts dict is one host's facts_host.py output.  Options (opts) a caller can gi
 
 import ast
 import fnmatch
+import functools
 import io
 import json
 import os
@@ -988,6 +989,9 @@ def _docs_unread(tree):
     return True
 
 
+# Kept for the last few files: every GuestTest2 cell keys testvm/vm-update, and its code worked out
+# anew each time (0.16 s of CPU) was 20 of the 21 s of test_keys' guest spec test (2026-12-23).
+@functools.lru_cache(maxsize=8)
 def python_code(data):
     """The bytes of Python source DATA less what can't change what it does: comments (all but a
     first-line #! and a PEP 263 coding line), docstrings nothing reads (_docs_unread), and the

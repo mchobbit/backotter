@@ -110,56 +110,79 @@ fn ext_has_super(g: u64, feats: &[&str]) -> bool {
     })
 }
 
-/// The most blocks mke2fs makes of the ext filesystem C with the features it
-/// has, and the feature that sets it (e2fsprogs misc/mke2fs.c and
-/// lib/ext2fs/initialize.c); RSV, the reserved GDT blocks load asks for.
+/// The inode table blocks a group of the ext filesystem C has in GROUPS
+/// groups, its inodes kept: as many inodes a group as mke2fs -N gives it
+/// (enough for them all, whole blocks of them, a multiple of 8, and 2^32 - 1
+/// in all at most).  0 where the dump doesn't give what it takes.
+fn ext_inode_blocks(c: &Value, groups: u64) -> u64 {
+    let n = |k: &str| u(c, k).filter(|&x| x > 0);
+    let (Some(bs), Some(isz), Some(inodes)) = (n("block_size"), n("inode_size"), n("inodes"))
+    else {
+        return 0;
+    };
+    let groups = groups.max(1);
+    let per = (bs / isz).max(1);
+    let ipg = inodes.div_ceil(groups).div_ceil(per).saturating_mul(per);
+    let ipg = ipg.max(8).min(u64::from(u32::MAX) / groups);
+    (ipg / per.max(8) * per.max(8)).div_ceil(per)
+}
+
+/// How many of TO blocks mke2fs makes of the ext filesystem C with the
+/// features it has, and the feature that stops it there, "" where it makes
+/// them all (e2fsprogs misc/mke2fs.c and lib/ext2fs/initialize.c); RSV, the
+/// reserved GDT blocks load asks for, and ITB, the inode table's blocks a
+/// group, by the number of groups.
 /// Past 2^32 - 1 blocks it refuses one without `64bit`, and leaves
 /// `resize_inode` out where none are asked for.  Without `meta_bg` a group
 /// holds all the group descriptors and the reserved GDT blocks (mke2fs's own
 /// number of them, where none are asked for): past 3/4 of it mke2fs turns
 /// `meta_bg` on, and past what the inode table and 3 blocks leave it refuses.
-fn ext_most(c: &Value, rsv: u64) -> (u64, &'static str) {
+fn ext_most(c: &Value, to: u64, rsv: u64, itb: impl Fn(u64) -> u64) -> (u64, &'static str) {
     let has = |f: &str| {
         c.get("features")
             .and_then(Value::as_array)
             .is_some_and(|a| a.iter().any(|x| x.as_str() == Some(f)))
     };
     let max = u64::from(u32::MAX);
-    let mut most = if !has("64bit") {
+    let mut most = if to > max && !has("64bit") {
         (max, "no 64bit")
-    } else if has("resize_inode") && rsv == 0 {
+    } else if to > max && has("resize_inode") && rsv == 0 {
         (max, "resize_inode")
     } else {
-        (u64::MAX, "")
+        (to, "")
     };
+    // bigalloc: whole clusters.
+    let ratio = ext_cluster_ratio(c);
+    most.0 = most.0 / ratio * ratio;
     let bs = u(c, "block_size").unwrap_or(0);
     let bpg = u(c, "blocks_per_group").unwrap_or(0);
-    if bs > 0 && bpg > 0 && !has("meta_bg") {
-        let first = u(c, "first_data_block").unwrap_or(u64::from(bs == 1024));
-        let desc = u(c, "descriptor_size").filter(|&d| d >= 32).unwrap_or(64);
-        let gdpb = (bs / if has("64bit") { desc } else { 32 }).max(1);
-        let n = |k: &str| u(c, k).unwrap_or(0);
-        let itb = n("inodes_per_group")
-            .saturating_mul(n("inode_size"))
-            .div_ceil(bs);
-        let room = (bpg - bpg.div_ceil(4)).min(bpg.saturating_sub(itb.saturating_add(3)));
-        // Its own number is what 2^32 - 1 blocks would need, a block's worth
-        // of pointers at most.
-        let all = max.saturating_sub(first).div_ceil(bpg).div_ceil(gdpb);
-        let rsv = if has("resize_inode") && rsv == 0 && all > room {
-            bs / 4
+    if bs == 0 || bpg == 0 || has("meta_bg") {
+        return most;
+    }
+    let first = u(c, "first_data_block").unwrap_or(u64::from(bs == 1024));
+    let desc = u(c, "descriptor_size").filter(|&d| d >= 32).unwrap_or(64);
+    let gdpb = (bs / if has("64bit") { desc } else { 32 }).max(1);
+    let groups = |n: u64| n.saturating_sub(first).div_ceil(bpg);
+    // More groups have more descriptors, but smaller inode tables where the
+    // inodes stay: from the size asked for down, the first that fits.
+    loop {
+        let n = groups(most.0);
+        let db = n.div_ceil(gdpb);
+        // Its own number is what 1024 times the size would need, 2^32 - 1
+        // blocks at most, and a block's worth of pointers at most.
+        let own = groups(most.0.saturating_mul(1024).min(max)).div_ceil(gdpb);
+        let rsv = if has("resize_inode") && rsv == 0 {
+            own.saturating_sub(db).min(bs / 4)
         } else {
             rsv
         };
-        let groups = room.saturating_sub(rsv).saturating_mul(gdpb);
-        let blocks = groups.saturating_mul(bpg).saturating_add(first);
-        if blocks < most.0 {
-            most = (blocks, "no meta_bg");
+        let room = (bpg - bpg.div_ceil(4)).min(bpg.saturating_sub(itb(n).saturating_add(3)));
+        if n == 0 || db.saturating_add(rsv) <= room {
+            return most;
         }
+        let blocks = room.saturating_sub(rsv) * gdpb * bpg;
+        most = (blocks + first, "no meta_bg");
     }
-    // bigalloc: whole clusters.
-    let ratio = ext_cluster_ratio(c);
-    (most.0 / ratio * ratio, most.1)
 }
 
 /// `ext_most`'s feature as the note says it.
@@ -243,7 +266,7 @@ fn ext_resized(c: &Value, blocks: u64) -> Result<Option<ExtResized>, String> {
             continue;
         }
         if n > old {
-            let (mut most, why) = ext_most(c, reserved(db));
+            let (mut most, why) = ext_most(c, n, reserved(db), |_| itb);
             if reserved(db) == 0 && why != "no 64bit" {
                 // At least as far as one reserved block of the source's is
                 // left to ask for.
@@ -2397,10 +2420,12 @@ impl One<'_> {
                             self.put(c, at, "reserved_blocks", r);
                         }
                     } else if new > old {
-                        // Its reserved GDT blocks stay as they were.
+                        // Its reserved GDT blocks and its inodes stay as they
+                        // were.
                         let rsv = resize_for(c).and_then(|_| u(c, "reserved_gdt_blocks"));
-                        let (n, why) = ext_most(c, rsv.unwrap_or(0));
-                        if blocks > n {
+                        let itb = |groups| ext_inode_blocks(c, groups);
+                        let (n, why) = ext_most(c, blocks, rsv.unwrap_or(0), itb);
+                        if !why.is_empty() {
                             blocks = n.max(size / bs);
                             most = Some(ext_stop(why));
                         }
@@ -4700,6 +4725,50 @@ mod tests {
                 _ => false,
             };
             if got != want || !says || at(&c, &["size_bytes"]) != got * bs || d.stays.is_some() {
+                wrong.push(format!("{what}: {got} blocks, want {want}; {:?}", d.notes));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// A growing bigalloc ext keeps the inodes it has, so it has fewer a group
+    /// as its groups go up, and smaller inode tables: it stops where mke2fs
+    /// does with those, not where the source's would have it (QA 53).  The
+    /// figures are mke2fs 1.47.2's own.
+    #[test]
+    fn a_growing_bigalloc_ext_stops_where_mke2fs_does() {
+        // (what, blocks, blocks a group, inodes, the blocks it's to have, the
+        // blocks it gets, and the feature that stops it)
+        #[rustfmt::skip]
+        let cases = [
+            // 1 TiB to 2.5 TiB: inode tables of 3272 blocks, not 8192.
+            ("-i 2048", 1_u64 << 30, 16384, 1 << 29, 5 << 29, 5 << 29, ""),
+            ("-g 2048", 114_755_584, 4096, 28_689_408, 184_353_792, 184_353_792, ""),
+            // The descriptors and the reserved blocks fill 3/4 of a group.
+            ("-i 2048, to 4 TiB", 1 << 30, 16384, 1 << 29, 1 << 32, 12032 * 16 * 16384, "no meta_bg"),
+            // They and the inode table fill one.
+            ("-g 2048, more inodes", 114_755_584, 4096, 49_309_920, 184_353_792, 2701 * 16 * 4096, "no meta_bg"),
+        ];
+        let mut wrong = vec![];
+        for (what, blocks, bpg, inodes, to, want, why) in cases {
+            let bytes = blocks * 1024;
+            let c = format!(
+                r#"{{"type": "ext4", "usage": "filesystem", "uuid": "0b0e2c6e-1111-4222-8333-444455557777", "label": null,
+                     "block_size": 1024, "cluster_size": 2048, "blocks": {blocks}, "size_bytes": {bytes}, "free_blocks": {},
+                     "blocks_per_group": {bpg}, "first_data_block": 0, "inode_size": 1024, "inodes": {inodes},
+                     "inodes_per_group": {}, "reserved_gdt_blocks": 256, "descriptor_size": 64,
+                     "features": ["extent", "sparse_super", "64bit", "resize_inode", "bigalloc"]}}"#,
+                blocks / 2,
+                inodes / blocks.div_ceil(bpg),
+            );
+            let (c, d) = filled(&c, bytes, (to - blocks) * 1024);
+            let got = at(&c, &["blocks"]);
+            let says = match d.notes.as_slice() {
+                [] => why.is_empty(),
+                [n] => !why.is_empty() && n.contains(&format!("({why})")),
+                _ => false,
+            };
+            if got != want || !says || at(&c, &["inodes"]) != inodes || d.stays.is_some() {
                 wrong.push(format!("{what}: {got} blocks, want {want}; {:?}", d.notes));
             }
         }

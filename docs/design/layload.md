@@ -1388,8 +1388,9 @@ except that the "target is smaller" problem now names the flag.
   16 TiB; an ext 2^32 - 1 blocks without `64bit`, or with a `resize_inode`
   that has no reserved blocks, and without `meta_bg` only as many groups as
   have their descriptors in 3/4 of one (768 GiB with 1 KiB blocks and
-  `64bit`, 192 TiB with 4 KiB ones).  No feature of the source's is changed
-  to go past that: a note gives the reason and what stays unused.
+  `64bit`, 192 TiB with 4 KiB ones) and beside its inode table (a bigalloc's
+  gets smaller as it grows: its inodes stay).  No feature of the source's
+  is changed to go past that: a note gives the reason and what stays unused.
   XFS gets one more rule: a last
   allocation group that would be a stub (under 16 MiB, xfsprogs'
   `XFS_AG_MIN_BYTES`) is left out, because `mkfs.xfs` leaves it out too, and

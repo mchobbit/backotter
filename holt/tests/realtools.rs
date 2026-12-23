@@ -1525,6 +1525,77 @@ fn fit_largest_stops_an_ext4_where_mke2fs_does() {
     }
 }
 
+/// A bigalloc ext4 that grows (QA 53) keeps its inodes, in smaller inode
+/// tables: it grows as far as load's mke2fs then makes it with every feature
+/// the source had, to the whole of the disk or to the last group that has
+/// room for its descriptors.  One group more, and mke2fs doesn't.
+#[test]
+fn fit_largest_grows_a_bigalloc_ext4_as_far_as_mke2fs_makes_it() {
+    use bko_holt::load::readback;
+    if need("mke2fs").is_none() {
+        return;
+    }
+    // 1 KiB blocks, 4096 a group.
+    let root = 114_755_584 * 2;
+    let total = 2048 + root + 34;
+    for (inodes, want) in [
+        ("28689408", 184_353_792_u64),
+        ("49309920", 2701 * 16 * 4096),
+    ] {
+        let dir = TempDir::new("rt-fit-bigalloc");
+        let img = image_bytes(&dir, "src", root * 512);
+        run(
+            "mke2fs",
+            &[
+                "-q",
+                "-F",
+                "-t",
+                "ext4",
+                "-O",
+                "^has_journal,64bit,bigalloc",
+                "-b",
+                "1024",
+                "-C",
+                "2048",
+                "-g",
+                "2048",
+                "-I",
+                "1024",
+                "-N",
+                inodes,
+                s(&img),
+            ],
+        );
+        let c = probe::content_json(&probe_file(&img));
+        std::fs::remove_file(&img).unwrap();
+        let v = fit_dump(total, &[(1, 2048, root, c)], "vda1", root * 512, 1 << 30);
+        let (_, d) = fit_disk(&v, (total + 69_598_208 * 2) * 512, 100);
+        let p = &d.parts[0];
+        assert_eq!(p.sectors, 184_353_792 * 2, "{inodes}: vda1's sectors");
+        let new = image_bytes(&dir, "new", p.sectors * 512);
+        run_cmds(&mkfs_cmds(s(&new), &p.content));
+        let got = probe::content_json(&probe_file(&new));
+        assert_eq!(
+            readback::differences("vda1", &p.content, &got),
+            Vec::<String>::new(),
+            "{inodes}"
+        );
+        assert_eq!(p.content.get("blocks"), Some(&Value::UInt(want)));
+        if want == p.sectors / 2 {
+            continue;
+        }
+        assert_eq!(got.get("blocks"), Some(&Value::UInt(want)));
+        let mut more = p.content.clone();
+        more.put("blocks", want + 4096);
+        let argv = bko_holt::load::commands::mke2fs(s(&new), &more);
+        let out = Command::new(tool("mke2fs").unwrap())
+            .args(&argv[1..])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{inodes}: one group more is made");
+    }
+}
+
 /// Runs them, as the format stage would (an `sh -c` step through a shell).
 fn run_cmds(cmds: &[Vec<String>]) {
     for c in cmds {

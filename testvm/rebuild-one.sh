@@ -332,6 +332,19 @@ kubuntu2604) cmd=(asm $T/make-kubuntu.sh kubuntu2604 "$SRC/kubuntu-26.04.1-deskt
 # console-passphrase, each build.  It installs in an 8 GiB VM, with ~7 GiB of
 # scratch in /mnt/bko-ram and the disk in W: reserve 10 10.
 lubuntu2604) cmd=(asm $T/make-lubuntu.sh lubuntu2604 "$SRC/lubuntu-26.04.1-desktop-amd64.iso" $IN/lubuntu2604-rescue/rescue-test.img "$W") ;;
+# peppermint: BackShot1's peppermint-bootstrap.sh (Peppermint OS's Devuan
+# edition, Calamares 3.3.14's "Erase disk" + "Encrypt system" with runit: a
+# 300 MiB ESP at /boot/efi, LUKS1 holding ext4 / with /boot inside, no swap;
+# shim and GRUB at EFI/BOOT only) through realworld/peppermint-bootstrap-qemu.sh's
+# PEPPERMINT_GUEST mode, from peppermint_devuan-amd64.iso in
+# /bkoscratch/rebuild-inputs/peppermint (its size and SHA-512 pinned in the
+# bootstrap), on a rescue image from "make-img.sh --test" in
+# /bkoscratch/rebuild-inputs/peppermint-rescue; the ISO's packages, and
+# cryptsetup-initramfs, runit-init and openssh-server from Devuan's archive
+# at the rebuild; a new LUKS passphrase, console-passphrase, each build.  It
+# installs in an 8 GiB VM, with ~5 GiB of scratch in /mnt/bko-ram and the
+# disk in W: reserve 8 12 (make-peppermint.sh; docs/design/peppermint.md).
+peppermint) cmd=(asm $T/make-peppermint.sh peppermint "$SRC/peppermint_devuan-amd64.iso" $IN/peppermint-rescue/rescue-test.img "$W") ;;
 # pearos2611: BackShot1's pearos-bootstrap.sh (Calamares 3.4.2's "Erase disk"
 # + "Encrypt system": LUKS1 with /boot inside, GRUB cryptodisk, replayed from
 # the ISO's own squashfs) from pearOS NiceC0re 2026.11's ISO in
@@ -492,7 +505,7 @@ esac
 if [ $MODE = build ] && ss -ltnH "sport = :$((2230 + SLOT))" | grep -q .; then echo "port $((2230 + SLOT)) is taken" >&2; exit 2; fi
 # The ISO: the recipe's .iso argument, wherever options put it.
 ISO="" what=ISO
-case $G in mx25|mint22|pop24|zorin18|neon24|elementary8|elementary8-luks|anduinos2|solus49|mageia10|mageia10-luks|kubuntu2604|lubuntu2604|pearos2611|tuxedo|deepin25|ultramarine45|debian14)
+case $G in mx25|mint22|pop24|zorin18|neon24|elementary8|elementary8-luks|anduinos2|solus49|mageia10|mageia10-luks|kubuntu2604|lubuntu2604|peppermint|pearos2611|tuxedo|deepin25|ultramarine45|debian14)
     for a in "${cmd[@]}"; do case $a in *.iso) ISO=$a ;; esac; done ;;
 proxmox9|proxmox9-mirror) ISO=$IN/proxmox9/proxmox-ve_9.2-1.iso ;;
 truenas25|truenas25-mirror) ISO=$IN/truenas25/TrueNAS-SCALE-25.10.6.iso ;;

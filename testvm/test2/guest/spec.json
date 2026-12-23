@@ -3404,6 +3404,40 @@
     "established": false
    },
    "notes": "Lubuntu 26.04.1 LTS as Calamares 3.3.14 lays out Erase disk + Encrypt system with the default ext4 (make-lubuntu.sh around realworld/lubuntu-bootstrap.sh, BackShot1's installer replay, in realworld/lubuntu-bootstrap-qemu.sh's LUBUNTU_GUEST mode): ESP, ext4 /boot (lubuntu_boot), LUKS2 luks-<UUID> holding ext4 / (lubuntu_2604) with a /swapfile; dracut's initramfs (systemd-cryptsetup), shim and GRUB from grub-install's NVRAM entry ubuntu (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOLUBTEST --memory 4096: the install disk's serial, as debconf's grub-efi/install_devices names virtio-BKOLUBTEST-part1); Plymouth off, so systemd-ask-password-console asks on ttyS0 and console-boot.py types console-passphrase; the harness lists bs1-common, bs1-verify and ostree_paths.py, which only the rehearsal's adopt and drive paths use (LUBUNTU_GUEST stops before them), because check-manifests --spec follows lubuntu-bootstrap-qemu.sh's references and fails without them; established false until its first GuestTest2 run"
+  },
+  "peppermint": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-peppermint.sh",
+    "testvm/realworld/peppermint-bootstrap.sh",
+    "testvm/realworld/peppermint-bootstrap-qemu.sh",
+    "testvm/console-boot.py",
+    "stick/add-ssh-key.sh",
+    "testvm/realworld/backshot1/bs1-common",
+    "testvm/realworld/backshot1/bs1-verify",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "Peppermint OS's Devuan edition (peppermint_devuan-amd64.iso: Devuan 6 excalibur, Xfce, runit as PID 1) as its Calamares 3.3.14 lays out Erase disk + Encrypt system (make-peppermint.sh around realworld/peppermint-bootstrap.sh, BackShot1's installer replay, in realworld/peppermint-bootstrap-qemu.sh's PEPPERMINT_GUEST mode): a 300 MiB ESP at /boot/efi, one LUKS1 volume holding ext4 / with /boot inside, no swap; crypttab's /crypto_keyfile.bin in the initramfs (initramfs-tools), GRUB_ENABLE_CRYPTODISK=y, shim and GRUB at the removable path EFI/BOOT only (vm-run-options --uefi --no-secure-boot --disk-serials BKOPEPTEST --memory 4096: no NVRAM entry and no uefi-vars.fd, a fresh variable store each boot), so GRUB asks for the passphrase on the serial console at every boot and console-boot.py, or vm-update, types console-passphrase; apt from Devuan's archive, so S-apt; boot-state.sh reads runit's services (/etc/service), B-lin; the harness lists bs1-common and bs1-verify, which only the rehearsal's adopt and drive paths use (PEPPERMINT_GUEST stops before them), because check-manifests --spec follows peppermint-bootstrap-qemu.sh's references; established false until its first GuestTest2 run"
   }
  }
 }

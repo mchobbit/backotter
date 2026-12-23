@@ -55,7 +55,7 @@ class Spec(unittest.TestCase):
         self.sf = rows_guest.load_spec(REPO)
 
     def test_ninety_four_guests_and_the_exclusion(self):
-        self.assertEqual(len(self.sf.names()), 122)   # 117 (tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, ultramarine45, steamos3, debian14, rocky10-thinlvm, lubuntu2604), and A6's five arm64 guests
+        self.assertEqual(len(self.sf.names()), 123)   # 118 (tinyhat64, kubuntu2604, pearos2611, kdelinux, gentoo-btrfs, gentoo-sdboot, gentoo-uki, gentoo-luks, gentoo-ugrd, tuxedo, ultramarine45, steamos3, debian14, rocky10-thinlvm, lubuntu2604, peppermint), and A6's five arm64 guests
         self.assertNotIn("freebsd15-builder", self.sf.names())
         # (debian13-hostile and debian13-4kn: HoltTest2 sources only, OtterGrind1 r4 C-GUESTS; deepin25 too, 2026-12-14)
         self.assertEqual(sorted(self.sf.data["excluded"]), ["debian13-4kn", "debian13-hostile", "deepin25", "freebsd15-builder",
@@ -82,7 +82,7 @@ class Spec(unittest.TestCase):
         new = sorted(n for n in self.sf.names() if not self.sf.entry(n)["checks"]["established"])
         self.assertEqual(new, sorted(["alpine324-uefi", "alpine324-lvm", "alpine324-luks", "guix15", "guix15-bios", "guix15-luks", "guix15-lvm", "guix15-zfs", "kali", "leap16",
                                       "openbsd8-crypt", "uc24",
-                                      "endeavouros", "endeavouros-grub", "manjaro", "fedora44-raid", "ubuntu26-raid", "rocky10-raid5", "rocky10-thinlvm", "lubuntu2604",
+                                      "endeavouros", "endeavouros-grub", "manjaro", "fedora44-raid", "ubuntu26-raid", "rocky10-raid5", "rocky10-thinlvm", "lubuntu2604", "peppermint",
                                       "freebsd15-mirror", "hardenedbsd15-zfs", "solus49", "omnios60", "omnios60-mirror", "ubuntu26-luks", "chimera", "kinoite44",
                                       "chimera-uefi", "chimera-zfs", "gentoo", "gentoo-systemd", "cachyos-zfs", "anduinos2", "neon24", "garuda", "biglinux", "vanilla3",
                                       "oi2610", "oi2610-bios", "pikaos4", "pikaos4-luks", "proxmox9", "proxmox9-mirror",

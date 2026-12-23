@@ -554,6 +554,19 @@ registers nothing):
   None of these is inert, because each puts the guest in a plan or a
   batch, so this branch makes none of them.
 
+  **Registered on main 2026-12-23**, held (holds.json): rebuild-one.sh's
+  recipe (reserve 8 12) and the desktop case list, classes.json (family
+  Obscure and the UEFI list: 115 HoltTest2 sources), holt/spec.json,
+  guest/spec.json (118 GuestTest2 guests; pm apt, S-apt, L-grub, K-deb,
+  B-lin, M-lin, established false), estimates.tsv (holt as mx25's, guest
+  as lubuntu2604's, until measured), holttest1all.batch's Obscure line,
+  rescuegrind/img-wide.tsv. `/bkoscratch/peppermint-wt` was already under
+  janitor-rules.tsv's `/bkoscratch/*-wt`. Not yet: ram-sizes.tsv's row
+  (D 10, M 4, from pep1's 8.3 GiB peak) and the holttest1d README's
+  1Obscure row, as testvm/holttest1d/ was another session's that day; the
+  vm-store publish through Chopin; then the first HoltTest2 (the hold says
+  how) and its corpus dump.
+
 ## Real run (the Thinkpad)
 
 **PASS on the A100, 2026-12-13** (driven from Bigfoot; bs1-all row 52).
@@ -729,8 +742,10 @@ the new name.
 **Left for the main machine:**
 
 - Publish and register the `peppermint` guest (ram-sizes.tsv D 10, M 4;
-  only Chopin and Cinqcent fit).
-- Merge `os/peppermint` into `main` (`--no-ff`).
+  only Chopin and Cinqcent fit). Registered 2026-12-23 and held, all but
+  ram-sizes.tsv's row and the holttest1d README's (under "HoltTest" above);
+  not published.
+- Merge `os/peppermint` into `main` (`--no-ff`). Done (32a6c383).
 
 **Caveat:** base-files owns `/usr/lib/os-release` with no diversion, so a
 base-files upgrade from Devuan's archive could put back Devuan's own

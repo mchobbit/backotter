@@ -16,7 +16,7 @@
 //! hooks and the warning for a database no hook covers (BB9, hook/); the
 //! rescue stick: finding it, writing it after each pass, `stick` and
 //! `stick repair` (BB10, stick/); a rest-server's login (BB12: rustic/,
-//! `Repo::RestLogin`).
+//! `Repo::RestLogin`); `prune` (run/prune.rs).
 
 #![cfg_attr(not(test), warn(clippy::unwrap_used, clippy::expect_used))]
 
@@ -57,6 +57,7 @@ fn no_cores(cmd: &Command) {
 }
 
 /// The program: ARGS without its name; the exit status.
+#[allow(clippy::too_many_lines, reason = "one arm a command")]
 pub fn main(args: &[String]) -> u8 {
     // bko-holt's dump of a ZimaOS system's disks (`dump --disk`, which
     // `bko_holt::dump_layout` runs in-process here too) reads each disk's
@@ -153,6 +154,10 @@ pub fn main(args: &[String]) -> u8 {
             let done = run::check_this_machine(full, repair, &mut rep);
             (false, done)
         }
+        Command::Prune { dry_run } => {
+            let mut rep = run::report::Report::default();
+            (false, run::prune_this_machine(dry_run, &mut rep))
+        }
     };
     match done {
         Ok(()) => 0,
@@ -207,6 +212,8 @@ mod tests {
         assert_eq!(main(&args("run --dry-run")), 3);
         assert_eq!(main(&args("run --json")), 3);
         assert_eq!(main(&args("check --repair")), 3);
+        assert_eq!(main(&args("prune")), 3);
+        assert_eq!(main(&args("prune --dry-run")), 3);
         assert_eq!(main(&args("status")), 3);
         assert_eq!(main(&args("status --json")), 3);
         assert_eq!(main(&args("stick")), 3);

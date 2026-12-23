@@ -627,6 +627,72 @@ pub fn says_not_in_tree(lines: &[String]) -> bool {
         .any(|l| l.trim_start().starts_with("Node `") && l.contains("` not found in tree"))
 }
 
+/// Whether standard error says a repository's file couldn't be written for
+/// want of room: the drive full (ENOSPC), a quota used up (EDQUOT), or a
+/// rest-server that has either (507).  Not a `[WARN]`: that is the cache's
+/// disk, the system's own.
+pub fn says_no_room(lines: &[String]) -> bool {
+    const WORDS: [&str; 3] = [
+        "(os error 28)",
+        "(os error 122)",
+        "507 Insufficient Storage",
+    ];
+    lines
+        .iter()
+        .filter(|l| !l.starts_with("[WARN]"))
+        .any(|l| WORDS.iter().any(|w| l.contains(w)))
+}
+
+/// What a `prune` says it does, in bytes as its sizes round them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneSaid {
+    /// What no snapshot uses (`total prune:`, packs in no index among it):
+    /// deleted now with `--instant-delete`, else marked.
+    pub unused: u64,
+    /// What an earlier prune marked at least 23 hours ago (`complete
+    /// deletion:`): deleted.
+    pub due: u64,
+    /// What one marked later (`keep marked:`): deleted too with
+    /// `--instant-delete`, else kept until then.
+    pub young: u64,
+    /// `nothing to do!`: no index written, so nothing was marked, not even
+    /// the packs in no index.
+    pub idle: bool,
+}
+
+/// `prune`'s `[INFO]` lines; None when they don't say it.
+pub fn prune_said(lines: &[String]) -> Option<PruneSaid> {
+    let info = |what: &str| {
+        lines
+            .iter()
+            .find_map(|l| l.strip_prefix("[INFO]")?.trim_start().strip_prefix(what))
+    };
+    let size = |what: &str| size_of(info(what)?.rsplit(',').next()?);
+    Some(PruneSaid {
+        unused: size("total prune:")?,
+        due: size("- complete deletion:")?,
+        young: size("- keep marked:")?,
+        idle: info("nothing to do!").is_some(),
+    })
+}
+
+/// A size as rustic writes it (`0 B`, `132.7 MiB`), in bytes.
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "rounded to a tenth of its unit already"
+)]
+fn size_of(text: &str) -> Option<u64> {
+    let (n, unit) = text.trim().split_once(' ')?;
+    let power = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"]
+        .iter()
+        .position(|u| *u == unit)?;
+    let n: f64 = n.parse().ok()?;
+    let bytes = n * (1u64 << (10 * power)) as f64;
+    (bytes.is_finite() && bytes >= 0.0).then_some(bytes.round() as u64)
+}
+
 /// The line that says most about a failure: the `Message:` paragraph's
 /// first line, else the last `error:` line, else the last line that isn't
 /// rustic's boilerplate.
@@ -1133,6 +1199,53 @@ mod tests {
         assert_eq!(last_word(&[]), "");
         assert!(has_add_file("      --add-file <PATH=FILE>\n"));
         assert!(!has_add_file("      --as-path <PATH>\n"));
+    }
+
+    /// A full drive's or server's words, as rustic-bko .10 gives them: the
+    /// cause stands far from the message and before the last line.
+    #[test]
+    fn no_room_left() {
+        let drive = "[ERROR] error backing up /run/bko-backup/tree: `rustic_core` experienced an error related to `input/output operations`.\n\nMessage:\nFailed to write to the buffer: `/run/bko-backup/machine/repo/data/9a/9a00-tmp-`. Please check the file and try again.\n\n\nCaused by:\nNo space left on device (os error 28)\n : (source: Os { code: 28, kind: StorageFull, message: \"No space left on device\" })\n\nBacktrace:\ndisabled backtrace (set 'RUST_BACKTRACE=\"1\"' environment variable to enable)\nerror: Not all snapshots were generated successfully!\n";
+        assert!(says_no_room(&lines(drive)));
+        for (from, to) in [
+            (
+                "No space left on device (os error 28)",
+                "Disk quota exceeded (os error 122)",
+            ),
+            (
+                "No space left on device (os error 28)",
+                "HTTP status server error (507 Insufficient Storage) for url (http://127.0.0.1:8000/m/data/9a00)",
+            ),
+        ] {
+            assert!(says_no_room(&lines(&drive.replace(from, to))), "{to}");
+        }
+        let other = drive.replace(
+            "No space left on device (os error 28)",
+            "Input/output error (os error 5)",
+        );
+        assert!(!says_no_room(&lines(&other)));
+        // The cache's disk is the system's: a warning, not the target's.
+        assert!(!says_no_room(&lines(
+            "[WARN] Error in cache backend writing Index,9a00: No space left on device (os error 28)\nerror: something else\n"
+        )));
+    }
+
+    #[test]
+    fn what_a_prune_frees() {
+        let said = "[INFO] repository local:/r: password is correct.\n[INFO] to repack:          0 packs,          0 blobs,        0 B\n[INFO] this removes:                         0 blobs,        0 B\n[INFO] to delete:          2 packs,         12 blobs,   30.0 MiB\n[INFO] unindexed:          5 packs,         ?? blobs,  132.7 MiB\n[INFO] total prune:                         12 blobs,  162.7 MiB\n[INFO] remaining:                          118 blobs,   12.1 MiB\n[INFO] unused size after prune:        0 B (0.00% of remaining size)\n[INFO] packs marked for deletion:          3,    1.5 GiB\n[INFO]  - complete deletion:               2,    1.0 GiB\n[INFO]  - keep marked:                     1,  512 KiB\n[INFO]  - recover:                         0,        0 B\n";
+        let want = PruneSaid {
+            unused: 170_603_315,
+            due: 1 << 30,
+            young: 512 << 10,
+            idle: false,
+        };
+        assert_eq!(prune_said(&lines(said)), Some(want));
+        assert_eq!(
+            prune_said(&lines(&format!("{said}[INFO] nothing to do!\n"))),
+            Some(PruneSaid { idle: true, ..want })
+        );
+        assert_eq!(prune_said(&lines(&said.replace("MiB", "MB"))), None);
+        assert_eq!(prune_said(&lines("[INFO] nothing to do!\n")), None);
     }
 
     /// After a damaged pack is taken out, the next backup's parent

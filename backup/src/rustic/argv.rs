@@ -403,6 +403,26 @@ pub fn forget(ids: &[String]) -> Result<Vec<String>, String> {
     Ok(a)
 }
 
+/// `bko-backup prune`'s `prune`, the one that needs the least room: no
+/// pack is written (`--max-repack=0`: one only partly used stays as it
+/// is), only a new index, and never `--early-delete-index`, which would
+/// leave the snapshots without one when it is stopped half way.  INSTANT:
+/// what no snapshot uses is deleted now, with what earlier prunes marked
+/// and the packs in no index (a failed backup's): only where nobody else
+/// works in the repository.  Else it is marked as Run step 14's prune
+/// marks it, and what was marked 23 hours ago or earlier deleted.  DRY:
+/// nothing is written.
+pub fn prune_least(instant: bool, dry: bool) -> Vec<String> {
+    let mut a = vec!["prune".to_string(), "--max-repack=0".into()];
+    if instant {
+        a.push("--instant-delete".into());
+    }
+    if dry {
+        a.push("--dry-run".into());
+    }
+    a
+}
+
 /// `key add --new-password-file FILE`.
 ///
 /// # Errors
@@ -663,6 +683,11 @@ mod tests {
         assert_eq!(forget(&id).unwrap(), ["forget", A]);
         assert!(forget(&[]).unwrap_err().contains("no snapshot ID"));
         assert!(forget(&["0123".into()]).is_err());
+        assert_eq!(prune_least(false, false), ["prune", "--max-repack=0"]);
+        assert_eq!(
+            prune_least(true, true),
+            ["prune", "--max-repack=0", "--instant-delete", "--dry-run"]
+        );
         assert_eq!(
             key_add(Path::new("/run/bko-backup/recovery")).unwrap(),
             [
@@ -693,6 +718,7 @@ mod tests {
             check_packs(&id, Path::new("/r")).unwrap(),
             tag(A, &TagChange::Add(vec!["x".into()])).unwrap(),
             forget(&id).unwrap(),
+            prune_least(true, true),
             key_add(Path::new("/r")).unwrap(),
             dump(A, "/x").unwrap(),
         ];

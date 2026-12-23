@@ -14,7 +14,8 @@
 //!   slot keeps, the newest one without `partial:N` of that same day, week
 //!   or month is kept too, taking no slot (decided by the user
 //!   2026-12-22).  The ones that fall out are forgotten by ID (`forget
-//!   ID...`), never by a policy of rustic-bko's.
+//!   ID...`), never by a policy of rustic-bko's.  `bko-backup prune`
+//!   (prune.rs) goes by the same `select`, with no run's own.
 //! - Open question 14: an unchecked snapshot whose read-back was skipped
 //!   for a failed consistency check (`inconsistent:WHAT`), not
 //!   `bko-damaged` nor `bko-read-owed`, older than the group's newest
@@ -68,7 +69,7 @@ pub const INCONSISTENT_AGE: i64 = 7 * 86_400;
 /// ... the newest this many of them kept.
 pub const INCONSISTENT_KEPT: usize = 3;
 /// Snapshot IDs per `forget` call.
-const FORGET_CHUNK: usize = 50;
+pub(super) const FORGET_CHUNK: usize = 50;
 
 /// What the keep policy chose for the group's snapshots.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -483,7 +484,7 @@ pub struct Done {
 
 /// A step 14 rustic-bko call that a signal stopped (or the stop flag kept
 /// from starting): the run's exit path, as at any other step.
-fn interrupted(what: &str, e: &crate::rustic::Failed) -> Stop {
+pub(super) fn interrupted(what: &str, e: &crate::rustic::Failed) -> Stop {
     Stop::new(
         Exit::Failed,
         "interrupted",
@@ -575,6 +576,22 @@ fn listed(damaged: &[(&Snapshot, String)]) -> String {
         .map(|(s, why)| format!("{} ({}, {why})", s.id, s.time))
         .collect::<Vec<_>>()
         .join("; ")
+}
+
+/// When the failed prune's TEXT says a blob is lost and snapshots of
+/// DAMAGED (`damaged_kept`'s) still miss theirs: that those stop it.
+pub fn refused_for(text: &str, damaged: &[(&Snapshot, String)]) -> Option<String> {
+    let missing: Vec<&str> = damaged
+        .iter()
+        .filter(|(_, w)| w != BLOBS_BACK)
+        .map(|(s, _)| s.id.as_str())
+        .collect();
+    (text.contains("is missing in index") && !missing.is_empty()).then(|| {
+        format!(
+            "no prune can pass while these bko-damaged snapshot(s) are kept and their lost blobs missing: {}; forgetting them is the user's call",
+            missing.join(", ")
+        )
+    })
 }
 
 /// Of CHUNK (snapshot IDs a forget was given), those AFTER (the snapshots
@@ -949,8 +966,13 @@ pub fn step(
                     Exit::Failed,
                     "prune_failed",
                     format!(
-                        "the prune failed ({e}); the packs it may have written were read all the same, and the next prune is tried in {} day(s)",
-                        keep.prune_days
+                        "the prune failed ({e}); the packs it may have written were read all the same, and the next prune is tried in {} day(s){}",
+                        keep.prune_days,
+                        if e.no_room() {
+                            "; `bko-backup prune` needs less room than it"
+                        } else {
+                            ""
+                        }
                     ),
                 ))
             }
@@ -972,22 +994,10 @@ pub fn step(
         }
         // Items 4-6 passed after the prune's own failure.
         Err(e) if e.code == "prune_failed" || e.code == "prune_stopped" => {
-            let lost_blobs = e.text.contains("is missing in index");
+            let refused = refused_for(&e.text, &kept_damaged);
             note(&mut done, say, e.text);
-            let missing: Vec<&str> = kept_damaged
-                .iter()
-                .filter(|(_, w)| w != BLOBS_BACK)
-                .map(|(s, _)| s.id.as_str())
-                .collect();
-            if e.code == "prune_failed" && lost_blobs && !missing.is_empty() {
-                note(
-                    &mut done,
-                    say,
-                    format!(
-                        "no prune can pass while these bko-damaged snapshot(s) are kept and their lost blobs missing: {}; forgetting them is the user's call",
-                        missing.join(", ")
-                    ),
-                );
+            if let Some(l) = refused.filter(|_| e.code == "prune_failed") {
+                note(&mut done, say, l);
             }
         }
         Err(e) => {
@@ -1000,6 +1010,19 @@ pub fn step(
         }
     }
     Ok(done)
+}
+
+/// Each of SEL's `forget` said, WHAT (`would forget`) before it, its time
+/// and why after.
+pub fn each(what: &str, snaps: &[Snapshot], sel: &Selection, say: &mut dyn FnMut(&str)) {
+    for id in &sel.forget {
+        let s = snaps.iter().find(|s| &s.id == id);
+        say(&format!(
+            "{what} snapshot {id} ({}, {})",
+            s.map_or("?", |s| s.time.as_str()),
+            forgotten_why(sel, id)
+        ));
+    }
 }
 
 /// A dry run's step 14 (Run step 14 isn't run): what a real run would
@@ -1039,14 +1062,7 @@ pub fn preview(
     if sel.forget.is_empty() && damaged.is_empty() {
         say("would forget nothing");
     }
-    for id in &sel.forget {
-        let s = snaps.iter().find(|s| &s.id == id);
-        say(&format!(
-            "would forget snapshot {id} ({}, {})",
-            s.map_or("?", |s| s.time.as_str()),
-            forgotten_why(&sel, id)
-        ));
-    }
+    each("would forget", &snaps, &sel, say);
     let mut damaged: Vec<&Snapshot> = damaged
         .iter()
         .filter_map(|id| snaps.iter().find(|s| &s.id == *id))

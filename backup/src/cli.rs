@@ -10,6 +10,7 @@ usage:
   bko-backup stick [--stick ID] [--allow-fixed-disk /dev/X]
   bko-backup stick repair [--stick ID]
   bko-backup check [--full] [--repair]
+  bko-backup prune [--dry-run]   drop old backups now, free their room
   bko-backup --version [--json]
   bko-backup --help
 
@@ -48,6 +49,9 @@ pub enum Command {
         full: bool,
         repair: bool,
     },
+    Prune {
+        dry_run: bool,
+    },
 }
 
 /// Parses ARGS (without the program's name).
@@ -57,7 +61,7 @@ pub enum Command {
 /// What is wrong with them: exit status 2.
 pub fn parse(args: &[String]) -> Result<Command, String> {
     let Some(first) = args.first() else {
-        return Err("say setup, run, status, stick or check".into());
+        return Err("say setup, run, status, stick, check or prune".into());
     };
     let rest = &args[1..];
     match first.as_str() {
@@ -123,6 +127,12 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             let repair = f.switch("--repair");
             f.done()?;
             Ok(Command::Check { full, repair })
+        }
+        "prune" => {
+            let mut f = Flags::new(rest, &[], &["--dry-run"], first)?;
+            let dry_run = f.switch("--dry-run");
+            f.done()?;
+            Ok(Command::Prune { dry_run })
         }
         other => Err(format!("unknown command {other:?}")),
     }
@@ -270,6 +280,8 @@ mod tests {
                 repair: true
             })
         );
+        assert_eq!(p("prune"), Ok(Command::Prune { dry_run: false }));
+        assert_eq!(p("prune --dry-run"), Ok(Command::Prune { dry_run: true }));
     }
 
     #[test]
@@ -294,6 +306,8 @@ mod tests {
                 "unknown argument",
             ),
             ("check --json", "unknown argument"),
+            ("prune --full", "unknown argument"),
+            ("prune latest", "unknown argument"),
             ("setup --json", "unknown argument"),
         ] {
             let e = p(line).expect_err(line);
@@ -310,6 +324,7 @@ mod tests {
             "stick [",
             "stick repair",
             "check",
+            "prune",
             "--version",
         ] {
             assert!(USAGE.contains(&format!("bko-backup {c}")), "{c}");

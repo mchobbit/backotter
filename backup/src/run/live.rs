@@ -7,12 +7,13 @@
 //! listings and package marks (steps 6, 10: snap/) and the live tree
 //! (steps 8, 10).
 
-use super::{Host, Paths, Start, busy};
+use super::{Host, Paths, Start, TargetRoom, busy};
 use crate::exit::{Exit, Stop};
 use crate::store::Machine;
 use crate::tree::{Plan, Setup, build, coverage, facts, others, prepare};
 use crate::{lock, ns, rootmeta, snap, special, sweep, tool};
-use bko_holt::json::Value;
+use bko_holt::json::{Obj, Value};
+use bko_holt::sys::Sys;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -604,6 +605,25 @@ impl Host for System {
             self.stick
                 .get_or_insert_with(crate::stick::live::Live::default),
         )
+    }
+
+    fn target_room(&self) -> Option<TargetRoom> {
+        let at = self.target.as_ref()?.to_string_lossy();
+        let (size, free, _) = Sys::host().statvfs(&at)?;
+        Some(TargetRoom { size, free })
+    }
+
+    /// As bko-holt's dump reads them.
+    fn host_facts(&self) -> Value {
+        let sys = Sys::host();
+        let dmi = Obj::new().set(
+            "product_uuid",
+            sys.read_trim("/sys/class/dmi/id/product_uuid"),
+        );
+        let host = Obj::new()
+            .set("hostname", sys.read_trim("/proc/sys/kernel/hostname"))
+            .set("dmi", dmi);
+        Obj::new().set("host", host).build()
     }
 
     fn sync_target(&self) -> Option<String> {

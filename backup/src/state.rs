@@ -55,7 +55,7 @@ pub const READ_SHARE: &str = "read-share";
 /// `{"repository_id", "at": SECONDS, "time": RFC3339}`; one for another
 /// repository counts as none.  Written once a prune was tried (passed or
 /// not), so a prune that keeps failing is tried again only when the next
-/// is due.
+/// is due; by `bko-backup prune` when it passed.
 pub const PRUNED: &str = "pruned";
 
 /// Written by a setup that made a new repository and stopped before its

@@ -102,7 +102,14 @@ fn serve(s: TcpStream, repo: &Path, want: Option<&str>) -> std::io::Result<()> {
     };
     if method == "POST" {
         std::fs::create_dir_all(on_disk.parent().unwrap_or(repo))?;
-        std::fs::write(&on_disk, &sent)?;
+        if let Err(e) = std::fs::write(&on_disk, &sent) {
+            // (As rest-server does with a full disk.)
+            std::fs::remove_file(&on_disk)?;
+            if e.kind() == std::io::ErrorKind::StorageFull {
+                return reply("507 Insufficient Storage", b"");
+            }
+            return Err(e);
+        }
         return reply("200 OK", b"");
     }
     if method == "DELETE" {

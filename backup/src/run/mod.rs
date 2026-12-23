@@ -45,7 +45,9 @@
 //! over the group's checked snapshots, forgotten by ID, and its
 //! `bko-damaged` ones once the run's own is checked; a prune when one
 //! is due and no read is owed, inside step 14's items 1-6 (owed.rs), each
-//! of their points asked of the `Host` (`Host::step14`).
+//! of their points asked of the `Host` (`Host::step14`).  It comes only
+//! after a pass, so a full target needs `bko-backup prune` (prune.rs): a
+//! backup that fails for want of room says so (`target_full`).
 
 pub mod bundle;
 pub mod busy;
@@ -53,6 +55,7 @@ pub mod check;
 pub mod decide;
 pub mod forget;
 pub mod owed;
+pub mod prune;
 pub mod report;
 
 #[cfg(target_os = "linux")]
@@ -141,7 +144,8 @@ pub struct Options {
 pub enum Start {
     /// A run (its dry run: nothing that writes, no sweep).
     Run { dry_run: bool },
-    /// `check` (`--repair` or not): the lock and the namespace only.
+    /// `check` (`--repair` or not) and `prune`: the lock and the namespace
+    /// only.
     Check,
     /// `setup`: the lock (no run while setup changes what runs follow) and
     /// the namespace (the target mounted, the machine's folder pinned).
@@ -149,6 +153,25 @@ pub enum Start {
     /// `status`: the namespace only, no lock, so a run going on is no
     /// reason not to tell.
     Status,
+}
+
+/// The size of the local target's file system and its free room, in
+/// bytes (root's: ext4 keeps some for it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TargetRoom {
+    pub size: u64,
+    pub free: u64,
+}
+
+impl std::fmt::Display for TargetRoom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} free of {}",
+            bko_holt::report::human(self.free),
+            bko_holt::report::human(self.size)
+        )
+    }
 }
 
 /// What the sequence asks of the system it backs up.
@@ -348,6 +371,17 @@ pub trait Host {
     fn stick_media(&mut self) -> Option<&mut dyn crate::stick::Media> {
         None
     }
+    /// The room on the drive `mount_target` mounted; None for a REST
+    /// target, or when it can't be told.
+    fn target_room(&self) -> Option<TargetRoom> {
+        None
+    }
+    /// Of a dump's `host`, what `prune` goes by without one: `hostname`
+    /// (its snapshots' group, `host_of`) and `dmi.product_uuid` (open
+    /// question 11, `hardware_check`).
+    fn host_facts(&self) -> Value {
+        Value::Null
+    }
     /// Step 14: asked at each point of items 1-6 (`owed::Point`), after
     /// the change it names is written; an error stops the run there, what
     /// was recorded left for the next run's step 11.  The machine's: a
@@ -407,6 +441,43 @@ fn stopped(h: &dyn Host) -> Result<(), Stop> {
 
 fn failed(code: &'static str, e: impl std::fmt::Display) -> Stop {
     Stop::new(Exit::Failed, code, e.to_string())
+}
+
+/// With less room than this left on the drive, a failure names it too when
+/// rustic-bko gives another reason.  Not a small number: it writes some
+/// packs at a time, and removes what it couldn't finish.
+const HARDLY_ANY_ROOM: u64 = 256 << 20;
+
+/// rustic-bko's failure E when the target has no room left, THEN what
+/// comes of it: the cause and the way out in one line, since every later
+/// run fails the same way (step 14 drops old backups only after one that
+/// passed).  None: it failed for something else.
+fn target_full(h: &dyn Host, o: &Opened, e: &crate::rustic::Failed, then: &str) -> Option<Stop> {
+    if e.interrupted() || e.halted() {
+        return None;
+    }
+    let room = h.target_room();
+    let what = if e.no_room() {
+        let full = if o.fs_uuid.is_some() {
+            "the backup drive is full"
+        } else {
+            "the backup server is full"
+        };
+        room.map_or_else(
+            || format!("{full}: {then}"),
+            |r| format!("{full} ({r}): {then}"),
+        )
+    } else {
+        let r = room.filter(|r| r.free < HARDLY_ANY_ROOM)?;
+        format!("{e}: {then}; the backup drive has hardly any room left ({r})")
+    };
+    Some(failed(
+        "target_full",
+        format!(
+            "{what}; `bko-backup prune` frees room, more with a smaller `keep` in {}",
+            h.paths().state.join(state::CONFIG).display()
+        ),
+    ))
 }
 
 /// Linux's `O_NOFOLLOW` (store.rs's table); elsewhere nothing is run.
@@ -1127,10 +1198,9 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     let mut snap = None;
     for t in decide::pass_tags(rep.partial) {
         let s = opened.r.tag(&now, &t).map_err(|e| {
-            failed(
-                "tag_failed",
-                format!("{e}; {} stays bko-unchecked", rep.snapshot_words()),
-            )
+            let stays = format!("{} stays bko-unchecked", rep.snapshot_words());
+            target_full(h, &opened, &e, &stays)
+                .unwrap_or_else(|| failed("tag_failed", format!("{e}; {stays}")))
         })?;
         rep.say(&format!("{t:?}: snapshot {now} is now {}", s.id));
         now.clone_from(&s.id);
@@ -1999,7 +2069,9 @@ fn backup_step(
                 format!("stopped during the backup: nothing saved ({e})"),
             )
         } else {
-            Stop::new(Exit::Failed, "backup_failed", format!("{e}: nothing saved"))
+            target_full(h, o, &e, "nothing saved").unwrap_or_else(|| {
+                Stop::new(Exit::Failed, "backup_failed", format!("{e}: nothing saved"))
+            })
         }
     })?;
     rep.first_id = Some(saved.snapshot.id.clone());
@@ -2406,6 +2478,28 @@ pub fn check_this_machine(full: bool, repair: bool, rep: &mut Report) -> Result<
             Exit::Refused,
             "not_linux",
             "checks a running Linux system's repository only",
+        ))
+    }
+}
+
+/// `bko-backup prune [--dry-run]` on this machine.
+///
+/// # Errors
+///
+/// As `prune::prune`; off Linux, refused.
+pub fn prune_this_machine(dry: bool, rep: &mut Report) -> Result<(), Stop> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut h = live::System::default();
+        prune::prune(&mut h, dry, rep)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (dry, rep);
+        Err(Stop::new(
+            Exit::Refused,
+            "not_linux",
+            "prunes a running Linux system's repository only",
         ))
     }
 }

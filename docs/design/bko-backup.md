@@ -274,6 +274,7 @@ bko-backup status [--json]
 bko-backup stick [--stick ID] [--allow-fixed-disk /dev/X]
 bko-backup stick repair [--stick ID]
 bko-backup check [--full] [--repair]
+bko-backup prune [--dry-run]
 bko-backup --version [--json]
 ```
 
@@ -305,6 +306,25 @@ bko-backup --version [--json]
 - `check`: `check --read-data` of the newest snapshot (`--full`: of the
   whole repository).  Never untags anything.  `--repair`: the damaged
   repository path (Run step 13, open question 19).
+- `prune`: the way out of a full target: step 14 drops old backups only
+  after a run that passed, and on a full target none does.  It drops
+  what step 14's keep policy leaves out now (the same selection, with
+  no run's own snapshot), each said: never the newest checked one, the
+  newest complete one, a read-back's failure or a `bko-damaged` one; a
+  smaller `keep` in config.json drops more.  It holds off as a run does
+  (exit 3, 4 or 6), also for a restic at work (a lock file under 30
+  minutes old: exit 4), and does a read owed first (Run step 11).  The
+  room is freed in the same command by the prune that needs the least,
+  `prune --max-repack=0`: a new index written, then what no kept
+  snapshot uses deleted.  It writes no pack, so there is none to read
+  back.  On a local drive with `--instant-delete` (rustic: only where
+  nobody else uses the repository; a drive's is this machine's alone),
+  the packs and half-written files of failed backups too.  On a REST
+  server, where another machine given the same URL can't be seen, only
+  marked: a `prune` 23 hours later deletes.  Done once before anything
+  is dropped, so that a prune that can't pass (lost blobs, no room for
+  the index) costs no backup (exit 1), and again after, the drive
+  synced in between.  `--dry-run` says what would go.
 
 Exit status: 0 checked; 1 failed (the snapshot, if saved, stays
 `bko-unchecked`; or, once checked, its step 14 was stopped by a signal
@@ -639,6 +659,10 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
    existing `/.bko-holt` (kept less the tool's paths when the layout has
    raw volumes, else excluded whole) as bko-stick-backup.  rustic-bko
    exiting 3 means saved, less unreadable files: listed, the run partial.
+   No room left on the target (rustic-bko says ENOSPC, EDQUOT or a
+   server's 507; or the drive has under 256 MiB free): the run fails
+   (exit 1) saying so in one line, with `bko-backup prune` as the way out
+   (every later run would fail the same way).
 10. **Release**: unmount the tree, remove every snapshot; check LVM
     snapshots didn't overflow before removing them (overflowed: the run
     fails).  The boot file systems' "after" listings: any change since
@@ -905,7 +929,9 @@ schedule and step 14; run/owed.rs items 1-6 with their stop points;
 wired into run/mod.rs after step 12; tests/forget_whole.rs with
 rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
 - Step 14 runs only after a pass (step 12; exit 0 or 5), never in a dry
-  run.  The policy is computed as rustic_core's `KeepOptions::matches`
+  run; `bko-backup prune` (run/prune.rs, tests/prune_whole.rs) goes by
+  the same selection.  The policy is computed as rustic_core's
+  `KeepOptions::matches`
   computes `--keep-daily D --keep-weekly W --keep-monthly M`
   (`keep.daily`, `weekly`, `monthly`), its quirks included: newest
   first, a snapshot takes a slot of a kind when it lies in another
@@ -931,7 +957,8 @@ rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
   file `pruned` (`{"repository_id", "at", "time"}`; another
   repository's counts as none), written once a prune was tried to its
   own end, passed or not (not one a signal stopped or kept from
-  starting), so one that keeps failing is tried once a week.  None
+  starting; `bko-backup prune`'s only when it passed), so one that
+  keeps failing is tried once a week.  None
   recorded (a new machine, a new repository): the days are counted from
   that run, so the first prune is a week after setup.  A last prune in
   the future (a clock set back) makes one due.  A restored older
@@ -1071,7 +1098,8 @@ rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
   damaged snapshot whose blobs come back is kept (whole again), not
   forgotten; one with no checked snapshot made after it (the dry run) is
   kept.  The partial-run guard is unit-tested only (forget.rs).
-- REST: the same commands; a prune on a REST target is untested here.
+- REST: the same commands; step 14's prune on a REST target is untested
+  here (`bko-backup prune`'s isn't).
   `check --repair` on REST still refuses (a fork command).
 - Review of BB11 (2026-12-22):
   - The run's own snapshot is never forgotten (`this run`), by its

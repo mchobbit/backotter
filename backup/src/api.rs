@@ -24,7 +24,7 @@ pub const DOCUMENTS: &[(&str, &[u64])] = &[
 /// exits 1, "not built yet", so a caller (`BackShot1`, a test) can tell
 /// before it runs one.
 pub const BUILT: &[&str] = &[
-    "version", "help", "setup", "run", "status", "check", "stick",
+    "version", "help", "setup", "run", "status", "check", "stick", "prune",
 ];
 
 /// Whether A is `--json` or `--json=N`.

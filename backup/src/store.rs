@@ -736,6 +736,79 @@ impl Machine {
         xx.sync()?;
         Ok(TakenOut::Moved(aside.shown(id)))
     }
+
+    /// Removes the files a rustic-bko left half written in `repo/`
+    /// (`ID-tmp-`, which it renames to `ID` once whole; one that ended
+    /// while another of its threads still wrote, as on a full drive, or
+    /// was killed, leaves its own, and no rustic-bko command removes
+    /// them); how many.  Only while none runs.
+    ///
+    /// # Errors
+    ///
+    /// Something on the way is a link or not a directory, or one can't be
+    /// removed.
+    pub fn remove_unfinished(&self) -> Result<usize, String> {
+        let Some(repo) = self.dir.sub_existing(REPO)? else {
+            return Ok(0);
+        };
+        let mut n = 0;
+        for name in ["index", "keys", "snapshots"] {
+            if let Some(d) = repo.sub_existing(name)? {
+                n += remove_unfinished_in(&d)?;
+            }
+        }
+        if let Some(data) = repo.sub_existing("data")? {
+            for xx in data.names()?.iter().filter(|n| n.len() == 2) {
+                if let Some(d) = data.sub_existing(xx)? {
+                    n += remove_unfinished_in(&d)?;
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    /// The lock a restic at work holds on the repository, by its file's
+    /// name in `repo/locks/`: one younger than 30 minutes (restic writes
+    /// its own anew every 5, and takes an older one for a dead restic's).
+    /// rustic writes none.
+    ///
+    /// # Errors
+    ///
+    /// The folder is a link, or can't be listed.
+    pub fn restic_lock(&self) -> Result<Option<String>, String> {
+        let Some(repo) = self.dir.sub_existing(REPO)? else {
+            return Ok(None);
+        };
+        let Some(locks) = repo.sub_existing("locks")? else {
+            return Ok(None);
+        };
+        let live = |n: &String| {
+            std::fs::symlink_metadata(locks.at(n))
+                .and_then(|m| m.modified())
+                // (An error: stamped later than now, so not old.)
+                .is_ok_and(|t| t.elapsed().map_or(true, |a| a < RESTIC_LOCK_STALE))
+        };
+        Ok(locks.names()?.into_iter().find(live))
+    }
+}
+
+/// restic's `staleLockTimeout`.
+const RESTIC_LOCK_STALE: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// `Machine::remove_unfinished`'s in one folder.
+fn remove_unfinished_in(d: &Dir) -> Result<usize, String> {
+    let mut n = 0;
+    for name in d.names()? {
+        let half = name
+            .strip_suffix("-tmp-")
+            .is_some_and(crate::rustic::parse::is_id);
+        if half && d.has_file(&name) {
+            std::fs::remove_file(d.at(&name))
+                .map_err(|e| format!("can't remove {}: {e}", d.shown(&name).display()))?;
+            n += 1;
+        }
+    }
+    Ok(n)
 }
 
 /// The folder in a machine's folder that takes the packs `check --repair`
@@ -1690,6 +1763,75 @@ mod tests {
             std::fs::remove_dir_all(m.path().join("repo/data")).unwrap();
             std::os::unix::fs::symlink(d.join("elsewhere"), m.path().join("repo/data")).unwrap();
             assert!(m.take_out_pack(&pack).is_err());
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        /// `bko-backup prune`'s removal of half-written files: those alone,
+        /// never the repository's own, a link or a folder.
+        #[test]
+        fn unfinished_files_removed() {
+            let d = tmp("unfinished");
+            let id = InstallId::parse("root-0b7e2a1c-4d5e-4f60-8a71-92b3c4d5e6f7").unwrap();
+            let m = Store::open(&d, NOW).unwrap().machine(&id).unwrap();
+            assert_eq!(m.remove_unfinished().unwrap(), 0, "no repo/");
+            let repo = m.path().join("repo");
+            let (a, b) = ("ab".to_string() + &"0".repeat(62), "c".repeat(64));
+            let half = |x: &str| format!("{x}-tmp-");
+            let mut stay = Vec::new();
+            for (dir, x) in [
+                ("data/ab", &a),
+                ("index", &b),
+                ("snapshots", &b),
+                ("keys", &b),
+            ] {
+                let dir = repo.join(dir);
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join(half(x)), b"half").unwrap();
+                for whole in [x.clone(), "notes-tmp-".into(), format!("{x}-tmp-x")] {
+                    std::fs::write(dir.join(&whole), b"whole").unwrap();
+                    stay.push(dir.join(whole));
+                }
+            }
+            std::fs::write(repo.join("config"), b"config").unwrap();
+            std::fs::create_dir_all(repo.join("data/ac").join(half(&b))).unwrap();
+            std::os::unix::fs::symlink(repo.join("config"), repo.join("data/ac").join(half(&a)))
+                .unwrap();
+            stay.extend([repo.join("config"), repo.join("data/ac").join(half(&b))]);
+            stay.push(repo.join("data/ac").join(half(&a)));
+            assert_eq!(m.remove_unfinished().unwrap(), 4);
+            for f in &stay {
+                assert!(f.symlink_metadata().is_ok(), "{}", f.display());
+            }
+            assert!(!repo.join("data/ab").join(half(&a)).exists());
+            assert_eq!(m.remove_unfinished().unwrap(), 0);
+            // A link where a folder of the repository's is: not followed.
+            std::os::unix::fs::symlink(d.join("elsewhere"), repo.join("data/ad")).unwrap();
+            assert!(m.remove_unfinished().is_err());
+            std::fs::remove_dir_all(&d).unwrap();
+        }
+
+        /// A restic at work is told by its lock's age.
+        #[test]
+        fn restic_locks() {
+            let d = tmp("restic-lock");
+            let id = InstallId::parse("root-0b7e2a1c-4d5e-4f60-8a71-92b3c4d5e6f7").unwrap();
+            let m = Store::open(&d, NOW).unwrap().machine(&id).unwrap();
+            assert_eq!(m.restic_lock().unwrap(), None);
+            let locks = m.path().join("repo/locks");
+            std::fs::create_dir_all(&locks).unwrap();
+            assert_eq!(m.restic_lock().unwrap(), None);
+            let lock = "d".repeat(64);
+            let f = File::create(locks.join(&lock)).unwrap();
+            assert_eq!(m.restic_lock().unwrap(), Some(lock.clone()));
+            let now = std::time::SystemTime::now();
+            let at = |ago: u64| f.set_modified(now - std::time::Duration::from_secs(ago));
+            at(29 * 60).unwrap();
+            assert_eq!(m.restic_lock().unwrap(), Some(lock.clone()));
+            at(31 * 60).unwrap();
+            assert_eq!(m.restic_lock().unwrap(), None, "a dead restic's");
+            f.set_modified(now + std::time::Duration::from_secs(3600))
+                .unwrap();
+            assert_eq!(m.restic_lock().unwrap(), Some(lock));
             std::fs::remove_dir_all(&d).unwrap();
         }
 

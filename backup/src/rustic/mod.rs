@@ -29,7 +29,7 @@ pub mod redact;
 
 pub use argv::{AddFile, Backup, Cache, Glob, ReadData, TagChange, UNCHECKED};
 pub use exec::End;
-pub use parse::{Findings, PackFinding, PackTrouble, RepoConfig, Snapshot};
+pub use parse::{Findings, PackFinding, PackTrouble, PruneSaid, RepoConfig, Snapshot};
 
 use exec::{Call, Ran};
 use local::{Drive, LocalDrive, PackRead};
@@ -221,10 +221,15 @@ impl Failed {
 
     fn of(what: &str, ran: &Ran) -> Self {
         let n = ran.stderr.len();
+        let mut said = parse::last_word(&ran.stderr);
+        if parse::says_no_room(&ran.stderr) {
+            // (Its message names the file alone, the cause far below it.)
+            said = format!("{NO_ROOM} ({said})");
+        }
         Failed {
             what: what.to_string(),
             end: Some(ran.end),
-            said: parse::last_word(&ran.stderr),
+            said,
             tail: ran.stderr[n.saturating_sub(40)..].to_vec(),
         }
     }
@@ -242,7 +247,16 @@ impl Failed {
     pub fn halted(&self) -> bool {
         self.end == Some(End::Halted)
     }
+
+    /// Whether there was no room left to write in the repository
+    /// (`parse::says_no_room`).
+    pub fn no_room(&self) -> bool {
+        self.said.starts_with(NO_ROOM)
+    }
 }
+
+/// `Failed::said`'s start when the repository's drive or server is full.
+const NO_ROOM: &str = "no room left on the backup drive or server";
 
 /// A backup that saved its snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -997,6 +1011,18 @@ impl Rustic {
     /// rustic-bko's.
     pub fn prune(&self) -> Result<(), Failed> {
         self.ok("prune", Ok(vec!["prune".into()]), MIB).map(drop)
+    }
+
+    /// `bko-backup prune`'s prune (`argv::prune_least`), and what it said
+    /// it frees (DRY: would free).  Stopped or failed at any point, it has
+    /// deleted nothing a snapshot uses, and an index still names it all.
+    ///
+    /// # Errors
+    ///
+    /// rustic-bko's.
+    pub fn prune_least(&self, instant: bool, dry: bool) -> Result<Option<PruneSaid>, Failed> {
+        let ran = self.ok("prune", Ok(argv::prune_least(instant, dry)), MIB)?;
+        Ok(parse::prune_said(&ran.stderr))
     }
 
     /// `key add --new-password-file FILE`: a second key (Setup step 8,

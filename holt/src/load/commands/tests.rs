@@ -12504,7 +12504,6 @@ fn a_single_disk_beside_a_group_stays_its_own_vdev() {
 /// reserves the whole volume.  It must be made with -s, or with
 /// refreservation=none.
 #[test]
-#[ignore = "cmds-6: a sparse zvol is made with a reservation"]
 fn a_sparse_zvol_is_made_sparse() {
     let create = |v: &Value| {
         let b = built_from(&v.compact(), &[]);
@@ -13026,7 +13025,6 @@ fn lvm_devices_file_is_the_restored_one_after_a_boot_stage_run_again() {
 /// GRUB's boot.img and core in both MBRs).  The partition stage blanks disk
 /// 2's MBR: it must get boot code again, or a note must say it gets none.
 #[test]
-#[ignore = "cmds2-6: judged intended; the test wants a note (or deletion)"]
 fn a_mirror_disk_that_held_grub_but_debconf_omits_is_not_left_blank_unsaid() {
     let j = zfsmirror_json();
     let both = r#""grub-pc/install_devices": "/dev/vda, /dev/vdb""#;
@@ -14548,7 +14546,6 @@ fn audit_zfs1_only_the_booted_be_is_mounted_at_the_root() {
 /// no ancestor of it.  It comes back encrypted (or the plan is refused),
 /// never as a plain dataset that the restore writes in clear.
 #[test]
-#[ignore = "zfs-2: an encrypted clone is restored in clear"]
 fn audit_zfs2_a_clone_of_an_encrypted_dataset() {
     let mut v = zfs_corpus_json("debian13-zfs");
     add_dataset(
@@ -14592,7 +14589,6 @@ fn audit_zfs2_a_clone_of_an_encrypted_dataset() {
 /// refreservation at its default, none, so `zfs get -s local` doesn't list
 /// it.  It comes back sparse: made with -s or refreservation=none.
 #[test]
-#[ignore = "zfs-4: a sparse volume is made with a reservation"]
 fn audit_zfs4_a_sparse_zvol_stays_sparse() {
     let zvol = "rpool/data/vm-100-disk-0";
     let mut v = zfs_corpus_json("proxmox9");

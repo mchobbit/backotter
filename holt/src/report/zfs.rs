@@ -240,11 +240,30 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
         offline_pools(&mut pools, &mut datasets, &src.altroot);
         unmounted_bes(&mut datasets, &src.tree_bes);
     }
+    clone_key_warnings(sys, &datasets);
     Obj::new()
         .set("imported_pools", pools)
         .set("datasets", datasets)
         .set_some("error", error)
         .build()
+}
+
+/// A clone keeps its origin's key, so its encryption root can be neither it
+/// nor a parent of it; load can't make such a dataset and refuses the plan
+/// (audit zfs-2).  Said now, while the source is there to change.
+fn clone_key_warnings(sys: &Sys, datasets: &[Value]) {
+    for d in datasets {
+        let get = |k: &str| d.get(k).and_then(Value::as_str).filter(|v| !v.is_empty() && *v != "-");
+        let (Some(name), Some(root)) = (get("name"), get("encryptionroot")) else {
+            continue;
+        };
+        if root == name || name.starts_with(&format!("{root}/")) || get("encryption") == Some("off") {
+            continue;
+        }
+        sys.warn(format!(
+            "ZFS: {name} is encrypted with the key of {root}, which is neither it nor one of its parents (a clone keeps its origin's key): load refuses to restore it, as it can't make it so; copy its files into a dataset that isn't a clone, under an encryption root that is it or one of its parents, then dump and back up again"
+        ));
+    }
 }
 
 /// In a source the rescue stick opened (`Sys::source`) the opener imported
@@ -341,21 +360,53 @@ fn unmounted_bes(datasets: &mut [Value], bes: &[crate::sys::TreeBe]) {
     }
 }
 
-/// `zfs get -H -o name,property,value,source` lines.
+/// `zfs get -H -s local,received -o name,property,value,source` records.
+/// zfs prints a value as it is, so one holding a tab spans fields and one
+/// holding a newline spans lines (audit r2names-2): a record runs from a
+/// line with a name and a property (neither can hold a tab or a newline) to
+/// the first line that ends in a tab and its source, `local` or `received`.
+/// A line that starts none and is in none is passed over.
 pub fn parse_zfs_get(out: &str) -> Vec<(String, String, String, String)> {
-    out.lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.splitn(4, '\t').collect();
-            (f.len() == 4).then(|| {
-                (
-                    f[0].to_string(),
-                    f[1].to_string(),
-                    f[2].to_string(),
-                    f[3].to_string(),
-                )
-            })
-        })
-        .collect()
+    let source = |r: &str| {
+        ["local", "received"]
+            .into_iter()
+            .find_map(|s| r.strip_suffix(s)?.strip_suffix('\t').map(|v| (v.to_string(), s.to_string())))
+    };
+    let lines: Vec<&str> = out.lines().collect();
+    let mut recs = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let f: Vec<&str> = lines[i].splitn(3, '\t').collect();
+        i += 1;
+        let [name, prop, rest] = f[..] else { continue };
+        let mut rest = rest.to_string();
+        let mut j = i;
+        let found = loop {
+            if let Some(vs) = source(&rest) {
+                break Some(vs);
+            }
+            let Some(l) = lines.get(j) else { break None };
+            rest.push('\n');
+            rest.push_str(l);
+            j += 1;
+        };
+        // No source ends it: the one line as it is, a value without tabs.
+        let (value, src) = match found {
+            Some(vs) => {
+                i = j;
+                vs
+            }
+            None => {
+                let mut f = lines[i - 1].splitn(4, '\t').skip(2);
+                match (f.next(), f.next()) {
+                    (Some(v), Some(s)) => (v.to_string(), s.to_string()),
+                    _ => continue,
+                }
+            }
+        };
+        recs.push((name.to_string(), prop.to_string(), value, src));
+    }
+    recs
 }
 
 /// An imported pool's whole vdev tree (data, log, special, dedup, cache and
@@ -823,12 +874,29 @@ mod tests {
         assert!(mounted(&zfs_tools_json(&s, true)).iter().all(|(_, y)| y == "yes"));
     }
 
+    /// Audit zfs-2: a clone of an encrypted dataset that isn't under it is
+    /// said at dump (load refuses it); one under its encryption root isn't.
+    #[test]
+    fn an_encrypted_clone_outside_its_encryption_root_is_said() {
+        let row = |name: &str, root: &str, origin: &str| {
+            format!("{name}\tfilesystem\t1\t1000\t96\t/{name}\ton\tyes\taes-256-gcm\t{root}\tpassphrase\tprompt\tavailable\t{origin}\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\t-\n")
+        };
+        let list = row("rpool/secure", "rpool/secure", "-")
+            + &row("rpool/secure/sub", "rpool/secure", "-")
+            + &row("rpool/inner", "rpool/secure", "-").replace("rpool/inner", "rpool/secure/clone")
+            + &row("rpool/work", "rpool/secure", "rpool/secure@s");
+        let t = crate::testutil::Tree::new("zfs-clone-key");
+        let s = Sys::new(t.root(), Box::new(runner(None, false).with(COLS, &list)), true);
+        zfs_tools_json(&s, true);
+        let w: Vec<String> = s.warnings().into_iter().filter(|w| w.contains("key of")).collect();
+        assert!(w.len() == 1 && w[0].contains("rpool/work"), "{w:?}");
+    }
+
     /// Audit r2names-2: `zfs get -H` prints a value as it is, so a user
     /// property holding a newline or a tab spans lines or fields.  The dump
     /// records the whole value and its source, or the restored dataset
     /// lacks what the source had.
     #[test]
-    #[ignore = "r2names-2: a ZFS property holding a newline or tab is recorded cut"]
     fn audit_r2names2_property_values_with_newline_or_tab_are_recorded_whole() {
         let r = runner(None, false).with(
             "zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all",

@@ -514,6 +514,26 @@ impl Builder<'_> {
         }
     }
 
+    /// What to do where a step needs a partition of the disk N that isn't in
+    /// the target's table, which this run leaves as it is: have load write
+    /// N's there, if it can.
+    pub(crate) fn way_to_table(&self, n: &str) -> String {
+        let (v, m) = (&self.layout.v, self.names.mapping);
+        let size = m.target_bytes.iter().find(|(src, _)| src == n);
+        let d = self.layout.device(n);
+        if d.is_some_and(|d| extended(v, d).is_some()) {
+            return format!("{NO_EXTENDED}, then dump and back up again");
+        }
+        let unfit = d.zip(size).and_then(|(d, (_, size))| misfit(v, d, *size));
+        unfit.map_or_else(
+            || {
+                let to = m.target_of(n).unwrap_or_default();
+                format!("have load write the table there first, from the partition stage on, with --erase /dev/{to} (which wipes that disk)")
+            },
+            |(_, way)| way,
+        )
+    }
+
     /// The plan's problem for each disk whose table load can't make.
     pub(crate) fn unmakeable_problems(&mut self) {
         let (v, m) = (&self.layout.v, self.names.mapping);

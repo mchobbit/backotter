@@ -1476,12 +1476,26 @@ impl Builder<'_> {
     /// must never run.  What makes one says why itself; this is for what
     /// doesn't, so only where nothing else refuses the plan.  (A name asked
     /// for before what makes it was planned, a GELI provider's, is in none
-    /// of the STAGES.)
+    /// of the STAGES, `Stage::WRITING`'s.)
     fn nowhere_problem(&mut self, stages: &[&Vec<Cmd>]) {
         let mut at = self.names.nowhere.take();
+        // The disk of a partition Haiku makes none of in a table this run
+        // leaves as it is.  Such a one stops this run's own steps only.
+        let disks = &self.layout.disks;
+        let lost = |src: &str| {
+            disks.iter().find_map(|d| {
+                let p = d.parts.iter().find(|p| p.name == src)?;
+                p.skipped.then_some(d.name.as_str())
+            })
+        };
+        let run = self.opts.stages();
+        let runs = |s: &Stage| run.contains(s) || run == [Stage::Plan];
         at.retain(|src| {
             let named = format!("<{src}>");
-            let mut all = stages.iter().flat_map(|s| s.iter());
+            let lost = lost(src).is_some();
+            let all = Stage::WRITING.iter().zip(stages);
+            let all = all.filter(|(s, _)| !lost || runs(s));
+            let mut all = all.flat_map(|(_, s)| s.iter());
             all.any(|c| {
                 let mut words = c.argv.iter().chain(&c.stdin);
                 words.any(|w| w.contains(&named))
@@ -1490,11 +1504,11 @@ impl Builder<'_> {
         if at.is_empty() || !self.problems.is_empty() {
             return;
         }
-        let mut parts = self.layout.disks.iter().flat_map(|d| &d.parts);
-        if let Some(p) = parts.find(|p| p.skipped && at.contains(&p.name)) {
+        if let Some((p, disk)) = at.iter().find_map(|p| Some((p, lost(p)?))) {
             self.problems.push(format!(
-                "{}: Haiku makes no partition of it on its target, whose table this run leaves as it is, so its filesystem can't be made there: give --erase for that disk to have load write the table",
-                p.name
+                "{p}: Haiku makes no partition of it on /dev/{}, whose table this run leaves as it is, so its filesystem can't be made or mounted there: {}",
+                self.names.mapping.target_of(disk).unwrap_or_default(),
+                self.way_to_table(disk)
             ));
             return;
         }

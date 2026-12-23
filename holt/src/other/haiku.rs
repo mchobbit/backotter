@@ -942,6 +942,7 @@ mod tests {
     fn mbr(entries: &[(usize, u8, u8, u32)]) -> Vec<u8> {
         use crate::parttable::build::mbr_entry;
         let mut img = bfs_disk();
+        img[440..444].copy_from_slice(&0x5eed_0028_u32.to_le_bytes());
         for &(slot, flag, ty, start) in entries {
             let n = match ty {
                 5 => 8192,
@@ -1284,7 +1285,7 @@ mod tests {
                 }
             }
             if let Some(n) = none.first() {
-                let refused = format!("{n}: Haiku makes no partition of it on its target, ");
+                let refused = format!("{n}: Haiku makes no partition of it on /dev/scsi_2_0_0, ");
                 assert!(
                     b.problems.len() == 1 && b.problems[0].starts_with(&refused),
                     "{what}: {:?}, and made on {:?}",
@@ -1301,6 +1302,102 @@ mod tests {
                 [format!("/dev/disk/scsi/2/0/0/{boot}")],
                 "{what}"
             );
+        }
+    }
+
+    /// `load ARGS` of the dump V in place, on the disk IMG, of which NOW is a
+    /// dump: its exit status, the volumes it makes and mounts ("mkfs 0, mkfs
+    /// 2", by their nodes), and what it says.
+    fn in_place(v: &Value, img: &[u8], now: &Value, args: &str) -> (u8, String, String) {
+        use crate::load::{Parsed, parse_args, run};
+        let t = target(16, img, Some(now));
+        for p in now.arr_at(&["storage", "disks", "0", "partitions"]) {
+            let name = p.get_str("name").unwrap();
+            let node = name.strip_prefix("scsi_2_0_0_").unwrap();
+            let [at, len] = ["start_lba", "sectors"].map(|k| p.get_u64(k).unwrap() as usize * 512);
+            if !node.starts_with("part") {
+                t.file(&format!("/dev/disk/sdq/{node}"), &img[at..at + len]);
+            }
+        }
+        let tools = "sh mkdir mkfs mount unmount makebootable rustic-bko";
+        for tool in tools.split(' ') {
+            t.file(&format!("/usr/sbin/{tool}"), "");
+        }
+        t.file(&std::env::current_exe().unwrap().to_string_lossy(), "");
+        let version = "/usr/sbin/rustic-bko --version";
+        let runner = crate::sys::FakeRunner::default().with(version, "rustic 0.11.4+backotter.4\n");
+        let sys = Sys::new(t.root(), Box::new(runner), true);
+        let all = format!("l.json --map scsi_2_0_0=sdq --repo /srv/repo {args}");
+        let all: Vec<String> = all.split(' ').map(String::from).collect();
+        let Ok(Parsed::Run(o)) = parse_args(&all) else {
+            panic!("{args}")
+        };
+        let (code, out, err) = run(&o, &v.pretty(), &sys);
+        let on = |l: &str| {
+            let tool = l.split(' ').next()?;
+            let node = l
+                .split(' ')
+                .find_map(|w| w.strip_prefix("/dev/disk/sdq/"))?;
+            matches!(tool, "mkfs" | "mount").then(|| format!("{tool} {node}"))
+        };
+        let steps: Vec<String> = out.lines().filter_map(on).collect();
+        (code, steps.join(", "), err)
+    }
+
+    /// The dump of the disk IMG, /boot on its node BOOT.
+    fn dump_of(img: &[u8], boot: &str) -> Value {
+        let (_t, sys) = haiku_on(img, &[("/boot", boot)]);
+        dumped(&sys)
+    }
+
+    /// A volume on an entry Haiku makes no partition of stops only a step of
+    /// this run that needs it, not the stages after the format: with one past
+    /// the disk's end those go on, as before QA 28.  Its table can't be
+    /// written to this disk either, so the refusal doesn't say --erase.
+    #[test]
+    fn a_volume_haiku_doesnt_show_stops_only_the_steps_on_it() {
+        let mut cut = gpt(&[2048, 31744]);
+        cut.copy_within(4096 * 512..5120 * 512, 31744 * 512);
+        for (what, img, way) in [
+            ("GPT, past the disk's end", cut, "use a disk of at least "),
+            (
+                "MBR, boot flag 0x81",
+                mbr(&[(0, 0x80, 0xeb, 2048), (1, 0x81, 0xeb, 4096)]),
+                "--erase /dev/sdq",
+            ),
+        ] {
+            let new = dump_of(&img, "0");
+            for v in [&new, &older(&new)] {
+                for (args, code, on) in [
+                    ("--only mount", 0, "mount 0"),
+                    ("--only restore", 0, ""),
+                    // (A dry run has restored nothing.)
+                    ("--only boot", 1, ""),
+                ] {
+                    let got = in_place(v, &img, &new, args);
+                    assert_eq!(
+                        (got.0, got.1.as_str()),
+                        (code, on),
+                        "{what} {args}: {}",
+                        got.2
+                    );
+                }
+                for args in ["--only format --erase sdq", "--through boot"] {
+                    let (code, on, err) = in_place(v, &img, &new, args);
+                    assert_eq!((code, on.as_str()), (4, ""), "{what} {args}: {err}");
+                    let why = "scsi_2_0_0_part2: Haiku makes no partition of it on /dev/sdq, ";
+                    let said = err.lines().find(|l| l.contains(why)).unwrap_or(&err);
+                    assert!(
+                        said.contains(why) && said.contains(way),
+                        "{what} {args}: {err}"
+                    );
+                    assert_eq!(
+                        said.contains("--erase"),
+                        way.contains("--erase"),
+                        "{what}: {said}"
+                    );
+                }
+            }
         }
     }
 
@@ -1490,14 +1587,9 @@ mod tests {
         }
     }
 
-    /// The plan for the layout V's disk onto one of MIB: blank, or IMG, its
-    /// partitions named as in the dump THERE of it.
-    fn planned_onto(
-        v: &Value,
-        mib: u64,
-        img: &[u8],
-        there: Option<&Value>,
-    ) -> crate::load::plan::Planned {
+    /// A target disk sdq of MIB: blank, or IMG, its partitions named as in the
+    /// dump THERE of it.
+    fn target(mib: u64, img: &[u8], there: Option<&Value>) -> crate::testutil::Tree {
         let t = crate::testutil::Tree::new("haiku-onto");
         t.file("/proc/self/mountinfo", "")
             .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
@@ -1511,6 +1603,17 @@ mod tests {
             let [n, at, len] = ["number", "start_lba", "sectors"].map(|k| p.get_u64(k).unwrap());
             t.partition("sdq", &name, &format!("8:{n}"), n as u32, at, len, img);
         }
+        t
+    }
+
+    /// The plan for the layout V's disk onto such a one.
+    fn planned_onto(
+        v: &Value,
+        mib: u64,
+        img: &[u8],
+        there: Option<&Value>,
+    ) -> crate::load::plan::Planned {
+        let t = target(mib, img, there);
         let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
         let mut o = load_opts();
         o.maps = vec![("scsi_2_0_0".into(), "sdq".into())];

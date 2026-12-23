@@ -723,7 +723,7 @@ class Estimates(unittest.TestCase):
         # +reformat-TYPE cells' (rel11rf's HT_REFORMAT runs, 2026-11-21);
         # slackware15's and slackware15-uefi's are estimates until their first runs (slackware.md S4)
         self.assertEqual(sum(1 for c in tsv if c.startswith("holt:") and not c.endswith("+img")), 139)
-        self.assertEqual(sum(1 for c in tsv if c.startswith("gate:")), 13)
+        self.assertEqual(sum(1 for c in tsv if c.startswith("gate:")), 14)
 
     def test_pack_and_gate_wall(self):
         jobs = [("a", 600, 20, None), ("b", 600, 20, None), ("c", 300, 2, None), ("d", 300, 2, ["h2"])]

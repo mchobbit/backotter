@@ -1394,6 +1394,42 @@ pub(crate) mod tests {
         assert!(p.said[1].starts_with("/home (zfs zroot/home): left out by setup"));
     }
 
+    /// QA 9, 19 and 22: a pool with a space in its name (`+` in udev's link
+    /// to a volume of it) is planned, taken by load's own plan and left out
+    /// by its name as any other.
+    #[test]
+    fn a_pool_with_a_space_in_its_name() {
+        for (name, pool, ds) in [
+            ("void-zbm-enc", "zroot", "zroot/home"),
+            (
+                "bs1-ubuntu2610-zfsenc",
+                "rpool",
+                "rpool/USERDATA/home_v5hcgt",
+            ),
+        ] {
+            let plain = corpus(name);
+            let spaced = plain
+                .compact()
+                .replace(&format!("/dev/zvol/{pool}/"), "/dev/zvol/@/")
+                .replace(pool, &format!("my {pool}"))
+                .replace("/dev/zvol/@/", &format!("/dev/zvol/my+{pool}/"));
+            let spaced = bko_holt::json::parse(&spaced).unwrap();
+            let paths = |l: &Value, view: &Setup<'_>| -> Vec<String> {
+                let p = plan_restorable(l, view).unwrap();
+                p.entries.into_iter().map(|e| e.path).collect()
+            };
+            let mut all = paths(&plain, &NONE);
+            assert_eq!(paths(&spaced, &NONE), all, "{name}");
+            let lo = left([LeftOutId::Dataset(format!("my {ds}"))]);
+            let view = Setup {
+                left_out: &lo,
+                target_uuid: None,
+            };
+            all.retain(|p| p != "/home");
+            assert_eq!(paths(&spaced, &view), all, "{name}");
+        }
+    }
+
     /// A file system mounted at a path that isn't UTF-8 (U+FFFD in the
     /// dump) is refused, unless setup left it out.
     #[test]

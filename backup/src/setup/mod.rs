@@ -578,7 +578,6 @@ fn choose_disks(
             },
         }
     }
-    ask.disks_done(disks)?;
     if ids.is_empty() {
         return Err(Stop::new(
             Exit::Refused,
@@ -587,6 +586,33 @@ fn choose_disks(
         ));
     }
     Ok(Recorded { ids, left_out })
+}
+
+/// Asks about each thing on LAYOUT's disks that no backup would have, and
+/// adds those left out to `LEFT_OUT`; the first one that stays is
+/// `tree::plan`'s to refuse, with the rest.  True: there is one.
+fn leave_out_uncovered(
+    layout: &Value,
+    target_uuid: Option<&str>,
+    left_out: &mut Vec<LeftOut>,
+    ask: &mut dyn Ask,
+) -> Result<bool, Stop> {
+    loop {
+        let view = Setup {
+            left_out,
+            target_uuid,
+        };
+        let Some(item) = tree::uncovered(layout, &view)?.into_iter().next() else {
+            return Ok(false);
+        };
+        if left_out.iter().any(|l| l.id == item.id) || !ask.leave_out(&item)? {
+            return Ok(true);
+        }
+        left_out.push(LeftOut {
+            id: item.id,
+            path: None,
+        });
+    }
 }
 
 /// The UUID of LAYOUT's root file system, for `root-<uuid>` (open
@@ -889,19 +915,28 @@ fn steps(
     }
     // 3. What is backed up.
     let survey = disks::survey(&facts, &needed, target_uuid.as_deref());
-    let rec = choose_disks(&survey, &target_disks, ask, rep)?;
+    let mut rec = choose_disks(&survey, &target_disks, ask, rep)?;
     // The dry run's checks, on the layout as runs dump it.
     let layout = dump(h, &rec.ids)?;
-    let setup_view = Setup {
-        left_out: &rec.left_out,
-        target_uuid: target_uuid.as_deref(),
-    };
     // Decision 11, on the volumes runs will back up.
     let token_only = decide::token_only(&layout);
     if !token_only.is_empty() {
         return Err(decide::token_only_stop(&token_only));
     }
-    let plan = tree::plan(&layout, &setup_view)?;
+    let stays = leave_out_uncovered(&layout, target_uuid.as_deref(), &mut rec.left_out, ask)?;
+    let setup_view = Setup {
+        left_out: &rec.left_out,
+        target_uuid: target_uuid.as_deref(),
+    };
+    let plan = tree::plan(&layout, &setup_view).map_err(|mut e| {
+        if stays && !ask.interactive() {
+            e.text.push_str(
+                "\n(disks.leave_out in the answers takes the UUID, PARTUUID or ZFS dataset)",
+            );
+        }
+        e
+    })?;
+    ask.disks_done(&survey)?;
     for l in &plan.said {
         rep.note(l.clone());
     }
@@ -1624,6 +1659,62 @@ mod tests {
         assert!(check_hint(Some(&"x".repeat(config::HINT_MAX + 1)), "pw").is_err());
         // A short word the password holds is no giveaway.
         assert!(check_hint(Some("cor"), "correct horse").is_ok());
+    }
+
+    /// QA 22: each thing no backup would have is asked about, and those
+    /// left out go into the config by a name that lasts; one that stays is
+    /// refused.
+    #[test]
+    fn leave_out_asked_about() {
+        use crate::config::LeftOutId;
+        use crate::tree::tests::{add, corpus, part};
+        use answers::Answers;
+        use ask::FromFile;
+        const LINUX: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+        let mut l = corpus("debian13-4kn");
+        let fs = r#"{"type": "ext4", "usage": "filesystem", "uuid": "e-1"}"#;
+        add(
+            &mut l,
+            &["storage", "disks", "0", "partitions"],
+            &format!(
+                "[{},{},{}]",
+                part(21, LINUX, &fs.replace("e-1", "n-1"), ""),
+                part(22, LINUX, fs, ""),
+                part(23, LINUX, fs, "")
+            ),
+        );
+        let partuuid = |n: u32| format!("bc000000-0000-4000-8000-0000000000{n}");
+        let ask = |leave: &[&str]| {
+            let names: Vec<String> = leave.iter().map(|x| format!("{x:?}")).collect();
+            let a = Answers::parse(&format!(
+                r#"{{"format": "bko-backup-answers", "schema": 1, "keyboard": "ssh", "recovery_key": false,
+                    "target": {{"kind": "local", "uuid": "u"}}, "password_file": "/pw",
+                    "disks": {{"leave_out": [{}]}}}}"#,
+                names.join(",")
+            ))
+            .unwrap();
+            let mut lo = Vec::new();
+            let stays = leave_out_uncovered(&l, None, &mut lo, &mut FromFile::new(a)).unwrap();
+            let r = tree::plan(
+                &l,
+                &Setup {
+                    left_out: &lo,
+                    target_uuid: None,
+                },
+            );
+            assert_eq!(stays, r.is_err());
+            lo.into_iter().map(|l| l.id).collect::<Vec<_>>()
+        };
+        assert_eq!(ask(&[]), []);
+        assert_eq!(
+            ask(&["N-1", &partuuid(22), &partuuid(23)]),
+            [
+                LeftOutId::Uuid("n-1".into()),
+                LeftOutId::Partuuid(partuuid(22)),
+                LeftOutId::Partuuid(partuuid(23))
+            ]
+        );
+        assert_eq!(ask(&["n-1"]), [LeftOutId::Uuid("n-1".into())]);
     }
 
     #[test]

@@ -33,7 +33,7 @@
     reason = "one setup after another, as a machine makes them"
 )]
 
-use bko_backup::config::{Config, Keyboard, Target};
+use bko_backup::config::{Config, Keyboard, LeftOut, LeftOutId, Target};
 use bko_backup::exit::{Exit, Stop};
 use bko_backup::installid::InstallId;
 use bko_backup::run::report::Report;
@@ -866,6 +866,94 @@ fn whole_setup() {
     assert_eq!(config(&t).repository_id, made_repo);
 }
 
+/// T's layout with PARTS (partitions as the dump writes them) added to
+/// its first disk.
+fn with_partitions(layout: &str, parts: &str) -> String {
+    let mut v = bko_holt::json::parse(layout).unwrap();
+    let list = v
+        .at_mut(&["storage", "disks", "0", "partitions"])
+        .and_then(Value::as_array_mut)
+        .unwrap();
+    list.extend(
+        bko_holt::json::parse(parts)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .cloned(),
+    );
+    v.compact()
+}
+
+/// QA 22: Windows on the system disk, which nothing mounts.  Setup refuses
+/// it, by name, until the answers leave it out; a run then says it each
+/// time and saves the rest.
+#[test]
+fn a_partition_on_the_system_disk_left_out() {
+    let (Some(rustic_bko), Some(holt)) =
+        (tool("BKO_BACKUP_TEST_RUSTIC"), tool("BKO_BACKUP_TEST_HOLT"))
+    else {
+        return;
+    };
+    let tmp = TempDir::new("bkob-qa22");
+    let tp = tmp.path();
+    let mut t = machine(tp, &rustic_bko, &holt);
+    t.layout = with_partitions(
+        &t.layout,
+        r#"[{"name": "vda4", "path": "/dev/vda4", "number": 4, "size_bytes": 53687091200,
+             "type": "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7", "type_name": "Microsoft basic data",
+             "uuid": "bc000000-0000-4000-8000-0000000000f4", "links": [], "holders": [], "mounted_at": [],
+             "content": {"type": "ntfs", "usage": "filesystem", "uuid": "01D8A2B3C4D5E6F7", "label": "Windows"}}]"#,
+    );
+    let plain = answers(tp, "plain", r#", "recovery_key": false"#);
+    let (d, _) = set_up(&mut t, &plain, false);
+    let e = d.unwrap_err();
+    assert_eq!((e.exit, e.code), (Exit::Refused, "uncovered"), "{e:?}");
+    assert!(
+        e.text.starts_with("vda4 (ntfs, UUID 01D8A2B3C4D5E6F7"),
+        "{e:?}"
+    );
+    assert!(!t.paths.state.exists() && !t.paths.bundle.exists());
+
+    let leave = answers(
+        tp,
+        "leave",
+        r#", "recovery_key": false, "disks": {"leave_out": ["01d8a2b3c4d5e6f7"]}"#,
+    );
+    let (d, rep) = set_up(&mut t, &leave, false);
+    d.unwrap();
+    let said = "vda4 (ntfs, UUID 01D8A2B3C4D5E6F7, label \"Windows\"): left out by setup";
+    assert!(
+        rep.said.iter().any(|l| l.starts_with(said)),
+        "{:?}",
+        rep.said
+    );
+    let c = config(&t);
+    assert_eq!(c.disks, ["QM00001"]);
+    assert_eq!(
+        c.left_out,
+        [LeftOut {
+            id: LeftOutId::Uuid("01D8A2B3C4D5E6F7".into()),
+            path: None
+        }]
+    );
+    let mut rep = Report::default();
+    let r = run::run(
+        &mut t,
+        &Options {
+            dry_run: true,
+            no_stick: true,
+        },
+        &mut rep,
+    );
+    assert!(r.is_ok(), "{r:?} {:?}", rep.said);
+    assert!(
+        rep.said.iter().any(|l| l.starts_with(said)),
+        "{:?}",
+        rep.said
+    );
+}
+
 /// PROGRAM as a script that writes its arguments to LOG, then runs it.
 fn recorded(at: &Path, program: &Path, log: &Path) {
     write(
@@ -925,6 +1013,9 @@ impl Ask for Typed {
     }
     fn disk(&mut self, d: &setup::disks::Disk) -> Result<setup::disks::Choice, Stop> {
         self.file.disk(d)
+    }
+    fn leave_out(&mut self, item: &bko_backup::tree::Item) -> Result<bool, Stop> {
+        self.file.leave_out(item)
     }
     fn disks_done(&mut self, disks: &[setup::disks::Disk]) -> Result<(), Stop> {
         self.file.disks_done(disks)

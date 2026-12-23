@@ -9,6 +9,7 @@ use super::offers::{KeyboardOffer, keyboard_shown};
 use crate::config::{Hook, Keyboard};
 use crate::exit::{Exit, Stop};
 use crate::hook::Offer;
+use crate::tree::Item;
 use bko_holt::recovery::{self, Words};
 use std::fmt::Write as _;
 use std::io::{BufRead, Write};
@@ -72,7 +73,15 @@ pub trait Ask {
     ///
     /// No answer for it.
     fn disk(&mut self, d: &Disk) -> Result<Choice, Stop>;
-    /// After every disk: an answer that named nothing setup listed.
+    /// Setup step 3: whether ITEM, on a recorded disk and in no backup, is
+    /// left out.
+    ///
+    /// # Errors
+    ///
+    /// No answer.
+    fn leave_out(&mut self, item: &Item) -> Result<bool, Stop>;
+    /// After every `disk` and `leave_out`: an answer that named nothing
+    /// setup listed.
     ///
     /// # Errors
     ///
@@ -282,6 +291,17 @@ impl Ask for FromFile {
         )))
     }
 
+    fn leave_out(&mut self, item: &Item) -> Result<bool, Stop> {
+        let mut named = false;
+        for (e, used) in self.a.leave_out.iter().zip(&mut self.used_leave) {
+            if item.named(e) {
+                *used = true;
+                named = true;
+            }
+        }
+        Ok(named)
+    }
+
     fn disks_done(&mut self, disks: &[Disk]) -> Result<(), Stop> {
         for (i, e) in self.a.record.iter().enumerate() {
             if self.used_record[i] {
@@ -311,7 +331,7 @@ impl Ask for FromFile {
                 )));
             }
             return Err(bad_answers(format!(
-                "disks.leave_out {e:?} names no file system of an internal disk setup lists"
+                "disks.leave_out {e:?} names no file system of an internal disk setup lists, and nothing on a recorded disk that no backup has"
             )));
         }
         Ok(())
@@ -617,6 +637,11 @@ impl Ask for Terminal {
                 _ => self.show("Say r or l."),
             }
         }
+    }
+
+    fn leave_out(&mut self, item: &Item) -> Result<bool, Stop> {
+        self.show(&format!("\n{}.", item.why));
+        self.yes("Leave it out all the same? (No stops setup.)", false)
     }
 
     fn disks_done(&mut self, _disks: &[Disk]) -> Result<(), Stop> {
@@ -1195,6 +1220,46 @@ mod tests {
         let e = f.new_password().unwrap_err();
         assert_eq!(e.exit, Exit::Usage);
         assert!(e.text.contains("/nonexistent/pw"));
+    }
+
+    /// QA 22: `leave_out` names what is on a recorded disk and in no
+    /// backup too, and still nothing else.
+    #[test]
+    fn leave_out_from_a_file() {
+        use crate::config::LeftOutId;
+        let facts = super::super::disks::tests::facts();
+        let needed = vec![("vda".to_string(), "/".to_string())];
+        let disks = super::super::disks::survey(&facts, &needed, Some("u-sdc1"));
+        let item = |id| Item {
+            id,
+            why: "vda4 isn't in the backup".into(),
+        };
+        let mut f = file_answers(
+            r#", "disks": {"record": ["SB", "vdd", "vde"], "leave_out": ["01d8", "BC01-04", "tank/old", "nosuch"]}"#,
+        );
+        for id in [
+            LeftOutId::Uuid("01D8".into()),
+            LeftOutId::Partuuid("bc01-04".into()),
+            LeftOutId::Dataset("tank/old".into()),
+        ] {
+            assert!(f.leave_out(&item(id.clone())).unwrap(), "{id:?}");
+        }
+        for id in [
+            LeftOutId::Uuid("01D9".into()),
+            LeftOutId::Dataset("Tank/old".into()),
+        ] {
+            assert!(!f.leave_out(&item(id.clone())).unwrap(), "{id:?}");
+        }
+        for d in disks.iter().filter(|d| d.role == Role::Ask) {
+            f.disk(d).unwrap();
+        }
+        let e = f.disks_done(&disks).unwrap_err();
+        assert_eq!(e.exit, Exit::Usage);
+        assert!(
+            e.text
+                .starts_with("disks.leave_out \"nosuch\" names no file system"),
+            "{e:?}"
+        );
     }
 
     #[test]

@@ -680,8 +680,11 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     step 6's "before" fails the run (the window: from the root's snapshot
     to the end of the boot file system's read).  For live-read btrfs, ZFS
     or LVM, a third dump compared as in step 6 (a subvolume or LV made
-    during the read means files read into the wrong place).  A live-read
-    root whose package database moved fails the run.
+    during the read means files read into the wrong place; a dump that
+    fails counts as a change).  A live-read
+    root whose package database moved fails the run.  All that was found
+    is said and tagged (open question 14); a signal stops the run only
+    after that, within 60 s.
 11. **Read-back**, every step against the new snapshot ID, every bko-holt
     call with `--archiver /usr/local/lib/backotter/rustic-bko`: `rustic-bko
     check ID --read-data --read-data-new --read-data-parent C
@@ -1386,7 +1389,8 @@ checks).*  How it came out, where this section left it open:
   only; for a package database (dpkg, rpm in both places, pacman, apk,
   xbps, Portage's counter, eopkg, pkgtools) whose deepest entry is read
   live, its marks again, taken before the third dump.  A boot file
-  system changed, a third-dump difference or a moved database tags the
+  system changed, a third dump that differs or fails, or a moved
+  database tags the
   saved snapshot
   `inconsistent:boot`, `:layout` or `:packages` (open question 14; it
   stays `bko-unchecked`, the read-back skipped) and exits 1,
@@ -3312,7 +3316,8 @@ the same sets go out with that round's images.
     target kind, setup's host-key step and tests.
 14. **Snapshots that failed a consistency check, not a read-back.**  A boot
     file system that changed, a package manager during a live root read,
-    an LVM snapshot overflow or a third-dump difference fail a run after
+    an LVM snapshot overflow or a third dump that differs or fails
+    fail a run after
     its snapshot is saved; stick-config.md's rule keeps every such
     snapshot forever.  On a daily timer these are routine (an updater's
     window, CachyOS's ESP helper), so the repository would grow without

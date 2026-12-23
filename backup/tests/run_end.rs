@@ -11,7 +11,8 @@
 //! `check --repair`, the damage mark left.  A power cut inside a tag
 //! change, which leaves the snapshot's old copy beside the new one: one
 //! backup to `check`, `check --repair` and the next run, which forgets the
-//! copy left over.
+//! copy left over.  A third dump that fails: one more finding, tagged and
+//! said with the others, a signal or not.
 
 use bko_backup::exit::{Exit, Stop};
 use bko_backup::installid::InstallId;
@@ -27,6 +28,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 const UUID: &str = "1b2c3d4e-0000-4000-8000-000000000001";
 const ID: &str = "0f1e2d3c-4b5a-4987-8a1b-2c3d4e5f6a7b";
@@ -82,6 +84,18 @@ fn damage(repo: &Path) {
     std::fs::write(p, b).unwrap();
 }
 
+/// When a signal comes in Run step 10.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Signal {
+    Never,
+    /// During the third dump.
+    Dump,
+    /// During the tag change, once it saved the new copy.
+    Saved,
+    /// The same, once it deleted the old one.
+    Deleted,
+}
+
 struct Test {
     _tmp: TempDir,
     paths: Paths,
@@ -103,6 +117,13 @@ struct Test {
     seen: RefCell<BTreeMap<String, Vec<u8>>>,
     /// What the last check said.
     check_log: String,
+    /// The LVM snapshots a run finds overflowed.
+    overflowed: Vec<String>,
+    /// The run's dumps so far; its third fails.
+    dumps: usize,
+    third_fails: bool,
+    signal: Signal,
+    stop: &'static AtomicBool,
 }
 
 impl Test {
@@ -171,6 +192,11 @@ impl Test {
             kept: RefCell::default(),
             seen: RefCell::default(),
             check_log: String::new(),
+            overflowed: Vec::new(),
+            dumps: 0,
+            third_fails: false,
+            signal: Signal::Never,
+            stop: Box::leak(Box::new(AtomicBool::new(false))),
             paths,
             _tmp: tmp,
         };
@@ -242,6 +268,8 @@ impl Test {
     /// A run: how it ended, its report, its result.json and its run.log.
     fn run(&mut self, dry_run: bool) -> (Result<usize, Stop>, Report, Value, String) {
         self.syncs.set(0);
+        self.dumps = 0;
+        self.stop.store(false, Ordering::SeqCst);
         let mut rep = Report::default();
         let done = run::run(
             self,
@@ -295,8 +323,8 @@ impl Host for Test {
         Ok(())
     }
 
-    fn stop_flag(&self) -> Option<&'static std::sync::atomic::AtomicBool> {
-        None
+    fn stop_flag(&self) -> Option<&'static AtomicBool> {
+        Some(self.stop)
     }
 
     fn now(&self) -> i64 {
@@ -326,6 +354,20 @@ impl Host for Test {
     fn hold_awake(&mut self, _say: &mut dyn FnMut(&str)) {}
 
     fn dump(&mut self, req: &bko_holt::DumpRequest) -> Result<String, bko_holt::DumpError> {
+        self.dumps += 1;
+        if self.dumps == 3 {
+            if self.signal == Signal::Dump {
+                self.stop.store(true, Ordering::SeqCst);
+            }
+            if self.third_fails {
+                return Err(bko_holt::DumpError {
+                    code: 1,
+                    message: "lsblk was killed by signal 2".into(),
+                    usage: false,
+                    report_hint: false,
+                });
+            }
+        }
         // As dump --keep-luks-header=all: one header kept in the run's
         // folder, named in storage.luks_headers.  The dumps after it (Run
         // steps 6 and 10) keep none.
@@ -369,6 +411,32 @@ impl Host for Test {
             write(&p, &b);
         }
         Vec::new()
+    }
+
+    fn snapshot_faults(&mut self) -> snap::lvm::Faults {
+        // The backup is saved: a file more, or one gone, is the tag's.
+        if [Signal::Saved, Signal::Deleted].contains(&self.signal) {
+            let (dir, was) = (self.repo.join("snapshots"), self.files());
+            let (deleted, stop) = (self.signal == Signal::Deleted, self.stop);
+            std::thread::spawn(move || {
+                for _ in 0..60_000 {
+                    let now: Vec<String> = std::fs::read_dir(&dir)
+                        .unwrap()
+                        .map(|e| e.unwrap().file_name().into_string().unwrap())
+                        .collect();
+                    if deleted && was.keys().any(|k| !now.contains(k))
+                        || !deleted && now.iter().any(|k| !was.contains_key(k))
+                    {
+                        return stop.store(true, Ordering::SeqCst);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+            });
+        }
+        snap::lvm::Faults {
+            overflowed: self.overflowed.clone(),
+            ..Default::default()
+        }
     }
 
     fn listing(&mut self, from: &str) -> Result<snap::listing::Listing, String> {
@@ -539,4 +607,82 @@ fn a_cut_tag_change_leaves_one_backup() {
         forgot[0].contains("forgot 1 snapshot(s) left over"),
         "{forgot:?}"
     );
+}
+
+/// Step 10 found an LVM snapshot overflowed and the boot file system
+/// changed, then its third dump fails: the snapshot is tagged with all
+/// three and the run says all three.  A signal, whenever it comes (it may
+/// be what killed the dump's tool), ends the run once the tags are
+/// written, as without them the snapshot would be kept for good.
+#[test]
+fn a_failed_third_dump_is_one_more_finding() {
+    let Some(mut t) = Test::new("biglinux") else {
+        return;
+    };
+    t.passes();
+    assert_eq!(t.dumps, 3, "its btrfs is read live");
+    for (n, (found, fails, signal)) in [
+        (true, true, Signal::Never),
+        (false, true, Signal::Never),
+        (true, true, Signal::Dump),
+        (false, true, Signal::Dump),
+        (true, false, Signal::Dump),
+        (true, false, Signal::Saved),
+        (true, false, Signal::Deleted),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let case = format!("found {found}, the dump fails {fails}, signal {signal:?}");
+        eprintln!("== {case}");
+        let mut tags = Vec::new();
+        let mut why = vec!["stays bko-unchecked"];
+        if found {
+            t.overflowed = vec!["LVM snapshot vg/bko-backup-20261221-101500.0 of vg/srv".into()];
+            t.after_read = vec![(t.tree.join(format!("boot/efi/new{n}")), b"x".to_vec())];
+            tags.extend(["inconsistent:overflow", "inconsistent:boot"]);
+            why.extend([
+                "vg/bko-backup-20261221-101500.0 of vg/srv overflowed",
+                "the boot file system /boot/efi changed",
+            ]);
+        }
+        if fails {
+            tags.push("inconsistent:layout");
+            why.push(
+                "the layout couldn't be read a third time (bko-holt dump: lsblk was killed by signal 2)",
+            );
+        }
+        (t.third_fails, t.signal) = (fails, signal);
+        let (done, rep, result, log) = t.run(false);
+        (t.third_fails, t.signal) = (false, Signal::Never);
+        t.overflowed.clear();
+        let e = done.expect_err(&case);
+        let code = if signal == Signal::Never {
+            "inconsistent"
+        } else {
+            why.push("stopped by a signal");
+            "interrupted"
+        };
+        assert_eq!((e.exit, e.code), (Exit::Failed, code), "{case}: {e:?}");
+        for w in why {
+            assert!(e.text.contains(w), "{case}: {w}: {e:?}");
+        }
+        assert_eq!(result.get_str("text"), Some(e.text.as_str()), "{case}");
+        // Tagged, each copy of it, and the result's ID one of them.
+        let first = rep.first_id.unwrap();
+        let mut snaps = t.rustic().snapshots().unwrap();
+        snaps.retain(|s| s.first_id() == first);
+        assert!(
+            snaps.iter().any(|s| Some(&s.id) == rep.id.as_ref()),
+            "{log}"
+        );
+        for s in &snaps {
+            let mut want = [&tags[..], &["bko-backup", "bko-unchecked"]].concat();
+            let mut has: Vec<&str> = s.tags.iter().map(String::as_str).collect();
+            want.sort_unstable();
+            has.sort_unstable();
+            assert_eq!(has, want, "{case}: {log}");
+        }
+    }
+    t.passes();
 }

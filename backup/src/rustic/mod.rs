@@ -37,7 +37,7 @@ use redact::Redactor;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The empty profile's name in the run's private directory (as bko-holt
 /// load's, load/archprofile.rs).
@@ -53,7 +53,8 @@ pub const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:
 /// How long a probe (`cat config`) may take: rustic-bko's REST backend
 /// retries a server it can't reach for about 31 s before it gives up.
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(180);
-/// `snapshots_after_stop`'s time limit: a stopped run doesn't wait long.
+/// `snapshots_after_stop`'s time limit, and that of all the calls after
+/// `Rustic::after_stop` together: a stopped run doesn't wait long.
 pub const AFTER_STOP: Duration = Duration::from_secs(60);
 
 const KIB: u64 = 1024;
@@ -333,6 +334,8 @@ pub struct Rustic {
     log: Option<std::fs::File>,
     stop: Option<&'static AtomicBool>,
     halt: Option<&'static AtomicBool>,
+    /// When the calls after `after_stop` end.
+    until: Option<Instant>,
 }
 
 impl std::fmt::Debug for Rustic {
@@ -394,6 +397,7 @@ impl Rustic {
             log: None,
             stop: None,
             halt: None,
+            until: None,
         })
     }
 
@@ -410,6 +414,13 @@ impl Rustic {
     /// call then fails `interrupted`.
     pub fn stop_on(&mut self, flag: &'static AtomicBool) {
         self.stop = Some(flag);
+    }
+
+    /// The stop flag stops no call from now on; all of them together end
+    /// within `AFTER_STOP`: the tags a stopped run still has to write.
+    pub fn after_stop(&mut self) {
+        self.stop = None;
+        self.until = Some(Instant::now() + AFTER_STOP);
     }
 
     /// Every call from now on is stopped as by `stop_on`, or not started,
@@ -522,6 +533,9 @@ impl Rustic {
         } else {
             self.argv(&args).map_err(|e| Failed::refused(what, e))?
         };
+        let left = self
+            .until
+            .map(|u| u.saturating_duration_since(Instant::now()));
         let mut env = self.env(!bare);
         let ran = exec::run(
             &Call {
@@ -529,7 +543,7 @@ impl Rustic {
                 argv: &argv,
                 env: &env,
                 stdout_max: max,
-                timeout,
+                timeout: timeout.into_iter().chain(left).min(),
                 redactor: &self.redactor,
                 stop,
                 halt: self.halt,
@@ -957,7 +971,8 @@ impl Rustic {
 
     /// `tag` ID (a whole ID): the snapshot as it is after the change,
     /// under its new ID (a tag change saves it anew; found by the ID it
-    /// was first saved with, `parse::retagged`).
+    /// was first saved with, `parse::retagged`).  The change made already
+    /// by a call that a signal ended before it said so: as that left it.
     ///
     /// # Errors
     ///
@@ -966,11 +981,18 @@ impl Rustic {
     pub fn tag(&self, id: &str, change: &TagChange) -> Result<Snapshot, Failed> {
         let args = argv::tag(id, change);
         let before = self.snapshots()?;
-        let first = before
-            .iter()
-            .find(|s| s.id == id)
-            .ok_or_else(|| Failed::refused("tag", format!("no snapshot {id}")))?
-            .first_id();
+        let shows = |s: &Snapshot| match change {
+            TagChange::Add(t) => t.iter().all(|t| s.has_tag(t)),
+            TagChange::Remove(t) => !t.iter().any(|t| s.has_tag(t)),
+        };
+        let Some(was) = before.iter().find(|s| s.id == id) else {
+            return before
+                .iter()
+                .find(|s| s.original.as_deref() == Some(id) && shows(s))
+                .cloned()
+                .ok_or_else(|| Failed::refused("tag", format!("no snapshot {id}")));
+        };
+        let first = was.first_id();
         self.ok("tag", args, MIB)?;
         let after = self.snapshots()?;
         let now = parse::retagged(&before, &after, id).ok_or_else(|| {
@@ -981,11 +1003,7 @@ impl Rustic {
                 ),
             )
         })?;
-        let shows = match change {
-            TagChange::Add(t) => t.iter().all(|t| now.has_tag(t)),
-            TagChange::Remove(t) => !t.iter().any(|t| now.has_tag(t)),
-        };
-        if !shows {
+        if !shows(now) {
             return Err(Failed::refused(
                 "tag",
                 format!("snapshot {} doesn't show the tag change", now.id),
@@ -1467,6 +1485,47 @@ mod tests {
         let c = r.check(&[SNAP.into()], ReadData::None).unwrap();
         assert!(c.findings.packs.is_empty());
         assert_eq!(calls().lines().count(), before + 1);
+    }
+
+    /// With the stop flag set no call starts; after `after_stop` they
+    /// run, until the time they have together is over.  A tag change made
+    /// already, by a call stopped before it said so, is found.
+    #[test]
+    fn calls_after_a_stop() {
+        static STOP: AtomicBool = AtomicBool::new(true);
+        let (first, now) = ("a".repeat(64), "b".repeat(64));
+        let t = bko_holt::testutil::TempDir::new("bkob-rustic");
+        let exe = t.path().join("rustic-bko");
+        // Lists NOW, first saved as FIRST.  A shell writes it: a file this
+        // process has open for writing can't be run.
+        let script = format!(
+            r#"#!/bin/sh
+[ -e "$0.slow" ] && exec sleep 60
+echo '[{{"time":"2026-12-16T03:01:04Z","tree":"e1","paths":["/"],"hostname":"h","tags":["x"],"original":"{first}","id":"{now}"}}]'
+"#
+        );
+        let made = std::process::Command::new("/bin/sh")
+            .args(["-c", r#"printf %s "$2" > "$1" && chmod 700 "$1""#, "sh"])
+            .arg(&exe)
+            .arg(script)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let repo = Repo::local("/mnt/t/repo").unwrap();
+        let mut r = Rustic::new(&exe, &t.path().join("run"), "/pw", repo, Cache::None).unwrap();
+        r.stop_on(&STOP);
+        let add = TagChange::Add(vec!["x".into()]);
+        let f = r.tag(&first, &add).unwrap_err();
+        assert!(f.interrupted(), "{f}");
+        r.after_stop();
+        assert_eq!(r.tag(&first, &add).unwrap().id, now);
+        let f = r
+            .tag(&first, &TagChange::Remove(vec!["x".into()]))
+            .unwrap_err();
+        assert!(f.said.contains("no snapshot"), "{f}");
+        std::fs::write(t.path().join("rustic-bko.slow"), b"").unwrap();
+        r.until = Some(Instant::now());
+        assert_eq!(r.snapshots().unwrap_err().end, Some(End::TimedOut));
     }
 
     #[test]

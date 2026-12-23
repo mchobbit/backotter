@@ -1454,7 +1454,12 @@ fn snapshot_step(
 /// Run step 10's checks, the tree and the snapshots released: the "after"
 /// listings, the third dump for what was read live, the package
 /// databases.  A failure tags the saved snapshot `inconsistent:WHAT`
-/// (open question 14; it stays `bko-unchecked`) and fails the run.
+/// (open question 14; it stays `bko-unchecked`) and fails the run; a
+/// signal ends it only once the tags are written.
+#[allow(
+    clippy::too_many_lines,
+    reason = "Run step 10's checks, one after another, then their tags"
+)]
 fn after_step(
     h: &mut dyn Host,
     sp: &snap::SnapPlan,
@@ -1523,14 +1528,25 @@ fn after_step(
     let scopes = sp.live_scopes();
     if !scopes.is_empty() {
         rep.say("reading the layout a third time (bko-holt dump), for what was read live");
-        let d =
-            snap::shape::differences(&w.shape, &dump_shape(h, &dump_again(req))?, Some(&scopes));
-        if !d.is_empty() {
-            what.push("layout");
-            why.push(format!(
-                "the layout of what was read live changed during the read ({})",
-                d.join("; ")
-            ));
+        match dump_shape(h, &dump_again(req)) {
+            Ok(again) => {
+                let d = snap::shape::differences(&w.shape, &again, Some(&scopes));
+                if !d.is_empty() {
+                    what.push("layout");
+                    why.push(format!(
+                        "the layout of what was read live changed during the read ({})",
+                        d.join("; ")
+                    ));
+                }
+            }
+            // It may have changed: one more finding, beside those before.
+            Err(e) => {
+                what.push("layout");
+                why.push(format!(
+                    "the layout couldn't be read a third time ({})",
+                    e.text
+                ));
+            }
         }
     }
     if !packages_moved.is_empty() {
@@ -1547,7 +1563,15 @@ fn after_step(
     let mut msg = why.join("; ");
     if let Some(id) = rep.id.clone() {
         let tags: Vec<String> = what.iter().map(|w| format!("inconsistent:{w}")).collect();
-        match opened.r.tag(&id, &TagChange::Add(tags.clone())) {
+        let change = TagChange::Add(tags.clone());
+        let mut tagged = opened.r.tag(&id, &change);
+        // Stopped by the signal: made all the same, as without its tags
+        // the snapshot would be kept for good.
+        if tagged.is_err() && stopped(h).is_err() {
+            opened.r.after_stop();
+            tagged = opened.r.tag(&id, &change);
+        }
+        match tagged {
             Ok(s) => {
                 rep.say(&format!(
                     "{}: snapshot {id} is now {}",
@@ -1559,10 +1583,9 @@ fn after_step(
             Err(e) => msg = format!("{msg}; it couldn't be tagged {}: {e}", tags.join(", ")),
         }
     }
-    Err(failed(
-        "inconsistent",
-        format!("{msg}; {} stays bko-unchecked", rep.snapshot_words()),
-    ))
+    let msg = format!("{msg}; {} stays bko-unchecked", rep.snapshot_words());
+    stopped(h).map_err(|s| Stop::new(s.exit, s.code, format!("{}; {msg}", s.text)))?;
+    Err(failed("inconsistent", msg))
 }
 
 /// Bytes zeroed when dropped (LUKS2 headers read for a comparison: no

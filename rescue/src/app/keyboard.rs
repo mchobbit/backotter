@@ -195,18 +195,25 @@ pub fn boot_prompt(kb: Option<&Value>) -> Option<Xkb> {
 /// 2026-12-07 until QA 29: the packages' own files have the last word there,
 /// and cryptsetup-initramfs's asks for the console's map.  So that prompt's
 /// layout isn't known, unless the console's is US too.  With GRUB's prompt
-/// before it, `why` is GRUB's: any US there on a machine of Debian's family.
+/// before it, `why` is GRUB's, and any US there may be right: it isn't known
+/// on a machine of Debian's family whose own layout is another.
 fn guessed_us(kb: &Value) -> bool {
     const CONF: Option<&str> = Some("/etc/default/keyboard");
-    let guess = match kb.str_at(&["boot_prompt", "builder"]) {
-        Some("initramfs-tools") => kb
-            .str_at(&["boot_prompt", "why"])
-            .and_then(|w| w.split_once("initramfs.conf KEYMAP="))
-            .is_some_and(|(_, k)| !k.starts_with(['y', 'Y'])),
-        Some("grub") => kb.str_at(&["console", "source"]) == CONF,
+    let own = canonical(Some(kb));
+    let us = Xkb::of(&US);
+    match kb.str_at(&["boot_prompt", "builder"]) {
+        Some("initramfs-tools") => {
+            let guess = kb
+                .str_at(&["boot_prompt", "why"])
+                .and_then(|w| w.split_once("initramfs.conf KEYMAP="))
+                .is_some_and(|(_, k)| !k.starts_with(['y', 'Y']));
+            guess && !(own == Some(us) && kb.str_at(&["xkb", "source"]) == CONF)
+        }
+        Some("grub") => {
+            kb.str_at(&["console", "source"]) == CONF && own.is_some_and(|own| own != us)
+        }
         _ => false,
-    };
-    guess && !(kb.str_at(&["xkb", "source"]) == CONF && canonical(Some(kb)) == Some(Xkb::of(&US)))
+    }
 }
 
 /// What the start-up prompts say of one passphrase.
@@ -516,6 +523,24 @@ mod tests {
         // GRUB's prompt first: GRUB's US is known, the initramfs's isn't.
         let old = kb("grub", grub, "de");
         assert_eq!((boot_prompt(Some(&old)), root(&old), home(&old)), (Some(us.clone()), At::Unknown, At::Layout(de)));
+        // X11 has a file of its own, which a dump gives for the machine's
+        // layout: with GRUB's prompt, US stays unless that is another, or if
+        // no file names one; the guess from initramfs.conf doesn't, as the
+        // console's may be another (review of QA 29).
+        let x11 = |builder: &str, why: &str, own: &str| {
+            let k = kb(builder, why, own).compact();
+            let (console, xkb) = k.split_once(r#""xkb":{"source""#).unwrap();
+            let xkb = xkb.replacen(
+                "/etc/default/keyboard",
+                "/etc/X11/xorg.conf.d/00-keyboard.conf",
+                1,
+            );
+            crate::json::parse(&format!(r#"{console}"xkb":{{"source"{xkb}"#)).unwrap()
+        };
+        assert_eq!(root(&x11("grub", grub, "us")), At::Layout(us.clone()));
+        assert_eq!(root(&kb("grub", grub, "")), At::Layout(us.clone()));
+        assert_eq!(root(&x11("grub", grub, "de")), At::Unknown);
+        assert_eq!(root(&x11("initramfs-tools", n, "us")), At::Unknown);
         // On a US machine it is US either way.  And what bko-holt says since,
         // or had right before.
         for (builder, why, own) in [

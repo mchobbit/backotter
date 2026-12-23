@@ -2536,8 +2536,8 @@ fn plain_mode_disks_transcripts() {
 }
 
 /// lovelace's stick, its keyboard German and its start-up prompt US (RT10l's
-/// `boot_prompt`, as rescue-screens.md's mock has it: initramfs-tools
-/// without KEYMAP=y).
+/// `boot_prompt`, as rescue-screens.md's mock has it: Debian without
+/// console-setup).
 fn german_boot_stick() -> String {
     String::from_utf8(fixture("scenarios/stick-three/02-stick/stdout")).unwrap().replacen(
         r#""keyboard":null"#,

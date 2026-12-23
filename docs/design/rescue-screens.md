@@ -1432,10 +1432,12 @@ that the same keys give the same characters there.
   passphrase's containers, by name or device, give where it is typed at
   start and with which map; a dump without `prompts` (or with null) by
   `keyboard.boot_prompt`, the machine's one answer.  A list that names
-  none of them: no start-up prompt asks it, so no offer.  lovelace is Debian: initramfs-tools loads the
-  console map only with `KEYMAP=y` in `initramfs.conf` (initramfs.conf(5)),
-  and it has the default, `n`, so the prompt is US (`us_fallback`).  On a
-  system whose prompt loads the map (dracut's i18n module, mkinitcpio's
+  none of them: no start-up prompt asks it, so no offer.  lovelace is Debian
+  without console-setup: cryptsetup-initramfs asks for the console map
+  (`KEYMAP=y`, over `initramfs.conf`'s default `n`), but setupcon, which
+  compiles it, isn't there, so the prompt is US (`us_fallback`).  On a
+  system whose prompt loads the map (Debian and Ubuntu with
+  console-setup, dracut's i18n module, mkinitcpio's
   `keymap` or `sd-vconsole` hook, booster's `vconsole: true`, mkinitfs's
   keymap feature) the offer is to switch to that map.  FreeBSD's loader
   (GELI), OpenBSD's boot (softraid) and GRUB's own prompt without a GRUB
@@ -2865,7 +2867,7 @@ For RT10 and `holt-json.md` (D12), each named above where it's used:
                  "cmdline": null},
      "boot_prompt": {"where": "initramfs", "builder": "initramfs-tools",
                      "native": null, "us_fallback": true,
-                     "why": "initramfs.conf KEYMAP=n (vda3_crypt)",
+                     "why": "conf-hooks.d/cryptsetup KEYMAP=y, but console-setup isn't installed (vda3_crypt)",
                      "xkb": {"layout": "us", "variant": null}},
      "prompts": [{"kind": "luks", "name": "vda3_crypt",
                   "uuid": "6c1e…", "device": "vda3",
@@ -2879,7 +2881,7 @@ For RT10 and `holt-json.md` (D12), each named above where it's used:
      "at_setup": null,
      "canonical": {"layout": "de", "variant": "nodeadkeys",
                    "from": "xkb"},
-     "notes": ["boot prompt uses US: initramfs.conf KEYMAP=n"]
+     "notes": ["the start-up prompt uses US: conf-hooks.d/cryptsetup KEYMAP=y, but console-setup isn't installed (vda3_crypt)"]
    }
    ```
 
@@ -2922,7 +2924,9 @@ For RT10 and `holt-json.md` (D12), each named above where it's used:
      module, mkinitcpio's `keymap` or `sd-vconsole` hook, booster's
      `vconsole: true` (dracut.cmdline(7), mkinitcpio(8)).
    - Debian family and Chimera: `/etc/default/keyboard` (keyboard(5));
-     the prompt has it only with `KEYMAP=y` (initramfs.conf(5)).
+     the prompt has it only with `KEYMAP=y` (initramfs.conf(5)), which
+     cryptsetup-initramfs's and ZFS's `conf-hooks.d` files say last, and
+     console-setup installed.
    - OpenRC: `/etc/conf.d/keymaps`; Alpine `/etc/conf.d/loadkmap` (a
      `.bmap.gz` path, the name read from the file name).  Void
      `/etc/rc.conf` `KEYMAP=`; Slackware `/etc/rc.d/rc.keymap`.  NixOS

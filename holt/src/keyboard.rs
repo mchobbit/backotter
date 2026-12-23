@@ -8,18 +8,18 @@
 //! "keyboard": {
 //!   "console": {"source": "/etc/default/keyboard", "native": null, "cmdline": null},
 //!   "boot_prompt": {"where": "initramfs", "builder": "initramfs-tools",
-//!                   "native": null, "us_fallback": true,
-//!                   "why": "initramfs.conf KEYMAP=n",
-//!                   "xkb": {"layout": "us", "variant": null}},
+//!                   "native": null, "us_fallback": false,
+//!                   "why": "conf-hooks.d/cryptsetup KEYMAP=y (vda3_crypt)",
+//!                   "xkb": {"layout": "de", "variant": "nodeadkeys"}},
 //!   "prompts": [{"kind": "luks", "name": "vda3_crypt", "uuid": "...",
 //!                "device": "vda3", "where": "initramfs",
-//!                "xkb": {"layout": "us", "variant": null}}],
+//!                "xkb": {"layout": "de", "variant": "nodeadkeys"}}],
 //!   "xkb": {"source": "/etc/default/keyboard", "model": "pc105",
 //!           "layout": "de", "variant": "nodeadkeys", "options": null},
 //!   "desktop": null,
 //!   "at_setup": null,
 //!   "canonical": {"layout": "de", "variant": "nodeadkeys", "from": "xkb"},
-//!   "notes": ["the start-up prompt uses US: initramfs.conf KEYMAP=n"]
+//!   "notes": []
 //! }
 //! ```
 //!
@@ -1138,8 +1138,49 @@ fn last_assign(t: &str, key: &str) -> Option<String> {
         .map(|(_, v)| v)
 }
 
+/// The last of mkinitramfs's files to set KEYMAP, and to what, in the order
+/// it reads them: initramfs.conf; /usr/share's conf.d, less the names
+/// /etc's has too; /etc's conf.d; then the packages' conf-hooks.d, so
+/// cryptsetup-initramfs's `y` and ZFS's beat initramfs.conf's stock `n`.
+/// A file that is missing or can't be read changes nothing.
+fn initramfs_tools_keymap(sys: &Sys) -> (String, String) {
+    const ETC: &str = "/etc/initramfs-tools";
+    const USR: &str = "/usr/share/initramfs-tools";
+    // As the shell's `*` gives them.
+    let names = |d: String| {
+        let mut v = sys.list(&d);
+        v.retain(|f| !f.starts_with('.'));
+        v.sort();
+        v
+    };
+    // The names mkinitramfs takes from a conf.d.
+    let takes = |f: &str| {
+        f.starts_with(char::is_alphanumeric)
+            && f.chars().all(|c| c.is_alphanumeric() || "._-".contains(c))
+            && !f.contains(".dpkg-")
+    };
+    let own = names(format!("{ETC}/conf.d"));
+    let mut files = vec![(ETC, "initramfs.conf".to_string())];
+    for f in names(format!("{USR}/conf.d")) {
+        if takes(&f) && !own.contains(&f) {
+            files.push((USR, format!("conf.d/{f}")));
+        }
+    }
+    files.extend(own.iter().filter(|f| takes(f)).map(|f| (ETC, format!("conf.d/{f}"))));
+    for f in names(format!("{USR}/conf-hooks.d")) {
+        files.push((USR, format!("conf-hooks.d/{f}")));
+    }
+    let mut last = ("initramfs.conf".to_string(), "n".to_string());
+    for (dir, f) in files {
+        if let Some(k) = small(sys, &format!("{dir}/{f}")).and_then(|t| last_assign(&t, "KEYMAP")) {
+            last = (f, k);
+        }
+    }
+    last
+}
+
 /// The initramfs's prompt map, by its builder.
-fn initramfs_prompt(sys: &Sys, builder: Option<&str>, console: &Console, xkb: Option<&Xkb>) -> Prompt {
+fn initramfs_prompt(sys: &Sys, builder: Option<&str>, console: &Console) -> Prompt {
     let native = console.cmdline.clone().or_else(|| console.native.clone());
     let to = |n: &Option<String>| n.as_deref().and_then(|n| to_xkb(None, n)).map(|x| x.0);
     let mk = |native: Option<String>, us_fallback: Option<bool>, why: String, x: Option<Xkb>| Prompt {
@@ -1166,19 +1207,27 @@ fn initramfs_prompt(sys: &Sys, builder: Option<&str>, console: &Console, xkb: Op
     let fallback = |why: String| mk(None, Some(true), why, us());
     match builder {
         Some("initramfs-tools") => {
-            let t = with_dropins(
+            let (file, k) = initramfs_tools_keymap(sys);
+            let why = format!("{} KEYMAP={}", shown(&file), shown(&k));
+            // Debian's hooks/keymap wants y or Y, and has console-setup's
+            // setupcon compile the map from /etc/default/keyboard (us when
+            // that names no layout).  Ubuntu's own hook, in
+            // keyboard-configuration, copies the same map where FRAMEBUFFER
+            // is set: the two conf-hooks.d files set it beside KEYMAP.
+            let conf = shell_xkb(
                 sys,
-                "/etc/initramfs-tools/initramfs.conf",
-                &["/etc/initramfs-tools/conf.d"],
-                "",
+                "/etc/default/keyboard",
+                ["XKBMODEL", "XKBLAYOUT", "XKBVARIANT", "XKBOPTIONS"],
             );
-            let k = last_assign(&t, "KEYMAP").unwrap_or_else(|| "n".to_string());
-            let k = shown(&k);
-            if matches!(k.to_ascii_lowercase().as_str(), "y" | "yes") {
-                // setupcon's map, compiled from /etc/default/keyboard.
-                mk(None, Some(false), format!("initramfs.conf KEYMAP={k}"), xkb.cloned())
+            if k != "y" && k != "Y" {
+                fallback(why)
+            } else if !sys.is_file("/bin/setupcon") {
+                fallback(format!("{why}, but console-setup isn't installed"))
+            } else if let Some(c) = conf {
+                let x = c.layout.and_then(|l| first_xkb(&l, c.variant.as_deref()));
+                mk(None, Some(false), why, x)
             } else {
-                fallback(format!("initramfs.conf KEYMAP={k}"))
+                fallback(format!("{why}, but /etc/default/keyboard names no layout"))
             }
         }
         Some("dracut") => {
@@ -1484,7 +1533,7 @@ fn boot_prompt(sys: &Sys, inp: &Input<'_>, console: &Console, xkb: Option<&Xkb>)
                 grub_prompt(sys, &what)
             });
             let early_p = (!a.early.is_empty()).then(|| {
-                let mut p = initramfs_prompt(sys, inp.generator, console, xkb);
+                let mut p = initramfs_prompt(sys, inp.generator, console);
                 p.why = format!("{} ({})", p.why, names(&a.early));
                 p
             });
@@ -2293,11 +2342,14 @@ mod tests {
     fn platforms_linux() {
         use crate::testutil::Tree;
         let tz = crate::tz::tzif_fixture;
-        // Debian: XKB in /etc/default/keyboard, initramfs-tools without
-        // KEYMAP=y, a crypttab entry, the zone by its link.
+        // Debian: XKB in /etc/default/keyboard, initramfs-tools with the
+        // stock KEYMAP=n and cryptsetup-initramfs's hook over it, a crypttab
+        // entry, the zone by its link.
         let t = Tree::new("kb-debian");
         t.file("/etc/default/keyboard", "XKBMODEL=\"pc105\"\nXKBLAYOUT=\"de\"\nXKBVARIANT=\"nodeadkeys\"\nXKBOPTIONS=\"\"\nBACKSPACE=\"guess\"\n")
-            .file("/etc/initramfs-tools/initramfs.conf", "MODULES=most\nBUSYBOX=auto\n")
+            .file("/etc/initramfs-tools/initramfs.conf", "MODULES=most\nBUSYBOX=auto\nKEYMAP=n\n")
+            .file(CRYPT_HOOK.0, CRYPT_HOOK.1)
+            .file("/bin/setupcon", "#!/bin/sh\n")
             .file("/usr/share/zoneinfo/Europe/Berlin", tz(CET))
             .symlink("/etc/localtime", "/usr/share/zoneinfo/Europe/Berlin")
             .file("/etc/timezone", "Europe/Berlin\n")
@@ -2370,20 +2422,18 @@ mod tests {
             Some("mkinitcpio"),
             &storage("", &[("/", "dm-0")], ""),
         );
-        // Two prompts in different layouts (open question 34): Debian,
-        // German, LUKS / asked by initramfs-tools without KEYMAP=y (US),
-        // LUKS /home in crypttab asked by the running system (German).
-        let t = debian_de("kb-two-prompts");
+        // Two prompts in different layouts (open question 34): Arch,
+        // German, LUKS / asked by mkinitcpio's encrypt hook without keymap
+        // (US), LUKS /home in crypttab asked by the running system (German).
+        let t = Tree::new("kb-two-prompts");
+        t.file("/etc/vconsole.conf", "KEYMAP=de-latin1\n")
+            .file("/etc/mkinitcpio.conf", "HOOKS=(base udev autodetect modconf keyboard block encrypt filesystems fsck)\n");
         golden(
             "linux-two-prompts",
             &sys_of(&t),
             None,
-            Some("initramfs-tools"),
-            &storage(
-                &format!("{ROOT}, {HOME}"),
-                &[("/", "dm-0"), ("/boot", "vda1"), ("/home", "dm-1")],
-                "",
-            ),
+            Some("mkinitcpio"),
+            &storage(HOME, &[("/", "dm-0"), ("/boot", "vda1"), ("/home", "dm-1")], ""),
         );
     }
 
@@ -2474,13 +2524,23 @@ mod tests {
         p.str_at(&["xkb", "layout"])
     }
 
-    /// Debian, German, initramfs-tools with the default KEYMAP=n.
+    /// Debian, German, with console-setup; initramfs-tools with the default
+    /// KEYMAP=n and no package's hook over it (`CRYPT_HOOK`), so the
+    /// initramfs asks in US.
     fn debian_de(tag: &str) -> crate::testutil::Tree {
         let t = crate::testutil::Tree::new(tag);
         t.file("/etc/default/keyboard", "XKBLAYOUT=\"de\"\n")
-            .file("/etc/initramfs-tools/initramfs.conf", "MODULES=most\n");
+            .file("/etc/initramfs-tools/initramfs.conf", "MODULES=most\n")
+            .file("/bin/setupcon", "#!/bin/sh\n");
         t
     }
+
+    /// cryptsetup-initramfs's conf-hooks.d file (Debian 12 and 13, Ubuntu
+    /// 24.04); OpenZFS's `zfs` sets the same three.
+    const CRYPT_HOOK: (&str, &str) = (
+        "/usr/share/initramfs-tools/conf-hooks.d/cryptsetup",
+        "# This will setup non-us keyboards in early userspace,\n# necessary for punching in passphrases.\nKEYMAP=y\n\n# force busybox and framebuffer (for plymouth) on initramfs\nBUSYBOX=y\nFRAMEBUFFER=y\n",
+    );
 
     const HOME: &str = r#"{"name": "home_crypt", "key_file": "none", "options": ["luks"], "resolves_to": "vdb1"}"#;
     const ROOT: &str = r#"{"name": "cryptroot", "key_file": null, "options": ["luks"], "resolves_to": "vda2"}"#;
@@ -2523,6 +2583,78 @@ mod tests {
         assert_eq!(p.get_str("where"), Some("system"));
         assert_eq!(p.get_bool("us_fallback"), Some(true));
         assert_eq!(layout(&p), Some("us"));
+    }
+
+    /// QA 29: KEYMAP as mkinitramfs has it once it has read all its files,
+    /// the packages' conf-hooks.d last, and the layout setupcon compiles.
+    #[test]
+    fn initramfs_tools_keymap_in_mkinitramfs_order() {
+        let ask = |t: &crate::testutil::Tree| prompt(&sys_of(t), Some("initramfs-tools"), &luks_root());
+        let german = |t: &crate::testutil::Tree, file: &str| {
+            let p = ask(t);
+            assert_eq!(p.get_bool("us_fallback"), Some(false), "{}", p.compact());
+            assert_eq!(layout(&p), Some("de"));
+            assert_eq!(p.get_str("why"), Some(format!("{file} KEYMAP=y (cryptroot)").as_str()));
+        };
+        let us = |t: &crate::testutil::Tree, why: &str| {
+            let p = ask(t);
+            assert_eq!(p.get_bool("us_fallback"), Some(true), "{}", p.compact());
+            assert_eq!(layout(&p), Some("us"));
+            assert_eq!(p.get_str("why"), Some(format!("{why} (cryptroot)").as_str()));
+        };
+        // Debian's stock n, and Ubuntu's file with no KEYMAP line:
+        // cryptsetup-initramfs says y after either, and after the user's n.
+        for conf in ["MODULES=most\nKEYMAP=n\n", "MODULES=most\n"] {
+            let t = debian_de("kb-hook");
+            t.file("/etc/initramfs-tools/initramfs.conf", conf);
+            us(&t, "initramfs.conf KEYMAP=n");
+            t.file(CRYPT_HOOK.0, CRYPT_HOOK.1);
+            german(&t, "conf-hooks.d/cryptsetup");
+            t.file("/etc/initramfs-tools/conf.d/keymap", "KEYMAP=n\n");
+            german(&t, "conf-hooks.d/cryptsetup");
+        }
+        // ZFS's hook alone, for an encrypted ZFS root.
+        let t = debian_de("kb-hook-zfs");
+        t.file("/usr/share/initramfs-tools/conf-hooks.d/zfs", CRYPT_HOOK.1);
+        let ds = r#"{"name": "rpool", "keylocation": "prompt", "encryptionroot": "rpool"}"#;
+        let p = prompt(&sys_of(&t), Some("initramfs-tools"), &storage("", &[("/", "rpool")], ds));
+        assert_eq!(layout(&p), Some("de"), "{}", p.compact());
+        // A hook that is a directory, or longer than bko-holt reads: as if
+        // it weren't there.
+        let t = debian_de("kb-hook-odd");
+        t.dir("/usr/share/initramfs-tools/conf-hooks.d/a")
+            .file("/usr/share/initramfs-tools/conf-hooks.d/b", format!("{}KEYMAP=y\n", "#\n".repeat(40_000)));
+        us(&t, "initramfs.conf KEYMAP=n");
+        // conf.d: /usr/share's after initramfs.conf, unless /etc's has one
+        // of its name; then /etc's.
+        let t = debian_de("kb-confd");
+        t.file("/etc/initramfs-tools/initramfs.conf", "KEYMAP=n\n")
+            .file("/usr/share/initramfs-tools/conf.d/keymap", "KEYMAP=y\n");
+        german(&t, "conf.d/keymap");
+        t.file("/etc/initramfs-tools/conf.d/keymap", "# none\n");
+        us(&t, "initramfs.conf KEYMAP=n");
+        t.file("/etc/initramfs-tools/conf.d/local", "KEYMAP=y\n");
+        german(&t, "conf.d/local");
+        // Names mkinitramfs passes over.
+        let t = debian_de("kb-confd-names");
+        for f in ["keymap.dpkg-old", "keymap~", ".keymap"] {
+            t.file(&format!("/etc/initramfs-tools/conf.d/{f}"), "KEYMAP=y\n");
+        }
+        us(&t, "initramfs.conf KEYMAP=n");
+        // initramfs-tools' own hook takes y or Y, nothing else.
+        let t = debian_de("kb-yes");
+        t.file("/etc/initramfs-tools/initramfs.conf", "KEYMAP=yes\n");
+        us(&t, "initramfs.conf KEYMAP=yes");
+        // The map is setupcon's, from /etc/default/keyboard: not X11's own
+        // setting, and none without console-setup or a layout there.
+        let t = debian_de("kb-setupcon");
+        t.file(CRYPT_HOOK.0, CRYPT_HOOK.1)
+            .file("/etc/X11/xorg.conf.d/00-keyboard.conf", "Section \"InputClass\"\n Option \"XkbLayout\" \"us\"\nEndSection\n");
+        german(&t, "conf-hooks.d/cryptsetup");
+        std::fs::remove_file(t.p("/bin/setupcon")).unwrap();
+        us(&t, "conf-hooks.d/cryptsetup KEYMAP=y, but console-setup isn't installed");
+        t.file("/bin/setupcon", "").file("/etc/default/keyboard", "XKBMODEL=\"pc105\"\n");
+        us(&t, "conf-hooks.d/cryptsetup KEYMAP=y, but /etc/default/keyboard names no layout");
     }
 
     /// The `prompts` SYS gives for STORAGE: (kind, name, uuid, device,

@@ -5908,7 +5908,9 @@ Tiny Hat) get neither.  The schema stays 1.
   map.  Linux: none unless crypttab, a LUKS container or a ZFS
   `keylocation=prompt` says one is asked; then GRUB (cryptodisk; US
   unless grub.cfg loads a keymap) or the initramfs, by builder:
-  initramfs-tools `KEYMAP=y`, dracut's i18n module, mkinitcpio's
+  initramfs-tools `KEYMAP=y` from the last file mkinitramfs reads (a
+  package's `conf-hooks.d` comes after initramfs.conf) with
+  console-setup installed, dracut's i18n module, mkinitcpio's
   keymap or sd-vconsole hook before encrypt, booster `vconsole: true`,
   mkinitfs's keymap feature.  FreeBSD with GELI: the loader, US.
   OpenBSD with softraid CRYPTO: boot, US.  `boot_prompt.xkb` is new to
@@ -6100,12 +6102,22 @@ warnings in stick.rs's tests (26a79e4a).
   and `time.*` enter the layout digest (`LAYOUT_DROP`), so every guest's
   `holt.digest` moves once, when the next image round's dumps carry the
   sections.
-- Ubuntu 24.04 (initramfs-tools): whether its initramfs loads a keymap
-  with `KEYMAP=n` is unverified.  packages.ubuntu.com's noble file lists
-  of console-setup and console-setup-linux show no initramfs hook;
-  initramfs-tools' own list didn't load.  Ubuntu 26.04 and later use
-  dracut.  Check on ubuntu24-luks before an image round ships the
-  sections.
+- Ubuntu 24.04 (initramfs-tools), whether its initramfs loads a keymap
+  with `KEYMAP=n`: answered 2026-12-23 from the packages' sources (QA 29;
+  no guest was booted to see it).  It does, and so does Debian's,
+  wherever the initramfs asks for a passphrase:
+  - mkinitramfs reads the packages' `conf-hooks.d` last, and
+    cryptsetup-initramfs's says `KEYMAP=y` and `FRAMEBUFFER=y`, whatever
+    initramfs.conf says (sources.debian.org, cryptsetup 2:2.6.1 and
+    2:2.7.5; noble's 2:2.7.0 has the file).  OpenZFS's `zfs` says the
+    same (contrib/initramfs).
+  - Debian: initramfs-tools' `hooks/keymap` then has setupcon
+    (console-setup) compile the map from `/etc/default/keyboard`.
+  - Ubuntu: its initramfs-tools has no such hook, but
+    keyboard-configuration has: `hooks/console_setup` and an `init-top`
+    script load the map setupcon saved wherever `FRAMEBUFFER` is set
+    (packages.ubuntu.com's noble file list; patches.ubuntu.com,
+    console-setup).
 - An image and release round, as for RT10l.
 
 **Tested:**
@@ -7376,8 +7388,8 @@ Built 2026-12-07 (RT10N_FIX).
     over a US console is caught.
 34. **Two start-up prompts in different layouts** (from the review of
     RT10l, 2026-12-07; answered: approved 2026-12-07 by the user, the recommendation; built 2026-12-08, 3f96935f and 6072e989; review fixes 08fe790f and "holt-json, rescue-tui, rescue-screens, stick-config, holt: review fixes for oq34": "What open question 34 built").  One `boot_prompt` per machine can't say
-    which passphrase takes which layout.  Debian with LUKS / (the
-    initramfs asks, US with `KEYMAP=n`) and LUKS /home in crypttab
+    which passphrase takes which layout.  Arch with LUKS / and no `keymap`
+    hook (the initramfs asks, in US) and LUKS /home in crypttab
     (systemd-cryptsetup asks, in German) is one such machine.  Today the
     dump gives no layout there and bko-rescue offers neither.
     *Recommended:* a `prompts` list beside `boot_prompt`, one entry per

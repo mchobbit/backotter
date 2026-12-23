@@ -285,7 +285,8 @@ bko-backup --version [--json]
   does every check (supported system, coverage, LUKS keyslots, target
   reachable, room, what would be snapshotted and what read live) and
   writes nothing.  `--no-stick` skips the stick.
-- `status`: the last runs' results, the newest checked backup (when it
+- `status`: the last runs' results, what is running now, the newest
+  checked backup (when it
   is `partial:N`: N files missing, and the newest complete one), how many
   `bko-unchecked` snapshots are kept and why, how many are tagged
   `bko-damaged` (each can't be restored whole while its blobs are
@@ -503,7 +504,8 @@ root).*  Where this section left it open:
   flat) and the link `/usr/local/sbin/bko-backup`.  A file there that
   isn't a link is refused.  An identical bundle is left as it is.
 - `status`: no lock, nothing written (the repository opened as a dry
-  run opens it); the last 5 runs' result.json, the newest checked
+  run opens it); the last 5 runs' result.json, what holds the run lock
+  now, the newest checked
   snapshot (its system.json's `sequence`, and the files it lacks:
   `partial`, its `partial:N` tag's N, else 0) and the newest one with no
   such tag (`newest_complete`; the text has it only when the newest
@@ -512,6 +514,12 @@ root).*  Where this section left it open:
   (`sticks.json`, written since BB10), the timer's next elapse or the cron file's time.  A
   repository it can't open is said with its code; exit 0 whenever it
   could tell, 2 when not set up.  `status --json` is `bko-backup-status`.
+  The lock's holder is read from `/proc/locks`; the lock is never tried,
+  so a run that starts just then doesn't find it taken.  The run whose
+  `run.log` the holder has open is "running now" (code `running`); any
+  other without a result.json was stopped before its end.  A `check`,
+  `setup`, `stick` or dry run that holds it is named (`running` in the
+  JSON: its `command`, and its `run`, null when it makes none).
   A local target's repository is shown as `backotter/machines/ID/repo
   on the backup drive (file system UUID U)`, never by the path of the
   run's own mount (`/run/bko-backup/...`, gone once status ends).

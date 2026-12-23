@@ -5,6 +5,8 @@
 
 #![cfg(target_os = "linux")]
 
+use bko_backup::run::live::System;
+use bko_backup::setup::SetupHost;
 use bko_backup::{lock, ns, state};
 use std::path::Path;
 use std::process::Command;
@@ -30,7 +32,10 @@ fn lock_then_namespace_then_state() {
         .unwrap()
         .unwrap();
     let busy = run();
+    // `status` asks who holds it.
+    let holder = System::default().lock_holder();
     drop(held);
+    let none = System::default().lock_holder();
     let free = run();
 
     if lock_dir_made {
@@ -41,6 +46,8 @@ fn lock_then_namespace_then_state() {
         let _ = std::fs::remove_dir(ns::RUN_DIR);
     }
 
+    assert_eq!(holder, Some(i64::from(std::process::id())));
+    assert_eq!(none, None);
     assert_eq!(busy.0, 4, "{}", busy.1);
     assert!(!busy.1.contains("mount namespace"), "{}", busy.1);
     assert_eq!(free.0, 2, "{}", free.1);

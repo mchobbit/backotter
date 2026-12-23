@@ -120,6 +120,15 @@ pub fn flock_held(
     })
 }
 
+/// The process of LOCKS that holds a write flock on the file of inode INO
+/// on one of DEVS (`flock_held`), whoever runs it.
+pub fn flock_pid(locks: &[ProcLock], ino: u64, devs: &[(u32, u32)]) -> Option<i64> {
+    locks
+        .iter()
+        .find(|l| flock_held(std::slice::from_ref(l), ino, devs, &|_| true))
+        .map(|l| l.pid)
+}
+
 /// The device (major, minor) of mount `mnt_id` in mountinfo's TEXT.
 pub fn mount_devno(text: &str, mnt_id: u32) -> Option<(u32, u32)> {
     bko_holt::mounts::parse_mountinfo(text)
@@ -162,7 +171,7 @@ pub fn active_updaters(out: &str) -> Vec<&'static str> {
 mod linux {
     use super::{
         BUSY_COMMS, LOCKS, PACMAN_LOCK, PORTAGE, UPDATERS, ZYPP_PID, active_updaters, flock_held,
-        mount_devno, proc_locks, status_root, zypp_busy,
+        flock_pid, mount_devno, proc_locks, status_root, zypp_busy,
     };
     use std::os::fd::AsRawFd;
     use std::os::raw::{c_int, c_short};
@@ -285,6 +294,21 @@ mod linux {
         out
     }
 
+    /// The process that holds a write flock on FILE (its pid), asked as
+    /// `locks_held_by` asks; None: none does, or FILE isn't there.
+    pub fn flock_holder(file: &Path) -> Option<i64> {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_NOFOLLOW | O_NONBLOCK)
+            .open(file)
+            .ok()?;
+        let m = f.metadata().ok()?;
+        let mut devs = vec![(major(m.dev()), minor(m.dev()))];
+        devs.extend(mount_of(&f));
+        let locks = std::fs::read_to_string("/proc/locks").ok()?;
+        flock_pid(&proc_locks(&locks), m.ino(), &devs)
+    }
+
     /// `locks_held_by` root.
     pub fn locks_held(list: &[(&str, &str)]) -> Vec<String> {
         locks_held_by(list, &pid_root)
@@ -335,7 +359,7 @@ mod linux {
 }
 
 #[cfg(target_os = "linux")]
-pub use linux::{busy, locks_held, locks_held_by, pid_root};
+pub use linux::{busy, flock_holder, locks_held, locks_held_by, pid_root};
 
 /// Off Linux nothing is checked (the run refuses before it gets here).
 #[cfg(not(target_os = "linux"))]
@@ -389,6 +413,10 @@ mod tests {
         assert!(!flock_held(&l, 7, &[(0, 0x2e)], &root), "not root's");
         // btrfs: stat's device is the subvolume's, /proc/locks the mount's.
         assert!(flock_held(&l, 7, &[(0, 0x40), (0, 0x2c)], &root));
+        // Whose, and whoever it is.
+        assert_eq!(flock_pid(&l, 7, &[(0, 0x40), (0, 0x2c)]), Some(99));
+        assert_eq!(flock_pid(&l, 7, &[(0, 0x2e)]), Some(97));
+        assert_eq!(flock_pid(&l, 7, &[(0, 0x2d)]), None, "a read lock");
     }
 
     #[test]

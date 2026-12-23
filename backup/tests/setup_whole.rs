@@ -36,6 +36,7 @@
 use bko_backup::config::{Config, Keyboard, Target};
 use bko_backup::exit::{Exit, Stop};
 use bko_backup::installid::InstallId;
+use bko_backup::lock;
 use bko_backup::run::report::Report;
 use bko_backup::run::{self, Host, Options, Paths, Start};
 use bko_backup::rustic::{Cache, Probe, Repo, Rustic, TagChange};
@@ -143,6 +144,15 @@ struct Test {
     dbs: Vec<bko_backup::hook::db::Db>,
     /// A rescue stick plugged in.
     stick: Option<Fixture>,
+    /// A run's lock, and what `status` said in the middle of the first run.
+    lock: Option<lock::Lock>,
+    during: Option<bko_backup::status::Status>,
+}
+
+impl Test {
+    fn lock_dir(&self) -> &Path {
+        self.paths.hooks_pending.parent().unwrap()
+    }
 }
 
 impl Host for Test {
@@ -156,7 +166,11 @@ impl Host for Test {
             .map(|f| f as &mut dyn bko_backup::stick::Media)
     }
 
-    fn start(&mut self, _how: Start, _say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+    fn start(&mut self, how: Start, _say: &mut dyn FnMut(&str)) -> Result<(), Stop> {
+        if matches!(how, Start::Run { .. }) {
+            self.lock = None;
+            self.lock = lock::take(self.lock_dir(), lock::LOCK_FILE).unwrap();
+        }
         Ok(())
     }
 
@@ -165,6 +179,9 @@ impl Host for Test {
     }
 
     fn databases(&mut self) -> Vec<bko_backup::hook::db::Db> {
+        if self.lock.is_some() && self.during.is_none() {
+            self.during = Some(bko_backup::status::gather(self).unwrap());
+        }
         self.dbs.clone()
     }
 
@@ -296,6 +313,11 @@ impl SetupHost for Test {
 
     fn next_run(&self) -> Option<String> {
         Some("tomorrow".into())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn lock_holder(&self) -> Option<i64> {
+        run::busy::flock_holder(&self.lock_dir().join(lock::LOCK_FILE))
     }
 
     fn random(&self) -> [u8; 4] {
@@ -431,6 +453,8 @@ fn machine(tp: &Path, rustic_bko: &Path, holt: &Path) -> Test {
             "/var/lib/postgresql/16/main",
         )],
         stick: None,
+        lock: None,
+        during: None,
     };
     write(&t.tree.join("etc/hostname"), b"debian13\n");
     write(&t.tree.join("srv/data/a"), &noise(1, 200_000));
@@ -678,8 +702,17 @@ fn whole_setup() {
         rep.said
     );
 
-    // status.
+    // status, in the middle of that run and after it.
+    #[cfg(target_os = "linux")]
+    {
+        let s = t.during.take().unwrap();
+        assert_eq!(s.runs.len(), 1);
+        assert_eq!(s.runs[0].code, bko_backup::status::RUNNING);
+        assert_eq!(s.running.unwrap().run.as_ref(), Some(&s.runs[0].name));
+    }
+    t.lock = None;
     let s = bko_backup::status::gather(&mut t).unwrap();
+    assert_eq!(s.running, None);
     assert_eq!(s.install_id, id.to_string());
     assert_eq!(s.runs.len(), 1);
     assert_eq!(s.runs[0].exit, Some(0));

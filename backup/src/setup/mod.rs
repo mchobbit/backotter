@@ -126,6 +126,12 @@ pub trait SetupHost: Host {
     ) -> Result<Vec<String>, Stop>;
     /// When the next run is due, as the scheduler says it (`status`).
     fn next_run(&self) -> Option<String>;
+    /// The process that holds the run lock, by its pid (`status`); None:
+    /// none does.  Only asked, never taken: a run that starts now isn't
+    /// refused by it.
+    fn lock_holder(&self) -> Option<i64> {
+        None
+    }
     /// Four random bytes.
     fn random(&self) -> [u8; 4];
     /// Whether the command NAME is in the hooks' `PATH` (step 10's

@@ -1,16 +1,17 @@
 //! `bko-backup status [--json]` (docs/design/bko-backup.md, "CLI", build
-//! step BB7): the last runs' results, the newest checked backup (and the
-//! newest complete one when that lacks files), how many
+//! step BB7): the last runs' results, what runs now, the newest checked
+//! backup (and the newest complete one when that lacks files), how many
 //! `bko-unchecked` snapshots are kept and why, whether the repository is
 //! marked damaged, the stick last written against the newest checked
 //! backup, and the next timer.  It takes no lock (a run going on is no
-//! reason not to tell) and writes nothing: the repository is opened as a
-//! dry run opens it (the drive mounted read-only in its own namespace, no
-//! cache).  A repository it can't open is said, its code with it, and
-//! status still tells the rest: its exit is 0 whenever it could tell, 2
-//! when this machine isn't set up.
+//! reason not to tell), only asks who holds it, and writes nothing: the
+//! repository is opened as a dry run opens it (the drive mounted
+//! read-only in its own namespace, no cache).  A repository it can't
+//! open is said, its code with it, and status still tells the rest: its
+//! exit is 0 whenever it could tell, 2 when this machine isn't set up.
 
 use crate::api;
+use crate::cli::{self, Command};
 use crate::exit::Stop;
 use crate::run::{self, Start, decide};
 use crate::rustic::{Dumped, Snapshot};
@@ -28,8 +29,8 @@ pub const RUNS_SHOWN: usize = 5;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunResult {
     pub name: String,
-    /// None: no result.json, or one that doesn't parse (a run killed
-    /// before its end).
+    /// None: no result.json, or one that doesn't parse (a run going on,
+    /// or killed before its end: `last_runs` tells which).
     pub exit: Option<u64>,
     pub code: String,
     pub text: String,
@@ -75,6 +76,97 @@ pub fn run_results(runs: &[store::RunFolder]) -> Vec<RunResult> {
             }
         })
         .collect()
+}
+
+/// The code of a run that is going on.
+pub const RUNNING: &str = "running";
+
+/// What holds the run lock now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Running {
+    /// The command, as `command_of` names it; None: not known.
+    pub command: Option<&'static str>,
+    /// The log folder of the run it makes; None: it makes none (a dry
+    /// run, `check`, `setup`, `stick`), or hasn't its folder yet.
+    pub run: Option<String>,
+}
+
+/// The command LINE (`/proc/PID/cmdline`) names, of those that take the
+/// run lock.
+fn command_of(line: &[u8]) -> Option<&'static str> {
+    let args: Vec<String> = line
+        .strip_suffix(b"\0")?
+        .split(|b| *b == 0)
+        .skip(1)
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    match cli::parse(&args).ok()? {
+        Command::Run { dry_run: true, .. } => Some("run --dry-run"),
+        Command::Run { .. } => Some("run"),
+        Command::Check { repair: true, .. } => Some("check --repair"),
+        Command::Check { .. } => Some("check"),
+        Command::Setup { .. } => Some("setup"),
+        Command::Stick { .. } => Some("stick"),
+        Command::StickRepair { .. } => Some("stick repair"),
+        Command::Help | Command::Version { .. } | Command::Status { .. } => None,
+    }
+}
+
+/// What process PID, the run lock's holder, does: its command line, and
+/// the run whose `run.log` it has open (a run keeps its own open to its
+/// end).  None: it has ended.
+fn running(pid: i64) -> Option<Running> {
+    let proc = Path::new("/proc").join(pid.to_string());
+    let line = std::fs::read(proc.join("cmdline")).ok()?;
+    let folder_of = |log: &Path| {
+        let dir = log.parent()?.file_name()?.to_str()?;
+        (log.file_name()? == "run.log" && store::is_log_name(dir)).then(|| dir.to_string())
+    };
+    Some(Running {
+        command: command_of(&line),
+        run: std::fs::read_dir(proc.join("fd")).ok().and_then(|fds| {
+            fds.flatten()
+                .find_map(|f| folder_of(&std::fs::read_link(f.path()).ok()?))
+        }),
+    })
+}
+
+/// The last runs' results (LOGS their folders), and what the run lock's
+/// holder does (HOLDER asks for its pid).
+///
+/// The folders first, then the lock: a run writes its result before it
+/// lets go of the lock, so one with neither was stopped.  But it may have
+/// ended between the two, or its log may not have been open yet: both are
+/// looked at once more before a run is called stopped.
+pub fn last_runs(
+    logs: &Path,
+    holder: &dyn Fn() -> Option<i64>,
+) -> (Vec<RunResult>, Option<Running>) {
+    let look = || {
+        let mut runs = if logs.is_dir() {
+            store::Logs::open(logs)
+                .and_then(|l| l.runs())
+                .map(|r| run_results(&r))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let now = holder().and_then(running);
+        let going = now.as_ref().and_then(|n| n.run.as_ref());
+        for r in &mut runs {
+            if r.exit.is_none() && going == Some(&r.name) {
+                r.code = RUNNING.into();
+                r.text = String::new();
+            }
+        }
+        (runs, now)
+    };
+    let seen = look();
+    if seen.0.iter().any(|r| r.exit.is_none() && r.code != RUNNING) {
+        look()
+    } else {
+        seen
+    }
 }
 
 /// What the repository says.
@@ -161,6 +253,7 @@ pub struct Status {
     pub install_id: String,
     pub repository_id: String,
     pub runs: Vec<RunResult>,
+    pub running: Option<Running>,
     pub backups: Result<Backups, Stop>,
     pub damaged_mark: bool,
     pub sticks: Vec<(state::StickWrite, bool)>,
@@ -185,14 +278,7 @@ pub fn gather(h: &mut dyn SetupHost) -> Result<Status, Stop> {
     h.start(Start::Status, &mut |_| {})?;
     let paths = h.paths().clone();
     let st = state::load(&paths.state)?;
-    let runs = if paths.logs.is_dir() {
-        store::Logs::open(&paths.logs)
-            .and_then(|l| l.runs())
-            .map(|r| run_results(&r))
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    let (runs, running) = last_runs(&paths.logs, &|| h.lock_holder());
     let mut machine = None;
     let look = run::Opening::Look;
     let backups =
@@ -242,6 +328,7 @@ pub fn gather(h: &mut dyn SetupHost) -> Result<Status, Stop> {
         install_id: st.install_id.to_string(),
         repository_id: st.config.repository_id.clone(),
         runs,
+        running,
         backups,
         damaged_mark,
         sticks: sticks_behind(&st, seq),
@@ -258,6 +345,14 @@ pub fn human(s: &Status) -> String {
         "machine {}, repository {}",
         s.install_id, s.repository_id
     ));
+    if let Some(n) = &s.running {
+        if !s.runs.iter().any(|r| n.run.as_ref() == Some(&r.name)) {
+            o.push(match n.command {
+                Some(c) => format!("running now: `bko-backup {c}`"),
+                None => "running now: another program, which holds the run lock".into(),
+            });
+        }
+    }
     if s.runs.is_empty() {
         o.push("no run yet".into());
     } else {
@@ -266,6 +361,7 @@ pub fn human(s: &Status) -> String {
             let what = match r.exit {
                 Some(0) => "checked".to_string(),
                 Some(e) => format!("exit {e}, {}", r.code),
+                None if r.code == RUNNING => "running now".into(),
                 None => r.code.clone(),
             };
             let mut l = format!(
@@ -376,6 +472,12 @@ pub fn doc(s: &Status) -> Value {
                 .build()
         })
         .collect();
+    let running = s.running.as_ref().map_or(Value::Null, |n| {
+        Obj::new()
+            .set("command", n.command.map_or(Value::Null, Value::from))
+            .set("run", opt(&n.run))
+            .build()
+    });
     let repo = match &s.backups {
         Ok(b) => Obj::new()
             .set("readable", true)
@@ -455,6 +557,7 @@ pub fn doc(s: &Status) -> Value {
         .set("install_id", s.install_id.as_str())
         .set("repository_id", s.repository_id.as_str())
         .set("runs", Value::Arr(runs))
+        .set("running", running)
         .set("repository", repo)
         .set("damaged", s.damaged_mark)
         .set("sticks", Value::Arr(sticks))
@@ -520,6 +623,7 @@ mod tests {
             install_id: "i".into(),
             repository_id: "r".into(),
             runs: r,
+            running: None,
             backups: Err(Stop::new(
                 crate::exit::Exit::Deferred,
                 "target_absent",
@@ -555,6 +659,103 @@ mod tests {
         let d = doc(&s);
         assert_eq!(d.get_str("format"), Some("bko-backup-status"));
         assert_eq!(d.get("damaged"), Some(&Value::Bool(true)));
+        assert_eq!(d.get("running"), Some(&Value::Null));
+        // The newest goes on.
+        let mut s = s;
+        s.runs[0].code = RUNNING.into();
+        s.runs[0].text = String::new();
+        s.running = Some(Running {
+            command: Some("run"),
+            run: Some(s.runs[0].name.clone()),
+        });
+        let h = human(&s);
+        assert!(
+            h.contains("\nlast runs, newest first:\n  20261227T000000Z: running now\n"),
+            "{h}"
+        );
+        assert_eq!(h.matches("running now").count(), 1, "{h}");
+        let d = doc(&s);
+        assert_eq!(d.str_at(&["running", "run"]), Some("20261227T000000Z"));
+        assert_eq!(d.str_at(&["runs", "0", "code"]), Some("running"));
+        // One that is no run holds the lock.
+        s.running = Some(Running {
+            command: Some("check --repair"),
+            run: None,
+        });
+        let h = human(&s);
+        assert!(
+            h.contains("\nrunning now: `bko-backup check --repair`\n"),
+            "{h}"
+        );
+        let d = doc(&s);
+        assert_eq!(d.str_at(&["running", "command"]), Some("check --repair"));
+        assert_eq!(d.at(&["running", "run"]), Some(&Value::Null));
+    }
+
+    #[test]
+    fn commands_named() {
+        for (line, name) in [
+            ("/usr/local/lib/backotter/bko-backup run", Some("run")),
+            ("bko-backup run --json --dry-run", Some("run --dry-run")),
+            ("bko-backup check --full", Some("check")),
+            ("bko-backup check --full --repair", Some("check --repair")),
+            ("bko-backup setup --answers /root/a.json", Some("setup")),
+            ("bko-backup stick --stick ab", Some("stick")),
+            ("bko-backup stick repair", Some("stick repair")),
+            ("flock /run/backotter/bko-backup.lock sleep 9", None),
+            ("bko-backup", None),
+        ] {
+            let args = line.replace(' ', "\0") + "\0";
+            assert_eq!(command_of(args.as_bytes()), name, "{line}");
+        }
+        assert_eq!(command_of(b""), None, "a process that ended");
+    }
+
+    /// A run that goes on is told from one that was killed by who holds
+    /// the run lock: the process that has that run's log open.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_run_going_on() {
+        use crate::lock;
+        let t = bko_holt::testutil::TempDir::new("bkob-status-run");
+        let folders = t.path().join("logs");
+        let logs = store::Logs::open(&folders).unwrap();
+        let locks = t.path().join("backotter");
+        let holder = || run::busy::flock_holder(&locks.join(lock::LOCK_FILE));
+        let codes = |s: &(Vec<RunResult>, Option<Running>)| {
+            s.0.iter().map(|r| r.code.clone()).collect::<Vec<_>>()
+        };
+        // Killed: its folder has no result, and no one holds the lock.
+        let killed = logs.new_run("20261222-020000").unwrap();
+        std::fs::write(logs.run_path(&killed).join("run.log"), b"").unwrap();
+        let s = last_runs(&folders, &holder);
+        assert_eq!((codes(&s), &s.1), (vec!["no_result".to_string()], &None));
+        // The lock is held, but not by that run (`check --repair`, say).
+        let held = lock::take(&locks, lock::LOCK_FILE).unwrap().unwrap();
+        let s = last_runs(&folders, &holder);
+        assert_eq!(codes(&s), ["no_result"]);
+        assert_eq!(s.1.unwrap().run, None);
+        // A run goes on.
+        let name = logs.new_run("20261223-020000").unwrap();
+        let dir = logs.run_path(&name);
+        let log = std::fs::File::create(dir.join("run.log")).unwrap();
+        let s = last_runs(&folders, &holder);
+        assert_eq!(codes(&s), [RUNNING, "no_result"]);
+        assert_eq!(s.1.unwrap().run, Some(name));
+        // It ends once its folder was read, before the lock is asked about.
+        let done = br#"{"format": "bko-backup-run", "exit": 0, "code": "checked"}"#;
+        let ended = || {
+            std::fs::write(dir.join("result.json"), done).unwrap();
+            None
+        };
+        assert_eq!(
+            codes(&last_runs(&folders, &ended)),
+            ["checked", "no_result"]
+        );
+        // Asking took nothing: the next run gets the lock.
+        drop((held, log));
+        assert_eq!(holder(), None);
+        assert!(lock::take(&locks, lock::LOCK_FILE).unwrap().is_some());
     }
 
     /// Only the damage of the repository set up now stops the runs: a
@@ -648,6 +849,7 @@ mod tests {
                 install_id: "i".into(),
                 repository_id: "r".into(),
                 runs: Vec::new(),
+                running: None,
                 backups: Ok(Backups {
                     checked: checked.map(|s| (s.id.clone(), s.time.clone(), None)),
                     missing: checked.map_or(0, files_missing),

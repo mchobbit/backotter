@@ -5,7 +5,8 @@
 use super::SetupHost;
 use super::schedule::{self, Scheduler};
 use crate::exit::{Exit, Stop};
-use crate::run::live::System;
+use crate::lock;
+use crate::run::{busy, live::System};
 use crate::tool;
 use crate::tree::{facts, others::Facts};
 use std::io::Read;
@@ -258,6 +259,10 @@ impl SetupHost for System {
         let text = std::fs::read_to_string(schedule::CRON_FILE).ok()?;
         let (minute, hour) = schedule::cron_line_time(&text)?;
         Some(format!("daily at {hour:0>2}:{minute:0>2} (cron)"))
+    }
+
+    fn lock_holder(&self) -> Option<i64> {
+        busy::flock_holder(&Path::new(lock::LOCK_DIR).join(lock::LOCK_FILE))
     }
 
     fn random(&self) -> [u8; 4] {

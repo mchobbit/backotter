@@ -3,9 +3,9 @@
 //! partition's parent, a stacked device's `slaves`, to devices with a
 //! `device` of their own; loop and other virtual devices rest on none),
 //! every whole disk's marks (removable, USB, SD), model, serials and size,
-//! the file system UUIDs udev links, and each imported pool's vdevs
-//! (`zpool list -vHP`, only when a ZFS file system is mounted).
-//! Read-only.
+//! the file system UUIDs udev links, the devices of each mounted btrfs and
+//! bcachefs (sysfs), and each imported pool's vdevs (`zpool list -vHP`,
+//! only when a ZFS file system is mounted).  Read-only.
 
 use super::others::{Disk, Facts};
 use crate::tool;
@@ -134,6 +134,41 @@ fn disks(sys: &Sys, mut used: BTreeSet<String>) -> BTreeMap<String, Disk> {
         .collect()
 }
 
+/// The devices (kernel names) of each mounted btrfs and bcachefs on
+/// several, as sysfs (its `fs` folder FS) lists them:
+/// `btrfs/FSID/devices/NAME`, `bcachefs/UUID/dev-N/block` (a link to the
+/// device).
+fn members(fs: &Path) -> Vec<Vec<String>> {
+    let names = |d: &Path| -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(d)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    let (btrfs, bcachefs) = (fs.join("btrfs"), fs.join("bcachefs"));
+    let mut out: Vec<Vec<String>> = names(&btrfs)
+        .iter()
+        .map(|id| names(&btrfs.join(id).join("devices")))
+        .collect();
+    for id in names(&bcachefs) {
+        let d = bcachefs.join(id);
+        let mut devs: Vec<String> = names(&d)
+            .iter()
+            .filter(|n| n.starts_with("dev-"))
+            .filter_map(|n| std::fs::read_link(d.join(n).join("block")).ok())
+            .filter_map(|l| Some(l.file_name()?.to_string_lossy().into_owned()))
+            .collect();
+        devs.sort();
+        out.push(devs);
+    }
+    out.retain(|v| v.len() > 1);
+    out
+}
+
 /// `zpool list -vHP`'s vdev paths by pool.
 pub fn parse_zpool_list(out: &str) -> BTreeMap<String, Vec<String>> {
     let mut pools: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -239,11 +274,17 @@ pub fn gather() -> Result<Facts, String> {
             f.pools.insert(pool, ks);
         }
     }
+    for devs in members(Path::new("/sys/fs")) {
+        for d in &devs {
+            f.members.insert(d.clone(), devs.clone());
+        }
+    }
     let devs: BTreeSet<String> = f
         .resolve
         .values()
         .cloned()
         .chain(f.pools.values().flatten().cloned())
+        .chain(f.members.keys().cloned())
         .collect();
     for k in devs {
         let ds = disks_under(&k);
@@ -297,6 +338,31 @@ mod tests {
         // There, and not to be read.
         let e = fstab(t.path()).unwrap_err();
         assert!(e.starts_with(&t.path().display().to_string()), "{e}");
+    }
+
+    #[test]
+    fn members_in_sysfs() {
+        let t = bko_holt::testutil::TempDir::new("bkob-members");
+        let dir = |p: &str| std::fs::create_dir_all(t.path().join(p)).unwrap();
+        dir("btrfs/features");
+        for d in ["sdc1", "sdb1", "dm-3"] {
+            dir(&format!("btrfs/f1/devices/{d}"));
+        }
+        dir("btrfs/f2/devices/sda2");
+        dir("bcachefs/b1/internal");
+        for (n, d) in [("dev-0", "sde1"), ("dev-1", "sdd1")] {
+            dir(&format!("bcachefs/b1/{n}"));
+            std::os::unix::fs::symlink(
+                format!("../../../../block/{}/{d}", &d[..3]),
+                t.path().join(format!("bcachefs/b1/{n}/block")),
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            members(t.path()),
+            [vec!["dm-3", "sdb1", "sdc1"], vec!["sdd1", "sde1"]]
+        );
+        assert_eq!(members(&t.path().join("none")), Vec::<Vec<String>>::new());
     }
 
     #[test]

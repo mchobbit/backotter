@@ -67,7 +67,7 @@ pub fn survey(facts: &Facts, needed: &[(String, String)], target: Option<&str>) 
         .fstab
         .iter()
         .filter(|e| waited_for(e))
-        .flat_map(|e| facts_disks(facts, &devices(facts, &e.vfstype, &e.spec, None)))
+        .flat_map(|e| facts.disks_under(&facts.devices(&e.vfstype, &e.spec, None)))
         .collect();
     let mut by_disk: BTreeMap<String, Vec<Fs>> = BTreeMap::new();
     let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
@@ -91,7 +91,7 @@ pub fn survey(facts: &Facts, needed: &[(String, String)], target: Option<&str>) 
             }
             None => format!("dev:{}", devs.join(",")),
         };
-        for d in facts_disks(facts, devs) {
+        for d in facts.disks_under(devs) {
             if !seen.insert((d.clone(), key.clone())) {
                 // fstab's line for a file system already listed mounted:
                 // it says whether the boot waits for it.
@@ -121,11 +121,11 @@ pub fn survey(facts: &Facts, needed: &[(String, String)], target: Option<&str>) 
         {
             continue;
         }
-        let devs = devices(facts, &m.fstype, &m.source, Some(&m.devno));
+        let devs = facts.devices(&m.fstype, &m.source, Some(&m.devno));
         add(m.target.clone(), &m.fstype, &m.source, &devs, false);
     }
     for e in facts.fstab.iter().filter(|e| waited_for(e)) {
-        let devs = devices(facts, &e.vfstype, &e.spec, None);
+        let devs = facts.devices(&e.vfstype, &e.spec, None);
         add(
             format!("fstab's {}", e.file),
             &e.vfstype,
@@ -160,33 +160,6 @@ pub fn survey(facts: &Facts, needed: &[(String, String)], target: Option<&str>) 
                 name,
             }
         })
-        .collect()
-}
-
-fn devices(facts: &Facts, fstype: &str, source: &str, devno: Option<&str>) -> Vec<String> {
-    if fstype == "zfs" {
-        return facts
-            .pools
-            .get(pool_of(source))
-            .cloned()
-            .unwrap_or_default();
-    }
-    facts
-        .resolve
-        .get(source)
-        .or_else(|| {
-            devno
-                .filter(|d| !d.starts_with("0:"))
-                .and_then(|d| facts.resolve.get(d))
-        })
-        .cloned()
-        .into_iter()
-        .collect()
-}
-
-fn facts_disks(facts: &Facts, devs: &[String]) -> BTreeSet<String> {
-    devs.iter()
-        .flat_map(|d| facts.disks_of.get(d).cloned().unwrap_or_default())
         .collect()
 }
 

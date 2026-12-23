@@ -373,6 +373,9 @@ refuses: see setup step 11).
    fstab line lacks `nofail`, "the restored system will stop at boot
    waiting for it: add `nofail`".  Recorded disks by serial; each run
    passes one `--only-disk` per recorded disk (as bko-stick-backup).
+   A file system on several of those disks (btrfs, bcachefs, a ZFS pool,
+   an md array) is listed with each, and they are all recorded or none
+   (QA 8): load can't make it from some of them.
    Then what the coverage check (Run step 4) finds on the recorded disks
    and in no backup is asked about, one at a time, No the default: a file
    system nothing mounts (Windows, a second Linux), a container nothing
@@ -484,8 +487,9 @@ root).*  Where this section left it open:
   never offered.  A ZFS pool is left out by its name (`left_out`'s
   dataset form); a file system without a UUID can't be left out (record
   its disk), nor one that is also on a disk the system needs (a pool, LV
-  or md array across both).  An answers file must answer every such
-  disk, and each of its entries must name something setup asks about
+  or md array across both).  The devices of a mounted btrfs or bcachefs
+  are sysfs's (its mount names one).  An answers file must answer every
+  such disk, and each of its entries must name something setup asks about
   (exit 2 otherwise).
 - What is on a recorded disk and in no backup (`tree::uncovered`: the
   coverage check's refusals that have a way out) is left out by a name
@@ -676,7 +680,10 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
    - every file system mounted or in fstab (not `nofail`) on an internal
      disk that is neither recorded nor its file system `left_out` is
      refused (a disk added after setup: setup again).  Left-out ones are
-     said in every result.
+     said in every result.  One of whose internal disks some are recorded
+     and some aren't (a pool, btrfs or md array grown onto a new disk) is
+     refused, left out or not; a removable or USB disk of one whose others
+     are recorded is said: a restore can't make it without that disk.
 5. **Hooks' `pre`**, in order, each recorded in `hooks-pending` before it
    starts.  A failure fails the run (exit 1, nothing saved) unless that
    hook says `on_fail: warn`; the `post` of every `pre` that ran still
@@ -2776,9 +2783,10 @@ in bs1-backup and bs1-common, and in each OS's design doc):
 
 Also refused: a file system on an internal disk the tree doesn't cover, or
 whose mount point isn't UTF-8 (the dump can't name it, so a restore would
-put its files elsewhere), and setup didn't leave out; a ZFS dataset whose
-key isn't loaded; a token-only LUKS volume; a target on a recorded disk; a
-root not on a recorded disk.
+put its files elsewhere), and setup didn't leave out; one on several
+internal disks that aren't all recorded; a ZFS dataset whose key isn't
+loaded; a token-only LUKS volume; a target on a recorded disk; a root not
+on a recorded disk.
 
 *Built (BB5, backup/src/tree/ (plan, coverage, others, facts, build,
 prepare), special.rs, sweep.rs, tool.rs; nothing calls them until BB6;

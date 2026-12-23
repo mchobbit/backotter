@@ -18,11 +18,13 @@ BAD = (("failures", "FAIL"), ("errors", "ERROR"), ("unexpected", "UNEXPECTED SUC
 # ends, "     FAIL    12.3 s (CPU 9.8 s) test_x.py: exit 1".
 FILE = re.compile(r"^ {5}(?:FAIL +[\d.]+ s (?:\(CPU [\d.]+ s\) )?)?(\S+\.py)( \(alone: .*?\))?: exit (-?\d+)")
 WALL = re.compile(r" \([\d.]+ s\)(?=: )")
-# Skips to expect: what a Mac hasn't (a test for the farm's hosts), and what is asked for by hand.
-# Another reason (no bash 4, no zstd) is a test that this controller should run and doesn't.
-KNOWN = {"": re.compile(r"\bOG2_\w+=1"),
-         "Darwin": re.compile(r"Linux|GNU|/proc\b|flock|test hosts|farm|Bigfoot|util-linux|lsblk|sfdisk|dosfstools|e2fsprogs|"
-                              r"objcopy|ELF|user namespace|libxcrypt|grub-script-check|rest-server|shellcheck|pykickstart|PATH_MAX|APFS")}
+# Skips to expect: what is asked for by hand or doesn't apply, and what a Mac hasn't (a test for the
+# farm's hosts).  Another reason (no bash 4, no bko-rescue built) is a test that this controller
+# should run and doesn't, and so is one that Homebrew's tools would run.
+KNOWN = {"": re.compile(r"\bOG2_\w+=1|refreshes now|has no /run fallback|an aarch64 machine would"),
+         "Darwin": re.compile(r"^(?!.*Homebrew).*(Linux|GNU|/proc\b|flock|test hosts|farm|Bigfoot|util-linux|lsblk|sfdisk|dosfstools|"
+                              r"e2fsprogs|objcopy|ELF|user namespace|libxcrypt|grub-script-check|rest-server|shellcheck|pykickstart|"
+                              r"PATH_MAX|APFS|whiteout)")}
 
 
 def records(text):

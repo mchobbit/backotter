@@ -197,6 +197,15 @@ FAIL unit tests (tests/test_*.py, testvm/og2/tests/test_*.py) (940.2 s): FAILED 
 class Row(unittest.TestCase):
     """run_selftest's ledger row, and its line in the log and the report."""
 
+    def test_the_real_tests_reasons(self):
+        """As the Mac's run of 23 December had them: what a Mac hasn't is expected, not what it could have."""
+        odd = lambda system, *why: list(sj.unusual_skips([{"skipped": dict.fromkeys(why, 1)}], system))
+        self.assertEqual(odd("Darwin", "no realpath -m (GNU coreutils) here", "no whiteout can be made here", "haiku refreshes now",
+                             "FreeBSD has no /run fallback", "needs sgdisk, dosfstools, mtools and e2fsprogs (the farm hosts)"), [])
+        could = ["first_boot_busy needs GNU stat (-c %Y) (on a Mac, Homebrew's coreutils)", "no bko-rescue built (rescue/target)"]
+        self.assertEqual(odd("Darwin", *could), could)
+        self.assertEqual(odd("Linux", "no flock here", "FreeBSD has no /run fallback", "an aarch64 machine would build"), ["no flock here"])
+
     def test_it_names_the_tests_the_skips_and_the_controller(self):
         class IO(tg.FakeIO):
             def local(self, argv, cwd=None, env=None, timeout=None):

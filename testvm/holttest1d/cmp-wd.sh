@@ -18,6 +18,9 @@
 #               FAT32s (backup boot sector at 6 and at 12)
 #         wd-C  in use by nothing: an MBR with nothing but its code, an ext4
 #               over an older GPT
+#         wd-W  at a waiting automount, over an older GPT: an ext4 that the
+#               line names by its path, of type auto; the ext4 of a running md
+#               0.90 mirror, whose halves show it at their start too
 #         wd-V  dumps and plans alone, a shape at a time (what must stay as it
 #               was, or be refused before anything is written)
 #   WORK  a directory in the RAM disk for the disks and the boots
@@ -76,7 +79,7 @@ T=$(dirname "$HERE")   # this copy's testvm/ (vm-run, compare/fsmeta.py)
 GUEST=$HERE/cmp-wd-guest.sh PY=$HERE/cmp-wd.py
 die() { echo "cmp-wd: $*" >&2; exit 2; }
 
-[[ $# -eq 3 ]] || die "usage: cmp-wd.sh wd-A|wd-B|wd-M|wd-F|wd-C|wd-V WORK ROOT"
+[[ $# -eq 3 ]] || die "usage: cmp-wd.sh wd-A|wd-B|wd-M|wd-F|wd-C|wd-W|wd-V WORK ROOT"
 CASE=$1 WORK=$2 ROOT=$3
 SIDES_WANTED="fix base" GROW=0
 case $CASE in
@@ -85,8 +88,9 @@ case $CASE in
     wd-M) WANTED="md11 md090" ;;
     wd-F) WANTED="fat16 fatnombr fatodd fat32 fat32b" SIDES_WANTED="fix fixnobb base" GROW=${CMP_WD_GROW:-64} ;;
     wd-C) WANTED="code idle" ;;
-    wd-V) WANTED="stage mid tail fatgrow p1 swap64 xfs copy fatidle md11s" ;;
-    *) die "CASE: wd-A, wd-B, wd-M, wd-F, wd-C or wd-V, not '$CASE'" ;;
+    wd-W) WANTED="autopath mdauto" ;;
+    wd-V) WANTED="stage mid tail fatgrow p1 swap64 xfs copy fatidle md11s mdhalf" ;;
+    *) die "CASE: wd-A, wd-B, wd-M, wd-F, wd-C, wd-W or wd-V, not '$CASE'" ;;
 esac
 read -ra SHAPES <<<"${CMP_WD_SHAPES:-$WANTED}"
 [[ ${#SHAPES[@]} -ge 1 ]] || die "CMP_WD_SHAPES: no shape"
@@ -183,6 +187,7 @@ of() { awk -v s="$1" '$1 == s { $1 = ""; print }' "$OUT/shapes"; }         # SHA
 devs() { local x; for x in $(of "$1"); do printf '/dev/%s ' "$x"; done; }   # SHAPE -> /dev/...
 PROBES=""; for i in "${!DISKS[@]}"; do PROBES+=" ${BYDISK[i]}:/dev/${DISKS[i]}"; done
 has() { [[ " ${SHAPES[*]} " == *" $1 "* ]]; }
+WAITING=""; for s in auto autopath mdauto; do ! has "$s" || WAITING+=" $s"; done   # at an automount
 
 RUNS=("${SIDES[@]}"); ((GROW)) && RUNS+=("${SIDES[0]}-grow")
 echo "$CASE" > "$OUT/case"
@@ -351,12 +356,12 @@ else
     done
     sshk "M=$M; $BINDS" > "$OUT/logs/source-binds.log" 2>&1 || { harness "bind the source's root for its dumps (logs/source-binds.log)"; exit 1; }
     for x in "${SIDES[@]}"; do
-        ! has auto || g src/use.txt rearm auto || { harness "shape auto: $(why src/use.txt)"; exit 1; }
+        for s in $WAITING; do g src/use.txt rearm "$s" || { harness "shape $s: $(why src/use.txt)"; exit 1; }; done
         dump "$OUT/src/dump-$x.json" "$x" "${DISKS[@]}" || exit 1
         say "dump of the source by $x: exit $(cat "$OUT/src/dump-$x.rc")"
     done
     sshk "M=$M; $UNBINDS"
-    TMO=3600 sshk "mkdir -p /mnt/repo && mount /dev/$REPODEV /mnt/repo && ls $M/srv/wd-auto >/dev/null 2>&1; set -e
+    TMO=3600 sshk "mkdir -p /mnt/repo && mount /dev/$REPODEV /mnt/repo && ls $M/srv/wd-* >/dev/null 2>&1; set -e
         R='/mnt/share/rustic-bko -r /mnt/repo/repo --password-file /run/wd/repo-pass --no-progress --no-cache'
         \$R init; \$R backup --set-atime yes $M; python3 /mnt/share/fsmeta.py record $M /mnt/repo/src-meta.json.gz; du -sh /mnt/repo/repo; echo BACKUP-OK" > "$OUT/src/backup.log" 2>&1
     grep -qx BACKUP-OK "$OUT/src/backup.log" || { harness "the backup failed: $(tail -n 1 "$OUT/src/backup.log")"; exit 1; }
@@ -447,7 +452,7 @@ side() {  # SIDE NAME MIB
     sshk "M=$M; $BINDS" >> "$d/verify.log" 2>&1 || { M=/mnt/src; harness "$n: bind the restored root for its dump"; r_down; return 1; }
     dump "$d/dst.json" "$b" "${DISKS[@]}"
     sshk "M=$M; $UNBINDS"
-    sshk "ls $M/srv/wd-auto >/dev/null 2>&1; python3 /mnt/share/fsmeta.py record $M /tmp/dst-meta.json.gz" >> "$d/verify.log" 2>&1 && sshk 'cat /tmp/dst-meta.json.gz' > "$d/meta.json.gz" || harness "$n: the restored tree's fsmeta record"
+    sshk "ls $M/srv/wd-* >/dev/null 2>&1; python3 /mnt/share/fsmeta.py record $M /tmp/dst-meta.json.gz" >> "$d/verify.log" 2>&1 && sshk 'cat /tmp/dst-meta.json.gz' > "$d/meta.json.gz" || harness "$n: the restored tree's fsmeta record"
     M=/mnt/src
     r_down
     a=""; ((plus)) && a="--grow $((plus * 1048576))"

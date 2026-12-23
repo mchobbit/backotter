@@ -27,12 +27,12 @@ M=${M:-/mnt/src}
 L=$(dirname "$(realpath "$0")")
 MIB=1048576
 # (A shape's place here is in its UUIDs.)
-WD_ALL="ext4 f2fs swap pv luks auto md12 pext4 pbtrfs md11 md090 fat16 fatnombr fatodd fat32 fat32b code idle stage mid tail fatgrow p1 swap64 xfs copy fatidle md11s"
+WD_ALL="ext4 f2fs swap pv luks auto md12 pext4 pbtrfs md11 md090 fat16 fatnombr fatodd fat32 fat32b code idle stage mid tail fatgrow p1 swap64 xfs copy fatidle md11s autopath mdauto mdhalf"
 
 bad() { echo "BAD ${s:-}: $*"; exit 1; }
 sizes() {
     case $1 in
-        md11 | md11s | md090 | copy) echo $((256 * MIB)) $((256 * MIB)) ;;
+        md11 | md11s | md090 | mdauto | mdhalf | copy) echo $((256 * MIB)) $((256 * MIB)) ;;
         md12) echo $((512 * MIB)) $((512 * MIB)) ;;
         xfs) echo $((512 * MIB)) ;;
         fat32 | fat32b) echo $((600 * MIB)) ;;
@@ -119,6 +119,8 @@ make() {
             line "UUID=$u" "/srv/wd-$s" ext4 defaults; corpus "$d" ;;
         auto) old_gpt "$d"; ext4 "$d" "$u" "$l"
             line "UUID=$u" "/srv/wd-$s" auto x-systemd.automount; corpus "$d" ;;
+        autopath) old_gpt "$d"; ext4 "$d" "$u" "$l"
+            line "$d" "/srv/wd-$s" auto x-systemd.automount; corpus "$d" ;;
         f2fs) old_gpt "$d"; mkfs.f2fs -q -f -t 0 -U "$u" -l "$l" "$d" >/dev/null || bad mkfs.f2fs
             line "UUID=$u" "/srv/wd-$s" f2fs defaults; corpus "$d" ;;
         swap) old_gpt "$d"; mkswap -f -U "$u" -L "$l" "$d" >/dev/null || bad mkswap
@@ -144,6 +146,9 @@ make() {
             [ $s != md11 ] || { zero "$d" 1 1; zero "$e" 1 1; } ;;
         md090) old_gpt "$d"; old_gpt "$e"; md_make /dev/md9 0.90 "$d" "$e"; ext4 /dev/md9 "$(uuid $s 1)" "$l" all
             md_line /dev/md9 0.90; line "UUID=$(uuid $s 1)" "/srv/wd-$s" ext4 defaults; corpus /dev/md9; mdadm --quiet --stop /dev/md9 ;;
+        # (The halves of a 0.90 mirror show its ext4 at their start, and an automount of that waits.)
+        mdauto) old_gpt "$d"; old_gpt "$e"; md_make /dev/md8 0.90 "$d" "$e"; ext4 /dev/md8 "$(uuid $s 1)" "$l" all
+            md_line /dev/md8 0.90; line "UUID=$(uuid $s 1)" "/srv/wd-$s" ext4 x-systemd.automount; corpus /dev/md8; mdadm --quiet --stop /dev/md8 ;;
         # (mkfs.xfs zeroes both ends of a device: an image's copy doesn't.)
         xfs) old_gpt "$d"; rm -f /tmp/wd-xfs.img; truncate -s $((400 * MIB)) /tmp/wd-xfs.img
             mkfs.xfs -q -m "uuid=$u" -L "$l" /tmp/wd-xfs.img && dd if=/tmp/wd-xfs.img of="$d" bs=1M conv=notrunc,fsync status=none || bad mkfs.xfs
@@ -171,6 +176,7 @@ make() {
         mid) mke2fs -q -F -t ext4 -E "nodiscard,offset=$MIB" -b 4096 -U "$u" -L "$l" "$d" 51200 || bad mke2fs; code "$d" ;;
         tail) code "$d"; python3 -c 'import os, sys; f = open(sys.argv[1], "r+b"); f.seek(-500000, 2); f.write(b"x")' "$d" || bad tail ;;
         idle) old_gpt "$d"; ext4 "$d" "$u" "$l"; corpus "$d" ;;
+        mdhalf) old_gpt "$d"; old_gpt "$e"; md_make /dev/md7 0.90 "$d" "$e"; ext4 /dev/md7 "$(uuid $s 1)" "$l" all; mdadm --quiet --stop /dev/md7 ;;
         # (Older than the GPT written over it, whose first header is damaged since.)
         p1) mkfs.btrfs -q -f -K -U "$u" -L "$l" "$d" || bad mkfs.btrfs; old_gpt "$d"; zero "$d" 1 1 ;;
         swap64) mkswap -f -p 65536 -U "$u" -L "$l" "$d" >/dev/null 2>&1 || bad mkswap
@@ -203,9 +209,9 @@ check() {
     local d=$1 e=${2:-}
     case $s in md*) md_free "$@" ;; esac
     case $s in
-        ext4 | auto | f2fs | swap | pv | luks | idle | xfs) want "$d" none 0 1 ;;
+        ext4 | auto | autopath | f2fs | swap | pv | luks | idle | xfs) want "$d" none 0 1 ;;
         md11s) want "$d" none 1 1; want "$e" none 1 1 ;;
-        md11 | md090) want "$d" none 0 1; want "$e" none 0 1 ;;
+        md11 | md090 | mdauto | mdhalf) want "$d" none 0 1; want "$e" none 0 1 ;;
         md12) want "$d" ee000000 1 0; want "$e" ee000000 1 0 ;;
         pext4 | pbtrfs) want "$d" ee000000 0 0 ;;
         fatnombr) want "$d" 00000000 0 1 ;;
@@ -229,8 +235,9 @@ mnt() {
 }
 unit() { systemd-escape -p "$M/srv/wd-$s"; }
 arm() {
-    local f n; f=$(fstab_of); n=$(unit); [ -n "$f" ] || bad "no fstab line"
-    printf '[Mount]\nWhat=/dev/disk/by-uuid/%s\nWhere=%s\nType=%s\nOptions=ro,noatime\n' "$(sed 's/^UUID=//; s/ .*//' <<<"$f")" "$M/srv/wd-$s" "${f#* }" > "/run/systemd/system/$n.mount"
+    local f n w; f=$(fstab_of); n=$(unit); [ -n "$f" ] || bad "no fstab line"
+    w=${f% *}; case $w in UUID=*) w=/dev/disk/by-uuid/${w#UUID=} ;; esac
+    printf '[Mount]\nWhat=%s\nWhere=%s\nType=%s\nOptions=ro,noatime\n' "$w" "$M/srv/wd-$s" "${f#* }" > "/run/systemd/system/$n.mount"
     printf '[Automount]\nWhere=%s\n' "$M/srv/wd-$s" > "/run/systemd/system/$n.automount"
     systemctl daemon-reload && systemctl start "$n.automount" || bad "the automount didn't start"
     waits
@@ -257,22 +264,23 @@ use() {
         md11s) md_up /dev/md13 "$@"; mnt ;;
         md090) md_up /dev/md9 "$@"; mnt ;;
         md12) md_up /dev/md12 "$@"; mnt ;;
+        mdauto) md_up /dev/md8 "$@"; arm ;;
         copy) x=/dev/disk/by-uuid/$(uuid copy); echo "copy: udev's link was $(readlink "$x")"; ln -sfn "../../${2#/dev/}" "$x"; arm ;;
-        auto) arm ;;
-        code | idle | stage | mid | tail | fatgrow | p1 | swap64 | fatidle) ;;
+        auto | autopath) arm ;;
+        code | idle | stage | mid | tail | fatgrow | p1 | swap64 | fatidle | mdhalf) ;;
         *) mnt ;;
     esac
 }
 unuse() {
     case $s in
         swap) swapoff "$1" ;;
-        auto | copy) systemctl stop "$(unit).mount" "$(unit).automount" 2>/dev/null ;;
-        code | idle | stage | mid | tail | fatgrow | p1 | swap64 | fatidle) ;;
+        auto | autopath | mdauto | copy) systemctl stop "$(unit).mount" "$(unit).automount" 2>/dev/null ;;
+        code | idle | stage | mid | tail | fatgrow | p1 | swap64 | fatidle | mdhalf) ;;
         *) umount "$M/srv/wd-$s" ;;
     esac
     case $s in
         pv) lvm_ vgchange -an wdvg ;; luks) cryptsetup close wdcrypt ;;
-        md11) mdadm --quiet --stop /dev/md11 ;; md11s) mdadm --quiet --stop /dev/md13 ;; md090) mdadm --quiet --stop /dev/md9 ;; md12) mdadm --quiet --stop /dev/md12 ;;
+        md11) mdadm --quiet --stop /dev/md11 ;; md11s) mdadm --quiet --stop /dev/md13 ;; md090) mdadm --quiet --stop /dev/md9 ;; mdauto) mdadm --quiet --stop /dev/md8 ;; md12) mdadm --quiet --stop /dev/md12 ;;
     esac
     [ ! -f "$M/root/fstab-$s" ] || umount "$M/etc/fstab"
 }

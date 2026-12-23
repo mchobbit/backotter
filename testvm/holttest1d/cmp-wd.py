@@ -81,12 +81,16 @@ SHAPES = {
     "fatidle": ("vfat", r"unsupported ", "ok warns:older GPT lists 1 partition"),
     # (Its old GPT is whole but for the protective MBR, and stays in the dump, as before.)
     "md11s": ("linux_raid_member", None, "same ok"),
+    "autopath": ("ext4", r"fs_unrecognised .*/srv/wd-autopath", ""),
+    "mdauto": ("linux_raid_member", None, ""),
+    "mdhalf": ("linux_raid_member", None, "ok warns:nor the array, which isn't running"),
 }
 # judge.py's DIFF lines on a remade shape that are no difference of bko-holt's making: a 1.x
 # member's own Device UUID, which mdadm --create can't be given (judge.py leaves out that of a
 # member on a partition), and the minor in a 0.90 superblock, the kernel's choice for load's /dev/md/NAME.
 DEVICE_UUID = r"DIFF storage\.disks\.\d+\.content\.device_uuid: "
-KNOWN = {"md11": DEVICE_UUID, "md12": DEVICE_UUID, "md090": r"DIFF storage\.disks\.\d+\.content\.md_minor: 9 -> \d+$"}
+KNOWN = {"md11": DEVICE_UUID, "md12": DEVICE_UUID, "md090": r"DIFF storage\.disks\.\d+\.content\.md_minor: 9 -> \d+$",
+         "mdauto": r"DIFF storage\.disks\.\d+\.content\.md_minor: 8 -> \d+$"}
 # In use by nothing: FIX's dump says two things of it.
 IDLE_WARNS = (r"older GPT lists 1 partition.*repair the table", r"makes it anew, empty")
 
@@ -578,6 +582,13 @@ def judge_plan_only(R, v, out, sides, shape, disks):
             w = warns.group(1).format(d=disks[0])
             hits = [t for t in warnings_of(dumps[x], disks[0]) if w in t]
             s.check(len(hits) == 1, f"one warning of {disks[0]} says \"{w}\"")
+        # Each half stays a member, and gets nothing: the array isn't in the dump.
+        if shape == "mdhalf":
+            for n in disks:
+                h = disk_of(dumps[x], n)
+                s.check(h.get("partition_table", 0) is None and (h.get("content") or {}).get("type") == SHAPES[shape][0], f"{n}, a half: {what_is_on(h)}")
+                made = [a for a in plan_steps(plan, f"/dev/{n}") if a[0].startswith("mk") or a[0] in ("mdadm", "sfdisk")]
+                s.check(not made, f"{n}: the plan makes nothing on it" + "".join(f"\n       {words(' '.join(a))}" for a in made))
     if shape == "copy":
         for x in sides:
             if x != "base":

@@ -61,7 +61,7 @@ class Out:
         names = iter("cdefghijkl")
         rows = []
         for s in shapes:
-            self.disks[s] = [f"vd{next(names)}" for _ in range(2 if s in ("md11", "md11s", "md090", "md12", "copy") else 1)]
+            self.disks[s] = [f"vd{next(names)}" for _ in range(2 if s in ("md11", "md11s", "md090", "mdauto", "mdhalf", "md12", "copy") else 1)]
             rows.append(f"{s} {' '.join(self.disks[s])}\n")
         w(f"{d}/shapes", "".join(rows))
         fix, base, cmds = [], [], []
@@ -168,7 +168,7 @@ class Judge(unittest.TestCase):
 
     def test_every_restored_case_passes(self):
         for case, shapes in (("wd-A", ("ext4", "f2fs", "swap", "pv", "luks", "auto")), ("wd-B", ("md12", "pext4", "pbtrfs")),
-                             ("wd-M", ("md11", "md090")), ("wd-C", ("code", "idle"))):
+                             ("wd-M", ("md11", "md090")), ("wd-C", ("code", "idle")), ("wd-W", ("autopath", "mdauto"))):
             with self.subTest(case):
                 self.passes(Out(os.path.join(self.t, case), case, shapes))
 
@@ -379,6 +379,23 @@ class Plans(unittest.TestCase):
     def test_ok(self):
         self.assertEqual(self.shape("md11s", ("vdc", "vdd"), rc=0)[-1], "RESULT: PASS")
         self.assertEqual(self.shape("md11s", ("vdc", "vdd"))[-1], "RESULT: FAIL (1 FAIL)")
+
+    def test_the_halves_of_an_array_that_does_not_run(self):
+        says = ["vdc: linux_raid_member is on it: this dump has linux_raid_member and not the table, nor the array, which isn't running"]
+        half = {"partition_table": None, "content": {"type": "linux_raid_member"}}
+        disks = ("vdc", "vdd")
+        self.shape("mdhalf", disks, fix=half, warnings=says, rc=0)
+        def edit(rel, change):
+            v = json.loads(text_of(f"{self.d}/{rel}"))
+            change(v)
+            w(f"{self.d}/{rel}", v)
+            return wd.judge(self.d)[0]
+        # (The fixture's second disk is a btrfs, with no word of its table.)
+        self.assertEqual(edit("src/mdhalf-fix.json", lambda v: v["storage"]["disks"][1].update(half))[-1], "RESULT: PASS")
+        lines = edit("fix/mdhalf-plan.json", lambda v: v.update(stages=[{"name": "format", "commands": [{"argv": ["mke2fs", "-F", "/dev/vdd"]}]}]))
+        self.assertEqual(lines[-1], "RESULT: FAIL (1 FAIL)")
+        self.assertTrue(any(x.startswith("FAIL mdhalf: fix: vdd: the plan makes nothing on it") for x in lines), lines)
+        self.assertEqual(edit("src/mdhalf-fix.json", lambda v: v["storage"]["disks"][0].update(content={"type": "ext4"}))[-1], "RESULT: FAIL (2 FAIL)")
 
     def test_warned_of(self):
         w1 = "vdc: btrfs is on vdc itself too, in use by nothing here"

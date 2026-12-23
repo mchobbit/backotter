@@ -8,9 +8,10 @@ use super::exec::run_with;
 use super::layout::{Layout, sample};
 use super::{EXIT_FAILED, EXIT_OK, EXIT_PLAN_PROBLEMS, Options, Parsed, parse_args, status};
 use crate::json::Value;
-use crate::sys::{FakeRunner, Sys};
+use crate::sys::{Runner, Sys};
 use crate::testutil::Tree;
 use std::cell::RefCell;
+use std::rc::Rc;
 
 /// Two backups of the machine.
 const A: &str = "3a91f0c27be845d1a6c2f9e07d4b8153c6e2a07f9d1b4c8e5f30a7b2d9c4e611";
@@ -105,6 +106,42 @@ fn opts(snap: &str, a: &[&str]) -> Options {
     }
 }
 
+/// What the archiver says when asked which snapshot a word names, or why it
+/// doesn't, and what it was asked.
+struct Says {
+    answer: Result<String, String>,
+    asked: Vec<String>,
+}
+
+/// rustic-bko, asked but for the stages' own commands (`Rescue::step`).
+struct Archiver(Rc<RefCell<Says>>);
+
+impl Runner for Archiver {
+    fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+        (prog == "/usr/sbin/rustic-bko" && args == ["--version"])
+            .then(|| "rustic 0.12.0+backotter.4\n".into())
+    }
+
+    fn run_archiver(
+        &self,
+        path: &str,
+        args: &[&str],
+        _: &[(String, String)],
+        _: bool,
+    ) -> Result<String, String> {
+        let mut says = self.0.borrow_mut();
+        says.asked.push(format!("{path} {}", args.join(" ")));
+        says.answer.clone()
+    }
+}
+
+/// `snapshots --json`'s answer for the snapshot ID, as rustic-bko prints it.
+fn listing(id: &str) -> String {
+    format!(
+        r#"[{{"group_key": {{"hostname": "deb13"}}, "snapshots": [{{"time": "2026-12-01T02:00:00Z", "paths": ["/"], "id": "{id}"}}]}}]"#
+    )
+}
+
 /// A rescue system, and vdb with the sample's table.
 struct Rescue {
     t: Tree,
@@ -118,6 +155,7 @@ struct Rescue {
     node: RefCell<Option<String>>,
     /// The command that fails, once: the first with this in it.
     fails: RefCell<Option<&'static str>>,
+    says: Rc<RefCell<Says>>,
 }
 
 impl Rescue {
@@ -185,12 +223,14 @@ impl Rescue {
         for (p, mode) in [("/k/pw", 0o600), ("/k", 0o700)] {
             std::fs::set_permissions(t.p(p), std::fs::Permissions::from_mode(mode)).unwrap();
         }
-        let runner = FakeRunner::default().with(
-            "/usr/sbin/rustic-bko --version",
-            "rustic 0.12.0+backotter.4\n",
-        );
+        // The newest backup is A.
+        let says = Rc::new(RefCell::new(Says {
+            answer: Ok(listing(A)),
+            asked: Vec::new(),
+        }));
         Self {
-            s: Sys::new(t.root(), Box::new(runner), true),
+            s: Sys::new(t.root(), Box::new(Archiver(Rc::clone(&says))), true),
+            says,
             t,
             lay: Layout::from_json(crate::json::parse(layout).unwrap()).unwrap(),
             root_at: u64::from(PARTS[2].1) * 512 + off,
@@ -287,9 +327,9 @@ impl Rescue {
                 self.rm("/mnt/bko-target/etc/fstab");
                 self.rm("/mnt/bko-target/etc/os-release");
             }
-            // (`latest` is A.)
             _ if c.archiver => {
-                let of = if w.contains(B) { "B" } else { "A" };
+                let newest = w.contains(" latest") && self.latest() == Some(B);
+                let of = if newest || w.contains(B) { "B" } else { "A" };
                 self.root
                     .borrow_mut()
                     .extend(format!("[files of {of}]").as_bytes());
@@ -299,6 +339,13 @@ impl Rescue {
             _ => {}
         }
         Ok(Vec::new())
+    }
+
+    /// The newest backup, where the archiver says.
+    fn latest(&self) -> Option<&'static str> {
+        let says = self.says.borrow();
+        let text = says.answer.as_ref().ok()?;
+        [A, B].into_iter().find(|id| text.contains(id))
     }
 
     /// A restored system in the tree.
@@ -499,25 +546,141 @@ fn a_format_that_ended_leaves_no_copy() {
     assert_eq!(r.files(), "B");
 }
 
-/// `latest` can be any backup's name, and nothing asked the repository which:
-/// it is no other one than the ID the copy was made by, nor the other way
-/// round.  Another ID is.
+/// What the archiver is asked: which snapshot `latest` is.
+const ASKED: &str = "/usr/sbin/rustic-bko -P /run/bko-holt/archiver-profile.toml --repository /srv/r --password-file /k/pw --no-progress snapshots --json latest";
+
+/// Whether RAN copied anything.
+fn copied(ran: &[String]) -> bool {
+    ran.iter().any(|w| w.starts_with("rustic-bko"))
+}
+
+/// `latest` is the backup it was when its copy began: another's ID after it is
+/// refused, as two IDs are, on an array that gives the first one's files back
+/// too, and its own ID goes on.  The same the other way round.
 #[test]
-fn latest_is_no_other_backup() {
-    // The copy fails; its own ID then.
-    let r = Rescue::plain("again-latest");
-    *r.fails.borrow_mut() = Some("rustic-bko");
-    let (code, text, _) = r.go("latest", &CLOSE);
-    assert_eq!(code, EXIT_FAILED, "{text}");
-    r.ok(A, &CLOSE);
-    // An ID, and then no --snapshot: nothing is copied again.
-    let r = Rescue::plain("again-no-snapshot");
-    r.ok(
-        A,
-        &[&ERASE[..], &["--through", "restore", "--commit"]].concat(),
-    );
-    let ran = r.ok("", &["--through", "close", "--commit"]);
-    assert!(!ran.iter().any(|w| w.starts_with("rustic-bko")), "{ran:?}");
-    let (code, text, _) = r.go(B, &["--through", "close", "--commit"]);
-    assert_eq!(code, EXIT_PLAN_PROBLEMS, "{text}");
+fn latest_is_the_backup_it_was_as_the_copy_began() {
+    let through = ["--through", "close", "--commit"];
+    for (kind, far) in [("plain", false), ("far", true)] {
+        let new = |name: &str| {
+            let name = format!("again-latest-{kind}-{name}");
+            if far {
+                Rescue::array(&name, FAR)
+            } else {
+                Rescue::plain(&name)
+            }
+        };
+        let refused = |r: &Rescue, snap: &str, not: &str| {
+            let (code, text, ran) = r.go(snap, &through);
+            assert_eq!(code, EXIT_PLAN_PROBLEMS, "{kind}: {text}");
+            assert!(
+                text.contains(&format!("began on it is of snapshot {not}, and a copy")),
+                "{kind}: {text}"
+            );
+            assert!(!copied(&ran), "{kind}: {ran:?}");
+        };
+        // `latest`, which was A; then B's ID, and A's.
+        let r = new("then-b");
+        r.ok("", &CLOSE);
+        refused(&r, B, "3a91f0c2, not b70d52e4");
+        assert_eq!(r.files(), "A", "{kind}");
+        r.ok(A, &through);
+        assert_eq!(r.files(), "A", "{kind}");
+        assert_eq!(
+            r.status(A).1.str_at(&["marks", "snapshot"]),
+            Some(A),
+            "{kind}"
+        );
+        // Asked once, and never for a run that gives an ID.
+        assert_eq!(r.says.borrow().asked, [ASKED], "{kind}");
+        // B's ID, and then `latest`, which is A; and once it's B.
+        let r = new("b-first");
+        r.ok(B, &CLOSE);
+        refused(&r, "", "b70d52e4, not latest (3a91f0c2)");
+        assert_eq!(r.files(), "B", "{kind}");
+        r.says.borrow_mut().answer = Ok(listing(B));
+        r.ok("latest", &through);
+        assert_eq!(r.files(), "B", "{kind}");
+        // `latest` twice, a newer backup made in between.
+        let r = new("newer");
+        r.ok("", &CLOSE);
+        r.says.borrow_mut().answer = Ok(listing(B));
+        refused(&r, "", "3a91f0c2, not latest (b70d52e4)");
+        assert_eq!(r.files(), "A", "{kind}");
+    }
+}
+
+/// Where the archiver doesn't say which backup `latest` is, the restore runs,
+/// and `latest` and an ID count as one backup; the run says so, whichever came
+/// first, and status too.
+#[test]
+fn what_latest_is_may_not_be_known() {
+    let through = ["--through", "close", "--commit"];
+    let odd = |s: &str| Ok(s.to_string());
+    let two = format!("[{0},{0}]", listing(A));
+    for (i, answer) in [
+        Err("/usr/sbin/rustic-bko exited 2: error: unexpected argument".to_string()),
+        odd(""),
+        odd("[]"),
+        odd("null"),
+        odd(&two),
+        odd(&listing(&A[..8])),
+        odd("ID        Time\n3a91f0c2  2026-12-01"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let why = answer.clone().err();
+        let why = why.unwrap_or("/usr/sbin/rustic-bko gave no answer bko-holt can read".into());
+        let said = |text: &str, what: &str| {
+            // On standard output, and once more at the end.
+            assert_eq!(
+                text.matches(&format!("WARNING: {what}")).count(),
+                2,
+                "{text}"
+            );
+        };
+        let r = Rescue::plain(&format!("again-unknown-{i}"));
+        r.says.borrow_mut().answer = answer;
+        let (code, text, _) = r.go("", &CLOSE);
+        assert_eq!((code, r.files().as_str()), (EXIT_OK, "A"), "{text}");
+        said(
+            &text,
+            &format!(
+                "which snapshot latest is isn't known ({why}), so a later run can't tell another backup from it; to restore another one onto the disks, wipe them first (--only partition with --erase /dev/vdb)\n"
+            ),
+        );
+        let of_latest = "this session's copy there is of snapshot latest, and whether b70d52e4 is that one isn't known (the archiver didn't say which it was as that copy began)";
+        let (code, text, ran) = r.go(B, &through);
+        assert_eq!((code, r.files().as_str()), (EXIT_OK, "A"), "{text}");
+        assert!(!copied(&ran), "{ran:?}");
+        said(&text, of_latest);
+        let r = Rescue::plain(&format!("again-unknown-after-{i}"));
+        let answer = r.says.replace(Says {
+            answer: Err(why.clone()),
+            asked: Vec::new(),
+        });
+        assert_eq!(answer.asked.len(), 0);
+        r.ok(
+            B,
+            &[&ERASE[..], &["--through", "restore", "--commit"]].concat(),
+        );
+        let of_b = format!(
+            "this session's copy there is of snapshot b70d52e4, and whether latest is that one isn't known ({why})"
+        );
+        let (text, v) = r.status("");
+        assert!(
+            text.contains(&format!("\nrestore    done           ({of_b})\n")),
+            "{text}"
+        );
+        assert_eq!(v.str_at(&["marks", "snapshot"]), Some(B));
+        let (code, text, ran) = r.go("", &through);
+        assert_eq!((code, r.files().as_str()), (EXIT_OK, "B"), "{text}");
+        assert!(!copied(&ran), "{ran:?}");
+        said(&text, &of_b);
+        // Its ID stays in the marks, so another's is still refused.
+        r.ok(&"", &["--only", "mount", "--commit"]);
+        r.ok(&"", &["--only", "restore", "--commit"]);
+        let (code, text, _) = r.go(A, &through);
+        assert_eq!(code, EXIT_PLAN_PROBLEMS, "{text}");
+    }
 }

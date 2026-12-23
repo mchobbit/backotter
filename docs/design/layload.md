@@ -176,9 +176,10 @@ or format stage removes `restore.done` as it begins: it makes anew what
 the copy is in (a text `--only format` over a finished restore; under
 `--json` that is refused, `remake_after_restore`); `format` removes
 `restore.started` as it ends.  Both marks name the
-snapshot too: a later run with another `--snapshot` neither skips the copy
-as done nor copies over it, but is refused, saying which one is there
-(holt-json.md, "The copy marks (J10)").
+snapshot too, by the ID that `latest` was as the copy began: a later run
+with another `--snapshot` neither skips the copy as done nor copies over
+it, but is refused, saying which one is there (holt-json.md, "The copy
+marks (J10)").
 A reboot clears these marks, and the rows decide as before (after one
 between `assemble` and `format`'s end, nothing tells what an md array gave
 back from what `format` made).
@@ -1126,7 +1127,8 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   environments that weren't booted come back empty, not as full copies, and
   the booted one is the bootfs (openindiana.md, FO3).
 - `--repo REPO`: the repository `restore` restores from (rustic-bko's
-  `--repository`), with `--password-file FILE` (else rustic-bko asks),
+  `--repository`), with `--password-file FILE` (else rustic-bko asks, twice
+  with `latest`: which snapshot that is, then the copy),
   `--snapshot ID` (default `latest`) and `--archiver PROGRAM` (default
   `rustic-bko`).  `restore` runs `ARCHIVER --repository REPO restore
   --numeric-id --target-metadata SNAPSHOT TARGET`, BackOtter's restore

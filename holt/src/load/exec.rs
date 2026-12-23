@@ -1478,16 +1478,17 @@ fn run_core(
                 .iter()
                 .map(move |n| format!("{} -> {}, fitted: {n}", d.disk, d.target))
         });
-    let note_texts: Vec<String> = if opts.json {
+    let scrubbed = |x: String| {
+        crate::redact::scrub_passwords(&crate::redact::scrub_recovery_keys(&x)).into_owned()
+    };
+    let mut note_texts: Vec<String> = if opts.json {
         Vec::new()
     } else {
         p.notes
             .iter()
             .map(|x| x.text.clone())
             .chain(fit_notes)
-            .map(|x| {
-                crate::redact::scrub_passwords(&crate::redact::scrub_recovery_keys(&x)).into_owned()
-            })
+            .map(scrubbed)
             .collect()
     };
     if !note_texts.is_empty() {
@@ -1708,6 +1709,7 @@ fn run_core(
         // after all where an md array made again gives back what it held:
         // asked again before anything is copied.  (In text mode: under
         // --json the plan refuses such a run, `remake_after_restore`.)
+        let mut copy_mark = String::new();
         if s == Stage::Restore {
             let copies = plan::WouldRun {
                 restore: true,
@@ -1723,6 +1725,18 @@ fn run_core(
                     "bko-holt load: nothing was copied; run --only close before --only partition\n";
                 ev.end(EXIT_PLAN_PROBLEMS, false, t0);
                 return (EXIT_PLAN_PROBLEMS, out, err);
+            }
+            let (snap, unnamed) = status::copying(&p.mapping, &p.system, opts, sys);
+            copy_mark = status::copy_mark_text(layout, &p.mapping, snap.as_deref());
+            // Said here where the plan's notes didn't.
+            let note = status::snapshot_note(&p.mapping, &p.system, &copies, opts, sys);
+            for x in note.map(|n| n.text).into_iter().chain(unnamed) {
+                let x = scrubbed(x);
+                if !note_texts.contains(&x) {
+                    out += &format!("# {x}\n");
+                    log_line(&mut log, &format!("note: {x}"));
+                    note_texts.push(x);
+                }
             }
         }
         log_line(&mut log, &format!("==== stage {}", s.name()));
@@ -1762,7 +1776,6 @@ fn run_core(
         }
         // A new tree needs its own boot stage.
         if s == Stage::Restore {
-            let mark = status::copy_mark_text(layout, &p.mapping, opts);
             let _ = std::fs::remove_file(sys.p(&status::boot_marker()));
             let _ = std::fs::remove_file(sys.p(&status::boot_started_marker()));
             // Its restored key files are new too: boot's key steps run
@@ -1770,7 +1783,7 @@ fn run_core(
             let _ = std::fs::remove_file(sys.p(&status::keys_done_marker()));
             // The copy begins: not complete until the stage's end (J10).
             let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
-            if let Err(e) = write_mark(sys, &status::restore_started_marker(), &mark) {
+            if let Err(e) = write_mark(sys, &status::restore_started_marker(), &copy_mark) {
                 if opts.json {
                     log_line(&mut log, &format!("FAILED: {e}"));
                     ev.fail(
@@ -2341,8 +2354,7 @@ fn run_core(
         // snapshots' flags, thin_restore, the atimes' capture all come
         // after the archiver) and its read-back (J10).
         if s == Stage::Restore {
-            let mark = status::copy_mark_text(layout, &p.mapping, opts);
-            if let Err(e) = write_mark(sys, &status::restore_done_marker(), &mark) {
+            if let Err(e) = write_mark(sys, &status::restore_done_marker(), &copy_mark) {
                 if opts.json {
                     log_line(&mut log, &format!("FAILED: {e}"));
                     ev.fail(
@@ -5006,7 +5018,7 @@ mod tests {
         t.file(&archiver, "");
         let lay = Layout::from_json(crate::json::parse(&l).unwrap()).unwrap();
         let m = crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping;
-        let mark = status::copy_mark_text(&lay, &m, &opts_of(&[]));
+        let mark = status::copy_mark_text(&lay, &m, Some("latest"));
         assert_eq!(mark, "layout deb13 -\ntarget vda vdb\nsnapshot latest\n");
         let a = [
             "--map",
@@ -5074,7 +5086,7 @@ mod tests {
         let mark = status::copy_mark_text(
             &lay,
             &crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping,
-            &opts_of(&[]),
+            Some("latest"),
         );
         let archiver = |l: &str| l.contains("rustic-bko -P ") && l.contains(" --repository /srv/r");
         // The copy ran; a step after it failed.
@@ -5296,7 +5308,7 @@ mod tests {
         let mark = status::copy_mark_text(
             &lay,
             &crate::load::target::prepare(&lay, &opts_of(&["--map", "vda=vdb"]), &s).mapping,
-            &opts_of(&[]),
+            Some("latest"),
         );
         let archiver = |l: &str| l.contains("rustic-bko -P ") && l.contains(" --repository /srv/r");
         let earlier = || {
@@ -10208,7 +10220,8 @@ mod tests {
             err.contains("WARNING: this run would restore nothing: "),
             "{out}{err}"
         );
-        // After this session's restore onto the disk: a resume, nothing said.
+        // After this session's restore onto the disk: a resume, nothing said
+        // of it (that nothing names the snapshot is said: load/snapid.rs).
         let m = crate::load::target::prepare(&l, &o, &s).mapping;
         t.file(
             &status::restore_started_marker(),
@@ -10217,7 +10230,7 @@ mod tests {
         let o = a(&["--commit"]);
         let (code, out, err) = run_with(&l, &o, &s, &o.stages(), &step);
         assert_eq!(code, EXIT_OK, "{out}{err}");
-        assert!(!err.contains("WARNING"), "{err}");
+        assert!(!err.contains("WARNING: nothing was restored"), "{err}");
         // Under --json the gate refuses it before any stage.
         let p = plan::check(&l, &a(&["--json", "--commit"]), &s);
         assert!(

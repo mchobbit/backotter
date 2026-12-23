@@ -143,6 +143,7 @@ codes! {
         ZfsFeaturesUnchecked => "zfs_features_unchecked",
         KernelMountUnchecked => "kernel_mount_unchecked",
         RawImagesUnchecked => "raw_images_unchecked",
+        SnapshotUnchecked => "snapshot_unchecked",
         DuplicateName => "duplicate_name",
         Bystanders => "bystanders",
         NotRestored => "not_restored",

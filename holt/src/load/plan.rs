@@ -1092,13 +1092,15 @@ fn check_listed(
         // Nothing made anew over this session's restore (J19).
         problems.extend(super::status::remake_problems(&mapping, &system, &would, sys));
         problems.extend(super::status::snapshot_problems(&mapping, &system, &would, opts, sys));
+        notes.extend(super::status::snapshot_note(&mapping, &system, &would, opts, sys));
         kept_wipe = Some(super::keptwipe::problems(layout, opts, &system, sys, &mapping, &built, &would));
         JsonFacts { plan_sha256, recorded, partition_runs: would.partition, writes: would.writes }
     });
     // Nothing copied over another snapshot's copy, in text mode either.
-    if !opts.json && super::status::other_snapshot(&mapping, opts, sys).is_some() {
+    if !opts.json && super::status::copied_snapshot(&mapping, sys).is_some() {
         let would = would_run(layout, opts, sys, &system, &mapping, &built, || super::status::rows(given, opts, sys).0);
         problems.extend(super::status::snapshot_problems(&mapping, &system, &would, opts, sys));
+        notes.extend(super::status::snapshot_note(&mapping, &system, &would, opts, sys));
     }
     // Nothing cleared under a kept LUKS2 header but what this session has
     // just emptied (load/keptwipe.rs): in text mode too, which makes no other

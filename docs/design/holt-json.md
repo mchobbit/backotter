@@ -996,11 +996,11 @@ names resolve): `status::rows`, structured.
 - `marks`: what this RAM session recorded: the partition stage's table
   records, the copy's start and complete marks (new, J10) and
   `boot.done`.  All are in RUN_DIR, so a reboot forgets them.
-  `snapshot`: the one the copy begun on these targets is of, as
-  `--snapshot` named it, whatever its layout (each backup of a machine
-  has its own); null when no copy began on them in this session, or its
-  mark, an older bko-holt's, names none.  With another `--snapshot`,
-  `restore_complete` is false.
+  `snapshot`: the one the copy begun on these targets is of, by its ID
+  (`--snapshot`'s word where the archiver didn't say which it was), whatever
+  its layout (each backup of a machine has its own); null when no copy
+  began on them in this session, or its mark, an older bko-holt's, names
+  none.  With another `--snapshot`, `restore_complete` is false.
 - `targets`: per target, `ours` (`TargetDisk::is_ours`), `same_identity`
   and `recorded`, as the plan's.  `ours` alone is no evidence of load's
   work: the source machine's own disk is "ours" too.  `resumable`
@@ -1067,7 +1067,8 @@ names resolve): `status::rows`, structured.
   skips by this same row, so a stopped or failed copy always runs again.
   Text mode's row is unchanged.  In both, with another snapshot's copy
   there, it is `partly`, why "this session's copy there is of snapshot
-  3a91f0c2".
+  3a91f0c2"; where nothing says whether it is another's (J10), `done`, why
+  says so.
 
 ### `bko-holt-events`
 
@@ -2110,6 +2111,9 @@ images but `--json` doesn't (a password variable set, or one in the repo
 URL beside `--password-file`), the document's `text` still lacks the
 listing; those documents are refused by `password_needed` or
 `repo_has_password` anyway),
+`snapshot_unchecked` (the run goes on with this session's copy, and nothing
+says whether that is of `--snapshot`'s, as one of the two is a word such as
+`latest` and the archiver didn't say which snapshot it is; J10),
 `duplicate_name` (`spec`, `mount` or `name`, `devices`, `picked`,
 `picked_by`, `link`: an fstab or crypttab tag, or udev's link of one,
 that more than one filesystem, LUKS header, swap area or partition held on
@@ -2549,8 +2553,8 @@ the rigs see nothing new.
 
 - When `restore` starts, load removes `RUN_DIR/restore.done` and writes
   `RUN_DIR/restore.started` (beside `boot.done`), naming the layout (host
-  and dump time), the targets and the snapshot (`--snapshot`'s word; the
-  other marks with "the copy marks' text" name none).  A `partition` stage
+  and dump time), the targets and the snapshot (its ID, below; the other
+  marks with "the copy marks' text" name none).  A `partition` stage
   that runs removes
   both before its first command (the disks are new again), and under
   `--json` `boot.done` too; a `format` stage that ended removes
@@ -2582,13 +2586,26 @@ the rigs see nothing new.
   make the disks anew first may still find it done: an md array made again
   gives back what it held.  So it asks again before the copy: exit 4, the
   tree mounted, nothing copied.  It is another snapshot with another path,
-  with two IDs neither of which is the start of the other, or with two
-  words that differ (`latest`, `latest~1`); one reached through
-  a copy of the repository has another ID, so it is another.  `latest` and
-  an ID go on: load never learns which one the archiver took.  Without
-  `--repo`, or with marks that name none (an older bko-holt's), the layout
-  and the targets alone decide.  After a reboot nothing says which it was:
-  bko-rescue's Resume says so (rescue-screens.md, "7. Resume offer").
+  or with two IDs neither of which is the start of the other; one reached
+  through a copy of the repository has another ID, so it is another.
+  Without `--repo`, or with marks that name none (an older bko-holt's), the
+  layout and the targets alone decide.  After a reboot nothing says which
+  it was: bko-rescue's Resume says so (rescue-screens.md, "7. Resume
+  offer").
+- `latest`, or another word (`latest~1`), is the ID the archiver gives for
+  it (`load/snapid.rs`; `snapshots --json WORD`, once a run): the marks name
+  that ID as the copy begins, and a later run compares the ID its own word
+  has by then, so a `latest` that is a newer backup by now is another
+  snapshot.  A run with an ID never asks, nor one that copies nothing.
+  Where the archiver doesn't say (it fails, an older one, an answer load
+  can't read; one that would ask for the password in a run without
+  `--commit`; a password from a pipe, read only once, which the copy needs),
+  the restore runs all the same: the mark names the word (an ID it named
+  already stays), a word and an ID count as one snapshot, as the same word
+  twice does, and two words that differ as two.  The run says so: a WARNING
+  as the copy begins, and the note `snapshot_unchecked` in a run that goes
+  on with such a copy.  So in text mode without `--password-file` the
+  archiver asks for the password twice.
 
 ### Never over the old system (J19)
 

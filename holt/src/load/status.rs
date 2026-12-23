@@ -4,9 +4,10 @@
 //! from the one before the backup: it's a mark in `RUN_DIR`, so after the rescue
 //! system reboots the stage runs again, which is harmless.
 
-use super::codes::{Problem, ProblemCode, Problems};
+use super::codes::{Note, NoteCode, Problem, ProblemCode, Problems};
 use super::commands;
 use super::layout::Layout;
+use super::snapid;
 use super::target;
 use super::{EXIT_OK, EXIT_PLAN_PROBLEMS, Options, RUN_DIR, Stage};
 use crate::json::{Obj, Value};
@@ -389,15 +390,15 @@ pub fn restore_mark_text(layout: &Layout, mapping: &target::Mapping) -> String {
     s
 }
 
-/// The copy marks' last line: the snapshot copied, as --snapshot named it.
-/// An older bko-holt's marks have none.
+/// The copy marks' last line: the snapshot copied (`copying`).  An older
+/// bko-holt's marks have none.
 const SNAPSHOT_LINE: &str = "snapshot ";
 
 /// What restore.started and restore.done hold: `restore_mark_text`, and
-/// which snapshot the disks are filled from (`other_snapshot`).
-pub fn copy_mark_text(layout: &Layout, mapping: &target::Mapping, opts: &Options) -> String {
+/// SNAP, which snapshot the disks are filled from (`other_snapshot`).
+pub fn copy_mark_text(layout: &Layout, mapping: &target::Mapping, snap: Option<&str>) -> String {
     let mark = restore_mark_text(layout, mapping);
-    format!("{mark}{SNAPSHOT_LINE}{}\n", opts.snapshot)
+    snap.map_or_else(|| mark.clone(), |s| format!("{mark}{SNAPSHOT_LINE}{s}\n"))
 }
 
 /// Whether the copy mark at PATH is this layout's on these targets,
@@ -414,38 +415,29 @@ pub(crate) fn copy_marked(
     })
 }
 
-/// Whether --snapshot's A and B may name the same snapshot, with the same
-/// path: the same words, or IDs, one the start of the other.  `latest` may
-/// be any ID's: load never learns which one the archiver took for it.
-fn same_snapshot(a: &str, b: &str) -> bool {
-    fn parts(s: &str) -> (&str, &str) {
-        let (id, path) = s.split_once(':').unwrap_or((s, ""));
-        (id, path.trim_end_matches('/'))
-    }
-    let id = |s: &str| s.bytes().all(|c| c.is_ascii_hexdigit());
-    let ((a, a_path), (b, b_path)) = (parts(a), parts(b));
-    let one = if id(a) && id(b) {
-        a.starts_with(b) || b.starts_with(a)
-    } else {
-        a == b || id(a) || id(b)
-    };
-    a_path == b_path && one
-}
-
 /// --snapshot's SNAP for a message: its ID's first 8 characters.
 fn short_snapshot(snap: &str) -> String {
     let id = snap.split(':').next().unwrap_or_default();
-    if id.len() > 8 && id.bytes().all(|c| c.is_ascii_hexdigit()) {
+    if id.len() > 8 && snapid::is_id(id) {
         format!("{}{}", &id[..8], &snap[id.len()..])
     } else {
         snap.to_string()
     }
 }
 
+/// OPTS's snapshot for a message: a word with the ID it has now.
+fn given_snapshot(opts: &Options, sys: &Sys) -> String {
+    let given = short_snapshot(&opts.snapshot);
+    match snapid::named(opts, sys) {
+        Ok(s) if s != opts.snapshot => format!("{given} ({})", short_snapshot(&s)),
+        _ => given,
+    }
+}
+
 /// The snapshot this session's copy onto these targets is of
 /// (restore.started's), whatever layout's: each backup of a machine has a
 /// layout of its own.  None: no copy began on them, or its mark names none.
-fn copied_snapshot(mapping: &target::Mapping, sys: &Sys) -> Option<String> {
+pub(crate) fn copied_snapshot(mapping: &target::Mapping, sys: &Sys) -> Option<String> {
     let begun = restore_started_on(sys);
     let text = sys.read(&restore_started_marker())?;
     let snap = text.lines().find_map(|l| l.strip_prefix(SNAPSHOT_LINE))?;
@@ -462,7 +454,59 @@ pub(crate) fn other_snapshot(
     sys: &Sys,
 ) -> Option<String> {
     opts.repo.as_ref()?;
-    copied_snapshot(mapping, sys).filter(|s| !same_snapshot(s, &opts.snapshot))
+    copied_snapshot(mapping, sys).filter(|s| snapid::same(s, opts, sys) == snapid::Same::No)
+}
+
+/// `copied_snapshot`, when nothing says whether it is the one OPTS restore,
+/// for which it counts: what to say.
+fn unsure_snapshot(mapping: &target::Mapping, opts: &Options, sys: &Sys) -> Option<String> {
+    opts.repo.as_ref()?;
+    let there = copied_snapshot(mapping, sys)?;
+    let snapid::Same::Unknown(why) = snapid::same(&there, opts, sys) else {
+        return None;
+    };
+    Some(format!(
+        "this session's copy there is of snapshot {}, and whether {} is that one isn't known ({why})",
+        short_snapshot(&there),
+        short_snapshot(&opts.snapshot)
+    ))
+}
+
+/// The snapshot a copy with OPTS that begins now is of, for the copy marks,
+/// and what to say where a later run can't tell another from it.  Its ID;
+/// where the archiver doesn't say, what the marks there name, as it counts
+/// as that one (`snapshot_note` says so), else --snapshot's word.  None
+/// without --repo: the copy is made by hand.
+pub(crate) fn copying(
+    mapping: &target::Mapping,
+    system: &target::System,
+    opts: &Options,
+    sys: &Sys,
+) -> (Option<String>, Option<String>) {
+    if opts.repo.is_none() {
+        return (None, None);
+    }
+    let named = snapid::named(opts, sys);
+    let why = match named.or_else(|why| copied_snapshot(mapping, sys).ok_or(why)) {
+        Ok(snap) => return (Some(snap), None),
+        Err(why) => why,
+    };
+    let snap = opts.snapshot.clone();
+    let said = format!(
+        "WARNING: which snapshot {snap} is isn't known ({why}), so a later run can't tell another backup from it; {}",
+        erase_first(mapping, system)
+    );
+    (Some(snap), Some(said))
+}
+
+/// How another backup goes onto MAPPING's targets after one.
+fn erase_first(mapping: &target::Mapping, system: &target::System) -> String {
+    let mut erase = String::new();
+    for (_, t) in &mapping.pairs {
+        let path = system.disk(t).map(target::TargetDisk::path);
+        erase += &format!(" --erase {}", path.unwrap_or(format!("/dev/{t}")));
+    }
+    format!("to restore another one onto the disks, wipe them first (--only partition with{erase})")
 }
 
 /// The targets restore.started names: a restore began on each in this
@@ -1052,8 +1096,9 @@ pub(crate) fn read_as<'a>(
     // thin snapshots) leaves the tree's files, and `--through` would skip
     // it as done (audit meta-3, VM M2-T2).  Another snapshot's copy is
     // neither mode's.
-    let other = other_snapshot(&mapping, opts, sys);
-    if let Some(snap) = other.filter(|_| restored && (opts.json || copy_marks)) {
+    let marked = restored && (opts.json || copy_marks);
+    let other = marked.then(|| other_snapshot(&mapping, opts, sys));
+    if let Some(snap) = other.flatten() {
         out.push((
             Stage::Restore,
             State::Partly,
@@ -1104,7 +1149,9 @@ pub(crate) fn read_as<'a>(
             } else {
                 State::Unknown
             },
-            if restored {
+            if marked {
+                unsure_snapshot(&mapping, opts, sys).unwrap_or_default()
+            } else if restored {
                 String::new()
             } else {
                 unseen.into()
@@ -1513,10 +1560,15 @@ pub(crate) fn remake_problems(
     out
 }
 
+/// Whether a run that does WOULD copies over what the disks hold: it has no
+/// partition or format stage of its own making them anew first.
+fn copies_over(would: &super::plan::WouldRun) -> bool {
+    would.restore && !would.partition && !would.remaking.contains(&Stage::Format)
+}
+
 /// Another snapshot's copy is never gone on with (`other_snapshot`), in
-/// text mode too: a run that would copy over it, with no partition or
-/// format stage of its own making the disks anew first, is refused on each
-/// target, an `other_snapshot`.  WOULD is what the run would run.
+/// text mode too: a run that would copy over it (`copies_over`) is refused
+/// on each target, an `other_snapshot`.  WOULD is what the run would run.
 pub(crate) fn snapshot_problems(
     mapping: &target::Mapping,
     system: &target::System,
@@ -1524,13 +1576,13 @@ pub(crate) fn snapshot_problems(
     opts: &Options,
     sys: &Sys,
 ) -> Vec<Problem> {
-    if !would.restore || would.partition || would.remaking.contains(&Stage::Format) {
+    if !copies_over(would) {
         return Vec::new();
     }
     let Some(snap) = other_snapshot(mapping, opts, sys) else {
         return Vec::new();
     };
-    let (of, given) = (short_snapshot(&snap), short_snapshot(&opts.snapshot));
+    let (of, given) = (short_snapshot(&snap), given_snapshot(opts, sys));
     let begun = restore_started_on(sys);
     mapping
         .pairs
@@ -1550,6 +1602,23 @@ pub(crate) fn snapshot_problems(
                 .with("given", opts.snapshot.as_str())
         })
         .collect()
+}
+
+/// Such a run's note where nothing says whether the copy it goes on with is
+/// of its own snapshot (`unsure_snapshot`).
+pub(crate) fn snapshot_note(
+    mapping: &target::Mapping,
+    system: &target::System,
+    would: &super::plan::WouldRun,
+    opts: &Options,
+    sys: &Sys,
+) -> Option<Note> {
+    let said = copies_over(would).then(|| unsure_snapshot(mapping, opts, sys))??;
+    let text = format!(
+        "WARNING: {said}, so this run takes it for that one; {}",
+        erase_first(mapping, system)
+    );
+    Some(Note::new(NoteCode::SnapshotUnchecked, text))
 }
 
 /// `load LAYOUT --only status --json` (holt-json.md, "bko-holt-status"):
@@ -1761,7 +1830,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
             format!(
                 "the copy on these disks is of another backup (snapshot {}, not {})",
                 short_snapshot(&snap),
-                short_snapshot(&opts.snapshot)
+                given_snapshot(opts, sys)
             ),
         );
     }
@@ -3224,30 +3293,11 @@ mod tests {
         );
     }
 
-    /// The same words, or one ID the start of the other, with the same path;
-    /// `latest` may be any ID's.
+    /// An ID by its first 8 characters, and a path after it.
     #[test]
-    fn a_snapshot_by_its_words_or_its_id() {
+    fn a_snapshot_in_a_message() {
         let id = "3a91f0c27be845d1a6c2f9e07d4b8153c6e2a07f9d1b4c8e5f30a7b2d9c4e611";
         let path = format!("{id}:/mnt/bko-src");
-        for (a, b, same) in [
-            ("latest", "latest", true),
-            (id, id, true),
-            (id, "3a91f0c2", true),
-            (id, &format!("{id}:/"), true),
-            (path.as_str(), "3a91f0c2:/mnt/bko-src/", true),
-            (id, "latest", true),
-            (path.as_str(), "latest:/mnt/bko-src", true),
-            (path.as_str(), "latest", false),
-            (id, "3a91f0c3", false),
-            (id, "3a91", true),
-            (id, "3a92", false),
-            (id, path.as_str(), false),
-            ("latest", "latest~1", false),
-        ] {
-            assert_eq!(same_snapshot(a, b), same, "{a} {b}");
-            assert_eq!(same_snapshot(b, a), same, "{b} {a}");
-        }
         assert_eq!(short_snapshot(id), "3a91f0c2");
         assert_eq!(short_snapshot(&path), "3a91f0c2:/mnt/bko-src");
         assert_eq!(short_snapshot("latest"), "latest");

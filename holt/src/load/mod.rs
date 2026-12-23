@@ -60,6 +60,7 @@ pub mod settle;
 pub mod shared;
 pub mod sizes;
 pub mod snapcore;
+pub(crate) mod snapid;
 pub mod status;
 pub mod steamos;
 pub mod target;
@@ -295,6 +296,9 @@ pub struct Options {
     /// Not an argument: what the snapshot holds of the raw images, once the
     /// checks listed it (load/rawlist.rs).
     pub raw_images: Option<rawlist::Listing>,
+    /// Not an argument: the ID `snapshot`'s word has, once the archiver was
+    /// asked (load/snapid.rs).
+    pub snapshot_id: snapid::Asked,
 }
 
 impl Options {
@@ -337,6 +341,7 @@ impl Options {
             expect_plan: None,
             argv: vec![],
             raw_images: None,
+            snapshot_id: snapid::Asked::default(),
         }
     }
 

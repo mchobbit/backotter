@@ -80,15 +80,13 @@ impl Listing {
     }
 }
 
-/// The archiver's listing of `/.bko-holt` in the snapshot, as JSON with
-/// sizes (with LONG, which restic does without): its arguments.
-fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
-    let dir = crate::luksfetch::BKO_DIR;
+/// The archiver's arguments before its command's: its repository, REPO.
+pub(crate) fn repo_args(opts: &Options, repo: &str) -> Vec<String> {
     let restic = super::rawvol::is_restic(&opts.archiver);
     // rustic-bko's empty profile first (archprofile.rs).
     let mut a = super::archprofile::args(&opts.archiver);
     // An sftp repository: rustic-bko's opendal:sftp (crate::sftp; its
-    // variables in `check`'s run).
+    // variables: `repo_env`).
     let (repo, _) = crate::sftp::archiver_repo(&opts.archiver, repo, opts.ssh_key.as_deref());
     a.extend([
         if restic { "--repo" } else { "--repository" }.to_string(),
@@ -97,6 +95,23 @@ fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
     if let Some(p) = &opts.password_file {
         a.extend(["--password-file".to_string(), p.clone()]);
     }
+    a
+}
+
+/// The variables it runs with then: an sftp repository's, and the thread
+/// cap, as the restore's (archcap.rs).
+pub(crate) fn repo_env(opts: &Options, repo: &str) -> Vec<(String, String)> {
+    let mut env = crate::sftp::archiver_repo(&opts.archiver, repo, opts.ssh_key.as_deref()).1;
+    env.extend(super::archcap::env(opts.archiver_threads));
+    env
+}
+
+/// The archiver's listing of `/.bko-holt` in the snapshot, as JSON with
+/// sizes (with LONG, which restic does without): its arguments.
+fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
+    let dir = crate::luksfetch::BKO_DIR;
+    let restic = super::rawvol::is_restic(&opts.archiver);
+    let mut a = repo_args(opts, repo);
     let (words, end): (&[&str], Vec<String>) = if restic {
         (
             &["ls", "--json", "--recursive"],
@@ -161,6 +176,14 @@ const PASSWORD_VARS: [&str; 6] = [
     "RESTIC_PASSWORD_COMMAND",
 ];
 
+/// Whether the archiver would ask for the password.
+pub(crate) fn asks(opts: &Options) -> bool {
+    opts.password_file.is_none()
+        && !PASSWORD_VARS
+            .iter()
+            .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()))
+}
+
 /// Whether OPTS's run may list at all: under --json not without a password
 /// file, nor a repository with its password in its URL (`password_needed`
 /// and `repo_has_password` are its problems then).
@@ -202,10 +225,7 @@ pub(crate) fn check(
         return None;
     }
     let exe = exe?;
-    let asks = opts.password_file.is_none()
-        && !PASSWORD_VARS
-            .iter()
-            .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()));
+    let asks = asks(opts);
     if asks && !opts.commit {
         notes.push(Note::new(NoteCode::RawImagesUnchecked, format!(
             "the {} raw images this layout needs weren't looked for in the backup, as the archiver would ask for the password (give --password-file); a run with --commit looks before it writes",
@@ -215,9 +235,7 @@ pub(crate) fn check(
     }
     let cell = cell?;
     let listed = cell.get_or_init(|| {
-        let mut env = crate::sftp::archiver_repo(&opts.archiver, repo, opts.ssh_key.as_deref()).1;
-        // The thread cap, as the restore's (archcap.rs).
-        env.extend(super::archcap::env(opts.archiver_threads));
+        let env = repo_env(opts, repo);
         let run = |long: bool| {
             let a = ls_argv(opts, repo, long);
             let args: Vec<&str> = a.iter().map(String::as_str).collect();

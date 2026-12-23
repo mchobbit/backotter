@@ -650,6 +650,9 @@ if [[ -s $ATTEMPT/reformat ]]; then
         check "$m is $ty now" test "$(fstype_at "$m")" = "$ty"
     done <"$ATTEMPT/reformat"
 fi
+# bs1-restore --fit-largest, onto a disk of another size: the PCT, as load's
+# plan says it fitted the layout (nothing on a disk of the source's size).
+fit=$(sed -n 's/^# .*: fitted with --fit-largest \([0-9]*\)%: .*/\1/p' "$ATTEMPT/plan.txt" 2>/dev/null | head -n 1)
 # The baseline's volumes the drive's key opened: so must it now, at the
 # restored system's boot, from its remade initramfs (a baseline older than
 # this has no unlock.txt).  But a system adopted from a drive with another
@@ -838,7 +841,7 @@ must python3 "$HERE/bs1-manifest" "$TREE" "$ATTEMPT/manifest-after.tsv"
 # seqno (a thin pool, a fit), whose LVM backup and archive may be written
 # anew (bs1-manifest's lvm_groups); any other group's must stay as it was.
 python3 "$HERE/bs1-manifest" --compare "$RUN/baseline/manifest.tsv" "$ATTEMPT/manifest-after.tsv" ${reformatted:+"$reformatted"} \
-    --lvm "$RUN/layout.json" "$ATTEMPT/after.json" 2>&1 | tee "$ATTEMPT/compare.txt" | tee -a "$LOG" | tail -n 40
+    --lvm "$RUN/layout.json" "$ATTEMPT/after.json" ${fit:+--fitted} 2>&1 | tee "$ATTEMPT/compare.txt" | tee -a "$LOG" | tail -n 40
 [[ ${PIPESTATUS[0]} -eq 0 ]] || { say "  FAIL  files differ outside what a boot changes (compare.txt)"; fails=$((fails + 1)); }
 
 # TrueNAS: the manifest leaves the middleware's database's bytes alone (a

@@ -2127,7 +2127,9 @@ class LvmBackup(unittest.TestCase):
     etc/lvm/archive"; AlmaLinux, Gentoo, Tumbleweed and Rocky on the A100
     the same, hidden by EXPECTED's etc/lvm/archive/* and etc/lvm/backup/*).
     Now a group's files may differ only where the baseline has no backup of
-    it, or the dumps (--lvm) name it: a thin pool, a fit, a seqno too small."""
+    it, or the dumps (--lvm) name it: a thin pool, a fit (--fitted: sizes that
+    changed where load fitted nothing are the restore's fault), a seqno too
+    small."""
 
     ARCHIVED = ("etc/lvm/archive/vg0_00000-1611826341.vg", "etc/lvm/archive/vg0_00001-2042281237.vg")
 
@@ -2166,7 +2168,7 @@ class LvmBackup(unittest.TestCase):
             paths.append(str(p))
         return tuple(paths)
 
-    def compare(self, change, lvm=None):
+    def compare(self, change, lvm=None, **kw):
         a, b = self.t / "a.tsv", self.t / "b.tsv"
         with mock.patch.object(M, "xattrs", lambda p: "-"):
             M.write(str(self.root), str(a))
@@ -2174,7 +2176,7 @@ class LvmBackup(unittest.TestCase):
             M.write(str(self.root), str(b))
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            rc = M.compare(str(a), str(b), lvm=lvm)
+            rc = M.compare(str(a), str(b), lvm=lvm, **kw)
         return rc, buf.getvalue()
 
     def test_drift_fails(self):
@@ -2218,13 +2220,45 @@ class LvmBackup(unittest.TestCase):
         for vg in ("vg0", "data"):
             put(self.root, f"etc/lvm/backup/{vg}", "seqno = 3\n")
         lvm = self.dumps([self.group("vg0", 3), self.group("data", 5)], [self.group("vg0", 4, pv=22548578304), self.group("data", 6)])
-        rc, out = self.compare(self.drift, lvm)
+        rc, out = self.compare(self.drift, lvm, fitted=True)
         self.assertEqual(rc, 0, out)
         self.assertIn("LVM: vg0: seqno 3 in the source's dump, 4 restored; fitted", out)
-        rc, out = self.compare(lambda: self.drift("data"), lvm)
+        self.assertNotIn("fitted nothing", out)
+        rc, out = self.compare(lambda: self.drift("data"), lvm, fitted=True)
         self.assertEqual(rc, 1, out)
         self.assertIn("changed: etc/lvm/backup/data\n", out)
         self.assertNotIn("etc/lvm/backup/vg0\n", out)
+
+    def test_other_sizes_without_a_fit_excuse_nothing(self):
+        """A PV of another size, and an LV, where the restore fitted nothing:
+        the group came back wrong, and its line says which it is."""
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+        lv = self.group("vg0", 4)
+        lv["logical_volumes"][0]["size_bytes"] -= 4194304
+        for other in (self.group("vg0", 4, pv=22548578304), lv):
+            rc, out = self.compare(self.drift, self.dumps([self.group("vg0", 3)], [other]))
+            self.assertEqual(rc, 1, out)
+            self.assertIn("changed: etc/lvm/backup/vg0\n", out)
+            self.assertIn("LVM: vg0: seqno 3 in the source's dump, 4 restored; its PV's or LVs' sizes aren't the source's, "
+                          "and the restore fitted nothing\n", out)
+            for rel in (*self.ARCHIVED, "etc/lvm/archive"):
+                p = self.root / rel
+                p.rmdir() if p.is_dir() else p.unlink()
+            put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+
+    def test_command_line_fitted(self):
+        """--fitted, bs1-verify's where load's plan says it fitted the layout."""
+        put(self.root, "etc/lvm/backup/vg0", "seqno = 3\n")
+        a, b = self.t / "a.tsv", self.t / "b.tsv"
+        lvm = self.dumps([self.group("vg0", 3)], [self.group("vg0", 4, pv=22548578304)])
+        with mock.patch.object(M, "xattrs", lambda p: "-"):
+            M.write(str(self.root), str(a))
+            self.drift()
+            M.write(str(self.root), str(b))
+        for args, want in ((["--lvm", *lvm], 1), (["--lvm", *lvm, "--fitted"], 0), (["--fitted"], 1)):
+            with mock.patch.object(sys, "argv", ["bs1-manifest", "--compare", str(a), str(b), *args]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(M.main(), want, args)
 
     def test_small_seqno(self):
         """A read-only LV's lvchange and vgcfgrestore's commit: seqno 1 lands at 2."""

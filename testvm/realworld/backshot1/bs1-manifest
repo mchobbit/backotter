@@ -5,12 +5,14 @@ bs1-manifest ROOT OUT.tsv [--layout LAYOUT]
                                      every file under ROOT, with a checksum
                                      (LAYOUT: bko-holt dump's, for SteamOS's
                                      copied-up entries, below)
-bs1-manifest --compare OLD NEW [--reformatted] [--lvm LAYOUT AFTER]
+bs1-manifest --compare OLD NEW [--reformatted] [--lvm LAYOUT AFTER] [--fitted]
                                      differences; exit 1 if any isn't expected
                                      (--reformatted: after bs1-restore --reformat;
                                      --lvm: the source's and the restored system's
                                      bko-holt dumps, for the volume groups whose
-                                     LVM backup may be written anew: lvm_groups)
+                                     LVM backup may be written anew: lvm_groups;
+                                     --fitted: load fitted the layout to a disk of
+                                     another size, bs1-restore --fit-largest)
 bs1-manifest --strict BASELINE RESTORED --layout LAYOUT [--without PATH WHY]...
                                      the restored tree before its first boot
                                      against the baseline, nothing excused; on
@@ -441,9 +443,9 @@ CLOUD_INIT_FIRST = [
 #   and got none; where one is made, it can't be told from the restore's);
 # - for a group lvm_groups names from the dumps (bs1-verify's --lvm: the
 #   source's layout.json and the restored system's after.json): one with a
-#   thin pool, one the fit changed (--fit-largest: a PV's size or extents,
-#   an LV's size), and one whose seqno is too small for load to keep, all
-#   of which load leaves above the source's seqno.
+#   thin pool, one the fit changed (a PV's size or extents, an LV's size,
+#   and only where the restore fitted: --fitted), and one whose seqno is too
+#   small for load to keep, all of which load leaves above the source's seqno.
 # The directories themselves may be added only where such a group is.
 LVM_BACKUP, LVM_ARCHIVE = "etc/lvm/backup", "etc/lvm/archive"
 LVM_ARCHIVED = re.compile(r"(.+)_[0-9]+-[0-9]+\.vg")
@@ -3587,7 +3589,7 @@ def without_btrfs_xattrs(row):
     return row[:6] + [",".join(kept) or "-"] + row[7:]
 
 
-def lvm_groups(layout_path, after_path):
+def lvm_groups(layout_path, after_path, fitted=False):
     """{VG: why load left it above the source's seqno} from the source's dump
     (LAYOUT_PATH, the run's layout.json) and the restored system's
     (AFTER_PATH, bs1-verify's after.json); and a line per group saying its
@@ -3595,7 +3597,9 @@ def lvm_groups(layout_path, after_path):
     more than once), one the fit changed (its PV's size or extents, an LV's
     size: load's Fit::vgs), and one whose source seqno is below
     vgcfgrestore's commit and close's lvchanges (read-only and
-    ACTIVATION_SKIP LVs, one each).  A dump that can't be read names none."""
+    ACTIVATION_SKIP LVs, one each).  Sizes that differ where load fitted
+    nothing (FITTED) are a restore gone wrong: they excuse nothing, and the
+    group's line says so.  A dump that can't be read names none."""
     def groups(path):
         try:
             with open(path) as f:
@@ -3618,14 +3622,16 @@ def lvm_groups(layout_path, after_path):
             flags = list(lv.get("status") or []) + list(lv.get("flags") or [])
             writes += ("ACTIVATION_SKIP" in flags) + (lv.get("status") is not None and "WRITE" not in flags)
         seq = g.get("seqno")
+        resized = bool(h) and sizes(g) != sizes(h)
         if any(s.get("type") == "thin-pool" for lv in lvs for s in lv.get("segments") or []):
             free[name] = "a thin pool"
-        elif h and sizes(g) != sizes(h):
+        elif resized and fitted:
             free[name] = "fitted"
         elif isinstance(seq, int) and seq < 1 + writes:
             free[name] = f"seqno {seq} below load's {1 + writes}"
         lines.append(f"LVM: {name}: seqno {seq} in the source's dump, {h.get('seqno', '(no such group)')} restored"
-                     + (f"; {free[name]}, so LVM may write its backup and archive anew" if name in free else ""))
+                     + (f"; {free[name]}, so LVM may write its backup and archive anew" if name in free else "")
+                     + ("; its PV's or LVs' sizes aren't the source's, and the restore fitted nothing" if resized and not fitted else ""))
     return free, lines
 
 
@@ -3651,7 +3657,7 @@ def lvm_ok(rel, label, old, new, free):
     return file_ok(rel)
 
 
-def compare(old_path, new_path, reformatted=False, lvm=None):
+def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
     unread = [(old_path, []), (new_path, [])]
     (old, odef), (new, ndef) = read(old_path, unread[0][1]), read(new_path, unread[1][1])
     if reformatted:
@@ -3771,7 +3777,7 @@ def compare(old_path, new_path, reformatted=False, lvm=None):
               f"the boot records ({' '.join(sorted(oc)) or 'none in the baseline'}) may change only in {' '.join(STEAMOS_CONF_KEYS)}; "
               f"each /etc upper root's {OVL_ORIGIN} only from naming its own lower /etc to naming it ({OVL_MARK}), and so each "
               f"copied-up entry's that the dump paired; one it didn't pair kept as it was, naming no inode as restored")
-    lvm_free, lvm_lines = lvm_groups(*lvm) if lvm else ({}, [])
+    lvm_free, lvm_lines = lvm_groups(*lvm, fitted) if lvm else ({}, [])
     for line in lvm_lines:
         print(line)
     cloud_first = (not any(p.startswith(CLOUD_INIT_INSTANCES) for p in old)
@@ -4267,15 +4273,17 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(errors="backslashreplace")
     if len(a) >= 3 and a[0] == "--compare":
-        rest, reformatted, lvm = a[3:], False, None
+        rest, reformatted, lvm, fitted = a[3:], False, None, False
         while rest:
             if rest[0] == "--reformatted":
                 reformatted, rest = True, rest[1:]
+            elif rest[0] == "--fitted":
+                fitted, rest = True, rest[1:]
             elif rest[0] == "--lvm" and len(rest) >= 3 and lvm is None:
                 lvm, rest = (rest[1], rest[2]), rest[3:]
             else:
                 sys.exit(__doc__)
-        return compare(a[1], a[2], reformatted=reformatted, lvm=lvm)
+        return compare(a[1], a[2], reformatted=reformatted, lvm=lvm, fitted=fitted)
     if len(a) >= 5 and a[0] == "--strict" and a[3] == "--layout":
         rest, without = a[5:], []
         while len(rest) >= 3 and rest[0] == "--without":

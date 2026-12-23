@@ -5702,6 +5702,22 @@ fn limine_s_command_lines_name_the_mapping_too() {
 }
 
 #[test]
+fn a_boot_filesystem_s_line_may_have_a_slash_at_its_end() {
+    // mount takes `/boot/` for /boot: the loader entry that names the
+    // mapping is there.
+    let entry = format!("title Arch\noptions rd.luks.name={L1}=cryptroot rw\n");
+    for at in ["/boot", "/boot/", "/efi/", "/boot/efi/"] {
+        let fstab = format!(
+            "/dev/mapper/cryptroot / ext4 defaults 0 1\nUUID=E1 {at} vfat defaults 0 2\nUUID=D2 /srv/data ext4 defaults 0 2\n/dev/mapper/cryptroot /srv/vol ext4 defaults 0 2\n"
+        );
+        let dir = format!("{}/.k", at.trim_matches('/'));
+        let files = [("etc/fstab", fstab.as_str()), (&dir, "")];
+        let esp = [("loader/entries/arch.conf", entry.as_str())];
+        assert_eq!(two_luks(&files, &esp), "cryptroot, luks-L2", "{at}");
+    }
+}
+
+#[test]
 fn a_root_inside_another_btrfs_root_is_its_content() {
     // An nspawn machine under the root subvolume has its own fstab and
     // os-release: still one installed system.

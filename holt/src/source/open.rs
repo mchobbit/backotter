@@ -4372,7 +4372,9 @@ impl<'a> Opener<'a> {
         let probe = self.probe_dir();
         let (mut out, mut limine) = (Vec::new(), Vec::new());
         for e in crate::mounts::parse_fstab(&fstab) {
-            if !matches!(e.file.as_str(), "/boot" | "/efi" | "/boot/efi") {
+            // mount takes `/boot/` for /boot.
+            let at = e.file.trim_end_matches('/');
+            if !matches!(at, "/boot" | "/efi" | "/boot/efi") {
                 continue;
             }
             let Some(d) = self.resolve_spec(&e.spec) else {

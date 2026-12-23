@@ -568,24 +568,30 @@ impl Terminal {
         }
     }
 
-    /// A line typed without echo.
+    /// A password typed without echo, asked for again while what is typed
+    /// can't be one (Enter alone): only the end of the input ends setup.
     fn secret(&mut self, prompt: &str) -> Result<Pw, Stop> {
-        self.put(prompt);
-        let echo = tty::Echo::off(&self.out);
-        let mut l = String::new();
-        let r = {
-            let _at = tty::Prompt::start();
-            self.input.read_line(&mut l)
-        };
-        drop(echo);
-        self.put("\n");
-        if matches!(r, Ok(0) | Err(_)) {
+        loop {
+            self.put(prompt);
+            let echo = tty::Echo::off(&self.out);
+            let mut l = String::new();
+            let r = {
+                let _at = tty::Prompt::start();
+                self.input.read_line(&mut l)
+            };
+            drop(echo);
+            self.put("\n");
+            if matches!(r, Ok(0) | Err(_)) {
+                recovery::zeroize_string(&mut l);
+                return Err(no_answer());
+            }
+            let s = l.trim_end_matches(['\n', '\r']).to_string();
             recovery::zeroize_string(&mut l);
-            return Err(no_answer());
+            match Pw::new(s) {
+                Ok(p) => return Ok(p),
+                Err(e) => self.show(&e),
+            }
         }
-        let s = l.trim_end_matches(['\n', '\r']).to_string();
-        recovery::zeroize_string(&mut l);
-        Pw::new(s).map_err(|e| Stop::new(Exit::Failed, "bad_password", e))
     }
 }
 
@@ -669,12 +675,7 @@ impl Ask for Terminal {
         self.show(&format!(
             "\nThe server's login, for {shown} (not the repository's password, which is asked for later):"
         ));
-        loop {
-            match self.secret("The login's password: ") {
-                Err(e) if e.code == "bad_password" => self.show(&e.text),
-                r => return r,
-            }
-        }
+        self.secret("The login's password: ")
     }
 
     fn login_again(&mut self, shown: &str) -> Result<bool, Stop> {
@@ -696,14 +697,7 @@ impl Ask for Terminal {
     fn new_password(&mut self) -> Result<Pw, Stop> {
         self.show("\nThe repository's password: a restore asks for it, so keep it safe.");
         loop {
-            let a = match self.secret("Password: ") {
-                Ok(p) => p,
-                Err(e) if e.code == "bad_password" => {
-                    self.show(&e.text);
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
+            let a = self.secret("Password: ")?;
             let b = self.secret("The same again: ")?;
             if a.as_str() == b.as_str() {
                 return Ok(a);
@@ -1140,6 +1134,31 @@ mod tests {
         };
         let r = ask(&mut t);
         (r, std::fs::read_to_string(&screen).unwrap())
+    }
+
+    #[test]
+    fn enter_alone_asks_for_a_password_again() {
+        type Asked = fn(&mut Terminal) -> Result<Pw, Stop>;
+        let new: Asked = Terminal::new_password;
+        let there: Asked = |t| t.password(0);
+        let login: Asked = |t| t.login_password("rest:http://m@nas/m");
+        for (what, asked, typed, again) in [
+            ("new", new, "\nblue horse\n\n\nblue horse\n", 3),
+            ("there", there, "\n\nblue horse\n", 2),
+            ("login", login, "\nblue horse\n", 1),
+        ] {
+            let (r, shown) = at_terminal(typed, asked);
+            assert_eq!(r.unwrap().as_str(), "blue horse", "{what}");
+            let n = shown.matches("an empty password\n").count();
+            assert_eq!(n, again, "{what}: {shown}");
+            // The end of the input still ends setup.
+            for typed in ["", "\n"] {
+                let (r, _) = at_terminal(typed, asked);
+                assert_eq!(r.unwrap_err().code, "no_answer", "{what}");
+            }
+        }
+        let (r, _) = at_terminal("blue horse\n\n", new);
+        assert_eq!(r.unwrap_err().code, "no_answer");
     }
 
     #[test]

@@ -379,7 +379,8 @@ refuses: see setup step 11).
    opens it (every slot has a TPM's, clevis's or security key's token),
    that the stick couldn't; and names crypttab's key file for it.
 5. The repository password, typed twice; or, when the repository exists,
-   typed once and tried.  An existing repository is adopted only when its
+   typed once and tried (Enter alone at any password's prompt is asked
+   again).  An existing repository is adopted only when its
    newest snapshot's system.json names this install ID, or the user
    confirms it is this machine's own (a restored machine's state is then
    already back); one with another machine's install ID is refused.  Kept

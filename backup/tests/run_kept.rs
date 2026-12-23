@@ -70,7 +70,7 @@ impl Host for Test {
     fn dump(&mut self, req: &bko_holt::DumpRequest) -> Result<String, bko_holt::DumpError> {
         if let Some(dir) = &req.luks.dir {
             for file in files(&self.layout) {
-                std::fs::write(std::path::Path::new(dir).join(file), HEADER).unwrap();
+                std::fs::write(Path::new(dir).join(file), HEADER).unwrap();
             }
         }
         Ok(self.layout.compact())

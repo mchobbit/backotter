@@ -2264,6 +2264,103 @@ fn mkfs_xfs_small_ones_behind_the_test_variables() {
     );
 }
 
+/// One allocation group bigger than its filesystem (`xfs_group_past_fs`,
+/// the user's decision of 2026-12-23) is made the filesystem's size:
+/// agsize= is size=, to the byte, behind fstests' variables as every XFS of
+/// one group is (mkfs.xfs 6.13.0 refuses one group without them, whatever
+/// its log: "Filesystem must have at least 2 superblocks for redundancy!").
+/// More groups than one, or none named, keep the dump's AG size (sizes.rs
+/// refuses them), and an XFS of more groups is made as before.
+#[test]
+fn mkfs_xfs_makes_one_group_bigger_than_its_filesystem_its_size() {
+    // chimera's 13 GiB root as COUNT groups of AG blocks each.
+    let xfs = |count: &str, ag: u64| {
+        crate::json::parse(&format!(
+            r#"{{"block_size":4096,"blocks":3407616,"ag_count":{count},"ag_blocks":{ag},"log_blocks":16384,"stripe_unit":0,"stripe_width":0}}"#
+        ))
+        .unwrap()
+    };
+    let env = ["env", "TEST_DIR=1", "TEST_DEV=1", "QA_CHECK_FS=xfs", "mkfs.xfs"];
+    let data = |a: &[String]| {
+        let i = a.iter().position(|w| w == "-d").expect("-d");
+        a[i + 1].clone()
+    };
+    // One group of 14 GiB: made one of the filesystem's 13 GiB, exactly.
+    let past = xfs("1", 3_670_016);
+    assert_eq!(xfs_group_past_fs(&past), Some((3_670_016, 3_407_616, 4096)));
+    let a = mkfs_xfs("/dev/x", &past, None);
+    assert_eq!(a[..5], env, "{a:?}");
+    assert_eq!(data(&a), "size=13957595136,agsize=13957595136");
+    // So it is the command of one group the filesystem's own size; a
+    // count spelled as text is the same count.
+    assert_eq!(xfs_group_past_fs(&xfs("1", 3_407_616)), None);
+    assert_eq!(mkfs_xfs("/dev/x", &xfs("1", 3_407_616), None), a);
+    assert_eq!(mkfs_xfs("/dev/x", &xfs(r#""1""#, 3_670_016), None), a);
+    // Its log elsewhere: one group still needs the variables.
+    assert_eq!(mkfs_xfs("/dev/x", &past, Some("/dev/y"))[..5], env);
+    // More groups than one, or none named: the dump's AG size, unclamped.
+    for count in ["4", "null"] {
+        let c = xfs(count, 3_670_016);
+        assert_eq!(xfs_group_past_fs(&c), None, "{count}");
+        assert_eq!(data(&mkfs_xfs("/dev/x", &c, None)), "size=13957595136,agsize=15032385536", "{count}");
+    }
+    // Its own four groups: as before, without the variables.
+    let a = mkfs_xfs("/dev/x", &xfs("4", 851_904), None);
+    assert_eq!(a[0], "mkfs.xfs", "{a:?}");
+    assert_eq!(data(&a), "size=13957595136,agsize=3489398784");
+    // agcount=1 alone (no sizes) is one group too; agcount=8 isn't.
+    let one = crate::json::parse(r#"{"block_size":4096,"ag_count":1}"#).unwrap();
+    let a = mkfs_xfs("/dev/x", &one, None);
+    assert!(a[..5] == env && data(&a) == "agcount=1", "{a:?}");
+}
+
+/// tests/fixtures/chimera-xfs-ag-past-fs.json: chimera's dump (the corpus's)
+/// with its root XFS, vda3, one 14 GiB allocation group over its 13 GiB, as
+/// a superblock whose dblocks was written smaller by hand gives it.  It is
+/// no problem; its plan makes the group the filesystem's size, with a note
+/// that names the source's 14 GiB, and is otherwise the plan of the same
+/// XFS as one group of its own size.  As four groups, or none named, it is
+/// refused as before.
+#[test]
+fn an_xfs_group_bigger_than_its_filesystem_is_made_its_size() {
+    let past = include_str!("../../../tests/fixtures/chimera-xfs-ag-past-fs.json");
+    let ag = r#""ag_blocks": 3670016"#;
+    assert_eq!(past.matches(ag).count(), 1);
+    assert!(crate::load::sizes::problems(&crate::json::parse(past).unwrap()).is_empty());
+    let b = built_from(past, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let format = text(b.stage(Stage::Format));
+    let mkfs: Vec<&str> = format.lines().filter(|l| l.contains("mkfs.xfs")).collect();
+    assert_eq!(mkfs.len(), 1, "{format}");
+    assert!(
+        mkfs[0].starts_with("env TEST_DIR=1 TEST_DEV=1 QA_CHECK_FS=xfs mkfs.xfs ")
+            && mkfs[0].contains(" -d size=13957595136,agsize=13957595136 ")
+            && mkfs[0].ends_with(" /dev/vdb3"),
+        "{}",
+        mkfs[0]
+    );
+    let note = "vda3: its XFS is one allocation group of 14 GiB (3670016 blocks) in the dump, more than the filesystem itself, 13 GiB (3407616 blocks); mkfs.xfs makes no group bigger than its filesystem, so the group is made 13 GiB: the restored XFS's ag_blocks is 3407616, not the source's 3670016";
+    assert_eq!(b.notes.iter().filter(|n| *n == note).count(), 1, "{:?}", b.notes);
+    // One group the filesystem's own size: every stage the same, and the
+    // notes but that one.
+    let own = built_from(&past.replacen(ag, r#""ag_blocks": 3407616"#, 1), &[]);
+    let all = |b: &Built| b.stages.iter().map(|(s, c)| format!("{s:?}\n{}", text(c))).collect::<String>();
+    assert_eq!(all(&own), all(&b));
+    let others: Vec<&String> = b.notes.iter().filter(|n| *n != note).collect();
+    assert_eq!(own.notes.iter().collect::<Vec<_>>(), others);
+    // Four groups (chimera's own count), or none named: refused as before.
+    for count in [r#""ag_count": 4"#, r#""ag_count": null"#] {
+        let v = crate::json::parse(&past.replacen(r#""ag_count": 1"#, count, 1)).unwrap();
+        let p = crate::load::sizes::problems(&v);
+        assert_eq!(p.len(), 1, "{count}: {p:?}");
+        assert!(
+            p[0].starts_with("vda3: the dump's xfs has ag_blocks 3670016, more than its blocks 3407616: mkfs.xfs makes no such XFS"),
+            "{count}: {}",
+            p[0]
+        );
+    }
+}
+
 /// PCLinuxOS's ESP (mkfs.vfat of dosfstools 3.0.28) has a FAT of 571
 /// sectors, 8 to a cluster, which mkfs.fat 4.2 makes 576 without `-a`;
 /// every other ESP's FAT is whole clusters, and gets no `-a`.

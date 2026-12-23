@@ -1720,6 +1720,59 @@ fn fit_largest_keeps_xfs_allocation_groups_whole() {
     assert_eq!(field(&db, "dblocks ="), (3 * GIB / 4096).to_string());
 }
 
+/// One allocation group bigger than its filesystem, as a superblock whose
+/// dblocks was written smaller by hand has it (no tool makes one: mkfs.xfs
+/// refuses an AG size past the size, and Linux's growfs won't shrink an XFS
+/// to fewer than two groups): mkfs.xfs makes one 400 MiB group behind
+/// fstests' variables, and xfs_db writes its dblocks down to 384 MiB.
+/// Load's own commands for what our probe reads of it run, and make the
+/// source's XFS but for its one group, which is the filesystem's size
+/// (commands.rs `xfs_group_past_fs`, the user's decision of 2026-12-23).
+#[test]
+fn an_xfs_group_bigger_than_its_filesystem_is_remade_its_size() {
+    use bko_holt::load::{commands::XFS_TEST_ENV, readback};
+    if need("mkfs.xfs").is_none() || need("xfs_db").is_none() {
+        return;
+    }
+    let dir = TempDir::new("rt-xfs-group");
+    let src = image(&dir, "src", 400);
+    let mut one = XFS_TEST_ENV[1..].to_vec();
+    one.extend(["mkfs.xfs", "-q", "-f", "-b", "size=4096", "-d", "agcount=1", "-l", "size=64m", "-L", "one", s(&src)]);
+    run("env", &one);
+    let blocks: u64 = 384 << 8;
+    run(
+        "xfs_db",
+        &["-x", "-c", "sb 0", "-c", &format!("write dblocks {blocks}"), s(&src)],
+    );
+    let want = probe_file(&src).first().expect("the XFS").to_json();
+    let n = |k: &str| want.get(k).and_then(Value::as_u64);
+    assert_eq!(
+        (n("ag_count"), n("ag_blocks"), n("blocks"), n("log_blocks")),
+        (Some(1), Some(400 << 8), Some(blocks), Some(16384))
+    );
+    let new = image_bytes(&dir, "new", blocks * 4096);
+    let cmds = mkfs_cmds(s(&new), &want);
+    let size = format!("size={0},agsize={0}", blocks * 4096);
+    assert!(
+        cmds.len() == 1 && cmds[0][..4] == XFS_TEST_ENV && cmds[0].contains(&size),
+        "{cmds:?}"
+    );
+    run_cmds(&cmds);
+    let db = run(
+        "xfs_db",
+        &["-r", "-c", "sb 0", "-c", "p dblocks agblocks agcount", s(&new)],
+    );
+    assert_eq!(
+        ["dblocks =", "agblocks =", "agcount ="].map(|f| field(&db, f)),
+        [blocks.to_string(), blocks.to_string(), "1".to_string()]
+    );
+    let got = probe_file(&new).first().expect("load's XFS").to_json();
+    assert_eq!(
+        readback::differences(s(&new), &want, &got),
+        Vec::<String>::new()
+    );
+}
+
 /// LUKS: the payload keeps its offset, so the filesystem inside loses what
 /// the partition lost, and cryptsetup's own header is as the source's.
 #[test]

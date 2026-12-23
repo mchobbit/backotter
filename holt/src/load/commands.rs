@@ -6635,25 +6635,55 @@ pub fn mke2fs(dev: &str, c: &Value) -> Vec<String> {
 pub const XFS_FS_MIN: u64 = 300 << 20;
 pub const XFS_LOG_MIN: u64 = 64 << 20;
 /// What a mkfs.xfs under those runs behind: fstests' variables, which
-/// mkfs.xfs reads as "a test filesystem" and so allows both.
+/// mkfs.xfs reads as "a test filesystem" and so allows both, and one
+/// allocation group too.
 pub const XFS_TEST_ENV: [&str; 4] = ["env", "TEST_DIR=1", "TEST_DEV=1", "QA_CHECK_FS=xfs"];
 
 /// The words before mkfs.xfs for the XFS C (with its log on LOGDEV, or
 /// internal): fstests' variables (`XFS_TEST_ENV`) when it is smaller than
-/// mkfs.xfs makes (300 MiB), or has an internal log under 64 MiB, which
-/// mkfs.xfs refuses ("Log size must be at least 64MB.") since xfsprogs
-/// 5.19: such a one is made as xfsprogs' own tests and Tiny Hat's persist
-/// make theirs (docs/design/tinyhat.md, "What TH1 found"), with fstests'
-/// variables set, which lift those two minimums and nothing else.  Only
-/// then: every other XFS's command is as before.
+/// mkfs.xfs makes (300 MiB), has an internal log under 64 MiB, or is one
+/// allocation group (`xfs_one_group`), which mkfs.xfs refuses ("Log size
+/// must be at least 64MB.", "Filesystem must have at least 2 superblocks
+/// for redundancy!", whatever its log; 6.13.0) since xfsprogs 5.19: such a
+/// one is made as xfsprogs' own tests and Tiny Hat's persist make theirs
+/// (docs/design/tinyhat.md, "What TH1 found"), with fstests' variables set,
+/// which lift those three refusals and nothing else.  Only then: every
+/// other XFS's command is as before.
 fn xfs_test_env(c: &Value, logdev: Option<&str>) -> Vec<String> {
     let bytes = |k: &str| num(c, k).zip(num(c, "block_size")).map(|(n, b)| n * b);
     let small_log = logdev.is_none() && bytes("log_blocks").is_some_and(|l| l < XFS_LOG_MIN);
-    if small_log || bytes("blocks").is_some_and(|d| d < XFS_FS_MIN) {
+    if small_log || bytes("blocks").is_some_and(|d| d < XFS_FS_MIN) || xfs_one_group(c) {
         XFS_TEST_ENV.iter().map(|x| (*x).to_string()).collect()
     } else {
         vec![]
     }
+}
+
+/// Whether `mkfs_xfs` gives mkfs.xfs one allocation group for the XFS C: a
+/// data size no bigger than its group, or agcount=1.
+fn xfs_one_group(c: &Value) -> bool {
+    match (num(c, "blocks"), num(c, "ag_blocks"), num(c, "block_size")) {
+        (Some(n), Some(ag), Some(_)) if n > 0 && ag > 0 => n <= ag,
+        _ => num(c, "ag_count") == Some(1),
+    }
+}
+
+/// The XFS C's one allocation group where the dump gives it as bigger than
+/// the whole filesystem (`ag_count` 1, `ag_blocks` past `blocks`): that
+/// group's blocks, the filesystem's, and the block size.  The kernel's
+/// superblock check takes it (xfs_validate_sb_common: the last group may be
+/// short, and the only one is the last), but no tool makes it: mkfs.xfs
+/// refuses a group bigger than its filesystem ("agsize too big"), and
+/// Linux's growfs won't shrink an XFS to fewer than two groups.  A
+/// superblock whose dblocks was written smaller by hand (`xfs_db -x`, `sb
+/// 0`, `write dblocks`) has it.  `mkfs_xfs` makes that group the
+/// filesystem's size, which mkfs.xfs takes: the one way the restored XFS
+/// differs from the source; the format stage says so in a note.  More
+/// groups than one, or none named, and it's refused (sizes.rs
+/// `xfs_counts`), as is one group that can't be made that size.
+pub(crate) fn xfs_group_past_fs(c: &Value) -> Option<(u64, u64, u64)> {
+    let (n, ag, b) = (num(c, "blocks")?, num(c, "ag_blocks")?, num(c, "block_size")?);
+    (num(c, "ag_count") == Some(1) && n > 0 && ag > n).then_some((ag, n, b))
 }
 
 pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
@@ -6730,6 +6760,8 @@ pub fn mkfs_xfs(dev: &str, c: &Value, logdev: Option<&str>) -> Vec<String> {
     match (num(c, "blocks"), num(c, "ag_blocks"), num(c, "block_size")) {
         (Some(n), Some(ag), Some(b)) if n > 0 && ag > 0 => {
             d.push(format!("size={}", n * b));
+            // One group bigger than the filesystem: the filesystem's size.
+            let ag = if xfs_group_past_fs(c).is_some() { n } else { ag };
             d.push(format!("agsize={}", ag * b));
         }
         _ => {
@@ -7496,6 +7528,15 @@ impl Builder<'_> {
                     // no -r rtdev=, and the mount the source's rtdev=.
                     if let Some(rt) = num(&c, "realtime_blocks").filter(|&n| n > 0) {
                         self.coded(Problem::new(ProblemCode::Unsupported, format!("{src}: its XFS has a realtime section ({rt} blocks, on a realtime device of its own): bko-holt load can't make an XFS realtime section, so it can't restore this filesystem")).with("what", "xfs_realtime"));
+                    }
+                    if let Some((ag, n, b)) = xfs_group_past_fs(&c) {
+                        let h = |n: u64| crate::report::human(n.saturating_mul(b));
+                        self.notes.push(format!(
+                            "{src}: its XFS is one allocation group of {} ({ag} blocks) in the dump, more than the filesystem itself, {} ({n} blocks); mkfs.xfs makes no group bigger than its filesystem, so the group is made {}: the restored XFS's ag_blocks is {n}, not the source's {ag}",
+                            h(ag),
+                            h(n),
+                            h(n)
+                        ));
                     }
                     out.push(Cmd {
                         argv: mkfs_xfs(&dev, &c, logdev.as_deref()),

@@ -205,7 +205,7 @@ const SPARE_BYTES: u64 = 1 << 30;
 const SPARE_PCT: u64 = 5;
 /// xfsprogs' `XFS_AG_MIN_BYTES`: mkfs.xfs refuses a size whose last allocation
 /// group is a stub smaller than this, so the fit leaves that stub out.
-const XFS_AG_MIN_BYTES: u64 = 16 << 20;
+pub(crate) const XFS_AG_MIN_BYTES: u64 = 16 << 20;
 /// The last sector an MBR partition entry can reach: both its start and its
 /// sector count are 32-bit.
 const MBR_LAST: u64 = (1 << 32) - 1;
@@ -2386,14 +2386,17 @@ impl One<'_> {
                     let rem = blocks % ag;
                     let mut ag = ag;
                     if blocks > ag && rem != 0 && rem < least {
-                        // That leaves one group, which mkfs.xfs refuses
-                        // ("at least 2 superblocks") unless it runs under
-                        // fstests' variables (`mkfs_xfs`: a filesystem under
-                        // 300 MiB or an internal log under 64 MiB).  Where
-                        // it doesn't, the whole size is kept as two groups
-                        // of about half each (a whole number of stripe
-                        // units), the last still holding the log; where it
-                        // does, the one group is made as before.
+                        // That leaves one group, which mkfs.xfs makes only
+                        // under fstests' variables ("at least 2 superblocks"
+                        // otherwise), and `mkfs_xfs` runs one group under
+                        // them.  Where the filesystem's size and log alone
+                        // wouldn't bring them (under 300 MiB, an internal
+                        // log under 64 MiB), the whole size is kept as two
+                        // groups of about half each (a whole number of
+                        // stripe units), the last still holding the log, so
+                        // that it keeps a second superblock as the source
+                        // did; where they would, the one group is made as
+                        // before.
                         let bytes = |k: &str| u(c, k).map(|n| n * bs);
                         let internal = c.get("log_internal").and_then(Value::as_bool) != Some(false);
                         let env = (blocks - rem) * bs < crate::load::commands::XFS_FS_MIN

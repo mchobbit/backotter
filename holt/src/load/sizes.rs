@@ -95,11 +95,16 @@ fn named(d: &Value) -> String {
 
 /// What mkfs.xfs isn't given for the XFS C on DEV, whatever the device's
 /// size, as said to the user: an allocation group bigger than the whole
-/// filesystem (mkfs.xfs: "agsize too big"), an internal log bigger than an
-/// allocation group (it lives in one), or a stripe width that isn't a whole
-/// number of stripe units (the kernel's "SB stripe unit/width mismatch").
-/// Each is a count of the XFS's blocks.  Sizes past 64 PiB, from_json
-/// refuses first (layout.rs `impossible_numbers`).
+/// filesystem (mkfs.xfs: "agsize too big") where there is more than one,
+/// an internal log bigger than an allocation group (it lives in one), or a
+/// stripe width that isn't a whole number of stripe units (the kernel's "SB
+/// stripe unit/width mismatch").  One group bigger than its filesystem
+/// (commands.rs `xfs_group_past_fs`) is made the filesystem's size, so it
+/// is held to what mkfs.xfs makes of a group that size: its log in it, a
+/// whole number of stripe units (mkfs.xfs rounds the group up to one, past
+/// the filesystem: "agsize too big"), and no less than mkfs.xfs's least
+/// group, 16 MiB.  Each is a count of the XFS's blocks.  Sizes past 64 PiB,
+/// from_json refuses first (layout.rs `impossible_numbers`).
 fn xfs_counts(dev: &str, c: &Value) -> Option<String> {
     if c.get("type").and_then(Value::as_str) != Some("xfs") {
         return None;
@@ -115,9 +120,24 @@ fn xfs_counts(dev: &str, c: &Value) -> Option<String> {
         (sw == 0 || sw % su != 0)
             .then(|| format!("stripe_width {sw}, which isn't a multiple of its stripe_unit {su}"))
     };
-    let what = more("ag_blocks", n("ag_blocks"), "blocks", n("blocks"))
-        .or_else(|| more("log_blocks", n("log_blocks").filter(|_| internal), "ag_blocks", n("ag_blocks")))
-        .or_else(stripes)?;
+    let what = match super::commands::xfs_group_past_fs(c) {
+        Some((ag, blocks, bs)) => {
+            let one = format!("one allocation group of ag_blocks {ag}, more than its blocks {blocks}, and those {blocks} blocks, the group load makes,");
+            more("log_blocks", n("log_blocks").filter(|_| internal), "blocks", Some(blocks))
+                .or_else(stripes)
+                .or_else(|| {
+                    let su = n("stripe_unit").filter(|su| blocks % su != 0)?;
+                    Some(format!("{one} aren't a multiple of its stripe_unit {su}"))
+                })
+                .or_else(|| {
+                    (blocks.saturating_mul(bs) < super::fit::XFS_AG_MIN_BYTES)
+                        .then(|| format!("{one} are under the 16 MiB mkfs.xfs makes a group of"))
+                })
+        }
+        None => more("ag_blocks", n("ag_blocks"), "blocks", n("blocks"))
+            .or_else(|| more("log_blocks", n("log_blocks").filter(|_| internal), "ag_blocks", n("ag_blocks")))
+            .or_else(stripes),
+    }?;
     Some(format!(
         "{dev}: the dump's xfs has {what}: mkfs.xfs makes no such XFS; the dump is damaged, or the superblock was; check the source and dump it again"
     ))
@@ -700,6 +720,65 @@ mod tests {
         }
         let ext4 = r#"{"type": "ext4", "block_size": 4096, "blocks": 4096, "ag_blocks": 9999}"#;
         assert!(problems(&dump(28 * M, ext4, "")).is_empty());
+    }
+
+    /// One allocation group bigger than its filesystem, as a superblock
+    /// whose dblocks was written smaller by hand has it, is made the
+    /// filesystem's size (commands.rs `xfs_group_past_fs`; the user's
+    /// decision of 2026-12-23), so it is no problem; more groups than one,
+    /// or none named, are refused as before.  The group load makes is held
+    /// to what mkfs.xfs makes of a group that size: the log in it, a whole
+    /// number of stripe units, 16 MiB at least.
+    #[test]
+    fn one_xfs_group_bigger_than_its_filesystem() {
+        // A 16 MiB XFS of one 32 MiB group, with KV in place of its own.
+        let xfs = |kv: &[(&str, &str)]| {
+            let mut f = vec![
+                ("block_size", "4096"),
+                ("blocks", "4096"),
+                ("ag_count", "1"),
+                ("ag_blocks", "8192"),
+                ("log_blocks", "1024"),
+                ("size_bytes", "16777216"),
+            ];
+            for &(k, v) in kv {
+                f.retain(|&(o, _)| o != k);
+                f.push((k, v));
+            }
+            let f: Vec<String> = f.iter().map(|(k, v)| format!(r#""{k}": {v}"#)).collect();
+            format!(r#"{{"type": "xfs", {}}}"#, f.join(", "))
+        };
+        for kv in [
+            &[("ag_count", r#""1""#)][..],
+            &[],
+            &[("stripe_unit", "16"), ("stripe_width", "32")],
+            &[("log_internal", "false"), ("log_blocks", "8000")],
+            // One group of exactly the filesystem.
+            &[("ag_blocks", "4096")],
+        ] {
+            assert!(problems(&dump(28 * M, &xfs(kv), "")).is_empty(), "{kv:?}");
+        }
+        let group = "one allocation group of ag_blocks 8192, more than its blocks";
+        for (kv, what) in [
+            (&[("ag_count", "2")][..], "ag_blocks 8192, more than its blocks 4096".to_string()),
+            (&[("ag_count", "null")], "ag_blocks 8192, more than its blocks 4096".into()),
+            (&[("log_blocks", "4097")], "log_blocks 4097, more than its blocks 4096".into()),
+            (
+                &[("blocks", "4100"), ("size_bytes", "16793600"), ("stripe_unit", "16"), ("stripe_width", "32")],
+                format!("{group} 4100, and those 4100 blocks, the group load makes, aren't a multiple of its stripe_unit 16"),
+            ),
+            (
+                &[("blocks", "4095"), ("size_bytes", "16773120")],
+                format!("{group} 4095, and those 4095 blocks, the group load makes, are under the 16 MiB mkfs.xfs makes a group of"),
+            ),
+            // A stripe width the stripe unit doesn't divide, as before.
+            (&[("stripe_unit", "16"), ("stripe_width", "24")], "stripe_width 24, which isn't a multiple of its stripe_unit 16".into()),
+        ] {
+            let p = problems(&dump(28 * M, &xfs(kv), ""));
+            assert_eq!(p.len(), 1, "{kv:?}: {p:?}");
+            assert_eq!(p[0].str_field("dev"), Some("vda1"));
+            assert!(p[0].starts_with(&format!("vda1: the dump's xfs has {what}: mkfs.xfs makes no such XFS")), "{}", p[0]);
+        }
     }
 
     /// A volume group whose sizes load can't work with: a thin LV without

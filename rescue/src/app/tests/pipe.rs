@@ -358,6 +358,106 @@ fn why_no_disk_will_do_is_told_of_every_disk() {
     assert_eq!(read_to_the_end(&mut Dialog::message(&d), 0), flat(text), "on the full screen");
 }
 
+/// Resume's choices come after its disks, however many those are: which
+/// backup Go on is for, or why there is none, and that Start again erases
+/// them all.
+#[test]
+fn resume_tells_its_choices_after_every_disk() {
+    let why = "a reason of bko-holt's, as long as one is taken ".repeat(6);
+    for (n, go_on) in [(0, true), (40, true), (0, false), (40, false)] {
+        let resume = |ui: &mut dyn Ui| {
+            let mut t = restore_t("app-rec-closed", false);
+            let there = script(&[
+                &to_disks(),
+                &[
+                    B(B_DONE),
+                    P,
+                    P,
+                    Secrets(vec![b"for md1".to_vec()]),
+                    P,
+                    Reply::Quit,
+                ],
+            ]);
+            assert_eq!(t.app.run(&mut Full(Scripted::new(there))), Exit::Quit);
+            let one = t
+                .app
+                .plan
+                .as_ref()
+                .unwrap()
+                .candidate("vdb")
+                .unwrap()
+                .clone();
+            for i in 0..n {
+                let (model, serial, _) = another_own_disk(i);
+                let node = format!("sdx{i}");
+                t.app
+                    .map
+                    .push((node.clone(), node.clone(), format!("/dev/{node}")));
+                t.app
+                    .plan
+                    .as_mut()
+                    .unwrap()
+                    .candidates
+                    .push(crate::app::plan::Disk {
+                        node,
+                        model: Some(model),
+                        serial: Some(serial),
+                        ..one.clone()
+                    });
+            }
+            let st = t.app.status.as_mut().unwrap();
+            if !go_on {
+                (st.go_on, st.why_not) = (false, vec![why.clone(); 4]);
+            }
+            t.app.resume_screen(ui);
+        };
+        let mut pipe = Pipe::new(gui(vec![Reply::Quit], Asked::default()));
+        resume(&mut pipe);
+        let m = pipe
+            .wire
+            .messages()
+            .into_iter()
+            .rev()
+            .find(|m| m.get_str("type") == Some("message"))
+            .unwrap();
+        let text = m.get_str("text").unwrap();
+        for (name, serial, _) in (0..n).map(another_own_disk) {
+            assert!(
+                text.lines()
+                    .any(|l| l.contains(&name) && l.ends_with(&serial)),
+                "{name} of {n}: {text}"
+            );
+        }
+        let choices = if go_on {
+            s::resume_choices_unsure("22 Nov 2026 02:00 UTC+01:00")
+        } else {
+            "Start again erases everything on these disks first.  Review comes next and asks for the serials.".into()
+        };
+        assert!(text.ends_with(&choices), "{n} more disks: {text}");
+
+        let mut plain = Plain::new(FakeLine::typed(""), Lines::Utf8);
+        resume(&mut plain);
+        assert!(
+            flat(&plain.into_line().out).contains(&flat(&choices)),
+            "{n} more disks, in plain mode"
+        );
+
+        let mut d = Message::new(
+            Chrome::ours(s::SCR_RESUME, s::RESUME_TITLE),
+            Clean::text(text, usize::MAX),
+        );
+        d.buttons = vec![
+            Button::other(s::BTN_START_AGAIN, None, B_TRY),
+            Button::back(),
+        ];
+        assert_eq!(
+            read_to_the_end(&mut Dialog::message(&d), 0),
+            flat(text),
+            "{n} more disks on the full screen"
+        );
+    }
+}
+
 /// Review's plan of app-lovelace with a problem bko-holt tells at length:
 /// more than is taken of it.
 fn a_long_problem(_: usize, doc: String) -> String {

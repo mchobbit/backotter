@@ -536,18 +536,26 @@ impl App {
         }
         text.push_str("\n\n");
         let mut m;
+        // The choices come after the disks: room for every one's line.
+        let room = cap::PROBLEM * (1 + self.map.len());
         if st.go_on {
             // The copy deletes nothing: over another backup's it would
             // leave both backups' files there.
             let sure = st.makes_anew() || (st.snapshot.is_some() && st.snapshot == self.snap_arg());
             text.push_str(&if sure { s::RESUME_CHOICES.to_string() } else { s::resume_choices_unsure(&self.snap_when().0) });
-            m = Message::new(Chrome::ours(s::SCR_RESUME, s::RESUME_TITLE), Clean::text(&text, cap::PROBLEM));
+            m = Message::new(
+                Chrome::ours(s::SCR_RESUME, s::RESUME_TITLE),
+                Clean::text(&text, room),
+            );
             m.buttons = vec![Button::other(s::BTN_GO_ON, None, B_GO_ON), Button::other(s::BTN_START_AGAIN, None, B_START_AGAIN), Button::back()];
             m.focus = if sure { 0 } else { 2 };
         } else {
             let why: Vec<String> = st.why_not.iter().take(4).map(|w| Clean::line(w, cap::LINE).as_str().to_string()).collect();
             text.push_str(&s::resume_only_again(&why.join("; ")));
-            m = Message::new(Chrome::ours(s::SCR_RESUME, s::RESUME_TITLE), Clean::text(&text, cap::PROBLEM));
+            m = Message::new(
+                Chrome::ours(s::SCR_RESUME, s::RESUME_TITLE),
+                Clean::text(&text, room),
+            );
             m.buttons = vec![Button::other(s::BTN_START_AGAIN, None, B_START_AGAIN), Button::back()];
         }
         m.chrome.keys = Some(o(s::RESUME_KEYS));

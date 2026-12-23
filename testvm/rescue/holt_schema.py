@@ -450,6 +450,8 @@ EVENTS = {
                        # open question 5: the dry run's restore, its figures.
                        "would_restore": Opt(Obj({"files": I_, "dirs": I_, "bytes": I_, "size": S_, "ran": INT, "not_run": INT}))}),
     "stopping": Obj({"signal": STR}),
+    # RT14 (Haiku): NEXT, a stage after partition, waits for a restart.
+    "restart_needed": Obj({"stage": Const("partition"), "next": Enum(*STAGES[1:]), "why": STR}),
     # open question 25: the boot stage's key steps are done and bko-holt's
     # keys wiped; right after that wipe's cmd_done, its n.
     "keys_done": Obj({"stage": Const("boot"), "n": INT}),
@@ -596,6 +598,7 @@ def check_stream(lines, where):
     commit = None       # start's
     done_n = None       # the n of the last cmd_done, while nothing came after it
     keys_done = False
+    restart = False     # restart_needed came: only end, exit 6, after it
     for i, (n, e) in enumerate(evs):
         at = "%s:%d" % (where, n)
         if not isinstance(e, dict) or not isinstance(e.get("event"), str):
@@ -604,6 +607,9 @@ def check_stream(lines, where):
         name = e["event"]
         if ended:
             errs.append("%s: %s after end" % (at, name))
+            continue
+        if restart and name != "end":
+            errs.append("%s: %s after restart_needed, when nothing runs" % (at, name))
             continue
         if i == 0 and name != "start":
             errs.append("%s: %s first, not start" % (at, name))
@@ -665,7 +671,19 @@ def check_stream(lines, where):
             continue
         if name == "stopping":
             continue
+        if name == "restart_needed":
+            if open_stage is not None:
+                errs.append("%s: restart_needed while %s is still going" % (at, open_stage))
+            if commit is False:
+                errs.append("%s: restart_needed in a run that doesn't commit" % at)
+            # The first stage it doesn't skip: each before it ran or was skipped.
+            if e["next"] in seen or (stages is not None and (e["next"] not in stages or set(stages[:stages.index(e["next"])]) - seen)):
+                errs.append("%s: restart_needed before %s, not the stage this run comes to next" % (at, e["next"]))
+            restart = True
+            continue
         if name == "end":
+            if (e["exit"] == 6) != restart:
+                errs.append("%s: end %d %s restart_needed" % (at, e["exit"], "after" if restart else "without"))
             if pending is not None:
                 errs.append("%s: end with command %d of %s still running" % (at, pending, open_stage))
             if problems and e["exit"] != 4:

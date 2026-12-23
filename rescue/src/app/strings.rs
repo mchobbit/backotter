@@ -1174,7 +1174,9 @@ pub fn not_touched(what: &str) -> String {
 }
 pub const THIS_STICK: &str = "this stick";
 pub const NOTHING_ELSE: &str = "no other disk";
-pub const NOTHING_CHANGED: &str = "Nothing has been changed on any disk yet.  Back is safe.";
+/// Review's last line.  An earlier run may have changed the disks (Resume,
+/// a failed run's fix), so it says nothing of what was.
+pub const NOTHING_CHANGED: &str = "No disk is changed before you go on from here.  Back is safe.";
 pub fn shrinks(m: &str, pct: &str, old: &str, new: &str, decided: bool) -> String {
     match (m, decided) {
         (_, true) => format!("{m} shrinks by {pct} %, from {old} to {new}, as you chose."),

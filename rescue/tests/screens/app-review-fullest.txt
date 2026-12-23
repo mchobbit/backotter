@@ -17,7 +17,7 @@
   │ The WDC WD20EFRX-68EUZN0 is lovelace's own /srv disk: anything saved on  │  
   │ it after 22 Nov 2026 is lost.                                            │  
   │ Not touched: this stick.  No problems found.                             │  
-  │ Nothing has been changed on any disk yet.  Back is safe.                 │  
+  │ No disk is changed before you go on from here.  Back is safe.            │  
   │                                                                          │  
   │                 < Restore >    < Commands >    < Back >                  │  
   └──────────────────────────────────────────────────────────────────────────┘  
@@ -71,7 +71,7 @@ s 0;40
   | The WDC WD20EFRX-68EUZN0 is lovelace's own /srv disk: anything saved on  |  
   | it after 22 Nov 2026 is lost.                                            |  
   | Not touched: this stick.  No problems found.                             |  
-  | Nothing has been changed on any disk yet.  Back is safe.                 |  
+  | No disk is changed before you go on from here.  Back is safe.            |  
   |                                                                          |  
   |                 < Restore >    < Commands >    < Back >                  |  
   +--------------------------------------------------------------------------+  

@@ -3460,7 +3460,7 @@ fn review_at_its_fullest() {
     let mut ui = Shots::new(Vec::new());
     ui.shot("fullest", Dialog::review(&r, &[]));
     let screen = ui.text("fullest", 0);
-    for want in ["50026B7782A1F3C4 [      ]", "2318E6F3A9C1     [      ]", "WD-WCC4M5XK7HPL  [      ]", "shrinks by 4.3 %", "Nothing has been changed on any disk yet."] {
+    for want in ["50026B7782A1F3C4 [      ]", "2318E6F3A9C1     [      ]", "WD-WCC4M5XK7HPL  [      ]", "shrinks by 4.3 %", "No disk is changed before you go on from here."] {
         assert!(screen.contains(want), "{want}: {screen}");
     }
     ui.golden("fullest", 0, "review-fullest");

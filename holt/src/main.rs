@@ -530,6 +530,16 @@ fn dump(args: &[String]) -> ExitCode {
         eprint!("{}", report_hint());
         return ExitCode::from(3);
     }
+    // A zfs that failed or hung: load refuses this layout, and who runs dump
+    // hears it now, not at the restore.  Written with exit 0 all the same.
+    // (A layout with `restore_refused` is a dump that says its warnings.)
+    if let Some(e) = report
+        .str_at(&["storage", "zfs", "tools", "error"])
+        .filter(|_| report.get("restore_refused").is_none())
+    {
+        // A closed standard error is no failure.
+        let _ = writeln!(std::io::stderr(), "bko-holt dump: warning: {e}");
+    }
     let mut out = std::io::stdout().lock();
     if let Err(e) = out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
         print::keep(e); // told by main

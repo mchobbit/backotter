@@ -13374,7 +13374,6 @@ fn a_single_disk_beside_a_group_stays_its_own_vdev() {
 /// reserves the whole volume.  It must be made with -s, or with
 /// refreservation=none.
 #[test]
-#[ignore = "cmds-6: a sparse zvol is made with a reservation"]
 fn a_sparse_zvol_is_made_sparse() {
     let create = |v: &Value| {
         let b = built_from(&v.compact(), &[]);
@@ -13896,7 +13895,6 @@ fn lvm_devices_file_is_the_restored_one_after_a_boot_stage_run_again() {
 /// GRUB's boot.img and core in both MBRs).  The partition stage blanks disk
 /// 2's MBR: it must get boot code again, or a note must say it gets none.
 #[test]
-#[ignore = "cmds2-6: judged intended; the test wants a note (or deletion)"]
 fn a_mirror_disk_that_held_grub_but_debconf_omits_is_not_left_blank_unsaid() {
     let j = zfsmirror_json();
     let both = r#""grub-pc/install_devices": "/dev/vda, /dev/vdb""#;
@@ -15467,7 +15465,6 @@ fn audit_zfs1_only_the_booted_be_is_mounted_at_the_root() {
 /// no ancestor of it.  It comes back encrypted (or the plan is refused),
 /// never as a plain dataset that the restore writes in clear.
 #[test]
-#[ignore = "zfs-2: an encrypted clone is restored in clear"]
 fn audit_zfs2_a_clone_of_an_encrypted_dataset() {
     let mut v = zfs_corpus_json("debian13-zfs");
     add_dataset(
@@ -15511,7 +15508,6 @@ fn audit_zfs2_a_clone_of_an_encrypted_dataset() {
 /// refreservation at its default, none, so `zfs get -s local` doesn't list
 /// it.  It comes back sparse: made with -s or refreservation=none.
 #[test]
-#[ignore = "zfs-4: a sparse volume is made with a reservation"]
 fn audit_zfs4_a_sparse_zvol_stays_sparse() {
     let zvol = "rpool/data/vm-100-disk-0";
     let mut v = zfs_corpus_json("proxmox9");
@@ -15796,70 +15792,567 @@ fn a_passphrase_keyslot_beside_a_crypttab_key_file_is_not_dropped_silently() {
     );
 }
 
-/// crypto-3: the keyslot a new passphrase gets.  GRUB reading / through the
-/// container needs a PBKDF2 one (the source's GRUB opened it by its second,
-/// argon2id first); and a cheap PBKDF2 key-file slot listed first mustn't
-/// set a typed passphrase's cost.
-#[test]
-#[ignore = "crypto-3: GRUB-opened LUKS2 gets a keyslot GRUB cannot open"]
-fn a_new_passphrases_keyslot_takes_a_pbkdf_that_fits_its_use() {
-    const PBKDF2: &str = r#"{"id": "1", "type": "luks2", "key_bits": 512, "kdf": "pbkdf2", "kdf_hash": "sha256", "kdf_iterations": 2000000}"#;
-    let layout = |slots: &str, key: Option<&str>, grub: bool| {
-        let t = swapped(
-            &sample::luks_keyfile(),
-            r#""label": null, "version": "2"}, "x""#,
-            &format!(r#""label": null, "version": "2", "keyslots": [{slots}], "tokens": []}}, "x""#),
-        );
-        // / holds /boot: no file system of its own for it.
-        let t = swapped(
-            &t,
-            r#",
+/// A LUKS2 root (holding /boot) with keyslots SLOTS, crypttab's key file
+/// KEY (or none: a typed passphrase).  GRUB: the version of the source's
+/// grub2-common ("" for none recorded), with GRUB_ENABLE_CRYPTODISK=y; None
+/// when GRUB doesn't read /boot through it.
+fn grub_luks_layout(slots: &str, key: Option<&str>, grub: Option<&str>) -> String {
+    let t = swapped(
+        &sample::luks_keyfile(),
+        r#""label": null, "version": "2"}, "x""#,
+        &format!(r#""label": null, "version": "2", "keyslots": [{slots}], "tokens": []}}, "x""#),
+    );
+    // / holds /boot: no file system of its own for it.
+    let t = swapped(
+        &t,
+        r#",
       {"spec": "UUID=0b0e2c6e-1111-4222-8333-444455556666", "file": "/boot", "type": "ext4", "options": "defaults", "freq": 0, "passno": 2, "resolves_to": "vda1"}"#,
-            "",
-        );
-        let t = swapped(
-            &t,
-            r#""mounts": []"#,
-            r#""mounts": [{"target": "/", "source": "/dev/mapper/cryptroot", "device": "dm-1", "fstype": "btrfs", "size_bytes": 14178844672, "used_bytes": 2147483648}]"#,
-        );
-        let t = match key {
-            Some(_) => t,
-            None => swapped(&t, r#""key_file": "/etc/keys/root.key""#, r#""key_file": null"#),
-        };
-        if grub {
-            swapped(
-                &t,
-                r#""grub": {"debconf""#,
-                r#""grub": {"default_grub": {"GRUB_ENABLE_CRYPTODISK": "y"}, "debconf""#,
-            )
-        } else {
-            t
-        }
+        "",
+    );
+    let t = swapped(
+        &t,
+        r#""mounts": []"#,
+        r#""mounts": [{"target": "/", "source": "/dev/mapper/cryptroot", "device": "dm-1", "fstype": "btrfs", "size_bytes": 14178844672, "used_bytes": 2147483648}]"#,
+    );
+    let t = match key {
+        Some(_) => t,
+        None => swapped(&t, r#""key_file": "/etc/keys/root.key""#, r#""key_file": null"#),
     };
-    let passphrase = |b: &Built| {
-        let c = typed_keyslots(b, "/dev/vdb3");
-        assert_eq!(c.len(), 1, "{}", every_command(b));
-        c[0].shell()
+    let packages = match grub {
+        None => return t,
+        Some("") => String::new(),
+        Some(v) => format!(r#""packages": {{"grub2-common": "{v}"}}, "#),
     };
+    swapped(
+        &t,
+        r#""grub": {"debconf""#,
+        &format!(r#"{packages}"grub": {{"default_grub": {{"GRUB_ENABLE_CRYPTODISK": "y"}}, "debconf""#),
+    )
+}
+
+/// GRUB's versions: Debian 13's, which opens PBKDF2 keyslots only, and
+/// Ubuntu 26.04's, which opens argon2 ones too.
+const GRUB_212: Option<&str> = Some("2.12-9+deb13u4");
+const GRUB_214: Option<&str> = Some("2.14-2ubuntu2.1");
+
+const PBKDF2_SLOT1: &str = r#"{"id": "1", "type": "luks2", "key_bits": 512, "kdf": "pbkdf2", "kdf_hash": "sha256", "kdf_iterations": 2000000}"#;
+
+/// The one command that sets a typed passphrase on the test root's
+/// container (`typed_keyslots`).
+fn root_passphrase(b: &Built) -> String {
+    let c = typed_keyslots(b, "/dev/vdb3");
+    assert_eq!(c.len(), 1, "{}", every_command(b));
+    c[0].shell()
+}
+
+/// crypto-3: GRUB reading /boot through the container needs a PBKDF2
+/// keyslot for the new passphrase (the source's GRUB opened it by its
+/// second, argon2id first): the cost of the strongest untokened PBKDF2 one
+/// (the user's decision, 2026-12-21); with none, PBKDF2 benchmarked, and a
+/// note.  Without GRUB, the first untokened keyslot's, as before (A29).
+/// GRUB 2.12 throughout, which opens no argon2 keyslot.
+#[test]
+fn a_new_passphrases_keyslot_takes_a_pbkdf_that_fits_its_use() {
     let mut wrong = Vec::new();
-    let grub_slots = format!("{ARGON2_SLOT0}, {PBKDF2}");
+    let weak = PBKDF2_SLOT1
+        .replace(r#""id": "1""#, r#""id": "2""#)
+        .replace("2000000", "500000");
+    let grub_slots = format!("{ARGON2_SLOT0}, {weak}, {PBKDF2_SLOT1}");
     for (what, key) in [("key file", Some("/etc/keys/root.key")), ("typed", None)] {
-        let b = built_from(&layout(&grub_slots, key, true), &[]);
-        let c = passphrase(&b);
-        if !c.contains("--pbkdf=pbkdf2") && b.problems.is_empty() {
+        let b = built_from(&grub_luks_layout(&grub_slots, key, GRUB_212), &[]);
+        let c = root_passphrase(&b);
+        let strongest = ["--pbkdf=pbkdf2 ", "--pbkdf-force-iterations=2000000 ", "--hash=sha256 "];
+        if !strongest.iter().all(|x| c.contains(x)) && b.problems.is_empty() {
             wrong.push(format!("GRUB's passphrase ({what}), no problem: {c}"));
         }
     }
-    let cheap = PBKDF2
+    // No PBKDF2 keyslot: PBKDF2 still, benchmarked, and a note.
+    let b = built_from(&grub_luks_layout(ARGON2_SLOT0, None, GRUB_212), &[]);
+    let c = root_passphrase(&b);
+    if !c.contains("--pbkdf=pbkdf2 ") || c.contains("--pbkdf-force-iterations") || c.contains("argon2") {
+        wrong.push(format!("GRUB's passphrase, no PBKDF2 keyslot: {c}"));
+    }
+    if !b.notes.iter().any(|n| n.contains("no PBKDF2 keyslot")) {
+        wrong.push(format!("no note: {:?}", b.notes));
+    }
+    // GRUB not reading it: the first untokened keyslot's, as before.
+    let b = built_from(&grub_luks_layout(&grub_slots, None, None), &[]);
+    let c = root_passphrase(&b);
+    if !c.contains("--pbkdf=argon2id ") {
+        wrong.push(format!("not GRUB's: {c}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The LuksPbkdf notes of B.
+fn pbkdf_notes(b: &Built) -> Vec<String> {
+    b.coded_notes().iter().filter(|n| n.code == NoteCode::LuksPbkdf).map(|n| n.text.clone()).collect()
+}
+
+/// A LUKS2 keyslot ID as a dump gives it: argon2id at COST KiB of memory,
+/// or PBKDF2 sha256 at COST iterations.
+fn keyslot(id: u32, kdf: &str, cost: u64) -> String {
+    let c = match kdf {
+        "pbkdf2" => format!(r#""kdf_hash": "sha256", "kdf_iterations": {cost}"#),
+        _ => format!(r#""kdf_time": 4, "kdf_memory": {cost}, "kdf_cpus": 4"#),
+    };
+    format!(r#"{{"id": "{id}", "type": "luks2", "key_bits": 512, "kdf": "{kdf}", {c}}}"#)
+}
+
+/// JSON with crypttab's options for the test root OPTIONS.
+fn with_tab_options(json: &str, options: &[&str]) -> String {
+    let mut v = crate::json::parse(json).unwrap();
+    v.at_mut(&["storage", "crypttab", "0"])
+        .unwrap()
+        .put("options", Value::Arr(options.iter().map(|o| Value::from(*o)).collect()));
+    v.compact()
+}
+
+/// What the new passphrase's keyslot of the test root gets from GRUB's
+/// passphrase choice: PBKDF2 sha256 at Some(iterations), or None when they
+/// are benchmarked; the notes are LuksPbkdf's.  Panics on any other cost.
+fn grub_passphrase_cost(b: &Built) -> (Option<u64>, Vec<String>) {
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    let c = root_passphrase(b);
+    assert!(c.contains("--pbkdf=pbkdf2 ") && !c.contains("argon2"), "{c}");
+    let n = c
+        .split(' ')
+        .find_map(|w| w.strip_prefix("--pbkdf-force-iterations="))
+        .map(|n| n.parse().unwrap());
+    // (Benchmarked, sha256 is said only where the source's hashes differ.)
+    assert!(c.contains("--hash=sha256 ") || (n.is_none() && !c.contains("--hash=")), "{c}");
+    (n, pbkdf_notes(b))
+}
+
+/// crypto-3 with a GRUB that may open argon2 keyslots (2.14 on, or its
+/// version not in the dump): with an argon2 keyslot no token names beside
+/// PBKDF2 ones, the passphrase's own may be the argon2 one and the PBKDF2
+/// ones key files' at any cost, so none is copied: PBKDF2 benchmarked here,
+/// and a note says why.  58d3a190's review (F-R1: debian13-hostile-l2
+/// without its slot 2) and 2918d3ef8's: crypttab's key file alone; a second
+/// key file beside it; a key file crypttab doesn't name.  The key file's
+/// own keyslot keeps its cost.
+#[test]
+fn a_grub_that_opens_argon2_leaves_mixed_keyslots_costs_alone() {
+    let argon = keyslot(0, "argon2id", 262_144);
+    let tab = Some("/etc/keys/root.key");
+    let mut wrong = Vec::new();
+    for grub in [GRUB_214, Some("")] {
+        for (what, slots, key, named) in [
+            ("one key file", vec![keyslot(1, "pbkdf2", 100_000)], tab, "keyslot 1 (PBKDF2)"),
+            // The stronger is the key file's, or an old key file's cheap one.
+            (
+                "two key files",
+                vec![keyslot(1, "pbkdf2", 100_000), keyslot(2, "pbkdf2", 1000)],
+                tab,
+                "keyslots 1, 2 (PBKDF2)",
+            ),
+            // The initramfs's own (/etc/cryptsetup-keys.d, rd.luks.key=).
+            ("no key file crypttab names", vec![keyslot(1, "pbkdf2", 1000)], None, "keyslot 1 (PBKDF2)"),
+        ] {
+            let slots = format!("{argon}, {}", slots.join(", "));
+            let b = built_from(&grub_luks_layout(&slots, key, grub), &[]);
+            let (cost, notes) = grub_passphrase_cost(&b);
+            let grub_said = if grub == Some("") { "GRUB (its version isn't in the dump) may open argon2" } else { "GRUB (2.14-2ubuntu2.1) may open argon2" };
+            if cost.is_some()
+                || notes.len() != 1
+                || !["keyslot 0 (argon2)", named, grub_said, "benchmarked here"].iter().all(|x| notes[0].contains(x))
+            {
+                wrong.push(format!("{what}, GRUB {grub:?}: {cost:?}, {notes:?}"));
+            }
+            if key.is_none() {
+                continue;
+            }
+            // The key file's own keyslot (the boot stage's), and the
+            // passphrase given instead of asked for.
+            let boot = boot_key_adds(&b).join("\n");
+            if !boot.contains(&format!("luksAddKey --key-file={RUN_DIR}/keys/cryptroot --pbkdf=pbkdf2 --pbkdf-force-iterations=100000 ")) {
+                wrong.push(format!("{what}, GRUB {grub:?}: the key file's keyslot\n{boot}"));
+            }
+            let b = built_from(&grub_luks_layout(&slots, key, grub), &["--key-file", "cryptroot=/k/pw"]);
+            let f = luks_format_of(&b).join(" ");
+            if !(f.contains("--key-file=/k/pw") && f.contains("--pbkdf=pbkdf2") && !f.contains("--pbkdf-force-iterations"))
+                || pbkdf_notes(&b).len() != 1
+            {
+                wrong.push(format!("{what}, GRUB {grub:?}, given: {f}, {:?}", pbkdf_notes(&b)));
+            }
+        }
+        // PBKDF2 alone: GRUB's passphrase opened one of them.
+        let two = format!("{}, {}", keyslot(0, "pbkdf2", 400_000), keyslot(1, "pbkdf2", 100_000));
+        let got = grub_passphrase_cost(&built_from(&grub_luks_layout(&two, tab, grub), &[]));
+        if got != (Some(400_000), vec![]) {
+            wrong.push(format!("PBKDF2 alone, GRUB {grub:?}: {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// crypto-3 with a GRUB before 2.14, which opens no argon2 keyslot: the
+/// passphrase it asked for opened a PBKDF2 one, so a lone one is copied and
+/// no note written, though a key file's keyslot isn't known (2918d3ef8's
+/// review: slot 0 the passphrase's, slot 1 crypttab's key file's, argon2id
+/// as cryptsetup's luksAddKey makes it); of more, the strongest, as before
+/// (debian13-hostile-l2, whose GRUB is this one: its slot 2).
+#[test]
+fn a_grub_before_2_14_opened_a_pbkdf2_keyslot() {
+    let tab = Some("/etc/keys/root.key");
+    let l2 = format!("{}, {}, {}", keyslot(0, "argon2id", 262_144), keyslot(1, "pbkdf2", 100_000), keyslot(2, "pbkdf2", 400_000));
+    for (what, slots, key) in [
+        ("the key file's argon2id", format!("{}, {}", keyslot(0, "pbkdf2", 400_000), keyslot(1, "argon2id", 1_048_576)), tab),
+        ("the argon2id one first", format!("{}, {}", keyslot(0, "argon2id", 1_048_576), keyslot(1, "pbkdf2", 400_000)), None),
+        ("l2", l2, tab),
+    ] {
+        let b = built_from(&grub_luks_layout(&slots, key, GRUB_212), &[]);
+        assert_eq!(grub_passphrase_cost(&b), (Some(400_000), vec![]), "{what}");
+    }
+}
+
+/// crypttab's `key-slot=1` says which keyslot its key file opens, so that
+/// one isn't GRUB's passphrase's: the other's cost is copied, and no note is
+/// written, whatever kind the key file's is; with no PBKDF2 one left, PBKDF2
+/// benchmarked, and a note that says so.  With both kinds left and a GRUB
+/// that may open argon2 keyslots, nothing is copied, and the note names those
+/// left alone.  The one keyslot of a container is copied still.
+#[test]
+fn crypttab_key_slot_places_a_grub_containers_keys() {
+    let tab = Some("/etc/keys/root.key");
+    let (pass, argon) = (keyslot(0, "pbkdf2", 500_000), keyslot(0, "argon2id", 262_144));
+    for grub in [GRUB_212, GRUB_214, Some("")] {
+        let cost = |slots: &[&str], key, options: &[&str]| {
+            let t = with_tab_options(&grub_luks_layout(&slots.join(", "), key, grub), options);
+            grub_passphrase_cost(&built_from(&t, &[]))
+        };
+        let pinned = ["luks", "key-slot=1"];
+        assert_eq!(cost(&[&pass, &keyslot(1, "argon2id", 1_048_576)], tab, &pinned), (Some(500_000), vec![]), "{grub:?}");
+        assert_eq!(cost(&[&pass, &keyslot(1, "pbkdf2", 100_000)], tab, &pinned), (Some(500_000), vec![]), "{grub:?}");
+        let (n, notes) = cost(&[&argon, &keyslot(1, "pbkdf2", 1000)], tab, &pinned);
+        assert!(n.is_none() && notes.len() == 1 && notes[0].contains("no PBKDF2 keyslot of the passphrase's") && !notes[0].contains("doesn't say"), "{grub:?}: {n:?}, {notes:?}");
+        assert_eq!(cost(&[&keyslot(1, "pbkdf2", 400_000)], tab, &pinned), (Some(400_000), vec![]), "{grub:?}");
+        let (n, notes) = cost(&[&argon, &keyslot(1, "pbkdf2", 1000), &keyslot(2, "pbkdf2", 400_000)], tab, &pinned);
+        if grub == GRUB_212 {
+            assert_eq!((n, notes), (Some(400_000), vec![]));
+        } else {
+            assert!(n.is_none() && notes.len() == 1 && notes[0].contains("keyslot 0 (argon2), and keyslot 2 (PBKDF2)"), "{grub:?}: {n:?}, {notes:?}");
+        }
+    }
+}
+
+/// `key-slot=1` with no key file in crypttab isn't the typed passphrase's
+/// keyslot for that (2fce673ca's review, K1): systemd tries
+/// /etc/cryptsetup-keys.d/NAME.key in it by itself, and Debian passes it to
+/// a keyscript's key.  A GRUB that may open argon2 keyslots, with an argon2
+/// one beside it: PBKDF2 benchmarked, however many iterations keyslot 1 has,
+/// and a note.  An earlier GRUB's passphrase did open a PBKDF2 one.
+#[test]
+fn a_key_slot_without_a_key_file_isnt_taken_for_the_typed_passphrases() {
+    for options in [&["luks", "key-slot=1"][..], &["luks", "keyscript=/usr/local/sbin/usbkey", "keyslot=1"]] {
+        for iterations in [1000, 400_000] {
+            let slots = format!("{}, {}", keyslot(0, "argon2id", 1_048_576), keyslot(1, "pbkdf2", iterations));
+            let cost = |grub| grub_passphrase_cost(&built_from(&with_tab_options(&grub_luks_layout(&slots, None, grub), options), &[]));
+            for grub in [GRUB_214, Some("")] {
+                let (n, notes) = cost(grub);
+                assert!(
+                    n.is_none()
+                        && notes.len() == 1
+                        && ["keyslot 0 (argon2)", "keyslot 1 (PBKDF2)", "benchmarked here"].iter().all(|x| notes[0].contains(x)),
+                    "{options:?}, GRUB {grub:?}: {n:?}, {notes:?}"
+                );
+            }
+            assert_eq!(cost(GRUB_212), (Some(iterations), vec![]), "{options:?}");
+        }
+    }
+}
+
+/// A key file the dump found opening the container (`content.key_files`,
+/// where crypttab gives none), with its keyslot: left out of the choice, so
+/// no PBKDF2 keyslot of the passphrase's is left; with none, the choice is
+/// as without the record.  The argon2 one a key file's: the PBKDF2 one is
+/// the passphrase's, and its cost is copied, whatever GRUB opens.
+#[test]
+fn a_recorded_key_files_keyslot_isnt_a_grub_passphrases() {
+    let two = format!("{}, {}", keyslot(0, "argon2id", 262_144), keyslot(1, "pbkdf2", 100_000));
+    for (grub, slot, cost, says) in [
+        (GRUB_212, "1", None, "no PBKDF2 keyslot of the passphrase's"),
+        (GRUB_214, "1", None, "no PBKDF2 keyslot of the passphrase's"),
+        (GRUB_212, "0", Some(100_000), ""),
+        (GRUB_214, "0", Some(100_000), ""),
+        (GRUB_212, "null", Some(100_000), ""),
+        (GRUB_214, "null", None, "keyslot 1 (PBKDF2)"),
+    ] {
+        let mut v = crate::json::parse(&grub_luks_layout(&two, None, grub)).unwrap();
+        v.at_mut(&["storage", "disks", "0", "partitions", "2", "content"])
+            .unwrap()
+            .put("key_files", crate::json::parse(&format!(r#"[{{"key_file": "/crypto_keyfile.bin", "slot": {slot}}}]"#)).unwrap());
+        let (n, notes) = grub_passphrase_cost(&built_from(&v.compact(), &[]));
+        assert_eq!((n, notes.len()), (cost, usize::from(cost.is_none())), "{grub:?}, slot {slot}: {notes:?}");
+        assert!(notes.iter().all(|x| x.contains(says)), "{grub:?}, slot {slot}: {notes:?}");
+    }
+}
+
+/// PBKDF2 keyslots of several hashes, where the key file's isn't known
+/// (58d3a190c's review, K2): the strongest one's sha512 may be a key file's,
+/// and GRUB not open the new passphrase's keyslot by it.  Neither its hash
+/// nor any iterations are copied, whatever GRUB's version, a `key-slot=`
+/// with no key file in crypttab or the volume key digest's hash: PBKDF2
+/// benchmarked with sha256, and a note that says why.  The key file's own
+/// keyslot keeps the source's cost.  With one hash only, that one is copied.
+#[test]
+fn pbkdf2_keyslots_of_several_hashes_lend_a_grub_passphrase_none() {
+    let sha512 = |k: String| k.replace(r#""sha256""#, r#""sha512""#);
+    let tab = Some("/etc/keys/root.key");
+    let (pass, file) = (keyslot(0, "pbkdf2", 400_000), sha512(keyslot(1, "pbkdf2", 2_000_000)));
+    let two = format!("{pass}, {file}");
+    let mut wrong = Vec::new();
+    for grub in [GRUB_212, GRUB_214, Some("")] {
+        for digest in ["sha256", "sha512"] {
+            for (key, options) in [(tab, &["luks"][..]), (None, &["luks"]), (None, &["luks", "key-slot=1"])] {
+                let t = swapped(
+                    &with_tab_options(&grub_luks_layout(&two, key, grub), options),
+                    r#""tokens":[]"#,
+                    &format!(r#""tokens":[],"digest_hashes":["{digest}"]"#),
+                );
+                let b = built_from(&t, &[]);
+                let (cost, c, notes) = (grub_passphrase_cost(&b).0, root_passphrase(&b), pbkdf_notes(&b));
+                if cost.is_some()
+                    || c.contains("sha512")
+                    || notes.len() != 1
+                    || !["(keyslot 0 sha256, keyslot 1 sha512)", "gets PBKDF2 with sha256", "benchmarked here"].iter().all(|x| notes[0].contains(x))
+                    || notes[0].contains("argon2")
+                {
+                    wrong.push(format!("GRUB {grub:?}, digest {digest}, {key:?} {options:?}: {c}\n{notes:?}"));
+                }
+            }
+        }
+        // The key file's own keyslot, in the boot stage.
+        let b = built_from(&with_tab_options(&grub_luks_layout(&two, tab, grub), &["luks", "key-slot=1"]), &[]);
+        let boot = boot_key_adds(&b).join("\n");
+        if !boot.contains("--pbkdf=pbkdf2 --pbkdf-force-iterations=2000000 --hash=sha512") {
+            wrong.push(format!("GRUB {grub:?}: the key file's keyslot\n{boot}"));
+        }
+        // One hash, GRUB's passphrase's whichever it opened: copied.
+        let one = format!("{}, {file}", sha512(pass.clone()));
+        let b = built_from(&grub_luks_layout(&one, tab, grub), &[]);
+        let c = root_passphrase(&b);
+        if !(c.contains("--pbkdf-force-iterations=2000000 --hash=sha512 ") && pbkdf_notes(&b).is_empty()) {
+            wrong.push(format!("GRUB {grub:?}, sha512 alone: {c}"));
+        }
+    }
+    // An argon2 keyslot beside them, which GRUB 2.14 may open: both said.
+    let three = format!("{two}, {}", keyslot(2, "argon2id", 262_144));
+    for (grub, argon2) in [(GRUB_212, false), (GRUB_214, true)] {
+        let (cost, notes) = grub_passphrase_cost(&built_from(&grub_luks_layout(&three, tab, grub), &[]));
+        let said = notes.len() == 1 && notes[0].contains("keyslot 1 sha512") && notes[0].contains("keyslot 2 (argon2)") == argon2;
+        if cost.is_some() || !said {
+            wrong.push(format!("three, GRUB {grub:?}: {cost:?} {notes:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Where the dump (`content.key_files`) or crypttab (its key file and
+/// `key-slot=`) says which keyslot is the key file's, its hash and kind put
+/// the passphrase's in no doubt (8aa4dbe21's review, finding 2): the other
+/// PBKDF2 keyslot's hash and iterations are copied with no note, whatever
+/// GRUB's version, and the key file's own keyslot keeps its own.
+#[test]
+fn a_placed_key_files_keyslot_puts_a_grub_passphrases_in_no_doubt() {
+    let mut wrong = Vec::new();
+    let sha512 = keyslot(1, "pbkdf2", 1000).replace(r#""sha256""#, r#""sha512""#);
+    for (file, its) in [
+        (sha512, ["--pbkdf=pbkdf2", "--pbkdf-force-iterations=1000", "--hash=sha512"]),
+        (keyslot(1, "argon2id", 1_048_576), ["--pbkdf=argon2id", "--pbkdf-memory=1048576", "--pbkdf-force-iterations=4"]),
+    ] {
+        let slots = format!("{}, {file}", keyslot(0, "pbkdf2", 400_000));
+        for grub in [GRUB_212, GRUB_214, Some("")] {
+            let pinned = with_tab_options(&grub_luks_layout(&slots, Some("/etc/keys/root.key"), grub), &["luks", "key-slot=1"]);
+            let mut recorded = crate::json::parse(&grub_luks_layout(&slots, None, grub)).unwrap();
+            recorded
+                .at_mut(&["storage", "disks", "0", "partitions", "2", "content"])
+                .unwrap()
+                .put("key_files", crate::json::parse(r#"[{"key_file": "/crypto_keyfile.bin", "slot": 1}]"#).unwrap());
+            for (what, t) in [("crypttab", pinned), ("the dump", recorded.compact())] {
+                let b = built_from(&t, &[]);
+                let got = grub_passphrase_cost(&b);
+                if got != (Some(400_000), vec![]) {
+                    wrong.push(format!("{what}, GRUB {grub:?}, {its:?}: {got:?}"));
+                }
+                let boot = boot_key_adds(&b).join("\n");
+                if !its.iter().all(|o| boot.contains(&format!("{o} "))) {
+                    wrong.push(format!("{what}, GRUB {grub:?}: the key file's keyslot isn't at {its:?}\n{boot}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A key file can hold the typed passphrase itself, so its keyslot, left out
+/// as the dump or crypttab says, may be GRUB's passphrase's still (8aa4dbe21's
+/// review, finding 3).  With more iterations in it than in the strongest
+/// PBKDF2 one left, that one may be another key's: nothing is copied, and a
+/// note says why, whatever GRUB's version.  sha256, when the two differ in
+/// hash.  With as many or fewer, the one left is copied, no note.
+#[test]
+fn a_key_files_stronger_keyslot_leaves_the_cost_of_a_weaker_one_alone() {
+    let sha512 = |k: String| k.replace(r#""sha256""#, r#""sha512""#);
+    let p = |i, n| keyslot(i, "pbkdf2", n);
+    let more = |a: &str, b: &str| vec![format!("{a}, left out as a key file's"), format!("has more iterations than {b}, the most of the others"), "benchmarked here".into()];
+    let first = more("keyslot 0 (400000 iterations)", "keyslot 1 (1000 iterations)");
+    let mixed = [&first[..], &["(keyslot 0 sha512, keyslot 1 sha256)".into(), "gets PBKDF2 with sha256".into()]].concat();
+    let mut wrong = Vec::new();
+    // (the keyslots, the key file's in 0; what is copied; what a note says)
+    for (slots, cost, says) in [
+        (vec![p(0, 400_000), p(1, 1000)], None, first),
+        (vec![sha512(p(0, 400_000)), p(1, 1000)], None, mixed),
+        (
+            vec![p(0, 400_000), p(1, 1000), p(2, 399_999)],
+            None,
+            more("keyslot 0 (400000 iterations)", "keyslot 2 (399999 iterations)"),
+        ),
+        (vec![p(0, 400_000), p(1, 1000), p(2, 400_000)], Some(400_000), vec![]),
+        (vec![p(0, 1000), p(1, 400_000)], Some(400_000), vec![]),
+        (vec![sha512(p(0, 1000)), p(1, 400_000)], Some(400_000), vec![]),
+    ] {
+        let slots = slots.join(", ");
+        for grub in [GRUB_212, GRUB_214, Some("")] {
+            let pinned = with_tab_options(&grub_luks_layout(&slots, Some("/etc/keys/root.key"), grub), &["luks", "key-slot=0"]);
+            let mut recorded = crate::json::parse(&grub_luks_layout(&slots, None, grub)).unwrap();
+            recorded
+                .at_mut(&["storage", "disks", "0", "partitions", "2", "content"])
+                .unwrap()
+                .put("key_files", crate::json::parse(r#"[{"key_file": "/crypto_keyfile.bin", "slot": 0}]"#).unwrap());
+            for (what, t) in [("crypttab", pinned), ("the dump", recorded.compact())] {
+                let (got, notes) = grub_passphrase_cost(&built_from(&t, &[]));
+                if got != cost || notes.len() != usize::from(cost.is_none()) || !says.iter().all(|x| notes[0].contains(x)) {
+                    wrong.push(format!("{what}, GRUB {grub:?}, {slots}: {got:?}, {notes:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// `luks_grub_passphrase_keyslot`: the strongest PBKDF2 keyslot; with a GRUB
+/// that may open argon2 ones, none beside an argon2 one (both kinds' ids).
+/// Tokens' and reencrypt keyslots aren't the passphrase's, nor one left out
+/// of the view as a key file's, of either kind, unless it is a PBKDF2 one
+/// with more iterations.
+#[test]
+fn luks_grub_passphrase_keyslot_leaves_pbkdf2_beside_argon2_to_doubt() {
+    let c = |slots: &[&String], tokens: &str| {
+        let slots: Vec<&str> = slots.iter().map(|s| s.as_str()).collect();
+        crate::json::parse(&format!(r#"{{"keyslots": [{}], "tokens": [{tokens}]}}"#, slots.join(", "))).unwrap()
+    };
+    let id_of = |c: &Value, view: &Value, argon2| {
+        luks_grub_passphrase_keyslot(c, view, argon2)
+            .map(|k| k.get_str("id").map(str::to_string))
+            .map_err(|d| (d.argon2.join(" "), d.pbkdf2.join(" ")))
+    };
+    let id = |c: Value, argon2| id_of(&c, &c, argon2);
+    let one = |i: &str| Ok(Some(i.to_string()));
+    let doubt = |a: &str, p: &str| Err((a.to_string(), p.to_string()));
+    let (a0, p1, p2) = (keyslot(0, "argon2id", 262_144), keyslot(1, "pbkdf2", 100_000), keyslot(2, "pbkdf2", 400_000));
+    let i0 = keyslot(0, "argon2i", 262_144);
+    assert_eq!(id(c(&[&a0, &p1], ""), false), one("1"));
+    assert_eq!(id(c(&[&a0, &p1], ""), true), doubt("0", "1"));
+    assert_eq!(id(c(&[&i0, &p1], ""), true), doubt("0", "1"));
+    assert_eq!(id(c(&[&a0, &p1, &p2], ""), true), doubt("0", "1 2"));
+    assert_eq!(id(c(&[&a0, &p1, &p2], ""), false), one("2"));
+    // One of them left out as a key file's: the argon2 one, no doubt; a
+    // weaker PBKDF2 one, the others' as if it weren't there; a stronger, none
+    // is copied, unless the others are in doubt without it.
+    let all = c(&[&a0, &p1, &p2], "");
+    assert_eq!(id_of(&all, &c(&[&p1, &p2], ""), true), one("2"));
+    assert_eq!(id_of(&all, &c(&[&a0, &p2], ""), false), one("2"));
+    assert_eq!(id_of(&all, &c(&[&a0, &p2], ""), true), doubt("0", "2"));
+    assert_eq!(id_of(&all, &c(&[&a0, &p1], ""), false), doubt("", "1 2"));
+    assert_eq!(id_of(&all, &c(&[&a0, &p1], ""), true), doubt("0", "1"));
+    assert_eq!(id_of(&all, &c(&[&a0], ""), true), Ok(None));
+    // One kind alone: no doubt.  The first of two as strong.
+    assert_eq!(id(c(&[&p2, &p1], ""), true), one("2"));
+    assert_eq!(id(c(&[&p1, &keyslot(3, "pbkdf2", 100_000)], ""), true), one("1"));
+    assert_eq!(id(c(&[&a0], ""), true), Ok(None));
+    assert_eq!(id(c(&[&a0], ""), false), Ok(None));
+    // A token's keyslot (of either kind) isn't the passphrase's.
+    let tpm = |i: u32| format!(r#"{{"id": "0", "type": "systemd-tpm2", "keyslots": ["{i}"]}}"#);
+    assert_eq!(id(c(&[&a0, &p1, &p2], &tpm(2)), true), doubt("0", "1"));
+    assert_eq!(id(c(&[&a0, &p1, &p2], &tpm(0)), true), one("2"));
+    // A reencrypt keyslot is no passphrase's: not counted.
+    let re = r#"{"id": "3", "type": "reencrypt", "kdf": "pbkdf2", "kdf_iterations": 900000}"#.to_string();
+    assert_eq!(id(c(&[&a0, &p1, &re], ""), true), doubt("0", "1"));
+    assert_eq!(id(c(&[&a0, &p1, &re], ""), false), one("1"));
+    // Several hashes among the PBKDF2 ones the passphrase may have opened:
+    // none, a stronger one left out as a key file's too.  Not a token's, nor
+    // a reencrypt one's (its hash isn't recorded here), nor a weaker one's
+    // left out.
+    let s2 = keyslot(2, "pbkdf2", 400_000).replace("sha256", "sha512");
+    let two = c(&[&a0, &p1, &s2], "");
+    let hashes = |view: &Value| luks_grub_passphrase_keyslot(&two, view, false).map_err(|d| (d.argon2, d.hashes, d.stronger));
+    let words = || vec!["keyslot 1 sha256".to_string(), "keyslot 2 sha512".to_string()];
+    assert_eq!(hashes(&two), Err((vec![], words(), vec![])));
+    assert_eq!(hashes(&c(&[&a0, &p1], "")), Err((vec![], words(), vec!["keyslot 2 (400000 iterations)".to_string()])));
+    assert_eq!(id_of(&two, &c(&[&a0, &s2], ""), false), one("2"));
+    assert_eq!(id(c(&[&a0, &p1, &s2], &tpm(2)), false), one("1"));
+}
+
+/// Whether GRUB may open argon2 keyslots: from 2.14 on (2.13, its
+/// development version, may), by the version of a package that is GRUB's
+/// own, or LoaderInfo's when that is later; unknown, it may, a LoaderInfo
+/// alone telling nothing of an earlier one (a patched build says it too).
+#[test]
+fn grubs_version_says_whether_it_opens_argon2() {
+    let two = format!("{}, {}", keyslot(0, "argon2id", 262_144), keyslot(1, "pbkdf2", 100_000));
+    let copied = |packages: &str, info: Option<&str>| {
+        let mut v = crate::json::parse(&grub_luks_layout(&two, None, Some(""))).unwrap();
+        let boot = v.at_mut(&["boot"]).unwrap();
+        boot.put("packages", crate::json::parse(packages).unwrap());
+        if let Some(i) = info {
+            let efi = format!(r#"{{"loader_interface": {{"loader_info": "{i}"}}}}"#);
+            boot.put("efi", crate::json::parse(&efi).unwrap());
+        }
+        let (n, notes) = grub_passphrase_cost(&built_from(&v.compact(), &[]));
+        assert_eq!(notes.len(), usize::from(n.is_none()), "{packages} {info:?}: {notes:?}");
+        n == Some(100_000)
+    };
+    for (old, packages, info) in [
+        (true, r#"{"grub2-common": "2.12-9+deb13u4", "grub-efi-amd64-signed": "1+2.12+9+deb13u4"}"#, None),
+        (true, r#"{"grub-pc": "2.06-13+deb12u2"}"#, None),
+        (true, r#"{"grub": "2:2.12-3"}"#, Some("GRUB 2.12")),
+        (true, r#"{"grub": "2.12_2"}"#, Some("rEFInd 0.14.2")),
+        (true, r#"{"grub2-tools": "2.12-66.fc44"}"#, None),
+        (false, r#"{"grub2-common": "2.14-160100.3.3"}"#, None),
+        (false, r#"{"grub": "2:2.16-1"}"#, None),
+        (false, r#"{"grub-common": "2.13-1"}"#, None),
+        (false, r#"{"grub": "r1234.abcdef-1"}"#, None),
+        // The ESP's GRUB is newer than the package.
+        (false, r#"{"grub": "2:2.12-3"}"#, Some("GRUB 2.14")),
+        // No package whose version is GRUB's own.
+        (false, r#"{"anduinos-grub": "2.0.5+repack1-2+resolute"}"#, None),
+        (false, r#"{"grub-btrfs": "4.14-1", "grub-efi-amd64-signed": "1+2.12+9+deb13u4"}"#, None),
+        (false, "{}", None),
+        (false, "{}", Some("GRUB 2.12")),
+    ] {
+        assert_eq!(copied(packages, info), old, "{packages} {info:?}");
+    }
+}
+
+/// crypto-3's other half (rank 10, A29 concern 3): a cheap PBKDF2 key-file
+/// keyslot listed first sets a typed passphrase's cost when GRUB doesn't
+/// read the container.  The user kept the first untokened keyslot's cost
+/// for those (2026-12-21).
+#[test]
+#[ignore = "crypto-3 rank 10 narrowing not taken: the user kept the first untokened keyslot for containers GRUB doesn't read"]
+fn a_typed_passphrase_doesnt_take_a_cheap_first_keyslots_cost() {
+    let cheap = PBKDF2_SLOT1
         .replace(r#""id": "1""#, r#""id": "0""#)
         .replace("2000000", "1000");
     let slow = ARGON2_SLOT0.replace(r#""id": "0""#, r#""id": "1""#);
-    let b = built_from(&layout(&format!("{cheap}, {slow}"), None, false), &[]);
-    let c = passphrase(&b);
-    if c.contains("--pbkdf-force-iterations=1000 ") {
-        wrong.push(format!("a typed passphrase at 1000 PBKDF2 iterations: {c}"));
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+    let b = built_from(&grub_luks_layout(&format!("{cheap}, {slow}"), None, None), &[]);
+    let c = root_passphrase(&b);
+    assert!(
+        !c.contains("--pbkdf-force-iterations=1000 "),
+        "a typed passphrase at 1000 PBKDF2 iterations: {c}"
+    );
 }
 
 /// crypto-5: crypttab's `key-slot=` has cryptsetup try that slot alone, so
@@ -18949,14 +19442,33 @@ fn an_unread_container_grub_opens_gets_pbkdf2() {
             .map(str::to_string)
             .collect();
         assert_eq!(slots.len(), pbkdf2, "{what}: {}", every_command(&b));
+        // The unread branch alone adds it: once a line, and with no
+        // crypto-3 note (that one says no PBKDF2 keyslot was found, and
+        // none was read).
+        for l in &slots {
+            assert_eq!(l.matches("--pbkdf=pbkdf2").count(), 1, "{what}: {l}");
+        }
+        let pbkdf_notes: Vec<String> =
+            b.coded_notes().iter().filter(|n| n.code == NoteCode::LuksPbkdf).map(|n| n.text.clone()).collect();
+        assert_eq!(pbkdf_notes.len(), 0, "{what}: {pbkdf_notes:?}");
         let (p, n) = luks_unread_of(&b);
         assert!(p.is_empty(), "{what}: {p:?}");
         assert_eq!(n[0].text.contains("GRUB before 2.14 opens no other"), pbkdf2 > 0, "{what}: {}", n[0].text);
     }
-    // Its metadata read, the source's own PBKDF, as ever.
+    // Its metadata read, GRUB reading /boot through it: PBKDF2 (crypto-3),
+    // this source having no PBKDF2 keyslot to take the cost of, so
+    // benchmarked here, with the one crypto-3 note; the rest as the
+    // source's own.  /boot outside it: the source's own PBKDF, as ever.
     let mut read = v.clone();
     read.at_mut(&["storage", "mounts"]).unwrap().as_array_mut().unwrap().retain(|m| m.get_str("target") != Some("/boot"));
-    assert_eq!(luks_format_of(&built_from(&read.compact(), &[])), luks_format_of(&built_from(&v.compact(), &[])));
+    let (grub, outside) = (built_from(&read.compact(), &[]), built_from(&v.compact(), &[]));
+    let split = |b: &Built| -> (Vec<String>, Vec<String>) { luks_format_of(b).into_iter().partition(|a| a.starts_with("--pbkdf")) };
+    let ((gp, grest), (op, orest)) = (split(&grub), split(&outside));
+    assert_eq!(gp, ["--pbkdf=pbkdf2"], "{:?}", luks_format_of(&grub));
+    assert_eq!(grest, orest);
+    assert!(op.contains(&"--pbkdf=argon2id".to_string()), "{op:?}");
+    let pbkdf_notes = |b: &Built| b.coded_notes().iter().filter(|n| n.code == NoteCode::LuksPbkdf).count();
+    assert_eq!((pbkdf_notes(&grub), pbkdf_notes(&outside)), (1, 0));
 }
 
 /// Ubuntu Core and GNOME OS, their kept headers' both copies unreadable: the

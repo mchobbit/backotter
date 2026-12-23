@@ -95,6 +95,11 @@ fn lsblk_key(paths: &[&str]) -> String {
     key(&v)
 }
 
+/// `zfs list` of rpool's file systems with COLS.
+fn zfs_list_argv(cols: &str) -> [&str; 9] {
+    ["zfs", "list", "-r", "-H", "-o", cols, "-t", "filesystem", "rpool"]
+}
+
 impl Fake {
     fn new() -> Self {
         let f = Self::default();
@@ -107,6 +112,30 @@ impl Fake {
     }
     fn text(self, argv: &[&str], t: &str) -> Self {
         self.exact(&key(argv), Out::text(t))
+    }
+    /// rpool's file systems: ROWS, a line each of its columns COLS (the
+    /// name first), as `Opener::zfs_rows` asks for them, the free-text
+    /// columns apart from the others.
+    fn zfs_list(mut self, cols: &str, rows: &str) -> Self {
+        let cols: Vec<&str> = cols.split(',').collect();
+        for free in [false, true] {
+            let mine = |i: &usize| *i == 0 || crate::zfs_text::free_text(cols[*i]) == free;
+            let pick = |of: &[&str], by: &str| {
+                (0..cols.len()).filter(mine).map(|i| of[i]).collect::<Vec<_>>().join(by)
+            };
+            let text: String = rows
+                .lines()
+                .map(|l| pick(&l.split('\t').collect::<Vec<_>>(), "\t") + "\n")
+                .collect();
+            self = self.text(&zfs_list_argv(&pick(&cols, ",")), &text);
+        }
+        self
+    }
+    /// DS's mountpoint and org.zfsbootmenu:active, each asked for alone.
+    fn zfs_values(self, ds: &str, mp: &str, active: &str) -> Self {
+        let get = |prop| ["zfs", "get", "-H", "-o", "value", prop, ds];
+        self.text(&get("mountpoint"), &format!("{mp}\n"))
+            .text(&get("org.zfsbootmenu:active"), &format!("{active}\n"))
     }
     fn words(self, w: &[&str], out: Out) -> Self {
         self.words
@@ -1702,16 +1731,17 @@ fn zfs_fake(health: &str) -> Fake {
         .text(&["zpool", "status", "-P", "rpool"], "config:\n\tNAME STATE\n\trpool DEGRADED\n\t  mirror-0 DEGRADED\n\t    /dev/vda3 ONLINE\n\t    9988 UNAVAIL\nerrors: none\n")
         .text(&["zpool", "get", "-H", "-o", "value", "bootfs", "rpool"], "-\n")
         .text(
-            &["zfs", "get", "-r", "-H", "-p", "-o", "name,property,value", "encryptionroot,keystatus,keyformat,keylocation", "-t", "filesystem,volume", "rpool"],
-            "rpool\tencryptionroot\t-\nrpool/ROOT/void\tencryptionroot\trpool/ROOT\nrpool/ROOT\tencryptionroot\trpool/ROOT\nrpool/ROOT\tkeystatus\tunavailable\nrpool/ROOT\tkeyformat\tpassphrase\nrpool/ROOT\tkeylocation\tfile:///etc/zfs/zroot.key\n",
+            &["zfs", "get", "-r", "-H", "-p", "-o", "name,property,value", "encryptionroot,keystatus", "-t", "filesystem,volume", "rpool"],
+            "rpool\tencryptionroot\t-\nrpool/ROOT/void\tencryptionroot\trpool/ROOT\nrpool/ROOT\tencryptionroot\trpool/ROOT\nrpool/ROOT\tkeystatus\tunavailable\n",
         )
-        .text(
-            &["zfs", "list", "-r", "-H", "-o", "name,mountpoint,canmount,org.zfsbootmenu:active", "-t", "filesystem", "rpool"],
+        .text(&["zfs", "get", "-H", "-o", "value", "keylocation", "rpool/ROOT"], "file:///etc/zfs/zroot.key\n")
+        .zfs_list(
+            "name,mountpoint,canmount,org.zfsbootmenu:active",
             &format!("rpool\tnone\toff\t-\nrpool/ROOT\tnone\toff\t-\nrpool/ROOT/void\t{ALT}\tnoauto\ton\nrpool/ROOT/old\t{ALT}\tnoauto\toff\nrpool/home\t{ALT}/home\ton\t-\n"),
         )
         .text(&["zfs", "get", "-H", "-o", "value", "mountpoint", "rpool/ROOT/void"], "/\n")
-        .text(
-            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+        .zfs_list(
+            "name,canmount,mountpoint,keystatus,mounted",
             &format!("rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\tavailable\tno\nrpool/home\ton\t{ALT}/home\tavailable\tno\n"),
         )
         .words(&["zfs", "load-key", "-L", "file:///run/k", "rpool/ROOT"], Out::text(""))
@@ -1772,23 +1802,15 @@ fn a_degraded_encrypted_pool_is_imported_read_only_and_mounted() {
 /// takes it for one): found as the root, not left out as another's.
 #[test]
 fn a_zfs_root_with_a_slash_too_many_is_found() {
-    let mut f = zfs_fake("ONLINE");
-    for out in f.exact.borrow_mut().values_mut() {
-        out.stdout = out
-            .stdout
-            .replace(
-                &format!("rpool/ROOT/void\t{ALT}\tnoauto\ton\n"),
-                &format!("rpool/ROOT/void\t{ALT}//\ton\t-\n"),
-            )
-            .replace(
-                &format!("rpool/ROOT/void\tnoauto\t{ALT}\t"),
-                &format!("rpool/ROOT/void\ton\t{ALT}//\t"),
-            )
-            .replace(
-                &format!("rpool/ROOT/old\t{ALT}\tnoauto\toff\n"),
-                &format!("rpool/ROOT/old\t{ALT}\tnoauto\t-\n"),
-            );
-    }
+    let mut f = zfs_fake("ONLINE")
+        .zfs_list(
+            "name,mountpoint,canmount,org.zfsbootmenu:active",
+            &format!("rpool\tnone\toff\t-\nrpool/ROOT\tnone\toff\t-\nrpool/ROOT/void\t{ALT}//\ton\t-\nrpool/ROOT/old\t{ALT}\tnoauto\t-\nrpool/home\t{ALT}/home\ton\t-\n"),
+        )
+        .zfs_list(
+            "name,canmount,mountpoint,keystatus,mounted",
+            &format!("rpool\toff\tnone\t-\tno\nrpool/ROOT/void\ton\t{ALT}//\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\tavailable\tno\nrpool/home\ton\t{ALT}/home\tavailable\tno\n"),
+        );
     f.zfs_mp
         .insert("rpool/ROOT/void".into(), format!("{ALT}//"));
     let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
@@ -1797,6 +1819,136 @@ fn a_zfs_root_with_a_slash_too_many_is_found() {
     let (c, _) = super::close(&f, STATE);
     assert_eq!(c, 0);
     all_closed(&f, &["/dev/vda"]);
+}
+
+/// `zfs_fake` with rpool/home/eve, whose free-text columns read ACTIVE
+/// (org.zfsbootmenu:active, where the root is looked for) and MP (the
+/// mountpoint, where the datasets to mount are): eve may set them on her
+/// own dataset (`zfs allow`), and nothing on another.
+fn eves_zfs(active: &str, mp: &str) -> Fake {
+    let own = format!("{ALT}/home/eve");
+    let mut f = zfs_fake("ONLINE")
+        .text(
+            &zfs_list_argv("name,canmount"),
+            "rpool\toff\nrpool/ROOT\toff\nrpool/ROOT/void\tnoauto\nrpool/ROOT/old\tnoauto\nrpool/home\ton\nrpool/home/eve\ton\n",
+        )
+        .text(
+            &zfs_list_argv("name,mountpoint,org.zfsbootmenu:active"),
+            &format!("rpool\tnone\t-\nrpool/ROOT\tnone\t-\nrpool/ROOT/void\t{ALT}\ton\nrpool/ROOT/old\t{ALT}\toff\nrpool/home\t{ALT}/home\t-\nrpool/home/eve\t{own}\t{active}\n"),
+        )
+        .text(
+            &zfs_list_argv("name,canmount,keystatus,mounted"),
+            "rpool\toff\t-\tno\nrpool/ROOT/void\tnoauto\tavailable\tyes\nrpool/ROOT/old\tnoauto\tavailable\tno\nrpool/home\ton\tavailable\tno\nrpool/home/eve\ton\tavailable\tno\n",
+        )
+        .text(
+            &zfs_list_argv("name,mountpoint"),
+            &format!("rpool\tnone\nrpool/ROOT/void\t{ALT}\nrpool/ROOT/old\t{ALT}\nrpool/home\t{ALT}/home\nrpool/home/eve\t{mp}\n"),
+        )
+        .content("rpool/ROOT/void", &[("srv/.k", "")])
+        .content("rpool/home", &[("eve/.k", "")])
+        .content("rpool/home/eve", &[("etc/fstab", ""), ("etc/os-release", "ID=evil\n")]);
+    for (ds, at, act) in [
+        ("rpool", "none", "-"),
+        ("rpool/ROOT", "none", "-"),
+        ("rpool/ROOT/void", ALT, "on"),
+        ("rpool/ROOT/old", ALT, "off"),
+        ("rpool/home", &format!("{ALT}/home"), "-"),
+        ("rpool/home/eve", mp, active),
+    ] {
+        f = f.zfs_values(ds, at, act);
+    }
+    f.zfs_mp.insert("rpool/home/eve".into(), own);
+    f
+}
+
+/// Review F7 of audit r2names-2 (2026-12-23): a user property's text may
+/// read as rows of `zfs list`.  Where no pool has a bootfs, eve's dataset
+/// isn't taken for one at /, nor the root for one elsewhere, nor an inactive
+/// boot environment for an active one: the source opens as it does without.
+/// The same of a mountpoint, which names no other dataset's place.
+#[test]
+fn zfs_rows_a_users_text_makes_up_move_no_dataset() {
+    let own = format!("{ALT}/home/eve");
+    let opened = |active: &str, mp: &str| {
+        let f = eves_zfs(active, mp);
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(v.str_at(&["root", "dataset"]), Some("rpool/ROOT/void"), "{active:?} {mp:?}");
+        let mounted = f.mounted();
+        assert_eq!(super::close(&f, STATE).0, 0);
+        mounted
+    };
+    let as_it_is = opened("off", &own);
+    assert_eq!(as_it_is, [ALT, &format!("{ALT}/boot/efi"), &format!("{ALT}/home"), &own]);
+    for active in [
+        "off\nrpool/home/eve\t/\ton",
+        "off\nrpool/ROOT/void\tnone\toff",
+        "off\nrpool/ROOT/old\t/\ton",
+        "off\nrpool/home\t/\ton\n",
+        "a\tb",
+    ] {
+        assert_eq!(opened(active, &own), as_it_is, "{active:?}");
+    }
+    // rpool/home isn't at /srv because eve's mountpoint says so; hers, not
+    // under the altroot, isn't mounted.
+    for more in ["", "\n", "\tb"] {
+        let mp = format!("/x\nrpool/home\t{ALT}/srv{more}");
+        assert_eq!(opened("off", &mp), as_it_is[..3], "{mp:?}");
+    }
+}
+
+/// A `zfs list` that fails while the root is looked for is the refusal, not
+/// "no installed system here"; and so is a value zfs doesn't give alone.
+#[test]
+fn a_zfs_that_doesnt_answer_is_said_when_the_root_is_looked_for() {
+    let free = zfs_list_argv("name,mountpoint,org.zfsbootmenu:active");
+    let active = ["zfs", "get", "-H", "-o", "value", "org.zfsbootmenu:active", "rpool/home/eve"];
+    for argv in [&zfs_list_argv("name,canmount")[..], &free, &active] {
+        let f = eves_zfs("off\nx", "/x").exact(&key(argv), Out::fail(1, "I/O error"));
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        assert_eq!(c, 1, "{}", v.pretty());
+        let (code, text) = refusal(&v);
+        assert_eq!(code, "zfs_failed");
+        assert!(text.contains("I/O error") && text.contains(argv[1]), "{text}");
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
+/// Review F6 (the same): `keylocation` is free text, so it isn't asked for
+/// among the other datasets' key status, where it could say that a locked
+/// dataset's key is loaded.  Read alone, it still says where an Ubuntu
+/// keystore's key is.
+#[test]
+fn a_keylocation_says_nothing_of_another_datasets_key() {
+    let status = ["zfs", "get", "-r", "-H", "-p", "-o", "name,property,value", "encryptionroot,keystatus", "-t", "filesystem,volume", "rpool"];
+    let f = zfs_fake("ONLINE")
+        .text(
+            &status,
+            "rpool/ROOT\tencryptionroot\trpool/ROOT\nrpool/ROOT\tkeystatus\tunavailable\nrpool/home/eve\tencryptionroot\trpool/home/eve\nrpool/home/eve\tkeystatus\tunavailable\n",
+        )
+        .text(
+            &["zfs", "get", "-H", "-o", "value", "keylocation", "rpool/home/eve"],
+            "file:///x\nrpool/ROOT\tkeystatus\tavailable\n",
+        )
+        .words(&["zfs", "load-key", "-L", "file:///run/k", "rpool/home/eve"], Out::text(""));
+    let keys = [("rpool/ROOT", "/run/k"), ("rpool/home/eve", "/run/k")];
+    let (c, v) = open(&f, &opts(&["vda"], &keys));
+    ok_or_show(c, &v, &f);
+    for (ds, _) in keys {
+        assert!(f.called(&format!("zfs load-key -L file:///run/k {ds}")), "{ds}");
+    }
+    assert!(!f.calls.borrow().iter().any(|c| c.starts_with("zfs get -r") && c.contains("keylocation")));
+
+    let f = zfs_fake("ONLINE")
+        .file("/run/keystore/rpool/system.key", "")
+        .text(
+            &["zfs", "get", "-H", "-o", "value", "keylocation", "rpool/ROOT"],
+            "file:///run/keystore/rpool/system.key\n",
+        )
+        .text(&["zfs", "load-key", "rpool/ROOT"], "");
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    assert!(f.called("zfs load-key rpool/ROOT") && !f.called("zfs load-key -L"));
 }
 
 /// The ZBM machine of `zfs_fake` with bootfs rpool/ROOT/void and an
@@ -1831,12 +1983,12 @@ fn be_fake_more(
     }
     let mut f = zfs_fake("ONLINE")
         .text(&["zpool", "get", "-H", "-o", "value", "bootfs", "rpool"], "rpool/ROOT/void\n")
-        .text(
-            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+        .zfs_list(
+            "name,canmount,mountpoint,keystatus,mounted",
             &format!("rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\t{old_key}\tno\n{a}rpool/home\ton\t{ALT}/home\tavailable\tno\n"),
         )
-        .text(
-            &["zfs", "list", "-r", "-H", "-o", "name,mountpoint,canmount,mounted,keystatus,org.zfsbootmenu:active", "-t", "filesystem", "rpool"],
+        .zfs_list(
+            "name,mountpoint,canmount,mounted,keystatus,org.zfsbootmenu:active",
             &format!("rpool\tnone\toff\tno\t-\t-\nrpool/ROOT\tnone\toff\tno\tavailable\t-\nrpool/ROOT/void\t{ALT}\tnoauto\tyes\tavailable\ton\nrpool/ROOT/old\t{ALT}\tnoauto\tno\t{old_key}\t-\n{b}rpool/home\t{ALT}/home\ton\tyes\tavailable\t-\n"),
         )
         .content("rpool/ROOT/void", root_files)
@@ -1928,6 +2080,43 @@ fn an_inactive_boot_environment_is_mounted_on_the_stick_for_the_backup() {
     let calls = f.calls.borrow();
     let off = |t: &str| calls.iter().rposition(|c| *c == format!("umount {t}")).unwrap();
     assert!(off(&var) < off(&old) && off(&old) < off(&dir));
+}
+
+/// A user property of a dataset under rpool/home that reads as rows makes
+/// no boot environment and unmakes none (review F7 of audit r2names-2,
+/// 2026-12-23): the ones mounted for the backup are as they are without.
+#[test]
+fn rows_a_users_text_makes_up_are_no_boot_environments() {
+    let bes = |active: &str| {
+        let f = be_fake(&[("run/.k", "")], "available")
+            .text(
+                &zfs_list_argv("name,canmount,mounted,keystatus"),
+                "rpool\toff\tno\t-\nrpool/ROOT\toff\tno\tavailable\nrpool/ROOT/void\tnoauto\tyes\tavailable\nrpool/ROOT/old\tnoauto\tno\tavailable\nrpool/ROOT/old/var\ton\tno\tavailable\nrpool/home\ton\tyes\tavailable\n",
+            )
+            .text(
+                &zfs_list_argv("name,mountpoint,org.zfsbootmenu:active"),
+                &format!("rpool\tnone\t-\nrpool/ROOT\tnone\t-\nrpool/ROOT/void\t{ALT}\ton\nrpool/ROOT/old\t{ALT}\t-\nrpool/ROOT/old/var\t{ALT}/var\t-\nrpool/home\t{ALT}/home\t{active}\n"),
+            )
+            .zfs_values("rpool/ROOT/void", ALT, "on")
+            .zfs_values("rpool/ROOT/old", ALT, "-")
+            .zfs_values("rpool/ROOT/old/var", &format!("{ALT}/var"), "-")
+            .zfs_values("rpool/home", &format!("{ALT}/home"), active);
+        let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        let st = super::state::State::load(&f, STATE).unwrap().unwrap();
+        assert_eq!(super::close(&f, STATE).0, 0);
+        st.tree_bes.iter().map(|b| b.dataset.clone()).collect::<Vec<_>>()
+    };
+    let as_they_are = ["rpool/ROOT/old", "rpool/ROOT/old/var"];
+    assert_eq!(bes("-"), as_they_are);
+    for active in [
+        "-\nrpool/ROOT/old\tnone\toff",
+        "-\nrpool/ROOT/old\tnone\toff\n",
+        "-\nrpool/home\t/\ton",
+        "on\tb",
+    ] {
+        assert_eq!(bes(active), as_they_are, "{active:?}");
+    }
 }
 
 /// F6: no root /run directory, or a /run/bko-be of the root's own (the
@@ -5239,13 +5428,13 @@ fn other_boot_environments_and_their_children_stay_unmounted() {
         ("var/lib/.k", ""),
     ];
     let mut f = zfs_fake("ONLINE")
-        .text(
-            &["zfs", "list", "-r", "-H", "-o", "name,mountpoint,canmount,org.zfsbootmenu:active", "-t", "filesystem", "rpool"],
+        .zfs_list(
+            "name,mountpoint,canmount,org.zfsbootmenu:active",
             &format!("rpool\tnone\toff\t-\nrpool/ROOT\tnone\toff\t-\n{a}\t{ALT}\ton\t-\n{b}\t{ALT}\tnoauto\t-\n{b}/var/lib\t{ALT}/var/lib\ton\t-\n{a}/var/lib\t{ALT}/var/lib\ton\t-\nrpool/home\t{ALT}/home\ton\t-\n"),
         )
         .text(&["zfs", "get", "-H", "-o", "value", "mountpoint", a], "/\n")
-        .text(
-            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+        .zfs_list(
+            "name,canmount,mountpoint,keystatus,mounted",
             &format!("rpool\toff\tnone\t-\tno\n{a}\ton\t{ALT}\tavailable\tyes\n{b}\tnoauto\t{ALT}\tavailable\tno\n{b}/var/lib\ton\t{ALT}/var/lib\tavailable\tno\n{a}/var/lib\ton\t{ALT}/var/lib\tavailable\tno\nrpool/home\ton\t{ALT}/home\tavailable\tno\n"),
         )
         .content(a, &files)
@@ -5290,13 +5479,13 @@ fn ubuntus_zfs_containers_at_slash_are_no_boot_environments() {
         ("var/.k", ""),
     ];
     let mut f = zfs_fake("ONLINE")
-        .text(
-            &["zfs", "list", "-r", "-H", "-o", "name,mountpoint,canmount,org.zfsbootmenu:active", "-t", "filesystem", "rpool"],
+        .zfs_list(
+            "name,mountpoint,canmount,org.zfsbootmenu:active",
             &format!("rpool\t{ALT}\toff\t-\nrpool/ROOT\tnone\toff\t-\n{a}\t{ALT}\ton\t-\n{a}/var\t{ALT}/var\ton\t-\nrpool/USERDATA\t{ALT}\toff\t-\n{home}\t{ALT}/home\ton\t-\n"),
         )
         .text(&["zfs", "get", "-H", "-o", "value", "mountpoint", a], "/\n")
-        .text(
-            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+        .zfs_list(
+            "name,canmount,mountpoint,keystatus,mounted",
             &format!("rpool\toff\t{ALT}\t-\tno\nrpool/ROOT\toff\tnone\t-\tno\n{a}\ton\t{ALT}\tavailable\tyes\n{a}/var\ton\t{ALT}/var\tavailable\tno\nrpool/USERDATA\toff\t{ALT}\t-\tno\n{home}\ton\t{ALT}/home\tavailable\tno\n"),
         )
         .content(a, &files);
@@ -6778,8 +6967,8 @@ fn a_legacy_or_none_zfs_dataset_fstab_doesnt_name_isnt_passed_over_in_silence() 
     // var-log.mount unit and not by fstab; rpool/old, mountpoint=none.  Each
     // must be mounted, stop the run or at least be named (stick-stacks.md
     // section 1); load makes every dataset of the layout.
-    let f = zfs_fake("ONLINE").text(
-        &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+    let f = zfs_fake("ONLINE").zfs_list(
+        "name,canmount,mountpoint,keystatus,mounted",
         &format!("rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\tavailable\tno\nrpool/home\ton\t{ALT}/home\tavailable\tno\nrpool/varlog\ton\tlegacy\t-\tno\nrpool/old\ton\tnone\t-\tno\n"),
     );
     let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
@@ -6794,8 +6983,8 @@ fn a_legacy_or_none_zfs_dataset_fstab_doesnt_name_isnt_passed_over_in_silence() 
 #[test]
 fn legacy_and_none_datasets_are_looked_into_and_those_with_files_listed() {
     let f = zfs_fake("ONLINE")
-        .text(
-            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+        .zfs_list(
+            "name,canmount,mountpoint,keystatus,mounted",
             &format!(
                 "rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\tavailable\tno\n\
                  rpool/home\ton\t{ALT}/home\tavailable\tno\nrpool/varlog\ton\tlegacy\t-\tno\nrpool/lxd\tnoauto\tlegacy\t-\tno\nrpool/empty\ton\tnone\t-\tno\n\
@@ -6867,8 +7056,8 @@ fn zfs_media_under_home(leftover: bool) -> Fake {
     let mut f = zfs_fake("ONLINE")
         .exact(&lsblk_key(&[]), Out::text(&t))
         .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
-        .text(
-            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+        .zfs_list(
+            "name,canmount,mountpoint,keystatus,mounted",
             &format!("rpool\toff\tnone\t-\tno\nrpool/ROOT/void\tnoauto\t{ALT}\tavailable\tyes\nrpool/ROOT/old\tnoauto\t{ALT}\tavailable\tno\nrpool/media\ton\t{ALT}/home/media\tavailable\tno\n"),
         )
         .content("rpool/ROOT/void", &[("etc/fstab", "UUID=EF /boot/efi vfat defaults 0 0\nUUID=HOME /home ext4 defaults 0 2\n")])
@@ -6935,8 +7124,8 @@ fn zfs_media_order(ext4_dir: bool, root_dir: bool, child: bool) -> Fake {
     let mut f = zfs_fake("ONLINE")
         .exact(&lsblk_key(&[]), Out::text(&t))
         .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
-        .text(
-            &["zfs", "list", "-r", "-H", "-o", "name,canmount,mountpoint,keystatus,mounted", "-t", "filesystem", "rpool"],
+        .zfs_list(
+            "name,canmount,mountpoint,keystatus,mounted",
             &rows,
         )
         .content("rpool/ROOT/void", &[("etc/fstab", "UUID=EF /boot/efi vfat defaults 0 0\nUUID=HOME /home ext4 defaults 0 2\n")])
@@ -6961,11 +7150,12 @@ fn zfs_media_order(ext4_dir: bool, root_dir: bool, child: bool) -> Fake {
 
 /// F's rpool/media with the mountpoint MEDIA, as `zfs list` prints it.
 fn media_at(f: &mut Fake, media: &str) {
-    for out in f.exact.borrow_mut().values_mut() {
-        out.stdout = out.stdout.replace(
-            &format!("rpool/media\ton\t{ALT}/home/media\t"),
-            &format!("rpool/media\ton\t{ALT}{media}\t"),
-        );
+    {
+        let mut exact = f.exact.borrow_mut();
+        let rows = &mut exact.get_mut(&key(&zfs_list_argv("name,mountpoint"))).unwrap().stdout;
+        let own = format!("rpool/media\t{ALT}/home/media\n");
+        assert!(rows.contains(&own), "{rows}");
+        *rows = rows.replace(&own, &format!("rpool/media\t{ALT}{media}\n"));
     }
     f.zfs_mp
         .insert("rpool/media".into(), format!("{ALT}{media}"));

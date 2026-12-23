@@ -25,7 +25,7 @@ pub use sources::{
     BackupSource, MountHint, backup_sources, not_backed_up, unmatched_fstab, zfs_mounted_twice,
 };
 use zfs::zfs_json;
-pub use zfs::{parse_zfs_get, parse_zpool_status_text, zfs_section, zfs_tools_json};
+pub use zfs::{parse_zpool_status_text, zfs_section, zfs_tools_json};
 
 pub const FORMAT: &str = "bko-holt";
 /// Earlier dumps, made before bko-laydump became bko-holt dump: the same
@@ -4588,27 +4588,6 @@ mod tests {
             Some("<FS_TREE>/@/with space")
         );
         assert!(parse_btrfs_subvol_line("garbage").is_none());
-    }
-
-    #[test]
-    fn zfs_get_lines() {
-        let v = parse_zfs_get(
-            "rpool\tcompression\tlz4\tlocal\nrpool/home\tcom.sun:auto-snapshot\ttrue\treceived\nshort\tline\nrpool\tdesc\ta\tb c\tlocal\n",
-        );
-        assert_eq!(v.len(), 3);
-        assert_eq!(
-            v[0],
-            (
-                "rpool".into(),
-                "compression".into(),
-                "lz4".into(),
-                "local".into()
-            )
-        );
-        assert_eq!(v[1].1, "com.sun:auto-snapshot");
-        assert_eq!(v[1].3, "received");
-        // A tab in the value isn't possible; one in the source is kept whole.
-        assert_eq!(v[2].3, "b c\tlocal");
     }
 
     #[test]

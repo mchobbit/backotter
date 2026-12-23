@@ -1765,8 +1765,42 @@ The JSON records how each container was made but never a key.
   cost of the source's passphrase keyslot: on deepin the one its own
   `usec-full-crypt` token names, else the first that no token names.  With
   none, a token's slots being made for machine keys, the KDF is cryptsetup's
-  default, benchmarked on this machine.  The keys follow how the original system
-  unlocked itself (below).
+  default, benchmarked on this machine.  When GRUB reads /boot through a
+  LUKS2 container (`GRUB_ENABLE_CRYPTODISK=y`, /boot's file system on it),
+  GRUB asks for the passphrase, and GRUB before 2.14 opens no argon2
+  keyslot: the new passphrase's keyslot takes the cost of the PBKDF2
+  keyslot no token names with the most iterations (its hash and iterations),
+  though an argon2id keyslot comes first.  A keyslot the dump found a key
+  file opening, or that crypttab's `key-slot=` names for its key file, isn't
+  the passphrase's: it is left out here and in what follows.  GRUB 2.14 and
+  later open argon2 keyslots too.  With such a GRUB, or one whose version
+  the dump doesn't give, the passphrase's keyslot may be an argon2 one and
+  every PBKDF2 one beside it a key file's, whose cost can be far below what
+  a typed passphrase needs (the dump doesn't try crypttab's key file, nor
+  one only the initramfs knows of): with both kinds left no cost is copied.
+  With no key file named in crypttab, `key-slot=` leaves none out, and its
+  keyslot isn't the typed passphrase's for sure: systemd tries
+  `/etc/cryptsetup-keys.d/NAME.key` in it by itself.  Nor is anything
+  copied, whatever GRUB's version, when the PBKDF2 keyslots left don't all
+  have the same hash: the strongest may be a key file's, and GRUB may not
+  open a keyslot by its hash (`grub-install` and the like take a LUKS2
+  container to need sha256: read in GRUB's source, not booted).  Nor when a
+  PBKDF2 keyslot left out as a key file's has more iterations than the
+  strongest left: the key file may hold the typed passphrase itself, and the
+  keyslots left be other keys'.  When the hashes differ, the new keyslot, and
+  the volume key's digest with it, then get sha256.  With no PBKDF2 keyslot
+  to copy, it is PBKDF2 still, its iterations benchmarked on this machine,
+  and a note says so and why (GRUB may take longer to open it than the
+  source's; on a machine slower than the source it may get fewer
+  iterations).  Known limits: an older GRUB with argon2 patched in is taken
+  for the release when its package has GRUB's usual name, or it isn't in the
+  system at all (Libreboot's), so a key file's PBKDF2 cost can then be
+  copied, unsaid; and of several PBKDF2 keyslots of one hash the strongest
+  may be a key file's, which costs GRUB more time than the source's did; and
+  with GRUB 2.14 or later an argon2 keyslot left out as a key file's isn't
+  compared (its cost is of another kind), so should that key file hold the
+  typed passphrase, a cheap PBKDF2 keyslot of another key's lends its cost,
+  unsaid.  The keys follow how the original system unlocked itself (below).
 - Tokens (systemd-tpm2, systemd-fido2, clevis) can't be restored: they're
   bound to hardware or to keys the backup doesn't hold.  `plan` lists them,
   and `status` reminds the administrator to enroll them again after the
@@ -1925,7 +1959,9 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
   iterations (`--pbkdf-force-iterations`), LUKS2 that keyslot's KDF,
   memory, threads and time (or PBKDF2 hash and iterations) from the
   header's record.  The new passphrase's LUKS2 cost comes from the first
-  keyslot no token holds and no recorded key file opened (LUKS1: still
+  keyslot no token holds and no recorded key file opened (when GRUB reads
+  /boot through it, the PBKDF2 one of those with the most iterations,
+  above; LUKS1: still
   `keyslot_iterations`, the first active slot's, which is the key file's
   should it come first: the dump has no other slot's count; Calamares
   puts the passphrase in slot 0).  The boot step first checks the
@@ -1999,9 +2035,12 @@ as its crypttab and its encryption roots' `keylocation` recorded it:
 - The restored keyslots of such a container (as on Manjaro's GRUB-read
   path, and the hook's without a recorded slot) aren't the source's slot
   for slot (a recorded `key_files` slot is, above): without `--key-file`, slot 0 is
-  empty once the temporary key is removed, slot 1 is the new passphrase at
-  the source's first keyslot's cost (LUKS1: its PBKDF2 iterations), and
-  slot 2 the key file at cryptsetup's default PBKDF; with `--key-file`,
+  empty once the temporary key is removed, slot 1 is the new passphrase
+  (LUKS2: at the cost of the source's strongest PBKDF2 keyslot on the
+  GRUB-read path, above, else its first keyslot's; LUKS1: its PBKDF2
+  iterations), and slot 2 the key file at the cost of the source's
+  keyslot crypttab's `key-slot=` names, else of its keyslot no token names
+  asking for the least memory (LUKS1: cryptsetup's default); with `--key-file`,
   slot 0 is its key and slot 1 the key file.  Functionally the same: the
   passphrase opens it at GRUB, the key file in the initramfs.  A
   `--key-file` holding the key file's own bytes already opens it, so no
@@ -2036,6 +2075,15 @@ five were closed on 2026-11-05 (bko-holt 0.2.0):
    properties and encryption roots.  Today it asks for a fixed list of
    columns, which loses everything else.  It also needs the full vdev tree of
    each imported pool, including log, cache and spare vdevs.
+   When `zpool` or `zfs` fails, or runs out of its 10 minutes for a walk
+   through the datasets, the dump says so in `storage.zfs.tools.error`, and
+   load refuses the layout.  Since 2026-12-23 `dump` says it on standard
+   error too (`bko-holt dump: warning: ...`; the layout is still written,
+   with exit 0), and bko-stick-backup before it asks and at its end: the
+   backup is made and checked, tagged `restore-refused`, and the run ends
+   PARTIAL, exit 3, not PASS.  With no ZFS, or a zfs that answers, nothing
+   is said and nothing changes.  bko-rescue waits an hour for a bug report,
+   whose dump may need up to five such walks.
 2. **btrfs**: subvolume flags (read-only), properties (compression), and
    qgroups.
 3. **XFS**: the external log's device, when there is one.

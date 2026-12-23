@@ -391,6 +391,29 @@ fn sysroot_dump_keyboard_and_time() {
     assert!(stderr(&o).contains("--keyboard-desktop doesn't go with --disk"));
 }
 
+/// A dump whose zfs tools failed is one load refuses: dump says so on
+/// standard error, once, and still writes it and ends with 0 (review of
+/// 7b5648fc3, Z1).  (Under --sysroot no command is run, so a mounted ZFS
+/// without a zpool that answers.)  Without ZFS nothing is said of it.
+#[test]
+fn dump_says_when_zfs_failed() {
+    for (name, fstype, fails) in [("cli-zfs-lost", "zfs", true), ("cli-no-zfs", "ext4", false)] {
+        let t = Tree::new(name);
+        t.debian13()
+            .disk("vda", "254:0", &vec![0u8; 1 << 20], 512)
+            .file("/proc/self/mountinfo", format!("22 1 0:20 / / rw,relatime shared:1 - {fstype} rpool/ROOT/debian rw\n"));
+        let o = bin(&["dump", "--sysroot", t.root().to_str().unwrap()], &[]);
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+        let v = json::parse(&stdout(&o)).unwrap();
+        let e = v.str_at(&["storage", "zfs", "tools", "error"]);
+        assert_eq!(e.is_some(), fails, "{e:?}");
+        let said: Vec<String> = stderr(&o).lines().filter(|l| l.contains("ZFS")).map(str::to_string).collect();
+        let want: Vec<String> = e.iter().map(|e| format!("bko-holt dump: warning: {e}")).collect();
+        assert_eq!(said, want);
+        assert!(!fails || want[0].contains("bko-holt load refuses this dump"), "{want:?}");
+    }
+}
+
 /// Dumps the machine the tests run on (a Debian 13 host or guest) and checks
 /// it against lsblk.  As root this compares our own superblock reading with
 /// udev/blkid's; as another user, the udev fallback.

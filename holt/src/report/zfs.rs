@@ -6,27 +6,31 @@ use super::Ctx;
 use crate::json::{Obj, Value};
 use crate::probe::Content;
 use crate::sys::Sys;
-use std::collections::BTreeMap;
+use crate::zfs_text;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 /// Imported pools' properties and datasets, from the zfs tools.  A zpool
 /// that can't be run is no ZFS (null) only while no ZFS file system is
 /// mounted (`ZFS_MOUNTED`, from the mount table); with one mounted, or with
-/// pools and a zpool or zfs that can't list their datasets or give their
-/// settings, the section says why in its "error" (and the dump warns), and
-/// load refuses the dump (`commands::build)`: no pools, no datasets or the
-/// default settings would be a wrong answer.
+/// pools and a zpool or zfs that can't give their settings, list their
+/// datasets or say what is set on them, the section says why in its "error"
+/// (and the dump warns), and load refuses the dump (`commands::build)`: no
+/// pools, no datasets or the default settings would be a wrong answer.
 pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
-    let tool_error = |prog: &str, cmd: &str, what: &str, lacks: &str| -> String {
-        let why = if sys.installed(prog) {
-            format!("`{prog} {cmd}` failed")
-        } else {
-            format!("{prog} isn't installed")
-        };
+    let tool_error = |prog: &str, why: &str, what: &str, lacks: &str| -> String {
         let e = format!(
             "{what}, but {why}, so the dump records {lacks}; bko-holt load refuses this dump: make {prog} work and dump again"
         );
         sys.warn_refused(e.clone(), None);
         e
+    };
+    let no_answer = |prog: &str, cmd: &str| {
+        if sys.installed(prog) {
+            format!("`{prog} {cmd}` failed")
+        } else {
+            format!("{prog} isn't installed")
+        }
     };
     let Some(list) = sys.ask("zpool", &["list", "-H", "-o", "name"]) else {
         return if zfs_mounted {
@@ -35,7 +39,7 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
                     "error",
                     tool_error(
                         "zpool",
-                        "list",
+                        &no_answer("zpool", "list"),
                         "ZFS file systems are mounted",
                         "no pools or datasets",
                     ),
@@ -110,7 +114,8 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
             }
         } else {
             let lacks = format!("none of pool {name}'s settings");
-            let e = tool_error("zpool", "get", "ZFS pools are imported", &lacks);
+            let why = no_answer("zpool", "get");
+            let e = tool_error("zpool", &why, "ZFS pools are imported", &lacks);
             error.get_or_insert(e);
         }
         pools.push(
@@ -126,141 +131,43 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
                 .build(),
         );
     }
-    let cols = "name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies,com.sun:auto-snapshot";
-    // A zfs without some of them (illumos': no acltype, no relatime)
-    // refuses the list: then only the columns its datasets have.
-    let first = list
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("")
-        .to_string();
-    let cols: String = match sys.run(
-        "zfs",
-        &["list", "-H", "-p", "-t", "filesystem,volume", "-o", cols],
-    ) {
-        Some(_) => cols.to_string(),
-        None => {
-            // Every dataset's: a volume's (volsize) aren't a filesystem's.
-            let known: Vec<String> = sys
-                .run("zfs", &["get", "-H", "-o", "property", "all"])
-                .unwrap_or_default()
-                .lines()
-                .map(|l| l.trim().to_string())
-                .collect();
-            let _ = &first;
-            // (origin, volsize and the like show only on datasets that have
-            // one: kept, as every zfs has them.)
-            const CLASSIC: [&str; 9] = [
-                "type",
-                "origin",
-                "volsize",
-                "volblocksize",
-                "mounted",
-                "encryption",
-                "encryptionroot",
-                "keyformat",
-                "keylocation",
-            ];
-            cols.split(',')
-                .filter(|c| {
-                    *c == "name"
-                        || c.contains(':')
-                        || CLASSIC.contains(c)
-                        || known.iter().any(|k| k == c)
-                })
-                .collect::<Vec<_>>()
-                .join(",")
-        }
+    let (mut datasets, unlisted) = if pools.is_empty() {
+        (Vec::new(), None)
+    } else {
+        zfs_datasets(sys)
     };
-    let cols = cols.as_str();
-    let listed = sys.ask(
-        "zfs",
-        &["list", "-H", "-p", "-t", "filesystem,volume", "-o", cols],
-    );
-    if listed.is_none() && !pools.is_empty() {
-        let lacks = "none of their datasets";
-        let e = tool_error("zfs", "list", "ZFS pools are imported", lacks);
+    if let Some((why, lacks)) = unlisted {
+        let e = tool_error("zfs", &why, "ZFS pools are imported", lacks);
         error.get_or_insert(e);
     }
-    let datasets: Vec<Value> = listed
-        .map(|out| {
-            let names: Vec<&str> = cols.split(',').collect();
-            out.lines()
-                .map(|l| {
-                    let mut o = Obj::new();
-                    for (k, v) in names.iter().zip(l.split('\t')) {
-                        let v = if v == "-" {
-                            Value::Null
-                        } else {
-                            v.parse::<u64>()
-                                .map_or_else(|_| Value::from(v), Value::UInt)
-                        };
-                        o.put(k, v);
-                    }
-                    o.build()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    // Every property set on a dataset or received with it, user properties
-    // included: the fixed columns above are for people to read, these are
-    // what `zfs create -o` needs to make the dataset again.
-    let mut props: BTreeMap<String, Obj> = BTreeMap::new();
-    if let Some(out) = sys.ask(
-        "zfs",
-        &[
-            "get",
-            "-H",
-            "-p",
-            "-t",
-            "filesystem,volume",
-            "-s",
-            "local,received",
-            "-o",
-            "name,property,value,source",
-            "all",
-        ],
-    ) {
-        for (ds, prop, value, source) in parse_zfs_get(&out) {
-            props
-                .entry(ds)
-                .or_default()
-                .put(&prop, Obj::new().set("value", value).set("source", source));
-        }
-    } else if !datasets.is_empty() {
-        let lacks = "none of their datasets' settings (compression and the like)";
-        let e = tool_error("zfs", "get", "ZFS pools are imported", lacks);
-        error.get_or_insert(e);
-    }
-    let mut datasets: Vec<Value> = datasets
-        .into_iter()
-        .map(|mut d| {
-            let name = d
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            if let Value::Obj(o) = &mut d {
-                o.push((
-                    "properties".into(),
-                    props
-                        .remove(&name)
-                        .map_or_else(|| Obj::new().build(), Obj::build),
-                ));
-            }
-            d
-        })
-        .collect();
     if let Some(src) = sys.source() {
         offline_pools(&mut pools, &mut datasets, &src.altroot);
         unmounted_bes(&mut datasets, &src.tree_bes);
     }
+    clone_key_warnings(sys, &datasets);
     Obj::new()
         .set("imported_pools", pools)
         .set("datasets", datasets)
         .set_some("error", error)
         .build()
+}
+
+/// A clone keeps its origin's key, so its encryption root can be neither it
+/// nor a parent of it; load can't make such a dataset and refuses the plan
+/// (audit zfs-2).  Said now, while the source is there to change.
+fn clone_key_warnings(sys: &Sys, datasets: &[Value]) {
+    for d in datasets {
+        let get = |k: &str| d.get(k).and_then(Value::as_str).filter(|v| !v.is_empty() && *v != "-");
+        let (Some(name), Some(root)) = (get("name"), get("encryptionroot")) else {
+            continue;
+        };
+        if root == name || name.starts_with(&format!("{root}/")) || get("encryption") == Some("off") {
+            continue;
+        }
+        sys.warn(format!(
+            "ZFS: {name} is encrypted with the key of {root}, which is neither it nor one of its parents (a clone keeps its origin's key): load refuses to restore it, as it can't make it so; copy its files into a dataset that isn't a clone, under an encryption root that is it or one of its parents, then dump and back up again"
+        ));
+    }
 }
 
 /// In a source the rescue stick opened (`Sys::source`) the opener imported
@@ -357,21 +264,253 @@ fn unmounted_bes(datasets: &mut [Value], bes: &[crate::sys::TreeBe]) {
     }
 }
 
-/// `zfs get -H -o name,property,value,source` lines.
-pub fn parse_zfs_get(out: &str) -> Vec<(String, String, String, String)> {
-    out.lines()
-        .filter_map(|l| {
-            let f: Vec<&str> = l.splitn(4, '\t').collect();
-            (f.len() == 4).then(|| {
-                (
-                    f[0].to_string(),
-                    f[1].to_string(),
-                    f[2].to_string(),
-                    f[3].to_string(),
-                )
-            })
-        })
-        .collect()
+/// `zfs list`'s columns, for people to read and for what load works out of
+/// a dataset; it makes one from its own properties (`own_properties`).
+const COLUMNS: [&str; 27] = [
+    "name",
+    "type",
+    "used",
+    "available",
+    "referenced",
+    "mountpoint",
+    "canmount",
+    "mounted",
+    "encryption",
+    "encryptionroot",
+    "keyformat",
+    "keylocation",
+    "keystatus",
+    "origin",
+    "compression",
+    "recordsize",
+    "volsize",
+    "volblocksize",
+    "acltype",
+    "xattr",
+    "dnodesize",
+    "normalization",
+    "utf8only",
+    "casesensitivity",
+    "atime",
+    "relatime",
+    "copies",
+];
+
+/// The user property the dump also gives as a column of each dataset, its
+/// own or its nearest parent's, as `zfs list` would.
+const AUTO_SNAPSHOT: &str = "com.sun:auto-snapshot";
+
+/// How long a zfs command that goes through every dataset may run: on a
+/// small machine one takes 15 to 20 ms a dataset, so with two thousand of
+/// them it outlasts the runner's own limit.  (bko-rescue waits for a
+/// report's dump by it: rescue's app/report.rs, REPORT_MS.)
+const WALK_LIMIT: Duration = Duration::from_secs(600);
+
+/// Why a zfs command that goes through every dataset gave nothing, and
+/// whether that is for want of time.
+struct NoWalk {
+    why: String,
+    late: bool,
+}
+
+/// What `zfs ARGS`, which goes through every dataset, prints within LIMIT.
+/// One that fails is run once more, as load refuses a dump without its
+/// answer; not one that ran out of its time.
+fn zfs_walk(sys: &Sys, args: &[&str], limit: Duration) -> Result<String, NoWalk> {
+    let cmd = args.first().copied().unwrap_or_default();
+    for _ in 0..2 {
+        let start = Instant::now();
+        if let Some(out) = sys.run_within("zfs", args, limit) {
+            return Ok(out);
+        }
+        if !sys.installed("zfs") {
+            return Err(NoWalk { why: "zfs isn't installed".into(), late: false });
+        }
+        if start.elapsed() >= limit {
+            let why = format!("`zfs {cmd}` hadn't ended after {} minutes", limit.as_secs() / 60);
+            return Err(NoWalk { why, late: true });
+        }
+    }
+    Err(NoWalk { why: format!("`zfs {cmd}` failed"), late: false })
+}
+
+/// A dataset's own property, by name: (dataset, property, source).
+type OwnName = (String, String, String);
+
+/// The imported pools' file systems and volumes, in zfs's order: `zfs
+/// list`'s columns of each and its own properties; and, where zfs doesn't
+/// say all of it, why and what the dump then lacks.  The columns and the
+/// values may hold tabs and newlines (`zfs_text`), the names can't, so it
+/// is by the names that both are told apart.
+fn zfs_datasets(sys: &Sys) -> (Vec<Value>, Option<(String, &'static str)>) {
+    let none = |e: NoWalk| (Vec::new(), Some((e.why, "none of their datasets")));
+    let (cols, listed) = match zfs_list(sys) {
+        Ok(l) => l,
+        Err(e) => return none(e),
+    };
+    let get = |sources: &str, fields: &str| {
+        zfs_walk(
+            sys,
+            &["get", "-H", "-p", "-t", "filesystem,volume", "-s", sources, "-o", fields, "all"],
+            WALK_LIMIT,
+        )
+    };
+    // (A dataset's type, say, has no source: so each dataset has a line.)
+    let (names, own) = match get("local,received,none", "name,property,source") {
+        Ok(out) => zfs_get_names(&out),
+        Err(e) => return none(e),
+    };
+    let (props, error) = match get("local,received", "name,property,value,source") {
+        Ok(out) => (own_properties(sys, &out, own), None),
+        Err(e) => (BTreeMap::new(), Some((e.why, "none of their datasets' own properties"))),
+    };
+    let cell = |v: &str| {
+        if v == "-" {
+            Value::Null
+        } else {
+            v.parse::<u64>().map_or_else(|_| Value::from(v), Value::UInt)
+        }
+    };
+    let own_value = |ds: &str| {
+        let own = props.get(ds)?.0.iter().find(|(p, _)| p == AUTO_SNAPSHOT)?;
+        own.1.get_str("value").map(cell)
+    };
+    let recs = zfs_text::records(&listed, &names, 1);
+    let mut datasets = Vec::with_capacity(names.len());
+    for (ds, rec) in names.iter().zip(recs) {
+        let row = rec
+            .map(|r| r.split('\t').map(str::to_string).collect::<Vec<_>>())
+            .filter(|r| r.len() + 1 == cols.len())
+            .or_else(|| zfs_list_one(sys, ds, &cols));
+        let Some(row) = row else {
+            sys.warn(format!("`zfs list {ds}` failed: {ds} isn't recorded, so load doesn't make it (if it was destroyed while the dump was made, that is as it should be)"));
+            continue;
+        };
+        let mut o = Obj::new().set("name", ds.as_str());
+        for (k, v) in cols[1..].iter().zip(&row) {
+            o.put(k, cell(v));
+        }
+        let auto = std::iter::successors(Some(ds.as_str()), |d| d.rsplit_once('/').map(|(up, _)| up))
+            .find_map(own_value);
+        o.put(AUTO_SNAPSHOT, auto.unwrap_or(Value::Null));
+        // Every property set on a dataset or received with it, user
+        // properties included: the columns are for people to read, these
+        // are what `zfs create -o` needs to make the dataset again.
+        o.put("properties", props.get(ds).cloned().unwrap_or_default());
+        datasets.push(o.build());
+    }
+    (datasets, error)
+}
+
+/// `zfs list -H -p`'s text for every file system and volume, and its
+/// columns.  A zfs without some of COLUMNS (illumos': no acltype, no
+/// relatime) refuses the list: then only the columns its datasets have.
+fn zfs_list(sys: &Sys) -> Result<(Vec<&'static str>, String), NoWalk> {
+    // (origin, volsize and the like show only on datasets that have one:
+    // kept, as every zfs has them.)
+    const CLASSIC: [&str; 10] = [
+        "name",
+        "type",
+        "origin",
+        "volsize",
+        "volblocksize",
+        "mounted",
+        "encryption",
+        "encryptionroot",
+        "keyformat",
+        "keylocation",
+    ];
+    let list = |cols: &[&str]| {
+        let cols = cols.join(",");
+        zfs_walk(sys, &["list", "-H", "-p", "-t", "filesystem,volume", "-o", &cols], WALK_LIMIT)
+    };
+    let mut cols = COLUMNS.to_vec();
+    let refused = match list(&cols) {
+        Ok(out) => return Ok((cols, out)),
+        Err(e) if e.late => return Err(e),
+        Err(e) => e,
+    };
+    let known = ["get", "-H", "-t", "filesystem,volume", "-o", "property", "all"];
+    let known = zfs_walk(sys, &known, WALK_LIMIT).map_err(|_| refused)?;
+    let known: BTreeSet<&str> = known.lines().map(str::trim).collect();
+    cols.retain(|c| CLASSIC.contains(c) || known.contains(c));
+    list(&cols).map(|out| (cols, out))
+}
+
+/// DS's row by itself, less its name: `zfs list`'s COLS, those that hold
+/// free text each asked for alone.  None when zfs doesn't say.
+fn zfs_list_one(sys: &Sys, ds: &str, cols: &[&str]) -> Option<Vec<String>> {
+    let plain: Vec<&str> = cols.iter().copied().filter(|c| !zfs_text::free_text(c)).collect();
+    let out = sys.run("zfs", &["list", "-H", "-p", "-o", &plain.join(","), ds])?;
+    let row: Vec<&str> = out.trim_end_matches('\n').split('\t').collect();
+    if row.len() != plain.len() || row[0] != ds {
+        return None;
+    }
+    let mut row = row.into_iter();
+    let mut whole = Vec::with_capacity(cols.len());
+    for c in cols {
+        whole.push(if zfs_text::free_text(c) {
+            let v = sys.run("zfs", &["get", "-H", "-p", "-o", "value", c, ds])?;
+            v.strip_suffix('\n').unwrap_or(&v).to_string()
+        } else {
+            row.next()?.to_string()
+        });
+    }
+    whole.remove(0);
+    Some(whole)
+}
+
+/// `zfs get -H -s local,received,none -o name,property,source all`'s lines:
+/// every dataset, and the properties set on each or received with it.  None
+/// of the three fields can hold a tab or a newline.
+fn zfs_get_names(out: &str) -> (Vec<String>, Vec<OwnName>) {
+    let mut datasets: Vec<String> = Vec::new();
+    let mut own = Vec::new();
+    for l in out.split('\n') {
+        let [ds, prop, source] = l.split('\t').collect::<Vec<_>>()[..] else {
+            continue;
+        };
+        if datasets.last().is_none_or(|d| d != ds) {
+            datasets.push(ds.to_string());
+        }
+        if matches!(source, "local" | "received") {
+            own.push((ds.to_string(), prop.to_string(), source.to_string()));
+        }
+    }
+    (datasets, own)
+}
+
+/// Each dataset's own properties: OWN's, their values from TEXT, what `zfs
+/// get -H -s local,received -o name,property,value,source all` prints.  A
+/// value TEXT doesn't settle, or whose source is another by now, is asked
+/// for alone.
+fn own_properties(sys: &Sys, text: &str, own: Vec<OwnName>) -> BTreeMap<String, Obj> {
+    let keys: Vec<String> = own.iter().map(|(ds, prop, _)| format!("{ds}\t{prop}")).collect();
+    let recs = zfs_text::records(text, &keys, 2);
+    let mut props: BTreeMap<String, Obj> = BTreeMap::new();
+    for ((ds, prop, source), rec) in own.into_iter().zip(recs) {
+        let whole = rec
+            .and_then(|r| r.strip_suffix(source.as_str())?.strip_suffix('\t'))
+            .map(|v| (v.to_string(), source));
+        let Some((value, source)) = whole.or_else(|| zfs_get_one(sys, &ds, &prop)) else {
+            sys.warn(format!("`zfs get {prop} {ds}` failed: {ds}'s {prop}, set on it, isn't recorded; load makes {ds} without it"));
+            continue;
+        };
+        let p = Obj::new().set("value", value).set("source", source);
+        props.entry(ds).or_default().put(&prop, p);
+    }
+    props
+}
+
+/// DS's own PROP, alone: `zfs get -H -p -s local,received -o value,source
+/// -- PROP DS` (a user property's name may start with a dash), which
+/// prints the value as it is, then a tab and the source.  None when it
+/// fails or prints nothing (the property is no longer set there).
+fn zfs_get_one(sys: &Sys, ds: &str, prop: &str) -> Option<(String, String)> {
+    let out = sys.run("zfs", &["get", "-H", "-p", "-s", "local,received", "-o", "value,source", "--", prop, ds])?;
+    let out = out.strip_suffix('\n').unwrap_or(&out);
+    let (v, s) = out.rsplit_once('\t')?;
+    Some((v.to_string(), s.to_string()))
 }
 
 /// An imported pool's whole vdev tree (data, log, special, dedup, cache and
@@ -682,9 +821,9 @@ fn stale_pool_warnings(sys: &Sys, label_pools: &[Value], tools: &Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sys::{FakeRunner, SourceChroot};
+    use crate::sys::{FakeRunner, Runner, SourceChroot, ZFS_NAMES, ZFS_OWN};
 
-    const COLS: &str = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies,com.sun:auto-snapshot";
+    const COLS: &str = "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies";
 
     /// rpool as `zfs` shows it imported with ALT as its altroot (none: as
     /// the running system imports it), read-only or not.
@@ -692,7 +831,7 @@ mod tests {
         let a = alt.unwrap_or("");
         let row = |name: &str, used: u64, mp: &str, canmount: &str| {
             format!(
-                "{name}\tfilesystem\t{used}\t1000\t96\t{mp}\t{canmount}\tyes\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\t-\n"
+                "{name}\tfilesystem\t{used}\t1000\t96\t{mp}\t{canmount}\tyes\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\n"
             )
         };
         let root_mp = if a.is_empty() {
@@ -725,8 +864,7 @@ mod tests {
             .with("zpool list -H -o name", "rpool\n")
             .with("zpool get -H -p -o property,value,source all rpool", &get)
             .with(COLS, &list)
-            .with(
-                "zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all",
+            .with_zfs_props(
                 &format!("rpool\tmountpoint\t{root_mp}\tlocal\nrpool/ROOT/ubuntu\tmountpoint\t{root_mp}\tlocal\nrpool/data\tmountpoint\tlegacy\tlocal\n"),
             )
     }
@@ -897,42 +1035,463 @@ mod tests {
         assert!(mounted(&zfs_tools_json(&s, true)).iter().all(|(_, y)| y == "yes"));
     }
 
-    /// Audit r2names-2: `zfs get -H` prints a value as it is, so a user
-    /// property holding a newline or a tab spans lines or fields.  The dump
-    /// records the whole value and its source, or the restored dataset
-    /// lacks what the source had.
+    /// Audit zfs-2: a clone of an encrypted dataset that isn't under it is
+    /// said at dump (load refuses it); one under its encryption root isn't.
     #[test]
-    #[ignore = "r2names-2: a ZFS property holding a newline or tab is recorded cut"]
-    fn audit_r2names2_property_values_with_newline_or_tab_are_recorded_whole() {
-        let r = runner(None, false).with(
-            "zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all",
-            "rpool/data\tcom.example:notes\tline 1\nline 2\tlocal\n\
-             rpool/data\tcom.example:tabbed\ta\tb\tlocal\n\
-             rpool/data\tmountpoint\tlegacy\tlocal\n",
-        );
-        let v = tools(r, None);
-        let data = v
-            .get("datasets")
-            .and_then(Value::as_array)
-            .unwrap()
-            .iter()
-            .find(|d| d.get_str("name") == Some("rpool/data"))
-            .unwrap();
-        let prop = |p: &str| {
-            let at = |k: &str| data.at(&["properties", p, k]).and_then(Value::as_str);
-            (at("value"), at("source"))
+    fn an_encrypted_clone_outside_its_encryption_root_is_said() {
+        let row = |name: &str, root: &str, origin: &str| {
+            format!("{name}\tfilesystem\t1\t1000\t96\t/{name}\ton\tyes\taes-256-gcm\t{root}\tpassphrase\tprompt\tavailable\t{origin}\tlz4\t131072\t-\t-\tposix\tsa\tauto\tnone\toff\tsensitive\ton\ton\t1\n")
         };
-        assert_eq!(
-            [
-                prop("com.example:notes"),
-                prop("com.example:tabbed"),
-                prop("mountpoint"),
-            ],
-            [
-                (Some("line 1\nline 2"), Some("local")),
-                (Some("a\tb"), Some("local")),
-                (Some("legacy"), Some("local")),
-            ]
-        );
+        let list = row("rpool/secure", "rpool/secure", "-")
+            + &row("rpool/secure/sub", "rpool/secure", "-")
+            + &row("rpool/inner", "rpool/secure", "-").replace("rpool/inner", "rpool/secure/clone")
+            + &row("rpool/work", "rpool/secure", "rpool/secure@s");
+        let t = crate::testutil::Tree::new("zfs-clone-key");
+        let s = Sys::new(t.root(), Box::new(runner(None, false).with(COLS, &list)), true);
+        zfs_tools_json(&s, true);
+        let w: Vec<String> = s.warnings().into_iter().filter(|w| w.contains("key of")).collect();
+        assert!(w.len() == 1 && w[0].contains("rpool/work"), "{w:?}");
+    }
+
+    /// A dataset as the tests' zfs has it: its name, its mountpoint and
+    /// keylocation, and its own properties (property, value, source).
+    type Ds<'a> = (&'a str, [&'a str; 2], Vec<(&'a str, &'a str, &'a str)>);
+    /// `Ds` as the dump has it.
+    type Recorded = (String, [String; 2], Vec<(String, String, String)>);
+
+    /// `Ds`'s value in `zfs list`'s column COL.
+    fn column<'a>(ds: &Ds<'a>, col: &str) -> &'a str {
+        match col {
+            "name" | "encryptionroot" => ds.0,
+            "type" => "filesystem",
+            "mountpoint" => ds.1[0],
+            "canmount" => "on",
+            "mounted" => "yes",
+            "encryption" => "aes-256-gcm",
+            "keyformat" => "passphrase",
+            "keylocation" => ds.1[1],
+            "keystatus" => "available",
+            "copies" => "1",
+            _ => "-",
+        }
+    }
+
+    /// The runner whose zfs has POOL, and answers each command the dump
+    /// gives it as zfs does: a value as it is, whatever is in it.
+    fn zfs_has(pool: &[Ds<'_>]) -> FakeRunner {
+        let row = |ds: &Ds<'_>, cols: &[&str]| {
+            cols.iter().map(|c| column(ds, c)).collect::<Vec<_>>().join("\t") + "\n"
+        };
+        let mut r = FakeRunner::default()
+            .with("zpool list -H -o name", "rpool\n")
+            .with(COLS, &pool.iter().map(|d| row(d, &COLUMNS)).collect::<String>());
+        let plain: Vec<&str> = COLUMNS.iter().copied().filter(|c| !zfs_text::free_text(c)).collect();
+        let (mut own, mut names) = (String::new(), String::new());
+        for ds in pool {
+            let n = ds.0;
+            names += &format!("{n}\ttype\t-\n{n}\tcreation\t-\n");
+            r = r.with(&format!("zfs list -H -p -o {} {n}", plain.join(",")), &row(ds, &plain));
+            for c in ["mountpoint", "keylocation"] {
+                r = r.with(&format!("zfs get -H -p -o value {c} {n}"), &format!("{}\n", column(ds, c)));
+            }
+            for (p, v, src) in &ds.2 {
+                own += &format!("{n}\t{p}\t{v}\t{src}\n");
+                names += &format!("{n}\t{p}\t{src}\n");
+                r = r.with(&one(p, n), &format!("{v}\t{src}\n"));
+            }
+        }
+        r.with(ZFS_OWN, &own).with(ZFS_NAMES, &names)
+    }
+
+    /// The command that asks for DS's own PROP alone.
+    fn one(prop: &str, ds: &str) -> String {
+        format!("zfs get -H -p -s local,received -o value,source -- {prop} {ds}")
+    }
+
+    /// Every dataset the dump V records.
+    fn recorded(v: &Value) -> Vec<Recorded> {
+        let text = |v: &Value, k: &str| v.get_str(k).unwrap().to_string();
+        let own = |d: &Value| {
+            let props = d.get("properties").and_then(Value::as_object).unwrap();
+            props.iter().map(|(p, o)| (p.clone(), text(o, "value"), text(o, "source"))).collect()
+        };
+        v.arr_at(&["datasets"])
+            .iter()
+            .map(|d| (text(d, "name"), [text(d, "mountpoint"), text(d, "keylocation")], own(d)))
+            .collect()
+    }
+
+    /// POOL as the dump should have it.
+    fn whole(pool: &[Ds<'_>]) -> Vec<Recorded> {
+        let own = |d: &Ds<'_>| {
+            d.2.iter().map(|(p, v, s)| (p.to_string(), v.to_string(), s.to_string())).collect()
+        };
+        pool.iter().map(|d| (d.0.to_string(), d.1.map(str::to_string), own(d))).collect()
+    }
+
+    /// What the dump makes of POOL with the runner R: its section, its
+    /// warnings about datasets, and the zfs commands it gave.
+    fn dumped(r: FakeRunner) -> (Value, Vec<String>, Vec<String>) {
+        dumped_but(r, "")
+    }
+
+    /// The same where the command FAILS does.
+    fn dumped_but(r: FakeRunner, fails: &'static str) -> (Value, Vec<String>, Vec<String>) {
+        struct But(FakeRunner, &'static str);
+        impl Runner for But {
+            fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+                let out = self.0.run(prog, args);
+                out.filter(|_| format!("{prog} {}", args.join(" ")) != self.1)
+            }
+        }
+        // (A pool whose settings zpool doesn't tell is an error too.)
+        let get = "zpool get -H -p -o property,value,source all rpool";
+        let r = r.with(get, "ashift\t12\tlocal\n");
+        let calls = r.calls.clone();
+        let r = But(r, fails);
+        let t = crate::testutil::Tree::new("zfs-datasets");
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let v = zfs_tools_json(&s, true);
+        let w = s.warnings().into_iter().filter(|w| !w.starts_with("zpool status")).collect();
+        let zfs = calls.borrow().iter().filter(|c| c.starts_with("zfs ")).cloned().collect();
+        (v, w, zfs)
+    }
+
+    /// The pool of the tests below: eve may set user properties on her own
+    /// dataset, and nothing else.
+    fn eves(eve: &str) -> Vec<Ds<'_>> {
+        vec![
+            ("rpool", ["/", "prompt"], vec![("canmount", "off", "local")]),
+            ("rpool/ROOT/debian", ["/", "none"], vec![("mountpoint", "/", "local"), ("canmount", "noauto", "local")]),
+            ("rpool/eve", ["/home/eve", "none"], vec![("com.example:x", eve, "local"), ("mountpoint", "/home/eve", "local")]),
+            ("rpool/secret", ["/secret", "file:///root/key"], vec![("mountpoint", "/secret", "received"), ("sharenfs", "off", "local")]),
+        ]
+    }
+
+    /// Audit r2names-2: `zfs get -H` prints a value as it is, so a user
+    /// property holding a newline or a tab spans lines or fields, and can
+    /// read as another dataset's record.  The dump records each value whole
+    /// and its source, and no record a value made up; only what the text
+    /// leaves open is asked for alone.
+    #[test]
+    fn audit_r2names2_property_values_with_newline_or_tab_are_recorded_whole() {
+        let x = one("com.example:x", "rpool/eve");
+        // (eve's value, what is asked for alone)
+        let cases: [(&str, Vec<String>); 9] = [
+            ("line 1\nline 2", vec![x.clone()]),
+            ("a\tb", vec![]),
+            ("\t\t", vec![]),
+            ("p\tlocal\nq", vec![x.clone()]),
+            ("v\n", vec![x.clone()]),
+            ("\n", vec![x.clone()]),
+            // A share of a dataset that has none.
+            ("a\tlocal\nrpool\tsharenfs\ton", vec![x.clone()]),
+            // The next record of her own dataset, as another.
+            (
+                "a\tlocal\nrpool/eve\tmountpoint\t/etc",
+                vec![x.clone(), one("mountpoint", "rpool/eve")],
+            ),
+            // Another's: the record itself and the one that ends at it.
+            (
+                "a\tlocal\nrpool/secret\tsharenfs\ton",
+                vec![x, one("mountpoint", "rpool/secret"), one("sharenfs", "rpool/secret")],
+            ),
+        ];
+        for (value, alone) in cases {
+            let pool = eves(value);
+            let (v, w, zfs) = dumped(zfs_has(&pool));
+            assert_eq!(recorded(&v), whole(&pool), "{value:?}");
+            assert_eq!(v.get("error"), None, "{value:?}");
+            assert_eq!(zfs[..3], [COLS, ZFS_NAMES, ZFS_OWN], "{value:?}");
+            assert_eq!(zfs[3..], alone, "{value:?}");
+            assert!(w.is_empty(), "{w:?}");
+        }
+    }
+
+    /// The same of `zfs list`'s rows: `mountpoint` and `keylocation` are
+    /// free text, and a row in one, of another dataset, isn't recorded in
+    /// place of its own (review F2, 2026-12-23: `zfs create` without the
+    /// encryption); no user property is asked for there.
+    #[test]
+    fn rows_that_a_mountpoint_makes_up_are_not_recorded() {
+        let made_up = COLUMNS[1..].iter().fold("rpool/secret".to_string(), |r, c| {
+            r + "\t" + match *c {
+                "type" => "filesystem",
+                "encryption" => "off",
+                "mountpoint" => "/elsewhere",
+                _ => "-",
+            }
+        });
+        // (eve's mountpoint or keylocation, how many rows are asked for
+        // alone: hers, and secret's where hers has one of its name)
+        for (value, alone) in [
+            ("/a\nb", 1),
+            ("/a\tb", 1),
+            ("/a\n", 1),
+            (&format!("/a\n{made_up}"), 2),
+            (&format!("/a\n{made_up}\n"), 2),
+        ] {
+            for free in [0, 1] {
+                let mut pool = eves("y");
+                pool[2].1[free] = value;
+                let (v, w, zfs) = dumped(zfs_has(&pool));
+                assert_eq!(recorded(&v), whole(&pool), "{value:?}");
+                for (d, ds) in v.arr_at(&["datasets"]).iter().zip(&pool) {
+                    for c in ["type", "encryption", "encryptionroot", "keyformat", "keystatus"] {
+                        assert_eq!(d.get_str(c), Some(column(ds, c)), "{value:?}: {} {c}", ds.0);
+                    }
+                    assert_eq!(d.get_u64("copies"), Some(1), "{value:?}: {}", ds.0);
+                    assert!(d.get("origin").unwrap().is_null(), "{value:?}: {}", ds.0);
+                }
+                assert!(w.is_empty(), "{w:?}");
+                assert_eq!(zfs.len(), 3 + 3 * alone, "{value:?}: {zfs:?}");
+                let lists = zfs.iter().filter(|c| c.starts_with("zfs list"));
+                assert!(lists.clone().count() == 1 + alone && lists.clone().all(|c| !c.contains(':')));
+            }
+        }
+    }
+
+    /// Values made of pieces that read as fields, records and the ends of
+    /// records, in every free-text place at once: always the pool as it is.
+    #[test]
+    fn values_made_of_other_records_pieces_are_recorded_whole() {
+        let piece = [
+            "\n", "\t", "\n", "\tlocal", "\treceived\n", "x", "rpool/secret\t", "rpool/eve\t", "rpool\t",
+            "mountpoint\t", "sharenfs\ton", "com.example:x\t", "type\t-", "filesystem\t", "local\n", "/",
+        ];
+        let mut n = 20_261_223_u64;
+        let mut value = || {
+            let mut v = String::new();
+            loop {
+                // (Knuth's MMIX generator; its high bits.)
+                n = n.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                let i = usize::try_from(n >> 40).unwrap();
+                if i % 7 == 0 {
+                    return v;
+                }
+                v += piece[i / 7 % piece.len()];
+            }
+        };
+        for _ in 0..400 {
+            let v: [String; 6] = std::array::from_fn(|_| value());
+            let mut pool = eves(&v[0]);
+            pool[0].1[0] = &v[1];
+            pool[2].1 = [&v[2], &v[3]];
+            pool[3].1[1] = &v[4];
+            pool[3].2.push(("org.example:last", &v[5], "local"));
+            let (got, w, _) = dumped(zfs_has(&pool));
+            assert_eq!(recorded(&got), whole(&pool));
+            assert!(w.is_empty(), "{w:?}");
+        }
+    }
+
+    /// Review F1, 2026-12-23: `FreeBSD` 15.1's `zfs get -j` in the C locale,
+    /// which the dump runs zfs in, gives a character that isn't ASCII a
+    /// byte at a time ("/donn\u00c3\u00a9es").  The dump takes no value
+    /// from it: here beside a value of two lines, for which it once did.
+    #[test]
+    fn a_value_that_is_not_ascii_is_recorded_as_it_is() {
+        let json = r#"{"output_version":{"command":"zfs get","vers_major":0,"vers_minor":1},"datasets":{"rpool/rv/a":{"name":"rpool/rv/a","type":"FILESYSTEM","pool":"rpool","createtxg":"574","properties":{"com.example:owner":{"value":"Jos\u00c3\u00a9","source":{"type":"LOCAL","data":"-"}},"com.example:notes":{"value":"line 1\nline 2","source":{"type":"LOCAL","data":"-"}}}},"rpool/rv/don":{"name":"rpool/rv/don","type":"FILESYSTEM","pool":"rpool","createtxg":"578","properties":{"mountpoint":{"value":"/donn\u00c3\u00a9es","source":{"type":"LOCAL","data":"-"}}}}}}"#;
+        let pool = vec![
+            ("rpool", ["/rpool", "none"], vec![]),
+            ("rpool/rv/a", ["/rpool/rv/a", "none"], vec![("com.example:owner", "José", "local"), ("com.example:notes", "línea 1\nlínea 2", "local")]),
+            ("rpool/rv/don", ["/données", "none"], vec![("mountpoint", "/données", "local")]),
+        ];
+        let r = zfs_has(&pool)
+            .with("zfs get -j -p -t filesystem,volume -s local,received all", json);
+        let (v, w, zfs) = dumped(r);
+        assert_eq!(recorded(&v), whole(&pool));
+        assert!(w.is_empty(), "{w:?}");
+        assert!(zfs.iter().all(|c| !c.contains(" -j")), "{zfs:?}");
+    }
+
+    /// The usual dump: one `zfs list` and two `zfs get`s, none for a value
+    /// or a dataset alone, however many there are; and with one odd value
+    /// among them, that one's alone (review F5, 2026-12-23).
+    #[test]
+    fn a_large_pool_takes_three_commands_and_one_for_each_odd_value() {
+        let list = |n: usize| -> String {
+            let row = |ds: &str| COLUMNS[1..].iter().fold(ds.to_string(), |r, _| r + "\t-") + "\n";
+            row("rpool") + &(0..n).map(|i| row(&format!("rpool/d{i}"))).collect::<String>()
+        };
+        let own = |n: usize| -> String {
+            (0..n).map(|i| format!("rpool/d{i}\tcanmount\tnoauto\tlocal\nrpool/d{i}\tcom.example:n\t{i}\tlocal\n")).collect()
+        };
+        let r = FakeRunner::default()
+            .with("zpool list -H -o name", "rpool\n")
+            .with(COLS, &list(2000))
+            .with_zfs_props(&own(2000));
+        let (v, w, zfs) = dumped(r);
+        assert_eq!(v.arr_at(&["datasets"]).len(), 2001);
+        assert_eq!(v.str_at(&["datasets", "1700", "properties", "com.example:n", "value"]), Some("1699"));
+        assert_eq!(zfs, [COLS, ZFS_NAMES, ZFS_OWN]);
+        assert!(w.is_empty(), "{w:?}");
+
+        let mut r = FakeRunner::default()
+            .with("zpool list -H -o name", "rpool\n")
+            .with(COLS, &list(2000))
+            .with_zfs_props(&own(2000));
+        let names = r.run("zfs", &ZFS_NAMES.split(' ').skip(1).collect::<Vec<_>>()).unwrap();
+        r.calls.borrow_mut().clear();
+        r = r
+            .with(ZFS_NAMES, &names)
+            .with(ZFS_OWN, &own(2000).replace("\t1234\t", "\t12\n34\t"))
+            .with(&one("com.example:n", "rpool/d1234"), "12\n34\tlocal\n");
+        let (v, w, zfs) = dumped(r);
+        assert_eq!(v.str_at(&["datasets", "1235", "properties", "com.example:n", "value"]), Some("12\n34"));
+        assert_eq!(zfs, [COLS, ZFS_NAMES, ZFS_OWN, &one("com.example:n", "rpool/d1234")]);
+        assert!(w.is_empty(), "{w:?}");
+    }
+
+    /// `com.sun:auto-snapshot` as `zfs list` had it in a column of its own:
+    /// the dataset's, else its nearest parent's that has one, else none.
+    #[test]
+    fn the_auto_snapshot_column_is_worked_out_from_the_own_properties() {
+        let auto = |v: &'static str, s: &'static str| vec![(AUTO_SNAPSHOT, v, s)];
+        let pool = vec![
+            ("rpool", ["/", "none"], vec![("com.sun:auto-snapshot:daily", "x", "local")]),
+            ("rpool/a", ["/a", "none"], auto("false", "local")),
+            ("rpool/a/b", ["/a/b", "none"], vec![]),
+            ("rpool/a/b/c", ["/a/b/c", "none"], auto("true\nfalse", "received")),
+            ("rpool/a/b/c/d", ["/a/b/c/d", "none"], vec![("atime", "off", "local")]),
+            ("rpool/ab", ["/ab", "none"], auto("-", "local")),
+            ("rpool/n", ["/n", "none"], auto("7", "local")),
+        ];
+        let (v, _, _) = dumped(zfs_has(&pool));
+        let got: Vec<String> = v.arr_at(&["datasets"]).iter().map(|d| d.get(AUTO_SNAPSHOT).unwrap().compact()).collect();
+        assert_eq!(got, ["null", "\"false\"", "\"false\"", r#""true\nfalse""#, r#""true\nfalse""#, "null", "7"]);
+    }
+
+    /// A zfs that has some of the columns only (illumos) refuses the list:
+    /// then the dump asks for those its datasets have, and records them.
+    #[test]
+    fn a_zfs_without_some_columns_lists_those_it_has() {
+        const KNOWN: &str = "zfs get -H -t filesystem,volume -o property all";
+        let lacks = ["acltype", "relatime", "keystatus"];
+        let has: Vec<&str> = COLUMNS.iter().copied().filter(|c| !lacks.contains(c)).collect();
+        let list = |cols: &[&str]| format!("zfs list -H -p -t filesystem,volume -o {}", cols.join(","));
+        let pool = eves("y");
+        let mut r = zfs_has(&pool);
+        r.answers.remove(COLS);
+        // (`encryption` and the like show only on a dataset that has one.)
+        let known: String = has.iter().filter(|c| !c.starts_with("key") && !c.starts_with("enc")).map(|c| format!("{c}\nused\n")).collect();
+        let rows: String = pool
+            .iter()
+            .map(|d| has.iter().map(|c| column(d, c)).collect::<Vec<_>>().join("\t") + "\n")
+            .collect();
+        let (v, w, zfs) = dumped(r.with(KNOWN, &known).with(&list(&has), &rows));
+        assert_eq!(recorded(&v), whole(&pool));
+        let keys = |d: &Value| d.as_object().unwrap().iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+        let want: Vec<&str> = has.iter().copied().chain([AUTO_SNAPSHOT, "properties"]).collect();
+        assert_eq!(keys(&v.arr_at(&["datasets"])[0]), want);
+        assert_eq!(zfs, [COLS, COLS, KNOWN, &list(&has), ZFS_NAMES, ZFS_OWN]);
+        assert!(w.is_empty() && v.get("error").is_none(), "{w:?}");
+        // Nor can it say what they have: refused, as the list was.
+        let mut r = zfs_has(&pool);
+        r.answers.remove(COLS);
+        let (v, w, _) = dumped(r);
+        let e = v.get_str("error").unwrap();
+        assert!(e.contains("`zfs list` failed") && w == [e], "{w:?}");
+    }
+
+    /// Review F3 and F4, 2026-12-23: datasets whose own properties zfs
+    /// doesn't say would be made without them (no mountpoint=/, no
+    /// canmount), so the dump is refused by load, in its "error", and it
+    /// warns; after a second try.
+    #[test]
+    fn own_properties_that_cannot_be_read_refuse_the_dump() {
+        for (cmd, lacks) in [
+            (COLS, "none of their datasets"),
+            (ZFS_NAMES, "none of their datasets"),
+            (ZFS_OWN, "none of their datasets' own properties"),
+        ] {
+            let pool = eves("y");
+            let (v, w, zfs) = dumped_but(zfs_has(&pool), cmd);
+            let sub = cmd.split(' ').nth(1).unwrap();
+            let e = format!("ZFS pools are imported, but `zfs {sub}` failed, so the dump records {lacks}; bko-holt load refuses this dump: make zfs work and dump again");
+            assert_eq!(v.get_str("error"), Some(e.as_str()), "{cmd}");
+            assert_eq!(w, [e], "{cmd}");
+            assert_eq!(zfs.iter().filter(|c| *c == cmd).count(), 2, "{cmd}: {zfs:?}");
+            // The datasets are there where only their properties aren't.
+            let all = v.arr_at(&["datasets"]);
+            assert_eq!(all.len(), if cmd == ZFS_OWN { pool.len() } else { 0 }, "{cmd}");
+            assert!(all.iter().all(|d| d.get("properties").unwrap().as_object().unwrap().is_empty()));
+            assert!(zfs.iter().all(|c| !c.contains(" -- ")), "{zfs:?}");
+        }
+    }
+
+    /// One failure is tried again and forgotten; a command that ran out of
+    /// its time isn't given it twice; a zfs that isn't there isn't run on.
+    #[test]
+    fn a_failed_walk_is_tried_once_more_a_late_one_is_not() {
+        struct Fails {
+            times: std::cell::Cell<u32>,
+            sleeps: Duration,
+            there: bool,
+        }
+        impl Runner for Fails {
+            fn run(&self, _: &str, _: &[&str]) -> Option<String> {
+                std::thread::sleep(self.sleeps);
+                self.times.set(self.times.get() + 1);
+                (self.times.get() > 2).then(|| "out".to_string())
+            }
+            fn installed(&self, _: &str) -> bool {
+                self.there
+            }
+        }
+        let t = crate::testutil::Tree::new("zfs-walk");
+        // (failures before, sleep, limit, installed) and what comes of it.
+        let hour = Duration::from_secs(3600);
+        let ms = Duration::from_millis;
+        for (times, sleeps, limit, there, want) in [
+            (1, ms(0), hour, true, Ok("out")),
+            (2, ms(0), hour, true, Ok("out")),
+            (0, ms(0), hour, true, Err(("`zfs get` failed", false))),
+            (1, ms(30), ms(20), true, Err(("`zfs get` hadn't ended after 0 minutes", true))),
+            (1, ms(0), hour, false, Err(("zfs isn't installed", false))),
+        ] {
+            let r = Fails { times: std::cell::Cell::new(times), sleeps, there };
+            let s = Sys::new(t.root(), Box::new(r), true);
+            let got = zfs_walk(&s, &["get", "all"], limit);
+            let got = got.as_ref().map(String::as_str).map_err(|e| (e.why.as_str(), e.late));
+            assert_eq!(got, want, "{times} {sleeps:?} {limit:?} {there}");
+        }
+    }
+
+    /// Datasets and properties that came or went between the commands: one
+    /// the names have is asked for alone, and said where zfs has it no
+    /// more; one they don't have isn't recorded.
+    #[test]
+    fn datasets_and_properties_that_come_or_go_meanwhile() {
+        let pool = eves("y");
+        let without = |r: &FakeRunner, cmd: &str, line: &str| {
+            let all = r.answers[cmd].clone();
+            all.split_inclusive('\n').filter(|l| !l.starts_with(line)).collect::<String>()
+        };
+        // Not there yet when the list and the values were read.
+        let r = zfs_has(&pool);
+        let list = without(&r, COLS, "rpool/secret\t");
+        let own = without(&r, ZFS_OWN, "rpool/secret\tsharenfs\t");
+        let (v, w, zfs) = dumped(r.with(COLS, &list).with(ZFS_OWN, &own));
+        assert_eq!(recorded(&v), whole(&pool));
+        assert!(w.is_empty() && zfs.contains(&one("sharenfs", "rpool/secret")), "{w:?} {zfs:?}");
+        // Gone when the names were read.
+        let r = zfs_has(&pool);
+        let names = without(&r, ZFS_NAMES, "rpool/eve\t");
+        let (v, w, _) = dumped(r.with(ZFS_NAMES, &names));
+        let mut fewer = pool.clone();
+        fewer.remove(2);
+        assert_eq!(recorded(&v), whole(&fewer));
+        assert!(w.is_empty(), "{w:?}");
+        // Gone when they were asked for alone.
+        let mut r = zfs_has(&pool);
+        let list = without(&r, COLS, "rpool/eve\t");
+        let own = without(&r, ZFS_OWN, "rpool/secret\tsharenfs\t");
+        r.answers.retain(|k, _| !(k.starts_with("zfs list -H -p -o ") && k.ends_with(" rpool/eve")) && *k != one("sharenfs", "rpool/secret"));
+        let (v, w, _) = dumped(r.with(COLS, &list).with(ZFS_OWN, &own));
+        fewer[2].2.pop();
+        assert_eq!(recorded(&v), whole(&fewer));
+        assert_eq!(w.len(), 2, "{w:?}");
+        assert!(w[0].starts_with("`zfs get sharenfs rpool/secret` failed") && w[1].starts_with("`zfs list rpool/eve` failed: rpool/eve isn't recorded"), "{w:?}");
     }
 }

@@ -227,6 +227,24 @@ fn zfs_mounted_without_zpool_is_refused() {
             .contains(&format!("ZFS: {e}"))
     );
 
+    // And for own properties zfs doesn't say: without mountpoint=/ and
+    // canmount=noauto the root dataset would be made wrong (review F3 of
+    // audit r2names-2, 2026-12-23).
+    let (t, mut runner) = zfs_root_tree();
+    runner.answers.remove(crate::sys::ZFS_OWN);
+    let v = run(&t, true, runner);
+    let e = s(&v, &["storage", "zfs", "tools", "error"]);
+    assert_eq!(
+        e,
+        "ZFS pools are imported, but `zfs get` failed, so the dump records none of their datasets' own properties; bko-holt load refuses this dump: make zfs work and dump again"
+    );
+    assert_eq!(arr(&v, &["storage", "zfs", "tools", "datasets"]).len(), 2);
+    assert!(
+        zfs_root_plan(v.clone())
+            .problems
+            .contains(&format!("ZFS: {e}"))
+    );
+
     // With both there, none of it.
     let (t, runner) = zfs_root_tree();
     let v = run(&t, true, runner);
@@ -520,8 +538,8 @@ fn audit_zfs8_unmounted_datasets_are_said() {
     zfs_answer_more(
         &mut runner,
         "zfs list ",
-        "rpool/archive\tfilesystem\t5000000000\t2000\t5000000000\t/archive\tnoauto\tno\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\t-\n\
-         rpool/private\tfilesystem\t5000000000\t2000\t5000000000\t/private\ton\tno\taes-256-gcm\trpool/private\tpassphrase\tprompt\tunavailable\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\t-\n",
+        "rpool/archive\tfilesystem\t5000000000\t2000\t5000000000\t/archive\tnoauto\tno\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\n\
+         rpool/private\tfilesystem\t5000000000\t2000\t5000000000\t/private\ton\tno\taes-256-gcm\trpool/private\tpassphrase\tprompt\tunavailable\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\n",
     );
     zfs_answer_more(
         &mut runner,
@@ -1350,8 +1368,8 @@ fn zfs8_only_unbacked_unmounted_data_is_said() {
     zfs_answer_more(
         &mut runner,
         "zfs list ",
-        "rpool/empty\tfilesystem\t98304\t2000\t98304\t/empty\tnoauto\tno\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\t-\n\
-         rpool/archive\tfilesystem\t5000000000\t2000\t5000000000\t/archive\tnoauto\tno\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\t-\n",
+        "rpool/empty\tfilesystem\t98304\t2000\t98304\t/empty\tnoauto\tno\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\n\
+         rpool/archive\tfilesystem\t5000000000\t2000\t5000000000\t/archive\tnoauto\tno\toff\t-\tnone\tnone\t-\t-\tlz4\t131072\t-\t-\tposix\tsa\tauto\tformD\ton\tsensitive\ton\ton\t1\n",
     );
     let v = run(&t, true, runner);
     let said = |v: &Value| {

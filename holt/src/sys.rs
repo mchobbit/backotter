@@ -69,6 +69,14 @@ pub trait Runner {
         })
     }
 
+    /// `run` for a command that may need longer than `time_limit`: one that
+    /// goes through every dataset of a large ZFS pool, say.  LIMIT is its
+    /// own.
+    fn run_within(&self, prog: &str, args: &[&str], limit: Duration) -> Option<String> {
+        let _ = limit;
+        self.run(prog, args)
+    }
+
     /// Whether PROG is installed where `run` looks for it: `run` says None
     /// both for a tool that isn't there and for one that ran and failed,
     /// and a caller whose answer differs (no zpool on a system with ZFS
@@ -212,6 +220,10 @@ impl Runner for RealRunner {
             )),
             None => Err("failed".into()),
         }
+    }
+
+    fn run_within(&self, prog: &str, args: &[&str], limit: Duration) -> Option<String> {
+        Self { timeout: limit }.run(prog, args)
     }
 
     fn installed(&self, prog: &str) -> bool {
@@ -488,6 +500,14 @@ fn fill(r: &mut impl Read, buf: &mut [u8]) -> std::io::Result<usize> {
 /// waited for before `RealRunner` gives up on it.
 const KILL_GRACE: Duration = Duration::from_secs(2);
 
+/// The dump's two readings of the datasets' own properties
+/// (`crate::report::zfs`), as `FakeRunner`'s answers name them: the values,
+/// and the names of every dataset and of what is set on it.
+pub const ZFS_OWN: &str =
+    "zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all";
+pub const ZFS_NAMES: &str =
+    "zfs get -H -p -t filesystem,volume -s local,received,none -o name,property,source all";
+
 /// Answers from a table, for tests: key "prog arg1 arg2".  A command it
 /// has no answer for fails (`run_code`: with the status `exits` gives it,
 /// else it couldn't run); a program named by `without` isn't installed.
@@ -516,6 +536,40 @@ impl FakeRunner {
         self
     }
 
+    /// The datasets' own properties: OWN, what `zfs get -H -s
+    /// local,received -o name,property,value,source all` prints, four fields
+    /// a line (no value holding a tab or a newline).  The dump also asks for
+    /// the names alone (`ZFS_NAMES`), which are told from OWN and from the
+    /// `zfs list` the table has when it's asked, unless it has their answer.
+    pub fn with_zfs_props(self, own: &str) -> Self {
+        self.with(ZFS_OWN, own)
+    }
+
+    /// `ZFS_NAMES`'s answer that goes with the table's `zfs list` and
+    /// `ZFS_OWN`: a line for each dataset's type, which every one has and
+    /// none sets, then one for each of its own properties.
+    fn zfs_names(&self) -> Option<String> {
+        let list = self.answers.iter().find(|(k, _)| k.starts_with("zfs list -H -p "))?.1;
+        let own: Vec<[&str; 3]> = self
+            .answers
+            .get(ZFS_OWN)
+            .map_or("", String::as_str)
+            .lines()
+            .map(|l| match l.split('\t').collect::<Vec<_>>()[..] {
+                [n, p, _, s] => [n, p, s],
+                _ => panic!("not four fields: {l:?} (give the answer to {ZFS_NAMES} too)"),
+            })
+            .collect();
+        let of = |ds: &str| -> String {
+            own.iter().filter(|o| o[0] == ds).map(|o| o.join("\t") + "\n").collect()
+        };
+        let mut names = String::new();
+        for ds in list.lines().filter_map(|l| l.split('\t').next()) {
+            names.extend([ds, "\ttype\t-\n", &of(ds)]);
+        }
+        Some(names)
+    }
+
     /// PROG isn't installed: every run of it fails, and `installed` says so.
     pub fn without(mut self, prog: &str) -> Self {
         self.missing.push(prog.to_string());
@@ -540,7 +594,8 @@ impl Runner for FakeRunner {
         if !self.installed(prog) {
             return None;
         }
-        self.answers.get(&key).cloned()
+        let own = || (key == ZFS_NAMES).then(|| self.zfs_names()).flatten();
+        self.answers.get(&key).cloned().or_else(own)
     }
 
     fn run_code(&self, prog: &str, args: &[&str]) -> Option<(String, i32)> {
@@ -1236,6 +1291,12 @@ impl Sys {
 
     pub fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
         self.runner.run(prog, args)
+    }
+
+    /// Runs a system tool that may take up to LIMIT; see
+    /// `Runner::run_within`.
+    pub fn run_within(&self, prog: &str, args: &[&str], limit: Duration) -> Option<String> {
+        self.runner.run_within(prog, args, limit)
     }
 
     /// Runs a system tool and keeps its output even when it fails; see
@@ -3121,6 +3182,24 @@ mod tests {
         assert_eq!(TIME_LIMIT * SLOW, Duration::from_secs(300));
     }
 
+    /// `ZFS_NAMES` is answered from the list and the own properties the
+    /// table has when it's asked, or as the table says.
+    #[test]
+    fn fake_runner_tells_the_zfs_names() {
+        let names: Vec<&str> = ZFS_NAMES.split(' ').skip(1).collect();
+        let list = "zfs list -H -p -t filesystem,volume -o name,mountpoint";
+        let r = FakeRunner::default();
+        assert_eq!(r.run("zfs", &names), None);
+        let r = r.with(list, "a\t/a\na/b\t/b\n");
+        assert_eq!(r.run("zfs", &names).unwrap(), "a\ttype\t-\na/b\ttype\t-\n");
+        let r = r.with_zfs_props("a/b\tatime\toff\tlocal\na\tx:y\t\treceived\n");
+        assert_eq!(
+            r.run_within("zfs", &names, TIME_LIMIT).unwrap(),
+            "a\ttype\t-\na\tx:y\treceived\na/b\ttype\t-\na/b\tatime\tlocal\n"
+        );
+        assert_eq!(r.with(ZFS_NAMES, "z\n").run("zfs", &names).as_deref(), Some("z\n"));
+    }
+
     #[test]
     fn real_runner_runs_and_times_out() {
         let r = RealRunner {
@@ -3151,6 +3230,11 @@ mod tests {
         assert_eq!(quick.run("sh", &["-c", "sleep 9 & exec sleep 9"]), None);
         assert_eq!(quick.run("sh", &["-c", "sleep 9 & echo hi"]), None);
         assert!(t.elapsed() < Duration::from_secs(7), "{:?}", t.elapsed());
+        // Under a limit of its own a command has that long, not the
+        // runner's time.
+        let late = quick.run_within("sh", &["-c", "sleep 1; echo hi"], Duration::from_secs(60));
+        assert_eq!(late.as_deref(), Some("hi\n"));
+        assert_eq!(r.run_within("sleep", &["10"], Duration::from_millis(200)), None);
         // One that ends within the limit is waited for.
         assert_eq!(
             r.run("sh", &["-c", "(sleep 1; echo late) & echo early"])

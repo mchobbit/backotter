@@ -912,7 +912,25 @@ ht_phase_end() {  # P: its row in logs/phases.tsv
 
 ht_harness() { if declare -F harness >/dev/null; then harness "$1"; else bad "$1"; fi; }   # WHY (bs2-offline.sh has no harness)
 
-# Before the run's RESULT line: whether its phases all ended, then its peaks
+# A check that goes by something of the source's says nothing when that isn't there, and a run that
+# made fewer checks is a PASS like any (script audit issue 17: the second boot environment of void-zbm and
+# OpenIndiana).  So a driver's ht_always prints what runs of these guests always say, a line each: the
+# phase, how many PASS lines at least, the guests (an ERE of the whole name) and how the lines start.  A
+# run with no FAIL that says fewer is a harness failure.
+ht_always_held() {
+    declare -F ht_always >/dev/null || return 0
+    local p n g t have
+    while read -r p n g t; do
+        [[ " ${PHASES[*]} " == *" $p "* && $G =~ ^($g)$ ]] || continue
+        # (From the last header on: ht1-bsd.sh adds a rerun in K to the attempt's before it.)
+        have=$(awk -v t="PASS $t" '/^HoltTest1 / { n = 0 } index($0, t) == 1 { n++ } END { print n + 0 }' "$R/report.txt")
+        ((have >= n)) ||
+            ht_harness "${t%:}: a check left out with nothing said: $have of the $n PASS lines a run of $G has (the guest, or its dump, lacks what the check goes by; or ht_always in ${0##*/} is out of date)"
+    done < <(ht_always)
+}
+
+# Before the run's RESULT line: whether its phases all ended and made the
+# checks its guest always gets, then its peaks
 # (use past the reservation stops a run in RAM, the sampler, but the line
 # itself is no check).
 # In a script, an arithmetic or expansion error in a function (a $((...)) over
@@ -927,7 +945,7 @@ ht_summary() {
     : >"$R/.ht/summed"   # (the sampler stops nothing after this)
     if ((fails == 0 && HT_RAN < ${#PHASES[@]})); then   # (the words of the drivers' own guard, HT_VARIANT=rescue's)
         ht_harness "the run ended after $HT_RAN of its ${#PHASES[@]} phases (${PHASES[*]}), with no FAIL said: a shell error in the ${PHASES[HT_RAN]} phase (the run's log)"
-    fi
+    elif ((fails == 0)); then ht_always_held; fi
     [[ ! -e $R/.ht/lowfree ]] || ht_note "the RAM disk had under 1 GiB free; this run was within its reservation"
     [[ -z $HT_NOTE ]] || { say "note: $HT_NOTE"; HT_NOTE=""; }   # any added after the manifest's
     if [[ $HT_PEAK_ANON == - ]]; then mem="memory: not measured (no reservation's scope)"

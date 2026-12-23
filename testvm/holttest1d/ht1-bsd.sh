@@ -2795,6 +2795,8 @@ phase_verify() {
             bad "rescuer boots for the mtree comparison"
         fi
         vm_down "$rkey"
+    else
+        harness "mtree: not compared: no ${RESC##*/} (run the backup phase)"
     fi
     # (GELI: SSH answering means the loader took the passphrase load gave
     # the restored provider, and the kernel mounted the pool inside it.)
@@ -2899,6 +2901,27 @@ phase_verify() {
     # t2-only: json
     [[ -z $JSON_RUN || -n ${JPASS:-} ]] || json_verify
     # t2-only-end
+}
+
+# What a run of these guests always says, for ht1-lib.sh's ht_always_held (ht1.sh's ht_always says more).
+# Each goes by what the source's dump lists, and says nothing without it: an inactive boot environment,
+# a mirror's pool, a GELI provider with a key file, a onetime swap, a softraid volume.  Not BackShot2's
+# cases, which change the layout, nor a run by hand whose setting takes a check away.
+ht_always() {
+    # t2-only: bs2
+    [[ -z $BS2_RUN ]] || return 0
+    # t2-only-end
+    [[ -z ${HT_THROUGH:-}${HT_BE_MODE:-} ]] || return 0
+    cat <<'EOF'
+verify 1 omnios60(-mirror)?|oi2610(-bios)? mtree: boot environment
+verify 1 omnios60(-mirror)?|oi2610(-bios)? the boot environments' datasets
+verify 1 freebsd15-mirror|omnios58-mirror|omnios60-mirror the restored pool
+verify 1 freebsd15-geli-bios|freebsd15-geli-bootpool swapinfo:
+verify 1 freebsd15-geli-ufs|freebsd15-geli-bootpool geli status:
+verify 1 freebsd15-geli-ufs slot 1 opens the restored
+verify 1 freebsd15-geli-ufs the files on the restored
+verify 1 openbsd8-crypt bioctl
+EOF
 }
 
 say "HoltTest1 $G ($PLAT), run $RUN, $(date -u +%FT%TZ), phases: ${PHASES[*]}"

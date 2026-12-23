@@ -1103,8 +1103,9 @@ Each run also checks, as the plan asks:
   `(lvmid/VG-UUID/LV-UUID)` (GRUB's core image when /boot/grub is on an
   LV, as on `gentoo`: load's grub-install re-embeds it) must name the LV
   that holds /boot/grub, by `lvs -o vg_uuid,lv_uuid`; the report says
-  whether those are the source's UUIDs too.  A machine with no such
-  binary has no line (`logs/restored-lvmid.txt`, `source-lvmid.txt`).
+  whether those are the source's UUIDs too.  A source with no such
+  binary has no line (`logs/restored-lvmid.txt`, `source-lvmid.txt`); where
+  the source has one and the restored machine none, that is a FAIL.
 - a guest whose `vm-run-options` enroll a MOK (`--mok`: `anduinos2`, whose
   GRUB is signed on the machine with its own key) boots, source and
   restored disk alike, under Secure Boot with that MOK in shim's MokList.
@@ -1202,6 +1203,19 @@ Each run also checks, as the plan asks:
   (`logs/source-snapmgr.txt`, `restored-snapmgr.txt`), and a `note:` line
   saying how many of the UUIDs its records name are on the restored file
   system.  Recorded, never judged.
+
+A check that goes by something of the source's says nothing when that isn't
+there, so a run that lost one would pass like any other.  Two things hold
+that (script audit issue 17).  The records of the embedded LVM ids, the key
+files and the read-only snapshots end in a line of their own, and one
+without it (the ssh got no answer, or was cut) is a harness FAIL, not a
+guest with none.  And `ht_always`, in `ht1.sh` and in `ht1-bsd.sh`, lists
+what runs of the guests with such a thing always say: void-zbm's and
+OpenIndiana's second boot environment, an ostree rollback, an NVRAM entry, a
+key file.  A run with no other FAIL that says fewer of those lines is
+HARNESS, and the FAIL names the check.  A new guest with one gets a line
+there; a guest that loses it for good (an update) leaves it.  BackShot2's
+cases aren't held to the list.
 
 It differs from the plan above in these ways:
 

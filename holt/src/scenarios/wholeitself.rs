@@ -405,6 +405,42 @@ fn an_automount_is_a_use() {
     }
 }
 
+/// A swap area made for 64 KiB pages on a disk partitioned since: the GPT
+/// left its magic and took the place of its header, so it is no swap, of a
+/// size, UUID and label that are the GPT's bytes.
+#[test]
+fn a_swap_whose_header_a_gpt_took() {
+    let magic = |mut img: Vec<u8>| {
+        img[(1 << 16) - 10..1 << 16].copy_from_slice(b"SWAPSPACE2");
+        img
+    };
+    for img in [magic(damaged(gpt(2))), magic(over(&[], 2))] {
+        let found = crate::probe::probe_all(&MemSource(img.clone()));
+        assert!(
+            matches!(found.as_slice(), [c] if c.kind == "swap"),
+            "{found:?}"
+        );
+        let v = m(&img).dump();
+        assert_eq!(text(&v), text(&m(&img).before()));
+        let d = sdb(&v);
+        assert_eq!(
+            d.at(&["partition_table", "type"]),
+            Some(&Value::from("gpt"))
+        );
+        assert_eq!(d.get("content"), Some(&Value::Null));
+        let mut w = warning_texts(&v);
+        w.retain(|w| w.starts_with("sdb"));
+        assert!(
+            w.len() == 1
+                && w[0].contains("none of its 2 partitions")
+                && w[0].ends_with("and dump again"),
+            "{w:?}"
+        );
+        let f = on(&planned(&v), Stage::Format, "/dev/sdr");
+        assert!(!f.iter().any(|c| c.contains("mkswap")), "{f:?}");
+    }
+}
+
 /// Nothing says which is the real one, or both are: as before, to the byte.
 #[test]
 fn a_table_that_may_be_in_use_stays() {

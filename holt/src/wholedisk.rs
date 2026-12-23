@@ -29,7 +29,7 @@ use crate::bytes::{ByteSource, is_zero, sub};
 use crate::json::{Obj, Value};
 use crate::mounts;
 use crate::parttable::{self, Table, Unshown};
-use crate::probe::{self, Content};
+use crate::probe::{self, Content, misc};
 use crate::report::{self, Dev};
 use crate::sys::Sys;
 
@@ -155,10 +155,13 @@ fn by_tag<'a>(found: &'a [Content], spec: &str) -> Option<&'a Content> {
 }
 
 /// The signatures on SRC, a disk or array as a whole, less what a GPT left
-/// of an older FAT (`parttable::under_gpt`).
+/// of an older FAT (`parttable::under_gpt`) or swap (`misc::swap_fits`).
 pub(crate) fn signatures(src: &dyn ByteSource) -> Vec<Content> {
     let mut found = probe::probe_all(src);
-    found.retain(|c| !parttable::under_gpt(src, &c.kind));
+    found.retain(|c| match c.kind.as_str() {
+        "swap" => misc::swap_fits(src, c),
+        kind => !parttable::under_gpt(src, kind),
+    });
     found
 }
 

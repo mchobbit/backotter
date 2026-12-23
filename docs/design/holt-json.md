@@ -2783,7 +2783,9 @@ not the content.  Now:
   must be newer than that GPT: part of its signature at least is where the
   GPT's first copy was (two sectors and 16 KiB: sectors 0 to 33, or 0 to 5 of
   4 KiB), which writing the GPT would have destroyed (the user's decision,
-  2026-12-23).  dump warns then which of the two it took.
+  2026-12-23).  dump warns then which of the two it took.  A swap area whose
+  header the kernel would refuse is none: of one for 64 KiB pages a GPT leaves
+  the magic, and puts its entries where the header was.
   A bko-holt from before restores such a dump as any disk without a table.
   The table stays, and the dump is byte for byte as before (`tool.features`,
   below, and the warning of a disk in no use aside), where:

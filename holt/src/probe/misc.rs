@@ -9,8 +9,8 @@
 )]
 
 use super::Content;
-use crate::bytes::{ByteSource, le32, le64, sub, uuid};
-use crate::json::Obj;
+use crate::bytes::{ByteSource, be32, le32, le64, sub, uuid};
+use crate::json::{Obj, Value};
 
 /// Page sizes a Linux swap header may be built for.
 const PAGE_SIZES: &[u64] = &[4096, 8192, 16384, 65536];
@@ -62,6 +62,27 @@ pub fn swap(src: &dyn ByteSource) -> Option<Content> {
         });
     }
     None
+}
+
+/// Whether the swap area C, which `swap` found on SRC, a disk or array as a
+/// whole, can be one still: its header is version 1, in either byte order,
+/// and counts no more pages than SRC has, or the kernel refuses it
+/// (mm/swapfile.c, `read_swap_header`).  A GPT written over one made for
+/// 64 KiB pages leaves its magic, and has entries where its header was.
+pub fn swap_fits(src: &dyn ByteSource, c: &Content) -> bool {
+    let v = c.to_json();
+    let Some(page) = v.get("page_size").and_then(Value::as_u64) else {
+        return false;
+    };
+    // (The ancient v0 has no header.)
+    if src.read_at(page.saturating_sub(10), 10) == b"SWAP-SPACE" {
+        return true;
+    }
+    let h = src.read_at(1024, 8);
+    let read = if le32(&h, 0) == 1 { le32 } else { be32 };
+    let last = u64::from(read(&h, 4));
+    let pages = src.size().checked_div(page).unwrap_or(0);
+    read(&h, 0) == 1 && last > 0 && last < pages
 }
 
 pub fn iso9660(src: &dyn ByteSource) -> Option<Content> {
@@ -328,6 +349,57 @@ mod tests {
         assert_eq!(d.get("page_size").and_then(Value::as_u64), Some(65536));
         assert_eq!(c.uuid, None);
         assert_eq!(c.label, None);
+    }
+
+    /// What a disk that was swap has of it is none where the kernel would
+    /// refuse it: a GPT's entries for a header, more pages than the disk has.
+    #[test]
+    fn swap_that_fits_its_disk() {
+        let fits = |img: &[u8]| {
+            let src = MemSource(img.to_vec());
+            swap_fits(&src, &swap(&src).unwrap())
+        };
+        let with = |version: [u8; 4], last: [u8; 4], pages: usize| {
+            let mut img = sample::swap(256, "");
+            img[1024..1028].copy_from_slice(&version);
+            img[1028..1032].copy_from_slice(&last);
+            img.resize(pages * 4096, 0);
+            img
+        };
+        let (le, be) = (u32::to_le_bytes, u32::to_be_bytes);
+        assert!(fits(&sample::swap(256, "")));
+        for (version, last, pages, ok) in [
+            (le(1), le(255), 256, true),
+            (le(1), le(255), 1000, true),
+            (le(1), le(255), 255, false),
+            (le(1), le(0), 256, false),
+            (le(0), le(255), 256, false),
+            (le(2), le(255), 256, false),
+            // A big-endian machine's.
+            (be(1), be(255), 256, true),
+            (be(1), be(255), 255, false),
+            (be(1), be(0), 256, false),
+            (be(2), be(255), 256, false),
+            // Linux's type GUID, of a GPT's first partition.
+            (*b"\xaf\x3d\xc6\x0f", *b"\x83\x84\x72\x47", 256, false),
+        ] {
+            assert_eq!(
+                fits(&with(version, last, pages)),
+                ok,
+                "{version:?} {last:?} {pages}"
+            );
+        }
+        // A hibernation image's signature stands in for the magic, and the
+        // header stays; the ancient v0 has none.
+        for (magic, version, ok) in [
+            (b"S1SUSPEND\0", 1, true),
+            (b"S1SUSPEND\0", 0, false),
+            (b"SWAP-SPACE", 0, true),
+        ] {
+            let mut img = with(le(version), le(255 * version), 256);
+            img[4086..4096].copy_from_slice(magic);
+            assert_eq!(fits(&img), ok, "{magic:?} {version}");
+        }
     }
 
     #[test]

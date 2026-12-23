@@ -1744,9 +1744,15 @@ The JSON records how each container was made but never a key.
   GRUB asks for the passphrase, and GRUB 2.12 opens no argon2 keyslot: the
   new passphrase's keyslot takes the cost of the PBKDF2 keyslot no token
   names with the most iterations (its hash and iterations), though an
-  argon2id keyslot comes first.  With no such keyslot it is PBKDF2 still,
-  its iterations benchmarked on this machine, and a note says so (GRUB may
-  take longer to open it than the source's).  The keys follow how the original system
+  argon2id keyslot comes first.  A keyslot the dump found a key file
+  opening isn't the passphrase's.  Nor is a lone PBKDF2 keyslot beside an
+  argon2 one when a key file opens the container in a keyslot nothing
+  records (crypttab's, which the dump doesn't try): it may be the key
+  file's, whose cost can be far below what a typed passphrase needs, and
+  the passphrase's own the argon2 one (GRUB 2.14 opens those).  With no
+  such keyslot it is PBKDF2 still, its iterations benchmarked on this
+  machine, and a note says so (GRUB may take longer to open it than the
+  source's).  The keys follow how the original system
   unlocked itself (below).
 - Tokens (systemd-tpm2, systemd-fido2, clevis) can't be restored: they're
   bound to hardware or to keys the backup doesn't hold.  `plan` lists them,

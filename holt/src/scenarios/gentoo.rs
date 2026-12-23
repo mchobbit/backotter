@@ -590,12 +590,8 @@ fn gentoo_btrfs_subvolumes() {
     assert_eq!(s(&v, &["boot", "esps", "0", "mounted_at"]), "/efi");
     assert_eq!(s(&v, &["boot", "initramfs", "generator"]), "dracut");
     assert_eq!(s(&v, &["boot", "packages", "btrfs-progs"]), "6.17");
-    // The last word of /proc/cmdline keeps its newline (shell_words splits
-    // on blanks only); load trims the words it reads.
-    assert_eq!(
-        s(&v, &["boot", "cmdline", "storage", "rootflags"]).trim(),
-        "subvol=@"
-    );
+    // The last word of /proc/cmdline: cmdline_json trims the file's newline.
+    assert_eq!(s(&v, &["boot", "cmdline", "storage", "rootflags"]), "subvol=@");
     let subs: Vec<&str> = arr(&v, &["storage", "btrfs", "0", "subvolumes"])
         .iter()
         .map(|x| s(x, &["path"]))

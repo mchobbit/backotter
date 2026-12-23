@@ -2011,7 +2011,7 @@ lists every one.
 | `bystander_touched` | target.rs `bystander_problems`: a node the layout makes (`/dev/md/NAME`, an inactive array's too, `/dev/mapper/NAME`, `/dev/VG/LV`; OpenBSD's `DUID.a`, by the disklabel UID of a bystander or of a softraid volume on one) is there already on a bystander, or a Proxmox ESP's volume ID is on one (proxmox-boot-tool finds ESPs by `/dev/disk/by-uuid`) | `target` (the bystander), `flag`, `dev` | disconnect that disk, or the shell |
 | `pool_left_out` | target.rs `left_out_pool_problems` | `disk`, `pool` | another disk |
 | `wedge_clash` | other/load.rs | `disk`, `target` | the shell |
-| `layout_inconsistent` | sizes.rs; other/haiku.rs `layout_problems` (2026-12-23): a Haiku dump whose partitions are misnumbered, made by an older bko-holt from a disk with an empty entry before a used one in its table | `dev` | report |
+| `layout_inconsistent` | sizes.rs; other/haiku.rs `layout_problems` (2026-12-23): a Haiku dump by an older bko-holt, which misnumbered the partitions of a disk with an empty entry before a used one in its table, where which of them is Haiku's own can't be told (any other such dump load renumbers, with a note) | `dev` | report |
 | `fit_refused` | fit.rs `one` (about 50 refusal sites) | `disk`, `target`, `reason` (`other_family`, `no_table`, `no_partition`, `tied`, `logical`, `moves_bytes`, `fat_start`, `mbr_reach`, `table_too_small`, `inodes`, `xfs_ag`, `kept_luks_header`, `swap`, `member` (an md or ZFS member), `multi_device` (btrfs), `fs_unsupported`, `raw_partition` (a raw GPT partition, crate::rawpart: its size is exact), `no_usage`, `other`); an unknown or `other` reason shows the text | another disk |
 | `fit_over_pct` | fit.rs `one` | `disk`, `target`, `needed_pct`, `given_pct` | a second plan with the needed percentage |
 | `data_wont_fit` | fit.rs `data_fits` (new figures) | `disk`, `target`, `dev`, `mount`, `used_bytes`, `margin_bytes`, `needed_bytes`, `most_bytes` | another disk |
@@ -2098,7 +2098,9 @@ nothing in it, since no backup of files has its files; an LV's is still
 WARNING notes on BIOS boot code a restore doesn't write back: a disk that
 boots by BIOS too, GRUB in a partition behind another MBR's code, a hybrid
 MBR, a Puppy booted by BIOS; layload.md, "BIOS boot code that isn't
-written back").  Done's
+written back"; and, of a Haiku dump by an older bko-holt, the partitions
+load renumbered, and a WARNING where that dump lacks the EFI system
+partition's files: other/haiku.rs `layout_notes`).  Done's
 "after the first start" lines come from `token`, `pool_renamed`,
 `reformat` and the `tokens` list.
 

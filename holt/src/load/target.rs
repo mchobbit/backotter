@@ -2913,10 +2913,12 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     // NetBSD: a disk that isn't a target with a target partition's wedge name.
     let clashes = crate::other::load::wedge_clashes(src, &mapping.pairs, sys);
     mapping.problems.extend(clashes);
-    // Haiku: a dump with partitions by the wrong names, or / on a logical one.
+    // Haiku: a dump by an older bko-holt, its partitions renamed or no
+    // telling which is which; and / on a logical one.
     mapping
         .problems
         .extend(crate::other::haiku::layout_problems(src));
+    mapping.notes.extend(crate::other::haiku::layout_notes(src));
     // A filesystem bigger than its device: the dump is inconsistent, and
     // nothing is planned to fit it (sizes.rs).  Checked on the source's
     // sizes, before --fit-largest changes them.

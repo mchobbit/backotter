@@ -502,6 +502,7 @@ impl Layout {
         }
         let mut v = v;
         pv_on_md_member(&mut v);
+        crate::other::haiku::rename_parts(&mut v, &mut disks);
         mbr_efi_entry_devices(&mut v, &disks);
         Ok(Self { v, disks })
     }

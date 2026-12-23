@@ -11,6 +11,7 @@ use super::state::{State, Step};
 use crate::json::{Obj, Value};
 use crate::parttable::{TRIGGER, Unshown};
 use crate::sys::safe_dev_name;
+use crate::zfs_text;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -24,6 +25,9 @@ pub(super) use extra::{MASK_RE, SHARED_NAME_RE, esp_masks, shared_lib_names};
 /// An md array being put together: its UUID, its members with their event
 /// counts, and the first member's `mdadm --examine --export`.
 type MdGroup = (String, Vec<(String, u64)>, BTreeMap<String, String>);
+
+/// The pools whose bootfs can't be read, each with why.
+type Unread = Vec<(String, String)>;
 
 /// The way out of two LVs of one volume group that hold the same: no disk to
 /// disconnect, and `source open` activates both but for LVM's own mark.
@@ -2718,6 +2722,42 @@ impl<'a> Opener<'a> {
         Ok(())
     }
 
+    /// DS's property PROP, whole, whatever text it holds.
+    fn zfs_value(&self, prop: &str, ds: &str) -> R<String> {
+        let v = self.must("zfs_failed", &["zfs", "get", "-H", "-o", "value", prop, ds])?;
+        Ok(v.strip_suffix('\n').unwrap_or(&v).to_string())
+    }
+
+    /// The pools' file systems, as `zfs list` has them: each one's name,
+    /// its PLAIN columns and its FREE ones.  Those are free text, which
+    /// whoever may set it on a dataset of his own (`zfs allow`) can make
+    /// read as another's row (`crate::zfs_text`): so they are listed by
+    /// themselves and told by the names, and what can't be told so is asked
+    /// for alone.
+    fn zfs_rows(&self, plain: &[&str], free: &[&str]) -> R<Vec<Vec<String>>> {
+        let list = |cols: &[&str]| {
+            let cols = format!("name,{}", cols.join(","));
+            let mut argv = vec!["zfs", "list", "-r", "-H", "-o", &cols, "-t", "filesystem"];
+            argv.extend(self.pools.iter().map(String::as_str));
+            self.must("zfs_failed", &argv)
+        };
+        let mut rows = parse::tab_rows(&list(plain)?);
+        rows.retain(|r| r.len() == plain.len() + 1);
+        let names: Vec<String> = rows.iter().map(|r| r[0].clone()).collect();
+        let text = list(free)?;
+        let recs = zfs_text::records(&text, &names, 1);
+        for ((row, name), rec) in rows.iter_mut().zip(&names).zip(recs) {
+            let told = rec
+                .map(|r| r.split('\t').map(str::to_string).collect::<Vec<_>>())
+                .filter(|v| v.len() == free.len());
+            row.extend(match told {
+                Some(v) => v,
+                None => free.iter().map(|c| self.zfs_value(c, name)).collect::<R<_>>()?,
+            });
+        }
+        Ok(rows)
+    }
+
     fn zfs_keys(&mut self) -> R<()> {
         let mut argv = vec![
             "zfs",
@@ -2727,7 +2767,7 @@ impl<'a> Opener<'a> {
             "-p",
             "-o",
             "name,property,value",
-            "encryptionroot,keystatus,keyformat,keylocation",
+            "encryptionroot,keystatus",
             "-t",
             "filesystem,volume",
         ];
@@ -2739,7 +2779,8 @@ impl<'a> Opener<'a> {
             if g("encryptionroot") != ds || g("keystatus") != "unavailable" {
                 continue;
             }
-            let kl = g("keylocation");
+            // (Free text: asked for alone, not among the others.)
+            let kl = self.zfs_value("keylocation", &ds)?;
             let key = if let Some(path) = kl
                 .strip_prefix("file://")
                 .filter(|p| p.starts_with("/run/keystore/") && self.h.lexists(p))
@@ -3074,7 +3115,7 @@ impl<'a> Opener<'a> {
     /// The datasets to look for the root in: each pool's bootfs, else those
     /// mounted at /.  And the pools whose bootfs can't be read, with why:
     /// each dataset of theirs that it may name is among the first.
-    fn zfs_root_candidates(&self) -> (Vec<String>, Vec<(String, String)>) {
+    fn zfs_root_candidates(&self) -> R<(Vec<String>, Unread)> {
         let mut c = Vec::new();
         let mut unread = Vec::new();
         for p in &self.pools {
@@ -3089,24 +3130,14 @@ impl<'a> Opener<'a> {
             }
         }
         if self.pools.is_empty() || (!c.is_empty() && unread.is_empty()) {
-            return (c, unread);
+            return Ok((c, unread));
         }
         let named = !c.is_empty();
-        let mut argv = vec![
-            "zfs",
-            "list",
-            "-r",
-            "-H",
-            "-o",
-            "name,mountpoint,canmount,org.zfsbootmenu:active",
-            "-t",
-            "filesystem",
-        ];
-        argv.extend(self.pools.iter().map(String::as_str));
+        let rows = self.zfs_rows(&["canmount"], &["mountpoint", crate::zfs_be::ZBM_ACTIVE])?;
         let mut on = Vec::new();
         let mut maybe = Vec::new();
-        for r in parse::tab_rows(&self.cmd(&argv).stdout) {
-            let [ds, mp, cm, act] = r.as_slice() else {
+        for r in &rows {
+            let [ds, cm, mp, act] = r.as_slice() else {
                 continue;
             };
             let at_root = *mp == self.o.altroot || mp == "/";
@@ -3126,7 +3157,7 @@ impl<'a> Opener<'a> {
         // boot (canmount=on), the others being noauto.
         let mut c = if on.is_empty() { c } else { on };
         c.extend(maybe);
-        (c, unread)
+        Ok((c, unread))
     }
 
     fn zfs_mount_argv<'s>(ds: &'s str, legacy: bool, at: &'s str) -> Vec<&'s str> {
@@ -3141,7 +3172,7 @@ impl<'a> Opener<'a> {
     fn find_root(&mut self) -> R<Root> {
         let mut cands: Vec<(Root, String)> = Vec::new();
         let alt = self.o.altroot.clone();
-        let (datasets, unread) = self.zfs_root_candidates();
+        let (datasets, unread) = self.zfs_root_candidates()?;
         for ds in datasets {
             let legacy = self
                 .cmd(&["zfs", "get", "-H", "-o", "value", "mountpoint", &ds])
@@ -4293,20 +4324,8 @@ impl<'a> Opener<'a> {
             RootAt::Zfs { dataset, .. } => dataset.clone(),
             _ => String::new(),
         };
-        let mut argv = vec![
-            "zfs",
-            "list",
-            "-r",
-            "-H",
-            "-o",
-            "name,canmount,mountpoint,keystatus,mounted",
-            "-t",
-            "filesystem",
-        ];
-        let pools = self.pools.clone();
-        argv.extend(pools.iter().map(String::as_str));
-        let mut rows = parse::tab_rows(&self.must("zfs_failed", &argv)?);
-        rows.sort_by(|a, b| a.get(2).cmp(&b.get(2)));
+        let mut rows = self.zfs_rows(&["canmount", "keystatus", "mounted"], &["mountpoint"])?;
+        rows.sort_by(|a, b| a.get(4).cmp(&b.get(4)));
         // The other boot environments (another dataset at / that can be
         // mounted): neither they nor their children (the HOWTO layout's
         // ROOT/ubuntu_X/var/lib) are the installed system's.  A canmount=off
@@ -4321,12 +4340,12 @@ impl<'a> Opener<'a> {
                 r.first()
                     .is_some_and(|d| *d != root_ds && !(root_ds.starts_with(&format!("{d}/"))))
                     && r.get(1).is_some_and(|c| c != "off")
-                    && r.get(2).is_some_and(|m| *m == alt || m == "/")
+                    && r.get(4).is_some_and(|m| *m == alt || m == "/")
             })
             .filter_map(|r| r.first().cloned())
             .collect();
         for r in rows {
-            let [ds, cm, mp, ks, mounted] = r.as_slice() else {
+            let [ds, cm, ks, mounted, mp] = r.as_slice() else {
                 continue;
             };
             if *ds == root_ds {

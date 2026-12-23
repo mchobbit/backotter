@@ -2112,9 +2112,14 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) -> Vec<String> {
             };
             let mut too = String::new();
             if !d.beside.is_empty() {
+                let of_running = src.as_ref().and_then(|s| {
+                    let on = crate::wholedisk::signatures(s);
+                    crate::wholedisk::of_running(sys, ctx.devs, d, &on)
+                });
                 too = format!(
-                    ". {} is on {name} itself too, in use by nothing here, and isn't in this dump either: if that is what is wanted, and not the partitions, dump again with it in use (mounted, opened, or its array started)",
-                    d.beside.join(" and ")
+                    ". {} is on {name} itself too, in use by nothing here, and isn't in this dump either: {}",
+                    d.beside.join(" and "),
+                    of_running.as_deref().unwrap_or("if that is what is wanted, and not the partitions, dump again with it in use (mounted, opened, or its array started)")
                 );
                 both.push(name.clone());
             }
@@ -2129,7 +2134,9 @@ fn warn_unshown(sys: &Sys, ctx: &Ctx<'_>) -> Vec<String> {
 /// that table alone (`examine`).  What is mounted from such a disk is
 /// `unrecognised::named`'s to say, and a volume group's PV
 /// `unmakeable::lost_pvs`'.  (Not of an md member: its array is in
-/// the report and is made again.  Nor of SAID, which `warn_unshown` has.)
+/// the report and is made again, or `wholedisk` says that it isn't.  Nor of
+/// what an array that isn't started holds: started, it explains what is there.
+/// Nor of SAID, which `warn_unshown` has.)
 fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value, said: &[String]) {
     let named = crate::load::unrecognised::named(out);
     let pvs = crate::load::unmakeable::disks_of_lost_pvs(out);
@@ -2140,6 +2147,7 @@ fn warn_over_gpt(sys: &Sys, ctx: &Ctx<'_>, out: &Value, said: &[String]) {
             || named.iter().any(|n| n.dev == *name)
             || pvs.contains(name)
             || said.contains(name)
+            || crate::wholedisk::unstarted(sys, ctx.devs, d).is_some()
         {
             continue;
         }

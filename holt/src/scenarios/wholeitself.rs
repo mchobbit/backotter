@@ -793,19 +793,169 @@ fn an_md_member_in_use_or_long_gone_is_not_said() {
         (old_md090(over(&fs[..34 * 512], 0)), "0.90"),
     ] {
         let t = machine("wholeitself-runs", "", "");
-        t.disk("sdb", "8:16", &img, 512)
-            .file("/sys/block/sdb/holders/md0", "")
-            .file("/sys/block/md0/slaves/sdb", "")
-            .file("/sys/block/md0/md/dev-sdb/slot", "0\n")
-            .disk("md0", "9:0", &fs, 512)
-            .file("/sys/block/md0/size", "16256\n")
-            .file("/sys/block/md0/md/level", "raid1\n")
-            .file("/sys/block/md0/md/raid_disks", "2\n")
-            .file("/sys/block/md0/md/metadata_version", format!("{version}\n"))
-            .file("/sys/block/md0/md/array_state", "clean\n");
+        t.disk("sdb", "8:16", &img, 512);
+        array(&t, "md0", version, Some(&fs), &["sdb"]);
         let v = run(&t, true, FakeRunner::default());
         quiet(&v);
     }
+}
+
+/// T with the md array NAME, which has ON, if it runs, and is held by MEMBERS:
+/// one that isn't started has no size.
+fn array(t: &Tree, name: &str, version: &str, on: Option<&[u8]>, members: &[&str]) {
+    t.disk(name, "9:0", on.unwrap_or(&[]), 512)
+        .file(&format!("/sys/block/{name}/md/level"), "raid1\n")
+        .file(&format!("/sys/block/{name}/md/raid_disks"), "2\n")
+        .file(
+            &format!("/sys/block/{name}/md/metadata_version"),
+            format!("{version}\n"),
+        )
+        .file(
+            &format!("/sys/block/{name}/md/array_state"),
+            if on.is_some() {
+                "clean\n"
+            } else {
+                "inactive\n"
+            },
+        );
+    if on.is_some() {
+        t.file(&format!("/sys/block/{name}/size"), "16256\n");
+    }
+    for (slot, n) in members.iter().enumerate() {
+        let disk = n.trim_end_matches(char::is_numeric);
+        let dir = if disk == *n {
+            format!("/sys/block/{n}")
+        } else {
+            format!("/sys/block/{disk}/{n}")
+        };
+        t.file(&format!("{dir}/holders/{name}"), "")
+            .file(&format!("/sys/block/{name}/slaves/{n}"), "")
+            .file(
+                &format!("/sys/block/{name}/md/dev-{n}/slot"),
+                format!("{slot}\n"),
+            );
+    }
+}
+
+/// A member that was taken out of an array, or that failed: its array runs
+/// without it, on the other disk.  It isn't said to be of one that doesn't
+/// run, which starting would bring into the dump.
+#[test]
+fn a_stale_member_of_a_running_array() {
+    let fs = ext4(0x33, "data");
+    let blank = || vec![0u8; SIZE];
+    let gone = |parts| over(&[], parts);
+    let of_md0 = "it is of md0, which runs without this disk (a stale member, or a copy of one)";
+    let idle = "sdc: linux_raid_member is on the disk itself, in use by nothing here";
+    let short = format!("{idle}: {of_md0}, so a restore makes nothing of it; if");
+    let long = format!("this dump has linux_raid_member and not the table; {of_md0}; if the part");
+    let kept = format!("in use by nothing here, and isn't in this dump either: {of_md0}");
+    let v12 = |img| md_at(img, 4096);
+    for (version, live, stale, said) in [
+        ("1.2", v12(blank()), v12(blank()), &short),
+        ("1.2", v12(lost(512, &[])), v12(lost(512, &[])), &short),
+        ("1.2", v12(blank()), v12(gone(0)), &short),
+        ("1.2", v12(blank()), v12(gone(1)), &long),
+        // (Its table stays.)
+        ("0.90", old_md090(blank()), old_md090(gpt(0)), &short),
+        (
+            "0.90",
+            old_md090(blank()),
+            old_md090(damaged(gpt(1))),
+            &kept,
+        ),
+    ] {
+        for runs in [true, false] {
+            let t = machine("wholeitself-stale", "", "");
+            t.disk("sdb", "8:16", &live, 512)
+                .disk("sdc", "8:32", &stale, 512);
+            if runs {
+                array(&t, "md0", version, Some(&fs), &["sdb"]);
+            }
+            let v = run(&t, true, FakeRunner::default());
+            let w = warning_texts(&v);
+            let c = of(&w, "sdc");
+            assert!(c.len() == 1, "{c:?}");
+            assert_eq!(c[0].contains(said.as_str()), runs, "{said}: {c:?}");
+            assert_eq!(c[0].contains("start"), !runs, "{c:?}");
+            assert_eq!(of(&w, "sdb").len(), usize::from(!runs), "{w:?}");
+            assert_eq!(planned(&v).problems, [""; 0]);
+        }
+    }
+    // Another array's, beside it, is of one that doesn't run.
+    let mut other = v12(blank());
+    other[4096 + 16] ^= 1;
+    let t = machine("wholeitself-other", "", "");
+    t.disk("sdb", "8:16", &v12(blank()), 512)
+        .disk("sdc", "8:32", &other, 512);
+    array(&t, "md0", "1.2", Some(&fs), &["sdb"]);
+    let w = warning_texts(&run(&t, true, FakeRunner::default()));
+    let c = of(&w, "sdc");
+    assert!(
+        c.len() == 1 && c[0].contains("its array isn't running"),
+        "{c:?}"
+    );
+}
+
+/// An array that is assembled but not started (a degraded mirror that wasn't
+/// at boot) holds its members, and has no size: it isn't in the dump, and
+/// that is said, of the array.
+#[test]
+fn an_array_that_isnt_started() {
+    let fs = ext4(0x33, "data");
+    let blank = || vec![0u8; SIZE];
+    let gone = |parts| over(&[], parts);
+    let half = old_md090(over(&fs[..34 * 512], 0));
+    let said = |on: &str| {
+        format!(
+            "md127: an md array that is assembled but not started (on {on}): this dump has neither it nor what is on it, and a restore makes neither; if that is what is wanted, start it (`mdadm --run /dev/md127`) and dump again"
+        )
+    };
+    for (what, version, img) in [
+        ("no table", "1.2", md_at(blank(), 4096)),
+        ("a GPT of none", "1.2", md_at(gone(0), 4096)),
+        ("a GPT of one", "1.2", md_at(gone(1), 4096)),
+        ("1.1", "1.1", md_at(gone(1), 0)),
+        // Its filesystem shows at a member's start.
+        ("0.90 of an ext4", "0.90", half.clone()),
+    ] {
+        for members in [&["sdb"][..], &["sdb", "sdc"]] {
+            let dump = || {
+                let t = machine("wholeitself-unstarted", "", "");
+                for (n, devno) in [("sdb", "8:16"), ("sdc", "8:32")] {
+                    if members.contains(&n) {
+                        t.disk(n, devno, &img, 512);
+                    }
+                }
+                array(&t, "md127", version, None, members);
+                run(&t, true, FakeRunner::default())
+            };
+            let v = dump();
+            let w = warning_texts(&v);
+            assert_eq!(of(&w, "md127"), [&said(&members.join(", "))], "{what}");
+            // Nothing else is said of its members, not to clear their table.
+            assert!(of(&w, "sdb").is_empty(), "{what}: {w:?}");
+            // But for that, the dump is as before.
+            assert_eq!(silent(&v), silent(&as_before::dumps(dump)), "{what}");
+        }
+    }
+    // On a partition too.
+    let img = md_at(blank(), 4096);
+    let mut disk = gpt(1);
+    disk[1 << 20..(1 << 20) + 8192].copy_from_slice(&img[..8192]);
+    let t = machine("wholeitself-unstarted-part", "", "");
+    t.disk("sdb", "8:16", &disk, 512)
+        .partition("sdb", "sdb1", "8:17", 1, 2048, 2048, &disk);
+    array(&t, "md127", "1.2", None, &["sdb1"]);
+    let w = warning_texts(&run(&t, true, FakeRunner::default()));
+    assert_eq!(of(&w, "md127"), [&said("sdb1")]);
+    // Firmware RAID's container is never started: it holds the disks of the
+    // arrays in it.
+    let t = machine("wholeitself-container", "", "");
+    t.disk("sdb", "8:16", &blank(), 512);
+    array(&t, "md127", "external:imsm", None, &["sdb"]);
+    let w = warning_texts(&run(&t, true, FakeRunner::default()));
+    assert!(of(&w, "md127").is_empty(), "{w:?}");
 }
 
 /// A swap area made for 64 KiB pages on a disk partitioned since: the GPT

@@ -1489,8 +1489,8 @@ impl Builder<'_> {
     /// of the STAGES, `Stage::WRITING`'s.)
     fn nowhere_problem(&mut self, stages: &[&Vec<Cmd>]) {
         let mut at = self.names.nowhere.take();
-        // A partition that isn't in a table this run leaves as it is (Haiku):
-        // its disk, and why.  It stops this run's own steps only.
+        // A partition that isn't in a table this run leaves as it is (Haiku,
+        // NetBSD): its disk, and why.  It stops this run's own steps only.
         let disks = &self.layout.disks;
         let lost = |src: &str| {
             disks.iter().find_map(|d| {

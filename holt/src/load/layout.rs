@@ -59,9 +59,9 @@ pub struct Part {
     pub extended: bool,
     pub logical: bool,
     /// Where this run leaves the target's table as it is, on Haiku its node
-    /// in the target's directory, or why it has none there (other/haiku.rs
-    /// `find_in_place`), on NetBSD its wedge's name (other/load.rs
-    /// `find_wedges`).
+    /// in the target's directory (other/haiku.rs `find_in_place`), on NetBSD
+    /// its wedge's name (other/load.rs `find_wedges`), or why it has none
+    /// there.
     pub in_place: Option<Result<String, String>>,
     pub content: Value,
 }

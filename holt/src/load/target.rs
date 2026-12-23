@@ -1209,8 +1209,8 @@ pub(crate) fn not_in_place(p: &super::layout::Part, t: &TargetDisk) -> String {
         .iter()
         .filter(|x| x.1 <= end && last(x.1, x.2) >= p.start_lba && !room(x.0))
         .map(|&(n, start, sectors)| {
-            // (Haiku's name of it, which has another number.)
-            let named = |x: &&BlockDev| x.partition_number == Some(n);
+            // (Haiku's, which has another number; not the scan's "wd1:4".)
+            let named = |x: &&BlockDev| x.partition_number == Some(n) && !x.name.contains(':');
             let x = t.parts.iter().find(named);
             let name = x.map_or_else(|| format!("partition {n}"), |x| x.name.clone());
             format!("{name} (sectors {start}-{})", last(start, sectors))

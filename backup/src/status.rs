@@ -166,8 +166,9 @@ pub fn gather(h: &mut dyn SetupHost) -> Result<Status, Stop> {
         Vec::new()
     };
     let mut machine = None;
+    let look = run::Opening::Look;
     let backups =
-        run::open_repository(h.host(), &st, true, &mut machine, None, &mut |_| {}).map(|o| {
+        run::open_repository(h.host(), &st, look, &mut machine, None, &mut |_| {}).map(|o| {
             let (checked, unchecked, damaged_tagged) = sort_out(&o.snaps);
             let checked = checked.map(|s| {
                 let seq = match o.r.dump(

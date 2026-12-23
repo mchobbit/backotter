@@ -390,6 +390,29 @@ pub fn passes_over(s: &Snapshot, read: &NewestSystem) -> bool {
         )
 }
 
+/// What the install-ID check judges when no snapshot read says whose
+/// repository this is: PASSED, the first passed over (`passes_over`), or
+/// no snapshot.  UNREAD, why `check` couldn't read the newest one it went
+/// past, says nothing of that either.  A local repository is in the folder
+/// this install ID names, and holds the ID setup recorded, which is enough
+/// for a repair; a REST one has only that ID, which a second machine's
+/// copy of this state has too.
+///
+/// # Errors
+///
+/// UNREAD, on a REST server.
+pub fn none_read(
+    unread: Option<Stop>,
+    passed: Option<NewestSystem>,
+    rest: bool,
+) -> Result<NewestSystem, Stop> {
+    match unread {
+        Some(e) if rest => Err(e),
+        Some(_) => Ok(NewestSystem::NoSnapshot),
+        None => Ok(passed.unwrap_or(NewestSystem::NoSnapshot)),
+    }
+}
+
 /// Run step 1's install-ID check: the newest snapshot's system.json names
 /// this install ID (decision 10, open question 11).
 ///
@@ -757,6 +780,29 @@ mod tests {
             install_id_check(&other, &id).unwrap_err().exit,
             Exit::Refused
         );
+    }
+
+    /// With no system.json read, only a local repository is taken as this
+    /// machine's, and only where one couldn't be read.
+    #[test]
+    fn whose_repository_when_none_is_read() {
+        let unread = || Some(Stop::new(Exit::Failed, "snapshot_read", "x"));
+        let passed = || Some(NewestSystem::Missing(A.into()));
+        assert_eq!(
+            none_read(None, None, true).unwrap(),
+            NewestSystem::NoSnapshot
+        );
+        for rest in [false, true] {
+            assert_eq!(Some(none_read(None, passed(), rest).unwrap()), passed());
+        }
+        for passed in [None, passed()] {
+            let e = none_read(unread(), passed.clone(), true).unwrap_err();
+            assert_eq!((e.exit, e.code), (Exit::Failed, "snapshot_read"));
+            assert_eq!(
+                none_read(unread(), passed, false).unwrap(),
+                NewestSystem::NoSnapshot
+            );
+        }
     }
 
     #[test]

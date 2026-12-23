@@ -555,10 +555,11 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
    and logged; the target present and mounted under `/run/bko-backup/
    target` when it isn't mounted (else exit 4, quietly: a drive not
    plugged in is normal); the repository opens with the password and its
-   `config` id is the recorded `repository_id`; its newest snapshot's
+   `config` id is the recorded `repository_id`; it isn't marked damaged
+   (else exit 6, before any of its data is read); its newest snapshot's
    system.json names this install ID (else exit 3, "another machine's
-   repository"; open question 11 for a restored copy); the repository
-   isn't marked damaged (else exit 6).  Busy checks (exit 4): a package
+   repository"; open question 11 for a restored copy).
+   Busy checks (exit 4): a package
    manager holds its lock (dpkg, rpm, pacman, apk, xbps, zypper, emerge),
    an updater from bs1-common's `UPDATERS` list is active.
 2. **Hold awake** for the whole run (logind inhibitor: sleep, idle, lid),
@@ -846,6 +847,13 @@ this spec left it open, and what later steps fill in:
   that isn't the one built, every later run was refused as another
   machine's).  A checked snapshot's is never passed over; when every
   snapshot read is such, the newest is judged (refused) as before.
+- A system.json that can't be read at all (its pack lost or corrupt, as
+  the newest one's when a drive is pulled) stops a run (exit 1, naming
+  `check --repair`), but not `check` and `check --repair`, which go past
+  it, said, to an older snapshot's, judged as ever.  With none readable
+  a local repository is taken as this machine's by the folder it is in,
+  which this install ID names, and its recorded ID; a REST one isn't
+  (exit 1).
 - The bundle's SHA256SUMS (`/usr/local/lib/backotter`) is checked each
   run; a mismatch stops it (exit 1).  Its folder, that folder's parents
   and each file must be closed to other users' writes (a sticky folder

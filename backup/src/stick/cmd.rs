@@ -436,7 +436,8 @@ pub fn stick(h: &mut dyn Host, ask: &Ask, rep: &mut Report) -> Result<(), Stop> 
     };
     rep.say(&format!("stick {}", s.words()));
     let mut machine = None;
-    let o = crate::run::open_repository(h, &st, true, &mut machine, None, &mut |l| rep.say(l))?;
+    let look = crate::run::Opening::Look;
+    let o = crate::run::open_repository(h, &st, look, &mut machine, None, &mut |l| rep.say(l))?;
     let there = there.as_ref().and_then(|c| {
         sequence_there(&c.body, Some(&o.repository_id)).map(|n| (c.body.as_slice(), n))
     });

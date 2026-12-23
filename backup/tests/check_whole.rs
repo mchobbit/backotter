@@ -8,6 +8,7 @@
 //!
 //! A bad sector under an old data pack: damage, and `check --repair` takes
 //! the pack out; one more that can't be read for another reason: no repair;
+//! the newest backup's own packs lost: the repair works all the same;
 //! a pack that reads the second time: no finding; a drive that doesn't
 //! answer: exit 1, nothing marked, nothing moved.
 
@@ -394,6 +395,16 @@ fn packs(t: &Test, tpe: &str) -> Vec<String> {
         .collect()
 }
 
+/// The packs of TYPE a run of T adds.
+fn added(t: &mut Test, tpe: &str) -> Vec<String> {
+    let before = packs(t, tpe);
+    passes(t);
+    let mut now = packs(t, tpe);
+    now.retain(|p| !before.contains(p));
+    assert!(!now.is_empty());
+    now
+}
+
 /// A file N of its own (SEED's bytes) backed up: the data pack the run
 /// wrote it in.
 fn backed_up(t: &mut Test, n: &str, seed: u64) -> String {
@@ -483,6 +494,74 @@ fn a_repair_leaves_no_pack_unread() {
     assert!(taken_out(&t, &corrupt) && taken_out(&t, &unread));
     passes(&mut t);
     check(&mut t, true, false).unwrap();
+}
+
+/// QA 14: the newest backup's own packs lost or corrupt, its system.json
+/// in them: the checks go past it, a run stops at the damage mark, and the
+/// repair ends it.
+#[test]
+fn the_newest_backups_own_data() {
+    let tmp = TempDir::new("bkob-qa14");
+    let Some(mut t) = machine(&tmp) else { return };
+    let mended = |t: &mut Test, lost: &[String]| {
+        let text = stops(t, Exit::Failed, "snapshot_read");
+        assert!(text.contains("`bko-backup check --repair`"), "{text}");
+        fails(t, true, false, Exit::Damaged, "damaged");
+        stops(t, Exit::Damaged, "damaged");
+        fails(t, false, false, Exit::Damaged, "damaged");
+        check(t, false, true).unwrap();
+        assert_eq!(mark(t), None);
+        assert!(lost.iter().all(|p| !pack_at(&t.repo, p).exists()));
+        passes(t);
+        check(t, true, false).unwrap();
+    };
+    // Every byte of the first backup's data changed: no snapshot is left
+    // to say whose repository this is.
+    let first = packs(&t, "Data");
+    for p in &first {
+        let p = pack_at(&t.repo, p);
+        let b: Vec<u8> = std::fs::read(&p).unwrap().iter().map(|x| !x).collect();
+        mode(&p, 0o600);
+        std::fs::write(&p, b).unwrap();
+    }
+    mended(&mut t, &first);
+    assert!(first.iter().all(|p| taken_out(&t, p)));
+    // The newest one's gone from the drive.
+    write(&t.tree.join("srv/data/b"), &noise(3, 1000));
+    let newest = added(&mut t, "Data");
+    for p in &newest {
+        std::fs::remove_file(pack_at(&t.repo, p)).unwrap();
+    }
+    mended(&mut t, &newest);
+    // Its trees under bad sectors, this machine's cache empty: rustic-bko
+    // stops at them and names no pack.
+    write(&t.tree.join("srv/more/x"), b"a small new file\n");
+    let trees = added(&mut t, "Tree");
+    for p in &trees {
+        mode(&pack_at(&t.repo, p), 0o000);
+    }
+    t.faults.borrow_mut().bad.clone_from(&trees);
+    std::fs::remove_dir_all(&t.paths.cache).unwrap();
+    mended(&mut t, &trees);
+    assert!(trees.iter().all(|p| taken_out(&t, p)));
+    // An older snapshot still says whose it is: in another machine's
+    // folder it is refused.
+    write(&t.tree.join("srv/data/c"), &noise(5, 1000));
+    for p in added(&mut t, "Data") {
+        std::fs::remove_file(pack_at(&t.repo, &p)).unwrap();
+    }
+    let other = ID_A.replace("0f1e", "0f1f");
+    let folder = t.repo.parent().unwrap().to_path_buf();
+    std::fs::rename(&folder, folder.with_file_name(&other)).unwrap();
+    t.repo = folder.with_file_name(&other).join("repo");
+    private(
+        &t.paths.state.join("install-id"),
+        format!("{other}\n").as_bytes(),
+    );
+    for repair in [false, true] {
+        let text = fails(&mut t, false, repair, Exit::Refused, "another_machine");
+        assert!(text.contains(ID_A), "{text}");
+    }
 }
 
 /// QA 12: a read that failed in passing is no damage, and no finding once

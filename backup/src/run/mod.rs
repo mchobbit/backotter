@@ -553,6 +553,17 @@ pub(crate) struct Opened {
     pub system_repo: system::Repository,
 }
 
+/// What `open_repository` opens it for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opening {
+    /// A run: refused while the repository is marked damaged.
+    Run { dry: bool },
+    /// `check`: a snapshot whose system.json can't be read is passed over.
+    Check,
+    /// `status` and `stick`, which write nothing.
+    Look,
+}
+
 /// Run step 1's target and repository: mounted (a local drive) or reached
 /// (a REST server), opened with the password, its ID setup's, its newest
 /// snapshot this machine's.  M receives the machine's folder.
@@ -563,11 +574,12 @@ pub(crate) struct Opened {
 pub(crate) fn open_repository(
     h: &mut dyn Host,
     st: &State,
-    dry: bool,
+    opening: Opening,
     machine: &mut Option<Machine>,
     rustic_log: Option<std::fs::File>,
     say: &mut dyn FnMut(&str),
 ) -> Result<Opened, Stop> {
+    let dry = matches!(opening, Opening::Run { dry: true } | Opening::Look);
     let paths = h.paths().clone();
     let (repo, rest, fs_uuid, system_repo) = match &st.config.target {
         Target::Local { uuid } => {
@@ -685,6 +697,20 @@ pub(crate) fn open_repository(
     let cfg = decide::probe_result(r.probe(), &shown, rest)?;
     decide::repository_id_check(&cfg.id, &st.config.repository_id, &shown)?;
     say(&format!("repository {shown} ({})", cfg.id));
+    // Before the reads below: they may need the damaged packs.
+    if matches!(opening, Opening::Run { .. }) {
+        if let Some(d) = owed::damage(&st.dir, &cfg.id).map_err(|e| failed("state", e))? {
+            return Err(Stop::new(
+                Exit::Damaged,
+                "damaged",
+                format!(
+                    "the repository is marked damaged since {} (pack(s) {}): runs stop until `bko-backup check --repair`",
+                    d.found,
+                    d.packs.join(", ")
+                ),
+            ));
+        }
+    }
     let snaps = r.snapshots().map_err(|e| failed("snapshots", e))?;
     // The newest snapshot's system.json: of the newest not tagged
     // bko-damaged (`check --repair`: its root tree may have gone with a
@@ -694,7 +720,7 @@ pub(crate) fn open_repository(
     // bko-unchecked one whose system.json isn't there or doesn't parse
     // (`decide::passes_over`), unless every one read is such (then the
     // newest of them is judged); any other failure to read it stops the
-    // run.
+    // run.  A check goes past it, said: it is there to find that damage.
     let order: Vec<&Snapshot> = snaps
         .iter()
         .rev()
@@ -710,6 +736,7 @@ pub(crate) fn open_repository(
     let mut newest_doc = None;
     let mut newest_doc_of = None;
     let mut passed_over: Option<NewestSystem> = None;
+    let mut unread: Option<Stop> = None;
     for s in order.iter().take(64) {
         let read = match r.dump(
             &s.id,
@@ -730,7 +757,19 @@ pub(crate) fn open_repository(
                 ));
                 continue;
             }
-            Err(e) => return Err(failed("snapshot_read", e)),
+            Err(e) if e.interrupted() => return Err(failed("snapshot_read", e)),
+            Err(e) => {
+                let e = format!("snapshot {}'s system.json can't be read ({e})", s.id);
+                if opening != Opening::Check {
+                    return Err(failed(
+                        "snapshot_read",
+                        format!("{e}: `bko-backup check --repair` looks for damage and repairs it"),
+                    ));
+                }
+                say(&format!("{e}: an older snapshot's is read"));
+                unread.get_or_insert(failed("snapshot_read", e));
+                continue;
+            }
         };
         if decide::passes_over(s, &read) {
             say(&format!(
@@ -752,9 +791,7 @@ pub(crate) fn open_repository(
         break;
     }
     if newest_doc_of.is_none() {
-        if let Some(p) = passed_over {
-            newest = p;
-        }
+        newest = decide::none_read(unread, passed_over, rest)?;
     }
     decide::install_id_check(&newest, &st.install_id)?;
     Ok(Opened {
@@ -849,18 +886,14 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         }
     ));
     bundle::verify(&paths.bundle)?;
-    let mut opened = open_repository(h, &st, dry, &mut ctx.machine, rlog, &mut |l| rep.say(l))?;
-    if let Some(d) = owed::damage(&st.dir, &opened.repository_id).map_err(|e| failed("state", e))? {
-        return Err(Stop::new(
-            Exit::Damaged,
-            "damaged",
-            format!(
-                "the repository is marked damaged since {} (pack(s) {}): runs stop until `bko-backup check --repair`",
-                d.found,
-                d.packs.join(", ")
-            ),
-        ));
-    }
+    let mut opened = open_repository(
+        h,
+        &st,
+        Opening::Run { dry },
+        &mut ctx.machine,
+        rlog,
+        &mut |l| rep.say(l),
+    )?;
     let busy = h.busy();
     if !busy.is_empty() {
         return Err(Stop::new(

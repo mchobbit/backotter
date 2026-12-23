@@ -517,34 +517,41 @@ fn gone_without(d: &Dev, left_out: &BTreeSet<String>) -> bool {
 pub struct Out<'a> {
     devs: &'a [Dev],
     setup: &'a Setup<'a>,
-    /// Its devices, by kernel name (`left_out`).
+    /// Its devices, by kernel name (`left_out`), its ZFS pools' too.
     pub devices: BTreeSet<String>,
-    /// The imported ZFS pools of it, by name: those setup named, and those
-    /// on nothing but its devices (in a LUKS container opened since).
+    /// The ZFS pools of it: those setup named, and those on nothing but its
+    /// devices (in a LUKS container opened since).
+    pub labels: Vec<LabelPool>,
+    /// Those of them that are imported, by name.
     pub pools: BTreeSet<String>,
 }
 
 impl<'a> Out<'a> {
     /// What SETUP left out of LAYOUT, whose devices are DEVS.
     pub fn of(layout: &Value, devs: &'a [Dev], setup: &'a Setup<'a>) -> Self {
-        let devices = left_out(devs, setup);
+        let mut devices = left_out(devs, setup);
         let on_them = |p: &LabelPool| !p.on.is_empty() && p.on.iter().all(|d| devices.contains(d));
-        let pools = label_pools(layout)
-            .iter()
-            .filter(|p| {
-                on_them(p)
-                    || setup.left_out_pool(&p.guid)
-                    || p.imported
-                        .as_ref()
-                        .is_some_and(|n| setup.left_out_dataset(n))
-            })
-            .filter_map(|p| p.imported.clone())
-            .collect();
+        let mut labels = label_pools(layout);
+        labels.retain(|p| {
+            let name = match &p.imported {
+                None if p.namesake => None,
+                n => n.as_ref().or(Some(&p.name)),
+            };
+            on_them(p)
+                || setup.left_out_pool(&p.guid)
+                || name.is_some_and(|n| setup.left_out_dataset(n))
+        });
+        let vdev = |d: &&Dev| {
+            d.fstype.as_deref() == Some("zfs_member")
+                && labels.iter().any(|p| p.on.contains(&d.name))
+        };
+        devices.extend(devs.iter().filter(vdev).map(|d| d.name.clone()));
         Out {
             devs,
             setup,
             devices,
-            pools,
+            pools: labels.iter().filter_map(|p| p.imported.clone()).collect(),
+            labels,
         }
     }
 

@@ -2090,8 +2090,9 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
   passes `--accept-empty DEV` from then on; Review plans again and lists
   it under Changes.  Not for a `dev` already accepted.
 - `zfs_not_imported` (QA 2): a plan problem, a ZFS pool that wasn't
-  imported when the backup was made (bko-backup's setup can leave one
-  out).  Fix: < It may come back empty >, which asks about that pool alone
+  imported when the backup was made (one that bko-backup's setup left out
+  is an `only_copy`).  Fix: < It may come back empty >, which asks about
+  that pool alone
   ("Restore without a pool?", the focus on No, Esc no), naming it, its
   GUID and the device.  A yes as for the others.
 - `disk_not_in_backup` (audit 2026-12-14 A6, 2026-12-18): a plan

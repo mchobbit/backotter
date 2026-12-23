@@ -59,17 +59,16 @@ pub fn is_report(name: &str) -> bool {
     let Some(rest) = name.strip_prefix("bko-report-") else {
         return false;
     };
-    let (stamp, tail) = rest.split_at(rest.len().min(15));
-    let b = stamp.as_bytes();
-    b.len() == 15
-        && b.iter().enumerate().all(|(i, c)| {
-            if i == 8 {
-                *c == b'-'
-            } else {
-                c.is_ascii_digit()
-            }
-        })
-        && (tail == ".txt" || tail == "-UNREDACTED.txt")
+    let Some((stamp, tail)) = rest.split_at_checked(15) else {
+        return false;
+    };
+    stamp.bytes().enumerate().all(|(i, c)| {
+        if i == 8 {
+            c == b'-'
+        } else {
+            c.is_ascii_digit()
+        }
+    }) && (tail == ".txt" || tail == "-UNREDACTED.txt")
 }
 
 /// The partition mounted at AT's `Room` for FOLDER, its statvfs FREE
@@ -515,6 +514,12 @@ mod tests {
             "bko-report-20261221-101500.log",
             "report-20261221-101500.txt",
             "bko-report-20261221-1015000.txt",
+            "bko-report-20261221-101500",
+            "bko-report-2026.txt",
+            "bko-report-",
+            // The stamp's end inside a letter.
+            "bko-report-компьютер.txt",
+            "bko-report-20261221-10150é.txt",
         ] {
             assert!(!is_report(no), "{no}");
         }
@@ -546,6 +551,7 @@ mod tests {
                 "1234",
             ),
             (&format!("{REPORTS}/notes.txt"), "123456789"),
+            (&format!("{REPORTS}/bko-report-компьютер.txt"), "123"),
             (STICK_JSON, "{}"),
         ]);
         let r = room(t.path(), id, 1000, 2048);

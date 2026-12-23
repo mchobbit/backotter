@@ -46,7 +46,7 @@ fn udev_unescape(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         if b[i] == b'\\' && i + 3 < b.len() && b[i + 1] == b'x' {
-            if let Ok(v) = u8::from_str_radix(&s[i + 2..i + 4], 16) {
+            if let Some(Ok(v)) = s.get(i + 2..i + 4).map(|h| u8::from_str_radix(h, 16)) {
                 out.push(v);
                 i += 4;
                 continue;
@@ -277,6 +277,7 @@ mod tests {
     fn unescaped() {
         assert_eq!(udev_unescape("my\\x20disk"), "my disk");
         assert_eq!(udev_unescape("a\\x2"), "a\\x2");
+        assert_eq!(udev_unescape("a\\x2é"), "a\\x2é");
         assert_eq!(udev_unescape("plain"), "plain");
     }
 

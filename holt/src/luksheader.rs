@@ -78,7 +78,7 @@ fn unused_name(uuid: Option<&str>, dev: &str, used: &[String]) -> String {
     );
     std::iter::once(file.clone())
         .chain(std::iter::once(format!("{long}.img")))
-        .chain((2..).map(|i| format!("{long}-{i}.img")))
+        .chain((2..=used.len()).map(|i| format!("{long}-{i}.img")))
         .find(|f| !used.contains(f))
         .unwrap_or(file)
 }
@@ -797,9 +797,9 @@ mod tests {
         let mut used = Vec::new();
         for (uuid, dev, want) in [
             ("aa", "sda3", "luks2-header-aa.img"),
-            ("aa", "md/x", "luks2-header-aa-md_x.img"),
             ("aa-sdc3", "sdb3", "luks2-header-aa-sdc3.img"),
             ("aa", "sdc3", "luks2-header-aa-sdc3-2.img"),
+            ("aa", "md/x", "luks2-header-aa-md_x.img"),
             ("bb", "sdd3", "luks2-header-bb.img"),
         ] {
             used.push(unused_name(Some(uuid), dev, &used));

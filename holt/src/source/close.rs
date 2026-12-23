@@ -9,6 +9,7 @@
 use super::host::Host;
 use super::state::{State, Step};
 use crate::mounts::{mount_point, parse_mountinfo};
+use crate::sys::dm_escaped;
 
 /// `zpool export`'s tries while the pool is busy, a second apart.
 const POOL_EXPORT_TRIES: u32 = 5;
@@ -50,7 +51,7 @@ pub fn undo(h: &dyn Host, step: &Step) -> Result<(), String> {
             Ok(())
         }
         Step::Luks { name } | Step::Dm { name } => {
-            if !h.lexists(&format!("/dev/mapper/{name}")) {
+            if !h.lexists(&format!("/dev/mapper/{}", dm_escaped(name))) {
                 return Ok(());
             }
             if matches!(step, Step::Luks { .. }) {

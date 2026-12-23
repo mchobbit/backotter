@@ -3901,6 +3901,22 @@ impl Builder<'_> {
         self.note_codes.push(n);
     }
 
+    /// The name the container of DM (a `dm_devices` entry) is opened under:
+    /// crypttab's, else its own when the dump was made.
+    fn luks_open_as(&self, dm: &Value) -> String {
+        let dm_name = dm
+            .at(&["dm", "dm_name"])
+            .and_then(Value::as_str)
+            .map_or_else(|| s(dm, "name").unwrap_or_default(), str::to_string);
+        self.layout
+            .crypttab_entry(
+                &dm_name,
+                dm.at(&["dm", "luks_uuid"]).and_then(Value::as_str),
+            )
+            .and_then(|e| s(e, "name"))
+            .unwrap_or(dm_name)
+    }
+
     fn items(&mut self) -> Vec<Planned> {
         let mut items = Vec::new();
         for md in self.layout.arr(&["storage", "md_arrays"]) {
@@ -3945,22 +3961,12 @@ impl Builder<'_> {
                 ));
                 continue;
             }
-            let dm_name = dm
-                .at(&["dm", "dm_name"])
-                .and_then(Value::as_str)
-                .unwrap_or(&name)
-                .to_string();
-            let open_as = self
-                .layout
-                .crypttab_entry(
-                    &dm_name,
-                    dm.at(&["dm", "luks_uuid"]).and_then(Value::as_str),
-                )
-                .and_then(|e| s(e, "name"))
-                .unwrap_or(dm_name);
+            let open_as = self.luks_open_as(dm);
+            let node_name = crate::sys::dm_escaped(&open_as);
             // `/dev/mapper/NAME` and cryptsetup's argv: one path word, never
             // an option (ext-audit 002, 005).  Nothing in the plan names it.
-            if !crate::sys::safe_dev_name(&open_as) {
+            // One too long once escaped, cryptsetup refuses.
+            if !crate::sys::safe_dev_name(&open_as) || node_name.len() > 127 {
                 self.problems.push(format!(
                     "LUKS device {name}: {open_as:?} can't be its name under /dev/mapper (empty, . or .., a / or control character, a leading -, or over 127 bytes)"
                 ));
@@ -3969,7 +3975,7 @@ impl Builder<'_> {
             items.push((
                 Item::Luks(dm.clone()),
                 self.layout.slaves(&name),
-                vec![(name, format!("/dev/mapper/{open_as}"))],
+                vec![(name, format!("/dev/mapper/{node_name}"))],
             ));
         }
         for vg in self.layout.arr(&["storage", "lvm", "volume_groups"]) {
@@ -4144,7 +4150,7 @@ impl Builder<'_> {
             }
             match item {
                 Item::Md(v) => self.md(&v, &outs, &mut out),
-                Item::Luks(v) => self.luks(&v, &outs, &mut out),
+                Item::Luks(v) => self.luks(&v, &mut out),
                 Item::Vg(v) => self.vg(&v, &mut out),
                 Item::Pool(v) => self.pool(&v, &mut out),
             }
@@ -4696,7 +4702,7 @@ impl Builder<'_> {
         ))
     }
 
-    fn luks(&mut self, v: &Value, outs: &[(String, String)], out: &mut Vec<Cmd>) {
+    fn luks(&mut self, v: &Value, out: &mut Vec<Cmd>) {
         let name = s(v, "name").unwrap_or_default();
         let Some(under) = self.layout.slaves(&name).first().cloned() else {
             self.problems.push(format!(
@@ -4705,8 +4711,7 @@ impl Builder<'_> {
             return;
         };
         let dev = self.names.node(&under);
-        let node = outs.first().map(|o| o.1.clone()).unwrap_or_default();
-        let open_as = node.trim_start_matches("/dev/mapper/").to_string();
+        let open_as = self.luks_open_as(v);
         let c = self.layout.content(&under).cloned().unwrap_or(Value::Null);
         if c.get("type").and_then(Value::as_str) != Some("crypto_LUKS") {
             if let Some(p) = self.on_integrity(&name, &under) {
@@ -5418,11 +5423,15 @@ impl Builder<'_> {
                 names.push(n.to_string());
             }
         }
+        let node_name = crate::sys::dm_escaped(open_as);
         let provides = self
             .layout
             .arr(&["storage", "dm_devices"])
             .iter()
-            .filter(|d| d.at(&["dm", "dm_name"]).and_then(Value::as_str) == Some(open_as))
+            .filter(|d| {
+                let n = d.at(&["dm", "dm_name"]).and_then(Value::as_str);
+                n == Some(open_as) || n == Some(&node_name)
+            })
             .filter_map(|d| s(d, "name"))
             .collect();
         self.key_asks.push(KeyAsk {
@@ -13053,13 +13062,28 @@ impl Builder<'_> {
     /// initramfs-tools' command INNER, run inside `CRYPT_SWAPS_VIEW` when
     /// the source has a LUKS swap in crypttab (`luks_swaps`): the
     /// restored images' line for it stays in the remade ones.  Without
-    /// one, INNER as it is.
+    /// one, INNER as it is.  The script looks for a name device-mapper
+    /// escapes by the name its node has (`dm_escaped`).
     fn crypt_swaps_view(&self, t: &str, inner: Cmd) -> Cmd {
         let names = self.luks_swaps();
         if names.is_empty() {
             return inner;
         }
-        let mut argv: Vec<String> = ["sh", "-c", CRYPT_SWAPS_VIEW, "sh", t]
+        let nodes = names
+            .iter()
+            .map(|n| (n, crate::sys::dm_escaped(n)))
+            .filter(|(n, node)| *n != node)
+            .map(|(n, node)| format!("({}) x={};; ", shell_quote(n), shell_quote(&node)))
+            .collect::<Vec<_>>()
+            .concat();
+        let mut view = CRYPT_SWAPS_VIEW.to_string();
+        if !nodes.is_empty() {
+            view = view.replace(
+                "$(readlink -f \"/dev/mapper/$x\")",
+                &format!("$(case $x in {nodes}esac; readlink -f \"/dev/mapper/$x\")"),
+            );
+        }
+        let mut argv: Vec<String> = ["sh", "-c", &view, "sh", t]
             .iter()
             .map(ToString::to_string)
             .collect();

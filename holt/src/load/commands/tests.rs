@@ -1472,6 +1472,58 @@ fn crypt_swaps_view_keeps_the_swaps_line() {
     assert_eq!(err(&o), "");
     assert_eq!(std::fs::read_to_string(&image).unwrap(), both);
     clean("big");
+    // A crypttab name device-mapper escapes, in the plan's own script: its
+    // mapping is found under the name its node has.
+    for (name, node) in [
+        ("\u{e9}change", r"\xc3\xa9change"),
+        ("swap(1)", r"swap\x281\x29"),
+    ] {
+        let j = luks_swap("initramfs-tools", "");
+        let old = "luks-c5c5c5c5-0000-4000-8000-000000000005";
+        let j = swapped(
+            &j,
+            &format!(r#""crypttab": [{{"name": "{old}""#),
+            &format!(r#""crypttab": [{{"name": "{name}""#),
+        )
+        .replace(old, &node.replace('\\', r"\\"));
+        let b = built_from(&j, &[]);
+        let view = b
+            .stage(Stage::Boot)
+            .iter()
+            .find(|c| c.argv.get(5).is_some_and(|a| a == name))
+            .unwrap_or_else(|| panic!("{name}: {}", text(b.stage(Stage::Boot))))
+            .argv[2]
+            .clone();
+        let bin = base(
+            update.replace("luks-swap", name),
+            &[(
+                "readlink",
+                format!(
+                    "[ \"$1\" = -f ] || exit 9; case $2 in '/dev/mapper/{node}') echo /dev/dm-7 ;; *) exit 1 ;; esac"
+                ),
+            )],
+        );
+        let lines = both.replace("luks-swap", name);
+        for sh in shells() {
+            reset(&lines);
+            let script = format!(
+                "set -- \"$R\" {} -- chroot \"$R\" update-initramfs -u -k all; {}",
+                shell_quote(name),
+                view.replace("/boot/", "$R/boot/")
+            );
+            let o = run_script_in(&sh, &script, &bin, &r, &tmp, None);
+            assert!(o.status.success(), "{sh:?}: {}", err(&o));
+            assert!(
+                out(&o).starts_with(&format!("{name}: a restored initramfs unlocks it (its cryptroot/crypttab has its line): the chroot's /proc/swaps shows /dev/dm-7 ")),
+                "{sh:?}: {}{}",
+                out(&o),
+                err(&o)
+            );
+            assert_eq!(err(&o), "", "{sh:?}");
+            assert_eq!(std::fs::read_to_string(&image).unwrap(), lines);
+            clean(name);
+        }
+    }
 
     // (2) No such line in the restored image: update-initramfs as it is,
     // no mount, nothing said; and a name load didn't give isn't looked at.
@@ -2114,7 +2166,9 @@ fn md_and_luks_names_are_device_names() {
     assert!(b.problems.is_empty(), "{:?}", b.problems);
     assert!(all(&b).contains("cryptsetup open "), "the corpus changed");
     assert_eq!(luks.matches(r#""name": "cryptdata""#).count(), 1);
-    for bad in ["-x", "a/b", "..", "--type=plain"] {
+    // The last is 64 bytes, and 256 as device-mapper writes it.
+    let long = "\u{e9}".repeat(32);
+    for bad in ["-x", "a/b", "..", "--type=plain", long.as_str()] {
         let j = luks.replace(r#""name": "cryptdata""#, &format!(r#""name": "{bad}""#));
         let b = built_from(&j, &[]);
         assert!(refused(&b, "LUKS device dm-0"), "{bad}: {:?}", b.problems);
@@ -2135,6 +2189,109 @@ fn md_and_luks_names_are_device_names() {
         )
         .replace(r#""dm_name": "cryptdata""#, r#""dm_name": "-x""#);
     assert!(refused(&built_from(&j, &[]), "LUKS device dm-0"));
+}
+
+/// A crypttab name with a byte device-mapper writes as `\xNN` (a letter
+/// beyond ASCII, a parenthesis): cryptsetup is given crypttab's name, and
+/// what is made, mounted and looked for under /dev/mapper is the node it
+/// makes of it.  The dump has that name for the mapping, and crypttab's
+/// line is found by it.
+#[test]
+fn a_crypttab_name_device_mapper_escapes_is_its_mappings_node() {
+    for (name, dm) in [
+        ("donn\u{e9}es", r"donn\xc3\xa9es"),
+        ("data(1)", r"data\x281\x29"),
+    ] {
+        let node = format!("/dev/mapper/{dm}");
+        let named = |j: &str| {
+            let json = dm.replace('\\', r"\\");
+            let j = swapped(
+                j,
+                r#""dm_name": "cryptroot", "mapper_path": "/dev/mapper/cryptroot""#,
+                &format!(r#""dm_name": "{json}", "mapper_path": "/dev/mapper/{json}""#),
+            );
+            swapped(
+                &j,
+                r#""name": "cryptroot""#,
+                &format!(r#""name": "{name}""#),
+            )
+        };
+        let runs = |b: &Built, st: Stage| -> Vec<String> {
+            b.stage(st).iter().map(|c| c.argv.join(" ")).collect()
+        };
+        let opened = format!("cryptsetup open --key-file={RUN_DIR}/keys/{name} /dev/vdb3 {name}");
+
+        // A file system on it, its key file in crypttab.
+        let j = named(&sample::luks_keyfile());
+        let b = built_from(&j, &[]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert!(
+            b.made.contains(&("dm-1".into(), node.clone())),
+            "{:?}",
+            b.made
+        );
+        let asm = runs(&b, Stage::Assemble);
+        assert!(asm.contains(&opened), "{asm:#?}");
+        let fmt = runs(&b, Stage::Format);
+        assert!(
+            fmt.iter()
+                .any(|c| c.starts_with("mkfs.btrfs ") && c.ends_with(&format!(" {node}"))),
+            "{fmt:#?}"
+        );
+        let mnt = runs(&b, Stage::Mount);
+        assert!(
+            mnt.iter()
+                .any(|c| c.starts_with("mount ") && c.contains(&format!(" {node} "))),
+            "{mnt:#?}"
+        );
+        let boot = runs(&b, Stage::Boot);
+        assert!(
+            boot.iter().any(|c| c.contains("cryptsetup luksAddKey ")
+                && c.contains("/mnt/bko-target/etc/keys/root.key")),
+            "{boot:#?}"
+        );
+        // Opened again, unless its node is there; closed by crypttab's name.
+        let open = runs(&b, Stage::Open);
+        assert!(
+            open.iter().any(|c| c.starts_with(&format!(
+                "sh -c [ -e '{node}' ] || cryptsetup open {} /dev/vdb3 {} || exit; n=$(basename \"$(readlink -f '{node}')\")",
+                shell_quote(&format!("--key-file={RUN_DIR}/keys/{name}")),
+                shell_quote(name)
+            ))),
+            "{open:#?}"
+        );
+        let close = runs(&b, Stage::Close);
+        assert!(
+            close
+                .iter()
+                .any(|c| c.contains(&format!("cryptsetup close {}", shell_quote(name)))),
+            "{close:#?}"
+        );
+
+        // A volume group on it.
+        let b = built_from(&named(&sample::fittable_lvm(true)), &[]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let asm = runs(&b, Stage::Assemble);
+        assert!(asm.contains(&opened), "{asm:#?}");
+        assert!(
+            asm.iter()
+                .any(|c| c.starts_with("pvcreate ") && c.ends_with(&format!(" {node}"))),
+            "{asm:#?}"
+        );
+        let all = every_command(&b) + &text(b.stage(Stage::Open));
+        assert!(!all.contains(&format!("/dev/mapper/{name}")), "{all}");
+
+        // Its header kept: the question it is has what's mounted from it.
+        let kept = swapped(
+            &j,
+            r#""crypttab": ["#,
+            r#""luks_headers": [{"device": "vda3", "luks_uuid": "a3a3a3a3-0000-4000-8000-000000000003", "label": null, "file": "x.img", "written_to": "/run/x.img", "bytes": 1, "sha256": "00"}], "crypttab": ["#,
+        );
+        let b = built_from(&kept, &[]);
+        assert_eq!(b.keys.len(), 1, "{:?}", b.keys);
+        assert_eq!(b.keys[0].kind, "luks_kept_header");
+        assert_eq!(b.keys[0].provides, ["dm-1"], "{name}");
+    }
 }
 
 /// An LV's node under /dev/mapper is its dm name only when that is one
@@ -4989,6 +5146,22 @@ fn plain_dm_crypt_swap_with_a_random_key_is_left_to_crypttab() {
     assert!(
         part.contains("vda2: its first 4 MiB and its last 1 MiB"),
         "{part}"
+    );
+    // A name device-mapper escapes: crypttab's line as it is written, the
+    // mapping's name as the kernel has it.
+    let escaped = swapped(
+        &j,
+        r#""crypttab": [{"name": "dm_crypt-0""#,
+        r#""crypttab": [{"name": "\u00e9change""#,
+    )
+    .replace("dm_crypt-0", r"\\xc3\\xa9change");
+    let b = built_from(&escaped, &[]);
+    assert!(b.problems.is_empty(), "{:?}", b.problems);
+    assert!(
+        b.notes.iter().any(|n| n
+            .starts_with("dm-0 (\u{e9}change): plain dm-crypt that crypttab makes at every boot")),
+        "{:?}",
+        b.notes
     );
     // A real key: plain dm-crypt load can't make.
     let b = built_from(&layout("/etc/keys/swap.key", "PLAIN"), &[]);

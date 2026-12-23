@@ -299,13 +299,14 @@ pub fn luksmeta_clevis(bytes: &[u8]) -> Option<Vec<String>> {
 
 /// One kind of row (`vg`, `lv`, `pv`) of LVM's `--reportformat json`, each
 /// row's fields as strings.  LVM prints KIND's list with no rows too, so a
-/// report without one isn't an empty one.
+/// report without one isn't an empty one.  It prints a backslash of a PV's
+/// path (`dm_escaped`'s `\xNN`) as it is, which JSON has as two.
 ///
 /// # Errors
 ///
 /// Why it can't be read.
 pub fn lvm_report(text: &str, kind: &str) -> Result<Vec<BTreeMap<String, String>>, String> {
-    let v = crate::json::parse(text).map_err(|e| e.to_string())?;
+    let v = crate::json::parse(&text.replace(r"\x", r"\\x")).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
     let mut found = false;
     for r in v.get_arr("report").into_iter().flatten() {
@@ -997,11 +998,17 @@ pub fn abroot_present(grub_cfg: &str) -> Option<String> {
     None
 }
 
-/// The regular expression of exactly PATH, for an LVM filter.
+/// The regular expression of exactly PATH, for an LVM filter.  LVM's
+/// configuration takes one of two backslashes away inside a string, so one
+/// of PATH's own (`dm_escaped`'s `\xNN`) is four.
 pub fn regex_exact(path: &str) -> String {
     let mut s = String::from("^");
     for c in path.chars() {
-        if "\\.^$|?*+()[]{}".contains(c) {
+        if c == '\\' {
+            s.push_str(r"\\\\");
+            continue;
+        }
+        if ".^$|?*+()[]{}".contains(c) {
             s.push('\\');
         }
         s.push(c);
@@ -1414,6 +1421,10 @@ mod tests {
     fn lvm_names() {
         assert_eq!(dm_name("my-vg", "thin-pool"), "my--vg-thin--pool");
         assert_eq!(regex_exact("/dev/mapper/a.b"), "^/dev/mapper/a\\.b$");
+        assert_eq!(
+            regex_exact(r"/dev/mapper/a\x20b"),
+            r"^/dev/mapper/a\\\\x20b$"
+        );
         let r = r#"{"report":[{"lv":[{"vg_name":"vg","lv_name":"[pool_tmeta]","thin_id":""},{"vg_name":"vg","lv_name":"root","thin_id":"1"}]}],"log":[]}"#;
         assert!(lvm_report(r, "vg").is_err());
         assert!(lvm_report(r#"{"report":[{"lv":["x"]}]}"#, "lv").is_err());
@@ -1425,5 +1436,10 @@ mod tests {
         let rows = lvm_report(r, "lv").unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1]["thin_id"], "1");
+        // A PV on a mapping whose name device-mapper escapes, as LVM
+        // 2.03.31 prints it.
+        let r = r#"{"report":[{"pv":[{"pv_name":"/dev/mapper/donn\xc3\xa9es", "vg_name":""}]}],"log":[]}"#;
+        let rows = lvm_report(r, "pv").unwrap();
+        assert_eq!(rows[0]["pv_name"], r"/dev/mapper/donn\xc3\xa9es");
     }
 }

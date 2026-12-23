@@ -11,7 +11,7 @@ use super::parse::{self, Dev, norm_uuid};
 use super::state::{State, Step};
 use crate::json::{Obj, Value};
 use crate::parttable::{TRIGGER, Unshown};
-use crate::sys::safe_dev_name;
+use crate::sys::{dm_escaped, safe_dev_name};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
@@ -1586,13 +1586,10 @@ impl<'a> Opener<'a> {
             );
         };
         self.last_key = Some(i);
-        let ro = self.cmd(&["blockdev", "--getro", &format!("/dev/mapper/{name}")]);
+        let node = format!("/dev/mapper/{}", dm_escaped(name));
+        let ro = self.cmd(&["blockdev", "--getro", &node]);
         if ro.stdout.trim() != "1" {
-            return refuse_dev(
-                "not_read_only",
-                dev,
-                format!("/dev/mapper/{name} isn't read-only"),
-            );
+            return refuse_dev("not_read_only", dev, format!("{node} isn't read-only"));
         }
         Ok(kn)
     }

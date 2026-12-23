@@ -95,6 +95,15 @@ fn as_mounted(path: &str) -> String {
     p.to_string_lossy().into_owned()
 }
 
+/// The node of the mapping cryptsetup's ARGV names last, as device-mapper
+/// names it.
+fn mapping_node(argv: &[&str]) -> String {
+    format!(
+        "/dev/mapper/{}",
+        crate::sys::dm_escaped(argv[argv.len() - 1])
+    )
+}
+
 fn lsblk_key(paths: &[&str]) -> String {
     let mut v = vec!["lsblk", "-J", "-p", "-o", LSBLK_COLUMNS];
     v.extend(paths);
@@ -256,10 +265,24 @@ impl Fake {
                 });
                 Out::text("")
             }
-            "blockdev" if w("--getro") => Out::text("1\n"),
+            "blockdev" if w("--getro") => {
+                let d = argv[argv.len() - 1];
+                if d.starts_with("/dev/mapper/") && !self.nodes.borrow().contains(d) {
+                    return Out::fail(
+                        1,
+                        &format!("blockdev: cannot open {d}: No such file or directory"),
+                    );
+                }
+                Out::text("1\n")
+            }
             // Each PV the filter takes, in no VG LVM passes over.
             "pvs" if w("--foreign") => {
-                let cfg = argv.join(" ").replace('\\', "");
+                // LVM prints a `\xNN` of the node's name as it is.
+                let cfg = argv
+                    .join(" ")
+                    .replace(r"\\\\x", "\0")
+                    .replace('\\', "")
+                    .replace('\0', r"\x");
                 let rows: Vec<String> = cfg
                     .split("\"a|^")
                     .skip(1)
@@ -297,9 +320,7 @@ impl Fake {
                 Out::text("")
             }
             "cryptsetup" if w("close") => {
-                self.nodes
-                    .borrow_mut()
-                    .remove(&format!("/dev/mapper/{}", argv[argv.len() - 1]));
+                self.nodes.borrow_mut().remove(&mapping_node(argv));
                 Out::text("")
             }
             "mdadm" if w("--stop") => {
@@ -375,7 +396,7 @@ impl Host for Fake {
             self.builtin(argv)
         };
         if out.ok() && argv[0] == "cryptsetup" && argv.contains(&"open") {
-            let map = format!("/dev/mapper/{}", argv[argv.len() - 1]);
+            let map = mapping_node(argv);
             self.nodes.borrow_mut().insert(map.clone());
             self.luks
                 .borrow_mut()
@@ -1069,6 +1090,66 @@ fn a_mount_point_fstab_writes_with_slashes_and_dots_closes() {
     let step = super::state::Step::Mount { target };
     assert_eq!(super::close::undo(&f, &step), Ok(()));
     assert!(f.mounted().is_empty());
+}
+
+/// A crypttab name with a byte device-mapper writes as `\xNN` (a letter
+/// beyond ASCII, a parenthesis): cryptsetup is given crypttab's name, and
+/// the mapping is looked for, given to LVM and closed under the name its
+/// node has.
+#[test]
+fn a_crypttab_name_device_mapper_escapes_opens_and_closes() {
+    for (name, node, filter) in [
+        ("crypt.root+1", "crypt.root+1", r"crypt\.root\+1"),
+        ("donn\u{e9}es", r"donn\xc3\xa9es", r"donn\\\\xc3\\\\xa9es"),
+        ("data(1)", r"data\x281\x29", r"data\\\\x281\\\\x29"),
+    ] {
+        let vda = lsblk_key(&["/dev/vda"]);
+        let f = luks_lvm()
+            .content(
+                "/dev/mapper/vg0-root",
+                &[("etc/crypttab", &format!("{name} UUID={L1} none luks\n"))],
+            )
+            .on(
+                &["cryptsetup", "open", name],
+                vec![Effect::Answer(
+                    vda.clone(),
+                    Out::text(&luks_tree(node, false)),
+                )],
+            )
+            .on(
+                &["vgchange", "-ay", &format!("\"a|^/dev/mapper/{filter}$|\"")],
+                vec![
+                    Effect::Answer(vda.clone(), Out::text(&luks_tree(node, true))),
+                    Effect::Node("/dev/mapper/vg0-root".into()),
+                    Effect::Node("/dev/mapper/vg0-swap".into()),
+                ],
+            );
+        let (c, v) = open(&f, &opts(&["QM001"], &[("any", "/run/k")]));
+        ok_or_show(c, &v, &f);
+        assert!(f.called(&format!("--key-file /run/k /dev/vda3 {name}")));
+        assert!(f.called(&format!("blockdev --getro /dev/mapper/{node}")));
+        assert_eq!(
+            v.get_arr("opened")
+                .unwrap()
+                .iter()
+                .find(|o| o.get_str("kind") == Some("luks"))
+                .and_then(|o| o.get_str("name")),
+            Some(name)
+        );
+        assert_eq!(v.str_at(&["root", "dev"]), Some("/dev/mapper/vg0-root"));
+        let (c, d) = super::close(&f, STATE);
+        assert_eq!(c, 0, "{name}: {}", d.pretty());
+        assert!(f.called(&format!("cryptsetup close {name}")));
+        assert!(
+            !f.nodes
+                .borrow()
+                .iter()
+                .any(|n| n.starts_with("/dev/mapper/")),
+            "{name}: {:?}",
+            f.nodes.borrow()
+        );
+        all_closed(&f, &["/dev/vda"]);
+    }
 }
 
 #[test]

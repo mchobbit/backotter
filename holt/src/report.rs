@@ -5342,6 +5342,24 @@ mod tests {
                 assert_eq!(said(&files, "sda1: the container on it (data, open) has its LUKS header elsewhere (header=/boot/h.img)"), luks, "{uuid} {file}");
                 assert_eq!(said(&files, "may not open again") + said(&files, "the first copy of"), 0, "{uuid} {file}");
             }
+            // A name device-mapper escapes, which crypttab has as it is.
+            let named = [
+                ("/sys/block/dm-0/dm/name", r"donn\xc3\xa9es"),
+                (
+                    "/etc/crypttab",
+                    "donn\u{e9}es /dev/sda1 none luks,header=/boot/h.img\n",
+                ),
+            ];
+            let files: Vec<(&str, &str)> = files.into_iter().chain(named).collect();
+            let luks = usize::from(uuid.starts_with("CRYPT-LUKS2"));
+            assert_eq!(
+                said(
+                    &files,
+                    "sda1: the container on it (donn\u{e9}es, open) has its LUKS header elsewhere (header=/boot/h.img)"
+                ),
+                luks,
+                "{uuid}"
+            );
         }
     }
 

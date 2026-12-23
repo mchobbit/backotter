@@ -332,7 +332,7 @@ pub fn safe_lvm_name(name: &str) -> bool {
 /// (`/dev/mapper/NAME`, `/dev/md/NAME`) and in argv: 1 to 127 bytes (the
 /// kernel's `DM_NAME_LEN` with its NUL), not `.` or `..`, no `/` or control
 /// byte, and not starting with `-`.  Any other byte (`:`, a space, UTF-8) is
-/// the source's and stays.
+/// the source's and stays (a mapping's node has `dm_escaped`'s name).
 pub fn safe_dev_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 127
@@ -340,6 +340,26 @@ pub fn safe_dev_name(name: &str) -> bool {
         && name != ".."
         && !name.starts_with('-')
         && !name.bytes().any(|b| b == b'/' || b.is_ascii_control())
+}
+
+/// The name device-mapper gives the mapping NAME, in the kernel
+/// (`/sys/block/dm-N/dm/name`) and for its node under /dev/mapper:
+/// libdevmapper, which cryptsetup and dmsetup name it through, writes every
+/// byte but ASCII letters, digits and `#+-.:=@_` as `\xNN`, and takes a NAME
+/// with a `\x` in it as written so already.
+pub fn dm_escaped(name: &str) -> String {
+    if name.contains("\\x") {
+        return name.to_string();
+    }
+    let mut out = String::with_capacity(name.len());
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || b"#+-.:=@_".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push_str(&format!("\\x{b:02x}"));
+        }
+    }
+    out
 }
 
 /// BUF filled from R as far as it goes; how much was read (less only at
@@ -2519,6 +2539,30 @@ mod tests {
             too_long.as_str(),
         ] {
             assert!(!safe_dev_name(bad), "{bad:?}");
+        }
+    }
+
+    /// What libdevmapper 1.02.205 made of each name: the kernel's name and
+    /// the node of a LUKS container `cryptsetup open` opened under it
+    /// (czerny, 2026-12-23).
+    #[test]
+    fn dm_escaped_is_device_mappers_name() {
+        for (name, node) in [
+            ("plain_1.2", "plain_1.2"),
+            ("#+-.:=@_", "#+-.:=@_"),
+            ("donn\u{e9}es", r"donn\xc3\xa9es"),
+            ("\u{6570}\u{636e}", r"\xe6\x95\xb0\xe6\x8d\xae"),
+            ("data(1)", r"data\x281\x29"),
+            ("a b", r"a\x20b"),
+            (
+                "!\"$%&'()*,;<>?",
+                r"\x21\x22\x24\x25\x26\x27\x28\x29\x2a\x2c\x3b\x3c\x3e\x3f",
+            ),
+            (r"[\]^`{|}~", r"\x5b\x5c\x5d\x5e\x60\x7b\x7c\x7d\x7e"),
+            // Escaped already.
+            (r"donn\xc3\xa9es", r"donn\xc3\xa9es"),
+        ] {
+            assert_eq!(dm_escaped(name), node, "{name}");
         }
     }
 

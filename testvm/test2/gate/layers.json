@@ -665,6 +665,9 @@
    ],
    "judge": [
     "testvm/test2/t2lib/gate_judge.py"
+   ],
+   "host": [
+    "controller"
    ]
   }
  }

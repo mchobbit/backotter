@@ -492,7 +492,7 @@ class LayerInputs(unittest.TestCase):
         self.assertIn("testvm/stictest1/drive.py", r.inputs["harness"])
         self.assertIn("testvm/test2/gate/layers.json", r.inputs["harness"])
         self.assertNotIn("holt/tests/corpus/debian13/src.json", r.inputs["harness"])   # gate:holt's, by holt/**
-        self.assertNotIn("host", r.inputs)
+        self.assertEqual(list(r.inputs["host"]), ["controller"])        # (no farm host's facts)
 
 
 # --- U3.2 ----------------------------------------------------------------------------------

@@ -125,6 +125,7 @@ from .gate_judge import (  # noqa: F401 - the judge's names, as gate.X too
     selftest_outcome, tail, version_unchecked)
 from .gate_judge_fork import fork_race_outcome, fork_root_core_outcome, fork_root_outcome
 from .gate_judge_rescue import STEPS as RESCUE_STEPS, rescue_outcome
+from . import gate_judge_selftest as selftest_judge
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEST2 = os.path.dirname(HERE)
@@ -1045,17 +1046,20 @@ def run_loop(env, kind, host, attempt):
 
 
 EARLY = "early.json"   # gate:selftest's attempt 1, run beside a composite's children (early_selftest)
+TESTS = "tests.jsonl"  # its unit tests, a line per file (T2_SELFTEST_TESTS: t2's UNIT_RUNNER)
 
 
 def selftest_results(checkout, d, io):
     """{suite: (rc, output)}: t2 self-test and drive.py --self-test from CHECKOUT, with roots
-    of their own under D (removed after: never this run's, never the defaults)."""
+    of their own under D (removed after: never this run's, never the defaults), and D's TESTS."""
     import shutil
     import tempfile
     os.makedirs(d, exist_ok=True)
     roots = tempfile.mkdtemp(prefix="roots-", dir=d)
     e = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", T2_MAC_ROOT=os.path.join(roots, "mac"),
-             T2_HOST_ROOT=os.path.join(roots, "host"), T2_COPY_ROOT=os.path.join(roots, "copy"))
+             T2_HOST_ROOT=os.path.join(roots, "host"), T2_COPY_ROOT=os.path.join(roots, "copy"),
+             T2_SELFTEST_TESTS=os.path.join(d, TESTS))
+    open(e["T2_SELFTEST_TESTS"], "w").close()
     e.pop("T2_LEDGER", None)
     res = {}
     t2 = os.path.join(checkout, "testvm", "test2", "t2")
@@ -1125,7 +1129,13 @@ def run_selftest(env, attempt):
         env.log(f"gate:selftest: attempt 1 ran beside the children from {early.get('start')} ({early.get('wall_s')} s)")
     else:
         res = selftest_results(env.checkout, d, env.io)
-    o = selftest_outcome(res)
+    try:
+        with open(os.path.join(d, TESTS), encoding="utf-8", errors="replace") as f:
+            tests = selftest_judge.records(f.read())
+    except OSError:
+        tests = []
+    o = selftest_judge.tell(selftest_outcome(res), res, tests)
+    o.meta["controller"] = selftest_judge.controller()
     o.wall_s = int(early["wall_s"]) if early else int(time.time() - t0)
     if early and early.get("start"):
         o.start = early["start"]
@@ -1324,7 +1334,7 @@ def run_one(env, cell, attempt_fn):
             env.log(f"{cell}: no rerun: attempt {a}'s job may still run")
             break
     name, _ = split_cell(cell)
-    if o.note and o.note.startswith(("plan diff not yet accepted", "unproven golden plans", NO_OLD_BUILD)):
+    if o.note and o.note.startswith(("plan diff not yet accepted", "unproven golden plans", NO_OLD_BUILD, selftest_judge.UNUSUAL)):
         reasons = [o.note] + reasons   # R23: the report names the unaccepted plan diff
     cls = {"PASS": "pass", "FLAKY-FAIL": "fail", "FAIL": "fail", "HARNESS": "harness"}.get(o.verdict, "lost")
     if lost:   # the ledger doesn't hold what this entry says: the cell stays due, and the run says so

@@ -87,7 +87,9 @@ is Linux).  In strings, the path segments GUEST, PLAT and KIND (or {guest}, {pla
                  a UEFI guest where the host has it, "@image": rescuer/img-PLAT, the
                  pinned rescue image), "bin/*.deb", "bin/bcachefs",
                  guest names (a live rescuer's generation)
-    host         host facts, hard: kernel, zfs, qemu, ovmf, rustc, go, pkg:NAME
+    host         host facts, hard: kernel, zfs, qemu, ovmf, rustc, go, pkg:NAME; "controller", the
+                 platform of the machine t2 runs on (gate:selftest: a PASS on another controller's
+                 platform is another fact, and each controller's own stands beside it)
     host_inputs  host paths (dir: digests), group host unless {"path", "group"} says
     gitrepos     restic, rustic_core, rustic: git: of branch backotter in BKO_GIT (harness)
     plumbing     more plumbing files for this entry (beside the family's list)
@@ -122,6 +124,7 @@ import fnmatch
 import io
 import json
 import os
+import platform
 import re
 import subprocess
 import threading
@@ -692,8 +695,14 @@ def _part_failed(facts, part):
     return facts[part] is None or any(str(e).startswith(part + ":") for e in facts.get("errors") or [])
 
 
+CONTROLLER = "controller"
+
+
 def _host_fact(facts, name):
-    """A host or soft fact's value: ver:..., absent, or missing when the versions part failed."""
+    """A host or soft fact's value: ver:..., absent, or missing when the versions part failed.
+    CONTROLLER's is this machine's own: its cell (gate:selftest) is planned and run here."""
+    if name == CONTROLLER:
+        return ver(f"{platform.system()} {platform.machine()}")
     if _part_failed(facts, "versions"):
         return "missing"
     return ver(_fact_version(facts, name))

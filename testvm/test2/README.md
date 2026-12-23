@@ -262,6 +262,15 @@ too).  A host with none has a SKIP need for it (`sparse-xfs/old-restic`), which 
 a PASS and fails nothing; the row's note and the report's line say so (`no older restic-bko on
 cage: snapshot identity SKIP`).  The new rustic against the new restic is compared every time.
 
+gate:selftest's row names every test that failed (`FAIL: test_x.C.test_y`, from the line that each
+test file's process leaves in the run's `gate/selftest/tests.jsonl`), each test file that died and
+each step that failed.  `extra.selftest` counts the tests and the skips; a skip that the platform
+doesn't explain (`gate_judge_selftest.KNOWN`; "needs bash" on a Mac without Homebrew's) is there by
+reason, and the note and the report's line begin with it (`unusual skips: ...`).  The row's host is
+`mac` on every controller; `meta.controller` has the real name, platform and Python.  The platform
+is in the key too (`host/controller`): a PASS on Bigfoot isn't the Mac's, nor is a FAIL, and in a
+ledger with both (merge-controller-state) each controller's own row at its own key stands.
+
 **The carry rule** (`t2lib/carry.py`), for each changed binary: version-only (the
 forks' diff changes only `*.md` and version lines), affected-v1
 (`testvm/compare/affected.sh` names platforms without the binary's OS, and its

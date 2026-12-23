@@ -510,6 +510,13 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
         .collect()
 }
 
+/// Whether fstab's SPEC could name a whole disk: `UUID=`, `LABEL=` or a
+/// path under /dev (by-id, by-uuid), not a swap file or a partition's
+/// `PARTUUID=`/`PARTLABEL=`.
+fn could_be_a_disk(spec: &str) -> bool {
+    ["UUID=", "LABEL=", "/dev/"].iter().any(|p| spec.starts_with(p))
+}
+
 impl Builder<'_> {
     /// A note for each whole disk being restored that was swap and has a
     /// GPT with no partition: the dump has that table alone (`under_gpt`),
@@ -534,9 +541,12 @@ impl Builder<'_> {
                 continue;
             }
             // (udev names no UUID for a disk with a table and a swap: a line
-            // by one is tied to nothing.)
+            // by one is tied to nothing.)  Only a spec that could be the
+            // disk's: by UUID=, LABEL= or a /dev path, never a swap file's.
             let line = its.or_else(|| {
-                let mut l = lines.iter().filter(|e| s(e, "resolves_to").is_none());
+                let mut l = lines.iter().filter(|e| {
+                    s(e, "resolves_to").is_none() && s(e, "spec").is_some_and(could_be_a_disk)
+                });
                 l.next().filter(|_| l.next().is_none())
             });
             let spec = line.and_then(|e| s(e, "spec"));

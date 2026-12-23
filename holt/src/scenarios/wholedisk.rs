@@ -184,6 +184,23 @@ fn a_filesystem_over_an_old_gpt() {
             && n[0].contains("`mkswap -U cace72b7-e5ef-4464-a755-839d6924a81a "),
         "{n:?}"
     );
+    // On by hand, with no line of its own: a swap file's line, or a
+    // partition's, isn't named as the disk's; a lone unresolved UUID= is.
+    for (fstab, named) in [
+        ("/swapfile none swap sw 0 0\n", None),
+        ("PARTUUID=0a0b0c0d-01 none swap sw 0 0\n", None),
+        (
+            &format!("/swapfile none swap sw 0 0\n{u} none swap sw 0 0\n"),
+            Some(u),
+        ),
+    ] {
+        let v = dump(&img, None, fstab, "", true);
+        let n = notes(&v);
+        assert_eq!(n.len(), 1, "{fstab}: {n:?}");
+        assert!(!n[0].contains("/swapfile") && !n[0].contains("PARTUUID"), "{n:?}");
+        assert_eq!(n[0].contains("still names it"), named.is_some(), "{n:?}");
+        assert!(named.is_none_or(|u| n[0].contains(u)), "{n:?}");
+    }
     let v = dump(&img, None, "", "", false);
     assert_eq!(notes(&v), [""; 0]);
     // An empty table, or a healthy one.

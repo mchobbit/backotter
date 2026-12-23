@@ -45,10 +45,13 @@ finish() {
     [[ $rc -eq 0 ]] || RESULT=FAIL
     [[ -n $REASON || $RESULT == PASS ]] || REASON="stopped during: $STEP (exit $rc)"
     # The tree the checks had mounted; a failed restore's stays up to look at.
-    # Only this run's: another run's mounts are never touched (OWN_MNT).
+    # Only this run's: another run's mounts are never touched (OWN_MNT).  The
+    # partitions ro_guard set read-only (the source's, or the restored ones
+    # the last checks mounted) are made writable again (release_src).
     if [[ $OWN_MNT == yes ]]; then
         unbind
         findmnt -rn "$SRC" >/dev/null && umount --recursive "$SRC" 2>&1 | tee -a "$LOG"
+        release_src
     fi
     if [[ -n $LOGDIR ]]; then
         printf '\n' | tee -a "$LOG"
@@ -344,6 +347,7 @@ find_roots
 mount_installed "$ROOT"
 chroot_dump "$LOGDIR/after.json" || die "the restored system: $DUMP_WHY"
 must umount --recursive "$SRC"
+release_src
 run efibootmgr -v
 
 STEP=done RESULT=PASS REASON=

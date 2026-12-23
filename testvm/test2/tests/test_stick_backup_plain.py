@@ -238,6 +238,29 @@ class ReadOnly(Fakes):
         r = self.run_bash("release_src")
         self.assertEqual(self.ro(), [], r.stdout + r.stderr)
 
+    def test_realworld_1a_frees_them_at_its_end(self):
+        # bko-realworld-1a's finish() (a run that stops before the wipe) and
+        # its last check (the restored system's layout) leave nothing
+        # read-only once nothing mounts it.
+        rw = (stacks.BIN / "bko-realworld-1a").read_text()
+        fin = stacks.function(rw, "finish", "bko-realworld-1a")
+        self.assertIn("release_src", fin)
+        tail = rw[rw.index('chroot_dump "$LOGDIR/after.json"'):]
+        self.assertRegex(tail, r'must umount --recursive "\$SRC"\nrelease_src\n')
+        self.put("fstype", "/dev/vda2 ext4")
+        self.put("parent", "/dev/vda2 vda")
+        (self.t / "src" / "etc").mkdir()
+        (self.t / "src" / "etc" / "fstab").write_text("# the fake findmnt reads T/fstab\n")
+        fm = self.t / "bin" / "findmnt"
+        fm.rename(self.t / "bin" / "findmnt.fake")
+        exe(fm, f'#!/bin/bash\n[[ $1 == -rn && $# == 2 ]] && {{ grep -q " $2$" {self.t}/mounts; exit; }}\n'
+            f'exec {self.t}/bin/findmnt.fake "$@"\n')
+        r = self.run_bash('INTERNAL=(vda) OWN_MNT=yes LOGDIR= RESULT=FAIL WIPED=no STAMP=x BK=/nonexistent CFG=/nonexistent\n'
+                          'mount_installed /dev/vda2\n'
+                          'echo "RO=$(cat $RUN/ro-parts)"\nfinish', extra=fin)
+        self.assertIn("RO=/dev/vda2\n", r.stdout, r.stdout + r.stderr)
+        self.assertEqual(self.ro(), [], r.stdout + r.stderr)
+
 
 @unittest.skipUnless(BASH, "needs bash")
 class MissingDevice(Fakes):

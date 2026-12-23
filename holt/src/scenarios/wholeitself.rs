@@ -7,13 +7,14 @@ use super::{run, warning_texts};
 use crate::bytes::MemSource;
 use crate::json::Value;
 use crate::load::codes::ProblemCode;
-use crate::load::commands::Built;
+use crate::load::commands::{Built, Cmd};
 use crate::load::layout::Layout;
-use crate::load::target::{partition_done, prepare, table_record, table_record_text};
+use crate::load::target::{Mapping, partition_done, prepare, table_record, table_record_text};
+use crate::load::unmakeable::NEWER;
 use crate::load::{Options, Parsed, Stage, parse_args};
 use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
 use crate::parttable::{Table, read_table};
-use crate::probe::{btrfs, fat, md, misc};
+use crate::probe::{btrfs, f2fs, fat, luks, lvm, md, misc};
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 use crate::wholedisk::as_before;
@@ -64,6 +65,8 @@ struct M<'a> {
     fstab: &'a str,
     mounts: &'a str,
     swap: bool,
+    /// The dm UUID of dm-0, which holds sdb (an LV, a LUKS container open).
+    dm: Option<&'a str>,
 }
 
 fn m(img: &[u8]) -> M<'_> {
@@ -73,6 +76,7 @@ fn m(img: &[u8]) -> M<'_> {
         fstab: "",
         mounts: "",
         swap: false,
+        dm: None,
     }
 }
 
@@ -82,6 +86,13 @@ impl M<'_> {
         t.disk("sdb", "8:16", self.img, 512);
         if let Some(at) = self.part {
             t.partition("sdb", "sdb1", "8:17", 1, at, 2048, self.img);
+        }
+        if let Some(uuid) = self.dm {
+            t.disk("dm-0", "253:0", &vec![0u8; 1 << 20], 512)
+                .file("/sys/block/dm-0/dm/name", "data\n")
+                .file("/sys/block/dm-0/dm/uuid", format!("{uuid}\n"))
+                .file("/sys/block/dm-0/slaves/sdb", "")
+                .file("/sys/block/sdb/holders/dm-0", "");
         }
         if self.swap {
             t.file(
@@ -245,6 +256,93 @@ fn under_a_lost_gpts_mbr() {
     }
 }
 
+/// Case A in use through dm (an LV of a PV on the disk itself, a LUKS
+/// container open), and with a LUKS header or an md 1.1 superblock, which
+/// take the place of the MBR from byte 0 and so read as its code.
+#[test]
+fn held_or_headed_over_an_old_gpt() {
+    let uuid = "4f3a0b1c-0000-4000-8000-0000000000aa";
+    let luks2 = luks::sample::luks2(uuid, "");
+    let pv = lvm::sample::pv(512, 1 << 20);
+    let mut md11 = md::sample::v1(SIZE, 0, "deb13:0", 1, 0, 0);
+    md11[92..96].copy_from_slice(&1u32.to_le_bytes());
+    let crypt = format!("CRYPT-LUKS2-{}-data", uuid.replace('-', ""));
+    let lv = format!("LVM-{}{}", "a".repeat(32), "b".repeat(32));
+    let refused = |b: &Built| {
+        b.problems
+            .iter()
+            .any(|p| p.contains("doesn't hold a LUKS header"))
+    };
+    for (kind, img, dm) in [
+        ("crypto_LUKS", over(&luks2, 1), Some(crypt.as_str())),
+        ("LVM2_member", over(&pv, 1), Some(lv.as_str())),
+        ("linux_raid_member", over(&md11[..4096], 1), None),
+    ] {
+        let mach = M { dm, ..m(&img) };
+        let v = mach.dump();
+        let d = sdb(&v);
+        assert_eq!(d.get("partition_table"), Some(&Value::Null), "{kind}");
+        assert_eq!(
+            d.at(&["content", "type"]),
+            Some(&Value::from(kind)),
+            "{kind}"
+        );
+        let w = warning_texts(&v);
+        let lists = w
+            .iter()
+            .filter(|w| w.contains("older GPT lists 1 partition"));
+        assert_eq!(lists.count(), usize::from(dm.is_none()), "{kind} {w:?}");
+        // As the dump was: the older table, and nothing on the disk.
+        let old = mach.before();
+        assert_eq!(sdb(&old).get("content"), Some(&Value::Null), "{kind}");
+        if kind == "crypto_LUKS" {
+            assert!(refused(&planned(&old)) && !refused(&planned(&v)));
+        }
+    }
+    // A protective MBR written over an older LUKS header, the GPT's
+    // primary copy then lost: that header is no newer than the table, which
+    // stays.
+    let mut under = over(&super::luks1_header(uuid), 1);
+    mbr_entry(&mut under[..512], 0, 0, 0xee, 1, 16383);
+    let found = crate::probe::probe_all(&MemSource(under.clone()));
+    assert!(found.iter().any(|c| c.kind == "crypto_LUKS"), "{found:?}");
+    let mach = m(&under);
+    assert_eq!(text(&mach.dump()), text(&mach.before()));
+}
+
+/// Case A where only an fstab automount mounts the disk, which the dump
+/// mounts after it has settled the disk: in use all the same, so what is
+/// in use is what the disk holds, and nothing is said of the older GPT.
+#[test]
+fn an_automount_is_a_use() {
+    let mut img = over(&f2fs::sample::image("data", 0), 2);
+    let b = btrfs::sample::image("b", 0);
+    img[65536..b.len()].copy_from_slice(&b[65536..]);
+    let uuid = f2fs::probe(&MemSource(img.clone())).unwrap().uuid.unwrap();
+    let autofs = "30 22 0:44 / /data rw,relatime shared:9 - autofs systemd-1 rw,fd=51,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=7166\n";
+    for spec in [format!("UUID={uuid}"), "/dev/sdb".to_string()] {
+        let fstab = format!("{spec} /data f2fs x-systemd.automount 0 0\n");
+        let v = M {
+            fstab: &fstab,
+            mounts: autofs,
+            ..m(&img)
+        }
+        .dump();
+        let d = sdb(&v);
+        assert_eq!(d.get("partition_table"), Some(&Value::Null), "{spec}");
+        assert_eq!(
+            d.at(&["content", "type"]),
+            Some(&Value::from("f2fs")),
+            "{spec}"
+        );
+        let w = warning_texts(&v);
+        assert!(
+            !w.iter().any(|w| w.contains("older GPT lists")),
+            "{spec} {w:?}"
+        );
+    }
+}
+
 /// Nothing says which is the real one, or both are: as before, to the byte.
 #[test]
 fn a_table_that_may_be_in_use_stays() {
@@ -276,6 +374,40 @@ fn a_table_that_may_be_in_use_stays() {
     let none = old_btrfs(gpt(0));
     let zeros = gpt(1);
     let swapped = old_btrfs(over(&[], 1));
+    // A GPT whose primary header is damaged and whose backup is good, over
+    // an older btrfs: GRUB's boot.img in its protective MBR, which would
+    // be lost; or partitions the kernel shows all the same.
+    let damaged = {
+        let mut img = old_btrfs(gpt(1));
+        img[512..1024].fill(0);
+        img
+    };
+    let grub_pmbr = {
+        let mut img = damaged.clone();
+        img[..440].copy_from_slice(&crate::bootcode::samples::grub2_boot_img(1)[..440]);
+        img
+    };
+    // gdisk's hybrid MBR, an 0xee entry and a FAT's, its GPT lost.
+    let hybrid = {
+        let mut img = old_btrfs(lost(512, &[]));
+        mbr_entry(&mut img[..512], 0, 0, 0xee, 1, 2047);
+        mbr_entry(&mut img[..512], 1, 0, 0x0c, 2048, 2048);
+        img
+    };
+    // A FAT itself whose code is a boot loader's (GRUB's on a stick made
+    // with --force, which keeps the BPB): mkfs.fat would put its own there.
+    let loader = |code: &[u8]| {
+        let mut img = fat_disk(true);
+        img[90..90 + code.len()].copy_from_slice(code);
+        img
+    };
+    let grub_fat = loader(&crate::bootcode::samples::grub2_boot_img(1)[90..440]);
+    let syslinux_fat = loader(b"\xfa\x31\xc0Missing operating system.\r\n");
+    let isolinux_fat = loader(b"\xfa\x31\xc0isolinux.bin missing or corrupt.\r\n");
+    // LILO's is known by its name at byte 6: in a FAT's first sector, its OEM
+    // name.
+    let mut lilo_fat = fat_disk(true);
+    lilo_fat[6..10].copy_from_slice(b"LILO");
     for (what, machine) in [
         (
             "its partition is shown",
@@ -324,8 +456,43 @@ fn a_table_that_may_be_in_use_stays() {
                 ..m(&swapped)
             },
         ),
+        ("boot code over a damaged GPT", m(&grub_pmbr)),
+        (
+            "a damaged GPT whose partition is shown",
+            M {
+                part: Some(2048),
+                ..m(&damaged)
+            },
+        ),
+        ("a hybrid MBR", m(&hybrid)),
+        ("a FAT with GRUB", fat_with(&grub_fat)),
+        ("a FAT with SYSLINUX", fat_with(&syslinux_fat)),
+        ("a FAT with ISOLINUX", fat_with(&isolinux_fat)),
+        ("a FAT with LILO", fat_with(&lilo_fat)),
     ] {
         assert_eq!(text(&machine.dump()), text(&machine.before()), "{what}");
+    }
+    // What brings each of those to the check that keeps its table, not to
+    // an earlier one: the code that is named, the GPT read from its backup.
+    let kind = |img: &[u8]| crate::bootcode::identify(&img[..512]).kind;
+    assert_eq!(kind(&grub_pmbr), crate::bootcode::BootKind::Grub2);
+    assert_eq!(kind(&syslinux_fat), crate::bootcode::BootKind::Syslinux);
+    assert_eq!(kind(&isolinux_fat), crate::bootcode::BootKind::Isohybrid);
+    assert_eq!(kind(&grub_fat), crate::bootcode::BootKind::Grub2);
+    assert_eq!(kind(&lilo_fat), crate::bootcode::BootKind::Lilo);
+    for img in [&grub_fat, &syslinux_fat, &isolinux_fat, &lilo_fat] {
+        let found = crate::probe::probe_all(&MemSource(img.clone()));
+        assert!(
+            matches!(found.as_slice(), [c] if c.kind == "vfat"),
+            "{found:?}"
+        );
+    }
+    for img in [&damaged, &grub_pmbr] {
+        let t = read_table(&MemSource(img.clone()), 512);
+        assert!(
+            matches!(&t, Some(Table::Gpt { gpt, .. }) if !gpt.primary_ok && gpt.parts.len() == 1),
+            "{t:?}"
+        );
     }
     // Mounted, with a table that lists nothing: the filesystem's.
     let v = M {
@@ -350,25 +517,83 @@ fn fat_disk(entry: bool) -> Vec<u8> {
     img
 }
 
+/// The machine with IMG, a FAT itself, mounted from the partition from
+/// sector 0 the kernel shows.
+fn fat_with(img: &[u8]) -> M<'_> {
+    M {
+        part: Some(0),
+        mounts: "23 22 8:17 / /srv rw - vfat /dev/sdb1 rw\n",
+        ..m(img)
+    }
+}
+
 /// The bytes the steps of B write on /dev/sdr with printf, on IMG.
 fn written(b: &Built, img: &mut [u8]) -> usize {
     let mut n = 0;
     for c in b.stages.iter().flat_map(|(_, c)| c) {
-        let Some(sh) = c.argv.get(2).filter(|s| s.contains("dd of=/dev/sdr ")) else {
-            continue;
-        };
-        let oct = sh.split('\'').nth(1).unwrap();
-        let bytes: Vec<u8> = oct
-            .split('\\')
-            .skip(1)
-            .map(|o| u8::from_str_radix(o, 8).unwrap())
-            .collect();
-        let at = sh.split("seek=").nth(1).unwrap();
-        let at: usize = at.split(' ').next().unwrap().parse().unwrap();
-        img[at..at + bytes.len()].copy_from_slice(&bytes);
-        n += 1;
+        if printed(c, img) {
+            n += 1;
+        }
     }
     n
+}
+
+/// What the step C writes on /dev/sdr with printf, written on IMG: whether
+/// it is such a step.
+fn printed(c: &Cmd, img: &mut [u8]) -> bool {
+    let Some(sh) = c.argv.get(2).filter(|s| s.contains("dd of=/dev/sdr ")) else {
+        return false;
+    };
+    let oct = sh.split('\'').nth(1).unwrap();
+    let bytes: Vec<u8> = oct
+        .split('\\')
+        .skip(1)
+        .map(|o| u8::from_str_radix(o, 8).unwrap())
+        .collect();
+    let at = sh.split("seek=").nth(1).unwrap();
+    let at: usize = at.split(' ').next().unwrap().parse().unwrap();
+    img[at..at + bytes.len()].copy_from_slice(&bytes);
+    true
+}
+
+/// IMG, a disk used before, as the steps of B's STAGE leave it as sdr, in
+/// their order: the head and end they zero (`zero_disk`), and what they
+/// write with printf.
+fn replay(b: &Built, stage: Stage, img: &mut [u8]) {
+    for c in b.stage(stage) {
+        let sh = c.shell();
+        if !sh.contains("if=/dev/zero") || !sh.contains("of=/dev/sdr") {
+            printed(c, img);
+            continue;
+        }
+        let count = sh.split("count=").nth(1).unwrap();
+        let count: usize = count.split(' ').next().unwrap().parse().unwrap();
+        let len = img.len();
+        if sh.contains("blockdev --getsz") && sh.contains("bs=512") {
+            img[len - count * 512..].fill(0);
+        } else {
+            assert!(sh.contains("bs=1M"), "{sh}");
+            img[..(count << 20).min(len)].fill(0);
+        }
+    }
+}
+
+/// `planned`, with sdb's target of BYTES (as `prepare` finds it).
+fn planned_onto(v: &Value, bytes: u64) -> Built {
+    let l = Layout::from_json(v.clone()).unwrap();
+    let pairs = vec![
+        ("sda".to_string(), "sdq".to_string()),
+        ("sdb".to_string(), "sdr".to_string()),
+    ];
+    let Ok(Parsed::Run(o)) = parse_args(&["l.json".to_string()]) else {
+        unreachable!()
+    };
+    let mapping = Mapping {
+        pairs,
+        target_bytes: vec![("sdb".to_string(), bytes)],
+        ..Mapping::default()
+    };
+    crate::load::commands::build(&l, &o, &mapping)
 }
 
 /// Case C, and B's FAT, whose boot sector is what reads as a table.
@@ -394,7 +619,17 @@ fn a_fat_on_the_disk_itself() {
         }
         assert_eq!(new.compact(), old.compact());
         assert!(!planned(&mach.before()).problems.is_empty());
+        // As load takes it (`fat_layout`): that dump with no table and no
+        // partition, the MBR's bytes kept with the content.
+        let mut taken = v.clone();
+        crate::wholedisk::fat_layout(&mut taken);
+        let mut taken = sdb(&taken).clone();
+        if let Some(Value::Obj(c)) = taken.get_mut("content") {
+            c.retain(|(k, _)| k != "mbr");
+        }
         old.put("partition_table", Value::Null);
+        old.put("partitions", Vec::<Value>::new());
+        assert_eq!(taken.compact(), old.compact(), "{at}");
 
         let b = planned(&v);
         assert_eq!(b.problems, [""; 0], "{at}");
@@ -439,8 +674,8 @@ fn a_fat_on_the_disk_itself() {
             t.file(&table_record("sdr"), table_record_text(&l, d, tg, &sys));
         }
     }
-    // On a bigger disk the entry is the source's, as the FAT keeps the
-    // source's size there.
+    // On a bigger disk the FAT and its entry are the source's size, as the
+    // entry mkfs.fat 4.2 makes follows the FAT's (V3).
     let img = fat_disk(true);
     let v = M {
         part: Some(0),
@@ -453,18 +688,48 @@ fn a_fat_on_the_disk_itself() {
         w.len() == 1 && w[0].starts_with("sdb holds vfat") && w[0].contains("makes it anew, empty"),
         "{w:?}"
     );
-    let l = Layout::from_json(
-        M {
-            part: Some(0),
-            ..m(&img)
+    let b = planned_onto(&v, 2 * SIZE as u64);
+    assert_eq!(b.problems, [""; 0]);
+    let f = on(&b, Stage::Format, "/dev/sdr");
+    assert!(f[0].trim_end().ends_with("/dev/sdr 8192"), "{f:?}");
+    let mut made = fat_disk(true);
+    made.resize(2 * SIZE, 0);
+    made[440..460].fill(0x5a);
+    assert_eq!(written(&b, &mut made), 1);
+    assert_eq!(made[440..512], img[440..512]);
+    assert_eq!(made[458..462], 16384u32.to_le_bytes());
+    let l = Layout::from_json(v).unwrap();
+    // Of an odd count, its FAT no whole clusters (`-a`): on another odd disk
+    // its own count, on an even one none, which is said before anything is
+    // written (`fat_disk_kib`, of the target's size).
+    let mut odd = fat::sample::fat32(16383, 0x5a3c_f017, "DATA");
+    odd[13] = 8;
+    odd[36..40].copy_from_slice(&129u32.to_le_bytes());
+    odd.resize(16383 * 512, 0);
+    let v = m(&odd).dump();
+    for (sectors, kib) in [(16383, Some(8191)), (32767, Some(8191)), (32768, None)] {
+        let b = planned_onto(&v, sectors * 512);
+        let f = on(&b, Stage::Format, "/dev/sdr");
+        let made = f.iter().find(|c| c.contains("mkfs.fat"));
+        if let Some(kib) = kib {
+            assert_eq!(b.problems, [""; 0], "{sectors}");
+            let made = made.unwrap();
+            assert!(
+                made.contains(" -a ") && made.trim_end().ends_with(&format!("/dev/sdr {kib}")),
+                "{made}"
+            );
+        } else {
+            assert!(made.is_none(), "{f:?}");
+            assert!(
+                b.problems
+                    .iter()
+                    .any(|p| p.starts_with("sdb: its FAT has 16383 sectors")
+                        && p.ends_with("restore it to a disk with an odd number of sectors")),
+                "{:?}",
+                b.problems
+            );
         }
-        .dump(),
-    )
-    .unwrap();
-    let c = &l.disk("sdb").unwrap().content;
-    let b = crate::wholedisk::fat_mbr(c, SIZE as u64, 512).unwrap();
-    assert_eq!(b[..], img[440..510]);
-    assert_eq!(b[18..22], 16384u32.to_le_bytes());
+    }
     // On a smaller one it doesn't fit, which is said before anything is.
     let t = Tree::new("wholeitself-small");
     t.file("/proc/self/mountinfo", "")
@@ -486,6 +751,16 @@ fn a_fat_on_the_disk_itself() {
         ..m(&iso)
     };
     assert_eq!(text(&stick.dump()), text(&stick.before()));
+    // A boot message that runs into bytes 444 and 445, which load writes as
+    // an MBR's zeros (`fat_mbr`): refused as before.
+    let mut long = fat_disk(false);
+    long[300..445].fill(b'M');
+    let msg = M {
+        fstab: "/dev/sdb /srv vfat defaults 0 2\n",
+        mounts: "23 22 8:16 / /srv rw - vfat /dev/sdb rw\n",
+        ..m(&long)
+    };
+    assert_eq!(text(&msg.dump()), text(&msg.before()));
 }
 
 fn opts(only: &str) -> Options {
@@ -518,6 +793,27 @@ fn an_empty_disk_with_boot_code() {
     let mut made = vec![0u8; SIZE];
     assert_eq!(written(&b, &mut made), 1);
     assert!(made == img);
+    // On a disk used before (an older GPT, a filesystem at 1 MiB, the
+    // GPT's backup at the end), its head and end zeroed first, then the
+    // sector written: the source's disk, its rest all zero (`rest_zero`).
+    let mut used = gpt(1);
+    used[2048 * 512..2048 * 512 + 4096].copy_from_slice(&ext4(0x44, "old")[..4096]);
+    replay(&b, Stage::Partition, &mut used);
+    assert!(used == img);
+    // An older dump of it is refused, with what a new one may do: for code
+    // nothing names, and for SYSLINUX's, which the new dump keeps too.
+    let syslinux = mbr(b"\xfa\x31\xc0\x8e\xd8\x8e\xd0Missing operating system.\r\n");
+    for img in [&img, &syslinux] {
+        let mach = m(img);
+        let p = planned(&mach.before());
+        let p = p.coded_problems().0;
+        assert!(
+            p.iter()
+                .any(|p| p.code == ProblemCode::Unsupported && p.text.ends_with(NEWER)),
+            "{p:?}"
+        );
+        assert_eq!(planned(&mach.dump()).problems, [""; 0]);
+    }
     // And load's own check knows it.
     let l = Layout::from_json(v).unwrap();
     let t = Tree::new("wholeitself-code");

@@ -12,8 +12,8 @@
 //!
 //! A FAT's first sector is an MBR to whoever reads it as one, and
 //! `mkfs.vfat -I` puts an entry in it for a partition from sector 0.  Such a
-//! disk keeps its table in the dump, marked `whole_disk`: a bko-holt from
-//! before 2026-12-22 refuses it as ever, where without the table it would
+//! disk keeps its table in the dump, marked `whole_disk`: a bko-holt older
+//! than this module refuses it as ever, where without the table it would
 //! run mkfs.fat with no `-I`, which stops there with the disks wiped.
 //! `Layout::from_json` takes the mark (`fat_layout`).
 //!
@@ -38,17 +38,7 @@ fn uses(sys: &Sys, devs: &[Dev], d: &Dev) -> Vec<Option<&'static str>> {
     let mountinfo = sys.read("/proc/self/mountinfo").unwrap_or_default();
     for m in mounts::parse_mountinfo(&mountinfo) {
         if m.devno == d.b.devno || m.source == path {
-            out.push(match m.fstype.as_str() {
-                "ext2" | "ext3" | "ext4" => Some("ext"),
-                "xfs" => Some("xfs"),
-                "btrfs" => Some("btrfs"),
-                "f2fs" => Some("f2fs"),
-                "bcachefs" => Some("bcachefs"),
-                "nilfs2" => Some("nilfs2"),
-                "jfs" => Some("jfs"),
-                "vfat" | "msdos" => Some("vfat"),
-                _ => None,
-            });
+            out.push(mounted_as(&m.fstype));
         }
     }
     let swaps = sys.read("/proc/swaps").unwrap_or_default();
@@ -68,16 +58,104 @@ fn uses(sys: &Sys, devs: &[Dev], d: &Dev) -> Vec<Option<&'static str>> {
     out
 }
 
+/// The use a mount of FSTYPE is (`uses`).
+fn mounted_as(fstype: &str) -> Option<&'static str> {
+    match fstype {
+        "ext2" | "ext3" | "ext4" => Some("ext"),
+        "xfs" => Some("xfs"),
+        "btrfs" => Some("btrfs"),
+        "f2fs" => Some("f2fs"),
+        "bcachefs" => Some("bcachefs"),
+        "nilfs2" => Some("nilfs2"),
+        "jfs" => Some("jfs"),
+        "vfat" | "msdos" => Some("vfat"),
+        _ => None,
+    }
+}
+
+/// The uses of the disk D, whose signatures are FOUND, that fstab's
+/// automounts still waiting at their mount point have (autofs alone is
+/// mounted there), as `uses` gives them: the dump mounts each one after
+/// `settle` (report.rs, `trigger_automounts`), and backs it up as in use.
+/// One whose line names D by a path, or one of FOUND by its UUID or label.
+fn waiting(sys: &Sys, d: &Dev, found: &[Content]) -> Vec<Option<&'static str>> {
+    let fstab = sys.read("/etc/fstab").unwrap_or_default();
+    let mountinfo = sys.read("/proc/self/mountinfo").unwrap_or_default();
+    let mi = mounts::parse_mountinfo(&mountinfo);
+    let autofs = |at: &str| {
+        mi.iter().any(|m| m.target == at && m.fstype == "autofs")
+            && !mi.iter().any(|m| m.target == at && m.fstype != "autofs")
+    };
+    let mut out = Vec::new();
+    for e in mounts::parse_fstab(&fstab) {
+        let at = if e.file.len() > 1 {
+            e.file.trim_end_matches('/')
+        } else {
+            e.file.as_str()
+        };
+        if !e.options.split(',').any(|o| o == "x-systemd.automount") || !autofs(at) {
+            continue;
+        }
+        let tagged = by_tag(found, &e.spec);
+        if tagged.is_some() || by_path(sys, d, &e.spec) {
+            out.push(mounted_as(&e.vfstype).or_else(|| tagged.and_then(|c| mounted_as(&c.kind))));
+        }
+    }
+    out
+}
+
+/// Whether the fstab spec SPEC is a path of the disk D.
+fn by_path(sys: &Sys, d: &Dev, spec: &str) -> bool {
+    if !spec.starts_with("/dev/") {
+        return false;
+    }
+    let canon = std::fs::canonicalize(sys.p(spec)).ok();
+    let to = canon.as_ref().and_then(|p| p.file_name());
+    spec == d.b.dev_path()
+        || to.is_some_and(|n| *n == *d.b.name)
+        || d.b.udev.links.iter().any(|l| l == spec)
+}
+
+/// The one of FOUND that the fstab spec SPEC names by its UUID or label.
+fn by_tag<'a>(found: &'a [Content], spec: &str) -> Option<&'a Content> {
+    let (key, val) = spec.split_once('=')?;
+    let has = |v: &str| {
+        found.iter().find(|c| match key {
+            "UUID" => c.uuid.as_deref().is_some_and(|u| u.eq_ignore_ascii_case(v)),
+            "LABEL" => c.label.as_deref() == Some(v),
+            _ => false,
+        })
+    };
+    let (blkid, systemd) = crate::report::tag_value(val);
+    blkid.and_then(has).or_else(|| has(systemd))
+}
+
+/// Whether the first sector of SRC is no MBR (no 0x55AA ends it) but the
+/// header of what FOUND has there: LUKS's, or an md 1.1 superblock.  It
+/// reads as code to `bootcode::identify`, and is none.
+fn headed(src: &dyn ByteSource, found: &[Content]) -> bool {
+    let first = src.read_at(0, 512);
+    !matches!(sub(&first, 510, 2), [0x55, 0xaa])
+        && found.iter().any(|c| {
+            c.kind == "crypto_LUKS"
+                || c.kind == "linux_raid_member" && c.version.as_deref() == Some("1.1")
+        })
+}
+
 /// Whether content of type KIND explains USE (`uses`).
 fn explains(kind: &str, used: Option<&str>) -> bool {
     used.is_some_and(|u| kind == u || u == "ext" && matches!(kind, "ext2" | "ext3" | "ext4"))
 }
 
 /// What the disk D of DEVS, whose first bytes and end SRC reads, holds
-/// itself, if the table it has counts for nothing.
-fn content(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Option<Vec<Content>> {
+/// itself, if the table it has counts for nothing; and whether nothing uses
+/// it (`uses`, `waiting`).
+fn content(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Option<(Vec<Content>, bool)> {
     let table = d.table.as_ref()?;
-    let used = uses(sys, devs, d);
+    let mut found = probe::probe_all(src);
+    found.retain(|c| !parttable::under_gpt(src, &c.kind));
+    let mut used = uses(sys, devs, d);
+    used.extend(waiting(sys, d, &found));
     let dead = match table {
         Table::Gpt { gpt, .. } if gpt.primary_ok => {
             if !gpt.parts.is_empty() || used.is_empty() {
@@ -96,13 +174,12 @@ fn content(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Option<Vec
                 )
         }
     };
-    // A boot loader there, or code nothing names, would be lost.
+    // A boot loader there, or code nothing names, would be lost; a LUKS
+    // header or an md 1.1 superblock that took the place of an MBR is none.
     let code = d.boot_code.as_ref().map_or(BootKind::None, |b| b.kind);
-    if !dead || code != BootKind::None {
+    if !dead || code != BootKind::None && !headed(src, &found) {
         return None;
     }
-    let mut found = probe::probe_all(src);
-    found.retain(|c| !parttable::under_gpt(src, &c.kind));
     // What is in use is what is there: any other signature is older.
     if !used.is_empty() {
         let at = |u: &Option<&str>| found.iter().position(|c| explains(&c.kind, *u));
@@ -113,16 +190,18 @@ fn content(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Option<Vec
         let c = found.remove(first);
         found.insert(0, c);
     }
-    (!found.is_empty()).then_some(found)
+    (!found.is_empty()).then_some((found, used.is_empty()))
 }
 
 /// Whether SRC, a disk with the table T, holds a FAT and nothing else, whose
 /// first sector is what makes T: no entry in it, or one for a partition
-/// from sector 0 (`mkfs.vfat -I`'s).
+/// from sector 0 (`mkfs.vfat -I`'s), and the zeros of an MBR between its
+/// disk signature and its entries (bytes 444 and 445), as load writes them
+/// (`fat_mbr`): a boot message that runs into them isn't one's.
 pub(crate) fn is_fat(src: &dyn ByteSource, t: &Table) -> bool {
     let Table::Mbr(m) = t else { return false };
-    let entries = src.read_at(0, 512);
-    let entries = sub(&entries, 446, 64);
+    let sector = src.read_at(0, 512);
+    let entries = sub(&sector, 446, 64);
     let own = match m.parts.as_slice() {
         [] => is_zero(entries),
         [p] => p.number == 1 && p.start == 0 && is_zero(sub(entries, 16, 48)),
@@ -130,7 +209,8 @@ pub(crate) fn is_fat(src: &dyn ByteSource, t: &Table) -> bool {
     };
     let code = crate::bootcode::identify(&m.boot_code).kind;
     let found = probe::probe_all(src);
-    own && matches!(code, BootKind::None | BootKind::Unknown | BootKind::Windows)
+    own && is_zero(sub(&sector, 444, 2))
+        && matches!(code, BootKind::None | BootKind::Unknown | BootKind::Windows)
         && matches!(found.as_slice(), [c] if c.kind == "vfat")
 }
 
@@ -212,15 +292,14 @@ pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
             Some(Table::Gpt { gpt, .. }) => gpt.parts.len(),
             _ => 0,
         };
-        let unused = uses(sys, devs, d).is_empty();
         let code = d.b.kind == Kind::Disk && kids.is_empty() && code_only(sys, devs, d, &src);
         let found = if fat || !kids.is_empty() {
             None
         } else {
             content(sys, devs, d, &src)
         };
-        if let Some(found) = &found {
-            if unused && listed > 0 {
+        if let Some((found, unused)) = &found {
+            if *unused && listed > 0 {
                 sys.warn(format!(
                     "{name}: {} is on the disk itself, in use by nothing here, and what is left of an older GPT lists {listed} partition{}, which the kernel doesn't show: this dump has {} and not the table; if the partitions are what is wanted, repair the table (the backup copy is at the disk's end) and dump again",
                     found.iter().map(|c| c.kind.as_str()).collect::<Vec<_>>().join(" and "),
@@ -230,7 +309,7 @@ pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
             }
         }
         let Some(d) = devs.get_mut(i) else { continue };
-        if let Some(found) = found {
+        if let Some((found, _)) = found {
             d.table = None;
             d.first_partition_lba = None;
             d.contents = found;
@@ -380,7 +459,8 @@ pub(crate) fn fat_mbr(c: &Value, src: u64, ss: u64) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Dumps as made before `settle` (2026-12-22): load still refuses those.
+/// Dumps as a bko-holt older than `settle` made them: load still refuses
+/// those.
 #[cfg(test)]
 pub(crate) mod as_before {
     use std::cell::Cell;

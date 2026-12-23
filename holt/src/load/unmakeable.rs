@@ -196,15 +196,17 @@ pub(crate) fn clear_table(n: &str) -> String {
 }
 
 /// What load says besides, of a disk that an older dump lacks the content
-/// of (crate::wholedisk): the dump doesn't say which it is.
-pub(crate) const NEWER: &str = "; a bko-holt from 2026-12-22 or later dumps what is on such a disk itself: if this dump is older, dump again with a newer bko-holt first, which may be all it takes";
+/// of (`crate::wholedisk`): the dump doesn't say which it is.  No date: the
+/// bko-holt that says it is one that dumps such a disk, whatever its build.
+pub(crate) const NEWER: &str = "; a bko-holt as new as this one dumps what is on such a disk itself: if an older one made this dump, dump again with this one first, which may be all it takes";
 
 /// Whether a dump made now may have what is on D, whose table load can't
-/// make (`why`).
+/// make (`why`): its content, or the code of an MBR alone
+/// (`crate::wholedisk`, `code_only`).
 fn newer_may(d: &Value) -> bool {
     let on = d.at(&["content", "type"]).and_then(Value::as_str);
     let code = d.at(&["boot_code", "kind"]).and_then(Value::as_str);
-    let named = matches!(code, Some("unknown" | "windows"));
+    let named = matches!(code, Some("unknown" | "windows" | "syslinux"));
     on != Some("iso9660") && (named || on.is_some() && code.is_none_or(|k| k == "none"))
 }
 

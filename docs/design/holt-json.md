@@ -2772,8 +2772,10 @@ not the content.  Now:
 
 - **An older GPT, or the protective MBR one left**, that nothing can use: the
   kernel shows no partition of it, and the primary GPT is damaged or gone, or
-  lists no partition while the disk is in use as a whole (mounted, swap, or
-  held by an md array, LVM or dm-crypt).  Then `partition_table` is null,
+  lists no partition while the disk is in use as a whole (mounted, swap,
+  held by an md array, LVM or dm-crypt, or named by an fstab
+  `x-systemd.automount` line whose mount point waits with autofs alone,
+  which the dump mounts later).  Then `partition_table` is null,
   `partitions` empty and `content` what is on the disk (and an LVM group's
   `physical_volumes[].device` names the disk).  The same for an md array
   that holds something itself.  In use, the content must be of the type in use; in no use, while the
@@ -2781,8 +2783,10 @@ not the content.  Now:
   A bko-holt from before restores such a dump as any disk without a table.
   The table stays, and the dump is byte for byte as before, where a partition
   is shown, where the primary GPT is good and lists partitions or the disk is
-  in no use, where sector 0 has boot code, where an MBR has any entry but
-  0xee ones, and where nothing bko-holt recognises is on the disk.
+  in no use, where sector 0 has boot code (a LUKS header or an md 1.1
+  superblock there, in a sector with no 0x55AA at its end, is none), where an
+  MBR has any entry but 0xee ones, and where nothing bko-holt recognises is
+  on the disk.
 - **A FAT on the disk itself** (`mkfs.vfat -I`, with its partition entry from
   sector 0 or none): `partition_table` and `partitions` stay as they were, and
   `partition_table` gets `whole_disk` (`true`; absent otherwise) and `entries`
@@ -2795,12 +2799,15 @@ not the content.  Now:
   -I`, of the source's sector count on a bigger disk too, then the disk
   signature and the entries (bytes 440 to 509) as the source's, on a bigger
   disk too (an entry for the whole source disk stays the FAT's size, as
-  mkfs.fat 4.2's own entry does).  mkfs.fat 4.2 is told the size in KiB and
-  adds the disk's own odd 512-byte sector, so load gives the size that comes
-  out as the source's count on the disk here (`fat_disk_kib`); where none
-  can (a count unaligned or of 1-sector tracks whose oddness differs from
-  the disk's), the plan says so and stops before any write.  The read-back
-  holds such a FAT to the source's `total_sectors` as well.
+  mkfs.fat 4.2's own entry does).  mkfs.fat 4.2 is told the size in KiB
+  and adds the disk's own odd 512-byte sector, so load gives the size that
+  comes out as the source's count on the disk here (`fat_disk_kib`); where
+  none can (a count unaligned or of 1-sector tracks whose oddness differs
+  from the disk's), the plan says so and stops before any write.  The
+  read-back holds such a FAT to the source's `total_sectors` as well.  A FAT
+  with anything in bytes 444 and 445 (a boot message that runs into them),
+  which load would write as an MBR's zeros, keeps its table and its refusal
+  as before.
 - **An MBR with boot code, no partition and nothing else on the disk**:
   `boot_code.code_b64`, the 440 bytes (as the other systems' dumps have for
   every disk).  load writes the sector itself, not sfdisk.  Without it (an

@@ -832,13 +832,15 @@ class Performance(unittest.TestCase):
                     p = self.w.plan(word, rows)
                     self.assertEqual(p.totals.get("due", 0), 0, word)
             with mock.patch.object(carry.Git, "run", counted):
-                took = self.best_of(three, 3.0)
+                took = self.best_of(three, 4.0)
             # The scaling check, free of the Mac's load: git runs go with (plan, commit), two
             # each, not with rows (87 in all, 2026-11-19; one or two per row would be 185-370).
             self.assertLessEqual(calls[-1], 3 * 3 * len(commits), calls)
             # Most of the 1.55 s (2026-11-19) is those 87 git processes (1.8 s of CPU with them,
-            # 2026-12-05): the bound is about twice that, for gross slowdowns.
-            self.assertLess(took, 3.0, f"three nothing-due plans over 12 commits took {took:.2f} s of CPU (best of 3)")
+            # 2026-12-05): the bound is about twice that, for gross slowdowns.  At a load of 100-250
+            # the same work costs 2.6-2.8 s, and gate:rescue's look at the commit's rescue/, two git
+            # runs a plan, 0.1 s more: over 3 s in 3 runs of 5 (2026-12-23).
+            self.assertLess(took, 4.0, f"three nothing-due plans over 12 commits took {took:.2f} s of CPU (best of 3)")
         finally:
             self.w.reset(base)
 

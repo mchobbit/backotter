@@ -9,7 +9,8 @@
 //!          | {"kind": "rest", "url": "rest:https://[USER@]HOST[:PORT]/PATH"},
 //!  "repository_id": "<64 hex>",
 //!  "disks": ["<serial>", ...],
-//!  "left_out": [{"uuid": "..."} | {"partuuid": "..."} | {"dataset": "pool/ds"},
+//!  "left_out": [{"uuid": "..."} | {"partuuid": "...", "holds": "ext4 UUID"?}
+//!               | {"dataset": "pool/ds"} | {"dataset": "pool", "guid": "..."},
 //!               "path": "/srv"?],
 //!  "asked_all": true,
 //!  "excludes": ["/abs/folder", ...],

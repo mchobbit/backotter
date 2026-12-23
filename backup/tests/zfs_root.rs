@@ -727,6 +727,7 @@ mod linux {
                 .exists()
                 && on == [k.clone()]
                 && f.disks_of.get(&k) == Some(&Vec::new())
+                && f.volume_pools.get(&k) == Some(&[pool.clone()].into())
                 && !f.elsewhere.contains(&k),
         );
         sh(&["umount", &at]);

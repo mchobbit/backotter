@@ -150,12 +150,17 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
 /// An XFS external log device: no superblock of its own, but log records
 /// whose headers name the filesystem they belong to (blkid's
 /// "`xfs_external_log`").  mkfs.xfs writes one at the log's start; we look at
-/// each sector of the first 256 KiB, as blkid does.
+/// each sector of the first 256 KiB, as blkid's `probe_xfs_log` does, and
+/// give up as it does at a sector that starts with an XFS superblock's
+/// magic: that is a filesystem (maybe some sectors in), and a record past
+/// it is its internal log's (a one-group XFS's log starts at block 7, 28
+/// KiB in).
 pub fn external_log(src: &dyn ByteSource) -> Option<Content> {
     const XLOG_MAGIC: u32 = 0xfeed_babe;
     let head = src.read_at(0, 256 << 10);
     let (off, rec) = (0..head.len() / 512)
         .map(|i| (i * 512, sub(&head, i * 512, 512)))
+        .take_while(|(_, r)| sub(r, 0, 4) != b"XFSB")
         .find(|(_, r)| {
             // magic, version 1 or 2, a record length within the log buffer
             // size limit, a known format, and a filesystem UUID.
@@ -362,6 +367,94 @@ mod tests {
         let mut bad = sample::log_record(1);
         bad[1024 + 8..1024 + 12].copy_from_slice(&7u32.to_be_bytes());
         assert!(external_log(&MemSource(bad)).is_none());
+    }
+
+    #[test]
+    fn internal_log_is_no_external_log() {
+        // A one-group XFS (B6-X's): its internal log starts at block 7, 28
+        // KiB in, with a record header there that names the filesystem.
+        let mut img = image("x");
+        img[48..56].copy_from_slice(&7u64.to_be_bytes());
+        img[84..88].copy_from_slice(&262_144_u32.to_be_bytes());
+        img[88..92].copy_from_slice(&1u32.to_be_bytes());
+        let log = 7 * 4096;
+        img[log..log + 512].copy_from_slice(&sample::log_record(0xa0)[1024..1536]);
+        assert!(external_log(&MemSource(img.clone())).is_none());
+        let found = crate::probe::probe_all(&MemSource(img.clone()));
+        let kinds: Vec<&str> = found.iter().map(|c| c.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["xfs"]);
+        let j = crate::probe::content_json(&found);
+        assert!(j.get("other_signatures").is_none());
+        // Nor with the superblock some sectors in (blkid: "maybe with some
+        // sectors shift"), as on a disk whose partition starts there.
+        let mut shifted = img.clone();
+        shifted.copy_within(0..512, 4 * 512);
+        shifted[..512].fill(0);
+        assert!(external_log(&MemSource(shifted)).is_none());
+        // The record with no superblock before it is an external log's.
+        let mut bare = img;
+        bare[..512].fill(0);
+        let d = external_log(&MemSource(bare)).unwrap().details.build();
+        assert_eq!(
+            d.get("record_offset").and_then(Value::as_u64),
+            Some(7 * 4096)
+        );
+        // The scan stops at the superblock, as blkid's does: a record
+        // before it is still found.
+        let mut ahead = sample::log_record(0xa0);
+        ahead[4096..4608].copy_from_slice(&image("x")[..512]);
+        let d = external_log(&MemSource(ahead)).unwrap().details.build();
+        assert_eq!(d.get("record_offset").and_then(Value::as_u64), Some(1024));
+    }
+
+    /// A device sample of holt/tests/fixtures/d9 (`BKOD9v1`: the device's
+    /// size, then its non-zero pieces, as d9.rs writes them), as its first
+    /// 256 KiB.
+    fn d9_head(f: &[u8]) -> Vec<u8> {
+        let n = |b: &[u8]| {
+            let mut le = [0u8; 8];
+            le[..b.len()].copy_from_slice(b);
+            usize::try_from(u64::from_le_bytes(le)).unwrap()
+        };
+        let rest = f.strip_prefix(b"BKOD9v1\n").expect("a D9 sample");
+        let (count, mut rest) = rest[8..].split_at(4);
+        let mut img = vec![0u8; 256 << 10];
+        for _ in 0..n(count) {
+            let (off, r) = rest.split_at(8);
+            let (len, r) = r.split_at(4);
+            let (piece, r) = r.split_at(n(len));
+            for (x, &b) in img.iter_mut().skip(n(off)).zip(piece) {
+                *x = b;
+            }
+            rest = r;
+        }
+        assert_eq!(rest, b"");
+        img
+    }
+
+    /// mkfs.xfs's own: a filesystem made with `-l logdev=`, and that log
+    /// device (testvm/audit/rust/d9-samples.sh).
+    const REAL_DATA: &[u8] = include_bytes!("../../tests/fixtures/d9/xfs.d9");
+    const REAL_LOG: &[u8] = include_bytes!("../../tests/fixtures/d9/xfs-log.d9");
+
+    #[test]
+    fn real_external_log_device() {
+        let fs = probe(&MemSource(d9_head(REAL_DATA))).unwrap();
+        assert!(fs.uuid.is_some());
+        assert_eq!(
+            fs.details.build().get("log_internal"),
+            Some(&Value::Bool(false))
+        );
+        assert!(external_log(&MemSource(d9_head(REAL_DATA))).is_none());
+        let found = crate::probe::probe_all(&MemSource(d9_head(REAL_LOG)));
+        let kinds: Vec<&str> = found.iter().map(|c| c.kind.as_str()).collect();
+        assert_eq!(kinds, vec!["xfs_external_log"]);
+        let d = found[0].to_json();
+        assert_eq!(
+            d.get("filesystem_uuid").and_then(Value::as_str),
+            fs.uuid.as_deref()
+        );
+        assert_eq!(d.get("record_offset").and_then(Value::as_u64), Some(0));
     }
 
     #[test]

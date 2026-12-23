@@ -484,6 +484,19 @@ gaps_words() {
     echo "$t $([[ ${#GAPS[@]} -gt 1 ]] && echo were || echo was) NOT backed up: not open here"
 }
 
+# tag_name NAME: NAME in a snapshot's tag, each backslash, blank, tab, newline
+# and comma in it written as fstab writes them (\134, \040, \011, \012, \054):
+# rustic-bko splits a --tag at its commas, and bko-stick-restore splits the
+# tags it reads back at blanks.  "/mnt/My Data" is "/mnt/My\040Data".
+tag_name() {
+    local b=\\ s
+    s=${1//"$b"/"$b"134}
+    s=${s//" "/"$b"040}
+    s=${s//$'\t'/"$b"011}
+    s=${s//$'\n'/"$b"012}
+    printf '%s\n' "${s//,/"$b"054}"
+}
+
 # store_list OUT CMD...: bko-store's CMD into OUT, or the run stops with why.
 store_list() {
     local out=$1 why
@@ -2004,16 +2017,16 @@ opts=()
 for p in "${EXCL[@]}"; do
     g=$(sed 's/[][*?{}\\!]/\\&/g' <<<"$SRC$p")
     if [[ $p == "$HOME_REAL" ]]; then opts+=(--glob "!$g/*/*"); else opts+=(--glob "!$g/*"); fi
-    opts+=(--tag "excluded:$p")
-    SNAPOPTS+=(--tag "excluded:$p")
+    opts+=(--tag "excluded:$(tag_name "$p")")
+    SNAPOPTS+=(--tag "excluded:$(tag_name "$p")")
     say "NOT BACKED UP: the contents of $p ($(hsize "${CAND[$p]}"))"
 done
 # A volume left out (VG/LV), or a file system that isn't open here (its path),
-# is in the tags too: the restore's list and backups.txt show them.  Tags are
-# read back by commas and blanks: a path with one is in README.txt alone.
+# is in the tags too: the restore's list and backups.txt show them, and
+# bko-rescue marks the backup incomplete and asks before it uses it.  A path
+# with a blank or comma is tagged as fstab writes it (tag_name), as a folder's.
 for e in "${LEFT[@]}" "${GAPS[@]}"; do
-    e=${e%%$'\t'*}
-    [[ $e != *[,[:space:]]* ]] || continue
+    e=$(tag_name "${e%%$'\t'*}")
     opts+=(--tag "excluded:$e")
     SNAPOPTS+=(--tag "excluded:$e")
 done

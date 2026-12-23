@@ -427,6 +427,25 @@ candidates() {{ :; }}
         self.assertIn("GAPS=1 ", r.stdout, r.stderr)
         self.assertIn("/data", r.stdout)
 
+    def test_a_gap_is_tagged_whatever_its_name(self):
+        # Untagged, bko-rescue would list the backup as whole.  A blank, comma
+        # or backslash is written as fstab writes it (tag_name), so that
+        # neither rustic-bko (commas) nor bko-stick-restore (blanks) splits it.
+        src = [{"path": p, "from": p, "source": "/dev/vda%d" % i, "fstype": "ext4"}
+               for i, p in enumerate(("/", "/mnt/My Data", "/srv/a,b\\c"), 1)]
+        self.file("work/layout.json", layout(backup_sources=src))
+        loop = between(self.TEXT, "# A volume left out (VG/LV), or a file system", "# /.bko-holt is the backup tool's own name.")
+        r = self.sh(f"raw_check\nLEFT=($'pve/a\\t0') opts=() SNAPOPTS=()\n{loop}" + 'printf "TAG %s\\n" "${opts[@]}" -- "${SNAPOPTS[@]}"')
+        tags = ["excluded:pve/a", r"excluded:/mnt/My\040Data", r"excluded:/srv/a\054b\134c"]
+        want = [x for t in tags for x in ("--tag", t)]
+        self.assertEqual([l[4:] for l in r.stdout.splitlines() if l.startswith("TAG ")], want + ["--"] + want, r.stdout + r.stderr)
+        # bko-stick-restore's list reads each back whole.
+        f, x = self.file("s.json", [snap(1, tags=["bko-unchecked", *tags])]), RESTORE.read_text()
+        r = subprocess.run([BASH, "-c", function(x, "snapshot_list") + function(x, "snap_text")
+                            + f"IFS=$'\\t' read -r _ _ _ b t _ < <(snapshot_list {f}); snap_text \"$b\" \"$t\""],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.stdout, r" (left out: pve/a, left out: /mnt/My\040Data, left out: /srv/a\054b\134c)" "\n", r.stderr)
+
     def test_no_mount_list_stops(self):
         exe(self.t / "bin" / "findmnt", "#!/bin/sh\nexit 1\n")
         self.assertIn("can't list what is open", self.reason(self.sh(self.vols("a") + "raw_check")))

@@ -524,7 +524,7 @@ class EspCopies(LibBase):
         self.assertLess(t.index("save_rustic_log backup\n"), t.index('$(rlog "backup-$part")'))
         self.assertLess(t.index("merge --delete"), t.index("SNAP_ID=${NEW_SNAPS[0]}"))
         self.assertIn('opts+=(--tag "$tg"); SNAPOPTS+=(--tag "$tg")', t)
-        self.assertIn('SNAPOPTS+=(--tag "excluded:$p")', t)
+        self.assertIn('SNAPOPTS+=(--tag "excluded:$(tag_name "$p")")', t)
         self.assertIn('SNAPOPTS+=(--host "$SNAPHOST")', t)
         self.assertIn("esp_copies_dir", function(t, "open_stacked"))
         self.assertIn("be_copies_dir", function(t, "open_stacked"))

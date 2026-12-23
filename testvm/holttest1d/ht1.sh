@@ -1678,45 +1678,67 @@ sb_check() {  # the restored guest's Secure Boot state, against the source's
 # SELinux (docs/design/leap16.md, L5): a label the restore wrote wrongly, or
 # one the boot stage made, shows only as a denial.  SELINUX_STATE prints
 # getenforce's word, "relabel pending FILE" for a relabel left for the next
-# boot, and "avc N KEY" for each kind of AVC denial since boot (KEY: the
+# boot, "avc N KEY" for each kind of AVC denial since boot (KEY: the
 # permissions, comm, name, scontext, tcontext, tclass and permissive; pids,
-# inodes and devices left out), from auditd's log when it runs, else the
-# journal.  leap16 must come up Enforcing with no relabel pending and no
-# denial beyond SELINUX_KNOWN; tumbleweed, fedora* and rocky* get the same
-# line as a note, no FAIL, until each has passed with it once.  Other
-# guests: nothing.
-selinux=none; case $G in leap16*) selinux=check ;; tumbleweed*|fedora*|rocky*) selinux=note ;; esac
+# inodes and devices left out), then "end".  Two logs, N the larger count:
+# auditd's when it runs (--input-logs: ausearch reads its stdin otherwise,
+# under ssh, and finds nothing) and the journal, which has what came before
+# auditd started.
+# A guest under `check` must come up Enforcing, with no relabel pending and no
+# kind of denial (selinux_kinds) that its source's own boot lacked, beyond
+# SELINUX_KNOWN; `note` is the same line with no FAIL, for a guest that no
+# run or trial boot has shown to pass: fedora44-arm64 (no farm host but the
+# arm64 one has it) and nobara* (its kernels lack SELinux, and the image has
+# an /.autorelabel of its own).  Other guests: nothing (microos* and aeon*:
+# ht1-tu.sh's own).
+selinux=none
+case $G in
+    fedora44-arm64*|nobara*) selinux=note ;;
+    leap16*|tumbleweed*|fedora*|rocky*|ultramarine*|kinoite*) selinux=check ;;
+esac
 # Denials expected on a restored boot: "ERE<TAB>reason", matched against KEY.
 SELINUX_KNOWN=()
-SELINUX_STATE='command -v getenforce >/dev/null 2>&1 || { echo "selinux none"; exit 0; }
+SELINUX_STATE='command -v getenforce >/dev/null 2>&1 || { echo "selinux none"; echo end; exit 0; }
 echo "selinux $(getenforce 2>/dev/null)"
 for f in /.autorelabel /etc/selinux/.autorelabel; do [ -e "$f" ] && echo "relabel pending $f"; done
-if command -v ausearch >/dev/null 2>&1 && systemctl -q is-active auditd 2>/dev/null; then l=auditd; else l=journal; fi
-echo "avc-log $l"
-{ if [ $l = auditd ]; then ausearch -m AVC,USER_AVC -ts boot -r 2>/dev/null; else journalctl -b -o cat 2>/dev/null; fi; } |
+a=; if command -v ausearch >/dev/null 2>&1 && systemctl -q is-active auditd 2>/dev/null; then a=auditd+; fi
+echo "avc-log ${a}journal"
+{ [ -z "$a" ] || ausearch --input-logs -m AVC,USER_AVC -ts boot -r 2>/dev/null </dev/null | sed "s/^/auditd /"; journalctl -b -o cat 2>/dev/null | sed "s/^/journal /"; } |
     grep "avc: *denied" | awk "{ k = \$0; sub(/.*denied *\\{ */, \"\", k); sub(/ *\\}.*/, \"\", k); k = \"{ \" k \" }\"
-        for (i = 1; i <= NF; i++) if (\$i ~ /^(comm|name|scontext|tcontext|tclass|permissive)=/) k = k \" \" \$i; print k }" |
-    sort | uniq -c | awk "{ n = \$1; \$1 = \"\"; print \"avc \" n \$0 }"
-true'
+        for (i = 2; i <= NF; i++) if (\$i ~ /^(comm|name|scontext|tcontext|tclass|permissive)=/) k = k \" \" \$i
+        c = ++n[\$1 k]; if (c > m[k]) m[k] = c } END { for (k in m) print \"avc \" m[k] \" \" k }" | sort -k 3
+echo end'
 selinux_record() {  # WHO KEY
     [[ $selinux != none ]] || return 0
     sshk "$2" "$SELINUX_STATE" > "$R/logs/$1-selinux.txt" 2>&1
 }
+# The kinds of denial in FILE (SELINUX_STATE's output), one a line, sorted: its
+# KEYs less name= (a temporary file's is another each boot; a wrong label shows
+# in tcontext) and the MCS categories a sandbox draws.
+selinux_kinds() { sed -nE 's/^avc [0-9]+ //p' "$1" 2>/dev/null | sed -E 's/ name=[^ ]*//; s/:c[0-9]+([.,]c[0-9]+)*( |$)/\2/g' | sort -u; }
 selinux_check() {  # KEY: the restored guest's SELinux mode, relabel and denials
     [[ $selinux != none ]] || return 0
     selinux_record restored "$1"
-    local f=$R/logs/restored-selinux.txt s=$R/logs/source-selinux.txt mode n k e known line unk=() why=()
-    mode=$(sed -n 's/^selinux //p' "$f")
-    while read -r _ _ k; do
+    local f=$R/logs/restored-selinux.txt s=$R/logs/source-selinux.txt mode smode n k e known line x unk=() why=()
+    for x in "$s" "$f"; do
+        grep -qx end "$x" 2>/dev/null && continue
+        line="SELinux on the restored guest: no whole answer in logs/${x##*/}"
+        if [[ $selinux == note ]]; then say "note: $line"; else harness "$line"; fi
+        return 0
+    done
+    mode=$(sed -n 's/^selinux //p' "$f") smode=$(sed -n 's/^selinux //p' "$s")
+    while read -r k; do
         known=""
         for e in ${SELINUX_KNOWN[@]+"${SELINUX_KNOWN[@]}"}; do [[ $k =~ ${e%%$'\t'*} ]] && { known=${e#*$'\t'}; break; }; done
         if [[ -n $known ]]; then why+=("$known"); else unk+=("$k"); fi
-    done < <(grep '^avc ' "$f")
+    done < <(comm -13 <(selinux_kinds "$s") <(selinux_kinds "$f"))
     n=$(awk '/^avc / {s += $2} END {print s + 0}' "$f")
-    line="SELinux on the restored guest: ${mode:-no answer}, $n AVC denial(s) since boot (in $(sed -n 's/^avc-log //p' "$f")), ${#unk[@]} kind(s) beyond the known list${why:+ (known: ${why[*]})}, $(grep -q '^relabel pending' "$f" && grep '^relabel pending' "$f" | tr '\n' ' ' || echo "no relabel pending"); the source's: $(sed -n 's/^selinux //p' "$s" 2>/dev/null), $(awk '/^avc / {s += $2} END {print s + 0}' "$s" 2>/dev/null) denial(s) (logs/restored-selinux.txt)"
+    line="SELinux on the restored guest: $mode, $n AVC denial(s) since boot (in $(sed -n 's/^avc-log //p' "$f")), ${#unk[@]} kind(s) the source's boot had not${why:+ (known: ${why[*]})}, $(grep -q '^relabel pending' "$f" && grep '^relabel pending' "$f" | tr '\n' ' ' || echo "no relabel pending"); the source's: $smode, $(awk '/^avc / {s += $2} END {print s + 0}' "$s") denial(s) (logs/restored-selinux.txt)"
     if [[ $selinux == note ]]; then say "note: $line"; return 0; fi
     if [[ $mode == Enforcing && ${#unk[@]} == 0 ]] && ! grep -q '^relabel pending' "$f"; then
         ok "$line"
+    elif [[ $smode != Enforcing ]]; then
+        harness "$line: the source isn't Enforcing itself"
     else
         bad "$line${unk:+: ${unk[*]:0:3}}"
     fi

@@ -989,12 +989,20 @@ rounds; the prep keeps its own place (on a writable file system).
 docs/design/leap16.md, L5), whose round trip so covers snapper's chain, the
 old root and a rolled-back default too.
 
-**SELinux on the restored boot** (ht1.sh's `selinux_check`): `leap16*` must
-come up Enforcing, with no relabel pending and no kind of AVC denial since
-boot beyond `SELINUX_KNOWN` (empty until a run shows one to class), or it
-FAILs; `tumbleweed*`, `fedora*` and `rocky*` get the same line as a note
-until each has passed with it once.  The source's state is in
-`logs/source-selinux.txt`, the restored disk's in `logs/restored-selinux.txt`.
+**SELinux on the restored boot** (ht1.sh's `selinux_check`): `leap16*`,
+`tumbleweed*`, `fedora*`, `rocky*`, `ultramarine*` and `kinoite*` must come up
+Enforcing, with no relabel pending and no kind of AVC denial since boot that
+the source's own boot hadn't (beyond `SELINUX_KNOWN`, empty until a run shows
+one to class), or it FAILs. A kind is the permissions, comm, contexts and
+class: a file's name and a sandbox's categories are left out. A record cut
+short, and a source that isn't Enforcing itself, are HARNESS failures. Two get
+the line as a note: `fedora44-arm64`, until a run or a trial boot shows it
+passes, and `nobara*`, whose kernels lack SELinux. The denials are auditd's
+log's and the journal's, which alone has those from before auditd started;
+until 2026-12-23 `ausearch` read its empty stdin instead of the log, so a
+record from before then that says `avc-log auditd` shows no denial whatever
+there was. The source's state is in `logs/source-selinux.txt`, the restored
+disk's in `logs/restored-selinux.txt`.
 `leap16*`'s restored boot must also be under Secure Boot (`sb_check`, mokutil).
 
 `HT_REFORMAT="MOUNT=TYPE ..."` restores onto another filesystem type: every

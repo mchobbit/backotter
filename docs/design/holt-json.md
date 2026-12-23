@@ -2772,21 +2772,29 @@ not the content.  Now:
 
 - **An older GPT, or the protective MBR one left**, that nothing can use: the
   kernel shows no partition of it, and the primary GPT is damaged or gone, or
-  lists no partition while the disk is in use as a whole (mounted, swap,
-  held by an md array, LVM or dm-crypt, or named by an fstab
-  `x-systemd.automount` line whose mount point waits with autofs alone,
-  which the dump mounts later).  Then `partition_table` is null,
-  `partitions` empty and `content` what is on the disk (and an LVM group's
-  `physical_volumes[].device` names the disk).  The same for an md array
-  that holds something itself.  In use, the content must be of the type in use; in no use, while the
-  older GPT lists partitions, dump warns which of the two it took.
+  lists no partition while the disk is in use as a whole (mounted, one of a
+  mounted btrfs's or bcachefs's devices, swap, held by an md array, LVM or
+  dm-crypt, or named by an fstab `x-systemd.automount` line whose mount point
+  waits with autofs alone, which the dump mounts later).  Then
+  `partition_table` is null, `partitions` empty and `content` what is on the
+  disk (and an LVM group's `physical_volumes[].device` names the disk).  The
+  same for an md array that holds something itself.  In use, the content must
+  be of the type in use.  In no use, while the older GPT lists partitions, it
+  must be newer than that GPT: part of its signature at least is where the
+  GPT's first copy was (two sectors and 16 KiB: sectors 0 to 33, or 0 to 5 of
+  4 KiB), which writing the GPT would have destroyed (the user's decision,
+  2026-12-23).  dump warns then which of the two it took.
   A bko-holt from before restores such a dump as any disk without a table.
-  The table stays, and the dump is byte for byte as before, where a partition
-  is shown, where the primary GPT is good and lists partitions or the disk is
-  in no use, where sector 0 has boot code (a LUKS header or an md 1.1
-  superblock there, in a sector with no 0x55AA at its end, is none), where an
-  MBR has any entry but 0xee ones, and where nothing bko-holt recognises is
-  on the disk.
+  The table stays, and the dump is byte for byte as before, where:
+  - a partition is shown;
+  - the primary GPT is good, and lists partitions or the disk is in no use;
+  - the disk is in no use, the GPT's backup copy lists partitions, and what is
+    on the disk may be older than they are (a btrfs, at 64 KiB; a JFS or an
+    ISO 9660 image, at 32 KiB; an md 0.90 member, near the disk's end);
+  - sector 0 has boot code (a LUKS header or an md 1.1 superblock there, in a
+    sector with no 0x55AA at its end, is none);
+  - an MBR has any entry but 0xee ones;
+  - nothing bko-holt recognises is on the disk.
 - **A FAT on the disk itself** (`mkfs.vfat -I`, with its partition entry from
   sector 0 or none): `partition_table` and `partitions` stay as they were, and
   `partition_table` gets `whole_disk` (`true`; absent otherwise) and `entries`

@@ -14,7 +14,7 @@ use crate::load::unmakeable::NEWER;
 use crate::load::{Options, Parsed, Stage, parse_args};
 use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
 use crate::parttable::{Table, read_table};
-use crate::probe::{btrfs, f2fs, fat, luks, lvm, md, misc};
+use crate::probe::{btrfs, f2fs, fat, luks, lvm, md, misc, ufs, xfs};
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
 use crate::wholedisk::as_before;
@@ -22,12 +22,19 @@ use crate::wholedisk::as_before;
 const SIZE: usize = 8 << 20;
 
 fn gpt(parts: usize) -> Vec<u8> {
+    gpt_of(512, parts)
+}
+
+/// A GPT for sectors of SS bytes, with PARTS partitions, each the disk's
+/// second MiB.
+fn gpt_of(ss: usize, parts: usize) -> Vec<u8> {
     let mut img = vec![0u8; SIZE];
+    let mib = (1u64 << 20) / ss as u64;
     let part = (
         "0fc63daf-8483-4772-8e79-3d69d8477de4",
         "cafe0000-0000-4000-8000-000000000001",
-        2048,
-        4095,
+        mib,
+        2 * mib - 1,
         0,
         "",
     );
@@ -35,7 +42,7 @@ fn gpt(parts: usize) -> Vec<u8> {
         disk_guid: "cafe0000-0000-4000-8000-0000000000d0",
         parts: vec![part; parts],
     };
-    write_gpt(&mut img, 512, &spec);
+    write_gpt(&mut img, ss, &spec);
     img
 }
 
@@ -55,6 +62,13 @@ fn lost(at: usize, fs: &[u8]) -> Vec<u8> {
         img[at..at + fs.len()].copy_from_slice(fs);
     }
     mbr_entry(&mut img[..512], 0, 0, 0xee, 1, 16383);
+    img
+}
+
+/// IMG with an older btrfs's superblock, at 64 KiB.
+fn old_btrfs(mut img: Vec<u8>) -> Vec<u8> {
+    let b = btrfs::sample::image("b", 0);
+    img[65536..b.len()].copy_from_slice(&b[65536..]);
     img
 }
 
@@ -346,11 +360,6 @@ fn an_automount_is_a_use() {
 /// Nothing says which is the real one, or both are: as before, to the byte.
 #[test]
 fn a_table_that_may_be_in_use_stays() {
-    let old_btrfs = |mut img: Vec<u8>| {
-        let b = btrfs::sample::image("b", 0);
-        img[65536..b.len()].copy_from_slice(&b[65536..]);
-        img
-    };
     let grub = {
         let mut img = over(&ext4(0x33, "data")[..34 * 512], 1);
         img[..440].copy_from_slice(&crate::bootcode::samples::grub2_boot_img(1)[..440]);
@@ -375,7 +384,7 @@ fn a_table_that_may_be_in_use_stays() {
     let zeros = gpt(1);
     let swapped = old_btrfs(over(&[], 1));
     // A GPT whose primary header is damaged and whose backup is good, over
-    // an older btrfs: GRUB's boot.img in its protective MBR, which would
+    // a btrfs in use: GRUB's boot.img in its protective MBR, which would
     // be lost; or partitions the kernel shows all the same.
     let damaged = {
         let mut img = old_btrfs(gpt(1));
@@ -456,11 +465,18 @@ fn a_table_that_may_be_in_use_stays() {
                 ..m(&swapped)
             },
         ),
-        ("boot code over a damaged GPT", m(&grub_pmbr)),
+        (
+            "boot code over a damaged GPT",
+            M {
+                mounts: btr,
+                ..m(&grub_pmbr)
+            },
+        ),
         (
             "a damaged GPT whose partition is shown",
             M {
                 part: Some(2048),
+                mounts: btr,
                 ..m(&damaged)
             },
         ),
@@ -501,6 +517,109 @@ fn a_table_that_may_be_in_use_stays() {
     }
     .dump();
     itself(&v, "btrfs");
+}
+
+/// On a disk in no use, the partitions that a GPT's backup copy lists give
+/// way only to what writing the GPT would have destroyed.  What it spares may
+/// be from before the disk was partitioned: the table stays, as before to the
+/// byte (the user's decision P1, 2026-12-23).
+#[test]
+fn what_a_gpt_spares_may_be_older_than_it() {
+    let put = |mut img: Vec<u8>, at: usize, what: &[u8]| {
+        img[at..at + what.len()].copy_from_slice(what);
+        img
+    };
+    // Its primary header alone is damaged.
+    let damaged = |ss: usize, parts: usize| put(gpt_of(ss, parts), ss, &[0; 512]);
+    let bad = || damaged(512, 1);
+    let ufs = ufs::sample::image("u");
+    let jfs = misc::sample::jfs(1, "j");
+    let mut iso = [0u8; 2048];
+    iso[..6].copy_from_slice(b"\x01CD001");
+    let mut md090 = [0u8; 12];
+    md090[..4].copy_from_slice(&0xa92b_4efcu32.to_le_bytes());
+    md090[8..].copy_from_slice(&90u32.to_le_bytes());
+    // An XFS V4's superblock fits in an MBR's boot code, which a GPT's writer
+    // leaves, and has no checksum of its sector.
+    let mut xfs4 = xfs::sample::image("old")[..440].to_vec();
+    xfs4[100..102].copy_from_slice(&0xb4a4u16.to_be_bytes());
+    for (kind, ss, img) in [
+        ("btrfs", 512, old_btrfs(bad())),
+        // The whole of the primary copy gone, and the protective MBR.
+        ("btrfs", 512, old_btrfs(over(&[], 1))),
+        // Past a GPT of 4 KiB sectors too, though in the disk's first 34.
+        ("btrfs", 4096, old_btrfs(damaged(4096, 1))),
+        ("ufs", 512, put(bad(), 1 << 16, &ufs[1 << 16..])),
+        ("jfs", 512, put(bad(), 1 << 15, &jfs[1 << 15..])),
+        ("iso9660", 512, put(bad(), 1 << 15, &iso)),
+        ("linux_raid_member", 512, put(bad(), SIZE - 65536, &md090)),
+        ("xfs", 512, put(bad(), 0, &xfs4)),
+    ] {
+        let src = MemSource(img.clone());
+        let found = crate::probe::probe_all(&src);
+        assert!(found.iter().any(|c| c.kind == kind), "{kind}: {found:?}");
+        let t = read_table(&src, ss);
+        assert!(
+            matches!(&t, Some(Table::Gpt { gpt, .. }) if !gpt.primary_ok && gpt.parts.len() == 1),
+            "{kind}: {t:?}"
+        );
+        for disk in ["sdb", "md0"] {
+            let dump = || {
+                let t = machine("wholeitself-spared", "", "");
+                let devno = if disk == "sdb" { "8:16" } else { "9:0" };
+                t.disk(disk, devno, &img, u32::try_from(ss).unwrap());
+                run(&t, true, FakeRunner::default())
+            };
+            assert_eq!(
+                text(&dump()),
+                text(&as_before::dumps(dump)),
+                "{kind} on {disk}, {ss}"
+            );
+        }
+    }
+    // In use, it is what is on the disk: by a mount, or as another device of
+    // a mounted btrfs, which only sysfs names.
+    let img = old_btrfs(bad());
+    for (at, sysfs) in [("sdb", false), ("sdc", true)] {
+        let mounts = format!("23 22 0:55 / /srv rw - btrfs /dev/{at} rw\n");
+        let t = machine("wholeitself-used", "", &mounts);
+        t.disk("sdb", "8:16", &img, 512);
+        if sysfs {
+            let fs = "/sys/fs/btrfs/b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf/devices";
+            t.disk("sdc", "8:32", &img, 512)
+                .file(&format!("{fs}/sdb"), "")
+                .file(&format!("{fs}/sdc"), "");
+        }
+        let v = run(&t, true, FakeRunner::default());
+        let d = sdb(&v);
+        assert_eq!(d.get("partition_table"), Some(&Value::Null), "{at}");
+        assert_eq!(d.at(&["content", "type"]), Some(&Value::from("btrfs")));
+        quiet(&v);
+    }
+    // With no partition listed, nothing is lost by taking it.
+    let v = m(&old_btrfs(damaged(512, 0))).dump();
+    itself(&v, "btrfs");
+    // What the GPT would have destroyed is newer than it, and taken, not the
+    // btrfs: an F2FS, and swap made for 64 KiB pages, whose magic is past the
+    // GPT but whose header isn't.
+    let mut swap = vec![0u8; 1 << 16];
+    swap[1024..1052].copy_from_slice(&misc::sample::swap(2, "")[1024..1052]);
+    swap[(1 << 16) - 10..].copy_from_slice(b"SWAPSPACE2");
+    for (kind, fs) in [("f2fs", f2fs::sample::image("data", 0)), ("swap", swap)] {
+        let v = m(&old_btrfs(over(&fs, 1))).dump();
+        itself(&v, kind);
+        assert_eq!(
+            sdb(&v).at(&["content", "other_signatures"]),
+            Some(&Value::from(vec!["btrfs"])),
+            "{kind}"
+        );
+        let w = warning_texts(&v);
+        let w: Vec<_> = w.iter().filter(|w| w.contains("older GPT lists")).collect();
+        assert!(
+            w.len() == 1 && w[0].contains(&format!("this dump has {kind} and not the table")),
+            "{w:?}"
+        );
+    }
 }
 
 /// A FAT on the whole disk, with `mkfs.vfat -I`'s partition entry or none.

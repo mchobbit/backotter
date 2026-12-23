@@ -8,7 +8,9 @@
 //! (the kernel takes no other), or it lists no partition and the disk is in
 //! use as a whole.  Whatever else is there, a signature may be an older
 //! system's: the table stays, and with it dump's warning and load's refusal
-//! (load/unmakeable.rs, load/unrecognised.rs).
+//! (load/unmakeable.rs, load/unrecognised.rs).  So does one whose copy at the
+//! disk's end lists partitions, on a disk in no use, unless what is there is
+//! newer than it (`newer_than_gpt`).
 //!
 //! A FAT's first sector is an MBR to whoever reads it as one, and
 //! `mkfs.vfat -I` puts an entry in it for a partition from sector 0.  Such a
@@ -44,6 +46,13 @@ fn uses(sys: &Sys, devs: &[Dev], d: &Dev) -> Vec<Option<&'static str>> {
     let swaps = sys.read("/proc/swaps").unwrap_or_default();
     if mounts::parse_swaps(&swaps).iter().any(|s| s.file == path) {
         out.push(Some("swap"));
+    }
+    // Of a btrfs or bcachefs on more than one device, a mount names one, and
+    // not always by its /dev path.
+    for fs in ["btrfs", "bcachefs"] {
+        if !crate::report::fs_members(sys, fs, std::slice::from_ref(&d.b.name)).is_empty() {
+            out.push(mounted_as(fs));
+        }
     }
     for h in &d.b.holders {
         let over = devs.iter().find(|x| x.b.name == *h);
@@ -147,6 +156,40 @@ fn explains(kind: &str, used: Option<&str>) -> bool {
     used.is_some_and(|u| kind == u || u == "ext" && matches!(kind, "ext2" | "ext3" | "ext4"))
 }
 
+/// A disk read as one that is zero up to byte TO.
+struct Blank<'a> {
+    src: &'a dyn ByteSource,
+    to: u64,
+}
+
+impl ByteSource for Blank<'_> {
+    fn size(&self) -> u64 {
+        self.src.size()
+    }
+    fn read_at(&self, offset: u64, len: usize) -> Vec<u8> {
+        let mut out = self.src.read_at(offset, len);
+        let n = usize::try_from(self.to.saturating_sub(offset)).unwrap_or(usize::MAX);
+        out.iter_mut().take(n).for_each(|b| *b = 0);
+        out
+    }
+}
+
+/// The first of FOUND, what SRC holds, that is newer than the GPT that was
+/// there: its signature is, in part at least, where the GPT's first copy was
+/// (the protective MBR, the header and 16 KiB of entries: sectors 0 to 33, or
+/// 0 to 5 where a sector, SS, is 4 KiB).  Writing the GPT would have destroyed
+/// it, as with those bytes blank it isn't read the same.  One elsewhere
+/// (btrfs's at 64 KiB, JFS's at 32 KiB, an md 0.90's near the end) may be what
+/// the disk held before it was partitioned.  (So may one in the protective
+/// MBR's boot code, which stays as it was: XFS's.  It reads as code, and
+/// `content` leaves such a disk alone.)
+fn newer_than_gpt(src: &dyn ByteSource, ss: u64, found: &[Content]) -> Option<usize> {
+    let to = 2 * ss + 128 * 128;
+    let spared = probe::probe_all(&Blank { src, to });
+    let spared: Vec<Value> = spared.iter().map(Content::to_json).collect();
+    found.iter().position(|c| !spared.contains(&c.to_json()))
+}
+
 /// What the disk D of DEVS, whose first bytes and end SRC reads, holds
 /// itself, if the table it has counts for nothing; and whether nothing uses
 /// it (`uses`, `waiting`).
@@ -187,6 +230,12 @@ fn content(sys: &Sys, devs: &[Dev], d: &Dev, src: &dyn ByteSource) -> Option<(Ve
         if used.iter().any(|u| at(u) != Some(first)) {
             return None;
         }
+        let c = found.remove(first);
+        found.insert(0, c);
+    } else if matches!(table, Table::Gpt { gpt, .. } if !gpt.parts.is_empty()) {
+        // In no use, over partitions that the GPT's copy at the disk's end
+        // lists: only what is newer than the GPT can be all there is.
+        let first = newer_than_gpt(src, d.ss(), &found)?;
         let c = found.remove(first);
         found.insert(0, c);
     }

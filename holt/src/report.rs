@@ -1714,7 +1714,7 @@ fn multi_device(sys: &Sys, m: &Mount, dev: Option<String>) -> Vec<String> {
 /// that has one of NAMES as a device, as sysfs lists them:
 /// /sys/fs/btrfs/FSID/devices/NAME, /sys/fs/bcachefs/UUID/dev-N/block (a
 /// link to the device).
-fn fs_members(sys: &Sys, fstype: &str, names: &[String]) -> Vec<String> {
+pub(crate) fn fs_members(sys: &Sys, fstype: &str, names: &[String]) -> Vec<String> {
     let top = format!("/sys/fs/{fstype}");
     for fs in sys.list(&top) {
         let devs: Vec<String> = if fstype == "btrfs" {

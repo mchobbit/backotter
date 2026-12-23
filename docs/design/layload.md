@@ -1095,7 +1095,9 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   The source disk SRC, which holds none of the tree and so is not in the
   backup (an SD card, a data disk), gets no target and isn't made; a target
   that is that disk is refused.  Without it such a disk is a plan problem,
-  which names the flag.  Each stage needs the same.
+  which names the flag.  SRC is the layout's name for it (`sdb`, or
+  `disk/by-id/ata-X` where `dump --disk` was given a link).  Each stage
+  needs the same.
 - `--only-disk DISK` and `--exclude-disk DISK` (2026-12-05) name disks
   attached here, unlike `--leave-out-disk`, which names one in the layout:
   `--only-disk` the disks load may use, `--exclude-disk` one to leave alone

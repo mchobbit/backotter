@@ -749,6 +749,43 @@ fn easyos_load_from_offline_dump() {
     assert!(!b.notes.iter().any(|n| n.contains("running flags")), "{:?}", b.notes);
 }
 
+/// Another disk, which `dump --disk` was given by a link: the plan names it
+/// as the layout does (disk/by-id/ata-DATA_1), and --leave-out-disk takes
+/// that name and leaves it out.
+#[test]
+fn easyos_leaves_out_a_disk_named_by_a_link() {
+    use crate::load::{Parsed, commands, layout::Layout, target::Mapping};
+    const DATA: &str = "disk/by-id/ata-DATA_1";
+    let t = offline_tree();
+    let mut data = vec![0u8; 8192 * 512];
+    mbr_entry(&mut data, 0, 0, 0x83, 2048, 4096);
+    put(&mut data, 2048, &super::ext4_with("data", "c0ffee00-0000-4000-8000-000000000001"));
+    t.file(&format!("/dev/{DATA}"), &data);
+    let sys = Sys::new(t.root(), Box::new(offline_runner()), true);
+    let devs = ["/dev/vdb".to_string(), format!("/dev/{DATA}")];
+    let v = crate::other::offline::report(&sys, &devs, "2026-12-12T00:00:00Z").unwrap();
+    let l = Layout::from_json(v).unwrap();
+    let plan = |l: &Layout, o: &crate::load::Options| {
+        let m = Mapping { pairs: vec![("vdb".into(), "vdc".into())], ..Mapping::default() };
+        commands::build(l, o, &m).problems
+    };
+    let o = crate::load::Options::new("/run/x/l.json");
+    let flag = format!("--leave-out-disk {DATA}");
+    let p = plan(&l, &o);
+    assert!(p.iter().any(|p| p.contains(&format!("give load {flag}; or"))), "{p:?}");
+    let mut a = vec!["/run/x/l.json".to_string()];
+    a.extend(flag.split(' ').map(str::to_string));
+    let o = match crate::load::parse_args(&a) {
+        Ok(Parsed::Run(o)) => o,
+        x => panic!("{x:?}"),
+    };
+    let left = l.leave_out_disks(&o.leave_out);
+    assert!(left.problems.is_empty(), "{:?}", left.problems);
+    assert!(left.layout.disk(DATA).is_none() && left.layout.disk("vdb").is_some());
+    let p = plan(&left.layout, &o);
+    assert!(!p.iter().any(|p| p.contains(DATA)), "{p:?}");
+}
+
 /// A working partition whose root has lost+found (made by another mke2fs):
 /// recorded, and load leaves mke2fs's (the restore's own then); an older
 /// dump that doesn't say leaves it too.  Other systems: never.

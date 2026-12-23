@@ -4448,7 +4448,10 @@ impl<'a> Opener<'a> {
         }
         let name = said.first()?.1.clone();
         let same = |n: &String| *n == name;
-        let others = self.names_luks.values().any(same)
+        // `luks-UUID` is that volume's own, whatever it is called by now.
+        let own = name.strip_prefix("luks-").map(norm_uuid);
+        let others = self.luks_open.iter().any(|o| own.as_ref() == Some(&o.uuid))
+            || self.names_luks.values().any(same)
             || self.luks_open.iter().map(|o| &o.name).any(same)
             || crypttab
                 .iter()

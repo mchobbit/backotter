@@ -5814,6 +5814,16 @@ fn a_cryptdevice_path_names_the_volume_of_the_root_and_no_other() {
         ("etc/default/grub", &named[0]),
     ];
     assert_eq!(two_luks(&tab, &[]), "fstab_device_missing");
+    // The other volume's own luks-UUID, though crypttab has a name for it.
+    let tab = format!("data UUID={L2} none luks\n");
+    let line = format!("GRUB_CMDLINE_LINUX=\"cryptdevice=/dev/vda2:luks-{L2}\"\n");
+    let fstab = "UUID=R1 / ext4 defaults 0 1\nUUID=E1 /efi vfat defaults 0 2\n/dev/mapper/data /srv/data ext4 defaults 0 2\n";
+    let files = [
+        ("etc/crypttab", tab.as_str()),
+        ("etc/default/grub", &line),
+        ("etc/fstab", fstab),
+    ];
+    assert_eq!(two_luks(&files, &[]), "luks-L1, data");
 }
 
 /// The ways a machine can have the kernel command line OWN, its own, beside

@@ -1091,6 +1091,7 @@ fn main_inner(args: &[String]) -> (u8, String) {
 /// audit P-7).
 pub fn run(opts: &Options, layout_text: &str, sys: &Sys) -> (u8, String, String) {
     let (code, out, err) = run_raw(opts, layout_text, sys);
+    crate::cap::cap("load", layout_text, || format!("{code}\n==out\n{out}\n==err\n{err}"));
     let shown = |t: &str| crate::redact::scrub_passwords(t).into_owned();
     (code, shown(&out), shown(&err))
 }

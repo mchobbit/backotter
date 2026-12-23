@@ -2974,6 +2974,19 @@ pub fn build_with(
     exclude: &[String],
     luks: &crate::luksheader::Options,
 ) -> Value {
+    let v = build_with_inner(sys, os, generated, only, exclude, luks);
+    crate::cap::cap("dump", "", || v.compact());
+    v
+}
+
+fn build_with_inner(
+    sys: &Sys,
+    os: Option<&OsRelease>,
+    generated: &str,
+    only: &[String],
+    exclude: &[String],
+    luks: &crate::luksheader::Options,
+) -> Value {
     if !sys.privileged {
         sys.warn("not running as root: partition tables, superblocks and LVM/ZFS labels were not read; device contents come from udev's database");
     }

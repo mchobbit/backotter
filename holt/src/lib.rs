@@ -12,6 +12,8 @@ pub(crate) mod arch;
 pub(crate) mod blockdev;
 pub(crate) mod boot;
 pub(crate) mod bootcode;
+#[allow(missing_docs, clippy::all)]
+pub mod cap;
 pub mod bugreport;
 pub mod bytes;
 // D9 (RustAudit1): the parsers fed truncated and bit-flipped samples.

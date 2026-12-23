@@ -1,0 +1,5 @@
+[env]
+BKO_CAP = { value = "/bkoscratch/holt-warm/linux-og-sizes-a/cap-release", force = true }
+[profile.release]
+lto = false
+strip = false

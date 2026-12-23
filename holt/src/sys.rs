@@ -1056,23 +1056,50 @@ impl Sys {
 
     /// Partition PART, which starts at byte START of the disk DISK, to read
     /// what it holds now; and the byte it starts at in what was opened.  Its
-    /// own node is read, past the page cache (`FileSource::open_direct`),
-    /// after a flush of what a file system mounted from it has yet to write:
-    /// the kernel keeps another cache for DISK, for as long as any partition
-    /// of it is in use, and what is written to PART never gets there.  With
-    /// no such node (an image file's partition) DISK is read.
+    /// own node is read, past the page cache (`FileSource::open_now`): the
+    /// kernel keeps another cache for DISK, for as long as any partition of
+    /// it is in use, and what is written to PART never gets there.  What
+    /// either node has yet to write is written first.  With no such node (an
+    /// image file's partition) DISK is read.
     pub fn open_part(&self, part: &str, disk: &str, start: u64) -> Option<(FileSource, u64)> {
         if !self.privileged {
             return None;
         }
-        let p = self.p(part);
-        match FileSource::open_direct(&p).or_else(|_| FileSource::open(&p)) {
-            Ok(f) => {
-                self.run("blockdev", &["--flushbufs", part]);
-                Some((f, 0))
-            }
-            Err(_) => Some((self.open_dev(disk)?, start)),
+        // PART last: what a file system mounted from it writes stands.
+        self.flush(disk);
+        self.flush(part);
+        if let Ok(f) = FileSource::open_now(&self.p(part)) {
+            return Some((f, 0));
         }
+        match FileSource::open_now(&self.p(disk)) {
+            Ok(f) => Some((f, start)),
+            Err(e) => {
+                self.warn(format!("{disk}: {e}"));
+                None
+            }
+        }
+    }
+
+    /// Has the kernel write to the disk what NODE, the node of a disk or a
+    /// partition, and a file system mounted from it have yet to write, and
+    /// empty NODE's page cache.  A warning where that can't be done.  Nothing
+    /// is done or said where this kernel has no such device, so that nothing
+    /// was written through it: an image file, a partition it doesn't show.
+    pub fn flush(&self, node: &str) {
+        let name = node.trim_start_matches("/dev/").replace('/', "!");
+        if !self.runs_commands || !self.exists(&format!("/sys/class/block/{name}")) {
+            return;
+        }
+        let (why, what) = if !self.installed("blockdev") {
+            ("blockdev isn't installed".to_string(), "the disks")
+        } else if self.run("blockdev", &["--flushbufs", node]).is_some() {
+            return;
+        } else if let Err(e) = std::fs::File::open(self.p(node)) {
+            (format!("{node} can't be opened ({e})"), node)
+        } else {
+            (format!("`blockdev --flushbufs {node}` failed"), node)
+        };
+        self.warn(format!("{why}, so changes to {what} that weren't synced yet may not have been read: run `sync`, then try again"));
     }
 
     pub fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
@@ -2534,13 +2561,29 @@ mod tests {
         assert!(priv_.warnings()[0].starts_with("/dev/sdb: "));
     }
 
-    /// Its own node, flushed first; without one, its place on the disk.
+    /// A disk and its first partition, as the kernel has them.
+    fn part_tree(tag: &str) -> Tree {
+        let t = Tree::new(tag);
+        t.file("/dev/sda", [1u8; 4096])
+            .file("/dev/sda1", [2u8; 1024])
+            .dir("/sys/class/block/sda")
+            .dir("/sys/class/block/sda1");
+        t
+    }
+
+    const FLUSHES: [&str; 2] = [
+        "blockdev --flushbufs /dev/sda",
+        "blockdev --flushbufs /dev/sda1",
+    ];
+
+    /// Its own node, the disk's and it flushed first; without one, its
+    /// place on the disk.
     #[test]
     fn open_part_reads_the_partitions_own_node() {
-        let t = Tree::new("sys-part");
-        t.file("/dev/sda", [1u8; 4096])
-            .file("/dev/sda1", [2u8; 1024]);
-        let r = FakeRunner::default();
+        let t = part_tree("sys-part");
+        let r = FakeRunner::default()
+            .with(FLUSHES[0], "")
+            .with(FLUSHES[1], "");
         let calls = r.calls.clone();
         let s = Sys::new(t.root(), Box::new(r), true);
         let read = |part: &str| {
@@ -2548,12 +2591,73 @@ mod tests {
             Some((at, f.read_at(at, 1)))
         };
         assert_eq!(read("/dev/sda1"), Some((0, vec![2])));
-        assert_eq!(*calls.borrow(), ["blockdev --flushbufs /dev/sda1"]);
+        assert_eq!(*calls.borrow(), FLUSHES);
+        // One the kernel doesn't show: nothing is written through its node.
         assert_eq!(read("/dev/sda2"), Some((2048, vec![1])));
-        assert_eq!(calls.borrow().len(), 1);
+        assert_eq!(calls.borrow()[2..], FLUSHES[..1]);
         assert!(s.warnings().is_empty());
         let unpriv = Sys::new(t.root(), Box::new(FakeRunner::default()), false);
         assert!(unpriv.open_part("/dev/sda1", "/dev/sda", 2048).is_none());
+    }
+
+    /// What was written to the partition through the disk's node, and isn't
+    /// on the disk yet, is read too.
+    #[test]
+    fn open_part_reads_what_the_disks_node_has_yet_to_write() {
+        struct Kernel(PathBuf);
+        impl Runner for Kernel {
+            fn run(&self, prog: &str, args: &[&str]) -> Option<String> {
+                if fake_key(prog, args) == FLUSHES[0] {
+                    std::fs::write(&self.0, [3u8; 1024]).unwrap();
+                }
+                Some(String::new())
+            }
+        }
+        let t = part_tree("sys-part-disk");
+        let s = Sys::new(t.root(), Box::new(Kernel(t.p("/dev/sda1"))), true);
+        let (f, at) = s.open_part("/dev/sda1", "/dev/sda", 2048).unwrap();
+        assert_eq!((at, f.read_at(0, 1)), (0, vec![3]));
+    }
+
+    /// What may be older than the last write is said: blockdev isn't
+    /// installed or fails, or the partition's node can't be opened, so that
+    /// its place on the disk is read.  Not where nothing can be: a partition
+    /// the kernel doesn't show, an image file, another root (--sysroot).
+    #[test]
+    fn open_part_says_what_it_may_have_missed() {
+        let t = part_tree("sys-part-warn");
+        t.dir("/sys/class/block/sda3").file("/a.img", [4u8; 4096]);
+        let read = |s: &Sys, part: &str, disk: &str| {
+            let (f, at) = s.open_part(part, disk, 2048).unwrap();
+            (at, f.read_at(at, 1), s.warnings())
+        };
+        let runs = |r: FakeRunner| Sys::new(t.root(), Box::new(r.with(FLUSHES[0], "")), true);
+        let said = |why: &str, what: &str| {
+            vec![format!(
+                "{why}, so changes to {what} that weren't synced yet may not have been read: run `sync`, then try again"
+            )]
+        };
+        let s = runs(FakeRunner::default().without("blockdev"));
+        let none = said("blockdev isn't installed", "the disks");
+        assert_eq!(read(&s, "/dev/sda1", "/dev/sda"), (0, vec![2], none));
+        let s = runs(FakeRunner::default());
+        let failed = said("`blockdev --flushbufs /dev/sda1` failed", "/dev/sda1");
+        assert_eq!(read(&s, "/dev/sda1", "/dev/sda"), (0, vec![2], failed));
+        let s = runs(FakeRunner::default());
+        let gone = said(
+            "/dev/sda3 can't be opened (No such file or directory (os error 2))",
+            "/dev/sda3",
+        );
+        assert_eq!(read(&s, "/dev/sda3", "/dev/sda"), (2048, vec![1], gone));
+
+        let s = runs(FakeRunner::default());
+        assert_eq!(read(&s, "/dev/sda2", "/dev/sda"), (2048, vec![1], vec![]));
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        assert_eq!(read(&s, "/a.img1", "/a.img"), (2048, vec![4], vec![]));
+        let mut s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        s.runs_commands = false;
+        assert_eq!(read(&s, "/dev/sda1", "/dev/sda"), (0, vec![2], vec![]));
+        assert_eq!(read(&s, "/dev/sda3", "/dev/sda"), (2048, vec![1], vec![]));
     }
 
     #[test]

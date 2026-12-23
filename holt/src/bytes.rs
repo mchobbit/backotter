@@ -107,6 +107,9 @@ pub struct FileSource {
     head: OnceCell<Vec<u8>>,
     /// Opened with `O_DIRECT` (`open_direct`); `head` is then unused.
     direct: bool,
+    /// The same device opened without it, for what can't be read with it
+    /// (`open_now`).
+    cached: Option<File>,
 }
 
 /// What `FileSource` reads in: a multiple of it at a multiple of it (into
@@ -145,6 +148,7 @@ impl FileSource {
             size,
             head: OnceCell::new(),
             direct: false,
+            cached: None,
         })
     }
 
@@ -190,6 +194,27 @@ impl FileSource {
             size,
             head: OnceCell::new(),
             direct: true,
+            cached: None,
+        })
+    }
+
+    /// `open_direct`, but what can't be read so is read through the page
+    /// cache: where a bad sector is anywhere in the read, which then gives
+    /// nothing, and all of a disk whose logical blocks are larger than
+    /// `BLOCK`.  That too is what the disk holds, once the node's cache was
+    /// emptied (`Sys::flush`).
+    ///
+    /// # Errors
+    ///
+    /// When `path` can't be opened, or sought to its end.
+    pub fn open_now(path: &Path) -> std::io::Result<Self> {
+        let through = Self::open(path)?;
+        Ok(match Self::open_direct(path) {
+            Ok(past) if past.direct => Self {
+                cached: Some(through.file),
+                ..past
+            },
+            _ => through,
         })
     }
 
@@ -201,6 +226,7 @@ impl FileSource {
             size,
             head: OnceCell::new(),
             direct: false,
+            cached: None,
         })
     }
 
@@ -213,6 +239,7 @@ impl FileSource {
             size,
             head: OnceCell::new(),
             direct: self.direct,
+            cached: self.cached,
         }
     }
 
@@ -264,16 +291,17 @@ impl FileSource {
                     && buf[pad..].as_ptr().align_offset(BLOCK as usize) == 0),
             "unaligned O_DIRECT read: {offset}+{len}"
         );
+        let mut file = &self.file;
         let mut got = 0;
         while got < len {
-            match self
-                .file
-                .read_at(&mut buf[pad + got..pad + len], offset + got as u64)
-            {
+            match file.read_at(&mut buf[pad + got..pad + len], offset + got as u64) {
                 Ok(0) => break,
                 Ok(n) => got += n,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(_) => match &self.cached {
+                    Some(c) if !std::ptr::eq(file, c) => file = c,
+                    _ => break,
+                },
             }
         }
         buf.truncate(pad + got);
@@ -697,6 +725,29 @@ mod tests {
         w.write_all_at(&[2u8; 4096], 4096).unwrap();
         w.sync_all().unwrap();
         assert_eq!(d.read_at(4096, 4096), vec![2u8; 4096]);
+    }
+
+    /// What can't be read past the page cache is read through it.  An image
+    /// file has the one cache.
+    #[test]
+    fn open_now_reads_through_the_cache_what_it_cant_past_it() {
+        let dir = crate::testutil::TempDir::new("bytes-now");
+        let path = dir.path().join("img");
+        std::fs::write(&path, b"hello").unwrap();
+        let f = FileSource::open_now(&path).unwrap();
+        assert!(!f.direct && f.cached.is_none());
+        assert_eq!(f.read_at(1, 3), b"ell".to_vec());
+        // A read of a directory fails, as a direct one with a bad sector in it.
+        let bad = |cached| FileSource {
+            file: File::open(dir.path()).unwrap(),
+            size: 5,
+            head: OnceCell::new(),
+            direct: true,
+            cached,
+        };
+        assert_eq!(bad(None).read_at(1, 3), Vec::<u8>::new());
+        let cached = Some(File::open(&path).unwrap());
+        assert_eq!(bad(cached).read_at(1, 3), b"ell".to_vec());
     }
 
     /// An image file, and a missing one, are to `open_direct` as to `open`.

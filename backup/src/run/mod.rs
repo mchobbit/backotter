@@ -61,7 +61,7 @@ pub mod report;
 #[cfg(target_os = "linux")]
 pub mod live;
 
-use crate::config::Target;
+use crate::config::{Config, Target};
 use crate::exit::{Exit, Stop};
 use crate::installid::{self, InstallId};
 use crate::rustic::local::{Drive, LocalDrive};
@@ -261,6 +261,20 @@ pub trait Host {
     ///
     /// Refused (exit 3): a file system on an unrecorded internal disk.
     fn others(&mut self, layout: &Value, setup: &Setup<'_>) -> Result<Vec<String>, Stop>;
+    /// `others` for a run on a machine whose setup wrote CONFIG, and beside
+    /// the lines said what setup is to be run again for
+    /// (`tree::others::check_run`).
+    ///
+    /// # Errors
+    ///
+    /// As `others`.
+    fn others_run(
+        &mut self,
+        layout: &Value,
+        config: &Config,
+    ) -> Result<(Vec<String>, Vec<String>), Stop> {
+        Ok((self.others(layout, &Setup::of(config))?, Vec::new()))
+    }
     /// The live `/`'s own metadata (`snapshot_root`).
     ///
     /// # Errors
@@ -1028,7 +1042,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     // 4. Coverage.
     let setup = Setup::of(&st.config);
     let judged = tree::blank::marked(layout.clone(), &mut |dev| h.blank(dev));
-    let (plan, again) = tree::plan_run(&judged, &st.config)?;
+    let (plan, mut again) = tree::plan_run(&judged, &st.config)?;
     for l in setup.left_out_lines() {
         rep.note(l);
     }
@@ -1036,9 +1050,12 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         rep.note(l.clone());
     }
     rep.setup_again = Some(again.clone());
-    for l in h.others(&layout, &setup)? {
+    let (others, more) = h.others_run(&layout, &st.config)?;
+    for l in others.into_iter().chain(more.clone()) {
         rep.note(l);
     }
+    again.extend(more);
+    rep.setup_again = Some(again.clone());
     // 5. The databases running, then the hooks' pres (none in a dry run).
     ctx.dbs = Some(Dbs {
         found: h.databases(),

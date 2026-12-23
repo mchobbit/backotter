@@ -746,10 +746,12 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
      a file (a loop device) or in memory isn't said.
    Setup asked about all of that when config.json has `asked_all`.  One
    without it is from before setup asked about partitions with nothing
-   recognised on them and pools that aren't imported, and an update stops
-   no backup that worked: its runs go on without such a one and name it,
-   with what to do ("run `bko-backup setup` again"), in the result (`said`,
-   and `setup_again` by itself), in `status` and to the hooks
+   recognised on them and pools that aren't imported, and before it saw
+   that only some disks of a file system are recorded, or file systems on
+   ZFS volumes and a bcachefs on several disks.  An update stops no backup
+   that worked: its runs go on without such a one and name it, with what to
+   do ("run `bko-backup setup` again"), in the result (`said`, and
+   `setup_again` by itself), in `status` and to the hooks
    (`BKO_BACKUP_SETUP_AGAIN`).
    Said in every result, and in setup, but refusing no run, as the files
    are worth saving all the same: the dump's `warnings`, and what load

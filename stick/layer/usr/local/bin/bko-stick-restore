@@ -557,7 +557,7 @@ d = json.load(open(sys.argv[1]))
 for p in d.get("problems") or []:
     if not isinstance(p, dict) or p.get("code") != "disk_not_in_backup":
         continue
-    ds = [x for x in p.get("disks") or [] if isinstance(x, str) and re.fullmatch(sys.argv[2], x)]
+    ds = [x for x in p.get("disks") or [] if isinstance(x, str) and re.fullmatch(sys.argv[2], x) and not x.startswith("/dev/")]
     os = p.get("os") if isinstance(p.get("os"), str) else ""
     os = "".join(c for c in os if c.isprintable() and c != "\t")[:40]
     if ds:

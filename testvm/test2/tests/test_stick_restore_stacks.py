@@ -1356,7 +1356,7 @@ echo "LEFT=${{LEAVE_OUT[*]}}"
         self.assertEqual(self.calls(), ["load --help"], "no plan run")
 
     def test_only_disk_names_are_taken(self):
-        self.plan(dict(self.PROBLEM, disks=["sdk", "x; rm -rf /", "-o", "a//b", "sdl\n", "mmcblk0"]))
+        self.plan(dict(self.PROBLEM, disks=["sdk", "x; rm -rf /", "-o", "a//b", "sdl\n", "/dev/sdm", "mmcblk0"]))
         r = self.run_bash("y\n")
         self.assertIn("LEFT=sdk mmcblk0\n", r.stdout, r.stdout + r.stderr)
 

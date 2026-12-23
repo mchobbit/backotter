@@ -659,6 +659,18 @@ fn pair(flag: &str, v: &str) -> Result<(String, String), String> {
     }
 }
 
+/// Whether V names a device or a disk as a layout has it (--accept-empty,
+/// --accept-luks-defaults, --leave-out-disk), or an LV as VG/LV: what `dump
+/// --disk` was given, less /dev/ (sda3, disk/by-id/ata-X1, an image's whole
+/// path), in the letters udev leaves in a link; never a /dev path, `.`,
+/// `..` or a part that starts with `-`.
+fn layout_name(v: &str) -> bool {
+    !v.starts_with("/dev/")
+        && v.strip_prefix('/').unwrap_or(v).split('/').all(|p| {
+            !matches!(p, "." | "..") && !p.starts_with('-') && crate::sys::safe_name(p, b"#+-.:=@_")
+        })
+}
+
 pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
     let mut layout: Option<String> = None;
     let mut o = Options::new("");
@@ -826,16 +838,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
             }
             "--accept-empty" | "--accept-luks-defaults" => {
                 let v = value(&mut it, a)?;
-                // VG/LV, or a device as the layout has it: what `dump
-                // --disk` was given, less /dev/ (sda3, disk/by-id/ata-X1, an
-                // image's whole path), in the letters udev leaves in a link.
-                let ok = !v.starts_with("/dev/")
-                    && v.strip_prefix('/').unwrap_or(&v).split('/').all(|p| {
-                        !matches!(p, "." | "..")
-                            && !p.starts_with('-')
-                            && crate::sys::safe_name(p, b"#+-.:=@_")
-                    });
-                if !ok {
+                if !layout_name(&v) {
                     return Err(format!(
                         "{a} {v}: give an LV as VG/LV, or a device by its name in the layout (sda3), as the plan names it"
                     ));
@@ -853,7 +856,7 @@ pub fn parse_args(args: &[String]) -> Result<Parsed, String> {
                 let v = value(&mut it, a)?;
                 // As the layout has it, which `leave_out_disks` looks it up
                 // in: disk/by-id/ata-X of a `dump --disk` given a link.
-                if v.is_empty() || v.starts_with("/dev/") {
+                if !layout_name(&v) {
                     return Err(format!(
                         "--leave-out-disk {v:?}: give a source disk's name in the layout, such as mmcblk0"
                     ));
@@ -1713,7 +1716,7 @@ mod tests {
         for name in ["mmcblk0", "disk/by-id/ata-X_1", "/srv/data.img"] {
             assert_eq!(opts(&["l", "--leave-out-disk", name]).leave_out, [name]);
         }
-        for bad in ["", "/dev/sda", "/dev/disk/by-id/ata-X_1"] {
+        for bad in ["", "/dev/sda", "/dev/disk/by-id/ata-X_1", "a//b", "../sda", "disk/-x", "a b", "/"] {
             let e = parse_args(&args(&["l", "--leave-out-disk", bad])).unwrap_err();
             assert!(e.contains("give a source disk's name in the layout"), "{bad}: {e}");
         }

@@ -144,7 +144,8 @@ def boot_needs(modes, files):
             fails.append(cut(f"boot:{mode}: {why}"))
             continue
         for name, ok, detail in got["checks"]:
-            needs[f"boot:{mode}:{name}"] = "PASS" if ok else "FAIL"
+            if needs.get(f"boot:{mode}:{name}") != "FAIL":   # (made twice, by a mode of two boots: a FAIL stays)
+                needs[f"boot:{mode}:{name}"] = "PASS" if ok else "FAIL"
             if not ok:
                 fails.append(cut(f"boot:{mode}:{name}: {detail}"))
         if rc not in ("", "0") and all(ok for _, ok, _ in got["checks"]):

@@ -160,6 +160,17 @@ class ImgRow(unittest.TestCase):
         self.assertEqual(row["verdict"], "PASS")
 
 
+class ImgTwice(unittest.TestCase):
+    def test_a_check_made_twice_keeps_its_fail(self):
+        """A mode of two boots that makes a check in both: the second's ok doesn't hide the first's
+        FAIL, which the verdict goes by (script audit issue 9)."""
+        for order in (("FAIL", "ok"), ("ok", "FAIL"), ("FAIL", "FAIL")):
+            out = "".join(f"  {v:<4} menu  boot {i}\n" for i, v in enumerate(order))
+            needs, fails = TI.img.boot_needs(("bios",), {"boot-bios.out": out + "  ok   serial  x\n", "boot-bios.rc": "1\n"})
+            self.assertEqual(needs, {"boot:bios:menu": "FAIL", "boot:bios:serial": "PASS"}, order)
+            self.assertEqual(len(fails), order.count("FAIL"), order)
+
+
 class Report(unittest.TestCase):
     def test_the_report_names_the_checks_not_made(self):
         r = "t2h-20261108T0300-abcd"

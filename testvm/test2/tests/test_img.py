@@ -1850,6 +1850,75 @@ class Refresh(unittest.TestCase):
         self.build_info(self.NEW[:7], code="d" * 64)
         self.assert_refused(self.run_it(), "BUILD-INFO names code dddddddddddd, not cccccccccccc")
 
+    def lines(self, first, own):
+        """BUILD-INFO as HoltTest2 writes it since builds carry their commit: the first
+        line naming FIRST ('?' when the builds' commits differ), netbsd's its own OWN."""
+        wr(os.path.join(self.src, "BUILD-INFO"),
+           f"bko-holt code {self.CODE} (holt {first}), HoltTest2's builds (testvm/test2/t2lib/holt.py)\n"
+           f"sha256 {'1' * 64} bko-holt rustc 1.92 host chopin time 0 run r0 commit eeeeeee.dirty\n"
+           f"sha256 {hashlib.sha256(b'new').hexdigest()} netbsd/bko-holt rustc 1.92 (x 2026-01-01) host cage time 0 run r1 commit {own}\n")
+
+    def test_each_platforms_own_line_names_its_commit(self):
+        # Audit F19 review 2: the first line says '?' (or .dirty) once one build came
+        # from another commit or a dirty tree, and no run of HoltTest2 at that CODE
+        # rebuilds it: the platforms refreshed are taken by their own lines.
+        self.lines(self.NEW[:7], self.NEW[:7] + ".dirty")
+        self.assert_refused(self.run_it(), "netbsd: ")
+        self.assertIn("was built from a dirty tree, holt bbbbbbb.dirty", self.run_it().stderr)
+        self.lines(self.NEW[:7], "?")
+        self.assertIn("was built from an unknown commit", self.run_it().stderr)
+        self.lines(self.NEW[:7], self.OLD[:7])
+        self.assertIn(f"was built from holt {self.OLD[:7]}, not {self.NEW[:7]}", self.run_it().stderr)
+        self.lines("?.dirty", self.NEW[:7])
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual((rd(os.path.join(self.d, "bko-holt")), rd(os.path.join(self.d, "COMMIT"))), ("new\n", self.NEW + "\n"))
+
+    def git(self, repo, *args):
+        e = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t",
+                 GIT_COMMITTER_EMAIL="t@t", GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+        return subprocess.run(["git", "-C", repo] + list(args), env=e, capture_output=True, text=True, check=True).stdout.strip()
+
+    def test_a_build_of_an_earlier_commit_with_the_same_code_is_taken(self):
+        # A Mac run built linux at m1; Bigfoot's round at b1 (only testvm/ and holt's
+        # *.md and tests/ changed since: the same CODE) reuses it: taken for b1, said;
+        # never once bko-holt's code differs.
+        repo = os.path.join(self.t, "repo")
+        os.makedirs(os.path.join(repo, "stick"))
+        shutil.copy(os.path.join(WT, "stick", "img-refresh-holt.sh"), os.path.join(repo, "stick"))
+        self.git(repo, "init", "-q")
+        wr(os.path.join(repo, "holt", "src", "main.rs"), "fn main() {}\n")
+        wr(os.path.join(repo, "holt", "README.md"), "a\n")
+        wr(os.path.join(repo, "testvm", "x"), "1\n")
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-qm", "m1")
+        m1 = self.git(repo, "rev-parse", "HEAD")
+        for f, text in (("testvm/x", "2\n"), ("holt/README.md", "b\n"), ("holt/tests/t.rs", "#[test] fn t() {}\n")):
+            wr(os.path.join(repo, f), text)
+        self.git(repo, "add", "-A")
+        self.git(repo, "commit", "-qm", "b1")
+        b1 = self.git(repo, "rev-parse", "HEAD")
+        wr(os.path.join(repo, "holt", "src", "main.rs"), "fn main() { () }\n")
+        self.git(repo, "commit", "-qam", "b2")
+        b2 = self.git(repo, "rev-parse", "HEAD")
+        self.lines("?", m1[:7])
+        e = dict(os.environ, BKO_WORK=self.w, T2_HOST_ROOT=self.hr, PATH=self.stubs + ":" + os.environ["PATH"])
+        go = lambda commit: subprocess.run([BASH, os.path.join(repo, "stick", "img-refresh-holt.sh"), commit, self.CODE, "netbsd"],
+                                           env=e, capture_output=True, text=True)
+        r = go(b2)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn(f"netbsd: {self.src} was built from holt {m1[:7]}, not {b2[:7]}, and bko-holt's code differs", r.stderr)
+        self.assertEqual(rd(os.path.join(self.d, "COMMIT")), self.OLD + "\n")
+        r = go("f" * 40)
+        self.assertIn("doesn't know both to compare their bko-holt code", r.stderr)
+        r = go(b1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"netbsd: built from holt {m1[:7]}, whose bko-holt code is {b1[:7]}'s", r.stdout)
+        self.assertEqual((rd(os.path.join(self.d, "bko-holt")), rd(os.path.join(self.d, "COMMIT"))), ("new\n", b1 + "\n"))
+        # A dirty build is never taken so: its tree wasn't m1's.
+        self.lines("?", m1[:7] + ".dirty")
+        self.assertIn("was built from a dirty tree", go(b1).stderr)
+
     def test_a_binary_that_changed_after_the_check_is_not_installed(self):
         # (cp's stub copies something else: a build that landed between check and copy.)
         wr(os.path.join(self.stubs, "cp"), f'#!/bin/sh\nfor a; do last=$a; done\necho changed >"$last"\n', 0o755)

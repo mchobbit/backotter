@@ -384,6 +384,18 @@ def reserve_gib(peaks_kib):
     return max(1.0, math.ceil(g * 10) / 10.0)
 
 
+# The paths besides bko-holt's code (keys.holt_code_paths, CODE's) that a build reads:
+# the scripts that make it (build-holt.sh, holt-cross.sh's check build).
+BUILD_TOOLS = ("testvm/holttest1d/build-holt.sh", "testvm/holttest1d/holt-cross.sh")
+
+
+def build_reads(paths):
+    """Of PATHS (a copy's dirty ones), those a build of bko-holt reads: its code (what
+    CODE covers) and BUILD_TOOLS."""
+    paths = sorted(paths)
+    return sorted(set(keys.holt_code_paths(paths)) | {p for p in paths if p in BUILD_TOOLS})
+
+
 def short_commit(commit, dirty):
     """'6fff54b' or '6fff54b.dirty' ('?' for no commit), as BUILD-INFO names one."""
     return (commit or "?")[:7] + (".dirty" if dirty else "")
@@ -393,8 +405,9 @@ def build_info_text(code, commit, dirty, infos, run, origins=None):
     """CODE/BUILD-INFO: a first line naming the code and the commit its builds were made
     from, then one line per platform built (facts_host.py's build_info_sums() reads its
     sha256s, R26).  ORIGINS {plat: (commit, dirty)}: each build's own commit, said on its
-    line; when given, the first line names theirs (COMMIT and DIRTY are then unused): the
-    one they share, else '?' (img-refresh-holt.sh refuses that, and .dirty if any is)."""
+    line (img-refresh-holt.sh checks a platform's by it); when given, the first line names
+    theirs (COMMIT and DIRTY are then unused): the one they share, else '?', and .dirty if
+    any is (what a line without a commit, from before builds carried one, goes by)."""
     if origins:
         shorts = {short_commit(c, False) for c, _ in origins.values()}
         commit = shorts.pop() if len(shorts) == 1 else "?"
@@ -1248,15 +1261,19 @@ class Runner:
                 (p not in plats and self.remote.exists(h, os.path.join(hd, holt_rel(p))))}
 
     def origin(self):
-        """(commit, dirty) of this run's copy: what a build it makes is built from."""
+        """(commit, dirty) of this run's copy: what a build it makes is built from, dirty
+        when a path the build reads is (build_reads): bko-holt's code, the files CODE
+        covers, or the build's own script.  An uncommitted file elsewhere (another
+        session's testvm/ or stick/ work in a shared checkout) makes no build dirty, nor
+        a reused build's refresh refused for good (img-refresh-holt.sh)."""
         pv = self.ctx.copy_preview or {}
-        return pv.get("commit") or self.ctx.head, bool(pv.get("dirty"))
+        return pv.get("commit") or self.ctx.head, bool(build_reads(pv.get("dirty") or ()))
 
     def write_code_files(self, h, hd, infos, commit, dirty):
         """CODE/SHA256SUMS, CODE/BUILD-INFO and CODE/build-PLAT.json on host H, for the
         builds it holds (INFOS).  BUILD-INFO names the commit each build was made from
         (its build-PLAT.json's commit and dirty): a run that only reuses builds already
-        there doesn't make them its own (img-refresh-holt.sh checks the first line).  A
+        there doesn't make them its own (img-refresh-holt.sh checks each one's line).  A
         build from before builds carried a commit keeps what H's BUILD-INFO said of it;
         with nothing said, COMMIT and DIRTY (this run's)."""
         old = BUILD_INFO_HEAD.match(self.remote.read(h, os.path.join(hd, "BUILD-INFO")) or "")

@@ -1984,16 +1984,33 @@ class U53HoltRun(unittest.TestCase):
         head = self.reused({}, f"bko-holt code {'c' * 64} (holt 1234567), HoltTest2's builds\n")
         self.assertTrue(head.startswith(f"bko-holt code {'c' * 64} (holt 1234567), "), head)
 
-    def test_a_build_names_this_runs_commit(self):
+    def built_from(self, dirty):
         hb = "/bkoscratch/t2test/holt-bin/" + "c" * 64
-        self.ctx.copy_preview = {"commit": "d" * 40, "dirty": {"stick/x": "M"}}
+        self.ctx.copy_preview = {"commit": "d" * 40, "dirty": dirty}
         res = self.go({})
         self.assertEqual(res["exit"], 0, res)
         r = self.remote
+        out = set()
         for h in ("chopin", "cinqcent"):
-            self.assertTrue(r.files[h][hb + "/BUILD-INFO"].startswith(f"bko-holt code {'c' * 64} (holt ddddddd.dirty), "))
             j = json.loads(r.files[h][hb + "/build-linux.json"])
-            self.assertEqual((j["commit"], j["dirty"]), ("d" * 40, True))
+            out.add((r.files[h][hb + "/BUILD-INFO"].split(", ")[0], j["commit"], j["dirty"]))
+        self.assertEqual(len(out), 1, out)
+        return out.pop()
+
+    def test_a_build_names_this_runs_commit(self):
+        # Another session's uncommitted files (testvm/, stick/), holt's tests and
+        # *.md: nothing a build reads, so the build is the commit's (audit F19
+        # review 2: a Mac run from the shared checkout made every build .dirty,
+        # and img-refresh-holt.sh refused it for good).
+        dirty = {"stick/x": "M", "testvm/test2/t2lib/x.py": "??", "holt/README.md": "M", "holt/tests/t.rs": "M"}
+        self.assertEqual(self.built_from(dirty), (f"bko-holt code {'c' * 64} (holt ddddddd)", "d" * 40, False))
+
+    def test_a_build_from_uncommitted_code_says_dirty(self):
+        self.assertEqual(self.built_from({"stick/x": "M", "holt/src/main.rs": "M"}),
+                         (f"bko-holt code {'c' * 64} (holt ddddddd.dirty)", "d" * 40, True))
+
+    def test_a_build_by_an_uncommitted_build_script_says_dirty(self):
+        self.assertEqual(self.built_from({"testvm/holttest1d/build-holt.sh": "M"})[1:], ("d" * 40, True))
 
     def test_resume_before_cells_json_keeps_the_copy(self):
         class Slow(FakeRemote):

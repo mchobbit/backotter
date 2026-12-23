@@ -32,6 +32,11 @@ SRC_OPEN=no OPEN_STARTED=no SRC_ROOT= SRC_DOC= STACK_WHAT=
 SOURCE_STATE=/run/bko-holt/source.json      # bko-holt source open's own state file (source_view)
 [[ -n ${KEYS+x} ]] || KEYS=()      # the caller's key files, if it set any
 [[ -n ${HOLD_DISKS+x} ]] || HOLD_DISKS=()   # the caller's disks find_disks leaves out, if it set any
+# The caller's partitions without a filesystem that refuse_unmounted leaves
+# empty, by the user's choice (bko-stick-backup --leave-empty), if it set any;
+# LEFT_EMPTY: those it did.
+[[ -n ${LEAVE_EMPTY+x} ]] || LEAVE_EMPTY=()
+LEFT_EMPTY=()
 LIB=$(readlink -f "${BASH_SOURCE[0]}")
 
 # stick_lock NAME [STATUS]: one lock for bko-realworld-1a, bko-stick-backup
@@ -664,37 +669,188 @@ src_devs() {
     done < <(findmnt -R -nro SOURCE "$SRC" 2>/dev/null)
 }
 
-# random_key_dev DEV: whether the installed system's crypttab (at $SRC) maps
-# DEV with a random key (/dev/urandom, /dev/random): swap or a /tmp made
-# afresh at each boot, whose old bytes no one can read, so nothing to back up.
+# random_key_srcs: the devices the installed system (at $SRC) keys afresh at
+# each boot from /dev/urandom or /dev/random (swap, or a /tmp made anew),
+# whose old bytes no one can read, so nothing to back up: "SPEC<TAB>WHERE" a
+# line, SPEC as the system names it (PARTUUID=..., PARTLABEL=..., a path),
+# WHERE what says so.  From its /etc/crypttab (a random key file); OpenRC's
+# /etc/conf.d/dmcrypt (Gentoo, Alpine, Artix: a swap= without options, keyed
+# -d /dev/urandom by default, or any target whose key or -d is one); and
+# NixOS's swapDevices.*.randomEncryption, a mkswap-*.service of
+# /etc/systemd/system whose script runs cryptsetup plainOpen -d /dev/urandom
+# DEVICE NAME.  Symlinks are followed inside $SRC.
+random_key_srcs() {
+    python3 -c '
+import glob, os, re, shlex, sys
+root = sys.argv[1]
+RANDOM = ("/dev/urandom", "/dev/random")
+def real(path):     # PATH of the installed system, its links followed inside ROOT
+    parts, out, hops = [p for p in path.split("/") if p], [], 0
+    while parts:
+        c = parts.pop(0)
+        if c in (".", ""):
+            continue
+        if c == "..":
+            out = out[:-1]
+            continue
+        full = os.path.join(root, *out, c)
+        if os.path.islink(full):
+            hops += 1
+            if hops > 40:
+                return None
+            t = os.readlink(full)
+            if t.startswith("/"):
+                out = []
+            parts = [p for p in t.split("/") if p] + parts
+        else:
+            out.append(c)
+    return os.path.join(root, *out)
+def read(path):
+    p = real(path)
+    try:
+        if p and os.path.isfile(p) and os.path.getsize(p) < (4 << 20):
+            with open(p, encoding="utf-8", errors="replace") as f:
+                return f.read()
+    except OSError:
+        pass
+    return None
+def words(text):
+    try:
+        return shlex.split(text, comments=True)
+    except ValueError:
+        return []
+def key_of(ws):     # -d/--key-file of cryptsetup words WS
+    for i, w in enumerate(ws):
+        if w in ("-d", "--key-file") and i + 1 < len(ws):
+            return ws[i + 1]
+        if w.startswith("--key-file="):
+            return w.split("=", 1)[1]
+        if w.startswith("-d") and len(w) > 2 and not w.startswith("--"):
+            return w[2:]
+    return None
+out = []
+t = read("/etc/crypttab")
+for line in (t or "").splitlines():
+    f = line.split()
+    if len(f) >= 3 and not f[0].startswith("#") and f[2] in RANDOM:
+        out.append((f[1], "the installed system'"'"'s crypttab"))
+t = read("/etc/conf.d/dmcrypt")
+if t is not None:
+    stanzas, cur = [], None
+    for line in t.splitlines():
+        m = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$", line)
+        if not m:
+            continue
+        k, v = m.group(1), words(m.group(2))
+        v = v[0] if v else ""
+        if k in ("swap", "target"):
+            cur = {"kind": k}
+            stanzas.append(cur)
+        elif cur is not None:
+            cur[k] = v
+    for st in stanzas:
+        src, opts = st.get("source", ""), st.get("options", "")
+        key = st.get("key") or key_of(words(opts))
+        if not key and st["kind"] == "swap" and not opts.strip():
+            key = "/dev/urandom"   # (dmcrypt: a swap= with no options is -c aes -h sha1 -d /dev/urandom)
+        if src and key in RANDOM:
+            out.append((src, "its /etc/conf.d/dmcrypt"))
+d = real("/etc/systemd/system")
+for unit in sorted(glob.glob(os.path.join(d, "mkswap-*.service")) if d else []):
+    name = os.path.basename(unit)
+    texts = [read("/etc/systemd/system/" + name) or ""]
+    for line in texts[0].splitlines():
+        m = re.match(r"\s*ExecStart(?:Pre)?=[-@:+!]*(\S+)", line)
+        if m and m.group(1).startswith("/"):
+            texts.append(read(m.group(1)) or "")
+    for text in texts:
+        for line in text.replace("\\\n", " ").splitlines():
+            if "cryptsetup" not in line:
+                continue
+            ws = words(line[line.index("cryptsetup"):])
+            if len(ws) < 4:
+                continue
+            plain = ws[1] == "plainOpen" or (ws[1] == "open" and ("--type=plain" in ws or
+                                             any(a == "--type" and b == "plain" for a, b in zip(ws, ws[1:]))))
+            if plain and key_of(ws) in RANDOM and ws[-2].startswith("/"):
+                out.append((ws[-2], "its NixOS swap unit " + name))
+for spec, where in out:
+    print(spec + "\t" + where)' "$SRC"
+}
+
+# stable_dev SPEC: SPEC's path on the stick, when SPEC names the same
+# partition here as when the installed system booted: by PARTUUID, by-id or
+# by-path; by PARTLABEL only if one internal partition has that label (one
+# lsblk -r writes as it is: no space or escape in it); a
+# kernel name (/dev/sda3, /dev/nvme0n1p2) only with one internal disk, since
+# with two their names can swap at boot.  Fails for anything else.
+stable_dev() {
+    local s=$1 label d n=0
+    case $s in
+        PARTUUID=*) echo "/dev/disk/by-partuuid/$(tr 'A-F' 'a-f' <<<"${s#PARTUUID=}")"; return 0 ;;
+        PARTLABEL=*) label=${s#PARTLABEL=} ;;
+        /dev/disk/by-partlabel/*) label=${s#/dev/disk/by-partlabel/} ;;
+        /dev/disk/by-partuuid/* | /dev/disk/by-id/* | /dev/disk/by-path/*) echo "$s"; return 0 ;;
+        /dev/disk/*) return 1 ;;
+        /dev/*) [[ ${#INTERNAL[@]} -eq 1 ]] && { echo "$s"; return 0; }; return 1 ;;
+        *) return 1 ;;
+    esac
+    for d in "${INTERNAL[@]}"; do
+        n=$((n + $(lsblk -rnpo TYPE,PARTLABEL "/dev/$d" 2>/dev/null | awk -v l="$label" '$1 == "part" && $2 == l' | wc -l)))
+    done
+    [[ $n -eq 1 ]] || return 1
+    echo "/dev/disk/by-partlabel/$label"
+}
+
+# random_key_dev DEV: whether the installed system keys DEV afresh from a
+# random key at each boot (random_key_srcs), named in a way that is sure to
+# be DEV here (stable_dev).  RANDOM_KEY_WHY: what says so.
 random_key_dev() {
-    local name src key rest want
-    [[ -f $SRC/etc/crypttab ]] || return 1
+    local want spec where path
     want=$(dev_path "$1")
-    while read -r name src key rest; do
-        [[ -n $name && $name != \#* ]] || continue
-        case $key in /dev/urandom | /dev/random) ;; *) continue ;; esac
-        case $src in
-            PARTUUID=*) src=/dev/disk/by-partuuid/${src#PARTUUID=} ;;
-            PARTLABEL=*) src=/dev/disk/by-partlabel/${src#PARTLABEL=} ;;
-            /*) ;;
-            *) continue ;;
-        esac
-        [[ $(dev_path "$src") != "$want" ]] || return 0
-    done <"$SRC/etc/crypttab"
+    while IFS=$'\t' read -r spec where; do
+        path=$(stable_dev "$spec") || continue
+        [[ $(dev_path "$path") == "$want" ]] || continue
+        RANDOM_KEY_WHY=$where
+        return 0
+    done < <(random_key_srcs)
     return 1
+}
+
+# leave_empty_dev DEV: whether DEV is one of LEAVE_EMPTY (the user's choice).
+leave_empty_dev() {
+    local e want
+    want=$(dev_path "$1")
+    for e in ${LEAVE_EMPTY[@]+"${LEAVE_EMPTY[@]}"}; do
+        [[ $(dev_path "$e") != "$want" ]] || return 0
+    done
+    return 1
+}
+
+# empty_text: LEFT_EMPTY said, "/dev/sda3 (4.0 GiB) and ...".
+empty_text() {
+    local p t=
+    for p in ${LEFT_EMPTY[@]+"${LEFT_EMPTY[@]}"}; do
+        [[ -z $t ]] || t+=" and "
+        t+="$p ($(hsize "$(lsblk -bdno SIZE "$p" 2>/dev/null || echo 0)"))"
+    done
+    echo "$t"
 }
 
 # Partition types that hold no filesystem and nothing a restore needs back:
 # GPT's BIOS boot and PReP boot (the boot loader's, written again by the
-# restore's boot loader step), MBR's PReP boot and extended containers.
-NO_FS_TYPES=" 21686148-6449-6e6f-744e-656564454649 9e1a2d38-c612-4316-aa26-8b49521e5a8b 0x41 0x5 0x05 0xf 0x0f 0x85 "
+# restore's boot loader step), Microsoft Reserved (MSR, which holds no
+# filesystem) and Intel Rapid Start's (iFFS, a hibernation image that is
+# stale once restored), MBR's PReP boot and extended containers.
+NO_FS_TYPES=" 21686148-6449-6e6f-744e-656564454649 9e1a2d38-c612-4316-aa26-8b49521e5a8b e3c9e316-0b5c-4db8-817d-f92df00215ae d3bfe2de-3daf-11df-ba40-e3a556d89593 0x41 0x5 0x05 0xf 0x0f 0x85 "
 
 # refuse_unmounted WHY: stops at a filesystem on the internal disks that the
 # installed system (the tree at $SRC) doesn't mount, a mount of it elsewhere
 # included, and at a partition with no filesystem signature (a volume not
-# opened, raw data, never formatted) but those of NO_FS_TYPES and random-key
-# ones: it wouldn't be in the backup.  WHY ends the message.
+# opened, raw data, never formatted) but those of NO_FS_TYPES, random-key
+# ones (random_key_dev) and those the user leaves empty (LEAVE_EMPTY, then in
+# LEFT_EMPTY): it wouldn't be in the backup.  WHY ends the message;
+# LEAVE_EMPTY_HINT, when the caller sets it, says how to leave one empty.
 refuse_unmounted() {
     local d p fs pt at devs
     devs=$(src_devs)
@@ -705,8 +861,16 @@ refuse_unmounted() {
                 "")
                     pt=$(lsblk -dno PARTTYPE "$p" 2>/dev/null | tr 'A-F' 'a-f')
                     [[ -z $pt || $NO_FS_TYPES != *" $pt "* ]] || continue
-                    ! random_key_dev "$p" || { say "$p: a random key's (the installed system's crypttab): nothing to back up"; continue; }
-                    die "$p holds no filesystem $THIS can see (a volume not opened, as plain dm-crypt or VeraCrypt; raw data; or never formatted), so it wouldn't be backed up; $1"
+                    if random_key_dev "$p"; then
+                        say "$p: a random key's ($RANDOM_KEY_WHY): nothing to back up"
+                        continue
+                    fi
+                    if leave_empty_dev "$p"; then
+                        say "$p: NOT BACKED UP, as asked (--leave-empty): a restore makes the partition again with nothing restored in it"
+                        LEFT_EMPTY+=("$p")
+                        continue
+                    fi
+                    die "$p holds no filesystem $THIS can see (a volume not opened, as plain dm-crypt or VeraCrypt; raw data; or never formatted), so it wouldn't be backed up; $1${LEAVE_EMPTY_HINT:+; $LEAVE_EMPTY_HINT $p}"
                     ;;
             esac
             ! grep -qxF -- "$(dev_path "$p")" <<<"$devs" || continue

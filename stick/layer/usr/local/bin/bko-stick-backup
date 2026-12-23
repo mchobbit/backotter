@@ -2,7 +2,8 @@
 # BackOtter rescue stick: back this machine up to the stick itself.
 #
 # Usage: bko-stick-backup [--password-file FILE] [--key-file NAME=FILE]... [--exclude PATH]...
-#                         [--try-anyway] [--wipe-old-backups] [--poweroff] [--dry-run]
+#                         [--leave-empty PARTITION]... [--try-anyway] [--wipe-old-backups]
+#                         [--poweroff] [--dry-run]
 #        (as root, from the stick's shell; docs/design/stick-backup.md)
 #
 # On its first run it adds a fourth partition, BKOBACKUP, on the stick's free
@@ -31,6 +32,16 @@
 #   --exclude PATH        leaves PATH's contents out of the backup (the folder
 #                         itself stays): one of the folders it offers when the
 #                         stick hasn't room, a path in the installed system
+#   --leave-empty PARTITION
+#                         backs up the rest when PARTITION (/dev/sda3, or a
+#                         /dev/disk/by-* name), on plain partitions, holds no
+#                         filesystem it can see: its bytes are NOT backed up,
+#                         and a restore makes the partition again with nothing
+#                         restored in it.
+#                         Only for one that holds nothing to keep (never
+#                         formatted, a leftover); a volume not opened (plain
+#                         dm-crypt, VeraCrypt) would be lost.  Said in the
+#                         log, the README and the last line it prints
 #   --try-anyway          goes ahead, without a terminal, when the estimate says
 #                         it won't fit (on a terminal the menu offers it)
 #   --wipe-old-backups    formats partition 4 over what an earlier partition 4
@@ -104,7 +115,9 @@ TRY=no WIPE=no HALF= OLD_AT= OLD_WHAT= OLD_BKO=no OLD_SB= OLD_USED= S0_PENDING=n
 STICK_ID= IMAGE_ID= P4= MDIR= SNAP_BYTES= HOME_REAL=
 REPO= host= STORE= OLD_MDIR= MIGRATE=no OLD_LEFT=no OLD_KEPT=no OLD_WHY= SNAP_ID= SNAP_CHECKED=no SYSID= SNAPHOST=
 GIB=1073741824
-EXCL=() PREV=() CAND_DONE=no
+EXCL=() PREV=() CAND_DONE=no LEAVE_EMPTY=() LEFT_EMPTY=()
+# refuse_unmounted's words on how past a partition with no filesystem.
+LEAVE_EMPTY_HINT="if it holds nothing to keep (never formatted, a leftover), --leave-empty backs up the rest, and a restore makes the partition again with nothing in it:"
 KEYS=() STACKED=no HDR_DIR= HDR_FILES=() DEGRADED=() PARTIAL=0 LEFT_OUT=0 PARTIAL_UNNAMED=no   # stick-stacks.md: the opener's run
 # ESP_COPIES: where source open mounted the ESPs nothing mounts, on the stick
 # (backed up as /run/bko-esp, E2); SNAPOPTS: the snapshot's --host and --tag
@@ -119,7 +132,7 @@ BE_COPIES='' BE_UNREADABLE=no
 DEEPIN=no SRC_VIEW=
 declare -A CAND=()                  # folder it may leave out -> its bytes
 
-usage() { echo "usage: bko-stick-backup [--password-file FILE] [--key-file NAME=FILE]... [--exclude PATH]... [--try-anyway] [--wipe-old-backups] [--poweroff] [--dry-run]" >&2; exit 2; }
+usage() { echo "usage: bko-stick-backup [--password-file FILE] [--key-file NAME=FILE]... [--exclude PATH]... [--leave-empty PARTITION]... [--try-anyway] [--wipe-old-backups] [--poweroff] [--dry-run]" >&2; exit 2; }
 while [[ $# -gt 0 ]]; do
     case $1 in
         --password-file) [[ $# -ge 2 ]] || usage; PW=$2; shift 2 ;;
@@ -131,6 +144,11 @@ while [[ $# -gt 0 ]]; do
         --exclude)
             [[ $# -ge 2 && $2 == /* ]] || { echo "bko-stick-backup: --exclude needs a path in the installed system, from /" >&2; exit 2; }
             EXCL+=("$2")
+            shift 2
+            ;;
+        --leave-empty)
+            [[ $# -ge 2 && $2 == /dev/* ]] || { echo "bko-stick-backup: --leave-empty needs a partition, /dev/..." >&2; exit 2; }
+            LEAVE_EMPTY+=("$2")
             shift 2
             ;;
         --try-anyway) TRY=yes; shift ;;
@@ -710,6 +728,7 @@ finish() {
             echo "repository: ${MDIR:-none}/repo"
             [[ -z $SNAP_ID ]] || echo "snapshot: $SNAP_ID$([[ $SNAP_CHECKED == yes ]] || echo ", tagged bko-unchecked")"
             [[ ${#EXCL[@]} -eq 0 ]] || echo "not backed up: $(excl_text)"
+            [[ ${#LEFT_EMPTY[@]} -eq 0 ]] || echo "left empty: $(empty_text)"
             if [[ $PARTIAL_UNNAMED == yes ]]; then
                 echo "not read whole: $PARTIAL: not named (rustic-backup.log.gz)"
             elif [[ $PARTIAL -gt 0 ]]; then
@@ -723,6 +742,7 @@ finish() {
         PASS)
             say "RESULT: PASS"
             [[ ${#EXCL[@]} -eq 0 ]] || say "NOT BACKED UP: the contents of $(excl_text)"
+            [[ ${#LEFT_EMPTY[@]} -eq 0 ]] || say "NOT BACKED UP (--leave-empty): $(empty_text); a restore makes them again with nothing restored in them"
             ;;
         PARTIAL)
             # D2: the backup is kept, and checked; what it lacks is listed.
@@ -731,6 +751,7 @@ finish() {
             [[ ! -s $WORK/unreadable.txt ]] || partial_list "$WORK/unreadable.txt" "$unr"
             say "$(partial_rest)"
             [[ ${#EXCL[@]} -eq 0 ]] || say "NOT BACKED UP: the contents of $(excl_text)"
+            [[ ${#LEFT_EMPTY[@]} -eq 0 ]] || say "NOT BACKED UP (--leave-empty): $(empty_text); a restore makes them again with nothing restored in them"
             ;;
         DRY) say "Dry run: nothing was written." ;;
         *)
@@ -772,6 +793,8 @@ finish() {
         PASS)
             if [[ ${#EXCL[@]} -gt 0 ]]; then
                 echo "Done, but $(excl_text) $([[ ${#EXCL[@]} -gt 1 ]] && echo were || echo was) NOT backed up.  Back it up separately."
+            elif [[ ${#LEFT_EMPTY[@]} -gt 0 ]]; then
+                echo "Done, but $(empty_text) $([[ ${#LEFT_EMPTY[@]} -gt 1 ]] && echo were || echo was) NOT backed up (--leave-empty): a restore makes it again with nothing restored in it."
             else
                 echo "Done: the backup is checked.  You can shut down and remove the stick."
             fi
@@ -1017,6 +1040,14 @@ else
         fi
     fi
 fi
+# A --leave-empty that left nothing empty was a mistake: a typo, another disk,
+# or one holding a filesystem, or on disks bko-holt source open opened.
+for e in ${LEAVE_EMPTY[@]+"${LEAVE_EMPTY[@]}"}; do
+    for p in ${LEFT_EMPTY[@]+"${LEFT_EMPTY[@]}"}; do
+        [[ $(dev_path "$e") != "$(dev_path "$p")" ]] || continue 2
+    done
+    die "--leave-empty $e: not a partition without a filesystem on the internal disks' plain partitions (${LEFT_EMPTY[*]:-none was left empty})"
+done
 
 # What names the system, where the running system would read it: deepin's are
 # in its layers and in /persistent/var, and its root's own /etc and /var
@@ -1269,6 +1300,10 @@ STEP="waiting for confirmation"
     if [[ ${#EXCL[@]} -gt 0 ]]; then
         echo
         echo "LEFT OUT of the backup: $(excl_text): the folders stay, their contents are NOT backed up."
+    fi
+    if [[ ${#LEFT_EMPTY[@]} -gt 0 ]]; then
+        echo
+        echo "LEFT EMPTY (--leave-empty): $(empty_text): NOT backed up; a restore makes them again with nothing restored in them."
     fi
 } | tee -a "$LOG"
 if [[ $DRY == yes ]]; then
@@ -1766,6 +1801,11 @@ fi
     if [[ ${#EXCL[@]} -gt 0 ]]; then
         echo "NOT BACKED UP by the last backup ($STAMP): the contents of $(excl_text)."
         echo "Their folders are in the backup, empty.  Back them up separately."
+        echo
+    fi
+    if [[ ${#LEFT_EMPTY[@]} -gt 0 ]]; then
+        echo "NOT BACKED UP by the last backup ($STAMP), as asked (--leave-empty): the"
+        echo "partitions $(empty_text).  A restore makes them again, with nothing restored in them."
         echo
     fi
     echo "Machine:     ${host:-no hostname}, $os"

@@ -8,6 +8,7 @@ refuses more, or keeps the source read-only; none changes a restore."""
 import glob
 import os
 import stat
+import subprocess
 import sys
 import textwrap
 import unittest
@@ -15,7 +16,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import test_stick_backup_stacks as stacks  # noqa: E402  (skips as root)
-from test_stick_backup_deepin import fake_blockdev  # noqa: E402
+from test_stick_backup_deepin import fake_blockdev, put as stacks_put  # noqa: E402
 
 BASH, exe = stacks.BASH, stacks.exe
 
@@ -297,13 +298,21 @@ class Unmounted(Fakes):
     stops at a partition with no filesystem signature but a boot loader's,
     an extended container or a random key's."""
 
-    def refuse(self, parts, mounts, crypttab=None):
+    def refuse(self, parts, mounts, crypttab=None, files=None, links=(), internal="vda", more=""):
         self.put("parts", *parts)
         self.put("mounts", *mounts)
+        # dev_path's readlink -f: the /dev/disk/by-* links LINKS ("LINK DEV").
+        self.put("links", *links)
+        exe(self.t / "bin" / "readlink", f"""#!/bin/bash
+[[ $1 == -f ]] || exec /usr/bin/readlink "$@"
+m=$(awk -v d="$2" '$1 == d {{ print $2 }}' {self.t}/links)
+echo "${{m:-$2}}"
+""")
         if crypttab is not None:
-            (self.t / "src" / "etc").mkdir(exist_ok=True)
-            (self.t / "src" / "etc" / "crypttab").write_text(crypttab)
-        return self.run_bash('INTERNAL=(vda)\nrefuse_unmounted "WHY"\necho WENT ON').stdout
+            files = dict(files or {}, **{"etc/crypttab": crypttab})
+        stacks_put(self.t / "src", files or {})
+        return self.run_bash(f'INTERNAL=({internal})\n{more}refuse_unmounted "WHY"\necho WENT ON\n'
+                             'echo "LEFT_EMPTY=${LEFT_EMPTY[*]:-}"').stdout
 
     def src(self, dev, at=""):
         return f"{dev} {self.t}/src{at}"
@@ -344,6 +353,105 @@ class Unmounted(Fakes):
         tab = "home /dev/vda3 none plain,cipher=aes-xts-plain64\n"
         out = self.refuse(["/dev/vda2 ext4 x", "/dev/vda3 - 0x83"], [self.src("/dev/vda2")], tab)
         self.assertIn("REASON=/dev/vda3 holds no filesystem", out)
+
+    SWAP = ["/dev/vda2 ext4 x", "/dev/vda3 - 0657fd6d-a4ab-43c4-84e5-0933c84b4f4f"]
+
+    def test_a_kernel_name_counts_only_with_one_internal_disk(self):
+        # Two internal disks may come up with each other's names: crypttab's
+        # /dev/vda3 may be the other disk's partition here.
+        tab = "cryptswap /dev/vda3 /dev/urandom swap\n"
+        out = self.refuse(self.SWAP, [self.src("/dev/vda2")], tab, internal="vda vdb")
+        self.assertIn("REASON=/dev/vda3 holds no filesystem", out)
+        # By PARTUUID (or by-id, by-path) it is the same partition either way.
+        tab = "cryptswap PARTUUID=0A1B2C3D-0000-4000-8000-000000000003 /dev/urandom swap\n"
+        link = ["/dev/disk/by-partuuid/0a1b2c3d-0000-4000-8000-000000000003 /dev/vda3"]
+        out = self.refuse(self.SWAP, [self.src("/dev/vda2")], tab, links=link, internal="vda vdb")
+        self.assertIn("WENT ON", out)
+        tab = "cryptswap /dev/disk/by-id/nvme-X-part3 /dev/urandom swap\n"
+        out = self.refuse(self.SWAP, [self.src("/dev/vda2")], tab, links=["/dev/disk/by-id/nvme-X-part3 /dev/vda3"],
+                          internal="vda vdb")
+        self.assertIn("WENT ON", out)
+
+    def test_nixos_random_encryption_goes_on(self):
+        # swapDevices = [{ device = "/dev/disk/by-partuuid/..."; randomEncryption.enable = true; }]:
+        # no crypttab; a generated mkswap unit runs cryptsetup plainOpen.
+        uuid = "0a1b2c3d-0000-4000-8000-000000000003"
+        unit = f"mkswap-dev-disk-by\\x2dpartuuid-{uuid}.service"
+        script = ("#!/nix/store/b-bash/bin/bash\nset -e\n"
+                  "cryptsetup plainOpen -c aes-xts-plain64 -d /dev/urandom \\\n"
+                  f"  --sector-size=4096 /dev/disk/by-partuuid/{uuid} dev-disk-by\\x2dpartuuid-{uuid}\n"
+                  f"mkswap /dev/mapper/dev-disk-by\\x2dpartuuid-{uuid}\n")
+        files = {"etc/static": ("/nix/store/e-etc/etc",), "etc/systemd/system": ("/etc/static/systemd/system",),
+                 f"nix/store/e-etc/etc/systemd/system/{unit}": ("/nix/store/u-units/" + unit,),
+                 f"nix/store/u-units/{unit}": ("[Service]\nType=oneshot\n"
+                                                 "ExecStart=/nix/store/s-unit-script-mkswap-start/bin/mkswap-start\n"),
+                 "nix/store/s-unit-script-mkswap-start/bin/mkswap-start": script}
+        link = [f"/dev/disk/by-partuuid/{uuid} /dev/vda3"]
+        out = self.refuse(self.SWAP, [self.src("/dev/vda2")], files=files, links=link, internal="vda vdb")
+        self.assertIn("WENT ON", out)
+        self.assertIn(f"/dev/vda3: a random key's (its NixOS swap unit {unit})", out)
+        # A passphrase's (no -d, or a key file) is still refused.
+        out = self.refuse(self.SWAP, [self.src("/dev/vda2")], links=link, internal="vda vdb", files={
+            "nix/store/s-unit-script-mkswap-start/bin/mkswap-start": script.replace("-d /dev/urandom", "-d /root/k")})
+        self.assertIn("REASON=/dev/vda3 holds no filesystem", out)
+
+    def test_openrc_dmcrypt_random_swap_goes_on(self):
+        conf = "# /etc/conf.d/dmcrypt\nswap=crypt-swap\nsource='/dev/vda3'\n\ntarget=home\nsource=\"/dev/vda4\"\n"
+        parts = self.SWAP + ["/dev/vda4 - 0x83"]
+        out = self.refuse(parts, [self.src("/dev/vda2")], files={"etc/conf.d/dmcrypt": conf})
+        self.assertIn("/dev/vda3: a random key's (its /etc/conf.d/dmcrypt)", out)
+        self.assertIn("REASON=/dev/vda4 holds no filesystem", out)      # home: a passphrase's
+        conf = "swap=crypt-swap\nsource='/dev/vda3'\noptions='-c aes-xts-plain64 -s 512'\n"   # (no -d: typed)
+        out = self.refuse(self.SWAP, [self.src("/dev/vda2")], files={"etc/conf.d/dmcrypt": conf})
+        self.assertIn("REASON=/dev/vda3 holds no filesystem", out)
+        conf = "target=tmp\nsource='/dev/vda3'\noptions='-c aes -d /dev/urandom'\n"
+        out = self.refuse(self.SWAP, [self.src("/dev/vda2")], files={"etc/conf.d/dmcrypt": conf})
+        self.assertIn("WENT ON", out)
+
+    def test_microsoft_reserved_and_rapid_start_go_on(self):
+        for pt in ("E3C9E316-0B5C-4DB8-817D-F92DF00215AE", "D3BFE2DE-3DAF-11DF-BA40-E3A556D89593"):
+            with self.subTest(pt):
+                out = self.refuse(["/dev/vda1 - " + pt, "/dev/vda2 ext4 x"], [self.src("/dev/vda2")])
+                self.assertIn("WENT ON", out)
+
+    def test_the_user_may_leave_one_empty(self):
+        parts = ["/dev/vda2 ext4 x", "/dev/vda3 - 0x83", "/dev/vda4 - 0x83"]
+        hint = 'LEAVE_EMPTY_HINT="if so, --leave-empty:"\n'
+        out = self.refuse(parts, [self.src("/dev/vda2")], more=hint + "LEAVE_EMPTY=(/dev/vda3)\n")
+        self.assertIn("/dev/vda3: NOT BACKED UP, as asked (--leave-empty)", out)
+        self.assertIn("REASON=/dev/vda4 holds no filesystem", out)
+        self.assertIn("; WHY; if so, --leave-empty: /dev/vda4", out)
+        out = self.refuse(parts, [self.src("/dev/vda2")], more="LEAVE_EMPTY=(/dev/vda3 /dev/vda4)\n")
+        self.assertIn("WENT ON", out)
+        self.assertIn("LEFT_EMPTY=/dev/vda3 /dev/vda4", out)
+        # Never one with a filesystem the installed system doesn't mount.
+        out = self.refuse(["/dev/vda2 ext4 x", "/dev/vda3 ext4 x"], [self.src("/dev/vda2")],
+                          more="LEAVE_EMPTY=(/dev/vda3)\n")
+        self.assertIn("REASON=/dev/vda3 (ext4) isn't mounted by the installed system", out)
+
+
+@unittest.skipUnless(BASH, "needs bash")
+class LeaveEmptyOption(unittest.TestCase):
+    """bko-stick-backup --leave-empty takes a /dev path, and stops when one
+    left nothing empty."""
+
+    def test_needs_a_device(self):
+        r = subprocess.run([BASH, str(stacks.SCRIPT), "--leave-empty", "sda3"], capture_output=True, text=True, timeout=30)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("--leave-empty needs a partition, /dev/...", r.stderr)
+
+    def test_one_that_left_nothing_empty_stops_it(self):
+        t = stacks.SCRIPT.read_text()
+        i = t.index("# A --leave-empty that left nothing empty")
+        loop = t[t.index("for e in", i):t.index("\ndone\n", i) + 6]
+        lib = stacks.LIB
+        for left, want in (("", "REASON=--leave-empty /dev/vda9: not a partition"), ("/dev/vda9", "WENT ON")):
+            with self.subTest(left=left):
+                r = subprocess.run([BASH, "-c", f"set -u\n. {lib}\nLOG=/dev/null REASON=\n"
+                                    "trap 'echo REASON=$REASON' EXIT\nsay() { :; }\n"
+                                    f"LEAVE_EMPTY=(/dev/vda9) LEFT_EMPTY=({left})\n{loop}echo WENT ON\n"],
+                                   capture_output=True, text=True, timeout=30)
+                self.assertIn(want, r.stdout, r.stderr)
 
 
 if __name__ == "__main__":

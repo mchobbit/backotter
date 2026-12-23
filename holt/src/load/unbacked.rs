@@ -30,7 +30,8 @@
 //! An LV has its own note (rawvol.rs `unmounted_lv_note`).  An ESP is
 //! left to the boot stage, which puts the boot loader back into it (an
 //! unmounted one is the rule on Proxmox, `TrueNAS` and a mirror's other
-//! ESPs); an fstab one that wasn't mounted is said by the dump.
+//! ESPs); an fstab one that wasn't mounted is said by the dump, and one
+//! at /boot, whose kernels nothing puts back, here too.
 
 use super::codes::{Note, NoteCode, Problem, ProblemCode};
 use super::commands::{Builder, Built};
@@ -90,6 +91,13 @@ pub(crate) fn is_esp(d: &Value) -> bool {
         .and_then(Value::as_str)
         .map(str::to_ascii_lowercase)
         .is_some_and(|t| matches!(t.as_str(), crate::parttable::ESP | "0xef" | "ef"))
+}
+
+/// Whether fstab mounts the device DEV at /boot.
+fn at_boot(layout: &Layout, dev: &str) -> bool {
+    layout.arr(&["storage", "fstab"]).iter().any(|e| {
+        s(e, "file").as_deref() == Some("/boot") && s(e, "resolves_to").as_deref() == Some(dev)
+    })
 }
 
 /// What format makes and then fills from the backup: a filesystem it
@@ -595,7 +603,7 @@ impl Builder<'_> {
         // starts at its start) is what holds the files, as the dump has it.
         // An ESP: the boot stage puts the boot loader back into it
         // (Proxmox's, TrueNAS's, a mirror's other ESPs are mounted nowhere
-        // as a rule).
+        // as a rule), but not the kernels of one fstab has at /boot.
         let held = d
             .get("holders")
             .and_then(Value::as_array)
@@ -603,7 +611,7 @@ impl Builder<'_> {
         if held
             || d.at(&["dm", "target"]).and_then(Value::as_str) == Some("lvm")
             || d.get("esp_image").is_some()
-            || is_esp(d)
+            || (is_esp(d) && !at_boot(self.layout, src))
         {
             return None;
         }

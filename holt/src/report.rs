@@ -2296,9 +2296,10 @@ fn trigger_automounts(sys: &Sys, devs: &[Dev]) -> Vec<Mount> {
 /// a LUKS container: what is inside it is the one to say), a raw partition
 /// (backed up as its image), an LV (load's own note: rawvol.rs
 /// `unmounted_lv_note`), nor one device of a btrfs mounted by another.  An
-/// fstab vfat /efi or /boot/efi was said already, above; an ESP that
-/// nothing mounts is the rule on Proxmox, `TrueNAS` and a mirror's other
-/// ESPs, and load's boot stage puts the boot loader back into it.
+/// fstab vfat /efi or /boot/efi was said already, above, and so was an ESP
+/// at /boot, with the kernels on it; any other ESP that nothing mounts is
+/// the rule on Proxmox, `TrueNAS` and a mirror's other ESPs, and load's
+/// boot stage puts the boot loader back into it.
 fn warn_unmounted(
     sys: &Sys,
     sections: &[&[Value]],
@@ -2364,7 +2365,6 @@ fn warn_unmounted(
             || mounted(x)
             || source_devs.contains(&n.as_str())
             || x.get("raw_partition").is_some()
-            || crate::load::unbacked::is_esp(x)
             || st(x, &["dm", "target"]).as_deref() == Some("lvm")
             || (ty == "btrfs" && st(x, &["content", "uuid"]).is_some_and(|u| covered.contains(&u)))
         {
@@ -2374,6 +2374,10 @@ fn warn_unmounted(
             .iter()
             .find(|(_, r)| r.as_deref() == Some(n.as_str()))
             .map(|(e, _)| (e.file.as_str(), e.options.split(',').collect::<Vec<_>>()));
+        let esp = crate::load::unbacked::is_esp(x);
+        if esp && line.as_ref().is_none_or(|(f, _)| *f != "/boot") {
+            continue;
+        }
         // An automount: trigger_automounts listed it, and said so if it
         // stayed unmounted.
         if line
@@ -2385,7 +2389,7 @@ fn warn_unmounted(
         if line.as_ref().is_some_and(|(f, _)| {
             ty == "vfat"
                 && (matches!(*f, "/efi" | "/boot/efi")
-                    || (*f == "/boot" && crate::boot::is_gentoo(sys)))
+                    || (*f == "/boot" && (esp || crate::boot::is_gentoo(sys))))
         }) {
             continue;
         }
@@ -3124,14 +3128,21 @@ pub fn build_with(
         None => Value::Null,
     };
     // An ESP that fstab mounts but that isn't mounted (Gentoo's /efi, after
-    // a boot that didn't mount it, or on Gentoo only a vfat /boot,
+    // a boot that didn't mount it, or a /boot that is one by its partition's
+    // type, the kernels on it, or on Gentoo any vfat /boot,
     // gentoo-systemd's; elsewhere a vfat /boot may be no ESP, as on a BIOS
     // machine): the dump would have no ESP, a backup none of its files, and
     // load nowhere to put the loader.  Said now.
     let gentoo = crate::boot::is_gentoo(sys);
-    for e in fstab_entries.iter().flatten() {
-        if e.vfstype == "vfat"
+    let idle_esp = |d: &Dev| {
+        ctx.is_esp_partition(d)
+            && d.fs_type().as_deref() == Some("vfat")
+            && ctx.mounts_of(sys, d).is_empty()
+    };
+    for (e, to, _) in &fstab_noted {
+        if (e.vfstype == "vfat"
             && (matches!(e.file.as_str(), "/efi" | "/boot/efi") || (gentoo && e.file == "/boot"))
+            || e.file == "/boot" && to.as_deref().and_then(|n| ctx.dev(n)).is_some_and(idle_esp))
             && !mountinfo.iter().any(|m| m.target == e.file)
         {
             sys.warn(format!(

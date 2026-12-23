@@ -314,7 +314,7 @@ class Started(unittest.TestCase):
 
     def test_a_cell_no_other_hosts_pass_answers(self):
         """A fresh word's asks nobody; a host that never passed the layer, or passed it from an
-        uncommitted copy, asks its own ledger alone, as a big host with its own share does."""
+        uncommitted copy, looks for one in its own ledger alone, as a big host with its own share does."""
         for h in ("copland", "chopin"):
             self.there[h] = [self.row(h, "2026-12-02T05:00:00Z")]
         for rule in ("fresh:names", "fresh:All", "canary:carried", None):

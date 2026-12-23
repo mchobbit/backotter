@@ -271,13 +271,17 @@ Cinqcent run their own shares, as before, with torture.sh's big file at its full
 small host's is 128 MiB (loop.sh's TORTURE_BIG_MB, in its info.txt as `torture_big_mb`).
 
 As a run starts any gate layer, with its lock held, it reads the host's ledger again (all the
-class's, for the loops of the small hosts, a host outside `--hosts` too: through the copy that the
-other run of this tree has there) and takes a PASS that another run got since this
-run's plan was made, instead of running the layer (`gate.passed_since`; outcome adopted, the
-row's ID in the reasons and the report; since 2026-12-23).  It takes only a valid PASS at the
-planned key, from this run's commit and dirty files, on this run's bko-bin set where the layer
-tests one, whose run began after every failure at the key was written; a fresh word's cells
-always run.  `T2_GATE_ADOPT=0` in the shell that starts t2 turns it off.
+class's, for the loops of the small hosts, a host outside `--hosts` too) and takes a PASS that
+another run got since this run's plan was made, instead of running the layer (`gate.passed_since`;
+outcome adopted, the row's ID in the reasons and the report, behind what that run's own report line
+said first, such as a plan diff not yet accepted; since 2026-12-23).  It takes only a valid PASS at
+the planned key, from this run's commit and dirty files, on this run's bko-bin set where the layer
+tests one, whose run began after every failure at the key was written, on whichever host: before it
+takes a PASS of a layer without @HOST it reads the ledgers of the other amd64 hosts too, where
+another run may have placed the layer.  A small host's loop that is due for a reason of its own
+(`failed`, `new`, `pass-uncommitted`) takes only that host's own PASS, and the rest of the class is
+then asked for failures the same way.  When one of the hosts it asks doesn't answer, the layer
+runs.  A fresh word's cells always run.  `T2_GATE_ADOPT=0` in the shell that starts t2 turns it off.
 
 The loops also check that an upgrade keeps deduplicating (SPEC3 2's snapshot identity): each
 tool's new build and an old one must cut every file into the same blobs.  loop.sh takes the old

@@ -1732,8 +1732,8 @@ class HostScript(unittest.TestCase):
         self.assertEqual(json.loads(again.text)["ids"][0], [rid, False])
 
         def rows_of(c, since="", **env):        # (gate.rows_since: one cell's rows, no other's)
-            q = {"test2": data["test2"], "rows_of": {"cell": c, "since": since}, "env": dict(env_vars, **env)}
-            return [r["id"] for r in json.loads(hostrun.ssh("local", script=gate.HOST_SCRIPT, data=q, timeout=120).text)["rows_of"]]
+            q = {"copy": "~/none", "rows_of": {"cell": c, "since": since}, "env": dict(env_vars, **env)}
+            return [json.loads(x)["id"] for x in json.loads(hostrun.ssh("local", script=gate.ROWS_SCRIPT, data=q, timeout=120).text)["lines"]]
         with open(led, "a") as f:
             other = {k: v for k, v in rows[0].items() if k != "c"}
             other.update(cell="gate:bin:abi", id=rid[:-8] + "00000000", origin="other", reasons=[cell])

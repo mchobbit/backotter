@@ -2997,6 +2997,14 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
             )),
         }
     }
+    let targets: Vec<(String, String, u64)> = mapping
+        .pairs
+        .iter()
+        .filter_map(|(s, t)| system.disk(t).map(|t| (s.clone(), t.path(), t.b.size_bytes)))
+        .collect();
+    mapping
+        .problems
+        .extend(super::sizes::past_target(&out, &targets));
     for p in fitted_already(src, &out, &system, &o2, &mapping, sys) {
         mapping.problems.push(p);
     }

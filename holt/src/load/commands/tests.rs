@@ -18300,3 +18300,66 @@ fn a_panicking_ext_is_mounted_for_the_restore_with_errors_remount_ro() {
         assert!(why.is_empty(), "{e:?}: {why}");
     }
 }
+
+/// A damaged dump's XFS figures are its own in the (refused) plan, never
+/// wrapped (og2 c24ec14ded045932).
+#[test]
+fn xfs_sizes_past_u64_do_not_wrap() {
+    use crate::json::Obj;
+    let m = u64::MAX;
+    let c = Obj::new()
+        .set("block_size", 4096u64)
+        .set("blocks", m)
+        .set("ag_blocks", m)
+        .set("log_blocks", m)
+        .set("stripe_unit", m)
+        .set("stripe_width", m)
+        .build();
+    let a = mkfs_xfs("/dev/x", &c, None).join(" ");
+    let bytes = u128::from(m) * 4096;
+    for w in [
+        format!("size={bytes},agsize={bytes},sunit={0},swidth={0}", bytes / 512),
+        format!("-l lazy-count=0,size={bytes}"),
+    ] {
+        assert!(a.contains(&w), "{w}: {a}");
+    }
+    assert!(a.starts_with("mkfs.xfs "), "{a}");
+}
+
+/// Each size of a volume group past 2^64 bytes, and one the dump leaves
+/// unknown (`vg_summary`'s null), is refused with the LV and the field
+/// named, never made as another size (0 included).
+#[test]
+fn volume_group_sizes_that_cannot_be_are_refused() {
+    let vg = crate::probe::lvm::sample::thin_vg()
+        .compact()
+        .replacen("\"stripe_count\":1", "\"stripe_count\":1,\"stripe_size\":128", 1);
+    assert!(vg_metadata(&crate::json::parse(&vg).unwrap()).is_ok());
+    let m = u64::MAX;
+    let mut refused = std::collections::BTreeMap::new();
+    for k in ["extent_size_bytes", "extent_count", "chunk_size", "stripe_size", "pe_count"] {
+        let key = format!("\"{k}\":");
+        for (at, _) in vg.match_indices(&key) {
+            let at = at + key.len();
+            let end = at + vg[at..].find([',', '}']).unwrap();
+            let e = vg_metadata(
+                &crate::json::parse(&format!("{}{m}{}", &vg[..at], &vg[end..])).unwrap(),
+            )
+            .expect_err(k);
+            assert!(e.contains("past 2^64 bytes"), "{k}: {e}");
+            if k != "extent_size_bytes" {
+                assert!(e.contains(k), "{k}: {e}");
+            }
+            *refused.entry(k).or_insert(0) += 1;
+        }
+    }
+    assert_eq!(refused.len(), 5, "{refused:?}");
+    for k in ["extent_size_bytes", "pe_start_bytes"] {
+        let key = format!("\"{k}\":");
+        let at = vg.find(&key).unwrap() + key.len();
+        let end = at + vg[at..].find([',', '}']).unwrap();
+        let v = crate::json::parse(&format!("{}null{}", &vg[..at], &vg[end..])).unwrap();
+        assert!(vg_metadata(&v).is_err(), "{k}");
+        assert_eq!(thin_of(&v).is_err(), k == "extent_size_bytes", "{k}");
+    }
+}

@@ -1703,6 +1703,28 @@ fn run_core(
                 DryEnd::Failed(e) => return (EXIT_FAILED, out, err + &e),
             }
         }
+        // The plan lets a run copy another snapshot where format is to run
+        // before it (`status::snapshot_problems`), and format reads done
+        // after all where an md array made again gives back what it held:
+        // asked again before anything is copied.  (In text mode: under
+        // --json the plan refuses such a run, `remake_after_restore`.)
+        if s == Stage::Restore {
+            let copies = plan::WouldRun {
+                restore: true,
+                ..Default::default()
+            };
+            let again = status::snapshot_problems(&p.mapping, &p.system, &copies, opts, sys);
+            for x in &again {
+                log_line(&mut log, &format!("FAILED: {x}"));
+                err += &format!("bko-holt load: {x}\n");
+            }
+            if !again.is_empty() {
+                err +=
+                    "bko-holt load: nothing was copied; run --only close before --only partition\n";
+                ev.end(EXIT_PLAN_PROBLEMS, false, t0);
+                return (EXIT_PLAN_PROBLEMS, out, err);
+            }
+        }
         log_line(&mut log, &format!("==== stage {}", s.name()));
         // A new tree (or new disks): no copy the boot stage kept of an
         // earlier one's files is this tree's (audit cmds2-5).
@@ -2183,11 +2205,13 @@ fn run_core(
             let _ = std::fs::remove_file(sys.p(&status::unfinished_marker(s)));
         }
         // Every file system is new: none is older than the partitions (a
-        // mark that won't go fails the read-back below).
+        // mark that won't go fails the read-back below), and no copy an
+        // earlier run began is in them.
         if s == Stage::Format {
             for (m, _) in status::unformatted_marks(&p.mapping, &p.system, sys) {
                 let _ = std::fs::remove_file(sys.p(&m));
             }
+            let _ = std::fs::remove_file(sys.p(&status::restore_started_marker()));
         }
         // Read the disks back: the stage must show as done.  The restore's
         // by the tree alone: its row needs the mark written next (under

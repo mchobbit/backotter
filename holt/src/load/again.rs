@@ -6,7 +6,7 @@
 
 use super::exec::run_with;
 use super::layout::{Layout, sample};
-use super::{EXIT_FAILED, EXIT_OK, Options, Parsed, parse_args, status};
+use super::{EXIT_FAILED, EXIT_OK, EXIT_PLAN_PROBLEMS, Options, Parsed, parse_args, status};
 use crate::json::Value;
 use crate::sys::{FakeRunner, Sys};
 use crate::testutil::Tree;
@@ -26,6 +26,7 @@ const PARTS: [(u32, u32, u32); 3] = [
 /// ubuntu26-raid's, rocky10-raid5's): past what the partition stage zeroes.
 const FAR: u64 = 9 << 20;
 
+const ERASE: [&str; 2] = ["--erase", "/dev/vdb"];
 const PARTITION: [&str; 5] = ["--erase", "/dev/vdb", "--only", "partition", "--commit"];
 const CLOSE: [&str; 5] = ["--erase", "/dev/vdb", "--through", "close", "--commit"];
 
@@ -120,6 +121,11 @@ struct Rescue {
 }
 
 impl Rescue {
+    /// / on vda3 itself.
+    fn plain(name: &str) -> Self {
+        Self::new(name, &sample::bios_mbr(), &PARTS, 0)
+    }
+
     /// / on an array whose data starts OFF bytes into vda3 (`on_an_array`).
     fn array(name: &str, off: u64) -> Self {
         Self::new(name, &on_an_array(off), &PARTS[2..], off)
@@ -432,4 +438,63 @@ fn no_going_on_by_opening_what_format_never_made() {
         resume(B),
         r#"{"go_on":true,"why":[],"stages":["open","mount","restore","boot","close"]}"#
     );
+}
+
+/// B over a closed array that holds A's copy: nothing in the plan tells, as
+/// format is to run, and it reads done once the array is made again.
+/// Refused where the restore stage would begin; A's stays.  The ways on.
+#[test]
+fn another_backup_is_not_copied_over_what_an_array_gives_back() {
+    for (i, stage) in ["restore", "close"].into_iter().enumerate() {
+        for erase in [&ERASE[..], &[]] {
+            let r = Rescue::array(&format!("again-closed-{i}{}", erase.len()), FAR);
+            r.ok(A, &CLOSE);
+            let through = [erase, &["--through", stage, "--commit"]].concat();
+            let (code, text, ran) = r.go(B, &through);
+            assert_eq!(
+                (code, r.files().as_str()),
+                (EXIT_PLAN_PROBLEMS, "A"),
+                "{text}"
+            );
+            assert!(
+                text.contains("the copy this session's restore began on it is of snapshot 3a91f0c2, not b70d52e4"),
+                "{text}"
+            );
+            assert!(
+                text.ends_with("nothing was copied; run --only close before --only partition\n"),
+                "{text}"
+            );
+            assert!(!ran.iter().any(|w| w.starts_with("rustic-bko")), "{ran:?}");
+            // A's own goes on, and B's once the disks are erased.
+            r.ok(A, &through);
+            assert!(!r.files().contains('B'));
+            r.ok(B, &["--only", "close", "--commit"]);
+            r.ok(B, &PARTITION);
+            r.ok(B, &CLOSE);
+            assert_eq!(r.files(), "B");
+        }
+    }
+}
+
+/// File systems made anew hold nothing of A's copy, so B's is no other one's
+/// there (text mode's `--only format` over a finished restore).  After a
+/// format that stopped part way it still is.
+#[test]
+fn a_format_that_ended_leaves_no_copy() {
+    let only = |s: &'static str| ["--only", s, "--commit"];
+    let r = Rescue::plain("again-formatted");
+    r.ok(A, &CLOSE);
+    *r.fails.borrow_mut() = Some("mkfs.btrfs ");
+    let (code, text, _) = r.go(B, &only("format"));
+    assert_eq!((code, r.files().as_str()), (EXIT_FAILED, "A"), "{text}");
+    let (code, text, _) = r.go(B, &only("restore"));
+    assert_eq!(
+        (code, r.files().as_str()),
+        (EXIT_PLAN_PROBLEMS, "A"),
+        "{text}"
+    );
+    for s in ["format", "mount", "restore"] {
+        r.ok(B, &only(s));
+    }
+    assert_eq!(r.files(), "B");
 }

@@ -2054,7 +2054,7 @@ lists every one.
 | `repo_has_password` | new, `--json` only | | internal |
 | `erase_required` | new (J19; in text mode too since audit mut-1, where the run would wipe it, or where this session's records, or with no `--map` another attached disk's identifiers, put its source disk on another disk): a target that isn't blank, not in `--erase`, no record of this session (a target with no serial or WWID: no record, or not the disk the record speaks of, which carries the recorded table or, for a source disk with no table, holds nothing but that disk's content: open-findings-A entry 5, review-today P-8) | `disk`, `target`, `ours`, `same_identity`; `recorded_on` or `carried_on` (text mode only, the other disks) | Review with the disk in the ERASED list, or Start again |
 | `remake_after_restore` | new, `--json` only (J19): `assemble` or `format` would run again on a target this session's restore has begun on, with no `partition` in the same run wiping it first.  In text mode too, and with no restore begun (`load/keptwipe.rs`; "No remaking under a restore"): `assemble` would clear a container whose LUKS2 header the backup kept, on a target that nothing says was just emptied | `disk`, `target`, `stage` | Resume's Start again, or `--only open` |
-| `other_snapshot` | in text mode too (J10): the run reaches `restore`, on a target this session's copy has begun on from another snapshot, with no `partition` or `format` in the same run making it anew first | `disk`, `target`, `snapshot` (that copy's), `given` (this run's) | Resume's Start again, or that `--snapshot` |
+| `other_snapshot` | in text mode too (J10): the run reaches `restore`, on a target this session's copy has begun on from another snapshot, with no `partition` or `format` in the same run making it anew first; text mode asks again as `restore`'s turn comes, as `format` may read done by then | `disk`, `target`, `snapshot` (that copy's), `given` (this run's) | Resume's Start again, or that `--snapshot` |
 | `tree_not_targets` | new (audit exec-2-only): `--only restore` or `--only boot`, where the mount a write at `--target` or at a mount point of the tree reaches (the deepest one on top at that place or above it, within `--target`) is on a disk here that is no target, or is a ZFS dataset whose pool's vdevs are on one and on none of the targets (another restore's tree mounted there, over the targets' or with none of theirs mounted; A25's gaps: a ZFS tree, and a place with nothing of the targets' reachable at it): the stage would write into that disk's tree.  A `--through` run isn't refused: its mount row doesn't count such a mount, nor one of the targets' that another mount hides, and its mount stage mounts theirs over it | `path`, `disk` (the disk the mount, or its pool, is on) | Start again (close first), or the mount stage before the stage |
 | `open_refused` | new, `--json` `--only open` (J14, RT10o): a target this session has no partition record of isn't an earlier restore's (`target::resumable`): its table isn't the layout's, it doesn't carry the layout's identifiers, it is the source machine's own disk (`same_identity`), or it can't be told from it (no WWID or serial on either side to compare; RT10o's review) | `disk`, `target`, `why` (`table`, `not_ours`, `same_identity`, `unknown_identity`) | Resume's Start again |
 | `key_lost` | new, `--only open` (J14, RT10o): a container whose only key was load's temporary one (no `--key-file` for it) can't be opened: the key's file is gone (a reboot), or, for LUKS and GELI, this session's boot replaced it with the restored key file | `name`, `kind`, `path` | Start again, or `--key-file NAME=FILE` with a key it opens with |
@@ -2553,7 +2553,9 @@ the rigs see nothing new.
   other marks with "the copy marks' text" name none).  A `partition` stage
   that runs removes
   both before its first command (the disks are new again), and under
-  `--json` `boot.done` too.  The marks are written in text mode as well
+  `--json` `boot.done` too; a `format` stage that ended removes
+  `restore.started` (what the copy was in is new).
+  The marks are written in text mode as well
   (in RAM), so a JSON run after a text run sees the truth.
 - `restore.done`, with the same text, is written where `boot.done` is:
   after the stage's last command (the shared snapshots' read-only flags,
@@ -2576,7 +2578,10 @@ the rigs see nothing new.
   leave both backups' files there.  With `--repo` and another
   `--snapshot` than the marks', on any of the same targets, status has no
   Go on and a run that would copy there is `other_snapshot`, exit 4,
-  nothing written, `--only restore` too.  It is the same snapshot with the
+  nothing written, `--only restore` too.  A text run whose plan has format
+  make the disks anew first may still find it done: an md array made again
+  gives back what it held.  So it asks again before the copy: exit 4, the
+  tree mounted, nothing copied.  It is the same snapshot with the
   same words (`latest` both times), or with one ID the start of the
   other's (8 characters or more), and the same path; one reached through
   a copy of the repository has another ID, so it is another.  Without

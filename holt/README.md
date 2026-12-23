@@ -660,11 +660,11 @@ feature flags, partition and filesystem types, kernel device names, models,
 pool, VG and LV names and the topology stay, and so do names that identify
 no one (installers' default hostnames, labels such as EFI or swap0); the
 command prints both lists.  A repository's name that is one of the report's
-own words (a login `restic`, a folder `partitions`) is replaced only where it
-is that.  A repository's password is `REDACTED` wherever the report has it, or
-a part of it, and in the `command:` line so is what may be one (the value of
-a flag `load` doesn't know), `--no-redact` or not.  Compressed parts of boot
-code (GRUB's core.img) are left as they are.
+own words too (a login `restic`, a folder `partitions`) stays where it is
+that word.  A repository's password is `REDACTED` wherever the report has
+it, or a part of it, and in the `command:` line so is what may be one (the
+value of a flag `load` doesn't know), `--no-redact` or not.  Compressed parts
+of boot code (GRUB's core.img) are left as they are.
 
 The plan in the report is the redacted layout's own, checked against the
 original's: mapped back through the pseudonyms it must be the same, byte for

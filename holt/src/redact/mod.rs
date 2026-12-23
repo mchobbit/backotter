@@ -27,6 +27,7 @@
 
 use crate::json::Value;
 
+pub(crate) mod address;
 mod collect;
 mod passwords;
 mod redactor;
@@ -130,9 +131,12 @@ enum Edge {
     Right,
     /// Not preceded by one (a serial in FreeBSD's DISK-SERIALp2).
     Left,
+    /// A word, but not in a flag's name (`--repo`), nor in that of a
+    /// program of bko-holt's (`restic-bko`).
+    Own,
     /// A word that is a repository's login name where it stands: before
-    /// `@`, between an address's `//` and `:`, or after opendal's
-    /// `OPENDAL_USER` (a command line's or an `env` pair's).
+    /// `@`, between an address's `//` and `:`, after opendal's
+    /// `OPENDAL_USER` (a command line's or an `env` pair's), or `ASKED`.
     Login,
     /// A word that is its server there: after `//` or `@`, or where ssh's
     /// errors name it ("connect to host HOST port 22", "No ED25519 host
@@ -141,12 +145,16 @@ enum Edge {
     Server,
 }
 
+/// Where an archiver and ssh say which server they ask for: the login name
+/// where a password is taken for a port (`https://zelda:12/34@hyrule`).
+const ASKED: [&str; 3] = ["lookup ", "to host ", "hostname "];
+
 impl Edge {
     fn fits(self, b: &[u8], i: usize, len: usize) -> bool {
         let edge = |c: u8| match self {
             Self::Any => false,
-            Self::Word | Self::Right | Self::Left | Self::Login | Self::Server => is_alnum(c),
             Self::Hex => is_hex(c),
+            _ => is_alnum(c),
         };
         let next = b.get(i + len);
         let after = |said: &[&str]| {
@@ -156,6 +164,14 @@ impl Edge {
         (self == Self::Right || i == 0 || !edge(b[i - 1]))
             && (self == Self::Left || b.get(i + len).is_none_or(|&c| !edge(c)))
             && match self {
+                Self::Own => {
+                    let name = |c: &u8| is_alnum(*c) || b"-_".contains(c);
+                    let from = b[..i].iter().rposition(|c| !name(c)).map_or(0, |k| k + 1);
+                    !b[from..].starts_with(b"--")
+                        && !b[..i].ends_with(b"bko-")
+                        && !b[i + len..].starts_with(b"-bko")
+                }
+                Self::Login | Self::Server if after(&ASKED) => true,
                 Self::Login => {
                     next == Some(&b'@')
                         || next == Some(&b':') && after(&["//"])
@@ -169,14 +185,11 @@ impl Edge {
                     after(&[
                         "//",
                         "@",
-                        "to host ",
-                        "hostname ",
                         "known for ",
                         "key for ",
                         "Connection to ",
                         "Timeout, server ",
                         "-R \"",
-                        "lookup ",
                         "valid for ",
                         "valid for name \"",
                         "valid for name \\\"",
@@ -227,8 +240,9 @@ enum Ident {
     /// A repository's login name (`Kind::User`) or server
     /// (`Kind::Hostname`), which is a `Name` too: replaced where it stands
     /// as one (`Edge::Login`, `Edge::Server`) even if it is too short, or
-    /// too common a word, for that.
-    Login(Kind, String),
+    /// too common a word, for that.  One that is a word of bko-holt's own
+    /// is no `Name`; if true, it is replaced wherever `Edge::Own` fits.
+    Login(Kind, String, bool),
     /// A string given to be stripped (report-bug's `--strip-file`): replaced
     /// wherever it appears, as an other identifier.
     Strip(String),

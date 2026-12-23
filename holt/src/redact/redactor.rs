@@ -98,10 +98,10 @@ impl Redactor {
         crate::load::plan::text_repo_redacted_all(&self.text_with(s, true, false)).into_owned()
     }
 
-    /// S with every repository's password hidden, and nothing else: for the
-    /// person at the terminal.
+    /// S with every password hidden, a repository's and a `password=`'s, and
+    /// nothing else: for the person at the terminal.
     pub fn without_passwords(&self, s: &str) -> String {
-        self.passwords.hide_all(s)
+        scrub_secrets_as(&self.passwords.hide_all(s), Values::Text).into_owned()
     }
 
     /// An object key (the topology's are text; EFI variables' hold GUIDs).

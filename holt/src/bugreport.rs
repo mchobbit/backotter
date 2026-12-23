@@ -12,6 +12,7 @@
 
 use crate::json::{Obj, Value};
 use crate::load::{self, Options, Parsed, RUN_DIR};
+use crate::redact::address::{self, Address, addresses};
 use crate::redact::{Collector, Passwords, Redactor};
 use crate::sys::{FakeRunner, Sys};
 use std::process::ExitCode;
@@ -53,8 +54,8 @@ MAC address, repository (its server, with the names in its certificate,
 its login name and folder too), password-file and ssh-key path gets a
 pseudonym (host-1, label2, bc000000-...-0003), the same one everywhere in
 the file, so references still resolve.  A repository's name that is one of
-the report's own words (a login restic, a folder partitions) is replaced
-only where it is that.  Sizes, offsets, feature flags, types and the
+the report's own words too (a login restic, a folder partitions) stays
+where it is that word.  Sizes, offsets, feature flags, types and the
 device topology stay as they are.  It prints what it redacted, what it
 kept, and the file's path.  Read the file before you attach it: it is
 plain text, and a user name that is in no home directory's path (the
@@ -400,12 +401,10 @@ pub fn record_load_run(args: &[String], exit: u8, stderr: &str) {
 /// archiver's words), an address's in ARGS wherever it is (`Passwords`),
 /// over more than one argument too (`joined_addresses`); STDERR's before it
 /// is cut to its last 64 KiB, as a cut could leave a password's start the
-/// redaction no longer sees.  An argument that is a URL is redacted whole
-/// first (`repo_redacted`, as --json's refusal reads it), as an unquoted
-/// word's redaction would stop at a space or a `"` typed in its password.
-/// An address that has a password in one way to read it and none in another
-/// (`https://nas:80/a@b`) stays: the report, which shows it in neither,
-/// needs its server.  ENV_CAP: the archiver
+/// redaction no longer sees.  An argument that is an address is redacted
+/// whole first (`passwords_in`), as an unquoted word's redaction would stop
+/// at a space or a `"` typed in its password, and to the last `@` that may
+/// end that (`https://nas:80/a@b`, `redact::address`).  ENV_CAP: the archiver
 /// thread cap `BKO_ARCHIVER_THREADS` named in the run's environment
 /// (load/archcap.rs), as `archiver_threads_env`, so that report-bug's plan
 /// of the run has it whatever report-bug's own environment says.
@@ -419,12 +418,9 @@ fn load_run_record(
     let known = run_passwords(args);
     let red = |s: &str| known.hide_all(s);
     let red_arg = |a: &String| {
-        let all = addresses(value_in(a));
-        let with = all.iter().filter(|x| x.password.is_some()).count();
-        if with > 0 && with < all.len() {
-            return a.clone();
-        }
-        red(&load::plan::repo_redacted(&known.hide(a)))
+        let mut places = known.places(a);
+        places.extend(passwords_in(a));
+        red(&address::redacted(a, places))
     };
     let err = hide_refused(&red(stderr));
     let err = tail_bytes(&err, 65536);
@@ -808,109 +804,6 @@ fn learn_root(c: &mut Collector, r: &str) -> bool {
     anywhere
 }
 
-/// A repository's address taken apart as it is written, one load or the
-/// archiver refuses too.
-struct Address<'a> {
-    /// Its login name, "" for none.
-    user: &'a str,
-    password: Option<&'a str>,
-    server: &'a str,
-    /// What is between that and the folder (`:PORT`).
-    port: &'a str,
-    folder: &'a str,
-}
-
-/// REPO's address: `[rest:]SCHEME://[USER[:PASSWORD]@]SERVER[:PORT][/FOLDER]`
-/// (its `SCHEME://` or a slash of it may be forgotten), or restic's
-/// `sftp:[USER@]SERVER:FOLDER`; one with an `@` also with nothing before
-/// it (`zelda:PASSWORD@hyrule`).  None for a repository that names no server,
-/// and each way to read one that can be read in more than one: a `/` in a
-/// password (in restic's form, its `:`) ends the server's part too early,
-/// so that an `@` after it is the login's as well as the folder's
-/// (`https://zelda:12/34@hyrule`).  What can't be a port isn't one.
-fn addresses(repo: &str) -> Vec<Address<'_>> {
-    // `rest:https` (or restic's `s3:https`), not `zelda:PASS` with a `://`
-    // in the password.
-    let scheme = |s: &str| {
-        let s = s.to_ascii_lowercase();
-        let of = |(of, s): (&str, &str)| {
-            (of.ends_with("rest") || of.ends_with("s3")) && !s.contains(':')
-        };
-        !s.contains(char::is_whitespace) && s.split_once(':').is_none_or(of)
-    };
-    let url = repo
-        .split_once("://")
-        .filter(|(s, _)| scheme(s))
-        .map(|(_, rest)| rest)
-        .or_else(|| repo.strip_prefix("rest:"));
-    let sftp = repo
-        .strip_prefix("sftp:")
-        .filter(|rest| url.is_none() && !rest.starts_with('/'));
-    // Not a path, nor `vda=...`.
-    let bare = repo.split_once(':').filter(|(user, rest)| {
-        rest.contains('@')
-            && !user.starts_with(['/', '~', '.'])
-            && !user.contains(|c: char| c.is_whitespace() || "='\"".contains(c))
-    });
-    let Some(rest) = url.or(sftp).or(bare.map(|_| repo)) else {
-        return Vec::new();
-    };
-    let rest = ["https:", "http:", "sftp:"]
-        .iter()
-        .find_map(|p| rest.strip_prefix(p))
-        .map_or(rest, |rest| rest.trim_start_matches('/'));
-    let v6 = |s: &str| s.parse::<std::net::Ipv6Addr>().is_ok();
-    // How long the server, with its port, is at the start of S: in restic's
-    // form to the `:`, if it has one, but one of an IPv6 address's own.
-    let server_len = |s: &str| {
-        let from = s.find("]:").map_or(0, |i| i + 1);
-        match s[from..].find(':').filter(|_| sftp.is_some()) {
-            Some(i) => from + i + 1,
-            None => s.find('/').unwrap_or(s.len()),
-        }
-    };
-    // The address with its login before the `@` at AT.
-    let read = |at: Option<usize>| {
-        let (login, rest) = at.map_or(("", rest), |i| (&rest[..i], &rest[i + 1..]));
-        let (server, folder) = rest.split_at(server_len(rest));
-        let (host, port) = match server.strip_prefix('[') {
-            Some(v6) => v6.split_once(']').unwrap_or((v6, "")),
-            None if v6(server) => (server, ""),
-            None => server.split_at(server.rfind(':').unwrap_or(server.len())),
-        };
-        if server.contains('@') || !host.contains(char::is_alphanumeric) {
-            return None;
-        }
-        // One slash before it, however many the address has, and none after.
-        let folder = folder.trim_end_matches('/');
-        let slashes = folder.len() - folder.trim_start_matches('/').len();
-        let (user, password) = login
-            .split_once(':')
-            .map_or((login, None), |(user, password)| (user, Some(password)));
-        Some(Address {
-            user,
-            password,
-            server: host,
-            port,
-            folder: &folder[slashes.saturating_sub(1)..],
-        })
-    };
-    let first = server_len(rest);
-    let mut all: Vec<Address<'_>> = rest[first..]
-        .match_indices('@')
-        .map(|(i, _)| first + i)
-        .filter(|&i| rest[..i].contains(':'))
-        .filter_map(|i| read(Some(i)))
-        .collect();
-    let at = rest[..first].rfind('@');
-    let as_written = read(at);
-    let port = |a: &Address<'_>| a.port.bytes().skip(1).all(|b| b.is_ascii_digit());
-    if all.is_empty() || at.is_some() || as_written.as_ref().is_some_and(port) {
-        all.extend(as_written);
-    }
-    all
-}
-
 /// Whether V is an address by its start; one that isn't, but can be read
 /// as one, may be a password with a `:` and an `@` in it.
 fn is_address(v: &str) -> bool {
@@ -931,7 +824,9 @@ fn flag_parts(a: &str) -> Option<(&str, &str)> {
     }
     let short = !a.starts_with("--") && unknown_flag(&format!("-{}", &a[..end]));
     let (flag, value) = a.split_at(if short { 2 } else { end });
-    Some((flag, value.trim_start_matches(['=', ':'])))
+    // An address may begin with a `:` of its own.
+    let value = value.strip_prefix(':').unwrap_or(value);
+    Some((flag, value.trim_start_matches('=')))
 }
 
 /// What may be an address in A, an argument: A, or a flag's value in it.
@@ -939,11 +834,32 @@ fn value_in(a: &str) -> &str {
     flag_parts(a).map_or(a, |(_, value)| value)
 }
 
+/// Where in A, an argument, a password may be: in each way to read its
+/// address, and as load's refusal and its rule for any text have it.
+fn passwords_in(a: &str) -> Vec<(usize, usize)> {
+    let value = value_in(a);
+    let at = a.len() - value.len();
+    let places = address::passwords(value).into_iter();
+    let places = places.map(|(from, to)| (at + from, at + to));
+    places
+        .chain(address::refused(a))
+        .chain(load::plan::url_passwords(a, false))
+        .collect()
+}
+
 /// The password in an address, read ALL ways, by its login name and server.
 fn learn_passwords(p: &mut Passwords, all: &[Address<'_>]) {
     for a in all {
         if let Some(password) = a.password {
-            p.add(url_forms(a.user), server_forms(a.server), a.port, password);
+            let mut add = |password: &str, part| {
+                let (users, hosts) = (url_forms(a.user), server_forms(a.server));
+                p.add(users, hosts, a.port, &url_forms(password), part);
+            };
+            add(password, false);
+            let hidden = (password == "REDACTED").then_some(password);
+            if let Some(part) = hidden.or_else(|| address::taken_for_server(password)) {
+                add(part, true);
+            }
         }
     }
 }
@@ -952,9 +868,9 @@ fn learn_passwords(p: &mut Passwords, all: &[Address<'_>]) {
 fn run_passwords(args: &[String]) -> Passwords {
     fn add(p: &mut Passwords, args: &[String]) {
         for a in args {
-            learn_passwords(p, &addresses(value_in(a)));
-            if let Some(words) = command_words(a) {
-                add(p, &words);
+            match command_words(a) {
+                Some(words) => add(p, &words),
+                None => learn_passwords(p, &addresses(value_in(a))),
             }
         }
         for (first, last) in split_addresses(args) {
@@ -971,11 +887,10 @@ fn run_passwords(args: &[String]) -> Passwords {
 /// password, no quotes around it: its first argument, and its last, which
 /// has the `@`.
 fn split_addresses(args: &[String]) -> Vec<(usize, usize)> {
+    // It has a password as soon as an `@` follows.
     let begins = |a: &String| {
-        !a.contains('@')
-            && addresses(value_in(a))
-                .iter()
-                .any(|a| a.port.starts_with(':'))
+        let whole = format!("{}@x:", value_in(a));
+        !a.contains('@') && addresses(&whole).iter().any(|a| a.password.is_some())
     };
     let flag = |a: &&String| flag_parts(a).is_some_and(|(flag, _)| !unknown_flag(flag));
     (0..args.len())
@@ -994,9 +909,11 @@ fn joined_addresses(args: &[String]) -> Vec<String> {
     let mut args = args.to_vec();
     for (first, last) in split_addresses(&args) {
         let whole = args[first..=last].join(" ");
-        args[first] = run_passwords(std::slice::from_ref(&whole))
-            .hide(&whole)
-            .into_owned();
+        let places = passwords_in(&whole);
+        if places.is_empty() {
+            continue;
+        }
+        args[first] = address::redacted(&whole, places).into_owned();
         args[first + 1..=last].fill("REDACTED".into());
     }
     args
@@ -1019,7 +936,10 @@ fn unknown_flag(f: &str) -> bool {
 /// `"$args"`): it has one of load's flags in it, and not only its first
 /// word with a value (`--password-file=/root/my file`).
 fn command_words(a: &str) -> Option<Vec<String>> {
-    if !a.contains(char::is_whitespace) || !addresses(value_in(a)).is_empty() {
+    // `--repo ADDRESS ...`, not an address with a space in it.
+    let line = flag_parts(a)
+        .is_some_and(|(flag, with)| with.starts_with(char::is_whitespace) && !unknown_flag(flag));
+    if !a.contains(char::is_whitespace) || !line && !addresses(value_in(a)).is_empty() {
         return None;
     }
     let words = crate::boot::shell_words(&a.replace('\n', " "));
@@ -1185,20 +1105,28 @@ fn learn_repo(c: &mut Collector, repo: &str) {
     let hidden = c.passwords().hide_all(repo);
     c.learn_secret(&hidden);
     if let [a] = all.as_slice() {
-        learn_address(c, a);
+        learn_address(c, a, repo);
     } else {
         for a in &all {
-            c.learn_unlisted(|c| learn_address(c, a));
+            c.learn_unlisted(|c| learn_address(c, a, repo));
         }
     }
 }
 
-/// The names in a repository's address A.
-fn learn_address(c: &mut Collector, a: &Address<'_>) {
+/// The names in A, one way to read the address of a repository REPO: those
+/// of one crate::sftp reads so are in the plan's and the log's archiver
+/// steps too (`learn_login`).
+fn learn_address(c: &mut Collector, a: &Address<'_>, repo: &str) {
+    let sftp = crate::sftp::parse(repo).and_then(Result::ok);
+    let sftp = sftp.is_some_and(|s| s.host == a.server);
     let hosts = server_forms(a.server);
     for h in &hosts {
         for u in url_forms(a.user) {
-            c.learn_login(Some(&u), Some(h));
+            if sftp {
+                c.learn_login(Some(&u), Some(h));
+            } else {
+                c.learn_address_login(Some(&u), Some(h));
+            }
         }
     }
     for f in url_forms(a.folder).iter().filter(|f| !f.is_empty()) {
@@ -1252,7 +1180,7 @@ fn learn_flag(c: &mut Collector, flag: &str, value: &str) {
 fn learn_args(c: &mut Collector, args: &[String]) {
     let split = split_addresses(args);
     for &(first, last) in &split {
-        learn_repo(c, value_in(&args[first..=last].join(" ")));
+        c.learn_unlisted(|c| learn_repo(c, value_in(&args[first..=last].join(" "))));
     }
     let mut before = "";
     for (i, a) in args.iter().enumerate() {
@@ -1265,7 +1193,7 @@ fn learn_args(c: &mut Collector, args: &[String]) {
         }
         if let Some(words) = command_words(a) {
             if !unknown_flag(flag) {
-                learn_args(c, &words);
+                c.learn_unlisted(|c| learn_args(c, &words));
             }
             continue;
         }
@@ -1274,9 +1202,7 @@ fn learn_args(c: &mut Collector, args: &[String]) {
             if v.starts_with('-') {
                 continue;
             }
-            if is_address(v) {
-                learn_repo(c, v);
-            } else if !addresses(v).is_empty() {
+            if !addresses(v).is_empty() {
                 c.learn_unlisted(|c| learn_repo(c, v));
             } else if f == "--key-file" || KEY_PATH_FLAGS.contains(&f) {
                 let file = v.split_once('=').map_or(v, |(_, file)| file);
@@ -1318,7 +1244,7 @@ fn learn_certificates(c: &mut Collector, text: &str) {
         let n = n.strip_prefix("*.").unwrap_or(n);
         let loopback = n.parse::<std::net::IpAddr>().is_ok_and(|a| a.is_loopback());
         if !loopback && !n.contains(char::is_whitespace) {
-            c.learn_login(None, Some(n));
+            c.learn_address_login(None, Some(n));
         }
     }
 }
@@ -1514,7 +1440,12 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
         c.learn(v);
     }
     if let Some(r) = &run {
-        learn_args(&mut c, &r.args);
+        if load::parse_args(&r.args).is_ok() {
+            learn_args(&mut c, &r.args);
+        } else {
+            // What load refuses may be a password: never listed.
+            c.learn_unlisted(|c| learn_args(c, &r.args));
+        }
     }
     for t in &run_text {
         let t = c.passwords().hide_all(t);
@@ -3337,6 +3268,234 @@ mod tests {
                 }
             }
         }
+        // One in a query, which the summary has with the folder.
+        let repo = "rest:https://hyrule/castle?user=zelda&password=Tr1f@0rce";
+        for given in [false, true] {
+            let txt = all_said(&ways_to_give(repo)[0], repo, given, false);
+            let has = |l: &&str| l.contains("Tr1f") || l.contains("0rce");
+            left.extend(txt.lines().filter(has).map(str::to_string));
+        }
+        assert!(left.is_empty(), "{}", left.join("\n"));
+    }
+
+    /// Each address below with no password and with each a person may have
+    /// (second review of QA 30): its two words are `Tr1f` and `0rce`.
+    fn addresses_with_passwords() -> Vec<String> {
+        let mut all = Vec::new();
+        for address in [
+            "rest:https://zelda:PW@hyrule.example.org:8000/castle",
+            "rest:http://zelda:PW@hyrule/castle/backup",
+            "rest:zelda:PW@hyrule:8000/castle",
+            "https://zelda:PW@hyrule:8000/castle",
+            "sftp://zelda:PW@hyrule/srv/castle",
+            "sftp:zelda:PW@hyrule:srv/castle",
+            "s3:https://zelda:PW@hyrule/castle",
+            "REST:HTTPS://zelda:PW@HYRULE.example.org/castle",
+            "ftp://zelda:PW@hyrule/castle",
+            "res:https://zelda:PW@hyrule/castle",
+            "restic:https://zelda:PW@hyrule/castle",
+            "rest::https://zelda:PW@hyrule/castle",
+            "rest: https://zelda:PW@hyrule/castle",
+            "webdav:https://zelda:PW@hyrule/castle",
+        ] {
+            all.push(address.replace(":PW@", "@"));
+            for between in [
+                "", " ", "\"", "'", "/", "#", "?", "@", ":", "%2F", "%", "\\", "\n", "\t", "ä",
+                "`", "$", ",", "&pass=", " ://", "@x/ ",
+            ] {
+                all.push(address.replace("PW", &format!("Tr1f{between}0rce")));
+            }
+        }
+        all
+    }
+
+    /// The ways to give load the repository REPO, three of them mistyped.
+    fn ways_to_give(repo: &str) -> [Vec<String>; 4] {
+        let args = |given: &[&str]| {
+            let mut args = s(&["/srv/l/layout.json", "--map", "vda=vdb"]);
+            args.extend(s(given));
+            args
+        };
+        [
+            args(&["--repo", repo, "--password-file", "/root/malon.pw"]),
+            args(&[&format!("--repo={repo}"), "--password-file=/root/malon.pw"]),
+            args(&["--repositry", repo, "--password-file", "/root/malon.pw"]),
+            args(&["-r", repo, "--password-file", "/root/malon.pw"]),
+        ]
+    }
+
+    /// TEXT as it was before QA 30 (a7a891b1d): the password of each URL in
+    /// it `REDACTED` from its first `:` to its last `@`, before a `/`, a
+    /// line's end or one of CLOSES.
+    fn hidden_before(text: &str, closes: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some((before, url)) = rest.split_once("://") {
+            let end = url.find(|c| "/\n".contains(c) || closes.contains(c));
+            let login = url[..end.unwrap_or(url.len())].rfind('@').unwrap_or(0);
+            let from = url[..login].find(':').map_or(login, |k| k + 1);
+            let password = if from < login { "REDACTED" } else { "" };
+            out += &[before, "://", &url[..from], password].concat();
+            rest = &url[login..];
+        }
+        out + rest
+    }
+
+    /// Load's output and a run's record never show more of an address's
+    /// password than before QA 30, nor less of its login name, server, port
+    /// and folder; the record shows none of the password.
+    #[test]
+    fn an_address_is_shown_as_before_or_better() {
+        let mut left = Vec::new();
+        let mut compare = |what: &str, old: &str, new: &str| {
+            let n = |t: &str, x: &str| t.matches(x).count();
+            for x in ["Tr1f", "0rce"] {
+                if n(new, x) > n(old, x) {
+                    left.push(format!("{what}: {x} in {new}"));
+                }
+            }
+            for x in ["zelda", "yrule", "YRULE", "8000", "castle"] {
+                if n(new, x) < n(old, x) {
+                    left.push(format!("{what}: no {x} in {new}"));
+                }
+            }
+        };
+        let word = " \t\"";
+        let mut all = addresses_with_passwords();
+        // The scheme once more.
+        all.push("rest:https://zelda:Tr1f 0rce@https://hyrule/castle".into());
+        for repo in all {
+            // Quotes were seen only at the start of the URL's own word.
+            let quoted = if repo.starts_with("rest: ") { word } else { "" };
+            for (t, closes) in [
+                (&format!("{repo:?}"), quoted),
+                (&load::shell_quote(&repo), quoted),
+                (&repo, word),
+                (&format!("no config at `{repo}`, is it there?"), word),
+            ] {
+                let old = hidden_before(t, closes);
+                compare("load's output", &old, &load::plan::text_repo_redacted(t));
+            }
+            for args in ways_to_give(&repo) {
+                let said = format!("Fatal: {repo:?}: no\nnone at `{repo}`\n");
+                let v = load_run_record(&args, 1, &said, "/", None);
+                for (a, new) in args.iter().zip(v.arr_at(&["args"])) {
+                    let new = new.as_str().unwrap();
+                    compare("the record", &hidden_before(a, ""), new);
+                    assert!(!new.contains("Tr1f") && !new.contains("0rce"), "{new}");
+                }
+                let new = v.get("stderr").and_then(Value::as_str).unwrap();
+                compare("the record", &hidden_before(&said, word), new);
+                assert!(!new.contains("Tr1f") && !new.contains("0rce"), "{new}");
+            }
+        }
+        assert!(left.is_empty(), "{}", left.join("\n"));
+        // An `@` after what may be a port, or before the `://`
+        // (`redact::address`).
+        for (repo, output, record) in [
+            (":Tr1f0rce@hyrule", None, Some(":REDACTED@hyrule")),
+            (
+                "rest:https://zelda malon:@hyrule/castle",
+                None,
+                Some("rest:https://zelda malon:REDACTED@hyrule/castle"),
+            ),
+            (
+                "://zelda:Tr1f0rce@hyrule/castle",
+                Some("://zelda:REDACTED@hyrule/castle"),
+                Some("://zelda:REDACTED@hyrule/castle"),
+            ),
+            (
+                "me@rest:https://zelda:Tr1f@hyrule'0rce@hyrule/castle",
+                Some("me@rest:https://zelda:REDACTED@hyrule/castle"),
+                Some("me@rest:REDACTED@hyrule/castle"),
+            ),
+            ("rest:https://nas:80OO/castle", None, None),
+            ("sftp:nas:/srv/me@home", None, None),
+            ("rest:http://[fd00::7]:80/me@home", None, None),
+            (
+                "rest:https://nas:80/me@home",
+                None,
+                Some("rest:https://nas:REDACTED@home"),
+            ),
+            (
+                "rest:https://nas:80OO/me@home",
+                Some("rest:https://nas:REDACTED@home"),
+                Some("rest:https://nas:REDACTED@home"),
+            ),
+        ] {
+            let shown = load::plan::text_repo_redacted(repo);
+            assert_eq!(shown, output.unwrap_or(repo));
+            let record = record.unwrap_or(repo);
+            let with_flag = |repo: &str| s(&[&format!("--repo={repo}")]);
+            for (args, want) in [
+                (s(&["--repo", repo]), s(&["--repo", record])),
+                (with_flag(repo), with_flag(record)),
+            ] {
+                let v = load_run_record(&args, 1, repo, "/", None);
+                let args = v.arr_at(&["args"]).iter().filter_map(Value::as_str);
+                assert_eq!(args.collect::<Vec<_>>(), want);
+                assert_eq!(v.get("stderr").and_then(Value::as_str), Some(record));
+            }
+            let shown = all_said(&s(&["--repo", repo]), "", false, true);
+            assert!(shown.contains(record), "{shown}");
+        }
+    }
+
+    /// The reports on the same addresses, of a recorded run and of one
+    /// given: no word of the password, the login name, the server, the
+    /// folder and the password file is in them, and all that the run said
+    /// besides is, where the login name is the server's too as well.
+    #[test]
+    fn nothing_but_an_address_is_gone_from_a_report() {
+        let mut repos = addresses_with_passwords();
+        for server in ["zelda", "zelda:8000", "zelda.example.org:8000"] {
+            repos.push(format!("rest:https://zelda:Tr1f0rce@{server}/castle"));
+        }
+        // An empty one, and a login name in two words.
+        repos.push("rest:https://zelda malon:@hyrule.example.org:8000/castle".into());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let left = std::sync::Mutex::new(Vec::new());
+        let check = |repo: &str, args: &[String], given: bool| {
+            let a = addresses(repo).pop().unwrap();
+            let said = format!(
+                "Fatal: parse {repo:?}: no such thing\nGet \"https://{0}{1}{2}/config\": refused\n\
+                 ssh: connect to host {0} port 22: timed out\nis there a repository at `{repo}`?\n\
+                 rustic-bko --repository {3} snapshots\n",
+                a.server,
+                a.port,
+                a.folder.replace(' ', "%20"),
+                load::shell_quote(repo)
+            );
+            let txt = report_on(args, said.as_bytes(), given.then_some(&[])).text;
+            let gone = ["Tr1f", "0rce", "zelda", "yrule", "YRULE", "castle", "malon"];
+            let status = if given { "" } else { "exit status: 1\n" };
+            let kept = [
+                "no such thing",
+                "refused",
+                "timed out",
+                "is there a repository at",
+                status,
+            ];
+            let wrong = gone.iter().filter(|x| txt.contains(**x));
+            let wrong = wrong.chain(kept.iter().filter(|x| !txt.contains(**x)));
+            let wrong = wrong.map(|x| format!("{args:?}, given {given}: {x:?}"));
+            left.lock().unwrap().extend(wrong);
+        };
+        std::thread::scope(|sc| {
+            for _ in 0..8 {
+                sc.spawn(|| {
+                    while let Some(repo) =
+                        repos.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                    {
+                        for args in ways_to_give(repo) {
+                            check(repo, &args, false);
+                            check(repo, &args, true);
+                        }
+                    }
+                });
+            }
+        });
+        let left: Vec<String> = left.into_inner().unwrap();
         assert!(left.is_empty(), "{}", left.join("\n"));
     }
 
@@ -3382,6 +3541,7 @@ mod tests {
             "/srv/l/layout.json --repo rest:https://zelda:Tr1f 0rce w1sdom@hyrule/castle --map vda=vdb",
             "--repo=rest:https://zelda:Tr1f/x 0rce@hyrule/castle /srv/l/layout.json --map vda=vdb",
             "--map vda=vdb --repo sftp://zelda:73915248 0rce@hyrule/castle /srv/l/layout.json",
+            "/srv/l/layout.json --repo zelda:Tr1f 0rce@hyrule:castle --map vda=vdb",
         ] {
             let split: Vec<String> = line.split(' ').map(str::to_string).collect();
             for args in [split, s(&[line])] {
@@ -3404,6 +3564,11 @@ mod tests {
                 }
             }
         }
+        // A folder has the `@`: as given.
+        let args = s(&["--repo", "sftp:nas:/srv/my", "dir@home"]);
+        let record = load_run_record(&args, 1, "", "/", None);
+        let record = record.arr_at(&["args"]).iter().filter_map(Value::as_str);
+        assert_eq!(record.collect::<Vec<_>>(), args);
     }
 
     /// The value of a flag load doesn't know, or a second layout file, may
@@ -3516,6 +3681,23 @@ mod tests {
                 assert!(txt.contains(x), "{args:?}: no {x} in:\n{txt}");
             }
         }
+    }
+
+    /// An sftp login name of these is still replaced wherever it is a word
+    /// by itself, from a log alone (second review of QA 30).
+    #[test]
+    fn an_sftp_login_that_is_an_own_word_is_replaced() {
+        let log = "OPENDAL_USER=restic restic-bko --repo opendal:sftp ls\n\
+                   sshd: 3 more authentication failures for restic\n";
+        let mut c = Collector::new();
+        c.own_words(USAGE);
+        c.own_words(load::USAGE);
+        learn_text_flags(&mut c, log);
+        assert_eq!(
+            c.seal().text(log),
+            "OPENDAL_USER=user1 restic-bko --repo REDACTED1 ls\n\
+             sshd: 3 more authentication failures for user1\n"
+        );
     }
 
     /// `--FLAG=VALUE` in a file's text or its argument lists teaches what

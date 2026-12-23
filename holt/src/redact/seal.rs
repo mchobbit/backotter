@@ -381,7 +381,7 @@ impl Sealer {
                 Ident::Name(k, s) => self.name(k, &s, "name"),
                 Ident::Path(k, p) => self.path(k, &p),
                 Ident::Keyed(k, v, forms) => self.keyed(k, &v, &forms),
-                Ident::Login(k, n) => self.login(k, &n),
+                Ident::Login(k, n, anywhere) => self.login(k, &n, anywhere),
                 Ident::Strip(t) => self.strip(&t),
             }
         }

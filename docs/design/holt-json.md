@@ -1935,11 +1935,16 @@ in the environment, in a document or in an event.  Only their paths do.
    So is one with a `/`, `#` or `?` in it, where a URL's server part
    ends, and its start where Go says what is wrong with it (`invalid
    port ":…" after host`, `invalid URL escape "%…"`; review of QA 30).
-   An argument that is a URL is redacted whole in `last-load.json`, as is
-   one in several arguments (a password with a space, no quotes around
-   it); only one that may have no password (`https://nas:80/a@b`: a
-   server, its port and a folder) is as given there, for report-bug,
-   which hides it.
+   A mistyped port with no `@` after it is no password, and stays
+   (`https://nas:80OO/castle`).  An argument that is an address, however
+   mistyped (`res:https://`), is redacted whole in `last-load.json`, as
+   is one in several arguments (a password with a space, no quotes around
+   it): to the last `@` that may end its password, in `https://nas:80/a@b`
+   too, which may be a server, its port and a folder, and which load's
+   output has as given.  So is, in the archiver's errors there, what it
+   took for the server and the folder of a password with an `@` and then
+   a `/` in it (`lookup ss: no such host` for `p@ss/w0rd`).  The whole
+   rule is in one place, `redact/address.rs`.
    The plan text mode prints still shows `--repo` as
    given: it is the user's own command line, to run by hand.
 10. **Core dumps:** under `--json` bko-holt sets `RLIMIT_CORE` to 0 for
@@ -3066,8 +3071,11 @@ once.
   name, that is a word of bko-holt's help or of the dump's is replaced
   only where it stands as that (`restic@`, `//repo.`, `'storage'`,
   `--ssh-key disk`; review of QA 30): `restic-bko`, `--repo` and the JSON
-  keys stay.  The names a certificate error lists (`valid for A, not B`)
-  are hostnames, the server's own.
+  keys stay.  Those three do too for an sftp repository's login name and
+  server, a log's `OPENDAL_USER=restic` among them, which are replaced
+  wherever else they are a word (`authentication failures for restic`).
+  The names a certificate error lists (`valid for A, not B`) are
+  hostnames, the server's own.
 
 ## What each screen needs, and where it comes from
 

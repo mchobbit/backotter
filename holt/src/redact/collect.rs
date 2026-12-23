@@ -107,7 +107,7 @@ impl Collector {
             if let Ident::Name(_, s)
             | Ident::Path(_, s)
             | Ident::Keyed(_, s, _)
-            | Ident::Login(_, s) = id
+            | Ident::Login(_, s, _) = id
             {
                 self.unlisted.insert(s.clone());
             }
@@ -138,37 +138,49 @@ impl Collector {
         self.add(Ident::Keyed(Kind::Secret, value.to_string(), forms));
     }
 
-    /// A repository's server HOST and login name USER (crate::sftp:
+    /// An sftp repository's server HOST and login name USER (crate::sftp:
     /// opendal's `OPENDAL_ENDPOINT` and `OPENDAL_USER` say them apart from
     /// the address): a hostname and a user name, as a dump's are, and one
-    /// too short to be replaced as a word, or one of bko-holt's own, is
-    /// where it stands as one (`Ident::Login`).  An IP address is a secret
-    /// (no short name); root is kept.
+    /// too short to be replaced as a word is where it stands as one
+    /// (`Ident::Login`).  An IP address is a secret (no short name); root
+    /// is kept.
     pub fn learn_login(&mut self, user: Option<&str>, host: Option<&str>) {
+        self.logins(user, host, true);
+    }
+
+    /// `learn_login` for another repository's address, which nothing but
+    /// the address says: one that is a word of bko-holt's own too is
+    /// replaced only where it stands as one (`https://restic@home/`).
+    pub fn learn_address_login(&mut self, user: Option<&str>, host: Option<&str>) {
+        self.logins(user, host, false);
+    }
+
+    fn logins(&mut self, user: Option<&str>, host: Option<&str>, anywhere: bool) {
         if let Some(h) = host.map(str::trim).filter(|h| !h.is_empty()) {
             if h.contains(':') || h.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
                 self.learn_secret(h);
             } else {
-                self.login(Kind::Hostname, h);
+                self.login(Kind::Hostname, h, anywhere);
                 if let Some((short, _)) = h.split_once('.') {
-                    self.login(Kind::Hostname, short);
+                    self.login(Kind::Hostname, short, anywhere);
                 }
             }
         }
         if let Some(u) = user.map(str::trim).filter(|u| !u.is_empty() && *u != "root") {
-            self.login(Kind::User, u);
+            self.login(Kind::User, u, anywhere);
         }
     }
 
-    fn login(&mut self, kind: Kind, name: &str) {
+    fn login(&mut self, kind: Kind, name: &str, anywhere: bool) {
         self.see_text(name);
         let l = name.to_ascii_lowercase();
         // One kept wherever it is (`Sealer::run`) is kept there too.
         let kept = self.os_words.contains(&l) || GENERIC_HOSTS.contains(&l.as_str());
-        if kept || !self.own.contains(&l) {
+        let own = self.own.contains(&l);
+        if kept || !own {
             self.add(Ident::Name(kind, name.to_string()));
         }
-        self.add(Ident::Login(kind, name.to_string()));
+        self.add(Ident::Login(kind, name.to_string(), own && anywhere));
     }
 
     /// A key file named on the command line (--key-file NAME=FILE).

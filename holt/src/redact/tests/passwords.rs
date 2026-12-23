@@ -5,7 +5,13 @@ use super::*;
 fn hidden(password: &str, t: &str) -> String {
     let mut p = Passwords::default();
     let name = |n: &str| vec![n.to_string()];
-    p.add(name("zelda"), name("hyrule"), ":8000", password);
+    p.add(
+        name("zelda"),
+        name("hyrule"),
+        ":8000",
+        &name(password),
+        false,
+    );
     p.hide_all(t)
 }
 
@@ -39,6 +45,55 @@ fn a_repositorys_password_where_it_stands() {
         assert_eq!(hidden("Tr1f/0r ce", t), want);
         assert_eq!(hidden("Tr1f/0r ce", want), want);
     }
+    // All of it where it stands as it is, or quoted, though a part of it
+    // looks like its end; one that isn't known, with a `://` in it too.
+    let password = "Tr1f@hyrule/x \"0r\nce";
+    let t = format!("https://zelda:{password}@hyrule/x");
+    for t in [
+        t.clone(),
+        format!("{t:?}"),
+        format!("{:?}", format!("{t:?}")),
+    ] {
+        let left = hidden(password, &t);
+        assert!(left.contains("zelda:REDACTED@hyrule/x"), "{left}");
+        assert!(!left.contains("0r") && !left.contains("ce"), "{left}");
+    }
+    assert_eq!(
+        hidden(
+            "REDACTED",
+            "at zelda:Tr1f ://0rce@hyrule, zelda: https://x@hyrule"
+        ),
+        "at zelda:REDACTED@hyrule, zelda: https://x@hyrule"
+    );
+}
+
+/// An archiver that reads `p@ss/w0rd` as the password `p`, the server `ss`
+/// and a folder names those: hidden too, but the server's name alone only
+/// where the password is known.  Another address with an `@` stays.
+#[test]
+fn a_part_of_a_password_as_the_server() {
+    let hidden = |part: &str, t: &str| {
+        let mut p = Passwords::default();
+        let name = |n: &str| vec![n.to_string()];
+        p.add(name("zelda"), name("hyrule"), "", &name(part), true);
+        p.hide_all(t)
+    };
+    let get = |url: &str, server: &str| {
+        format!(
+            "Get \"https://{url}@hyrule/castle/config\": dial tcp: lookup {server} no such host"
+        )
+    };
+    let said = get("ss/w0rd", "ss:");
+    assert_eq!(hidden("ss/w0rd", &said), get("REDACTED", "REDACTED"));
+    assert_eq!(hidden("REDACTED", &said), get("REDACTED", "ss:"));
+    for t in [
+        "https://zelda@hyrule/castle, https://epona@hyrule/castle: no",
+        "https://hyrule/a@b, sftp://zelda@hyrule:22/a@b lookup hyrule: no",
+        "https://zelda:REDACTED@hyrule/castle",
+    ] {
+        assert_eq!(hidden("ss/w0rd", t), t);
+        assert_eq!(hidden("REDACTED", t), t);
+    }
 }
 
 /// Digits, up to where a URL's server ends, were a port to the archiver
@@ -65,7 +120,8 @@ fn a_passwords_digits_as_a_port() {
     // Of an email address, the server is what is after its `@`.
     let mut p = Passwords::default();
     let name = |n: &str| vec![n.to_string()];
-    p.add(name("zelda@lake"), name("hyrule"), "", "Tr1f:8131/0rce");
+    let password = name("Tr1f:8131/0rce");
+    p.add(name("zelda@lake"), name("hyrule"), "", &password, false);
     assert_eq!(
         p.hide_all("lookup lake:Tr1f: no"),
         "lookup lake:REDACTED no"

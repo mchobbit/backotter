@@ -670,7 +670,7 @@ pub(crate) fn open_repository(
         Repo::Rest(u) => HoltRepo::Arg(u.clone()),
         Repo::RestLogin(_) => HoltRepo::RestUrl(st.dir.join(state::REST_URL)),
     };
-    let cache = if dry {
+    let cache = if dry || opening == Opening::Check {
         Cache::None
     } else {
         ensure_cache(&paths.cache).map_err(|e| failed("cache", e))?;
@@ -1110,7 +1110,11 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     stopped(h)?;
     // 11. Read-back.
     let host = host_of(&layout, &st.install_id);
-    readback(h, &st, &mut opened, &host, &doc_text, &headers, rep)?;
+    // The drive's or server's own files, never this machine's copies.
+    let cache = opened.r.use_cache(Cache::None);
+    let read = readback(h, &st, &mut opened, &host, &doc_text, &headers, rep);
+    opened.r.use_cache(cache);
+    read?;
     // 12. Result.
     let id = rep
         .id
@@ -2212,7 +2216,10 @@ fn holt_call(
     rep: &mut Report,
 ) -> Result<(), Stop> {
     let shown = format!("bko-holt {}", args.first().map_or("", String::as_str));
-    let out = crate::tool::run_stoppable(holt, args, std::time::Duration::from_secs(3600), stop)
+    // rustic-bko's own switch, which bko-holt hands on.
+    let env = [("RUSTIC_NO_CACHE", "true")];
+    let hour = std::time::Duration::from_secs(3600);
+    let out = crate::tool::run_stoppable(holt, args, &env, hour, stop)
         .map_err(|e| unchecked(rep, "readback_failed", format!("{shown}: {e}")))?;
     if !out.ok() {
         let mut why = out.why(&shown);

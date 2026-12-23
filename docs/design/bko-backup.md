@@ -2051,7 +2051,23 @@ this spec left it open:
   has no HTTP or TLS of its own and the machine may have no Python.
 - Cache: `/var/cache/backotter/rustic` (rustic's `--cache-dir`), its
   contents excluded from the backup (the folder kept), so a daily run
-  doesn't read every pack's index again.  Said at setup.
+  doesn't read every pack's index again.  Said at setup.  The checks
+  never use it: every rustic-bko `check`, a run's whole read-back (step
+  11; bko-holt's calls by `RUSTIC_NO_CACHE=true`), `check` and `check
+  --repair` read the drive's or server's own files.  With it a check
+  compared this machine's copy of an index or snapshot file with itself,
+  and one gone bad after it was cached was first met by the rescue
+  stick, which has no cache.  Such a file now fails the run or the check
+  (exit 1, named).  It is no pack, so nothing is marked damaged, and
+  `check --repair` can't mend it.
+  What this costs on a REST server: each call of the read-back (the
+  check, a `dump` of system.json and of each LUKS2 header, bko-holt's
+  reads of the same) fetches every index file again, tens of megabytes
+  for some hundred gigabytes backed up; and the check asks for the trees
+  of the new snapshot and of C one by one, a small request a folder,
+  which a slow line's delay makes long.  With the cache it fetched every
+  tree pack this machine had cached instead, to compare them.  The
+  backup itself, tags, forget and prune fetch what they did.
 
 *Built (BB4, backup/src/store.rs; nothing calls it until BB6's step 15).*
 Where this spec left it open:

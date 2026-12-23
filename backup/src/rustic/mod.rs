@@ -4,7 +4,8 @@
 //!
 //! - Every call gets the empty `-P` profile (made here, in the run's
 //!   private directory), `--no-progress`, the password file and the
-//!   cache (`--cache-dir`, or `--no-cache`).
+//!   cache (`--cache-dir`, or `--no-cache`: every `check`, which with a
+//!   cache would compare it with itself).
 //! - The repository goes in `RUSTIC_REPOSITORY`, never on argv (no `-r`),
 //!   so a REST login's URL, password included, stays out of `ps`; the
 //!   login's password is filtered out of rustic-bko's standard error
@@ -411,6 +412,12 @@ impl Rustic {
         }
     }
 
+    /// The cache the calls use from now on (`check` uses none); the one
+    /// they used.
+    pub fn use_cache(&mut self, cache: Cache) -> Cache {
+        std::mem::replace(&mut self.globals.cache, cache)
+    }
+
     pub fn repo(&self) -> &Repo {
         &self.repo
     }
@@ -438,7 +445,15 @@ impl Rustic {
     /// The globals can't be given, or the whole holds a word of
     /// `argv::NEVER`.
     pub fn argv(&self, args: &[String]) -> Result<Vec<String>, String> {
-        let mut a = self.globals.args()?;
+        let mut a = if args.first().is_some_and(|c| c == "check") {
+            let none = argv::Globals {
+                cache: Cache::None,
+                ..self.globals.clone()
+            };
+            none.args()?
+        } else {
+            self.globals.args()?
+        };
         a.extend(args.iter().cloned());
         if let Some(bad) = argv::forbidden(&a) {
             return Err(format!("{bad:?} never goes on rustic-bko's command line"));
@@ -1115,6 +1130,25 @@ mod tests {
         assert!(argv.contains(&"--no-progress".to_string()));
         assert!(!argv.iter().any(|a| a.contains("/mnt/t/repo")));
         assert!(r.argv(&["-r".into(), "/x".into()]).is_err());
+    }
+
+    /// A check never reads this machine's cache; the other calls do, until
+    /// it is taken away.
+    #[test]
+    fn whose_files_are_read() {
+        let t = bko_holt::testutil::TempDir::new("bkob-rustic");
+        let mut r = driver(&t, Repo::rest("rest:http://nas/r").unwrap());
+        let cached = |r: &Rustic, c: &str| {
+            let argv = r.argv(&[c.into()]).unwrap();
+            let dir = argv.contains(&"--cache-dir".to_string());
+            assert_ne!(dir, argv.contains(&"--no-cache".to_string()));
+            dir
+        };
+        assert!(cached(&r, "backup") && cached(&r, "dump") && !cached(&r, "check"));
+        let was = r.use_cache(Cache::None);
+        assert!(!cached(&r, "backup") && !cached(&r, "dump"));
+        r.use_cache(was);
+        assert!(cached(&r, "backup"));
     }
 
     #[test]

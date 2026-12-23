@@ -57,11 +57,12 @@ impl Out {
 ///
 /// It couldn't be started.
 pub fn run(exe: &Path, args: &[String], timeout: Duration) -> Result<Out, String> {
-    run_stoppable(exe, args, timeout, None)
+    run_stoppable(exe, args, &[], timeout, None)
 }
 
-/// `run`, stopped too when STOP is set (the run's SIGTERM, SIGINT or
-/// SIGHUP): the child is stopped as a timeout stops it.
+/// `run`, MORE added to its environment, stopped too when STOP is set (the
+/// run's SIGTERM, SIGINT or SIGHUP): the child is stopped as a timeout
+/// stops it.
 ///
 /// # Errors
 ///
@@ -69,10 +70,11 @@ pub fn run(exe: &Path, args: &[String], timeout: Duration) -> Result<Out, String
 pub fn run_stoppable(
     exe: &Path,
     args: &[String],
+    more: &[(&str, &str)],
     timeout: Duration,
     stop: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<Out, String> {
-    run_with(exe, args, timeout, stop, true)
+    run_with(exe, args, more, timeout, stop, true)
 }
 
 /// `system`, stopped only by a SIGTERM at TIMEOUT and then waited for,
@@ -85,20 +87,25 @@ pub fn run_stoppable(
 pub fn system_term_only(name: &str, args: &[&str], timeout: Duration) -> Result<Out, String> {
     let exe = which(name).ok_or_else(|| format!("{name} isn't installed (in {PATH})"))?;
     let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
-    run_with(&exe, &args, timeout, None, false)
+    run_with(&exe, &args, &[], timeout, None, false)
 }
 
 fn run_with(
     exe: &Path,
     args: &[String],
+    more: &[(&str, &str)],
     timeout: Duration,
     stop: Option<&std::sync::atomic::AtomicBool>,
     kill: bool,
 ) -> Result<Out, String> {
-    let env = vec![
+    let mut env = vec![
         ("PATH".to_string(), PATH.to_string()),
         ("LC_ALL".to_string(), "C".to_string()),
     ];
+    env.extend(
+        more.iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string())),
+    );
     let redactor = Redactor::new();
     let ran = exec::run(
         &Call {

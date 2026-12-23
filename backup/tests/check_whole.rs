@@ -8,7 +8,8 @@
 //!
 //! A bad sector under an old data pack: damage, and `check --repair` takes
 //! the pack out; one more that can't be read for another reason: no repair;
-//! the newest backup's own packs lost: the repair works all the same;
+//! the newest backup's own packs lost: the repair works all the same; an
+//! index or snapshot file gone bad after this machine cached it: seen;
 //! a pack that reads the second time: no finding; a drive that doesn't
 //! answer: exit 1, nothing marked, nothing moved.
 
@@ -103,6 +104,8 @@ struct Test {
     layout: String,
     header: Vec<u8>,
     tree: PathBuf,
+    /// rustic-bko's calls, one a line.
+    calls: PathBuf,
     faults: Rc<RefCell<Faults>>,
 }
 
@@ -229,13 +232,30 @@ fn machine(tmp: &TempDir) -> Option<Test> {
     };
     private_dir(&tp.join("run"));
     std::fs::create_dir_all(&paths.bundle).unwrap();
+    // rustic-bko's calls noted, bko-holt's among them: whether the
+    // environment takes the cache away, then its arguments.
+    let calls = tp.join("calls");
+    let noted = tp.join("noted");
+    write(
+        &noted,
+        format!(
+            "#!/bin/sh\necho \"${{RUSTIC_NO_CACHE-}} $*\" >> {}\nexec {} \"$@\"\n",
+            calls.display(),
+            rustic_bko.display()
+        )
+        .as_bytes(),
+    );
     let mut sums = String::new();
-    for (from, name) in [
-        (&rustic_bko, run::bundle::RUSTIC),
-        (&holt, run::bundle::HOLT),
-    ] {
+    for (from, name) in [(&noted, run::bundle::RUSTIC), (&holt, run::bundle::HOLT)] {
+        // By another process: one this test had open for writing can't be
+        // run while another test's fork holds it (ETXTBSY).
         let to = paths.bundle.join(name);
-        std::fs::copy(from, &to).unwrap();
+        let made = std::process::Command::new("cp")
+            .args([from, &to])
+            .status()
+            .unwrap();
+        assert!(made.success());
+        mode(&to, 0o755);
         let sum = bko_holt::bytes::sha256_file(&to).unwrap();
         sums = format!("{sums}{sum}  linux-amd64/{name}\n");
     }
@@ -262,6 +282,7 @@ fn machine(tmp: &TempDir) -> Option<Test> {
         .unwrap(),
         header,
         tree: tp.join("tree"),
+        calls,
         faults: Rc::default(),
         paths,
         drive,
@@ -561,6 +582,48 @@ fn the_newest_backups_own_data() {
     for repair in [false, true] {
         let text = fails(&mut t, false, repair, Exit::Refused, "another_machine");
         assert!(text.contains(ID_A), "{text}");
+    }
+}
+
+/// QA 15: what the checks read is the drive's, never this machine's cache:
+/// an index or snapshot file that went bad there, at the same size, after
+/// it was cached.
+#[test]
+fn a_bad_index_file_is_seen() {
+    let tmp = TempDir::new("bkob-qa15");
+    let Some(mut t) = machine(&tmp) else { return };
+    write(&t.tree.join("srv/data/b"), &noise(3, 1000));
+    passes(&mut t);
+    // The cache for the backup, and none for its read-back, bko-holt's
+    // calls the last of it.
+    let calls = std::fs::read_to_string(&t.calls).unwrap();
+    let calls: Vec<&str> = calls.lines().collect();
+    let at = |what: &str| calls.iter().rposition(|l| l.contains(what)).unwrap();
+    assert!(calls[at(" backup --json")].contains(" --cache-dir "));
+    let read = &calls[at(" check ")..=at("/bko-holt-profile.")];
+    assert!(read.iter().any(|l| l.contains(" dump ")), "{read:#?}");
+    assert!(read.iter().any(|l| l.starts_with("true ")), "{read:#?}");
+    for l in read {
+        assert!(l.contains(" --no-cache ") || l.starts_with("true "), "{l}");
+    }
+
+    for (kind, code) in [("index", "check_failed"), ("snapshots", "snapshots")] {
+        let first = std::fs::read_dir(t.repo.join(kind))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .min_by_key(|p| p.metadata().unwrap().modified().unwrap())
+            .unwrap();
+        let whole = std::fs::read(&first).unwrap();
+        damage(&first);
+        for (full, repair) in [(false, false), (true, false), (false, true)] {
+            fails(&mut t, full, repair, Exit::Failed, code);
+        }
+        stops(&mut t, Exit::Failed, "readback_failed");
+        // No pack is damaged.
+        assert_eq!(mark(&t), None);
+        std::fs::write(&first, whole).unwrap();
+        check(&mut t, true, false).unwrap();
+        passes(&mut t);
     }
 }
 

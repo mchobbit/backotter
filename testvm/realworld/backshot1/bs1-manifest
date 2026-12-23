@@ -4172,6 +4172,17 @@ def in_node(node, k, bsd=False):
     return next((x.get("value") or "" for x in node.get("extended_attributes") or [] if x.get("name") == k), None)
 
 
+def node_row(node, b, bsd=False):
+    """The row the snapshot's NODE makes, to hold a restored entry's row B
+    against it: B's own where the node doesn't say (in_node), for its hard
+    links too (one more made as the backup ran, and the node of another has
+    the count before)."""
+    a = [x if (n := in_node(node, k, bsd)) == UNSAID else n for k, x in zip(STRICT_FIELDS, b)]
+    if len(b) > 6:
+        a.append(b[6] if bsd else ",".join(f"{x.get('name')}={x.get('value') or ''}" for x in node.get("extended_attributes") or []) or "-")
+    return a + b[7:]
+
+
 def strict_moved(a, b, fat=False, skip=()):
     """What differs between an entry's rows, A in the baseline and B in the
     restored tree: {"type", one of STRICT_FIELDS, "links" or an attribute's
@@ -4211,6 +4222,12 @@ def strict(old_path, new_path, layout, without, listing):
     silent |= {p for p in old if bsd and os.path.basename(p) == ".sujournal"}
     left = {w: 0 for w, _ in without}
 
+    def differs(p, a, b, skip=()):
+        """strict_moved() of P's rows A and B, but for what P's place takes."""
+        # A FAT keeps no time for its root.
+        skip = (*skip, *((OVL_MARK,) if steamos else ()), *(("content",) if p in silent else ()), *(("mtime",) if p in fats else ()))
+        return strict_moved(a, b, any(under(p, f) for f in fats), skip)
+
     moved, went, came, aliases, compressed = {}, set(), set(), set(), 0
     for p in sorted({*old, *new}):
         a, b = old.get(p), new.get(p)
@@ -4223,10 +4240,7 @@ def strict(old_path, new_path, layout, without, listing):
             (came if a is None else went).add(p)
         elif a != b:
             compressed += compress_property(a, b)
-            # A FAT keeps no time for its root.
-            skip = (*((OVL_MARK,) if steamos else ()), *(("content",) if p in silent else ()), *(("mtime",) if p in fats else ()))
-            m = strict_moved(a, b, any(under(p, f) for f in fats), skip)
-            if m:
+            if m := differs(p, a, b):
                 moved[p] = m
     # A directory with two paths is listed at the one the walk met first.
     twice = {p for p in came | went if any(under(p, q) for q in aliases)}
@@ -4261,6 +4275,11 @@ def strict(old_path, new_path, layout, without, listing):
                 break
         return live(p)
 
+    # What came since the baseline has no row there to differ from: what of it
+    # isn't as its node says.  (Its size: as in whose().)
+    amiss = {p: m for p in came if p in have
+             and (m := differs(p, node_row(have[p], new[p], bsd), new[p], ("size",) if live(p) else ()))}
+
     def whose(p):
         """Whose P's difference is: the restore's, where the tree isn't as the
         snapshot has it; else the running source's (None), where it changed P
@@ -4270,24 +4289,28 @@ def strict(old_path, new_path, layout, without, listing):
             return "not told apart"
         now = live(p) if m else live_in(p)
         # (A file that grew as it was read: its node has the size before.)
-        if (n is None) != (p in went) or any(in_node(n, k, bsd) not in (UNSAID, y) and not (k == "size" and now) for k, (_, y) in m.items()):
+        if (n is None) != (p in went) or p in amiss or any(in_node(n, k, bsd) not in (UNSAID, y) and not (k == "size" and now) for k, (_, y) in m.items()):
             return "restored wrong"
         if now:
             return None
         return "not told apart" if now is None or any(in_node(n, k, bsd) == UNSAID for k in m if k != "content") else "backed up wrong"
 
+    def brief(k, v):
+        """K's value V: a content's hash by its first digits, an attribute's decoded."""
+        return v[:12] if k == "content" and len(v) == 64 else v if v == UNSAID or k in ("type", "links", *STRICT_FIELDS) else show(v)
+
     def said(p):
-        """P's difference, a content's hash by its first digits."""
+        """P's difference."""
         n = have.get(p)
         if p in came:
-            return "not in the baseline" + ("" if n else ", nor in the snapshot")
+            return "; ".join(["not in the baseline" + ("" if n else ", nor in the snapshot"),
+                              *(f"{k} {brief(k, x)} in the snapshot, {brief(k, y)} restored" for k, (x, y) in amiss.get(p, {}).items())])
         if p in went:
             return "missing" + (", though the snapshot has it" if n else "")
         told = []
         for k, (x, y) in moved[p].items():
             now = in_node(n, k, bsd) if n else UNSAID
-            x, y, now = (v[:12] if k == "content" and len(v) == 64 else v if v == UNSAID or k in ("type", "links", *STRICT_FIELDS) else show(v)
-                         for v in (x, y, now))
+            x, y, now = (brief(k, v) for v in (x, y, now))
             told.append(f"{k} {x} -> {y}" + (f", {now} in the snapshot" if now not in (UNSAID, x, y) else ""))
         return "; ".join(told) + ("" if n or short else "; not in the snapshot")
 

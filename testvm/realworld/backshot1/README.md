@@ -3918,7 +3918,8 @@ more, and what it changed meanwhile is no fault.  The snapshot's own metadata
 (`rustic-bko ls --json --long`) tells:
 
 - `restored wrong`: the tree isn't as the snapshot has it (never said of a
-  file's bytes, which the diff has just compared);
+  file's bytes, which the diff has just compared); an entry that came after
+  the baseline has no row there, so all of it is held to its node;
 - the running source's, only counted, with ten names: the tree is as the
   snapshot has it, and the snapshot has the entry's ctime or mtime after the
   dump, which comes just before the baseline (for one that came or went, a

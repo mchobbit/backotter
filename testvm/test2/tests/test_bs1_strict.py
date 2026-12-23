@@ -181,6 +181,51 @@ class Strict(Case):
         self.passes(": 1 (f)\n", old={}, new={"f": row()}, snap={"f": row()}, late=["f"])
         self.finds("not told apart: f (missing)", old={"f": row()}, new={}, snap={})
 
+    def test_what_came_is_held_to_its_node(self):
+        """It has no row in the baseline, so the snapshot's node is all that
+        says how it was: a restore that got it wrong isn't a source's change."""
+        d, p = "var/lib/x", "var/lib/x/new"
+        self.passes(": 1 (", old={}, new={p: row(**WAS)}, snap={p: row(**WAS)}, late=[p])
+        for change, said in CHANGES:
+            k, was, _, now = [x.strip() for x in said.replace(" -> ", " | -> | ").replace(" ", "|", 1).split("|")]
+            with self.subTest(change=change):
+                # A size too, where the file didn't change as it was read.
+                late = [d] if k == "size" else [p]
+                self.finds(f"restored wrong: {p} (not in the baseline; {k} {was} in the snapshot, {now} restored)",
+                           old={}, new={p: row(**{**WAS, **change})}, snap={p: row(**WAS)}, late=late)
+        self.finds(f"restored wrong: {p} (not in the baseline; mode 0o100600 in the snapshot, 0o100644 restored; uid 1000 in the snapshot, 0 restored; "
+                   f"{LABEL} b'a' in the snapshot, (none) restored)", old={}, new={p: row()}, snap={p: row("0o100600", uid=1000, **{LABEL: b"a"})}, late=[p])
+        self.finds(f"restored wrong: {p} (not in the baseline; user.x (none) in the snapshot, b'1' restored)",
+                   old={}, new={p: row(**{"user.x": b"1"})}, snap={p: row()}, late=[p])
+        # One that grew as it was read has the size before in its node.
+        self.passes(": 1 (", old={}, new={p: row(size=9)}, snap={p: row(size=6)}, late=[p])
+        self.finds(f"restored wrong: {p} (not in the baseline; type symlink in the snapshot, file restored)",
+                   old={}, new={p: row()}, snap={p: row(LINK, extra="a", size=1)}, late=[p])
+        a, b = (row(LINK, extra=x, size=1) for x in "ab")
+        self.finds(f"restored wrong: {p} (not in the baseline; content a in the snapshot, b restored)", old={}, new={p: b}, snap={p: a}, late=[p])
+        a, b = (row("0o20666", size=0, extra=f"dev:1:{x}") for x in "35")
+        self.finds(f"restored wrong: {p} (not in the baseline; content dev:1:3 in the snapshot, dev:1:5 restored)", old={}, new={p: b}, snap={p: a}, late=[p])
+        self.finds(f"restored wrong: {p} (not in the baseline; mode 0o40700 in the snapshot, 0o40755 restored)",
+                   old={}, new={p: row(DIR, size=80)}, snap={p: row("0o40700", size=4096)}, late=[p])
+
+    def test_what_a_node_of_what_came_cant_say(self):
+        """What isn't compared of an entry both sides have isn't of this one."""
+        # The compression a restore gives a file with the compress flag.
+        p = "home/m/new"
+        squeezed = row(**{M.BTRFS_COMPRESSION: b"zstd"})
+        squeezed[8] = "0x4"
+        self.passes(": 1 (", old={}, new={p: squeezed}, snap={p: row()}, late=[p])
+        # A FAT's modes, FreeBSD's names of its attributes, an ostree's links.
+        lay = {"storage": {"fstab": [{"file": "/boot/efi", "type": "vfat"}]}}
+        esp = {"boot/efi": row(DIR)}
+        self.passes(": 1 (", old=esp, new={**esp, "boot/efi/x": row("0o100700", uid=7)}, snap={**esp, "boot/efi/x": row()}, late=["boot/efi/x"], layout=lay)
+        self.finds(f"restored wrong: boot/efi/x (not in the baseline; mtime {OLD} in the snapshot, {OLD + S} restored)",
+                   old=esp, new={**esp, "boot/efi/x": row(mtime=OLD + S)}, snap={**esp, "boot/efi/x": row()}, late=["boot/efi/x"], layout=lay)
+        bsd = {M.FREEBSD_SOURCE: row()}
+        self.passes(": 1 (", old=bsd, new={**bsd, p: row(**{"user.x": b"1"})}, snap={**bsd, p: row(**{"user.y": b"1"})}, late=[p])
+        o = "ostree/repo/objects/aa/new.file"
+        self.passes(": 1 (", old={}, new={o: row(links="2")}, snap={o: row(links="1")}, late=[o])
+
     def test_directories_links_and_devices(self):
         d = "home/m"
         self.finds(f"restored wrong: {d} (mode 0o40700 -> 0o40755; uid 1000 -> 0; mtime {OLD} -> {NEW})",

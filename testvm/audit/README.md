@@ -203,6 +203,13 @@ over 95 °C.
   FAILs.  A test that returns early and prints nothing can't be told from a
   pass by its output: `testvm/test2/gate/rust-quiet-tests.py` finds those in
   the source, and the layer FAILs for one its list doesn't review.
+- Nothing here runs under Go's race detector, as upstream's CI also does.
+  GateTest2 does it when the restic fork's commit changes, for the packages
+  where goroutines share what the fork added (`gate:fork-race:restic`,
+  `testvm/test2/gate/fork-race.sh`; about 2 minutes): a data race FAILs, but
+  for upstream's own in `file_saver.go`, which `restic-race.txt` names.  One
+  run is one sample: that race came once in 300 repeats of the tests that
+  cancel a backup.
 
 ## Fork-only failures, 2026-11-04
 

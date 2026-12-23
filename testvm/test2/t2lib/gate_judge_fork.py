@@ -1,11 +1,13 @@
-"""The fork-root layers' judges: how the output of fork-root.sh (restic) and fork-root-core.sh
-(rustic_core) becomes their needs.
+"""The judges of the layers that run a fork's tests with a script of gate/: how the output of
+fork-root.sh (restic) and fork-root-core.sh (rustic_core), the root-only tests, and of
+fork-race.sh (restic under Go's race detector) becomes their needs.
 
 A file of its own, as gate_judge_rescue.py is: gate_judge.py, whose rules it starts from, is
-a judge input of every gate layer, and a change here makes only the fork-root layers due.
+a judge input of every gate layer, and a change here makes only these layers due.
 Pure, as gate_judge.py is: the unit tests feed it real output.
 """
 
+import json
 import re
 
 from . import gate_judge
@@ -153,3 +155,73 @@ def fork_root_core_outcome(listing, files):
         needs["root-list"] = "PASS"
     extra["cleanup"] = cleaned or "nothing was left mounted or attached"
     return Outcome(needs, fails, extra, note=cut("removed after the tests: " + "; ".join(cleaned), 1000) if cleaned else None)
+
+
+# --- restic under Go's race detector ---------------------------------------------------------
+
+def race_list(text):
+    """restic-race.txt: its packages, and its known races as (FILE, STATEMENT)."""
+    lines = [re.sub(r"\s+# .*", "", x).strip() for x in (text or "").splitlines() if not x.startswith("#")]
+    return ([x.split()[1] for x in lines if x.startswith("package ")],
+            [m.groups() for m in (re.match(r"known (\S+): (.+)", x) for x in lines) if m])
+
+
+def known_race(race, known):
+    """The known race RACE is: one access at its statement, the other in the same file or lost."""
+    at = race.get("at") or []
+    return next((k for k in known if any((a["file"], a["src"]) == k for a in at)
+                 and all(a["file"] in (k[0], "") for a in at)), None)
+
+
+def race_text(race):
+    """RACE in a line; a file of its own package without the directory (Outcome cuts at 200)."""
+    at = [f"{a['op'].lower()} at {a['file'].removeprefix(race['pkg'] + '/')}:{a['line']} ({cut(a['src'], 40)})" if a["file"]
+          else f"{a['op'].lower()} in {a['func'] or 'a lost stack'}" for a in race.get("at") or []]
+    return f"data race: {', '.join(at) or cut(race.get('text'), 100)}, in {race.get('test') or 'no test'}"
+
+
+def fork_race_outcome(listing, files):
+    """gate:fork-race:restic: one need per package of restic-race.txt.  A data race the list
+    doesn't know FAILs it, and so does a test that failed without one; the tests a known race
+    alone failed are in extra (gate:fork:restic runs them without the detector)."""
+    pkgs, known = race_list(listing)
+    if not pkgs:
+        return harness("restic-race.txt lists no package")
+    try:
+        got = json.loads(files.get("races.json") or "")
+    except ValueError:
+        return harness("fork-race.sh wrote no races.json: " + tail(files.get("job.log")))
+    needs, fails, seen, excused, found = {}, [], {}, [], []
+    for p in pkgs:
+        r = got["packages"].get(p) or {}
+        races = [x for x in got["races"] if x["pkg"] == p]
+        failed = [x for x in got["failed"] if x["pkg"] == p]
+        new = [x for x in races if not known_race(x, known)]
+        bad = [race_text(x) for x in new]
+        found += new
+        for x in races:
+            if x not in new:
+                k = ": ".join(known_race(x, known))
+                seen[k] = seen.get(k, 0) + x["n"]
+        for x in failed:
+            if not x["raced"]:
+                bad.append(f"{x['test']} failed: {x['tail'] or '(no output)'}")
+            elif not races:
+                bad.append(f"{x['test']} failed by a data race whose report isn't in the output")
+            elif not new:
+                excused.append(f"{p} {x['test']}")
+        if r.get("result") is None:
+            bad.append("go test gave no result for it: " + (r.get("tail") or "it isn't in the output"))
+        elif r["result"] == "fail" and not races and not failed:
+            bad.append("failed: " + (r.get("tail") or "(no output)"))
+        elif not r.get("tests") and not bad:
+            bad.append("no test ran")
+        needs[p] = "FAIL" if bad else "PASS"
+        fails += [f"{p}: {x}" for x in bad]
+    extra = {"packages": {p: {k: (got["packages"].get(p) or {}).get(k) for k in ("tests", "secs")} for p in pkgs}}
+    if found:
+        extra["new_races"] = found[:5]
+    if seen:
+        extra.update(known_races=seen, failed_by_them_alone=excused)
+    return Outcome(needs, fails, extra, note="upstream's known race was seen: " + "; ".join(
+        f"{k} ({n} times)" for k, n in seen.items()) if seen else None)

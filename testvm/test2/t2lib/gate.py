@@ -52,6 +52,10 @@ of the calling family starts), a slow one stop-starts.
                        fork-root-core.sh: the same for rustic_core-root-tests.txt, with a
                        ZFS pool, btrfs, ext4, JFS and bcachefs of its own for the tests
                        that want one
+    gate:fork-race:restic
+                       fork-race.sh: the packages of restic-race.txt under Go's race
+                       detector, as m; a race the list doesn't know FAILs.  GateTest2's
+                       alone, as gate:rescue is
 
 The fast layers have no pin since F7 (docs/design/img-speed.md, FD6): the plan places each
 on a host that can run it (arch, ceiling, and its needed host inputs: a fork's stock
@@ -119,7 +123,7 @@ from .gate_judge import (  # noqa: F401 - the judge's names, as gate.X too
     baseline_entry, fork_outcome, GO_RESULT, GO_EVENT, parse_go_v, parse_root_list,
     BINLINE, parse_bincheck, bin_outcome, agreement, loop_outcome,
     selftest_outcome, tail, version_unchecked)
-from .gate_judge_fork import fork_root_core_outcome, fork_root_outcome
+from .gate_judge_fork import fork_race_outcome, fork_root_core_outcome, fork_root_outcome
 from .gate_judge_rescue import STEPS as RESCUE_STEPS, rescue_outcome
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -129,12 +133,13 @@ LAYERS_PATH = "testvm/test2/gate/layers.json"
 BASELINE_PATH = "testvm/test2/gate/baseline.json"
 ROOT_LIST_PATH = "testvm/test2/gate/restic-root-tests.txt"
 CORE_ROOT_LIST_PATH = "testvm/test2/gate/rustic_core-root-tests.txt"
+RACE_LIST_PATH = "testvm/test2/gate/restic-race.txt"
 FORKS = ("restic", "rustic_core", "rustic")
 NOT_PASSED = ("FAIL", "FLAKY-FAIL", "HARNESS", "LOST")
 LOCK_POLL_S = 10
 SUBMIT_WAIT_S = 30   # a slow layer's job not in cmp-run.sh's line by then: the next one goes anyway
 FAST_ORDER = ("holt", "rescue", "fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic",
-              "fork-root:rustic_core", "bin:abi", "bin:static", "bin:version", "selftest")
+              "fork-root:rustic_core", "fork-race:restic", "bin:abi", "bin:static", "bin:version", "selftest")
 # The layers a script of gate/ runs on a host from a fork's tree: the fork, the script and its
 # list, the judge, info.txt's line with the toolchain, and the outputs it has beside the
 # fork-root layers' build.tsv, run.tsv, skips.* and logs.
@@ -142,6 +147,7 @@ FORK_SCRIPTS = {
     "fork-root:restic": ("restic", "fork-root.sh", ROOT_LIST_PATH, fork_root_outcome, "go", ()),
     "fork-root:rustic_core": ("rustic_core", "fork-root-core.sh", CORE_ROOT_LIST_PATH, fork_root_core_outcome, "rustc",
                               ("dirs.tsv", "quiet.tsv")),
+    "fork-race:restic": ("restic", "fork-race.sh", RACE_LIST_PATH, fork_race_outcome, "go", ("races.json",)),
 }
 
 

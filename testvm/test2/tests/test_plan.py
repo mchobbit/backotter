@@ -727,7 +727,7 @@ class Estimates(unittest.TestCase):
         # slackware15's and slackware15-uefi's are estimates until their first runs (slackware.md S4);
         # the +rescue cells' are HoltTest1's HT_VARIANT=rescue runs (2026-12-20 and 22)
         self.assertEqual(sum(1 for c in tsv if c.startswith("holt:") and not c.endswith("+img")), 139 + N_RESCUE)
-        self.assertEqual(sum(1 for c in tsv if c.startswith("gate:")), 15)
+        self.assertEqual(sum(1 for c in tsv if c.startswith("gate:")), 16)
 
     def test_pack_and_gate_wall(self):
         jobs = [("a", 600, 20, None), ("b", 600, 20, None), ("c", 300, 2, None), ("d", 300, 2, ["h2"])]

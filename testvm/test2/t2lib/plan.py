@@ -40,7 +40,7 @@ RAM_SIZE = "testvm/holttest1d/ram-size.sh"
 RAM_SIZE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*([+](bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|rescue|reformat-[a-z0-9]+))?\Z")
 # The gate layers when the gate spec is missing: the per-host loops on gate_hosts() (the default hosts).
 GATE_FALLBACK = (("holt", "rescue", "fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic",
-                  "fork-root:rustic_core", "bin:abi", "bin:static", "bin:version")
+                  "fork-root:rustic_core", "fork-race:restic", "bin:abi", "bin:static", "bin:version")
                  + tuple(f"loop:{n}@{h}" for n in ("linux", "sparse") for h in gate_hosts()) + ("selftest",))
 _HEX40 = re.compile(r"\b[0-9a-f]{40}\b")
 # The guests Test2 leaves out for now (testvm/test2/README.md, Holds): {"v": 1, "guests":

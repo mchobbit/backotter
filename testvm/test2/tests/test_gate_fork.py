@@ -109,12 +109,11 @@ class ResticJudge(unittest.TestCase):
 
 
 class Keys(unittest.TestCase):
-    def test_only_the_fork_root_layers_are_keyed_on_their_judge(self):
+    def test_only_the_layers_it_judges_are_keyed_on_it(self):
         """Why it is a file of its own: a change to it makes no loop, holt or image layer due."""
         judge = "testvm/test2/t2lib/gate_judge_fork.py"
         named = [n for n, e in gate.layer_entries(gate.load_layers(REPO)) if judge in e.get("judge", []) + e.get("harness", [])]
-        self.assertEqual([n for n in named if not n.startswith("fork-root:")], [])
-        self.assertIn("fork-root:restic", named)
+        self.assertEqual(sorted(named), sorted(gate.FORK_SCRIPTS))
 
 
 if __name__ == "__main__":

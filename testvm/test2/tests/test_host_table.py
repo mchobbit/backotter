@@ -52,7 +52,7 @@ ROWS = ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox", "clementi"
 # A6, testvm/HOSTS.md).
 DEFAULTS = ("chopin", "cinqcent", "copland", "cage", "czerny", "clementi")
 BEFORE_GATE_FALLBACK = (("holt", "rescue", "fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic",
-                         "fork-root:rustic_core", "bin:abi", "bin:static", "bin:version")
+                         "fork-root:rustic_core", "fork-race:restic", "bin:abi", "bin:static", "bin:version")
                         + tuple(f"loop:{n}@{h}" for n in ("linux", "sparse") for h in DEFAULTS) + ("selftest",))
 
 

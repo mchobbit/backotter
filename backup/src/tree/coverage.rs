@@ -93,6 +93,9 @@ pub struct Dev {
     /// The other devices of the imported ZFS pool or the open LVM group it
     /// is in.
     pub with: Vec<String>,
+    /// No setup from before `Config::asked_all` knew of it: a partition of an
+    /// md array or a device-mapper device.
+    pub unasked: bool,
 }
 
 impl Dev {
@@ -182,6 +185,8 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
                 .filter(|o| Some(**o) != d.get_str("name"))
                 .map(|o| (*o).to_string())
                 .collect(),
+            unasked: d.get_str("name") != whole.get_str("name")
+                && matches!(whole.get_str("kind"), Some("md" | "dm")),
             volume,
         })
     };
@@ -704,6 +709,18 @@ pub(super) fn way_out(d: &Dev, devs: &[Dev]) -> Result<LeftOut, String> {
         .ok_or_else(|| "it has no UUID or PARTUUID of its own".to_string())
 }
 
+/// Refuses D, which no backup would have, to R: WHY, and what puts it in one
+/// (TODO).  An earlier setup asked about no GELI container and no dm-verity
+/// hash tree.
+fn uncovered(d: &Dev, devs: &[Dev], why: String, todo: &str, r: &mut Refusals) {
+    let way_out = way_out(d, devs);
+    if d.unasked || matches!(d.fstype.as_deref(), Some("geli" | "DM_verity_hash")) {
+        r.uncovered_unasked(why, todo, way_out);
+    } else {
+        r.uncovered("uncovered", why, todo, way_out);
+    }
+}
+
 /// Whether an entry reads D through the dump's hint.
 fn hinted(d: &Dev, entries: &[Entry]) -> bool {
     entries.iter().any(|e| match &e.origin {
@@ -758,14 +775,15 @@ pub fn filesystems(
             // another file system's at the same path (the tree, as the
             // running system, shows only the top one).
             if let Some(p) = hidden_at(d, devs, entries).filter(|_| !left_out.contains(&d.name)) {
-                r.uncovered(
-                    "uncovered",
+                uncovered(
+                    d,
+                    devs,
                     format!(
                         "{} is mounted at {p}, under another file system mounted there, so its files aren't in the backup and a restore would make it empty",
                         shown(d)
                     ),
                     "unmount the one on top or mount it elsewhere",
-                    way_out(d, devs),
+                    r,
                 );
             }
             continue;
@@ -777,14 +795,15 @@ pub fn filesystems(
             said.push(left_line(d, setup));
             continue;
         }
-        r.uncovered(
-            "uncovered",
+        uncovered(
+            d,
+            devs,
             format!(
                 "{} is on a recorded disk and nothing mounts it, so it wouldn't be in the backup and a restore would make it empty",
                 shown(d)
             ),
             "mount it (in fstab, so the restored system mounts it too)",
-            way_out(d, devs),
+            r,
         );
     }
     for d in devs {
@@ -804,14 +823,15 @@ pub fn filesystems(
         if d.empty_pv {
             continue;
         }
-        r.uncovered(
-            "uncovered",
+        uncovered(
+            d,
+            devs,
             format!(
                 "{what} {} isn't open, so nothing in it is in the backup and a restore would make it empty",
                 shown(d)
             ),
             "open it (and mount what is in it) before the run",
-            way_out(d, devs),
+            r,
         );
     }
 }
@@ -1039,15 +1059,18 @@ pub fn target(devs: &[Dev], setup: &Setup<'_>, r: &mut Refusals) {
     };
     if let Some(d) = devs
         .iter()
-        .find(|d| d.uuid.as_deref().is_some_and(|u| same_uuid(u, t)))
+        .filter(|d| d.uuid.as_deref().is_some_and(|u| same_uuid(u, t)))
+        .min_by_key(|d| d.unasked)
     {
-        r.add(
-            "target_recorded",
-            format!(
-                "the backup drive's file system (UUID {t}) is {}, on a recorded disk: it would be in its own backup",
-                d.name
-            ),
+        let why = format!(
+            "the backup drive's file system (UUID {t}) is {}, on a recorded disk: it would be in its own backup",
+            d.name
         );
+        if d.unasked {
+            r.add_unasked("target_recorded", why);
+        } else {
+            r.add("target_recorded", why);
+        }
     }
 }
 

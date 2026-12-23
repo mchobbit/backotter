@@ -711,9 +711,13 @@ mod linux {
         let k = std::fs::canonicalize(&node).unwrap();
         let k = k.file_name().unwrap().to_string_lossy().into_owned();
         let f = bko_backup::tree::facts::gather().unwrap();
+        // The mount table names the volume's node, not udev's link to it.
+        let m = f.mounts.iter().find(|m| m.target == at).unwrap();
+        let on = f.devices(&m.fstype, &m.source, Some(&m.devno));
         check(
             &format!(
-                "the volume {k} on its pool's disks: {:?}, on none: {:?}",
+                "the volume {k} ({} is {on:?}) on its pool's disks: {:?}, on none: {:?}",
+                m.source,
                 f.disks_of.get(&k),
                 f.elsewhere
             ),
@@ -721,7 +725,7 @@ mod linux {
                 .join(&k)
                 .join("device")
                 .exists()
-                && f.devices("ext4", &node, None) == [k.clone()]
+                && on == [k.clone()]
                 && f.disks_of.get(&k) == Some(&Vec::new())
                 && !f.elsewhere.contains(&k),
         );

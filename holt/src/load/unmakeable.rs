@@ -151,16 +151,29 @@ fn misfit(v: &Value, d: &Value, size: u64) -> Option<(String, String)> {
     ))
 }
 
+/// The name of a device, without its /dev/, that E of a dump's list was given
+/// (NAME).  HAMMER2's may come without one (da1s1d@USR).
+fn given<'a>(e: &'a Value, name: &str) -> Option<&'a str> {
+    let x = s(e, name)?;
+    let hammer2 = s(e, "fstype").or_else(|| s(e, "type")) == Some("hammer2");
+    x.strip_prefix("/dev/").or(hammer2.then_some(x))
+}
+
 /// Whether E, of a list of L's, is on L's disk N: by its device in the dump
 /// (DEV), or, on another system, by the name it was given (NAME).  FreeBSD's
-/// dump has no device for a partition of a slice's bsdlabel (/dev/ada1s1a).
+/// dump has no device for a partition of a slice's bsdlabel (/dev/ada1s1a),
+/// nor for an alias: its nda0 is nvd0 too, and sdda0 mmcsd0.
 fn is_on(l: &Layout, e: &Value, dev: &str, name: &str, n: &str) -> bool {
     let d = s(e, dev);
     if d.is_some_and(|d| l.on_disks(d, &[n.to_string()], 0)) {
         return true;
     }
-    let d = d.or_else(|| s(e, name)?.strip_prefix("/dev/"));
-    let rest = d.and_then(|d| d.strip_prefix(n));
+    let mut aliases = [("nda", "nvd"), ("sdda", "mmcsd")].into_iter();
+    let alias = aliases.find_map(|(x, y)| Some(format!("{y}{}", n.strip_prefix(x)?)));
+    let rest = d.or_else(|| given(e, name)).and_then(|d| {
+        d.strip_prefix(n)
+            .or_else(|| d.strip_prefix(alias.as_deref()?))
+    });
     Family::of_layout(&l.v).is_some()
         && rest.is_some_and(|r| r.starts_with(|c: char| !c.is_ascii_digit()))
 }
@@ -189,16 +202,46 @@ fn mounted(l: &Layout, n: &str) -> Vec<String> {
     out
 }
 
+/// The driver of the device N (`given`), up to the unit's number: da5s1a's
+/// is da.  Of a label or a volume in a directory it's ufs/usr, mirror/gm.
+fn driver(n: &str) -> &str {
+    n.split(|c: char| c.is_ascii_digit()).next().unwrap_or(n)
+}
+
+/// Whether the device N (`given`) of FAM's system, which its dump has on none
+/// of its disks, is on none: a FUSE filesystem's, a CD or floppy drive, a
+/// memory disk, a ZFS volume (on its pool's disks), or a disk or partition by
+/// its plain name, for the dump has every disk that was attached.  Not
+/// NetBSD's dk7: a wedge may be on a raid.
+fn is_elsewhere(fam: Family, n: &str) -> bool {
+    let drives: &[&str] = match fam {
+        Family::FreeBsd => &[
+            "ada", "da", "nda", "nvd", "vtbd", "xbd", "mmcsd", "sdda", "aacd", "amrd", "idad",
+            "ipsd", "mfid", "mfisyspd", "mlxd", "twed", "cd", "fd", "md",
+        ],
+        Family::DragonFly => &[
+            "ad", "da", "nvme", "vbd", "vkd", "mmcsd", "aacd", "amrd", "idad", "ipsd", "mfid",
+            "mlxd", "twed", "acd", "cd", "fd", "md",
+        ],
+        Family::NetBsd => &["wd", "sd", "ld", "xbd", "cd", "fd", "md"],
+        Family::OpenBsd => &["sd", "wd", "cd", "fd", "rd"],
+        _ => &[],
+    };
+    drives.contains(&driver(n))
+        || matches!(driver(n), "fuse" | "puffs")
+        || n.starts_with("zvol/")
+        || n.starts_with("ramdisk/")
+}
+
 /// What another system has mounted, or has by fstab, from a device that L's
-/// dump has on none of its disks: the path, and the device's name.  It may be
-/// on any: FreeBSD's label or id of a partition in a slice's bsdlabel, or a
-/// volume (gmirror, NetBSD's raid).  Not a ZFS volume, which is on its pool's
-/// disks, nor a memory disk.
+/// dump has on none of its disks, but that may be on any: the path, and why.
+/// FreeBSD's label or id of a partition in a slice's bsdlabel, a volume
+/// (gmirror, NetBSD's raid), or an image file's device.
 fn unplaced(l: &Layout) -> Vec<(String, String)> {
     let mut out = Vec::new();
-    if Family::of_layout(&l.v).is_none() {
+    let Some(fam) = Family::of_layout(&l.v) else {
         return out;
-    }
+    };
     for (list, dev, name, at) in MOUNTS {
         for e in l
             .arr(&["storage", list])
@@ -208,17 +251,20 @@ fn unplaced(l: &Layout) -> Vec<(String, String)> {
             let (Some(p), Some(x)) = (s(e, at), s(e, name)) else {
                 continue;
             };
-            let hammer2 = s(e, "fstype").or_else(|| s(e, "type")) == Some("hammer2");
-            let device = ["/dev/", "NAME="].iter().any(|d| x.starts_with(d))
-                || crate::other::softraid::duid_node(x).is_some()
-                || hammer2;
-            let memory = x.strip_prefix("/dev/md").and_then(|r| r.chars().next());
-            let elsewhere =
-                x.starts_with("/dev/zvol/") || memory.is_some_and(|c| c.is_ascii_digit());
-            let mut disks = l.disks.iter();
-            if device && !elsewhere && !disks.any(|d| is_on(l, e, dev, name, &d.name)) {
-                out.push((p.to_string(), x.to_string()));
+            let n = given(e, name);
+            let id = x.starts_with("NAME=") || crate::other::softraid::duid_node(x).is_some();
+            if (n.is_none() && !id)
+                || n.is_some_and(|n| is_elsewhere(fam, n))
+                || l.disks.iter().any(|d| is_on(l, e, dev, name, &d.name))
+            {
+                continue;
             }
+            let why = if matches!(n.map(driver), Some("vnd" | "vn" | "lofi/")) {
+                format!("{x} is an image file's device, and that file may be there")
+            } else {
+                format!("{x}, which the dump has on no disk")
+            };
+            out.push((p.to_string(), why));
         }
     }
     out
@@ -284,10 +330,8 @@ fn needed(l: &Layout, n: &str) -> Option<String> {
     if let Some(p) = mounted(l, n).iter().find(system) {
         return Some(format!("the system's {p} is on it"));
     }
-    if let Some((p, x)) = unplaced(l).iter().find(|(p, _)| system(&p)) {
-        return Some(format!(
-            "the system's {p} may be on it ({x}, which the dump has on no disk)"
-        ));
+    if let Some((p, why)) = unplaced(l).iter().find(|(p, _)| system(&p)) {
+        return Some(format!("the system's {p} may be on it ({why})"));
     }
     let other = Family::of_layout(&l.v).is_some();
     let boots = |d: &Value| {

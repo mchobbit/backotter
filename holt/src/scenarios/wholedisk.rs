@@ -898,19 +898,122 @@ fn a_disk_another_system_needs_is_not_left_out() {
     }
 }
 
-/// What is mounted from a memory disk or a ZFS volume isn't on the disk to
-/// leave out: the one is on none, the other on its pool's (QA 28).
+/// The dump NAME with the extra disk, and with /usr/obj in LIST, mounted or
+/// by fstab, on X.  As the dump has it: only illumos' /dev/dsk names give a
+/// device that isn't there.
+fn with_obj_on(name: &str, list: &str, x: &str) -> Value {
+    let mut v = with_extra(name);
+    let fs = if x.contains('@') { "hammer2" } else { "ufs" };
+    let dev = x.strip_prefix("/dev/dsk/");
+    let dev = dev.map_or("null".to_string(), |d| format!("\"{d}\""));
+    let e = format!(
+        r#"{{"source": "{x}", "device": {dev}, "target": "/usr/obj", "fstype": "{fs}", "spec": "{x}", "resolves_to": {dev}, "file": "/usr/obj", "type": "{fs}", "options": "rw"}}"#
+    );
+    let l = v.at_mut(&["storage", list]).and_then(Value::as_array_mut);
+    l.unwrap().push(parse(&e).unwrap());
+    v
+}
+
+/// What is on none of the dump's disks keeps none in: a FUSE filesystem, a CD
+/// drive, a disk that wasn't attached, by its plain name, a memory disk, and
+/// a ZFS volume, whose pool's disks are looked at (QA 28).
 #[test]
-fn a_disk_isnt_needed_for_a_memory_disk_or_a_zfs_volume() {
-    for name in ["/dev/md0", "/dev/md12s1a", "/dev/zvol/zroot/obj"] {
-        let mut v = with_extra("freebsd15");
-        let m = v.at_mut(&["storage", "mounts", "1"]).unwrap();
-        m.put("device", Value::Null);
-        m.put("source", name);
-        m.put("target", "/usr/obj");
-        let l = Layout::from_json(v).unwrap();
-        let left = l.leave_out_disks(&["extra".to_string()]);
-        assert_eq!(left.problems, [""; 0], "{name}");
+fn a_disk_isnt_needed_for_what_is_on_none_of_the_dump() {
+    let mut wrong = Vec::new();
+    for (name, devices) in [
+        (
+            "freebsd15",
+            "/dev/fuse /dev/cd0 /dev/da5 /dev/da5p1 /dev/ada7s1a /dev/nvd3p2.eli /dev/md0 /dev/md12s1a /dev/zvol/zroot/obj",
+        ),
+        (
+            "dragonfly6",
+            "/dev/fuse /dev/cd0 /dev/acd0 /dev/da5s1a /dev/ad4s1d@OBJ da5s1d@OBJ /dev/md0",
+        ),
+        (
+            "netbsd11",
+            "/dev/puffs /dev/cd0a /dev/wd5e /dev/sd5a /dev/md0a",
+        ),
+        ("openbsd8", "/dev/cd0a /dev/sd5d /dev/wd5d /dev/rd0a"),
+        (
+            "omnios60",
+            "/dev/fuse /dev/dsk/c9t0d0s2 /dev/dsk/c9t1d0s6 /dev/ramdisk/obj /dev/zvol/dsk/rpool/obj",
+        ),
+    ] {
+        for x in devices.split(' ') {
+            for list in ["mounts", "fstab"] {
+                let v = with_obj_on(name, list, x);
+                let l = Layout::from_json(v.clone()).unwrap();
+                let left = l.leave_out_disks(&["extra".to_string()]);
+                let (p, _) = checked(&v, &[], &[]);
+                let way = "give load --leave-out-disk extra to restore without that disk";
+                if !left.problems.is_empty() || !p.iter().any(|p| p.contains(way)) {
+                    wrong.push(format!("{name}, {list}, {x}: {:?}", left.problems));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An image file's device keeps every disk in, for the file may be on any,
+/// which the refusal says; and so does a volume, a link or an id whose name
+/// begins as a drive's does (QA 28).
+#[test]
+fn a_disk_may_hold_the_image_file_that_the_system_is_on() {
+    const FILE: &str = " is an image file's device, and that file may be there";
+    const NONE: &str = ", which the dump has on no disk";
+    for (name, x, how) in [
+        ("netbsd11", "/dev/vnd0a", FILE),
+        ("openbsd8", "/dev/vnd0a", FILE),
+        ("dragonfly6", "/dev/vn0s0a", FILE),
+        ("omnios60", "/dev/lofi/1", FILE),
+        ("netbsd11", "/dev/raid0e", NONE),
+        ("netbsd11", "/dev/cgd0a", NONE),
+        ("netbsd11", "/dev/dk7", NONE),
+        ("netbsd11", "NAME=cd0", NONE),
+        ("openbsd8", "cd00000000000001.d", NONE),
+        ("dragonfly6", "/dev/mapper/da5", NONE),
+        ("dragonfly6", "serno/S1.s1d@OBJ", NONE),
+        ("freebsd15", "/dev/ufs/cd0", NONE),
+        ("freebsd15", "/dev/obj1", NONE),
+        ("omnios60", "/dev/md/dsk/d10", NONE),
+    ] {
+        for list in ["mounts", "fstab"] {
+            let v = with_obj_on(name, list, x);
+            let l = Layout::from_json(v.clone()).unwrap();
+            let left = l.leave_out_disks(&["extra".to_string()]);
+            let why = format!("the system's /usr/obj may be on it ({x}{how})");
+            assert_eq!(left.problems, [format!("--leave-out-disk extra: {why}")]);
+            let (p, _) = checked(&v, &[], &[]);
+            let not = format!("{why}, so it can't be left out: move what");
+            assert!(p.iter().any(|p| p.contains(&not)), "{name}, {x}: {p:?}");
+        }
+    }
+}
+
+/// A name the dump doesn't have, of a disk that it has by another name or on
+/// a partition it doesn't know, is on that disk: FreeBSD's nda0 is nvd0 too,
+/// and sdda0 mmcsd0, and HAMMER2's comes without /dev/ (QA 28).
+#[test]
+fn a_disk_is_known_by_its_other_name() {
+    for (name, disk, x) in [
+        ("freebsd15", "nda1", "/dev/nvd1s2a"),
+        ("freebsd15", "sdda1", "/dev/mmcsd1s2a.eli"),
+        ("dragonfly6", "da1", "da1s5d@OBJ"),
+        ("dragonfly6", "da1", "/dev/da1s5d@OBJ"),
+    ] {
+        for list in ["mounts", "fstab"] {
+            let of = |root: &str, extra: &str| {
+                let v = with_obj_on(name, list, x).compact();
+                let v = v.replace("extra", extra).replace("vtbd0", root);
+                let l = Layout::from_json(parse(&v.replace("vbd0", root)).unwrap()).unwrap();
+                l.leave_out_disks(&[extra.to_string()]).problems
+            };
+            let why = format!("--leave-out-disk {disk}: the system's /usr/obj is on it");
+            assert_eq!(of("root0", disk), [why], "{x} in {list}");
+            // Another disk can go.
+            assert_eq!(of(disk, "extra"), [""; 0], "{x} in {list}");
+        }
     }
 }
 

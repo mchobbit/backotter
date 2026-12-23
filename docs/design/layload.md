@@ -1108,8 +1108,10 @@ bko-holt load LAYOUT.json [--through STAGE | --only STAGE] [--commit]
   (2026-12-22, load/unmakeable.rs): a disk whose partition table load can't
   make and that the system doesn't need; what the backup has of it goes into
   the filesystem above.  A path of the system on a device that the dump has
-  on no disk (FreeBSD's `/dev/ufs/usr`, in a slice's bsdlabel) may be on any
-  of them, so none is left out then.
+  on no disk may be on any of them, so none is left out then: FreeBSD's
+  `/dev/ufs/usr`, in a slice's bsdlabel, or an image file's device, as the
+  file may be there.  Not so FUSE, a CD drive, a memory disk, or a disk that
+  wasn't attached, by its plain name (`/dev/da5p1`).
 - `--only-disk DISK` and `--exclude-disk DISK` (2026-12-05) name disks
   attached here, unlike `--leave-out-disk`, which names one in the layout:
   `--only-disk` the disks load may use, `--exclude-disk` one to leave alone

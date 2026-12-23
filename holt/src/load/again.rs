@@ -244,6 +244,31 @@ impl Rescue {
         let _ = std::fs::remove_file(self.t.p(p));
     }
 
+    /// With a serial for the source's disk, and for vdb.
+    fn with_serials(mut self) -> Self {
+        self.t.file("/sys/block/vdb/serial", "TARGET-1\n");
+        let mut v = self.lay.v.clone();
+        let disk = v.at_mut(&["storage", "disks", "0"]).unwrap();
+        disk.put("serial", "SOURCE-1");
+        self.lay = Layout::from_json(v).unwrap();
+        self
+    }
+
+    /// vdb unplugged, and back as vdc.
+    fn replug(&self) {
+        let mv = |a: &str, b: &str| std::fs::rename(self.t.p(a), self.t.p(b)).unwrap();
+        mv("/sys/block/vdb", "/sys/block/vdc");
+        mv("/dev/vdb", "/dev/vdc");
+        for (n, _, _) in PARTS {
+            let (was, is) = (format!("vdb{n}"), format!("vdc{n}"));
+            if self.s.exists(&format!("/dev/{was}")) {
+                let sys = |p: &str| format!("/sys/block/vdc/{p}");
+                mv(&sys(&was), &sys(&is));
+                mv(&format!("/dev/{was}"), &format!("/dev/{is}"));
+            }
+        }
+    }
+
     /// The root file system's device, where it's open, shows what it holds.
     fn show(&self) {
         if let Some(n) = self.node.borrow().as_ref() {
@@ -485,6 +510,31 @@ fn no_going_on_by_opening_what_format_never_made() {
         resume(B),
         r#"{"go_on":true,"why":[],"stages":["open","mount","restore","boot","close"]}"#
     );
+}
+
+/// A disk that came loose and is back under another name is the same disk, by
+/// its size, serial and WWID: format is due on it still.  Another disk of its
+/// size has no mark.
+#[test]
+fn a_disk_back_under_another_name_keeps_its_mark() {
+    let r = Rescue::array("again-replug", FAR).with_serials();
+    r.ok(A, &CLOSE);
+    r.ok(B, &PARTITION);
+    r.ok(B, &["--through", "assemble", "--commit"]);
+    r.ok(B, &["--only", "close", "--commit"]);
+    r.replug();
+    let resume = || {
+        let mut o = opts(B, &["--only", "status", "--json"]);
+        o.maps = vec![("vda".into(), "vdc".into())];
+        let v = crate::json::parse(&status::json_run(&r.lay, &o, &r.s).1).unwrap();
+        v.at(&["resume"]).unwrap().compact()
+    };
+    assert_eq!(
+        resume(),
+        r#"{"go_on":false,"why":["no format stage has ended since this session's partition stage, and Go on opens what's there without making anything; start again"],"stages":[]}"#
+    );
+    r.t.file("/sys/block/vdc/serial", "TARGET-2\n");
+    assert!(resume().contains(r#""go_on":true"#), "{}", resume());
 }
 
 /// B over a closed array that holds A's copy: nothing in the plan tells, as

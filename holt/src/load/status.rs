@@ -197,18 +197,27 @@ pub(crate) const UNFORMATTED: &str = "unformatted";
 /// on them (`finished_problems`).
 pub(crate) const FINISHED: &str = "finished";
 
-/// The mark WHAT on target T's disk: its file, and what it says, the disk's
-/// size and kernel identity (`unfinished_disk_line`).  By the disk alone, as
-/// each backup has a layout of its own.
+/// The mark WHAT on target T's disk: its file, named by a hash of the disk's
+/// size and kernel identity, as a disk that came loose may be back under
+/// another name (with neither serial nor WWID, its name is all that tells it
+/// from another), and what it says (`unfinished_disk_line`).  By the disk
+/// alone, as each backup has a layout of its own.
 pub(crate) fn disk_mark(what: &str, t: &target::TargetDisk, sys: &Sys) -> (String, String) {
+    let (serial, wwid) = target::kernel_identity(sys, t);
+    let name = if serial.is_empty() && wwid.is_empty() {
+        t.b.name.as_str()
+    } else {
+        ""
+    };
+    let disk = format!("{name}\n{}\n{serial}\n{wwid}", target::kernel_size(sys, t));
+    let file = crate::bytes::sha256_hex(disk.as_bytes());
     let says = unfinished_disk_line(t, sys) + "\n";
-    (format!("{RUN_DIR}/{what}/{}", t.b.name), says)
+    (format!("{RUN_DIR}/{what}/{file}"), says)
 }
 
 /// Whether T's disk has the mark WHAT.
 fn disk_marked(what: &str, t: &target::TargetDisk, sys: &Sys) -> bool {
-    let (mark, says) = disk_mark(what, t, sys);
-    sys.read(&mark) == Some(says)
+    sys.exists(&disk_mark(what, t, sys).0)
 }
 
 /// `disk_mark` of each of MAPPING's targets.

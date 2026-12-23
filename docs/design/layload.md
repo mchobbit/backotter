@@ -156,8 +156,10 @@ Nor do the file systems on the disks say that `format` ran: `partition`
 zeroes each partition's first 4 MiB (none on the BSDs, illumos and Haiku),
 and an md array whose data starts past that gives an earlier restore's back,
 UUIDs and all, when `assemble` makes it again.  So `partition` ends by
-writing `RUN_DIR/unformatted/DISK` for each target (its size, serial and
-WWID; no layout, as each backup has its own), which only the end of a
+writing `RUN_DIR/unformatted/HASH` for each target (HASH is its size's,
+serial's and WWID's, as a disk that came loose may be back under another
+name; its size's and name's where it has neither serial nor WWID; no
+layout, as each backup has its own), which only the end of a
 `format` stage removes (or of a `restore` stage, which then went into file
 systems made by hand), and `format`'s row is "not done" while it's there,
 whichever runs the two stages are in (QA 3).

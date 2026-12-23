@@ -129,7 +129,7 @@ Read from the code, so the protocol is built on what's there.
   `RUN_DIR/STAGE.unfinished` mark (written as each begins, removed after
   its last command) is this layout's (audit exec-1, exec-3).  Nor is format
   between a partition stage's end and a format stage's, or a restore
-  stage's, on the same disk (`RUN_DIR/unformatted/DISK`, layload.md; QA 3).
+  stage's, on the same disk (`RUN_DIR/unformatted/HASH`, layload.md; QA 3).
 - `exec::run`: the same checks first (exit 4 on any problem, nothing
   written); `--commit` refused under `--sysroot` or not root (exit 1);
   `--through` skips a stage status shows done or nothing to do (no skip
@@ -1037,7 +1037,7 @@ names resolve): `status::rows`, structured.
   there are no Go on (the first run stopped before format ended); behind
   containers that can't be told until they're open, and mount then fails
   on what's missing.  Nor is there one, in the session the partition stage
-  ran in, before a format stage has ended (`RUN_DIR/unformatted/DISK`): the
+  ran in, before a format stage has ended (`RUN_DIR/unformatted/HASH`): the
   file systems there may be an earlier restore's.
   Otherwise the Resume screen offers only Start
   again: `--only close` if anything is open, then `--only partition` with
@@ -2566,7 +2566,7 @@ the rigs see nothing new.
   `thin_restore`'s raw volumes and LV snapshots, the atimes' capture all
   come after the archiver) and after the stage's read-back.  Neither is
   ever written into the restored tree (Principle 3).  With it goes
-  `RUN_DIR/finished/DISK` for each target, which stays until a stage makes
+  `RUN_DIR/finished/HASH` for each target, which stays until a stage makes
   the disk anew (J19).
 - Under `--json`, status's restore row is done only with `restore.done`
   (see `bko-holt-status`), and `--through`'s skip reads that row, so a
@@ -2635,8 +2635,8 @@ mut-1, for a run that would wipe (below):
   `--through`), which wipes first.
 - **Nor under a finished one in text mode** (QA 3), whose users run single
   stages and make things by hand: once a restore stage has ended
-  (`RUN_DIR/finished/DISK`: the target's size, serial and WWID, as
-  `unformatted/DISK`; gone as a stage that makes the disk anew begins), a
+  (`RUN_DIR/finished/HASH`, by the target's size, serial and WWID, as
+  `unformatted/HASH`; gone as a stage that makes the disk anew begins), a
   run in which `assemble` or `format` would make anew what is on a target
   that `--erase` doesn't name, with no `partition` stage of its own, has the
   same code.  Without this, `--through mount` after `--only close` made the

@@ -574,6 +574,30 @@ other sessions' runs.
      zfs-dkms zfsutils-linux` (ZFS from trixie contrib, built by DKMS against
      the running kernel's headers; check `modprobe zfs`). bcachefs-tools and
      ufsutils aren't packaged for trixie.
+   - Two of the stock udev rules masked, so that the host never assembles or
+     activates a guest's RAID or LVM by itself (vm-mount, compare.py and the
+     guest builders do that explicitly, and an array or group the host took
+     first makes their disks busy): `for r in 64-md-raid-assembly 69-lvm; do
+     sudo ln -sfn /dev/null /etc/udev/rules.d/$r.rules; done; sudo udevadm
+     control --reload`, while no guest disk is attached. Leave 55-dm, 56-lvm,
+     60-persistent-storage-dm and 63-md-raid-arrays alone: they make the
+     `/dev/VG`, `/dev/mapper` and `/dev/md` names the scripts use. No
+     initramfs rebuild is needed. Not for a host whose own disks are on LVM or
+     md. Cinqcent since 2026-11-07, the other five since 2026-12-23. Keep
+     vm-mount's and vm-umount's undo of what a host activated: a reinstalled
+     host has the stock rules until this step.
+   - DNS: the router first, then two public servers, in
+     `/etc/NetworkManager/conf.d/90-bko-dns.conf` (`[global-dns]`
+     `options=timeout:2,attempts:2`; `[global-dns-domain-*]`
+     `servers=192.168.68.1,8.8.8.8,1.1.1.1`), then `sudo nmcli general reload`.
+     The router's DHCP gives 8.8.8.8 alone, so one server that didn't answer
+     stopped name lookups on every host. A slirp guest asks the first server
+     only. All six hosts since 2026-12-23.
+   - CPU clock: no boost (`/etc/tmpfiles.d/bko-no-boost.conf`: `w
+     /sys/devices/system/cpu/cpufreq/boost - - - - 0`). Measured 2026-12-23 at
+     base clock with every thread on `openssl speed rsa4096`: Cage and Czerny
+     85-86 C within a minute, Clementi 91 C after 34 s, so the Ryzen 7 255 boxes
+     have no room for it either.
    - python3-virt-firmware (`virt-fw-vars`), for `vm-run --mok`: the guests
      whose `vm-run-options` enroll a MOK (anduinos2, solus49) don't boot
      without it. Choubox lacked it at its join (GuestTest2All

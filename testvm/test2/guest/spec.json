@@ -3438,6 +3438,40 @@
     "established": false
    },
    "notes": "Peppermint OS's Devuan edition (peppermint_devuan-amd64.iso: Devuan 6 excalibur, Xfce, runit as PID 1) as its Calamares 3.3.14 lays out Erase disk + Encrypt system (make-peppermint.sh around realworld/peppermint-bootstrap.sh, BackShot1's installer replay, in realworld/peppermint-bootstrap-qemu.sh's PEPPERMINT_GUEST mode): a 300 MiB ESP at /boot/efi, one LUKS1 volume holding ext4 / with /boot inside, no swap; crypttab's /crypto_keyfile.bin in the initramfs (initramfs-tools), GRUB_ENABLE_CRYPTODISK=y, shim and GRUB at the removable path EFI/BOOT only (vm-run-options --uefi --no-secure-boot --disk-serials BKOPEPTEST --memory 4096: no NVRAM entry and no uefi-vars.fd, a fresh variable store each boot), so GRUB asks for the passphrase on the serial console at every boot and console-boot.py, or vm-update, types console-passphrase; apt from Devuan's archive, so S-apt; boot-state.sh reads runit's services (/etc/service), B-lin; the harness lists bs1-common and bs1-verify, which only the rehearsal's adopt and drive paths use (PEPPERMINT_GUEST stops before them), because check-manifests --spec follows peppermint-bootstrap-qemu.sh's references; established false until its first GuestTest2 run"
+  },
+  "sparky": {
+   "kind": "ssh",
+   "plat": "linux",
+   "memory": 4096,
+   "harness": [
+    "testvm/make-sparky.sh",
+    "testvm/realworld/sparky-bootstrap.sh",
+    "testvm/realworld/sparky-bootstrap-qemu.sh",
+    "testvm/console-boot.py",
+    "stick/add-ssh-key.sh",
+    "testvm/realworld/backshot1/bs1-common",
+    "testvm/realworld/backshot1/bs1-verify",
+    "testvm/update/in-guest.sh#Linux.common",
+    "testvm/update/in-guest.sh#Linux.apt",
+    "testvm/compare/boot-state.sh",
+    "testvm/test2/guest/new-guest.sh"
+   ],
+   "judge": [
+    "entry:testvm/test2/guest/known-lines.json#apt"
+   ],
+   "checks": {
+    "pm": "apt",
+    "rules": {
+     "source": "S-apt",
+     "loader": "L-grub",
+     "kernel": "K-deb",
+     "boot": "B-lin",
+     "mounts": "M-lin"
+    },
+    "fw": "uefi",
+    "established": false
+   },
+   "notes": "SparkyLinux 8.4 \"Seven Sisters\" Xfce (sparkylinux-8.4-x86_64-xfce.iso: Debian 13 trixie base, systemd) as its Calamares 3.3.14 lays out Erase disk + Encrypt system (make-sparky.sh around realworld/sparky-bootstrap.sh, BackShot1's installer replay, in realworld/sparky-bootstrap-qemu.sh's SPARKY_GUEST mode): a 300 MiB ESP at /boot/efi, one LUKS1 volume holding ext4 / with /boot inside, no swap; crypttab's /crypto_keyfile.bin in the initramfs (initramfs-tools), GRUB_ENABLE_CRYPTODISK=y, shim and Debian's signed GRUB in EFI/Sparky from grub-install's NVRAM entry \"Sparky\", a copy in EFI/debian and GRUB at the fallback (vm-run-options --uefi --no-secure-boot --guest-vars uefi-vars.fd --disk-serials BKOSPKTEST --memory 4096: the installer's variable store and the install disk's serial); GRUB asks for the passphrase on the serial console at every boot and console-boot.py, or vm-update, types console-passphrase; apt from Debian's and Sparky's archives, so S-apt; the harness lists bs1-common and bs1-verify, which only the rehearsal's adopt and drive paths use (SPARKY_GUEST stops before them), because check-manifests --spec follows sparky-bootstrap-qemu.sh's references; established false until its first GuestTest2 run"
   }
  }
 }

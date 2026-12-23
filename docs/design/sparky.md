@@ -1254,3 +1254,12 @@ verify, esp-before/after, restored-boot).
 - **The farm guest**: `testvm/make-sparky.sh` ("The farm guest (sparky)").
   Publishing and registering it is the main machine's (the list in
   docs/design/tuxedo.md, "What only the main machine can do").
+  **Registered on main 2026-12-23**, held (holds.json): classes.json (family
+  Obscure, the UEFI list), holt/spec.json, guest/spec.json (established
+  false), estimates.tsv (holt from spk1's 581 s, guest as peppermint's),
+  holttest1all.batch, rebuild-one.sh's recipe, rescuegrind/img-wide.tsv.
+  Not yet: ram-sizes.tsv's row (D 11, M 4, from the 9.5 GiB peak) and the
+  holttest1d README's 1Obscure row, as testvm/holttest1d/ was another
+  session's that day; the vm-store publish through Chopin, before the
+  janitor's `*-wt` rule prunes chopin's `/bkoscratch/sparky-wt` (21 days,
+  about 2027-01-04); then the first HoltTest2 and its corpus dump.

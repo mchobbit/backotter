@@ -251,6 +251,14 @@ UEFI.add("peppermint")
 NEW_GUESTS.add("peppermint")
 PM["apt"] += " peppermint"
 PM_OF["peppermint"] = "apt"
+# sparky (2026-12-23, docs/design/sparky.md "The farm guest (sparky)"): GuestTest2's and a
+# HoltTest2 source (family Obscure), UEFI, held until published and its corpus dump is in; no
+# SticTest2 check.
+GUESTS.append("sparky")
+UEFI.add("sparky")
+NEW_GUESTS.add("sparky")
+PM["apt"] += " sparky"
+PM_OF["sparky"] = "apt"
 # gnomeos51 and gnomeos51-tpm (2026-12-12, docs/design/gnome-os.md "What registration did"):
 # HoltTest2 sources (family Obscure, UEFI) on GN7's HoltTest1 PASS; gnomeos51 is a SticTest2
 # check too.  Not GuestTest2's yet: guest/spec.json has no entry and excludes neither, so,

@@ -697,6 +697,16 @@ fn whole_setup() {
     let doc = bko_backup::status::doc(&s);
     assert_eq!(doc.get_str("format"), Some("bko-backup-status"));
 
+    // Damage recorded for a repository set up before this one doesn't stop
+    // the runs, nor does status say so; this one's does.
+    for (repo, stops) in [("another", false), (c.repository_id.as_str(), true)] {
+        let mark = format!(r#"{{"repository_id": "{repo}", "packs": [], "found": "?"}}"#);
+        bko_backup::state::write_file(&t.paths.state, "damaged", mark.as_bytes()).unwrap();
+        let s = bko_backup::status::gather(&mut t).unwrap();
+        assert_eq!(s.damaged_mark, stops, "{repo}");
+    }
+    bko_backup::state::remove_file(&t.paths.state, "damaged").unwrap();
+
     // A thin LV a run stopped at its pool's ceiling (state's lvm-live):
     // status says it; setup again removes it (BB8).
     let held = bko_backup::state::HeldLv {

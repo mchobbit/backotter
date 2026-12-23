@@ -833,8 +833,9 @@ this spec left it open, and what later steps fill in:
   neither whole nor damaged), nothing is taken out: the mark is written
   and stays, exit 1 with the unread packs' names.
 - The damage mark is a state file `damaged` (its repository ID, packs,
-  when, by what); one for another repository is ignored.  `check`
-  marks too, never untags.
+  when, by what); one for another repository is ignored, by `status`
+  too; one that can't be read stops the runs, and `status` counts it.
+  `check` marks too, never untags.
 - The target drive: found by `/dev/disk/by-uuid`, used where the
   system mounted it (read-write, at its root), else mounted
   `nosuid,nodev,noexec` at `/run/bko-backup/target` in the run's

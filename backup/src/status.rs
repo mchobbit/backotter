@@ -18,6 +18,7 @@ use crate::state::{self, State};
 use crate::store;
 use bko_holt::json::{Obj, Value};
 use std::fmt::Write as _;
+use std::path::Path;
 
 /// How many of the last runs status lists.
 pub const RUNS_SHOWN: usize = 5;
@@ -148,6 +149,13 @@ pub struct Status {
     pub lvm_live: Vec<state::HeldLv>,
 }
 
+/// Whether the damage the state in DIR records stops the runs into the
+/// repository `REPOSITORY_ID`, read as a run reads it: an earlier
+/// repository's doesn't, a record that can't be read does.
+fn damaged(dir: &Path, repository_id: &str) -> bool {
+    !matches!(run::owed::damage(dir, repository_id), Ok(None))
+}
+
 /// Gathers the status over H.
 ///
 /// # Errors
@@ -200,7 +208,7 @@ pub fn gather(h: &mut dyn SetupHost) -> Result<Status, Stop> {
                 damaged_tagged,
             }
         });
-    let damaged_mark = paths.state.join(state::DAMAGED).exists();
+    let damaged_mark = damaged(&st.dir, &st.config.repository_id);
     let seq = backups
         .as_ref()
         .ok()
@@ -500,6 +508,23 @@ mod tests {
         let d = doc(&s);
         assert_eq!(d.get_str("format"), Some("bko-backup-status"));
         assert_eq!(d.get("damaged"), Some(&Value::Bool(true)));
+    }
+
+    /// Only the damage of the repository set up now stops the runs: a
+    /// record of an earlier one's doesn't count, one that can't be read
+    /// does.
+    #[test]
+    fn damage_of_this_repository() {
+        let t = bko_holt::testutil::TempDir::new("bkob-status");
+        let d = t.path().join("st");
+        state::ensure_dir(&d).unwrap();
+        assert!(!damaged(&d, "r1"));
+        let doc = r#"{"repository_id": "r1", "packs": ["p1"], "found": "2026-12-16T00:00:00Z"}"#;
+        state::write_file(&d, state::DAMAGED, doc.as_bytes()).unwrap();
+        assert!(damaged(&d, "r1"));
+        assert!(!damaged(&d, "r2"), "setup moved to another repository");
+        state::write_file(&d, state::DAMAGED, b"nope").unwrap();
+        assert!(damaged(&d, "r2"), "it may be this one's");
     }
 
     fn snap(id: &str, t: &str, tags: &[&str], label: &str) -> Snapshot {

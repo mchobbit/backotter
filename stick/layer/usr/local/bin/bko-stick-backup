@@ -770,7 +770,7 @@ LOG=$WORK/run.log
 # never a profile of the system's (/etc/rustic, root's own) or its hooks.
 PROFILE=$WORK/archiver-profile.toml
 (umask 077 && : >"$PROFILE") || die "can't write $PROFILE"
-rm -f "$RUN"/log/{init,open,backup,backup-esp,merge,snapshots,check,tag,tag-q46,tag-partial}.log
+rm -f "$RUN"/log/{init,open,backup,backup-esp,backup-be,merge,snapshots,check,tag,tag-q46,tag-partial}.log
 [[ $DRY == yes ]] && say "dry run: nothing will be written"
 # Low-RAM mode (boot-menu.md, LR2 and "Automatic low-RAM mode"): the archiver's thread cap,
 # before anything runs one (bko-stick-lib).

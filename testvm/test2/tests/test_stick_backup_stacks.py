@@ -366,6 +366,22 @@ class Unreadable(LibBase):
         self.assertEqual(lines, ["/usr/bin\tleft out: Error: Error while backing up `/usr/bin`"], r.stderr)
         self.assertFalse((self.t / "rustic-args").exists())
 
+    def test_each_run_starts_without_the_last_runs_logs(self):
+        # F12: rustic-bko's --log-file appends (log4rs) and /run/backotter
+        # lives for the whole boot: every log a run writes (rlog NAME) is
+        # removed at its start, or a second run's unreadable_list reads the
+        # first run's warnings too.
+        text = SCRIPT.read_text()
+        used = set(re.findall(r"\$\(rlog ([a-z0-9-]+)\)", text))
+        if '$(rlog "backup-$part")' in text:
+            parts = re.search(r"^    for part in ([a-z ]+); do$", text, re.M)
+            self.assertTrue(parts, "the ESP/BE loop moved")
+            used |= {"backup-" + x for x in parts.group(1).split()}
+        rm = re.search(r'^rm -f "\$RUN"/log/\{([a-z0-9,-]+)\}\.log$', text, re.M)
+        self.assertTrue(rm, "the run's rm of its logs moved")
+        self.assertIn("backup-be", used)
+        self.assertEqual(used - set(rm.group(1).split(",")), set())
+
     def test_list_waits_for_the_snapshot(self):
         # The list is made once the run's snapshot is known, from it.
         text = SCRIPT.read_text()

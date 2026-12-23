@@ -412,6 +412,104 @@ class U51RowsHolt(RecordsMixin, unittest.TestCase):
         self.assertEqual(rows_holt.classify({"result": "RESULT: FAIL (2 of 30)"}, None, 1, 1, 2,
                                             rerun_why="rescuer-made")[:2], ("FAIL", "fail"))
 
+    # A shell error in a phase ends the driver's loop over them all, and a driver whose
+    # ht1-lib.sh doesn't count them (test_ht1_phases.py) says RESULT: PASS (2026-12-23).
+    def broken_off(self, name, began, ended):
+        """NAME's records with the report of the phases BEGAN alone, and the phases.tsv rows of ENDED."""
+        k = self.k(name)
+        rep_, tsv = os.path.join(k, "report.txt"), os.path.join(k, "logs", "phases.tsv")
+        out, phase = [], None
+        for line in rd(rep_).splitlines(True):
+            phase = line.split()[1].rstrip(":") if line.startswith("== ") else None if line.startswith("RAM disk") else phase
+            if phase is None or phase in began:
+                out.append(line)
+        wr(rep_, "".join(out))
+        wr(tsv, "".join(x for x in rd(tsv).splitlines(True) if x.split("\t")[0] in ("phase",) + ended))
+        return k
+
+    def test_a_pass_of_phases_that_never_ended_is_harness(self):
+        for name, gv, driver in (("linux-pass", "debian13", "ht1.sh"), ("bsd-pass", "freebsd15", "ht1-bsd.sh"),
+                                 ("offline-pass", "sculpt2610", "ht1-offline.sh")):
+            with self.subTest(driver=driver):
+                all4 = tuple(rows_holt.ALL_PHASES)
+                row = self.build(self.broken_off(name, all4, all4), gv, driver=driver)
+                self.assertEqual((row["verdict"], row["valid"]), ("PASS", True), row["note"])
+                row = self.build(self.broken_off(name, all4[:3], all4[:2]), gv, driver=driver)
+                self.complete_ok(row)
+                self.assertEqual((row["extra"]["result"], row["verdict"], row["class"]), ("RESULT: PASS", "HARNESS", "harness"))
+                self.assertIn("RESULT: PASS, but phase rebuild never ended; phase verify never ran", row["note"])
+                self.assertEqual(row["needs"]["harness"], "FAIL")
+
+    def test_a_pass_without_its_phases_tsv_is_harness(self):
+        for text in (None, "", "\0\0\0"):
+            k = self.k("linux-pass")
+            tsv = os.path.join(k, "logs", "phases.tsv")
+            os.remove(tsv) if text is None else wr(tsv, text)
+            row = self.build(k, "debian13")
+            self.assertEqual(row["verdict"], "HARNESS")
+            self.assertIn("; ".join(f"phase {p} never ended" for p in rows_holt.ALL_PHASES), row["note"])
+
+    def test_a_refusal_variants_two_phases(self):
+        two = ("source", "rebuild")
+        for ended, want in ((two, "PASS"), (("source",), "HARNESS")):
+            k = self.broken_off("linux-pass", two, ended)
+            rep_ = os.path.join(k, "report.txt")
+            wr(rep_, rd(rep_).replace("phases: source backup rebuild verify", "phases: source rebuild"))
+            row = self.build(k, "debian13-nearfull")
+            self.assertEqual(row["verdict"], want, row["note"])
+            self.assertNotIn("not source and rebuild", row["note"] or "")
+
+    def test_a_rerun_in_k_is_judged_by_its_own_phases(self):
+        # HT_RAM=0: a rerun of later phases adds its rows to phases.tsv, and ht1-bsd.sh its lines to
+        # report.txt too: the row is the last run's, never the attempt's before it.
+        for driver, name, gv in (("ht1-bsd.sh", "bsd-pass", "freebsd15"), ("ht1.sh", "linux-pass", "debian13")):
+            with self.subTest(driver=driver):
+                k = self.k(name)
+                rep_, tsv = os.path.join(k, "report.txt"), os.path.join(k, "logs", "phases.tsv")
+                first = rd(rep_).replace("PASS the dumps agree", "FAIL the dumps differ").replace("RESULT: PASS", "RESULT: FAIL (1)")
+                self.assertIn("FAIL the dumps differ", first)
+                again = (f"HoltTest1 {gv}, run r4all, 2026-11-08T03:00:00Z, phases: verify\n== verify\nPASS the dumps agree (0 fields)\n"
+                         "RAM disk: peak 0.1 GiB, reserved 3 GiB; memory: not measured (no reservation's scope)\nRESULT: PASS\n")
+                wr(rep_, (first if driver == "ht1-bsd.sh" else "") + again)
+                row = self.build(k, gv, driver=driver)   # (the rerun's own verify broke off: the row there is the first's)
+                self.assertEqual(row["verdict"], "HARNESS")
+                self.assertIn("RESULT: PASS, but phase verify never ended", row["note"])
+                wr(tsv, rd(tsv) + "verify\t2026-11-08T03:00:01Z\t60\t1024\t1024\t3\tdisk\t0\n")
+                row = self.build(k, gv, driver=driver)
+                self.complete_ok(row)
+                self.assertEqual((row["verdict"], row["valid"], row["start"]), ("PASS", False, "2026-11-08T03:00:00Z"))
+                self.assertIn("phases verify, not all four", row["note"])
+                self.assertEqual((row["counts"]["PASS"], row["counts"]["FAIL"], row["fails"]), (1, 0, []))
+
+    def test_phase_gaps(self):
+        def gaps(asked, began, ended, start="2026-11-08T02:00:00Z"):
+            rep = rows_holt.parse_report(f"HoltTest1 x, run r, 2026-11-08T02:00:00Z, phases: {asked}\n"
+                                         + "".join(f"== {p}: x\n" for p in began.split()) + "RESULT: PASS\n")
+            return rows_holt.phase_gaps(rep, [{"phase": p, "start_utc": start} for p in ended.split()])
+        four = "source backup rebuild verify"
+        self.assertIsNone(gaps(four, four, four))
+        self.assertEqual(gaps(four, four, "source backup rebuild"), "RESULT: PASS, but phase verify never ended")
+        self.assertEqual(gaps(four, "source backup rebuild", four), "RESULT: PASS, but phase verify never ran")
+        # (A run from source has every row: a clock set back as it began takes none away.)
+        self.assertIsNone(gaps(four, four, four, start="2026-11-08T01:59:59Z"))
+        self.assertIsNotNone(gaps("verify", "verify", "verify", start="2026-11-08T01:59:59Z"))
+        # Phases asked for twice (by hand).
+        twice = "source live rebuild verify rebuild verify"
+        self.assertIsNone(gaps(twice, twice, twice))
+        self.assertEqual(gaps(twice, "source live rebuild verify rebuild", "source live rebuild verify"),
+                         "RESULT: PASS, but phase rebuild never ended; phase verify never ran")
+        self.assertIsNone(rows_holt.phase_gaps(rows_holt.parse_report("RESULT: PASS\n"), []))   # (no header: invalid, build() says)
+
+    def test_classify_gaps(self):
+        rep, why = {"result": "RESULT: PASS"}, "RESULT: PASS, but phase verify never ran"
+        for attempt, kw in ((1, {}), (2, {}), (2, {"flake": True}), (2, {"rerun_why": "host-lost"})):
+            self.assertEqual(rows_holt.classify(rep, "pass: records only", 0, 0, attempt, gaps=why, **kw), ("HARNESS", "harness", why))
+        self.assertEqual(rows_holt.classify(rep, "overrun: records only; harness: x", 0, 0, gaps=why), ("HARNESS", "harness", why))
+        # A run that says no PASS is what it was: its phases weren't all to run.
+        self.assertEqual(rows_holt.classify({"result": "RESULT: FAIL (1)"}, None, 1, 1, gaps=why)[:2], ("FAIL", "fail"))
+        self.assertEqual(rows_holt.classify(rep, "swept: records only", None, None, gaps=why)[:2], ("LOST", "lost"))
+        self.assertEqual(rows_holt.classify(rep, None, 143, 143, gaps=why)[:2], ("LOST", "lost"))
+
     def test_the_pins_image_line_is_checked_under_its_key_name(self):
         # (+img keys the pin as rescuer/img-PLAT, keys.py's @image: a re-pin during the run is seen)
         self.assertEqual(rows_holt.rescuer_name("/bkoscratch/test2/img-pin/netbsd/rescuer.img"), "rescuer/img-netbsd")

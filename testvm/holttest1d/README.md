@@ -2021,10 +2021,12 @@ All three drivers write the same way, through `ht1-lib.sh`:
   `kept.txt`) and this host's facts and appends one row to
   `T2_HOST_ROOT/ledger/HOST.jsonl` (default `/bkoscratch/test2`): the
   cell (`holt:GUEST[+VARIANT]`), its verdict (PASS, FAIL, HARNESS for a
-  refusal, an overrun or no RESULT line, LOST for a run ended by a signal
-  or whose records couldn't be copied), the per-check needs, the inputs it
-  was keyed on, the tree's commit (a copy's `T2-COPY.json`, else the
-  synced tree's `.backotter-commit`) and the wear tag.  It is best effort:
+  refusal, an overrun, no RESULT line or a `RESULT: PASS` whose report and
+  phases.tsv don't show every phase asked for begun and ended, LOST for a
+  run ended by a signal or whose records couldn't be copied), the
+  per-check needs, the inputs it was keyed on, the tree's commit (a copy's
+  `T2-COPY.json`, else the synced tree's `.backotter-commit`) and the wear
+  tag.  It is best effort:
   at most 35 s, nothing written into R or K, and one `note:` line in the
   caller's log, `note: Test2 ledger row ID` or why there is none (no
   `t2-host` in that testvm/, its exit, or `took over 30 s`); the exit code,

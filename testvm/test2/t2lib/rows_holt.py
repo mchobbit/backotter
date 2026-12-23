@@ -28,7 +28,8 @@ Verdicts and classes (for the stop rules):
                        rescuer (rerun_why rescuer-made: a PASS that couldn't count, not a FAIL),
                        or that its host went away under attempt 1 (rerun_why host-lost: run.HostWatch)
     FAIL, fail         a check failed
-    HARNESS, harness   refused (exit 2), stopped over its reservation before its RESULT line, no RESULT line
+    HARNESS, harness   refused (exit 2), stopped over its reservation before its RESULT line, no RESULT line,
+                       RESULT: PASS without every phase asked for begun and ended (phase_gaps)
     LOST, lost         swept (the run died), ended by a signal, its records not copied to K
 """
 
@@ -267,10 +268,14 @@ def need_of(text):
 
 
 def parse_report(text):
-    """report.txt: {needs, counts, fails, result, start, notes, header, phases (the ones asked for)}."""
-    needs, counts, fails, notes = {}, {"PASS": 0, "FAIL": 0, "LIMIT": 0}, [], []
+    """report.txt: {needs, counts, fails, result, start, notes, header, phases (the ones asked for),
+    began (the ones with an "== P" line)}."""
+    needs, counts, fails, notes, began = {}, {"PASS": 0, "FAIL": 0, "LIMIT": 0}, [], [], []
     result = start = header = phases = None
-    for line in (text or "").splitlines():
+    lines = (text or "").splitlines()
+    # (From its last header on: ht1-bsd.sh adds a rerun in K, HT_RAM=0, to the attempt's before it.)
+    heads = [i for i, line in enumerate(lines) if line.startswith("HoltTest1 ")]
+    for line in lines[heads[-1] if heads else 0:]:
         if line.startswith("HoltTest1 ") and header is None:
             header = line
             m = re.search(r", (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ), phases: (.*)$", line)
@@ -284,16 +289,40 @@ def parse_report(text):
                 needs[n] = v
             if v == "FAIL" and len(fails) < MAX_FAILS:
                 fails.append(_cut(rest))
+        elif line.startswith("== "):
+            began.append(re.match(r"\w*", line[3:]).group(0))
         elif line.startswith("RESULT: "):
             result = line
         elif line.startswith("note: "):
             notes.append(line[6:])
     return {"needs": needs, "counts": counts, "fails": fails, "result": result, "start": start,
-            "notes": notes, "header": header, "phases": phases}
+            "notes": notes, "header": header, "phases": phases, "began": began}
 
 
-def classify(rep, kept, rc, code, attempt=1, flake=False, refused=False, lost=False, rerun_why=None):
-    """(verdict, class, why) of a run (see the module's docstring)."""
+def phase_gaps(rep, phases):
+    """Why a RESULT: PASS isn't one: the phases REP (parse_report()'s) was asked for that never began
+    (no "== P" line) or never ended (no row of this run's in PHASES, parse_phases()'), or None.  A shell
+    error in a phase (a $((...)) over a command's empty answer, say) ends the driver's whole loop over
+    its phases, and the driver goes on after it with no FAIL said: ht1-lib.sh's ht_summary says one
+    then, and this holds a run without it.  (BackShot2's own: testvm/backshot2/bs2lib/tier1.py phase_gaps.)"""
+    asked, began = rep["phases"], list(rep["began"])
+    if not asked:
+        return None   # (unknown: build() makes the row invalid)
+    # (A run from source has a phases.tsv of its own; a rerun of later phases in K, HT_RAM=0, adds its
+    # rows to the attempt's before it.)
+    ended = [p["phase"] for p in phases if asked[0] == "source" or (p["start_utc"] or "") >= rep["start"]]
+    gaps = []
+    for p in asked:   # (a phase asked for twice ran twice)
+        if p not in began or p not in ended:
+            gaps.append(f"phase {p} never {'ran' if p not in began else 'ended'}")
+        for had in (began, ended):
+            if p in had:
+                had.remove(p)
+    return "RESULT: PASS, but " + "; ".join(gaps) if gaps else None
+
+
+def classify(rep, kept, rc, code, attempt=1, flake=False, refused=False, lost=False, rerun_why=None, gaps=None):
+    """(verdict, class, why) of a run (see the module's docstring); GAPS: phase_gaps()'s."""
     if refused:
         return "HARNESS", "harness", "refused before any phase"
     if lost:
@@ -303,6 +332,8 @@ def classify(rep, kept, rc, code, attempt=1, flake=False, refused=False, lost=Fa
     if kept.startswith("swept:"):
         return "LOST", "lost", "the run died: swept (" + _cut(kept, 120) + ")"
     if result == "RESULT: PASS" and code == 0:
+        if gaps:
+            return "HARNESS", "harness", gaps
         # (A run stopped over its reservation only after its RESULT line keeps that verdict,
         # as ht_end says: every check ran.  The overrun is a note.)
         late = ("overran its reservation after its RESULT line: " + _cut(kept.partition("harness: ")[2], 120)) \
@@ -835,7 +866,7 @@ def build(argv, hostctx=None):
 
     # Verdict, needs.
     verdict, klass, why = classify(rep, kept, a.rc, a.code, attempt, bool((ce or {}).get("flake")),
-                                   a.refused, a.lost, (ce or {}).get("rerun_why"))
+                                   a.refused, a.lost, (ce or {}).get("rerun_why"), phase_gaps(rep, phases))
     # The one-time rescuer copies this run made (ht1-bsd.sh's note): the plan keyed them
     # missing, so holt.run reruns the cell at their sums.
     made = [m.group(1) for m in (re.match(r"made the one-time rescuer (/\S+)", n) for n in rep["notes"]) if m]

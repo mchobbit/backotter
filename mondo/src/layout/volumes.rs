@@ -7,7 +7,7 @@ use super::fdisk::Disk;
 use super::lvm::{LvmGroup, LvmSize, LvmVolume, VgText};
 use super::make::{Words, Work, device as is_device, lvm_name, made_hex};
 use super::mountlist::MountRow;
-use super::{Bad, Found, Whence, refuse};
+use super::{Bad, Found, Whence, refuse, show::size};
 use crate::entry::show;
 use crate::json::{Obj, Value};
 use crate::report::Refusal;
@@ -316,6 +316,7 @@ fn no_disk(work: &mut Work<'_>, g: &Group<'_>) -> Result<(), Refusal> {
         what: format!("the volume group {} isn't made", g.name),
         why: "no record says which disks it is on, and nothing on it is in the backup".into(),
         risk: "the restored system waits for it at boot, unless fstab says nofail".into(),
+        ..Words::default()
     };
     let from = (Whence::Record, "mountlist.txt");
     work.marks
@@ -503,15 +504,21 @@ fn from_file(
         work.marks
             .checked(path, Whence::File, &source, &["mountlist", "fdisk"]);
     } else {
-        let words = Words {
-            what: format!("the volumes of {} are as {source} has them", g.name),
-            why: "no size in the records confirms that the file is as new as the disks".into(),
-            risk: "volumes as they once were: the files may not fit".into(),
-        };
-        work.marks
-            .guess("lvm_unchecked", vec![path], (Whence::File, &source), words);
+        unchecked(work, &g.name, &listing(&volumes, extent), (path, &source));
     }
     Ok((value, volumes))
+}
+
+/// The VOLUMES of GROUP at PATH are SOURCE's, and nothing says that it is new.
+fn unchecked(work: &mut Work<'_>, group: &str, volumes: &str, (path, source): (String, &str)) {
+    let words = Words {
+        what: format!("the volumes of {group} are as {source} has them: {volumes}"),
+        why: "no size in the records confirms that the file is as new as the disks".into(),
+        risk: "volumes as they once were: the files may not fit".into(),
+        ..Words::default()
+    };
+    work.marks
+        .guess("lvm_unchecked", vec![path], (Whence::File, source), words);
 }
 
 /// A PV of the file that no row of the mountlist has.
@@ -711,19 +718,37 @@ fn made_up(work: &mut Work<'_>, g: &Group<'_>) -> Result<(Value, Vec<Volume>), R
         .set("creation_host", "bko-mondo")
         .set("creation_time", 0u64)
         .build();
-    guesses(work, &g.name);
+    let id = value.get_str("id").unwrap_or("").to_string();
+    guesses(work, (&g.name, &id), &volumes, extent);
     Ok((value, volumes))
 }
 
-fn guesses(work: &mut Work<'_>, group: &str) {
+/// VOLUMES and their sizes, exactly.
+fn listing(volumes: &[Volume], extent: u64) -> String {
+    let one = |v: &Volume| {
+        let n = v.bytes / extent.max(1);
+        format!("{} {}, {n} extents", v.lv, size(v.bytes))
+    };
+    volumes.iter().map(one).collect::<Vec<_>>().join("; ")
+}
+
+fn guesses(work: &mut Work<'_>, (group, id): (&str, &str), volumes: &[Volume], extent: u64) {
     let at = format!("/storage/lvm/volume_groups/{}", work.volumes.groups.len());
     let why = format!("the backup has no /etc/lvm/backup/{group} that can be read");
     let words = Words {
         what: format!(
-            "the volumes of {group} lie one after the other, with the sizes that are known"
+            "the volumes of {group} lie one after the other, with the sizes that are known, in \
+             extents of {}: {}",
+            size(extent),
+            listing(volumes, extent)
         ),
         why: why.clone(),
         risk: "a volume may be too small for its files, and stripes are gone".into(),
+        change: volumes
+            .iter()
+            .map(|v| format!("{group}/{}.extents={}", v.lv, v.bytes / extent.max(1)))
+            .collect(),
+        ..Words::default()
     };
     let from = (Whence::Derived, "the mountlist and the log");
     let paths = vec![
@@ -732,9 +757,10 @@ fn guesses(work: &mut Work<'_>, group: &str) {
     ];
     work.marks.guess("lvm_layout", paths, from, words);
     let words = Words {
-        what: format!("new LVM ids for {group} and its volumes"),
+        what: format!("new LVM ids for {group}, {id}, and its volumes"),
         why,
         risk: "what names one of the old ids doesn't find it".into(),
+        ..Words::default()
     };
     work.marks.guess(
         "lvm_uuids",

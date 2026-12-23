@@ -1,5 +1,6 @@
 //! Which names of the file lists matter, and how much is below a directory.
 
+use super::homes::{fscrypt, mark};
 use std::collections::BTreeMap;
 
 /// Without the first slash, everywhere.
@@ -60,6 +61,7 @@ pub fn wanted(name: &[u8]) -> bool {
         || child(b"usr/lib/modules/")
         || child(b"lib/modules/")
         || child(b"etc/lvm/backup/")
+        || std::str::from_utf8(name).is_ok_and(|n| mark(n).is_some() || fscrypt(n).is_some())
         || THERE.iter().chain(&SMALL).any(|n| n.as_bytes() == name)
 }
 
@@ -170,6 +172,9 @@ mod tests {
             "etc/fstab",
             "etc/multipath.conf",
             "usr/bin/dracut",
+            ".fscrypt",
+            "home/.fscrypt",
+            "home/.ecryptfs/ann",
         ] {
             assert!(wanted(name.as_bytes()), "{name}");
         }

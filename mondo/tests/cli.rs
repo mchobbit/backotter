@@ -1289,28 +1289,19 @@ fn arg(p: &Path) -> &str {
 fn a_layout_is_made_checked_and_accepted() {
     let tmp = Tmp::new("layout");
     let b = real_backup(tmp.join("m"), "deb");
-    let ran = b.mondo("layout", &[]);
-    assert_eq!(ran.exit, 4, "{}{}", ran.out, ran.err);
-    assert!(
-        ran.out.starts_with("Backup of deb12: Debian GNU/Linux 12"),
-        "{}",
-        ran.out
-    );
-    assert!(ran.out.contains("\n? ext_features: "), "{}", ran.out);
-    assert!(
-        ran.out
-            .ends_with("\nNothing was written: that needs --output FILE.\n")
-    );
-
     let file = tmp.join("deb.json");
     let ran = b.mondo("layout", &["--output", arg(&file)]);
     assert_eq!(ran.exit, 4);
-    assert!(
-        ran.out
-            .contains(&format!("\nWritten to {}.  1 point is open.", arg(&file)))
-    );
-    assert!(ran.out.contains(" --map vda=TARGET\n"), "{}", ran.out);
     let first = fs::read(&file).unwrap();
+    let format = || {
+        let text = fs::read_to_string(&file).unwrap();
+        json::parse(&text)
+            .unwrap()
+            .get_str("format")
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(format(), "bko-mondo-draft");
     assert_eq!(file.metadata().unwrap().mode() & 0o7777, 0o600);
     // Nothing is replaced, and the same backup gives the same bytes.
     let ran = b.mondo("layout", &["--json", "--output", arg(&file)]);
@@ -1324,6 +1315,11 @@ fn a_layout_is_made_checked_and_accepted() {
     assert_eq!(doc.get_str("file"), Some(arg(&other)));
     assert_eq!(doc.get_bool("written"), Some(true));
     assert_eq!(doc.get_bool("accepted"), Some(false));
+    assert_eq!(doc.get_bool("loadable"), Some(false));
+    let open = doc.arr_at(&["layout", "mondo", "open"]);
+    assert_eq!(open[0].get_str("level"), Some("start"));
+    let grade = doc.str_at(&["layout", "mondo", "grade", "name"]);
+    assert_eq!(grade, Some("proven"));
     assert_eq!(doc.u64_at(&["media", "count"]), Some(1));
     let sha = run(Command::new("sha256sum").arg(&other), b"");
     let sha = String::from_utf8(sha).unwrap();
@@ -1355,13 +1351,10 @@ fn a_layout_is_made_checked_and_accepted() {
     let doc = ran.json();
     assert_eq!((ran.exit, doc.get_bool("written")), (0, Some(true)));
     assert_eq!(doc.get_bool("accepted"), Some(true));
+    assert_eq!(doc.get_bool("loadable"), Some(true));
+    assert_eq!(format(), "bko-holt");
     let ran = b.mondo("layout", &["--check", arg(&file)]);
     assert_eq!(ran.exit, 0, "{}", ran.out);
-    assert!(
-        ran.out.ends_with("\nIt is accepted as it is.\n"),
-        "{}",
-        ran.out
-    );
     // Once more: there is nothing to do.
     let ran = b.mondo("layout", &accept);
     assert_eq!((ran.exit, ran.json().get_bool("written")), (0, Some(false)));
@@ -1375,8 +1368,178 @@ fn a_layout_is_made_checked_and_accepted() {
     let edit = &doc.arr_at(&["edits"])[0];
     assert_eq!(edit.get_str("path"), Some("/host/hostname"));
     assert_eq!(edit.get_str("file"), Some("deb13"));
+    // bko-holt can't see that, and would load it.
+    assert_eq!(doc.get_bool("loadable"), Some(true));
     let ran = b.mondo("layout", &accept);
     assert_eq!((ran.exit, ran.json().get_str("code")), (3, Some("hash")));
+}
+
+/// Nothing printed invites to load a draft, or to accept without a look.
+#[test]
+fn the_page_says_what_comes_next_and_nothing_else() {
+    let tmp = Tmp::new("layout-next");
+    let b = real_backup(tmp.join("m"), "deb");
+    let medium = b.dir(1);
+    let medium = arg(&medium);
+    let page = |args: &[&str], want: i32| {
+        let ran = b.mondo("layout", args);
+        assert_eq!(ran.exit, want, "{}{}", ran.out, ran.err);
+        assert!(!ran.out.contains("--hash"), "{}", ran.out);
+        assert_eq!(ran.out.contains("bko-holt load "), want == 0, "{}", ran.out);
+        ran.out
+    };
+    let out = page(&[], 4);
+    assert!(
+        out.starts_with("Backup of deb12: Debian GNU/Linux 12"),
+        "{out}"
+    );
+    let level =
+        "\nIf one of these is wrong, the restored system may not start:\n  ext4 on vda1, vda3: ";
+    assert!(out.contains(level), "{out}");
+    let end = format!(
+        "\nNothing has been written to a disk.  To go on with these guesses, write the\n\
+         layout to a file first, and then accept that:\n    \
+         bko-mondo layout --output FILE --media {medium}\n"
+    );
+    assert!(out.ends_with(&end), "{out}");
+
+    let file = tmp.join("deb.json");
+    let name = arg(&file);
+    let to_accept = format!(
+        "\nNothing has been written to a disk.  To go on with these guesses:\n    \
+         bko-mondo layout --accept {name} --media {medium}\n"
+    );
+    let out = page(&["--output", name], 4);
+    let end = format!(
+        "\nWritten to {name}, as a draft: bko-holt doesn't load it until it is accepted.\n{to_accept}"
+    );
+    assert!(out.ends_with(&end), "{out}");
+    let out = page(&["--check", name], 4);
+    assert!(
+        out.ends_with(&format!("\nIt isn't accepted.\n{to_accept}")),
+        "{out}"
+    );
+
+    // Accepted: a look at it, and then `load`.
+    let doc = b.mondo("layout", &["--json", "--check", name]).json();
+    let token = doc.get_str("token").unwrap();
+    let load = format!("  bko-holt load {name} --map vda=TARGET\nTARGET is the disk to erase");
+    let next = format!("  bko-mondo layout --check {name} --media {medium}\n{load}");
+    let out = page(&["--accept", name, "--hash", token], 0);
+    let end = format!("\nAccepted, and written to {name}.  Next:\n{next}");
+    assert!(out.contains(&end), "{out}");
+    let out = page(&["--accept", name, "--hash", token], 0);
+    assert!(
+        out.contains(&format!("\nIt is accepted as it is.  Next:\n{next}")),
+        "{out}"
+    );
+    let out = page(&["--check", name], 0);
+    assert!(
+        out.contains(&format!("\nIt is accepted as it is.  Next:\n{load}")),
+        "{out}"
+    );
+
+    // Changed after that.  bko-holt can't see it.
+    let text = fs::read_to_string(&file).unwrap();
+    fs::write(&file, text.replace("\"deb12\"", "\"deb13\"")).unwrap();
+    let ran = b.mondo("layout", &["--check", name]);
+    assert_eq!(ran.exit, 4);
+    let says = "\nIt isn't accepted.  But bko-holt would load it: ";
+    assert!(
+        ran.out.contains(says) && ran.out.ends_with(&to_accept),
+        "{}",
+        ran.out
+    );
+}
+
+/// The format alone changed by hand, either way, and a file from before there
+/// were drafts.
+#[test]
+fn a_format_that_nobody_accepted_is_caught() {
+    let tmp = Tmp::new("layout-format");
+    let b = real_backup(tmp.join("m"), "deb");
+    let file = tmp.join("a.json");
+    assert_eq!(b.mondo("layout", &["--output", arg(&file)]).exit, 4);
+    let text = fs::read_to_string(&file).unwrap();
+    let (draft, ready) = ("\"bko-mondo-draft\"", "\"bko-holt\"");
+    let swap = |from: &str, to: &str| {
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains(from));
+        fs::write(&file, text.replacen(from, to, 1)).unwrap();
+    };
+    let check = || {
+        let ran = b.mondo("layout", &["--json", "--check", arg(&file)]);
+        let doc = ran.json();
+        let get = |k| doc.get_bool(k).unwrap();
+        (ran.exit, get("accepted"), get("loadable"))
+    };
+    let target = tmp.join("t");
+    fs::create_dir(&target).unwrap();
+    let unpack = || {
+        let args = ["--json", "--target", arg(&target), "--layout", arg(&file)];
+        let doc = b.mondo("unpack", &args).json();
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        let get = |k| doc.get_str(k).unwrap().to_string();
+        (get("code"), get("text"))
+    };
+    swap(draft, ready);
+    assert_eq!(check(), (4, false, true));
+    let (code, why) = unpack();
+    assert_eq!(code, "layout_not_accepted");
+    assert!(why.contains("though bko-holt loads it"), "{why}");
+    // What a program is given of it is a draft again.
+    let doc = b.mondo("layout", &["--json", "--check", arg(&file)]).json();
+    assert_eq!(doc.str_at(&["layout", "format"]), Some("bko-mondo-draft"));
+
+    let token = doc.get_str("token").unwrap().to_string();
+    let accept = ["--accept", arg(&file), "--hash", &token];
+    assert_eq!(b.mondo("layout", &accept).exit, 0);
+    assert_eq!(check(), (0, true, true));
+    swap(ready, draft);
+    assert_eq!(check(), (4, false, false));
+    assert_eq!(unpack().0, "layout_not_accepted");
+    assert_eq!(b.mondo("layout", &accept).exit, 0);
+    assert_eq!(check(), (0, true, true));
+
+    let old = text
+        .replace(draft, ready)
+        .replace("\"schema\": 2", "\"schema\": 1");
+    fs::write(&file, old).unwrap();
+    let (code, why) = unpack();
+    assert_eq!(code, "layout_old");
+    assert!(why.contains("make it again with `bko-mondo layout --output`"));
+    for form in ["--check", "--accept"] {
+        let args = ["--json", form, arg(&file), "--hash", &token];
+        let args = &args[..if form == "--check" { 3 } else { 5 }];
+        let ran = b.mondo("layout", args);
+        let doc = ran.json();
+        assert_eq!((ran.exit, doc.get_str("code")), (3, Some("layout_old")));
+    }
+}
+
+/// `--hash` is for a program, which has no terminal on stdin.
+#[test]
+fn nobody_accepts_on_a_terminal_what_they_were_not_shown() {
+    let tmp = Tmp::new("layout-hash");
+    let b = real_backup(tmp.join("m"), "deb");
+    let file = tmp.join("a.json");
+    assert_eq!(b.mondo("layout", &["--output", arg(&file)]).exit, 4);
+    let before = fs::read(&file).unwrap();
+    let doc = b.mondo("layout", &["--json", "--check", arg(&file)]).json();
+    let token = doc.get_str("token").unwrap();
+    let disc = b.dir(1);
+    let args = ["layout", "--accept", arg(&file), "--hash", token];
+    let args = [&args[..], &["--media", arg(&disc)]].concat();
+    let Some((exit, text)) = on_a_terminal(&args, "") else {
+        eprintln!("skipped: no `script` here");
+        return;
+    };
+    assert_eq!(exit, 2, "{text}");
+    assert!(
+        text.contains("Leave it out: --accept shows them here"),
+        "{text}"
+    );
+    assert_eq!(fs::read(&file).unwrap(), before);
 }
 
 #[test]
@@ -1427,8 +1590,8 @@ fn a_layout_that_cannot_be_written_or_read_says_why() {
     let broken = text.replace("\"start_lba\": 2048", "\"start_lba\": 63");
     assert_ne!(broken, text);
     let broken = broken.replace(
-        "\"format\": \"bko-holt\"",
-        "\"format\": \"bko-holt\", \"x\": 1",
+        "\"format\": \"bko-mondo-draft\"",
+        "\"format\": \"bko-mondo-draft\", \"x\": 1",
     );
     fs::write(&file, broken.replacen("\"vda1\"", "\"vda9\"", 1)).unwrap();
     let ran = b.mondo("layout", &["--json", "--check", arg(&file)]);
@@ -1736,7 +1899,7 @@ fn only_the_word_accept_is_a_yes() {
             return;
         };
         assert_eq!(exit, 4, "{no:?}: {text}");
-        assert!(text.contains("\n? ext_features: "), "{text}");
+        assert!(text.contains("\n  ext4 on vda1, vda3: "), "{text}");
         assert!(
             text.contains("\nType accept to take this point as it is: "),
             "{text}"
@@ -1752,8 +1915,9 @@ fn only_the_word_accept_is_a_yes() {
     assert!(text.contains("\nAccepted, and written to "), "{text}");
     assert_eq!(b.mondo("layout", &["--check", arg(&file)]).exit, 0);
     let (exit, text) = on_a_terminal(&args, "").unwrap();
+    assert_eq!(exit, 0, "{text}");
     assert!(
-        exit == 0 && text.ends_with("It is accepted as it is.\n"),
+        text.contains("\nIt is accepted as it is.  Next:\n"),
         "{text}"
     );
 }
@@ -1809,6 +1973,17 @@ fn unpack_wants_an_accepted_layout_and_its_file_systems() {
     // The set has only what `layout` reads.
     assert_eq!(out.status.code(), Some(4), "{doc:?}");
     assert_eq!(doc.get_str("format"), Some("bko-mondo-unpack"));
+    // What to look at, for who asked, and nowhere in the target.
+    let now = doc.arr_at(&["check_now"]);
+    let now: Vec<_> = now
+        .iter()
+        .map(|o| (o.get_str("code"), o.get_str("level")))
+        .collect();
+    assert_eq!(now, [(Some("ext_features"), Some("start"))]);
+    let grep = Command::new("grep")
+        .args(["-rlF", "Check these now", arg(&t)])
+        .output();
+    assert_eq!(grep.unwrap().stdout, b"");
     let fixture = "tests/fixtures/layout/deb/files/";
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(fixture);
     for name in ["etc/fstab", "boot/grub/grub.cfg"] {

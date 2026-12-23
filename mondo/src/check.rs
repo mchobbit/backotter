@@ -237,11 +237,9 @@ pub(crate) fn members(
                             damaged.extend(e.file);
                         }
                     }
-                    Kind::HardLink { to } => {
-                        if e.file.is_some_and(|f| damaged.contains(&f)) {
-                            let item = Item::same_file(Code::DataDamaged, &e.path, to);
-                            r.incomplete(item.in_set(n));
-                        }
+                    Kind::HardLink { to } if e.file.is_some_and(|f| damaged.contains(&f)) => {
+                        let item = Item::same_file(Code::DataDamaged, &e.path, to);
+                        r.incomplete(item.in_set(n));
                     }
                     _ => {}
                 }

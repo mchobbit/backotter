@@ -1,8 +1,9 @@
 //! `bko-mondo layout`: its three forms, from the media to the file.
 
 use super::accept::{self, Judged};
+use super::assemble::READY;
 use super::file::{self, Spot};
-use super::{Answers, Facts, Stop, facts, gather, make, show};
+use super::{Answers, Facts, Level, Stop, facts, gather, make, show};
 use crate::codec::Tools;
 use crate::entry;
 use crate::json::{self, Value};
@@ -101,13 +102,17 @@ pub fn run(action: &Action, with: With<'_>) -> Result<Done, Failed> {
                 EXIT_OK
             };
             let layout = accept::current(&read.layout, &judged);
-            let mut end = String::new();
-            if judged.open() {
-                let _ = writeln!(end, "\nIt isn't accepted.  To accept it as it is:");
-                let _ = writeln!(end, "  {}", accept_command(file, with.media));
+            let end = if judged.open() {
+                let mut end = String::from("\nIt isn't accepted.");
+                if judged.slipped() {
+                    end.push_str(SLIPPED);
+                }
+                format!("{end}\n{}", go_on(&judged.made, file, with.media))
             } else {
-                end = format!("\n{}\n", settled(&judged));
-            }
+                // `--check` is the last step before this one.
+                let load = load(&layout, file);
+                format!("\n{}  Next:\n{load}", settled(&judged))
+            };
             let report = Report {
                 action: "check",
                 file: Some(file),
@@ -124,11 +129,34 @@ pub fn run(action: &Action, with: With<'_>) -> Result<Done, Failed> {
     }
 }
 
+/// Neither `load` nor who looks at the file's format can see it.
+const SLIPPED: &str = "  But bko-holt would load it: the file was changed after it was
+accepted, or its format was changed by hand.  Don't load it as it is.";
+
 fn settled(judged: &Judged) -> &'static str {
     if judged.accepted {
         "It is accepted as it is."
     } else {
-        "Nothing in it needs to be accepted."
+        NOTHING_OPEN
+    }
+}
+
+const NOTHING_OPEN: &str = "Mondo recorded everything that is needed.  There is nothing to accept.";
+
+/// The end of the page of a layout that isn't accepted.
+fn go_on(made: &Value, file: &Path, media: &[PathBuf]) -> String {
+    format!(
+        "\nNothing has been written to a disk.  To go on with {}:\n    {}\n",
+        these(made),
+        command("--accept", file, media)
+    )
+}
+
+fn these(made: &Value) -> &'static str {
+    if made.arr_at(&["mondo", "open"]).is_empty() {
+        "it as it is"
+    } else {
+        "these guesses"
     }
 }
 
@@ -174,23 +202,44 @@ impl Read {
     }
 }
 
+/// A layout that `unpack` may go by.
+#[derive(Debug)]
+pub struct Usable {
+    pub layout: Value,
+    /// The open points, accepted, whose outcome only the restored system
+    /// shows: those of the levels `start` and `loss`.
+    pub look_at: Vec<Value>,
+}
+
 /// The layout FILE is good for MEDIA and nothing in it waits for a yes: what
 /// `unpack --layout` asks before it writes.
 ///
 /// # Errors
 ///
 /// `--check`'s, and `layout_not_accepted`.
-pub fn usable(file: &Path, dirs: &[PathBuf], media: &Media, tools: &Tools) -> Result<Value, Stop> {
+pub fn usable(file: &Path, dirs: &[PathBuf], media: &Media, tools: &Tools) -> Result<Usable, Stop> {
     let read = Read::open(file)?;
     let judged = accept::judge(&read.layout, &facts(media, tools)?)?;
     if judged.open() {
-        let text = format!(
-            "the layout has open points nobody accepted: {}",
-            accept_command(file, dirs)
-        );
+        let what = if judged.slipped() {
+            "the layout was changed after it was accepted, or never was, though bko-holt loads it"
+        } else {
+            "the layout has open points nobody accepted"
+        };
+        let text = format!("{what}: {}", command("--accept", file, dirs));
         return Err(Refusal::new("layout_not_accepted", text).into());
     }
-    Ok(read.layout)
+    let open = judged.made.arr_at(&["mondo", "open"]);
+    let mut look_at: Vec<Value> = open
+        .iter()
+        .filter(|o| matches!(show::level_of(o), Level::Start | Level::Loss))
+        .cloned()
+        .collect();
+    look_at.sort_by_key(show::level_of);
+    Ok(Usable {
+        layout: read.layout,
+        look_at,
+    })
 }
 
 fn anew(answers: &Answers, output: Option<&Path>, with: With<'_>) -> Result<Done, Failed> {
@@ -225,7 +274,7 @@ fn anew(answers: &Answers, output: Option<&Path>, with: With<'_>) -> Result<Done
             end = next(&layout, path, with.media);
         }
         (Some(_), _) => end.push_str("\nBKO_HOLT_NO_COMMIT is set: nothing was written.\n"),
-        (None, _) => end.push_str("\nNothing was written: that needs --output FILE.\n"),
+        (None, _) => end = unwritten_yet(&layout, answers, with.media),
     }
     let report = Report {
         action: "make",
@@ -268,6 +317,12 @@ fn accepted(file: &Path, hash: Option<&str>, with: With<'_>) -> Result<Done, Fai
                     what the user was shown";
         return Err(refuse(make::USAGE, text));
     }
+    // It asks nothing, so whoever is there would accept what they never saw.
+    if hash.is_some() && io::stdin().is_terminal() {
+        let text = "--hash is for a program that has shown the points itself.  Leave it out: \
+                    --accept shows them here, and asks";
+        return Err(refuse(make::USAGE, text));
+    }
     let read = Read::open(file)?;
     let (media, facts) = backup(with)?;
     let judged = accept::judge(&read.layout, &facts)?;
@@ -286,7 +341,8 @@ fn accepted(file: &Path, hash: Option<&str>, with: With<'_>) -> Result<Done, Fai
         exit: EXIT_OK,
     };
     if !judged.open() {
-        let end = format!("\n{}\n", settled(&judged));
+        let next = after(&read.layout, file, with.media);
+        let end = format!("\n{}  Next:\n{next}", settled(&judged));
         return report.done(with.json, &end, true);
     }
     // What was shown for the question isn't shown again after it.
@@ -309,6 +365,7 @@ fn accepted(file: &Path, hash: Option<&str>, with: With<'_>) -> Result<Done, Fai
     read.spot.replace(&bytes).map_err(unwritten)?;
     let judged = Judged {
         accepted: true,
+        loads: true,
         ..judged.clone()
     };
     report.written = true;
@@ -318,7 +375,7 @@ fn accepted(file: &Path, hash: Option<&str>, with: With<'_>) -> Result<Done, Fai
     let name = quoted(file);
     let end = format!(
         "\nAccepted, and written to {name}.  Next:\n{}",
-        load(&layout, file)
+        after(&layout, file, with.media)
     );
     report.done(with.json, &end, !shown)
 }
@@ -384,6 +441,12 @@ impl Report<'_> {
             .set("token", token)
             .set("file_sha256", self.file_sha256.clone())
             .set("accepted", self.judged.is_some_and(|j| j.accepted))
+            // As the file is, not as it should be.
+            .set(
+                "loadable",
+                self.judged
+                    .map_or_else(|| self.layout.get_str("format") == Some(READY), |j| j.loads),
+            )
             .set(
                 "edits",
                 accept::edits(self.judged.map_or(&[], |j| &j.edits)),
@@ -395,10 +458,11 @@ impl Report<'_> {
     /// the one word that is a yes.
     fn ask(&self, on_stderr: bool) -> bool {
         let points = self.judged.map_or(0, points);
-        let these = if points == 1 {
-            "this point as it is".into()
-        } else {
-            format!("these {points} points as they are")
+        let these = match points {
+            // Only its format says that it is a draft.
+            0 => "this layout as it is".into(),
+            1 => "this point as it is".into(),
+            n => format!("these {n} points as they are"),
         };
         let say = |text: String| {
             if on_stderr {
@@ -430,18 +494,42 @@ fn points(judged: &Judged) -> usize {
 
 /// What to do with the file that was just written.
 fn next(layout: &Value, file: &Path, media: &[PathBuf]) -> String {
-    let count = |key| layout.arr_at(&["mondo", key]).len();
-    let points = count("open") + count("answers");
-    let mut out = format!("\nWritten to {}.", quoted(file));
-    if points > 0 {
-        let s = if points == 1 { " is" } else { "s are" };
-        let _ = write!(out, "  {points} point{s} open.");
+    let name = quoted(file);
+    if accept::wanting(layout) {
+        let end = go_on(layout, file, media);
+        return format!(
+            "\nWritten to {name}, as a draft: bko-holt doesn't load it until it is accepted.\n{end}"
+        );
     }
-    out.push_str("  Next:\n");
-    if points > 0 {
-        let _ = writeln!(out, "  {}", accept_command(file, media));
+    let next = after(layout, file, media);
+    format!("\n{NOTHING_OPEN}\n\nWritten to {name}.  Next:\n{next}")
+}
+
+/// The end of the page of a layout that is in no file.
+fn unwritten_yet(layout: &Value, answers: &Answers, media: &[PathBuf]) -> String {
+    let mut command = String::from("bko-mondo layout --output FILE");
+    for a in answers.list() {
+        let _ = write!(command, " --set {}", show::word(&render::plain(&a)));
     }
-    out + &load(layout, file)
+    for m in media {
+        let _ = write!(command, " --media {}", quoted(m));
+    }
+    if accept::wanting(layout) {
+        format!(
+            "\nNothing has been written to a disk.  To go on with {}, write the\n\
+             layout to a file first, and then accept that:\n    {command}\n",
+            these(layout)
+        )
+    } else {
+        format!("\n{NOTHING_OPEN}\n\nNo file was written.  For one:\n    {command}\n")
+    }
+}
+
+/// The commands for a layout that is accepted, or needs no yes: a look at it,
+/// since `load` sees no change made after this, and then `load`.
+fn after(layout: &Value, file: &Path, media: &[PathBuf]) -> String {
+    let check = command("--check", file, media);
+    format!("  {check}\n{}", load(layout, file))
 }
 
 /// How to name a disk to bko-holt's `--map`, which takes no serial number.
@@ -480,8 +568,8 @@ fn load(layout: &Value, file: &Path) -> String {
     out
 }
 
-fn accept_command(file: &Path, media: &[PathBuf]) -> String {
-    let mut out = format!("bko-mondo layout --accept {}", quoted(file));
+fn command(form: &str, file: &Path, media: &[PathBuf]) -> String {
+    let mut out = format!("bko-mondo layout {form} {}", quoted(file));
     for m in media {
         let _ = write!(out, " --media {}", quoted(m));
     }
@@ -497,12 +585,7 @@ fn quoted(path: &Path) -> String {
     else {
         return entry::show(bytes);
     };
-    let safe = |b: &u8| b.is_ascii_alphanumeric() || b"/._-+=:,@%".contains(b);
-    if !bytes.is_empty() && bytes.iter().all(safe) {
-        text.into()
-    } else {
-        format!("'{}'", text.replace('\'', "'\\''"))
-    }
+    show::word(text)
 }
 
 #[cfg(test)]
@@ -531,21 +614,54 @@ mod tests {
             &["/mnt/a".into(), "/mnt/b".into()],
         );
         let want = "
-Written to /root/ubuefi.json.  2 points are open.  Next:
-  bko-mondo layout --accept /root/ubuefi.json --media /mnt/a --media /mnt/b
+Written to /root/ubuefi.json, as a draft: bko-holt doesn't load it until it is accepted.
+
+Nothing has been written to a disk.  To go on with these guesses:
+    bko-mondo layout --accept /root/ubuefi.json --media /mnt/a --media /mnt/b
+";
+        assert_eq!(got, want);
+        let got = after(&v, Path::new("/root/ubuefi.json"), &["/mnt/a".into()]);
+        let want = "  bko-mondo layout --check /root/ubuefi.json --media /mnt/a
   bko-holt load /root/ubuefi.json --map vda=TARGET
 TARGET is the disk to erase, at least 16 GiB.
 Name it by its link in /dev/disk/by-id (\"ls -l /dev/disk/by-id\" shows which
 disk each one is), or like /dev/sdb if it has no link there.
 ";
         assert_eq!(got, want);
+        // Nothing to accept: at once.
+        let mut whole = v.clone();
+        set(&mut whole, "/mondo/open", Value::Arr(Vec::new()));
+        let got = next(&whole, Path::new("a"), &["/m".into()]);
+        let start = "
+Mondo recorded everything that is needed.  There is nothing to accept.
+
+Written to a.  Next:
+  bko-mondo layout --check a --media /m
+  bko-holt load a --map vda=TARGET
+";
+        assert!(got.starts_with(start), "{got}");
         // bko-holt takes no serial number there.
         let mut two = rlvm();
         data_group(&mut two, "data", &["a"]);
-        let got = next(&made(&two, &["vdb.use=yes"]), Path::new("a"), &[]);
+        let v = made(&two, &["vdb.use=yes"]);
+        assert!(!next(&v, Path::new("a"), &[]).contains("bko-holt load"));
+        let got = after(&v, Path::new("a"), &[]);
         assert!(got.contains(" --map vda=TARGET --map vdb=TARGET\nEach TARGET"));
         assert!(got.contains("\nName each by its link in /dev/disk/by-id ("));
         assert!(!got.contains("serial"));
+    }
+
+    #[test]
+    fn a_layout_in_no_file_has_nothing_to_accept_yet() {
+        let set = answers(&["vda.use=yes", "boot.entry=ubuntu"]);
+        let v = make::make(&ubuefi(), &set).unwrap();
+        let got = unwritten_yet(&v, &set, &["/mnt/a b".into()]);
+        let want = "
+Nothing has been written to a disk.  To go on with these guesses, write the
+layout to a file first, and then accept that:
+    bko-mondo layout --output FILE --set boot.entry=ubuntu --set vda.use=yes --media '/mnt/a b'
+";
+        assert_eq!(got, want);
     }
 
     #[test]

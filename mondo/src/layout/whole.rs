@@ -25,12 +25,16 @@ fn golden(name: &str) -> Value {
     json::parse(&text).unwrap()
 }
 
-/// The layouts of the three machines, to the byte.  A change to one is a
-/// change to what is restored: by hand, with its reason.
+/// The layouts of the three machines, accepted, to the byte: what bko-holt
+/// loads.  A change to one is a change to what is restored: by hand, with its
+/// reason.
 #[test]
 fn the_real_backups_give_the_golden_layouts() {
     for name in fixture::ALL {
-        let mut got = made(&read(name), &[]);
+        let facts = read(name);
+        let file = made(&facts, &[]);
+        let judged = accept::judge(&file, &facts).unwrap();
+        let mut got = accept::accept(&file, &judged, "2026-12-22T12:30:00Z");
         let want = golden(name);
         set(
             &mut got,

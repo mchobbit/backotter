@@ -364,6 +364,7 @@ impl Named {
                 risk: "then the system doesn't find it.  Edit the line after the restore, \
                        before the first start"
                     .into(),
+                ..Words::default()
             };
             let from = (Whence::File, "/etc/fstab and the kernel command line");
             work.marks.left_out(code, Vec::new(), from, words);
@@ -520,6 +521,7 @@ fn gone(work: &mut Work<'_>, l: &FstabLine, why: &str) {
         what: format!("/etc/fstab names {spec} for {file}, which the new system won't have"),
         why: format!("the backup doesn't have it{why}"),
         risk: "the restored system waits for it at boot, and may stop there".into(),
+        ..Words::default()
     };
     let from = (Whence::File, "/etc/fstab");
     work.marks
@@ -742,6 +744,7 @@ fn unmounted(work: &mut Work<'_>, fstab: &[Value]) {
             what: format!("mounted, but not by /etc/fstab: {}", list.join(", ")),
             why: "/etc/fstab has no line for it, but the backup has files of it".into(),
             risk: "its files go into the file system above it, which may be too small".into(),
+            ..Words::default()
         };
         let from = (Whence::Record, "mountlist.txt and mount in Mondo's log");
         work.marks.left_out("not_mounted", Vec::new(), from, words);

@@ -42,8 +42,11 @@ says what in it is a guess.
                 VG/LV.extents, VG/LV.fs-uuid, boot.entry, boot.generator,
                 boot.disk
   --check FILE  look at a layout made before, perhaps edited since
-  --accept FILE the same, then ask, and mark it as accepted
-  --hash HEX    accept without asking: the token (--json) of what was shown
+  --accept FILE the same, then ask, and mark it as accepted: bko-holt loads no
+                layout with a guess in it before that
+  --hash HEX    for a program that has shown the points itself: accept without
+                asking what has this token (--json).  Not with a terminal on
+                stdin
   --json        one JSON document on stdout instead of text
   -h, --help    this text
   -V, --version
@@ -264,6 +267,7 @@ fn with_layout(action: &Action, a: &Args, tools: &Tools) -> Result<u8, layout::F
 fn run(a: &Args, tools: &Tools) -> Result<u8, Stop> {
     let media = Media::open(&a.media, tools)?;
     let total = media.total();
+    let mut look_at = None;
     let (command, target, outcome) = match &a.command {
         Command::Unpack { target, layout } => {
             let layout = layout
@@ -272,8 +276,9 @@ fn run(a: &Args, tools: &Tools) -> Result<u8, Stop> {
                 .transpose()?;
             let mut target = Target::open(target, &a.media)?;
             if let Some(l) = &layout {
-                unpack::is_mounted(l, &target.mounts)?;
+                unpack::is_mounted(&l.layout, &target.mounts)?;
             }
+            look_at = layout.map(|l| l.look_at);
             let outcome = if a.dry_run {
                 let mut report = Report::default();
                 check::known(&media, &mut report);
@@ -308,6 +313,9 @@ fn run(a: &Args, tools: &Tools) -> Result<u8, Stop> {
         report: &report,
         stopped: stopped.as_ref().map(|s| s.0.as_str()),
         exit,
+        look_at: look_at
+            .as_deref()
+            .filter(|_| !a.dry_run && stopped.is_none()),
     };
     if a.json {
         print(&render::json(&shown).pretty());

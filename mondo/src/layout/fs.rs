@@ -543,11 +543,17 @@ fn uuids(work: &mut Work<'_>) -> Result<(), Refusal> {
             .iter()
             .map(|n| format!("{}/content/uuid", work.path(n)));
         let paths = paths.collect();
-        let on: Vec<String> = left.iter().map(|n| work.called(n)).collect();
+        let new = |n: &String| (work.called(n), work.contents[n].uuid.clone());
+        let new: Vec<_> = left.iter().map(new).collect();
+        let on: Vec<String> = new.iter().map(|(n, u)| format!("{n} ({u})")).collect();
+        let change = new.iter().map(|(n, u)| format!("{n}.fs-uuid={u}"));
+        let change = change.collect();
         let words = Words {
             what: format!("a new UUID for the file system on {}", on.join(", ")),
             why: "the backup doesn't have the old one".into(),
             risk: "what names the old one doesn't find it".into(),
+            change,
+            ..Words::default()
         };
         work.marks
             .guess("fs_uuid", paths, (Whence::Derived, "made up"), words);
@@ -811,7 +817,7 @@ fn ext(work: &mut Work<'_>, names: &[String]) -> Result<(), Refusal> {
     }
     let boot = work.boot_device().map(ToString::to_string);
     let (mut dropped, mut paths, mut inodes) = (BTreeSet::new(), Vec::new(), Vec::new());
-    let (mut from_file, mut plain) = (true, true);
+    let mut from_file = true;
     for name in &mine {
         let at = format!("{}/content", work.path(name));
         let device = bytes(work, name);
@@ -840,7 +846,6 @@ fn ext(work: &mut Work<'_>, names: &[String]) -> Result<(), Refusal> {
                 EXT_BLOCKS * block,
             ));
         }
-        plain &= d.features == usual(&c.kind);
         c.features = d.features;
         c.block_size = Some(block);
         c.inode_size = Some(d.inode_size);
@@ -876,27 +881,48 @@ fn ext(work: &mut Work<'_>, names: &[String]) -> Result<(), Refusal> {
         }
         work.contents.insert((*name).clone(), c);
     }
-    let on = |n: &String| format!("{} on {}", work.contents[n].kind, work.called(n));
-    let list: Vec<String> = mine.iter().map(|n| on(n)).collect();
-    let count = work.contents[mine[0]].features.len();
     let from = if from_file {
         (Whence::File, MKE2FS)
     } else {
         (Whence::Default, "the usual ones")
     };
     let words = Words {
-        what: format!(
-            "{}: the {}{count} features{}",
-            list.join(", "),
-            if plain { "usual " } else { "" },
-            if plain { "" } else { " of its own mke2fs.conf" }
-        ),
-        why: "Mondo doesn't record which features a file system had".into(),
-        risk: "if the system's GRUB or kernel can't read one, it won't start".into(),
+        what: alike(work, &mine),
+        why: NO_FEATURES.into(),
+        risk: CANT_READ.into(),
+        ..Words::default()
     };
     work.marks.guess("ext_features", paths, from, words);
     ext_rest(work, &inodes, &dropped);
     Ok(())
+}
+
+const NO_FEATURES: &str = "Mondo doesn't record which features a file system had";
+const CANT_READ: &str = "the system doesn't start if its GRUB or its kernel can't read one of them";
+
+/// How the ext file systems NAMES are made: those that are made alike
+/// together, every value that was used by its name.
+fn alike(work: &Work<'_>, names: &[&String]) -> String {
+    let mut all: Vec<(String, String, Vec<String>)> = Vec::new();
+    for name in names {
+        let c = &work.contents[*name];
+        let how = format!(
+            "block size {}, inode size {}, features {}",
+            c.block_size.unwrap_or(0),
+            c.inode_size.unwrap_or(0),
+            c.features.join(" ")
+        );
+        let on = work.called(name);
+        let same = |(k, h, _): &&mut (String, String, Vec<String>)| *k == c.kind && *h == how;
+        match all.iter_mut().find(same) {
+            Some((_, _, all)) => all.push(on),
+            None => all.push((c.kind.clone(), how, vec![on])),
+        }
+    }
+    let one = all
+        .iter()
+        .map(|(kind, how, on)| format!("{kind} on {}: {how}", on.join(", ")));
+    one.collect::<Vec<_>>().join("; ")
 }
 
 /// The file systems without a number of INODES, and the features that were
@@ -911,6 +937,7 @@ fn ext_rest(work: &mut Work<'_>, inodes: &[String], dropped: &BTreeSet<String>) 
             what: format!("how many inodes {} gets is left to mkfs", on.join(", ")),
             why: "the log has no `df -i` for it that can be used".into(),
             risk: "with very many small files the restore can run out of inodes".into(),
+            ..Words::default()
         };
         let from = (Whence::Default, "mke2fs");
         let paths = paths.collect();
@@ -996,13 +1023,15 @@ fn xfs(work: &mut Work<'_>, names: &[String]) -> Result<(), Refusal> {
     let list: Vec<String> = mine.iter().map(|n| work.called(n)).collect();
     let words = Words {
         what: format!(
-            "XFS on {}: the features for Linux {}.{} and later, 4096-byte blocks",
+            "XFS on {}: block size 4096, features {} (those for Linux {}.{} and later)",
             list.join(", "),
+            features.join(" "),
             row.0,
             row.1
         ),
-        why: "Mondo doesn't record which features a file system had".into(),
-        risk: "if the system's GRUB or kernel can't read one, it won't start".into(),
+        why: NO_FEATURES.into(),
+        risk: CANT_READ.into(),
+        ..Words::default()
     };
     let from = (Whence::Derived, "the oldest installed kernel");
     work.marks.guess("xfs_features", paths, from, words);
@@ -1108,6 +1137,7 @@ fn fat(work: &mut Work<'_>, names: &[String]) {
             what: format!("FAT32 on {}", on.join(", ")),
             why: "the log's `df` doesn't tell whether it was FAT16 or FAT32".into(),
             risk: "some old firmware may not read the EFI system partition".into(),
+            ..Words::default()
         };
         let paths = guessed.into_iter().map(|g| g.1).collect();
         work.marks.guess(
@@ -1179,6 +1209,7 @@ fn empty(work: &mut Work<'_>) {
             what: format!("{} {what}", list.join(", ")),
             why: why.into(),
             risk: "what was there is lost: it must come from another backup".into(),
+            ..Words::default()
         };
         let from = (Whence::Record, MOUNTLIST);
         work.marks.left_out(code, paths, from, words);

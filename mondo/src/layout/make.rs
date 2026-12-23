@@ -7,8 +7,8 @@ use super::fs::Content;
 use super::refuse::{self, Family};
 use super::volumes::{self, Volumes};
 use super::{
-    Answers, Bad, Found, Need, Note, Open, OpenKind, Origin, Stop, Whence, assemble, boot, disks,
-    fs, nolog, refs, verify,
+    Answers, Bad, Found, Level, Need, NotUnderstood, Note, Open, OpenKind, Origin, Stop, Whence,
+    assemble, boot, disks, fs, grade, homes, nolog, refs, verify,
 };
 use crate::entry::show;
 use crate::json::Value;
@@ -40,6 +40,56 @@ pub(super) struct Words {
     pub what: String,
     pub why: String,
     pub risk: String,
+    /// `NAME=VALUE` for `--set`, where there is one.
+    pub change: Vec<String>,
+    /// Where it isn't the usual one of its code.
+    pub level: Option<Level>,
+}
+
+/// The level of every code: docs/design/mondo-testing.md, "The levels of
+/// today's codes".  The tests hold each to its text.
+pub(super) const LEVELS: [(&str, Level); 34] = [
+    ("ext_inodes", Level::Stop),
+    ("lvm_layout", Level::Stop),
+    ("lvm_unchecked", Level::Stop),
+    ("disk_size", Level::Stop),
+    ("system_unproven", Level::Start),
+    ("ext_features", Level::Start),
+    ("xfs_features", Level::Start),
+    ("fat_bits", Level::Start),
+    ("fs_uuid", Level::Start),
+    ("boot_disk", Level::Start),
+    ("efi_entry", Level::Start),
+    ("efi_fallback", Level::Start),
+    ("generator", Level::Start),
+    ("table", Level::Start),
+    ("sector_size", Level::Start),
+    ("types", Level::Start),
+    ("bios_boot", Level::Start),
+    ("bootable", Level::Start),
+    ("hardware_name", Level::Start),
+    ("device_name", Level::Start),
+    ("mount_missing", Level::Start),
+    ("no_labels", Level::Start),
+    ("overruled", Level::Start),
+    ("starts", Level::Loss),
+    ("disk_left_out", Level::Loss),
+    ("mount_empty", Level::Loss),
+    ("not_mounted", Level::Loss),
+    ("empty_partition", Level::Loss),
+    ("empty_lv", Level::Loss),
+    ("efi_fallback_owner", Level::Loss),
+    ("encrypted_home", Level::Loss),
+    ("lvm_uuids", Level::Differs),
+    // Worse where a PARTUUID is made from it: `nolog::guesses`.
+    ("disk_id", Level::Differs),
+    ("not_understood", Level::Differs),
+];
+
+/// One that isn't in the table is as bad as can be.
+fn level(code: &str) -> Level {
+    let row = LEVELS.iter().find(|(c, _)| *c == code);
+    row.map_or(Level::Stop, |r| r.1)
 }
 
 impl Marks {
@@ -86,7 +136,7 @@ impl Marks {
         self.open(code, OpenKind::LeftOut, paths, (from, source), words);
     }
 
-    fn open(
+    pub(super) fn open(
         &mut self,
         code: &'static str,
         kind: OpenKind,
@@ -96,6 +146,7 @@ impl Marks {
     ) {
         self.open.push(Open {
             code,
+            level: words.level.unwrap_or_else(|| level(code)),
             kind,
             paths,
             from,
@@ -103,6 +154,7 @@ impl Marks {
             what: words.what,
             why: words.why,
             risk: words.risk,
+            change: words.change,
         });
     }
 
@@ -122,6 +174,13 @@ impl Marks {
             what: format!("{name} is {given}, as you say; the backup says {backup}"),
             why: format!("you gave --set {name}={given}; the other value is from {source}"),
             risk: risk(name).into(),
+            // Some of the backup's own are no answer: a type fdisk has no
+            // name for.
+            change: form(name, backup)
+                .map(|v| format!("{name}={v}"))
+                .into_iter()
+                .collect(),
+            ..Words::default()
         };
         self.open(
             "overruled",
@@ -346,6 +405,10 @@ pub(super) struct Work<'a> {
     pub facts: &'a Facts,
     pub asked: Asked<'a>,
     pub marks: Marks,
+    /// ID and major version, as the matrix has them.
+    pub system: (&'static str, &'static str),
+    /// `mondo.grade`.
+    pub grade: Value,
     pub family: Family,
     pub uefi: bool,
     pub disks: Vec<Disk>,
@@ -438,6 +501,16 @@ pub(super) fn made_guid(facts: &Facts, name: &str) -> String {
 /// A refusal, answers that are needed, or a fault of this program's own.  An
 /// answer that can't be taken has the code `USAGE`.
 pub fn make(facts: &Facts, answers: &Answers) -> Result<Value, Stop> {
+    make_it(facts, answers).map_err(|mut stop| {
+        let ours = [USAGE, "self_check"].contains(&stop.why.code);
+        if !ours && !stop.why.text.contains("--set ") {
+            stop.why.text = format!("{}.  {}", stop.why.text, refuse::WAY_ON);
+        }
+        stop
+    })
+}
+
+fn make_it(facts: &Facts, answers: &Answers) -> Result<Value, Stop> {
     let right = fs::put_right(facts);
     let facts: &Facts = &right;
     let family = refuse::check(facts)?;
@@ -459,6 +532,8 @@ pub fn make(facts: &Facts, answers: &Answers) -> Result<Value, Stop> {
             used: RefCell::default(),
         },
         marks: Marks::default(),
+        system: refuse::known_as(facts),
+        grade: Value::Null,
         family,
         uefi,
         disks: Vec::new(),
@@ -552,7 +627,10 @@ fn decide(work: &mut Work<'_>) -> Result<boot::Boot, Refusal> {
     volumes::plan(work, &groups)?;
     fs::plan(work)?;
     let refs = refs::plan(work)?;
-    boot::plan(work, refs)
+    let boot = boot::plan(work, refs)?;
+    homes::plan(work);
+    work.grade = grade::plan(work);
+    Ok(boot)
 }
 
 fn needs(needs: Vec<Need>) -> Stop {
@@ -571,14 +649,20 @@ fn needs(needs: Vec<Need>) -> Stop {
 }
 
 /// Every source that is there and can't be used, where that isn't refused:
-/// what it would have checked wasn't checked.
+/// what it would have checked wasn't checked.  A line that isn't understood is
+/// for the user to look at.  A place, a size or a UUID that such a source could
+/// have given is from another one, or has an open point of its own.
 fn unread(work: &mut Work<'_>) {
-    fn bad<T>(what: &str, f: &Found<T>) -> Option<String> {
+    enum Why<'a> {
+        Line(&'a NotUnderstood),
+        File(String),
+    }
+    fn bad<'a, T>(what: &str, f: &'a Found<T>) -> Option<Why<'a>> {
         let Found::Bad(b) = f else { return None };
         Some(match b {
-            Bad::NotUnderstood(n) if n.line > 0 => format!("{what} (line {})", n.line),
-            Bad::NotUnderstood(_) => what.into(),
-            Bad::Unreadable { why, .. } => format!("{what} ({why})"),
+            Bad::NotUnderstood(n) if n.line > 0 => Why::Line(n),
+            Bad::NotUnderstood(_) => Why::File(what.into()),
+            Bad::Unreadable { why, .. } => Why::File(format!("{what} ({why})")),
         })
     }
     let f = work.facts;
@@ -593,6 +677,8 @@ fn unread(work: &mut Work<'_>) {
         bad("the log's /proc/partitions", &f.partitions),
         bad("the log's df", &f.df),
         bad("the log's df -i", &f.df_inodes),
+        bad("/etc/raidtab", &f.raidtab),
+        bad("mdadm.conf", &f.mdadm),
         bad("/etc/hostname", &f.hostname),
         bad("/etc/default/grub", &f.default_grub),
         bad("/etc/kernel/cmdline", &f.kernel_cmdline),
@@ -622,9 +708,33 @@ fn unread(work: &mut Work<'_>) {
                 .map(|(n, g)| bad(&format!("EFI/{n}/grub.cfg"), g)),
         );
     }
-    let all: Vec<String> = all.into_iter().flatten().collect();
-    if !all.is_empty() {
-        let list = all.join(", ");
+    let (mut lines, mut files) = (Vec::new(), Vec::new());
+    for why in all.into_iter().flatten() {
+        match why {
+            Why::Line(n) => {
+                let text = show(n.text.as_bytes());
+                lines.push(format!("{}, line {}: {text}", n.what, n.line));
+            }
+            Why::File(f) => files.push(f),
+        }
+    }
+    if !lines.is_empty() {
+        let words = Words {
+            what: format!("not understood, and so not used: {}", lines.join("; ")),
+            why: "nothing was taken from a file or a part of the log with such a line, or \
+                  checked against it"
+                .into(),
+            risk: "what only this line says is not in the layout; a file of the system's own \
+                   comes back as it was"
+                .into(),
+            ..Words::default()
+        };
+        let from = (Whence::File, "the files named");
+        work.marks
+            .left_out("not_understood", Vec::new(), from, words);
+    }
+    if !files.is_empty() {
+        let list = files.join(", ");
         work.marks.note(
             "not_read",
             format!("can't be used, so nothing was checked against it: {list}"),
@@ -750,7 +860,7 @@ mod tests {
                         at(&v, p);
                     }
                 }
-                for key in ["what", "why", "risk", "from", "source"] {
+                for key in ["what", "why", "risk", "from", "source", "level"] {
                     assert!(!o.get_str(key).unwrap().is_empty(), "{}", o.compact());
                 }
             }

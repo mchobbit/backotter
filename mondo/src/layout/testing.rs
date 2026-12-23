@@ -665,8 +665,15 @@ pub(crate) fn refused(f: &Facts, set: &[&str], code: &str, text: &str) {
     assert!(s.why.text.contains(text), "{}", s.why.text);
 }
 
-/// The codes of V's open points, sorted.
+/// The codes of V's open points, sorted.  How well the system is tested is
+/// `grade`'s to test: nearly every change to a real machine makes another of it.
 pub(crate) fn open(v: &Value) -> Vec<&str> {
+    let mut all = all_open(v);
+    all.retain(|c| *c != "system_unproven");
+    all
+}
+
+pub(crate) fn all_open(v: &Value) -> Vec<&str> {
     codes(v, "open")
 }
 

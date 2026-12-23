@@ -3,6 +3,7 @@
 use crate::entry::{self, show};
 use crate::json::{Obj, Value};
 use crate::layout::Stop;
+use crate::layout::show::afterwards;
 use crate::media::Media;
 use crate::report::{EXIT_INCOMPLETE, Item, List, Report};
 use std::fmt::Write as _;
@@ -25,6 +26,9 @@ pub struct Run<'a> {
     pub report: &'a Report,
     pub stopped: Option<&'a str>,
     pub exit: u8,
+    /// What of an accepted layout has to be looked at in the restored system:
+    /// `None` without a layout, and where nothing was restored.
+    pub look_at: Option<&'a [Value]>,
 }
 
 /// Every path and its reason, one a line, then the counts, then one line
@@ -78,6 +82,10 @@ pub fn text(run: &Run<'_>, out: &mut dyn Write) -> io::Result<()> {
             "Restored"
         };
         writeln!(out, "\n{what}: {}", all.join(", "))?;
+    }
+    if let Some(points) = run.look_at.filter(|p| !p.is_empty()) {
+        writeln!(out, "\nCheck these now:")?;
+        afterwards(points, out)?;
     }
     writeln!(out, "\n{}", verdict(run))
 }
@@ -204,6 +212,7 @@ pub fn json(run: &Run<'_>) -> Value {
         .set("counts", (!run.dry_run).then_some(counts))
         .set("incomplete", items(run.report.incomplete_list()))
         .set("notes", items(run.report.note_list()))
+        .set("check_now", run.look_at.map(<[Value]>::to_vec))
         .build()
 }
 
@@ -313,7 +322,34 @@ pub(crate) mod tests {
             report,
             stopped: None,
             exit,
+            look_at: None,
         }
+    }
+
+    #[test]
+    fn what_to_look_at_comes_last_but_for_the_verdict() {
+        let (media, r) = (no_media(), Report::default());
+        let mut run = sample(&media, &r, EXIT_OK);
+        let shown = |run: &Run<'_>| {
+            let mut out = Vec::new();
+            text(run, &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert!(!shown(&run).contains("Check these now:"));
+        assert!(json(&run).get("check_now").unwrap().is_null());
+        run.look_at = Some(&[]);
+        assert!(!shown(&run).contains("Check these now:"));
+        let point = Obj::new()
+            .set("code", "x")
+            .set("what", "the entry\nof ubuntu")
+            .set("risk", "it isn't found")
+            .build();
+        let points = [point];
+        run.look_at = Some(&points);
+        let want = "\nCheck these now:\n  the entry?of ubuntu\n      if wrong:  it isn't found\n\n\
+                    Everything in the backup was restored.\n";
+        assert!(shown(&run).ends_with(want), "{}", shown(&run));
+        assert_eq!(json(&run).arr_at(&["check_now"]).len(), 1);
     }
 
     #[test]

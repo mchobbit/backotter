@@ -28,6 +28,10 @@ mod breaks;
 pub mod disks;
 pub mod file;
 pub mod fs;
+pub mod grade;
+pub mod homes;
+#[cfg(test)]
+mod levels;
 pub mod make;
 pub mod nolog;
 pub mod refs;
@@ -146,12 +150,54 @@ pub enum OpenKind {
     LeftOut,
     /// A `--set` against what the backup says.
     Answer,
+    /// Nobody has restored this system from a Mondo backup yet.
+    Unproven,
+}
+
+/// What a wrong guess leads to, the worst first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    /// The restore can stop, with the disks already erased.
+    Stop,
+    /// The restored system may not start.
+    Start,
+    /// Something is gone or unprotected.
+    Loss,
+    Differs,
+}
+
+impl Level {
+    pub const ALL: [Self; 4] = [Self::Stop, Self::Start, Self::Loss, Self::Differs];
+
+    /// As the layout has it.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Stop => "stop",
+            Self::Start => "start",
+            Self::Loss => "loss",
+            Self::Differs => "differs",
+        }
+    }
+
+    /// Above its open points on the page.
+    pub const fn heading(self) -> &'static str {
+        match self {
+            Self::Stop => {
+                "If one of these is wrong, the restore can stop halfway, with the disks already \
+                 erased:"
+            }
+            Self::Start => "If one of these is wrong, the restored system may not start:",
+            Self::Loss => "These will be gone or unprotected after the restore:",
+            Self::Differs => "These may differ from the old machine:",
+        }
+    }
 }
 
 /// Something the user has to accept.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Open {
     pub code: &'static str,
+    pub level: Level,
     pub kind: OpenKind,
     pub paths: Vec<String>,
     pub from: Whence,
@@ -159,6 +205,8 @@ pub struct Open {
     pub what: String,
     pub why: String,
     pub risk: String,
+    /// `NAME=VALUE` for `--set`: the value that was used, or of two the other.
+    pub change: Vec<String>,
 }
 
 /// `--set NAME=VALUE`, checked for form alone.

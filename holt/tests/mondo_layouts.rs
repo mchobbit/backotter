@@ -1,6 +1,7 @@
 //! `bko-mondo layout` makes layouts out of Mondo Rescue backups; `load` has
 //! to be able to use them.  The three golden ones, of real backups
-//! (mondo/tests/fixtures/layout/NAME.json), are planned here as
+//! (mondo/tests/fixtures/layout/NAME.json), are in the accepted form, the only
+//! one that `load` takes, and are planned here as
 //! `golden_plans.rs` plans a dump, held to the same invariants, and their
 //! commands compared with NAME.plan beside them.
 //! docs/design/mondo-layout.md, "Tests".
@@ -16,10 +17,12 @@
 mod common;
 
 use bko_holt::json;
+use bko_holt::testutil::Tree;
 use common::invariants::{Sections, invariants, prog, words};
 use common::{BIGGER, Planned};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 const NAMES: [&str; 3] = ["deb", "ubuefi", "rlvm"];
 /// Compared whole.
@@ -123,5 +126,57 @@ fn mondo_layouts_fit_disks_of_another_size() {
         let bigger = common::plan_onto(&text, &|_, size| size + BIGGER, &fill).unwrap();
         sound(name, &text, &bigger);
         assert_ne!(kept(&bigger), same, "{name}: nothing was made bigger");
+    }
+}
+
+/// What `layout` writes before the user has accepted its guesses: `load`
+/// doesn't know the format, so it stops before it looks at a disk.
+#[test]
+fn a_draft_is_refused_and_the_disk_stays_as_it_was() {
+    let Some(dir) = layouts() else { return };
+    for name in NAMES {
+        let accepted = read(&dir.join(format!("{name}.json")));
+        let format = "\"format\": \"bko-holt\"";
+        assert!(accepted.starts_with(&format!("{{\n  {format}")), "{name}");
+        let draft = accepted.replacen(format, "\"format\": \"bko-mondo-draft\"", 1);
+
+        let t = Tree::new("mondo-draft");
+        t.disk("vdb", "253:16", &[], 512)
+            .file("/sys/block/vdb/size", "33554432\n")
+            .file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
+            .file("/layout.json", &draft);
+        let disk = t.p("/dev/vdb");
+        std::fs::create_dir_all(disk.parent().unwrap()).unwrap();
+        let old: Vec<u8> = (0..1_u32 << 18).flat_map(u32::to_le_bytes).collect();
+        std::fs::write(&disk, &old).unwrap();
+        let load = |more: &[&str]| {
+            let exe = std::env::var("BKO_HOLT_BIN")
+                .unwrap_or_else(|_| env!("CARGO_BIN_EXE_bko-holt").to_string());
+            let out = Command::new(exe)
+                .arg("load")
+                .arg(t.p("/layout.json"))
+                .arg("--sysroot")
+                .arg(t.root())
+                .args(["--map", "vda=vdb"])
+                .args(more)
+                .env_remove("BKO_ARCHIVER_THREADS")
+                .output()
+                .unwrap();
+            let err = String::from_utf8_lossy(&out.stderr).into_owned();
+            (out.status.code(), err)
+        };
+        for more in [&[][..], &["--through", "mount", "--commit"]] {
+            let (code, err) = load(more);
+            assert_eq!(code, Some(3), "{name}: {err}");
+            let want = "(format \"bko-mondo-draft\", want \"bko-holt\")";
+            assert!(err.contains(want), "{name}: {err}");
+            assert!(std::fs::read(&disk).unwrap() == old, "{name}");
+        }
+        // The format alone is why: accepted, it gets as far as a plan.
+        t.file("/layout.json", &accepted);
+        let (code, err) = load(&[]);
+        assert_ne!(code, Some(3), "{name}: {err}");
+        assert!(!err.contains("not a bko-holt dump"), "{name}: {err}");
     }
 }

@@ -9,12 +9,22 @@ use super::{Answers, Open, OpenKind, Origin, Whence};
 use crate::entry::show;
 use crate::json::{Obj, Value};
 
+/// The format of a layout with something in it that nobody has accepted, which
+/// bko-holt refuses to load.
+pub const DRAFT: &str = "bko-mondo-draft";
+/// bko-holt's own.
+pub const READY: &str = "bko-holt";
+/// `mondo.schema`.  1 had no draft.
+pub const SCHEMA: u64 = 2;
+
 /// The layout and its `mondo` block.
 pub(super) fn layout(work: &Work<'_>, boot: Boot, answers: &Answers) -> Value {
     let disks: Vec<Value> = work.disks.iter().map(|d| disk(work, d)).collect();
     let dm: Vec<Value> = work.volumes.lvs.iter().map(|l| volume(work, l)).collect();
+    // Nothing loads a draft.  An answer waits for a yes too.
+    let open = !work.marks.open.is_empty() || !answers.0.is_empty();
     Obj::new()
-        .set("format", "bko-holt")
+        .set("format", if open { DRAFT } else { READY })
         .set("schema", 1u64)
         .set("privileged", true)
         .set("host", boot.host)
@@ -143,7 +153,7 @@ fn mondo(work: &Work<'_>, answers: &Answers) -> Value {
     let notes = facts.notes.iter().chain(&work.marks.notes);
     let pretty = facts.os_release.here().and_then(|o| o.get("PRETTY_NAME"));
     Obj::new()
-        .set("schema", 1u64)
+        .set("schema", SCHEMA)
         .set("version", env!("CARGO_PKG_VERSION"))
         .set(
             "backup",
@@ -153,6 +163,7 @@ fn mondo(work: &Work<'_>, answers: &Answers) -> Value {
                 .set("system", pretty.map(|p| show(p.as_bytes())))
                 .set("records_sha256", facts.records_sha256.as_str()),
         )
+        .set("grade", work.grade.clone())
         .set("answers", answers.list())
         .set(
             "values",
@@ -193,9 +204,11 @@ fn open(o: &Open) -> Value {
         OpenKind::Guess => "guess",
         OpenKind::LeftOut => "left_out",
         OpenKind::Answer => "answer",
+        OpenKind::Unproven => "unproven",
     };
     Obj::new()
         .set("code", o.code)
+        .set("level", o.level.name())
         .set("kind", kind)
         .set("paths", o.paths.clone())
         .set("from", whence(o.from))
@@ -203,5 +216,6 @@ fn open(o: &Open) -> Value {
         .set("what", o.what.as_str())
         .set("why", o.why.as_str())
         .set("risk", o.risk.as_str())
+        .set("change", o.change.clone())
         .build()
 }

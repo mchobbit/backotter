@@ -1,5 +1,6 @@
 //! The layout as text for the user.
 
+use super::Level;
 use super::accept::Judged;
 use super::parttypes::{self, TypeGuess};
 use crate::entry::show;
@@ -26,7 +27,11 @@ pub fn text(layout: &Value, judged: Option<&Judged>, out: &mut dyn Write) -> io:
         .flat_map(|o| o.arr_at(&["paths"]))
         .filter_map(Value::as_str)
         .collect();
-    let page = Page { layout, guessed };
+    let page = Page {
+        layout,
+        grade: said.str_at(&["mondo", "grade", "text"]),
+        guessed,
+    };
     page.head(out)?;
     page.disks(out)?;
     page.volumes(out)?;
@@ -50,10 +55,16 @@ pub fn text(layout: &Value, judged: Option<&Judged>, out: &mut dyn Write) -> io:
         }
     }
     if !open.is_empty() {
-        let done = judged.is_some_and(|j| j.accepted);
-        let title = if done { "Accepted" } else { "To accept" };
-        writeln!(out, "\n{title} ({}):", open.len())?;
-        for o in open {
+        writeln!(out, "\n{}", intro(open))?;
+    }
+    for level in Level::ALL {
+        let mut of_it = open.iter().filter(|o| level_of(o) == level).peekable();
+        if of_it.peek().is_some() {
+            writeln!(out)?;
+            // As it is, however long: it is what is looked for.
+            writeln!(out, "{}", level.heading())?;
+        }
+        for o in of_it {
             point(o, out)?;
         }
     }
@@ -67,42 +78,105 @@ pub fn text(layout: &Value, judged: Option<&Judged>, out: &mut dyn Write) -> io:
     Ok(())
 }
 
+/// What stands above the OPEN points, once.
+fn intro(open: &[Value]) -> String {
+    let guess = |o: &&Value| o.get_str("kind") == Some("guess");
+    let (n, them) = match open.iter().filter(guess).count() {
+        // What is lost, or was never tested, is nothing that was filled in.
+        0 => return "Read this before you erase a disk.".into(),
+        1 => ("1 thing".into(), "it"),
+        n => (format!("{n} things"), "them"),
+    };
+    format!(
+        "Mondo didn't record everything that is needed to make this machine again.\n\
+         bko-mondo filled in {n} itself.  Read {them} before you erase a disk."
+    )
+}
+
+/// The level of the open point O; without one that is known it is the worst.
+pub(super) fn level_of(o: &Value) -> Level {
+    let name = o.get_str("level");
+    let found = Level::ALL.into_iter().find(|l| Some(l.name()) == name);
+    found.unwrap_or(Level::Stop)
+}
+
 fn point(o: &Value, out: &mut dyn Write) -> io::Result<()> {
     let get = |k| plain(o.get_str(k).unwrap_or(""));
-    let code = get("code");
-    wrap(out, &format!("? {code}: "), "    ", &get("what"))?;
+    wrap(out, "  ", "    ", &get("what"))?;
     let (from, source, why) = (get("from"), get("source"), get("why"));
     let from = match from.as_str() {
-        "derived" => format!("worked out from {source}"),
-        "default" => format!("by default ({source})"),
-        "user" => "from you".into(),
-        _ => format!("from {source}"),
+        _ if o.get_str("kind") == Some("unproven") => String::new(),
+        "user" => String::new(),
+        "derived" => format!(" (worked out from {source})"),
+        "default" => format!(" (by default: {source})"),
+        _ => format!(" (from {source})"),
     };
-    wrap(out, "    ", "    ", &format!("{from}: {why}"))?;
-    wrap(out, "    ", "    ", &get("risk"))
+    let rest = " ".repeat(17);
+    wrap(out, "      why:       ", &rest, &format!("{why}{from}"))?;
+    wrap(out, "      if wrong:  ", &rest, &get("risk"))?;
+    let change = o.arr_at(&["change"]).iter().filter_map(Value::as_str);
+    let change: Vec<String> = change
+        .map(|c| format!("--set {}", word(&plain(c))))
+        .collect();
+    if change.is_empty() {
+        return Ok(());
+    }
+    wrap(out, "      change it: ", &rest, &change.join(" "))
+}
+
+/// TEXT as one word for a shell, where a name in it has a space.
+pub(super) fn word(text: &str) -> String {
+    let safe = |b: u8| b.is_ascii_alphanumeric() || b"/._-+=:,@%".contains(&b);
+    if !text.is_empty() && text.bytes().all(safe) {
+        text.into()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''"))
+    }
+}
+
+/// What to look at in a system that was just restored: each of POINTS and what
+/// it leads to if it is wrong.
+///
+/// # Errors
+///
+/// OUT can't be written.
+pub fn afterwards(points: &[Value], out: &mut dyn Write) -> io::Result<()> {
+    for o in points {
+        let get = |k| plain(o.get_str(k).unwrap_or(""));
+        wrap(out, "  ", "    ", &get("what"))?;
+        wrap(out, "      if wrong:  ", &" ".repeat(17), &get("risk"))?;
+    }
+    Ok(())
 }
 
 /// TEXT in lines of `WIDTH`, the first after FIRST and the others after REST.
 fn wrap(out: &mut dyn Write, first: &str, rest: &str, text: &str) -> io::Result<()> {
     let mut line = first.to_string();
-    let mut empty = true;
-    for word in text.split(' ').filter(|w| !w.is_empty()) {
-        if !empty && line.chars().count() + 1 + word.chars().count() > WIDTH {
+    // The spaces before the next word: two after a sentence.
+    let (mut empty, mut gap) = (true, 0);
+    for word in text.split(' ') {
+        if word.is_empty() {
+            gap += 1;
+            continue;
+        }
+        if !empty && line.chars().count() + 1 + gap + word.chars().count() > WIDTH {
             writeln!(out, "{}", line.trim_end())?;
             line = rest.into();
             empty = true;
         }
         if !empty {
-            line.push(' ');
+            line.push_str(&" ".repeat(1 + gap));
         }
         line.push_str(word);
-        empty = false;
+        (empty, gap) = (false, 0);
     }
     writeln!(out, "{}", line.trim_end())
 }
 
 struct Page<'a> {
     layout: &'a Value,
+    /// How well restores of this system are tested.
+    grade: Option<&'a str>,
     guessed: BTreeSet<&'a str>,
 }
 
@@ -127,6 +201,9 @@ impl Page<'_> {
             write!(out, ", made {made}")?;
         }
         writeln!(out)?;
+        if let Some(grade) = self.grade {
+            writeln!(out, "{}", plain(grade))?;
+        }
         let uefi = l.str_at(&["firmware", "mode"]) == Some("uefi");
         let shim = l.bool_at(&["boot", "loader", "via_shim"]) == Some(true);
         let mode = if uefi { "UEFI" } else { "BIOS" };
@@ -254,7 +331,7 @@ fn table_of(rows: &[[String; 6]], out: &mut dyn Write) -> io::Result<()> {
 }
 
 /// fdisk's name of the types that are usual; else the type itself.
-fn type_name(kind: &str) -> String {
+pub(super) fn type_name(kind: &str) -> String {
     const NAMES: [&str; 9] = [
         "EFI System",
         "BIOS boot",
@@ -320,21 +397,34 @@ mod tests {
     fn the_text_for_the_uefi_machine() {
         let want = "\
 Backup of ubuntu24-uefi: Ubuntu 24.04.5 LTS, made Tue Dec 22 10:45:58 AM UTC 2026
+Restores of this system from Mondo backups have been tested.
 UEFI, GRUB through shim
 
 Disk vda, 16 GiB, GPT
   vda1   763 MiB  EFI System        vfat  /boot/efi  DF75-11F7
   vda2  15.3 GiB  Linux filesystem  ext4  /          29c1c826-d4e3-460d-bc21-c0c1df419ae1
 
-To accept (2):
-? ext_features: ext4 on vda2: the usual 14 features
-    from /etc/mke2fs.conf: Mondo doesn't record which features a file system
-    had
-    if the system's GRUB or kernel can't read one, it won't start
-";
+Mondo didn't record everything that is needed to make this machine again.
+bko-mondo filled in 2 things itself.  Read them before you erase a disk.
+
+If one of these is wrong, the restored system may not start:
+  ext4 on vda2: block size 4096, inode size 256, features has_journal ext_attr
+    resize_inode dir_index filetype extent 64bit flex_bg sparse_super
+    large_file huge_file dir_nlink extra_isize metadata_csum
+      why:       Mondo doesn't record which features a file system had (from
+                 /etc/mke2fs.conf)
+      if wrong:  the system doesn't start if its GRUB or its kernel can't read
+                 one of them
+  the firmware's entry Ubuntu for EFI/ubuntu/shimx64.efi
+      why:       Mondo doesn't record the firmware's boot entries (worked out
+                 from EFI/ubuntu/BOOTX64.CSV)
+      if wrong:  the firmware may not find the system by itself, or show it by
+                 another name
+
+Notes (4):
+  ";
         let got = of(&ubuefi());
         assert!(got.starts_with(want), "{got}");
-        assert!(got.contains("\nNotes (4):\n  "), "{got}");
         assert!(got.lines().all(|l| l.chars().count() <= 100), "{got}");
     }
 
@@ -368,10 +458,59 @@ To accept (2):
             ),
             "{got}"
         );
-        assert!(got.contains("\nTo accept (2):"), "{got}");
+        assert!(got.contains("\n  vda.id is 11223344, as you say"), "{got}");
+        assert!(
+            got.contains("\n      change it: --set vda.id=6fbfc5db\n"),
+            "{got}"
+        );
+        // Accepted it is shown as before: it is as true as it was.
         let file = accept::accept(&file, &j, "2026-12-22T12:30:00Z");
         let j = accept::judge(&file, &f).unwrap();
-        assert!(shown(&file, Some(&j)).contains("\nAccepted (2):"));
+        assert_eq!(shown(&file, Some(&j)), got);
+    }
+
+    /// One of each level, in no order; `disk_id` where a PARTUUID is made of it.
+    #[test]
+    fn the_levels_have_their_headings_in_their_order() {
+        let mut f = no_log(deb());
+        f.mbr = super::super::Found::Absent;
+        let v = made(&f, &["vda.table=dos"]);
+        let got = shown(&v, None);
+        let places: Vec<usize> = [
+            "If one of these is wrong, the restore can stop halfway, with the disks already \
+             erased:\n",
+            "If one of these is wrong, the restored system may not start:\n",
+            "These will be gone or unprotected after the restore:\n",
+            "These may differ from the old machine:\n",
+        ]
+        .iter()
+        .map(|h| {
+            got.find(&format!("\n\n{h}  "))
+                .unwrap_or_else(|| panic!("{h}: {got}"))
+        })
+        .collect();
+        assert!(places.is_sorted(), "{got}");
+        assert!(!got.contains("--hash"), "{got}");
+        let n = v.arr_at(&["mondo", "open"]).iter();
+        let n = n.filter(|o| o.get_str("kind") == Some("guess")).count();
+        assert!(got.contains(&format!(
+            "\nbko-mondo filled in {n} things itself.  Read them "
+        )));
+        // A level without entries isn't shown.
+        let got = of(&deb());
+        assert_eq!(got.matches("If one of these is wrong").count(), 1, "{got}");
+        assert!(
+            got.contains("filled in 1 thing itself.  Read it before"),
+            "{got}"
+        );
+        assert!(!got.contains("These may differ"), "{got}");
+    }
+
+    #[test]
+    fn two_spaces_after_a_sentence_stay() {
+        let mut out = Vec::new();
+        wrap(&mut out, "  ", "    ", "One.  Two  three").unwrap();
+        assert_eq!(out, b"  One.  Two  three\n");
     }
 
     #[test]

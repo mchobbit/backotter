@@ -215,6 +215,7 @@ fn tell(work: &mut Work<'_>) {
             what: "the files come back without their SELinux labels".into(),
             why: "the backup was made without attributes (`-z`), and SELinux is enforcing".into(),
             risk: "the system doesn't start until it is relabelled (`touch /.autorelabel`)".into(),
+            ..Words::default()
         };
         let from = (Whence::Record, "mondorestore.cfg");
         work.marks.left_out("no_labels", Vec::new(), from, words);
@@ -351,9 +352,13 @@ fn generator(work: &mut Work<'_>) -> Result<&'static str, Refusal> {
     let words = Words {
         what: format!("the initramfs is made with {found}"),
         why,
-        risk: "made with the wrong one, the system may not start.  --set boot.generator says \
-               which"
-            .into(),
+        risk: "made with the wrong one, the system may not start".into(),
+        change: match (dracut && tools, found) {
+            (false, _) => Vec::new(),
+            (true, DRACUT) => vec![format!("{set}={TOOLS}")],
+            (true, _) => vec![format!("{set}={DRACUT}")],
+        },
+        ..Words::default()
     };
     work.marks
         .guess("generator", vec![path], (Whence::Derived, source), words);
@@ -485,14 +490,7 @@ fn entry(work: &mut Work<'_>, esp: &Esp, device: &str) -> Result<(Value, bool), 
         }
     };
     let Some(dir) = dir else {
-        let words = Words {
-            what: "no entry is made for the firmware: only EFI/BOOT/BOOTX64.EFI is there".into(),
-            why: "EFI/ has no directory of the system's own with a loader".into(),
-            risk: "firmware that doesn't try the fallback path doesn't find the system".into(),
-        };
-        let paths = vec!["/boot/efi".into()];
-        work.marks
-            .guess("efi_fallback", paths, (Whence::Derived, ESP_SOURCE), words);
+        no_entry(work);
         return Ok((Value::Null, false));
     };
     if !efi_dir(dir) {
@@ -556,6 +554,8 @@ fn entry(work: &mut Work<'_>, esp: &Esp, device: &str) -> Result<(Value, bool), 
         ),
         why: "Mondo doesn't record the firmware's boot entries".into(),
         risk: "the firmware may not find the system by itself, or show it by another name".into(),
+        change: other_entries(&dirs, dir),
+        ..Words::default()
     };
     let paths = vec!["/boot/efi/entries/0".into()];
     work.marks
@@ -566,6 +566,24 @@ fn entry(work: &mut Work<'_>, esp: &Esp, device: &str) -> Result<(Value, bool), 
     }
     fallback(work, esp, &dirs, dir);
     Ok((efi, shim.is_some()))
+}
+
+fn no_entry(work: &mut Work<'_>) {
+    let words = Words {
+        what: "no entry is made for the firmware: only EFI/BOOT/BOOTX64.EFI is there".into(),
+        why: "EFI/ has no directory of the system's own with a loader".into(),
+        risk: "firmware that doesn't try the fallback path doesn't find the system".into(),
+        ..Words::default()
+    };
+    let paths = vec!["/boot/efi".into()];
+    work.marks
+        .guess("efi_fallback", paths, (Whence::Derived, ESP_SOURCE), words);
+}
+
+/// The answers that take another of DIRS than OWN.
+fn other_entries(dirs: &[String], own: &str) -> Vec<String> {
+    let others = dirs.iter().filter(|d| *d != own && efi_dir(d));
+    others.map(|d| format!("boot.entry={d}")).collect()
 }
 
 fn list(dirs: &[String]) -> String {
@@ -603,6 +621,8 @@ fn fallback(work: &mut Work<'_>, esp: &Esp, dirs: &[String], own: &str) {
         what: format!("EFI/BOOT/BOOTX64.EFI is taken for the one of EFI/{own}"),
         why: "more than one system has a loader there, and it is a copy of none of them".into(),
         risk: "another system's fallback loader is replaced".into(),
+        change: other_entries(dirs, own),
+        ..Words::default()
     };
     let from = (Whence::Derived, ESP_SOURCE);
     work.marks

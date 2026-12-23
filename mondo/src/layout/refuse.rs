@@ -4,7 +4,7 @@ use super::conf::{Cmdline, Shell};
 use super::facts::Facts;
 use super::grubcfg::GrubFacts;
 use super::mountlist::{MountRow, RowSize};
-use super::{Bad, Found, boot, fs, volumes};
+use super::{Bad, Found, boot, fs, grade, volumes};
 use crate::entry::show;
 use crate::report::Refusal;
 use std::borrow::Cow;
@@ -43,61 +43,63 @@ const SYSTEMS: [(&str, &str, Family, &str); 19] = [
     ("ultramarine", "45", Family::RedHat, "Ultramarine 45"),
 ];
 
-/// Systems holt restores from its own backups, for the text of the refusal
-/// alone: one that is missing here is only refused in other words.
-const HOLT_ONLY: [&str; 33] = [
-    "aerynos",
-    "alpine",
-    "anduinos",
-    "arch",
-    "artix",
-    "bazzite",
-    "biglinux",
-    "cachyos",
-    "chimera",
-    "deepin",
-    "easyos",
-    "endeavouros",
-    "garuda",
-    "gentoo",
-    "kaos",
-    "kde-linux",
-    "mageia",
-    "manjaro",
-    "nixos",
-    "obarun",
-    "omarchy",
-    "opensuse-leap",
-    "opensuse-tumbleweed",
-    "pclinuxos",
-    "peppermint",
-    "pika",
-    "pop",
-    "slackware",
-    "solus",
-    "sparky",
-    "steamos",
-    "vanilla",
-    "void",
-];
+/// Whether Mondo can make no backup of the system ID, MAJOR: `None` where
+/// bko-holt doesn't restore it either.
+fn hopeless(id: &str, major: &str) -> Option<bool> {
+    let of_it = |r: &grade::Row| r.id == id && (r.major == major || r.major == "*");
+    let mut rows = grade::matrix().filter(of_it).peekable();
+    rows.peek()?;
+    Some(rows.all(|r| r.mondo == "no"))
+}
+
+const NO_MONDO: &str = "bko-holt can restore it from a BackOtter backup, but Mondo Rescue can't \
+                        back up systems of this kind, so this backup can't be complete";
+
+/// What follows a refusal: the files are still there.
+pub(super) const WAY_ON: &str =
+    "The files in the backup can be restored by `bko-mondo unpack` into an empty directory";
 
 /// The directories a system can't do without.  Each may be a file system of
 /// its own, and then that one must come back.
 pub(super) const SYSTEM_DIRS: [&str; 7] =
     ["/", "/boot", "/boot/efi", "/efi", "/usr", "/var", "/etc"];
 
-/// The row of `SYSTEMS` for os-release's `ID`, `VERSION_ID` and
-/// `VERSION_CODENAME`.
+/// The family of the system with os-release's `ID`, `VERSION_ID` and
+/// `VERSION_CODENAME`, if it is one of `SYSTEMS`.
 pub fn family(id: &str, version: Option<&str>, codename: Option<&str>) -> Option<Family> {
+    row(id, version, codename).map(|r| r.2)
+}
+
+fn row(
+    id: &str,
+    version: Option<&str>,
+    codename: Option<&str>,
+) -> Option<&'static (&'static str, &'static str, Family, &'static str)> {
     let version = match version.unwrap_or("") {
         // In testing it has no VERSION_ID yet.
         "" if id == "debian" && codename == Some("forky") => "14",
-        v => v.split('.').next().unwrap_or(""),
+        v => major(v),
     };
-    let row = SYSTEMS
-        .iter()
-        .find(|(i, v, ..)| *i == id && (*v == version || *v == "*"))?;
-    Some(row.2)
+    let mut all = SYSTEMS.iter();
+    all.find(|(i, v, ..)| *i == id && (*v == version || *v == "*"))
+}
+
+fn major(version: &str) -> &str {
+    version.split('.').next().unwrap_or("")
+}
+
+/// ID and major version of the system, as `SYSTEMS` and the matrix have it.
+/// `check` has made sure that it is there.
+pub(super) fn known_as(facts: &Facts) -> (&'static str, &'static str) {
+    let os = facts.os_release.here();
+    let get = |k: &str| os.and_then(|os| os.get(k)).map(String::as_str);
+    let get = |k| get(k).filter(|v| !v.is_empty());
+    let row = row(
+        get("ID").unwrap_or(""),
+        get("VERSION_ID"),
+        get("VERSION_CODENAME"),
+    );
+    row.map_or(("", ""), |r| (r.0, r.1))
 }
 
 /// Whether fstab's type for a device agrees with what is on it.
@@ -177,17 +179,29 @@ pub fn check(facts: &Facts) -> Result<Family, Refusal> {
             ),
         ));
     }
-    let raidtab = facts.raidtab.needed()?;
-    let mdadm = facts.mdadm.needed()?;
+    // Each is as if it weren't there where the kernel itself says which
+    // arrays there were.  `make::unread` tells of it.
+    if facts.mdstat.here().is_none() {
+        facts.raidtab.needed()?;
+        facts.mdadm.needed()?;
+    }
     facts.fstab.needed()?;
-    let seen = Seen::of(facts, rows);
-    seen.luks(facts.crypttab.needed()?.map_or(&[], |c| c))?;
-    seen.file_systems()?;
-    let arrays = [raidtab, mdadm, facts.mdstat.here()];
-    seen.md(arrays.iter().flatten().find_map(|a| a.first()))?;
-    seen.mapped()?;
-    seen.formats()?;
+    // No other record says for certain that nothing was encrypted.
+    facts.crypttab.needed()?;
+    signs(facts)?;
+    Seen::of(facts, rows).formats()?;
     Ok(family)
+}
+
+/// Encryption, ZFS, btrfs and RAID, by every source that can be read.
+fn signs(facts: &Facts) -> Result<(), Refusal> {
+    let seen = Seen::of(facts, facts.mountlist.here().map_or(&[], |r| r));
+    seen.luks(facts.crypttab.here().map_or(&[], |c| c))?;
+    seen.file_systems()?;
+    let arrays = [&facts.raidtab, &facts.mdadm, &facts.mdstat];
+    let mut arrays = arrays.into_iter().filter_map(Found::here);
+    seen.md(arrays.find_map(|a| a.first()))?;
+    seen.mapped()
 }
 
 /// The mountlist, without which there is nothing to go by.
@@ -228,8 +242,16 @@ fn system(facts: &Facts) -> Result<Family, Refusal> {
             format!("the system is {name}; {why}.  Supported are {taken}"),
         )
     };
+    let hopeless_one = || {
+        let text = format!("the system is {name}; {NO_MONDO}");
+        Refusal::new("os_unsupported", text)
+    };
     let Some(family) = family(id, version, get("VERSION_CODENAME")) else {
-        return Err(no(if HOLT_ONLY.contains(&id) {
+        if hopeless(id, major(version.unwrap_or(""))) == Some(true) {
+            return Err(hopeless_one());
+        }
+        let ours = SYSTEMS.iter().any(|s| s.0 == id);
+        return Err(no(if !ours && grade::matrix().any(|r| r.id == id) {
             "bko-holt can restore some releases of it, but not from a Mondo backup yet"
         } else {
             "bko-holt can't restore it"
@@ -237,10 +259,8 @@ fn system(facts: &Facts) -> Result<Family, Refusal> {
     };
     let ostree = |n: &String| n == "ostree" || n.starts_with("ostree/");
     if facts.names.kept.keys().any(ostree) {
-        return Err(no(
-            "its edition is image-based (it has /ostree), and that can't be restored from a \
-             Mondo backup",
-        ));
+        // Fedora's name, but Kinoite's or Silverblue's disks.
+        return Err(hopeless_one());
     }
     Ok(family)
 }
@@ -293,6 +313,8 @@ fn whole(facts: &Facts) -> Result<(), Refusal> {
     if missing.is_empty() {
         return Ok(());
     }
+    // On ZFS there may be no ESP in fstab, say: then that is the reason.
+    signs(facts)?;
     let mut made = Vec::new();
     for (option, value) in [("-I", &facts.include), ("-E", &facts.exclude)] {
         // Mondo's own form is `|/etc|/srv`.
@@ -311,8 +333,7 @@ fn whole(facts: &Facts) -> Result<(), Refusal> {
     Err(Refusal::new(
         "partial_backup",
         format!(
-            "the backup doesn't hold the whole system: {} {are} missing{made}.  Its files can be \
-             restored by `bko-mondo unpack` into a tree of your own",
+            "the backup doesn't hold the whole system: {} {are} missing{made}",
             missing.join(", ")
         ),
     ))
@@ -457,9 +478,9 @@ impl<'a> Seen<'a> {
             .map(|(vg, lv)| volumes::dm_name(vg, lv))
             .collect();
         for u in self.uses.iter().filter(|u| u.recorded || u.needed) {
-            let odd = |name: &&str| !lvs.contains(*name) && !multipath(name) && !dmraid(name);
+            let odd = |name: &str| !lvs.contains(name) && !multipath(name) && !dmraid(name);
             let name = u.device.strip_prefix("/dev/mapper/");
-            if name.filter(odd).is_some() {
+            if name.is_some_and(odd) {
                 return no(&u.device, "it is no LVM volume");
             }
         }
@@ -593,7 +614,7 @@ pub(super) fn needed(facts: &Facts, mount: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::super::NotUnderstood;
-    use super::super::testing::{bad, deb, line, rlvm, row, shell, ubuefi};
+    use super::super::testing::{bad, deb, here, line, rlvm, row, shell, ubuefi};
     use super::*;
 
     #[test]
@@ -603,9 +624,123 @@ mod tests {
             let row = format!("    (\"{id}\", \"{version}\", \"");
             assert!(holt.contains(&row), "{name}");
         }
-        for id in HOLT_ONLY {
-            assert!(holt.contains(&format!("    (\"{id}\", \"")), "{id}");
-            assert!(!SYSTEMS.iter().any(|s| s.0 == id), "{id}");
+    }
+
+    fn named(id: &str, version: &str) -> Refusal {
+        let mut f = deb();
+        f.os_release = shell(&[
+            ("ID", id),
+            ("VERSION_ID", version),
+            ("PRETTY_NAME", "Some OS"),
+        ]);
+        check(&f).unwrap_err()
+    }
+
+    #[test]
+    fn what_mondo_cannot_back_up_is_refused_as_that() {
+        let want = "the system is Some OS; bko-holt can restore it from a BackOtter backup, but \
+                    Mondo Rescue can't back up systems of this kind, so this backup can't be \
+                    complete";
+        for (id, version) in [
+            ("vanilla", "3.0"),
+            ("bazzite", "44"),
+            ("steamos", "3.8"),
+            ("kde-linux", "20261201"),
+            ("org.gnome.os", "51"),
+            ("ubuntu-core", "24"),
+            ("opensuse-microos", "20261201"),
+            ("aeon", "20261201"),
+            ("qubes", "4.3"),
+            ("tinyhat", "1"),
+            ("puppy", "2606"),
+            ("easyos", "7.5"),
+            ("zimaos", "1.8"),
+            ("deepin", "25"),
+            ("nixos", "26.05"),
+            ("guix", ""),
+        ] {
+            let why = named(id, version);
+            assert_eq!(
+                (why.code, why.text.as_str()),
+                ("os_unsupported", want),
+                "{id}"
+            );
+        }
+        // Not this release: it may be of another kind.
+        let old = named("deepin", "23").text;
+        assert!(old.contains("some releases of it"), "{old}");
+        // Those that Mondo could have backed up are for later.
+        for id in ["arch", "void", "slackware", "opensuse-tumbleweed"] {
+            let text = named(id, "").text;
+            assert!(text.contains("not from a Mondo backup yet"), "{text}");
+        }
+        assert!(
+            named("plan9", "4")
+                .text
+                .contains("bko-holt can't restore it")
+        );
+        // Kinoite says it is Fedora 44.
+        let mut f = rlvm();
+        f.os_release = shell(&[
+            ("ID", "fedora"),
+            ("VERSION_ID", "44"),
+            ("PRETTY_NAME", "Some OS"),
+        ]);
+        assert_eq!(check(&f), Ok(Family::RedHat));
+        f.names.kept.insert("ostree".into(), Some(1));
+        assert_eq!(check(&f).unwrap_err().text, want);
+    }
+
+    /// The disks of a Proxmox: nothing of them is in fstab.
+    #[test]
+    fn a_partial_backup_is_looked_through_for_another_reason_first() {
+        let on = |f: &mut Facts, fs: &str| {
+            for m in here(&mut f.mounts).iter_mut().filter(|m| m.target == "/") {
+                (m.source, m.fstype) = ("rpool/ROOT/pve-1".into(), fs.into());
+            }
+        };
+        let code = |f: &Facts| check(f).unwrap_err().code;
+        let mut f = ubuefi();
+        f.esps.clear();
+        assert_eq!(code(&f), "partial_backup");
+        on(&mut f, "zfs");
+        assert_eq!(code(&f), "zfs");
+        on(&mut f, "btrfs");
+        assert_eq!(code(&f), "btrfs");
+        let mut f = ubuefi();
+        f.esps.clear();
+        f.mdstat = Found::Here(vec!["md0".into()]);
+        assert_eq!(code(&f), "md");
+        f.crypttab = Found::Here(vec!["root".into()]);
+        assert_eq!(code(&f), "luks");
+        // Also where nothing says what system it is.
+        f.os_release = Found::Absent;
+        assert_eq!(code(&f), "luks");
+    }
+
+    #[test]
+    fn a_bad_list_of_arrays_is_no_reason_where_the_kernel_has_one() {
+        let odd = || {
+            Found::Bad(Bad::NotUnderstood(NotUnderstood {
+                what: "mdadm.conf".into(),
+                line: 7,
+                text: "x\u{1}".into(),
+            }))
+        };
+        for found in [odd(), bad("set 3")] {
+            for change in [
+                |f: &mut Facts, l| f.mdadm = l,
+                |f: &mut Facts, l| f.raidtab = l,
+            ] {
+                let mut f = deb();
+                change(&mut f, found.clone());
+                assert_eq!(check(&f), Ok(Family::Debian));
+                f.mdstat = Found::Here(vec!["md0".into()]);
+                assert_eq!(check(&f).unwrap_err().code, "md");
+                f.mdstat = Found::Absent;
+                let why = check(&f).unwrap_err().code;
+                assert!(["unreadable", "not_understood"].contains(&why), "{why}");
+            }
         }
     }
 
@@ -711,7 +846,7 @@ mod tests {
                 |f| {
                     f.names.kept.insert("ostree".into(), Some(1));
                 },
-                "image-based",
+                "Mondo Rescue can't back up systems of this kind",
             ),
             (
                 "arch",
@@ -843,7 +978,15 @@ mod tests {
                 "md1",
             ),
             ("md", deb, |f| row(f, "/dev/vda5 raid raid 10"), "/dev/vda5"),
-            ("unreadable", deb, |f| f.mdadm = bad("set 3"), "set 3"),
+            (
+                "unreadable",
+                deb,
+                |f| {
+                    f.mdadm = bad("set 3");
+                    f.mdstat = Found::Absent;
+                },
+                "set 3",
+            ),
             (
                 "multipath",
                 deb,

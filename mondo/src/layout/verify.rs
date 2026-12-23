@@ -4,6 +4,7 @@
 //! The numbers are those of the design's list.
 
 use super::Fault;
+use super::assemble::{DRAFT, READY};
 use super::refs::{HARDWARE, unhex};
 use super::refuse::{self, Family};
 use crate::json::Value;
@@ -177,9 +178,9 @@ impl<'a> Verify<'a> {
     fn system(&mut self) {
         let l = self.layout;
         self.need(
-            l.get_str("format") == Some("bko-holt"),
+            matches!(l.get_str("format"), Some(DRAFT | READY)),
             "/format",
-            "isn't bko-holt",
+            "is neither bko-holt nor bko-mondo-draft",
         );
         self.need(l.get_u64("schema") == Some(1), "/schema", "isn't 1");
         let mode = l.str_at(&["firmware", "mode"]);

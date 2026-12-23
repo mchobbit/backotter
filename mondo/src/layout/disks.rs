@@ -478,9 +478,11 @@ fn left_out(work: &mut Work<'_>, list: &[fdisk::Disk], name: &str, at: &[String]
         what: format!("the disk {name}{size} isn't made: {mounted}"),
         why: "nothing on it is in the backup".into(),
         risk: format!(
-            "the restored system waits for it at boot, unless fstab says nofail.  --set \
-             {name}.use=yes makes it, empty"
+            "the restored system waits for it at boot, unless fstab says nofail.  With \
+             {name}.use=yes it is made, empty"
         ),
+        change: vec![format!("{name}.use=yes")],
+        ..Words::default()
     };
     work.marks.left_out(
         "disk_left_out",
@@ -1042,7 +1044,9 @@ fn boot_disk(work: &mut Work<'_>, boot: &Starts) -> Result<(), Refusal> {
             why: format!(
                 "Mondo names {old}, the first disk with GRUB in its MBR, and it may be an old one"
             ),
-            risk: format!("{risk}.  --set boot.disk={other} takes the other one"),
+            risk: risk.into(),
+            change: vec![format!("boot.disk={other}")],
+            ..Words::default()
         };
         work.marks.guess("boot_disk", vec![path(i)], from, words);
         i
@@ -1064,6 +1068,14 @@ fn boot_disk(work: &mut Work<'_>, boot: &Starts) -> Result<(), Refusal> {
             ),
             why: "Mondo's records of the boot loader don't fit any of the disks".into(),
             risk: risk.into(),
+            change: work
+                .disks
+                .iter()
+                .enumerate()
+                .filter(|(k, _)| *k != i)
+                .map(|(_, d)| format!("boot.disk={}", d.name))
+                .collect(),
+            ..Words::default()
         };
         work.marks.guess("boot_disk", vec![path(i)], from, words);
         i
@@ -1605,14 +1617,14 @@ mod tests {
             let all = v.arr_at(&["mondo", "open"]);
             let o = all.iter().find(|o| o.get_str("code") == Some("boot_disk"));
             let get = |k| o.unwrap().get_str(k).unwrap().to_string();
-            (get("what"), get("risk"))
+            (get("what"), o.unwrap().get("change").unwrap().compact())
         };
-        let (says, risk) = what(&v);
+        let (says, change) = what(&v);
         assert!(
             says.contains("from vda") && says.contains("not from vdb"),
             "{says}"
         );
-        assert!(risk.contains("--set boot.disk=vdb"), "{risk}");
+        assert_eq!(change, r#"["boot.disk=vdb"]"#);
         let v = made(&data(3), &["boot.disk=vdb"]);
         assert!(!at(&v, "/storage/disks/1/boot_code").is_null());
         assert!(!open(&v).contains(&"boot_disk"));

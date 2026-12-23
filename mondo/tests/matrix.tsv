@@ -1,0 +1,128 @@
+# The systems of docs/design/mondo-testing.md, section 2: what `bko-mondo
+# layout` answers and how well it is tested.  `layout` takes the grade on its
+# page from here (src/layout/grade.rs), and its tests hold this file to
+# bko-holt's SUPPORTED and to the fixtures.  Fields are parted by a tab.
+#
+# id, major  as in holt/src/osrel.rs; a system has a row for each guest
+# mondo      native, workaround or no: whether Mondo can make a backup there;
+#            unsettled: not known
+# disks      the guest's, by the words of grade.rs.  In a row that is proven all
+#            of them, in the others as far as they are known
+# stage      of the plan that the guest is restored or tested in
+# expect     what `layout` answers today: made, or the code of its refusal
+# mkfs       who made the guest's file systems: own (its installer or its own
+#            tools), build-host, or ? where nobody has looked.  Only own ones
+#            tell whether a guess is right
+# grade      proven, records, modelled; - where `layout` refuses the system
+# fixture    the records of a proven one, in tests/fixtures/layout
+id	major	system	guest	mondo	disks	stage	expect	mkfs	grade	fixture
+debian	12	Debian 12	debian12	native	bios mbr ext4 swap	0	made	own	proven	deb
+debian	12	Debian 12	truenas25	no	uefi gpt zfs	1	zfs	?	modelled	-
+debian	13	Debian 13	mx25	native	bios mbr ext2 ext4	2	made	build-host	modelled	-
+debian	13	Debian 13	debian13-4kn	native	uefi gpt vfat ext4 4k	2	made	?	modelled	-
+debian	13	Debian 13	debian13	native	bios mbr btrfs	3	btrfs	?	modelled	-
+debian	13	Debian 13	debian13-stack	native	uefi gpt vfat several md luks lvm ext4 xfs	5	luks	?	modelled	-
+debian	13	Debian 13	debian13-hostile	native	uefi gpt vfat luks ext4 xfs	4	luks	?	modelled	-
+debian	13	Debian 13	debian13-zfs	unsettled	bios zfs	1	zfs	?	modelled	-
+debian	13	Debian 13	proxmox9	no	zfs	1	zfs	?	modelled	-
+debian	13	Debian 13	proxmox9-mirror	no	several zfs	1	zfs	?	modelled	-
+debian	14	Debian 14	debian14	native	uefi gpt vfat luks xfs btrfs zfs	4	luks	?	modelled	-
+ubuntu	24	Ubuntu 24.04	ubuntu24-uefi	native	uefi gpt vfat ext4	0	made	own	proven	ubuefi
+ubuntu	24	Ubuntu 24.04	ubuntu24-luks	native	uefi gpt vfat luks lvm ext4	4	luks	?	modelled	-
+ubuntu	24	Ubuntu 24.04	ubuntu24	unsettled	bios zfs	1	zfs	?	modelled	-
+ubuntu	26	Ubuntu 26.04	ubuntu26-uefi	native	uefi gpt vfat ext4	2	made	?	modelled	-
+ubuntu	26	Ubuntu 26.04	ubuntu26-luks	native	luks lvm ext4	4	luks	?	modelled	-
+ubuntu	26	Ubuntu 26.04	lubuntu2604	native	luks ext4	4	luks	?	modelled	-
+ubuntu	26	Ubuntu 26.04	kubuntu2604	native	luks btrfs	4	luks	?	modelled	-
+ubuntu	26	Ubuntu 26.04	linuxlite82	native	luks ext4 swap	4	luks	?	modelled	-
+ubuntu	26	Ubuntu 26.04	ubuntu26-raid	native	uefi gpt vfat several md lvm ext4	5	md	?	modelled	-
+ubuntu	26	Ubuntu 26.04	ubuntu26-zfs	unsettled	zfs	1	zfs	?	modelled	-
+ubuntu	26	Ubuntu 26.04	ubuntu26-zfsmirror	unsettled	several zfs	1	zfs	?	modelled	-
+linuxmint	22	Linux Mint 22	mint22-ext4	native	bios mbr ext4	2	made	?	modelled	-
+linuxmint	22	Linux Mint 22	mint22	native	bios mbr f2fs ext4	3	fs_unsupported	build-host	modelled	-
+zorin	18	Zorin OS 18	zorin18-ext4	native	bios mbr ext4	2	made	?	modelled	-
+zorin	18	Zorin OS 18	zorin18	native	bios mbr nilfs2 ext4	3	fs_unsupported	build-host	modelled	-
+neon	24	KDE neon	neon24	native	uefi gpt vfat ext4	2	made	build-host	modelled	-
+elementary	8	elementary OS 8	elementary8	native	uefi gpt vfat lvm ext4 swap	2	made	build-host	modelled	-
+elementary	8	elementary OS 8	elementary8-luks	native	uefi gpt vfat luks lvm ext4 swap	4	luks	build-host	modelled	-
+tuxedo	24	TUXEDO OS 24.04	tuxedo	native	uefi gpt vfat ext3 luks lvm ext4	4	luks	?	modelled	-
+devuan	6	Devuan 6	devuan6	native	bios mbr ext3 ext4	2	made	?	modelled	-
+kali	*	Kali Linux	kali	native	uefi gpt vfat ext4	2	made	?	modelled	-
+rocky	10	Rocky Linux 10	rocky10-lvm	native	bios gpt xfs lvm swap	0	made	own	proven	rlvm
+rocky	10	Rocky Linux 10	rocky10	native	bios mbr xfs	2	made	?	modelled	-
+rocky	10	Rocky Linux 10	rocky10-raid5	native	bios several md lvm xfs	5	md	?	modelled	-
+rocky	10	Rocky Linux 10	rocky10-thinlvm	native	thin	5	lvm_segment	?	modelled	-
+almalinux	10	AlmaLinux 10	alma	native	luks lvm xfs	4	luks	?	modelled	-
+centos	10	CentOS Stream 10	centos	native	luks xfs	4	luks	?	modelled	-
+fedora	44	Fedora 44	fedora44	native	bios mbr btrfs ext4	3	btrfs	?	modelled	-
+fedora	44	Fedora 44	fedora44-uefi	native	uefi gpt vfat btrfs xfs	3	btrfs	?	modelled	-
+fedora	44	Fedora 44	fedora44-raid	native	uefi gpt vfat several md btrfs	5	btrfs	?	modelled	-
+fedora	44	Fedora 44	kinoite44	no	-	1	os_unsupported	?	modelled	-
+fedora	45	Fedora 45	-	native	-	4	made	?	modelled	-
+nobara	44	Nobara 44	-	native	luks lvm ext4	4	luks	?	modelled	-
+ultramarine	45	Ultramarine 45	ultramarine45	native	luks btrfs	4	luks	?	modelled	-
+arch	-	Arch Linux	arch	native	bios mbr ext4	6	os_unsupported	?	-	-
+arch	-	Arch Linux	pearos2611	native	uefi gpt vfat luks	6	os_unsupported	?	-	-
+artix	*	Artix Linux	artix-s6	native	bios ext4	6	os_unsupported	?	-	-
+artix	*	Artix Linux	artix-dinit	native	jfs	6	os_unsupported	?	-	-
+alpine	3	Alpine Linux 3	alpine325	workaround	bios mbr xfs ext4	6	os_unsupported	?	-	-
+alpine	3	Alpine Linux 3	alpine324-uefi	workaround	uefi gpt vfat	6	os_unsupported	?	-	-
+alpine	3	Alpine Linux 3	alpine324-lvm	workaround	lvm	6	os_unsupported	?	-	-
+alpine	3	Alpine Linux 3	alpine324-luks	workaround	luks	6	os_unsupported	?	-	-
+peppermint	-	Peppermint OS (Devuan excalibur)	peppermint	native	uefi gpt vfat luks ext4	6	os_unsupported	?	-	-
+sparky	8	SparkyLinux 8	sparky	native	uefi gpt vfat luks ext4	6	os_unsupported	?	-	-
+cachyos	-	CachyOS	cachyos	native	bios jfs ext4	6	os_unsupported	?	-	-
+cachyos	-	CachyOS	cachyos-zfs	unsettled	zfs	6	os_unsupported	?	-	-
+void	-	Void Linux	void-musl	workaround	bios btrfs ext4	6	os_unsupported	?	-	-
+void	-	Void Linux	void-zbm	unsettled	zfs	6	os_unsupported	?	-	-
+void	-	Void Linux	void-zbm-enc	unsettled	zfs	6	os_unsupported	?	-	-
+opensuse-tumbleweed	*	openSUSE Tumbleweed	tumbleweed	native	bios mbr btrfs	6	os_unsupported	?	-	-
+opensuse-leap	16	openSUSE Leap 16	leap16	native	uefi gpt vfat btrfs	6	os_unsupported	?	-	-
+mageia	10	Mageia 10	mageia10	workaround	uefi gpt vfat ext4	6	os_unsupported	?	-	-
+mageia	10	Mageia 10	mageia10-luks	workaround	luks	6	os_unsupported	?	-	-
+pclinuxos	*	PCLinuxOS	pclinuxos	workaround	uefi gpt vfat ext4	6	os_unsupported	?	-	-
+pclinuxos	*	PCLinuxOS	pclinuxos-bios	native	bios xfs	6	os_unsupported	?	-	-
+endeavouros	-	EndeavourOS	endeavouros-grub	workaround	uefi gpt vfat ext4	6	os_unsupported	?	-	-
+endeavouros	-	EndeavourOS	endeavouros	workaround	uefi gpt vfat	7	os_unsupported	?	-	-
+manjaro	-	Manjaro	manjaro	native	uefi gpt vfat btrfs	6	os_unsupported	?	-	-
+biglinux	-	BigLinux	biglinux	native	uefi gpt vfat btrfs	6	os_unsupported	?	-	-
+garuda	-	Garuda Linux	garuda	native	uefi gpt vfat btrfs	6	os_unsupported	?	-	-
+obarun	*	Obarun Linux	obarun	workaround	uefi gpt vfat luks xfs	6	os_unsupported	?	-	-
+gentoo	*	Gentoo Linux	gentoo	workaround	uefi gpt vfat lvm ext4 xfs	6	os_unsupported	?	-	-
+gentoo	*	Gentoo Linux	gentoo-systemd	workaround	uefi gpt vfat luks	6	os_unsupported	?	-	-
+chimera	*	Chimera Linux	chimera	workaround	bios xfs ext4	6	os_unsupported	?	-	-
+chimera	*	Chimera Linux	chimera-zfs	unsettled	zfs	6	os_unsupported	?	-	-
+chimera	*	Chimera Linux	chimera-uefi	workaround	uefi gpt vfat	7	os_unsupported	?	-	-
+anduinos	2	AnduinOS 2	anduinos2	native	uefi gpt vfat btrfs	6	os_unsupported	?	-	-
+pop	24	Pop!_OS 24.04	pop24	workaround	uefi gpt vfat ext4	7	os_unsupported	build-host	-	-
+solus	4	Solus 4	solus49	workaround	uefi gpt vfat ext4	7	os_unsupported	?	-	-
+aerynos	*	AerynOS	aerynos	workaround	uefi gpt vfat f2fs	7	os_unsupported	?	-	-
+kaos	*	KaOS	kaos	workaround	uefi gpt vfat	7	os_unsupported	?	-	-
+omarchy	*	Omarchy	omarchy	workaround	uefi gpt vfat luks btrfs	7	os_unsupported	?	-	-
+pika	4	PikaOS 4	pikaos4	workaround	uefi gpt vfat xfs ext4	7	os_unsupported	?	-	-
+pika	4	PikaOS 4	pikaos4-luks	workaround	uefi gpt vfat luks btrfs	7	os_unsupported	?	-	-
+slackware	15	Slackware 15	slackware15	native	bios ext4	7	os_unsupported	?	-	-
+slackware	15	Slackware 15	slackware15-uefi	workaround	uefi gpt vfat xfs	7	os_unsupported	?	-	-
+vanilla	3	Vanilla OS 3	vanilla3	no	-	1	os_unsupported	?	-	-
+bazzite	44	Bazzite 44	-	no	-	1	os_unsupported	?	-	-
+steamos	3	SteamOS 3	steamos3	no	-	1	os_unsupported	?	-	-
+kde-linux	*	KDE Linux	kdelinux	no	-	1	os_unsupported	?	-	-
+kde-linux	*	KDE Linux	kdelinux-luks	no	-	1	os_unsupported	?	-	-
+org.gnome.os	51	GNOME OS 51	gnomeos51	no	-	1	os_unsupported	?	-	-
+org.gnome.os	51	GNOME OS 51	gnomeos51-tpm	no	-	1	os_unsupported	?	-	-
+ubuntu-core	24	Ubuntu Core 24	uc24	no	-	1	os_unsupported	?	-	-
+ubuntu-core	24	Ubuntu Core 24	uc24-fde	no	-	1	os_unsupported	?	-	-
+opensuse-microos	*	openSUSE MicroOS	microos	no	-	1	os_unsupported	?	-	-
+aeon	*	Aeon	aeon	no	-	1	os_unsupported	?	-	-
+qubes	4	Qubes OS 4.3	qubes43	no	-	1	os_unsupported	?	-	-
+tinyhat	1	Tiny Hat 1	tinyhat64	no	-	1	os_unsupported	?	-	-
+puppy	2606	Puppy Linux TrixiePup64 Wayland 2606	-	no	-	1	os_unsupported	?	-	-
+easyos	7	EasyOS 7.5	easyos	no	-	1	os_unsupported	?	-	-
+zimaos	1	ZimaOS 1.8	-	no	-	1	os_unsupported	?	-	-
+deepin	25	deepin 25	deepin25	no	-	1	os_unsupported	?	-	-
+nixos	26	NixOS 26.05	nixos2605	no	-	1	os_unsupported	?	-	-
+guix	-	Guix System	guix15	no	-	1	os_unsupported	?	-	-
+guix	-	Guix System	guix15-bios	no	-	1	os_unsupported	?	-	-
+guix	-	Guix System	guix15-luks	no	-	1	os_unsupported	?	-	-
+guix	-	Guix System	guix15-lvm	no	-	1	os_unsupported	?	-	-
+guix	-	Guix System	guix15-zfs	no	-	1	os_unsupported	?	-	-

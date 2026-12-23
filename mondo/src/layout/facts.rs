@@ -130,7 +130,7 @@ pub fn read(backup: &Backup) -> Facts {
         mdadm: b.first(["etc/mdadm/mdadm.conf", "etc/mdadm.conf"], |_, t| {
             tables::mdadm(t)
         }),
-        os_release: b.first(["etc/os-release", "usr/lib/os-release"], conf::shell),
+        os_release: b.os_release(&mut notes),
         hostname: b.hostname(),
         default_grub: b.shell("etc/default/grub"),
         kernel_cmdline: b.file("etc/kernel/cmdline", |t| {
@@ -203,6 +203,25 @@ impl Source<'_> {
                 why: format!("{IS_LINK}, and what it leads to isn't in the backup"),
             })
         })
+    }
+
+    /// A damaged `/etc/os-release` is as good as none if the system has the
+    /// other.
+    fn os_release(&self, notes: &mut Vec<Note>) -> Found<Shell> {
+        let paths = ["etc/os-release", "usr/lib/os-release"];
+        let found = self.first(paths, conf::shell);
+        let Found::Bad(Bad::Unreadable { what, why }) = &found else {
+            return found;
+        };
+        let other = self.shell(paths[1]);
+        if other.here().is_none() {
+            return found;
+        }
+        notes.push(Note {
+            code: "os_release_copy",
+            text: format!("{what} can't be read ({why}): /usr/lib/os-release was used"),
+        });
+        other
     }
 
     /// Every file read below DIR, by its name there.
@@ -551,7 +570,11 @@ mod tests {
         assert_eq!(here(&id(&b))["ID"], "mine");
         b.files
             .insert("etc/os-release".into(), Small::Unreadable("damaged".into()));
+        assert_eq!(here(&id(&b))["ID"], "debian");
+        assert_eq!(read(&b).notes[0].code, "os_release_copy");
+        let own = b.files.insert("usr/lib/os-release".into(), Small::Absent);
         assert!(matches!(id(&b), Found::Bad(_)));
+        b.files.insert("usr/lib/os-release".into(), own.unwrap());
         b.files.remove("etc/os-release");
         assert_eq!(here(&id(&b))["ID"], "debian");
         b.files.remove("usr/lib/os-release");

@@ -236,13 +236,17 @@
     }
   },
   "mondo": {
-    "schema": 1,
+    "schema": 2,
     "version": "0.1.0",
     "backup": {
       "serial": "0d9e9021d80f2bc07fbb03ffe0bbad0d6402bca...word.",
       "made": "Tue Dec 22 10:45:58 AM UTC 2026",
       "system": "Ubuntu 24.04.5 LTS",
       "records_sha256": "9b4c4ee6aed8d3b67977a00dce23a187ef3663011330c5f5a64de41e05bfe8f0"
+    },
+    "grade": {
+      "name": "proven",
+      "text": "Restores of this system from Mondo backups have been tested."
     },
     "answers": [],
     "values": [
@@ -478,6 +482,7 @@
     "open": [
       {
         "code": "ext_features",
+        "level": "start",
         "kind": "guess",
         "paths": [
           "/storage/disks/0/partitions/1/content/features",
@@ -486,19 +491,22 @@
         ],
         "from": "file",
         "source": "/etc/mke2fs.conf",
-        "what": "ext4 on vda2: the usual 14 features",
+        "what": "ext4 on vda2: block size 4096, inode size 256, features has_journal ext_attr resize_inode dir_index filetype extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum",
         "why": "Mondo doesn't record which features a file system had",
-        "risk": "if the system's GRUB or kernel can't read one, it won't start"
+        "risk": "the system doesn't start if its GRUB or its kernel can't read one of them",
+        "change": []
       },
       {
         "code": "efi_entry",
+        "level": "start",
         "kind": "guess",
         "paths": ["/boot/efi/entries/0"],
         "from": "derived",
         "source": "EFI/ubuntu/BOOTX64.CSV",
         "what": "the firmware's entry Ubuntu for EFI/ubuntu/shimx64.efi",
         "why": "Mondo doesn't record the firmware's boot entries",
-        "risk": "the firmware may not find the system by itself, or show it by another name"
+        "risk": "the firmware may not find the system by itself, or show it by another name",
+        "change": []
       }
     ],
     "notes": [
@@ -526,6 +534,9 @@
         "model": null
       }
     ],
-    "accepted": null
+    "accepted": {
+      "when": "2026-12-22T12:30:00Z",
+      "sha256": "af5aa9216225efb7ce6c611648182691d901375fa004d7cf5f92b8705dbdab62"
+    }
   }
 }

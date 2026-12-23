@@ -308,13 +308,17 @@
     "efi": null
   },
   "mondo": {
-    "schema": 1,
+    "schema": 2,
     "version": "0.1.0",
     "backup": {
       "serial": "06c950619c0e996063fd0653e0ff1d0885f0bae8...word.",
       "made": "Tue Dec 22 10:47:19 AM UTC 2026",
       "system": "Rocky Linux 10.3 (Red Quartz)",
       "records_sha256": "75bc626aeae5fa3d70029ef07250937a1a00d26350bef11272b3f19c8439fb9a"
+    },
+    "grade": {
+      "name": "proven",
+      "text": "Restores of this system from Mondo backups have been tested."
     },
     "answers": [],
     "values": [
@@ -592,6 +596,7 @@
     "open": [
       {
         "code": "xfs_features",
+        "level": "start",
         "kind": "guess",
         "paths": [
           "/storage/dm_devices/0/content/features",
@@ -601,9 +606,10 @@
         ],
         "from": "derived",
         "source": "the oldest installed kernel",
-        "what": "XFS on rl_rocky10-lvm/root, vda2: the features for Linux 6.12 and later, 4096-byte blocks",
+        "what": "XFS on rl_rocky10-lvm/root, vda2: block size 4096, features lazysbcount attr2 projid32bit crc finobt rmapbt reflink inobtcount ftype sparse bigtime nrext64 (those for Linux 6.12 and later)",
         "why": "Mondo doesn't record which features a file system had",
-        "risk": "if the system's GRUB or kernel can't read one, it won't start"
+        "risk": "the system doesn't start if its GRUB or its kernel can't read one of them",
+        "change": []
       }
     ],
     "notes": [
@@ -635,6 +641,9 @@
         "model": null
       }
     ],
-    "accepted": null
+    "accepted": {
+      "when": "2026-12-22T12:30:00Z",
+      "sha256": "c28d2e5088e9d5c105ef11d5ff5ef74057d0c038ca974e031137db3327288826"
+    }
   }
 }

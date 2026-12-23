@@ -1,5 +1,6 @@
 //! `--check` and `--accept`: a layout from a file against the backup.
 
+use super::assemble::{DRAFT, READY, SCHEMA};
 use super::facts::Facts;
 use super::verify::pointer;
 use super::{Answers, Edit, Stop, make, verify};
@@ -16,14 +17,23 @@ pub struct Judged {
     pub made: Value,
     pub edits: Vec<Edit>,
     pub token: String,
-    /// The file's `accepted.sha256` is the token.
+    /// The file's `accepted.sha256` is the token, and its format says so.
     pub accepted: bool,
+    /// By its format bko-holt loads it.
+    pub loads: bool,
 }
 
 impl Judged {
-    /// Whether the user's acceptance is wanting: exit 4.
+    /// Whether the user's acceptance is wanting: exit 4.  Also for a draft
+    /// with nothing open, which only `--accept` can turn into a layout.
     pub fn open(&self) -> bool {
-        !self.accepted && (!self.edits.is_empty() || wanting(&self.made))
+        !self.accepted && (!self.loads || !self.edits.is_empty() || wanting(&self.made))
+    }
+
+    /// Whether bko-holt would load what nobody has accepted: the file was
+    /// changed after `--accept`, or its format by hand.
+    pub fn slipped(&self) -> bool {
+        self.open() && self.loads
     }
 }
 
@@ -44,10 +54,27 @@ fn bad(why: &str) -> Stop {
 /// `not_a_layout`, `layout_other_backup`, `layout_bad`, or a refusal of
 /// `make`'s.
 pub fn judge(file: &Value, facts: &Facts) -> Result<Judged, Stop> {
-    let mondo = file.get("mondo").filter(|m| m.get_u64("schema") == Some(1));
-    let Some(mondo) = mondo.filter(|_| file.get_str("format") == Some("bko-holt")) else {
-        let text = "the file isn't a layout that `bko-mondo layout` made";
-        return Err(Refusal::new("not_a_layout", text).into());
+    let format = file.get_str("format");
+    let mondo = file
+        .get("mondo")
+        .filter(|_| matches!(format, Some(DRAFT | READY)));
+    let schema = mondo.and_then(|m| m.get_u64("schema"));
+    let (Some(mondo), Some(SCHEMA)) = (mondo, schema) else {
+        // The first version's: bko-holt loads those, whoever accepted them.
+        let text = match schema {
+            Some(1) => {
+                "the layout was made by an older bko-mondo, which let bko-holt load what nobody \
+                 had accepted.  Don't load it: make it again with `bko-mondo layout --output`, \
+                 and accept that one"
+            }
+            _ => "the file isn't a layout that this version of `bko-mondo layout` made",
+        };
+        let code = if schema == Some(1) {
+            "layout_old"
+        } else {
+            "not_a_layout"
+        };
+        return Err(Refusal::new(code, text).into());
     };
     other(mondo, facts)?;
     // `load` takes the first of two and a reader may see the second.
@@ -84,12 +111,14 @@ pub fn judge(file: &Value, facts: &Facts) -> Result<Judged, Stop> {
     })?;
     let edits = compare(file, &made);
     let token = token(file, &made, &edits);
-    let accepted = mondo.str_at(&["accepted", "sha256"]) == Some(&token);
+    let loads = format == Some(READY);
+    let accepted = loads && mondo.str_at(&["accepted", "sha256"]) == Some(&token);
     Ok(Judged {
         made,
         edits,
         token,
         accepted,
+        loads,
     })
 }
 
@@ -146,15 +175,18 @@ fn endless(v: &Value, path: &str) -> Option<String> {
     list.find_map(of).or_else(|| keys.find_map(of))
 }
 
-/// V without its `mondo` block.
+/// V without its `mondo` block and its format.  That one only says whether
+/// the rest was accepted, so an acceptance can't be of it: `judge` holds the
+/// two to each other.
 fn bare(v: &Value) -> Value {
+    let own = |k: &str| k != "mondo" && k != "format";
     match v {
-        Value::Obj(all) => Value::Obj(all.iter().filter(|(k, _)| k != "mondo").cloned().collect()),
+        Value::Obj(all) => Value::Obj(all.iter().filter(|(k, _)| own(k)).cloned().collect()),
         v => v.clone(),
     }
 }
 
-/// Where FILE isn't MADE, without the `mondo` blocks.
+/// Where FILE isn't MADE, without the `mondo` blocks and the formats.
 pub fn compare(file: &Value, made: &Value) -> Vec<Edit> {
     let mut edits = Vec::new();
     walk(Some(&bare(file)), Some(&bare(made)), "", &mut edits);
@@ -227,7 +259,7 @@ pub fn token(file: &Value, made: &Value, all: &[Edit]) -> String {
     answers.sort_by_key(Value::compact);
     let mut bytes = Vec::new();
     for part in [
-        "bko-mondo layout 1".to_string(),
+        "bko-mondo layout 2".to_string(),
         bare(file).compact(),
         get(&["mondo", "backup", "records_sha256"]).compact(),
         Value::Arr(answers).compact(),
@@ -241,8 +273,9 @@ pub fn token(file: &Value, made: &Value, all: &[Edit]) -> String {
     sha256::hex(&bytes)
 }
 
-/// FILE as it stands: its own values, with the `mondo` block worked out now.
-/// Whoever shows its open points to the user must not show the file's.
+/// FILE as it stands: its own values, with the `mondo` block and the format
+/// worked out now.  Whoever shows its open points to the user must not show the
+/// file's; and whoever writes this down must not get something to load.
 #[must_use]
 pub fn current(file: &Value, judged: &Judged) -> Value {
     let accepted = file.at(&["mondo", "accepted"]).filter(|_| judged.accepted);
@@ -250,6 +283,7 @@ pub fn current(file: &Value, judged: &Judged) -> Value {
     mondo.put("accepted", accepted.cloned());
     let mut out = file.clone();
     out.put("mondo", mondo);
+    out.put("format", if judged.open() { DRAFT } else { READY });
     out
 }
 
@@ -257,6 +291,7 @@ pub fn current(file: &Value, judged: &Judged) -> Value {
 #[must_use]
 pub fn accept(file: &Value, judged: &Judged, when: &str) -> Value {
     let mut out = current(file, judged);
+    out.put("format", READY);
     let accepted = Obj::new()
         .set("when", when)
         .set("sha256", judged.token.as_str());
@@ -404,6 +439,8 @@ mod tests {
             ("/mondo/open/0/risk", "\"none\""),
             ("/mondo/open/0/what", "\"x\""),
             ("/mondo/open/0/code", "\"x\""),
+            ("/mondo/open/0/level", "\"differs\""),
+            ("/mondo/open/0/change", "[\"vda.use=yes\"]"),
         ] {
             let mut v = file.clone();
             set(&mut v, path, json::parse(to).unwrap());
@@ -502,8 +539,81 @@ mod tests {
             );
         }
         let mut file = accepted();
-        set(&mut file, "/mondo/schema", 2u64);
+        set(&mut file, "/mondo/schema", 3u64);
         assert_eq!(code(&file, &f), "not_a_layout");
+        // bko-holt takes its own old name too.
+        for format in ["bko-laydump", "bko-mondo", ""] {
+            let mut file = accepted();
+            set(&mut file, "/format", format);
+            assert_eq!(code(&file, &f), "not_a_layout", "{format}");
+        }
+    }
+
+    #[test]
+    fn the_first_versions_layouts_have_to_be_made_again() {
+        let mut file = accepted();
+        set(&mut file, "/mondo/schema", 1u64);
+        let s = judge(&file, &ubuefi()).unwrap_err();
+        assert_eq!(s.why.code, "layout_old");
+        assert!(s.why.text.contains("make it again with"), "{}", s.why.text);
+    }
+
+    #[test]
+    fn only_an_accepted_layout_has_bko_holts_format() {
+        let f = ubuefi();
+        let format = |v: &Value| v.get_str("format").unwrap().to_string();
+        let file = made(&f, &[]);
+        assert_eq!(format(&file), DRAFT);
+        let j = checked(&file, &f);
+        assert!(!j.loads && !j.slipped());
+        assert_eq!(format(&current(&file, &j)), DRAFT);
+        let good = accept(&file, &j, "2026-12-22T12:30:00Z");
+        assert_eq!(format(&good), READY);
+        assert_eq!(format(&current(&good, &checked(&good, &f))), READY);
+
+        // The format alone swapped: nobody has accepted anything.
+        let mut swapped = file.clone();
+        set(&mut swapped, "/format", READY);
+        let j = checked(&swapped, &f);
+        assert!(j.open() && j.slipped() && !j.accepted);
+        assert_eq!(j.edits, []);
+        assert_eq!(format(&current(&swapped, &j)), DRAFT);
+        // Changed after it was accepted.
+        let mut edited = good.clone();
+        set(&mut edited, "/host/hostname", "other");
+        let j = checked(&edited, &f);
+        assert!(j.open() && j.slipped());
+        assert_eq!(format(&current(&edited, &j)), DRAFT);
+        // The other way round bko-holt wouldn't load it, so it isn't done.
+        let mut back = good.clone();
+        set(&mut back, "/format", DRAFT);
+        let j = checked(&back, &f);
+        assert!(j.open() && !j.slipped() && !j.accepted);
+        // The token is of what was accepted, not of its being accepted.
+        assert_eq!(j.token, checked(&good, &f).token);
+        let again = accept(&back, &j, "2026-12-22T12:30:00Z");
+        assert_eq!(again.pretty(), good.pretty());
+    }
+
+    #[test]
+    fn a_layout_with_nothing_open_is_one_at_once() {
+        // No ext4, no XFS and no firmware entry is ever without a guess, so
+        // the rest of the way is tried with a layout that has none.
+        let f = deb();
+        let mut file = made(&f, &[]);
+        set(&mut file, "/mondo/open", Value::Arr(Vec::new()));
+        assert!(!wanting(&file));
+        let j = Judged {
+            made: file.clone(),
+            edits: Vec::new(),
+            token: String::new(),
+            accepted: false,
+            loads: true,
+        };
+        assert!(!j.open());
+        assert_eq!(current(&file, &j).get_str("format"), Some(READY));
+        // Made a draft by hand it needs `--accept` to be loaded.
+        assert!(Judged { loads: false, ..j }.open());
     }
 
     #[test]

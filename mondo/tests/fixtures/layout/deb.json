@@ -234,13 +234,17 @@
     "efi": null
   },
   "mondo": {
-    "schema": 1,
+    "schema": 2,
     "version": "0.1.0",
     "backup": {
       "serial": "0a7e50a9250b06f0d842049d40b764071c102a96...word.",
       "made": "Tue Dec 22 06:19:58 AM UTC 2026",
       "system": "Debian GNU/Linux 12 (bookworm)",
       "records_sha256": "bcc4c34a06d36341497f2ab2b4d8d6c5d83dea2d3d0fa709d43d266f93aee998"
+    },
+    "grade": {
+      "name": "proven",
+      "text": "Restores of this system from Mondo backups have been tested."
     },
     "answers": [],
     "values": [
@@ -554,6 +558,7 @@
     "open": [
       {
         "code": "ext_features",
+        "level": "start",
         "kind": "guess",
         "paths": [
           "/storage/disks/0/partitions/0/content/features",
@@ -565,9 +570,10 @@
         ],
         "from": "file",
         "source": "/etc/mke2fs.conf",
-        "what": "ext4 on vda1, ext4 on vda3: the usual 14 features",
+        "what": "ext4 on vda1, vda3: block size 4096, inode size 256, features has_journal ext_attr resize_inode dir_index filetype extent 64bit flex_bg sparse_super large_file huge_file dir_nlink extra_isize metadata_csum",
         "why": "Mondo doesn't record which features a file system had",
-        "risk": "if the system's GRUB or kernel can't read one, it won't start"
+        "risk": "the system doesn't start if its GRUB or its kernel can't read one of them",
+        "change": []
       }
     ],
     "notes": [
@@ -591,6 +597,9 @@
         "model": null
       }
     ],
-    "accepted": null
+    "accepted": {
+      "when": "2026-12-22T12:30:00Z",
+      "sha256": "2edbc8a10b2d2eecc66e61b86f67f40de2cb1edd9a98e7536a4c1f81cb323f54"
+    }
   }
 }

@@ -544,6 +544,30 @@ ht_probe() {
     say "note: HT_PROBE ${PROBE##*/} in the $([[ $1 == src ]] && echo source || echo "restored system"): exit $rc, $(wc -l < "$f.txt" | tr -d ' ') lines (logs/probe-$1.txt)"
 }
 # t2-only-end
+# t2-only: source-disks
+# HT_SOURCE_DISKS='SIZE[,SIZE...]' (README "Comparison runs"; the whole-disk comparison of
+# 2026-12-23): blank disks (1G, 512M) after the source's own, for a prep to lay out
+# (prep/wd-*.sh).  Each is a disk like those from then on: in every boot, with a target of
+# its own mapped and erased; the backup reads what is on it as a whole (vm-mount's
+# VM_MOUNT_WHOLE_DISKS).  HT_SOURCE_PREP_KEY=1: the guest's passphrase for the prep, in the
+# source's /run/ht-prep-pass (root's alone) before each of its rounds, gone after it.
+# A plain run only, with HT_NO_T2_ROW=1: such a run is not its cell's.  (No Test2 cell sets them.)
+SDISKS=()
+if [[ -n ${HT_SOURCE_DISKS:-}${HT_SOURCE_PREP_KEY:-} ]]; then
+    [[ -z ${HT_SOURCE_DISKS:-} ]] || IFS=, read -ra SDISKS <<<"$HT_SOURCE_DISKS"
+    for i in "${SDISKS[@]}"; do [[ $i =~ ^[1-9][0-9]*[MG]$ ]] || { echo "HT_SOURCE_DISKS: sizes as 512M or 1G, by commas, not '$HT_SOURCE_DISKS'" >&2; exit 2; }; done
+    [[ ${HT_SOURCE_PREP_KEY:-1} == 1 ]] || { echo "HT_SOURCE_PREP_KEY: 1 or unset, not $HT_SOURCE_PREP_KEY" >&2; exit 2; }
+    [[ ${HT_NO_T2_ROW:-} == 1 ]] || { echo "HT_SOURCE_DISKS and HT_SOURCE_PREP_KEY go with HT_NO_T2_ROW=1" >&2; exit 2; }
+    [[ -z $VARIANT && -z $RF_VARIANT && -z $JSON_RUN && -z $RESCUE && -z $ROLOG && -z $LUNREAD && -z ${HT_REFORMAT:-} && -z ${HT_RESUME:-} ]] ||
+        { echo "HT_SOURCE_DISKS and HT_SOURCE_PREP_KEY go with a plain run (no HT_VARIANT, HT_REFORMAT, HT_ROLOG, HT_KEEP_LUKS, HT_LOAD_ARGS or HT_RESUME)" >&2; exit 2; }
+fi
+# prep_key put|drop: the guest's passphrase as the prep's file (as the share's: no final newline), or that gone.
+prep_key() {
+    [[ ${HT_SOURCE_PREP_KEY:-} == 1 ]] || return 0
+    if [[ $1 == put ]]; then printf '%s' "$(cat "$gpass")" | sshk "$gkey" 'umask 077; cat > /run/ht-prep-pass'
+    else sshk "$gkey" 'rm -f /run/ht-prep-pass'; fi
+}
+# t2-only-end
 # DELTA: how far the targets are from the source's disks.  FIT: load is given
 # --fit-largest FIT_PCT, so it fits the layout to them.  FITONLY: the run is a
 # refusal, and stops after plan.
@@ -819,6 +843,15 @@ $(<"$HERE/nvboot-efivars.sh")
 # What the load runs in the rescuer (+img: the image's own, as a user's would).
 RHOLT=/mnt/share/bko-holt RARCH=/mnt/share/rustic-bko
 if [[ $VARIANT == img ]]; then RHOLT=/usr/local/bin/bko-holt RARCH=/usr/local/bin/rustic-bko; fi
+# t2-only: source-disks
+if ((${#SDISKS[@]})); then
+    [[ $SBUS == virtio && ${#SBLK[@]} == 0 ]] || { echo "HT_SOURCE_DISKS: $G's own disks are $SBUS${SBLK[*]:+, of ${SBLK[*]}-byte sectors}: virtio disks of 512-byte ones only" >&2; exit 2; }
+    # (The rescuer has its own disk, a target for each and the decoy: vda to vdh.)
+    ((${#imgs[@]} + ${#SDISKS[@]} + 2 <= 8)) || { echo "HT_SOURCE_DISKS: $G's ${#imgs[@]} disks and ${#SDISKS[@]} more are too many: 6 at most" >&2; exit 2; }
+    for i in "${!SDISKS[@]}"; do imgs+=("$R/blank-$i.qcow2"); done
+    export VM_MOUNT_WHOLE_DISKS=1
+fi
+# t2-only-end
 n=${#imgs[@]}
 src=() dst=() extra_src=() extra_dst=() map=() erase=()
 letters=(a b c d e f g h)
@@ -918,6 +951,11 @@ dbg=""; for v in HT_QUICK HT_THROUGH HT_RESUME HT_KEEP HT_FAIL_AT HT_RESCUER HT_
 # t2-only: probe
 [[ -z $PROBE ]] || ht_note "set for a test: HT_PROBE=$PROBE"
 # t2-only-end
+# t2-only: source-disks
+[[ ${HT_SOURCE_PREP_KEY:-} != 1 || -n $gpass ]] || { echo "HT_SOURCE_PREP_KEY: $G has no passphrase" >&2; exit 2; }
+((${#SDISKS[@]} == 0)) || { HT_BULK+=('blank-*.qcow2'); ht_note "set for a test: HT_SOURCE_DISKS=$HT_SOURCE_DISKS"; }
+[[ -z ${HT_SOURCE_PREP_KEY:-} ]] || ht_note "set for a test: HT_SOURCE_PREP_KEY=1"
+# t2-only-end
 # A transactional-update guest's own history of slots (docs/design/aeon.md, M5).
 case $G in microos*|aeon*) [[ -n ${HT_SOURCE_PREP+set} ]] || HT_SOURCE_PREP=$HERE/prep/microos-tu.sh ;; esac
 # openSUSE Leap 16: snapper's chain, the old root and a rolled-back default
@@ -938,6 +976,9 @@ case ${PHASES[0]} in
     verify)  ht_seed decoy.qcow2 rescuer.qcow2 tmp/ ;;
 esac
 ht_begin; mkdir -p "$S"
+# t2-only: source-disks
+for i in "${!SDISKS[@]}"; do [[ -f $R/blank-$i.qcow2 ]] || qemu-img create -q -f qcow2 "$R/blank-$i.qcow2" "${SDISKS[i]}" || ht_die "no blank disk $R/blank-$i.qcow2"; done
+# t2-only-end
 ht_rustic_take "$PLAT"
 # bko-holt as the run starts (bin/'s may be replaced while it runs): the
 # dumps and the load are one build's.
@@ -4094,8 +4135,14 @@ phase_source() {
         : > "$R/logs/source-prep.txt"
         while :; do
             scpk "$gkey" "$HT_SOURCE_PREP" root@127.0.0.1:/root/ht-source-prep
+            # t2-only: source-disks
+            prep_key put || { harness "HT_SOURCE_PREP_KEY: the guest's passphrase wasn't put in the source"; vm_down "$gkey"; return; }
+            # t2-only-end
             TMO=1800 sshk "$gkey" 'sh /root/ht-source-prep; r=$?; rm -f /root/ht-source-prep; exit $r' > "$rout" 2>&1
             local prc=$?
+            # t2-only: source-disks
+            prep_key drop
+            # t2-only-end
             { ((round == 1)) || echo "== round $round"; cat "$rout"; } >> "$R/logs/source-prep.txt"
             if ((prc != 0)); then
                 bad "preparing the source with ${HT_SOURCE_PREP##*/}$( ((round > 1)) && echo ", round $round") (logs/source-prep.txt): $(tail -1 "$rout")"

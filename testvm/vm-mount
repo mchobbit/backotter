@@ -263,6 +263,20 @@ for dev in "${devs[@]}"; do
     for _ in 1 2 3 4 5; do compgen -G "${dev}p*" >/dev/null && break; sleep 1; done
     mapfile -t -O "${#parts[@]}" parts < <(compgen -G "${dev}p*" || true)
 done
+# t2-only: whole-disks
+# VM_MOUNT_WHOLE_DISKS=1 (ht1.sh's HT_SOURCE_DISKS, holttest1d/README.md "Comparison
+# runs"): a disk with no partition that holds something itself (a LUKS container, an md
+# member, a PV, a filesystem, swap) counts as a partition, after all the others, for the
+# steps below to find.  Unset, as in every Test2 cell's run, nothing here is done.
+if [[ ${VM_MOUNT_WHOLE_DISKS:-} == 1 ]]; then
+    for dev in "${devs[@]}"; do
+        if compgen -G "${dev}p*" >/dev/null; then continue; fi
+        case $(blkid -p -s TYPE -o value "$dev" 2>/dev/null || true) in
+            crypto_LUKS | linux_raid_member | LVM2_member | ext[234] | xfs | btrfs | f2fs | vfat | swap) parts+=("$dev") ;;
+        esac
+    done
+fi
+# t2-only-end
 [[ ${#parts[@]} -gt 0 ]] || { undo; die "no partitions on $image"; }
 
 # mdadm RAID members, assembled into arrays that count as partitions, e.g. a

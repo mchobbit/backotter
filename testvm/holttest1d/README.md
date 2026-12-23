@@ -1611,7 +1611,8 @@ inside; the user approved the comparisons 2026-12-23).  No Test2 cell
 sets them: their lines are `# t2-only:` blocks (`redump`, `no-t2-row`,
 `key-file-from`, `new-passphrase`, `bootunread`, `guest-key`, `probe`) in
 ht1.sh, ht1-bsd.sh, ht1-offline.sh and ht1-lib.sh, which key no cell
-(`testvm/test2/tests/test_ht1_cmp.py` tests them).  ht1-offline.sh, which
+(`testvm/test2/tests/test_ht1_cmp.py` tests them; `source-disks` in ht1.sh
+and `whole-disks` in vm-mount are cmp-wd-test.py's).  ht1-offline.sh, which
 ht1.sh hands `redox`, `sculpt*` and `qubes*` before it reads them, takes
 `HT_NO_T2_ROW` and refuses the others (exit 2) before anything is made.
 
@@ -1679,6 +1680,24 @@ ht1.sh hands `redox`, `sculpt*` and `qubes*` before it reads them, takes
   bko-holt's dump, which judge.py can't be (two dumps that lose a value
   the same way agree).  R11's is probe/zfs-r11-probe.sh, judged by
   `cmp-rig.py r11`.
+- `HT_SOURCE_DISKS='SIZE[,SIZE...]'` (ht1.sh, a plain run of a guest on
+  virtio disks; with `HT_NO_T2_ROW=1`): blank disks (`1G`, `512M`) after the
+  guest's own, which an `HT_SOURCE_PREP` lays out.  From then on each is a
+  disk like those: in every boot, with a target of its own that load is told
+  to map and erase, in the dump, the backup and the judges.  Its content may
+  be on the disk itself, with no partition: vm-mount then counts such a disk
+  as one (`VM_MOUNT_WHOLE_DISKS=1`, set for the run's calls alone).  Six
+  disks at most, the guest's own too.
+- `HT_SOURCE_PREP_KEY=1` (as above, a guest with a passphrase): the
+  passphrase is in the source's /run/ht-prep-pass, root's alone, during each
+  round of the prep, for a container that is to open with it.
+- `cmp-wd.sh` (with cmp-wd-guest.sh and cmp-wd.py) is the whole-disk
+  comparison's rig (2026-12-23): what is on a disk itself, over or under what
+  is left of a partition table, through the BIOS rescuer, each side loading
+  its own dump.  Its header has the cases (wd-A, B, M, F, C, V).  The booted
+  guests' preps are prep/wd-luks.sh (debian13-hostile), prep/wd-md.sh
+  (fedora44-raid) and prep/wd-mixed.sh (fedora44-uefi).  cmp-wd-test.py tests
+  all of it without a VM.
 - `HT_VARIANT=bootunread` (ht1-bsd.sh, a FreeBSD source started by BIOS;
   in `RUN/GUEST-bootunread`) is a plain run, not `+img`: the run's own
   bko-holt does the load.  The load's layout.json is

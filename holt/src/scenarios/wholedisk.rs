@@ -365,6 +365,196 @@ fn tables_load_cant_make() {
     }
 }
 
+/// The dumps of the other systems, one of each and FreeBSD's kinds.
+const OTHERS: [&str; 12] = [
+    "freebsd15",
+    "freebsd15-geli",
+    "freebsd15-geli-ufs",
+    "freebsd15-mirror",
+    "ghostbsd26",
+    "netbsd11",
+    "openbsd8",
+    "dragonfly6",
+    "omnios60",
+    "haiku6",
+    "redox",
+    "sculpt2610",
+];
+
+/// V, the disk N's table an MBR whose partition 2 is an extended one with a
+/// FAT in logical partition 5.
+fn extended_on(v: &mut Value, n: &str) {
+    let part = |i: u32, start: u64, sectors: u64, rest: &str| {
+        parse(&format!(
+            r#"{{"name": "{n}x{i}", "number": {i}, "start_lba": {start}, "sectors": {sectors}, "size_bytes": {}, {rest}}}"#,
+            sectors * 512
+        ))
+        .unwrap()
+    };
+    let disks = v.at_mut(&["storage", "disks"]);
+    let d = disks
+        .and_then(Value::as_array_mut)
+        .unwrap()
+        .iter_mut()
+        .find(|d| d.get_str("name") == Some(n))
+        .unwrap();
+    d.at_mut(&["partition_table"]).unwrap().put("type", "dos");
+    let parts = d.at_mut(&["partitions"]).and_then(Value::as_array_mut);
+    parts.unwrap().extend([
+        part(2, 63_000, 60_000, r#""type": "0x05", "extended": true"#),
+        part(5, 64_000, 32_768, r#""type": "0x0c", "logical": true, "content": {"type": "vfat", "uuid": "1A2B-3C4D", "label": "DATA", "sector_size": 512, "sectors_per_cluster": 4, "fat_type": "FAT16"}"#),
+    ]);
+}
+
+/// The dump NAME, a disk "extra" added to it: an MBR with a logical
+/// partition, mounted at /data.
+fn with_extra(name: &str) -> Value {
+    let mut v = super::corpus_dump(name);
+    let extra = r#"{"name": "extra", "kind": "disk", "size_bytes": 67108864, "logical_sector_size": 512, "partition_table": {"type": "dos", "sector_size": 512, "disk_signature": "1234abcd"}, "boot_code": {"kind": "none"}, "content": null, "partitions": []}"#;
+    let mount = r#"{"target": "/data", "source": "/dev/extrax5", "device": "extrax5", "fstype": "msdosfs", "options": "local"}"#;
+    let line = r#"{"spec": "/dev/extrax5", "file": "/data", "type": "msdosfs", "options": "rw", "freq": 0, "passno": 0, "resolves_to": "extrax5"}"#;
+    for (list, x) in [("disks", extra), ("mounts", mount), ("fstab", line)] {
+        let l = v.at_mut(&["storage", list]).and_then(Value::as_array_mut);
+        l.unwrap().push(parse(x).unwrap());
+    }
+    extended_on(&mut v, "extra");
+    v
+}
+
+/// The plan for V, each disk onto a blank one of its size, or onto one that
+/// holds ON, and with ARGS: its refusals of a table, and its commands.
+fn checked(v: &Value, on: &[u8], args: &[&str]) -> (Vec<String>, Vec<String>) {
+    use crate::load::{Parsed, parse_args, plan};
+    use crate::sys::Sys;
+    let t = crate::testutil::Tree::new("extended");
+    t.file("/proc/self/mountinfo", "")
+        .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+    let l = Layout::from_json(v.clone()).unwrap();
+    let mut a = vec!["l.json".to_string()];
+    for (i, d) in l.disks.iter().enumerate() {
+        let tgt = format!("sd{}", char::from(b"qrstuvwxyz"[i]));
+        t.disk(&tgt, &format!("8:{}", 16 * i), on, 512).file(
+            &format!("/sys/block/{tgt}/size"),
+            format!("{}\n", d.size_bytes / 512),
+        );
+        a.extend(["--map".into(), format!("{}={tgt}", d.name)]);
+    }
+    a.extend(args.iter().map(|x| (*x).to_string()));
+    let Ok(Parsed::Run(o)) = parse_args(&a) else {
+        panic!("{a:?}")
+    };
+    let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+    let p = plan::check(&l, &o, &sys);
+    let refused = p
+        .problems
+        .iter()
+        .filter(|p| p.code == ProblemCode::Unsupported);
+    let refused = refused.map(|p| format!("{}: {p}", p.str_field("disk").unwrap_or("?")));
+    let cmds = p
+        .built
+        .stages
+        .iter()
+        .flat_map(|(_, c)| c.iter().map(|c| c.shell()));
+    (refused.collect(), cmds.collect())
+}
+
+/// An extended partition on another system's disk, which `write-table`
+/// refuses once the disks before it are wiped (found with QA 28): the dump
+/// warns, the plan refuses, and a disk the system doesn't need can be left
+/// out.
+#[test]
+fn other_systems_extended_partitions() {
+    let is = "extra: its partition extrax2 is an extended one";
+    for name in OTHERS {
+        let v = with_extra(name);
+        let (p, _) = checked(&v, &[], &[]);
+        assert!(
+            p.len() == 1
+                && p[0].starts_with(&format!("extra: {is}"))
+                && p[0].contains("give load --leave-out-disk extra to restore without that disk (what the backup has under /data")
+                && p[0].contains("in a shell"),
+            "{name}: {p:?}"
+        );
+        let w = crate::load::unrecognised::dump_warnings(&v);
+        let w: Vec<&String> = w.iter().filter(|w| w.starts_with("extra: ")).collect();
+        assert!(
+            w.len() == 1 && w[0].starts_with(is) && w[0].contains("--leave-out-disk extra"),
+            "{name}: {w:?}"
+        );
+        // Left out: said, and the rest is as without that disk.
+        let l = Layout::from_json(v.clone()).unwrap();
+        let left = l.leave_out_disks(&["extra".to_string()]);
+        assert_eq!(left.problems, [""; 0], "{name}");
+        assert!(
+            left.notes.len() == 1 && left.notes[0].contains("it was mounted at /data"),
+            "{name}: {:?}",
+            left.notes
+        );
+        let without = checked(&super::corpus_dump(name), &[], &[]);
+        assert_eq!(without.0, [""; 0], "{name}");
+        assert_eq!(checked(&left.layout.v, &[], &[]), without, "{name}");
+
+        // The system's own disks (each of a mirror's) aren't left out.
+        let disks = super::corpus_dump(name);
+        for d in disks.arr_at(&["storage", "disks"]) {
+            let n = d.get_str("name").unwrap();
+            let mut v = super::corpus_dump(name);
+            extended_on(&mut v, n);
+            let l = Layout::from_json(v.clone()).unwrap();
+            let left = l.leave_out_disks(&[n.to_string()]);
+            assert!(
+                left.disks.is_empty() && left.problems.len() == 1,
+                "{name} {n}: {:?}",
+                left.problems
+            );
+            let (p, _) = checked(&v, &[], &[]);
+            assert!(
+                p.len() == 1
+                    && p[0]
+                        .starts_with(&format!("{n}: {n}: its partition {n}x2 is an extended one"))
+                    && p[0]
+                        .contains("so it can't be left out: move what its logical partitions hold"),
+                "{name}: {p:?}"
+            );
+        }
+    }
+}
+
+/// Only the partition stage writes the table: one with an extended partition
+/// that is on the target already stays, and the plan is as before.
+#[test]
+fn an_extended_partition_already_there_is_not_refused() {
+    let mut v = super::corpus_dump("openbsd8");
+    extended_on(&mut v, "sd0");
+    let table = v.at_mut(&["storage", "disks", "0", "partition_table"]);
+    table.unwrap().put("disk_signature", "5eed0001");
+    let mut img = vec![0u8; 64_000 * 512];
+    img[440..444].copy_from_slice(&0x5eed_0001u32.to_le_bytes());
+    let parts = v.at(&["storage", "disks", "0", "partitions"]).unwrap();
+    for p in parts.as_array().unwrap() {
+        let n = |k: &str| p.get_u64(k).unwrap() as u32;
+        let ty = p.get_str("type").unwrap().trim_start_matches("0x");
+        let ty = u8::from_str_radix(ty, 16).unwrap();
+        let (at, slot, start) = match n("number") {
+            5 => (63_000 * 512, 0, n("start_lba") - 63_000),
+            i => (0, i as usize - 1, n("start_lba")),
+        };
+        mbr_entry(&mut img[at..at + 512], slot, 0, ty, start, n("sectors"));
+        img[at + 510..at + 512].copy_from_slice(&[0x55, 0xaa]);
+    }
+    for (on, args, refused) in [
+        (&[][..], &[][..], 1),
+        (&[], &["--only", "partition"], 1),
+        (&[], &["--only", "format"], 0),
+        (&img, &[], 0),
+        (&img, &["--only", "partition"], 1),
+        (&img, &["--erase", "sdq"], 1),
+    ] {
+        let (p, _) = checked(&v, on, args);
+        assert_eq!(p.len(), refused, "{} bytes, {args:?}: {p:?}", on.len());
+    }
+}
+
 /// What the system needs isn't left out.
 #[test]
 fn a_disk_the_system_needs_is_not_left_out() {
@@ -420,6 +610,86 @@ fn a_disk_the_system_needs_is_not_left_out() {
             p[0].contains(why) && p[0].contains("can't be left out"),
             "{p:?}"
         );
+    }
+}
+
+/// Nor what another system needs.
+#[test]
+fn a_disk_another_system_needs_is_not_left_out() {
+    const ST: &[&str] = &["storage"];
+    const DISK: &[&str] = &["storage", "disks", "0"];
+    const EXTRA: &[&str] = &["storage", "disks", "1"];
+    // (dump, changes (where, key, value), why)
+    for (name, changes, why) in [
+        (
+            "openbsd8",
+            vec![(
+                ST,
+                "softraid_volumes",
+                r#"[{"name": "sd1", "softraid": {"chunks": ["extrax5"]}}]"#,
+            )],
+            "the softraid volume sd1 is on it",
+        ),
+        (
+            "openbsd8",
+            vec![(
+                ST,
+                "softraid_volumes",
+                r#"[{"name": "sd1", "softraid": {"chunks": ["sd0d"], "key_disk": "extrax5"}}]"#,
+            )],
+            "the softraid volume sd1 is on it",
+        ),
+        (
+            "freebsd15",
+            vec![(
+                &["storage", "disks", "1", "partitions", "1"],
+                "geli",
+                r#"{"content": {"type": "zfs_member", "pool_name": "tank"}}"#,
+            )],
+            "a ZFS pool's vdev is on it",
+        ),
+        // By a partition of its disklabel.
+        (
+            "openbsd8",
+            vec![
+                (EXTRA, "label_partitions", r#"[{"name": "extrai"}]"#),
+                (&["storage", "mounts", "1"], "device", r#""extrai""#),
+                (&["storage", "mounts", "1"], "target", r#""/usr/local""#),
+            ],
+            "the system's /usr/local is on it",
+        ),
+        (
+            "netbsd11",
+            vec![(
+                EXTRA,
+                "label_partitions",
+                r#"[{"name": "extrae", "content": {"type": "zfs_member", "pool_name": "tank"}}]"#,
+            )],
+            "a ZFS pool's vdev is on it",
+        ),
+        (
+            "netbsd11",
+            vec![
+                (DISK, "boot_code", r#"{"kind": "none"}"#),
+                (EXTRA, "boot_code", r#"{"kind": "unknown"}"#),
+            ],
+            "the boot loader's first sector is on no other disk",
+        ),
+    ] {
+        let mut v = with_extra(name);
+        for (at, k, x) in changes {
+            v.at_mut(at).unwrap().put(k, parse(x).unwrap());
+        }
+        let l = Layout::from_json(v.clone()).unwrap();
+        let left = l.leave_out_disks(&["extra".to_string()]);
+        assert_eq!(
+            left.problems,
+            [format!("--leave-out-disk extra: {why}")],
+            "{name}"
+        );
+        let (p, _) = checked(&v, &[], &[]);
+        let not = format!("{why}, so it can't be left out: move what");
+        assert!(p.iter().any(|p| p.contains(&not)), "{name}: {p:?}");
     }
 }
 

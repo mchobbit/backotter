@@ -1391,27 +1391,53 @@ mod tests {
         }
     }
 
+    /// The plan's refusals of the layout V's disk as it is, onto one of MIB
+    /// that holds IMG.
+    fn refused_onto(v: &Value, mib: u64, img: &[u8]) -> Vec<String> {
+        let t = crate::testutil::Tree::new("haiku-onto");
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n")
+            .disk("sdq", "8:0", img, 512)
+            .file("/sys/block/sdq/size", format!("{}\n", mib << 11));
+        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let mut o = load_opts();
+        o.maps = vec![("scsi_2_0_0".into(), "sdq".into())];
+        let l = Layout::from_json(v.clone()).unwrap();
+        crate::load::plan::check(&l, &o, &sys)
+            .problems
+            .iter()
+            .filter(|p| p.code == ProblemCode::Unsupported)
+            .map(|p| format!("{}: {p}", p.str_field("disk").unwrap_or("?")))
+            .collect()
+    }
+
     /// With / on a logical partition the plan is refused, as it was when no
     /// partition of the dump had that name: write-table writes none, and
-    /// stops with the disk wiped.  Another volume there says nothing new.
+    /// stops with the disk wiped.  With another volume there it is for the
+    /// extended partition (load/unmakeable.rs); either is said once.
     #[test]
     fn haiku_on_a_logical_partition_is_refused() {
         for c in numbered() {
             let Some((_, node)) = c.mounts.iter().find(|m| m.1.contains('_')) else {
                 continue;
             };
-            let refused = |v: &Value| layout_refusals(v, ProblemCode::Unsupported, "disk");
-            let (_t, sys) = haiku_on(&c.img, c.mounts);
-            assert_eq!(refused(&dumped(&sys)), Vec::<String>::new(), "{}", c.what);
-            let (_t, sys) = haiku_on(&c.img, &[("/boot", node)]);
-            let got = refused(&dumped(&sys));
-            assert_eq!(got.len(), 1, "{}: {got:?}", c.what);
-            assert!(
-                got[0].starts_with(&format!(
-                    "scsi_2_0_0: scsi_2_0_0: Haiku is on a logical partition (scsi_2_0_0_{node}), "
-                )),
-                "{got:?}"
-            );
+            for (mounts, why) in [
+                (c.mounts, " is an extended one, ".to_string()),
+                (
+                    &[("/boot", *node)],
+                    format!(": Haiku is on a logical partition (scsi_2_0_0_{node}), "),
+                ),
+            ] {
+                let (_t, sys) = haiku_on(&c.img, mounts);
+                let got = refused_onto(&dumped(&sys), 16, &[]);
+                assert!(
+                    got.len() == 1
+                        && got[0].starts_with("scsi_2_0_0: scsi_2_0_0: ")
+                        && got[0].contains(&why),
+                    "{}: {got:?}",
+                    c.what
+                );
+            }
         }
     }
 

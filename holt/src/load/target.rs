@@ -544,6 +544,9 @@ pub struct Mapping {
     /// GPT's protective MBR entry reaches the end of a bigger target
     /// (`hybrid_mbr`, load/biosboot.rs).
     pub target_bytes: Vec<(String, u64)>,
+    /// Whether this run's partition stage runs (`partition_runs`), and so
+    /// writes each disk's table (load/unmakeable.rs).
+    pub partition_runs: bool,
 }
 
 /// The in-core name a layout's pool takes when the name is taken here.
@@ -3008,6 +3011,7 @@ pub fn prepare<'a>(layout: &'a Layout, opts: &Options, sys: &Sys) -> Prepared<'a
     release_holders(&out, &o2, &system, sys, &mut mapping);
     mapping.records = records(&out, &system, &mapping, sys, &fit);
     mapping.windows_found = windows_found(&out, &o2, &system, sys, &mapping);
+    mapping.partition_runs = partition_runs(&out, &o2, &system, sys, &mapping);
     Prepared {
         system,
         mapping,

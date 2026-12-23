@@ -729,15 +729,21 @@ pub struct LeftOut {
 }
 
 impl Layout {
-    /// Whether DEV is on one of DISKS: a disk of them, a partition of one, or
-    /// what sits on one (md, device-mapper: its slaves).
+    /// Whether DEV is on one of DISKS: a disk of them, a partition of one
+    /// (its BSD disklabel's too), or what sits on one (md, device-mapper: its
+    /// slaves).
     pub(crate) fn on_disks(&self, dev: &str, disks: &[String], depth: usize) -> bool {
+        let mut label = disks
+            .iter()
+            .filter_map(|d| self.device(d))
+            .flat_map(|d| d.arr_at(&["label_partitions"]));
         if disks.iter().any(|d| d == dev)
             || self
                 .disks
                 .iter()
                 .filter(|d| disks.contains(&d.name))
                 .any(|d| d.parts.iter().any(|p| p.name == dev))
+            || label.any(|p| p.get_str("name") == Some(dev))
         {
             return true;
         }

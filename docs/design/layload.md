@@ -233,7 +233,9 @@ the table:
   between the two runs again.  A name with a newline, carriage return or
   NUL is a problem: no plan line holds it.
 - MBR: the disk signature, primaries, the extended partition and its logical
-  partitions at their recorded sectors, types and boot flags.
+  partitions at their recorded sectors, types and boot flags.  The other
+  systems' write-table makes no extended partition: the plan refuses one
+  (load/unmakeable.rs).
 - Hybrid MBRs are recreated from `protective_mbr.entries` (audit cmds-4,
   fit-1).  sfdisk writes a plain protective MBR (one 0xEE entry, in slot
   1); after it, the partition stage writes the source's four entries over

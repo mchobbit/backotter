@@ -1282,9 +1282,11 @@ Busy and changed, in place of BackShot1's holds:
   holds open (a WAL, a tablespace, a binlog elsewhere), is on a `live` file
   system is warned about at setup and in every run's result, unless a
   hook names that unit in its `covers`; one in a container (another mount
-  namespace: its paths aren't this system's) is warned about whenever
-  anything is read live.  On a `snapshot` file system its files are
-  crash-consistent, which those engines recover from.
+  namespace, with another root folder or PID namespace: its paths aren't
+  this system's) is warned about whenever anything is read live.  A
+  service's sandbox (systemd's `ProtectSystem=`) is no container.  On a
+  `snapshot` file system its files are crash-consistent, which those
+  engines recover from.
 
 *Built (BB8, part 1: backup/src/snap/ (mod.rs the plan and the capture
 table, btrfs.rs the btrfs planner, btrfs_live.rs its maker, shape.rs the
@@ -1848,12 +1850,17 @@ What was decided where the text above left it open:
 - Step 7 and the way out: a `post` is struck only once its call
   returned; a panic among the way out's `post`s stops them there, those
   owed left in `hooks-pending` for the next run, said.
-- The databases: a process in another mount namespace than init's (a
-  container: docker, podman, systemd-nspawn, LXC) gives its own paths:
-  marked so, named by the outermost host `.service` it runs under (else
-  its program), never offered an example, warned of when anything backed
-  up is read live (unless covered).  A server's other files (those its
-  processes, backends included, hold open outside its data folder, and
+- The databases: a process in another mount namespace than init's, and
+  with another root folder (`/proc/PID/root`) or PID namespace, or one
+  that can't be read (a container: docker, podman, systemd-nspawn, LXC;
+  a unit's `RootDirectory=`), gives its own paths: marked so, named by
+  the outermost host `.service` it runs under (else its program), never
+  offered an example, warned of when anything backed up is read live
+  (unless covered).  A service's sandbox (`ProtectSystem=`,
+  `PrivateTmp=`: init's root folder and PID namespace) gives this
+  system's; a server whose data folder isn't the one this system has at
+  that path (`BindPaths=`) is marked too.  A server's other files (those
+  its processes, backends included, hold open outside its data folder, and
   PostgreSQL's `pg_wal` and `pg_tblspc/*` links) are checked too: one on a
   live file system is warned of.  Snapshot groups taken at different
   moments aren't compared (left: a server spread over two groups).

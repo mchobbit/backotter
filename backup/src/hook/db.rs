@@ -10,10 +10,14 @@
 //! system.  A process of a user's session (`user.slice`: a browser's
 //! history) is no service and is passed over; a server with no unit (no
 //! systemd) is named by its program.  A process in another mount namespace
-//! than init's (a container: docker, podman, systemd-nspawn, LXC) gives
+//! than init's, with another root folder or PID namespace too (a container:
+//! docker, podman, systemd-nspawn, LXC; a unit's `RootDirectory=`), gives
 //! paths of its own namespace, not this system's: it is marked so, named by
 //! the host's unit it runs under (or its program), and its paths are
-//! nobody's to judge.
+//! nobody's to judge.  A service's sandbox (systemd's `ProtectSystem=`,
+//! `PrivateTmp=`) is a mount namespace too, but with this system's root
+//! folder: its paths are this system's, unless its data folder is another
+//! one here (`BindPaths=`), which is marked as a container's is.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -48,8 +52,8 @@ pub struct Db {
     pub path: String,
     /// The folders of a server's other files, outside `path`.
     pub extra: Vec<String>,
-    /// It runs in another mount namespace than init's: `path` is its own
-    /// namespace's, not this system's.
+    /// It runs in a container, or its data folder is another one here:
+    /// `path` is its own namespace's, not this system's.
     pub contained: bool,
 }
 
@@ -150,8 +154,8 @@ pub struct Proc {
     pub dirs: Vec<String>,
     /// Its parent's `comm`.
     pub parent_comm: String,
-    /// Its mount namespace (`/proc/PID/ns/mnt`'s link), when read.
-    pub mnt_ns: Option<String>,
+    /// As `Db`'s.
+    pub contained: bool,
 }
 
 fn server_kind(comm: &str) -> Option<Kind> {
@@ -166,13 +170,11 @@ fn server_kind(comm: &str) -> Option<Kind> {
 /// What PROCS run: the servers (one line per unit and folder, with the
 /// folders of their other files) and the SQLite databases services hold
 /// open in WAL mode (not a package manager's: the run watches those
-/// itself).  `HOST_NS`: init's mount namespace (None: not known, nothing
-/// taken as a container's).
-pub fn found(procs: &[Proc], host_ns: Option<&str>) -> Vec<Db> {
+/// itself).
+pub fn found(procs: &[Proc]) -> Vec<Db> {
     type Key = (Kind, String, String);
-    let contained = |p: &Proc| host_ns.is_some_and(|h| p.mnt_ns.as_deref().is_some_and(|m| m != h));
     let unit = |p: &Proc| {
-        if contained(p) {
+        if p.contained {
             host_unit_of(&p.cgroup)
         } else {
             unit_of(&p.cgroup)
@@ -190,7 +192,7 @@ pub fn found(procs: &[Proc], host_ns: Option<&str>) -> Vec<Db> {
             let child = kind == Kind::PostgreSql
                 && matches!(p.parent_comm.as_str(), "postgres" | "postmaster");
             if let (false, Some(k)) = (child, key(p, kind)) {
-                servers.entry(k).or_insert((contained(p), BTreeSet::new()));
+                servers.entry(k).or_insert((p.contained, BTreeSet::new()));
             }
             continue;
         }
@@ -202,7 +204,7 @@ pub fn found(procs: &[Proc], host_ns: Option<&str>) -> Vec<Db> {
             let name = db.rsplit('/').next().unwrap_or("");
             if db.starts_with('/') && !name.is_empty() && !PACKAGE_DBS.contains(&name) {
                 out.push(Db {
-                    contained: contained(p),
+                    contained: p.contained,
                     ..Db::new(Kind::Sqlite, unit.clone(), db)
                 });
             }
@@ -256,6 +258,24 @@ fn a_file(l: &str) -> bool {
             .any(|p| l.starts_with(p))
 }
 
+/// Whether the processes at A and B (`/proc/PID`) share their KIND (`mnt`,
+/// `pid`) of namespace; None: not known.
+fn same_ns(a: &Path, b: &Path, kind: &str) -> Option<bool> {
+    let ns = |d: &Path| std::fs::read_link(d.join("ns").join(kind)).ok();
+    Some(ns(a)? == ns(b)?)
+}
+
+/// Whether the processes at A and B (`/proc/PID`) are seen to have the same
+/// folder at PATH.
+fn same_folder(a: &Path, b: &Path, path: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |d: &Path| {
+        let at = d.join("root").join(path.trim_start_matches('/'));
+        std::fs::metadata(at).ok().map(|m| (m.dev(), m.ino()))
+    };
+    id(a).is_some_and(|i| id(b) == Some(i))
+}
+
 /// The running processes' facts under PROC (`/proc`), but ME's (this
 /// process's own) and any that can't be read.
 pub fn read_procs(proc: &Path, me: u32) -> Vec<Proc> {
@@ -268,6 +288,7 @@ pub fn read_procs(proc: &Path, me: u32) -> Vec<Proc> {
             .map(|s| s.trim_end().to_string())
             .unwrap_or_default()
     };
+    let init = proc.join("1");
     let mut out = Vec::new();
     for e in rd.flatten() {
         let name = e.file_name();
@@ -286,6 +307,13 @@ pub fn read_procs(proc: &Path, me: u32) -> Vec<Proc> {
             continue;
         };
         let server = server_kind(&comm).is_some();
+        // A service's sandbox is a mount namespace of its own, with init's
+        // PID namespace and root folder; without both, or when they can't
+        // be read, it's a container.  Asked before its files: a process that
+        // ends meanwhile then has none.
+        let own_mounts = same_ns(&dir, &init, "mnt") == Some(false);
+        let boxed = own_mounts
+            && !(same_ns(&dir, &init, "pid") == Some(true) && same_folder(&dir, &init, "/"));
         let fds = || {
             std::fs::read_dir(dir.join("fd"))
                 .map(|fds| {
@@ -324,32 +352,25 @@ pub fn read_procs(proc: &Path, me: u32) -> Vec<Proc> {
             })
             .map(|ppid| comm_of(&ppid))
             .unwrap_or_default();
-        let mnt_ns = (server || !files.is_empty())
-            .then(|| link(&dir.join("ns/mnt")))
-            .flatten();
+        let cwd = if server { link(&dir.join("cwd")) } else { None };
+        // A sandbox can have another folder there (`BindPaths=`).
+        let elsewhere = own_mounts && cwd.as_ref().is_some_and(|c| !same_folder(&dir, &init, c));
         out.push(Proc {
             comm,
             cgroup,
-            cwd: if server { link(&dir.join("cwd")) } else { None },
+            cwd,
             files,
             dirs,
             parent_comm,
-            mnt_ns,
+            contained: boxed || elsewhere,
         });
     }
     out
 }
 
-/// The databases running on this machine (`/proc`), init's mount
-/// namespace telling a container's apart.
+/// The databases running on this machine (`/proc`).
 pub fn scan() -> Vec<Db> {
-    let host = std::fs::read_link("/proc/1/ns/mnt")
-        .ok()
-        .map(|l| l.display().to_string());
-    found(
-        &read_procs(Path::new("/proc"), std::process::id()),
-        host.as_deref(),
-    )
+    found(&read_procs(Path::new("/proc"), std::process::id()))
 }
 
 #[cfg(test)]
@@ -414,11 +435,9 @@ mod tests {
             files: files.iter().map(|s| (*s).to_string()).collect(),
             dirs: Vec::new(),
             parent_comm: parent.into(),
-            mnt_ns: Some(HOST.into()),
+            contained: false,
         }
     }
-
-    const HOST: &str = "mnt:[4026531841]";
 
     #[test]
     fn what_runs() {
@@ -448,7 +467,7 @@ mod tests {
             ),
             // In a container: its own namespace's paths.
             Proc {
-                mnt_ns: Some("mnt:[4026532999]".into()),
+                contained: true,
                 ..p(
                     "mysqld",
                     "0::/system.slice/docker-abc.scope\n",
@@ -458,7 +477,7 @@ mod tests {
                 )
             },
             Proc {
-                mnt_ns: Some("mnt:[4026533000]".into()),
+                contained: true,
                 ..p(
                     "postgres",
                     "0::/machine.slice/systemd-nspawn@web.service/payload/system.slice/postgresql.service\n",
@@ -496,7 +515,7 @@ mod tests {
             p("postgres", pg, Some("/"), &[], "systemd"),
             p("postgres", pg, None, &[], "systemd"),
         ];
-        let d = found(&procs, Some(HOST));
+        let d = found(&procs);
         let mut boxed = Db::new(Kind::MySql, "mysqld", "/var/lib/mysql");
         boxed.contained = true;
         let mut nspawn = Db::new(
@@ -523,8 +542,6 @@ mod tests {
                 ),
             ]
         );
-        // Init's namespace unknown: nothing taken as a container's.
-        assert!(found(&procs, None).iter().all(|d| !d.contained));
     }
 
     #[test]
@@ -558,7 +575,7 @@ mod tests {
                 "systemd",
             ),
         ];
-        let d = found(&procs, Some(HOST));
+        let d = found(&procs);
         assert_eq!(d[0].kind, Kind::PostgreSql);
         assert_eq!(d[0].extra, ["/srv/ts1/PG_16/5", "/srv/wal"]);
         assert_eq!(d[1].extra, ["/var/log/mysql"]);
@@ -566,6 +583,78 @@ mod tests {
         assert!(!a_file("/var/lib/x (deleted)"));
         assert!(!a_file("socket:[123]"));
         assert!(!a_file("/dev/null"));
+    }
+
+    /// A service's sandbox (systemd's `ProtectSystem=`) is a mount namespace
+    /// with this system's root folder and PID namespace; a container's
+    /// hasn't both.
+    #[test]
+    fn a_sandbox_is_no_container() {
+        use std::os::unix::fs::symlink;
+        let t = bko_holt::testutil::TempDir::new("bkob-boxes");
+        let proc = t.path().join("proc");
+        for root in ["host", "image"] {
+            std::fs::create_dir_all(t.path().join(root).join("var/lib/mysql")).unwrap();
+        }
+        // PID, program, unit, its mount and PID namespaces, its root, a link
+        // and what it says; `-`: can't be read.
+        let rows = [
+            "1 systemd init.scope 1 1 host - -",
+            // Sandboxed services.
+            "100 mariadbd mariadb.service 2 1 host cwd /var/lib/mysql",
+            "110 app app.service 3 1 host fd/7 /var/lib/app.db-wal",
+            // A container; one with the host's PIDs, or a unit with
+            // `RootDirectory=`; one run on this system's own root.
+            "200 mysqld docker-abc.scope 4 4 image cwd /var/lib/mysql",
+            "210 mariadbd rooted.service 5 1 image cwd /var/lib/mysql",
+            "220 app systemd-nspawn@twin.service 6 6 host fd/7 /var/lib/app.db-wal",
+            // A process that ended meanwhile.
+            "300 mysqld ended.service - - - - -",
+            // Not known to be a sandbox.
+            "310 mysqld noroot.service 7 1 - cwd /var/lib/mysql",
+            "320 mysqld nopid.service 8 - host cwd /var/lib/mysql",
+            // A sandbox with its data from elsewhere (`BindPaths=`).
+            "330 mysqld bound.service 9 1 host cwd /srv/bound",
+        ];
+        for row in rows {
+            let f: Vec<&str> = row.split(' ').collect();
+            let d = proc.join(f[0]);
+            std::fs::create_dir_all(d.join("ns")).unwrap();
+            std::fs::create_dir_all(d.join("fd")).unwrap();
+            std::fs::write(d.join("comm"), format!("{}\n", f[1])).unwrap();
+            std::fs::write(d.join("cgroup"), format!("0::/system.slice/{}\n", f[2])).unwrap();
+            let root = t.path().join(f[5]).display().to_string();
+            for (known, name, to) in [
+                (f[3], "ns/mnt", format!("mnt:[{}]", f[3])),
+                (f[4], "ns/pid", format!("pid:[{}]", f[4])),
+                (f[5], "root", root),
+                (f[6], f[6], f[7].to_string()),
+            ] {
+                if known != "-" {
+                    symlink(to, d.join(name)).unwrap();
+                }
+            }
+        }
+        let shown: Vec<String> = found(&read_procs(&proc, 0))
+            .iter()
+            .map(|d| format!("{} {} {}", d.unit, d.path, d.contained))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                "bound.service /srv/bound true",
+                "mysqld /var/lib/mysql true",
+                "nopid.service /var/lib/mysql true",
+                "noroot.service /var/lib/mysql true",
+                "mariadb.service /var/lib/mysql false",
+                "rooted.service /var/lib/mysql true",
+                "app.service /var/lib/app.db false",
+                "systemd-nspawn@twin.service /var/lib/app.db true",
+            ]
+        );
+        // Init's namespace unknown: nothing taken as a container's.
+        std::fs::remove_file(proc.join("1/ns/mnt")).unwrap();
+        assert!(found(&read_procs(&proc, 0)).iter().all(|d| !d.contained));
     }
 
     #[test]
@@ -603,7 +692,7 @@ mod tests {
         let procs = read_procs(proc, 300);
         assert_eq!(procs.len(), 4);
         assert_eq!(
-            found(&procs, None),
+            found(&procs),
             [
                 Db::new(
                     Kind::PostgreSql,

@@ -1,18 +1,20 @@
 """plan.py's +rescue cells and ImgTest2's rule for an image's bko-rescue (docs/design/rescue-tui.md
-"The +rescue cells"; script audit issue 2): which changes make the cells due, where they run, and
-what the plan says of an image whose bko-rescue has no PASS at its sha256; over the synthetic world
-of tests/fixtures/p2/world.py.  No host."""
+"The +rescue cells"; script audit issue 2): which changes make the cells due, which pairs they never
+run, where they run, and what the plan says of an image whose bko-rescue has no PASS at its sha256;
+over the synthetic world of tests/fixtures/p2/world.py.  No host."""
 
 import copy
 import json
 import os
 import sys
+import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import test_plan as T                 # noqa: E402  (its world, ImgCase and helpers; the farm table it models)
-from t2lib import plan, run           # noqa: E402
+from t2lib import plan, report, run   # noqa: E402
 import world                          # noqa: E402
 
 GUEST = {"linux": "debian13", "freebsd": "freebsd15", "netbsd": "netbsd11", "openbsd": "openbsd8",
@@ -48,29 +50,23 @@ class RescueCells(T.WorldCase):
             f[h]["rescue_bin"]["sums"]["haiku"] = world.H("another")
         self.assertEqual({c.cell for c in self.w.plan("HoltTest2 plan", self.r_holt, facts=f).due()}, {"holt:haiku6+rescue"})
 
-    def test_a_bko_holt_change_makes_them_due_only_for_what_bko_rescue_reads(self):
-        self.w.edit("holt/src/load/exec.rs", "// runs the plan, changed\n", commit=True)
-        p = self.w.plan("HoltTest2 plan", self.r_holt)
-        self.assertEqual(rescue_due(p), {})
-        self.assertEqual({T.st(p, c) for c in CELLS}, {("soft-stale", None)})
-        self.assertEqual(T.st(p, "holt:debian13"), ("due", "holt:code"))
-        # a golden plan changed in partition, assemble or close: that guest's, as its other variants
-        self.w.edit("holt/tests/corpus/debian13/plan.txt", self.w.plan_text("debian13", ["partition"]), commit=True)
-        self.assertEqual(rescue_due(self.w.plan("HoltTest2 plan", self.r_holt)), {"holt:debian13+rescue": "holt:variants"})
-        for rel in ("holt/src/json.rs", "holt/src/load/jsonout.rs"):
-            self.w.reset(self.base)
+    def test_any_bko_holt_change_makes_them_due_once_rescue_bin_goes_with_it(self):
+        """ImgTest2 wants a PASS of an image's own two (facts(): a rescue-bin refreshed from HEAD, to the same bko-rescue)."""
+        for rel in ("holt/src/load/exec.rs", "holt/src/load/restore.rs", "holt/src/json.rs"):
             self.w.edit(rel, "// changed\n", commit=True)
             p = self.w.plan("HoltTest2 plan", self.r_holt)
-            self.assertEqual(rescue_due(p), dict.fromkeys(CELLS, "holt:protocol"), rel)
+            self.assertEqual(rescue_due(p), dict.fromkeys(CELLS, "holt:pair"), rel)
             self.assertIn(rel, p.cell("holt:omnios60+rescue").reasons[0])
+            self.assertEqual(T.st(p, "holt:debian13"), ("due", "holt:code"))
             self.assertNotEqual(T.st(p, "holt:debian13+oneshot")[0], "due")
+            self.w.reset(self.base)
 
     def test_a_bko_holt_change_that_cant_be_read_makes_them_due(self):
         self.w.edit("holt/src/load/exec.rs", "// runs the plan, changed\n", commit=True)
         rows = [dict(r, commit="1" * 40, meta={"holt": {"code": None, "commit": "1" * 40}}) for r in self.r_holt]
         p = self.w.plan("HoltTest2 plan", rows)
-        self.assertEqual(rescue_due(p), dict.fromkeys(CELLS, "holt:protocol"))
-        self.assertIn("isn't known", p.cell("holt:haiku6+rescue").reasons[0])
+        self.assertEqual(rescue_due(p), dict.fromkeys(CELLS, "holt:pair"))
+        self.assertIn("holt code diff unknown", p.cell("holt:haiku6+rescue").reasons[0])
         self.assertNotEqual(T.st(p, "holt:debian13+oneshot")[0], "due")
         # version lines alone still carry them
         self.w.reset(self.base)
@@ -154,6 +150,124 @@ class RescueCells(T.WorldCase):
         w = self.w.word("HoltTest2All plan", ctx)
         w.sweep = True
         self.assertEqual({c.cell for c in plan.make(w, ctx).cells if c.cell.endswith("+rescue")}, CELLS)
+
+
+class RescuePair(T.WorldCase):
+    """A cell runs only a pair an image round would ship: stick/img_round.py's rescue_check of the
+    commits rescue-bin and this checkout's bko-holt are from."""
+    NOTE = "bko-rescue not tested with this bko-holt: "
+
+    def holt(self, text="// changed\n", rel="holt/src/load/exec.rs", commit=True):
+        self.w.edit(rel, text, commit=commit)
+        return self.w.head()
+
+    def cells(self, p):
+        return {p.cell(c).status for c in CELLS}
+
+    def why(self, p, cell="holt:haiku6+rescue"):
+        return "; ".join(p.cell(cell).reasons)
+
+    def test_a_rescue_bin_behind_holt_keeps_them_from_running_and_nothing_else(self):
+        self.holt()
+        head = self.w.head()
+        for rows in ((), self.r_holt):          # (with no PASS yet, and with one of the pair before)
+            p = self.w.plan("HoltTest2 plan", rows, facts=self.w.facts(rescue_commit=self.base))
+            self.assertEqual(self.cells(p), {"not-runnable"})
+            self.assertIn(f"refresh rescue-bin first (stick/img-refresh-rescue.sh {head})", self.why(p))
+            self.assertIn(f"its bko-rescue is {self.base[:9]}'s, this bko-holt {head[:9]}'s", self.why(p))
+            # the others run as beside a rescue-bin that keeps up, and the run neither fails nor stops for these
+            up = self.w.plan("HoltTest2 plan", rows)
+            self.assertEqual({c.cell: T.st(p, c.cell) for c in p.cells if c.cell not in CELLS},
+                             {c.cell: T.st(up, c.cell) for c in up.cells if c.cell not in CELLS})
+            self.assertEqual((self.cells(up), up.cell("holt:debian13").status), ({"due"}, "due"))
+            self.assertEqual(run.plan_exit(p, 0), 0)
+            self.assertFalse([c.cell for c in p.cells if c.refused])
+            # one note names them all, in the plan and the report
+            note = [n for n in p.notes if n.startswith(self.NOTE)]
+            self.assertEqual(len(note), 1, p.notes)
+            for c in CELLS:
+                self.assertIn(c, note[0])
+            self.assertIn("note: " + note[0], p.render())
+            self.assertIn("note: " + note[0], report.render_report(
+                {"run": "t2h-x", "word": "HoltTest2", "family": "holt", "cells": []}, p, [], {}, now=1794182400))
+            self.assertFalse([n for n in up.notes if n.startswith(self.NOTE)])
+
+    def test_with_nothing_else_due_the_word_passes_and_says_it(self):
+        self.holt()
+        rows = self.w.seed(self.w.plan("HoltTest2 plan"))
+        p = self.w.plan("HoltTest2 plan", [r for r in rows if r["cell"] not in CELLS], facts=self.w.facts(rescue_commit=self.base))
+        self.assertEqual((p.totals["due"], run.plan_exit(p, 0)), (0, 0))
+        self.assertIn("nothing due", p.render())
+        self.assertIn("note: " + self.NOTE, p.render())
+        ctx = self.w.ctx([r for r in rows if r["cell"] not in CELLS], facts=self.w.facts(rescue_commit=self.base))
+        out = []
+        with tempfile.TemporaryDirectory() as mac, mock.patch.dict(os.environ, {"T2_SSH": "false", "T2_MAC_ROOT": mac}):
+            self.assertEqual(run.lifecycle(self.w.word("HoltTest2", ctx), ctx, mac_root=mac, out=out.append), 0)
+        self.assertEqual(len([x for x in out if x.startswith("note: " + self.NOTE)]), 1, out)
+        # named, they are refused, as any cell that can't run
+        p = self.w.plan("HoltTest2 haiku6+rescue plan", facts=self.w.facts(rescue_commit=self.base))
+        self.assertEqual(T.st(p, "holt:haiku6+rescue")[0], "not-runnable")
+        self.assertIn("refresh rescue-bin first", p.render())
+
+    def test_the_refresh_makes_them_due(self):
+        self.holt()
+        p = self.w.plan("HoltTest2 plan", self.r_holt, facts=self.w.facts(rescue="i2"))
+        self.assertEqual(rescue_due(p), dict.fromkeys(CELLS, "holt:pair"))
+        f = self.w.facts(rescue_commit=self.base)               # on one host: there alone
+        f["cinqcent"]["rescue_bin"] = self.w.facts(rescue="i2")["cinqcent"]["rescue_bin"]
+        p = self.w.plan("HoltTest2 plan", self.r_holt, facts=f)
+        self.assertEqual(rescue_due(p), dict.fromkeys(CELLS, "holt:pair"))
+        self.assertEqual({h for c in CELLS for h in p.cell(c).keys}, {"cinqcent"})
+        self.assertIn("only cinqcent have rescue-bin/haiku/bko-rescue, one that goes with this bko-holt", self.why(p))
+        self.assertFalse([n for n in p.notes if n.startswith(self.NOTE)])
+
+    def test_the_pairs_a_round_would_ship(self):
+        self.holt("a test\n", "holt/tests/corpus/README")           # a commit since that isn't of bko-holt's code
+        self.holt("# doc\n", "holt/README.md")
+        self.assertEqual(self.cells(self.w.plan("HoltTest2 plan", facts=self.w.facts(rescue_commit=self.base))), {"due"})
+        was = self.w.read("holt/src/load/exec.rs")
+        self.holt()
+        self.holt(was)                                              # a change that was taken back
+        self.assertEqual(self.cells(self.w.plan("HoltTest2 plan", facts=self.w.facts(rescue_commit=self.base))), {"due"})
+        newer = self.holt()                                         # a checkout older than rescue-bin
+        self.w.reset(self.base)
+        self.assertEqual(self.cells(self.w.plan("HoltTest2 plan", facts=self.w.facts(rescue_commit=newer))), {"due"})
+
+    def test_the_pairs_none_would(self):
+        other = self.holt("// another branch's\n")
+        self.w.reset(self.base)
+        self.holt()
+        for rc, why in ((other, "is neither rescue-bin's"), ("1" * 40, "can't tell whether")):
+            p = self.w.plan("HoltTest2 plan", facts=self.w.facts(rescue_commit=rc))
+            self.assertEqual(self.cells(p), {"not-runnable"}, why)
+            self.assertIn("no image round ships rescue-bin's bko-rescue with this bko-holt", self.why(p))
+            self.assertIn(why, self.why(p))
+        f = self.w.facts()                                          # a refresh cut short leaves no COMMIT
+        for h in f:
+            f[h]["rescue_bin"]["commits"]["haiku"] = None
+        p = self.w.plan("HoltTest2 plan", facts=f)
+        self.assertEqual((T.st(p, "holt:haiku6+rescue")[0], T.st(p, "holt:netbsd11+rescue")[0]), ("not-runnable", "due"))
+        self.assertIn("rescue-bin has no COMMIT for its bko-rescue", self.why(p))
+        self.holt("// not committed\n", commit=False)
+        p = self.w.plan("HoltTest2 plan")
+        self.assertEqual(self.cells(p), {"not-runnable"})
+        self.assertIn("commit holt/ and refresh rescue-bin first", self.why(p))
+
+    def test_a_runs_replan_keeps_the_pair_it_began_with(self):
+        """Its bko-holt is the one it built, whatever another session commits to the checkout meanwhile."""
+        ctx = self.w.ctx()
+        word = self.w.word("HoltTest2", ctx)
+        self.assertEqual(self.cells(plan.make(word, ctx)), {"due"})
+        self.holt()
+        self.assertEqual(self.cells(plan.make(word, ctx)), {"due"})
+
+    def test_a_ready_set_names_no_commit(self):
+        f = self.w.facts()
+        for h in f:
+            f[h]["holt_bins"]["/x/set"] = {"sums": {p_: world.H("ready " + p_) for p_ in world.PLATS}}
+        p = self.w.plan("HoltTest2 plan", facts=f, holt_bin="/x/set")
+        self.assertEqual((self.cells(p), T.st(p, "holt:debian13")[0]), ({"not-runnable"}, "due"))
+        self.assertIn("holt-bin has no COMMIT for its bko-holt", self.why(p))
 
 
 class RescueBinary(T.ImgCase):

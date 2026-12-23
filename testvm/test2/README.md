@@ -231,14 +231,17 @@ a plan-visible change.  ht1.sh's lines for it are `# t2-only: reformat-*` blocks
 those cells key (`keys.only_text`): a change to them re-keys no other cell.  A `+rescue` cell
 (`HT_VARIANT=rescue`, since 2026-12-23) keys the next image's two binaries, the host's
 rescue-bin's bko-rescue by its sha256 and CODE's bko-holt, and goes only to a host that has
-the first and the platform's image.  After a code change it follows its guest's golden plan
-as `+bigger` does, and runs too when bko-holt's side of what bko-rescue reads changed
-(`holt.rescue.protocol`: json.rs, load/jsonout.rs) or git can't show the change
-(`holt:protocol`); a new image alone leaves it soft-stale.  All seven take ~62 gm; SweepTest2
+the first and the platform's image.  It runs only two that an image round would ship together
+(`stick/img_round.py`'s `rescue_check`): while rescue-bin is behind holt/ it is not runnable
+(`refresh rescue-bin first`), which fails and stops nothing, and a note in the plan and the
+report names it.  Any code change makes it due (`holt:pair`), as ImgTest2 wants a PASS of an
+image's own two; a new image alone leaves it soft-stale.  All seven take ~62 gm; SweepTest2
 has none of them (`holt.rescue.in_sweep`).  A `+json` cell (`HT_VARIANT=json`, since
-2026-12-23; docs/design/rescue-tui.md, "The +json cells": debian13-stack, freebsd15-geli) is
-due by the same rule with load --json's own files (`holt.json.protocol`: json.rs and load's
-jsonout.rs, exec.rs, codes.rs, plan.rs, status.rs).  Both take ~12 gm; SweepTest2 has neither.
+2026-12-23; docs/design/rescue-tui.md, "The +json cells": debian13-stack, freebsd15-geli)
+follows its guest's golden plan after a code change, as `+bigger` does, and runs too
+(`holt:protocol`) when git can't show the change or it is of load --json's own files
+(`holt.json.protocol`: json.rs and load's jsonout.rs, exec.rs, codes.rs, plan.rs, status.rs).
+Both take ~12 gm; SweepTest2 has neither.
 
 **GateTest2.** Any changed input selects a layer.  The two loop layers are a cell per host,
 but the small hosts all run the same share with the same inputs, so at one key one of them
@@ -303,8 +306,8 @@ source commits didn't is never carried, but under dfly-image.
 rescuer-uefi.qcow2), `holt.canaries`, `holt.first_wave` (the stop rules, below),
 `holt.rescuer_panel`, `holt.rustic_panel`,
 `holt.plan_visible`, `holt.img_panel` (ImgTest2's panel: the `+img` guests per image, and a
-`blocked` reason where one can't pass), `holt.rescue` (the `+rescue` cells: the bko-holt files that
-make them due, the day from which an image needs one), `holt.json` (the `+json` cells: theirs), `guest.canaries` (GuestTest2's, after a plumbing or
+`blocked` reason where one can't pass), `holt.rescue` (the `+rescue` cells: the day from which an
+image needs one), `holt.json` (the `+json` cells: the bko-holt files that make them due), `guest.canaries` (GuestTest2's, after a plumbing or
 host change), and `policy`: `judge_change`, `beside`, `budget` (warn only
 while `bind_from` is null or a later date; it binds from that date), `stop`, `sweep` (due every 7 days until
 `shadow_days` after the first complete SweepTest2, then every 14), `guest` (`run`: the 7-day `--try`, RAM sizes,

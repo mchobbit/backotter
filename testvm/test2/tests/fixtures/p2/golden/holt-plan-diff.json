@@ -4312,13 +4312,13 @@
    },
    "part": null,
    "reasons": [
-    "plan-visible change; its golden plans are unchanged"
+    "holt code changed: holt/src/load/commands.rs; no PASS of these two together"
    ],
    "rep": null,
-   "rule": "carry:plan-diff",
+   "rule": "holt:pair",
    "running": null,
-   "status": "carried",
-   "via": "chopin-20261107T000441Z-00000119"
+   "status": "due",
+   "via": null
   },
   {
    "cell": "holt:freebsd15+rescue",
@@ -4344,13 +4344,13 @@
    },
    "part": null,
    "reasons": [
-    "plan-visible change; its golden plans are unchanged"
+    "holt code changed: holt/src/load/commands.rs; no PASS of these two together"
    ],
    "rep": null,
-   "rule": "carry:plan-diff",
+   "rule": "holt:pair",
    "running": null,
-   "status": "carried",
-   "via": "chopin-20261107T000442Z-0000011a"
+   "status": "due",
+   "via": null
   },
   {
    "cell": "holt:netbsd11+rescue",
@@ -4376,13 +4376,13 @@
    },
    "part": null,
    "reasons": [
-    "plan-visible change; its golden plans are unchanged"
+    "holt code changed: holt/src/load/commands.rs; no PASS of these two together"
    ],
    "rep": null,
-   "rule": "carry:plan-diff",
+   "rule": "holt:pair",
    "running": null,
-   "status": "carried",
-   "via": "chopin-20261107T000443Z-0000011b"
+   "status": "due",
+   "via": null
   },
   {
    "cell": "holt:openbsd8+rescue",
@@ -4408,13 +4408,13 @@
    },
    "part": null,
    "reasons": [
-    "plan-visible change; its golden plans are unchanged"
+    "holt code changed: holt/src/load/commands.rs; no PASS of these two together"
    ],
    "rep": null,
-   "rule": "carry:plan-diff",
+   "rule": "holt:pair",
    "running": null,
-   "status": "carried",
-   "via": "chopin-20261107T000444Z-0000011c"
+   "status": "due",
+   "via": null
   },
   {
    "cell": "holt:dragonfly6+rescue",
@@ -4440,13 +4440,13 @@
    },
    "part": null,
    "reasons": [
-    "plan-visible change; its golden plans are unchanged"
+    "holt code changed: holt/src/load/commands.rs; no PASS of these two together"
    ],
    "rep": null,
-   "rule": "carry:plan-diff",
+   "rule": "holt:pair",
    "running": null,
-   "status": "carried",
-   "via": "chopin-20261107T000445Z-0000011d"
+   "status": "due",
+   "via": null
   },
   {
    "cell": "holt:omnios60+rescue",
@@ -4472,13 +4472,13 @@
    },
    "part": null,
    "reasons": [
-    "plan-visible change; its golden plans are unchanged"
+    "holt code changed: holt/src/load/commands.rs; no PASS of these two together"
    ],
    "rep": null,
-   "rule": "carry:plan-diff",
+   "rule": "holt:pair",
    "running": null,
-   "status": "carried",
-   "via": "chopin-20261107T000446Z-0000011e"
+   "status": "due",
+   "via": null
   },
   {
    "cell": "holt:haiku6+rescue",
@@ -4504,13 +4504,13 @@
    },
    "part": null,
    "reasons": [
-    "plan-visible change; its golden plans are unchanged"
+    "holt code changed: holt/src/load/commands.rs; no PASS of these two together"
    ],
    "rep": null,
-   "rule": "carry:plan-diff",
+   "rule": "holt:pair",
    "running": null,
-   "status": "carried",
-   "via": "chopin-20261107T000447Z-0000011f"
+   "status": "due",
+   "via": null
   },
   {
    "cell": "holt:debian13-stack+json",
@@ -4607,20 +4607,20 @@
   "counts": {
    "awaiting-canaries": 0,
    "canary-verified": 0,
-   "carried": 137,
+   "carried": 130,
    "class-pending": 0,
    "current": 0,
-   "due": 6,
+   "due": 13,
    "not-runnable": 0,
    "soft-stale": 0,
    "to-class": 0
   },
-  "due": 6,
+  "due": 13,
   "gb": {
    "chopin": 0.0,
    "cinqcent": 0.0
   },
-  "gm": 6.0
+  "gm": 13.0
  },
  "unmapped": [],
  "v": 1,

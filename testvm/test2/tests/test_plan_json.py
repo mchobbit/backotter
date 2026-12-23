@@ -45,9 +45,8 @@ class Rules(T.WorldCase):
             p = self.edit(rel)
             self.assertEqual(json_due(p), dict.fromkeys(CELLS, "holt:protocol"), rel)
             self.assertEqual(p.cell("holt:debian13-stack+json").reasons[0], f"bko-holt's --json code changed: {rel}")
-            # no more than the plain cells and, where bko-rescue reads it, the +rescue ones with them
-            rescue = {c.cell for c in p.due() if c.cell.endswith("+rescue")}
-            self.assertEqual(len(rescue), T.N_RESCUE if rel in HOLT["rescue"]["protocol"] else 0, rel)
+            # no more than the plain cells and the +rescue ones with them
+            self.assertEqual(len({c.cell for c in p.due() if c.cell.endswith("+rescue")}), T.N_RESCUE, rel)
             self.assertEqual({c.rule for c in p.due() if c.cell.endswith(("+bigger", "+oneshot", "+degraded"))}, {"stale:beside"})
             self.w.reset(self.base)
 

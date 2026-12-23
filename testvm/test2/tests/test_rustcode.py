@@ -359,7 +359,7 @@ class Rule(unittest.TestCase):
         got, p = self.rules()
         self.assertEqual(got, {("due", "holt:code")})
         self.assertEqual(p.cell("holt:debian13").reasons, [f"holt code changed: {load}, {TESTS}"])
-        # (a protocol file of the +rescue or +json cells among them: every file is read, and the test code not named)
+        # (a protocol file of the +json cells among them: every file is read, and the test code not named)
         self.change(EXEC, "a()", "b()")
         got, p = self.rules()
         self.assertEqual(got, {("due", "holt:code")})
@@ -376,14 +376,12 @@ class Rule(unittest.TestCase):
         self.assertEqual(got, {("due", "holt:plan-diff"), ("carried", "carry:plan-diff")})
         self.assertEqual([c.cell for c in p.due() if "+" not in c.cell], ["holt:mint22"])
 
-    def test_a_rescue_cell_is_due_by_the_program_of_its_protocol_files(self):
-        """(holt.rescue.protocol: jsonout.rs) A comment there makes none due, beside a change elsewhere too."""
-        self.change(EXEC, "a()", "b()")
+    def test_a_rescue_cell_is_due_by_the_program(self):
+        """A comment alone carries it, as a plain cell."""
         self.change(JSONOUT, "fn event", "// what it says\nfn event")
-        got, p = self.rules()
-        self.assertEqual((got, p.cell("holt:debian13+rescue").status), ({("due", "holt:code")}, "soft-stale"))
-        self.change(JSONOUT, "a()", "b()")
-        self.assertEqual(self.rules()[1].cell("holt:debian13+rescue").rule, "holt:protocol")
+        self.assertEqual(self.rules()[1].cell("holt:debian13+rescue").rule, "carry:same-code")
+        self.change(EXEC, "a()", "b()")
+        self.assertEqual(self.rules()[1].cell("holt:debian13+rescue").rule, "holt:pair")
 
     def test_a_json_cell_too(self):
         """(holt.json.protocol: exec.rs too)"""

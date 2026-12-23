@@ -425,12 +425,12 @@ class Holt(WorldCase):
             "differ": {"mint22": {"stages": ["partition"], "lines_changed": 2},
                        "arch": {"stages": ["format"], "lines_changed": 1}}}})
         p = self.w.plan("HoltTest2 plan", self.r_holt + self.r_gate + [gh])
-        due = {c.cell: c.rule for c in p.due()}
+        due = {c.cell: c.rule for c in p.due() if c.rule != "holt:pair"}    # (every +rescue cell's: test_plan_rescue.py)
         self.assertEqual(due, {"holt:mint22": "holt:plan-diff", "holt:arch": "holt:plan-diff",
                                "holt:mint22+bigger": "holt:variants", "holt:mint22+oneshot": "holt:variants",
                                "holt:debian13-stack+degraded": "holt:variants",
                                "holt:ubuntu26-raid+degraded": "holt:variants"})
-        self.assertEqual(by(p)[("carried", "carry:plan-diff")], N_HOLT - 6)
+        self.assertEqual(by(p)[("carried", "carry:plan-diff")], N_HOLT - 6 - N_RESCUE)
 
     def test_rustic_only_change_panel_and_carried(self):
         f = self.w.facts(rustic_tag="bko2")

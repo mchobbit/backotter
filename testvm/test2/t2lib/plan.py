@@ -54,7 +54,7 @@ IMAGE_DAY = re.compile(r"-dev\.(\d{8})\.")
 RESCUE_GAP = "untested at its digest"   # what the plan, an image's row and the report say of such a bko-rescue
 # The HoltTest2 variants with bko-holt files of their own that make them due (classes.json holt.VARIANT.protocol),
 # and what those are.
-PROTOCOL = {"rescue": "bko-holt's side of what bko-rescue reads", "json": "bko-holt's --json code"}
+PROTOCOL = {"json": "bko-holt's --json code"}
 
 
 class PlanError(Exception):
@@ -129,6 +129,21 @@ def arch_block_names(classes):
     for gs in ((a.get("holt") or {}).get("families") or {}).values():
         out |= set(gs)
     return out
+
+
+_img_round = []
+
+
+def img_round():
+    """stick/img_round.py, beside this t2, as a module: its rescue_check says which bko-holt and
+    bko-rescue an image round puts on an image together."""
+    if not _img_round:
+        path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..", "stick", "img_round.py")
+        spec = importlib.util.spec_from_file_location("t2_img_round", os.path.realpath(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _img_round.append(mod)
+    return _img_round[0]
 
 
 def load_drive(checkout):
@@ -472,6 +487,7 @@ class View:
         self.change_set = None
         self.rescuer_names = []
         self.plan_stages = None
+        self.unfit = False         # +rescue: no image round ships the two binaries it would test (why_not says why)
 
 
 # The gate's layers run amd64 binaries and guests (cmp-bin, run-all.sh's guests, the forks'
@@ -509,6 +525,8 @@ class Planner:
         self._binrows = None
         self._holt_codes = {}
         self._tree_holt_code = None
+        self._holt_from = None
+        self._unfit = {}
         self._estimator = None
         self.heads = ctx.options.get("heads")
         self.opts = {}
@@ -723,7 +741,7 @@ class Planner:
             src = [g for f in h["families"].values() for g in f] + list(h.get("no_family", []))
             cells = [f"holt:{g}" for g in sorted(set(src)) if self.ctx.arch_ok(g)]
             for v, gs in h["variants"].items():
-                if v in PROTOCOL and self.w.sweep and not (h.get(v) or {}).get("in_sweep"):
+                if v in ("rescue", "json") and self.w.sweep and not (h.get(v) or {}).get("in_sweep"):
                     continue
                 cells += [f"holt:{g}+{v}" for g in gs]
             if self.img_asked(u):
@@ -1434,21 +1452,75 @@ class Planner:
 
     def place_rescue(self, v):
         """A +rescue cell goes to the hosts with its platform's image whose rescue-bin has the
-        platform's bko-rescue, the one the run puts on it."""
+        platform's bko-rescue, the one the run puts on it, and one an image round would ship with
+        this run's bko-holt (rescue_unfit)."""
         plat = self.spec_plat(v.name)
         self.place_pinned(v, plat)
         have = [h for h in v.hosts if self.rescue_bin_of(h, plat)]
+        fit = [h for h in have if not self.rescue_unfit(h, plat)]
         if v.hosts and not have:
             v.why_not = (f"no rescue-bin/{plat}/bko-rescue on {', '.join(v.hosts)}: the next image's comes from there"
                          f" (stick/img-refresh-rescue.sh COMMIT {plat})")
-        elif len(have) < len(v.hosts):
+        elif have and not fit:
+            v.unfit, v.why_not = True, self.rescue_unfit(have[0], plat)
+        elif len(fit) < len(v.hosts):
             v.pc.reasons_extra = list(getattr(v.pc, "reasons_extra", None) or []) + [
-                f"only {', '.join(have)} have rescue-bin/{plat}/bko-rescue"]
-        v.hosts = have
+                f"only {', '.join(fit)} have rescue-bin/{plat}/bko-rescue" +
+                (", one that goes with this bko-holt" if len(fit) < len(have) else "")]
+        v.hosts = fit
 
     def rescue_bin_of(self, h, plat):
         """The sha256 of PLAT's bko-rescue in host H's rescue-bin (the next image's), or None."""
         return (((self.ctx.facts.get(h) or {}).get("rescue_bin") or {}).get("sums") or {}).get(plat)
+
+    def holt_from(self):
+        """The commit this checkout's holt code is from, the oldest a round's holt-bin could name for
+        it; None when it's no commit's (holt/ is uncommitted, or a --holt-bin set is tested)."""
+        if self._holt_from is None:
+            self._holt_from = ""    # (by CODE, which a run's re-plan has as its first plan had it: ctx.src)
+            if not self.opts.get("holt_sha256") and self.holt_code_at(self.ctx.head) == self.tree_holt_code():
+                # (carry.holt_code_paths' paths)
+                self._holt_from = self.ctx.git.run("log", "-1", "--format=%H", self.ctx.head, "--", "holt", ":(exclude)holt/target",
+                                                   ":(exclude)holt/tests", ":(exclude,glob)holt/**/*.md").stdout.decode().strip()
+        return self._holt_from or None
+
+    def rescue_unfit(self, h, plat):
+        """Why no image round would ship host H's rescue-bin's bko-rescue with this run's bko-holt, as
+        img_round.py's rescue_check has it (bko-holt's commit is bko-rescue's or an ancestor of it),
+        or None.  Of two that never ship together a PASS says nothing, and a FAIL (an older bko-rescue
+        doesn't know what a newer bko-holt says) would refuse the images that carry this bko-rescue
+        with the bko-holt it was made for."""
+        rc = (((self.ctx.facts.get(h) or {}).get("rescue_bin") or {}).get("commits") or {}).get(plat)
+        if rc not in self._unfit:
+            self._unfit[rc] = self._rescue_unfit(rc)
+        return self._unfit[rc]
+
+    def _rescue_unfit(self, rc):
+        git, head, hc, rnd = self.ctx.git, self.ctx.head, self.holt_from(), img_round()
+        if hc and rc and git.rev(rc) and not carry.holt_code_paths(git.names(rc, head, ("holt",))):
+            return None         # (the code both were made from, whatever changed and was taken back between)
+
+        def ancestor(a, b):
+            return rnd.is_ancestor(a, b, self.ctx.checkout)
+        why = rnd.rescue_check({"P": {"holt": hc, "holt_bin": True, "rescue": rc, "rescue_bin": True}}, ["P"], ancestor)[0].get("P")
+        if not why:
+            return None
+        do = f"refresh rescue-bin first (stick/img-refresh-rescue.sh {head if hc else 'COMMIT'})"
+        if hc and rc and ancestor(rc, hc) is True:
+            return f"{do}: its bko-rescue is {rc[:9]}'s, this bko-holt {hc[:9]}'s, and no image round ships an older bko-rescue"
+        if not hc and not self.opts.get("holt_sha256"):
+            return f"commit holt/ and {do}: this bko-holt is no commit's, so no image round ships it"
+        return f"no image round ships rescue-bin's bko-rescue with this bko-holt: {why}"
+
+    def rescue_unfit_note(self, views):
+        """The plan's and the report's note of the +rescue cells rescue_unfit keeps from running: what
+        this run leaves untested, however long rescue-bin stays behind."""
+        by = {}
+        for v in views:
+            if v.unfit:
+                by.setdefault(v.why_not, []).append(v.cell)
+        for why, cells in by.items():
+            self.notes.append(f"bko-rescue not tested with this bko-holt: {', '.join(cells)} not run ({why})")
 
     def spec_plat(self, guest):
         """The platform of holt source GUEST (holt/spec.json's plat; linux without one)."""
@@ -2628,6 +2700,9 @@ class Planner:
                                                 f" ({', '.join(sorted(same)[:4])}{' ...' if len(same) > 4 else ''})")
         if ok:
             return "carry", "carry:version-only", f"holt version lines only ({', '.join(paths)})"
+        if v.variant == "rescue":   # (place_rescue: a round may ship these two, and ImgTest2 wants their own PASS)
+            return "due", "holt:pair", (f"holt code changed: {', '.join(paths[:4])}{' ...' if len(paths) > 4 else ''}; "
+                                        "no PASS of these two together")
         visible = self.cls["holt"].get("plan_visible", [])
         # a release bump beside a fix (Cargo.toml's and Cargo.lock's version lines) is
         # version-only on its own: only the other paths decide plan-visible
@@ -2709,7 +2784,7 @@ class Planner:
         """({path: why} of CH, what differs under holt/ since a row's tree (COMMIT, DIRTY), that changes
         nothing of bko-holt's program, why nothing can be left out or None): rustcode.py.  None is
         named beside a change of the program outside plan_visible: every plain cell is due then (but
-        a +rescue or +json one's rule asks about its protocol files)."""
+        a +json one's rule asks about its protocol files)."""
         k = (commit, canonical(dirty))
         if k not in self._unshipped:
             if self._crate is None:
@@ -2725,7 +2800,7 @@ class Planner:
 
     def protocol(self, variant):
         """The bko-holt files that make a VARIANT cell due by themselves: classes.json's
-        holt.rescue.protocol and holt.json.protocol, what no golden plan shows; else none."""
+        holt.json.protocol, what no golden plan shows; else none."""
         return (self.cls["holt"].get(variant) or {}).get("protocol", ()) if variant in PROTOCOL else ()
 
     def has_golden(self, v):
@@ -2739,6 +2814,8 @@ class Planner:
 
     def holt_unknown(self, v, why):
         """holt_all for a change that can't be read: a +rescue or +json cell runs then, too."""
+        if v.variant == "rescue":
+            return "due", "holt:pair", f"{why}; no PASS of these two together"
         if v.variant in PROTOCOL:
             return "due", "holt:protocol", f"{why}: whether {PROTOCOL[v.variant]} changed isn't known"
         return self.holt_all(v, why)
@@ -3055,6 +3132,7 @@ class Planner:
         for v in views:
             self.classify(v)
         if self.fam == "holt":
+            self.rescue_unfit_note(views)
             self.holt_rescuer_pass(views)
             self.holt_new_pass(views)
         if self.fam == "stic":

@@ -3689,7 +3689,8 @@ kernel's on the console can't fail it (RT14's zfs lines).  What full screen
 adds is the drawing, which `gate:rescue`'s pty tests hold to the same
 interpreter; `HT_RESCUE_UI=full` stays a run by hand and writes no row.
 
-**What a cell tests** is what the next image will carry, never the pin's own:
+**What a cell tests** is what the next image will carry, not the pin's own
+two (rescue-bin's bko-rescue is the pin's too until the next refresh):
 
 - The rescuer is the pinned `--test` image (`img-pin/PLAT`), as `+img`'s.
 - ht1.sh and ht1-bsd.sh put two binaries on it, checked by sha256, before
@@ -3700,6 +3701,16 @@ interpreter; `HT_RESCUE_UI=full` stays a run by hand and writes no row.
   2), so the plan places the cell only where it is.  `HT_RESCUE_BIN` and
   `HT_RESCUE_HOLT` name others; by hand with neither, the run drives the
   pinned image's own two.
+- **Only two that a round would ship together** (since 2026-12-23): the
+  commit that last changed bko-holt's code here must be rescue-bin's `COMMIT`
+  or an ancestor of it, `rescue_check`'s rule for a round ("The set and the
+  images").  An older bko-rescue needn't know what a newer bko-holt says: with
+  the one of 2026-12-17, Haiku's restart (602cbef61, half of it bko-rescue's)
+  could only FAIL, and a FAIL counts against the published image.  So while
+  rescue-bin is behind holt/, as it is between image rounds, the cells are
+  not runnable (`refresh rescue-bin first`, with the command): HoltTest2 runs
+  the rest and neither fails nor stops for them, and a note in its plan and
+  report names them.  So too with holt/ uncommitted and with `--holt-bin`.
 - The launcher and bko-store are the checkout's, as the next image's;
   rustic-bko is the pinned image's.
 - The row (rows_holt.py) has both sha256s as the image gave them once they
@@ -3708,22 +3719,21 @@ interpreter; `HT_RESCUE_UI=full` stays a run by hand and writes no row.
   that lacks the bko-rescue's, or whose image ran another bko-holt than the
   run's, isn't valid.  A run by hand writes its row too (rule `test1`).
 
-**When they are due** (plan.py), so that not every bko-holt edit costs seven
-more restores:
+**When they are due** (plan.py), where their two binaries go together (above):
 
 | Change | The cells |
 |---|---|
 | no PASS yet; the last run failed | due |
 | rescue-bin's bko-rescue (a refresh) | that platform's due (`changed:bin`) |
 | ht1.sh or ht1-bsd.sh (another variant's blocks aside), rescue-drive.py, config-part.py, img-boot.py, boot-test.py, drive.py, screen.py, the platform's launcher, bko-store; judge.py; the guest | due, as for any HoltTest2 cell's harness, judge and guest |
-| bko-holt's side of what bko-rescue reads: `holt/src/json.rs`, `holt/src/load/jsonout.rs` (classes.json `holt.rescue.protocol`) | due (`holt:protocol`) |
-| the guest's golden plan, in partition, assemble or close | due (`holt:variants`), as `+bigger` and `+oneshot` |
-| a bko-holt change git can't show (no such commit here) | due (`holt:protocol`) |
-| any other bko-holt change; a new pinned image | soft-stale, as `+bigger` and `+oneshot` |
+| any bko-holt change but comments, tests and version lines, or one git can't show | due (`holt:pair`): ImgTest2 wants a PASS of the two together |
+| a new pinned image | soft-stale |
 
-In the 31 days to 2026-12-23, while `--json` was still being written,
-holt/src changed on 29 days and the two protocol files on 16.  The last
-plain-mode PASS by hand took 2.4 guest-minutes on debian13, 6.3 on freebsd15,
+At first only json.rs, jsonout.rs and the golden plans made them due, since
+holt/src changed on 29 of the 31 days to 2026-12-23.  But exec.rs writes most
+of the events, and now a bko-holt change costs nothing until rescue-bin is
+refreshed: the seven run once per refresh.  The last plain-mode PASS by hand
+took 2.4 guest-minutes on debian13, 6.3 on freebsd15,
 5.1 on netbsd11, 4.7 on openbsd8, 16.8 on dragonfly6, 21.4 on omnios60 and
 5.2 on haiku6: **62 for all seven**, and 21 minutes at least, omnios60's, for
 a run that has them all.  HoltTest2All runs them; SweepTest2 doesn't
@@ -3786,7 +3796,7 @@ refusals under `BKO_HOLT_NO_COMMIT`; `plan --json`, `--expect-plan` and
 `status --json` at each stage.  Softraid (openbsd8-crypt) stays by hand: it is
 no HoltTest2 source, having no dump in holt/tests/corpus.
 
-**When they are due** (plan.py), as +rescue's: a change of load --json's own
+**When they are due** (plan.py): a change of load --json's own
 files (`holt.json.protocol`: json.rs and load's jsonout.rs, exec.rs, codes.rs,
 plan.rs and status.rs; not of comments or tests alone), or of a bko-holt git
 can't show, is `holt:protocol`; the guest's golden plan in partition, assemble

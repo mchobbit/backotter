@@ -675,11 +675,13 @@ class World:
 
     def facts(self, kernel="6.12.115", gens=None, plumb="p1", rescuer="r1", rustic_tag="bko", round_tag="rel4",
               round_commits=None, sets_extra=None, uefi_rescuer=("chopin", "cinqcent"), hosts=HOSTS, images=None,
-              fps=None, qemu=None, rescue="i1"):
+              fps=None, qemu=None, rescue="i1", rescue_commit=None):
         """FPS: {guest: fp(...)}: its fingerprint record, generation filled in.  QEMU: {host: version}.
-        RESCUE: the tag of images() whose bko-rescue the hosts' rescue-bin has."""
+        RESCUE: the tag of images() whose bko-rescue the hosts' rescue-bin has, made from RESCUE_COMMIT
+        (default HEAD: refreshed just now)."""
         out = {}
         rc = round_commits or self.round_commits["rel4"]
+        rescue_commit = rescue_commit or self.head()
         for h in hosts:
             f = {"v": 1, "host": h, "t": "2026-11-08T05:00:00Z",
                  "versions": {"kernel": kernel, "zfs": "2.3.9", "qemu": (qemu or {}).get(h, "QEMU 10.0.2"), "ovmf": "2025.02-8",
@@ -691,7 +693,7 @@ class World:
                  "rounds": {"rel4": {"path": "/home/m/backotter-work/roundrel4/bin", "restic": rc["restic"],
                                      "rustic": rc["rustic"], "rustic_core": rc["rustic_core"], "sums": True}},
                  "holt_bins": {},
-                 "rescue_bin": {"path": "/home/m/backotter-work/rescue-bin", "commits": {},
+                 "rescue_bin": {"path": "/home/m/backotter-work/rescue-bin", "commits": dict.fromkeys(PLATS, rescue_commit),
                                 "sums": {p_: H(f"{rescue} {p_} bko-rescue") for p_ in PLATS}},
                  "guests": {g: {"generation": H(f"gen {g} {(gens or {}).get(g, 1)}"), "updates": 1,
                                 "files": {"vm-run-options": H("opts " + g)},

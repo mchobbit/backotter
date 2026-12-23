@@ -481,6 +481,10 @@ fn inner_vgs(dm: &[Value], vgs: &[Value]) -> Vec<(String, String)> {
 /// activated it.
 const WAS_INACTIVE: &str = "it wasn't active";
 
+/// Why the dump leaves an LV alone (`Activated::left`) that is active when
+/// its turn comes.
+const TAKEN: &str = "something else had activated them when the dump came to them (a guest's start, as like as not)";
+
 /// Takes the raw mark off the devices NAMES, where only the dump's
 /// activation gave it, and their entries off SOURCES: ABRoot's own (its
 /// `init` and other root), which are backed up as files whether mounted or
@@ -724,11 +728,18 @@ pub(crate) fn warn_inactive(sys: &Sys, inactive: &[InactiveLv], activated: &Acti
 /// `stale_pool_warnings` names, nor a hot spare or cache device, whose
 /// label has no pool's GUID.  For `warn_unmounted_lvs`: load makes nothing
 /// on such an LV (`closed_lv_note`) and refuses the dump for such a pool.
+/// And of the LVs in TAKEN (`Activated::taken`: a guest activated them
+/// while the dump ran, so it never read them), whatever they hold that is
+/// no raw volume, nothing here has open, and isn't swap or a filesystem
+/// (`warn_unmounted`'s): a container held by nothing here, a PV, an md
+/// member, an XFS's external log; a device of a pool that isn't imported
+/// (or a cache device's, which has no pool's GUID), not of one that is.
 pub(crate) fn unopened<'a>(
     dm: &'a [Value],
     md: &[Value],
     lvm: &Value,
     zfs: &Value,
+    taken: &[String],
 ) -> Vec<&'a Value> {
     let holds = |h: &Value| {
         let h = h.as_str().unwrap_or_default();
@@ -754,17 +765,38 @@ pub(crate) fn unopened<'a>(
                 g.as_deref() == Some(guid) || p.get_str("name") == name
             })
     };
+    let took = |d: &Value| {
+        let lv = || {
+            Some(format!(
+                "{}/{}",
+                d.str_at(&["dm", "vg"])?,
+                d.str_at(&["dm", "lv"])?
+            ))
+        };
+        let of = |k: &str| d.str_at(&["content", k]);
+        lv().is_some_and(|n| taken.contains(&n))
+            && d.arr_at(&["holders"]).is_empty()
+            && d.get("raw_volume").is_none_or(Value::is_null)
+            && of("type").is_some_and(|t| {
+                t != "swap"
+                    && !crate::load::unbacked::FILLED.contains(&t)
+                    && (t != "zfs_member" || of("uuid").is_none_or(|g| !imported(g, of("label"))))
+            })
+    };
     dm.iter()
         .filter(|d| {
             let of = |k: &str| d.str_at(&["content", k]);
             d.arr_at(&["mounted_at"]).is_empty()
-                && !d.arr_at(&["holders"]).iter().any(holds)
-                && match of("type") {
-                    Some("crypto_LUKS" | "linux_raid_member") => true,
-                    Some("LVM2_member") => !in_group(d),
-                    Some("zfs_member") => of("uuid").is_some_and(|g| !imported(g, of("label"))),
-                    _ => false,
-                }
+                && (took(d)
+                    || !d.arr_at(&["holders"]).iter().any(holds)
+                        && match of("type") {
+                            Some("crypto_LUKS" | "linux_raid_member") => true,
+                            Some("LVM2_member") => !in_group(d),
+                            Some("zfs_member") => {
+                                of("uuid").is_some_and(|g| !imported(g, of("label")))
+                            }
+                            _ => false,
+                        })
         })
         .collect()
 }
@@ -823,7 +855,8 @@ pub(crate) fn warn_unmounted_lvs(
                     "{vg}/{lv} ({}, {ty})",
                     crate::report::human(d.get_u64("size_bytes").unwrap_or(0))
                 );
-                if ty == "zfs_member" {
+                // (A cache device's label has no pool's GUID: load notes it.)
+                if ty == "zfs_member" && d.str_at(&["content", "uuid"]).is_some() {
                     let pool = d.str_at(&["content", "label"]).unwrap_or_default();
                     pools.push(format!("{vg}/{lv} (pool {pool})"));
                 }
@@ -1573,8 +1606,7 @@ pub(crate) fn activate_inactive<'a>(
             if theirs {
                 act.others.push(full);
             } else {
-                let why = "something else had activated them when the dump came to them (a guest's start, as like as not)";
-                act.left.insert(full, why.into());
+                act.left.insert(full, TAKEN.into());
             }
             continue;
         }
@@ -1639,6 +1671,13 @@ impl Activated<'_> {
     /// `raw_volumes`.
     pub(crate) fn names(&self) -> Vec<String> {
         self.lvs.iter().chain(&self.others).cloned().collect()
+    }
+
+    /// Those it left to whatever activated them once they were listed (a
+    /// guest's start: `TAKEN`), as `VG/LV`, for `unopened`.
+    pub(crate) fn taken(&self) -> Vec<String> {
+        let left = self.left.iter().filter(|(_, why)| *why == TAKEN);
+        left.map(|(lv, _)| lv.clone()).collect()
     }
 
     /// Writes this dump's record (`RECORD`): LVS, active for it or about to
@@ -3423,7 +3462,7 @@ mod tests {
             ))
         });
         let names = |zfs: &Value| -> Vec<String> {
-            let found = unopened(&dms, &md, &lvm, zfs);
+            let found = unopened(&dms, &md, &lvm, zfs, &[]);
             found.iter().map(|d| s(d, "name").unwrap()).collect()
         };
         assert_eq!(names(&zfs("")), ["luks", "half", "lone", "pool"]);
@@ -3432,7 +3471,7 @@ mod tests {
         let t = crate::testutil::Tree::new("qubes-unopened-warn");
         let runner = Box::new(crate::sys::FakeRunner::default());
         let sys = Sys::new(t.root(), runner, true);
-        let found = unopened(&dms, &md, &lvm, &zfs(""));
+        let found = unopened(&dms, &md, &lvm, &zfs(""), &[]);
         warn_unmounted_lvs(&sys, &lvm, &dms, &found, &[], None, false);
         let w = sys.warnings();
         assert_eq!(w.len(), 2, "{w:?}");
@@ -3440,13 +3479,89 @@ mod tests {
         assert!(!w[0].contains("refuses"), "{w:?}");
         assert!(w[1].starts_with("ZFS: vg/pool (pool tank): a device of a pool that isn't imported here, so its datasets aren't recorded, and bko-holt load refuses this dump; stop the guest"), "{w:?}");
         // (load's refusal has no option that answers it.)
-        let r = sys.restore_refused().map(|r| crate::json::Value::from(r).compact());
-        assert!(r.as_deref().is_some_and(|r| r.starts_with(r#"[{"text":"ZFS: vg/pool (pool tank): "#) && r.ends_with(r#","accept":null}]"#)), "{r:?}");
+        let r = sys
+            .restore_refused()
+            .map(|r| crate::json::Value::from(r).compact());
+        assert!(
+            r.as_deref()
+                .is_some_and(|r| r.starts_with(r#"[{"text":"ZFS: vg/pool (pool tank): "#)
+                    && r.ends_with(r#","accept":null}]"#)),
+            "{r:?}"
+        );
         // Without a pool's: no word of a refusal.
         let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
-        let found = unopened(&dms, &md, &lvm, &zfs(r#", "error": "x""#));
+        let found = unopened(&dms, &md, &lvm, &zfs(r#", "error": "x""#), &[]);
         warn_unmounted_lvs(&sys, &lvm, &dms, &found, &[], None, false);
         assert_eq!(sys.warnings().len(), 1, "{:?}", sys.warnings());
+        assert!(sys.restore_refused().is_none());
+    }
+
+    /// What a guest activated while the dump ran (`TAKEN`), which the dump
+    /// never read, is named with them whatever it holds, as 18492c79's own
+    /// warning named it: also a PV of a group the dump has, an XFS's
+    /// external log, a cache device's, a type no raw mark was given.  Not
+    /// swap or a filesystem (`warn_unmounted`'s), a raw volume, one in use
+    /// here, a mounted one, a device of an imported pool, nor one that was
+    /// left for another reason or not at all.
+    #[test]
+    fn what_a_guest_took_is_named_whatever_it_holds() {
+        let taken = [
+            "luks", "pv", "log", "cache", "ntfs", "own", "ct", "swap", "raw", "open", "iso",
+        ]
+        .map(|n| format!("vg/{n}"));
+        let lvs = taken.each_ref().map(|n| (&n[..], "-wi-------", false));
+        let (t, lvm) = state_sys("qubes-taken-9", &lvs, &[]);
+        let mut after = "signals held";
+        for n in &taken {
+            let then = (after.to_string(), n.clone(), true, false);
+            lvm.meanwhile.borrow_mut().push(then);
+            after = LOOK;
+        }
+        let s = next_sys(&t, &lvm, None);
+        let mut act = activate_inactive(&s, &[], None, false);
+        assert_eq!((act.names().len(), act.taken().len()), (0, taken.len()));
+        act.left.insert("vg/raid".into(), "R".into());
+        assert_eq!(act.taken().len(), taken.len());
+        let p = |j: &str| crate::json::parse(j).unwrap();
+        let group = p(
+            r#"{"volume_groups": [{"id": "in", "physical_volumes": [{"device": "pv"}, {"device": "raid"}, {"device": "up"}]}]}"#,
+        );
+        let zfs =
+            p(r#"{"tools": {"imported_pools": [{"name": "rpool", "properties": {"guid": "1"}}]}}"#);
+        let dms = [
+            ("luks", "crypto_LUKS", ""),
+            ("pv", "LVM2_member", ""),
+            ("log", "xfs_external_log", ""),
+            ("cache", "zfs_member", ""),
+            ("ntfs", "ntfs", ""),
+            ("own", r#"zfs_member", "uuid": "1", "label": "rpool"#, ""),
+            ("ct", "ext4", ""),
+            ("swap", "swap", ""),
+            ("raw", "iso9660", r#""raw_volume": {"image": "x"},"#),
+            ("open", "LVM2_member", r#""holders": ["dm-9"],"#),
+            ("iso", "iso9660", r#""mounted_at": ["/mnt"],"#),
+            ("raid", "LVM2_member", ""),
+            ("up", "LVM2_member", ""),
+        ]
+        .map(|(lv, content, more)| {
+            p(&format!(
+                r#"{{"name": "{lv}", "size_bytes": 1073741824, "content": {{"type": "{content}"}}, {more} "dm": {{"vg": "vg", "lv": "{lv}"}}}}"#
+            ))
+        });
+        let found = unopened(&dms, &[], &group, &zfs, &act.taken());
+        let names: Vec<&str> = found.iter().filter_map(|d| d.get_str("name")).collect();
+        assert_eq!(names, ["luks", "pv", "log", "cache", "ntfs"]);
+        // Without TAKEN, the container alone.
+        let found = unopened(&dms, &[], &group, &zfs, &[]);
+        let names: Vec<&str> = found.iter().filter_map(|d| d.get_str("name")).collect();
+        assert_eq!(names, ["luks"]);
+        // One warning; a cache device's is no pool's for load to refuse.
+        let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        let found = unopened(&dms, &[], &group, &zfs, &act.taken());
+        warn_unmounted_lvs(&sys, &group, &dms, &found, &[], None, false);
+        let w = sys.warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("LVM: active, but mounted nowhere here: vg/luks (1 GiB, crypto_LUKS), vg/pv (1 GiB, LVM2_member), vg/log (1 GiB, xfs_external_log), vg/cache (1 GiB, zfs_member), vg/ntfs (1 GiB, ntfs): "), "{w:?}");
         assert!(sys.restore_refused().is_none());
     }
 

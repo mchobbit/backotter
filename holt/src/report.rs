@@ -3478,7 +3478,7 @@ pub fn build_with(
         &fstab_resolved,
         &mountinfo,
     );
-    lvs.extend(crate::qubes::unopened(&dm, &md, &lvm, &zfs));
+    lvs.extend(crate::qubes::unopened(&dm, &md, &lvm, &zfs, &activated.taken()));
     crate::qubes::warn_unmounted_lvs(sys, &lvm, &dm, &lvs, only, qubes.as_ref(), dom0);
     crate::lukscopy::warn_bad_copies(sys, &[&disks, &md, &dm]);
     warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers, &fstab_resolved);

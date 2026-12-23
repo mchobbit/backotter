@@ -3330,13 +3330,14 @@ pub fn build_with(
             sys.warn(format!("ostree: {why}, so backup_sources has no `/`, storage.physical_root is null and boot.ostree read {}", crate::ostree::SYSROOT));
         }
     }
-    let lvs = warn_unmounted(
+    let mut lvs = warn_unmounted(
         sys,
         &[&disks, &md, &dm],
         &sources,
         &fstab_resolved,
         &mountinfo,
     );
+    lvs.extend(crate::qubes::unopened(&dm, &md, &lvm, &zfs));
     crate::qubes::warn_unmounted_lvs(sys, &lvm, &dm, &lvs, only, qubes.as_ref(), dom0);
     warn_unbuildable(sys, &[&disks, &md, &dm], &luks_headers);
     let crypttab: Value = match sys.read("/etc/crypttab") {

@@ -473,7 +473,9 @@ hand, then `--only boot`.
   lets such LVs go before it ends; what a killed one left active, the next
   one lets go (its record: `/run/bko-holt/dump-lvs.*`), or names in a
   warning where it can't, unless a guest uses it by now.  An LV that was
-  active, with a filesystem that nothing mounts (a running container's), is
+  active, with a filesystem that nothing mounts (a running container's) or a
+  LUKS container, array member or ZFS pool that nothing has open here (a
+  running virtual machine's), is
   named in a warning: no backup of files has it.  LVs that may be in use on another machine (a lock type, a cluster's
   group, one `/etc/pve/storage.cfg` gives as shared) or that aren't plain
   thin, linear or striped ones stay as they are, with a warning; `load`

@@ -593,10 +593,7 @@ references are to files and functions.
   record. Activated once more, its device would be read-only under that
   guest: by `--setro`, or, a linear one's, by a new table (by its source, LVM
   skips an active LV only where its mode is what `read_only_volume_list` asks
-  for; not tried). If its content doesn't make it a raw volume either, a
-  warning says that no backup has it: `warn_unmounted_lvs`'s (below) for a
-  filesystem, `warn_activated`'s for, say, a closed LUKS container.
-  But if the record of a dump that still runs names it, it
+  for; not tried). But if the record of a dump that still runs names it, it
   is that dump's, which began at the same time: raw here too. A thin one that
   something keeps open for a second before its `--setro` stays read-write;
   it is the dump's as the others are, but LVM doesn't let it go while it is
@@ -656,9 +653,14 @@ references are to files and functions.
 - **Active LVs mounted nowhere** (`warn_unmounted_lvs`; 2026-12-22, before
   that silent until load's note): one warning names those with a filesystem
   load makes that no backup source has: a running container's (mounted in
-  the container alone), or one somebody activated by hand. Not named: a raw
+  the container alone), or one somebody activated by hand. And those with
+  what nothing here has open (`unopened`), a running virtual machine's
+  straight on its disk: a closed LUKS container, a member of no md array in
+  the dump, a PV of no group in it, or a device of a ZFS pool that isn't
+  imported, for which load refuses the dump. Not named: a raw
   volume, an LV of a VG that lies in raw volumes, a layer of an LV, a classic
-  snapshot, a volatile volume. (The rescue stick's backup stops before its
+  snapshot, a volatile volume; nor a pool's with an imported one's name
+  (`stale_pool_warnings` says it). (The rescue stick's backup stops before its
   dump: `source open` refuses a filesystem nothing mounts, `uncovered`.)
 - **Thin usage** (`thin_usage`): `data_used_bytes` and
   `metadata_used_bytes` on each pool and `mapped_bytes` on each thin LV,

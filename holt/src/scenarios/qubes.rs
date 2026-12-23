@@ -1,6 +1,6 @@
 use super::{
     QUBES_LUKS, arr, ext4_with, qubes_lvs, qubes_lvs_out, qubes_plan, qubes_plan_with, qubes_tree,
-    qubes_tree_without, run, s, set_at, set_in, u, warning_texts,
+    qubes_tree_without, run, s, set_at, set_in, u, warning_texts, zfs_root_tree,
 };
 use crate::json::Value;
 use crate::sys::FakeRunner;
@@ -708,61 +708,6 @@ fn a_killed_dumps_volume_is_read() {
     }
 }
 
-/// A volume that a guest's start activates just before the dump would have,
-/// and that has no image so, is named in one warning: with a filesystem
-/// among those mounted nowhere, with a closed LUKS container in its own.
-#[test]
-fn a_volume_a_guest_took_is_named_once() {
-    use crate::qubes::sample::{LVS, Lvm};
-    let vault = "qubes_dom0/vm-vault-private";
-    for (luks, start) in [
-        (false, "LVM: active, but mounted nowhere here: "),
-        (true, "LVM: the dump left these alone, as something else"),
-    ] {
-        let (t, mut r) = qubes_tree();
-        r.answers.remove(LVS);
-        t.file(
-            "/etc/os-release",
-            "ID=debian\nVERSION_ID=\"13\"\nPRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\n",
-        );
-        if luks {
-            let uuid = "9b0e5c11-0000-4000-8000-0000000000aa";
-            t.file(
-                "/dev/mapper/qubes_dom0-vm--vault--private",
-                crate::probe::luks::sample::luks2(uuid, ""),
-            );
-        }
-        let lvm = Lvm {
-            fake: r,
-            ..Default::default()
-        };
-        lvm.lvs.borrow_mut().extend(
-            [
-                ("qubes_dom0/root", "Vwi-aotz--"),
-                ("qubes_dom0/vm-pool", "twi-aotz--"),
-                (vault, "Vwi---tz--"),
-            ]
-            .map(|(n, a)| (n.to_string(), a.to_string(), false)),
-        );
-        let then = ("signals held".to_string(), vault.to_string(), true, false);
-        lvm.meanwhile.borrow_mut().push(then);
-        let sys = crate::sys::Sys::new(t.root(), Box::new(lvm), true);
-        let v = crate::report::build_with(
-            &sys,
-            crate::osrel::read(&sys).as_ref(),
-            "2026-12-22T00:00:00Z",
-            &[],
-            &[],
-            &crate::luksheader::Options::default(),
-        )
-        .unwrap();
-        let w = warning_texts(&v);
-        let w: Vec<&String> = w.iter().filter(|x| x.contains(vault)).collect();
-        assert_eq!(w.len(), 1, "{luks}: {w:?}");
-        assert!(w[0].starts_with(start), "{luks}: {w:?}");
-    }
-}
-
 /// An LV that was active and mounted nowhere, holding a filesystem load
 /// makes: made, and said to stay empty (a running container's); not swap,
 /// nor the mounted root.
@@ -805,6 +750,63 @@ fn unmounted_lv_is_said_to_stay_empty() {
         );
     }
     assert_eq!(w[0].matches(", ext4)").count(), n.len(), "{w:?}");
+}
+
+/// LVs that were active and hold what nothing had open, straight on the LV
+/// (a running virtual machine's disk): a closed LUKS container, and a ZFS
+/// pool that isn't imported.  The dump names them in the same warning, and
+/// load says so too, or refuses.  Not this system's own: a device of its
+/// imported pool, and a member of its md array.
+#[test]
+fn unopened_lvs_are_said_by_the_dump_as_by_load() {
+    use crate::probe::{luks, md, zfs};
+    let (t, mut r) = qubes_tree();
+    r.answers.extend(zfs_root_tree().1.answers);
+    let at = |lv: &str| format!("/dev/mapper/qubes_dom0-{}", lv.replace('-', "--"));
+    let label = |pool: &str, guid: u32| {
+        let cfg = format!(
+            r#"{{"version": 5000, "name": "{pool}", "state": 0, "txg": 4, "pool_guid": {guid}, "top_guid": 1, "guid": 1, "vdev_children": 1,
+                "vdev_tree": {{"type": "disk", "id": 0, "guid": 1, "path": "/dev/ada0", "whole_disk": 0, "ashift": 12}}}}"#
+        );
+        zfs::pack::vdev(4 << 20, &crate::json::parse(&cfg).unwrap())
+    };
+    let (vault, member) = ("vm-vault-private", at("vm-default-mgmt-dvm-private"));
+    let uuid = "9b0e5c11-0000-4000-8000-0000000000aa";
+    t.file(
+        "/etc/os-release",
+        "ID=debian\nVERSION_ID=\"13\"\nPRETTY_NAME=\"Debian GNU/Linux 13 (trixie)\"\n",
+    )
+    .file(&at(vault), luks::sample::luks2(uuid, ""))
+    .file(&at("vm-untrusted-private"), label("guest", 999))
+    .file(&at("vm-default-dvm-private"), label("rpool", 777))
+    .file(&member, md::sample::v1(1 << 20, 4096, "host:0", 1, 0, 0))
+    .disk("md0", "9:0", &[0u8; 4096], 512);
+    let dm = std::fs::read_link(t.p(&member)).unwrap();
+    let dm = dm.file_name().unwrap().to_str().unwrap();
+    t.file(&format!("/sys/block/md0/slaves/{dm}"), "")
+        .file(&format!("/sys/block/{dm}/holders/md0"), "");
+    let v = run(&t, true, r);
+    let w = warning_texts(&v);
+    let w: Vec<&String> = w.iter().filter(|x| x.contains(vault)).collect();
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(w[0].starts_with("LVM: active, but mounted nowhere here: qubes_dom0/vm-sys-firewall-private (64 KiB, ext4), qubes_dom0/vm-untrusted-private (64 KiB, zfs_member), qubes_dom0/vm-vault-private (64 KiB, crypto_LUKS): "), "{w:?}");
+    let b = qubes_plan(&v);
+    let closed = format!("qubes_dom0/{vault}: it holds a LUKS container that was closed");
+    assert!(
+        b.notes.iter().any(|x| x.starts_with(&closed)),
+        "{:?}",
+        b.notes
+    );
+    let pools: Vec<&String> = b
+        .problems
+        .iter()
+        .filter(|x| x.contains("wasn't imported when the dump was made"))
+        .collect();
+    assert_eq!(pools.len(), 1, "{pools:?}");
+    assert!(
+        pools[0].starts_with("ZFS pool guest has labels on disk"),
+        "{pools:?}"
+    );
 }
 
 /// A volume group that lies in a raw volume (a virtual machine's, its PV

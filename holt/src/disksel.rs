@@ -25,6 +25,9 @@ pub struct Here<'a> {
 /// udev's `ID_SERIAL`; once each.
 pub fn linux_serials(sys: &Sys, b: &crate::blockdev::BlockDev) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    if hidden_path(sys, &b.name) {
+        return out;
+    }
     for s in [
         b.serial.clone(),
         sys.read_trim(&format!("/sys/block/{}/serial", b.name)),

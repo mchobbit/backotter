@@ -5562,6 +5562,25 @@ mod tests {
         assert!(choose(&["sdz"], &[]).unwrap_err().starts_with("--only-disk sdz: no whole disk here"));
     }
 
+    /// An `NVMe` drive the kernel drives by native multipath: its path is a
+    /// whole disk too (nvme0c0n1), hidden, with the drive's serial, which
+    /// names the disk the kernel shows.
+    #[test]
+    fn a_hidden_nvme_path_is_no_second_disk() {
+        let t = crate::testutil::Tree::new("hidden-path");
+        t.disk("nvme0c0n1", "259:0", &[0u8; 8192], 512)
+            .file("/sys/block/nvme0c0n1/hidden", "1\n")
+            .file("/sys/block/nvme0c0n1/device/serial", "NV1\n")
+            .disk("nvme0n1", "259:1", &[0u8; 8192], 512)
+            .file("/sys/block/nvme0n1/hidden", "0\n")
+            .file("/sys/block/nvme0n1/device/serial", "NV1\n");
+        let s = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
+        assert_eq!(
+            choose_disks(&s, &["NV1".to_string()], &[]).map(|c| c.0),
+            Ok(vec!["nvme0n1".to_string()])
+        );
+    }
+
     /// A PV of a volume group with an active LV, and / on an md array with
     /// a member on the disk: needed, through the stack.
     #[test]

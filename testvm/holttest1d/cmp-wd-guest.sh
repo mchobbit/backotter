@@ -192,8 +192,16 @@ want() {
     echo "$s $d: MBR types $t, GPT header at LBA 1: $p, at the end: $b, the kernel's partitions: $n"
     [ "$t $p $b $n" = "$2 $3 $4 ${5:-0}" ] || bad "$d: want types $2, headers $3 $4, ${5:-0} partitions"
 }
+# Whatever array udev assembled from the DEVs as they appeared, stopped: a dump of
+# another shape's disk alone would have it, on disks that aren't in that dump.
+md_free() {
+    local d h
+    for d; do for h in "/sys/block/${d#/dev/}/holders/md"*; do [ ! -e "$h" ] || mdadm --quiet --stop "/dev/${h##*/}" || bad "mdadm --stop ${h##*/}"; done; done
+    settle
+}
 check() {
     local d=$1 e=${2:-}
+    case $s in md*) md_free "$@" ;; esac
     case $s in
         ext4 | auto | f2fs | swap | pv | luks | idle | xfs) want "$d" none 0 1 ;;
         md11s) want "$d" none 1 1; want "$e" none 1 1 ;;
@@ -229,9 +237,8 @@ arm() {
 }
 waits() { [ "$(findmnt -n -o FSTYPE -M "$M/srv/wd-$s" | tr '\n' ' ')" = "autofs " ] || bad "its automount isn't waiting: $(findmnt -n -o FSTYPE -M "$M/srv/wd-$s" | tr '\n' ' ')"; echo "$s: its automount waits"; }
 md_up() {  # MD DEV DEV: by $M's mdadm.conf, whatever udev assembled first stopped
-    local md=$1 d h; shift
-    for d; do for h in "/sys/block/${d#/dev/}/holders/"*; do [ ! -e "$h" ] || mdadm --quiet --stop "/dev/${h##*/}"; done; done
-    settle
+    local md=$1; shift
+    md_free "$@"
     mdadm --quiet --assemble --config="$M/etc/mdadm/mdadm.conf" "$md" "$@" || bad "mdadm --assemble $md"
     settle; grep "^${md#/dev/} " /proc/mdstat
 }

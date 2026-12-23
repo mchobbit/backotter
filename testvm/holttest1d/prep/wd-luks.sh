@@ -2,7 +2,9 @@
 # HT_SOURCE_PREP_KEY=1): the whole-disk comparison's G-L (2026-12-23), a LUKS2 container on a
 # disk itself, over an older GPT whose backup copy still lists a partition.  Its keyslots are
 # the guest's passphrase (/run/ht-prep-pass) and its /crypto_keyfile.bin, with small argon2id
-# costs; crypttab opens it by the key file, and in it is an ext4 at /srv/wd.
+# costs; crypttab opens it by the key file, and in it is an ext4 at /srv/wd.  (By the
+# initramfs, as the root's: Debian 13 has systemd-cryptsetup in a package of its own, which
+# this guest lacks, so nothing else would open it.)
 # Two rounds: the shape made, then, after a boot (AGAIN), what the system made of it by itself.
 # Run as root in the guest's throwaway overlay.
 # --- the same lines in wd-luks.sh, wd-md.sh and wd-mixed.sh (cmp-wd-test.py) ---
@@ -88,9 +90,10 @@ if first; then
     mke2fs -q -t ext4 -b 4096 -E nodiscard -U "$FS" -L ht-wd /dev/mapper/wd $((($(sectors /dev/mapper/wd) - 8192) / 8)) || bad "luks: mke2fs"
     corpus /dev/mapper/wd
     cryptsetup close wd || bad "luks: close"
-    echo "wd UUID=$LUKS $KEY luks" >> /etc/crypttab
+    echo "wd UUID=$LUKS $KEY luks,initramfs" >> /etc/crypttab
     line "UUID=$FS" /srv/wd ext4 defaults
-    settle; is "$D" "none 0 1 0 crypto_LUKS" luks
+    update-initramfs -u > /dev/null 2>&1 || bad "luks: update-initramfs"
+    settle; blockdev --rereadpt "$D" 2>/dev/null; settle; is "$D" "none 0 1 0 crypto_LUKS" luks
     echo AGAIN; exit 0
 fi
 is "$D" "none 0 1 0 crypto_LUKS" "luks, after a boot"

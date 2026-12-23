@@ -19,7 +19,7 @@ import re
 import subprocess
 import time
 
-from . import DEFAULT_HOSTS, HARD, canonical, gate_hosts, parse_utc, sha256_hex, utc_now
+from . import COMMIT_SCOPE, DEFAULT_HOSTS, HARD, canonical, gate_hosts, parse_utc, sha256_hex, utc_now
 from . import bko_git as default_bko_git
 from . import carry, copies, estimates, keys, words
 from . import hosts as hosts_table
@@ -34,7 +34,7 @@ RAM_SIZE = "testvm/holttest1d/ram-size.sh"
 # ram-size.sh's GUEST[+VARIANT] (a name it refuses would fail the whole call)
 RAM_SIZE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*([+](bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|reformat-[a-z0-9]+))?\Z")
 # The gate layers when the gate spec is missing: the per-host loops on gate_hosts() (the default hosts).
-GATE_FALLBACK = (("holt", "fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic", "bin:abi",
+GATE_FALLBACK = (("holt", "rescue", "fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic", "bin:abi",
                   "bin:static", "bin:version")
                  + tuple(f"loop:{n}@{h}" for n in ("linux", "sparse") for h in gate_hosts()) + ("selftest",))
 _HEX40 = re.compile(r"\b[0-9a-f]{40}\b")
@@ -209,7 +209,9 @@ class Ctx:
     @property
     def src(self):
         if self._src is None:
-            self._src = self.options.get("src") or keys.TreeSource(self.checkout)
+            # (rescue/ is the copies' commit's: CheckoutSource)
+            self._src = self.options.get("src") or keys.CheckoutSource(
+                self.checkout, self.copy_preview.get("commit") or self.head or "HEAD")
         return self._src
 
     @property
@@ -2709,6 +2711,8 @@ class Planner:
             self.guest_update_pass(views)
         if self.fam in ("guest", "stic", "holt"):
             self.guest_notes(views)
+        if self.fam == "gate":
+            self.gate_commit_pass(views)
         if self.fam == "img":
             self.img_refuse_pass(views)     # a refused image is no reason to run a soft-stale one beside it
         self.stale_pass(views)
@@ -2752,6 +2756,17 @@ class Planner:
         self.estimate(views)
         self.header()
         return self.plan
+
+    def gate_commit_pass(self, views):
+        """gate:rescue tests rescue/ as the copies' commit has it (keys.CheckoutSource): with other
+        files of it in the checkout, the cell's reasons and a note say what isn't tested."""
+        v = next((x for x in views if x.cell == "gate:rescue" and x.res), None)
+        if v is None or not self.ctx.head or not os.path.isdir(os.path.join(self.ctx.checkout, *COMMIT_SCOPE)):
+            return
+        n = len(self.wt_names(COMMIT_SCOPE))
+        if n:
+            v.pc.reasons.append(f"tests rescue/ at {self.ctx.head[:7]}: {n} uncommitted file(s) there are not tested")
+            self.notes.append(f"{n} uncommitted file(s) in rescue/ are not tested: gate:rescue takes it from a commit")
 
     def stale_pass(self, views):
         w = self.w

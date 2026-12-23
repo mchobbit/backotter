@@ -51,7 +51,7 @@ ROWS = ("chopin", "cinqcent", "copland", "cage", "czerny", "choubox", "clementi"
 # since 2026-11-19 and clementi since 2026-12-13 (bigfoot waits for HostTest2: docs/design/arm64.md
 # A6, testvm/HOSTS.md).
 DEFAULTS = ("chopin", "cinqcent", "copland", "cage", "czerny", "clementi")
-BEFORE_GATE_FALLBACK = (("holt", "fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic", "bin:abi",
+BEFORE_GATE_FALLBACK = (("holt", "rescue", "fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic", "bin:abi",
                          "bin:static", "bin:version")
                         + tuple(f"loop:{n}@{h}" for n in ("linux", "sparse") for h in DEFAULTS) + ("selftest",))
 

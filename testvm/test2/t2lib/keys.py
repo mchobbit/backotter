@@ -31,7 +31,9 @@ GitSource(repo, commit) through git cat-file --batch, TreeSource(dir) for a
 working tree or a private copy, MapSource([...]) for Test1 rows whose
 testvm/stictest1 came from one tree and testvm from another.  Sources see
 only testvm/, stick/ and holt/, less __pycache__/, *.pyc, .DS_Store and
-holt/target/: what a private copy holds.
+holt/target/: what a private copy holds.  CheckoutSource (the planner's) and
+the source of a copy (hostrun.HostCtx.source) see rescue/ too, which only
+gate:rescue names, as a commit has it.
 
 Spec files (one per family; P3, P4 and P5 own them):
     stic  testvm/test2/stic/manifests.json   one entry per check (stic:GUEST)
@@ -123,7 +125,7 @@ import subprocess
 import threading
 import tokenize
 
-from . import (GROUPS, HARD, SCOPE, bko_git, canonical, excluded, sha256_hex, tree_files)
+from . import (COMMIT_SCOPE, GROUPS, HARD, SCOPE, bko_git, canonical, excluded, sha256_hex, tree_files)
 
 SPEC_PATHS = {
     "stic": "testvm/test2/stic/manifests.json",
@@ -374,6 +376,36 @@ class GitSource:
             self.close()
         except Exception:
             pass
+
+
+class CheckoutSource(TreeSource):
+    """A checkout as a run of it would read it: SCOPE's files from the working tree, whose
+    private copies hold them so, and COMMIT_SCOPE's (rescue/) as COMMIT has them, whatever the
+    working tree has there.  No such files where ROOT is no git checkout, or COMMIT isn't in it."""
+
+    def __init__(self, root, commit="HEAD"):
+        super().__init__(root)
+        self.commit = commit
+        self._git = None
+
+    def __repr__(self):
+        return f"CheckoutSource({self.root!r}, {str(self.commit)[:12]})"
+
+    def _committed(self):
+        if self._git is None:
+            try:
+                self._git = GitSource(self.root, self.commit, scope=COMMIT_SCOPE)
+            except (OSError, ValueError):
+                self._git = MapSource([])   # nothing
+        return self._git
+
+    def files(self):
+        if self._files is None:
+            self._files = sorted(super().files() + self._committed().files())
+        return list(self._files)
+
+    def read(self, path):
+        return self._committed().read(path) if _in_scope(path, COMMIT_SCOPE) else super().read(path)
 
 
 class MapSource:

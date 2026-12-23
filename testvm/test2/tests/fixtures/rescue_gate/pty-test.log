@@ -1,0 +1,7 @@
+== test_check_tty
+ok   --check-tty passes on a pty (0 b'check-tty: ok: raw mode set and put back, 26 fields as expected\r\n')
+ok   --check-tty leaves the settings as they were
+ok   --check-tty fails without a terminal
+== test_profile
+ok   demo SIGTERM: exit 143, settings put back (143)
+0 failed

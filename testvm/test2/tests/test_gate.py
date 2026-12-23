@@ -134,6 +134,14 @@ def bko_bin_commits():
 GIT = {"gitrepos": {"restic": "1" * 40, "rustic_core": "2" * 40, "rustic": "3" * 40}}
 
 
+def repo_source():
+    """This checkout as the planner reads it: its files, and rescue/ (gate:rescue's) as its commit
+    has it; where there is no git history, whatever rescue/ is there."""
+    src = keys.CheckoutSource(REPO)
+    return src if any(p.startswith("rescue/") for p in src.files()) else \
+        keys.TreeSource(REPO, scope=t2lib.SCOPE + t2lib.COMMIT_SCOPE)
+
+
 # --- U3.1 ----------------------------------------------------------------------------------
 
 class LayersJson(unittest.TestCase):
@@ -141,12 +149,12 @@ class LayersJson(unittest.TestCase):
         self.layers = gate.load_layers(REPO)
 
     def test_universe_is_the_layers_and_a_loop_per_default_host(self):
-        """Nine layers of one cell, and the two per-host loops once per default host (four
-        amd64 hosts since 2026-11-14): 17 cells."""
+        """Ten layers of one cell, and the two per-host loops once per default host (four
+        amd64 hosts since 2026-11-14): 18 cells."""
         u = gate.universe(self.layers)
         loops = [f"gate:loop:{n}@{h}" for n in ("linux", "sparse") for h in t2lib.DEFAULT_HOSTS]
-        self.assertEqual(len(u), 9 + len(loops), u)
-        self.assertEqual(u, ["gate:holt", "gate:fork:restic", "gate:fork:rustic_core", "gate:fork:rustic",
+        self.assertEqual(len(u), 10 + len(loops), u)
+        self.assertEqual(u, ["gate:holt", "gate:rescue", "gate:fork:restic", "gate:fork:rustic_core", "gate:fork:rustic",
                              "gate:fork-root:restic", "gate:bin:abi", "gate:bin:static", "gate:bin:version"]
                          + loops + ["gate:selftest"])
 
@@ -156,7 +164,7 @@ class LayersJson(unittest.TestCase):
                                    "bin:static", "bin:version"], "slow": ["loop:linux", "loop:sparse"]})
         self.assertEqual(gate.family_layers("holt", self.layers), {"fast": ["holt"], "slow": []})
         g = gate.family_layers("gate", self.layers)
-        self.assertEqual(len(g["fast"]) + len(g["slow"]), 11)
+        self.assertEqual(len(g["fast"]) + len(g["slow"]), 12)
         self.assertEqual(g["slow"], ["loop:linux", "loop:sparse"])
 
     def test_pins_and_parts_as_the_planner_reads_them(self):
@@ -175,8 +183,8 @@ class LayersJson(unittest.TestCase):
             self.assertTrue(e[n]["per_host"])
             self.assertEqual(e[n]["part"], "slow")
         self.assertEqual(sorted(n for n, x in e.items() if x["part"] == "fast"),
-                         sorted(["holt", "fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic",
-                                 "bin:abi", "bin:static", "bin:version", "selftest"]))
+                         sorted(["holt", "rescue", "fork:restic", "fork:rustic_core", "fork:rustic",
+                                 "fork-root:restic", "bin:abi", "bin:static", "bin:version", "selftest"]))
         self.assertEqual(e["holt"]["reserve"], [2, 4])   # fixed; the whole job peaks at 1.1 GiB (2026-11-17)
         self.assertFalse(e["holt"].get("peak_reserve"))
         self.assertEqual(e["loop:linux"]["reserve"], [14, 4])   # 6 x HOST_JOBS + 2, HOST_JOBS 2
@@ -184,7 +192,7 @@ class LayersJson(unittest.TestCase):
 
     def test_every_path_it_names_is_in_the_tree(self):
         """Every repo path or glob of a harness or judge list exists in this checkout."""
-        src = keys.TreeSource(REPO)
+        src = repo_source()
         names = src.files()
         for n, e in gate.layer_entries(self.layers):
             for g in ("harness", "judge"):
@@ -198,7 +206,7 @@ class LayersJson(unittest.TestCase):
                         self.assertIsNotNone(src.sha256(p), f"{n}: no {p}")
 
     def test_every_cell_resolves_and_its_row_fits(self):
-        src = keys.TreeSource(REPO)
+        src = repo_source()
         specs = keys.Specs(src)
         for cell in gate.universe(self.layers):
             r = keys.resolve(cell, src, facts(), specs, dict(GIT, set="bko-bin"))
@@ -247,7 +255,7 @@ class LayersJson(unittest.TestCase):
 
     def test_the_judge_keys_every_layer(self):
         """gate_judge.py holds every layer's verdict rules: a change to it makes them all due."""
-        src = keys.TreeSource(REPO)
+        src = repo_source()
         specs = keys.Specs(src)
         for cell in gate.universe(self.layers):
             r = keys.resolve(cell, src, facts(), specs, dict(GIT, set="bko-bin"))

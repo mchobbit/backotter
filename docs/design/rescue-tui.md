@@ -920,9 +920,9 @@ filled and no image round):
   `rescue/PLAT/bko-rescue` line before `--rescue-version`); a missing
   bko-rescue is a SKIP, one the host has must PASS (no expected version,
   no `COMMIT` or no result line FAIL).  No agreement rule across
-  platforms: each is held to its own commit.  OtterGrind2's `rescue`
-  layer (OG2-16: `cargo test` in rescue) is a different check and doesn't
-  cover this; nothing of it was touched.
+  platforms: each is held to its own commit.  The `rescue` layer
+  (gate:rescue, built 2026-12-23: bko-rescue's own tests, "Testing"
+  below) is a different check and doesn't cover this.
 - Tests: `test_rescue_bin.py`'s PromoteRescue, XcopyRescue, FanoutRescue,
   GateFacts, GateKeys, GateRun and BinCheckExpect.
 - Tests: `testvm/test2/tests/test_rescue_bin.py`.
@@ -1093,7 +1093,10 @@ keeps OpenBSD's `console-screen` and `console-serial` checks true.
 | Whole machines | HoltTest1, `HT_VARIANT=img` (img-boot.py) | `HT_VARIANT=rescue`: the image as the rescuer, and bko-rescue driven over the serial console instead of `bko-holt load` over ssh: plain mode, then full screen through `screen.py`; every platform (RT14) |
 
 Where they run: `cargo test` and the pty runs on a Linux farm host, in RAM,
-as `gate:holt` does; a `gate:rescue` layer for GateTest2 is open question 5.
+as `gate:holt` does: `gate:rescue`, a layer of GateTest2 and SweepTest2
+since 2026-12-23 (`testvm/test2/gate/rescue-test.sh`: the MSRV check, cargo
+test, the build and the three pty tests, each judged by itself), due
+whenever a file they read changes in a commit.
 The fixtures for RT8 are written by hand from ui.md's examples, and recorded
 again from real runs once RT10 lands.
 
@@ -3843,7 +3846,8 @@ All approved by the user on 2026-11-19 as recommended.
    (holt-json.md, "bko-holt-stick").
 5. **A GateTest2 layer** (answered: decided by CLAUDE.md, the user,
    2026-12-08: OtterGrind2's `rescue` gate layer joins GateTest2 after
-   OtterGrind2's first run) (`gate:rescue`: the cargo tests and the pty runs),
+   OtterGrind2's first run; brought forward by the user and built
+   2026-12-23) (`gate:rescue`: the cargo tests and the pty runs),
    in Test2's plan, which other sessions are changing?
 6. **The palette** (answered: approved 2026-12-09 by the user: Whiptail's palette):
    Whiptail's (as above), or something of our own?  RT3

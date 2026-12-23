@@ -78,13 +78,15 @@ except Exception:   # pragma: no cover - P1 not there yet
 # --- the repository ---------------------------------------------------------------
 
 def repo_files(root=None):
-    """Every file under testvm/, stick/ and holt/ (repo-relative), the copies' exclusions left out."""
+    """Every file under testvm/, stick/, holt/ and rescue/ (gate:rescue's, which a commit gives it)
+    (repo-relative), the copies' exclusions and rescue/target/ left out."""
     root = root or REPO
     out = []
-    for top in ("testvm", "stick", "holt"):
+    for top in ("testvm", "stick", "holt", "rescue"):
         for dp, dns, fns in os.walk(os.path.join(root, top)):
             rel = os.path.relpath(dp, root).replace(os.sep, "/")
-            dns[:] = sorted(d for d in dns if d not in SKIP_NAMES and not (rel + "/" + d).startswith("holt/target"))
+            dns[:] = sorted(d for d in dns if d not in SKIP_NAMES
+                            and not (rel + "/" + d).startswith(("holt/target", "rescue/target")))
             for f in fns:
                 if f in SKIP_NAMES or f.endswith(".pyc"):
                     continue

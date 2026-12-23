@@ -313,6 +313,15 @@ unchanged (`MAC_ROOT/runs/RUN/mac-tree.json`), else makes it again; a later run 
 trees of runs that ended without removing theirs (not live, over 2 days old).  While a run
 is on, `git worktree list` shows its tree.
 
+rescue/ and gate:rescue.  A private copy holds testvm/, stick/ and holt/ (`SCOPE`), not
+rescue/, so an edit there makes no new copy and no row uncommitted.  gate:rescue, bko-rescue's
+own tests (`gate/rescue-test.sh`, judged by `t2lib/gate_judge_rescue.py`), reads rescue/ as the
+copies' commit has it (`COMMIT_SCOPE`): the plan keys it from there (`keys.CheckoutSource`) and
+the runner puts that commit's rescue/ into the host's copy (`gate.put_rescue`, a `git archive`,
+so never rescue/target).  It tests committed sources only: with uncommitted files in rescue/ the
+plan says they are not tested.  GateTest2 and SweepTest2 run it; SticTest2's and HoltTest2's gate
+steps don't.
+
 Unfinished runs and leftovers.  A run that began host work (a `cells-HOST.json`) and
 has no report.txt, changed in the last 12 hours, and holds no lock refuses a new run of its family:
 its lock went with the Mac process, but its checks or queue runners may still run.

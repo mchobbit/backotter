@@ -35,6 +35,12 @@ of the calling family starts), a slow one stop-starts.
                        into extra.plan_diff; a DIFF passes, R23) with their invariants, and
                        redact_dumps over the corpus (and over a host input h1-raw, when the
                        entry names one: none since F7, the dumps being on no host)
+    gate:rescue        rescue-test.sh, the same for bko-rescue: msrv, cargo test, build, and the
+                       terminal tests that need no person (testvm/rescue/pty-test.py,
+                       demo-test.py, app-test.py).  rescue/ is in no private copy: it is put
+                       beside the copy's testvm/ and holt/ as the copy's commit has it
+                       (put_rescue), so the layer tests committed sources only, as the fork
+                       layers do.  GateTest2's alone (and so SweepTest2's)
     gate:fork:NAME     testvm/audit/fork-tests.sh --force, run on the Mac, each fork's job
                        on its placed host (with RESERVE its reserve there), BKO_AUDIT_TAG=RUN,
                        the job's WEAR_TAG gate:RUN:fork@HOST; NAME.report judged against
@@ -103,6 +109,7 @@ from .gate_judge import (  # noqa: F401 - the judge's names, as gate.X too
     baseline_entry, fork_outcome, GO_RESULT, GO_EVENT, parse_go_v, parse_root_list,
     fork_root_outcome, BINLINE, parse_bincheck, bin_outcome, agreement, loop_outcome,
     selftest_outcome, tail, version_unchecked)
+from .gate_judge_rescue import STEPS as RESCUE_STEPS, rescue_outcome
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TEST2 = os.path.dirname(HERE)
@@ -114,7 +121,7 @@ FORKS = ("restic", "rustic_core", "rustic")
 NOT_PASSED = ("FAIL", "FLAKY-FAIL", "HARNESS", "LOST")
 LOCK_POLL_S = 10
 SUBMIT_WAIT_S = 30   # a slow layer's job not in cmp-run.sh's line by then: the next one goes anyway
-FAST_ORDER = ("holt", "fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic",
+FAST_ORDER = ("holt", "rescue", "fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic",
               "bin:abi", "bin:static", "bin:version", "selftest")
 
 
@@ -479,6 +486,77 @@ def run_holt(env, host, attempt):
     info = parse_kv(f.get("info.txt"))
     o = holt_outcome(parse_steps(f["steps.tsv"]), f, diff, f.get("redact-raw.tsv"), info)
     o.meta["holt"] = {"rustc": info.get("rustc"), "msrv_rustc": info.get("msrv_rustc"), "commit": info.get("commit")}
+    return _finish(o, host, out, t, tag, res)
+
+
+RESCUE_MARK = "T2-COMMIT"   # in COPY/rescue: the commit it is of (rescue-test.sh's info.txt names it)
+PUT_RESCUE = r'''
+set -e
+cd %(copy)s
+t=.rescue.part.$$
+trap 'rm -rf "$t"' EXIT
+mkdir "$t"
+tar -xf - -C "$t"
+echo %(commit)s >"$t/rescue/%(mark)s"
+python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$t/rescue" rescue ||
+    [ "$(cat rescue/%(mark)s)" = %(commit)s ]
+'''
+
+
+def put_rescue(env, host):
+    """rescue/ of the commit HOST's private copy was made from, put into the copy (COPY/rescue)
+    once, by a rename once it is whole: a copy holds SCOPE only, so rescue/'s uncommitted edits
+    are in no copy, dirty map or ID, and are not tested here.  (the commit, None) or (None, why)."""
+    copy = env.copy_path(host).rstrip("/")
+    try:
+        tree = env.io.script(host, HOST_SCRIPT, {"test2": copy + "/testvm/test2", "env": _host_env(env)}).get("tree")
+    except (RuntimeError, ValueError) as e:
+        return None, f"can't read {host}'s copy: {e}"
+    commit = str((tree or {}).get("commit") or "")
+    if not re.match(r"^[0-9a-f]{40}$", commit):
+        return None, f"the copy on {host} doesn't say what commit it is of ({commit or 'none'})"
+    rc, _, _ = env.io.sh(host, f'test "$(cat {_q(copy + "/rescue/" + RESCUE_MARK)} 2>/dev/null)" = {commit}')
+    if rc == 0:
+        return commit, None
+    d = os.path.join(env.mac_root, "runs", env.run, "gate", "rescue")
+    os.makedirs(d, exist_ok=True)
+    tar = os.path.join(d, "rescue.tar")
+    try:
+        rc, text = env.io.local(["git", "-C", env.live, "archive", "--format=tar", "-o", tar, commit, "rescue"], timeout=300)
+        if rc != 0:
+            return None, f"git archive {commit[:12]} rescue: " + tail(text)
+        with open(tar, "rb") as f:
+            rc, text, err = env.io.sh(host, PUT_RESCUE % {"copy": _q(copy), "commit": commit, "mark": RESCUE_MARK},
+                                      timeout=300, input=f.read())
+    finally:
+        if os.path.exists(tar):
+            os.unlink(tar)
+    if rc != 0:
+        return None, f"can't put {commit[:12]}'s rescue/ on {host}: " + tail(text + err)
+    return commit, None
+
+
+def run_rescue(env, host, attempt):
+    name = "rescue"
+    e = layer_entry(env.layers, name)
+    commit, why = put_rescue(env, host)
+    if why:
+        return harness(why)
+    out = env.out_dir(name, attempt)
+    cmd = (f"bash {_q(env.copy_path(host) + '/testvm/test2/gate/rescue-test.sh')} --out {_q(out)} "
+           f"--ram {_q(env.ram_dir(name, attempt))}")
+    tag = f"gate:{env.attempt_run(attempt)}:{name}"
+    res = reserve_for(e, env.rows, "gate:" + name, host)
+    rc, out, t, why = host_job(env, host, name, attempt, cmd, res, tag,
+                               int(e.get("timeout_s", 3600)), ram=env.ram_dir(name, attempt))
+    if rc is None:
+        return _finish(harness(why), host, out, t, tag, res)
+    f = env.io.fetch(host, out, ["steps.tsv", "info.txt", "job.log"] + [s + ".log" for s in RESCUE_STEPS])
+    if rc != 0 or "steps.tsv" not in f:
+        return _finish(harness(f"rescue-test.sh exit {rc}: " + tail(f.get("job.log"))), host, out, t, tag, res)
+    info = parse_kv(f.get("info.txt"))
+    o = rescue_outcome(parse_steps(f["steps.tsv"]), f, info)
+    o.meta["rescue"] = {"rustc": info.get("rustc"), "msrv_rustc": info.get("msrv_rustc"), "commit": commit}
     return _finish(o, host, out, t, tag, res)
 
 
@@ -1460,6 +1538,8 @@ def run_cell(env, cell, commits=None):
     host = env.host_for(cell)
     if name == "holt":
         fn = lambda a: run_holt(env, host, a)
+    elif name == "rescue":
+        fn = lambda a: run_rescue(env, host, a)
     elif name == "fork-root:restic":
         fn = lambda a: run_fork_root(env, host, a, (commits or {}).get("restic") or
                                      fork_commits(env, ["restic"]).get("restic"))
@@ -1522,7 +1602,8 @@ def run(ctx, plan, io=None, log=None):
             r = run_layers(ctx, cs, part, plan, env=env)
             cells += r["cells"]
             stops += r["stops"]
-    notes = [c["note"] for c in cells if c.get("note") and c["cell"] == "gate:holt"]
+    notes = [c["note"] if c["cell"] == "gate:holt" else f"{c['cell']}: {c['note']}" for c in cells
+             if c.get("note") and c["cell"] in ("gate:holt", "gate:rescue")]
     return {"run": env.run, "word": env.word, "family": "gate", "start": start, "end": utc_now(), "cells": cells,
             "stops": stops, "notes": notes, "wear": {}, "hosts": sorted({c["host"] for c in cells if c.get("host")}),
             "copy": env.copy_id,

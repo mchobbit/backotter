@@ -197,6 +197,7 @@ holt	holt:pclinuxos-bios+reformat-ext4	6.93	416	0.00	17.24	pclinuxos.md PC6: cho
 holt	holt:debian13-stack+degraded	4.65	279	0.00	-	test2.md HoltTest2All: degraded x 4.65 (r3all's mean per guest)
 holt	holt:ubuntu26-raid+degraded	4.65	279	0.00	-	test2.md HoltTest2All: degraded x 4.65 (r3all's mean per guest)
 gate	gate:holt	0.00	360	0.00	-	contract 4 T3.1 (6 min)
+gate	gate:rescue	0.00	330	0.00	-	clementi, idle, 2026-12-23: 329 s (rescue-test.sh by hand)
 gate	gate:fork:restic	0.00	530	0.50	-	cheap.md (a): 97 s warm, 8.8 min for new trees; T3.3a <= 1.0 GB
 gate	gate:fork:rustic_core	0.00	530	0.50	-	cheap.md (a): 8.8 min for new trees; T3.3b <= 1.5 GB for two
 gate	gate:fork:rustic	0.00	530	0.50	-	cheap.md (a): 8.8 min for new trees; T3.3b <= 1.5 GB for two

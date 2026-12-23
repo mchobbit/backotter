@@ -1,7 +1,7 @@
 {
  "v": 1,
  "family": "gate",
- "notes": "GateTest2's layers (testvm/test2/t2lib/gate.py runs them; keys.py reads this file like every spec, contract 1.3). An entry's bins, harness, judge, host, host_inputs and gitrepos are its cell's inputs; part, per_host, pin, place_with, families, reserve, host_reserve, peak_reserve, timeout_s, runs and needs aren't. host_reserve {CLASS: [D, M]} is a small host's reserve before its own peaks (the small hosts' run-all.sh profile runs one fs_roundtrip.py and one sparse-rt.sh at a time, JOBS_CAP 1, so the loop fits their cmp-run.sh ceiling, 9.0 9.2), in place of reserve: CLASS is the host's class in testvm/hosts.json (a HOST name as key is read too, and comes first). bins are the set under test's (OS/NAME, globs), PLAT/bko-holt bko-holt's HOST_ROOT/holt-bin/CODE build (sha256, or absent until it is built: R14). No fast layer is pinned (F7, docs/design/img-speed.md FD6): the plan places each where it can run, the shared host (Chopin) last and the forks spread (gate.fast_place); a host input {\"path\", \"need\": true} is one the layer can't run without, and the plan keeps the layer off a host whose facts say it is absent (gate.needed_inputs); place_with W runs a layer where W's run is (fork-root:restic beside fork:restic, whose m run its root-list need reads). gate:holt has no host input since F7: the raw dumps (h1-raw, collect-dumps.sh's OUT) are on no host, and holt-test.sh skips redact-raw without --raw. The fork layers' judge inputs include the hosts' stock baselines (testvm/audit/stock-baseline.sh --host H --restic-host H makes them on any host): a new STOCK in audit-lib.sh needs its paths here too (test_gate checks). Their reserve is fork-tests.sh's RESERVE (audit-lib.sh's default 6 12), host_reserve's on a small host, whose ceiling (MEM 10.1) 12 is over.",
+ "notes": "GateTest2's layers (testvm/test2/t2lib/gate.py runs them; keys.py reads this file like every spec, contract 1.3). An entry's bins, harness, judge, host, host_inputs and gitrepos are its cell's inputs; part, per_host, pin, place_with, families, reserve, host_reserve, peak_reserve, timeout_s, runs and needs aren't. host_reserve {CLASS: [D, M]} is a small host's reserve before its own peaks (the small hosts' run-all.sh profile runs one fs_roundtrip.py and one sparse-rt.sh at a time, JOBS_CAP 1, so the loop fits their cmp-run.sh ceiling, 9.0 9.2), in place of reserve: CLASS is the host's class in testvm/hosts.json (a HOST name as key is read too, and comes first). bins are the set under test's (OS/NAME, globs), PLAT/bko-holt bko-holt's HOST_ROOT/holt-bin/CODE build (sha256, or absent until it is built: R14). No fast layer is pinned (F7, docs/design/img-speed.md FD6): the plan places each where it can run, the shared host (Chopin) last and the forks spread (gate.fast_place); a host input {\"path\", \"need\": true} is one the layer can't run without, and the plan keeps the layer off a host whose facts say it is absent (gate.needed_inputs); place_with W runs a layer where W's run is (fork-root:restic beside fork:restic, whose m run its root-list need reads). gate:holt has no host input since F7: the raw dumps (h1-raw, collect-dumps.sh's OUT) are on no host, and holt-test.sh skips redact-raw without --raw. gate:rescue reads rescue/, which is in no private copy, as a commit has it (keys.CheckoutSource, gate.put_rescue). The fork layers' judge inputs include the hosts' stock baselines (testvm/audit/stock-baseline.sh --host H --restic-host H makes them on any host): a new STOCK in audit-lib.sh needs its paths here too (test_gate checks). Their reserve is fork-tests.sh's RESERVE (audit-lib.sh's default 6 12), host_reserve's on a small host, whose ceiling (MEM 10.1) 12 is over.",
  "plumbing": [],
  "soft": [],
  "layers": {
@@ -53,6 +53,54 @@
      "need": true
     }
    ]
+  },
+  "rescue": {
+   "part": "fast",
+   "families": [
+    "gate"
+   ],
+   "runs": "gate/rescue-test.sh under cmp-run.sh --reserve 1 4, every cargo step on one pinned rustup toolchain as gate:holt's (HOLT_RUST_TOOLCHAIN, 1.94.1; HOLT_MSRV_TOOLCHAIN, 1.85.1, which must be rescue/Cargo.toml's rust-version): msrv, cargo check --lib --bins; cargo-test, cargo test --no-fail-fast; build, the bko-rescue the terminal tests drive; pty-test, demo-test and app-test, testvm/rescue's tests on ptys of their own, against the fake bko-holt and rustic-bko. rescue/ is the copy's commit's, put into the copy by gate.put_rescue: an uncommitted edit there is not tested and changes no key",
+   "needs": [
+    "msrv",
+    "cargo-test",
+    "build",
+    "pty-test",
+    "demo-test",
+    "app-test"
+   ],
+   "reserve": [
+    1,
+    4
+   ],
+   "timeout_s": 2700,
+   "harness": [
+    "testvm/test2/gate/rescue-test.sh",
+    "rescue/Cargo.toml",
+    "rescue/Cargo.lock",
+    "tree:rescue/src/**",
+    "tree:rescue/tests/**",
+    "holt/src/json.rs",
+    "holt/src/bip39-english.txt",
+    "holt/src/stick.rs",
+    "tree:holt/tests/corpus/**/plan.json",
+    "tree:holt/tests/fixtures/**/*-json/*.json",
+    "tree:testvm/rescue/**"
+   ],
+   "judge": [
+    "testvm/test2/t2lib/gate_judge_rescue.py",
+    "testvm/test2/t2lib/gate_judge.py"
+   ],
+   "host_inputs": [
+    {
+     "path": "~/.rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu/bin/rustc",
+     "need": true
+    },
+    {
+     "path": "~/.rustup/toolchains/1.85.1-x86_64-unknown-linux-gnu/bin/rustc",
+     "need": true
+    }
+   ],
+   "notes": "rescue/README.md, abi/ and .gitignore are read by no step (tests/test_gate_rescue.py checks that every other file of rescue/ is an input). holt/src/json.rs is compiled in (#[path]); bip39-english.txt and stick.rs are compared with bko-rescue's own; the corpus' plans and the fixtures' *-json documents are what demo-test.py's holt_schema.py reads under holt/tests. Measured on clementi, idle, 2026-12-23: 329 s, its RAM directory 0.23 GiB at its peak; the timeout leaves every terminal test its own 600 s"
   },
   "fork:restic": {
    "part": "fast",

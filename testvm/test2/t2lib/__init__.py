@@ -45,6 +45,10 @@ NEED_VALUES = ("PASS", "FAIL", "LIMIT", "LIMIT-NEW", "SKIP", "DIFF")
 
 # What a private copy (and every source a key reads) leaves out (contract 1.3).
 SCOPE = ("testvm", "stick", "holt")
+# What gate:rescue reads beside them, always as a commit has it: rescue/ is in no private copy,
+# dirty map or copy ID, so an uncommitted edit there touches no cell's key or committed rule
+# (keys.CheckoutSource plans it from HEAD, gate.put_rescue ships the copy's commit's).
+COMMIT_SCOPE = ("rescue",)
 EXCLUDE_NAMES = ("__pycache__", ".DS_Store")
 EXCLUDE_PREFIXES = ("holt/target/",)
 

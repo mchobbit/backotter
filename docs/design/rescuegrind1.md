@@ -368,8 +368,8 @@ As OtterGrind1's (docs/ottergrind1.md:223-229), plus:
   platforms the fix touches and the cells it makes due;
 - holt tests by `testvm/holt-warm test TAG`, TAG `<claim label>-rg1-N`
   (CLAUDE.md:136); rescue tests by `cargo test` in a warm dir on a build
-  host under `cmp-run.sh --reserve`, until OG2-16's `rescue` gate layer
-  exists;
+  host under `cmp-run.sh --reserve` (GateTest2's `rescue` layer, since
+  2026-12-23, tests committed sources only);
 - a fix that changes restore output: not made; a user item;
 - a fork bug: a user item (no fork commits from the second controller).
 

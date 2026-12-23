@@ -2030,7 +2030,7 @@ impl<'a> Opener<'a> {
             let b = self
                 .cmd(&["zpool", "get", "-H", "-o", "value", "bootfs", p])
                 .stdout
-                .trim()
+                .trim_end_matches('\n')
                 .to_string();
             if !b.is_empty() && b != "-" {
                 c.push(b);

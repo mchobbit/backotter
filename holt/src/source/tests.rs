@@ -1756,6 +1756,53 @@ fn an_inactive_boot_environment_is_mounted_on_the_stick_for_the_backup() {
     assert!(off(&var) < off(&old) && off(&old) < off(&dir));
 }
 
+/// A ZFS dataset's name can end in a space: the pool's bootfs
+/// `rpool/ROOT/void ` is the root, and the `rpool/ROOT/void` beside it an
+/// inactive boot environment, on `TrueNAS`'s pool too (whose bootfs
+/// `crate::zfs_be` counts as booted).
+#[test]
+fn a_bootfs_ending_in_a_space_is_not_the_dataset_without_it() {
+    for pool in ["rpool", "boot-pool"] {
+        // `be_fake_kids`' machine, its root's name with a space at the end;
+        // the inactive one has the name without, and is a whole system too.
+        let named = |s: &str| {
+            s.replace("ROOT/void", "ROOT/void ")
+                .replace("ROOT/old", "ROOT/void")
+                .replace("rpool", pool)
+        };
+        let mut f = be_fake_kids(&[("run/.k", "")], "available", &[]);
+        let whole = f.content["rpool/ROOT/void"].clone();
+        f.content.get_mut("rpool/ROOT/old").unwrap().extend(whole);
+        f.exact = RefCell::new(
+            f.exact
+                .take()
+                .into_iter()
+                .map(|(k, o)| (named(&k), Out::text(&named(&o.stdout))))
+                .collect(),
+        );
+        f.content = f.content.into_iter().map(|(k, v)| (named(&k), v)).collect();
+        f.zfs_mp.insert("rpool/ROOT/old".into(), ALT.into());
+        f.zfs_mp = f.zfs_mp.into_iter().map(|(k, v)| (named(&k), v)).collect();
+        let (root, other) = (format!("{pool}/ROOT/void "), format!("{pool}/ROOT/void"));
+        let key = format!("{pool}/ROOT");
+        let f = f.text(&["zfs", "load-key", "-L", "file:///run/k", &key], "");
+        let (c, v) = open(&f, &opts(&["vda"], &[(&key, "/run/k")]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(v.str_at(&["root", "dataset"]), Some(root.as_str()));
+        assert!(!f.calls.borrow().contains(&format!("zfs mount {other}")));
+        let extra: Vec<&str> = v
+            .get_arr("extra")
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.get_str("dev"))
+            .collect();
+        assert_eq!(extra, [other.as_str()]);
+        let (c, _) = super::close(&f, STATE);
+        assert_eq!(c, 0);
+        all_closed(&f, &["/dev/vda"]);
+    }
+}
+
 /// F6: no root /run directory, or a /run/bko-be of the root's own (the
 /// backup's would mix with it), or a boot environment whose key isn't
 /// loaded: nothing of it is mounted, and it stays in `unmounted`, as before.

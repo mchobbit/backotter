@@ -302,7 +302,9 @@ on the hosts; full commands in each script's header):
 - **Mounts:** ext `ro,noload` (after `dumpe2fs`: no needs_recovery), XFS
   `ro,norecovery` (after `xfs_logprint -t`: clean), btrfs
   `ro,rescue=nologreplay`, vfat `ro`.  Internal = every disk under it
-  by `lsblk -s`.
+  by `lsblk -s`.  A mount point is taken as the kernel names it (fstab's
+  or a dataset's `/home/`, `//home` and `/./home` are /home): the close
+  looks for it in mountinfo (QA 24).
 - **Names:** pass 1 under neutral names, mount the root alone, read
   crypttab and mdadm.conf, `release_mnt`, close everything, pass 2 under
   the installed names, then mount by fstab.  Held on luks, md and stack.

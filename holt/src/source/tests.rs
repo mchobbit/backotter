@@ -83,6 +83,13 @@ fn key(argv: &[&str]) -> String {
     argv.join(" ")
 }
 
+/// PATH as the kernel's mount table has it, whatever slashes and dots
+/// mount(8) was given.
+fn as_mounted(path: &str) -> String {
+    let p: std::path::PathBuf = std::path::Path::new(path).components().collect();
+    p.to_string_lossy().into_owned()
+}
+
 fn lsblk_key(paths: &[&str]) -> String {
     let mut v = vec!["lsblk", "-J", "-p", "-o", LSBLK_COLUMNS];
     v.extend(paths);
@@ -152,7 +159,7 @@ impl Fake {
             let ds = argv[n - 1];
             return Some(MountRec {
                 source: ds.into(),
-                target: self.zfs_mp.get(ds)?.clone(),
+                target: as_mounted(self.zfs_mp.get(ds)?),
                 fstype: "zfs".into(),
                 sub: String::new(),
             });
@@ -187,7 +194,7 @@ impl Fake {
         }
         Some(MountRec {
             source,
-            target: argv[n - 1].to_string(),
+            target: as_mounted(argv[n - 1]),
             fstype: ty.to_string(),
             sub,
         })
@@ -211,12 +218,16 @@ impl Fake {
                 None => Out::fail(1, "cannot mount"),
             },
             "umount" => {
-                let t = argv[argv.len() - 1];
-                if self.stuck.borrow().contains(t) {
-                    return Out::fail(32, "umount: target is busy");
+                let t = as_mounted(argv[argv.len() - 1]);
+                let busy = Out::fail(32, "umount: target is busy");
+                if self.stuck.borrow().contains(&t) {
+                    return busy;
                 }
                 let mut m = self.mounts.borrow_mut();
+                let on_it = format!("{t}/");
                 match m.iter().rposition(|x| x.target == t) {
+                    // What was mounted on it since holds it.
+                    Some(i) if m[i + 1..].iter().any(|x| x.target.starts_with(&on_it)) => busy,
                     Some(i) => {
                         m.remove(i);
                         Out::text("")
@@ -997,6 +1008,54 @@ fn luks_lvm_opens_reopens_under_crypttab_names_and_closes() {
     assert_eq!((c, d.get_bool("nothing_open")), (0, Some(true)));
 }
 
+/// QA 24: fstab may write a mount point with slashes and dots the kernel's
+/// mount table never has (`/boot/`).  It is mounted, named and unmounted
+/// as any other, at the close and when the open stops after it.
+#[test]
+fn a_mount_point_fstab_writes_with_slashes_and_dots_closes() {
+    let o = opts(&["QM001"], &[("any", "/run/k")]);
+    for (root, boot, esp) in [
+        ("/", "/boot/", "/boot/efi/"),
+        ("//", "//boot", "/boot//efi"),
+        ("/.", "/./boot", "/boot/./efi/."),
+    ] {
+        let fstab = FSTAB
+            .replace(" /boot/efi ", &format!(" {esp} "))
+            .replace(" /boot ", &format!(" {boot} "))
+            .replace(" / ", &format!(" {root} "));
+        let f = luks_lvm().content("/dev/mapper/vg0-root", &[("etc/fstab", &fstab)]);
+        let (c, v) = open(&f, &o);
+        ok_or_show(c, &v, &f);
+        let targets = |v: &Value| -> Vec<String> {
+            let m = v.get_arr("mounts").unwrap().iter();
+            m.filter_map(|m| m.get_str("target").map(str::to_string))
+                .collect()
+        };
+        let (c, d) = super::close(&f, STATE);
+        assert_eq!(c, 0, "{fstab}{}\n{:?}", d.pretty(), f.mounted());
+        all_closed(&f, &["/dev/vda"]);
+        assert_eq!(targets(&v), ["/", "/boot", "/boot/efi"]);
+        // The root's line is found too: its errors=.
+        assert!(f.called(&format!(
+            "mount -t ext4 -o ro,noload,errors=remount-ro /dev/mapper/vg0-root {ALT}"
+        )));
+
+        let gone = format!("{fstab}UUID=GONE /srv ext4 defaults 0 2\n");
+        let f = luks_lvm().content("/dev/mapper/vg0-root", &[("etc/fstab", &gone)]);
+        let (c, v) = open(&f, &o);
+        assert_eq!((c, refusal(&v).0.as_str()), (1, "fstab_device_missing"));
+        all_closed(&f, &["/dev/vda"]);
+    }
+    // A state file with one as written.
+    let f = luks_lvm();
+    let target = format!("{ALT}/boot/");
+    let argv = ["mount", "-t", "ext4", "/dev/vda2", &target];
+    assert!(f.run(&argv).ok() && f.mounted().len() == 1);
+    let step = super::state::Step::Mount { target };
+    assert_eq!(super::close::undo(&f, &step), Ok(()));
+    assert!(f.mounted().is_empty());
+}
+
 #[test]
 fn the_stick_and_disks_in_use_are_refused() {
     let f = luks_lvm();
@@ -1738,6 +1797,32 @@ fn a_degraded_encrypted_pool_is_imported_read_only_and_mounted() {
     assert_eq!(c, 0);
     assert!(f.called("zpool export rpool"));
     all_closed(&f, &["/dev/vda"]);
+}
+
+/// QA 24: `zfs set mountpoint=/home/` is taken as it is, and the kernel
+/// mounts it at /home.
+#[test]
+fn a_dataset_whose_mountpoint_ends_in_a_slash_closes() {
+    let list = "zfs list -r -H -o name,canmount,mountpoint,keystatus,mounted -t filesystem rpool";
+    let mut f = zfs_fake("ONLINE");
+    let home = format!("{ALT}/home");
+    let rows = f.exact.borrow()[list]
+        .stdout
+        .replace(&home, &format!("{home}/"));
+    f = f.exact(list, Out::text(&rows));
+    f.zfs_mp.insert("rpool/home".into(), format!("{home}/"));
+    let (c, v) = open(&f, &opts(&["vda"], &[("rpool/ROOT", "/run/k")]));
+    ok_or_show(c, &v, &f);
+    assert!(f.mounted().contains(&home), "{:?}", f.mounted());
+    let (c, d) = super::close(&f, STATE);
+    assert_eq!(c, 0, "{}\n{:?}", d.pretty(), f.mounted());
+    all_closed(&f, &["/dev/vda"]);
+    let mounts = v.get_arr("mounts").unwrap().iter();
+    let at: Vec<&str> = mounts
+        .filter(|m| m.get_str("source") == Some("rpool/home"))
+        .filter_map(|m| m.get_str("target"))
+        .collect();
+    assert_eq!(at, ["/home"]);
 }
 
 /// The ZBM machine of `zfs_fake` with bootfs rpool/ROOT/void and an

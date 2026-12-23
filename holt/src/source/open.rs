@@ -4240,6 +4240,10 @@ impl<'a> Opener<'a> {
         let pools = self.pools.clone();
         argv.extend(pools.iter().map(String::as_str));
         let mut rows = parse::tab_rows(&self.must("zfs_failed", &argv)?);
+        // ZFS keeps a mountpoint's extra slashes, the kernel doesn't.
+        for mp in rows.iter_mut().filter_map(|r| r.get_mut(2)) {
+            *mp = crate::mounts::mount_point(mp);
+        }
         rows.sort_by(|a, b| a.get(2).cmp(&b.get(2)));
         // The other boot environments (another dataset at / that can be
         // mounted): neither they nor their children (the HOWTO layout's

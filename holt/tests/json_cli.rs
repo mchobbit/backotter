@@ -2311,6 +2311,18 @@ fn source_refuses_its_arguments() {
             "bko-holt source open: --altroot needs an absolute directory, not /",
         ),
         (
+            &[
+                "source",
+                "open",
+                "--disk",
+                "vda",
+                "--altroot",
+                "//./",
+                "--json",
+            ],
+            "bko-holt source open: --altroot needs an absolute directory, not /",
+        ),
+        (
             &["source", "open", "--disk", "vda", "--frob", "--json"],
             "bko-holt source open: unknown argument \"--frob\"",
         ),

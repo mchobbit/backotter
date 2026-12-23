@@ -372,7 +372,8 @@ hand, then `--only boot`.
   dump again.  Clones over LUKS, LVM or md still show as one entry.
 - `storage.xfs_external_logs`: which device holds each XFS external log.
 - `storage.mounts`, `swaps`, `fstab`, `crypttab`, `mdadm_conf`, each entry
-  resolved to the device it names.  Each mount has `size_bytes`,
+  resolved to the device it names.  An fstab line's mount point is as the
+  kernel names it (`/home/` and `//home` are `/home`).  Each mount has `size_bytes`,
   `used_bytes` and `available_bytes` on every platform (statvfs on Linux,
   `df -Pk` on the BSDs and illumos, `df MOUNT` on Haiku; RT10m), but a
   kernel's, memory's, the automounter's (autofs) or a nullfs, null or

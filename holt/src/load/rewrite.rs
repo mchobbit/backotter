@@ -107,6 +107,10 @@ pub fn cmdline(line: &str, c: &Change) -> String {
 /// mount gets the new type, options and pass; its folded mounts go.  Every
 /// other line stays byte for byte.
 pub fn fstab(text: &str, c: &Change) -> Result<String, String> {
+    // The mount points as mounts::parse_fstab has them, and so the dump (an
+    // older one has them as written).
+    let mount = mounts::mount_point(&c.mount);
+    let folded: Vec<String> = c.folded.iter().map(|f| mounts::mount_point(f)).collect();
     let mut out = String::new();
     let (mut kept, mut gone) = (false, Vec::new());
     for line in text.split_inclusive('\n') {
@@ -116,8 +120,8 @@ pub fn fstab(text: &str, c: &Change) -> Result<String, String> {
         if f.len() >= 3 && !f[0].starts_with('#') && f[2] == c.from {
             // fstab(5)'s octal escapes (\040, \011, \012, \134, any \NNN)
             // decoded for the match; the line keeps its own spelling.
-            let file = mounts::unescape(f[1]);
-            if file == c.mount {
+            let file = mounts::mount_point(&mounts::unescape(f[1]));
+            if file == mount {
                 let dump = f.get(4).copied().unwrap_or("0");
                 // By its UUID, which stays, where it named the label that
                 // is cut (not by the cut one: two can be cut alike).
@@ -135,7 +139,7 @@ pub fn fstab(text: &str, c: &Change) -> Result<String, String> {
                 kept = true;
                 continue;
             }
-            if c.folded.contains(&file) {
+            if folded.contains(&file) {
                 gone.push(file);
                 continue;
             }
@@ -150,7 +154,7 @@ pub fn fstab(text: &str, c: &Change) -> Result<String, String> {
             let f: Vec<&str> = l.split_ascii_whitespace().collect();
             f.len() >= 3
                 && !f[0].starts_with('#')
-                && mounts::unescape(f[1]) == c.mount
+                && mounts::mount_point(&mounts::unescape(f[1])) == mount
                 && f[2] == c.to
         });
         if done && gone.is_empty() {
@@ -158,7 +162,7 @@ pub fn fstab(text: &str, c: &Change) -> Result<String, String> {
         }
         return Err(format!("no {} line for {} in it", c.from, c.mount));
     }
-    if let Some(f) = c.folded.iter().find(|f| !gone.contains(f)) {
+    if let Some(f) = folded.iter().find(|f| !gone.contains(f)) {
         return Err(format!("no {} line for {f} in it", c.from));
     }
     Ok(out)
@@ -2214,6 +2218,25 @@ LABEL=My\\040Data /mnt/my\\040dat btrfs subvol=/@other 0 0\n\
         let out3 = fstab("UUID=x /mnt/trailing\\040 btrfs subvol=@ 0 0\n", &c3).unwrap();
         assert_eq!(out3, "UUID=x\t/mnt/trailing\\040\txfs\tnoatime\t0\t0\n");
         assert_eq!(fstab(&out3, &c3).unwrap(), out3);
+    }
+
+    /// QA 24: a line whose mount point has slashes or dots too many is
+    /// found by a dump's (clean, or an older one's as written), and what
+    /// is kept of it keeps its spelling.
+    #[test]
+    fn fstab_with_slashes_and_dots() {
+        let text = "UUID=x /srv/ btrfs subvol=/@ 0 0\nUUID=x /srv//a btrfs subvol=/@a 0 0\nUUID=x /./srv/b/ btrfs subvol=/@b 0 0\n";
+        for folded in [["/srv/a", "/srv/b"], ["/srv//a", "/./srv/b/"]] {
+            let c = Change {
+                mount: "/srv".into(),
+                folded: folded.map(String::from).to_vec(),
+                ..change()
+            };
+            let out = fstab(text, &c).unwrap();
+            assert_eq!(out, "UUID=x\t/srv/\txfs\tnoatime\t0\t0\n");
+            // Run again: left as it is.
+            assert_eq!(fstab(&out, &c).unwrap(), out);
+        }
     }
 
     /// A Slackware initrd's /rootfs, read back by rewrite --check: the new

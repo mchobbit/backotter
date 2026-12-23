@@ -8,13 +8,15 @@
 
 use super::host::Host;
 use super::state::{State, Step};
-use crate::mounts::parse_mountinfo;
+use crate::mounts::{mount_point, parse_mountinfo};
 
 /// `zpool export`'s tries while the pool is busy, a second apart.
 const POOL_EXPORT_TRIES: u32 = 5;
 
-/// Whether TARGET is a mount point here (this namespace's mountinfo).
+/// Whether TARGET is a mount point here (this namespace's mountinfo),
+/// however its slashes are.
 pub fn is_mounted(h: &dyn Host, target: &str) -> bool {
+    let target = mount_point(target);
     h.read("/proc/self/mountinfo")
         .is_some_and(|t| parse_mountinfo(&t).iter().any(|m| m.target == target))
 }

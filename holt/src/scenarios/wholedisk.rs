@@ -11,7 +11,7 @@ use crate::load::Stage;
 use crate::load::codes::ProblemCode;
 use crate::load::commands::Built;
 use crate::load::layout::Layout;
-use crate::load::unmakeable::NEWER;
+use crate::load::unmakeable::{NEWER, newer};
 use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
 use crate::parttable::{Table, read_table};
 use crate::sys::FakeRunner;
@@ -577,7 +577,8 @@ fn a_volume_group_with_a_pv_the_dump_lacks() {
 /// Wherever load refuses a disk for what an older bko-holt's dump lacks of
 /// it, it says that dumping again with this one may be all it takes; never of
 /// a dump that has what this one adds (`tool.features`), nor of a disk's made
-/// from outside its system, which gets nothing from this one either.
+/// from outside its system or of another system's, which get nothing from
+/// this one either.
 #[test]
 fn dumping_again_is_said_of_an_older_dump_alone() {
     // An ext4 behind an MBR with no partition.
@@ -611,6 +612,13 @@ fn dumping_again_is_said_of_an_older_dump_alone() {
         assert_eq!(has(&["x", "whole_disk_content"]), [but], "{what}");
         assert_eq!(has(&["x"]), old, "{what}");
         assert_eq!(with("os", "read_offline", true.into()), [but], "{what}");
+        // (load takes another system's dump another way: the words alone.)
+        assert_eq!(newer(&v), NEWER, "{what}");
+        for family in ["freebsd", "openbsd", "illumos", "haiku"] {
+            let mut v = v.clone();
+            v.at_mut(&["os"]).unwrap().put("family", family);
+            assert_eq!(newer(&v), "", "{what}, {family}");
+        }
     }
 }
 

@@ -363,6 +363,17 @@ fn held_or_headed_over_an_old_gpt() {
             assert!(refused(&planned(&old)) && !refused(&planned(&v)));
         }
     }
+    // Code before an md 1.2 superblock, which leaves that sector alone, is
+    // code: it keeps the table, one that lists nothing.
+    let mut md12 = over(&md::sample::v1(SIZE, 4096, "deb13:0", 1, 0, 0)[..8192], 0);
+    let d = sdb(&m(&md12).dump()).clone();
+    assert_eq!(d.get("partition_table"), Some(&Value::Null));
+    assert_eq!(
+        d.at(&["content", "type"]),
+        Some(&Value::from("linux_raid_member"))
+    );
+    md12[..4].copy_from_slice(b"\x33\xc0\x8e\xd0");
+    assert_eq!(text(&m(&md12).dump()), text(&m(&md12).before()));
     // A protective MBR written over an older LUKS header, the GPT's
     // primary copy then lost: that header is no newer than the table, which
     // stays.
@@ -898,22 +909,47 @@ fn what_a_gpt_spares_may_be_older_than_it() {
     };
     assert_eq!(text(&isw.dump()), text(&isw.before()));
     // In use, it is what is on the disk: by a mount, or as another device of
-    // a mounted btrfs, which only sysfs names.
-    for (at, sysfs) in [("sdb", false), ("sdc", true)] {
-        let mounts = format!("23 22 0:55 / /srv rw - btrfs /dev/{at} rw\n");
+    // a mounted btrfs or bcachefs, which only sysfs names.  (A bcachefs is
+    // newer than the GPT anyway: in use, nothing is said of that.)
+    let bcachefs = over(&bcachefs::sample::image("c", 0), 1);
+    for (kind, img, at) in [
+        ("btrfs", &img, "sdb"),
+        ("btrfs", &img, "sdc"),
+        ("bcachefs", &bcachefs, "sdc"),
+    ] {
+        let mounts = format!("23 22 0:55 / /srv rw - {kind} /dev/{at} rw\n");
         let t = machine("wholeitself-used", "", &mounts);
-        t.disk("sdb", "8:16", &img, 512);
-        if sysfs {
-            let fs = "/sys/fs/btrfs/b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf/devices";
-            t.disk("sdc", "8:32", &img, 512)
-                .file(&format!("{fs}/sdb"), "")
-                .file(&format!("{fs}/sdc"), "");
+        t.disk("sdb", "8:16", img, 512);
+        if at == "sdc" {
+            t.disk("sdc", "8:32", img, 512);
+            let fs = format!("/sys/fs/{kind}/b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf");
+            for (i, n) in ["sdb", "sdc"].into_iter().enumerate() {
+                if kind == "btrfs" {
+                    t.file(&format!("{fs}/devices/{n}"), "");
+                } else {
+                    t.symlink(
+                        &format!("{fs}/dev-{i}/block"),
+                        &format!("../../../../block/{n}"),
+                    );
+                }
+            }
         }
         let v = run(&t, true, FakeRunner::default());
         let d = sdb(&v);
-        assert_eq!(d.get("partition_table"), Some(&Value::Null), "{at}");
-        assert_eq!(d.at(&["content", "type"]), Some(&Value::from("btrfs")));
-        quiet(&v);
+        assert_eq!(
+            d.get("partition_table"),
+            Some(&Value::Null),
+            "{kind} at {at}"
+        );
+        assert_eq!(d.at(&["content", "type"]), Some(&Value::from(kind)));
+        let w = warning_texts(&v);
+        assert!(
+            !w.iter().any(|w| w.contains("GPT")),
+            "{kind} at {at}: {w:?}"
+        );
+        if kind == "btrfs" {
+            quiet(&v);
+        }
     }
     // With no partition listed, nothing is lost by taking it.
     let v = m(&old_btrfs(damaged(gpt(0)))).dump();

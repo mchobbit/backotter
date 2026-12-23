@@ -1908,6 +1908,38 @@ mod tests {
         }
     }
 
+    /// QA 9+22 and 46: Enter keeps out what load can't make, too, which stops
+    /// setup only until it is left out.
+    #[test]
+    fn what_load_can_not_make_left_out_before() {
+        use crate::tree::tests::{add, corpus, leave_all_out, part};
+        for held in [
+            r#"{"type": "geli", "usage": "crypto", "version": 7}"#,
+            r#"{"type": "bcache", "usage": "other", "uuid": "c-1", "role": "backing"}"#,
+            r#"{"type": "xfs", "usage": "filesystem", "uuid": "x-1", "realtime_blocks": 4096}"#,
+        ] {
+            let mut l = corpus("debian13-4kn");
+            let p = part(31, "0fc63daf-8483-4772-8e79-3d69d8477de4", held, "");
+            add(
+                &mut l,
+                &["storage", "disks", "0", "partitions"],
+                &format!("[{p}]"),
+            );
+            let before = leave_all_out(&l);
+            let earlier = Setup {
+                left_out: &before,
+                target_uuid: None,
+            };
+            let mut lo = Vec::new();
+            let (stays, shown) = ask::tests::at_terminal("\n", |t| {
+                leave_out_uncovered(&l, None, &earlier, &mut lo, t)
+            });
+            assert!(!stays.unwrap(), "{shown}");
+            assert_eq!((lo.len(), &lo), (1, &before), "{shown}");
+            assert!(shown.contains("Still leave it out?"), "{shown}");
+        }
+    }
+
     /// QA 22 and 46: a disk whose every file system config.json leaves out
     /// is offered so again; one with another on it is asked about anew.
     #[test]

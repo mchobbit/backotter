@@ -485,20 +485,37 @@ each of these is decided per cell, from the host's facts, not from its name:
 - vm-update's fleet, the store mirror and the Bigfoot link (all Chopin).
 
 **Ties** (docs/design/img-speed.md F13, 2026-11-26). Where a planner rates two
-hosts the same (t2's estimates, the gate's fallback host, ImgTest2's target,
-drive.py's simulation, run-all.sh's SPLIT deal, bs2's deals), the tie goes by
-class (big first), then `heat` (the cooler first), then the table's order:
-`hosts.py tie_key`, `hosts.py names --ties`. `heat` is a limit, 0 to 9, default
-0; Chopin's is 1 (its cooler), so a tie between the big hosts goes to Cinqcent.
-The table's order is unchanged and still what lists and reports keep.
+hosts the same (t2's estimates, the gate's fallback host, HoltTest2's queue
+host, ImgTest2's target, drive.py's simulation, run-all.sh's SPLIT deal, bs2's
+deals), the tie goes by class (big first), then `heat` (the cooler first), then
+the table's order: `hosts.py tie_key`, `hosts.py names --ties`. `heat` is a
+limit, 0 to 9, default 0; Chopin's is 1 and, since 2026-12-23, Cinqcent's 2
+("Heat limits" below), so a tie between the big hosts goes to Chopin. The
+table's order is unchanged and still what lists and reports keep.
+
+A change to hosts.json that reorders ties (a host's `heat` or `class`, the
+rows' order) must be on every host before a `SPLIT` round of run-all.sh starts:
+name them all in one `sync-hosts.sh` call. Each host works out its share of the
+round from its own copy of the table. While one still has the old copy, some
+steps can run on no host and others on two, with no FAIL row to say so: with
+the `heat` of 2026-12-23 on Chopin but not on Cinqcent, `SPLIT=chopin,cinqcent`
+leaves out 10 of its 20 steps (`--dry-run`, 2026-12-24).
 
 **Heat limits** (docs/design/img-speed.md F10, 2026-11-27). `hot_max` (whole
 degrees C, or null: none) makes heavy work on a host wait while sensors' Tctl
 is over it (rustic-exact-round.sh, before each job); `xz_threads` (default 4)
-is compress-images.sh's `xz -T` there. Chopin's are 95 and 2, its cooler: both
-were checks of Chopin's name in those scripts. The audit and compare scripts
-(rust-lint.sh, stock-baseline.sh, rustic-exact-round.sh) take their hosts from
-the table and pick-host, never a name of their own.
+is compress-images.sh's `xz -T` there. Chopin's are 95 and 2, for its cooler,
+faulty until its new fan of 2026-11-20: both were checks of Chopin's name in
+those scripts. Since the two swapped places in the stack (2026-11-24) Cinqcent
+is the hotter at the same load: a median Tctl of 65 C against 57 at a 5-minute
+load of 4 to 8, 76 against 62 at 8 to 16, and 91.5 at most against 81.4
+(telemetry to 2026-12-23). Hence its higher `heat`, and its `hot_max` of 95
+(2026-12-23). It keeps 4 xz threads: at a 5-minute load of 4 to 6 its median
+was 62 C and its p95 83 (Chopin's 55 and 74). On a host,
+`testvm/compare/wear-report.py --heat` says how hot each job type ran there
+(testvm/farm-monitor/README.md). The audit and compare scripts (rust-lint.sh,
+stock-baseline.sh, rustic-exact-round.sh) take their hosts from the table and
+pick-host, never a name of their own.
 
 ## Bigfoot, the arm64 host
 

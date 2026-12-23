@@ -136,7 +136,7 @@
 #   -h, --help       this text
 #
 # Environment: BKO_GIT (~/git), BKO_RUST_TOOLCHAIN (1.94.1), HOT_MAX (each
-# host's hot_max in testvm/hosts.json, Chopin's 95 and none elsewhere: heavy
+# host's hot_max in testvm/hosts.json, 95 on Chopin and Cinqcent: heavy
 # work on a host with one waits while sensors' Tctl is over it, checked
 # before each job there and on the Mac before it starts one; HOT_MAX set
 # replaces every such host's figure), RX_LINUX_BIN and

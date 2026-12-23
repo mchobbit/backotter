@@ -1,8 +1,10 @@
 """Ties (docs/design/img-speed.md F13, FD2): where a planner rates two hosts the same, the
 tie goes by class (big first), then heat (the cooler first, hosts.json's heat limit), then
-the table's order (hosts.tie_key), not by the table's order alone, so Chopin, the first row,
-no longer takes every tie.  The table's order itself is unchanged.  Each planner that broke
-a tie by the table's order (or by name) follows tie_key: drive.py's simulate, the gate's
+the table's order (hosts.tie_key), not by the table's order alone, which is itself unchanged.
+In the live table Chopin, the first row, takes every tie it is in since 2026-12-23: its heat
+is 1 and Cinqcent's 2.  In FARM_HOSTS, the table of 2026-11-28 that the planners' tests here
+read, a tie between the two goes to Cinqcent, its heat 0 there.  Each planner that broke a
+tie by the table's order (or by name) follows tie_key: drive.py's simulate, the gate's
 fallback host, ImgTest2's target, run-all.sh's SPLIT deal and bs2's deals."""
 
 import json
@@ -69,17 +71,17 @@ def cool_chopin(t):
 
 class TieKey(unittest.TestCase):
     def test_the_real_table(self):
-        """chopin's heat 1 (its faulty cooler) puts cinqcent first among the big hosts; the
-        small ones keep the table's order; the table's own order is unchanged.  The live
-        table, testvm/hosts.json (choubox out since 2026-12-13), not FARM_HOSTS."""
+        """cinqcent's heat 2 over chopin's 1 (the hotter at the same load since the two swapped
+        places in the stack, 2026-11-24) puts chopin first among the big hosts; the small ones
+        keep the table's order; the table's own order is unchanged.  The live table,
+        testvm/hosts.json (choubox out since 2026-12-13), not FARM_HOSTS."""
         t = H.load(os.path.join(TESTVM, "hosts.json"))
-        self.assertEqual(H.limit("chopin", "heat", table=t), 1)
-        self.assertEqual({h: H.limit(h, "heat", table=t) for h in H.names(table=t) if h != "chopin"},
-                         {h: 0 for h in H.names(table=t) if h != "chopin"})
+        self.assertEqual({h: H.limit(h, "heat", table=t) for h in H.names(table=t)},
+                         {h: {"chopin": 1, "cinqcent": 2}.get(h, 0) for h in H.names(table=t)})
         self.assertEqual(H.defaults(table=t), ("chopin", "cinqcent", "copland", "cage", "czerny", "clementi"))
-        self.assertEqual(H.tie_order(H.defaults(table=t), table=t), ["cinqcent", "chopin", "copland", "cage", "czerny", "clementi"])
-        self.assertEqual(H.tie_first(["chopin", "cinqcent"], table=t), "cinqcent")
-        self.assertEqual(H.tie_first(["czerny", "chopin"], table=t), "chopin", "class before heat")
+        self.assertEqual(H.tie_order(H.defaults(table=t), table=t), ["chopin", "cinqcent", "copland", "cage", "czerny", "clementi"])
+        self.assertEqual(H.tie_first(["cinqcent", "chopin"], table=t), "chopin")
+        self.assertEqual(H.tie_first(["czerny", "cinqcent"], table=t), "cinqcent", "class before heat")
         self.assertEqual(H.tie_first(["czerny", "cage"], table=t), "cage", "then the table's order")
         self.assertIsNone(H.tie_first([], table=t))
         self.assertEqual(H.tie_order(["zz", "chopin", "aa", "mac"], table=t), ["chopin", "aa", "mac", "zz"],

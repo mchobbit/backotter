@@ -27,7 +27,8 @@
 //!     untouched (`other_disk_problems`; layout.rs `leave_out_disks`).
 //!
 //! `SteamOS` has its own of both (load/steamos.rs `steamos_layout_problems`).
-//! An LV has its own note (rawvol.rs `unmounted_lv_note`).  An ESP is
+//! An LV mounted nowhere has its own note (rawvol.rs `unmounted_lv_note`);
+//! a mounted one left out of an own tree gets `unbacked_note`'s.  An ESP is
 //! left to the boot stage, which puts the boot loader back into it (an
 //! unmounted one is the rule on Proxmox, `TrueNAS` and a mirror's other
 //! ESPs); an fstab one that wasn't mounted is said by the dump.
@@ -587,10 +588,12 @@ impl Builder<'_> {
         );
     }
 
-    /// SRC, a filesystem C format makes (not an LV: `unmounted_lv_note`),
-    /// when no backup source has it: mounted nowhere when the dump was made,
-    /// or, on an own-tree system, not in the tree.  Its devices (a btrfs's
-    /// all), where it was mounted and whether it was.  None where the dump
+    /// SRC, a filesystem C format makes, when no backup source has it:
+    /// mounted nowhere when the dump was made (not an LV: that has
+    /// `unmounted_lv_note`'s note), or, on an own-tree system, not in the
+    /// tree.  Its devices (a btrfs's all), where it was mounted (with an LV
+    /// among them, where any of them was: the mount table names only one)
+    /// and whether it was.  None where the dump
     /// doesn't record what was mounted (`mounted_at`: Linux's dumps have
     /// it) or what a backup has (`backup_sources`: Sculpt's has none), nor
     /// on `SteamOS`, which says it itself.
@@ -609,11 +612,7 @@ impl Builder<'_> {
             .get("holders")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty());
-        if held
-            || d.at(&["dm", "target"]).and_then(Value::as_str) == Some("lvm")
-            || d.get("esp_image").is_some()
-            || is_esp(d)
-        {
+        if held || d.get("esp_image").is_some() || is_esp(d) {
             return None;
         }
         let mounted_at = |n: &str| -> Option<Vec<String>> {
@@ -627,7 +626,7 @@ impl Builder<'_> {
                         .collect()
                 })
         };
-        let at = mounted_at(src)?;
+        let mut at = mounted_at(src)?;
         self.layout
             .v
             .at(&["storage", "backup_sources"])
@@ -663,14 +662,62 @@ impl Builder<'_> {
         if mounted && own_tree(&self.layout.v).is_none() {
             return None;
         }
+        if !mounted && self.lv_name(src).is_some() {
+            return None;
+        }
+        if self.on_lv(&devs) {
+            at = devs
+                .iter()
+                .filter_map(|n| mounted_at(n))
+                .flatten()
+                .collect();
+        }
         Some((devs, at, mounted))
     }
 
+    /// The LV that SRC is, as VG/LV; None: it isn't one.
+    fn lv_name(&self, src: &str) -> Option<String> {
+        let d = self.layout.device(src)?;
+        let dm = |k: &str| d.at(&["dm", k]).and_then(Value::as_str);
+        (dm("target")? == "lvm").then(|| match (dm("vg"), dm("lv")) {
+            (Some(vg), Some(lv)) => format!("{vg}/{lv}"),
+            _ => src.to_string(),
+        })
+    }
+
+    /// Whether an LV is among DEVS, a filesystem's devices.
+    fn on_lv(&self, devs: &[String]) -> bool {
+        devs.iter().any(|n| self.lv_name(n).is_some())
+    }
+
+    /// Whether a `not_restored` note names one of DEVS already.
+    fn said_unbacked(&self, devs: &[String]) -> bool {
+        self.note_codes.iter().any(|n| {
+            n.code == NoteCode::NotRestored
+                && n.str_field("device")
+                    .is_some_and(|d| devs.iter().any(|x| x == d))
+        })
+    }
+
     /// A WARNING note, `not_restored`, for SRC (content C) when `unbacked`
-    /// finds no backup source has it.
+    /// finds no backup source has it.  Format comes here for each device of
+    /// a btrfs of several: a mounted one with an LV among them is said once,
+    /// the others named.
     pub(crate) fn unbacked_note(&mut self, src: &str, c: &Value) {
         let Some((devs, at, mounted)) = self.unbacked(src, c) else {
             return;
+        };
+        let once = mounted && self.on_lv(&devs);
+        if once && self.said_unbacked(&devs) {
+            return;
+        }
+        let name = |n: &str| self.lv_name(n).unwrap_or_else(|| n.to_string());
+        let shown = name(src);
+        let others: Vec<String> = devs[1..].iter().map(|n| name(n)).collect();
+        let too = if once && !others.is_empty() {
+            format!(" (on {} too)", others.join(", "))
+        } else {
+            String::new()
         };
         let ty = s(c, "type").unwrap_or_default();
         let label = s(c, "label")
@@ -716,7 +763,7 @@ impl Builder<'_> {
             self.unbacked.push(src.to_string());
         }
         let text = format!(
-            "{src}: WARNING: its {ty}{label} is made anew, EMPTY: {why}, so no backup of files has what was on it, and whatever the target holds there is erased; if it holds data, mount it and back up again (or back it up another way) before restoring onto that disk"
+            "{shown}: WARNING: its {ty}{label}{too} is made anew, EMPTY: {why}, so no backup of files has what was on it, and whatever the target holds there is erased; if it holds data, mount it and back up again (or back it up another way) before restoring onto that disk"
         );
         let mut n = Note::new(NoteCode::NotRestored, text)
             .with("device", src)

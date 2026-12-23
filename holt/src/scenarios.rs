@@ -47,6 +47,7 @@ mod mdwhole;
 mod mountviews;
 mod neon;
 mod nobara;
+mod not_in_backup;
 mod obarun;
 mod openindiana;
 mod ostree;

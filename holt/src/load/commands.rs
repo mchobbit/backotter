@@ -9819,19 +9819,15 @@ impl Builder<'_> {
                     continue;
                 }
             }
-            // A raw partition (crate::rawpart) has no filesystem until the
-            // restore stage writes its image, and is written unmounted.
-            let raw_lv = self
+            // A raw volume that comes back empty (`accepted`): its VG/LV.
+            let empty = self
                 .raw_dms()
                 .iter()
                 .find(|d| s(d, "name").as_deref() == Some(&src))
-                .and_then(super::rawvol::raw_lv);
-            if let Some(lv) = raw_lv.filter(|f| self.accepted.contains(f)) {
-                self.notes.push(format!(
-                    "fstab's {file} is on {src} ({lv}), which comes back empty (--accept-empty): not mounted for the restore; the restored fstab still names it, so make its filesystem, or take that line out, before starting the restored system"
-                ));
-                continue;
-            }
+                .and_then(super::rawvol::raw_lv)
+                .filter(|f| self.accepted.contains(f));
+            // A raw partition (crate::rawpart) has no filesystem until the
+            // restore stage writes its image, and is written unmounted.
             if self.is_raw_volume(&src) && !self.is_raw_partition(&src) {
                 // A dump from before the b1 btrfs-thin rerun's fix took a
                 // mounted btrfs as mounted nowhere (its mount's device
@@ -9845,7 +9841,10 @@ impl Builder<'_> {
                 // mounts noauto and a dd copy of it the dump activated) has
                 // nothing of the backup under FILE: the note as before.
                 // (A thin pool's own devices, which show the LV written
-                // first into the pool, are no such device.)
+                // first into the pool, are no such device.)  Asked before
+                // --accept-empty is: that says the volume may come back
+                // empty, not that what the backup has under FILE may go
+                // nowhere.
                 let at = file.trim_end_matches('/');
                 let mounted_here = |d: &str| {
                     let here = |x: &Value, k: &str| {
@@ -9883,9 +9882,20 @@ impl Builder<'_> {
                     .collect();
                 if !fell_back && !made.is_empty() {
                     let spec = s(e, "spec").unwrap_or_default();
+                    let how = if empty.is_some() {
+                        "that comes back empty (--accept-empty)"
+                    } else {
+                        "written back unmounted"
+                    };
                     self.problems.push(format!(
-                        "fstab's {file} ({spec}) is on {src}, a raw volume written back unmounted, though load makes {}, where the dump found that filesystem too: the backup's files under {file} would be restored nowhere (a dump from an older bko-holt, which didn't take a mounted btrfs as mounted; dump again)",
+                        "fstab's {file} ({spec}) is on {src}, a raw volume {how}, though load makes {}, where the dump found that filesystem too: the backup's files under {file} would be restored nowhere (a dump from an older bko-holt, which didn't take a mounted btrfs as mounted; dump again)",
                         made.join(" and ")
+                    ));
+                    continue;
+                }
+                if let Some(lv) = empty {
+                    self.notes.push(format!(
+                        "fstab's {file} is on {src} ({lv}), which comes back empty (--accept-empty): not mounted for the restore; the restored fstab still names it, so make its filesystem, or take that line out, before starting the restored system"
                     ));
                     continue;
                 }

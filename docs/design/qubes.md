@@ -758,7 +758,13 @@ references are to files and functions.
   first; a group no LV of which has extents on it (a PV of free space) or
   a ZFS pool any dump has (nothing on it, or ZFS shows nothing on its
   members), so take the PV out of the group first, or bko-holt can't
-  restore the pool. A thin
+  restore the pool. Not for a volume `--accept-empty` brings back empty,
+  the backup having no image of it: nothing is written under what load
+  makes on it then, and the files come back. But one that may be only a copy
+  of a device of that btrfs, or of that group's PV, stays refused, as load
+  would make the btrfs over both, or the group on the copy: where the dump
+  has another device with its superblock (the type and the UUID, and for a
+  btrfs the devid; `may_be_copy`), or doesn't say one of these. A thin
   snapshot of a mounted btrfs's device, idle, has its fsid and devid but
   isn't a device of it: storage.btrfs gives it an entry of its own
   (`copies_apart`: one sysfs doesn't list, mounted nowhere, with nothing
@@ -825,7 +831,10 @@ references are to files and functions.
   answers a missing one (2026-12-22): the LV is made empty, as one nothing read
   is, and it is refused for an image that is there; one stage alone that
   neither wipes, makes nor fills the LV (`--only format`, `mount`, `boot`,
-  `close`) takes it without having looked. Snapshots of an LV that
+  `close`) takes it without having looked. It doesn't answer an fstab line
+  that names the LV where load makes that filesystem on another device and
+  the dump found it there: the backup's files under it would be restored
+  nowhere (`mount`). Snapshots of an LV that
   comes back empty share nothing through it any more: the plan adds what all
   but the largest of them had mapped to the pool's use (at most what all that
   stay had mapped), and refuses a pool that can't hold it (`pool_unshared`).

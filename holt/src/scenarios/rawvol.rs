@@ -2191,6 +2191,8 @@ fn a_btrfs_on_a_mounted_thin_origin_keeps_its_snapshot_raw() {
 /// took the snapshot (dump again).  With the btrfs as the thin pool's
 /// first write, the pool's own devices, which show its superblock, are
 /// none of the devices the UUID names, in the dump or in load's refusal.
+/// It is refused the same where the backup hasn't the snapshot's image and
+/// --accept-empty names it.
 #[test]
 fn fstab_names_the_mounted_btrfs_not_its_raw_thin_snapshot() {
     for pool_first in [false, true] {
@@ -2269,6 +2271,19 @@ fn fstab_names_the_mounted_btrfs_not_its_raw_thin_snapshot() {
             "fstab's /srv (UUID={BTRFS_FSID}) is on {sn}, a raw volume written back unmounted, though load makes {o}, where the dump found that filesystem too: the backup's files under /srv would be restored nowhere (a dump from an older bko-holt, which didn't take a mounted btrfs as mounted; dump again)"
         );
         assert!(p.iter().any(|x| **x == *want), "{pool_first}: {p:#?}");
+        let p = accepted_plan(&older, "vm-fedora-44-xfce-private", false);
+        let want = want.replace(
+            "written back unmounted",
+            "that comes back empty (--accept-empty)",
+        );
+        assert_eq!(raw_refusals(&p), [want], "{pool_first}");
+        assert!(
+            !p.notes
+                .iter()
+                .any(|n| n.text.contains("not mounted for the restore")),
+            "{pool_first}: {:#?}",
+            p.notes
+        );
 
         // An older dump whose pick was the visible pool LV (udev's link
         // can point there, as the btrfs was the pool's first write): a
@@ -2359,6 +2374,15 @@ fn an_unmounted_filesystem_with_a_raw_clone_keeps_the_note() {
             "fstab's /data is on {b}, a raw volume: written from its image by the restore stage, not mounted for the restore"
         );
         assert!(p.notes.iter().any(|n| **n == *note), "{fs}: {:#?}", p.notes);
+
+        // --accept-empty for the clone, whose image the backup hasn't: the
+        // btrfs isn't made over it as well (its devid is `data`'s).
+        let p = accepted_plan(&loadable(&v), databak, false);
+        let refused = format!(
+            "qubes_dom0/{databak} is a raw volume (a thin snapshot of qubes_dom0/{databak}-1794670300-back) that comes back empty (--accept-empty), but load makes the btrfs {uuid} over {b}, {d} on it, and the dump doesn't tell whether it is a device of that or only a copy of one (a snapshot has the same superblock): dump again with that btrfs mounted"
+        );
+        let want: &[String] = if fs == "btrfs" { &[refused] } else { &[] };
+        assert_eq!(raw_refusals(&p), want, "{fs}");
     }
 }
 
@@ -2822,6 +2846,205 @@ fn reformat_takes_a_thin_origins_btrfs_as_load_makes_it() {
             r.problems
         );
     }
+}
+
+/// The plan of V with --accept-empty for raw LV LV of qubes_dom0, whose
+/// image the backup has only where STORED.
+fn accepted_plan(v: &Value, lv: &str, stored: bool) -> crate::load::plan::Planned {
+    let full = format!("qubes_dom0/{lv}");
+    let mut have = images(v);
+    have.retain(|(f, _)| stored || *f != crate::qubes::image_path("qubes_dom0", lv));
+    let (_t, sys) = rescue_with("scn-raw-one-accepted", true, None, Some(&rustic_ls(&have)));
+    let a = [&VDB[..], &REPO, &["--accept-empty", &full]].concat();
+    crate::load::plan::check(&Layout::from_json(v.clone()).unwrap(), &opts(&a), &sys)
+}
+
+/// P's problems about a raw volume.
+fn raw_refusals(p: &crate::load::plan::Planned) -> Vec<String> {
+    p.problems
+        .iter()
+        .filter(|x| x.text.contains("raw volume") || x.code == ProblemCode::RawImageMissing)
+        .map(|x| x.text.clone())
+        .collect()
+}
+
+/// `an_old_dump_with_a_raw_lv_under_open_luks_is_refused`'s, but the backup
+/// hasn't the raw LV's image (an older stick left it out) and --accept-empty
+/// names it: no image is written under what load makes on it, so that is
+/// made, and the files backed up through it go back into it.  With the image
+/// there it stays refused.  So does an LV that may be only a copy of the
+/// device the btrfs or the volume group is really on.
+#[test]
+fn an_accepted_raw_lv_gets_what_load_makes_on_it() {
+    let origin = "vm-sys-net-private-1794670300-back";
+    let dev = dm_of(origin);
+    let (t, r) = luks_open_on(origin, true);
+    let v = loadable(&run(&t, true, r));
+    let at = |v: &Value, d: &str| {
+        let dms = arr(v, &["storage", "dm_devices"]);
+        dms.iter()
+            .position(|x| s(x, &["name"]) == d)
+            .unwrap()
+            .to_string()
+    };
+    let put_dm = |v: &mut Value, d: &str, k: &str, x: Value| {
+        let i = at(v, d);
+        set_in(v, &["storage", "dm_devices", &i, k], x);
+    };
+    // As the dump made it before `stacked_in_use`: the origin raw too.
+    let image = crate::qubes::image_path("qubes_dom0", origin);
+    let mut old = v.clone();
+    put_dm(
+        &mut old,
+        &dev,
+        "raw_volume",
+        crate::json::parse(&format!(
+            r#"{{"image": "{image}", "why": "the origin of thin snapshots"}}"#
+        ))
+        .unwrap(),
+    );
+    let on = |what: &str| {
+        format!(
+            "qubes_dom0/{origin} is a raw volume (the origin of thin snapshots), but load makes {what} on it: its image would be written under that while it is open, and what comes back is neither "
+        )
+    };
+    // Its image is there: refused, --accept-empty or not.
+    let luks = on("the LUKS container it had open as data (dm-60)");
+    let p = accepted_plan(&old, origin, true);
+    assert!(
+        raw_refusals(&p).iter().any(|x| x.starts_with(&luks)),
+        "{:#?}",
+        p.problems
+    );
+    // It isn't: the plan of the dump that didn't take the LV raw, step by
+    // step.
+    let steps = |p: &crate::load::plan::Planned| -> Vec<Vec<String>> {
+        let writing = Stage::WRITING.into_iter();
+        writing
+            .flat_map(|st| p.built.stage(st))
+            .map(|c| c.argv.clone())
+            .filter(|a| !a.is_empty())
+            .collect()
+    };
+    let p = accepted_plan(&old, origin, false);
+    assert_eq!(raw_refusals(&p), [""; 0]);
+    let (_t, sys) = rescue(&v, "scn-raw-not-raw", true, None);
+    let a = [&VDB[..], &REPO].concat();
+    let new = crate::load::plan::check(&Layout::from_json(v.clone()).unwrap(), &opts(&a), &sys);
+    assert_eq!(steps(&p), steps(&new));
+    let mounted =
+        |x: &Vec<String>| x[0] == "mount" && x.last().is_some_and(|l| l == "/mnt/bko-target/data");
+    assert!(steps(&p).iter().any(mounted), "{:#?}", steps(&p));
+
+    // Without the container, and with SECTION (at PATH) in its place.
+    let mut base = old.clone();
+    let mut dms = arr(&base, &["storage", "dm_devices"]).clone();
+    dms.retain(|d| s(d, &["name"]) != "dm-60");
+    set_in(&mut base, &["storage", "dm_devices"], Value::Arr(dms));
+    let root = s(dm(&v, "root"), &["name"]).to_string();
+    let with = |path: &[&str], section: &str| {
+        let mut x = base.clone();
+        set_in(&mut x, path, crate::json::parse(section).unwrap());
+        x
+    };
+    // Refused by WHAT with the image, and not without.
+    let goes_on = |x: &Value, what: &str| {
+        let kept = raw_refusals(&accepted_plan(x, origin, true));
+        assert!(kept.iter().any(|x| x.starts_with(&on(what))), "{kept:#?}");
+        assert_eq!(
+            raw_refusals(&accepted_plan(x, origin, false)),
+            [""; 0],
+            "{what}"
+        );
+    };
+    goes_on(
+        &with(
+            &["storage", "md_arrays"],
+            &format!(r#"[{{"name": "md9", "md": {{"members": [{{"device": "{dev}"}}]}}}}]"#),
+        ),
+        "md array md9",
+    );
+    goes_on(
+        &with(
+            &["storage", "zfs", "pools_from_labels"],
+            &format!(r#"[{{"name": "tank", "member_devices": ["{dev}", "{root}"]}}]"#),
+        ),
+        "ZFS pool tank",
+    );
+
+    // A btrfs over it and dom0's root: a device of it by its devid, and so
+    // made on both; the devid of the root's, or none, may be a copy's.
+    let super_of = |uuid: &str, devid: &str| {
+        crate::json::parse(&format!(
+            r#"{{"type": "btrfs", "uuid": "{uuid}", "sector_size": 4096, "node_size": 16384, "checksum": "crc32c", "features": [], "compat_ro_features": [], "num_devices": 2, "device": {{{devid}}}}}"#
+        ))
+        .unwrap()
+    };
+    let node = |d: &str| {
+        let x = dm_entry(&v, d);
+        s(x, &["dm", "mapper_path"]).to_string()
+    };
+    for mounted in [false, true] {
+        let fs = with(
+            &["storage", "btrfs"],
+            &format!(r#"[{{"uuid": "b7", "devices": ["{dev}", "{root}"], "mounted": {mounted}}}]"#),
+        );
+        let what = format!("the btrfs b7 over {dev}, {root}");
+        for (own, copy) in [("\"devid\": 2", false), ("\"devid\": 1", true), ("", true)] {
+            let mut x = fs.clone();
+            put_dm(&mut x, &root, "content", super_of("b7", "\"devid\": 1"));
+            put_dm(&mut x, &dev, "content", super_of("b7", own));
+            if !copy {
+                goes_on(&x, &what);
+                let made = steps(&accepted_plan(&x, origin, false));
+                let mkfs: Vec<_> = made.iter().filter(|a| a[0] == "mkfs.btrfs").collect();
+                assert!(
+                    mkfs.len() == 1
+                        && mkfs[0].contains(&node(&dev))
+                        && mkfs[0].contains(&node(&root)),
+                    "{mkfs:#?}"
+                );
+                continue;
+            }
+            assert_eq!(
+                raw_refusals(&accepted_plan(&x, origin, false)),
+                [format!(
+                    "qubes_dom0/{origin} is a raw volume (the origin of thin snapshots) that comes back empty (--accept-empty), but load makes {what} on it, and the dump doesn't tell whether it is a device of that or only a copy of one (a snapshot has the same superblock): dump again with that btrfs mounted"
+                )],
+                "{mounted} {own}"
+            );
+        }
+    }
+
+    // A volume group on it: a group LV active on it names it by itself.
+    // One with none is on it only by the PV's label, which a snapshot of
+    // the PV has too.
+    let snap = "vm-sys-net-private";
+    let mut vgs = arr(&base, &["storage", "lvm", "volume_groups"]).clone();
+    vgs.push(crate::json::parse(&format!(r#"{{"name": "g2", "id": "g2", "extent_size_bytes": 4194304, "status": [], "flags": [], "physical_volumes": [{{"name": "pv0", "id": "h", "device": "{dev}", "status": ["ALLOCATABLE"]}}, {{"name": "pv1", "id": "i", "device": "{root}", "status": ["ALLOCATABLE"]}}], "logical_volumes": [{{"name": "data", "id": "data", "status": ["VISIBLE"], "segments": [{{"start_extent": 0, "extent_count": 4, "type": "striped", "stripe_count": 1, "stripes": ["pv0", 0]}}]}}]}}"#)).unwrap());
+    let mut group = base.clone();
+    set_at(
+        &mut group,
+        &["storage", "lvm", "volume_groups"],
+        Value::Arr(vgs),
+    );
+    let pv = |id: &str| {
+        crate::json::parse(&format!(r#"{{"type": "LVM2_member", "uuid": "{id}"}}"#)).unwrap()
+    };
+    put_dm(&mut group, &dev, "content", pv("h"));
+    goes_on(&group, "volume group g2");
+    let mut copied = group.clone();
+    put_dm(&mut copied, &dm_of(snap), "content", pv("h"));
+    assert_eq!(
+        raw_refusals(&accepted_plan(&copied, origin, false)),
+        [format!(
+            "qubes_dom0/{origin} is a raw volume (the origin of thin snapshots) that comes back empty (--accept-empty), but load makes volume group g2 on it, and the dump doesn't tell whether it is a device of that or only a copy of one (a snapshot has the same superblock): dump again once the copy is removed"
+        )]
+    );
+    let mut dms = arr(&copied, &["storage", "dm_devices"]).clone();
+    dms.push(crate::json::parse(&format!(r#"{{"name": "dm-74", "kind": "dm", "size_bytes": 16777216, "slaves": ["{dev}"], "holders": [], "partitions": [], "dm": {{"dm_name": "g2-data", "target": "lvm", "vg": "g2", "lv": "data"}}, "content": null}}"#)).unwrap());
+    set_in(&mut copied, &["storage", "dm_devices"], Value::Arr(dms));
+    goes_on(&copied, "volume group g2");
 }
 
 /// immutable-1, load: a dump from before took the origin under the open

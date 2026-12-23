@@ -1488,6 +1488,31 @@ impl Builder<'_> {
         out
     }
 
+    /// Whether SRC may be only a copy of another device the dump has (a thin
+    /// snapshot, a clone): one with its superblock, by type and UUID, and by
+    /// devid for a btrfs, whose devices all have its UUID.  So too where
+    /// the dump doesn't say one of these.  Not by a layer LVM has under or
+    /// over an LV (a pool's data, a raid1's image), which shows the LV's.
+    fn may_be_copy(&self, src: &str) -> bool {
+        let id = |d: &Value| {
+            let c = d.get("content")?;
+            let ty = s(c, "type")?;
+            let devid = c.at(&["device", "devid"]).and_then(Value::as_u64);
+            (ty != "btrfs" || devid.is_some()).then_some((ty, s(c, "uuid")?, devid))
+        };
+        let Some(own) = self.layout.device(src).and_then(id) else {
+            return true;
+        };
+        super::layout::all_devices(&self.layout.v).any(|d| {
+            let n = s(d, "name").unwrap_or_default();
+            n != src
+                && id(d).as_ref() == Some(&own)
+                && d.at(&["dm", "lv_layer"]).is_none_or(Value::is_null)
+                && !self.sits_on(src, &n, 0)
+                && !self.sits_on(&n, src, 0)
+        })
+    }
+
     /// Why a dump took SRC raw though volume group VG (named G) has it as
     /// a PV: only an active LV of the group on SRC is a holder a dump
     /// sees, so only that makes it a dump from before `stacked_in_use`.
@@ -1552,6 +1577,12 @@ impl Builder<'_> {
     /// whose LVs on it were inactive needs them activating before the dump,
     /// a btrfs nothing mounted mounting; a group with no LV on it (a PV of
     /// free space) or a ZFS pool any dump has.
+    ///
+    /// Not a volume that comes back empty (`accepted`): no image is written
+    /// to it, so what load makes on it stays, with the backup's files.  But
+    /// one that may be only a copy (`may_be_copy`) of a device of the btrfs,
+    /// or of the group's PV, stays refused: load would make the btrfs over
+    /// both, or the group on the copy.
     pub(crate) fn raw_stack_problems(&mut self) {
         let mut problems = Vec::new();
         for d in self.raw_dms() {
@@ -1566,7 +1597,23 @@ impl Builder<'_> {
                 .at(&["raw_volume", "why"])
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            let empty = self.accepted.contains(&format!("{vg}/{lv}"));
             for (what, under) in self.made_on_raw(&name) {
+                if empty {
+                    let fix = match under {
+                        RawUnder::OlderBtrfs | RawUnder::Unmounted => "with that btrfs mounted",
+                        RawUnder::Inactive(..) | RawUnder::Unused(_) => "once the copy is removed",
+                        // The kernel names the device a container or an
+                        // active LV is on, and a pool's vdev tree its own.
+                        RawUnder::Older | RawUnder::Zfs => continue,
+                    };
+                    if self.may_be_copy(&name) {
+                        problems.push(format!(
+                            "{vg}/{lv} is a raw volume ({why}) that comes back empty (--accept-empty), but load makes {what} on it, and the dump doesn't tell whether it is a device of that or only a copy of one (a snapshot has the same superblock): dump again {fix}"
+                        ));
+                    }
+                    continue;
+                }
                 let fix = match under {
                     RawUnder::Older => "(a dump from an older bko-holt, which didn't count what was open on an LV as using it; dump again)".to_string(),
                     RawUnder::OlderBtrfs => "(a dump from an older bko-holt, which didn't count a device of a mounted btrfs as using it, nor tell a thin snapshot of one from a device of it; dump again)".to_string(),

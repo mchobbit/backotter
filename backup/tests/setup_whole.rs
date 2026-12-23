@@ -346,14 +346,13 @@ impl SetupHost for Test {
     }
 }
 
-/// `run::run`, one at a time: `status` tells which run is going on by the
-/// `run.log` its process has open, and these tests are all one process.
-fn a_run(t: &mut Test, o: Options, rep: &mut Report) -> Result<usize, Stop> {
+/// The turn of a test that makes a run, kept until its `Report` is dropped:
+/// `status` tells which run is going on by the `run.log` its process has
+/// open, a `Report` keeps its run's open, and these tests are one process.
+fn turn() -> std::sync::MutexGuard<'static, ()> {
     static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _one = ONE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    run::run(t, &o, rep)
+    ONE.lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn answers(tp: &Path, name: &str, extra: &str) -> PathBuf {
@@ -743,10 +742,11 @@ fn whole_setup() {
     );
 
     // A run with what setup wrote.
+    let _turn = turn();
     let mut rep = Report::default();
-    let r = a_run(
+    let r = run::run(
         &mut t,
-        Options {
+        &Options {
             dry_run: false,
             no_stick: false,
         },
@@ -1065,9 +1065,9 @@ fn a_partition_on_the_system_disk_left_out() {
         }]
     );
     let mut rep = Report::default();
-    let r = a_run(
+    let r = run::run(
         &mut t,
-        Options {
+        &Options {
             dry_run: true,
             no_stick: true,
         },
@@ -1344,12 +1344,13 @@ fn whole_setup_with_a_rest_login() {
     // A run, its read-back through bko-holt and its stick included; a
     // check; status.
     t.stick = Some(Fixture::with_stick("sdc", StickKind::Usb));
+    let _turn = turn();
     let mut rep = Report::default();
     let o = Options {
         dry_run: false,
         no_stick: false,
     };
-    let r = a_run(&mut t, o, &mut rep);
+    let r = run::run(&mut t, &o, &mut rep);
     assert_eq!(
         run::decide::exit_of(&r),
         Exit::Checked,
@@ -1563,10 +1564,11 @@ fn a_layout_load_would_refuse() {
     set_up(&mut t, &file, false).0.unwrap();
     t.layout = bad;
     write(&t.tree.join("data/a"), b"a file on it\n");
+    let _turn = turn();
     let mut rep = Report::default();
-    let r = a_run(
+    let r = run::run(
         &mut t,
-        Options {
+        &Options {
             dry_run: false,
             no_stick: true,
         },

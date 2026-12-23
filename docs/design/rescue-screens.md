@@ -1806,7 +1806,9 @@ reverse-video space: the bar is reverse-video spaces in every profile
   `failed`, or `end` with any other exit, goes to Failure.  If bko-rescue
   restarts, it finds load still running and carries on here; a run it
   only followed goes to Done when it was the restore's last ("10d. A
-  followed step's end").
+  followed step's end").  While the bko-rescue that started the restore is
+  still open, this one only looks on ("10e. A restore another bko-rescue
+  still runs").
 - A dry run keeps its title ("What restoring lovelace would do"); each
   stage shows `[~]` and "would run N commands" once through.  Since
   holt-json.md's open question 5 (built 2026-12-09) its restore stage's
@@ -1966,7 +1968,7 @@ reverse-video space: the bar is reverse-video spaces in every profile
 - A followed restore (one an earlier bko-rescue started) can't be tried
   again from here, its arguments were the other's: the text says to start
   again from the first screen, and < First screen >, in < Try again >'s
-  place, goes there.
+  place, goes there.  (While that bko-rescue is open: 10e.)
 - No Back.
 
 ## 10d. A followed step's end
@@ -2019,6 +2021,90 @@ after partitioning".)
   `status` finds.
 - No < Restart > and no < Power off >: bko-holt's records of this restore
   are in memory.  No Back, and no log is saved, as the restore isn't over.
+
+## 10e. A restore another bko-rescue still runs
+
+```text
+ BackOtter rescue                                                        Restore
+
+  ┌─────────────────────────── Restoring lovelace ───────────────────────────┐
+  │                                                                          │
+  │   [x] Make partitions                                                    │
+  │   [x] Set up encryption                                                  │
+  │   [-] Make filesystems          nothing to do                            │
+  │   [x] Ready the filesystems                                              │
+  │   [x] Copy your files back      21 min                                   │
+  │   [ ] Make it bootable                                                   │
+  │   [ ] Finish                                                             │
+  │                                                                          │
+  │ Now: waiting for the next step.  The bko-rescue that runs this restore   │
+  │ starts it, and may be waiting for you there (pid 411).  If you can't get │
+  │ to it, end it from the shell here:                                       │
+  │   kill 411                                                               │
+  │                                                                          │
+  │                                                                          │
+  │                                                                     0:00 │
+  │                                                                          │
+  │                    < Leave bko-rescue >    < Shell >                     │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+ Tab: buttons | Enter: press | s: shell
+```
+
+- A bko-rescue started while another is open (on another console, over
+  SSH) and has a run going, or one still to start, only looks on.  Its
+  first screen is "A restore is still running": "A restore of
+  debian13-stack is open in another bko-rescue on this computer (pid 411).
+  Follow it shows its steps here too, and changes nothing there.", with
+  < Follow it > and < Shell >.
+- `run.json` names the bko-rescue that wrote it (`owner`: its pid and, on
+  Linux, its start time, so that a pid used again isn't taken for it); an
+  older one's is known by the pid in its session's name.  With no start
+  time to compare, any process of that pid counts as it: nothing an open
+  one needs is wiped on a doubt.
+- While it is open, nothing of its session is wiped here, not even at
+  `keys_done` (it does that itself): the password, the key files and the
+  layout are what its next run reads.  That run is followed by itself.
+  When none has started after a second or so the screen above comes, and
+  stays until one does.
+- The restore's end while it is open: Done as below, and a step's end
+  ("That was one step of the restore, and not the last.  The next one
+  didn't start."), have only < Leave bko-rescue > and < Shell >.  Failure
+  has < Help >, < Shell >, < Report > and < Leave bko-rescue >.  Restart,
+  Power off, Go on, Try again and the log are the other one's.  Leave
+  ends this bko-rescue only.
+- Once it is gone, and no run it started goes on, its session's files are
+  wiped and the usual end screens come: Done, 10b with < First screen >,
+  10d with < Go on >.  Whether it is gone is looked at when a run ends,
+  while the next one is waited for, and after a Shell: `kill 411` there
+  ends one that can't be got to (an SSH session that hangs, say).
+
+```text
+ BackOtter rescue                                                           Done
+
+
+
+
+  ┌─────────────────────── debian13-stack is restored ───────────────────────┐
+  │                                                                          │
+  │   [x] Make partitions           [x] Set up encryption                    │
+  │   [-] Make filesystems          [x] Ready the filesystems                │
+  │   [x] Copy your files back      [x] Make it bootable                     │
+  │   [x] Finish                                       in 0 s                │
+  │                                                                          │
+  │ The bko-rescue that ran this restore is still open (pid 411): restart    │
+  │ from there.  If you can't get to it, end it from the shell here:         │
+  │   kill 411                                                               │
+  │                                                                          │
+  │                    < Leave bko-rescue >    < Shell >                     │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+
+
+
+
+ Tab: buttons | Enter: press | s: shell
+```
 
 ## Problems and their help
 

@@ -202,6 +202,23 @@ fn a_followed_step_under_the_pipe_leads_to_the_first_screen() {
 }
 
 #[test]
+fn an_open_bko_rescues_runs_followed_under_the_pipe() {
+    // Its next run comes after a while of waiting, the restore's last.
+    let make = || {
+        let t = restore_t("app-rec-goon", false);
+        let d = follow::open(&t, 4, &["restore"], &follow::left(1));
+        follow::after(&t, 9, move |seen| follow::run_of(&d, 5, 6401, &["close"], &format!(r#","steps_left":0,"done":["restore"],"skipped":[]{}"#, follow::OWNER), seen));
+        t
+    };
+    // The wait ends by itself, and so does the run.
+    let (asked, e) = both(make, follow::followed(&[P, P, B(crate::app::restore::B_LEAVE)]));
+    assert_eq!(e, Exit::Done(0));
+    let (kind, title) = asked.last().unwrap();
+    assert_eq!((kind.as_str(), title.as_str()), ("message", "debian13-stack is restored"));
+    assert_eq!(asked.iter().filter(|(k, x)| k == "progress" && x == "Restoring debian13-stack").count(), 2, "the wait and the last run: {asked:?}");
+}
+
+#[test]
 fn a_shell_under_the_pipe_is_the_guis_notice_then_the_same_step() {
     // Machine's Shell: the notice, then Machine again.
     let mut t = tt("stick-three", "lovelace");

@@ -1,15 +1,15 @@
 //! A restore an earlier bko-rescue started, followed from its run.json
 //! (restore.rs, `earlier_run`; rescue-screens.md, "9. Restore").
 
-use super::super::restore::{B_FIRST, B_FOLLOW};
+use super::super::restore::{B_FIRST, B_FOLLOW, B_LEAVE, B_LOG};
 use super::*;
 
 /// bko-holt's events for a run of STAGES, each through, as it writes
-/// them: `start` first, `end` last.
-fn events_of(stages: &[&str]) -> Vec<String> {
+/// them: `start` first (of process PID), `end` last.
+fn events_of(stages: &[&str], pid: u32) -> Vec<String> {
     let names: Vec<String> = stages.iter().map(|x| format!("{x:?}")).collect();
     let mut v = vec![format!(
-        r#"{{"event":"start","format":"bko-holt-events","schema":1,"version":"0.2.6","pid":6393,"commit":true,"dry_run":false,"stages":[{}],"log":"/run/bko-holt/log/load.log","layout":{{"hostname":"debian13-stack"}}}}"#,
+        r#"{{"event":"start","format":"bko-holt-events","schema":1,"version":"0.2.6","pid":{pid},"commit":true,"dry_run":false,"stages":[{}],"log":"/run/bko-holt/log/load.log","layout":{{"hostname":"debian13-stack"}}}}"#,
         names.join(",")
     )];
     for x in stages {
@@ -26,21 +26,34 @@ fn events_of(stages: &[&str]) -> Vec<String> {
 pub(super) fn earlier(t: &T, n: usize, stages: &[&str], more: &str) -> PathBuf {
     let d = t.base.0.join("s-411-0");
     fs::DirBuilder::new().mode(0o700).create(&d).unwrap();
-    let mut lines = events_of(stages);
-    let end = lines.pop().unwrap();
-    for (f, text) in [(format!("events-{n}"), lines.join("\n") + "\n"), (format!("stderr-{n}"), String::new()), ("password".into(), "correct horse".into()), ("k0".into(), "for md1".into())] {
+    for (f, text) in [("password", "correct horse"), ("k0", "for md1")] {
         fs::write(d.join(f), text).unwrap();
     }
+    run_of(&d, n, 6393, stages, more, &t.seen);
+    d
+}
+
+/// Session D's N-th load, PID, a run of STAGES, started: its events but
+/// the `end` still to come, and run.json.
+pub(super) fn run_of(d: &Path, n: usize, pid: u32, stages: &[&str], more: &str, seen: &RefCell<Seen>) {
+    let mut lines = events_of(stages, pid);
+    let end = lines.pop().unwrap();
+    fs::write(d.join(format!("events-{n}")), lines.join("\n") + "\n").unwrap();
+    fs::write(d.join(format!("stderr-{n}")), "").unwrap();
+    run_json_of(d, n, pid, more);
+    let mut seen = seen.borrow_mut();
+    seen.procs.push((pid, Some("90210")));
+    seen.to_come = vec![end];
+}
+
+/// run.json of session D's N-th load, PID, with the fields MORE.
+fn run_json_of(d: &Path, n: usize, pid: u32, more: &str) {
     let at = d.display();
     fs::write(
-        t.base.0.join("run.json"),
-        format!(r#"{{"format":"bko-rescue-run","session":"{at}","events":"{at}/events-{n}","stderr":"{at}/stderr-{n}","pid":6393,"host":"debian13-stack","install_id":""{more}}}"#),
+        d.with_file_name("run.json"),
+        format!(r#"{{"format":"bko-rescue-run","session":"{at}","events":"{at}/events-{n}","stderr":"{at}/stderr-{n}","pid":{pid},"host":"debian13-stack","install_id":""{more}}}"#),
     )
     .unwrap();
-    let mut seen = t.seen.borrow_mut();
-    seen.procs.push((6393, Some("90210")));
-    seen.to_come = vec![end];
-    d
 }
 
 /// run.json's fields after a run with N to come, partition and assemble
@@ -191,4 +204,297 @@ fn plain_mode_says_a_followed_step_isnt_the_restore() {
     let out = pl.into_line().out;
     assert!(out.contains("debian13-stack isn't restored yet") && !out.contains("is restored\n"), "{out}");
     assert!(out.contains("[x] Copy your files back: done in") && out.contains("g) go on") && out.contains("Which machine is this?"), "{out}");
+}
+
+// ---- Its bko-rescue still open (QA 4) ----
+
+/// run.json's `owner`, the bko-rescue of `earlier`'s session.
+pub(super) const OWNER: &str = r#","owner":{"pid":411,"start":"90100"}"#;
+
+/// `earlier`, its bko-rescue still open.
+pub(super) fn open(t: &T, n: usize, stages: &[&str], more: &str) -> PathBuf {
+    let d = earlier(t, n, stages, &format!("{more}{OWNER}"));
+    t.seen.borrow_mut().procs.push((411, Some("90100")));
+    d
+}
+
+/// Process PID ended.
+fn gone(seen: &RefCell<Seen>, pid: u32) {
+    seen.borrow_mut().procs.retain(|(p, _)| *p != pid);
+}
+
+/// Nothing happens for N looks at run.json, then WHAT.
+pub(super) fn after(t: &T, n: usize, what: impl FnOnce(&RefCell<Seen>) + 'static) {
+    let mut seen = t.seen.borrow_mut();
+    seen.on_look.extend((0..n).map(|_| -> OnLook { Box::new(|_| {}) }));
+    seen.on_look.push_back(Box::new(what));
+}
+
+/// The session's files as its own bko-rescue needs them for its next run.
+fn untouched(d: &Path, what: &str) {
+    for (f, text) in [("password", "correct horse"), ("k0", "for md1")] {
+        assert_eq!(fs::read_to_string(d.join(f)).ok().as_deref(), Some(text), "{what}: {f}");
+    }
+    assert!(d.with_file_name("run.json").exists(), "{what}: run.json");
+}
+
+#[test]
+fn an_open_bko_rescues_files_are_left_alone() {
+    // Another bko-rescue follows a restore whose own is still open and has
+    // steps to come (QA 4: the first one's password, key files and layout
+    // went at the end of the step it followed, right before its next).
+    let mut t = restore_t("app-rec-goon", false);
+    let d = open(&t, 2, &["partition"], &left(2));
+    let mut ui = Shots::new(followed(&[Reply::Quit]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    untouched(&d, "a step followed to its end");
+    assert_eq!(ui.titles(), ["A restore is still running"], "no end screen: its next step is waited for");
+    assert!(ui.flat("A restore is still running", 0).contains("open in another bko-rescue on this computer (pid 411)."));
+    // Started between two of its steps, nothing followed.
+    let mut t = restore_t("app-rec-goon", false);
+    let d = open(&t, 2, &["partition"], &left(2));
+    fs::write(d.join("events-2"), events_of(&["partition"], 6393).join("\n") + "\n").unwrap();
+    gone(&t.seen, 6393);
+    let mut ui = Shots::new(script(&[&[P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    untouched(&d, "a start between two steps");
+    assert_eq!(ui.titles(), ["A restore is still running"]);
+    // The last step, a whole restore, a failure: its bko-rescue has still
+    // to save the log, or may try again.
+    let last = r#","steps_left":0,"done":["partition","assemble","mount","restore","boot"],"skipped":["format"]"#.to_string();
+    for (stages, more, fails) in [(&["close"][..], last, false), (&super::super::plan::STAGES[..], left(0), false), (&["boot"][..], left(1), true)] {
+        let mut t = restore_t("app-rec-goon", false);
+        let d = open(&t, 2, stages, &more);
+        if fails {
+            t.seen.borrow_mut().to_come = vec![r#"{"event":"end","exit":1,"stopped":false,"secs":2.0}"#.into()];
+        }
+        let mut ui = Shots::new(followed(&[B(B_LEAVE)]));
+        assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+        ui.done();
+        untouched(&d, &format!("{stages:?} fails: {fails}"));
+        // The log is the other one's to save.
+        assert!(!t.base.0.join("restore-logs").exists());
+        let title = if fails { "Problem: the restore stopped before its first stage" } else { "debian13-stack is restored" };
+        let s = ui.flat(&ui.titles()[1], 0);
+        assert!(fails || ui.titles()[1] == title, "{:?}", ui.titles());
+        assert!(s.contains(if fails { "is still open (pid 411): go on there." } else { "is still open (pid 411): restart from there." }) && s.contains("kill 411"), "{s}");
+        for b in ["< Restart >", "< Power off >", "< First screen >", "< Try again >"] {
+            assert!(!s.contains(b), "{b}: {s}");
+        }
+        assert!(s.contains("< Leave bko-rescue >") && s.contains("< Shell >"), "{s}");
+        if stages == ["close"] {
+            ui.golden(title, 0, "done-elsewhere");
+        }
+    }
+}
+
+#[test]
+fn secrets_at_keys_done_are_an_open_bko_rescues_to_wipe() {
+    // A followed boot stage's keys_done: while its bko-rescue is open the
+    // secrets are that one's to wipe.  Once it is gone they go here, at
+    // the next look, not only at the run's end.
+    let mut t = restore_t("app-rec-goon", false);
+    let d = open(&t, 2, &["boot"], &left(1));
+    let mut lines = events_of(&["boot"], 6393);
+    let (end, done) = (lines.pop().unwrap(), lines.pop().unwrap());
+    fs::write(d.join("events-2"), lines.join("\n") + "\n").unwrap();
+    // `!gone 1`, no process: where a look ends.
+    t.seen.borrow_mut().to_come = vec![r#"{"event":"keys_done","stage":"boot","n":2}"#.into(), "!gone 1".into(), "!gone 411".into(), "!gone 1".into(), done, end];
+    // Each look at the progress screen is one read: the log opened after
+    // the first and the second.
+    let mut ui = Shots::new(script(&[&[P, B(B_FOLLOW), B(B_LOG), Reply::Shell]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Shell);
+    untouched(&d, "keys_done, its bko-rescue open");
+    let mut ui = Shots::new(script(&[&[B(B_LOG), Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert!(!d.join("password").exists() && !d.join("k0").exists(), "gone with its bko-rescue");
+    assert!(d.join("events-2").exists() && d.with_file_name("run.json").exists(), "the run goes on");
+}
+
+#[test]
+fn its_next_runs_are_followed_too() {
+    // The copy, then boot and close, each a run its own bko-rescue starts:
+    // all shown here with nothing pressed, and Done after the last.
+    let mut t = restore_t("app-rec-goon", false);
+    let d = open(&t, 4, &["restore"], &left(2));
+    let (d5, d6) = (d.clone(), d.clone());
+    let more = |n: u64, done: &str| format!(r#","steps_left":{n},"done":[{done}],"skipped":["format"]{OWNER}"#);
+    let (boot, close) = (more(1, r#""partition","assemble","mount","restore""#), more(0, r#""partition","assemble","mount","restore","boot""#));
+    // Looks: the start's, two after the copy, one after boot.
+    after(&t, 2, move |seen| run_of(&d5, 5, 6401, &["boot"], &boot, seen));
+    after(&t, 0, |_| {});
+    // Try again there names its files from 1 again: the pid tells its run
+    // from the one before.
+    after(&t, 0, move |seen| run_of(&d6, 5, 6402, &["close"], &close, seen));
+    let mut ui = Shots::new(followed(&[P, P, Reply::Quit]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), ["A restore is still running", "debian13-stack is restored"]);
+    let s = ui.text("debian13-stack is restored", 0);
+    assert!(s.contains("[-] Make filesystems") && s.matches("[x]").count() == 6, "{s}");
+    untouched(&d, "followed to the end");
+}
+
+#[test]
+fn a_bko_rescue_gone_while_its_next_run_is_waited_for() {
+    // Its next step doesn't come for a while (it asks something there),
+    // then it is gone: its files go now, and the rest is the user's.
+    let mut t = restore_t("app-rec-goon", false);
+    let d = open(&t, 2, &["restore"], &left(2));
+    after(&t, 9, |seen| gone(seen, 411));
+    let mut ui = Shots::new(followed(&[P, Reply::Quit]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let title = "debian13-stack isn't restored yet";
+    assert_eq!(ui.titles(), ["A restore is still running", title]);
+    assert!(ui.flat(title, 0).contains("The bko-rescue that ran it is gone") && ui.flat(title, 0).contains("< Go on >"));
+    assert!(!d.exists() && !t.base.0.join("run.json").exists());
+    // It started one more before it went: that one is followed first.
+    let mut t = restore_t("app-rec-goon", false);
+    let d = open(&t, 2, &["restore"], &left(2));
+    let at = d.clone();
+    after(&t, 9, move |seen| {
+        run_of(&at, 3, 6401, &["boot"], &format!(r#","steps_left":1,"done":["restore"],"skipped":[]{OWNER}"#), seen);
+        gone(seen, 411);
+    });
+    let mut ui = Shots::new(followed(&[P, Reply::Quit]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert!(d.join("password").exists() && t.app.restore.as_ref().unwrap().run.is_some(), "{:?}", ui.titles());
+}
+
+#[test]
+fn a_restore_ended_there_says_so_and_a_killed_one_is_taken_over() {
+    // Its next step couldn't be started (run.json is gone, it is open):
+    // the screen says where to go on, and how to end it.
+    let mut t = restore_t("app-rec-goon", false);
+    let d = open(&t, 2, &["restore"], &left(2));
+    let at = d.with_file_name("run.json");
+    after(&t, 3, move |_| fs::remove_file(at).unwrap());
+    let mut ui = Shots::new(followed(&[B(B_FIRST), Reply::Shell]));
+    assert_eq!(t.app.run(&mut ui), Exit::Shell);
+    ui.done();
+    let title = "debian13-stack isn't restored yet";
+    let s = ui.flat(title, 0);
+    assert!(s.contains("The next one didn't start.") && s.contains("(pid 411): go on there.") && s.contains("kill 411") && !s.contains("< Go on >"), "{s}");
+    assert!(d.join("password").exists());
+    // `kill 411` in the shell: from here on it is ours to clean up and go
+    // on with.
+    gone(&t.seen, 411);
+    let mut ui = Shots::new(script(&[&[B(B_FIRST), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), [title, "Which machine is this?"]);
+    assert!(!d.exists());
+}
+
+#[test]
+fn a_run_begun_since_keeps_its_files() {
+    // The end screen of a failed step; the restore was tried again there,
+    // and that bko-rescue is gone: its run goes on with the session's
+    // files, so the first screen finds it instead of wiping them.  Its
+    // events may have the old names, and run.json no pid yet.
+    for (n, no_pid) in [(3, false), (2, false), (2, true)] {
+        let mut t = restore_t("app-rec-goon", false);
+        let d = open(&t, 2, &["boot"], &left(1));
+        t.seen.borrow_mut().to_come = vec![r#"{"event":"end","exit":1,"stopped":false,"secs":2.0}"#.into()];
+        let mut ui = Shots::new(followed(&[Reply::Shell]));
+        assert_eq!(t.app.run(&mut ui), Exit::Shell);
+        run_of(&d, n, 6401, &["boot"], &format!("{}{OWNER}", left(1)), &t.seen);
+        if no_pid {
+            let at = d.with_file_name("run.json");
+            let v = fs::read_to_string(&at).unwrap();
+            assert!(v.contains(r#""pid":6401"#), "{v}");
+            fs::write(&at, v.replace(r#""pid":6401"#, r#""pid":null"#)).unwrap();
+        }
+        gone(&t.seen, 411);
+        let mut ui = Shots::new(script(&[&[P, Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        ui.done();
+        assert_eq!(ui.titles(), ["A restore is still running"], "events-{n}, no pid: {no_pid}");
+        assert!(ui.flat("A restore is still running", 0).contains("(bko-holt, pid 6401)"));
+        untouched(&d, "a run going on");
+    }
+    // A start that finds the run through and its bko-rescue gone: that one
+    // started one more in the same moment.
+    let mut t = restore_t("app-rec-goon", false);
+    let d = earlier(&t, 2, &["restore"], &format!("{}{OWNER}", left(1)));
+    gone(&t.seen, 6393);
+    let at = d.clone();
+    after(&t, 1, move |seen| run_of(&at, 3, 6401, &["boot"], &format!("{}{OWNER}", left(0)), seen));
+    let mut ui = Shots::new(script(&[&[P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    assert_eq!(ui.titles(), ["A restore is still running"]);
+    untouched(&d, "a run begun at the start");
+}
+
+#[test]
+fn its_pid_and_start_time_tell_whether_a_bko_rescue_is_open() {
+    let me = std::process::id();
+    let of = |pid: u32, start: &str| format!(r#"{},"owner":{{"pid":{pid},"start":{start}}}"#, left(2));
+    for (more, procs, open) in [
+        // Its own process; and with no start time to compare, any of its
+        // pid: what an open one uses is never deleted on a doubt.
+        (of(411, r#""90100""#), vec![(411, Some("90100"))], true),
+        (of(411, r#""90100""#), vec![(411, None)], true),
+        (of(411, "null"), vec![(411, Some("90100"))], true),
+        // The pid used again by another program.
+        (of(411, r#""90100""#), vec![(411, Some("777"))], false),
+        (of(411, r#""90100""#), vec![], false),
+        // Ours now.
+        (of(me, r#""90100""#), vec![(me, Some("90100"))], false),
+        // An older bko-rescue's run.json: the pid in its session's name.
+        (String::new(), vec![(411, Some("90100"))], true),
+        (String::new(), vec![(410, Some("90100"))], false),
+    ] {
+        let mut t = restore_t("app-rec-goon", false);
+        let d = earlier(&t, 2, &["restore"], &more);
+        t.seen.borrow_mut().procs.extend(procs.clone());
+        let mut ui = Shots::new(followed(&[Reply::Quit]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        assert_eq!(d.join("password").exists(), open, "{more} {procs:?}");
+    }
+    // Ours, as we write it for the next one.
+    for start in [Some("4242"), None] {
+        let mut t = restore_t("app-rec-restore", false);
+        t.seen.borrow_mut().procs.push((me, start));
+        let mut ui = Shots::new(script(&[&to_restore(b"for md1"), &[Reply::Quit]]));
+        assert_eq!(t.app.run(&mut ui), Exit::Quit);
+        let v = run_json(&t);
+        assert_eq!((v.at(&["owner", "pid"]).and_then(|p| p.as_u64()), v.str_at(&["owner", "start"])), (Some(u64::from(me)), start), "{}", v.compact());
+    }
+}
+
+#[test]
+fn plain_mode_follows_an_open_bko_rescues_runs() {
+    use crate::plain::tests::In;
+    let mut t = restore_t("app-rec-goon", false);
+    let d = open(&t, 4, &["restore"], &left(1));
+    let at = d.clone();
+    after(&t, 20, move |seen| run_of(&at, 5, 6401, &["close"], &format!(r#","steps_left":0,"done":["partition","restore"],"skipped":[]{OWNER}"#), seen));
+    let line = FakeLine::new(vec![In::Bytes(b"f\n".to_vec()), In::Pause(120_000), In::Bytes(b"l\n".to_vec())]);
+    let mut pl = Plain::new(line, Lines::Utf8);
+    assert_eq!(t.app.run(&mut pl), Exit::Done(0));
+    let out = pl.into_line().out;
+    let words = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    for w in [
+        "Now: waiting for the next step. The bko-rescue that runs this restore starts it, and may be waiting for you there (pid 411).",
+        "Type l and Enter to leave bko-rescue, or s and Enter to shell.",
+        "debian13-stack is restored",
+        "is still open (pid 411): restart from there. If you can't get to it, end it from the shell here: kill 411",
+        "l) leave bko-rescue s) shell",
+    ] {
+        assert!(words.contains(w), "{w}\n{out}");
+    }
+    untouched(&d, "plain mode");
+}
+
+#[test]
+fn leaving_while_its_next_run_is_waited_for() {
+    let mut t = restore_t("app-rec-goon", false);
+    let d = open(&t, 4, &["restore"], &left(2));
+    let mut ui = Shots::new(followed(&[B(B_LEAVE)]));
+    assert_eq!(t.app.run(&mut ui), Exit::Done(0));
+    assert_eq!(ui.inner.asked.iter().filter(|(k, x)| *k == "progress" && x == "Restoring debian13-stack").count(), 1, "{:?}", ui.inner.asked);
+    untouched(&d, "left while it was waited for");
 }

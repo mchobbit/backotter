@@ -633,7 +633,7 @@ screen: the type system says so.
     snapshot ("What the LUKS headers' fetch changed").
   - Removed when the program that reads it exits.  Load outlives the UI, so
     a restarted bko-rescue removes key files only once load's process is
-    gone, not at its own start.
+    gone, and the bko-rescue that started it, not at its own start.
   - Wiped sooner, at the restore's `keys_done` (holt-json.md's open
     question 25; approved 2026-12-10 by the user, built 2026-12-10): every
     committing run hands bko-holt the session's `password`,
@@ -643,9 +643,10 @@ screen: the type system says so.
     anything runs from the restored system whatever bko-rescue is doing
     then (the log view, Cancel?, or gone after Shell, Plain or Quit: review
     of 2026-12-10).  On reading `keys_done` bko-rescue wipes whatever of
-    them is left (and an attached earlier session's:
-    `sys::wipe_secrets`) and forgets them; that look comes only when the
-    progress screen ticks, so it is the second line, not the guarantee.  Try again and Install without an entry then pass none of
+    them is left (and a followed session's, once the bko-rescue that
+    started it is gone: `sys::wipe_secrets`) and forgets them; that look
+    comes only when the progress screen ticks, so it is the second line,
+    not the guarantee.  Try again and Install without an entry then pass none of
     them, nor `--repo` or `--snapshot`, and run only boot and close (and
     mount first, when status's Go on gives mount, boot, close: the tree
     unmounted after the failed boot stage, the copy complete; audit review
@@ -2088,7 +2089,12 @@ whole-disk md5 the same before and after, no partition record or lock.
     in the other bko-rescue's memory alone, so a followed run ends in Done
     only when it was the last (rescue-screens.md, "10d. A followed step's
     end").  Before, a followed `--only partition` ended in Done, with
-    Restart.
+    Restart.  And it names the bko-rescue that wrote it (`owner`, its pid
+    and start time): while that one is open its files are never wiped
+    here, as its next run reads them, and it is only looked on
+    (rescue-screens.md, "10e. A restore another bko-rescue still runs").
+    Before, following one step of a Go on took the password, the key files
+    and the layout away from the next.
 - **Found, fixed:** Start again's Review planned `--only partition`,
   which under `--json` is that stage's run (events), not a plan document:
   against the real bko-holt Review would fail.  It plans `--through plan`

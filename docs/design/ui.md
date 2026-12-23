@@ -1025,9 +1025,11 @@ group when the unit stops.  Elsewhere it's a new session.  If the UI crashes,
 the console restarts it, it finds `load` still running, and it carries on
 following.  Where a restore is several runs of `load` (Go on, Start again),
 the ones to come went with the old `bko-rescue`: the new one says the restore
-isn't over, and goes on from the first screen.  So that this file stays small,
-`progress` events come at most once a second, and load's JSON writer ignores
-write errors as its log does.
+isn't over, and goes on from the first screen.  While the `bko-rescue` that
+started the restore is still open, another one only looks on: it wipes none of
+its files, and restarts nothing.  So that this file stays small, `progress`
+events come at most once a second, and load's JSON writer ignores write errors
+as its log does.
 
 A shell is always one key away on the first screen (and from the failure
 screen), for administrators who'd rather type `bko-holt load` themselves.

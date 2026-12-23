@@ -1409,6 +1409,10 @@ pub const BTN_LOG: &str = "see the log";
 pub const NOW_STARTING: &str = "Now: starting bko-holt.";
 pub const NOW_STOPPING: &str = "Now: stopping, once the command running ends.";
 pub const NOW_BETWEEN: &str = "Now: between stages.";
+/// Between two runs of a restore another bko-rescue, pid PID, runs.
+pub fn now_next(pid: u32) -> String {
+    format!("Now: waiting for the next step.  The bko-rescue that runs this restore starts it, and may be waiting for you there (pid {pid}).  {}", end_it(pid))
+}
 pub fn now(what: &str) -> String {
     format!("Now: {what}.")
 }
@@ -1565,6 +1569,21 @@ pub fn step_text(name: &str, known: bool) -> String {
     };
     format!("{what}  Don't restart yet: {name} may not start from these disks.\n\nGo on leads to the first screen.  Choose this machine, the same backup and the same disks there: bko-rescue finds the restore begun here, and offers to go on with it.")
 }
+/// `step_text`, with that bko-rescue still open (`go_on_there` follows).
+pub fn step_elsewhere(known: bool) -> String {
+    format!("That was one step of the restore{}", if known { ", and not the last.  The next one didn't start." } else { ".  It isn't known here whether more steps come after it." })
+}
+/// A followed restore's bko-rescue, pid PID, is still open: only that one
+/// goes on, tries again, or restarts.
+pub fn go_on_there(pid: u32) -> String {
+    format!("The bko-rescue that runs this restore is still open (pid {pid}): go on there.  {}", end_it(pid))
+}
+pub fn restart_there(pid: u32) -> String {
+    format!("The bko-rescue that ran this restore is still open (pid {pid}): restart from there.  {}", end_it(pid))
+}
+fn end_it(pid: u32) -> String {
+    format!("If you can't get to it, end it from the shell here:\n  kill {pid}")
+}
 pub const OFF_FAILED_TITLE: &str = "That didn't work";
 pub fn off_failed(what: &str, why: &str) -> String {
     format!("{what} failed: {why}\n\nThe shell can do it by hand.")
@@ -1699,6 +1718,10 @@ pub const RAW_STDERR: &str = "bko-holt's own standard error:";
 pub const EARLIER_TITLE: &str = "A restore is still running";
 pub fn earlier(name: &str, pid: u32) -> String {
     format!("A restore of {name}, started by an earlier bko-rescue, is still running here (bko-holt, pid {pid}).  It goes on by itself: Follow it shows it, as it was shown.")
+}
+/// The same, with that bko-rescue (pid PID) still open.
+pub fn earlier_open(name: &str, pid: u32) -> String {
+    format!("A restore of {name} is open in another bko-rescue on this computer (pid {pid}).  Follow it shows its steps here too, and changes nothing there.")
 }
 pub const BTN_FOLLOW: &str = "Follow it";
 
@@ -2021,6 +2044,12 @@ mod tests {
             step_title("lovelace", true),
             step_text("lovelace", true),
             step_text("lovelace", false),
+            step_elsewhere(true),
+            step_elsewhere(false),
+            go_on_there(4711),
+            restart_there(4711),
+            now_next(4711),
+            earlier_open("lovelace", 4711),
             old_disk(1, "Samsung SSD 870 EVO 500GB", "500 GB", ROLE_SYSTEM),
             shrink_text(true, "/", "465 GB", "445 GB", "4.3", Some("41.7 GB")),
             review_head("lovelace", Some("Debian 13"), "22 Nov 2026 02:00 CET", Some("61.2 GB"), false),

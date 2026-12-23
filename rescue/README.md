@@ -33,7 +33,8 @@ first, Stop by SIGTERM to the pid bko-holt's lock names), Done (the log
 gzipped onto the stick, Restart, Power off), Failure with each stage's
 help, Try again and Install without an entry, and a restore an earlier
 bko-rescue started, followed again (`run.json`): Done only when its run was
-the last, else back to the first screen to go on.
+the last, else back to the first screen to go on.  While that bko-rescue is
+open, this one only looks on: it wipes and restarts nothing.
 
 ## Rules
 

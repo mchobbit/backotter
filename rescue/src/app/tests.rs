@@ -119,9 +119,15 @@ struct Seen {
     /// (`proc_start`; None: it can't be read).
     procs: Vec<(u32, Option<&'static str>)>,
     /// What a load attached to (an earlier bko-rescue's) still writes
-    /// after what its events file holds.
+    /// after what its events file holds; `!gone PID` among them: that
+    /// process ends there, between two looks.
     to_come: Vec<String>,
+    /// What happens before each look at run.json, one a look, in order.
+    on_look: VecDeque<OnLook>,
 }
+
+/// Something another bko-rescue does while the app looks on.
+type OnLook = Box<dyn FnOnce(&RefCell<Seen>)>;
 
 /// ssh-keyscan's answer for nas.local, as OpenSSH 10 writes it.
 const SCAN: &[u8] = b"# nas.local:22 SSH-2.0-OpenSSH_10.0p2 Debian-7+deb13u4\n\
@@ -217,6 +223,11 @@ impl sys::Running for FakeLoad {
     fn read(&mut self, buf: &mut Vec<u8>, _max: usize) -> bool {
         for _ in 0..25 {
             match self.lines.pop_front() {
+                Some(l) if l.starts_with("!gone ") => {
+                    let pid: u32 = l[6..].parse().unwrap();
+                    self.seen.borrow_mut().procs.retain(|(p, _)| *p != pid);
+                    break;
+                }
                 Some(l) => {
                     buf.extend_from_slice(l.as_bytes());
                     buf.push(b'\n');
@@ -635,7 +646,13 @@ impl Sys for Fake {
     }
     fn attach(&mut self, events: &Path, stderr: &Path) -> Result<Box<dyn sys::Running>, String> {
         let mut lines = event_lines(&fs::read(events).map_err(|e| e.to_string())?);
-        lines.extend(self.seen.borrow_mut().to_come.drain(..));
+        let pid = lines.front().and_then(|l| crate::json::parse(l).ok()).and_then(|v| v.get_u64("pid"));
+        let to_come: Vec<String> = self.seen.borrow_mut().to_come.drain(..).collect();
+        lines.extend(to_come);
+        // The file as it is once the load ended, and its process gone.
+        let whole: String = lines.iter().filter(|l| !l.starts_with('!')).map(|l| format!("{l}\n")).collect();
+        fs::write(events, whole).map_err(|e| e.to_string())?;
+        lines.extend(pid.map(|p| format!("!gone {p}")));
         let stderr = fs::read(stderr).map_err(|e| e.to_string())?;
         // Not ours to reap: its exit status can't be had.
         Ok(Box::new(FakeLoad { lines, exit: None, stderr, seen: self.seen.clone(), detached: true }))
@@ -676,6 +693,12 @@ impl Sys for Fake {
         }
         if path == Path::new(sys::RAM_COPY_SOURCE) {
             return self.seen.borrow().source.clone().map(String::into_bytes).filter(|b| b.len() <= max);
+        }
+        if path == self.base.join("run.json") {
+            let next = self.seen.borrow_mut().on_look.pop_front();
+            if let Some(f) = next {
+                f(&self.seen);
+            }
         }
         fs::read(path).ok().filter(|b| b.len() <= max)
     }

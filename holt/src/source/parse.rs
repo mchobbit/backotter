@@ -957,6 +957,16 @@ pub fn unhex_udev(name: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Whether fstab's SPEC names a block device, here or not: a path in /dev
+/// or a tag (UUID=X, PARTLABEL=X, ID=X).  An image file, a share
+/// (`host:/path`) or `none` names none.
+pub fn names_device(spec: &str) -> bool {
+    spec.starts_with("/dev/")
+        || spec
+            .split_once('=')
+            .is_some_and(|(k, _)| !k.is_empty() && k.bytes().all(|b| b.is_ascii_uppercase()))
+}
+
 /// udev's link to the device fstab's SPEC names: /dev/disk/by-uuid/X for
 /// UUID=X or UUID="X" (LABEL, PARTUUID and PARTLABEL likewise), any other
 /// SPEC as it is.

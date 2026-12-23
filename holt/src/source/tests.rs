@@ -3087,6 +3087,102 @@ fn a_missing_noauto_device_is_listed() {
 }
 
 #[test]
+fn an_fstab_line_for_no_disk_is_passed_over() {
+    let fake = |line: &str| {
+        let mut f = thin_fake("")
+            .content(
+                "/dev/mapper/vg-root",
+                &[
+                    (
+                        "etc/fstab",
+                        &format!("{line}\nUUID=VB /boot ext4 defaults 0 2\n"),
+                    ),
+                    ("a/.k", ""),
+                    ("srv/tools/x", ""),
+                ],
+            )
+            .content("/dev/mapper/vg-boot", &[("x.iso", "")]);
+        // An absolute link in the tree is the tree's, never the stick's.
+        f.links.insert(format!("{ALT}/images"), "/boot".into());
+        f
+    };
+    let opened = |line: &str| {
+        let f = fake(line);
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        ok_or_show(c, &v, &f);
+        assert_eq!(f.mounted(), [ALT.to_string(), format!("{ALT}/boot")]);
+        v
+    };
+    let notes = |v: &Value| v.get("notes").unwrap().compact();
+    let missing = |v: &Value| -> Vec<String> {
+        let un = v.get_arr("unmounted").unwrap().iter();
+        un.filter(|u| u.get_str("kind") == Some("missing"))
+            .map(Value::compact)
+            .collect()
+    };
+    // An image file or a directory of the installed system, in the tree as
+    // it is (on a filesystem mounted after the line's place, too).
+    for (line, what) in [
+        ("/boot/x.iso /a iso9660 loop,ro 0 0", "the file /boot/x.iso"),
+        ("/images/x.iso /a udf ro 0 0", "the file /images/x.iso"),
+        (
+            "/srv/tools /a ecryptfs noauto 0 0",
+            "the directory /srv/tools",
+        ),
+    ] {
+        let v = opened(line);
+        let n = notes(&v);
+        assert!(
+            n.contains("fstab: /a is") && n.contains(what) && n.contains("in the tree"),
+            "{line}: {n}"
+        );
+        assert_eq!(missing(&v), Vec::<String>::new(), "{line}");
+    }
+    // One the tree hasn't (on a share, say): it isn't backed up.
+    let v = opened("/mnt/nas/y.img /a ext4 loop 0 0");
+    let m = missing(&v);
+    assert!(
+        m.len() == 1 && m[0].contains("/mnt/nas/y.img") && m[0].contains("isn't in the tree"),
+        "{m:?}"
+    );
+    // A share, a virtual machine's host's directory, a kernel view.
+    for line in [
+        "gluster1:/vol /a glusterfs defaults,_netdev 0 0",
+        "mon1,mon2:/ /a ceph name=a,_netdev 0 0",
+        "a@1b2c.cephfs=/ /a ceph _netdev 0 0",
+        "/hostshare /a 9p trans=virtio 0 0",
+        "hostshare /a virtiofs defaults 0 0",
+        "https://dav.example/d /a davfs rw 0 0",
+        "//nas/old /a smbfs guest 0 0",
+        "none /a bpf defaults 0 0",
+    ] {
+        let v = opened(line);
+        let n = notes(&v);
+        assert!(
+            n.contains("fstab: /a (") && n.contains("on no disk of this machine"),
+            "{line}: {n}"
+        );
+        assert_eq!(missing(&v), Vec::<String>::new(), "{line}");
+    }
+    // A disk that isn't here still stops the run.
+    for line in [
+        "UUID=GONE /a ext4 defaults 0 2",
+        "UUID=GONE /a ext4 loop 0 0",
+        "ID=wwn-0x5000 /a ext4 defaults 0 2",
+        "/dev/sdz1 /a iso9660 ro 0 0",
+    ] {
+        let f = fake(line);
+        let (c, v) = open(&f, &opts(&["vda"], &[]));
+        let (code, text) = refusal(&v);
+        assert_eq!(
+            (c, code.as_str()),
+            (1, "fstab_device_missing"),
+            "{line}: {text}"
+        );
+    }
+}
+
+#[test]
 fn open_and_close_wait_for_each_other() {
     let mut f = luks_lvm();
     f.lock_held = true;

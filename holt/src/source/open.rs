@@ -159,6 +159,10 @@ const NOT_MOUNTED: &[&str] = &[
     "pstore",
 ];
 
+/// fstab types of a share whose name may look like a file's path (9p's and
+/// virtiofs's tags, `GlusterFS`'s volume file).
+const SHARES: &[&str] = &["9p", "virtiofs", "glusterfs"];
+
 /// One of `mount_rest`'s mounts: a dataset (its name and mount point
 /// under the altroot) or an fstab line.
 enum Item {
@@ -4554,6 +4558,56 @@ impl<'a> Opener<'a> {
             .cloned()
     }
 
+    /// fstab's LINES whose device is no device (`parse::names_device`),
+    /// passed over with a note, once the rest is mounted.  An image file or
+    /// a directory of the installed system is in the tree as it is; one the
+    /// tree hasn't is listed in `unmounted`.  The others are shares and
+    /// kernel views of a type `NOT_MOUNTED` hasn't.
+    fn no_devices(&mut self, lines: &[crate::mounts::FstabEntry]) {
+        let alt = self.o.altroot.clone();
+        for e in lines {
+            if !e.spec.starts_with('/')
+                || e.spec.starts_with("//")
+                || SHARES.contains(&e.vfstype.as_str())
+            {
+                self.note(format!(
+                    "fstab: {} ({}, {}) is on no disk of this machine: not mounted, not backed up",
+                    e.file, e.spec, e.vfstype
+                ));
+                continue;
+            }
+            let at = self
+                .view_path(&e.spec)
+                .unwrap_or_else(|| self.in_root(&alt, &e.spec))
+                .filter(|p| self.h.lexists(p));
+            let Some(at) = at else {
+                self.unmounted.push(
+                    Obj::new()
+                        .set("kind", "missing")
+                        .set("name", e.file.as_str())
+                        .set(
+                            "why",
+                            format!(
+                                "fstab mounts it from {}, which isn't in the tree: not backed up",
+                                e.spec
+                            ),
+                        )
+                        .build(),
+                );
+                continue;
+            };
+            let what = if self.h.is_real_dir(&at) {
+                "directory"
+            } else {
+                "file"
+            };
+            self.note(format!(
+                "fstab: {} is a mount of the {what} {}: not mounted (the {what} is in the tree, and backed up as one)",
+                e.file, e.spec
+            ));
+        }
+    }
+
     /// The dataset DS mounted at MP (REL in the installed system), once
     /// its parents are.
     fn mount_dataset(&mut self, ds: &str, mp: &str, rel: &str) -> R<()> {
@@ -4671,6 +4725,7 @@ impl<'a> Opener<'a> {
             .collect();
         items.extend(lines.into_iter().map(|e| (e.file.clone(), Item::Line(e))));
         items.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut no_devices = Vec::new();
         for (rel, item) in items {
             let e = match item {
                 Item::Dataset(ds, mp) => {
@@ -4744,6 +4799,10 @@ impl<'a> Opener<'a> {
                 continue;
             }
             let Some(d) = self.resolve_spec(&e.spec) else {
+                if !parse::names_device(&e.spec) {
+                    no_devices.push(e);
+                    continue;
+                }
                 // On a ZFS volume, which is here but never opened: passed
                 // over where a device that isn't here is.
                 if let Some(vol) = self.volume_of(&e.spec, &volumes) {
@@ -4867,6 +4926,7 @@ impl<'a> Opener<'a> {
                 &line_files,
             )?);
         }
+        self.no_devices(&no_devices);
         self.look_into_unmounted(&looks)
     }
 

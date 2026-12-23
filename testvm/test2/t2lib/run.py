@@ -195,7 +195,7 @@ def read_json(path, default=None):
 # that needs the whole family (ImgTest2's panel, BkoTest2, SweepTest2, GuestTest2 update) still
 # takes it exclusive, which waits out (refuses on) every shared holder.
 CELL_LOCKED = ("holt",)
-IMG_UNIT = "+img"     # every +img cell's second unit: the pins (HOST_ROOT/img-pin/P) are one per platform
+IMG_UNIT = "+img"     # every +img and +rescue cell's second unit: the pins (HOST_ROOT/img-pin/P) are one per platform
 
 
 def pid_alive(pid):
@@ -340,8 +340,8 @@ def unit_file(unit):
 
 
 def cell_units(cell):
-    """The lock units of CELL: itself, and a +img cell IMG_UNIT too."""
-    return [cell, IMG_UNIT] if cell.endswith("+img") else [cell]
+    """The lock units of CELL: itself, and a +img or +rescue cell IMG_UNIT too."""
+    return [cell, IMG_UNIT] if cell.endswith(("+img", "+rescue")) else [cell]
 
 
 class CellLocks:
@@ -642,7 +642,7 @@ def run_hosts(run, mac_root=None):
 def running_cells(family, mac_root=None, exclude=()):
     """{cell: run} of the live runs of FAMILY, less EXCLUDE's (R21: plan shows them as running
     RUN; a CELL_LOCKED family's run plans them not-runnable).  A CELL_LOCKED family's held units
-    count, IMG_UNIT among them (the plan reads it for every +img cell), and the due cells of a run
+    count, IMG_UNIT among them (the plan reads it for every +img and +rescue cell), and the due cells of a run
     holding the family's lock exclusive."""
     lk = FamilyLock(family, mac_root)
     out = {}

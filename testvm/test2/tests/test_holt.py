@@ -666,6 +666,107 @@ class U51RowsHolt(RecordsMixin, unittest.TestCase):
             else:
                 self.assertNotIn("isn't the image's", row["note"] or "")
 
+    # --- +rescue (docs/design/rescue-tui.md "The +rescue cells") ---
+
+    USED = {"linux": "f341270ccedbbe34446f9d4e11595150a7c7cf5a82c63c7458a2d8ed478d661d"}    # the fixtures' bko-holt
+    PIN = "/bkoscratch/test2/img-pin"
+
+    def rescue_facts(self, plat, rescue="5" * 64):
+        """A host whose rescue-bin has bko-rescue RESCUE, and PLAT's image another and another bko-holt."""
+        f = facts_for(["debian13", "freebsd15", "freebsd15-ufs", "netbsd11", "haiku6"])
+        f["rescue_bin"] = {"sums": {plat: rescue}, "commits": {}}
+        f["images"] = {plat: {"bins": {"bko-holt": "a" * 64, "bko-rescue": "b" * 64, "rustic-bko": RUSTIC[plat]},
+                              "pin": {"sha256": "c" * 64, "current": True, "bins_stale": False}}}
+        return f
+
+    def rescue_k(self, plat, rescue="5" * 64, holt=None, now=True, drove=None, code=True):
+        """(K, CODE) of a +rescue run: its manifest, and logs/rescue-image.txt as the drivers write it
+        (ht1.sh sha256sum's lines, ht1-bsd.sh "PATH HEX") with the image's two binaries before and, NOW,
+        as the run drove them.  Not CODE: a run by hand, on the pin's own two."""
+        name, bsd = ("linux-pass", False) if plat == "linux" else ("bsd-pass", True)
+        if bsd:
+            text = rd(os.path.join(FX, name, "logs", "manifest.txt"))
+            self.USED = dict(self.USED, **{plat: re.search(r"(?m)^sha256 ([0-9a-f]{64}) /bkoscratch/\S+/bko-holt$", text).group(1)})
+        code = keys.holt_code(keys.TreeSource(WT)) if code else None
+        hb = os.path.join(self.tmp, "holt-bin", code) if code else f"{self.PIN}/{plat}"
+        rfile = f"/home/m/backotter-work/rescue-bin/{plat}/bko-rescue" if code else f"{self.PIN}/{plat}/bko-rescue"
+        hfile = f"{hb}/{plat}/bko-holt" if code and bsd else f"{hb}/bko-holt"
+        env = {"HT_VARIANT": "rescue", "HT_RUSTIC": f"{self.PIN}/{plat}/rustic-bko"}
+        if not code:
+            env["HT_HOLT"] = hfile
+        else:
+            env.update(HT_HOLT_BIN=hb, HT_RESCUE_BIN=rfile, HT_RESCUE_HOLT=hfile)
+            os.makedirs(hb, exist_ok=True)
+            wr(os.path.join(hb, "SHA256SUMS"), f"{self.USED[plat]} *{plat + '/' if bsd else ''}bko-holt\n")
+        k = self.k(name, env=env, drop_env=("HT_VARIANT", "HT_HOLT", "HT_RUSTIC"))
+        mp = os.path.join(k, "logs", "manifest.txt")
+        wr(mp, rd(mp) + f"sha256 {self.USED[plat]} {hfile}\nsha256 {rescue} {rfile}\n")
+        line = (lambda h, p: f"{p} {h}") if bsd else (lambda h, p: f"{h}  {p}")
+        both = lambda r, h: [line(r, "/usr/local/bin/bko-rescue"), line("9" * 64, "/usr/lib/backotter/console"),
+                             line(h, "/usr/local/bin/bko-holt")]
+        text = ["image: bko-rescue 0.1.0"] + ["holt: bko-holt 0.2.6"] * bsd + both("b" * 64, "a" * 64)
+        if now:
+            text += ["now: bko-rescue 0.1.1"] + ["holt now: bko-holt 0.2.7"] * bsd + both(drove or rescue, holt or self.USED[plat])
+        wr(os.path.join(k, "logs", "rescue-image.txt"), "\n".join(text) + "\n")
+        return k, code
+
+    def test_a_rescue_row_names_the_binaries_its_run_drove(self):
+        src = keys.TreeSource(WT)
+        for plat, g, drv in (("linux", "debian13", "ht1.sh"), ("freebsd", "freebsd15", "ht1-bsd.sh")):
+            k, code = self.rescue_k(plat)
+            f = self.rescue_facts(plat)
+            row = self.build(k, f"{g}-rescue", driver=drv, facts=f)
+            self.complete_ok(row)
+            self.assertEqual((row["verdict"], row["cell"]), ("PASS", f"holt:{g}+rescue"))
+            self.assertTrue(row["valid"], row["note"])
+            self.assertEqual(row["inputs"]["bin"], {f"{plat}/bko-holt": "code:" + code, f"{plat}/bko-rescue": "sha256:" + "5" * 64})
+            self.assertEqual(row["meta"]["rescue"], {"sha256": "5" * 64, "version": "bko-rescue 0.1.1", "ui": "plain",
+                                                     "src": f"/home/m/backotter-work/rescue-bin/{plat}/bko-rescue"})
+            self.assertEqual(row["meta"]["holt"]["sha256"], {plat: self.USED[plat]})
+            self.assertEqual(row["meta"]["img"]["sha256"], "c" * 64)
+            self.assertEqual(row["inputs"]["rescuer"][f"rescuer/img-{plat}"], "sha256:" + "c" * 64)
+            # the plan's key is the row's: a HoltTest2 run's row is valid
+            planned = keys.resolve(row["cell"], src, f, keys.Specs(src), {"rustic_set": "bko-bin"})
+            self.assertEqual(row["inputs"], planned.inputs)
+            self.assertEqual(row["key"], planned.key)
+
+    def test_a_rescue_row_of_another_bko_rescue_than_planned(self):
+        """rescue-bin refreshed between the plan and the run: the row names what the run drove, not the plan's."""
+        k, _ = self.rescue_k("linux", rescue="6" * 64)
+        row = self.build(k, "debian13-rescue", facts=self.rescue_facts("linux"))
+        self.assertEqual(row["inputs"]["bin"]["linux/bko-rescue"], "sha256:" + "6" * 64)
+        planned = keys.resolve(row["cell"], keys.TreeSource(WT), self.rescue_facts("linux"), None, {"rustic_set": "bko-bin"})
+        self.assertNotEqual(row["key"], planned.key)
+
+    def test_a_rescue_pass_that_cant_say_what_it_drove_is_invalid(self):
+        for kw, why in (({"now": False}, "no bko-rescue sha256 in logs/rescue-image.txt"),
+                        ({"holt": "0" * 64}, "the image ran bko-holt 000000000000, not the run's")):
+            k, _ = self.rescue_k("linux", **kw)
+            row = self.build(k, "debian13-rescue", facts=self.rescue_facts("linux"))
+            self.assertFalse(row["valid"], kw)
+            self.assertIn(why, row["note"])
+        # (a run that ended before the rebuild names the one it was to put there: the manifest's)
+        k, _ = self.rescue_k("linux", now=False)
+        os.remove(os.path.join(k, "logs", "rescue-image.txt"))
+        rp = os.path.join(k, "report.txt")
+        wr(rp, rd(rp).replace("RESULT: PASS", "FAIL source boots: no SSH\nRESULT: FAIL (1)"))
+        row = self.build(k, "debian13-rescue", rc=1, code=1, facts=self.rescue_facts("linux"))
+        self.assertEqual((row["verdict"], row["inputs"]["bin"]["linux/bko-rescue"]), ("FAIL", "sha256:" + "5" * 64))
+        self.assertTrue(row["valid"], row["note"])
+        # and a refusal the host's rescue-bin's, as planned
+        row = self.build(k, "debian13-rescue", rc=2, code=2, extra=["--refused"], facts=self.rescue_facts("linux"))
+        self.assertEqual((row["verdict"], row["inputs"]["bin"]["linux/bko-rescue"]), ("HARNESS", "sha256:" + "5" * 64))
+
+    def test_a_rescue_run_by_hand_tests_the_pins_own_two(self):
+        """HoltTest1's, with no HT_RESCUE_BIN or HT_RESCUE_HOLT: evidence for that image's own pair."""
+        k, _ = self.rescue_k("linux", rescue="b" * 64, code=False)
+        row = self.build(k, "debian13-rescue", facts=self.rescue_facts("linux"))
+        self.complete_ok(row)
+        self.assertEqual((row["cell"], row["rule"], row["valid"]), ("holt:debian13+rescue", "test1", True), row["note"])
+        self.assertEqual(row["inputs"]["bin"], {"linux/bko-holt": "sha256:" + self.USED["linux"],
+                                                "linux/bko-rescue": "sha256:" + "b" * 64})
+        self.assertEqual(row["meta"]["rescue"]["src"], self.PIN + "/linux/bko-rescue")
+
     def test_tree_moved(self):
         # The manifest's tree 7a322d1 against the tree's commit now.
         row = self.build(self.k("linux-pass"), "debian13", tree={"commit": "6ad28d7", "committed": True, "dirty": {},
@@ -711,6 +812,12 @@ class U51RowsHolt(RecordsMixin, unittest.TestCase):
             "mtree: boot environment oi-1: 2 differences: x": "fsmeta",
             "boot state: source x, restored y": "boot-state",
             "boot state as the source's (0 services down on both)": "boot-state",
+            # HT_VARIANT=rescue's: what bko-rescue did first, whatever a FAIL quotes of its screen
+            "bko-rescue (bko-rescue 0.1.0, sha256 5b7dcf4669cf, the pin's; plain) restored h onto vda=vdb over the serial console (x)": "bko-rescue",
+            "bko-rescue over the serial console (bko-rescue 0.1.0, sha256 5b7dcf4669cf, the pin's; plain): boot state not shown (rc 1; x)": "bko-rescue",
+            "config partition: h's system.json (install ID x, the source's dump as its layout) on the image's BACKOTTER partition": "rescue-config",
+            "rescue image: HT_RESCUE_BIN's bko-rescue couldn't be put on it (logs/rescuer-setup.log)": "rescue-image",
+            "status after bko-rescue's restore: next: format": "status:rescue",
             "something new: odd": "other:something-new",
         }
         for text, want in cases.items():
@@ -763,6 +870,10 @@ class U52Todo(unittest.TestCase):
                  "ubuntu24": 2000, "debian12": 100}
         self.assertEqual(holt.img_longest_first(d_order, walls),
                          ["ubuntu24", "dragonfly6+img", "debian12", "omnios58+img", "guix15+img", "haiku6+img"])
+        # (+rescue lines, the pinned image's too, are in the same order)
+        self.assertEqual(holt.img_longest_first(["guix15+img", "debian13", "omnios60+rescue", "haiku6+rescue"],
+                                                {"guix15+img": 330, "omnios60+rescue": 1286, "haiku6+rescue": 311, "debian13": 9999}),
+                         ["omnios60+rescue", "debian13", "guix15+img", "haiku6+rescue"])
         # (no estimate counts as 0; ties keep the D order; no +img line: as given)
         self.assertEqual(holt.img_longest_first(["a+img", "b+img", "c+img"], {"c+img": 5}), ["c+img", "a+img", "b+img"])
         self.assertEqual(holt.img_longest_first(["x", "y"], {"y": 9}), ["x", "y"])

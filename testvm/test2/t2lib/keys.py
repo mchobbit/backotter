@@ -60,7 +60,7 @@ is Linux).  In strings, the path segments GUEST, PLAT and KIND (or {guest}, {pla
     bins         binaries: "OS/NAME" ("linux/restic-bko"), "OS" (that OS's *-bko
                  binaries in the set), globs ("freebsd/*-bko"), "PLAT/bko-holt",
                  "PLAT/bko-rescue" (the host's rescue-bin's, facts.rescue_bin: its sha256,
-                 or absent; missing when that facts part failed).
+                 or absent; missing when that facts part failed; opts.rescue_sha256's, given).
                  Each archiver binary NAME also keys "NAME#digest": ver: of the
                  digest line of its .digest file (R2), or absent.  Holt keys
                  PLAT/bko-holt as code:CODE (R14); other families as the sha256 of
@@ -107,6 +107,8 @@ A facts dict is one host's facts_host.py output.  Options (opts) a caller can gi
     holt_code    CODE, when the caller has it (else computed from the source)
     holt_sha256  {PLAT: sha256} of the bko-holt binaries a HoltTest1 or --holt-bin run used:
                  holt then keys sha256: (R14), not code:
+    rescue_sha256  {PLAT: sha256} of the bko-rescue a HoltTest +rescue run drove (rows_holt.py), not
+                 the host's rescue-bin's
     holt_build   {PLAT: KIND}: how holt's PLAT/bko-holt of CODE is built (docs/design/img-speed.md
                  §8.2a, D17).  "vm" (and a platform not named, every one until I12's switch) keys
                  nothing more, so the rows of a VM build keep their keys; any other kind (holt-cross.sh's
@@ -1081,7 +1083,7 @@ def _bin_inputs(r, c, entry, facts, src, opts, plat, guest, kind):
             _holt_bin(r, c, p, facts, src, opts)
             continue
         if item.endswith("/bko-rescue"):
-            _rescue_bin(r, item[:-len("/bko-rescue")], facts)
+            _rescue_bin(r, item[:-len("/bko-rescue")], facts, opts)
             continue
         if c.family == "holt" and item.endswith("rustic-bko"):
             sname, pending = opts.get("rustic_set") or "bko-bin", None   # a built set: never pending
@@ -1137,12 +1139,15 @@ def _holt_bin(r, c, plat, facts, src, opts):
     r.put("bin", name, sha(v) if v else "absent")
 
 
-def _rescue_bin(r, plat, facts):
+def _rescue_bin(r, plat, facts, opts):
     """PLAT/bko-rescue: the host's rescue-bin's (facts.rescue_bin, docs/design/rescue-tui.md RT9) by
     sha256, absent when the set hasn't it (a host may lack one: the images need it since 2026-12-14,
     a host's set doesn't; facts from before the part, as _holt_bin reads them), missing when the
-    part failed."""
+    part failed.  With opts.rescue_sha256, the one a +rescue run drove (missing when it isn't known)."""
     name = f"{plat}/bko-rescue"
+    if opts.get("rescue_sha256") is not None:
+        r.put("bin", name, sha(opts["rescue_sha256"].get(plat)))
+        return
     if _part_failed(facts, "rescue_bin"):
         r.put("bin", name, "missing")
         return
@@ -1286,8 +1291,8 @@ def measure(cell, src, facts, specs=None, opts=None):
 def wants(specs, families=("stic", "holt", "gate"), sets=()):
     """What facts_host.py must be asked for (its --want) to resolve these
     families' cells: the shared: plumbing files, host inputs, sets, and images when
-    the img family is asked for.  (t2 adds holt_bin_dirs for a HoltTest2 --holt-bin
-    DIR, and images for a word with +img cells.)"""
+    the img family is asked for, or holt (its +rescue cells boot the pinned images).
+    (t2 adds holt_bin_dirs for a HoltTest2 --holt-bin DIR.)"""
     shared, host_inputs = set(), set()
     for fam in families:
         sf = specs.get(fam)
@@ -1310,6 +1315,6 @@ def wants(specs, families=("stic", "holt", "gate"), sets=()):
             elif x.startswith("host:"):
                 host_inputs.add(x[len("host:"):])
     out = {"sets": sorted(set(sets) | {"bko-bin"}), "plumbing": sorted(shared), "host_inputs": sorted(host_inputs)}
-    if "img" in families:
+    if "img" in families or "holt" in families:
         out["images"] = True
     return out

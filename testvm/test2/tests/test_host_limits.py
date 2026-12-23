@@ -482,7 +482,8 @@ class DiskMode(AltTable):
         self.assertEqual(need(12.0, 4.0, "chopin"), (12.0, 4.0))
         self.assertEqual(need(6.0, 4.0, "cage"), (6.0, 4.0))
         self.assertEqual(need(17.0, 4.0, "copland"), (17.0, 4.0), "copland put back to ram: as before")
-        self.assertEqual(need(17.0, 4.0, "cage", variant="img"), (17.0, 4.0), "+img: only in the RAM disk")
+        for var in ("img", "rescue"):
+            self.assertEqual(need(17.0, 4.0, "cage", variant=var), (17.0, 4.0), f"+{var}: only in the RAM disk")
         p = fake_planner(facts, (17.0, 4.0))
         p.fit_ceilings(v, lambda h: p.holt_need_here(v, h))
         self.assertEqual(v.hosts, ["chopin", "cage"])
@@ -773,12 +774,12 @@ class QueueDiskOver(unittest.TestCase):
         script = qs.scan_script('cant_scan; printf "%s\\n" "${CANT[@]}"; echo "--"\n'
                                 'DISK_OVER=1; cant_scan; printf "%s\\n" "${CANT[@]}"\n')
         with open(os.path.join(qs.q, "todo"), "w") as f:
-            f.write("debian13\nmint22=17%4\nmint22+bigger=17%9.5\nmint22+img=17%4\n")
+            f.write("debian13\nmint22=17%4\nmint22+bigger=17%9.5\nmint22+img=17%4\nmint22+rescue=17%4\n")
         p = subprocess.run([flock_bash(), "-c", script], capture_output=True, text=True, timeout=120)
         self.assertEqual(p.stderr, "")
         off, on = p.stdout.split("--\n")
-        self.assertEqual(off.splitlines(), ["=mint22=17%4", "=mint22+bigger=17%9.5", "=mint22+img=17%4"])
-        self.assertEqual(on.splitlines(), ["=mint22+bigger=17%9.5", "=mint22+img=17%4"],
+        self.assertEqual(off.splitlines(), ["=mint22=17%4", "=mint22+bigger=17%9.5", "=mint22+img=17%4", "=mint22+rescue=17%4"])
+        self.assertEqual(on.splitlines(), ["=mint22+bigger=17%9.5", "=mint22+img=17%4", "=mint22+rescue=17%4"],
                          "+img: only in the RAM disk (ht1.sh), so DISK_OVER doesn't take it")
 
 

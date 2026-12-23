@@ -1,6 +1,6 @@
 # bko-rescue: the terminal layer and its widgets
 
-Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image, and again from the committed harness after the second review (`rt16a`, 7f8f0462); illumos (omnios60) plain and full screen PASS the same day, the same way; Haiku (haiku6) built, plain and full screen stopped at Make filesystems (bko-holt's load needs a restart there that neither it nor bko-rescue made); fixed 2026-12-20, plain and full screen PASS (`rt17f`, its logs since deleted; again after the review of 602cbef6, `rt18a`, and of e83e39e6, `rt19a`; with the boot told by its identity, not the clock, `rt20a`, and after that change's review, `rt21a`) (see "Haiku: the restart after partitioning" and "Haiku: the boot's identity"): bko-holt stops after partition on Haiku (exit 6), bko-rescue shows Restart to go on, and Go on resumes after the restart; the disk holding the backup is refused there too).  The `plymouth` branch's PL7 (2026-12-20; docs/design/plymouth.md) added to the Linux launcher the failed-units line in the first notes and on the status screen and the doubled 32x16 font with its step-down rule (see "What RT13 built").  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
+Status: approved 2026-11-19, with every recommendation (D1-D13); D14 (dry run) added at the user's request 2026-11-24.  RT1 and RT2 built 2026-11-24 (see "What RT1 and RT2 found"), RT4 and RT5 the same day ahead of RT3, with a provisional table (see "What RT4 and RT5 found"), RT6 and RT7 after them (see "What RT6 and RT7 found"), RT8 after those (see "What RT8 found"), RT3 the same day on every console of the seven images, its findings folded into the table (see "What RT3 found"); RT11 on 2026-11-25 (see "What RT11 found"); RT12's first part (Disks, Passphrases, Resume, Review) the same day (see "What RT12 part 1 found"), its second part (Restore, Done, Failure) too (see "What RT12 part 2 found"); the layout from `bko-holt stick --copy` 2026-11-26 (see "What stick --copy changed"); RT9's code 2026-12-08 (see "What RT9 built": bko-rescue an optional tool in every image build, the rescue-bin set, the round's commit check; no rescue-bin filled and no image round yet); required on every image from 2026-12-14 (the user: "Ship bko-rescue from now on"; see "Required on every image"), still a tool, not the console until RT13; RT13 built 2026-12-19 on the branch `bko-rescue` (see "What RT13 built": the launchers, the test hooks, fonts, the dry run's GRUB entry; no image built with it yet); RT14 built 2026-12-19 on the same branch (see "What RT14 built": HoltTest1 `HT_VARIANT=rescue`; Linux plain and full screen PASS; after the review FreeBSD, OpenBSD, NetBSD and DragonFly plain and full screen PASS 2026-12-20 with this branch's bko-rescue and bko-holt put on the image, and again from the committed harness after the second review (`rt16a`, 7f8f0462); illumos (omnios60) plain and full screen PASS the same day, the same way; Haiku (haiku6) built, plain and full screen stopped at Make filesystems (bko-holt's load needs a restart there that neither it nor bko-rescue made); fixed 2026-12-20, plain and full screen PASS (`rt17f`, its logs since deleted; again after the review of 602cbef6, `rt18a`, and of e83e39e6, `rt19a`; with the boot told by its identity, not the clock, `rt20a`, and after that change's review, `rt21a`) (see "Haiku: the restart after partitioning" and "Haiku: the boot's identity"): bko-holt stops after partition on Haiku (exit 6), bko-rescue shows Restart to go on, and Go on resumes after the restart; the disk holding the backup is refused there too).  The `plymouth` branch's PL7 (2026-12-20; docs/design/plymouth.md) added to the Linux launcher the failed-units line in the first notes and on the status screen and the doubled 32x16 font with its step-down rule (see "What RT13 built").  HoltTest2's `GUEST+rescue` cells, 2026-12-23 (see "The +rescue cells").  RT10's own spec (D12), `holt-json.md`, approved 2026-11-24 with every recommendation (J1-J21); D14's first lock amended by J6.
 
 An implementation plan for the stick's terminal UI that `ui.md` describes and
 the user decided on 2026-11-19: one Whiptail-style 80x24 program,
@@ -911,7 +911,8 @@ filled and no image round):
   (`BKO_XCOPY_NO_RESCUE`, said in the round's output), so the copy can't
   roll it back.  The fan-out still never refuses a host for bko-rescue,
   and ImgTest2's pin stays never stale for it: with the fan-out carrying
-  it, holders' pins now find it; being stale for it waits for RT13.
+  it, holders' pins now find it.  (Since RT13 too: no cell runs the pin's
+  own, see "The +rescue cells".)
 - **GateTest2.** `gate:bin:abi`, `gate:bin:static` and `gate:bin:version`
   pass `--rescue` with the host's `~/backotter-work/rescue-bin` when it is
   a directory there.  facts_host.py's `rescue_bin` part gives its
@@ -968,7 +969,8 @@ the console is still the old menu, and RT13's launchers stay unbuilt.
 - **Left lenient, on purpose.** `img-xcopy.sh` still only WARNS when it
   can't bring DEST's rescue-bin in line (the image carries its own;
   DEST's set only feeds a later build there), and ImgTest2's pin is still
-  never stale for bko-rescue (no test runs it from the pin).  GateTest2's
+  never stale for bko-rescue (no cell runs it from the pin: "The +rescue
+  cells").  GateTest2's
   `gate:bin` layers still SKIP a host without a rescue-bin (they check a
   host's sets, not an image); making that a FAIL is the user's call, and
   `gate_judge.py` and `bincheck.sh`, which still say "optional until
@@ -1052,6 +1054,11 @@ first, so the shipped bko-rescue has every bko-holt it needs
     # 5. both sets from N to every other enabled amd64 host (all: chopin included when N isn't it)
     testvm/promote-bins.sh --from "$N" --sets holt-bin,rescue-bin all
 
+    # 6. (since 2026-12-23, "The +rescue cells") each platform restored by the new bko-rescue, before the
+    #    round: due from the refresh, ~62 guest-minutes
+    testvm/test2/t2 HoltTest2 debian13+rescue freebsd15+rescue netbsd11+rescue openbsd8+rescue \
+        dragonfly6+rescue omnios60+rescue haiku6+rescue
+
 Step 4's script comes on bash's stdin, so every command in it takes
 `</dev/null`: one that reads stdin would eat the script's later lines.  On
 2026-12-15 the builds' guest ssh (vm_ssh, no `-n`) took the
@@ -1097,7 +1104,7 @@ keeps OpenBSD's `console-screen` and `console-serial` checks true.
 | pty runs | Python's stdlib `pty`, used by `on-serial.py` | `testvm/rescue/screen.py`: an interpreter of exactly the sequences bko-rescue sends, which fails on anything else and dumps the screen in the golden format; `drive.py`: bko-rescue on a pty of a set size, scripted keys, waits on screen text; `fake-bko-holt`: replays a scenario directory (argv to stdout, stderr and exit; `load --json` streams events with delays) and checks the key files it's given (0600, 0700 directory, no newline, removed after) (RT8) |
 | Image checks | boot-test.py and checks.sh | the three checks above on every image (RT9) |
 | Spike | qubes-drive.py's `shot`, console-type.py's `sendkey` | `testvm/rescue/spike.py`, kept for each new platform release (RT3) |
-| Whole machines | HoltTest1, `HT_VARIANT=img` (img-boot.py) | `HT_VARIANT=rescue`: the image as the rescuer, and bko-rescue driven over the serial console instead of `bko-holt load` over ssh: plain mode, then full screen through `screen.py`; every platform (RT14) |
+| Whole machines | HoltTest1, `HT_VARIANT=img` (img-boot.py) | `HT_VARIANT=rescue`: the image as the rescuer, and bko-rescue driven over the serial console instead of `bko-holt load` over ssh: plain mode, then full screen through `screen.py`; every platform (RT14); plain mode is HoltTest2's `GUEST+rescue` ("The +rescue cells") |
 
 Where they run: `cargo test` and the pty runs on a Linux farm host, in RAM,
 as `gate:holt` does: `gate:rescue`, a layer of GateTest2 and SweepTest2
@@ -3083,7 +3090,8 @@ covered by its unit tests), rw1a-qemu.py, RescueGrind's L1.
   its key line is the tests' pattern (`RESCUE_FIRST` allows keys between
   `s: shell` and `L: lines`).
 - `gate_judge.py` and `bincheck.sh` still say "optional until RT13"; their
-  rewording re-keys every gate layer, so it waits for the user's call.
+  rewording re-keys every gate layer, so it waits for the user's call (as
+  does making their SKIP of a host without a rescue-bin a FAIL).
 
 ## What RT14 built
 
@@ -3120,14 +3128,15 @@ judge.py's dumps).
   the console's rule doesn't allow is a FAIL), and the Done box must draw
   whole, its Restart, Shell and Power off there.  A chooser with nothing to
   offer stops it with the Not offered lines as its why.
-- ht1.sh and ht1-bsd.sh (`t2-only: rescue` blocks: no cell's key changes)
+- ht1.sh and ht1-bsd.sh (`t2-only: rescue` blocks, which key no other cell)
   put this copy's launcher on the image (Linux: in place, the run's sshd moved
   into a scope of its own first, as the getty's restart would take it; the
   BSDs: the root remounted read-write and a reboot into it, img-boot.py's
   sshd started again from the menu), run the driver, then check `load --only
   status` (partition, format, close done; nothing next) and the decoy.  No
   refusals, dry run or stages of their own: bko-rescue's one `load --through
-  close` is the rebuild.  No ledger row.
+  close` is the rebuild.  No ledger row then; a plain run writes one since
+  2026-12-23 ("The +rescue cells").
 - `testvm/test2/tests/test_rescue_drive.py`: the driver's three flows against
   app-test's fake bko-holt (full screen on vt220 and on xterm, plain), the
   secrets, the serial reader's raw-then-screen switch, config-part.py's
@@ -3660,6 +3669,70 @@ and illumos runs' PASS is with this branch's binaries put on the 2026-12-17 imag
 an image round with them is still to come.  UEFI sources and arm64 guests
 are refused by ht1.sh until then.
 
+## The +rescue cells
+
+Built 2026-12-23 (script audit, issue 2): RT14's runs wrote no ledger row, so
+nothing said which bko-rescue had restored a machine.
+
+**The cells.**  HoltTest2 has RT14's run as seven cells, `GUEST+rescue`, one
+BIOS guest per platform (classes.json `holt.variants`): debian13, freebsd15,
+netbsd11, openbsd8, dragonfly6, omnios60 and haiku6.  Plain mode alone: the
+screens' flow and the bko-holt calls are the same in both, and a line of the
+kernel's on the console can't fail it (RT14's zfs lines).  What full screen
+adds is the drawing, which `gate:rescue`'s pty tests hold to the same
+interpreter; `HT_RESCUE_UI=full` stays a run by hand and writes no row.
+
+**What a cell tests** is what the next image will carry, never the pin's own:
+
+- The rescuer is the pinned `--test` image (`img-pin/PLAT`), as `+img`'s.
+- ht1.sh and ht1-bsd.sh put two binaries on it, checked by sha256, before
+  bko-rescue starts.  In a Test2 run (`T2_CELLS`) they are rescue-bin's
+  `PLAT/bko-rescue` (img-refresh-rescue.sh's set, which img-one.sh builds
+  from) and the run's own bko-holt (`HT_HOLT_BIN`, CODE's build, which
+  img-refresh-holt.sh takes).  A host without that bko-rescue refuses (exit
+  2), so the plan places the cell only where it is.  `HT_RESCUE_BIN` and
+  `HT_RESCUE_HOLT` name others; by hand with neither, the run drives the
+  pinned image's own two.
+- The launcher and bko-store are the checkout's, as the next image's;
+  rustic-bko is the pinned image's.
+- The row (rows_holt.py) has both sha256s as the image gave them once they
+  were in place (`logs/rescue-image.txt`, from its `now:` line), in
+  `inputs.bin` and `meta.rescue`, and the image's in `meta.img`.  A PASS
+  that lacks the bko-rescue's, or whose image ran another bko-holt than the
+  run's, isn't valid.  A run by hand writes its row too (rule `test1`).
+
+**When they are due** (plan.py), so that not every bko-holt edit costs seven
+more restores:
+
+| Change | The cells |
+|---|---|
+| no PASS yet; the last run failed | due |
+| rescue-bin's bko-rescue (a refresh) | that platform's due (`changed:bin`) |
+| ht1.sh or ht1-bsd.sh (another variant's blocks aside), rescue-drive.py, config-part.py, img-boot.py, boot-test.py, drive.py, screen.py, the platform's launcher, bko-store; judge.py; the guest | due, as for any HoltTest2 cell's harness, judge and guest |
+| bko-holt's side of what bko-rescue reads: `holt/src/json.rs`, `holt/src/load/jsonout.rs` (classes.json `holt.rescue.protocol`) | due (`holt:protocol`) |
+| the guest's golden plan, in partition, assemble or close | due (`holt:variants`), as `+bigger` and `+oneshot` |
+| a bko-holt change git can't show (no such commit here) | due (`holt:protocol`) |
+| any other bko-holt change; a new pinned image | soft-stale, as `+bigger` and `+oneshot` |
+
+In the 31 days to 2026-12-23, while `--json` was still being written,
+holt/src changed on 29 days and the two protocol files on 16.  The last
+plain-mode PASS by hand took 2.4 guest-minutes on debian13, 6.3 on freebsd15,
+5.1 on netbsd11, 4.7 on openbsd8, 16.8 on dragonfly6, 21.4 on omnios60 and
+5.2 on haiku6: **62 for all seven**, and 21 minutes at least, omnios60's, for
+a run that has them all.  HoltTest2All runs them; SweepTest2 doesn't
+(`holt.rescue.in_sweep`: CLAUDE.md says not to widen it, and it has no
+ImgTest2 child).
+
+**For a new image,** then: HoltTest2, `img-refresh-holt.sh` and
+`img-refresh-rescue.sh`, the +rescue cells (step 6 of "The first image round
+after this"), `img-round.sh`, ImgTest2All.  The cells boot the pinned images,
+so none runs while a round holds `images/.round.lock` or ImgTest2's panel
+holds the pins.
+
+**Not covered:** full screen on a whole machine, UEFI and arm64 sources,
+GELI and softraid ("Not done", above), and linux-arm64's bko-rescue, which
+no ImgTest2 image carries.
+
 ## The app on top (later)
 
 Scoped here so the order is clear; each gets its design when it starts.
@@ -3710,7 +3783,7 @@ Scoped here so the order is clear; each gets its design when it starts.
 | RT11 | The app's first screens: Keyboard, Machine, Network notice, Repository; strings; the config reader (D11) | `src/app/` (and holt/ if D11) | scripted-Ui tests; pty scenarios with fixtures | 2.5 d | RT6, RT7, D11 |
 | RT12 | Disks, Passphrases, Review, Restore, Done; detached load and following; resume; restore logs; `--dry-run` and `holt_args.rs`'s test (D14) | `src/app/` | scripted tests; pty scenarios on fixtures recorded from RT10, failures included | 3.5 d | RT10, RT11 |
 | RT13 | Launchers on every image; test hooks; fonts; the dry-run GRUB entry (D14) | the RT13 table | boot-test reaching the shell through bko-rescue on every image; ImgTest2's `+img` cells unchanged | 1 d | RT12 (RT11 for a preview) |
-| RT14 | HoltTest1 `HT_VARIANT=rescue` | `testvm/holttest1d/ht1.sh`, `ht1-bsd.sh`, a config-partition writer | one guest per platform, plain and full screen | 2.5 d | RT13 |
+| RT14 | HoltTest1 `HT_VARIANT=rescue` (HoltTest2's `GUEST+rescue` since 2026-12-23) | `testvm/holttest1d/ht1.sh`, `ht1-bsd.sh`, a config-partition writer | one guest per platform, plain and full screen | 2.5 d | RT13 |
 | | *≈ 21-22 d in all; RT1-RT9 ≈ 8.5 d* | | | | |
 
 Source changes go through High-effort subagents, as the rest of bko's code

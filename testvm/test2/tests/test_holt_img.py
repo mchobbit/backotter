@@ -105,6 +105,29 @@ class Flow(unittest.TestCase):
         self.assertIn("ONLY_ELSEWHERE=debian12", qs[1])
         self.assertTrue(any("a build is under way" in n for n in res["notes"]))
 
+    def test_a_rescue_cell_takes_the_pin_and_the_build_and_the_gate(self):
+        """+rescue (docs/design/rescue-tui.md "The +rescue cells"): the pinned image, with CODE's bko-holt on it."""
+        r = Remote({}, pins={"cinqcent": {"linux": {"ok": False, "why": "a build is under way (no done.exit)"}}})
+        self.go([self.PC("holt:debian13+rescue", "changed:bin", keys_=self.both()),
+                 self.PC("holt:debian13", "holt:code", keys_=self.both())], remote=r)
+        self.assertEqual(self.gated, 1)
+        self.assertEqual({h: p for h, p, _ in r.pins_asked}, {"chopin": ["linux"], "cinqcent": ["linux"]})
+        starts = [c[0] for h, op, *c in r.calls if op == "start"]
+        self.assertEqual(len([c for c in starts if "build-holt.sh" in c]), 1)
+        qs = [c for c in starts if "ht1-queue.sh" in c]
+        self.assertTrue(all("HT_HOLT_BIN=" in c for c in qs), qs)
+        # a host with no usable pin leaves that line alone to the others, not its guest's plain one
+        self.assertEqual([re.findall(r"ONLY_ELSEWHERE=('[^']*'|\S*)", c) for c in qs if "debian13+rescue" in c],
+                         [["debian13+rescue"]])
+        self.assertEqual(sorted(r.written[("cinqcent", holt.QUEUE + "/t2h-20261108T0300-abcd/todo")].split()),
+                         ["debian13", "debian13+rescue"])
+
+    def test_a_rescue_cell_alone_has_them_too(self):
+        self.go([self.PC("holt:netbsd11+rescue", "changed:bin", keys_=self.both())])
+        self.assertEqual(self.gated, 1)
+        self.assertEqual({h: p for h, p, _ in self.remote.pins_asked}, {"chopin": ["netbsd"], "cinqcent": ["netbsd"]})
+        self.assertEqual(len([1 for h, op, *c in self.remote.calls if op == "start" and "build-holt.sh" in c[0]]), 1)
+
     def test_a_mixed_run_builds_for_the_plain_cells_and_gates(self):
         self.go([self.PC("holt:debian13", "holt:code", keys_=self.both()),
                  self.PC("holt:debian12+img", "img:panel", keys_=self.both())])
@@ -273,14 +296,19 @@ class Driver(unittest.TestCase):
                 self.skipTest("no realpath or awk")
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(r.stdout.split(), ["debian12+img", "5", "4", "table"])
+            r = subprocess.run(["bash", os.path.join(HT, "ram-size.sh"), "--table", table, "--peaks", "/dev/null", "debian12+rescue"],
+                               capture_output=True, text=True)
+            self.assertEqual(r.stdout.split(), ["debian12+rescue", "5", "4", "table"], r.stderr)    # (its guest's size)
             r = subprocess.run(["bash", os.path.join(HT, "ram-size.sh"), "--table", table, "--peaks", "/dev/null", "debian12+nope"],
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 2)
 
     def test_the_queue_takes_the_variant(self):
         q = src("ht1-queue.sh")
-        self.assertRegex(q, r"LINE_RE=.*\|img[|)]")
-        self.assertRegex(q, r"\((?:[a-z]+\|)*img(?:\|[a-z0-9+\[\]-]+)*\)\$ \]\] && gv=")
+        for v in ("img", "rescue"):
+            for name in ("ht1-queue.sh", "ht1-farm.sh"):
+                self.assertRegex(src(name), rf"LINE_RE=.*\|{v}[|)]", name)
+            self.assertRegex(q, rf"\((?:[a-z]+\|)*{v}(?:\|[a-z0-9+\[\]-]+)*\)\$ \]\] && gv=")
 
     def test_img_boot_shell_lines(self):
         import importlib.util

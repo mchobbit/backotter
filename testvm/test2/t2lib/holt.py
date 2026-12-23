@@ -38,6 +38,8 @@ the copy on each host, write_cells(), replan(), the StopEngine).  In order:
   0. +img cells (ImgTest2's panel) run on the pinned rescue image's own binaries: no CODE
      build for them, and no fast gate when they are all there is.  The pin of their
      platforms (`t2-host tool img pin P...`) is made on each host before the image sums.
+     +rescue cells boot the pin too, but the image gets CODE's bko-holt and rescue-bin's
+     bko-rescue: they have the build and the gate, as a plain cell.
   1a. Image sums: a due cell's guest with no generation, or one-time rescuer copy
      with no .sha256, gets its sum cached by `t2-host imgsum` on each host that may
      run it (contract 1.4), and ctx.facts get it, so the re-plan keys it as the
@@ -51,7 +53,7 @@ the copy on each host, write_cells(), replan(), the StopEngine).  In order:
      run's default host first, then hosts.tie_key's order, kept in holt.json: F15)
      /bkoscratch/holttest1d/queue/RUN/todo, canaries first, then the guests whose
      golden plan changed, then the rest, each part biggest first
-     (ht1-queue.sh --order), its +img lines among themselves longest first
+     (ht1-queue.sh --order), its +img and +rescue lines among themselves longest first
      (img_longest_first); a runner on every host from the copy, as m,
      detached (BASEPORT 2600, MAXJOBS the host's holt_jobs in testvm/hosts.json, 3 by
      default; the others with QHOST the queue host),
@@ -216,6 +218,12 @@ def is_img(cell):
     return cell.endswith("+img")
 
 
+def on_pin(cell):
+    """A +img or +rescue cell: the pinned rescue image rebuilds (a +rescue one with this run's
+    bko-holt and rescue-bin's bko-rescue put on it)."""
+    return cell.endswith(("+img", "+rescue"))
+
+
 def spec_of(ctx):
     sf = ctx.specs.get("holt") if getattr(ctx, "specs", None) is not None else None
     return sf
@@ -336,12 +344,12 @@ def order_groups(pcs):
 
 
 def img_longest_first(lines, walls):
-    """LINES (ht1-queue.sh's order: biggest D first) with their +img lines, among themselves,
-    longest estimated wall first (WALLS: {line: wall_s}), in the places the +img lines held:
-    the other lines keep theirs.  A +img line has a small D and runs in a RAM slot only, so
+    """LINES (ht1-queue.sh's order: biggest D first) with their +img and +rescue lines, among
+    themselves, longest estimated wall first (WALLS: {line: wall_s}), in the places those lines
+    held: the other lines keep theirs.  Such a line has a small D and runs in a RAM slot only, so
     the D order put the panel's longest line (dragonfly6+img, 16 gm, a D of 3) last, and a
     panel spread over six hosts ended a line's length after the rest (img-speed.md §10, I9)."""
-    at = [i for i, x in enumerate(lines) if x.endswith("+img")]
+    at = [i for i, x in enumerate(lines) if on_pin(x)]
     img = sorted((lines[i] for i in at), key=lambda x: -(walls.get(x) or 0))   # (stable: ties keep the D order)
     out = list(lines)
     for i, x in zip(at, img):
@@ -1484,15 +1492,15 @@ class Runner:
                 self.notes.append(f"{h}: t2-host imgsum gave no sum for {', '.join(miss[:5])}")
         return added
 
-    # --- 0. the pins of +img cells ---------------------------------------------------------------------
+    # --- 0. the pins of +img and +rescue cells ---------------------------------------------------------
     def ensure_pins(self, pcs):
-        """The rescue image pinned on each host that may run a +img cell, as ensure_imgsums
-        does the sums: HoltTest2 G+img works alone, and the re-plan keys what the jobs will
-        boot.  A host where the pin was refused keeps the cell out of its queue
-        (self.pin_bad), and a cell no host can pin says why."""
+        """The rescue image pinned on each host that may run a +img or +rescue cell, as
+        ensure_imgsums does the sums: HoltTest2 G+img works alone, and the re-plan keys what the
+        jobs will boot.  A host where the pin was refused keeps the cell out of its queue
+        (self.pin_bad: its line, not its guest's others), and a cell no host can pin says why."""
         wanted = {}
         for pc in pcs:
-            if is_img(pc.cell):
+            if on_pin(pc.cell):
                 for h in self.hosts:
                     if not getattr(pc, "keys", None) or h in pc.keys:
                         wanted.setdefault(h, set()).add(plat_of(self.sf, pc.cell))
@@ -1519,7 +1527,7 @@ class Runner:
                 self.notes.append(f"{h}: {p}'s rescue image isn't usable here: {why}")
         self.pin_bad = {}
         for h, by in fails.items():
-            self.pin_bad[h] = sorted({base_guest(pc.cell) for pc in pcs if is_img(pc.cell)
+            self.pin_bad[h] = sorted({todo_line(pc.cell) for pc in pcs if on_pin(pc.cell)
                                       and plat_of(self.sf, pc.cell) in by})
         self.state["pin_bad"] = self.pin_bad
 
@@ -2376,9 +2384,9 @@ class Runner:
                 self.stops.append("stop-family: " + why)
                 return self.result(start, pcs, exit_=1)
             self.replan()
-            # (A re-plan can add +img cells: their pins, then their sums.)
+            # (A re-plan can add +img and +rescue cells: their pins, then their sums.)
             first = {pc.cell for pc in pcs}
-            if any(is_img(pc.cell) and pc.cell not in first for pc in self.due()):
+            if any(on_pin(pc.cell) and pc.cell not in first for pc in self.due()):
                 self.ensure_pins(self.due())
             # (Cells the re-plan added may need image sums of their own: then once more.)
             if self.ensure_imgsums(self.due()):

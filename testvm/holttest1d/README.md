@@ -1778,8 +1778,10 @@ are as ever (fsmeta, the boot, health, judge.py's dumps).  The rebuild:
   status can't see, are a note), and the decoy must keep its filesystem.
 
 No refusals, dry run or stage-by-stage load: bko-rescue's one `load
---through close` is the rebuild.  It writes no Test2 ledger row (no cell is
-a rescue one), and its lines are `# t2-only: rescue` blocks.  Not built yet,
+--through close` is the rebuild.  Plain mode is HoltTest2's cell
+`GUEST+rescue` (docs/design/rescue-tui.md, "The +rescue cells") and writes
+its ledger row, a run by hand too; full mode is no cell and writes none.  Its
+lines are `# t2-only: rescue` blocks, which key those cells alone.  Not built yet,
 and refused at the start (exit 2), never run with a setting dropped:
 GELI or softraid sources, UEFI sources (bko-rescue's load
 writes NVRAM, and verify boots on a fresh one), arm64 guests (the getty
@@ -1827,11 +1829,14 @@ harness FAIL, not a PASS.
 `HT_RESCUE_BIN=FILE` puts FILE on the image as its bko-rescue, for one newer
 than the pin's (ht1.sh with this copy's bko-store beside it; ht1-bsd.sh onto
 the root with the launcher, before the reboot or the console's restart).
-On the BSDs, illumos and Haiku `HT_RESCUE_HOLT=FILE` puts FILE there as the
-image's bko-holt too, the one
-bko-rescue's plan and load run (source, backup and verify keep the pin's):
+`HT_RESCUE_HOLT=FILE` puts FILE there as the image's bko-holt too, the one
+bko-rescue's plan and load run, and the source's and verify's dumps are
+FILE's (the backup keeps the pin's rustic-bko):
 build both natively with `build-holt.sh` (`HOLT_CRATE=rescue` for
-bko-rescue) into a directory of the run's own.  It needs the pin and the RAM disk, as `+img` does, and mtools
+bko-rescue) into a directory of the run's own.  In a Test2 run (`T2_CELLS`)
+the two are always given, what the next image will carry unless set:
+rescue-bin's `PLAT/bko-rescue`, refused (exit 2) where the host hasn't it, and
+the run's own bko-holt (`HT_HOLT_BIN`'s).  It needs the pin and the RAM disk, as `+img` does, and mtools
 and qemu-io on the host:
 
     cd ~/backotter-work && WEAR_TAG=ht1:RUN:GUEST HT_PORT=2697 HT_VARIANT=rescue [HT_RESCUE_UI=full] \

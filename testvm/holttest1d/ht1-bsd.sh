@@ -105,12 +105,14 @@ fi
 # remounted read-write first); img-boot.py gets its sshd again from the launcher's menu.
 # illumos, whose root is in RAM, restarts its serial console's SMF instance instead, the
 # run's sshd first started again in a contract of its own (rescue_rebuild).  Not built yet:
-# GELI or softraid sources (bko-rescue asks for their passphrases).  Its
-# directory is GUEST-rescue (GUEST-rescue-full), and it writes no Test2 ledger row.
+# GELI or softraid sources (bko-rescue asks for their passphrases).
 # HT_RESCUE_BIN=FILE puts FILE on the image as its bko-rescue (as ht1.sh's), and
 # HT_RESCUE_HOLT=FILE puts FILE there as the image's bko-holt (the one bko-rescue runs: its
 # plan and its load), for builds newer than the pin's; both go onto the root with the
-# launcher, before the reboot.  Source, backup and verify keep the pin's bko-holt.
+# launcher, before the reboot.  The source's and verify's dumps are HT_RESCUE_HOLT's too.
+# Plain mode, in GUEST-rescue, is HoltTest2's cell GUEST+rescue, which takes rescue-bin's
+# bko-rescue and the run's own bko-holt for them, as ht1.sh's; full mode, in
+# GUEST-rescue-full, is no cell and writes no Test2 ledger row.
 RESCUE="" RESCUE_UI="" RESCUE_FAILED=""
 if [[ $VARIANT == rescue ]]; then
     RESCUE_UI=${HT_RESCUE_UI:-plain}
@@ -128,7 +130,9 @@ if [[ $VARIANT == rescue ]]; then
         command -v "$c" >/dev/null || { echo "ht1-bsd: HT_VARIANT=rescue: no $c on $(hostname -s) (mtools, qemu-utils)" >&2; exit 2; }
     done
     RESCUE=1 VARIANT=img
-    ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_VARIANT=rescue is not the +img cell's run)" >&2; }
+    if [[ $RESCUE_UI != plain ]]; then
+        ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_RESCUE_UI=$RESCUE_UI is no cell's run: the +rescue cells are plain mode's)" >&2; }
+    fi
 fi
 # t2-only-end
 # t2-only: bs2
@@ -300,6 +304,19 @@ if ((IMG)); then
         { echo "ht1-bsd: +img: img-boot.d/$PLAT.json doesn't read as JSON" >&2; exit 2; }
     export HT_RUSTIC=$IMG_PIN/rustic-bko HT_HOLT=$IMG_PIN/bko-holt
 fi
+# t2-only: rescue
+# (Its bko-rescue and bko-holt, as ht1.sh's: HT_RESCUE_BIN's and HT_RESCUE_HOLT's files; in a
+# Test2 run rescue-bin's and HT_HOLT_BIN's; else the pin's.  ht_holt_pick, below, then takes
+# the same bko-holt for the dumps.)
+if [[ -n $RESCUE ]]; then
+    if [[ -n ${T2_CELLS:-} ]]; then
+        export HT_RESCUE_BIN=${HT_RESCUE_BIN:-$W/rescue-bin/$PLAT/bko-rescue}
+        [[ -f $HT_RESCUE_BIN && -x $HT_RESCUE_BIN ]] || { echo "ht1-bsd: HT_RESCUE_BIN: no executable $HT_RESCUE_BIN" >&2; exit 2; }
+    fi
+    if [[ -n ${HT_RESCUE_HOLT:-} ]]; then export HT_HOLT=$HT_RESCUE_HOLT
+    elif [[ -n ${T2_CELLS:-} ]]; then unset HT_HOLT; ht_holt_pick "$PLAT"; export HT_RESCUE_HOLT=$HOLT; fi
+fi
+# t2-only-end
 # The pin as this run took it: the image's and the binaries' size, mtime and
 # inode, and rescuer.img.sha256's hash (what the row is keyed to).  A re-pin
 # renames over them; the rebuild checks the pin is still this one, else it
@@ -2785,8 +2802,10 @@ if ((IMG)); then ht_manifest "$rimg" "$IMG_PIN/rescuer.img" "$HERE/img-boot.py" 
 else ht_manifest "$rimg" "${be_sh[@]}"; fi
 # t2-only: rescue
 # (The driver, its helpers and the launchers this copy puts on the image, by their sha256: the
-# manifest's own list has the harness, not them.)
-[[ -z $RESCUE ]] || for f in "${RESCUE_INPUTS[@]}"; do echo "sha256 $(sha256sum "$f" | cut -d' ' -f1) $f"; done >>"$R/logs/manifest.txt"
+# manifest's own list has the harness, not them.  And the bko-rescue the run will drive.)
+[[ -z $RESCUE ]] || for f in "${RESCUE_INPUTS[@]}" "${HT_RESCUE_BIN:-$IMG_PIN/bko-rescue}"; do
+    [[ ! -f $f ]] || echo "sha256 $(sha256sum "$f" | cut -d' ' -f1) $f"
+done >>"$R/logs/manifest.txt"
 # (phases.tsv's rows before this run's phases: a rerun of some phases in R has the others'.)
 rows0=0; [[ -z $RESCUE ]] || rows0=$(awk 'NR > 1' "$R/logs/phases.tsv" 2>/dev/null | grep -c .)
 # t2-only-end

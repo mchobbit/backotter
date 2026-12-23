@@ -61,9 +61,17 @@
       "oneshot": ["debian13", "mint22", "arch", "alpine324"],
       "degraded": ["debian13-stack", "ubuntu26-raid"],
       "reformat-ext4": ["debian13", "leap16", "anduinos2", "biglinux", "pclinuxos-bios"],
-      "reformat-xfs": ["fedora44", "void-musl"]
+      "reformat-xfs": ["fedora44", "void-musl"],
+      "rescue": ["debian13", "freebsd15", "netbsd11", "openbsd8", "dragonfly6", "omnios60", "haiku6"]
     },
-    "variants_why": "reformat-TYPE: ht1.sh's HT_VARIANT=reformat-TYPE, HT_REFORMAT=/=TYPE (bko-holt load --reformat /=TYPE, docs/design/reformat.md) judged by judge.py --reformat; one guest per boot family: debian13 GRUB BIOS off ext4, fedora44 BLS off btrfs, void-musl GRUB with an ext4 /boot, leap16 Secure Boot and SELinux off btrfs with snapper, anduinos2 the ESP's GRUB stubs off btrfs, biglinux grub-btrfs's menu off btrfs, pclinuxos-bios a nash mkinitrd image off XFS. Unlike bigger and oneshot, a holt code change makes them due as it does a plain cell (plan.py holt_code_rule), and their golden plans (holt/tests/corpus GUEST/plan+reformat-TYPE.txt) count as the cell's",
+    "variants_why": "reformat-TYPE: ht1.sh's HT_VARIANT=reformat-TYPE, HT_REFORMAT=/=TYPE (bko-holt load --reformat /=TYPE, docs/design/reformat.md) judged by judge.py --reformat; one guest per boot family: debian13 GRUB BIOS off ext4, fedora44 BLS off btrfs, void-musl GRUB with an ext4 /boot, leap16 Secure Boot and SELinux off btrfs with snapper, anduinos2 the ESP's GRUB stubs off btrfs, biglinux grub-btrfs's menu off btrfs, pclinuxos-bios a nash mkinitrd image off XFS. Unlike bigger and oneshot, a holt code change makes them due as it does a plain cell (plan.py holt_code_rule), and their golden plans (holt/tests/corpus GUEST/plan+reformat-TYPE.txt) count as the cell's. rescue: HT_VARIANT=rescue, holt.rescue below",
+    "rescue": {
+      "about": "The +rescue cells (docs/design/rescue-tui.md, 'The +rescue cells'): one BIOS guest per platform, restored by bko-rescue over the pinned image's serial console; the bko-rescue is rescue-bin's, which the next image carries",
+      "protocol": ["holt/src/json.rs", "holt/src/load/jsonout.rs"],
+      "protocol_why": "bko-holt's side of what bko-rescue reads (its --json documents and events): a change to one makes the cells due. Any other bko-holt change does what it does to a +bigger or +oneshot cell (the golden plans' partition, assemble and close), so an edit of restore.rs doesn't cost seven more restores, about 62 guest-minutes",
+      "in_sweep": false,
+      "in_sweep_why": "SweepTest2 isn't widened (CLAUDE.md) and has no ImgTest2 child; HoltTest2 and HoltTest2All have the cells"
+    },
     "variant_stages": ["partition", "assemble", "close"],
     "pins": {},
     "pins_why": "{guest: host}: a source that runs on that host only (README Queues ONLY_ELSEWHERE). None since 2026-11-26 (docs/design/img-speed.md F11): redox's tools are on every host; openbsd8 and dragonfly6 (and the illumos sources) go by a file instead, plan.py holt_prep: their cells key only on the hosts whose facts list their one-time rescuer prep (holt/spec.json's NAME.qcow2: openbsd8-newduid on chopin, copland and cage; dragonfly6-newfsid copied from cinqcent to every host), anywhere when no host has it (ht1-bsd.sh makes it)",

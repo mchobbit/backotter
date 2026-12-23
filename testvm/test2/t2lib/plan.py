@@ -37,7 +37,7 @@ FLAKES = "testvm/test2/stic/flakes.json"
 WATCH_ROOTS = ("testvm", "stick", "holt")
 RAM_SIZE = "testvm/holttest1d/ram-size.sh"
 # ram-size.sh's GUEST[+VARIANT] (a name it refuses would fail the whole call)
-RAM_SIZE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*([+](bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|reformat-[a-z0-9]+))?\Z")
+RAM_SIZE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*([+](bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|rescue|reformat-[a-z0-9]+))?\Z")
 # The gate layers when the gate spec is missing: the per-host loops on gate_hosts() (the default hosts).
 GATE_FALLBACK = (("holt", "rescue", "fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic", "bin:abi",
                   "bin:static", "bin:version")
@@ -176,7 +176,7 @@ class Ctx:
     ledger         the merged rows, ordered by (t, id)
     copy_preview   {"id", "dirty", "commit"} of the copy a run would make
     options        universe [cells] (test only), classes (dict), bko_git, now (epoch), pulled
-                   {host: {t, rows, stale}}, running {cell: run} ("+img": every +img cell's), running_skip
+                   {host: {t, rows, stale}}, running {cell: run} ("+img": every +img and +rescue cell's), running_skip
                    (those cells not-runnable: a holt run's own plan), inputs_fn(cell, host, opts) for
                    tests, heads {repo: commit}, drive (module), plandiff (module), last_sweep (sweep.json's),
                    extra_due (cells or {cell: why}, rule canary:carried), identity_bad {guest: why}
@@ -678,6 +678,8 @@ class Planner:
             src = [g for f in h["families"].values() for g in f] + list(h.get("no_family", []))
             cells = [f"holt:{g}" for g in sorted(set(src)) if self.ctx.arch_ok(g)]
             for v, gs in h["variants"].items():
+                if v == "rescue" and self.w.sweep and not (h.get("rescue") or {}).get("in_sweep"):
+                    continue
                 cells += [f"holt:{g}+{v}" for g in gs]
             if self.img_asked(u):
                 cells += self.img_cells()
@@ -877,9 +879,9 @@ class Planner:
             else:
                 v.hosts = list(reach)
             self.fit_capabilities(v)
-            if v.variant == "img":
+            if v.variant in ("img", "rescue"):
                 if not v.why_not:
-                    self.place_img_panel(v)
+                    (self.place_img_panel if v.variant == "img" else self.place_rescue)(v)
             elif self.holt_uefi(v.name) and v.hosts and hosts_table.guest_arch(v.name) == "amd64":
                 with_u = [h for h in v.hosts if self.has_uefi_rescuer(h)]
                 if with_u:
@@ -1003,8 +1005,8 @@ class Planner:
         """What of HoltTest's host inputs (facts' caps) holt cell V needs on H: the BIOS
         rescuer (a Linux source, a UEFI one too: ht1.sh refuses a rebuild without it before it
         picks rescuer-uefi.qcow2, as ht1-queue.sh's cant_why; an offline one) and bin/'s debs
-        (a Linux source).  None for +img (the image is both) and the BSDs."""
-        if v.family != "holt" or v.variant == "img":
+        (a Linux source).  None for +img and +rescue (the image is both) and the BSDs."""
+        if v.family != "holt" or v.variant in ("img", "rescue"):
             return []
         sf = self.ctx.specs.get("holt")
         try:
@@ -1024,8 +1026,9 @@ class Planner:
     def holt_files(self, v):
         """The rescuer images holt cell V's own spec entry names beside its kind's, which ht1.sh
         refuses to start without (exit 2) and no run makes: an amd64 Linux source's
-        (pclinuxos-bios: rescuer-uefi.qcow2).  None for +img, whose rescuer the image replaces, the
-        BSDs, whose copies ht1-bsd.sh makes (holt_prep), or an offline or arm64 source (holt_inputs)."""
+        (pclinuxos-bios: rescuer-uefi.qcow2).  None for +img and +rescue, whose rescuer the image
+        replaces, the BSDs, whose copies ht1-bsd.sh makes (holt_prep), or an offline or arm64
+        source (holt_inputs)."""
         if v.family != "holt" or hosts_table.guest_arch(v.name) != "amd64":
             return []
         sf = self.ctx.specs.get("holt")
@@ -1298,7 +1301,7 @@ class Planner:
         """holt_need on H as H's runner reserves it: on a host whose holt_disk_mode is on (the
         host table), a cell over H's RAM-disk ceiling (its D) runs on /bkoscratch there
         (ht1-queue.sh's DISK_OVER: --reserve 0 M), so only its memory is held to the ceiling.
-        Not a +img cell: ht1.sh runs +img only in the RAM disk, so its D stays held to the ceiling.
+        Not a +img or +rescue cell: ht1.sh runs them only in the RAM disk, so its D stays held to the ceiling.
         A host whose scratch_mode is overflow or ssd (RAM first, the SSD for overflow, 2026-11-23)
         does the same, under cmp-run.sh --reserve-ssd D M, and so only with room for the cell's D
         on its SSD (the facts' free space of /bkoscratch above the host's ssd_floor_gib; unknown:
@@ -1310,7 +1313,7 @@ class Planner:
         with no SSD slot is ram, with no RAM slot ssd.  How many jobs run at once is holt_jobs,
         whatever the slots (the estimate's packing, estimates.pack)."""
         n = self.holt_need(v, h)
-        if n is None or v.variant == "img":
+        if n is None or v.variant in ("img", "rescue"):
             return n
         lim = hosts_table.limits(h)
         mode = hosts_table.holt_scratch(h)
@@ -1381,6 +1384,36 @@ class Planner:
         if e.get("blocked"):
             v.hosts, v.why_not = [], f"blocked: {e['blocked']}"
             return
+        self.place_pinned(v, plat)
+
+    def place_rescue(self, v):
+        """A +rescue cell goes to the hosts with its platform's image whose rescue-bin has the
+        platform's bko-rescue, the one the run puts on it."""
+        plat = self.spec_plat(v.name)
+        self.place_pinned(v, plat)
+        have = [h for h in v.hosts if self.rescue_bin_of(h, plat)]
+        if v.hosts and not have:
+            v.why_not = (f"no rescue-bin/{plat}/bko-rescue on {', '.join(v.hosts)}: the next image's comes from there"
+                         f" (stick/img-refresh-rescue.sh COMMIT {plat})")
+        elif len(have) < len(v.hosts):
+            v.pc.reasons_extra = list(getattr(v.pc, "reasons_extra", None) or []) + [
+                f"only {', '.join(have)} have rescue-bin/{plat}/bko-rescue"]
+        v.hosts = have
+
+    def rescue_bin_of(self, h, plat):
+        """The sha256 of PLAT's bko-rescue in host H's rescue-bin (the next image's), or None."""
+        return (((self.ctx.facts.get(h) or {}).get("rescue_bin") or {}).get("sums") or {}).get(plat)
+
+    def spec_plat(self, guest):
+        """The platform of holt source GUEST (holt/spec.json's plat; linux without one)."""
+        sf = self.ctx.specs.get("holt")
+        try:
+            return (sf.entry(guest).get("plat") if sf is not None else None) or "linux"
+        except KeyError:
+            return "linux"
+
+    def place_pinned(self, v, plat):
+        """Cell V boots PLAT's pinned rescue image: the hosts with a current one, their pin's binaries the image's."""
         why = self.image_round_why(v.hosts)
         if why:
             v.hosts, v.why_not = [], why
@@ -2075,7 +2108,8 @@ class Planner:
         """{(family, name, value): {cell: [row, newest first]}}: every valid, committed, decisive
         stic and holt row, by the binaries it names.  Never a +img cell's: a panel tests the image
         itself, it is no evidence for letting that image be tested, and its FAIL is the
-        img:panel-owed rule's to answer."""
+        img:panel-owed rule's to answer.  A +rescue cell's row speaks for its bko-rescue alone,
+        and no other cell's does: its bko-holt and rustic-bko are the other cells' to vouch for."""
         if self._binrows is None:
             out = {}
             for cell, rs in self.rows_by_cell.items():
@@ -2085,7 +2119,7 @@ class Planner:
                 for r in sorted(rs, key=lambda x: (row_t(x), x.get("id", "")), reverse=True):
                     if r.get("kind") in DECISIVE_KINDS and r.get("verdict") in DECISIVE_VERDICTS and self.valid(r)[1]:
                         for n, val in ((r.get("inputs") or {}).get("bin") or {}).items():
-                            if "#" not in n:
+                            if "#" not in n and n.endswith("/bko-rescue") == cell.endswith("+rescue"):
                                 out.setdefault((fam, n, val), {}).setdefault(cell, []).append(r)
             self._binrows = out
         return self._binrows
@@ -2462,16 +2496,16 @@ class Planner:
             return self.holt_all(v, "--holt-bin: a ready set counts only where its binaries are equal (R14)")
         pbin = (P.get("inputs") or {}).get("bin") or {}
         if any(n.endswith("bko-holt") and not str(x).startswith("code:") for n, x in pbin.items()):
-            return self.holt_all(v, "its last PASS used a bko-holt that isn't a CODE build (R14)")
+            return self.holt_unknown(v, "its last PASS used a bko-holt that isn't a CODE build (R14)")
         old = (P.get("meta") or {}).get("holt", {}).get("commit") or P.get("commit")
         full = self.ctx.git.rev(old) if old else None
         if not full:
-            return self.holt_all(v, f"holt code diff unknown (no commit {old or '?'} here)")
+            return self.holt_unknown(v, f"holt code diff unknown (no commit {old or '?'} here)")
         dirty = P.get("dirty") if (P.get("meta") or {}).get("holt", {}).get("commit") in (None, P.get("commit")) else {}
         ch = self.changed_paths(full, dirty or {}, ("holt",))
         paths = carry.holt_code_paths(ch)
         if not paths:
-            return self.holt_all(v, "holt's code digest changed, but no code path differs from its last PASS's tree")
+            return self.holt_unknown(v, "holt's code digest changed, but no code path differs from its last PASS's tree")
         ok, bad = carry.version_only_files(
             paths, lambda p: carry.old_content(self.ctx.git, self.ctx.head, full, dirty or {}, p),
             self.ctx.git.worktree)
@@ -2482,6 +2516,10 @@ class Planner:
         # version-only on its own: only the other paths decide plan-visible
         vis_paths = [b[:-len(" added")] if b.endswith(" added") else b[:-len(" deleted")] if b.endswith(" deleted")
                      else b for b in bad]
+        if v.variant == "rescue":       # (then as +bigger and +oneshot: no plan shows what bko-rescue reads)
+            proto = [p for p in vis_paths if p in (self.cls["holt"].get("rescue") or {}).get("protocol", ())]
+            if proto:
+                return "due", "holt:protocol", f"bko-holt's side of what bko-rescue reads changed: {', '.join(proto)}"
         golden, known = self.golden_changes(full, dirty or {})
         mine = golden.get(v.name if v.variant is None else f"{v.name}+{v.variant}")
         base = golden.get(v.name)
@@ -2527,6 +2565,12 @@ class Planner:
         if v.variant is None or words.is_reformat(v.variant):   # (+reformat-TYPE: as its guest's plain cell)
             return "due", "holt:code", why
         return "none", None, why + " (a variant runs on its plan diff)"
+
+    def holt_unknown(self, v, why):
+        """holt_all for a change that can't be read: a +rescue cell runs then, too."""
+        if v.variant == "rescue":
+            return "due", "holt:protocol", why + ": whether what bko-rescue reads changed isn't known"
+        return self.holt_all(v, why)
 
     def golden_changes(self, old_commit, old_dirty):
         """{GUEST or GUEST+bigger: [stage...]} whose golden plan changed, from (a) the corpus's
@@ -2859,7 +2903,7 @@ class Planner:
         running = self.ctx.options.get("running") or {}
         skip = self.ctx.options.get("running_skip")   # (a holt run's own plan: another run has these cells)
         for v in views:
-            r = running.get(v.cell) or (running.get("+img") if v.cell.endswith("+img") else None)
+            r = running.get(v.cell) or (running.get("+img") if v.cell.endswith(("+img", "+rescue")) else None)
             if r:
                 v.pc.running = r
                 if skip and v.pc.status == "due":

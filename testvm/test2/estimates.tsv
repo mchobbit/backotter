@@ -355,6 +355,13 @@ holt	holt:dragonfly6+img	15.38	922	0.00	-	test2.md ImgTest2 Cost: the panel's fi
 holt	holt:omnios60+img	5.62	337	0.00	-	test2.md ImgTest2 Cost: the panel's figure
 holt	holt:oi2610+img	5.63	338	0.00	-	openindiana.md: as holt:omnios58+img (the panel's figure), until measured (est.)
 holt	holt:haiku6+img	3.35	201	0.00	-	test2.md ImgTest2 Cost: the panel's figure
+holt	holt:debian13+rescue	2.42	145	0.00	-	peaks.tsv: debian13-rescue PASS, run bb12c on chopin, 12-22
+holt	holt:freebsd15+rescue	6.33	380	0.00	-	peaks.tsv: freebsd15-rescue PASS, run rt16a on cinqcent, 12-20
+holt	holt:netbsd11+rescue	5.05	303	0.00	-	peaks.tsv: netbsd11-rescue PASS, run rt16a on chopin, 12-20
+holt	holt:openbsd8+rescue	4.73	284	0.00	-	peaks.tsv: openbsd8-rescue PASS, run rt16a on cage, 12-20
+holt	holt:dragonfly6+rescue	16.80	1008	0.00	-	peaks.tsv: dragonfly6-rescue PASS, run rt16a on clementi, 12-20
+holt	holt:omnios60+rescue	21.43	1286	0.00	-	peaks.tsv: omnios60-rescue PASS, run rt16a on cinqcent, 12-20
+holt	holt:haiku6+rescue	5.18	311	0.00	-	peaks.tsv: haiku6-rescue PASS, run rt21a on cinqcent, 12-20
 holt	holt:endeavouros	4.00	240	0.00	-	contract: about one Linux source, 11-09
 holt	holt:endeavouros-grub	4.00	240	0.00	-	contract: about one Linux source, 11-09
 holt	holt:manjaro	4.00	240	0.00	-	contract: about one Linux source, 11-09

@@ -188,14 +188,22 @@ fi
 # HT_RESCUE_UI=full the full screen held to screen.py's interpreter.  No refusals, dry run or
 # stages of ht1.sh's own: bko-rescue's one load --through close is the rebuild; verify is
 # as ever.  HT_RESCUE_BIN=FILE puts FILE on the image as its bko-rescue (and this copy's
-# bko-store beside it), for a bko-rescue newer than the pin's.  Its directory is
-# GUEST-rescue (GUEST-rescue-full), and it writes no Test2 ledger row: no cell is a rescue
-# one.  (A t2-only block, as these below: they key no cell and do nothing in another run.)
+# bko-store beside it), for a bko-rescue newer than the pin's; HT_RESCUE_HOLT=FILE puts FILE
+# there as its bko-holt, and the dumps are FILE's too.
+# Plain mode, in GUEST-rescue, is HoltTest2's cell GUEST+rescue; full mode, in
+# GUEST-rescue-full, is no cell and writes no Test2 ledger row.  In a Test2 run (T2_CELLS)
+# the two aren't the pin's but what the next image will carry: rescue-bin's bko-rescue
+# (stick/img-refresh-rescue.sh's set) and the run's own bko-holt (HT_HOLT_BIN's, CODE's
+# build).  (A t2-only block, as these below: only the +rescue cells key them, and they do
+# nothing in another run.)
 RESCUE="" RESCUE_UI="" RESCUE_FAILED=""
 if [[ ${HT_VARIANT:-} == rescue ]]; then
     RESCUE_UI=${HT_RESCUE_UI:-plain}
     [[ $RESCUE_UI == plain || $RESCUE_UI == full ]] || { echo "HT_RESCUE_UI: plain or full, not $RESCUE_UI" >&2; exit 2; }
-    [[ -z ${HT_RESCUE_BIN:-} || -x ${HT_RESCUE_BIN:-} ]] || { echo "ht1: HT_RESCUE_BIN: no executable $HT_RESCUE_BIN" >&2; exit 2; }
+    [[ -z ${T2_CELLS:-} ]] || export HT_RESCUE_BIN=${HT_RESCUE_BIN:-$W/rescue-bin/$PLAT/bko-rescue}
+    for v in HT_RESCUE_BIN HT_RESCUE_HOLT; do
+        [[ -z ${!v:-} || ( -f ${!v} && -x ${!v} ) ]] || { echo "ht1: $v: no executable ${!v}" >&2; exit 2; }
+    done
     # (The variant's own inputs: checked here, and their sha256s in logs/manifest.txt.)
     RESCUE_INPUTS=("$HERE/config-part.py" "$HERE/rescue-drive.py" "$HERE/img-boot.py" "$T/rescue/drive.py" "$T/rescue/screen.py"
                    "$(dirname "$T")/stick/layer/usr/lib/backotter/console" "$(dirname "$T")/stick/layer/usr/local/bin/bko-store")
@@ -206,7 +214,9 @@ if [[ ${HT_VARIANT:-} == rescue ]]; then
         command -v "$c" >/dev/null || { echo "ht1: HT_VARIANT=rescue: no $c on $(hostname -s) (mtools, qemu-utils)" >&2; exit 2; }
     done
     RESCUE=1 HT_VARIANT=img
-    ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_VARIANT=rescue is not the +img cell's run)" >&2; }
+    if [[ $RESCUE_UI != plain ]]; then
+        ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_RESCUE_UI=$RESCUE_UI is no cell's run: the +rescue cells are plain mode's)" >&2; }
+    fi
 fi
 # t2-only-end
 HOLT=""; [[ ${HT_VARIANT:-} == img ]] || ht_holt_pick "$PLAT"
@@ -634,6 +644,16 @@ if [[ $VARIANT == img ]]; then
     export HT_RUSTIC=$IMG_PIN/rustic-bko HT_HOLT=$IMG_PIN/bko-holt
     HOLT=$HT_HOLT IMG_PLAT=$PLAT
 fi
+# t2-only: rescue
+# (HT_VARIANT is rescue again: the manifest's, and the row's.  The run's one bko-holt, its
+# dumps' and the one rescue_rebuild puts on the image: HT_RESCUE_HOLT's file; in a Test2 run
+# HT_HOLT_BIN's; else the pin's, as +img's.)
+if [[ -n $RESCUE ]]; then
+    HT_VARIANT=rescue
+    if [[ -n ${HT_RESCUE_HOLT:-} ]]; then export HT_HOLT=$HT_RESCUE_HOLT; HOLT=$HT_HOLT
+    elif [[ -n ${T2_CELLS:-} ]]; then unset HT_HOLT; ht_holt_pick "$PLAT"; export HT_RESCUE_HOLT=$HOLT; fi
+fi
+# t2-only-end
 # The pin as this run took it: the image's and the binaries' size, mtime and
 # inode, and rescuer.img.sha256's hash (what the row is keyed to).  A re-pin
 # renames over them; the rebuild checks the pin is still this one, else it
@@ -4479,15 +4499,16 @@ print(hosts[0])' 2>>"$log")
 # HT_VARIANT=rescue's rebuild (RT14), with the rescuer up, the share mounted and the decoy
 # (DECOY) made: the image's own bko-rescue said (logs/rescue-image.txt) and this copy's
 # launcher put in place of its console over SSH (with HT_RESCUE_BIN, that bko-rescue and
-# this copy's bko-store too); then rescue-drive.py restarts the serial getty from the shell
-# img-boot.py left, and takes bko-rescue from its first screen to Done (logs/rescue/:
-# transcript.txt, result.json; logs/rescue-drive.log).  The decoy must keep its filesystem,
-# `status` must see partition, format and close done and nothing next, and load.log is kept,
-# as for the stages.  Then the rescuer goes down.
+# this copy's bko-store too; with HT_RESCUE_HOLT, that bko-holt); then rescue-drive.py
+# restarts the serial getty from the shell img-boot.py left, and takes bko-rescue from its
+# first screen to Done (logs/rescue/: transcript.txt, result.json; logs/rescue-drive.log).
+# The decoy must keep its filesystem, `status` must see partition, format and close done and
+# nothing next, and load.log is kept, as for the stages.  Then the rescuer goes down.
 rescue_rebuild() {
     local decoy=$1 stick rc pairs=() a pp=() why
     stick=$(dirname "$T")/stick
-    sshk "$rkey" 'echo "image: $(/usr/local/bin/bko-rescue --version 2>&1)"; sha256sum /usr/local/bin/bko-rescue /usr/lib/backotter/console /usr/local/bin/bko-store 2>&1' \
+    local bins="/usr/local/bin/bko-rescue $RHOLT /usr/lib/backotter/console /usr/local/bin/bko-store"
+    sshk "$rkey" "echo \"image: \$(/usr/local/bin/bko-rescue --version 2>&1)\"; sha256sum $bins 2>&1" \
         > "$R/logs/rescue-image.txt" 2>&1
     # rput FILE PATH: FILE onto the image at PATH, executable, by a temp file renamed over it
     # once its sha256 is FILE's (an empty or short copy is never put in place).
@@ -4502,13 +4523,22 @@ rescue_rebuild() {
         rput "$HT_RESCUE_BIN" /usr/local/bin/bko-rescue && rput "$stick/layer/usr/local/bin/bko-store" /usr/local/bin/bko-store ||
             { harness "rescue image: HT_RESCUE_BIN's bko-rescue couldn't be put on it (logs/rescuer-setup.log)"; vm_down "$rkey"; return; }
     fi
-    sshk "$rkey" 'echo "now: $(/usr/local/bin/bko-rescue --version 2>&1)"; sha256sum /usr/local/bin/bko-rescue /usr/lib/backotter/console /usr/local/bin/bko-store 2>&1' \
+    if [[ -n ${HT_RESCUE_HOLT:-} ]]; then
+        rput "$HT_RESCUE_HOLT" "$RHOLT" ||
+            { harness "rescue image: HT_RESCUE_HOLT's bko-holt couldn't be put on it (logs/rescuer-setup.log)"; vm_down "$rkey"; return; }
+    fi
+    sshk "$rkey" "echo \"now: \$(/usr/local/bin/bko-rescue --version 2>&1)\"; sha256sum $bins 2>&1" \
         >> "$R/logs/rescue-image.txt" 2>&1
     # (The bko-rescue the run drove, in the ok line: its version (no commit in it) and its
-    # sha256's head, the pin's unless HT_RESCUE_BIN's.)
+    # sha256's head, the pin's unless HT_RESCUE_BIN's; and HT_RESCUE_HOLT's bko-holt.)
     local ver
     ver="$(sed -n 's/^now: //p' "$R/logs/rescue-image.txt" | head -n 1), sha256 $(awk '$2 == "/usr/local/bin/bko-rescue" { h = substr($1, 1, 12) } END { print h }' "$R/logs/rescue-image.txt"), $( [[ -n ${HT_RESCUE_BIN:-} ]] && echo "HT_RESCUE_BIN's" || echo "the pin's")"
-    say "note: the image's $(sed -n 's/^image: //p' "$R/logs/rescue-image.txt"), the pin's build; this copy's launcher in place of its console${HT_RESCUE_BIN:+, and HT_RESCUE_BIN's bko-rescue ($HT_RESCUE_BIN) with this copy's bko-store}"
+    [[ -z ${HT_RESCUE_HOLT:-} ]] || ver+="; bko-holt sha256 $(awk -v f="$RHOLT" '$2 == f { h = substr($1, 1, 12) } END { print h }' "$R/logs/rescue-image.txt"), HT_RESCUE_HOLT's"
+    # (Not in ${V:+...}: an apostrophe there opens a quote, as ht1-bsd.sh's.)
+    local put_note=""
+    [[ -z ${HT_RESCUE_BIN:-} ]] || put_note+=", HT_RESCUE_BIN's bko-rescue ($HT_RESCUE_BIN) with this copy's bko-store"
+    [[ -z ${HT_RESCUE_HOLT:-} ]] || put_note+=", HT_RESCUE_HOLT's bko-holt ($HT_RESCUE_HOLT)"
+    say "note: the image's $(sed -n 's/^image: //p' "$R/logs/rescue-image.txt"), the pin's build; this copy's launcher in place of its console$put_note"
     # img-boot.py's sshd was started from the serial console's shell, so it is in the serial
     # getty's unit, which the restart stops: it goes into a scope of its own first.
     sshk "$rkey" 'p=$(cat /run/sshd.pid 2>/dev/null) && [ -n "$p" ] && busctl call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager StartTransientUnit "ssa(sv)a(sa(sv))" bko-rt14-sshd.scope fail 1 PIDs au 1 "$p" 0 && sleep 1 && grep -q bko-rt14-sshd.scope /proc/$p/cgroup' \
@@ -5249,8 +5279,10 @@ say "HoltTest1 $G, run $RUN, $(date -u +%FT%TZ), phases: ${PHASES[*]}"
 ht_manifest "$RESCUER_IMG" "$BIN/bcachefs" "$BIN"/*.deb "$S/bko-holt"
 # t2-only: rescue
 # (The driver, its helpers and the launchers this copy puts on the image, by their sha256: the
-# manifest's own list has the harness, not them.)
-[[ -z $RESCUE ]] || for f in "${RESCUE_INPUTS[@]}"; do echo "sha256 $(sha256sum "$f" | cut -d' ' -f1) $f"; done >>"$R/logs/manifest.txt"
+# manifest's own list has the harness, not them.  And the bko-rescue the run will drive.)
+[[ -z $RESCUE ]] || for f in "${RESCUE_INPUTS[@]}" "${HT_RESCUE_BIN:-$IMG_PIN/bko-rescue}"; do
+    [[ ! -f $f ]] || echo "sha256 $(sha256sum "$f" | cut -d' ' -f1) $f"
+done >>"$R/logs/manifest.txt"
 # (phases.tsv's rows before this run's phases: a rerun of some phases in R has the others'.)
 rows0=0; [[ -z $RESCUE ]] || rows0=$(awk 'NR > 1' "$R/logs/phases.tsv" 2>/dev/null | grep -c .)
 # t2-only-end

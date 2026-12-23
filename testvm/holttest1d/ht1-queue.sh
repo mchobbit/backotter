@@ -15,7 +15,8 @@
 # --ceiling) but whose M fits works on /bkoscratch as with HT_RAM=0 (HT_RAM=0
 # and --reserve 0 M for that job alone, NVMe wear under its WEAR_TAG); the
 # others stay in RAM, and so does a +img line (ht1.sh runs +img only in RAM:
-# one over the ceiling is left for another host).
+# one over the ceiling is left for another host).  A +rescue line, whose
+# rescuer is the image too, is one wherever +img is said below.
 # RAM first, the SSD for overflow (the host table's scratch_mode for this host,
 # read from the hosts.json of this script's copy; SCRATCH_MODE in the
 # environment instead).
@@ -133,7 +134,7 @@ HERE=$(dirname "$(realpath "$0")")
 L=/bkoscratch/holttest1d
 H=$(hostname -s)
 # A todo line (README "Queues: ht1-queue.sh"); [+] is a plus in bash and awk alike.
-LINE_RE='^[A-Za-z0-9][A-Za-z0-9_.-]*([+](bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|reformat-[a-z0-9]+))?(=[0-9.]+)?(%[0-9.]+)?$'
+LINE_RE='^[A-Za-z0-9][A-Za-z0-9_.-]*([+](bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|rescue|reformat-[a-z0-9]+))?(=[0-9.]+)?(%[0-9.]+)?$'
 NUM_RE='^[0-9]+([.][0-9]+)?$'
 usage() { sed -n '2,/^set -uo/p' "$0" | sed '$d; s/^# \{0,1\}//' >&2; exit 2; }
 die() { echo "ht1-queue: $*" >&2; exit 2; }
@@ -389,6 +390,7 @@ fits_ceil() { awk -v c="$CEIL" -v d="$1" -v m="$2" 'BEGIN { split(c, x, " "); ex
 # when the ceiling was checked already, else it is checked here.
 cant_why() {  # NM GUEST VARIANT D M [OVER]
     local g=$2 v=$3 drv=linux rg="" ri
+    [[ $v != rescue ]] || v=img
     case $g in
     freebsd*|hardenedbsd*|ghostbsd*|netbsd*|alpinebsd*|openbsd*|dragonfly*|omnios*|oi*|haiku*) drv=bsd ;;   # ht1.sh's drivers
     redox|sculpt*|qubes*) drv=offline ;;
@@ -465,7 +467,7 @@ cant_scan() {  # [TEXT] -> CANT and CANTWHY ("ENTRY (WHY); ..."), from the todo'
                 [[ $s =~ =([0-9.]+) ]] && d=${BASH_REMATCH[1]}
                 [[ $s =~ %([0-9.]+) ]] && m=${BASH_REMATCH[1]}
                 d=${d:-${szd[$nm]:-}} m=${m:-${szm[$nm]:-}}; ((RAM)) || d=0
-                [[ -n $d && -n $m ]] && echo "$((k++)) $d $m $([[ $nm == *+img ]] && echo 1 || echo 0)"
+                [[ -n $d && -n $m ]] && echo "$((k++)) $d $m $([[ $nm == *+img || $nm == *+rescue ]] && echo 1 || echo 0)"
             done | awk -v c="$CEIL" -v dov="${DISK_OVER:-0}" -v lim="$([[ $MODE == ram ]] && echo 0 || echo 1)" -v room="${SSDROOM:-0}" '
                 BEGIN { split(c, x, " ") }
                 # DISK_OVER: on /bkoscratch, --reserve 0 M (not +img: ht1.sh runs it only in RAM); in a
@@ -497,7 +499,7 @@ cant_scan() {  # [TEXT] -> CANT and CANTWHY ("ENTRY (WHY); ..."), from the todo'
             [[ $s =~ =([0-9.]+) ]] && d=${BASH_REMATCH[1]}
             [[ $s =~ %([0-9.]+) ]] && m=${BASH_REMATCH[1]}
             d=${d:-${szd[$nm]:-}} m=${m:-${szm[$nm]:-}}
-            [[ -n $d && -n $m ]] && echo "$k $d $m $([[ $nm == *+img ]] && echo 1 || echo 0)"
+            [[ -n $d && -n $m ]] && echo "$k $d $m $([[ $nm == *+img || $nm == *+rescue ]] && echo 1 || echo 0)"
         done | INLINE=$IDLE place_lines)
 }
 Q=$L/queue/$RUN PORTS=/tmp/bko-ht1-ports
@@ -584,7 +586,7 @@ host_runs() {
         if ! { [[ -e $r/.ht/pid ]] && alive "$(cat "$r/.ht/pid" 2>/dev/null)"; }; then
             h=$(cat "$r/.ht/held" 2>/dev/null); [[ $h =~ ^[0-9]+$ && -d /proc/$h ]] || continue
         fi
-        gv=${r##*/}; [[ $gv =~ ^(.*)-(bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|reformat-[a-z0-9]+)$ ]] && gv=${BASH_REMATCH[1]}
+        gv=${r##*/}; [[ $gv =~ ^(.*)-(bigger|oneshot|degraded|smaller|fitbigger|nearfull|refuse|img|rescue|rescue-full|reformat-[a-z0-9]+)$ ]] && gv=${BASH_REMATCH[1]}
         echo "$gv 0"
     done
 }
@@ -759,7 +761,7 @@ place_lines() {
 # on /bkoscratch only a line that can't be in the RAM disk now.
 place() {  # D M VARIANT
     local RAMROOM="" SSDROOM="" INLINE=1 img=0 a
-    [[ $3 != img ]] || img=1
+    [[ $3 != img && $3 != rescue ]] || img=1
     if ((RAM)) && [[ $MODE != ram ]]; then
         SSDROOM=$("$CMP_RUN" --ssd-free 2>/dev/null) && [[ $SSDROOM =~ $NUM_RE ]] || SSDROOM=""
         [[ $MODE != overflow ]] || RAMROOM=$(ram_room) || RAMROOM=""

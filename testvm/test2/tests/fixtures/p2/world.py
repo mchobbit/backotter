@@ -354,7 +354,8 @@ class World:
         for rel in ("testvm/vm-update", "testvm/compare/boot-state.sh", "testvm/make-fixture.sh", "testvm/test2/guest/job.sh",
                     "testvm/test2/guest/check-image.sh", "testvm/test2/guest/check-after.sh", "testvm/test2/guest/new-guest.sh",
                     "testvm/test2/guest/probe-redox.sh", "testvm/test2/guest/probe-sculpt.sh", "testvm/test2/guest/probe-qubes.sh", "testvm/test2/t2lib/guest_judge.py",
-                    "testvm/test2/img/boot.sh", "stick/boot-test.py", "testvm/holttest1d/img-boot.py"):
+                    "testvm/test2/img/boot.sh", "stick/boot-test.py", "testvm/holttest1d/img-boot.py",
+                    "testvm/holttest1d/rescue-drive.py", "stick/layer/usr/lib/backotter/console", "stick/bsd/console"):
             write(r, rel, f"# fixture {rel}\n")
         for p_ in PLATS:
             write(r, f"stick/{p_}/checks.sh", f"# fixture {p_}\n")
@@ -370,6 +371,8 @@ class World:
         write(r, "holt/src/main.rs", "fn main() {}\n")
         write(r, "holt/src/load/commands.rs", "// prints the plan\n")
         write(r, "holt/src/load/exec.rs", "// runs the plan\n")
+        write(r, "holt/src/json.rs", "// --json's documents\n")
+        write(r, "holt/src/load/jsonout.rs", "// load --json's events\n")
         for g in ("debian13", "mint22", "arch", "alpine324", "debian13-stack", "aerynos"):
             write(r, f"holt/tests/corpus/{g}/plan.txt", self.plan_text(g))
         for g in ("debian13-stack", "aerynos", "mint22"):
@@ -486,14 +489,19 @@ class World:
                                "rescuer": ["@image"],
                                "harness": ["testvm/holttest1d/img-boot.py", "testvm/holttest1d/img-boot.d/{plat}.json",
                                            "stick/boot-test.py"]}
+        # +rescue: +img's, with the bko-rescue and the bko-holt the next image carries (rescue-bin's, CODE's).
+        res = lambda replace, console: {"replace": replace, "bins": ["PLAT/bko-holt", "PLAT/bko-rescue"], "rescuer": ["@image"],
+                                        "harness": var([])["harness"] + ["testvm/holttest1d/rescue-drive.py", console]}
         kinds = {"linux": {"plat": "linux", "bins": ["PLAT/bko-holt", "PLAT/rustic-bko"],
                            "harness": ["testvm/holttest1d/ht1.sh", "testvm/vm-mount", "testvm/vm-umount",
                                        "testvm/compare/fsmeta.py"],
                            "judge": ["testvm/holttest1d/judge.py"], "rescuer": ["@firmware", "bin/*.deb", "bin/bcachefs"],
-                           "variants": {"img": var(["rescuer", "bins"])}},
+                           "variants": {"img": var(["rescuer", "bins"]),
+                                        "rescue": res(["rescuer", "bins"], "stick/layer/usr/lib/backotter/console")}},
                  "bsd": {"bins": ["PLAT/bko-holt", "PLAT/rustic-bko"],
                          "harness": ["testvm/holttest1d/ht1.sh", "testvm/holttest1d/ht1-bsd.sh"],
-                         "judge": ["testvm/holttest1d/judge.py"], "variants": {"img": var(["bins"])}},
+                         "judge": ["testvm/holttest1d/judge.py"],
+                         "variants": {"img": var(["bins"]), "rescue": res(["bins"], "stick/bsd/console")}},
                  "offline": {"plat": "linux", "bins": ["PLAT/bko-holt", "PLAT/rustic-bko"],
                              "harness": ["testvm/holttest1d/ht1.sh", "testvm/holttest1d/ht1-offline.sh"],
                              "judge": ["testvm/holttest1d/judge.py"], "rescuer": ["rescuer.qcow2"]}}
@@ -664,8 +672,9 @@ class World:
 
     def facts(self, kernel="6.12.115", gens=None, plumb="p1", rescuer="r1", rustic_tag="bko", round_tag="rel4",
               round_commits=None, sets_extra=None, uefi_rescuer=("chopin", "cinqcent"), hosts=HOSTS, images=None,
-              fps=None, qemu=None):
-        """FPS: {guest: fp(...)}: its fingerprint record, generation filled in.  QEMU: {host: version}."""
+              fps=None, qemu=None, rescue="i1"):
+        """FPS: {guest: fp(...)}: its fingerprint record, generation filled in.  QEMU: {host: version}.
+        RESCUE: the tag of the bko-rescue in the hosts' rescue-bin."""
         out = {}
         rc = round_commits or self.round_commits["rel4"]
         for h in hosts:
@@ -679,6 +688,8 @@ class World:
                  "rounds": {"rel4": {"path": "/home/m/backotter-work/roundrel4/bin", "restic": rc["restic"],
                                      "rustic": rc["rustic"], "rustic_core": rc["rustic_core"], "sums": True}},
                  "holt_bins": {},
+                 "rescue_bin": {"path": "/home/m/backotter-work/rescue-bin", "commits": {},
+                                "sums": {p_: H(f"{rescue} {p_} bko-rescue") for p_ in PLATS}},
                  "guests": {g: {"generation": H(f"gen {g} {(gens or {}).get(g, 1)}"), "updates": 1,
                                 "files": {"vm-run-options": H("opts " + g)},
                                 "firmware": "uefi" if g in UEFI else "bios"} for g in self.fact_guests()},

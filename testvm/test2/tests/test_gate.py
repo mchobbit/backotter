@@ -259,12 +259,11 @@ class LayersJson(unittest.TestCase):
         self.assertTrue(h.get("tree:testvm/backshot2/**", "").startswith("dir:"))
         self.assertEqual([n for n in h if n.startswith("testvm/backshot2/")], [])
         # and, since 2026-12-22, those of the stick stacks' harness, vm-store, RescueGrind1, the
-        # OtterGrind tools and judge.py; the stick/ scripts the tests run are inputs with them
+        # OtterGrind tools and judge.py; stick/, whose scripts the tests run, read and lint, is one too
         for tree in ("testvm/realworld/tests/*.py", "testvm/realworld/*.py", "testvm/store/**", "testvm/rescuegrind/**",
-                     "testvm/ottergrind/**"):
+                     "testvm/ottergrind/**", "stick/**"):
             self.assertTrue(h.get("tree:" + tree, "").startswith("dir:"), tree)
-        for p in ("testvm/holttest1d/judge-test.py", "testvm/holttest1d/judge.py", "testvm/holttest1d/build-holt.sh",
-                  "stick/img_publish.py", "stick/img_round.py", "stick/img-refresh-rescue.sh", "stick/boot-test.py"):
+        for p in ("testvm/holttest1d/judge-test.py", "testvm/holttest1d/judge.py", "testvm/holttest1d/build-holt.sh"):
             self.assertIn(p, h)
         self.assertIn("testvm/test2/stic/check-manifests.py", h)         # ?testvm/test2/*/*.py's other hits
         self.assertIn("testvm/test2/t2lib/plan.py", h)

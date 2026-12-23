@@ -1341,13 +1341,18 @@ walk(json.load(open(sys.argv[1])))' "$1"
 # makes (sockets); owners and modes on FAT, which keeps none, and its mtimes
 # to its 2 s; a FAT root's times, which it doesn't keep; the backup tool's
 # own /.bko-holt (its system.json), which load leaves out; what is mounted
-# over TREE that isn't a block device's (a bind of the rescue system's /dev,
-# /proc, ...; an inactive ZFS boot environment's dataset); and load's own
+# over TREE that is neither a block device's nor a ZFS dataset's (a bind of
+# the rescue system's /dev, /proc, ...), and an inactive ZFS boot
+# environment load mounted under /run/bko-be (canmount=noauto there; never
+# the root); and load's own
 # mount points for those boot environments under /run/bko-be (/var/run on
 # illumos) where the backup has none, which load's boot stage unmounts and
 # removes (stick-stacks.md N3).  Anything else is unexpected, bko-holt's own log
 # (/var/log/bko-holt) too: the compare runs before load's boot stage, which
-# is where load writes it.  Writes OUTDIR/compare-unexpected.txt and
+# is where load writes it.  Every other ZFS dataset mounted over TREE (load's
+# zfs mount of /home, /var/lib, /var/log on Ubuntu, Proxmox, TrueNAS) is the
+# restored system and is compared, as a block device's filesystem is.
+# Writes OUTDIR/compare-unexpected.txt and
 # compare-expected.txt, a line each, and prints the totals.  Returns 0 when
 # nothing is unexpected, 1 when something is, 2 when it couldn't compare.
 meta_compare() {
@@ -1372,6 +1377,22 @@ def rel_of(target):
         return ""
     return target[len(tree) + 1:] if target.startswith(tree + "/") else None
 
+def under(r, roots):
+    return any(r == x or r.startswith(x + "/") for x in roots)
+
+def below(r, roots):
+    return any(r.startswith(x + "/") for x in roots)
+
+def canmount(ds):
+    """The canmount of DS, or None when zfs cannot tell (then it is compared)."""
+    try:
+        p = subprocess.run(["zfs", "get", "-H", "-o", "value", "canmount", ds],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    v = p.stdout.decode("utf-8", "replace").strip()
+    return v if p.returncode == 0 and v else None
+
 fat, virtual = [], {}
 for line in open(out + "/compare-mounts.txt"):
     f = line.split()
@@ -1383,14 +1404,16 @@ for line in open(out + "/compare-mounts.txt"):
         continue
     if fs in FAT:
         fat.append(r)
+    elif fs == "zfs":
+        # A dataset of the restored pool: the restored system, compared
+        # (load mounts /home, /var/lib, ... with zfs mount; their SOURCE is
+        # pool/dataset, no /dev/).  Only an inactive boot environment is
+        # not: canmount=noauto, mounted where load mounts those, never at
+        # TREE itself (the root, skipped above).
+        if under(r, BE_DIRS) and canmount(src) == "noauto":
+            virtual[r] = fs
     elif not src.startswith("/dev/"):
         virtual[r] = fs
-
-def under(r, roots):
-    return any(r == x or r.startswith(x + "/") for x in roots)
-
-def below(r, roots):
-    return any(r.startswith(x + "/") for x in roots)
 
 def entries(cmd, errfile):
     with open(errfile, "w") as err:

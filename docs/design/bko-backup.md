@@ -369,7 +369,11 @@ refuses: see setup step 11).
    passes one `--only-disk` per recorded disk (as bko-stick-backup).
 4. The target (see "Targets"): a local drive (its file system UUID), or a
    REST URL (with an optional login, its password typed unseen: BB12).  Reached and
-   tested before going on.
+   tested before going on.  Of a drive in a LUKS container it says that a
+   restore needs its passphrase or recovery key, as a key file or this
+   machine's TPM can't open it on the rescue stick; or, when no passphrase
+   opens it (every slot has a TPM's, clevis's or security key's token),
+   that the stick couldn't; and names crypttab's key file for it.
 5. The repository password, typed twice; or, when the repository exists,
    typed once and tried.  An existing repository is adopted only when its
    newest snapshot's system.json names this install ID, or the user
@@ -2107,6 +2111,8 @@ this spec left it open:
   "label", "serial", "fstype", "path"}}`, the UUID config.json records,
   the label, the disk's serial and the type as hints, and `path` the
   repository from the file system's top (`backotter/machines/<install-id>/repo`).
+  A drive in a LUKS container, whatever is between (LVM, md), has
+  `luks_uuid` too, the container's UUID: locked, it shows nothing else.
   bko-rescue finds the drive by them, mounts it read-only (no journal or
   log replayed) and opens the repository there.  Refused: a file system on a recorded disk (it would be in its own
   backup).  A drive on an internal disk not recorded is allowed (setup
@@ -2279,13 +2285,15 @@ that keeps another, a target chosen since, forgets where the drive was,
 so it is looked for again).  Not
   found: "The backup drive" says it isn't plugged in or can't be read
   (plug it in, Look again: the scan's mounts released and looked for
-  anew), or that it is plugged in but the backups aren't on it, or that
+  anew), or that it is plugged in but locked (its `luks_uuid` in
+  `/dev/disk/by-uuid`, its file system not here) and how to unlock it for
+  reading from the shell, or that it is plugged in but the backups aren't on it, or that
   it is plugged in but couldn't be mounted read-only (the scan's reason),
   or that it and copies of it are plugged in, or that several drives fit
   the hints, or that the stick has no bko-store; with Type a location,
   the shell and Back.  A UUID that is here (a store, a skipped file
-  system or the link) is taken as the drive: the hints are never tried
-  past it.
+  system or the link, the LUKS container's too) is taken as the drive: the
+  hints are never tried past it.
 - Older system.json files, with bko-backup's own
   `/run/bko-backup/target/...` path, still load: no drive, read as an
   absolute path as before, the password then finding "no backups at that
@@ -2307,7 +2315,9 @@ so it is looked for again).  Not
   opened read-only, asked for then found by its label after Look again,
   here without the backups, Back, no bko-store, the old private path as
   before, a copy beside it, unreadable, found by its hints or mounted
-  read-write; goldens `app-drive-missing`, `app-password-drive`);
+  read-write; locked, then unlocked in the shell and found; goldens
+  `app-drive-missing`, `app-drive-maybe-locked`, `app-drive-locked`,
+  `app-drive-unlocked`, `app-password-drive`);
   testvm/test2/tests/test_stick_backup_store.py (the scan's UUID and
   read-only, a btrfs copy skipped, mountinfo's read-only);
   testvm/rescue/holt_schema.py checks `repository.drive`'s shape.

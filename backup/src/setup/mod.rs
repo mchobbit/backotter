@@ -464,7 +464,7 @@ fn check_target(
                 .find(|(_, u)| u.eq_ignore_ascii_case(uuid))
             else {
                 return Err(bad_answer(format!(
-                    "no file system with UUID {uuid} here (is the backup drive plugged in?)"
+                    "no file system with UUID {uuid} here (is the backup drive plugged in, and unlocked if it is encrypted?)"
                 )));
             };
             let disks = facts.disks_of.get(dev).cloned().unwrap_or_default();
@@ -968,9 +968,15 @@ fn steps(
             // where it is mounted: BB10's proof, finding 1).
             let drive = crate::system::Drive::new(uuid, h.drive_facts(uuid), "");
             rep.say(&format!(
-                "the backup drive is {}: each backup's system.json names it by these, and the rescue stick finds it by them, read-only, wherever it is plugged in",
-                drive.words()
+                "the backup drive is {}: each backup's system.json names it by these, and the rescue stick finds it by them, read-only, wherever it is plugged in{}",
+                drive.words(),
+                if drive.luks_uuid.is_some() { " and unlocked" } else { "" }
             ));
+            if let Some(luks) = &drive.luks_uuid {
+                for l in offers::drive_luks_lines(&full, luks) {
+                    rep.note(l);
+                }
+            }
             if facts
                 .fstab
                 .iter()
@@ -1689,6 +1695,7 @@ mod tests {
         assert_eq!((e.exit, e.code), (Exit::Refused, "target_on_recorded_disk"));
         let e = check_target(&local("nope"), &f, &needed).err().unwrap();
         assert_eq!(e.exit, Exit::Usage);
+        assert!(e.text.contains("unlocked if it is encrypted"), "{e:?}");
         let rest = |u: &str| TargetAnswer::Rest {
             url: u.into(),
             login_password_file: None,

@@ -1061,7 +1061,7 @@ fn verity_roles(dm: &mut [Value], sections: &[&[Value]]) {
 /// The LUKS uuid, dashed, from the hex that follows `CRYPT-LUKSn-` in a dm
 /// uuid; `None` when there are fewer than 32 bytes or a cut would land
 /// inside a multi-byte char (sysfs is input, read lossily).
-fn luks_uuid_from_dm(tail: &str) -> Option<String> {
+pub fn luks_uuid_from_dm(tail: &str) -> Option<String> {
     let h = tail.get(..32)?;
     Some(format!(
         "{}-{}-{}-{}-{}",

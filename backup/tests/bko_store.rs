@@ -137,6 +137,7 @@ fn drive() -> Repository {
             label: Some("BKO".into()),
             serial: None,
             fstype: Some("ext4".into()),
+            luks_uuid: None,
         },
         "backotter/machines/m/repo",
     ))

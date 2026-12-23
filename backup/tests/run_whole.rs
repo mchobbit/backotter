@@ -158,6 +158,7 @@ impl Host for Test {
             label: Some("BKO BACKUP".into()),
             serial: Some("WX12".into()),
             fstype: Some("ext4".into()),
+            luks_uuid: None,
         }
     }
 
@@ -990,7 +991,9 @@ fn whole_runs() {
     t.busy.clear();
     t.plugged = false;
     let (d, _) = run(&mut t, false);
-    assert_eq!(d.unwrap_err().code, "target_absent");
+    let e = d.unwrap_err();
+    assert_eq!(e.code, "target_absent");
+    assert!(e.text.contains("or is locked"), "{e:?}");
     t.plugged = true;
 
     // A second run: new data, checked against the first.

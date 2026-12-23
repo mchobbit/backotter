@@ -3,6 +3,7 @@
 
 use crate::config::Keyboard;
 use bko_holt::json::Value;
+use std::collections::BTreeSet;
 
 /// One keyboard offered, with where the dump found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -203,6 +204,55 @@ pub fn luks_lines(vols: &[Luks]) -> Vec<String> {
     out
 }
 
+/// Setup's notes for a backup drive in the LUKS container UUID, as FULL, the
+/// dump of every disk, describes it: what a restore needs to open it on the
+/// rescue stick, which has no key file, TPM or security key of this
+/// machine's.
+pub fn drive_luks_lines(full: &Value, uuid: &str) -> Vec<String> {
+    let vol = luks(full)
+        .into_iter()
+        .find(|v| v.uuid.eq_ignore_ascii_case(uuid));
+    let at = vol
+        .as_ref()
+        .map_or_else(|| format!("UUID {uuid}"), |v| format!("/dev/{}", v.name));
+    // Every keyslot known, and held by a token (none known: it can't be told).
+    if let Some(v) = vol
+        .as_ref()
+        .filter(|v| v.usable.is_empty() && !v.machine.is_empty())
+    {
+        let held: BTreeSet<&str> = v.machine.iter().map(|(_, t)| t.as_str()).collect();
+        let held: Vec<&str> = held.into_iter().collect();
+        return vec![format!(
+            "the backup drive is encrypted (LUKS, {at}) and no passphrase opens it, only keys the rescue stick can't use ({}): the stick couldn't open it, so a restore would be impossible: add a passphrase or recovery key (`systemd-cryptenroll --recovery-key`) and keep it",
+            held.join(", ")
+        )];
+    }
+    let mut out = vec![format!(
+        "the backup drive is encrypted (LUKS, {at}): a restore needs its passphrase or recovery key, typed on the rescue stick; a key file or this machine's TPM can't open it there"
+    )];
+    // crypttab's key file for it (OpenRC's dmcrypt entries alike); whether
+    // it is all that opens it can't be told.
+    let by_uuid = format!("UUID={uuid}");
+    let key = full
+        .arr_at(&["storage", "crypttab"])
+        .iter()
+        .chain(full.arr_at(&["storage", "dmcrypt", "entries"]))
+        .filter(|e| {
+            e.get_str("device")
+                .is_some_and(|d| d.eq_ignore_ascii_case(&by_uuid))
+                || vol
+                    .as_ref()
+                    .is_some_and(|v| e.get_str("resolves_to") == Some(v.name.as_str()))
+        })
+        .find_map(|e| e.get_str("key_file"));
+    if let Some(f) = key {
+        out.push(format!(
+            "this machine opens the backup drive with the key file {f}, which the rescue stick doesn't have: be sure you know a passphrase for it too, or add one (`cryptsetup luksAddKey`)"
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -258,5 +308,87 @@ mod tests {
         // Decision 11 refuses the third, as the run does.
         assert_eq!(crate::run::decide::token_only(&l).len(), 1);
         assert!(luks_lines(&[]).is_empty());
+    }
+
+    #[test]
+    fn an_encrypted_backup_drive() {
+        // The container on sdb1, as the dump describes it; the crypttab.
+        let said = |content: &str, crypttab: &str| {
+            let full = bko_holt::json::parse(&format!(
+                r#"{{"storage": {{"crypttab": [{crypttab}], "disks": [{{"name": "sdb", "partitions": [
+                    {{"name": "sdb1", "content": {{"type": "crypto_LUKS", "uuid": "5a5a-0005", {content}}}}}]}}]}}}}"#
+            ))
+            .unwrap();
+            drive_luks_lines(&full, "5A5A-0005")
+        };
+        let v2 = |slots: &str, tokens: &str| {
+            format!(r#""version": "2", "keyslots": [{slots}], "tokens": [{tokens}]"#)
+        };
+        let tpm = r#"{"type": "systemd-tpm2", "keyslots": ["1"]}"#;
+        // A passphrase opens it, whatever else does: it is what a restore
+        // needs.
+        let needs = "the backup drive is encrypted (LUKS, /dev/sdb1): a restore needs its passphrase or recovery key, typed on the rescue stick; a key file or this machine's TPM can't open it there";
+        for content in [
+            v2(r#"{"id": "0"}"#, ""),
+            v2(r#"{"id": "0"}, {"id": "1"}"#, tpm),
+            v2(
+                r#"{"id": "1"}, {"id": "2"}"#,
+                &format!(r#"{tpm}, {{"type": "systemd-recovery", "keyslots": ["2"]}}"#),
+            ),
+            r#""version": "1", "keyslots_active": 1"#.to_string(),
+            // Its header not read: never said to have no passphrase.
+            r#""version": "2""#.to_string(),
+        ] {
+            assert_eq!(said(&content, ""), [needs], "{content}");
+        }
+        // Only a TPM or its like does: the stick couldn't open it.
+        for (content, held) in [
+            (v2(r#"{"id": 1}"#, tpm), "systemd-tpm2"),
+            (
+                v2(
+                    r#"{"id": "0"}, {"id": "1"}"#,
+                    &format!(r#"{tpm}, {{"type": "clevis", "keyslots": ["0"]}}"#),
+                ),
+                "clevis, systemd-tpm2",
+            ),
+        ] {
+            assert_eq!(
+                said(&content, ""),
+                [format!(
+                    "the backup drive is encrypted (LUKS, /dev/sdb1) and no passphrase opens it, only keys the rescue stick can't use ({held}): the stick couldn't open it, so a restore would be impossible: add a passphrase or recovery key (`systemd-cryptenroll --recovery-key`) and keep it"
+                )],
+                "{content}"
+            );
+        }
+        // crypttab opens it with a key file (its row by UUID, or by what it
+        // resolves to): said too.  A row without one, or another volume's:
+        // nothing more.
+        let one = v2(r#"{"id": "0"}"#, "");
+        for row in [
+            r#"{"name": "bk", "device": "UUID=5A5A-0005", "key_file": "/etc/bk.key"}"#,
+            r#"{"name": "x", "device": "LABEL=y", "key_file": null, "resolves_to": "vda3"},
+               {"name": "bk", "device": "PARTLABEL=bk", "key_file": "/etc/bk.key", "resolves_to": "sdb1"}"#,
+        ] {
+            assert_eq!(
+                said(&one, row),
+                [
+                    needs,
+                    "this machine opens the backup drive with the key file /etc/bk.key, which the rescue stick doesn't have: be sure you know a passphrase for it too, or add one (`cryptsetup luksAddKey`)"
+                ],
+                "{row}"
+            );
+        }
+        for row in [
+            r#"{"name": "bk", "device": "UUID=5a5a-0005", "key_file": null}"#,
+            r#"{"name": "root", "device": "UUID=u3", "key_file": "/r.key", "resolves_to": "vda3"}"#,
+        ] {
+            assert_eq!(said(&one, row), [needs], "{row}");
+        }
+        // A container the dump doesn't have: by its UUID.
+        let none = bko_holt::json::parse("{}").unwrap();
+        assert_eq!(
+            drive_luks_lines(&none, "5a5a-0005"),
+            [needs.replace("/dev/sdb1", "UUID 5a5a-0005")]
+        );
     }
 }

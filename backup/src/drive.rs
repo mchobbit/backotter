@@ -12,7 +12,10 @@
 //!   whole disk's udev `ID_SCSI_SERIAL`, else `ID_SERIAL_SHORT`, else
 //!   `ID_SERIAL` (on a USB or SCSI bridge the first two often differ),
 //!   else the partition's the same way, else the disk's sysfs
-//!   `device/serial`.
+//!   `device/serial`;
+//! - the UUID of the LUKS container it is in, when it is encrypted and
+//!   unlocked now: in the device-mapper UUID of a mapping under it.  Of a
+//!   locked drive that is all the rescue stick sees.
 //!
 //! bko-rescue compares them as bko-store cleans them (white space
 //! squeezed, at most 64 characters) and a type by lsblk's name for it
@@ -29,6 +32,9 @@ use std::path::{Path, PathBuf};
 /// The longest value read for any of them (bko-holt's stick reader
 /// refuses a field over its `FIELD_MAX`; a label is at most 255 bytes).
 const VALUE_MAX: usize = 1024;
+
+/// The most layers looked under for a LUKS container.
+const LAYERS_MAX: usize = 16;
 
 fn read(root: &Path, rel: &str) -> Option<String> {
     let p = root.join(rel.trim_start_matches('/'));
@@ -98,6 +104,40 @@ fn device_name(root: &Path, uuid: &str) -> Option<String> {
     dev.file_name()?.to_str().map(str::to_string)
 }
 
+/// The UUID of the LUKS container NAME (a kernel name) is in, under ROOT:
+/// NAME itself and every layer down to the disk looked at (what a mapping
+/// or md array is on, a partition's disk), DEPTH layers so far.  Of one
+/// container in another, the one next to the disk: it is unlocked first.
+fn luks_under(root: &Path, name: &str, depth: usize) -> Option<String> {
+    if depth > LAYERS_MAX {
+        return None;
+    }
+    let class = root.join("sys/class/block").join(name);
+    let mut under: Vec<String> = std::fs::read_dir(class.join("slaves"))
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .collect();
+    under.sort();
+    // A partition's disk is its sysfs folder's parent.
+    if class.join("partition").is_file() {
+        let at = std::fs::canonicalize(&class).ok();
+        under.extend(at.and_then(|p| Some(p.parent()?.file_name()?.to_str()?.to_string())));
+    }
+    under
+        .iter()
+        .find_map(|n| luks_under(root, n, depth + 1))
+        .or_else(|| {
+            // `CRYPT-LUKS2-HEX-NAME`, `CRYPT-LUKS2-OPAL-HEX-NAME`.
+            let uuid = read(root, &format!("sys/class/block/{name}/dm/uuid"))?;
+            let hex = uuid
+                .strip_prefix("CRYPT-LUKS")?
+                .split('-')
+                .find(|x| x.len() == 32 && x.bytes().all(|b| b.is_ascii_hexdigit()))?;
+            bko_holt::report::luks_uuid_from_dm(hex)
+        })
+}
+
 /// The facts of the drive with the file system of UUID, under ROOT (`/`
 /// on the machine).
 pub fn facts(root: &Path, uuid: &str) -> DriveFacts {
@@ -140,6 +180,7 @@ pub fn facts(root: &Path, uuid: &str) -> DriveFacts {
         label,
         serial,
         fstype,
+        luks_uuid: luks_under(root, &name, 0),
     }
 }
 
@@ -205,6 +246,7 @@ mod tests {
                 label: Some("BKO BACKUP".into()),
                 serial: Some("WX12".into()),
                 fstype: Some("ext4".into()),
+                luks_uuid: None,
             }
         );
         // Not plugged in, or not a UUID: nothing.
@@ -284,6 +326,88 @@ mod tests {
             (f.serial.as_deref(), f.fstype.as_deref()),
             (Some("SC"), Some("exfat"))
         );
+    }
+
+    /// The mapped device or md array NAME on the devices BELOW, as sysfs
+    /// and udev's link `on-NAME` show it; DM is its `dm/uuid` ("": none).
+    fn stacked(r: &Path, name: &str, dm: &str, below: &[&str]) {
+        let dev = r.join("sys/devices/virtual/block").join(name);
+        put(&dev, "dev", "253:9\n");
+        if !dm.is_empty() {
+            put(&dev, "dm/uuid", &format!("{dm}\n"));
+        }
+        std::fs::create_dir_all(dev.join("slaves")).unwrap();
+        for b in below {
+            symlink(
+                r.join("sys/class/block").join(b),
+                dev.join("slaves").join(b),
+            )
+            .unwrap();
+        }
+        symlink(&dev, r.join("sys/class/block").join(name)).unwrap();
+        put(r, &format!("dev/{name}"), "");
+        symlink(
+            format!("../../{name}"),
+            r.join(format!("dev/disk/by-uuid/on-{name}")),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn the_luks_container_it_is_in() {
+        // QA 7: an encrypted drive, unlocked now, names the container a
+        // locked one shows, whatever is between it and the file system.
+        const HEX: &str = "5a5a5a5a000040008000000000000005";
+        const LUKS: &str = "5a5a5a5a-0000-4000-8000-000000000005";
+        let r = root("luks");
+        usb_disk(&r.0, "", "");
+        let of = |name: &str| facts(&r.0, &format!("on-{name}")).luks_uuid;
+        // LUKS2 on the partition, an LV inside it, a thin LV's stack.
+        stacked(
+            &r.0,
+            "dm-0",
+            &format!("CRYPT-LUKS2-{HEX}-luks-backup"),
+            &["sdb1"],
+        );
+        stacked(&r.0, "dm-1", "LVM-abcdef", &["dm-0"]);
+        stacked(&r.0, "dm-2", "LVM-abcdef-tpool", &["dm-1"]);
+        for name in ["dm-0", "dm-1", "dm-2"] {
+            assert_eq!(of(name).as_deref(), Some(LUKS), "{name}");
+        }
+        // LUKS1 on the whole disk; LUKS2 the disk encrypts itself (OPAL).
+        stacked(&r.0, "dm-3", &format!("CRYPT-LUKS1-{HEX}-usb"), &["sdb"]);
+        assert_eq!(of("dm-3").as_deref(), Some(LUKS));
+        let opal = format!("CRYPT-LUKS2-OPAL-{HEX}-usb");
+        stacked(&r.0, "dm-7", &opal, &["sdb1"]);
+        assert_eq!(of("dm-7").as_deref(), Some(LUKS));
+        // A partition of an md array on one.
+        stacked(&r.0, "md0", "", &["dm-0"]);
+        put(&r.0, "sys/devices/virtual/block/md0/md0p1/partition", "1\n");
+        put(&r.0, "sys/devices/virtual/block/md0/md0p1/dev", "259:0\n");
+        symlink(
+            r.0.join("sys/devices/virtual/block/md0/md0p1"),
+            r.0.join("sys/class/block/md0p1"),
+        )
+        .unwrap();
+        put(&r.0, "dev/md0p1", "");
+        symlink("../../md0p1", r.0.join("dev/disk/by-uuid/on-md0p1")).unwrap();
+        assert_eq!(of("md0p1").as_deref(), Some(LUKS));
+        // One container in another: the one next to the disk, which is
+        // there before any is unlocked.
+        stacked(
+            &r.0,
+            "dm-4",
+            "CRYPT-LUKS2-00000000000040008000000000000006-inner",
+            &["dm-1"],
+        );
+        assert_eq!(of("dm-4").as_deref(), Some(LUKS));
+        // None: a plain partition, LVM alone, dm-crypt with no header.
+        assert_eq!(facts(&r.0, "U").luks_uuid, None);
+        stacked(&r.0, "dm-5", "LVM-abcdef", &["sdb1"]);
+        stacked(&r.0, "dm-6", "CRYPT-PLAIN-x", &["sdb1"]);
+        for name in ["dm-5", "dm-6"] {
+            assert_eq!(of(name), None, "{name}");
+        }
     }
 
     #[test]

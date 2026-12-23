@@ -1289,7 +1289,9 @@ only when it is a UUID), a string field over 4 KiB
   2026-12-22): when system.json's `backup.repository.drive` is an object
   (a local backup drive, which bko-backup names by its file system, its
   `url` null), the row's `repository` carries it as `{uuid, label,
-  serial, fstype, path}`, each a string or null (a member longer than
+  serial, fstype, path, luks_uuid}`, each a string or null (`luks_uuid`,
+  the LUKS container's, null for a drive that isn't encrypted and in a
+  backup from before 2026-12-23; a member longer than
   `FIELD_MAX` makes the row `unreadable`), for bko-rescue to find the
   drive by; otherwise the row has no `drive`.  A settings.json override
   of the URL replaces the whole `repository`, the drive with it.

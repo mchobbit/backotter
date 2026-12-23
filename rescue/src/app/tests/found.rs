@@ -480,7 +480,7 @@ fn lovelace_drive(label: &str, serial: &str, fstype: &str, id: &str) -> String {
 }
 
 /// No store on any disk.
-fn nothing_found() -> String {
+pub(super) fn nothing_found() -> String {
     r#"{"format":"bko-store-scan","schema":1,"stores":[],"skipped":[]}"#.to_string()
 }
 
@@ -534,6 +534,7 @@ fn a_drive_not_plugged_in_is_asked_for_then_found_by_its_label() {
     let d = ui.flat(s::DRIVE_TITLE, 0);
     assert!(d.contains("lovelace's backups are on the drive labelled BKOBACKUP (btrfs, serial wx12), which isn't plugged in, or which this computer can't read."), "{d}");
     assert!(d.contains("Plug it in, then choose Look again.  bko-rescue only reads it: nothing on it is changed."), "{d}");
+    assert!(!d.contains("encrypted"), "its file system was on the disk itself (a serial): {d}");
     let text = ui.text(s::DRIVE_TITLE, 0);
     assert!(text.contains("< Look again >") && text.contains("< Type a location >") && text.contains("< Back >"), "{text}");
     // Look again: the scan's mounts released, the disks looked at anew.
@@ -544,6 +545,131 @@ fn a_drive_not_plugged_in_is_asked_for_then_found_by_its_label() {
     let at = t.app.drive_at.clone().expect("found");
     assert_eq!((at.by_uuid, at.place.url.clone()), (false, format!("/run/bko-store/sdb4/backotter/machines/{ID}/repo")));
     ui.golden(s::DRIVE_TITLE, 0, "drive-missing");
+}
+
+const LUKS_UUID: &str = "5a5a5a5a-0000-4000-8000-000000000005";
+
+/// stick-three with lovelace's drive encrypted: its file system in the LUKS
+/// container LUKS_UUID (`luks_uuid`).
+fn locked_stick() -> String {
+    let d = lovelace_drive("BKOBACKUP", "", "btrfs", ID);
+    drive_stick(&format!(r#"{},"luks_uuid":"{LUKS_UUID}"}}"#, d.strip_suffix('}').unwrap()))
+}
+
+/// The link FROM to DEV, as udev makes it.
+fn link(t: &T, from: &str, dev: &str) {
+    t.seen.borrow_mut().links.push((PathBuf::from(from), PathBuf::from(dev)));
+}
+
+/// STICK's drive plugged in, its container on sdb1; the scans' DOCS in turn.
+fn plugged_in(stick: String, docs: Vec<String>) -> T {
+    let t = scanning_with("stick-three", "lovelace", Some(stick), docs, lovelace_only());
+    link(&t, &format!("/dev/disk/by-uuid/{LUKS_UUID}"), "/dev/sdb1");
+    t
+}
+
+pub(super) fn locked_drive(docs: Vec<String>) -> T {
+    plugged_in(locked_stick(), docs)
+}
+
+#[test]
+fn a_locked_drive_says_how_to_unlock_it_then_is_found() {
+    // QA 7: plugged in, its LUKS container locked, so only that is here:
+    // never "isn't plugged in".
+    let mut t = locked_drive(vec![nothing_found(), nothing_found(), uuid_doc(DRIVE_UUID, true, false, "")]);
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, B(B_TRY), P, Reply::Shell]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Shell);
+    ui.done();
+    assert_eq!(ui.titles(), [s::MACHINE_TITLE, s::DRIVE_TITLE, s::DRIVE_TITLE]);
+    let d = ui.flat(s::DRIVE_TITLE, 1);
+    assert!(d.contains("lovelace's backups are on the drive labelled BKOBACKUP (encrypted, btrfs).  It is plugged in (/dev/sdb1), but locked."), "{d}");
+    assert!(!d.contains("isn't plugged in"), "{d}");
+    // The commands, each on a line of its own: read-only, the header too.
+    let text = ui.text(s::DRIVE_TITLE, 1);
+    for c in ["  blockdev --setro /dev/sdb1 ", "  cryptsetup open --readonly /dev/sdb1 bko-sdb1 "] {
+        assert!(text.lines().any(|l| l.contains(c)), "{c}: {text}");
+    }
+    assert!(text.contains("< Look again >") && text.contains("< Shell >"), "{text}");
+    assert!(t.app.drive_at.is_none() && !ran(&t).iter().any(|l| l.contains("rustic-bko")));
+    // Unlocked in the shell: looked for anew after it, and found.
+    link(&t, &format!("/dev/disk/by-uuid/{DRIVE_UUID}"), "/dev/dm-0");
+    link(&t, "/dev/mapper/bko-sdb1", "/dev/dm-0");
+    let mut found = Shots::new(script(&[&[P, Sec(PASSWORD.to_vec()), P, P, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut found), Exit::Quit);
+    found.done();
+    assert_eq!(found.titles(), [s::PASSWORD_TITLE, "Which backup?"]);
+    assert!(t.app.drive_at.as_ref().is_some_and(|a| a.by_uuid));
+    // Every scan's mounts let go before the next, and before the shell.
+    let r = ran(&t);
+    let stores: Vec<bool> = r.iter().filter(|l| l.contains("bko-store ")).map(|l| l.ends_with("bko-store scan --json")).collect();
+    assert_eq!(stores, [true, false, true, false, true], "{r:?}");
+    ui.golden(s::DRIVE_TITLE, 0, "drive-locked");
+}
+
+#[test]
+fn a_locked_drives_passphrase_is_typed_on_its_own_keyboard() {
+    // In the shell, so the layout is offered before the screen that says
+    // so, not first at the password.
+    let german = locked_stick().replacen(r#""keyboard":null"#, r#""keyboard":{"canonical":{"layout":"de","variant":null,"from":"xkb"}}"#, 1);
+    let mut t = plugged_in(german, vec![nothing_found()]);
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Reply::Yes, Reply::Shell]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Shell);
+    ui.done();
+    assert_eq!(ui.titles(), [s::MACHINE_TITLE, s::OFFER_TITLE, s::DRIVE_TITLE]);
+    assert_eq!(t.seen.borrow().layouts, ["-layout de"]);
+}
+
+#[test]
+fn a_drive_unlocked_with_lvm_in_it_says_how_to_start_its_group() {
+    // Opened as the screen says, but its file system is on an LV, which
+    // nothing on the stick starts by itself.
+    let mut t = locked_drive(vec![nothing_found()]);
+    link(&t, "/dev/mapper/bko-sdb1", "/dev/dm-0");
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, B(B_LOCATION), Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    assert_eq!(ui.titles()[..3], [s::MACHINE_TITLE, s::DRIVE_TITLE, s::LOCATION_TITLE]);
+    let d = ui.flat(s::DRIVE_TITLE, 0);
+    assert!(d.contains("It is plugged in (/dev/sdb1) and unlocked, but the file system they are on isn't there yet."), "{d}");
+    let text = ui.text(s::DRIVE_TITLE, 0);
+    for c in ["  pvs /dev/mapper/bko-sdb1 ", "  vgchange -ay --config activation/read_only_volume_list=NAME NAME "] {
+        assert!(text.lines().any(|l| l.contains(c)), "{c}: {text}");
+    }
+    ui.golden(s::DRIVE_TITLE, 0, "drive-unlocked");
+}
+
+#[test]
+fn an_encrypted_drive_that_isnt_plugged_in() {
+    // Its container isn't here either: said as any other, with no word on
+    // unlocking it yet.
+    let mut t = scanning_with("stick-three", "lovelace", Some(locked_stick()), vec![nothing_found()], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let d = ui.flat(s::DRIVE_TITLE, 0);
+    assert!(d.contains("lovelace's backups are on the drive labelled BKOBACKUP (encrypted, btrfs), which isn't plugged in"), "{d}");
+    assert!(!d.contains("cryptsetup"), "{d}");
+    // A backup from before the container was named: no disk's serial is all
+    // that tells it may be encrypted, and that it may be here, locked.
+    let older = drive_stick(&lovelace_drive("BKOBACKUP", "", "btrfs", ID));
+    let mut t = scanning_with("stick-three", "lovelace", Some(older), vec![nothing_found()], lovelace_only());
+    let mut ui = Shots::new(script(&[&start(), &[Pick(0), P, Back, Reply::Quit]]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    let d = ui.flat(s::DRIVE_TITLE, 0);
+    assert!(d.contains("on the drive labelled BKOBACKUP (btrfs), which isn't plugged in") && d.contains("If it is encrypted, unlock it first"), "{d}");
+    let text = ui.text(s::DRIVE_TITLE, 0);
+    for c in ["  blockdev --setro DEVICE ", "  cryptsetup open --readonly DEVICE bko-drive "] {
+        assert!(text.lines().any(|l| l.contains(c)), "{c}: {text}");
+    }
+    ui.golden(s::DRIVE_TITLE, 0, "drive-maybe-locked");
+}
+
+#[test]
+fn a_locked_drive_in_plain_mode() {
+    let mut t = locked_drive(vec![nothing_found()]);
+    let mut pl = Plain::new(FakeLine::typed("1\ns\n"), Lines::Utf8);
+    assert_eq!(t.app.run(&mut pl), Exit::Shell);
+    let out = pl.into_line().out;
+    assert!(out.contains("It is plugged in (/dev/sdb1), but locked."), "{out}");
+    assert!(out.contains("\n  blockdev --setro /dev/sdb1\n  cryptsetup open --readonly /dev/sdb1 bko-sdb1\n"), "{out}");
 }
 
 #[test]

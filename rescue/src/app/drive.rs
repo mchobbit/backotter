@@ -23,6 +23,10 @@
 //!   backups may be on either.  The UUID here but not the repository:
 //!   `CantRead` when the scan couldn't read it (its reason given), else
 //!   `NotOnIt`; the hints are never tried past it.
+//! - else, an encrypted drive's by the UUID of its LUKS container, which
+//!   `/dev/disk/by-uuid` names locked or not: `Locked`, and the screen says
+//!   how to unlock it for reading from the shell.  The hints are never
+//!   tried past it either.
 //! - else, by its hints, the one store whose label and disk serial are the
 //!   drive's (each hint the drive has must match, and its type when both
 //!   name one; compared as bko-store cleans them, a type's other names
@@ -79,6 +83,11 @@ pub enum Look {
     /// Its UUID is here, on DISK, which the scan couldn't read read-only,
     /// for WHY.
     CantRead { disk: String, why: Option<String> },
+    /// Its file system isn't here, but the LUKS container it is in is, on
+    /// DEVICE: locked, or UNLOCKED under the name the screen gives
+    /// (`mapping`) and the file system still not there (it is on an LVM
+    /// volume, which nothing on the stick starts by itself).
+    Locked { device: String, unlocked: bool },
     /// More than one file system here has its UUID and holds the
     /// repository, or can't be read: DISKS.
     Copies(Vec<String>),
@@ -119,6 +128,12 @@ fn kind(t: &str) -> String {
     }
 }
 
+/// The name the screens have the container on DEVICE unlocked under
+/// (`bko-sdb1`), in /dev/mapper then.
+pub fn mapping(device: &str) -> String {
+    format!("bko-{}", device.rsplit('/').next().unwrap_or(device))
+}
+
 /// Drive D among STORES and SKIPPED, the scan's; REAL resolves a path's
 /// links (`Sys::real_path`).
 pub fn find(d: &Drive, stores: &[Store], skipped: &[Skipped], real: &dyn Fn(&Path) -> Option<PathBuf>) -> Look {
@@ -150,6 +165,11 @@ pub fn find(d: &Drive, stores: &[Store], skipped: &[Skipped], real: &dyn Fn(&Pat
     // type it doesn't mount).
     if let Some(dev) = &link {
         return Look::NotOnIt { disk: dev.display().to_string() };
+    }
+    if let Some(dev) = d.luks_uuid.as_ref().and_then(|u| real(&Path::new(BY_UUID).join(u))) {
+        let device = dev.display().to_string();
+        let unlocked = real(&Path::new("/dev/mapper").join(mapping(&device))).is_some();
+        return Look::Locked { device, unlocked };
     }
     if d.label.is_none() && d.serial.is_none() {
         return Look::Missing;
@@ -220,7 +240,7 @@ mod tests {
     }
 
     fn drive(label: Option<&str>, serial: Option<&str>) -> Drive {
-        Drive { uuid: UUID.into(), label: label.map(str::to_string), serial: serial.map(str::to_string), fstype: Some("ext4".into()), path: format!("backotter/machines/{ID}/repo") }
+        Drive { uuid: UUID.into(), label: label.map(str::to_string), serial: serial.map(str::to_string), fstype: Some("ext4".into()), path: format!("backotter/machines/{ID}/repo"), luks_uuid: None }
     }
 
     /// udev's link for UUID to DEV (as a link: `../../sdb1`), and the
@@ -265,6 +285,40 @@ mod tests {
         // Plugged in, but the scan listed nothing there (no store, or it
         // couldn't be mounted): named by its device.
         assert_eq!(find(&d, &[], &[], &links(Some("/dev/sdd1"))), Look::NotOnIt { disk: "/dev/sdd1".into() });
+    }
+
+    #[test]
+    fn its_luks_container_is_here() {
+        const LUKS: &str = "5a5a5a5a-0000-4000-8000-000000000005";
+        let d = Drive { luks_uuid: Some(LUKS.into()), ..drive(Some("BKO"), None) };
+        // udev's links: the container's to sdb1, and those of HERE.
+        let here = |here: &'static [(&'static str, &'static str)]| {
+            move |p: &Path| {
+                let luks = Path::new(BY_UUID).join(LUKS);
+                let at = here.iter().find(|(l, _)| p == Path::new(l) || p == Path::new(BY_UUID).join(l)).map(|(_, dev)| PathBuf::from(dev));
+                at.or_else(|| (p == luks).then(|| PathBuf::from("/dev/sdb1")))
+            }
+        };
+        let locked = |unlocked| Look::Locked { device: "/dev/sdb1".into(), unlocked };
+        assert_eq!(find(&d, &[], &[], &here(&[])), locked(false));
+        // Another drive with its label is never guessed past it.
+        let other = [store("/dev/sdc1", Some("BKO"), None, &[ID])];
+        assert_eq!(find(&d, &other, &[], &here(&[])), locked(false));
+        // Unlocked as the screen says, its file system still not there (on
+        // an LV); under another name, that can't be told.
+        assert_eq!(mapping("/dev/sdb1"), "bko-sdb1");
+        assert_eq!(find(&d, &[], &[], &here(&[("/dev/mapper/bko-sdb1", "/dev/dm-0")])), locked(true));
+        assert_eq!(find(&d, &[], &[], &here(&[("/dev/mapper/mine", "/dev/dm-0")])), locked(false));
+        // Its file system there: found, or said to lack the backups, as an
+        // unencrypted one.
+        let open = here(&[(UUID, "/dev/dm-0"), ("/dev/mapper/bko-sdb1", "/dev/dm-0")]);
+        let stores = [store_u("/dev/mapper/bko-sdb1", UUID, &[ID])];
+        assert!(matches!(find(&d, &stores, &[], &open), Look::Found(at) if at.by_uuid));
+        assert_eq!(find(&d, &[], &[], &open), Look::NotOnIt { disk: "/dev/dm-0".into() });
+        // The container not here either: by its hints, else missing.
+        let none = |_: &Path| None;
+        assert!(matches!(find(&d, &other, &[], &none), Look::Found(at) if !at.by_uuid));
+        assert_eq!(find(&d, &[], &[], &none), Look::Missing);
     }
 
     #[test]

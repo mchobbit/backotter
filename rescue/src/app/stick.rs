@@ -194,6 +194,10 @@ pub struct Drive {
     pub serial: Option<String>,
     pub fstype: Option<String>,
     pub path: String,
+    /// The LUKS container its file system is in (an encrypted drive), by
+    /// its UUID: all that is here of it while it is locked.  None too in a
+    /// backup from before bko-backup named it.
+    pub luks_uuid: Option<String>,
 }
 
 /// The longest UUID taken: a GPT or btrfs one is 36 characters, a FAT
@@ -208,23 +212,25 @@ impl Drive {
     /// address then decides whether it can be chosen).
     pub fn read(v: Option<&Value>) -> Option<Drive> {
         let v = v.filter(|v| v.as_object().is_some())?;
-        let uuid = opt_str(v, "uuid")?;
-        if uuid.len() > DRIVE_UUID_MAX || !uuid.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-            return None;
-        }
+        let is_uuid = |u: &String| u.len() <= DRIVE_UUID_MAX && u.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
+        let uuid = opt_str(v, "uuid").filter(is_uuid)?;
         let path = opt_str(v, "path")?;
         if path.len() > cap::LINE || path.starts_with('/') || path.chars().any(char::is_control) || path.split('/').any(|c| c.is_empty() || c == "." || c == "..") {
             return None;
         }
         let hint = |k: &str| opt_str(v, k).map(|x| x.trim().to_string()).filter(|x| !x.is_empty() && !x.chars().any(char::is_control));
-        Some(Drive { uuid, label: hint("label"), serial: hint("serial"), fstype: hint("fstype"), path })
+        let luks_uuid = opt_str(v, "luks_uuid").filter(is_uuid);
+        Some(Drive { uuid, label: hint("label"), serial: hint("serial"), fstype: hint("fstype"), path, luks_uuid })
     }
 
     /// How the screens name it: `the drive labelled L (ext4, serial S)`,
-    /// else by its UUID; cleaned.
+    /// `encrypted` first when it is, else by its UUID; cleaned.
     pub fn words(&self) -> String {
         let clean = |x: &str| Clean::line(x, 48).as_str().to_string();
         let mut more = Vec::new();
+        if self.luks_uuid.is_some() {
+            more.push(s::DRIVE_ENCRYPTED.to_string());
+        }
         if let Some(t) = &self.fstype {
             more.push(clean(t));
         }
@@ -389,6 +395,18 @@ mod tests {
         set(&mut v, r#"{"kind":"local","url":null,"drive":{"uuid":"ABCD-1234","label":null,"serial":null,"fstype":null,"path":"backotter/machines/x/repo"}}"#);
         let m = &read(&v, None).unwrap().machines[0];
         assert_eq!(m.drive.as_ref().unwrap().words(), "the drive with file system UUID ABCD-1234");
+        assert!(d.luks_uuid.is_none() && m.drive.as_ref().unwrap().luks_uuid.is_none(), "a document without the key");
+        // In a LUKS container; one named by no UUID is none, the drive kept.
+        for (luks, want, words) in [
+            (r#""5a5a5a5a-0000-4000-8000-000000000005""#, Some("5a5a5a5a-0000-4000-8000-000000000005"), "the drive labelled BKO (encrypted, ext4)"),
+            ("null", None, "the drive labelled BKO (ext4)"),
+            (r#""../sdb1""#, None, "the drive labelled BKO (ext4)"),
+            ("7", None, "the drive labelled BKO (ext4)"),
+        ] {
+            set(&mut v, &format!(r#"{{"kind":"local","url":null,"drive":{{"uuid":"ABCD-1234","label":"BKO","serial":null,"fstype":"ext4","path":"backotter/machines/x/repo","luks_uuid":{luks}}}}}"#));
+            let d = read(&v, None).unwrap().machines[0].drive.clone().unwrap();
+            assert_eq!((d.luks_uuid.as_deref(), d.words().as_str()), (want, words), "{luks}");
+        }
         for bad in [
             r#"{"uuid":"","path":"backotter/machines/x/repo"}"#,
             r#"{"uuid":"../sdb1","path":"backotter/machines/x/repo"}"#,

@@ -189,6 +189,17 @@ fn disks_passphrases_and_review_under_the_pipe() {
 }
 
 #[test]
+fn a_locked_drive_under_the_pipe() {
+    // The GUI is sent the commands as the screen has them, a line each.
+    let mut t = found::locked_drive(vec![found::nothing_found()]);
+    let mut pipe = Pipe::new(gui(script(&[&start(), &[Pick(0), P, Reply::Shell]]), Rc::default()));
+    assert_eq!(t.app.run(&mut pipe), Exit::Shell);
+    let sent = pipe.wire.sent.concat();
+    assert!(sent.contains("It is plugged in (/dev/sdb1), but locked."), "{sent}");
+    assert!(sent.contains(r"\n  blockdev --setro /dev/sdb1\n  cryptsetup open --readonly /dev/sdb1 bko-sdb1\n"), "{sent}");
+}
+
+#[test]
 fn a_shell_under_the_pipe_is_the_guis_notice_then_the_same_step() {
     // Machine's Shell: the notice, then Machine again.
     let mut t = tt("stick-three", "lovelace");

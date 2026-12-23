@@ -218,10 +218,10 @@ pub trait Host {
         say: &mut dyn FnMut(&str),
     ) -> Result<Option<PathBuf>, Stop>;
     /// What the machine says of the drive `mount_target` mounted (its file
-    /// system UUID): its label, its disk's serial and its type, for
-    /// system.json's `repository.drive` (the hints bko-rescue looks for
-    /// the drive by when the UUID can't be looked up).  A host that tells
-    /// none: each null.
+    /// system UUID): its label, its disk's serial, its type and the LUKS
+    /// container it is in, for system.json's `repository.drive` (the hints
+    /// bko-rescue looks for the drive by when the UUID can't be looked up).
+    /// A host that tells none: each null.
     fn drive_facts(&mut self, uuid: &str) -> system::DriveFacts {
         let _ = uuid;
         system::DriveFacts::default()
@@ -659,7 +659,7 @@ pub(crate) fn open_repository(
                     Exit::Deferred,
                     "target_absent",
                     format!(
-                        "the backup drive (file system UUID {uuid}) isn't plugged in; the timer tries again"
+                        "the backup drive (file system UUID {uuid}) isn't plugged in, or is locked; the timer tries again"
                     ),
                 ));
             };

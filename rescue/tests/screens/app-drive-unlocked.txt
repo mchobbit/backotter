@@ -1,0 +1,78 @@
+ BackOtter rescue                                                     Repository
+                                                                                
+                                                                                
+                                                                                
+  ┌──────────────────────────── The backup drive ────────────────────────────┐  
+  │                                                                          │  
+  │ lovelace's backups are on the drive labelled BKOBACKUP (encrypted,       │  
+  │ btrfs).  It is plugged in (/dev/sdb1) and unlocked, but the file system  │  
+  │ they are on isn't there yet.                                             │  
+  │                                                                          │  
+  │ If it is on an LVM volume, start its group: choose Shell and type these, │  
+  │ NAME being the group the first shows under VG:                           │  
+  │   pvs /dev/mapper/bko-sdb1                                               │  
+  │   vgchange -ay --config activation/read_only_volume_list=NAME NAME       │  
+  │                                                                          │  
+  │ Then type exit, and choose Look again.  bko-rescue only reads the drive: │  
+  │ nothing on it is changed.                                                │  
+  │                                                                          │  
+  │      < Look again >    < Type a location >    < Shell >    < Back >      │  
+  └──────────────────────────────────────────────────────────────────────────┘  
+                                                                                
+                                                                                
+                                                                                
+ Tab: next | Left/Right: button | Enter: Look again | s: shell | Esc: back      
+
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddbb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddDDDDDDDDDDDDDDdddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+
+D 0;1;7;30;47
+b 0;37;44
+d 0;30;47
+s 0;40
+ BackOtter rescue                                                     Repository
+                                                                                
+                                                                                
+                                                                                
+  +---------------------------- The backup drive ----------------------------+  
+  |                                                                          |  
+  | lovelace's backups are on the drive labelled BKOBACKUP (encrypted,       |  
+  | btrfs).  It is plugged in (/dev/sdb1) and unlocked, but the file system  |  
+  | they are on isn't there yet.                                             |  
+  |                                                                          |  
+  | If it is on an LVM volume, start its group: choose Shell and type these, |  
+  | NAME being the group the first shows under VG:                           |  
+  |   pvs /dev/mapper/bko-sdb1                                               |  
+  |   vgchange -ay --config activation/read_only_volume_list=NAME NAME       |  
+  |                                                                          |  
+  | Then type exit, and choose Look again.  bko-rescue only reads the drive: |  
+  | nothing on it is changed.                                                |  
+  |                                                                          |  
+  |      < Look again >    < Type a location >    < Shell >    < Back >      |  
+  +--------------------------------------------------------------------------+  
+                                                                                
+                                                                                
+                                                                                
+ Tab: next | Left/Right: button | Enter: Look again | s: shell | Esc: back      

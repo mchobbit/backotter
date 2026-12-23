@@ -386,7 +386,24 @@ Not found, "The backup drive" says why, with < Look again > (the scan's
 mounts released and the disks looked at anew), < Type a location >,
 < Shell > and < Back > (Machine):
 
-- it isn't plugged in, or this computer can't read it;
+- it isn't plugged in, or this computer can't read it (one its settings
+  give no disk's serial may be in a LUKS container they don't name, being
+  from before 2026-12-23: how to unlock one is added);
+- it is plugged in, but locked: the LUKS container its settings name is
+  here, its file system isn't.  How to unlock it, read-only, from the
+  shell, which comes back to a fresh look at the disks (the keyboard
+  offer first, as its passphrase is typed there):
+
+      lovelace's backups are on the drive labelled BKO (encrypted, ext4).
+      It is plugged in (/dev/sdb1), but locked.
+
+      To unlock it, choose Shell and type these, then its passphrase or
+      recovery key:
+        blockdev --setro /dev/sdb1
+        cryptsetup open --readonly /dev/sdb1 bko-sdb1
+
+  Unlocked so, its file system still not here (it is on an LVM volume,
+  which nothing on the stick starts by itself): how to start the group;
 - it is plugged in, but the machine's backups aren't on it where the
   stick's settings say;
 - it is plugged in, but can't be mounted read-only (bko-store's reason);

@@ -3617,7 +3617,9 @@ are refused by ht1.sh until then.
 finding 1 and its review): a machine whose row carries
 `repository.drive` goes to `Step::Drive` (app/drive.rs) before the
 password; rescue-screens.md, "The backup drive", has the screen and the
-password screen's wording.  `bko-store scan` now names each store's file
+password screen's wording.  An encrypted drive that is here but locked is
+found by its LUKS container's UUID (`luks_uuid`, 2026-12-23); bko-rescue
+doesn't unlock it itself.  `bko-store scan` now names each store's file
 system UUID and whether its mount is read-only, and each skipped file
 system's UUID (a btrfs copy is skipped as one).  Restore output:
 unchanged.

@@ -1192,9 +1192,10 @@ impl App {
 
     /// The chosen machine's backup drive, by its file system: looked for
     /// among the backups found on this computer's disks (the scan, once a
-    /// session), then on to the password.  Not there: said, with Look
-    /// again (the scan's mounts released and looked for anew, so a drive
-    /// plugged in since is found), Type a location, the shell and Back.
+    /// session), then on to the password.  Not there, or locked: said, with
+    /// Look again (the scan's mounts released and looked for anew, so a drive
+    /// plugged in since is found; after the shell too), Type a location, the
+    /// shell and Back.
     fn drive_screen(&mut self, ui: &mut dyn Ui) -> Go {
         let Some(m) = self.chosen().cloned() else { return Go::Back };
         let Some(d) = m.drive.clone() else { return Go::Swap(Step::Repository) };
@@ -1218,10 +1219,25 @@ impl App {
                 return Go::Swap(Step::Repository);
             }
             _ if !can_look => s::drive_cant_look(name.as_str(), &words),
-            drive::Look::Missing => s::drive_missing(name.as_str(), &words),
+            drive::Look::Missing => {
+                // No disk's serial: its file system is on a mapping, a LUKS
+                // container's perhaps (a backup from before it was named).
+                let encrypted = d.luks_uuid.is_none() && d.serial.is_none();
+                s::drive_missing(name.as_str(), &words) + if encrypted { s::DRIVE_IF_ENCRYPTED } else { "" }
+            }
             drive::Look::NotOnIt { disk } => s::drive_no_backups(name.as_str(), &words, Clean::line(&disk, cap::LINE).as_str()),
             drive::Look::CantRead { disk, why } => {
                 s::drive_cant_read(name.as_str(), &words, Clean::line(&disk, cap::LINE).as_str(), why.as_deref().map(|w| Clean::line(w, cap::LINE)).as_ref().map(Clean::as_str))
+            }
+            drive::Look::Locked { device, unlocked } => {
+                // Its passphrase is typed in the shell, before any here.
+                if !unlocked {
+                    if let Some(g) = self.offer(ui) {
+                        return g;
+                    }
+                }
+                let how = if unlocked { s::drive_unlocked } else { s::drive_locked };
+                how(name.as_str(), &words, Clean::line(&device, cap::LINE).as_str(), Clean::line(&drive::mapping(&device), cap::LINE).as_str())
             }
             drive::Look::Copies(disks) => {
                 let disks: Vec<String> = disks.iter().map(|x| Clean::line(x, 48).as_str().to_string()).collect();
@@ -1241,6 +1257,11 @@ impl App {
                 // yet), the disks looked at again.
                 self.release_stores();
                 Go::Stay
+            }
+            // The shell may unlock or mount it: looked for anew after it.
+            Answer::Shell => {
+                self.release_stores();
+                Go::Shell
             }
             Answer::Button(B_LOCATION) | Answer::Ok(()) => {
                 self.location_why = None;
@@ -1350,9 +1371,10 @@ impl App {
         line
     }
 
-    /// The keyboard offer, once per machine, before the first password:
-    /// when the machine's backup names a layout this stick has and it
-    /// isn't the one set now.
+    /// The keyboard offer, once per machine, before the first password (a
+    /// locked drive's passphrase, typed in the shell, is one): when the
+    /// machine's backup names a layout this stick has and it isn't the one
+    /// set now.
     fn offer(&mut self, ui: &mut dyn Ui) -> Option<Go> {
         let m = self.chosen()?.clone();
         // Once per machine: by its install ID, or its row when it has none.

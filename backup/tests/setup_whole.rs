@@ -61,6 +61,7 @@ mod restserver;
 const PW: &str = "correct horse battery";
 const UUID: &str = "1b2c3d4e-0000-4000-8000-000000000001";
 const ROOT_UUID: &str = "bc000000-0000-4000-8000-000000000006";
+const DRIVE_LUKS: &str = "5a5a5a5a-0000-4000-8000-000000000005";
 const RUNNING: &[u8] = b"the bundle's bko-backup\n";
 
 fn tool(var: &str) -> Option<PathBuf> {
@@ -135,6 +136,8 @@ fn facts() -> Facts {
 struct Test {
     paths: Paths,
     drive: PathBuf,
+    /// The backup drive is encrypted: a LUKS container on sdc1, unlocked.
+    luks_drive: bool,
     layout: String,
     header: Vec<u8>,
     tree: PathBuf,
@@ -201,6 +204,13 @@ impl Host for Test {
         Ok(Some(self.drive.clone()))
     }
 
+    fn drive_facts(&mut self, _uuid: &str) -> bko_backup::system::DriveFacts {
+        bko_backup::system::DriveFacts {
+            luks_uuid: self.luks_drive.then(|| DRIVE_LUKS.to_string()),
+            ..Default::default()
+        }
+    }
+
     fn pin(&mut self, m: &Machine) -> Result<PathBuf, String> {
         Ok(m.path().join("repo"))
     }
@@ -228,6 +238,17 @@ impl Host for Test {
                     storage.retain(|(k, _)| k != "luks_headers");
                     storage.push(("luks_headers".into(), Value::Arr(vec![entry])));
                 }
+            }
+        }
+        // The dump of every disk has the backup drive's.
+        if self.luks_drive && req.only.is_empty() {
+            let sdc = bko_holt::json::parse(&format!(
+                r#"{{"name": "sdc", "partitions": [{{"name": "sdc1", "content": {{"type": "crypto_LUKS",
+                    "version": "2", "uuid": "{DRIVE_LUKS}", "keyslots": [{{"id": "0"}}], "tokens": []}}}}]}}"#
+            ))
+            .unwrap();
+            if let Some(Value::Arr(disks)) = v.get_mut("storage").and_then(|s| s.get_mut("disks")) {
+                disks.push(sdc);
             }
         }
         Ok(v.compact())
@@ -437,6 +458,7 @@ fn machine(tp: &Path, rustic_bko: &Path, holt: &Path) -> Test {
     let t = Test {
         paths,
         drive,
+        luks_drive: false,
         layout,
         header: {
             let mut h = b"LUKS\xba\xbe\x00\x02".to_vec();
@@ -464,6 +486,31 @@ fn machine(tp: &Path, rustic_bko: &Path, holt: &Path) -> Test {
         &noise(3, 4096),
     );
     t
+}
+
+/// QA 7: the backup drive is encrypted, unlocked now.  Setup takes it, and
+/// says what a restore will need to open it.
+#[test]
+fn an_encrypted_drive_is_said_to_need_its_passphrase() {
+    let (Some(rustic_bko), Some(holt)) =
+        (tool("BKO_BACKUP_TEST_RUSTIC"), tool("BKO_BACKUP_TEST_HOLT"))
+    else {
+        return;
+    };
+    let tmp = TempDir::new("bkob-qa7");
+    let tp = tmp.path();
+    let mut t = machine(tp, &rustic_bko, &holt);
+    t.luks_drive = true;
+    let a = answers(tp, "luks", r#", "recovery_key": false"#);
+    let (d, rep) = set_up(&mut t, &a, false);
+    d.unwrap();
+    assert!(
+        rep.said.iter().any(|l| l.starts_with(
+            "the backup drive is encrypted (LUKS, /dev/sdc1): a restore needs its passphrase"
+        )),
+        "{:?}",
+        rep.said
+    );
 }
 
 #[test]

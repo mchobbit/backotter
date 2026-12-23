@@ -142,7 +142,7 @@ pub const FIELD_MAX: usize = 4096;
 /// The members of system.json's `backup.repository.drive` a row passes on
 /// (bko-backup's local drive: docs/design/bko-backup.md, "Targets and
 /// repository layout"), each a string or null.
-pub const REPO_DRIVE_KEYS: [&str; 5] = ["uuid", "label", "serial", "fstype", "path"];
+pub const REPO_DRIVE_KEYS: [&str; 6] = ["uuid", "label", "serial", "fstype", "path", "luks_uuid"];
 
 /// The biggest `keyboard` or `time` section passed on, as compact JSON:
 /// a bigger one of system.json's own makes the machine `unreadable`, a
@@ -3526,19 +3526,23 @@ mod tests {
             v.arr_at(&["machines"])[0].clone()
         };
         let m = one(
-            "{\"kind\": \"local\", \"url\": null, \"drive\": {\"uuid\": \"1b2c3d4e-0000-4000-8000-000000000001\", \"label\": \"BKO\", \"serial\": null, \"fstype\": \"ext4\", \"path\": \"backotter/machines/x/repo\", \"other\": 1}}",
+            "{\"kind\": \"local\", \"url\": null, \"drive\": {\"uuid\": \"1b2c3d4e-0000-4000-8000-000000000001\", \"label\": \"BKO\", \"serial\": null, \"fstype\": \"ext4\", \"path\": \"backotter/machines/x/repo\", \"luks_uuid\": \"5a5a5a5a-0000-4000-8000-000000000005\", \"other\": 1}}",
         );
         assert_eq!(m.get_str("state"), Some("ok"), "{}", m.compact());
         assert_eq!(
             m.get("repository").unwrap().compact(),
-            r#"{"kind":"local","url":null,"drive":{"uuid":"1b2c3d4e-0000-4000-8000-000000000001","label":"BKO","serial":null,"fstype":"ext4","path":"backotter/machines/x/repo"}}"#
+            r#"{"kind":"local","url":null,"drive":{"uuid":"1b2c3d4e-0000-4000-8000-000000000001","label":"BKO","serial":null,"fstype":"ext4","path":"backotter/machines/x/repo","luks_uuid":"5a5a5a5a-0000-4000-8000-000000000005"}}"#
         );
-        // Not a string: null.  Not an object, or none: no drive.
+        // Not a string, or not there (a drive that isn't encrypted has no
+        // `luks_uuid`): null.  Not an object, or none: no drive.
         let m = one("{\"kind\": \"local\", \"url\": null, \"drive\": {\"uuid\": 7}}");
-        assert!(
-            m.at(&["repository", "drive", "uuid"])
-                .is_some_and(Value::is_null)
-        );
+        for key in ["uuid", "luks_uuid"] {
+            assert!(
+                m.at(&["repository", "drive", key])
+                    .is_some_and(Value::is_null),
+                "{key}"
+            );
+        }
         let m = one("{\"kind\": \"local\", \"url\": \"/r\", \"drive\": \"sdb1\"}");
         assert_eq!(
             m.get("repository").unwrap().compact(),

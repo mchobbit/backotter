@@ -106,9 +106,24 @@ pub fn drive_by_uuid(uuid: &str) -> String {
 pub fn drive_serial(serial: &str) -> String {
     format!("serial {serial}")
 }
+pub const DRIVE_ENCRYPTED: &str = "encrypted";
 /// The drive isn't on any disk this computer has, or can't be read.
 pub fn drive_missing(name: &str, drive: &str) -> String {
     format!("{name}'s backups are on {drive}, which isn't plugged in, or which this computer can't read.\n\nPlug it in, then choose Look again.  bko-rescue only reads it: nothing on it is changed.")
+}
+/// After `drive_missing`, for a drive that may be encrypted, its settings not
+/// saying so (a backup from before they did).
+pub const DRIVE_IF_ENCRYPTED: &str = "\n\nIf it is encrypted, unlock it first: choose Shell, find its DEVICE with lsblk -pf (crypto_LUKS), and type these, then its passphrase or recovery key:\n  blockdev --setro DEVICE\n  cryptsetup open --readonly DEVICE bko-drive";
+/// The drive's LUKS container is here, on DEVICE, locked: how to unlock it as
+/// MAPPING, read-only (`blockdev` first: cryptsetup writes a mended LUKS2
+/// header back even with --readonly).
+pub fn drive_locked(name: &str, drive: &str, device: &str, mapping: &str) -> String {
+    format!("{name}'s backups are on {drive}.  It is plugged in ({device}), but locked.\n\nTo unlock it, choose Shell and type these, then its passphrase or recovery key:\n  blockdev --setro {device}\n  cryptsetup open --readonly {device} {mapping}\n\nThen type exit, and choose Look again.  bko-rescue only reads the drive: nothing on it is changed.")
+}
+/// The same, unlocked as MAPPING, its file system still not there: how to
+/// start an LVM group in it, read-only.
+pub fn drive_unlocked(name: &str, drive: &str, device: &str, mapping: &str) -> String {
+    format!("{name}'s backups are on {drive}.  It is plugged in ({device}) and unlocked, but the file system they are on isn't there yet.\n\nIf it is on an LVM volume, start its group: choose Shell and type these, NAME being the group the first shows under VG:\n  pvs /dev/mapper/{mapping}\n  vgchange -ay --config activation/read_only_volume_list=NAME NAME\n\nThen type exit, and choose Look again.  bko-rescue only reads the drive: nothing on it is changed.")
 }
 /// The drive is here, but not the repository its settings name.
 pub fn drive_no_backups(name: &str, drive: &str, disk: &str) -> String {
@@ -1954,7 +1969,7 @@ pub const NO_RAM_FOR_SECRETS: &str = "no file system in memory for the passwords
 pub const ALL: &[&str] = &[
     SCR_MACHINE, SCR_NETWORK, SCR_REPOSITORY, SCR_KEYBOARD, SCR_SNAPSHOT, SCR_REPORT, SCR_DISKS, SCR_START, START_TITLE, CHECK_HOLT_TITLE, CHECKING_HOLT, MACHINE_TITLE,
     MACHINE_NONE_HERE, MACHINE_AFTER, MACHINE_PICK_FIRST, NO_NAME, BTN_TYPE_LOCATION, BTN_KEYBOARD, STATE_CHECKSUM_BAD,
-    SCAN_TITLE, SCANNING, FOUND_TEXT, FOUND_TYPE, FOUND_PICK_FIRST, DRIVE_TITLE, BTN_LOOK_AGAIN, LAYOUT_OLD_NONE, LAYOUT_OLD_UNREADABLE, LAYOUT_OLD_HEADERS,
+    SCAN_TITLE, SCANNING, FOUND_TEXT, FOUND_TYPE, FOUND_PICK_FIRST, DRIVE_TITLE, BTN_LOOK_AGAIN, DRIVE_ENCRYPTED, DRIVE_IF_ENCRYPTED, LAYOUT_OLD_NONE, LAYOUT_OLD_UNREADABLE, LAYOUT_OLD_HEADERS,
     STATE_CHECKSUM_MISSING, STATE_SCHEMA_UNKNOWN, STATE_UNREADABLE, STATE_OTHER, STATE_NO_REPO, STATE_BAD_REPO, LOCATION_TITLE, LOCATION_ASK,
     LOCATION_EXAMPLES, LOCATION_MISSING, LOCATION_DAMAGED, LOCATION_UNREADABLE, LOCATION_EMPTY, LOCATION_NO_HOLT,
     LOCATION_EMPTY_FIELD, LOCATION_BAD, KEYBOARD_BEFORE_TYPING, TWO_STICKS_TITLE, TWO_STICKS, BTN_RETRY, HOLT_TITLE,
@@ -2001,6 +2016,8 @@ mod tests {
             drive_by_uuid("ABCD-1234"),
             drive_serial("WX12"),
             drive_missing("lovelace", "the drive labelled BKO (ext4)"),
+            drive_locked("lovelace", "the drive labelled BKO (encrypted, ext4)", "/dev/sdb1", "bko-sdb1"),
+            drive_unlocked("lovelace", "the drive labelled BKO (encrypted, ext4)", "/dev/sdb1", "bko-sdb1"),
             drive_no_backups("lovelace", "the drive labelled BKO (ext4)", "WD Elements 25A3, 4.00 TB"),
             drive_several("lovelace", "the drive labelled BKO (ext4)", 2),
             drive_cant_look("lovelace", "the drive labelled BKO (ext4)"),

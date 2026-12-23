@@ -128,6 +128,10 @@ pub struct Drive {
     pub serial: Option<String>,
     pub fstype: Option<String>,
     pub path: String,
+    /// The LUKS container the file system is in, by its UUID (`luks_uuid`,
+    /// a key only an encrypted drive has): all bko-rescue sees of the
+    /// drive while it is locked.
+    pub luks_uuid: Option<String>,
 }
 
 /// What the machine says of the drive with the file system UUID it holds
@@ -137,6 +141,7 @@ pub struct DriveFacts {
     pub label: Option<String>,
     pub serial: Option<String>,
     pub fstype: Option<String>,
+    pub luks_uuid: Option<String>,
 }
 
 impl Drive {
@@ -150,11 +155,13 @@ impl Drive {
             serial: keep(facts.serial),
             fstype: keep(facts.fstype),
             path: path.to_string(),
+            luks_uuid: keep(facts.luks_uuid),
         }
     }
 
     /// How setup and the run name it: `file system UUID U (label L, type T,
-    /// on the disk with serial S)`, each hint when known.
+    /// on the disk with serial S, in the LUKS container C)`, each hint when
+    /// known.
     pub fn words(&self) -> String {
         let mut hints = Vec::new();
         if let Some(l) = &self.label {
@@ -165,6 +172,9 @@ impl Drive {
         }
         if let Some(s) = &self.serial {
             hints.push(format!("on the disk with serial {s}"));
+        }
+        if let Some(u) = &self.luks_uuid {
+            hints.push(format!("in the LUKS container {u}"));
         }
         if hints.is_empty() {
             format!("file system UUID {}", self.uuid)
@@ -229,6 +239,7 @@ pub struct Inputs<'a> {
 ///
 /// The layout isn't a bko-holt dump, `layouts_since` isn't a time, or a
 /// REST URL holds a password.
+#[allow(clippy::too_many_lines, reason = "the document, member by member")]
 pub fn build(i: &Inputs<'_>) -> Result<Value, String> {
     let lay = i.layout;
     if lay.as_object().is_none() || lay.get_str("format") != Some(DUMP_FORMAT) {
@@ -272,7 +283,8 @@ pub fn build(i: &Inputs<'_>) -> Result<Value, String> {
                     .set("label", d.label.as_deref())
                     .set("serial", d.serial.as_deref())
                     .set("fstype", d.fstype.as_deref())
-                    .set("path", d.path.as_str()),
+                    .set("path", d.path.as_str())
+                    .set_some("luks_uuid", d.luks_uuid.as_deref()),
             )
         }
         Repository::Local { url } => Obj::new().set("kind", "local").set("url", url.as_str()),
@@ -679,6 +691,7 @@ mod tests {
                 label: Some("BKO BACKUP".into()),
                 serial: Some(" WX12 ".into()),
                 fstype: Some("ext4".into()),
+                luks_uuid: None,
             },
             &format!("backotter/machines/{UUID}/repo"),
         )
@@ -834,6 +847,28 @@ mod tests {
         if let Repository::Drive(d) = &i.repository {
             assert_eq!(d.words(), "file system UUID ABCD-1234");
         }
+        // Encrypted: its LUKS container too, a key a plain drive's hasn't.
+        let d = Drive::new(
+            "ABCD-1234",
+            DriveFacts {
+                fstype: Some("ext4".into()),
+                luks_uuid: Some("5a5a5a5a-0000-4000-8000-000000000005".into()),
+                ..DriveFacts::default()
+            },
+            "backotter/machines/x/repo",
+        );
+        assert_eq!(
+            d.words(),
+            "file system UUID ABCD-1234 (ext4, in the LUKS container 5a5a5a5a-0000-4000-8000-000000000005)"
+        );
+        i.repository = Repository::Drive(d);
+        let doc = build(&i).unwrap();
+        assert_eq!(
+            doc.at(&["backup", "repository", "drive"])
+                .unwrap()
+                .compact(),
+            r#"{"uuid":"ABCD-1234","label":null,"serial":null,"fstype":"ext4","path":"backotter/machines/x/repo","luks_uuid":"5a5a5a5a-0000-4000-8000-000000000005"}"#
+        );
         // No UUID, or a path that isn't one from the drive's top: refused.
         for (uuid, path) in [
             ("", "backotter/machines/x/repo"),

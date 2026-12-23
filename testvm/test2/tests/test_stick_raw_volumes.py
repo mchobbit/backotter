@@ -42,6 +42,13 @@ def function(text, name):
     return m.group(0)
 
 
+def stat_line(word, what, path):
+    """A shell command that prints WORD and PATH's mode or mtime (GNU's stat
+    and BSD's have no format in common)."""
+    value = {"mode": "'%o' % (s.st_mode & 0o7777)", "mtime": "int(s.st_mtime)"}[what]
+    return f"""{sys.executable} -c "import os, sys; s = os.stat(sys.argv[1]); print('{word}', {value})" "{path}"\n"""
+
+
 def between(text, start, end):
     i = text.index(start)
     return text[i:text.index(end, i)]
@@ -288,7 +295,13 @@ class Shell(Base):
         super().setUp()
         exe(self.t / "bin" / "rustic-bko", FAKE_RUSTIC)
         exe(self.t / "bin" / "findmnt", f"#!/bin/sh\nprintf '%s\\n' {self.t}/src {self.t}/src/boot\n")
-        exe(self.t / "bin" / "blockdev", '#!/bin/sh\nwc -c <"$2"\n')
+        # (BSD's wc pads the number.)
+        exe(self.t / "bin" / "blockdev", '#!/bin/sh\nwc -c <"$2" | tr -d " "\n')
+        if sys.platform == "darwin":
+            # Of the stick's GNU tools: df's --output, touch's -d @SECONDS.
+            exe(self.t / "bin" / "df", "#!/bin/sh\necho Avail\necho 1073741824\n")
+            exe(self.t / "bin" / "touch", '#!/bin/sh\n[ "$1" = -d ] || exec /usr/bin/touch "$@"\n'
+                f'exec {sys.executable} -c "import os, sys; os.utime(sys.argv[2], (int(sys.argv[1][1:]),) * 2)" "$2" "$3"\n')
         self.file("snaps.json", [snap(1, tags=["bko-unchecked"], size=5 * GIB)])
         self.file("work/snapshots-tree.json", [snap(1, tags=["bko-unchecked"], size=5 * GIB)])
         (self.t / "work" / "bko").mkdir()
@@ -498,7 +511,7 @@ candidates() {{ :; }}
                        'echo "MERGED ${merged[*]}"; echo "DIRTY $RAW_DIRTY"\n' + after, **env)
 
     def test_each_volume_whole_with_its_checksum(self):
-        r = self.stream(names=("a", "b"), after='stat -c "MODE %a" "$WORK/raw"')
+        r = self.stream(names=("a", "b"), after=stat_line("MODE", "mode", "$WORK/raw"))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         made = [c for c in self.calls() if " backup " in c]
         self.assertEqual(len(made), 3)
@@ -538,7 +551,7 @@ candidates() {{ :; }}
         self.assertNotIn("--leave-out", self.reason(r))
 
     def test_the_folder_of_the_installed_system_wins(self):
-        show = 'stat -c "TIME %Y" "$WORK/raw"; stat -c "JSON %Y" "$WORK/bko/system.json"'
+        show = stat_line("TIME", "mtime", "$WORK/raw") + stat_line("JSON", "mtime", "$WORK/bko/system.json")
         r = self.stream(after=show)
         t = dict(re.findall(r"(TIME|JSON) (\d+)", r.stdout))
         self.assertEqual(t["TIME"], t["JSON"])

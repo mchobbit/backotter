@@ -23,10 +23,11 @@ BASH, exe = stacks.BASH, stacks.exe
 
 def a_block_device():
     """A block device of this machine, for mount_installed's `-b` test: every
-    tool that would touch it is a fake."""
+    tool that would touch it is a fake.  Not a symlink to one (systemd's
+    /dev/gpt-auto-root): the script goes by the device it leads to."""
     for p in sorted(glob.glob("/dev/*")):
         try:
-            if stat.S_ISBLK(os.stat(p).st_mode):
+            if stat.S_ISBLK(os.lstat(p).st_mode):
                 return p
         except OSError:
             pass

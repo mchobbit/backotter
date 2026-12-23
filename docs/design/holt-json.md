@@ -787,7 +787,11 @@ Field by field:
   serial and WWID (as the partition record reads them from sysfs).  Not
   over `generated`, `text`, notes or candidates, nor a raw image's
   SHA-256 check (layload.md, "Raw volumes"), which only a run that lists
-  the backup has.  The writing run is
+  the backup has, nor where a kept LUKS2 header's file is
+  (`--luks-header-dir`, or beside the layout): its luksHeaderRestore is
+  hashed with the SHA-256 the dump kept, which the plan checks the file
+  against, in place of the file's path, so the same plan has the same hash
+  on every run.  The writing run is
   given it as `--expect-plan` and recomputes it before its first command.
 - `args`: the argument list as given, so Review can show it and Restore
   can be checked to be the same list with `--through close --commit`

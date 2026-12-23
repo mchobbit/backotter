@@ -431,7 +431,9 @@ fn kernel_identity(sys: &Sys, t: &TargetDisk) -> (String, String) {
 /// size, kernel serial and WWID.  Not over the time, the text, the notes or
 /// the candidates; and not over whether the backup has a raw image's SHA-256
 /// beside it (`planned_argv`), which a stage after restore, alone, doesn't
-/// look for.
+/// look for, nor over where a kept LUKS2 header's file is (`planned_argv`
+/// again: the SHA-256 the dump kept stands for it), so a plan has the same
+/// hash on every run of it.
 pub fn plan_sha256(
     built: &super::commands::Built,
     mapping: &Mapping,

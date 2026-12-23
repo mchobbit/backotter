@@ -249,8 +249,10 @@ pub struct Cmd {
     /// no loop marked.
     pub on: Vec<String>,
     /// What `plan_sha256` takes for `argv` where `argv` also says something
-    /// only a run that reads the repository knows (a raw image's SHA-256
-    /// beside it, load/rawlist.rs): the plan is the same without it.
+    /// that isn't the plan's: what only a run that reads the repository
+    /// knows (a raw image's SHA-256 beside it, load/rawlist.rs), or where
+    /// this rescue system keeps a kept LUKS2 header's file (its SHA-256
+    /// stands for it there).  The plan is the same without it.
     pub planned_argv: Option<Vec<String>>,
     /// One of the boot stage's key steps (holt-json.md's open question 25:
     /// the restored key files' keyslots, GELI's setkey, the ZFS key file
@@ -5280,10 +5282,24 @@ impl Builder<'_> {
             });
         }
         out.extend(wipe);
-        out.push(Cmd::new(&["cryptsetup", "luksHeaderRestore", "--batch-mode", dev, "--header-backup-file", &file]).why(format!(
+        let restore = Cmd::new(&["cryptsetup", "luksHeaderRestore", "--batch-mode", dev, "--header-backup-file", &file]).why(format!(
             "LUKS2 on {dev}: the source's header{}, kept byte for byte (its volume key, keyslots and tokens); no luksFormat, no luksAddKey",
             label.map(|l| format!(" ({l})")).unwrap_or_default()
-        )));
+        ));
+        // J20's hash takes the header by the SHA-256 the dump kept, which
+        // its file was checked against above, not by the file's path: that
+        // is where this rescue system keeps it (--luks-header-dir: a
+        // bko-rescue session's directory, a test's temp tree; or beside the
+        // layout), and the same plan has the same hash wherever that is.
+        let kept_sha = format!("sha256:{}", s(h, "sha256").unwrap_or_default());
+        out.push(Cmd {
+            planned_argv: Some(
+                ["cryptsetup", "luksHeaderRestore", "--batch-mode", dev, "--header-backup-file", kept_sha.as_str()]
+                    .map(str::to_string)
+                    .to_vec(),
+            ),
+            ..restore
+        });
         out.push(Cmd::new(&[
             "cryptsetup",
             "open",

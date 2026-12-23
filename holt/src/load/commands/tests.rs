@@ -16940,6 +16940,50 @@ fn a_kept_header_of_unread_metadata_needs_its_file() {
     }
 }
 
+/// J20: a kept header is hashed by the SHA-256 the dump kept, which its
+/// file is checked against, not by where the file is.  Planned from two
+/// directories (two temp trees, two bko-rescue sessions), the step that
+/// runs names the file in each, and `plan_sha256` is the same; another
+/// header, another hash.
+#[test]
+fn a_kept_header_is_hashed_by_its_sha256_not_its_path() {
+    let read = r#", "header_size": 16384, "keyslots_size": "8355840", "segments": [{"id": "0", "type": "crypt", "offset": "8388608", "size": "dynamic", "encryption": "aes-xts-plain64", "sector_size": 512, "integrity": null}], "keyslots": [], "tokens": [], "config_flags": []"#;
+    let (one, two) = (crate::testutil::TempDir::new("kept-hash-1"), crate::testutil::TempDir::new("kept-hash-2"));
+    let system = crate::load::target::System { disks: Vec::new(), mounts: Vec::new(), pools: Vec::new(), pvs: Vec::new(), devs: Vec::new(), swaps: Vec::new() };
+    let sys = crate::sys::Sys::new(one.path(), Box::new(crate::sys::FakeRunner::default()), true);
+    // The plan of the header BYTES kept in DIR: its hash, and its
+    // luksHeaderRestore.
+    let plan = |dir: &std::path::Path, bytes: &[u8]| {
+        let d = dir.to_str().unwrap();
+        let b = built_completed(&data_luks_kept(read, dir, bytes, false), &["--luks-header-dir", d, "--key-file", "data=/k/pw"]);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        let restore = b
+            .stages
+            .iter()
+            .flat_map(|(_, c)| c)
+            .find(|c| c.argv.get(1).is_some_and(|a| a == "luksHeaderRestore"))
+            .cloned()
+            .unwrap_or_else(|| panic!("no luksHeaderRestore: {}", every_command(&b)));
+        (crate::load::jsonout::plan_sha256(&b, &Mapping::default(), &system, &sys), restore)
+    };
+    let file = crate::luksheader::sample::backup(DATA_UUID, &kept_json(), true);
+    let (h1, r1) = plan(one.path(), &file);
+    let (h2, r2) = plan(two.path(), &file);
+    // What runs reads the file where it is.
+    for (r, dir) in [(&r1, &one), (&r2, &two)] {
+        let at = format!("{}/luks2-header-{DATA_UUID}.img", dir.path().display());
+        assert_eq!(r.argv, ["cryptsetup", "luksHeaderRestore", "--batch-mode", "/dev/vdb2", "--header-backup-file", at.as_str()]);
+    }
+    // The hash takes the header the dump kept.
+    let sha = format!("sha256:{}", crate::bytes::sha256_hex(&file));
+    assert_eq!(r1.planned_argv.as_ref().and_then(|a| a.last()), Some(&sha));
+    assert_eq!(r1.planned_argv, r2.planned_argv);
+    assert_eq!(h1, h2);
+    // Another header (its first copy's metadata damaged): another hash.
+    let other = crate::luksheader::sample::backup(DATA_UUID, &kept_json(), false);
+    assert_ne!(plan(two.path(), &other).0, h1);
+}
+
 /// The kept file's own metadata can't be read either: the coded refusal,
 /// which the flag turns into a container made anew, the header not written
 /// back.

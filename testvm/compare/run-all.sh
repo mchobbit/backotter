@@ -150,10 +150,11 @@
 #                ceil:DISK), the same on every host:
 #                SPLIT_CAPS="$(testvm/test2/split-caps.py --hosts all)" on
 #                the Mac prints it from the hosts' facts
-#   RT_RAM, PYTHONDONTWRITEBYTECODE
+#   RT_RAM, PYTHONDONTWRITEBYTECODE, TORTURE_BIG_MB
 #                passed on to the root steps when set (RT_RAM=0: their work
 #                on disk; unset, the scripts' default, RAM where
-#                /mnt/bko-ram is mounted)
+#                /mnt/bko-ram is mounted; TORTURE_BIG_MB: torture.sh's
+#                big-random, MiB, 1024 when unset)
 # fs_roundtrip.py's results go to fs-roundtrip/ beside the testvm/ this
 # script is in (compare.py's WORK_BASE, the copy's root when run from a
 # private copy), and from there into LOG_DIR/linux/FS/.
@@ -543,12 +544,14 @@ js() { local s=${1//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\t'/\\t}; printf '"%s"' 
 if [[ $(id -u) == 0 ]]; then SUDO=""; else SUDO="sudo -n"; fi
 ID=${BKO_RUNALL_ID:-$PFX-$$-$(date +%s)}
 export BKO_RUNALL_ID=$ID BKO_WORK=$W RAM_DIR=${RAM_DIR:-$W/ram}
-# sudo keeps none of the environment: RT_RAM and PYTHONDONTWRITEBYTECODE,
-# when set, go on to the root steps (GateTest2's loop.sh sets both: RAM only,
-# and no root-owned __pycache__ in its copy's testvm/compare).
+# sudo keeps none of the environment: RT_RAM, PYTHONDONTWRITEBYTECODE and
+# TORTURE_BIG_MB, when set, go on to the root steps (GateTest2's loop.sh sets
+# them: RAM only, no root-owned __pycache__ in its copy's testvm/compare, and
+# torture.sh's big file by the host's class).
 renv=""
 [[ -z ${RT_RAM:-} ]] || renv+=" RT_RAM=$(printf %q "$RT_RAM")"
 [[ -z ${PYTHONDONTWRITEBYTECODE:-} ]] || renv+=" PYTHONDONTWRITEBYTECODE=$(printf %q "$PYTHONDONTWRITEBYTECODE")"
+[[ -z ${TORTURE_BIG_MB:-} ]] || renv+=" TORTURE_BIG_MB=$(printf %q "$TORTURE_BIG_MB")"
 rootenv() { echo "$SUDO env BKO_RUNALL_ID=$ID BKO_WORK=$W$renv"; }
 
 guest_rt() {  # PLATFORM CHAIN GUEST PORT OS

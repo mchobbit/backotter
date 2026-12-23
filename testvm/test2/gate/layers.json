@@ -400,7 +400,7 @@
     "gate",
     "stic"
    ],
-   "runs": "gate/loop.sh linux: run-all.sh --platforms linux (fs_roundtrip.py on the host's share of file systems, nonroot-rt.sh linux), RT_RAM=1, HOST_JOBS=2 (1 on a small host: run-all.sh's JOBS_CAP), under cmp-run.sh --reserve D 4 (host_reserve's D on a small host until its own peaks)",
+   "runs": "gate/loop.sh linux: run-all.sh --platforms linux (fs_roundtrip.py on the host's share of file systems, nonroot-rt.sh linux), RT_RAM=1, HOST_JOBS=2 (1 on a small host: run-all.sh's JOBS_CAP), TORTURE_BIG_MB=1024 (128 on a small host), under cmp-run.sh --reserve D 4 (host_reserve's D on a small host until its own peaks)",
    "needs": [
     "one per run-all.sh row"
    ],

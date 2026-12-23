@@ -228,7 +228,8 @@ run got since the plan (`gate.class_passed`, outcome adopted), and two runs on o
 wait for each other's layer at one key.  A host whose inputs differ, or that never passed the
 layer (nobody waits for that one's run), runs it itself, and so does every host for a fresh
 word (`GateTest2All`, SweepTest2, a layer named).  Chopin and Cinqcent run their own shares, as
-before.
+before, with torture.sh's big file at its full 1 GiB; a small host's is 128 MiB (loop.sh's
+TORTURE_BIG_MB, in its info.txt as `torture_big_mb`).
 
 **The carry rule** (`t2lib/carry.py`), for each changed binary: version-only (the
 forks' diff changes only `*.md` and version lines), affected-v1

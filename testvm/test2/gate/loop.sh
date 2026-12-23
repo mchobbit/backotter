@@ -19,7 +19,8 @@
 #
 # What it sets: RT_RAM=1 (never 0), PYTHONDONTWRITEBYTECODE=1, RUN_PREFIX,
 # HOST_JOBS=2 (linux; run-all.sh's JOBS_CAP makes it 1 on a small host,
-# copland or cage) or SPARSE_JOBS=1 (sparse), OLD_BIN, and
+# copland or cage) or SPARSE_JOBS=1 (sparse), TORTURE_BIG_MB=128 (linux on a
+# small host; info.txt's torture_big_mb), OLD_BIN, and
 # EXPECT_RESTIC_COMMIT, EXPECT_RUSTIC_COMMIT, EXPECT_RUSTIC_CORE_COMMIT from
 # the set's linux commit files.  run-all.sh's LOG_DIR is /mnt/bko-ram/PFX-log,
 # inside the reservation, and goes to --out at the end.  LINUX_FS and
@@ -129,6 +130,11 @@ env=(RT_RAM=1 PYTHONDONTWRITEBYTECODE=1 RUN_PREFIX="$pfx" OLD_BIN="$old"
      EXPECT_RESTIC_COMMIT="$rc_commit" EXPECT_RUSTIC_COMMIT="$ru_commit" EXPECT_RUSTIC_CORE_COMMIT="$core_commit")
 if [[ $kind == linux ]]; then
     env+=(HOST_JOBS=2)
+    # torture.sh's big-random: 1 GiB on the big hosts, whose shares hold every
+    # file system between them, 128 MiB on a small one, whose share repeats theirs.
+    big_mb=1024
+    [[ $(python3 -I -B "$here/../t2lib/hosts.py" get "$(hostname -s)" class 2>/dev/null) != small ]] || big_mb=128
+    env+=(TORTURE_BIG_MB="$big_mb")
     [[ -z ${T2_LOOP_LINUX_FS:-} ]] || env+=(LINUX_FS="$T2_LOOP_LINUX_FS")
 else
     env+=(SPARSE_JOBS=1)
@@ -145,6 +151,7 @@ fi
     echo "host=$(hostname -s)"
     echo "linux_fs=${T2_LOOP_LINUX_FS:-default}"
     echo "sparse_fs=${T2_LOOP_SPARSE_FS:-default}"
+    [[ $kind != linux ]] || echo "torture_big_mb=$big_mb"
     [[ $kind != sparse ]] || echo "reserve_gib=${res:-none}"
     echo "start=$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 } >"$out/info.txt"

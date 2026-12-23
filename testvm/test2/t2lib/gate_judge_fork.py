@@ -1,14 +1,15 @@
-"""The fork-root layers' judge: how fork-root.sh's output becomes gate:fork-root:restic's needs.
+"""The fork-root layers' judges: how the output of fork-root.sh (restic) and fork-root-core.sh
+(rustic_core) becomes their needs.
 
 A file of its own, as gate_judge_rescue.py is: gate_judge.py, whose rules it starts from, is
-a judge input of every gate layer, and a change here makes only the fork-root layer due.
+a judge input of every gate layer, and a change here makes only the fork-root layers due.
 Pure, as gate_judge.py is: the unit tests feed it real output.
 """
 
 import re
 
 from . import gate_judge
-from .gate_judge import GO_EVENT, Outcome, parse_root_list
+from .gate_judge import GO_EVENT, Outcome, cut, harness, parse_root_list, tail
 
 # go test -v prints a subtest's result below its test's, indented; gate_judge.parse_go_v
 # reads the top-level results only.
@@ -51,3 +52,104 @@ def fork_root_outcome(listing, files):
                 fails.append(f"{t}: {len(subs)} subtests skipped ({', '.join(s for s, _ in subs[:3])}): "
                              + (said if len(said) <= 70 else ".." + said[-68:]))
     return Outcome(needs, fails, o.extra, note=o.note)
+
+
+# --- rustic_core ---------------------------------------------------------------------------
+
+# What a rustic_core test prints when it returns early, having tested nothing or not all of
+# it.  testvm/audit/results.py, which runs alone on the hosts and counts the m run's, has
+# the same pattern (test_gate_fork checks).
+SAID_SKIP = re.compile(
+    r"^(?:skipped: |.*: nothing tested$|BKO_TEST_\w+ not set$|not root: |root removes it anyway$|"
+    r"tmpfs not mounted$|can't set security\.selinux in |no (?:immutable|nodump) flag in |"
+    r"no user (?:xattrs|extended attributes) in |no (?:holes|fallocate|FIEMAP) in |"
+    r"fallocate allocates nothing in |ZFS, btrfs or bcachefs: no holes )")
+RUST_RESULT = re.compile(r"^test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored;")
+
+
+def tsv(text, n):
+    """The rows of a TSV text that have N columns or more."""
+    return [p for p in (line.split("\t") for line in (text or "").splitlines()) if len(p) >= n]
+
+
+def rust_test_result(lines, rc, dirs):
+    """(PASS or FAIL, why) of one test's process: what fork-root-core.sh logged of it."""
+    counts = next((m.groups() for m in map(RUST_RESULT.match, reversed(lines)) if m), None)
+    said = next((x.strip() for x in lines if SAID_SKIP.match(x)), None)
+    if lines and lines[0].startswith("not run: "):
+        fs = next((d for d in dirs if lines[0].startswith(f"not run: no {d[0]} here")), None)
+        return "FAIL", lines[0] + (f": {fs[2].strip()}" if fs else "")
+    if counts == ("0", "0", "0"):
+        return "FAIL", "listed, but the test binary has no such test (review the list)"
+    if rc == "0" and counts and counts[0] == "1" and not said:
+        return "PASS", None
+    if rc == "0" and said:
+        return "FAIL", f"skipped, though run as root: {said}"
+    if rc == "0" and counts and counts[2] != "0":
+        return "FAIL", "ignored, so it did not run"
+    at = next((i for i, x in enumerate(lines) if " panicked at " in x), None)
+    why = " ".join(x.strip() for x in lines[at:at + 4]) if at is not None else tail("\n".join(lines))
+    return "FAIL", f"exit {rc}: {why}" if counts else f"no result (exit {rc}): {why}"
+
+
+def fork_root_core_outcome(listing, files):
+    """gate:fork-root:rustic_core: one need per listed test (a test that printed that it was
+    skipped FAILs) and root-list (a skip of the m run, or a test that returns early and says
+    nothing, that the list doesn't review).  FILES: fork-root-core.sh's outputs by name."""
+    runs, outs = parse_root_list(listing)
+    if not runs:
+        return harness("rustic_core-root-tests.txt lists no run lines")
+    built = {p[0]: p[1] for p in tsv(files.get("build.tsv"), 2)}
+    if not built:
+        return harness("fork-root-core.sh built nothing (no build.tsv): " + tail(files.get("job.log")))
+    cleaned = [x for x in (files.get("cleanup.txt") or "").splitlines() if x.strip()]
+    stays = [x for x in cleaned if x.endswith(" is still there")]
+    if stays:
+        return harness(f"{stays[0]}: destroy it by hand")
+    dirs = tsv(files.get("dirs.tsv"), 3)
+    rcs = {(p[0], p[1]): p[2] for p in tsv(files.get("run.tsv"), 3)}
+    logs = {}
+    for b in {b for b, _ in runs}:
+        cur = None
+        for line in (files.get(f"run-{b}.log") or "").splitlines():
+            if line.startswith("=== "):
+                cur = logs.setdefault((b, line[4:]), [])
+            elif cur is not None:
+                cur.append(line)
+    needs, fails = {}, []
+    for b, t in runs:
+        name = t.rsplit("::", 1)[-1]
+        name = t if name in needs else name
+        if built.get(b) != "0":
+            st, why = "FAIL", f"{b}'s tests didn't compile (cargo test --no-run exit {built.get(b, '?')})"
+        elif (b, t) not in logs:
+            st, why = "FAIL", "fork-root-core.sh ended before it ran"
+        else:
+            st, why = rust_test_result(logs[(b, t)], rcs.get((b, t), "?"), dirs)
+        needs[name] = st
+        if why:
+            fails.append(f"{name}: {why}")
+    extra, listed, unreviewed = {}, set(runs) | set(outs), {}
+    for p in tsv(files.get("skips.tsv"), 3):
+        b = p[0].rsplit("[", 1)[-1].rstrip("]")
+        if (b, p[1]) not in listed:
+            unreviewed[f"{b} {p[1]}"] = cut(p[2], 120)
+    for p in tsv(files.get("quiet.tsv"), 4):
+        if (p[0], p[1]) not in listed:
+            unreviewed.setdefault(f"{p[0]} {p[1]}", cut(f"may return early and say nothing, {p[2]}: {p[3]}", 160))
+    if "quiet.tsv" not in files:
+        needs["root-list"] = "FAIL"
+        fails.insert(0, "rust-quiet-tests.py didn't run: a test that returns early and says nothing isn't noticed")
+    elif unreviewed:
+        needs["root-list"] = "FAIL"
+        # First: Outcome keeps 20 fails.
+        fails.insert(0, "not reviewed (a run or out line in rustic_core-root-tests.txt): " +
+                     ", ".join(k.rsplit("::", 1)[-1] for k in sorted(unreviewed)[:8]))
+        extra["unreviewed"] = unreviewed
+    elif "skips.tsv" not in files:
+        needs["root-list"] = "SKIP"
+        extra["root_list"] = cut(files.get("skips.none") or "no m run of this commit on the host", 150)
+    else:
+        needs["root-list"] = "PASS"
+    extra["cleanup"] = cleaned or "nothing was left mounted or attached"
+    return Outcome(needs, fails, extra, note=cut("removed after the tests: " + "; ".join(cleaned), 1000) if cleaned else None)

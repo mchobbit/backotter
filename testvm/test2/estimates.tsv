@@ -202,6 +202,7 @@ gate	gate:fork:restic	0.00	530	0.50	-	cheap.md (a): 97 s warm, 8.8 min for new t
 gate	gate:fork:rustic_core	0.00	530	0.50	-	cheap.md (a): 8.8 min for new trees; T3.3b <= 1.5 GB for two
 gate	gate:fork:rustic	0.00	530	0.50	-	cheap.md (a): 8.8 min for new trees; T3.3b <= 1.5 GB for two
 gate	gate:fork-root:restic	0.00	120	0.00	-	cheap.md (d) F: about 2 min warm
+gate	gate:fork-root:rustic_core	0.00	60	0.00	-	clementi, 2026-12-23: 4 s after fork:rustic_core's run there; a cold build adds about 200 s
 gate	gate:bin:abi	0.00	30	0.00	-	cheap.md (d) I: seconds
 gate	gate:bin:static	0.00	30	0.00	-	cheap.md (d) I: seconds
 gate	gate:bin:version	0.00	60	0.00	-	cheap.md (d) I: seconds

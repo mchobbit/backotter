@@ -108,10 +108,12 @@ Chopin when Cinqcent can't.  Commands follow the projects' CI
   line (restic 0.20.0: `go 1.26.10`, no toolchain line, so
   `~/sdk/go1.26.10`), `GOTOOLCHAIN=local`.
 - rustic_core: `cargo test --all-targets --all-features --workspace
-  --examples --no-fail-fast`, and the same with `--doc`.  The fork's patched
+  --examples --no-fail-fast -- --show-output` (why: "What the environment
+  changes", below), and the same with `--doc`.  The fork's patched
   walkdir (`vendor/walkdir`: `longpath.rs`, `noatime.rs`) is excluded from
   the workspace, so a tree that has it also gets `cargo test --manifest-path
-  vendor/walkdir/Cargo.toml --no-fail-fast` (`walkdir.log`; its rows are
+  vendor/walkdir/Cargo.toml --no-fail-fast -- --show-output`
+  (`walkdir.log`; its rows are
   "added by the fork", stock having none).
 - rustic: `cargo test --locked --all-targets --features release --workspace
   --no-fail-fast`, and `--doc`.  Stock takes rustic_core 0.14.0 from
@@ -190,6 +192,17 @@ over 95 °C.
   `testvm/test2/gate/restic-root-tests.txt` lists, each reviewed, compiled
   as m with these caches and run as root with their temporary files in a
   reserved RAM directory.
+- Rust tests can't skip: rustic_core's fork's that need root, or a file
+  system of a kind m's tmpfs isn't, print why and return, and cargo calls
+  them ok.  `audit-host.sh` runs them with `--show-output`, and
+  `results.py` counts one that printed such a line (`SAID_SKIP`) as skipped
+  (21 of 753 at 3cece1b2f).  GateTest2 runs them as root too
+  (`gate:fork-root:rustic_core`, `testvm/test2/gate/fork-root-core.sh`,
+  `rustic_core-root-tests.txt`), with a ZFS pool, btrfs, ext4, JFS and
+  bcachefs of its own in RAM; a listed test that still says it was skipped
+  FAILs.  A test that returns early and prints nothing can't be told from a
+  pass by its output: `testvm/test2/gate/rust-quiet-tests.py` finds those in
+  the source, and the layer FAILs for one its list doesn't review.
 
 ## Fork-only failures, 2026-11-04
 

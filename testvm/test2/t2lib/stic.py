@@ -26,7 +26,7 @@ The flow (2.2):
      cached by path, size, mtime and inode); then every key again.  Without it
      such a guest's rows could never be valid.
   2. cells.json on every host (R1 6), each host's planned keys in it.
-  3. The fast archiver gate (gate:fork:*, gate:fork-root:restic, gate:bin:*)
+  3. The fast archiver gate (gate:fork:*, gate:fork-root:*, gate:bin:*)
      when the gate plan has any of them due: a failure starts no guest, and a
      gate that can't be loaded or planned refuses the run (exit 2).  As a
      SweepTest2 child (options.gate_fresh) every layer is due, fresh: a layer

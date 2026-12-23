@@ -107,7 +107,8 @@ def facts(host="chopin", holt_code=None, pkgs=None, stock=True):
                                          STOCK_TSV["rustic"]: "sha256:" + H["e"] if stock else "absent",
                                          "~/.rustup/toolchains/1.94.1-x86_64-unknown-linux-gnu/bin/rustc": "sha256:" + H["f"],
                                          "~/.rustup/toolchains/1.85.1-x86_64-unknown-linux-gnu/bin/rustc": "sha256:" + H["b"],
-                                         "/bkoscratch/tools/arch-root/usr/bin/bcachefs": "absent"}}
+                                         "/bkoscratch/tools/arch-root/usr/bin/bcachefs": "absent",
+                                         "/usr/sbin/mkfs.bcachefs": "sha256:" + H["a"]}}
     if holt_code:
         f["holt_bins"] = {holt_code: {"path": f"/bkoscratch/test2/holt-bin/{holt_code}",
                                       "sums": {"linux": H["1"], "freebsd": H["2"], "netbsd": H["3"]}}}
@@ -150,22 +151,24 @@ class LayersJson(unittest.TestCase):
         self.layers = gate.load_layers(REPO)
 
     def test_universe_is_the_layers_and_a_loop_per_default_host(self):
-        """Ten layers of one cell, and the two per-host loops once per default host (four
-        amd64 hosts since 2026-11-14): 18 cells."""
+        """Eleven layers of one cell, and the two per-host loops once per default host (four
+        amd64 hosts since 2026-11-14): 19 cells."""
         u = gate.universe(self.layers)
         loops = [f"gate:loop:{n}@{h}" for n in ("linux", "sparse") for h in t2lib.DEFAULT_HOSTS]
-        self.assertEqual(len(u), 10 + len(loops), u)
+        self.assertEqual(len(u), 11 + len(loops), u)
         self.assertEqual(u, ["gate:holt", "gate:rescue", "gate:fork:restic", "gate:fork:rustic_core", "gate:fork:rustic",
-                             "gate:fork-root:restic", "gate:bin:abi", "gate:bin:static", "gate:bin:version"]
+                             "gate:fork-root:restic", "gate:fork-root:rustic_core", "gate:bin:abi", "gate:bin:static",
+                             "gate:bin:version"]
                          + loops + ["gate:selftest"])
 
     def test_family_layers(self):
         self.assertEqual(gate.family_layers("stic", self.layers),
-                         {"fast": ["fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic", "bin:abi",
-                                   "bin:static", "bin:version"], "slow": ["loop:linux", "loop:sparse"]})
+                         {"fast": ["fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic",
+                                   "fork-root:rustic_core", "bin:abi", "bin:static", "bin:version"],
+                          "slow": ["loop:linux", "loop:sparse"]})
         self.assertEqual(gate.family_layers("holt", self.layers), {"fast": ["holt"], "slow": []})
         g = gate.family_layers("gate", self.layers)
-        self.assertEqual(len(g["fast"]) + len(g["slow"]), 12)
+        self.assertEqual(len(g["fast"]) + len(g["slow"]), 13)
         self.assertEqual(g["slow"], ["loop:linux", "loop:sparse"])
 
     def test_pins_and_parts_as_the_planner_reads_them(self):
@@ -185,7 +188,8 @@ class LayersJson(unittest.TestCase):
             self.assertEqual(e[n]["part"], "slow")
         self.assertEqual(sorted(n for n, x in e.items() if x["part"] == "fast"),
                          sorted(["holt", "rescue", "fork:restic", "fork:rustic_core", "fork:rustic",
-                                 "fork-root:restic", "bin:abi", "bin:static", "bin:version", "selftest"]))
+                                 "fork-root:restic", "fork-root:rustic_core", "bin:abi", "bin:static", "bin:version",
+                                 "selftest"]))
         self.assertEqual(e["holt"]["reserve"], [2, 4])   # fixed; the whole job peaks at 1.1 GiB (2026-11-17)
         self.assertFalse(e["holt"].get("peak_reserve"))
         self.assertEqual(e["loop:linux"]["reserve"], [14, 4])   # 6 x HOST_JOBS + 2, HOST_JOBS 2
@@ -1541,7 +1545,7 @@ class RunnerFailures(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "rc=7", r.stderr)
 
     def test_cleanup_is_not_cut_by_the_stops_second_signal(self):
-        for f in ("fork-root.sh", "holt-test.sh", "loop.sh"):
+        for f in ("fork-root.sh", "fork-root-core.sh", "holt-test.sh", "loop.sh"):
             text = read_file(os.path.join(REPO, "testvm", "test2", "gate", f))
             body = text[text.index("cleanup() {\n") + len("cleanup() {\n"):]
             self.assertTrue(body.lstrip().startswith("trap '' INT TERM HUP"), f)

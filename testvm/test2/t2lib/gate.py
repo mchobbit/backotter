@@ -48,12 +48,16 @@ of the calling family starts), a slow one stop-starts.
     gate:fork-root:restic
                        fork-root.sh: the reviewed root-only tests of restic-root-tests.txt
                        as root, in RAM (R25: the rest stays m's)
+    gate:fork-root:rustic_core
+                       fork-root-core.sh: the same for rustic_core-root-tests.txt, with a
+                       ZFS pool, btrfs, ext4, JFS and bcachefs of its own for the tests
+                       that want one
 
 The fast layers have no pin since F7 (docs/design/img-speed.md, FD6): the plan places each
 on a host that can run it (arch, ceiling, and its needed host inputs: a fork's stock
 baseline, testvm/audit/stock-baseline.sh, needed_inputs), the shared host (Chopin) last,
 the forks, which run at once, spread over hosts (fast_place), and a layer with
-"place_with": W where W's run is (fork-root:restic's root-list need reads fork:restic's m
+"place_with": W where W's run is (a fork-root layer's root-list need reads its fork layer's m
 run of the commit, on that host; elsewhere it is SKIP).
     gate:bin:abi|static|version
                        bincheck.sh on one host, on the set under test (and on bko-holt's
@@ -115,7 +119,7 @@ from .gate_judge import (  # noqa: F401 - the judge's names, as gate.X too
     baseline_entry, fork_outcome, GO_RESULT, GO_EVENT, parse_go_v, parse_root_list,
     BINLINE, parse_bincheck, bin_outcome, agreement, loop_outcome,
     selftest_outcome, tail, version_unchecked)
-from .gate_judge_fork import fork_root_outcome
+from .gate_judge_fork import fork_root_core_outcome, fork_root_outcome
 from .gate_judge_rescue import STEPS as RESCUE_STEPS, rescue_outcome
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -124,12 +128,21 @@ REPO = os.path.dirname(os.path.dirname(TEST2))
 LAYERS_PATH = "testvm/test2/gate/layers.json"
 BASELINE_PATH = "testvm/test2/gate/baseline.json"
 ROOT_LIST_PATH = "testvm/test2/gate/restic-root-tests.txt"
+CORE_ROOT_LIST_PATH = "testvm/test2/gate/rustic_core-root-tests.txt"
 FORKS = ("restic", "rustic_core", "rustic")
 NOT_PASSED = ("FAIL", "FLAKY-FAIL", "HARNESS", "LOST")
 LOCK_POLL_S = 10
 SUBMIT_WAIT_S = 30   # a slow layer's job not in cmp-run.sh's line by then: the next one goes anyway
 FAST_ORDER = ("holt", "rescue", "fork:restic", "fork:rustic_core", "fork:rustic", "fork-root:restic",
-              "bin:abi", "bin:static", "bin:version", "selftest")
+              "fork-root:rustic_core", "bin:abi", "bin:static", "bin:version", "selftest")
+# The layers a script of gate/ runs on a host from a fork's tree: the fork, the script and its
+# list, the judge, info.txt's line with the toolchain, and the outputs it has beside the
+# fork-root layers' build.tsv, run.tsv, skips.* and logs.
+FORK_SCRIPTS = {
+    "fork-root:restic": ("restic", "fork-root.sh", ROOT_LIST_PATH, fork_root_outcome, "go", ()),
+    "fork-root:rustic_core": ("rustic_core", "fork-root-core.sh", CORE_ROOT_LIST_PATH, fork_root_core_outcome, "rustc",
+                              ("dirs.tsv", "quiet.tsv")),
+}
 
 
 # --- the layer table -------------------------------------------------------------------
@@ -784,24 +797,24 @@ def run_forks(env, names, attempt, commits):
     return out
 
 
-def run_fork_root(env, host, attempt, commit):
-    name = "fork-root:restic"
+def run_fork_script(env, host, attempt, commit, name="fork-root:restic"):
+    fork, script, list_path, judge, toolchain, more = FORK_SCRIPTS[name]
     e = layer_entry(env.layers, name)
     if not commit:
-        return harness("no restic commit (no backotter branch in BKO_GIT)")
-    rc, _, _ = env.io.sh(host, f"test \"$(cat /bkoscratch/bko-audit/src/restic-{commit[:12]}/.bko-src 2>/dev/null)\""
+        return harness(f"no {fork} commit (no backotter branch in BKO_GIT)")
+    rc, _, _ = env.io.sh(host, f"test \"$(cat /bkoscratch/bko-audit/src/{fork}-{commit[:12]}/.bko-src 2>/dev/null)\""
                                f" = {commit}")
-    if rc != 0:   # fork:restic didn't run here: the tree as fork-tests.sh ships it
+    if rc != 0:   # fork:FORK didn't run here: the tree as fork-tests.sh ships it
         from . import bko_git
         lib = os.path.join(env.checkout, "testvm", "audit", "audit-lib.sh")
-        rc2, text = env.io.local(["bash", "-c", 'source "$1" && ship_src "$2" restic "$3"', "_", lib,
-                                  f"m@{host}.local", commit], cwd=os.path.dirname(lib),
+        rc2, text = env.io.local(["bash", "-c", 'source "$1" && ship_src "$2" "$4" "$3"', "_", lib,
+                                  f"m@{host}.local", commit, fork], cwd=os.path.dirname(lib),
                                  env=dict(os.environ, BKO_GIT=getattr(env.ctx, "bko_git", None) or bko_git()),
                                  timeout=900)
         if rc2 != 0:
-            return harness(f"can't put restic {commit[:12]}'s tree on {host}: " + tail(text))
+            return harness(f"can't put {fork} {commit[:12]}'s tree on {host}: " + tail(text))
     out = env.out_dir(name, attempt)
-    cmd = (f"bash {_q(env.copy_path(host) + '/testvm/test2/gate/fork-root.sh')} --commit {commit} --out {_q(out)} "
+    cmd = (f"bash {_q(env.copy_path(host) + '/testvm/test2/gate/' + script)} --commit {commit} --out {_q(out)} "
            f"--ram {_q(env.ram_dir(name, attempt))}")
     tag = f"gate:{env.attempt_run(attempt)}:{name}"
     res = reserve_for(e, env.rows, "gate:" + name, host)
@@ -810,19 +823,19 @@ def run_fork_root(env, host, attempt, commit):
     if rc is None:
         return _finish(harness(why), host, out, t, tag, res)
     try:
-        with open(os.path.join(env.checkout, ROOT_LIST_PATH), encoding="utf-8") as f:
+        with open(os.path.join(env.checkout, list_path), encoding="utf-8") as f:
             listing = f.read()
     except OSError:
         listing = ""
     runs, _ = parse_root_list(listing)
-    names = ["build.tsv", "run.tsv", "skips.tsv", "skips.none", "cleanup.txt", "info.txt", "job.log"]
+    names = ["build.tsv", "run.tsv", "skips.tsv", "skips.none", "cleanup.txt", "info.txt", "job.log", *more]
     names += ["run-%s.log" % p.replace("/", "_") for p in sorted({p for p, _ in runs})]
     f = env.io.fetch(host, out, names)
     if rc != 0:
-        return _finish(harness(f"fork-root.sh exit {rc}: " + tail(f.get("job.log"))), host, out, t, tag, res)
-    o = fork_root_outcome(listing, f)
-    o.meta["commits"] = {"restic": commit}
-    o.meta["go"] = parse_kv(f.get("info.txt")).get("go")
+        return _finish(harness(f"{script} exit {rc}: " + tail(f.get("job.log"))), host, out, t, tag, res)
+    o = judge(listing, f)
+    o.meta["commits"] = {fork: commit}
+    o.meta[toolchain] = parse_kv(f.get("info.txt")).get(toolchain)
     return _finish(o, host, out, t, tag, res)
 
 
@@ -1550,8 +1563,8 @@ def run_layers(ctx, names, part=None, plan=None, env=None, io=None, log=None, on
                         done = run_fork_cells(env, forks, commits)
                 results.append(done[c])
                 continue
-            if name == "fork-root:restic" and "restic" not in commits:
-                commits.update(fork_commits(env, ["restic"]))
+            if name in FORK_SCRIPTS and FORK_SCRIPTS[name][0] not in commits:
+                commits.update(fork_commits(env, [FORK_SCRIPTS[name][0]]))
             results.append(guarded(lambda c=c: locked(env, c, lambda c=c: run_cell(env, c, commits)), c))
     # (a slow layer whose host went away under it, host-lost, starts no stop: the guests beside it
     # aren't its; it still didn't pass.  A fast one still keeps its family's guests from starting)
@@ -1705,9 +1718,9 @@ def run_cell(env, cell, commits=None):
         fn = lambda a: run_holt(env, host, a)
     elif name == "rescue":
         fn = lambda a: run_rescue(env, host, a)
-    elif name == "fork-root:restic":
-        fn = lambda a: run_fork_root(env, host, a, (commits or {}).get("restic") or
-                                     fork_commits(env, ["restic"]).get("restic"))
+    elif name in FORK_SCRIPTS:
+        fork = FORK_SCRIPTS[name][0]
+        fn = lambda a: run_fork_script(env, host, a, (commits or {}).get(fork) or fork_commits(env, [fork]).get(fork), name)
     elif name.startswith("bin:"):
         fn = lambda a: run_bin(env, name[4:], host, a)
     elif name.startswith("loop:"):

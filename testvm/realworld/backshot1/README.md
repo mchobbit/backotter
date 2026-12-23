@@ -3954,7 +3954,15 @@ stick's; a source that ran an older kernel or loader than the one it had
 installed; a ZFS vdev's other name; a swap with a random key.  A rule has its
 condition, and the same field in any other state is a difference.  A new one
 is a fault until its cause is known; then it gets a rule, with a test of what
-it allows and one of what it doesn't (`test_bs1_layout.py`).
+it allows and one of what it doesn't (`test_bs1_layout.py`).  The storage's
+differences come first: `verify` prints only the first 40 lines.
+
+A backup kept for months was dumped by the `bko-holt` of its day, and the
+restored system is by today's, so a field that the dump gained since is taken
+out by a rule too: `ADDED` in `bs1-layout` has each one since 2026-11-16 with
+its day (`keyboard` and `time`: 2026-12-07).  A field that the source's
+`bko-holt` could have written, or that only the source has, stays a difference.
+**A change of `holt/src` that adds a field to the dump adds it to `ADDED`.**
 
 It needs only the two files, so an attempt that is over can be compared too:
 

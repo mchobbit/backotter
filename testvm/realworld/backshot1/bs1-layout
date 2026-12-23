@@ -21,8 +21,9 @@ seen and its cause is known: most name the backups whose restore had it, of
 the 80 kept pairs of dumps (README.md, "After the first boot: the layout
 comparison").
 
-Prints the rules' lines and judge.py's (DIFF KEY: SOURCE -> RESTORED), and
-last "differences: N".  Exit 0: none; 1: some; 2: it couldn't be made.
+Prints the rules' lines and judge.py's (DIFF KEY: SOURCE -> RESTORED; the
+storage's before the boot's, as bs1-verify shows only the first 40), and last
+"differences: N".  Exit 0: none; 1: some; 2: it couldn't be made.
 """
 
 import json
@@ -439,18 +440,73 @@ def grub_remade(both):
     return out
 
 
+# The fields bko-holt's dump gained since the oldest backup that is kept
+# (2026-11-16): the day, whether every dump since has it (wherever what it is
+# of is there; else only a dump with something to say), and the field, its
+# path without the numbers of lists' items.  A change of holt/src that adds
+# one adds it here, or a restore of any older backup has a difference.
+# Not here: judge.py's own (its NEW_FIELDS: a FAT's geometry, a pool's size;
+# and what it never compares), and the sections of systems that no bko-holt
+# before them could back up (boot.steamos, boot.sysupdate, raw partitions).
+ADDED = (
+    ("2026-11-19", False, r"storage\..+\.content\.grub_env_block"),
+    ("2026-11-23", True, r"storage\.sys_tz_minuteswest"),
+    ("2026-11-24", True, r"storage\..+\.content\.keyslot_iterations"),       # LUKS1's
+    ("2026-11-24", True, r"boot\.store\.core_img_part"),
+    ("2026-11-25", False, r"boot\.systemd_boot\.entries\.initrds"),
+    ("2026-11-27", False, r"boot\.efi\.loader_interface\.(loader_config_timeout|loader_entry_oneshot|loader_system_token)"),
+    ("2026-11-27", True, r"storage\.btrfs\.top_level"),
+    ("2026-12-02", False, r"boot\.initramfs\.update_initramfs"),
+    ("2026-12-04", False, r"storage\.(fstab|crypttab)\.ambiguous"),
+    ("2026-12-07", True, r"keyboard|time"),
+    ("2026-12-07", True, r"boot\.abroot\.(warnings|warning_codes)"),
+    ("2026-12-07", False, r"storage\.backup_sources\.mount\.command"),
+    ("2026-12-08", True, r"keyboard\.prompts"),
+    ("2026-12-12", False, r"boot\.initramfs\.encrypt_key"),
+    ("2026-12-13", True, r"boot\.gentoo"),
+    ("2026-12-13", False, r"boot\.gentoo\.(bls|generic_uki)|boot\.initramfs\.ugrd|storage\.dmcrypt"),
+    ("2026-12-13", False, r"storage\.lvm\.volume_groups\.tags"),
+    ("2026-12-19", False, r"storage\.disks\.partition_table\.protective_mbr\.entries\.(chs_start|chs_end)"),
+    ("2026-12-20", False, r"storage\..+\.content\.key_files"),
+)
+
+
+def holders(v, at="", out=None):
+    """The dicts in V that have each field, by the field's path (ADDED's)."""
+    out = {} if out is None else out
+    for x in v if isinstance(v, list) else ():
+        holders(x, at, out)
+    for k, x in v.items() if isinstance(v, dict) else ():
+        out.setdefault(at + k, []).append(v)
+        holders(x, f"{at}{k}.", out)
+    return out
+
+
 def new_fields(both):
-    """Fields bko-holt records since late November 2026: a run backed up before
-    that and restored after (leap-16.1 and alpine, in December)."""
+    """A field of ADDED that the source's dump is too old to have: it has none
+    anywhere, and either every dump since that day has one, or it was made by
+    that day, or with a bko-holt from before it.  The bko-holt's age (a run's
+    may be days old: guix, of 2026-11-26, has neither of 2026-11-24's) is told
+    by the fields that every newer dump has: the ones missing, and the ones
+    there."""
+    src, dst = both
+    old, now = map(holders, both)
+    there = {p.rpartition(".")[0] for p in old}     # (what a field is of: a reformat's new btrfs says nothing)
+    since = max((day for day, every, field in ADDED for p in old if every and re.fullmatch(field, p)), default="")
+    lacks = [(day, every, p) for day, every, field in ADDED for p in now
+             if day >= since and p not in old and p.rpartition(".")[0] in there and re.fullmatch(field, p)]
+    made = min([str(src.get("generated") or "9999")[:10], *(day for day, every, _ in lacks if every)])
     out = []
-    for *at, k in (("boot", "efi", "loader_interface", "loader_config_timeout"), ("boot", "efi", "loader_interface", "loader_system_token"),
-                   ("storage", "sys_tz_minuteswest")):
-        a, b = (get(d, *at) for d in both)
-        if isinstance(a, dict) and isinstance(b, dict) and k in b and k not in a:
-            out.append(f"{k} {show(b.pop(k))}")
-    a, b = (rows(d, "storage", "btrfs") for d in both)
-    if a and not any("top_level" in x for x in a) and any("top_level" in x for x in b):
-        out.append("btrfs's top_level " + " ".join(show(x.pop("top_level", None)) for x in b))
+    for day, _, p in lacks:
+        if day < made:
+            continue
+        *_, of, k = ("", *p.split("."))
+        had = [x.pop(k) for x in now[p]]
+        out.append(" ".join([f"{of}.{k}".strip("."), *(show(v) for v in had if not isinstance(v, (dict, list)))]))
+        if p.endswith(".mount.command"):        # and the source's note, whose words tell of it since
+            for x, y in zip(*(rows(d, "storage", "backup_sources") for d in both)):
+                if x.get("path") == y.get("path") and x.get("mount") and y.get("mount"):
+                    y["note"] = x.get("note")
     return out
 
 
@@ -533,7 +589,9 @@ def main():
                 json.dump(d, f)
         r = subprocess.run([sys.executable, "-B", judge(), *opts, *paths], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.PIPE, encoding="utf-8", errors="backslashreplace", timeout=300)
-    print(f"judge.py {' '.join(opts)}:\n{r.stdout}", end="")
+    lines = r.stdout.rstrip("\n").split("\n")
+    diffs = sorted((x for x in lines if x.startswith("DIFF ")), key=lambda x: bool(re.match(r"DIFF (host|os|firmware|boot|keyboard|time)\.", x)))
+    print(f"judge.py {' '.join(opts)}:", *diffs, *(x for x in lines if not x.startswith("DIFF ")), sep="\n")
     # (judge.py exits 1 for a difference, and for a crash.)
     m = re.search(r"^(\d+) differences, \d+ ignored, of \d+ fields$", r.stdout, re.M)
     if not m or r.returncode != min(int(m.group(1)), 1):

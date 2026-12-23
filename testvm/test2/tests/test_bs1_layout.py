@@ -454,6 +454,118 @@ class Boots(Compare):
         self.differs(src, dst, "boot.puppy.save.path")
 
 
+class Older(Compare):
+    """A backup made before bko-holt's dump had a field, restored since.  The
+    corpus dumps are from 2026-11-08 to 2026-11-14 where no day is given."""
+
+    LACKS = "fields the source's older bko-holt didn't record: "
+
+    def restored(self, guest, generated=None):
+        """GUEST's old dump, and one of the restored system with today's sections."""
+        src, dst = pair(guest)
+        self.assertEqual([k for k in ("keyboard", "time") if k in src], [])
+        src["generated"] = generated or src["generated"]
+        now, _ = pair("deepin25")
+        dst.update({k: now[k] for k in ("generated", "keyboard", "time")})
+        dst["storage"]["sys_tz_minuteswest"] = -60
+        return src, dst
+
+    def test_a_restore_since_2026_12_07(self):
+        for guest, more in (("solus49", ""), ("debian13", "btrfs.top_level null; ")):
+            with self.subTest(guest):
+                src, dst = self.restored(guest)
+                for b in dst["storage"]["btrfs"]:
+                    b["top_level"] = None
+                self.same(src, dst, self.LACKS + f"storage.sys_tz_minuteswest -60; {more}keyboard; time")
+                # The other way round each is a loss.
+                self.differs(dst, src, "keyboard.", "time.", "storage.sys_tz_minuteswest", *["storage.btrfs."] * bool(more))
+
+    def test_a_real_difference_beside_them(self):
+        src, dst = self.restored("solus49")
+        disk(dst)["partitions"][2]["partlabel"] = "x"
+        self.assertIn("\ndifferences: 1\n", self.differs(src, dst, "storage.disks.0.partitions.2.partlabel"))
+
+    def test_a_section_both_have(self):
+        src, dst = pair("deepin25")
+        dst["time"]["zone"] = "UTC"
+        dst["keyboard"]["xkb"]["layout"] = "de"
+        self.differs(src, dst, "time.zone", "keyboard.xkb.layout")
+        src, dst = pair("deepin25")
+        del dst["keyboard"]
+        self.differs(src, dst, "keyboard.")
+
+    def test_keyboards_prompts(self):
+        src, dst = pair("deepin25")
+        self.assertTrue(src["keyboard"].pop("prompts"))
+        src["generated"] = "2026-12-07T20:00:00Z"
+        self.same(src, dst, self.LACKS + "keyboard.prompts")
+        self.differs(dst, src, "keyboard.prompts")
+
+    def test_gentoos(self):
+        src, dst = self.restored("gentoo-systemd")
+        dst["boot"]["gentoo"] = {"chost": "x86_64-pc-linux-gnu", "bls": True}
+        dst["storage"]["dmcrypt"] = [{"target": "swap", "source": "/dev/vda3"}]
+        self.same(src, dst, self.LACKS + "storage.sys_tz_minuteswest -60; keyboard; time; boot.gentoo; storage.dmcrypt")
+        # A dump of today's bko-holt has boot.gentoo on every Gentoo, and
+        # storage.dmcrypt only where /etc/conf.d/dmcrypt says something.
+        for d in (src, dst):
+            d.update(generated="2026-12-20T00:00:00Z", keyboard=dst["keyboard"], time=dst["time"])
+            d["storage"]["sys_tz_minuteswest"] = -60
+            d["boot"]["gentoo"] = {"chost": "x86_64-pc-linux-gnu", "bls": True}
+        self.differs(src, dst, "storage.dmcrypt.")
+        del src["boot"]["gentoo"]["bls"]
+        del dst["storage"]["dmcrypt"]
+        self.differs(src, dst, "boot.gentoo.bls")
+
+    def test_the_day_is_the_bko_holts(self):
+        """A run's bko-holt may be days older than its dump: a field that every
+        newer one writes tells (guix-20261126-052113, of one from before 2026-11-24)."""
+        src, dst = self.restored("debian13", "2026-12-05T00:00:00Z")
+        dst["boot"]["initramfs"]["update_initramfs"] = True         # (written since 2026-12-02, where it is so)
+        self.same(src, dst, self.LACKS + "storage.sys_tz_minuteswest -60; initramfs.update_initramfs true; keyboard; time")
+        src["storage"]["sys_tz_minuteswest"] = -60
+        self.differs(src, dst, "boot.initramfs.update_initramfs")
+        # And one that is there: what earlier ones wrote isn't missing for its age.
+        del src["storage"]["sys_tz_minuteswest"]
+        src.update(keyboard=dst["keyboard"], time=dst["time"])
+        self.differs(src, dst, "storage.sys_tz_minuteswest", "boot.initramfs.update_initramfs")
+
+    def test_a_reformat_tells_no_age(self):
+        """btrfs where the source had none has a top_level, and the source's dump isn't old for that."""
+        src, dst = pair("solus49")
+        self.assertEqual(src["storage"]["btrfs"], [])
+        src["generated"] = "2026-12-20T00:00:00Z"
+        dst["storage"]["btrfs"] = [{"uuid": "0c0c0c0c-0000-4000-8000-0000000000cc", "top_level": None}]
+        dst["storage"]["dmcrypt"] = [{"target": "swap"}]
+        self.differs(src, dst, "storage.btrfs.", "storage.dmcrypt.")
+
+    def test_vanillas_command(self):
+        """The mount's command, and its note, which names it since."""
+        src, dst = self.restored("vanilla3")
+        got = [x for x in dst["storage"]["backup_sources"] if x.get("mount")]
+        for x in got:
+            x["mount"]["command"] = ["bko-holt", "ro-mount", x["mount"]["device"], x["path"]]
+            x["note"] = "not mounted on the running system: a backup runs `mount.command`"
+        self.assertEqual(len(got), 2)
+        self.same(src, dst, self.LACKS + "storage.sys_tz_minuteswest -60; keyboard; time; mount.command")
+        got[0]["mount"]["options"] = "rw"
+        self.differs(src, dst, "storage.backup_sources.3.mount.options")
+
+    def test_every_section_is_named(self):
+        """A section the dump gains goes into ADDED with its day, or a restore of
+        every older backup shows it as a difference in each of its fields."""
+        old, _ = pair("solus49")
+        added = [re.compile(x) for x in re.findall(r'(?m)^    \("2026-\d\d-\d\d", (?:True|False), r"(.*)"\),', TOOL.read_text())]
+        self.assertGreater(len(added), 15)
+        report = (REPO / "holt/src/report.rs").read_text()
+        for name, at, had in (("out", "", {*old, "luks_headers"}), ("storage", "storage.", {*old["storage"], "luks_headers", "qubes"})):
+            text = one(rf"(?s)\n    let {name} = Obj::new\(\)\n(        \.set.*?;)\n", report, f"report.rs's {name}")
+            keys = re.findall(r'(?m)^        \.set(?:_some)?\(\s*"(\w+)"', text)
+            self.assertGreaterEqual(len(keys), 12)
+            self.assertEqual([k for k in keys if k not in had and not any(x.fullmatch(at + k) for x in added)], [],
+                             "bs1-layout's ADDED has no entry for it")
+
+
 class Rest(Compare):
     """What load makes again, the dump's own words, and the options."""
 
@@ -469,19 +581,6 @@ class Rest(Compare):
         src, dst = pair("ubuntu24-uefi")
         dst["boot"]["grub"]["grub_cfg"]["modules"].remove("ext2")
         self.differs(src, dst, "boot.grub.grub_cfg.modules")
-
-    def test_fields_an_older_dump_lacks(self):
-        src, dst = pair("debian13")
-        self.assertTrue(dst["storage"]["btrfs"])
-        for b in src["storage"]["btrfs"]:
-            b.pop("top_level", None)
-        for b in dst["storage"]["btrfs"]:
-            b["top_level"] = None
-        src["storage"].pop("sys_tz_minuteswest", None)
-        dst["storage"]["sys_tz_minuteswest"] = -60
-        self.same(src, dst, "fields the source's older bko-holt didn't record: sys_tz_minuteswest -60; btrfs's top_level null")
-        # The other way round it is a loss.
-        self.differs(dst, src, "storage.sys_tz_minuteswest", "storage.btrfs.")
 
     def test_deepins_header(self):
         src, dst = pair("deepin25")
@@ -505,6 +604,20 @@ class Rest(Compare):
         self.assertEqual(self.opts(-gib, "--fit-pct", "90"), f"--nvram-kept --fit {-gib} --fit-pct 90")
         self.assertEqual(self.opts(gib, "--reformat", "/=xfs", "--reformat", "/home=ext4", "--fit-pct", "75"),
                          f"--nvram-kept --reformat /=xfs --reformat /home=ext4 --fit {gib} --fit-pct 75")
+
+    def test_the_storage_first(self):
+        """judge.py goes from boot to time; bs1-verify shows the first 40 lines."""
+        src, dst = pair("deepin25")
+        dst["boot"]["packages"]["x"] = "1"
+        dst["host"]["hostname"] = "x"
+        dst["time"]["zone"] = "UTC"
+        disk(dst)["partitions"][2]["partlabel"] = "x"
+        dst["storage"]["fstab"][0]["options"] = "x"
+        out = self.differs(src, dst, "boot.", "host.", "time.", "storage.")
+        got = [l.split()[1].partition(".")[0] for l in out.splitlines() if l.startswith("DIFF ")]
+        self.assertEqual(got, sorted(got, key=lambda x: x != "storage"))
+        self.assertEqual({*got}, {"storage", "boot", "host", "time"})
+        self.assertRegex(out.splitlines()[-2], r"^\d+ differences, \d+ ignored, of \d+ fields$")
 
     def test_a_reformatted_filesystem(self):
         src, dst = pair("solus49")
@@ -606,6 +719,16 @@ class Step(Compare):
         self.assertIn("\ndifferences: 1\n", (self.t / "attempt/layout-compare.txt").read_text())
         out, fails = self.step(self.drive(), *self.changed(), switch="check")
         self.assertEqual((out.splitlines()[2], fails), (f"  FAIL  {self.WHAT}1 differences (layout-compare.txt)", 1))
+
+    def test_the_storage_is_shown(self):
+        """However much of the boot differs, the 40 lines have it."""
+        src, dst = self.changed()
+        for n in range(50):
+            dst["boot"]["packages"][f"p{n}"] = "1"
+        out, _ = self.step(self.drive(), src, dst)
+        lines = out.splitlines()
+        self.assertIn('        DIFF storage.disks.0.partitions.2.partlabel: "" -> "FAIL"', lines)
+        self.assertEqual(lines[40], f"  note  {self.WHAT}51 differences (layout-compare.txt); a note, which stops nothing")
 
     def test_what_cant_be_made(self):
         both = pair("solus49")

@@ -471,7 +471,9 @@ the two differ in. A refusal is `done.exit` 1, with the paths in `result.txt`.
   the two builds differ in 1 to 1044 entries, though only in the boot menu, in ids
   and in what each build makes its own (OpenBSD's relinked `/bsd`, illumos's culled
   links, §4.2). `img_publish.py` still publishes such an image, with a note, until
-  D3's 14 days end it; one whose `pair` is null or names other images is refused.
+  D3's 14 days end it, but takes a host whose set has the check first; one built
+  since 2026-12-24 without a `pair` (by an older `stick/`), or whose `pair` is null or
+  names other images, is refused.
 
 ### 3.2 The three digests
 
@@ -1199,7 +1201,8 @@ due by the harness digest.
   the Mac (`img_publish.py`: the ledger is there): it gathers img-round's
   facts from the build hosts other than the fleet host, and refuses `--host
   chopin`. The default host is the least loaded one (load a core) that holds
-  a publishable image of every platform asked for (`--only P,P`); a platform
+  a publishable image of every platform asked for (`--only P,P`), a set whose
+  images all have the pair check before one without (§3.1); a platform
   publishable nowhere refuses the set by name. `stick/img-publish-host.sh`
   does the host's part: it hard-links (or copies) each release image into
   `publish/.SET.part/P/` under a shared `.lock-P`, checks its SHA-256 against

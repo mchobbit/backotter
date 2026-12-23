@@ -295,6 +295,51 @@ class Rules(unittest.TestCase):
         with self.assertRaisesRegex(P.Refused, "past the cadence"):
             self.choose(g, rows, today=TR.datetime.date(2026, 12, 11))
 
+    def test_an_image_built_since_the_pair_check_but_without_it_is_refused(self):
+        """A stick/ from before the check builds two images again, whatever the day: only the day tells such a set from one
+        that the check came too late for."""
+        g, rows, pvs = publish_world(paired=False)
+        for when, ok in (("2026-12-23T23:59:59Z", True), ("2026-12-24T00:00:00Z", False), ("2027-02-01T09:00:00Z", False),
+                         (None, False)):
+            for h in ("cinqcent", "copland"):
+                im = g[h]["facts"]["images"]["openbsd"]
+                im["provenance"] = dict(im["provenance"], built={"host": h, "when": when})
+            with self.subTest(built=when):
+                if ok:
+                    self.assertFalse(self.choose(g, rows)[1]["openbsd"]["paired"])
+                    continue
+                with self.assertRaises(P.Refused) as c:
+                    self.choose(g, rows)
+                self.assertIn(f"openbsd (cinqcent: built {when[:10] if when else 'on no known day'} by a stick/ without the "
+                              "check that the release image and the tested copy are one build (C2, img_pair.py): sync stick/ "
+                              "and rebuild it", str(c.exception))
+                self.assertNotIn("linux (", str(c.exception))
+        # (With the check, on any day.)
+        g, rows, pvs = publish_world()
+        for p in PLATS:
+            g["cinqcent"]["facts"]["images"][p]["provenance"]["built"] = {"host": "x", "when": "2027-02-01T09:00:00Z"}
+        self.assertTrue(all(e["paired"] for e in self.choose(g, rows, host="cinqcent")[1].values()))
+
+    def test_a_set_with_the_pair_check_is_taken_before_one_without(self):
+        """Whatever the load; and of two hosts with older images, the one with fewer of them."""
+        g, rows, pvs = publish_world()
+        g["copland"]["probe"] = TR.probe(load=15.9)
+        self.assertEqual(self.choose(g, rows)[0], "cinqcent")
+
+        def drop(h, plats):
+            for p in plats:
+                im = g[h]["facts"]["images"][p]
+                im["provenance"] = {k: v for k, v in im["provenance"].items() if k != "pair"}
+        drop("cinqcent", ["haiku", "netbsd"])
+        h, e = self.choose(g, rows)
+        self.assertEqual((h, all(x["paired"] for x in e.values())), ("copland", True))
+        drop("copland", ["illumos"])
+        h, e = self.choose(g, rows)
+        self.assertEqual((h, [p for p in PLATS if not e[p]["paired"]]), ("copland", ["illumos"]))
+        self.assertEqual(self.choose(g, rows, host="cinqcent")[0], "cinqcent")
+        drop("copland", ["linux"])
+        self.assertEqual(self.choose(g, rows)[0], "cinqcent")       # (as many: the load decides)
+
     def test_no_host_with_every_platform_is_refused(self):
         g, rows, pvs = publish_world()
         del g["cinqcent"]["facts"]["images"]["linux"]

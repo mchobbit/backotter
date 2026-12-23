@@ -978,6 +978,14 @@ pub struct Refusal {
     pub exit: Option<i64>,
 }
 
+/// A `warning` event: its text, and whether a command gave it (else the
+/// archiver).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Warning {
+    pub cmd: bool,
+    pub text: Clean,
+}
+
 /// Why a run isn't the dry run the demo asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NotDry {
@@ -1003,6 +1011,9 @@ impl NotDry {
 /// lines of a failure's tail.
 const PROBLEMS_MAX: usize = 64;
 const TAIL_MAX: usize = 20;
+/// The most warnings a run's texts are kept of, the commands' and the
+/// archiver's each: the archiver may give one a file.
+const WARNED_MAX: usize = 64;
 /// The most `cmd` lines kept.
 pub const CMDS_MAX: usize = 5000;
 
@@ -1042,7 +1053,9 @@ pub struct Follow {
     pub total: Option<u64>,
     /// The archiver run the figures are of, part of parts.
     pub part: Option<(u64, u64)>,
+    /// The `warning` events, and those whose texts are kept (WARNED_MAX).
     pub warnings: usize,
+    pub warned: Vec<Warning>,
     /// Commands that would run (a dry run's), and those that ran.
     pub would: usize,
     pub ran: usize,
@@ -1419,7 +1432,13 @@ impl Follow {
                     self.part = Some((p, ps));
                 }
             }
-            "warning" => self.warnings += 1,
+            "warning" => {
+                self.warnings += 1;
+                let cmd = v.get_str("source") != Some("archiver");
+                if self.warned.iter().filter(|w| w.cmd == cmd).count() < WARNED_MAX {
+                    self.warned.push(Warning { cmd, text: Clean::line(v.get_str("text").unwrap_or("?"), cap::PROBLEM) });
+                }
+            }
             "keys_done" => self.keys_done = true,
             "restart_needed" => self.restart_next = Some(Clean::line(v.get_str("next").unwrap_or("?"), 32)),
             "stopping" => {
@@ -1567,6 +1586,23 @@ mod tests {
         let mut old = Follow::new();
         old.feed(format!("{start}\n{}\n", r#"{"event":"stage_done","stage":"restore","secs":0.0,"checked":false}"#).as_bytes(), 10);
         assert!(old.stages[0].would_restore.is_none());
+    }
+
+    /// Every warning counts; the first WARNED_MAX of the commands' and of
+    /// the archiver's are kept with their texts, on one line and clean.
+    #[test]
+    fn warnings_are_counted_and_kept_to_a_limit() {
+        let mut f = fed(&format!("{}\n", GOOD.lines().next().unwrap()));
+        let n = WARNED_MAX + 10;
+        for i in 0..n {
+            f.feed(format!("{{\"event\":\"warning\",\"stage\":\"restore\",\"n\":1,\"source\":\"archiver\",\"text\":\"restore /{i}: no xattrs\",\"item\":\"/{i}\"}}\n").as_bytes(), 0);
+        }
+        let of = |text: &str| format!("{{\"event\":\"warning\",\"stage\":\"boot\",\"n\":2,\"source\":\"cmd\",\"text\":{text}}}\n");
+        f.feed(of(r#""x: warning: \u001b[2J one\n two""#).as_bytes(), 0);
+        f.feed(of("null").as_bytes(), 0);
+        assert_eq!((f.warnings, f.warned.len()), (n + 2, WARNED_MAX + 2), "the archiver's leave the commands' room");
+        assert_eq!(f.warned[0], Warning { cmd: false, text: Clean::ours("restore /0: no xattrs") });
+        assert_eq!(f.warned[WARNED_MAX..].iter().map(|w| (w.cmd, w.text.as_str())).collect::<Vec<_>>(), [(true, "x: warning: ?[2J one? two"), (true, "?")]);
     }
 
     fn tour_replies(n_back: bool) -> Vec<Reply> {
@@ -1934,6 +1970,7 @@ mod tests {
             assert!(t.chars().all(|c| c == '\n' || crate::text::allowed(c)));
             assert!(f.stages.len() <= STAGES_MAX);
             assert!(f.partial.len() <= EVENT_LINE_MAX);
+            assert!(f.warned.len() <= f.warnings && f.warned.iter().all(|w| w.text.chars().all(crate::text::allowed)));
             let _ = (f.pct(), f.figures());
         }
     }

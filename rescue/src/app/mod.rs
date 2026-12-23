@@ -408,6 +408,8 @@ pub struct App {
     pub(crate) holt_ssh_key: bool,
     /// The Restore: its runs, the one running, how they ended.
     pub(crate) restore: Option<restore::Restore>,
+    /// What bko-holt warned of in the restore's runs, for its last screen.
+    pub(crate) warned: restore::Warned,
     /// Files a bug report attaches (a failed run's events).
     pub(crate) attach: Vec<PathBuf>,
     /// The stick looked for while files wait for it (pending.rs).
@@ -500,6 +502,7 @@ impl App {
             holt_since: false,
             holt_ssh_key: false,
             restore: None,
+            warned: restore::Warned::default(),
             attach: Vec::new(),
             watch: pending::Watch::default(),
         }

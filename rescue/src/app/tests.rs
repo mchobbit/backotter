@@ -124,6 +124,9 @@ struct Seen {
     to_come: Vec<String>,
     /// What happens before each look at run.json, one a look, in order.
     on_look: VecDeque<OnLook>,
+    /// Events a load writes besides its recorded ones: each before the
+    /// first line that has the text named with it.
+    besides: Vec<(&'static str, String)>,
 }
 
 /// Something another bko-rescue does while the app looks on.
@@ -634,7 +637,12 @@ impl Sys for Fake {
         let call = self.call_seen(&a);
         let (lines, exit, stderr) = match &call {
             Some(d) => {
-                let lines = event_lines(&fs::read(d.join("events")).unwrap_or_default());
+                let mut lines = event_lines(&fs::read(d.join("events")).unwrap_or_default());
+                for (at, l) in &self.seen.borrow().besides {
+                    if let Some(i) = lines.iter().position(|x| x.contains(at)) {
+                        lines.insert(i, l.clone());
+                    }
+                }
                 let exit = fs::read_to_string(d.join("exit")).ok().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
                 (lines, exit, fs::read(d.join("stderr")).unwrap_or_default())
             }
@@ -805,20 +813,27 @@ fn tt(holt: &str, rustic: &str) -> T {
 /// The scripted Ui, with each dialog's screen kept (UTF-8 colour, as the
 /// goldens are) and its kind and title.  OK on a radio's blocked row also
 /// keeps the screen the full screen's runner then shows: that row
-/// focused, its why as the notice (`notices`).
+/// focused, its why as the notice (`notices`).  A view's lines are kept
+/// whole too (`lists`).
 struct Shots {
     inner: Scripted,
     shots: Vec<(String, Canvas)>,
     notices: Vec<(String, Canvas)>,
+    lists: Vec<(String, Vec<String>)>,
 }
 
 impl Shots {
     fn new(r: impl IntoIterator<Item = Reply>) -> Shots {
-        Shots { inner: Scripted::new(r), shots: Vec::new(), notices: Vec::new() }
+        Shots { inner: Scripted::new(r), shots: Vec::new(), notices: Vec::new(), lists: Vec::new() }
     }
 
     fn shot(&mut self, title: &str, mut d: Dialog) {
         self.shots.push((title.to_string(), d.canvas()));
+    }
+
+    /// The lines of the last view titled `title`.
+    fn list(&self, title: &str) -> &[String] {
+        &self.lists.iter().rev().find(|(t, _)| t == title).unwrap_or_else(|| panic!("no {title:?}: {:?}", self.titles())).1
     }
 
     /// The screen of the n-th dialog titled `title`, as text.
@@ -907,6 +922,7 @@ impl Ui for Shots {
     }
     fn view(&mut self, d: &TextView) -> Answer<()> {
         self.shot(d.chrome.title.as_str(), Dialog::view(d));
+        self.lists.push((d.chrome.title.as_str().to_string(), d.lines.iter().map(|l| l.as_str().to_string()).collect()));
         self.inner.view(d)
     }
     fn progress(&mut self, d: &Progress, tick: &mut dyn FnMut() -> Tick) -> Answer<()> {
@@ -5278,6 +5294,9 @@ fn a_stick_read_at_start_without_a_label_is_checked_by_its_serial() {
 
 // An earlier bko-rescue's restore, followed: tests/follow.rs.
 mod follow;
+
+// A restore's warnings, on its last screen: tests/warnings.rs.
+mod warnings;
 
 // Backups found on this computer's disks: tests/found.rs.
 mod found;

@@ -127,19 +127,20 @@ fn gui(replies: Vec<Reply>, asked: Asked) -> Fake {
 }
 
 /// The flow under the scripted Ui and under the pipe: what each asked, how
-/// each ended, and the commands each ran (the session's directory aside).
-fn both(make: impl Fn() -> T, replies: Vec<Reply>) -> (Vec<(String, String)>, Exit) {
+/// each ended, and the commands each ran (their own directories aside).
+pub(super) fn both(make: impl Fn() -> T, replies: Vec<Reply>) -> (Vec<(String, String)>, Exit) {
     let mut a = make();
     let mut full = Full(Scripted::new(replies.clone()));
     let ea = a.app.run(&mut full);
     assert!(full.0.replies.is_empty(), "replies left: {:?}", full.0.replies);
-    let ran_a: Vec<String> = ran(&a).iter().map(|l| l.replace(&a.app.session.dir.display().to_string(), "SESSION")).collect();
+    let own = |t: &T, l: &str| l.replace(&t.app.session.dir.display().to_string(), "SESSION").replace(&t.base.0.display().to_string(), "BASE");
+    let ran_a: Vec<String> = ran(&a).iter().map(|l| own(&a, l)).collect();
 
     let mut b = make();
     let asked: Asked = Rc::default();
     let mut pipe = Pipe::new(gui(replies, asked.clone()));
     let eb = b.app.run(&mut pipe);
-    let ran_b: Vec<String> = ran(&b).iter().map(|l| l.replace(&b.app.session.dir.display().to_string(), "SESSION")).collect();
+    let ran_b: Vec<String> = ran(&b).iter().map(|l| own(&b, l)).collect();
 
     let want: Vec<(String, String)> = full.0.asked.iter().map(|(k, t)| (k.to_string(), t.clone())).collect();
     assert_eq!(*asked.borrow(), want);

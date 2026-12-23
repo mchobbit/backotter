@@ -6,7 +6,7 @@ use super::*;
 
 /// bko-holt's events for a run of STAGES, each through, as it writes
 /// them: `start` first (of process PID), `end` last.
-fn events_of(stages: &[&str], pid: u32) -> Vec<String> {
+pub(super) fn events_of(stages: &[&str], pid: u32) -> Vec<String> {
     let names: Vec<String> = stages.iter().map(|x| format!("{x:?}")).collect();
     let mut v = vec![format!(
         r#"{{"event":"start","format":"bko-holt-events","schema":1,"version":"0.2.6","pid":{pid},"commit":true,"dry_run":false,"stages":[{}],"log":"/run/bko-holt/log/load.log","layout":{{"hostname":"debian13-stack"}}}}"#,
@@ -109,7 +109,7 @@ fn a_followed_last_step_or_whole_restore_is_done() {
     // one run through every stage, whose run.json may be an older
     // bko-rescue's: Done, as if this one had started it.
     let all = super::super::plan::STAGES;
-    for (stages, more) in [(&["close"][..], left(0)), (&all[..], r#","steps_left":0,"done":[],"skipped":[]"#.to_string()), (&all[..], String::new())] {
+    for (stages, more) in [(&["close"][..], left(0)), (all, r#","steps_left":0,"done":[],"skipped":[]"#.to_string()), (all, String::new())] {
         let mut t = restore_t("app-rec-goon", false);
         let dir = earlier(&t, 1, stages, &more);
         let mut ui = Shots::new(followed(&[B(B_RESTART)]));
@@ -262,7 +262,7 @@ fn an_open_bko_rescues_files_are_left_alone() {
     // The last step, a whole restore, a failure: its bko-rescue has still
     // to save the log, or may try again.
     let last = r#","steps_left":0,"done":["partition","assemble","mount","restore","boot"],"skipped":["format"]"#.to_string();
-    for (stages, more, fails) in [(&["close"][..], last, false), (&super::super::plan::STAGES[..], left(0), false), (&["boot"][..], left(1), true)] {
+    for (stages, more, fails) in [(&["close"][..], last, false), (super::super::plan::STAGES, left(0), false), (&["boot"][..], left(1), true)] {
         let mut t = restore_t("app-rec-goon", false);
         let d = open(&t, 2, stages, &more);
         if fails {

@@ -3045,7 +3045,8 @@ RT10h:
      (J17); `part`/`parts` restart the bar per archiver run ("part 2 of
      21").
   4. `failed` gains `code`, `program`, `tail`; `end` gains `stopped`; new
-     `stopping`, `warning`, `problems` (shown, the run blocked).
+     `stopping`, `warning` (its text on the restore's last screen:
+     rescue-screens.md, "10a. Done"), `problems` (shown, the run blocked).
   5. `end` with exit 5 reads as stopped, and 101 as bko-holt's own
      failure ("bko-holt stopped on an internal error: report it"), not as
      a stage's failure.

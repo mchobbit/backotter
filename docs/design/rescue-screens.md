@@ -102,7 +102,8 @@ location; Restore, Done and Failure have no Back.
   in one, they're typed.  Letters are commands only, never a jump to a list
   row, and either case works.  Every button with a letter shows it on the
   key line, the same letter everywhere: `s` Shell, `h` Help, `r` Report,
-  `o` Raw output, `c` Commands, `l` log, `v` View it, `k` Keyboard.
+  `o` Raw output, `c` Commands, `l` log, `v` View it, `k` Keyboard,
+  `w` Warnings.
 - **Lists** show as many rows as fit; a longer one scrolls with the focus,
   and shows `^ more above` and `v more below` as its first or last row,
   only when there is more that way.
@@ -1897,9 +1898,9 @@ reverse-video space: the bar is reverse-video spaces in every profile
  Tab: buttons | Enter: press | s: shell
 ```
 
-- Focus starts on < Restart >.  Each "after the first start" line comes
-  from `tokens` and `notes` (TPM2 or FIDO2 to enrol again, a renamed pool,
-  a reformat, a new UUID).
+- Focus starts on < Restart > (or < Warnings >, below).  Each "after the
+  first start" line comes from `tokens` and `notes` (TPM2 or FIDO2 to
+  enrol again, a renamed pool, a reformat, a new UUID).
 - The log is written to the config partition (read-write only for this,
   then flushed and read-only again), as
   `backotter/machines/<install id>/restore-logs/<time>.log.gz`, and to the
@@ -1914,6 +1915,25 @@ reverse-video space: the bar is reverse-video spaces in every profile
   long error), the words go short: "A clock looks wrong, so no old log
   was removed."; and when that doesn't fit either, they go.  The
   screen's last line is never cut for them.
+- What bko-holt warned of during the restore (its `warning` events, from
+  every run) comes after the stages, each in its own words and whole: "the
+  restored system may not find its root" is the end of a long one.  The
+  commands' come first, then the archiver's.  When the 17 rows don't hold
+  them all, the archiver's are left out first, then the clock's long
+  words, then the commands'.  The line over those shown then says "There
+  were 303 warnings (Warnings shows more):"; with none shown it is "There
+  were 2 warnings.  Warnings shows them."
+- < Warnings > (`w`) is there only when some aren't on the screen, and has
+  the focus at first when a command's is one of them: Enter restarts, and
+  it may be about that start.  Its text view lists up to 64 of the
+  commands' and 64 of the archiver's from each run, then "And 238 more,
+  not listed here."
+- A warning given again as a stage runs again (Try again) counts once.
+  The plain text mode shows five, and all under `w`.
+- A dry run's Done and the screens of 10c, 10d and 10e show them the same
+  way.  For a followed restore they are read from the events of its runs,
+  as far as those are still there.  A stopped restore's (10b) are at the
+  end of Raw output, under < Help >.
 - If the stick is still in when < Restart > is pressed, a message says
   "Remove the stick first, or the computer may start from it again", with
   < Restart anyway >.
@@ -1925,6 +1945,35 @@ reverse-video space: the bar is reverse-video spaces in every profile
   archiver commands not run, `not_run`, whose files aren't counted).  From
   a stick's bko-holt before it, nothing about figures.  Its buttons are <
   Show the commands >, < Leave bko-rescue > and < Shell >.
+
+With three warnings, one of them a command's:
+
+```text
+ BackOtter rescue                                                           Done
+  ┌────────────────────────── lovelace is restored ──────────────────────────┐
+  │                                                                          │
+  │   [x] Make partitions           [x] Set up RAID and encryption           │
+  │   [x] Make filesystems          [x] Ready the filesystems                │
+  │   [x] Copy your files back      [x] Make it bootable                     │
+  │   [x] Finish                                       in 0 s                │
+  │                                                                          │
+  │ There were 3 warnings (Warnings shows more):                             │
+  │   - bko-holt: warning: the disk restored onto needs the mkinitfs feature │
+  │     nvme, which /etc/mkinitfs/mkinitfs.conf doesn't name, and this       │
+  │     mkinitfs has no such feature: left as it is; the restored system may │
+  │     not find its root                                                    │
+  │                                                                          │
+  │ At the next start, type the passphrase you chose for the disks.          │
+  │                                                                          │
+  │ The log is on the stick, in lovelace's folder.                           │
+  │                                                                          │
+  │ Remove the stick, then press Enter to restart into lovelace.             │
+  │                                                                          │
+  │        < Restart >    < Warnings >    < Shell >    < Power off >         │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+ Tab: buttons | Enter: press | s: shell | w: warnings
+```
 
 ## 10b. Failure
 

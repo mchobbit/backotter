@@ -40,12 +40,14 @@
 //! - run.json also names us (`owner`): while we are open another
 //!   bko-rescue only looks on, from run to run, and wipes, restarts and
 //!   goes on with nothing (QA 4).
+//! - What bko-holt warned of, in any of the restore's runs, is on its last
+//!   screen: a warning may be of the next start (QA 6).
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use crate::demo::{self, Failure, Follow, State};
+use crate::demo::{self, Failure, Follow, State, Warning};
 use crate::json;
 use crate::term::profile::Os;
 use crate::text::{cap, Clean};
@@ -77,6 +79,7 @@ pub(crate) const B_COMMANDS: usize = 71;
 pub(crate) const B_ANYWAY: usize = 72;
 pub(crate) const B_FOLLOW: usize = 73;
 pub(crate) const B_FIRST: usize = 74;
+pub(crate) const B_WARNINGS: usize = 75;
 
 /// The most of the events file read at each look (rescue-tui.md: the
 /// follower reads 4 MiB a tick).
@@ -87,8 +90,12 @@ pub const TICK_MS: u64 = 250;
 /// before the screen says it is waited for: its bko-rescue starts it
 /// within a tick or two, as a rule.
 const NEXT_LOOKS: usize = 6;
+/// How many warnings a line Ui's end screen lists before < Warnings >.
+const WARNED_PLAIN: usize = 5;
 /// The log view's lines (rescue-screens.md, "9. Restore": its last 200).
 pub const LOG_LINES: usize = 200;
+/// The most of an end screen's text: WARNED_PLAIN warnings and the rest.
+const END_TEXT: usize = cap::PROBLEM * 8;
 /// What of a log is read for the view.
 pub const LOG_VIEW_MAX: usize = 512 * 1024;
 /// The restore log on the stick: at most this much compressed, the newest
@@ -275,6 +282,86 @@ impl Run {
     }
 }
 
+/// What bko-holt warned of over a restore's runs: how many warnings, and
+/// the texts its runs kept (`Follow::warned`).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Warned {
+    n: usize,
+    kept: Vec<Warning>,
+}
+
+impl Warned {
+    /// Run F's too.  One an earlier run gave is the same one: a stage that
+    /// runs again warns again.
+    pub(crate) fn add(&mut self, f: &Follow) {
+        let had = self.kept.len();
+        for w in &f.warned {
+            if !self.kept[..had].contains(w) {
+                self.n += 1;
+                self.kept.push(w.clone());
+            }
+        }
+        self.n += f.warnings.saturating_sub(f.warned.len());
+    }
+
+    /// Each kept one's lines in a list, the commands' first: the archiver's
+    /// are of a file, a command's may be of the next start.
+    fn items(&self) -> impl Iterator<Item = String> + '_ {
+        let inner = usize::from(crate::widgets::TEXT_W).saturating_sub(4);
+        let of = |cmd: bool| self.kept.iter().filter(move |w| w.cmd == cmd);
+        of(true).chain(of(false)).map(move |w| {
+            let lines: Vec<String> = crate::text::wrap(&w.text, inner).iter().map(|l| l.as_str().to_string()).collect();
+            format!("  - {}", lines.join("\n    "))
+        })
+    }
+
+    /// The ways an end screen may say it, the one that shows the most
+    /// first.  A warning shown is whole: what matters may be at its end.
+    /// The last two only count them, the very last in the blank line's
+    /// place, so that a screen already full stays as it is.
+    fn ways(&self, full: bool) -> Vec<Way> {
+        if self.n == 0 {
+            return vec![Way { text: "\n".to_string(), more: false, cmds: true }];
+        }
+        let cmds = self.kept.iter().filter(|w| w.cmd).count();
+        let most = if full { usize::from(crate::widgets::MAX_BODY) } else { WARNED_PLAIN };
+        let items: Vec<String> = self.items().take(most).collect();
+        let mut v: Vec<Way> = (1..=items.len())
+            .rev()
+            .map(|k| Way { text: format!("\n{}\n{}\n\n", s::warned(self.n, k < self.n), items[..k].join("\n")), more: k < self.n, cmds: k >= cmds })
+            .collect();
+        let see = s::warned_see(self.n);
+        v.extend([format!("\n{see}\n\n"), format!("{see}\n")].map(|text| Way { text, more: true, cmds: cmds == 0 }));
+        v
+    }
+
+    /// All that are kept, for a text view.
+    fn lines(&self) -> Vec<Clean> {
+        let mut t = s::warned(self.n, false);
+        for i in self.items() {
+            t.push('\n');
+            t.push_str(&i);
+        }
+        let more = self.n.saturating_sub(self.kept.len());
+        if more > 0 {
+            t.push('\n');
+            t.push_str(&s::warned_more(more));
+        }
+        Clean::text(&t, usize::MAX).lines()
+    }
+}
+
+/// What bko-holt warned of, as an end screen says it between its stages
+/// and the rest (`Warned::ways`).
+#[derive(Clone, Default)]
+struct Way {
+    text: String,
+    /// < Warnings > has more of them.
+    more: bool,
+    /// All that commands gave are shown.
+    cmds: bool,
+}
+
 /// The bko-rescue that started a restore, by its process: its pid and,
 /// where it can be read (`Sys::proc_start`), its start time, so that a
 /// pid used again isn't taken for it.
@@ -341,6 +428,11 @@ fn load_of(sys: &dyn Sys, f: &RunFile) -> (Option<u32>, bool) {
     let tail = sys.read_tail(&f.events, EVENTS_PER_TICK).unwrap_or_default();
     let (start, ended) = scan_tail(&tail, tail.len() < EVENTS_PER_TICK);
     (f.pid.or(start.and_then(|p| u32::try_from(p).ok())), ended)
+}
+
+/// N of a run's `events-N`.
+fn run_no(events: &Path) -> Option<usize> {
+    events.file_name()?.to_str()?.strip_prefix("events-")?.parse().ok()
 }
 
 /// run.json gone, if it names the session DIR.
@@ -835,6 +927,11 @@ impl App {
             let mut r = Restore::new(self.reviewed.clone(), &before);
             r.began = self.sys.now();
             self.restore = Some(r);
+            // Go on goes on with a restore that may have warned already
+            // (a step of it followed here).
+            if self.resume != Some(true) {
+                self.warned = Warned::default();
+            }
         }
         loop {
             if self.restore.is_none() {
@@ -1266,6 +1363,7 @@ impl App {
         r.would += run.follow.would;
         r.cmds.extend(run.follow.cmds.iter().cloned());
         r.stderr = String::from_utf8_lossy(&run.job.stderr()).lines().map(|l| Clean::line(l, cap::LOG_LINE)).collect();
+        self.warned.add(&run.follow);
         r.last = Some(run.follow);
         match verdict {
             None => {}
@@ -1456,8 +1554,8 @@ impl App {
         let r = self.restore.as_ref().expect("a restore ended");
         let assemble = self.assemble();
         let took = r.took_ms.map(dur);
-        let mut head = if full { rows_two(&r.rows, &assemble, took.as_deref()) } else { rows_plain(&r.rows, &assemble) };
-        head.push('\n');
+        let rows = if full { rows_two(&r.rows, &assemble, took.as_deref()) } else { rows_plain(&r.rows, &assemble) };
+        let mut head = String::new();
         if !self.keys.is_empty() {
             head.push_str(s::DONE_PASSPHRASE);
             head.push_str("\n\n");
@@ -1472,12 +1570,12 @@ impl App {
             head.push_str("\n\n");
         }
         let tail = s::remove_stick(&host);
-        let text = fit_log(full, self.log_words(false), |log| format!("{head}{log}\n\n{tail}"));
-        let mut m = Message::new(Chrome::new(o(s::SCR_DONE), Clean::line(&s::done_title(&host), cap::LINE)), Clean::text(&text, cap::PROBLEM * 2));
+        let (text, way) = self.end_text(full, &rows, &self.log_words(false), |log| format!("{head}{log}\n\n{tail}"));
+        let mut m = Message::new(Chrome::new(o(s::SCR_DONE), Clean::line(&s::done_title(&host), cap::LINE)), text);
         m.buttons = vec![Button::other(s::BTN_RESTART, None, B_RESTART), Button::shell(), Button::other(s::BTN_POWER_OFF, None, B_POWER)];
         m.chrome.keys = Some(o(s::DONE_KEYS));
         loop {
-            match ui.message(&m) {
+            match self.end_message(ui, &mut m, &way) {
                 Answer::Button(B_RESTART) => {
                     if let Some(g) = self.restart(ui) {
                         return g;
@@ -1491,6 +1589,49 @@ impl App {
                 // No Back: nothing is left to go back to.
                 Answer::Back | Answer::Ok(()) | Answer::Button(_) => {}
                 a => return Go::of(a),
+            }
+        }
+    }
+
+    /// An end screen's text: the stages' ROWS, what bko-holt warned of, and
+    /// REST, given the log's words, one of WORDS (`log_words`, the longest
+    /// first); and the way it says the second.  The first that fits the
+    /// box: the warnings of commands go before the log's longer words, and
+    /// those before the archiver's.
+    fn end_text(&self, full: bool, rows: &str, words: &[String], rest: impl Fn(&str) -> String) -> (Clean, Way) {
+        let (cmds, less): (Vec<Way>, Vec<Way>) = self.warned.ways(full).into_iter().partition(|w| w.cmds);
+        let tries = words.iter().flat_map(|l| cmds.iter().map(move |w| (w, l)));
+        let mut last = (Clean::default(), Way::default());
+        for (w, log) in tries.chain(less.iter().flat_map(|w| words.iter().map(move |l| (w, l)))) {
+            last = (Clean::text(&format!("{rows}{}{}", w.text, rest(log)), END_TEXT), w.clone());
+            if !full || fits(&last.0) {
+                break;
+            }
+        }
+        last
+    }
+
+    /// An end screen M, whose text says the warnings in this WAY
+    /// (`end_text`), with < Warnings > when there are more: the answer to
+    /// anything else.  A command's not shown starts the focus there: Enter
+    /// is Done's restart, and the warning may be of the next start.
+    fn end_message(&mut self, ui: &mut dyn Ui, m: &mut Message, way: &Way) -> Answer<()> {
+        if way.more && !m.buttons.iter().any(|b| b.act == Act::Other(B_WARNINGS)) {
+            m.buttons.insert(1, Button::other(s::BTN_WARNINGS, Some('w'), B_WARNINGS));
+            m.chrome.keys = m.chrome.keys.take().map(|k| k.join(" | ", &o(s::WARNINGS_KEY)));
+            m.focus = usize::from(!way.cmds);
+        }
+        loop {
+            match ui.message(m) {
+                Answer::Button(B_WARNINGS) => {
+                    m.focus = 0;
+                    let v = TextView::new(Chrome::new(m.chrome.screen.clone(), o(s::WARNINGS_TITLE)), self.warned.lines());
+                    match ui.view(&v) {
+                        Answer::Ok(()) | Answer::Back | Answer::Button(_) => {}
+                        a => return a,
+                    }
+                }
+                a => return a,
             }
         }
     }
@@ -1522,20 +1663,20 @@ impl App {
         let host = self.restore_host();
         let r = self.restore.as_ref().expect("a restore ended");
         let assemble = self.assemble();
-        let mut text = if full { rows_two(&r.rows, &assemble, None) } else { rows_plain(&r.rows, &assemble) };
-        text.push('\n');
+        let rows = if full { rows_two(&r.rows, &assemble, None) } else { rows_plain(&r.rows, &assemble) };
         // The figures where the archiver ran read-only (open question 5);
         // nothing from a stick's bko-holt before it.
         let figures = r.rows.iter().find_map(|x| x.would_restore.as_ref()).and_then(|w| w.figures().map(|x| (x, w.not_run)));
-        text.push_str(&s::dry_done(r.would, figures.as_ref().map(|(x, n)| (x.as_str(), *n))));
-        let mut m = Message::new(Chrome::new(o(s::SCR_DONE), Clean::line(&s::dry_done_title(&host), cap::LINE)), Clean::text(&text, cap::PROBLEM));
+        let words = s::dry_done(r.would, figures.as_ref().map(|(x, n)| (x.as_str(), *n)));
+        let (text, way) = self.end_text(full, &rows, &[words], str::to_string);
+        let mut m = Message::new(Chrome::new(o(s::SCR_DONE), Clean::line(&s::dry_done_title(&host), cap::LINE)), text);
         m.buttons = vec![Button::other(s::BTN_SHOW_COMMANDS, Some('l'), B_COMMANDS), Button::other(s::BTN_LEAVE, None, B_LEAVE), Button::shell()];
         if DRY_RUN_RESTARTS {
             m.buttons.push(Button::other(s::BTN_RESTART, None, B_RESTART));
         }
         m.chrome.keys = Some(o(s::DRY_DONE_KEYS));
         loop {
-            match ui.message(&m) {
+            match self.end_message(ui, &mut m, &way) {
                 Answer::Button(B_COMMANDS) => {
                     if let Some(g) = self.log_view(ui) {
                         return g;
@@ -1562,15 +1703,14 @@ impl App {
         let full = ui.full_screen();
         let r = self.restore.as_ref().expect("a restore ended");
         let assemble = self.assemble();
-        let mut text = if full { rows_two(&r.rows, &assemble, None) } else { rows_plain(&r.rows, &assemble) };
-        text.push('\n');
-        text.push_str(s::RESTART_TEXT);
-        text.push_str(&s::restart_goes_on(&label(next, &assemble)));
-        let mut m = Message::new(Chrome::ours(s::SCR_RESTART, s::RESTART_TITLE), Clean::text(&text, cap::PROBLEM * 2));
+        let rows = if full { rows_two(&r.rows, &assemble, None) } else { rows_plain(&r.rows, &assemble) };
+        let words = format!("{}{}", s::RESTART_TEXT, s::restart_goes_on(&label(next, &assemble)));
+        let (text, way) = self.end_text(full, &rows, &[words], str::to_string);
+        let mut m = Message::new(Chrome::ours(s::SCR_RESTART, s::RESTART_TITLE), text);
         m.buttons = vec![Button::other(s::BTN_RESTART, None, B_RESTART), Button::shell(), Button::other(s::BTN_POWER_OFF, None, B_POWER)];
         m.chrome.keys = Some(o(s::RESTART_KEYS));
         loop {
-            match ui.message(&m) {
+            match self.end_message(ui, &mut m, &way) {
                 Answer::Button(B_RESTART) => {
                     self.forget_secrets();
                     if let Some(g) = self.off(ui, restart_argv(self.wh.os), s::BTN_RESTART) {
@@ -1599,14 +1739,13 @@ impl App {
         let host = self.restore_host();
         let r = self.restore.as_ref().expect("a restore ended");
         let assemble = self.assemble();
-        let mut text = if full { rows_two(&r.rows, &assemble, None) } else { rows_plain(&r.rows, &assemble) };
-        text.push('\n');
-        text.push_str(&s::step_text(&host, known));
-        let mut m = Message::new(Chrome::new(o(s::SCR_RESTORE), Clean::line(&s::step_title(&host, known), cap::LINE)), Clean::text(&text, cap::PROBLEM * 2));
+        let rows = if full { rows_two(&r.rows, &assemble, None) } else { rows_plain(&r.rows, &assemble) };
+        let (text, way) = self.end_text(full, &rows, &[s::step_text(&host, known)], str::to_string);
+        let mut m = Message::new(Chrome::new(o(s::SCR_RESTORE), Clean::line(&s::step_title(&host, known), cap::LINE)), text);
         m.buttons = vec![Button::other(s::BTN_GO_ON, None, B_FIRST), Button::shell()];
         m.chrome.keys = Some(o(s::DONE_KEYS));
         loop {
-            match ui.message(&m) {
+            match self.end_message(ui, &mut m, &way) {
                 Answer::Button(B_FIRST) => return self.first_screen(),
                 Answer::Back | Answer::Ok(()) | Answer::Button(_) => {}
                 a => return Go::of(a),
@@ -1642,11 +1781,12 @@ impl App {
         };
         let took = r.took_ms.map(dur).filter(|_| matches!(end, End::Done));
         let rows = if full { rows_two(&r.rows, &assemble, took.as_deref()) } else { rows_plain(&r.rows, &assemble) };
-        let mut m = Message::new(Chrome::new(o(screen), Clean::line(&title, cap::LINE)), Clean::text(&format!("{rows}\n{words}"), cap::PROBLEM * 2));
+        let (text, way) = self.end_text(full, &rows, &[words], str::to_string);
+        let mut m = Message::new(Chrome::new(o(screen), Clean::line(&title, cap::LINE)), text);
         m.buttons = vec![Button::other(s::BTN_LEAVE, None, B_LEAVE), Button::shell()];
         m.chrome.keys = Some(o(s::DONE_KEYS));
         loop {
-            match ui.message(&m) {
+            match self.end_message(ui, &mut m, &way) {
                 Answer::Button(B_LEAVE) => return self.leave_other(),
                 Answer::Back | Answer::Ok(()) | Answer::Button(_) => {}
                 a => return Go::of(a),
@@ -2123,7 +2263,7 @@ impl App {
     }
 
     /// `o`: the command, its exit status, its last output, bko-holt's own
-    /// stderr.
+    /// stderr, and what it warned of in the runs so far.
     fn failed_raw(&mut self, ui: &mut dyn Ui, f: Option<&Failure>) -> Option<Go> {
         let mut lines: Vec<Clean> = Vec::new();
         if let Some(f) = f {
@@ -2143,6 +2283,10 @@ impl App {
             lines.push(Clean::default());
             lines.push(o(s::RAW_STDERR));
             lines.extend(stderr);
+        }
+        if self.warned.n > 0 {
+            lines.push(Clean::default());
+            lines.extend(self.warned.lines());
         }
         let mut v = TextView::new(Chrome::ours(s::SCR_FAILURE, s::RAW_FAILED_TITLE), lines);
         v.buttons.push(Button::back());
@@ -2186,15 +2330,35 @@ impl App {
             a => return Some(Go::of(a)),
         }
         self.restore = None;
+        self.warned = Warned::default();
         self.follow_run(&f).ok()?;
         self.first = Step::Restore;
         Some(Go::Swap(Step::Restore))
+    }
+
+    /// What bko-holt warned of in the runs before run.json F's that weren't
+    /// followed here, from their events, as far as they are still there.
+    fn warned_before(&mut self, f: &RunFile) {
+        let this = run_no(&f.events).unwrap_or(0);
+        // The runs of a restore tried again count from 1 again.
+        let last = self.restore.as_ref().and_then(|r| r.events.as_deref()).and_then(run_no).filter(|&n| n < this).unwrap_or(0);
+        for n in last + 1..this {
+            let Ok(mut job) = self.sys.attach(&f.dir.join(format!("events-{n}")), &f.dir.join(format!("stderr-{n}"))) else { return };
+            let (mut run, mut buf, mut end) = (Follow::new(), Vec::new(), false);
+            while !end {
+                buf.clear();
+                end = job.read(&mut buf, EVENTS_PER_TICK);
+                run.feed(&buf, 0);
+            }
+            self.warned.add(&run);
+        }
     }
 
     /// Follow run.json F's run, from its events' begin: in the Restore
     /// that followed the one before it, else a new one.
     fn follow_run(&mut self, f: &RunFile) -> Result<(), String> {
         let job = self.sys.attach(&f.events, &f.stderr)?;
+        self.warned_before(f);
         let now = self.sys.now();
         let r = self.restore.get_or_insert_with(|| {
             let mut r = Restore::new(Vec::new(), &[]);
@@ -2265,15 +2429,19 @@ fn screen_text(r: &Restore, assemble: &[String], full: bool, host: &str, dry: bo
 /// before open question 26), and the first on a line Ui, which cuts
 /// nothing.
 fn fit_log(full: bool, words: Vec<String>, build: impl Fn(&str) -> String) -> String {
-    let fits = |t: &str| crate::text::wrap(&Clean::text(t, cap::PROBLEM * 2), usize::from(crate::widgets::TEXT_W)).len() <= usize::from(crate::widgets::MAX_BODY);
     let mut last = String::new();
     for w in &words {
         last = build(w);
-        if !full || fits(&last) {
+        if !full || fits(&Clean::text(&last, cap::PROBLEM * 2)) {
             break;
         }
     }
     last
+}
+
+/// Whether a message's box has the rows for T.
+fn fits(t: &Clean) -> bool {
+    crate::text::wrap(t, usize::from(crate::widgets::TEXT_W)).len() <= usize::from(crate::widgets::MAX_BODY)
 }
 
 /// A failed stage's error as Failure shows it: `grub-install failed (exit

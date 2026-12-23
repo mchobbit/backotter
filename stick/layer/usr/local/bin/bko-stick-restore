@@ -46,20 +46,21 @@
 #                         newline), tried for every encrypted volume before
 #                         asking: for test benches.  One or more, in order
 #   --accept-empty DEV    as bko-holt load's: DEV (its name in the backup's
-#                         layout, sda3, or an LV as VG/LV) comes back EMPTY
-#                         instead of the plan refusing it.  For the refusals
-#                         that name it: a filesystem mounted nowhere when the
-#                         backup was made, whose only copy is on a disk this
-#                         restore erases (only_copy); one bko-holt recognises
-#                         nothing on (fs_unrecognised, never /); an LV that
-#                         wasn't active (lv_unread); an old exported ZFS pool
-#                         with the backup's pool's name but another GUID, on
-#                         a disk this restore erases, or in a LUKS container
-#                         or md array there (zfs_stale_pool); a ZFS pool that
-#                         wasn't imported (zfs_not_imported).  Its
-#                         files are not in the backup and are lost.  The
-#                         confirm screen says so in plain words, and asks y
-#                         before ERASE (Enter: no).
+#                         layout, sda3, an LV as VG/LV, or a ZFS dataset)
+#                         comes back EMPTY instead of the plan refusing it.
+#                         For the refusals that name it: a filesystem mounted
+#                         nowhere when the backup was made, or what
+#                         bko-backup's setup left out, whose only copy is on
+#                         a disk this restore erases (only_copy); one
+#                         bko-holt recognises nothing on (fs_unrecognised,
+#                         never /); an LV that wasn't active (lv_unread); an
+#                         old exported ZFS pool with the backup's pool's name
+#                         but another GUID, on a disk this restore erases, or
+#                         in a LUKS container or md array there
+#                         (zfs_stale_pool); a ZFS pool that wasn't imported
+#                         (zfs_not_imported).  Its files are not in the
+#                         backup and are lost.  The confirm screen says so in
+#                         plain words, and asks y before ERASE (Enter: no).
 #                         One for each
 #   --dry-run             every check, the plan and the confirm screen, then
 #                         stops: nothing is written
@@ -165,8 +166,9 @@ while [[ $# -gt 0 ]]; do
         --key-file) [[ $# -ge 2 && $2 =~ ^[^=]+=/ ]] || usage; KEYS+=("$2"); shift 2 ;;
         --passphrase-file) [[ $# -ge 2 && $2 == /* ]] || usage; PPF+=("$2"); shift 2 ;;
         --accept-empty)
-            # As bko-holt load takes it: a layout name, or VG/LV.
-            [[ $# -ge 2 && $2 =~ ^[A-Za-z0-9._+][A-Za-z0-9._+-]*(/[A-Za-z0-9._+][A-Za-z0-9._+-]*)?$ ]] || usage
+            # As bko-holt load takes it: a layout name, VG/LV or a dataset.
+            accept='^[A-Za-z0-9._+][A-Za-z0-9._+: -]*(/[A-Za-z0-9._+:-][A-Za-z0-9._+: -]*)*$'
+            [[ $# -ge 2 && $2 =~ $accept ]] || usage
             [[ " ${ACCEPT[*]-} " == *" $2 "* ]] || ACCEPT+=("$2")
             shift 2
             ;;
@@ -606,6 +608,9 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
     if code == "only_copy":
         what = " (%s%s)" % (ty or "a filesystem", ", listed in fstab for " + mount if mount else "") if ty or mount else ""
         on = " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases"
+        if p.get("by") == "setup":
+            said[dev] = "%s%s was left out of the backup by bko-backup'"'"'s setup, and what is%s now may be its only copy.  The restore erases it: %s comes back EMPTY, and what it holds is lost." % (dev, what, on, dev)
+            continue
         said[dev] = "%s%s is%s now, and that is its only copy: it was mounted nowhere when the backup was made, so the backup has none of its files.  The restore erases it and makes it anew, EMPTY: its files are lost." % (dev, what, on)
     elif code == "fs_unrecognised":
         if mount == "/":

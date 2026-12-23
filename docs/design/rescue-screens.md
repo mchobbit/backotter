@@ -2050,7 +2050,8 @@ The codes come from two places.  bko-holt's are for `holt-json.md` (D12):
 - `only_copy` and `fs_unrecognised` (audit 2026-12-14 A27 and A18; list
   A, entry 4): plan problems, a filesystem whose files aren't in the
   backup.  `only_copy`: it was mounted nowhere when the backup was made,
-  and its only copy is on a disk this restore wipes.  `fs_unrecognised`:
+  or bko-backup's setup left it out (`by` `setup`, said so), and its only
+  copy is on a disk this restore wipes.  `fs_unrecognised`:
   bko-holt recognises nothing on it.  Fix: < It may be erased > or < It
   may come back empty >, which asks about that `dev` alone ("Erase its
   only copy?" or "Come back empty?", the focus on No, Esc no), naming the

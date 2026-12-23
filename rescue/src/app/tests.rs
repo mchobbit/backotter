@@ -3366,6 +3366,32 @@ fn a_pool_not_in_the_backup_comes_back_empty_on_a_yes() {
     assert_eq!(only_run(&t).accept_empty, t.app.accept_empty);
 }
 
+/// The same for what bko-backup's setup left out (`only_copy`, by `setup`):
+/// it says so, not that nothing had it mounted.
+#[test]
+fn what_setup_left_out_is_erased_only_on_a_yes() {
+    let mut t = disks_t("app-lovelace-stale-pool", false);
+    t.seen.borrow_mut().problems =
+        Some(r#"{"code": "only_copy", "text": "sdb2: its ntfs is on /dev/sdb2 right now", "dev": "sdb2", "target": "sdb", "type": "ntfs", "mount": "", "by": "setup"}"#);
+    let pass = b"two words".to_vec();
+    let serials = || Serials(vec!["F3A9C1".into(), "XK7HPL".into()]);
+    let mut ui = Shots::new(script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass.clone()]), P, P],
+        &[serials(), B(20), Reply::No, P, serials(), B(20), Reply::Yes],
+        &[P, serials(), P, Reply::Quit],
+    ]));
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let help = ui.flat("Problem: the plan has a problem", 0);
+    assert!(help.contains("< It may be erased >") && help.contains("Else stop here, and copy off what it holds."), "{help}");
+    let q = ui.flat("Erase its only copy?", 0);
+    assert!(q.contains("sdb2 (ntfs) was left out of the backup by bko-backup's setup, and what is on the WDC WD20EFRX-68EUZN0 (sdb) right now may be its only copy."), "{q}");
+    assert!(q.contains("sdb2 comes back EMPTY") && q.contains("Erase it and restore sdb2 empty?"), "{q}");
+    assert!(q.contains("< Yes, erase it >") && q.contains("Enter: No | Esc: no") && !q.contains("mounted nowhere"), "{q}");
+    assert_eq!(only_run(&t).accept_empty, ["sdb2"]);
+}
+
 /// The same for an old pool in a LUKS container on that disk
 /// (`zfs_stale_pool` with `container` and `container_at`, review-today
 /// P-5): the question says what the pool is in and where; a yes passes

@@ -27,8 +27,8 @@ const HEADERS: &[&str] = &["storage", "luks_headers"];
 ///
 /// What is only there while something left out is open (a mapping, an array,
 /// a volume, an imported pool) isn't in it, as it wasn't when setup dumped.
-/// What stays of it is marked `left_out`: load takes an EFI system partition
-/// for one its boot stage fills again, and says nothing, without the mark.
+/// What stays of it is marked `left_out`: by that load asks before it erases
+/// what it was (load/left_out.rs), and says what comes back empty.
 /// `storage.topology`, a text for people, stays the dump's.
 #[allow(clippy::too_many_lines, reason = "the layout, list by list")]
 pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
@@ -53,7 +53,13 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
         return l;
     }
     drop_from(&mut l, SOURCES, &mounted);
-    drop_from(&mut l, &["storage", "mounts"], &mounted);
+    // An older load asks about what it doesn't recognise by its mount.
+    let asks = |m: &Value| {
+        let dev = m.get_str("device");
+        devs.iter()
+            .any(|d| dev == Some(d.name.as_str()) && d.fstype.is_none() && !out.gone(d))
+    };
+    drop_from(&mut l, &["storage", "mounts"], &|m| mounted(m) && !asks(m));
     drop_from(&mut l, &["storage", "swaps"], &|s| {
         left(s.get_str("device"))
     });
@@ -132,9 +138,11 @@ pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
     );
     drop_from(&mut l, DATASETS, &of_pool);
     for d in each(&mut l, DATASETS) {
-        if d.get_str("mounted") == Some("yes") && d.get_str("name").is_some_and(|n| out.dataset(n))
-        {
-            d.put("mounted", "no");
+        if d.get_str("name").is_some_and(|n| out.dataset(n)) {
+            d.put("left_out", Value::from(true));
+            if d.get_str("mounted") == Some("yes") {
+                d.put("mounted", "no");
+            }
         }
     }
     if let Some(Value::Obj(cache)) = l.at_mut(&["storage", "zfs", "zpool_cache"]) {
@@ -359,6 +367,13 @@ mod tests {
             )
         };
         let array = stacked("md7", "/dev/md/old", r#""vda24", "vda25""#, "", "null");
+        let volume = stacked(
+            "dm-20",
+            "/dev/mapper/sys-data",
+            r#""vda3""#,
+            "",
+            &fs("ext4", "e-9"),
+        );
         let md7p1 =
             at(&part(1, DATA, &fs("ext4", "e-3"), ""), "/mnt/array").replace("vda1", "md7p1");
         vec![
@@ -557,6 +572,17 @@ mod tests {
                 pools: &[],
             },
             Kind {
+                what: "a file system on a volume of the system's group",
+                ids: vec![uuid("e-9")],
+                shut: vec![(DM, volume.clone())],
+                open: [
+                    vec![(DM, at(&volume, "/mnt/lv"))],
+                    mounted("dm-20", "/dev/mapper/sys-data", "ext4", "/mnt/lv").to_vec(),
+                ]
+                .concat(),
+                pools: &[],
+            },
+            Kind {
                 what: "a second EFI system partition",
                 ids: vec![uuid("ABCD-1234")],
                 shut: vec![(PARTS, esp.clone())],
@@ -628,21 +654,45 @@ mod tests {
             );
             let mut kept = stored(&shut, &setup);
             assert_eq!(stored(&open, &setup).pretty(), kept.pretty(), "{}", k.what);
-            let parts: Vec<String> = k
+            let left: Vec<String> = k
                 .shut
                 .iter()
-                .filter(|(at, _)| *at == PARTS && !pool)
+                .filter(|(at, _)| [PARTS, DM].contains(at) && !pool)
                 .filter_map(|(_, p)| Some(bko_holt::json::parse(p).ok()?.get_str("name")?.into()))
                 .collect();
-            assert_eq!(marked(&mut kept), parts, "{}", k.what);
+            assert_eq!(marked(&mut kept), left, "{}", k.what);
             assert_eq!(kept, shut, "{}", k.what);
             // What setup didn't leave out stays as the dump has it.
             assert_eq!(stored(&open, &NONE), open, "{}", k.what);
         }
     }
 
-    /// A dataset left out of a pool that stays: the pool and its other
-    /// datasets stay as the dump has them.
+    /// What bko-holt doesn't recognise keeps its mount in the layout (not as a
+    /// backup source): by that a load that doesn't know the mark asks.
+    #[test]
+    fn a_left_out_one_nothing_recognises_keeps_its_mount() {
+        let mac = part(21, DATA, "null", "");
+        let at_mac = "/run/media/m/Mac";
+        let left_out = [LeftOut {
+            id: LeftOutId::Partuuid("bc000000-0000-4000-8000-000000000021".into()),
+            path: None,
+        }];
+        let setup = Setup {
+            left_out: &left_out,
+            target_uuid: None,
+        };
+        let shut = with(&[(PARTS, mac.clone())], &[]);
+        let mut open = vec![(PARTS, at(&mac, at_mac))];
+        let [mount, source] = mounted("vda21", "/dev/vda21", "hfsplus", at_mac);
+        open.extend([mount.clone(), source]);
+        let mut kept = stored(&with(&open, &[]), &setup);
+        assert_eq!(marked(&mut kept), ["vda21"]);
+        assert_eq!(kept, with(&[(PARTS, mac), mount], &[]));
+        assert_eq!(marked(&mut stored(&shut, &setup)), ["vda21"]);
+    }
+
+    /// A dataset left out of a pool that stays is marked, with those under
+    /// it; the pool and its other datasets stay as the dump has them.
     #[test]
     fn a_dataset_of_a_kept_pool() {
         let left_out = [LeftOut {
@@ -661,6 +711,7 @@ mod tests {
                 imported("tank", "77"),
                 dataset("tank", "filesystem", "/tank", "yes"),
                 dataset("tank/big", "filesystem", "/tank/big", big),
+                dataset("tank/big/a", "filesystem", "/tank/big/a", big),
             ];
             items.extend(mounted("", "tank", "zfs", "/tank"));
             items
@@ -668,9 +719,16 @@ mod tests {
         let shut = with(&tank("no"), &["tank"]);
         let mut open = tank("yes");
         open.extend(mounted("", "tank/big", "zfs", "/tank/big"));
+        open.extend(mounted("", "tank/big/a", "zfs", "/tank/big/a"));
         let open = with(&open, &["tank"]);
         for l in [&shut, &open] {
-            assert_eq!(stored(l, &setup).pretty(), shut.pretty());
+            let mut kept = stored(l, &setup);
+            let sets = each(&mut kept, DATASETS);
+            assert_eq!(
+                sets.filter_map(unmark).collect::<Vec<_>>(),
+                ["tank/big", "tank/big/a"]
+            );
+            assert_eq!(kept.pretty(), shut.pretty());
             let p = plan(l, &setup).unwrap();
             let of_tank = p.entries.iter().filter(|e| e.path.starts_with("/tank"));
             assert_eq!(of_tank.map(|e| &e.path[..]).collect::<Vec<_>>(), ["/tank"]);
@@ -850,9 +908,18 @@ mod tests {
             "SYSTEM",
             &[dir("EFI", vec![file("bootmgfw.efi", "MZ")])],
         );
-        for (windows, uuid, fstype) in [
-            (disk(0x07, &ntfs()), "0123456789ABCDEF", "ntfs3"),
-            (disk(0xef, &esp), "ABCD-1234", "vfat"),
+        // Nothing bko-holt recognises: left out by its PARTUUID.
+        let mut mac = vec![0u8; 2048];
+        mac[1024..1026].copy_from_slice(b"H+");
+        let uuid = |u: &str| LeftOutId::Uuid(u.into());
+        for (windows, id, fstype) in [
+            (disk(0x07, &ntfs()), uuid("0123456789ABCDEF"), "ntfs3"),
+            (disk(0xef, &esp), uuid("ABCD-1234"), "vfat"),
+            (
+                disk(0xaf, &mac),
+                LeftOutId::Partuuid("5eed0002-01".into()),
+                "hfsplus",
+            ),
         ] {
             for file_manager in [
                 String::new(),
@@ -861,7 +928,7 @@ mod tests {
                 ),
             ] {
                 assert_eq!(
-                    asked(&windows, uuid, &file_manager),
+                    asked(&windows, &id, &file_manager),
                     ["sdb1"],
                     "{file_manager}"
                 );
@@ -870,10 +937,13 @@ mod tests {
     }
 
     /// The devices load asks about before it restores onto their own disks:
-    /// Linux on sda, WINDOWS on sdb, whose file system UUID setup left out,
-    /// with `FILE_MANAGER`'s mount when the run dumped.
-    fn asked(windows: &[u8], uuid: &str, file_manager: &str) -> Vec<String> {
+    /// Linux on sda, WINDOWS on sdb, which setup left out by ID, with
+    /// `FILE_MANAGER`'s mount when the run dumped.
+    fn asked(windows: &[u8], id: &LeftOutId, file_manager: &str) -> Vec<String> {
         let runner = || Box::new(FakeRunner::default());
+        let mut windows = windows.to_vec();
+        windows[440] = 2;
+        let windows = &windows[..];
         let linux = disk(0x83, &ext4());
         let two = |name: &str, a: &str, b: &str, mountinfo: &str| {
             let t = Tree::new(name);
@@ -887,7 +957,7 @@ mod tests {
             t
         };
         let left_out = [LeftOut {
-            id: LeftOutId::Uuid(uuid.into()),
+            id: id.clone(),
             path: None,
         }];
         let setup = Setup {

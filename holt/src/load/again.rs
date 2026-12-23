@@ -565,6 +565,68 @@ fn a_disk_back_under_another_name_keeps_its_mark() {
     assert!(resume().contains(r#""go_on":true"#), "{}", resume());
 }
 
+/// Whose copy a disk holds is still known once another disk was partitioned,
+/// or restored to, in the session: B isn't taken as done there, nor copied
+/// over A.  A goes on, and B once the disk is erased.
+#[test]
+fn another_disk_leaves_whose_copy_is_there() {
+    for (kind, far) in [("plain", false), ("far", true)] {
+        for restored in [false, true] {
+            let name = format!("again-second-{kind}{restored}");
+            let r = if far {
+                Rescue::array(&name, FAR)
+            } else {
+                Rescue::plain(&name)
+            };
+            r.ok(A, &CLOSE);
+            let marks = [
+                status::restore_started_marker(),
+                status::restore_done_marker(),
+            ];
+            let were = marks.clone().map(|m| r.s.read(&m).unwrap());
+            r.t.disk("vdc", "253:32", &[0; 512], 512)
+                .file("/sys/block/vdc/size", "33554432\n");
+            let mut o = opts(
+                B,
+                &["--erase", "/dev/vdc", "--only", "partition", "--commit"],
+            );
+            o.maps = vec![("vda".into(), "vdc".into())];
+            let _ = run_with(&r.lay, &o, &r.s, &o.stages(), &|_, _, _| Ok(Vec::new()));
+            assert!(!marks.iter().any(|m| r.s.exists(m)));
+            if restored {
+                for (m, was) in marks.iter().zip(were) {
+                    r.t.file(m, was.replace("target vda vdb", "target vda vdc"));
+                }
+            }
+            for a in [&CLOSE[..], &CLOSE[2..]] {
+                let (code, text, ran) = r.go(B, a);
+                assert_eq!(code, EXIT_PLAN_PROBLEMS, "{name} {a:?}: {text}");
+                assert!(
+                    text.contains("began on it is of snapshot 3a91f0c2, not b70d52e4"),
+                    "{name}: {text}"
+                );
+                assert!(!copied(&ran), "{name}: {ran:?}");
+            }
+            let v = r.status(B).1;
+            assert_eq!(
+                v.at(&["marks", "snapshot"]).and_then(Value::as_str),
+                Some(A),
+                "{name}"
+            );
+            assert_eq!(
+                v.at(&["resume", "go_on"]).and_then(Value::as_bool),
+                Some(false),
+                "{name}"
+            );
+            r.ok(A, &CLOSE[2..]);
+            assert_eq!(r.files(), "A", "{name}");
+            r.ok(B, &PARTITION);
+            r.ok(B, &CLOSE);
+            assert_eq!(r.files(), "B", "{name}");
+        }
+    }
+}
+
 /// B over a closed array that holds A's copy: nothing in the plan tells, as
 /// format is to run, and it reads done once the array is made again.
 /// Refused where the restore stage would begin; A's stays.  The ways on.
@@ -741,6 +803,14 @@ fn a_copy_that_wrote_nothing_is_no_snapshots() {
             let checked = ran.iter().any(|w| w.contains(" restore --help "));
             assert_eq!(checked, checks, "{ran:?}");
             assert_eq!(marks(&r), None, "{wrong} {json:?} {checks}");
+            // Nor by the disk's own mark, all that a run onto another disk
+            // leaves.
+            let started = status::restore_started_marker();
+            let was = r.s.read(&started).unwrap();
+            r.rm(&started);
+            let v = r.status(A).1;
+            assert!(v.at(&["marks", "snapshot"]).unwrap().is_null());
+            r.t.file(&started, was);
             r.ok(A, &close);
             assert_eq!(r.files(), "A");
         }

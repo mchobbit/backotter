@@ -1735,14 +1735,15 @@ fn run_core(
             ev.end(EXIT_PLAN_PROBLEMS, false, t0);
             return (EXIT_PLAN_PROBLEMS, out, err);
         }
-        let mut copy_mark = String::new();
-        // What it says until the copy has written something.
-        let mut no_copy = String::new();
+        // Whose copy the restore stage makes, and whose is there until that
+        // has written something.
+        let (mut snap, mut there): (Option<String>, Option<String>) = (None, None);
+        let copy_marks =
+            |of: Option<&str>| status::copy_begun_marks(layout, &p.mapping, &p.system, of, sys);
         if s == Stage::Restore {
-            let there = status::copied_snapshot(&p.mapping, sys);
-            no_copy = status::copy_mark_text(layout, &p.mapping, there.as_deref());
-            let (snap, unnamed) = status::copying(&p.mapping, &p.system, opts, sys);
-            copy_mark = status::copy_mark_text(layout, &p.mapping, snap.as_deref());
+            there = status::copied_snapshot(&p.mapping, &p.system, sys);
+            let unnamed;
+            (snap, unnamed) = status::copying(&p.mapping, &p.system, opts, sys);
             // Said here where the plan's notes didn't.
             let note = status::snapshot_note(&p.mapping, &p.system, &now, opts, sys);
             for x in note.map(|n| n.text).into_iter().chain(unnamed) {
@@ -1807,7 +1808,7 @@ fn run_core(
             let _ = std::fs::remove_file(sys.p(&status::keys_done_marker()));
             // The copy begins: not complete until the stage's end (J10).
             let _ = std::fs::remove_file(sys.p(&status::restore_done_marker()));
-            if let Err(e) = write_mark(sys, &status::restore_started_marker(), &copy_mark) {
+            if let Err(e) = write_records(sys, &copy_marks(snap.as_deref())) {
                 if opts.json {
                     log_line(&mut log, &format!("FAILED: {e}"));
                     ev.fail(
@@ -1834,8 +1835,10 @@ fn run_core(
             }
             // The disks are new again: no copy has begun on them, and
             // under --json no boot stage has run for them either.
+            for (m, _) in copy_marks(None) {
+                let _ = std::fs::remove_file(sys.p(&m));
+            }
             for m in [
-                status::restore_started_marker(),
                 status::restore_done_marker(),
                 status::opened_marker(),
                 status::keys_done_marker(),
@@ -1980,13 +1983,13 @@ fn run_core(
         // The restore's copy is its first archiver command but the check of
         // the archiver's options.  Where it wrote nothing (an ID the archiver
         // doesn't know, a repository it can't open), what is there isn't of
-        // the snapshot the mark names.
-        let mut copied = s != Stage::Restore || no_copy == copy_mark;
+        // the snapshot the marks name.
+        let mut copied = s != Stage::Restore || there == snap;
         for (i, c) in cmds.iter().enumerate() {
             // A stop is taken between commands.
             if ev.stop_asked() {
                 if !copied {
-                    nothing_copied(sys, &no_copy, &mut log);
+                    nothing_copied(sys, &copy_marks(there.as_deref()), &mut log);
                 }
                 return stopped(ev, &mut log, out, err);
             }
@@ -2096,7 +2099,7 @@ fn run_core(
                     ev.emit(done(f.facts.status, f.facts.signal));
                     log_line(&mut log, &format!("FAILED: {}", f.text));
                     if !copied {
-                        nothing_copied(sys, &no_copy, &mut log);
+                        nothing_copied(sys, &copy_marks(there.as_deref()), &mut log);
                     }
                     // Stopped: the archiver was interrupted, or the command
                     // that ran on after the stop failed; either way no
@@ -2269,7 +2272,9 @@ fn run_core(
             }
         }
         if s == Stage::Format {
-            let _ = std::fs::remove_file(sys.p(&status::restore_started_marker()));
+            for (m, _) in copy_marks(None) {
+                let _ = std::fs::remove_file(sys.p(&m));
+            }
         }
         // Read the disks back: the stage must show as done.  The restore's
         // by the tree alone: its row needs the mark written next (under
@@ -2401,8 +2406,9 @@ fn run_core(
         // restore has finished on the disks.
         if s == Stage::Restore {
             let finished = status::disk_marks(status::FINISHED, &p.mapping, &p.system, sys);
+            let done = status::copy_mark_text(layout, &p.mapping, snap.as_deref());
             let wrote = write_records(sys, &finished)
-                .and_then(|()| write_mark(sys, &status::restore_done_marker(), &copy_mark));
+                .and_then(|()| write_mark(sys, &status::restore_done_marker(), &done));
             if let Err(e) = wrote {
                 if opts.json {
                     log_line(&mut log, &format!("FAILED: {e}"));
@@ -3254,11 +3260,11 @@ fn unmount_format_leftovers(layout: &Layout, sys: &Sys, log: &mut Option<std::fs
     }
 }
 
-/// The restore stage ended before its copy wrote anything: restore.started
-/// has MARK, naming the snapshot it did before, if any.
-fn nothing_copied(sys: &Sys, mark: &str, log: &mut Option<std::fs::File>) {
+/// The restore stage ended before its copy wrote anything: its MARKS name
+/// the snapshot they did before, if any.
+fn nothing_copied(sys: &Sys, marks: &[(String, String)], log: &mut Option<std::fs::File>) {
     log_line(log, "nothing was copied");
-    let _ = write_mark(sys, &status::restore_started_marker(), mark);
+    let _ = write_records(sys, marks);
 }
 
 /// The partition stage's record of each table it wrote (`target::table_record`),

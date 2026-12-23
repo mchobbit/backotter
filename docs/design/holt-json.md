@@ -2561,6 +2561,10 @@ the rigs see nothing new.
   both before its first command (the disks are new again), and under
   `--json` `boot.done` too; a `format` stage that ended removes
   `restore.started` (what the copy was in is new).
+  `RUN_DIR/copied/HASH` for each target (HASH as in layload.md's
+  `unformatted/HASH`) is written and removed with it, and names the
+  snapshot on that disk: `restore.started` is the session's only one, and a
+  run onto another disk removes or replaces it (QA 3).
   The marks are written in text mode as well
   (in RAM), so a JSON run after a text run sees the truth.
 - `restore.done`, with the same text, is written where `boot.done` is:

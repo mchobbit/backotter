@@ -182,7 +182,9 @@ run is refused, `remake_after_restore`); `format` removes
 `restore.started` as it ends.  Both marks name the
 snapshot too, by the ID that `latest` was as the copy began: a later run
 with another `--snapshot` neither skips the copy as done nor copies over
-it, but is refused, saying which one is there; a copy that wrote nothing
+it, but is refused, saying which one is there, by the disk's own mark
+(`RUN_DIR/copied/HASH`) once a run onto another disk has removed or
+replaced `restore.started`; a copy that wrote nothing
 (a mistyped ID) is no snapshot's (holt-json.md, "The copy marks (J10)").
 A reboot clears these marks, and the rows decide as before (after one
 between `assemble` and `format`'s end, nothing tells what an md array gave

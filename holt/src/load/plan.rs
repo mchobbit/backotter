@@ -1101,7 +1101,7 @@ fn check_listed(
     // Nothing copied over another snapshot's copy, in text mode either, nor
     // made anew over a restore that finished, without --erase.
     let finished = super::status::any_marked(super::status::FINISHED, &mapping, &system, sys);
-    if !opts.json && (finished || super::status::copied_snapshot(&mapping, sys).is_some()) {
+    if !opts.json && (finished || super::status::copied_snapshot(&mapping, &system, sys).is_some()) {
         let would = would_run(layout, opts, sys, &system, &mapping, &built, || super::status::rows(given, opts, sys).0);
         problems.extend(super::status::snapshot_problems(&mapping, &system, &would, opts, sys));
         notes.extend(super::status::snapshot_note(&mapping, &system, &would, opts, sys));
@@ -1175,7 +1175,7 @@ pub(crate) fn keys_done_late(
             s,
             Stage::Plan | Stage::Status | Stage::Mount | Stage::Boot | Stage::Close
         )
-    }) && super::status::restore_complete(layout, mapping, opts, sys)
+    }) && super::status::restore_complete(layout, mapping, system, opts, sys)
         && !target::partition_runs(layout, opts, system, sys, mapping)
 }
 

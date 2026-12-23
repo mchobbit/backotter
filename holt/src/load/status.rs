@@ -197,6 +197,12 @@ pub(crate) const UNFORMATTED: &str = "unformatted";
 /// on them (`finished_problems`).
 pub(crate) const FINISHED: &str = "finished";
 
+/// `disk_marks` written as a copy begins, with the snapshot it is of
+/// (`SNAPSHOT_LINE`), and gone as restore.started is, but only from the
+/// disks made anew: that one is the session's last copy's alone, which may
+/// be onto other disks (`copied_onto`).
+const COPIED: &str = "copied";
+
 /// The mark WHAT on target T's disk: its file, named by a hash of the disk's
 /// size and kernel identity, as a disk that came loose may be back under
 /// another name (with neither serial nor WWID, its name is all that tells it
@@ -426,6 +432,24 @@ pub fn copy_mark_text(layout: &Layout, mapping: &target::Mapping, snap: Option<&
     snap.map_or_else(|| mark.clone(), |s| format!("{mark}{SNAPSHOT_LINE}{s}\n"))
 }
 
+/// What a copy of SNAP writes as it begins: restore.started, and each
+/// target's `COPIED`.
+pub(crate) fn copy_begun_marks(
+    layout: &Layout,
+    mapping: &target::Mapping,
+    system: &target::System,
+    snap: Option<&str>,
+    sys: &Sys,
+) -> Vec<(String, String)> {
+    let mut marks = disk_marks(COPIED, mapping, system, sys);
+    for (_, says) in &mut marks {
+        *says += &snap.map_or_else(String::new, |s| format!("{SNAPSHOT_LINE}{s}\n"));
+    }
+    let started = copy_mark_text(layout, mapping, snap);
+    marks.insert(0, (restore_started_marker(), started));
+    marks
+}
+
 /// Whether the copy mark at PATH is this layout's on these targets,
 /// whichever snapshot it names.
 pub(crate) fn copy_marked(
@@ -459,34 +483,60 @@ fn given_snapshot(opts: &Options, sys: &Sys) -> String {
     }
 }
 
-/// The snapshot this session's copy onto these targets is of
-/// (restore.started's), whatever layout's: each backup of a machine has a
-/// layout of its own.  None: no copy began on them, or its mark names none.
-pub(crate) fn copied_snapshot(mapping: &target::Mapping, sys: &Sys) -> Option<String> {
-    let begun = restore_started_on(sys);
-    let text = sys.read(&restore_started_marker())?;
+/// The snapshot this session's copy onto target TGT is of, whatever
+/// layout's: each backup of a machine has a layout of its own.  From
+/// restore.started, or from the disk's own mark where the session's last
+/// copy was onto others (`COPIED`).  None: no copy began on it, or its mark
+/// names none.
+fn copied_onto(tgt: &str, system: &target::System, sys: &Sys) -> Option<String> {
+    let text = if restore_started_on(sys).iter().any(|t| t == tgt) {
+        sys.read(&restore_started_marker())
+    } else {
+        sys.read(&disk_mark(COPIED, system.disk(tgt)?, sys).0)
+    }?;
     let snap = text.lines().find_map(|l| l.strip_prefix(SNAPSHOT_LINE))?;
-    let here = mapping.pairs.iter().any(|(_, t)| begun.contains(t));
-    here.then(|| snap.to_string())
+    Some(snap.to_string())
 }
 
-/// `copied_snapshot`, when OPTS restore another: a copy deletes nothing, so
-/// one over it would leave both backups' files there, and it isn't this
-/// one's either.  Without --repo OPTS name none.
+/// `copied_onto` of the first of these targets that has one.
+pub(crate) fn copied_snapshot(
+    mapping: &target::Mapping,
+    system: &target::System,
+    sys: &Sys,
+) -> Option<String> {
+    let mut targets = mapping.pairs.iter().map(|(_, t)| t);
+    targets.find_map(|t| copied_onto(t, system, sys))
+}
+
+/// `copied_onto` target TGT, when OPTS restore another: a copy deletes
+/// nothing, so one over it would leave both backups' files there, and it
+/// isn't this one's either.  Without --repo OPTS name none.
+fn other_onto(tgt: &str, system: &target::System, opts: &Options, sys: &Sys) -> Option<String> {
+    opts.repo.as_ref()?;
+    copied_onto(tgt, system, sys).filter(|s| snapid::same(s, opts, sys) == snapid::Same::No)
+}
+
+/// `other_onto` of the first of these targets that has one.
 pub(crate) fn other_snapshot(
     mapping: &target::Mapping,
+    system: &target::System,
     opts: &Options,
     sys: &Sys,
 ) -> Option<String> {
-    opts.repo.as_ref()?;
-    copied_snapshot(mapping, sys).filter(|s| snapid::same(s, opts, sys) == snapid::Same::No)
+    let mut targets = mapping.pairs.iter().map(|(_, t)| t);
+    targets.find_map(|t| other_onto(t, system, opts, sys))
 }
 
 /// `copied_snapshot`, when nothing says whether it is the one OPTS restore,
 /// for which it counts: what to say.
-fn unsure_snapshot(mapping: &target::Mapping, opts: &Options, sys: &Sys) -> Option<String> {
+fn unsure_snapshot(
+    mapping: &target::Mapping,
+    system: &target::System,
+    opts: &Options,
+    sys: &Sys,
+) -> Option<String> {
     opts.repo.as_ref()?;
-    let there = copied_snapshot(mapping, sys)?;
+    let there = copied_snapshot(mapping, system, sys)?;
     let snapid::Same::Unknown(why) = snapid::same(&there, opts, sys) else {
         return None;
     };
@@ -512,7 +562,7 @@ pub(crate) fn copying(
         return (None, None);
     }
     let named = snapid::named(opts, sys);
-    let why = match named.or_else(|why| copied_snapshot(mapping, sys).ok_or(why)) {
+    let why = match named.or_else(|why| copied_snapshot(mapping, system, sys).ok_or(why)) {
         Ok(snap) => return (Some(snap), None),
         Err(why) => why,
     };
@@ -563,11 +613,12 @@ fn restore_started_here(layout: &Layout, sys: &Sys) -> bool {
 pub(crate) fn restore_complete(
     layout: &Layout,
     mapping: &target::Mapping,
+    system: &target::System,
     opts: &Options,
     sys: &Sys,
 ) -> bool {
     copy_marked(&restore_done_marker(), layout, mapping, sys)
-        && other_snapshot(mapping, opts, sys).is_none()
+        && other_snapshot(mapping, system, opts, sys).is_none()
 }
 
 /// The file a container's temporary key is in (`KeyAsk`'s `temporary`: the
@@ -1122,7 +1173,7 @@ pub(crate) fn read_as<'a>(
     // it as done (audit meta-3, VM M2-T2).  Another snapshot's copy is
     // neither mode's.
     let marked = restored && (opts.json || copy_marks);
-    let other = marked.then(|| other_snapshot(&mapping, opts, sys));
+    let other = marked.then(|| other_snapshot(&mapping, &system, opts, sys));
     if let Some(snap) = other.flatten() {
         out.push((
             Stage::Restore,
@@ -1132,7 +1183,7 @@ pub(crate) fn read_as<'a>(
                 short_snapshot(&snap)
             ),
         ));
-    } else if opts.json && restored && !restore_complete(layout, &mapping, opts, sys) {
+    } else if opts.json && restored && !restore_complete(layout, &mapping, &system, opts, sys) {
         out.push((
             Stage::Restore,
             State::Partly,
@@ -1141,7 +1192,7 @@ pub(crate) fn read_as<'a>(
     } else if copy_marks
         && restored
         && copy_marked(&restore_started_marker(), layout, &mapping, sys)
-        && !restore_complete(layout, &mapping, opts, sys)
+        && !restore_complete(layout, &mapping, &system, opts, sys)
     {
         out.push((
             Stage::Restore,
@@ -1175,7 +1226,7 @@ pub(crate) fn read_as<'a>(
                 State::Unknown
             },
             if marked {
-                unsure_snapshot(&mapping, opts, sys).unwrap_or_default()
+                unsure_snapshot(&mapping, &system, opts, sys).unwrap_or_default()
             } else if restored {
                 String::new()
             } else {
@@ -1397,7 +1448,7 @@ fn restore_left_unfinished(
 ) -> bool {
     let mark = restore_mark_text(layout, mapping);
     let here = |path: String| sys.read(&path).is_some_and(|t| t == mark);
-    let complete = restore_complete(layout, mapping, opts, sys);
+    let complete = restore_complete(layout, mapping, system, opts, sys);
     let booted = sys.exists(&boot_marker())
         || rows
             .iter()
@@ -1648,16 +1699,12 @@ pub(crate) fn snapshot_problems(
     if !copies_over(would) {
         return Vec::new();
     }
-    let Some(snap) = other_snapshot(mapping, opts, sys) else {
-        return Vec::new();
-    };
-    let (of, given) = (short_snapshot(&snap), given_snapshot(opts, sys));
-    let begun = restore_started_on(sys);
     mapping
         .pairs
         .iter()
-        .filter(|(_, t)| begun.contains(t))
-        .map(|(src, tgt)| {
+        .filter_map(|(src, tgt)| Some((src, tgt, other_onto(tgt, system, opts, sys)?)))
+        .map(|(src, tgt, snap)| {
+            let (of, given) = (short_snapshot(&snap), given_snapshot(opts, sys));
             let path = system
                 .disk(tgt)
                 .map_or_else(|| format!("/dev/{tgt}"), target::TargetDisk::path);
@@ -1682,7 +1729,7 @@ pub(crate) fn snapshot_note(
     opts: &Options,
     sys: &Sys,
 ) -> Option<Note> {
-    let said = copies_over(would).then(|| unsure_snapshot(mapping, opts, sys))??;
+    let said = copies_over(would).then(|| unsure_snapshot(mapping, system, opts, sys))??;
     let text = format!(
         "WARNING: {said}, so this run takes it for that one; {}",
         erase_first(mapping, system)
@@ -1783,7 +1830,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         .collect();
     let booted = sys.exists(&boot_marker());
     let started = restore_started_here(layout, sys);
-    let complete = restore_complete(layout, &r.mapping, opts, sys);
+    let complete = restore_complete(layout, &r.mapping, &r.system, opts, sys);
     // This session's copy complete and its boot run (both marks; a
     // restore's start removes them): nothing is left but close, which
     // needs nothing opened, so Go on never opens (nor needs a key).
@@ -1835,7 +1882,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
         .set("restore_started", started)
         .set("restore_complete", complete)
         .set("boot", booted)
-        .set("snapshot", copied_snapshot(&r.mapping, sys));
+        .set("snapshot", copied_snapshot(&r.mapping, &r.system, sys));
     let targets: Vec<Value> = pairs
         .iter()
         .map(|(d, t)| {
@@ -1893,7 +1940,7 @@ fn status_doc(given: &Layout, opts: &Options, sys: &Sys) -> Value {
     // stage wrote, or an earlier restore's that open takes (never the old
     // system's own disk, J19), no temporary key lost, and nothing made anew
     // over this session's restore (J14), nor another snapshot copied over it.
-    if let Some(snap) = other_snapshot(&r.mapping, opts, sys) {
+    if let Some(snap) = other_snapshot(&r.mapping, &r.system, opts, sys) {
         why.insert(
             0,
             format!(

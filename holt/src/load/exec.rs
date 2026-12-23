@@ -2034,7 +2034,7 @@ fn run_core(
                 step(c, &mut log, sys, ev, &at)
             };
             if copy {
-                copied = ran.is_ok() || held.is_none() || held != treestate::of(&tree);
+                copied = ran.is_ok() || held.is_none_or(|h| !treestate::still(&tree, h));
             }
             let done = |status: Option<i32>, signal: Option<i32>| {
                 jsonout::event("cmd_done")

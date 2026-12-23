@@ -12,6 +12,18 @@ use std::path::Path;
 /// hash of each, in whatever order they are read.  None where part of it
 /// can't be read.
 pub(crate) fn of(top: &Path) -> Option<(u64, u64)> {
+    up_to(top, u64::MAX)
+}
+
+/// Whether the tree at TOP is still what `of` said, HELD.
+pub(crate) fn still(top: &Path, held: (u64, u64)) -> bool {
+    up_to(top, held.0) == Some(held)
+}
+
+/// `of`, but None as soon as there are more than MOST paths: a copy stopped
+/// part way can have written a whole system, and a stop isn't to wait while
+/// all of it is read.
+fn up_to(top: &Path, most: u64) -> Option<(u64, u64)> {
     let (mut n, mut sum) = (0, 0u64);
     let mut todo = vec![top.to_path_buf()];
     while let Some(p) = todo.pop() {
@@ -26,6 +38,9 @@ pub(crate) fn of(top: &Path) -> Option<(u64, u64)> {
         p.hash(&mut h);
         sum = sum.wrapping_add(h.finish());
         n += 1;
+        if n > most {
+            return None;
+        }
         if m.is_dir() {
             for e in std::fs::read_dir(&p).ok()? {
                 todo.push(e.ok()?.path());
@@ -37,7 +52,7 @@ pub(crate) fn of(top: &Path) -> Option<(u64, u64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::of;
+    use super::{of, still, up_to};
     use crate::testutil::Tree;
     use std::os::unix::fs::PermissionsExt;
 
@@ -53,7 +68,8 @@ mod tests {
         let mut was = now();
         assert_eq!(was.map(|w| w.0), Some(5));
         assert_eq!(std::fs::read(t.p("/mnt/etc/fstab")).unwrap(), b"one");
-        assert_eq!(now(), was);
+        assert!(still(&t.p("/mnt"), was.unwrap()));
+        assert_eq!(up_to(&t.p("/mnt"), 4), None);
         let private = || std::fs::Permissions::from_mode(0o700);
         let changes: [&dyn Fn() -> std::io::Result<()>; 6] = [
             &|| std::fs::write(t.p("/mnt/etc/fstab"), "two"),
@@ -67,7 +83,7 @@ mod tests {
             // Past the last change's tick of the kernel's clock.
             std::thread::sleep(std::time::Duration::from_millis(20));
             change().unwrap();
-            assert_ne!(now(), was, "{i}");
+            assert!(!still(&t.p("/mnt"), was.unwrap()), "{i}");
             was = now();
         }
     }

@@ -24,8 +24,11 @@ pub(crate) fn bad<T>(why: &str) -> Found<T> {
 }
 
 pub(crate) fn shell(all: &[(&str, &str)]) -> Found<Shell> {
-    let own = |(k, v): &(&str, &str)| ((*k).to_string(), (*v).to_string());
-    Found::Here(all.iter().map(own).collect())
+    let mut out = Shell::default();
+    for (k, v) in all {
+        out.set(k, (*v).into());
+    }
+    Found::Here(out)
 }
 
 pub(crate) fn cmdline(text: &str) -> Cmdline {
@@ -54,6 +57,7 @@ pub(crate) fn row(f: &mut Facts, text: &str) {
         size,
         id: w.get(4).map(ToString::to_string),
         line,
+        odd: None,
     });
 }
 
@@ -321,7 +325,8 @@ pub(crate) fn deb() -> Facts {
         &mut f,
         "boot/grub/grub.cfg boot/vmlinuz-6.1.0-57-amd64 boot/vmlinuz-6.1.0-58-amd64 \
          usr/lib/modules/6.1.0-57-amd64 usr/lib/modules/6.1.0-58-amd64 usr/sbin/mkinitramfs \
-         usr/share/initramfs-tools/hooks usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+         usr/share/initramfs-tools/hooks usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 \
+         var/lib/dpkg/info/initramfs-tools.md5sums",
     );
     below(&mut f, "boot", 320);
     f
@@ -434,6 +439,7 @@ pub(crate) fn ubuefi() -> Facts {
         "boot/grub/grub.cfg boot/vmlinuz-6.8.0-139-generic boot/vmlinuz-6.8.0-149-generic \
          usr/lib/modules/6.8.0-139-generic usr/lib/modules/6.8.0-149-generic \
          usr/sbin/mkinitramfs usr/share/initramfs-tools/hooks etc/multipath.conf \
+         var/lib/dpkg/info/initramfs-tools.md5sums \
          usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
     );
     below(&mut f, "boot/efi", 8);

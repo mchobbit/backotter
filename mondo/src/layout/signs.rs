@@ -2,15 +2,16 @@
 //! one.  No layout has any of these: a sign nobody looks at gives a plain disk
 //! where an encrypted one was.
 
-use super::conf::Shell;
+use super::conf::Cmdline;
 use super::facts::Facts;
 use super::fdisk::{Disk, PartKind};
 use super::grubcfg::GrubFacts;
 use super::mountlist::{MountRow, RowSize};
-use super::refuse::{bad_format, can_make, command_lines, needed};
+use super::refuse::{GRUB_LINES, bad_format, can_make, command_lines, needed, words};
 use super::{Found, fs, volumes};
 use crate::entry::show;
 use crate::report::Refusal;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Encryption, ZFS, btrfs and RAID, by every source that can be read.
@@ -171,7 +172,7 @@ impl<'a> Seen<'a> {
         for (pv, place) in &self.pvs {
             add(Weight::Own, pv, format!("in {place}"));
         }
-        for (what, c) in command_lines(facts) {
+        for (what, c) in self.command_lines() {
             for (k, v) in c.iter() {
                 let Some(v) = v else { continue };
                 let own = k == "root";
@@ -179,8 +180,8 @@ impl<'a> Seen<'a> {
                 add(weight, v, format!("as {k}= in {what}"));
             }
         }
-        let resume = facts.resume.here().and_then(|r| r.get("RESUME"));
-        if let Some(r) = resume {
+        let resume = facts.resume.here().into_iter();
+        for r in resume.flat_map(|r| r.every("RESUME")) {
             let place = "in /etc/initramfs-tools/conf.d/resume";
             add(Weight::Old, r, place.into());
         }
@@ -230,7 +231,23 @@ impl<'a> Seen<'a> {
         let stubs = facts.esps.iter().flat_map(|e| e.stubs.values());
         let files = facts.grub_cfg.values().chain(stubs);
         let files = files.filter_map(Found::here);
+        let files = files.chain(facts.unused.iter().map(|u| &u.words));
         files.flat_map(|g: &GrubFacts| &g.modules)
+    }
+
+    /// Every command line that the backup has, whether it was in force or not: with
+    /// those that a later line of the same file is over, and with the words in files
+    /// that can't be used.
+    fn command_lines(&self) -> Vec<(String, Cow<'a, Cmdline>)> {
+        let mut all = command_lines(self.facts);
+        for (file, set) in self.facts.grub_settings() {
+            let over = set.over.iter();
+            let over = over.filter(|(k, _)| GRUB_LINES.contains(&k.as_str()));
+            all.extend(over.map(|(k, v)| (format!("{k} in {file}"), Cow::Owned(words(v)))));
+        }
+        let unused = self.facts.unused.iter();
+        all.extend(unused.map(|u| (u.what.clone(), Cow::Borrowed(&u.words.cmdline))));
+        all
     }
 
     fn module(&self, names: &[&str]) -> Option<&String> {
@@ -238,7 +255,7 @@ impl<'a> Seen<'a> {
     }
 
     fn word(&self, is: impl Fn(&str, Option<&str>) -> bool) -> Option<(String, String)> {
-        command_lines(self.facts).into_iter().find_map(|(what, c)| {
+        self.command_lines().into_iter().find_map(|(what, c)| {
             let w = c.iter().find(|(k, v)| is(k, v.as_deref()))?;
             Some((what, w.0.clone()))
         })
@@ -265,6 +282,21 @@ impl<'a> Seen<'a> {
         facts.crypttab.here().is_some() || facts.mounts.here().is_some() && disks
     }
 
+    /// A file that says, or may say, that GRUB can open encrypted disks, and how: any
+    /// of those with GRUB's settings, whichever is read last.  What is over it can be in
+    /// an `if`, and of a file that can't be used only the name of the setting is sure.
+    fn grub_opens(&self) -> Option<(String, &'static str)> {
+        const KEY: &str = "GRUB_ENABLE_CRYPTODISK";
+        // A value that the shell has to work out can be `y`.
+        let yes = |v: &str| v == "y" || v.contains(['$', '`']);
+        let mut files = self.facts.grub_settings();
+        let set = files.find(|(_, s)| s.every(KEY).any(yes));
+        let mut unused = self.facts.unused.iter();
+        let odd = unused.find(|u| u.text.contains(KEY));
+        set.map(|(file, _)| (file, "GRUB_ENABLE_CRYPTODISK=y"))
+            .or_else(|| Some((odd?.what.clone(), "a line with GRUB_ENABLE_CRYPTODISK")))
+    }
+
     /// What says by itself that something is encrypted.
     fn luks(&self) -> Result<(), Refusal> {
         let facts = self.facts;
@@ -280,6 +312,11 @@ impl<'a> Seen<'a> {
         };
         if let Some((what, word)) = self.word(word) {
             return no("a disk", &format!("{word} in {what}"));
+        }
+        // LVM's `system.devices`, with another line that isn't understood.
+        let by_id = |k: &str, v: Option<&str>| k == "IDTYPE" && v == Some("crypt_uuid");
+        if let Some((what, _)) = self.word(by_id) {
+            return no("a disk", &format!("it is a crypt_uuid in {what}"));
         }
         if let Some(u) = self.uses.iter().find(|u| u.format.starts_with("crypto_")) {
             return no(&u.device, &u.format);
@@ -303,15 +340,11 @@ impl<'a> Seen<'a> {
         if let Some(m) = self.module(&["luks", "luks2", "cryptodisk"]) {
             return no("a disk", &format!("grub.cfg loads GRUB's module {m}"));
         }
-        let grub = facts.default_grub.here();
-        let key = "GRUB_ENABLE_CRYPTODISK";
-        let set = grub
-            .and_then(|g: &Shell| g.get(key))
-            .is_some_and(|v| v == "y");
-        if set && !self.none_encrypted() {
+        if let Some((file, line)) = self.grub_opens().filter(|_| !self.none_encrypted()) {
             let how = format!(
-                "{key}=y in /etc/default/grub, and the backup has neither /etc/crypttab nor the \
-                 log's lists of mounts and disks, which would say that nothing was"
+                "{line} in {}, and the backup has neither /etc/crypttab nor the log's lists of \
+                 mounts and disks, which would say that nothing was",
+                show(file.as_bytes())
             );
             return Err(luks("a disk", &how, false));
         }
@@ -585,4 +618,155 @@ fn harmless(name: &str) -> bool {
     ["loop", "docker-", "osprober-"]
         .iter()
         .any(|s| name.starts_with(s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::gather::{Backup, fixture};
+    use super::super::silent::without;
+    use super::super::{Small, facts};
+    use super::*;
+
+    const KEY: &str = "GRUB_ENABLE_CRYPTODISK";
+    const DROP_IN: &str = "etc/default/grub.d/x.cfg";
+
+    /// The backup GUEST with these files, each in place of its own.
+    fn with(guest: &str, files: &[(&str, &str)]) -> Backup {
+        let mut b = fixture::load(guest);
+        for (name, text) in files {
+            b.names.kept.insert((*name).into(), Some(1));
+            b.files.insert((*name).into(), Small::Bytes((*text).into()));
+        }
+        b
+    }
+
+    /// Without what would say that nothing was encrypted.
+    fn unsure(mut b: Backup) -> Backup {
+        without(&mut b, "missing log");
+        without(&mut b, "missing file etc/crypttab");
+        b
+    }
+
+    /// The text of B's refusal, or "".
+    fn refused(b: &Backup) -> String {
+        check(&facts::read(b)).map_or_else(
+            |e| {
+                assert_eq!(e.code, "luks", "{}", e.text);
+                e.text
+            },
+            |()| String::new(),
+        )
+    }
+
+    /// A line after it, in the same file or another, can be in an `if` that isn't true.
+    #[test]
+    fn grub_may_open_disks_if_any_line_says_so() {
+        let yes = format!("{KEY}=y\n");
+        let off = format!("if [ -e /no/such/file ]; then\n{KEY}=n\nfi\n");
+        let both = format!("{yes}{off}");
+        let twice = format!("{yes}{KEY}=n\n");
+        let main = "etc/default/grub";
+        for (files, by) in [
+            (&[(main, &yes[..]), (DROP_IN, &off)][..], main),
+            (&[(DROP_IN, &both)], DROP_IN),
+            (&[(main, &twice)], main),
+        ] {
+            let why = refused(&unsure(with("deb", files)));
+            assert!(why.contains(&format!("({KEY}=y in /{by}, and")), "{why}");
+            // With crypttab or the log it says nothing.
+            assert_eq!(refused(&with("deb", files)), "");
+        }
+        assert_eq!(refused(&unsure(with("deb", &[(DROP_IN, &off)]))), "");
+        // What the shell works out can be anything.
+        let how = format!("{KEY}=\"${{CRYPT:-y}}\"\n");
+        assert_ne!(refused(&unsure(with("deb", &[(DROP_IN, &how)]))), "");
+    }
+
+    #[test]
+    fn grub_may_open_disks_by_a_file_that_cannot_be_used() {
+        for line in [
+            format!("{KEY}=y \\\n"),
+            format!("[ -e /x ] && {KEY}=y\n"),
+            format!(": ${{{KEY}:=y}}\n"),
+            format!("GRUB_TIMEOUT=5 \\\n  {KEY}=y\n"),
+            format!("{KEY}=y\nGRUB_X=a\u{7}b\n"),
+        ] {
+            for file in [DROP_IN, "etc/default/grub"] {
+                let b = with("deb", &[(file, &line)]);
+                let why = refused(&unsure(b.clone()));
+                let want = format!("(a line with {KEY} in /{file}, and");
+                assert!(why.contains(&want), "{line}: {why}");
+                assert_eq!(refused(&b), "", "{line}");
+            }
+        }
+        // In a comment, or not there at all.
+        for line in [format!("# {KEY}=y\nGRUB_X=1 \\\n"), "GRUB_X=1 \\\n".into()] {
+            assert_eq!(refused(&unsure(with("deb", &[(DROP_IN, &line)]))), "");
+        }
+    }
+
+    /// One word of a command line is enough, with crypttab and the log there: Arch's
+    /// `encrypt` needs no crypttab.
+    #[test]
+    fn a_word_of_encryption_counts_wherever_it_is() {
+        let word = "cryptdevice=UUID=0a1b:root";
+        let line = |k: &str, v: &str| format!("GRUB_CMDLINE_LINUX{k}={v}\n");
+        let set = line("", &format!("\"quiet {word}\""));
+        let more = line("", "\"$GRUB_CMDLINE_LINUX splash\"");
+        let grub = "etc/default/grub";
+        let menu = "boot/grub/grub.cfg";
+        let entry = |line: &str| format!("menuentry 'a\u{7}' {{\n{line}\n}}\n");
+        let linux = entry(&format!("linux /vmlinuz root=/dev/vda3 {word}"));
+        for (file, text, what) in [
+            // The last line has it only by its variable.
+            (grub, format!("{set}{more}"), "cryptdevice"),
+            (DROP_IN, format!("{set}{more}"), "cryptdevice"),
+            // Lines that aren't understood.
+            (grub, set.replace("quiet ", "quiet \\\n "), "cryptdevice"),
+            (grub, set.replace("quiet ", "quiet\n"), "cryptdevice"),
+            (DROP_IN, format!("[ -e /x ] && {set}"), "cryptdevice"),
+            (DROP_IN, line("+", &format!("\" {word}\"")), "cryptdevice"),
+            (grub, format!("{set}GRUB_X=1 2\n"), "cryptdevice"),
+            (
+                "etc/kernel/cmdline",
+                format!("{word} \"quiet\n"),
+                "cryptdevice",
+            ),
+            (
+                "boot/loader/entries/a.conf",
+                format!("options {word}\ntitle \u{7}\n"),
+                "cryptdevice",
+            ),
+            (menu, linux, "cryptdevice"),
+            (menu, entry("insmod luks2"), "module luks2"),
+            (menu, entry("cryptomount -u 0a1b"), "module cryptodisk"),
+            (
+                "etc/initramfs-tools/conf.d/resume",
+                "RESUME=/dev/mapper/vda2_crypt x\n".into(),
+                "/dev/mapper/vda2_crypt",
+            ),
+            (
+                "etc/initramfs-tools/conf.d/resume",
+                "RESUME=/dev/mapper/vda2_crypt\nRESUME=none\n".into(),
+                "/dev/mapper/vda2_crypt",
+            ),
+            (
+                "etc/lvm/devices/system.devices",
+                "X=\u{7}\nIDTYPE=crypt_uuid IDNAME=CRYPT-LUKS2-0a DEVNAME=/dev/dm-0\n".into(),
+                "crypt_uuid",
+            ),
+        ] {
+            let why = refused(&with("deb", &[(file, &text)]));
+            assert!(why.contains(what), "{file}: {text}: {why:?}");
+        }
+        let mut b = fixture::load("deb");
+        b.log.cmdline = Found::Here(format!("root=/dev/vda3 {word} \"x\n").into());
+        assert!(refused(&b).contains("cryptdevice in the log's kernel command line"));
+        // Another system's entry is no sign, in such a file either.
+        let others = format!(
+            "menuentry 'a' {{\nlinux /vmlinuz root=/dev/vda3\n}}\n{}",
+            entry("cryptomount -u 0a1b")
+        );
+        assert_eq!(refused(&with("deb", &[(menu, &others)])), "");
+    }
 }

@@ -29,7 +29,7 @@ const MIB: u64 = 1 << 20;
 pub(super) const LOADERS_MAX: u64 = 16 * MIB;
 
 /// Names that are wanted for being there.
-pub(super) const THERE: [&str; 9] = [
+pub(super) const THERE: [&str; 15] = [
     "ostree",
     "etc/multipath.conf",
     "etc/zfs/zpool.cache",
@@ -37,9 +37,30 @@ pub(super) const THERE: [&str; 9] = [
     "usr/lib/dracut/dracut-init.sh",
     "usr/sbin/mkinitramfs",
     "usr/share/initramfs-tools/hooks",
+    DPKG[0],
+    DPKG[1],
     "usr/lib64/ld-linux-x86-64.so.2",
     "usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+    PROXMOX,
+    TRUENAS[0],
+    TRUENAS[1],
+    MX,
 ];
+
+/// That the package dracut or initramfs-tools is installed, by dpkg.  Its tool
+/// is in dracut-core or initramfs-tools-core, which stay when it goes.
+pub(super) const DPKG: [&str; 2] = [
+    "var/lib/dpkg/info/dracut.md5sums",
+    "var/lib/dpkg/info/initramfs-tools.md5sums",
+];
+
+/// What tells three systems that have Debian's name in os-release: `refuse`
+/// and `grade` ask for these.  Proxmox VE's own version tool, of its package
+/// pve-manager.
+pub(super) const PROXMOX: &str = "usr/bin/pveversion";
+/// `MARKS` in holt/src/truenas.rs.
+pub(super) const TRUENAS: [&str; 2] = ["data/freenas-v1.db", "usr/local/bin/truenas-grub.py"];
+pub(super) const MX: &str = "etc/mx-version";
 
 /// And for what is in them.
 pub(super) const SMALL: [&str; 14] = [
@@ -71,6 +92,15 @@ pub(super) fn key(name: &str) -> bool {
     keys.is_some_and(|k| !k.is_empty()) || one.contains(&name)
 }
 
+/// Of a file that GRUB's scripts run after `/etc/default/grub`, its name in
+/// `/etc/default/grub.d`.
+fn grub_drop_in(name: &str) -> Option<&str> {
+    let file = name.strip_prefix("etc/default/grub.d/")?;
+    file.strip_suffix(".cfg")
+        .is_some_and(|f| !f.contains('/'))
+        .then_some(file)
+}
+
 /// Whether the filter keeps NAME.
 pub fn wanted(name: &[u8]) -> bool {
     let below = |dir: &[u8]| name.strip_prefix(dir).is_some_and(|r| !r.is_empty());
@@ -83,6 +113,7 @@ pub fn wanted(name: &[u8]) -> bool {
         || child(b"usr/lib/modules/")
         || child(b"lib/modules/")
         || child(b"etc/lvm/backup/")
+        || std::str::from_utf8(name).is_ok_and(|n| grub_drop_in(n).is_some())
         || std::str::from_utf8(name)
             .is_ok_and(|n| key(n) || mark(n).is_some() || fscrypt(n).is_some())
         || THERE.iter().chain(&SMALL).any(|n| n.as_bytes() == name)
@@ -103,7 +134,8 @@ pub(super) fn small(name: &str) -> Option<u64> {
                 .iter()
                 .any(|n| file.eq_ignore_ascii_case(n))
         });
-    (entry || volumes || on_esp || SMALL.contains(&name)).then_some(MIB)
+    let grub = grub_drop_in(name).is_some();
+    (entry || volumes || on_esp || grub || SMALL.contains(&name)).then_some(MIB)
 }
 
 /// The ESP's mount point that NAME is below the `EFI/` of, and its path from

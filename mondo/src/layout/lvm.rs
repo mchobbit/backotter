@@ -206,6 +206,7 @@ fn walk(name: &str, cfg: &Value) -> Result<Vec<(String, String)>, String> {
     if lvs.len() > VOLUMES_MAX {
         return Err("it has too many volumes".into());
     }
+    let any_odd = lvs.iter().any(|(_, v)| odd_type(v).is_some());
     for (lv, v) in lvs {
         most += v.as_object().map_or(0, Vec::len);
         if most > SEGMENTS_MAX {
@@ -218,10 +219,14 @@ fn walk(name: &str, cfg: &Value) -> Result<Vec<(String, String)>, String> {
             return Err(format!("{lv}'s id is there twice"));
         }
         made(v, lv)?;
-        let extents = if let Some(kind) = odd_type(v) {
+        let kind = odd_type(v);
+        // The parts of a pool, a cache or a RAID volume are hidden, and it is
+        // what the group is refused for.
+        let part = any_odd && hidden(v);
+        let extents = if part || kind.is_some() {
             // Its flags and segments say things only LVM's own type knows, but
             // `vg_summary` adds up its extents too.
-            odd.push((lv.clone(), kind));
+            odd.extend(kind.map(|k| (lv.clone(), k)));
             let mut all = segments(v).map(|(_, s)| s.get("extent_count").and_then(Value::as_u64));
             all.try_fold(0u64, |sum, n| sum.checked_add(n.unwrap_or(0)))
                 .ok_or_else(|| format!("{lv} is too big"))?
@@ -306,7 +311,7 @@ fn odd_type(lv: &Value) -> Option<String> {
 /// The extents of a volume whose segments are linear or striped.
 fn volume(name: &str, lv: &Value, pvs: &BTreeMap<&str, u64>, extent: u64) -> Result<u64, String> {
     flags(lv, name, &["READ", "WRITE", "VISIBLE"])?;
-    if !(flag(lv, "READ") && flag(lv, "VISIBLE")) {
+    if hidden(lv) {
         return Err(format!("{name} is hidden: it is a part of another volume"));
     }
     let mut size = 0u64;
@@ -410,6 +415,10 @@ fn flags(v: &Value, of: &str, allowed: &[&str]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn hidden(lv: &Value) -> bool {
+    !(flag(lv, "READ") && flag(lv, "VISIBLE"))
 }
 
 fn flag(v: &Value, name: &str) -> bool {

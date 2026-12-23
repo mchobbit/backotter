@@ -326,3 +326,4 @@
 6 usr/lib64/ld-linux-x86-64.so.2
 147 usr/sbin/mkinitramfs
 123 usr/share/initramfs-tools/hooks
+158 var/lib/dpkg/info/initramfs-tools.md5sums

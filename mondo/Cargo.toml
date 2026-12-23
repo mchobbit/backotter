@@ -6,6 +6,9 @@ rust-version = "1.85"
 description = "Restore the files of a Mondo Rescue backup into a mounted tree"
 license = "GPL-3.0-or-later"
 publish = false
+# tests/model.rs is a module of the library's own tests (src/layout/mod.rs), so
+# the others are named below.  A test there makes sure that none is forgotten.
+autotests = false
 
 # No dependencies on purpose, as holt/'s: it builds offline with Debian's own
 # cargo, and every format it reads is parsed (and unit-tested) here.
@@ -18,6 +21,12 @@ path = "src/lib.rs"
 [[bin]]
 name = "bko-mondo"
 path = "src/main.rs"
+
+[[test]]
+name = "cli"
+
+[[test]]
+name = "real_media"
 
 [profile.release]
 lto = true

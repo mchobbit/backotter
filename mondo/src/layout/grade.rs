@@ -2,6 +2,7 @@
 //! the tests read the same file, `tests/matrix.tsv`.
 
 use super::make::{Words, Work};
+use super::names::MX;
 use super::{OpenKind, Whence};
 use crate::entry::show;
 use crate::json::{Obj, Value};
@@ -138,18 +139,39 @@ fn is_release(r: &Row, version: &str) -> bool {
     !own.contains('.') || next.is_some_and(|n| n.is_empty() || n.starts_with('.'))
 }
 
+/// The codenames of the releases that were proven and have one, by `ID` and
+/// `VERSION_ID`.  Another one, or none, isn't that release: one of the two lines
+/// is wrong, and which one can't be told.
+const CODENAMES: [(&str, &str, &str); 2] =
+    [("debian", "12", "bookworm"), ("ubuntu", "24.04", "noble")];
+
+/// The codename of the release VERSION of the system ID, if it was proven.
+fn codename_of(id: &str, version: &str) -> Option<&'static str> {
+    let of_it = |c: &&(&str, &str, &str)| {
+        let point = version.strip_prefix(c.1);
+        c.0 == id && point.is_some_and(|p| p.is_empty() || p.starts_with('.'))
+    };
+    CODENAMES.iter().find(of_it).map(|c| c.2)
+}
+
 /// The system as the grade goes by it.
 struct System<'a> {
     id: &'a str,
     major: &'a str,
     /// `VERSION_ID`.
     version: &'a str,
+    /// It is MX Linux, whose os-release is Debian's.
+    mx: bool,
 }
 
 /// The grade of the system S with DISKS, and its line on the page.  LOGGED:
 /// Mondo's log has the disks, as in every backup that was restored in a test.
 fn grade(s: &System<'_>, disks: &BTreeSet<&str>, logged: bool) -> (&'static str, String) {
-    let of_it = |r: &Row| r.id == s.id && (r.major == s.major || r.major == "*");
+    let of_it = |r: &Row| {
+        r.id == s.id
+            && (r.major == s.major || r.major == "*")
+            && r.system.starts_with("MX Linux") == s.mx
+    };
     let rows: Vec<Row> = matrix().filter(of_it).collect();
     let proven = rows.iter().filter(|r| r.grade == "proven");
     let nearest = proven
@@ -199,16 +221,40 @@ pub(super) fn plan(work: &mut Work<'_>) -> Value {
     let (id, major) = work.system;
     let version = facts.os_release.here().and_then(|o| o.get("VERSION_ID"));
     let version = version.map_or("", |v| v);
-    let system = System { id, major, version };
+    let codename = facts.os_release.here();
+    let codename = codename.and_then(|o| o.get("VERSION_CODENAME"));
+    let codename = codename.map(String::as_str).filter(|c| !c.is_empty());
+    let system = System {
+        id,
+        major,
+        version,
+        mx: facts.names.kept.contains_key(MX),
+    };
     let (name, line) = if facts.os_copy.is_some() {
         // It may be one that was made from the one that was tested.
         (
             "unsure",
             "It isn't sure which system this is, so nothing can be said of tests with it.".into(),
         )
+    } else if !system.mx && codename_of(id, version).is_some_and(|c| codename != Some(c)) {
+        let codename = codename.map_or("no codename".into(), |c| {
+            format!("the codename {}", show(c.as_bytes()))
+        });
+        let text = format!(
+            "Its os-release has the version {} with {codename}, which don't belong together, so \
+             nothing can be said of tests with it.",
+            show(version.as_bytes())
+        );
+        ("unsure", text)
     } else {
         let logged = facts.fdisk.here().is_some_and(|d| !d.is_empty());
-        grade(&system, &disks(work), logged)
+        let (name, line) = grade(&system, &disks(work), logged);
+        let own = if system.mx {
+            "This is MX Linux, though it calls itself Debian.  "
+        } else {
+            ""
+        };
+        (name, format!("{own}{line}"))
     };
     if name != "proven" {
         let mut tested: Vec<&str> = Vec::new();
@@ -335,11 +381,10 @@ mod tests {
             let version = Some(major).filter(|m| *m != "-");
             let taken = refuse::family(id, version, None).is_some();
             assert_eq!(taken, grade != "-", "{l:?}");
-            assert_eq!(
-                !taken,
-                expect == "os_unsupported" && guest != "kinoite44",
-                "{l:?}"
-            );
+            let names = ["kinoite44", "truenas25", "proxmox9", "proxmox9-mirror"];
+            // These call themselves Fedora or Debian, and are known by a file.
+            let other = names.contains(&guest);
+            assert_eq!(!taken || other, expect == "os_unsupported", "{l:?}");
         }
     }
 
@@ -391,6 +436,37 @@ mod tests {
         let os = here(&mut f.os_release);
         os.insert("ID".into(), id.into());
         os.insert("VERSION_ID".into(), version.into());
+        let own = codename_of(id, version).unwrap_or_default();
+        os.insert("VERSION_CODENAME".into(), own.into());
+    }
+
+    /// Ubuntu 26.04 whose `VERSION_ID` was damaged to 24.04 isn't the release
+    /// that was tested.
+    #[test]
+    fn a_version_with_the_codename_of_another_was_never_tested() {
+        for (fixture, codename) in [
+            (deb as fn() -> Facts, Some("trixie")),
+            (ubuefi, Some("resolute")),
+            (ubuefi, None),
+        ] {
+            let mut f = fixture();
+            assert_eq!(of(&f).0, "proven");
+            let os = here(&mut f.os_release);
+            os.remove("VERSION_CODENAME");
+            if let Some(c) = codename {
+                os.insert("VERSION_CODENAME".into(), c.into());
+            }
+            let (name, text) = of(&f);
+            assert_eq!(name, "unsure", "{codename:?}");
+            assert!(text.contains(codename.unwrap_or("no codename")), "{text}");
+            assert!(all_open(&made(&f, &[])).contains(&"system_unproven"));
+        }
+        // Each release that was proven is in the table, or has no codename.
+        for r in matrix().filter(|r| r.grade == "proven") {
+            let mut all = CODENAMES.iter();
+            let own = all.any(|c| c.0 == r.id && r.system.ends_with(&format!(" {}", c.1)));
+            assert!(own || r.id == "rocky", "{}", r.system);
+        }
     }
 
     #[test]
@@ -421,6 +497,24 @@ mod tests {
         here(&mut f.swaps).clear();
         f.resume = Found::Absent;
         assert_eq!(of(&f).0, "proven");
+    }
+
+    /// MX Linux has Debian's os-release and starts in another way.
+    #[test]
+    fn mx_linux_is_not_debian() {
+        let mut f = deb();
+        assert_eq!(of(&f).0, "proven");
+        f.names.kept.insert(MX.into(), Some(1));
+        for version in ["12", "13"] {
+            named(&mut f, "debian", version);
+            let (name, text) = of(&f);
+            assert_eq!(name, "modelled");
+            assert!(text.starts_with("This is MX Linux, though it calls itself Debian.  No "));
+        }
+        // And what is ever proven of MX says nothing about Debian.
+        let mx: Vec<Row> = matrix().filter(|r| r.system.contains("MX")).collect();
+        assert_eq!(mx.len(), 1);
+        assert_eq!((mx[0].id, mx[0].major), ("debian", "13"));
     }
 
     /// Each word that is found by looking, and not in a name.
@@ -623,6 +717,7 @@ mod tests {
             id: "nothing",
             major: "1",
             version: "1",
+            mx: false,
         };
         let (name, _) = grade(&none, &BTreeSet::new(), true);
         assert_eq!(name, "modelled");

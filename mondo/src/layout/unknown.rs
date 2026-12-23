@@ -40,7 +40,11 @@ struct Unknown {
 
 impl Unknown {
     fn add(&mut self, paths: impl IntoIterator<Item = String>, text: String) {
-        self.paths.extend(paths);
+        for p in paths {
+            if !self.paths.contains(&p) {
+                self.paths.push(p);
+            }
+        }
         self.texts.push(text);
     }
 }
@@ -90,14 +94,28 @@ fn files(work: &Work<'_>, section: &Value, out: &mut Unknown) {
         let text = format!("the name of the system's version, {key} ({why})");
         out.add(["/os/version_codename".into()], text);
     }
+    // Kali is taken without it; the others are told by it.
+    let key = "VERSION_ID";
+    if os.is_some_and(|o| !o.contains_key(key)) {
+        let why = lacks("/etc/os-release", &facts.os_release);
+        let text = format!("the system's version, {key} ({why})");
+        out.add(["/os/version_id".into()], text);
+    }
     let key = "GRUB_DISTRIBUTOR";
-    if facts
-        .default_grub
-        .here()
-        .is_none_or(|d| !d.contains_key(key))
-    {
-        let why = lacks("/etc/default/grub", &facts.default_grub);
+    let why = match (facts.grub_unread(key), facts.grub_setting(key)) {
+        (Some(file), _) => Some(format!("{} can't be used", show(file.as_bytes()))),
+        (None, None) => Some(lacks("/etc/default/grub", &facts.default_grub)),
+        (None, Some(_)) => None,
+    };
+    if let Some(why) = why {
         let text = format!("what GRUB's menu calls the system, {key} ({why})");
+        out.add(["/boot/grub/default_grub".into()], text);
+    }
+    // Without a line nothing was set; in such a file there is one, or can be.
+    let key = "GRUB_ENABLE_CRYPTODISK";
+    if let Some(file) = facts.grub_unread(key) {
+        let file = show(file.as_bytes());
+        let text = format!("whether GRUB can open encrypted disks, {key} ({file} can't be used)");
         out.add(["/boot/grub/default_grub".into()], text);
     }
     let menu = format!(
@@ -292,8 +310,9 @@ fn copies(facts: &Facts, section: &Value, out: &mut Unknown) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::gather::fixture;
     use super::super::testing::*;
-    use super::super::{Answers, make};
+    use super::super::{Answers, Small, facts, make};
     use super::*;
 
     /// The parts of the open point, and its paths.
@@ -320,6 +339,55 @@ mod tests {
         );
     }
 
+    /// A line that isn't understood takes a value away only if the file has it.
+    #[test]
+    fn a_setting_of_grubs_in_a_line_that_is_not_understood_is_told() {
+        const KEY: &str = "GRUB_ENABLE_CRYPTODISK";
+        let of = |main: &str, over: &str| {
+            let mut b = fixture::load("ubuefi");
+            for (name, text) in [
+                ("etc/default/grub", main),
+                ("etc/default/grub.d/x.cfg", over),
+            ] {
+                b.names.kept.insert(name.into(), Some(1));
+                b.files.insert(name.into(), Small::Bytes(text.into()));
+            }
+            let v = make::make(&facts::read(&b), &Answers::default()).unwrap();
+            let own = v.at(&["boot", "grub", "default_grub"]).unwrap().clone();
+            let all = v.arr_at(&["mondo", "open"]).iter();
+            let mut texts = all.filter(|o| o.get_str("code") == Some("not_known"));
+            let text = texts.next().and_then(|o| o.get_str("what"));
+            (own.compact(), text.unwrap_or_default().to_string())
+        };
+        let (main, over) = ("GRUB_DISTRIBUTOR=Mint\n", format!("{KEY}=y \\\n"));
+        let (own, text) = of(main, &over);
+        assert_eq!(own, r#"{"GRUB_DISTRIBUTOR":"Mint"}"#);
+        let want = "not known: whether GRUB can open encrypted disks, GRUB_ENABLE_CRYPTODISK \
+                    (/etc/default/grub.d/x.cfg can't be used)";
+        assert_eq!(text, want);
+        // Another setting of that file, or a comment, is no reason to drop it.
+        let main = format!("{main}{KEY}=y\n");
+        for over in [
+            "GRUB_TIMEOUT=5 \\\n".to_string(),
+            format!("#{KEY}=n\nGRUB_X=1 \\\n"),
+        ] {
+            let (own, text) = of(&main, &over);
+            assert_eq!(
+                own,
+                r#"{"GRUB_DISTRIBUTOR":"Mint","GRUB_ENABLE_CRYPTODISK":"y"}"#
+            );
+            assert_eq!(text, "");
+        }
+        // The first file itself; what is after it has the last word.
+        let odd = format!("{main}{KEY}=y \\\n");
+        assert!(of(&odd, "").1.contains("(/etc/default/grub can't be used)"));
+        let (own, text) = of(&odd, &format!("GRUB_DISTRIBUTOR=Mint\n{KEY}=n\n"));
+        assert_eq!(
+            (own.contains(r#""GRUB_ENABLE_CRYPTODISK":"n""#), &text[..]),
+            (true, "")
+        );
+    }
+
     #[test]
     fn a_whole_backup_lacks_nothing() {
         for f in [deb(), ubuefi(), rlvm()] {
@@ -338,6 +406,21 @@ mod tests {
         let what = "what GRUB's menu calls the system, GRUB_DISTRIBUTOR (/etc/default/grub \
                     doesn't say)";
         is(&f, what, &["/boot/grub/default_grub"]);
+        // A file that is read after it could have another one.
+        let mut f = ubuefi();
+        let own = shell(&[("GRUB_DISTRIBUTOR", "Mint")]);
+        f.grub_drop_ins = [("b.cfg".into(), own), ("a.cfg".into(), bad("damaged"))].into();
+        let what = "whether GRUB can open encrypted disks, GRUB_ENABLE_CRYPTODISK \
+                    (/etc/default/grub.d/a.cfg can't be used)";
+        is(&f, what, &["/boot/grub/default_grub"]);
+        f.grub_drop_ins.insert("c.cfg".into(), bad("damaged"));
+        let what = [
+            "what GRUB's menu calls the system, GRUB_DISTRIBUTOR (/etc/default/grub.d/c.cfg \
+             can't be used)",
+            &what.replace("a.cfg", "c.cfg"),
+        ];
+        let paths = vec!["/boot/grub/default_grub".to_string()];
+        assert_eq!(said(&f), (what.map(String::from).to_vec(), paths));
         let mut f = ubuefi();
         *f.grub_cfg.get_mut("/boot/grub/grub.cfg").unwrap() = bad("damaged");
         let (what, paths) = said(&f);
@@ -349,6 +432,13 @@ mod tests {
         let what = "the name of the system's version, VERSION_CODENAME (/etc/os-release \
                     doesn't say)";
         is(&f, what, &["/os/version_codename"]);
+        // All others are refused without it.
+        let mut f = deb();
+        here(&mut f.os_release).insert("ID".into(), "kali".into());
+        assert_eq!(said(&f).0, [""; 0]);
+        here(&mut f.os_release).remove("VERSION_ID");
+        let what = "the system's version, VERSION_ID (/etc/os-release doesn't say)";
+        is(&f, what, &["/os/version_id"]);
         // Without the file nothing was set; with it, something was.
         let mut f = deb();
         f.resume = Found::Absent;

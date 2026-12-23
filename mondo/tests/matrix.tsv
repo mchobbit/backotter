@@ -3,43 +3,46 @@
 # page from here (src/layout/grade.rs), and its tests hold this file to
 # bko-holt's SUPPORTED and to the fixtures.  Fields are parted by a tab.
 #
-# id, major  as in holt/src/osrel.rs; a system has a row for each guest
+# id, major  as in holt/src/osrel.rs; a system has a row for each guest.  MX Linux
+#            is debian there, and has a name of its own here
 # mondo      native, workaround or no: whether Mondo can make a backup there;
-#            unsettled: not known
+#            unsettled: not known.  debian13-hostile: Mindi stops at the quote in
+#            fstab's PARTLABEL= and asks for the device's name instead
 # disks      the guest's, by the words of grade.rs.  In a row that is proven those
 #            of its fixture.  In the others those of its dump in
 #            holt/tests/corpus, or as far as they are known where it has none;
 #            - where nobody looked, mostly as Mondo can't run there
 # stage      of the plan that the guest is restored or tested in
-# expect     what `layout` answers today: made, or the code of its refusal
-# mkfs       who made the guest's file systems: own (its installer or its own
-#            tools), build-host, or ? where nobody has looked.  Only own ones
-#            tell whether a guess is right
+# expect     what `layout` answers today: made, or the code of its refusal.
+#            tests/model.rs holds each row that has a dump to it
+# mkfs       who made the guest's file systems, by testvm/make-*.sh: own (its
+#            installer or its own tools), build-host, or ? where nobody has
+#            looked.  Only own ones tell whether a guess is right
 # grade      proven, records, modelled; - where `layout` refuses the system
 # fixture    the records of a proven one, in tests/fixtures/layout
 id	major	system	guest	mondo	disks	stage	expect	mkfs	grade	fixture
 debian	12	Debian 12	debian12	native	bios mbr ext4 swap	0	made	own	proven	deb
-debian	12	Debian 12	truenas25	no	uefi gpt vfat zfs	1	zfs	?	modelled	-
-debian	13	Debian 13	mx25	native	bios mbr ext2 ext4 swap	2	made	build-host	modelled	-
-debian	13	Debian 13	debian13-4kn	native	uefi gpt 4k ext4 vfat swap	2	made	?	modelled	-
-debian	13	Debian 13	debian13	native	bios mbr ext4 swap btrfs	3	btrfs	?	modelled	-
-debian	13	Debian 13	debian13-stack	native	uefi gpt several ext4 xfs vfat swap lvm luks md	5	luks	?	modelled	-
-debian	13	Debian 13	debian13-hostile	native	uefi gpt ext4 xfs vfat swap luks	4	luks	?	modelled	-
-debian	13	Debian 13	debian13-zfs	unsettled	bios mbr ext4 swap zfs	1	zfs	?	modelled	-
-debian	13	Debian 13	proxmox9	no	uefi gpt vfat zfs	1	zfs	?	modelled	-
-debian	13	Debian 13	proxmox9-mirror	no	uefi gpt several vfat zfs	1	zfs	?	modelled	-
+debian	12	Debian 12	truenas25	no	uefi gpt vfat zfs	1	os_unsupported	own	modelled	-
+debian	13	MX Linux 25	mx25	native	bios mbr ext2 ext4 swap	2	made	build-host	modelled	-
+debian	13	Debian 13	debian13-4kn	native	uefi gpt 4k ext4 vfat swap	2	made	build-host	modelled	-
+debian	13	Debian 13	debian13	native	bios mbr ext4 swap btrfs	3	btrfs	own	modelled	-
+debian	13	Debian 13	debian13-stack	native	uefi gpt several ext4 xfs vfat swap lvm luks md	5	luks	build-host	modelled	-
+debian	13	Debian 13	debian13-hostile	workaround	uefi gpt ext4 xfs vfat swap luks	4	luks	build-host	modelled	-
+debian	13	Debian 13	debian13-zfs	unsettled	bios mbr ext4 swap zfs	1	zfs	build-host	modelled	-
+debian	13	Debian 13	proxmox9	no	uefi gpt vfat zfs	1	os_unsupported	own	modelled	-
+debian	13	Debian 13	proxmox9-mirror	no	uefi gpt several vfat zfs	1	os_unsupported	own	modelled	-
 debian	14	Debian 14	debian14	native	uefi gpt vfat luks xfs btrfs zfs	4	luks	?	modelled	-
 ubuntu	24	Ubuntu 24.04	ubuntu24-uefi	native	uefi gpt vfat ext4	0	made	own	proven	ubuefi
-ubuntu	24	Ubuntu 24.04	ubuntu24-luks	native	uefi gpt ext4 vfat lvm luks	4	luks	?	modelled	-
-ubuntu	24	Ubuntu 24.04	ubuntu24	unsettled	bios mbr ext4 swap zfs	1	zfs	?	modelled	-
-ubuntu	26	Ubuntu 26.04	ubuntu26-uefi	native	uefi gpt ext4 vfat	2	made	?	modelled	-
-ubuntu	26	Ubuntu 26.04	ubuntu26-luks	native	uefi gpt ext4 vfat lvm luks	4	luks	?	modelled	-
+ubuntu	24	Ubuntu 24.04	ubuntu24-luks	native	uefi gpt ext4 vfat lvm luks	4	luks	own	modelled	-
+ubuntu	24	Ubuntu 24.04	ubuntu24	unsettled	bios mbr ext4 swap zfs	1	zfs	own	modelled	-
+ubuntu	26	Ubuntu 26.04	ubuntu26-uefi	native	uefi gpt ext4 vfat	2	made	own	modelled	-
+ubuntu	26	Ubuntu 26.04	ubuntu26-luks	native	uefi gpt ext4 vfat lvm luks	4	luks	own	modelled	-
 ubuntu	26	Ubuntu 26.04	lubuntu2604	native	luks ext4	4	luks	?	modelled	-
 ubuntu	26	Ubuntu 26.04	kubuntu2604	native	luks btrfs	4	luks	?	modelled	-
 ubuntu	26	Ubuntu 26.04	linuxlite82	native	luks ext4 swap	4	luks	?	modelled	-
-ubuntu	26	Ubuntu 26.04	ubuntu26-raid	native	uefi gpt several ext4 vfat swap lvm md	5	md	?	modelled	-
-ubuntu	26	Ubuntu 26.04	ubuntu26-zfs	unsettled	uefi gpt vfat swap zfs	1	zfs	?	modelled	-
-ubuntu	26	Ubuntu 26.04	ubuntu26-zfsmirror	unsettled	bios mbr several ext4 swap zfs luks md	1	zfs	?	modelled	-
+ubuntu	26	Ubuntu 26.04	ubuntu26-raid	native	uefi gpt several ext4 vfat swap lvm md	5	md	own	modelled	-
+ubuntu	26	Ubuntu 26.04	ubuntu26-zfs	unsettled	uefi gpt vfat swap zfs	1	zfs	own	modelled	-
+ubuntu	26	Ubuntu 26.04	ubuntu26-zfsmirror	unsettled	bios mbr several ext4 swap zfs luks md	1	zfs	own	modelled	-
 linuxmint	22	Linux Mint 22	mint22-ext4	native	bios mbr ext4	2	made	?	modelled	-
 linuxmint	22	Linux Mint 22	mint22	native	bios mbr ext4 swap f2fs	3	fs_unsupported	build-host	modelled	-
 zorin	18	Zorin OS 18	zorin18-ext4	native	bios mbr ext4	2	made	?	modelled	-
@@ -48,18 +51,18 @@ neon	24	KDE neon	neon24	native	uefi gpt ext4 vfat	2	made	build-host	modelled	-
 elementary	8	elementary OS 8	elementary8	native	uefi gpt ext4 vfat swap lvm	2	made	build-host	modelled	-
 elementary	8	elementary OS 8	elementary8-luks	native	uefi gpt ext4 vfat swap lvm luks	4	luks	build-host	modelled	-
 tuxedo	24	TUXEDO OS 24.04	tuxedo	native	uefi gpt vfat ext3 luks lvm ext4	4	luks	?	modelled	-
-devuan	6	Devuan 6	devuan6	native	bios mbr ext3 ext4 swap	2	made	?	modelled	-
-kali	*	Kali Linux	kali	native	uefi gpt ext4 vfat swap	2	made	?	modelled	-
+devuan	6	Devuan 6	devuan6	native	bios mbr ext3 ext4 swap	2	made	own	modelled	-
+kali	*	Kali Linux	kali	native	uefi gpt ext4 vfat swap	2	made	own	modelled	-
 rocky	10	Rocky Linux 10	rocky10-lvm	native	bios gpt xfs lvm swap	0	made	own	proven	rlvm
-rocky	10	Rocky Linux 10	rocky10	native	bios mbr xfs swap	2	made	?	modelled	-
-rocky	10	Rocky Linux 10	rocky10-raid5	native	bios mbr several xfs swap lvm md	5	md	?	modelled	-
-rocky	10	Rocky Linux 10	rocky10-thinlvm	native	thin	5	lvm_segment	?	modelled	-
+rocky	10	Rocky Linux 10	rocky10	native	bios mbr xfs swap	2	made	own	modelled	-
+rocky	10	Rocky Linux 10	rocky10-raid5	native	bios mbr several xfs swap lvm md	5	md	own	modelled	-
+rocky	10	Rocky Linux 10	rocky10-thinlvm	native	thin	5	lvm_segment	own	modelled	-
 almalinux	10	AlmaLinux 10	alma	native	luks lvm xfs	4	luks	?	modelled	-
 centos	10	CentOS Stream 10	centos	native	luks xfs	4	luks	?	modelled	-
-fedora	44	Fedora 44	fedora44	native	bios mbr ext4 swap btrfs	3	btrfs	?	modelled	-
-fedora	44	Fedora 44	fedora44-uefi	native	uefi gpt xfs vfat btrfs	3	btrfs	?	modelled	-
-fedora	44	Fedora 44	fedora44-raid	native	uefi gpt several xfs vfat btrfs md	5	btrfs	?	modelled	-
-fedora	44	Fedora 44	kinoite44	no	-	1	os_unsupported	?	modelled	-
+fedora	44	Fedora 44	fedora44	native	bios mbr ext4 swap btrfs	3	btrfs	own	modelled	-
+fedora	44	Fedora 44	fedora44-uefi	native	uefi gpt xfs vfat btrfs	3	btrfs	own	modelled	-
+fedora	44	Fedora 44	fedora44-raid	native	uefi gpt several xfs vfat btrfs md	5	btrfs	own	modelled	-
+fedora	44	Fedora 44	kinoite44	no	-	1	os_unsupported	own	modelled	-
 fedora	45	Fedora 45	-	native	-	4	made	?	modelled	-
 nobara	44	Nobara 44	-	native	luks lvm ext4	4	luks	?	modelled	-
 ultramarine	45	Ultramarine 45	ultramarine45	native	luks btrfs	4	luks	?	modelled	-

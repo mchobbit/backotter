@@ -5,8 +5,43 @@ use super::NotUnderstood;
 use super::tables::{bad, plain, rows};
 use std::collections::BTreeMap;
 
-/// `NAME=value`.
-pub type Shell = BTreeMap<String, String>;
+/// `NAME=value`: a map with the last value of each name, the one in force.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Shell {
+    last: BTreeMap<String, String>,
+    /// The values that a later line of the same file is over, in their order.  That
+    /// line can be in an `if`, and then nobody knows which was in force.
+    pub over: Vec<(String, String)>,
+}
+
+impl std::ops::Deref for Shell {
+    type Target = BTreeMap<String, String>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.last
+    }
+}
+
+impl std::ops::DerefMut for Shell {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.last
+    }
+}
+
+impl Shell {
+    /// NAME gets VALUE, over the one it has.
+    pub(super) fn set(&mut self, name: &str, value: String) {
+        let old = self.last.insert(name.into(), value);
+        self.over.extend(old.map(|v| (name.to_string(), v)));
+    }
+
+    /// Every value of NAME, the one in force first.
+    pub(super) fn every<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        let over = self.over.iter().filter(move |(n, _)| n == name);
+        let last = self.last.get(name).into_iter();
+        last.chain(over.map(|(_, v)| v)).map(String::as_str)
+    }
+}
 /// The words of a kernel command line, in their order.
 pub type Cmdline = Vec<(String, Option<String>)>;
 
@@ -133,12 +168,32 @@ pub fn mke2fs(text: &[u8]) -> Result<Mke2fs, NotUnderstood> {
 ///
 /// As `mondo`.
 pub fn shell(what: &str, text: &[u8]) -> Result<Shell, NotUnderstood> {
+    assignments(what, text, |_| false)
+}
+
+/// A file of `/etc/default/grub.d`, a script that those of GRUB run: Linux
+/// Mint's has `set -e`.  What has no name of GRUB's in it is its own business.
+///
+/// # Errors
+///
+/// As `mondo`.
+pub fn drop_in(what: &str, text: &[u8]) -> Result<Shell, NotUnderstood> {
+    assignments(what, text, |line| !line.contains("GRUB_"))
+}
+
+/// SKIP: a line that is no assignment and doesn't matter.
+fn assignments(
+    what: &str,
+    text: &[u8],
+    skip: impl Fn(&str) -> bool,
+) -> Result<Shell, NotUnderstood> {
     const GRUB: &str = "/etc/default/grub";
-    let mut out = Shell::new();
+    let mut out = Shell::default();
     for row in rows(what, text) {
         let (n, line) = row?;
         // The scripts of GRUB run this file; `systemd` and the like read theirs.
-        let bare = line.strip_prefix("export ").filter(|_| what == GRUB);
+        let bare = line.strip_prefix("export ");
+        let bare = bare.filter(|_| what.starts_with(GRUB));
         let bare = bare.map_or(line, str::trim_ascii_start);
         let pair = bare.split_once('=').filter(|(name, _)| {
             let ok = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
@@ -147,8 +202,11 @@ pub fn shell(what: &str, text: &[u8]) -> Result<Shell, NotUnderstood> {
                 && !name.starts_with(|c: char| c.is_ascii_digit())
         });
         let pair = pair.and_then(|(name, v)| Some((name, shell_value(v)?)));
-        let (name, value) = pair.ok_or_else(|| bad(what, n, line))?;
-        out.insert(name.into(), value);
+        match pair {
+            Some((name, value)) => out.set(name, value),
+            None if skip(line) => {}
+            None => return Err(bad(what, n, line)),
+        }
     }
     Ok(out)
 }
@@ -224,6 +282,63 @@ fn unquote(text: &str) -> String {
         }
     }
     out
+}
+
+/// TEXT as far as it is text: for a file that no parser can use, but which can
+/// still have a word that speaks of encryption.
+pub(super) fn legible(text: &[u8]) -> String {
+    let text = String::from_utf8_lossy(text);
+    text.replace(|c: char| c.is_control() && c != '\n', " ")
+}
+
+/// TEXT without the lines that are comments.
+pub(super) fn uncommented(text: &str) -> String {
+    let lines = text.lines().filter(|l| !l.trim_start().starts_with('#'));
+    lines.flat_map(|l| [l, "\n"]).collect()
+}
+
+/// WORD without the quotes around it, and without a backslash at the end of a line.
+fn bare_word(word: &str) -> Option<(String, Option<String>)> {
+    let trim = |w: &str| w.trim_matches(['"', '\'', '\\']).to_string();
+    let (k, v) = match word.split_once('=') {
+        Some((k, v)) => (trim(k), Some(trim(v))),
+        None => (trim(word), None),
+    };
+    (!k.is_empty()).then_some((k, v))
+}
+
+/// The words of TEXT, a `legible` command line.
+pub(super) fn bare_words(text: &str) -> Cmdline {
+    text.split_whitespace().filter_map(bare_word).collect()
+}
+
+/// The words of the kernel's command line in TEXT, a `legible` file of GRUB's
+/// settings, in whatever line and form they are there.
+pub(super) fn grub_words(text: &str) -> Cmdline {
+    const KEY: &str = "GRUB_CMDLINE_LINUX";
+    let mut all = Cmdline::new();
+    let mut lines = text.lines();
+    while let Some(l) = lines.next() {
+        let Some(at) = l.find(KEY) else { continue };
+        let mut value = l[at..].to_string();
+        // It goes on after a backslash, and until its quote ends.
+        let open = |v: &str| {
+            let odd = |q: char| v.matches(q).count() % 2 == 1;
+            v.trim_end().ends_with('\\') || odd('"') || odd('\'')
+        };
+        while open(&value) {
+            let Some(next) = lines.next() else { break };
+            value = format!("{} {next}", value.trim_end().trim_end_matches('\\'));
+        }
+        for w in value.split_whitespace() {
+            // `GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX`, `...LINUX+=`.
+            let set = w.contains(KEY).then(|| w.split_once('=')).flatten();
+            all.extend(bare_word(
+                set.map_or(w, |(_, v)| v.trim_matches(['"', '\''])),
+            ));
+        }
+    }
+    all
 }
 
 /// The kernel's own reading: words by white space, `"` around a value or
@@ -436,6 +551,22 @@ mod tests {
         assert_eq!((&all["A"][..], &all["D"][..], all.len()), ("b c", "e", 3));
         for bad in ["export", "export A", "export A=b c", "exportA B=c"] {
             assert!(shell(grub, bad.as_bytes()).is_err(), "{bad}");
+        }
+        // As Linux Mint's and kdump-tools' own.
+        let mint = b"#! /bin/sh\nset -e\n\n# the GRUB_NAME\nif true; then\n  \
+                     GRUB_DISTRIBUTOR=\"Ubuntu\"\nfi\n\
+                     GRUB_CMDLINE_LINUX=\"$GRUB_CMDLINE_LINUX a=b\"\n";
+        let own = drop_in(grub, mint).unwrap();
+        assert_eq!((&own["GRUB_DISTRIBUTOR"][..], own.len()), ("Ubuntu", 2));
+        assert_eq!(own["GRUB_CMDLINE_LINUX"], "$GRUB_CMDLINE_LINUX a=b");
+        assert!(shell(grub, mint).is_err());
+        for bad in [
+            "test x && GRUB_A=b",
+            "GRUB_A=b c",
+            "GRUB_A=\"b",
+            "GRUB_A =b",
+        ] {
+            assert!(drop_in(grub, bad.as_bytes()).is_err(), "{bad}");
         }
         let twice = shell("x", b"# c\n\nA=1\nA=2\n").unwrap();
         assert_eq!((&twice["A"][..], twice.len()), ("2", 1));

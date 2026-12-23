@@ -345,6 +345,7 @@
 94 boot/vmlinuz-6.1.0-57-amd64
 94 boot/vmlinuz-6.1.0-58-amd64
 92 etc/default/grub
+92 etc/default/grub.d/init-select.cfg
 92 etc/fstab
 92 etc/hostname
 92 etc/initramfs-tools/conf.d/resume
@@ -358,3 +359,4 @@
 72 usr/lib64/ld-linux-x86-64.so.2
 71 usr/sbin/mkinitramfs
 84 usr/share/initramfs-tools/hooks
+95 var/lib/dpkg/info/initramfs-tools.md5sums

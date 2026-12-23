@@ -55,6 +55,8 @@ pub struct Facts {
     pub os_copy: Option<String>,
     pub hostname: Found<String>,
     pub default_grub: Found<Shell>,
+    /// The files of `/etc/default/grub.d`, by their names there.
+    pub grub_drop_ins: BTreeMap<String, Found<Shell>>,
     /// `/etc/kernel/cmdline`.
     pub kernel_cmdline: Found<Cmdline>,
     pub selinux: Found<Shell>,
@@ -73,8 +75,22 @@ pub struct Facts {
     pub names: Names,
     /// Second copies that are there and can't be read, and why.
     pub unread: Vec<(String, String)>,
+    /// What can be read, but no parser can use it.
+    pub unused: Vec<Unused>,
 
     pub notes: Vec<Note>,
+}
+
+/// A file with a line that isn't understood.  Its words still count as signs of
+/// encryption, RAID and the like: only that line is odd, not all the others.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Unused {
+    /// `/etc/default/grub`, `the log's kernel command line`.
+    pub what: String,
+    /// Its lines, without the comments and what is no text.
+    pub text: String,
+    /// The words of a command line and the modules of GRUB's in it.
+    pub words: GrubFacts,
 }
 
 /// A line of `system.devices`.
@@ -107,7 +123,45 @@ pub struct EspFile {
     pub sha256: Option<String>,
 }
 
+const GRUB: &str = "/etc/default/grub";
+const GRUB_D: &str = "etc/default/grub.d/";
+
 impl Facts {
+    /// The settings of GRUB's scripts and where each is from: first those of
+    /// `/etc/default/grub`, then those that are over it, in the order in which they
+    /// are read.
+    pub(super) fn grub_settings(&self) -> impl DoubleEndedIterator<Item = (String, &Shell)> {
+        let main = self.default_grub.here();
+        let main = main.map(|s| (GRUB.to_string(), s));
+        let over = self.grub_drop_ins.iter();
+        let over = over.filter_map(|(n, s)| Some((format!("/{GRUB_D}{n}"), s.here()?)));
+        main.into_iter().chain(over)
+    }
+
+    /// The last of these files that can't be used, where it could have a KEY of
+    /// its own over the one that is known.
+    pub(super) fn grub_unread(&self, key: &str) -> Option<String> {
+        let over = self.grub_drop_ins.iter().rev();
+        let over = over.map(|(n, s)| (format!("/{GRUB_D}{n}"), s));
+        let main = std::iter::once((GRUB.to_string(), &self.default_grub));
+        let (file, bad) = over.chain(main).find_map(|(file, s)| match s {
+            Found::Here(s) => s.contains_key(key).then_some((file, false)),
+            Found::Bad(_) => {
+                let text = self.unused.iter().find(|u| u.what == file);
+                let has = text.is_none_or(|u| u.text.contains(key));
+                has.then_some((file, true))
+            }
+            Found::Absent => None,
+        })?;
+        bad.then_some(file)
+    }
+
+    /// What is in force of one of them, and the file that says so.
+    pub(super) fn grub_setting(&self, key: &str) -> Option<(String, &str)> {
+        let mut last = self.grub_settings().rev();
+        last.find_map(|(file, s)| Some((file, s.get(key)?.as_str())))
+    }
+
     /// Whether any part of Mondo's log can be used.
     pub(super) fn has_log(&self) -> bool {
         self.fdisk.here().is_some()
@@ -125,7 +179,7 @@ pub fn read(backup: &Backup) -> Facts {
     let log = &backup.log;
     let mut notes = backup.notes.clone();
     let (os_release, os_copy) = b.os_release();
-    Facts {
+    let mut facts = Facts {
         serial: backup.serial.clone(),
         made: backup.made.clone(),
         records_sha256: b.records_sha256(),
@@ -163,6 +217,9 @@ pub fn read(backup: &Backup) -> Facts {
         os_copy,
         hostname: b.hostname(),
         default_grub: b.shell("etc/default/grub"),
+        grub_drop_ins: b.below(GRUB_D, |name, t| {
+            conf::drop_in(&format!("/{GRUB_D}{name}"), t)
+        }),
         kernel_cmdline: b.file("etc/kernel/cmdline", |t| {
             conf::cmdline("/etc/kernel/cmdline", t)
         }),
@@ -181,8 +238,22 @@ pub fn read(backup: &Backup) -> Facts {
         esps: b.esps(),
         names: backup.names.clone(),
         unread: b.unread(),
+        unused: Vec::new(),
         notes,
-    }
+    };
+    facts.unused = b.unused(&facts);
+    facts
+}
+
+/// How the words of a file that can't be used are found.
+#[derive(Clone, Copy)]
+enum Kind {
+    /// GRUB's settings.
+    Settings,
+    /// The kernel's command line, or any file of `NAME=value`.
+    Words,
+    /// GRUB's own files and loader entries.
+    Grub,
 }
 
 struct Source<'a>(&'a Backup);
@@ -259,6 +330,65 @@ impl Source<'_> {
             out.extend(why.map(|w| (format!("/{path}"), w)));
         }
         out
+    }
+
+    /// Of the files and the part of the log that can have a word of encryption.
+    fn unused(&self, facts: &Facts) -> Vec<Unused> {
+        fn odd<T>(f: &Found<T>) -> bool {
+            matches!(f, Found::Bad(Bad::NotUnderstood(_)))
+        }
+        let words = |cmdline| GrubFacts {
+            cmdline,
+            ..GrubFacts::default()
+        };
+        let mut all = Vec::new();
+        let mut add = |what: &str, text: &[u8], kind: Kind| {
+            let whole = conf::legible(text);
+            let text = conf::uncommented(&whole);
+            let words = match kind {
+                Kind::Settings => words(conf::grub_words(&text)),
+                Kind::Words => words(conf::bare_words(&text)),
+                Kind::Grub => grubcfg::scan(what, whole.as_bytes()).unwrap_or_default(),
+            };
+            all.push(Unused {
+                what: what.into(),
+                text,
+                words,
+            });
+        };
+        if let (true, Found::Here(t)) = (odd(&facts.cmdline), &self.0.log.cmdline) {
+            add("the log's kernel command line", t, Kind::Words);
+        }
+        for (path, file) in &self.0.files {
+            let Small::Bytes(text) = file else { continue };
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let what = format!("/{path}");
+            let stub = || {
+                let mut esps = facts.esps.iter().filter(|e| what.starts_with(&e.mount));
+                let dir = path.rsplit('/').nth(1).unwrap_or_default();
+                esps.any(|e| e.stubs.get(dir).is_some_and(odd))
+            };
+            let kind = if what == GRUB && odd(&facts.default_grub)
+                || path.starts_with(GRUB_D) && facts.grub_drop_ins.get(name).is_some_and(odd)
+            {
+                Kind::Settings
+            } else if path == "etc/kernel/cmdline" && odd(&facts.kernel_cmdline)
+                || path == "etc/initramfs-tools/conf.d/resume" && odd(&facts.resume)
+                || path == "etc/lvm/devices/system.devices" && odd(&facts.lvm_devices)
+            {
+                Kind::Words
+            } else if facts.grub_cfg.get(&what).is_some_and(odd)
+                || path.starts_with("boot/loader/entries/")
+                    && facts.loader_entries.get(name).is_some_and(odd)
+                || name.eq_ignore_ascii_case("grub.cfg") && stub()
+            {
+                Kind::Grub
+            } else {
+                continue;
+            };
+            add(&what, text, kind);
+        }
+        all
     }
 
     /// Where `/etc/os-release` can't be read, or isn't there, the other must

@@ -4,6 +4,7 @@ use super::disks::ESP;
 use super::facts::{Esp, EspFile, Facts};
 use super::grubcfg::GrubFacts;
 use super::make::{Words, Work, efi_dir};
+use super::names::DPKG;
 use super::refs::Refs;
 use super::refuse::{self, Family};
 use super::{Found, NotUnderstood, Whence};
@@ -259,24 +260,23 @@ fn parts(work: &mut Work<'_>, ran: Option<&str>, whole: &[String]) {
 fn entries(work: &mut Work<'_>, whole: &[String]) {
     let facts = work.facts;
     let files = &facts.loader_entries;
-    let set = facts.default_grub.here();
-    let set = set.and_then(|d| d.get("GRUB_ENABLE_BLSCFG"));
+    let set = facts.grub_setting("GRUB_ENABLE_BLSCFG");
     let mut menus = facts.grub_cfg.values().filter_map(Found::here).peekable();
     // Red Hat's systems do it so, if nothing says otherwise.
     let usual = work.family == Family::RedHat && menus.peek().is_none();
     let why = if menus.any(|g| g.bls) {
-        "GRUB's menu is made of them, by grub.cfg"
-    } else if set.is_some_and(|v| v == "true") {
-        "GRUB's menu is made of them, by /etc/default/grub"
+        "GRUB's menu is made of them, by grub.cfg".into()
+    } else if let Some((file, "true")) = &set {
+        format!("GRUB's menu is made of them, by {}", show(file.as_bytes()))
     } else if usual {
-        "GRUB's menu is made of them on such a system"
+        "GRUB's menu is made of them on such a system".into()
     } else {
         return;
     };
     if files.is_empty() {
         let words = Words {
             what: "/boot/loader/entries has no files in the backup".into(),
-            why: why.into(),
+            why,
             risk: "the menu is empty then, and the system doesn't start: nothing in the restore \
                    makes them again"
                 .into(),
@@ -516,9 +516,11 @@ fn grub(work: &mut Work<'_>) -> Result<Value, Refusal> {
     }
     let mut keys = Obj::new();
     for key in ["GRUB_DISTRIBUTOR", "GRUB_ENABLE_CRYPTODISK"] {
-        let value = facts.default_grub.here().and_then(|d| d.get(key));
         // Between the words of a command a tab is as good as a space.
-        keys.put_some(key, value.map(|v| v.replace('\t', " ")));
+        let value = facts.grub_setting(key);
+        let value = value.filter(|_| facts.grub_unread(key).is_none());
+        let value = value.map(|(_, v)| v.replace('\t', " "));
+        keys.put_some(key, value);
     }
     work.marks
         .value("/boot/grub/dir".into(), Whence::File, "the names in /boot");
@@ -538,19 +540,31 @@ fn generator(work: &mut Work<'_>) -> Result<&'static str, Refusal> {
     };
     let dracut = any(&["usr/bin/dracut", "usr/lib/dracut/dracut-init.sh"]);
     let tools = any(&["usr/sbin/mkinitramfs", "usr/share/initramfs-tools/hooks"]);
+    // Ubuntu has had dracut since 25.10, with most of initramfs-tools beside it.
+    let debian = work.family == Family::Debian;
+    let package = match DPKG.map(|n| debian && any(&[n])) {
+        [true, false] if dracut => Some(DRACUT),
+        [false, true] if tools => Some(TOOLS),
+        _ => None,
+    };
+    let (dracut, tools) = (dracut || any(&DPKG[..1]), tools || any(&DPKG[1..]));
     // `load` runs its own family's, and there is no other in Red Hat's.
-    let tools = tools && work.family == Family::Debian;
-    let found = match (dracut, tools) {
+    let tools = tools && debian;
+    let found = package.or(match (dracut, tools) {
         (true, _) => Some(DRACUT),
         (false, true) => Some(TOOLS),
         (false, false) => None,
-    };
-    let usual = match work.family {
-        Family::Debian => TOOLS,
-        Family::RedHat => DRACUT,
-    };
+    });
+    let usual = if debian { TOOLS } else { DRACUT };
+    // Without dpkg's word the core of initramfs-tools may be all there is of it.
+    let sure = package.is_some() || !debian && found == Some(usual);
     let path = "/boot/initramfs/generator".to_string();
-    let (set, source) = ("boot.generator", "the names in /usr");
+    let source = if package.is_some() && dracut {
+        "the names in /usr and /var/lib/dpkg"
+    } else {
+        "the names in /usr"
+    };
+    let set = "boot.generator";
     if let Some(given) = work.asked.get(set) {
         let (own, other) = if given == DRACUT {
             (dracut, tools)
@@ -562,7 +576,7 @@ fn generator(work: &mut Work<'_>) -> Result<&'static str, Refusal> {
             return Err(Refusal::new(super::make::USAGE, text));
         }
         // Where both are installed neither is what the backup says.
-        let sure = found.filter(|f| dracut != tools && *f == usual);
+        let sure = found.filter(|_| sure);
         work.marks
             .answered(set, path, given, sure.map(|f| (f, source)));
         return Ok(if given == DRACUT { DRACUT } else { TOOLS });
@@ -572,12 +586,21 @@ fn generator(work: &mut Work<'_>) -> Result<&'static str, Refusal> {
         work.marks.need(set.into(), why, Some(usual.into()));
         return Ok(usual);
     };
-    if dracut != tools && found == usual {
+    if sure {
         work.marks.value(path, Whence::File, source);
         return Ok(found);
     }
     let why = if dracut && tools {
         format!("{DRACUT} and {TOOLS} are both installed")
+    } else if found == usual {
+        format!(
+            "of {found} the backup has only {}",
+            if any(&DPKG[1..]) {
+                "dpkg's list, and not its program"
+            } else {
+                "the program, and not dpkg's list"
+            }
+        )
     } else {
         format!("{usual} is usual on this system, but isn't installed")
     };
@@ -833,8 +856,25 @@ fn lost_shim(work: &mut Work<'_>, esp: &Esp, dir: &str) {
 }
 
 /// shim starts the GRUB beside it, and that one reads the `grub.cfg` there.
+///
+/// But the GRUB that Ubuntu signs has `EFI/ubuntu` built in, so that systems made
+/// from it can have a second `grub.cfg` there.  KDE neon always has: its
+/// installer copies it, and grub-install doesn't.  Of others that are made from
+/// Ubuntu only the directory tells that there was one; of the rest it is another
+/// system's, whose files may be gone for long.
 fn lost_grub(work: &mut Work<'_>, esp: &Esp, dir: &str) {
-    let need = ["grubx64.efi", "grub.cfg"].map(|n| format!("EFI/{dir}/{n}"));
+    const UBUNTU: &str = "EFI/ubuntu";
+    let mut need = vec![
+        format!("EFI/{dir}/grubx64.efi"),
+        format!("EFI/{dir}/grub.cfg"),
+    ];
+    let top = format!("{}/{UBUNTU}", refuse::slashless(&esp.mount));
+    let there = work.facts.names.kept.contains_key(&top) && from_ubuntu(work.facts)
+        || work.system.0 == "neon";
+    let copy = format!("{UBUNTU}/grub.cfg");
+    if !same(dir, "ubuntu") && there {
+        need.push(copy.clone());
+    }
     let gone: Vec<&str> = need
         .iter()
         .filter(|n| file(esp, n).is_none())
@@ -847,7 +887,7 @@ fn lost_grub(work: &mut Work<'_>, esp: &Esp, dir: &str) {
     };
     // What `load` does: grub-install on Debian's, and grub2-mkconfig alone on
     // Red Hat's.
-    let risk = match work.family {
+    let mut risk = match work.family {
         Family::Debian => format!(
             "the system doesn't start without {it}.  The last steps of the restore install GRUB \
              again, which should put {it} back: look for {it} before the first start"
@@ -857,6 +897,10 @@ fn lost_grub(work: &mut Work<'_>, esp: &Esp, dir: &str) {
              install the packages of GRUB and shim again before the first start"
         ),
     };
+    if need.len() > 2 && gone.contains(&&copy[..]) {
+        let more = format!(".  If {copy} isn't there then, copy EFI/{dir}/grub.cfg to it");
+        risk.push_str(&more);
+    }
     let words = Words {
         what: format!("{} {is} in the backup", gone.join(" and ")),
         why: "the firmware starts shim, which is there, and shim starts GRUB beside it".into(),
@@ -866,6 +910,18 @@ fn lost_grub(work: &mut Work<'_>, esp: &Esp, dir: &str) {
     let paths = vec!["/boot/esps".into()];
     work.marks
         .left_out("efi_grub", paths, (Whence::File, ESP_SOURCE), words);
+}
+
+/// Whether the system is Ubuntu, or made from it by its own word.
+fn from_ubuntu(facts: &Facts) -> bool {
+    let Some(os) = facts.os_release.here() else {
+        return false;
+    };
+    let is = |k: &str| {
+        let all = os.get(k).map_or("", |v| v).split_ascii_whitespace();
+        all.into_iter().any(|w| w == "ubuntu")
+    };
+    is("ID") || is("ID_LIKE") || os.contains_key("UBUNTU_CODENAME")
 }
 
 fn no_entry(work: &mut Work<'_>) {
@@ -1159,6 +1215,7 @@ mod tests {
     #[test]
     fn what_makes_the_initramfs() {
         let mut f = deb();
+        f.names.kept.remove(DPKG[1]);
         keep(&mut f, "usr/bin/dracut");
         let v = made(&f, &[]);
         assert_eq!(open(&v), ["ext_features", "generator"]);
@@ -1196,6 +1253,35 @@ mod tests {
         );
         keep(&mut f, "usr/bin/dracut");
         assert_eq!(open(&made(&f, &[])), ["ext_features", "generator"]);
+
+        // Ubuntu 26.04 has initramfs-tools-core beside dracut, and any system can
+        // have dracut-core: the package that uses it decides.
+        let mut f = deb();
+        f.names.kept.remove(DPKG[1]);
+        keep(&mut f, &format!("usr/bin/dracut {}", DPKG[0]));
+        let v = made(&f, &[]);
+        assert_eq!(
+            (got(&v).as_str(), open(&v)),
+            ("dracut", vec!["ext_features"])
+        );
+        // Its tool is lost.
+        f.names.kept.remove("usr/bin/dracut");
+        let v = made(&f, &[]);
+        assert_eq!(got(&v), "dracut");
+        assert_eq!(open(&v), ["ext_features", "generator"]);
+        let mut f = deb();
+        keep(&mut f, &format!("usr/bin/dracut {}", DPKG[1]));
+        let v = made(&f, &[]);
+        let want = ("initramfs-tools", vec!["ext_features"]);
+        assert_eq!((got(&v).as_str(), open(&v)), want);
+        keep(&mut f, DPKG[0]);
+        assert_eq!(open(&made(&f, &[])), ["ext_features", "generator"]);
+        // All of dracut is lost: the core of initramfs-tools proves nothing.
+        let mut f = deb();
+        f.names.kept.remove(DPKG[1]);
+        let v = made(&f, &[]);
+        assert_eq!(got(&v), "initramfs-tools");
+        assert_eq!(open(&v), ["ext_features", "generator"]);
 
         // Red Hat's `load` runs dracut alone, whatever else is there.
         let tools = &["boot.generator=initramfs-tools"];
@@ -1312,6 +1398,42 @@ mod tests {
         for name in ["mmx64.efi", "BOOTX64.CSV"] {
             assert!(!open(&made(&without(&[name]), &[])).contains(&"efi_grub"));
         }
+        // KDE neon has its own directory, and Ubuntu's for its GRUB.
+        let mut f = ubuefi();
+        for file in &mut f.esps[0].files {
+            file.path = file.path.replace("EFI/ubuntu", "EFI/neon");
+        }
+        f.esps[0].csv = [("neon".into(), f.esps[0].csv["ubuntu"].clone())].into();
+        assert!(!open(&made(&f, &[])).contains(&"efi_grub"));
+        let what = "EFI/ubuntu/grub.cfg isn't in the backup";
+        let mut neon = f.clone();
+        here(&mut neon.os_release).insert("ID".into(), "neon".into());
+        let v = made(&neon, &[]);
+        assert_eq!(said(&v, "efi_grub").0, what);
+        let end = "If EFI/ubuntu/grub.cfg isn't there then, copy EFI/neon/grub.cfg to it";
+        assert!(risk(&v, "efi_grub").ends_with(end));
+        // Of another one by the directory that is left.
+        f.names.kept.insert("boot/efi/EFI/ubuntu".into(), Some(1));
+        assert_eq!(said(&made(&f, &[]), "efi_grub").0, what);
+        // Debian's GRUB doesn't look there: another system left it.
+        let mut debian = f.clone();
+        let os = here(&mut debian.os_release);
+        os.remove("ID_LIKE");
+        os.remove("UBUNTU_CODENAME");
+        os.insert("ID".into(), "debian".into());
+        os.insert("VERSION_ID".into(), "13".into());
+        assert!(!all_open(&made(&debian, &[])).contains(&"efi_grub"));
+        for (key, value) in [("ID_LIKE", "debian ubuntu"), ("UBUNTU_CODENAME", "noble")] {
+            let mut of_it = debian.clone();
+            here(&mut of_it.os_release).insert(key.into(), value.into());
+            assert_eq!(said(&made(&of_it, &[]), "efi_grub").0, what, "{key}");
+        }
+        f.esps[0].files.push(EspFile {
+            path: "EFI/ubuntu/grub.cfg".into(),
+            size: None,
+            sha256: None,
+        });
+        assert!(!open(&made(&f, &[])).contains(&"efi_grub"));
         // GRUB alone has all in itself.
         let mut f = without(&["shimx64.efi", "grub.cfg", "mmx64.efi"]);
         f.esps[0].csv.clear();

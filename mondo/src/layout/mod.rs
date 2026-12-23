@@ -25,16 +25,19 @@ pub mod assemble;
 pub mod boot;
 #[cfg(test)]
 mod breaks;
-#[cfg(test)]
-mod corpus;
 pub mod disks;
 pub mod file;
 pub mod fs;
 pub mod grade;
 pub mod homes;
 #[cfg(test)]
+pub(crate) mod judge;
+#[cfg(test)]
 mod levels;
 pub mod make;
+#[cfg(test)]
+#[path = "../../tests/model.rs"]
+mod model;
 pub mod nolog;
 pub mod refs;
 pub mod refuse;

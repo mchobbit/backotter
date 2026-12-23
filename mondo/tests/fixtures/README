@@ -32,3 +32,6 @@ slices/x86_64.dat is slice 0 of the big file in a real backup (Mondo 3.2.2,
 a throwaway virtual machine).  slices/arm64.dat was written by slice0.c beside
 it, for a file of 100001 bytes with holes.  i386's and ia64's forms are put
 together in the tests.
+
+layout/ has real backups for `bko-mondo layout`, and mondo-test/ samples from
+Mondo's own tests; each has a README.

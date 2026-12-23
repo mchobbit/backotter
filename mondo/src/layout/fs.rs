@@ -510,6 +510,7 @@ fn uuids(work: &mut Work<'_>) -> Result<(), Refusal> {
             found(work, &name, u, "grub.cfg");
         }
     }
+    not_grubs(work);
     let left = without(work);
     for name in &left {
         let kind = work.contents[name].kind.clone();
@@ -559,6 +560,47 @@ fn uuids(work: &mut Work<'_>) -> Result<(), Refusal> {
             .guess("fs_uuid", paths, (Whence::Derived, MADE_UP), words);
     }
     twice(work)
+}
+
+/// The file system with `/boot` has a UUID that only the mountlist has, and
+/// GRUB's files look for one that nothing has.  Where fstab has a volume by its
+/// name nothing else would show that one of the two is wrong.
+fn not_grubs(work: &mut Work<'_>) {
+    let Some(name) = work.boot_device().map(ToString::to_string) else {
+        return;
+    };
+    let (kind, own) = {
+        let c = &work.contents[&name];
+        (c.kind.clone(), c.uuid.clone())
+    };
+    let set = format!("{}.fs-uuid", work.called(&name));
+    let facts = work.facts;
+    let same = |u: &str| u.eq_ignore_ascii_case(&own);
+    let named = refs::uuids(facts).iter().any(|(_, u)| same(u));
+    if own.is_empty() || named || work.asked.get(&set).is_some() {
+        return;
+    }
+    let all: BTreeMap<String, String> = refs::grub_uuids(facts)
+        .into_iter()
+        .filter_map(|(what, u)| Some((fs_uuid(&kind, &u)?, what)))
+        .filter(|(u, _)| !has(work, u) && !elsewhere(work, &name, u))
+        .collect();
+    let Some((other, what)) = all.first_key_value() else {
+        return;
+    };
+    let words = Words {
+        what: format!(
+            "the UUID of the file system on {}: {own}, by {MOUNTLIST}",
+            work.called(&name)
+        ),
+        why: format!("{what} looks for {other} there, which nothing has"),
+        risk: "what names the old one doesn't find it".into(),
+        change: vec![format!("{set}={other}")],
+        ..Words::default()
+    };
+    let path = format!("{}/content/uuid", work.path(&name));
+    work.marks
+        .guess("fs_uuid", vec![path], (Whence::Record, MOUNTLIST), words);
 }
 
 /// Whether fstab has UUID at another place than the one NAME was mounted at:
@@ -805,7 +847,8 @@ fn defaults(conf: Option<&Mke2fs>, kind: &str, bytes: u64, sector: u64) -> Defau
     let more = ["metadata_csum_seed", "orphan_file"];
     let all = EXT4_BASE.iter().chain(&more).filter(|f| on.contains(**f));
     let all: Vec<&'static str> = all.copied().collect();
-    if !sound(kind, &all) {
+    // None at all is no ext2 either: the file is cut off or damaged there.
+    if all.is_empty() || !sound(kind, &all) {
         return out;
     }
     let dropped = on.iter().filter(|f| known_ext(f).is_none());
@@ -1542,6 +1585,48 @@ mod tests {
         assert_eq!(open(&v), ["ext_features", "ext_inodes", "not_known"]);
     }
 
+    /// / with /boot in it, on a volume that fstab and the kernel's command line
+    /// have by its name: only GRUB's files look for its UUID.
+    #[test]
+    fn grub_looks_for_another_uuid_than_the_mountlist_has() {
+        let mut f = rlvm();
+        let root = here(&mut f.mountlist).iter().position(|r| r.mount == "/");
+        let boot = here(&mut f.mountlist)
+            .iter()
+            .position(|r| r.mount == "/boot");
+        here(&mut f.mountlist).remove(boot.unwrap());
+        here(&mut f.fstab).retain(|l| l.file != "/boot");
+        here(&mut f.mounts).retain(|m| m.target != "/boot");
+        let fstab = here(&mut f.fstab);
+        fstab.iter_mut().find(|l| l.file == "/").unwrap().spec =
+            "/dev/mapper/rl_rocky10--lvm-root".into();
+        let grub = |f: &mut Facts, uuid: &str| {
+            for g in f.grub_cfg.values_mut() {
+                here(g).fs_uuids = BTreeSet::from([uuid.to_string()]);
+            }
+        };
+        grub(&mut f, XROOT);
+        let sound = made(&f, &[]);
+        assert!(!all_open(&sound).contains(&"fs_uuid"));
+        // The same of a machine whose GRUB nothing is known of.
+        let mut none = f.clone();
+        none.grub_cfg.clear();
+        assert!(!all_open(&made(&none, &[])).contains(&"fs_uuid"));
+
+        let other = XROOT.replace(&XROOT[..2], "00");
+        let root = root.unwrap() - usize::from(boot < root);
+        here(&mut f.mountlist)[root].id = Some(other.clone());
+        let v = made(&f, &[]);
+        let mut all = v.arr_at(&["mondo", "open"]).iter();
+        let o = all.find(|o| o.get_str("code") == Some("fs_uuid")).unwrap();
+        assert!(o.get_str("what").unwrap().contains(&other));
+        assert!(o.get_str("why").unwrap().contains(XROOT));
+        let change = o.arr_at(&["change"])[0].as_str().unwrap().to_string();
+        let fixed = made(&f, &[&change]);
+        assert!(!all_open(&fixed).contains(&"fs_uuid"));
+        assert!(fixed.compact().contains(XROOT));
+    }
+
     #[test]
     fn answers_for_a_uuid_have_the_form_of_their_type() {
         let f = ubuefi();
@@ -1792,11 +1877,12 @@ mod tests {
             let d = defaults(Some(&conf), "ext4", 1 << 30, sector);
             assert_eq!(d.block_size, block);
         }
-        let list = |all: &str| {
+        let of = |kind: &str, all: &str| {
             let mut c = Mke2fs::default();
             c.defaults.insert("base_features".into(), all.into());
-            defaults(Some(&c), "ext4", 1 << 30, 512)
+            defaults(Some(&c), kind, 1 << 30, 512)
         };
+        let list = |all: &str| of("ext4", all);
         let good = "has_journal,extent,sparse_super,filetype";
         assert!(list(good).from_file);
         for more in ["64bit", "metadata_csum", "resize_inode"] {
@@ -1811,6 +1897,9 @@ mod tests {
             assert!(!d.from_file, "{bad}");
             assert_eq!(d.features, usual("ext4"));
         }
+        // Cut off in its first word, which leaves nothing: ext2 has to have none.
+        let d = of("ext2", "sp");
+        assert_eq!((d.from_file, d.features), (false, usual("ext2")));
         for kind in ["ext2", "ext3", "ext4"] {
             assert!(sound(kind, &usual(kind)), "{kind}");
         }

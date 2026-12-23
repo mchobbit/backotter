@@ -1035,11 +1035,18 @@ fn unmounted(work: &mut Work<'_>, fstab: &[Value]) {
         );
     }
     if facts.mounts.here().is_none() && facts.df.here().is_none() {
+        let listed = facts.fdisk.here().is_some() || facts.partitions.here().is_some();
+        let disks = if listed {
+            ""
+        } else {
+            "whether the machine had more disks, and "
+        };
         open(
             NO_RECORD,
-            "not known: whether something was mounted that /etc/fstab doesn't have, by hand, \
-             from a ZFS pool or from an encrypted disk"
-                .into(),
+            format!(
+                "not known: {disks}whether something was mounted that /etc/fstab doesn't have, by \
+                 hand, from a ZFS pool or from an encrypted disk"
+            ),
             "Mondo's log, which has it, is missing or can't be used",
             format!(
                 "its files go into the file system above it, and aren't encrypted there; {halfway}"
@@ -1582,6 +1589,9 @@ mod tests {
             what.starts_with("not known: whether something was mounted"),
             "{what}"
         );
+        let (what, ..) = point(&made(&no_log(f.clone()), &[]));
+        let want = "not known: whether the machine had more disks, and whether something was";
+        assert!(what.starts_with(want), "{what}");
         assert_eq!(level, "stop");
 
         // A tag in the wrong case is none, to `mount` too.

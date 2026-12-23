@@ -94,7 +94,7 @@ pub(super) fn disk(
         wanted.sort_by_key(|w| w.number);
     }
     let parts = place(work, &wanted, name, &path, (gpt, sector))?;
-    let bytes = size(work, d, name, &path, (sector, &parts))?;
+    let bytes = size(work, d, name, &path, (sector, gpt, &parts))?;
     if !gpt && bytes / sector > u64::from(u32::MAX) {
         return Err(needs_log(&format!("the disk {name} is too big for an MBR")));
     }
@@ -219,7 +219,7 @@ fn wanted(facts: &Facts, name: &str, uefi: bool, gpt: bool, boot: bool) -> Vec<W
             // The page with the header isn't in /proc/swaps' size.
             RowSize::Kib(k) if r.swap_size() => k.saturating_add(4),
             RowSize::Kib(k) => k,
-            RowSize::Lvm | RowSize::Raid => 0,
+            RowSize::Lvm | RowSize::Raid | RowSize::Unknown => 0,
         };
         let from = (used && kib > 0).then_some((Whence::Record, MOUNTLIST));
         all.entry(number).or_insert(Wanted {
@@ -362,7 +362,7 @@ fn size(
     d: Option<&fdisk::Disk>,
     name: &str,
     path: &str,
-    (sector, parts): (u64, &[Part]),
+    (sector, gpt, parts): (u64, bool, &[Part]),
 ) -> Result<u64, Refusal> {
     let path = format!("{path}/size_bytes");
     let proc = disks::kib_of(work.facts, name).and_then(|k| k.checked_mul(1024));
@@ -388,9 +388,12 @@ fn size(
         .iter()
         .map(|p| p.start.saturating_add(p.sectors))
         .max();
-    // 1 MiB more: GPT's second copy goes there.
-    let end = end.unwrap_or(0).checked_next_multiple_of(MIB / sector);
-    let bytes = end.and_then(|e| e.checked_mul(sector)?.checked_add(MIB));
+    // Not a sector more: `load` refuses a disk that is smaller than this, and
+    // the old one itself must do.  GPT has a second copy at the end, of 128
+    // entries and a header.
+    let copy = if gpt { 128 * 128 / sector + 1 } else { 0 };
+    let end = end.unwrap_or(0).checked_add(copy);
+    let bytes = end.and_then(|e| e.checked_mul(sector));
     bytes.ok_or_else(|| needs_log(&format!("the sizes on {name} are too big for any disk")))
 }
 
@@ -572,7 +575,7 @@ pub(super) fn guesses(work: &mut Work<'_>) {
             ),
             "disk_size" => (
                 format!("the size of the disk, just what the partitions need: {used}"),
-                "a disk that would do may be refused as too small, or one too small taken",
+                "a disk may be taken that is too small for something that no record has",
             ),
             "sector_size" => (
                 format!("512-byte sectors on {on}"),
@@ -663,10 +666,20 @@ mod tests {
         let starts = all.iter().find(|o| o.get_str("code") == Some("starts"));
         let what = starts.unwrap().get_str("what").unwrap();
         assert!(what.contains("size of the swap vda2 may be one"), "{what}");
-        // Room for GPT's copy, and a whole number of MiB.
-        let bytes = at(&v, "/storage/disks/0/size_bytes").as_u64().unwrap();
-        let (_, start, sectors, _) = part(&v, 2);
-        assert!(bytes >= (start + sectors) * 512 + (1 << 20));
+    }
+
+    #[test]
+    fn the_old_disk_is_never_too_small() {
+        // Its size is what the partitions need, and with GPT 33 sectors more:
+        // many an installer leaves nothing behind the last one.
+        for (f, copy) in [(deb(), 0), (ubuefi(), 33), (rlvm(), 33)] {
+            let v = made(&no_log(f.clone()), &[]);
+            let parts = at(&v, "/storage/disks/0/partitions").as_array().unwrap();
+            let (_, start, sectors, _) = part(&v, parts.len() - 1);
+            let size = |v: &Value| at(v, "/storage/disks/0/size_bytes").as_u64().unwrap();
+            assert_eq!(size(&v), (start + sectors + copy) * 512);
+            assert!(size(&v) <= size(&made(&f, &[])));
+        }
     }
 
     #[test]

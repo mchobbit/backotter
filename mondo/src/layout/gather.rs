@@ -280,6 +280,11 @@ pub(crate) mod fixture {
         std::fs::read(dir(name).join("log")).unwrap()
     }
 
+    /// The real backup NAME: `deb`, `ubuefi`, `rlvm` or a test guest's.
+    pub(crate) fn load(name: &str) -> Backup {
+        read(&dir(name))
+    }
+
     /// TEXT cut short, with bits turned over, and with lines lost, doubled
     /// and swapped.  Some hundred of each: every place in a short text.
     pub(crate) fn damaged(text: &[u8], mut f: impl FnMut(Vec<u8>)) {
@@ -302,9 +307,9 @@ pub(crate) mod fixture {
         }
     }
 
-    /// `deb`, `ubuefi` or `rlvm`.
-    pub(crate) fn load(name: &str) -> Backup {
-        let dir = dir(name);
+    /// The backup whose fixture is in DIR: one of the three, one that
+    /// tests/model/make.py wrote, or a new real one.
+    pub(crate) fn read(dir: &Path) -> Backup {
         let split = |file: &str| -> Vec<(String, String)> {
             let text = text(&dir.join(file));
             let pair = |l: &str| l.split_once(' ').map(|(a, b)| (a.to_owned(), b.to_owned()));
@@ -315,7 +320,7 @@ pub(crate) mod fixture {
         let mut b = Backup {
             serial: Some(text(&dir.join("serial")).trim().to_owned()),
             records: LAYOUT_RECORDS.map(record).into(),
-            log: logfile::read(&mut log(name).as_slice()).unwrap(),
+            log: logfile::read(&mut std::fs::read(dir.join("log")).unwrap().as_slice()).unwrap(),
             ..Backup::default()
         };
         let cfg = text(&dir.join("records/tmp/mondorestore.cfg"));
@@ -341,7 +346,7 @@ pub(crate) mod fixture {
             if file == Small::Unreadable(IS_DIR.into()) {
                 b.dirs.insert(n.clone());
             } else if names::small(n).is_some() {
-                assert_ne!(file, Small::Absent, "{n}");
+                assert_ne!(file, Small::Absent, "{}: {n}", dir.display());
                 b.files.insert(n.clone(), file);
             }
         }

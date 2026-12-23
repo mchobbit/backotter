@@ -1,4 +1,4 @@
-Three real backups, cut down to what `bko-mondo layout` reads of them.  All
+Real backups, cut down to what `bko-mondo layout` reads of them.  All
 were made with Mondo 3.2.2 and Mindi 3.0.2, of virtual machines that were set
 up for it and hold nothing private.
 
@@ -14,6 +14,31 @@ Each was made by
 with bsdtar 3.7.4.  Never change what is in them by hand: the tests do that to
 a copy in memory.
 
+Eleven more are named as the test guests they are of.  They came with a dump of
+the same boot, and `layout` takes only the first three:
+
+  debian12          as deb, without mdadm and lvm2
+  rocky10-lvm       as rlvm, after an update
+  ubuntu24-uefi     as ubuefi
+  debian13          btrfs, one subvolume
+  fedora44          btrfs, three subvolumes, two of them in fstab
+  mint22            F2FS
+  ubuntu24-luks     LVM on LUKS
+  debian13-hostile  LUKS opened by a key file; more file systems.  Its fstab had
+                    PARTLABEL="...", at which Mindi stops, so that line was changed
+  ubuntu26-raid     LVM on RAID 10, four disks
+  rocky10-thinlvm   a thin pool with / on it
+  endeavouros-grub  the ESP at /efi.  It was bound at /boot/efi while Mindi copied
+                    its loader, else Mindi stops
+
+These backups were made with `-I /etc`, so the media have the records, the log and
+/etc alone.  `names`, `below`, `bigs`, `files/`, `odd` and `loaders` were read in the
+guest itself just before (testvm/mondo/facts.sh), all names are in set 0, and the
+line of the log about `-I /etc` is left out: they are as a backup of the whole
+system would have them.  Each was made by
+
+  python3 -I ../../model/calibrate.py --keep DIR RECORDS-OF-THE-GUEST
+
   serial    archives/SERIAL-STRING
   records/  members of images/all.tar.gz
   log       the sections of archives/0.mondoarchive.log with three lines around
@@ -27,8 +52,15 @@ a copy in memory.
   odd       names in the lists that are no regular files: `l` a symbolic link,
             `d` a directory
   loaders   size and SHA-256 of the loaders on the ESP
+  dump.json `bko-holt dump` of the machine from the same boot.  deb, ubuefi and rlvm
+            have none; tests/model.rs holds the layout of any that has one against
+            it, and has calibrate.py compare its records with the modelled ones
 
-Beside them, for each NAME:
+In the dumps too there is no key, password or passphrase.  The guest's machine-id is
+the one that bko-holt's corpus has in its place, in the names of files too: `--keep` of
+calibrate.py puts it there.  (rlvm, made before that, still has its own.)
+
+Beside deb, ubuefi and rlvm, for each NAME:
 
   NAME.json  the layout `bko-mondo layout` makes of it, as `--accept` writes it
   NAME.plan  bko-holt's commands for that layout, checked and written by

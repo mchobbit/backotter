@@ -16,6 +16,9 @@ pub struct MountRow {
     /// A UUID, a PV's id or a label: which, only fstab says.
     pub id: Option<String>,
     pub line: u32,
+    /// The line, if nothing can be made from this row: it only tells what was
+    /// there, so that the refusal can name RAID or btrfs, and not the line.
+    pub odd: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +26,9 @@ pub enum RowSize {
     Kib(u64),
     Lvm,
     Raid,
+    /// `-1`, Mindi's own sign that it found none: of an array for one whose
+    /// partitions aren't of RAID's type.
+    Unknown,
 }
 
 impl MountRow {
@@ -37,19 +43,57 @@ impl MountRow {
 ///
 /// A line that isn't a row.
 pub fn parse(text: &[u8]) -> Result<Vec<MountRow>, NotUnderstood> {
-    const WHAT: &str = "mountlist.txt";
     let mut out = Vec::new();
-    for l in lines(WHAT, text) {
+    let mut lines = lines(WHAT, text);
+    while let Some(l) = lines.next() {
         let (n, line) = l?;
         // A RAID member's row ends in spaces, and so does one without an id.
-        let words: Vec<_> = line.split_ascii_whitespace().collect();
+        let mut words: Vec<_> = line.split_ascii_whitespace().collect();
         if words.is_empty() {
             continue;
         }
+        // Where fstab has a device N times, as with N subvolumes of a btrfs,
+        // Mindi takes the format from each of these lines.  Its `printf` has
+        // five places, so the rest goes on the next line, and it does all of
+        // that N times.
+        // `lvm` and `raid` aren't from fstab, and are sizes as well.
+        let kinds = |words: &[&str]| match words {
+            [_, _, "lvm" | "raid", ..] => 1,
+            [_, _, kind, ..] => words[2..].iter().take_while(|w| *w == kind).count(),
+            _ => 0,
+        };
+        let mut read = 1;
+        while kinds(&words) > 1 {
+            // All the words: with these the device, the mount point, the size
+            // and the id.  The count is right once another word follows.
+            let same = kinds(&words);
+            if words.len() > 2 + same && read * 5 >= 4 + same {
+                break;
+            }
+            let Some(l) = lines.next() else { break };
+            words.extend(l?.1.split_ascii_whitespace());
+            read += 1;
+        }
+        let same = kinds(&words);
+        if same > 1 {
+            words.drain(3..2 + same);
+        }
         let row = row(&words, n).filter(|_| out.len() < ROWS_MAX);
-        out.push(row.ok_or_else(|| bad(WHAT, n, line))?);
+        let mut row = row.ok_or_else(|| bad(WHAT, n, line))?;
+        if same > 1 || row.size == RowSize::Unknown {
+            row.odd = Some(line.into());
+        }
+        out.push(row);
     }
     Ok(out)
+}
+
+const WHAT: &str = "mountlist.txt";
+
+/// The row that nothing can be made from, if ROWS have one.
+pub(super) fn odd(rows: &[MountRow]) -> Option<NotUnderstood> {
+    rows.iter()
+        .find_map(|r| Some(bad(WHAT, r.line, r.odd.as_deref()?)))
 }
 
 fn row(words: &[&str], line: u32) -> Option<MountRow> {
@@ -71,7 +115,7 @@ fn row(words: &[&str], line: u32) -> Option<MountRow> {
     let size = match size {
         "lvm" => RowSize::Lvm,
         "raid" => RowSize::Raid,
-        // `-1` too is no size: Mindi's own sign that it found none.
+        "-1" => RowSize::Unknown,
         _ if size.bytes().all(|b| b.is_ascii_digit()) => RowSize::Kib(size.parse().ok()?),
         _ => return None,
     };
@@ -83,6 +127,7 @@ fn row(words: &[&str], line: u32) -> Option<MountRow> {
         size,
         id,
         line,
+        odd: None,
     })
 }
 
@@ -165,6 +210,78 @@ mod tests {
     }
 
     #[test]
+    fn a_device_that_fstab_has_more_than_once() {
+        // `printf '%s %s %s %s %s\n'` with too many words, for N subvolumes.
+        let printed = |n: usize| {
+            let mut words = vec!["/dev/vda3", "/"];
+            words.extend(vec!["btrfs"; n]);
+            words.extend(["13630464", "3e6b"]);
+            let mut text = String::new();
+            for l in words.chunks(5) {
+                let mut l = l.to_vec();
+                l.resize(5, "");
+                text += &l.join(" ");
+                text.push('\n');
+            }
+            text.repeat(n)
+        };
+        assert_eq!(
+            printed(2),
+            "/dev/vda3 / btrfs btrfs 13630464\n3e6b    \n".repeat(2)
+        );
+        for n in 2..12 {
+            let text = format!("{}/dev/vda1 /boot ext4 5 x\n", printed(n));
+            let rows = parse(text.as_bytes()).unwrap();
+            assert_eq!(rows.len(), n + 1, "{text}");
+            for r in &rows[..n] {
+                assert_eq!((&r.mount[..], &r.format[..]), ("/", "btrfs"));
+                assert_eq!(r.size, RowSize::Kib(13_630_464));
+                assert_eq!(r.id.as_deref(), Some("3e6b"));
+                assert!(r.odd.is_some());
+            }
+            assert_eq!((&rows[n].mount[..], &rows[n].odd), ("/boot", &None));
+            assert_eq!(odd(&rows).unwrap().line, 1);
+        }
+        // Cut off in the middle.
+        for text in [
+            "/dev/vda3 / btrfs btrfs 5",
+            "/dev/vda3 / btrfs btrfs btrfs",
+            "/dev/vda3 / btrfs btrfs",
+        ] {
+            let rows = parse(text.as_bytes());
+            assert!(rows.is_ok_and(|r| odd(&r).is_some()) || parse(text.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn a_row_without_a_size() {
+        let r = one("/dev/md0 lvm lvm -1 bkoLVM-0000-0000-0000-0000-0000-000001\n");
+        assert_eq!((r.size, r.odd.is_some()), (RowSize::Unknown, true));
+        assert_eq!(odd(&[one("/dev/vda1 / ext4 5 x")]), None);
+    }
+
+    /// See tests/fixtures/mondo-test/README.
+    #[test]
+    fn the_samples_of_mondos_own_tests() {
+        let simple = include_bytes!("../../tests/fixtures/mondo-test/mountlist-simple.txt");
+        let md = include_bytes!("../../tests/fixtures/mondo-test/mountlist-md.txt");
+        let mpath = include_bytes!("../../tests/fixtures/mondo-test/mountlist-mpath.txt");
+        let count = |t: &[u8]| {
+            let rows = parse(t).unwrap();
+            assert_eq!(odd(&rows), None);
+            let of = |f: &str| rows.iter().filter(|r| r.format == f).count();
+            (rows.len(), of("lvm"), of("raid"))
+        };
+        assert_eq!(count(simple), (5, 0, 0));
+        assert_eq!(count(md), (14, 1, 4));
+        assert_eq!(count(mpath), (41, 29, 0));
+        // The last column can be a label, too.
+        let rows = parse(mpath).unwrap();
+        let boot = rows.iter().find(|r| r.mount == "/boot").unwrap();
+        assert_eq!(boot.id.as_deref(), Some("/boot"));
+    }
+
+    #[test]
     fn what_is_not_a_row_is_shown() {
         for bad in [
             "/dev/vda1",
@@ -175,7 +292,7 @@ mod tests {
             "/dev/vda1 boot ext4 5 x",
             "/dev/vda1 /a/../b ext4 5 x",
             "/dev/vda1 /a\\012b ext4 5 x",
-            "/dev/vda1 / ext4 -1 x",
+            "/dev/vda1 / ext4 -2 x",
             "/dev/vda1 / ext4 +5 x",
             "/dev/vda1 / ext4 5K x",
             "/dev/vda1 / ext4 99999999999999999999 x",

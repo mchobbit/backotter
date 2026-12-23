@@ -140,7 +140,7 @@ fn guessed() -> Vec<Machine> {
                 here(&mut f.fstab)[0].spec = "/dev/vda3".into();
                 here(&mut f.fstab)[1].spec = "/dev/disk/by-id/ata-X-part1".into();
                 line(f, &format!("UUID={ID} /mnt/usb ext4 defaults"));
-                keep(f, "usr/bin/dracut");
+                keep(f, "usr/bin/dracut var/lib/dpkg/info/dracut.md5sums");
                 below(f, "mnt/work", 12);
                 mount(f, "/home/.ecryptfs/ann/.Private /home/ann ecryptfs rw");
                 f.hostname = Found::Bad(Bad::NotUnderstood(NotUnderstood {
@@ -256,7 +256,7 @@ const TABLE: [(&str, Level, &str); 55] = [
     (
         "disk_size",
         Level::Stop,
-        "a disk that would do may be refused as too small, or one too small taken",
+        "a disk may be taken that is too small for something that no record has",
     ),
     (
         "overruled",

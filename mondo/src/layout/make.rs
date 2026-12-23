@@ -747,6 +747,8 @@ fn unread(work: &mut Work<'_>) {
             .iter()
             .map(|(n, b)| bad(&format!("/etc/lvm/backup/{n}"), b)),
     );
+    let drop_in = |n: &String| format!("/etc/default/grub.d/{n}");
+    all.extend(f.grub_drop_ins.iter().map(|(n, g)| bad(&drop_in(n), g)));
     let grub = |n: &String| format!("/{}", refuse::slashless(n));
     all.extend(f.grub_cfg.iter().map(|(n, g)| bad(&grub(n), g)));
     let entry = |n: &String| format!("/boot/loader/entries/{n}");

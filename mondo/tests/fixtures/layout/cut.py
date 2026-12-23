@@ -20,8 +20,10 @@ SMALL = """etc/fstab etc/os-release usr/lib/os-release etc/hostname etc/crypttab
     boot/grub2/grub.cfg""".split()
 THERE = """ostree etc/multipath.conf etc/zfs/zpool.cache usr/bin/dracut
     usr/lib/dracut/dracut-init.sh usr/sbin/mkinitramfs
-    usr/share/initramfs-tools/hooks usr/lib64/ld-linux-x86-64.so.2
-    usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2""".split()
+    usr/share/initramfs-tools/hooks var/lib/dpkg/info/dracut.md5sums
+    var/lib/dpkg/info/initramfs-tools.md5sums usr/lib64/ld-linux-x86-64.so.2
+    usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 usr/bin/pveversion
+    data/freenas-v1.db usr/local/bin/truenas-grub.py etc/mx-version""".split()
 TITLES = ["mount result:", "cat /proc/cmdline", "cat /proc/swaps:",
           "cat /proc/mdstat:", "cat /proc/partitions:", "df result:",
           "df -i result:", "Full fdisk info"]
@@ -79,6 +81,7 @@ for s in sorted(os.listdir(arch)):
         if not name.startswith("/dev/"):
             names.append((name.removeprefix("/"), None))
 WANTED = re.compile("(boot|efi)/.+|(usr/)?lib/modules/[^/]+|etc/lvm/backup/[^/]+"
+                    r"|etc/default/grub\.d/[^/]+\.cfg"
                     "|etc/cryptsetup-keys.d/.+|etc/initramfs-tools/conf.d/cryptroot"
                     "|crypto_keyfile.bin")
 kept = {n: s for n, s in names if WANTED.fullmatch(n) or n in SMALL + THERE}
@@ -128,6 +131,7 @@ odd, loaders = [], []
 for n in sorted(k for k, s in kept.items() if s is not None):
     esp = re.fullmatch("(?:boot/efi|efi|boot)/efi/.+", n, re.I)
     small = (n in SMALL or re.fullmatch(r"etc/lvm/backup/[^/]+", n)
+             or re.fullmatch(r"etc/default/grub\.d/[^/]+\.cfg", n)
              or re.fullmatch(r"boot/loader/entries/[^/]+\.conf", n)
              or esp and re.fullmatch(r".*/efi/[^/]+/(bootx64\.csv|grub\.cfg)", n, re.I))
     loader = esp and re.fullmatch(r".*/((shim|grub)[^/]*\.efi|bootx64\.efi|bootmgfw\.efi)", n, re.I)

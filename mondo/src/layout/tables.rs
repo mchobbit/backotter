@@ -691,6 +691,26 @@ mod tests {
         assert_eq!(mdstat(b"bash: no such file").unwrap_err().line, 1);
     }
 
+    /// See tests/fixtures/mondo-test/README.
+    #[test]
+    fn raid_in_the_samples_of_mondos_own_tests() {
+        let raid = include_bytes!("../../tests/fixtures/mondo-test/raidtab-md.txt");
+        let lines = raidtab(raid).unwrap();
+        let of = |l: &&String| l.starts_with("raiddev ");
+        assert_eq!(
+            lines.iter().filter(of).collect::<Vec<_>>(),
+            ["raiddev /dev/md0", "raiddev /dev/md1"]
+        );
+        // A terminal's text: two commands, and what each wrote.
+        let text = include_str!("../../tests/fixtures/mondo-test/mdstat.txt");
+        let mut parts = text.split("# ").skip(1);
+        let stat = parts.next().unwrap();
+        let (command, stat) = stat.split_once('\n').unwrap();
+        assert_eq!(command.trim(), "cat /proc/mdstat");
+        assert_eq!(mdstat(stat.as_bytes()).unwrap(), ["md0"]);
+        assert!(mdstat(parts.next().unwrap().as_bytes()).is_err());
+    }
+
     #[test]
     fn mounts_are_split_from_the_right() {
         let log = fixture::load("rlvm").log;

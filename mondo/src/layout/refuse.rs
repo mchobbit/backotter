@@ -1,8 +1,9 @@
 //! What the first version takes, and every "not in this version".
 
-use super::conf::{Cmdline, Shell};
+use super::conf::Cmdline;
 use super::facts::Facts;
 use super::mountlist::MountRow;
+use super::names::{PROXMOX, TRUENAS};
 use super::{Bad, Found, boot, grade, signs};
 use crate::entry::show;
 use crate::report::Refusal;
@@ -230,6 +231,10 @@ pub fn check(facts: &Facts) -> Result<Family, Refusal> {
     // No other record says for certain that nothing was encrypted.
     facts.crypttab.needed()?;
     signs::check(facts)?;
+    // Only now: such a row comes from RAID or btrfs, and that says more.
+    if let Some(row) = super::mountlist::odd(rows) {
+        return Err(row.into());
+    }
     signs::formats(facts)?;
     Ok(family)
 }
@@ -276,6 +281,19 @@ fn system(facts: &Facts) -> Result<Family, Refusal> {
     let Some(family) = family(id, version, get("VERSION_CODENAME")) else {
         return no(why_not(id, major(version.unwrap_or(""))));
     };
+    // These two have Debian's name, but aren't Debian.
+    let has = |n: &str| facts.names.kept.contains_key(n);
+    let other = if has(PROXMOX) {
+        Some("Proxmox VE")
+    } else {
+        TRUENAS.iter().any(|n| has(n)).then_some("TrueNAS")
+    };
+    if let Some(other) = other {
+        return Err(Refusal::new(
+            "os_unsupported",
+            format!("the system is {other}, though it calls itself {name}; {NO_MONDO}"),
+        ));
+    }
     let ostree = |n: &String| n == "ostree" || n.starts_with("ostree/");
     if facts.names.kept.keys().any(ostree) {
         let kinoite = id == "fedora" && version.is_some_and(|v| major(v) == "44");
@@ -369,6 +387,9 @@ pub(super) fn is_uefi(boot_type: Option<&str>) -> bool {
     matches!(boot_type, Some("UEFI" | "EFI"))
 }
 
+/// The settings of GRUB with words of the kernel's command line.
+pub(super) const GRUB_LINES: [&str; 2] = ["GRUB_CMDLINE_LINUX", "GRUB_CMDLINE_LINUX_DEFAULT"];
+
 /// Every command line the backup has, and where from.
 pub(super) fn command_lines<'a>(facts: &'a Facts) -> Vec<(String, Cow<'a, Cmdline>)> {
     let mut all = Vec::new();
@@ -388,13 +409,11 @@ pub(super) fn command_lines<'a>(facts: &'a Facts) -> Vec<(String, Cow<'a, Cmdlin
         let what = format!("/boot/loader/entries/{name}");
         add(what, g.here().map(|g| Cow::Borrowed(&g.cmdline)));
     }
-    let grub = facts.default_grub.here();
-    let of = |key: &str| grub.and_then(|g: &Shell| g.get(key)).map(|v| words(v));
-    for key in ["GRUB_CMDLINE_LINUX", "GRUB_CMDLINE_LINUX_DEFAULT"] {
-        add(
-            format!("{key} in /etc/default/grub"),
-            of(key).map(Cow::Owned),
-        );
+    for (file, set) in facts.grub_settings() {
+        for key in GRUB_LINES {
+            let value = set.get(key).map(|v| Cow::Owned(words(v)));
+            add(format!("{key} in {file}"), value);
+        }
     }
     all
 }
@@ -404,7 +423,7 @@ pub(super) fn slashless(path: &str) -> &str {
 }
 
 /// The words of a value in `/etc/default/grub`.
-fn words(value: &str) -> Cmdline {
+pub(super) fn words(value: &str) -> Cmdline {
     let word = |w: &str| match w.split_once('=') {
         Some((k, v)) => (k.to_string(), Some(v.trim_matches('"').to_string())),
         None => (w.to_string(), None),
@@ -638,6 +657,11 @@ mod tests {
     /// Each with what it changes in a real machine's facts.
     type Case = (&'static str, fn() -> Facts, fn(&mut Facts), &'static str);
 
+    /// F with the mountlist TEXT.
+    fn rows(f: &mut Facts, text: &[u8]) {
+        f.mountlist = Found::Here(crate::layout::mountlist::parse(text).unwrap());
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn what_this_version_cannot_restore_is_refused_by_its_own_code() {
@@ -838,6 +862,64 @@ mod tests {
                 },
                 "set 3",
             ),
+            // The mountlists of Mondo's own tests.
+            (
+                "md",
+                deb,
+                |f| {
+                    rows(
+                        f,
+                        include_bytes!("../../tests/fixtures/mondo-test/mountlist-md.txt"),
+                    );
+                },
+                "/dev/md1",
+            ),
+            (
+                "multipath",
+                deb,
+                |f| {
+                    rows(
+                        f,
+                        include_bytes!("../../tests/fixtures/mondo-test/mountlist-mpath.txt"),
+                    );
+                },
+                "mpath1p1",
+            ),
+            // The rows that can't be used, as Mindi writes them.
+            (
+                "btrfs",
+                deb,
+                |f| {
+                    rows(
+                        f,
+                        b"/dev/vda3 / btrfs btrfs 9\nx    \n/dev/vda3 / btrfs btrfs 9\nx    \n",
+                    );
+                },
+                "/ is on btrfs",
+            ),
+            (
+                "md",
+                deb,
+                |f| rows(f, b"/dev/md0 lvm lvm -1 x\n"),
+                "/dev/md0",
+            ),
+            (
+                "not_understood",
+                deb,
+                |f| {
+                    rows(
+                        f,
+                        b"/dev/vda1 / ext4 9 x\n/dev/vda3 /srv xfs xfs 9\nx    \n",
+                    );
+                },
+                "mountlist.txt, line 2 isn't understood: /dev/vda3 /srv xfs xfs 9",
+            ),
+            (
+                "not_understood",
+                deb,
+                |f| rows(f, b"/dev/vda1 / ext4 -1 x\n"),
+                "mountlist.txt, line 1",
+            ),
             (
                 "multipath",
                 deb,
@@ -1004,6 +1086,19 @@ mod tests {
                     lists of mounts and disks";
         assert!(why.text.starts_with(want), "{}", why.text);
         assert!(check(&grub(no_log(deb()), "n")).is_ok());
+        // A file that is read after it.  Which has the last word nobody knows: it can
+        // be in an `if` (signs.rs has the tests).
+        let over = |value: &str| {
+            let mut f = no_log(deb());
+            f.grub_drop_ins = [("x.cfg".into(), shell(&[(CRYPTODISK, value)]))].into();
+            f
+        };
+        let why = check(&over("y")).unwrap_err();
+        assert_eq!(why.code, "luks");
+        let from = "GRUB_ENABLE_CRYPTODISK=y in /etc/default/grub.d/x.cfg";
+        assert!(why.text.contains(from), "{}", why.text);
+        assert_eq!(check(&grub(over("n"), "y")).unwrap_err().code, "luks");
+        assert!(check(&grub(over("n"), "n")).is_ok());
         // One of the lists alone isn't enough.
         let mut f = grub(deb(), "y");
         f.mounts = Found::Absent;

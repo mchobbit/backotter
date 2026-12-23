@@ -1150,7 +1150,8 @@ pub(crate) struct Builder<'a> {
     /// sits on: its item's inputs', walked down (`disks_under`).
     pub(crate) under: BTreeMap<String, Vec<String>>,
     /// --accept-empty's LVs (`VG/LV`) whose content the dump didn't read
-    /// (load/rawvol.rs), and its devices with nothing recognised on them.
+    /// (load/rawvol.rs), and its devices with nothing recognised on them or
+    /// of a pool that wasn't imported.
     pub(crate) accepted: BTreeSet<String>,
     /// Those devices (source names), which nothing mounts
     /// (load/unrecognised.rs).
@@ -3724,7 +3725,7 @@ impl Builder<'_> {
                     .iter()
                     .find(|q| s(q, "name").as_deref() == Some(n.as_str()))
                 else {
-                    self.problems.push(t);
+                    self.pool_not_imported(p, &n, &t);
                     continue;
                 };
                 // Another pool of an imported pool's name (an earlier

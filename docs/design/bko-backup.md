@@ -346,9 +346,10 @@ refuses: see setup step 11).
    Then what the coverage check (Run step 4) finds on the recorded disks
    and in no backup is asked about, one at a time, No the default: a file
    system nothing mounts (Windows, a second Linux), a container nothing
-   opened, a ZFS dataset nothing mounts.  Left out, it is in `left_out`
-   too, and a restore brings its partition back empty; else setup stops,
-   as a run would (exit 3).  Never what the system needs (below).
+   opened, a ZFS pool nothing imported, a dataset nothing mounts.  Left
+   out, it is in `left_out` too, and a restore brings its partition back
+   empty; else setup stops, as a run would (exit 3).  Never what the system
+   needs (below).
 4. The target (see "Targets"): a local drive (its file system UUID), or a
    REST URL (with an optional login, its password typed unseen: BB12).  Reached and
    tested before going on.
@@ -449,10 +450,10 @@ root).*  Where this section left it open:
   that lasts: a file system's or container's UUID; its partition's
   PARTUUID (`left_out`'s `partuuid` form) when it has none, or when a
   device that stays has the same one (a copy; an md member its array no
-  longer uses, whose UUID is the array's); a dataset's name.  An answers
-  file's `disks.leave_out` takes the same names.  What is open on a
-  left-out container is left out with it, so a LUKS volume left out closed
-  doesn't stop a run made while it is open.  Not offered, the refusal
+  longer uses, whose UUID is the array's); a dataset's or pool's name.  An
+  answers file's `disks.leave_out` takes the same names.  What is open on
+  a left-out container is left out with it, so a LUKS volume left out
+  closed doesn't stop a run made while it is open.  Not offered, the refusal
   saying why: what fstab or the mount table has at one of the system's own
   mount points (dump's `system_mount`: a `noauto` /boot), the partition
   the machine started from (`LoaderDevicePartUUID`, the current boot
@@ -462,7 +463,10 @@ root).*  Where this section left it open:
   brings it back empty".  load's plan says so too: a file system it can
   make is made anew empty, one it can't (NTFS, a BSD's UFS) leaves its
   partition empty, and either is erased on the disk that holds it now only
-  with `--accept-empty` (layload.md, holt-json.md's `only_copy`).
+  with `--accept-empty` (layload.md, holt-json.md's `only_copy`).  A pool
+  that wasn't imported needs `--accept-empty` on any disk
+  (`zfs_not_imported`: load can't tell one left out from one forgotten);
+  bko-rescue asks.
 - The install ID: the earlier setup's; `--new-id` a new one; that of
   `setup-made`'s repository; a first setup a new UUID, or `root-<uuid>`
   (the root file system's UUID, as bko-stick-backup names it) when the
@@ -612,6 +616,10 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
      mounted: `canmount=noauto`, a `pam_zfs_key` home while its user is
      out); one whose key isn't loaded is refused unless setup left it
      out;
+   - every ZFS pool with labels on a recorded disk is imported (told by its
+     GUID), or left out by setup: one that isn't has no datasets in the
+     dump.  A destroyed one, and an old one with the name of a pool that is
+     imported, are said;
    - every file system mounted or in fstab (not `nofail`) on an internal
      disk that is neither recorded nor its file system `left_out` is
      refused (a disk added after setup: setup again).  Left-out ones are

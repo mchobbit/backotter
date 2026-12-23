@@ -109,6 +109,7 @@ codes! {
         FsUnrecognised => "fs_unrecognised",
         OnlyCopy => "only_copy",
         ZfsStalePool => "zfs_stale_pool",
+        ZfsNotImported => "zfs_not_imported",
         DiskNotInBackup => "disk_not_in_backup",
         RawImageMissing => "raw_image_missing",
         FromBugReport => "from_bug_report",

@@ -1323,6 +1323,22 @@ pub fn zfs_stale_pool(dev: &str, pool: Option<&str>, guid: Option<&str>, live: O
          Erase {erase}?"
     )
 }
+/// A ZFS pool that wasn't imported when the backup was made, so that the
+/// backup has none of it (holt-json.md's `zfs_not_imported`, QA 2):
+/// restored without only on an explicit yes, No the default.
+pub const ZFS_NOT_IMPORTED_TODO: &str = "If you can do without that pool (it was left out of the backup on purpose, say), let it come back empty.  Else stop here: import it and back up again.";
+pub const ZFS_NOT_IMPORTED_TITLE: &str = "Restore without a pool?";
+/// DEV: one of its devices; POOL and GUID: its name and GUID, when the plan
+/// names them.
+pub fn zfs_not_imported(dev: &str, pool: Option<&str>, guid: Option<&str>) -> String {
+    let named = pool.map(|p| format!(" {p}")).unwrap_or_default();
+    let id = guid.map(|g| format!(" (GUID {g})")).unwrap_or_default();
+    format!(
+        "The ZFS pool{named}{id} on {dev} wasn't imported when the backup was made, so the backup has none of its data.  Nothing can give it back from there.\n\n\
+         If you go on, {dev} and anything else that pool is on come back EMPTY, and what they hold now is erased if their disks are restored here.  To keep it, say No, then import the pool and back up again.\n\n\
+         Restore without the pool{named}?"
+    )
+}
 /// A stale pool's container (`zfs_stale_pool`'s `container`, for a pool on
 /// LUKS or md: review-today P-5), as `zfs_stale_pool` says it: TYPE, the
 /// probe's name; AT, the target's device that holds it now.
@@ -2064,6 +2080,8 @@ mod tests {
             zfs_stale_pool("dm-3", Some("rpool"), Some("900"), Some("777"), Some("the WDC WD20EFRX-68EUZN0 (sdb)"), Some(&stale_pool_container("crypto_LUKS", Some("sdb2")))),
             zfs_stale_pool("md127", None, None, None, None, Some(&stale_pool_container("linux_raid_member", None))),
             stale_pool_container("other", None),
+            zfs_not_imported("vdb1", Some("tank"), Some("900")),
+            zfs_not_imported("vdb1", None, None),
             come_back_empty(3, false),
             left_out_change("Old disk 2 (WDC WD20EFRX-68EUZN0)"),
             opens_disks(&["the system disk (CT1000P3PSSD8)".to_string(), "the /srv disk (WDC WD20EFRX-68EUZN0)".to_string()]),

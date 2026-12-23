@@ -478,7 +478,10 @@ Rebuilds the disks LAYOUT.json (from `bko-holt dump`) describes, in stages:
                     a problem.  Or a device of an exported ZFS pool with an
                     imported pool's name but another GUID (not in the
                     backup) whose label a target this run wipes holds now:
-                    erased with the rest, rather than being a problem
+                    erased with the rest, rather than being a problem.  Or
+                    a device of a ZFS pool that wasn't imported when the
+                    dump was made: that pool isn't made again, rather than
+                    being a problem
   --key-file NAME=FILE
                     a LUKS container's (crypttab name; for a kept header its
                     LUKS label too, ubuntu-data-enc) or ZFS encryption

@@ -12,6 +12,8 @@
 //!   every device the dump probed as a file system;
 //! - every LUKS container, md member and LVM physical volume is open (a
 //!   closed one's file systems were never probed), or left out by setup;
+//! - every ZFS pool is imported (one that isn't gives the dump no dataset),
+//!   or left out by setup (`pools`);
 //! - every btrfs subvolume is mounted or under one that is (`subvolumes`);
 //! - every ZFS filesystem dataset of the recorded disks' pools with
 //!   `canmount` not `off` and a mountpoint is a tree source, a hint source,
@@ -28,7 +30,7 @@
 //! A refusal for something setup can leave out has the name a left-out
 //! entry gives it (`way_out`); what the system needs (`needed`) has none.
 
-use super::sources::{layout_pools, pool_of};
+use super::sources::{label_pools, layout_pools, pool_of};
 use super::{Entry, Hint, Origin, Refusals, Setup, path_ok};
 use crate::config::LeftOutId;
 use bko_holt::json::Value;
@@ -437,6 +439,59 @@ pub fn filesystems(
             ),
             "open it (and mount what is in it) before the run",
             way_out(d, devs),
+        );
+    }
+}
+
+/// Every ZFS pool on the recorded disks is imported, or left out by setup
+/// (said in SAID).  Said too, as load makes neither: a destroyed one, and
+/// one that isn't the imported pool of its name.  Refusals go to R.
+pub fn pools(
+    layout: &Value,
+    devs: &[Dev],
+    setup: &Setup<'_>,
+    said: &mut Vec<String>,
+    r: &mut Refusals,
+) {
+    let left_out = left_out(devs, setup);
+    for p in label_pools(layout) {
+        if p.imported.is_some() {
+            continue;
+        }
+        let (name, on) = (&p.name, p.on.join(", "));
+        if p.namesake {
+            said.push(format!(
+                "ZFS pool {name} (on {on}, GUID {}) isn't the imported {name}, but another one of that name: not in the backup",
+                p.guid
+            ));
+            continue;
+        }
+        let what = format!("ZFS pool {name} (on {on})");
+        if p.destroyed {
+            said.push(format!("{what} was destroyed: not in the backup"));
+            continue;
+        }
+        let gone = !p.on.is_empty() && p.on.iter().all(|d| left_out.contains(d));
+        if gone || setup.left_out_dataset(name) {
+            said.push(format!(
+                "{what}: left out by setup: a restore doesn't bring it back"
+            ));
+            continue;
+        }
+        let line = layout.arr_at(&["storage", "fstab"]).iter().find_map(|e| {
+            let of = e.get_str("type") == Some("zfs") && pool_of(e.get_str("spec")?) == name;
+            e.get_str("file").filter(|f| of && system_mount(f))
+        });
+        r.uncovered(
+            "uncovered",
+            format!(
+                "{what} isn't imported, so nothing in it is in the backup and a restore wouldn't bring it back"
+            ),
+            "import it (and mount what is in it) before the run",
+            match line {
+                Some(at) => Err(format!("the system has it at {at}")),
+                None => Ok(LeftOutId::Dataset(name.clone())),
+            },
         );
     }
 }

@@ -49,7 +49,8 @@ pub struct Config {
     /// Setup asked about everything on the recorded disks that no backup
     /// has, so a run refuses what is new there.  False in a config.json from
     /// before setup asked about partitions bko-holt recognises nothing on
-    /// and pools that aren't imported: its runs say those (`plan_run`).
+    /// and pools that aren't imported: its runs say those (`plan_run`), and
+    /// what else that setup didn't see (`others::check_run`).
     pub asked_all: bool,
     /// Folders whose contents are left out (the folder kept).
     pub excludes: Vec<String>,

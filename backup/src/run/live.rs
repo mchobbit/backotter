@@ -8,6 +8,7 @@
 //! (steps 8, 10).
 
 use super::{Host, Paths, Start, busy};
+use crate::config::Config;
 use crate::exit::{Exit, Stop};
 use crate::store::Machine;
 use crate::tree::{Plan, Setup, build, coverage, facts, others, prepare};
@@ -447,11 +448,20 @@ impl Host for System {
     fn others(&mut self, layout: &Value, setup: &Setup<'_>) -> Result<Vec<String>, Stop> {
         let f = facts::gather().map_err(|e| Stop::new(Exit::Failed, "facts", e))?;
         let (said, refused) = others::check(&coverage::recorded_disks(layout), setup, &f);
-        if refused.is_empty() {
-            Ok(said)
-        } else {
-            Err(Stop::new(Exit::Refused, "other_disk", refused.join("\n")))
-        }
+        other_disk(&refused)?;
+        Ok(said)
+    }
+
+    fn others_run(
+        &mut self,
+        layout: &Value,
+        config: &Config,
+    ) -> Result<(Vec<String>, Vec<String>), Stop> {
+        let f = facts::gather().map_err(|e| Stop::new(Exit::Failed, "facts", e))?;
+        let recorded = coverage::recorded_disks(layout);
+        let (said, refused, again) = others::check_run(&recorded, config, &f);
+        other_disk(&refused)?;
+        Ok((said, again))
     }
 
     fn root_meta(&self) -> Result<Value, String> {
@@ -598,6 +608,15 @@ impl Host for System {
                 at.display()
             )
         })
+    }
+}
+
+/// Ok when step 4's check of the other disks REFUSED nothing.
+fn other_disk(refused: &[String]) -> Result<(), Stop> {
+    if refused.is_empty() {
+        Ok(())
+    } else {
+        Err(Stop::new(Exit::Refused, "other_disk", refused.join("\n")))
     }
 }
 

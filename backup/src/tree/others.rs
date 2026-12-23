@@ -19,6 +19,7 @@
 
 use super::Setup;
 use super::sources::pool_of;
+use crate::config::Config;
 use bko_holt::mounts::{FstabEntry, Mount};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -146,6 +147,9 @@ struct Judge<'a> {
     judged: BTreeSet<String>,
     said: Vec<String>,
     refused: Vec<String>,
+    /// Those of `refused` that a bko-backup from before `Config::asked_all`
+    /// didn't look at.
+    unasked: Vec<String>,
 }
 
 impl Judge<'_> {
@@ -233,22 +237,29 @@ impl Judge<'_> {
                 || devs.iter().all(of_left_pool)
         };
         let on: Vec<String> = inner.iter().map(|d| self.facts.disk_shown(d)).collect();
-        if part {
-            self.refused.push(format!(
-                "{what} is on {} too, an internal disk setup didn't record: a restore can't make it without that disk: run setup again, to record it",
-                on.join(", ")
-            ));
+        let on = on.join(", ");
+        let why = if part {
+            format!(
+                "{what} is on {on} too, an internal disk setup didn't record: a restore can't make it without that disk: run setup again, to record it"
+            )
         } else if left {
             self.said.push(format!(
-                "{what} on {}: left out by setup: a restore doesn't bring it back",
-                on.join(", ")
+                "{what} on {on}: left out by setup: a restore doesn't bring it back"
             ));
+            return;
         } else {
-            self.refused.push(format!(
-                "{what} is on {}, an internal disk setup didn't record: run setup again, to record the disk or leave this file system out",
-                on.join(", ")
-            ));
+            format!(
+                "{what} is on {on}, an internal disk setup didn't record: run setup again, to record the disk or leave this file system out"
+            )
+        };
+        // (A bcachefs on several is mounted by all their names.)
+        if part
+            || (fstype == "bcachefs" && source.contains(':'))
+            || devs.iter().any(|d| self.facts.volume_pools.contains_key(d))
+        {
+            self.unasked.push(why.clone());
         }
+        self.refused.push(why);
     }
 }
 
@@ -260,6 +271,11 @@ pub fn check(
     setup: &Setup<'_>,
     facts: &Facts,
 ) -> (Vec<String>, Vec<String>) {
+    let j = judged(recorded, setup, facts);
+    (j.said, j.refused)
+}
+
+fn judged<'a>(recorded: &'a BTreeSet<String>, setup: &'a Setup<'a>, facts: &'a Facts) -> Judge<'a> {
     let fstab_disks = facts
         .fstab
         .iter()
@@ -274,6 +290,7 @@ pub fn check(
         judged: BTreeSet::new(),
         said: Vec::new(),
         refused: Vec::new(),
+        unasked: Vec::new(),
     };
     for m in &facts.mounts {
         if !bko_holt::mounts::is_layout_mount(m)
@@ -291,7 +308,24 @@ pub fn check(
         let what = format!("fstab's {} ({} {})", e.file, e.vfstype, e.spec);
         j.judge(&what, &e.vfstype, &e.spec, &devs);
     }
-    (j.said, j.refused)
+    j
+}
+
+/// `check` for a run on a machine whose setup wrote CONFIG.  From before
+/// `Config::asked_all`, that setup and its runs didn't look at all of it
+/// (`Judge::unasked`): the runs go on, and that is returned last, to be said.
+pub fn check_run(
+    recorded: &BTreeSet<String>,
+    config: &Config,
+    facts: &Facts,
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let setup = Setup::of(config);
+    let mut j = judged(recorded, &setup, facts);
+    if config.asked_all {
+        j.unasked.clear();
+    }
+    j.refused.retain(|l| !j.unasked.contains(l));
+    (j.said, j.refused, j.unasked)
 }
 
 /// Whether a mounted file system is on a disk of RECORDED and on another
@@ -589,6 +623,44 @@ mod tests {
                 format!("ZFS pool tank {why}"),
                 format!("/md (ext4 /dev/md0) {why}"),
             ]
+        );
+    }
+
+    /// QA 8, 43: an update stops no run: what an earlier bko-backup didn't
+    /// look at (a file system partly on a recorded disk, one on a ZFS volume,
+    /// a bcachefs mounted by the names of two devices) is said, with what to
+    /// do, until setup has run again.  What it refused stays refused.
+    #[test]
+    fn runs_of_an_earlier_setup_go_on() {
+        let recorded: BTreeSet<String> = ["vda".to_string()].into();
+        let config = |asked: &str| {
+            let t = crate::config::tests::minimal();
+            Config::parse(&t.replace(r#""disks""#, &format!("{asked}\"disks\""))).unwrap()
+        };
+        let (before, since) = (config(""), config(r#""asked_all": true, "#));
+        let mut f = facts();
+        f.pools
+            .insert("grown".into(), vec!["vda2".into(), "vdb2".into()]);
+        f.volume_pools
+            .insert("dm-0".into(), ["tank".to_string()].into());
+        let two = "/dev/vdb1:/dev/vdb2";
+        f.resolve.insert(two.into(), "vdb1".into());
+        f.mounts = vec![
+            mount("/grown", "zfs", "grown", "0:61"),
+            mount("/lv", "ext4", "/dev/mapper/vg-lv", "253:0"),
+            mount("/bc", "bcachefs", two, "0:62"),
+        ];
+        f.fstab.clear();
+        let (_, all, none) = check_run(&recorded, &since, &f);
+        assert_eq!(all, check(&recorded, &Setup::of(&since), &f).1);
+        assert_eq!((all.len(), none.len()), (3, 0), "{all:#?}");
+        let (said, refused, again) = check_run(&recorded, &before, &f);
+        assert_eq!((said, refused, again), (vec![], vec![], all));
+        f.mounts.push(mount("/srv", "xfs", "/dev/vdb2", "254:18"));
+        let (_, refused, _) = check_run(&recorded, &before, &f);
+        assert!(
+            refused.len() == 1 && refused[0].starts_with("/srv (xfs /dev/vdb2) is on vdb"),
+            "{refused:#?}"
         );
     }
 

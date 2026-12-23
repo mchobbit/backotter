@@ -11,6 +11,8 @@
 //! made (the same type, mode, owner, size, mtime, inode and link count;
 //! what the live system wrote after them not in the tree); then the
 //! release (nothing of the run's left: no snapshot, no folder, no mount).
+//! Last, the btrfs with a second device: both among the machine's facts
+//! (tree/facts.rs).
 
 fn main() {
     #[cfg(target_os = "linux")]
@@ -457,6 +459,23 @@ mod linux {
             Path::new(&format!("{root}/.bko-backup-snap")).is_dir(),
         );
         std::fs::remove_dir(format!("{root}/.bko-backup-snap")).unwrap();
+        // The btrfs grown onto a second device (QA 8): the machine's facts
+        // name both, whichever of them a mount names.
+        let img2 = format!("{S}/btrfs2.img");
+        let f = std::fs::File::create(&img2).unwrap();
+        f.set_len(320 << 20).unwrap();
+        drop(f);
+        let dev2 = sh(&["losetup", "--find", "--show", &img2]);
+        let _guard2 = Loop(dev2.clone());
+        sh(&["btrfs", "device", "add", "-f", &dev2, &root]);
+        let mut both = vec![name, dev2.trim_start_matches("/dev/").to_string()];
+        both.sort();
+        let f = bko_backup::tree::facts::gather().unwrap();
+        check(
+            &format!("its devices {both:?}: {:?}", f.members),
+            both.iter().all(|d| f.members.get(d) == Some(&both))
+                && f.devices("btrfs", &dev, None) == both,
+        );
         println!("snap_root-child: ok");
     }
 

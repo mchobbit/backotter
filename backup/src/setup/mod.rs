@@ -511,6 +511,22 @@ fn left_out_needed(lo: &[LeftOut], disks: &[disks::Disk], from: &disks::Disk) ->
     None
 }
 
+/// A file system of D that is on one of OTHERS too, disks answered the
+/// other way (HOW): why D can't be, as load can't make it from some of its
+/// disks.
+fn on_both(d: &disks::Disk, others: &[&disks::Disk], how: &str) -> Option<String> {
+    others.iter().find_map(|o| {
+        let f = d
+            .fss
+            .iter()
+            .find(|f| f.id.is_some() && o.fss.iter().any(|x| x.id == f.id))?;
+        Some(format!(
+            "{} is on {} too, {how}: record both disks or neither",
+            f.what, o.shown
+        ))
+    })
+}
+
 fn choose_disks(
     disks: &[disks::Disk],
     target_disks: &[String],
@@ -526,6 +542,8 @@ fn choose_disks(
         }
         ids.push(id);
     };
+    // The disks asked about: recorded, and with their file systems left out.
+    let (mut kept, mut gone): (Vec<&disks::Disk>, Vec<&disks::Disk>) = (Vec::new(), Vec::new());
     for d in disks {
         match &d.role {
             Role::Needed(why) => {
@@ -536,7 +554,16 @@ fn choose_disks(
                 record(d, rep, &mut ids);
             }
             Role::Removable => {
-                for f in &d.fss {
+                // One that is on an internal disk too is said with it (or by
+                // the check of the machine's other disks).
+                let inner = |f: &&disks::Fs| {
+                    disks.iter().any(|o| {
+                        o.role != Role::Removable
+                            && f.id.is_some()
+                            && o.fss.iter().any(|x| x.id == f.id)
+                    })
+                };
+                for f in d.fss.iter().filter(|f| !inner(f)) {
                     rep.note(format!(
                         "{} ({} {}) on {} (removable): not in the backup",
                         f.what, f.fstype, f.source, d.shown
@@ -552,19 +579,27 @@ fn choose_disks(
                         d.shown
                     ),
                     Choice::Record => {
-                        rep.say(&format!("recorded: {}", d.shown));
-                        record(d, rep, &mut ids);
-                        break;
+                        if let Some(e) = on_both(d, &gone, "whose file systems are left out") {
+                            e
+                        } else {
+                            rep.say(&format!("recorded: {}", d.shown));
+                            record(d, rep, &mut ids);
+                            kept.push(d);
+                            break;
+                        }
                     }
                     Choice::LeaveOut => match disks::leave_out(d) {
                         Ok((lo, said)) => {
-                            if let Some(e) = left_out_needed(&lo, disks, d) {
+                            if let Some(e) = left_out_needed(&lo, disks, d)
+                                .or_else(|| on_both(d, &kept, "which is recorded"))
+                            {
                                 e
                             } else {
                                 for l in said {
                                     rep.note(l);
                                 }
                                 left_out.extend(lo);
+                                gone.push(d);
                                 break;
                             }
                         }
@@ -1839,6 +1874,70 @@ mod tests {
         let vdb = survey.iter().find(|d| d.name == "vdb").unwrap();
         let (lo, _) = disks::leave_out(vdb).unwrap();
         assert_eq!(left_out_needed(&lo, &survey, vdb), None);
+    }
+
+    /// QA 8: a btrfs on two disks the system doesn't need is asked about
+    /// with each, and is recorded on both or left out on both; with one on
+    /// USB, what setup says of that disk isn't that the btrfs is in no
+    /// backup.
+    #[test]
+    fn a_file_system_on_two_disks() {
+        use answers::Answers;
+        use ask::FromFile;
+        let mut f = disks::tests::facts();
+        let raid = vec!["vdb1".to_string(), "vde1".to_string()];
+        for d in &raid {
+            f.members.insert(d.clone(), raid.clone());
+        }
+        f.uuid_of.insert("vde1".into(), "u-vdb1".into());
+        f.mounts.retain(|m| m.target != "/scratch");
+        for m in f.mounts.iter_mut().filter(|m| m.target == "/srv") {
+            m.fstype = "btrfs".into();
+        }
+        let needed = vec![("vda".to_string(), "/".to_string())];
+        let ask = |f: &Facts, record: &str, leave: &str| {
+            let survey = disks::survey(f, &needed, Some("u-sdc1"));
+            let a = Answers::parse(&format!(
+                r#"{{"format": "bko-backup-answers", "schema": 1, "keyboard": "ssh", "recovery_key": false,
+                    "target": {{"kind": "local", "uuid": "u-sdc1"}}, "password_file": "/pw",
+                    "disks": {{"record": [{record}], "leave_out": [{leave}]}}}}"#
+            ))
+            .unwrap();
+            let mut rep = Report::default();
+            let r = choose_disks(&survey, &[], &mut FromFile::new(a), &mut rep);
+            (r.map(|r| r.ids).map_err(|e| e.text), rep.said)
+        };
+        // vde holds nothing else; the pool on vdd left out.
+        let (ids, _) = ask(&f, r#""SB", "vde""#, r#""tank""#);
+        assert_eq!(ids.unwrap(), ["SA", "SB", "vde"]);
+        let (ids, _) = ask(&f, "", r#""/srv", "/data", "tank""#);
+        assert_eq!(ids.unwrap(), ["SA"]);
+        // One of the two.
+        let (e, _) = ask(&f, r#""SB""#, r#""/srv", "tank""#);
+        let e = e.unwrap_err();
+        assert!(
+            e.contains("/srv is on vdb (M, 1 GiB, serial SB) too, which is recorded: record both disks or neither"),
+            "{e}"
+        );
+        let (e, _) = ask(&f, r#""vde""#, r#""/srv", "/data", "tank""#);
+        let e = e.unwrap_err();
+        assert!(
+            e.contains("/srv is on vdb (M, 1 GiB, serial SB) too, whose file systems are left out: record both disks or neither"),
+            "{e}"
+        );
+        // Not named with vde: setup says so.
+        let (e, _) = ask(&f, r#""SB""#, r#""tank""#);
+        let e = e.unwrap_err();
+        assert!(
+            e.contains("neither record vde") && e.contains("/srv"),
+            "{e}"
+        );
+        // vde a USB disk.
+        f.disks.get_mut("vde").unwrap().usb = true;
+        f.fstab.retain(|e| e.file != "/srv");
+        let (ids, notes) = ask(&f, r#""SB""#, r#""tank""#);
+        assert_eq!(ids.unwrap(), ["SA", "SB"]);
+        assert!(!notes.iter().any(|n| n.contains("/srv")), "{notes:#?}");
     }
 
     #[test]

@@ -3,13 +3,16 @@
 //! mounts, or fstab mounts without `nofail` (and not `noauto`), on an
 //! internal disk that isn't recorded must be left out by setup (said in
 //! the result), else the run is refused: a disk added after setup needs
-//! setup again (planted fault F15).  A disk is internal when it is neither
-//! removable nor on USB (nor an SD card), or when fstab names a file
-//! system of it without `nofail` (the restored system would wait for it at
-//! boot).  The target's own file system and the tool's own mounts are
-//! never judged; nor are file systems with no block device (network ones).
-//! A mounted file system on a removable disk isn't judged either, but
-//! said: not in the backup.
+//! setup again (planted fault F15).  One on several disks (a btrfs or
+//! bcachefs, a ZFS pool, an md array) has all its internal ones recorded,
+//! or none: load can't make it from some of them, left out or not.  A disk
+//! is internal when it is neither removable nor on USB (nor an SD card), or
+//! when fstab names a file system of it without `nofail` (the restored
+//! system would wait for it at boot).  The target's own file system and
+//! the tool's own mounts are never judged; nor are file systems with no
+//! block device (network ones).  A mounted file system on a removable disk
+//! isn't judged either, but said: not in the backup, or, when its other
+//! disks are recorded, that a restore can't make it without that one.
 //!
 //! Pure: the machine's facts are gathered by `facts.rs`.
 
@@ -46,6 +49,9 @@ pub struct Facts {
     pub uuid_of: BTreeMap<String, String>,
     /// Each imported pool's vdevs, by kernel name.
     pub pools: BTreeMap<String, Vec<String>>,
+    /// The devices of each mounted btrfs or bcachefs on several, under the
+    /// name of each of them (a mount names one).
+    pub members: BTreeMap<String, Vec<String>>,
 }
 
 /// Mounts the tool makes for itself: never judged.
@@ -57,24 +63,29 @@ fn has_opt(options: &str, o: &str) -> bool {
 
 impl Facts {
     /// The block devices a mount of FSTYPE from SOURCE (device number
-    /// DEVNO) rests on: a pool's vdevs for ZFS, else its device.
-    fn devices(&self, fstype: &str, source: &str, devno: Option<&str>) -> Vec<String> {
+    /// DEVNO) rests on: a pool's vdevs for ZFS, else its device, with the
+    /// others of a btrfs or bcachefs on several.
+    pub fn devices(&self, fstype: &str, source: &str, devno: Option<&str>) -> Vec<String> {
         if fstype == "zfs" {
             return self.pools.get(pool_of(source)).cloned().unwrap_or_default();
         }
-        self.resolve
-            .get(source)
-            .or_else(|| {
-                devno
-                    .filter(|d| !d.starts_with("0:"))
-                    .and_then(|d| self.resolve.get(d))
-            })
-            .cloned()
-            .into_iter()
-            .collect()
+        let dev = self.resolve.get(source).or_else(|| {
+            devno
+                .filter(|d| !d.starts_with("0:"))
+                .and_then(|d| self.resolve.get(d))
+        });
+        match dev {
+            Some(d) => self
+                .members
+                .get(d)
+                .cloned()
+                .unwrap_or_else(|| vec![d.clone()]),
+            None => Vec::new(),
+        }
     }
 
-    fn disks_under(&self, devs: &[String]) -> BTreeSet<String> {
+    /// The whole disks under DEVS.
+    pub fn disks_under(&self, devs: &[String]) -> BTreeSet<String> {
         devs.iter()
             .flat_map(|d| self.disks_of.get(d).cloned().unwrap_or_default())
             .collect()
@@ -156,14 +167,23 @@ impl Judge<'_> {
             return;
         }
         let disks = self.facts.disks_under(devs);
-        if disks.is_empty() || disks.iter().any(|d| self.recorded.contains(d)) {
+        let part = disks.iter().any(|d| self.recorded.contains(d));
+        let disks: Vec<&String> = disks
+            .iter()
+            .filter(|d| !self.recorded.contains(*d))
+            .collect();
+        if disks.is_empty() {
             return;
         }
-        let inner: Vec<&String> = disks.iter().filter(|d| self.internal(d)).collect();
-        let key = if fstype == "zfs" {
-            source.to_string()
-        } else {
-            devs.join(",")
+        let inner: Vec<&String> = disks.iter().copied().filter(|d| self.internal(d)).collect();
+        // Of a pool some of whose disks are recorded, the pool is judged.
+        let (what, key) = match fstype {
+            "zfs" if part => {
+                let pool = format!("ZFS pool {}", pool_of(source));
+                (pool.clone(), pool)
+            }
+            "zfs" => (what.to_string(), source.to_string()),
+            _ => (what.to_string(), devs.join(",")),
         };
         if !self.judged.insert(key) {
             return;
@@ -172,10 +192,12 @@ impl Judge<'_> {
             // A removable, USB or SD disk's: not judged, but said, so every
             // file system left out of the backup is named.
             let on: Vec<String> = disks.iter().map(|d| self.facts.disk_shown(d)).collect();
-            self.said.push(format!(
-                "{what} on {} (removable): not in the backup",
-                on.join(", ")
-            ));
+            let on = on.join(", ");
+            self.said.push(if part {
+                format!("{what} is on {on} too (removable), which isn't recorded: a restore can't make it without that disk")
+            } else {
+                format!("{what} on {on} (removable): not in the backup")
+            });
             return;
         }
         let left = if fstype == "zfs" {
@@ -186,7 +208,12 @@ impl Judge<'_> {
                 .any(|u| self.setup.left_out_uuid(u))
         };
         let on: Vec<String> = inner.iter().map(|d| self.facts.disk_shown(d)).collect();
-        if left {
+        if part {
+            self.refused.push(format!(
+                "{what} is on {} too, an internal disk setup didn't record: a restore can't make it without that disk: run setup again, to record it",
+                on.join(", ")
+            ));
+        } else if left {
             self.said.push(format!(
                 "{what} on {}: left out by setup: a restore doesn't bring it back",
                 on.join(", ")
@@ -389,6 +416,115 @@ mod tests {
         assert!(
             said.len() == 1 && refused.is_empty(),
             "{said:?} {refused:?}"
+        );
+    }
+
+    /// QA 8: a file system on several disks: all its internal ones are
+    /// recorded, or none.  /raid a btrfs on vdb1 and vde1 (its mount names
+    /// one of them), /tank a pool on vdb2 and vde2, /md on an array on
+    /// both, vde an internal disk.
+    #[test]
+    fn recorded_in_part() {
+        let mut f = facts();
+        f.disks.insert(
+            "vde".into(),
+            Disk {
+                serial: Some("E".into()),
+                ..Disk::default()
+            },
+        );
+        for (dev, on) in [
+            ("vde1", &["vde"][..]),
+            ("vde2", &["vde"]),
+            ("md0", &["vdb", "vde"]),
+        ] {
+            f.disks_of
+                .insert(dev.into(), on.iter().map(|d| (*d).to_string()).collect());
+            f.resolve.insert(format!("/dev/{dev}"), dev.into());
+        }
+        let raid = vec!["vdb1".to_string(), "vde1".to_string()];
+        for d in &raid {
+            f.members.insert(d.clone(), raid.clone());
+            f.uuid_of.insert(d.clone(), "u-raid".into());
+        }
+        f.pools
+            .insert("tank".into(), vec!["vdb2".into(), "vde2".into()]);
+        f.mounts = vec![
+            mount("/", "ext4", "/dev/vda2", "254:2"),
+            mount("/raid", "btrfs", "/dev/vdb1", "0:50"),
+            mount("/raid/sub", "btrfs", "/dev/vdb1", "0:50"),
+            mount("/tank", "zfs", "tank", "0:60"),
+            mount("/tank/a", "zfs", "tank/a", "0:61"),
+            mount("/md", "ext4", "/dev/md0", "9:0"),
+        ];
+        f.fstab = vec![
+            fstab("UUID=u-raid", "/raid", "btrfs", "defaults,nofail"),
+            fstab("/dev/md0", "/md", "ext4", "defaults,nofail"),
+        ];
+        f.resolve.insert("UUID=u-raid".into(), "vde1".into());
+        let on = |l: &[&str]| -> BTreeSet<String> { l.iter().map(|d| (*d).to_string()).collect() };
+        let view = Setup {
+            left_out: &[],
+            target_uuid: None,
+        };
+        // All of them recorded.
+        let none: (Vec<String>, Vec<String>) = (vec![], vec![]);
+        assert_eq!(check(&on(&["vda", "vdb", "vde"]), &view, &f), none);
+        // One of two: refused, each once, the other named.  What setup left
+        // out too: load can't make what it has half of.
+        let lo = [
+            LeftOut {
+                id: LeftOutId::Uuid("u-raid".into()),
+                path: None,
+            },
+            LeftOut {
+                id: LeftOutId::Dataset("tank".into()),
+                path: None,
+            },
+        ];
+        for left_out in [&[][..], &lo] {
+            let view = Setup {
+                left_out,
+                target_uuid: None,
+            };
+            let (said, refused) = check(&on(&["vda", "vdb"]), &view, &f);
+            assert_eq!(said, Vec::<String>::new());
+            let why = "is on vde (serial E) too, an internal disk setup didn't record: a restore can't make it without that disk: run setup again, to record it";
+            assert_eq!(
+                refused,
+                [
+                    format!("/raid (btrfs /dev/vdb1) {why}"),
+                    format!("ZFS pool tank {why}"),
+                    format!("/md (ext4 /dev/md0) {why}"),
+                ]
+            );
+        }
+        // The other one: the mount's own device isn't recorded.
+        let (_, refused) = check(&on(&["vda", "vde"]), &view, &f);
+        assert_eq!(refused.len(), 3, "{refused:#?}");
+        assert!(
+            refused[0].starts_with("/raid (btrfs /dev/vdb1) is on vdb (M, 1 GiB, serial S) too"),
+            "{refused:#?}"
+        );
+        // Neither: as a file system on one disk.
+        let (_, refused) = check(&on(&["vda"]), &view, &f);
+        assert_eq!(refused.len(), 4, "{refused:#?}");
+        assert!(
+            refused[0].starts_with("/raid (btrfs /dev/vdb1) is on vdb (M, 1 GiB, serial S), vde (serial E), an internal disk setup didn't record: run setup again"),
+            "{refused:#?}"
+        );
+        // The other disk a USB one: accepted, and said.
+        f.disks.get_mut("vde").unwrap().usb = true;
+        let (said, refused) = check(&on(&["vda", "vdb"]), &view, &f);
+        assert_eq!(refused, Vec::<String>::new());
+        let why = "is on vde (serial E) too (removable), which isn't recorded: a restore can't make it without that disk";
+        assert_eq!(
+            said,
+            [
+                format!("/raid (btrfs /dev/vdb1) {why}"),
+                format!("ZFS pool tank {why}"),
+                format!("/md (ext4 /dev/md0) {why}"),
+            ]
         );
     }
 

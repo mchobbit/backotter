@@ -10,7 +10,10 @@ real one.  What a check says then goes through its own check.sh's summary and ro
 the verdict its Test2 cell gets.
 
 JudgePy: the judge.py's that read what inner.sh's comparison of the source after its backups left.
-OwnDumps: void-musl, aerynos, haiku6 and openbsd8, which compare listings of their own."""
+OwnDumps: void-musl, aerynos, haiku6 and openbsd8, which compare listings of their own.
+FaultLists: artix-dinit and artix-s6, whose guest keeps a list of its faults that check.sh fetches:
+one that didn't come back whole says nothing of the needs it doesn't name.
+FatRecords: chimera-uefi's restores onto vfat, with the FAT attributes in a record of their own."""
 
 import json
 import os
@@ -52,13 +55,15 @@ RESTORED = {".": entry("dir"), "sub": entry("dir"), "sub/lost": file("aa"), "zer
             "hardlink-a": file("bb", links=LINKS), "hardlink-b": file("bb", links=LINKS)}
 SOURCE = dict(RESTORED, socket=entry("socket"))         # inner.sh's fixture has one, which no tool backs up
 RECORDS = {"restored": RESTORED, "source": SOURCE, "lost": {k: v for k, v in RESTORED.items() if k != "sub/lost"},
-           "atime": dict(SOURCE, link=entry("symlink", target="zeros", atime=2))}
+           "atime": dict(SOURCE, link=entry("symlink", target="zeros", atime=2)),
+           "over": dict(RESTORED, **{"hidden-dir/new": file("cc")})}
 
 # python3 as the scripts call it.  FAULTS, one a line: "record OUT N FAULT" or "compare AFTER N FAULT"
 # (the Nth call for that file, * for each): dies (a traceback, exit 1), killed, or one of RECORDS.
-PYTHON3 = r'''
+PYTHON3 = "declare -A RECORDS=(" + " ".join(f"[{k}]='{json.dumps(v)}'" for k, v in RECORDS.items()) + ")\n" + r'''
 python3() {
     local cmd=${2:-} of=${4:-} n c f k w what=""
+    [[ $1 != "$ST/fatattr.py" ]] || { fatattr "$2" "$3"; return; }
     [[ $1 == "$ST/fsmeta.py" ]] || { "$PY" -S "$@"; return; }
     of=${of##*/}; printf x >>"$W/.$cmd-$of"; read -r n <"$W/.$cmd-$of"
     while read -r c f k w; do [[ $c == "$cmd" && $f == "$of" && ( $k == "${#n}" || $k == "*" ) ]] && what=$w; done <<<"$FAULTS"
@@ -112,13 +117,12 @@ class Records(unittest.TestCase):
         else:
             a = check.index("restore() {  # TOOL REPO DST")
             script = shtools.bash_function(check, "ck") + OFFLINE_STUBS + check[a:check.index('\nck "', a)] + "\n"
-        records = "declare -A RECORDS=(" + " ".join(f"[{k}]='{json.dumps(v)}'" for k, v in RECORDS.items()) + ")\n"
         with tempfile.TemporaryDirectory() as d:
             d = Path(os.path.realpath(d))
             (d / "w/repos").mkdir(parents=True)
             env = dict(os.environ, ST=str(d / "st"), W=str(d / "w"), PY=sys.executable, FSMETA=str(TESTVM / "compare/fsmeta.py"),
                        FAULTS="\n".join(faults), FILTER=filter, HELD=held, NOTREE=notree)
-            r = subprocess.run([BASH, "-c", "set -uo pipefail\n" + records + PYTHON3 + script + 'echo "inner: done"\n'], env=env, cwd=d,
+            r = subprocess.run([BASH, "-c", "set -uo pipefail\n" + PYTHON3 + script + 'echo "inner: done"\n'], env=env, cwd=d,
                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, errors="replace", timeout=600)
             (d / "log").write_text(r.stdout)
             argv = ["0", "bin"] if guest in ONLINE else ["bin", filter]
@@ -383,6 +387,136 @@ esac
             (self.d / f"src.{f}").write_text(body)
         out, err = self.bash(shtools.bash_function(t, "res") + guard[0].replace("/tmp/", str(self.d) + "/"))
         self.assertEqual(out, "FAIL harness: no record of the source (src.grp)\nFAIL harness: no record of the source (src.blk)\n", err)
+
+
+@unittest.skipUnless(BASH, "no bash 4.4 here")
+class FaultLists(unittest.TestCase):
+    """check.sh's own guest part and checklist, over inner.sh's own comparison and end.  The guest is
+    a scratch directory, and its restore a dump that is as the source's or lacks a line."""
+    SOURCE = "./own\tmode\t644\n./own\town\t54321:54329\n"
+    INNER = r'''
+umount() { :; }; losetup() { :; }; chattr() { :; }
+run_fs() {
+    printf '%s' "$SOURCE" >$W/src-$1.dump
+    printf '%s' "$RESTORED" >$W/dst.dump
+    case $LOSS in
+        "disk full") : >$W/dst.dump; chmod a-w $B/* ;;         # / takes no more; /run is no part of it
+        unwritable) chmod a-w $FAILS ;;
+    esac
+    cmpdump $W/src-$1.dump $W/dst.dump "$1 restic-rustic" | need_of >>$FAILS
+}
+'''
+    CHECK = r'''
+vm_boot() { :; }; vm_put() { :; }; vm_halt() { :; }
+vm_ssh() {
+    case $1 in
+        "bash "*) "$BASH" ${1#bash } ;;
+        *fails) case $LOSS in
+            fetch) return 255 ;;
+            "end cut off") $1 | sed '$d'; return 255 ;;
+            "cut short") $1 | head -c 5; return 255 ;;
+            *) $1 ;;
+        esac ;;
+        *notes) $1 ;;
+        *) return 1 ;;                                          # (the tools' copy; the dumps, for the log dir alone)
+    esac 2>/dev/null
+}
+'''
+
+    def run_check(self, guest, restored, loss=""):
+        """(the needs that FAIL, rows_stic's verdict, the checklist)."""
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(os.path.realpath(d))
+            for n in ("root/bko", "run", "var/tmp/bko", "logs"):
+                (d / n).mkdir(parents=True)
+            inner, check = (re.sub(r"(?<![\w$}/])/(?=(root/bko|run|var/tmp/bko)\b)", f"{d}/", text(guest, n)) for n in ("inner.sh", "check.sh"))
+            (d / "root/bko/inner.sh").write_text(
+                re.search(r"^B=/.*\n", inner, re.M)[0] + re.search(r"^W=.* FAILS=.*\n", inner, re.M)[0] + ": >$FAILS; : >$NOTES\n"
+                + "".join(shtools.bash_function(inner, n) for n in ("note", "cmpdump", "need_of")) + self.INNER
+                + re.search(r"^for fs in [^\n]*; do run_fs \$fs; done\n.*", inner, re.M | re.S)[0])
+            script = ("set -uo pipefail; here=. BIN=. PORT=1 S=. WORK=. LOGS=$PWD/logs; STC_LOGS=$PWD\n"
+                      "OUT=$LOGS/results.txt FAILS=$LOGS/fails NOTES=$LOGS/notes; : >$FAILS; : >$NOTES\n"
+                      + self.CHECK + check[check.index('echo "== guest part'):])
+            r = subprocess.run([BASH, "-c", script], cwd=d, env=dict(os.environ, SOURCE=self.SOURCE, RESTORED=restored, LOSS=loss),
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
+            self.assertIn("== inner done", (d / "logs/inner.log").read_text(), r.stderr)
+            lines = RS.parse_lines((d / "logs/results.txt").read_text())
+        fails = sorted(n for st, n, _ in lines if st == "FAIL")
+        return fails, RS.judge(lines, int(bool(fails)), limits_classed=LIMITS[guest])[0], lines
+
+    def test_a_list_that_did_not_come_back_whole(self):
+        lost = self.SOURCE.splitlines(True)[0]          # the owner is gone
+        for g in ("artix-dinit", "artix-s6"):
+            for restored, loss, want in ((self.SOURCE, "", ([], "PASS")),
+                                         (lost, "", (["ownership"], "FAIL")),
+                                         (lost, "fetch", (["harness"], "HARNESS")),
+                                         (lost, "cut short", (["harness"], "HARNESS")),
+                                         (self.SOURCE, "end cut off", (["harness"], "HARNESS")),
+                                         (lost, "unwritable", (["harness"], "HARNESS")),
+                                         # What the full disk cut short is a fault, and the list has it.
+                                         (self.SOURCE, "disk full", (["modes-setid-sticky", "ownership"], "FAIL"))):
+                with self.subTest(g, loss=loss, whole=restored == self.SOURCE):
+                    fails, verdict, lines = self.run_check(g, restored, loss)
+                    self.assertEqual((fails, verdict), want, lines)
+                    self.assertGreater(len(lines), 25)
+
+
+@unittest.skipUnless(BASH, "no bash 4.4 here")
+class FatRecords(unittest.TestCase):
+    """inner.sh's own loop over the four directions on vfat, with its fatcmp() and both comparisons."""
+    STUBS = r'''
+C=$ST R=restic U=rustic fs=vfat S=src-vfat EOPTS="" anc_src="" anc_fat=0x12; P=$MNT/$S/anc1/anc2/tree
+mkimg() { mkdir -p "$MNT/$2$P"/{system,readonly,hidden}-dir; touch "$MNT/$2$P"/{readonly-attr,readonly-chmod,hidden,archive-cleared}; }
+rmimg() { rm -rf "${MNT:?}/$1"; }; dirmeta() { :; }; fat() { :; }; restore() { :; }; sync() { :; }; mount() { :; }
+fatattr() {  # ROOT OUT: FAT, one a line: "OUT FAULT"
+    local json='{".": 18, "hidden": 34, "system-dir": 20}' f w what=""
+    while read -r f w; do [[ $f != "${2##*/}" ]] || what=$w; done <<<"$FAT"
+    [[ $2 != */ov-* ]] || json=${json%\}}', "hidden-dir/new": 32}'
+    case $what in
+        missing) return 137 ;;
+        empty) : >"$2" ;;
+        cut) printf '%s' "${json:0:20}" >"$2" ;;
+        cleared) printf '%s' "${json/34/32}" >"$2" ;;
+        *) printf '%s' "$json" >"$2" ;;
+    esac
+}
+mkdir -p "$P"; python3 $C/fsmeta.py record $P $W/src-vfat.json
+'''
+
+    def run_loop(self, fat=(), faults=()):
+        """{need: (status, detail)} of the four directions onto vfat."""
+        t = text("chimera-uefi", "inner.sh")
+        a = t.index("    [ $fs = vfat ] && python3 $C/fatattr.py $P $W/src-$fs.fattree.json\n    for d in RR UU RU UR; do\n")
+        script = ("".join(shtools.bash_function(t, n) for n in ("pass", "fail", "oneline", "msgs", "fatcmp")) + self.STUBS
+                  + t[a:t.index("    [ $fs = ext4 ] && chattr -R -i -a /mnt/$S", a)].replace("/mnt/", "$MNT/"))
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(os.path.realpath(d))
+            (d / "w").mkdir()
+            over = [f"record ov-vfat-{x}.json 1 over" for x in ("RR", "UU")]           # the file made since, which a restore leaves
+            env = dict(os.environ, ST=str(d / "st"), W=str(d / "w"), MNT=str(d / "mnt"), PY=sys.executable,
+                       FSMETA=str(TESTVM / "compare/fsmeta.py"), FAT="\n".join(fat), FAULTS="\n".join([*over, *faults]))
+            r = subprocess.run([BASH, "-c", PYTHON3 + "set -u\n" + script], env=env, cwd=d,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
+        got = {need: (st, detail) for st, need, detail in RS.parse_lines(r.stdout)}
+        self.assertEqual(len(got), 14, r.stdout + r.stderr)
+        return got
+
+    def fails(self, got):
+        return sorted(n for n, (st, _) in got.items() if st == "FAIL")
+
+    def test_fat_attribute_records(self):
+        self.assertEqual(self.fails(self.run_loop()), [])
+        for what in ("cleared", "missing", "empty", "cut"):
+            with self.subTest(what):
+                got = self.run_loop([f"dst-vfat-UU.fattree.json {what}", f"ov-vfat-RR.fattree.json {what}"])
+                needs = ["fat-attributes-UU", "restore-over-existing-vfat-RR"]
+                self.assertEqual(self.fails(got), needs, got)
+                for n in needs:
+                    self.assertIn("1 differ, e.g. ['hidden 0x22->0x20']" if what == "cleared" else "no comparison", got[n][1])
+
+    def test_a_comparison_of_a_restore_over_it_killed(self):
+        got = self.run_loop(faults=["compare ov-vfat-UU.json 1 killed"])
+        self.assertEqual(self.fails(got), ["restore-over-existing-vfat-UU"], got)
 
 
 if __name__ == "__main__":

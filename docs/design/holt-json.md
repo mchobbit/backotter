@@ -7730,11 +7730,15 @@ Built 2026-12-07 (RT10N_FIX).
     always set, root when the address names none.  restic-bko keeps its
     own `sftp:` backend: an address goes to it as it is, and `--ssh-key`
     is refused.  `report-bug` takes `--ssh-key`'s and `OPENDAL_KEY`'s
-    paths as key files and an sftp repository's host and login name (root
+    paths as key files and a repository's host and login name (root
     kept) as a hostname and a user name, its folder as a secret when 8
     characters or more (a shorter one only where it is named as
-    `OPENDAL_ROOT`: `OPENDAL_ROOT=R` and the env pair, e8943e2a), from
-    `--repo` and from the `OPENDAL_*` variables alone.  The ssh masters
+    `OPENDAL_ROOT`: `OPENDAL_ROOT=R` and the env pair, e8943e2a, or
+    follows its host), from any address (`rest:` and restic's `sftp:`
+    too, percent-encoded or not) and from the `OPENDAL_*` variables
+    alone: in the documents, the logs and the run's own arguments,
+    `--flag VALUE` or `--flag=VALUE`, whether load takes them or not
+    (QA 30).  The ssh masters
     opendal's ssh leaves (`ssh -M -f -o ControlPersist=yes`, a daemon out
     of the archiver's group) are ended after each run however it ended:
     each sftp run gets its own `XDG_STATE_HOME` and its sockets get `ssh

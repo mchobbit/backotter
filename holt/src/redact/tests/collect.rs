@@ -84,6 +84,63 @@ fn stripped_strings() {
     }
 }
 
+/// A repository's login name and server that are too short, or a word of
+/// the dump's, to be replaced wherever they are (QA 30): where they stand
+/// as that, with the pseudonym they have there; root and an installer's
+/// hostname are kept.
+#[test]
+fn a_login_and_a_server_where_they_stand() {
+    let mut c = Collector::new();
+    c.learn(&dump());
+    c.learn_login(Some("bko"), Some("storage"));
+    c.learn_login(Some("root"), Some("debian"));
+    let r = c.seal();
+    for (t, want) in [
+        (
+            "OPENDAL_ENDPOINT=ssh://storage:22 OPENDAL_USER=bko x",
+            "OPENDAL_ENDPOINT=ssh://host2:22 OPENDAL_USER=user2 x",
+        ),
+        (
+            "[\"OPENDAL_USER\", \"bko\"],[\"OPENDAL_USER\",\"bko\"]",
+            "[\"OPENDAL_USER\", \"user2\"],[\"OPENDAL_USER\",\"user2\"]",
+        ),
+        (
+            "https://bko:x@storage/bko, bko@storage: no",
+            "https://user2:REDACTED@host2/bko, user2@host2: no",
+        ),
+        (
+            "ssh: connect to host storage port 22",
+            "ssh: connect to host host2 port 22",
+        ),
+        (
+            "hostname storage: no. Connection to storage closed.",
+            "hostname host2: no. Connection to host2 closed.",
+        ),
+        (
+            "host key is known for [storage]:2222 and",
+            "host key is known for [host2]:2222 and",
+        ),
+        (
+            "Host key for storage has changed",
+            "Host key for host2 has changed",
+        ),
+        (
+            "no room for storage on the host, //bko/x",
+            "no room for storage on the host, //bko/x",
+        ),
+        (
+            "bko-holt: /run/bko, storage: abko@a, bkos@a, @storages",
+            "bko-holt: /run/bko, storage: abko@a, bkos@a, @storages",
+        ),
+        (
+            "ssh://debian:22 OPENDAL_USER=root root@debian",
+            "ssh://debian:22 OPENDAL_USER=root root@debian",
+        ),
+    ] {
+        assert_eq!(r.text(t), want);
+    }
+}
+
 #[test]
 fn identifiers_go_everywhere_they_appear() {
     let d = dump();

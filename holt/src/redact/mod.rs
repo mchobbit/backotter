@@ -127,17 +127,51 @@ enum Edge {
     Right,
     /// Not preceded by one (a serial in FreeBSD's DISK-SERIALp2).
     Left,
+    /// A word that is a repository's login name where it stands: before
+    /// `@`, between an address's `//` and `:`, or after opendal's
+    /// `OPENDAL_USER` (a command line's or an `env` pair's).
+    Login,
+    /// A word that is its server there: after `//` or `@`, or where ssh's
+    /// errors name it ("connect to host HOST port 22", "No ED25519 host
+    /// key is known for [HOST]:2222").
+    Server,
 }
 
 impl Edge {
     fn fits(self, b: &[u8], i: usize, len: usize) -> bool {
         let edge = |c: u8| match self {
             Self::Any => false,
-            Self::Word | Self::Right | Self::Left => is_alnum(c),
+            Self::Word | Self::Right | Self::Left | Self::Login | Self::Server => is_alnum(c),
             Self::Hex => is_hex(c),
+        };
+        let next = b.get(i + len);
+        let after = |said: &[&str]| {
+            let b = b[..i].strip_suffix(b"[").unwrap_or(&b[..i]);
+            said.iter().any(|s| b.ends_with(s.as_bytes()))
         };
         (self == Self::Right || i == 0 || !edge(b[i - 1]))
             && (self == Self::Left || b.get(i + len).is_none_or(|&c| !edge(c)))
+            && match self {
+                Self::Login => {
+                    next == Some(&b'@')
+                        || next == Some(&b':') && after(&["//"])
+                        || after(&[
+                            "OPENDAL_USER=",
+                            "\"OPENDAL_USER\",\"",
+                            "\"OPENDAL_USER\", \"",
+                        ])
+                }
+                Self::Server => after(&[
+                    "//",
+                    "@",
+                    "to host ",
+                    "hostname ",
+                    "known for ",
+                    "key for ",
+                    "Connection to ",
+                ]),
+                _ => true,
+            }
     }
 }
 
@@ -173,6 +207,11 @@ enum Ident {
     /// (`Collector::learn_keyed`): the value, and each form it takes as
     /// [before, the value as written there, after].
     Keyed(Kind, String, Vec<[String; 3]>),
+    /// A repository's login name (`Kind::User`) or server
+    /// (`Kind::Hostname`), which is a `Name` too: replaced where it stands
+    /// as one (`Edge::Login`, `Edge::Server`) even if it is too short, or
+    /// too common a word, for that.
+    Login(Kind, String),
     /// A string given to be stripped (report-bug's `--strip-file`): replaced
     /// wherever it appears, as an other identifier.
     Strip(String),

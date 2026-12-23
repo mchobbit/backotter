@@ -2,7 +2,7 @@ use super::redactor::Redactor;
 use super::scrub::contains_word;
 use super::seal::Sealer;
 use super::tables::{GENERIC_LABELS, release_label, sysupdate_slot_label};
-use super::{Edge, Kind, Sub};
+use super::{Edge, Entry, Kind, Sub};
 use crate::report::udev_encode;
 
 impl Sealer {
@@ -345,7 +345,22 @@ impl Sealer {
         };
         self.entry(kind, orig, &pseudo);
         self.sub(orig, &pseudo, Edge::Any);
+        self.quoted(orig, &pseudo, Edge::Any);
         self.name_bin(orig, &pseudo);
+    }
+
+    /// `sub` for ORIG as it is between a shell's single quotes and in a
+    /// JSON string (or `{:?}`'s), where a quote or a backslash in it is
+    /// written another way: how a report has load's arguments.
+    fn quoted(&mut self, orig: &str, pseudo: &str, edge: Edge) {
+        let json = |s: &str| {
+            let mut j = String::new();
+            crate::json::escape(s, &mut j);
+            j[1..j.len() - 1].to_string()
+        };
+        let shell = |s: &str| s.replace('\'', "'\\''");
+        self.text_form(shell(orig), shell(pseudo), edge);
+        self.text_form(json(orig), json(pseudo), edge);
     }
 
     /// A value too short to replace wherever it appears (an sftp folder,
@@ -372,6 +387,27 @@ impl Sealer {
                 format!("{before}{pseudo}{after}"),
                 Edge::Right,
             );
+        }
+    }
+
+    /// A repository's login name or server ORIG where it stands as one,
+    /// with the pseudonym `name` gave it; one kept everywhere has none.
+    pub(super) fn login(&mut self, kind: Kind, orig: &str) {
+        let entry = |e: &&Entry| e.kind == kind && e.original == orig;
+        if let Some(p) = self
+            .r
+            .entries
+            .iter()
+            .find(entry)
+            .map(|e| e.pseudonym.clone())
+        {
+            let edge = if kind == Kind::User {
+                Edge::Login
+            } else {
+                Edge::Server
+            };
+            self.sub(orig, &p, edge);
+            self.quoted(orig, &p, edge);
         }
     }
 

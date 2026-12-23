@@ -88,10 +88,12 @@ impl Collector {
         self.add(Ident::Keyed(Kind::Secret, value.to_string(), forms));
     }
 
-    /// An sftp repository's server HOST and login name USER (crate::sftp:
+    /// A repository's server HOST and login name USER (crate::sftp:
     /// opendal's `OPENDAL_ENDPOINT` and `OPENDAL_USER` say them apart from
-    /// the address): a hostname and a user name, as a dump's are.  An IP
-    /// address is a secret (no short name); root is kept.
+    /// the address): a hostname and a user name, as a dump's are, and one
+    /// too short to be replaced as a word is where it stands as one
+    /// (`Ident::Login`).  An IP address is a secret (no short name); root
+    /// is kept.
     pub fn learn_login(&mut self, user: Option<&str>, host: Option<&str>) {
         if let Some(h) = host.map(str::trim).filter(|h| !h.is_empty()) {
             if h.contains(':') || h.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
@@ -102,17 +104,29 @@ impl Collector {
                 if let Some((short, _)) = h.split_once('.') {
                     self.add(Ident::Name(Kind::Hostname, short.to_string()));
                 }
+                self.add(Ident::Login(Kind::Hostname, h.to_string()));
             }
         }
         if let Some(u) = user.map(str::trim).filter(|u| !u.is_empty() && *u != "root") {
             self.see_text(u);
             self.add(Ident::Name(Kind::User, u.to_string()));
+            self.add(Ident::Login(Kind::User, u.to_string()));
         }
     }
 
     /// A key file named on the command line (--key-file NAME=FILE).
     pub fn learn_key_file(&mut self, path: &str) {
         self.key_path(path);
+    }
+
+    /// A key file named there by a relative PATH, which `learn_key_file`
+    /// doesn't take: its name, as a word.
+    pub fn learn_key_name(&mut self, path: &str) {
+        let name = path.rsplit('/').next().unwrap_or_default();
+        if !path.starts_with('/') && name.contains(char::is_alphanumeric) {
+            self.see_text(name);
+            self.add(Ident::Name(Kind::KeyFile, name.to_string()));
+        }
     }
 
     /// A string to strip (report-bug's `--strip-file`: a password hint,

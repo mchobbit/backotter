@@ -49,7 +49,7 @@ an issue at https://github.com/mchobbit/backotter/issues :
 GitHub issues are public, so by default every hostname, machine-id, UUID,
 serial number, label, user name (from /home paths and Ubuntu's USERDATA
 datasets, in the dump, the logs and the error output alike), key-file path,
-MAC address, repository (an sftp one's server, login name and folder too),
+MAC address, repository (its server, login name and folder too),
 password-file and ssh-key path gets a pseudonym (host-1,
 label2, bc000000-...-0003), the same one everywhere in the file, so
 references still resolve.  Sizes, offsets, feature flags, types and the
@@ -748,50 +748,182 @@ const KEY_PATH_FLAGS: [&str; 3] = ["--wipe-secret", "--ssh-key", "OPENDAL_KEY"];
 /// says where the repository is (crate::sftp, `env`).
 const SFTP_VARS: [&str; 3] = ["OPENDAL_ENDPOINT", "OPENDAL_ROOT", "OPENDAL_USER"];
 
-/// An sftp repository's folder, learned as a secret (replaced wherever it
-/// appears) when it is this long at least: a shorter one (`/bko`) would
-/// take bko-holt's own paths with it, so it is replaced only where it is
-/// said to be the folder (`short_root`).
+/// A repository's folder on its server, learned as a secret (replaced
+/// wherever it appears) when it is this long at least: a shorter one
+/// (`/bko`) would take bko-holt's own paths with it, so it is replaced only
+/// where it is said to be the folder (`short_root`, `learn_repo`).
 const SFTP_ROOT_MIN: usize = 8;
 
 /// A short sftp folder R, replaced only as opendal's `OPENDAL_ROOT`: in a
 /// log's command line (`OPENDAL_ROOT=R`, shell-quoted as `Cmd::shell`
 /// writes it) and in a plan's or an event's `env` pair (`["OPENDAL_ROOT",
-/// "R"]`, compact or pretty).  A log line or plan step that names it so
-/// would otherwise keep a folder named after a person or a machine.
+/// "R"]`, compact or pretty, or `"R/"`).  A log line or plan step that
+/// names it so would otherwise keep a folder named after a person or a
+/// machine.
 fn short_root(c: &mut Collector, r: &str) {
     let j = Value::Str(r.to_string()).compact();
     let j = j[1..j.len() - 1].to_string();
     let mut forms = vec![["OPENDAL_ROOT=".to_string(), load::shell_quote(r), String::new()]];
     for sep in [",", ", "] {
-        forms.push([format!("\"OPENDAL_ROOT\"{sep}\""), j.clone(), "\"".to_string()]);
+        for end in ["\"", "/\""] {
+            forms.push([format!("\"OPENDAL_ROOT\"{sep}\""), j.clone(), end.to_string()]);
+        }
     }
     c.learn_keyed(r, forms);
 }
 
+/// A repository's folder R on its server: whether it is replaced wherever
+/// it appears, or is too short for that (`SFTP_ROOT_MIN`); one with a
+/// letter that isn't ASCII, or its %XX, is in no path of bko-holt's.
+fn learn_root(c: &mut Collector, r: &str) -> bool {
+    let anywhere = r.len() >= SFTP_ROOT_MIN || !r.is_ascii() || r.contains('%');
+    if anywhere {
+        c.learn_secret(r);
+    } else {
+        short_root(c, r);
+    }
+    anywhere
+}
+
+/// A repository's address taken apart as it is written, one load or the
+/// archiver refuses too: its login name ("" for none), its server, what is
+/// between that and the folder (`:PORT`), and the folder.  It is
+/// `[rest:]SCHEME://[USER[:PASSWORD]@]SERVER[:PORT][/FOLDER]` (or without
+/// its `SCHEME://`, forgotten), or restic's `sftp:[USER@]SERVER:FOLDER`.
+/// None for a repository that names no server.
+fn address_parts(repo: &str) -> Option<(&str, &str, &str, &str)> {
+    let url = repo
+        .split_once("://")
+        .filter(|(scheme, _)| !scheme.contains(char::is_whitespace))
+        .map(|(_, rest)| rest);
+    let (at, folder) = if let Some(rest) = url.or_else(|| repo.strip_prefix("rest:")) {
+        rest.split_at(rest.find('/').unwrap_or(rest.len()))
+    } else {
+        let rest = repo.strip_prefix("sftp:")?;
+        // Not one of an IPv6 address's own colons.
+        let from = rest.find("]:").map_or(0, |i| i + 1);
+        rest.split_at(from + rest[from..].find(':')? + 1)
+    };
+    let (login, server) = at.rsplit_once('@').unwrap_or(("", at));
+    let (host, port) = match server.strip_prefix('[') {
+        Some(v6) => v6.split_once(']').unwrap_or((v6, "")),
+        None => server.split_at(server.rfind(':').unwrap_or(server.len())),
+    };
+    // One slash before it, however many the address has, and none after.
+    let folder = folder.trim_end_matches('/');
+    let slashes = folder.len() - folder.trim_start_matches('/').len();
+    host.contains(char::is_alphanumeric).then(|| {
+        let user = login.split(':').next().unwrap_or("");
+        (user, host, port, &folder[slashes.saturating_sub(1)..])
+    })
+}
+
+/// PART of a repository's address in the forms a report may have it in: as
+/// the address has it; its %XX decoded, as restic gives it to ssh, their
+/// bytes UTF-8 or else Windows-1252; that with U+FFFD for each letter that
+/// isn't ASCII, as a log in Windows-1252 is read; and with %XX for what a
+/// URL can't hold, as rustic-bko writes it.
+fn url_forms(part: &str) -> Vec<String> {
+    let b = part.as_bytes();
+    let mut bytes = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        let hex = part
+            .get(i + 1..i + 3)
+            .filter(|h| b[i] == b'%' && h.bytes().all(|c| c.is_ascii_hexdigit()))
+            .and_then(|h| u8::from_str_radix(h, 16).ok());
+        bytes.push(hex.unwrap_or(b[i]));
+        i += if hex.is_some() { 3 } else { 1 };
+    }
+    let plain = String::from_utf8(bytes)
+        .unwrap_or_else(|e| e.as_bytes().iter().map(|&c| windows_1252(c)).collect());
+    let lossy = plain
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { '\u{fffd}' })
+        .collect();
+    let encoded = plain
+        .bytes()
+        .map(|c| {
+            if c.is_ascii_graphic() && !b"\"%<>@\\^`{|}".contains(&c) {
+                char::from(c).to_string()
+            } else {
+                format!("%{c:02X}")
+            }
+        })
+        .collect();
+    let mut forms = vec![part.to_string()];
+    for f in [plain, lossy, encoded] {
+        if !forms.contains(&f) {
+            forms.push(f);
+        }
+    }
+    forms
+}
+
+/// The character byte C is in Windows-1252: Latin-1's, but for 0x80 to
+/// 0x9F (five of which it leaves undefined).
+fn windows_1252(c: u8) -> char {
+    const HIGH: [char; 32] = [
+        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
+        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
+        'ž', 'Ÿ',
+    ];
+    match c {
+        0x80..=0x9f => HIGH[usize::from(c - 0x80)],
+        _ => char::from(c),
+    }
+}
+
+/// A repository REPO (or a password file, which has no address): itself,
+/// and its address's server, login name and folder, which an sftp one's
+/// archiver steps (crate::sftp's `OPENDAL_*` variables), ssh and the
+/// archivers name apart from it.
+fn learn_repo(c: &mut Collector, repo: &str) {
+    // Its password as `Redactor::text` leaves it.
+    c.learn_secret(&load::plan::repo_redacted(repo));
+    let Some((user, host, port, folder)) = address_parts(repo) else {
+        return;
+    };
+    // The server as a URL parser writes it too: in lower case, an IPv6
+    // address in its shortest form.
+    let low = host.to_ascii_lowercase();
+    let low = low
+        .parse::<std::net::Ipv6Addr>()
+        .map_or(low, |a| a.to_string());
+    let mut hosts = url_forms(host);
+    hosts.extend(url_forms(&low));
+    for h in &hosts {
+        for u in url_forms(user) {
+            c.learn_login(Some(&u), Some(h));
+        }
+    }
+    for f in url_forms(folder).iter().filter(|f| !f.is_empty()) {
+        if !learn_root(c, f) {
+            // After its server, as an archiver's error names a file there.
+            for h in &hosts {
+                let h = if h.contains(':') {
+                    format!("[{h}]")
+                } else {
+                    h.clone()
+                };
+                let at = format!("{h}{port}{f}");
+                c.learn_keyed(&at, vec![[String::new(), at.clone(), String::new()]]);
+            }
+        }
+    }
+}
+
 /// What FLAG's VALUE teaches the Collector: a repository or a password
-/// file (`Kind::Secret`), an sftp repository's server, login name and
-/// folder too (crate::sftp: its archiver steps' `OPENDAL_*` variables say
-/// them apart), or a key file's path: --key-file NAME=FILE's FILE and
-/// `KEY_PATH_FLAGS`'.  A value that is itself a flag is a flag with its
+/// file (`learn_repo`), one of the `OPENDAL_*` variables that say an sftp
+/// repository's parts, or a key file's path: --key-file NAME=FILE's FILE
+/// and `KEY_PATH_FLAGS`'.  A value that is itself a flag is a flag with its
 /// value missing.
 fn learn_flag(c: &mut Collector, flag: &str, value: &str) {
     if value.starts_with("--") {
         return;
     }
-    let root = |c: &mut Collector, r: &str| {
-        if r.len() >= SFTP_ROOT_MIN {
-            c.learn_secret(r);
-        } else {
-            short_root(c, r);
-        }
-    };
     if SECRET_FLAGS.contains(&flag) {
-        c.learn_secret(value);
-        if let Some(Ok(s)) = crate::sftp::parse(value) {
-            c.learn_login(Some(&s.user), Some(&s.host));
-            root(c, &s.root);
-        }
+        learn_repo(c, value);
     } else if flag == "--key-file" {
         c.learn_key_file(value.split_once('=').map_or(value, |(_, f)| f));
     } else if KEY_PATH_FLAGS.contains(&flag) {
@@ -803,7 +935,38 @@ fn learn_flag(c: &mut Collector, flag: &str, value: &str) {
     } else if flag == "OPENDAL_USER" {
         c.learn_login(Some(value), None);
     } else if flag == "OPENDAL_ROOT" {
-        root(c, value);
+        learn_root(c, value);
+    }
+}
+
+/// What a load run's own ARGS teach the Collector, whether load takes them
+/// or not: each flag's value, after the flag or after a `=` (which load
+/// refuses).  A flag typed wrong doesn't say what its value is: an address
+/// is a repository's after any flag or none, and a path is a secret after
+/// a flag load doesn't know.  One argument with white space in it may be
+/// the whole command line (a shell's `"$args"`).
+fn learn_args(c: &mut Collector, args: &[String]) {
+    let unknown = |f: &str| {
+        f.starts_with('-')
+            && load::parse_args(&[f.to_string()]).is_err_and(|e| e.starts_with("unknown argument"))
+    };
+    let mut before = "";
+    for a in args {
+        for (f, v) in [(before, a.as_str())].into_iter().chain(a.split_once('=')) {
+            learn_flag(c, f, v);
+            if v.starts_with('-') {
+                continue;
+            }
+            if address_parts(v).is_some() || (v.contains('/') && unknown(f)) {
+                learn_repo(c, v);
+            } else if f == "--key-file" || KEY_PATH_FLAGS.contains(&f) {
+                c.learn_key_name(v.split_once('=').map_or(v, |(_, file)| file));
+            }
+        }
+        if a.contains(char::is_whitespace) {
+            learn_text_flags(c, a);
+        }
+        before = a;
     }
 }
 
@@ -820,6 +983,9 @@ fn learn_argv_values(c: &mut Collector, v: &Value) {
                     (None, _) => learn_argv_values(c, x),
                     _ => {}
                 }
+                if let Some((f, val)) = x.as_str().and_then(|x| x.split_once('=')) {
+                    learn_flag(c, f, val);
+                }
             }
         }
         Value::Obj(kv) => kv.iter().for_each(|(_, x)| learn_argv_values(c, x)),
@@ -828,9 +994,10 @@ fn learn_argv_values(c: &mut Collector, v: &Value) {
 }
 
 /// The same in free text (a log's or error output's command lines): each
-/// flag's next word, shell quotes and a JSON string's escapes taken off.
-/// A word in capitals is help's placeholder ("--password-file FILE",
-/// "--key-file NAME=FILE"), not a value.
+/// flag's next word, or the rest of its own after a `=`, shell quotes and a
+/// JSON string's escapes taken off.  A word in capitals is help's
+/// placeholder ("--password-file FILE", "--key-file NAME=FILE"), not a
+/// value.
 fn learn_text_flags(c: &mut Collector, text: &str) {
     let placeholder = |v: &str| {
         v.bytes()
@@ -849,12 +1016,13 @@ fn learn_text_flags(c: &mut Collector, text: &str) {
             }
         }
     }
-    for w in words.windows(2) {
-        let f = w[0].trim_start_matches(['\'', '"']);
+    let next = words.windows(2).map(|w| (w[0], w[1]));
+    for (f, v) in next.chain(words.iter().filter_map(|w| w.split_once('='))) {
+        let f = f.trim_start_matches(['\'', '"']);
         if !(SECRET_FLAGS.contains(&f) || f == "--key-file" || KEY_PATH_FLAGS.contains(&f)) {
             continue;
         }
-        let v = w[1]
+        let v = v
             .split('\\')
             .next()
             .unwrap_or("")
@@ -917,8 +1085,9 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
     // The last load run, its layout, plan and status.
     let mut layout: Option<(String, Value, String)> = None;
     let mut run_opts: Option<Options> = None;
-    // The run's free text, learned after the dumps so that what they hold
-    // keeps the pseudonyms it gets without it (RustAudit1 H5-01).
+    // The run's free text, learned after the dumps (as its arguments are)
+    // so that what they hold keeps the pseudonyms it gets without it
+    // (RustAudit1 H5-01).
     let mut run_text: Vec<String> = Vec::new();
     let run = last_run(sys, a);
     match &run {
@@ -970,19 +1139,10 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
                         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => notes.push(format!("{}: bigger than load reads ({} bytes); its plan isn't in the report", o.layout, crate::LAYOUT_MAX)),
                         Err(_) => notes.push(format!("{}: can't read it; its plan isn't in the report", o.layout)),
                     }
-                    for (_, f) in &o.key_files {
-                        c.learn_key_file(f);
-                    }
-                    if let Some(r) = &o.repo {
-                        c.learn_secret(r);
-                    }
-                    if let Some(p) = &o.password_file {
-                        c.learn_secret(p);
-                    }
                     run_opts = Some(o);
                 }
                 Ok(Parsed::Help) => {}
-                Err(e) => notes.push(format!("the load run's arguments don't parse ({e}); its plan isn't in the report")),
+                Err(e) => notes.push(format!("the load run's arguments don't parse ({}); its plan isn't in the report", load::plan::text_repo_redacted(&e))),
             }
         }
     }
@@ -995,6 +1155,9 @@ pub fn build(sys: &Sys, a: &Args, now: &str) -> Bundle {
     }
     if let Some((_, v, _)) = &layout {
         c.learn(v);
+    }
+    if let Some(r) = &run {
+        learn_args(&mut c, &r.args);
     }
     for t in &run_text {
         c.learn_text(t);
@@ -2476,6 +2639,215 @@ mod tests {
         for kept in ["/mnt/bko-target", "/run/bko-holt/archiver-profile.toml"] {
             assert!(txt.contains(kept), "{kept} not in:\n{txt}");
         }
+    }
+
+    /// The report on a load run of ARGS that said SAID: the recorded run,
+    /// or with WORDS one given after `--`, WORDS before its arguments.  A
+    /// --stderr file holds SAID too.
+    fn report_on(args: &[String], said: &[u8], words: Option<&[&str]>) -> Bundle {
+        let t = Tree::new("report-bug-run-args");
+        t.debian13();
+        t.file("/proc/self/mountinfo", "")
+            .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+        t.disk("vdb", "253:16", &[], 512)
+            .file("/sys/block/vdb/size", "33554432\n");
+        t.file("/srv/l/layout.json", load::layout::sample::bios_mbr());
+        t.file("/root/errors.txt", said);
+        let refused = load::parse_args(args)
+            .err()
+            .map(|e| format!("bko-holt load: {e}\n"));
+        let err = refused.unwrap_or_default() + &String::from_utf8_lossy(said);
+        t.file(
+            &format!("{RUN_DIR}/{LAST_RUN}"),
+            load_run_record(args, 1, &err, "/srv/l", None).pretty(),
+        );
+        let a = Args {
+            stderr: vec![t.root().join("root/errors.txt").display().to_string()],
+            load_args: words.map(|w| s(w).into_iter().chain(args.iter().cloned()).collect()),
+            ..Args::default()
+        };
+        let sys = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        build(&sys, &a, "2026-12-23T12:00:00Z")
+    }
+
+    /// Nothing of the repository, the password file and the ssh key in a
+    /// load run's own arguments is in its report (QA 30), whichever way
+    /// they got there (`report_on`), each value after its flag or after a
+    /// `=`, which load refuses: not the address, its login name, server or
+    /// folder, as they are written or as ssh and the archivers say them.
+    #[test]
+    fn a_load_runs_own_arguments_are_learned() {
+        let cases: [(&str, &[u8], &[&str]); 11] = [
+            (
+                "sftp://zelda@hyrule.example.org:2222/srv/bko/castle",
+                b"zelda@hyrule.example.org: Permission denied (publickey).\n",
+                &["zelda", "hyrule", "castle"],
+            ),
+            // Too short, or a word of the dump's: replaced where they stand.
+            (
+                "sftp://zoe@[fd00::77]:2222/navi/",
+                b"zoe@fd00::77: Permission denied (publickey).\n{\"env\":[[\"OPENDAL_ROOT\",\"/navi/\"],[\"OPENDAL_USER\",\"zoe\"]]}\n",
+                &["zoe", "fd00::77", "navi"],
+            ),
+            (
+                "sftp://zoe@storage/navi",
+                b"No ED25519 host key is known for storage and you have requested strict checking.\n",
+                &["zoe", "//storage", "@storage", "for storage", "navi"],
+            ),
+            (
+                "sftp://zelda:s3cret@hyrule/srv/bko/castle",
+                b"zelda@hyrule: Permission denied (publickey).\n",
+                &["zelda", "s3cret", "hyrule", "castle"],
+            ),
+            (
+                "sftp://m%FCller@hyrule/b%FCro",
+                b"m\xfcller@hyrule: Permission denied (publickey).\nno /b\xfcro/config\n",
+                &["ller", "hyrule", "ro/config", "%FC"],
+            ),
+            (
+                "rest:https://zelda:s3cret@hyrule.example.org:8000/navi/",
+                b"error for url (https://hyrule.example.org:8000/navi/config)\nHead \"https://zelda:***@hyrule.example.org:8000/navi/config\": 401\n",
+                &["zelda", "s3cret", "hyrule", "navi"],
+            ),
+            (
+                "rest:http://zoe:s3cret@[FD00:0::77]:8000/castle",
+                b"error for url (http://[fd00::77]:8000/castle/config)\nHead \"http://zoe:***@[fd00::77]:8000/castle/config\": 401\n",
+                &["zoe", "s3cret", "FD00", "fd00::77", "castle"],
+            ),
+            (
+                "rest:https://m%C3%BCller@hyrule.example.org/b%C3%BCro",
+                "müller@hyrule: no /büro/config\n".as_bytes(),
+                &["ller", "hyrule", "ro/config", "%C3%BC"],
+            ),
+            (
+                "rest:https://müller@Hyrule.example.org/büro",
+                b"error for url (https://m%C3%BCller:***@hyrule.example.org/b%C3%BCro/config)\n",
+                &["ller", "yrule", "ro/config", "%C3%BC"],
+            ),
+            // Quoted another way in a shell's line and in `{:?}`.
+            (
+                r"rest:https://HYRULE\zelda@lake/srv/ganon's",
+                br"Head https://HYRULE%5Czelda:***@lake/srv/ganon's/config: 401",
+                &["zelda", "HYRULE", "lake", "ganon"],
+            ),
+            (
+                "sftp:zelda@hyrule:srv/castle",
+                b"subprocess ssh: zelda@hyrule: Permission denied (publickey).\nno srv/castle/config\n",
+                &["zelda", "hyrule", "castle"],
+            ),
+        ];
+        let mut left = Vec::new();
+        for (repo, said, secrets) in cases {
+            for (eq, words) in [
+                (false, None),
+                (false, Some(&[][..])),
+                (false, Some(&["load"][..])),
+                (true, None),
+                (true, Some(&[][..])),
+            ] {
+                let mut args = s(&["/srv/l/layout.json", "--map", "vda=vdb"]);
+                for (f, v) in [
+                    ("--repo", repo),
+                    ("--password-file", "/root/malon's triforce.pw"),
+                    ("--ssh-key", "/root/.ssh/id_epona"),
+                ] {
+                    if f == "--ssh-key" && !repo.starts_with("sftp://") {
+                        continue;
+                    }
+                    if eq {
+                        args.push(format!("{f}={v}"));
+                    } else {
+                        args.extend(s(&[f, v]));
+                    }
+                }
+                let taken = crate::sftp::parse(repo).is_none_or(|r| r.is_ok());
+                let parsed = taken && !eq && words != Some(&["load"]);
+                let b = report_on(&args, said, words);
+                let txt = &b.text;
+                // The plan of a run load takes is there, with an sftp
+                // address's variables.
+                assert_eq!(
+                    txt.contains("==== plan for that run"),
+                    parsed,
+                    "{args:?}:\n{txt}"
+                );
+                assert_eq!(
+                    txt.contains("OPENDAL_ENDPOINT=ssh://"),
+                    parsed && repo.starts_with("sftp://"),
+                    "{args:?}:\n{txt}"
+                );
+                for x in secrets.iter().chain(&["malon", "triforce", "id_epona"]) {
+                    for l in txt.lines().filter(|l| l.contains(x)) {
+                        left.push(format!("{repo} {eq} {words:?}: {x:?} in {l}"));
+                    }
+                }
+                assert!(
+                    b.notes.iter().all(|n| !n.contains("s3cret")),
+                    "{:?}",
+                    b.notes
+                );
+            }
+        }
+        assert!(left.is_empty(), "{}", left.join("\n"));
+    }
+
+    /// Arguments load refuses for another reason than a `=` (QA 30): a key
+    /// file that isn't an absolute path, a flag typed wrong before an
+    /// address or a file, a flag without its value, all of them as one.
+    /// What isn't a repository's or a key's stays.
+    #[test]
+    fn a_refused_load_runs_arguments_are_learned() {
+        let repo = "sftp://zelda@hyrule/srv/bko/castle";
+        for args in [
+            &["--repo", repo, "--ssh-key", "id_epona"][..],
+            &["--repo", repo, "--ssh-key=~/.ssh/id_epona"],
+            &["--repo", repo, "--sshkey", "/root/.ssh/id_epona"],
+            &["--repositry", repo, "--sshkey=~/.ssh/id_epona"],
+            &[
+                "--key-file",
+                "cryptroot=keys/id_epona",
+                "--repo",
+                repo,
+                "--password-file",
+            ],
+            &["--key-file", "/root/id_epona", "-r", repo],
+            &["--repo sftp://zelda@hyrule/srv/bko/castle --ssh-key /root/.ssh/id_epona"],
+        ] {
+            let mut all = s(&[
+                "/srv/l/layout.json",
+                "--map",
+                "vda=vdb",
+                "--target",
+                "/mnt/castle-1",
+            ]);
+            all.extend(s(args));
+            assert!(load::parse_args(&all).is_err(), "{all:?}");
+            for words in [None, Some(&[][..])] {
+                let txt = report_on(&all, b"", words).text;
+                let kept = "command: bko-holt load /srv/l/layout.json --map vda=vdb --target /mnt/castle-1 ";
+                assert!(txt.contains(kept), "{txt}");
+                for x in ["zelda", "hyrule", "/srv/bko", "epona"] {
+                    assert!(!txt.contains(x), "{args:?}: {x} in:\n{txt}");
+                }
+            }
+        }
+    }
+
+    /// `--FLAG=VALUE` in a file's text or its argument lists teaches what
+    /// `--FLAG VALUE` does (QA 30); help's placeholders stay.
+    #[test]
+    fn a_value_after_an_equals_sign_is_learned() {
+        let text = "$ rustic-bko --repository=rest:https://zelda@hyrule/castle '--password-file=/root/triforce.pw' ls\n\
+                    unknown argument \"--ssh-key=/root/.ssh/id_epona\"\n--key-file=NAME=FILE\n\
+                    {\"event\":\"cmd\",\"argv\":[\"rustic-bko\",\"--password-file=/root/bolero.pw\",\"ls\"]}\n";
+        let mut c = Collector::new();
+        learn_attachment(&mut c, text);
+        assert_eq!(
+            c.seal().text(text),
+            "$ rustic-bko --repository=REDACTED1 '--password-file=REDACTED2' ls\n\
+             unknown argument \"--ssh-key=/root/.ssh/keyfile1\"\n--key-file=NAME=FILE\n\
+             {\"event\":\"cmd\",\"argv\":[\"rustic-bko\",\"--password-file=REDACTED3\",\"ls\"]}\n"
+        );
     }
 
     /// A text-mode run's record holds no repository URL's password: not in

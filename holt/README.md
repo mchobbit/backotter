@@ -651,7 +651,8 @@ they fail.
 It's redacted unless `--no-redact` (`src/redact.rs`).  Every hostname,
 machine-id, UUID and GUID (ZFS's too), serial number and WWID, label, user
 name (from /home and Ubuntu's USERDATA datasets), key-file path, MAC address,
-MBR disk signature, hostid, repository and password-file path gets a
+MBR disk signature, hostid, repository (its server, login name and folder
+too), password-file and ssh-key path gets a
 pseudonym, the same one in every form it takes: upper and lower case, with
 and without dashes, md's colon form, device-mapper's doubled dashes, GPT's
 mixed-endian bytes inside EFI load options and boot code.  Sizes, offsets,

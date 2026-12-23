@@ -357,10 +357,11 @@ impl Sealer {
             }
         }
         // A keyed value last: one also learned whole (a path) keeps that
-        // pseudonym, and the path's own replacement is still made.
+        // pseudonym, and the path's own replacement is still made.  And a
+        // login, once its name has a pseudonym or is kept.
         let (keyed, idents): (Vec<Ident>, Vec<Ident>) = idents
             .into_iter()
-            .partition(|i| matches!(i, Ident::Keyed(..)));
+            .partition(|i| matches!(i, Ident::Keyed(..) | Ident::Login(..)));
         for id in idents.into_iter().chain(keyed) {
             match id {
                 Ident::Name(Kind::Hostname, _) | Ident::Dec(..) => {}
@@ -376,9 +377,11 @@ impl Sealer {
                     }
                 }
                 Ident::Name(Kind::Serial, s) => self.name(Kind::Serial, &s, "serial"),
+                Ident::Name(Kind::KeyFile, s) => self.name(Kind::KeyFile, &s, "keyfile"),
                 Ident::Name(k, s) => self.name(k, &s, "name"),
                 Ident::Path(k, p) => self.path(k, &p),
                 Ident::Keyed(k, v, forms) => self.keyed(k, &v, &forms),
+                Ident::Login(k, n) => self.login(k, &n),
                 Ident::Strip(t) => self.strip(&t),
             }
         }

@@ -3685,7 +3685,10 @@ says how many.
   It asks no testbed; `start` refuses while it lists anything.
 - `bs1-all dry-run [--lanes ...] [--only ROW...]` prints the check, every
   lane's steps as backshot1 commands and the rows that have no record yet;
-  nothing runs.
+  nothing runs.  A cycle row whose run's record here says attended in
+  `baseline/unlock.txt` shows `A.cycle: PARKED: ...`: cycle refuses that
+  run, so the driver parks the row there, before cycle runs (such a row
+  wants mode steps, as lib-gnomeos-x13's).
 - The user's part: each testbed on its PSU, lid open, its USB Ethernet in,
   its stick in one of its own ports (never a hub), no other USB stick,
   nobody else's session on them; the controller on power (Bigfoot's UPS).  Then they type a

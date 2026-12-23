@@ -1843,7 +1843,13 @@ What the VMs could not answer:
   volume was; bs1-verify then checks those volumes (named on the baseline's
   `own:` line) at the restored boot as it does a record's
   (test_bs1_sysupdate). bs1-all's queue has the run as `lib-gnomeos-x13`
-  (unlock `own`, cycle, A and B, check-boot of the default slot).
+  (unlock `own`, steps mode, A and B, check-boot of the default slot). Not
+  cycle: this run's phase 1 wrote the old classifier's words to its
+  `baseline/unlock.txt` (with no record, "attended: not set up to unlock
+  from the drive", `root typed`), which `backshot1 cycle` refuses; steps
+  mode runs A's steps one by one, nobody typing. A's verify then has no
+  `own:` line to check the token by; B's phase 1, on the restored system,
+  records one.
 - **PCR 5 is not in the policy on x13's firmware.** `systemd-pcrlock
   make-policy` drops PCRs 0, 1, 2, 4, 5, 7, 11, 14 and 15 ("event log contains
   unrecognized measurements": the Lenovo config variable, the GPT measurement,

@@ -13,7 +13,8 @@
 //!   meanwhile); then a check without `--read-data` of each snapshot, and
 //!   those whose blobs or trees are now missing tagged `bko-unchecked` and
 //!   `bko-damaged`; the damage mark removed only when every other check
-//!   passed.  The next backup uploads again the missing blobs of files
+//!   passed and the drive was synced.  The next backup uploads again the
+//!   missing blobs of files
 //!   still on the machine; the first due prune after a checked backup
 //!   forgets this tool's damaged snapshots of its group still missing
 //!   blobs or trees (open question 19, changed 2026-12-22), and keeps
@@ -63,7 +64,7 @@ pub fn check(h: &mut dyn Host, full: bool, repair: bool, rep: &mut Report) -> Re
         rep.say(l);
     })?;
     if repair {
-        return self::repair(&o, machine.as_ref(), &st.dir, rep);
+        return self::repair(h, &o, machine.as_ref(), &st.dir, rep);
     }
     let ids = if full {
         let ids = owed::whole_read_ids(&o.snaps);
@@ -124,6 +125,7 @@ fn only_missing_blobs(c: &crate::rustic::Checked) -> bool {
 
 #[allow(clippy::too_many_lines, reason = "the repair, step by step")]
 fn repair(
+    sys: &dyn Host,
     o: &super::Opened,
     machine: Option<&Machine>,
     dir: &Path,
@@ -242,6 +244,16 @@ fn repair(
     // 4. The snapshots whose blobs or trees went with them; any other
     // failed check keeps the mark.
     let tagged_damaged = tag_lost(r, rep)?;
+    // On the drive before the mark goes: later backups would reuse a bad
+    // pack it still had.
+    if let Some(e) = sys.sync_target() {
+        return Err(failed(
+            "sync_failed",
+            format!(
+                "{e}; what the repair changed may not be on it: run `bko-backup check --repair` again"
+            ),
+        ));
+    }
     owed::clear_damage(dir).map_err(|e| failed("state", e))?;
     rep.say(&format!(
         "repaired: {} pack(s) taken out of the index, {tagged_damaged} snapshot(s) tagged bko-damaged (each can't be restored whole while its blobs are missing; its other files can); the next backup uploads again the blobs of files still on the machine, and the first due prune after a checked backup forgets this machine's damaged snapshots still missing blobs (their other files go with them), keeping those whole again",

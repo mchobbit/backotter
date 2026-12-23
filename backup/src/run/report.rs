@@ -25,7 +25,8 @@ pub struct Report {
     pub first_id: Option<String>,
     /// Its ID now (each tag change saves it anew).
     pub id: Option<String>,
-    /// Its read-back passed and `bko-unchecked` was removed.
+    /// Its read-back passed and `bko-unchecked` was removed, the drive
+    /// synced after it.
     pub checked: bool,
     /// Entries it couldn't read (`partial:N`).
     pub partial: usize,

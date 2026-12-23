@@ -332,7 +332,8 @@ bko-backup --version [--json]
 Exit status: 0 checked; 1 failed (the snapshot, if saved, stays
 `bko-unchecked`; or, once checked, its step 14 was stopped by a signal
 or its prune's read failed: result `checked: true`, the read owed to
-the next run's step 11); 2 bad arguments or config; 3 refused (not root, not
+the next run's step 11; or the local drive couldn't be synced: step
+12); 2 bad arguments or config; 3 refused (not root, not
 Linux, unsupported system or layout, an uncovered file system, a token-only LUKS volume,
 another machine's repository: said why); 4 deferred (target absent,
 system busy: the timer tries again); 5 checked but partial (files that
@@ -725,7 +726,11 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
 12. **Result.**  Pass: `tag --add partial:N` if partial, then `tag --remove
     bko-unchecked` (each tag change gives a new ID; the tool finds it again
     as bko-store's `renamed` does and logs both IDs); `layouts-since` set
-    if it had none.  Fail: the snapshot stays `bko-unchecked`, both IDs
+    if it had none.  A local drive is synced (`syncfs`) before the tags
+    and after them, after step 14, and before the result is written: one
+    that can't be has dropped out, and the run fails (exit 1), its result
+    `checked: true` only when the sync after the tags had passed.
+    Fail: the snapshot stays `bko-unchecked`, both IDs
     said, exit 1.
 13. **Damaged repository.**  When the check names a pack that fails its
     read (not only a mismatch in the tool's own files), the repository is
@@ -926,7 +931,8 @@ this spec left it open, and what later steps fill in:
   still has; when none of up to 64 can be read, the install-ID check
   passes (the `repository_id` check still holds).  `check --repair`
   tags a snapshot whose tree was lost `bko-unchecked` and
-  `bko-damaged`; any other failed check keeps the damage mark (exit 1).
+  `bko-damaged`; any other failed check keeps the damage mark (exit 1),
+  as does a drive that can't be synced once the repair is done.
   The first run whose read-back passes and whose prune is due forgets
   this tool's damaged snapshots of its group still missing blobs, in
   step 14 before the prune (open question 19, changed 2026-12-22; BB11

@@ -359,10 +359,10 @@ pub trait Host {
         let _ = paths;
         std::collections::BTreeMap::new()
     }
-    /// The exit path: the local target's file system synced (`syncfs`),
-    /// so a drive pulled once the run says it is done keeps what it
-    /// wrote; why not, when that failed.  Nothing for a REST target or
-    /// when no drive was found.
+    /// The local target's file system synced (`syncfs`), so a drive
+    /// pulled once the run says it is done keeps what it wrote; why not,
+    /// when that failed (told once: the next call may pass).  Nothing for
+    /// a REST target or when no drive was found.
     fn sync_target(&self) -> Option<String> {
         None
     }
@@ -545,8 +545,7 @@ pub fn run(h: &mut dyn Host, o: &Options, rep: &mut Report) -> Result<usize, Sto
             rep.say(&format!("release: {l}"));
         }
     }
-    finish(h, rep, &mut ctx, &done);
-    done
+    finish(h, rep, &mut ctx, done)
 }
 
 /// The databases' warning (Consistency model, Databases), once the
@@ -1194,6 +1193,9 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         .id
         .clone()
         .ok_or_else(|| failed("internal", "no snapshot"))?;
+    // What was read back is on the drive before the tags call it checked,
+    // and the tags are before the run does.
+    synced(h, rep)?;
     let mut now = id;
     let mut snap = None;
     for t in decide::pass_tags(rep.partial) {
@@ -1207,6 +1209,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
         rep.id = Some(s.id.clone());
         snap = Some(s);
     }
+    synced(h, rep)?;
     rep.checked = true;
     if st.layouts_since.is_none() {
         if let Some(s) = &snap {
@@ -1284,6 +1287,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
     }
     // A signal during step 14's last call: the exit path, as at any step.
     stopped(h)?;
+    synced(h, rep)?;
     // 15. Store files.
     if let Some(m) = &ctx.machine {
         store_files(m, &opened, &layout, &st, &setup, &headers, rep);
@@ -2387,9 +2391,37 @@ fn store_files(
     }
 }
 
+/// The run's Stop when the drive couldn't be synced (E, `sync_target`'s).
+fn unsynced(rep: &Report, e: &str) -> Stop {
+    let left = if rep.checked {
+        format!(
+            "{} is checked, but what the run changed after that may not be on it",
+            rep.snapshot_words()
+        )
+    } else {
+        format!(
+            "what the run wrote last may not be on it, so {} doesn't count as checked",
+            rep.snapshot_words()
+        )
+    };
+    failed("sync_failed", format!("{e}; {left}"))
+}
+
+/// The local drive synced, and the run failed when it couldn't be: a drive
+/// that dropped out after the last read is found out here alone.
+fn synced(h: &dyn Host, rep: &Report) -> Result<(), Stop> {
+    h.sync_target().map_or(Ok(()), |e| Err(unsynced(rep, &e)))
+}
+
 /// Every exit path: the run's secrets in RAM zeroed and removed, the
-/// result in the log, the log copied to the store, both pruned.
-fn finish(h: &dyn Host, rep: &mut Report, ctx: &mut Ctx, done: &Result<usize, Stop>) {
+/// drive synced (a pass that couldn't be isn't one), the result in the
+/// log, the log copied to the store, both pruned.  How the run ended.
+fn finish(
+    h: &dyn Host,
+    rep: &mut Report,
+    ctx: &mut Ctx,
+    done: Result<usize, Stop>,
+) -> Result<usize, Stop> {
     let work = h.paths().work.clone();
     // Only the run's own work folder, in its namespace: a run that never
     // started has none (and the host's /run/bko-backup isn't its own).
@@ -2409,17 +2441,25 @@ fn finish(h: &dyn Host, rep: &mut Report, ctx: &mut Ctx, done: &Result<usize, St
             let _ = std::fs::remove_file(&sj);
         }
     }
-    let line = report::last_line(rep, done);
     // What the run wrote is on the drive before it says so.
-    if let Some(e) = h.sync_target() {
-        rep.say(&e);
-    }
+    let done = match h.sync_target() {
+        Some(e) if done.is_ok() && !rep.dry_run => Err(unsynced(rep, &e)),
+        Some(e) => {
+            rep.note(e);
+            done
+        }
+        None => done,
+    };
+    let line = report::last_line(rep, &done);
     rep.say(&line);
     let Some((logs, name)) = ctx.logs.take() else {
-        return;
+        return done;
     };
     let dir = logs.run_path(&name);
-    let _ = std::fs::write(dir.join("result.json"), report::run_doc(rep, done).pretty());
+    let _ = std::fs::write(
+        dir.join("result.json"),
+        report::run_doc(rep, &done).pretty(),
+    );
     if let Some(m) = &ctx.machine {
         match m.logs() {
             Ok(store_logs) => {
@@ -2434,8 +2474,11 @@ fn finish(h: &dyn Host, rep: &mut Report, ctx: &mut Ctx, done: &Result<usize, St
     let _ = logs.prune(store::LOGS_KEPT, &name);
     if ctx.machine.is_some() {
         // The log just copied.
-        let _ = h.sync_target();
+        if let Some(e) = h.sync_target() {
+            rep.say(&e);
+        }
     }
+    done
 }
 
 /// `bko-backup run` on this machine (Linux, as root).

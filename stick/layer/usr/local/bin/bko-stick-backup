@@ -78,8 +78,9 @@
 # USB, or an SD card (mmcblk*); those are left alone.
 #
 # When the backup won't fit, it offers to leave a folder out (on a terminal; a
-# run without one needs --exclude or --try-anyway): a separate mount, a
-# top-level folder of /, a folder of /var outside /var/lib or a /home/<user>,
+# run without one needs --exclude or --try-anyway): a separate mount (one
+# under /var/lib too, as /var/lib/docker), a top-level folder of /, a folder
+# of /var outside /var/lib or a /home/<user>,
 # never one the system can't boot or run without (the system folders, /nix,
 # /gnu, /ostree, /sysroot, /var, /var/lib, or one holding the kernel, init or
 # the package database).  What's left out is said in the snapshot's tags (excluded:PATH),
@@ -514,9 +515,11 @@ in_src() {
 # each top-level folder of /, each folder of /var but /var/lib, /home and
 # each /home/<user>, by their real paths in the installed system; never / or
 # a folder it can't boot or run without: the FHS system folders, the stores
-# and deployments (/nix, /gnu, /ostree, /sysroot), /var itself and /var/lib,
+# and deployments (/nix, /gnu, /ostree, /sysroot), /var itself and /var/lib
+# (whose folders only when one is a mount point of its own: /var/lib/docker),
 # and any folder that holds (as named, or where a symlink leads) the kernel
-# and its modules, init, or the package database (VITAL).  On a deepin 25
+# and its modules, init, or the package database (VITAL, /var/lib/dpkg and
+# the like among them).  On a deepin 25
 # those are its deployments (/ostree) and all of /persistent, the layers of
 # /usr and /etc and the system's /var, but for the users' own
 # /persistent/home (its /home).
@@ -526,7 +529,10 @@ candidates() {
     local t rel d b v p var_real vital=()
     local VITAL=(/boot /init /sbin/init /usr/sbin/init /lib/systemd/systemd /usr/lib/systemd/systemd /lib/modules
         /usr/lib/modules /var/lib /var/db/pkg /var/db/xbps /var/log/packages /usr/lib/sysimage /lib/apk/db
-        /nix/store /nix/var /gnu/store /var/guix /ostree /sysroot)
+        /nix/store /nix/var /gnu/store /var/guix /ostree /sysroot
+        /var/lib/dpkg /var/lib/apt /var/lib/rpm /var/lib/dnf /var/lib/yum /var/lib/zypp /var/lib/pacman
+        /var/lib/portage /var/lib/eopkg /var/lib/swupd /var/lib/nixos /var/lib/snapd /var/lib/alternatives
+        /var/lib/xbps /var/lib/apk)
     HOME_REAL=$(echo /home | resolve_in_src)
     var_real=$(echo /var | resolve_in_src)
     for v in "${VITAL[@]}"; do
@@ -542,13 +548,18 @@ candidates() {
         done
         echo "$HOME_REAL"
     } | resolve_in_src | sort -u >"$WORK/candidates.list"
+    while read -r t; do echo "${t#"$SRC"}"; done < <(findmnt -R -nro TARGET "$SRC") | resolve_in_src | sort -u >"$WORK/mounts.list"
     while IFS= read -r rel; do
         case $rel in
             "" | / | /bin | /bin/* | /boot | /boot/* | /dev | /dev/* | /efi | /efi/* | /etc | /etc/* | /lib | /lib/* | \
                 /lib32 | /lib32/* | /lib64 | /lib64/* | /libx32 | /libx32/* | /lost+found | /proc | /proc/* | /run | /run/* | \
                 /sbin | /sbin/* | /sys | /sys/* | /usr | /usr/* | /nix | /nix/* | /gnu | /gnu/* | /ostree | /ostree/* | \
-                /sysroot | /sysroot/* | /var | /var/lib | /var/lib/*) continue ;;
+                /sysroot | /sysroot/* | /var | /var/lib) continue ;;
             *,*) continue ;;    # a tag can't hold it
+            # A filesystem of its own under /var/lib (/var/lib/docker,
+            # /var/lib/libvirt/images, /var/lib/mysql) may be left out, but
+            # for VITAL's; a plain folder there never.
+            /var/lib/*) grep -qxF -- "$rel" "$WORK/mounts.list" || continue ;;
         esac
         for v in ${vital[@]+"${vital[@]}"}; do
             [[ $v == "$rel" || $v == "$rel"/* ]] && continue 2

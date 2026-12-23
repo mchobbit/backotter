@@ -404,16 +404,20 @@ class LeaveOut(Base):
     def test_never_what_the_system_boots_or_runs_from(self):
         # F7: the stores and deployments, /var and /var/lib, and any folder
         # holding (or where a link leads to) init, the kernel's modules or
-        # the package database.
+        # the package database; a folder of /var/lib only when it is a
+        # mount point of its own, and not a package database's even then.
         plain(self.src)
         put(self.src, {"nix/store/abc-init/init": "x", "gnu/store/def/f": "x", "sysroot/ostree/f": "x",
                        "var/cache/big/f": "x", "var/db/xbps/pkgdb-0.38.plist": "x", "var/lib/docker/f": "x",
+                       "var/lib/plain/f": "x", "var/lib/dpkg/status": "x", "var/lib/libvirt/images/vm.qcow2": "x",
                        "var/home/u/f": "x", "data/init/systemd": "x", "sbin/init": ("../data/init/systemd",),
                        "pkgs/packages/bash": "x", "var/spool/f": "x"})
         os.makedirs(self.src / "var/log/x")
         os.symlink("../../pkgs/packages", self.src / "var/log/packages")
-        got, out = self.offered(False, ["", "/nix", "/var/lib/docker", "/var/cache"])
-        self.assertEqual(got, ["/home", "/home/ada", "/opt", "/srv", "/var/cache", "/var/home", "/var/spool"], out)
+        got, out = self.offered(False, ["", "/nix", "/var/lib/docker", "/var/lib/dpkg", "/var/lib/libvirt/images",
+                                        "/var/cache"])
+        self.assertEqual(got, ["/home", "/home/ada", "/opt", "/srv", "/var/cache", "/var/home", "/var/lib/docker",
+                               "/var/lib/libvirt/images", "/var/spool"], out)
 
 
 @unittest.skipUnless(BASH, "needs bash")

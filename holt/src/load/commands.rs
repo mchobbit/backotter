@@ -13384,9 +13384,11 @@ impl Builder<'_> {
     /// kernel-linus-latest).  Left out: PCLinuxOS and Qubes OS, a dump that
     /// has `boot.package_db`, and an empty list load gave dracut (layout.rs,
     /// `dracut_for_an_empty_list`; the user, 2026-12-22): that one names no
-    /// other package manager's packages and is planned, with a note.  ostree
-    /// and transactional-update systems take their own boot stage, which
-    /// remakes no initramfs.
+    /// other package manager's packages and is planned, with a note.  Nor is
+    /// one meant that isn't there: a dump that couldn't read rpm's database
+    /// has none, and found the generator by its program.  ostree and
+    /// transactional-update systems take their own boot stage, which remakes
+    /// no initramfs.
     fn foreign_package_list(&self) -> Option<String> {
         use super::layout::ASSUMED;
         if self.layout.v.at(&["boot", "package_db"]).is_some()
@@ -13412,10 +13414,10 @@ impl Builder<'_> {
         ) {
             return None;
         }
-        let packages = self.layout.v.at(&["boot", "packages"]);
+        let packages = self.layout.v.at(&["boot", "packages"])?;
         if crate::boot::RPM_FAMILY_PACKAGES
             .iter()
-            .any(|k| packages.and_then(|p| p.get(k)).is_some())
+            .any(|k| packages.get(k).is_some())
         {
             return None;
         }

@@ -1008,8 +1008,9 @@ fn fedora_tree(file: &str, mok: bool) -> Tree {
 
 /// rpm gives no list (audit gap-silent-dump-2): the dump says so and lists
 /// nothing, rather than an empty list; the generator is found by its program,
-/// and the plan is the same.  With no program either, load refuses and names
-/// the cause.
+/// and the plan is the same, also of such a dump without `package_db`: no
+/// list isn't another package manager's.  With no program either, load
+/// refuses and names the cause.
 #[test]
 fn fedora_whose_rpm_gives_no_list() {
     let file = "\\EFI\\fedora\\shimx64.efi";
@@ -1027,20 +1028,31 @@ fn fedora_whose_rpm_gives_no_list() {
         "{w}"
     );
     assert!(!w.contains("load refuses"), "{w}");
-    let b = plan(&v);
-    assert!(b.problems.is_empty(), "{:?}", b.problems);
-    assert_eq!(boot_stage(&b), boot_stage(&listed));
+    let without_db = |v: &Value| {
+        let mut v = v.clone();
+        if let Some(Value::Obj(o)) = v.at_mut(&["boot"]) {
+            o.retain(|(k, _)| k != "package_db");
+        }
+        v
+    };
+    for v in [&v, &without_db(&v)] {
+        let b = plan(v);
+        assert!(b.problems.is_empty(), "{:?}", b.problems);
+        assert_eq!(boot_stage(&b), boot_stage(&listed));
+    }
 
     let v = run(&fedora_tree(file, true), true, FakeRunner::default());
     let w = warned(&v);
     assert!(w.contains("bko-holt load refuses this dump"), "{w}");
-    let b = plan(&v);
-    assert_eq!(b.problems.len(), 1, "{:?}", b.problems);
-    assert!(
-        b.problems[0].contains("(the dump couldn't read the package list: `rpm -qa` failed)"),
-        "{:?}",
-        b.problems
-    );
+    for v in [&v, &without_db(&v)] {
+        let b = plan(v);
+        assert_eq!(b.problems.len(), 1, "{:?}", b.problems);
+        assert!(
+            b.problems[0].contains("(the dump couldn't read the package list: `rpm -qa` failed)"),
+            "{:?}",
+            b.problems
+        );
+    }
 }
 
 /// `NixOS` with a database rpm left when it was used as a tool: no word of

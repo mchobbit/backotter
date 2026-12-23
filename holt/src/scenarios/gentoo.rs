@@ -1286,6 +1286,12 @@ fn unmounted_vfat_boot_warns_only_on_gentoo() {
             .any(|w| w.starts_with(&format!("fstab mounts a vfat {at} ")))
     };
     assert!(!warned(&t, "/boot"));
-    std::fs::write(t.p("/etc/fstab"), &fstab).unwrap();
-    assert!(warned(&t, "/efi"));
+    for on in ["/efi", "/efi/"] {
+        std::fs::write(
+            t.p("/etc/fstab"),
+            fstab.replace(" /efi ", &format!(" {on} ")),
+        )
+        .unwrap();
+        assert!(warned(&t, on), "{on}");
+    }
 }

@@ -2374,8 +2374,9 @@ fn warn_unmounted(
             .iter()
             .find(|(_, r)| r.as_deref() == Some(n.as_str()))
             .map(|(e, _)| (e.file.as_str(), e.options.split(',').collect::<Vec<_>>()));
+        let at = line.as_ref().map(|(f, _)| f.trim_end_matches('/'));
         let esp = crate::load::unbacked::is_esp(x);
-        if esp && line.as_ref().is_none_or(|(f, _)| *f != "/boot") {
+        if esp && at != Some("/boot") {
             continue;
         }
         // An automount: trigger_automounts listed it, and said so if it
@@ -2386,11 +2387,10 @@ fn warn_unmounted(
         {
             continue;
         }
-        if line.as_ref().is_some_and(|(f, _)| {
-            ty == "vfat"
-                && (matches!(*f, "/efi" | "/boot/efi")
-                    || (*f == "/boot" && (esp || crate::boot::is_gentoo(sys))))
-        }) {
+        if ty == "vfat"
+            && (matches!(at, Some("/efi" | "/boot/efi"))
+                || (at == Some("/boot") && (esp || crate::boot::is_gentoo(sys))))
+        {
             continue;
         }
         let how = match &line {
@@ -3140,10 +3140,12 @@ pub fn build_with(
             && ctx.mounts_of(sys, d).is_empty()
     };
     for (e, to, _) in &fstab_noted {
+        // mount takes `/boot/` for /boot.
+        let at = e.file.trim_end_matches('/');
         if (e.vfstype == "vfat"
-            && (matches!(e.file.as_str(), "/efi" | "/boot/efi") || (gentoo && e.file == "/boot"))
-            || e.file == "/boot" && to.as_deref().and_then(|n| ctx.dev(n)).is_some_and(idle_esp))
-            && !mountinfo.iter().any(|m| m.target == e.file)
+            && (matches!(at, "/efi" | "/boot/efi") || (gentoo && at == "/boot"))
+            || at == "/boot" && to.as_deref().and_then(|n| ctx.dev(n)).is_some_and(idle_esp))
+            && !mountinfo.iter().any(|m| m.target == at)
         {
             sys.warn(format!(
                 "fstab mounts a vfat {} ({}), but nothing is mounted there: this dump has no ESP and a backup would have none of its files; mount {} and dump again",

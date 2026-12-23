@@ -110,7 +110,8 @@ fn not_restored(v: &Value) -> Vec<String> {
 /// mounts but this boot didn't: the dump says so as on Gentoo, once and
 /// whatever type fstab's line has, and load's plan has its note.  Nothing
 /// is said of one that is mounted, at /boot or elsewhere, that fstab
-/// doesn't name (as on Proxmox), or whose place has no kernels.
+/// doesn't name (as on Proxmox), or whose place has no kernels.  fstab's
+/// `/boot/` is /boot, as mount takes it.
 #[test]
 fn an_unmounted_esp_is_said_where_fstab_has_it_at_boot() {
     const SPEC: &str = "PARTUUID=1b5f04ed-e731-4ac6-933e-83ff25657722";
@@ -118,7 +119,9 @@ fn an_unmounted_esp_is_said_where_fstab_has_it_at_boot() {
     for (line, at, said) in [
         ("/boot vfat umask=0077 0 2", None, true),
         ("/boot auto noauto,nofail 0 2", None, true),
+        ("/boot/ vfat umask=0077 0 2", None, true),
         ("/boot vfat umask=0077 0 2", Some("/boot"), false),
+        ("/boot/ vfat umask=0077 0 2", Some("/boot"), false),
         ("/boot vfat noauto 0 2", Some("/mnt/esp"), false),
         ("/efi auto noauto 0 2", None, false),
         ("", None, false),
@@ -143,11 +146,12 @@ fn an_unmounted_esp_is_said_where_fstab_has_it_at_boot() {
             .collect();
         let notes = not_restored(&v);
         if said {
+            let on = line.split(' ').next().unwrap();
             let text = format!(
-                "fstab mounts a vfat /boot ({SPEC}), but nothing is mounted there: this dump has no ESP and a backup would have none of its files; mount /boot and dump again"
+                "fstab mounts a vfat {on} ({SPEC}), but nothing is mounted there: this dump has no ESP and a backup would have none of its files; mount {on} and dump again"
             );
             assert_eq!(w, [text], "{line}");
-            assert_eq!(notes, ["vda1 /boot unmounted_fs"], "{line}");
+            assert_eq!(notes, [format!("vda1 {on} unmounted_fs")], "{line}");
         } else {
             assert!(w.is_empty(), "{line}, at {at:?}: {w:?}");
             assert!(notes.is_empty(), "{line}, at {at:?}: {notes:?}");
@@ -160,18 +164,21 @@ fn an_unmounted_esp_is_said_where_fstab_has_it_at_boot() {
 /// other filesystem, by the dump and by load.
 #[test]
 fn an_unmounted_ext4_boot_typed_as_an_esp_is_said() {
-    let fstab = format!("UUID={} /boot ext4 noauto 0 2\n", uuid(0x33));
-    let t = machine("unbacked-ext4-esp", &fstab, "");
-    let mut img = mbr_disk(&ext4(0x33, "boot"));
-    img[446 + 4] = 0xef;
-    t.disk("sdk", "8:160", &img, 512)
-        .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
-    let v = run(&t, true, FakeRunner::default());
-    let w = warned(&v, "/boot");
-    let what =
-        "sdk1 holds ext4 \"boot\" that nothing had mounted (fstab's line for /boot, noauto): ";
-    assert!(w.len() == 1 && w[0].starts_with(what), "{w:?}");
-    assert_eq!(not_restored(&v), ["sdk1 /boot unmounted_fs"]);
+    for on in ["/boot", "/boot/"] {
+        let fstab = format!("UUID={} {on} ext4 noauto 0 2\n", uuid(0x33));
+        let t = machine("unbacked-ext4-esp", &fstab, "");
+        let mut img = mbr_disk(&ext4(0x33, "boot"));
+        img[446 + 4] = 0xef;
+        t.disk("sdk", "8:160", &img, 512)
+            .partition("sdk", "sdk1", "8:161", 1, START, SECTORS, &img);
+        let v = run(&t, true, FakeRunner::default());
+        let w = warned(&v, "/boot");
+        let what = format!(
+            "sdk1 holds ext4 \"boot\" that nothing had mounted (fstab's line for {on}, noauto): "
+        );
+        assert!(w.len() == 1 && w[0].starts_with(&what), "{w:?}");
+        assert_eq!(not_restored(&v), [format!("sdk1 {on} unmounted_fs")]);
+    }
 }
 
 /// fstab automounts that name no device here are never listed nor warned

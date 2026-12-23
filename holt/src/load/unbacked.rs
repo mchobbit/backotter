@@ -93,10 +93,11 @@ pub(crate) fn is_esp(d: &Value) -> bool {
         .is_some_and(|t| matches!(t.as_str(), crate::parttable::ESP | "0xef" | "ef"))
 }
 
-/// Whether fstab mounts the device DEV at /boot.
+/// Whether fstab mounts the device DEV at /boot (`/boot/` is that too).
 fn at_boot(layout: &Layout, dev: &str) -> bool {
     layout.arr(&["storage", "fstab"]).iter().any(|e| {
-        s(e, "file").as_deref() == Some("/boot") && s(e, "resolves_to").as_deref() == Some(dev)
+        s(e, "file").is_some_and(|f| f.trim_end_matches('/') == "/boot")
+            && s(e, "resolves_to").as_deref() == Some(dev)
     })
 }
 

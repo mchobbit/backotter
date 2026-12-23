@@ -100,6 +100,15 @@ pub fn which_store_failed_text(n: usize, failed: &[&str]) -> String {
     let them = if failed.len() == 1 { format!("{}'s backups", failed[0]) } else { format!("the backups of {}", failed.join(", ")) };
     format!("The password opens the backups of {machines} on this disk.  Also here, {them} couldn't be read, marked below: they are there, but can't be chosen until that is put right.  Pick the one you are restoring.")
 }
+/// Which machine? for a store where the password opened none: the
+/// backups of the machines FAILED couldn't be tried (an address that
+/// can't be used), and, if WRONG, the others said it isn't theirs (a try
+/// counted).  None can be chosen.
+pub fn which_store_none_text(wrong: bool, failed: &[&str]) -> String {
+    let them = if failed.len() == 1 { format!("{}'s backups", failed[0]) } else { format!("the backups of {}", failed.join(", ")) };
+    let first = if wrong { "The password opens none of the backups it could be tried on here.  Also here," } else { "The password couldn't be tried on any of the backups here, as" };
+    format!("{first} {them} couldn't be read, marked below: they are there, but can't be chosen until that is put right.  Back, then the password again, tries them again; Shell to look into it.")
+}
 /// A store's machine whose backups couldn't be read: NAME padded, then
 /// bko's name for why (`repo_error`).
 pub fn which_failed_row(name: &str, code: &str) -> String {
@@ -1968,6 +1977,8 @@ mod tests {
             which_store_text(2),
             which_store_failed_text(1, &["babbage"]),
             which_store_failed_text(2, &["babbage", "turing"]),
+            which_store_none_text(false, &["babbage"]),
+            which_store_none_text(true, &["babbage", "turing"]),
             which_failed_row("babbage    ", "repo_error"),
             which_failed_line("babbage", STORE_ERROR, "repo_error"),
             which_failed_why("babbage", STORE_TIMED_OUT, "timeout"),

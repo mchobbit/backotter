@@ -227,13 +227,25 @@ d = json.load(open(sys.argv[1]))
 def t(v):
     v = str(v).strip() if v is not None else ""
     return " ".join(v.split()) or "-"
-print(t((d.get("host") or {}).get("hostname")) + "\t" + t((d.get("os") or {}).get("pretty_name")))
+def p(v):
+    # Shown only: what a terminal would take as a control (ESC, a cursor move) out.
+    return t("".join(c for c in str(v) if c.isprintable() or c.isspace()) if v is not None else None)
+print(p((d.get("host") or {}).get("hostname")) + "\t" + p((d.get("os") or {}).get("pretty_name")))
 for k in (d.get("storage") or {}).get("disks") or []:
     if k.get("partition_table") is None and k.get("content") is None:
         continue
     if k.get("kind") == "ram" or any(isinstance(l, str) and l.startswith("/dev/zvol/") for l in k.get("links") or []):
         continue
-    print("\t".join([t(k.get("name")), str(k.get("size_bytes") or 0), t(k.get("serial")), t(k.get("model"))]))' "$1"
+    print("\t".join([t(k.get("name")), str(k.get("size_bytes") or 0), t(k.get("serial")), p(k.get("model"))]))' "$1"
+}
+
+# printable TEXT: TEXT without what a terminal would take as a control
+# (ESC, cursor moves, a bell) or any other byte that isn't printable here
+# (LC_ALL=C), as FOUND_TEXT keeps it: words from a backup disk's README.txt
+# and layout, which anyone may have written, never move or hide the screen's
+# own (the confirm screen's list of disks to erase).
+printable() {
+    printf '%s' "$*" | tr -cd '[:print:]'
 }
 
 # serials_of DISK: every serial this disk goes by, one a line, as bko-holt
@@ -291,7 +303,8 @@ src_words() {
     t="$1 ($(hsize "$2")"
     [[ $4 == - ]] || t+=", $4"
     [[ $3 == - ]] && t+=", no serial" || t+=", serial $3"
-    echo "$t)"
+    printable "$t)"
+    echo
 }
 
 # esp_gone: the missing ESP of ESPLEFT, for a sentence.
@@ -732,10 +745,11 @@ machine_id() {
     if [[ $m == *", "* ]]; then
         host=${m%%, *} os=${m#*, }
         [[ $host != "no hostname" ]] || host=-
-        printf '%s\t%s\n' "$host" "$os"
     else
-        layout_info "$(machine_layout "$d")" | head -n 1
+        IFS=$'\t' read -r host os < <(layout_info "$(machine_layout "$d")" | head -n 1)
     fi
+    host=$(printable "$host") os=$(printable "$os")
+    printf '%s\t%s\n' "${host:--}" "${os:--}"
 }
 
 # machine_text ID: "host, OS, newest backup DATE; disks: ..." for the list.
@@ -743,7 +757,8 @@ machine_text() {
     local host os
     IFS=$'\t' read -r host os < <(machine_id "$1")
     [[ $host != - ]] || host="no hostname"
-    echo "$host, $os, $(machine_rest "$1")"
+    printable "$host, $os, $(machine_rest "$1")"
+    echo
 }
 
 # os_release_name ROOT: PRETTY_NAME of the system whose root is mounted at
@@ -1883,7 +1898,7 @@ for line in "${DISKS[@]}"; do
         [[ ${#free[@]} -gt 0 ]] || die "no internal disk is left to restore the backup's $name onto"
         echo
         if [[ -n ${NEWDISK[$name]+x} ]]; then
-            echo "The disk $name ($(hsize "$bytes")) takes ${NEWDISK[$name]}: missing when the backup was made, made new."
+            echo "The disk $(printable "$name") ($(hsize "$bytes")) takes ${NEWDISK[$name]}: missing when the backup was made, made new."
         else
             echo "The backup's disk $(src_words "$name" "$bytes" "$serial" "$model") isn't in this PC."
         fi
@@ -1907,7 +1922,7 @@ for line in "${DISKS[@]}"; do
         fi
     fi
     [[ $tbytes -eq $bytes ]] || FIT=yes
-    say "the backup's $name ($bytes bytes, serial $serial) -> /dev/$t ($tbytes bytes)"
+    say "the backup's $(printable "$name") ($bytes bytes, serial $(printable "$serial")) -> /dev/$t ($tbytes bytes)"
 done
 
 LOAD=("$BIN/bko-holt" load "$LAYOUT" --target "$TGT")

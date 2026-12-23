@@ -1301,7 +1301,7 @@ class LeaveOut(unittest.TestCase):
         (t / "work").mkdir(mode=0o700)
         exe(t / "bin" / "bko-holt", FAKE_HOLT)
         os.environ["FAKE_T"] = str(t)
-        self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("src_words", "leave_out_offer"))
+        self.funcs = "".join(function(SCRIPT.read_text(), n) for n in ("src_words", "printable", "leave_out_offer"))
 
     def plan(self, *problems):
         (self.t / "plan.json").write_text(json.dumps({"format": "bko-holt-plan", "schema": 1, "problems": list(problems)}))
@@ -1631,6 +1631,7 @@ layout_info() {{ printf 'x\\n1\\n2\\n3\\n'; }}
 confirm_word() {{ echo "ASK: $1"; read -r w; [[ $w == "$2" ]] || die "not confirmed"; }}
 efivars_rw() {{ {"true" if efivars else "false"}; }}
 {function(t, "src_words")}
+{function(t, "printable")}
 {function(t, "esp_gone")}
 {function(t, "esp_words")}
 {function(t, "espcopy_words")}

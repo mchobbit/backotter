@@ -169,7 +169,7 @@ class AnyDisk(unittest.TestCase):
         text = SCRIPT.read_text()
         self.funcs = "".join(function(text, n) for n in (
             "fs_opts", "scan_backups", "bk_disks", "choose_backup", "machine_dir", "machine_layout", "layout_info",
-            "serials_of", "serial_disk", "made_elsewhere", "matches", "src_words", "machine_rest", "machine_id",
+            "printable", "serials_of", "serial_disk", "made_elsewhere", "matches", "src_words", "machine_rest", "machine_id",
             "machine_text"))
         self.funcs += re.search(r"^stamp_text\(\) \{.*\}\n", text, re.M).group(0)
         # The stick (sdb): partition 4 a btrfs with the marker, two machines,
@@ -417,6 +417,39 @@ trap 'echo "TO_MENU=$TO_MENU"' EXIT
         out = r.stdout.split()
         for want in ("sda/S1=twin", "sdd/S1=twin", "sda/-=other", "sda/K1=other", "sda/S1/one=same"):
             self.assertIn(want, out, r.stdout + r.stderr)
+
+    def test_a_backup_disks_words_reach_the_screen_printable_only(self):
+        # A crafted README.txt and layout (any plugged-in disk's): ESC[8m hides
+        # what follows, ESC[2J clears the screen, \r and a cursor move overwrite
+        # the line, a bell; none of it may reach the confirm screen's lines.
+        esc = "\x1b"
+        d = self.t / "trees" / "sdb4" / "backotter" / "machines" / "aaaa"
+        (d / "README.txt").write_text(f"Machine:     love{esc}[8mlace, Debian{esc}[2J 13\r{esc}[1A\x07\n"
+                                      "Last backup: 20261206-135612\n")
+        lay = json.loads(layout("X"))
+        lay["storage"]["disks"][0]["model"] = f"QEMU{esc}[8m HARDDISK\x9b2J"
+        lay["storage"]["disks"][0]["serial"] = f"X{esc}[1A"
+        lay["os"]["pretty_name"] = f"Evil{esc}]0;title\x07 OS"
+        lj = d / "logs" / "20261206-135612" / "layout.json"
+        lj.write_text(json.dumps(lay))
+        r = self.run_bash(f'BK={self.t}/trees/sdb4; TOPDIR=$BK; '
+                          'IFS=$\'\\t\' read -r h o < <(machine_id aaaa); echo "H=$h"; echo "O=$o"; '
+                          'echo "T=$(machine_text aaaa)"; '
+                          f'mv {d}/README.txt {d}/R; IFS=$\'\\t\' read -r h o < <(machine_id aaaa); echo "LH=$h"; echo "LO=$o"; '
+                          'echo "W=$(src_words "v$(printf \'\\033\')da" 1 "S$(printf \'\\033[8m\')1" "M$(printf \'\\a\')x")"')
+        out = r.stdout
+        self.assertNotIn(esc, out, repr(out))
+        self.assertNotIn("\x07", out)
+        self.assertNotIn("\x9b", out)
+        self.assertNotIn("\r", out)
+        lines = dict(l.split("=", 1) for l in out.splitlines() if "=" in l and l[:2] in ("H=", "O=", "T=", "LH", "LO", "W="))
+        self.assertEqual(lines["H"], "love[8mlace", repr(out))
+        self.assertEqual(lines["O"], "Debian[2J 13[1A")
+        self.assertTrue(lines["T"].startswith("love[8mlace, Debian[2J 13[1A, newest backup 2026-12-06 13:56 UTC; disks: "
+                                              "vda (1073741824 B, QEMU[8m HARDDISK2J, serial X[1A)"), lines["T"])
+        self.assertEqual(lines["LH"], "the-stick", "the layout's own, when README.txt has none")
+        self.assertEqual(lines["LO"], "Evil]0;title OS")
+        self.assertEqual(lines["W"], "vda (1 B, Mx, serial S[8m1)")
 
     def test_no_answer_stops(self):
         self.write_fx({"order": ["sda"], "disks": {"sda": self.fx["disks"]["sda"]}})

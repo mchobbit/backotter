@@ -963,7 +963,15 @@ fn steps(
         left_out: &rec.left_out,
         target_uuid: target_uuid.as_deref(),
     };
-    let plan = tree::plan(&layout, &setup_view).map_err(|mut e| {
+    // A pool or array with a removable disk too, which can't be recorded, is
+    // `others`'s to judge: load refuses half of one, and setup only says so.
+    let recorded = tree::coverage::recorded_disks(&layout);
+    let planned = if tree::others::in_part(&recorded, &facts) {
+        tree::plan(&layout, &setup_view)
+    } else {
+        tree::plan_restorable(&layout, &setup_view)
+    };
+    let plan = planned.map_err(|mut e| {
         if stays && !ask.interactive() {
             e.text.push_str(
                 "\n(disks.leave_out in the answers takes the UUID, PARTUUID or ZFS dataset)",

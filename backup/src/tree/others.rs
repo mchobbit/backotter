@@ -269,6 +269,17 @@ pub fn check(
     (j.said, j.refused)
 }
 
+/// Whether a mounted file system is on a disk of RECORDED and on another
+/// that isn't: load refuses half a pool or array, and `check` says or
+/// refuses it.
+pub fn in_part(recorded: &BTreeSet<String>, facts: &Facts) -> bool {
+    facts.mounts.iter().any(|m| {
+        let devs = facts.devices(&m.fstype, &m.source, Some(&m.devno));
+        let disks = facts.disks_under(&devs);
+        disks.iter().any(|d| recorded.contains(d)) && !disks.is_subset(recorded)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -470,6 +481,8 @@ mod tests {
         // All of them recorded.
         let none: (Vec<String>, Vec<String>) = (vec![], vec![]);
         assert_eq!(check(&on(&["vda", "vdb", "vde"]), &view, &f), none);
+        assert!(!in_part(&on(&["vda", "vdb", "vde"]), &f));
+        assert!(in_part(&on(&["vda", "vdb"]), &f) && !in_part(&on(&["vda"]), &f));
         // One of two: refused, each once, the other named.  What setup left
         // out too: load can't make what it has half of.
         let lo = [

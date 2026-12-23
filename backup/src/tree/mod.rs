@@ -13,6 +13,8 @@
 //!   without `nofail`, on an internal disk that isn't recorded is left out
 //!   by setup, or refused (a disk added after setup: setup again).  From
 //!   facts gathered on the machine (`facts.rs`).
+//! - `restorable.rs`: what the dump warns of, and what `bko-holt load`
+//!   would refuse in it.
 //! - `prepare.rs`: before the dump, automounted ESPs walked into (before
 //!   the namespace: a private namespace sees no mount an automount makes
 //!   after it) and Solus's ESP mounted by `clr-boot-manager mount-boot`
@@ -24,6 +26,7 @@
 
 pub mod coverage;
 pub mod others;
+pub mod restorable;
 pub mod sources;
 
 #[cfg(target_os = "linux")]
@@ -264,7 +267,8 @@ pub struct Plan {
     /// Parents first.
     pub entries: Vec<Entry>,
     /// Lines for the run's result: sources not on the recorded disks, file
-    /// systems and datasets left out by setup, datasets mounted for the run.
+    /// systems and datasets left out by setup, datasets mounted for the run,
+    /// the dump's warnings, and why a restore would be refused.
     pub said: Vec<String>,
 }
 
@@ -286,13 +290,35 @@ pub fn plan(layout: &Value, setup: &Setup<'_>) -> Result<Plan, Stop> {
     Ok(plan)
 }
 
-/// What `plan` refuses that setup can leave out, in the order found.
+/// `plan` for setup, which stops too on what a restore would be refused
+/// for: no backup of the machine could be restored.  A run on one already
+/// set up says it only (`plan`), as its files are worth saving all the same.
+///
+/// # Errors
+///
+/// `plan`'s, and a layout load would refuse (exit 3).
+pub fn plan_restorable(layout: &Value, setup: &Setup<'_>) -> Result<Plan, Stop> {
+    let (plan, mut r) = judge(layout, setup)?;
+    r.list.extend(unrestorable(layout, setup).list);
+    r.result()?;
+    Ok(plan)
+}
+
+/// What `plan_restorable` refuses that setup can leave out, in the order
+/// found.
 ///
 /// # Errors
 ///
 /// Bad layout: exit 1.
 pub fn uncovered(layout: &Value, setup: &Setup<'_>) -> Result<Vec<Item>, Stop> {
-    Ok(judge(layout, setup)?.1.items)
+    let mut items = judge(layout, setup)?.1.items;
+    items.extend(unrestorable(layout, setup).items);
+    Ok(items)
+}
+
+/// Why a restore of LAYOUT would be refused.
+fn unrestorable(layout: &Value, setup: &Setup<'_>) -> Refusals {
+    restorable::refused(layout, &coverage::devices(layout), setup)
 }
 
 /// `plan`, with the refusals it gives.
@@ -311,7 +337,7 @@ fn judge(layout: &Value, setup: &Setup<'_>) -> Result<(Plan, Refusals), Stop> {
     let dropped = drop_left_out(&mut entries, &devs, setup, &mut said);
     coverage::target(&devs, setup, &mut r);
     coverage::filesystems(&devs, &entries, setup, &mut said, &mut r);
-    coverage::subvolumes(layout, setup, &mut r);
+    coverage::subvolumes(layout, setup, &mut said, &mut r);
     coverage::pools(layout, &devs, setup, &mut said, &mut r);
     coverage::zfs(
         &coverage::datasets(layout),
@@ -321,6 +347,9 @@ fn judge(layout: &Value, setup: &Setup<'_>) -> Result<(Plan, Refusals), Stop> {
         &mut said,
         &mut r,
     );
+    said.extend(restorable::warnings(layout));
+    let refused = unrestorable(layout, setup).list;
+    said.extend(refused.into_iter().map(|(_, t)| t));
     Ok((Plan { entries, said }, r))
 }
 
@@ -453,12 +482,15 @@ pub(crate) mod tests {
     }
 
     /// The first disk's partition N of TYPE, holding CONTENT, open as
-    /// HOLDERS; its PARTUUID ends in N.
+    /// HOLDERS; its PARTUUID ends in N.  It lies before the disk's own
+    /// partitions.
     pub(crate) fn part(n: u32, ty: &str, content: &str, holders: &str) -> String {
         format!(
             r#"{{"name": "vda{n}", "path": "/dev/vda{n}", "number": {n}, "type": "{ty}",
-                "uuid": "bc000000-0000-4000-8000-0000000000{n:02}", "links": [], "size_bytes": 1048576,
-                "holders": [{holders}], "mounted_at": [], "content": {content}}}"#
+                "uuid": "bc000000-0000-4000-8000-0000000000{n:02}", "links": [], "size_bytes": 32768,
+                "start_lba": {}, "sectors": 8,
+                "holders": [{holders}], "mounted_at": [], "content": {content}}}"#,
+            8 * n
         )
     }
 
@@ -594,7 +626,8 @@ pub(crate) mod tests {
             let at = if mounted { r#""/private""# } else { "" };
             let inner = format!(
                 r#"[{{"name": "dm-7", "path": "/dev/dm-7", "links": ["/dev/mapper/private"],
-                    "holders": [], "mounted_at": [{at}], "content": {}}}]"#,
+                    "slaves": ["vda21"], "holders": [], "mounted_at": [{at}], "content": {},
+                    "dm": {{"dm_name": "private", "target": "crypt", "luks_uuid": "l-1"}}}}]"#,
                 fs("btrfs", "b-7")
             );
             // A subvolume of it no mount reaches.
@@ -633,6 +666,105 @@ pub(crate) mod tests {
         }
     }
 
+    /// QA 9: a run says what the dump warns of and what load would refuse
+    /// in the layout, and saves the files all the same; setup stops on the
+    /// latter.  A mounted file system bko-holt doesn't recognise can be left
+    /// out, unless the system needs it.
+    #[test]
+    fn what_load_would_refuse() {
+        let with = |content: &str, ty: &str, at: &str| {
+            let mut l = corpus("debian13-4kn");
+            let p = part(21, DATA, content, "")
+                .replace(r#""mounted_at": []"#, &format!(r#""mounted_at": ["{at}"]"#));
+            add(&mut l, PARTS, &format!("[{p}]"));
+            add(
+                &mut l,
+                &["storage", "mounts"],
+                &format!(
+                    r#"[{{"target": "{at}", "source": "/dev/vda21", "fstype": "{ty}", "device": "vda21", "root": "/", "options": "rw"}}]"#
+                ),
+            );
+            add(
+                &mut l,
+                &["storage", "backup_sources"],
+                &format!(
+                    r#"[{{"path": "{at}", "from": "{at}", "source": "/dev/vda21", "device": "vda21", "fstype": "{ty}", "subvol": null}}]"#
+                ),
+            );
+            l
+        };
+        let said = |l: &Value, setup: &Setup<'_>| plan(l, setup).unwrap().said;
+        // A warning load doesn't refuse for.
+        let warning = "btrfs b-1: `btrfs subvolume list /` failed";
+        let warned = |l: &mut Value| {
+            l.put("warnings", Value::Arr(vec![Value::from(warning)]));
+        };
+        let mut l = corpus("debian13-4kn");
+        warned(&mut l);
+        assert_eq!(plan_restorable(&l, &NONE).unwrap().said, [warning]);
+        // What it can't make: said by a run, refused by setup.
+        let mut l = with(
+            r#"{"type": "xfs", "usage": "filesystem", "uuid": "x-1", "realtime_blocks": 4096}"#,
+            "xfs",
+            "/data",
+        );
+        warned(&mut l);
+        let lines = said(&l, &NONE);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0], warning);
+        assert!(
+            lines[1].starts_with(
+                "a restore would be refused: vda21: its XFS has a realtime section (4096 blocks"
+            ),
+            "{lines:?}"
+        );
+        let stop = plan_restorable(&l, &NONE).unwrap_err();
+        assert_eq!(
+            (stop.exit, stop.code, stop.text.as_str()),
+            (Exit::Refused, "load_refuses", lines[1].as_str())
+        );
+        assert_eq!(uncovered(&l, &NONE).unwrap(), []);
+        // What it doesn't recognise.
+        let l = with("null", "reiserfs", "/data");
+        let stop = plan_restorable(&l, &NONE).unwrap_err();
+        assert_eq!(
+            stop.text,
+            "a restore would be refused: bko-holt doesn't recognise the file system on vda21 (reiserfs at /data), so it can't make it again: move its files to a file system it can make, or leave it out with setup (PARTUUID bc000000-0000-4000-8000-000000000021)"
+        );
+        assert_eq!(said(&l, &NONE), [stop.text]);
+        let ids: Vec<LeftOutId> = uncovered(&l, &NONE)
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(
+            ids,
+            [LeftOutId::Partuuid(
+                "bc000000-0000-4000-8000-000000000021".into()
+            )]
+        );
+        let lo = left(ids);
+        let view = Setup {
+            left_out: &lo,
+            target_uuid: None,
+        };
+        let p = plan_restorable(&l, &view).unwrap();
+        assert_eq!(
+            p.entries,
+            plan(&corpus("debian13-4kn"), &NONE).unwrap().entries
+        );
+        assert_eq!(p.said.len(), 1, "{:?}", p.said);
+        assert!(p.said[0].contains("left out by setup"), "{:?}", p.said);
+        // At one of the system's own mount points it stays.
+        let l = with("null", "reiserfs", "/var");
+        assert_eq!(uncovered(&l, &NONE).unwrap(), []);
+        let t = plan_restorable(&l, &NONE).unwrap_err().text;
+        assert!(
+            t.ends_with("setup can't leave it out: the system has it at /var"),
+            "{t}"
+        );
+    }
+
     /// Label record of pool NAME with GUID on partition DEV, in STATE.
     fn label(name: &str, guid: &str, state: u32, dev: &str) -> String {
         format!(
@@ -641,14 +773,14 @@ pub(crate) mod tests {
     }
 
     /// QA 2: a pool on a recorded disk that isn't imported is refused, by
-    /// its GUID, unless setup left it out; one with an imported pool's name
-    /// and a destroyed one are said.
+    /// its GUID, unless setup left it out, but not one with an imported
+    /// pool's name, nor a destroyed one, which is said.
     #[test]
     fn pools_not_imported() {
+        const LABELS: &[&str] = &["storage", "zfs", "pools_from_labels"];
         let member = |guid: &str| {
             format!(r#"{{"type": "zfs_member", "usage": "filesystem", "uuid": "{guid}"}}"#)
         };
-        const LABELS: &[&str] = &["storage", "zfs", "pools_from_labels"];
         // Beside no pool that is imported, and beside one that is.
         for name in ["debian13-4kn", "chimera-zfs"] {
             let base = corpus(name);
@@ -721,7 +853,8 @@ pub(crate) mod tests {
                 "{t}"
             );
         }
-        // An earlier install's, with the imported one's name.
+        // An earlier install's, with the imported one's name (the dump
+        // warns of it).
         let mut l = corpus("chimera-zfs");
         add(
             &mut l,
@@ -733,12 +866,7 @@ pub(crate) mod tests {
             p.entries,
             plan(&corpus("chimera-zfs"), &NONE).unwrap().entries
         );
-        assert_eq!(
-            p.said,
-            [
-                "ZFS pool rpool (on vda21, GUID 77) isn't the imported rpool, but another one of that name: not in the backup"
-            ]
-        );
+        assert_eq!(p.said, Vec::<String>::new());
     }
 
     /// QA 22: what the system needs isn't offered, though nothing mounts
@@ -1000,7 +1128,8 @@ pub(crate) mod tests {
         assert!(p.said[1].starts_with("/home (zfs zroot/home): left out by setup"));
     }
 
-    /// Every Linux system of the corpus that isn't refused in v1 plans.
+    /// Every Linux system of the corpus that isn't refused in v1 plans, and
+    /// nothing is said of it but the dump's warnings: load takes each.
     #[test]
     fn corpus_linux_plans() {
         let dir = format!("{}/../holt/tests/corpus", env!("CARGO_MANIFEST_DIR"));
@@ -1015,10 +1144,15 @@ pub(crate) mod tests {
             let Ok(t) = std::fs::read_to_string(&p) else {
                 continue;
             };
-            let l = bko_holt::json::parse(&t).unwrap();
+            let mut l = bko_holt::json::parse(&t).unwrap();
             if l.at(&["storage", "backup_sources"]).is_none() {
                 continue;
             }
+            // Setup's dump keeps no LUKS2 header, as this machine has none
+            // of the file's.
+            l.at_mut(&["storage"])
+                .unwrap()
+                .put("luks_headers", Value::Arr(Vec::new()));
             // Refused in v1 before the plan (special.rs), or not Linux.
             let refused = match name.as_str() {
                 "gnomeos51" | "gnomeos51-tpm" => Some("raw_source"),
@@ -1027,8 +1161,8 @@ pub(crate) mod tests {
                 "tinyhat64" | "uc24" | "uc24-fde" => Some("no_root"),
                 _ => None,
             };
-            match (plan(&l, &NONE), refused) {
-                (Ok(p), None) => assert!(p.said.is_empty(), "{name}: {:?}", p.said),
+            match (plan_restorable(&l, &NONE), refused) {
+                (Ok(p), None) => assert_eq!(p.said, restorable::warnings(&l), "{name}"),
                 (Err(s), Some(code)) => assert_eq!(s.code, code, "{name}: {}", s.text),
                 (Ok(_), Some(code)) => panic!("{name}: planned, not refused ({code})"),
                 (Err(s), None) => panic!("{name}: {} {}", s.code, s.text),

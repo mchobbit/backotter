@@ -353,6 +353,8 @@ refuses: see setup step 11).
    out, it is in `left_out` too, and a restore brings its partition back
    empty; else setup stops, as a run would (exit 3).  Never what the system
    needs (below).
+   Setup stops too (exit 3, `load_refuses`) on a layout `bko-holt load`
+   would refuse: no backup of the machine could be restored.
 4. The target (see "Targets"): a local drive (its file system UUID), or a
    REST URL (with an optional login, its password typed unseen: BB12).  Reached and
    tested before going on.
@@ -471,6 +473,17 @@ root).*  Where this section left it open:
   that wasn't imported needs `--accept-empty` on any disk
   (`zfs_not_imported`: load can't tell one left out from one forgotten);
   bko-rescue asks.
+- What load would refuse (`tree/restorable.rs`, QA 9): load's own plan of
+  the layout, each disk its own target, so setup knows of everything load
+  can't make (firmware RAID, bcache, an XFS realtime section, an inactive
+  RAID or cached LV, half an array).  Not counted: a key the restore asks
+  for, and a pool that isn't imported (the coverage check's).  A mounted
+  file system bko-holt doesn't recognise can be left out by its partition's
+  PARTUUID; the restore then asks whether it may come back empty.  Only
+  said when a mounted file system is on a removable or USB disk as well as
+  on a recorded one: such a disk can't be recorded.  Setup's dump keeps no
+  LUKS2 headers, so a volume whose kept header load refuses (dm-integrity)
+  is said by the runs only.
 - The install ID: the earlier setup's; `--new-id` a new one; that of
   `setup-made`'s repository; a first setup a new UUID, or `root-<uuid>`
   (the root file system's UUID, as bko-stick-backup names it) when the
@@ -625,8 +638,8 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
      out;
    - every ZFS pool with labels on a recorded disk is imported (told by its
      GUID), or left out by setup: one that isn't has no datasets in the
-     dump.  A destroyed one, and an old one with the name of a pool that is
-     imported, are said;
+     dump.  A destroyed one is said, and (by the dump) an old one with the
+     name of a pool that is imported;
    - every file system mounted or in fstab (not `nofail`) on an internal
      disk that is neither recorded nor its file system `left_out` is
      refused (a disk added after setup: setup again).  Left-out ones are
@@ -634,6 +647,10 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
      and some aren't (a pool, btrfs or md array grown onto a new disk) is
      refused, left out or not; a removable or USB disk of one whose others
      are recorded is said: a restore can't make it without that disk.
+   Said in every result, and in setup, but refusing no run, as the files
+   are worth saving all the same: the dump's `warnings`, and what load
+   would refuse in the layout (above; setup stops on it), as "a restore
+   would be refused: ...".
 5. **Hooks' `pre`**, in order, each recorded in `hooks-pending` before it
    starts.  A failure fails the run (exit 1, nothing saved) unless that
    hook says `on_fail: warn`; the `post` of every `pre` that ran still

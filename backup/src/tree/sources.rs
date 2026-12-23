@@ -191,7 +191,6 @@ pub fn pool_of(ds: &str) -> &str {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LabelPool {
     pub name: String,
-    pub guid: String,
     /// The devices with its labels, by kernel name.
     pub on: Vec<String>,
     /// `zpool destroy` was the last thing done to it.
@@ -245,7 +244,6 @@ pub fn label_pools(layout: &Value) -> Vec<LabelPool> {
                 destroyed: p.get("state").and_then(Value::as_u64) == Some(DESTROYED),
                 namesake: now.is_none() && imported.iter().any(|(n, _)| *n == name),
                 imported: now,
-                guid: g.unwrap_or_default(),
             })
         })
         .collect()

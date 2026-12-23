@@ -136,6 +136,8 @@ struct Seen {
     /// Events a load writes besides its recorded ones: each before the
     /// first line that has the text named with it.
     besides: Vec<(&'static str, String)>,
+    /// The same for every load before Review's.
+    disks_plan: Option<fn(usize, String) -> String>,
 }
 
 /// Something another bko-rescue does while the app looks on.
@@ -479,6 +481,9 @@ impl Fake {
                         if let (Some(f), true) = (seen.review_plan, a.iter().any(|x| x == "--only-disk")) {
                             stdout = f(seen.review_plans, String::from_utf8(stdout).unwrap()).into_bytes();
                             seen.review_plans += 1;
+                        }
+                        if let (Some(f), false) = (seen.disks_plan, a.iter().any(|x| x == "--only-disk")) {
+                            stdout = f(0, String::from_utf8(stdout).unwrap()).into_bytes();
                         }
                         Output { code: Some(code), stdout, ..Output::default() }
                     }
@@ -3707,6 +3712,72 @@ fn review_blocks_a_disk_it_cant_show() {
     assert!(r.contains("bko-holt's plan writes nvme0n1, which isn't among the disks found here, so it can't be confirmed"), "{r}");
     assert!(ui.flat("Ready to restore", 1).contains("bko-holt's plan writes nvme0n1"), "Restore says why");
     assert!(t.app.reviewed.is_empty(), "never a run");
+}
+
+/// A further old disk of `with_own_disks`: its model, serial and mount points.
+fn another_own_disk(i: usize) -> (String, String, Vec<String>) {
+    match i {
+        0 => ("Samsung SSD 980 1TB".into(), "S649NX0T601234K".into(), vec!["/home".into()]),
+        1 => ("ST8000VN004-2M2101".into(), "WSD4ABCD".into(), vec!["/data".into()]),
+        _ => (format!("ST8000VN{i:03}-2M2101"), format!("WSE{i:05}"), ["photos", "films", "music"].map(|x| format!("/srv/nas/volume-{i}/{x}-of-everyone")).to_vec()),
+    }
+}
+
+/// Review's plan of app-lovelace with N more old disks, each going back to
+/// itself as the WDC does: most of the machine's disks are its own.
+fn with_own_disks<const N: usize>(_: usize, doc: String) -> String {
+    let mut v = crate::json::parse(&doc).unwrap();
+    let pair = v.get_arr("disks").unwrap()[1].clone();
+    let there = v.get_arr("candidates").unwrap().iter().find(|c| c.get_str("node") == Some("sdb")).unwrap().clone();
+    for i in 0..N {
+        let (model, serial, mounts) = another_own_disk(i);
+        let node = format!("sdx{i}");
+        let (mut pair, mut there) = (pair.clone(), there.clone());
+        let old = pair.get_mut("source").unwrap();
+        old.put("name", node.as_str());
+        old.put("mounts", Value::Arr(mounts.iter().map(|m| Value::from(m.as_str())).collect()));
+        there.put("target_of", node.as_str());
+        for d in [pair.get_mut("target").unwrap(), &mut there] {
+            d.put("node", node.as_str());
+            d.put("path", format!("/dev/{node}"));
+            d.put("by_id", format!("/dev/disk/by-id/ata-{serial}"));
+            d.put("model", model.as_str());
+            d.put("serial", serial.as_str());
+        }
+        v.get_mut("disks").and_then(Value::as_array_mut).unwrap().push(pair);
+        v.get_mut("candidates").and_then(Value::as_array_mut).unwrap().push(there);
+        v.get_mut("erase").and_then(Value::as_array_mut).unwrap().push(Value::from(format!("/dev/disk/by-id/ata-{serial}")));
+    }
+    v.compact()
+}
+
+/// To Review, and Quit there.
+fn to_review_and_quit() -> Vec<Reply> {
+    let pass = b"two words".to_vec();
+    script(&[
+        &to_disks(),
+        &[Pick(0), Pick(0), Pick(0), P, B(B_DONE), P, P, Secrets(vec![pass.clone(), pass]), P, P, Reply::Quit],
+    ])
+}
+
+/// QA of 2026-12-23, number 37: three of the machine's own disks took two
+/// lines each, and the changes, the problem line and the disks left alone
+/// after them were cut.  One sentence names them all now.
+#[test]
+fn a_machines_own_disks_share_one_warning_on_review() {
+    let mut t = disks_t("app-lovelace", false);
+    t.seen.borrow_mut().review_plan = Some(with_own_disks::<2>);
+    let mut ui = Shots::new(to_review_and_quit());
+    assert_eq!(t.app.run(&mut ui), Exit::Quit);
+    ui.done();
+    let r = ui.flat("Ready to restore", 0).split_whitespace().collect::<Vec<_>>().join(" ");
+    for want in [
+        "Anything saved after 22 Nov 2026 on lovelace's own disks is lost: the WDC WD20EFRX-68EUZN0 (/srv), the Samsung SSD 980 1TB (/home) and the ST8000VN004-2M2101 (/data). Changes: The encrypted disks open with the passphrase you typed.",
+        "Not touched: the KINGSTON SA400S37480G, this stick. No problems found. Nothing has been changed on any disk yet. Back is safe.",
+    ] {
+        assert!(r.contains(want), "{want}: {r}");
+    }
+    ui.golden("Ready to restore", 0, "review-own-disks");
 }
 
 #[test]

@@ -559,7 +559,7 @@ Whiptail's set, with cursive's Dialog, SelectView and EditView as the model
 | Password box | the text box over a `Secret`, showing `*` per character (D8) | 60-80 |
 | Yes/no, message | wrapped text, `<Yes> <No>` or `<OK>` | 80-100 |
 | Gauge | the bar, the percentage in figures, a line of text, a timer | 60-80 |
-| Text view | scrolling text (the command plan, the log's end); arrows by line, Space by page, Backspace back a page | 120-160 |
+| Text view | scrolling text (the command plan, the log's end, a dialog's text that doesn't fit under its list); arrows by line, Space by page, Backspace back a page | 120-160 |
 | Focus and runner | Tab cycles body and buttons; Enter presses; Esc is Back; the poll loop with ticks and resizes | 100-150 |
 
 All of them draw into a canvas and take keys; none does I/O.  Each widget

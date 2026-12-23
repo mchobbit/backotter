@@ -1141,6 +1141,16 @@ pub fn confirmed(n: usize) -> String {
 pub fn own_disk_review(name: &str, host: &str, role: &str, date: &str) -> String {
     format!("The {name} is {host}'s own {role} disk: anything saved on it after {date} is lost.")
 }
+/// Two or more of them, each by its name and what it held: one sentence,
+/// what is lost first, as a long one goes on past the screen's end.
+pub fn own_disks_review(disks: &[(String, String)], host: &str, date: &str) -> String {
+    let named: Vec<String> = disks.iter().map(|(name, role)| format!("the {name} ({role})")).collect();
+    let list = match named.as_slice() {
+        [rest @ .., last] if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        x => x.concat(),
+    };
+    format!("Anything saved after {date} on {host}'s own disks is lost: {list}.")
+}
 pub const CHANGES: &str = "Changes:";
 pub const CHANGES_NONE: &str = "Changes: none.";
 pub const NO_PROBLEMS: &str = "No problems found.";
@@ -2122,6 +2132,7 @@ mod tests {
             come_back_empty(3, false),
             left_out_change("Old disk 2 (WDC WD20EFRX-68EUZN0)"),
             opens_disks(&["the system disk (CT1000P3PSSD8)".to_string(), "the /srv disk (WDC WD20EFRX-68EUZN0)".to_string()]),
+            own_disks_review(&[("CT1000P3PSSD8".to_string(), ROLE_SYSTEM.to_string()), ("WDC WD20EFRX-68EUZN0".to_string(), "/srv".to_string())], "lovelace", "22 Nov 2026"),
             headers_failed("x"),
             layout_from_stick("20 Nov 2026 03:00 CET"),
             snap_layout_failed("x"),

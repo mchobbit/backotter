@@ -12,6 +12,9 @@
 //!   Enter presses what has it (on a part, the dialog's OK); Esc is Back
 //!   where there is a Back button; a button's letter presses it when the
 //!   focus isn't in a field.
+//! - A dialog's last text, under its list or fields, is never cut: where it
+//!   doesn't fit it scrolls (`View::of_text`).  Tab reaches it, and Enter
+//!   there goes on to the first button.
 //! - `FullScreen` (run.rs) is the runner: the poll loop, resizes, the
 //!   periodic redraw, the too-small notice (D10), and `L`, `C` and `P` on
 //!   the first screen.
@@ -158,9 +161,26 @@ impl Dialog {
         while matches!(d.parts.last(), Some(Part::Gap(_))) {
             d.parts.pop();
         }
+        d.scroll_cut_text();
         d.focus = d.first_focus();
         d.layout();
         d
+    }
+
+    /// The last text, under a list or fields, scrolls where its end would
+    /// be cut.  Not under a gauge: the text above that changes as it runs.
+    fn scroll_cut_text(&mut self) {
+        self.layout();
+        let Some(i) = self.parts.iter().rposition(|p| matches!(p, Part::Text(_))) else { return };
+        if i == 0 || self.parts.iter().any(|p| matches!(p, Part::Gauge(_))) {
+            return;
+        }
+        if let Part::Text(t) = &self.parts[i] {
+            let v = View::of_text(t);
+            if v.len() > usize::from(self.heights[i]) {
+                self.parts[i] = Part::View(v);
+            }
+        }
     }
 
     fn first_focus(&self) -> Focus {
@@ -412,7 +432,8 @@ impl Dialog {
     /// row is never under the buttons.
     /// A list whose items take several rows keeps enough to show any one
     /// of them whole, as long as the text above it stays whole and the
-    /// text under it has two.
+    /// text under it has two.  Text that scrolls takes its rows as text
+    /// does, and always has one.
     fn layout(&mut self) {
         let lines = |t: &Clean| u16::try_from(text::wrap(t, usize::from(TEXT_W)).len()).unwrap_or(u16::MAX);
         let len = |n: usize| u16::try_from(n).unwrap_or(u16::MAX);
@@ -423,9 +444,14 @@ impl Dialog {
         let mut flexible = 0u16;
         // A list's rows to show any one item whole, and the text above it.
         let mut need = (0u16, 0u16);
+        let mut scrolls = 0u16;
         for p in &self.parts {
             match p {
                 Part::Text(t) => text_want = text_want.saturating_add(lines(t)),
+                Part::View(v) if v.text => {
+                    text_want = text_want.saturating_add(len(v.len()));
+                    scrolls = 1;
+                }
                 Part::Gap(n) => fixed = fixed.saturating_add(*n),
                 Part::Field(_) => fixed = fixed.saturating_add(1),
                 Part::Gauge(_) => fixed = fixed.saturating_add(2),
@@ -475,8 +501,14 @@ impl Dialog {
         for p in &mut self.parts {
             let h = match p {
                 Part::Text(t) => {
-                    let h = lines(t).min(text_room);
+                    let h = lines(t).min(text_room.saturating_sub(scrolls));
                     text_room -= h;
+                    h
+                }
+                Part::View(v) if v.text => {
+                    let h = len(v.len()).min(text_room);
+                    text_room -= h;
+                    v.window = h;
                     h
                 }
                 Part::Gap(n) => *n,
@@ -588,7 +620,7 @@ impl Dialog {
         if !self.buttons.is_empty() {
             self.draw_buttons(&mut c, last - 1);
         }
-        let keys = self.chrome.keys.clone().unwrap_or_else(|| self.key_line());
+        let keys = self.chrome.keys.clone().filter(|_| !self.on_text()).unwrap_or_else(|| self.key_line());
         c.text(ROWS - 1, 0, &o(" ").join("", &keys).truncate(usize::from(COLS) - 1), BACKGROUND);
         c
     }
@@ -628,8 +660,14 @@ impl Dialog {
     pub fn key_line(&self) -> Clean {
         let mut k: Vec<String> = Vec::new();
         let mut lists = false;
-        for p in &self.parts {
+        let on_text = self.on_text();
+        if on_text {
+            k.push("Arrows: line | Space: page".into());
+        }
+        for p in self.parts.iter().filter(|_| !on_text) {
             match p {
+                // Said when it has the focus.
+                Part::View(v) if v.text => {}
                 Part::List(l) if l.radio => {
                     k.push("Arrows: choose".into());
                     lists = true;
@@ -653,6 +691,7 @@ impl Dialog {
         // Enter presses the focused button, or the dialog's OK from a part.
         let enter = match self.focus {
             Focus::Button(i) => Some(i),
+            Focus::Part(_) if on_text => None,
             Focus::Part(_) => self.default_button(),
             Focus::None => None,
         };
@@ -706,6 +745,11 @@ impl Dialog {
             self.parts.iter().enumerate().filter(|(_, p)| p.takes_focus()).map(|(i, _)| Focus::Part(i)).collect();
         v.extend((0..self.buttons.len()).map(Focus::Button));
         v
+    }
+
+    /// Whether the focus is on text that scrolls under a list or a field.
+    fn on_text(&self) -> bool {
+        matches!(self.focus, Focus::Part(i) if matches!(self.parts.get(i), Some(Part::View(v)) if v.text))
     }
 
     /// Whether the focus is in a text field, where letters are typed.
@@ -771,6 +815,12 @@ impl Dialog {
                             if !x.advance() && !self.buttons.is_empty() {
                                 self.focus = Focus::Button(0);
                             }
+                            return Did::Changed;
+                        }
+                        // On to the button, never pressed from here: on
+                        // Review only Enter on Restore itself starts.
+                        Part::View(v) if v.text && !self.buttons.is_empty() => {
+                            self.focus = Focus::Button(0);
                             return Did::Changed;
                         }
                         Part::Field(_) => {
@@ -1081,6 +1131,125 @@ mod tests {
             }
             assert_eq!(d.focus, Focus::Button(0));
         }
+    }
+
+    /// The rows between the list's frame and the buttons.
+    fn under_the_list(rs: &[String]) -> Vec<String> {
+        let from = rs.iter().rposition(|l| l.contains("└─") && l.starts_with("  │")).map_or(0, |i| i + 1);
+        let to = rs.iter().position(|l| l.contains("< Back >")).expect("the buttons");
+        rs[from..to].iter().map(|l| l.chars().skip(usize::from(TEXT_COL)).take(usize::from(TEXT_W)).collect::<String>().trim_end().to_string()).filter(|l| !l.is_empty()).collect()
+    }
+
+    /// Whatever the disks and however long the text under them, all of it
+    /// can be read: it is all there, or Tab reaches it and it scrolls.
+    #[test]
+    fn everything_under_the_disks_can_be_read_on_review() {
+        for n in [1, 2, 3, 4, 9, 30] {
+            for long in (1..=12).chain([20, 40]) {
+                let want: Vec<String> = (0..long).map(|i| format!("line {i} under the list")).collect();
+                let mut d = Dialog::review(&review(n, &want.join("\n")), &[]);
+                for i in 0..n {
+                    let c = d.canvas();
+                    let rs = rows(&c);
+                    let field = c.cursor.map(|(r, _)| usize::from(r)).expect("the field typed into shows");
+                    assert!(rs[field + 1].contains(&own_serial(i)), "disk {i} of {n}, {long} lines: {rs:#?}");
+                    assert!(rs.iter().any(|l| l.contains("it is the right disk.")), "the text above the list: {rs:#?}");
+                    assert_eq!(d.key(Key::Tab), Did::Changed);
+                }
+                let first = under_the_list(&rows(&d.canvas()));
+                if first == want {
+                    // It fits: Tab goes from the last field to the button.
+                    assert_eq!(d.focus, Focus::Button(0), "{n} disks, {long} lines");
+                    continue;
+                }
+                assert_eq!(first.last().map(String::as_str), Some("v more below"), "{n} disks, {long} lines: {first:#?}");
+                assert!(d.canvas().cursor.is_some() && !d.typing(), "the focus is on the text");
+                // Down to its end, then up to its start.
+                for (k, end) in [(Key::Down, "v more below"), (Key::Up, "^ more above"), (Key::Space, "v more below"), (Key::Backspace, "^ more above")] {
+                    let mut seen = std::collections::BTreeSet::new();
+                    let mut presses = 0;
+                    loop {
+                        let shown = under_the_list(&rows(&d.canvas()));
+                        seen.extend(shown.iter().cloned());
+                        if d.key(k) == Did::Nothing {
+                            assert!(!shown.iter().any(|l| l == end), "{k:?} went on to the end: {shown:#?}");
+                            break;
+                        }
+                        presses += 1;
+                        assert!(presses <= long, "{k:?} never ends");
+                    }
+                    for l in &want {
+                        assert!(seen.contains(l), "{l:?} never showed, {n} disks, {long} lines, {k:?}: {seen:#?}");
+                    }
+                }
+                // Only Enter on Restore starts: here it goes on to it.
+                assert_eq!(d.key(Key::Enter), Did::Changed);
+                assert_eq!(d.focus, Focus::Button(0));
+                assert_eq!(d.key(Key::Enter), Did::Press(0));
+            }
+        }
+    }
+
+    /// The text under a list with the focus: one of its markers has the
+    /// focus's colours, the way on while there is one, and the key line
+    /// says its keys.  Elsewhere the dialog's own key line stands.
+    #[test]
+    fn text_that_scrolls_shows_its_focus_and_its_keys() {
+        let mut r = review(3, &"a line under the list\n".repeat(20));
+        r.chrome.keys = Some(o("Type the serials"));
+        let mut d = Dialog::review(&r, &[]);
+        let marker = |c: &Canvas, t: &str| {
+            let r = rows(c).iter().rposition(|l| l.contains(t)).unwrap_or_else(|| panic!("no {t:?}: {:#?}", rows(c))) as u16;
+            (r, c.get(r, TEXT_COL).map(|x| x.attr))
+        };
+        let c = d.canvas();
+        assert_eq!(marker(&c, "v more below").1, Some(DIALOG), "the focus is in a field");
+        assert!(rows(&c)[23].starts_with(" Type the serials "), "{:?}", rows(&c)[23]);
+        for _ in 0..3 {
+            d.key(Key::Tab);
+        }
+        d.key(Key::Down);
+        let c = d.canvas();
+        let (at, attr) = marker(&c, "v more below");
+        assert_eq!((attr, c.cursor), (Some(DIALOG.focus()), Some((at, TEXT_COL))));
+        assert!(rows(&c)[23].starts_with(" Arrows: line | Space: page | Tab: next | c: commands | Esc: back  "), "{:?}", rows(&c)[23]);
+        assert_eq!(d.key(Key::Right), Did::Nothing, "wrapped: nothing is off to the side");
+        while d.key(Key::Down) == Did::Changed {}
+        let c = d.canvas();
+        let above = marker(&c, "^ more above");
+        assert_eq!((above.1, c.cursor), (Some(DIALOG.focus()), Some((above.0, TEXT_COL))), "at the end, the way back");
+        // The buttons' letters work, and Tab goes on to them.
+        assert_eq!(d.key(Key::Char('c')), Did::Press(1));
+        d.key(Key::Tab);
+        assert_eq!(d.focus, Focus::Button(0));
+        assert!(rows(&d.canvas())[23].starts_with(" Type the serials "));
+    }
+
+    /// The Disks overview and one old disk's list the same: what is under
+    /// them scrolls, and Enter there never picks a disk nor presses OK.
+    #[test]
+    fn the_text_under_a_menu_and_a_radio_list_scrolls() {
+        let after = (0..20).map(|i| format!("line {i}")).collect::<Vec<_>>().join("\n");
+        let mut m = Menu::new(Chrome::ours("Disks", "b"), o("x"), items(3));
+        m.after = o(&after);
+        let mut r = Radio::new(Chrome::ours("Disks", "b"), o("x"), vec![o("a"), o("b")], Some(0));
+        r.after = o(&after);
+        for mut d in [Dialog::menu(&m), Dialog::radio(&r)] {
+            assert!(d.on_list(), "the list has the focus first");
+            assert!(!d.key_line().as_str().contains("Space: page"), "{}", d.key_line().as_str());
+            d.key(Key::Tab);
+            assert_eq!(under_the_list(&rows(&d.canvas())).last().map(String::as_str), Some("v more below"));
+            while d.key(Key::Down) == Did::Changed {}
+            assert_eq!(under_the_list(&rows(&d.canvas())).last().map(String::as_str), Some("line 19"));
+            assert_eq!(d.list().and_then(|l| l.cur), Some(0), "the arrows moved the text, not the list");
+            assert_eq!((d.key(Key::Enter), d.focus), (Did::Changed, Focus::Button(0)));
+        }
+        // A message is one text, a gauge's changes as it runs: as before.
+        let long = "a line\n".repeat(30);
+        assert_eq!(Dialog::message(&Message::new(Chrome::ours("a", "b"), o(&long))).focus, Focus::Button(0));
+        let mut p = Progress::new(Chrome::ours("a", "b"), o("stages"));
+        p.after = o(&long);
+        assert!(!Dialog::progress(&p).parts.iter().any(Part::takes_focus));
     }
 
     /// One old disk's list on a machine of many: three disks used already

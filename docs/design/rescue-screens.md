@@ -112,9 +112,12 @@ location; Restore, Done and Failure have no Back.
 - **Text** wraps at word boundaries to the box's 72 columns.  A long
   word (a path, a serial) never breaks: it goes on a line of its own.  Text
   views (Commands, the log, raw output, the report) never wrap: a long line
-  is cut with `>` at the edge, and Left and Right scroll sideways.  Sizes
-  are in GB or TB, decimal, with three significant figures, as disks are
-  sold; serials are always shown whole.
+  is cut with `>` at the edge, and Left and Right scroll sideways.  The
+  text under a list or fields is never cut: where it doesn't fit, it
+  scrolls as a list does.  Tab reaches it after the list, the arrows and
+  Space move it, and Enter goes on to the first button without pressing
+  it.  Sizes are in GB or TB, decimal, with three significant figures, as
+  disks are sold; serials are always shown whole.
 - **Times** are UTC until a machine is chosen.  From then on they are in
   that machine's own time zone, as its backup recorded it, and always
   carry the zone: `22 Nov 2026 02:00 CET`.  The Machine screen shows each
@@ -919,7 +922,7 @@ identity come chosen and say so.
   unless the plan grows a field for it.
 - Every row that goes to a disk says ERASED in words.  A disk matched by
   serial (the same disk moved over) gets the line under the list, and
-  Review repeats it.
+  Review repeats it, several of them in one sentence.
 - Refused disks are always listed with the reason in words: this stick,
   the backup drive ("holds the backup being restored, never a target"),
   the running root, in use, read-only, too small, sector size.
@@ -1547,7 +1550,12 @@ confirmation before anything is written.
 - Fed by `plan --json`: `source`, `erase`, `disks`, `candidates`,
   `problems`, `notes`.  Any problem left replaces "No problems found" with
   its line and blocks < Restore >; Enter on that line opens its help screen.
-- The erase list scrolls when there are more disks than fit.  "Changes:"
+- The erase list scrolls when there are more disks than fit, and so does
+  the text under it (Conventions), so all of it can be read with any
+  number of disks.  Two or more of the machine's own disks share one
+  warning, which names each with what it held: "Anything saved after 22
+  Nov 2026 on lovelace's own disks is lost: the WDC WD20EFRX-68EUZN0
+  (/srv) and the Samsung SSD 980 1TB (/home)."  "Changes:"
   lists, one per line, what differs from the old machine: a partition that
   shrinks or grows on any disk (from the plan's `fit`), a filesystem made as another type, a new
   passphrase.  The fullest case is drawn below.  A shrink of more than

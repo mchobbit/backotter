@@ -189,6 +189,142 @@ fn disks_passphrases_and_review_under_the_pipe() {
     assert_eq!(asked.iter().filter(|(k, _)| k == "passphrase").count(), 2);
 }
 
+/// T's words with one space between each two.
+fn flat(t: &str) -> String {
+    t.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// All a person can read under the list on the full screen, with TABS Tabs
+/// from the first focus to the text and Down to its end.
+fn read_under_the_list(d: &mut Dialog, tabs: usize) -> String {
+    use crate::term::keys::Key;
+    let under = |d: &mut Dialog| -> Vec<String> {
+        let t = d.canvas().dump(Lines::Utf8, false);
+        let rows: Vec<&str> = t.lines().take_while(|l| !l.contains("< Back >")).collect();
+        let from = rows.iter().rposition(|l| l.starts_with("  \u{2502}  \u{2514}")).unwrap() + 1;
+        rows[from..].iter().map(|l| flat(&l.replace('\u{2502}', " "))).filter(|l| !l.is_empty() && l != "v more below" && l != "^ more above").collect()
+    };
+    for _ in 0..tabs {
+        d.key(Key::Tab);
+    }
+    let mut read = under(d);
+    while d.key(Key::Down) == crate::widgets::Did::Changed {
+        // The rows shown before stay as they are; the rest are new.
+        let now = under(d);
+        let same = (0..=now.len()).rev().find(|&k| read.ends_with(&now[..k])).unwrap();
+        read.extend_from_slice(&now[same..]);
+    }
+    read.join(" ")
+}
+
+/// The app at a dialog of KIND over the pipe, given REPLIES to it: what
+/// the GUI is sent of it.
+fn sent_of(mut t: T, replies: Vec<Reply>, kind: &str) -> Value {
+    let mut pipe = Pipe::new(gui(replies, Asked::default()));
+    assert_eq!(t.app.run(&mut pipe), Exit::Quit);
+    pipe.wire.messages().into_iter().rev().find(|m| m.get_str("type") == Some(kind)).expect(kind)
+}
+
+/// However many of the disks are the machine's own, Review names each with
+/// what it held, and what comes after them is there too: all of it over
+/// the pipe, in plain mode, and on the full screen, by scrolling.
+#[test]
+fn review_loses_nothing_with_many_own_disks_in_any_front_end() {
+    for (n, plan) in [(0, with_own_disks::<0> as fn(usize, String) -> String), (1, with_own_disks::<1>), (2, with_own_disks::<2>), (3, with_own_disks::<3>), (9, with_own_disks::<9>), (40, with_own_disks::<40>)] {
+        let make = || {
+            let t = disks_t("app-lovelace", false);
+            t.seen.borrow_mut().review_plan = Some(plan);
+            t
+        };
+        let r = sent_of(make(), to_review_and_quit(), "review");
+        let after = r.get_str("after").unwrap();
+        let warning = after.lines().next().unwrap();
+        if n == 0 {
+            assert_eq!(warning, "The WDC WD20EFRX-68EUZN0 is lovelace's own /srv disk: anything saved on it after 22 Nov 2026 is lost.");
+        } else {
+            assert!(warning.starts_with("Anything saved after 22 Nov 2026 on lovelace's own disks is lost: the WDC WD20EFRX-68EUZN0 (/srv)"), "{warning}");
+            for (name, _, held) in (0..n).map(another_own_disk) {
+                assert!(warning.contains(&format!("the {name} ({})", held.join(", "))), "{name} of {n}: {warning}");
+            }
+        }
+        if n == 1 {
+            assert!(warning.ends_with(" is lost: the WDC WD20EFRX-68EUZN0 (/srv) and the Samsung SSD 980 1TB (/home)."), "{warning}");
+        }
+        assert_eq!(
+            after.lines().skip(1).collect::<Vec<_>>(),
+            [
+                "Changes:  The encrypted disks open with the passphrase you typed.",
+                "Not touched: the KINGSTON SA400S37480G, this stick.  No problems found.",
+                s::NOTHING_CHANGED
+            ],
+            "{n} more own disks"
+        );
+
+        // Plain mode says every line of it (the last one at its start).
+        let mut plain = Plain::new(FakeLine::typed("1\ncorrect horse\n1\n1\n1\n\no\ntwo words\ntwo words\n"), Lines::Utf8);
+        assert_eq!(make().app.run(&mut plain), Exit::Quit);
+        let out = plain.into_line().out;
+        for l in after.lines() {
+            assert!(flat(&out).contains(&flat(l)), "{n} more own disks, not in plain mode: {l}\n{out}");
+        }
+
+        let row = |x: &Value| crate::ui::SerialRow {
+            text: Clean::text(x.get_str("text").unwrap(), cap::LINE),
+            expect: x.get_str("expect").unwrap().to_string(),
+            width: 6,
+            ask: Clean::default(),
+            wrong: Clean::default(),
+            confirmed: Clean::default(),
+        };
+        let d = Review {
+            chrome: Chrome::ours(s::SCR_REVIEW, s::REVIEW_TITLE),
+            text: Clean::text(r.get_str("text").unwrap(), cap::PROBLEM),
+            rows: r.get_arr("rows").unwrap().iter().map(row).collect(),
+            after: Clean::text(after, usize::MAX),
+            blocked: None,
+            notice: None,
+            plain: Clean::default(),
+            buttons: vec![Button::new(s::BTN_RESTORE, None, crate::ui::Act::Ok), Button::back()],
+        };
+        assert_eq!(d.rows.len(), n + 2);
+        assert_eq!(read_under_the_list(&mut Dialog::review(&d, &[]), n + 2), flat(after), "{n} more own disks on the full screen");
+    }
+}
+
+/// The same of the overview of the disks, which warns of each own disk and
+/// lists the disks not used and not offered under its list.
+#[test]
+fn the_overview_of_the_disks_loses_nothing_with_many_own_disks() {
+    for (n, plan) in [(0, with_own_disks::<0> as fn(usize, String) -> String), (2, with_own_disks::<2>), (40, with_own_disks::<40>)] {
+        let make = || {
+            let t = disks_t("app-lovelace", false);
+            t.seen.borrow_mut().disks_plan = Some(plan);
+            t
+        };
+        let m = sent_of(make(), script(&[&to_disks(), &[Reply::Quit]]), "menu");
+        let after = m.get_str("after").unwrap();
+        for i in 0..n {
+            let want = format!("Old disk {} is lovelace's own {} disk.  It will be erased and refilled from the 22 Nov 2026 backup: anything saved on it after that is lost.", i + 3, another_own_disk(i).2.join(", "));
+            assert!(after.lines().any(|l| l == want), "{want}\n{after}");
+        }
+        for want in ["Not used:     KINGSTON SA400S37480G", "Not used:     CT1000P3PSSD8", "Not offered:  SanDisk Ultra, 32.0 GB: this stick"] {
+            assert!(after.contains(want), "{n} more own disks: {want}\n{after}");
+        }
+
+        let mut plain = Plain::new(FakeLine::typed("1\ncorrect horse\n1\n"), Lines::Utf8);
+        assert_eq!(make().app.run(&mut plain), Exit::Quit);
+        let out = flat(&plain.into_line().out);
+        assert_eq!(out.matches("It will be ERASED. Anything saved on it after 22 Nov 2026 is lost.").count(), n + 1, "{out}");
+        assert!(out.contains("Not used: KINGSTON SA400S37480G") && out.contains("Not offered: SanDisk Ultra, 32.0 GB: this stick"), "{out}");
+
+        let items = m.get_arr("items").unwrap().iter().map(|x| (Clean::text(x.as_array().unwrap()[0].as_str().unwrap(), cap::PROBLEM), Clean::default())).collect();
+        let mut d = crate::ui::Menu::new(Chrome::ours(s::SCR_DISKS, s::DISKS_TITLE), Clean::text(m.get_str("text").unwrap(), cap::PROBLEM), items);
+        d.after = Clean::text(after, usize::MAX);
+        d.buttons = vec![Button::other(s::BTN_OK, None, crate::app::disks::B_DONE), Button::back()];
+        assert_eq!(read_under_the_list(&mut Dialog::menu(&d), 1), flat(after), "{n} more own disks on the full screen");
+    }
+}
+
 #[test]
 fn a_followed_step_under_the_pipe_leads_to_the_first_screen() {
     let make = || {

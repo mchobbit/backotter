@@ -4,10 +4,14 @@
 //! Space a page down, Backspace a page back, Left and Right 8 columns.
 //! `^ more above` and `v more below` take the first or last row only
 //! when there is more that way.
+//!
+//! Also a dialog's own text, wrapped, where it doesn't fit under the list
+//! (`View::of_text`: Review's warnings and changes): up and down only, and
+//! one of its markers shows when it has the focus.
 
 use crate::screen::{Canvas, DIALOG};
 use crate::term::keys::Key;
-use crate::text::{Clean, CUT};
+use crate::text::{self, Clean, CUT};
 
 use super::{TEXT_COL, TEXT_W};
 
@@ -20,13 +24,20 @@ pub struct View {
     left: usize,
     /// Rows shown, set by the dialog's layout.
     pub window: u16,
+    /// A dialog's own text (`of_text`).
+    pub text: bool,
 }
 
 impl View {
     /// Newlines inside a line start lines of their own.
     pub fn new(lines: Vec<Clean>) -> View {
         let lines = lines.iter().flat_map(|l| l.lines()).collect();
-        View { lines, top: 0, left: 0, window: 1 }
+        View { lines, top: 0, left: 0, window: 1, text: false }
+    }
+
+    /// A dialog's text, wrapped as it is where it fits.
+    pub fn of_text(t: &Clean) -> View {
+        View { text: true, ..View::new(text::wrap(t, usize::from(TEXT_W))) }
     }
 
     pub fn len(&self) -> usize {
@@ -48,6 +59,11 @@ impl View {
         let n = self.lines.len();
         if n <= w {
             return (n, false, false);
+        }
+        if w == 2 {
+            // Room for one marker: the way on, else the way back.
+            let below = top + 1 < n;
+            return (1, !below, below);
         }
         let above = top > 0 && w > 1;
         let mut rows = w - usize::from(above);
@@ -82,6 +98,7 @@ impl View {
             Key::Down => self.top = (self.top + 1).min(self.max_top()),
             Key::Space => self.top = (self.top + page).min(self.max_top()),
             Key::Backspace => self.top = self.top.saturating_sub(page),
+            Key::Left | Key::Right if self.text => {}
             Key::Left => self.left = self.left.saturating_sub(SIDEWAYS),
             Key::Right => {
                 let most = self.widest().saturating_sub(usize::from(TEXT_W) - 1);
@@ -95,9 +112,12 @@ impl View {
     pub fn draw(&self, c: &mut Canvas, row: u16, focused: bool) {
         let (rows, above, below) = self.shown(self.top);
         let w = usize::from(TEXT_W);
+        // Text shares the box, so a marker shows its focus: the way on,
+        // else the way back.
+        let marker = |here: bool| if self.text && focused && here { DIALOG.focus() } else { DIALOG };
         let mut r = row;
         if above {
-            c.text_in(r, TEXT_COL, TEXT_W, &Clean::ours("^ more above"), DIALOG);
+            c.text_in(r, TEXT_COL, TEXT_W, &Clean::ours("^ more above"), marker(!below));
             r += 1;
         }
         for l in self.lines.iter().skip(self.top).take(rows) {
@@ -115,10 +135,10 @@ impl View {
             r += 1;
         }
         if below {
-            c.text_in(r, TEXT_COL, TEXT_W, &Clean::ours("v more below"), DIALOG);
+            c.text_in(r, TEXT_COL, TEXT_W, &Clean::ours("v more below"), marker(true));
         }
         if focused {
-            c.cursor = Some((row, TEXT_COL));
+            c.cursor = Some((if self.text && below { r } else { row }, TEXT_COL));
         }
     }
 }
@@ -156,6 +176,18 @@ mod tests {
         assert!(!v.key(Key::Space), "already at the end");
         v.key(Key::Backspace);
         assert_eq!(v.at().0, 13);
+    }
+
+    /// Two rows have room for a line and one marker: the way on, and at
+    /// the end the way back.
+    #[test]
+    fn two_rows_show_a_line_and_the_way_on() {
+        let mut v = view(4, 2);
+        for want in [["line 0", "v more below"], ["line 1", "v more below"], ["line 2", "v more below"], ["^ more above", "line 3"]] {
+            assert_eq!(shown(&v), want);
+            v.key(Key::Down);
+        }
+        assert!(!v.key(Key::Down), "already at the end");
     }
 
     #[test]

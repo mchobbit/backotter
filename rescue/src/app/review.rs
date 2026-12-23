@@ -668,13 +668,19 @@ impl App {
             text.push_str(&s::by_size_text(e));
         }
         let mut after: Vec<String> = Vec::new();
+        let mut own: Vec<(String, String)> = Vec::new();
         for pair in &p.disks {
             let Some(t) = &pair.target else { continue };
             if t.same_identity {
                 if let Some(c) = p.candidate(&t.node) {
-                    after.push(s::own_disk_review(&disk_name(c.model.as_deref(), &c.node), &host, &super::disks::role(pair), &date));
+                    own.push((disk_name(c.model.as_deref(), &c.node), super::disks::role(pair)));
                 }
             }
+        }
+        match own.as_slice() {
+            [] => {}
+            [(name, role)] => after.push(s::own_disk_review(name, &host, role, &date)),
+            all => after.push(s::own_disks_review(all, &host, &date)),
         }
         let changes = self.changes(&p);
         let problem = problems.first().map(|x| Clean::line(&x.text, cap::PROBLEM).as_str().to_string());
@@ -713,14 +719,16 @@ impl App {
         plain.push('\n');
         plain.push_str(&after.join("\n"));
         after.push(s::NOTHING_CHANGED.to_string());
+        // Room for every disk's words, however many there are.
+        let room = cap::PROBLEM * (2 + p.candidates.len());
         let mut d = Review {
             chrome: Chrome::ours(s::SCR_REVIEW, s::REVIEW_TITLE),
             text: Clean::text(&text, cap::PROBLEM),
             rows,
-            after: Clean::text(&after.join("\n"), cap::PROBLEM * 2),
+            after: Clean::text(&after.join("\n"), room),
             blocked: blocked.as_deref().map(|b| Clean::text(b, cap::PROBLEM)),
             notice: None,
-            plain: Clean::text(&plain, cap::PROBLEM * 4),
+            plain: Clean::text(&plain, room * 2),
             buttons: Vec::new(),
         };
         // bko-holt refuses --reformat with --fit: no Advanced once

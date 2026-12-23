@@ -586,6 +586,69 @@ fn btrfs_mounts_under_another_mount() {
     }
 }
 
+/// A btrfs whose mounts give no answer within the time limit (a hung NFS
+/// mount above them) isn't asked there, by no fallback either: not for its
+/// subvolumes, its default subvolume or its quota groups, and a warning
+/// says what isn't recorded.  A mount of it that answers is asked.
+#[test]
+fn btrfs_mounts_that_hang_are_not_asked() {
+    let qgroups = "qgroupid rfer excl max_rfer max_excl parent\n-------- ---- ---- -------- -------- ------\n0/256 16384 16384 1048576 none ---\n";
+    let dump = |mounts: &str| {
+        let t = bios_btrfs();
+        t.file("/proc/self/mountinfo", mounts)
+            .dir("/sys/fs/btrfs/b0b1b2b3-b4b5-b6b7-b8b9-babbbcbdbebf/qgroups")
+            .dir("/srv");
+        let r = super::bios_btrfs_runner().with("btrfs qgroup show -p -r -e --raw /", qgroups);
+        let calls = r.calls.clone();
+        let sys = crate::sys::Sys::new(t.root(), Box::new(r), true).with_hung("/srv");
+        let os = crate::osrel::read(&sys);
+        let v = crate::report::build(&sys, os.as_ref(), "2026-11-04T00:00:00Z");
+        let asked: Vec<String> = calls
+            .borrow()
+            .iter()
+            .filter(|c| c.starts_with("btrfs ") && c.contains(" /srv"))
+            .cloned()
+            .collect();
+        (v, asked)
+    };
+    let fs = |v: &Value| v.at(&["storage", "btrfs", "0"]).cloned().unwrap();
+    let said = |v: &Value| -> Vec<String> {
+        v.get("warnings")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|w| w.as_str().map(str::to_string))
+            .filter(|w| w.starts_with("btrfs "))
+            .collect()
+    };
+    let srv = "40 26 0:25 / /srv rw - btrfs /dev/vda6 rw,subvolid=5,subvol=/\n";
+
+    // Its only mount hangs.
+    let root = "26 1 254:1 / / rw - ext4 /dev/vda1 rw\n";
+    let (v, asked) = dump(&format!("{root}{srv}"));
+    let f = fs(&v);
+    assert_eq!(asked, Vec::<String>::new());
+    assert_eq!(f.get("subvolumes"), Some(&Value::Null));
+    assert_eq!(f.get("default_subvolume"), Some(&Value::Null));
+    assert_eq!(f.get("top_level"), Some(&Value::Null));
+    assert!(f.at(&["qgroups", "error"]).is_some());
+    let w = said(&v);
+    assert!(
+        w.len() == 1
+            && w[0].contains("no answer at /srv within the time limit (a hung NFS or FUSE mount above it?): its subvolumes, its default subvolume, its quota groups and limits aren't recorded"),
+        "{w:?}"
+    );
+
+    // It hangs at /srv, and answers at /.
+    let (v, asked) = dump(&format!(
+        "{srv}26 1 0:25 /@rootfs / rw - btrfs /dev/vda6 rw,subvolid=256,subvol=/@rootfs\n"
+    ));
+    assert_eq!(asked, Vec::<String>::new());
+    assert_eq!(s(&fs(&v), &["subvolumes", "0", "path"]), "@rootfs");
+    assert_eq!(u(&fs(&v), &["default_subvolume", "id"]), 5);
+    assert_eq!(said(&v), Vec::<String>::new());
+}
+
 /// The top level's own flag and compression, where `property get` fails:
 /// null and marked, a note, and no `ro true`.
 #[test]

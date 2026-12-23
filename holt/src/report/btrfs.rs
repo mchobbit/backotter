@@ -194,23 +194,39 @@ pub(super) fn btrfs_json(
         let mut qgroups = Value::Null;
         let features: Option<Vec<String>> =
             (ours && sys.is_dir(&sysfs)).then(|| sys.list(&format!("{sysfs}/features")));
-        // The top level (subvolume 5, FS_TREE), where a mount reaches it, or
-        // as read earlier through a mount of dump's own.
-        let top_level = uncovered_path(ctx.mounts, &mounts, "").map_or_else(
-            || record(known_top).unwrap_or(Value::Null),
-            |p| top_level_json(sys, &p, features.as_deref()),
-        );
         // Asked at a mount that is what's there: where another covers it
         // (`crate::mounts::hidden`), that one's filesystem would answer.
         // Any directory of this one will do, a file bound somewhere won't.
         // A covered place isn't even looked at, and any other within the
         // time limit: a dead network mount there, or above it, would hang.
+        // One that gives no answer is never asked, by no fallback either:
+        // btrfs would hang there too.
         let seen = |m: &&&Mount| !crate::mounts::hidden(ctx.mounts, m);
-        let at = mounts
-            .iter()
-            .chain(&all)
-            .find(|m| seen(m) && sys.look_within(&m.target, None, Path::is_dir) == Some(true))
-            .or_else(|| mounts.first().filter(seen));
+        let mut hung: Vec<&str> = Vec::new();
+        let mut at = None;
+        for m in mounts.iter().chain(&all).filter(seen) {
+            if hung.contains(&m.target.as_str()) {
+                continue;
+            }
+            match sys.look_within(&m.target, None, Path::is_dir) {
+                Some(true) => {
+                    at = Some(m);
+                    break;
+                }
+                Some(false) => {}
+                None => hung.push(&m.target),
+            }
+        }
+        let answered = |m: &&&Mount| !hung.contains(&m.target.as_str());
+        let at = at.or_else(|| mounts.first().filter(seen).filter(answered));
+        // (Nor is a property read through it.)
+        let reach: Vec<&Mount> = mounts.iter().copied().filter(|m| answered(&m)).collect();
+        // The top level (subvolume 5, FS_TREE), where a mount reaches it, or
+        // as read earlier through a mount of dump's own.
+        let top_level = uncovered_path(ctx.mounts, &reach, "").map_or_else(
+            || record(known_top).unwrap_or(Value::Null),
+            |p| top_level_json(sys, &p, features.as_deref()),
+        );
         if let Some(m) = at {
             if let Ok(out) = sys.run_slow(
                 "btrfs",
@@ -236,7 +252,7 @@ pub(super) fn btrfs_json(
                         let path = v.get("path").and_then(Value::as_str).map(str::to_string);
                         let (props, unread) = path
                             .as_deref()
-                            .and_then(|p| uncovered_path(ctx.mounts, &mounts, p))
+                            .and_then(|p| uncovered_path(ctx.mounts, &reach, p))
                             .map(|p| btrfs_properties(sys, &p, is_ro, false))
                             .map_or((Value::Null, false), |(p, u)| (p.build(), u));
                         // Without the list, its own property says it.
@@ -306,7 +322,10 @@ pub(super) fn btrfs_json(
                 lost = "its subvolumes, its default subvolume, its quota groups and limits";
                 qgroups = Obj::new().set("error", "no mount reaches it").build();
             }
-            sys.warn(format!("btrfs {uuid}: another mount covers it at {}: {lost} aren't recorded; unmount what covers it and dump again", m.target));
+            match hung.first() {
+                Some(h) => sys.warn(format!("btrfs {uuid}: no answer at {h} within the time limit (a hung NFS or FUSE mount above it?): {lost} aren't recorded; dump again once it answers")),
+                None => sys.warn(format!("btrfs {uuid}: another mount covers it at {}: {lost} aren't recorded; unmount what covers it and dump again", m.target)),
+            }
         }
         out.push(
             Obj::new()
@@ -523,4 +542,31 @@ pub fn parse_btrfs_subvol_line(l: &str) -> Option<Value> {
         i += n + 1;
     }
     Some(o.build())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys::FakeRunner;
+    use crate::testutil::Tree;
+
+    /// A `property get -t i` that fails leaves the compression "not read",
+    /// unless the subvolume's place is gone (deleted since the list).  A
+    /// look there that gets no answer (a hung NFS mount above it) isn't
+    /// "gone": not read.
+    #[test]
+    fn a_hung_look_is_not_read() {
+        let t = Tree::new("btrfs-props-hung");
+        t.dir("/srv/sub");
+        let unread = |s: &Sys, p: &str| btrfs_properties(s, p, Some(false), false).1;
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true);
+        assert!(unread(&s, "/srv/sub"));
+        assert!(!unread(&s, "/srv/gone"));
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true).with_hung("/srv");
+        assert!(unread(&s, "/srv/gone"));
+        assert!(unread(&s, "/srv/sub"));
+        // Not a place beside it.
+        let s = Sys::new(t.root(), Box::new(FakeRunner::default()), true).with_hung("/sr");
+        assert!(!unread(&s, "/srv/gone"));
+    }
 }

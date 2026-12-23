@@ -651,6 +651,9 @@ pub struct Sys {
     handles: HashMap<String, crate::ovlorigin::Handle>,
     /// `overlay_upper`'s xattrs for a test, by path and name.
     xattrs: HashMap<String, Vec<(String, Vec<u8>)>>,
+    /// The places, and what lies below them, where `look_within` gets no
+    /// answer, for a test: a dead NFS server's mount (`with_hung`).
+    hung: Vec<String>,
     /// False for dump's --sysroot (`Sys::sysroot`), which runs no command:
     /// what only a command could list (luet's packages) or do (a mount, a
     /// LUKS header's backup) is left out, and nothing is made in the tree
@@ -672,6 +675,7 @@ impl Sys {
             keyboard_desktop: false,
             handles: HashMap::new(),
             xattrs: HashMap::new(),
+            hung: Vec::new(),
             runs_commands: true,
         }
     }
@@ -711,6 +715,14 @@ impl Sys {
     /// With dump's --keyboard-desktop: the users' desktop layouts read too.
     pub fn with_keyboard_desktop(mut self, on: bool) -> Self {
         self.keyboard_desktop = on;
+        self
+    }
+
+    /// As though a look at ABS, or below it, got no answer within the time
+    /// limit (`look_within`; tests).
+    #[cfg(test)]
+    pub(crate) fn with_hung(mut self, abs: &str) -> Self {
+        self.hung.push(abs.to_string());
         self
     }
 
@@ -1478,6 +1490,14 @@ impl Sys {
         limit: Option<Duration>,
         probe: fn(&Path) -> T,
     ) -> Option<T> {
+        // (A test's hung place: no answer, without the wait.)
+        let below = |h: &String| {
+            abs.strip_prefix(h.as_str())
+                .is_some_and(|r| r.is_empty() || r.starts_with('/'))
+        };
+        if self.hung.iter().any(below) {
+            return None;
+        }
         let path = self.p(abs);
         let theirs = path.clone();
         let (tx, rx) = std::sync::mpsc::channel();

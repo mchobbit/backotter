@@ -186,9 +186,15 @@ class Retain(unittest.TestCase):
         self.assertEqual(self.run_retain(os.path.join(self.t, "nowhere")).returncode, 2)
 
 
-def publish_world(**kw):
-    """Four non-fleet builders; cinqcent and copland hold today's proven set."""
+def publish_world(paired=True):
+    """Four non-fleet builders; cinqcent and copland hold today's proven set, built since img-one.sh compares the
+    release image with the test copy (its provenance's `pair`), or before (PAIRED False)."""
     g, rows, pvs = TR.fresh_world()
+    for h in ("cinqcent", "copland"):
+        for p in PLATS if paired else ():
+            pv = g[h]["facts"]["images"][p]["provenance"]
+            pv["pair"] = {"platform": p, "release_sha256": pv["release"]["sha256"], "test_sha256": pv["test"]["sha256"],
+                          "entries": 9, "differs": []}
     g = {h: g[h] for h in ("cinqcent", "copland", "cage", "czerny")}
     for h in ("cage", "czerny"):
         g[h]["facts"]["images"] = {}
@@ -262,6 +268,33 @@ class Rules(unittest.TestCase):
         self.assertIn("netbsd (cinqcent: no bko-rescue in it (its provenance records no rescue_commit)", str(c.exception))
         self.assertNotIn("linux (", str(c.exception))
 
+    def test_an_image_whose_pair_check_isnt_in_its_provenance_is_refused_naming_the_platform(self):
+        """C2: only the test copy is booted.  The provenance of every build says that the release image was compared
+        with it, by both SHA-256: null, or two other images', isn't that."""
+        g, rows, pvs = publish_world()
+        good = g["cinqcent"]["facts"]["images"]["openbsd"]["provenance"]["pair"]
+        for bad in (None, {}, dict(good, release_sha256="0" * 64), dict(good, test_sha256="0" * 64),
+                    dict(good, release_sha256=good["test_sha256"], test_sha256=good["release_sha256"])):
+            with self.subTest(pair=bad):
+                for h in ("cinqcent", "copland"):
+                    g[h]["facts"]["images"]["openbsd"]["provenance"]["pair"] = bad
+                with self.assertRaises(P.Refused) as c:
+                    self.choose(g, rows)
+                self.assertIn("openbsd (cinqcent: its provenance doesn't show that the release image and the tested copy "
+                              "are one build (C2, img_pair.py): rebuild it", str(c.exception))
+                self.assertNotIn("linux (", str(c.exception))
+        # A host whose image has it is taken over one whose image hasn't.
+        im = g["copland"]["facts"]["images"]["openbsd"]
+        im["provenance"] = dict(im["provenance"], pair=good)
+        h, entries = self.choose(g, rows)
+        self.assertEqual((h, all(e["paired"] for e in entries.values())), ("copland", True))
+
+    def test_an_image_from_before_the_pair_check_is_published_until_the_cadence_ends_it(self):
+        g, rows, pvs = publish_world(paired=False)
+        self.assertFalse(any(e["paired"] for e in self.choose(g, rows)[1].values()))
+        with self.assertRaisesRegex(P.Refused, "past the cadence"):
+            self.choose(g, rows, today=TR.datetime.date(2026, 12, 11))
+
     def test_no_host_with_every_platform_is_refused(self):
         g, rows, pvs = publish_world()
         del g["cinqcent"]["facts"]["images"]["linux"]
@@ -296,6 +329,16 @@ class Rules(unittest.TestCase):
         r = run("--facts-dir", cli.facts, "--today", "2026-11-27", "--dry-run", "s20261127")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("img-publish s20261127: on ", r.stdout)
+        self.assertNotIn("note:", r.stdout)
+        # Images from before the pair check are named.
+        for h in ("cinqcent", "copland"):
+            for p in ("linux", "haiku"):
+                g[h]["facts"]["images"][p]["provenance"].pop("pair", None)
+        cli.write(g, rows)
+        r = run("--facts-dir", cli.facts, "--today", "2026-11-27", "--dry-run", "s20261127")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"(?m)^  note: (linux, haiku|haiku, linux): built before img-one.sh compared the release "
+                                   r"image with the tested copy \(C2\): only the copy was booted$")
         r = run("--facts-dir", cli.facts, "--today", "2026-12-31", "--dry-run", "s1")
         self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
         self.assertIn("past the cadence", r.stderr)

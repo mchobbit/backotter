@@ -15,7 +15,12 @@ by itself after farm rebuilds.
    provenance naming both images (img_round.py current_images and proven).  And its os_epoch
    within the cadence (D3: 14 days), so that a published image is never older in OS updates
    than the cadence allows; and its provenance must record a bko-rescue with its commit (every
-   image carries one, as bko-holt, since 2026-12-14; an older image is not published).  A platform that has none is named, and the set is refused.
+   image carries one, as bko-holt, since 2026-12-14; an older image is not published).  And
+   its provenance's `pair` must say that the release image and the tested copy are one build
+   (C2: img-one.sh's check, img_pair.py), since only the copy is ever booted.  A provenance
+   with no such key is of an image built before that check (2026-12-23): it is published, and
+   a note says that nothing compared the two, until the cadence ends that.  A platform that
+   has none is named, and the set is refused.
 3. The host.  --host, else the least loaded host (load a core, as pick-host ranks) that holds
    a publishable image of every platform of the set.
 4. Publish.  stick/img-publish-host.sh runs there (sent over ssh): under each platform's shared
@@ -100,8 +105,14 @@ def publishable(gathered, plat, rows, today):
         if im.get("release_name") and im["release_name"] != name:
             out[h] = (None, f"its SHA256SUMS names {im['release_name']}, its provenance {name}")
             continue
+        pair = pv.get("pair") or {}
+        if "pair" in pv and (pair.get("release_sha256"), pair.get("test_sha256")) != (sha, im["test_sha256"]):
+            out[h] = (None, "its provenance doesn't show that the release image and the tested copy are one build "
+                            "(C2, img_pair.py): rebuild it")
+            continue
         out[h] = ({"platform": plat, "release": name, "release_sha256": sha, "test_sha256": im["test_sha256"],
-                   "os_epoch": epoch, "age_days": age, "built": pv.get("built"), "proof": pwhy}, None)
+                   "os_epoch": epoch, "age_days": age, "built": pv.get("built"), "proof": pwhy,
+                   "paired": "pair" in pv}, None)
     return out
 
 
@@ -192,6 +203,10 @@ def main(argv=None):
             e = entries[p]
             print(f"  {p:<10} {e['release']}  {e['release_sha256'][:12]}  epoch {e['os_epoch']} "
                   f"({e['age_days']} d)  {e['proof']}")
+        old = [p for p in plats if not entries[p]["paired"]]
+        if old:
+            print(f"  note: {', '.join(old)}: built before img-one.sh compared the release image with the tested copy "
+                  "(C2): only the copy was booted")
         sys.stdout.flush()   # (before the host's own lines)
         if a.dry_run:
             return 0

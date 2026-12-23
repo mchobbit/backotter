@@ -841,6 +841,53 @@ fn a_bad_snapshot_file_costs_no_other() {
     assert_eq!(snapshots(&t).len(), 1, "{said}");
 }
 
+/// A tag change that a power cut stopped left two copies of one backup.
+/// The one left over goes, said, whatever its tags; the other stays, and
+/// they count as one, here and of a host whose snapshots are left alone.
+#[test]
+fn a_cut_tag_change_s_copy_goes() {
+    let tmp = TempDir::new("bkob-copy");
+    let tp = tmp.path();
+    let Some(mut t) = machine(tp, &tp.join("drive")) else {
+        return;
+    };
+    first_run(&mut t);
+    let day_5 = own(&t, 5, 30_000);
+    let day_4 = own(&t, 4, 30_000);
+    let theirs = old(&t, 3, 30_000, "host-2", &["bko-backup"], true);
+    // As the copies were before `bko-unchecked` came off: a tag change that
+    // got no further than its new copy.
+    let r = rustic(&t);
+    let cut = |id: &str| {
+        let file = t.repo.join("snapshots").join(id);
+        let was = std::fs::read(&file).unwrap();
+        let copy = r.tag(id, &TagChange::Add(vec![UNCHECKED.into()]));
+        write(&file, &was);
+        copy.unwrap().id
+    };
+    let (over, other_s) = (cut(&day_4), cut(&theirs));
+    assert_eq!(snapshots(&t).len(), 6);
+    let why = format!("tag change that was cut short: snapshot {day_4} is the same backup");
+    let more = "drops up to 2 more snapshot(s)";
+    let (d, said) = prune(&mut t, true);
+    assert!(d.is_ok(), "{d:?}");
+    assert_eq!(said.matches("would forget snapshot").count(), 1, "{said}");
+    assert!(
+        said.contains(&format!("would forget snapshot {over} (")),
+        "{said}"
+    );
+    assert!(said.contains(&why) && said.contains(more), "{said}");
+    let said = prunes(&mut t);
+    assert!(said.contains(&why) && said.contains(more), "{said}");
+    assert!(said.contains("forgot 1 snapshot(s); 4 kept"), "{said}");
+    let left = ids(&snapshots(&t));
+    assert!(!left.contains(&over), "{said}");
+    for id in [&day_5, &day_4, &theirs, &other_s] {
+        assert!(left.contains(id), "{said}");
+    }
+    all_whole(&t);
+}
+
 /// A kept snapshot whose blobs are lost makes rustic refuse every prune:
 /// that costs no snapshot, and says which.
 #[test]

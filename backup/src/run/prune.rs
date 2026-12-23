@@ -5,6 +5,8 @@
 //! - What goes is what step 14's own forget drops (`forget::select`,
 //!   config.json's keep policy), with no run's own snapshot: never the
 //!   newest checked one, the newest complete one or a `bko-damaged` one.
+//!   A copy left over by a cut tag change goes whatever its tags, and
+//!   counts as none: its backup stays (`decide::leftovers`).
 //!   Nothing goes while a run is at work (its lock), from a repository
 //!   marked damaged or one another machine backs up to.  A read owed is
 //!   done first, as step 11 does it: what a prune deletes may be the only
@@ -28,7 +30,7 @@
 
 use super::report::Report;
 use super::{Host, Opened, Opening, Start, bundle, failed, forget, hardware_check, host_of};
-use super::{open_repository, owed};
+use super::{decide, open_repository, owed};
 use crate::config::Keep;
 use crate::exit::{Exit, Stop};
 use crate::rustic::{Cache, PruneSaid, Snapshot};
@@ -127,8 +129,9 @@ fn owed_read(o: &Opened, st: &State, rep: &mut Report) -> Result<Vec<Snapshot>, 
     o.r.snapshots().map_err(|e| failed("snapshots", e))
 }
 
-/// SEL's snapshots (of SNAPS, HOST's) forgotten, each said; then, the
-/// drive synced, the prune that frees what only they used: what it said.
+/// SEL's snapshots (of SNAPS, HOST's) forgotten, each said, and the
+/// backups left counted; then, the drive synced, the prune that frees what
+/// only they used: what it said.
 fn drop_old(
     h: &dyn Host,
     o: &Opened,
@@ -159,14 +162,19 @@ fn drop_old(
         })?;
         gone += ids.len();
     }
+    let kept: Vec<Snapshot> = snaps
+        .iter()
+        .filter(|s| !sel.forget.contains(&s.id))
+        .cloned()
+        .collect();
     rep.say(&format!(
         "forgot {gone} snapshot(s); {} kept",
-        snaps.len() - gone
+        decide::each_once(&kept).len()
     ));
     if let Some(e) = h.sync_target() {
         return Err(failed("sync_failed", format!("{e}: {}", left(gone))));
     }
-    least(o, m, snaps, host, false, &left(gone))
+    least(o, m, &kept, host, false, &left(gone))
 }
 
 /// One prune; what it said.  Never while a restic is at work in the

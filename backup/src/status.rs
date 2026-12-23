@@ -856,6 +856,9 @@ mod tests {
         assert_eq!(c.map(|s| s.id.as_str()), Some("b"));
         assert_eq!(u.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["e"]);
         assert_eq!(d, 1);
+        // Nor the newest complete one.
+        let c = newest_checked(&snaps, |s| files_missing(s) == 0);
+        assert_eq!(c.map(|s| s.id.as_str()), Some("b"));
     }
 
     /// The newest checked backup lacks files: said, with the newest

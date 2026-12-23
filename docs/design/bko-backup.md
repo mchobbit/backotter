@@ -311,7 +311,9 @@ bko-backup --version [--json]
   what step 14's keep policy leaves out now (the same selection, with
   no run's own snapshot), each said: never the newest checked one, the
   newest complete one, a read-back's failure or a `bko-damaged` one; a
-  smaller `keep` in config.json drops more.  It holds off as a run does
+  smaller `keep` in config.json drops more.  The second copy of a backup
+  that a cut tag change left (step 12) goes too, whatever its tags.  It
+  holds off as a run does
   (exit 3, 4 or 6), also for a restic at work (a lock file under 30
   minutes old: exit 4), and does a read owed first (Run step 11).  That
   read, and the list of the snapshots it then chooses from, are the
@@ -742,7 +744,8 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
     backup.  The copy with the later tags stands (the `bko-damaged` one,
     else the checked one, else the one tagged `bko-read-owed`, else the
     one with more tags); the other takes no slot, is read and counted
-    nowhere, and the next run's step 14 forgets it, whatever its tags.
+    nowhere, and the next run's step 14, or `bko-backup prune`, forgets
+    it, whatever its tags.
 13. **Damaged repository.**  When the check names a pack that fails its
     read (not only a mismatch in the tool's own files), the repository is
     marked damaged in state, the run exits 6 ("repository damaged", said
@@ -969,7 +972,8 @@ rustic-bko .10 and bko-holt, no root.)*  Where this spec left it open:
   `bko-backup`) alone; other groups, and another tool's snapshots, are
   neither kept nor forgotten.  Checked: neither `bko-unchecked` nor
   `bko-damaged`.  Never forgotten: an unchecked one (but open question
-  14's inconsistent ones and 19's `bko-damaged` ones, below), one tagged
+  14's inconsistent ones and 19's `bko-damaged` ones, below, and the copy
+  a cut tag change left over, step 12), one tagged
   `bko-read-owed`, the group's newest checked one, the run's own, the
   newest checked one without `partial:N` (review, below), and the newest
   such one of each period a `partial:N` one has the slot of ("One complete

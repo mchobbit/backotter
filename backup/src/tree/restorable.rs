@@ -9,6 +9,7 @@
 //! nothing, and reads nothing but the LUKS2 headers the dump kept.
 
 use super::coverage::{self, Dev};
+use super::stored::stored;
 use super::{Refusals, Setup};
 use bko_holt::json::Value;
 use bko_holt::load::codes::{Problem, ProblemCode};
@@ -36,13 +37,13 @@ pub fn warnings(layout: &Value) -> Vec<String> {
         .collect()
 }
 
-/// What load would refuse in LAYOUT, whose devices are DEVS.  A mounted
-/// file system it doesn't recognise can be left out by setup: the restore
-/// then asks whether it may come back empty.
+/// What load would refuse in LAYOUT, whose devices are DEVS, as the backup
+/// keeps it (`stored`).  A mounted file system it doesn't recognise can be
+/// left out by setup: the restore then asks whether it may come back empty.
 pub fn refused(layout: &Value, devs: &[Dev], setup: &Setup<'_>) -> Refusals {
     let mut r = Refusals::default();
     let left_out = coverage::left_out(devs, setup);
-    for p in problems(layout) {
+    for p in problems(&stored(layout, setup)) {
         if ANSWERED.contains(&p.code) {
             continue;
         }

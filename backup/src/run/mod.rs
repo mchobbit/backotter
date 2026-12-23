@@ -2045,7 +2045,7 @@ fn backup_step(
         ));
     }
     let doc = system::build(&system::Inputs {
-        layout,
+        layout: &tree::stored::stored(layout, &Setup::of(&st.config)),
         install_id: &st.install_id,
         sequence,
         written: u64::try_from(h.now()).unwrap_or(0),

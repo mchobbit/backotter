@@ -247,7 +247,10 @@ mod linux {
             std::thread::sleep(std::time::Duration::from_secs(a.hold));
         }
         let res = match &a.repo {
-            Some(repo) => backup(a, repo, &layout, root, &plan, &t, r),
+            Some(repo) => {
+                let kept = tree::stored::stored(&layout, &setup);
+                backup(a, repo, &kept, root, &plan, &t, r)
+            }
             None => Ok(()),
         };
         for l in t.release() {

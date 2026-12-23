@@ -1,0 +1,860 @@
+//! The layout a backup keeps in its system.json (docs/design/bko-backup.md,
+//! "system.json"): the dump, with what setup left out as if nothing had it
+//! mounted or open.
+//!
+//! Something may have, during a run: a file manager mounts the Windows
+//! partition, somebody opens an old LUKS container.  The dump then has it
+//! among its backup sources, though the backup doesn't (`drop_left_out`), and
+//! load would take what it held for restored: it would make it anew on its
+//! own disk without the question it asks of one nothing had mounted.  The
+//! rescue stick's load may be older than this tool, so the layout itself
+//! must be right.
+
+use super::Setup;
+use super::coverage::{self, Out};
+use super::sources::pool_of;
+use bko_holt::json::Value;
+use std::collections::BTreeSet;
+
+const SOURCES: &[&str] = &["storage", "backup_sources"];
+const GROUPS: &[&str] = &["storage", "lvm", "volume_groups"];
+const LABELS: &[&str] = &["storage", "zfs", "pools_from_labels"];
+const DATASETS: &[&str] = &["storage", "zfs", "tools", "datasets"];
+const BTRFS: &[&str] = &["storage", "btrfs"];
+const HEADERS: &[&str] = &["storage", "luks_headers"];
+
+/// LAYOUT, a dump, as a backup made under SETUP keeps it.
+///
+/// What is only there while something left out is open (a mapping, an array,
+/// a volume, an imported pool) isn't in it, as it wasn't when setup dumped.
+/// `storage.topology`, a text for people, stays the dump's.
+pub fn stored(layout: &Value, setup: &Setup<'_>) -> Value {
+    let devs = coverage::devices(layout);
+    let out = Out::of(layout, &devs, setup);
+    let gone: BTreeSet<&str> = devs
+        .iter()
+        .filter(|d| out.gone(d))
+        .map(|d| d.name.as_str())
+        .collect();
+    let gone = |dev: Option<&str>| dev.is_some_and(|d| gone.contains(d));
+    let left = |dev: Option<&str>| dev.is_some_and(|d| out.devices.contains(d));
+    let mounted = |m: &Value| {
+        let dev = m.get_str("device");
+        let hint = m.str_at(&["mount", "device"]);
+        out.mount(m.get_str("fstype"), m.get_str("source"), dev.or(hint))
+    };
+    let mut l = layout.clone();
+    // `/` stays in the tree whatever the config says (`drop_left_out`).
+    let mut sources = layout.arr_at(SOURCES).iter();
+    if sources.any(|s| s.get_str("path") == Some("/") && mounted(s)) {
+        return l;
+    }
+    drop_from(&mut l, SOURCES, &mounted);
+    drop_from(&mut l, &["storage", "mounts"], &mounted);
+    drop_from(&mut l, &["storage", "swaps"], &|s| {
+        left(s.get_str("device"))
+    });
+    drop_from(&mut l, &["boot", "esps"], &|e| {
+        left(e.get_str("device")) && e.get_str("mounted_at").is_some()
+    });
+    let shut = |d: &mut Value| {
+        if left(d.get_str("name")) {
+            drop_from(d, &["mounted_at"], &|_| true);
+        }
+        drop_from(d, &["holders"], &|h| gone(h.as_str()));
+    };
+    let kinds = [
+        "disks",
+        "md_arrays",
+        "dm_devices",
+        "loop_devices",
+        "other_devices",
+    ];
+    for at in kinds.map(|k| ["storage", k]) {
+        drop_from(&mut l, &at, &|d| gone(d.get_str("name")));
+        for d in each(&mut l, &at) {
+            shut(d);
+            each(d, &["partitions"]).for_each(shut);
+        }
+    }
+    drop_from(&mut l, &["storage", "xfs_external_logs"], &|x| {
+        gone(x.get_str("filesystem_device"))
+    });
+    // (The dump has no list of headers when it kept none.)
+    let of_gone = |h: &Value| gone(h.get_str("device"));
+    let headers = layout.arr_at(HEADERS);
+    if !headers.is_empty() && headers.iter().all(of_gone) {
+        if let Some(Value::Obj(storage)) = l.at_mut(&["storage"]) {
+            storage.retain(|(k, _)| k != "luks_headers");
+        }
+    }
+    drop_from(&mut l, HEADERS, &of_gone);
+    let forget = |v: &mut Value, k: &str| {
+        if gone(v.get_str(k)) {
+            v.put(k, Value::Null);
+        }
+    };
+    for at in [
+        &["storage", "fstab"][..],
+        &["storage", "crypttab"],
+        &["storage", "dmcrypt", "entries"],
+    ] {
+        each(&mut l, at).for_each(|e| forget(e, "resolves_to"));
+    }
+    // A group is known by any of its physical volumes, a pool by its labels.
+    drop_from(&mut l, GROUPS, &|g| {
+        let pvs = g.arr_at(&["physical_volumes"]);
+        !pvs.is_empty() && pvs.iter().all(|p| gone(p.get_str("device")))
+    });
+    for g in each(&mut l, GROUPS) {
+        each(g, &["physical_volumes"]).for_each(|p| forget(p, "device"));
+        each(g, &["logical_volumes"]).for_each(|v| forget(v, "active_device"));
+    }
+    drop_from(&mut l, LABELS, &|p| {
+        let on = p.arr_at(&["member_devices"]);
+        !on.is_empty() && on.iter().all(|d| gone(d.as_str()))
+    });
+    for p in each(&mut l, LABELS) {
+        drop_from(p, &["member_devices"], &|d| gone(d.as_str()));
+    }
+    let of_pool = |v: &Value| {
+        v.get_str("name")
+            .is_some_and(|n| out.pools.contains(pool_of(n)))
+    };
+    drop_from(
+        &mut l,
+        &["storage", "zfs", "tools", "imported_pools"],
+        &of_pool,
+    );
+    drop_from(&mut l, DATASETS, &of_pool);
+    for d in each(&mut l, DATASETS) {
+        if d.get_str("mounted") == Some("yes") && d.get_str("name").is_some_and(|n| out.dataset(n))
+        {
+            d.put("mounted", "no");
+        }
+    }
+    if let Some(Value::Obj(cache)) = l.at_mut(&["storage", "zfs", "zpool_cache"]) {
+        cache.retain(|(n, _)| !out.pools.contains(n));
+    }
+    drop_from(&mut l, BTRFS, &|f| {
+        f.arr_at(&["devices"]).iter().any(|d| gone(d.as_str()))
+    });
+    each(&mut l, BTRFS)
+        .filter(|f| f.arr_at(&["devices"]).iter().any(|d| left(d.as_str())))
+        .for_each(unmounted);
+    l
+}
+
+/// Takes the entries that are OUT from V's list AT.
+fn drop_from(v: &mut Value, at: &[&str], out: &dyn Fn(&Value) -> bool) {
+    if let Some(a) = v.at_mut(at).and_then(Value::as_array_mut) {
+        a.retain(|x| !out(x));
+    }
+}
+
+/// The entries of V's list AT.
+fn each<'a>(v: &'a mut Value, at: &[&str]) -> std::slice::IterMut<'a, Value> {
+    v.at_mut(at)
+        .and_then(Value::as_array_mut)
+        .map(|a| a.iter_mut())
+        .unwrap_or_default()
+}
+
+/// F, a btrfs of `storage.btrfs`, as the dump has one nothing mounts.
+fn unmounted(f: &mut Value) {
+    let Value::Obj(kv) = f else {
+        return;
+    };
+    for (k, v) in kv {
+        match k.as_str() {
+            "uuid" | "label" | "devices" => {}
+            "mounted" => *v = Value::from(false),
+            "mounted_subvolumes" => *v = Value::Arr(Vec::new()),
+            _ => *v = Value::Null,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::plan;
+    use super::super::tests::{add, corpus, part};
+    use super::*;
+    use crate::config::{LeftOut, LeftOutId};
+    use bko_holt::load::codes::ProblemCode;
+    use bko_holt::load::layout::Layout;
+    use bko_holt::load::{Parsed, parse_args};
+    use bko_holt::sys::{FakeRunner, Sys};
+    use bko_holt::testutil::Tree;
+
+    const DATA: &str = "0fc63daf-8483-4772-8e79-3d69d8477de4";
+    const ESP: &str = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b";
+    const PARTS: &[&str] = &["storage", "disks", "0", "partitions"];
+    const DISKS: &[&str] = &["storage", "disks"];
+    const MD: &[&str] = &["storage", "md_arrays"];
+    const DM: &[&str] = &["storage", "dm_devices"];
+    const POOLS: &[&str] = &["storage", "zfs", "tools", "imported_pools"];
+    const MOUNTS: &[&str] = &["storage", "mounts"];
+    const SWAPS: &[&str] = &["storage", "swaps"];
+    const XFS_LOGS: &[&str] = &["storage", "xfs_external_logs"];
+    const FSTAB: &[&str] = &["storage", "fstab"];
+    const ESPS: &[&str] = &["boot", "esps"];
+
+    /// One thing the dump writes: the list it is in, and its entry.
+    type Item = (&'static [&'static str], String);
+
+    /// Debian's layout with ITEMS too; its zpool.cache names POOLS.
+    fn with(items: &[Item], pools: &[&str]) -> Value {
+        let mut l = corpus("debian13-4kn");
+        let json = |t: &str| bko_holt::json::parse(t).unwrap();
+        let zfs = l.at_mut(&["storage", "zfs"]).unwrap();
+        zfs.put("tools", json(r#"{"imported_pools": [], "datasets": []}"#));
+        let cache: Vec<String> = pools.iter().map(|p| format!(r#""{p}": {{}}"#)).collect();
+        zfs.put("zpool_cache", json(&format!("{{{}}}", cache.join(","))));
+        for (at, item) in items {
+            if *at == HEADERS && l.at(HEADERS).is_none() {
+                l.at_mut(&["storage"])
+                    .unwrap()
+                    .put("luks_headers", Value::Arr(Vec::new()));
+            }
+            add(&mut l, at, &format!("[{item}]"));
+        }
+        l
+    }
+
+    fn holds(ty: &str, usage: &str, uuid: &str) -> String {
+        format!(r#"{{"type": "{ty}", "usage": "{usage}", "uuid": "{uuid}"}}"#)
+    }
+
+    fn fs(ty: &str, uuid: &str) -> String {
+        holds(ty, "filesystem", uuid)
+    }
+
+    /// A device-mapper device, md array or ZFS volume on SLAVES, open as
+    /// HOLDERS, with PARTITIONS.
+    fn stacked(name: &str, link: &str, slaves: &str, holders: &str, content: &str) -> String {
+        let kind = match &name[..2] {
+            "zd" => "disk",
+            k => k,
+        };
+        format!(
+            r#"{{"name": "{name}", "path": "/dev/{name}", "kind": "{kind}", "links": ["{link}"],
+                "slaves": [{slaves}], "holders": [{holders}], "partition_table": null, "partitions": [],
+                "content": {content}, "mounted_at": []}}"#
+        )
+    }
+
+    /// DEV, an entry above with nothing mounted, mounted at AT.
+    fn at(dev: &str, at: &str) -> String {
+        dev.replace(r#""mounted_at": []"#, &format!(r#""mounted_at": ["{at}"]"#))
+    }
+
+    /// What the dump has of SOURCE mounted at AT, on device DEV.
+    fn mounted(dev: &str, source: &str, ty: &str, at: &str) -> [Item; 2] {
+        let dev = match dev {
+            "" => "null".to_string(),
+            d => format!("{d:?}"),
+        };
+        [
+            (
+                MOUNTS,
+                format!(
+                    r#"{{"target": "{at}", "source": "{source}", "fstype": "{ty}", "device": {dev}, "root": "/", "options": "rw"}}"#
+                ),
+            ),
+            (
+                SOURCES,
+                format!(
+                    r#"{{"path": "{at}", "from": "{at}", "device": {dev}, "fstype": "{ty}", "source": "{source}", "subvol": null}}"#
+                ),
+            ),
+        ]
+    }
+
+    /// A pool with its label on DEV.
+    fn label(name: &str, guid: &str, dev: &str) -> Item {
+        let l = format!(
+            r#"{{"name": "{name}", "pool_guid": "{guid}", "state": 1, "member_devices": ["{dev}"]}}"#
+        );
+        (LABELS, l)
+    }
+
+    fn imported(name: &str, guid: &str) -> Item {
+        let p = format!(
+            r#"{{"name": "{name}", "properties": {{"guid": "{guid}"}}, "features": {{}}}}"#
+        );
+        (POOLS, p)
+    }
+
+    fn dataset(name: &str, ty: &str, mountpoint: &str, mounted: &str) -> Item {
+        let d = format!(
+            r#"{{"name": "{name}", "type": "{ty}", "mountpoint": "{mountpoint}", "canmount": "on", "mounted": "{mounted}"}}"#
+        );
+        (DATASETS, d)
+    }
+
+    fn fstab(spec: &str, file: &str, dev: &str) -> Item {
+        let e = format!(
+            r#"{{"spec": "{spec}", "file": "{file}", "type": "ext4", "options": "noauto", "resolves_to": {dev}}}"#
+        );
+        (FSTAB, e)
+    }
+
+    fn group(name: &str, pv: &str, lvs: &str) -> Item {
+        let g = format!(
+            r#"{{"name": "{name}", "id": "{name}", "physical_volumes": [{{"name": "pv0", "id": "{name}-pv", "device": "{pv}"}}], "logical_volumes": [{lvs}]}}"#
+        );
+        (GROUPS, g)
+    }
+
+    /// An LV active as DEV (`null`: not).
+    fn lv(name: &str, dev: &str) -> String {
+        format!(
+            r#"{{"name": "{name}", "id": "{name}", "segments": [{{"type": "striped", "stripes": ["pv0", 0]}}], "active_device": {dev}}}"#
+        )
+    }
+
+    /// The LUKS2 header the dump kept of DEV.
+    fn header(dev: &str) -> Item {
+        let h = format!(r#"{{"device": "{dev}", "file": "luks-{dev}.img", "bytes": 1}}"#);
+        (HEADERS, h)
+    }
+
+    /// Something setup left out: its name here, what it is left out by, what
+    /// the dump has of it while nothing has it mounted or open, and while
+    /// something has, with the pools zpool.cache has then.
+    struct Kind {
+        what: &'static str,
+        ids: Vec<LeftOutId>,
+        shut: Vec<Item>,
+        open: Vec<Item>,
+        pools: &'static [&'static str],
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn kinds() -> Vec<Kind> {
+        let uuid = |u: &str| LeftOutId::Uuid(u.into());
+        let luks = |u: &str| holds("crypto_LUKS", "crypto", u);
+        let pv = |u: &str| holds("LVM2_member", "raid", u);
+        let member = |n: u32, holders: &str| {
+            part(
+                n,
+                DATA,
+                &holds("linux_raid_member", "raid", "md-1"),
+                holders,
+            )
+        };
+        let vdev = |guid: &str| holds("zfs_member", "filesystem", guid);
+        let windows = part(21, DATA, &fs("ntfs", "01D8"), "");
+        let esp = part(29, ESP, &fs("vfat", "ABCD-1234"), "");
+        let photos = part(28, DATA, &fs("btrfs", "b-1"), "");
+        let btrfs = |now: &str| {
+            (
+                BTRFS,
+                format!(r#"{{"uuid": "b-1", "label": "photos", "devices": ["vda28"], {now}}}"#),
+            )
+        };
+        let array = stacked("md7", "/dev/md/old", r#""vda24", "vda25""#, "", "null");
+        let md7p1 =
+            at(&part(1, DATA, &fs("ext4", "e-3"), ""), "/mnt/array").replace("vda1", "md7p1");
+        vec![
+            Kind {
+                what: "a Windows partition",
+                ids: vec![uuid("01d8")],
+                shut: vec![(PARTS, windows.clone())],
+                open: [
+                    vec![(PARTS, at(&windows, "/run/media/m/Windows"))],
+                    mounted("vda21", "/dev/vda21", "fuseblk", "/run/media/m/Windows").to_vec(),
+                ]
+                .concat(),
+                pools: &[],
+            },
+            Kind {
+                what: "a LUKS container with an LVM group in it",
+                ids: vec![uuid("l-1")],
+                shut: vec![
+                    (PARTS, part(22, DATA, &luks("l-1"), "")),
+                    header("vda22"),
+                    fstab("/dev/old/root", "/mnt/old", "null"),
+                ],
+                open: [
+                    vec![
+                        (PARTS, part(22, DATA, &luks("l-1"), r#""dm-7""#)),
+                        header("vda22"),
+                        (
+                            DM,
+                            stacked("dm-7", "/dev/mapper/old", r#""vda22""#, r#""dm-8", "dm-9""#, &pv("old-pv")),
+                        ),
+                        (
+                            DM,
+                            at(
+                                &stacked("dm-8", "/dev/mapper/old-root", r#""dm-7""#, "", &fs("ext4", "e-1")),
+                                "/mnt/old",
+                            ),
+                        ),
+                        (
+                            DM,
+                            stacked("dm-9", "/dev/mapper/old-swap", r#""dm-7""#, "", &holds("swap", "other", "s-1")),
+                        ),
+                        group(
+                            "old",
+                            "dm-7",
+                            &[lv("root", r#""dm-8""#), lv("swap", r#""dm-9""#)].join(","),
+                        ),
+                        (
+                            SWAPS,
+                            r#"{"file": "/dev/dm-9", "type": "partition", "device": "dm-9"}"#.into(),
+                        ),
+                        fstab("/dev/old/root", "/mnt/old", r#""dm-8""#),
+                    ],
+                    mounted("dm-8", "/dev/mapper/old-root", "ext4", "/mnt/old").to_vec(),
+                ]
+                .concat(),
+                pools: &[],
+            },
+            Kind {
+                what: "an LVM physical volume",
+                ids: vec![uuid("data-pv")],
+                shut: vec![
+                    (PARTS, part(23, DATA, &pv("data-pv"), "")),
+                    group(
+                        "data",
+                        "vda23",
+                        &["srv", "log", "home"].map(|n| lv(n, "null")).join(","),
+                    ),
+                ],
+                open: [
+                    vec![
+                        (
+                            PARTS,
+                            part(23, DATA, &pv("data-pv"), r#""dm-10", "dm-12", "dm-13""#),
+                        ),
+                        (
+                            DM,
+                            at(
+                                &stacked("dm-10", "/dev/mapper/data-srv", r#""vda23""#, "", &fs("xfs", "x-1")),
+                                "/mnt/srv",
+                            ),
+                        ),
+                        (
+                            DM,
+                            stacked("dm-12", "/dev/mapper/data-log", r#""vda23""#, "", &holds("xfs_external_log", "other", "")),
+                        ),
+                        (
+                            XFS_LOGS,
+                            r#"{"filesystem_uuid": "x-1", "filesystem_device": "dm-10", "log_device": "dm-12"}"#.into(),
+                        ),
+                        (
+                            DM,
+                            stacked("dm-13", "/dev/mapper/data-home", r#""vda23""#, "", &luks("l-3")),
+                        ),
+                        header("dm-13"),
+                        group(
+                            "data",
+                            "vda23",
+                            &[("srv", "10"), ("log", "12"), ("home", "13")]
+                                .map(|(n, d)| lv(n, &format!(r#""dm-{d}""#)))
+                                .join(","),
+                        ),
+                    ],
+                    mounted("dm-10", "/dev/mapper/data-srv", "xfs", "/mnt/srv").to_vec(),
+                ]
+                .concat(),
+                pools: &[],
+            },
+            Kind {
+                what: "an md array of partitions",
+                ids: vec![uuid("md-1")],
+                shut: vec![(PARTS, member(24, "")), (PARTS, member(25, ""))],
+                open: [
+                    vec![
+                        (PARTS, member(24, r#""md7""#)),
+                        (PARTS, member(25, r#""md7""#)),
+                        (
+                            MD,
+                            array.replace(r#""partitions": []"#, &format!(r#""partitions": [{md7p1}]"#)),
+                        ),
+                    ],
+                    mounted("md7p1", "/dev/md7p1", "ext4", "/mnt/array").to_vec(),
+                ]
+                .concat(),
+                pools: &[],
+            },
+            Kind {
+                what: "a ZFS pool with a volume",
+                ids: vec![LeftOutId::Dataset("my tank".into())],
+                shut: vec![
+                    (PARTS, part(26, DATA, &vdev("77"), "")),
+                    label("my tank", "77", "vda26"),
+                ],
+                open: [
+                    vec![
+                        (PARTS, part(26, DATA, &vdev("77"), "")),
+                        label("my tank", "77", "vda26"),
+                        imported("my tank", "77"),
+                        dataset("my tank", "filesystem", "/tank", "yes"),
+                        dataset("my tank/vm", "volume", "-", "-"),
+                        (
+                            DISKS,
+                            at(
+                                &stacked("zd0", "/dev/zvol/my+tank/vm", "", "", &fs("ext4", "e-2")),
+                                "/mnt/vm",
+                            ),
+                        ),
+                    ],
+                    mounted("", "my tank", "zfs", "/tank").to_vec(),
+                    mounted("zd0", "/dev/zd0", "ext4", "/mnt/vm").to_vec(),
+                ]
+                .concat(),
+                pools: &["my tank"],
+            },
+            Kind {
+                what: "a LUKS container with a ZFS pool in it",
+                ids: vec![uuid("l-2")],
+                shut: vec![(PARTS, part(27, DATA, &luks("l-2"), ""))],
+                open: [
+                    vec![
+                        (PARTS, part(27, DATA, &luks("l-2"), r#""dm-11""#)),
+                        (DM, stacked("dm-11", "/dev/mapper/vault", r#""vda27""#, "", &vdev("88"))),
+                        label("vault", "88", "dm-11"),
+                        imported("vault", "88"),
+                        dataset("vault", "filesystem", "/vault", "yes"),
+                        // Not mounted (canmount=on): a kept one is read for the run.
+                        dataset("vault/a", "filesystem", "/vault/a", "no"),
+                    ],
+                    mounted("", "vault", "zfs", "/vault").to_vec(),
+                ]
+                .concat(),
+                pools: &["vault"],
+            },
+            Kind {
+                what: "a btrfs",
+                ids: vec![uuid("b-1")],
+                shut: vec![
+                    (PARTS, photos.clone()),
+                    btrfs(
+                        r#""mounted": false, "features": null, "allocation_profiles": null, "mounted_subvolumes": [],
+                           "subvolumes": null, "default_subvolume": null, "top_level": null, "quota_enabled": null, "qgroups": null"#,
+                    ),
+                ],
+                open: [
+                    vec![
+                        (PARTS, at(&photos, "/mnt/photos")),
+                        btrfs(
+                            r#""mounted": true, "features": ["skinny_metadata"], "allocation_profiles": {"data": "single"},
+                               "mounted_subvolumes": [{"target": "/mnt/photos", "subvol": "/@"}],
+                               "subvolumes": [{"path": "@", "id": 256, "properties": {}}], "default_subvolume": {"id": 5},
+                               "top_level": {}, "quota_enabled": false, "qgroups": null"#,
+                        ),
+                    ],
+                    mounted("vda28", "/dev/vda28", "btrfs", "/mnt/photos").to_vec(),
+                ]
+                .concat(),
+                pools: &[],
+            },
+            Kind {
+                what: "a second EFI system partition",
+                ids: vec![uuid("ABCD-1234")],
+                shut: vec![(PARTS, esp.clone())],
+                open: [
+                    vec![
+                        (PARTS, at(&esp, "/mnt/esp")),
+                        (
+                            ESPS,
+                            r#"{"device": "vda29", "mounted_at": "/mnt/esp", "contents": {"files": []}}"#.into(),
+                        ),
+                    ],
+                    mounted("vda29", "/dev/vda29", "vfat", "/mnt/esp").to_vec(),
+                ]
+                .concat(),
+                pools: &[],
+            },
+        ]
+    }
+
+    /// QA 22: a run's layout has what setup left out as it was when setup
+    /// saw it, whatever has it mounted or open now: no backup source, and
+    /// for `bko-holt load` the same thing no backup has.
+    #[test]
+    fn left_out_and_in_use_is_kept_as_if_it_were_not() {
+        let plain = plan(&corpus("debian13-4kn"), &NONE).unwrap();
+        for k in kinds() {
+            let left_out: Vec<LeftOut> = k
+                .ids
+                .into_iter()
+                .map(|id| LeftOut { id, path: None })
+                .collect();
+            let setup = Setup {
+                left_out: &left_out,
+                target_uuid: None,
+            };
+            let (shut, open) = (with(&k.shut, &[]), with(&k.open, k.pools));
+            assert_eq!(
+                plan(&open, &setup).unwrap().entries,
+                plain.entries,
+                "{}",
+                k.what
+            );
+            let kept = stored(&shut, &setup);
+            assert_eq!(kept, shut, "{}", k.what);
+            assert_eq!(stored(&open, &setup).pretty(), kept.pretty(), "{}", k.what);
+            // What setup didn't leave out stays as the dump has it.
+            assert_eq!(stored(&open, &NONE), open, "{}", k.what);
+        }
+    }
+
+    /// A dataset left out of a pool that stays: the pool and its other
+    /// datasets stay as the dump has them.
+    #[test]
+    fn a_dataset_of_a_kept_pool() {
+        let left_out = [LeftOut {
+            id: LeftOutId::Dataset("tank/big".into()),
+            path: None,
+        }];
+        let setup = Setup {
+            left_out: &left_out,
+            target_uuid: None,
+        };
+        let vdev = holds("zfs_member", "filesystem", "77");
+        let tank = |big: &str| {
+            let mut items = vec![
+                (PARTS, part(26, DATA, &vdev, "")),
+                label("tank", "77", "vda26"),
+                imported("tank", "77"),
+                dataset("tank", "filesystem", "/tank", "yes"),
+                dataset("tank/big", "filesystem", "/tank/big", big),
+            ];
+            items.extend(mounted("", "tank", "zfs", "/tank"));
+            items
+        };
+        let shut = with(&tank("no"), &["tank"]);
+        let mut open = tank("yes");
+        open.extend(mounted("", "tank/big", "zfs", "/tank/big"));
+        let open = with(&open, &["tank"]);
+        for l in [&shut, &open] {
+            assert_eq!(stored(l, &setup).pretty(), shut.pretty());
+            let p = plan(l, &setup).unwrap();
+            let of_tank = p.entries.iter().filter(|e| e.path.starts_with("/tank"));
+            assert_eq!(of_tank.map(|e| &e.path[..]).collect::<Vec<_>>(), ["/tank"]);
+        }
+    }
+
+    /// A LUKS container left out closed that the system has since been given
+    /// (an LV, a btrfs or a pool reaches over it): no restore could make that
+    /// again without it, so the layout keeps it.
+    #[test]
+    fn what_the_system_was_given_since_stays() {
+        let left_out = [LeftOut {
+            id: LeftOutId::Uuid("l-1".into()),
+            path: None,
+        }];
+        let setup = Setup {
+            left_out: &left_out,
+            target_uuid: None,
+        };
+        let luks = holds("crypto_LUKS", "crypto", "l-1");
+        let over = |content: &dyn Fn(u32) -> String, holders: &str| {
+            vec![
+                (PARTS, part(21, DATA, &content(1), holders)),
+                (PARTS, part(22, DATA, &luks, r#""dm-7""#)),
+                (
+                    DM,
+                    stacked(
+                        "dm-7",
+                        "/dev/mapper/more",
+                        r#""vda22""#,
+                        holders,
+                        &content(2),
+                    ),
+                ),
+            ]
+        };
+        let pv = |n: u32| holds("LVM2_member", "raid", &format!("pv-{n}"));
+        let two_pvs = |lv: &str| {
+            let g = format!(
+                r#"{{"name": "data", "id": "vg-1", "logical_volumes": [{lv}],
+                    "physical_volumes": [{{"name": "pv0", "id": "pv-1", "device": "vda21"}},
+                                         {{"name": "pv1", "id": "pv-2", "device": "dm-7"}}]}}"#
+            );
+            (GROUPS, g)
+        };
+        let srv = |slaves: &str| {
+            let lv = stacked(
+                "dm-8",
+                "/dev/mapper/data-srv",
+                slaves,
+                "",
+                &fs("ext4", "e-1"),
+            );
+            (DM, at(&lv, "/srv"))
+        };
+        let on_lv = mounted("dm-8", "/dev/mapper/data-srv", "ext4", "/srv").to_vec();
+        let part_of = |n: u32| {
+            format!(
+                r#"{{"type": "btrfs", "usage": "filesystem", "uuid": "b-1", "num_devices": 2, "device": {{"uuid": "d-{n}"}}}}"#
+            )
+        };
+        let mut btrfs = over(&part_of, "");
+        btrfs[0].1 = at(&btrfs[0].1, "/srv");
+        btrfs[2].1 = at(&btrfs[2].1, "/srv");
+        let label = r#"{"name": "tank", "pool_guid": "77", "state": 0, "member_devices": ["vda21", "dm-7"]}"#;
+        for (what, more) in [
+            (
+                "an LV over both",
+                vec![
+                    over(&pv, r#""dm-8""#),
+                    vec![two_pvs(&lv("srv", r#""dm-8""#)), srv(r#""vda21", "dm-7""#)],
+                    on_lv.clone(),
+                ],
+            ),
+            (
+                "a group given it, with nothing on it yet",
+                vec![
+                    vec![
+                        (PARTS, part(21, DATA, &pv(1), r#""dm-8""#)),
+                        (PARTS, part(22, DATA, &luks, r#""dm-7""#)),
+                        (
+                            DM,
+                            stacked("dm-7", "/dev/mapper/more", r#""vda22""#, "", &pv(2)),
+                        ),
+                    ],
+                    vec![two_pvs(&lv("srv", r#""dm-8""#)), srv(r#""vda21""#)],
+                    on_lv,
+                ],
+            ),
+            (
+                "a btrfs over both",
+                vec![
+                    btrfs,
+                    mounted("vda21", "/dev/vda21", "btrfs", "/srv").to_vec(),
+                ],
+            ),
+            (
+                "a pool over both",
+                vec![
+                    over(&|_| holds("zfs_member", "filesystem", "77"), ""),
+                    vec![(LABELS, label.to_string()), imported("tank", "77")],
+                    vec![dataset("tank", "filesystem", "/srv", "yes")],
+                    mounted("", "tank", "zfs", "/srv").to_vec(),
+                ],
+            ),
+        ] {
+            let l = with(&more.concat(), &["tank"]);
+            assert_eq!(stored(&l, &setup), l, "{what}");
+            let p = plan(&l, &setup).unwrap();
+            assert!(p.entries.iter().any(|e| e.path == "/srv"), "{what}");
+        }
+    }
+
+    const NONE: Setup<'static> = Setup {
+        left_out: &[],
+        target_uuid: None,
+    };
+
+    const MIB: usize = 1 << 20;
+
+    /// A disk of 8 MiB with one partition, at 1 MiB, that holds FS.
+    fn disk(fs: &[u8]) -> Vec<u8> {
+        let mut d = vec![0u8; 8 * MIB];
+        d[446 + 4] = 0x83;
+        d[446 + 8..446 + 12].copy_from_slice(&2048u32.to_le_bytes());
+        d[446 + 12..446 + 16].copy_from_slice(&12288u32.to_le_bytes());
+        d[440..444].copy_from_slice(&0x5eed_0001u32.to_le_bytes());
+        d[510..512].copy_from_slice(&[0x55, 0xaa]);
+        d[MIB..MIB + fs.len()].copy_from_slice(fs);
+        d
+    }
+
+    /// An NTFS's boot sector.
+    fn ntfs() -> Vec<u8> {
+        let mut b = vec![0u8; 512];
+        b[3..11].copy_from_slice(b"NTFS    ");
+        b[11..13].copy_from_slice(&512u16.to_le_bytes());
+        b[13] = 8;
+        b[0x28..0x30].copy_from_slice(&12287u64.to_le_bytes());
+        b[0x48..0x50].copy_from_slice(&0x0123_4567_89ab_cdef_u64.to_le_bytes());
+        b[510..512].copy_from_slice(&[0x55, 0xaa]);
+        b
+    }
+
+    /// An ext4's superblock.
+    fn ext4() -> Vec<u8> {
+        let mut b = vec![0u8; 2048];
+        let s = &mut b[1024..];
+        for (at, v) in [
+            (0, 512u32),
+            (4, 1536),
+            (24, 2),
+            (32, 32768),
+            (40, 512),
+            (76, 1),
+            (96, 0x42),
+        ] {
+            s[at..at + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        s[56..58].copy_from_slice(&0xef53u16.to_le_bytes());
+        s[88..90].copy_from_slice(&256u16.to_le_bytes());
+        s[104..120].fill(0x11);
+        b
+    }
+
+    /// QA 22: the way through to load: Windows left out by setup, mounted by
+    /// a file manager when the run dumped.  Restored onto its own disks the
+    /// plan asks before it wipes it, as it does when nothing had it mounted.
+    #[test]
+    fn windows_mounted_during_a_run_is_not_wiped_unasked() {
+        let runner = || Box::new(FakeRunner::default());
+        let (linux, windows) = (disk(&ext4()), disk(&ntfs()));
+        let two = |name: &str, a: &str, b: &str, mountinfo: &str| {
+            let t = Tree::new(name);
+            t.debian13();
+            t.disk(a, "8:0", &linux, 512)
+                .partition(a, &format!("{a}1"), "8:1", 1, 2048, 12288, &linux)
+                .disk(b, "8:16", &windows, 512)
+                .partition(b, &format!("{b}1"), "8:17", 1, 2048, 12288, &windows)
+                .file("/proc/self/mountinfo", mountinfo)
+                .file("/proc/swaps", "Filename\tType\tSize\tUsed\tPriority\n");
+            t
+        };
+        let left_out = [LeftOut {
+            id: LeftOutId::Uuid("0123456789ABCDEF".into()),
+            path: None,
+        }];
+        let setup = Setup {
+            left_out: &left_out,
+            target_uuid: None,
+        };
+        let asked = |file_manager: &str| {
+            let src = two(
+                "bkob-stored-src",
+                "sda",
+                "sdb",
+                &format!("22 1 8:1 / / rw,relatime shared:1 - ext4 /dev/sda1 rw\n{file_manager}"),
+            );
+            let sys = Sys::new(src.root(), runner(), true);
+            let os = bko_holt::osrel::read(&sys);
+            let l = bko_holt::report::build(&sys, os.as_ref(), "2026-12-23T00:00:00Z");
+            let here = two("bkob-stored-here", "vdb", "vdc", "");
+            let args = "l.json --map sda=vdb --map sdb=vdc --erase /dev/vdb --erase /dev/vdc";
+            let args: Vec<String> = args.split(' ').map(str::to_string).collect();
+            let Ok(Parsed::Run(o)) = parse_args(&args) else {
+                panic!("{args:?}")
+            };
+            let plan = bko_holt::load::plan::check(
+                &Layout::from_json(stored(&l, &setup)).unwrap(),
+                &o,
+                &Sys::new(here.root(), runner(), true),
+            );
+            plan.problems
+                .iter()
+                .filter(|p| p.code == ProblemCode::OnlyCopy)
+                .filter_map(|p| p.str_field("dev").map(str::to_string))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(asked(""), ["sdb1"]);
+        assert_eq!(
+            asked("24 22 8:17 / /run/media/m/Windows rw,relatime shared:3 - ntfs3 /dev/sdb1 rw\n"),
+            ["sdb1"]
+        );
+    }
+}

@@ -1743,33 +1743,32 @@ The JSON records how each container was made but never a key.
   LUKS2 container (`GRUB_ENABLE_CRYPTODISK=y`, /boot's file system on it),
   GRUB asks for the passphrase, and GRUB before 2.14 opens no argon2
   keyslot: the new passphrase's keyslot takes the cost of the PBKDF2
-  keyslot no token names with the most iterations (its hash and
-  iterations), though an argon2id keyslot comes first.  A keyslot the dump
-  found a key file opening, or that crypttab's `key-slot=` names for its
-  key file, isn't the passphrase's.  GRUB 2.14 and later open argon2
-  keyslots too.  With such a GRUB, or one whose version the dump doesn't
-  give, the passphrase's keyslot may be an argon2 one and every PBKDF2 one
-  beside it a key file's, whose cost can be far below what a typed
-  passphrase needs (the dump doesn't try crypttab's key file, nor one only
-  the initramfs knows of): with both kinds no cost is ever copied, whatever
-  crypttab's `key-slot=` says.  With no key file named there, that keyslot
-  isn't the typed passphrase's for sure: systemd tries
+  keyslot no token names with the most iterations (its hash and iterations),
+  though an argon2id keyslot comes first.  A keyslot the dump found a key
+  file opening, or that crypttab's `key-slot=` names for its key file, isn't
+  the passphrase's: it is left out here and in what follows.  GRUB 2.14 and
+  later open argon2 keyslots too.  With such a GRUB, or one whose version
+  the dump doesn't give, the passphrase's keyslot may be an argon2 one and
+  every PBKDF2 one beside it a key file's, whose cost can be far below what
+  a typed passphrase needs (the dump doesn't try crypttab's key file, nor
+  one only the initramfs knows of): with both kinds left no cost is copied.
+  With no key file named in crypttab, `key-slot=` leaves none out, and its
+  keyslot isn't the typed passphrase's for sure: systemd tries
   `/etc/cryptsetup-keys.d/NAME.key` in it by itself.  Nor is anything
-  copied, whatever GRUB's version and `key-slot=`, when the PBKDF2 keyslots
-  don't all have the same hash: the strongest may be a key file's, and GRUB
-  may not open a keyslot by its hash (`grub-install` and the like take a
-  LUKS2 container to need sha256: read in GRUB's source, not booted).  The
-  new keyslot, and the volume key's digest with it, then get sha256.  With
-  no PBKDF2 keyslot to copy, it is PBKDF2 still, its iterations benchmarked
-  on this machine, and a note says so and why (GRUB may take longer to open
-  it than the source's; on a machine slower than the source it may get
-  fewer iterations).  Known limits: an older GRUB with argon2 patched in is
-  taken for the release when its package has GRUB's usual name, or it isn't
-  in the system at all (Libreboot's), so a key file's PBKDF2 cost can then
-  be copied, unsaid; and of several PBKDF2 keyslots of one hash the
-  strongest may be a key file's, which costs GRUB more time than the
-  source's did.  The keys follow how the original system unlocked itself
-  (below).
+  copied, whatever GRUB's version, when the PBKDF2 keyslots left don't all
+  have the same hash: the strongest may be a key file's, and GRUB may not
+  open a keyslot by its hash (`grub-install` and the like take a LUKS2
+  container to need sha256: read in GRUB's source, not booted).  The new
+  keyslot, and the volume key's digest with it, then get sha256.  With no
+  PBKDF2 keyslot to copy, it is PBKDF2 still, its iterations benchmarked on
+  this machine, and a note says so and why (GRUB may take longer to open it
+  than the source's; on a machine slower than the source it may get fewer
+  iterations).  Known limits: an older GRUB with argon2 patched in is taken
+  for the release when its package has GRUB's usual name, or it isn't in the
+  system at all (Libreboot's), so a key file's PBKDF2 cost can then be
+  copied, unsaid; and of several PBKDF2 keyslots of one hash the strongest
+  may be a key file's, which costs GRUB more time than the source's did.
+  The keys follow how the original system unlocked itself (below).
 - Tokens (systemd-tpm2, systemd-fido2, clevis) can't be restored: they're
   bound to hardware or to keys the backup doesn't hold.  `plan` lists them,
   and `status` reminds the administrator to enroll them again after the

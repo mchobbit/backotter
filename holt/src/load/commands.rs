@@ -4842,18 +4842,17 @@ impl Builder<'_> {
             // too: with such a GRUB, the passphrase's own may be one, and
             // the PBKDF2 ones key files' that nothing in the dump places
             // (crypttab's, which it doesn't try: crate::lukskeys), so with
-            // both kinds nothing is copied (`doubt`), whatever `key-slot=`
-            // says, lest a cheap key file's cost guard the typed
-            // passphrase.  Nor with PBKDF2 keyslots of several hashes: the
-            // strongest may be a key file's, and its hash one GRUB doesn't
-            // load.  With nothing to copy, PBKDF2 still, benchmarked here,
-            // and a note says so.
+            // both kinds left nothing is copied (`doubt`), lest a cheap key
+            // file's cost guard the typed passphrase.  Nor with PBKDF2
+            // keyslots of several hashes left: the strongest may be a key
+            // file's, and its hash one GRUB doesn't load.  With nothing to
+            // copy, PBKDF2 still, benchmarked here, and a note says so.
             let grub = self.grub_reads_boot_through(&name);
             let file_slot = if grub { self.crypttab_key_file_slot(&open_as, &c) } else { None };
             let view = self.passphrase_cost_view(&name, &c, file_slot);
             let argon2 = if grub { self.grub_opens_argon2() } else { None };
             let (ks, doubt) = if grub {
-                match luks_grub_passphrase_keyslot(&c, &view, argon2.is_some()) {
+                match luks_grub_passphrase_keyslot(&view, argon2.is_some()) {
                     Ok(k) => (k, None),
                     Err(d) => (Value::Null, Some(d)),
                 }
@@ -15663,46 +15662,40 @@ pub(crate) struct KeyslotDoubt {
 
 /// The keyslot a new passphrase that GRUB asks for copies the cost of
 /// (crypto-3): of the luks2 keyslots no token names in VIEW, the LUKS2
-/// content C less those taken for key files'
+/// content less those the dump or crypttab gives to key files
 /// (`Builder::passphrase_cost_view`), the PBKDF2 one with the most
 /// iterations (the first of those on a tie).  Ok(Null) when there is none.
 /// A GRUB before 2.14 opens no argon2 keyslot, so the passphrase it asked
 /// for opened a PBKDF2 one, and the most iterations are at least that
 /// one's, whichever a key file opens.  ARGON2: the source's GRUB may open
 /// argon2 ones too (`Builder::grub_opens_argon2`).  Then, with both kinds
-/// in C, the passphrase's may be an argon2 one and every PBKDF2 one a key
-/// file's, far cheaper than a typed passphrase needs: Err, no cost copied,
-/// with no exception: what crypttab's `key-slot=` names is no proof of
-/// whose keyslot it is.  Err too, whatever GRUB's version, with PBKDF2
-/// keyslots of several hashes in C: the one with the most iterations may be
-/// a key file's, and GRUB may not open a keyslot by its hash.
-pub(crate) fn luks_grub_passphrase_keyslot(
-    c: &Value,
-    view: &Value,
-    argon2: bool,
-) -> Result<Value, KeyslotDoubt> {
-    let of = |c: &Value, is: fn(&str) -> bool| -> Vec<Value> {
-        luks_untokened_keyslots(c)
+/// in VIEW, the passphrase's may be an argon2 one and every PBKDF2 one a key
+/// file's that nothing places, far cheaper than a typed passphrase needs:
+/// Err, no cost copied.  Err too, whatever GRUB's version, with PBKDF2
+/// keyslots of several hashes in VIEW: the one with the most iterations may
+/// be a key file's, and GRUB may not open a keyslot by its hash.
+pub(crate) fn luks_grub_passphrase_keyslot(view: &Value, argon2: bool) -> Result<Value, KeyslotDoubt> {
+    let of = |is: fn(&str) -> bool| -> Vec<Value> {
+        luks_untokened_keyslots(view)
             .into_iter()
             .filter(|k| s(k, "type").is_none_or(|t| t == "luks2"))
             .filter(|k| s(k, "kdf").as_deref().is_some_and(is))
             .collect()
     };
-    let pbkdf2 = |d: &str| d == "pbkdf2";
-    let Some((_, strongest)) = of(view, pbkdf2)
-        .into_iter()
+    let all = of(|d| d == "pbkdf2");
+    let Some((_, strongest)) = all
+        .iter()
         .enumerate()
         .max_by_key(|(i, k)| (num(k, "kdf_iterations").unwrap_or(0), std::cmp::Reverse(*i)))
     else {
         return Ok(Value::Null);
     };
     let id = |k: &Value| s(k, "id").unwrap_or_else(|| "?".into());
-    let costly = if argon2 { of(c, |d| d.starts_with("argon2")) } else { Vec::new() };
-    let all = of(c, pbkdf2);
+    let costly = if argon2 { of(|d| d.starts_with("argon2")) } else { Vec::new() };
     let hash = |k: &Value| s(k, "kdf_hash");
     let mixed = all.iter().any(|k| hash(k) != hash(&all[0]));
     if costly.is_empty() && !mixed {
-        return Ok(strongest);
+        return Ok(strongest.clone());
     }
     let named = |k: &Value| {
         let h = hash(k).unwrap_or_else(|| "not recorded".into());

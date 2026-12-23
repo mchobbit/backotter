@@ -1112,8 +1112,48 @@ mod tests {
         }
     }
 
+    /// A prompt that waits is marked for the whole program: the tests that
+    /// have one run one at a time.
+    static PROMPTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// What ASK gives with TYPED typed at the terminal, and what it shows.
+    fn at_terminal<T>(typed: &str, ask: impl FnOnce(&mut Terminal) -> T) -> (T, String) {
+        let _one = PROMPTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let d = bko_holt::testutil::TempDir::new("bkob-terminal");
+        let (keys, screen) = (d.path().join("keys"), d.path().join("screen"));
+        std::fs::write(&keys, typed).unwrap();
+        let mut t = Terminal {
+            out: std::fs::File::create(&screen).unwrap(),
+            input: std::io::BufReader::new(std::fs::File::open(&keys).unwrap()),
+        };
+        let r = ask(&mut t);
+        (r, std::fs::read_to_string(&screen).unwrap())
+    }
+
+    #[test]
+    fn excludes_typed() {
+        let (r, shown) = at_terminal(
+            "/srv/Smith, John\n/srv/x\u{1b}[D\n/srv/x/\n/srv/ok\n/srv/ok\n\n",
+            Terminal::excludes,
+        );
+        assert_eq!(r.unwrap(), ["/srv/ok"]);
+        for why in [
+            "\"/srv/Smith, John\" has a comma in it",
+            "a control character in \"/srv/x\\u{1b}[D\"",
+            "\"/srv/x/\" isn't an absolute folder in plain form",
+            "Already given.",
+        ] {
+            assert_eq!(shown.matches(why).count(), 1, "{why}: {shown}");
+        }
+    }
+
     #[test]
     fn prompts_marked() {
+        let _one = PROMPTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         // Only while a prompt waits does a signal end setup at once.
         assert!(!interrupted_at_prompt());
         {

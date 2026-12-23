@@ -412,6 +412,23 @@ fn hooks_around_whole_runs() {
     );
     let count = || r.snapshots().unwrap().len();
 
+    // An exclude with a comma, of a setup that took one: a run stops at it
+    // before any hook, and a dry run stops too.
+    private(
+        &paths.state.join("config.json"),
+        config(&cfg.id, &hook(&hd, "a", 0, ""))
+            .replace(r#""hooks""#, r#""excludes": ["/srv/Smith, John"], "hooks""#)
+            .as_bytes(),
+    );
+    for ((d, rep), called) in [true, false].map(|dry| (run(&mut t, dry), calls(&t))) {
+        assert_eq!(called, ["sweep", "tree released"], "{d:?}");
+        assert!(rep.hooks.is_empty());
+        let e = d.expect_err("the exclude taken");
+        assert_eq!((e.exit, e.code), (Exit::Usage, "bad_state"), "{e:?}");
+        assert!(e.text.contains("/srv/Smith, John"), "{e:?}");
+        assert_eq!(count(), 0);
+    }
+
     // A dry run: no hook runs.
     set_hooks(&format!(
         "{}, {}",

@@ -124,6 +124,26 @@ impl State {
         self.dir.join(PASSWORD)
     }
 
+    /// Whether a run can leave out what config.json says
+    /// (`config::exclude_ok`): asked by a run, and a dry run, before
+    /// anything is made.  `load` takes the file all the same, for `check`,
+    /// `status` and setup again.
+    ///
+    /// # Errors
+    ///
+    /// Exit 2: an exclude it can't, named.
+    pub fn excludes_ok(&self) -> Result<(), Stop> {
+        for e in &self.config.excludes {
+            config::exclude_ok(e).map_err(|e| {
+                bad(format!(
+                    "{}: {e}; then run `bko-backup setup` again",
+                    self.dir.join(CONFIG).display()
+                ))
+            })?;
+        }
+        Ok(())
+    }
+
     pub fn rest_url_file(&self) -> Option<PathBuf> {
         self.rest_login.then(|| self.dir.join(REST_URL))
     }
@@ -1002,6 +1022,27 @@ mod tests {
                 .unwrap_err()
                 .text
                 .contains("isn't a directory")
+        );
+    }
+
+    #[test]
+    fn an_exclude_no_run_can_leave_out() {
+        let tmp = bko_holt::testutil::TempDir::new("bkob-state-excludes");
+        let dir = set_up(&tmp);
+        let mut cfg = Config::parse(&minimal()).unwrap();
+        cfg.excludes = vec!["/srv/skip".into()];
+        write_config(&dir, &cfg).unwrap();
+        load(&dir).unwrap().excludes_ok().unwrap();
+        cfg.excludes.push("/srv/Smith, John".into());
+        write_config(&dir, &cfg).unwrap();
+        let err = load(&dir).unwrap().excludes_ok().unwrap_err();
+        assert_eq!((err.exit, err.code), (Exit::Usage, "bad_state"));
+        assert!(
+            err.text
+                .contains("config.json: excludes: \"/srv/Smith, John\"")
+                && err.text.contains("comma"),
+            "{}",
+            err.text
         );
     }
 

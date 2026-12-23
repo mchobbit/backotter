@@ -242,7 +242,7 @@ impl Config {
             Some(e) => strings(e, "excludes")?,
         };
         for e in &excludes {
-            exclude_ok(e)?;
+            exclude_plain(e)?;
         }
         unique(&excludes, "excludes")?;
         let hooks = list(v, "hooks")?
@@ -517,7 +517,7 @@ fn left_out(v: &Value, at: &str) -> Result<LeftOut, String> {
 /// # Errors
 ///
 /// It isn't, said.
-pub fn exclude_ok(e: &str) -> Result<(), String> {
+fn exclude_plain(e: &str) -> Result<(), String> {
     let plain = e.starts_with('/')
         && e.len() > 1
         && e[1..]
@@ -530,6 +530,27 @@ pub fn exclude_ok(e: &str) -> Result<(), String> {
             "excludes: {e:?} isn't an absolute folder in plain form (not /)"
         ))
     }
+}
+
+/// Whether a backup can leave out E: `exclude_plain`, and a path the tag
+/// `excluded:E` can hold (rustic-bko splits tags at commas).  Setup takes
+/// no other; a run stops at one that an earlier setup took
+/// (`State::excludes_ok`).
+///
+/// # Errors
+///
+/// It can't, said.
+pub fn exclude_ok(e: &str) -> Result<(), String> {
+    exclude_plain(e)?;
+    if e.contains(',') {
+        return Err(format!(
+            "excludes: {e:?} has a comma in it, which the tag that names a left-out folder can't hold: rename the folder, or leave out one above it"
+        ));
+    }
+    if e.chars().any(char::is_control) {
+        return Err(format!("excludes: a control character in {e:?}"));
+    }
+    Ok(())
 }
 
 /// Whether U is a unit's name as `covers` holds it (`postgresql.service`,
@@ -947,6 +968,54 @@ pub(crate) mod tests {
             let e = Config::parse(&text).expect_err(&text);
             assert!(e.contains(why), "{e} (wanted {why}) for {text}");
         }
+    }
+
+    /// What setup takes is what step 9 can give rustic-bko.
+    #[test]
+    fn excludes_a_backup_can_name() {
+        use std::path::Path;
+        // As a run gives it: the glob, and the tag `excluded:E`.
+        let given = |e: &str| {
+            let (globs, tags) =
+                crate::run::excludes(&[e.to_string()], Path::new("/c"), Path::new("/none"), &[]);
+            crate::rustic::Backup {
+                tree: "/t".into(),
+                host: "h".into(),
+                tags,
+                globs,
+                add_files: Vec::new(),
+            }
+            .args()
+            .is_ok()
+        };
+        for (e, why) in [
+            ("/srv/Smith, John", "has a comma in it"),
+            ("/a,b/c", "has a comma in it"),
+            ("/srv/x\u{1b}[D", "a control character in"),
+            ("/srv/a\tb", "a control character in"),
+            ("/srv/\u{85}", "a control character in"),
+            ("/srv/", "plain form"),
+            ("srv", "plain form"),
+            ("/", "plain form"),
+        ] {
+            let r = exclude_ok(e).expect_err(e);
+            assert!(r.contains(why) && !r.contains(char::is_control), "{r}");
+            assert!(!given(e), "{e:?}");
+        }
+        for e in [
+            "/srv/Smith John",
+            "/srv/a ",
+            "/srv/-x",
+            "/srv/Gr\u{f6}\u{df}e",
+            "/srv/[a]*{b}!\\?",
+            "/srv/a=b:c;d'\"",
+        ] {
+            assert_eq!(exclude_ok(e), Ok(()), "{e:?}");
+            assert!(given(e), "{e:?}");
+        }
+        // config.json's from a setup that took a comma is still read.
+        let t = minimal().replace(r#""disks""#, r#""excludes": ["/srv/Smith, John"], "disks""#);
+        assert_eq!(Config::parse(&t).unwrap().excludes, ["/srv/Smith, John"]);
     }
 
     #[test]

@@ -438,6 +438,18 @@ pub fn plan(
             )));
             continue;
         }
+        // The run's folder in the top level's snapshot is left out by a
+        // glob, and none can name it there (rustic/argv.rs).
+        if let Some(t) = binds
+            .iter()
+            .find(|b| b.entry && b.id == TOP_ID && b.path.chars().any(char::is_control))
+        {
+            out.push(live(format!(
+                "its top level is mounted at {:?}, a path with a control character in it: the run's snapshot folder there couldn't be left out",
+                t.path
+            )));
+            continue;
+        }
         binds.sort_by(|a, b| components(&a.path).cmp(&components(&b.path)));
         let mut ids = BTreeSet::new();
         let snapshots: Vec<Subvol> = binds
@@ -808,6 +820,13 @@ mod tests {
             }
             d @ Decision::Snapshot(_) => panic!("{d:?}"),
         }
+        // Mounted where no glob can name the run's folder.
+        let t = json(&l.compact().replace(r#""/home""#, r#""/ho\tme""#)).unwrap();
+        let d = plan(&t, &entries(&t), &f, &[], 10);
+        assert!(
+            matches!(&d[..], [Decision::Live { why, entries, .. }] if entries.len() == 2 && why.contains(r#"mounted at "/ho\tme""#)),
+            "{d:?}"
+        );
         // A swap file in a nested subvolume of @ stays as it was.
         // (Reached at /var and at /home/@/var: live at both, never
         // snapshotted.)

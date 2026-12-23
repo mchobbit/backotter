@@ -958,6 +958,7 @@ fn steps(h: &mut dyn Host, o: Options, rep: &mut Report, ctx: &mut Ctx) -> Resul
             ""
         }
     ));
+    st.excludes_ok()?;
     bundle::verify(&paths.bundle)?;
     let mut opened = open_repository(
         h,

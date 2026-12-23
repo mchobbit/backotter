@@ -513,6 +513,14 @@ mod tests {
                 "plain form",
             ),
             (
+                m.replace(r#""keyboard""#, r#""excludes": ["/a, b"], "keyboard""#),
+                "comma",
+            ),
+            (
+                m.replace(r#""keyboard""#, r#""excludes": ["/a\u001b[D"], "keyboard""#),
+                "control character",
+            ),
+            (
                 m.replace(r#""keyboard""#, r#""hooks": [{"name": "pg"}], "keyboard""#),
                 "neither pre nor post",
             ),

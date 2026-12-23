@@ -405,7 +405,10 @@ refuses: see setup step 11).
    LUKS passphrase the volume had *when that snapshot was made*.
 9. Excludes, optional: folders whose contents are left out (the folder
    kept with its metadata), as bko-stick-backup's `--exclude`; each
-   snapshot tagged `excluded:PATH`.  Setup says a restore brings them back
+   snapshot tagged `excluded:PATH`, so a path with a comma (rustic-bko
+   splits tags there) or a control character in it is refused when given.
+   A config.json with one, from before that, stops a run, and a dry run,
+   before the hooks (exit 2).  Setup says a restore brings them back
    empty.
 10. Database hooks, optional (see "Hooks").
 11. Writes `/var/lib/backotter/`, the install ID if there is none (open
@@ -1408,7 +1411,9 @@ checks).*  How it came out, where this section left it open:
   free space unknown or under `room.btrfs_free_pct` (sysfs: the devices'
   sizes less every chunk allocated, plus the data chunks' free bytes,
   raw); an entry whose mount shows a directory of a subvolume, or a
-  subvolume the dump doesn't list.  An active swap file: its subvolume
+  subvolume the dump doesn't list; its top level mounted at a path with a
+  control character (no exclude could name the run's folder there).  An
+  active swap file: its subvolume
   (and what is under it) read live, through a read-only view of the live
   subvolume when nested; on an entry, that entry live.  The top level is
   mounted at `/run/bko-backup/btrfs/N` (`subvolid=5`, nodev, nosuid,

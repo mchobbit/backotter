@@ -2819,7 +2819,9 @@ not the content.  Now:
   read-back holds such a FAT to the source's `total_sectors` as well.  A FAT
   with anything in bytes 444 and 445 (a boot message that runs into them),
   which load would write as an MBR's zeros, keeps its table and its refusal
-  as before.
+  as before.  Over an older GPT whose backup copy lists partitions, with the
+  FAT in no use (by the disk or by its partition from sector 0), dump warns
+  which of the two it took, as above (the user's decision, 2026-12-23).
 - **An MBR with boot code, no partition and nothing else on the disk**:
   `boot_code.code_b64`, the 440 bytes (as the other systems' dumps have for
   every disk).  load writes the sector itself, not sfdisk.  Without it (an

@@ -17,7 +17,8 @@
 //! disk keeps its table in the dump, marked `whole_disk`: a bko-holt older
 //! than this module refuses it as ever, where without the table it would
 //! run mkfs.fat with no `-I`, which stops there with the disks wiped.
-//! `Layout::from_json` takes the mark (`fat_layout`).
+//! `Layout::from_json` takes the mark (`fat_layout`).  dump says what an
+//! older GPT under it still lists, as it does of the others (`warn_listed`).
 //!
 //! And an MBR with boot code and no partition on a disk with nothing else:
 //! the dump has the code, and load writes the sector back.
@@ -322,6 +323,23 @@ fn rest_zero(src: &dyn ByteSource) -> bool {
     size >= 512 && zero(512, head) && zero(tail, size)
 }
 
+/// Says that what is left of an older GPT on the disk D, which SRC reads and
+/// nothing here uses, lists partitions, if it does: they may be what is
+/// wanted, and the dump has what the disk holds itself, of the types KINDS.
+fn warn_listed(sys: &Sys, d: &Dev, src: &dyn ByteSource, kinds: &[&str]) {
+    let listed = parttable::read_gpt(src, d.ss()).map_or(0, |g| g.parts.len());
+    if listed == 0 {
+        return;
+    }
+    sys.warn(format!(
+        "{}: {} is on the disk itself, in use by nothing here, and what is left of an older GPT lists {listed} partition{}, which the kernel doesn't show: this dump has {} and not the table; if the partitions are what is wanted, repair the table (the backup copy is at the disk's end) and dump again",
+        d.b.name,
+        kinds.join(" and "),
+        if listed == 1 { "" } else { "s" },
+        kinds.first().unwrap_or(&"it"),
+    ));
+}
+
 /// Gives each disk and md array of DEVS that holds something itself that,
 /// and no table (`content`); and marks a FAT's (`is_fat`), and an MBR's
 /// with nothing but its code (`code_only`).
@@ -351,25 +369,22 @@ pub(crate) fn settle(sys: &Sys, devs: &mut [Dev]) {
                 .all(|k| k.b.start_sectors == Some(0) && k.b.holders.is_empty())
             && d.b.holders.is_empty()
             && d.table.as_ref().is_some_and(own);
-        let listed = match &d.table {
-            Some(Table::Gpt { gpt, .. }) => gpt.parts.len(),
-            _ => 0,
-        };
         let code = d.b.kind == Kind::Disk && kids.is_empty() && code_only(sys, devs, d, &src);
         let found = if fat || !kids.is_empty() {
             None
         } else {
             content(sys, devs, d, &src)
         };
-        if let Some((found, unused)) = &found {
-            if *unused && listed > 0 {
-                sys.warn(format!(
-                    "{name}: {} is on the disk itself, in use by nothing here, and what is left of an older GPT lists {listed} partition{}, which the kernel doesn't show: this dump has {} and not the table; if the partitions are what is wanted, repair the table (the backup copy is at the disk's end) and dump again",
-                    found.iter().map(|c| c.kind.as_str()).collect::<Vec<_>>().join(" and "),
-                    if listed == 1 { "" } else { "s" },
-                    found.first().map_or("it", |c| c.kind.as_str()),
-                ));
-            }
+        if let Some((found, true)) = &found {
+            let kinds: Vec<&str> = found.iter().map(|c| c.kind.as_str()).collect();
+            warn_listed(sys, d, &src, &kinds);
+        }
+        // A FAT is in use by its partition from sector 0 too.
+        let idle = |x: &Dev| {
+            uses(sys, devs, x).is_empty() && waiting(sys, x, &probe::probe_all(&src)).is_empty()
+        };
+        if fat && idle(d) && kids.iter().all(|k| idle(k)) {
+            warn_listed(sys, d, &src, &["vfat"]);
         }
         let Some(d) = devs.get_mut(i) else { continue };
         if let Some((found, _)) = found {

@@ -1,7 +1,9 @@
 //! A disk whose partitions the kernel doesn't show: the dump lacks them,
 //! and says so (`parttable::unshown`).
 
+use super::audit_probe::planned;
 use super::{luks_lvm_tree, run, warning_texts};
+use crate::json::Value;
 use crate::parttable::build::{GptSpec, mbr_entry, write_gpt};
 use crate::sys::FakeRunner;
 use crate::testutil::Tree;
@@ -38,11 +40,17 @@ fn lost() -> Vec<u8> {
     img
 }
 
-fn dump(img: &[u8], more: impl Fn(&Tree)) -> crate::json::Value {
+fn dump(img: &[u8], more: impl Fn(&Tree)) -> Value {
     let t = luks_lvm_tree();
     t.disk("sdb", "8:16", img, 512);
     more(&t);
     run(&t, true, FakeRunner::default())
+}
+
+fn sdb(v: &Value) -> &Value {
+    let d = v.at(&["storage", "disks"]).and_then(Value::as_array);
+    let mut d = d.unwrap().iter();
+    d.find(|d| d.get_str("name") == Some("sdb")).unwrap()
 }
 
 fn with(img: &[u8], more: impl Fn(&Tree)) -> Vec<String> {
@@ -198,10 +206,8 @@ fn a_healthy_disk_or_one_in_use_as_a_whole_is_not() {
     let fs = crate::probe::ext::sample::image(0x4, 0x2 | 0x40, 0x1, "data");
     ext4[..fs.len().min(1 << 16)].copy_from_slice(&fs[..fs.len().min(1 << 16)]);
     let v = dump(&ext4, |_| ());
-    let sdb = v.at(&["storage", "disks"]).and_then(|d| d.as_array()).unwrap();
-    let sdb = sdb.iter().find(|d| d.get_str("name") == Some("sdb")).unwrap();
-    assert_eq!(sdb.get("partition_table"), Some(&crate::json::Value::Null));
-    assert_eq!(sdb.at(&["content", "type"]).and_then(|t| t.as_str()), Some("ext4"));
+    assert_eq!(sdb(&v).get("partition_table"), Some(&Value::Null));
+    assert_eq!(sdb(&v).at(&["content", "type"]), Some(&Value::from("ext4")));
     let w = with(&ext4, |_| ());
     assert!(
         w.len() == 2
@@ -238,7 +244,8 @@ fn a_healthy_disk_or_one_in_use_as_a_whole_is_not() {
 }
 
 /// A GPT made over a FAT leaves its boot sector, which udev still calls
-/// vfat: the table is judged all the same.
+/// vfat: the table is judged all the same.  A FAT made over a GPT is what the
+/// disk holds, whatever the backup copy at its end still lists, which is said.
 #[test]
 fn an_old_fat_under_a_gpt_hides_nothing() {
     let fat = crate::probe::fat::sample::fat32(8192, 7, "OLD");
@@ -256,6 +263,22 @@ fn an_old_fat_under_a_gpt_hides_nothing() {
     // One made since.
     let mut img = zeroed(512, 1024);
     img[..512].copy_from_slice(&fat[..512]);
+    let v = dump(&img, vfat);
+    assert_eq!(
+        sdb(&v).at(&["partition_table", "whole_disk"]),
+        Some(&Value::Bool(true))
+    );
+    assert_eq!(sdb(&v).at(&["content", "type"]), Some(&Value::from("vfat")));
+    // Load has no more against it than against this machine with sdb blank.
+    let blank = dump(&vec![0; SIZE], |_| ());
+    assert_eq!(planned(&v).problems, planned(&blank).problems);
     let w = with(&img, vfat);
-    assert!(!w.iter().any(|w| w.contains("GPT")), "{w:?}");
+    assert!(
+        w.len() == 2
+            && w[0].starts_with("sdb: vfat is on the disk itself, in use by nothing here")
+            && w[0].contains("older GPT lists 1 partition, which the kernel doesn't show")
+            && w[0].contains("this dump has vfat and not the table")
+            && w[1].contains("makes it anew, empty"),
+        "{w:?}"
+    );
 }

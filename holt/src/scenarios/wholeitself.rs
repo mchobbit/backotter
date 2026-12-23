@@ -892,6 +892,61 @@ fn a_fat_on_the_disk_itself() {
     assert_eq!(text(&msg.dump()), text(&msg.before()));
 }
 
+/// A FAT made over a GPT whose backup copy still lists a partition: that is
+/// said where nothing uses the disk, as of any other content, be it by the
+/// disk or by its partition from sector 0.
+#[test]
+fn a_fat_over_an_old_gpt() {
+    let auto = |x: &str| format!("{x} /data vfat x-systemd.automount 0 0\n");
+    let autofs = "30 22 0:44 / /data rw,relatime shared:9 - autofs systemd-1 rw,fd=51,pgrp=1,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=7166\n";
+    let on_disk = "23 22 8:16 / /srv rw - vfat /dev/sdb rw\n";
+    let on_part = "23 22 8:17 / /srv rw - vfat /dev/sdb1 rw\n";
+    for (entry, parts, fstab, mounts, said) in [
+        (true, 1, String::new(), "", 1),
+        (false, 1, String::new(), "", 1),
+        (true, 2, "/dev/sdb1 /srv vfat noauto 0 0\n".into(), "", 1),
+        (true, 0, String::new(), "", 0),
+        (true, 1, String::new(), on_disk, 0),
+        (true, 1, String::new(), on_part, 0),
+        (false, 1, String::new(), on_disk, 0),
+        (true, 1, auto("/dev/sdb"), autofs, 0),
+        (true, 1, auto("/dev/sdb1"), autofs, 0),
+        (true, 1, auto("UUID=5A3C-F017"), autofs, 0),
+        (false, 1, auto("LABEL=DATA"), autofs, 0),
+        // (Another's.)
+        (true, 1, auto("LABEL=OTHER"), autofs, 1),
+    ] {
+        let what = format!("{entry} {parts} {fstab} {mounts}");
+        let img = over(&fat_disk(entry)[..34 * 512], parts);
+        let v = M {
+            part: entry.then_some(0),
+            fstab: &fstab,
+            mounts,
+            ..m(&img)
+        }
+        .dump();
+        let d = sdb(&v);
+        assert_eq!(
+            d.at(&["partition_table", "whole_disk"]),
+            Some(&Value::Bool(true)),
+            "{what}"
+        );
+        let w = warning_texts(&v);
+        let w: Vec<_> = w.iter().filter(|w| w.contains("GPT")).collect();
+        assert_eq!(w.len(), said, "{what}: {w:?}");
+        let s = if parts == 1 { "" } else { "s" };
+        for x in [
+            "sdb: vfat is on the disk itself, in use by nothing here, and ",
+            &format!("what is left of an older GPT lists {parts} partition{s}, which"),
+            "this dump has vfat and not the table",
+            "the backup copy is at the disk's end",
+        ] {
+            assert!(w.iter().all(|w| w.contains(x)), "{what}: {w:?}");
+        }
+        assert_eq!(planned(&v).problems, [""; 0], "{what}");
+    }
+}
+
 fn opts(only: &str) -> Options {
     let a = [
         "l.json", "--map", "sda=sdq", "--map", "sdb=sdr", "--commit", "--only", only,

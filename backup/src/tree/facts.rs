@@ -1,11 +1,13 @@
 //! The machine's facts `others.rs` judges (Linux): the mount table of the
 //! tool's namespace, fstab, each block device's whole disks (sysfs: a
 //! partition's parent, a stacked device's `slaves`, to devices with a
-//! `device` of their own; loop and other virtual devices rest on none),
+//! `device` of their own; a ZFS volume's are its pool's; loop devices and
+//! memory rest on none, nor does a network block device, which is marked),
 //! the disks' removable, USB and SD marks, model, serial and size, the
 //! file system UUIDs udev links, the devices of each mounted btrfs and
 //! bcachefs (sysfs), and each imported pool's vdevs (`zpool list -vHP`,
-//! only when a ZFS file system is mounted).  Read-only.
+//! only when a file system of ZFS or on a ZFS volume is mounted).
+//! Read-only.
 
 use super::others::{Disk, Facts};
 use crate::tool;
@@ -58,25 +60,57 @@ fn udev_unescape(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// The whole disks under block device K, through partitions and stacks.
-pub fn disks_under(k: &str) -> Vec<String> {
-    let mut out = BTreeSet::new();
-    walk(k, 0, &mut out);
-    out.into_iter().collect()
+/// The device a mount's source names: the first of a bcachefs on several,
+/// which names each (`/dev/sda2:/dev/sdb2`).
+fn first_device(source: &str) -> &str {
+    source.split(":/dev/").next().unwrap_or(source)
 }
 
-fn walk(k: &str, depth: u32, out: &mut BTreeSet<String>) {
+/// Each ZFS volume's pool, by the volume's kernel name: udev's links under
+/// DIR (`/dev/zvol/POOL/...`), which have a `+` for a space.
+fn volumes(dir: &Path) -> BTreeMap<String, String> {
+    fn add(dir: &Path, pool: &str, out: &mut BTreeMap<String, String>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if !p.is_symlink() {
+                add(&p, pool, out);
+            } else if let Ok(t) = std::fs::canonicalize(&p) {
+                if let Some(k) = t.file_name() {
+                    out.insert(k.to_string_lossy().into_owned(), pool.to_string());
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let pool = e.file_name().to_string_lossy().replace('+', " ");
+        add(&e.path(), &pool, &mut out);
+    }
+    out
+}
+
+/// What is under block device K, through partitions and stacks, as sysfs
+/// (at SYS) has them: whole disks, and what rests on none there (a ZFS
+/// volume, a network block device).  Not a loop device (its file is in a
+/// file system judged by itself) nor memory.
+fn under(sys: &Path, k: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    walk(sys, k, 0, &mut out);
+    out
+}
+
+fn walk(sys: &Path, k: &str, depth: u32, out: &mut BTreeSet<String>) {
     if depth > 16 || k.contains('/') {
         return;
     }
-    let base = Path::new("/sys/class/block").join(k);
+    let base = sys.join("class/block").join(k);
     if base.join("partition").exists() {
         if let Some(parent) = std::fs::canonicalize(&base).ok().and_then(|p| {
             p.parent()
                 .and_then(Path::file_name)
                 .map(|n| n.to_string_lossy().into_owned())
         }) {
-            walk(&parent, depth + 1, out);
+            walk(sys, &parent, depth + 1, out);
         }
         return;
     }
@@ -87,18 +121,19 @@ fn walk(k: &str, depth: u32, out: &mut BTreeSet<String>) {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     if slaves.is_empty() {
-        if Path::new("/sys/block").join(k).join("device").exists() {
+        let none = ["loop", "zram", "ram"].iter().any(|p| k.starts_with(p));
+        if base.exists() && !none {
             out.insert(k.to_string());
         }
         return;
     }
     for s in slaves {
-        walk(&s, depth + 1, out);
+        walk(sys, &s, depth + 1, out);
     }
 }
 
-fn disk(name: &str) -> Disk {
-    let b = Path::new("/sys/block").join(name);
+fn disk(sys: &Path, name: &str) -> Disk {
+    let b = sys.join("class/block").join(name);
     let dev = b.join("device");
     Disk {
         removable: read_trim(&b.join("removable")).as_deref() == Some("1"),
@@ -217,7 +252,7 @@ pub fn gather() -> Result<Facts, String> {
             .map(|e| e.spec.clone()),
     );
     for s in sources {
-        if let Some(k) = kname(Path::new(&s)) {
+        if let Some(k) = kname(Path::new(first_device(&s))) {
             f.resolve.insert(s, k);
         }
     }
@@ -232,7 +267,28 @@ pub fn gather() -> Result<Facts, String> {
             f.resolve.insert(d, k);
         }
     }
-    if f.mounts.iter().any(|m| m.fstype == "zfs") {
+    for devs in members(Path::new("/sys/fs")) {
+        for d in &devs {
+            f.members.insert(d.clone(), devs.clone());
+        }
+    }
+    let sys = Path::new("/sys");
+    let volumes = volumes(Path::new("/dev/zvol"));
+    let zfs = |ty: &str, source: &str, devno: Option<&str>| {
+        let on = f.devices(ty, source, devno);
+        ty == "zfs"
+            || on
+                .iter()
+                .flat_map(|d| under(sys, d))
+                .any(|d| volumes.contains_key(&d))
+    };
+    if f.mounts
+        .iter()
+        .any(|m| zfs(&m.fstype, &m.source, Some(&m.devno)))
+        || f.fstab
+            .iter()
+            .any(|e| e.vfstype != "zfs" && zfs(&e.vfstype, &e.spec, None))
+    {
         let out = tool::system("zpool", &["list", "-vHP"], Duration::from_secs(60))?;
         if !out.ok() {
             return Err(out.why("zpool list -vHP"));
@@ -242,11 +298,13 @@ pub fn gather() -> Result<Facts, String> {
             f.pools.insert(pool, ks);
         }
     }
-    for devs in members(Path::new("/sys/fs")) {
-        for d in &devs {
-            f.members.insert(d.clone(), devs.clone());
-        }
-    }
+    place(&mut f, sys, &volumes);
+    Ok(f)
+}
+
+/// The disks under each device F names, and what each is, from sysfs (at
+/// SYS); those of a ZFS volume (VOLUMES) are its pool's.
+fn place(f: &mut Facts, sys: &Path, volumes: &BTreeMap<String, String>) {
     let devs: BTreeSet<String> = f
         .resolve
         .values()
@@ -255,15 +313,30 @@ pub fn gather() -> Result<Facts, String> {
         .chain(f.members.keys().cloned())
         .collect();
     for k in devs {
-        let ds = disks_under(&k);
+        let mut on = BTreeSet::new();
+        for d in under(sys, &k) {
+            match volumes.get(&d).and_then(|p| f.pools.get(p)) {
+                Some(vdevs) if !vdevs.is_empty() => {
+                    on.extend(vdevs.iter().flat_map(|v| under(sys, v)));
+                }
+                _ => {
+                    on.insert(d);
+                }
+            }
+        }
+        let (ds, other): (Vec<String>, Vec<String>) = on
+            .into_iter()
+            .partition(|d| sys.join("class/block").join(d).join("device").exists());
+        if ds.is_empty() && !other.is_empty() {
+            f.elsewhere.insert(k.clone());
+        }
         for d in &ds {
             if !f.disks.contains_key(d) {
-                f.disks.insert(d.clone(), disk(d));
+                f.disks.insert(d.clone(), disk(sys, d));
             }
         }
         f.disks_of.insert(k, ds);
     }
-    Ok(f)
 }
 
 #[cfg(test)]
@@ -309,6 +382,117 @@ mod tests {
             [vec!["dm-3", "sdb1", "sdc1"], vec!["sdd1", "sde1"]]
         );
         assert_eq!(members(&t.path().join("none")), Vec::<Vec<String>>::new());
+    }
+
+    /// QA 43: a file system on a device sysfs has no disk under is judged
+    /// too: on a ZFS volume as one on its pool's disk, on a network block
+    /// device said.  One in a file or in memory isn't.
+    #[test]
+    fn on_no_disk_of_sysfs() {
+        let t = bko_holt::testutil::TempDir::new("bkob-disks");
+        let dir = |p: &str| std::fs::create_dir_all(t.path().join(p)).unwrap();
+        let link = |to: &str, p: &str| std::os::unix::fs::symlink(to, t.path().join(p)).unwrap();
+        dir("class/block");
+        for d in [
+            "pci/vda/vda1",
+            "pci/vdb/vdb1",
+            "virtual/zd0",
+            "virtual/zd16/zd16p1",
+            "virtual/nbd0",
+            "virtual/loop0",
+            "virtual/zram0",
+            "virtual/dm-0",
+            "virtual/dm-1",
+        ] {
+            dir(&format!("devices/{d}"));
+            let mut at = String::new();
+            for (n, k) in d.split('/').enumerate() {
+                at = format!("{at}/{k}");
+                if n > 0 {
+                    link(&format!("../../devices{at}"), &format!("class/block/{k}"));
+                }
+                if n == 2 {
+                    dir(&format!("devices{at}/partition"));
+                }
+            }
+        }
+        for d in [
+            "pci/vda/device",
+            "pci/vdb/device",
+            "virtual/dm-0/slaves/zd0",
+            "virtual/dm-1/slaves/loop0",
+        ] {
+            dir(&format!("devices/{d}"));
+        }
+        let info = "30 1 254:1 / / rw - ext4 /dev/vda1 rw\n\
+                    31 30 230:0 / /srv rw - ext4 /dev/zvol/my+tank/vol rw\n\
+                    32 30 230:17 / /vm rw - ext4 /dev/zd16p1 rw\n\
+                    33 30 253:0 / /private rw - ext4 /dev/mapper/private rw\n\
+                    34 30 43:0 / /far rw - xfs /dev/nbd0 rw\n\
+                    35 30 7:0 / /img rw - ext4 /dev/loop0 rw\n\
+                    36 30 253:1 / /img2 rw - ext4 /dev/mapper/img2 rw\n\
+                    37 30 252:0 / /fast rw - ext4 /dev/zram0 rw\n";
+        let mut f = Facts {
+            mounts: bko_holt::mounts::parse_mountinfo(info),
+            ..Facts::default()
+        };
+        for (devno, k) in [
+            ("254:1", "vda1"),
+            ("230:0", "zd0"),
+            ("230:17", "zd16p1"),
+            ("253:0", "dm-0"),
+            ("43:0", "nbd0"),
+            ("7:0", "loop0"),
+            ("253:1", "dm-1"),
+            ("252:0", "zram0"),
+        ] {
+            f.resolve.insert(devno.into(), k.into());
+        }
+        f.pools.insert("my tank".into(), vec!["vdb1".into()]);
+        dir("dev/zvol/my+tank/a");
+        for d in ["zd0", "zd16", "zd16p1"] {
+            std::fs::write(t.path().join("dev").join(d), "").unwrap();
+        }
+        link("../../zd0", "dev/zvol/my+tank/vol");
+        link("../../../zd16", "dev/zvol/my+tank/a/vm");
+        link("../../../zd16p1", "dev/zvol/my+tank/a/vm-part1");
+        place(&mut f, t.path(), &volumes(&t.path().join("dev/zvol")));
+        let setup = crate::tree::Setup {
+            left_out: &[],
+            target_uuid: None,
+        };
+        let on = |d: &[&str]| d.iter().map(|d| (*d).to_string()).collect();
+        let (said, refused) = crate::tree::others::check(&on(&["vda"]), &setup, &f);
+        let why = "is on vdb, an internal disk setup didn't record: run setup again, to record the disk or leave this file system out";
+        assert_eq!(
+            refused,
+            [
+                format!("/srv (ext4 /dev/zvol/my+tank/vol) {why}"),
+                format!("/vm (ext4 /dev/zd16p1) {why}"),
+                format!("/private (ext4 /dev/mapper/private) {why}"),
+            ]
+        );
+        assert_eq!(
+            said,
+            ["/far (xfs /dev/nbd0) is on no disk of this machine: not in the backup"]
+        );
+        // With the pool's disk recorded, what is on its volumes is the
+        // coverage check's.
+        let (_, refused) = crate::tree::others::check(&on(&["vda", "vdb"]), &setup, &f);
+        assert_eq!(refused, Vec::<String>::new());
+    }
+
+    #[test]
+    fn first_of_several() {
+        for (source, first) in [
+            ("/dev/sda2:/dev/sdb2:/dev/sdc", "/dev/sda2"),
+            (
+                "/dev/disk/by-path/pci-0000:00:1f.2-ata-1",
+                "/dev/disk/by-path/pci-0000:00:1f.2-ata-1",
+            ),
+        ] {
+            assert_eq!(first_device(source), first);
+        }
     }
 
     #[test]

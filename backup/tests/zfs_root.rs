@@ -16,7 +16,8 @@
 //! count, contents; xattrs and ACLs where getfattr is installed); what the
 //! live system wrote after it not in the tree; then the release (no
 //! snapshot, no view left).  Then: a key unloaded is read live; a snapshot
-//! of the run's name there already is refused and left alone.
+//! of the run's name there already is refused and left alone; an ext4 on a
+//! volume of the pool is found on the pool's disks (`tree/facts.rs`).
 
 fn main() {
     #[cfg(target_os = "linux")]
@@ -663,6 +664,41 @@ mod linux {
         ]);
         check(&format!("only the other left: {left:?}"), left == other);
         sh(&["zfs", "destroy", &other]);
+        // A file system on a volume of the pool (QA 43): sysfs has no disk
+        // under the volume, so the machine's facts take its pool's: a loop
+        // device's here, so none.  One whose pool isn't found is on no disk
+        // of the machine.
+        let vol = ds("vol");
+        sh(&["zfs", "create", "-s", "-V", "64M", &vol]);
+        let node = format!("/dev/zvol/{vol}");
+        for _ in 0..100 {
+            if Path::new(&node).exists() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        sh(&["mkfs.ext4", "-q", &node]);
+        let at = format!("{S}/vol");
+        std::fs::create_dir(&at).unwrap();
+        sh(&["mount", &node, &at]);
+        let k = std::fs::canonicalize(&node).unwrap();
+        let k = k.file_name().unwrap().to_string_lossy().into_owned();
+        let f = bko_backup::tree::facts::gather().unwrap();
+        check(
+            &format!(
+                "the volume {k} on its pool's disks: {:?}, on none: {:?}",
+                f.disks_of.get(&k),
+                f.elsewhere
+            ),
+            !Path::new("/sys/class/block")
+                .join(&k)
+                .join("device")
+                .exists()
+                && f.devices("ext4", &node, None) == [k.clone()]
+                && f.disks_of.get(&k) == Some(&Vec::new())
+                && !f.elsewhere.contains(&k),
+        );
+        sh(&["umount", &at]);
         println!("zfs_root-child: ok");
     }
 

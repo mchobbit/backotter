@@ -691,7 +691,8 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
    the recovery-key scrub and the `LAYOUT_MAX` check) with `--only-disk`
    per recorded disk, `--keep-luks-header all`, `--luks-header-dir D` (D
    new, 0700, under `/run/bko-backup`), `--keyboard-desktop`.  What sits on
-   the other disks alone (an md array, an opened LUKS container, a pool)
+   the other disks alone (an md array and its partitions, an opened LUKS
+   container, a pool)
    isn't in the dump either: load would refuse the layout, as nothing in it
    makes what such a thing sits on.  An exported pool on a recorded disk is
    in it, though one of its name is imported on another (told by the GUID).

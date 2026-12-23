@@ -844,7 +844,14 @@ def r11_case_c(v, run, side, rcs):
                     f"fix: the dry run exits 4 ({rcs['dry-partition']}) with exactly one zfs-2 problem, {R11}/out's "
                     f"({len(z2)} lines{': ' + z2[0][:160] if z2 else ''})")
             v.check(f"{R11}/vault/inroot" not in de, "fix: the dry run doesn't name vault/inroot (a clone inside its root)")
-            v.check(not re.search(r"(?i)key.?needed", de), "fix: the dry run asks for no key (HT_GUEST_KEY gave it)")
+            # load prints each problem as a "bko-holt load: TEXT" line, then
+            # "bko-holt load: nothing was written; ...".  A key it wants
+            # (KeyNeeded) is one: "ZFS encryption root NAME: give its new key
+            # with --key-file NAME=FILE", or LUKS's "give its new passphrase".
+            other = [x for x in de.splitlines() if x.startswith("bko-holt load: ") and R11_ZFS2 not in x
+                     and not x.startswith("bko-holt load: nothing was written")]
+            v.check(not other, "fix: the dry run's only problem is the zfs-2 one: it asks for no key (HT_GUEST_KEY gave it)"
+                    + (f" ({len(other)} others: {other[0][:160]})" if other else ""))
         v.check(rcs.get("partition") == 4, f"fix: the partition stage exits 4 too ({rcs.get('partition')})")
         ll = read(os.path.join(run, "logs", "rebuild-load.log"))
         cmds = [x for x in (ll or "").splitlines() if x.strip() and not x.startswith("====")]

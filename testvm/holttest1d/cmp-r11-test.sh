@@ -7,7 +7,8 @@
 #   - the probe's records, from a stub zfs and zpool
 #   - cmp-rig.py r11 on records made up here: each case's and side's pass, and
 #     the failures it must see (a cut value on FIX, a BASE difference not
-#     planned, a second warning, a clone inside its root named, a thick big zvol)
+#     planned, a second warning, a clone inside its root named, a key or another
+#     problem in the dry run besides zfs-2's, a thick big zvol)
 # Anywhere (the Mac or a host): testvm/holttest1d/cmp-r11-test.sh.  CMP_RIG=FILE
 # judges with another cmp-rig.py.  Exit 0 when every check passes.
 # shellcheck disable=SC2015,SC2016  # (pass never fails; the stubs' $1 is theirs)
@@ -257,12 +258,19 @@ d = f"{OUT}/a-running"; os.makedirs(d, exist_ok=True)
 case("a: no RESULT yet is the rig's", [d, "--side", "fix", "--case", "a"], "HARNESS")
 
 # R11-C
-Z2 = (f"load: ZFS dataset {R}/out (a clone of {R}/vault/data@r11) is encrypted with the key of {R}/vault, "
-      "which a clone outside its encryption root can't keep: move its files first")
+# load's own text (each problem a "bko-holt load: TEXT" line, then the
+# "nothing was written" one), as R11-C FIX's rebuild-dry-partition.err has it.
+Z2 = (f"bko-holt load: ZFS dataset {R}/out (a clone of {R}/vault/data@r11) is encrypted with the key of {R}/vault, "
+      "which is neither it nor one of its parents: load can't make it so, and made otherwise it would be unencrypted, "
+      "its files restored in clear; on the source, copy its files into a dataset that isn't a clone, under an "
+      "encryption root that is it or one of its parents, then dump and back up again")
+NONE = "bko-holt load: nothing was written; `bko-holt load LAYOUT ...` without a stage shows the whole plan"
+ZKEY = f"bko-holt load: ZFS encryption root {R}/vault: give its new key with --key-file {R}/vault=FILE"
+LKEY = "bko-holt load: vda2_crypt: give its new passphrase with --key-file vda2_crypt=FILE"
 WARN = f"bko-holt dump: warning: ZFS dataset {R}/out is a clone outside its encryption root: the key of {R}/vault would not be its own"
 
 
-def run_c(name, side, warn=(WARN,), dry=(Z2,), dry_rc=4, part_rc=4, load_log="==== stage partition\n", creates=None, edges=True):
+def run_c(name, side, warn=(WARN,), dry=(Z2, NONE), dry_rc=4, part_rc=4, load_log="==== stage partition\n", creates=None, edges=True):
     d = f"{OUT}/{name}"
     w(f"{d}/logs/source-dump.err", "".join(x + "\n" for x in warn))
     w(f"{d}/dumps/src.json", json.dumps({"warnings": list(warn)}))
@@ -287,9 +295,11 @@ def run_c(name, side, warn=(WARN,), dry=(Z2,), dry_rc=4, part_rc=4, load_log="==
 case("c: FIX refuses once, out only", [run_c("c-fix", "fix"), "--side", "fix", "--case", "c"], "PASS")
 case("c: BASE makes out in clear", [run_c("c-base", "base", warn=()), "--side", "base", "--case", "c"], "PASS")
 case("c: FIX with two warnings fails", [run_c("c-fix-2w", "fix", warn=(WARN, WARN.replace("/out", "/vault/inroot"))), "--side", "fix", "--case", "c"], "FAIL")
-case("c: FIX naming vault/inroot in the dry run fails", [run_c("c-fix-inroot", "fix", dry=(Z2, f"note: {R}/vault/inroot")), "--side", "fix", "--case", "c"], "FAIL")
+case("c: FIX naming vault/inroot in the dry run fails", [run_c("c-fix-inroot", "fix", dry=(Z2, f"note: {R}/vault/inroot", NONE)), "--side", "fix", "--case", "c"], "FAIL")
 case("c: FIX whose dry run exits 0 fails", [run_c("c-fix-rc", "fix", dry_rc=0), "--side", "fix", "--case", "c"], "FAIL")
-case("c: FIX asking for a key fails", [run_c("c-fix-key", "fix", dry=(Z2, "KeyNeeded: rpool/r11/vault")), "--side", "fix", "--case", "c"], "FAIL")
+case("c: FIX asking for a key fails", [run_c("c-fix-key", "fix", dry=(Z2, ZKEY, NONE)), "--side", "fix", "--case", "c"], "FAIL")
+case("c: FIX asking for a passphrase fails", [run_c("c-fix-pass", "fix", dry=(LKEY, Z2, NONE)), "--side", "fix", "--case", "c"], "FAIL")
+case("c: FIX with another problem fails", [run_c("c-fix-other", "fix", dry=(Z2, "bko-holt load: /dev/vdb: too small", NONE)), "--side", "fix", "--case", "c"], "FAIL")
 case("c: FIX whose partition stage ran a command fails", [run_c("c-fix-cmd", "fix", load_log="==== stage partition\nsgdisk -Z /dev/vdb\n"), "--side", "fix", "--case", "c"], "FAIL")
 case("c: BASE with a warning fails", [run_c("c-base-w", "base"), "--side", "base", "--case", "c"], "FAIL")
 case("c: BASE that encrypts out isn't the harm shown", [run_c("c-base-enc", "base", warn=(), creates=[f"zfs create -u {R}/vault/inroot", f"zfs create -u -o encryption=on {R}/out"]),

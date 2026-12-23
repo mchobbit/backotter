@@ -1,9 +1,9 @@
 """bs1-manifest and the metadata of what a boot may change: another mode,
-owner, SELinux label, ACL or other attribute of an entry that is otherwise as
-it was is reported wherever it is, also where a boot's own files come and go
-(EXPECTED and the systems' lists), but for the few changes known to be a
-boot's (META_EXPECTED, with rows of the runs that showed them).  Made-up
-manifests: no root, no VM."""
+owner, SELinux label, ACL or other attribute of an entry both sides have is
+reported wherever it is and whatever else of it moved, also where a boot's own
+files come and go (EXPECTED and the systems' lists), but for the few changes
+known to be a boot's (META_EXPECTED, with rows of the runs that showed them).
+Made-up manifests: no root, no VM."""
 
 import base64
 import contextlib
@@ -95,6 +95,10 @@ FILES = ["var/lib/NetworkManager/secret_key", "var/lib/postgresql/17/main/base/1
 DIRS = ["var/lib/private", "var/spool/cron", "var/cache/private", "home/m/.config/dconf", "home/m/.local/share/keyrings", "etc/NetworkManager/system-connections/x"]
 
 
+# What of a file a boot may write again: nothing, its bytes, its size, its time.
+AGAIN = [{}, dict(extra="bb"), dict(size=9, extra="bb"), dict(mtime=LATER)]
+
+
 class Reported(Case):
     def test_a_files_metadata(self):
         a = dict(mode="0o100600", uid=1000, gid=1000, **{LABEL: label("var_t"), ACL: acl((1, 6), (4, 0), (32, 0)), "user.x": b"1"})
@@ -105,13 +109,15 @@ class Reported(Case):
                                  ({"user.x": b"2"}, "xattrs: {} (user.x: b'1' -> b'2')")):
                 if rel.startswith("boot/") and LABEL in change:
                     continue                                # load's setfiles (relabeled_boot)
-                with self.subTest(rel=rel, change=change):
-                    self.reported(rel, row(**a), row(**{**a, **change}), line.format(rel))
+                for then in AGAIN:
+                    with self.subTest(rel=rel, change=change, then=then):
+                        self.reported(rel, row(**a), row(**{**a, **change, **then}), line.format(rel))
             for lost in (LABEL, ACL, "user.x"):
                 if rel.startswith("boot/") and lost == LABEL:
                     continue
-                with self.subTest(rel=rel, lost=lost):
-                    self.reported(rel, row(**a), row(**{k: v for k, v in a.items() if k != lost}), f"xattrs: {rel} ({lost}: ")
+                for then in AGAIN:
+                    with self.subTest(rel=rel, lost=lost, then=then):
+                        self.reported(rel, row(**a), row(**{**{k: v for k, v in a.items() if k != lost}, **then}), f"xattrs: {rel} ({lost}: ")
 
     def test_a_directorys_metadata(self):
         # With a new mtime too: what is in it came and went.
@@ -127,25 +133,38 @@ class Reported(Case):
 
     def test_a_links_owner(self):
         a = dict(mode=LINK, uid=1000, gid=1000, extra="../x")
-        self.reported("home/m/.config/x", row(**a), row(**{**a, "uid": 0}), "changed: home/m/.config/x (uid 1000 -> 0)")
+        for then in ({}, dict(extra="../y", mtime=LATER)):
+            self.reported("home/m/.config/x", row(**a), row(**{**a, "uid": 0, **then}), "changed: home/m/.config/x (uid 1000 -> 0)")
 
     def test_a_boots_own_is_still_expected(self):
-        """Written again (other bytes, or a new time), gone or new: as before,
-        whatever its mode, owner and attributes are then."""
-        a = dict(mode="0o100600", uid=1000, gid=1000, **{LABEL: label("var_t")})
-        b = {**a, "mode": FILE, "uid": 0, LABEL: label("var_log_t")}
+        """Written again (other bytes, another size, a new time), or new, and
+        with any type: the lists' to excuse, whatever a new one's mode is."""
+        a = dict(mode="0o100600", uid=1000, gid=1000, **{LABEL: label("var_t"), ACL: acl((1, 6), (4, 0), (32, 0))})
         for rel in FILES:
             with self.subTest(rel=rel):
-                self.passes(rel, row(**a), row(**{**b, "extra": "bb"}), "changed: 1, of which unexpected: 0")
-                self.passes(rel, row(**a), row(**{**b, "mtime": LATER}), "xattrs: 1, of which unexpected: 0")
-                rc, out = self.compare({rel: row(**a)}, {rel + "2": row(**b)})
+                for then in AGAIN[1:]:
+                    self.passes(rel, row(**a), row(**{**a, **then}), "changed: 1, of which unexpected: 0")
+                rc, out = self.compare({}, {rel: row(**a)})
                 self.assertEqual(rc, 0, out)
-        self.passes("home/m/.config/x", row(LINK, extra="../x"), row(LINK, uid=1000, extra="../y", mtime=LATER))
+                self.passes(rel, row(**a), row(LINK, extra="../x"), "xattrs: 1, of which unexpected: 0")
+        self.passes("home/m/.config/x", row(LINK, extra="../x"), row(LINK, extra="../y", mtime=LATER))
+
+    def test_no_list_excuses_more_than_what_is_written_again(self):
+        """Its mode is a boot's, its bytes aren't, or the reverse: the one
+        doesn't excuse the other."""
+        # accounts-daemon's 0600, outside and inside the lists.
+        rel = "var/lib/AccountsService/users/m"
+        self.passes(rel, row(), row("0o100600", extra="bb", size=9, mtime=LATER), "accounts-daemon made its users' files 0600 (1): expected")
+        self.reported(M.FWUPD_CONF, row(), row("0o100640", extra="bb"), f"changed: {M.FWUPD_CONF}")
+        self.reported("usr/bin/x", row(), row("0o100755", extra="bb"), "changed: usr/bin/x (mode 0o100644 -> 0o100755)")
+        rc, out = self.compare({"var/log/x": row(size=9)}, {"var/log/x": row(uid=3, size=10, mtime=LATER)})
+        self.assertIn("\nchanged: 1, of which unexpected: 1\n", "\n" + out)
 
     def test_a_held_boot_file(self):
-        # rEFInd's (KEPT): its bytes, and its metadata where nothing else moved.
+        # rEFInd's (KEPT): its bytes, and its metadata.
         rel = "boot/efi/EFI/refind/refind_x64.efi"
         self.reported(rel, row("0o100755"), row("0o100700"), f"changed: {rel} (mode 0o100755 -> 0o100700)")
+        self.reported(rel, row("0o100755"), row("0o100700", mtime=LATER), f"changed: {rel} (mode 0o100755 -> 0o100700)")
         self.passes(rel, row("0o100755"), row("0o100755", mtime=LATER))
 
     def test_a_systems_own_lists(self):
@@ -218,6 +237,62 @@ class Known(Case):
                           ("var/lib/tpm2-tss/system/keystore", {}, {DEFAULT: group_acl(5, 985)}), ("var/lib/tpm2-tss/system", {}, store)):
             with self.subTest(rel=rel, a=a, b=b):
                 self.reported(rel, d(**a), d(**b), f"xattrs: {rel} (")
+
+    def again(self, rel, a, b, who):
+        """The change from A to B of REL is WHO's, where REL was written again."""
+        for then in AGAIN[1:]:
+            self.passes(rel, row(**a), row(**{**b, **then}), f"metadata: {who} (1): expected")
+        self.reported(rel, row(**a), row(**b), "changed: " if {k: a.get(k) for k in ("mode", "uid", "gid")} != {k: b.get(k) for k in ("mode", "uid", "gid")} else "xattrs: ")
+
+    def test_journald(self):
+        # aerynos-2026.11-20261118-165316 (its groups' ACL too), and as ever.
+        d = "var/log/journal/32984b89bf5845c38eff22b4f43d5b3c"
+        rights = lambda wheel, mask=4, *more: acl((1, 6), (4, wheel), (8, wheel, 16), (8, 4, 28), *more, (16, mask), (32, 0))
+        base = dict(mode="0o100640", gid=999, **{LABEL: label("var_log_t")})
+        was = {**base, M.CRTIME: b"\1" * 8, ACL: rights(4)}
+        anew = {**was, M.CRTIME: b"\2" * 8}
+        for rel in (f"{d}/system.journal", f"{d}/user-1000.journal"):
+            self.again(rel, was, anew, "journald made its journal anew")
+            self.again(rel, was, {**anew, ACL: rights(5)}, "journald made its journal anew")
+            self.again(rel, {**was, M.XFS_ACL: b"x"}, {**anew, ACL: rights(5), M.XFS_ACL: b"y"}, "journald made its journal anew")
+        rel = f"{d}/system.journal"
+        for b in ({**anew, "mode": "0o100600"}, {**anew, "uid": 1000}, {**anew, "gid": 0}, {**anew, LABEL: label("var_t")}, {**anew, "user.x": b"1"},
+                  {**anew, ACL: rights(4, 6)}, {**anew, ACL: rights(5, 5)}, {**anew, ACL: rights(4, 4, (8, 4, 1000))}, {**anew, M.XFS_ACL: b"x"},
+                  {k: v for k, v in anew.items() if k != ACL}, {k: v for k, v in was.items() if k != M.CRTIME}, {**was, ACL: rights(5)}):
+            with self.subTest(b=b):
+                rc, out = self.compare({rel: row(**was)}, {rel: row(**{**b, "extra": "bb"})})
+                self.assertEqual(rc, 1, out)
+        for rel in (f"{d}/x.journal", f"{d}/system@1.journal", "var/log/system.journal", "var/lib/x/system.journal"):
+            self.reported(rel, row(**was), row(**{**anew, "extra": "bb"}), f"xattrs: {rel} ({M.CRTIME}: ")
+
+    def test_dnf5s_log(self):
+        # fedora-45-20261120-053419.
+        was, now = {LABEL: label("var_log_t")}, {LABEL: label("rpm_log_t")}
+        for rel in ("var/log/dnf5.log", "var/log/dnf5.log.1"):
+            self.again(rel, was, now, "dnf5 made its log anew, with the policy's label")
+            self.reported(rel, row(**now), row(**{**was, "extra": "bb"}), f"xattrs: {rel} (")
+            self.reported(rel, row(**was), row(extra="bb"), f"xattrs: {rel} (")
+        self.reported("var/log/x.log", row(**was), row(**{**now, "extra": "bb"}), "xattrs: var/log/x.log (")
+
+    def test_cupsds_printers(self):
+        # easyos-7.5.3-20261212-192358's upper, as / there.
+        for rel in ("etc/cups/printers.conf", "etc/cups/printers.conf.O"):
+            self.again(rel, {M.OVL_ORIGIN: b"lower"}, {}, "cupsd made its printers.conf anew, copied up from no lower layer")
+            for a, b in (({}, {M.OVL_ORIGIN: b"x"}), ({M.OVL_ORIGIN: b"x"}, {M.OVL_ORIGIN: b"y"}), ({M.OVL_ORIGIN: b"x", "user.x": b"1"}, {})):
+                self.reported(rel, row(**a), row(**{**b, "extra": "bb"}), f"xattrs: {rel} (")
+        self.reported("etc/cups/cupsd.conf", row(**{M.OVL_ORIGIN: b"x"}), row(extra="bb"), "xattrs: ")
+
+    def test_loads_boot_stage(self):
+        # gentoo-2.18-20261201-135939; zorin-18-20261116-181641 and MX.
+        for rels, was, now, who in ((["boot/initramfs-6.18.40-gentoo-dist.img"], FILE, "0o100600", "load's dracut made the initramfs again, 0600"),
+                                    ([f"boot/grub/x86_64-efi/{f}" for f in ("core.efi", "grub.efi", "load.cfg")] + ["boot/grub/i386-pc/core.img"],
+                                     "0o100664", FILE, "load's grub-install made its image again, 0644")):
+            for rel in rels:
+                self.again(rel, dict(mode=was), dict(mode=now), who)
+                for a, b in ((row(now), row(was, extra="bb")), (row(was), row(now, uid=5, extra="bb")), (row(was), row("0o100666", extra="bb"))):
+                    self.reported(rel, a, b, f"changed: {rel} (")
+        for rel in ("boot/grub/grub.cfg", "boot/grub/x86_64-efi/normal.mod", "boot/vmlinuz-6.18"):
+            self.reported(rel, row("0o100664"), row(extra="bb"), f"changed: {rel} (mode ")
 
     def test_as_the_running_system_has_it(self):
         # deepin's var is persistent/var: accounts-daemon's file is there.

@@ -36,11 +36,11 @@ keeps there instead: extended attributes, ACLs, file flags and ZFS projects
 (FREEBSD_EXPECTED).
 
 The lists of a boot's own paths excuse one that came, went or was written
-again.  An entry that is otherwise the same (its type, size, mtime and
-content; a directory: its type) and has another mode, owner, label, ACL or
-other attribute is reported wherever it is: a restore that got those wrong
-looks just so.  Only what is known to change them alone is expected
-(META_EXPECTED, and the comment above it).
+again: its size, mtime and content.  Another mode, owner, label, ACL or other
+attribute of an entry both sides have, with the same type, is reported
+wherever it is and whatever else of it moved: a restore that got those wrong
+looks just so, also where a boot has written the file since.  Only what is
+known to change them is expected (META_EXPECTED, and the comment above it).
 
 A directory met a second time (openSUSE's root subvolume, mounted at / and
 seen again at .snapshots/N/snapshot under /.snapshots) is listed once, as an
@@ -188,7 +188,7 @@ OSTREE_DEFAULT = "/ostree-default"
 
 # Paths a boot, the restore, or the time the backup took may change.  Anything
 # else that differs is reported as unexpected; and so is one of these, or of
-# any list of paths below, whose mode, owner or attributes alone differ
+# any list of paths below, whose mode, owner or attributes differ
 # (meta_moved, META_EXPECTED).
 EXPECTED = [
     "boot/initrd.img-*", "boot/initramfs-*", "boot/initrd-*", "boot/grub/*", "boot/grub2/*", "boot/loader/*",
@@ -338,9 +338,9 @@ REMADE = ["etc/machine-id", "usr/share/applications/mimeinfo.cache", "etc/kernel
 # Kept, not remade, though EXPECTED has boot/efi/*: bko-holt load leaves
 # rEFInd as the ESP brought it back and installs nothing (PikaOS,
 # docs/design/pikaos.md, Decision 4), so every file must come back with its
-# content, none missing or added.  Content, size and file type only, where
-# the mtime moved: the rest is vfat's (2 s mtimes, modes from the mount
-# options).
+# content, none missing or added.  The mtime isn't held (vfat's are of 2 s);
+# the mode, owner and label are, as any entry's: vfat's come from the mount
+# options, which the restored system has from the same place.
 KEPT = ["boot/efi/EFI/refind/*", "efi/EFI/refind/*"]
 
 # AnduinOS 2.0.5's shim, MokManager and GRUB, signed on the machine with its
@@ -3470,33 +3470,33 @@ def compress_property(a, b):
         return False
 
 
-# What changes the mode, owner or attributes alone (meta_moved) of an entry
-# that is otherwise as it was.  A restore that got them wrong looks just so,
-# so no list of paths above excuses it (compare): only a rule about the
-# metadata itself does, each naming the one change it takes.  Those are
-# relabeled_boot's, tmp_relabeled's, compress_property's,
-# steamos_origin_rewritten's, deepin_ok's origins, fwupd_conf_ok's, a boot
-# that relabels everything (RELABEL_MARK), and these: where, who does it, and
-# whether the rows A and B, before and after, with what moved between them
-# are that.  They are all that the 111 pairs of manifests kept showed besides
-# (BackShot1's runs and rehearsals and the stick's Q40, 2026-11-16 to
-# 2026-12-18, replayed on 2026-12-23), each read in its writer's source but
-# plasmalogin's.  Anything new is reported, to be judged before it is listed.
+# What changes the mode, owner or attributes (meta_moved) of an entry, with or
+# without its size, mtime and content.  A restore that got them wrong looks
+# just so, and one a boot then wrote to in place no less, so no list of paths
+# above excuses it (compare): only a rule about the metadata itself does, each
+# naming the one change it takes.  Those are relabeled_boot's,
+# tmp_relabeled's, compress_property's, steamos_origin_rewritten's, deepin_ok's
+# origins, fwupd_conf_ok's, easyos_copy_ok's, a boot that relabels everything
+# (RELABEL_MARK), and these: where, who does it, and whether the rows A and B,
+# before and after, with what moved between them are that.  They are all that
+# the 122 pairs of manifests kept showed besides (BackShot1's runs and
+# rehearsals and the stick's Q40, 2026-11-16 to 2026-12-21, replayed on
+# 2026-12-23).  Anything new is reported, to be judged before it is listed.
 RELABEL_MARK = ".autorelabel"
 SELINUX = "security.selinux"
 ACL_DEFAULT, ACL_GROUP = "system.posix_acl_default", 0x08
+XFS_ACL = "trusted.SGI_ACL_FILE"        # XFS's own form of an ACL_ACCESS, listed beside it
+CRTIME = "user.crtime_usec"             # journald's: when it made a journal
 GREETER_UIDS = range(60578, 60706)      # systemd's, for dynamic greeter users (UIDS-GIDS)
 NOBODY = "65534"
 
 
 def meta_moved(label, a, b):
-    """What LABEL's difference ("changed" or "xattrs") between an entry's rows,
-    A before and B after, is when nothing but its metadata moved: {"mode",
+    """What of its metadata LABEL's difference ("changed" or "xattrs") between
+    an entry's rows is, A before and B after, whatever else moved: {"mode",
     "uid", "gid" or an attribute's name: (before, after)}, None for an
-    attribute it hasn't.  {} for another type, and, but for a directory,
-    another size, mtime or content."""
-    ta, tb = stat.S_IFMT(int(a[0], 8)), stat.S_IFMT(int(b[0], 8))
-    if ta != tb or (ta != stat.S_IFDIR and a[3:6] != b[3:6]):
+    attribute it hasn't.  {} for another type."""
+    if stat.S_IFMT(int(a[0], 8)) != stat.S_IFMT(int(b[0], 8)):
         return {}
     if label == "changed":
         return {k: (x, y) for k, x, y in zip(("mode", "uid", "gid"), a, b) if x != y}
@@ -3520,7 +3520,38 @@ def acls_gained(moved, names, perm):
                                             for was, now in moved.values())
 
 
+def written_again(a, b):
+    """Whether a file's rows A and B have another size, mtime or content."""
+    return a[3:6] != b[3:6]
+
+
+def acl_rights(v):
+    """An ACL attribute's V entries, as {(tag, whose id): what it grants}: the
+    owning group's and the named ones' within the mask.  {} for none."""
+    ents = acl_entries(base64.b64decode(v or "")) or []
+    mask = next((p for t, p, _ in ents if t == ACL_MASK), 7)
+    return {(t, i): p if t in (ACL_USER_OBJ, ACL_OTHER, ACL_MASK) else p & mask for t, p, i in ents}
+
+
+def journal_anew(a, b, moved):
+    """Whether MOVED is journald's making a journal anew under its name: another
+    CRTIME, and of the ACL at most how it spells the same rights."""
+    acl = moved.get(ACL_ACCESS)
+    return (written_again(a, b) and {CRTIME} <= set(moved) <= {CRTIME, *((ACL_ACCESS, XFS_ACL) if acl else ())} and None not in moved[CRTIME]
+            and (acl is None or acl_rights(acl[0]) == acl_rights(acl[1]) != {}))
+
+
+def became(moved, was, now):
+    """Whether MOVED is a file's mode alone, from WAS to NOW."""
+    return moved == {"mode": (was, now)}
+
+
 META_EXPECTED = [
+    # journald, at its start or when a journal is full, renames NAME.journal
+    # and makes another (49 of the pairs).  Its ACL then is the directory's
+    # default one, r-x within the mask r--; systemd-tmpfiles writes its groups
+    # as r-- (21 journals).
+    (r"var/log/journal/[0-9a-f]{32}/(?:system|user-[0-9]+)\.journal", "journald made its journal anew", journal_anew),
     # setup_seat_persist_dirs (gdm-launch-environment.c), at each start of a
     # greeter: config and state with all in them; what the greeter wrote
     # since the last one has gdm's group (six runs: only the group moved).
@@ -3546,6 +3577,27 @@ META_EXPECTED = [
      lambda a, b, moved: acls_gained(moved, (ACL_ACCESS, ACL_DEFAULT), 5)),
     (r"var/lib/tpm2-tss/system/keystore", "systemd-tmpfiles gave tpm2-tss's keystore its group's default ACL",
      lambda a, b, moved: acls_gained(moved, (ACL_DEFAULT,), 7)),
+    # dnf5 renames a log of 1 MB and makes another.  The installer's was
+    # var_log_t; one made on the running system has the policy's label
+    # (fedora-45-20261120-053419), and keeps it when it is renamed in turn.
+    (r"var/log/dnf5\.log(?:\.[0-9]+)?", "dnf5 made its log anew, with the policy's label",
+     lambda a, b, moved: written_again(a, b) and set(moved) == {SELINUX}
+     and [base64.b64decode(v or "").split(b":")[2:3] for v in moved[SELINUX]] == [[b"var_log_t"], [b"rpm_log_t"]]),
+    # cupsd writes printers.conf as a new file and renames the one there to
+    # printers.conf.O.  In an overlay's upper (Puppy, EasyOS) one copied up
+    # names its lower file; a new one has none to name.
+    (r"etc/cups/printers\.conf(?:\.O)?", "cupsd made its printers.conf anew, copied up from no lower layer",
+     lambda a, b, moved: written_again(a, b) and set(moved) == {OVL_ORIGIN} and moved[OVL_ORIGIN][1] is None),
+    # load's boot stage.  dracut writes its image under umask 077; Gentoo's
+    # installkernel had copied the source's there 0644
+    # (gentoo-2.18-20261201-135939; docs/design/gentoo-finish.md).
+    (r"boot/initramfs-[^/]+\.img", "load's dracut made the initramfs again, 0600",
+     lambda a, b, moved: written_again(a, b) and became(moved, "0o100644", "0o100600")),
+    # grub-install writes these anew under load's umask, 022; Zorin's and
+    # MX's installers ran it under 002 (zorin-18-20261116-181641,
+    # debian-13-20261121-065025; its modules were 0644 there too).
+    (r"boot/grub/[^/]+/(?:core\.(?:efi|img)|grub\.efi|load\.cfg)", "load's grub-install made its image again, 0644",
+     lambda a, b, moved: written_again(a, b) and became(moved, "0o100664", "0o100644")),
 ]
 
 
@@ -3882,10 +3934,12 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
               f"copies, with their source's bytes: etc/{{asound.conf,asound.state,pulse/default.pa}}.CARD+pci+VVVV:DDDD, "
               f"etc/modprobe.d.VVVV:DDDD+.../NAME, root/Choices/ROX-Filer/PuppyPinBACKUP")
         pup, pup_expected, pup_added = pup + eos, pup_expected + eos_expected, pup_added + eos_added
-    changed = sorted(p for p in set(old) & set(new) if not same(p, old[p], new[p], store, odef, apre, pve + mx + b66 + ll + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade + eos_remade + hwdb_remade,
-                                                                steamos, puppy=pup, deepin=dpre))
-    if pear_remade:
-        changed = [p for p in changed if not same(p, old[p], new[p], store, odef, apre, pear_remade, steamos, puppy=pup)]
+    def unchanged(p, b):
+        """Whether P's rows, the baseline's and B, are the same but for what is written again."""
+        return (same(p, old[p], b, store, odef, apre, pve + mx + b66 + ll + slk_remade + mga_remade + pclos_remade + tn_remade + bsd_remade + eos_remade + hwdb_remade,
+                     steamos, puppy=pup, deepin=dpre)
+                or bool(pear_remade) and same(p, old[p], b, store, odef, apre, pear_remade, steamos, puppy=pup))
+    changed = sorted(p for p in set(old) & set(new) if not unchanged(p, new[p]))
     both = [p for p in set(old) & set(new) if len(old[p]) > 6 and len(new[p]) > 6]
     relabeled = sorted(p for p in both if old[p][6] != new[p][6])
     if not both:
@@ -3925,24 +3979,27 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
         bad += [f"KDE Linux: the baseline lacks {p} (was its ESP at @system/boot in the tree?)" for p in kdelinux_lacks(old, kde)]
     by = {}                         # META_EXPECTED's: who, how many
     for label, paths in (("missing", missing), ("added", added), ("changed", changed), ("xattrs", relabeled)):
-        # Those that moved in their metadata alone, and the ones of them a
-        # boot is known to change so: no list of paths excuses the others.
-        alone = {p: moved for p in paths if label in ("changed", "xattrs") and (moved := meta_moved(label, old[p], new[p]))}
-        known = {p: who for p, moved in alone.items() if not kept(p, held)
+        # Those whose metadata moved, and the ones of them a boot is known to
+        # change so: no list of paths excuses the others.
+        meta = {p: moved for p in paths if label in ("changed", "xattrs") and (moved := meta_moved(label, old[p], new[p]))}
+        known = {p: who for p, moved in meta.items() if not kept(p, held)
                  and (who := meta_expected(logical(p, mapping[label], amapping[label], steamos, pup, dmapping[label]), old[p], new[p], moved))}
         for who in known.values():
             by[who] = by.get(who, 0) + 1
 
         def own(p):
-            """Whether a rule about P's metadata itself excuses its difference."""
-            return (p in known or fwupd_conf_ok(label, p, old, new)
-                    or (relabelled and [*alone.get(p, ())] == [SELINUX] and alone[p][SELINUX][1])
+            """Whether a rule about P's metadata itself excuses what of it moved."""
+            return (p in known or fwupd_conf_ok(label, p, old, new) or (label == "changed" and eos and easyos_copy_ok(label, p, eos, old, new))
+                    or (relabelled and [*meta[p]] == [SELINUX] and meta[p][SELINUX][1])
                     or (label == "xattrs" and (relabeled_boot(p, old[p], new[p]) or p in compressed
                                                or (tmp_first and tmp_relabeled(p, old[p], new[p]))
                                                or (steamos and steamos_origin_rewritten(p, old[p], new[p]))
                                                or (dmapping[label] and deepin_ok(label, p, old, new, dmapping[label])))))
-        unexpected = [p for p in paths if kept(p, held) and (p in alone or not held_ok(label, p, old, new, present, kaos, KDELINUX_STRICT if kde else ()))]
-        unexpected += [p for p in paths if not kept(p, held) and not own(p) and (p in alone or not expected(p, store, mapping[label], label == "added", amapping[label], steamos, pup, dmapping[label])
+        wrong = {p for p in meta if kept(p, held) or not own(p)}
+        # (Where the metadata is all that moved, nothing else is left to judge.)
+        rest = [p for p in paths if p not in wrong and not (p in meta and (label == "xattrs" or unchanged(p, old[p][:3] + new[p][3:])))]
+        unexpected = sorted(wrong) + [p for p in rest if kept(p, held) and not held_ok(label, p, old, new, present, kaos, KDELINUX_STRICT if kde else ())]
+        unexpected += [p for p in rest if not kept(p, held) and (not expected(p, store, mapping[label], label == "added", amapping[label], steamos, pup, dmapping[label])
                        and not (dmapping[label] and deepin_ok(label, p, old, new, dmapping[label]))
                        and not any(fnmatch.fnmatch(p, pat) for pat in pup_expected)
                        and not (label in ("added", "changed") and any(fnmatch.fnmatch(p, pat) for pat in pup_added))
@@ -3966,9 +4023,9 @@ def compare(old_path, new_path, reformatted=False, lvm=None, fitted=False):
                        and not (reformatted and any(fnmatch.fnmatch(p, pat) for pat in REFORMAT_EXPECTED)))]
         print(f"{label}: {len(paths)}, of which unexpected: {len(unexpected)}")
         bad += [f"{label}: {shown(p)}" + (f" ({xattr_diff(old[p], new[p])})" if label == "xattrs" else
-                                          f" ({', '.join(f'{k} {x} -> {y}' for k, (x, y) in alone[p].items())})" if p in alone else "") for p in unexpected]
+                                          f" ({', '.join(f'{k} {x} -> {y}' for k, (x, y) in meta[p].items())})" if p in wrong else "") for p in unexpected]
     for who, n in sorted(by.items()):
-        print(f"metadata alone: {who} ({n}): expected")
+        print(f"metadata: {who} ({n}): expected")
     counted = sum(1 for p in set(old) & set(new) if linked(old[p]) and linked(new[p]))
     if counted:
         print(f"ostree: link counts and inode flags compared for {counted} regular files under "

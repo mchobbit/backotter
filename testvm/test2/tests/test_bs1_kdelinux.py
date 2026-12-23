@@ -423,7 +423,7 @@ class TestManifest(Tmp):
     def test_held_etc_keeps_its_metadata(self):
         """The /etc trees held (other layers, @system/etc, @system/.etc.*)
         are compared as strictly as a path not held: mode, owner and mtime
-        too; the images and the ESP's files by type and bytes."""
+        too; the images and the ESP's files without the mtime."""
         def mode(r):
             r[0] = "0o100600"
 
@@ -455,13 +455,16 @@ class TestManifest(Tmp):
                 new[rel] = row(DIR, sha="-", mtime="9")
                 rc, out = self.compare(self.base(), new)
                 self.assertEqual(rc, 0, out)
-        # The ESP's held files and the images: type and bytes only.
+        # The ESP's held files and the images: not the mtime.
         new = self.base()
-        new["@system/boot/loader/loader.conf"] = row("0o100755", mtime="9")
-        new["@system/boot/loader/loader.conf"][5] = "lc"
+        new["@system/boot/loader/loader.conf"] = row(sha="lc", mtime="9")
         new[f"kde-linux_{V2}.erofs.caibx"] = row(sha="c2", mtime="9")
         rc, out = self.compare(self.base(), new)
         self.assertEqual(rc, 0, out)
+        new["@system/boot/loader/loader.conf"][0] = "0o100755"
+        rc, out = self.compare(self.base(), new)
+        self.assertEqual(rc, 1, out)
+        self.assertIn("changed: boot/loader/loader.conf (mode 0o100644 -> 0o100755)", out)
 
     def test_lacks(self):
         old = self.base()

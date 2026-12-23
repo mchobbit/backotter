@@ -323,7 +323,7 @@ def churn(mf, old, new):
     sorted the way the comparison sees it: {key: [paths]}, KEY a pattern of
     FREEBSD_EXPECTED or "remade:" one of FREEBSD_REMADE (the mtime alone),
     "general" (the general lists: EXPECTED, ADDED, META_EXPECTED), or
-    "unexpected" (a mode or owner that moved alone too: no path excuses it)."""
+    "unexpected" (a mode or owner that moved too: no path excuses it)."""
     out = {}
     bsd, remade = mf.freebsd_lists(old)
 

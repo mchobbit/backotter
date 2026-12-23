@@ -3806,24 +3806,28 @@ the time the backup took, and what `bko-holt` remakes on purpose (the initramfs,
 It compares each file's extended attributes as well as its content, owner, mode
 and mtime: SELinux labels, capabilities, POSIX ACLs and `user.*` attributes.
 
-These lists excuse a path that came, went or was written again, never its
-metadata alone.  An entry that is otherwise the same (type, size, mtime and
-content; a directory: its type) and has another mode, owner, group, label, ACL
-or other attribute fails `verify` wherever it is, `/var`, the homes and `/etc`
-included: a restore that got those wrong looks just so, and until 2026-12-23
-the path alone excused it.  Expected are only changes known to be a boot's,
-each by what exactly moved: `META_EXPECTED` (gdm's greeter files to nobody's
-group, AccountsService's users' files to 0600, cupsd's two cache directories,
-the label of Bazzite's `plasmalogin` home, systemd-tmpfiles' ACLs on an image
-never booted), each with its writer (`plasmalogin`'s isn't known for sure), and
-the rules that were there (`/boot`'s labels by load's `setfiles`, `/tmp`'s at a
-first boot, `btrfs.compression`, the overlays' origins, `fwupd.conf`'s
-0640).  A baseline with `/.autorelabel` in it was relabelled by the boot after
-the restore, so another label alone is expected there.  The comparison counts
-what it expected (`metadata alone: ...`).  In the 111 pairs of manifests kept
-from 2026-11-16 to 2026-12-18 nothing else had moved alone, but for the
-`btrfs.compression` of one Aeon baseline without flags (below).  A new one is a
-fault until its writer is known; then it gets an entry of its own.
+These lists excuse the size, mtime and content of a path that was written
+again, and one that is new, never its metadata.  An entry that both sides have,
+with the same type, and that has another mode, owner, group, label, ACL or
+other attribute fails `verify` wherever it is, `/var`, the homes and `/etc`
+included, and whatever else of it moved: a restore that got those wrong looks
+just so, also where a boot has written to the file since, and until 2026-12-23
+the path excused it.  Expected are only changes known to be a boot's or load's
+boot stage's, each by what exactly moved: `META_EXPECTED` (journald's journals
+made anew, gdm's greeter files to nobody's group, AccountsService's users'
+files to 0600, cupsd's two cache directories and, in an overlay,
+`printers.conf`, dnf5's log's label, the label of Bazzite's `plasmalogin` home,
+systemd-tmpfiles' ACLs on an image never booted, dracut's initramfs 0600 and
+grub-install's images 0644), each with its writer (`plasmalogin`'s isn't known
+for sure), and the rules that were there (`/boot`'s labels by load's
+`setfiles`, `/tmp`'s at a first boot, `btrfs.compression`, the overlays'
+origins, `fwupd.conf`'s 0640, EasyOS's copies).  A baseline with
+`/.autorelabel` in it was relabelled by the boot after the restore, so another
+label alone is expected there.  The comparison counts what it expected
+(`metadata: ...`).  In the 122 pairs of manifests kept from 2026-11-16 to
+2026-12-21 nothing else had moved, but for the `btrfs.compression` of one Aeon
+baseline without flags (below).  A new one is a fault until its writer is
+known; then it gets an entry of its own.
 
 A few files a boot writes again must keep their content (`REMADE`):
 `/etc/machine-id`, systemd-boot's `entry-token`, and OpenRC's saved console

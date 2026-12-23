@@ -522,20 +522,20 @@ class VoidAdjtime(unittest.TestCase):
         self.assertIn("Void: other bytes expected, same size, mode and owner: etc/adjtime", out)
 
     def test_another_mode(self):
-        self.held(lambda: (self.shutdown(), os.chmod(self.root / "etc/adjtime", 0o600)), "changed: etc/adjtime")
+        self.held(lambda: (self.shutdown(), os.chmod(self.root / "etc/adjtime", 0o600)), "changed: etc/adjtime (mode 0o100644 -> 0o100600)")
 
     def test_another_owner(self):
         rc, out = self.compare(self.shutdown)
         self.assertEqual(rc, 0, out)
         a, b = self.t / "a.tsv", self.t / "b.tsv"
         rows = [ln.split("\t") for ln in b.read_text().splitlines()]
-        for col in (2, 3):
+        for col, what in ((2, "uid"), (3, "gid")):
             with self.subTest(col=col):
                 b.write_text("".join("\t".join([*r[:col], "12345", *r[col + 1:]] if r[0] == "etc/adjtime" else r) + "\n" for r in rows))
                 buf = io.StringIO()
                 with contextlib.redirect_stdout(buf):
                     self.assertEqual(M.compare(str(a), str(b)), 1)
-                self.assertIn("\nchanged: etc/adjtime\n", buf.getvalue())
+                self.assertRegex(buf.getvalue(), rf"\nchanged: etc/adjtime \({what} [0-9]+ -> 12345\)\n")
 
     def test_another_label(self):
         label = [b"system_u:object_r:adjtime_t:s0\x00"]
@@ -630,7 +630,7 @@ class Boot66Churn(unittest.TestCase):
     def test_another_mode_is_held(self):
         rc, out = self.compare(lambda: (self.boot(), os.chmod(self.root / "etc/hostname", 0o600)))
         self.assertEqual(rc, 1, out)
-        self.assertIn("\nchanged: etc/hostname\n", out)
+        self.assertIn("\nchanged: etc/hostname (mode 0o100644 -> 0o100600)\n", out)
         self.assertNotIn("changed: etc/localtime", out)
 
     def test_gone_or_new_is_held(self):
@@ -735,7 +735,7 @@ class LinuxLiteChurn(unittest.TestCase):
     def test_another_mode_is_held(self):
         rc, out = self.compare(lambda: (self.boot(), os.chmod(self.root / self.OS_RELEASE, 0o600)))
         self.assertEqual(rc, 1, out)
-        self.assertIn(f"\nchanged: {self.OS_RELEASE}\n", out)
+        self.assertIn(f"\nchanged: {self.OS_RELEASE} (mode 0o100644 -> 0o100600)\n", out)
         self.assertNotIn(f"changed: {self.ICON}", out)
 
     def test_each_by_its_writer(self):
@@ -882,8 +882,11 @@ class PclinuxosChurn(unittest.TestCase):
             put(self.root, "var/run/ConsoleKit/database", "")
             d.chmod(0o755)
         rc, out = self.compare(lambda: (shutil.rmtree(user), (self.root / "var/run/new/d").mkdir(parents=True), (d / "database").unlink(),
-                                        self.touch("var/run/sshd.pid", "4711\n"), (self.root / "var/run/sshd.pid").chmod(0o600)))
+                                        self.touch("var/run/sshd.pid", "4711\n")))
         self.assertEqual(rc, 0, out)
+        rc, out = self.compare(lambda: (self.touch("var/run/sshd.pid", "4712\n"), (self.root / "var/run/sshd.pid").chmod(0o600)))
+        self.assertEqual(rc, 1, out)
+        self.assertIn("\nchanged: var/run/sshd.pid (mode 0o100644 -> 0o100600)\n", out)
 
     def test_the_config_link_must_lead_where_it_did(self):
         def elsewhere():

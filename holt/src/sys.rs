@@ -387,6 +387,23 @@ impl FakeRunner {
         self
     }
 
+    /// The datasets' own properties as the dump reads them
+    /// (`report::zfs::zfs_own_props`): OUT, what `zfs get -H -o
+    /// name,property,value,source` prints, four fields a line (no value
+    /// holding a tab or a newline), and the names and sources alone, which
+    /// the dump reads too (audit r2names-2).
+    pub fn with_zfs_props(self, out: &str) -> Self {
+        let names: String = out
+            .lines()
+            .map(|l| match l.split('\t').collect::<Vec<_>>()[..] {
+                [n, p, _, s] => format!("{n}\t{p}\t{s}\n"),
+                _ => panic!("with_zfs_props: not four fields: {l:?}"),
+            })
+            .collect();
+        self.with("zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all", out)
+            .with("zfs get -H -p -t filesystem,volume -s local,received -o name,property,source all", &names)
+    }
+
     /// PROG isn't installed: every run of it fails, and `installed` says so.
     pub fn without(mut self, prog: &str) -> Self {
         self.missing.push(prog.to_string());

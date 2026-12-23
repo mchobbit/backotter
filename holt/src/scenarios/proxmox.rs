@@ -263,8 +263,7 @@ pub(super) fn proxmox(mirror: bool) -> (Tree, FakeRunner) {
             ]
             .concat(),
         )
-        .with(
-            "zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all",
+        .with_zfs_props(
             "rpool\tcompression\ton\tlocal\nrpool\tacltype\tposix\tlocal\nrpool\txattr\tsa\tlocal\nrpool\tmountpoint\t/rpool\tlocal\nrpool/ROOT/pve-1\tmountpoint\t/\tlocal\nrpool/var-lib-vz\tmountpoint\t/var/lib/vz\tlocal\nrpool/data/vm-100-disk-0\tvolsize\t67108864\tlocal\n",
         )
         .with(

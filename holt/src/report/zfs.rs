@@ -195,27 +195,11 @@ pub fn zfs_tools_json(sys: &Sys, zfs_mounted: bool) -> Value {
     // included: the fixed columns above are for people to read, these are
     // what `zfs create -o` needs to make the dataset again.
     let mut props: BTreeMap<String, Obj> = BTreeMap::new();
-    if let Some(out) = sys.run(
-        "zfs",
-        &[
-            "get",
-            "-H",
-            "-p",
-            "-t",
-            "filesystem,volume",
-            "-s",
-            "local,received",
-            "-o",
-            "name,property,value,source",
-            "all",
-        ],
-    ) {
-        for (ds, prop, value, source) in parse_zfs_get(&out) {
-            props
-                .entry(ds)
-                .or_default()
-                .put(&prop, Obj::new().set("value", value).set("source", source));
-        }
+    for (ds, prop, value, source) in zfs_own_props(sys) {
+        props
+            .entry(ds)
+            .or_default()
+            .put(&prop, Obj::new().set("value", value).set("source", source));
     }
     let mut datasets: Vec<Value> = datasets
         .into_iter()
@@ -360,53 +344,138 @@ fn unmounted_bes(datasets: &mut [Value], bes: &[crate::sys::TreeBe]) {
     }
 }
 
-/// `zfs get -H -s local,received -o name,property,value,source` records.
-/// zfs prints a value as it is, so one holding a tab spans fields and one
-/// holding a newline spans lines (audit r2names-2): a record runs from a
-/// line with a name and a property (neither can hold a tab or a newline) to
-/// the first line that ends in a tab and its source, `local` or `received`.
-/// A line that starts none and is in none is passed over.
-pub fn parse_zfs_get(out: &str) -> Vec<(String, String, String, String)> {
-    let source = |r: &str| {
-        ["local", "received"]
-            .into_iter()
-            .find_map(|s| r.strip_suffix(s)?.strip_suffix('\t').map(|v| (v.to_string(), s.to_string())))
+/// A dataset's own property: (dataset, property, value, source).
+type ZfsProp = (String, String, String, String);
+
+/// Every property set on a dataset or received with it (`zfs get -s
+/// local,received`), in zfs's order.  `-H` prints a value as it is, so one
+/// holding a tab or a newline can pass for more fields or more records
+/// (audit r2names-2): records of other datasets among them, from a value
+/// anyone may set whom `zfs allow` lets set a user property, which load
+/// would give `zfs create -o`.  Names, properties and sources hold neither,
+/// so `-o name,property,source` gives the records, one line each; when the
+/// values' lines are those, one for one, each with a value but no tab
+/// between, no value held a tab or a newline (`one_line_each`).  Else `zfs
+/// get -j` (`OpenZFS` 2.3 and later), whose JSON gives each value whole;
+/// else each value alone, `zfs get -o value,source PROPERTY DATASET`.
+/// Nothing when `zfs get` fails, as before.
+fn zfs_own_props(sys: &Sys) -> Vec<ZfsProp> {
+    let get = |o: &str| {
+        sys.run(
+            "zfs",
+            &["get", "-H", "-p", "-t", "filesystem,volume", "-s", "local,received", "-o", o, "all"],
+        )
     };
-    let lines: Vec<&str> = out.lines().collect();
-    let mut recs = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let f: Vec<&str> = lines[i].splitn(3, '\t').collect();
-        i += 1;
-        let [name, prop, rest] = f[..] else { continue };
-        let mut rest = rest.to_string();
-        let mut j = i;
-        let found = loop {
-            if let Some(vs) = source(&rest) {
-                break Some(vs);
-            }
-            let Some(l) = lines.get(j) else { break None };
-            rest.push('\n');
-            rest.push_str(l);
-            j += 1;
-        };
-        // No source ends it: the one line as it is, a value without tabs.
-        let (value, src) = match found {
-            Some(vs) => {
-                i = j;
-                vs
-            }
-            None => {
-                let mut f = lines[i - 1].splitn(4, '\t').skip(2);
-                match (f.next(), f.next()) {
-                    (Some(v), Some(s)) => (v.to_string(), s.to_string()),
-                    _ => continue,
+    let Some(text) = get("name,property,value,source") else {
+        return Vec::new();
+    };
+    let names = get("name,property,source").map(|o| zfs_get_names(&o));
+    if let Some(recs) = names.as_ref().and_then(|n| one_line_each(&text, n)) {
+        return recs;
+    }
+    let json = sys
+        .run("zfs", &["get", "-j", "-p", "-t", "filesystem,volume", "-s", "local,received", "all"])
+        .and_then(|o| crate::json::parse(&o).ok());
+    let Some(names) = names else {
+        // The names unread: the JSON's own records, else none (the
+        // values' lines can't be split without them).
+        let recs = json.as_ref().map(zfs_get_json_records);
+        if recs.is_none() {
+            sys.warn("`zfs get -o name,property,source` failed and `zfs get -j` gave no JSON: the datasets' own properties (what zfs create -o takes) aren't recorded, so load makes the datasets without them");
+        }
+        return recs.unwrap_or_default();
+    };
+    names
+        .into_iter()
+        .filter_map(|(ds, prop, source)| {
+            let from_json = json.as_ref().and_then(|j| {
+                let p = j.at(&["datasets", ds.as_str(), "properties", prop.as_str()])?;
+                p.str_at(&["source", "type"])
+                    .is_some_and(|t| t.eq_ignore_ascii_case(&source))
+                    .then(|| p.get_str("value"))
+                    .flatten()
+                    .map(|v| (v.to_string(), source.clone()))
+            });
+            let (value, source) = match from_json {
+                Some(vs) => vs,
+                None => {
+                    let one = zfs_get_one(sys, &ds, &prop);
+                    if one.is_none() {
+                        sys.warn(format!("`zfs get {prop} {ds}` failed: {ds}'s {prop}, set on it, isn't recorded; load makes {ds} without it"));
+                    }
+                    one?
                 }
+            };
+            Some((ds, prop, value, source))
+        })
+        .collect()
+}
+
+/// `zfs get -H -o name,property,source` lines: (dataset, property, source)
+/// each.  None of these can hold a tab or a newline; a line that isn't
+/// three fields is passed over.
+fn zfs_get_names(out: &str) -> Vec<(String, String, String)> {
+    out.split('\n')
+        .filter_map(|l| match l.split('\t').collect::<Vec<_>>()[..] {
+            [n, p, s] => Some((n.to_string(), p.to_string(), s.to_string())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `zfs get -H -o name,property,value,source`'s TEXT as records, when its
+/// lines are NAMES', one for one, each with a value holding no tab between
+/// the property and the source: then no value held a tab or a newline
+/// (each would make a field or a line more).  A value set between the two
+/// commands may change the lines: then None, and the caller reads the
+/// values some other way.
+fn one_line_each(text: &str, names: &[(String, String, String)]) -> Option<Vec<ZfsProp>> {
+    let text = text.strip_suffix('\n').unwrap_or(text);
+    let lines: Vec<&str> = if text.is_empty() { Vec::new() } else { text.split('\n').collect() };
+    if lines.len() != names.len() {
+        return None;
+    }
+    lines
+        .iter()
+        .zip(names)
+        .map(|(l, (n, p, s))| {
+            let v = l
+                .strip_prefix(n.as_str())?
+                .strip_prefix('\t')?
+                .strip_prefix(p.as_str())?
+                .strip_prefix('\t')?
+                .strip_suffix(s.as_str())?
+                .strip_suffix('\t')?;
+            (!v.contains('\t')).then(|| (n.clone(), p.clone(), v.to_string(), s.clone()))
+        })
+        .collect()
+}
+
+/// `zfs get -j`'s records of the datasets' own properties, in its order:
+/// {"datasets": {NAME: {"properties": {PROP: {"value": V, "source":
+/// {"type": "LOCAL"}}}}}}, the source's type in lower case.
+fn zfs_get_json_records(j: &Value) -> Vec<ZfsProp> {
+    let mut recs = Vec::new();
+    for (ds, d) in j.get("datasets").and_then(Value::as_object).into_iter().flatten() {
+        for (prop, p) in d.get("properties").and_then(Value::as_object).into_iter().flatten() {
+            let src = p.str_at(&["source", "type"]).map(str::to_ascii_lowercase);
+            if let (Some(v), Some(s)) = (p.get_str("value"), src.filter(|s| s == "local" || s == "received")) {
+                recs.push((ds.clone(), prop.clone(), v.to_string(), s));
             }
-        };
-        recs.push((name.to_string(), prop.to_string(), value, src));
+        }
     }
     recs
+}
+
+/// DS's own PROP, alone: `zfs get -H -p -s local,received -o value,source
+/// -- PROP DS` (a user property's name may start with a dash), which
+/// prints the value as it is, then a tab and the source.  None when it
+/// fails or prints nothing (the property is no longer set there).
+fn zfs_get_one(sys: &Sys, ds: &str, prop: &str) -> Option<(String, String)> {
+    let out = sys.run("zfs", &["get", "-H", "-p", "-s", "local,received", "-o", "value,source", "--", prop, ds])?;
+    let out = out.strip_suffix('\n').unwrap_or(&out);
+    let (v, s) = out.rsplit_once('\t')?;
+    Some((v.to_string(), s.to_string()))
 }
 
 /// An imported pool's whole vdev tree (data, log, special, dedup, cache and
@@ -757,8 +826,7 @@ mod tests {
             .with("zpool list -H -o name", "rpool\n")
             .with("zpool get -H -p -o property,value,source all rpool", &get)
             .with(COLS, &list)
-            .with(
-                "zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all",
+            .with_zfs_props(
                 &format!("rpool\tmountpoint\t{root_mp}\tlocal\nrpool/ROOT/ubuntu\tmountpoint\t{root_mp}\tlocal\nrpool/data\tmountpoint\tlegacy\tlocal\n"),
             )
     }
@@ -892,41 +960,181 @@ mod tests {
         assert!(w.len() == 1 && w[0].contains("rpool/work"), "{w:?}");
     }
 
+    /// rpool's datasets' own properties with values `-H` text can't split
+    /// (audit r2names-2): a newline, a tab, a line ending in a tab and
+    /// `local` (the dump cut the value there before), a trailing newline,
+    /// and one whose lines read as a record of rpool/ROOT/ubuntu's, a
+    /// sharenfs it doesn't have: anyone `zfs allow` lets set a user property
+    /// on rpool/data could so have load share another dataset.
+    const HOSTILE: [(&str, &str, &str); 8] = [
+        ("rpool", "mountpoint", "/"),
+        ("rpool/ROOT/ubuntu", "mountpoint", "/"),
+        ("rpool/data", "com.example:notes", "line 1\nline 2"),
+        ("rpool/data", "com.example:tabbed", "a\tb"),
+        ("rpool/data", "com.example:cut", "p\tlocal\nq"),
+        ("rpool/data", "com.example:trail", "v\n"),
+        ("rpool/data", "com.example:evil", "a\tlocal\nrpool/ROOT/ubuntu\tsharenfs\ton"),
+        ("rpool/data", "mountpoint", "legacy"),
+    ];
+
+    const GET_TEXT: &str = "zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all";
+    const GET_NAMES: &str = "zfs get -H -p -t filesystem,volume -s local,received -o name,property,source all";
+    const GET_JSON: &str = "zfs get -j -p -t filesystem,volume -s local,received all";
+
+    /// `zfs get -j`'s JSON of HOSTILE, as OpenZFS 2.3 prints it.
+    fn hostile_json() -> String {
+        let mut by: Vec<(&str, Obj)> = Vec::new();
+        for (d, p, v) in HOSTILE {
+            let prop = Obj::new()
+                .set("value", v)
+                .set("source", Obj::new().set("type", "LOCAL").set("data", "-").build())
+                .build();
+            match by.iter_mut().find(|(n, _)| *n == d) {
+                Some((_, o)) => o.put(p, prop),
+                None => by.push((d, Obj::new().set(p, prop))),
+            }
+        }
+        let mut ds = Obj::new();
+        for (d, o) in by {
+            ds.put(d, Obj::new().set("name", d).set("type", "FILESYSTEM").set("properties", o.build()).build());
+        }
+        Obj::new()
+            .set("output_version", Obj::new().set("command", "zfs get").build())
+            .set("datasets", ds.build())
+            .build()
+            .compact()
+    }
+
+    /// The runner with HOSTILE's `-H` text; NAMES: its names too; JSON:
+    /// `zfs get -j` (OpenZFS 2.3 on); ONE: each value alone.
+    fn hostile(names: bool, json: bool, one: bool) -> FakeRunner {
+        let text: String = HOSTILE.iter().map(|(d, p, v)| format!("{d}\t{p}\t{v}\tlocal\n")).collect();
+        let mut r = runner(None, false).with(GET_TEXT, &text);
+        r.answers.remove(GET_NAMES);
+        if names {
+            let n: String = HOSTILE.iter().map(|(d, p, _)| format!("{d}\t{p}\tlocal\n")).collect();
+            r = r.with(GET_NAMES, &n);
+        }
+        if json {
+            r = r.with(GET_JSON, &hostile_json());
+        }
+        if one {
+            for (d, p, v) in HOSTILE {
+                r = r.with(&format!("zfs get -H -p -s local,received -o value,source -- {p} {d}"), &format!("{v}\tlocal\n"));
+            }
+        }
+        r
+    }
+
+    /// Every dataset's own properties as the dump records them, in its
+    /// order: (dataset, property, value, source).
+    fn own_props(v: &Value) -> Vec<(String, String, String, String)> {
+        let mut out = Vec::new();
+        for d in v.get("datasets").and_then(Value::as_array).unwrap() {
+            let n = d.get_str("name").unwrap();
+            for (p, o) in d.get("properties").and_then(Value::as_object).unwrap() {
+                out.push((n.to_string(), p.clone(), o.get_str("value").unwrap().to_string(), o.get_str("source").unwrap().to_string()));
+            }
+        }
+        out
+    }
+
+    /// The dump's warnings of `zfs get` (runner() has no `zpool status`).
+    fn zfs_get_warnings(s: &Sys) -> Vec<String> {
+        s.warnings().into_iter().filter(|w| w.contains("zfs get")).collect()
+    }
+
+    fn hostile_props() -> Vec<(String, String, String, String)> {
+        HOSTILE.iter().map(|(d, p, v)| (d.to_string(), p.to_string(), v.to_string(), "local".to_string())).collect()
+    }
+
     /// Audit r2names-2: `zfs get -H` prints a value as it is, so a user
-    /// property holding a newline or a tab spans lines or fields.  The dump
-    /// records the whole value and its source, or the restored dataset
-    /// lacks what the source had.
+    /// property holding a newline or a tab spans lines or fields, and can
+    /// read as another dataset's record.  The dump records each value whole
+    /// and its source, from `zfs get -j` where this zfs has it, else from
+    /// each value alone, and no record a value made up.
     #[test]
     fn audit_r2names2_property_values_with_newline_or_tab_are_recorded_whole() {
-        let r = runner(None, false).with(
-            "zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all",
-            "rpool/data\tcom.example:notes\tline 1\nline 2\tlocal\n\
-             rpool/data\tcom.example:tabbed\ta\tb\tlocal\n\
-             rpool/data\tmountpoint\tlegacy\tlocal\n",
-        );
+        for (json, one) in [(true, false), (false, true), (true, true)] {
+            let r = hostile(true, json, one);
+            let calls = r.calls.clone();
+            let t = crate::testutil::Tree::new("zfs-r2names2");
+            let s = Sys::new(t.root(), Box::new(r), true);
+            let v = zfs_tools_json(&s, true);
+            assert_eq!(own_props(&v), hostile_props(), "json {json}, one {one}");
+            let alone = calls.borrow().iter().filter(|c| c.contains(" -- ")).count();
+            assert_eq!(alone, if json { 0 } else { HOSTILE.len() }, "json {json}: {:?}", calls.borrow());
+            assert!(zfs_get_warnings(&s).is_empty(), "{:?}", s.warnings());
+        }
+    }
+
+    /// The values' `-H` lines are the names', one for one, with a value
+    /// holding no tab between (the usual dump): read as they are, with no
+    /// `zfs get -j` and no value asked for alone.
+    #[test]
+    fn plain_property_values_are_read_from_one_zfs_get() {
+        let r = runner(None, false);
+        let calls = r.calls.clone();
         let v = tools(r, None);
-        let data = v
-            .get("datasets")
-            .and_then(Value::as_array)
-            .unwrap()
-            .iter()
-            .find(|d| d.get_str("name") == Some("rpool/data"))
-            .unwrap();
-        let prop = |p: &str| {
-            let at = |k: &str| data.at(&["properties", p, k]).and_then(Value::as_str);
-            (at("value"), at("source"))
-        };
+        let got: Vec<(String, String, String)> = own_props(&v).into_iter().map(|(d, p, v, _)| (d, p, v)).collect();
         assert_eq!(
-            [
-                prop("com.example:notes"),
-                prop("com.example:tabbed"),
-                prop("mountpoint"),
-            ],
-            [
-                (Some("line 1\nline 2"), Some("local")),
-                (Some("a\tb"), Some("local")),
-                (Some("legacy"), Some("local")),
-            ]
+            got,
+            [("rpool", "mountpoint", "/"), ("rpool/ROOT/ubuntu", "mountpoint", "/"), ("rpool/data", "mountpoint", "legacy")]
+                .map(|(d, p, v)| (d.to_string(), p.to_string(), v.to_string()))
         );
+        let gets: Vec<String> = calls.borrow().iter().filter(|c| c.starts_with("zfs get")).cloned().collect();
+        assert_eq!(gets, [GET_TEXT, GET_NAMES]);
+    }
+
+    /// With the names unread, the values' text can't be split: `zfs get
+    /// -j`'s records alone, else none and a warning, never the text's.
+    #[test]
+    fn without_the_names_only_json_values_are_recorded() {
+        let t = crate::testutil::Tree::new("zfs-nonames");
+        let s = Sys::new(t.root(), Box::new(hostile(false, true, true)), true);
+        assert_eq!(own_props(&zfs_tools_json(&s, true)), hostile_props());
+        assert!(zfs_get_warnings(&s).is_empty(), "{:?}", s.warnings());
+        let s = Sys::new(t.root(), Box::new(hostile(false, false, true)), true);
+        assert!(own_props(&zfs_tools_json(&s, true)).is_empty());
+        let w = zfs_get_warnings(&s);
+        assert!(w.len() == 1 && w[0].contains("-o name,property,source") && w[0].contains("aren't recorded"), "{w:?}");
+    }
+
+    /// A value asked for alone that zfs no longer gives (unset since): not
+    /// recorded, and said; the others are.
+    #[test]
+    fn a_value_zfs_no_longer_gives_is_said() {
+        let mut r = hostile(true, false, true);
+        r.answers.remove("zfs get -H -p -s local,received -o value,source -- com.example:evil rpool/data");
+        let t = crate::testutil::Tree::new("zfs-gone");
+        let s = Sys::new(t.root(), Box::new(r), true);
+        let got = own_props(&zfs_tools_json(&s, true));
+        let want: Vec<_> = hostile_props().into_iter().filter(|r| r.1 != "com.example:evil").collect();
+        assert_eq!(got, want);
+        let w = zfs_get_warnings(&s);
+        assert!(w.len() == 1 && w[0].contains("com.example:evil") && w[0].contains("rpool/data"), "{w:?}");
+    }
+
+    /// `one_line_each`: the text's lines are the names', one for one, each
+    /// with a value holding no tab, or None.
+    #[test]
+    fn one_line_each_takes_only_lines_that_match_the_names() {
+        let names = zfs_get_names("a\tp\tlocal\na/b\tq\treceived\n");
+        let rec = |d: &str, p: &str, v: &str, s: &str| (d.to_string(), p.to_string(), v.to_string(), s.to_string());
+        assert_eq!(one_line_each("a\tp\tx y\tlocal\na/b\tq\t\treceived\n", &names), Some(vec![rec("a", "p", "x y", "local"), rec("a/b", "q", "", "received")]));
+        // A tab in a value, a newline in one, the lines in another order, a
+        // line more or less: not these names' values.
+        for text in [
+            "a\tp\tx\ty\tlocal\na/b\tq\tz\treceived\n",
+            "a\tp\tx\nb\tlocal\na/b\tq\tz\treceived\n",
+            "a/b\tq\tz\treceived\na\tp\tx\tlocal\n",
+            "a\tp\tx\tlocal\n",
+            "a\tp\tx\tlocal\na/b\tq\tz\treceived\nc\tr\tw\tlocal\n",
+            "a\tp\tx\treceived\na/b\tq\tz\treceived\n",
+        ] {
+            assert_eq!(one_line_each(text, &names), None, "{text:?}");
+        }
+        assert_eq!(one_line_each("", &[]), Some(Vec::new()));
+        assert_eq!(zfs_get_names("a\tp\nb\tq\tlocal\textra\nc\tr\tlocal"), [("c".to_string(), "r".to_string(), "local".to_string())]);
     }
 }

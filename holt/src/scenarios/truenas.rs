@@ -397,7 +397,7 @@ pub(super) fn truenas(mirror: bool) -> (Tree, FakeRunner) {
             "zfs list -H -p -t filesystem,volume -o name,type,used,available,referenced,mountpoint,canmount,mounted,encryption,encryptionroot,keyformat,keylocation,keystatus,origin,compression,recordsize,volsize,volblocksize,acltype,xattr,dnodesize,normalization,utf8only,casesensitivity,atime,relatime,copies,com.sun:auto-snapshot",
             &list,
         )
-        .with("zfs get -H -p -t filesystem,volume -s local,received -o name,property,value,source all", &props)
+        .with_zfs_props(&props)
         .with("zpool status -j --json-int -P boot-pool", &status_of("boot-pool", vdevs));
     if mirror {
         runner = runner

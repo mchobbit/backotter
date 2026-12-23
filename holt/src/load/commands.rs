@@ -14392,27 +14392,31 @@ impl Builder<'_> {
             })
     }
 
-    /// The layout disk with a dos table whose signature is UEFI entry E's
-    /// (HD(N,MBR,SIGNATURE,...)), if exactly one has it.
-    fn dos_disk_of_entry(&self, e: &Value) -> Option<String> {
+    /// UEFI entry E's dos disk signature (HD(N,MBR,SIGNATURE,...)) and the
+    /// layout disks with a dos table of that signature; None for an entry
+    /// not on a dos table.  The signature may be zero, and more than one
+    /// disk may have it (a table copied with `sfdisk -d | sfdisk`).
+    fn dos_disks_of_entry(&self, e: &Value) -> Option<(u32, Vec<String>)> {
         if e.at(&["partition", "table"]).and_then(Value::as_str) != Some("dos") {
             return None;
         }
         let sig = e
             .at(&["partition", "uuid"])
             .and_then(Value::as_str)
-            .and_then(|u| u32::from_str_radix(u, 16).ok())
-            .filter(|&n| n != 0)?;
+            .and_then(|u| u32::from_str_radix(u, 16).ok())?;
         let id = format!("0x{sig:08x}");
-        let mut on = self.layout.disks.iter().filter(|d| {
-            d.table.as_ref().is_some_and(|t| {
-                t.kind == TableKind::Mbr && t.id.as_deref() == Some(id.as_str())
+        let on = self
+            .layout
+            .disks
+            .iter()
+            .filter(|d| {
+                d.table.as_ref().is_some_and(|t| {
+                    t.kind == TableKind::Mbr && t.id.as_deref() == Some(id.as_str())
+                })
             })
-        });
-        match (on.next(), on.next()) {
-            (Some(d), None) => Some(d.name.clone()),
-            _ => None,
-        }
+            .map(|d| d.name.clone())
+            .collect();
+        Some((sig, on))
     }
 
     /// The source's boot entries on the restored disks, created in reverse
@@ -14485,14 +14489,24 @@ impl Builder<'_> {
                     .or(lost.as_deref()),
             ) else {
                 // An entry on one of the layout's dos disks whose partition
-                // isn't known (a logical one: efibootmgr makes MBR entries
-                // for partitions 1-4 only) is said, not dropped unseen.
-                if let (Some(file), Some(n), Some(disk)) = (
+                // isn't known is said, not dropped unseen: a logical one
+                // (efibootmgr makes MBR entries for partitions 1-4 only), or
+                // one whose signature names no one disk (zero, or shared by
+                // two of the layout's dos disks).
+                if let (Some(file), Some(n), Some((sig, disks))) = (
                     s(e, "file"),
                     e.at(&["partition", "number"]).and_then(Value::as_u64),
-                    self.dos_disk_of_entry(e),
+                    self.dos_disks_of_entry(e),
                 ) {
-                    self.notes.push(format!("UEFI entry {desc:?} ({file}, partition {n} of {disk}'s dos table) isn't recreated: efibootmgr can't name that partition. Unless the restored ESP has a loader at the fallback path (EFI/BOOT), firmware with other NVRAM (a new board, a reset) finds nothing to boot: make the entry by hand after the restore (efibootmgr --create), or install the loader with --removable"));
+                    let why = match disks.as_slice() {
+                        [] => None,
+                        _ if sig == 0 => Some(format!("partition {n} of a dos table with a zero signature, as {} has) isn't recreated: a zero signature doesn't say which disk the firmware is to look on", disks.join(" and "))),
+                        [disk] => Some(format!("partition {n} of {disk}'s dos table) isn't recreated: efibootmgr can't name that partition")),
+                        _ => Some(format!("partition {n} of a dos table with the signature 0x{sig:08x}, which {} share) isn't recreated: which of them it names isn't known", disks.join(" and "))),
+                    };
+                    if let Some(why) = why {
+                        self.notes.push(format!("UEFI entry {desc:?} ({file}, {why}. Unless the restored ESP has a loader at the fallback path (EFI/BOOT), firmware with other NVRAM (a new board, a reset) finds nothing to boot: make the entry by hand after the restore (efibootmgr --create), or install the loader with --removable"));
+                    }
                 }
                 continue;
             };

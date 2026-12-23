@@ -14037,6 +14037,52 @@ fn an_older_dumps_dos_disk_entry_is_made_or_said() {
         n.contains("UEFI entry \"debian\" (\\EFI\\debian\\shimx64.efi, partition 5 of vda's dos table) isn't recreated"),
         "{n}"
     );
+
+    // A zero signature, on the layout's dos disk too: no entry (it names
+    // no one disk), but said.
+    let mut zero = v.clone();
+    zero.at_mut(&["boot", "efi", "entries", "0", "partition"])
+        .unwrap()
+        .put("uuid", "00000000");
+    zero.at_mut(&["storage", "disks", "0", "partition_table"])
+        .unwrap()
+        .put("disk_signature", "00000000");
+    let (bt, n, p) = plan(&zero);
+    assert!(p.is_empty() && !bt.contains("efibootmgr --quiet --create"), "{p:?}\n{bt}");
+    assert!(
+        n.contains("UEFI entry \"debian\" (\\EFI\\debian\\shimx64.efi, partition 1 of a dos table with a zero signature, as vda has) isn't recreated"),
+        "{n}"
+    );
+    // A zero signature no disk of the layout's has: off the layout's
+    // disks, nothing said.
+    let mut zero_off = v.clone();
+    zero_off
+        .at_mut(&["boot", "efi", "entries", "0", "partition"])
+        .unwrap()
+        .put("uuid", "00000000");
+    let (_, n, _) = plan(&zero_off);
+    assert!(!n.contains("isn't recreated"), "{n}");
+
+    // A signature two of the layout's dos disks share (`sfdisk -d |
+    // sfdisk`): which one it names isn't known, so no entry, but said.
+    let mut shared = v.clone();
+    shared
+        .at_mut(&["storage", "disks"])
+        .unwrap()
+        .as_array_mut()
+        .unwrap()
+        .push(
+            crate::json::parse(
+                r#"{"name": "vdc", "kind": "disk", "size_bytes": 17179869184, "logical_sector_size": 512, "model": null, "serial": null, "wwid": null, "partition_table": {"type": "dos", "sector_size": 512, "disk_signature": "1f2e3d4c"}, "partitions": [], "content": null}"#,
+            )
+            .unwrap(),
+        );
+    let (bt, n, _) = plan(&shared);
+    assert!(!bt.contains("efibootmgr --quiet --create"), "{bt}");
+    assert!(
+        n.contains("UEFI entry \"debian\" (\\EFI\\debian\\shimx64.efi, partition 1 of a dos table with the signature 0x1f2e3d4c, which vda and vdc share) isn't recreated"),
+        "{n}"
+    );
 }
 
 /// Audit rewrite-3: rEFInd reads `PikaOS`'s kernels from its ext4 /boot with

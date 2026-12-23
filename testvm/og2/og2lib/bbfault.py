@@ -379,8 +379,11 @@ class FakeEnv:
             while p.poll() is None and time.time() - t0 < kill_at:
                 time.sleep(0.01)
             if p.poll() is None:
-                os.killpg(p.pid, signal.SIGKILL)
-                fired = True
+                try:
+                    os.killpg(p.pid, signal.SIGKILL)
+                    fired = True
+                except (ProcessLookupError, PermissionError):   # it has just ended (EPERM on a Mac)
+                    pass
         out, _ = p.communicate(timeout=timeout)
         return {"rc": p.returncode, "out": _tail_text(out), "secs": round(time.time() - t0, 2), "fired": fired}
 

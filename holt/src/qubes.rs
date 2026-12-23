@@ -836,7 +836,7 @@ pub(crate) fn warn_unmounted_lvs(
     }
     // (load/commands.rs: "has labels on disk but wasn't imported".)
     if !pools.is_empty() {
-        sys.warn(format!("ZFS: {}: a device of a pool that isn't imported here, so its datasets aren't recorded, and bko-holt load refuses this dump; stop the guest that uses it, if one does, and let it go (lvchange -an), so that the next dump has it as an image, or import the pool if it is this system's own, then dump and back up again", pools.join(", ")));
+        sys.warn_refused(format!("ZFS: {}: a device of a pool that isn't imported here, so its datasets aren't recorded, and bko-holt load refuses this dump; stop the guest that uses it, if one does, and let it go (lvchange -an), so that the next dump has it as an image, or import the pool if it is this system's own, then dump and back up again", pools.join(", ")), None);
     }
 }
 
@@ -3439,11 +3439,15 @@ mod tests {
         assert!(w[0].starts_with("LVM: active, but mounted nowhere here: vg/luks (1 GiB, crypto_LUKS), vg/half (1 GiB, linux_raid_member), vg/lone (1 GiB, LVM2_member), vg/pool (1 GiB, zfs_member): no backup of files has what is on them, and a restore makes them anew without it; mount what"), "{w:?}");
         assert!(!w[0].contains("refuses"), "{w:?}");
         assert!(w[1].starts_with("ZFS: vg/pool (pool tank): a device of a pool that isn't imported here, so its datasets aren't recorded, and bko-holt load refuses this dump; stop the guest"), "{w:?}");
+        // (load's refusal has no option that answers it.)
+        let r = sys.restore_refused().map(|r| crate::json::Value::from(r).compact());
+        assert!(r.as_deref().is_some_and(|r| r.starts_with(r#"[{"text":"ZFS: vg/pool (pool tank): "#) && r.ends_with(r#","accept":null}]"#)), "{r:?}");
         // Without a pool's: no word of a refusal.
         let sys = Sys::new(t.root(), Box::new(crate::sys::FakeRunner::default()), true);
         let found = unopened(&dms, &md, &lvm, &zfs(r#", "error": "x""#));
         warn_unmounted_lvs(&sys, &lvm, &dms, &found, &[], None, false);
         assert_eq!(sys.warnings().len(), 1, "{:?}", sys.warnings());
+        assert!(sys.restore_refused().is_none());
     }
 
     /// What the dump activated is raw whatever it holds, but swap; an active

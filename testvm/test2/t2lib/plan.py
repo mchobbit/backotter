@@ -146,6 +146,12 @@ def img_round():
     return _img_round[0]
 
 
+def rescue_refresh(commit, plats=""):
+    """How rescue-bin gets COMMIT's bko-rescue: the build too, which img-refresh-rescue.sh only copies."""
+    return (f"build bko-rescue from {commit}, build-holt.sh with HOLT_CRATE=rescue, then stick/img-refresh-rescue.sh {commit}{plats}:"
+            ' docs/design/rescue-tui.md, "The first image round after this", steps 4 and 5')
+
+
 def image_day(im):
     """The day (YYYYMMDD) in the file name of image IM (facts.images's), or None."""
     m = IMAGE_DAY.search((im.get("test") or {}).get("name") or (im.get("release") or {}).get("name") or "")
@@ -1488,7 +1494,7 @@ class Planner:
         fit = [h for h in have if not self.rescue_unfit(h, plat)]
         if v.hosts and not have:
             v.why_not = (f"no rescue-bin/{plat}/bko-rescue on {', '.join(v.hosts)}: the next image's comes from there"
-                         f" (stick/img-refresh-rescue.sh COMMIT {plat})")
+                         f" ({rescue_refresh('COMMIT', ' ' + plat)})")
         elif have and not fit:
             v.unfit, v.why_not = True, self.rescue_unfit(have[0], plat)
         elif len(fit) < len(v.hosts):
@@ -1533,7 +1539,7 @@ class Planner:
         why = rnd.rescue_check({"P": {"holt": hc, "holt_bin": True, "rescue": rc, "rescue_bin": True}}, ["P"], ancestor)[0].get("P")
         if not why:
             return None
-        do = f"refresh rescue-bin first (stick/img-refresh-rescue.sh {head if hc else 'COMMIT'})"
+        do = f"refresh rescue-bin first ({rescue_refresh(head if hc else 'COMMIT')})"
         if hc and rc and ancestor(rc, hc) is True:
             return f"{do}: its bko-rescue is {rc[:9]}'s, this bko-holt {hc[:9]}'s, and no image round ships an older bko-rescue"
         if not hc and not self.opts.get("holt_sha256"):

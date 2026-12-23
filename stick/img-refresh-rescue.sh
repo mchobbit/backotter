@@ -8,7 +8,8 @@
 # bko-rescue (default /bkoscratch/rescue-build/bin, build-holt.sh's default
 # HOLT_OUT), to RESCUE_BIN/PLATFORM/bko-rescue (default BKO_WORK/rescue-bin)
 # by temp name and rename, and writes RESCUE_BIN/PLATFORM/COMMIT: COMMIT's 40
-# hex, the commit the binary was built from.  Nothing else writes that file.
+# hex, the commit the binary was built from (production's set: checked, below).
+# Nothing else writes that file.
 # Then it writes RESCUE_BIN/SHA256SUMS anew, by temp name and rename: a
 # "SHA256  PLATFORM/bko-rescue" line for every PLATFORM/bko-rescue there,
 # refreshed or not.  The old one goes before the first copy, so a refresh cut
@@ -34,9 +35,15 @@
 # testvm/test2/gate/rescue-pass COMMIT looks for it in t2's ledger; it is asked
 # here when this script runs where that ledger and COMMIT's checkout are (the
 # controller).  A build host has neither: ask on the controller, and give the
-# word it prints, COMMIT:ROW, as RESCUE_PASS.  No PASS refuses the refresh.
-# RESCUE_UNTESTED=1 does without, and says so (the user's override only).  A
-# staging set, and a world of BKO_WORK's (rg's), needs none.
+# word it prints, COMMIT:ROW:CODE, as RESCUE_PASS.  No PASS refuses the refresh.
+# Each build must be COMMIT's too, whatever build lies there: CODE, the digest
+# of bko-rescue's sources as COMMIT has them, must be the one build-holt.sh
+# recorded of the tree it built (PLATFORM/bko-rescue.code beside the binary,
+# with the binary's own sha256).  No git is needed here for it, an uncommitted
+# edit is no commit's, and a build made at another commit counts where the
+# sources are the same.  No record, or another's, refuses the refresh.
+# RESCUE_UNTESTED=1 does without both, and says so (the user's override only).
+# A staging set, and a world of BKO_WORK's (rg's), needs neither.
 #
 # Staging: RESCUE_BIN names another directory (a staging set, say, while the
 # real one must not move).  Writing the real set (BKO_WORK/rescue-bin, under
@@ -97,7 +104,7 @@ for p; do
 done
 # Production's set: COMMIT's bko-rescue passed its own tests (gate:rescue).
 if [[ $prod == yes && ${RESCUE_UNTESTED:-} == 1 ]]; then
-    echo "img-refresh-rescue: RESCUE_UNTESTED=1: ${COMMIT:0:7}'s bko-rescue goes on the next images without gate:rescue's PASS" >&2
+    echo "img-refresh-rescue: RESCUE_UNTESTED=1: ${COMMIT:0:7}'s bko-rescue goes on the next images without gate:rescue's PASS, and unchecked that these builds are ${COMMIT:0:7}'s" >&2
 elif [[ $prod == yes ]]; then
     pass=${RESCUE_PASS:-}
     if [[ -z $pass ]]; then
@@ -105,9 +112,20 @@ elif [[ $prod == yes ]]; then
         pass=$("$ask" "$COMMIT") ||
             die "no gate:rescue PASS for ${COMMIT:0:7}'s bko-rescue (above): run t2 GateTest2 rescue at that commit; on a build host, give what 'testvm/test2/gate/rescue-pass $COMMIT' prints on the controller as RESCUE_PASS"
     fi
-    [[ $pass =~ ^$COMMIT:([a-z0-9-]+-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8})$ ]] ||
-        die "RESCUE_PASS is no PASS for ${COMMIT:0:7}: '${pass:0:120}' (testvm/test2/gate/rescue-pass $COMMIT prints COMMIT:ROW)"
+    [[ $pass =~ ^$COMMIT:([a-z0-9-]+-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}):([0-9a-f]{64})$ ]] ||
+        die "RESCUE_PASS is no PASS for ${COMMIT:0:7}: '${pass:0:160}' (testvm/test2/gate/rescue-pass $COMMIT prints COMMIT:ROW:CODE)"
+    code=${BASH_REMATCH[2]}
     echo "gate:rescue: PASS for ${COMMIT:0:7}'s bko-rescue, row ${BASH_REMATCH[1]}"
+    # Each build is of those sources, by what build-holt.sh recorded beside it.
+    for p; do
+        f=$SRC/$p/bko-rescue is="" sum=""
+        again="build it from that commit's (git archive $COMMIT rescue holt/src/json.rs, unpacked into an empty HOLT_SRC, then HOLT_CRATE=rescue build-holt.sh --reserved RUN $p: docs/design/rescue-tui.md, \"The first image round after this\", step 4) and run this again"
+        [[ -f $f.code ]] || die "no $f.code, so nothing says that $f is from ${COMMIT:0:7}'s sources: $again"
+        read -r is sum <"$f.code"
+        [[ $sum == "$(sha256sum "$f" | cut -d' ' -f1)" ]] || die "$f.code is another binary's than $f, so nothing says that this one is from ${COMMIT:0:7}'s sources: $again"
+        [[ $is == "$code" ]] || die "$f was built from other sources than ${COMMIT:0:7}'s (digest ${is:0:12}, not ${code:0:12}): $again"
+    done
+    echo "built from ${COMMIT:0:7}'s sources, ${code:0:12}: $*"
 fi
 # The set's SHA256SUMS: held from here to the end (a second refresh waits), gone until rewritten.
 mkdir -p "$DST" && exec {sl}<"$DST" || die "can't open $DST"

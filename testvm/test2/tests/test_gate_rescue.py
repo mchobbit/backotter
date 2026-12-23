@@ -743,7 +743,8 @@ class RescuePass(unittest.TestCase):
                 x["c"] = ledger.row_c(x)
             world.write(os.path.join(self.d, "mac", "ledger"), host + ".jsonl", "".join(canonical(x) + "\n" for x in rows))
         r = self.tool("HEAD", "--repo", self.repo)
-        self.assertEqual((r.returncode, r.stdout), (0, f"{self.a}:{ok['id']}\n"), r.stderr)
+        code = keys.rescue_code(keys.GitSource(self.repo, self.a, scope=("rescue", "holt")))      # (what the build must have)
+        self.assertEqual((r.returncode, r.stdout), (0, f"{self.a}:{ok['id']}:{code}\n"), r.stderr)
         self.assertIn(f"gate:rescue PASS {ok['t']} on cage (tested at {self.a[:7]})", r.stderr)
         b = self.commit("rescue/src/main.rs", "fn main() { new() }\n")
         r = self.tool(b, "--repo", self.repo)
@@ -756,11 +757,12 @@ class RescuePass(unittest.TestCase):
 
 
 class RefreshAsks(unittest.TestCase):
-    """stick/img-refresh-rescue.sh writes production's set only with gate:rescue's PASS: a copy of
-    the script whose production is a directory of the test's own."""
+    """stick/img-refresh-rescue.sh writes production's set only with gate:rescue's PASS and builds of
+    COMMIT's sources: a copy of the script whose production is a directory of the test's own."""
 
-    C = "c" * 40
-    PASS = C + ":clementi-20261223T163222Z-0a1b2c3d"
+    C, CODE = "c" * 40, "e" * 64
+    ROW = C + ":clementi-20261223T163222Z-0a1b2c3d"
+    PASS = ROW + ":" + CODE
 
     def setUp(self):
         self.bash = shtools.bash()
@@ -778,7 +780,12 @@ class RefreshAsks(unittest.TestCase):
         self.src = os.path.join(self.d, "build")
         world.write(self.src, "linux/bko-rescue", "a build\n", 0o755)
         world.write(self.src, "linux/bko-rescue.abi.txt", "abi: ok: 40 facts and 12 symbols agree (X 1)\n")
+        self.record(self.CODE)
         os.makedirs(os.path.join(self.prod, "images"))
+
+    def record(self, code, binary="a build\n"):
+        """build-holt.sh's record: the BINARY it built from the sources of digest CODE."""
+        world.write(self.src, "linux/bko-rescue.code", f"{code} {keys.sha256_hex(binary)}\n")
 
     def controller(self, out="", rc=0):
         """rescue-pass beside the script, as in a checkout: it prints OUT and its reason."""
@@ -819,10 +826,30 @@ class RefreshAsks(unittest.TestCase):
         self.assertTrue(self.there())
 
     def test_a_word_for_another_commit_or_none_at_all_is_refused(self):
-        for w in ("d" * 40 + self.PASS[40:], self.C, "yes", self.PASS + " x", self.C + ":PASS"):
+        for w in ("d" * 40 + self.PASS[40:], self.C, "yes", self.PASS + " x", self.C + ":PASS", self.ROW, self.ROW + ":" + self.C):
             self.refused(self.run_it(RESCUE_PASS=w), "RESCUE_PASS is no PASS for ccccccc")
         self.controller(out="d" * 40 + self.PASS[40:])
         self.refused(self.run_it(), "RESCUE_PASS is no PASS for ccccccc")
+
+    def test_a_build_of_other_sources_is_refused(self):
+        """The builds of 2026-12-16 still lay on every host: COMMIT is the caller's word for what lies there."""
+        self.controller(out=self.PASS)
+        self.record("a" * 64)
+        r = self.run_it()
+        self.refused(r, "was built from other sources than ccccccc's (digest aaaaaaaaaaaa, not eeeeeeeeeeee)")
+        self.assertIn(f"git archive {self.C} rescue holt/src/json.rs", r.stderr)          # what to run
+        self.assertIn("HOLT_CRATE=rescue build-holt.sh --reserved RUN linux", r.stderr)
+        self.record(self.CODE, "the build before\n")       # a binary put there without its record
+        self.refused(self.run_it(), "linux/bko-rescue.code is another binary's than")
+        for text in ("", "\n", self.CODE + "\n"):
+            world.write(self.src, "linux/bko-rescue.code", text)
+            self.refused(self.run_it(), "nothing says that this one is from ccccccc's sources")
+        os.remove(os.path.join(self.src, "linux", "bko-rescue.code"))
+        self.refused(self.run_it(RESCUE_PASS=self.PASS), "no " + os.path.join(self.src, "linux/bko-rescue.code"))
+        self.record(self.CODE)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("built from ccccccc's sources, eeeeeeeeeeee: linux", r.stdout)
 
     def test_the_override_is_said(self):
         for v in ("", "0", "yes"):
@@ -831,10 +858,15 @@ class RefreshAsks(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("RESCUE_UNTESTED=1: ccccccc's bko-rescue goes on the next images without gate:rescue's PASS", r.stderr)
         self.assertTrue(self.there())
+        os.remove(os.path.join(self.src, "linux", "bko-rescue.code"))      # the build isn't asked about either
+        r = self.run_it(RESCUE_UNTESTED="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("unchecked that these builds are ccccccc's", r.stderr)
 
     def test_a_staging_set_and_a_world_need_none(self):
         stage, w = os.path.join(self.d, "stage"), os.path.join(self.d, "rg-1")
         os.makedirs(os.path.join(w, "images"))
+        os.remove(os.path.join(self.src, "linux", "bko-rescue.code"))
         for env, d in (({"RESCUE_BIN": stage}, stage), ({"BKO_WORK": w}, os.path.join(w, "rescue-bin"))):
             r = self.run_it(**env)
             self.assertEqual(r.returncode, 0, r.stderr)

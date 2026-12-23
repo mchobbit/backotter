@@ -627,6 +627,24 @@ def holt_code(src):
     return sha256_hex("".join(f"{p}\t{src.sha256(p)}\n" for p in holt_code_paths(src.files())))
 
 
+# --- bko-rescue's ---
+
+RESCUE_SCOPE = ("rescue", "holt/src/json.rs")       # what build-holt.sh's HOLT_CRATE=rescue copies
+
+
+def rescue_code_paths(paths):
+    """The paths bko-rescue is built from: rescue/** less its target directories, tests/, abi/ (the header
+    test), *.md and .gitignore, and the file of holt/ it compiles in."""
+    return sorted(p for p in paths if p == RESCUE_SCOPE[1] or p.startswith("rescue/") and not p.startswith(
+        ("rescue/target/", "rescue/target-", "rescue/tests/", "rescue/abi/")) and not p.endswith((".md", "/.gitignore")))
+
+
+def rescue_code(src):
+    """The digest of bko-rescue's sources, made as CODE is.  build-holt.sh records it of the tree it built,
+    gate/rescue-pass prints a commit's, and img-refresh-rescue.sh wants the two the same."""
+    return sha256_hex("".join(f"{p}\t{src.sha256(p)}\n" for p in rescue_code_paths(src.files())))
+
+
 # --- inputs ------------------------------------------------------------------------------
 
 class Resolved:

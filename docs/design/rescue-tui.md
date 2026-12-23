@@ -860,7 +860,15 @@ boot tests on every image (BIOS and UEFI).
   committed PASS, with every file the layer is keyed on as at COMMIT:
   `RESCUE_PASS`, the word `testvm/test2/gate/rescue-pass COMMIT` prints on
   the controller (step 4 below); `RESCUE_UNTESTED=1` does without, the
-  user's override only.
+  user's override only.  Since 2026-12-24 the builds must be COMMIT's too
+  (`COMMIT` was the caller's word, and an old build lies on most hosts):
+  build-holt.sh records beside each binary, in `bko-rescue.code`, the digest
+  of the sources it was built from, taken of the tree itself, and
+  `RESCUE_PASS` carries that of COMMIT's (`t2lib/keys.py`'s `rescue_code`:
+  rescue/ less tests/, abi/ and the documents, and holt/src/json.rs).  The
+  script needs no git to compare them, an uncommitted edit matches no commit,
+  and a build made at another commit counts where the sources are the same.
+  No record, or another's, refuses the refresh and says what to build.
 - Every image build takes bko-rescue when the set has the platform, and
   warns when it hasn't (`make-img-bsd.sh`, `build-backotter-layer.sh` with
   the ELF-machine check and `bko-rescue --version` in the chroot, each
@@ -996,12 +1004,12 @@ the console is still the old menu, and RT13's launchers stay unbuilt.
   reads `$(dirname BKO_HOLT_BIN)/rescue-bin`).  That set is Bigfoot's own
   and touches no amd64 builder.  Carrying linux-arm64 in the farm's set
   instead (as holt-bin's `linux-arm64/` would be, the user's promotion) is
-  more: copy the binary and its `bko-rescue.abi.txt` into an amd64 build
-  host's `/bkoscratch/rescue-build/bin/linux-arm64/`, ask for gate:rescue's
-  PASS on the controller (`testvm/test2/gate/rescue-pass COMMIT` prints it as
-  one word), run `RESCUE_PASS=WORD img-refresh-rescue.sh COMMIT linux-arm64`
-  on that host (without the word it refuses there: a build host has no
-  ledger; it rewrites that rescue-bin's `SHA256SUMS`), then
+  more: copy the binary, its `bko-rescue.abi.txt` and its `bko-rescue.code`
+  into an amd64 build host's `/bkoscratch/rescue-build/bin/linux-arm64/`, ask
+  for gate:rescue's PASS on the controller (`testvm/test2/gate/rescue-pass
+  COMMIT` prints it as one word), run `RESCUE_PASS=WORD img-refresh-rescue.sh
+  COMMIT linux-arm64` on that host (without the word it refuses there: a build
+  host has no ledger; it rewrites that rescue-bin's `SHA256SUMS`), then
   `promote-bins.sh --from THAT --sets rescue-bin all`, or the next round
   refuses the builders' differing sets (C1, C7).
 
@@ -1071,11 +1079,12 @@ other command put there.  rescue-pass runs on the controller, which has
 the commit's git and t2's merged ledger; N has neither, so its answer goes
 along.
 
-The old builds in `/bkoscratch/rescue-build/bin` (2026-11-24, each with an
-"abi: ok" file) are why step 4 clears each platform's before its build:
-img-refresh-rescue.sh checks only that the file is there and passed its
-header test, so a build that failed or hung would otherwise ship the old
-binary under C.  linux-arm64 isn't needed for the round, which builds the
+The old builds in `/bkoscratch/rescue-build/bin` (each with an "abi: ok"
+file) are why step 4 clears each platform's before its build: until
+2026-12-24 img-refresh-rescue.sh checked only that the file is there and
+passed its header test, so a build that failed or hung would have shipped the
+old binary under C.  Now it also refuses a build whose recorded sources
+aren't C's.  linux-arm64 isn't needed for the round, which builds the
 seven.  `img_round.py plan` then sees the same holt-bin and rescue-bin on
 every builder and plans a full build of every platform.
 
@@ -3708,9 +3717,10 @@ two (rescue-bin's bko-rescue is the pin's too until the next refresh):
   the one of 2026-12-17, Haiku's restart (602cbef61, half of it bko-rescue's)
   could only FAIL, and a FAIL counts against the published image.  So while
   rescue-bin is behind holt/, as it is between image rounds, the cells are
-  not runnable (`refresh rescue-bin first`, with the command): HoltTest2 runs
-  the rest and neither fails nor stops for them, and a note in its plan and
-  report names them.  So too with holt/ uncommitted and with `--holt-bin`.
+  not runnable (`refresh rescue-bin first`, with the build and the command):
+  HoltTest2 runs the rest and neither fails nor stops for them, and a note in
+  its plan and report names them.  So too with holt/ uncommitted and with
+  `--holt-bin`.
 - The launcher and bko-store are the checkout's, as the next image's;
   rustic-bko is the pinned image's.
 - The row (rows_holt.py) has both sha256s as the image gave them once they

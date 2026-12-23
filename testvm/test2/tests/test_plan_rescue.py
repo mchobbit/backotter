@@ -174,7 +174,9 @@ class RescuePair(T.WorldCase):
         for rows in ((), self.r_holt):          # (with no PASS yet, and with one of the pair before)
             p = self.w.plan("HoltTest2 plan", rows, facts=self.w.facts(rescue_commit=self.base))
             self.assertEqual(self.cells(p), {"not-runnable"})
-            self.assertIn(f"refresh rescue-bin first (stick/img-refresh-rescue.sh {head})", self.why(p))
+            # (the build too: img-refresh-rescue.sh alone copies whatever build lies on the host)
+            self.assertIn(f"refresh rescue-bin first (build bko-rescue from {head}, build-holt.sh with HOLT_CRATE=rescue, then "
+                          f"stick/img-refresh-rescue.sh {head}: docs/design/rescue-tui.md", self.why(p))
             self.assertIn(f"its bko-rescue is {self.base[:9]}'s, this bko-holt {head[:9]}'s", self.why(p))
             # the others run as beside a rescue-bin that keeps up, and the run neither fails nor stops for these
             up = self.w.plan("HoltTest2 plan", rows)

@@ -27,7 +27,7 @@ export RT_TMP=$W/rt; mkdir -p $RT_TMP
 . $ST/rt-common.sh
 
 ck() {  # NEED STATUS DETAIL
-    [[ $1 =~ $FILTER ]] || return 0
+    [[ $1 == harness || $1 =~ $FILTER ]] || return 0
     printf 'CK\t%s\t%s\t%s\n' "$1" "$2" "${3//$'\t'/ }"
 }
 log() { echo "--- $*"; }
@@ -253,12 +253,36 @@ need_of() {
 ALLNEEDS=("contents, types, sizes" "modes incl. setuid/setgid/sticky" "numeric ownership incl. ids with no name"
     "mtimes (ns) of files, dirs, symlinks" "atimes (ns) of files, dirs, symlinks" "symlinks" "device nodes incl. rdev 0"
     "hard links" "Linux inode flags" "sparse files" "non-UTF-8 names, deep and empty dirs" "FIFOs")
+# fsmeta.py's results count only when it ended well, and only this step's: the
+# file it writes goes first, so that a recorder or comparison that dies leaves
+# none, never an earlier direction's to be judged as this one's.
+record() {  # WHAT TREE OUT.json [--skip PATH]...
+    local out=$3 said rc
+    rm -f "$out"
+    said=$(python3 $ST/fsmeta.py record "${@:2}" 2>&1); rc=$?
+    echo "$said"
+    [[ $rc == 0 ]] && return
+    rm -f "$out"    # a killed one's part of a record
+    ck harness FAIL "$1: fsmeta.py record ended with $rc: ${said##*$'\n'}"
+}
+compare() {  # BEFORE.json AFTER.json OUT.txt [--json OUT.json]: 0 identical, 1 differences, 2 neither (OUT.txt says why)
+    local out=$3 rc
+    rm -f "$out" ${5:+"$5"}
+    python3 $ST/fsmeta.py compare "$1" "$2" "${@:4}" >"$out" 2>"$out.err"; rc=$?
+    # (A Python that dies exits 1 too, with no difference said.)
+    if [[ $rc == 0 ]] && grep -q '^identical: [1-9]' "$out"; then return 0; fi
+    if [[ $rc == 1 && -s $out ]]; then return 1; fi
+    cat "$out.err"
+    echo "no comparison: fsmeta.py compare ended with $rc: $(tail -n 1 "$out.err")" >"$out"
+    return 2
+}
 # judge a fsmeta comparison: per need, PASS or FAIL; the socket's absence expected.
 judge() {  # FS LABEL BEFORE AFTER
-    local fs=$1 label=$2 out kind n bad=""
-    out=$(python3 $ST/fsmeta.py compare "$3" "$4" --json $W/cmp.json 2>&1)
-    echo "$out" | sed 's/^/    /'
-    python3 - $W/cmp.json "$fs" "$label" <<'PY' >$W/judge.txt
+    local fs=$1 label=$2 rc kind n bad=""
+    compare "$3" "$4" $W/cmp.txt --json $W/cmp.json; rc=$?
+    sed 's/^/    /' $W/cmp.txt
+    [[ $rc != 2 ]] || { ck harness FAIL "$fs $label: $(<$W/cmp.txt)"; return 1; }
+    python3 - $W/cmp.json "$fs" "$label" <<'PY' >$W/judge.txt || { ck harness FAIL "$fs $label: can't read the comparison's cmp.json"; return 1; }
 import json, sys
 d = json.load(open(sys.argv[1]))["differences"]
 for k, v in d.items():
@@ -313,6 +337,7 @@ for n in names:
 PY
 }
 nodot() {  # IN.json OUT.json: a fsmeta.py record without "." (the restore target itself)
+    rm -f "$2"
     python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); d.pop(".", None); json.dump(d, open(sys.argv[2], "w"))' "$1" "$2"
 }
 
@@ -340,7 +365,7 @@ run_fs() {  # FSTYPE
     # same source (under strictatime the first tool's readlink(2) would move
     # the symlinks' atimes before the second looks; mx25: harness fix).
     sync -f $P; mount -o remount,noatime $S
-    python3 $ST/fsmeta.py record $P $W/before-$fs.json
+    record "$fs source" $P $W/before-$fs.json
     rm -rf $W/repos/*
     declare -A bfail=()
     for b in restic rustic; do
@@ -355,8 +380,8 @@ run_fs() {  # FSTYPE
     for b in restic rustic; do backup $b $W/repos/$b-at $P >/dev/null 2>&1; done
     rm -rf $W/repos/restic-at $W/repos/rustic-at
     mount -o remount,noatime $S
-    python3 $ST/fsmeta.py record $P $W/after-backup-$fs.json
-    if python3 $ST/fsmeta.py compare $W/before-$fs.json $W/after-backup-$fs.json >$W/atime.txt; then
+    record "$fs source after its backups" $P $W/after-backup-$fs.json
+    if compare $W/before-$fs.json $W/after-backup-$fs.json $W/atime.txt; then
         ck "backup leaves the source unchanged (atimes)" PASS "$fs, strictatime source"
     elif ! grep -v '^atime (symlinks)' $W/atime.txt | grep -q .; then
         ck "backup leaves the source unchanged (atimes)" LIMIT "$fs: readlink(2) moves a symlink's atime (no O_NOATIME for it): $(tr '\n' ' ' <$W/atime.txt | head -c 200)"
@@ -412,7 +437,7 @@ run_fs() {  # FSTYPE
         sed 's/^/    /' $W/restore.log | grep -v '^    \[INFO\]' | head -15
         [[ $rc == 0 ]] && ck "restore exits 0" PASS "$fs $lab" || ck "restore exits 0" FAIL "$fs $lab exit $rc: $(grep -iv info $W/restore.log | head -3 | tr '\n' ' ')"
         mount -o remount,noatime $D
-        python3 $ST/fsmeta.py record $D $W/after-$fs.json --skip .nilfs --skip lost+found
+        record "$fs $lab" $D $W/after-$fs.json --skip .nilfs --skip lost+found
         log "compare $fs $lab"
         if [[ -z $held ]]; then judge $fs "$lab" $W/before-$fs.json $W/after-$fs.json
         else
@@ -442,13 +467,14 @@ run_fs() {  # FSTYPE
         else ck ". kept as it was by the restore over an existing tree (not a fresh target, as stock)" FAIL "$fs $lab: $(tr '\n' ' ' <$W/dot.txt | head -c 300)"; fi
         sed 's/^/    over .: /' $W/dot.txt
         mount -o remount,noatime $D
-        python3 $ST/fsmeta.py record $D $W/after2-$fs.json --skip .nilfs --skip lost+found
+        record "$fs $lab over" $D $W/after2-$fs.json --skip .nilfs --skip lost+found
         ls -li $D/hardlink-a $D/hardlink-b $D/sub/hardlink-c | sed "s/^/    over links: /"; head -c 40 $D/hardlink-a | od -c | head -2 | sed "s/^/    over hardlink-a: /"
         # Against the source, all but "." (checked above).
         nodot $W/before-$fs.json $W/before-nodot.json; nodot $W/after2-$fs.json $W/after2-nodot.json
-        python3 $ST/fsmeta.py compare $W/before-nodot.json $W/after2-nodot.json >$W/over.txt; sed 's/^/    over: /' $W/over.txt
+        compare $W/before-nodot.json $W/after2-nodot.json $W/over.txt; sed 's/^/    over: /' $W/over.txt
         local overbad hl; overbad=$(grep -v '^missing *1 *e.g. .socket.$' $W/over.txt | grep -v '^identical' | grep -v "^extra *1 *e.g. '.nilfs'$")
-        hl=$(echo "$overbad" | grep -E "^(content|mtime|atime|hard links) .*hardlink-" ); overbad=$(echo "$overbad" | grep -vE "^(content|mtime|atime|hard links) .*hardlink-")
+        # (No comparison fails both needs.)
+        hl=$(echo "$overbad" | grep -E "^(content|mtime|atime|hard links) .*hardlink-|^no comparison: "); overbad=$(echo "$overbad" | grep -vE "^(content|mtime|atime|hard links) .*hardlink-")
         [[ -z $hl ]] && ck "restore over a changed tree (a hard-linked file changed)" PASS "$fs $lab" ||
             ck "restore over a changed tree (a hard-linked file changed)" FAIL "$fs $lab: $(echo $hl) ($(ls -li $D/hardlink-a | cut -d' ' -f1-6)); restorer output: $(grep -v INFO $W/restore2.log | grep -i summary | head -1)"
         if [[ $rc == 0 && -z $overbad ]]; then ck "restore over existing immutable/append-only files" PASS "$fs $lab"
@@ -465,7 +491,7 @@ run_fs() {  # FSTYPE
     pyx set $U/f user.mine 6d696e65 2>/dev/null
     touch -d '2004-04-04 04:04:04.4' $U/f $U/d/e; chown -R $uid:$uid $U $N; chmod 0755 $N; touch -d '2004-04-04' $U/d
     unmount_of dst; mkfs_of $fs dst; chown $uid:$uid $D; rm -rf $N/*
-    mount -o remount,noatime $S; python3 $ST/fsmeta.py record $U $W/nr-before.json
+    mount -o remount,noatime $S; record "$fs non-root source" $U $W/nr-before.json
     local nrok=1 nrd=""
     for t in restic rustic; do
         rm -rf $D/$t
@@ -475,8 +501,8 @@ run_fs() {  # FSTYPE
             else $NRRUSTIC --no-progress --no-cache -r $N/$t init >/dev/null; $NRRUSTIC --no-progress --no-cache -r $N/$t backup --set-atime yes $U >/dev/null; $NRRUSTIC --no-progress --no-cache -r $N/$t restore --numeric-id latest:$U $D/$t; fi
         " >$W/nr-$t.log 2>&1; then
             mount -o remount,noatime $D
-            python3 $ST/fsmeta.py record $D/$t $W/nr-after.json --skip .nilfs --skip lost+found
-            if ! python3 $ST/fsmeta.py compare $W/nr-before.json $W/nr-after.json >$W/nr.txt; then
+            record "$fs non-root $t" $D/$t $W/nr-after.json --skip .nilfs --skip lost+found
+            if ! compare $W/nr-before.json $W/nr-after.json $W/nr.txt; then
                 # The restore's own top directory is new: its times may differ.
                 grep -v '^identical' $W/nr.txt | sed 's/^/    /'
                 if grep -qvE "^(mtime \(dirs\)|atime \(dirs\)) +1 +e\.g\. '\.'$" $W/nr.txt; then nrok=0; nrd+="$t: $(tr '\n' ' ' <$W/nr.txt | head -c 250); "; fi

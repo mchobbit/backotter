@@ -105,9 +105,23 @@ restore() {  # TOOL REPO DST
     if [[ $1 == restic ]]; then "$RESTIC" -r $2 restore latest --target $3 -q
     else "$RUSTIC" --no-progress --no-cache -r $2 restore --numeric-id latest $3 >/dev/null; fi
 }
+# Is the tree at DIR as backed up?  If not, cmp.txt has the differences, or why
+# there is no comparison.  Only a record made now counts: after.json goes first,
+# so that a recorder that dies leaves none, never the last tree's in its place.
+as_backed_up() {  # DIR
+    local said rc
+    rm -f $SCR/after.json
+    said=$(python3 "$C/fsmeta.py" record $1 $SCR/after.json 2>&1); rc=$?
+    echo "$said"
+    [[ $rc == 0 ]] || { echo "no comparison: fsmeta.py record ended with $rc: ${said##*$'\n'}" >$SCR/cmp.txt; return 1; }
+    python3 "$C/fsmeta.py" compare $SCR/before.json $SCR/after.json >$SCR/cmp.txt; rc=$?
+    [[ $rc == 0 ]] && grep -q '^identical: [1-9]' $SCR/cmp.txt && return 0
+    # (A Python that dies exits 1 too, with no difference said.)
+    [[ $rc == 1 && -s $SCR/cmp.txt ]] || echo "no comparison: fsmeta.py compare ended with $rc" >$SCR/cmp.txt
+    return 1
+}
 cmp_tree() {  # LABEL DIR
-    python3 "$C/fsmeta.py" record $2$S $SCR/after.json
-    if python3 "$C/fsmeta.py" compare $SCR/before.json $SCR/after.json >$SCR/cmp.txt; then
+    if as_backed_up $2$S; then
         ck "metadata round trip (contents, types, modes, owners incl. uid 1007 with no name, mtimes/atimes incl. 0 from Genode-written inodes, mode 0777 files)" PASS "$1"
     else ck "metadata round trip (contents, types, modes, owners incl. uid 1007 with no name, mtimes/atimes incl. 0 from Genode-written inodes, mode 0777 files)" FAIL "$1: $(head -c 400 $SCR/cmp.txt | tr '\n' ' ')"; cat $SCR/cmp.txt; fi
 }
@@ -125,8 +139,7 @@ for t in restic rustic; do
     chmod 600 $T/boot/bender; touch $T/depot; chown 0:0 $T/boot
     restore $t $SCR/repos/$t $SCR/${t}2${t}; rc=$?
     [[ $rc == 0 ]] && ck "restore over an existing changed tree" PASS "$t exit 0" || ck "restore over an existing changed tree" FAIL "$t exit $rc"
-    python3 "$C/fsmeta.py" record $T $SCR/after.json
-    python3 "$C/fsmeta.py" compare $SCR/before.json $SCR/after.json >$SCR/cmp.txt &&
+    as_backed_up $T &&
         ck "restore over an existing changed tree" PASS "$t: tree as backed up" ||
         { ck "restore over an existing changed tree" FAIL "$t: $(head -c 300 $SCR/cmp.txt | tr '\n' ' ')"; cat $SCR/cmp.txt; }
 done

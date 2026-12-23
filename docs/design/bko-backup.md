@@ -712,7 +712,11 @@ on a local store, to `logs/<UTC stamp>/` beside the repository.
      said in every result.  One of whose internal disks some are recorded
      and some aren't (a pool, btrfs or md array grown onto a new disk) is
      refused, left out or not; a removable or USB disk of one whose others
-     are recorded is said: a restore can't make it without that disk.
+     are recorded is said: a restore can't make it without that disk.  A
+     file system on a ZFS volume is on the disks of the volume's pool, and
+     one on no disk of the machine (a network block device, nbd) is said to
+     be in no backup (QA 43); one in a file (a loop device) or in memory
+     isn't said.
    Said in every result, and in setup, but refusing no run, as the files
    are worth saving all the same: the dump's `warnings`, and what load
    would refuse in the layout (above; setup stops on it), as "a restore

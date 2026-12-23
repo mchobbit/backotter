@@ -12,7 +12,8 @@
 //! the tool's own mounts are never judged; nor are file systems with no
 //! block device (network ones).  A mounted file system on a removable disk
 //! isn't judged either, but said: not in the backup, or, when its other
-//! disks are recorded, that a restore can't make it without that one.
+//! disks are recorded, that a restore can't make it without that one.  So
+//! is one on no disk of the machine (a network block device, nbd).
 //!
 //! Pure: the machine's facts are gathered by `facts.rs`.
 
@@ -58,6 +59,9 @@ pub struct Facts {
     pub resolve: BTreeMap<String, String>,
     /// Each block device's whole disks, through partitions and stacks.
     pub disks_of: BTreeMap<String, Vec<String>>,
+    /// The block devices on none of the machine's disks, though not on a
+    /// file or in memory: a network block device (nbd).
+    pub elsewhere: BTreeSet<String>,
     /// Every whole disk, in use or not.
     pub disks: BTreeMap<String, Disk>,
     /// A block device's file system UUID.
@@ -183,11 +187,12 @@ impl Judge<'_> {
         }
         let disks = self.facts.disks_under(devs);
         let part = disks.iter().any(|d| self.recorded.contains(d));
+        let elsewhere = disks.is_empty() && devs.iter().any(|d| self.facts.elsewhere.contains(d));
         let disks: Vec<&String> = disks
             .iter()
             .filter(|d| !self.recorded.contains(*d))
             .collect();
-        if disks.is_empty() {
+        if disks.is_empty() && !elsewhere {
             return;
         }
         let inner: Vec<&String> = disks.iter().copied().filter(|d| self.internal(d)).collect();
@@ -201,6 +206,12 @@ impl Judge<'_> {
             _ => (what.to_string(), devs.join(",")),
         };
         if !self.judged.insert(key) {
+            return;
+        }
+        if elsewhere {
+            self.said.push(format!(
+                "{what} is on no disk of this machine: not in the backup"
+            ));
             return;
         }
         if inner.is_empty() {

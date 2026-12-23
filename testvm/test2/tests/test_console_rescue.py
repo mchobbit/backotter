@@ -9,19 +9,22 @@ import contextlib
 import importlib.util
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from pathlib import Path
 from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.dirname(HERE))
 import test_console_launcher as L  # noqa: E402  (its consoles, shells and pty bridge)
-from t2lib import img  # noqa: E402
+import test_ht1_cmp  # noqa: E402
+from t2lib import img, rows_holt  # noqa: E402
 
 WT = L.WT
 
@@ -398,6 +401,48 @@ class ImgBoot(Guests):
         seen, err = self.run_img_boot(("menu", OLD), ("rescue", KEYS), ("menu", FAILED))
         self.assertEqual(seen, ["sshd"] * 3, err)
         self.assertNotIn("FAIL", err)
+
+
+class Ht1(unittest.TestCase):
+    """ht1.sh's phase_rebuild over a rescuer that never answers SSH: once img-boot.py has said
+    console-rescue FAIL, it waits no more and says that line; its own lines, in bash."""
+
+    HT1 = Path(WT, "testvm", "holttest1d", "ht1.sh")
+    WHY = "img-boot: console-rescue FAIL: only the console's fallback menu came up; no sshd started"
+
+    def rebuild(self, *said):
+        """(report, seconds waited): SAID[i] is img-boot.py's I'th line, one a second."""
+        text = self.HT1.read_text()
+        at = text.index('    vm_wait "$rkey"', text.index("\nphase_rebuild() {"))
+        lines = text[at:text.index("\n    fi\n", at) + 1]
+        with tempfile.TemporaryDirectory() as d:
+            for x in ("logs", "said"):
+                os.mkdir(os.path.join(d, x))
+            for i, x in enumerate(said, 1):
+                Path(d, "said", str(i)).write_text(x + "\n")
+            script = (f"R={d} rkey=k n=0\n" + r"""set -uo pipefail
+                sshk() { return 255; }
+                sleep() { n=$((n + 1)); SECONDS=$((SECONDS + 1)); cat "$R/said/$n" >> "$R/logs/rescuer-serial.log.vm-run" 2>/dev/null; }
+                bad() { echo "FAIL $*"; }; vm_down() { echo down; }; ht_qemus() { sleep 0; echo 999999999; }
+                """ + test_ht1_cmp.function(self.HT1, "vm_wait") + "".join(re.findall(r"(?m)^img_dead\(\) .*\n", text))
+                      + "up() {\n" + lines + "echo up; }\nup; echo \"waited $n\"\n")
+            r = subprocess.run([L.BASH or "bash", "-c", script], capture_output=True, text=True, timeout=300)
+            self.assertEqual(r.stderr, "")
+            *report, waited = r.stdout.splitlines()
+            return report, int(waited.split()[1])
+
+    def test_says_why_and_waits_no_more(self):
+        report, waited = self.rebuild("note: a nudge", self.WHY)
+        self.assertEqual(report, [f"FAIL rescuer boots: {self.WHY}", "down"])
+        self.assertLess(waited, 10)
+        self.assertEqual(rows_holt.need_of(report[0][5:]), "rescuer")
+
+    def test_another_silent_rescuer_gets_the_whole_wait(self):
+        report, waited = self.rebuild("note: console-rescue not checked: from before RT13")
+        self.assertEqual(report, ["FAIL rescuer boots", "down"])
+        self.assertGreater(waited, 250)
+        self.assertEqual(rows_holt.need_of("rescuer boots"), "rescuer")
+        self.assertEqual(rows_holt.need_of("rescuer boots for the mtree comparison"), "verify-mount")
 
 
 class KeyLogin(Guests):

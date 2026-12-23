@@ -1290,10 +1290,19 @@ vm_up() { # IMAGE LOG [vm-run options...] [-- QEMU_ARGS...]
 # (The waits below ask every second, for at least as long as they gave when
 # they asked every 5 s: a guest up in 11 s was seen at 15 then, about 2.5 s
 # lost a boot, and as much a shutdown.)
-vm_wait() { local key=$1 end=$((SECONDS + 600))
-    while ((SECONDS < end)); do TMO=8 sshk "$key" true 2>/dev/null && return 0; sleep 1; done
+# (LOG: a rescue image's console log; once img_dead says why it will never
+# answer, there is nothing to wait for.)
+vm_wait() { local key=$1 log=${2:-} end=$((SECONDS + 600))   # KEY [LOG]
+    while ((SECONDS < end)); do
+        TMO=8 sshk "$key" true 2>/dev/null && return 0
+        [[ -z $log || -z $(img_dead "$log") ]] || return 1
+        sleep 1
+    done
     return 1
 }
+# img_dead LOG: img-boot.py's line when bko-rescue's screen never came up on
+# the image's console: it starts no sshd then.  Nothing for another rescuer.
+img_dead() { grep -a '^img-boot: console-rescue FAIL: ' "$1.vm-run" 2>/dev/null | head -n 1; }
 # What PORT (QEMU's forward of the guest's port 22) says once vm_wait gave
 # up, while the VM is still up: one line for a FAIL.  A connection QEMU closes
 # at once is no guest listening; one that stays silent is a guest (or its
@@ -4680,7 +4689,12 @@ phase_rebuild() {
     fi
     IMG_BOOT=${IMG_PLAT:-} vm_up "$R/rescuer.qcow2" "$R/logs/rescuer-serial.log" "${rfw[@]}" "${rblk[@]}" "${rser[@]}" --memory 3072 "${disks[@]}" -- "${RKARGS[@]}" \
         -virtfs "local,path=$S,mount_tag=bkoshare,security_model=none,readonly=on${BS2_VIRTFS_MORE:-}"
-    vm_wait "$rkey" || { bad "rescuer boots"; vm_down "$rkey"; return; }
+    vm_wait "$rkey" "$R/logs/rescuer-serial.log" ||
+        { local why; why=$(img_dead "$R/logs/rescuer-serial.log"); bad "rescuer boots${why:+: $why}"
+          # (No sshd to power it off by: vm_down would wait 180 s for that.)
+          # shellcheck disable=SC2046  # PIDs
+          [[ -z $why ]] || kill $(ht_qemus "$R") 2>/dev/null
+          vm_down "$rkey"; return; }
     fi
     if [[ $VARIANT == img ]]; then
         # (After QEMU opened the image: the pin unchanged now means the

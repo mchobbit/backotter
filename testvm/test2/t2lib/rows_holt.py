@@ -234,7 +234,7 @@ NEEDS = [
     (r"(the source mounted read-only|mount the source|the mount script|the source's pool \S+ imported)", "backup-mount"),
     (r"rustic-bko backup", "backup"),
     (r"(fsmeta record of the source|the listing of the source's files)", "source-record"),
-    (r"(rescuer up|rescuer boots$|rescuer setup|the rescuer's restart|no rescuer with the backup)", "rescuer"),
+    (r"(rescuer up|rescuer boots($|: )|rescuer setup|the rescuer's restart|no rescuer with the backup)", "rescuer"),
     (r"load refuse-nomap", "refuse-nomap"),
     (r"load refuse-root", "refuse-root"),
     (r"load refuse-decoy", "refuse-decoy"),

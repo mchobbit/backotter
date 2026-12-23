@@ -87,8 +87,8 @@ pub struct Dev {
     /// The ZFS volume it is, or is a partition of.
     pub volume: Option<String>,
     /// What it is open on, by kernel name, and is gone without: what it is a
-    /// holder of, a partition of one (`md0p1`) too; a ZFS volume, its pool's
-    /// devices.  Empty for a disk and its partitions.
+    /// holder of; a partition (`md0p1`), the array or volume it is of; a ZFS
+    /// volume, its pool's devices.  Empty for a disk and its partitions.
     pub on: Vec<String>,
     /// The other devices of the imported ZFS pool or the open LVM group it
     /// is in.
@@ -96,6 +96,9 @@ pub struct Dev {
     /// No setup from before `Config::asked_all` knew of it: a partition of an
     /// md array or a device-mapper device.
     pub unasked: bool,
+    /// An array of firmware RAID (Intel's, DDF), or their container, which
+    /// load can't make.
+    pub firmware: bool,
 }
 
 impl Dev {
@@ -128,8 +131,11 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
     let pools = label_pools(layout);
     let units = units(layout, &pools);
     let all = each(layout);
+    let disks = layout.arr_at(&["storage", "disks"]);
     let one = |(d, whole): &(&Value, &Value)| -> Option<Dev> {
         let volume = zfs_volume(whole);
+        let is = |x: &Value| std::ptr::eq(x, *whole);
+        let unasked = !is(d) && !disks.iter().any(is);
         let s = |k: &[&str]| d.str_at(k).map(str::to_string);
         let l = |k: &str| -> Vec<String> {
             d.arr_at(&[k])
@@ -176,6 +182,7 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
                     .filter(|p| p.imported.as_deref() == Some(pool_of(v)))
                     .flat_map(|p| p.on.clone())
                     .collect(),
+                None if unasked => vec![whole.get_str("name")?.to_string()],
                 None => under(whole.get_str("name")?, &all),
             },
             with: units
@@ -185,8 +192,10 @@ pub fn devices(layout: &Value) -> Vec<Dev> {
                 .filter(|o| Some(**o) != d.get_str("name"))
                 .map(|o| (*o).to_string())
                 .collect(),
-            unasked: d.get_str("name") != whole.get_str("name")
-                && matches!(whole.get_str("kind"), Some("md" | "dm")),
+            unasked,
+            firmware: d
+                .str_at(&["md", "metadata_version"])
+                .is_some_and(|m| m.starts_with("external:")),
             volume,
         })
     };
@@ -210,7 +219,7 @@ fn fstab_path(layout: &Value, name: &str) -> Option<String> {
 
 /// Every device the layout describes, each with the one it is a partition
 /// of (else itself).
-fn each(layout: &Value) -> Vec<(&Value, &Value)> {
+pub(super) fn each(layout: &Value) -> Vec<(&Value, &Value)> {
     let list = |k: &str| layout.arr_at(&["storage", k]);
     let mut out = Vec::new();
     for d in ["disks", "md_arrays", "dm_devices"]
@@ -475,24 +484,28 @@ pub fn changed(devs: &[Dev], setup: &Setup<'_>, r: &mut Refusals) {
 
 /// What setup left out of DEVS, by kernel name: the devices it named, and
 /// what is open on them (a LUKS container left out closed, opened since);
-/// not one that something else needs (a container the system's own LVM
-/// group has since been given), which no restore could do without.
+/// firmware RAID, which load can't make, once all there is on it is; not one
+/// that something else needs (a container the system's own LVM group has
+/// since been given), which no restore could do without.
 pub fn left_out(devs: &[Dev], setup: &Setup<'_>) -> BTreeSet<String> {
-    let mut out: BTreeSet<String> = devs
-        .iter()
-        .filter(|d| setup.left_out_device(d))
-        .map(|d| d.name.clone())
-        .collect();
-    loop {
-        let more: Vec<String> = devs
-            .iter()
-            .filter(|d| !out.contains(&d.name) && gone_without(d, &out))
-            .map(|d| d.name.clone())
-            .collect();
-        if more.is_empty() {
-            break;
+    let named = devs.iter().filter(|d| setup.left_out_device(d));
+    let mut out = with_open(devs, named.map(|d| d.name.clone()).collect());
+    for raid in devs.iter().filter(|d| d.firmware) {
+        let of_it = with_open(devs, raid.on.iter().cloned().collect());
+        let all = with_open(devs, out.union(&of_it).cloned().collect());
+        // (What is open on it is judged by itself.)
+        let stays = |d: &Dev| {
+            d.mounted
+                || d.needed.is_some()
+                || d.fstype.is_some() && d.holders.is_empty()
+                || d.unknown.is_some() && !d.blank && way_out(d, devs).is_ok()
+        };
+        let more = |d: &&Dev| {
+            all.contains(&d.name) && !out.contains(&d.name) && !raid.on.contains(&d.name)
+        };
+        if out.intersection(&of_it).next().is_some() && !devs.iter().filter(more).any(stays) {
+            out = all;
         }
-        out.extend(more);
     }
     loop {
         let stays = |o: &&Dev| !out.contains(&o.name);
@@ -508,6 +521,21 @@ pub fn left_out(devs: &[Dev], setup: &Setup<'_>) -> BTreeSet<String> {
             return out;
         }
         out.retain(|n| !needed.contains(n));
+    }
+}
+
+/// OUT, and of DEVS what is only there while something of it is open.
+pub(super) fn with_open(devs: &[Dev], mut out: BTreeSet<String>) -> BTreeSet<String> {
+    loop {
+        let more: Vec<String> = devs
+            .iter()
+            .filter(|d| !out.contains(&d.name) && gone_without(d, &out))
+            .map(|d| d.name.clone())
+            .collect();
+        if more.is_empty() {
+            return out;
+        }
+        out.extend(more);
     }
 }
 
@@ -664,9 +692,16 @@ fn same_fs_other_device(a: &Dev, b: &Dev) -> bool {
         && matches!((&a.member, &b.member), (Some(x), Some(y)) if x != y)
 }
 
+/// Whether D is a disk of firmware RAID.
+pub(super) fn raid_member(d: &str, devs: &[Dev]) -> bool {
+    devs.iter()
+        .any(|r| r.firmware && r.on.iter().any(|o| o == d))
+}
+
 /// The entry setup leaves out what D holds by: its UUID; its partition's
 /// PARTUUID when it has none, or when a device that wouldn't be left out
-/// with it has the same one (a copy; a member of an array that runs).
+/// with it has the same one (a copy; a member of an array that runs, but
+/// for firmware RAID's: a mirror's hold what is on it).
 ///
 /// # Errors
 ///
@@ -686,6 +721,10 @@ pub(super) fn way_out(d: &Dev, devs: &[Dev]) -> Result<LeftOut, String> {
             || (d.fstype.as_deref() == Some("linux_raid_member")
                 && o.fstype == d.fstype
                 && o.holders.is_empty())
+            || devs.iter().filter(|r| r.firmware).any(|r| {
+                let of_it = |x: &Dev| x.name == r.name || r.on.contains(&x.name);
+                of_it(o) && of_it(d)
+            })
     };
     let own = |id: fn(&Dev) -> Option<&String>, with: &dyn Fn(&Dev) -> bool| {
         id(d)
@@ -805,6 +844,15 @@ pub fn filesystems(
             "mount it (in fstab, so the restored system mounts it too)",
             r,
         );
+    }
+    for d in devs {
+        let raid = left_out.contains(&d.name) && raid_member(&d.name, devs);
+        if raid && done.insert(d.name.clone()) {
+            said.push(format!(
+                "{}: left out by setup with the firmware RAID it is in, which bko-holt load can't make: a restore brings it back empty",
+                d.name
+            ));
+        }
     }
     for d in devs {
         let Some((_, what)) = CONTAINERS

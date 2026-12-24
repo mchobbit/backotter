@@ -269,7 +269,7 @@ fn find(
 
 /// Whether the filesystem of E, an entry of dump V's `storage.mounts`, is on
 /// one of the dump's disks, and not in a file there (a loop mount).
-fn on_the_disks(v: &Value, e: &Value) -> bool {
+pub(crate) fn on_the_disks(v: &Value, e: &Value) -> bool {
     // A LUKS container in a file is a mapped device on a loop device.
     fn device(v: &Value, name: &str, depth: usize) -> bool {
         let Some(d) = find_device(v, name) else {

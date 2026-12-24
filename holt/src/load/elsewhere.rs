@@ -112,7 +112,7 @@ pub(crate) struct Moved {
     /// What hid it; None: an older dump doesn't tell.
     pub by: Option<Cover>,
     /// It is told by the order or the sizes of an older dump's mounts.
-    guessed: bool,
+    pub guessed: bool,
     /// Where it was read; empty: through other mounts of its btrfs.
     read: Vec<String>,
     /// Where one of those shows it (a btrfs's top level: nowhere).
@@ -383,7 +383,7 @@ pub(super) fn in_doubt(v: &Value, i: usize) -> bool {
 /// What was mounted later than the mount at place I of ENTRIES
 /// (`storage.mounts`) over a directory above it: the first that a look-up
 /// meets, on top there.
-fn over(entries: &[Value], i: usize) -> Option<&Value> {
+pub(super) fn over(entries: &[Value], i: usize) -> Option<&Value> {
     let at = target(&entries[i]);
     let above = |x: &&Value| target(x) != "/" && target(x) != at && under_dir(at, target(x));
     let over = entries.iter().skip(i + 1).filter(above);

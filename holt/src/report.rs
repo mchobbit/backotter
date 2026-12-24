@@ -3684,7 +3684,13 @@ pub fn build_with(
         Some(_) => Value::Arr(
             fstab_noted
                 .iter()
-                .map(|(e, to, why)| with_ambiguous(e.to_json(to.as_deref()), why.as_ref()))
+                .map(|(e, to, why)| {
+                    let mut v = with_ambiguous(e.to_json(to.as_deref()), why.as_ref());
+                    if let Some(at) = e.leads_to(sys, &mountinfo) {
+                        v.put("leads_to", at);
+                    }
+                    v
+                })
                 .collect(),
         ),
         None => Value::Null,

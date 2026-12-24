@@ -447,6 +447,26 @@ impl FstabEntry {
             && only_autofs(mi, at))
         .then_some(at)
     }
+    /// Where a link at or above the mount point leads (/data to /mnt/data), if
+    /// nothing in MI is mounted at that name itself; None too where it can't be
+    /// told, or an automounter would be asked.
+    pub fn leads_to(&self, sys: &crate::sys::Sys, mi: &[Mount]) -> Option<String> {
+        let at = crate::sys::lexical_normal(&self.file);
+        let is_mounted =
+            |m: &Mount| m.target == at || m.fstype == "autofs" && below(&m.target, &at);
+        let is_auto = self.options.split(',').any(|o| o == "x-systemd.automount");
+        if !self.file.starts_with('/') || is_auto || mi.iter().any(is_mounted) {
+            return None;
+        }
+        let real = |p: &str| {
+            let real = |p: &std::path::Path| p.canonicalize().ok();
+            sys.look_within(p, None, real).flatten()
+        };
+        let to = real(&at)?;
+        let to = to.strip_prefix(real("/")?).ok()?.to_str()?;
+        let to = format!("/{to}");
+        (to != at).then_some(to)
+    }
     pub fn to_json(&self, resolves_to: Option<&str>) -> Value {
         Obj::new()
             .set("spec", self.spec.as_str())

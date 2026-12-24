@@ -84,6 +84,7 @@ use super::commands::{Builder, Cmd, safe_target_subpath};
 use super::elsewhere::skips;
 use super::landing::{Dir, Goes, Landing, There, Told};
 use super::shared::{self, glob_literal, under_dir};
+use super::{RUN_DIR, shell_quote};
 use crate::covered::{self, Seen};
 use crate::json::Value;
 use std::collections::BTreeSet;
@@ -291,12 +292,64 @@ enum Left {
 pub(crate) struct UnmountedLine {
     at: String,
     src: String,
+    /// Its device here.
+    dev: Option<String>,
     /// The subvolume, of a btrfs.
     subvol: Option<String>,
     noauto: bool,
     /// Its note as the mount stage first had it.
     note: String,
 }
+
+/// The filesystem of such a line, which the restored system mounts by itself, and
+/// has others mounted below that: the directories for them are to be on it, as a
+/// plain `mount -a` makes none.
+#[derive(Debug)]
+pub(crate) struct BareDisk {
+    pub at: String,
+    /// The device here.
+    dev: String,
+    subvol: Option<String>,
+    /// Those directories, from AT on.
+    dirs: Vec<String>,
+    /// Nothing of it is in the backup.
+    pub is_empty: bool,
+}
+
+impl BareDisk {
+    /// What `mount` gets for it, as a shell has that, before the place.
+    pub(crate) fn source(&self) -> String {
+        let subvol = self.subvol.iter();
+        let subvol: String = subvol
+            .map(|sv| format!("-o {} ", shell_quote(&format!("subvol=/{sv}"))))
+            .collect();
+        format!("{subvol}{}", shell_quote(&self.dev))
+    }
+
+    /// The step that makes the directories.
+    pub(crate) fn make_dirs(&self) -> Cmd {
+        let subvol = self.subvol.iter();
+        let options: String = subvol.map(|sv| format!("subvol=/{sv}")).collect();
+        let options = if options.is_empty() {
+            "defaults"
+        } else {
+            &options
+        };
+        let mut args = vec![&self.dev[..], options];
+        args.extend(self.dirs.iter().map(String::as_str));
+        Cmd::script(MAKE_DIRS, &[&[RUN_DIR][..], &args].concat()).why(format!(
+            "fstab's {}, which isn't mounted for the restore: the mount points on it, of what the restored system mounts below it",
+            self.at
+        ))
+    }
+}
+
+/// The script of `BareDisk::make_dirs`: $1 RUN_DIR, $2 the device, $3 its options;
+/// then the directories.
+const MAKE_DIRS: &str = r#"m=$1/bare; mkdir -p "$m" && mount -o "$3" "$2" "$m" || exit 1
+shift 3; s=0
+for d; do mkdir -p "$m$d" || s=1; done
+umount "$m" && exit $s"#;
 
 /// What its note says of a filesystem that the backup has no files of.
 const NONE: &str =
@@ -459,6 +512,31 @@ impl Builder<'_> {
         is_btrfs.then(|| covered::subvol_by(&self.layout.v, src, &options))
     }
 
+    /// The place that E, a line of fstab at FILE, names in another way, where the
+    /// source had it mounted: with a slash too many, or by a link (`leads_to`).
+    fn other_name(&self, e: &Value, file: &str) -> Option<String> {
+        let at = match e.get_str("leads_to") {
+            Some(to) => trim(to),
+            None => crate::sys::lexical_normal(file),
+        };
+        let v = &self.layout.v;
+        let mut mounts = v.arr_at(&["storage", "mounts"]).iter();
+        let is_it = |m: &Value| s(m, "target").is_some_and(|t| trim(&t) == at);
+        let is_there = at != trim(file) && mounts.any(|m| is_it(m) && covered::names(v, e, m));
+        is_there.then_some(at)
+    }
+
+    /// The line of fstab that names U's place in another way.
+    fn line_by_other_name(&self, u: &Unlisted) -> Option<String> {
+        let mut lines = self.layout.arr(&["storage", "fstab"]).iter();
+        lines.find_map(|e| {
+            let file = s(e, "file").filter(|f| f.starts_with('/'))?;
+            let is_its = s(e, "resolves_to").as_ref() == Some(&u.device)
+                && self.other_name(e, &file).as_ref() == Some(&u.path);
+            is_its.then(|| trim(&file))
+        })
+    }
+
     /// `unmounted_kind`, said in a note; true when the line isn't mounted for
     /// the restore.
     pub(crate) fn line_unmounted(&mut self, e: &Value, file: &str, src: &str) -> bool {
@@ -466,6 +544,12 @@ impl Builder<'_> {
             return false;
         };
         let at = trim(file);
+        if let Some(place) = self.other_name(e, file) {
+            self.notes.push(format!(
+                "fstab's {at} ({src}) is another name of {place}, where it was mounted when the source was dumped"
+            ));
+            return !anyway;
+        }
         if anyway {
             // Mounted at both (`unlisted_unheld` says so and leaves this
             // line's directory out): not made empty.
@@ -482,6 +566,7 @@ impl Builder<'_> {
         let mut line = UnmountedLine {
             at,
             src: src.to_string(),
+            dev: self.names.dev(src),
             subvol: self.line_subvol(e, src),
             noauto: has_option(e, "noauto"),
             note: String::new(),
@@ -526,6 +611,39 @@ impl Builder<'_> {
                 *n = now;
             }
         }
+    }
+
+    /// `bare_disks`, by MS, the mount stage's mounts.  (One whose files come back
+    /// at another place has its directories by them.)
+    pub(crate) fn disks_with_mount_points(&self, ms: &[(String, Cmd)]) -> Vec<BareDisk> {
+        let lines: Vec<&UnmountedLine> = self.unmounted.iter().filter(|l| !l.noauto).collect();
+        if self.fam.is_some() || lines.is_empty() {
+            return Vec::new();
+        }
+        let landing = self.landing(ms, &self.tree_globs(ms));
+        let places = ms.iter().map(|(p, _)| trim(p));
+        let places: BTreeSet<String> = places.chain(lines.iter().map(|l| l.at.clone())).collect();
+        let is_above = |a: &str, p: &str| a != p && under_dir(p, a);
+        let bare = |line: &&UnmountedLine| {
+            let dir = self.dir_on(&line.src, line.subvol.as_deref());
+            if self.left_empty(&line.src).is_some() || landing.home(&dir).is_some() {
+                return None;
+            }
+            let is_on_it = |p: &&String| {
+                let mut between = places.iter().filter(|q| is_above(&line.at, q));
+                is_above(&line.at, p) && !between.any(|q| is_above(q, p))
+            };
+            let dirs = places.iter().filter(is_on_it);
+            let dirs: Vec<String> = dirs.map(|p| p[line.at.len()..].to_string()).collect();
+            (!dirs.is_empty()).then_some(BareDisk {
+                at: line.at.clone(),
+                dev: line.dev.clone()?,
+                subvol: line.subvol.clone(),
+                dirs,
+                is_empty: !landing.has_part_of(&dir),
+            })
+        };
+        lines.iter().filter_map(bare).collect()
     }
 
     /// The note of LINE, by LANDING.
@@ -920,11 +1038,19 @@ impl Builder<'_> {
             let why = self
                 .unlisted_hidden(u)
                 .unwrap_or_else(|| "so that its files go back on it".into());
+            let line = self.line_by_other_name(u);
             // (load/elsewhere.rs says it of one with a line for the place where
             // it was hidden.)
             if !self.is_moved(&u.device, u.subvol.as_deref()) {
+                let (by, then) = match &line {
+                    Some(line) => (format!(", by fstab's line for {line}"), ""),
+                    None => (
+                        ", though fstab has no line for it".into(),
+                        "; the restored fstab doesn't list it, as the source's didn't",
+                    ),
+                };
                 self.notes.push(format!(
-                    "{what} was mounted at {} when backed up, though fstab has no line for it: mounted there for the restore{ro}, {why}; the restored fstab doesn't list it, as the source's didn't",
+                    "{what} was mounted at {} when backed up{by}: mounted there for the restore{ro}, {why}{then}",
                     u.path
                 ));
             }
@@ -933,8 +1059,10 @@ impl Builder<'_> {
             ms.push((
                 u.path.clone(),
                 c.why(format!(
-                    "{}: mounted at {} when backed up, by no fstab line",
-                    u.device, u.from
+                    "{}: mounted at {} when backed up, by {}",
+                    u.device,
+                    u.from,
+                    line.map_or("no fstab line".into(), |l| format!("fstab's line for {l}"))
                 )),
             ));
             mounted.push((u.identity(), u.path.clone(), true));

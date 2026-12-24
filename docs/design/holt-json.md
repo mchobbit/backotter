@@ -265,6 +265,9 @@ Read from the code, so the protocol is built on what's there.
   it has none, a `warning` event says so (`source` `cmd`).  A dry run doesn't run
   it (it is one of `not_run`): its figures are of a backup without those files at
   `seen_at`.
+- `leads_to` in an entry of `storage.fstab` (2026-12-24, only there where it
+  applies): where a link at or above the mount point leads, if nothing was mounted
+  at that name itself.
 - No keyboard: nothing in `holt/src` reads `vconsole.conf`,
   `/etc/default/keyboard` or any keymap file.  (Since RT10l the dump's
   `keyboard` section: `src/keyboard.rs`.)

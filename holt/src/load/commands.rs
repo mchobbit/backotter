@@ -1313,6 +1313,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         unbacked: vec![],
         closed: vec![],
         unmounted: vec![],
+        bare_disks: vec![],
         left_empty_paths: vec![],
         hidden,
         moved: moved.unwrap_or_default(),
@@ -1529,6 +1530,8 @@ pub(crate) struct Builder<'a> {
     /// The fstab lines whose place had nothing mounted when the source was
     /// dumped, and that aren't mounted for the restore (load/unlisted.rs).
     pub(crate) unmounted: Vec<super::unlisted::UnmountedLine>,
+    /// The filesystems of theirs that get mount points made on them.
+    pub(crate) bare_disks: Vec<super::unlisted::BareDisk>,
     /// The fstab mount points (as in the restored system) on an NTFS or
     /// exFAT the format stage leaves empty, not mounted: the restore leaves
     /// out what the backup has under them (`left_empty_globs`).
@@ -11097,6 +11100,7 @@ impl Builder<'_> {
                 .push("nothing in fstab or the ZFS datasets mounts /".into());
         }
         self.last.mounts.clone_from(&ms);
+        self.bare_disks = self.disks_with_mount_points(&ms);
         let mut out = Vec::new();
         for (p, mut c) in ms {
             let dir = if p == "/" {
@@ -11122,6 +11126,7 @@ impl Builder<'_> {
                 out.push(c);
             }
         }
+        out.extend(self.bare_disks.iter().map(super::unlisted::BareDisk::make_dirs));
         out
     }
 
@@ -13167,7 +13172,8 @@ impl Builder<'_> {
                 None => groups.push((p.clone(), vec![m.clone()])),
             }
         }
-        if groups.is_empty() {
+        let bare: Vec<_> = self.bare_disks.iter().filter(|d| d.is_empty && shows(&d.at)).collect();
+        if groups.is_empty() && bare.is_empty() {
             return None;
         }
         groups.sort_by_key(|(p, _)| if p == "/" { 0 } else { p.matches('/').count() });
@@ -13183,6 +13189,11 @@ impl Builder<'_> {
                 .map(|m| format!("\"$r\"{}", shell_quote(m)))
                 .collect();
             script.push_str(&format!("; mkdir -p {at} && mount --bind {} {at} || exit 1; setfiles -r \"$r\" \"$f\" {}; s=$?; umount {at}; [ $s = 0 ] || exit $s", shell_quote(p), paths.join(" ")));
+        }
+        // (Those have nothing else on them.)
+        for d in bare {
+            let at = format!("\"$r\"{}", shell_quote(&d.at));
+            script.push_str(&format!("; mkdir -p {at} && mount {} {at} || exit 1; setfiles -r \"$r\" \"$f\" {at}; s=$?; umount {at}; [ $s = 0 ] || exit $s", d.source()));
         }
         Some(Cmd::new(&["chroot", &self.opts.target, "sh", "-c", &script]).why("SELinux labels for the mount points load made, which the mounts hide from the restore"))
     }

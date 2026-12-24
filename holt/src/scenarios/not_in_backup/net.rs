@@ -1182,6 +1182,116 @@ fn files_under_a_memory_filesystem_come_back_once() {
     );
 }
 
+/// A line of fstab names the place where its filesystem was mounted in another way:
+/// no note says that it wasn't mounted, or that fstab has no line for it.  It is
+/// mounted at the place itself for the restore.
+#[test]
+fn another_name_of_a_place_is_no_other_place() {
+    let t = machine();
+    t.dir("/mnt/data");
+    t.dir("/srv/data");
+    t.symlink("/data", "mnt/data");
+    for (file, place, to) in [
+        ("/srv//data", "/srv/data", None),
+        ("/srv/./data/", "/srv/data", None),
+        ("/data", "/mnt/data", Some("/mnt/data")),
+        ("/data/", "/mnt/data", Some("/mnt/data")),
+    ] {
+        let layout = (fstab_line(0x66, file), &[('k', "/", place)][..]);
+        let v = dump_with(&t, &layout);
+        let line = &v.arr_at(&["storage", "fstab"])[1];
+        assert_eq!(line.get_str("leads_to"), to, "{file}");
+        let b = plan_of(&t, &layout);
+        let its: Vec<&String> = b.notes.iter().filter(|n| n.contains("sdk1")).collect();
+        let name = file.trim_end_matches('/');
+        let texts = [
+            format!(
+                "fstab's {name} (sdk1) is another name of {place}, where it was mounted when the source was dumped"
+            ),
+            format!(
+                "the ext4 on sdk1 was mounted at {place} when backed up, by fstab's line for {name}: mounted there for the restore, so that its files go back on it"
+            ),
+        ];
+        assert_eq!(its, texts.iter().collect::<Vec<_>>(), "{:#?}", b.notes);
+        let made = places(&b);
+        let made: Vec<&String> = made.iter().filter(|p| !p.ends_with(' ')).collect();
+        assert!(
+            made.len() == 1 && made[0].ends_with(&format!(" {place}")),
+            "{made:?}"
+        );
+    }
+    // Another filesystem there isn't its own: nothing of it was mounted.
+    let lines = fstab_line(0x66, "/srv//data");
+    let b = plan_of(&t, &(lines, &[('l', "/", "/srv/data")]));
+    let is_said = |n: &String| n.starts_with("fstab's /srv//data (sdk1) wasn't mounted when ");
+    assert!(b.notes.iter().any(is_said), "{:#?}", b.notes);
+}
+
+/// A filesystem that isn't mounted for the restore, as it wasn't when the source
+/// was dumped, but which the restored system mounts, has the directory for what is
+/// mounted below it: a plain `mount -a` makes none.
+#[test]
+fn an_unmounted_disk_has_the_mount_points_below_it() {
+    let t = machine();
+    let second = || fstab_line(0x77, "/srv/data/a'b");
+    let dirs = |lines: String, mounts: &[(char, &'static str, &'static str)]| {
+        let b = plan_of(&t, &(lines, mounts));
+        let is_it = |c: &&Cmd| c.argv.get(2).is_some_and(|s| s.contains("/bare; "));
+        let all = b.stage(Stage::Mount).iter().filter(is_it);
+        let labels = b.stage(Stage::Boot).iter().filter(|c| {
+            c.argv.iter().any(|a| {
+                a.contains(" \"$r\"/srv || exit 1; setfiles ") && !a.contains("--bind /srv ")
+            })
+        });
+        let labels = labels.count();
+        let all: Vec<Vec<String>> = all.map(|c| c.argv.clone()).collect();
+        assert_eq!(labels, all.len(), "{all:?}");
+        all
+    };
+    let l = [('l', "/", "/srv/data/a'b")];
+    let its = dirs(fstab_line(0x66, "/srv") + &second(), &l);
+    assert_eq!(its.len(), 1, "{its:?}");
+    // The step, by a mount that only says so.
+    let run = t.root().join("run-bare");
+    let tools = [
+        ("mount", "echo mount $*".to_string()),
+        ("umount", "echo umount".into()),
+    ];
+    let bin = crate::load::commands::tests::fakes(t.root(), &tools);
+    let path = format!("{bin}:{}", std::env::var("PATH").unwrap());
+    let run_dir = run.to_str().unwrap();
+    let args = its[0][1..].iter();
+    let args = args.map(|a| a.replace(crate::load::RUN_DIR, run_dir));
+    let out = std::process::Command::new("sh")
+        .args(args)
+        .env("PATH", path)
+        .output();
+    let out = out.unwrap();
+    let said = String::from_utf8(out.stdout).unwrap();
+    let here = run.join("bare").display().to_string();
+    assert!(
+        out.status.success() && said.starts_with("mount -o defaults /dev/"),
+        "{said}"
+    );
+    assert!(said.ends_with(&format!(" {here}\numount\n")), "{said}");
+    assert!(run.join("bare/data/a'b").is_dir());
+    // Its subvolume, of a btrfs.
+    let its = dirs(subvol_line("/@a", "/srv") + &second(), &l);
+    assert!(
+        its.len() == 1 && its[0].contains(&"subvol=/@a".into()),
+        "{its:?}"
+    );
+    // None where nothing mounts it at the boot, where it is mounted for the
+    // restore, or has its files, and its directories, from another place.
+    let noauto = fstab_line(0x66, "/srv").replace("defaults", "noauto");
+    assert!(noauto.contains("noauto"));
+    assert!(dirs(noauto + &second(), &l).is_empty());
+    let both = [('k', "/", "/srv"), l[0]];
+    assert!(dirs(fstab_line(0x66, "/srv") + &second(), &both).is_empty());
+    let there = [('k', "/", "/mnt/y"), l[0]];
+    assert!(dirs(fstab_line(0x66, "/srv") + &second(), &there).is_empty());
+}
+
 /// A layout: fstab's lines after the root's, and what was mounted, one after the
 /// other: which directory of which filesystem, and where.
 type Layouts<'a> = (String, &'a [(char, &'a str, &'a str)]);

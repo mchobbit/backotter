@@ -2050,15 +2050,21 @@ pub(crate) mod tests {
     }
 
     /// The pool of that name is the left-out disk's: left out as before, with
-    /// its mounts and without a word, also with a cache device on the disk
-    /// that stays.
+    /// its mounts and without a word, also with a cache, log or special device
+    /// on the disk that stays, or half a mirror on a disk that is failing
+    /// (vtbd2: diskinfo has no answer), which is none of the dump's either.
     #[test]
     fn a_left_out_pool_stays_out() {
-        let cache = zroot_on("vtbd1p1").replace("\n\nerrors", "\n\tcache\n\t  /dev/vtbd0p2   ONLINE       0     0     0\n\nerrors");
-        for status in [zroot_on("vtbd1p1"), cache] {
+        let on = zroot_on("vtbd1p1");
+        let with = |class: &str| on.replace("\n\nerrors", &format!("\n\t{class}\n\t  /dev/vtbd0p2   ONLINE       0     0     0\n\nerrors"));
+        let failing = on.replace("\n\nerrors", "\n\t  /dev/vtbd2p1   FAULTED      0     0     0\n\nerrors");
+        for status in [on.clone(), with("cache"), with("logs"), with("special"), failing] {
             let (t, r) = two_zroots();
             t.file("/dev/vtbd0p3.eli", probe::ufs::sample::image(""));
+            let geom = r.answers["sysctl -n kern.geom.conftxt"].clone() + "0 DISK vtbd2 4194304 512 hd 16 sc 63\n1 PART vtbd2p1 4152832 512 i 1 o 20480 ty freebsd-zfs xs GPT\n";
             let r = r
+                .with("sysctl -n kern.disks", "vtbd2 vtbd1 vtbd0")
+                .with("sysctl -n kern.geom.conftxt", &geom)
                 .with("diskinfo /dev/vtbd0p3.eli", "/dev/vtbd0p3.eli\t4096\t131072\t32\n")
                 .with("mount -p", "/dev/vtbd0p3.eli\t/\tufs\trw\t1 1\nzroot/usr/home\t/usr/home\tzfs\trw\t0 0\n")
                 .with("zpool status -P", &status);

@@ -497,24 +497,26 @@ pub fn needed_by_system(sys: &Sys, names: &[String], swap: bool) -> Vec<(String,
     out
 }
 
-/// Whether the pool imported as POOL stands on a disk of SEEN that isn't
-/// LEFT_OUT, by STATUS (`zpool status -P`) and the GEOM tree: so also one
-/// inside GELI, which the disks' own labels don't show.  A cache device or a
-/// spare says nothing: its label names no pool either.  Some(false) for a
-/// pool that isn't imported; None when it can't be told.
+/// Whether the pool imported as POOL stands on a disk of ONLY, those of the
+/// dump, by STATUS (`zpool status -P`) and the GEOM tree: so also one inside
+/// GELI, which the disks' own labels don't show.  Its data devices alone
+/// say so: with only a log or the like there, it is another disk's pool.  A
+/// disk of neither ONLY nor SEEN (diskinfo has no answer) is no disk of the
+/// dump.  Some(false) for a pool that isn't imported; None when it can't be
+/// told.
 fn on_kept_disk(
     sys: &Sys,
     pool: &str,
     status: Option<&str>,
     seen: &[ReadDisk],
-    left_out: &[String],
+    only: &[String],
 ) -> Option<bool> {
     let mut aux = false;
     let lines: Vec<&str> = status?
         .lines()
         .filter(|l| {
             match l.trim() {
-                "cache" | "spares" => aux = true,
+                "logs" | "special" | "dedup" | "cache" | "spares" => aux = true,
                 t if t.starts_with("pool:") => aux = false,
                 _ => {}
             }
@@ -538,7 +540,7 @@ fn on_kept_disk(
             ),
         }
     }
-    (!on.is_empty()).then(|| on.iter().any(|d| !left_out.contains(d)))
+    (!on.is_empty()).then(|| on.iter().any(|d| only.contains(d)))
 }
 
 pub fn report(
@@ -716,7 +718,7 @@ pub fn report_only(
         let status = sys.ask("zpool", &["status", "-P"]);
         out_pools.retain(|p| {
             let mounted = |m: &mounts::FstabEntry| m.vfstype == "zfs" && in_pools(&m.spec, std::slice::from_ref(p));
-            match on_kept_disk(sys, p, status.as_deref(), &seen, &left_out) {
+            match on_kept_disk(sys, p, status.as_deref(), &seen, only) {
                 Some(kept) => !kept,
                 None if mount_list.iter().any(mounted) => {
                     sys.warn(format!("ZFS: a disk left out has the labels of a pool {p}, and `zpool status -P` doesn't say whether the pool {p} that is mounted here is that one or another on the disks of this dump: the dump keeps it and its mounts; if it is on the disk left out, export it (`zpool export {p}`), then dump and back up again"));

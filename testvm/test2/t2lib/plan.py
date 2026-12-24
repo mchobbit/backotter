@@ -1854,7 +1854,8 @@ class Planner:
                     failing.append(here)
             if failing:             # to-class only when every failing key is: a real FAIL at one key still reruns
                 top = next((r for r in failing if not (r.get("extra") or {}).get("to_class_only")), failing[0])
-            if v.family == "img" and self.panel_owed(v, at_k, ks):
+            # (a boot that failed on one host is boot-tested again before another one's panel runs)
+            if v.family == "img" and all(self.panel_failed(r) for r in failing) and self.panel_owed(v, at_k, ks):
                 return
             if top.get("verdict") in ("FAIL", "FLAKY-FAIL"):
                 if (top.get("extra") or {}).get("to_class_only"):
@@ -1939,6 +1940,11 @@ class Planner:
     def own_fail(self, v, r):
         """Whether R is a FAIL of V's own that counts at any key (failed_since says which don't)."""
         return self.valid(r)[1] and own_fail(r, v.name, self.ctx.specs.json(FLAKES)[0])
+
+    @staticmethod
+    def panel_failed(r):
+        """Whether R, an image's FAIL, is its panel's: its boot had passed."""
+        return ((r.get("extra") or {}).get("panel") or {}).get("result") == "fail"
 
     def panel_owed(self, v, at_k, ks):
         """img:P whose newest decisive row at its key leaves the panel owed, failed, or blocked

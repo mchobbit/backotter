@@ -751,7 +751,7 @@ own and `+img` runs as its own job.  G3, H4, C1, S1 and R1 are later still.
 
 A guest's row with `extra.to_class_only` (a FAIL whose only causes are new log lines or
 standing LIMITs nobody has classed) makes the cell `to-class`: reported, exit 1, never
-due and never rerun, until `t2 guest-lines --accept` or a `guest/limits.json` entry
+due and never rerun, until `t2 guest-lines --accept` (of its newest run that failed) or a `guest/limits.json` entry
 classes it.  A `--try` cell whose last `--try` is over 7 days old is due
 (`guest:7day`).  A guest's merged update isn't a PASS: the merged image hasn't booted.  In an update round
 sculpt2610 runs `guest/update-sculpt.sh` (`testvm/sculpt-update` under the round's shared fleet lock, no

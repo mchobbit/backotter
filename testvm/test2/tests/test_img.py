@@ -1154,6 +1154,27 @@ class Flow(unittest.TestCase):
         self.assertEqual((io.rows[0]["needs"], io.rows[0]["extra"]["panel"]["result"]), ({"boot:bios:tools": "PASS", "panel": "PASS"}, "pass"))
         self.assertEqual(res["exit"], 0)
 
+    def test_a_panel_owed_stands_on_the_boot_that_passed(self):
+        """Not on a newer boot row at its key that said nothing, or failed: the panel's PASS would be that one's too."""
+        panel = {"needed": True, "why": "no earlier panel", "cells": ["holt:netbsd11+img"], "result": "owed"}
+        boot = dict(passrow(manifest(), cell="img:netbsd"), key="1" * 64, id="boot1", host="chopin", attempt=1,
+                    origin="img:t2i-old:netbsd:1", needs={"boot:bios:tools": "PASS"}, fails=[])
+        boot["extra"]["panel"] = panel
+        for verdict, valid in (("HARNESS", True), ("FAIL", True), ("PASS", False)):
+            with self.subTest((verdict, valid)):
+                self.setUp()    # (a new run's dir)
+                late = dict(passrow(manifest(), "2026-11-09T01:00:00Z", "none", verdict, valid, "img:netbsd"), key="1" * 64, id="boot2",
+                            host="chopin", attempt=1, origin="img:t2i-late:netbsd:1", needs={"boot:bios:tools": "FAIL"}, fails=["boot"])
+                io = IO({}, manifest())
+                self.go([PC("img:netbsd", rule="img:panel-owed")], io, rows=[boot, late], panel=lambda cs: {c: "PASS" for c in cs})
+                r = io.rows[0]
+                self.assertEqual((r["verdict"], r["needs"], r["extra"]["boot_row"]), ("PASS", {"boot:bios:tools": "PASS", "panel": "PASS"}, "boot1"))
+        # with none that passed in sight, nothing is written
+        self.setUp()
+        io = IO({}, manifest())
+        self.go([PC("img:netbsd", rule="img:panel-owed")], io, rows=[late], panel=lambda cs: {c: "PASS" for c in cs})
+        self.assertEqual(io.rows, [])
+
     def test_a_panel_owed_by_release_says_release(self):
         # (its boot row's panel wasn't needed: "storage pieces unchanged" isn't why it runs now)
         class W(Word):

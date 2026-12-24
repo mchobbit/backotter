@@ -19,6 +19,7 @@ sys.path.insert(0, HERE)
 
 import test_arm64_builds as AB  # noqa: E402
 import test_round_dist as RD  # noqa: E402
+from t2lib import facts_host  # noqa: E402
 
 BUILD_ROUND = RD.BUILD_ROUND
 W = "backotter-work"
@@ -265,9 +266,9 @@ class ABuild(Base):
         self.assertIn("Another build of roundr2 than chopin's is still on:\n"
                       f"  copland: {OLD_TEXT}\n"
                       "  czerny: the same commits, other binaries\n"
-                      f"  bigfoot: {OLD_TEXT}\n"
+                      f"  bigfoot: {OLD_TEXT} (chopin's has no arm64 directory to put there)\n"
                       "  (this one there instead: build-round.sh --dist-only --replace --hosts chopin --dist-hosts "
-                      "copland,czerny,bigfoot r2)\n"
+                      "copland,czerny r2)\n"
                       "Couldn't ask what is there under roundr2: cage\n", r.stdout)
         self.assertTrue(r.stdout.splitlines()[-1].startswith("EXPECT_RESTIC_COMMIT="), r.stdout[-300:])
         self.assertEqual(self.w.read("copland", f"{self.b}/linux/restic-bko"), "old restic-bko linux\n")
@@ -403,6 +404,51 @@ class DistOnly(Base):
         self.assertEqual(self.w.files("cage", b), self.w.files("chopin", b))
         self.assertIn("No other host asked holds another build of roundr1.", r.stdout)
 
+    def test_a_source_with_a_copy_cut_short_is_copied_nowhere(self):
+        """The copy would spread the cut binary, and --replace delete a good build for it."""
+        b = RD.round_bin(self.w)   # (whose SHA256SUMS doesn't list the cut one)
+        self.w.put("chopin", f"{b}/haiku/rustic-bko", "rustic-b", 0o755)
+        hold(self.w, "cage", "r1", OLD)
+        was = self.w.files("cage", b)
+        for args in ((), ("--replace",), ("--dry-run", "--replace")):
+            r = self.br(*args, "--dist-hosts", "copland,cage", "r1")
+            self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+            self.assertIn(f"chopin:{b} has a copy cut short (haiku/rustic-bko of no known commit): nothing is copied "
+                          "from it. Copy from another host that holds the round (--hosts), or build it again there\n",
+                          r.stderr)
+            self.assertNotIn("this one there instead", r.stdout)
+            self.assertEqual(self.w.files("cage", b), was)
+            self.assertTrue(self.w.untouched("copland"))
+        # another host's whole copy clears it there
+        RD.round_bin(self.w, "cinqcent")
+        r = self.br("--replace", "--hosts", "cinqcent", "--dist-hosts", "chopin", "r1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.w.files("chopin", b), self.w.files("cinqcent", b))
+        r = self.br("--dist-hosts", "copland", "r1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    def test_no_command_for_an_arm64_host_without_an_arm64_directory(self):
+        """--dist-only --replace to bigfoot works only when the source has what an arm64 host gets."""
+        b = RD.round_bin(self.w)
+        hold(self.w, "bigfoot", "r1", OLD, dirs=("linux-arm64",))
+        r = self.br("--dist-hosts", "cage", "r1")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("Another build of roundr1 than chopin's is still on:\n"
+                      f"  bigfoot: {OLD_TEXT} (chopin's has no arm64 directory to put there)\n", r.stdout)
+        self.assertNotIn("this one there instead", r.stdout)
+        # with one, the command is given, and does it
+        for n in ("restic", "rustic"):
+            self.w.put("chopin", f"{b}/linux-arm64/{n}-bko", f"{n} arm64\n", 0o755)
+            self.w.put("chopin", f"{b}/linux-arm64/{n}-commit", self.w.read("chopin", f"{b}/linux/{n}-commit"))
+        self.w.put("chopin", f"{b}/linux-arm64/SHA256SUMS", self.w.sums("chopin", f"{b}/linux-arm64"))
+        self.w.put("chopin", f"{b}/SHA256SUMS", self.w.sums("chopin", b))
+        r = self.br("--dist-hosts", "cage", "r1")
+        cmd = "--replace --hosts chopin --dist-hosts bigfoot r1"
+        self.assertIn(f"  bigfoot: {OLD_TEXT}\n  (this one there instead: build-round.sh --dist-only {cmd})\n", r.stdout)
+        r = self.br(*cmd.split())
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("No other host asked holds another build of roundr1.", r.stdout)
+
     def test_an_arm64_hosts_first_copy_cut_in_a_binary_is_resumed(self):
         """It goes by tar through the Mac: nothing of a stream that stops in a binary is left in bin."""
         b = hold(self.w, "chopin", "r1", {"restic": "a" * 40, "rustic": "b" * 40, "rustic_core": "c" * 40},
@@ -532,6 +578,73 @@ class AHostsPart(unittest.TestCase):
         r = self.part("--replace", RESTIC_COMMIT=OLD["restic"], RUSTIC_COMMIT="6" * 40, RUSTIC_CORE_COMMIT="7" * 40)
         self.assertIn("roundr2/bin deleted (linux/rustic-bko of no known commit)", r.stdout)
         self.assertEqual(self.bin(), [])
+
+
+class Sums(unittest.TestCase):
+    """The SHA256SUMS a host's own part ends with: a binary they list is a whole one to t2
+    (facts_host.round_complete), so a copy cut short is in none.  The real part, of a unit that
+    FAILs for want of a Go: it sums what the round's bin holds all the same."""
+
+    def setUp(self):
+        self.w = RD.World()
+        self.addCleanup(self.w.close)
+        self.b = f"{W}/roundr2/bin"
+        self.d = os.path.join(self.w.home("chopin"), self.b)
+        for d in ("restic", "rustic", "rustic_core"):
+            os.makedirs(os.path.join(self.w.home("chopin"), W, "roundr2", "src", d))
+        for arch in ("amd64", "arm64"):
+            for d, bins in facts_host.ROUND_PLATS[arch]:
+                for n in bins:
+                    self.put(f"{d}/{n}", f"{n} {d}\n")
+                    self.put(f"{d}/{n[:-4]}-commit", OLD[n[:-4]] + " (from src)\n")
+        self.put("build-hosts", "chopin\n")   # the round's one builder, and so its collector
+
+    def put(self, rel, text):
+        self.w.put("chopin", f"{self.b}/{rel}", text)
+
+    def part(self):
+        """The part's output, and {the directory of a SHA256SUMS: the files it lists}, each as it is there."""
+        r = self.w.run([BUILD_ROUND, "--host", "chopin", "--units", "restic", "r2"],
+                       {"HOME": self.w.home("chopin"), "BKO_GO": "/nonexistent/go", "BKO_UNVERIFIED": "1",
+                        **{k.upper() + "_COMMIT": v for k, v in OLD.items()}})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("no go\n", r.stdout)
+        out = {}
+        for d in ("", "linux-arm64/"):
+            got = dict(reversed(l.split("  ./")) for l in self.w.read("chopin", f"{self.b}/{d}SHA256SUMS").splitlines())
+            self.assertEqual(got, {f: RD.sha(self.w.read("chopin", f"{self.b}/{d}{f}")) for f in got})
+            out[d] = set(got)
+        return r.stdout, out
+
+    def test_a_whole_round(self):
+        out, sums = self.part()
+        self.assertNotIn("left out", out)
+        self.assertEqual(sums["linux-arm64/"], {"restic-bko", "restic-commit", "rustic-bko", "rustic-commit"})
+        self.assertEqual(sums[""] - {"restic-commit"},   # (that one the part makes, of linux's)
+                         {f for f in self.w.files("chopin", self.b) if f.endswith(("-bko", "-commit")) and "/" in f})
+        self.assertEqual((facts_host.round_missing(self.d), facts_host.round_complete(self.d)), ([], True))
+
+    def test_a_copy_cut_short_is_no_part_of_the_round(self):
+        whole = self.part()[1]
+        self.put("haiku/rustic-bko", "rustic-b")
+        os.unlink(os.path.join(self.d, "haiku/rustic-commit"))
+        self.put("linux-arm64/rustic-bko", "rust")
+        self.put("linux-arm64/rustic-commit", "")
+        out, sums = self.part()
+        self.assertIn("left out of SHA256SUMS: a copy cut short (haiku/rustic-bko of no known commit, "
+                      "linux-arm64/rustic-bko of no known commit)\n", out)
+        self.assertEqual(whole[""] - sums[""], {"haiku/rustic-bko", "haiku/rustic-commit", "linux-arm64/rustic-bko"})
+        self.assertEqual(whole["linux-arm64/"] - sums["linux-arm64/"], {"rustic-bko"})
+        self.assertEqual(facts_host.round_missing(self.d),
+                         ["haiku: rustic-bko not in SHA256SUMS", "linux-arm64: rustic-bko not in SHA256SUMS"])
+        self.assertFalse(facts_host.round_complete(self.d))
+
+    def test_nothing_but_a_copy_cut_short(self):
+        """The arm64 directory's list is then an empty one, and made all the same."""
+        for f in os.listdir(os.path.join(self.d, "linux-arm64")):
+            os.unlink(os.path.join(self.d, "linux-arm64", f))
+        self.put("linux-arm64/rustic-bko", "r")
+        self.assertEqual(self.part()[1]["linux-arm64/"], set())
 
 
 if __name__ == "__main__":

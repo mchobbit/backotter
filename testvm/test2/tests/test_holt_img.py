@@ -235,7 +235,8 @@ class Driver(unittest.TestCase):
             self.assertNotIn("ConnectTimeout=5 -o ServerAliveInterval=15", src(name), name)
             self.assertEqual(src(name).count("-o ConnectTimeout=$SSH_CTO -o ServerAliveInterval=15"), n, name)
         ht = src("ht1-bsd.sh")
-        listing = ht[ht.index("# Sockets aren't backed up"):ht.index('umount_script "$R/dumps/src.json" /mnt/src')]
+        a = ht.index("# Sockets aren't backed up")
+        listing = ht[a:ht.index('umount_script "$R/dumps/src.json" /mnt/src', a)]
         # (ask: an answer without its end is asked for 3 times, ht1-bsd-test.sh has its cases)
         self.assertIn('ask "$rkey" "$(list_tree /mnt/src)" "$R/src.listing" "$R/logs/fsmeta-src.log"', listing)
         self.assertIn("elif [[ ! -s $R/src.listing ]]; then", listing)

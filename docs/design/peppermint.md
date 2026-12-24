@@ -523,10 +523,9 @@ What to watch in the first run, none of it excused:
   in the restored system with its own `UMASK`; BOOT_STAGE doesn't excuse
   a mode.
 - `EFI/BOOT` must hold the same file names as the source's.
-- No `EFI/debian` or `EFI/peppermint` may appear, which would be a "new
-  file" outside `EFI/BOOT`. The EFI rule would excuse it, so check the
-  `boot stage` lines of `logs/fsjudge.txt` and `load.log`'s Peppermint
-  note.
+- No `EFI/debian` or `EFI/peppermint` may appear. judge.py calls it a DIFF
+  (script audit issue 12: its `esp_stage` excuses only the directories of
+  the source's own loaders, here `EFI/BOOT`).
 
 **What only the main machine can do** (an OS branch publishes and
 registers nothing):

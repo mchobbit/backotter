@@ -184,10 +184,13 @@ For each cell, in order (`t2lib/plan.py`):
    is due, `canary:host`; the others are soft-stale).  Else it is current.
    A FAIL or FLAKY-FAIL at another key since its last PASS makes a stic or holt guest run itself
    too (`failed`), whatever changed since, until a run of its own passes: no class or carried
-   PASS answers it, at today's key either.  (Its own PASS at today's key does: the change that
-   failed is gone again.)  Left out are a failure that isn't valid and committed, one that waits
-   to be classed (`to-class`), a known flake (`stic/flakes.json`) and a HoltTest1 or SticTest1
-   run by hand (`Planner.failed_since`, since 2026-12-23).  The same holds for a small host's loops
+   PASS answers it, at today's key either, and none is written for a cell that a run beside this
+   one failed (`run.failed_beside`).  (An older PASS of its own does at today's key of the host
+   that failed: the change that failed there is gone again.  At another host's key it doesn't:
+   that host never had the change.)  Left out are a failure that isn't valid and committed, one
+   that waits to be classed (`to-class`), a known flake with no other fault beside it
+   (`stic/flakes.json`) and a HoltTest1 or SticTest1 run by hand (`Planner.failed_since`,
+   since 2026-12-23).  The same holds for a small host's loops
    (GateTest2, below).  The other families' and layers' cells look only at today's keys and the last
    PASS's.
 3. No PASS ever: due (`new`, `holt:new` with every variant of a new guest; a PASS
@@ -220,8 +223,9 @@ guests whose golden plan changed, their variants when the diff touches partition
 assemble or close, and the degraded cells, and carries the rest (`carry:plan-diff`);
 before the plan diff is known (no blessed plan change, no gate:holt row at the
 current holt key) all 90 run (`holt:code`), as for any other code change (the stand-in
-for M1's module map).  A rustic-bko-only change runs that platform's rustic panel and
-carries the rest; a rescuer change runs its rescuer panel; a guest's new generation
+for M1's module map).  A new rustic-bko runs that platform's rustic panel and carries
+the rest, beside a change of bko-holt that is carried too; none of their rows is written until
+the panel has passed.  A rescuer change runs its rescuer panel; a guest's new generation
 runs it and its variants; a driver change runs that driver's guests; a judge change
 follows `policy.judge_change`.  A `+reformat-TYPE` cell (ht1.sh's `HT_VARIANT=reformat-TYPE`:
 `HT_REFORMAT=/=TYPE`, judged by `judge.py --reformat`) follows a code change as its guest's
@@ -234,7 +238,9 @@ rescue-bin's bko-rescue by its sha256 and CODE's bko-holt, and goes only to a ho
 the first and the platform's image.  It runs only two that an image round would ship together
 (`stick/img_round.py`'s `rescue_check`): while rescue-bin is behind holt/ it is not runnable
 (`refresh rescue-bin first`), which fails and stops nothing, and a note in the plan and the
-report names it.  Any code change makes it due (`holt:pair`), as ImgTest2 wants a PASS of an
+report names it.  With rescue-bin behind rescue/ alone it runs, and it and a note say which
+bko-rescue it tests; not where that one's newest run is a FAIL, or its launcher or driver has
+changed since too.  Any code change makes it due (`holt:pair`), as ImgTest2 wants a PASS of an
 image's own two; a new image alone leaves it soft-stale.  All seven take ~62 gm; SweepTest2
 has none of them (`holt.rescue.in_sweep`).  A `+json` cell (`HT_VARIANT=json`, since
 2026-12-23; docs/design/rescue-tui.md, "The +json cells": debian13-stack, freebsd15-geli)
@@ -332,7 +338,8 @@ t2h-20261118T1218-0d2f lost 12); remove them when their corpus dumps and fixes l
 A run can pass with less checked than before: a check that no longer finds what it looks at
 says nothing.  So a stic, holt or img run that passes without a check its cell's newest valid
 PASS made, at the same harness and judge, is no PASS (`run.prev_needs_of`; `prev_needs` in
-cells.json).  SticTest2 FAILs the need; HoltTest2 and ImgTest2 (since 2026-12-23) write a
+cells.json).  A HoltTest1 or SticTest1 run by hand is asked for nothing: its settings may have
+added checks.  SticTest2 FAILs the need; HoltTest2 and ImgTest2 (since 2026-12-23) write a
 HARNESS row with the names in `extra.needs_gone`, and the report says them.  It stays so until
 the check is back, its harness or judge changed (an edited check may drop one), or
 `needs-gone.json` accepts it: `{"v": 1, "cells": {CELL: {NEED: WHY}}}`, CELL a cell or a
@@ -432,8 +439,9 @@ the runner puts that commit's rescue/ into the host's copy (`gate.put_committed`
 so never rescue/target).  It tests committed sources only: with uncommitted files in rescue/ the
 plan says they are not tested.  GateTest2 and SweepTest2 run it; SticTest2's and HoltTest2's gate
 steps don't.  `gate/rescue-pass COMMIT` prints its PASS for a commit, one with every file the layer is
-keyed on as that commit has it, which `stick/img-refresh-rescue.sh` asks for before it writes
-production's rescue-bin.
+keyed on as that commit has it, and the digest of bko-rescue's sources there, which
+`stick/img-refresh-rescue.sh` asks for before it writes production's rescue-bin: it takes only
+builds that `build-holt.sh` recorded as made from those sources.
 
 What gate:holt leaves unchecked.  One of holt's tests that returns early (not root, no tool, no
 file) passes and says so on standard error, and an `#[ignore]`d one gives its reason

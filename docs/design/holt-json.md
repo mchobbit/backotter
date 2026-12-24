@@ -3256,6 +3256,8 @@ RT10h:
   overlay's disk images compared before and after) and end 0.
 - **HoltTest2 and OtterGrind1:** unchanged; RT10 lands in small commits,
   each with the text goldens passing, and none during a freeze run.
+  (HoltTest2 has two of the `HT_VARIANT=json` runs since 2026-12-23:
+  rescue-tui.md, "The +json cells".)
 
 ## Code changes in holt
 
@@ -3478,10 +3480,11 @@ fixtures and every scenario (199 files), pass.
     its count of differences (and judge.py fs's on Linux).  What it
     ignored, a boot's own fields, may differ: omnios58's text run ignored
     45 fields, its `--json` run 43, with 0 differences each.
-  - No Test2 cell is a json one: the drivers' json lines are `# t2-only:
-    json` blocks, the json files are `kinds.linux/bsd.variants.json`'s
-    harness in holt/spec.json (not in `variants_run`) and in
-    policy.unmapped_ignore, so no cell is re-keyed or made due.
+  - No Test2 cell was a json one (two are since 2026-12-23: rescue-tui.md,
+    "The +json cells"): the drivers' json lines are `# t2-only: json`
+    blocks, the json files `kinds.linux/bsd.variants.json`'s harness in
+    holt/spec.json (then not in `variants_run`) and in
+    policy.unmapped_ignore, so no cell was re-keyed or made due.
 - **Found, not fixed (for RT10o and RT12):** on OpenBSD the plan's hash
   changes after the partition stage.  The target's "kernel serial" there
   is its disklabel's DUID (`other/labelled.rs`: `RawDisk.serial` from

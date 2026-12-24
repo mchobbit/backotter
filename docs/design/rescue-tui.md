@@ -779,7 +779,8 @@ RT3 found") and into `profile.rs`'s table, before RT4:
   with those two paths.  The binary is `bko-rescue`, and the header test
   runs after the build in the same guest boot.  `--keep` lets one guest build
   both crates, as it already does for repeated builds.  Since 2026-12-22 each
-  build also writes `bko-rescue.built`: the commit, read from `rescue/COMMIT`
+  build also writes `bko-rescue.code`, the digest of the sources that it
+  built (since 2026-12-24), and `bko-rescue.built`: the commit, read from `rescue/COMMIT`
   (which `git archive` fills in; `unknown` from a checkout), the binary's
   SHA-256, and what bko-rescue's own tests said.  A Linux build runs those
   tests (`cargo test`, about two minutes) when the tree also has what they
@@ -871,9 +872,18 @@ boot tests on every image (BIOS and UEFI).
   or one failed them.  Since 2026-12-23 it writes production's set only with
   gate:rescue's valid, committed PASS too, with every file the layer is keyed
   on as at COMMIT: `RESCUE_PASS`, the word `testvm/test2/gate/rescue-pass
-  COMMIT` prints on the controller (step 4 below); `RESCUE_UNTESTED=1` does
-  without that PASS (not without the build's own tests), the user's override
-  only.
+  COMMIT` prints on the controller (step 4 below).  Since 2026-12-24 that word
+  carries the digest of COMMIT's sources (`t2lib/keys.py`'s `rescue_code`:
+  rescue/ less tests/, abi/, the documents and `COMMIT`, and
+  holt/src/json.rs), and production's set takes only builds of those:
+  build-holt.sh records beside each binary, in `bko-rescue.code`, the digest
+  of the tree that it built.  The script needs no git to compare them, an
+  uncommitted edit matches no commit, and a build made at another commit
+  counts where the sources are the same (its own tests too, which gate:rescue
+  passed with COMMIT's).  No record, or another's, refuses the refresh and
+  says what to build.  `RESCUE_UNTESTED=1` does without the PASS and the
+  digest (not without `bko-rescue.built`: the build's own commit and tests),
+  the user's override only.
 - Every image build takes bko-rescue when the set has the platform, and
   warns when it hasn't (`make-img-bsd.sh`, `build-backotter-layer.sh` with
   the ELF-machine check and `bko-rescue --version` in the chroot, each
@@ -1010,8 +1020,8 @@ the console is still the old menu, and RT13's launchers stay unbuilt.
   reads `$(dirname BKO_HOLT_BIN)/rescue-bin`).  That set is Bigfoot's own
   and touches no amd64 builder.  Carrying linux-arm64 in the farm's set
   instead (as holt-bin's `linux-arm64/` would be, the user's promotion) is
-  more: copy the binary, its `bko-rescue.abi.txt` and its
-  `bko-rescue.built` into an amd64 build host's
+  more: copy the binary, its `bko-rescue.abi.txt`, its `bko-rescue.built` and
+  its `bko-rescue.code` into an amd64 build host's
   `/bkoscratch/rescue-build/bin/linux-arm64/`, ask for gate:rescue's PASS on
   the controller (`testvm/test2/gate/rescue-pass COMMIT` prints it as one
   word), run `RESCUE_PASS=WORD img-refresh-rescue.sh COMMIT linux-arm64` on
@@ -1087,8 +1097,9 @@ along.
 
 No older build can pass for C's: build-holt.sh removes a platform's last
 binary, its records and any older target/ before it builds, and img-refresh-rescue.sh takes
-only builds that say they are of C (until 2026-12-22 step 4 cleared each
-platform's itself, and nothing compared the commit).  The archive carries
+only builds of C's sources, by the digest recorded of the tree they were
+built from (until 2026-12-22 step 4 cleared each platform's itself, and
+nothing compared the commit or the sources).  The archive carries
 `testvm/rescue` and the word list for bko-rescue's own tests, which the
 linux build runs: a failure there stops step 4.  linux-arm64 isn't needed for the round, which builds the
 seven.  `img_round.py plan` then sees the same holt-bin and rescue-bin on
@@ -3738,9 +3749,20 @@ two (rescue-bin's bko-rescue is the pin's too until the next refresh):
   the one of 2026-12-17, Haiku's restart (602cbef61, half of it bko-rescue's)
   could only FAIL, and a FAIL counts against the published image.  So while
   rescue-bin is behind holt/, as it is between image rounds, the cells are
-  not runnable (`refresh rescue-bin first`, with the command): HoltTest2 runs
-  the rest and neither fails nor stops for them, and a note in its plan and
-  report names them.  So too with holt/ uncommitted and with `--holt-bin`.
+  not runnable (`refresh rescue-bin first`, with the build and the command):
+  HoltTest2 runs the rest and neither fails nor stops for them, and a note in
+  its plan and report names them.  So too with holt/ uncommitted and with
+  `--holt-bin`.
+- **An older bko-rescue than rescue/'s** (since 2026-12-24) is still one a
+  round may ship, where holt/ hasn't moved, so its cells run; but each says
+  so, and a note in the plan and the report: `bko-rescue not tested as
+  rescue/ has it now`, with the commits since (not of tests, comments,
+  documents or version lines alone).  Where a run could tell nothing new the
+  cell is not runnable until the refresh: its newest run of the same two
+  binaries is a FAIL (a fix in rescue/ isn't in them), or its launcher,
+  bko-store or driver has changed since as well, and the two haven't passed
+  with it as it is.  An image that carries that pair then needs a refresh and
+  a rebuild, or a run by hand.
 - The launcher and bko-store are the checkout's, as the next image's;
   rustic-bko is the pinned image's.
 - The row (rows_holt.py) has both sha256s as the image gave them once they
@@ -3753,7 +3775,7 @@ two (rescue-bin's bko-rescue is the pin's too until the next refresh):
 
 | Change | The cells |
 |---|---|
-| no PASS yet; the last run failed | due |
+| no PASS yet; the last run failed | due (not once rescue/ has moved on from the one that failed: above) |
 | rescue-bin's bko-rescue (a refresh) | that platform's due (`changed:bin`) |
 | ht1.sh or ht1-bsd.sh (another variant's blocks aside), rescue-drive.py, config-part.py, img-boot.py, boot-test.py, drive.py, screen.py, the platform's launcher, bko-store; judge.py; the guest | due, as for any HoltTest2 cell's harness, judge and guest |
 | any bko-holt change but comments, tests and version lines, or one git can't show | due (`holt:pair`): ImgTest2 wants a PASS of the two together |

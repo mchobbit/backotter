@@ -2178,10 +2178,12 @@ class FsAnduinos(unittest.TestCase):
         anduinos directory): grub-install may rewrite EFI/BOOT as before."""
         for d in ("ubuntu", "anduinos"):
             src = {"boot/efi/EFI": meta("dir"), "boot/efi/EFI/BOOT": meta("dir"), "boot/efi/EFI/BOOT/BOOTX64.EFI": meta("file"),
-                   f"boot/efi/EFI/{d}": meta("dir"), f"boot/efi/EFI/{d}/shimx64.efi": meta("file"), f"boot/efi/EFI/{d}/grubx64.efi": meta("file"), **GRUB_EFI}
+                   f"boot/efi/EFI/{d}": meta("dir"), f"boot/efi/EFI/{d}/shimx64.efi": meta("file"), f"boot/efi/EFI/{d}/grubx64.efi": meta("file"), **GRUB_EFI,
+                   "usr/lib/shim/shimx64.efi.signed": meta("file", sha256="cd")}
             a = copy.deepcopy(src)
             for p in a:
-                a[p].update(sha256="cd", mtime=2)
+                if p.startswith("boot/"):
+                    a[p].update(sha256="cd", mtime=2)
             rc, out = self.judge(src, a)
             self.assertEqual(rc, 0, f"{d}: {out}")
             self.assertNotIn("AnduinOS", out)
@@ -3058,7 +3060,7 @@ vm_up() { echo up >> "$R/calls"; cp "$R/default" "$R/booted"; rm -f "$R/next"; }
 vm_wait() { :; }
 gvars() { VFW=(); }
 bootstate() { echo running; }
-eval "$(sed -n '/^kdelinux_oneshot() {/,/^}$/p; /^kdelinux_source() {/,/^}$/p; /^kdelinux_judge_boot() {/,/^}$/p; /^kdelinux_verify() {/,/^}$/p' "$HERE/ht1.sh")"
+eval "$(sed -n '/^bootstate_known() {/,/^}$/p; /^kdelinux_oneshot() {/,/^}$/p; /^kdelinux_source() {/,/^}$/p; /^kdelinux_judge_boot() {/,/^}$/p; /^kdelinux_verify() {/,/^}$/p' "$HERE/ht1.sh")"
 "$3"; echo "rc $? fails $fails" >> "$R/report.txt"
 '''
 
@@ -3450,7 +3452,7 @@ vm_up() { echo up >> "$R/calls"; cp "$R/default" "$R/booted"; rm -f "$R/next"; }
 vm_wait() { :; }
 gvars() { VFW=(); }
 bootstate() { echo running; }
-eval "$(sed -n '/^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_sb_words() {/,/^}$/p; /^gnomeos_oneshot() {/,/^}$/p; /^gnomeos_tpm() {/,/^}$/p; /^gnomeos_source() {/,/^}$/p; /^gnomeos_judge_boot() {/,/^}$/p; /^gnomeos_cell_c() {/,/^}$/p; /^gnomeos_load_check() {/,/^}$/p; /^gnomeos_verify() {/,/^}$/p' "$HERE/ht1.sh")"
+eval "$(sed -n '/^bootstate_known() {/,/^}$/p; /^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_sb_words() {/,/^}$/p; /^gnomeos_oneshot() {/,/^}$/p; /^gnomeos_tpm() {/,/^}$/p; /^gnomeos_source() {/,/^}$/p; /^gnomeos_judge_boot() {/,/^}$/p; /^gnomeos_cell_c() {/,/^}$/p; /^gnomeos_load_check() {/,/^}$/p; /^gnomeos_verify() {/,/^}$/p' "$HERE/ht1.sh")"
 "$3"; echo "rc $? fails $fails" >> "$R/report.txt"
 '''
 
@@ -3683,7 +3685,7 @@ vm_up() { echo "up $*" >> "$R/calls"; [[ -n ${NOPROMPT:-} ]] || printf 'Please e
 vm_wait() { :; }
 vm_reboot() { echo reboot >> "$R/calls"; [[ -z ${REPROMPT:-} ]] || printf 'Please enter recovery key for disk root: \n' >> "$R/logs/restored-d-serial.log"; }
 vm_down() { echo down >> "$R/calls"; }
-eval "$(sed -n '/^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_tpm() {/,/^}$/p; /^gnomeos_cell_d() {/,/^}$/p' "$HERE/ht1.sh")"
+eval "$(sed -n '/^bootstate_known() {/,/^}$/p; /^GNOMEOS_PROMPT=/p; /^gnomeos_is() {/p; /^gnomeos_tpm() {/,/^}$/p; /^gnomeos_cell_d() {/,/^}$/p' "$HERE/ht1.sh")"
 gnomeos_cell_d; echo "rc $? fails $fails" >> "$R/report.txt"
 '''
 
@@ -4747,18 +4749,26 @@ class FsBootStage(unittest.TestCase):
 
     LABEL, NONE = label("system_u:object_r:boot_t:s0"), label("system_u:object_r:unlabeled_t:s0")
     # A Debian-like UEFI source through shim, its packages' files in /usr
-    # newer ("cd") than their copies in /boot/grub and on the ESP ("ab").
+    # newer ("cd"; each loader's its own) than their copies in /boot/grub and
+    # on the ESP.
     SRC = {"boot": meta("dir"), "boot/vmlinuz-6.1": meta("file"), "boot/grub": meta("dir"), "boot/grub/fonts": meta("dir"),
            "boot/grub/fonts/unicode.pf2": meta("file"), "boot/grub/locale": meta("dir"), "boot/grub/locale/de.mo": meta("file"),
            "boot/grub/themes": meta("dir"), "boot/grub/themes/mine": meta("dir"), "boot/grub/themes/mine/theme.txt": meta("file"),
            "boot/grub/grub.cfg": meta("file"), "boot/grub/grubenv": meta("file"), "boot/grub/user.cfg": meta("file", mode=0o600),
            "boot/grub/custom.cfg": meta("file"), **GRUB_EFI, "boot/grub/x86_64-efi/normal.mod": meta("file"), "boot/grub/x86_64-efi/old.mod": meta("file"),
            "boot/efi": meta("dir"), "boot/efi/EFI": meta("dir"), DEB_ID: meta("dir"), "boot/efi/EFI/BOOT": meta("dir"), "boot/efi/EFI/Microsoft": meta("dir"),
-           **{f"{DEB_ID}/{f}": meta("file") for f in ("shimx64.efi", "grubx64.efi", "mmx64.efi", "BOOTX64.CSV", "grub.cfg")},
-           "boot/efi/EFI/BOOT/BOOTX64.EFI": meta("file"), "boot/efi/EFI/Microsoft/bootmgfw.efi": meta("file"),
+           **{f"{DEB_ID}/{f}": meta("file", sha256=f"old {f}") for f in ("shimx64.efi", "grubx64.efi", "mmx64.efi", "BOOTX64.CSV", "grub.cfg")},
+           "boot/efi/EFI/BOOT/BOOTX64.EFI": meta("file", sha256="old shimx64.efi"), "boot/efi/EFI/Microsoft/bootmgfw.efi": meta("file"),
            **{p: meta("file", sha256="cd") for p in ("usr/lib/grub/x86_64-efi/normal.mod", "usr/lib/grub/x86_64-efi/new.mod", "usr/share/grub/unicode.pf2",
-                                                     "usr/share/locale/de/LC_MESSAGES/grub.mo", "usr/lib/shim/shimx64.efi.signed",
-                                                     "usr/lib/shim/mmx64.efi", "usr/lib/grub/x86_64-efi-signed/grubx64.efi.signed")}}
+                                                     "usr/share/locale/de/LC_MESSAGES/grub.mo")},
+           **{f"usr/lib/{p}": meta("file", sha256=h) for p, h in {
+               "shim/shimx64.efi.signed": "shim", "shim/shimx64.efi": "shim, unsigned", "shim/mmx64.efi.signed": "mm", "shim/mmx64.efi": "mm, unsigned",
+               "shim/fbx64.efi.signed": "fb", "shim/BOOTX64.CSV": "csv", "grub/x86_64-efi-signed/grubx64.efi.signed": "grub",
+               "grub/x86_64-efi-signed/gcdx64.efi.signed": "gcd", "grub/x86_64-efi/monolithic/grubx64.efi": "grub, unsigned"}.items()}}
+    FB = "boot/efi/EFI/BOOT/BOOTX64.EFI"
+    # What load's grub-install then leaves of the loaders, and its core.efi.
+    LOADERS = {f"{DEB_ID}/shimx64.efi": "shim", f"{DEB_ID}/grubx64.efi": "grub", f"{DEB_ID}/mmx64.efi": "mm", f"{DEB_ID}/BOOTX64.CSV": "csv", FB: "shim"}
+    CORED = {CORE: {"sha256": "core", "mtime": 2}}
 
     def judge(self, before, changes, *args, add=(), gone=()):
         """The judgment of BEFORE's restore with CHANGES ({path: fields}),
@@ -4786,11 +4796,12 @@ class FsBootStage(unittest.TestCase):
     def test_what_the_tools_write_is_excused(self):
         new = {"sha256": "cd", "mtime": 2}
         out = self.excused(self.SRC, {
-            **{p: new for p in ("boot/grub/grub.cfg", "boot/grub/fonts/unicode.pf2", "boot/grub/locale/de.mo", "boot/grub/x86_64-efi/normal.mod", CORE,
-                                f"{DEB_ID}/shimx64.efi", f"{DEB_ID}/grubx64.efi", f"{DEB_ID}/mmx64.efi", f"{DEB_ID}/grub.cfg", "boot/efi/EFI/BOOT/BOOTX64.EFI")},
+            **{p: new for p in ("boot/grub/grub.cfg", "boot/grub/fonts/unicode.pf2", "boot/grub/locale/de.mo", "boot/grub/x86_64-efi/normal.mod", f"{DEB_ID}/grub.cfg")},
+            **{p: {"sha256": h, "mtime": 2} for p, h in self.LOADERS.items()}, **self.CORED,
             **{p: {"mtime": 2} for p in ("boot/grub", "boot/grub/fonts", "boot/grub/locale", "boot/grub/x86_64-efi", "boot/grub/grubenv",
-                                         "boot/efi/EFI", DEB_ID, f"{DEB_ID}/BOOTX64.CSV", "boot/efi/EFI/BOOT")}},
-            add={"boot/grub/x86_64-efi/new.mod": meta("file", sha256="cd"), "boot/efi/EFI/BOOT/mmx64.efi": meta("file", sha256="cd")},
+                                         "boot/efi/EFI", DEB_ID, "boot/efi/EFI/BOOT")}},
+            add={"boot/grub/x86_64-efi/new.mod": meta("file", sha256="cd"), "boot/efi/EFI/BOOT/mmx64.efi": meta("file", sha256="mm"),
+                 "boot/efi/EFI/BOOT/fbx64.efi": meta("file", sha256="fb"), "boot/efi/EFI/BOOT/grubx64.efi": meta("file", sha256="grub")},
             gone=["boot/grub/x86_64-efi/old.mod"])
         self.assertIn("rewrite /boot/grub", out)
         self.assertIn(ESP_GRUB, out)
@@ -4829,6 +4840,54 @@ class FsBootStage(unittest.TestCase):
         self.counts("extra: 1: boot/efi/EFI/other", self.SRC, {}, add={"boot/efi/EFI/other": meta("dir")})
         self.counts(f"missing: 1: {DEB_ID}/shimx64.efi", self.SRC, {}, gone=[f"{DEB_ID}/shimx64.efi"])
 
+    def test_each_loader_has_the_bytes_its_name_says(self):
+        """Another packaged EFI binary's under its name counts: GRUB's
+        unsigned core.efi for the signed grubx64.efi above all, which boots
+        without Secure Boot only."""
+        every = {"shim", "shim, unsigned", "mm", "mm, unsigned", "fb", "csv", "grub", "grub, unsigned", "gcd", "core"}
+        for h in sorted(every):
+            wrong = sorted(p for p, right in self.LOADERS.items() if h != right)
+            with self.subTest(h=h):
+                self.counts(f"content: {len(wrong)}: {', '.join(wrong)}", self.SRC, {**self.CORED, **{p: {"sha256": h, "mtime": 2} for p in self.LOADERS}})
+        for f, right in (("fbx64.efi", "fb"), ("mmx64.efi", "mm"), ("grubx64.efi", "grub")):
+            p = f"boot/efi/EFI/BOOT/{f}"
+            for h in ("core", "shim"):
+                self.counts(f"extra: 1: {p}", self.SRC, self.CORED, add={p: meta("file", sha256=h)})
+            self.excused(self.SRC, self.CORED, add={p: meta("file", sha256=right)})
+        new = {p: e for p, e in self.SRC.items() if p != self.FB}
+        self.counts(f"extra: 1: {self.FB}", new, self.CORED, add={self.FB: meta("file", sha256="grub")})
+        self.excused(new, self.CORED, add={self.FB: meta("file", sha256="shim")})
+
+    def test_ubuntus_names(self):
+        """Its shim is one of update-alternatives' files, its MokManager has no other name."""
+        src = {**self.SRC, "usr/lib/shim/shimx64.efi.signed": meta("symlink", target="/etc/alternatives/shimx64.efi.signed"),
+               "usr/lib/shim/shimx64.efi.signed.latest": meta("file", sha256="shim"), "usr/lib/shim/shimx64.efi.signed.previous": meta("file", sha256="old")}
+        del src["usr/lib/shim/mmx64.efi.signed"]
+        new = {**self.CORED, **{p: {"sha256": h, "mtime": 2} for p, h in self.LOADERS.items()}, f"{DEB_ID}/mmx64.efi": {"sha256": "mm, unsigned"}}
+        self.excused(src, new)
+        self.counts(f"content: 1: {DEB_ID}/shimx64.efi", src, {**new, f"{DEB_ID}/shimx64.efi": {"sha256": "shim, unsigned"}})
+
+    def test_grub_at_the_fallback_path_beside_a_shim(self):
+        """Linux Lite's and Sparky's installer copies the signed GRUB there,
+        and load renews the copy; a shim there on the source stays one."""
+        src = {**self.SRC, self.FB: meta("file", sha256="old"), f"{DEB_ID}/grubx64.efi": meta("file", sha256="old")}
+        new = {**self.CORED, f"{DEB_ID}/grubx64.efi": {"sha256": "grub", "mtime": 2}}
+        self.excused(src, {**new, self.FB: {"sha256": "grub", "mtime": 2}})
+        self.counts(f"content: 1: {self.FB}", src, {**new, self.FB: {"sha256": "core", "mtime": 2}})
+        self.counts(f"content: 1: {self.FB}", {**src, self.FB: self.SRC[self.FB]}, {**new, self.FB: {"sha256": "grub", "mtime": 2}})
+
+    def test_grub_with_no_signed_package(self):
+        """Kali: shim's packages, and no signed GRUB, so grub-install writes
+        core.efi, beside an old shim and at the fallback path too."""
+        src = {p: e for p, e in self.SRC.items() if "x86_64-efi-signed" not in p}
+        self.excused(src, {**self.CORED, f"{DEB_ID}/grubx64.efi": {"sha256": "core"}, self.FB: {"sha256": "core"}})
+        for h in ("grub, unsigned", "shim"):
+            self.counts(f"content: 1: {DEB_ID}/grubx64.efi", src, {**self.CORED, f"{DEB_ID}/grubx64.efi": {"sha256": h}})
+        # A signed GRUB and no signed shim: the signed GRUB at both.
+        src = {p: e for p, e in self.SRC.items() if p != "usr/lib/shim/shimx64.efi.signed"}
+        self.excused(src, {**self.CORED, f"{DEB_ID}/grubx64.efi": {"sha256": "grub"}, self.FB: {"sha256": "grub"}})
+        self.counts(f"content: 1: {self.FB}", src, {**self.CORED, self.FB: {"sha256": "core"}})
+
     def test_an_esp_no_tool_writes_is_the_sources(self):
         """/boot/grub2 through shim (Fedora: load keeps the ESP); a second ESP; a BIOS source's."""
         fedora = {**{p: e for p, e in self.SRC.items() if not p.startswith("boot/grub")}, "boot/grub2": meta("dir"), "boot/grub2/grub.cfg": meta("file")}
@@ -4860,10 +4919,10 @@ class FsBootStage(unittest.TestCase):
 
     def test_another_systems_grub_on_the_esp(self):
         """Two bootloader-ids: the one whose GRUB is this system's package's is this system's."""
-        src = {**self.SRC, f"{DEB_ID}/grubx64.efi": meta("file", sha256="cd"), "boot/efi/EFI/mint/grubx64.efi": meta("file", sha256="aa")}
+        src = {**self.SRC, f"{DEB_ID}/grubx64.efi": meta("file", sha256="grub"), "boot/efi/EFI/mint/grubx64.efi": meta("file", sha256="aa")}
         self.excused(src, {f"{DEB_ID}/grubx64.efi": {"mtime": 2}})
         self.counts(["content: 1: boot/efi/EFI/mint/grubx64.efi", "mtime: 1: boot/efi/EFI/mint/grubx64.efi"],
-                    src, {"boot/efi/EFI/mint/grubx64.efi": {"sha256": "cd", "mtime": 2}})
+                    src, {"boot/efi/EFI/mint/grubx64.efi": {"sha256": "grub", "mtime": 2}})
 
     def test_grub_at_the_removable_path_only(self):
         """Peppermint: shim, GRUB and MokManager are in EFI/BOOT alone."""
@@ -4873,9 +4932,10 @@ class FsBootStage(unittest.TestCase):
 
     def test_arm64s_names(self):
         src = {p.replace("x64", "aa64").replace("X64", "AA64").replace("x86_64", "arm64"): e for p, e in self.SRC.items()}
-        self.excused(src, {**{f"{DEB_ID}/{f}": {"sha256": "cd", "mtime": 2} for f in ("shimaa64.efi", "grubaa64.efi", "mmaa64.efi")},
-                           "boot/efi/EFI/BOOT/BOOTAA64.EFI": {"sha256": "cd"}, "boot/grub/arm64-efi/normal.mod": {"sha256": "cd"}})
-        self.counts(f"content: 1: {DEB_ID}/shimaa64.efi", src, {f"{DEB_ID}/shimaa64.efi": {"sha256": "ff"}})
+        self.excused(src, {**{p.replace("x64", "aa64").replace("X64", "AA64"): {"sha256": h, "mtime": 2} for p, h in self.LOADERS.items()},
+                           "boot/grub/arm64-efi/normal.mod": {"sha256": "cd"}})
+        for p, h in ((f"{DEB_ID}/shimaa64.efi", "ff"), (f"{DEB_ID}/grubaa64.efi", "core"), ("boot/efi/EFI/BOOT/BOOTAA64.EFI", "grub")):
+            self.counts(f"content: 1: {p}", src, {"boot/grub/arm64-efi/core.efi": {"sha256": "core"}, p: {"sha256": h}})
 
     def test_opensuses_and_the_stores_packages(self):
         """openSUSE's GRUB files are in usr/share/grub2, NixOS's in the store."""
@@ -4890,6 +4950,12 @@ class FsBootStage(unittest.TestCase):
         sd = "boot/EFI/systemd/systemd-bootx64.efi"
         self.excused(src, {sd: {"sha256": "cd", "mtime": 2}, "boot/loader/random-seed": {"sha256": "ff"}}, add={"boot/loader/keys": meta("dir")})
         self.counts(f"content: 1: {sd}", src, {sd: {"sha256": "ff"}})
+        # The signed one alone, where the package has it; GRUB's and shim's are no copy of it.
+        pkg, fb = "usr/lib/systemd/boot/efi/systemd-bootx64.efi.signed", "boot/EFI/BOOT/BOOTX64.EFI"
+        two = {**src, pkg: meta("file", sha256="signed"), "usr/lib/shim/shimx64.efi.signed": meta("file", sha256="shim"), CORE: meta("file", sha256="core")}
+        self.excused(two, {sd: {"sha256": "signed"}, fb: {"sha256": "signed"}})
+        for h in ("cd", "shim", "core"):
+            self.counts(f"content: 2: {fb}, {sd}", two, {sd: {"sha256": h}, fb: {"sha256": h}})
         # Through shim load installs none.
         self.counts(f"content: 1: {sd}", {**src, "boot/EFI/systemd/shim.efi": meta("file")}, {sd: {"sha256": "cd"}})
 
@@ -8032,7 +8098,7 @@ sshk() { shift; echo "ssh $*" >> "$R/calls"; [[ $1 != STATE ]] || cat "$R/state-
 vm_reboot() { echo "reboot ${2:-}" >> "$R/calls"; [[ -z ${NO_BOOT:-} ]] || return 1
     [[ -n ${IGNORE_OTHER:-} ]] || { if grep -q A "$R/booted"; then echo B; else echo A; fi > "$R/b"; mv "$R/b" "$R/booted"; }; }
 bootstate() { echo running; }
-eval "$(sed -n '/^steamos_is() {/p; /^steamos_state() {/p; /^bootstate_same() {/,/^}$/p' "$HERE/ht1.sh")"
+eval "$(sed -n '/^steamos_is() {/p; /^steamos_state() {/p; /^bootstate_known() {/,/^}$/p; /^bootstate_same() {/,/^}$/p' "$HERE/ht1.sh")"
 eval "$(for f in reboot_other source judge_boot bootstate verify; do sed -n "/^steamos_$f() {/,/^}$/p" "$HERE/ht1.sh"; done)"
 "$3"; echo "rc $? fails $fails" >> "$R/report.txt"
 '''

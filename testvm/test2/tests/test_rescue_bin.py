@@ -998,12 +998,12 @@ esac
 
     def test_a_failed_build_leaves_nothing_of_the_last_one(self):
         self.assertEqual(self.build().returncode, 0)
-        self.assertEqual(sorted(os.listdir(self.out)), ["bko-rescue", "bko-rescue.abi.txt", "bko-rescue.built"])
+        self.assertEqual(sorted(os.listdir(self.out)), ["bko-rescue", "bko-rescue.abi.txt", "bko-rescue.built", "bko-rescue.code"])
         # (A call refused before it builds, no TMPDIR here, leaves the last build as it was.)
         r = subprocess.run([BASH, self.BUILD_HOLT, self.PLAT], capture_output=True, text=True, timeout=60,
                            env={"PATH": os.environ["PATH"], "HOME": self.t, "HOLT_CRATE": "rescue", "HOLT_SRC": self.src,
                                 "HOLT_OUT": self.out, "HOLT_LOGS": self.logs})
-        self.assertEqual((r.returncode, len(os.listdir(self.out))), (2, 3), r.stdout + r.stderr)
+        self.assertEqual((r.returncode, len(os.listdir(self.out))), (2, 4), r.stdout + r.stderr)
         self.assertEqual(self.build(BUILD_RC=1).returncode, 1)
         self.assertEqual(os.listdir(self.out), [])
 

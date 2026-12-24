@@ -146,6 +146,12 @@ def img_round():
     return _img_round[0]
 
 
+def rescue_refresh(commit, plats=""):
+    """How rescue-bin gets COMMIT's bko-rescue: the build too, which img-refresh-rescue.sh only copies."""
+    return (f"build bko-rescue from {commit}, build-holt.sh with HOLT_CRATE=rescue, then stick/img-refresh-rescue.sh {commit}{plats}:"
+            ' docs/design/rescue-tui.md, "The first image round after this", steps 4 and 5')
+
+
 def image_day(im):
     """The day (YYYYMMDD) in the file name of image IM (facts.images's), or None."""
     m = IMAGE_DAY.search((im.get("test") or {}).get("name") or (im.get("release") or {}).get("name") or "")
@@ -324,6 +330,7 @@ class PlanCell:
                                        # bko-rescue's untested, its gap, and hosts, {host: its image's}, where the
                                        # hosts' images differ: Planner.judge_rescue)
         self.fp_carry = False          # its guest change is only the fingerprint's transition (not serialized)
+        self.panel = []                # carried past a new rustic-bko: the panel's cells its row waits for (not serialized)
 
     @property
     def key(self):
@@ -374,6 +381,8 @@ class Plan:
                    unmapped=self.unmapped, cells=[c.to_json() for c in self.cells])
         if self.options:
             out["options"] = self.options
+        if self.first:      # (a resume may still have the queue to write)
+            out["first"] = self.first
         return out
 
     def render(self):
@@ -389,6 +398,17 @@ def pass_like(r):
 
 def row_t(r):
     return r.get("t") or ""
+
+
+def own_fail(r, name, flakes):
+    """Whether R, a valid and committed row of guest NAME, is a FAIL of its own run that counts at any key:
+    Planner.failed_since says which don't.  A known flake is one that SticTest2 marked, or that its own
+    rule (rows_stic.known_flake) finds in FLAKES, the flakes file as it is now: with no other fault beside it."""
+    from . import rows_stic
+    x = r.get("extra") or {}
+    return r.get("kind") == "run" and r.get("verdict") in ("FAIL", "FLAKY-FAIL") and r.get("rule") not in BY_HAND \
+        and not x.get("to_class_only") and not x.get("flake") \
+        and not rows_stic.known_flake(flakes if isinstance(flakes, list) else [], name, r.get("fails") or [])
 
 
 def needs_set(r):
@@ -502,6 +522,7 @@ class View:
         self.rescuer_names = []
         self.plan_stages = None
         self.unfit = False         # +rescue: no image round ships the two binaries it would test (why_not says why)
+        self.behind = None         # +rescue: (what rescue/ has that rescue-bin hasn't, why the cell doesn't run or None)
 
 
 # The gate's layers run amd64 binaries and guests (cmp-bin, run-all.sh's guests, the forks'
@@ -541,6 +562,7 @@ class Planner:
         self._tree_holt_code = None
         self._holt_from = None
         self._unfit = {}
+        self._behind = {}
         self._estimator = None
         self.heads = ctx.options.get("heads")
         self.opts = {}
@@ -1467,21 +1489,30 @@ class Planner:
     def place_rescue(self, v):
         """A +rescue cell goes to the hosts with its platform's image whose rescue-bin has the
         platform's bko-rescue, the one the run puts on it, and one an image round would ship with
-        this run's bko-holt (rescue_unfit)."""
+        this run's bko-holt (rescue_unfit).  Where rescue/ has changed since that bko-rescue, the
+        cell and a note say so, and it doesn't run where that could tell nothing new (rescue_spent)."""
         plat = self.spec_plat(v.name)
         self.place_pinned(v, plat)
         have = [h for h in v.hosts if self.rescue_bin_of(h, plat)]
         fit = [h for h in have if not self.rescue_unfit(h, plat)]
         if v.hosts and not have:
             v.why_not = (f"no rescue-bin/{plat}/bko-rescue on {', '.join(v.hosts)}: the next image's comes from there"
-                         f" (stick/img-refresh-rescue.sh COMMIT {plat})")
+                         f" ({rescue_refresh('COMMIT', ' ' + plat)})")
         elif have and not fit:
             v.unfit, v.why_not = True, self.rescue_unfit(have[0], plat)
         elif len(fit) < len(v.hosts):
             v.pc.reasons_extra = list(getattr(v.pc, "reasons_extra", None) or []) + [
                 f"only {', '.join(fit)} have rescue-bin/{plat}/bko-rescue" +
                 (", one that goes with this bko-holt" if len(fit) < len(have) else "")]
-        v.hosts = fit
+        old = {h: x for h, x in ((h, self.rescue_behind(h, plat)) for h in fit) if x}
+        spent = {h: x for h, x in ((h, self.rescue_spent(v.cell, h, plat)) for h in old) if x}
+        v.hosts = [h for h in fit if h not in spent]
+        if old and not v.hosts:
+            v.behind = old[fit[0]], spent[fit[0]]
+            v.why_not = f"refresh rescue-bin first ({rescue_refresh(self.ctx.head)}): {v.behind[0]}; {v.behind[1]}"
+        elif v.hosts and all(h in old for h in v.hosts):
+            v.behind = old[v.hosts[0]], None
+            v.pc.reasons_extra = list(getattr(v.pc, "reasons_extra", None) or []) + [f"{v.behind[0]}: refresh rescue-bin to test that"]
 
     def rescue_bin_of(self, h, plat):
         """The sha256 of PLAT's bko-rescue in host H's rescue-bin (the next image's), or None."""
@@ -1519,22 +1550,68 @@ class Planner:
         why = rnd.rescue_check({"P": {"holt": hc, "holt_bin": True, "rescue": rc, "rescue_bin": True}}, ["P"], ancestor)[0].get("P")
         if not why:
             return None
-        do = f"refresh rescue-bin first (stick/img-refresh-rescue.sh {head if hc else 'COMMIT'})"
+        do = f"refresh rescue-bin first ({rescue_refresh(head if hc else 'COMMIT')})"
         if hc and rc and ancestor(rc, hc) is True:
             return f"{do}: its bko-rescue is {rc[:9]}'s, this bko-holt {hc[:9]}'s, and no image round ships an older bko-rescue"
         if not hc and not self.opts.get("holt_sha256"):
             return f"commit holt/ and {do}: this bko-holt is no commit's, so no image round ships it"
         return f"no image round ships rescue-bin's bko-rescue with this bko-holt: {why}"
 
-    def rescue_unfit_note(self, views):
-        """The plan's and the report's note of the +rescue cells rescue_unfit keeps from running: what
-        this run leaves untested, however long rescue-bin stays behind."""
-        by = {}
+    def rescue_behind(self, h, plat):
+        """What HEAD has of bko-rescue's program and host H's rescue-bin's bko-rescue hasn't, in words, or
+        None: nothing but comments, test code and version lines, or a bko-rescue newer than HEAD.  (A round
+        may ship it all the same: rescue_check asks only what bko-holt it goes with.)"""
+        git, head = self.ctx.git, self.ctx.head
+        rc = (((self.ctx.facts.get(h) or {}).get("rescue_bin") or {}).get("commits") or {}).get(plat)
+        if rc not in self._behind:
+            self._behind[rc] = None
+            if rc and git.rev(rc):
+                def program(rev, p):
+                    b = git.show(rev, p)
+                    s = rustcode.shipped(b) if b is not None and p.endswith(".rs") else None
+                    return b if s is None else s
+                paths = [p for p in keys.rescue_code_paths(git.names(rc, head, keys.RESCUE_SCOPE)) if program(rc, p) != program(head, p)]
+                if not carry.version_only_files(paths, lambda p: git.show(rc, p), lambda p: git.show(head, p))[0]:
+                    n = int(git.run("rev-list", "--count", f"{rc}..{head}", "--", *paths).stdout)
+                    if n:
+                        self._behind[rc] = (f"rescue-bin's bko-rescue is {rc[:9]}'s, and rescue/ has changed since "
+                                            f"({n} commit{'s' if n > 1 else ''}: {', '.join(paths[:3])}{' ...' if len(paths) > 3 else ''})")
+        return self._behind[rc]
+
+    def rescue_spent(self, cell, h, plat):
+        """Why +rescue CELL can tell nothing new of host H's rescue-bin's bko-rescue, which rescue/ has moved on
+        from (rescue_behind), or None: its newest run of these two binaries failed, or what drives bko-rescue in
+        the run (the files its entry has and the +img cell's hasn't: the launcher, the driver) has changed since
+        too, and that run was no PASS with them as they are."""
+        v, name = View(cell, "holt"), f"{plat}/bko-rescue"
+        rows = (self.bin_rows().get(("holt", name, f"sha256:{self.rescue_bin_of(h, plat)}")) or {}).get(cell) or ()
+        was = next((r for r in rows if r.get("kind") == "run"), None)
+        if was and was.get("verdict") == "FAIL" and self.own_fail(v, was) \
+                and was["inputs"]["bin"].get(f"{plat}/bko-holt") == "code:" + self.tree_holt_code():
+            return f"its newest run of these two binaries is a FAIL ({was.get('id')})"
+        sf, rc = self.ctx.specs.get("holt"), self.ctx.facts[h]["rescue_bin"]["commits"][plat]
+        own, img = (keys._list(sf.entry(v.name, x).get("harness")) for x in ("rescue", "img"))
+        moved = sorted(self.changed_paths(rc, {}, [p for p in own if p not in img]))
+        now = {p: f"sha256:{self.ctx.src.sha256(p)}" for p in moved}
+        if not moved or was and pass_like(was) and now.items() <= ((was.get("inputs") or {}).get("harness") or {}).items():
+            return None
+        return f"{', '.join(moved)} changed since too, and a run would pair {'them' if len(moved) > 1 else 'it'} with the old bko-rescue"
+
+    def rescue_notes(self, views):
+        """The plan's and the report's notes of what the +rescue cells leave untested, however long rescue-bin
+        stays behind: those rescue_unfit keeps from running, and what rescue/ has that rescue-bin hasn't."""
+        by, behind = {}, {}
         for v in views:
             if v.unfit:
                 by.setdefault(v.why_not, []).append(v.cell)
+            elif v.behind:
+                behind.setdefault(v.behind[0], {}).setdefault(v.behind[1], []).append(v.cell)
         for why, cells in by.items():
             self.notes.append(f"bko-rescue not tested with this bko-holt: {', '.join(cells)} not run ({why})")
+        for what, whys in behind.items():
+            self.notes.append(f"bko-rescue not tested as rescue/ has it now ({what}): " + "; ".join(
+                f"{', '.join(cells)} " + (f"not run ({why})" if why else "on the older one") for why, cells in whys.items()) +
+                f"; to test it, {rescue_refresh(self.ctx.head)}")
 
     def spec_plat(self, guest):
         """The platform of holt source GUEST (holt/spec.json's plat; linux without one)."""
@@ -1752,8 +1829,8 @@ class Planner:
         at_k = [r for r in v.rows if r.get("key") in ks and r.get("kind") in DECISIVE_KINDS
                 and r.get("verdict") in DECISIVE_VERDICTS]
         later = self.failed_since(v)
-        if later is not None and v.family in OWN_FAILS and not any(r.get("kind") == "run" for r in at_k):
-            at_k = []               # (a class or carried PASS at this key answers no FAIL of the cell's own)
+        if later is not None and v.family in OWN_FAILS:
+            at_k = self.answers(v, later, at_k)
         if at_k:
             top = at_k[0]
             failing = []
@@ -1835,18 +1912,22 @@ class Planner:
                 return r
         return None
 
+    def answers(self, v, later, at_k):
+        """The rows of AT_K, V's at today's keys, that say something of LATER (failed_since's): its own runs'
+        alone, as a class or carried PASS ran nothing here, whenever it was written.  When they all passed,
+        before LATER then, only with one at today's key of the host LATER failed on: the change that
+        failed there is gone again.  Another host's older PASS never had that change: none, then."""
+        own, newest = [r for r in at_k if r.get("kind") == "run"], {}
+        for r in own:
+            newest.setdefault(r.get("key"), r)
+        if self.own_fail(v, later) and all(pass_like(r) for r in newest.values()) \
+                and v.pc.keys.get(later.get("host")) not in newest:
+            return []
+        return own
+
     def own_fail(self, v, r):
         """Whether R is a FAIL of V's own that counts at any key (failed_since says which don't)."""
-        return r.get("kind") == "run" and r.get("verdict") in ("FAIL", "FLAKY-FAIL") and self.valid(r)[1] \
-            and r.get("rule") not in BY_HAND and not (r.get("extra") or {}).get("to_class_only") \
-            and not self.known_flake(v, r)
-
-    def known_flake(self, v, r):
-        """Whether R's FAILs are a known flake: marked so (SticTest2), or by the flakes file as it is now."""
-        from . import run as runmod
-        flakes = self.ctx.specs.json(FLAKES)[0]
-        return bool((r.get("extra") or {}).get("flake") or runmod.match_flake(
-            v.name, "\n".join(r.get("fails") or []), flakes if isinstance(flakes, list) else []))
+        return self.valid(r)[1] and own_fail(r, v.name, self.ctx.specs.json(FLAKES)[0])
 
     def panel_owed(self, v, at_k, ks):
         """img:P whose newest decisive row at its key leaves the panel owed, failed, or blocked
@@ -2470,7 +2551,8 @@ class Planner:
         # ship the two; a run by hand, the pinned image's own two.
         out["canary"] = cell
         up = [h for h in self.ctx.hosts if h in self.ctx.facts]
-        have = [h for h in up if self.rescue_bin_of(h, plat) == hexd and not self.rescue_unfit(h, plat)]
+        have = [h for h in up if self.rescue_bin_of(h, plat) == hexd and not self.rescue_unfit(h, plat)
+                and not (self.rescue_behind(h, plat) and self.rescue_spent(cell, h, plat))]
         if have and (code == self.tree_holt_code() or not (asked or own_bad or st in ok)):
             out["command"] = self.cell_command(cell) + (f" --hosts {','.join(have)}" if len(have) < len(up) else "")
         else:
@@ -2668,9 +2750,10 @@ class Planner:
             if v.variant is None and v.name in panel:
                 sel.append(("holt:rustic", f"rustic-bko changed ({', '.join(rb)}): {v.name} is in the "
                                            f"{'/'.join(plats)} rustic panel"))
-            elif not hb:
+            else:   # (beside a change of bko-holt too: the rule that carries that one says nothing of this one)
                 carried.append(("carry:rustic-panel", f"rustic-bko changed ({', '.join(rb)}); "
                                                       f"the {'/'.join(plats)} rustic panel covers it"))
+                pc.panel = sorted(f"holt:{g}" for g in panel)
         if ob:
             sel.append(("changed:bin", "binaries changed: " + ", ".join(ob)))
         if "guest" in G:
@@ -3168,7 +3251,7 @@ class Planner:
         for v in views:
             self.classify(v)
         if self.fam == "holt":
-            self.rescue_unfit_note(views)
+            self.rescue_notes(views)
             self.holt_rescuer_pass(views)
             self.holt_new_pass(views)
         if self.fam == "stic":
@@ -3371,7 +3454,8 @@ class Planner:
         others = sorted(set(self.whole) - set(cells))
         if others:      # (the family's cells this word left out: the run's report counts them too)
             self.plan.header["others"] = others
-        self.plan.header["fresh"] = report.fresh_line(self.fam, cells + others, ctx.ledger, self.policy, ctx.now)
+        self.plan.header["fresh"] = report.fresh_line(self.fam, cells + others, ctx.ledger, self.policy, ctx.now,
+                                                       ctx.head_sha256)
         if self.fam == "img" and self.plan.due():
             est = self.estimator()
             cells = [f"holt:{g}+img" for c in self.plan.due() for g in self.img_panel().get(c.cell[4:], {}).get("guests", ())]

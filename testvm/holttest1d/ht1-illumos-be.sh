@@ -4,8 +4,10 @@
 # harness and no other BSD cell is keyed by it).
 #
 # A dump whose storage.backup_sources list a BE under /var/run/bko-be gets
-# it backed up, restored and checked; every function here does nothing for a
-# dump with none (an older bko-holt's, a guest with one BE).
+# it backed up, restored and checked; every other function here does nothing
+# for a dump with none (an older bko-holt's, a guest with one BE).
+#   - The dump's inactive BEs held to the running source's own list, by name
+#     (be_dump_judge): all the rest goes by the dump.
 #   - The backup's and the verify's mounts (be_mount_lines, in mount_script):
 #     a tmpfs at MP/var/run, as the running system has, and each source on
 #     it as the dump's hint says, read-only.
@@ -167,6 +169,23 @@ PY
 
 # 0: the source's dump has inactive BEs to back up.
 be_has() { [[ -s $R/dumps/src.json && -n $(be_py names "$R/dumps/src.json" 2>/dev/null) ]]; }
+# The source's own list of its BEs, as it runs (logs/source-beadm.txt), and by
+# name each inactive one of them in the dump just made: one the dump lost is
+# neither backed up nor in the restored system's dump, and with another there
+# every check below still passes (script audit issue 17).  beadm list -H:
+# name;uuid;flags;mountpoint;space;policy;created, N the booted one's flag.
+be_dump_judge() {
+    local f=$R/logs/source-beadm.txt t="boot environments" want got lost
+    ask "$gkey" "beadm list -H" "$f" || { harness "$t: the source's own list: $ASK_WHY"; return; }
+    ((ASK_RC == 0)) && awk -F';' 'NF > 6 && $3 ~ /N/ { n++ } END { exit n != 1 }' "$f" ||
+        { harness "$t: the source's own list: beadm list -H gave none with the booted one (exit $ASK_RC): $(tail -n 1 "$f") (logs/source-beadm.txt)"; return; }
+    want=$(awk -F';' 'NF > 6 && $3 !~ /N/ { print $1 }' "$f" | sort)
+    [[ -n $want ]] || return 0   # (the booted one alone)
+    got=$(be_py names "$R/dumps/src.json" 2>&1) || { bad "$t: the dump's: $(tail -n 1 <<<"$got")"; return; }
+    lost=$(comm -23 <(echo "$want") <(cut -f1 <<<"$got" | sort))
+    if [[ -z $lost ]]; then ok "$t: the dump has the source's inactive ones, by beadm's list: $(paste -sd ' ' - <<<"$want")"
+    else bad "$t: the dump lacks $(paste -sd ' ' - <<<"$lost"), which the source's beadm lists: not backed up (logs/source-beadm.txt)"; fi
+}
 # HT_BE_MODE is one there is, in a run it can be in.
 be_mode_ok() {
     case ${HT_BE_MODE:-} in

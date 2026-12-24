@@ -98,11 +98,18 @@
 # refresh script writes), by any path, test or not (exit 2).  Exit 3: built
 # and landed, but the header test or bko-rescue's own tests failed.
 # HOLT_INFO's JSON adds "crate" and "abi" (ok or FAIL).  --reserved's WEAR_TAG is rescue:RUN:build-PLATFORM.
-# Beside the binary goes its record, bko-rescue.built, which
-# stick/img-refresh-rescue.sh holds a refresh to: commit= (the built tree's
+# Beside the binary go its two records, which stick/img-refresh-rescue.sh
+# holds a refresh to.  bko-rescue.built: commit= (the built tree's
 # rescue/COMMIT, which `git archive COMMIT` fills in; "unknown" for a checkout
-# or its rsync copy), sha256= and tests=.  The last build's binary, header
-# test and record go just before the build, so a build that fails leaves none.
+# or its rsync copy), sha256= and tests=.  bko-rescue.code, one line, "CODE
+# SHA256": the digest of the sources it was built from (t2lib/keys.py's
+# rescue_code, taken of the tree itself, so no commit handed in is trusted and
+# an edit shows) and the binary's own; production's set takes a build only when
+# CODE is its COMMIT's.  A build that went on from an earlier one's target/
+# (--keep, or a TMPDIR used before, of a tree that names no commit) gets no
+# .code: cargo goes by the files' times there, and a commit's can be older than
+# the last build.  The last build's binary, header test and records go just
+# before the build, so a build that fails leaves none.
 # tests= is "ok N" (N passed) or "FAIL" for linux and linux-arm64 when
 # HOLT_SRC holds what `cargo test` reads beside the crate, testvm/rescue and
 # holt/src/bip39-english.txt (its output: HOLT_LOGS/test.log), else "none".
@@ -302,7 +309,7 @@ refuse_shipped   # (again, just before the first write)
 refuse_pinned
 mkdir -p "$OUT" "$LOGS"
 # Just before bko-rescue's build: an older one must not pass for this build's.
-drop_last() { rm -f "$OUT/$BIN" "$OUT/$BIN.abi.txt" "$OUT/$BIN.built"; }
+drop_last() { rm -f "$OUT/$BIN" "$OUT/$BIN.abi.txt" "$OUT/$BIN.built" "$OUT/$BIN.code"; }
 
 # HOLT_INFO's JSON: PLATFORM SHA256 RUSTC [ABI] (ABI, ok or FAIL: HOLT_CRATE=rescue's).
 info() {
@@ -335,6 +342,26 @@ abi_verdict() {
         echo "build-holt: $OUT/$BIN built, but its header test failed (exit $1; $LOGS/abi.log)" >&2
         exit 3
     fi
+}
+
+# HOLT_CRATE=rescue's record, OUT/bko-rescue.code (the header).  rescue_code DIR: the digest of
+# bko-rescue's sources in DIR, a repo-shaped tree.  record_code CODE: the binary that has just
+# landed is built from CODE; none ("") leaves no record, said.
+rescue_code() {
+    local t2; t2=$(dirname "$HERE")/test2; [[ -f $t2/t2lib/keys.py ]] || t2=$WORK/testvm/test2
+    python3 -I -B -c 'import sys
+sys.path.insert(0, sys.argv[1])
+from t2lib import keys
+print(keys.rescue_code(keys.TreeSource(sys.argv[2], scope=keys.RESCUE_SCOPE)))' "$t2" "$1"
+}
+record_code() {
+    local r=$OUT/$BIN.code
+    rm -f "$r"
+    if [[ -z $1 ]]; then
+        echo "build-holt: no $r: this build can't say which sources it is from (an earlier build's target/, or no digest of them), so img-refresh-rescue.sh won't take it into production's set" >&2
+        return 0
+    fi
+    echo "$1 $(sha256sum "$OUT/$BIN" | cut -d' ' -f1)" >"$r.part" && mv -f "$r.part" "$r"
 }
 
 if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
@@ -381,6 +408,8 @@ if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
         # A recorded commit is built with no older target/: git archive gives a file its commit's
         # time, so cargo would take an older commit's sources for built and leave the last binary.
         [[ ! $(cat "$tree/rescue/COMMIT" 2>/dev/null) =~ ^[0-9a-f]{40}$ ]] || rm -rf "$TMPDIR/rescue-target"
+        code=
+        [[ -e $TMPDIR/rescue-target ]] || code=$(rescue_code "$tree") || code=
         rv=$("$(dirname "$cargo")/rustc" --version 2>/dev/null || echo unknown)
         echo "$rv"
         drop_last
@@ -397,6 +426,7 @@ if [[ $PLATFORM == linux || $PLATFORM == linux-arm64 ]]; then
         cp "$b" "$OUT/$BIN.part"
         chmod 755 "$OUT/$BIN.part"
         mv "$OUT/$BIN.part" "$OUT/$BIN"
+        record_code "$code"
         arc=0; (cd "$tree/rescue" && sh abi/check.sh "$OUT/$BIN" ${HOLT_ABI_CC:+"$HOLT_ABI_CC"}) >"$LOGS/abi.log" 2>&1 || arc=$?
         av=ok; [[ $arc == 0 ]] || av=FAIL
         tests=none
@@ -552,10 +582,15 @@ if [[ $CRATE == rescue ]]; then
     # In /tmp/rescue, the repo-shaped tree; --keep keeps its rescue/target, but not under a
     # recorded commit, which gets no older one (see the Linux branch).
     clean='rm -rf /tmp/rescue && mkdir /tmp/rescue'
-    [[ $keep == yes && ! $(cat "$SRC/rescue/COMMIT" 2>/dev/null) =~ ^[0-9a-f]{40}$ ]] &&
+    kept=no
+    [[ $keep == yes && ! $(cat "$SRC/rescue/COMMIT" 2>/dev/null) =~ ^[0-9a-f]{40}$ ]] && kept=yes &&
         clean='mkdir -p /tmp/rescue && rm -rf /tmp/rescue/holt /tmp/rescue/rescue/src /tmp/rescue/rescue/tests /tmp/rescue/rescue/abi /tmp/rescue/rescue/COMMIT'
     drop_last
+    code=
+    [[ $kept == yes ]] || code=$(rescue_code "$SRC") || code=
     tar -C "$SRC" --exclude=rescue/target -czf - rescue holt/src/json.rs | T=600 vm_ssh "$clean && cd /tmp/rescue && gzip -dc | tar -xf -"
+    [[ -z $code || $(rescue_code "$SRC") == "$code" ]] ||
+        { echo "build-holt: $SRC changed while it was copied into the guest: build again" >&2; exit 1; }
     if ! T=3600 vm_ssh "$env; cd /tmp/rescue/rescue && cargo build --release --offline 2>&1" >"$LOGS/build.log"; then
         grep -E "^(error|warning)" -A 6 "$LOGS/build.log" | head -80 >&2
         exit 1
@@ -566,6 +601,7 @@ if [[ $CRATE == rescue ]]; then
     chmod 755 "$OUT/$BIN.part"
     sum=$(sha256sum "$OUT/$BIN.part" | cut -d' ' -f1)
     mv "$OUT/$BIN.part" "$OUT/$BIN"
+    record_code "$code"
     # The header test, in this boot, with the guest's own cc and headers.
     arc=0; T=600 vm_ssh "$env; cd /tmp/rescue/rescue && sh abi/check.sh target/release/bko-rescue ${HOLT_ABI_CC:-} 2>&1" >"$LOGS/abi.log" || arc=$?
     av=ok; [[ $arc == 0 ]] || av=FAIL

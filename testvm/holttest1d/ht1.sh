@@ -366,8 +366,8 @@ ht_redump_parse
 # t2-only: no-t2-row
 # HT_NO_T2_ROW=1 (README "Comparison runs"): the run writes no Test2 ledger row, whatever
 # else it sets.  A comparison's run (a fault prep, another bko-holt by HT_HOLT_BIN) isn't
-# its cell's, and rows_holt's DEBUG_ENV knows neither HT_SOURCE_PREP nor HT_HOLT_BIN, so
-# its row would count for holt:GUEST, a planned FAIL too.  (No Test2 cell sets it.)
+# its cell's, and rows_holt's DEBUG_ENV doesn't know HT_HOLT_BIN, so its row would count
+# for holt:GUEST, a planned FAIL too.  (No Test2 cell sets it.)
 case ${HT_NO_T2_ROW:-} in
     "") ;;
     1) ht_t2_row() { echo "${0##*/}: note: no Test2 ledger row (HT_NO_T2_ROW=1)" >&2; } ;;
@@ -1034,7 +1034,7 @@ rawpart_stage() {
     local mp=$1 want got st nbd p u
     # (No dump, or a broken one: the source phase said so already.)
     [[ -s $R/dumps/src.json ]] || return 0
-    want=$(python3 -I -c "$RAWPARTS_PY" "$R/dumps/src.json" 2>/dev/null) || { say "note: rawpart: dumps/src.json unreadable: no raw partition staged"; return 0; }
+    want=$(python3 -I -c "$RAWPARTS_PY" "$R/dumps/src.json" 2>/dev/null) || { say "note: harness: rawpart: dumps/src.json unreadable: no raw partition staged"; return 0; }
     [[ -n $want ]] || return 0
     want=$(sort <<<"$want")
     st=/run/vm-mount/$(systemd-escape --path "$(realpath "$mp")")
@@ -1133,7 +1133,7 @@ rawvol_stage() {
     local mp=$1 want st vg lv bytes path dev dm img sum have free n=0 err
     # (No dump, or a broken one: the source phase said so already.)
     [[ -s $R/dumps/src.json ]] || return 0
-    want=$(python3 -I -c "$RAWVOLS_PY" "$R/dumps/src.json" 2>/dev/null) || { say "note: rawvol: dumps/src.json unreadable: no raw volume staged"; return 0; }
+    want=$(python3 -I -c "$RAWVOLS_PY" "$R/dumps/src.json" 2>/dev/null) || { say "note: harness: rawvol: dumps/src.json unreadable: no raw volume staged"; return 0; }
     [[ -n $want ]] || return 0
     if grep -q '^?' <<<"$want"; then
         bad "rawvol: a raw volume's source isn't /dev/VG/LV at /.bko-holt/raw/VG/LV.img: $(grep '^?' <<<"$want" | head -n 2 | cut -d' ' -f2,4 | tr '\n' ' ')"; return 1
@@ -1570,10 +1570,11 @@ bootstate_same() {
     local s r; s=$(head -1 "$1"); r=$(head -1 "$2")
     [[ $s == "$r" || ($s == degraded && $r == running) ]] && [[ -z $(comm -13 <(tail -n +2 "$1") <(tail -n +2 "$2")) ]]
 }
-# bootstate_known FILE (a source's bootstate file): it says something, and of
-# an init system BOOTSTATE knows; else a harness FAIL that names it: held to
-# itself it was a PASS on every runit and sysvinit guest (script audit, issue
-# 27).  A restored machine's alone is a difference, bootstate_same's.
+# bootstate_known FILE (a source's bootstate file, of its default boot or of
+# another slot's): it says something, and of an init system BOOTSTATE knows;
+# else a harness FAIL that names it: held to itself it was a PASS on every
+# runit and sysvinit guest (script audit, issue 27).  A restored machine's
+# alone is a difference, bootstate_same's.
 bootstate_known() {
     local s; s=$(head -1 "$1" 2>/dev/null)
     case $s in
@@ -1587,17 +1588,33 @@ bootstate_known() {
 # /boot/grub is on an LV (Gentoo: grub-install re-embeds it on load).  One
 # EMBED line per EFI binary on a mounted vfat file system per id it embeds,
 # then GRUBLV: the VG and LV UUIDs of the LV holding /boot/grub (none: "-"),
-# and its VG/LV name.
+# and its VG/LV name.  Its last line, GRUBLV's, says the record is whole.
 LVMID='for m in $(findmnt -rn -t vfat -o TARGET); do find "$m" -xdev -type f -iname "*.efi"; done | sort -u | while read -r f; do
     for id in $(grep -a -o "lvmid/[0-9A-Za-z-]*/[0-9A-Za-z-]*" "$f" | sort -u); do echo "EMBED $f $id"; done
 done
 d=$(findmnt -n -o SOURCE --target /boot/grub 2>/dev/null)
 l=$(lvs --noheadings -o vg_uuid,lv_uuid,vg_name,lv_name "$d" 2>/dev/null | awk "NF == 4 {print \"lvmid/\" \$1 \"/\" \$2 \" \" \$3 \"/\" \$4}")
 echo "GRUBLV ${l:--}"'
-lvmid_check() {  # the restored guest's: every embedded lvmid is /boot/grub's LV
+# The checks that go by a record of the source's and one of the restored
+# guest's: one that isn't whole (an ssh that got no answer, or was cut) says
+# nothing of what the guest has, so it isn't one with nothing to check.
+# (A source's from before 2026-12-24, in a K's or by hand: rerun its source phase.)
+record_whole() {  # WHAT LAST FILE: FILE (logs/FILE) has its LAST line (an ERE of it); else a harness FAIL
+    grep -qE "^($2)\$" "$R/logs/$3" 2>/dev/null && return 0
+    harness "$1: not checked: no whole answer from the ${3%%-*} system (logs/$3: $(tail -n 1 "$R/logs/$3" 2>/dev/null | grep . || echo nothing))"; return 1
+}
+lvmid_check() {  # the restored guest's: every embedded lvmid is /boot/grub's LV, and none of the source's is lost
     sshk "$1" "$LVMID" > "$R/logs/restored-lvmid.txt" 2>&1
-    grep -q '^EMBED ' "$R/logs/restored-lvmid.txt" || return 0
+    record_whole "GRUB's embedded lvmid" 'GRUBLV .+' source-lvmid.txt || return 0
+    record_whole "GRUB's embedded lvmid" 'GRUBLV .+' restored-lvmid.txt || return 0
     local want got bad
+    if ! grep -q '^EMBED ' "$R/logs/restored-lvmid.txt"; then
+        # (Neither has one: /boot/grub is on no LV, or GRUB finds it another way.)
+        got=$(awk '/^EMBED / {print $2}' "$R/logs/source-lvmid.txt" | sort -u | tr '\n' ' ')
+        [[ -z $got ]] ||
+            bad "GRUB's embedded lvmid: the source has one in $got, the restored system in no EFI binary on a mounted ESP (logs/source-lvmid.txt, restored-lvmid.txt)"
+        return 0
+    fi
     want=$(awk '/^GRUBLV / {print $2}' "$R/logs/restored-lvmid.txt")
     got=$(awk '/^EMBED / {print $3}' "$R/logs/restored-lvmid.txt" | sort -u)
     bad=$(awk -v w="$want" '/^EMBED / && $3 != w {print $2 " " $3}' "$R/logs/restored-lvmid.txt")
@@ -1613,7 +1630,9 @@ lvmid_check() {  # the restored guest's: every embedded lvmid is /boot/grub's LV
 # passphrase (gpass, on stdin) each open the volume; then whether the
 # initramfs asked at the console (it shouldn't: the key file opened it).
 # The restored system must have every "ok" line the source has.
+# (Its line "end": the record is whole.)
 KEYFILES='umask 077; cat > /run/ht1-pass
+[ -e /etc/crypttab ] || { rm -f /run/ht1-pass; echo end; exit 0; }
 while read -r n d k o <&3; do
     case $n in ""|\#*) continue ;; esac
     case $k in ""|none|-|/dev/*) continue ;; esac
@@ -1622,7 +1641,7 @@ while read -r n d k o <&3; do
     if cryptsetup open --test-passphrase --key-file "$k" "$d" 2>/dev/null; then echo "ok $n: key file $k opens it"; else echo "FAIL $n: key file $k"; fi
     if [ ! -s /run/ht1-pass ]; then :; elif cryptsetup open --test-passphrase --key-file /run/ht1-pass "$d" 2>/dev/null; then echo "ok $n: the passphrase opens it"; else echo "FAIL $n: the passphrase"; fi
 done 3< /etc/crypttab
-rm -f /run/ht1-pass'
+rm -f /run/ht1-pass; echo end'
 keyfiles_record() {  # keyfiles_record source|restored KEY SERIAL-LOG
     local f=$R/logs/$1-keyfiles.txt
     if [[ -n $gpass && $gpass != */luks-keyfile ]]; then sshk "$2" "$KEYFILES" < "$gpass" > "$f" 2>&1; else sshk "$2" "$KEYFILES" < /dev/null > "$f" 2>&1; fi
@@ -1631,12 +1650,14 @@ keyfiles_record() {  # keyfiles_record source|restored KEY SERIAL-LOG
 }
 keyfiles_check() {  # the restored guest's, against the source's
     keyfiles_record restored "$1" "$R/logs/restored-serial.log"
-    grep -q '^ok ' "$R/logs/source-keyfiles.txt" 2>/dev/null || return 0
+    record_whole "crypttab's key files" end source-keyfiles.txt || return 0
+    grep -q '^ok ' "$R/logs/source-keyfiles.txt" || return 0
+    record_whole "crypttab's key files" end restored-keyfiles.txt || return 0
     local lost; lost=$(comm -23 <(grep '^ok ' "$R/logs/source-keyfiles.txt" | sort) <(grep '^ok ' "$R/logs/restored-keyfiles.txt" | sort))
     if [[ -z $lost ]]; then
         ok "crypttab's key files as on the source: $(grep '^ok ' "$R/logs/restored-keyfiles.txt" | sed 's/^ok //' | tr '\n' ';' | sed 's/;$//; s/;/; /g')"
     else
-        bad "crypttab's key files: $(echo "$lost" | sed 's/^ok //' | tr '\n' ';' | sed 's/;$//; s/;/; /g') on the source, not on the restored system ($(grep -v '^ok ' "$R/logs/restored-keyfiles.txt" | tr '\n' ' '))"
+        bad "crypttab's key files: $(echo "$lost" | sed 's/^ok //' | tr '\n' ';' | sed 's/;$//; s/;/; /g') on the source, not on the restored system ($(grep -vE '^(ok |end$)' "$R/logs/restored-keyfiles.txt" | tr '\n' ' '))"
     fi
 }
 # A guest whose vm-run-options enroll a MOK (--mok: AnduinOS's GRUB, signed
@@ -2003,8 +2024,9 @@ pclos_boot_check() {  # KEY: the restored guest booted a remade nash image of /'
 # level, its ro property and `btrfs filesystem du` total, exclusive and set
 # shared bytes where a mount reaches it ("unmounted" where none does).  load
 # makes each a snapshot of its origin and restores it with --clone-from, so
-# its extents stay shared (docs/design/btrfs-snapshots.md).
-SNAPS='command -v btrfs >/dev/null || exit 0
+# its extents stay shared (docs/design/btrfs-snapshots.md).  Its last line,
+# "end", says the record is whole.
+SNAPS='command -v btrfs >/dev/null || { echo end; exit 0; }
 M=$(findmnt -rn -t btrfs -o UUID,TARGET,FSROOT | sort -u)
 for u in $(echo "$M" | cut -d" " -f1 | sort -u); do
     m=$(echo "$M" | awk -v u="$u" "\$1 == u {print \$2; exit}")
@@ -2036,7 +2058,8 @@ EOF
             echo "SNAP $p unmounted"
         fi
     done
-done'
+done
+echo end'
 # Tiny Hat (docs/design/tinyhat.md, "Tests": HoltTest1 1Obscure, TH6;
 # tinyhat64): / is an overlay of TINYHAT's squashfs and THDATA's upper, so
 # the restore's proof is what the system shows, not what a root holds.
@@ -2413,7 +2436,7 @@ easyos_source() {  # the source's record, held to easyos_check
     else
         bad "EasyOS, source: $(tr '\n' ';' <<<"$why" | sed 's/;$//; s/;/; /g') (logs/source-easyos.txt)"
     fi
-    [[ -n $(eo_val "$R/logs/source-easyos.txt" whiteout) ]] || say "note: EasyOS: no overlay marks (prep/easyos-overlay.sh didn't run): the whiteout and opaque directory aren't checked"
+    [[ -n $(eo_val "$R/logs/source-easyos.txt" whiteout) ]] || say "note: harness: EasyOS: no overlay marks (prep/easyos-overlay.sh didn't run): the whiteout and opaque directory aren't checked"
 }
 easyos_compare() {  # WHO: logs/WHO-easyos.txt against the source's and easyos_check
     ((easyos)) || return 0
@@ -2516,8 +2539,10 @@ PY
 # not counting its initramfs images: the boot stage rebuilds the origin's, so
 # the snapshot's own copies are its alone (anduinos2's 87 MiB, run a5-1).
 snaps_check() {
-    grep -q '^SNAP ' "$R/logs/source-snaps.txt" 2>/dev/null || return 0
+    record_whole "btrfs read-only snapshots" end source-snaps.txt || return 0
+    grep -q '^SNAP ' "$R/logs/source-snaps.txt" || return 0
     TMO=1800 sshk "$1" "$SNAPS" > "$R/logs/restored-snaps.txt" 2>&1
+    record_whole "btrfs read-only snapshots" end restored-snaps.txt || return 0
     local out rc=0
     # HT_REFORMAT: a snapshot of a btrfs made another type isn't restored
     # (docs/design/reformat.md); one that is still there is judged as ever.
@@ -2585,7 +2610,12 @@ PY
 }
 snapmgr_record() {  # WHO KEY
     sshk "$2" "$SNAPMGR" > "$R/logs/$1-snapmgr.txt" 2>&1
-    [[ -s $R/logs/$1-snapmgr.txt ]] || { rm -f "$R/logs/$1-snapmgr.txt"; return 0; }
+    if [[ ! -s $R/logs/$1-snapmgr.txt ]]; then
+        rm -f "$R/logs/$1-snapmgr.txt"
+        [[ $1 != restored || ! -s $R/logs/source-snapmgr.txt ]] ||
+            say "note: harness: the snapshot manager's CLI said nothing on the restored system, as if it weren't there; it did on the source (logs/source-snapmgr.txt)"
+        return 0
+    fi
     [[ $1 == restored ]] || return 0
     local sum; sum=$(snapmgr_summary "$R/logs/restored-snapmgr.txt")
     say "note: the snapshot manager after the restore (recorded, not judged; logs/restored-snapmgr.txt, source-snapmgr.txt): $sum"
@@ -2668,6 +2698,7 @@ ostree_source() {
     vm_reboot "$gkey" || { bad "ostree: the source's rollback entry $id boots (no SSH; logs/source-serial.log)"; return 1; }
     sshk "$gkey" "$OSTREE_STATE" > "$L/source-ostree-rollback.txt" 2>&1
     bootstate "$gkey" > "$L/source-rollback-bootstate.txt"
+    bootstate_known "$L/source-rollback-bootstate.txt" || return 1
     sshk "$gkey" "$OSTREE_UNSET" || { bad "ostree: grub2-editenv unset default on the source"; return 1; }
     vm_down "$gkey"
     gvars source; local vfw=("${VFW[@]}")
@@ -2761,6 +2792,7 @@ guix_source() {
     grep -q 'console-keys.py: typed' "$L/source-serial-prev.log" || { bad "guix: GRUB's menu never showed \"$GUIX_PICK_RE\" on the source's serial console"; return 1; }
     sshk "$gkey" "$GUIX_STATE" > "$L/source-guix-prev.txt" 2>&1
     bootstate "$gkey" > "$L/source-prev-bootstate.txt"
+    bootstate_known "$L/source-prev-bootstate.txt" || return 1
     vm_down "$gkey"
     CONSOLE_KEY=$ckey vm_up "${src[0]}" "$L/source-serial-3.log" "${fw[@]}" "${svfw[@]}" "${extra_src[@]}"
     vm_wait "$gkey" || { bad "guix: the source boots its generation $n again (no SSH; logs/source-serial-3.log)"; return 1; }
@@ -2878,6 +2910,7 @@ abroot_source() {
     grep -q 'console-keys.py: typed' "$L/source-serial-other.log" || { bad "abroot: GRUB's menu never showed \"$ABROOT_OTHER\" on the source's serial console"; return 1; }
     sshk "$gkey" "$ABROOT_STATE" > "$L/source-abroot-other.txt" 2>&1
     bootstate "$gkey" > "$L/source-other-bootstate.txt"
+    bootstate_known "$L/source-other-bootstate.txt" || return 1
     mountsys_check source-other "$L/source-serial-other.log" "$gkey"
     vm_down "$gkey"
     vm_up "${src[0]}" "$L/source-serial-3.log" "${fw[@]}" "${svfw[@]}" "${extra_src[@]}"
@@ -2972,6 +3005,7 @@ kdelinux_source() {
         kdelinux_oneshot source "$v" || return 1
         sshk "$gkey" "$KDELINUX_STATE" > "$L/source-kdelinux-$v.txt" 2>&1
         bootstate "$gkey" > "$L/source-kdelinux-$v-bootstate.txt"
+        bootstate_known "$L/source-kdelinux-$v-bootstate.txt" || return 1
         args+=("$v=$L/source-kdelinux-$v.txt")
     done
     if ((${#others[@]})); then
@@ -3081,6 +3115,7 @@ steamos_source() {
     steamos_reboot_other source "$other" || return 1
     steamos_state source "$other"
     bootstate "$gkey" > "$L/source-steamos-other-bootstate.txt"
+    bootstate_known "$L/source-steamos-other-bootstate.txt" || return 1
     steamos_reboot_other source "$own" || return 1
     steamos_state source "$own"
     cmp -s "$L/source-steamos-first.txt" "$L/source-steamos-$own.txt" ||
@@ -3267,6 +3302,7 @@ gnomeos_source() {
         gnomeos_oneshot source "$v" || return 1
         sshk "$gkey" "$GNOMEOS_STATE" > "$L/source-gnomeos-$v.txt" 2>&1
         bootstate "$gkey" > "$L/source-gnomeos-$v-bootstate.txt"
+        bootstate_known "$L/source-gnomeos-$v-bootstate.txt" || return 1
         args+=("$v=$L/source-gnomeos-$v.txt")
     done
     if ((${#others[@]})); then
@@ -4140,6 +4176,7 @@ zbm_source() {
         IFS=$'\t' read -r _ idx name ds bfs mnt kver words <<<"$l"
         ((!mnt)) || continue
         zbm_menu_boot source "${src[0]}" "$idx" "$name" "${extra_src[@]}" || return 1
+        bootstate_known "$L/source-zbm-$name-bootstate.txt" || return 1
         zbm_judge_boot source "$name" "$ds" "$kver" "$words" "$L/source-zbm-$name-serial.log" "$p" || return 1
     done
 }
@@ -5425,6 +5462,43 @@ sys.exit(0 if (d.get("boot") or {}).get("deepin") and (d.get("storage") or {}).g
     # t2-only: json
     [[ -z $JSON_RUN || -n ${JPASS:-} ]] || json_verify
     # t2-only-end
+}
+
+# What a run of these guests always says, for ht1-lib.sh's ht_always_held.  Most of the checks here go
+# by what the source is found to have (its dump, its records, a file beside its disk), and without it
+# they say nothing: another boot environment or slot to boot, an NVRAM entry, a key file, a snapshot.
+# A guest added here has said each in its runs; one that loses the thing for good (an update of the
+# guest) leaves the list.  Not BackShot2's cases, which change the layout, nor a run by hand whose
+# setting takes a check away.
+ht_always() {
+    [[ $VARIANT != bs2 && -n ${HT_SOURCE_PREP-unset} && ! $dbg =~ \ HT_(THROUGH|SOURCE_PREP|BOOT_EACH_DISK)= ]] || return 0
+    cat <<'EOF'
+source 1 deepin25|gnomeos51-tpm the source's kept LUKS2 headers copied
+backup 1 nobara44 rawvol:
+backup 1 gnomeos51(-tpm)? rawpart:
+verify 1 gentoo|alpine324-lvm|guix15-lvm GRUB's embedded lvmid
+verify 1 chimera-uefi|debian13-hostile|debian14|gentoo-systemd|peppermint|sparky crypttab's key files as on the source
+verify 1 anduinos2|garuda|kdelinux(-luks)?|leap16|microos|tumbleweed btrfs read-only snapshots
+verify 1 cachyos-zfs|debian14|deepin25|guix15(-luks|-lvm|-zfs)?|kaos|kdelinux(-luks)?|lubuntu2604|mageia10|nobara44|pearos2611|pikaos4|proxmox9(-mirror)?|sparky|steamos3|truenas25|tuxedo|ultramarine45|void-zbm(-enc)? the restored disk booted through the source's NVRAM entry
+verify 1 proxmox9(-mirror)? proxmox-boot-tool's ESPs
+verify 1 truenas25(-mirror)? TrueNAS's ESPs
+verify 2 proxmox9-mirror|truenas25-mirror restored disk
+verify 1 kinoite44 ostree: the restored rollback boot
+verify 1 vanilla3 abroot: the restored "
+verify 2 guix15(-bios|-luks|-lvm|-zfs)? guix: the restored disk boots generation
+verify 3 microos transactional: slot
+verify 1 truenas25(-mirror)? TrueNAS: every BE's config database
+verify 1 truenas25(-mirror)? TrueNAS: the oldest BE activated and booted
+verify 1 kdelinux kdelinux: the restored set-oneshot boot
+verify 1 kdelinux-luks kdelinux: the restored default boot
+verify 1 gnomeos51(-tpm)? gnomeos: the restored set-oneshot boot
+verify 1 gnomeos51(-tpm)? raw partitions:
+verify 2 gnomeos51-tpm cell c:
+verify 2 gnomeos51-tpm cell d:
+verify 1 steamos3 steamos: the restored --reboot-other boot of slot
+verify 2 void-zbm(-enc)? ZFSBootMenu: the restored boot of
+verify 1 void-zbm(-enc)? ZFSBootMenu: images, boot environments
+EOF
 }
 
 : > "$R/report.txt"

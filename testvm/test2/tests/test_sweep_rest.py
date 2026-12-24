@@ -50,6 +50,17 @@ class Lines(unittest.TestCase):
         self.assertEqual(report.fresh_line("holt", ["holt:x"], [row("holt:x", 2)], POL, NOW),
                          "fresh: 0 of 1 cells have no PASS by a run of their own in 14 days; the oldest is holt:x's, 2 days ago")
 
+    def test_the_committed_rule(self):
+        """A PASS from an uncommitted copy counts once HEAD has the same files (copies.committed_ok)."""
+        def line(head, **kw):
+            return report.fresh_line("holt", ["holt:x"], [row("holt:x", 2, committed=False, **kw)], POL, NOW, head)
+        ok = "fresh: 0 of 1 cells have no PASS by a run of their own in 14 days; the oldest is holt:x's, 2 days ago"
+        never = "fresh: 1 of 1 cells have no PASS by a run of their own in 14 days (1 never had one)"
+        head = {"testvm/a": "1", "testvm/b": "2"}.get
+        self.assertEqual([line(head, dirty=d) for d in ({"testvm/a": "1"}, {"testvm/a": "1", "testvm/gone": None},
+                                                        {"testvm/a": "1", "testvm/b": "3"}, None)], [ok, ok, never, never])
+        self.assertEqual(line(None, dirty={"testvm/a": "1"}), never)    # (HEAD not given)
+
     def test_sweep_line_names_a_later_try(self):
         tried = {"run": "t2w-20261106T0000-aaaa", "t": utc(NOW - 3 * DAY),
                  "missing": ["SticTest2All: stopped: stop-os linux", "2 due cell(s) with no decisive row: stic:a, stic:b"]}
@@ -101,6 +112,20 @@ class Plans(unittest.TestCase):
         p = self.w.plan("SticTest2 rel4 plan", self.rows)
         self.assertRegex(p.header["fresh"], rf"^fresh: 0 of {n} checks have no PASS by a run of their own in 14 days; the oldest is ")
         self.assertIn(p.header["fresh"], p.render())
+
+    def test_a_pass_whose_files_are_committed_since(self):
+        """The plan's line and the report's count what the planner does."""
+        n, path = len(self.p.cells), "testvm/vm-run"
+        for sha, stale in ((self.w.ctx([]).head_sha256(path), 0), ("0" * 64, n)):
+            rows = self.w.seed(self.p, committed=False, dirty={path: sha})
+            p = self.w.plan("SticTest2 rel4 plan", rows)
+            self.assertEqual({c.status for c in p.cells}, {"due" if stale else "current"})
+            self.assertTrue(p.header["fresh"].startswith(f"fresh: {stale} of {n} "), p.header["fresh"])
+            result, out = {"cells": [], "wear": {"x": {}}, "exit": 0}, []
+            ctx = self.w.ctx(rows)
+            runmod.finish(self.w.word("SticTest2 rel4", ctx), ctx, p, "t2s-20261109T0000-abcd", result,
+                          os.path.join(self.tmp, "mac2"), out.append)
+            self.assertIn(p.header["fresh"], "\n".join(out))
 
     def test_a_cut_plan_counts_the_whole_family(self):
         ctx = self.w.ctx([])

@@ -193,7 +193,7 @@ Five boots:
 2. **anaconda**: BootNext → shim → GRUB → Anaconda, nothing typed; its log
    through the virtio port; `-no-reboot`, so its reboot ends QEMU.
 3. **rhel**: the passphrase typed; the layout, boot loader, SELinux, units,
-   no AVC denial (`ausearch -m AVC,USER_AVC -ts boot`), no leak of the
+   no AVC denial (`ausearch --input-logs -m AVC,USER_AVC -ts boot`), no leak of the
    passphrase or of tester's password; then BackShot1's adopt (family S),
    twice.
 4. **rhel-drive**: unlocked from the drive's key file (family S).

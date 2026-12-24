@@ -3990,12 +3990,13 @@ machine changes more that isn't the layout's, and `bs1-layout` takes that out
 of both dumps first, by a rule each (`RULES`), saying which it used
 (`allowed: ...`): mounts of other drives; a disk with another kernel name; the
 other testbed's names; the firmware's own `UEFI OS` entry, and on FreeBSD the
-stick's; a source that ran an older kernel or loader than the one it had
-installed; a ZFS vdev's other name; a swap with a random key.  A rule has its
-condition, and the same field in any other state is a difference.  A new one
-is a fault until its cause is known; then it gets a rule, with a test of what
-it allows and one of what it doesn't (`test_bs1_layout.py`).  The storage's
-differences come first: `verify` prints only the first 40 lines.
+stick's; what a systemd-boot left in the firmware (`LoaderSystemToken`,
+`LoaderConfigTimeout`); a source that ran an older kernel or loader than the
+one it had installed; a ZFS vdev's other name; a swap with a random key.  A
+rule has its condition, and the same field in any other state is a difference.
+A new one is a fault until its cause is known; then it gets a rule, with a test
+of what it allows and one of what it doesn't (`test_bs1_layout.py`).  The
+storage's differences come first: `verify` prints only the first 40 lines.
 
 A backup kept for months was dumped by the `bko-holt` of its day, and the
 restored system is by today's, so a field that the dump gained since is taken

@@ -422,7 +422,7 @@ if ((${#fails[@]} == 0)); then
                  ls -la /boot /boot/loader/entries; cat /boot/loader/entries/*.conf; find /boot/efi -type f | sort; cat /proc/cmdline;
                  systemctl get-default; firewall-cmd --list-all; id tester; ls -la /root;
                  grep -m 1 "^vendor_id" /proc/cpuinfo; journalctl -b -u mcelog.service --no-pager | tail -n 5' >"$W/alma-facts.txt" 2>&1 || true
-        on root 'ausearch -m AVC,USER_AVC,SELINUX_ERR -ts boot 2>&1' >"$W/alma-avc.txt" || true
+        on root 'ausearch --input-logs -m AVC,USER_AVC,SELINUX_ERR -ts boot 2>&1' >"$W/alma-avc.txt" || true
         check "the boot finished: $(cat "$W/state.txt")" grep -qxE 'running|degraded' "$W/state.txt"
         # EL's mcelog refuses AMD family 0x17 and later (it points to
         # edac_mce_amd) and its unit fails at every boot; -cpu host passes

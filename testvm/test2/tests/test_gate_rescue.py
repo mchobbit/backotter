@@ -6,7 +6,6 @@ PASS that stick/img-refresh-rescue.sh asks for (gate/rescue-pass).  No host need
 Fixtures (tests/fixtures/rescue_gate/): the logs of a run on the Mac at eceb04ea8 (2026-12-23),
 cut to their heads, ends and one test binary's lines."""
 
-import hashlib
 import json
 import os
 import re
@@ -744,7 +743,8 @@ class RescuePass(unittest.TestCase):
                 x["c"] = ledger.row_c(x)
             world.write(os.path.join(self.d, "mac", "ledger"), host + ".jsonl", "".join(canonical(x) + "\n" for x in rows))
         r = self.tool("HEAD", "--repo", self.repo)
-        self.assertEqual((r.returncode, r.stdout), (0, f"{self.a}:{ok['id']}\n"), r.stderr)
+        code = keys.rescue_code(keys.GitSource(self.repo, self.a, scope=("rescue", "holt")))      # (what the build must have)
+        self.assertEqual((r.returncode, r.stdout), (0, f"{self.a}:{ok['id']}:{code}\n"), r.stderr)
         self.assertIn(f"gate:rescue PASS {ok['t']} on cage (tested at {self.a[:7]})", r.stderr)
         b = self.commit("rescue/src/main.rs", "fn main() { new() }\n")
         r = self.tool(b, "--repo", self.repo)
@@ -757,11 +757,12 @@ class RescuePass(unittest.TestCase):
 
 
 class RefreshAsks(unittest.TestCase):
-    """stick/img-refresh-rescue.sh writes production's set only with gate:rescue's PASS: a copy of
-    the script whose production is a directory of the test's own."""
+    """stick/img-refresh-rescue.sh writes production's set only with gate:rescue's PASS and builds of
+    COMMIT's sources: a copy of the script whose production is a directory of the test's own."""
 
-    C = "c" * 40
-    PASS = C + ":clementi-20261223T163222Z-0a1b2c3d"
+    C, CODE = "c" * 40, "e" * 64
+    ROW = C + ":clementi-20261223T163222Z-0a1b2c3d"
+    PASS = ROW + ":" + CODE
 
     def setUp(self):
         self.bash = shtools.bash()
@@ -779,10 +780,19 @@ class RefreshAsks(unittest.TestCase):
         self.src = os.path.join(self.d, "build")
         world.write(self.src, "linux/bko-rescue", "a build\n", 0o755)
         world.write(self.src, "linux/bko-rescue.abi.txt", "abi: ok: 40 facts and 12 symbols agree (X 1)\n")
-        # its build's record: of C, its own tests passed there
-        world.write(self.src, "linux/bko-rescue.built",
-                    f"commit={self.C}\nsha256={hashlib.sha256(b'a build' + bytes([10])).hexdigest()}\ntests=ok 486\n")
+        # its build's records: of C, its own tests passed there; of C's sources
+        self.built()
+        self.record(self.CODE)
         os.makedirs(os.path.join(self.prod, "images"))
+
+    def built(self, commit=C, tests="ok 486"):
+        """build-holt.sh's .built record: the commit its tree names, and its own tests' result."""
+        world.write(self.src, "linux/bko-rescue.built",
+                    f"commit={commit}\nsha256={keys.sha256_hex('a build' + chr(10))}\ntests={tests}\n")
+
+    def record(self, code, binary="a build\n"):
+        """build-holt.sh's .code record: the BINARY it built from the sources of digest CODE."""
+        world.write(self.src, "linux/bko-rescue.code", f"{code} {keys.sha256_hex(binary)}\n")
 
     def controller(self, out="", rc=0):
         """rescue-pass beside the script, as in a checkout: it prints OUT and its reason."""
@@ -823,18 +833,54 @@ class RefreshAsks(unittest.TestCase):
         self.assertTrue(self.there())
 
     def test_a_word_for_another_commit_or_none_at_all_is_refused(self):
-        for w in ("d" * 40 + self.PASS[40:], self.C, "yes", self.PASS + " x", self.C + ":PASS"):
+        for w in ("d" * 40 + self.PASS[40:], self.C, "yes", self.PASS + " x", self.C + ":PASS", self.ROW, self.ROW + ":" + self.C):
             self.refused(self.run_it(RESCUE_PASS=w), "RESCUE_PASS is no PASS for ccccccc")
         self.controller(out="d" * 40 + self.PASS[40:])
         self.refused(self.run_it(), "RESCUE_PASS is no PASS for ccccccc")
 
     def test_a_build_whose_own_tests_failed_has_no_override(self):
-        """RESCUE_UNTESTED waives gate:rescue's PASS alone, never the tests of the build itself."""
+        """RESCUE_UNTESTED waives gate:rescue's PASS and the sources' digest, never the tests of the build itself."""
         f = os.path.join(self.src, "linux", "bko-rescue.built")
         good = tg.read_file(f)
         for t, say in (("FAIL", "own tests failed at"), ("none", "own tests have not passed at")):
             world.write(self.src, "linux/bko-rescue.built", good.replace("tests=ok 486", f"tests={t}"))
             self.refused(self.run_it(RESCUE_UNTESTED="1", RESCUE_PASS=self.PASS), say)
+
+    def test_a_build_of_other_sources_is_refused(self):
+        """The builds of 2026-12-16 still lay on every host: COMMIT is the caller's word for what lies there."""
+        self.controller(out=self.PASS)
+        self.record("a" * 64)
+        r = self.run_it()
+        self.refused(r, "was built from other sources than ccccccc's (digest aaaaaaaaaaaa, not eeeeeeeeeeee)")
+        self.assertIn(f"git archive {self.C} rescue holt/src/json.rs", r.stderr)          # what to run
+        self.assertIn("HOLT_CRATE=rescue build-holt.sh --reserved RUN linux", r.stderr)
+        self.record(self.CODE, "the build before\n")       # a binary put there without this record
+        self.refused(self.run_it(), "linux/bko-rescue.code is another binary's than")
+        for text in ("", "\n", self.CODE + "\n"):
+            world.write(self.src, "linux/bko-rescue.code", text)
+            self.refused(self.run_it(), "nothing says that this one is from ccccccc's sources")
+        os.remove(os.path.join(self.src, "linux", "bko-rescue.code"))
+        self.refused(self.run_it(RESCUE_PASS=self.PASS), "no " + os.path.join(self.src, "linux/bko-rescue.code"))
+        self.record(self.CODE)
+        r = self.run_it()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("built from ccccccc's sources, eeeeeeeeeeee: linux", r.stdout)
+
+    def test_another_commits_build_of_the_same_sources_counts(self):
+        """The .built record names the commit it was built at, the .code record its sources: with the PASS's
+        digest the second decides, for the build's own tests too.  Without the PASS the commit does."""
+        self.built(commit="d" * 40)
+        r = self.run_it(RESCUE_PASS=self.PASS)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(os.path.join(self.prod, "rescue-bin", "linux", "COMMIT"), encoding="utf-8") as f:
+            self.assertEqual(f.read(), self.C + "\n")
+        shutil.rmtree(os.path.join(self.prod, "rescue-bin"))
+        self.refused(self.run_it(RESCUE_UNTESTED="1"), f"was built from commit {'d' * 40}, not {self.C}")
+        self.built(commit="d" * 40, tests="none")
+        self.refused(self.run_it(RESCUE_PASS=self.PASS), "own tests have not passed at")
+        self.built(commit=self.C)                                 # (its own commit's, but an edited tree)
+        self.record("a" * 64)
+        self.refused(self.run_it(RESCUE_PASS=self.PASS), "was built from other sources than ccccccc's")
 
     def test_the_override_is_said(self):
         for v in ("", "0", "yes"):
@@ -843,10 +889,15 @@ class RefreshAsks(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("RESCUE_UNTESTED=1: ccccccc's bko-rescue goes on the next images without gate:rescue's PASS", r.stderr)
         self.assertTrue(self.there())
+        os.remove(os.path.join(self.src, "linux", "bko-rescue.code"))      # the sources' digest isn't asked for either
+        r = self.run_it(RESCUE_UNTESTED="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("these builds' sources unchecked: only their own records say that they are ccccccc's", r.stderr)
 
     def test_a_staging_set_and_a_world_need_none(self):
         stage, w = os.path.join(self.d, "stage"), os.path.join(self.d, "rg-1")
         os.makedirs(os.path.join(w, "images"))
+        os.remove(os.path.join(self.src, "linux", "bko-rescue.code"))
         for env, d in (({"RESCUE_BIN": stage}, stage), ({"BKO_WORK": w}, os.path.join(w, "rescue-bin"))):
             r = self.run_it(**env)
             self.assertEqual(r.returncode, 0, r.stderr)

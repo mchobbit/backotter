@@ -101,7 +101,9 @@
 # known commit where every other commit is this round's is no other build but a
 # copy of this one cut short (a binary goes before its commit file): the round
 # goes on and copies over it, and fails when the collector still has one after
-# the gather (no unit of this run made it).  --replace takes the name, from a
+# the gather (no unit of this run made it).  A host's own part leaves such a copy
+# out of its SHA256SUMS, so that t2 doesn't take the round there for a whole one,
+# and --dist-only copies from no host that has one.  --replace takes the name, from a
 # build no run is testing: the other build's bin and check, or the cut copy's,
 # are deleted there first (its logs stay; every build makes src and prepped again),
 # a builder's once nothing else refuses the round, a --dist-hosts host's just
@@ -109,10 +111,12 @@
 # use can hold another build of the name all the same, so a round ends, and so
 # does --dist-only, by naming every enabled host that does, with its commits:
 # one with a binary of other commits, or with one whose sum (SHA256SUMS) isn't
-# the collector's, or with a copy cut short.  (A copy that only has fewer
-# binaries, as of a round arm64 was added to since, or others, is no other
-# build.)  rel17 was built a second time, from newer commits, on two of the
-# hosts that held it, and one SticTest2 rel17 took PASSes of both builds.
+# the collector's, or with a copy cut short; and the command that puts this one
+# there instead (none for an arm64 host when this one has no arm64 directory).
+# (A copy that only has fewer binaries, as of a round arm64 was added to since,
+# or others, is no other build.)  rel17 was built a second time, from newer
+# commits, on two of the hosts that held it, and one SticTest2 rel17 took PASSes
+# of both builds.
 #
 # Architectures.  --arch says which the round builds: amd64 (the default,
 # what every round built before), arm64, or both (amd64,arm64 or all).
@@ -661,13 +665,19 @@ Give it a name of its own, or --replace to delete the other build there."
             [[ -n $x ]] || x=$(grep ' ? ' <<<"$l" | held_text | sed 's/..*/a copy cut short (&)/')
             [[ -n $x ]] || ! awk '$1 != "sum" { next } NR == FNR { m[$3] = $2; next }
                 $3 in m && m[$3] != $2 { d = 1 } END { exit !d }' <(echo "$mine") - <<<"$l" || x="the same commits, other binaries"
-            [[ -z $x ]] || left+="  $n: $x"$'\n' to+=",$n"
+            [[ -n $x ]] || continue
+            if [[ $(hosts_arch "$n") == arm64 && -z $(arm_dirs) ]]; then
+                left+="  $n: $x ($src_name's has no arm64 directory to put there)"$'\n'
+            else
+                left+="  $n: $x"$'\n' to+=",$n"
+            fi
         done
         echo
         if [[ -n $left ]]; then
             echo "Another build of round$round than $src_name's is still on:"
             printf '%s' "$left"
-            echo "  (this one there instead: build-round.sh --dist-only --replace --hosts $src_name --dist-hosts ${to#,} $round)"
+            [[ -z $to ]] ||
+                echo "  (this one there instead: build-round.sh --dist-only --replace --hosts $src_name --dist-hosts ${to#,} $round)"
         else
             echo "No other host asked holds another build of round$round."
         fi
@@ -775,6 +785,9 @@ Give it a name of its own, or --replace to delete the other build there."
             [[ $dry == yes ]] && echo " (dry run)")"
         ours=$(holds "$src_ssh") || die "$src_name: can't ask it what it holds as round$round (ssh $src_ssh)"
         ours=$(grep -v '^sum ' <<<"$ours")
+        ! cut=$(grep ' ? ' <<<"$ours") ||
+            die "$src_name:$rbin has a copy cut short ($(held_text <<<"$cut")): nothing is copied from it." \
+                "Copy from another host that holds the round (--hosts), or build it again there"
         # shellcheck disable=SC2086  # dl: a word a host.  (No round there: dist_all says so.)
         [[ -z $ours ]] || take_name $dl
         dist_all; rc=$?
@@ -1137,21 +1150,30 @@ fi
 
 # SHA256SUMS of BIN: binaries, commit and digest files (every file but the
 # SHA256SUMS and build-* ones), on the arm64 host none; and each arm64
-# directory's own, of its files.  ARM_SUMS: those, relative to BIN.
+# directory's own, of its files.  ARM_SUMS: those, relative to BIN.  A host's
+# part leaves a copy cut short ("The name") out: facts_host.py's round_complete
+# takes a binary that is listed for a whole one.  (--sums lists every file: the
+# Mac asks the collector for such a copy first.)
 shasums() {
-    local d
+    local d n cut=""
+    [[ $mode == sums ]] || cut=$(held_by "$BIN" | grep ' ? ')
+    [[ -z $cut ]] || log "left out of SHA256SUMS: a copy cut short ($(held_text <<<"$cut"))"
+    cut=$(sed 's,^[^ ]* ? ,./,' <<<"$cut")
     if [[ $armhost == yes ]]; then
         rm -f "$BIN/SHA256SUMS"
     else
-        (cd "$BIN" && find . -type f ! -name 'SHA256SUMS*' ! -name 'build-*' | LC_ALL=C sort |
+        (cd "$BIN" && find . -type f ! -name 'SHA256SUMS*' ! -name 'build-*' |
+            { grep -vxF -- "$cut" || :; } | LC_ALL=C sort |
             xargs -r sha256sum >SHA256SUMS.part && mv SHA256SUMS.part SHA256SUMS) || return 1
     fi
     ARM_SUMS=""
     for d in "$BIN"/*-arm64; do
         [[ -d $d ]] || continue
-        (cd "$d" && find . -type f ! -name 'SHA256SUMS*' | LC_ALL=C sort |
+        n=${d#"$BIN"/}
+        (cd "$d" && find . -type f ! -name 'SHA256SUMS*' |
+            { grep -vxF -- "$(sed "s,^\./$n/,./," <<<"$cut")" || :; } | LC_ALL=C sort |
             xargs -r sha256sum >SHA256SUMS.part && mv SHA256SUMS.part SHA256SUMS) || return 1
-        ARM_SUMS+=" ${d#"$BIN"/}/SHA256SUMS"
+        ARM_SUMS+=" $n/SHA256SUMS"
     done
 }
 

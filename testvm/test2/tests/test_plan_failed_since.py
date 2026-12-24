@@ -2,6 +2,7 @@
 that is neither today's nor its last PASS's still makes the cell itself run, so that no class PASS,
 carry or soft-stale answers it; over the synthetic world of tests/fixtures/p2/world.py.  No host."""
 
+import json
 import os
 import shutil
 import sys
@@ -106,6 +107,84 @@ class FailedSince(unittest.TestCase):
         bad = self.w.row(p1.cell(GELI), "chopin", verdict="FAIL", plan_=p1)
         self.w.reset(self.base)
         self.assertEqual(st(self.w.plan(STIC, self.r_stic + [bad]), GELI), ("current", None))
+
+    def test_another_hosts_older_pass_doesnt_answer_it(self):
+        def facts(n):       # cinqcent alone has the guest's N-th generation
+            fa = self.w.facts()
+            g = fa["cinqcent"]["guests"]
+            g["debian12"] = dict(g["debian12"], generation=world.H(f"debian12, generation {n}"))
+            return fa
+        for text, rows, cell in ((STIC, self.r_stic, "stic:debian12"), (HOLT, self.r_holt, "holt:debian12")):
+            with self.subTest(cell):
+                p2 = self.w.plan(text, rows, facts=facts(2))
+                self.assertEqual((st(p2, cell), len(set(p2.cell(cell).keys.values()))), (("current", None), 2))
+                bad = self.w.row(p2.cell(cell), "cinqcent", verdict="FAIL", rule="fresh:names", plan_=p2)
+                self.assertEqual(st(self.w.plan(text, rows + [bad], facts=facts(2)), cell), ("due", "failed"))
+                p3 = self.w.plan(text, rows + [bad], facts=facts(3))
+                self.assertEqual(st(p3, cell), ("due", "failed"))
+                self.assertEqual(p3.cell(cell).reasons,
+                                 [f"FAIL after its last PASS, at another key: {bad['id']}; inputs changed since"])
+                # the host that failed isn't asked: nothing says that its change is gone
+                self.assertEqual(st(self.w.plan(text, rows + [bad], facts=facts(3), hosts=("chopin",)), cell), ("due", "failed"))
+                # its guest is the one that passed again; a run of its own since; a FAIL at chopin's key
+                self.assertEqual(st(self.w.plan(text, rows + [bad]), cell), ("current", None))
+                for host, verdict, want in (("chopin", "PASS", ("current", None)), ("chopin", "FAIL", ("due", "failed"))):
+                    now = self.w.row(p3.cell(cell), host, verdict=verdict, plan_=p3)
+                    self.assertEqual(st(self.w.plan(text, rows + [bad, now], facts=facts(3)), cell), want)
+
+    def beside(self, text, rows, p, cell, done, **kw):
+        """The kinds of the rows that a run of plan P writes for CELL, when the rows of DONE passed, and its notes."""
+        ctx = self.w.ctx(rows, **kw)
+        res = {"cells": [{"cell": r["cell"], "verdict": "PASS", "rows": [r["id"]], "attempt": 1} for r in done]}
+        notes = []
+        out = run.derived_rows(p, "t2x-20261109T0001-abcd", self.w.word(text[:-5], ctx), ctx, res, rows + done, notes=notes)
+        return [r["kind"] for r in out if r["cell"] == cell], [n for n in notes if cell in n]
+
+    def test_no_pass_written_later_at_its_key_hides_it(self):
+        """A class-pending or carried cell of one run that another run, beside it, ran and failed."""
+        fa = self.w.facts(rustic_tag="bko2")
+        ph = self.w.plan(HOLT, self.r_holt, facts=fa)
+        panel = [self.w.row(c, min(c.res), plan_=ph) for c in ph.due()]
+        ps = self.shared(1)
+        rep = self.w.row(ps.cell("stic:freebsd15"), "chopin", plan_=ps)
+        for text, rows, p, cell, done, kind, rule, kw in (
+                (STIC, self.r_stic, ps, GELI, [rep], "class", "class:B2", {}),
+                (HOLT, self.r_holt, ph, "holt:debian12", panel, "carried", "carry:rustic-panel", {"facts": fa})):
+            with self.subTest(cell):
+                pc = p.cell(cell)
+                self.assertEqual(pc.rule, rule)
+                self.assertEqual(self.beside(text, rows, p, cell, done, **kw)[0], [kind])
+                bad = self.w.row(pc, "chopin", verdict="FAIL", rule="fresh:names", plan_=p)
+                self.assertEqual(self.beside(text, rows + [bad], p, cell, done, **kw),
+                                 ([], [f"no {kind} row for {cell}: a run of its own failed since: {bad['id']}"]))
+                # one written all the same (by t2 before this rule, or another controller) answers nothing
+                late = self.w.row(pc, "chopin", kind=kind, rule=rule, via=done[0]["id"], plan_=p)
+                self.assertEqual((bad["key"], bad["t"] < late["t"]), (late["key"], True))
+                self.assertEqual(st(self.w.plan(text, rows + done + [bad, late], **kw), cell), ("due", "failed"))
+                # its own rerun does
+                good = self.w.row(pc, "chopin", plan_=p)
+                self.assertEqual(self.beside(text, rows + [bad, good], p, cell, done, **kw)[0], [kind])
+                self.assertEqual(st(self.w.plan(text, rows + done + [bad, late, good], **kw), cell), ("current", None))
+                # a run by hand's FAIL counts at its own key, and at no other
+                hand = self.w.row(pc, "chopin", verdict="FAIL", rule="test1", plan_=p)
+                self.assertEqual(self.beside(text, rows + [hand], p, cell, done, **kw)[0], [])
+                old = min((r for r in rows if r["cell"] == cell), key=lambda r: r["t"])
+                other = self.w.row(pc, "chopin", verdict="FAIL", rule="test1", inputs=old["inputs"], plan_=p)
+                self.assertEqual(self.beside(text, rows + [other], p, cell, done, **kw)[0], [kind])
+                other = self.w.row(pc, "chopin", verdict="FAIL", inputs=old["inputs"], plan_=p)
+                self.assertEqual(self.beside(text, rows + [other], p, cell, done, **kw)[0], [])
+
+    def test_a_known_flake_beside_a_real_fault(self):
+        """SticTest2's own rule (rows_stic.known_flake): an entry's `fails` says which lines are the flake's."""
+        zfs = "stic:ghostbsd26-zfs"
+        self.w.edit(plan.FLAKES, json.dumps([{"guest": "ghostbsd26-zfs", "pattern": "no-verdict$", "fails": ": no-verdict$",
+                                              "why": "x", "ref": "x"}]), commit=True)
+        p1 = self.shared(1)
+        self.shared(2)
+        for fails, want in ((["FAIL a: no-verdict"], ("class-pending", "class:B2")),
+                            (["FAIL a: no-verdict", "FAIL acl: 3 files differ"], ("due", "failed"))):
+            bad = with_fails(self.w.row(p1.cell(zfs), "chopin", verdict="FAIL", plan_=p1), *fails)
+            self.assertEqual(st(self.w.plan(STIC, self.r_stic + [bad]), zfs), want, fails)
 
     def test_the_failures_that_count_at_their_own_key_alone(self):
         zfs = "stic:ghostbsd26-zfs"

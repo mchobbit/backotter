@@ -1,14 +1,14 @@
 """What Test2 prints: the plan form (contract 1.7) and a run's report (1.9, R22, R27).
 
 render_plan(plan)          the plan form: selection, reasons, estimates (one line when nothing is due)
-render_report(rr, plan, ledger, policy, now)
+render_report(rr, plan, ledger, policy, now, head_sha256)
                            the report: a line per cell, stops, the rows written, a note for each
                            row whose RAM peak is over its reservation, budget warnings, the sweep
                            line, and last the wear line per host and disk (no serials)
 sweep_line(policy, last, now)   how long since the last complete SweepTest2, and what a later one
                                 that didn't finish lacks, on every report
-fresh_line(fam, cells, rows, policy, now)   how many of a family's cells last passed by a run of
-                                their own over 14 days ago, on every plan and report
+fresh_line(fam, cells, rows, policy, now, head_sha256)   how many of a family's cells last passed by
+                                a run of their own over 14 days ago, on every plan and report
 verdict_flips(rows, run_ids)    what changed at an unchanged key, against other runs
 flip_notes(), recurring(rows, run_ids)      every family's report: the verdicts that changed at an
                                 unchanged key, and the failures that came back on a guest within 30 days
@@ -18,7 +18,7 @@ render_composite(children, flips, totals, coverage, policy)     BkoTest2's and S
 import re
 import time
 
-from . import harness_stop_line, parse_utc
+from . import copies, harness_stop_line, parse_utc
 from . import words
 
 NOUN = {"stic": "checks", "holt": "cells", "gate": "layers", "guest": "guests", "img": "images"}
@@ -239,15 +239,17 @@ def sweep_lacks(doc):
     return cut("; ".join(miss) or "?", 240)
 
 
-def fresh_line(fam, cells, rows, policy, now):
+def fresh_line(fam, cells, rows, policy, now, head_sha256=None):
     """How many of CELLS (a family's, all of them) have no PASS by a run of their own in the last
     policy.sweep.then_days, and the oldest of the others: a sweep would run them all.  Whatever the
-    rule of that run; a class or carried PASS ran nothing here."""
+    rule of that run; a class or carried PASS ran nothing here.  With HEAD_SHA256 (the ctx's) a row
+    counts by the planner's committed rule: also one of an uncommitted copy whose files HEAD has now."""
     days = ((policy or {}).get("sweep") or {}).get("then_days", 14)
     newest = dict.fromkeys(cells, "")
     for r in rows or ():
         if r.get("cell") in newest and r.get("kind") == "run" and r.get("verdict") == "PASS" \
-                and r.get("valid") is True and r.get("committed") is True and (r.get("t") or "") > newest[r["cell"]]:
+                and r.get("valid") is True and (r.get("t") or "") > newest[r["cell"]] \
+                and (r.get("committed") is True or head_sha256 is not None and copies.committed_ok(r, head_sha256)):
             newest[r["cell"]] = r["t"]
     ran = {c: max(int((now - (parse_utc(t) or now)) // 86400), 0) for c, t in newest.items() if t}   # (a run's NOW is its start)
     stale = sum(1 for d in ran.values() if d >= days)
@@ -452,7 +454,7 @@ def budget_lines(rr, policy, sweep=False, ledger=(), now=None, update=False):
     return out
 
 
-def render_report(rr, plan, ledger=(), policy=None, now=None):
+def render_report(rr, plan, ledger=(), policy=None, now=None, head_sha256=None):
     """rr: a runner's RunResult as a dict (contract 1.9's runner API)."""
     now = now or time.time()
     h = plan.header if plan else {}
@@ -523,7 +525,8 @@ def render_report(rr, plan, ledger=(), policy=None, now=None):
     out += budget_lines(rr, policy, sweep, ledger, now, update=update)
     if fam:
         if h.get("fresh"):      # (the plan's line, with the run's rows)
-            out.append(fresh_line(fam, [c.cell for c in plan.cells] + list(h.get("others") or ()), ledger, policy, now))
+            out.append(fresh_line(fam, [c.cell for c in plan.cells] + list(h.get("others") or ()), ledger, policy, now,
+                                  head_sha256))
         out.append(sweep_line(policy, rr.get("last_sweep"), now))
     out += wear_lines(rr.get("wear"))
     return "\n".join(out) + "\n"

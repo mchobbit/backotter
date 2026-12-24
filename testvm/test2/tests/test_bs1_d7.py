@@ -612,6 +612,25 @@ class Install(InstallBase):
         # The record copied under g3's serial, its modes kept.
         self.assertTrue((self.runs / INTERNAL / DEB_RUN / "repo-password").exists())
 
+    def test_the_record_there_already(self):
+        """Another try's copy under g3's serial, with the strict.txt that
+        save-run added of a restore: the same record.  One that differs isn't."""
+        (self.t / "after-reboot").write_text(HOST)
+        src, dst = self.runs / DEB_ORIGIN / DEB_RUN, self.runs / INTERNAL / DEB_RUN
+        shutil.copytree(src, dst)
+        for d, stamp in ((src, "20261219-100000"), (dst, "20261221-100000")):
+            (d / "restores" / stamp).mkdir(parents=True)
+            (d / "restores" / stamp / "strict.txt").write_text("differences: 0\n")
+        (dst / "repo-password").write_text("another")
+        r = self.install()
+        self.assertEqual(r.returncode, 3, r.stderr)
+        self.assertIn(f"{dst} is there and differs from {src}", r.stderr)
+        self.assertFalse(any(l.startswith("bs1 p") for l in self.log()))
+        (dst / "repo-password").write_text("pw")
+        r = self.install()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue((dst / "restores" / "20261221-100000" / "strict.txt").exists())
+
     def test_no_prompt_answer_keeps_marker(self):
         """wait-host fails and g3 answers nowhere (an unlock prompt): exit 4,
         the key still lent, and restore-label named."""

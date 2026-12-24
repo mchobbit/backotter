@@ -238,7 +238,7 @@ G=$SOURCE PLAT=illumos HERE=$TV/holttest1d T=$TV RUN=t BS2_RUN=1 PHASES=(source 
 RH=/root RHOLT=/root/bko-holt RARCH=/root/rustic-bko RREPO=/root IMG=0 IMG_ID="" JSON_RUN="" ESPFMT="" VARIANT="" RESCUE="" RESCUE_UI="" RESCUE_FAILED=""
 BOOTUNREAD="" REDUMP_NAMES=() ASK_RC="" ASK_WHY=""
 HT_QUICK=1 HT_STARTED=1 HT_BULK=() GPATH=/usr/bin GUSER=root PORT=2690 gpass="" BOOTSTATE="state" HEALTH="health"
-EXTRA_BOOT_RE='^$' KNOWN_RE='^$' BOOT_STAGE_RE='var/log/bko-holt' BACKUP_STATE="" LIST_WHY="" GELI_DIR=/tmp/g fails=0 hfails=0 HARNESS_WHY=""
+EXTRA_BOOT_RE='^$' KNOWN_RE='^$' BOOT_STAGE_RE='var/log/bko-holt' ATTR_KINDS=() BACKUP_STATE="" LIST_WHY="" GELI_DIR=/tmp/g fails=0 hfails=0 HARNESS_WHY=""
 HOLT=$WD/bko-holt RUSTIC=$WD/rustic-bko; echo holt > "$HOLT"; echo rustic > "$RUSTIC"
 gkey=$WD/gkey rkey=$WD/rkey rimg=$WD/rescuer.qcow2
 dump=$CORPUS/$SOURCE/src.json

@@ -1,27 +1,26 @@
 # MX Linux 25.4 on the A100 (BackShot1)
 
-**2026-12-24: waiting for the choice of layout (next section).** The image
-and its installer have been read. Nothing else is written yet:
-`mx-bootstrap.sh`, its rehearsal, their unit tests and the janitor row follow
-once the layout is chosen. The rest of this document is what they will be
-written from. Sections marked "planned" describe files that don't exist.
+**2026-12-24: written, not run yet.** On `os/mx`:
+`testvm/realworld/mx-bootstrap.sh`, its rehearsal `mx-bootstrap-qemu.sh`,
+their unit tests (`testvm/test2/tests/test_mx_bootstrap.py`) and the janitor
+row. No VM has run them. The rehearsal comes next, then the A100.
 
 MX Linux 25.4 "Infinity", Xfce x64, of 20 December 2026, is Debian 13.8 with
-sysvinit as its default init. The script will install it on the A100 from the
+sysvinit as its default init. The script installs it on the A100 from the
 rescue stick, as MX's own installer does when a person picks "Regular install
-using the entire disk" and "Encrypt" on a UEFI machine. That installer is
-minstall (gazelle-installer 26.11mx25, package `mx-installer`). Secure Boot is
+using the entire disk" and "Encrypt" on a UEFI machine, and moves the slider
+to 27 %. That installer is minstall (gazelle-installer 26.11mx25, package `mx-installer`). Secure Boot is
 off on the A100. This is an OS branch (`os/mx`, docs/os-branches.md).
 
-## The open question: two LUKS volumes or one
+## The layout: two LUKS volumes, the slider at 27 %
 
-The layout planned for this run is the one of the MX 25.3 hardware run
-(2026-11-21, bs1-all's `lib-mx`): an ESP, a plain ext4 /boot, LUKS ext4 / and
-a separate LUKS ext4 /home. **The installer can make it, but not by default.**
-With Encrypt ticked and nothing else touched, 26.11 makes one LUKS volume,
-and /home is a directory in it.
+Decided on 2026-12-24. It is the layout of the plan the user approved that
+day: UEFI with an ESP, plain ext4 /boot, and LUKS ext4 / and /home, like the
+MX 25.3 run (2026-11-21, bs1-all's `lib-mx`). **The installer makes it, but
+not by default.** With Encrypt ticked and nothing else touched, 26.11 makes one
+LUKS volume, and /home is a directory in it.
 
-| | Slider at 27 %, as 25.3's was | Slider untouched, 100 % |
+| | This run: slider at 27 %, as 25.3's was | Not covered: slider untouched, 100 % |
 |---|---|---|
 | p1 | ESP, 256 MiB, from 1 MiB | the same |
 | p2 | plain ext4 /boot, 1024 MiB, from 257 MiB | the same |
@@ -32,8 +31,14 @@ and /home is a directory in it.
 | The passphrase | asked for / in the initramfs. sysvinit's `cryptdisks-early` then opens /home with the copy that decrypt_keyctl keeps in root's keyring for 60 s | asked for / in the initramfs |
 | BackShot1's unlock (family D) | in the initramfs and in `cryptdisks-early` | in the initramfs only |
 
-Both end at 488385 MiB on the A100 (512110190592 bytes). The rest of this
-document holds for both.
+Both end at 488385 MiB on the A100 (512110190592 bytes).
+
+**The installer's own default is not covered by this run.** Most people who
+encrypt MX 25.4 get that one. What it needs of holt and BackShot1 is less than
+this layout does: one LUKS volume that the initramfs opens, as in the rows of
+Mint, Kubuntu and Debian 13. This layout can be compared with the 25.3 run,
+and it tests more: `lib-mx` is the only family D row of bs1-all where sysvinit
+opens a LUKS volume after the initramfs.
 
 Why the default is one volume:
 
@@ -52,19 +57,12 @@ Why the default is one volume:
   The image has no `/etc/minstall.conf` to load other choices from.
 
 So the 25.3 system had a person's choices in it, not the defaults. Its
-partition table is what 27 % gives, to the MiB. Its zram swap was 25 % of the
-RAM, where the installer has offered 100 % since 2025.
+partition table is what 27 % gives, to the sector.
 
-**Recommended: the slider at 27 %.** It is the layout asked for, one drag of
-the mouse from the default, and it can be compared with the 25.3 run. It also
-tests more. `lib-mx` is the only family D row of bs1-all where sysvinit opens
-a LUKS volume after the initramfs. The default would test what the rows of
-Mint, Kubuntu and Debian 13 already do: one LUKS volume, opened in the
-initramfs.
-
-The other choice is the default. A different split is possible too. The
-installer recommends at least 3 % for / on the A100, which is 14614 MiB. With
-the system and the 4 GiB swap file on it, that leaves less than 3 GiB free.
+**zram swap stays at the installer's default, 100 % of the RAM.** 25.3's
+system had 25 %: the installer has offered 100 % since 2025. It is a
+difference from the 25.3 run, and not a layout: nothing of it is on the disk
+but `PERCENT=` in `/etc/default/zramswap`.
 
 ## Sources
 
@@ -172,7 +170,7 @@ luks-<U1> UUID=<U1> none luks,keyscript=decrypt_keyctl,no-read-workqueue,no-writ
 ## The installer's steps
 
 `processNextPhase` (minstall.cpp:762) runs them in this order. The script
-will run the same commands with the ISO's own tools: `/antiX/linuxfs` under a
+runs the same commands with the ISO's own tools: `/antiX/linuxfs` under a
 tmpfs overlay, chrooted into, bound at `/live/aufs` and `/live/linux`, with
 the ISO at `/live/boot-dev` and the target at `/mnt/antiX`. The installer's
 umask is 0002: files it made in the 25.3 system are 0664.
@@ -204,8 +202,8 @@ umask is 0002: files it made in the 25.3 system are 0664.
    - runs `mx-dkms-newkey --yes --root /mnt/antiX`, which makes the system's
      own dkms key and signs its modules again;
    - clears run, tmp, var/tmp and the files of var/log;
-   - **links `sbin/init` by the name of PID 1**: see "Where the script will
-     differ".
+   - **links `sbin/init` by the name of PID 1**: see "Where the script
+     differs from the installer".
 7. **fstab and crypttab** (base.cpp:297).
 8. **The chroot** (base.cpp:299-303): `/dev` and `/sys` by `--rbind
    --make-rslave`, `/proc` by `--rbind`, a 100 MB tmpfs at `/run`, and
@@ -246,34 +244,56 @@ umask is 0002: files it made in the 25.3 system are 0664.
 16. **Cleanup** (minstall.cpp:1753): `/var/log/minstall.log`, mode 0400;
     `/mnt/antiX/mnt/antiX` removed; everything unmounted.
 
-## Where the script will differ from the installer (planned)
+## Where the script differs from the installer
 
 - **sbin/init.** live-to-installed links it to systemd or to sysvinit by the
-  name in `/proc/1/comm`. On the rescue stick PID 1 is systemd, so it would
-  pick systemd. The script links it to `lib/sysvinit/init` afterwards, as a
-  live session booted from the default entry does.
-- **openssh-server** is added in the chroot from Debian's archive, with a
-  `policy-rc.d` in place meanwhile, and a rule for port 22 goes into ufw's
-  `user.rules` and `user6.rules`. BackShot1 can't reach the system otherwise.
-  This step needs the network.
+  name in `/proc/1/comm`. On the rescue stick PID 1 is systemd, so it picks
+  systemd. The script links it to `lib/sysvinit/init` afterwards, as a live
+  session booted from the default entry does. It checks the link then and
+  again at the end, and the rehearsal checks PID 1.
+- **openssh-server** comes from Debian's archive, whose signature apt checks.
+  BackShot1 can't reach the system otherwise. The live root's apt fetches the
+  packages **before the disk is touched**, so a missing network stops the run
+  while nothing is lost. Only `debian.sources` is read. The script refuses if
+  apt would remove anything, or bring in another systemd, udev, init, kernel,
+  GRUB or shim. The packages are installed after the installer's own steps,
+  from those files (`--no-download`), with a `policy-rc.d` in place. The
+  output lists every package that is new, upgraded (old and new version) or
+  removed.
+- **ufw stays on**, with one rule more: port 22, in `user.rules` and
+  `user6.rules`, as the text that `ufw allow 22/tcp` writes. `ufw` itself isn't
+  run: it would work on the rescue's own firewall.
+- **For BackShot1's login:** root's `authorized_keys`, the fixed SSH host key,
+  and `PermitRootLogin prohibit-password` in `sshd_config.d`.
 - **VirtualBox's rc links.** The live boot removes them on real hardware, so
   the installer copies a system without them. The script removes them in the
   target with `update-rc.d virtualbox-guest-utils remove`.
 - **No live session ran.** Its other traces are missing: the localized skel,
   the leftovers in `/etc/live`, and rc links renumbered by the live boot.
+- **Old signatures** on the disk's partitions are wiped first (`wipefs`). The
+  installer only blanks the first and last 4 MiB of the disk.
+- **Crash dumps** in the firmware's variables stay. The installer deletes them.
 - update-grub runs with os-prober off, by a file in `/etc/default/grub.d` that
   is removed afterwards. Otherwise grub.cfg would list the stick.
 - `/etc/minstall.conf` and `/var/log/minstall.log` are one-line stand-ins with
   the installer's modes.
 - No `hwclock --hctosys`, and no zram swap on the rescue during the install.
+- `/etc/hosts`, fstab, timezone and adjtime are 0644, the modes they have in
+  the image. 25.3's were 0664, probably because its live session had written
+  them again.
 - The time zone is Europe/Paris and the user is `tester`, as in the other
-  bootstraps. tester's random password is in `/root/tester-password` (600).
-- For BackShot1: root's `authorized_keys`, the fixed SSH host key, and
-  `PermitRootLogin prohibit-password` in `sshd_config.d`.
+  bootstraps. tester's random password is in `/root/tester-password` (600) and
+  is printed nowhere.
+
+**What it refuses**, before it writes anything: an ISO of another size or
+sha256, a serial that no disk or more than one disk has, a USB disk, the disk
+that holds the ISO, KEYS_DIR or the stick, a disk with something mounted, one
+too small for MX (/ gets less than 16 GiB), a rescue not booted by UEFI, and a
+passphrase that can't be typed. A check that can't be made is a refusal too.
 
 ## BackShot1
 
-No change is expected. bs1-luks already has MX's case: family D, decrypt_keyctl
+No change was needed. bs1-luks already has MX's case: family D, decrypt_keyctl
 replaced by `/usr/local/lib/backshot1/unlock-key`, and on sysvinit the volumes
 that cryptdisks opens. The 25.3 run passed that way, with `UNLOCK=drive` for
 both volumes. The run will be named `debian-13-DATE`, since os-release says
@@ -288,86 +308,146 @@ New since 25.3 is the ESP's `iocharset=ascii,utf8`. load mounts with fstab's
 options, so the rescue's kernel needs `nls_ascii`. The dev image of
 2026-12-17 (kernel 7.3.0-11) has it.
 
-**Fidelity gap (reported, not changed).** The installer's `tune2fs -i1m` sets
-the ext4 superblock's check interval. load's mke2fs doesn't keep it, so a
-restored system has no check by time. This holds for every ext source with an
-interval. antix.md on `os/antix` has the details.
+**Known fidelity gap, left as it is.** The installer's `tune2fs -i1m` sets the
+ext4 superblock's check interval, on /boot, / and /home. load's mke2fs doesn't
+keep it, so a restored system has no check by time. This holds for every ext
+source with an interval. antix.md on `os/antix` has the details. Nothing in
+holt changes for this run (2026-12-24).
 
-## Rehearsal (planned)
+## Rehearsal
 
-`mx-bootstrap-qemu.sh TEST_IMG ISO TOOLS_DIR WORK_DIR [PORT]`, under OVMF with
-an empty variable store, on a blank NVMe disk of the A100's exact size, with a
-USB drive that holds the ISO, the script and the keys. Its steps:
+`mx-bootstrap-qemu.sh TEST_IMG ISO TOOLS_DIR WORK_DIR [PORT]`. OVMF's Secure
+Boot build with an empty variable store (supported but off, as on the A100), a
+blank NVMe disk of the A100's exact size, 8 GiB of RAM, and a USB drive that
+is staged over SSH with the ISO, the script and the keys.
 
-1. **rescue:** the stick. The refusals (a wrong ISO, a USB disk, the disk that
-   holds the ISO or the keys, two disks with the serial, or none). The
-   install, then the teardown: no mount, LUKS mapping or loop device left.
-2. **mx:** the installed disk, the passphrase typed. Checks of the layout,
-   fstab, crypttab, init, GRUB, swap, services and user. BackShot1's scripts
-   staged as `backshot1 stage` does. bs1-adopt twice, the second changing
-   nothing.
-3. **mx-drive:** nothing typed. The drive's key must open every volume.
+1. **rescue:** the stick. Seven refusals: a wrong ISO by size and by sha256, a
+   serial that no disk has and one that two have, the USB drive, the disk that
+   holds KEYS_DIR, and, after the install, the target with its ESP mounted.
+   The install, with a watch for the passphrase in any process's command line
+   or environment. Then the teardown: no mount, LUKS mapping or loop device
+   left, and "MX Linux" first in the boot order.
+2. **mx:** the installed disk, the passphrase typed. PID 1 is sysvinit's init.
+   ufw is active, with port 22 as its only rule. The mounts, the swap file,
+   zram and the services. The partition table, fstab and crypttab to the byte,
+   the labels, GRUB's command line, the ESP's files, the user. BackShot1's
+   scripts staged as `backshot1 stage` does, and bs1-adopt twice, the second
+   changing nothing.
+3. **mx-drive:** nothing typed. SSH answers after this reboot too, ufw is still
+   active (now with bs1-adopt's mDNS rule), PID 1 is still sysvinit's, and
+   `bs1-verify --unlock` says that the drive's key opened both volumes.
 4. **bs1:** the backup, the wipe, the restore from the rescue image, and the
-   boots of the restored system. `bs1-qemu.py` does all of that already, as
-   for KDE Linux and deepin, so this half needs no code of its own. The script
-   calls it on the disk that step 2 adopted, with WORK_DIR/guest holding the
-   disk, the SSH key, the EFI variables, `vm-run-options` and the passphrase:
+   boots of the restored system, with the drive and without it. `bs1-qemu.py`
+   did all of that already, for KDE Linux and deepin among others, and needed
+   no change. The script calls it on the disk that step 2 adopted.
 
-   ```
-   python3 testvm/realworld/backshot1/bs1-qemu.py TEST_IMG WORK_DIR/guest TOOLS_DIR DISK_DIR/bs1 \
-       --port PORT+1 --adopted --luks-typed --luks-monitor --discard-on-pass
-   ```
+bs1-qemu.py doesn't look at PID 1 or at `ufw status` on the restored system.
+bs1-verify compares every file there with the source, `/usr/sbin/init`'s link
+and ufw's rules among them, and the SSH login itself passes ufw. Its guests
+get 6 GiB of RAM, not 8.
 
-The command, on a host from pick-host with a copy of this branch in
-`~/backotter-work/mx-wt`:
+### What is where (looked at on 2026-12-24, nothing copied)
+
+| | |
+|---|---|
+| The host | chopin: the only one with the ISO, so nothing big has to be copied. It had 26 GiB of RAM disk and 38 GiB of memory free for reservations, and 404 GB on `/bkoscratch`. Any other host needs the ISO first (2.8 GB) |
+| ISO | `chopin:/bkoscratch/rebuild-inputs/mx254/MX-25.4_Xfce_x64.iso` |
+| TEST_IMG | `~/backotter-work/images/linux/test/backotter-live-linux-dev.20261217.2dd7d12-amd64.img`, on all six amd64 hosts |
+| OVMF, QEMU and the other tools | on all six |
+| TOOLS_DIR | **on none yet.** `rustic-bko` is there (`~/backotter-work/bko-bin/linux`, 0.12.0+backotter.8). The promoted `bko-holt` in `holt-bin/linux` is 2dd7d12 of 17 December: 471 commits of `holt/src` older than this branch. So it is built from the branch, as for Sparky and TUXEDO |
+
+TEST_IMG's own `bko-holt` is 2dd7d12 too. That doesn't matter here:
+bs1-backup and bs1-restore run the one on the drive, which is TOOLS_DIR's.
+
+### The commands
+
+To copy and build first, from Bigfoot (the branch's committed files, then its
+`bko-holt`):
 
 ```
-cd /mnt/bko-ram && WEAR_TAG=mx:rehearse DISK_DIR=/bkoscratch/mx-wt \
-  ~/backotter-work/cmp-run.sh --reserve 8 10 ~/backotter-work/mx-wt/testvm/realworld/mx-bootstrap-qemu.sh \
-  TEST_IMG /bkoscratch/rebuild-inputs/mx254/MX-25.4_Xfce_x64.iso TOOLS_DIR /mnt/bko-ram/mx-wt
+H=m@chopin.local
+git -C ~/git/backotter-os-mx archive os/mx | ssh "$H" 'mkdir -p ~/backotter-work/mx-wt && tar -x -C ~/backotter-work/mx-wt'
+ssh "$H" 'mkdir -p /mnt/bko-ram/mx-wt/build /bkoscratch/mx-wt/tools && cd ~/backotter-work &&
+  WEAR_TAG=mx:build ./cmp-run.sh --reserve 3 4 env TMPDIR=/mnt/bko-ram/mx-wt/build \
+    HOLT_SRC=$HOME/backotter-work/mx-wt/holt HOLT_OUT=/bkoscratch/mx-wt/tools \
+    HOLT_LOGS=/bkoscratch/mx-wt/holt-logs ~/backotter-work/mx-wt/testvm/holttest1d/build-holt.sh linux &&
+  cp -p bko-bin/linux/rustic-bko /bkoscratch/mx-wt/tools/; rm -rf /mnt/bko-ram/mx-wt/build'
 ```
 
-TEST_IMG is a `make-img.sh --test` image, such as the one in
-`~/backotter-work/images/linux/test/` on Chopin. TOOLS_DIR holds x86-64 builds
-of `bko-holt` and `rustic-bko`.
+The rehearsal, both halves:
 
-The reservation is an estimate. D 8 is for the stick's copy (1.3 GB) and the
-USB drive with the 2.8 GB ISO. M 10 is for the 8 GiB guest and QEMU. The NVMe
-image and bs1-qemu.py's directory are in DISK_DIR, on the SSD.
+```
+ssh "$H" 'cd /mnt/bko-ram && WEAR_TAG=mx:rehearse DISK_DIR=/bkoscratch/mx-wt/rehearse \
+  setsid -f ~/backotter-work/cmp-run.sh --reserve 8 10 ~/backotter-work/mx-wt/testvm/realworld/mx-bootstrap-qemu.sh \
+    ~/backotter-work/images/linux/test/backotter-live-linux-dev.20261217.2dd7d12-amd64.img \
+    /bkoscratch/rebuild-inputs/mx254/MX-25.4_Xfce_x64.iso /bkoscratch/mx-wt/tools /mnt/bko-ram/mx-wt \
+    >/bkoscratch/mx-wt/rehearse.log 2>&1 </dev/null'
+```
 
-## Real run (planned)
+It is over when `rehearse.log` ends with `PASS` or a `FAILED:` line. The
+second half alone, after a failure in it (the installed disk is only its
+backing file, so it is still as the first half left it):
+
+```
+ssh "$H" 'cd /mnt/bko-ram && WEAR_TAG=mx:bs1 setsid -f ~/backotter-work/cmp-run.sh --reserve 1 8 \
+  python3 ~/backotter-work/mx-wt/testvm/realworld/backshot1/bs1-qemu.py \
+    ~/backotter-work/images/linux/test/backotter-live-linux-dev.20261217.2dd7d12-amd64.img \
+    /mnt/bko-ram/mx-wt/guest /bkoscratch/mx-wt/tools /bkoscratch/mx-wt/rehearse/bs1 --port 3036 \
+    --adopted --luks-typed --luks-monitor --discard-on-pass >/bkoscratch/mx-wt/bs1.log 2>&1 </dev/null'
+```
+
+**The reservation is an estimate.** D 8 is for WORK_DIR: the stick's copy
+(1.3 GB) and the USB drive with the 2.8 GB ISO, about 5 GB in all. M 10 is for
+the 8 GiB guest and QEMU. The NVMe image and bs1-qemu.py's directory are in
+DISK_DIR, on the SSD, about 35 GB: LUKS leaves nothing sparse.
+
+## Real run
 
 Only after the user says so, on the serial the user confirms
 (S7XMNF0Y787118).
 
 1. Put `mx-bootstrap.sh`, the ISO and the keys on the drive, from the booted
    stick (testvm/realworld/backshot1/README.md, "Putting a bootstrap on the
-   drive").
-2. On the stick, as root:
-   `mx-bootstrap.sh S7XMNF0Y787118 ISO KEYS_DIR HOSTNAME`. It erases the disk
-   and ends with `BKO-MX-INSTALL-OK`.
+   drive"): the first two in `backshot1/mx/`.
+2. On the stick, as root, with a network (openssh-server):
+
+   ```
+   mx-bootstrap.sh S7XMNF0Y787118 /mnt/bs1-backup/backshot1/mx/MX-25.4_Xfce_x64.iso /mnt/bs1-backup/backshot1/keys a100
+   ```
+
+   It erases the disk and ends with `BKO-MX-INSTALL-OK`. The host name is
+   `a100`, `SOURCE_HOST` in `a100.conf`.
 3. Boot MX and type the passphrase. Then `backshot1 --on a100 wait-host`,
    `stage TOOLS_DIR` and `adopt`, and the run itself.
 
 ## Unverified assumptions
 
-1. The installer's own `minstall` 26.11 does what the source at `4eaded38`
-   does in every step. Only three values were checked in the binary.
-2. The tools of the image work in a chroot on the rescue's kernel:
-   grub-install, update-initramfs, and `mx-dkms-newkey`, which signs modules
-   with the image's kbuild tools.
-3. Debian's archive still has an openssh-server that matches the image's
-   openssh-client (1:10.0p1-7+deb13u4). If it is newer, apt upgrades the
-   client too.
-4. ufw loads a rule added to `user.rules` as text, and SSH gets in at the
-   first boot. `ufw` itself isn't run during the install.
-5. Two LUKS volumes only: at the first boot, before adopt, `cryptdisks-early`
-   runs within the 60 s that decrypt_keyctl keeps the passphrase, so it is
-   asked for once.
-6. Plymouth's prompt takes the passphrase typed through QEMU's monitor. Keys
+Those most likely to break in the rehearsal come first.
+
+1. The image's tools work in a chroot on the rescue's kernel: grub-install,
+   update-initramfs, and `mx-dkms-newkey`, which signs modules with the
+   image's kbuild tools.
+2. openssh-server installs without a download from what the live root's apt
+   fetched, and Debian's archive has one that fits the image's openssh-client
+   (1:10.0p1-7+deb13u4). If it is newer, apt upgrades the client too, and the
+   output says so.
+3. ufw takes the rule written into `user.rules` as its own: SSH gets in at the
+   first boot, and bs1-adopt's `ufw allow 22/tcp` finds the rule there and adds
+   no second one.
+4. Plymouth's prompt takes the passphrase typed through QEMU's monitor. Keys
    typed after the disk is open could land in the login screen.
-7. en_US gives the 12-hour clock: Qt's en_US `timeFormat()` starts with "h".
-8. The A100's NVMe reports a discard granularity, as it did for 25.3, so
-   crypttab gets `discard`.
-9. The A100 shows the installer between 12.25 and 20.25 GiB of RAM, so the
-   swap file is 4096 MiB. 25.3's was.
+5. Without the drive, /home's prompt follows root's: `cryptdisks-early` asks
+   again, since BackShot1's keyscript keeps no copy for it. bs1-qemu.py types
+   three times (75, 105 and 135 s), which has to cover both prompts.
+6. At the first boot, before adopt, `cryptdisks-early` runs within the 60 s
+   that decrypt_keyctl keeps the passphrase, so it is asked for once. The
+   rehearsal types blindly and more than once, so it can't show this.
+7. QEMU's NVMe and the A100's report a discard granularity, so crypttab gets
+   `discard`. The A100's did for 25.3.
+8. The rescue's kernel mounts the ESP with `iocharset=ascii`. The dev image of
+   2026-12-17 has `nls_ascii`.
+9. The installer's own `minstall` 26.11 does what the source at `4eaded38`
+   does in every step. Only three values were checked in the binary.
+10. en_US gives the 12-hour clock: Qt's en_US `timeFormat()` starts with "h".
+11. The A100 shows the rescue between 12.25 and 20.25 GiB of RAM, so the swap
+    file is 4096 MiB. 25.3's was.

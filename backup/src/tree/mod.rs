@@ -33,6 +33,9 @@ pub mod restorable;
 pub mod sources;
 pub mod stored;
 
+#[cfg(test)]
+mod left_out_table;
+
 #[cfg(target_os = "linux")]
 pub mod build;
 #[cfg(target_os = "linux")]

@@ -428,7 +428,7 @@ fn nvlist(x: &mut Xdr<'_>, depth: usize) -> Result<Value, String> {
 
 /// Encodes JSON-ish values as an XDR nvlist, for tests: strings, u64s,
 /// nested objects, arrays of objects, and `true` as `DATA_TYPE_BOOLEAN`.
-#[cfg(test)]
+#[cfg(any(test, feature = "samples"))]
 pub mod pack {
     use crate::json::Value;
 

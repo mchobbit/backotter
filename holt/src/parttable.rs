@@ -802,7 +802,7 @@ pub fn mbr_type_name(t: u8) -> Option<&'static str> {
 
 /// Test helpers that build tables byte by byte, shared with other modules'
 /// tests.
-#[cfg(any(test, feature = "samples"))]
+#[cfg(test)]
 pub mod build {
     use super::*;
 

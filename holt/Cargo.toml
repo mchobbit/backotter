@@ -13,10 +13,6 @@ publish = false
 # every on-disk format it reads is parsed (and unit-tested) here.
 [dependencies]
 
-[features]
-# The made-up disks of the probes' tests, for bko-backup's tests.
-samples = []
-
 [lib]
 name = "bko_holt"
 path = "src/lib.rs"

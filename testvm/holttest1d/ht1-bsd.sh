@@ -209,18 +209,22 @@ fi
 # through one (NetBSD's d, OpenBSD's c).  BOOTSTATE lists the enabled
 # services that aren't running, "down NAME" each, and exits 1 when it can't
 # ask (no service at all listed: none down says nothing then); EXTRA_BOOT_RE
-# what else mtree may see the boot stage change.
+# what else mtree may see the boot stage change; ATTR_KINDS the kinds of
+# list_attrs' that each source is given a file of (attrs_plant_sh).
 GPATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/pkg/sbin:/usr/pkg/bin
 MTREE_KEYS=type,uid,gid,mode,nlink,size,link,time,flags,sha256digest
 SERVICE_STATE='l=$(service -e) && [ -n "$l" ] || { echo "service -e lists no service"; exit 1; }; for s in $l; do o=$($s status 2>&1); case $o in *"is not running"*) echo "down ${s##*/}" ;; esac; done | sort'
-EXTRA_BOOT_RE='^$' KNOWN_RE='^$'
+EXTRA_BOOT_RE='^$' KNOWN_RE='^$' ATTR_KINDS=()
 case $G in
     freebsd*|hardenedbsd*|ghostbsd*)
-        PLAT=freebsd RG=freebsd15-ufs DISK=vtbd RAWSFX= BOOTSTATE=$SERVICE_STATE ;;
+        PLAT=freebsd RG=freebsd15-ufs DISK=vtbd RAWSFX= BOOTSTATE=$SERVICE_STATE
+        ATTR_KINDS=(acl user system) ;;
     netbsd*|alpinebsd*)
         PLAT=netbsd RG=netbsd11 DISK=ld RAWSFX=d BOOTSTATE=$SERVICE_STATE
         MTREE_KEYS=type,uid,gid,mode,nlink,size,link,time,flags,sha256
         # AlpineBSD: s6-rc on s6 (alpinebsd-init), no rc.d and no service(8).
+        # Its root is FFSv2ea, which has extended attributes; netbsd11's hasn't.
+        [[ $G != alpinebsd* ]] || ATTR_KINDS=(user system)
         [[ $G != alpinebsd* ]] ||
             BOOTSTATE='i=0; while ps ax -o args= | grep -qE "^[^ ]*s6-rc( |\$)" && [ $i -lt 150 ]; do sleep 2; i=$((i + 1)); done; [ -n "$(s6-rc -a list)" ] || { echo "s6-rc lists no service up"; exit 1; }; l=$(s6-rc -da list) || exit 1; printf "%s\n" "$l" | sed -n "s/^./down &/p" | sort' ;;
     dragonfly*)
@@ -245,7 +249,7 @@ case $G in
         # since 2026-11-27, for illumos 18322's vioblk fix): its own pool is rpool
         # too, so load makes the target's under another name until close,
         # and this script imports the source's and target's as ht1src.
-        PLAT=illumos RG=omnios60 DISK= RAWSFX=
+        PLAT=illumos RG=omnios60 DISK= RAWSFX= ATTR_KINDS=(acl xattr dos link)
         GPATH=/usr/gnu/bin:/usr/sbin:/usr/bin:/sbin:/opt/ooce/bin
         # Settled: nothing in transition (*) and nothing enabled still
         # offline, waiting on its dependencies (a first boot's NWAM can hold
@@ -259,7 +263,7 @@ case $G in
         # same content: only its metadata line may differ).
         EXTRA_BOOT_RE='/(etc/zfs/zpool\.cache|platform/i86pc(/amd64)?/boot_archive(\.hash)?|platform/i86pc(/amd64)?(/archive_cache(/.*)?)?|boot(/solaris(/filestat\.ramdisk|/timestamp\.cache)?)?|var/log(/bko-holt(/load\.log)?)?|etc/zfs|etc/system\.d|etc/versions|etc/svc)$|^(missing|extra): d [0-9]+ [0-9]+ [0-9]+ [0-9.]+ \.$|^(missing|extra): f [0-9]+ [0-9]+ [0-9]+ [0-9]+ [0-9.]+  \./etc/svc/repository\.db$' ;;
     haiku*)
-        PLAT=haiku RG=haiku6 DISK= RAWSFX= GUSER=user
+        PLAT=haiku RG=haiku6 DISK= RAWSFX= GUSER=user ATTR_KINDS=(attr)
         GPATH=/bin:/boot/system/bin:/boot/system/non-packaged/bin
         BOOTSTATE='echo haiku'
         # The boot stage's log goes in system/var/log there (/var is it).
@@ -1557,12 +1561,151 @@ PY
 # (Haiku) GNU find's listing and every file's SHA-256.  A tool that failed
 # before the pipe's end, whose status the pipe hides, says so in a line
 # "HT1-LIST-ERR ..." (list_err): such a listing isn't one of the whole tree.
+# What neither shows (list_attrs) is in the same listing, in lines of its own,
+# "# HT1 KIND<TAB>PATH<TAB>VALUE", comments to mtree.
 list_tree() { # DIR
     if [[ $PLAT == haiku || $PLAT == illumos ]]; then
-        echo "cd $1 && { find . ! -type d ! -type s -printf '%y %m %U %G %s %T@ %l %p\n' || e=1; find . -type d -printf '%y %m %U %G %T@ %p\n' || e=1; find . -type f -exec sha256sum {} + || e=1; [ -z \"\$e\" ] || echo 'HT1-LIST-ERR find or sha256sum failed'; } | LC_ALL=C sort"
+        echo "cd $1 && { find . ! -type d ! -type s -printf '%y %m %U %G %s %T@ %l %p\n' || e=1; find . -type d -printf '%y %m %U %G %T@ %p\n' || e=1; find . -type f -exec sha256sum {} + || e=1; [ -z \"\$e\" ] || echo 'HT1-LIST-ERR find or sha256sum failed'; $(list_attrs .)
+} | LC_ALL=C sort"
     else
-        echo "cd $1 && { mtree -c -k $MTREE_KEYS -p $1 || printf '\\nHT1-LIST-ERR mtree -c: exit %s\\n' \$?; } | awk '{ l = l \$0 } /\\\\\$/ { sub(/\\\\\$/, \"\", l); next } { if (l !~ / type=socket( |\$)/) print l; l = \"\" }'"
+        echo "cd $1 && { mtree -c -k $MTREE_KEYS -p $1 || printf '\\nHT1-LIST-ERR mtree -c: exit %s\\n' \$?; } | awk '{ l = l \$0 } /\\\\\$/ { sub(/\\\\\$/, \"\", l); next } { if (l !~ / type=socket( |\$)/) print l; l = \"\" }'
+$(list_attrs .)"
     fi
+}
+# list_attrs DIR: a script that lists what list_tree's tools can't show of the
+# tree at DIR, by the system's own tools:
+#   FreeBSD    acl (getfacl, of the entries find -acl names), user and system
+#              (the extended attributes of both namespaces, CRC and size)
+#   AlpineBSD  user and system, by the rescuer's NetBSD tools
+#   illumos    acl (ls -V), xattr (a named attribute's mode, owner, CRC and
+#              size), dos (ls -/: the system attributes, where they aren't a
+#              new entry's, archive and av_modified), link (the first name of the same file)
+#   Haiku      attr (attrs.py's type, size and hash; BFS has no hard links)
+# Nothing for the others: README, "Systems other than Linux".
+list_attrs() { # DIR
+    case $PLAT:$G in
+        freebsd:*|netbsd:alpinebsd*) cat <<EOF
+cd $1 && {
+A() { find . -fstype msdos$([[ $PLAT == freebsd ]] && echo fs) -prune -o "\$@"; }
+$([[ $PLAT != freebsd ]] || cat <<'EOF2'
+{ A -acl -exec getfacl -hn {} + || echo "HT1-LIST-ERR getfacl"; } | awk '
+/^HT1-LIST-ERR / { print; next }
+/^# file: / { if (p != "") print "# HT1 acl\t" p "\t" v; p = substr($0, 9); v = ""; next }
+/^#/ { next }
+NF { gsub(/[ \t]+/, ""); v = v (v == "" ? "" : ",") $0 }
+END { if (p != "") print "# HT1 acl\t" p "\t" v }'
+EOF2
+)
+EOF
+            cat <<'EOF'
+for ns in user system; do
+    { A \( -type f -o -type d -o -type l \) -exec lsextattr -h $ns {} + || echo "HT1-LIST-ERR lsextattr $ns"; } |
+        awk -F '\t' -v ns=$ns '/^HT1-LIST-ERR / { print; next } { for (i = 2; i <= NF; i++) if ($i != "") print ns "\t" $1 "\t" $i }'
+done | while IFS="$(printf '\t')" read -r ns p a; do
+    case $ns in HT1-LIST-ERR*) echo "$ns"; continue ;; esac
+    v=$(getextattr -h -q -x "$ns" "$a" "$p") || { echo "HT1-LIST-ERR getextattr $ns $a $p"; continue; }
+    printf '# HT1 %s\t%s\t%s %s\n' "$ns" "$p" "$a" "$(printf '%s' "$v" | cksum)"
+done
+} | LC_ALL=C sort
+EOF
+            ;;
+        illumos:*) echo "cd $1 && {"; cat <<'EOF'
+/usr/bin/find . -acl -print > /tmp/ht1-acl.$$ || echo "HT1-LIST-ERR find -acl"
+while IFS= read -r p; do
+    v=$(/usr/bin/ls -dV "$p") || { echo "HT1-LIST-ERR ls -V $p"; continue; }
+    printf '# HT1 acl\t%s\t%s\n' "$p" "$(printf '%s\n' "$v" | awk 'NR > 1 { gsub(/[ \t]+/, ""); v = v (v == "" ? "" : ",") $0 } END { print v }')"
+done < /tmp/ht1-acl.$$
+/usr/bin/find . -xattr -print > /tmp/ht1-xattr.$$ || echo "HT1-LIST-ERR find -xattr"
+while IFS= read -r p; do
+    v=$(runat "$p" 'for a in * .[!.]*; do case $a in SUNWattr_r[ow]) continue ;; esac; [ -f "$a" ] || continue; set -- $(/usr/bin/ls -ln "$a"); echo "$a $1 $3 $4 $(/usr/bin/cksum < "$a")"; done' < /dev/null) || { echo "HT1-LIST-ERR runat $p"; continue; }
+    [ -z "$v" ] || printf '%s\n' "$v" | while IFS= read -r a; do printf '# HT1 xattr\t%s\t%s\n' "$p" "$a"; done
+done < /tmp/ht1-xattr.$$
+rm -f /tmp/ht1-acl.$$ /tmp/ht1-xattr.$$
+{ /usr/bin/find . \( -type f -o -type d \) -exec env LC_ALL=C /usr/bin/ls -d/c {} + || echo "HT1-LIST-ERR ls -/"; } | awk '
+/^HT1-LIST-ERR / { print; next }
+/^[ \t]+\{.*\}$/ { gsub(/[ \t]+/, ""); if ($0 != "{A------m----}" && $0 != "{}") print "# HT1 dos\t" p "\t" $0; next }
+{ p = $0; sub(/^[^ ]+ +[0-9]+ +[^ ]+ +[^ ]+ +[0-9]+ +[A-Z][a-z][a-z] +[0-9]+ +[0-9:]+ /, "", p) }'
+{ find . ! -type d -links +1 -printf '%p\t%D:%i\n' || echo "HT1-LIST-ERR find -links"; } | LC_ALL=C sort | awk -F '\t' '
+/^HT1-LIST-ERR / { print; next }
+$2 in f { print "# HT1 link\t" $1 "\t" f[$2]; next } { f[$2] = $1 }'
+} | LC_ALL=C sort
+EOF
+            ;;
+        haiku:*) echo "export PYTHONIOENCODING=utf-8:surrogateescape; cd $1 && { python3 - dump . <<'HT1PY' || echo 'HT1-LIST-ERR attrs.py'"
+            cat "$T/haiku/attrs.py"; cat <<'EOF'
+HT1PY
+} | python3 -c '
+import json, sys
+for l in sys.stdin:
+    if l.startswith("HT1-LIST-ERR"):
+        print(l, end=""); continue
+    e = json.loads(l)
+    for n, v in (e["attrs"] or {}).items():   # (null: a FIFO, which BFS gives none)
+        print("# HT1 attr", e["path"], " ".join([n] + [str(x) for x in v]), sep="\t")
+'
+EOF
+            ;;
+    esac
+}
+# attrs_plant_sh: a script for the running source that makes ht1-attrs in
+# root's home, with a file of each kind of list_attrs in it (a stock system
+# has next to none, so an empty list would say nothing), and says "HT1-PLANTED
+# KIND" for each, or "HT1-NONE KIND: WHY" for one the root can't hold.
+attrs_plant_sh() {
+    case $PLAT:$G in
+        freebsd:*) cat <<'EOF'
+rm -rf /root/ht1-attrs; mkdir /root/ht1-attrs && cd /root/ht1-attrs || exit 1
+for f in acl user system; do echo "ht1 $f" > $f || exit 1; done
+setextattr user ht1.user "ht1 planted" user && echo "HT1-PLANTED user"
+setextattr system ht1.system "ht1 planted" system && echo "HT1-PLANTED system"
+if e=$(setfacl -m u:1:rw:allow acl 2>&1); then echo "HT1-PLANTED acl"
+elif df -T . | grep -q " ufs " && tunefs -p "$(df . | awk 'NR == 2 { print $1 }')" 2>&1 | grep -c "ACLs.*disabled" | grep -qx 2; then echo "HT1-NONE acl: a UFS with neither kind of ACLs on (tunefs -a, -N)"
+else echo "$e"; fi
+EOF
+            ;;
+        netbsd:alpinebsd*) cat <<'EOF'
+rm -rf root/ht1-attrs; mkdir root/ht1-attrs && cd root/ht1-attrs || exit 1
+for f in user system; do echo "ht1 $f" > $f && setextattr $f ht1.$f "ht1 planted" $f && echo "HT1-PLANTED $f"; done
+EOF
+            ;;
+        illumos:*) cat <<'EOF'
+rm -rf /root/ht1-attrs; mkdir /root/ht1-attrs && cd /root/ht1-attrs || exit 1
+for f in acl xattr dos link; do echo "ht1 $f" > $f || exit 1; done
+/usr/bin/chmod A+user:daemon:read_data/write_data:allow acl && echo "HT1-PLANTED acl"
+runat xattr 'echo "ht1 planted" > ht1.xattr' && echo "HT1-PLANTED xattr"
+/usr/bin/chmod S+cHS dos && echo "HT1-PLANTED dos"
+ln link link2 && echo "HT1-PLANTED link"
+EOF
+            ;;
+        haiku:*) cat <<'EOF'
+rm -rf /boot/home/ht1-attrs; mkdir /boot/home/ht1-attrs && cd /boot/home/ht1-attrs || exit 1
+echo "ht1 attr" > attr && addattr -t string ht1:attr "ht1 planted" attr && addattr -t int32 ht1:int 42 attr && echo "HT1-PLANTED attr"
+EOF
+            ;;
+    esac
+}
+# attrs_planted FILE [KEY SCRIPT]: SCRIPT (attrs_plant_sh's) run by KEY, what it
+# says into FILE; then whether FILE has every one of ATTR_KINDS, planted or
+# said to be none.
+attrs_planted() {
+    local out=$1 k miss=()
+    [[ -z ${2:-} ]] || ask "$2" "$3" "$out" || { harness "attributes: not planted in the source: $ASK_WHY"; rm -f "$out"; return 1; }
+    for k in "${ATTR_KINDS[@]}"; do grep -qE "^HT1-(PLANTED $k$|NONE $k: )" "$out" 2>/dev/null || miss+=("$k"); done
+    ((${#miss[@]})) || return 0
+    harness "attributes: no ${miss[*]} planted in the source: $([[ -f $out ]] && grep -v '^HT1-' "$out" | tail -n 1 || echo "logs/${out##*/} isn't there: run the source phase")"
+    return 1
+}
+# AlpineBSD has none of NetBSD's tools: its attributes are planted in the
+# backup's rescuer, in the source mounted read-write by backup-mount.sh's own
+# lines (unmounted before each try, and after it).
+attrs_plant_resc() {
+    [[ $G == alpinebsd* ]] || return 0
+    local um; um=$(umount_script "$R/dumps/src.json" /mnt/src)
+    attrs_planted "$R/logs/source-attrs.txt" "$rkey" "$um
+( $(sed 's/; mount -r -t /; mount -t /' "$R/logs/backup-mount.sh")
+cd /mnt/src
+$(attrs_plant_sh) )
+$um"
 }
 # list_err LISTING ERR: what the listing's own tools said went wrong; 1: nothing did.
 list_err() {
@@ -1809,6 +1952,8 @@ phase_source() {
     ((wrc == 0)) || { bad "source boots ($(wait_why $wrc); logs/source-serial.log)"; vm_down "$gkey"; return; }
     ok "source boots"
     source_state
+    # (AlpineBSD's: attrs_plant_resc.)
+    [[ $G == alpinebsd* ]] || ((${#ATTR_KINDS[@]} == 0)) || attrs_planted "$R/logs/source-attrs.txt" "$gkey" "$(attrs_plant_sh)"
     [[ $PLAT != illumos ]] || be_pend || { vm_down "$gkey"; return; }
     put "$gkey" "$HOLT" /tmp/bko-holt
     if sshk "$gkey" /tmp/bko-holt dump > "$R/dumps/src.json" 2> "$R/logs/source-dump.err"; then
@@ -1869,6 +2014,7 @@ phase_backup() {
     [[ $PLAT != illumos ]] || be_holt_put "$rkey" || { harness "rescuer setup (bko-holt into the backup's rescuer, for its zfs-mount)"; vm_down "$rkey"; return; }
     mount_script "$R/dumps/src.json" 1 /mnt/src > "$R/logs/backup-mount.sh" 2>> "$R/logs/backup-mount.log" ||
         { bad "the mount script (logs/backup-mount.log)"; vm_down "$rkey"; return; }
+    attrs_plant_resc
     if shk "$rkey" < "$R/logs/backup-mount.sh" > "$R/logs/backup-mount.log" 2>&1; then
         ok "the source mounted read-only in the rescuer"
         grep '^HT1-POOL ' "$R/logs/backup-mount.log" | while read -r _ pn rest; do ok "the source's pool $pn imported from all its disks ($rest)"; done
@@ -2712,7 +2858,8 @@ tree_compare() {
             if e=$(list_err "$R/dst.listing" "$R/logs/fsmeta-dst.log") || [[ $rc != 0 || ! -s $R/dst.listing ]]; then
                 bad "mtree: not compared: the listing of the restored files in the rescuer: ${e:-exit $rc: $(tail -n 1 "$R/logs/fsmeta-dst.log")}"; return 1
             fi
-            diff "$R/src.listing" "$R/dst.listing" > "$out.diff"; rc=$?
+            # (list_attrs' lines are attrs_compare's.)
+            diff <(grep -v '^# HT1 ' "$R/src.listing") <(grep -v '^# HT1 ' "$R/dst.listing") > "$out.diff"; rc=$?
             sed -n 's/^< /missing: /p; s/^> /extra: /p' "$out.diff" > "$out"; rm -f "$out.diff"
             ((rc <= 1)) || { harness "mtree: not compared: diff of the two listings: exit $rc"; return 1; }
             ;;
@@ -2727,6 +2874,38 @@ tree_compare() {
     [[ $PLAT != illumos ]] || be_tree_judge
 }
 
+# attrs_compare: list_attrs' lines of the restored tree at /mnt/dst against
+# the source's (after tree_compare, which listed illumos' and Haiku's): the
+# same entries with the same ACLs, extended attributes and links.  The planted
+# ones must be in the source's, so a listing that finds nothing is no PASS.
+attrs_compare() {
+    local src=$R/logs/attrs-src.txt dst=$R/logs/attrs-dst.txt out=$R/logs/attrs-compare.txt k e rc
+    ((${#ATTR_KINDS[@]})) || return 0
+    attrs_planted "$R/logs/source-attrs.txt" || return 0
+    grep '^# HT1 ' "$R/src.listing" > "$src"
+    for k in "${ATTR_KINDS[@]}"; do
+        grep -q "^HT1-NONE $k: " "$R/logs/source-attrs.txt" || grep -q "^# HT1 $k	[^	]*/ht1-attrs/" "$src" ||
+            { harness "attributes: the source's listing doesn't have the $k planted in it"; return 0; }
+    done
+    case $PLAT in
+        illumos|haiku) grep '^# HT1 ' "$R/dst.listing" > "$dst" ;;
+        *)
+            TMO=3600 ask "$rkey" "$(list_attrs /mnt/dst)" "$dst" "$R/logs/attrs-dst.log" ||
+                { harness "attributes: not compared: the restored ones' listing: $ASK_WHY"; return 0; }
+            if e=$(list_err "$dst" "$R/logs/attrs-dst.log") || [[ $ASK_RC != 0 ]]; then
+                bad "attributes: not compared: the restored ones' listing: ${e:-exit $ASK_RC}"; return 0
+            fi ;;
+    esac
+    diff "$src" "$dst" > "$out.diff"; rc=$?
+    sed -n 's/^< # HT1 /missing: /p; s/^> # HT1 /extra: /p' "$out.diff" | tr '\t' ' ' > "$out"; rm -f "$out.diff"
+    ((rc <= 1)) || { harness "attributes: not compared: diff of the two listings: exit $rc"; return 0; }
+    if [[ ! -s $out ]]; then
+        ok "attributes: the source's $(grep -c . "$src") are the restored tree's ($(sed 's/^# HT1 \([a-z]*\).*/\1/' "$src" | sort | uniq -c | awk '{ printf "%s%s %s", s, $1, $2; s = ", " }'))"
+    else
+        bad "attributes: $(grep -c . "$out") differences: $(head -n 5 "$out" | cut -c1-120 | tr '\n' ' ')"
+    fi
+}
+
 phase_verify() {
     # A rescuer HT_KEEP left up has the targets open.
     [[ -z $(ht_qemus "$R") ]] || vm_down "$rkey"
@@ -2734,6 +2913,7 @@ phase_verify() {
     backup_failed verify && return
     # t2-only: rescue
     [[ -z $RESCUE_FAILED ]] || { say "note: verify not run: bko-rescue's restore didn't end in Done (its FAIL above)"; return; }
+        rm -f "$src" "$dst"   # (src.listing has them)
     # t2-only-end
     # GELI, as the backup's: the rescuer boots through console-boot.py and
     # attaches the restored providers with the passphrase load gave them.
@@ -2785,6 +2965,7 @@ phase_verify() {
                     else
                         bad "mtree: $diffs differences: $(grep -vE "$BOOT_STAGE_RE" "$R/logs/fsmeta-compare.txt" | grep -vE "$boot_re" | grep -vE "$KNOWN_RE" | grep -vE '^[[:space:]]' | head -5 | tr '\n' ' ')"
                     fi
+                    attrs_compare
                 fi
             else
                 bad "mount the restored disk in the rescuer (logs/verify-mount.log)"

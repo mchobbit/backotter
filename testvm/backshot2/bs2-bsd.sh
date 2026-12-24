@@ -200,6 +200,7 @@ bs2_phase_backup() {
     put "$rkey" "$R/repo-password" $RH/repo-password
     mount_script "$R/dumps/src.json" 1 /mnt/src > "$R/logs/backup-mount.sh" 2>> "$R/logs/backup-mount.log" ||
         { bad "the mount script (logs/backup-mount.log)"; bs2_backup_end "$geli$sr"; return; }
+    attrs_plant_resc   # (ht1-bsd.sh's)
     # Read-write, to plant: the same mounts and GELI attaches, without -r.
     sed -e 's/; mount -r -t /; mount -t /' -e 's/geli attach -r /geli attach /' "$R/logs/backup-mount.sh" > "$R/logs/backup-mount-rw.sh"
     local rus="$RH/rustic-bko -r $RH/repo --password-file $RH/repo-password --no-progress --no-cache" r

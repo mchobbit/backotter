@@ -793,6 +793,8 @@ class U51RowsHolt(RecordsMixin, unittest.TestCase):
             "status after assemble: assemble  todo": "status:assemble",
             "load oneshot (exit 0)": "stage:oneshot",
             "mtree: 3 differences: x": "fsmeta",
+            "attributes: the source's 3 are the restored tree's (1 acl, 1 system, 1 user)": "attributes",
+            "attributes: 1 differences: missing: link ./x/load boot ./mtree: ": "attributes",
             "the restored pool zroot imported from all its disks (ONLINE, 2 of 2 disks)": "verify-pool",
             "restored arrays degraded as the source's: md127 raid1 [U_]": "degraded-arrays",
             "source's arrays degraded: md127 raid1 [U_]": "source-degraded",

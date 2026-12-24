@@ -231,6 +231,8 @@ NEEDS = [
     (r"^rescue image: ", "rescue-image"),
     # HT_VARIANT=json's second pass, whose "json: load restore: ..." isn't the text run's stage.
     (r"^json: ", "json"),
+    # ht1-bsd.sh's ACLs, extended attributes and links (its FAIL quotes paths).
+    (r"^attributes: ", "attributes"),
     (r"status after bko-rescue's restore", "status:rescue"),
     (r"source boots", "source-boots"),
     (r"source's arrays degraded|no array of the source is degraded", "source-degraded"),

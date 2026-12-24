@@ -65,7 +65,8 @@
       "judge": ["testvm/holttest1d/judge.py"],
       "per_guest": {
         "testvm/console-boot.py": "guests with a CONSOLE_KEY: a loader that asks for the GELI passphrase on the serial console (freebsd15-geli)",
-        "testvm/holttest1d/ht1-illumos-be.sh": "the illumos guests: ht1-bsd.sh sources it for them alone (their inactive boot environments, docs/design/openindiana.md FO3)"
+        "testvm/holttest1d/ht1-illumos-be.sh": "the illumos guests: ht1-bsd.sh sources it for them alone (their inactive boot environments, docs/design/openindiana.md FO3)",
+        "testvm/haiku/attrs.py": "haiku6: ht1-bsd.sh's listing of the files' attributes is by it (list_attrs)"
       },
       "variants": {
         "img": {"replace": ["bins"], "bins_from_image": true, "bins": ["PLAT/bko-holt", "PLAT/rustic-bko"],
@@ -261,7 +262,7 @@
     "omnios60-mirror": {"kind": "bsd", "plat": "illumos", "harness": ["testvm/holttest1d/ht1-illumos-be.sh"], "rescuer": ["omnios60-reguid.qcow2"]},
     "oi2610": {"kind": "bsd", "plat": "illumos", "firmware": "uefi", "harness": ["testvm/holttest1d/ht1-illumos-be.sh"], "rescuer": ["omnios60-reguid.qcow2"]},
     "oi2610-bios": {"kind": "bsd", "plat": "illumos", "harness": ["testvm/holttest1d/ht1-illumos-be.sh"], "rescuer": ["omnios60-reguid.qcow2"]},
-    "haiku6": {"kind": "bsd", "plat": "haiku", "rescuer": ["haiku6"],
+    "haiku6": {"kind": "bsd", "plat": "haiku", "harness": ["testvm/haiku/attrs.py"], "rescuer": ["haiku6"],
                "variants": {"rescue": {"harness": ["stick/haiku/console", "stick/haiku/on-serial.py"]}}},
     "redox": {"kind": "offline", "harness": ["testvm/redox/console.py"],
               "host_inputs": [{"path": "~/backotter-work/tools/redox/bin", "group": "rescuer"}],

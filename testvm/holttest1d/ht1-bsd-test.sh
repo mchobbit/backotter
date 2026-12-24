@@ -23,7 +23,7 @@ BSD=$HERE/ht1-bsd.sh
 
 # The functions under test, by name: each from its "name() {" to the next
 # line that is a "}" of its own (none of their heredocs has one).
-want=(geli_provs sr_vols geli_fstab_mp geli_keycopy geli_holds_pool onetime_swaps geli_files_list geli_slot1_script mount_script umount_script log_panicked wait_why vm_wait resc_up backup_failed put ask list_tree list_err list_tree_watched list_poll_sh list_diag_sh rescuer_kernel rescuer_fma_sh rescuer_fma source_state restored_state tree_compare rescue_status_exported)
+want=(geli_provs sr_vols geli_fstab_mp geli_keycopy geli_holds_pool onetime_swaps geli_files_list geli_slot1_script mount_script umount_script log_panicked wait_why vm_wait resc_up backup_failed put ask list_tree list_err list_tree_watched list_poll_sh list_diag_sh rescuer_kernel rescuer_fma_sh rescuer_fma source_state restored_state tree_compare list_attrs attrs_plant_sh attrs_planted attrs_plant_resc attrs_compare rescue_status_exported)
 src=""
 for f in "${want[@]}"; do
     one=$(sed -n "/^$f() {/,/^}$/p" "$BSD")
@@ -573,9 +573,12 @@ chk "  and with the source's health never read: a harness FAIL" eval '[[ $(rep |
 # mtree (mt-rc: its exit) and this machine's awk.
 PLAT=freebsd MTREE_KEYS=type,size
 mkdir -p "$T/tree"
+eval "$(declare -f list_attrs | sed '1s/list_attrs/list_attrs_here/')"
+# shellcheck disable=SC2329,SC2317
+list_attrs() { echo "echo '# HT1 kind of $1'"; }
 stub mtree "case \$1 in -c) printf '%s\\n' '. type=dir \\' '    size=0' 's type=socket size=0' 'f type=file size=1' ;; esac; exit \$(cat $T/mt-rc)"
 echo 0 > "$T/mt-rc"; ANS=(); aq "$(list_tree "$T/tree")" "$T/l" "$T/l.err"
-chk "list_tree: mtree -c's spec, long lines joined, no sockets" eval '[[ $(tr -s " " < "$T/l") == ". type=dir size=0"$'"'\n'"'"f type=file size=1" ]] && ! list_err "$T/l" "$T/l.err"'
+chk "list_tree: mtree -c's spec, long lines joined, no sockets, and list_attrs' lines" eval '[[ $(tr -s " " < "$T/l") == ". type=dir size=0"$'"'\n'"'"f type=file size=1"$'"'\n'"'"# HT1 kind of ." ]] && ! list_err "$T/l" "$T/l.err"'
 echo 1 > "$T/mt-rc"; aq "$(list_tree "$T/tree")" "$T/l" "$T/l.err"; echo "mtree: ./x: Input/output error" > "$T/l.err"
 chk "list_tree: an mtree -c that gave up says so, though the pipe's status is awk's" eval '[[ $ASK_RC == 0 && $(list_err "$T/l" "$T/l.err") == "mtree -c: exit 1: mtree: ./x: Input/output error" ]]'
 PLAT=haiku
@@ -583,7 +586,7 @@ stub find 'case "$*" in *sha256sum*) echo "abc  ./f"; exit $(cat '"$T"'/mt-rc) ;
 aq "$(list_tree "$T/tree")" "$T/l"
 chk "list_tree: so does a find or sha256sum that failed (Haiku, illumos)" eval '[[ $(list_err "$T/l" /dev/null) == "find or sha256sum failed" ]]'
 echo 0 > "$T/mt-rc"; aq "$(list_tree "$T/tree")" "$T/l"
-chk "list_tree: and a whole one is sorted, with no such line" eval '[[ $(tr "\n" "|" < "$T/l") == "abc  ./f|d 755 0 0 1.0 .|f 644 0 0 1 1.0  ./f|" ]] && ! list_err "$T/l" /dev/null'
+chk "list_tree: and a whole one is sorted, with no such line" eval '[[ $(tr "\n" "|" < "$T/l") == "# HT1 kind of .|abc  ./f|d 755 0 0 1.0 .|f 644 0 0 1 1.0  ./f|" ]] && ! list_err "$T/l" /dev/null'
 
 # tree_compare, in a subshell of its own stubs' names put back after.
 # (cd /mnt/dst: this machine has none.)
@@ -642,10 +645,124 @@ LWRC=1; tc; rc=$?
 chk "tree_compare: illumos, one that failed: FAIL" eval '((rc == 1)) && [[ $(rep) == "FAIL mtree: not compared: "*": exit 1: "* ]]'
 LWRC=0; tc; rc=$?
 chk "tree_compare: illumos, a whole one compared, the boot environments' part last" eval '((rc == 0)) && [[ $(rep) == "BEs judged" ]] && cmpis "extra: d 755 0 0 1.0 ./var/log/bko-holt|"'
+# The ACLs, extended attributes and links.  list_attrs' own scripts, over stub
+# tools that print what each system's do (freebsd15, alpinebsd's rescuer,
+# omnios60 and haiku6, 2026-12-23).
+TB=$'\t'
+eval "$(declare -f list_attrs_here | sed '1s/list_attrs_here/list_attrs/')"
+mkdir -p "$T/haiku"; cp "$HERE/../haiku/attrs.py" "$T/haiku/"   # (T is the driver's testvm/)
+stub find 'case "$*" in
+*" -acl "*getfacl*) printf "%s\n" "# file: ./a b" "# owner: 0" "# group: 0" "            user:1:rw------------:-------:allow" "            owner@:rw-p--aARWcCos:-------:allow" "" "# file: ./d" "# owner: 0" "# group: 0" "        everyone@:r-----a-R-c--s:fd-----:allow" ;;
+*"lsextattr -h user"*) printf ".\t\n./a b\tone\ttwo\n./l\t\n" ;;
+*"lsextattr -h system"*) printf ".\t\n./s\tsys\n" ;;
+*" -links "*) printf "%s\t%s\n" ./z 5:7 ./b 5:9 ./a 5:7 ./c 5:7 ./only 5:8 ;;
+*) echo "?? $*" ;; esac; exit $(cat '"$T"'/mt-rc)'
+stub getextattr '[ ! -e '"$T"'/unread ] || exit 1; echo "$4 $5	"; echo "   000   76 20 31                                           v 1"'
+at() { local G=$1 PLAT=$2; aq "$(list_attrs "$T/tree")" "$T/l" "$T/l.err"; }
+X1=$(printf '%s' "$(PATH=$STUBS:$PATH getextattr -h -q -x user one "./a b")" | cksum)
+want_x() { printf '# HT1 %s\t%s\t%s %s\n' "$1" "$2" "$3" "$(printf '%s' "$(PATH=$STUBS:$PATH getextattr -h -q -x "$1" "$3" "$2")" | cksum)"; }
+echo 0 > "$T/mt-rc"; at freebsd15 freebsd
+{ printf '# HT1 acl\t./a b\tuser:1:rw------------:-------:allow,owner@:rw-p--aARWcCos:-------:allow\n# HT1 acl\t./d\teveryone@:r-----a-R-c--s:fd-----:allow\n'; want_x system ./s sys; want_x user "./a b" one; want_x user "./a b" two; } > "$T/want"
+chk "list_attrs: FreeBSD's ACLs and the extended attributes of both namespaces, one line each" eval '[[ -n $X1 && $ASK_RC == 0 ]] && cmp -s "$T/l" "$T/want"'
+at alpinebsd netbsd
+chk "list_attrs: AlpineBSD's extended attributes, by NetBSD's tools (no ACLs)" eval 'cmp -s "$T/l" <(grep -v "^# HT1 acl" "$T/want")'
+for x in netbsd11:netbsd openbsd8:openbsd dragonfly6:dragonfly; do
+    chk "list_attrs: nothing for ${x%:*}, which has none" eval '[[ -z $(G=${x%:*} PLAT=${x#*:} list_attrs /) ]]'
+done
+echo 1 > "$T/mt-rc"; at freebsd15 freebsd
+chk "list_attrs: a getfacl or lsextattr that failed says so" eval '[[ $(grep -c "^HT1-LIST-ERR " "$T/l") == 3 && $(list_err "$T/l" /dev/null) == getfacl ]]'
+echo 0 > "$T/mt-rc"; flag unread; at freebsd15 freebsd; unflag unread
+chk "list_attrs: so does a value that couldn't be read" eval '[[ $(list_err "$T/l" /dev/null) == "getextattr system sys ./s" ]]'
+# (illumos' own find, ls and cksum are named by their paths, and the first find is GNU's.)
+stub il-find 'case "$*" in *-acl*) echo ./f ;; *-xattr*) echo ./x ;; *"ls -d/c"*) printf "%s\n" "drwxr-xr-x  27 root     sys           39 Oct 22 16:53 ." "		{A------m----}" "-rw-r--r--   1 root     root           8 Dec 24 00:12 ./a b" "		{AH-S---m----}" "crw-------   1 root     sys      13,  0 Dec 24 00:12 ./t" "		{}" ;; esac; exit $(cat '"$T"'/mt-rc)'
+stub il-ls 'case $1 in -dV) printf "%s\n" "-rw-r--r--+  1 root     root           8 Dec 24 00:12 ./f" "        user:daemon:rw------------:-------:allow" "             owner@:rw-p--aARWcCos:-------:allow" ;; -ln) echo "-rw-r--r--   1 0        0             12 Dec 24 00:12 $2" ;; esac'
+stub runat 'mkdir -p '"$T"'/xa && cd '"$T"'/xa && : > SUNWattr_ro && : > SUNWattr_rw && echo planted > n && sh -c "$2"'
+stub il-cksum 'exec cksum'
+eval "$(declare -f sshk | sed '1s/sshk/sshk_il/')"
+# shellcheck disable=SC2329,SC2317
+sshk() { sshk_il "$1" "$(sed 's#/usr/bin/\(find\|ls\|cksum\)#il-\1#g; s#/usr/bin/find#il-find#g; s#/usr/bin/ls#il-ls#g; s#/usr/bin/cksum#il-cksum#g' <<<"$2")"; }
+at omnios60 illumos
+printf '# HT1 %s\t%s\t%s\n' acl ./f "user:daemon:rw------------:-------:allow,owner@:rw-p--aARWcCos:-------:allow" dos "./a b" "{AH-S---m----}" link ./c ./a link ./z ./a xattr ./x "n -rw-r--r-- 0 0 $(echo planted | cksum)" > "$T/want"
+chk "list_attrs: illumos' ACLs, named attributes (none of the system's own), DOS attributes but a new file's, and links by the first name" eval '[[ $ASK_RC == 0 ]] && cmp -s "$T/l" "$T/want"'
+echo 1 > "$T/mt-rc"; at omnios60 illumos
+chk "list_attrs: each of illumos' finds that failed says so" eval '[[ $(grep -c "^HT1-LIST-ERR " "$T/l") == 4 ]]'
+PY3=$(command -v python3)
+stub python3 'case $1 in -) cat > '"$T"'/attrs.py; echo "{\"path\": \"a b\", \"attrs\": {\"BEOS:TYPE\": [\"4d494d53\", 11, \"aa\"], \"ht1:n\": [\"4c4f4e47\", 4, \"bb\"]}}"; echo "{\"path\": \"fifo\", \"attrs\": null}"; exit $(cat '"$T"'/mt-rc) ;; esac; exec '"$PY3"' "$@"'
+echo 0 > "$T/mt-rc"; at haiku6 haiku
+chk "list_attrs: Haiku's typed attributes, by the attrs.py it takes along" eval '[[ $(cat "$T/l") == "# HT1 attr${TB}a b${TB}BEOS:TYPE 4d494d53 11 aa"$'"'\n'"'"# HT1 attr${TB}a b${TB}ht1:n 4c4f4e47 4 bb" ]] && cmp -s "$T/attrs.py" "$HERE/../haiku/attrs.py"'
+echo 1 > "$T/mt-rc"; at haiku6 haiku
+chk "list_attrs: an attrs.py that failed says so" eval '[[ $(list_err "$T/l" /dev/null) == attrs.py ]]'
+rm -f "${STUBS:?}/python3" "${STUBS:?}/find"
+echo 0 > "$T/mt-rc"
+# attrs_planted: each kind planted, or said to be none.
+kinds_of() { local G=$1; eval "$(sed -n '/^GPATH=/,/^esac$/p' "$BSD")"; echo "${ATTR_KINDS[*]}"; }
+chk "ATTR_KINDS: what each system is asked for" eval '[[ $(for x in freebsd15 ghostbsd26 netbsd11 alpinebsd openbsd8 dragonfly6 omnios60 oi2610 haiku6; do kinds_of "$x"; done | tr "\n" "|") == "acl user system|acl user system||user system|||acl xattr dos link|acl xattr dos link|attr|" ]]'
+for x in freebsd15 alpinebsd omnios60 haiku6; do
+    chk "attrs_plant_sh: $x's plants each of its kinds" eval '[[ -z $(for k in $(kinds_of $x); do G=$x PLAT=$(G=$x; eval "$(sed -n "/^GPATH=/,/^esac\$/p" "$BSD")"; echo $PLAT) attrs_plant_sh | grep -qE "HT1-PLANTED ($k|.f)\"" || echo "$k"; done) ]]'
+done
+pl() { norep; attrs_planted "$R/logs/source-attrs.txt" "$@" 2>/dev/null; }
+ATTR_KINDS=(acl user); ANS=()
+pl key 'echo HT1-PLANTED user; echo "HT1-NONE acl: a UFS with neither"'; rc=$?
+chk "attrs_planted: planted, or none with its reason: 0" eval '((rc == 0)) && [[ -z $(rep) ]]'
+pl key 'echo HT1-PLANTED user; echo "setfacl: acl: Operation not supported"'; rc=$?
+chk "attrs_planted: a kind the tool refused is a harness FAIL with what it said" eval '((rc == 1)) && [[ $(rep) == "HARN attributes: no acl planted in the source: setfacl: acl: Operation not supported" ]]'
+ANS=(lost lost lost); pl key 'echo x'; rc=$?
+chk "attrs_planted: no answer is one too, and leaves no list" eval '((rc == 1)) && [[ $(rep) == "HARN attributes: not planted in the source: no whole answer"* && ! -e $R/logs/source-attrs.txt ]]'
+ANS=(); pl; rc=$?
+chk "attrs_planted: a verify whose source phase planted nothing" eval '((rc == 1)) && [[ $(rep) == "HARN attributes: no acl user planted in the source: logs/source-attrs.txt isn'"'"'t there"* ]]'
+# AlpineBSD's: in the rescuer, the source mounted read-write by the mount
+# script's own lines, unmounted before and after.
+# shellcheck disable=SC2329,SC2317
+umount_script() { echo "echo UMOUNT >> $T/order"; }
+echo 'set -e; mkdir -p /mnt/src; mount -r -t ffs NAME=A /mnt/src' > "$R/logs/backup-mount.sh"
+stub mount "echo \"\$*\" >> $T/order"; stub setextattr "echo \"\$2 in \$PWD\" >> $T/order"
+eval "$(declare -f sshk_here | sed '1s/sshk_here/sshk_src/')"
+# shellcheck disable=SC2329,SC2317
+sshk() { sshk_src "$1" "${2//\/mnt\/src/$T/tree}"; }
+mkdir -p "$T/tree/root"; ATTR_KINDS=(user system); rm -f "${T:?}/order"
+G=alpinebsd PLAT=netbsd; norep; attrs_plant_resc 2>/dev/null; rc=$?
+chk "attrs_plant_resc: AlpineBSD's planted in its source mounted read-write, and unmounted" eval '((rc == 0)) && [[ -z $(rep) && $(tr "\n" "|" < "$T/order") == "UMOUNT|-t ffs NAME=A $T/tree|ht1.user in "*"/tree/root/ht1-attrs|ht1.system in "*"/tree/root/ht1-attrs|UMOUNT|" ]]'
+rm -f "${T:?}/order"; G=freebsd15 PLAT=freebsd; attrs_plant_resc
+chk "attrs_plant_resc: nothing for the others" eval '[[ ! -e $T/order ]]'
+unset -f umount_script
+# attrs_compare: the source's listing against the restored tree's.
+sshk() { sshk_here "$1" "${2//\/mnt\/dst/$T/tree}"; }
+# shellcheck disable=SC2329,SC2317
+list_attrs() { echo "cat $T/dst"; }
+HT() { printf '# HT1 %s\t%s\t%s\n' "$@"; }
+ac() { norep; attrs_compare 2>/dev/null; }
+ATTR_KINDS=(acl user system)
+printf '%s\n' "HT1-PLANTED acl" "HT1-PLANTED user" "HT1-PLANTED system" > "$R/logs/source-attrs.txt"
+HT acl ./root/ht1-attrs/acl A system ./root/ht1-attrs/system "n 1 2" user ./root/ht1-attrs/user "n 3 4" user ./usr/x "m 5 6" > "$T/src"
+{ echo ". type=dir"; cat "$T/src"; } > "$R/src.listing"; cp "$T/src" "$T/dst"; ac
+chk "attrs_compare: the same on both: PASS, with what they are" eval '[[ $(rep) == "PASS attributes: the source'"'"'s 4 are the restored tree'"'"'s (1 acl, 1 system, 2 user)" ]]'
+HT acl ./root/ht1-attrs/acl B system ./root/ht1-attrs/system "n 1 2" user ./root/ht1-attrs/user "n 3 4" > "$T/dst"; ac
+chk "attrs_compare: an ACL that changed and an attribute that is gone: FAIL, each named" eval '[[ $(rep) == "FAIL attributes: 3 differences: missing: acl ./root/ht1-attrs/acl A missing: user ./usr/x m 5 6 extra: acl ./root/ht1-attrs/acl B "* || $(rep) == "FAIL attributes: 3 differences: "* ]] && [[ $(sort "$R/logs/attrs-compare.txt" | tr "\n" "|") == "extra: acl ./root/ht1-attrs/acl B|missing: acl ./root/ht1-attrs/acl A|missing: user ./usr/x m 5 6|" ]]'
+: > "$T/dst"; ac
+chk "attrs_compare: a restore that brought none back: FAIL" eval '[[ $(rep) == "FAIL attributes: 4 differences: "* ]]'
+ANS=(lost "cut 1" "cut 2"); cp "$T/src" "$T/dst"; ac
+chk "attrs_compare: the restored tree's listing never whole: a harness FAIL" eval '[[ $(rep) == "HARN attributes: not compared: the restored ones'"'"' listing: no whole answer"* ]]'
+ANS=(); echo "HT1-LIST-ERR getfacl" >> "$T/dst"; ac
+chk "attrs_compare: a tool that failed on the restored tree: FAIL" eval '[[ $(rep) == "FAIL attributes: not compared: the restored ones'"'"' listing: getfacl" ]]'
+echo ". type=dir" > "$R/src.listing"; : > "$T/dst"; ac
+chk "attrs_compare: a source whose listing found none of the planted ones: a harness FAIL, not 0 of 0" eval '[[ $(rep) == "HARN attributes: the source'"'"'s listing doesn'"'"'t have the acl planted in it" ]]'
+printf '%s\n' "HT1-NONE acl: a UFS with neither" "HT1-PLANTED user" "HT1-PLANTED system" > "$R/logs/source-attrs.txt"
+grep -v "HT1 acl" "$T/src" > "$R/src.listing"; cp "$R/src.listing" "$T/dst"; ac
+chk "attrs_compare: a kind the source's root can't hold isn't asked for" eval '[[ $(rep) == "PASS attributes: the source'"'"'s 3 are the restored tree'"'"'s (1 system, 2 user)" ]]'
+ATTR_KINDS=(); ac
+chk "attrs_compare: nothing said for a system that has none" eval '[[ -z $(rep) ]]'
+# (illumos and Haiku: out of the listings tree_compare had, which leaves them to it.)
+PLAT=haiku ATTR_KINDS=(attr); echo "HT1-PLANTED attr" > "$R/logs/source-attrs.txt"
+{ HT attr home/ht1-attrs/attr "n 1"; echo "abc  ./f"; } > "$R/src.listing"
+{ HT attr home/ht1-attrs/attr "n 2"; echo "abc  ./f"; echo "d 755 0 0 1.0 ./system/var/log/bko-holt"; } > "$T/dst"
+tc; rc=$?
+chk "tree_compare: the attributes' lines aren't its own to count" eval '((rc == 0)) && cmpis "extra: d 755 0 0 1.0 ./system/var/log/bko-holt|"'
+ac
+chk "attrs_compare: they are its, from the listing the tree's comparison read" eval '[[ $(rep) == "FAIL attributes: 2 differences: missing: attr home/ht1-attrs/attr n 1 extra: attr home/ht1-attrs/attr n 2 " ]]'
 # (The functions as the driver has them, for what follows.)
 unset -f be_tree_judge ok bad harness; eval "$src"; ANS=()
 norep
-chk "ht1-bsd.sh: the state checks and the comparison are the driver's own" eval '[[ $(grep -cE "^    (source_state|restored_state)\$" "$BSD") == 2 ]] && grep -qE "^ +if tree_compare; then\$" "$BSD"'
+chk "ht1-bsd.sh: the state checks and the comparison are the driver's own" eval '[[ $(grep -cE "^    (source_state|restored_state)\$" "$BSD") == 2 ]] && grep -qE "^ +if tree_compare; then\$" "$BSD" && grep -qE "^ +attrs_compare\$" "$BSD"'
 chk "ht1-bsd.sh, ht1-illumos-be.sh: no boot state or health read but through ask" eval '! grep -hE "sshk .*(BOOTSTATE|HEALTH)" "$BSD" "$HERE/ht1-illumos-be.sh"'
 
 # list_tree_watched: the illumos listing under a watchdog

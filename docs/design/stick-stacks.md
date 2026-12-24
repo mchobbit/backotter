@@ -474,6 +474,16 @@ Where it departs from the plan:
   partitions, UUIDs and files (seen on real arrays).  So is a data array
   beside a system disk.  `--allow-uncovered` lists the other disk of that
   one instead, but not of the array that the system is on.
+- Those are disks whose superblocks name one array and that have a file
+  system in common, at the same place, however much else differs (swap
+  space doesn't count); and a spare, or a disk that is still being rebuilt
+  (not one that is only marked as written to, as after a power cut), with
+  the other's table or none that can be read.  A disk that lost its table
+  is looked at where the others have their partitions.  An MBR whose last
+  partition ends past the array can be the array's, as the kernel cuts it
+  short there; a GPT that was written for the whole disk can't.  A 0.90
+  superblock that is where the last partition's own would be is the disk's
+  if it is for more than that partition has.
 - The refusal names the disk to back up from: the one written to last, by
   the clock where the file systems tell (an ext in its superblock, an XFS
   in its log, at whose end the inodes it changed last are, with their
@@ -492,9 +502,8 @@ Where it departs from the plan:
   0.90 one): by itself no disk tells which it is.  A note names the array
   and when the superblock was last written, and says that if the machine
   does run on that array, the backup is of one half, maybe an old one,
-  which load restores as a plain disk.  Two such disks with systems or
-  data of their own aren't refused for it: some partition holds one thing
-  on this disk and another on that, or none is on both.
+  which load restores as a plain disk.  Two such disks with nothing in
+  common, so with uses of their own, aren't refused for it.
 - An array that ran and was stopped leaves its disks without partitions.
   One of them alone is refused until its table is read again
   (`partitions_unread`, which says how).  Where the installed system's

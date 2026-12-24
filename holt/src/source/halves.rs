@@ -43,7 +43,10 @@ pub struct Disk {
 #[derive(Debug, Clone)]
 struct Part {
     number: u32,
-    /// What is on it (`id`), and whether that is a RAID's.
+    /// Where it is on the disk, in bytes, and how long.
+    start: u64,
+    len: u64,
+    /// What is on it (`id`) but swap space, and whether that is a RAID's.
     holds: Vec<String>,
     raid: bool,
     /// When that was last written to, in seconds since 1970, and how much was,
@@ -109,15 +112,16 @@ fn parts(src: &dyn ByteSource, ss: u64, table: Option<&Table>) -> Vec<Part> {
     (extents.into_iter())
         .filter(|(n, ..)| !extended(*n))
         .map(|(n, start, sectors)| {
-            let (start, len) = (start.saturating_mul(ss), sectors.saturating_mul(ss));
-            let inner = src;
-            Part::read(n, &OffsetSource { inner, start, len })
+            Part::read(n, start.saturating_mul(ss), sectors.saturating_mul(ss), src)
         })
         .collect()
 }
 
 impl Part {
-    fn read(number: u32, part: &dyn ByteSource) -> Self {
+    /// The partition NUMBER of the disk SRC, LEN bytes from START.
+    fn read(number: u32, start: u64, len: u64, src: &dyn ByteSource) -> Self {
+        let inner = src;
+        let part: &dyn ByteSource = &OffsetSource { inner, start, len };
         let found = probe_all(part);
         let (mut time, count) = written(part);
         let pv = found.first().filter(|c| c.kind == "LVM2_member");
@@ -125,9 +129,12 @@ impl Part {
             let inner = part;
             time = time.max(written(&OffsetSource { inner, start, len }).0);
         }
+        let kept = found.iter().filter(|c| c.kind != "swap");
         Self {
             number,
-            holds: found.iter().filter_map(id).collect(),
+            start,
+            len,
+            holds: kept.filter_map(id).collect(),
             raid: found.iter().any(|c| c.kind == "linux_raid_member"),
             time,
             count,
@@ -162,15 +169,14 @@ impl Disk {
         self.md.active() && self.fits && !self.parts.is_empty() && !raid
     }
 
-    /// Whether D has what this one has, or had: some partition is the same,
-    /// and none holds something else.
+    /// Whether D has a file system of this one's, at the same place.
     fn copy(&self, d: &Self) -> bool {
-        let on_d = |p: &Part| d.parts.iter().find(|x| x.number == p.number);
-        let mut both = (self.parts.iter())
-            .filter_map(|p| Some((&p.holds, &on_d(p)?.holds)))
-            .filter(|(a, b)| !a.is_empty() && !b.is_empty())
-            .peekable();
-        both.peek().is_some() && both.all(|(a, b)| a.iter().any(|h| b.contains(h)))
+        let has = |p: &Part, h| {
+            d.parts
+                .iter()
+                .any(|x| x.start == p.start && x.holds.contains(h))
+        };
+        (self.parts.iter()).any(|p| p.holds.iter().any(|h| has(p, h)))
     }
 
     /// Whether this and D are one disk of an array, as a disk and its copy
@@ -203,15 +209,31 @@ impl Disk {
     }
 }
 
+/// Gives those of DISKS that show no partitions, as they lost their table,
+/// those that the others of their array have; DIRECT reads a disk.
+pub fn lost_tables(disks: &mut [Disk], direct: impl Fn(&str) -> Option<Box<dyn ByteSource>>) {
+    let all = disks.to_vec();
+    for d in disks.iter_mut().filter(|d| d.parts.is_empty()) {
+        if let Some(src) = direct(&d.dev) {
+            let others = all.iter().filter(|x| x.md.uuid == d.md.uuid);
+            d.parts = (others.flat_map(|x| &x.parts))
+                .map(|p| Part::read(p.number, p.start, p.len, &*src))
+                .collect();
+        }
+    }
+}
+
 /// Of DISKS, those that are one RAID1's and may not be opened together, by
-/// array: a half, those that have what it has, however old, and those that
-/// nothing, or not all, was copied to yet, which may show an older use.  Not
-/// two that an old array left its superblock on and that have systems or data
-/// of their own.
+/// array: a half, those that have a file system of its, however much else
+/// differs, and those that are a spare or still being rebuilt, with its table
+/// or none that can be read, which may show an older use.  Not two that an old
+/// array left its superblock on, and that have nothing in common.
 pub fn sets(disks: &[Disk]) -> Vec<Vec<&Disk>> {
     let mut sets: Vec<Vec<&Disk>> = Vec::new();
     for d in disks.iter().filter(|d| d.half()) {
-        let filled = |x: &Disk| !x.md.whole() && (x.blank || x.table == d.table);
+        let filled = |x: &Disk| {
+            (x.md.rebuilding || !x.md.active()) && (x.table.is_none() || x.table == d.table)
+        };
         let with = |x: &&Disk| x.md.uuid == d.md.uuid && (d.copy(x) || filled(x));
         let set: Vec<&Disk> = (disks.iter())
             .filter(|x| x.dev == d.dev || with(x))
@@ -432,7 +454,7 @@ mod tests {
     use super::*;
     use crate::bytes::MemSource;
     use crate::parttable::build::mbr_entry;
-    use crate::probe::{fat, luks, lvm, md::sample};
+    use crate::probe::{fat, luks, lvm, md::sample, misc};
     use std::cell::RefCell;
 
     const START: usize = 2048 * 512;
@@ -449,9 +471,15 @@ mod tests {
     }
 
     fn read(images: &[Vec<u8>]) -> Vec<Disk> {
-        (DEVS.into_iter().zip(images))
-            .map(|(dev, img)| Disk::read(dev, &MemSource(img.clone()), 512).unwrap())
-            .collect()
+        let direct = |dev: &str| {
+            let i = DEVS.iter().position(|d| *d == dev).unwrap();
+            Some(Box::new(MemSource(images[i].clone())) as Box<dyn ByteSource>)
+        };
+        let mut disks: Vec<Disk> = (DEVS.iter().take(images.len()))
+            .map(|dev| Disk::read(dev, &*direct(dev).unwrap(), 512).unwrap())
+            .collect();
+        lost_tables(&mut disks, direct);
+        disks
     }
 
     fn put(img: &[u8], at: usize, bytes: &[u8]) -> Vec<u8> {
@@ -635,7 +663,7 @@ mod tests {
             pv.truncate(1 << 20);
             let reads = RefCell::default();
             let big = Big { pv, fs, reads };
-            assert!(Part::read(1, &big).time.is_some());
+            assert!(Part::read(1, 0, big.size(), &big).time.is_some());
             // In microseconds: 15 ms to get to another place than the last, and
             // 7 for a MiB.
             let (mut next, mut time) = (0, 0);
@@ -686,11 +714,16 @@ mod tests {
             )
         };
         let rebuilt = |sb: &mut [u8]| sb[8] |= 2;
+        // As a disk that fails, or the power, leaves it while it is written to.
+        let dirty = |sb: &mut [u8]| sb[208..216].fill(0);
         let inner = sample::disk("1.2", 14080, 1, 8000);
-        let mut past = [half(0), half(1)];
-        for img in &mut past {
-            mbr_entry(&mut img[..512], 0, 0, 0x83, 2048, 14100);
-        }
+        let swap = misc::sample::swap(64, "");
+        // Whose last partition ends, or starts, where the array has ended.
+        let past = |no: u32, slot: usize, at: u32| {
+            let mut img = half(no);
+            mbr_entry(&mut img[..512], slot, 0, 0x83, at, 14336);
+            img
+        };
         for (what, images, are) in [
             ("alike", vec![half(0), half(1)], "vda vdb"),
             ("one of them", vec![half(1)], ""),
@@ -724,8 +757,18 @@ mod tests {
                 vec![half(1), blank(2)],
                 "vda vdb",
             ),
+            (
+                "one that is being rebuilt, with an ext4 on all of it",
+                vec![half(0), edit(put(&blank(1), 0, &ext4), &rebuilt)],
+                "vda vdb",
+            ),
             // (That one is assembled.)
             ("one that was wiped", vec![half(0), blank(1)], ""),
+            (
+                "one that lost its table",
+                vec![put(&half(0), 0, &[0; 512]), half(1)],
+                "vda vdb",
+            ),
             ("a disk and its copy", vec![half(0), half(0)], ""),
             (
                 "those and the other",
@@ -739,6 +782,24 @@ mod tests {
             ),
             ("two systems", vec![half(0), image(1, &own)], ""),
             (
+                "one that failed, and has its own since",
+                vec![
+                    mark(half(0), 0, &[0, 0xfffe], 47),
+                    edit(mark(image(1, &own), 1, &[0, 1], 31), &dirty),
+                ],
+                "",
+            ),
+            (
+                "two after a power cut, with uses of their own since",
+                vec![edit(image(0, &own), &dirty), edit(half(1), &dirty)],
+                "",
+            ),
+            (
+                "that have the array's swap space",
+                vec![two(0, &swap, &ext4), two(1, &swap, &own)],
+                "",
+            ),
+            (
                 "a spare with its own",
                 vec![
                     half(0),
@@ -750,14 +811,24 @@ mod tests {
             (
                 "one partition that was made anew",
                 vec![two(0, &ext4, &btrfs), two(1, &ext4, &own)],
-                "",
+                "vda vdb",
             ),
             (
                 "one that is on one of them",
                 vec![two(0, &ext4, &btrfs), half(1)],
                 "vda vdb",
             ),
-            ("tables of their own", past.to_vec(), ""),
+            // (The kernel cuts that short on the array.)
+            (
+                "a partition past the array's end",
+                vec![past(0, 0, 2048), past(1, 0, 2048)],
+                "vda vdb",
+            ),
+            (
+                "tables of their own",
+                vec![past(0, 1, 16200), past(1, 1, 16200)],
+                "",
+            ),
             (
                 "RAID on partitions",
                 vec![image(0, &inner), image(1, &inner)],
@@ -771,12 +842,12 @@ mod tests {
             (
                 "that and a copy of /boot",
                 vec![two(0, &ext4, &btrfs), two(1, &ext4, &btrfs2)],
-                "",
+                "vda vdb",
             ),
             (
                 "so a volume group",
                 vec![two(0, &ext4, &pv), two(1, &ext4, &pv2)],
-                "",
+                "vda vdb",
             ),
             (
                 "two alike with these",
@@ -801,6 +872,8 @@ mod tests {
         // (By the clock; and by its count.)
         let part = |number: u32, uuid: &str, (time, count): (u64, u64)| Part {
             number,
+            start: u64::from(number),
+            len: 1,
             holds: vec![uuid.into()],
             raid: false,
             time: (time > 0).then_some(time),

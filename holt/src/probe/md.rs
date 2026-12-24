@@ -64,7 +64,9 @@ pub fn probe(src: &dyn ByteSource) -> Option<Content> {
             continue;
         }
         if version == "0.90" {
-            if le32(&b, 4) == 0 {
+            // (One for more than there is before it is the disk's whose last
+            // partition this is; blkid has it so too.)
+            if le32(&b, 4) == 0 && size_090(&b) <= off {
                 return Some(v090(&b));
             }
             continue;
@@ -111,8 +113,8 @@ pub struct Member {
 /// The md superblock of SRC, a whole disk with sectors of SS bytes and the
 /// partition TABLE, if it is such an array's.  None for one whose checksum is
 /// wrong, which the kernel doesn't take, and for the last partition's own,
-/// which with metadata 0.90 is where the disk's would be.  Of several, the
-/// newest array's, as mdadm takes it.
+/// which with metadata 0.90 is where the disk's would be, but for no more than
+/// that has room for.  Of several, the newest array's, as mdadm takes it.
 pub fn member(src: &dyn ByteSource, ss: u64, table: Option<&Table>) -> Option<Member> {
     let parts = table.map(Table::extents).unwrap_or_default();
     (locations(src.size()).into_iter())
@@ -129,7 +131,8 @@ pub fn member(src: &dyn ByteSource, ss: u64, table: Option<&Table>) -> Option<Me
             let last = |(_, start, n): &(u32, u64, u64)| {
                 let at = at.checked_sub(start.saturating_mul(ss));
                 let places = locations(n.saturating_mul(ss));
-                places.iter().any(|(v, o)| *v == version && Some(*o) == at)
+                let own = |o: u64| Some(o) == at && size_090(&b) <= o;
+                places.iter().any(|(v, o)| *v == version && own(*o))
             };
             let own = le32(&b, 4) == 0 && !parts.iter().any(last);
             (own && whole_090(&b)).then(|| Member::v090(&b))
@@ -197,7 +200,7 @@ impl Member {
                 .collect(),
             rebuilding: false,
             in_sync: le32(b, 132) & 1 == 1,
-            data: 0..u64::from(le32(b, 32)).saturating_mul(1024),
+            data: 0..size_090(b),
         }
     }
 
@@ -226,11 +229,14 @@ impl Member {
     }
 
     /// Whether TABLE, at the start of a disk of SIZE bytes with sectors of
-    /// SS, can be the array's: that has room for the partitions, and a GPT
+    /// SS, can be the array's: that has room for the partitions (one of an MBR
+    /// only has to start in it: the kernel cuts it short there), and a GPT
     /// wasn't written for the whole disk.
     pub fn can_have(&self, table: &Table, size: u64, ss: u64) -> bool {
+        let mbr = matches!(table, Table::Mbr(_));
         let ends = (table.extents().into_iter())
-            .map(|(_, start, n)| start.saturating_add(n).saturating_mul(ss))
+            .map(|(_, start, n)| start.saturating_add(if mbr { 1 } else { n }))
+            .map(|end| end.saturating_mul(ss))
             .max();
         let whole = matches!(table, Table::Gpt { gpt, .. }
             if gpt.backup_lba.checked_add(1) == size.checked_div(ss));
@@ -294,6 +300,11 @@ fn v1(b: &[u8], version: &str) -> Content {
         details: d,
         extra: None,
     }
+}
+
+/// How much of each disk the array of the 0.90 superblock B takes.
+fn size_090(b: &[u8]) -> u64 {
+    u64::from(le32(b, 32)).saturating_mul(1024)
 }
 
 /// The UUID in the 0.90 superblock B, as mdadm writes it.
@@ -619,7 +630,7 @@ mod tests {
         b[52..56].copy_from_slice(&0x0506_0708u32.to_le_bytes());
         b[256..260].copy_from_slice(&2u32.to_le_bytes());
         b[260..264].copy_from_slice(&65536u32.to_le_bytes());
-        let c = probe(&MemSource(img)).unwrap();
+        let c = probe(&MemSource(img.clone())).unwrap();
         assert_eq!(c.version.as_deref(), Some("0.90"));
         assert_eq!(
             c.uuid.as_deref(),
@@ -636,6 +647,9 @@ mod tests {
             Some(960 * 1024)
         );
         assert_eq!(d.get("chunk_size").and_then(Value::as_u64), Some(65536));
+        // For more than there is: the disk's, not its last partition's (QA 25).
+        img[off + 32] += 1;
+        assert!(probe(&MemSource(img)).is_none());
     }
 
     /// QA 25: until its array runs, a whole disk of a RAID1 with metadata
@@ -679,8 +693,12 @@ mod tests {
             // Made inside the array.
             assert_eq!(of(gpt(raid1(v), 16128)), Some(true), "{v}");
             assert_eq!(of(mbr(raid1(v), 14080)), Some(true), "{v}");
-            // Past its end: made on the disk.
-            assert_eq!(of(mbr(raid1(v), 14081)), Some(false), "{v}");
+            // Past its end, where the kernel cuts it short on the array, but
+            // makes none there.
+            let mut past = mbr(raid1(v), 14336);
+            assert_eq!(of(past.clone()), Some(true), "{v}");
+            mbr_entry(&mut past[..512], 1, 0, 0x83, 16128, 64);
+            assert_eq!(of(past), Some(false), "{v}");
         }
         // The disk's own GPT (over a 1.0 superblock it leaves nothing).
         assert_eq!(of(gpt(raid1("0.90"), N)), Some(false));

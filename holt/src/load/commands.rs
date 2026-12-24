@@ -14,6 +14,7 @@ use super::target::Mapping;
 use super::{Options, RUN_DIR, Stage, shell_quote};
 use crate::json::Value;
 use crate::keylink;
+use crate::redact::address;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -185,6 +186,15 @@ pub(crate) fn unless_gone(check: &[&str], gone: &str, argv: &[&str]) -> Cmd {
     ])
 }
 
+/// Takes the physical volume's label off DEV, where one is there (`Undo`).
+fn unlabel(dev: &str) -> Cmd {
+    unless_gone(
+        &["test", "-e", dev],
+        &format!("{dev}: not there, no physical volume to take off"),
+        &["wipefs", "--all", "--types", "LVM2_member", dev],
+    )
+}
+
 /// Close's `lvchange --devices DEVICES ... VG/LV` (C: an LV's
 /// ACTIVATION_SKIP or read-only flag, set back at close), run only when
 /// `lvs` finds VG/LV (`unless_gone`): close run again after its group was
@@ -235,7 +245,8 @@ pub struct Cmd {
     /// Environment variables the command runs with (shown before it).
     pub env: Vec<(String, String)>,
     /// Whether the terminal sees its stderr's `warning:` lines when it
-    /// succeeds (the log has all its output either way).
+    /// succeeds (the log has all its output either way).  Of a read-back:
+    /// that its failure is only such a line.
     pub warns: bool,
     /// For a file to write outside `RUN_DIR`: whether it's made 0600, as
     /// `RUN_DIR`'s own are (a copy of a file that can hold a password).
@@ -255,6 +266,9 @@ pub struct Cmd {
     /// this rescue system keeps a kept LUKS2 header's file (its SHA-256
     /// stands for it there).  The plan is the same without it.
     pub planned_argv: Option<Vec<String>>,
+    /// The repository's address, if it may hold a password: no line or
+    /// document shows that where the step has it (`shown_argv`).
+    pub repo: Option<String>,
     /// One of the boot stage's key steps (holt-json.md's open question 25:
     /// the restored key files' keyslots, GELI's setkey, the ZFS key file
     /// checks): they come first in the stage, before `wipes_keys`, and a
@@ -273,6 +287,23 @@ impl Cmd {
             argv: argv.iter().map(|s| s.as_ref().to_string()).collect(),
             ..Self::default()
         }
+    }
+
+    /// `sh -c SCRIPT`; or, for one longer than an argument may be (Linux takes
+    /// 128 KiB, the NUL at its end included), sh with a file in `RUN_DIR`,
+    /// which OUT gets the steps to write first.  (Not as sh's input: restic
+    /// asks for the password on the terminal it has there.)
+    fn sh(script: &str, out: &mut Vec<Self>) -> Self {
+        if script.len() < 128 << 10 {
+            return Self::new(&["sh", "-c", script]);
+        }
+        let file = format!("{RUN_DIR}/restore.sh");
+        out.push(Self::new(&["mkdir", "-p", "-m", "700", RUN_DIR]));
+        out.push(
+            Self::write_file(&file, format!("{script}\n"))
+                .why("the next command's script, longer than an argument may be"),
+        );
+        Self::new(&["sh", &file])
     }
 
     /// TEXT run by sh, which reads ARGS as `"$1"`, `"$2"`, `"$@"`.  The way
@@ -384,6 +415,30 @@ impl Cmd {
         self.argv.is_empty() && self.write.is_none() && self.check.is_none()
     }
 
+    /// TEXT, of the step's, as whatever shows the step has it: the
+    /// repository's address, all of it or a word in a script, with its
+    /// password hidden (`address::shown`).
+    fn shown(&self, text: &str) -> String {
+        let Some(repo) = &self.repo else {
+            return text.to_string();
+        };
+        let shown = address::shown(repo);
+        if text == repo {
+            return shown;
+        }
+        text.replace(&shell_quote(repo), &shell_quote(&shown))
+    }
+
+    /// `argv`, `shown`.
+    pub(crate) fn shown_argv(&self) -> Vec<String> {
+        self.argv.iter().map(|a| self.shown(a)).collect()
+    }
+
+    /// `stdin`, `shown`: a script it writes may have the address too.
+    pub(crate) fn shown_stdin(&self) -> Option<String> {
+        self.stdin.as_deref().map(|s| self.shown(s))
+    }
+
     /// The step as a person would type it in a shell (a read-back, which
     /// bko-holt makes itself, as a comment).
     pub fn shell(&self) -> String {
@@ -405,7 +460,7 @@ impl Cmd {
                 .env
                 .iter()
                 .map(|(k, v)| format!("{k}={}", shell_quote(v)))
-                .chain(self.argv.iter().map(|a| shell_quote(a)))
+                .chain(self.shown_argv().iter().map(|a| shell_quote(a)))
                 .collect::<Vec<_>>()
                 .join(" "),
             None => std::iter::once("env".to_string())
@@ -415,11 +470,11 @@ impl Cmd {
                         .filter(|(k, _)| !k.is_empty() && !k.contains('='))
                         .map(|(k, v)| shell_quote(&format!("{k}={v}"))),
                 )
-                .chain(self.argv.iter().map(|a| shell_quote(a)))
+                .chain(self.shown_argv().iter().map(|a| shell_quote(a)))
                 .collect::<Vec<_>>()
                 .join(" "),
         };
-        match &self.stdin {
+        match &self.shown_stdin() {
             // An empty standard input (not the terminal's: mkfs -F pcfs
             // then asks nothing) for a command, not a file to write.
             Some(s) if s.is_empty() && self.write.is_none() => {
@@ -447,10 +502,16 @@ impl Cmd {
 /// CMDS with ENV (an sftp repository's variables, crate::sftp, and the
 /// thread cap's, archcap.rs) added to each step that runs the archiver
 /// (`Cmd::archiver`): the restore, its msdosfs wrapper and `restore
-/// --help` check, the shared snapshots' and the raw images' scripts.
-fn with_repo_env(mut cmds: Vec<Cmd>, env: &[(String, String)]) -> Vec<Cmd> {
+/// --help` check, the shared snapshots' and the raw images' scripts.  Every
+/// step knows REPO, the address, if that may hold a password (`Cmd::repo`).
+fn with_repo_env(mut cmds: Vec<Cmd>, env: &[(String, String)], repo: &str) -> Vec<Cmd> {
     for c in cmds.iter_mut().filter(|c| c.archiver) {
         c.env.extend(env.iter().cloned());
+    }
+    if address::shown(repo) != repo {
+        for c in &mut cmds {
+            c.repo = Some(repo.to_string());
+        }
     }
     cmds
 }
@@ -810,6 +871,135 @@ pub(crate) fn btrfs_top(uuid: &str) -> String {
     )
 }
 
+/// A subvolume the plan makes: what it is a snapshot of, and the
+/// directories in it, by their path there, where one is nested (Some: its
+/// path) and on the way to one (None).  A snapshot starts with those its
+/// origin has by then, but btrfs takes nothing nested along: in its place
+/// is an empty directory, in which nothing can be made.
+struct MadeSub {
+    origin: Option<String>,
+    dirs: BTreeMap<String, Option<String>>,
+}
+
+/// The subvolumes made so far, by path.
+#[derive(Default)]
+struct Nesting(BTreeMap<String, MadeSub>);
+
+/// What is in the way of a subvolume that goes in HOLDER, a snapshot of
+/// ORIGIN: the paths of those directories in HOLDER, deepest first, each with
+/// what is nested there in ORIGIN, or None on the way to one.
+struct InWay {
+    holder: String,
+    origin: Option<String>,
+    dirs: Vec<(String, Option<String>)>,
+}
+
+impl InWay {
+    /// Their removal, for PATH: rmdir, only what is empty.  AT: where a path
+    /// is now.
+    fn rmdir(&self, path: &str, at: impl Fn(&str) -> String) -> Option<Cmd> {
+        let InWay {
+            holder,
+            origin,
+            dirs,
+        } = self;
+        if dirs.is_empty() {
+            return None;
+        }
+        let place = dirs
+            .iter()
+            .find_map(|(_, nested)| nested.as_ref())
+            .map_or("there".into(), |n| format!("where {n} is nested"));
+        let mut rmdir = Cmd::new(&["rmdir"]).why(format!(
+            "{holder}, a snapshot of {}, has an empty directory {place}: {path} is made in its place",
+            origin.as_deref().unwrap_or_default()
+        ));
+        // In HOLDER itself: a subvolume made early that goes there has a
+        // temporary name yet, which AT would give for its path.
+        rmdir
+            .argv
+            .extend(dirs.iter().map(|(d, _)| format!("{}/{d}", at(holder))));
+        Some(rmdir)
+    }
+}
+
+impl Nesting {
+    fn made(&mut self, path: &str, origin: Option<String>) {
+        let from = origin.as_ref().and_then(|o| self.0.get(o));
+        let mut dirs = from.map(|m| m.dirs.clone()).unwrap_or_default();
+        // Made in its own origin, it isn't in itself.
+        dirs.retain(|_, nested| nested.as_deref() != Some(path));
+        self.0.insert(path.into(), MadeSub { origin, dirs });
+    }
+
+    /// The commands that make room for PATH in its place: the directory it
+    /// is in, and in a snapshot the removal (rmdir: only what is empty) of
+    /// such an empty directory in its way.  That one is where PATH goes
+    /// (transactional-update's /etc in each slot), or below there, with the
+    /// directories down to it, or above, where a real one is made instead.
+    /// AT: where a path is now, under TOP.
+    fn place(&mut self, path: &str, top: &str, at: impl Fn(&str) -> String) -> Vec<Cmd> {
+        let mut cmds = Vec::new();
+        if let Some((parent, _)) = at(path).rsplit_once('/') {
+            if parent != top {
+                cmds.push(Cmd::new(&["mkdir", "-p", parent]));
+            }
+        }
+        let Some(way) = self.in_way(path, true) else {
+            return cmds;
+        };
+        if let Some(rmdir) = way.rmdir(path, at) {
+            let above = way.holder.len() + 1 + way.dirs[0].0.len() < path.len();
+            cmds.insert(if above { 0 } else { cmds.len() }, rmdir);
+        }
+        cmds
+    }
+
+    /// What is in the way of PATH, and goes.  NOW: PATH is made there next; if
+    /// not (a shared snapshot's), what is in its very place stays till then.
+    fn in_way(&mut self, path: &str, now: bool) -> Option<InWay> {
+        let holder = self.0.iter_mut();
+        let holder = holder.filter(|(h, _)| path.starts_with(&format!("{h}/")));
+        let (holder, made) = holder.max_by_key(|(h, _)| h.len())?;
+        let rest = &path[holder.len() + 1..];
+        // Deepest first.
+        let way: Vec<(String, Option<String>)> = made
+            .dirs
+            .iter()
+            .rev()
+            .filter(|(d, nested)| {
+                (now && *d == rest)
+                    || d.starts_with(&format!("{rest}/"))
+                    || (nested.is_some() && rest.starts_with(&format!("{d}/")))
+            })
+            .map(|(d, nested)| (d.clone(), nested.clone()))
+            .collect();
+        made.dirs.retain(|d, _| !way.iter().any(|(w, _)| w == d));
+        if now {
+            for (i, _) in rest.match_indices('/') {
+                made.dirs.entry(rest[..i].into()).or_insert(None);
+            }
+            made.dirs.insert(rest.into(), Some(path.into()));
+        }
+        Some(InWay {
+            holder: holder.clone(),
+            origin: made.origin.clone(),
+            dirs: way,
+        })
+    }
+
+    /// The empty directory above PATH, which is made there then, if btrfs
+    /// left one; and what is nested in its place in the snapshot's origin.
+    fn above(&mut self, path: &str) -> Option<(String, String)> {
+        let way = self.in_way(path, true)?;
+        way.dirs.into_iter().find_map(|(d, nested)| {
+            let dir = format!("{}/{d}", way.holder);
+            path.starts_with(&format!("{dir}/"))
+                .then_some((dir, nested?))
+        })
+    }
+}
+
 fn valid_env_key(k: &str) -> bool {
     let mut b = k.bytes();
     b.next()
@@ -896,6 +1086,8 @@ pub struct Built {
     /// again.  Not among `stages`, so neither the text plan nor
     /// `plan_sha256` has them.
     pub open: Vec<Cmd>,
+    /// What takes down again what assemble makes, in the order it makes it.
+    pub undo: Vec<Undo>,
     /// The containers assemble clears before it writes their kept headers
     /// back (load/keptwipe.rs).
     pub kept: Vec<super::keptwipe::KeptWipe>,
@@ -934,6 +1126,18 @@ pub struct Built {
     pub(crate) nowhere: Vec<String>,
 }
 
+/// What takes down one thing that assemble makes, for a run of it over an
+/// earlier attempt that stopped (exec.rs, `undo_assemble`).
+#[derive(Debug, Clone)]
+pub struct Undo {
+    /// Where that is there while it's open: its nodes, or a pool's name.
+    pub nodes: Vec<String>,
+    pub close: Cmd,
+    /// A volume group's: its physical volumes' labels go, as pvcreate takes
+    /// none that is in a group, open or not.
+    pub wipe: Vec<Cmd>,
+}
+
 impl Built {
     pub fn stage(&self, s: Stage) -> &[Cmd] {
         if s == Stage::Open {
@@ -943,6 +1147,16 @@ impl Built {
             .iter()
             .find(|(st, _)| *st == s)
             .map_or(&[], |(_, c)| c.as_slice())
+    }
+
+    /// Whether stage S makes something anew on source disk SRC (`Cmd::on`)
+    /// that holds nothing then: not an md array, which holds what it held.
+    pub(crate) fn empties(&self, s: Stage, src: &str) -> bool {
+        self.stage(s).iter().any(|c| {
+            let makes = !c.is_note() && c.check.is_none();
+            let array = s == Stage::Assemble && c.argv.first().is_some_and(|p| p == "mdadm");
+            makes && !array && (c.on.is_empty() || c.on.iter().any(|d| d == src))
+        })
     }
 
     /// The problems in their order, each with its code (`other` where its
@@ -1135,6 +1349,12 @@ impl Names<'_> {
                 return Some(n);
             }
             if let Some(p) = d.parts.iter().find(|p| p.name == src) {
+                if matches!(p.in_place, Some(Err(_))) {
+                    // Refused only for a step that needs it: an ESP the dump
+                    // kept the bytes of has none.
+                    self.nowhere.borrow_mut().insert(src.to_string());
+                    return Some(format!("<{src}>"));
+                }
                 return Some(part_node(self.layout, d, t, p.number));
             }
         }
@@ -1286,6 +1506,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         note_codes: vec![],
         closers: vec![],
         openers: vec![],
+        undo: vec![],
         kept: vec![],
         pools: vec![],
         filesystems: vec![],
@@ -1293,6 +1514,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         mount_points: vec![],
         fam: crate::other::Family::of_layout(&layout.v),
         btrfs: BTreeMap::new(),
+        nesting: BTreeMap::new(),
         not_made: BTreeMap::new(),
         readonly_later: vec![],
         be_mounts: vec![],
@@ -1341,6 +1563,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
     }
     b.btrfs_plans();
     b.btrfs_twin_problems();
+    b.btrfs_seeds();
     b.btrfs_unread();
     b.qubes_problems();
     b.unread_problems();
@@ -1437,6 +1660,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         mount_points: b.mount_points,
         keys: b.key_asks,
         open: b.openers,
+        undo: b.undo,
         kept: b.kept,
         zfs_set_aside: b.zfs_set_aside,
         zfs_stale: b.zfs_stale,
@@ -1463,6 +1687,8 @@ pub(crate) struct Builder<'a> {
     /// What the open stage runs, in the order assemble made it
     /// (load/open.rs).
     pub(crate) openers: Vec<Cmd>,
+    /// Built's `undo`.
+    pub(crate) undo: Vec<Undo>,
     /// Built's `kept`.
     pub(crate) kept: Vec<super::keptwipe::KeptWipe>,
     pub(crate) pools: Vec<String>,
@@ -1473,6 +1699,9 @@ pub(crate) struct Builder<'a> {
     pub(crate) fam: Option<crate::other::Family>,
     /// Each btrfs's shared snapshots and aliases, by UUID (shared.rs).
     pub(crate) btrfs: BTreeMap<String, crate::load::shared::Plan>,
+    /// Each btrfs's subvolumes as the format stage leaves them, by UUID: what
+    /// the shared snapshots are made from.
+    nesting: BTreeMap<String, Nesting>,
     /// Each btrfs's subvolumes that a snapshot tool keeps outside the backup
     /// (Timeshift's, nobara-updater's), by UUID: their paths and kinds.  Not
     /// in the backup, so not made (`NotMade`).
@@ -1597,12 +1826,26 @@ impl Builder<'_> {
     /// must never run.  What makes one says why itself; this is for what
     /// doesn't, so only where nothing else refuses the plan.  (A name asked
     /// for before what makes it was planned, a GELI provider's, is in none
-    /// of the STAGES.)  Returns those devices.
+    /// of the STAGES, `Stage::WRITING`'s.)  Returns those devices.
     fn nowhere_problem(&mut self, stages: &[&Vec<Cmd>]) -> Vec<String> {
         let mut at = self.names.nowhere.take();
+        // A partition that isn't in a table this run leaves as it is (Haiku,
+        // NetBSD): its disk, and why.  It stops this run's own steps only.
+        let disks = &self.layout.disks;
+        let lost = |src: &str| {
+            disks.iter().find_map(|d| {
+                let p = d.parts.iter().find(|p| p.name == src)?;
+                Some((d.name.as_str(), p.in_place.as_ref()?.as_ref().err()?))
+            })
+        };
+        let run = self.opts.stages();
+        let runs = |s: &Stage| run.contains(s) || run == [Stage::Plan];
         at.retain(|src| {
             let named = format!("<{src}>");
-            let mut all = stages.iter().flat_map(|s| s.iter());
+            let lost = lost(src).is_some();
+            let all = Stage::WRITING.iter().zip(stages);
+            let all = all.filter(|(s, _)| !lost || runs(s));
+            let mut all = all.flat_map(|(_, s)| s.iter());
             all.any(|c| {
                 let mut words = c.argv.iter().chain(&c.stdin);
                 words.any(|w| w.contains(&named))
@@ -1610,6 +1853,14 @@ impl Builder<'_> {
         });
         let nowhere: Vec<String> = at.iter().cloned().collect();
         if at.is_empty() || !self.problems.is_empty() {
+            return nowhere;
+        }
+        if let Some((p, (disk, why))) = at.iter().find_map(|p| Some((p, lost(p)?))) {
+            self.problems.push(format!(
+                "{p}: {why} on /dev/{}, whose table this run leaves as it is, so its filesystem can't be made or mounted there: {}",
+                self.names.mapping.target_of(disk).unwrap_or_default(),
+                self.way_to_table(disk)
+            ));
             return nowhere;
         }
         let what = |d: &String| {
@@ -2622,10 +2873,10 @@ z() {{ [ \"$1\" -ge \"$2\" ] || dd if=/dev/zero of=\"$d\" bs=512 seek=\"$1\" cou
 }
 
 /// Where the LVs of VG start and end on its physical volume PV, in bytes
-/// of PV: (LV, offset, length), the first 8 MiB and the last 1 MiB of each
+/// of PV: (LV, offset, length), the first HEAD and the last 1 MiB of each
 /// (of each of its stripes).  Any number the dump lacks, or that overflows,
 /// leaves that LV out.
-fn lv_ends(vg: &Value, pv: &Value) -> Vec<(String, u64, u64)> {
+pub(super) fn lv_ends(vg: &Value, pv: &Value, head: u64) -> Vec<(String, u64, u64)> {
     let mut out = Vec::new();
     let (Some(pv_name), Some(start), Some(ext)) = (
         s(pv, "name"),
@@ -2643,8 +2894,10 @@ fn lv_ends(vg: &Value, pv: &Value) -> Vec<(String, u64, u64)> {
         let name = s(lv, "name").unwrap_or_default();
         let segs = lv.get("segments").and_then(Value::as_array);
         let segs = segs.map_or(&[][..], |a| a);
+        // How far into the LV the segment starts.
+        let mut into = 0u64;
         for (i, seg) in segs.iter().enumerate() {
-            let (first, last) = (i == 0, i + 1 == segs.len());
+            let last = i + 1 == segs.len();
             let stripes = seg.get("stripes").and_then(Value::as_array);
             let stripes = stripes.map_or(&[][..], |a| a);
             let n = (stripes.len() / 2) as u64;
@@ -2655,6 +2908,8 @@ fn lv_ends(vg: &Value, pv: &Value) -> Vec<(String, u64, u64)> {
             else {
                 continue;
             };
+            let head = head.saturating_sub(into / n).min(len);
+            into = into.saturating_add(len.saturating_mul(n));
             for st in stripes.chunks_exact(2) {
                 let at = st[1]
                     .as_u64()
@@ -2664,7 +2919,6 @@ fn lv_ends(vg: &Value, pv: &Value) -> Vec<(String, u64, u64)> {
                 let Some(at) = at.filter(|_| st[0].as_str() == Some(pv_name.as_str())) else {
                     continue;
                 };
-                let head = if first { len.min(KEPT_HEAD) } else { 0 };
                 let tail = if last { (len - head).min(ZERO_TAIL) } else { 0 };
                 for (o, l) in [(at, head), (at + len - tail, tail)] {
                     if l > 0 {
@@ -4232,6 +4486,22 @@ impl Builder<'_> {
         self.note_codes.push(n);
     }
 
+    /// The name the container of DM (a `dm_devices` entry) is opened under:
+    /// crypttab's, else its own when the dump was made.
+    fn luks_open_as(&self, dm: &Value) -> String {
+        let dm_name = dm
+            .at(&["dm", "dm_name"])
+            .and_then(Value::as_str)
+            .map_or_else(|| s(dm, "name").unwrap_or_default(), str::to_string);
+        self.layout
+            .crypttab_entry(
+                &dm_name,
+                dm.at(&["dm", "luks_uuid"]).and_then(Value::as_str),
+            )
+            .and_then(|e| s(e, "name"))
+            .unwrap_or(dm_name)
+    }
+
     fn items(&mut self) -> Vec<Planned> {
         let mut items = Vec::new();
         for md in self.layout.arr(&["storage", "md_arrays"]) {
@@ -4276,19 +4546,8 @@ impl Builder<'_> {
                 ));
                 continue;
             }
-            let dm_name = dm
-                .at(&["dm", "dm_name"])
-                .and_then(Value::as_str)
-                .unwrap_or(&name)
-                .to_string();
-            let open_as = self
-                .layout
-                .crypttab_entry(
-                    &dm_name,
-                    dm.at(&["dm", "luks_uuid"]).and_then(Value::as_str),
-                )
-                .and_then(|e| s(e, "name"))
-                .unwrap_or(dm_name);
+            let open_as = self.luks_open_as(dm);
+            let node_name = crate::sys::dm_escaped(&open_as);
             // `/dev/mapper/NAME` and cryptsetup's argv: one path word, never
             // an option (ext-audit 002, 005).  Nothing in the plan names it.
             if !crate::sys::safe_dev_name(&open_as) {
@@ -4300,7 +4559,7 @@ impl Builder<'_> {
             items.push((
                 Item::Luks(dm.clone()),
                 self.layout.slaves(&name),
-                vec![(name, format!("/dev/mapper/{open_as}"))],
+                vec![(name, format!("/dev/mapper/{node_name}"))],
             ));
         }
         for vg in self.layout.arr(&["storage", "lvm", "volume_groups"]) {
@@ -4464,11 +4723,25 @@ impl Builder<'_> {
                 self.under.insert(src.clone(), on.disks.clone());
                 have.push(src.clone());
             }
+            let (closers, pools) = (self.closers.len(), self.pools.len());
+            let mut wipe = Vec::new();
             match item {
                 Item::Md(v) => self.md(&v, &outs, &mut out),
-                Item::Luks(v) => self.luks(&v, &outs, &mut out),
-                Item::Vg(v) => self.vg(&v, &mut out),
+                Item::Luks(v) => self.luks(&v, &mut out),
+                Item::Vg(v) => {
+                    wipe.extend(ins.iter().map(|x| unlabel(&self.names.node(x))));
+                    self.vg(&v, &mut out);
+                }
                 Item::Pool(v) => self.pool(&v, &mut out),
+            }
+            // (The first closer of each is what closes it.)
+            if let Some(close) = self.closers.get(closers).cloned() {
+                let nodes = outs.into_iter().map(|(_, node)| node);
+                self.undo.push(Undo {
+                    nodes: nodes.chain(self.pools[pools..].iter().cloned()).collect(),
+                    close,
+                    wipe,
+                });
             }
             on.done(&mut out);
         }
@@ -4788,7 +5061,7 @@ impl Builder<'_> {
             &format!("{node}: not there, nothing to stop"),
             &["mdadm", "--stop", &node],
         ));
-        self.open_md(&name, &node, s(&md, "uuid").as_deref(), &members);
+        self.open_md(&name, &node, s(&md, "uuid").as_deref(), &level, &members);
     }
 
     /// The LUKS2 container on UNDER (DEV here; content C) load makes anew,
@@ -4990,7 +5263,7 @@ impl Builder<'_> {
         ))
     }
 
-    fn luks(&mut self, v: &Value, outs: &[(String, String)], out: &mut Vec<Cmd>) {
+    fn luks(&mut self, v: &Value, out: &mut Vec<Cmd>) {
         let name = s(v, "name").unwrap_or_default();
         let Some(under) = self.layout.slaves(&name).first().cloned() else {
             self.problems.push(format!(
@@ -4999,8 +5272,7 @@ impl Builder<'_> {
             return;
         };
         let dev = self.names.node(&under);
-        let node = outs.first().map(|o| o.1.clone()).unwrap_or_default();
-        let open_as = node.trim_start_matches("/dev/mapper/").to_string();
+        let open_as = self.luks_open_as(v);
         let c = self.layout.content(&under).cloned().unwrap_or(Value::Null);
         if c.get("type").and_then(Value::as_str) != Some("crypto_LUKS") {
             if let Some(p) = self.on_integrity(&name, &under) {
@@ -5008,6 +5280,13 @@ impl Builder<'_> {
                 return;
             }
             self.problems.push(format!("{name}: {under} doesn't hold a LUKS header in the dump (plain dm-crypt isn't supported)"));
+            return;
+        }
+        // Said here, not by cryptsetup after the wipe.
+        if !crate::sys::safe_luks_name(&open_as) {
+            self.problems.push(format!(
+                "LUKS device {name}: {open_as:?} can't be its name under /dev/mapper: cryptsetup refuses a name that is too long with its special characters written as \\xNN, or has only some of them written so"
+            ));
             return;
         }
         // The dump kept this header (crate::luksheader): written back, not
@@ -5834,11 +6113,15 @@ impl Builder<'_> {
                 names.push(n.to_string());
             }
         }
+        let node_name = crate::sys::dm_escaped(open_as);
         let provides = self
             .layout
             .arr(&["storage", "dm_devices"])
             .iter()
-            .filter(|d| d.at(&["dm", "dm_name"]).and_then(Value::as_str) == Some(open_as))
+            .filter(|d| {
+                let n = d.at(&["dm", "dm_name"]).and_then(Value::as_str);
+                n == Some(open_as) || n == Some(&node_name)
+            })
             .filter_map(|d| s(d, "name"))
             .collect();
         self.key_asks.push(KeyAsk {
@@ -5978,7 +6261,7 @@ impl Builder<'_> {
                 if s(pv, "device").as_deref() == Some(name) {
                     let vn = s(vg, "name").unwrap_or_default();
                     lvs.extend(
-                        lv_ends(vg, pv)
+                        lv_ends(vg, pv, KEPT_HEAD)
                             .into_iter()
                             .map(|(l, o, n)| (format!("{vn}/{l}"), o, n)),
                     );
@@ -7172,6 +7455,72 @@ pub(crate) fn ext_bigalloc_problem(c: &Value) -> Option<String> {
     }
 }
 
+/// Why load can't make the ext content C again, and what the user can do:
+/// mke2fs doesn't make one of its size with its features (`fit::ext_made`),
+/// where resize2fs, which goes further, grew it, or with its inodes
+/// (`fit::ext_least`), where --fit made a bigalloc smaller.  None for one it
+/// makes.
+fn ext_size_problem(c: &Value) -> Option<String> {
+    use super::fit::{ext_least, ext_made, ext_shrunk};
+    let (bs, blocks) = (num(c, "block_size")?, num(c, "blocks")?);
+    let least = ext_least(c);
+    if blocks < least {
+        let mib = least.saturating_mul(bs).div_ceil(1 << 20);
+        let least = match mib.div_ceil(1 << 10) {
+            gib if gib >= 10 => format!("{gib} GiB"),
+            _ => format!("{mib} MiB"),
+        };
+        return Some(format!(
+            "its {} of {} is too small for its {} inodes (a bigalloc keeps them all), so bko-holt load can't make it again: restore to a disk that leaves it {least} or more",
+            s(c, "type").unwrap_or_default(),
+            crate::report::human(blocks.saturating_mul(bs)),
+            num(c, "inodes").unwrap_or_default()
+        ));
+    }
+    let (_, why) = ext_made(c, blocks);
+    if why.is_empty() {
+        return None;
+    }
+    let feats: Vec<&str> = c
+        .get("features")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter(|f| *f != "resize_inode")
+        .collect();
+    let mut without = c.clone();
+    without.put("features", feats);
+    let turn = "turn resize_inode off (tune2fs -O ^resize_inode, then e2fsck -f)";
+    let mib = |c: &Value| ext_shrunk(c, blocks).saturating_mul(bs) >> 20;
+    let shrink = |mib: u64| {
+        let most = match mib >> 10 {
+            gib if gib >= 100 => format!("{gib} GiB"),
+            _ => format!("{mib} MiB"),
+        };
+        format!("shrink it to {most} or less (resize2fs)")
+    };
+    let fix = if ext_made(&without, blocks).1.is_empty() {
+        turn.to_string()
+    } else {
+        match mib(c) {
+            // Block groups too small for the reserved blocks, at any size.
+            0 => format!("{turn}, and {}", shrink(mib(&without))),
+            most => shrink(most),
+        }
+    };
+    let ty = s(c, "type").unwrap_or_default();
+    let or = if super::reformat::TYPES.contains(&ty.as_str()) {
+        "; or restore it as another type (--reformat MOUNT=xfs)"
+    } else {
+        ""
+    };
+    Some(format!(
+        "its {ty} of {} is more than mke2fs makes with its features ({why}), though resize2fs can grow one to that, so bko-holt load can't make it again: on the source, unmounted, {fix}, then dump and back up again{or}",
+        crate::report::human(blocks.saturating_mul(bs))
+    ))
+}
+
 /// Whether the ext feature F is one the content C's other features
 /// supersede: `uninit_bg` beside `metadata_csum`.  mke2fs and tune2fs clear
 /// it then, and e2fsck takes the pair for damage and clears it too
@@ -8016,6 +8365,10 @@ pub(crate) const F2FS_SETTABLE: [&str; 13] = [
     "ro",
 ];
 
+/// The most mkfs.f2fs makes: it refuses a bigger device ("F2FS can support
+/// 16TB at most!!!"), unless it's told to use fewer of its sectors.
+pub(crate) const F2FS_MOST: u64 = 16 << 40;
+
 pub fn mkfs_f2fs(dev: &str, c: &Value) -> Vec<String> {
     let feats: Vec<String> = c
         .get("features")
@@ -8426,6 +8779,71 @@ impl Builder<'_> {
         .any(|(list, key)| names(list, key))
     }
 
+    /// Whether SRC goes on a device mkfs.f2fs refuses to fill (`F2FS_MOST`).
+    fn past_f2fs_most(&self, src: &str) -> bool {
+        self.bytes_here(src, 0).is_some_and(|b| b > F2FS_MOST)
+    }
+
+    /// How big SRC is here: a whole disk as its target; a LUKS mapping or an
+    /// md array, which fill what they are on (mdadm gets no --size), as much
+    /// bigger than the layout says as that makes them; and any other as the
+    /// layout says, which `--fit` may have grown.
+    pub(crate) fn bytes_here(&self, src: &str, depth: usize) -> Option<u64> {
+        let targets = &self.names.mapping.target_bytes;
+        if let Some(&(_, b)) = targets.iter().find(|(d, _)| d == src) {
+            return Some(b);
+        }
+        let d = self.layout.device(src)?;
+        let size = num(d, "size_bytes")?;
+        let members = d.at(&["md", "members"]).and_then(Value::as_array);
+        let crypt = d.at(&["dm", "target"]).and_then(Value::as_str) == Some("crypt");
+        if depth > 8 || members.is_none() && !crypt {
+            return Some(size);
+        }
+        // An array goes by neither its write journal nor a member that was
+        // faulty, which `md` leaves out.
+        let aside = |m: &Value| {
+            let slot = s(m, "slot").unwrap_or_default();
+            let state = s(m, "state").unwrap_or_default();
+            let mut words = state.split(',').chain([slot.as_str()]);
+            slot.parse::<usize>().is_err()
+                && words.any(|w| matches!(w.trim(), "journal" | "faulty"))
+        };
+        let on: Vec<String> = match members {
+            Some(m) => m
+                .iter()
+                .filter(|m| !aside(m))
+                .filter_map(|m| s(m, "device"))
+                .collect(),
+            None => self.layout.slaves(src),
+        };
+        // What each has in the layout, and has here.
+        let (was, now): (Vec<u64>, Vec<u64>) = on
+            .iter()
+            .filter_map(|x| {
+                let was = num(self.layout.device(x)?, "size_bytes")?;
+                Some((was, self.bytes_here(x, depth + 1)?))
+            })
+            .unzip();
+        let sum = |v: &[u64]| v.iter().copied().fold(0, u64::saturating_add);
+        let least = |v: &[u64]| v.iter().copied().min().unwrap_or(0);
+        let more = least(&now).saturating_sub(least(&was));
+        let n = |k: &str| d.get("md").and_then(|m| num(m, k));
+        let disks = n("raid_disks").unwrap_or(1);
+        let more = match d.at(&["md", "level"]).and_then(Value::as_str) {
+            Some("linear" | "raid0") => sum(&now).saturating_sub(sum(&was)),
+            Some("raid4" | "raid5") => more.saturating_mul(disks.saturating_sub(1)),
+            Some("raid6") => more.saturating_mul(disks.saturating_sub(2)),
+            Some("raid10") => {
+                // Its copies: near ones by far ones.
+                let l = n("layout").unwrap_or(0x102);
+                more.saturating_mul(disks) / ((l & 0xff) * (l >> 8 & 0xff)).max(1)
+            }
+            _ => more,
+        };
+        Some(size.saturating_add(more))
+    }
+
     fn format(&mut self) -> Vec<Cmd> {
         let mut out = Vec::new();
         let mut btrfs_done: Vec<String> = Vec::new();
@@ -8501,8 +8919,11 @@ impl Builder<'_> {
                 }
                 continue;
             }
-            self.unmounted_lv_note(&src, &c);
-            self.unbacked_note(&src, &c);
+            // (A seed device's files are in the backup: `btrfs_seeds`.)
+            if !super::seeds::is_seed(&self.layout.v, &src) {
+                self.unmounted_lv_note(&src, &c);
+                self.unbacked_note(&src, &c);
+            }
             let why = format!(
                 "{src}: {ty}{}",
                 s(&c, "label")
@@ -8565,6 +8986,11 @@ impl Builder<'_> {
                 Maker::Ext => {
                     if let Some(p) = ext_bigalloc_problem(&c) {
                         self.problems.push(format!("{src}: {p}"));
+                    } else if let Some(p) = ext_size_problem(&c) {
+                        self.coded(
+                            Problem::new(ProblemCode::Unsupported, format!("{src}: {p}"))
+                                .with("what", "ext_size"),
+                        );
                     }
                     out.push(Cmd {
                         argv: mke2fs(&dev, &c),
@@ -8659,6 +9085,7 @@ impl Builder<'_> {
                         .find(|f| s(f, "uuid").as_deref() == Some(uuid.as_str()))
                         .cloned()
                         .unwrap_or(Value::Null);
+                    let (fs, _) = super::seeds::lowered(fs, &c);
                     let mut members: Vec<(u64, String, Option<Value>)> = vec![];
                     for m in fs
                         .get("devices")
@@ -8749,8 +9176,14 @@ impl Builder<'_> {
                     out.push(Cmd::read_back(&dev, &c));
                 }
                 Maker::F2fs => {
+                    let mut argv = mkfs_f2fs(&dev, &c);
+                    if self.past_f2fs_most(&src) {
+                        let at = argv.len() - 1;
+                        argv.splice(at..at, ["-w".to_string(), "512".into()]);
+                        argv.push((F2FS_MOST / 512).to_string());
+                    }
                     out.push(Cmd {
-                        argv: mkfs_f2fs(&dev, &c),
+                        argv,
                         why: Some(why),
                         ..Cmd::default()
                     });
@@ -9146,9 +9579,7 @@ impl Builder<'_> {
         let mut next = 256u64;
         let mut placeholders = Vec::new();
         let mut made: Vec<(String, String)> = Vec::new();
-        // (path, its origin) of each made as a snapshot, and every path made.
-        let mut snapped: Vec<(String, String)> = Vec::new();
-        let mut made_paths: Vec<String> = Vec::new();
+        let mut nesting = Nesting::default();
         let plan = self.btrfs.get(uuid).cloned().unwrap_or_default();
         // Nested subvolumes in path order: one made (by ID) before the
         // subvolume it is nested in (moved there after it was made, on the
@@ -9192,7 +9623,7 @@ impl Builder<'_> {
             };
             let early = made_here
                 .iter()
-                .any(|a| path.starts_with(&format!("{a}/")) && !made_paths.contains(a));
+                .any(|a| path.starts_with(&format!("{a}/")) && !nesting.0.contains_key(a));
             let full = if early {
                 let tmp = format!(
                     "{top}/.bko-holt-nested-{}",
@@ -9201,27 +9632,10 @@ impl Builder<'_> {
                 nested_later.push((tmp.clone(), path.clone()));
                 tmp
             } else {
-                let full = now_at(path, &nested_later);
-                if let Some((parent, _)) = full.rsplit_once('/') {
-                    if parent != top {
-                        out.push(Cmd::new(&["mkdir", "-p", parent]));
-                    }
-                }
-                full
+                let at = |p: &str| now_at(p, &nested_later);
+                out.extend(nesting.place(path, &top, at));
+                at(path)
             };
-            // Inside a subvolume made as a snapshot of one that has a
-            // subvolume here too (transactional-update's /etc in each slot):
-            // the snapshot has an empty directory in its place, which goes.
-            let holder = made_paths
-                .iter()
-                .filter(|m| path.starts_with(&format!("{m}/")))
-                .max_by_key(|m| m.len());
-            if let Some((h, o)) = holder.and_then(|h| snapped.iter().find(|(p, _)| p == h)) {
-                let theirs = format!("{o}/{}", &path[h.len() + 1..]);
-                if made_paths.contains(&theirs) {
-                    out.push(Cmd::new(&["rmdir", &full]).why(format!("{h}, a snapshot of {o}, has an empty directory where {theirs} is nested: {path} is made in its place")));
-                }
-            }
             // A snapshot is made as one of its origin (still empty: the
             // restore fills both), so that it stays a snapshot.
             let origin = v
@@ -9229,10 +9643,7 @@ impl Builder<'_> {
                 .and_then(Value::as_str)
                 .and_then(|pu| made.iter().find(|(u, _)| u == pu))
                 .map(|(_, p)| p.clone());
-            if let Some(o) = &origin {
-                snapped.push((path.clone(), o.clone()));
-            }
-            made_paths.push(path.clone());
+            nesting.made(path, origin.clone());
             match &origin {
                 Some(o) => out.push(
                     Cmd::new(&[
@@ -9282,14 +9693,19 @@ impl Builder<'_> {
         // The nested subvolumes made early, into place: parents first.
         nested_later.sort_by_key(|(_, p)| (p.matches('/').count(), p.clone()));
         for (tmp, path) in &nested_later {
-            let full = format!("{top}/{path}");
-            if let Some((parent, _)) = full.rsplit_once('/') {
-                out.push(Cmd::new(&["mkdir", "-p", parent]));
-            }
-            out.push(Cmd::new(&["mv", "-T", tmp, &full]).why(format!(
+            let at = |p: &str| format!("{top}/{p}");
+            out.extend(nesting.place(path, &top, at));
+            out.push(Cmd::new(&["mv", "-T", tmp, &at(path)]).why(format!(
                 "{path}, made before the subvolume it is nested in (its ID is smaller: it was moved there on the source), into place"
             )));
         }
+        // A shared snapshot's place too, though it's made later: the main
+        // restore makes the directories down to it, and one there.
+        for x in &plan.shared {
+            let way = nesting.in_way(&x.path, false);
+            out.extend(way.and_then(|w| w.rmdir(&x.path, |p| format!("{top}/{p}"))));
+        }
+        self.nesting.insert(uuid.into(), nesting);
         if !placeholders.is_empty() {
             let mut a = vec![
                 "btrfs".to_string(),
@@ -11516,8 +11932,9 @@ impl Builder<'_> {
         // runs the command: clap reads only the variables it knows.
         let env = vec![("RUSTIC_STRICT_EXIT".to_string(), "true".to_string())];
         let why = Some(format!(
-            "snapshot {} of {repo}, with BackOtter's restore flags",
-            self.opts.snapshot
+            "snapshot {} of {}, with BackOtter's restore flags",
+            self.opts.snapshot,
+            address::shown(repo)
         ));
         if self.fam.is_some() {
             // The boot stage there reads nothing of the restored tree.  The
@@ -11533,7 +11950,7 @@ impl Builder<'_> {
                 ..Cmd::default()
             }));
             out.extend(self.root_meta_cmds());
-            return with_repo_env(out, &repo_env);
+            return with_repo_env(out, &repo_env, repo);
         }
         let mut out = pre;
         out.extend(self.shared_ro_off());
@@ -11561,7 +11978,7 @@ impl Builder<'_> {
             out.push(c);
         }
         out.push(self.atimes_cmd(&self.opts.target, "before"));
-        with_repo_env(out, &repo_env)
+        with_repo_env(out, &repo_env, repo)
     }
 
     /// The restore on a system whose msdosfs (FreeBSD's FAT: the ESP at
@@ -11697,17 +12114,14 @@ impl Builder<'_> {
                 continue;
             };
             let qt = shell_quote(&top);
+            let script = format!(
+                "mkdir -p {qt} && mount -t btrfs -o subvolid=5,noatime {} {qt} || exit; s=0; for d in {}; do if [ -d \"$d\" ] && [ \"$(stat -c %i \"$d\")\" = 256 ]; then btrfs property set -ts \"$d\" ro false || s=1; fi; done; umount {qt} || exit; exit $s",
+                shell_quote(&dev),
+                ro.join(" ")
+            );
+            let script = Cmd::sh(&script, &mut out);
             out.push(
-                Cmd::new(&[
-                    "sh",
-                    "-c",
-                    &format!(
-                        "mkdir -p {qt} && mount -t btrfs -o subvolid=5,noatime {} {qt} || exit; s=0; for d in {}; do if [ -d \"$d\" ] && [ \"$(stat -c %i \"$d\")\" = 256 ]; then btrfs property set -ts \"$d\" ro false || s=1; fi; done; umount {qt} || exit; exit $s",
-                        shell_quote(&dev),
-                        ro.join(" ")
-                    ),
-                ])
-                .why(format!(
+                script.why(format!(
                     "btrfs {uuid}: the read-only shared snapshots an earlier attempt of this stage made, writable for the restore again (none on a first run)"
                 )),
             );
@@ -11752,7 +12166,10 @@ impl Builder<'_> {
             let exe = std::env::current_exe()
                 .map_or_else(|_| "bko-holt".into(), |p| p.to_string_lossy().into_owned());
             let mut placeholders = Vec::new();
+            let mut nesting = self.nesting.remove(&uuid).unwrap_or_default();
             for x in &plan.shared {
+                nesting.in_way(&x.path, true);
+                nesting.made(&x.path, Some(x.base.clone()));
                 let d = format!("{top}/{}", x.path);
                 // Made only where neither it nor the snapshot it comes
                 // before is there: an earlier attempt's are kept, as are
@@ -11815,6 +12232,7 @@ impl Builder<'_> {
                 // the plan's), one that isn't made as above, its
                 // placeholders only where they aren't there.
                 let (mut kids_again, mut kids_empty_again) = (String::new(), String::new());
+                let mut kids_above = Vec::new();
                 for c in &x.children {
                     let (mut ph, mut ph_again) = (String::new(), String::new());
                     for n in &c.placeholders {
@@ -11837,8 +12255,24 @@ impl Builder<'_> {
                     } else {
                         String::new()
                     };
+                    // Nothing can be made in the empty directory btrfs left
+                    // above it (inode 2), if that is there: the restore of
+                    // the snapshot X is made from removes one that the
+                    // backup hasn't got.
+                    let mut room = String::new();
+                    if let Some((dir, nested)) = nesting.above(&c.path) {
+                        let dir = &dir[x.path.len() + 1..];
+                        let q = format!("\"$d\"/{}", shell_quote(dir));
+                        room = format!(
+                            "if [ -d {q} ] && [ \"$(stat -c %i {q})\" = 2 ]; then rmdir {q}; fi && "
+                        );
+                        kids_above.push(format!(
+                            "; the empty directory it has at {dir}, where {nested} is nested, goes first"
+                        ));
+                    }
+                    nesting.made(&c.path, c.base.clone());
                     kids_snap += &format!(
-                        "{ph}rm -rf -- {qc} && mkdir -p \"$(dirname {qc})\" && {make} && {clear}"
+                        "{ph}rm -rf -- {qc} && {room}mkdir -p \"$(dirname {qc})\" && {make} && {clear}"
                     );
                     kids_empty += &format!(
                         "{ph}mkdir -p \"$(dirname {qc})\" && btrfs subvolume create {qc} && "
@@ -11850,7 +12284,7 @@ impl Builder<'_> {
                         ":".to_string()
                     };
                     kids_again += &format!(
-                        "if {have}; then {kept}; else {ph_again}rm -rf -- {qc} && mkdir -p \"$(dirname {qc})\" && {make}{}; fi && ",
+                        "if {have}; then {kept}; else {ph_again}rm -rf -- {qc} && {room}mkdir -p \"$(dirname {qc})\" && {make}{}; fi && ",
                         if c.base.is_some() {
                             format!(" && {unflag} {qc}")
                         } else {
@@ -11911,22 +12345,22 @@ impl Builder<'_> {
                         c.rest
                     );
                 }
+                why += &kids_above.concat();
                 // It runs the archiver on one branch only: tagged all the
                 // same (holt-json.md: archiver.parts is an upper bound).
-                out.push(Cmd::new(&["sh", "-c", &script]).why(why).archiver());
+                let script = Cmd::sh(&script, out);
+                out.push(script.why(why).archiver());
             }
             if !placeholders.is_empty() {
                 // Those there: a run again after an attempt that deleted
                 // them, or made a snapshot without them, has fewer.
                 let list: Vec<String> = placeholders.iter().map(|p| shell_quote(p)).collect();
-                out.push(Cmd::new(&[
-                    "sh",
-                    "-c",
-                    &format!(
-                        "set --; for p in {}; do [ ! -e \"$p\" ] || set -- \"$@\" \"$p\"; done; [ $# -eq 0 ] || btrfs subvolume delete --commit-after \"$@\"",
-                        list.join(" ")
-                    ),
-                ]));
+                let script = format!(
+                    "set --; for p in {}; do [ ! -e \"$p\" ] || set -- \"$@\" \"$p\"; done; [ $# -eq 0 ] || btrfs subvolume delete --commit-after \"$@\"",
+                    list.join(" ")
+                );
+                let script = Cmd::sh(&script, out);
+                out.push(script);
                 out.push(
                     Cmd::new(&["btrfs", "subvolume", "sync", &top])
                         .why("the placeholders gone before quotas are on (no qgroups for them)"),
@@ -14395,13 +14829,28 @@ impl Builder<'_> {
     /// initramfs-tools' command INNER, run inside `CRYPT_SWAPS_VIEW` when
     /// the source has a LUKS swap in crypttab (`luks_swaps`): the
     /// restored images' line for it stays in the remade ones.  Without
-    /// one, INNER as it is.
+    /// one, INNER as it is.  The script looks for a name device-mapper
+    /// escapes by the name its node has (`dm_escaped`).
     fn crypt_swaps_view(&self, t: &str, inner: Cmd) -> Cmd {
         let names = self.luks_swaps();
         if names.is_empty() {
             return inner;
         }
-        let mut argv: Vec<String> = ["sh", "-c", CRYPT_SWAPS_VIEW, "sh", t]
+        let nodes = names
+            .iter()
+            .map(|n| (n, crate::sys::dm_escaped(n)))
+            .filter(|(n, node)| *n != node)
+            .map(|(n, node)| format!("({}) x={};; ", shell_quote(n), shell_quote(&node)))
+            .collect::<Vec<_>>()
+            .concat();
+        let mut view = CRYPT_SWAPS_VIEW.to_string();
+        if !nodes.is_empty() {
+            view = view.replace(
+                "$(readlink -f \"/dev/mapper/$x\")",
+                &format!("$(case $x in {nodes}esac; readlink -f \"/dev/mapper/$x\")"),
+            );
+        }
+        let mut argv: Vec<String> = ["sh", "-c", &view, "sh", t]
             .iter()
             .map(ToString::to_string)
             .collect();

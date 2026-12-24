@@ -17,7 +17,7 @@
   │ (vg/root) from 448 GB to 948 GB with it, as you chose.                   │  
   │           The encrypted disks open with the passphrase you typed.        │  
   │ Not touched: the CT2000P3PSSD8, the CT4000P3PSSD8, the KINGSTON          │  
-  │ SA400S37480G, this stick.  No problems found. >                          │  
+  │ v more below                                                             │  
   │                                                                          │  
   │                 < Restore >    < Commands >    < Back >                  │  
   └──────────────────────────────────────────────────────────────────────────┘  
@@ -71,7 +71,7 @@ s 0;40
   | (vg/root) from 448 GB to 948 GB with it, as you chose.                   |  
   |           The encrypted disks open with the passphrase you typed.        |  
   | Not touched: the CT2000P3PSSD8, the CT4000P3PSSD8, the KINGSTON          |  
-  | SA400S37480G, this stick.  No problems found. >                          |  
+  | v more below                                                             |  
   |                                                                          |  
   |                 < Restore >    < Commands >    < Back >                  |  
   +--------------------------------------------------------------------------+  

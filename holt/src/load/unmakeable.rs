@@ -12,6 +12,11 @@
 //! `mkfs.vfat -I` puts in a FAT on the whole disk, and for an ISO image
 //! written to a disk: sfdisk and `write-table` refuse it.
 //!
+//! On the other systems an extended partition: `write-table` makes none.
+//! Nor a partition past the target's end, as a disk copied to a smaller one
+//! has (`misfit`).  The plan refuses these two only where this run writes
+//! the table; one that is on the target already stays.
+//!
 //! And a volume group with a PV on no device of the dump (`lost_pvs`), as
 //! one is on a disk that keeps an older GPT: assemble would stop at its
 //! pvcreate.
@@ -19,7 +24,10 @@
 use super::codes::{Problem, ProblemCode};
 use super::commands::Builder;
 use super::layout::Layout;
+use super::writetable;
 use crate::json::Value;
+use crate::other::Family;
+use crate::report::human;
 
 fn s<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
@@ -31,6 +39,26 @@ fn arr<'a>(v: &'a Value, path: &[&str]) -> &'a [Value] {
 
 /// Why load can't make the table of the disk D of V, if it can't.
 pub(crate) fn why(v: &Value, d: &Value) -> Option<String> {
+    never(v, d).or_else(|| extended(v, d))
+}
+
+/// `why`, for an extended partition on a disk of another system.
+fn extended(v: &Value, d: &Value) -> Option<String> {
+    Family::of_layout(v).filter(|_| !crate::rawpart::unmapped_kind(d))?;
+    let is = |p: &Value, k: &str| p.get(k).and_then(Value::as_bool) == Some(true);
+    let mut parts = arr(d, &["partitions"]).iter();
+    let p = parts.find(|p| is(p, "extended") || is(p, "logical"))?;
+    Some(format!(
+        "its partition {} is an extended one, which load makes for Linux systems only",
+        s(p, "name").unwrap_or_default()
+    ))
+}
+
+/// What to do on the source about such a disk that the system needs.
+const NO_EXTENDED: &str = "move what its logical partitions hold to primary ones or to another disk, and delete the extended one";
+
+/// `why`, for the tables the plan refuses whatever this run does.
+fn never(v: &Value, d: &Value) -> Option<String> {
     let kind = d.at(&["partition_table", "type"]).and_then(Value::as_str)?;
     if crate::rawpart::unmapped_kind(d) || crate::wholedisk::marked_fat(d) {
         return None;
@@ -48,7 +76,7 @@ pub(crate) fn why(v: &Value, d: &Value) -> Option<String> {
     }
     (matches!(kind, "dos" | "mbr")
         && parts.is_empty()
-        && crate::other::Family::of_layout(v).is_none()
+        && Family::of_layout(v).is_none()
         && crate::wholedisk::code_sector(d).is_none())
     .then(|| {
         "its table in the dump is an MBR with no partition (a filesystem or RAID member on the whole disk, or a table that is damaged or wiped)".to_string()
@@ -78,22 +106,166 @@ fn clear_mbr(d: &Value) -> Option<String> {
     })
 }
 
+/// Why `write-table` can't put the table of the disk D of V on a disk of
+/// SIZE bytes, for another reason than `why`, and what to do then.
+fn misfit(v: &Value, d: &Value, size: u64) -> Option<(String, String)> {
+    Family::of_layout(v).filter(|_| !crate::rawpart::unmapped_kind(d))?;
+    let kind = d.at(&["partition_table", "type"]).and_then(Value::as_str);
+    kind.filter(|k| matches!(*k, "gpt" | "dos" | "mbr"))?;
+    let e = writetable::check(d, size).err()?;
+    let end = |p: &Value| {
+        let start = p.get_u64_lenient("start_lba")?;
+        let end = start.checked_add(p.get_u64_lenient("sectors")?)?;
+        end.checked_mul(writetable::sector_size(d))
+    };
+    let parts = arr(d, &["partitions"]);
+    let last = parts.iter().filter_map(end).max().unwrap_or(0);
+    // (A GPT's backup, after the last partition, takes less than 1 MiB.)
+    let mut sizes = [last, last.saturating_add(1 << 20)].into_iter();
+    let fits = |n: &u64| *n > size && writetable::check(d, *n).is_ok();
+    let Some(n) = sizes.find(fits) else {
+        return Some((
+            e,
+            "correct that table on the source, then dump and back up again".to_string(),
+        ));
+    };
+    let past: Vec<&str> = parts
+        .iter()
+        .filter(|p| end(p).is_some_and(|end| end > size))
+        .filter_map(|p| s(p, "name"))
+        .collect();
+    let why = if past.is_empty() {
+        e
+    } else {
+        format!(
+            "its partitions go past the end of a disk of {} ({})",
+            human(size),
+            past.join(", ")
+        )
+    };
+    Some((
+        why,
+        format!(
+            "use a disk of at least {} ({n} bytes), or correct that table on the source (delete what is past its disk's end, if nothing needs it), then dump and back up again",
+            human(n)
+        ),
+    ))
+}
+
+/// The name of a device, without its /dev/, that E of a dump's list was given
+/// (NAME).  HAMMER2's may come without one (da1s1d@USR).
+fn given<'a>(e: &'a Value, name: &str) -> Option<&'a str> {
+    let x = s(e, name)?;
+    let hammer2 = s(e, "fstype").or_else(|| s(e, "type")) == Some("hammer2");
+    x.strip_prefix("/dev/").or(hammer2.then_some(x))
+}
+
+/// Whether E, of a list of L's, is on L's disk N: by its device in the dump
+/// (DEV), or, on another system, by the name it was given (NAME).  FreeBSD's
+/// dump has no device for a partition of a slice's bsdlabel (/dev/ada1s1a),
+/// nor for an alias: its nda0 is nvd0 too, and sdda0 mmcsd0.
+fn is_on(l: &Layout, e: &Value, dev: &str, name: &str, n: &str) -> bool {
+    let d = s(e, dev);
+    if d.is_some_and(|d| l.on_disks(d, &[n.to_string()], 0)) {
+        return true;
+    }
+    let mut aliases = [("nda", "nvd"), ("sdda", "mmcsd")].into_iter();
+    let alias = aliases.find_map(|(x, y)| Some(format!("{y}{}", n.strip_prefix(x)?)));
+    let rest = d.or_else(|| given(e, name)).and_then(|d| {
+        d.strip_prefix(n)
+            .or_else(|| d.strip_prefix(alias.as_deref()?))
+    });
+    Family::of_layout(&l.v).is_some()
+        && rest.is_some_and(|r| r.starts_with(|c: char| !c.is_ascii_digit()))
+}
+
+/// The lists of what is mounted, or is by fstab, and their fields for the
+/// device, for its name there and for the path.
+const MOUNTS: [(&str, &str, &str, &str); 3] = [
+    ("mounts", "device", "source", "target"),
+    ("backup_sources", "device", "source", "path"),
+    ("fstab", "resolves_to", "spec", "file"),
+];
+
 /// Where V's disk N, or a partition of it, was mounted or is by fstab.
 fn mounted(l: &Layout, n: &str) -> Vec<String> {
-    let one = [n.to_string()];
     let mut out: Vec<String> = Vec::new();
-    for (list, dev, at) in [
-        ("mounts", "device", "target"),
-        ("backup_sources", "device", "path"),
-        ("fstab", "resolves_to", "file"),
-    ] {
+    for (list, dev, name, at) in MOUNTS {
         for e in l.arr(&["storage", list]) {
-            let on = s(e, dev).is_some_and(|d| l.on_disks(d, &one, 0));
+            let on = is_on(l, e, dev, name, n);
             if let Some(p) = s(e, at).filter(|p| on && p.starts_with('/')) {
                 if !out.iter().any(|x| x == p) {
                     out.push(p.to_string());
                 }
             }
+        }
+    }
+    out
+}
+
+/// The driver of the device N (`given`), up to the unit's number: da5s1a's
+/// is da.  Of a label or a volume in a directory it's ufs/usr, mirror/gm.
+fn driver(n: &str) -> &str {
+    n.split(|c: char| c.is_ascii_digit()).next().unwrap_or(n)
+}
+
+/// Whether the device N (`given`) of FAM's system, which its dump has on none
+/// of its disks, is on none: a FUSE filesystem's, a CD or floppy drive, a
+/// memory disk, a ZFS volume (on its pool's disks), or a disk or partition by
+/// its plain name, for the dump has every disk that was attached.  Not
+/// NetBSD's dk7: a wedge may be on a raid.
+fn is_elsewhere(fam: Family, n: &str) -> bool {
+    let drives: &[&str] = match fam {
+        Family::FreeBsd => &[
+            "ada", "da", "nda", "nvd", "vtbd", "xbd", "mmcsd", "sdda", "aacd", "amrd", "idad",
+            "ipsd", "mfid", "mfisyspd", "mlxd", "twed", "cd", "fd", "md",
+        ],
+        Family::DragonFly => &[
+            "ad", "da", "nvme", "vbd", "vkd", "mmcsd", "aacd", "amrd", "idad", "ipsd", "mfid",
+            "mlxd", "twed", "acd", "cd", "fd", "md",
+        ],
+        Family::NetBsd => &["wd", "sd", "ld", "xbd", "cd", "fd", "md"],
+        Family::OpenBsd => &["sd", "wd", "cd", "fd", "rd"],
+        _ => &[],
+    };
+    drives.contains(&driver(n))
+        || matches!(driver(n), "fuse" | "puffs")
+        || n.starts_with("zvol/")
+        || n.starts_with("ramdisk/")
+}
+
+/// What another system has mounted, or has by fstab, from a device that L's
+/// dump has on none of its disks, but that may be on any: the path, and why.
+/// FreeBSD's label or id of a partition in a slice's bsdlabel, a volume
+/// (gmirror, NetBSD's raid), or an image file's device.
+fn unplaced(l: &Layout) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Some(fam) = Family::of_layout(&l.v) else {
+        return out;
+    };
+    for (list, dev, name, at) in MOUNTS {
+        for e in l
+            .arr(&["storage", list])
+            .iter()
+            .filter(|e| s(e, dev).is_none())
+        {
+            let (Some(p), Some(x)) = (s(e, at), s(e, name)) else {
+                continue;
+            };
+            let n = given(e, name);
+            let id = x.starts_with("NAME=") || crate::other::softraid::duid_node(x).is_some();
+            if (n.is_none() && !id)
+                || n.is_some_and(|n| is_elsewhere(fam, n))
+                || l.disks.iter().any(|d| is_on(l, e, dev, name, &d.name))
+            {
+                continue;
+            }
+            let why = if matches!(n.map(driver), Some("vnd" | "vn" | "lofi/")) {
+                format!("{x} is an image file's device, and that file may be there")
+            } else {
+                format!("{x}, which the dump has on no disk")
+            };
+            out.push((p.to_string(), why));
         }
     }
     out
@@ -123,8 +295,27 @@ fn needed(l: &Layout, n: &str) -> Option<String> {
             s(vg, "name").unwrap_or_default()
         ));
     }
+    let mut volumes = l.arr(&["storage", "softraid_volumes"]).iter();
+    if let Some(x) = volumes.find(|x| {
+        let chunks = arr(x, &["softraid", "chunks"]).iter();
+        let mut under = chunks.chain(x.at(&["softraid", "key_disk"]));
+        under.any(|c| c.as_str().is_some_and(|c| l.on_disks(c, &one, 0)))
+    }) {
+        return Some(format!(
+            "the softraid volume {} is on it",
+            s(x, "name").unwrap_or_default()
+        ));
+    }
     let disk = l.disk(n)?;
-    let mut contents = std::iter::once(&disk.content).chain(disk.parts.iter().map(|p| &p.content));
+    // (On a disklabel's partition or in GELI too.)
+    let names = std::iter::once(&disk.name).chain(disk.parts.iter().map(|p| &p.name));
+    let label = l
+        .device(n)
+        .map_or(&[][..], |d| arr(d, &["label_partitions"]));
+    let mut contents = std::iter::once(&disk.content)
+        .chain(disk.parts.iter().map(|p| &p.content))
+        .chain(names.filter_map(|p| l.device(p)?.at(&["geli", "content"])))
+        .chain(label.iter().filter_map(|p| p.get("content")));
     if contents.any(|c| s(c, "type") == Some("zfs_member")) {
         return Some("a ZFS pool's vdev is on it".to_string());
     }
@@ -140,10 +331,16 @@ fn needed(l: &Layout, n: &str) -> Option<String> {
     if let Some(p) = mounted(l, n).iter().find(system) {
         return Some(format!("the system's {p} is on it"));
     }
+    if let Some((p, why)) = unplaced(l).iter().find(|(p, _)| system(&p)) {
+        return Some(format!("the system's {p} may be on it ({why})"));
+    }
+    let other = Family::of_layout(&l.v).is_some();
     let boots = |d: &Value| {
         d.at(&["boot_code", "kind"])
             .and_then(Value::as_str)
-            .is_some_and(|k| matches!(k, "grub2" | "grub-legacy" | "syslinux" | "lilo"))
+            .is_some_and(|k| {
+                matches!(k, "grub2" | "grub-legacy" | "syslinux" | "lilo") || other && k != "none"
+            })
     };
     let disks = l.arr(&["storage", "disks"]);
     let has = |d: &&Value| boots(d);
@@ -170,19 +367,22 @@ pub(crate) fn leave_out(l: &Layout, n: &str) -> Option<Result<String, String>> {
             at.join(", ")
         );
     }
-    let swap = [("swaps", "device"), ("fstab", "resolves_to")]
-        .into_iter()
-        .any(|(k, dev)| {
-            l.arr(&["storage", k]).iter().any(|e| {
-                (k == "swaps" || s(e, "type") == Some("swap"))
-                    && s(e, dev).is_some_and(|d| l.on_disks(d, &[n.to_string()], 0))
-            })
-        });
+    let swap = [
+        ("swaps", "device", "file"),
+        ("fstab", "resolves_to", "spec"),
+    ]
+    .into_iter()
+    .any(|(k, dev, name)| {
+        l.arr(&["storage", k])
+            .iter()
+            .any(|e| (k == "swaps" || s(e, "type") == Some("swap")) && is_on(l, e, dev, name, n))
+    });
     if swap {
         said += "; it was swap";
     }
+    let opt = Family::of_layout(&l.v).map_or("nofail", |_| "noauto");
     Some(Ok(format!(
-        "{said}; the restored fstab's lines for it stay, if it has any: take them out, or give them nofail, before booting without that disk"
+        "{said}; the restored fstab's lines for it stay, if it has any: take them out, or give them {opt}, before booting without that disk"
     )))
 }
 
@@ -368,7 +568,18 @@ pub(crate) fn dump_warnings(v: &Value) -> Vec<String> {
     arr(v, &["storage", "disks"])
         .iter()
         .filter_map(|d| {
-            let (n, why) = (s(d, "name")?, why(v, d)?);
+            let n = s(d, "name")?;
+            let Some(why) = never(v, d) else {
+                let Some(why) = extended(v, d) else {
+                    let (why, way) = misfit(v, d, d.get_u64_lenient("size_bytes")?)?;
+                    return Some(format!(
+                        "{n}: {why}: bko-holt load can't write that table on a disk of the same size, and refuses this layout there; {way}"
+                    ));
+                };
+                return Some(format!(
+                    "{n}: {why}: bko-holt load refuses this layout, unless the system needs nothing on that disk and load is run by hand and told to leave it out (--leave-out-disk {n}); {NO_EXTENDED}, then dump and back up again"
+                ));
+            };
             if let Some(clear) = clear_mbr(d) {
                 return Some(format!(
                     "{n}: {why}: bko-holt load can't make such a table again, and refuses this layout; {clear}, then dump and back up again"
@@ -420,11 +631,71 @@ impl Builder<'_> {
         true
     }
 
+    /// The plan's problem where this run writes the table of the disk D,
+    /// named N, on a target that `misfit` says can't have it.  (A target
+    /// smaller than the source is `target_too_small`.)
+    fn misfit_problem(&mut self, d: &Value, n: &str) {
+        let m = self.names.mapping;
+        let size = m.target_bytes.iter().find(|(src, _)| src == n);
+        let source = d.get_u64_lenient("size_bytes").unwrap_or(0);
+        let Some((_, size)) = size.filter(|(_, b)| m.partition_runs && *b >= source) else {
+            return;
+        };
+        if let Some((why, way)) = misfit(&self.layout.v, d, *size) {
+            let to = m.target_of(n).unwrap_or_default();
+            self.coded(
+                Problem::new(
+                    ProblemCode::Unsupported,
+                    format!(
+                        "{n} -> /dev/{to}: {why}: load can't write the source's partition table there, and the restore would stop there with the disks wiped; {way}"
+                    ),
+                )
+                .with("disk", n),
+            );
+        }
+    }
+
+    /// What to do where a step needs a partition of the disk N that isn't in
+    /// the target's table, which this run leaves as it is: what it takes to
+    /// have load write N's there, if it can, and what that loses.
+    pub(crate) fn way_to_table(&self, n: &str) -> String {
+        let (v, m) = (&self.layout.v, self.names.mapping);
+        let size = m.target_bytes.iter().find(|(src, _)| src == n);
+        let d = self.layout.device(n);
+        if d.is_some_and(|d| extended(v, d).is_some()) {
+            return format!("{NO_EXTENDED}, then dump and back up again");
+        }
+        let unfit = d.zip(size).and_then(|(d, (_, size))| misfit(v, d, *size));
+        unfit.map_or_else(
+            || {
+                let to = m.target_of(n).unwrap_or_default();
+                format!("a run from the partition stage on with --erase /dev/{to} would make it anew, and lose what is on that disk now")
+            },
+            |(_, way)| way,
+        )
+    }
+
     /// The plan's problem for each disk whose table load can't make.
     pub(crate) fn unmakeable_problems(&mut self) {
+        let (v, m) = (&self.layout.v, self.names.mapping);
         for d in self.layout.arr(&["storage", "disks"]) {
-            let (Some(n), Some(why)) = (s(d, "name"), why(&self.layout.v, d)) else {
-                continue;
+            let Some(n) = s(d, "name") else { continue };
+            // (An extended partition on a table this run doesn't write stays;
+            // Haiku's / in one other/haiku.rs has refused.)
+            let said =
+                |p: &Problem| p.code == ProblemCode::Unsupported && p.str_field("disk") == Some(n);
+            let written = m.partition_runs || m.target_of(n).is_none();
+            let (why, anew) = match (never(v, d), extended(v, d)) {
+                (Some(why), _) => (
+                    why,
+                    "make that anew on a partition, or on a disk with no table",
+                ),
+                (None, Some(why)) if written && !m.problems.iter().any(said) => (why, NO_EXTENDED),
+                (None, None) => {
+                    self.misfit_problem(d, n);
+                    continue;
+                }
+                _ => continue,
             };
             let own = super::steamos::of(&self.layout.v).is_some()
                 || super::unbacked::own_tree(&self.layout.v).is_some();
@@ -434,9 +705,9 @@ impl Builder<'_> {
                     "{need}, so it can't be left out: {}, then dump and back up again",
                     clear_mbr(d).unwrap_or_default()
                 ),
-                Some(Err(need)) if !own => format!(
-                    "{need}, so it can't be left out: make that anew on a partition, or on a disk with no table, then dump and back up again"
-                ),
+                Some(Err(need)) if !own => {
+                    format!("{need}, so it can't be left out: {anew}, then dump and back up again")
+                }
                 _ => {
                     let at = mounted(self.layout, n);
                     let but = if at.is_empty() {

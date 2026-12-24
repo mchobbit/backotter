@@ -422,7 +422,9 @@ fn authority(a: &str) -> Login {
         user: user
             .filter(|u| named(u) && *u != HIDDEN)
             .map(str::to_string),
-        host: Some(host).filter(|h| named(h)).map(str::to_string),
+        host: Some(host)
+            .filter(|h| named(h) && *h != HIDDEN)
+            .map(str::to_string),
         ..Login::default()
     }
 }

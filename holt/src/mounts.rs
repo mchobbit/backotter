@@ -390,10 +390,25 @@ pub struct FstabEntry {
     pub passno: u32,
 }
 
+/// A mount point as the kernel names it (mountinfo): what is mounted at
+/// `/home/`, `//home` or `/./home` is at /home.  What isn't a path (`none`)
+/// stays, and so does a `..`.
+pub fn mount_point(path: &str) -> String {
+    if !path.starts_with('/') {
+        return path.to_string();
+    }
+    let names: Vec<&str> = path
+        .split('/')
+        .filter(|c| !matches!(*c, "" | "."))
+        .collect();
+    format!("/{}", names.join("/"))
+}
+
 /// fstab(5): six white-space-separated fields, the last two optional.
 /// White space is ASCII's, as for libmount and getmntent (spaces and tabs;
 /// a CR is taken too): a no-break or ideographic space is a character of
-/// the label or mount point it is in (audit r2names-1).
+/// the label or mount point it is in (audit r2names-1).  The mount point is
+/// the kernel's (`mount_point`), however the line writes it.
 pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
     let mut out = Vec::new();
     for line in text.lines() {
@@ -407,7 +422,7 @@ pub fn parse_fstab(text: &str) -> Vec<FstabEntry> {
         }
         out.push(FstabEntry {
             spec: unescape(f[0]),
-            file: unescape(f[1]),
+            file: mount_point(&unescape(f[1])),
             vfstype: f[2].to_string(),
             options: f.get(3).unwrap_or(&"defaults").to_string(),
             freq: f.get(4).and_then(|x| x.parse().ok()).unwrap_or(0),
@@ -1092,6 +1107,22 @@ short line
             [
                 ("LABEL=Mes\u{a0}photos", "/data", "ext4"),
                 ("UUID=x", "/mnt/a\u{3000}b", "ext4"),
+            ]
+        );
+    }
+
+    /// QA 24: the kernel has a mount at `/home/` or `//home` at /home, and so
+    /// has everything that is compared with fstab's.
+    #[test]
+    fn fstab_mount_points_are_the_kernels() {
+        let f = parse_fstab(
+            "a / ext4\nb // ext4\nc /home/ ext4\nd //home ext4\ne /./home/. ext4\nf /a//b\\040c/ ext4\ng /a/../b/ ext4\nh none swap\ni swap/ swap\n",
+        );
+        let got: Vec<&str> = f.iter().map(|e| e.file.as_str()).collect();
+        assert_eq!(
+            got,
+            [
+                "/", "/", "/home", "/home", "/home", "/a/b c", "/a/../b", "none", "swap/"
             ]
         );
     }

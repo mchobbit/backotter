@@ -1,30 +1,28 @@
  BackOtter rescue                                                        Restore
                                                                                 
                                                                                 
-                                                                                
-                                                                                
-  ┌─────────────────── One part of the restore has ended ────────────────────┐  
+  ┌─────────────────── debian13-stack isn't restored yet ────────────────────┐  
   │                                                                          │  
-  │ [x] Copy your files back: done in 0 s                                    │  
+  │   [x] Make partitions           [x] Set up encryption                    │  
+  │   [-] Make filesystems          [ ] Ready the filesystems                │  
+  │   [x] Copy your files back      [ ] Make it bootable                     │  
+  │   [ ] Finish                                                             │  
   │                                                                          │  
-  │ It went well, but more of the restore of debian13-stack comes after it.  │  
+  │ That was one step of the restore, and not the last.  The bko-rescue that │  
+  │ ran it is gone, so nothing starts the rest.  Don't restart yet:          │  
+  │ debian13-stack may not start from these disks.                           │  
   │                                                                          │  
-  │ The bko-rescue that started it is still open, on another console: the    │  
-  │ rest is for that one to do, and its screen says how the restore ends.    │  
-  │ Look again follows its next part here.  Go on goes to the first screen,  │  
-  │ once no part of it runs.                                                 │  
+  │ Go on leads to the first screen.  Choose this machine, the same backup   │  
+  │ and the same disks there: bko-rescue finds the restore begun here, and   │  
+  │ offers to go on with it.                                                 │  
   │                                                                          │  
-  │                 < Look again >    < Go on >    < Shell >                 │  
+  │                          < Go on >    < Shell >                          │  
   └──────────────────────────────────────────────────────────────────────────┘  
-                                                                                
-                                                                                
                                                                                 
                                                                                 
                                                                                 
  Tab: buttons | Enter: press | s: shell                                         
 
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -39,11 +37,13 @@ bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
-bbddddddddddddddddddDDDDDDDDDDDDDDddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
+bbdddddddddddddddddddddddddddDDDDDDDDDddddddddddddddddddddddddddddddddddddddddsb
 bbddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddsb
 bbbssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
@@ -55,23 +55,23 @@ s 0;40
  BackOtter rescue                                                        Restore
                                                                                 
                                                                                 
-                                                                                
-                                                                                
-  +------------------- One part of the restore has ended --------------------+  
+  +------------------- debian13-stack isn't restored yet --------------------+  
   |                                                                          |  
-  | [x] Copy your files back: done in 0 s                                    |  
+  |   [x] Make partitions           [x] Set up encryption                    |  
+  |   [-] Make filesystems          [ ] Ready the filesystems                |  
+  |   [x] Copy your files back      [ ] Make it bootable                     |  
+  |   [ ] Finish                                                             |  
   |                                                                          |  
-  | It went well, but more of the restore of debian13-stack comes after it.  |  
+  | That was one step of the restore, and not the last.  The bko-rescue that |  
+  | ran it is gone, so nothing starts the rest.  Don't restart yet:          |  
+  | debian13-stack may not start from these disks.                           |  
   |                                                                          |  
-  | The bko-rescue that started it is still open, on another console: the    |  
-  | rest is for that one to do, and its screen says how the restore ends.    |  
-  | Look again follows its next part here.  Go on goes to the first screen,  |  
-  | once no part of it runs.                                                 |  
+  | Go on leads to the first screen.  Choose this machine, the same backup   |  
+  | and the same disks there: bko-rescue finds the restore begun here, and   |  
+  | offers to go on with it.                                                 |  
   |                                                                          |  
-  |                 < Look again >    < Go on >    < Shell >                 |  
+  |                          < Go on >    < Shell >                          |  
   +--------------------------------------------------------------------------+  
-                                                                                
-                                                                                
                                                                                 
                                                                                 
                                                                                 

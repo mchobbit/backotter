@@ -410,7 +410,12 @@ hand, then `--only boot`.
   from one image, a cloned partition or disk), are one entry each, and
   `load` refuses two of them: dump again with `--exclude-disk` naming a
   clone's disk, or give one a new fsid on the source (`btrfstune -u`) and
-  dump again.  Clones over LUKS, LVM or md still show as one entry.
+  dump again.  Clones over LUKS, LVM or md still show as one entry.  One
+  built on seed devices (`btrfstune -S 1`, then `btrfs device add`) says
+  which in `seeds`, and so does a warning; the seed keeps an entry of its
+  own, as it has its own UUID.  `load` doesn't make that again: it stops
+  before it wipes anything, unless `--accept-empty SEEDDEV` leaves the
+  seed's device empty and puts all the files on the other.
   What a `btrfs` query couldn't read is said in `warnings` and marked:
   `readonly` null, `compression_unread` true on the subvolume or
   `top_level`, `default_subvolume` null on a mounted filesystem,
@@ -420,7 +425,8 @@ hand, then `--only boot`.
   subvolumes its mounts and fstab name.
 - `storage.xfs_external_logs`: which device holds each XFS external log.
 - `storage.mounts`, `swaps`, `fstab`, `crypttab`, `mdadm_conf`, each entry
-  resolved to the device it names.  Each mount has `size_bytes`,
+  resolved to the device it names.  An fstab line's mount point is as the
+  kernel names it (`/home/` and `//home` are `/home`).  Each mount has `size_bytes`,
   `used_bytes` and `available_bytes` on every platform (statvfs on Linux,
   `df -Pk` on the BSDs and illumos, `df MOUNT` on Haiku; RT10m), but a
   kernel's, memory's, the automounter's (autofs) or a nullfs, null or
@@ -783,19 +789,25 @@ they fail.
 It's redacted unless `--no-redact` (`src/redact.rs`).  Every hostname,
 machine-id, UUID and GUID (ZFS's too), serial number and WWID, label, user
 name (from /home, /run/media and Ubuntu's USERDATA datasets), key-file path,
-MAC address, e-mail and IP address, MBR disk signature, hostid, repository and
-password-file path, and the server and login name in a network mount, a URL,
-`USER@HOST:/PATH`, a network root or a restic or ssh message
-(`src/redact/shapes.rs`) gets a pseudonym, the same one in every form it
-takes: upper and lower case, with and without dashes, md's colon form,
+MAC address, e-mail and IP address, MBR disk signature, hostid, repository
+(its server, with the names in its certificate, its login name and folder
+too), password-file and ssh-key path, and the server and login name in a
+network mount, a URL, `USER@HOST:/PATH`, a network root or a restic or ssh
+message (`src/redact/shapes.rs`) gets a pseudonym, the same one in every form
+it takes: upper and lower case, with and without dashes, md's colon form,
 device-mapper's doubled dashes, GPT's mixed-endian bytes inside EFI load
 options and boot code.  Sizes, offsets, feature flags, partition and
 filesystem types, kernel device names, models, pool, VG and LV names and the
 topology stay, and so do names that identify no one (installers' default
-hostnames, labels such as EFI or swap0); the command prints both lists.  It
-then searches the finished text, whatever it learned, and names on the
-terminal, not in the file, what still looks like an e-mail or IP address.
-Compressed parts of boot code (GRUB's core.img) are left as they are.
+hostnames, labels such as EFI or swap0); the command prints both lists.  A
+repository's name that is one of the report's own words too (a login
+`restic`, a folder `partitions`) stays where it is that word.  A repository's
+password is `REDACTED` wherever the report has it, or a part of it, and in
+the `command:` line so is what may be one (the value of a flag `load` doesn't
+know), `--no-redact` or not.  It then searches the finished text, whatever it
+learned, and names on the terminal, not in the file, what still looks like an
+e-mail or IP address.  Compressed parts of boot code (GRUB's core.img) are
+left as they are.
 
 The plan in the report is the redacted layout's own, checked against the
 original's: mapped back through the pseudonyms it must be the same, byte for
@@ -908,7 +920,8 @@ cargo test
   every `*.json`).
 - `tests/root_stack.rs` (ignored by default): builds md RAID1 + LUKS2 + LVM
   + ext4/XFS and a ZFS mirror on loop devices and checks the dump against
-  mdadm, cryptsetup, lvs and zpool.  It changes the running system, so it
+  mdadm, cryptsetup, lvs and zpool; and that `dump --disk` of a disk in use
+  has what was last written to its ESP.  It changes the running system, so it
   runs as root in a throwaway guest: GateTest2's layer gate:holt-root does
   that (`testvm/test2/gate/holt-root.sh`).  By hand, a `vm-run --snapshot
   --memory 3072` of testvm's debian13-zfs, with the test binary and
@@ -948,6 +961,7 @@ filesystem).  The root-only ones, for a throwaway guest (`--ignored
 | test | needs, beside mount, losetup and udevadm |
 |---|---|
 | `md_luks_lvm_stack` (`tests/root_stack.rs`) | sfdisk, mdadm, cryptsetup, lvm2, dosfstools, e2fsprogs, xfsprogs; md, dm-crypt; 2 GiB in /var/tmp (sparse) |
+| `offline_dump_past_the_disks_cache` (`tests/root_stack.rs`) | sfdisk, dosfstools, e2fsprogs, unshare, blockdev; 64 MiB in `$TMPDIR` (sparse); its last part a kernel that makes loop devices of 16 KiB blocks |
 | `zfs_mirror_pool` (`tests/root_stack.rs`) | zfsutils-linux and the zfs module; 1 GiB in /var/tmp (sparse) |
 | `mdsb::tests::superblock_read_past_the_cache` | nothing more |
 | `ovlorigin::tests::decodes_on_the_lower` | `$TMPDIR` on a filesystem with file handles (ext4, btrfs, XFS) |

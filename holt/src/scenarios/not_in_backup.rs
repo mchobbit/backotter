@@ -5913,6 +5913,35 @@ fn another_systems_esp_is_said_to_come_back_empty() {
     }
 }
 
+/// Another system's ESP that fstab has at /boot, unmounted: the dump says it once,
+/// as any partition beside the tree, and not that it has no ESP or that mounting
+/// this one helps.
+#[test]
+fn another_systems_esp_at_boot_is_said_once_by_the_dump() {
+    let mut n = 0;
+    for (os, disk, t) in that_take_extra() {
+        let fs = fat_with(&[file("a.txt", "mine")]);
+        let dev = extra_of(&t, disk, None, [crate::parttable::ESP, "vfat"], &fs);
+        let fstab = std::fs::read_to_string(t.p("/etc/fstab")).unwrap_or_default();
+        let own = |l: &&str| l.split_whitespace().nth(1) != Some("/boot");
+        let fstab: Vec<&str> = fstab.lines().filter(own).collect();
+        for (at, ty) in [("/boot", "vfat"), ("/boot/", "auto")] {
+            let line = format!("/dev/{dev} {at} {ty} noauto 0 2");
+            t.file("/etc/fstab", format!("{}\n{line}\n", fstab.join("\n")));
+            let v = dump_of_os(os, &t);
+            let warnings = v.arr_at(&["warnings"]).iter().filter_map(Value::as_str);
+            let its = |w: &&str| w.contains(&dev) || w.contains("fstab mounts a vfat");
+            let w: Vec<&str> = warnings.filter(its).collect();
+            let starts = format!(
+                "{dev} holds vfat \"OLD\" that nothing had mounted (fstab's line for /boot, noauto): no backup of files has what is on it, and a restore makes it anew, empty; if another system starts from it, back it up another way (the backup of {os} is its own tree, "
+            );
+            assert!(w.len() == 1 && w[0].starts_with(&starts), "{os}: {w:#?}");
+            n += 1;
+        }
+    }
+    assert!(n > 0);
+}
+
 /// One that wasn't mounted is refused too, in words that don't say to mount it
 /// and back up again, and one that a share hid as the extra partition it is.  A data disk's is left out with its disk
 /// (`disk_not_in_backup`).  One mounted at a place of the tree's own was read

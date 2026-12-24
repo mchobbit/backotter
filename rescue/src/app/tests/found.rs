@@ -185,11 +185,11 @@ impl Sys for Scanning {
         self.0.pending_base()
     }
     fn sleep_ms(&mut self, _: u64) {}
-    fn start_load(&mut self, c: Cmd, how: sys::How, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
+    fn start_load(&mut self, c: Cmd, how: sys::How, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, sys::NotStarted> {
         self.0.start_load(c, how, e, s)
     }
-    fn attach(&mut self, pid: u32, e: &Path, s: &Path) -> Result<Box<dyn sys::Running>, String> {
-        self.0.attach(pid, e, s)
+    fn attach(&mut self, pid: Option<u32>, e: &Path, s: &Path, u: Option<&str>) -> Result<Box<dyn sys::Running>, String> {
+        self.0.attach(pid, e, s, u)
     }
     fn alive(&self, p: u32) -> bool {
         self.0.alive(p)

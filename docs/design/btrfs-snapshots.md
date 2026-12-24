@@ -107,7 +107,8 @@ time.
   The second case covers snapper's original root (`1/snapshot`, which has
   no parent) once a rollback has left it unmounted.  A subvolume nested
   inside a shared snapshot rules that snapshot out (it falls back to today's
-  handling, with a note).  So does any shared snapshot whose base can't be
+  handling, with a note), unless it is an unmounted one in a snapper slot
+  (`restore` step 4).  So does any shared snapshot whose base can't be
   found.
 - **Family**: the shared snapshots in one snapper `.snapshots` directory; for
   any other shared snapshot, those with the same origin (`parent_uuid`).
@@ -171,6 +172,14 @@ and VM images, which snapper's default configs leave out of `/`.
 - A mounted subvolume whose origin is a shared snapshot (the root after
   `snapper rollback`) is made as a plain subvolume.  The note says that it
   was a snapshot of `@/.snapshots/K/snapshot`, which is restored later.
+- A subvolume nested in one made as a snapshot: btrfs leaves an empty
+  directory in a snapshot wherever its origin has a subvolume nested, or
+  such a directory, at that moment, and nothing can be made in it.  The
+  plan keeps track of them (`Nesting`, `commands.rs`) and removes the one in
+  the way with `rmdir`, there or above, with the directories down to it.
+  Where the origin's was nested only later there is none, so nothing is
+  removed (QA 23).  One above or below the place of a shared snapshot goes
+  here too: the main restore makes the directories down to there.
 
 `restore`:
 1. Writes `RUN_DIR/restore.globs`: `!ALIAS` and `!ALIAS/**` per alias, and
@@ -185,13 +194,21 @@ and VM images, which snapper's default configs leave out of `/`.
 3. Mounts the top level (`subvolid=5`) with `noatime`, so that reading the
    existing trees doesn't dirty their inodes.
 4. For each shared snapshot, in source ID order, one step (a `sh -c`, shown
-   in full in the plan):
+   in full in the plan; one longer than an argument may be, 128 KiB on
+   Linux, is written to `RUN_DIR/restore.sh` by a step before it and run
+   from there: some 60 nested subvolumes with the long names Docker gives
+   its own are enough, or 1500 placeholders in step 5; `Cmd::sh`, QA 23):
    - If the main restore left its directory (so the backup has it):
      `rmdir`, then `btrfs subvolume snapshot TOP/BASE TOP/PATH`, then
      `rustic-bko … restore --numeric-id --exact --clone-from
      LIVE_BACKUP_PATH=TOP/LIVE SNAP:BACKUP_PATH TOP/PATH`.
    - If not: `btrfs subvolume create TOP/PATH`, empty as today, and a note
      at run time that the backup didn't have it.
+   - A subvolume nested in it (transactional-update's `/etc` in each slot)
+     is made in it before its restore, which fills both.  What the snapshot
+     has in that place goes first (`rm -rf`), and so does the empty
+     directory btrfs left above it, if there is one (`rmdir`, where the
+     inode is 2), as in `format` (QA 23).
    - First, placeholders up to the source's ID, when the next free ID is
      below it, so the ID comes out the same.  When the next free ID is
      already past it, the snapshot gets the next free ID, and the plan's

@@ -25,6 +25,9 @@ pub struct Here<'a> {
 /// udev's `ID_SERIAL`; once each.
 pub fn linux_serials(sys: &Sys, b: &crate::blockdev::BlockDev) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    if hidden_path(sys, &b.name) {
+        return out;
+    }
     for s in [
         b.serial.clone(),
         sys.read_trim(&format!("/sys/block/{}/serial", b.name)),
@@ -39,6 +42,13 @@ pub fn linux_serials(sys: &Sys, b: &crate::blockdev::BlockDev) -> Vec<String> {
         }
     }
     out
+}
+
+/// Whether the kernel hides whole disk NAME: one path to an `NVMe` namespace
+/// (nvme0c0n1), read and written through the disk it shows (nvme0n1), with
+/// no /dev node of its own.
+pub(crate) fn hidden_path(sys: &Sys, name: &str) -> bool {
+    sys.read_trim(&format!("/sys/block/{name}/hidden")).as_deref() == Some("1")
 }
 
 /// The disk NAME is a hardware partition of, when it is one of an eMMC's

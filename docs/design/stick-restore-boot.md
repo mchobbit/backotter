@@ -111,6 +111,9 @@ already do.
      line saying why: a half-restored disk won't boot.
    - A power cut leaves the disk unbootable. Running the restore again
      starts over from the partition stage.
+   - Over a restore from earlier in this boot that load won't go over
+     (another backup's, or one whose LUKS2 headers the backup kept),
+     `--only partition --commit` runs first.
 9. **The check (D8).** With the restored tree still mounted, it compares
    the tree with the snapshot: names, types, sizes, modes, owners and
    mtimes. That uses `rustic-bko diff` against the local path if its flags

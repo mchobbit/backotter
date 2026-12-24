@@ -507,7 +507,8 @@ impl App {
             }
         }
         let mut m = Menu::new(Chrome::ours(s::SCR_DISKS, s::DISKS_TITLE), o(&s::had_disks_choose(&host, p.disks.len())), items);
-        m.after = Clean::text(&after.join("\n"), cap::PROBLEM);
+        // Room for every disk's words, however many there are.
+        m.after = Clean::text(&after.join("\n"), cap::PROBLEM * (1 + p.candidates.len()));
         m.chrome.keys = Some(o(s::DISKS_KEYS));
         m.notice = self.disks_notice.take().map(|n| Clean::text(&n, cap::PROBLEM));
         // On the first old disk with nowhere to go, else on OK.
@@ -520,7 +521,7 @@ impl App {
         } else {
             m.buttons = vec![Button::other(s::BTN_THESE_ARE_RIGHT, Some('o'), B_DONE), Button::back(), Button::shell()];
             plain.push_str(&plain_after.join("\n"));
-            m.plain_text = Some(Clean::text(&plain, cap::PROBLEM * 4));
+            m.plain_text = Some(Clean::text(&plain, cap::PROBLEM * (4 + p.candidates.len())));
             m.plain_items = (0..p.disks.len()).map(|i| o(&s::change_where(i + 1))).collect();
         }
         // Inside Disks (a disk's list, its size screens, OK's plans and
@@ -626,7 +627,7 @@ impl App {
             after.push(format!("{:<15}{}, {}: {}", s::NOT_OFFERED, disk_name(c.model.as_deref(), &c.node), gb(c.size_bytes), refusal(&code, &t)));
         }
         if offered.is_empty() {
-            let m = Message::new(Chrome::ours(s::SCR_DISKS, &s::one_disk_title(i + 1, p.disks.len())), Clean::text(&format!("{text}\n\n{}\n\n{}", s::NO_CANDIDATES, after.join("\n")), cap::PROBLEM));
+            let m = Message::new(Chrome::ours(s::SCR_DISKS, &s::one_disk_title(i + 1, p.disks.len())), Clean::text(&format!("{text}\n\n{}\n\n{}", s::NO_CANDIDATES, after.join("\n")), cap::PROBLEM * (1 + p.candidates.len())));
             return match ui.message(&m) {
                 Answer::Ok(()) | Answer::Back => None,
                 a => Some(Go::of(a)),
@@ -634,7 +635,7 @@ impl App {
         }
         let current = pair.target.as_ref().and_then(|t| offered.iter().position(|c| c.node == t.node));
         let mut r = Radio::new(Chrome::ours(s::SCR_DISKS, &s::one_disk_title(i + 1, p.disks.len())), Clean::text(&text, cap::PROBLEM), items, Some(current.unwrap_or(0)));
-        r.after = Clean::text(&after.join("\n"), cap::PROBLEM);
+        r.after = Clean::text(&after.join("\n"), cap::PROBLEM * (1 + p.candidates.len()));
         r.blocked = blocked;
         r.plain_items = plain_items;
         r.chrome.keys = Some(o(s::ONE_DISK_KEYS));

@@ -487,8 +487,9 @@ fn base_os_release(sys: &Sys, base_snap: Option<&str>) -> Value {
 /// The MBR's boot code and the BIOS Boot partition's bytes (pc-boot.img and
 /// pc-core.img, installed by the gadget), for load to write back where they
 /// were: the restored table puts every partition where it was, so core.img's
-/// block list still points at itself.  Err: they couldn't be read whole, and
-/// why (`boot_areas_error`, which load/bootarea.rs warns of and refuses).
+/// block list still points at itself.  The partition is read as it is now
+/// (`Sys::open_part`).  Err: they couldn't be read whole, and why
+/// (`boot_areas_error`, which load/bootarea.rs warns of and refuses).
 fn boot_areas(sys: &Sys, disk: &Value) -> Result<Value, String> {
     let name = disk.get("name").and_then(Value::as_str).unwrap_or("");
     let path = disk
@@ -517,9 +518,15 @@ fn boot_areas(sys: &Sys, disk: &Value) -> Result<Value, String> {
     let bios_json = bios.map(|p| {
         let start = p.get("start_bytes").and_then(Value::as_u64).unwrap_or(0);
         let size = p.get("size_bytes").and_then(Value::as_u64).unwrap_or(0);
+        let node = Found::s(p, &["path"]).map_or_else(
+            || format!("/dev/{}", Found::s(p, &["name"]).unwrap_or("")),
+            str::to_string,
+        );
+        let part = sys.open_part(&node, &path, start);
+        let (inner, at) = part.as_ref().map_or((&src, start), |(f, at)| (f, *at));
         let img = crate::other::image_b64(&crate::bytes::OffsetSource {
-            inner: &src,
-            start,
+            inner,
+            start: at,
             len: size,
         })?;
         let bytes = crate::bytes::unbase64(&img).unwrap_or_default();

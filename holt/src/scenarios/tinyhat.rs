@@ -475,6 +475,23 @@ fn tinyhat_guest() {
     assert!(bs.iter().all(|b| s(b, &["note"]).starts_with("Tiny Hat: ")));
 }
 
+/// grubenv changed since another dump in this boot: the ESP is read
+/// through its own node, as it is now, not through the whole disk's, whose
+/// cache (vda here) the mounted partitions have kept from that dump.
+#[test]
+fn tinyhat_live_reads_the_esp_as_it_is_now() {
+    let t = live_tree(&Th::default());
+    let mut now = esp();
+    let at = now.windows(5).position(|w| w == b"ttyS0").unwrap();
+    now[at + 4] = b'1';
+    t.file("/dev/vda1", now);
+    let v = super::run(&t, true, runner("/dev/vda2", "/dev/vda3"));
+    assert_eq!(
+        s(th(&v), &["grubenv", "th_cmdline"]),
+        "console=ttyS1,115200"
+    );
+}
+
 /// Each refusal the live dump makes (docs/design/tinyhat.md, "dump"), by
 /// its code, and the dump (lib's check) refused with it.
 #[test]

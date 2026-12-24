@@ -87,15 +87,13 @@ impl Listing {
     }
 }
 
-/// The archiver's listing of `/.bko-holt` in the snapshot, as JSON with
-/// sizes (with LONG, which restic does without): its arguments.
-fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
-    let dir = crate::luksfetch::BKO_DIR;
+/// The archiver's arguments before its command's: its repository, REPO.
+pub(crate) fn repo_args(opts: &Options, repo: &str) -> Vec<String> {
     let restic = super::rawvol::is_restic(&opts.archiver);
     // rustic-bko's empty profile first (archprofile.rs).
     let mut a = super::archprofile::args(&opts.archiver);
     // An sftp repository: rustic-bko's opendal:sftp (crate::sftp; its
-    // variables in `check`'s run).
+    // variables: `repo_env`).
     let (repo, _) = crate::sftp::archiver_repo(&opts.archiver, repo, opts.ssh_key.as_deref());
     a.extend([
         if restic { "--repo" } else { "--repository" }.to_string(),
@@ -104,6 +102,23 @@ fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
     if let Some(p) = &opts.password_file {
         a.extend(["--password-file".to_string(), p.clone()]);
     }
+    a
+}
+
+/// The variables it runs with then: an sftp repository's, and the thread
+/// cap, as the restore's (archcap.rs).
+pub(crate) fn repo_env(opts: &Options, repo: &str) -> Vec<(String, String)> {
+    let mut env = crate::sftp::archiver_repo(&opts.archiver, repo, opts.ssh_key.as_deref()).1;
+    env.extend(super::archcap::env(opts.archiver_threads));
+    env
+}
+
+/// The archiver's listing of `/.bko-holt` in the snapshot, as JSON with
+/// sizes (with LONG, which restic does without): its arguments.
+fn ls_argv(opts: &Options, repo: &str, long: bool) -> Vec<String> {
+    let dir = crate::luksfetch::BKO_DIR;
+    let restic = super::rawvol::is_restic(&opts.archiver);
+    let mut a = repo_args(opts, repo);
     let (words, end): (&[&str], Vec<String>) = if restic {
         (
             &["ls", "--json", "--recursive"],
@@ -191,6 +206,15 @@ pub(crate) fn may_list(opts: &Options) -> bool {
     !opts.json || (opts.password_file.is_some() && !in_url)
 }
 
+/// Why a plan with OPTS asks the archiver nothing of REPO, where that has
+/// `REDACTED` for its password: report-bug plans a run by its record, and
+/// the server would get a wrong password.  A run that writes has REPO from
+/// its own command line.
+pub(crate) fn hidden(opts: &Options, repo: &str) -> Option<&'static str> {
+    (!opts.commit && crate::redact::address::is_hidden(repo))
+        .then_some("the repository's address here has REDACTED for its password")
+}
+
 /// The listing, or why the archiver didn't give one; listed once for CELL.
 pub(crate) type Listed = OnceCell<Result<Listing, String>>;
 
@@ -202,7 +226,8 @@ pub(crate) type Listed = OnceCell<Result<Listing, String>>;
 /// weren't looked for instead, with a CELL or without (--json, whose
 /// document and its text then say so as the text plan does; where the text
 /// plan lists but --json may not, they still differ: `may_list`); a run
-/// that writes asks, as its restore stage would.
+/// that writes asks, as its restore stage would.  A text plan whose address
+/// has its password `hidden` says the same, and doesn't ask.
 pub(crate) fn check(
     sys: &Sys,
     layout: &Layout,
@@ -225,18 +250,28 @@ pub(crate) fn check(
         && !PASSWORD_VARS
             .iter()
             .any(|v| std::env::var_os(v).is_some_and(|x| !x.is_empty()));
+    let unlooked = |why: &str| {
+        Note::new(
+            NoteCode::RawImagesUnchecked,
+            format!(
+                "the {} raw images this layout needs weren't looked for in the backup, as {why}; a run with --commit looks before it writes",
+                want.len()
+            ),
+        )
+    };
     if asks && !opts.commit {
-        notes.push(Note::new(NoteCode::RawImagesUnchecked, format!(
-            "the {} raw images this layout needs weren't looked for in the backup, as the archiver would ask for the password (give --password-file); a run with --commit looks before it writes",
-            want.len()
-        )));
+        notes.push(unlooked(
+            "the archiver would ask for the password (give --password-file)",
+        ));
         return None;
     }
     let cell = cell?;
+    if let Some(why) = hidden(opts, repo) {
+        notes.push(unlooked(why));
+        return None;
+    }
     let listed = cell.get_or_init(|| {
-        let mut env = crate::sftp::archiver_repo(&opts.archiver, repo, opts.ssh_key.as_deref()).1;
-        // The thread cap, as the restore's (archcap.rs).
-        env.extend(super::archcap::env(opts.archiver_threads));
+        let env = repo_env(opts, repo);
         let run = |long: bool| {
             let a = ls_argv(opts, repo, long);
             let args: Vec<&str> = a.iter().map(String::as_str).collect();

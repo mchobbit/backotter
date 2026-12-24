@@ -326,7 +326,10 @@ touches the terminal.
   - Esc: an ESC with nothing after it within the timeout (100 ms est.; RT3
     measures serial and IPMI-style lines, and serial may need longer).
   - Any other CSI or SS3 sequence is read to its final byte and dropped, at
-    most 32 bytes; anything longer is dropped and the decoder resets.
+    most 32 bytes; anything longer is dropped and the decoder resets.  The
+    Linux console's F1 to F5 (`ESC [ [ A-E`) are dropped whole; an `ESC [ [`
+    with anything else after it (a key of its own on some consoles) is
+    dropped alone.
   - Other control bytes are dropped.  Printable bytes, and whole UTF-8
     sequences, are characters.
 - The small key set is for moving around: arrows, Tab, Enter, Esc, Space,
@@ -554,9 +557,9 @@ Whiptail's set, with cursive's Dialog, SelectView and EditView as the model
 | Radio list | the menu's list with `(*)` and `( )`; Space selects | 80-120 |
 | Text box | one line, scrolls sideways when longer than the field, a length limit; typing and Backspace only (D9) | 100-150 |
 | Password box | the text box over a `Secret`, showing `*` per character (D8) | 60-80 |
-| Yes/no, message | wrapped text, `<Yes> <No>` or `<OK>` | 80-100 |
+| Yes/no, message | wrapped text that scrolls where it doesn't fit, `<Yes> <No>` or `<OK>` | 80-100 |
 | Gauge | the bar, the percentage in figures, a line of text, a timer | 60-80 |
-| Text view | scrolling text (the command plan, the log's end); arrows by line, Space by page, Backspace back a page | 120-160 |
+| Text view | scrolling text (the command plan, the log's end, a dialog's own text that doesn't fit); arrows by line, Space by page, Backspace back a page | 120-160 |
 | Focus and runner | Tab cycles body and buttons; Enter presses; Esc is Back; the poll loop with ticks and resizes | 100-150 |
 
 All of them draw into a canvas and take keys; none does I/O.  Each widget
@@ -633,10 +636,9 @@ screen: the type system says so.
     snapshot ("What the LUKS headers' fetch changed").
   - Removed when the program that reads it exits.  Load outlives the UI, so
     a restarted bko-rescue removes key files only once load's process is
-    gone, not at its own start; nor while the bko-rescue that wrote them
-    is there (`s-PID-N`, its session's directory), which may still have
-    stages to run.  When it can't tell whether load runs, it keeps them
-    and says so.
+    gone, and the bko-rescue that started it, which may still have runs to
+    start, not at its own start.  When it can't tell whether load runs, it
+    keeps them and says so.
   - Wiped sooner, at the restore's `keys_done` (holt-json.md's open
     question 25; approved 2026-12-10 by the user, built 2026-12-10): every
     committing run hands bko-holt the session's `password`,
@@ -646,9 +648,11 @@ screen: the type system says so.
     anything runs from the restored system whatever bko-rescue is doing
     then (the log view, Cancel?, or gone after Shell, Plain or Quit: review
     of 2026-12-10).  On reading `keys_done` bko-rescue wipes whatever of
-    them is left (and an attached earlier session's, once its bko-rescue
-    is gone: `sys::wipe_secrets`) and forgets them; that look comes only when the
-    progress screen ticks, so it is the second line, not the guarantee.  Try again and Install without an entry then pass none of
+    them is left (and a followed session's, once the bko-rescue that
+    started it is gone and has started no other run since:
+    `sys::wipe_secrets`) and forgets them; that look
+    comes only when the progress screen ticks, so it is the second line,
+    not the guarantee.  Try again and Install without an entry then pass none of
     them, nor `--repo` or `--snapshot`, and run only boot and close (and
     mount first, when status's Go on gives mount, boot, close: the tree
     unmounted after the failed boot stage, the copy complete; audit review
@@ -1996,7 +2000,9 @@ mount that refuses every mount).
     loader and OpenBSD's boot, else the console's layout where `native`
     is named; where none of these is given (`where` `none`, a builder
     bko-holt doesn't know, two prompts in different layouts, a dump
-    before RT10l) the Passphrases line says it isn't known.  `where`
+    before RT10l), or an older dump has US from Debian's initramfs.conf
+    alone (`guessed_us`, QA 29), the Passphrases line says it isn't
+    known.  `where`
     `system` (a container the running system opens after switch-root,
     since the review of RT10l) gives the console's map in its `xkb`.  Its screen has a <
     Back > so Esc is Back, as the mock's text says.  Since open question
@@ -2005,7 +2011,9 @@ mount that refuses every mount).
   - Resume (J14 interim): `status --json` with the map after Disks (a
     resume's passphrase is asked once) and again with the keys; shown
     when this session's records show work (`recorded`, `partitioned`,
-    `restore_started`); Go on only with `resume.go_on`.  Go on's run is
+    `restore_started`); Go on only with `resume.go_on`, and preselected
+    only when `marks.snapshot` is the chosen backup or it makes the file
+    systems anew.  Go on's run is
     `--only` status's `next`, no `--erase`; RT12's second part runs the
     rest stage by stage.
 - **Found, not fixed (for holt):** `load --only plan --json` reports
@@ -2040,7 +2048,8 @@ mount that refuses every mount).
   - Back inside Disks (the start-up keyboard offer, a key it can't ask,
     a failed plan or status) is the overview, not Snapshot; Review's "Go
     back and change it" is Disks (`Go::BackTo`), a key's problem the
-    passphrases, `remake_after_restore` the Resume choice.
+    passphrases, `remake_after_restore` and `other_snapshot` the Resume
+    choice.
   - Review blocks (and says why) a target the plan writes that isn't
     among its candidates, and a plan with nothing to confirm.
   - No Advanced once a shrink or grow is agreed (bko-holt refuses
@@ -2131,20 +2140,45 @@ whole-disk md5 the same before and after, no partition record or lock.
     /proc's; off Linux the start time isn't compared (holt-json.md's BSD
     `ps -o lstart` and illumos `psinfo` aren't read here).  A dry run's
     child (no lock) by its own pid.
+  - `systemd-run` gets 60 s.  When it gives no answer by then, or fails,
+    systemd may have started the unit all the same: `systemctl show` is
+    asked for its state, for 30 s at most (2026-12-23).  A unit that runs
+    is followed as after an ordinary start, and so is a load that ended
+    meanwhile, when its events file isn't empty.  One that isn't there,
+    or failed, is "bko-holt couldn't be started".  With no answer, or the
+    unit's start still queued, the restore may be running: its files and
+    `run.json` stay, and the screen says so (rescue-screens.md, 10b).
+    Before, it was "couldn't be started" each time, and leaving
+    bko-rescue wiped a running restore's files.
   - While a detached load runs the session's files are kept for it, and
-    `run.json` beside the sessions names them and its pid, from its start
-    (our child's, or the unit's `ExecMainPID`; else once its `start` says it);
-    a bko-rescue started again follows it ("A restore is still running",
-    Follow it), with no Try again (its arguments were the other
-    session's), and wipes them once it ends, or at once when its pid is
-    gone; but never while the bko-rescue that started it is there.  With
-    no pid and no `end` it wipes nothing: "A restore may still be running"
-    (Look again, Go on, Shell).  `left` is how many runs of the restore
-    come after the one it names: a followed run ends as Done only when it
-    is 0 (rescue-screens.md, "One part has ended"), and its files are
-    left alone when `run.json` names another run by then.  Another session's
-    `run.json` is put back when the restore that replaced it ends: its
-    load may be the one running, and bko-holt refused ours (`lock_held`).
+    `run.json` beside the sessions names them, its unit (all written
+    before load is started, or systemd is asked to start it) and its pid,
+    at once where the system says it (our child's, or the unit's
+    `ExecMainPID`), else when its `start` does; a bko-rescue
+    started again follows it ("A restore is still running", Follow it),
+    with no Try again (its arguments were the other session's), and wipes
+    them once it ends, or at once when its pid is gone.  While no pid is
+    known it asks systemd about the unit, as above: one that runs is
+    followed, one that isn't there or failed is gone, and in doubt nothing
+    is wiped and no other restore can be started (rescue-screens.md, 10b).
+    With no unit either (no systemd, or an older bko-rescue's `run.json`)
+    and no `end`, nothing is wiped: "A restore may still be running" (Look
+    again, Go on, Shell).  Since 2026-12-23
+    `run.json` also says how many runs come after this one (`steps_left`)
+    and what those before it did (`done`, `skipped`): the runs to come are
+    in the other bko-rescue's memory alone, so a followed run ends in Done
+    only when it was the last (rescue-screens.md, "10d. A followed step's
+    end").  Before, a followed `--only partition` ended in Done, with
+    Restart.  And it names the bko-rescue that wrote it (`owner`, its pid
+    and start time): while that one is open its files are never wiped
+    here, as its next run reads them, and it is only looked on
+    (rescue-screens.md, "10e. A restore another bko-rescue still runs").
+    Before, following one step of a Go on took the password, the key files
+    and the layout away from the next.  They are left alone too when
+    `run.json` names another run by then, and it is read again after Follow
+    it.  Another session's `run.json` is put back when the restore that
+    replaced it ends: its load may be the one running, and bko-holt refused
+    ours (`lock_held`).
 - **Found, fixed:** Start again's Review planned `--only partition`,
   which under `--json` is that stage's run (events), not a plan document:
   against the real bko-holt Review would fail.  It plans `--through plan`
@@ -2167,7 +2201,8 @@ whole-disk md5 the same before and after, no partition record or lock.
   copy there); the per-platform restart, power off and mount commands are
   *Check* at RT13 (`restart_argv`, `power_off_argv`); a full-screen pass of
   the real dry run (plain mode only); the systemd-run path is unit-tested
-  for its arguments only, never run (the pty tests aren't root, and a dry
+  for its arguments and, with fakes of systemd-run and systemctl, for a
+  start without an answer, never run (the pty tests aren't root, and a dry
   run is a direct child).
 
 **RT12 part 2's review (2026-11-25).**  Re-run on czerny and, end to end,
@@ -2693,7 +2728,8 @@ start-up prompts in different layouts.
   kept header's is `luks`) whose `name` is one of the key's `names` or
   whose `device` is one of its `devices` (`plan::Key` reads `devices`
   now).  `At::Layout` when they agree, `At::Differ` (in the prompts'
-  order) when they don't, `At::Unknown` when one has no layout.  No
+  order) when they don't, `At::Unknown` when one has no layout or
+  `guessed_us`'s US.  No
   `prompts` (a dump before it, or null) gives `boot_prompt`'s one
   answer, as before.  A list that names the key nowhere gives
   `At::NotAtStart` (review fixes, 08fe790f): no start-up prompt asks it, so
@@ -3562,7 +3598,8 @@ both").**  Haiku publishes a new table's partitions only at boot.
   is refused after the restart (heads changed, or held), not formatted.
 - *The backup's disk on every node form (found medium):* `dev_name` names
   a logical partition's node (0_1, 1_0) or one after an empty slot as no
-  scanned partition (the scan names partitions by the table's numbers).
+  scanned partition (the scan named partitions by the table's numbers then;
+  since QA 28 by Haiku's own).
   `holds` on Haiku now also takes any node in the disk's own directory
   (`haiku_node_of`), with tests for 1_0, 0_1 and a gap; the scan's own
   `mounted` already matched them by its name prefix.  `dev_name`'s comment

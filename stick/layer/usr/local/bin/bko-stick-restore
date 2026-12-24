@@ -713,7 +713,8 @@ for p in json.load(open(sys.argv[1])).get("problems") or []:
 # restore does to it, in plain words, from the refusal that names it in
 # load's JSON plan (holt-json.md, "Plan problems": only_copy's and
 # fs_unrecognised's dev, type, mount, target and by; only_copy's why, by which
-# its words are chosen, and way; zfs_stale_pool's dev,
+# its words are chosen, way, and seed_of for a btrfs's seed device;
+# zfs_stale_pool's dev,
 # target, pool, guid and live_guid, and container and container_at for a pool
 # on LUKS or md; unread and undated of the first and the last, where it isn't
 # known whether what DEV held is still there; boot_area_missing's dev, what,
@@ -776,6 +777,8 @@ for p in (d.get("problems") if isinstance(d, dict) else None) or []:
         elif why == "unmounted":
             has = lacks(why, dev, "nothing of it")
         said[dev] = "It isn'"'"'t known whether %s%s is still on %s: %s.  %s, and this may be the only copy%s.  The restore erases that disk: what was on it is lost." % (held, dev, "/dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else "a disk this restore erases", c(p.get("unread"), 200), has, " of the others" if code == "only_copy" and why not in WHOLE else "")
+    elif code == "only_copy" and c(p.get("seed_of")):
+        said[dev] = "%s is a seed device: another btrfs is built on it, and the restore does not build that again.  All the files go to the drive that was added, which must have room for them, and %s comes back EMPTY.  What was changed or deleted since is on %s alone: on the old disk itself, the restore erases it." % (dev, dev, dev)
     elif code == "only_copy" and p.get("undated") is True:
         lost = "anew without them: they are lost" if dev in less else "anew, EMPTY: its files are lost"
         said[dev] = "%s%s is%s now.  It can'"'"'t be told whether that is the old one, with its files, or one that an earlier restore made%s.  %s, and this may be %s.  The restore erases it and makes it %s." % (dev, " (%s)" % ty if ty else "", " on /dev/" + c(p.get("target"), 32) if c(p.get("target"), 32) else " on a disk this restore erases", "" if dev in less else ", empty", lacks(why, dev, "none of its files"), "their only copy" if why in WHOLE else "the only copy of the others", lost)
@@ -1603,6 +1606,19 @@ kept_refusal() {
          END { exit !(n > 0 && n == want + 0 && !other) }' "$1"
 }
 
+# another_refusal: whether the only thing load has against the restore, as the
+# disks are now, is a restore from earlier in this boot of another backup, or
+# one copied by hand, which it won't copy this one over: its JSON plan's codes
+# (holt-json.md, "Plan problems") are other_snapshot, or beside it the other
+# one that only the partition stage gets past.
+another_refusal() {
+    local doc=$WORK/plan-another.json
+    "${LOAD[@]}" --json >"$doc" 2>>"$LOG"
+    python3 -c 'import json, sys
+codes = {p.get("code") for p in json.load(open(sys.argv[1])).get("problems") or []}
+sys.exit("other_snapshot" not in codes or not codes <= {"other_snapshot", "remake_after_restore"})' "$doc" 2>>"$LOG"
+}
+
 finish() {
     local rc=$?
     trap - EXIT
@@ -1610,8 +1626,8 @@ finish() {
     [[ $rc -eq 0 ]] || RESULT=FAIL
     [[ -n $REASON || $RESULT != FAIL ]] || REASON="stopped during: $STEP (exit $rc)"
     # A failed restore's tree is let go, so that the restore can run again
-    # in this boot.  Where the backup kept LUKS2 headers, the next run starts
-    # over from the partition stage, after its own ERASE (REDO).  Elsewhere
+    # in this boot.  Where the backup kept LUKS2 headers, and for another
+    # backup, it starts over from the partition stage, after ERASE (REDO); else
     # load skips what it finds done (the partitions by its record of them,
     # file systems that are there), makes closed containers anew and copies
     # everything again.
@@ -2279,11 +2295,11 @@ cat "$WORK/plan.txt" >>"$LOG"
 say "  exit $rc (the plan: plan.txt)"
 PLANS=("$WORK/plan.txt")
 # A restore from earlier in this boot is on the disks, and load won't clear
-# its containers, whose LUKS2 headers the backup kept, unless the partition
-# stage wipes the disks first: planned so here (no --commit: nothing is
-# written), and run so only after ERASE.  This plan has load's other checks
-# too, so nothing else is passed over.
-if [[ $rc -eq 4 && $nh -gt 0 ]] && kept_refusal "$WORK/plan.txt"; then
+# its containers, whose LUKS2 headers the backup kept, nor copy another
+# backup over it, unless the partition stage wipes the disks first: planned
+# so here (no --commit: nothing is written), and run so only after ERASE.
+# This plan has load's other checks too, so nothing else is passed over.
+if [[ $rc -eq 4 ]] && { { [[ $nh -gt 0 ]] && kept_refusal "$WORK/plan.txt"; } || another_refusal; }; then
     say "a restore from earlier in this boot, finished or not, is on $(targets_text): load won't restore over it, so the plan is to erase it first, from the partition stage (the Problems in plan.txt are only that)"
     say "\$ ${LOAD[*]} --only partition"
     "${LOAD[@]}" --only partition >"$WORK/plan-erase.txt" 2>&1
@@ -2455,7 +2471,19 @@ step "erasing the disks and restoring the backup"
 if [[ $REDO == yes ]]; then
     run "${LOAD[@]}" --only partition --commit || die "bko-holt load --only partition failed (exit $?)"
 fi
-run "${LOAD[@]}" --through restore --commit || die "bko-holt load --through restore failed (exit $?)"
+run "${LOAD[@]}" --through restore --commit
+rc=$?
+# A restore of another backup, or one copied by hand, that the plan couldn't
+# see, as its file systems are on an md array: load made the array again, and
+# stopped before the copy.
+if [[ $rc -eq 4 && $REDO == no ]] && another_refusal; then
+    say "a restore from earlier in this boot, of another backup or made by hand, is on $(targets_text): erasing it first"
+    run "${LOAD[@]}" --only close --commit || die "bko-holt load --only close failed (exit $?)"
+    run "${LOAD[@]}" --only partition --commit || die "bko-holt load --only partition failed (exit $?)"
+    run "${LOAD[@]}" --through restore --commit
+    rc=$?
+fi
+[[ $rc -eq 0 ]] || die "bko-holt load --through restore failed (exit $rc)"
 
 # D8: with the restored tree still mounted, before the boot stage rewrites
 # the boot loader's files.

@@ -45,7 +45,7 @@ impl Opener<'_> {
         let fstab = self.read_in(&alt, "etc/fstab").unwrap_or_default();
         let Some(e) = crate::mounts::parse_fstab(&fstab)
             .into_iter()
-            .find(|e| e.file == PERSISTENT)
+            .find(|e| e.file.trim_end_matches('/') == PERSISTENT)
         else {
             return refuse(
                 "no_root",

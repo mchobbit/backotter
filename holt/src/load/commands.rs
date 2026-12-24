@@ -929,6 +929,10 @@ pub struct Built {
     /// The source devices that steps name and that have none here
     /// (`nowhere_problem`), a problem of theirs or not.
     pub(crate) nowhere: Vec<String>,
+    /// The options the restore stage gives the archiver's `restore`
+    /// (`note_restore_options`); empty when it doesn't run it.  The plan
+    /// asks the archiver whether it knows them (`archiver_lacks`).
+    pub(crate) restore_options: Vec<String>,
 }
 
 impl Built {
@@ -1304,6 +1308,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         closed: vec![],
         noauto_btrfs: BTreeMap::new(),
         left_empty_paths: vec![],
+        restore_options: vec![],
     };
     b.be_mounts = b.find_be_mounts();
     b.be_restored = b.find_restored_bes();
@@ -1427,6 +1432,7 @@ pub fn build(layout: &Layout, opts: &Options, mapping: &Mapping) -> Built {
         unbacked: b.unbacked,
         closed: b.closed,
         nowhere,
+        restore_options: b.restore_options,
     }
 }
 
@@ -1516,6 +1522,8 @@ pub(crate) struct Builder<'a> {
     /// exFAT the format stage leaves empty, not mounted: the restore leaves
     /// out what the backup has under them (`left_empty_globs`).
     pub(crate) left_empty_paths: Vec<String>,
+    /// Built's `restore_options`.
+    pub(crate) restore_options: Vec<String>,
 }
 
 /// Marks the steps OUT[FROM..] that nothing marked yet as made on DISKS
@@ -11361,13 +11369,15 @@ impl Builder<'_> {
             a.extend(["--glob-file".into(), file]);
         }
         a.extend([self.opts.snapshot.clone(), self.opts.target.clone()]);
+        self.note_restore_options(&a);
         // rustic-bko's --strict-exit, as its environment variable: the
         // restore exits 1 when it couldn't set metadata or make a special
         // file, as restic-bko does, where by default it only warns, and this
-        // stage would pass.  As a variable, not the flag, so that a stick
-        // whose rustic-bko predates the option (0.11.4+backotter.8) still
-        // runs the command: clap reads only the variables it knows.
+        // stage would pass.  An archiver that predates the option
+        // (0.11.4+backotter.8) ignores the variable; the plan refuses one
+        // (plan.rs `archiver_lacks`).
         let env = vec![("RUSTIC_STRICT_EXIT".to_string(), "true".to_string())];
+        self.note_restore_options(&["--strict-exit".to_string()]);
         let why = Some(format!(
             "snapshot {} of {repo}, with BackOtter's restore flags",
             self.opts.snapshot
@@ -11568,6 +11578,16 @@ impl Builder<'_> {
         out
     }
 
+    /// The long options of ARGV, an archiver `restore`, into
+    /// `restore_options`, each once.
+    fn note_restore_options(&mut self, argv: &[String]) {
+        for a in argv.iter().filter(|a| a.starts_with("--")) {
+            if !self.restore_options.contains(a) {
+                self.restore_options.push(a.clone());
+            }
+        }
+    }
+
     /// Each btrfs's shared snapshots, once the main restore is done: in the
     /// source's ID order, each a snapshot of its base, then made exact from
     /// the backup (rustic-bko restore --exact); then the read-only flags,
@@ -11638,6 +11658,7 @@ impl Builder<'_> {
                 }
                 let (id, path) = snapshot_path(&self.opts.snapshot, &x.backup);
                 r.extend([format!("{id}:{path}"), d.clone()]);
+                self.note_restore_options(&r);
                 let r = r
                     .iter()
                     .map(|w| shell_quote(w))

@@ -2094,7 +2094,7 @@ lists every one.
 | `key_lost` | new, `--only open` (J14, RT10o): a container whose only key was load's temporary one (no `--key-file` for it) can't be opened: the key's file is gone (a reboot), or, for LUKS and GELI, this session's boot replaced it with the restored key file | `name`, `kind`, `path` | Start again, or `--key-file NAME=FILE` with a key it opens with |
 | `plan_changed` | new, `--expect-plan` (J20): the run's `plan_sha256` isn't the one given | `expected`, `got`, `targets` (the disks whose identity moved) | back to Disks: a new plan and Review |
 | `archiver_missing` | plan.rs `archiver_problem` | `program` | report |
-| `archiver_not_bko` | plan.rs `archiver_problem` | `program`, `version` | report |
+| `archiver_not_bko` | plan.rs `archiver_problem`; `archiver_lacks`: its `restore --help` lacks an option the restore stage gives it | `program`, `version` | report |
 | `tool_missing` | plan.rs `missing_tools` | `program`, `stage` | report (a newer image) |
 | `tool_failed` | plan.rs `failing_tools`: a tool the assemble stage needs is installed but doesn't work here, asked twice before the partition stage wipes anything: `lvm version` where that stage makes volume groups (or `lvm segtypes`, where it makes a thin pool), `zpool upgrade -v` where it makes pools (on Linux after `modprobe zfs`, where the module isn't loaded).  Only for a run whose partition stage runs; no option goes on, as for `tool_missing` (the user's decision, 2026-12-22) | `program`, `command` | report (a newer image) |
 | `lvm_too_old` | plan.rs `lvm_problem` | `version` | a newer image |
@@ -6712,7 +6712,9 @@ Built 2026-12-07 (86f58c59 holt, c163b53d bko-rescue, 06763951 HoltTest1), after
     `archiver_problem`'s "backotter": an archiver older than the flag
     fails the restore with its own unknown-option error.  The archiver
     ships with bko-holt (holt-bin, the images; rel16 has the flag), so a
-    `restore --help` step in every plan isn't worth it.  The flag stays in
+    `restore --help` step in every plan isn't worth it.  (Since 2026-12-24
+    the plan itself asks, before anything is erased, `archiver_lacks`: the
+    failure came with the targets erased.)  The flag stays in
     text mode too: a fresh root got the same metadata before.
   - GELI's and softraid's wrong key in open: geli and bioctl give no exit
     of their own for it, so the failure stays `cmd_failed`.

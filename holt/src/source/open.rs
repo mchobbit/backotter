@@ -4454,7 +4454,10 @@ impl<'a> Opener<'a> {
         self.root = Some(root_json(root, &self.os_of(&alt)));
         if let Some(l) = root.abroot.clone() {
             self.note(format!("ABRoot: the present root is {l}"));
-            if let Some(var) = self.devs.iter().find(|d| d.label == "vos-var").cloned() {
+            // (A btrfs has the label of the seed it is built on.)
+            let mut vars = self.devs.iter().filter(|d| d.label == "vos-var");
+            let first = vars.clone().next();
+            if let Some(var) = vars.find(|d| !self.is_seed(d)).or(first).cloned() {
                 if !MOUNTABLE.contains(&var.fstype.as_str()) {
                     return refuse_dev(
                         "fs_unhandled",

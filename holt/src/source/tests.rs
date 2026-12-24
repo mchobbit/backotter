@@ -9060,6 +9060,77 @@ fn abroot_mounts_the_present_root_and_lists_the_other() {
     all_closed(&f, &["/dev/vda"]);
 }
 
+/// Its /var on a btrfs built on a seed device, which has that one's label
+/// too and comes first: Linux mounts only one of the two at a time.
+#[test]
+fn abroot_var_on_a_btrfs_built_on_a_seed() {
+    let ext = |d: &str, label: &str| {
+        n(d, "part", "ext4")
+            .set("label", label)
+            .uuid(&label.to_uppercase())
+    };
+    let var = |d: &str, uuid: &str| n(d, "part", "btrfs").set("label", "vos-var").uuid(uuid);
+    let t = tree(&[n("/dev/vda", "disk", "")
+        .kid(var("/dev/vda1", "SEED"))
+        .kid(ext("/dev/vda2", "vos-boot"))
+        .kid(ext("/dev/vda3", "vos-a"))
+        .kid(ext("/dev/vda4", "vos-b"))
+        .kid(var("/dev/vda5", "FS1"))]);
+    let (top, alt) = (format!("{WORK}/top-FS1"), format!("{ALT}/var"));
+    let grub = "menuentry 'Vanilla OS' {\n  configfile \"/abroot/vos-b/grub.cfg\"\n}\n";
+    let root = [
+        (
+            "etc/fstab",
+            "LABEL=vos-boot /boot ext4 defaults 0 2\nLABEL=vos-var /var btrfs defaults 0 2\n",
+        ),
+        ("etc/os-release", "ID=vanilla\n"),
+        ("boot/.k", ""),
+        ("var/.k", ""),
+    ];
+    let f = Fake::new()
+        .exact(&lsblk_key(&[]), Out::text(&t))
+        .exact(&lsblk_key(&["/dev/vda"]), Out::text(&t))
+        .content("/dev/vda1", &[("lib/old", "")])
+        .content("/dev/vda2", &[("grub/grub.cfg", grub)])
+        .content("/dev/vda3", &root)
+        .content("/dev/vda4", &root)
+        .content("/dev/vda5", &[("lib/x", "")])
+        .text(
+            &["btrfs", "subvolume", "get-default", &top],
+            "ID 5 (FS_TREE)\n",
+        )
+        .text(&["btrfs", "subvolume", "list", "-q", &top], "")
+        .text(&["btrfs", "inspect-internal", "rootid", &alt], "5\n")
+        .text(
+            &[
+                "lsblk",
+                "-J",
+                "-s",
+                "-p",
+                "-o",
+                "NAME,KNAME,TYPE",
+                "/dev/vda2",
+            ],
+            &tree(&[n("/dev/vda2", "part", "").kid(n("/dev/vda", "disk", ""))]),
+        );
+    let f = clean_ext(f, &["/dev/vda2", "/dev/vda3", "/dev/vda4"]);
+    let f = seeded_devs(
+        f,
+        &["/dev/vda1", "/dev/vda5"],
+        &[
+            ("/dev/vda5", "FS1", 2, 23, &[(1, "SEED"), (2, "FS1")]),
+            ("/dev/vda1", "SEED", 1, 10, &[(1, "SEED")]),
+        ],
+    );
+    let (c, v) = open(&f, &opts(&["vda"], &[]));
+    ok_or_show(c, &v, &f);
+    let mounts = v.get_arr("mounts").unwrap();
+    let at = mounts.iter().find(|m| m.get_str("target") == Some("/var"));
+    assert_eq!(at.unwrap().get_str("source"), Some("/dev/vda5"));
+    assert_eq!(super::close(&f, STATE).0, 0);
+    all_closed(&f, &["/dev/vda"]);
+}
+
 #[test]
 fn abroot_on_btrfs_takes_the_present_root_by_its_label() {
     // vanilla3 (S2's QEMU check): ABRoot's roots are btrfs, labelled vos-a

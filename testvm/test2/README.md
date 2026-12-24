@@ -754,8 +754,15 @@ own and `+img` runs as its own job.  G3, H4, C1, S1 and R1 are later still.
 A guest's row with `extra.to_class_only` (a FAIL whose only causes are new log lines or
 standing LIMITs nobody has classed) makes the cell `to-class`: reported, exit 1, never
 due and never rerun, until `t2 guest-lines --accept` (of its newest run that failed) or a `guest/limits.json` entry
-classes it.  A `--try` cell whose last `--try` is over 7 days old is due
-(`guest:7day`).  A guest's merged update isn't a PASS: the merged image hasn't booted.  In an update round
+classes it.  Where new log lines are all that is wrong, the run's lines and report, its
+notification's counts, `t2 ledger show` and a batch's `summary.tsv` call the result
+`TO-CLASS`, never FAIL and never PASS (`report.shown`; the row itself says FAIL).  They
+call it FAIL when a standing LIMIT is unclassed (an `after:*` need at LIMIT-NEW: a failed
+unit, a down service, a wrong mount or kernel that was there before the update too), and
+when it is the rerun of a real FAIL.  Once its inputs change, the cell is due again; with the
+reason `TO-CLASS after its last PASS` its rule is `to-class`, with `FAIL after its last PASS`
+it is `failed`.  A `--try` cell whose last `--try` is over 7 days old is due (`guest:7day`).
+A guest's merged update isn't a PASS: the merged image hasn't booted.  In an update round
 sculpt2610 runs `guest/update-sculpt.sh` (`testvm/sculpt-update` under the round's shared fleet lock, no
 `--publish`: run `vm-store publish sculpt2610` on Chopin after the round); its console probe also runs
 `sculpt-update --check`, whose "newer image" or "newer release" is a note of `image:current`, never a FAIL.

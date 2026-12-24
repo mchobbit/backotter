@@ -205,12 +205,21 @@ physical testbeds.
      early (harness stop, host loss; not HoltTest2's `first wave`, whose rest
      waits for the fix): rerun only its unfinished cells by name
      from loop-wt with `--harness-stop 4`, before the cutoff, and wait. Every
-     non-PASS row (FAIL, FLAKY-FAIL, HARNESS, LOST, invalid, stop) gets a
-     kind: bug, flake, lines-only, harness, upstream, infra. Auto-accept a
-     lines-only GuestTest2 FAIL whose every new line matches a form already
-     accepted for that guest or a sibling (`~/backotter-work/test2/guest-baselines`,
-     this run's and earlier NOTES.md, the accepted-lines history under
-     testvm/test2): `t2 guest-lines RUN --accept GUEST`, one guest per call.
+     non-PASS row (FAIL, FLAKY-FAIL, TO-CLASS, HARNESS, LOST, invalid, stop)
+     gets a kind: bug, flake, lines-only, harness, upstream, infra. lines-only
+     is GuestTest2's TO-CLASS, as the run's report and `t2 ledger show` print
+     it: new log lines are all that is wrong. It is counted apart from FAIL,
+     with no fixer unless its lines show a defect. A guest row they print as
+     FAIL is never lines-only, also with `extra.to_class_only` true: a failed
+     unit, a down service, a wrong mount or kernel that was there before the
+     update too (an `after:*` need at LIMIT-NEW) is a bug, for a fixer who
+     mends it or classes it in testvm/test2/guest/limits.json with the reason;
+     the rerun of a real FAIL that has only new lines left is a flake.
+     Auto-accept a lines-only row whose every new line matches a form already
+     accepted for that guest or a sibling
+     (`~/backotter-work/test2/guest-baselines`, this run's and earlier
+     NOTES.md, the accepted-lines history under testvm/test2):
+     `t2 guest-lines RUN --accept GUEST`, one guest per call.
      Group failures that share a cause or code area into one entry. Append a
      "Cycle c" section to NOTES.md. Fix nothing.
    - **Triage** (in the background; the next cycle does not wait):
@@ -263,7 +272,8 @@ of the frozen head, `t2 SweepTest2 ROUND plan` first. Do not widen SweepTest2.
 
 Plain, short sentences:
 - the frozen commit, branch and round;
-- freeze counts per family, every non-PASS cell with its cause;
+- freeze counts per family (TO-CLASS apart from FAIL), every non-PASS cell
+  with its cause;
 - per cycle: bugs found, fix commits, retests;
 - coverage items done and not done;
 - new guests and corpus cases;

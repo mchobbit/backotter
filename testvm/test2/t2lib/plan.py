@@ -332,6 +332,7 @@ class PlanCell:
         self.fp_carry = False          # its guest change is only the fingerprint's transition (not serialized)
         self.panel = []                # carried past a new rustic-bko: the panel's cells its row waits for (not serialized)
         self.ungated = False           # carried by its golden plan, and gate:holt hasn't passed at this bko-holt: no row (the same)
+        self.shown = None              # to-class: FAIL, where report.shown calls its row that and not TO-CLASS
 
     @property
     def key(self):
@@ -347,6 +348,8 @@ class PlanCell:
             out["refused"] = True
         if self.binaries:
             out["binaries"] = self.binaries
+        if self.shown:
+            out["shown"] = self.shown
         return out
 
 
@@ -1837,6 +1840,7 @@ class Planner:
         return f" ({', '.join(mv)})" if mv else ""
 
     def classify(self, v):
+        from . import report
         pc = v.pc
         pc.reasons = list(getattr(pc, "reasons_extra", []))
         fresh = self.fresh.get(v.cell)
@@ -1867,15 +1871,18 @@ class Planner:
                 if here is not None and here.get("verdict") in ("FAIL", "FLAKY-FAIL"):
                     failing.append(here)
             if failing:             # to-class only when every failing key is: a real FAIL at one key still reruns
-                top = next((r for r in failing if not (r.get("extra") or {}).get("to_class_only")), failing[0])
+                top = min(failing, key=lambda r: (bool((r.get("extra") or {}).get("to_class_only")),
+                                                  report.shown(r) == report.TO_CLASS))
             # (a boot that failed on one host is boot-tested again before another one's panel runs)
             if v.family == "img" and all(self.panel_failed(r) for r in failing) and self.panel_owed(v, at_k, ks):
                 return
             if top.get("verdict") in ("FAIL", "FLAKY-FAIL"):
                 if (top.get("extra") or {}).get("to_class_only"):
                     pc.status, pc.rule = "to-class", None
-                    pc.reasons.append(f"to be classed: {top.get('id')} (t2 guest-lines {top.get('run')}, "
-                                      "or a guest/limits.json entry)")
+                    if report.shown(top) != report.TO_CLASS:    # a standing fault, or a real FAIL's rerun
+                        pc.shown = report.shown(top)
+                    pc.reasons.append(f"{pc.shown + ', ' if pc.shown else ''}to be classed: {top.get('id')} "
+                                      f"(t2 guest-lines {top.get('run')}, or a guest/limits.json entry)")
                     return
                 pc.status, pc.rule = "due", "failed"
                 pc.reasons.append(f"{top.get('verdict')} at this key: {top.get('id')} ({(top.get('t') or '')[:10]})")
@@ -1897,8 +1904,9 @@ class Planner:
             return
         if fails:
             later = fails[0]
-            pc.status, pc.rule = "due", "failed"
-            pc.reasons.append(f"{later.get('verdict')} after its last PASS"
+            word = report.shown(later)      # (new log lines alone are no failure: rule to-class)
+            pc.status, pc.rule = "due", "to-class" if word == report.TO_CLASS else "failed"
+            pc.reasons.append(f"{word} after its last PASS"
                               f"{' at that key' if later.get('key') == v.P.get('key') else ', at another key'}: "
                               f"{later.get('id')}; inputs changed since")
             return

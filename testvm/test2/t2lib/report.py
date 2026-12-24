@@ -13,6 +13,7 @@ verdict_flips(rows, run_ids)    what changed at an unchanged key, against other 
 flip_notes(), recurring(rows, run_ids)      every family's report: the verdicts that changed at an
                                 unchanged key, and the failures that came back on a guest within 30 days
 render_composite(children, flips, totals, coverage, policy)     BkoTest2's and SweepTest2's report
+shown(r)                   a result's verdict as every report and count says it: TO-CLASS apart from FAIL
 """
 
 import re
@@ -63,6 +64,33 @@ def names(cells, n=8):
 def hhmm(t):
     e = t if isinstance(t, (int, float)) else parse_utc(t)
     return time.strftime("%H:%MZ", time.gmtime(e)) if e else "?"
+
+
+TO_CLASS = "TO-CLASS"
+
+
+def unmet(r):
+    """The needs that R (a ledger row, a run's cell, an attempt's row-summary) doesn't meet."""
+    return sorted(n for n, v in (r.get("needs") or {}).items() if v not in ("PASS", "SKIP", "LIMIT"))
+
+
+def shown(r):
+    """The verdict of R (a ledger row, a run's cell, an attempt's row-summary) as a person or a
+    workflow reads and counts it: TO-CLASS for a guest's FAIL where new log lines are all that is
+    wrong (logs is its only unmet need: what `t2 guest-lines --accept` takes).  Never a PASS, and no
+    fault found either: 383 of GuestTest2's 447 FAILs of 5-21 December 2026 were such, and the 64
+    real ones hid among them.  FAIL stays FAIL when:
+    - an after:* need is LIMIT-NEW, beside the lines or alone: a failed unit, a down service, a wrong
+      mount or kernel is a fault, also when it was there before the update.  The row waits for a fix
+      or for a class in guest/limits.json (its to_class_only is true, the planner's `to-class`);
+    - it is the rerun of a real FAIL (a row's rule "rerun", a run's cell's failed_first): with no new
+      line it would be FLAKY-FAIL.
+    The row itself says FAIL, class fail, in every case: the planner, guest-lines --accept,
+    merge-controller-state and every row written before go by that."""
+    if r.get("verdict") == "FAIL" and (r.get("to_class_only") or (r.get("extra") or {}).get("to_class_only")) \
+            and unmet(r) == ["logs"] and r.get("rule") != "rerun" and not r.get("failed_first"):
+        return TO_CLASS
+    return r.get("verdict")
 
 
 # --- the plan form -------------------------------------------------------------------
@@ -486,7 +514,7 @@ def render_report(rr, plan, ledger=(), policy=None, now=None, head_sha256=None):
             tags = {t: v for i in rows for t, v in ((by_id.get(i.get("id") if isinstance(i, dict) else i) or {}).get("wear") or {}).items()
                     if isinstance(v, (int, float))}
             gbs = sum(tags.values()) / GB if tags else None
-        out.append(f"  {c.get('outcome', 'ran'):<8} {c.get('cell', ''):<{wc}} {c.get('verdict') or '-':<10} "
+        out.append(f"  {c.get('outcome', 'ran'):<8} {c.get('cell', ''):<{wc}} {shown(c) or '-':<10} "
                    f"{c.get('rule') or '-':<16} {cut('; '.join(c.get('reasons') or []), 70) or '-'}  "
                    f"{float(c.get('gm') or 0):.1f} gm  {'-' if gbs is None else f'{float(gbs):.2f}'} GB  "
                    f"{c.get('host') or '-'}  {rid}")
@@ -587,15 +615,16 @@ def verdict_flips(rows, run_ids):
                 tag = " (known flake)" if flake else ""
                 ids = [p.get("id"), r.get("id")]
                 says, gens = _soft_says(p, r)
-                base = {"cell": r["cell"], "prev": p.get("verdict"), "now": verdict, "ids": ids, "guest_gens": gens,
+                was, now = shown(p), shown(r)
+                base = {"cell": r["cell"], "prev": was, "now": now, "ids": ids, "guest_gens": gens,
                         "flake": flake}
-                if verdict != p.get("verdict"):
+                if now != was:
                     if verdict in ("HARNESS", "LOST"):
                         out.append(dict(base, kind="harness", text=f"{verdict.lower()} result at an unchanged key: {r['cell']} "
-                                        f"{p.get('verdict')} to {verdict} ({ids[0]}, {ids[1]}){tag}: {says}"))
+                                        f"{was} to {now} ({ids[0]}, {ids[1]}){tag}: {says}"))
                     else:
                         out.append(dict(base, kind="verdict", text=f"new verdict at an unchanged key: {r['cell']} "
-                                        f"{p.get('verdict')} to {verdict} ({ids[0]}, {ids[1]}){tag}: {says}"))
+                                        f"{was} to {now} ({ids[0]}, {ids[1]}){tag}: {says}"))
                 elif (p.get("needs") or {}) != (r.get("needs") or {}) and verdict in DECISIVE:
                     out.append(dict(base, kind="needs", text=f"needs differ at an unchanged key: {r['cell']} ({ids[0]}, {ids[1]})"))
         if not mine and r.get("kind") in ("run", "carried", "class") and verdict in DECISIVE and r.get("valid") is True:

@@ -94,6 +94,51 @@ class Summary(unittest.TestCase):
         out = br.summary_rows([ent("e", run="t2h-20261115T0401-3cd2")], rows)
         self.assertEqual((out[0]["verdict"], out[0]["row"]), ("PASS", "mac-x-class"))
 
+    def test_a_guests_new_lines_are_to_class(self):
+        """A row that says FAIL for new log lines alone (report.shown): TO-CLASS, class to-class, until a class row; a FAIL
+        need, a unit that failed before the update too (LIMIT-NEW), or the rerun of a real FAIL, stays FAIL."""
+        def g(cell, only, rule="fresh:names", needs=(("logs", "DIFF"),), fails=("logs: 3 lines not yet accepted",), **k):
+            return dict(row(cell, "FAIL", fails=list(fails), **k), extra={"to_class_only": only}, rule=rule, needs=dict(needs))
+        rows = [g("guest:a", True), g("guest:b", False, needs=(("try", "FAIL"), ("logs", "DIFF"))), g("guest:c", True, rule="rerun", attempt=2),
+                g("guest:d", True), row("guest:d", "PASS", "pass", kind="class", t="2026-11-15T05:00:00Z", rid="mac-x-class"),
+                row("guest:e"),
+                g("guest:f", True, needs=(("after:failed-units", "LIMIT-NEW"), ("logs", "DIFF")),
+                  fails=("after:failed-units: failed bootsound.service", "logs: 65 lines not yet accepted"))]
+        out = br.summary_rows([ent("e")], rows)
+        self.assertEqual([(r["cell"], r["verdict"], r["class"]) for r in out],
+                         [("guest:a", "TO-CLASS", "to-class"), ("guest:b", "FAIL", "fail"), ("guest:c", "FAIL", "fail"),
+                          ("guest:d", "PASS", "pass"), ("guest:e", "PASS", "pass"), ("guest:f", "FAIL", "fail")])
+        self.assertEqual((out[0]["reason"], out[5]["reason"]), ("logs: 3 lines not yet accepted", "after:failed-units: failed bootsound.service"))
+        rep = br.report({}, [{"id": "e", "status": "FAIL", "exit": 1}], br.diff(out, []))
+        text = br.render(rep)
+        self.assertIn("verdicts  PASS 2  FAIL 3  TO-CLASS 1", text)
+        self.assertIn("classes   pass 2  fail 3  to-class 1", text)
+        self.assertIn("- verdicts: PASS 2  FAIL 3  TO-CLASS 1", br.render_analyse(rep, "", "bt-X"))
+        self.assertEqual(sorted((x["class"], x["count"]) for x in rep["groups"]), [("fail", 1), ("fail", 2), ("to-class", 1)])
+        # the next batch: the same lines are known (a baseline from before 2026-12-23 had them as a FAIL, class fail),
+        # and a PASS after them is fixed
+        for base in (out[:1], [dict(out[0], verdict="FAIL", **{"class": "fail"})]):
+            self.assertEqual(br.diff(br.summary_rows([ent("e")], rows[:1]), base)[0]["since"], "known", base)
+            self.assertEqual(br.diff(br.summary_rows([ent("e")], [row("guest:a")]), base)[0]["since"], "fixed", base)
+
+    def test_a_planned_to_class_cell_with_no_row_is_told_as_the_plan_does(self):
+        """Its status is to-class, so the run didn't touch it; plan.json's `shown` says where the row it waits on is a FAIL
+        in the reports (a unit that failed before the update too, a real FAIL's rerun)."""
+        why = "FAIL, to be classed: chopin-x (t2 guest-lines t2v-x, or a guest/limits.json entry)"
+        d = tempfile.mkdtemp(prefix="t2-batch-plan-")
+        self.addCleanup(shutil.rmtree, d, True)
+        run = "t2v-20261115T0401-3cd2"
+        os.makedirs(os.path.join(d, run))
+        with open(os.path.join(d, run, "plan.json"), "w", encoding="utf-8") as f:
+            json.dump({"cells": [{"cell": "guest:a", "status": "to-class", "reasons": [why[6:]]},
+                                 {"cell": "guest:b", "status": "to-class", "reasons": [why], "shown": "FAIL"}]}, f)
+        with mock.patch("t2lib.run.run_dir", lambda r, root=None: os.path.join(d, r)):
+            cells = bo.plan_cells(run)
+        self.assertEqual([(c["cell"], c["status"], c["shown"]) for c in cells], [("guest:a", "to-class", None), ("guest:b", "to-class", "FAIL")])
+        out = br.summary_rows([ent("e", plan=cells)], [])
+        self.assertEqual([(r["cell"], r["verdict"], r["class"], r["reason"]) for r in out],
+                         [("guest:a", "TO-CLASS", "to-class", why[6:]), ("guest:b", "FAIL", "fail", why)])
+
     def test_cmd_and_cell_less_entries(self):
         out = br.summary_rows([ent("006-cmd-x", kind="cmd", status="PASS", run=None),
                                ent("007-cmd-y", kind="cmd", status="FAIL", run=None, exit=3),
@@ -214,6 +259,49 @@ class Report(unittest.TestCase):
                 f.write(got)
         with open(path) as f:
             self.assertEqual(got, f.read())
+
+    @staticmethod
+    def cell(cell, verdict, klass, reason, host="chopin", since="new", log="-"):
+        return {"entry": "003-t2-guesttest2", "cell": cell, "verdict": verdict, "class": klass, "since": since, "host": host,
+                "row": "-" if host == "-" else f"r-{cell}", "log": log, "reason": reason}
+
+    def test_new_lines_come_after_everything_else(self):
+        """Each number of new lines is a group of its own, and the screen names 30 groups."""
+        rows = [self.cell(f"guest:g{n}", "TO-CLASS", "to-class", f"logs: {n} lines not yet accepted") for n in range(1, 36)] + [
+            self.cell("-", "FAIL", "cmd", "exit 3", host="mac"), self.cell("guest:k", "NOT-RUN", "-", "stopped: stop-run", host="-"),
+            self.cell("guest:m", "LOST", "lost", "left in the todo"), self.cell("guest:l", "LOST", "lost", "its host went away", host="-"),
+            self.cell("guest:h", "HARNESS", "harness", "the VM never booted"),
+            self.cell("guest:f", "FLAKY-FAIL", "fail", "try: exit 1", since="known"), self.cell("guest:r", "FAIL", "fail", "try: exit 1 in update")]
+        rep = br.report(self.META, [], rows, None)
+        self.assertEqual([g["class"] for g in rep["groups"]], ["fail", "fail", "harness", "lost", "lost", "cmd", "-"] + ["to-class"] * 35)
+        self.assertEqual([g["cells"] for g in rep["groups"][3:5]], [["guest:l"], ["guest:m"]])     # (one with no host isn't put after)
+        text = br.render(rep)
+        for g in ("fail        1 new        try: exit 1 in update", "fail        1 known      try: exit 1", "harness     1 new        the VM never booted",
+                  "lost        1 new        its host went away"):
+            self.assertIn(f"  {g}\n", text)
+        self.assertIn(f"  ... and {42 - br.GROUPS_MAX} more groups", text)
+        for counts in ("FAIL 2  FLAKY-FAIL 1  HARNESS 1  LOST 2  TO-CLASS 35  NOT-RUN 1", "fail 2  harness 1  lost 2  to-class 35  - 1  cmd 1"):
+            self.assertIn(counts, text)
+            self.assertIn(counts, br.render_analyse(rep, "", "bt-X"))
+
+    def test_analyse_names_no_log_of_a_cell_it_did_not_run(self):
+        """A cell that waits to be classed, whose row the reports call FAIL, has no log in a batch that only planned it: ten of
+        them would push the one that failed out of the ten logs to read."""
+        waits = [self.cell(f"guest:w{n}", "FAIL", "fail", f"FAIL, to be classed: chopin-2026120{n}T000000Z-0000000{n} (t2 guest-lines t2v-x)", host="-")
+                 for n in range(10)]
+        real = self.cell("guest:r", "FAIL", "fail", "try: exit 1")
+        rep = br.report(self.META, [], waits + [real], None)
+        self.assertEqual(rep["groups"][0]["cells"], ["guest:r"])
+        text = br.render_analyse(rep, "", "bt-X")
+        self.assertEqual([x for x in text.splitlines() if "`t2 batch log" in x],
+                         ["- `t2 batch log bt-X 003-t2-guesttest2:guest:r --tail 200`: 1 cell(s), try: exit 1"])
+        self.assertIn("- no log for guest:w0, guest:w1, guest:w2, guest:w3, guest:w4, guest:w5 and 4 more: planned, not run.", text)
+        self.assertNotIn("more new `fail` groups", text)
+        # and with none that failed here, the logs of the farm's trouble still have their room
+        rep = br.report(self.META, [], waits + [self.cell(f"guest:h{n}", "HARNESS", "harness", "the VM never booted") for n in range(3)], None)
+        text = br.render_analyse(rep, "", "bt-X")
+        self.assertIn("None: no new `fail` group that ran.", text)
+        self.assertIn("- (farm, 3 cell(s) share it) `t2 batch log bt-X 003-t2-guesttest2:guest:h0", text)
 
     def test_analyse(self):
         rows = [dict(r, **{"class": "fail", "since": "new"}) for r in self.rows(25, 1)]

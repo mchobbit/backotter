@@ -50,6 +50,7 @@ PREFLIGHT = {"tctl_c": 90.0, "scratch_free_gb": 80.0}
 EXIT_OK, EXIT_FAIL, EXIT_REFUSED, EXIT_INTERNAL = 0, 1, 2, 3
 STOP_ORDER = ("ok", "stop-starts", "stop-os", "stop-family", "stop-run")
 FAILING = ("FAIL", "FLAKY-FAIL")
+UNPASSED = ("FAIL", "FLAKY-FAIL", "HARNESS", "LOST")    # what a run's "due and not passed" names first, in this order
 GIB = 1 << 30
 UNFINISHED_S = 12 * 3600   # an unfinished run younger than this may still have host processes
 _MADE_MU = threading.Lock()
@@ -2075,21 +2076,23 @@ def derived_rows(plan, run, word, ctx, result=None, rows=None, notes=None):
 
 
 def outcome_exit(plan, result, rows, derived=()):
-    """(exit, [cell]) from the final plan: 1 unless every due cell has a valid PASS as its
+    """(exit, [cell and why]) from the final plan: 1 unless every due cell has a valid PASS as its
     decisive row (by the pulled rows; the runner's verdict when the row isn't there), or a
-    derived row.  HARNESS, LOST, an invalid PASS and a due cell that never ran all fail."""
+    derived row.  HARNESS, LOST, an invalid PASS and a due cell that never ran all fail.  What
+    failed comes first in the list (UNPASSED's order), TO-CLASS last: the report's note names
+    only the first 12, and a guest update round can end with 60 TO-CLASS and one FAIL."""
     by_id = {r.get("id"): r for r in rows or ()}
     got = {r.get("cell") for r in derived or ()}
     cells = {}
     for c in (result or {}).get("cells") or []:
         cells[c.get("cell")] = c
-    bad = []
+    bad = []        # [(its rank, its text)]
     for pc in plan.due():
         if pc.cell in got:
             continue
         c = cells.get(pc.cell)
         if not c or (not c.get("rows") and c.get("outcome", "ran") not in ("carried", "class")):
-            bad.append(f"{pc.cell} {(c or {}).get('outcome') or 'not run'}")
+            bad.append((len(UNPASSED), f"{pc.cell} {(c or {}).get('outcome') or 'not run'}"))
             continue
         r = by_id.get(decisive_id(c))
         if r is not None:
@@ -2097,9 +2100,11 @@ def outcome_exit(plan, result, rows, derived=()):
         else:
             ok = c.get("verdict") == "PASS" and c.get("valid") is not False
         if not ok:
-            bad.append(f"{pc.cell} {(r or c).get('verdict') or 'no verdict'}"
-                       + (" (invalid)" if r is not None and r.get("valid") is not True else ""))
-    return (EXIT_FAIL if bad else EXIT_OK), bad
+            v = report.shown(r or c)
+            bad.append((UNPASSED.index(v) if v in UNPASSED else len(UNPASSED) + (v == report.TO_CLASS),
+                        f"{pc.cell} {v or 'no verdict'}" + (" (invalid)" if r is not None and r.get("valid") is not True else "")))
+    bad.sort(key=lambda x: x[0])        # (stable: the plan's order within each)
+    return (EXIT_FAIL if bad else EXIT_OK), [text for _, text in bad]
 
 
 def write_derived(rows, mac_root=None):
@@ -2445,7 +2450,7 @@ def finish(word, ctx, plan, run, result, mac_root=None, out=print, pull=None):
     counts = {}
     for c in result.get("cells") or []:
         if c.get("verdict"):
-            counts[c["verdict"]] = counts.get(c["verdict"], 0) + 1
+            counts[report.shown(c)] = counts.get(report.shown(c), 0) + 1
     notify.outcome(run, ", ".join(f"{n} {v}" for v, n in sorted(counts.items())))
     out(text.rstrip())
     return plan_exit(plan, max(int(ex), ex2))
@@ -2630,7 +2635,7 @@ def plan_from_json(pj, word):
     for c in pj.get("cells") or []:
         pc = planmod.PlanCell(c["cell"], c["cell"].split(":", 1)[0])
         for k in ("status", "rule", "reasons", "host", "keys", "last_pass", "est", "rep", "klass", "running", "via",
-                  "differ", "part", "placed", "refused", "binaries"):
+                  "differ", "part", "placed", "refused", "binaries", "shown"):
             if k in c:
                 setattr(pc, k, c[k])
         p.cells.append(pc)

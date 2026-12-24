@@ -16,7 +16,7 @@ from unittest import mock
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 
-from t2lib import guest, guest_judge as J, hostjob, hosts as hosts_table, rows_guest, tool_guest  # noqa: E402
+from t2lib import guest, guest_judge as J, hostjob, hosts as hosts_table, report, rows_guest, tool_guest  # noqa: E402
 from t2lib import run as runmod  # noqa: E402
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
@@ -794,10 +794,10 @@ class Pool(unittest.TestCase):
 
 
 class Reruns(unittest.TestCase):
-    def go(self, script, word=None, name="debian12"):
+    def go(self, script, word=None, name="debian12", **kw):
         jobs, io = FakeJobs(), FakeIO()
         io.summ[name] = script
-        r, rs, ctx, _ = make([name], io, jobs, word=word)
+        r, rs, ctx, _ = make([name], io, jobs, word=word, **kw)
         res = r.run()
         return res, jobs, rs, r
 
@@ -831,6 +831,40 @@ class Reruns(unittest.TestCase):
         self.assertEqual(len(jobs.calls), 1)
         self.assertEqual(rs.stops.fed, [])
         self.assertEqual(res["cells"][0]["verdict"], "FAIL")
+        self.assertEqual((res["exit"], report.shown(res["cells"][0])), (1, "TO-CLASS"))
+
+    @staticmethod
+    def ends(said):
+        """The run's own log lines about how each attempt ended."""
+        return [re.sub(r"^guest: | on \w+(?=:)", "", x) for x in said if ": attempt " in x]
+
+    def test_the_run_log_says_to_class(self):
+        said = []
+        io = FakeIO()
+        io.summ["debian12"] = summary("FAIL", "fail", to_class_only=True, needs={"logs": "DIFF"}, fails=["logs: 3 lines not yet accepted"])
+        io.summ["arch"] = summary("FAIL", "fail", needs={"try": "FAIL", "logs": "DIFF"}, fails=["try: exit 1"])
+        # a unit that failed before the update too: it never reruns, and it's no TO-CLASS either
+        io.summ["mint22"] = summary("FAIL", "fail", to_class_only=True, needs={"after:failed-units": "LIMIT-NEW", "logs": "DIFF"},
+                                    fails=["after:failed-units: failed bootsound.service", "logs: 65 lines not yet accepted"])
+        r, _, _, _ = make(["debian12", "arch", "mint22"], io, FakeJobs(), log=said.append)
+        r.run()
+        self.assertEqual(sorted(self.ends(said)), ["guest:arch: attempt 1 FAIL: try: exit 1", "guest:arch: attempt 2 FAIL: try: exit 1",
+                                                   "guest:debian12: attempt 1 TO-CLASS: logs: 3 lines not yet accepted",
+                                                   "guest:mint22: attempt 1 FAIL: after:failed-units: failed bootsound.service"])
+
+    def test_a_real_fails_rerun_with_new_lines_stays_fail(self):
+        """With no new line it would be FLAKY-FAIL: the lines don't hide what failed first, in the run's own log either."""
+        lines = summary("FAIL", "fail", to_class_only=True, needs={"logs": "DIFF"}, fails=["logs: 3 lines not yet accepted"])
+        said = []
+        res, jobs, _, _ = self.go(lambda a: summary("FAIL", "fail", needs={"try": "FAIL"}, fails=["try: exit 1"]) if a == 1 else lines, log=said.append)
+        self.assertEqual(len(jobs.calls), 2)
+        self.assertEqual((res["cells"][0]["to_class_only"], report.shown(res["cells"][0])), (True, "FAIL"))
+        self.assertEqual(self.ends(said), ["guest:debian12: attempt 1 FAIL: try: exit 1", "guest:debian12: attempt 2 FAIL: logs: 3 lines not yet accepted"])
+        # after an overrun, which found nothing, the lines are all there is
+        said = []
+        res, jobs, _, _ = self.go(lambda a: summary("HARNESS", "harness", overrun=True) if a == 1 else lines, log=said.append)
+        self.assertEqual((len(jobs.calls), report.shown(res["cells"][0])), (2, "TO-CLASS"))
+        self.assertEqual(self.ends(said)[-1], "guest:debian12: attempt 2 TO-CLASS: logs: 3 lines not yet accepted")
 
     def test_stop_rules_get_only_fail_needs(self):
         s = summary("FAIL", "fail", needs={"try": "FAIL", "after:x": "LIMIT-NEW"})
@@ -1720,6 +1754,7 @@ class Rows(unittest.TestCase):
         with open(os.path.join(self.out, "new-lines.json"), encoding="utf-8") as f:
             doc = json.load(f)
         self.assertEqual([x["line"] for x in doc["lines"]], ["new line N"])
+        self.assertEqual(report.shown(r), "TO-CLASS")
 
     def new_lines(self):
         with open(os.path.join(self.out, "new-lines.json"), encoding="utf-8") as f:
@@ -1829,6 +1864,16 @@ class Rows(unittest.TestCase):
         self.assertEqual(r["verdict"], "FAIL")
         self.assertTrue(r["extra"]["to_class_only"])
         self.assertEqual(r["extra"]["standing"]["after:failed-units"], ["failed foo.service"])
+        # told as a FAIL that names the unit, with new log lines beside it too, which nobody can accept past it
+        self.assertEqual((report.unmet(r), report.shown(r)), (["after:boot-state", "after:failed-units"], "FAIL"))
+        self.log("update.log", "new line 1\n")
+        r = self.build()
+        self.assertEqual((r["extra"]["to_class_only"], report.unmet(r), report.shown(r)),
+                         (True, ["after:boot-state", "after:failed-units", "logs"], "FAIL"))
+        self.assertEqual(r["fails"], ["after:boot-state: state degraded", "after:failed-units: failed foo.service", "logs: 1 lines not yet accepted"])
+        ok, why = guest.accept([r], "t2v-x", "debian12", {"builder": "b", "lines": [{"line": "new line N"}]}, self.t)
+        self.assertFalse(ok)
+        self.assertIn("other needs aren't met: after:boot-state, after:failed-units", why)
 
     def test_new_line_is_fail_not_to_class(self):
         with open(os.path.join(FX, "hook-after.out"), encoding="utf-8") as f:
@@ -1848,6 +1893,24 @@ class Rows(unittest.TestCase):
         self.assertEqual(r["needs"]["try"], "SKIP")
         self.assertEqual(r["verdict"], "PASS")
         self.assertFalse(r["extra"]["try_ran"])
+
+    def test_a_probe_that_finds_a_failed_unit_is_told_as_a_fail(self):
+        """A probe reads the guest once, so every fault it finds counts as there before (LIMIT-NEW) and the row's
+        to_class_only is true; new log lines alone are TO-CLASS there too."""
+        os.remove(os.path.join(self.out, "hook-after.out"))
+        self.result(mode="probe", hooks={"before": {"rc": 0, "sentinel": True}})
+        self.baseline([])
+        self.log("serial.log", "new line 1\n")
+        r = self.build(mode="probe")
+        self.assertEqual((r["extra"]["to_class_only"], report.unmet(r), report.shown(r)), (True, ["logs"], "TO-CLASS"))
+        with open(os.path.join(FX, "hook-before.out"), encoding="utf-8") as f:
+            self.log("hook-before.out", f.read().replace("state running", "state degraded\nfailed foo.service"))
+        for lines, unmet in (("new line 1\n", ["after:boot-state", "after:failed-units", "logs"]), ("", ["after:boot-state", "after:failed-units"])):
+            self.log("serial.log", lines)
+            r = self.build(mode="probe")
+            self.assertEqual((r["verdict"], r["needs"]["after:failed-units"], r["extra"]["to_class_only"]), ("FAIL", "LIMIT-NEW", True))
+            self.assertEqual((report.unmet(r), report.shown(r)), (unmet, "FAIL"))
+            self.assertIn("after:failed-units: failed foo.service", r["fails"])
 
     def test_a_merged_update_isnt_a_try(self):
         self.result(mode="update", merged=True, merge={"decided": True, "why": "pkgs", "pkg_changed": True, "steps": ["s"], "unknown": False, "gate": 0})
@@ -1890,6 +1953,23 @@ class Rows(unittest.TestCase):
         self.assertEqual(r["verdict"], "FAIL")
         self.assertEqual(r["extra"]["merge_why"], "the merge gate blocked it: x")
         self.assertFalse(r["extra"]["merged"])
+        # known-lines.json drops 'merge gate: exit status N': the row says it, and the gate's own line stays new
+        self.log("update.log", "2026-12-06 23:41:30 merge gate: exit status 10\ngate: no merge: after:services: FAIL (sshd.service)\n")
+        r = self.build(rc=10, mode="update")
+        self.assertEqual(self.new_lines(), [("update", "gate: no merge: after:services: FAIL (sshd.service)")])
+        self.assertEqual((r["needs"]["merge-gate"], r["extra"]["merge"]["gate"], r["extra"]["to_class_only"], report.shown(r)), ("FAIL", 10, False, "FAIL"))
+        self.assertIn("merge-gate: the merge gate blocked it: x", r["fails"])
+
+    def test_a_merge_gate_that_failed_is_a_fail(self):
+        """Any other exit status, or a timeout: vm-update ends with 1 in phase gate."""
+        why = "the merge gate failed (exit status 1): gate: no spec entry for debian12"
+        self.result(mode="update", rc=1, phase="gate", tail=[why], merge={"decided": False, "why": why, "pkg_changed": True, "steps": [], "unknown": False, "gate": 1})
+        self.baseline([])
+        self.log("update.log", "2026-12-06 23:41:30 merge gate: exit status 1\n")
+        r = self.build(rc=1, mode="update")
+        self.assertEqual((r["needs"]["try"], r["needs"]["logs"], r["extra"]["to_class_only"], report.shown(r)), ("FAIL", "PASS", False, "FAIL"))
+        self.assertIn("try: vm-update exit 1 in phase gate", r["fails"])
+        self.assertEqual((r["extra"]["merge_why"], r["extra"]["merge"]["gate"]), (why, 1))
 
     def test_rerun_verdicts(self):
         self.result()

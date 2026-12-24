@@ -31,10 +31,11 @@
 #       A tag moves by itself, to a cold first build, when all of this holds:
 #       pick-host chose its host (not --host, and not before there was this
 #       rule); that host is overloaded (pick-host's "busy"); another build host
-#       has room and a load under 0.5 a core; and nothing ran, changed or used the
-#       tag for 5 minutes, by what this machine knows and by what its host answers
-#       (none, or no telling: it stays).  The run says that it moves, or why the
-#       host keeps it.  What it leaves there is an idle tag like any other: the
+#       has room and a load under 0.5 a core; nothing ran, changed or used the tag
+#       for 5 minutes, by what this machine knows and by what its host answers
+#       (none, or no telling: it stays); and the other host has taken its tree (one
+#       whose disk is full or gone doesn't).  The run says that it moves, or why
+#       the host keeps it.  What it leaves there is an idle tag like any other: the
 #       host's cap may take the target dirs from 2 idle hours on, and the janitor
 #       takes the rest after 3 idle days.
 #   testvm/holt-warm prune [--host H]... [--days N] [--cap GIB] [--whole] [--dry-run]
@@ -117,7 +118,8 @@ host_of() {
 # which an older holt-warm doesn't read.  Without it the tag never moves.
 record() { mkdir -p "$STATE" && printf '%s\n' "${@:2}" >"$STATE/$1.host"; }
 
-# The host TAG moves to from H, its recorded one, or nothing (the header's rule).
+# The host TAG is to move to from H, its recorded one, or nothing (the header's
+# rule, but for the last point, which cmd_test sees to).
 # The state file's time, kept by cmd_test, spares a cycle's next run the look.
 move_to() {
     local tag=$1 h=$2 f=$STATE/$1.host to why
@@ -134,6 +136,25 @@ if any(x["ssh"] == sys.argv[1] and x["busy"] for x in ranked):
     else
         echo "holt-warm: $tag stays on $h, which is overloaded: ${why:-no answer from there}" >&2
     fi
+}
+
+# TAG's directories and tree on host H; fails when H can't take them.
+send() {
+    local h=$1 d=$ROOT/$2 rs
+    # Stamped before the rsync (which keeps the Mac's mtimes) and the wait for
+    # cmp-run.sh's room, so prune sees the tag in use from here on.
+    "${SSH[@]}" "$h" "mkdir -p $(q "$d/src/holt" "$d/src/testvm/test2" "$d/src/docs/design") && touch $(q "$d/.last-used")" || return 1
+    # By content, and without the Mac's mtimes (no -t): cargo rebuilds when a
+    # source is newer than its last build, so a file put back to older content
+    # (a revert, a checkout, another worktree) with its older mtime kept would
+    # leave the warm build of the content it replaced, and test that.  A file
+    # rsync writes gets the time of the sync; one it skips is unchanged.
+    rs=(rsync -rlp --checksum)
+    "${rs[@]}" --delete --exclude /target "$REPO/holt/" "$h:$d/src/holt/" &&
+        "${rs[@]}" --delete --include=/classes.json --include=/holds.json --exclude='*' \
+            "$REPO/testvm/test2/" "$h:$d/src/testvm/test2/" &&
+        "${rs[@]}" "$REPO/docs/design/holt-json.md" "$h:$d/src/docs/design/" &&
+        "${rs[@]}" "$HERE/holt-warm-host.sh" "$h:$d/.holt-warm-host.sh"
 }
 
 cmd_host() {
@@ -163,34 +184,25 @@ cmd_test() {
     check_tag "$tag"
     [[ $TC =~ ^[A-Za-z0-9._-]+$ ]] || die "bad HOLT_RUST_TOOLCHAIN $TC"
     is_gib "$CAP" || die "bad BKO_HOLT_WARM_CAP $CAP: GiB, 0 for no cap"
+    local to="" sent=""
     if [[ -n $host ]]; then
         record "$tag" "$host" || exit 1
     else
         host=$(host_of "$tag" "$repick") || exit 1
-        local to; to=$(move_to "$tag" "$host")
-        if [[ -n $to ]]; then
+        to=$(move_to "$tag" "$host")
+        # Recorded once the tree is there: else a host that can't take it would get every later run too.
+        if [[ -n $to ]] && send "$to" "$tag"; then
             echo "holt-warm: $tag moves from $host, which is overloaded, to $to: a cold build" >&2
             record "$tag" "$to" picked || exit 1
-            host=$to
+            host=$to sent=1
+        elif [[ -n $to ]]; then
+            echo "holt-warm: $tag stays on $host, which is overloaded: $to can't take it" >&2
         fi
         touch -c "$STATE/$tag.host"
     fi
     local d=$ROOT/$tag cmp=${BKO_CMP_RUN:-'~/backotter-work/cmp-run.sh'}
     echo "holt-warm: $tag on $host ($d)" >&2
-    # Stamped before the rsync (which keeps the Mac's mtimes) and the wait for
-    # cmp-run.sh's room, so prune sees the tag in use from here on.
-    "${SSH[@]}" "$host" "mkdir -p $(q "$d/src/holt" "$d/src/testvm/test2" "$d/src/docs/design") && touch $(q "$d/.last-used")" || exit 1
-    # By content, and without the Mac's mtimes (no -t): cargo rebuilds when a
-    # source is newer than its last build, so a file put back to older content
-    # (a revert, a checkout, another worktree) with its older mtime kept would
-    # leave the warm build of the content it replaced, and test that.  A file
-    # rsync writes gets the time of the sync; one it skips is unchanged.
-    local rs=(rsync -rlp --checksum)
-    "${rs[@]}" --delete --exclude /target "$REPO/holt/" "$host:$d/src/holt/" &&
-        "${rs[@]}" --delete --include=/classes.json --include=/holds.json --exclude='*' \
-            "$REPO/testvm/test2/" "$host:$d/src/testvm/test2/" &&
-        "${rs[@]}" "$REPO/docs/design/holt-json.md" "$host:$d/src/docs/design/" &&
-        "${rs[@]}" "$HERE/holt-warm-host.sh" "$host:$d/.holt-warm-host.sh" || exit 1
+    [[ -n $sent ]] || send "$host" "$tag" || exit 1
     local env=(WEAR_TAG="holt-warm:$tag") cap="" v
     for v in BKO_HOLT_WARM_TMP CARGO_BUILD_JOBS RUST_TEST_THREADS CARGO_PROFILE_DEV_DEBUG CARGO_PROFILE_TEST_DEBUG; do
         [[ -z ${!v:-} ]] || env+=("$v=${!v}")

@@ -150,7 +150,7 @@ class Move(MacSide):
     def setUp(self):
         super().setUp()
         # MacSide's two, but the root in what they are given becomes that host's.  The question
-        # "idle" is logged as such, and gets no answer with NO_ANSWER set.
+        # "idle" is logged as such, and gets no answer with NO_ANSWER set; the disk of host FULL is full.
         wr(os.path.join(self.bin, "ssh"), f"""#!/bin/bash
 while [ "$1" = -o ]; do shift 2; done
 R={self.root} h=${{1#*@}} cmd=${{*:2}} what=ssh
@@ -165,6 +165,7 @@ for x; do
     case $x in *:/*) h=${{x%%:*}} h=${{h#*@}} x=${{x#*:}}; x=${{x/"$R"/$R-${{h%%.*}}}} ;; esac
     a+=("$x")
 done
+[[ -z ${{FULL:-}} || ${{h%%.*}} != "$FULL" ]] || {{ echo "rsync: No space left on device (28)" >&2; exit 11; }}
 exec /usr/bin/rsync "${{a[@]}}"
 """, 0o755)
 
@@ -199,14 +200,15 @@ exec /usr/bin/rsync "${{a[@]}}"
     def asked(self, what):
         return [x for x in self.calls_() if x.startswith(what + " ")]
 
-    def stays(self, name, why, **env):
-        """The next test of tag NAME runs on chopin, says WHY, and leaves what is recorded."""
+    def stays(self, name, why, there=False, **env):
+        """The next test of tag NAME runs on chopin, says WHY, and leaves what is recorded.  THERE: cage has got
+        something of the tag."""
         r = self.hw("test", name, **env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertRegex(r.stderr, rf"(?m)^holt-warm: {name} stays on m@chopin\.local, which is overloaded: (.*: )?{why}$")
         self.assertEqual((self.ran_on(), rd(os.path.join(self.state, name + ".host"))),
                          ("chopin", "m@chopin.local\npicked\n"))
-        self.assertFalse(os.path.exists(self.on("cage")))
+        self.assertEqual(os.path.exists(self.on("cage")), there)
 
     def moves(self, name):
         """The next test of tag NAME runs on cage."""
@@ -303,6 +305,25 @@ exec /usr/bin/rsync "${{a[@]}}"
         wr(script, text)
         self.last_used("t", 120)
         self.moves("t")
+
+    def test_a_host_that_cannot_take_the_tag_does_not_get_it(self):
+        """Its root can't be made (a disk that is gone or read-only), or the tree doesn't go there (one that is full).
+        The run goes on where the tag is, and nothing sends the next one to that host."""
+        self.rank(("cage", 0.3, True), ("chopin", 3.8, True))
+        self.recorded("t")
+        os.symlink("no/such/disk", self.on("cage"))        # (mkdir -p fails at a link that leads nowhere)
+        self.stays("t", "m@cage\\.local can't take it")
+        self.last_used("t", 10)
+        os.unlink(self.on("cage"))
+        self.stays("t", "m@cage\\.local can't take it", there=True, FULL="cage")
+        self.last_used("t", 10)
+        self.rank(("cage", 0.3, True), ("chopin", 0.2, True))
+        r = self.hw("test", "t", FULL="cage")
+        self.assertEqual((r.returncode, self.ran_on()), (0, "chopin"), r.stderr)
+        self.assertNotIn("stays", r.stderr)
+        self.last_used("t", 10)
+        self.rank(("cage", 0.3, True), ("chopin", 3.8, True))
+        self.moves("t")                                    # (with room there again)
 
     def test_a_run_is_its_tags_last_use(self):
         """The state file's time is the last run's start, then its end; what it says stays."""

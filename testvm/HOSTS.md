@@ -586,6 +586,22 @@ what brings that state back is the next plain `apt upgrade`, which takes new
 versions of whatever came from backports (testvm/BACKPORTS.md). The hold's
 price: no kernel fix, a security one included, before the next window.
 
+## The hosts' clock (HPET on Chopin and Cinqcent)
+
+On most boots of these two the kernel marks the TSC unstable ("frequency
+skew") and falls back to the HPET. **Leave it: never give them
+`tsc=nowatchdog` or `tsc=reliable`.** The warning is right: just after boot
+the HPET loses about 7.7 ms against the TSC, once. Without the watchdog the
+kernel calibrates the TSC in that second, and gets it wrong: 3319.1 MHz for
+3293.8 on Cinqcent, 2026-12-24. The clock then runs 0.8% slow, more than NTP
+can correct (500 ppm), and stayed 0.15 to 0.2 s behind.
+
+Nothing is lost by it. A clock read takes 1.2 us instead of 27 ns, but on
+Cinqcent, on kernel 7.3.4, the same work took as long with either clock: a
+bko-holt test build 66 s, its test suite 226 s with the HPET and 225 s with the
+TSC, an alpine324 boot 8.3 and 8.0 s. A boot without the skew uses the TSC and
+calibrates it right; that needs nothing either.
+
 ## Adding a host
 
 Czerny was added this way on 2026-11-19: its reserved row (3100-3199, ports

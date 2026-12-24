@@ -686,6 +686,8 @@ SNAPSHOTTERS="snapper-timeline snapper-cleanup booster-reassert anduinos-btrfs-s
 hold_snapshotters() {
     local u
     command -v systemctl >/dev/null && ! is_puppy || return 0
+    # (Under MX's sysvinit systemctl has nothing to ask, and says so each time.)
+    [[ -z ${INITD_RC:-} ]] || ! is_sysv_rc || return 0
     for u in $SNAPSHOTTERS; do
         if systemctl is-active -q "$u.timer"; then systemctl stop "$u.timer"; say "stopped $u.timer for this boot"; fi
         # A run already under way finishes first.
@@ -1892,7 +1894,8 @@ swap_names() {
 # it ended: systemd's is-system-running once it's running or degraded (no
 # job left: a unit that times out, such as systemd-networkd-wait-online's
 # 120 s, has failed by then), FreeBSD's /etc/rc, Slackware's rc.M or
-# PCLinuxOS's rc or Puppy's rc.services once it's done, dinit or 66 once no
+# PCLinuxOS's rc or Puppy's rc.services once it's done, Debian's sysvinit once
+# its rc is, where systemctl is there too (MX Linux), dinit or 66 once no
 # service is changing state; no-systemd at once on any other init (OpenRC, runit, s6,
 # Shepherd, the other sysvinits), which nothing here looks at.  "unknown" (or
 # the state it was still in) and false if the boot didn't finish by then.  bs1-backup
@@ -1919,6 +1922,46 @@ bsd_rc_running() { ps -axww -o args= 2>/dev/null | awk '$1 ~ /(^|\/)sh$/ && $2 =
 rc_d_running() { grep -qszxE -e "${RC_D_RC//./\\.}" /proc/[0-9]*/cmdline; }
 RC_D_RC=/etc/rc.d/rc
 PCLINUXOS_RELEASE=/etc/pclinuxos-release
+# Debian's sysvinit where systemctl is there as well: MX Linux, which boots
+# sysvinit by default and has a GRUB entry for systemd (docs/design/mx.md).
+# systemctl says "offline" there for ever, and names no failed unit
+# (2026-12-24).  is_sysv_rc: systemctl exists, PID 1 is sysvinit's init, and
+# inittab has it run Debian's rc ("l5:5:wait:/etc/init.d/rc 5").  So nothing
+# changes for a sysvinit without systemctl (Devuan's: no-systemd), nor for MX
+# booted by systemd.  (Its callers ask for INITD_RC first, so that a caller's
+# copy of one of them without it, as the tests take them, never reaches it.)
+#
+# init waits for rc, and starts what inittab has for the runlevel after it,
+# the gettys ("1:2345:respawn:/sbin/getty --noclear 38400 tty1"), only when it
+# has ended (inittab(5): wait).  rc starts sshd long before the last of its
+# services.  The boot is finished when no process's argument is rc, matched
+# whole as rc_d_running matches /etc/rc.d/rc, and init has a child with a
+# respawn entry's command line.  Each sign alone could mislead.  rc's name
+# isn't fixed: Debian's /etc/init.d/rc is a link to /lib/init/rc and runs by
+# the name inittab has, but MX's is a wrapper that becomes /usr/lib/init/rc at
+# once.  And the gettys stay while a later change of runlevel runs rc.
+# runlevel(8) is no sign of it: init writes that record before it starts rc.
+INITTAB=/etc/inittab
+INITD_RC="/etc/init.d/rc /lib/init/rc /usr/lib/init/rc"
+is_sysv_rc() {
+    command -v systemctl >/dev/null && [[ $(pid1_name) == init ]] &&
+        grep -qsE '^[^#:]*:[2-5]+:wait:/(etc/init\.d|(usr/)?lib/init)/rc( |$)' "$INITTAB"
+}
+# (The last letter in brackets, so that grep's own argument doesn't match.)
+initd_rc_running() {
+    local r a=()
+    for r in $INITD_RC; do r=${r//./\\.}; a+=(-e "${r%c}[c]"); done
+    grep -qszxE "${a[@]}" /proc/[0-9]*/cmdline
+}
+# initd_respawned: init has started one of inittab's respawn entries; true
+# too where inittab has none, and only the processes can tell.
+initd_respawned() {
+    local want got
+    want=$(awk -F: '!/^[ \t]*#/ && $3 == "respawn" { sub(/^[^:]*:[^:]*:[^:]*:[+@]*/, ""); gsub(/[ \t]+/, " "); sub(/ $/, ""); print }' "$INITTAB" 2>/dev/null) || true
+    [[ -n $want ]] || return 0
+    got=$(ps -ww --ppid 1 -o args= 2>/dev/null) || true
+    grep -qxF -e "$want" <<<"$got"
+}
 # Puppy (is_puppy): busybox init runs rc.sysinit, and rc.services starts
 # every executable /etc/init.d/* one at a time (BackShot1's SSH,
 # rc.firewall-backshot1, among the first), so sshd answers before the rest
@@ -2050,6 +2093,17 @@ system_settled() {
         echo unknown
         return 1
     fi
+    if [[ -n ${INITD_RC:-} ]] && is_sysv_rc; then
+        for _ in $(seq 60); do
+            if initd_rc_running; then s="sysvinit: its rc still running"
+            elif ! initd_respawned; then s="sysvinit: none of inittab's respawn entries started, which wait for rc"
+            else echo sysv-rc-finished; return 0
+            fi
+            sleep 5
+        done
+        echo "$s"
+        return 1
+    fi
     command -v systemctl >/dev/null || { echo no-systemd; return 0; }
     for _ in $(seq 60); do
         s=$(systemctl is-system-running 2>/dev/null)
@@ -2080,6 +2134,7 @@ failed_units_by() {
     elif [[ $OSTYPE == freebsd* ]]; then echo rc.d
     elif is_dinit; then echo dinit
     elif command -v 66 >/dev/null && is_66; then echo 66
+    elif [[ -n ${INITD_RC:-} ]] && is_sysv_rc; then return 1
     elif command -v systemctl >/dev/null; then echo systemd
     elif command -v herd >/dev/null; then echo shepherd
     else return 1

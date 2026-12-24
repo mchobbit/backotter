@@ -530,8 +530,8 @@ Once `x13.local` answers again:
 
 A check that can't look is `n/a`, counted in RESULT and not as passed.  So are
 "the boot finished" and "no unit fails" under OpenRC, runit, s6 and sysvinit;
-Slackware, PCLinuxOS, Puppy and EasyOS have the first alone, Shepherd the
-second alone, systemd, dinit and FreeBSD both.
+Slackware, PCLinuxOS, Puppy, EasyOS and MX Linux's sysvinit have the first
+alone, Shepherd the second alone, systemd, dinit and FreeBSD both.
 
 On an ostree system, then the rollback, as below:
 

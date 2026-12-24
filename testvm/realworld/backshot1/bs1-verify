@@ -395,15 +395,15 @@ fstype_at() {
 # boot_finished STATE RC: whether system_settled (bs1-common), which said
 # STATE and returned RC, saw the boot finish: systemd running or degraded
 # (degraded's failed units are judged by "no unit fails that didn't before
-# the backup"), FreeBSD's rc, Slackware's rc.M, PCLinuxOS's rc or Puppy's
-# rc.services done, or dinit or 66 with no service changing state.  no-systemd, an
+# the backup"), FreeBSD's rc, Slackware's rc.M, PCLinuxOS's rc, Puppy's
+# rc.services or the rc of MX's sysvinit done, or dinit or 66 with no service changing state.  no-systemd, an
 # init it can't judge, isn't asked: not applicable.  Not a boot still "starting" or "initializing" after its
 # 5 min, nor one in "maintenance", "stopping" or "offline": until 2026-12-01
 # only "unknown" failed, and those passed.
 boot_finished() {
     if [[ $2 -eq 0 ]]; then
         case $1 in
-            running|degraded|rc-finished|rc.M-finished|rc.d-finished|rc.services-finished|dinit-finished|66-finished) return 0 ;;
+            running|degraded|rc-finished|rc.M-finished|rc.d-finished|rc.services-finished|sysv-rc-finished|dinit-finished|66-finished) return 0 ;;
         esac
     fi
     if [[ $2 -ne 0 ]]; then echo "the boot hadn't finished after 5 min: it was still \"$1\""
